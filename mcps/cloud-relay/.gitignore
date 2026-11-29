@@ -1,0 +1,8 @@
+node_modules/
+relay-server/target/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.redb
+*.tmp.*
+.local-state/

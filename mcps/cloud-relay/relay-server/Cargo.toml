@@ -1,0 +1,39 @@
+[package]
+name = "cat-relay-server"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-C pure-Rust static multi-cloud persistent message & bundle relay server"
+
+[[bin]]
+name = "cat-relay-server"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "fs", "signal"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.0.2-alpha"
+rustls-pki-types = { version = "1", features = ["alloc", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+x509-cert = { version = "0.2", features = ["builder", "pem"] }
+der = { version = "0.7", features = ["alloc", "pem", "oid"] }
+spki = { version = "0.7", features = ["alloc", "pem"] }
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+rand_core = { version = "0.6", features = ["getrandom"] }
+hex = "0.4"
+base64 = "0.22"
+lz4_flex = "0.11"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+redb = "2.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
