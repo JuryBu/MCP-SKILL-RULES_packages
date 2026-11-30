@@ -24,7 +24,7 @@
 | `guidance/personal-care.local.md`（可选私有覆盖，见 `local-care.example.md`） | 用户生气、失望、受挫、熬夜疲惫、深入日常交流，或查本机私有路由与规则主线寻址前 |
 | `guidance/account-status.local.md`（可选本机私有） | 已配本地监测时，开工、批量顺手体检、派重流、遇报错或过步数参考线（非硬限）时 |
 | [engineering-workflow.md](file:///C:/Users/<USER>/.gemini/guidance/engineering-workflow.md) | 复杂多阶段工程、架构改动、线上服务升级、双端配对/巡查或安排独立双审前 |
-| [communication-bridges.md](file:///C:/Users/<USER>/.gemini/guidance/communication-bridges.md) | 调 `communication-core` 十二工具（按连接 Schema）、收发跨端消息、或经外部 IM 与用户交流前 |
+| [communication-bridges.md](file:///C:/Users/<USER>/.gemini/guidance/communication-bridges.md) | 调 `communication-core` 十三工具（按连接 Schema）、收发跨端消息、操作交流板或经外部 IM 与用户交流前 |
 | [design-writing.md](file:///C:/Users/<USER>/.gemini/guidance/design-writing.md) | 做前端、3D、海报、PPT、报告、讲稿或正式文书前（含参考素材库正负例流程） |
 | [web-visual.md](file:///C:/Users/<USER>/.gemini/guidance/web-visual.md) | 浏览器交互、登录墙、本地 `file://` 排版截图验收，或处理大图/音视频/大 PDF 前 |
 | [maintenance-upgrades.md](file:///C:/Users/<USER>/.gemini/guidance/maintenance-upgrades.md) | 改全局/服务配置、备份回退、执行 Git 提交推送或共享仓脱敏同步前 |

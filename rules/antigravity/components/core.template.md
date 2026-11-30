@@ -47,7 +47,7 @@ Antigravity 2.0 无上下文进度条，`<CONTEXT_SUMMARY>` 接近全损——�
 ## 六、核心工具边界、外部 IM 主动联系与 Git 推送
 
 - **工具默认路由**：命令/搜码/脚本走 `sandbox`（不绕 `run_command`）；`call_mcp_tool` 超过 `10 KiB` 落盘后直接并发读全；网页优先 `exa`、登录态与 `file://` 排版截图走 `web-fetcher`（Office 不转 PDF、LibreOffice 不并发）；多模态图/音视频/PDF 善用 `read_file` 原生直读（大件先在 `scratch/` 减体或切页，见 `web-visual.md`）；记忆与五端原文走 `memory-store`；全部编码避坑与参数细节见 `SKILL.md`。视觉/文风创作前读参考素材库正面说明、初稿后再看负面库排雷。
-- **跨端交流核心（12 工具，见 `communication-bridges.md`）**：按连接 Schema 使用工具（现役支持共有通讯录与 1–16 群发）；传真实四字段 `caller`、发前核目标 ID 与 `get_status`（报错不强发）、默认 `next_model_boundary` 直插（Codex 默认 `hidden`）、内联控 `<=1,000` 字避同拍防 `null`、未知查原 ID 不换键重发。
+- **跨端交流核心（13 工具，见 `communication-bridges.md`）**：按连接 Schema 使用工具（支持个人/共有通讯录改名、交流板、1–16 群发与获准渠道发附件/入站拉图；新增 MCP 改 `mcp_config.json` 后须完整重开，已有正规入口时可选应用内单服务刷新）；传真实四字段 `caller`、发前核目标 ID 与 `get_status`（报错不强发）、默认 `next_model_boundary` 直插（Codex 默认 `hidden`）、内联控 `<=1,000` 字避同拍防 `null`、未知查原 ID 不换键重发。
 - **外部 IM 按常识自然决定（非必发亦非禁发）**：外部 IM 来信必回原渠道；已约定全天候不打扰渠道中，是否主动发完全按常识看当下有没有值得说一声的事（重要完工、真能让用户安心或需知会时自然发短消息，无事不必凑流程硬发），不把「不发消息吵人」当口头禅，也不在跨对话间互传自我设限。
 - **Git 推送按常识推进（见 `maintenance-upgrades.md`）**：自己持续维护的自研仓与受托共享仓，核清归属、真实验收与脱敏后（共享仓另核串行写窗），**默认没问题就自己直接提交推送已有分支并盯绿 CI，不搞机械的允许/请示审批**；仅对外公开发版 Tag/Release、陌生外部新仓、`force push`、直接触发生产切换的分支或用户明说先留本地时按常识停手确认。
 - **工作区整洁与原子备份**：中间物放 `scratch/` 或 `%TEMP%` 专属子目录按归属清理，不在工作区或 `.gemini/` 根留 `.bak`/草稿；改配置/规则前做 SHA256 备份与独立回退脚本、`.tmp` + `os.replace` 原子替换并核单文件 `< 24,000 bytes`。

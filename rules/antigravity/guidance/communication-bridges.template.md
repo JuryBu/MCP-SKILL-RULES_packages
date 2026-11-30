@@ -1,6 +1,6 @@
 # 跨端交流核心与外部消息渠道规范（Antigravity 2.0）
 
-调用 `communication-core` 十二工具（按连接 Schema 核准）、处理 `[COMMUNICATION_CORE ...]` 入站消息、按 ID 与本机其它反重力/Codex 对话协同，或通过外部 IM（QQ/微信等）与用户交流前读取本专题。已读未变且正文仍在上下文时跨轮复用。
+调用 `communication-core` 十三工具（按连接 Schema 核准）、处理 `[COMMUNICATION_CORE ...]` 入站消息、操作交流板、按 ID 与本机其它反重力/Codex 对话协同，或通过外部 IM（QQ/微信等）与用户交流前读取本专题。已读未变且正文仍在上下文时跨轮复用。
 
 ---
 
@@ -12,22 +12,23 @@
 
 ---
 
-## 二、本机跨端交流核心（`communication-core` 十二工具硬契约）
+## 二、本机跨端交流核心（`communication-core` 十三工具硬契约）
 
-本机经 `C:/Users/<USER>/.gemini/config/mcp_config.json` 本地 Node stdio 共享门面提供现役 **12 工具**（原 11 工具 + `communication_contacts`；不同宿主端以各自实时连接 Schema 为准，兼容早期 11 工具连接）。首调或传非默认参数前先读 `C:/Users/<USER>/.gemini/antigravity/mcp/communication-core/<toolName>.json`；升级工具表后仅走单服务器刷新（`RefreshMcpServers({"shallow": false, "serverName": "communication-core"})`），不擅自重启共享网关。
+本机经 `C:/Users/<USER>/.gemini/config/mcp_config.json` 本地 Node stdio 共享门面提供现役 **13 工具**（11 基础工具 + `communication_contacts` + `communication_board`；各宿主端按实时连接 Schema 核准）。首调或传非默认参数前先读 `C:/Users/<USER>/.gemini/antigravity/mcp/communication-core/<toolName>.json`；**实测经验：仅改硬盘 `mcp_config.json` 不会让在跑老进程自动热拉新 MCP，新增或切换 MCP 后须完整重开软件（仅在已有正规应用内单服务刷新入口如 `RefreshMcpServers({"shallow": false, "serverName": "communication-core"})` 时可选用，不代首次新增或 Devin 热刷新）**，不擅自重启共享网关。
 
-### 1. 十二工具职责速查
+### 1. 十三工具职责速查
 - `communication_list_conversations`：列获准绑定（`scope="bindings"`, `limit<=100`）或本机宿主对话（`scope="host"`, `host="codex"|"antigravity"`, `<=50`）。
 - `communication_read_recent_snapshot`：只读提取获准本机 Codex/反重力对话近 `1～5` 轮摘要（`<=8 KiB`）；读完整历史或跨端搜索走 `memory-store` 的 `conversation_read_original`。
 - `communication_resolve_target`：按 `{host, conversation_id}` 解析并懒登记本机已启用宿主对话，返回 9 字段 `target`（传给 `send_message` 只取前 6 项）；也可单传旧 `binding_id`（不与地址混传）。
-- `communication_contacts`：只读查询（`action="list"|"get"`）本机共有通讯录；共享门面强制拒绝个人写入（`caller_unverified`），联系人不扩大既有收发授权。
-- `communication_send_message`：向 `{host, conversation_id}`、6 字段绑定或通讯录别名 `target: {contact: "<别名>"}` 发信；本机启用群发时支持 `targets: [...]`（与 `target` 二选一，一次 1–16 位收件人，不混排人类渠道与模型对话且每次限 1 人类窗口）；现役适配器均拒收非空 `attachment_refs`，传文件请把路径写入 `text`。
+- `communication_contacts`：按传入真实 `caller` 读写/改名个人与共有通讯录（共有通讯录作各对话初始化底稿；支持 `rename(contact, alias[, note])` 改本对话所见名与备注，不影响共有底稿与他线，冲突明拒；成功/失败回执原样回显传入 `caller` 防误传；联系人不扩大既有收发授权）。
+- `communication_board`：按传入真实 `caller` 查看与操作交流板（`create/list/subscribe/unsubscribe/invite/post/read/set_subscription/query_members/update_settings/dissolve/restore/delete_archived`，回执原样回显 `caller`；跨机板文件复用获准跨机群的唯一专属子目录并保持群根洁净，默认同步/提醒周期 `15s` 并带写 `200ms`/新帖 `300ms` 防抖；`delete_archived` 须核归档版本）。
+- `communication_send_message`：向 `{host, conversation_id}`、6 字段绑定或通讯录别名 `target: {contact: "<别名>"}` 发信；启用群发时支持 `targets: [...]`（与 `target` 二选一，一次 1–16 位收件人，不混排人类渠道与模型对话且每次限 1 人类窗口）；已配置 `allowed_attachment_roots` 的获准外部渠道窗口支持经 `attachment_refs` 传入本机专用发件目录内的绝对路径发送文件/图片/视频原件（默认每条最多 4 件、单件 `<=50 MiB`，仅放有意发出的文件、发完核收即清，拦截 URL/越界路径与凭据敏感文件；未启用附件发送的适配器请改在 `text` 写路径）。
 - `communication_get_message` / `communication_wait`：查原消息状态与游标，或沿 `after_cursor` 等待后续事件（`wait_ms <= 45000`）。
 - `communication_ack_processing`：提交接收方业务处理态（`processing`/`done`/`failed`）。
 - `communication_get_status`：**只读实时查询**整端在线态（仅传 `host`；整端探测 `can_deliver="unknown"` 属正常态，判离线认准 `host_can_receive=false`/`transport_ready=false`）或单对话存在/运行/投递能力与只读 `model_observation`（区分 `current_selection` 与 `last_invocation`，不懒登记写库）。
-- `communication_read_channel_messages` / `communication_download_attachment`：只读查询获准外部渠道窗口最近消息（含未 `@` 内容，不消费事件）及按当次返回的内存 `attachment_ref` 下载附件（不传 URL/裸 `fileId`；结果 `unknown` 查原记录不换引用重下，仅明确失败传原 `expected_operation_id` + `retry_failed: true` 重试）。
+- `communication_read_channel_messages` / `communication_download_attachment`：只读查询获准外部渠道窗口最近消息（含未 `@` 内容，不消费事件）及按当次返回的内存 `attachment_ref` 下载附件（支持普通图片与文件原件拉取看图，不传 URL/裸 `fileId`；结果 `unknown` 查原记录不换引用重下，仅明确失败传原 `expected_operation_id` + `retry_failed: true` 重试）；支持引用回复 4 小时热池、多条连续引用全量转发，以及群聊精确命中已登记 bot 原消息且通过授权校验时免 `@`（普通群聊约束不变）。
 - `communication_manage_channel_binding`：按代次 `bind`/`get`/`list`/`remove` 获准聊天窗口；`bind`/`remove` 前先 `get` 拿准 `generation`（未登记 `binding: null` 传 `0`，含 `deleted: true` 墓碑或更新自身须传当前 `generation`，遇冲突不强抢）；必核 `capture` 为 `consumer_enabled: true`、`status: "ready"`、`native_status: "open"` 且无 `gap`/`last_error` 才算采集就绪（`remove` 必传准确 `expected_generation` 并核实变 `"closed"`）。
-- **未上线与隔离红线**：共享门面严隐藏 `communication_board`（单对话具名入口、个人通讯录写与跨机交流板按实单列，待对应端实装后再启用）；经核心读完整历史、跨端全文搜、经核心切模型及未配置外部渠道均未上线，不把未接线能力说成已启用。
+- **多机实证与未上线边界（严禁混写未验能力）**：各机按本机真机实证区分「当前会话已验通的本地入口能力」与「下次登录自启、机内点对点主动投递等独立后续项」；跨机交付严格排除他机专用本地代理脚本；经核心读完整历史、跨端全文搜、经核心切模型及未配置外部渠道均未上线，外部入站、跨机快照与跨机/他端冒名防线不变。
 
 ### 2. 五条发信防坑铁律
 1. **真实四字段 `caller`**：每次必传当前会话真实 `{machine_id, host: "antigravity", surface: "desktop", conversation_id: "<当前真实ID>"}`，不用 `"*"` 或借用他线身份。
