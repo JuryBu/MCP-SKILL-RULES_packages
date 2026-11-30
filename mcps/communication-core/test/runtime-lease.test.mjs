@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { acquireRuntimeLease, prepareServiceEndpoint, processStatus, registerLegacyRuntime } from "../src/runtime-lease.mjs";
+import { acquireRuntimeLease, isWindowsPidProvenReused, prepareServiceEndpoint, processStatus, registerLegacyRuntime } from "../src/runtime-lease.mjs";
 
 const absentProbes = { processStatus: () => "absent", loopbackPortStatus: () => "closed" };
 
@@ -231,4 +231,93 @@ test("旧已关闭端点具有准确关闭收据时可显式登记并原状态�
   const lease = await acquireRuntimeLease(files);
   await lease.release();
   assert.equal(await readFile(join(files.stateDir, "core.sqlite"), "utf8"), "synthetic-closed-legacy-state");
+});
+
+
+test("Windows PID复用守卫：缺字段/空对象/正斜杠同路径/同node异命令/未知所有者/查询失败/IPv6监听全保锁，跨重启SYSTEM与异程序复用放行", async context => {
+  const files = await fixture(context);
+  const rec = terminatedRecord(files, { pid: 15624, started_at: "2026-11-28T15:26:28.635Z" });
+  const identity = { state_dir: files.stateDir, config_path: files.configPath, endpoint_file: files.endpointFile };
+
+  // Review #1 point 2: {}, missing process, missing query_ok/boot_time/user_sid MUST ALL return false
+  assert.equal(isWindowsPidProvenReused(rec, identity, {}), false);
+  assert.equal(isWindowsPidProvenReused(rec, identity, { query_ok: true, user_sid: "S-1", boot_time: "2026-11-30T00:48:24.500Z" }), false);
+  assert.equal(isWindowsPidProvenReused(rec, identity, { user_sid: "S-1", boot_time: "2026-11-30T00:48:24.500Z", process: null }), false);
+  assert.equal(isWindowsPidProvenReused(rec, identity, { query_ok: true, user_sid: "", boot_time: "2026-11-30T00:48:24.500Z", process: null }), false);
+  assert.equal(isWindowsPidProvenReused(rec, identity, { query_ok: true, user_sid: "S-1", boot_time: "invalid", process: null }), false);
+  assert.equal(isWindowsPidProvenReused(rec, identity, { query_ok: true, user_sid: "S-1", boot_time: "2026-11-30T00:48:24.500Z", process: null }), true);
+
+  // Review #2 point 2: forward-slash Windows config/state path in command MUST match scope and return false!
+  const fwdConfig = files.configPath.replace(/\\/g, "/");
+  const fwdState = files.stateDir.replace(/\\/g, "/");
+  assert.equal(isWindowsPidProvenReused(rec, identity, {
+    query_ok: true, user_sid: "S-1", boot_time: "2026-11-30T00:48:24.500Z",
+    process: { pid: 15624, executable: process.execPath, command: `node worker.mjs --config "${fwdConfig}"`, created: "2026-11-30T00:51:28.746Z", owner_sid: "S-1" },
+  }), false);
+  assert.equal(isWindowsPidProvenReused(rec, identity, {
+    query_ok: true, user_sid: "S-1", boot_time: "2026-11-30T00:48:24.500Z",
+    process: { pid: 15624, executable: process.execPath, command: `node worker.mjs --state-dir "${fwdState}"`, created: "2026-11-30T00:51:28.746Z", owner_sid: "S-1" },
+  }), false);
+
+  // Review #2 point 2: same-boot + same owner + same node.exe binary MUST NOT treat mismatched command string alone as independent reuse proof!
+  assert.equal(isWindowsPidProvenReused(rec, identity, {
+    query_ok: true, user_sid: "S-1", boot_time: "2026-11-28T00:00:00.000Z",
+    process: { pid: 15624, executable: process.execPath, command: "node completely-other.mjs", created: "2026-11-28T16:00:00.000Z", owner_sid: "S-1" },
+  }), false);
+
+  // Same-boot unknown owner_sid=null & null exe MUST return false
+  assert.equal(isWindowsPidProvenReused(rec, identity, {
+    query_ok: true, user_sid: "S-1", boot_time: "2026-11-28T00:00:00.000Z",
+    process: { pid: 15624, executable: null, command: null, created: "2026-11-28T16:00:00.000Z", owner_sid: null, owner_rc: 2 },
+  }), false);
+
+  // Same-boot different executable binary (RuntimeBroker.exe) created > 5s after started_at -> true
+  assert.equal(isWindowsPidProvenReused(rec, identity, {
+    query_ok: true, user_sid: "S-1", boot_time: "2026-11-28T00:00:00.000Z",
+    process: { pid: 15624, executable: "C:\\Windows\\System32\\RuntimeBroker.exe", command: "RuntimeBroker.exe -Embedding", created: "2026-11-28T16:00:00.000Z", owner_sid: "S-1" },
+  }), true);
+
+  // Cross-reboot SYSTEM process (owner_sid=null, exe=null, cmd=null) with matching pid -> true (mismatched pid -> false)
+  assert.equal(isWindowsPidProvenReused(rec, identity, {
+    query_ok: true, user_sid: "S-1", boot_time: "2026-11-30T00:48:24.500Z",
+    process: { pid: 4, executable: null, command: null, created: "2026-11-30T00:48:25.000Z", owner_sid: null, owner_rc: 2 },
+  }), false);
+  assert.equal(isWindowsPidProvenReused({ ...rec, pid: 4 }, identity, {
+    query_ok: true, user_sid: "S-1", boot_time: "2026-11-30T00:48:24.500Z",
+    process: { pid: 4, executable: null, command: null, created: "2026-11-30T00:48:25.000Z", owner_sid: null, owner_rc: 2 },
+  }), true);
+
+  // Query throws / IPv6 listening -> fail-closed
+  const previous = JSON.stringify(rec);
+  await writeFile(files.lockPath, previous);
+  await assert.rejects(acquireRuntimeLease({
+    ...files, recoverTerminated: true,
+    probes: { processStatus: () => "present", loopbackPortStatus: () => "closed", windowsPidSnapshot: async () => { throw new Error("cim failed"); } },
+  }), { code: "runtime_locked" });
+  await assert.rejects(acquireRuntimeLease({
+    ...files, recoverTerminated: true,
+    probes: {
+      processStatus: () => "present",
+      loopbackPortStatus: (port, host) => host === "::1" ? "listening" : "closed",
+      windowsPidSnapshot: async () => ({
+        query_ok: true, user_sid: "S-1", boot_time: "2026-11-30T00:48:24.500Z",
+        process: { pid: 15624, executable: "C:\\Windows\\System32\\RuntimeBroker.exe", command: "RuntimeBroker.exe -Embedding", created: "2026-11-30T00:51:28.746Z", owner_sid: "S-1" },
+      }),
+    },
+  }), { code: "runtime_locked" });
+
+  // Proven reuse + dual-stack closed -> recovers & preserves archive
+  const recovered = await acquireRuntimeLease({
+    ...files, recoverTerminated: true,
+    probes: {
+      processStatus: () => "present",
+      loopbackPortStatus: () => "closed",
+      windowsPidSnapshot: async () => ({
+        query_ok: true, user_sid: "S-1", boot_time: "2026-11-30T00:48:24.500Z",
+        process: { pid: 15624, executable: "C:\\Windows\\System32\\RuntimeBroker.exe", command: "RuntimeBroker.exe -Embedding", created: "2026-11-30T00:51:28.746Z", owner_sid: "S-1" },
+      }),
+    },
+  });
+  assert.equal(await readFile(`${files.lockPath}.terminated-${recovered.owner.owner_id}.json`, "utf8"), previous);
+  await recovered.release();
 });

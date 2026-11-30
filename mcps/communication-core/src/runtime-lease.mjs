@@ -158,15 +158,113 @@ function endpointPort(record) {
   return port;
 }
 
+const WINDOWS_PID_REUSE_GRACE_MS = 5_000;
+const WINDOWS_PID_INSPECT_MS = 8_000;
+
+function buildCleanWinPsEnv(systemRoot) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.toLowerCase() !== "psmodulepath") env[k] = v;
+  }
+  env.PSModulePath = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "Modules");
+  return env;
+}
+
+async function inspectWindowsPidAndBoot(pid) {
+  const systemRoot = process.env.SystemRoot;
+  if (!systemRoot || !isAbsolute(systemRoot)) throw locked();
+  const executable = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$WarningPreference='Stop'",
+    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)",
+    "$current=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+    "$boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')",
+    `$p=Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'`,
+    "$proc=$null",
+    "if($p){$owner=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction SilentlyContinue; $sid=if($owner -and $owner.ReturnValue -eq 0){$owner.Sid}else{$null}; $proc=[pscustomobject]@{pid=[int]$p.ProcessId;name=$p.Name;executable=$p.ExecutablePath;command=$p.CommandLine;created=if($p.CreationDate){$p.CreationDate.ToUniversalTime().ToString('o')}else{$null};owner_sid=$sid;owner_rc=if($owner){[int]$owner.ReturnValue}else{-1}}}",
+    "@{query_ok=$true;user_sid=$current;boot_time=$boot;process=$proc} | ConvertTo-Json -Depth 4 -Compress",
+  ].join("; ");
+  const options = {
+    encoding: "utf8", windowsHide: true, timeout: WINDOWS_PID_INSPECT_MS, maxBuffer: 256 * 1024,
+    env: buildCleanWinPsEnv(systemRoot),
+  };
+  const { stdout, stderr } = await new Promise((resolveOutput, rejectOutput) => {
+    execFile(executable, ["-NoProfile", "-NonInteractive", "-Command", script], options, (error, stdout, stderr) => {
+      if (error) rejectOutput(error);
+      else resolveOutput({ stdout, stderr });
+    });
+  });
+  if (stderr.trim()) throw locked();
+  return JSON.parse(stdout.replace(/^\uFEFF/, "").trim());
+}
+
+function normalizeWindowsTextForCompare(value) {
+  return String(value).replace(/\\+/g, "/").replace(/\/+/g, "/").replace(/\/$/, "").toLowerCase();
+}
+
+function commandMentionsScope(command, identity) {
+  if (typeof command !== "string" || !command.trim()) return false;
+  const normalizedCommand = normalizeWindowsTextForCompare(command);
+  const normalizedState = normalizeWindowsTextForCompare(identity.state_dir);
+  const normalizedConfig = normalizeWindowsTextForCompare(identity.config_path);
+  const normalizedEndpoint = identity.endpoint_file ? normalizeWindowsTextForCompare(identity.endpoint_file) : "";
+  return (normalizedState && normalizedCommand.includes(normalizedState))
+    || (normalizedConfig && normalizedCommand.includes(normalizedConfig))
+    || (normalizedEndpoint && normalizedCommand.includes(normalizedEndpoint))
+    || normalizedCommand.includes("live-service");
+}
+
+export function isWindowsPidProvenReused(record, identity, snapshot) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return false;
+  if (snapshot.query_ok !== true) return false;
+  if (typeof snapshot.user_sid !== "string" || !snapshot.user_sid.trim()) return false;
+  const bootMs = typeof snapshot.boot_time === "string" ? Date.parse(snapshot.boot_time) : Number.NaN;
+  if (!Number.isFinite(bootMs)) return false;
+  if (!Object.prototype.hasOwnProperty.call(snapshot, "process")) return false;
+  if (snapshot.process === null) return true;
+  if (typeof snapshot.process !== "object" || Array.isArray(snapshot.process)) return false;
+  const proc = snapshot.process;
+  if (proc.pid !== record.pid) return false;
+  const startedAtMs = typeof record.started_at === "string" ? Date.parse(record.started_at) : Number.NaN;
+  if (!Number.isFinite(startedAtMs)) return false;
+  if (commandMentionsScope(proc.command, identity)) return false;
+  const createdMs = typeof proc.created === "string" ? Date.parse(proc.created) : Number.NaN;
+  // Cross-reboot physical proof: OS booted > 5s after old record started_at (preserves SYSTEM process recovery)
+  const rebootedAfterRecord = bootMs > startedAtMs + WINDOWS_PID_REUSE_GRACE_MS
+    && (!Number.isFinite(createdMs) || createdMs >= bootMs - WINDOWS_PID_REUSE_GRACE_MS);
+  if (rebootedAfterRecord) return true;
+  // Same-boot proof: created > 5s after started_at AND explicitly proven different non-null owner or different executable binary (never rely solely on command string mismatch)
+  const createdAfterRecord = Number.isFinite(createdMs) && createdMs > startedAtMs + WINDOWS_PID_REUSE_GRACE_MS;
+  if (!createdAfterRecord) return false;
+  const differentOwner = typeof proc.owner_sid === "string" && proc.owner_sid.trim().length > 0
+    && proc.owner_sid !== snapshot.user_sid;
+  const differentExecutable = typeof proc.executable === "string" && proc.executable.trim().length > 0
+    && normalizeWindowsTextForCompare(proc.executable) !== normalizeWindowsTextForCompare(process.execPath);
+  return differentOwner || differentExecutable;
+}
+
 async function verifyTerminated(record, identity, probes) {
   if (!await matchesIdentity(record, identity) || !Number.isSafeInteger(record.pid) || record.pid < 1) throw locked();
   const inspectProcess = probes.processStatus ?? processStatus;
   const stringPortProbe = probes.loopbackPortStatus;
   const inspectPort = stringPortProbe == null ? inspectLoopbackPort : async (port, host) => ({ state: await stringPortProbe(port, host) });
+  const isProcessAbsent = async () => {
+    const status = await inspectProcess(record.pid);
+    if (status === "absent") return true;
+    if (probes.processStatus != null && probes.windowsPidSnapshot == null) return false;
+    if (process.platform !== "win32" && probes.windowsPidSnapshot == null) return false;
+    try {
+      const snapshot = await (probes.windowsPidSnapshot ?? inspectWindowsPidAndBoot)(record.pid);
+      return isWindowsPidProvenReused(record, identity, snapshot);
+    } catch {
+      return false;
+    }
+  };
   const started = listenerObservationTime();
-  if (await inspectProcess(record.pid) !== "absent") throw locked();
+  if (!await isProcessAbsent()) throw locked();
   if (record.url === undefined && (record.state === "starting" || (record.state === "closed" && typeof record.closed_at === "string" && Number.isFinite(Date.parse(record.closed_at))))) {
-    if (await inspectProcess(record.pid) !== "absent") throw locked();
+    if (!await isProcessAbsent()) throw locked();
     return;
   }
   const port = endpointPort(record);
@@ -177,7 +275,7 @@ async function verifyTerminated(record, identity, probes) {
     if (process.platform !== "win32" || probes.processStatus != null || ipv6.state !== "unknown" || ipv6.connectCode !== "EACCES") throw locked();
     windowsProof = await verifyWindowsListenerAbsence(port, started);
   }
-  if (await inspectProcess(record.pid) !== "absent") throw locked();
+  if (!await isProcessAbsent()) throw locked();
   if (windowsProof) {
     const finished = listenerObservationTime();
     requireFreshListenerObservation(windowsProof, finished, WINDOWS_LISTENER_PROOF_MS);
