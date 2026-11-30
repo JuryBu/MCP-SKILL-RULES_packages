@@ -21,14 +21,14 @@
 - `communication_read_recent_snapshot`：只读提取获准本机 Codex/反重力对话近 `1～5` 轮摘要（`<=8 KiB`）；读完整历史或跨端搜索走 `memory-store` 的 `conversation_read_original`。
 - `communication_resolve_target`：按 `{host, conversation_id}` 解析并懒登记本机已启用宿主对话，返回 9 字段 `target`（传给 `send_message` 只取前 6 项）；也可单传旧 `binding_id`（不与地址混传）。
 - `communication_contacts`：按传入真实 `caller` 读写/改名个人与共有通讯录（共有通讯录作各对话初始化底稿；支持 `rename(contact, alias[, note])` 改本对话所见名与备注，不影响共有底稿与他线，冲突明拒；成功/失败回执原样回显传入 `caller` 防误传；联系人不扩大既有收发授权）。
-- `communication_board`：按传入真实 `caller` 查看与操作交流板（`create/list/subscribe/unsubscribe/invite/post/read/set_subscription/query_members/update_settings/dissolve/restore/delete_archived`，回执原样回显 `caller`；跨机板文件复用获准跨机群的唯一专属子目录并保持群根洁净，默认同步/提醒周期 `15s` 并带写 `200ms`/新帖 `300ms` 防抖；`delete_archived` 须核归档版本）。
+- `communication_board`：按传入真实 `caller` 查看与操作交流板（`create/list/subscribe/unsubscribe/invite/post/read/set_subscription/query_members/update_settings/dissolve/restore/delete_archived`，回执原样回显 `caller`；仅在显式启用跨机板同步时复用获准跨机群的唯一专属子目录并保持群根洁净，以及适用工程默认周期 `15s` 同步与写 `200ms`/新帖 `300ms` 防抖；未启用跨机板/附件常驻同步与自动提醒时保持纯本机交流板，切勿为对齐文档擅自开启同步；`delete_archived` 须核归档版本）。
 - `communication_send_message`：向 `{host, conversation_id}`、6 字段绑定或通讯录别名 `target: {contact: "<别名>"}` 发信；启用群发时支持 `targets: [...]`（与 `target` 二选一，一次 1–16 位收件人，不混排人类渠道与模型对话且每次限 1 人类窗口）；已配置 `allowed_attachment_roots` 的获准外部渠道窗口支持经 `attachment_refs` 传入本机专用发件目录内的绝对路径发送文件/图片/视频原件（默认每条最多 4 件、单件 `<=50 MiB`，仅放有意发出的文件、发完核收即清，拦截 URL/越界路径与凭据敏感文件；未启用附件发送的适配器请改在 `text` 写路径）。
 - `communication_get_message` / `communication_wait`：查原消息状态与游标，或沿 `after_cursor` 等待后续事件（`wait_ms <= 45000`）。
 - `communication_ack_processing`：提交接收方业务处理态（`processing`/`done`/`failed`）。
 - `communication_get_status`：**只读实时查询**整端在线态（仅传 `host`；整端探测 `can_deliver="unknown"` 属正常态，判离线认准 `host_can_receive=false`/`transport_ready=false`）或单对话存在/运行/投递能力与只读 `model_observation`（区分 `current_selection` 与 `last_invocation`，不懒登记写库）。
 - `communication_read_channel_messages` / `communication_download_attachment`：只读查询获准外部渠道窗口最近消息（含未 `@` 内容，不消费事件）及按当次返回的内存 `attachment_ref` 下载附件（支持普通图片与文件原件拉取看图，不传 URL/裸 `fileId`；结果 `unknown` 查原记录不换引用重下，仅明确失败传原 `expected_operation_id` + `retry_failed: true` 重试）；支持引用回复 4 小时热池、多条连续引用全量转发，以及群聊精确命中已登记 bot 原消息且通过授权校验时免 `@`（普通群聊约束不变）。
 - `communication_manage_channel_binding`：按代次 `bind`/`get`/`list`/`remove` 获准聊天窗口；`bind`/`remove` 前先 `get` 拿准 `generation`（未登记 `binding: null` 传 `0`，含 `deleted: true` 墓碑或更新自身须传当前 `generation`，遇冲突不强抢）；必核 `capture` 为 `consumer_enabled: true`、`status: "ready"`、`native_status: "open"` 且无 `gap`/`last_error` 才算采集就绪（`remove` 必传准确 `expected_generation` 并核实变 `"closed"`）。
-- **多机实证与未上线边界（严禁混写未验能力）**：各机按本机真机实证区分「当前会话已验通的本地入口能力」与「下次登录自启、机内点对点主动投递等独立后续项」；跨机交付严格排除他机专用本地代理脚本；经核心读完整历史、跨端全文搜、经核心切模型及未配置外部渠道均未上线，外部入站、跨机快照与跨机/他端冒名防线不变。
+- **多机实证与未上线边界（严禁混写未验能力）**：各机严格区分「历史验证实证」与「现役实际启用状态」——分别列明当前会话已生效的本地入口与已留存互通范围、已登记但待下次自然重登验实的登录自启任务，以及未启用常驻跨机板/附件同步、机内其他宿主接收、新分配跨机配对等独立后续项（切勿为对齐文档去改运行态或擅启同步，他机在用说明未实核前不推断已改）；跨机交付严格排除他机专用本地代理脚本；经核心读完整历史、跨端全文搜、经核心切模型及未配置外部渠道均未上线，外部入站、跨机快照与跨机/他端冒名防线不变。
 
 ### 2. 五条发信防坑铁律
 1. **真实四字段 `caller`**：每次必传当前会话真实 `{machine_id, host: "antigravity", surface: "desktop", conversation_id: "<当前真实ID>"}`，不用 `"*"` 或借用他线身份。
