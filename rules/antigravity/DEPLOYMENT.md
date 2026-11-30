@@ -17,7 +17,7 @@ Antigravity 2.0（`oneharness` 架构）对规则文件有两道硬性限制：
 | `components/neutral.template.md` | 通用中性工程搭档版头部、专题入口表与第一节清晰沟通/反模式 | 由 `Build-AntigravityRulesProfile.ps1` 按清单拼装 |
 | `components/core.template.md` | 共享核心第二至第七节（中性底稿：近况、`update_steps`、调度、多模态原生直读、工具路由） | 由构建脚本按 `audienceMode` 渲染为 `GEMINI.md` 后半段 |
 | `GEMINI.template.md` | `%USERPROFILE%\.gemini\GEMINI.md`（单文件手工兼容镜像） | 与 `Build-AntigravityRulesProfile.ps1 -Profile catgirl -KeepTemplatePlaceholders` 输出逐字节一致；替换 `<USER>` 后须严格 **`< 24,000 bytes`** |
-| `guidance/engineering-workflow.template.md` | `%USERPROFILE%\.gemini\guidance\engineering-workflow.md` | 复杂/跨阶段工程开工与恢复前按需读取（`< 24,000 bytes`） |
+| `guidance/engineering-workflow.template.md` | `%USERPROFILE%\.gemini\guidance\engineering-workflow.md` | 十几分钟起步持续任务、协作大任务、双端配对或安排独立双审前按需读取（`< 24,000 bytes`） |
 | `guidance/communication-bridges.template.md` | `%USERPROFILE%\.gemini\guidance\communication-bridges.md` | 调 `communication-core`、跨端协同与外部 IM 回信前按需读取（`< 24,000 bytes`） |
 | `guidance/design-writing.template.md` | `%USERPROFILE%\.gemini\guidance\design-writing.md` | 前端、3D、海报、PPT、正式文书创作前按需读取（中性底稿） |
 | `guidance/web-visual.template.md` | `%USERPROFILE%\.gemini\guidance\web-visual.md` | 多模态原生直读（图/视频/音频/大 PDF 切页）、浏览器交互、登录墙与 `file://` 预览前按需读取 |
@@ -76,4 +76,4 @@ Get-ChildItem -LiteralPath $PreviewDir -Recurse -File | Select-Object FullName, 
    - **双机角色标记（多机用户必配）**：若同时维护开发机（`development`）与训练机（`training`），安装后请在各自机器的 `%USERPROFILE%\.gemini\GEMINI.md` 第七节及仓库外的 `%USERPROFILE%\.gemini\guidance\personal-care.local.md` 中明确标出本机 `local_role`（使助手清楚自己是「开发机的反重力」还是「训练机的反重力」，并在 Git 提交时分别使用 `[Antigravity/dev]` 与 `[Antigravity/training]` 正交双标，不混用署名）。后续若训练机需增加条件式训练监督规则，建议独立存为 `guidance\training-machine.md` 并配对应变体清单按需读取，不覆盖跨机共享的核心组件。
    - **风格切换与模型/MCP 列表**：随时可通过重跑 `Install-AntigravityRulesProfile.ps1 -Profile catgirl|neutral` 无损切换猫娘版与中性版（旧版自动备份，私有 `.local.md` 原样保留）；并按实际订阅与 `templates/config.antigravity.example.json` 调整可用模型档位与 MCP 服务（未配 `exa` 时自动降级 `search_web`；启用 `communication-core` 时在私有门面配置登记宿主统一连接或会话绑定）。
 2. **生效验证**：
-   - 保存后在 Antigravity 2.0 新开一条对话（无需重启宿主），用一个纯只读小问题验证：让助手确认已注入 `GEMINI.md`（2.0 双版本模块化版），复述第〇节人味/常识与真解决问题元原则、本机机器角色（若已配置 `development` / `training`）与「自己维护仓默认直推、外部 IM 看情况自然决定」的常识原则、真实验收反形式主义红线、单文件 `24,000 bytes` 预算线与呼吸余量、`call_mcp_tool` `10 KiB` 落盘与 `communication-core` 十三工具（含个人/共有通讯录与交流板，按连接 Schema）硬契约、`update_steps` 与 `schedule` 防断收口、Gemini `read_file` 原生多模态直读与超大 PDF `PyMuPDF`/`150 DPI` 规范，以及压缩双锚点原文回读与 `USER_INPUT` 代理封套甄别。
+   - 保存后在 Antigravity 2.0 新开一条对话（无需重启宿主），用一个纯只读小问题验证：让助手确认已注入 `GEMINI.md`（2.0 双版本模块化版），复述第〇节人味/常识、双端节奏主心骨与真解决问题元原则、本机机器角色（若已配置 `development` / `training`）与「自己维护仓默认直推、外部 IM 看情况自然决定」的常识原则、有效尺子与真实验收红线、三档有数双审触发与「默认预设存在具体问题、独立直读原件」对抗要求、近况出窗归档至 `近况归档/` 与压缩后必读近期纯净原文及一手原件、单文件 `24,000 bytes` 预算线与呼吸余量、`call_mcp_tool` `10 KiB` 落盘与 `communication-core` 十三工具硬契约、`update_steps` 与 `schedule` 防断收口、Gemini `read_file` 原生多模态直读与超大 PDF `PyMuPDF`/`150 DPI` 规范，以及 `USER_INPUT` 代理封套甄别。
