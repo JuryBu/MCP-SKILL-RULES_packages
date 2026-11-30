@@ -32,6 +32,25 @@ function Assert-Guidance {
     $agentsText = Get-Content -LiteralPath $agentsPath -Raw -Encoding UTF8
     $engineeringText = Get-Content -LiteralPath (Join-Path $Root "guidance\engineering-workflow.md") -Raw -Encoding UTF8
     $bridgeText = Get-Content -LiteralPath (Join-Path $Root "guidance\communication-bridges.md") -Raw -Encoding UTF8
+    Assert-Contains $bridgeText "communication_contacts" "$Profile communication contacts guidance"
+    Assert-Contains $bridgeText "communication_board" "$Profile communication board guidance"
+    if ($bridgeText.Contains([regex]::Unescape('\u677f\u7684\u79c1\u6709\u8fde\u63a5\u6309\u72ec\u7acb\u6388\u6743'))) {
+        throw "$Profile retained the retired private-only communication board instruction"
+    }
+    if ($bridgeText.Contains([regex]::Unescape('\u6bcf\u6b21\u8c03\u7528\u663e\u5f0f\u586b\u5199\u5f53\u524d\u8c03\u7528\u8005'))) {
+        throw "$Profile retained the retired four-required-caller-fields instruction"
+    }
+    $privatePathPattern = '(?im)(?:\b[A-Z]:[\\/](?![<%])|~[\\/]+\.codex[\\/]+workstate[\\/])'
+    $trainingGuidePath = Join-Path $Root "guidance\training-machine.md"
+    $publicCommunicationGuidance = @($bridgeText)
+    if (Test-Path -LiteralPath $trainingGuidePath -PathType Leaf) {
+        $publicCommunicationGuidance += Get-Content -LiteralPath $trainingGuidePath -Raw -Encoding UTF8
+    }
+    foreach ($guideText in $publicCommunicationGuidance) {
+        if ($guideText -match $privatePathPattern) {
+            throw "$Profile contains a private path in public communication guidance"
+        }
+    }
     $maintenanceText = Get-Content -LiteralPath (Join-Path $Root "guidance\maintenance-upgrades.md") -Raw -Encoding UTF8
     Assert-Contains $maintenanceText ([regex]::Unescape('\u53cc\u673a\u4efb\u52a1\u6309\u672c\u673a\u903b\u8f91\u89d2\u8272\u67e5\u5bf9\u5e94\u624b\u518c\uff1a\u5f00\u53d1\u673a\u8bfb development-machine.md\uff0c\u8bad\u7ec3\u673a\u8bfb training-machine.md')) "$Profile maintenance handbook routing by machine role"
     Assert-Contains $engineeringText ([regex]::Unescape('\u6709\u4e0d\u4f9d\u8d56\u56de\u5305\u7684\u5de5\u4f5c\u65f6\uff0c\u6d3e\u53d1\u65f6\u5728\u539f\u8ba1\u5212\u8bb0\u597d\u4e3b\u7ebf\u8d1f\u8d23\u7684\u4e0b\u4e00\u9879\uff0c\u6d3e\u51fa\u540e\u63a5\u7740\u505a\u3002')) "$Profile independent main work while reviewers run"
