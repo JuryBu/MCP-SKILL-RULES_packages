@@ -226,7 +226,7 @@ export async function createFileBundleOneBot({
 
   async function readQuota(route, { signal } = {}) {
     const raw = await callGroupFiles(route, "quota", "get_group_file_system_info", { group_id: route.groupId }, signal);
-    let fileCount = unsigned(raw?.file_count);
+    const fileCount = unsigned(raw?.file_count);
     let usedBytes = unsigned(raw?.used_space);
     const folderId = pinnedFolderId(route);
     if (!(usedBytes > 0) && (fileCount > 0 || folderId)) {
@@ -249,7 +249,6 @@ export async function createFileBundleOneBot({
             for (const f of rootListing.identities) merged.set(f.id, f);
             for (const f of scoped.identities) merged.set(f.id, f);
             usedBytes = unsigned([...merged.values()].reduce((sum, file) => sum + file.bytes, 0));
-            if (fileCount !== null) fileCount = Math.max(fileCount, merged.size);
           }
         } else {
           const loose = parseLooseRootInventory(rawRoot);
@@ -259,7 +258,6 @@ export async function createFileBundleOneBot({
             const merged = new Map(loose.byId);
             for (const f of scoped.identities) merged.set(f.id, f);
             usedBytes = unsigned([...merged.values()].reduce((sum, file) => sum + file.bytes, 0));
-            if (fileCount !== null) fileCount = Math.max(fileCount, merged.size);
           }
         }
       }

@@ -423,14 +423,29 @@ test("共用固定群根目录超 1500 旧档且 used_space=0 时，专属子目
       busid: 102,
     });
   }
+  let serverFileCount = 1500;
+  for (let i = 0; i < 4; i += 1) {
+    const expired = {
+      file_id: `expired-owned-${i}`,
+      file_name: `ncr-expired-${i}.ncp`,
+      file_size: 256,
+      uploader: route.selfQqId,
+      busid: 102,
+    };
+    sample.scopedFiles.push(expired);
+    await sample.remember(expired, { originalRoute: sharedRoute, age: 7_200_000 + i * 1000 });
+  }
   sample.settings.beforeCall = (action) => {
     if (action === "get_group_file_system_info") {
       return {
-        file_count: 1498,
+        file_count: serverFileCount,
         limit_count: 10000,
         used_space: 0,
         total_space: 10_737_418_240,
       };
+    }
+    if (action === "delete_group_file") {
+      serverFileCount -= 1;
     }
     return undefined;
   };
@@ -439,25 +454,40 @@ test("共用固定群根目录超 1500 旧档且 used_space=0 时，专属子目
   const offer = { name: "ncr-pinned-over-1500.ncp", bytes: 17 };
   const adapter = await sample.adapter();
 
-  // 1) readQuota 不因根目录 1720 旧档超 1500 抛 RELAY_FILE_LIST_UNKNOWN 或返回 usedBytes=null，且保守取较大文件数
+  // 1) readQuota 保留权威 get_group_file_system_info.file_count(1500)，不因根目录 1720 旧档炸 RELAY_FILE_LIST_UNKNOWN
   const quota = await adapter.readQuota(sharedRoute);
   assert.equal(quota.fileCapacity, 10000);
-  assert.equal(quota.fileCount, 1720);
-  assert.equal(quota.usedBytes, 1720 * 100);
+  assert.equal(quota.fileCount, 1500);
+  assert.equal(quota.usedBytes, 1720 * 100 + 4 * 256);
   assert.equal(quota.totalBytes, 10_737_418_240);
 
-  // 2) 上传到专属子目录与 findUpload/inspectFile 不受根目录 1720 旧档阻塞
+  // 2) 在 1500 真实上限满载时，createFileBundleCapacity 自动回收专属目录过期旧包腾出 reserveFiles=2 余量，不碰根目录 1720 旧档
+  const capacity = createFileBundleCapacity({
+    localMachine: "development",
+    journal: sample.journal,
+    provider: adapter,
+    routeAuthorized: sample.routeAuthorized,
+    limits: { maxUploads: 1500, maxUploadBytes: 16 * 1024 * 1024, reserveFiles: 2, retentionMs: 3_600_000, cleanupBatch: 4 },
+    now: () => epoch,
+  });
+  const ensured = await capacity.ensureSpace(offer, sharedRoute);
+  assert.equal(ensured.status, "ready");
+  assert.equal(ensured.headroom, true);
+  assert.equal(ensured.reclaimed.length, 3);
+  assert.equal(serverFileCount, 1497);
+  assert.equal(sample.scopedFiles.length, 1);
+  assert.equal(sample.files.length, 1720);
+
+  // 3) 腾出余量后上传到专属子目录与 findUpload/inspectFile/removeConfirmedFile 全部畅通
   const uploaded = await adapter.upload(offer, sharedRoute, file);
   assert.equal(uploaded.status, "sent");
   assert.equal(uploaded.file.id, "expected-file-id");
   const found = await adapter.findUpload(offer, sharedRoute, route.selfQqId);
   assert.equal(found.status, "sent");
   assert.equal(found.file.id, "expected-file-id");
-
-  // 3) 回收删除专属子目录旧包并 inspectAbsence 仍能准确核实 removed，不碰根目录 1720 旧档
   const removed = await adapter.removeConfirmedFile(sharedRoute, uploaded.file);
   assert.deepEqual(removed, { status: "removed" });
-  assert.equal(sample.scopedFiles.length, 0);
+  assert.equal(sample.scopedFiles.length, 1);
   assert.equal(sample.files.length, 1720);
 
   // 4) 安全防线不变：若群内出现其他未核实非空子目录，readQuota 与 inspectAbsence 仍必须返回 null
