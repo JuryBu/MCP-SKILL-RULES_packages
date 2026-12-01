@@ -255,7 +255,10 @@ export function attachCoreRelay(core, configuration, machineProviders) {
       const group = grouped.get(peer.machine_id) ?? { members: [], reference: null };
       if (envelope.in_reply_to) {
         const originalRoute = acknowledgements.inboundRoute(envelope.in_reply_to);
-        if (!message.source_identity_verified || !originalRoute || originalRoute.from_machine !== peer.machine_id ||
+        if (!message.source_identity_verified) {
+          throw new CoreError("forbidden", "当前共享入口暂不支持跨机引用 in_reply_to，请省略 in_reply_to 直接发送");
+        }
+        if (!originalRoute || originalRoute.from_machine !== peer.machine_id ||
           originalRoute.target_key !== identityKey(envelope.caller) || group.reference) throw forbidden();
         const original = { relay_key: originalRoute.reply_relay_key, group_id: originalRoute.reply_group_id,
           route_generation: originalRoute.reply_route_generation };

@@ -2930,7 +2930,7 @@ export class BoardSyncCoordinator {
     }
     const isNewerState = !localBoard || incomingStateVersion > localBoard.state_version;
     const canAckMeta = payload.members_included !== false;
-    let enqueuedDissolvedCount = 0;
+    const enqueuedDissolvedRecords = [];
 
     if (isNewerState && typeof this.#store.upsertBoardFromRemote === "function") {
       const guarded = this.#buildGuardedUpsertInput({
@@ -2984,7 +2984,7 @@ export class BoardSyncCoordinator {
             const memberId = parseStrictIdentity4(member);
             if (!memberId) continue;
             const memberKey = member.member_key ?? identityKey(memberId);
-            this.#store.enqueueNotification({
+            const dissolvedRecord = {
               dedupe_key: `dissolved:${boardId}:${incomingArchiveVersion}:${memberKey}`,
               board_id: boardId,
               member_key: memberKey,
@@ -3000,9 +3000,10 @@ export class BoardSyncCoordinator {
                 archive_reason: "manual_dissolve",
                 dissolved_by_key: dissolvedByKey,
               }),
-              nowIso,
-            });
-            enqueuedDissolvedCount += 1;
+              retry_count: 0,
+            };
+            this.#store.enqueueNotification({ ...dissolvedRecord, nowIso });
+            enqueuedDissolvedRecords.push(dissolvedRecord);
           }
         } catch (error) {
           if (isTransientStorageError(error)) {
@@ -3020,10 +3021,14 @@ export class BoardSyncCoordinator {
         }
       }
 
-      // 客机高优解散提醒实时送达（捕获错转 onError，不阻断 ACK）
-      if (enqueuedDissolvedCount > 0 && !this.#closed && typeof this.#engine?.localNotifyTick === "function") {
+      // 客机高优解散提醒定向送达（不绕锁、不误扫全库 poll_digest，捕获错转 onError，不阻断 ACK）
+      if (enqueuedDissolvedRecords.length > 0 && !this.#closed) {
         try {
-          await this.#engine.localNotifyTick({ signal: this.#lifecycleAbort.signal });
+          if (typeof this.#engine?.deliverNotificationsByRecords === "function") {
+            await this.#engine.deliverNotificationsByRecords(enqueuedDissolvedRecords, { signal: this.#lifecycleAbort.signal });
+          } else if (typeof this.#engine?.localNotifyTick === "function") {
+            await this.#engine.localNotifyTick({ signal: this.#lifecycleAbort.signal });
+          }
         } catch (error) {
           this.#onError(error);
         }

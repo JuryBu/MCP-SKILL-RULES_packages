@@ -321,11 +321,17 @@ class HostReplyPacer {
 
 export class CommunicationCore {
   #boardEntry;
+  #boardNotifyAuthorized = false;
 
   constructor({ store, targets, principals, adapters, replyForwarding = [], conversationRoutes = [], channelWindows = [], ownerWindowSources = [], downloadLedger, channelDownloadFailure = false, statusProvider, hostContentProvider, automaticReplyForwarding = [], autoCompleteOnReply = false, now = () => Date.now(), deliveryTimeoutMs = 5000, maxConcurrent = 2, qqReplyRecentMs = QQ_REPLY_RECENT_MS }) {
     this.store = store;
     this.targets = targets ?? [];
     this.principals = principals ?? [];
+    for (const principal of registryValues(this.principals)) {
+      if (principal?.id === "system:board-notifier" || (typeof principal?.id === "string" && principal.id.startsWith("relay-peer:"))) {
+        throw new CoreError("invalid_config", "来源标识不得使用核心保留前缀");
+      }
+    }
     this.adapters = adapters ?? {};
     this.directory = conversationRoutes.length ? new ConversationDirectory({ store, targets: registryValues(this.targets), routes: conversationRoutes }) : null;
     this.statusProvider = statusProvider;
@@ -467,6 +473,7 @@ export class CommunicationCore {
     };
     const entry = { invoke, allowed, detach, signal: lifetime.signal, pending: new Set() };
     this.#boardEntry = entry;
+    this.#boardNotifyAuthorized = true;
     return detach;
   }
 
@@ -656,7 +663,7 @@ export class CommunicationCore {
     }
   }
 
-  async start() {
+  async start({ deferDispatch = false } = {}) {
     this.assertOpen();
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
@@ -674,7 +681,7 @@ export class CommunicationCore {
       this.recoverReplyForwards();
       this.bootstrapRecentQqDeliveries();
       this.started = true;
-      this.dispatchPending().catch(() => {});
+      if (!deferDispatch) this.dispatchPending().catch(() => {});
       return { started: true };
     })();
     return this.startPromise;
@@ -1020,7 +1027,7 @@ export class CommunicationCore {
         ...(relayIngress?.sourceVerified === true ||
           (principal.shared_facade_request !== true && principal.address_book_identity_bound === true && principal.caller_scope == null)
           ? { source_identity_verified: true } : {}),
-        ...(relayIngress ? { relay_inbound: true } : {}),
+        ...(relayIngress && relayIngress.relayInbound !== false ? { relay_inbound: true } : {}),
         envelope,
         ...(batchMeta ? { batch_meta: copy(batchMeta) } : {}),
         ...(replyForwardBinding ? { reply_forward_binding: copy(replyForwardBinding) } : {}),
@@ -1237,6 +1244,210 @@ export class CommunicationCore {
     } finally { clearTimeout(timer); }
     return { deliveries: rows.map(row => ({ local_message_id: row.message_id, target_key: row.target_key,
       origin_message_id: row.origin_message_id, delivery_status: this.store.getDelivery(row.delivery_id)?.status ?? "unknown" })) };
+  }
+
+  async deliverLocalBoardNotification({ localMachineId, boardId, member, dedupeKey, text, signal } = {}) {
+    if (this.closed || signal?.aborted) {
+      return { accepted: false, reason: this.closed ? "core_closed" : "aborted" };
+    }
+    if (!this.#boardEntry || !this.#boardNotifyAuthorized) {
+      return { accepted: false, reason: "board_unavailable" };
+    }
+    const allowedHosts = new Set(["antigravity", "codex", "windsurf"]);
+    const boardIdRe = /^[a-z0-9][a-z0-9_-]{0,127}$/u;
+    const maxAttempts = 12;
+    let targetMember;
+    let safeBoardId;
+    let safeMachineId;
+    let baseDedupeKey;
+    try {
+      safeMachineId = requireText(localMachineId, "localMachineId", 128);
+      safeBoardId = requireText(boardId, "boardId", 128);
+      targetMember = normalizeIdentity(member);
+      baseDedupeKey = requireText(dedupeKey, "dedupeKey", 112);
+      requireText(text, "text", 16384);
+    } catch {
+      return { accepted: false, reason: "invalid_input" };
+    }
+    if (
+      !boardIdRe.test(safeBoardId)
+      || targetMember.machine_id !== safeMachineId
+      || (this.addressBookMachineId && safeMachineId !== this.addressBookMachineId)
+      || !allowedHosts.has(targetMember.host)
+    ) {
+      return { accepted: false, terminal: true, reason: "unsupported_target" };
+    }
+    const callerIdentity = normalizeIdentity({
+      machine_id: safeMachineId,
+      host: "board",
+      surface: "system",
+      conversation_id: safeBoardId,
+    });
+    const sourceKey = identityKey(callerIdentity);
+    const principal = {
+      id: "system:board-notifier",
+      identity: callerIdentity,
+      allowed_targets: [],
+      allowed_target_scopes: [{
+        machine_id: targetMember.machine_id,
+        host: targetMember.host,
+        surface: targetMember.surface,
+      }],
+      origin_kinds: ["agent_message"],
+    };
+
+    // 检查历史尝试链：严守不重投已送达/在途/未知消息；仅对确定未发出的终态推进新尝试槽位，防永久死锁
+    let selectedDedupeKey = baseDedupeKey;
+    let latestExisting = null;
+    let latestDelivery = null;
+    let existingAttempts = 0;
+    try {
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const candidateKey = attempt === 1 ? baseDedupeKey : `${baseDedupeKey}:a${attempt}`;
+        const found = this.store.findMessageByDedupe(sourceKey, candidateKey);
+        if (!found) {
+          selectedDedupeKey = candidateKey;
+          break;
+        }
+        existingAttempts = attempt;
+        latestExisting = found;
+        latestDelivery = this.store.getDeliveryForMessage(found.message_id);
+      }
+    } catch (error) {
+      return { accepted: false, reason: error instanceof CoreError ? error.code : "store_error" };
+    }
+
+    if (latestExisting) {
+      const latestStatus = latestDelivery?.status ?? "unknown";
+      if (latestStatus === "accepted") {
+        return {
+          accepted: true,
+          message_id: latestExisting.message_id,
+          ...(latestDelivery?.delivery_id ? { delivery_id: latestDelivery.delivery_id } : {}),
+          delivery_status: "accepted",
+          duplicate: true,
+        };
+      }
+      if (latestStatus === "prepared" || latestStatus === "dispatching" || latestStatus === "unknown") {
+        if (latestStatus === "prepared" && latestDelivery?.delivery_id && !this.closed) {
+          this.enqueue(latestDelivery.delivery_id).catch(error => { this.backgroundError = error; });
+        }
+        return {
+          accepted: false,
+          pending: true,
+          message_id: latestExisting.message_id,
+          ...(latestDelivery?.delivery_id ? { delivery_id: latestDelivery.delivery_id } : {}),
+          delivery_status: latestStatus,
+          duplicate: true,
+        };
+      }
+      const definiteUnsent = (latestStatus === "failed_before_send" || latestStatus === "expired" || latestStatus === "unsupported")
+        && latestDelivery?.evidence?.evidence?.request_sent !== true;
+      if (!definiteUnsent) {
+        return {
+          accepted: false,
+          terminal: true,
+          message_id: latestExisting.message_id,
+          ...(latestDelivery?.delivery_id ? { delivery_id: latestDelivery.delivery_id } : {}),
+          delivery_status: latestStatus,
+          duplicate: true,
+          reason: "ambiguous_terminal_state",
+        };
+      }
+      if (existingAttempts >= maxAttempts) {
+        return {
+          accepted: false,
+          terminal: true,
+          message_id: latestExisting.message_id,
+          ...(latestDelivery?.delivery_id ? { delivery_id: latestDelivery.delivery_id } : {}),
+          delivery_status: latestStatus,
+          duplicate: true,
+          reason: "max_attempts_exceeded",
+        };
+      }
+    }
+
+    let persisted;
+    try {
+      const direct = this.#prepareOutgoing(null, {
+        caller: callerIdentity,
+        target: targetMember,
+        origin: { kind: "agent_message", channel: "board_notification", source_ref: safeBoardId },
+        dedupe_key: selectedDedupeKey,
+        text,
+        delivery_policy: "next_model_boundary",
+        reply_required: false,
+        ...(targetMember.host === "codex" ? { message_visibility: "hidden" } : {}),
+      }, undefined, { principal, sourceVerified: false, relayInbound: false });
+      persisted = this.transaction(append => {
+        const record = direct.persist(append);
+        const delivery = this.store.getDeliveryForMessage(record.message_id);
+        return { ...record, delivery_id: delivery?.delivery_id ?? record.delivery_id };
+      });
+    } catch (error) {
+      return {
+        accepted: false,
+        reason: error instanceof CoreError ? error.code : "prepare_failed",
+      };
+    }
+
+    const canListenAbort = typeof signal?.addEventListener === "function" && typeof signal?.removeEventListener === "function";
+    if (!persisted.duplicate && persisted.delivery_id && !this.closed) {
+      const task = this.enqueue(persisted.delivery_id).catch(error => {
+        this.backgroundError = error;
+      });
+      let timer;
+      let onAbort;
+      try {
+        await Promise.race([
+          task,
+          new Promise(resolve => {
+            timer = setTimeout(resolve, 200);
+            if (canListenAbort) {
+              if (signal.aborted) {
+                resolve();
+                return;
+              }
+              onAbort = () => resolve();
+              signal.addEventListener("abort", onAbort, { once: true });
+            }
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        if (canListenAbort && onAbort) signal.removeEventListener("abort", onAbort);
+      }
+    }
+
+    if (this.closed) {
+      return { accepted: false, reason: "core_closed" };
+    }
+    let delivery;
+    try {
+      delivery = this.store.getDeliveryForMessage(persisted.message_id);
+    } catch (error) {
+      return { accepted: false, reason: error instanceof CoreError ? error.code : "store_closed" };
+    }
+    const status = delivery?.status ?? "unknown";
+    if (status === "accepted") {
+      return {
+        accepted: true,
+        message_id: persisted.message_id,
+        ...(delivery?.delivery_id ? { delivery_id: delivery.delivery_id } : {}),
+        delivery_status: "accepted",
+        duplicate: Boolean(persisted.duplicate),
+      };
+    }
+    const isPending = status === "prepared" || status === "dispatching" || status === "unknown";
+    return {
+      accepted: false,
+      ...(isPending ? { pending: true } : {}),
+      message_id: persisted.message_id,
+      ...(delivery?.delivery_id ? { delivery_id: delivery.delivery_id } : {}),
+      delivery_status: status,
+      duplicate: Boolean(persisted.duplicate),
+      ...(signal?.aborted ? { reason: "aborted" } : {}),
+    };
   }
 
   recordRelayedProcessing(messageId, { processing, sequence }) {
@@ -1497,7 +1708,26 @@ export class CommunicationCore {
     const target = this.target(message.envelope.target.binding_id);
     if (message.relay_inbound && !this.remoteRelay) throw new CoreError("target_not_found", "跨机原授权入口尚未接回");
     const relayPrincipal = message.relay_inbound ? this.remoteRelay.inboundPrincipal(message.envelope.caller, target) : null;
-    const principal = relayPrincipal ?? windowPrincipal ?? forwarded ?? this.principal({ principal_id: message.principal_id }, message.envelope.caller);
+    const isBoardNotify = message.principal_id === "system:board-notifier"
+      && !message.relay_inbound
+      && message.envelope.origin.kind === "agent_message"
+      && message.envelope.origin.channel === "board_notification"
+      && message.envelope.caller.host === "board"
+      && message.envelope.caller.surface === "system"
+      && message.envelope.caller.conversation_id === message.envelope.origin.source_ref
+      && /^[a-z0-9][a-z0-9_-]{0,127}$/u.test(message.envelope.caller.conversation_id)
+      && message.envelope.caller.machine_id === target.machine_id
+      && (!this.addressBookMachineId || message.envelope.caller.machine_id === this.addressBookMachineId)
+      && ["antigravity", "codex", "windsurf"].includes(target.host)
+      && this.#boardNotifyAuthorized === true;
+    const boardNotifyPrincipal = isBoardNotify ? {
+      id: "system:board-notifier",
+      identity: normalizeIdentity(message.envelope.caller),
+      allowed_targets: [],
+      allowed_target_scopes: [{ machine_id: target.machine_id, host: target.host, surface: target.surface }],
+      origin_kinds: ["agent_message"],
+    } : null;
+    const principal = relayPrincipal ?? windowPrincipal ?? forwarded ?? boardNotifyPrincipal ?? this.principal({ principal_id: message.principal_id }, message.envelope.caller);
     if (ownerReply && !forwarded) {
       const rules = this.replyForwarding.filter(rule => rule.principal_id === principal.id);
       const sender = message.forward_of?.native_source?.event?.sender_id;
@@ -1958,6 +2188,7 @@ export class CommunicationCore {
     if (!isReplyObservableDelivery(delivery)) return null;
     const message = this.store.getMessage(delivery.message_id);
     if (!message) return null;
+    if (message.principal_id === "system:board-notifier" || message.envelope?.origin?.channel === "board_notification") return null;
     let target;
     try {
       target = this.currentDispatchTarget(message, delivery);
@@ -2446,6 +2677,7 @@ export class CommunicationCore {
       await boardDrain;
       await Promise.allSettled([this.replyPollPromise, ...this.replyInvocations]);
       await this.drain();
+      this.#boardNotifyAuthorized = false;
       return { closed: true };
     })();
     return this.closePromise;

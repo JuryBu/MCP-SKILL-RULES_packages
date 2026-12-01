@@ -28,6 +28,7 @@ import { createWindsurfDesktopStatusReader } from "./windsurf-desktop-status.mjs
 import { WindowIngressController } from "./window-ingress.mjs";
 import { CORE_RELAY_ADAPTER, attachCoreRelay, prepareCoreRelay } from "./core-relay-bridge.mjs";
 import { isAuthorizedBoardPrincipal, LOCAL_MODEL_HOSTS, restrictBoardRelayDispatcher } from "./board-entry-contract.mjs";
+import { createCoreBoardLocalNotifier } from "./board-local-notifier.mjs";
 
 const MAX_ENTRIES = 256;
 const IDENTITY_FIELDS = ["machine_id", "host", "surface", "conversation_id"];
@@ -251,6 +252,7 @@ async function readConfiguration(configPath) {
       assertExactKeys(entry, ["id", "token", "identity", "allowed_targets", "origin_kinds", "channel_component", "caller_scope", "allowed_target_scopes", "allowed_channel_reads", "allowed_channel_downloads", "allowed_host_lists", "allowed_host_snapshots", "address_book_identity_bound"], "连接授权");
       assertExactKeys(entry.identity, IDENTITY_FIELDS, "来源对话身份");
       const id = requireText(entry.id, "principal.id", 128);
+      if (id === "system:board-notifier" || id.startsWith("relay-peer:")) throw invalidConfiguration();
       const token = requireText(entry.token, "principal.token", 4096);
       if (!/^[A-Za-z0-9._~+/-]+=*$/.test(token) || principalIds.has(id) || tokens.has(token)) throw invalidConfiguration();
       principalIds.add(id);
@@ -344,10 +346,14 @@ async function readConfiguration(configPath) {
 function prepareBoardRuntimeOptions(value, configuration, directory, relayConfiguration) {
   if (value === undefined) return null;
   assertExactKeys(value, ["enabled", "open", "principalIds", "superAdminIdentities", "allowedUploadRoots", "peerMachineIds", "fileBundlePeers",
-    "notifyLocalMember", "syncIntervalMs", "notifyIntervalMs"], "私有交流板配置");
+    "notifyLocalMember", "autoNotifyLocalMembers", "syncIntervalMs", "notifyIntervalMs"], "私有交流板配置");
   if (value.enabled === false) return null;
+  const autoNotifyLocalMembers = value.autoNotifyLocalMembers === undefined ? false : value.autoNotifyLocalMembers;
   if (value.enabled !== true || (value.open !== undefined && typeof value.open !== "function") ||
-    (value.notifyLocalMember !== undefined && typeof value.notifyLocalMember !== "function") || !configuration.addressBook) throw invalidConfiguration();
+    (value.notifyLocalMember !== undefined && typeof value.notifyLocalMember !== "function") ||
+    typeof autoNotifyLocalMembers !== "boolean" ||
+    (autoNotifyLocalMembers && value.notifyLocalMember !== undefined) ||
+    !configuration.addressBook) throw invalidConfiguration();
   const principalIds = uniqueTextList(value.principalIds, "交流板连接授权", MAX_ENTRIES, 1, 128);
   if (principalIds.some(id => !configuration.principals.some(principal => principal.id === id &&
     isAuthorizedBoardPrincipal(principal, configuration.localMachineId)))) throw invalidConfiguration();
@@ -373,14 +379,15 @@ function prepareBoardRuntimeOptions(value, configuration, directory, relayConfig
     allow_file_bundle: fileBundlePeers.has(id) && relayConfiguration?.transport.bundleEnabled !== false &&
       typeof relayConfiguration?.transport.sendBundle === "function",
   })]));
+  const hasLocalNotifier = typeof value.notifyLocalMember === "function" || autoNotifyLocalMembers;
   const syncIntervalMs = value.syncIntervalMs === undefined ? undefined : requireInteger(value.syncIntervalMs, "交流板同步间隔", 10, 3_600_000);
-  const notifyIntervalMs = value.notifyIntervalMs === undefined ? (peerMachines.length > 0 && !value.notifyLocalMember ? 0 : undefined) :
+  const notifyIntervalMs = value.notifyIntervalMs === undefined ? (peerMachines.length > 0 && !hasLocalNotifier ? 0 : undefined) :
     requireInteger(value.notifyIntervalMs, "交流板提醒间隔", 0, 3_600_000);
   if (notifyIntervalMs > 0 && notifyIntervalMs < 10) throw invalidConfiguration();
   return { open: value.open, principalIds, privateRoot: directory, boardRoot: join(directory, "boards"),
     superAdminIdentities: Object.freeze(superAdminIdentities), allowedUploadRoots: Object.freeze(allowedUploadRoots),
     peerMachines: Object.freeze(peerMachines), peerCapabilitiesProvider: id => peerCapabilities.get(id) ?? null,
-    notifyLocalMember: value.notifyLocalMember, syncIntervalMs, notifyIntervalMs };
+    notifyLocalMember: value.notifyLocalMember, autoNotifyLocalMembers, syncIntervalMs, notifyIntervalMs };
 }
 
 export async function startLiveFromConfig({ configPath, stateDir, endpointFile, onError = () => {}, factories = {}, recoverTerminated = false, relay, boards }) {
@@ -625,7 +632,7 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
       relayBridge = attachCoreRelay(core, relayConfiguration, machineProviders);
       adapters.set(CORE_RELAY_ADAPTER, relayBridge.adapter);
     }
-    await core.start();
+    await core.start({ deferDispatch: Boolean(boardConfiguration) });
     if (configuration.ownerWindowSources.length) {
       if (typeof core.ingestOwnerWindowEvent !== "function") throw new CoreError("startup_failed", "窗口事件接纳依赖尚未就绪");
       windowIngress = new WindowIngressController({
@@ -641,8 +648,10 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
     }
     if (boardConfiguration) {
       const { open, principalIds, privateRoot, boardRoot, allowedUploadRoots, superAdminIdentities,
-        peerMachines, peerCapabilitiesProvider, notifyLocalMember, syncIntervalMs, notifyIntervalMs } = boardConfiguration;
+        peerMachines, peerCapabilitiesProvider, notifyLocalMember, autoNotifyLocalMembers, syncIntervalMs, notifyIntervalMs } = boardConfiguration;
       const openBoards = open ?? (await import("./board-sync.mjs")).openBoardRuntime;
+      const effectiveNotifyLocalMember = notifyLocalMember
+        ?? (autoNotifyLocalMembers ? createCoreBoardLocalNotifier({ core, localMachineId }) : null);
       boardRuntime = await openBoards({
         localMachineId, privateRoot, boardRoot, superAdminIdentities, allowedUploadRoots,
         openStore: create => store.openBoardStore(create, { privateRoot, allowedUploadRoots, now: () => core.nowMs() }),
@@ -654,13 +663,14 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
         }),
         relayDispatcher: restrictBoardRelayDispatcher(relayBridge?.dispatcher, peerMachines, peerCapabilitiesProvider),
         peerMachines, peerCapabilitiesProvider,
-        notifyLocalMember, syncIntervalMs, notifyIntervalMs, now: () => core.nowMs(),
+        notifyLocalMember: effectiveNotifyLocalMember, syncIntervalMs, notifyIntervalMs, now: () => core.nowMs(),
         onError: error => report(error instanceof CoreError ? error.code : "board_runtime_error"),
       });
       if (typeof boardRuntime?.invoke !== "function" || typeof boardRuntime.close !== "function" ||
         (boardRuntime.start !== undefined && typeof boardRuntime.start !== "function")) throw invalidConfiguration();
-      await boardRuntime.start?.();
       detachBoard = core.attachBoardEntry({ invoke: invocation => boardRuntime.invoke(invocation), principalIds });
+      await boardRuntime.start?.();
+      core.dispatchPending().catch(() => {});
     }
     http = await createMcpHttpServer({ core, principals: configuration.principals, host: configuration.host, port: configuration.port });
     await lease.setUrl(http.url);

@@ -32,10 +32,24 @@ export class CodexDeliveryAdapter {
       if (!(error instanceof CoreError)) throw error;
       throw new CoreError(error.code, error.message, { request_sent: false, local_rejection: true });
     }
+    const isBoardNotification = message.principal_id === "system:board-notifier"
+      && message.envelope.origin?.kind === "agent_message"
+      && message.envelope.origin?.channel === "board_notification"
+      && message.envelope.caller?.host === "board"
+      && message.envelope.caller?.surface === "system"
+      && target.host === "codex";
+    const controlCaller = isBoardNotification
+      ? {
+          machine_id: target.machine_id,
+          host: "codex",
+          surface: target.surface,
+          conversation_id: `board-notify:${message.envelope.caller.conversation_id}`,
+        }
+      : message.envelope.caller;
     return {
       delivery_id: delivery.delivery_id,
       message_id: message.message_id,
-      source: { caller: message.envelope.caller, origin: message.envelope.origin,
+      source: { caller: controlCaller, origin: message.envelope.origin,
         ...(message.source_identity_version === undefined ? {} : { identity_version: message.source_identity_version }) },
       target: {
         machine_id: target.machine_id,

@@ -478,6 +478,7 @@ export class BoardEngine {
   #now;
   #closed = false;
   #pendingDigestByBoardMember = new Map();
+  #inFlightNotifications = new Set();
 
   constructor({
     store,
@@ -994,90 +995,139 @@ export class BoardEngine {
   }
 
   async #deliverNotificationRecord(record, signal = null) {
-    const member = safeParseJson(record.member_json, null);
-    if (!member || member.machine_id !== this.#localMachineId) {
-      if (member && member.machine_id && member.machine_id !== this.#localMachineId) {
-        this.#store.markNotificationStatus?.(record.dedupe_key, {
+    if (!record || typeof record.dedupe_key !== "string" || !record.dedupe_key) {
+      return { outcome: "skipped" };
+    }
+    if (this.#inFlightNotifications.has(record.dedupe_key)) {
+      return { outcome: "skipped" };
+    }
+    this.#inFlightNotifications.add(record.dedupe_key);
+    try {
+      const member = safeParseJson(record.member_json, null);
+      if (!member || member.machine_id !== this.#localMachineId) {
+        if (member && member.machine_id && member.machine_id !== this.#localMachineId) {
+          this.#store.markNotificationStatus?.(record.dedupe_key, {
+            status: "cancelled",
+            retry_count: record.retry_count ?? 0,
+            next_retry_at: 0,
+            nowIso: this.#nowIso(),
+          });
+          this.#clearTrackedPendingDigest(record);
+        }
+        return { outcome: "skipped" };
+      }
+      if (!this.#notifyLocalMember) {
+        return { outcome: "skipped" };
+      }
+      if (this.#store.getTombstone?.(record.board_id)) {
+        this.#store.markNotificationStatus(record.dedupe_key, {
           status: "cancelled",
           retry_count: record.retry_count ?? 0,
           next_retry_at: 0,
           nowIso: this.#nowIso(),
         });
         this.#clearTrackedPendingDigest(record);
+        return { outcome: "cancelled" };
       }
-      return { outcome: "skipped" };
-    }
-    if (!this.#notifyLocalMember) {
-      return { outcome: "skipped" };
-    }
-    if (this.#store.getTombstone?.(record.board_id)) {
-      this.#store.markNotificationStatus(record.dedupe_key, {
-        status: "cancelled",
-        retry_count: record.retry_count ?? 0,
-        next_retry_at: 0,
-        nowIso: this.#nowIso(),
-      });
-      this.#clearTrackedPendingDigest(record);
-      return { outcome: "cancelled" };
-    }
-    const payload = safeParseJson(record.payload_json, {});
-    const nowMs = this.#nowMs();
-    const nowIso = new Date(nowMs).toISOString();
-    try {
-      const response = await this.#notifyLocalMember(
-        {
-          dedupe_key: record.dedupe_key,
-          kind: record.kind,
-          board_id: record.board_id,
-          member,
-          member_key: record.member_key,
-          state_version: record.state_version,
-          payload,
-          signal,
-        },
-        { signal },
-      );
-      if (isNotificationAccepted(response)) {
+      const payload = safeParseJson(record.payload_json, {});
+      const nowMs = this.#nowMs();
+      const nowIso = new Date(nowMs).toISOString();
+      let response = null;
+      try {
+        response = await this.#notifyLocalMember(
+          {
+            dedupe_key: record.dedupe_key,
+            kind: record.kind,
+            board_id: record.board_id,
+            member,
+            member_key: record.member_key,
+            state_version: record.state_version,
+            payload,
+            signal,
+          },
+          { signal },
+        );
+        if (isNotificationAccepted(response)) {
+          this.#store.markNotificationStatus(record.dedupe_key, {
+            status: "sent",
+            retry_count: record.retry_count ?? 0,
+            next_retry_at: 0,
+            nowIso,
+          });
+          this.#clearTrackedPendingDigest(record);
+          if (record.kind === "event_post" && Number.isSafeInteger(payload?.seq)) {
+            const currentMember = hydrateMember(this.#store.getMember?.(record.board_id, record.member_key));
+            if (!currentMember || payload.seq > currentMember.last_notified_seq) {
+              this.#store.updateMemberNotifiedCursor?.(record.board_id, record.member_key, payload.seq);
+            }
+          } else if (record.kind === "poll_digest") {
+            const targetSeq = Number.isSafeInteger(payload?.max_scanned_seq)
+              ? payload.max_scanned_seq
+              : (Number.isSafeInteger(payload?.to_seq) ? payload.to_seq : null);
+            if (targetSeq !== null) {
+              const currentMember = hydrateMember(this.#store.getMember?.(record.board_id, record.member_key));
+              if (!currentMember || targetSeq > currentMember.last_notified_seq) {
+                this.#store.updateMemberNotifiedCursor?.(record.board_id, record.member_key, targetSeq);
+              }
+            }
+          }
+          return { outcome: "delivered" };
+        }
+      } catch {
+        // 投递失败保留在持久通知队列中按退避重试
+      }
+      if (response && typeof response === "object" && response.pending === true) {
+        const probeDelayMs = Math.min(1000, this.#limits.notifyRetryMaxMs);
         this.#store.markNotificationStatus(record.dedupe_key, {
-          status: "sent",
+          status: "pending",
           retry_count: record.retry_count ?? 0,
+          next_retry_at: nowMs + probeDelayMs,
+          nowIso,
+        });
+        return { outcome: "pending" };
+      }
+      if (response && typeof response === "object" && (response.terminal === true || response.reason === "unsupported_target")) {
+        this.#store.markNotificationStatus(record.dedupe_key, {
+          status: "failed",
+          retry_count: (record.retry_count ?? 0) + 1,
           next_retry_at: 0,
           nowIso,
         });
         this.#clearTrackedPendingDigest(record);
-        if (record.kind === "event_post" && Number.isSafeInteger(payload?.seq)) {
-          const currentMember = hydrateMember(this.#store.getMember?.(record.board_id, record.member_key));
-          if (!currentMember || payload.seq > currentMember.last_notified_seq) {
-            this.#store.updateMemberNotifiedCursor?.(record.board_id, record.member_key, payload.seq);
-          }
-        } else if (record.kind === "poll_digest") {
-          const targetSeq = Number.isSafeInteger(payload?.max_scanned_seq)
-            ? payload.max_scanned_seq
-            : (Number.isSafeInteger(payload?.to_seq) ? payload.to_seq : null);
-          if (targetSeq !== null) {
-            const currentMember = hydrateMember(this.#store.getMember?.(record.board_id, record.member_key));
-            if (!currentMember || targetSeq > currentMember.last_notified_seq) {
-              this.#store.updateMemberNotifiedCursor?.(record.board_id, record.member_key, targetSeq);
-            }
-          }
-        }
-        return { outcome: "delivered" };
+        return { outcome: "failed" };
       }
-    } catch {
-      // 投递失败保留在持久通知队列中按退避重试
+      const nextRetryCount = (record.retry_count ?? 0) + 1;
+      const backoff = Math.min(
+        this.#limits.notifyRetryMaxMs,
+        this.#limits.notifyRetryBaseMs * (2 ** Math.min(nextRetryCount - 1, 7)),
+      );
+      this.#store.markNotificationStatus(record.dedupe_key, {
+        status: "pending",
+        retry_count: nextRetryCount,
+        next_retry_at: nowMs + backoff,
+        nowIso,
+      });
+      return { outcome: "failed" };
+    } finally {
+      this.#inFlightNotifications.delete(record.dedupe_key);
     }
-    const nextRetryCount = (record.retry_count ?? 0) + 1;
-    const backoff = Math.min(
-      this.#limits.notifyRetryMaxMs,
-      this.#limits.notifyRetryBaseMs * (2 ** Math.min(nextRetryCount - 1, 7)),
-    );
-    this.#store.markNotificationStatus(record.dedupe_key, {
-      status: "pending",
-      retry_count: nextRetryCount,
-      next_retry_at: nowMs + backoff,
-      nowIso,
-    });
-    return { outcome: "failed" };
+  }
+
+  async deliverNotificationsByRecords(records = [], { signal = null } = {}) {
+    if (this.#closed || signal?.aborted || !Array.isArray(records) || records.length === 0) {
+      return { delivered: 0, failed: 0, skipped: 0 };
+    }
+    let delivered = 0;
+    let failed = 0;
+    let skipped = 0;
+    for (const record of records) {
+      if (this.#closed || signal?.aborted) break;
+      const outcome = await this.#deliverNotificationRecord(record, signal);
+      if (outcome.outcome === "delivered") delivered += 1;
+      else if (outcome.outcome === "failed") failed += 1;
+      else skipped += 1;
+    }
+    return { delivered, failed, skipped };
   }
 
   async invoke({ action, actorIdentity, board = null, params = {}, signal, remotePrincipal = null, boardReadDataBudgetBytes } = {}) {
