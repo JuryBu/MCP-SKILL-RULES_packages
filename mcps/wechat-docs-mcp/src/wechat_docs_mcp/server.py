@@ -212,13 +212,27 @@ class _LazyWechatAttachmentMaterializer:
         )
 
 
+class _LazyContextAttachmentResolver:
+    def __init__(self, event_ledger: EventLedger) -> None:
+        self.event_ledger = event_ledger
+
+    def resolve(self, subscription_id: str, attachment_ref: str) -> dict[str, Any]:
+        resolver = context_attachment_resolver(self.event_ledger)
+        if resolver is None:
+            raise LedgerError(
+                "ATTACHMENT_CONTEXT_NOT_READY",
+                "当前服务未配置历史附件 context resolver",
+            )
+        return resolver.resolve(subscription_id, attachment_ref)
+
+
 def attachment_reader(event_ledger: EventLedger) -> VisualAttachmentReader:
     return VisualAttachmentReader(
         AttachmentRegistry(
             event_ledger,
             ATTACHMENT_INTAKE_ROOT,
             ATTACHMENT_UPLOAD_ROOT,
-            context_attachment_resolver(event_ledger),
+            _LazyContextAttachmentResolver(event_ledger),
         ),
         _LazyWechatAttachmentMaterializer(event_ledger),
         ATTACHMENT_DERIVED_ROOT,
@@ -601,8 +615,15 @@ def wechat_subscription_set_capabilities(
         if context_read_capability is None
         else context_read_capability
     )
-    effective_policy_ref = policy_ref or str(subscription.get("policy_ref") or "")
-    if effective_context_read:
+    current_policy_ref = str(subscription.get("policy_ref") or "")
+    effective_policy_ref = policy_ref or current_policy_ref
+    requires_context_recheck = (
+        context_read_capability is True
+        or effective_policy_ref != current_policy_ref
+        or (listen_capability and not subscription.get("listen_capability"))
+        or (send_capability and not subscription.get("send_capability"))
+    )
+    if effective_context_read and requires_context_recheck:
         PrivateBindingSubscriptionPolicyVerifier(_load_binding_document()).verify_context(
             {
                 **subscription,

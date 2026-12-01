@@ -192,6 +192,39 @@ def test_context_capability_enable_requires_matching_private_subscription_policy
     assert disabled["context_read_capability"] == 0
 
 
+def test_revoked_history_policy_does_not_block_removing_listen_and_send(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    configure_private_layer(monkeypatch, tmp_path)
+    binding = json.loads(server.BINDING_FILE.read_text(encoding="utf-8"))
+    binding["subscriptions"][0]["context_read_capability"] = True
+    server.BINDING_FILE.write_text(json.dumps(binding), encoding="utf-8")
+    server.wechat_subscription_set_capabilities(
+        "subscription-synthetic",
+        1,
+        listen_capability=True,
+        send_capability=True,
+        context_read_capability=True,
+        policy_ref="private-test-policy",
+    )
+    binding["subscriptions"][0]["context_read_capability"] = False
+    server.BINDING_FILE.write_text(json.dumps(binding), encoding="utf-8")
+
+    reduced = server.wechat_subscription_set_capabilities(
+        "subscription-synthetic", 1, listen_capability=False, send_capability=False
+    )
+    assert reduced["listen_capability"] == reduced["send_capability"] == 0
+    assert reduced["context_read_capability"] == 1
+    with pytest.raises(SubscriptionPolicyError) as denied_context:
+        server.PrivateBindingSubscriptionPolicyVerifier(binding).verify_context(reduced)
+    assert denied_context.value.code == "UNVERIFIED"
+    with pytest.raises(SubscriptionPolicyError) as denied_restore:
+        server.wechat_subscription_set_capabilities(
+            "subscription-synthetic", 1, listen_capability=True, send_capability=False
+        )
+    assert denied_restore.value.code == "UNVERIFIED"
+
+
 def test_context_capability_create_requires_private_first_stable_subscription(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -447,6 +480,32 @@ def test_attachment_reader_defers_account_root_until_materialization(
         reader.materializer.materialize({}, tmp_path / "never-created.partial")
     assert raised.value.code == "WECHAT_ACCOUNT_ROOT_NOT_READY"
     assert calls == ["resolve"]
+
+
+def test_ordinary_attachment_lookup_does_not_load_unavailable_history_codec(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    event_ledger = configure_private_layer(monkeypatch, tmp_path)
+    key = tmp_path / "unavailable-history-codec.key"
+    key.touch()
+    monkeypatch.setattr(server, "CONTEXT_TOKEN_KEY_FILE", key)
+    calls: list[str] = []
+
+    def unavailable() -> object:
+        calls.append("history")
+        raise LedgerError("KEY_NOT_READY", "synthetic")
+
+    monkeypatch.setattr(server, "context_token_codec", unavailable)
+    reader = server.attachment_reader(event_ledger)
+    assert calls == []
+    with pytest.raises(LedgerError) as ordinary:
+        reader.registry.attachment_for_ref("subscription-synthetic", "att_not-registered")
+    assert ordinary.value.code != "KEY_NOT_READY"
+    assert calls == []
+    with pytest.raises(LedgerError) as historical:
+        reader.registry.attachment_for_ref("subscription-synthetic", "attctx_test")
+    assert historical.value.code == "KEY_NOT_READY"
+    assert calls == ["history"]
 
 
 def test_message_context_tool_opens_existing_ledger_read_only(
