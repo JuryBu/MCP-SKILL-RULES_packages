@@ -51,7 +51,7 @@ Antigravity 2.0（`oneharness` 架构）对规则文件有两道硬性限制：
 # 4. 仅离线构建到指定目录审阅差异（可选 -KeepTemplatePlaceholders 保留 C:/Users/<USER> 占位符）
 .\install\Build-AntigravityRulesProfile.ps1 -Profile training -OutputDirectory "$env:TEMP\agy-training-preview"
 
-# 5. 运行四变体自动化门禁测试（实测 catgirl/neutral/training/training-neutral 构建、隔离安装与回退、20/30 字符含空格极限膨胀 <= 18,000 B、人格隔离、逐字一致、反旧毒句复辟与三层解码脱敏）
+# 5. 运行四变体自动化门禁测试（实测 catgirl/neutral/training/training-neutral 构建、隔离安装与回退、20/30 字符含空格极限膨胀 <= 18,000 B、人格隔离、逐字一致、反旧毒句复辟与三层解码脱敏；Windows 干净克隆建议带 -c core.autocrlf=false 保持纯 LF）
 .\install\Test-AntigravityRulesProfiles.ps1
 ```
 
