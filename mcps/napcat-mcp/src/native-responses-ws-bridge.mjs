@@ -12,7 +12,7 @@ import { registerRootSourcePayload, rootSourcePayload, isRootInputProjection, re
 import { classifyModelFailure, isKnownIncompleteResponse, modelRecoveryAction } from "./model-failure-policy.mjs";
 import { createStreamRecovery, waitForRecoveryAction } from "./codex-stream-recovery.mjs";
 import { INTERNAL_MEMORY_CONNECTION_HEADER, takeInternalMemoryConnectionHeader } from "./internal-memory-request-authority.mjs";
-import { isCompactionProgressEvent, nativeEventCommitsOutput } from "./incremental-responses-transport.mjs";
+import { hasRequestCompactionTrigger, isCompactionProgressEvent, nativeEventCommitsOutput } from "./incremental-responses-transport.mjs";
 import { createNativeReasoningProgressForwarder, isNativeReasoningProgressEvent } from "./reasoning-progress.mjs";
 
 const require = createRequire(import.meta.url);
@@ -662,7 +662,7 @@ function attachEndpoint({ server, maxPayload = 192 * 1024 * 1024, maxConnections
   };
 }
 
-export function attachNativeResponsesBridge({ server, createRequestClient, releaseSession = noop, upstreamUrl,
+export function attachNativeResponsesBridge({ server, createRequestClient, releaseSession = noop, upstreamUrl, websocketCapacity, deferWebsocket,
   isClosing, onEvent = noop, maxPayload, maxConnections, admissionWaitingByteLimit, reserveAdmissionBytes, maxEventBytes = 32 * 1024 * 1024,
   onPacketSending, onPreparationProgress, onUploadProgress, onRequestStart = noop, onRequestEnd = noop, onToolDone = noop,
   onConnectionClosed = noop, nativeWsRetryOptions, getOperation = () => null, onRecoveryState = noop,
@@ -990,17 +990,37 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           job.request?.destroy();
           return;
         }
+        const prewarmHttpFallback = failureOperation?.prewarmOnlyDisconnected === true && failureOperation.prewarmHttpFallback === true
+          && failureOperation.httpFallbackEligible === true && !job.storeRequested && !job.createdDelivered
+          && !job.reasoningProgressObserved && job.deliveredItems.size === 0 && !job.sawNonLocalSideEffect;
+        const unsentLargePayload = error?.code === "payload_too_large" && failureOperation?.acceptance === false
+          && failureOperation.requestTransmissionState === "not_sent";
         if (!job.httpFallback && executeHttpAttempt && managedRecovery && job.ordinaryTurn && !internalJob(job)
           && job.context?.key && job.fullInput && !job.progressObserved && !job.deliveredExecutableToolDone && !job.interruptResponseId
-          && error?.code === "payload_too_large" && failureOperation?.acceptance === false
-          && failureOperation.requestTransmissionState === "not_sent" && replayAllowed(failureOperation, job)) {
+          && !job.abort.signal.aborted && (unsentLargePayload || prewarmHttpFallback && job.capacityPayload)
+          && replayAllowed(failureOperation, job)) {
           job.httpFallback = true;
           job.networkRetry = true;
           const previous = job.request;
           job.request = null;
           previous?.destroy();
-          emit("native_ws_http_fallback", { operationId: job.operationId, reason: error.code });
-          try { job.startRequest(); } catch (nextError) { fail(job, nextError); }
+          const launch = () => {
+            if (job.released || job.abort.signal.aborted || peerClosed) return;
+            emit("native_ws_http_fallback", { operationId: job.operationId,
+              reason: prewarmHttpFallback ? "websocket_internal_prewarm_requires_http" : error.code });
+            try { job.startRequest(); } catch (nextError) { fail(job, nextError); }
+          };
+          if (prewarmHttpFallback && websocketCapacity) {
+            websocketCapacity.remember(job.metadata.thread_id, job.capacityPayload, { signal: job.abort.signal }).then(() => {
+              if (job.released || job.abort.signal.aborted || peerClosed) return;
+              deferWebsocket?.(job.metadata.thread_id, { capacityBound: true });
+              launch();
+            }, () => {
+              if (job.released || job.abort.signal.aborted || peerClosed) return;
+              emit("native_ws_capacity_memory_unavailable", { operationId: job.operationId });
+              launch();
+            });
+          } else launch();
           return;
         }
         const idleContextLoss = error?.code === "WS_NATIVE_PREVIOUS_RESPONSE_MISMATCH"
@@ -1317,8 +1337,8 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         try {
           const metadata = nativeResponseMetadata(payload, handshake);
           job.metadata = metadata;
-          job.compacting = metadata.request_kind === "compaction" || Object.hasOwn(payload, "compaction_trigger")
-            || (sourceDocument ? await sourceCompactionTrigger(sourceDocument) : payload.input.some(item => item?.type === "compaction_trigger"));
+          job.compacting = metadata.request_kind === "compaction" || hasRequestCompactionTrigger(payload)
+            || Boolean(sourceDocument && await sourceCompactionTrigger(sourceDocument));
           job.internalRequest = connectionToken !== undefined || metadata.request_kind === "memory"
             || metadata.thread_source === "memory_consolidation" || metadata.turn_trigger === "memory_consolidation"
             || payload.client_metadata?.["x-openai-subagent"] === "memory_consolidation";
@@ -1404,6 +1424,13 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             closeFailedPeer(peer, error, 1008);
             return;
           }
+          job.capacityPayload = !sourceDocument && job.ordinaryTurn && !internalJob(job) && !job.storeRequested
+            && job.context?.key && Array.isArray(replayPayload?.input) ? replayPayload : null;
+          if (!job.httpFallback && managedRecovery && executeHttpAttempt && websocketCapacity && job.capacityPayload
+            && (payload.previous_response_id == null || localAnchor)
+            && await websocketCapacity.blocked(metadata.thread_id, job.capacityPayload, { signal: job.abort.signal })) {
+            job.httpFallback = true;
+          }
           const startRequest = () => {
           job.waiting = false;
           job.nativeReconciliationEvidence = null;
@@ -1416,6 +1443,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           if (!localAnchor && anchor && anchor.id === upstreamPayload.previous_response_id && typeof anchor.upstreamId === "string") {
             upstreamPayload = { ...upstreamPayload, previous_response_id: anchor.upstreamId };
           }
+          const fullHistoryWsAttempt = !job.httpFallback && job.capacityPayload && upstreamPayload.previous_response_id == null;
           const client = job.httpFallback ? { request() {
             const request = new PassThrough();
             job.interruptHttp ??= settings => {
@@ -1700,6 +1728,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                     } else closeFailedPeer(peer, error);
                     return;
                   }
+                  if (event.type === "response.completed" && fullHistoryWsAttempt) websocketCapacity?.clear(metadata.thread_id);
                 }
                 if (peer.readyState === webSocketOpen) {
                   if (droppedControlFrame) continue;

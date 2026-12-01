@@ -25,7 +25,7 @@ import { classifyModelFailure, isGenericTemporaryServerCode } from "./model-fail
 import { createModelOperationLedger } from "./model-operation-ledger.mjs";
 import { normalizeInputItemMetadataForComparison } from "./model-input-comparison.mjs";
 import { attachNativeResponsesBridge } from "./native-responses-ws-bridge.mjs";
-import { isCompactionProgressEvent } from "./incremental-responses-transport.mjs";
+import { hasRequestCompactionTrigger, isCompactionProgressEvent } from "./incremental-responses-transport.mjs";
 import { createInternalMemoryRequestAuthority, classifyInternalMemoryRequest, takeInternalMemoryConnectionHeader,
   INTERNAL_MEMORY_CONNECTION_HEADER } from "./internal-memory-request-authority.mjs";
 export { classifyInternalMemoryRequest, internalMemoryPayloadSha256 } from "./internal-memory-request-authority.mjs";
@@ -1559,9 +1559,20 @@ export function createCodexModelStreamProxy(options = {}) {
   const businessProgress = new Map();
   const waitTerminals = new Map();
   const websocketCooldowns = new Map();
-  const websocketCapacity = createWebSocketCapacityMemory();
+  const capacityMemory = createWebSocketCapacityMemory();
+  const capacityPayload = payload => {
+    if (!payload) return payload;
+    return Object.fromEntries(Object.keys(payload).filter(key => key !== "stream" && key !== "stream_options"
+      && (key !== "store" || payload.store !== false)).sort().map(key => [key, payload[key]]));
+  };
+  const websocketCapacity = {
+    remember: (threadId, payload, settings) => capacityMemory.remember(threadId, capacityPayload(payload), settings),
+    blocked: (threadId, payload, settings) => capacityMemory.blocked(threadId, capacityPayload(payload), settings),
+    clear: threadId => capacityMemory.clear(threadId),
+  };
   const websocketNow = typeof options.websocketNow === "function" ? options.websocketNow : Date.now;
-  const deferWebsocket = threadId => {
+  const deferWebsocket = (threadId, { capacityBound = false } = {}) => {
+    if (capacityBound) return 0;
     const failures = (websocketCooldowns.get(threadId)?.failures ?? 0) + 1;
     const delayMs = [60_000, 300_000, 900_000][Math.min(failures - 1, 2)];
     websocketCooldowns.delete(threadId);
@@ -2405,8 +2416,14 @@ export function createCodexModelStreamProxy(options = {}) {
       let managedRetryNumber = 0;
       let serverAttempt = 0;
       let websocketAttempts = 0;
-      let forceHttp = prepared.sourceBased || await websocketCapacity.blocked(identity.threadId, inspected.payload,
-        { signal: requestState.inspectionAbort.signal }) || (websocketCooldowns.get(identity.threadId)?.retryAt ?? 0) > websocketNow();
+      const ordinaryGeneratingRequest = identity.requestKind === "turn" && !compactionRequest
+        && !hasRequestCompactionTrigger(inspected.payload) && inspected.payload?.generate !== false;
+      const fullCapacityPayload = ordinaryGeneratingRequest && inspected.payload?.previous_response_id == null
+        && inspected.payload?.store !== true ? inspected.payload : null;
+      const capacityBlocked = !prepared.sourceBased && fullCapacityPayload && await websocketCapacity.blocked(identity.threadId, fullCapacityPayload,
+        { signal: requestState.inspectionAbort.signal });
+      let forceHttp = prepared.sourceBased || capacityBlocked
+        || (websocketCooldowns.get(identity.threadId)?.retryAt ?? 0) > websocketNow();
       let approvedFallback = false;
       let compatibilityHttpFallback = false;
       for (;;) {
@@ -2502,24 +2519,34 @@ export function createCodexModelStreamProxy(options = {}) {
         outcome.nativeRecovery = !compactionRequest && !outcome.sawCompaction
           && !outcome.requiresReconciliation
           && ["temporary", "acceptance_unknown"].includes(outcome.policy?.category) && !sameOperationReplay;
-        const fallbackPayload = upstreamClient && !outcome.requiresReconciliation
+        const prewarmOnlyDisconnect = upstreamClient && ordinaryGeneratingRequest
+          && !outcome.requiresReconciliation && replayWithoutOutput && noIrreversibleEffects
+          && requestState.downstreamFrames === 0 && transportOperation?.prewarmOnlyDisconnected === true;
+        const fallbackPayload = upstreamClient && transportOperation?.prewarmOnlyDisconnected !== true && !outcome.requiresReconciliation
           && ["payload_too_large", "transport_capacity"].includes(outcome.policy?.category) && replayWithoutOutput;
-        const fallbackCompatibility = upstreamClient && !outcome.requiresReconciliation && replayWithoutOutput
+        const fallbackCompatibility = upstreamClient && transportOperation?.prewarmOnlyDisconnected !== true
+          && !outcome.requiresReconciliation && replayWithoutOutput
           && (outcome.policy?.httpCompatibilityFallback === true
             || incrementalTransport.getOperation?.(requestId)?.prewarmCompatibilityFallback === true);
-        const ledgerOutcome = fallbackPayload || fallbackCompatibility
-          ? { ...outcome, policy: { ...outcome.policy, acceptance: "rejected" } } : outcome;
+        const fallbackPrewarm = prewarmOnlyDisconnect && Array.isArray(fullCapacityPayload?.input)
+          && transportOperation.prewarmHttpFallback === true && transportOperation.httpFallbackEligible === true;
+        const ledgerOutcome = prewarmOnlyDisconnect ? { ...outcome, policy: { ...outcome.policy, acceptance: "not_sent" } }
+          : fallbackPayload || fallbackCompatibility ? { ...outcome, policy: { ...outcome.policy, acceptance: "rejected" } } : outcome;
         if (key && compactionTicket) {
           if (operationLedger?.settleCompaction(compactionTicket, key, ledgerOutcome, compactionTerminal)) {
             emit({ type: "compaction_continuity_recorded" });
           }
         } else if (key && outcome.kind !== "completed") operationLedger?.settle(key, ledgerOutcome);
-        if (outcome.failure?.category === "capacity") break;
+        if (outcome.failure?.category === "capacity" && !fallbackPrewarm) break;
         if (!upstreamClient && websocketAttempts > 0 && outcome.kind === "completed") {
           incrementalTransport?.completeHttpFallback?.(requestId, { approvedFallback });
         }
-        if (upstreamClient && outcome.kind === "completed") { websocketCooldowns.delete(identity.threadId); websocketCapacity.clear(identity.threadId); }
-        const fallbackNetwork = upstreamClient && sameOperationReplay && outcome.policy?.retryable && websocketAttempts >= 2;
+        if (upstreamClient && outcome.kind === "completed") {
+          websocketCooldowns.delete(identity.threadId);
+          if (fullCapacityPayload) websocketCapacity.clear(identity.threadId);
+        }
+        const fallbackNetwork = upstreamClient && (transportOperation?.prewarmOnlyDisconnected !== true || prewarmOnlyDisconnect)
+          && sameOperationReplay && outcome.policy?.retryable && websocketAttempts >= 2;
         if (upstreamClient && replayWithoutOutput && !sameOperationReplay) {
           emit({ type: outcome.requiresReconciliation ? "managed_retry_reconciliation_required" : "managed_retry_deferred_to_native", reason: outcome.reason,
             transport: "websocket", acceptance: outcome.policy?.acceptance,
@@ -2528,17 +2555,19 @@ export function createCodexModelStreamProxy(options = {}) {
             frames: outcome.frames, progressObserved: outcome.progressObserved });
         }
         if (upstreamClient && outcome.nativeRecovery) deferWebsocket(identity.threadId);
-        if (managedRecovery && !compactionRequest && (fallbackPayload || fallbackNetwork || fallbackCompatibility) && !requestState.cancelled) {
-          if (fallbackPayload && outcome.policy.category === "payload_too_large" && outcome.policy.acceptance === "not_sent") {
-            await websocketCapacity.remember(identity.threadId, inspected.payload, { signal: requestState.inspectionAbort.signal });
+        if (managedRecovery && !compactionRequest && (fallbackPrewarm || fallbackPayload || fallbackNetwork || fallbackCompatibility) && !requestState.cancelled) {
+          if (fallbackPrewarm || fallbackPayload && fullCapacityPayload && outcome.policy.category === "payload_too_large"
+            && outcome.policy.acceptance === "not_sent") {
+            await websocketCapacity.remember(identity.threadId, fullCapacityPayload, { signal: requestState.inspectionAbort.signal });
           }
-          const retryAfterMs = deferWebsocket(identity.threadId);
+          if (requestState.cancelled) return;
+          const retryAfterMs = deferWebsocket(identity.threadId, { capacityBound: fallbackPrewarm === true });
           incrementalTransport.invalidate(identity.threadId, "http_fallback");
           forceHttp = true;
           approvedFallback = true;
           compatibilityHttpFallback = fallbackCompatibility === true && serverAttempt === 1
             && outcome.policy.acceptance === "rejected" && outcome.frames === 0;
-          recoveryState({ phase: "retrying", reason: fallbackPayload
+          recoveryState({ phase: "retrying", reason: fallbackPrewarm ? "websocket_internal_prewarm_requires_http" : fallbackPayload
             ? (outcome.policy.category === "transport_capacity" ? "websocket_capacity_requires_http" : "websocket_payload_requires_http")
             : fallbackCompatibility ? "websocket_parameters_require_http" : "websocket_http_fallback",
             acceptance: outcome.policy.acceptance, willRetry: true, canContinueHttp: false, retryAfterMs, websocketAttempts,
@@ -2998,11 +3027,9 @@ export function createCodexModelStreamProxy(options = {}) {
         try {
           if (signal.aborted || draining) throw reject("ABORT_ERR");
 
-          const httpHeaders = { ...headers };
+          const httpHeaders = { ...headers, accept: "text/event-stream", "content-type": "application/json" };
           delete httpHeaders["content-encoding"];
           if (compactionRequest) {
-            httpHeaders.accept = "text/event-stream";
-            httpHeaders["content-type"] = "application/json";
             const sourceDocument = prepared?.sourceBased ? prepared.inspected.sourceDocument : null;
             const responsesLite = sourceDocument?.getNode(["client_metadata", "ws_request_header_x_openai_internal_codex_responses_lite"]);
             if (payload.client_metadata?.ws_request_header_x_openai_internal_codex_responses_lite === "true"
@@ -3010,8 +3037,10 @@ export function createCodexModelStreamProxy(options = {}) {
               httpHeaders["x-openai-internal-codex-responses-lite"] = "true";
             }
           }
-          if (httpHeaders["openai-beta"]) httpHeaders["openai-beta"] = String(httpHeaders["openai-beta"])
-            .split(",").filter(value => !value.trim().startsWith("responses_websockets=")).join(",");
+          const httpBeta = String(httpHeaders["openai-beta"] ?? "").split(",").map(value => value.trim())
+            .filter(value => value && !/^responses_websockets(?:\s*=|$)/iu.test(value)).join(",");
+          if (httpBeta) httpHeaders["openai-beta"] = httpBeta;
+          else delete httpHeaders["openai-beta"];
           signal.addEventListener("abort", cancel, { once: true });
           nativeEvent({ type: "native_http_attempt_started", operationId, attemptNumber, bytes });
           if (attemptNumber > 1) counters.retrySignals += 1;
@@ -3043,6 +3072,7 @@ export function createCodexModelStreamProxy(options = {}) {
       releaseSession: sessionKey => incrementalTransport.invalidate(sessionKey, "native_connection_closed"),
       upstreamUrl: incrementalUpstreamUrl.href, isClosing: () => draining, onEvent: nativeEvent,
       nativeWsRetryOptions: options.nativeWsRetryOptions,
+      websocketCapacity, deferWebsocket,
       managedRecovery, managedRetryBaseMs, maxNetworkRetries, recoveryWaitLimitMs: adaptiveWaitLimitMs,
       getOperation: operationId => incrementalTransport.getOperation?.(operationId),
       onRecoveryState(event) {

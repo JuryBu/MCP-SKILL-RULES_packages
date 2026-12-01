@@ -168,13 +168,18 @@ function mergeHeaders(...sources) {
 }
 
 function isNativeCompaction(payload, headers) {
-  const raw = payload.client_metadata?.["x-codex-turn-metadata"]
-    ?? Object.entries(headers).find(([name]) => name.toLowerCase() === "x-codex-turn-metadata")?.[1];
+  const raw = payload?.client_metadata?.["x-codex-turn-metadata"]
+    ?? Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === "x-codex-turn-metadata")?.[1];
   let metadata = raw;
   if (typeof raw === "string") {
     try { metadata = JSON.parse(raw); } catch { return false; }
   }
   return metadata && typeof metadata === "object" && !Array.isArray(metadata) && metadata.request_kind === "compaction";
+}
+
+export function hasRequestCompactionTrigger(payload) {
+  return Boolean(payload && (payload.type === "compaction_trigger" || Object.hasOwn(payload, "compaction_trigger")
+    || Array.isArray(payload.input) && payload.input.some(item => item?.type === "compaction_trigger")));
 }
 
 function atomicGroups(input) {
@@ -264,6 +269,9 @@ const nonRetryableWsErrorCodes = new Set([
   "WS_ERR_INVALID_CLOSE_CODE", "WS_ERR_INVALID_CONTROL_PAYLOAD_LENGTH",
   "WS_ERR_UNEXPECTED_CONTINUATION_FRAME", "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH",
 ]);
+const prewarmTransientCloseCodes = new Set([1000, 1001, 1005, 1006, 1009, 1011, 1012, 1013, 1014]);
+const prewarmTransientSocketErrors = new Set(["ECONNRESET", "ECONNABORTED", "ENETRESET", "EPIPE", "ETIMEDOUT", "ENOTCONN",
+  "WS_PONG_TIMEOUT"]);
 const compactionItemTypes = new Set(["compaction", "compaction_trigger", "context_compaction", "compaction_summary"]);
 const safeLocalItemTypes = new Set(["reasoning", "message", "function_call", "custom_tool_call", ...compactionItemTypes]);
 const safeLocalResponseEvents = new Set([
@@ -283,7 +291,7 @@ const safeLocalResponseEvents = new Set([
 
 function operationRequiresReconciliation(record) {
   return Boolean(record && record.state !== "completed" && (record.recoveryReconciliationRequired === true
-    || !record.safeToEvict && record.acceptance !== false
+    || record.prewarmOnlyDisconnected !== true && !record.safeToEvict && record.acceptance !== false
       && record.terminalOutcome !== "failed_no_output"
       && record.retryableWithoutDelivery !== true));
 }
@@ -432,9 +440,13 @@ export function createIncrementalResponsesTransport(options = {}) {
       wsErrorCode: record.wsErrorCode,
       attempt: record.attempt,
       prewarmCompatibilityFallback: record.prewarmCompatibilityFailure === true && record.httpFallbackEligible === true,
+      prewarmOnlyDisconnected: record.prewarmOnlyDisconnected === true,
+      prewarmHttpFallback: record.prewarmHttpFallback === true,
+      httpFallbackEligible: record.httpFallbackEligible === true,
+      ...(record.prewarmOnlyDisconnected ? { retryableWithoutOutput: true } : {}),
       canRetry: !record.permanentRejection && !record.visibleOutputCommitted && !operationRequiresReconciliation(record)
         && (record.acceptance === false || record.terminalOutcome === "failed_no_output" && record.retryableWithoutOutput === true
-        || record.retryableWithoutDelivery === true)
+        || record.retryableWithoutDelivery === true || record.prewarmOnlyDisconnected === true)
         && ["failed", "cancelled"].includes(record.state),
       requiresReconciliation: operationRequiresReconciliation(record),
       recoveryReconciliationRequired: record.recoveryReconciliationRequired === true,
@@ -623,7 +635,23 @@ export function createIncrementalResponsesTransport(options = {}) {
     if (!job.record.prewarmCompatibilityFallback && (hardNonPrnfStructureRejection || hardProtocolFrameError)) {
       job.record.permanentRejection = true;
     }
-    job.record.retryableWithoutOutput = Boolean(code && !job.record.localRejection && !job.record.permanentRejection
+    const prewarmCloseWithHttpFallback = code === "WS_CONNECTION_CLOSED" && job.record.closeCode === 1000
+      || code === "WS_MESSAGE_TOO_LARGE" && job.record.closeCode === 1009;
+    const prewarmNetworkDisconnect = retryableAtomicDisconnectCodes.has(code) && failurePolicy?.retryable === true;
+    job.record.prewarmOnlyDisconnected = Boolean(!cancelled && !job.record.localRejection && !job.record.permanentRejection
+      && job.record.internalPrewarmSent && !job.record.generationEverStarted
+      && !job.outputObserved && !job.visibleOutputCommitted && !job.record.recoveryReconciliationRequired
+      && job.payload && job.payload.generate !== false && job.payload.store !== true && !job.compactionRequest
+      && !hasRequestCompactionTrigger(job.payload) && !isNativeCompaction(job.payload, job.headers)
+      && !job.record.prewarmCompatibilityBlocked
+      && !compactionDeadlineExpired && job.record.responseIdentityConflict === undefined
+      && !job.record.upstreamFailureSignals && !job.record.upstreamError && !job.record.terminalEvidence
+      && !["authentication", "quota", "safety"].includes(failurePolicy?.category)
+      && (job.record.closeCode === undefined || prewarmTransientCloseCodes.has(job.record.closeCode))
+      && (job.record.wsErrorCode === undefined || prewarmTransientSocketErrors.has(job.record.wsErrorCode))
+      && (prewarmCloseWithHttpFallback || prewarmNetworkDisconnect));
+    job.record.prewarmHttpFallback = job.record.prewarmOnlyDisconnected && (prewarmCloseWithHttpFallback || job.sentPackets >= 2);
+    job.record.retryableWithoutOutput = Boolean(job.record.prewarmOnlyDisconnected || code && !job.record.localRejection && !job.record.permanentRejection
       && !compactionDeadlineExpired && !job.outputObserved && !job.visibleOutputCommitted
       && (job.record.acceptance === false || job.record.terminalOutcome === "failed_no_output")
       && (cancelled && code === "ABORT_ERR" || failurePolicy?.retryable));
@@ -635,7 +663,7 @@ export function createIncrementalResponsesTransport(options = {}) {
       && !permanentStructureRejection
       && job.payload?.store !== true
       && job.record.responseIdentityConflict === undefined;
-    job.record.retryableWithoutDelivery = Boolean(code && !cancelled && !job.record.localRejection
+    job.record.retryableWithoutDelivery = Boolean(job.record.prewarmOnlyDisconnected || code && !cancelled && !job.record.localRejection
       && !job.record.permanentRejection && !permanentStructureRejection && !protocolCloseRejected && !compactionDeadlineExpired
       && !job.record.recoveryReconciliationRequired
       && job.atomicUntilVisibleOutput && !job.visibleOutputCommitted
@@ -649,7 +677,7 @@ export function createIncrementalResponsesTransport(options = {}) {
     if (job.record.retryableWithoutDelivery) {
       job.record.discardedOutputBytes = job.deferredOutputBytes;
     }
-    job.record.httpFallbackEligible = Boolean(code && !job.nativeWebSocket && !cancelled && !job.record.localRejection && !job.outputObserved
+    job.record.httpFallbackEligible = Boolean(job.record.prewarmHttpFallback || code && !job.nativeWebSocket && !cancelled && !job.record.localRejection && !job.outputObserved
       && !job.record.prewarmCompatibilityBlocked
       && (recordedPrewarmCompatibility(job) || failurePolicy?.httpCompatibilityFallback || ["payload_too_large", "transport_capacity"].includes(failurePolicy?.category)));
     if (cancelled && job.sentPackets > 0 && !job.generationEverStarted && !job.outputObserved) {
@@ -1072,8 +1100,13 @@ export function createIncrementalResponsesTransport(options = {}) {
     }
     if (!job.response) createResponse(job);
     if (job.settled || session.active !== job) return;
-    if (!warm) job.generationEverStarted = true;
-    else job.packet.hardDeadline = performance.now() + uploadAllowanceMs + prewarmTimeoutMs;
+    if (!warm) {
+      job.generationEverStarted = true;
+      job.record.generationEverStarted = true;
+    } else {
+      if (internalPrewarm && job.payload.generate !== false) job.record.internalPrewarmSent = true;
+      job.packet.hardDeadline = performance.now() + uploadAllowanceMs + prewarmTimeoutMs;
+    }
     job.record.acceptance = "unknown";
     job.record.requestTransmissionState = warm ? "prewarm_sent" : "generation_sent";
     session.wireBytes = wireBytes;
@@ -1870,6 +1903,7 @@ export function createIncrementalResponsesTransport(options = {}) {
         const record = duplicate ? { ...existing } : {
           operationId, state: "receiving_body", acceptance: false, reasonCode: null, requestTransmissionState: "not_sent",
           phase: "none", generation: 0, attempt: (existing?.attempt ?? 0) + 1,
+          internalPrewarmSent: existing?.internalPrewarmSent === true, generationEverStarted: existing?.generationEverStarted === true,
           ...(nativeWebSocket === true ? { nativeWebSocket: true } : {}),
           ...(nativeWebSocket === true && atomicUntilVisibleOutput === true ? { atomicUntilVisibleOutput: true } : {}),
         };
@@ -1881,6 +1915,7 @@ export function createIncrementalResponsesTransport(options = {}) {
         }
         if (duplicate && record.acceptance === false) record.acceptance = "unknown";
         const job = { record, operationId, sessionKey, turnId, fullInput: Array.isArray(fullInput) ? fullInput : null, nativeWebSocket: nativeWebSocket === true,
+          compactionRequest: compactionRequest === true,
           recoveryResponseId: typeof recoveryResponseId === "string" ? recoveryResponseId : null,
           atomicUntilVisibleOutput: nativeWebSocket === true && atomicUntilVisibleOutput === true,
           allowInterruptedContextRebuild: nativeWebSocket === true && atomicUntilVisibleOutput === true && allowInterruptedContextRebuild === true,
@@ -1956,7 +1991,7 @@ export function createIncrementalResponsesTransport(options = {}) {
           const liveRecords = new Set([...pendingJobs].map(pending => pending.record));
           for (const [key, value] of operations) {
             if (!liveRecords.has(value) && (value.state === "completed" || value.safeToEvict === true
-              || ["failed", "cancelled"].includes(value.state) && value.acceptance === false)) {
+                || ["failed", "cancelled"].includes(value.state) && (value.acceptance === false || value.prewarmOnlyDisconnected))) {
               operations.delete(key);
               break;
             }
