@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -9,10 +9,14 @@ import test from "node:test";
 import { CommunicationCore } from "../src/core.mjs";
 import { MessageStore } from "../src/store.mjs";
 import { identityKey } from "../src/contracts.mjs";
-import { WINDSURF_PRE_SEND_STAGES, WindsurfAcpDeliveryAdapter } from "../src/adapters/windsurf-acp.mjs";
+import {
+  WINDSURF_AUTH_ERROR_CATEGORIES,
+  WINDSURF_PRE_SEND_STAGES,
+  WindsurfAcpDeliveryAdapter,
+} from "../src/adapters/windsurf-acp.mjs";
 import { WindsurfAcpTransport } from "../src/transports/windsurf-acp-transport.mjs";
 
-function createFakeAcpChild({ mode, stderr = "" } = {}) {
+function createFakeAcpChild({ mode, stderr = "", authError = null } = {}) {
   const child = new EventEmitter();
   child.stdin = new PassThrough();
   child.stdout = new PassThrough();
@@ -60,8 +64,17 @@ function createFakeAcpChild({ mode, stderr = "" } = {}) {
           },
         });
       } else if (msg.method === "authenticate") {
+        if (stderr) child.stderr.write(stderr);
         if (mode === "fail_authenticate") {
-          reply({ jsonrpc: "2.0", id: msg.id, error: { code: -32001, message: "auth rejected" } });
+          reply({ jsonrpc: "2.0", id: msg.id, error: authError ?? { code: -32001, message: "auth rejected" } });
+          continue;
+        }
+        if (mode === "timeout_authenticate") {
+          // 刻意不响应 authenticate，触发真实请求超时
+          continue;
+        }
+        if (mode === "eof_authenticate") {
+          child.kill();
           continue;
         }
         reply({ jsonrpc: "2.0", id: msg.id, result: {} });
@@ -171,7 +184,7 @@ function makeCoreAndDeliver(t, adapter) {
     store.close();
     rmSync(dir, { recursive: true, force: true });
   });
-  return { core, store, caller, target };
+  return { core, store, caller, target, sqlitePath: path.join(dir, "core.sqlite") };
 }
 
 test("WindsurfAcpTransport 真实发射全部发送前失败阶段并由 Core 持久化至 deliveries.evidence", async t => {
@@ -493,4 +506,442 @@ test("WindsurfAcpDeliveryAdapter & Core 安全负例: 非白名单阶段、非 b
   const msgAfterQuery = await wsfCore.getMessage({ principal_id: "p" }, { caller, message_id: sentWsf.message.message_id });
   assert.equal(Object.hasOwn(msgAfterQuery.delivery.evidence.evidence, "pre_send_stage"), false);
   assert.equal(WINDSURF_PRE_SEND_STAGES.length, 11);
+  assert.equal(WINDSURF_AUTH_ERROR_CATEGORIES.length, 7);
+});
+
+test("Windsurf authenticate 失败只落受审有限 auth_error_category 与合法整数 rpc_error_code，原始 RPC/stderr/密钥零落盘", async t => {
+  const RAW_MSG_SENTINEL = "SENSITIVE_RAW_RPC_MSG_DO_NOT_PERSIST_91827";
+  const RAW_DATA_SENTINEL = "SENSITIVE_RAW_RPC_DATA_PROXY_10_0_0_9_8899";
+  const RAW_STDERR_SENTINEL = "SENSITIVE_RAW_STDERR_LINE_55443";
+
+  const authCases = [
+    {
+      name: "connect_failed_32603",
+      child: () => createFakeAcpChild({
+        mode: "fail_authenticate",
+        stderr: RAW_STDERR_SENTINEL,
+        authError: {
+          code: -32603,
+          message: `Internal error: Failed to fetch team settings: Connection failed (${RAW_MSG_SENTINEL})`,
+          data: { detail: RAW_DATA_SENTINEL },
+        },
+      }),
+      expectedCategory: "auth_connect_failed",
+      expectedCode: -32603,
+    },
+    {
+      name: "rejected_32603",
+      child: () => createFakeAcpChild({
+        mode: "fail_authenticate",
+        stderr: RAW_STDERR_SENTINEL,
+        authError: {
+          code: -32603,
+          message: `Authentication failed: that API key was rejected (API key not found) ${RAW_MSG_SENTINEL}`,
+          data: RAW_DATA_SENTINEL,
+        },
+      }),
+      expectedCategory: "auth_rejected",
+      expectedCode: -32603,
+    },
+    {
+      name: "invalid_params_32602",
+      child: () => createFakeAcpChild({
+        mode: "fail_authenticate",
+        stderr: RAW_STDERR_SENTINEL,
+        authError: { code: -32602, message: `Invalid params: ${RAW_MSG_SENTINEL}`, data: RAW_DATA_SENTINEL },
+      }),
+      expectedCategory: "auth_invalid_params",
+      expectedCode: -32602,
+    },
+    {
+      name: "generic_internal_32603",
+      child: () => createFakeAcpChild({
+        mode: "fail_authenticate",
+        stderr: RAW_STDERR_SENTINEL,
+        authError: { code: -32603, message: `Internal error ${RAW_MSG_SENTINEL}`, data: RAW_DATA_SENTINEL },
+      }),
+      expectedCategory: "internal_error",
+      expectedCode: -32603,
+    },
+    {
+      name: "other_server_code_32005",
+      child: () => createFakeAcpChild({
+        mode: "fail_authenticate",
+        stderr: RAW_STDERR_SENTINEL,
+        authError: { code: -32005, message: `Custom backend failure ${RAW_MSG_SENTINEL}`, data: RAW_DATA_SENTINEL },
+      }),
+      expectedCategory: "rpc_error",
+      expectedCode: -32005,
+    },
+    {
+      name: "timeout_no_code",
+      child: () => createFakeAcpChild({ mode: "timeout_authenticate", stderr: RAW_STDERR_SENTINEL }),
+      requestTimeoutMs: 120,
+      expectedCategory: "auth_timeout",
+      expectedCode: undefined,
+    },
+    {
+      name: "transport_eof_no_code",
+      child: () => createFakeAcpChild({ mode: "eof_authenticate", stderr: RAW_STDERR_SENTINEL }),
+      expectedCategory: "auth_transport_ended",
+      expectedCode: undefined,
+    },
+  ];
+
+  for (const tc of authCases) {
+    const env = createWsfEnv(t, { withSession: true, withAuth: true });
+    const transport = new WindsurfAcpTransport({
+      appDataDir: env.root,
+      devinBinaryPath: env.binPath,
+      settleDelayMs: 0,
+      requestTimeoutMs: tc.requestTimeoutMs ?? 4000,
+      spawnProcess: tc.child,
+    });
+    const realExecute = transport.execute;
+    transport.execute = async (file, args, options) => {
+      if (args[0] === "daemon" && args[1] === "status") {
+        return { stdout: "Daemon running (PID 1234), 1 session(s) loaded", stderr: "" };
+      }
+      return realExecute(file, args, options);
+    };
+    t.after(() => transport.close());
+
+    const adapter = new WindsurfAcpDeliveryAdapter({
+      clientForTarget: (target, ctx) => transport.clientForTarget(target, ctx),
+      verifyPersistedDelivery: (target, ctx) => transport.verifyPersistedDelivery(target, ctx),
+    });
+    const { core, caller, target, sqlitePath } = makeCoreAndDeliver(t, adapter);
+    const sent = await core.sendMessage({ principal_id: "caller-p" }, {
+      caller,
+      origin: { kind: "agent_message", channel: "antigravity", source_ref: caller.conversation_id },
+      target: { machine_id: target.machine_id, host: target.host, surface: target.surface, conversation_id: target.conversation_id },
+      text: `auth diag ${tc.name}`,
+      dedupe_key: `wsf-auth-diag-${tc.name}`,
+    });
+    await core.drain();
+    const msg = await core.getMessage({ principal_id: "caller-p" }, { caller, message_id: sent.message.message_id });
+    const ev = msg.delivery.evidence.evidence;
+    assert.equal(msg.delivery.status, "prepared");
+    assert.equal(msg.delivery.evidence.outcome, "busy");
+    assert.equal(ev.request_sent, false);
+    assert.equal(ev.pre_send_stage, "authenticate");
+    assert.equal(ev.auth_error_category, tc.expectedCategory, `case=${tc.name}`);
+    assert.equal(ev.rpc_error_code, tc.expectedCode, `case=${tc.name}`);
+    assert.equal(Object.hasOwn(ev, "rpc_error_code"), tc.expectedCode !== undefined, `case=${tc.name}`);
+
+    const serialized = JSON.stringify(msg);
+    const sqliteRaw = readFileSync(sqlitePath).toString("latin1");
+    for (const secret of [RAW_MSG_SENTINEL, RAW_DATA_SENTINEL, RAW_STDERR_SENTINEL, "sk-synthetic-secret-token"]) {
+      assert.equal(serialized.includes(secret), false, `api leaked ${secret} in ${tc.name}`);
+      assert.equal(sqliteRaw.includes(secret), false, `sqlite leaked ${secret} in ${tc.name}`);
+    }
+  }
+});
+
+test("Windsurf authenticate 诊断两字段严格门控负例: 非该阶段、已开始请求、query、非白名单分类与越界/非整数错误码一律剥离", async t => {
+  const caller = { machine_id: "training", host: "antigravity", surface: "desktop", conversation_id: "sender-conv" };
+  const wsfTarget = {
+    machine_id: "training", host: "windsurf", surface: "desktop", conversation_id: "alpha-session",
+    binding_id: "wsf-gate", binding_generation: 1, adapter_id: "wsf-gate-adapter", capabilities: { next_model_boundary: true },
+  };
+
+  const negCases = [
+    {
+      name: "wrong_stage_attach_strips_auth_fields",
+      deliverEvidence: { kind: "receipt", request_sent: false, pre_send_stage: "attach", auth_error_category: "auth_rejected", rpc_error_code: -32603 },
+      outcome: "busy",
+      expectStage: "attach",
+      expectCat: false,
+      expectCode: false,
+    },
+    {
+      name: "invalid_category_and_out_of_range_code_stripped",
+      deliverEvidence: { kind: "receipt", request_sent: false, pre_send_stage: "authenticate", auth_error_category: "raw_message_leak", rpc_error_code: -99999 },
+      outcome: "busy",
+      expectStage: "authenticate",
+      expectCat: false,
+      expectCode: false,
+    },
+    {
+      name: "string_code_and_positive_code_stripped",
+      deliverEvidence: { kind: "receipt", request_sent: false, pre_send_stage: "authenticate", auth_error_category: "auth_connect_failed", rpc_error_code: "-32603" },
+      outcome: "busy",
+      expectStage: "authenticate",
+      expectCat: true,
+      expectCode: false,
+    },
+    {
+      name: "request_sent_true_strips_all",
+      deliverEvidence: { kind: "receipt", request_sent: true, pre_send_stage: "authenticate", auth_error_category: "auth_connect_failed", rpc_error_code: -32603 },
+      outcome: "busy",
+      expectStage: false,
+      expectCat: false,
+      expectCode: false,
+    },
+    {
+      name: "request_sent_unknown_and_outcome_unknown_strips_all",
+      deliverEvidence: { kind: "receipt", request_sent: "unknown", pre_send_stage: "authenticate", auth_error_category: "auth_connect_failed", rpc_error_code: -32603 },
+      outcome: "unknown",
+      expectStage: false,
+      expectCat: false,
+      expectCode: false,
+    },
+    {
+      name: "accepted_outcome_strips_all",
+      deliverEvidence: { kind: "receipt", request_sent: false, pre_send_stage: "authenticate", auth_error_category: "auth_connect_failed", rpc_error_code: -32603 },
+      outcome: "accepted",
+      expectStage: false,
+      expectCat: false,
+      expectCode: false,
+    },
+  ];
+
+  for (const tc of negCases) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "wsf-auth-gate-neg-"));
+    const store = new MessageStore({ filePath: path.join(dir, "core.sqlite") });
+    const adapter = {
+      submissionTracking: true,
+      async deliver(input) {
+        return {
+          delivery_id: input.delivery.delivery_id,
+          target_key: identityKey(input.target),
+          outcome: tc.outcome,
+          evidence: tc.deliverEvidence,
+        };
+      },
+      async query(input) {
+        return {
+          delivery_id: input.delivery.delivery_id,
+          target_key: identityKey(input.target),
+          outcome: "busy",
+          evidence: { kind: "receipt", request_sent: false, pre_send_stage: "authenticate", auth_error_category: "auth_rejected", rpc_error_code: -32603 },
+        };
+      },
+    };
+    const core = new CommunicationCore({
+      store,
+      adapters: new Map([["wsf-gate-adapter", adapter]]),
+      principals: new Map([["p", { id: "p", identity: caller, allowed_targets: ["wsf-gate"], allowed_origins: ["agent_message"] }]]),
+      targets: [wsfTarget],
+      maxAttempts: 1,
+    });
+    t.after(async () => {
+      await core.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const sent = await core.sendMessage({ principal_id: "p" }, {
+      caller,
+      origin: { kind: "agent_message", channel: "antigravity", source_ref: caller.conversation_id },
+      target: { machine_id: "training", host: "windsurf", surface: "desktop", conversation_id: "alpha-session" },
+      text: `neg ${tc.name}`,
+      dedupe_key: `wsf-auth-neg-${tc.name}`,
+    });
+    await core.drain();
+    const msg = await core.getMessage({ principal_id: "p" }, { caller, message_id: sent.message.message_id });
+    const ev = msg.delivery.evidence.evidence;
+    assert.equal(Object.hasOwn(ev, "pre_send_stage"), Boolean(tc.expectStage), `stage presence in ${tc.name}`);
+    if (tc.expectStage) assert.equal(ev.pre_send_stage, tc.expectStage, tc.name);
+    assert.equal(Object.hasOwn(ev, "auth_error_category"), tc.expectCat, `category presence in ${tc.name}`);
+    assert.equal(Object.hasOwn(ev, "rpc_error_code"), tc.expectCode, `code presence in ${tc.name}`);
+
+    // query 路径也绝不能写入两字段
+    store.updateDelivery(sent.delivery.delivery_id, { status: "unknown" });
+    await core.dispatchPending();
+    await core.drain();
+    const afterQ = await core.getMessage({ principal_id: "p" }, { caller, message_id: sent.message.message_id });
+    assert.equal(Object.hasOwn(afterQ.delivery.evidence.evidence, "pre_send_stage"), false, `query stage in ${tc.name}`);
+    assert.equal(Object.hasOwn(afterQ.delivery.evidence.evidence, "auth_error_category"), false, `query cat in ${tc.name}`);
+    assert.equal(Object.hasOwn(afterQ.delivery.evidence.evidence, "rpc_error_code"), false, `query code in ${tc.name}`);
+  }
+
+  // 并发合并连接在 authenticate 失败时共享同一脱敏分类与错误码
+  const env = createWsfEnv(t, { withSession: true, withAuth: true });
+  const transport = new WindsurfAcpTransport({
+    appDataDir: env.root,
+    devinBinaryPath: env.binPath,
+    settleDelayMs: 0,
+    spawnProcess: () => createFakeAcpChild({
+      mode: "fail_authenticate",
+      authError: { code: -32603, message: "Connection failed: proxy unreachable secret-host-leak" },
+    }),
+  });
+  const realExec = transport.execute;
+  transport.execute = async (file, args, options) => {
+    if (args[0] === "daemon" && args[1] === "status") {
+      return { stdout: "Daemon running (PID 1234), 1 session(s) loaded", stderr: "" };
+    }
+    return realExec(file, args, options);
+  };
+  t.after(() => transport.close());
+  const detailsA = [];
+  const detailsB = [];
+  await Promise.all([
+    transport.clientForTarget({ host: "windsurf", surface: "desktop", conversation_id: "alpha-session" }, {
+      onUnavailable: (stage, detail) => detailsA.push({ stage, detail }),
+    }),
+    transport.clientForTarget({ host: "windsurf", surface: "desktop", conversation_id: "alpha-session" }, {
+      onUnavailable: (stage, detail) => detailsB.push({ stage, detail }),
+    }),
+  ]);
+  assert.deepEqual(detailsA, [{ stage: "authenticate", detail: { auth_error_category: "auth_connect_failed", rpc_error_code: -32603 } }]);
+  assert.deepEqual(detailsB, [{ stage: "authenticate", detail: { auth_error_category: "auth_connect_failed", rpc_error_code: -32603 } }]);
+});
+
+test("Core WSF deliver 捕获真实 onRequestStarted 后，矛盾返回 busy/failed_before_send/request_sent=false 一律拒收为 unknown、不回 prepared、不落三字段，正常已开始成功不变", async t => {
+  const caller = { machine_id: "training", host: "antigravity", surface: "desktop", conversation_id: "sender-conv" };
+  const wsfTarget = {
+    machine_id: "training", host: "windsurf", surface: "desktop", conversation_id: "alpha-session",
+    binding_id: "wsf-hook-gate", binding_generation: 1, adapter_id: "wsf-hook-adapter", capabilities: { next_model_boundary: true },
+  };
+
+  for (const contradictory of [
+    {
+      name: "started_then_busy_request_sent_false_with_auth_fields",
+      reply: input => ({
+        delivery_id: input.delivery.delivery_id,
+        target_key: identityKey(input.target),
+        outcome: "busy",
+        evidence: {
+          kind: "receipt",
+          request_sent: false,
+          pre_send_stage: "authenticate",
+          auth_error_category: "auth_connect_failed",
+          rpc_error_code: -32603,
+        },
+      }),
+    },
+    {
+      name: "started_then_failed_before_send",
+      reply: input => ({
+        delivery_id: input.delivery.delivery_id,
+        target_key: identityKey(input.target),
+        outcome: "failed_before_send",
+        evidence: {
+          kind: "receipt",
+          request_sent: false,
+          pre_send_stage: "authenticate",
+          auth_error_category: "auth_rejected",
+          rpc_error_code: -32603,
+        },
+      }),
+    },
+    {
+      name: "started_then_accepted_with_false_request_sent",
+      reply: input => ({
+        delivery_id: input.delivery.delivery_id,
+        target_key: identityKey(input.target),
+        outcome: "accepted",
+        evidence: { kind: "receipt", request_sent: false },
+      }),
+    },
+  ]) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "wsf-hook-gate-"));
+    const sqlitePath = path.join(dir, "core.sqlite");
+    const store = new MessageStore({ filePath: sqlitePath });
+    let deliverCalls = 0;
+    let queryCalls = 0;
+    const adapter = {
+      submissionTracking: true,
+      async deliver(input) {
+        deliverCalls += 1;
+        await input.onRequestStarted();
+        return contradictory.reply(input);
+      },
+      async query(input) {
+        queryCalls += 1;
+        return {
+          delivery_id: input.delivery.delivery_id,
+          target_key: identityKey(input.target),
+          outcome: "unknown",
+        };
+      },
+    };
+    const core = new CommunicationCore({
+      store,
+      adapters: new Map([["wsf-hook-adapter", adapter]]),
+      principals: new Map([["p", { id: "p", identity: caller, allowed_targets: ["wsf-hook-gate"], allowed_origins: ["agent_message"] }]]),
+      targets: [wsfTarget],
+      maxAttempts: 3,
+    });
+    t.after(async () => {
+      await core.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const sent = await core.sendMessage({ principal_id: "p" }, {
+      caller,
+      origin: { kind: "agent_message", channel: "antigravity", source_ref: caller.conversation_id },
+      target: { machine_id: "training", host: "windsurf", surface: "desktop", conversation_id: "alpha-session" },
+      text: `hook gate ${contradictory.name}`,
+      dedupe_key: `wsf-hook-${contradictory.name}`,
+    });
+    await core.drain();
+    const msg = await core.getMessage({ principal_id: "p" }, { caller, message_id: sent.message.message_id });
+    assert.equal(msg.delivery.status, "unknown", `${contradictory.name} must become unknown, never prepared`);
+    assert.equal(msg.delivery.error?.code, "invalid_adapter_result", contradictory.name);
+    assert.equal(deliverCalls, 1, `${contradictory.name} must not retry deliver`);
+    const ev = msg.delivery.evidence?.evidence ?? {};
+    assert.equal(Object.hasOwn(ev, "request_sent"), false, `${contradictory.name} must not store request_sent`);
+    assert.equal(Object.hasOwn(ev, "pre_send_stage"), false, `${contradictory.name} must not store pre_send_stage`);
+    assert.equal(Object.hasOwn(ev, "auth_error_category"), false, `${contradictory.name} must not store auth_error_category`);
+    assert.equal(Object.hasOwn(ev, "rpc_error_code"), false, `${contradictory.name} must not store rpc_error_code`);
+
+    const sqliteRaw = readFileSync(sqlitePath).toString("latin1");
+    for (const forbidden of ["pre_send_stage", "auth_error_category", "rpc_error_code", "auth_connect_failed", "auth_rejected", "-32603"]) {
+      assert.equal(sqliteRaw.includes(forbidden), false, `sqlite must not persist ${forbidden} for ${contradictory.name}`);
+    }
+
+    // 再次 dispatchPending 只允许走 query，绝不再次调用 deliver
+    await core.dispatchPending();
+    await core.drain();
+    assert.equal(deliverCalls, 1, `${contradictory.name} must never re-deliver after dispatchPending`);
+    assert.ok(queryCalls >= 1, `${contradictory.name} should query unknown delivery`);
+  }
+
+  // 对照正例：真实调 onRequestStarted 后正常返回 accepted 照常成功落账
+  {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "wsf-hook-ok-"));
+    const store = new MessageStore({ filePath: path.join(dir, "core.sqlite") });
+    let deliverCalls = 0;
+    const adapter = {
+      submissionTracking: true,
+      async deliver(input) {
+        deliverCalls += 1;
+        await input.onRequestStarted();
+        return {
+          delivery_id: input.delivery.delivery_id,
+          target_key: identityKey(input.target),
+          outcome: "accepted",
+          evidence: { kind: "receipt", connector_id: "devin-cli", connection_id: "conn-1", protocol_version: 2 },
+        };
+      },
+      async query() { assert.fail("accepted delivery must not query"); },
+    };
+    const core = new CommunicationCore({
+      store,
+      adapters: new Map([["wsf-hook-adapter", adapter]]),
+      principals: new Map([["p", { id: "p", identity: caller, allowed_targets: ["wsf-hook-gate"], allowed_origins: ["agent_message"] }]]),
+      targets: [wsfTarget],
+      maxAttempts: 2,
+    });
+    t.after(async () => {
+      await core.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const sent = await core.sendMessage({ principal_id: "p" }, {
+      caller,
+      origin: { kind: "agent_message", channel: "antigravity", source_ref: caller.conversation_id },
+      target: { machine_id: "training", host: "windsurf", surface: "desktop", conversation_id: "alpha-session" },
+      text: "hook ok accepted",
+      dedupe_key: "wsf-hook-ok-accepted",
+    });
+    await core.drain();
+    const msg = await core.getMessage({ principal_id: "p" }, { caller, message_id: sent.message.message_id });
+    assert.equal(msg.delivery.status, "accepted");
+    assert.equal(deliverCalls, 1);
+  }
 });

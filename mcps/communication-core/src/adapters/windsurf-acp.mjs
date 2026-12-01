@@ -1,5 +1,12 @@
 import { identityKey, normalizeTarget, requireText } from "../contracts.mjs";
+import {
+  WINDSURF_AUTH_ERROR_CATEGORIES,
+  isValidJsonRpcErrorCode,
+  isValidWindsurfAuthErrorCategory,
+} from "../transports/devin-session-client.mjs";
 import { renderHostMessage } from "./host-message.mjs";
+
+export { WINDSURF_AUTH_ERROR_CATEGORIES, isValidJsonRpcErrorCode, isValidWindsurfAuthErrorCategory };
 
 const OUTCOMES = new Set(["accepted", "busy", "failed_before_send", "unknown"]);
 export const WINDSURF_PRE_SEND_STAGES = Object.freeze([
@@ -21,6 +28,18 @@ const TRANSIENT_CLOSE_REASONS = new Set([
 ]);
 const MODES = { next_model_boundary: "direct", when_idle: "queue" };
 
+function sanitizeAuthenticateDetail(detail) {
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return null;
+  const out = {};
+  if (isValidWindsurfAuthErrorCategory(detail.auth_error_category)) {
+    out.auth_error_category = detail.auth_error_category;
+  }
+  if (isValidJsonRpcErrorCode(detail.rpc_error_code)) {
+    out.rpc_error_code = detail.rpc_error_code;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 function result(input, outcome, reason, evidence = {}) {
   return {
     delivery_id: input.delivery.delivery_id,
@@ -31,13 +50,15 @@ function result(input, outcome, reason, evidence = {}) {
   };
 }
 
-function busy(input, reason, fixedRetryMs, preSendStage) {
+function busy(input, reason, fixedRetryMs, preSendStage, preSendDetail) {
   const retryAfterMs = fixedRetryMs ?? Math.min(45000, 1000 * (2 ** Math.min(6, Math.max(0, (input.delivery.attempt_count ?? 1) - 1))));
+  const safeDetail = preSendStage === "authenticate" ? sanitizeAuthenticateDetail(preSendDetail) : null;
   return {
     ...result(input, "busy", reason, {
       request_sent: false,
       retry_after_ms: retryAfterMs,
       ...(DIAGNOSTIC_STAGES.has(preSendStage) ? { pre_send_stage: preSendStage } : {}),
+      ...(safeDetail ?? {}),
     }),
     error: { code: "unavailable" },
   };
@@ -111,19 +132,23 @@ export class WindsurfAcpDeliveryAdapter {
     let client;
     let description;
     let preSendStage = "client_unavailable";
-    const onUnavailable = stage => {
-      if (DIAGNOSTIC_STAGES.has(stage)) preSendStage = stage;
+    let preSendDetail = null;
+    const onUnavailable = (stage, detail) => {
+      if (DIAGNOSTIC_STAGES.has(stage)) {
+        preSendStage = stage;
+        preSendDetail = stage === "authenticate" ? sanitizeAuthenticateDetail(detail) : null;
+      }
     };
     try {
       client = await this.clientForTarget(input.target, { signal: input.signal, onUnavailable });
       if (![client?.describe, client?.deliver, client?.query].every(method => typeof method === "function")) {
-        return busy(input, "native_client_unavailable", undefined, preSendStage);
+        return busy(input, "native_client_unavailable", undefined, preSendStage, preSendDetail);
       }
       description = await client.describe();
       if (!matchesBinding(description, input.target)) return busy(input, "native_session_binding_unverified", undefined, "binding_unverified");
       if (description.ready !== true) return busy(input, "native_session_not_ready", undefined, "session_not_ready");
     } catch {
-      return busy(input, "native_client_unavailable", undefined, preSendStage);
+      return busy(input, "native_client_unavailable", undefined, preSendStage, preSendDetail);
     }
 
     let effectivePolicy = input.message.envelope.delivery_policy;
@@ -160,7 +185,11 @@ export class WindsurfAcpDeliveryAdapter {
           await input.onRequestStarted?.();
         },
       });
-      return this.normalize(response, input, description);
+      const normalized = this.normalize(response, input, description);
+      if (started && (normalized.outcome === "busy" || normalized.outcome === "failed_before_send" || normalized.evidence?.request_sent === false)) {
+        return result(input, "unknown", "native_write_unconfirmed");
+      }
+      return normalized;
     } catch {
       return result(input, "unknown", "native_submission_unconfirmed");
     }

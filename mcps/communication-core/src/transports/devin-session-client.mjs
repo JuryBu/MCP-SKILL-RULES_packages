@@ -6,6 +6,62 @@ const DEFAULT_LIMITS = Object.freeze({ maxFrameBytes: 2097152, maxTextBytes: 270
 const PERSIST_POLL_DELAYS_MS = Object.freeze([900, 1800, 3200, 5500, 8500]);
 const STALE_TURN_RECONCILE_MS = 15000;
 
+export const WINDSURF_AUTH_ERROR_CATEGORIES = Object.freeze([
+  'auth_connect_failed',
+  'auth_rejected',
+  'auth_invalid_params',
+  'auth_timeout',
+  'auth_transport_ended',
+  'internal_error',
+  'rpc_error',
+]);
+const AUTH_ERROR_CATEGORY_SET = new Set(WINDSURF_AUTH_ERROR_CATEGORIES);
+
+export function isValidJsonRpcErrorCode(code) {
+  return Number.isSafeInteger(code) && code >= -32768 && code <= -32000;
+}
+
+export function isValidWindsurfAuthErrorCategory(category) {
+  return typeof category === 'string' && AUTH_ERROR_CATEGORY_SET.has(category);
+}
+
+function boundedErrorScanText(rpcError) {
+  if (!object(rpcError)) return '';
+  const parts = [];
+  if (typeof rpcError.message === 'string' && rpcError.message) {
+    parts.push(rpcError.message.slice(0, 1024));
+  }
+  if (typeof rpcError.data === 'string' && rpcError.data) {
+    parts.push(rpcError.data.slice(0, 1024));
+  } else if (object(rpcError.data)) {
+    try {
+      parts.push(JSON.stringify(rpcError.data).slice(0, 1024));
+    } catch {}
+  }
+  return parts.join(' ');
+}
+
+function classifyAuthenticateRpcError(rpcError) {
+  const rpcCode = isValidJsonRpcErrorCode(rpcError?.code) ? rpcError.code : null;
+  const text = boundedErrorScanText(rpcError);
+  let category;
+  if (rpcCode === -32602) {
+    category = 'auth_invalid_params';
+  } else if (/\b(?:api\s*key.{0,40}(?:rejected|not\s+found|invalid|expired|revoked)|invalid.{0,24}(?:api\s*key|token|credential)|unauthorized|unauthenticated|forbidden|auth(?:entication)?\s+(?:rejected|denied))\b/iu.test(text)) {
+    category = 'auth_rejected';
+  } else if (/\b(?:connection\s+failed|failed\s+to\s+fetch|econnrefused|econnreset|etimedout|enotfound|enetunreach|ehostunreach|eai_again|getaddrinfo|timed?\s*out|proxy\s+(?:error|failed|connect|refused|timeout|unreachable|rejected)|tunnel\s+(?:error|failed)|tls\s+(?:error|handshake|failed)|ssl\s+(?:error|handshake|failed)|cert(?:ificate)?\s+(?:error|verify|expired|invalid)|handshake\s+failed|socket\s+hang\s+up|network\s+(?:error|unreachable)|dns\s+(?:error|failed|lookup))\b/iu.test(text)) {
+    category = 'auth_connect_failed';
+  } else if (rpcCode === -32603) {
+    category = 'internal_error';
+  } else {
+    category = 'rpc_error';
+  }
+  return {
+    auth_error_category: category,
+    ...(rpcCode !== null ? { rpc_error_code: rpcCode } : {}),
+  };
+}
+
 function object(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -732,7 +788,14 @@ export function createDevinSessionClient({
     if (request.method === 'session/prompt') turnActive = false;
     if (hasError) {
       const code = Number.isSafeInteger(frame.error?.code) ? frame.error.code : null;
-      settle(request, 'unknown', 'native_rpc_error', { kind: 'rpc_error', rpc_id: request.id, code, ...binding() });
+      const authDiag = request.method === 'authenticate' ? classifyAuthenticateRpcError(frame.error) : null;
+      settle(request, 'unknown', 'native_rpc_error', {
+        kind: 'rpc_error',
+        rpc_id: request.id,
+        code,
+        ...(authDiag ? authDiag : {}),
+        ...binding(),
+      });
     } else request.onResult(frame.result, request);
     requests.delete(request.id);
     return { status: 'matched_response', rpc_id: request.id };

@@ -8,7 +8,43 @@ import { DatabaseSync, constants as sqlite } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { createLinkedAbortSignal } from "../abort-signal.mjs";
-import { createDevinSessionClient } from "./devin-session-client.mjs";
+import {
+  createDevinSessionClient,
+  isValidJsonRpcErrorCode,
+  isValidWindsurfAuthErrorCategory,
+} from "./devin-session-client.mjs";
+
+function sanitizeAuthFailureDetail(authRes) {
+  if (!authRes || typeof authRes !== "object") return null;
+  let category = isValidWindsurfAuthErrorCategory(authRes.evidence?.auth_error_category)
+    ? authRes.evidence.auth_error_category
+    : null;
+  const rawCode = authRes.evidence?.rpc_error_code ?? authRes.evidence?.code;
+  const rpcCode = isValidJsonRpcErrorCode(rawCode) ? rawCode : null;
+  if (!category) {
+    const reason = typeof authRes.reason === "string" ? authRes.reason : "";
+    if (reason === "response_timeout" || reason === "timeout_before_send") {
+      category = "auth_timeout";
+    } else if (
+      reason === "eof"
+      || reason === "process_exited"
+      || reason === "transport_closed"
+      || reason === "client_closed"
+      || reason === "write_failed"
+      || reason === "write_failed_may_have_sent"
+    ) {
+      category = "auth_transport_ended";
+    } else if (reason === "invalid_auth_input") {
+      category = "auth_invalid_params";
+    } else if (reason === "invalid_auth_response") {
+      category = "rpc_error";
+    }
+  }
+  const out = {};
+  if (category) out.auth_error_category = category;
+  if (rpcCode !== null) out.rpc_error_code = rpcCode;
+  return Object.keys(out).length > 0 ? out : null;
+}
 
 const executeFile = promisify(execFile);
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
@@ -316,6 +352,7 @@ export class WindsurfAcpTransport {
     maxRetainedClosed = 8,
     idleTtlMs = 180000,
     settleDelayMs = 900,
+    requestTimeoutMs = 12000,
     verifyNegativeCacheMs = 5000,
     now = () => Date.now(),
     execute = executeFile,
@@ -330,6 +367,7 @@ export class WindsurfAcpTransport {
     this.maxRetainedClosed = Math.max(1, Math.min(16, maxRetainedClosed));
     this.idleTtlMs = Math.max(15000, idleTtlMs);
     this.settleDelayMs = Math.max(0, Math.min(5000, settleDelayMs));
+    this.requestTimeoutMs = Math.max(50, Math.min(60000, requestTimeoutMs));
     this.verifyNegativeCacheMs = Math.max(0, Math.min(45000, verifyNegativeCacheMs));
     this.now = now;
     this.execute = execute;
@@ -670,9 +708,11 @@ export class WindsurfAcpTransport {
   }
 
   async clientForTarget(target, { signal, queryOnly = false, onUnavailable } = {}) {
-    const reportUnavailable = stage => {
+    const reportUnavailable = (stage, detail = null) => {
       if (!queryOnly && typeof onUnavailable === "function" && typeof stage === "string") {
-        try { onUnavailable(stage); } catch {}
+        try {
+          onUnavailable(stage, stage === "authenticate" ? detail : null);
+        } catch {}
       }
     };
     if (this.closed) {
@@ -713,7 +753,7 @@ export class WindsurfAcpTransport {
         if (this.connecting.has(resolved.slug)) return { pendingConnect: this.connecting.get(resolved.slug) };
 
         handedOff = true;
-        const connectState = { promise: null, failureStage: null };
+        const connectState = { promise: null, failureStage: null, failureDetail: null };
         const connectPromise = (async () => {
           const connectOnce = async (spawnArgs, allowStdioAcp) => {
             let client = null;
@@ -762,7 +802,7 @@ export class WindsurfAcpTransport {
               connectorId: "devin-cli",
               sessionId: resolved.slug,
               cwd: resolved.cwd,
-              requestTimeoutMs: 12000,
+              requestTimeoutMs: this.requestTimeoutMs,
               evictSettled: true,
               allowStdioAcp,
               sendLine: line => new Promise((resolveWrite, rejectWrite) => {
@@ -865,9 +905,10 @@ export class WindsurfAcpTransport {
               signal: effSignal,
             });
             if (authRes.outcome !== "accepted") {
+              const authDetail = sanitizeAuthFailureDetail(authRes);
               client.close("authenticate_failed");
               await terminateChild();
-              return { client: null, stderrText, failedBeforeAuth: false, failureStage: "authenticate" };
+              return { client: null, stderrText, failedBeforeAuth: false, failureStage: "authenticate", failureDetail: authDetail };
             }
             currentStage = "attach";
             const attachRes = await client.attach({ signal: effSignal });
@@ -890,11 +931,17 @@ export class WindsurfAcpTransport {
               return { client: null, stderrText, failedBeforeAuth: false, failureStage: "session_not_ready" };
             }
             this.active.set(resolved.slug, { client, child, terminateChild, sessionsDb: resolved.sessionsDb });
-            return { client, stderrText, failedBeforeAuth: false, failureStage: null };
+            return { client, stderrText, failedBeforeAuth: false, failureStage: null, failureDetail: null };
           } catch {
             try { client?.close("connect_exception"); } catch {}
             try { await terminateChild(); } catch {}
-            return { client: null, stderrText, failedBeforeAuth: currentStage === "start_acp" || currentStage === "initialize", failureStage: currentStage };
+            return {
+              client: null,
+              stderrText,
+              failedBeforeAuth: currentStage === "start_acp" || currentStage === "initialize",
+              failureStage: currentStage,
+              failureDetail: currentStage === "authenticate" ? { auth_error_category: "auth_transport_ended" } : null,
+            };
           }
         };
 
@@ -902,12 +949,16 @@ export class WindsurfAcpTransport {
           const daemon = await this.checkDaemonStatus(effSignal, 500);
           if (!daemon.running || this.closed) {
             connectState.failureStage = this.closed ? "admit_client" : "check_daemon";
+            connectState.failureDetail = null;
             return null;
           }
 
           if (daemon.mode === "acp_stdio") {
             const stdioRes = await connectOnce(["acp"], true);
-            if (!stdioRes.client) connectState.failureStage = stdioRes.failureStage ?? "start_acp";
+            if (!stdioRes.client) {
+              connectState.failureStage = stdioRes.failureStage ?? "start_acp";
+              connectState.failureDetail = connectState.failureStage === "authenticate" ? (stdioRes.failureDetail ?? null) : null;
+            }
             return stdioRes.client;
           }
 
@@ -921,12 +972,15 @@ export class WindsurfAcpTransport {
               return fallbackRes.client;
             }
             connectState.failureStage = fallbackRes.failureStage ?? "start_acp";
+            connectState.failureDetail = connectState.failureStage === "authenticate" ? (fallbackRes.failureDetail ?? null) : null;
             return null;
           }
           connectState.failureStage = daemonRes.failureStage ?? "start_acp";
+          connectState.failureDetail = connectState.failureStage === "authenticate" ? (daemonRes.failureDetail ?? null) : null;
           return null;
         } catch {
           connectState.failureStage = "start_acp";
+          connectState.failureDetail = null;
           return null;
         }
       })().finally(() => {
@@ -953,7 +1007,8 @@ export class WindsurfAcpTransport {
     }
     const client = await pendingOrClient.pendingConnect.promise;
     if (!client) {
-      reportUnavailable(pendingOrClient.pendingConnect.failureStage ?? "client_unavailable");
+      const stage = pendingOrClient.pendingConnect.failureStage ?? "client_unavailable";
+      reportUnavailable(stage, stage === "authenticate" ? pendingOrClient.pendingConnect.failureDetail : null);
     }
     return client;
   }

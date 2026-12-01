@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { createLinkedAbortSignal } from "./abort-signal.mjs";
-import { WINDSURF_PRE_SEND_STAGES } from "./adapters/windsurf-acp.mjs";
+import {
+  WINDSURF_AUTH_ERROR_CATEGORIES,
+  WINDSURF_PRE_SEND_STAGES,
+  isValidJsonRpcErrorCode,
+} from "./adapters/windsurf-acp.mjs";
 import {
   CoreError,
   assertExactKeys,
@@ -108,11 +112,16 @@ function isReplyObservableDelivery(delivery) {
   return Boolean(delivery && (delivery.status === "accepted" || hasObservablePartialQqReceipt(delivery)));
 }
 
-function safeAdapterOutcome(result, delivery, method, message) {
+function safeAdapterOutcome(result, delivery, method, message, { requestStarted = false } = {}) {
   if (!result || typeof result !== "object" || Array.isArray(result)) return unknownOutcome(delivery, "invalid_adapter_result");
   const outcome = result.outcome;
   if (!DELIVERY_RESULTS.has(outcome) || result.delivery_id !== delivery.delivery_id || result.target_key !== delivery.target_key) {
     return unknownOutcome(delivery, "invalid_adapter_result");
+  }
+  if (method === "deliver" && delivery.target_snapshot?.host === "windsurf" && requestStarted === true) {
+    if (outcome === "busy" || outcome === "failed_before_send" || result.evidence?.request_sent === false) {
+      return unknownOutcome(delivery, "invalid_adapter_result");
+    }
   }
   const evidence = { operation: method };
   const suppliedEvidence = result.evidence;
@@ -129,6 +138,15 @@ function safeAdapterOutcome(result, delivery, method, message) {
       && typeof suppliedEvidence.pre_send_stage === "string"
       && WINDSURF_PRE_SEND_STAGES.includes(suppliedEvidence.pre_send_stage)) {
       evidence.pre_send_stage = suppliedEvidence.pre_send_stage;
+      if (evidence.pre_send_stage === "authenticate") {
+        if (typeof suppliedEvidence.auth_error_category === "string"
+          && WINDSURF_AUTH_ERROR_CATEGORIES.includes(suppliedEvidence.auth_error_category)) {
+          evidence.auth_error_category = suppliedEvidence.auth_error_category;
+        }
+        if (isValidJsonRpcErrorCode(suppliedEvidence.rpc_error_code)) {
+          evidence.rpc_error_code = suppliedEvidence.rpc_error_code;
+        }
+      }
     }
   }
   const observedAt = suppliedEvidence?.observed_at;
@@ -1613,7 +1631,7 @@ export class CommunicationCore {
       const response = await Promise.race([invocation, interrupted]);
       if (response.error) return interruptedOutcome(response.error.code);
       try {
-        return safeAdapterOutcome(response.result, delivery, method, message);
+        return safeAdapterOutcome(response.result, delivery, method, message, { requestStarted });
       } catch {
         return unknownOutcome(delivery, "invalid_adapter_result");
       }
