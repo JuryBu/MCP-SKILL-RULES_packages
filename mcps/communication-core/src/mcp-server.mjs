@@ -5,6 +5,7 @@ import { z } from "zod";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, CancelledNotificationSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { createLinkedAbortSignal } from "./abort-signal.mjs";
 import { CoreError, normalizeIdentity } from "./contracts.mjs";
 import { formatRecentSnapshotMcp } from "./host-conversation-content.mjs";
 import { boardOperations } from "./board-entry-contract.mjs";
@@ -442,13 +443,15 @@ function makeServer(core, principalId, requestSignal, sharedFacade = false) {
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: listCommunicationToolDefinitions(features) }));
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     let submittedCaller;
+    let linked;
     try {
       const entry = entries.find(candidate => candidate.definition.name === request.params.name);
       if (!entry) throw new CoreError("invalid_input", "未知工具");
       const parsed = entry.validator.safeParse(request.params.arguments);
       if (!parsed.success) throw new CoreError("invalid_input", "工具参数无效");
       if (entry === communicationContactsTool || entry === boardTool) submittedCaller = parsed.data.caller;
-      const signal = AbortSignal.any([requestSignal, extra.signal]);
+      linked = createLinkedAbortSignal({ signals: [requestSignal, extra.signal] });
+      const { signal } = linked;
       const verboseReceipt = entry.method === "sendMessage" && parsed.data.verbose_receipt === true;
       const coreArgs = stripUndefinedFields(parsed.data, entry.method === "sendMessage" ? ["verbose_receipt"] : []);
       const context = { principal_id: principalId, signal, shared_facade: sharedFacade };
@@ -468,6 +471,8 @@ function makeServer(core, principalId, requestSignal, sharedFacade = false) {
       return { structuredContent: result, content: [{ type: "text", text: `${TOOL_RESULT_TEXT_PREFIX}${serialized}` }] };
     } catch (error) {
       return withSubmittedCaller(toolFailure(error), submittedCaller);
+    } finally {
+      linked?.cleanup();
     }
   });
   return server;

@@ -1,3 +1,4 @@
+import { withLinkedAbortSignal } from "./abort-signal.mjs";
 import { CoreError, requireText } from "./contracts.mjs";
 
 const ACTIVE = new Set(["active", "inProgress", "running"]);
@@ -34,11 +35,11 @@ function itemTime(entry) {
 async function optionalMetadata(inspectThread, target, signal, now) {
   if (typeof inspectThread !== "function") return null;
   try {
-    const timeLimit = AbortSignal.timeout(1800);
-    const lookupSignal = signal ? AbortSignal.any([signal, timeLimit]) : timeLimit;
-    const result = await inspectThread(target, { signal: lookupSignal });
-    if (lookupSignal.aborted || result?.threadId !== target || result.found !== true || result.thread?.id !== target) return null;
-    return { thread: result.thread, observed_at: new Date(now()).toISOString() };
+    return await withLinkedAbortSignal({ signals: [signal], timeoutMs: 1800 }, async ({ signal: lookupSignal }) => {
+      const result = await inspectThread(target, { signal: lookupSignal });
+      if (lookupSignal.aborted || result?.threadId !== target || result.found !== true || result.thread?.id !== target) return null;
+      return { thread: result.thread, observed_at: new Date(now()).toISOString() };
+    });
   } catch {
     return null;
   }

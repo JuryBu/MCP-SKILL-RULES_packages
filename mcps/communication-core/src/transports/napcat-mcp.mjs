@@ -1,6 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { types } from "node:util";
+import { createLinkedAbortSignal } from "../abort-signal.mjs";
 import { CoreError } from "../contracts.mjs";
 import { normalizeOwnerWindowBinding } from "../owner-window-ingress.mjs";
 
@@ -165,7 +166,8 @@ export class NapcatMcpTransport {
     let onAbort;
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), timeoutMs);
-    const requestSignal = AbortSignal.any([deadline.signal, this.#shutdown.signal, ...(signal ? [signal] : [])]);
+    const requestLinked = createLinkedAbortSignal({ signals: [deadline.signal, this.#shutdown.signal, signal] });
+    const requestSignal = requestLinked.signal;
     const options = { signal: requestSignal, timeout: timeoutMs, maxTotalTimeout: timeoutMs, resetTimeoutOnProgress: false };
     const interrupted = new Promise((resolve, reject) => {
       onAbort = () => {
@@ -214,6 +216,7 @@ export class NapcatMcpTransport {
     } finally {
       clearTimeout(timer);
       requestSignal.removeEventListener("abort", onAbort);
+      requestLinked.cleanup();
     }
   }
 

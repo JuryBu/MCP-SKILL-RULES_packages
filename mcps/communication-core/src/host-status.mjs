@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from "./abort-signal.mjs";
 import { codexModelObservation, projectModelObservation, unknownModelObservation } from "./host-model-observation.mjs";
 
 const UNKNOWN = "unknown";
@@ -371,9 +372,12 @@ export class HostStatusProvider {
     if (code) Object.assign(result, { code, reason: diagnostic(code) });
     if (hasConversation && result.conversation_exists === true && typeof reader.observeModel === "function") {
       const observeKind = async kind => {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort("status_timeout"), this.modelTimeoutMs);
-        const modelSignal = AbortSignal.any([signal, controller.signal]);
+        const linked = createLinkedAbortSignal({
+          signals: [signal],
+          timeoutMs: this.modelTimeoutMs,
+          timeoutReason: "status_timeout",
+        });
+        const modelSignal = linked.signal;
         try {
           const observation = await read(reader, "observeModel", target, modelSignal, "status_conversation_unsupported", { kind, context: conversation.value?.model_context });
           result.model_observation[kind] = observation.value
@@ -382,14 +386,17 @@ export class HostStatusProvider {
         } catch {
           result.model_observation[kind] = unknownModelObservation(source, "model_observation_unavailable")[kind];
         } finally {
-          clearTimeout(timer);
+          linked.cleanup();
         }
       };
       await observeKind("last_invocation");
       if (result.model_observation.last_invocation.model !== UNKNOWN && typeof reader.observeModelCatalog === "function") {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort("status_timeout"), this.modelTimeoutMs);
-        const modelSignal = AbortSignal.any([signal, controller.signal]);
+        const linked = createLinkedAbortSignal({
+          signals: [signal],
+          timeoutMs: this.modelTimeoutMs,
+          timeoutReason: "status_timeout",
+        });
+        const modelSignal = linked.signal;
         const previous = result.model_observation.last_invocation;
         try {
           const catalogue = await read(reader, "observeModelCatalog", target, modelSignal, "status_conversation_unsupported", {
@@ -402,7 +409,7 @@ export class HostStatusProvider {
         } catch {
           result.model_observation.last_invocation = { ...previous, catalog_code: "model_catalog_unavailable" };
         } finally {
-          clearTimeout(timer);
+          linked.cleanup();
         }
       }
       await observeKind("current_selection");

@@ -1,5 +1,6 @@
 import { mkdir, readFile, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import { withLinkedAbortSignal } from "./abort-signal.mjs";
 import { CoreError, assertExactKeys, digest, identityKey, normalizeIdentity, normalizeTarget, requireInteger, requireText } from "./contracts.mjs";
 import { CommunicationCore } from "./core.mjs";
 import { MessageStore } from "./store.mjs";
@@ -484,9 +485,9 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
         let cachedAgList = { expiresAt: 0, conversations: null };
         ownerTitleProviders.set("antigravity", async (source, { signal, canList }) => {
           if (summaryIndex && !signal?.aborted) {
-            const subTimeout = AbortSignal.timeout(1200);
-            const subSignal = signal ? AbortSignal.any([signal, subTimeout]) : subTimeout;
-            const result = await summaryIndex.find({ conversationId: source.conversation_id, signal: subSignal }).catch(() => null);
+            const result = await withLinkedAbortSignal({ signals: [signal], timeoutMs: 1200 }, ({ signal: subSignal }) =>
+              summaryIndex.find({ conversationId: source.conversation_id, signal: subSignal }).catch(() => null),
+            );
             if (result?.cascade_id === source.conversation_id && typeof result.title === "string" && result.title.trim()) {
               return result.title;
             }

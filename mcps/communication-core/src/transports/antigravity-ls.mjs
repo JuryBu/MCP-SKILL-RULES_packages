@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { join, win32 } from "node:path";
+import { createLinkedAbortSignal, withLinkedAbortSignal } from "../abort-signal.mjs";
 import { CoreError, requireInteger, requireText } from "../contracts.mjs";
 import { readAntigravityRendererModel } from "../host-model-observation.mjs";
 import { antigravityWorkspaceLabels } from "../antigravity-summary-index.mjs";
@@ -315,9 +316,13 @@ export class AntigravityLsTransport {
 
   async request(endpoint, method, payload, signal, { maxResponseBytes = this.maxResponseBytes, discardBody = false } = {}) {
     if (this.closed || !METHODS.has(method) || (discardBody && method !== "GetCascadeTrajectoryGeneratorMetadata")) throw failure("ls_method_rejected");
-    const combined = AbortSignal.any([this.closeController.signal, AbortSignal.timeout(this.timeoutMs), ...(signal ? [signal] : [])]);
-    if (combined.aborted) throw failure("ls_cancelled");
+    const linked = createLinkedAbortSignal({
+      signals: [this.closeController.signal, signal],
+      timeoutMs: this.timeoutMs,
+    });
+    const combined = linked.signal;
     try {
+      if (combined.aborted) throw failure("ls_cancelled");
       const response = await this.fetchImpl(`http://127.0.0.1:${endpoint.port}/${SERVICE}/${method}`, {
         method: "POST", redirect: "error", signal: combined,
         headers: { "content-type": "application/json", "x-codeium-csrf-token": endpoint.csrf },
@@ -352,52 +357,58 @@ export class AntigravityLsTransport {
     } catch (error) {
       if (error instanceof CoreError) throw error;
       throw failure();
+    } finally {
+      linked.cleanup();
     }
   }
 
   async resolve(target, { signal } = {}) {
     const cascadeId = requireText(target?.conversation_id, "conversation_id", 256);
-    const operationSignal = AbortSignal.any([this.closeController.signal, AbortSignal.timeout(this.timeoutMs), ...(signal ? [signal] : [])]);
-    if (operationSignal.aborted) throw failure("ls_cancelled");
-    const candidates = await waitForDiscovery(this.discover({ signal: operationSignal }), operationSignal);
-    if (operationSignal.aborted) throw failure("ls_cancelled");
-    const matches = [];
-    for (const candidate of candidates) {
-      for (const port of candidate.ports) {
-        const endpoint = { pid: candidate.pid, csrf: candidate.csrf, port, ls_ports: candidate.ports,
-          ...(candidate.host_pid ? { host_pid: candidate.host_pid, host_ports: candidate.host_ports } : {}),
-        };
-        try {
-          const body = await this.request(endpoint, "GetAllCascadeTrajectories", {}, operationSignal);
-          const summary = body.trajectorySummaries?.[cascadeId];
-          let description;
-          if (summary) {
-            if (summary.trajectoryMetadata?.rootConversationId !== cascadeId) continue;
-            description = {
-              cascade_id: cascadeId,
-              trajectory_id: requireText(summary.trajectoryId, "trajectory_id", 256),
-              status: requireText(summary.status, "status", 128),
-              step_count: requireInteger(summary.stepCount ?? 0, "step_count", 0),
-              title: typeof summary.summary === "string" ? summary.summary : "",
-            };
-          } else {
-            const stored = await this.request(endpoint, "GetCascadeTrajectorySteps", { cascadeId, stepOffset: 0 }, operationSignal);
-            const { steps } = compactAntigravitySteps(stored);
-            if (!steps.length || steps.length >= 2000 || steps.some((step, index) => step.index !== index || step.cascade_id !== cascadeId)) continue;
-            const trajectories = new Set(steps.map(step => step.trajectory_id));
-            if (trajectories.size !== 1) continue;
-            const trajectoryId = requireText(steps[0].trajectory_id, "trajectory_id", 256);
-            description = { cascade_id: cascadeId, trajectory_id: trajectoryId, status: "CASCADE_RUN_STATUS_NOT_LOADED", step_count: steps.length, title: "", identity_source: "persisted_trajectory_steps" };
+    return withLinkedAbortSignal({
+      signals: [this.closeController.signal, signal],
+      timeoutMs: this.timeoutMs,
+    }, async ({ signal: operationSignal }) => {
+      if (operationSignal.aborted) throw failure("ls_cancelled");
+      const candidates = await waitForDiscovery(this.discover({ signal: operationSignal }), operationSignal);
+      if (operationSignal.aborted) throw failure("ls_cancelled");
+      const matches = [];
+      for (const candidate of candidates) {
+        for (const port of candidate.ports) {
+          const endpoint = { pid: candidate.pid, csrf: candidate.csrf, port, ls_ports: candidate.ports,
+            ...(candidate.host_pid ? { host_pid: candidate.host_pid, host_ports: candidate.host_ports } : {}),
+          };
+          try {
+            const body = await this.request(endpoint, "GetAllCascadeTrajectories", {}, operationSignal);
+            const summary = body.trajectorySummaries?.[cascadeId];
+            let description;
+            if (summary) {
+              if (summary.trajectoryMetadata?.rootConversationId !== cascadeId) continue;
+              description = {
+                cascade_id: cascadeId,
+                trajectory_id: requireText(summary.trajectoryId, "trajectory_id", 256),
+                status: requireText(summary.status, "status", 128),
+                step_count: requireInteger(summary.stepCount ?? 0, "step_count", 0),
+                title: typeof summary.summary === "string" ? summary.summary : "",
+              };
+            } else {
+              const stored = await this.request(endpoint, "GetCascadeTrajectorySteps", { cascadeId, stepOffset: 0 }, operationSignal);
+              const { steps } = compactAntigravitySteps(stored);
+              if (!steps.length || steps.length >= 2000 || steps.some((step, index) => step.index !== index || step.cascade_id !== cascadeId)) continue;
+              const trajectories = new Set(steps.map(step => step.trajectory_id));
+              if (trajectories.size !== 1) continue;
+              const trajectoryId = requireText(steps[0].trajectory_id, "trajectory_id", 256);
+              description = { cascade_id: cascadeId, trajectory_id: trajectoryId, status: "CASCADE_RUN_STATUS_NOT_LOADED", step_count: steps.length, title: "", identity_source: "persisted_trajectory_steps" };
+            }
+            matches.push({ endpoint, description });
+          } catch {
           }
-          matches.push({ endpoint, description });
-        } catch {
+          if (operationSignal.aborted) throw failure("ls_cancelled");
         }
-        if (operationSignal.aborted) throw failure("ls_cancelled");
       }
-    }
-    if (matches.length !== 1) throw failure(matches.length ? "ls_target_ambiguous" : "ls_target_unavailable");
-    this.endpoints.set(cascadeId, { ...matches[0].endpoint, trajectory_id: matches[0].description.trajectory_id, observed_at: Date.now() });
-    return matches[0];
+      if (matches.length !== 1) throw failure(matches.length ? "ls_target_ambiguous" : "ls_target_unavailable");
+      this.endpoints.set(cascadeId, { ...matches[0].endpoint, trajectory_id: matches[0].description.trajectory_id, observed_at: Date.now() });
+      return matches[0];
+    });
   }
 
   async describe(target, options = {}) {
@@ -457,114 +468,124 @@ export class AntigravityLsTransport {
   }
 
   async listContentIndex({ signal } = {}) {
-    const deadline = AbortSignal.any([this.closeController.signal, AbortSignal.timeout(this.timeoutMs), ...(signal ? [signal] : [])]);
-    const { entries, partial } = await this.#contentIndex(deadline);
-    return { conversations: [...entries.values()].map(entry => entry.description), partial };
+    return withLinkedAbortSignal({
+      signals: [this.closeController.signal, signal],
+      timeoutMs: this.timeoutMs,
+    }, async ({ signal: deadline }) => {
+      const { entries, partial } = await this.#contentIndex(deadline);
+      return { conversations: [...entries.values()].map(entry => entry.description), partial };
+    });
   }
 
   async readContentTail(target, { signal, verifyColdTarget } = {}) {
-    const deadline = AbortSignal.any([this.closeController.signal, AbortSignal.timeout(this.timeoutMs), ...(signal ? [signal] : [])]);
-    const id = requireText(target?.conversation_id, "conversation_id", 256);
-    const { entries, ambiguous, respondingEndpoints } = await this.#contentIndex(deadline);
-    let match = entries.get(id);
-    let cold = false;
-    if (!match && !ambiguous.has(id) && respondingEndpoints.length === 1 && typeof verifyColdTarget === "function"
-      && await verifyColdTarget(deadline) === true && !deadline.aborted) {
-      const endpoint = respondingEndpoints[0];
-      await this.request(endpoint, "GetCascadeTrajectoryGeneratorMetadata", { cascadeId: id }, deadline, { discardBody: true });
-      const refreshed = await this.request(endpoint, "GetAllCascadeTrajectories", {}, deadline, { maxResponseBytes: CONTENT_INDEX_BYTES });
-      const row = refreshed.trajectorySummaries;
-      if (row && typeof row === "object" && !Array.isArray(row) && Object.hasOwn(row, id)) {
-        const description = contentDescription(id, row[id]);
-        if (description && Number.isSafeInteger(row[id].stepCount) && row[id].stepCount > 0) {
-          match = { endpoint, description };
-          cold = true;
+    return withLinkedAbortSignal({
+      signals: [this.closeController.signal, signal],
+      timeoutMs: this.timeoutMs,
+    }, async ({ signal: deadline }) => {
+      const id = requireText(target?.conversation_id, "conversation_id", 256);
+      const { entries, ambiguous, respondingEndpoints } = await this.#contentIndex(deadline);
+      let match = entries.get(id);
+      let cold = false;
+      if (!match && !ambiguous.has(id) && respondingEndpoints.length === 1 && typeof verifyColdTarget === "function"
+        && await verifyColdTarget(deadline) === true && !deadline.aborted) {
+        const endpoint = respondingEndpoints[0];
+        await this.request(endpoint, "GetCascadeTrajectoryGeneratorMetadata", { cascadeId: id }, deadline, { discardBody: true });
+        const refreshed = await this.request(endpoint, "GetAllCascadeTrajectories", {}, deadline, { maxResponseBytes: CONTENT_INDEX_BYTES });
+        const row = refreshed.trajectorySummaries;
+        if (row && typeof row === "object" && !Array.isArray(row) && Object.hasOwn(row, id)) {
+          const description = contentDescription(id, row[id]);
+          if (description && Number.isSafeInteger(row[id].stepCount) && row[id].stepCount > 0) {
+            match = { endpoint, description };
+            cold = true;
+          }
         }
       }
-    }
-    if (!match) throw failure("ls_target_unavailable");
-    const { endpoint, description } = match;
-    const offsets = [...new Set([CONTENT_TAIL_STEPS, 32, 8].map(count => Math.max(0, description.step_count - count)))];
-    let offset;
-    let raw;
-    for (const start of offsets) {
-      try {
-        raw = await this.request(endpoint, "GetCascadeTrajectorySteps", { cascadeId: id, stepOffset: start }, deadline,
-          { maxResponseBytes: CONTENT_TAIL_BYTES });
-        offset = start;
-        break;
-      } catch (error) {
-        if (error?.code !== "ls_response_too_large" || deadline.aborted) throw error;
+      if (!match) throw failure("ls_target_unavailable");
+      const { endpoint, description } = match;
+      const offsets = [...new Set([CONTENT_TAIL_STEPS, 32, 8].map(count => Math.max(0, description.step_count - count)))];
+      let offset;
+      let raw;
+      for (const start of offsets) {
+        try {
+          raw = await this.request(endpoint, "GetCascadeTrajectorySteps", { cascadeId: id, stepOffset: start }, deadline,
+            { maxResponseBytes: CONTENT_TAIL_BYTES });
+          offset = start;
+          break;
+        } catch (error) {
+          if (error?.code !== "ls_response_too_large" || deadline.aborted) throw error;
+        }
       }
-    }
-    if (raw === undefined) throw failure("ls_response_too_large");
-    const { steps } = compactAntigravitySteps(raw, offset);
-    if (steps.length > CONTENT_TAIL_STEPS || steps.some((step, index) => step.index !== offset + index
-      || ((cold || step.cascade_id) && step.cascade_id !== id)
-      || ((cold || step.trajectory_id) && step.trajectory_id !== description.trajectory_id))) {
-      throw failure("ls_invalid_steps");
-    }
-    const observedStep = steps.findLast(step => ["CORTEX_STEP_TYPE_PLANNER_RESPONSE", "planner_response"].includes(step.type)
-      && typeof step.model === "string");
-    let current;
-    let catalog;
-    if (deadline.aborted) throw failure("ls_cancelled");
-    const metadataSignal = AbortSignal.any([deadline, AbortSignal.timeout(1200)]);
-    await Promise.all([
-      readAntigravityRendererModel(target, endpoint, { signal: metadataSignal, WebSocketImpl: this.WebSocketImpl, fetchImpl: this.fetchImpl })
-        .then(value => { current = value; }, () => {}),
-      this.request(endpoint, "GetCascadeModelConfigData", {}, metadataSignal, { maxResponseBytes: 256 * 1024 })
-        .then(value => { catalog = value?.clientModelConfigs; }, () => {}),
-    ]);
-    if (deadline.aborted) throw failure("ls_cancelled");
-    const named = model => {
-      if (typeof model !== "string" || model === "unknown") return undefined;
-      const matches = Array.isArray(catalog) ? catalog.filter(entry => entry?.modelOrAlias?.model === model || entry?.modelId === model) : [];
-      return matches.length === 1 && typeof matches[0].label === "string" ? matches[0].label : model;
-    };
-    const selection = named(current?.model);
-    const invocation = named(observedStep?.model);
-    return { description, steps, omitted_earlier: offset > 0, partial: offset + steps.length < description.step_count,
-      current_selection: selection, current_selection_at: selection ? current?.observed_at : undefined,
-      last_invocation: invocation, last_invocation_at: invocation ? observedStep.started_at ?? observedStep.timestamp : undefined };
+      if (raw === undefined) throw failure("ls_response_too_large");
+      const { steps } = compactAntigravitySteps(raw, offset);
+      if (steps.length > CONTENT_TAIL_STEPS || steps.some((step, index) => step.index !== offset + index
+        || ((cold || step.cascade_id) && step.cascade_id !== id)
+        || ((cold || step.trajectory_id) && step.trajectory_id !== description.trajectory_id))) {
+        throw failure("ls_invalid_steps");
+      }
+      const observedStep = steps.findLast(step => ["CORTEX_STEP_TYPE_PLANNER_RESPONSE", "planner_response"].includes(step.type)
+        && typeof step.model === "string");
+      let current;
+      let catalog;
+      if (deadline.aborted) throw failure("ls_cancelled");
+      await withLinkedAbortSignal({ signals: [deadline], timeoutMs: 1200 }, async ({ signal: metadataSignal }) => {
+        await Promise.all([
+          readAntigravityRendererModel(target, endpoint, { signal: metadataSignal, WebSocketImpl: this.WebSocketImpl, fetchImpl: this.fetchImpl })
+            .then(value => { current = value; }, () => {}),
+          this.request(endpoint, "GetCascadeModelConfigData", {}, metadataSignal, { maxResponseBytes: 256 * 1024 })
+            .then(value => { catalog = value?.clientModelConfigs; }, () => {}),
+        ]);
+      });
+      if (deadline.aborted) throw failure("ls_cancelled");
+      const named = model => {
+        if (typeof model !== "string" || model === "unknown") return undefined;
+        const matches = Array.isArray(catalog) ? catalog.filter(entry => entry?.modelOrAlias?.model === model || entry?.modelId === model) : [];
+        return matches.length === 1 && typeof matches[0].label === "string" ? matches[0].label : model;
+      };
+      const selection = named(current?.model);
+      const invocation = named(observedStep?.model);
+      return { description, steps, omitted_earlier: offset > 0, partial: offset + steps.length < description.step_count,
+        current_selection: selection, current_selection_at: selection ? current?.observed_at : undefined,
+        last_invocation: invocation, last_invocation_at: invocation ? observedStep.started_at ?? observedStep.timestamp : undefined };
+    });
   }
 
   async describeModel(target, { signal, description, kind } = {}) {
     const source = kind === "current_selection" ? "antigravity_renderer_model_selection" : "antigravity_ls_model_usage";
     const missing = code => ({ model: "unknown", source, code });
-    const operationSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(1500)]) : AbortSignal.timeout(1500);
-    const endpoint = this.endpoints.get(target?.conversation_id);
-    if (this.closed || operationSignal.aborted || description?.cascade_id !== target?.conversation_id
-      || typeof description?.trajectory_id !== "string" || description.trajectory_id !== endpoint?.trajectory_id
-      || !Number.isFinite(endpoint?.observed_at) || Date.now() - endpoint.observed_at < 0 || Date.now() - endpoint.observed_at > 8000) return missing("model_observation_unavailable");
-    if (kind === "current_selection") return readAntigravityRendererModel(target, endpoint, {
-      fetchImpl: this.fetchImpl, WebSocketImpl: this.WebSocketImpl, signal: operationSignal,
-    });
-    if (kind !== "last_invocation" || !Number.isSafeInteger(description.step_count) || description.step_count < 1) return missing("model_tail_unavailable");
-    const offset = Math.max(0, description.step_count - 32);
-    try {
-      const body = await this.request(endpoint, "GetCascadeTrajectorySteps", { cascadeId: target.conversation_id, stepOffset: offset }, operationSignal);
-      if (!Array.isArray(body.steps) || body.steps.length > 32) return missing("model_tail_mismatch");
-      let latest;
-      for (const [index, step] of body.steps.entries()) {
-        const identity = step.metadata?.sourceTrajectoryStepInfo;
-        if (identity?.cascadeId !== target.conversation_id || identity?.trajectoryId !== description.trajectory_id
-          || identity.stepIndex !== offset + index) return missing("model_tail_mismatch");
-        if (typeof step.metadata?.modelUsage?.model === "string") latest = { step, index: identity.stepIndex };
+    return withLinkedAbortSignal({ signals: [signal], timeoutMs: 1500 }, async ({ signal: operationSignal }) => {
+      const endpoint = this.endpoints.get(target?.conversation_id);
+      if (this.closed || operationSignal.aborted || description?.cascade_id !== target?.conversation_id
+        || typeof description?.trajectory_id !== "string" || description.trajectory_id !== endpoint?.trajectory_id
+        || !Number.isFinite(endpoint?.observed_at) || Date.now() - endpoint.observed_at < 0 || Date.now() - endpoint.observed_at > 8000) return missing("model_observation_unavailable");
+      if (kind === "current_selection") return readAntigravityRendererModel(target, endpoint, {
+        fetchImpl: this.fetchImpl, WebSocketImpl: this.WebSocketImpl, signal: operationSignal,
+      });
+      if (kind !== "last_invocation" || !Number.isSafeInteger(description.step_count) || description.step_count < 1) return missing("model_tail_unavailable");
+      const offset = Math.max(0, description.step_count - 32);
+      try {
+        const body = await this.request(endpoint, "GetCascadeTrajectorySteps", { cascadeId: target.conversation_id, stepOffset: offset }, operationSignal);
+        if (!Array.isArray(body.steps) || body.steps.length > 32) return missing("model_tail_mismatch");
+        let latest;
+        for (const [index, step] of body.steps.entries()) {
+          const identity = step.metadata?.sourceTrajectoryStepInfo;
+          if (identity?.cascadeId !== target.conversation_id || identity?.trajectoryId !== description.trajectory_id
+            || identity.stepIndex !== offset + index) return missing("model_tail_mismatch");
+          if (typeof step.metadata?.modelUsage?.model === "string") latest = { step, index: identity.stepIndex };
+        }
+        if (!latest) return missing("model_tail_unavailable");
+        return {
+          model: latest.step.metadata.modelUsage.model, source, field: "steps.metadata.modelUsage.model", observed_at: new Date().toISOString(),
+          conversation_id: target.conversation_id, trajectory_id: description.trajectory_id, step_index: latest.index,
+          tail_offset: offset, tail_count: body.steps.length,
+          ...(typeof latest.step.metadata.createdAt === "string" ? { step_created_at: latest.step.metadata.createdAt } : {}),
+          ...(typeof latest.step.metadata.startedAt === "string" ? { step_started_at: latest.step.metadata.startedAt } : {}),
+          ...(typeof latest.step.metadata.completedAt === "string" ? { step_completed_at: latest.step.metadata.completedAt } : {}),
+          ...(typeof latest.step.metadata.modelUsage.apiProvider === "string" ? { provider: latest.step.metadata.modelUsage.apiProvider } : {}),
+        };
+      } catch {
+        return missing(operationSignal.aborted ? "model_observation_timeout" : "model_observation_unavailable");
       }
-      if (!latest) return missing("model_tail_unavailable");
-      return {
-        model: latest.step.metadata.modelUsage.model, source, field: "steps.metadata.modelUsage.model", observed_at: new Date().toISOString(),
-        conversation_id: target.conversation_id, trajectory_id: description.trajectory_id, step_index: latest.index,
-        tail_offset: offset, tail_count: body.steps.length,
-        ...(typeof latest.step.metadata.createdAt === "string" ? { step_created_at: latest.step.metadata.createdAt } : {}),
-        ...(typeof latest.step.metadata.startedAt === "string" ? { step_started_at: latest.step.metadata.startedAt } : {}),
-        ...(typeof latest.step.metadata.completedAt === "string" ? { step_completed_at: latest.step.metadata.completedAt } : {}),
-        ...(typeof latest.step.metadata.modelUsage.apiProvider === "string" ? { provider: latest.step.metadata.modelUsage.apiProvider } : {}),
-      };
-    } catch {
-      return missing(operationSignal.aborted ? "model_observation_timeout" : "model_observation_unavailable");
-    }
+    });
   }
 
   async describeModelCatalog(target, { signal, description, model } = {}) {
@@ -574,22 +595,23 @@ export class AntigravityLsTransport {
     if (this.closed || signal?.aborted || typeof model !== "string" || !model.trim() || model === "unknown"
       || description?.cascade_id !== target?.conversation_id || description?.trajectory_id !== endpoint?.trajectory_id
       || !Number.isFinite(endpoint?.observed_at) || Date.now() - endpoint.observed_at < 0 || Date.now() - endpoint.observed_at > 8000) return missing("model_catalog_unavailable");
-    const operationSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(1500)]) : AbortSignal.timeout(1500);
-    try {
-      const body = await this.request(endpoint, "GetCascadeModelConfigData", {}, operationSignal);
-      const configs = body.clientModelConfigs;
-      if (!Array.isArray(configs) || configs.length > 512) return missing("model_catalog_unavailable");
-      const matches = configs.filter(config => config.modelOrAlias?.model === model);
-      if (matches.length !== 1) return missing("model_catalog_match_missing");
-      return {
-        catalog_source: source, catalog_observed_at: new Date().toISOString(),
-        catalog_field: "clientModelConfigs.modelOrAlias.model",
-        ...(typeof matches[0].modelId === "string" ? { catalog_model_id: matches[0].modelId } : {}),
-        ...(typeof matches[0].label === "string" ? { catalog_label: matches[0].label } : {}),
-      };
-    } catch {
-      return missing(operationSignal.aborted ? "model_observation_timeout" : "model_catalog_unavailable");
-    }
+    return withLinkedAbortSignal({ signals: [signal], timeoutMs: 1500 }, async ({ signal: operationSignal }) => {
+      try {
+        const body = await this.request(endpoint, "GetCascadeModelConfigData", {}, operationSignal);
+        const configs = body.clientModelConfigs;
+        if (!Array.isArray(configs) || configs.length > 512) return missing("model_catalog_unavailable");
+        const matches = configs.filter(config => config.modelOrAlias?.model === model);
+        if (matches.length !== 1) return missing("model_catalog_match_missing");
+        return {
+          catalog_source: source, catalog_observed_at: new Date().toISOString(),
+          catalog_field: "clientModelConfigs.modelOrAlias.model",
+          ...(typeof matches[0].modelId === "string" ? { catalog_model_id: matches[0].modelId } : {}),
+          ...(typeof matches[0].label === "string" ? { catalog_label: matches[0].label } : {}),
+        };
+      } catch {
+        return missing(operationSignal.aborted ? "model_observation_timeout" : "model_catalog_unavailable");
+      }
+    });
   }
 
   async describeHost({ signal } = {}) {
@@ -597,7 +619,8 @@ export class AntigravityLsTransport {
     if (this.closed) return { source, host_online: "unknown", code: "ls_closed" };
     if (signal?.aborted) return { source, host_online: "unknown", code: "ls_cancelled" };
     const controller = new AbortController();
-    const operationSignal = AbortSignal.any([this.closeController.signal, ...(signal ? [signal] : [])]);
+    const operationLinked = createLinkedAbortSignal({ signals: [this.closeController.signal, signal] });
+    const operationSignal = operationLinked.signal;
     const onAbort = () => controller.abort(this.closed ? "ls_closed" : "ls_cancelled");
     operationSignal.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => controller.abort("ls_timeout"), Math.min(this.timeoutMs, 8000));
@@ -624,6 +647,7 @@ export class AntigravityLsTransport {
     } finally {
       clearTimeout(timer);
       operationSignal.removeEventListener("abort", onAbort);
+      operationLinked.cleanup();
       controller.abort("ls_probe_finished");
     }
   }

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createLinkedAbortSignal } from "./abort-signal.mjs";
 import {
   CoreError,
   assertExactKeys,
@@ -458,9 +459,16 @@ export class CommunicationCore {
     if (!entry.allowed.has(principal.id) || !isLocalBoardCaller(principal, this.addressBookMachineId)) {
       throw new CoreError("caller_unverified", "当前连接未获本机交流板授权");
     }
-    const signal = context?.signal ? AbortSignal.any([context.signal, entry.signal]) : entry.signal;
-    if (signal.aborted) throw new CoreError("request_cancelled", "交流板请求已取消");
-    const invocation = normalizeBoardInvocation(input, principal, this.addressBook, this.addressBookMachineId);
+    const linked = createLinkedAbortSignal({ signals: [context?.signal, entry.signal] });
+    const { signal } = linked;
+    let invocation;
+    try {
+      if (signal.aborted) throw new CoreError("request_cancelled", "交流板请求已取消");
+      invocation = normalizeBoardInvocation(input, principal, this.addressBook, this.addressBookMachineId);
+    } catch (error) {
+      linked.cleanup();
+      throw error;
+    }
     const boardReadDataBudgetBytes = context?.boardReadDataBudgetBytes;
     const pending = Promise.resolve().then(() => {
       if (signal.aborted) throw new CoreError("request_cancelled", "交流板请求已取消");
@@ -470,7 +478,10 @@ export class CommunicationCore {
       return entry.invoke({ ...invocation, signal });
     });
     entry.pending.add(pending);
-    const clear = () => entry.pending.delete(pending);
+    const clear = () => {
+      entry.pending.delete(pending);
+      linked.cleanup();
+    };
     pending.then(clear, clear);
     return pending;
   }

@@ -1,3 +1,5 @@
+import { createLinkedAbortSignal } from "./abort-signal.mjs";
+
 const UNKNOWN = "unknown";
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/u;
 const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
@@ -187,19 +189,21 @@ function evaluateModel(socketAddress, conversationId, signal, WebSocketImpl) {
   });
 }
 
-export async function readAntigravityRendererModel(target, endpoint, { fetchImpl = fetch, WebSocketImpl = WebSocket, signal = AbortSignal.timeout(1000) } = {}) {
+export async function readAntigravityRendererModel(target, endpoint, { fetchImpl = fetch, WebSocketImpl = WebSocket, signal } = {}) {
   const source = "antigravity_renderer_model_selection";
   const missing = code => unavailable(source, code);
   if (!identifier(target?.conversation_id) || !Number.isSafeInteger(endpoint?.host_pid) || endpoint.host_pid < 1 || !Array.isArray(endpoint.host_ports) || !Array.isArray(endpoint.ls_ports)) return missing("model_observation_unavailable");
+  const owned = signal ? null : createLinkedAbortSignal({ timeoutMs: 1000 });
+  const activeSignal = signal ?? owned.signal;
   try {
-    signal.throwIfAborted();
+    activeSignal.throwIfAborted();
     for (const port of endpoint.host_ports.slice(0, 4)) {
       if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
       let pages;
       try {
-        pages = await modelJson(await fetchImpl(`http://127.0.0.1:${port}/json/list`, { redirect: "error", signal }));
+        pages = await modelJson(await fetchImpl(`http://127.0.0.1:${port}/json/list`, { redirect: "error", signal: activeSignal }));
       } catch {
-        signal.throwIfAborted();
+        activeSignal.throwIfAborted();
         continue;
       }
       if (!Array.isArray(pages) || pages.length > 16) continue;
@@ -218,7 +222,7 @@ export async function readAntigravityRendererModel(target, endpoint, { fetchImpl
       });
       if (matches.length > 1) return missing("model_renderer_ambiguous");
       if (!matches.length) continue;
-      const value = await evaluateModel(matches[0], target.conversation_id, signal, WebSocketImpl);
+      const value = await evaluateModel(matches[0], target.conversation_id, activeSignal, WebSocketImpl);
       if (value.conversation_id !== target.conversation_id) return missing("model_observation_unavailable");
       const normalized = { ...provenance(value), source, field: "modelSelection.byConversation.model" };
       if (!modelIdentifier(value.model)) return { ...missing(Object.hasOwn(REASONS, value.code) ? value.code : "model_catalog_match_missing"), ...provenance(value) };
@@ -226,6 +230,8 @@ export async function readAntigravityRendererModel(target, endpoint, { fetchImpl
     }
     return missing("model_observation_unavailable");
   } catch {
-    return missing(signal.aborted ? "model_observation_timeout" : "model_observation_unavailable");
+    return missing(activeSignal.aborted ? "model_observation_timeout" : "model_observation_unavailable");
+  } finally {
+    owned?.cleanup();
   }
 }

@@ -7,6 +7,7 @@ import path from "node:path";
 import { DatabaseSync, constants as sqlite } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { createLinkedAbortSignal } from "../abort-signal.mjs";
 import { createDevinSessionClient } from "./devin-session-client.mjs";
 
 const executeFile = promisify(execFile);
@@ -348,9 +349,8 @@ export class WindsurfAcpTransport {
     this.reaperTimer.unref?.();
   }
 
-  effectiveSignal(signal) {
-    if (!signal) return this.closeController.signal;
-    return AbortSignal.any([this.closeController.signal, signal]);
+  linkSignal(signal) {
+    return createLinkedAbortSignal({ signals: [this.closeController.signal, signal] });
   }
 
   async trackExec(fn) {
@@ -367,11 +367,12 @@ export class WindsurfAcpTransport {
     if (this.closed) return { state: "unavailable" };
     return this.trackExec(async () => {
       let childClosed;
+      const linked = this.linkSignal(signal);
       try {
         const execPromise = this.execute(
           process.execPath,
           ["--max-old-space-size=64", fileURLToPath(import.meta.url), QUERY_ARG, JSON.stringify(request)],
-          { signal: this.effectiveSignal(signal), windowsHide: true, timeout: 1800, maxBuffer: 131072, encoding: "utf8" },
+          { signal: linked.signal, windowsHide: true, timeout: 1800, maxBuffer: 131072, encoding: "utf8" },
         );
         if (execPromise?.child) childClosed = new Promise(resolve => execPromise.child.once("close", resolve));
         const { stdout } = await execPromise;
@@ -379,6 +380,7 @@ export class WindsurfAcpTransport {
       } catch {
         return { state: "unavailable" };
       } finally {
+        linked.cleanup();
         await childClosed;
       }
     });
@@ -682,20 +684,25 @@ export class WindsurfAcpTransport {
     const resolved = await this.resolveSlugAndMeta(rawId, signal);
     if (!resolved || resolved.slug !== rawId || this.closed) return null;
 
-    const effSignal = this.effectiveSignal(signal);
-    const pendingOrClient = await this.withPoolLock(async () => {
-      if (this.closed || effSignal.aborted) return null;
-      const existing = this.active.get(resolved.slug);
-      if (existing && existing.client.describe().ready) return { readyClient: existing.client };
-      if (existing) await this.closeEntry(resolved.slug, "stale_entry");
-      if (this.closed || effSignal.aborted) return null;
+    const effLinked = this.linkSignal(signal);
+    const effSignal = effLinked.signal;
+    let handedOff = false;
+    let pendingOrClient;
+    try {
+      pendingOrClient = await this.withPoolLock(async () => {
+        if (this.closed || effSignal.aborted) return null;
+        const existing = this.active.get(resolved.slug);
+        if (existing && existing.client.describe().ready) return { readyClient: existing.client };
+        if (existing) await this.closeEntry(resolved.slug, "stale_entry");
+        if (this.closed || effSignal.aborted) return null;
 
-      if (this.connecting.has(resolved.slug)) return { pendingConnect: this.connecting.get(resolved.slug) };
-      if (!(await this.reservePoolSlot())) return null;
-      if (this.closed || effSignal.aborted) return null;
-      if (this.connecting.has(resolved.slug)) return { pendingConnect: this.connecting.get(resolved.slug) };
+        if (this.connecting.has(resolved.slug)) return { pendingConnect: this.connecting.get(resolved.slug) };
+        if (!(await this.reservePoolSlot())) return null;
+        if (this.closed || effSignal.aborted) return null;
+        if (this.connecting.has(resolved.slug)) return { pendingConnect: this.connecting.get(resolved.slug) };
 
-      const connectPromise = (async () => {
+        handedOff = true;
+        const connectPromise = (async () => {
         const connectOnce = async (spawnArgs, allowStdioAcp) => {
           let client = null;
           let terminateChild = async () => {};
@@ -899,11 +906,15 @@ export class WindsurfAcpTransport {
         }
       })().finally(() => {
         this.connecting.delete(resolved.slug);
+        effLinked.cleanup();
       });
 
       this.connecting.set(resolved.slug, connectPromise);
       return { pendingConnect: connectPromise };
-    });
+      });
+    } finally {
+      if (!handedOff) effLinked.cleanup();
+    }
 
     if (!pendingOrClient) return null;
     if (pendingOrClient.readyClient) return pendingOrClient.readyClient;

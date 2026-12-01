@@ -3,6 +3,7 @@ import { types } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { createLinkedAbortSignal } from "../abort-signal.mjs";
 import { CoreError, stableStringify } from "../contracts.mjs";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -698,7 +699,10 @@ export class NapcatRelayTransport {
     this.#activeControllers.add(connectDeadline);
     const connectTimer = setTimeout(() => connectDeadline.abort(), connectTimeoutMs);
     this.#activeTimers.add(connectTimer);
-    const connectSignal = AbortSignal.any([connectDeadline.signal, this.#shutdown.signal]);
+    const connectLinked = createLinkedAbortSignal({
+      signals: [connectDeadline.signal, this.#shutdown.signal],
+    });
+    const connectSignal = connectLinked.signal;
     const connectOptions = {
       signal: connectSignal,
       timeout: connectTimeoutMs,
@@ -728,6 +732,7 @@ export class NapcatRelayTransport {
       clearTimeout(connectTimer);
       this.#activeTimers.delete(connectTimer);
       this.#activeControllers.delete(connectDeadline);
+      connectLinked.cleanup();
     });
     connection.ready.catch(() => {});
     return connection;
@@ -766,11 +771,14 @@ export class NapcatRelayTransport {
     const timer = setTimeout(() => deadline.abort(), timeoutMs);
     this.#activeTimers.add(timer);
 
-    const requestSignal = AbortSignal.any([
-      deadline.signal,
-      this.#shutdown.signal,
-      ...(signal ? [signal] : []),
-    ]);
+    const requestLinked = createLinkedAbortSignal({
+      signals: [
+        deadline.signal,
+        this.#shutdown.signal,
+        ...(signal ? [signal] : []),
+      ],
+    });
+    const requestSignal = requestLinked.signal;
     const options = {
       signal: requestSignal,
       timeout: timeoutMs,
@@ -865,6 +873,7 @@ export class NapcatRelayTransport {
       this.#activeTimers.delete(timer);
       this.#activeControllers.delete(deadline);
       requestSignal.removeEventListener("abort", onAbort);
+      requestLinked.cleanup();
     }
   }
 

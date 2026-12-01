@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { createLinkedAbortSignal } from "../abort-signal.mjs";
 import { CoreError, identityKey } from "../contracts.mjs";
 import { createOwnerReplyReader } from "../owner-replies.mjs";
 
@@ -203,9 +204,8 @@ export function createOwnerSourceTitleReader({ localMachineId, principals, reade
 
 async function optionalSourceTitle(reader, message, signal, timeoutMs) {
   if (!reader || signal?.aborted) return null;
-  const timeout = new AbortController();
-  const lookup = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
-  const timer = setTimeout(() => timeout.abort(), timeoutMs);
+  const linked = createLinkedAbortSignal({ signals: [signal], timeoutMs });
+  const lookup = linked.signal;
   let cancel;
   try {
     const aborted = new Promise(resolve => {
@@ -220,8 +220,8 @@ async function optionalSourceTitle(reader, message, signal, timeoutMs) {
   } catch {
     return null;
   } finally {
-    clearTimeout(timer);
-    lookup.removeEventListener("abort", cancel);
+    if (cancel) lookup.removeEventListener("abort", cancel);
+    linked.cleanup();
   }
 }
 

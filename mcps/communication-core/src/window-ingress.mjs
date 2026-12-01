@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { createLinkedAbortSignal } from "./abort-signal.mjs";
 import { CoreError, digest } from "./contracts.mjs";
 import { normalizeOwnerWindowBinding } from "./owner-window-ingress.mjs";
 
@@ -154,7 +155,8 @@ export class WindowIngressController {
   async #request(window, method, parameters, onRequestStarted) {
     if (this.#shutdown.signal.aborted) throw invalid("window_ingress_cancelled");
     const deadline = new AbortController();
-    const signal = AbortSignal.any([deadline.signal, this.#shutdown.signal]);
+    const linked = createLinkedAbortSignal({ signals: [deadline.signal, this.#shutdown.signal] });
+    const { signal } = linked;
     const timer = setTimeout(() => deadline.abort(), this.#requestTimeoutMs);
     try {
       const result = await window.transport[method](parameters, {
@@ -168,7 +170,10 @@ export class WindowIngressController {
         throw invalid("window_ingress_response_invalid");
       }
       return result;
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      linked.cleanup();
+    }
   }
 
   #route(window, value, state) {

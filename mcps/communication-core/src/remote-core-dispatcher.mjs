@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createLinkedAbortSignal } from "./abort-signal.mjs";
 import { CoreError, digest, requireInteger, requireText } from "./contracts.mjs";
 import {
   RELAY_FRAME_START,
@@ -1179,34 +1180,10 @@ function createAbortError(code, message) {
 }
 
 function composeSignals(signals) {
-  const valid = signals.filter(Boolean);
-  if (valid.length === 0) return { signal: undefined, cleanup: () => {} };
-  if (valid.length === 1) return { signal: valid[0], cleanup: () => {} };
-  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") {
-    return { signal: AbortSignal.any(valid), cleanup: () => {} };
-  }
-  const controller = new AbortController();
-  const cleanups = [];
-  const cleanupAll = () => {
-    while (cleanups.length > 0) cleanups.pop()();
-  };
-  const abortWith = source => {
-    if (!controller.signal.aborted) {
-      controller.abort(source.reason ?? createAbortError("aborted", "操作已取消"));
-    }
-    cleanupAll();
-  };
-  for (const sig of valid) {
-    if (sig.aborted) {
-      cleanupAll();
-      abortWith(sig);
-      return { signal: controller.signal, cleanup: () => {} };
-    }
-    const listener = () => abortWith(sig);
-    sig.addEventListener("abort", listener, { once: true });
-    cleanups.push(() => sig.removeEventListener("abort", listener));
-  }
-  return { signal: controller.signal, cleanup: cleanupAll };
+  return createLinkedAbortSignal({
+    signals,
+    fallbackReason: () => createAbortError("aborted", "操作已取消"),
+  });
 }
 
 /**

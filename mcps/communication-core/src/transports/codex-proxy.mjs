@@ -1,3 +1,4 @@
+import { createLinkedAbortSignal } from "../abort-signal.mjs";
 import { CoreError, requireInteger, requireText, stableStringify } from "../contracts.mjs";
 import { normalizeCodexHumanSource, normalizeCodexRelay } from "../codex-human-origin.mjs";
 import { CodexSourceRecovery } from "../codex-source-recovery.mjs";
@@ -98,8 +99,9 @@ export class CodexProxyTransport {
     const credential = hostContent ? this.#contentReadToken : this.token;
     if (!credential) throw unavailable("host_content_unavailable");
     let responseReceived = false;
+    const requestLinked = createLinkedAbortSignal({ signals: [signal], timeoutMs: this.timeoutMs });
+    const requestSignal = requestLinked.signal;
     try {
-      const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs);
       if (requestSignal.aborted) throw unavailable("closed");
       if (method === "POST") onRequestStarted?.();
       const response = await this.fetchImpl(this.baseUrl + path, {
@@ -152,6 +154,8 @@ export class CodexProxyTransport {
         throw failure;
       }
       throw unavailable();
+    } finally {
+      requestLinked.cleanup();
     }
   }
 

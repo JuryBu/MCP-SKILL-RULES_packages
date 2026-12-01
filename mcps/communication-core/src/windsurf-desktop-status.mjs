@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync, constants as sqlite } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { createLinkedAbortSignal } from "./abort-signal.mjs";
 import { CoreError } from "./contracts.mjs";
 import { projectModelObservation, unknownModelObservation } from "./host-model-observation.mjs";
 
@@ -411,7 +412,8 @@ export function createWindsurfDesktopStatusReader({
     if (closed) throw new CoreError("ls_closed", "WSF Desktop只读状态读取器已关闭");
     const controller = new AbortController();
     controllers.add(controller);
-    const signal = outerSignal ? AbortSignal.any([outerSignal, controller.signal]) : controller.signal;
+    const linked = createLinkedAbortSignal({ signals: [outerSignal, controller.signal] });
+    const { signal } = linked;
     const timer = setTimeout(() => controller.abort("status_timeout"), timeoutMs);
     const work = Promise.resolve().then(() => {
       signal.throwIfAborted();
@@ -429,6 +431,7 @@ export function createWindsurfDesktopStatusReader({
       throw error;
     } finally {
       clearTimeout(timer);
+      linked.cleanup();
       controllers.delete(controller);
     }
   }

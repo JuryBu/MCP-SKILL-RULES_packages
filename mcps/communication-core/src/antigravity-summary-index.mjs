@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+import { createLinkedAbortSignal } from "./abort-signal.mjs";
 import { CoreError, requireInteger } from "./contracts.mjs";
 
 const DATABASE_NAME = "conversation_summaries.db";
@@ -147,13 +148,14 @@ export function createAntigravitySummaryIndex({ filePath, timeoutMs = 1800 } = {
   function query({ after, limit, signal, exact = false }) {
     if (lifetime.signal.aborted || signal?.aborted) throw unavailable("request_cancelled");
     if (active) throw unavailable("host_content_busy");
-    const deadline = AbortSignal.timeout(timeoutMs);
-    const combined = AbortSignal.any([lifetime.signal, deadline, ...(signal ? [signal] : [])]);
     const copyDirectory = mkdtempSync(join(resolve(tmpdir()), WORK_PREFIX));
+    const linked = createLinkedAbortSignal({ signals: [lifetime.signal, signal], timeoutMs });
+    const combined = linked.signal;
     let worker;
     try {
       worker = new Worker(new URL(import.meta.url), { execArgv: [], workerData: { kind: JOB_KIND, filePath, copyDirectory, after, limit, exact } });
     } catch {
+      linked.cleanup();
       active = removeOwnedCopy(copyDirectory).then(() => { throw unavailable(); }).finally(() => { active = undefined; });
       return active;
     }
@@ -163,7 +165,7 @@ export function createAntigravitySummaryIndex({ filePath, timeoutMs = 1800 } = {
       worker.once("message", value => { payload = value; });
       worker.once("error", () => { payload = undefined; });
       worker.once("exit", code => {
-        if (combined.aborted) reject(unavailable(deadline.aborted ? "host_content_timeout" : "request_cancelled"));
+        if (combined.aborted) reject(unavailable(linked.timedOut() ? "host_content_timeout" : "request_cancelled"));
         else if (code !== 0 || !payload?.value) reject(unavailable(payload?.error === "host_content_unverified" ? payload.error : "host_content_unavailable"));
         else resolve(payload.value);
       });
@@ -171,6 +173,7 @@ export function createAntigravitySummaryIndex({ filePath, timeoutMs = 1800 } = {
       if (combined.aborted) abort();
     }).finally(async () => {
       combined.removeEventListener("abort", abort);
+      linked.cleanup();
       try { await removeOwnedCopy(copyDirectory); }
       finally { active = undefined; }
     });

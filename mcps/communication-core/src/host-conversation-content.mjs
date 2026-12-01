@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createLinkedAbortSignal } from "./abort-signal.mjs";
 import { CoreError, assertExactKeys, digest, identityKey, normalizeIdentity, requireInteger, requireText } from "./contracts.mjs";
 import { renderRecentSnapshot } from "./recent-snapshot-render.mjs";
 
@@ -55,8 +56,10 @@ export function normalizeHostContentGrants(value, snapshot = false) {
 }
 
 function querySignal(signal, remote) {
-  const timeout = AbortSignal.timeout(remote ? REMOTE_HOST_READ_TIMEOUT_MS : HOST_READ_TIMEOUT_MS);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  return createLinkedAbortSignal({
+    signals: [signal],
+    timeoutMs: remote ? REMOTE_HOST_READ_TIMEOUT_MS : HOST_READ_TIMEOUT_MS,
+  });
 }
 
 function assertAvailable(signal) {
@@ -231,10 +234,16 @@ export class HostConversationContent {
     const limit = requireInteger(input.limit ?? 20, "limit", 1, PAGE_LIMIT);
     const cursor = this.cursor(input.cursor, scope, principal, provider, remote);
     const upstreamCursor = cursor.decode();
-    const combined = querySignal(signal, remote);
-    assertAvailable(combined);
-    const raw = await provider.list(scope, { cursor: upstreamCursor, limit, signal: combined });
-    assertAvailable(combined);
+    const query = querySignal(signal, remote);
+    const combined = query.signal;
+    let raw;
+    try {
+      assertAvailable(combined);
+      raw = await provider.list(scope, { cursor: upstreamCursor, limit, signal: combined });
+      assertAvailable(combined);
+    } finally {
+      query.cleanup();
+    }
     if (!raw || !Array.isArray(raw.conversations) || raw.conversations.length > limit
       || raw.next_cursor != null && raw.next_cursor === upstreamCursor) {
       throw new CoreError("host_content_unverified", "宿主列表未返回可核对的分页");
@@ -269,10 +278,16 @@ export class HostConversationContent {
     if (remote && localOnly) throw new CoreError("forbidden", "跨机中继只读取目标机的本地对话");
     if (typeof provider?.readRecent !== "function") throw new CoreError("host_content_unavailable", "宿主近期内容入口未就绪");
     const requestedRounds = requireInteger(input.last_rounds ?? 3, "last_rounds", 1, 5);
-    const combined = querySignal(signal, remote);
-    assertAvailable(combined);
-    const raw = await provider.readRecent(target, { lastRounds: requestedRounds, signal: combined, ...(remote ? { principal } : {}) });
-    assertAvailable(combined);
+    const query = querySignal(signal, remote);
+    const combined = query.signal;
+    let raw;
+    try {
+      assertAvailable(combined);
+      raw = await provider.readRecent(target, { lastRounds: requestedRounds, signal: combined, ...(remote ? { principal } : {}) });
+      assertAvailable(combined);
+    } finally {
+      query.cleanup();
+    }
     if (!raw || typeof raw !== "object" || raw.conversation_id !== target.conversation_id
       || ["machine_id", "host", "surface"].some(field => (localOnly || raw[field] !== undefined) && raw[field] !== target[field])) {
       throw new CoreError("host_content_unverified", "近期内容未对应原对话");

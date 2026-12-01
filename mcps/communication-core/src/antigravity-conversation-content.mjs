@@ -1,3 +1,4 @@
+import { withLinkedAbortSignal } from "./abort-signal.mjs";
 import { CoreError, identityKey } from "./contracts.mjs";
 
 const USER_INPUT = new Set(["user_input", "CORTEX_STEP_TYPE_USER_INPUT"]);
@@ -111,9 +112,9 @@ export function createAntigravityConversationContent(transport, { getMessageForD
             throw new CoreError("host_content_unverified", "反重力目录未返回可核对的来源版本");
           }
           if (catalogCursor && catalogCursor[1] !== page.generation) throw new CoreError("invalid_cursor", "反重力目录已更换，请从第一页查询");
-          const started = AbortSignal.timeout(1900);
-          const overlaySignal = signal ? AbortSignal.any([signal, started]) : started;
-          const live = await transport.listContentIndex({ signal: overlaySignal }).catch(() => null);
+          const live = await withLinkedAbortSignal({ signals: [signal], timeoutMs: 1900 }, ({ signal: overlaySignal }) =>
+            transport.listContentIndex({ signal: overlaySignal }).catch(() => null),
+          );
           const active = new Map((live?.conversations ?? []).map(record => [record.cascade_id, status(record.status)]));
           return {
             conversations: page.conversations.map(record => ({

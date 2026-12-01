@@ -1,4 +1,5 @@
 import { existsSync, rmSync, statSync } from "node:fs";
+import { createLinkedAbortSignal } from "./abort-signal.mjs";
 import {
   CoreError,
   digest,
@@ -1188,9 +1189,10 @@ export class BoardSyncCoordinator {
       this.#debouncedSyncTimer = null;
     }
 
-    const effectiveSignal = signal
-      ? AbortSignal.any([this.#lifecycleAbort.signal, signal])
-      : this.#lifecycleAbort.signal;
+    const linkedSignal = createLinkedAbortSignal({
+      signals: [this.#lifecycleAbort.signal, signal],
+    });
+    const effectiveSignal = linkedSignal.signal;
 
     const run = async () => {
       const peers = this.#resolvePeerMachines(peerMachines);
@@ -1216,6 +1218,7 @@ export class BoardSyncCoordinator {
     };
 
     const promise = run().finally(() => {
+      linkedSignal.cleanup();
       if (this.#syncInFlight === promise) this.#syncInFlight = null;
       if (this.#syncPendingRerun && !this.#closed && this.#loopRunning) {
         this.#syncPendingRerun = false;

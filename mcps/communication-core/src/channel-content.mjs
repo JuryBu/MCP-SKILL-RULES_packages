@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { types } from "node:util";
+import { createLinkedAbortSignal, withLinkedAbortSignal } from "./abort-signal.mjs";
 import { CoreError, digest, identityKey, requireInteger, requireText } from "./contracts.mjs";
 
 const IDENTITY_FIELDS = ["machine_id", "host", "surface", "conversation_id"];
@@ -312,86 +313,91 @@ export class ChannelContentReader {
       providerCursor = stored.provider_cursor;
     }
     if (typeof scope.transport.readConfiguredRecent !== "function") throw new CoreError("channel_content_unavailable", "QQ提供方尚未支持配置窗口最近内容读取", { request_sent: false });
-    const combinedSignal = AbortSignal.any([this.#shutdown.signal, ...(signal ? [signal] : [])]);
-    combinedSignal.throwIfAborted();
-    const response = dataObject(await scope.transport.readConfiguredRecent({ target_key: scope.target_key, count,
-      ...(providerCursor === undefined ? {} : { before_message_id: providerCursor }), include_owner_event_content: true }, { signal: combinedSignal }), "QQ最近内容响应");
-    this.#assertSameScope(principal, input, "allowed_channel_reads", scope);
-    combinedSignal.throwIfAborted();
-    const target = assertTarget(response.target, scope);
-    const rawMessages = dataArray(response.messages, "QQ最近消息", 50);
-    if ((response.ok !== undefined && response.ok !== true) || response.requestedCount !== count
-      || response.returnedCount !== rawMessages.length || rawMessages.length > count) {
-      throw new CoreError("channel_content_invalid", "QQ最近消息数量或提供方状态无法核对");
-    }
-    const budget = dataBudget();
-    const staged = new Map();
-    const messages = rawMessages.map(rawMessage => {
-      const message = dataObject(rawMessage, "QQ消息");
-      const originalMessageId = messageId(message.messageId);
-      if (typeof message.text !== "string") throw new CoreError("channel_content_invalid", "QQ消息缺少原正文");
-      return { ...selectData(message, MESSAGE_FIELDS, budget), messageId: originalMessageId,
-        attachments: dataArray(message.attachments ?? [], "QQ消息附件", 64).map((attachment, attachmentIndex) => this.#attachment(scope, originalMessageId, attachment, budget, attachmentIndex, staged)) };
-    });
-    const output = { ...this.#context(scope), target, ...(response.identity === undefined ? {} : { identity: copyData(response.identity, budget) }),
-      requestedCount: count, returnedCount: messages.length, messages,
-      pagination: { status: response.next_cursor === undefined || response.next_cursor === null ? "unknown" : "provider_cursor",
-        verified: response.next_cursor !== undefined && response.next_cursor !== null,
-        ...(response.next_cursor === undefined || response.next_cursor === null ? { reason: "provider_pagination_not_verified" } : {}) },
-      attachment_reference_policy: { scope: "caller_and_window", memory_only: true, ttl_ms: REFERENCE_TTL_MS, attempted_downloads_retained_until_close: !this.#downloadLedger,
-        download_operations_persistent: Boolean(this.#downloadLedger),
-        recovery: "引用到期或服务重启后需重读最近记录；已有下载结果未知时先核对原请求，勿另行重发" } };
-    let pendingCursor;
-    if (response.next_cursor !== undefined && response.next_cursor !== null) {
-      const nativeCursor = identifier(response.next_cursor, "provider_cursor", 4096);
-      const cursor = `cc_cursor_${randomBytes(24).toString("base64url")}`;
-      const expiresAt = this.#now() + REFERENCE_TTL_MS;
-      pendingCursor = { cursor, value: { fingerprint: scope.fingerprint, transport: scope.transport, provider_cursor: nativeCursor, expires_at: expiresAt } };
-      output.next_cursor = cursor;
-      output.cursor_expires_at = new Date(expiresAt).toISOString();
-    }
-    if (this.#downloadLedger) {
-      const entries = new Map([...this.#references.values(), ...staged.values()].map(entry => [entry.reference, entry]));
-      const descriptions = new Map();
-      let unavailable = false;
-      for (const message of messages) {
-        for (const attachment of message.attachments) {
-          const entry = entries.get(attachment.attachment_ref);
-          if (!entry) continue;
-          try {
-            if (unavailable) throw new CoreError("download_ledger_unavailable", "下载状态暂不可用");
-            if (!descriptions.has(entry.content_key)) descriptions.set(entry.content_key, await this.#downloadLedger.read(entry.content_key));
-            const record = descriptions.get(entry.content_key);
-            if (!record) continue;
-            if (digest(record.source) !== digest(this.#ledgerSource(entry))) throw new CoreError("channel_content_scope_changed", "原下载来源需要重新核对");
-            const active = this.#operations.get(record.operation_id);
-            const result = active?.result ?? record.result;
-            attachment.download_status = active?.status ?? record.status;
-            attachment.download_operation = copyData({ operation_id: record.operation_id, status: attachment.download_status,
-              destination_dir: record.parameters.destination_dir, ...(record.parameters.name === undefined ? {} : { name: record.parameters.name }),
-              ...(result?.cleanup_pending === true ? { cleanup_pending: true } : {}) }, budget);
-          } catch (error) {
-            if (error instanceof CoreError && error.code === "channel_content_invalid") throw error;
-            unavailable = true;
-            attachment.downloadable = false;
-            attachment.download_status = "unavailable";
-            attachment.download_state_error = "download_ledger_unavailable";
-            delete attachment.attachment_ref;
-            delete attachment.attachment_ref_expires_at;
-            delete attachment.download_operation;
-          }
-        }
-      }
-      output.attachment_reference_policy.download_state_available = !unavailable;
+    const linked = createLinkedAbortSignal({ signals: [this.#shutdown.signal, signal], isolate: true });
+    const combinedSignal = linked.signal;
+    try {
+      combinedSignal.throwIfAborted();
+      const response = dataObject(await scope.transport.readConfiguredRecent({ target_key: scope.target_key, count,
+        ...(providerCursor === undefined ? {} : { before_message_id: providerCursor }), include_owner_event_content: true }, { signal: combinedSignal }), "QQ最近内容响应");
       this.#assertSameScope(principal, input, "allowed_channel_reads", scope);
       combinedSignal.throwIfAborted();
+      const target = assertTarget(response.target, scope);
+      const rawMessages = dataArray(response.messages, "QQ最近消息", 50);
+      if ((response.ok !== undefined && response.ok !== true) || response.requestedCount !== count
+        || response.returnedCount !== rawMessages.length || rawMessages.length > count) {
+        throw new CoreError("channel_content_invalid", "QQ最近消息数量或提供方状态无法核对");
+      }
+      const budget = dataBudget();
+      const staged = new Map();
+      const messages = rawMessages.map(rawMessage => {
+        const message = dataObject(rawMessage, "QQ消息");
+        const originalMessageId = messageId(message.messageId);
+        if (typeof message.text !== "string") throw new CoreError("channel_content_invalid", "QQ消息缺少原正文");
+        return { ...selectData(message, MESSAGE_FIELDS, budget), messageId: originalMessageId,
+          attachments: dataArray(message.attachments ?? [], "QQ消息附件", 64).map((attachment, attachmentIndex) => this.#attachment(scope, originalMessageId, attachment, budget, attachmentIndex, staged)) };
+      });
+      const output = { ...this.#context(scope), target, ...(response.identity === undefined ? {} : { identity: copyData(response.identity, budget) }),
+        requestedCount: count, returnedCount: messages.length, messages,
+        pagination: { status: response.next_cursor === undefined || response.next_cursor === null ? "unknown" : "provider_cursor",
+          verified: response.next_cursor !== undefined && response.next_cursor !== null,
+          ...(response.next_cursor === undefined || response.next_cursor === null ? { reason: "provider_pagination_not_verified" } : {}) },
+        attachment_reference_policy: { scope: "caller_and_window", memory_only: true, ttl_ms: REFERENCE_TTL_MS, attempted_downloads_retained_until_close: !this.#downloadLedger,
+          download_operations_persistent: Boolean(this.#downloadLedger),
+          recovery: "引用到期或服务重启后需重读最近记录；已有下载结果未知时先核对原请求，勿另行重发" } };
+      let pendingCursor;
+      if (response.next_cursor !== undefined && response.next_cursor !== null) {
+        const nativeCursor = identifier(response.next_cursor, "provider_cursor", 4096);
+        const cursor = `cc_cursor_${randomBytes(24).toString("base64url")}`;
+        const expiresAt = this.#now() + REFERENCE_TTL_MS;
+        pendingCursor = { cursor, value: { fingerprint: scope.fingerprint, transport: scope.transport, provider_cursor: nativeCursor, expires_at: expiresAt } };
+        output.next_cursor = cursor;
+        output.cursor_expires_at = new Date(expiresAt).toISOString();
+      }
+      if (this.#downloadLedger) {
+        const entries = new Map([...this.#references.values(), ...staged.values()].map(entry => [entry.reference, entry]));
+        const descriptions = new Map();
+        let unavailable = false;
+        for (const message of messages) {
+          for (const attachment of message.attachments) {
+            const entry = entries.get(attachment.attachment_ref);
+            if (!entry) continue;
+            try {
+              if (unavailable) throw new CoreError("download_ledger_unavailable", "下载状态暂不可用");
+              if (!descriptions.has(entry.content_key)) descriptions.set(entry.content_key, await this.#downloadLedger.read(entry.content_key));
+              const record = descriptions.get(entry.content_key);
+              if (!record) continue;
+              if (digest(record.source) !== digest(this.#ledgerSource(entry))) throw new CoreError("channel_content_scope_changed", "原下载来源需要重新核对");
+              const active = this.#operations.get(record.operation_id);
+              const result = active?.result ?? record.result;
+              attachment.download_status = active?.status ?? record.status;
+              attachment.download_operation = copyData({ operation_id: record.operation_id, status: attachment.download_status,
+                destination_dir: record.parameters.destination_dir, ...(record.parameters.name === undefined ? {} : { name: record.parameters.name }),
+                ...(result?.cleanup_pending === true ? { cleanup_pending: true } : {}) }, budget);
+            } catch (error) {
+              if (error instanceof CoreError && error.code === "channel_content_invalid") throw error;
+              unavailable = true;
+              attachment.downloadable = false;
+              attachment.download_status = "unavailable";
+              attachment.download_state_error = "download_ledger_unavailable";
+              delete attachment.attachment_ref;
+              delete attachment.attachment_ref_expires_at;
+              delete attachment.download_operation;
+            }
+          }
+        }
+        output.attachment_reference_policy.download_state_available = !unavailable;
+        this.#assertSameScope(principal, input, "allowed_channel_reads", scope);
+        combinedSignal.throwIfAborted();
+      }
+      this.#commitAttachments(staged);
+      if (pendingCursor) {
+        while (this.#cursors.size >= MAX_CURSORS) this.#cursors.delete(this.#cursors.keys().next().value);
+        this.#cursors.set(pendingCursor.cursor, pendingCursor.value);
+      }
+      return output;
+    } finally {
+      linked.cleanup();
     }
-    this.#commitAttachments(staged);
-    if (pendingCursor) {
-      while (this.#cursors.size >= MAX_CURSORS) this.#cursors.delete(this.#cursors.keys().next().value);
-      this.#cursors.set(pendingCursor.cursor, pendingCursor.value);
-    }
-    return output;
   }
 
   #downloadOutcome(entry, status = "unknown", providerCode) {
@@ -528,8 +534,14 @@ export class ChannelContentReader {
     entry.status = "pending";
     this.#operations.set(operationId, entry);
     this.#operationHeads.set(entry.content_key, operationId);
-    entry.signal = AbortSignal.any([this.#shutdown.signal, AbortSignal.timeout(MAX_DOWNLOAD_MS), ...(signal ? [signal] : [])]);
-    entry.promise = this.#performDownload(entry, entry.signal);
+    const signalLinked = createLinkedAbortSignal({
+      signals: [this.#shutdown.signal, signal],
+      timeoutMs: MAX_DOWNLOAD_MS,
+    });
+    entry.signal = signalLinked.signal;
+    entry.promise = this.#performDownload(entry, entry.signal).finally(() => {
+      signalLinked.cleanup();
+    });
     return entry;
   }
 
@@ -614,7 +626,7 @@ export class ChannelContentReader {
     if (typeof scope.transport.downloadConfiguredFile !== "function") throw new CoreError("channel_content_unavailable", "QQ提供方尚未支持配置窗口附件下载", { request_sent: false });
     const active = this.#downloadLedger ? await this.#prepareLocked(entry, input, signal) : this.#prepareMemory(entry, input, signal);
     const result = active.status === "pending"
-      ? await this.#waitForDownload(active, signal ? AbortSignal.any([active.signal, signal]) : active.signal)
+      ? await withLinkedAbortSignal({ signals: [active.signal, signal] }, ({ signal: waitSignal }) => this.#waitForDownload(active, waitSignal))
       : await (active.write_tail ?? Promise.resolve()).then(() => active.result);
     this.#assertSameScope(principal, input, "allowed_channel_downloads", scope);
     return copyData({ ...result, attachment_ref: reference });

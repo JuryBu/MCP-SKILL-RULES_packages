@@ -6,6 +6,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, CallToolResultSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { createLinkedAbortSignal, withLinkedAbortSignal } from "./abort-signal.mjs";
 import { communicationBoardTool, communicationContactsTool, communicationToolEntries, listCommunicationToolDefinitions, withSubmittedCaller } from "./mcp-server.mjs";
 
 export const FACADE_INSTRUCTIONS =
@@ -168,18 +169,47 @@ async function withSignal(operation, signal) {
 
 export async function createFacadeHttpClient({ url, token, signal, timeoutMs }) {
   const endpoint = new URL(url);
+  // StreamableHTTPClientTransport 在单连接生命周期内复用同一 _abortController.signal；
+  // 按 initSignal 缓存隔离链接并在 client.close() 时统一摘除，避免重复挂监听。
+  const linkedSignals = new Map();
+  const linkFetchSignal = initSignal => {
+    if (!initSignal || initSignal === signal) return signal;
+    let entry = linkedSignals.get(initSignal);
+    if (!entry) {
+      entry = createLinkedAbortSignal({ signals: [signal, initSignal] });
+      linkedSignals.set(initSignal, entry);
+      const forget = () => {
+        if (linkedSignals.get(initSignal) === entry) linkedSignals.delete(initSignal);
+      };
+      entry.signal.addEventListener("abort", forget, { once: true });
+    }
+    return entry.signal;
+  };
+  const cleanupFetchSignals = () => {
+    for (const entry of linkedSignals.values()) entry.cleanup();
+    linkedSignals.clear();
+  };
   const transport = new StreamableHTTPClientTransport(endpoint, {
     requestInit: { headers: { Authorization: `Bearer ${token}`, "X-Communication-Core-Shared-Facade": "1" }, redirect: "error" },
     reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 },
     fetch: (input, init) => {
       if (new URL(input instanceof Request ? input.url : input).href !== endpoint.href) throw new Error("facade_endpoint_changed");
-      return fetch(input, { ...init, redirect: "error", signal: AbortSignal.any([signal, ...(init?.signal ? [init.signal] : [])]) });
+      return fetch(input, { ...init, redirect: "error", signal: linkFetchSignal(init?.signal) });
     },
   });
   const client = new Client({ name: "communication-core-broker-facade", version: "0.1.0" });
+  const originalClose = client.close.bind(client);
+  client.close = async (...closeArgs) => {
+    try {
+      return await originalClose(...closeArgs);
+    } finally {
+      cleanupFetchSignals();
+    }
+  };
   try {
-    const connecting = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-    await withSignal(() => client.connect(transport, { signal: connecting, timeout: timeoutMs }), connecting);
+    await withLinkedAbortSignal({ signals: [signal], timeoutMs }, async ({ signal: connecting }) => {
+      await withSignal(() => client.connect(transport, { signal: connecting, timeout: timeoutMs }), connecting);
+    });
     return client;
   } catch {
     await client.close().catch(() => {});
@@ -206,7 +236,10 @@ export async function createMcpStdioFacade({ registryFile = process.env.COMMUNIC
     if (!force && entry.active) return;
     if (entry.closing) return entry.closing;
     entry.controller.abort();
-    entry.closing = entry.ready.then(client => client.close()).catch(() => {}).finally(() => ownedClients.delete(entry));
+    entry.closing = entry.ready.then(client => client.close()).catch(() => {}).finally(() => {
+      entry.cleanupSignal?.();
+      ownedClients.delete(entry);
+    });
     return entry.closing;
   }
 
@@ -217,53 +250,60 @@ export async function createMcpStdioFacade({ registryFile = process.env.COMMUNIC
     if (!parsed?.success || parsed.data.caller.conversation_id === "*") return failure("invalid_input");
     const submittedCaller = (definition === communicationContactsTool || definition === communicationBoardTool) ? parsed.data.caller : undefined;
     const fail = code => withSubmittedCaller(failure(code), submittedCaller);
-    const signal = AbortSignal.any([lifetime.signal, ...(extra.signal ? [extra.signal] : [])]);
-    let snapshot;
-    try { snapshot = await readRegistry(registryFile); } catch {
-      await Promise.all([...clients.values()].map(entry => retire(entry)));
-      return fail("facade_config_invalid");
-    }
-    if (signal.aborted) return fail("request_cancelled");
-    const currentKeys = new Set(snapshot.map(connection => connection.key));
-    await Promise.all([...clients.values()].filter(entry => !currentKeys.has(entry.key)).map(entry => retire(entry)));
-    const caller = completeFacadeCaller(snapshot, parsed.data.caller);
-    const connection = caller && selectConnection(snapshot, caller);
-    if (!connection) return fail("caller_unregistered");
-    let entry = clients.get(connection.key);
-    if (!entry) {
-      const controller = new AbortController();
-      entry = { key: connection.key, controller, active: 0, retired: false, closing: false };
-      entry.ready = Promise.resolve().then(() => clientFactory({ url: connection.url, token: connection.token, identity: { ...connection.identity }, signal: AbortSignal.any([lifetime.signal, controller.signal]), timeoutMs: CONNECT_TIMEOUT_MS }));
-      entry.ready.catch(() => {});
-      clients.set(connection.key, entry);
-      ownedClients.add(entry);
-    }
-    entry.active += 1;
-    let started = false;
+    // 强制 isolate：防止 extra.signal 缺省时将长命 lifetime.signal 直接交给不清理监听的 MCP SDK
+    const callLinked = createLinkedAbortSignal({ signals: [lifetime.signal, extra.signal], isolate: true });
+    const { signal } = callLinked;
     try {
-      const client = await withSignal(() => entry.ready, signal);
-      let current;
-      try { current = await readRegistry(registryFile); } catch {
-        await Promise.all([...clients.values()].map(candidate => retire(candidate)));
+      let snapshot;
+      try { snapshot = await readRegistry(registryFile); } catch {
+        await Promise.all([...clients.values()].map(entry => retire(entry)));
         return fail("facade_config_invalid");
       }
-      const currentCaller = completeFacadeCaller(current, parsed.data.caller);
-      if (!currentCaller || identityKey(currentCaller) !== identityKey(caller) || selectConnection(current, currentCaller)?.key !== connection.key) {
-        await retire(entry);
-        return fail("caller_unregistered");
-      }
       if (signal.aborted) return fail("request_cancelled");
-      started = true;
-      const result = await withSignal(() => client.callTool({ name, arguments: { ...parsed.data, caller } }, undefined, { signal, timeout: CALL_TIMEOUT_MS, maxTotalTimeout: CALL_TIMEOUT_MS, resetTimeoutOnProgress: false }), signal);
-      const validated = CallToolResultSchema.safeParse(result);
-      if (!validated.success) throw new Error("core_call_failed");
-      return withSubmittedCaller(validated.data, submittedCaller);
-    } catch {
-      entry.retired = true;
-      return fail(signal.aborted ? "request_cancelled" : started ? "core_call_failed" : "core_connect_failed");
+      const currentKeys = new Set(snapshot.map(connection => connection.key));
+      await Promise.all([...clients.values()].filter(entry => !currentKeys.has(entry.key)).map(entry => retire(entry)));
+      const caller = completeFacadeCaller(snapshot, parsed.data.caller);
+      const connection = caller && selectConnection(snapshot, caller);
+      if (!connection) return fail("caller_unregistered");
+      let entry = clients.get(connection.key);
+      if (!entry) {
+        const controller = new AbortController();
+        const entryLinked = createLinkedAbortSignal({ signals: [lifetime.signal, controller.signal] });
+        entry = { key: connection.key, controller, cleanupSignal: entryLinked.cleanup, active: 0, retired: false, closing: false };
+        entry.ready = Promise.resolve().then(() => clientFactory({ url: connection.url, token: connection.token, identity: { ...connection.identity }, signal: entryLinked.signal, timeoutMs: CONNECT_TIMEOUT_MS }));
+        entry.ready.catch(() => {});
+        clients.set(connection.key, entry);
+        ownedClients.add(entry);
+      }
+      entry.active += 1;
+      let started = false;
+      try {
+        const client = await withSignal(() => entry.ready, signal);
+        let current;
+        try { current = await readRegistry(registryFile); } catch {
+          await Promise.all([...clients.values()].map(candidate => retire(candidate)));
+          return fail("facade_config_invalid");
+        }
+        const currentCaller = completeFacadeCaller(current, parsed.data.caller);
+        if (!currentCaller || identityKey(currentCaller) !== identityKey(caller) || selectConnection(current, currentCaller)?.key !== connection.key) {
+          await retire(entry);
+          return fail("caller_unregistered");
+        }
+        if (signal.aborted) return fail("request_cancelled");
+        started = true;
+        const result = await withSignal(() => client.callTool({ name, arguments: { ...parsed.data, caller } }, undefined, { signal, timeout: CALL_TIMEOUT_MS, maxTotalTimeout: CALL_TIMEOUT_MS, resetTimeoutOnProgress: false }), signal);
+        const validated = CallToolResultSchema.safeParse(result);
+        if (!validated.success) throw new Error("core_call_failed");
+        return withSubmittedCaller(validated.data, submittedCaller);
+      } catch {
+        entry.retired = true;
+        return fail(signal.aborted ? "request_cancelled" : started ? "core_call_failed" : "core_connect_failed");
+      } finally {
+        entry.active -= 1;
+        if (entry.retired) await retire(entry);
+      }
     } finally {
-      entry.active -= 1;
-      if (entry.retired) await retire(entry);
+      callLinked.cleanup();
     }
   }
 
