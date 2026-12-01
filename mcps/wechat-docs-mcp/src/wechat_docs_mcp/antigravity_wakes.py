@@ -168,6 +168,16 @@ class AntigravityWakeWorker:
         self._health = {"ready": None, "error_code": None, "last_checked_at": None}
         self._health_checked = 0.0
         self._summaries: dict[str, dict[str, Any]] = {}
+        self._channel_revisions: dict[str, int] = {}
+
+    def _start_locked(self) -> None:
+        thread = threading.Thread(target=self._run, name="antigravity-wake-worker", daemon=True)
+        self._thread = thread
+        try:
+            thread.start()
+        except RuntimeError:
+            self._thread = None
+            raise
 
     def schedule(self, channel: str) -> None:
         with self._lock:
@@ -177,14 +187,13 @@ class AntigravityWakeWorker:
                 raise ValueError("unknown wake channel")
             self._requested[channel] = None
             if self._thread is None:
-                self._thread = threading.Thread(
-                    target=self._run, name="antigravity-wake-worker", daemon=True
-                )
-                try:
-                    self._thread.start()
-                except RuntimeError:
-                    self._thread = None
-                    raise
+                self._start_locked()
+
+    def clear_channel(self, channel: str) -> None:
+        with self._lock:
+            self._requested.pop(channel, None)
+            self._summaries.pop(channel, None)
+            self._channel_revisions[channel] = self._channel_revisions.get(channel, 0) + 1
 
     def status(self, channel: str) -> dict[str, Any]:
         with self._lock:
@@ -200,29 +209,41 @@ class AntigravityWakeWorker:
             self._closed = True
             self._requested.clear()
             thread = self._thread
-        if thread is not None:
-            thread.join(timeout=2)
+        try:
+            self._bridge.close()
+        finally:
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2)
 
     def _run(self) -> None:
-        while True:
+        try:
+            while True:
+                with self._lock:
+                    if self._closed or not self._requested:
+                        return
+                    channel = next(iter(self._requested))
+                    del self._requested[channel]
+                    revision = self._channel_revisions.get(channel, 0)
+                last_attempt = None
+                try:
+                    notifier = self._notifiers[channel]
+                    if not notifier.has_active_subscriptions():
+                        continue
+                    last_attempt = utc_now()
+                    result = notifier.submit_pending()
+                    if not self._health_checked or time.monotonic() - self._health_checked >= 45:
+                        self._refresh_health()
+                except Exception as error:
+                    result = {"last_error": error.code if isinstance(error, LedgerError) else type(error).__name__}
+                with self._lock:
+                    if not self._closed and self._channel_revisions.get(channel, 0) == revision:
+                        self._summaries[channel] = {**result, "last_attempt_at": last_attempt}
+        finally:
             with self._lock:
-                if not self._requested:
+                if self._thread is threading.current_thread():
                     self._thread = None
-                    return
-                channel = next(iter(self._requested))
-                del self._requested[channel]
-            notifier = self._notifiers[channel]
-            last_attempt = utc_now()
-            try:
-                if not notifier.has_active_subscriptions():
-                    continue
-                result = notifier.submit_pending()
-                if not self._health_checked or time.monotonic() - self._health_checked >= 45:
-                    self._refresh_health()
-            except Exception as error:
-                result = {"last_error": error.code if isinstance(error, LedgerError) else type(error).__name__}
-            with self._lock:
-                self._summaries[channel] = {**result, "last_attempt_at": last_attempt}
+                    if self._requested and not self._closed:
+                        self._start_locked()
 
     def _refresh_health(self) -> None:
         try:

@@ -105,18 +105,49 @@ def test_unknown_is_saved_before_delivery_and_queries_same_id_after_reopen(tmp_p
 
 
 def test_retryable_before_send_reuses_identity_and_permanent_stops(tmp_path: Path) -> None:
-    ledger, _, agy, _ = _wechat(tmp_path)
+    ledger, _, agy, event_id = _wechat(tmp_path)
     blocked = FakeBridge([
         {"outcome": "busy", "request_sent": False, "retryable": True},
         {"outcome": "rejected_permanent", "request_sent": False, "retryable": False},
     ])
     assert AntigravityWakeNotifier(ledger, blocked).submit_pending()["deferred_count"] == 1
     assert ledger.list_notification_attempts(agy["subscription_id"])[0]["state"] == "prepared"
+    assert ledger.get_active_wake(agy["subscription_id"])["state"] == "prepared"
     assert AntigravityWakeNotifier(ledger, blocked).submit_pending()["rejected_count"] == 1
     assert [call[0] for call in blocked.calls] == ["deliver", "deliver"]
     assert len({fields["notification_id"] for _, fields in blocked.calls}) == 1
     assert AntigravityWakeNotifier(ledger, blocked).submit_pending()["candidate_count"] == 0
-    assert ledger.get_active_wake(agy["subscription_id"]) is not None
+    wake = ledger.get_active_wake(agy["subscription_id"])
+    assert wake["state"] == "prepared"
+    assert ledger.list_notification_attempts(agy["subscription_id"])[0]["state"] == "failed"
+    assert ledger.ack(agy["subscription_id"], 1, wake["wake_id"], [event_id])["pending_count"] == 0
+
+
+def test_before_send_reminder_must_not_downgrade_submitted_logical_wake(tmp_path: Path) -> None:
+    ledger, _, agy, first_event_id = _wechat(tmp_path)
+    bridge = FakeBridge([
+        {"outcome": "accepted", "request_sent": True},
+        BridgeError("ANTIGRAVITY_BRIDGE_PROCESS_FAILED", request_sent=False),
+        BridgeError("ANTIGRAVITY_BRIDGE_REQUEST_REJECTED", request_sent=False, permanent=True),
+    ])
+
+    def submit() -> dict[str, Any]:
+        return AntigravityWakeNotifier(ledger, bridge, reminder_cooldown_seconds=0).submit_pending()
+
+    assert submit()["submitted_count"] == 1
+    wake = ledger.get_active_wake(agy["subscription_id"])
+    second_event = ledger.ingest_event("route-a", "inbound-2", "text", {"visible_text": "test"})
+
+    assert submit()["deferred_count"] == 1
+    assert ledger.get_active_wake(agy["subscription_id"]) == wake
+    assert submit()["rejected_count"] == 1
+    assert ledger.get_active_wake(agy["subscription_id"]) == wake
+    assert submit()["candidate_count"] == 0
+    first, second, third = [fields["notification_id"] for _, fields in bridge.calls]
+    assert first == wake["wake_id"] and first != second and second == third
+    assert ledger.ack(
+        agy["subscription_id"], 1, wake["wake_id"], [first_event_id, second_event["event_id"]]
+    )["pending_count"] == 0
 
 
 def test_document_permanent_notice_keeps_ackable_wake(tmp_path: Path) -> None:
@@ -134,11 +165,32 @@ def test_document_permanent_notice_keeps_ackable_wake(tmp_path: Path) -> None:
     assert bridge.calls[0][1]["prompt"].startswith("[TDOCS_MONITOR_WAKE]")
     assert notifier.submit_pending()["candidate_count"] == 0
     wake = store.get_active_wake(agy["subscription_id"])
+    assert wake["state"] == "prepared"
     batch_id = store.list_pending(agy["subscription_id"])[0]["batch_id"]
     with pytest.raises(LedgerError):
         store.ack(codex["subscription_id"], 1, wake["wake_id"], [batch_id])
     assert store.ack(agy["subscription_id"], 1, wake["wake_id"], [batch_id])["pending_count"] == 0
     assert len(store.list_pending(codex["subscription_id"])) == 1
+
+
+def test_unknown_document_resume_only_queries_same_wake(tmp_path: Path) -> None:
+    ledger, _, _, _ = _wechat(tmp_path)
+    store, _, agy = _documents(ledger)
+    now = datetime.now(timezone.utc)
+    store.record_poll_success("monitor-a", "next", {"payload_type": "dict"}, observed_at=now)
+    store.promote_ready(now=now + timedelta(minutes=6))
+    bridge = FakeBridge([
+        {"outcome": "unknown", "retryable": True, "request_sent": False},
+        {"outcome": "accepted", "evidence": "trajectory_query"},
+    ])
+    wake_id = store.get_active_wake(agy["subscription_id"])["wake_id"]
+    assert AntigravityWakeNotifier(ledger, bridge, monitor_store=store).submit_pending()["unknown_count"] == 1
+    assert store.get_active_wake(agy["subscription_id"])["state"] == "unknown"
+    assert AntigravityWakeNotifier(ledger, bridge, monitor_store=store).submit_pending()["submitted_count"] == 1
+    assert [(op, fields["notification_id"]) for op, fields in bridge.calls] == [
+        ("deliver", wake_id), ("query", wake_id)
+    ]
+    assert store.get_active_wake(agy["subscription_id"])["state"] == "submitted"
 
 
 def test_antigravity_slow_work_does_not_hold_codex_delivery(tmp_path: Path) -> None:
@@ -154,6 +206,9 @@ def test_antigravity_slow_work_does_not_hold_codex_delivery(tmp_path: Path) -> N
                 return {"outcome": "accepted", "request_sent": True}
             assert op == "health"
             return {"ready": True}
+
+        def close(self) -> None:
+            complete.set()
 
     bridge = SlowBridge()
     worker = AntigravityWakeWorker({"wechat": AntigravityWakeNotifier(ledger, bridge)}, bridge)

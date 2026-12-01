@@ -740,6 +740,10 @@ class DocumentMonitorStore:
                 "WHERE wake_id=? AND state IN ('prepared','unknown')",
                 (wake_id,),
             )
+            connection.execute(
+                "UPDATE tdocs_subscription_wakes SET state='prepared' WHERE wake_id=? AND state='unknown'",
+                (wake_id,),
+            )
 
     def mark_wake_state(
         self, wake_id: str, expected_states: Sequence[str], next_state: str

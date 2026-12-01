@@ -524,3 +524,26 @@ def test_materialized_attachment_ttl_is_24_hours_not_derived_cache_ttl(
 
     assert result["materialized_files"] == 1
     assert not materialized.exists()
+
+
+def test_visible_preview_cleanup_removes_only_expired_generated_png(
+    reader_fixture: tuple[VisualAttachmentReader, EventLedger, str, MappingMaterializer],
+) -> None:
+    reader, *_ = reader_fixture
+    group = reader.derived_root / "visible-previews" / "fixture-event"
+    group.mkdir(parents=True)
+    old_preview, new_preview, untouched = (
+        group / "old.png", group / "fresh.png", group / "note.txt"
+    )
+    for entry in (old_preview, new_preview, untouched):
+        entry.write_bytes(b"fixture")
+    expired = time.time() - 120
+    for entry in (old_preview, untouched):
+        os.utime(entry, (expired, expired))
+
+    result = reader.cleanup_expired(max_age_seconds=60)
+
+    assert result["visible_preview_cache_files"] == 1
+    assert not old_preview.exists()
+    assert new_preview.is_file()
+    assert untouched.is_file()

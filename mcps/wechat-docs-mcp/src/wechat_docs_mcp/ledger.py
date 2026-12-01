@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import unicodedata
@@ -11,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-from .antigravity_authorization import OwnerSourceError, verify_native_owner_reference
+from .antigravity_authorization import OwnerSourceError, exact_utc_instant, verify_native_owner_reference
 from .antigravity_bridge_client import AntigravityBridgeClient
 from .delivery_target import validate_delivery_target
 from .schema import SCHEMA_VERSION, ensure_schema, legacy_subscription_id
@@ -78,6 +79,21 @@ def _parse_datetime(value: str) -> datetime:
     if parsed.tzinfo is None:
         raise LedgerError("TIMEZONE_REQUIRED", "时间必须包含时区")
     return parsed
+
+
+def _parse_owner_instant(
+    value: str, *, code: str = "INVALID_TIMESTAMP"
+) -> tuple[datetime, int]:
+    try:
+        return exact_utc_instant(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        if not isinstance(value, str) or re.search(r"[.,][0-9]{7,}", value):
+            raise LedgerError(code, "时间格式无效、缺少时区或精度不受支持") from error
+    try:
+        parsed = _parse_datetime(value).astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError, LedgerError) as error:
+        raise LedgerError(code, "时间格式无效或缺少时区") from error
+    return parsed.replace(microsecond=0), parsed.microsecond * 1000
 
 
 class EventLedger:
@@ -1033,6 +1049,22 @@ class EventLedger:
                         "UPDATE subscription_wakes SET state='unknown' WHERE wake_id=?",
                         (attempt["wake_id"],),
                     )
+                elif (
+                    wake["state"] == "unknown" and attempt["state"] == "unknown"
+                    and next_state in {"prepared", "failed"}
+                ):
+                    sibling = connection.execute(
+                        """
+                        SELECT state FROM subscription_notification_attempts
+                        WHERE wake_id=? AND state IN ('submitted','unknown')
+                        ORDER BY CASE state WHEN 'submitted' THEN 0 ELSE 1 END LIMIT 1
+                        """,
+                        (attempt["wake_id"],),
+                    ).fetchone()
+                    connection.execute(
+                        "UPDATE subscription_wakes SET state=? WHERE wake_id=?",
+                        (sibling["state"] if sibling else "prepared", attempt["wake_id"]),
+                    )
             updated = connection.execute(
                 "SELECT * FROM subscription_notification_attempts WHERE notification_id=?",
                 (notification_id,),
@@ -1366,17 +1398,17 @@ class EventLedger:
             raise LedgerError("OWNER_AUTH_REQUIRED", "owner_authorization_refs 不能为空")
         if not dedupe_key.strip():
             raise LedgerError("DEDUPE_KEY_REQUIRED", "dedupe_key 不能为空")
-        call_time = _parse_datetime(called_at or utc_now())
+        call_time = _parse_owner_instant(called_at or utc_now())
         for reference in owner_authorization_refs:
             required = {"conversation_id", "turn_id", "message_item_id", "role", "authorized_at"}
             if not required.issubset(reference) or reference["role"] != "user":
                 raise LedgerError("OWNER_AUTH_INVALID", "授权引用字段不完整或角色不是 user")
-            if _parse_datetime(str(reference["authorized_at"])) >= call_time:
+            if _parse_owner_instant(reference["authorized_at"], code="OWNER_AUTH_INVALID") >= call_time:
                 raise LedgerError("OWNER_AUTH_FUTURE", "授权时间必须早于调用时间")
         candidate = self.get_draft(draft_id)
         if candidate["state"] != "PREPARED":
             raise LedgerError("DRAFT_STATE_INVALID", f"draft 当前状态为 {candidate['state']}")
-        if _parse_datetime(candidate["expires_at"]) <= call_time:
+        if _parse_owner_instant(candidate["expires_at"]) <= call_time:
             raise LedgerError("DRAFT_EXPIRED", "draft 已过期")
         if payload_sha256(payload) != candidate["content_sha256"]:
             raise LedgerError("DRAFT_CHANGED", "正文、目标或附件发生变化，旧批准失效")
@@ -1393,7 +1425,7 @@ class EventLedger:
                     raise LedgerError("DRAFT_NOT_FOUND", "draft 不存在")
                 if draft["state"] != "PREPARED":
                     raise LedgerError("DRAFT_STATE_INVALID", f"draft 当前状态为 {draft['state']}")
-                if _parse_datetime(draft["expires_at"]) <= call_time:
+                if _parse_owner_instant(draft["expires_at"]) <= call_time:
                     raise LedgerError("DRAFT_EXPIRED", "draft 已过期")
                 if payload_sha256(payload) != draft["content_sha256"]:
                     raise LedgerError("DRAFT_CHANGED", "正文、目标或附件发生变化，旧批准失效")
@@ -1443,7 +1475,7 @@ class EventLedger:
             raise LedgerError("DRAFT_CHANGED", "执行参数与批准草稿不一致")
         if not draft["owner_authorization_refs"]:
             raise LedgerError("OWNER_AUTH_REQUIRED", "批准记录缺少 owner_authorization_refs")
-        if _parse_datetime(draft["expires_at"]) <= _parse_datetime(called_at or utc_now()):
+        if _parse_owner_instant(draft["expires_at"]) <= _parse_owner_instant(called_at or utc_now()):
             raise LedgerError("DRAFT_EXPIRED", "draft 已过期")
         return draft
 
@@ -1457,7 +1489,9 @@ class EventLedger:
         *,
         lease_scope: str | None = None,
     ) -> dict[str, Any]:
-        call_time = _parse_datetime(utc_now())
+        now = utc_now()
+        call_time = _parse_datetime(now)
+        call_instant = _parse_owner_instant(now)
         lease_expiration = _parse_datetime(lease_expires_at)
         if lease_expiration <= call_time:
             raise LedgerError("INVALID_EXECUTION_LEASE", "执行租约必须晚于当前时间")
@@ -1491,7 +1525,7 @@ class EventLedger:
                     raise LedgerError("DRAFT_CHANGED", "执行参数与批准草稿不一致")
                 if not draft["owner_authorization_refs_json"]:
                     raise LedgerError("OWNER_AUTH_REQUIRED", "批准记录缺少 owner_authorization_refs")
-                if _parse_datetime(draft["expires_at"]) <= call_time:
+                if _parse_owner_instant(draft["expires_at"]) <= call_instant:
                     raise LedgerError("DRAFT_EXPIRED", "draft 已过期")
                 route = connection.execute(
                     "SELECT state FROM routes WHERE route_id=?", (draft["route_id"],)
@@ -1896,10 +1930,11 @@ class EventLedger:
                 )
             ):
                 raise LedgerError("OUTBOUND_ATTACHMENT_REMOTE_PROOF_INVALID", "接收端确认缺少主人消息引用")
-            confirmation_time = _parse_datetime(confirmation_ref["authorized_at"])
-            if confirmation_time < _parse_datetime(observation["observed_at"]):
+            proof_error = "OUTBOUND_ATTACHMENT_REMOTE_PROOF_INVALID"
+            confirmation_time = _parse_owner_instant(confirmation_ref["authorized_at"], code=proof_error)
+            if confirmation_time < _parse_owner_instant(observation["observed_at"], code=proof_error):
                 raise LedgerError("OUTBOUND_ATTACHMENT_REMOTE_PROOF_INVALID", "接收端确认早于发送端数据库记录")
-            if confirmation_time >= _parse_datetime(utc_now()):
+            if confirmation_time >= _parse_owner_instant(utc_now(), code=proof_error):
                 raise LedgerError("OUTBOUND_ATTACHMENT_REMOTE_PROOF_INVALID", "接收端确认时间不得晚于当前调用")
             local_id = int(observation["local_id"])
             baseline_local_id = int(observation["baseline_local_id"])

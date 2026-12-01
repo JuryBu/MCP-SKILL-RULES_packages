@@ -16,7 +16,7 @@ from typing import Any
 from mcp.server import MCPServer
 from mcp.types import CallToolResult
 
-from .antigravity_bridge_client import AntigravityBridgeClient
+from .antigravity_bridge_client import AntigravityBridgeClient, BridgeError
 from .antigravity_wakes import AntigravityWakeNotifier, AntigravityWakeWorker
 from .attachment_reader import VisualAttachmentReader
 from .attachments import AttachmentRegistry
@@ -314,6 +314,8 @@ _watcher: DbWatcher | None = None
 _wake_notifier: CodexWakeNotifier | None = None
 _tdocs_wake_notifier: TencentDocsWakeNotifier | None = None
 _antigravity_wake_worker: AntigravityWakeWorker | None = None
+_antigravity_wake_bridge: AntigravityBridgeClient | None = None
+_antigravity_wake_closing = False
 _antigravity_wake_lock = threading.Lock()
 _antigravity_schedule_errors: dict[str, str] = {}
 _wake_last_error: str | None = None
@@ -421,11 +423,29 @@ def tdocs_wake_notifier() -> TencentDocsWakeNotifier | None:
         return _tdocs_wake_notifier
 
 
-def _schedule_antigravity_wakes(channel: str) -> None:
-    global _antigravity_wake_worker
+def _has_antigravity_wake_subscriptions(channel: str, event_ledger: EventLedger) -> bool:
+    if channel == "wechat":
+        store = event_ledger
+    elif channel == "tdocs":
+        store = DocumentMonitorStore(event_ledger)
+    else:
+        raise ValueError("unknown wake channel")
+    return bool(store.list_subscriptions(target_host="antigravity", state="active"))
+
+
+def _schedule_antigravity_wakes(channel: str) -> bool:
+    global _antigravity_wake_worker, _antigravity_wake_bridge
     if not WAKE_ENABLED:
-        return
+        return False
+    if not _has_antigravity_wake_subscriptions(channel, ledger(read_only=True)):
+        with _antigravity_wake_lock:
+            if _antigravity_wake_worker is not None:
+                _antigravity_wake_worker.clear_channel(channel)
+            _antigravity_schedule_errors.pop(channel, None)
+        return False
     with _antigravity_wake_lock:
+        if _antigravity_wake_closing:
+            return False
         if _antigravity_wake_worker is None:
             event_ledger = ledger()
             bridge = AntigravityBridgeClient()
@@ -443,32 +463,60 @@ def _schedule_antigravity_wakes(channel: str) -> None:
                 },
                 bridge,
             )
+            _antigravity_wake_bridge = bridge
         _antigravity_wake_worker.schedule(channel)
+    return True
 
 
-def _antigravity_wake_status(channel: str) -> dict[str, Any]:
+def _antigravity_wake_status(channel: str, event_ledger: EventLedger) -> dict[str, Any]:
     with _antigravity_wake_lock:
         worker = _antigravity_wake_worker
+        bridge = _antigravity_wake_bridge
+        closing = _antigravity_wake_closing
         schedule_error = _antigravity_schedule_errors.get(channel)
-    return {
+    worker_status = worker.status(channel) if worker is not None else {}
+    status = {
         "enabled": WAKE_ENABLED,
-        **(
-            worker.status(channel) if worker is not None
-            else {"ready": None, "worker_active": False, "message_visibility": "visible"}
-        ),
-        "schedule_error": schedule_error,
+        "ready": None,
+        "error_code": None,
+        "last_checked_at": None,
+        "worker_active": worker_status.get("worker_active", False),
+        "message_visibility": "visible",
+        "schedule_error": None,
     }
+    if not WAKE_ENABLED or closing:
+        return status
+    if not _has_antigravity_wake_subscriptions(channel, event_ledger):
+        try:
+            (bridge or AntigravityBridgeClient()).preflight()
+        except BridgeError as error:
+            return {**status, "local_preflight_ready": False, "local_preflight_error_code": error.code}
+        return {**status, "local_preflight_ready": True, "local_preflight_error_code": None}
+    return {**status, **worker_status, "schedule_error": schedule_error}
 
 
 def _try_schedule_antigravity_wakes(channel: str) -> None:
     try:
-        _schedule_antigravity_wakes(channel)
+        scheduled = _schedule_antigravity_wakes(channel)
     except Exception as error:
         with _antigravity_wake_lock:
             _antigravity_schedule_errors[channel] = type(error).__name__
     else:
-        with _antigravity_wake_lock:
-            _antigravity_schedule_errors.pop(channel, None)
+        if scheduled:
+            with _antigravity_wake_lock:
+                _antigravity_schedule_errors.pop(channel, None)
+
+
+def _close_antigravity_wakes() -> None:
+    global _antigravity_wake_closing
+    with _antigravity_wake_lock:
+        _antigravity_wake_closing = True
+        bridge = _antigravity_wake_bridge
+        worker = _antigravity_wake_worker
+    if worker is not None:
+        worker.close()
+    elif bridge is not None:
+        bridge.close()
 
 
 def _submit_pending_wakes() -> dict[str, Any]:
@@ -578,7 +626,7 @@ def wechat_status() -> dict[str, Any]:
                 "last_error": wake_last_error,
                 "message_visibility": WAKE_MESSAGE_VISIBILITY,
             },
-            "antigravity": _antigravity_wake_status("wechat"),
+            "antigravity": _antigravity_wake_status("wechat", event_ledger),
         },
         "tdocs_monitoring": {
             **docs_health,
@@ -595,7 +643,7 @@ def wechat_status() -> dict[str, Any]:
                     "last_error": tdocs_wake_last_error,
                     "message_visibility": WAKE_MESSAGE_VISIBILITY,
                 },
-                "antigravity": _antigravity_wake_status("tdocs"),
+                "antigravity": _antigravity_wake_status("tdocs", event_ledger),
             },
         },
         "outbound_enabled": text_outbound_enabled or attachment_outbound_enabled,
@@ -1745,8 +1793,8 @@ def wechat_poll_stop(timeout: float = 70.0) -> dict[str, Any]:
 
 def main() -> None:
     ledger().recover_expired_executions()
-    auto_poll = os.environ.get("WECHAT_DOCS_MCP_AUTO_POLL", "0") == "1"
-    auto_tdocs_poll = os.environ.get("WECHAT_DOCS_MCP_TDOCS_AUTO_POLL", "0") == "1"
+    auto_poll = resolve_private_runtime_environment_value(DATA_ROOT, "WECHAT_DOCS_MCP_AUTO_POLL", "0") == "1"
+    auto_tdocs_poll = resolve_private_runtime_environment_value(DATA_ROOT, "WECHAT_DOCS_MCP_TDOCS_AUTO_POLL", "0") == "1"
     if auto_poll:
         result = wechat_poll_start(float(os.environ.get("WECHAT_DOCS_MCP_POLL_INTERVAL", "5")))
         if result["status"] == "error":
@@ -1756,20 +1804,24 @@ def main() -> None:
             float(os.environ.get("WECHAT_DOCS_MCP_TDOCS_POLL_INTERVAL", "60"))
         )
         if result["status"] == "error":
-            if auto_poll:
-                wechat_poll_stop()
+            try:
+                _close_antigravity_wakes()
+            finally:
+                if auto_poll:
+                    wechat_poll_stop()
             raise RuntimeError(result["error"])
     try:
         mcp.run(transport="stdio")
     except LedgerError as error:
         raise RuntimeError(f"{error.code}: {error}") from error
     finally:
-        if auto_tdocs_poll:
-            tdocs_monitor_poll_stop()
-        if auto_poll:
-            wechat_poll_stop()
-        if _antigravity_wake_worker is not None:
-            _antigravity_wake_worker.close()
+        try:
+            _close_antigravity_wakes()
+        finally:
+            if auto_tdocs_poll:
+                tdocs_monitor_poll_stop()
+            if auto_poll:
+                wechat_poll_stop()
 
 
 if __name__ == "__main__":

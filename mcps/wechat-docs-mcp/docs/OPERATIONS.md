@@ -281,6 +281,12 @@ src.close()
 
 `Activate` 默认硬拒绝，必须同时提供预期旧 release、候选 release、私有 route 和显式确认开关：
 
+默认要求安装包为 `0.8.0`、账本 schema 7，且带齐反重力桥接运行文件。只有明确回退到已验证的 `0.7.0` 才传 `-ExpectedSchemaVersion 6`。旧版期间仍可用 Codex，但反重力订阅、草稿和归属明确的附件记录不可由旧版改动。
+
+启用 Supervisor 的部署仍须检查其进程与代次；已确认未部署或不在运行的实例才显式传 `-SkipSupervisorCheck`，manifest 将记录 `supervisor: null`。未指定受保护端点工具数时，用切换前实测值作前后比对；broker 状态路径默认读取 broker 私有配置。省略启动期限参数时保留已有值，显式设置也只改运行配置，回退用的原字节备份不变。
+
+在 `0.8.0` 中，发布器会把微信和文档的启动开关写进同一个私有 `service-runtime.json`。验证期两者都停；通过后恢复发布前的轮询状态。后端断管重连时先读取该文件中的开关，不依赖 broker 缓存的验证期开关；文件没有对应项时沿用原环境设置。
+
 ```powershell
 & .\ops\manage-wechat-docs-release.ps1 `
   -Action Activate `

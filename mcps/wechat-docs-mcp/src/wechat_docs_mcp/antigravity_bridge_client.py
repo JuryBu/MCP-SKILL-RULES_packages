@@ -6,6 +6,8 @@ import os
 import shutil
 import signal
 import subprocess
+import threading
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -92,12 +94,23 @@ def _clean_process_group(process: subprocess.Popen[bytes]) -> None:
         pass
 
 
-def _reap(process: subprocess.Popen[bytes]) -> None:
-    try:
-        process.communicate(timeout=2)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=2)
+def _stop_process_tree(process: subprocess.Popen[bytes] | None, job: _WindowsJob | None) -> None:
+    if job is not None:
+        with suppress(OSError):
+            job.close()
+    elif process is not None:
+        with suppress(OSError):
+            _clean_process_group(process)
+    if process is not None:
+        with suppress(OSError):
+            process.kill()
+
+
+def _close_process_pipes(process: subprocess.Popen[bytes]) -> None:
+    for pipe in (process.stdin, process.stdout, process.stderr):
+        if pipe is not None:
+            with suppress(OSError, ValueError):
+                pipe.close()
 
 
 class AntigravityBridgeClient:
@@ -107,58 +120,97 @@ class AntigravityBridgeClient:
         if type(timeout_ms) is not int or not 500 <= timeout_ms <= 25000:
             raise ValueError("bridge timeout_ms must be an integer from 500 to 25000")
         self.entry = entry or Path(__file__).with_name("antigravity_bridge") / "antigravity-wake-bridge.mjs"
-        self.node_exe = node_exe or os.environ.get("WECHAT_DOCS_MCP_NODE_EXE") or "node"
+        self.node_exe = (
+            node_exe or os.environ.get("WECHAT_DOCS_MCP_NODE_EXE")
+            or os.environ.get("CODEX_TOOLKIT_NODE_EXE") or "node"
+        )
         self.timeout_ms = timeout_ms
+        self._lock = threading.Lock()
+        self._closed = False
+        self._processes: dict[subprocess.Popen[bytes], _WindowsJob | None] = {}
 
-    def call(self, op: str, **fields: Any) -> dict[str, Any]:
+    def _resolve_node(self) -> str:
         node = shutil.which(self.node_exe)
         if node is None or not self.entry.is_file():
             raise BridgeError("ANTIGRAVITY_BRIDGE_UNAVAILABLE", request_sent=False)
         if os.name == "nt" and Path(node).suffix.lower() != ".exe":
             raise BridgeError("ANTIGRAVITY_NODE_NOT_EXECUTABLE", request_sent=False, permanent=True)
-        payload = json.dumps(
-            {**fields, "op": op, "timeout_ms": self.timeout_ms}, ensure_ascii=False,
-            allow_nan=False,
-        ).encode("utf-8")
+        return node
+
+    def preflight(self) -> None:
+        self._resolve_node()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for process, job in self._processes.items():
+                _stop_process_tree(process, job)
+
+    def call(self, op: str, **fields: Any) -> dict[str, Any]:
+        node = self._resolve_node()
+        try:
+            payload = json.dumps(
+                {**fields, "op": op, "timeout_ms": self.timeout_ms}, ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError, OverflowError) as error:
+            raise BridgeError("ANTIGRAVITY_BRIDGE_INPUT_INVALID", request_sent=False, permanent=True) from error
         if len(payload) > 64 * 1024:
             raise BridgeError("ANTIGRAVITY_BRIDGE_INPUT_TOO_LARGE", request_sent=False, permanent=True)
-        try:
-            job = _WindowsJob() if os.name == "nt" else None
-        except OSError as error:
-            raise BridgeError("ANTIGRAVITY_BRIDGE_JOB_FAILED", request_sent=False) from error
+        job = None
         process = None
         input_started = False
+        completed = False
         try:
-            process = subprocess.Popen(
-                [node, "--no-warnings", "--max-old-space-size=128", str(self.entry)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                env=_child_environment(),
-                creationflags=subprocess.CREATE_NO_WINDOW if job is not None else 0,
-                start_new_session=job is None,
-            )
-            if job is not None:
-                job.attach(process.pid)
-            input_started = True
+            with self._lock:
+                if self._closed:
+                    raise BridgeError("ANTIGRAVITY_BRIDGE_CLOSED", request_sent=False)
+                try:
+                    job = _WindowsJob() if os.name == "nt" else None
+                except OSError as error:
+                    raise BridgeError("ANTIGRAVITY_BRIDGE_JOB_FAILED", request_sent=False) from error
+                process = subprocess.Popen(
+                    [node, "--no-warnings", "--max-old-space-size=128", str(self.entry)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=_child_environment(),
+                    creationflags=subprocess.CREATE_NO_WINDOW if job is not None else 0,
+                    start_new_session=job is None,
+                )
+                if job is not None:
+                    job.attach(process.pid)
+                self._processes[process] = job
+            with self._lock:
+                if self._closed:
+                    raise BridgeError("ANTIGRAVITY_BRIDGE_CLOSED", request_sent=False)
+                input_started = True
             stdout, _ = process.communicate(payload, timeout=self.timeout_ms / 1000 + 4)
+            completed = True
         except (OSError, subprocess.TimeoutExpired) as error:
-            if job is not None:
-                job.close()
-            elif process is not None:
-                _clean_process_group(process)
-            if process is not None:
-                if not input_started:
-                    process.kill()
-                _reap(process)
             code = (
                 "ANTIGRAVITY_BRIDGE_TIMEOUT" if isinstance(error, subprocess.TimeoutExpired)
                 else "ANTIGRAVITY_BRIDGE_PROCESS_FAILED"
             )
             raise BridgeError(code, request_sent=input_started) from error
         finally:
-            if job is not None:
-                job.close()
+            try:
+                with self._lock:
+                    if process is not None:
+                        self._processes.pop(process, None)
+                    if not completed:
+                        _stop_process_tree(process, job)
+                    elif job is not None:
+                        with suppress(OSError):
+                            job.close()
+                if process is not None and not completed:
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        process.wait(timeout=2)
+            finally:
+                if process is not None:
+                    _close_process_pipes(process)
         if not stdout or len(stdout) > 32 * 1024:
             raise BridgeError("ANTIGRAVITY_BRIDGE_RESPONSE_INVALID", request_sent=True)
         try:
@@ -172,6 +224,9 @@ class AntigravityBridgeClient:
             if (
                 process.returncode == 1 and result.get("ok") is False
                 and result.get("request_sent") is False and result.get("retryable") is False
+                and result.get("error_code") in (
+                    "INVALID_INPUT", "INVALID_JSON", "INPUT_TOO_LARGE", "PROMPT_TOO_LARGE", "UNSUPPORTED_OP"
+                )
             ):
                 raise BridgeError("ANTIGRAVITY_BRIDGE_REQUEST_REJECTED", request_sent=False, permanent=True)
         raise BridgeError("ANTIGRAVITY_BRIDGE_RESPONSE_INVALID", request_sent=True)

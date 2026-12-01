@@ -264,6 +264,65 @@ def test_real_legacy_07_roundtrip_preserves_both_ledgers(tmp_path: Path) -> None
     print(f"{legacy_identity}: schema 6→7→0.7.0/schema 6→7; 51 tools, both ACKs and pending states preserved")
 
 
+def test_v6_parking_preserves_antigravity_drafts_and_attached_transfers(tmp_path: Path) -> None:
+    database = tmp_path / "draft-rollback.sqlite3"
+    ledger = EventLedger(database)
+    ledger.register_route(ROUTE, profile="synthetic", state="active")
+    ledger.register_subscription(ROUTE, CONVERSATION, 1, subscription_id="ordinary")
+    ledger.register_subscription(
+        ROUTE, CONVERSATION, 2, subscription_id="other-host", target_host="antigravity"
+    )
+    timestamp = START.isoformat()
+    with closing(sqlite3.connect(database)) as connection, connection:
+        draft_sql = """
+            INSERT INTO outbound_drafts(
+              draft_id,subscription_id,route_id,kind,payload_json,content_sha256,
+              expires_at,state,created_at,updated_at
+            ) VALUES(?,?,?,'attachment','{}','fixture-hash',?,'PREPARED',?,?)
+        """
+        transfer_sql = """
+            INSERT INTO attachment_transfers(
+              transfer_id,subscription_id,draft_id,route_id,direction,file_name,
+              state,created_at,updated_at
+            ) VALUES(?,?,?,?,'upload','fixture.bin','PREPARED',?,?)
+        """
+        for draft, subscription in (("codex-draft", "ordinary"), ("agy-draft", "other-host")):
+            connection.execute(draft_sql, (draft, subscription, ROUTE, timestamp, timestamp, timestamp))
+        for transfer, subscription, draft in (
+            ("ordinary-transfer", "ordinary", "codex-draft"),
+            ("bound-by-subscription", "other-host", None),
+            ("bound-by-draft", None, "agy-draft"),
+        ):
+            connection.execute(transfer_sql, (transfer, subscription, draft, ROUTE, timestamp, timestamp))
+
+    assert switch_host_ledger(database, 6)["host_mode"] == "parked"
+    with closing(sqlite3.connect(database)) as connection, connection:
+        statements = [
+            (draft_sql, ("later", "other-host", ROUTE, timestamp, timestamp, timestamp)),
+            ("UPDATE outbound_drafts SET state='APPROVED' WHERE draft_id='agy-draft'", ()),
+            ("DELETE FROM outbound_drafts WHERE draft_id='agy-draft'", ()),
+            (transfer_sql, ("later", "other-host", None, ROUTE, timestamp, timestamp)),
+            (transfer_sql, ("later", None, "agy-draft", ROUTE, timestamp, timestamp)),
+            ("UPDATE attachment_transfers SET subscription_id='ordinary' WHERE transfer_id='bound-by-subscription'", ()),
+            ("UPDATE attachment_transfers SET draft_id=NULL WHERE transfer_id='bound-by-draft'", ()),
+            ("UPDATE attachment_transfers SET draft_id='agy-draft' WHERE transfer_id='ordinary-transfer'", ()),
+            ("DELETE FROM attachment_transfers WHERE transfer_id='bound-by-draft'", ()),
+        ]
+        for statement, params in statements:
+            with pytest.raises(sqlite3.IntegrityError, match="protected in v6"):
+                connection.execute(statement, params)
+        connection.execute("UPDATE outbound_drafts SET updated_at='legacy' WHERE draft_id='codex-draft'")
+        connection.execute("UPDATE attachment_transfers SET updated_at='legacy' WHERE transfer_id='ordinary-transfer'")
+
+    EventLedger(database)
+    assert switch_host_ledger(database, 7)["host_mode"] == "native"
+    assert _query(database, "SELECT state FROM outbound_drafts WHERE draft_id='agy-draft'") == [("PREPARED",)]
+    assert _query(database, "SELECT updated_at FROM outbound_drafts WHERE draft_id='codex-draft'") == [("legacy",)]
+    assert _query(database, "SELECT draft_id,updated_at FROM attachment_transfers WHERE transfer_id='ordinary-transfer'") == [("codex-draft", "legacy")]
+    assert _query(database, "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'release_v6_protect_%'") == []
+    assert _query(database, "PRAGMA integrity_check") == [("ok",)]
+
+
 def test_downgrade_refuses_a_permanently_blocked_codex_document_wake(tmp_path: Path) -> None:
     database = tmp_path / "blocked.sqlite3"
     ledger = EventLedger(database)

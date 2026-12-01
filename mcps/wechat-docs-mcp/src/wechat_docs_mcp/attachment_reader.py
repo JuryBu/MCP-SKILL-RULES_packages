@@ -630,6 +630,9 @@ class VisualAttachmentReader:
             threshold,
             {suffixes[0] for suffixes in IMAGE_FILE_SUFFIXES.values()},
         )
+        removed_previews = self._cleanup_visual_files(
+            self.derived_root / "visible-previews", threshold, {".png"}
+        )
         removed_office = (
             self.office_converter.cleanup_expired(max_age_seconds)
             if self.office_converter is not None
@@ -644,6 +647,7 @@ class VisualAttachmentReader:
         return {
             "page_cache_files": removed_pages,
             "rendered_cache_files": removed_rendered,
+            "visible_preview_cache_files": removed_previews,
             "office_cache_entries": removed_office,
             "wxgf_cache_entries": removed_wxgf,
             **removed_intake,

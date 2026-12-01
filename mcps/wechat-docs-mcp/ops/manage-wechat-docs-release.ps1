@@ -13,8 +13,10 @@ param(
   [string]$Endpoint = "wechat-docs",
   [int]$ExpectedCurrentToolCount = 51,
   [int]$ExpectedToolCount = 51,
+  [ValidateRange(6, 7)]
+  [int]$ExpectedSchemaVersion = 7,
   [string]$ProtectedEndpoint = "napcat",
-  [int]$ExpectedProtectedToolCount = 22,
+  [int]$ExpectedProtectedToolCount = 0,
   [string]$BrokerBaseUrl = "http://127.0.0.1:14588",
   [ValidateRange(5, 900)]
   [int]$TimeoutSeconds = 60,
@@ -25,6 +27,7 @@ param(
   [switch]$FailBeforePollStart,
   [string]$DrillPackageRoot,
   [string]$BrokerStatePath = $env:CODEX_MCP_BROKER_STATE,
+  [switch]$SkipSupervisorCheck,
   [switch]$ConfirmTrafficQuiesced
 )
 
@@ -32,6 +35,8 @@ $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $ProbeScript = Join-Path $PSScriptRoot "release_probe.py"
+$StartupTimeoutExplicit = $PSBoundParameters.ContainsKey("StartupProbeTimeoutSeconds")
+$BrokerStatePathExplicit = $PSBoundParameters.ContainsKey("BrokerStatePath")
 . (Join-Path $PSScriptRoot "release_drill.ps1")
 
 function Get-FullPath {
@@ -201,12 +206,74 @@ function Set-AutoPoll {
   Write-JsonAtomic -Path $PrivateEnvPath -Value $PrivateEnv
 }
 
+function Set-RuntimeStartupPoll {
+  param($Runtime, [bool]$WeChat, [bool]$Documents)
+  $RuntimeEnvironment = Ensure-JsonObject -Parent $Runtime -Name "environment"
+  Set-JsonProperty -Object $RuntimeEnvironment -Name "WECHAT_DOCS_MCP_AUTO_POLL" -Value $(if ($WeChat) { "1" } else { "0" })
+  Set-JsonProperty -Object $RuntimeEnvironment -Name "WECHAT_DOCS_MCP_TDOCS_AUTO_POLL" -Value $(if ($Documents) { "1" } else { "0" })
+}
+
 function Get-EndpointStartupTimeoutKey {
   param([string]$Name)
   $Suffix = $Name.Trim().ToUpperInvariant() -replace '[^A-Z0-9]+', '_'
   $Suffix = $Suffix.Trim('_')
   if ([string]::IsNullOrWhiteSpace($Suffix)) { throw "Endpoint name is required for startup timeout configuration" }
   return "CODEX_MCP_BROKER_$($Suffix)_STARTUP_TIMEOUT_MS"
+}
+
+function Assert-CandidatePackage {
+  param($PackageInfo)
+  if ($PackageInfo.inside_release -ne $true -or [int]$PackageInfo.tool_count -ne $ExpectedToolCount) {
+    throw "Candidate package does not resolve from the final release path with the expected tools"
+  }
+  if ([int]$PackageInfo.ledger_schema_version -ne $ExpectedSchemaVersion) {
+    throw "Candidate ledger schema $($PackageInfo.ledger_schema_version) does not match expected schema $ExpectedSchemaVersion"
+  }
+  $ExpectedVersion = $(if ($ExpectedSchemaVersion -eq 7) { "0.8.0" } else { "0.7.0" })
+  if ($PackageInfo.package_version -cne $ExpectedVersion) {
+    throw "Candidate package version $($PackageInfo.package_version) does not match $ExpectedVersion"
+  }
+  if ($ExpectedSchemaVersion -eq 7 -and $PackageInfo.antigravity_bridge_available -ne $true) {
+    throw "Candidate is missing the fixed Antigravity bridge files: $($PackageInfo.missing_bridge_files -join ', ')"
+  }
+}
+
+function Get-StartupSeconds {
+  param($Value, [int]$Fallback)
+  $Milliseconds = 0.0
+  if (-not [double]::TryParse([string]$Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$Milliseconds) -or
+      [double]::IsInfinity($Milliseconds) -or [double]::IsNaN($Milliseconds) -or $Milliseconds -le 0) {
+    return $Fallback
+  }
+  return [int][Math]::Ceiling([Math]::Max(1000, [Math]::Min($Milliseconds, 600000)) / 1000)
+}
+
+function Get-StartupTimeoutPlan {
+  param($PrivateEnv, [string]$Name, [int]$RequestedSeconds, [bool]$Explicit)
+  $Key = Get-EndpointStartupTimeoutKey -Name $Name
+  $DefaultKey = "CODEX_MCP_BROKER_STARTUP_TIMEOUT_MS"
+  $DefaultProperty = $PrivateEnv.PSObject.Properties[$DefaultKey]
+  $EndpointProperty = $PrivateEnv.PSObject.Properties[$Key]
+  $DefaultValue = $(if ($null -ne $DefaultProperty -and $null -ne $DefaultProperty.Value) { $DefaultProperty.Value } else { [Environment]::GetEnvironmentVariable($DefaultKey) })
+  $EndpointValue = $(if ($null -ne $EndpointProperty -and $null -ne $EndpointProperty.Value) { $EndpointProperty.Value } else { [Environment]::GetEnvironmentVariable($Key) })
+  $OriginalSeconds = Get-StartupSeconds $EndpointValue (Get-StartupSeconds $DefaultValue 15)
+  $WriteSetting = $Explicit -or $null -eq $EndpointProperty
+  $CandidateSeconds = $(if ($Explicit) { $RequestedSeconds } else { $OriginalSeconds })
+  return [pscustomobject]@{
+    key = $Key
+    writeSetting = $WriteSetting
+    candidateSeconds = $CandidateSeconds
+    waitSeconds = [Math]::Max($OriginalSeconds, $CandidateSeconds)
+  }
+}
+
+function Resolve-BrokerDrainStatePath {
+  param([string]$PrivateEnvPath, [string]$InheritedPath, [bool]$Explicit, [string]$FallbackPath)
+  if ($Explicit -and -not [string]::IsNullOrWhiteSpace($InheritedPath)) { return $InheritedPath }
+  $Configured = (Read-Json $PrivateEnvPath).PSObject.Properties["CODEX_MCP_BROKER_STATE"]
+  if ($null -ne $Configured -and -not [string]::IsNullOrWhiteSpace([string]$Configured.Value)) { return [string]$Configured.Value }
+  if (-not [string]::IsNullOrWhiteSpace($InheritedPath)) { return $InheritedPath }
+  return $FallbackPath
 }
 
 function Invoke-McpTool {
@@ -233,6 +300,7 @@ function Invoke-McpTool {
   $Entry = $State.endpoints.PSObject.Properties[$Endpoint].Value
   $History = @($State.toolHistory)
   if ($ToolName -in @("wechat_poll_stop", "tdocs_monitor_poll_stop")) {
+    if (-not [bool]$Entry.healthy) { throw "Fixture backend unavailable for $ToolName" }
     $PollProperty = $(if ($ToolName -eq "wechat_poll_stop") { "autoPoll" } else { "autoDocumentPoll" })
     $WasRunning = [bool]$Entry.$PollProperty
     Set-JsonProperty -Object $Entry -Name $PollProperty -Value $false
@@ -375,7 +443,8 @@ function Wait-EndpointHealth {
   $Deadline = [DateTimeOffset]::UtcNow.AddSeconds($DeadlineSeconds)
   do {
     try { $Health = Get-EndpointHealth -Mode $Mode -Name $Name -FixtureStatePath $FixtureStatePath } catch { $Health = $null }
-    if ($null -ne $Health -and $Health.healthy -eq $true -and [int]$Health.toolCount -eq $ToolCount -and [int]$Health.backend.generation -ge $MinimumGeneration) {
+    if ($null -ne $Health -and $Health.healthy -eq $true -and [int]$Health.toolCount -gt 0 -and
+        ($ToolCount -eq 0 -or [int]$Health.toolCount -eq $ToolCount) -and [int]$Health.backend.generation -ge $MinimumGeneration) {
       return $Health
     }
     Start-Sleep -Milliseconds 250
@@ -392,14 +461,16 @@ function Invoke-BackendReload {
     [int]$TargetToolCount,
     [switch]$FailFixtureHealth
   )
-  $Before = Get-EndpointHealth -Mode $Mode -Name $Name -FixtureStatePath $FixtureStatePath
   if ($Mode -eq "Http") {
+    $BrokerHealth = Invoke-RestMethod -Method Get -Uri "$BrokerBaseUrl/health" -TimeoutSec 5
     $PrivateEnv = Read-Json $PrivateEnvPath
     $Token = [string]$PrivateEnv.CODEX_MCP_BROKER_CONTROL_TOKEN
     if ([string]::IsNullOrWhiteSpace($Token)) { throw "Broker control token is missing" }
     $Body = @{ endpoint = $Name; timeoutMs = $TimeoutSeconds * 1000 } | ConvertTo-Json -Compress
     $Result = Invoke-RestMethod -Method Post -Uri "$BrokerBaseUrl/__control/reload-backend" -Headers @{ Authorization = "Bearer $Token" } -ContentType "application/json" -Body $Body -TimeoutSec ($TimeoutSeconds + 5)
-    if ($Result.ok -ne $true -or [int]$Result.brokerPid -ne [int]$Before.pid) { throw "Scoped backend reload did not preserve the broker" }
+    if ($Result.ok -ne $true -or [int]$Result.brokerPid -ne [int]$BrokerHealth.pid -or $Result.endpoint -ne $Name -or $Result.after.connected -ne $false) {
+      throw "Scoped backend reload did not close the expected backend while preserving the broker"
+    }
     return $Result
   }
   $State = Get-FixtureState $FixtureStatePath
@@ -444,6 +515,7 @@ function Wait-Supervisor {
     [int]$BackendPid,
     [int]$BackendGeneration
   )
+  if ($SkipSupervisorCheck) { return $null }
   $DeadlineSeconds = $(if ($Mode -eq "Http") { [Math]::Max($TimeoutSeconds, $StartupProbeTimeoutSeconds + 45) } else { $TimeoutSeconds })
   $Deadline = [DateTimeOffset]::UtcNow.AddSeconds($DeadlineSeconds)
   do {
@@ -471,11 +543,15 @@ function Update-ServiceManifest {
     backendPid = [int]$Health.backend.pid
     generation = [int]$Health.backend.generation
   })
-  Set-JsonProperty -Object $Validation -Name "supervisor" -Value ([pscustomobject]@{
-    pid = [int]$Supervisor.pid
-    healthy = [bool]$Supervisor.healthy
-    consecutiveFailures = [int]$Supervisor.consecutiveFailures
-  })
+  $SupervisorRecord = $null
+  if ($null -ne $Supervisor) {
+    $SupervisorRecord = [pscustomobject]@{
+      pid = [int]$Supervisor.pid
+      healthy = [bool]$Supervisor.healthy
+      consecutiveFailures = [int]$Supervisor.consecutiveFailures
+    }
+  }
+  Set-JsonProperty -Object $Validation -Name "supervisor" -Value $SupervisorRecord
   Write-JsonAtomic -Path $Path -Value $Manifest
   return $Manifest
 }
@@ -516,15 +592,33 @@ function Restore-ActivationFiles {
 
 function Restore-ReleaseSwitch {
   param($Context, [switch]$Automatic)
+  $StartupProbeTimeoutSeconds = $Context.startupProbeTimeoutSeconds
   Set-AutoPoll -PrivateEnvPath $Context.privateEnvPath -Enabled $false
-  Stop-ReleaseWatchers -Mode $Context.mode -PythonPath $Context.probePython -FixtureStatePath $Context.fixtureStatePath | Out-Null
+  $WatcherStopError = $null
+  try {
+    Stop-ReleaseWatchers -Mode $Context.mode -PythonPath $Context.probePython -FixtureStatePath $Context.fixtureStatePath | Out-Null
+  } catch {
+    $WatcherStopError = $_.Exception.Message
+    [Console]::Error.WriteLine("Warning: candidate did not acknowledge watcher stop; closing only its broker backend before ledger recovery.")
+  }
   Wait-EndpointDrain -Mode $Context.mode
+  if ($null -ne $WatcherStopError) {
+    $Closed = Invoke-BackendReload -Mode $Context.mode -Name $Endpoint -PrivateEnvPath $Context.privateEnvPath -FixtureStatePath $Context.fixtureStatePath -TargetToolCount $ExpectedToolCount
+    if ($Context.mode -eq "Http" -and $null -ne $Closed.before.lastPid -and (Get-Process -Id ([int]$Closed.before.lastPid) -ErrorAction SilentlyContinue)) {
+      throw "Candidate process still exists after scoped close; the ledger was not switched."
+    }
+  }
   $RecoveryLedger = Get-LedgerState -PythonPath $Context.probePython -LedgerPath $Context.ledgerPath -BoundRouteId $Context.routeId
   $PreviousSchema = [int]$Context.beforeLedger.schema_version
   $RecoverySchema = [int]$RecoveryLedger.schema_version
   $HostTransition = $null
+  $RestoredLedger = $null
   if ($PreviousSchema -eq 6) {
     $HostTransition = Switch-HostLedger -PythonPath $Context.probePython -LedgerPath $Context.ledgerPath -TargetSchema 6
+    $RestoredLedger = Get-LedgerState -PythonPath $Context.probePython -LedgerPath $Context.ledgerPath -BoundRouteId $Context.routeId
+    if ([int]$RestoredLedger.schema_version -ne 6 -or -not (Test-LedgerTransition $RecoveryLedger $RestoredLedger)) {
+      throw "Rollback ledger verification failed before starting the old release."
+    }
   } elseif ($PreviousSchema -ne $RecoverySchema -and -not ($PreviousSchema -eq 7 -and $RecoverySchema -eq 6 -and $RecoveryLedger.host_mode -eq "parked")) {
     throw "No in-place rollback to schema $PreviousSchema from $RecoverySchema. The live ledger was retained; the backup is for recovery to a separate path only."
   }
@@ -537,29 +631,39 @@ function Restore-ReleaseSwitch {
     throw "Previous Junction is missing during rollback"
   }
   Restore-ActivationFiles -BackupRoot $Context.backupRoot -PointersRoot $Context.pointersRoot -RuntimePath $Context.runtimePath -PrivateEnvPath $Context.privateEnvPath -ManifestPath $Context.manifestPath
-  Set-AutoPoll -PrivateEnvPath $Context.privateEnvPath -Enabled $false
+  if ($PreviousSchema -ne 6) {
+    $Runtime = Read-Json $Context.runtimePath
+    Set-RuntimeStartupPoll -Runtime $Runtime -WeChat $false -Documents $false
+    Write-JsonAtomic -Path $Context.runtimePath -Value $Runtime
+    Set-AutoPoll -PrivateEnvPath $Context.privateEnvPath -Enabled $false
+  }
   Invoke-BackendReload -Mode $Context.mode -Name $Endpoint -PrivateEnvPath $Context.privateEnvPath -FixtureStatePath $Context.fixtureStatePath -TargetToolCount $Context.expectedCurrentToolCount | Out-Null
   if ($Context.mode -eq "Fixture" -and $PreviousSchema -eq 7 -and $RecoverySchema -eq 6) {
     Invoke-FixtureMigration -PythonPath $Context.probePython -LedgerPath $Context.ledgerPath -BoundRouteId $Context.routeId -TargetSchema 7
   }
   $IdleHealth = Wait-EndpointHealth -Mode $Context.mode -Name $Endpoint -ToolCount $Context.expectedCurrentToolCount -FixtureStatePath $Context.fixtureStatePath
   Wait-Supervisor -Mode $Context.mode -SupervisorPath $Context.supervisorPath -FixtureStatePath $Context.fixtureStatePath -BackendPid ([int]$IdleHealth.backend.pid) -BackendGeneration ([int]$IdleHealth.backend.generation) | Out-Null
-  Wait-PollStatus -Mode $Context.mode -PythonPath $Context.probePython -FixtureStatePath $Context.fixtureStatePath -ExpectedRunning $false -ExpectedDocumentsRunning $false | Out-Null
-  Wait-EndpointDrain -Mode $Context.mode
-  if ($PreviousSchema -eq 7) {
-    $HostTransition = Switch-HostLedger -PythonPath $Context.probePython -LedgerPath $Context.ledgerPath -TargetSchema 7
+  if ($PreviousSchema -ne 6) {
+    Wait-PollStatus -Mode $Context.mode -PythonPath $Context.probePython -FixtureStatePath $Context.fixtureStatePath -ExpectedRunning $false -ExpectedDocumentsRunning $false | Out-Null
+    Wait-EndpointDrain -Mode $Context.mode
+    if ($PreviousSchema -eq 7) {
+      $HostTransition = Switch-HostLedger -PythonPath $Context.probePython -LedgerPath $Context.ledgerPath -TargetSchema 7
+    }
+    $RestoredLedger = Get-LedgerState -PythonPath $Context.probePython -LedgerPath $Context.ledgerPath -BoundRouteId $Context.routeId
   }
-  $RestoredLedger = Get-LedgerState -PythonPath $Context.probePython -LedgerPath $Context.ledgerPath -BoundRouteId $Context.routeId
   $LedgerPreserved = [int]$RestoredLedger.schema_version -eq $PreviousSchema -and (Test-LedgerTransition $RecoveryLedger $RestoredLedger)
   if (-not $LedgerPreserved) { throw "Rollback ledger verification failed; both watchers remain stopped and the live ledger was retained." }
   $LedgerRestoredExactly = Test-LedgerTransition $Context.beforeLedger $RestoredLedger
-  Copy-Item -LiteralPath (Join-Path $Context.backupRoot "broker-private.env.json") -Destination $Context.privateEnvPath -Force
+  if ($PreviousSchema -ne 6) {
+    Copy-Item -LiteralPath (Join-Path $Context.backupRoot "service-runtime.json") -Destination $Context.runtimePath -Force
+    Copy-Item -LiteralPath (Join-Path $Context.backupRoot "broker-private.env.json") -Destination $Context.privateEnvPath -Force
+  }
   Start-ReleaseWatchers -Mode $Context.mode -PythonPath $Context.probePython -FixtureStatePath $Context.fixtureStatePath -PollInterval $Context.pollInterval -DocumentsWereRunning $Context.documentsWereRunning -DocumentPollInterval $Context.documentPollInterval | Out-Null
   $ResumeStatus = Invoke-McpTool -Mode $Context.mode -PythonPath $Context.probePython -FixtureStatePath $Context.fixtureStatePath -ToolName "wechat_status"
   Assert-PollStatus -Status $ResumeStatus -ExpectedRunning $true -ExpectedDocumentsRunning $Context.documentsWereRunning
   $Health = Wait-EndpointHealth -Mode $Context.mode -Name $Endpoint -ToolCount $Context.expectedCurrentToolCount -FixtureStatePath $Context.fixtureStatePath
   $Supervisor = Wait-Supervisor -Mode $Context.mode -SupervisorPath $Context.supervisorPath -FixtureStatePath $Context.fixtureStatePath -BackendPid ([int]$Health.backend.pid) -BackendGeneration ([int]$Health.backend.generation)
-  $ProtectedHealth = Wait-EndpointHealth -Mode $Context.mode -Name $ProtectedEndpoint -ToolCount $ExpectedProtectedToolCount -FixtureStatePath $Context.fixtureStatePath
+  $ProtectedHealth = Wait-EndpointHealth -Mode $Context.mode -Name $ProtectedEndpoint -ToolCount $Context.beforeProtectedToolCount -FixtureStatePath $Context.fixtureStatePath
   $Ledger = Get-LedgerState -PythonPath $Context.probePython -LedgerPath $Context.ledgerPath -BoundRouteId $Context.routeId
   $ActiveRelease = Get-ReleaseIdFromPointer (Join-Path $Context.pointersRoot "active.json")
   $CandidateRelease = Get-ReleaseIdFromPointer (Join-Path $Context.pointersRoot "candidate.json")
@@ -594,8 +698,9 @@ function Restore-ReleaseSwitch {
     hostTransition = $HostTransition
     ledgerBackupPath = $Context.ledgerBackupPath
     backendGeneration = [int]$Health.backend.generation
-    supervisorGeneration = [int]$Supervisor.backendGeneration
+    supervisorGeneration = $(if ($null -ne $Supervisor) { [int]$Supervisor.backendGeneration } else { $null })
     protectedBackendGeneration = [int]$ProtectedHealth.backend.generation
+    candidateWatcherStopError = $WatcherStopError
   }
   Write-JsonAtomic -Path (Join-Path $Context.backupRoot "rollback-verification.json") -Value $Result
   if ($Result.verified -ne $true) { throw "Rollback verification failed" }
@@ -653,11 +758,13 @@ function Invoke-ReleaseSwitch {
   $TargetSchema = $FixtureTargetSchema
   if ($Mode -eq "Http") {
     $PackageInfo = Get-CandidatePackageInfo -PythonPath $SwitchProbePython -ReleasePath $CandidatePath
-    if ($PackageInfo.inside_release -ne $true -or [int]$PackageInfo.tool_count -ne $ExpectedToolCount) { throw "Candidate package does not resolve from the final release path" }
+    Assert-CandidatePackage -PackageInfo $PackageInfo
     $TargetSchema = [int]$PackageInfo.ledger_schema_version
   }
   if ($TargetSchema -notin @(6, 7)) { throw "Unsupported candidate ledger schema: $TargetSchema" }
   $OriginalPrivateEnv = Read-Json $PrivateEnvPath
+  $StartupPlan = Get-StartupTimeoutPlan -PrivateEnv $OriginalPrivateEnv -Name $Endpoint -RequestedSeconds $StartupProbeTimeoutSeconds -Explicit $StartupTimeoutExplicit
+  $StartupProbeTimeoutSeconds = $StartupPlan.waitSeconds
   if ([string]$OriginalPrivateEnv.WECHAT_DOCS_MCP_AUTO_POLL -ne "1") { throw "Activation requires the existing watcher to be configured for automatic polling" }
   $PollInterval = 5.0
   if ($null -ne $OriginalPrivateEnv.PSObject.Properties["WECHAT_DOCS_MCP_POLL_INTERVAL"]) {
@@ -673,14 +780,13 @@ function Invoke-ReleaseSwitch {
   $DocumentsWereRunning = [bool]$BeforeStatus.tdocs_monitoring.background_polling
   Assert-PollStatus -Status $BeforeStatus -ExpectedRunning $true -ExpectedDocumentsRunning $DocumentsWereRunning
   Copy-ActivationBackup -BackupRoot $BackupRoot -PointersRoot $PointersRoot -RuntimePath $RuntimePath -PrivateEnvPath $PrivateEnvPath -ManifestPath $ManifestPath -CurrentTarget $PreviousTarget
-  $StartupTimeoutKey = Get-EndpointStartupTimeoutKey -Name $Endpoint
-  foreach ($Path in @($PrivateEnvPath, (Join-Path $BackupRoot "broker-private.env.json"))) {
-    $PrivateEnv = Read-Json $Path
-    Set-JsonProperty -Object $PrivateEnv -Name $StartupTimeoutKey -Value ([string]($StartupProbeTimeoutSeconds * 1000))
-    Write-JsonAtomic -Path $Path -Value $PrivateEnv
-  }
   $PollStopAttempted = $false
   try {
+    if ($StartupPlan.writeSetting) {
+      $PrivateEnv = Read-Json $PrivateEnvPath
+      Set-JsonProperty -Object $PrivateEnv -Name $StartupPlan.key -Value ([string]($StartupPlan.candidateSeconds * 1000))
+      Write-JsonAtomic -Path $PrivateEnvPath -Value $PrivateEnv
+    }
     Set-AutoPoll -PrivateEnvPath $PrivateEnvPath -Enabled $false
     $PollStopAttempted = $true
     Stop-ReleaseWatchers -Mode $Mode -PythonPath $SwitchProbePython -FixtureStatePath $FixtureStatePath | Out-Null
@@ -696,12 +802,10 @@ function Invoke-ReleaseSwitch {
   } catch {
     $PreflightFailure = $_.Exception.Message
     try {
-      if ($PollStopAttempted) {
-        Stop-ReleaseWatchers -Mode $Mode -PythonPath $SwitchProbePython -FixtureStatePath $FixtureStatePath | Out-Null
-      }
       Copy-Item -LiteralPath (Join-Path $BackupRoot "broker-private.env.json") -Destination $PrivateEnvPath -Force
       if ($PollStopAttempted) {
         Start-ReleaseWatchers -Mode $Mode -PythonPath $SwitchProbePython -FixtureStatePath $FixtureStatePath -PollInterval $PollInterval -DocumentsWereRunning $DocumentsWereRunning -DocumentPollInterval $DocumentPollInterval | Out-Null
+        Wait-PollStatus -Mode $Mode -PythonPath $SwitchProbePython -FixtureStatePath $FixtureStatePath -ExpectedRunning $true -ExpectedDocumentsRunning $DocumentsWereRunning | Out-Null
       }
     } catch {
       throw "Preflight failed and watcher recovery was not verified: $PreflightFailure; $($_.Exception.Message)"
@@ -740,9 +844,11 @@ function Invoke-ReleaseSwitch {
     beforeStatus = $BeforeStatus
     beforeBrokerPid = [int]$BeforeHealth.pid
     beforeBackendGeneration = [int]$BeforeHealth.backend.generation
+    startupProbeTimeoutSeconds = $StartupProbeTimeoutSeconds
     expectedCurrentToolCount = [int]$ExpectedCurrentToolCount
     beforeProtectedBackendPid = [int]$BeforeProtectedHealth.backend.pid
     beforeProtectedBackendGeneration = [int]$BeforeProtectedHealth.backend.generation
+    beforeProtectedToolCount = [int]$BeforeProtectedHealth.toolCount
   }
 
   $HostTransition = $null
@@ -762,6 +868,7 @@ function Invoke-ReleaseSwitch {
     $Runtime = Read-Json $RuntimePath
     Set-JsonProperty -Object $Runtime -Name "releaseId" -Value $SwitchCandidateReleaseId
     Set-JsonProperty -Object $Runtime -Name "sourceCommit" -Value $SourceCommit
+    Set-RuntimeStartupPoll -Runtime $Runtime -WeChat $false -Documents $false
     Write-JsonAtomic -Path $RuntimePath -Value $Runtime
 
     $PrivateEnv = Read-Json $PrivateEnvPath
@@ -776,8 +883,8 @@ function Invoke-ReleaseSwitch {
     }
     $Health = Wait-EndpointHealth -Mode $Mode -Name $Endpoint -ToolCount $ExpectedToolCount -FixtureStatePath $FixtureStatePath -MinimumGeneration ($Context.beforeBackendGeneration + 1)
     $Supervisor = Wait-Supervisor -Mode $Mode -SupervisorPath $SupervisorPath -FixtureStatePath $FixtureStatePath -BackendPid ([int]$Health.backend.pid) -BackendGeneration ([int]$Health.backend.generation)
-    $ProtectedHealth = Wait-EndpointHealth -Mode $Mode -Name $ProtectedEndpoint -ToolCount $ExpectedProtectedToolCount -FixtureStatePath $FixtureStatePath -MinimumGeneration $Context.beforeProtectedBackendGeneration
-    if ([int]$ProtectedHealth.pid -ne [int]$BeforeProtectedHealth.pid -or [int]$ProtectedHealth.backend.pid -ne [int]$BeforeProtectedHealth.backend.pid -or [int]$ProtectedHealth.backend.generation -ne [int]$BeforeProtectedHealth.backend.generation) {
+    $ProtectedHealth = Wait-EndpointHealth -Mode $Mode -Name $ProtectedEndpoint -ToolCount $Context.beforeProtectedToolCount -FixtureStatePath $FixtureStatePath -MinimumGeneration $Context.beforeProtectedBackendGeneration
+    if ([int]$Health.pid -ne [int]$BeforeHealth.pid -or [int]$ProtectedHealth.pid -ne [int]$BeforeProtectedHealth.pid -or [int]$ProtectedHealth.backend.pid -ne [int]$BeforeProtectedHealth.backend.pid -or [int]$ProtectedHealth.backend.generation -ne [int]$BeforeProtectedHealth.backend.generation) {
       throw "Protected endpoint changed during the WeChat release switch"
     }
     $PhaseAStatus = Invoke-McpTool -Mode $Mode -PythonPath $SwitchProbePython -FixtureStatePath $FixtureStatePath -ToolName "wechat_status"
@@ -793,7 +900,8 @@ function Invoke-ReleaseSwitch {
     if ($FailBeforePollStart) { throw "Forced failure after Phase A before polling resumes" }
 
     $UpdatedManifest = Update-ServiceManifest -Path (Join-Path $CurrentPath "service-manifest.json") -ReleaseId $SwitchCandidateReleaseId -SourceCommit $SourceCommit -Health $Health -Supervisor $Supervisor
-    $Pointer = New-ReleasePointer -ReleaseId $SwitchCandidateReleaseId -ReleasePath $CandidatePath -SourceCommit $SourceCommit -Activated $true -Reason "Scoped reload, ledger persistence and supervisor health verified"
+    $Reason = $(if ($SkipSupervisorCheck) { "Scoped reload and ledger persistence verified (Supervisor check skipped)" } else { "Scoped reload, ledger persistence and supervisor health verified" })
+    $Pointer = New-ReleasePointer -ReleaseId $SwitchCandidateReleaseId -ReleasePath $CandidatePath -SourceCommit $SourceCommit -Activated $true -Reason $Reason
     foreach ($Name in @("active.json", "candidate.json", "last-known-good.json")) { Write-JsonAtomic -Path (Join-Path $PointersRoot $Name) -Value $Pointer }
     foreach ($Name in @("active.json", "candidate.json", "last-known-good.json")) {
       if ((Get-ReleaseIdFromPointer (Join-Path $PointersRoot $Name)) -ne $SwitchCandidateReleaseId) { throw "Pointer verification failed: $Name" }
@@ -818,8 +926,19 @@ function Invoke-ReleaseSwitch {
   $PostCommitStatusVerified = $false
   $PostCommitStatusError = $null
   $StartResult = $null
+  $ActiveHealth = $Context.phaseAHealth
   try {
     Set-AutoPoll -PrivateEnvPath $PrivateEnvPath -Enabled $true -DocumentFlagSource (Join-Path $BackupRoot "broker-private.env.json")
+    if ($TargetSchema -eq 7) {
+      $Runtime = Read-Json $RuntimePath
+      Set-RuntimeStartupPoll -Runtime $Runtime -WeChat $true -Documents $DocumentsWereRunning
+      Write-JsonAtomic -Path $RuntimePath -Value $Runtime
+    } else {
+      Invoke-BackendReload -Mode $Mode -Name $Endpoint -PrivateEnvPath $PrivateEnvPath -FixtureStatePath $FixtureStatePath -TargetToolCount $ExpectedToolCount | Out-Null
+      $ActiveHealth = Wait-EndpointHealth -Mode $Mode -Name $Endpoint -ToolCount $ExpectedToolCount -FixtureStatePath $FixtureStatePath -MinimumGeneration ([int]$Context.phaseAHealth.backend.generation + 1)
+      $ActiveSupervisor = Wait-Supervisor -Mode $Mode -SupervisorPath $SupervisorPath -FixtureStatePath $FixtureStatePath -BackendPid ([int]$ActiveHealth.backend.pid) -BackendGeneration ([int]$ActiveHealth.backend.generation)
+      Set-JsonProperty -Object $Context -Name "updatedManifest" -Value (Update-ServiceManifest -Path (Join-Path $CurrentPath "service-manifest.json") -ReleaseId $SwitchCandidateReleaseId -SourceCommit $SourceCommit -Health $ActiveHealth -Supervisor $ActiveSupervisor)
+    }
     $StartResult = Start-ReleaseWatchers -Mode $Mode -PythonPath $SwitchProbePython -FixtureStatePath $FixtureStatePath -PollInterval $PollInterval -DocumentsWereRunning $DocumentsWereRunning -DocumentPollInterval $DocumentPollInterval
     $PostCommitStatus = Invoke-McpTool -Mode $Mode -PythonPath $SwitchProbePython -FixtureStatePath $FixtureStatePath -ToolName "wechat_status"
     Assert-PollStatus -Status $PostCommitStatus -ExpectedRunning $true -ExpectedDocumentsRunning $DocumentsWereRunning
@@ -833,9 +952,11 @@ function Invoke-ReleaseSwitch {
     sourceCommit = $SourceCommit
     backupRoot = $BackupRoot
     previousLinkPath = $PreviousLinkPath
-    backendPid = [int]$Context.phaseAHealth.backend.pid
-    backendGeneration = [int]$Context.phaseAHealth.backend.generation
+    backendPid = [int]$ActiveHealth.backend.pid
+    backendGeneration = [int]$ActiveHealth.backend.generation
     protectedBackendGeneration = [int]$Context.phaseAProtectedHealth.backend.generation
+    protectedToolCount = [int]$Context.phaseAProtectedHealth.toolCount
+    supervisor = $Context.updatedManifest.validation.supervisor
     ledger = $Context.phaseALedger
     ledgerBackupPath = $LedgerBackupPath
     schemaMigrated = ([int]$BeforeLedger.schema_version -ne [int]$Context.phaseALedger.schema_version)
@@ -865,9 +986,7 @@ foreach ($Required in @($CandidateReleaseId, $ExpectedCurrentReleaseId, $RouteId
   if ([string]::IsNullOrWhiteSpace($Required)) { throw "Activate requires CandidateReleaseId, ExpectedCurrentReleaseId and RouteId" }
 }
 if ([string]::IsNullOrWhiteSpace($ProbePython)) { $ProbePython = Join-Path $ServiceRoot "releases\$CandidateReleaseId\env\Scripts\python.exe" }
-if ([string]::IsNullOrWhiteSpace($BrokerStatePath)) {
-  $ToolkitRoot = $(if ($env:CODEX_TOOLKIT_DATA_ROOT) { $env:CODEX_TOOLKIT_DATA_ROOT } else { Join-Path $env:USERPROFILE ".codex-toolkit" })
-  $BrokerStatePath = Join-Path $ToolkitRoot "broker\broker-state.json"
-}
+$ToolkitRoot = $(if ($env:CODEX_TOOLKIT_DATA_ROOT) { $env:CODEX_TOOLKIT_DATA_ROOT } else { Join-Path $env:USERPROFILE ".codex-toolkit" })
+$BrokerStatePath = Resolve-BrokerDrainStatePath -PrivateEnvPath (Join-Path $BrokerRoot "broker-private.env.json") -InheritedPath $BrokerStatePath -Explicit $BrokerStatePathExplicit -FallbackPath (Join-Path $ToolkitRoot "broker\broker-state.json")
 $Context = Invoke-ReleaseSwitch -Mode Http -SwitchServiceRoot $ServiceRoot -SwitchDataRoot $DataRoot -SwitchBrokerRoot $BrokerRoot -SwitchCandidateReleaseId $CandidateReleaseId -SwitchExpectedCurrentReleaseId $ExpectedCurrentReleaseId -SwitchRouteId $RouteId -SwitchProbePython $ProbePython -FixtureStatePath "" -FailBeforePollStart:$FailBeforePollStart
 $Context.activationResult | ConvertTo-Json -Depth 20

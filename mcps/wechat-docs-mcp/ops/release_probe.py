@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from importlib.metadata import PackageNotFoundError, version as distribution_version
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +16,19 @@ from typing import Any
 ACTIVE_WAKE_STATES = ("prepared", "submitted", "unknown")
 PARKING_TABLE = "release_v6_parked_subscriptions"
 HOST_SUBSCRIPTIONS = {
-    "subscriptions": ("route_id", "event_deliveries", "subscription_wakes", "subscription_notification_attempts"),
+    "subscriptions": ("route_id", "event_deliveries", "subscription_wakes", "subscription_notification_attempts", "outbound_drafts"),
     "tdocs_monitor_subscriptions": ("monitor_id", "tdocs_batch_deliveries", "tdocs_subscription_wakes"),
 }
+DRAFT_OWNED_TABLES = ("attachment_transfers", "outbound_verifications", "outbound_attachment_verifications")
+BRIDGE_FILES = (
+    "antigravity-wake-bridge.mjs",
+    "vendor-manifest.json",
+    "vendor/abort-signal.mjs",
+    "vendor/contracts.mjs",
+    "vendor/host-model-observation.mjs",
+    "vendor/antigravity-summary-index.mjs",
+    "vendor/transports/antigravity-ls.mjs",
+)
 HOST_COLUMN_DEFAULTS = {"target_host": "codex", "delivery_policy": "next_model_boundary"}
 V6_REQUIRED_TABLES = {
     "schema_meta", "subscriptions", "event_deliveries", "subscription_wakes", "outbound_drafts",
@@ -64,9 +75,10 @@ def _v7_layout(connection: sqlite3.Connection, tables: set[str]) -> bool:
 
 def _parking_guards() -> dict[str, str]:
     guards = {}
+    operations = (("INSERT", ("NEW",)), ("UPDATE", ("OLD", "NEW")), ("DELETE", ("OLD",)))
     for subscriptions, (scope_column, *children) in HOST_SUBSCRIPTIONS.items():
         for table in (subscriptions, *children):
-            for action, references in (("INSERT", ("NEW",)), ("UPDATE", ("OLD", "NEW")), ("DELETE", ("OLD",))):
+            for action, references in operations:
                 conditions = []
                 for reference in references:
                     match = f"parent.subscription_id={reference}.subscription_id"
@@ -87,6 +99,24 @@ def _parking_guards() -> dict[str, str]:
                     f"CREATE TRIGGER {name} BEFORE {action} ON {table} WHEN {' OR '.join(conditions)} "
                     "BEGIN SELECT RAISE(ABORT, 'non-Codex subscription is protected in v6 mode'); END"
                 )
+    for table in DRAFT_OWNED_TABLES:
+        for action, references in operations:
+            conditions = [
+                "EXISTS(SELECT 1 FROM outbound_drafts draft JOIN subscriptions parent USING(subscription_id) "
+                f"WHERE draft.draft_id={reference}.draft_id AND parent.target_host<>'codex')"
+                for reference in references
+            ]
+            if table == "attachment_transfers":
+                conditions.extend(
+                    "EXISTS(SELECT 1 FROM subscriptions parent "
+                    f"WHERE parent.subscription_id={reference}.subscription_id AND parent.target_host<>'codex')"
+                    for reference in references
+                )
+            name = f"release_v6_protect_{table}_{action.lower()}"
+            guards[name] = (
+                f"CREATE TRIGGER {name} BEFORE {action} ON {table} WHEN {' OR '.join(conditions)} "
+                "BEGIN SELECT RAISE(ABORT, 'non-Codex subscription is protected in v6 mode'); END"
+            )
     return guards
 
 
@@ -631,12 +661,24 @@ def package_info(expected_root: Path) -> dict[str, object]:
 
     module_path = Path(wechat_docs_mcp.__file__).resolve()
     release_root = expected_root.resolve()
-    inside_release = os.path.commonpath((module_path, release_root)) == str(release_root)
+    bridge_root = module_path.parent / "antigravity_bridge"
+    missing_bridge_files = [
+        relative for relative in BRIDGE_FILES
+        if not (bridge_root / relative).is_file()
+        or not (bridge_root / relative).resolve().is_relative_to(bridge_root)
+    ]
+    try:
+        package_version = distribution_version("wechat-docs-mcp")
+    except PackageNotFoundError:
+        package_version = None
     return {
-        "inside_release": inside_release,
+        "inside_release": module_path.is_relative_to(release_root),
         "module_path": str(module_path),
         "tool_count": len(mcp._tool_manager._tools),
         "ledger_schema_version": SCHEMA_VERSION,
+        "package_version": package_version,
+        "antigravity_bridge_available": not missing_bridge_files,
+        "missing_bridge_files": missing_bridge_files,
     }
 
 

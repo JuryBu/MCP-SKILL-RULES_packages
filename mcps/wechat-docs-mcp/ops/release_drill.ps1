@@ -29,14 +29,16 @@ function New-DrillLayout {
   Write-JsonAtomic -Path (Join-Path $Service "pointers\candidate.json") -Value (New-ReleasePointer -ReleaseId $CandidateId -ReleasePath $Candidate -SourceCommit "candidate-commit" -Activated $false -Reason "fixture")
   Write-JsonAtomic -Path (Join-Path $Service "pointers\last-known-good.json") -Value (New-ReleasePointer -ReleaseId $OldReleaseId -ReleasePath $OldRelease -SourceCommit "old-commit" -Activated $true -Reason "fixture")
   Write-JsonAtomic -Path (Join-Path $Data "config\service-runtime.json") -Value ([pscustomobject]@{ schemaVersion = 1; releaseId = $OldReleaseId })
-  Write-JsonAtomic -Path (Join-Path $Broker "broker-private.env.json") -Value ([pscustomobject]@{ CODEX_MCP_BROKER_CONTROL_TOKEN = "fixture-token"; WECHAT_DOCS_MCP_ROOT = (Join-Path $Service "current"); WECHAT_DOCS_MCP_PYTHON = "fixture-python"; WECHAT_DOCS_MCP_AUTO_POLL = "1"; WECHAT_DOCS_MCP_POLL_INTERVAL = "5"; WECHAT_DOCS_MCP_TDOCS_AUTO_POLL = $(if ($DocumentsRunning) { "1" } else { "0" }); WECHAT_DOCS_MCP_TDOCS_POLL_INTERVAL = "42" })
-  Write-JsonAtomic -Path (Join-Path $Data "state\supervisor-runtime.json") -Value ([pscustomobject]@{ pid = 7001; healthy = $true; consecutiveFailures = 0; backendPid = 5100; backendGeneration = 3 })
+  Write-JsonAtomic -Path (Join-Path $Broker "broker-private.env.json") -Value ([pscustomobject]@{ CODEX_MCP_BROKER_CONTROL_TOKEN = "fixture-token"; CODEX_MCP_BROKER_WECHAT_DOCS_STARTUP_TIMEOUT_MS = "300000"; WECHAT_DOCS_MCP_ROOT = (Join-Path $Service "current"); WECHAT_DOCS_MCP_PYTHON = "fixture-python"; WECHAT_DOCS_MCP_AUTO_POLL = "1"; WECHAT_DOCS_MCP_POLL_INTERVAL = "5"; WECHAT_DOCS_MCP_TDOCS_AUTO_POLL = $(if ($DocumentsRunning) { "1" } else { "0" }); WECHAT_DOCS_MCP_TDOCS_POLL_INTERVAL = "42" })
+  if (-not $SkipSupervisorCheck) {
+    Write-JsonAtomic -Path (Join-Path $Data "state\supervisor-runtime.json") -Value ([pscustomobject]@{ pid = 7001; healthy = $true; consecutiveFailures = 0; backendPid = 5100; backendGeneration = 3 })
+  }
   $FixtureStatePath = Join-Path $CaseRoot "fixture-health.json"
   Write-JsonAtomic -Path $FixtureStatePath -Value ([pscustomobject]@{
     brokerPid = 4242
     endpoints = [pscustomobject]@{
       "wechat-docs" = [pscustomobject]@{ healthy = $true; toolCount = $ExpectedCurrentToolCount; pid = 5100; generation = 3; autoPoll = $true; autoDocumentPoll = $DocumentsRunning; pollCycles = 0 }
-      napcat = [pscustomobject]@{ healthy = $true; toolCount = 22; pid = 5200; generation = 2 }
+      napcat = [pscustomobject]@{ healthy = $true; toolCount = $(if ($ExpectedProtectedToolCount -gt 0) { $ExpectedProtectedToolCount } else { 37 }); pid = 5200; generation = 2 }
     }
     supervisor = [pscustomobject]@{ pid = 7001; healthy = $true; consecutiveFailures = 0; backendPid = 5100; backendGeneration = 3 }
     toolHistory = @()
@@ -91,8 +93,15 @@ function Invoke-Drill {
   if ([string]::IsNullOrWhiteSpace($ProbePython)) { $script:ProbePython = Join-Path $CandidateSourceRoot "env\Scripts\python.exe" }
   if (-not (Test-Path -LiteralPath $ProbePython -PathType Leaf)) { throw "Candidate Python not found: $ProbePython" }
   $CandidatePackageInfo = Get-CandidatePackageInfo -PythonPath $ProbePython -ReleasePath $CandidateSourceRoot
-  $CandidatePackage = [pscustomobject]@{ checked = $true; insideRelease = [bool]$CandidatePackageInfo.inside_release; toolCount = [int]$CandidatePackageInfo.tool_count; ledgerSchemaVersion = [int]$CandidatePackageInfo.ledger_schema_version }
-  if ($CandidatePackage.insideRelease -ne $true -or $CandidatePackage.toolCount -ne $ExpectedToolCount) { throw "Candidate package readiness probe failed" }
+  Assert-CandidatePackage -PackageInfo $CandidatePackageInfo
+  $CandidatePackage = [pscustomobject]@{
+    checked = $true
+    insideRelease = [bool]$CandidatePackageInfo.inside_release
+    toolCount = [int]$CandidatePackageInfo.tool_count
+    ledgerSchemaVersion = [int]$CandidatePackageInfo.ledger_schema_version
+    packageVersion = $CandidatePackageInfo.package_version
+    antigravityBridgeAvailable = [bool]$CandidatePackageInfo.antigravity_bridge_available
+  }
   if ([string]::IsNullOrWhiteSpace($DrillRoot)) { $script:DrillRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("wechat-docs-release-drill-" + [guid]::NewGuid().ToString("N")) }
   $Root = Get-FullPath $DrillRoot
   foreach ($ProtectedRoot in @((Get-FullPath $ServiceRoot), (Get-FullPath $DataRoot), (Get-FullPath $BrokerRoot))) {
@@ -130,7 +139,7 @@ function Invoke-Drill {
   }
   $FailureRollback = Read-Json (Get-ChildItem -LiteralPath (Join-Path $FailureLayout.data "backups") -Directory | Sort-Object Name -Descending | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName "rollback-verification.json" })
   $FailureCurrent = Get-JunctionTarget (Join-Path $FailureLayout.service "current")
-  $FailureVerified = $FailureCaught -and $FailureRollback.verified -eq $true -and (Split-Path -Leaf $FailureCurrent) -eq $FailureLayout.oldReleaseId
+  $FailureVerified = $FailureCaught -and $FailureRollback.verified -eq $true -and $null -ne $FailureRollback.candidateWatcherStopError -and (Split-Path -Leaf $FailureCurrent) -eq $FailureLayout.oldReleaseId
 
   $PreCommitRoot = Join-Path $Root "forced-precommit-failure"
   $PreCommitLayout = New-DrillLayout -CaseRoot $PreCommitRoot -Shape "v6-schema" -SourceManifestPath $CandidateManifestPath
@@ -151,7 +160,7 @@ function Invoke-Drill {
     drillRoot = $Root
     candidatePackage = $CandidatePackage
     successfulCases = $Results
-    forcedFailure = [pscustomobject]@{ caught = $FailureCaught; rollbackVerified = [bool]$FailureRollback.verified; currentReleaseId = Split-Path -Leaf $FailureCurrent }
+    forcedFailure = [pscustomobject]@{ caught = $FailureCaught; rollbackVerified = [bool]$FailureRollback.verified; candidateWatcherUnavailable = ($null -ne $FailureRollback.candidateWatcherStopError); currentReleaseId = Split-Path -Leaf $FailureCurrent }
     forcedPreCommitFailure = [pscustomobject]@{ caught = $PreCommitCaught; rollbackVerified = [bool]$PreCommitRollback.verified; ledgerRestoredExactly = [bool]$PreCommitRollback.ledgerRestoredExactly; currentReleaseId = Split-Path -Leaf $PreCommitCurrent }
     hostRollbackFixture = $HostRollback
     productionTouched = $false

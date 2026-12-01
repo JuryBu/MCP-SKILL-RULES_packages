@@ -24,6 +24,8 @@
 
 反重力的出站批准与附件收件确认必须能核到对应宿主的真人原件。批准者在原生对话输入独立一行 `APPROVE_WECHAT_DOCS_DRAFT <draft_id> <content_sha256>`；附件接收后用 `CONFIRM_WECHAT_DOCS_ATTACHMENT <draft_id> <content_sha256> <receiver_status>`。用该条原始消息的引用，不用转发、提醒或任何模拟引用。对未绑定微信订阅的腾讯文档草稿，反重力授权引用标记 `host="antigravity"`。这些检查不代替私有策略，微信出站开关仍默认关闭。
 
+共享本机 broker 不鉴别调用方来自哪个宿主，只供本机可信客户端使用，不应暴露给不可信进程或远程机器。微信草稿的宿主由订阅决定；未绑定订阅的腾讯文档草稿没有这一身份来源，因此反重力调用方必须明确标记引用的宿主，再由服务校验原生批准。不能把调用方自报的宿主当成访问控制。
+
 ## 微信监听路线
 
 微信 4.1+ 使用 SQLCipher 4 加密本地数据库。本项目调用本机私有层提供的密钥工具，只读解密数据库副本，再轮询获准 route 的消息表。`DbWatcher` 只在完整轮询成功后推进文件快照，`DbObserver` 使用连续基线和 `source_fingerprint` 避免漏读与重复入账。方向判定优先使用 private binding 中已验证的 owner sender identity；只有可信 `inbound` 才建立 delivery，`unknown` 保留在账本中供诊断但不会唤醒 Codex。
