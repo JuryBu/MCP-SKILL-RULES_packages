@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 const STATE_VERSION = 1;
+const DEFAULT_FORBIDDEN_COOLDOWN_MS = 15 * 60 * 1000;
 
 function parseNonNegativeNumber(value, fallback) {
   const parsed = Number(value);
@@ -104,27 +105,32 @@ export function buildExaEndpointConfig(env = process.env) {
     cooldownMs: parseNonNegativeNumber(env.EXA_MCP_KEY_COOLDOWN_MS, 24 * 60 * 60 * 1000),
     cooldownJitterMs: parseNonNegativeNumber(env.EXA_MCP_KEY_COOLDOWN_JITTER_MS, 15 * 60 * 1000),
     rateLimitCooldownMs: parseNonNegativeNumber(env.EXA_MCP_RATE_LIMIT_COOLDOWN_MS, 60 * 1000),
+    forbiddenCooldownMs: parseNonNegativeNumber(
+      env.EXA_MCP_FORBIDDEN_COOLDOWN_MS,
+      DEFAULT_FORBIDDEN_COOLDOWN_MS,
+    ),
   };
 }
 
+const QUOTA_ERROR_PATTERN =
+  /NO_MORE_CREDITS|API_KEY_BUDGET_EXCEEDED|TEAM_BUDGET_EXCEEDED|exceeded your credits limit|error\s*\(402\)/i;
+const RATE_LIMIT_ERROR_PATTERN = /rate limit|too many requests|error\s*\(429\)/i;
+const EXPLICIT_API_KEY_AUTH_PATTERN =
+  /INVALID_API_KEY|API_KEY_INVALID|invalid\s+(?:exa\s+)?api[\s_-]*key|missing\s+(?:exa\s+)?api[\s_-]*key/i;
+
 export function classifyExaFailure(text, status) {
   const detail = String(text || "");
-  if (
-    status === 402 ||
-    /NO_MORE_CREDITS|API_KEY_BUDGET_EXCEEDED|TEAM_BUDGET_EXCEEDED|exceeded your credits limit|error\s*\(402\)/i.test(
-      detail,
-    )
-  ) {
+  if (status === 402 || QUOTA_ERROR_PATTERN.test(detail)) {
     return { kind: "quota", reason: "NO_MORE_CREDITS" };
   }
-  if (status === 429 || /rate limit|too many requests|error\s*\(429\)/i.test(detail)) {
+  if (status === 429 || RATE_LIMIT_ERROR_PATTERN.test(detail)) {
     return { kind: "rate_limit", reason: "RATE_LIMITED" };
   }
-  if (status === 401 || /INVALID_API_KEY|unauthorized|error\s*\(401\)/i.test(detail)) {
+  if (status === 401 || EXPLICIT_API_KEY_AUTH_PATTERN.test(detail)) {
     return { kind: "auth", reason: "UNAUTHORIZED" };
   }
-  if (status === 403 || /ACCESS_DENIED|FEATURE_DISABLED|forbidden|error\s*\(403\)/i.test(detail)) {
-    return { kind: "auth", reason: "FORBIDDEN" };
+  if (status === 403) {
+    return { kind: "forbidden", reason: "FORBIDDEN" };
   }
   return null;
 }
@@ -136,7 +142,16 @@ export function classifyExaToolResult(result) {
   const detail = Array.isArray(result.content)
     ? result.content.map((item) => item?.text || "").join("\n")
     : "";
-  return classifyExaFailure(detail);
+  if (QUOTA_ERROR_PATTERN.test(detail)) {
+    return { kind: "quota", reason: "NO_MORE_CREDITS" };
+  }
+  if (RATE_LIMIT_ERROR_PATTERN.test(detail)) {
+    return { kind: "rate_limit", reason: "RATE_LIMITED" };
+  }
+  if (EXPLICIT_API_KEY_AUTH_PATTERN.test(detail)) {
+    return { kind: "auth", reason: "UNAUTHORIZED" };
+  }
+  return null;
 }
 
 export class ExaKeyPool {
@@ -146,6 +161,7 @@ export class ExaKeyPool {
     cooldownMs,
     cooldownJitterMs,
     rateLimitCooldownMs,
+    forbiddenCooldownMs = DEFAULT_FORBIDDEN_COOLDOWN_MS,
     now = () => Date.now(),
     random = () => Math.random(),
     logger = console,
@@ -155,6 +171,7 @@ export class ExaKeyPool {
     this.cooldownMs = cooldownMs;
     this.cooldownJitterMs = cooldownJitterMs;
     this.rateLimitCooldownMs = rateLimitCooldownMs;
+    this.forbiddenCooldownMs = forbiddenCooldownMs;
     this.now = now;
     this.random = random;
     this.logger = logger;
@@ -174,9 +191,15 @@ export class ExaKeyPool {
     const endpoints = {};
     for (const endpoint of this.endpoints) {
       const existing = loaded?.endpoints?.[endpoint.id];
-      endpoints[endpoint.id] = existing && typeof existing === "object"
-        ? { ...emptyEntry(), ...existing }
-        : emptyEntry();
+      const entry =
+        existing && typeof existing === "object"
+          ? { ...emptyEntry(), ...existing }
+          : emptyEntry();
+      if (entry.status === "disabled" && entry.reason === "FORBIDDEN") {
+        entry.status = "open";
+        entry.openUntil = 0;
+      }
+      endpoints[endpoint.id] = entry;
     }
     return {
       version: STATE_VERSION,
@@ -267,7 +290,11 @@ export class ExaKeyPool {
       entry.openUntil = 0;
     } else {
       const baseCooldown =
-        failure.kind === "rate_limit" ? this.rateLimitCooldownMs : this.cooldownMs;
+        failure.kind === "rate_limit"
+          ? this.rateLimitCooldownMs
+          : failure.kind === "forbidden"
+            ? this.forbiddenCooldownMs
+            : this.cooldownMs;
       const jitter =
         failure.kind === "quota"
           ? Math.round((this.random() * 2 - 1) * this.cooldownJitterMs)

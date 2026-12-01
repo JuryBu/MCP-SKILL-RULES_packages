@@ -48,6 +48,8 @@ const {
   ListResourceTemplatesRequestSchema,
 } = types;
 
+const MAX_FORBIDDEN_CREDENTIALS_PER_CALL = 2;
+
 const fallbackTools = [
   {
     name: "web_search_exa",
@@ -112,15 +114,75 @@ function loadPrivateEnv() {
   }
 }
 
-function parseMcpResponse(text) {
+function createRetryableResponseError(message, code, cause) {
+  const error = cause ? new Error(message, { cause }) : new Error(message);
+  error.code = code;
+  error.exaRetryable = true;
+  return error;
+}
+
+function isExpectedJsonOrSseContentType(contentType) {
+  const ct = String(contentType || "").trim().toLowerCase();
+  if (!ct) {
+    return true;
+  }
+  if (ct.includes("html")) {
+    return false;
+  }
+  return ct.includes("json") || ct.includes("text/event-stream");
+}
+
+function isTruncatedJsonPayload(data, contentType, parseError) {
+  if (!isExpectedJsonOrSseContentType(contentType)) {
+    return false;
+  }
+  const trimmed = String(data || "").trim();
+  if (!trimmed || /^</.test(trimmed)) {
+    return false;
+  }
+  if (!/^[\[{]/.test(trimmed)) {
+    return false;
+  }
+  return /unexpected end of json input|unterminated string|unterminated fractional number/i.test(
+    String(parseError?.message || ""),
+  );
+}
+
+function parseMcpResponse(text, contentType = "") {
+  const rawText = String(text ?? "");
+  const expectedStructured = isExpectedJsonOrSseContentType(contentType);
+  if (!rawText.trim()) {
+    if (expectedStructured) {
+      throw createRetryableResponseError("Exa empty response body", "EXA_EMPTY_RESPONSE");
+    }
+    throw new Error("Exa empty non-JSON response body");
+  }
   const dataLines = [];
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of rawText.split(/\r?\n/)) {
     if (line.startsWith("data:")) {
       dataLines.push(line.slice(5).trimStart());
     }
   }
-  const data = dataLines.length > 0 ? dataLines.join("\n") : text;
-  return JSON.parse(data);
+  const hasSseData = dataLines.length > 0;
+  const data = hasSseData ? dataLines.join("\n") : rawText;
+  if (!data.trim()) {
+    if (expectedStructured || hasSseData) {
+      throw createRetryableResponseError("Exa empty SSE data payload", "EXA_EMPTY_RESPONSE");
+    }
+    throw new Error("Exa empty response payload");
+  }
+  try {
+    return JSON.parse(data);
+  } catch (error) {
+    if (error instanceof SyntaxError && isTruncatedJsonPayload(data, contentType, error)) {
+      throw createRetryableResponseError(
+        `Exa truncated JSON response: ${error.message}`,
+        "EXA_TRUNCATED_JSON",
+        error,
+      );
+    }
+    throw error;
+  }
 }
 
 function sleep(ms) {
@@ -169,13 +231,20 @@ function isRetryableTransportError(error) {
   ]);
   return flattenErrorChain(error).some((item) => {
     const message = String(item.message || "");
-    return retryableCodes.has(item.code) || message === "fetch failed";
+    return (
+      item.exaRetryable === true ||
+      retryableCodes.has(item.code) ||
+      message === "fetch failed"
+    );
   });
 }
 
 async function postRemoteMcpOnce(endpoint, method, params, timeoutMs) {
   if (!endpoint?.url) {
     throw new Error("Exa remote endpoint is not configured");
+  }
+  if (timeoutMs <= 0) {
+    throw new Error(`Exa ${method} timed out before dispatch`);
   }
 
   const controller = new AbortController();
@@ -202,17 +271,50 @@ async function postRemoteMcpOnce(endpoint, method, params, timeoutMs) {
       }),
       signal: controller.signal,
     });
-    const text = await response.text().catch(() => "");
+    const contentType = response.headers.get("content-type") || "";
     if (!response.ok) {
+      let text = "";
+      try {
+        text = await response.text();
+      } catch (readError) {
+        const error = new Error(
+          redactSecrets(`Exa HTTP ${response.status} (body read failed): ${describeError(readError)}`),
+          { cause: readError },
+        );
+        error.exaStatus = response.status;
+        error.exaBody = "";
+        throw error;
+      }
       const error = new Error(redactSecrets(`Exa HTTP ${response.status}: ${text.slice(0, 500)}`));
       error.exaStatus = response.status;
       error.exaBody = text;
       throw error;
     }
-    const message = parseMcpResponse(text);
+    if (response.status === 204) {
+      const error = new Error("Exa HTTP 204: No Content");
+      error.exaStatus = 204;
+      error.exaBody = "";
+      throw error;
+    }
+    let text;
+    try {
+      text = await response.text();
+    } catch (readError) {
+      if (controller.signal.aborted) {
+        throw readError;
+      }
+      throw createRetryableResponseError(
+        `Exa response body read failed: ${describeError(readError)}`,
+        "EXA_BODY_READ_FAILED",
+        readError,
+      );
+    }
+    const message = parseMcpResponse(text, contentType);
     if (message.error) {
       const detail = message.error.message || JSON.stringify(message.error);
-      throw new Error(redactSecrets(`Exa MCP ${message.error.code ?? "error"}: ${detail}`));
+      const error = new Error(redactSecrets(`Exa MCP ${message.error.code ?? "error"}: ${detail}`));
+      error.exaBody = detail;
+      throw error;
     }
     return message.result;
   } finally {
@@ -220,7 +322,7 @@ async function postRemoteMcpOnce(endpoint, method, params, timeoutMs) {
   }
 }
 
-async function postRemoteMcp(endpoint, method, params, timeoutMs, options = {}) {
+async function postRemoteMcp(endpoint, method, params, deadlineMs, options = {}) {
   const maxAttempts = Math.max(
     1,
     Number(options.maxAttempts ?? process.env.EXA_STATELESS_MAX_ATTEMPTS ?? 3),
@@ -229,35 +331,54 @@ async function postRemoteMcp(endpoint, method, params, timeoutMs, options = {}) 
     0,
     Number(options.retryDelayMs ?? process.env.EXA_STATELESS_RETRY_DELAY_MS ?? 500),
   );
-  const startedAt = Date.now();
   let lastError;
   let attemptsMade = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      lastError = lastError || new Error(`Exa ${method} timed out before attempt ${attempt}`);
+      break;
+    }
     attemptsMade = attempt;
-    const elapsedMs = Date.now() - startedAt;
-    const remainingMs = Math.max(1, timeoutMs - elapsedMs);
     try {
       return await postRemoteMcpOnce(endpoint, method, params, remainingMs);
     } catch (error) {
       lastError = error;
+      const delayMs = retryDelayMs * attempt;
       const canRetry =
         attempt < maxAttempts &&
         isRetryableTransportError(error) &&
-        Date.now() - startedAt + retryDelayMs < timeoutMs;
+        Date.now() + delayMs < deadlineMs;
       if (!canRetry) {
         break;
       }
       console.error(
         `[exa-stateless] ${endpoint.name} ${method} retry ${attempt + 1}/${maxAttempts} after ${describeError(error)}`,
       );
-      await sleep(retryDelayMs * attempt);
+      await sleep(delayMs);
     }
   }
 
-  throw new Error(
+  const wrapped = new Error(
     `Exa ${method} failed after ${attemptsMade}/${maxAttempts} attempt(s): ${describeError(lastError)}`,
+    { cause: lastError },
   );
+  if (lastError && typeof lastError === "object") {
+    if (lastError.exaStatus !== undefined) {
+      wrapped.exaStatus = lastError.exaStatus;
+    }
+    if (lastError.exaBody !== undefined) {
+      wrapped.exaBody = lastError.exaBody;
+    }
+    if (lastError.exaRetryable !== undefined) {
+      wrapped.exaRetryable = lastError.exaRetryable;
+    }
+    if (lastError.code !== undefined) {
+      wrapped.code = lastError.code;
+    }
+  }
+  throw wrapped;
 }
 
 loadPrivateEnv();
@@ -269,6 +390,7 @@ const keyPool = new ExaKeyPool({
   cooldownMs: endpointConfig.cooldownMs,
   cooldownJitterMs: endpointConfig.cooldownJitterMs,
   rateLimitCooldownMs: endpointConfig.rateLimitCooldownMs,
+  forbiddenCooldownMs: endpointConfig.forbiddenCooldownMs,
 });
 const listTimeoutMs = Number(process.env.EXA_STATELESS_LIST_TIMEOUT_MS || 5000);
 const callTimeoutMs = Number(process.env.EXA_STATELESS_CALL_TIMEOUT_MS || 70000);
@@ -285,42 +407,74 @@ console.error(
 
 async function postRemoteMcpWithPool(method, params, timeoutMs, options = {}) {
   const attemptedIds = new Set();
-  const startedAt = Date.now();
+  const deadlineMs = Date.now() + Math.max(1, Number(timeoutMs || 1));
   let lastResult;
   let lastError;
+  let forbiddenAttempts = 0;
+  let stoppedByForbiddenCap = false;
 
   while (true) {
+    if (deadlineMs - Date.now() <= 0) {
+      break;
+    }
     const selection = keyPool.select(attemptedIds);
     if (!selection) {
       break;
     }
     attemptedIds.add(selection.endpoint.id);
-    const remainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
     try {
-      const result = await postRemoteMcp(selection.endpoint, method, params, remainingMs, options);
+      const result = await postRemoteMcp(selection.endpoint, method, params, deadlineMs, options);
       const failure = classifyExaToolResult(result);
       if (!failure) {
         keyPool.reportSuccess(selection);
         return result;
       }
-      if (failure.kind === "quota" || failure.kind === "rate_limit" || failure.kind === "auth") {
+      if (
+        failure.kind === "quota" ||
+        failure.kind === "rate_limit" ||
+        failure.kind === "auth" ||
+        failure.kind === "forbidden"
+      ) {
         keyPool.reportFailure(selection, failure);
         console.error(
           `[exa-stateless] ${selection.endpoint.name} ${failure.kind} -> ${failure.reason}`,
         );
         lastResult = result;
+        if (failure.kind === "forbidden") {
+          forbiddenAttempts += 1;
+          if (forbiddenAttempts >= MAX_FORBIDDEN_CREDENTIALS_PER_CALL) {
+            stoppedByForbiddenCap = true;
+            console.error(
+              `[exa-stateless] ${method} stopping failover after ${forbiddenAttempts} forbidden responses`,
+            );
+            break;
+          }
+        }
         continue;
       }
       keyPool.reportSuccess(selection);
       return result;
     } catch (error) {
-      const failure = classifyExaFailure(error.exaBody || error.message, error.exaStatus);
+      const failure = classifyExaFailure(
+        error.exaBody !== undefined ? error.exaBody : error.message,
+        error.exaStatus,
+      );
       if (failure) {
         keyPool.reportFailure(selection, failure);
         console.error(
           `[exa-stateless] ${selection.endpoint.name} ${failure.kind} -> ${failure.reason}`,
         );
         lastError = error;
+        if (failure.kind === "forbidden") {
+          forbiddenAttempts += 1;
+          if (forbiddenAttempts >= MAX_FORBIDDEN_CREDENTIALS_PER_CALL) {
+            stoppedByForbiddenCap = true;
+            console.error(
+              `[exa-stateless] ${method} stopping failover after ${forbiddenAttempts} forbidden responses`,
+            );
+            break;
+          }
+        }
         continue;
       }
       keyPool.release(selection);
@@ -328,14 +482,22 @@ async function postRemoteMcpWithPool(method, params, timeoutMs, options = {}) {
     }
   }
 
-  if (endpointConfig.publicEndpoint) {
-    const remainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
+  if (stoppedByForbiddenCap) {
+    if (lastError) {
+      throw lastError;
+    }
+    if (lastResult) {
+      return lastResult;
+    }
+  }
+
+  if (endpointConfig.publicEndpoint && deadlineMs - Date.now() > 0) {
     console.error(`[exa-stateless] ${method} using public fallback`);
     return postRemoteMcp(
       endpointConfig.publicEndpoint,
       method,
       params,
-      remainingMs,
+      deadlineMs,
       options,
     );
   }
@@ -349,7 +511,7 @@ async function postRemoteMcpWithPool(method, params, timeoutMs, options = {}) {
 }
 
 const server = new Server(
-  { name: "codex-exa-stateless-bridge", version: "0.2.0" },
+  { name: "codex-exa-stateless-bridge", version: "0.3.0" },
   {
     capabilities: {
       tools: { listChanged: true },
