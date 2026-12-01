@@ -501,3 +501,118 @@ test("共有通讯录一级可展开分组：默认折叠、按组或选中展�
   assert.equal(after.book.resolve(actor, "本机维护对话", { allowGroup: true }).count, 1);
   assert.throws(() => after.book.remove(actor, "本机维护对话"), { code: "contact_group_not_direct_target" });
 });
+
+test("共有通讯录二级嵌套折叠分组与个人「我的事件订阅」只读折叠映射", testContext => {
+  const actor = principal(recipient);
+  const mcpA = { machine_id: localMachine, host: "antigravity", surface: "desktop", conversation_id: "mcp-mem-ag" };
+  const mcpB = { machine_id: localMachine, host: "codex", surface: "desktop", conversation_id: "mcp-mem-codex" };
+  const coreAg = { machine_id: localMachine, host: "antigravity", surface: "desktop", conversation_id: "core-ag" };
+
+  // 1) 环状嵌套、缺失父分组、超深嵌套、占用「我的事件订阅」均在构造期拒绝
+  assert.throws(() => setup(testContext).open({
+    sharedGroups: [
+      { name: "组A", parent: "组B" },
+      { name: "组B", parent: "组A" },
+    ],
+    sharedContacts: [{ id: "c1", alias: "成员1", group: "组A", target: coreAg }],
+  }), { code: "invalid_config" });
+
+  assert.throws(() => setup(testContext).open({
+    sharedGroups: [{ name: "孤儿子组", parent: "不存在父组" }],
+    sharedContacts: [{ id: "c1", alias: "成员1", group: "孤儿子组", target: coreAg }],
+  }), { code: "invalid_config" });
+
+  assert.throws(() => setup(testContext).open({
+    sharedGroups: [
+      { name: "L1" }, { name: "L2", parent: "L1" }, { name: "L3", parent: "L2" },
+      { name: "L4", parent: "L3" }, { name: "L5", parent: "L4" },
+    ],
+    sharedContacts: [{ id: "c1", alias: "成员1", group: "L5", target: coreAg }],
+  }), { code: "invalid_config" });
+
+  assert.throws(() => setup(testContext).open({
+    sharedGroups: [{ name: "我的事件订阅", description: "非法占用" }],
+    sharedContacts: [{ id: "c1", alias: "成员1", group: "我的事件订阅", target: coreAg }],
+  }), { code: "invalid_config" });
+
+  // 2) 二级嵌套折叠：顶层仅显一级分组（count含子孙总数 + subgroups），展开一级看到直属成员+折叠二级分组，展开二级看到全部MCP成员
+  let mockSubs = [];
+  const { book } = setup(testContext).open({
+    sharedGroups: [
+      { name: "本机维护对话", description: "开发机常驻维护对话" },
+      { name: "MCP维护对话", parent: "本机维护对话", description: "五大MCP维护对话" },
+      { name: "空二级组", parent: "本机维护对话", description: "应被剪枝" },
+    ],
+    sharedContacts: [
+      sharedContact,
+      { id: "core-1", alias: "交流核心反重力", group: "本机维护对话", target: coreAg },
+      { id: "mcp-1", alias: "MemoryStoreMCP反重力", group: "MCP维护对话", target: mcpA },
+      { id: "mcp-2", alias: "MemoryStoreMCPCodex", group: "MCP维护对话", target: mcpB },
+    ],
+    subscriptionListProvider: () => mockSubs,
+  });
+
+  // 顶层：只有共有顶层联系人 + 1条折叠的「本机维护对话」（不含二级「MCP维护对话」，也不含空「我的事件订阅」）
+  const topList = book.list(actor).contacts;
+  assert.deepEqual(topList.map(c => c.alias), ["协作窗口", "本机维护对话"]);
+  const topMaint = topList.find(c => c.alias === "本机维护对话");
+  assert.equal(topMaint.entry_kind, "group");
+  assert.equal(topMaint.collapsed, true);
+  assert.equal(topMaint.count, 3);
+  assert.equal(topMaint.direct_count, 1);
+  assert.deepEqual(topMaint.subgroups, ["MCP维护对话"]);
+
+  // 展开一级「本机维护对话」：直属1人 + 二级折叠「MCP维护对话」（count=2），空二级组已剪枝
+  const lvl1 = book.resolve(actor, "本机维护对话", { allowGroup: true });
+  assert.equal(lvl1.expanded, true);
+  assert.equal(lvl1.count, 1);
+  assert.equal(lvl1.total_count, 3);
+  assert.deepEqual(lvl1.subgroups, ["MCP维护对话"]);
+  assert.deepEqual(lvl1.contacts.map(c => [c.alias, c.entry_kind, c.collapsed ?? false]), [
+    ["交流核心反重力", "contact", false],
+    ["MCP维护对话", "group", true],
+  ]);
+
+  // 展开二级「MCP维护对话」：看到2位MCP成员，带 parent 字段
+  const lvl2 = book.resolve(actor, "MCP维护对话", { allowGroup: true });
+  assert.equal(lvl2.expanded, true);
+  assert.equal(lvl2.parent, "本机维护对话");
+  assert.equal(lvl2.count, 2);
+  assert.deepEqual(lvl2.contacts.map(c => c.alias), ["MemoryStoreMCP反重力", "MemoryStoreMCPCodex"]);
+
+  // 折叠态直呼二级组内别名与译名不受层级影响；二级分组本身不可直接作收件人或被删
+  assert.equal(book.resolve(actor, "MemoryStoreMCPCodex").target.conversation_id, "mcp-mem-codex");
+  assert.equal(book.resolveDisplayName(recipient, mcpA), "MemoryStoreMCP反重力");
+  assert.throws(() => book.resolve(actor, "MCP维护对话"), { code: "contact_group_not_direct_target" });
+  assert.throws(() => book.remove(actor, "MCP维护对话"), { code: "contact_group_not_direct_target" });
+  assert.throws(() => book.list(actor, { group: "空二级组" }), { code: "contact_not_found" });
+
+  // expand_groups=true 扁平展开全部成员并附 group_path
+  const flat = book.list(actor, { expand_groups: true }).contacts;
+  const flatMcp = flat.find(c => c.alias === "MemoryStoreMCP反重力");
+  assert.deepEqual(flatMcp.group_path, ["本机维护对话", "MCP维护对话"]);
+
+  // 3) 个人「我的事件订阅」折叠投影：有订阅时顶层只显1条折叠单元，展开返回 entry_kind="subscription" + subscription_id
+  mockSubs = [
+    { subscription_id: "sub-0123456789abcdef", alias: "猫猫云梯GitHub", provider: "github", status: "active", note: "盯Issue与评论", updated_at: "2026-12-02T07:00:00.000Z" },
+  ];
+  const topWithSubs = book.list(actor).contacts;
+  const subGroup = topWithSubs.find(c => c.alias === "我的事件订阅");
+  assert.ok(subGroup);
+  assert.equal(subGroup.scope, "personal");
+  assert.equal(subGroup.entry_kind, "group");
+  assert.equal(subGroup.collapsed, true);
+  assert.equal(subGroup.count, 1);
+
+  const subExpanded = book.resolve(actor, "我的事件订阅", { allowGroup: true });
+  assert.equal(subExpanded.expanded, true);
+  assert.equal(subExpanded.contacts.length, 1);
+  assert.equal(subExpanded.contacts[0].entry_kind, "subscription");
+  assert.equal(subExpanded.contacts[0].subscription_id, "sub-0123456789abcdef");
+  assert.equal(subExpanded.contacts[0].provider, "github");
+
+  // 保留名「我的事件订阅」不可被 save/rename 抢占，也不可当收件人或通过 contacts.remove 删除
+  assert.throws(() => book.saveAddress(actor, { alias: "我的事件订阅", target: remote }), { code: "shared_alias_reserved" });
+  assert.throws(() => book.resolve(actor, "我的事件订阅"), { code: "contact_group_not_direct_target" });
+  assert.throws(() => book.remove(actor, "我的事件订阅"), { code: "contact_group_not_direct_target" });
+});

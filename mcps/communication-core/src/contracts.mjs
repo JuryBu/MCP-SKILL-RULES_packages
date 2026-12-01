@@ -100,7 +100,7 @@ export function canAccessMessage(principal, message) {
   return actor === message.source_key || actor === message.target_key;
 }
 
-export function normalizeSendInput(input, principal, target, { preserveLegacyVisibility = false } = {}) {
+export function normalizeSendInput(input, principal, target, { preserveLegacyVisibility = false, allowNullExpiry = false } = {}) {
   assertExactKeys(input, ["caller", "origin", "target", "dedupe_key", "text", "attachment_refs", "delivery_policy", "reply_required", "expires_at", "in_reply_to", "origin_receipt_binding", "message_visibility"], "消息");
   const caller = normalizeIdentity(input.caller);
   if (identityKey(caller) !== identityKey(principal.identity)) throw new CoreError("caller_mismatch", "来源对话超出当前连接授权");
@@ -125,8 +125,8 @@ export function normalizeSendInput(input, principal, target, { preserveLegacyVis
     || (visibility !== undefined && !["hidden", "visible"].includes(visibility))) throw new CoreError("invalid_input", "Codex显示方式只支持hidden或visible");
   const attachments = input.attachment_refs ?? [];
   if (!Array.isArray(attachments) || attachments.length > 32) throw new CoreError("invalid_input", "附件引用数量超出范围");
-  const expiry = requireText(input.expires_at, "expires_at", 64);
-  if (!Number.isFinite(Date.parse(expiry))) throw new CoreError("invalid_input", "expires_at必须是有效日期");
+  const expiry = allowNullExpiry && input.expires_at === null ? null : requireText(input.expires_at, "expires_at", 64);
+  if (expiry !== null && !Number.isFinite(Date.parse(expiry))) throw new CoreError("invalid_input", "expires_at必须是有效日期");
   if (input.reply_required !== undefined && typeof input.reply_required !== "boolean") throw new CoreError("invalid_input", "reply_required必须是布尔值");
   let receipt = null;
   if (input.origin_receipt_binding !== undefined && input.origin_receipt_binding !== null) {

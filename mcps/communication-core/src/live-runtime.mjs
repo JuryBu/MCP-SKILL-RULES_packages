@@ -29,6 +29,14 @@ import { WindowIngressController } from "./window-ingress.mjs";
 import { CORE_RELAY_ADAPTER, attachCoreRelay, prepareCoreRelay } from "./core-relay-bridge.mjs";
 import { isAuthorizedBoardPrincipal, LOCAL_MODEL_HOSTS, restrictBoardRelayDispatcher } from "./board-entry-contract.mjs";
 import { createCoreBoardLocalNotifier } from "./board-local-notifier.mjs";
+import { normalizeBoardAddress } from "./conversation-address-book.mjs";
+import { createEventStore } from "./event-store.mjs";
+import { EventHub } from "./event-hub.mjs";
+import { evaluateMatch, validateMatchRule } from "./event-matcher.mjs";
+import { createGithubProvider } from "./event-providers/github.mjs";
+import { createLocalFileProvider } from "./event-providers/local-file.mjs";
+import { createLocalEventProvider } from "./event-providers/local-event.mjs";
+import { createTimerProvider } from "./event-providers/timer.mjs";
 
 const MAX_ENTRIES = 256;
 const IDENTITY_FIELDS = ["machine_id", "host", "surface", "conversation_id"];
@@ -253,7 +261,7 @@ async function readConfiguration(configPath) {
       assertExactKeys(entry, ["id", "token", "identity", "allowed_targets", "origin_kinds", "channel_component", "caller_scope", "allowed_target_scopes", "allowed_channel_reads", "allowed_channel_downloads", "allowed_host_lists", "allowed_host_snapshots", "address_book_identity_bound"], "连接授权");
       assertExactKeys(entry.identity, IDENTITY_FIELDS, "来源对话身份");
       const id = requireText(entry.id, "principal.id", 128);
-      if (id === "system:board-notifier" || id.startsWith("relay-peer:")) throw invalidConfiguration();
+      if (id === "system:board-notifier" || id === "system:event-notifier" || id.startsWith("relay-peer:")) throw invalidConfiguration();
       const token = requireText(entry.token, "principal.token", 4096);
       if (!/^[A-Za-z0-9._~+/-]+=*$/.test(token) || principalIds.has(id) || tokens.has(token)) throw invalidConfiguration();
       principalIds.add(id);
@@ -391,10 +399,51 @@ function prepareBoardRuntimeOptions(value, configuration, directory, relayConfig
     notifyLocalMember: value.notifyLocalMember, autoNotifyLocalMembers, syncIntervalMs, notifyIntervalMs };
 }
 
-export async function startLiveFromConfig({ configPath, stateDir, endpointFile, onError = () => {}, factories = {}, recoverTerminated = false, relay, boards }) {
+function prepareEventRuntimeOptions(value, configuration) {
+  if (value === undefined) return null;
+  assertExactKeys(value, ["enabled", "principalIds", "allowedFileRoots", "githubApiBaseUrl", "githubAuthProfiles",
+    "githubFetch", "ghTokenReader", "tickMs", "maxPendingPerSub", "maxSubscriptionsPerOwner"], "事件订阅配置");
+  if (value.enabled === false) return null;
+  if (value.enabled !== true || !configuration.addressBook) throw invalidConfiguration();
+  const principalIds = uniqueTextList(value.principalIds, "事件订阅连接授权", MAX_ENTRIES, 1, 128);
+  if (principalIds.some(id => !configuration.principals.some(principal => principal.id === id &&
+    isAuthorizedBoardPrincipal(principal, configuration.localMachineId)))) throw invalidConfiguration();
+  const allowedFileRoots = uniqueTextList(value.allowedFileRoots ?? [], "事件监听白名单根目录", 32, 0, 32768).map(rootPath => {
+    if (!isAbsolute(rootPath) || rootPath !== rootPath.trim() || /[\u0000-\u001f\u007f]/u.test(rootPath)) throw invalidConfiguration();
+    return resolve(rootPath);
+  });
+  const pathKey = item => process.platform === "win32" ? item.toLowerCase() : item;
+  if (new Set(allowedFileRoots.map(pathKey)).size !== allowedFileRoots.length) throw invalidConfiguration();
+  let githubAuthProfiles = new Map();
+  if (value.githubAuthProfiles instanceof Map) {
+    githubAuthProfiles = new Map(value.githubAuthProfiles);
+  } else if (value.githubAuthProfiles && typeof value.githubAuthProfiles === "object" && !Array.isArray(value.githubAuthProfiles)) {
+    githubAuthProfiles = new Map(Object.entries(value.githubAuthProfiles));
+  } else if (value.githubAuthProfiles !== undefined) {
+    throw invalidConfiguration();
+  }
+  const githubApiBaseUrl = value.githubApiBaseUrl === undefined ? undefined : requireText(value.githubApiBaseUrl, "githubApiBaseUrl", 2048);
+  const tickMs = value.tickMs === undefined ? 500 : requireInteger(value.tickMs, "事件调度间隔", 10, 5000);
+  const maxPendingPerSub = value.maxPendingPerSub === undefined ? 256 : requireInteger(value.maxPendingPerSub, "每订阅待发上限", 1, 256);
+  const maxSubscriptionsPerOwner = value.maxSubscriptionsPerOwner === undefined ? 64 : requireInteger(value.maxSubscriptionsPerOwner, "每对话订阅上限", 1, 64);
+  return {
+    principalIds,
+    allowedFileRoots: Object.freeze(allowedFileRoots),
+    githubApiBaseUrl,
+    githubAuthProfiles,
+    githubFetch: value.githubFetch,
+    ghTokenReader: value.ghTokenReader,
+    tickMs,
+    maxPendingPerSub,
+    maxSubscriptionsPerOwner,
+  };
+}
+
+export async function startLiveFromConfig({ configPath, stateDir, endpointFile, onError = () => {}, factories = {}, recoverTerminated = false, relay, boards, events }) {
   let configuration;
   let relayConfiguration;
   let boardConfiguration;
+  let eventConfiguration;
   let directory;
   try {
     requireText(configPath, "configPath", 32768);
@@ -405,6 +454,7 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
     configuration = await readConfiguration(configPath);
     relayConfiguration = prepareCoreRelay(relay, configuration.localMachineId);
     boardConfiguration = prepareBoardRuntimeOptions(boards, configuration, directory, relayConfiguration);
+    eventConfiguration = prepareEventRuntimeOptions(events, configuration);
     if (relayConfiguration && (configuration.adapters.some(entry => entry.id === CORE_RELAY_ADAPTER) ||
       relayConfiguration.routes.some(route => configuration.conversationRoutes.some(existing =>
         ["machine_id", "host", "surface"].every(field => existing[field] === route[field]))))) throw invalidConfiguration();
@@ -431,6 +481,8 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
   let relayBridge;
   let boardRuntime;
   let detachBoard;
+  let eventHub;
+  let detachEvents;
   let windowIngress;
   let windowIngressNeedsSync = false;
   let closing = false;
@@ -442,9 +494,17 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
     closing = true;
     for (const loop of scheduledLoops) clearInterval(loop.timer);
     const boardDrain = detachBoard?.();
+    const eventDrain = detachEvents?.();
     closePromise = Promise.resolve().then(async () => {
       let failed = false;
       try { await windowIngress?.close(); } catch { failed = true; }
+      if (eventHub || eventDrain) {
+        const eventCleanup = await Promise.allSettled([
+          Promise.resolve().then(() => typeof eventHub?.close === "function" ? eventHub.close() : undefined),
+          eventDrain,
+        ]);
+        if (eventCleanup.some(result => result.status === "rejected")) failed = true;
+      }
       if (boardRuntime || boardDrain) {
         const boardCleanup = await Promise.allSettled([
           Promise.resolve().then(() => typeof boardRuntime?.close === "function" ? boardRuntime.close() : undefined),
@@ -639,7 +699,7 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
       });
       adapters.set(CORE_RELAY_ADAPTER, relayBridge.adapter);
     }
-    await core.start({ deferDispatch: Boolean(boardConfiguration) });
+    await core.start({ deferDispatch: Boolean(boardConfiguration || eventConfiguration) });
     if (configuration.ownerWindowSources.length) {
       if (typeof core.ingestOwnerWindowEvent !== "function") throw new CoreError("startup_failed", "窗口事件接纳依赖尚未就绪");
       windowIngress = new WindowIngressController({
@@ -677,6 +737,192 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
         (boardRuntime.start !== undefined && typeof boardRuntime.start !== "function")) throw invalidConfiguration();
       detachBoard = core.attachBoardEntry({ invoke: invocation => boardRuntime.invoke(invocation), principalIds });
       await boardRuntime.start?.();
+    }
+    if (eventConfiguration) {
+      const eventStore = store.openEventStore(createEventStore, { now: () => core.nowMs() });
+      const githubProvider = createGithubProvider({
+        ...(eventConfiguration.githubApiBaseUrl ? { apiBaseUrl: eventConfiguration.githubApiBaseUrl } : {}),
+        ...(eventConfiguration.githubFetch ? { fetchImpl: eventConfiguration.githubFetch } : {}),
+        ...(eventConfiguration.ghTokenReader ? { ghTokenReader: eventConfiguration.ghTokenReader } : {}),
+        authProfiles: eventConfiguration.githubAuthProfiles,
+        now: () => core.nowMs(),
+      });
+      const localFileProvider = createLocalFileProvider({
+        allowedRoots: eventConfiguration.allowedFileRoots,
+        now: () => core.nowMs(),
+      });
+      const localEventProvider = createLocalEventProvider();
+      const timerProvider = createTimerProvider({ now: () => core.nowMs() });
+      const providers = new Map([
+        ["github", githubProvider],
+        ["local_file", localFileProvider],
+        ["local_event", localEventProvider],
+        ["timer", timerProvider],
+      ]);
+
+      const principalForOwner = ownerIdentity => {
+        const key = identityKey(ownerIdentity);
+        const exact = configuration.principals.find(p => !p.caller_scope && identityKey(p.identity) === key);
+        if (exact) return exact;
+        const scoped = configuration.principals.find(p => p.caller_scope
+          && p.caller_scope.machine_id === ownerIdentity.machine_id
+          && p.caller_scope.host === ownerIdentity.host
+          && p.caller_scope.surface === ownerIdentity.surface);
+        return scoped ? { ...scoped, identity: normalizeIdentity(ownerIdentity) } : null;
+      };
+
+      const resolveEventTargets = (caller, rawTargets) => {
+        const ownerPrincipal = principalForOwner(caller);
+        if (!ownerPrincipal) throw new CoreError("forbidden", "当前对话未获事件订阅授权");
+        const resolved = [];
+        const seen = new Set();
+        for (const item of rawTargets) {
+          let target;
+          if (typeof item === "string") {
+            const entry = core.addressBook.resolve(ownerPrincipal, item);
+            if (entry.entry_kind === "board") {
+              target = { kind: "board", board: normalizeBoardAddress(entry.target, localMachineId) };
+            } else if (entry.entry_kind === "contact") {
+              if (!LOCAL_MODEL_HOSTS.has(entry.target.host)) {
+                throw new CoreError("invalid_input", "事件订阅目标目前支持模型对话或交流板，暂不支持直接发往外部人类聊天窗口");
+              }
+              if (entry.target.machine_id !== localMachineId) {
+                throw new CoreError("invalid_input", "事件订阅对话目标当前仅支持本机对话；跨机提醒请指向跨机交流板或在目标机器上订阅");
+              }
+              target = { kind: "conversation", identity: normalizeIdentity(entry.target) };
+            } else {
+              throw new CoreError("contact_group_not_direct_target", "通讯录分组不能直接作为事件订阅目标");
+            }
+          } else if (item && typeof item === "object" && !Array.isArray(item)) {
+            if (Object.hasOwn(item, "contact")) {
+              assertExactKeys(item, ["contact"], "联系人别名目标");
+              const entry = core.addressBook.resolve(ownerPrincipal, item.contact);
+              if (entry.entry_kind === "board") {
+                target = { kind: "board", board: normalizeBoardAddress(entry.target, localMachineId) };
+              } else if (entry.entry_kind === "contact") {
+                if (!LOCAL_MODEL_HOSTS.has(entry.target.host)) {
+                  throw new CoreError("invalid_input", "事件订阅目标目前支持模型对话或交流板，暂不支持直接发往外部人类聊天窗口");
+                }
+                if (entry.target.machine_id !== localMachineId) {
+                  throw new CoreError("invalid_input", "事件订阅对话目标当前仅支持本机对话；跨机提醒请指向跨机交流板或在目标机器上订阅");
+                }
+                target = { kind: "conversation", identity: normalizeIdentity(entry.target) };
+              } else {
+                throw new CoreError("contact_group_not_direct_target", "通讯录分组不能直接作为事件订阅目标");
+              }
+            } else if (Object.hasOwn(item, "board_id")) {
+              target = { kind: "board", board: normalizeBoardAddress(item, localMachineId) };
+            } else {
+              assertExactKeys(item, ["machine_id", "host", "surface", "conversation_id"], "事件目标对话");
+              const identity = normalizeIdentity({
+                machine_id: item.machine_id ?? localMachineId,
+                host: item.host,
+                surface: item.surface ?? "desktop",
+                conversation_id: item.conversation_id,
+              });
+              if (!LOCAL_MODEL_HOSTS.has(identity.host)) {
+                throw new CoreError("invalid_input", "事件订阅目标目前支持模型对话或交流板");
+              }
+              if (identity.machine_id !== localMachineId) {
+                throw new CoreError("invalid_input", "事件订阅对话目标当前仅支持本机对话；跨机提醒请指向跨机交流板或在目标机器上订阅");
+              }
+              target = { kind: "conversation", identity };
+            }
+          } else {
+            throw new CoreError("invalid_input", "事件目标格式无效");
+          }
+          const dedupe = target.kind === "board"
+            ? `board:${target.board.machine_id}:${target.board.board_id}`
+            : `conv:${identityKey(target.identity)}`;
+          if (!seen.has(dedupe)) {
+            seen.add(dedupe);
+            resolved.push(target);
+          }
+        }
+        return resolved;
+      };
+
+      const verifyEventTargetPermission = (ownerIdentity, target) => {
+        const ownerPrincipal = principalForOwner(ownerIdentity);
+        if (!ownerPrincipal || !eventConfiguration.principalIds.includes(ownerPrincipal.id)) return false;
+        if (target?.kind === "board") {
+          return Boolean(boardRuntime) && core.canUseBoardTool(ownerPrincipal.id);
+        }
+        if (target?.kind === "conversation") {
+          const dest = target.identity;
+          if (!dest || dest.machine_id !== localMachineId || !LOCAL_MODEL_HOSTS.has(dest.host)) return false;
+          if (identityKey(dest) === identityKey(ownerIdentity)) return true;
+          const byScope = ownerPrincipal.allowed_target_scopes?.some(scope =>
+            scope.machine_id === dest.machine_id && scope.host === dest.host && scope.surface === dest.surface);
+          if (byScope) return true;
+          const exactTarget = configuration.targets.find(t => identityKey(t) === identityKey(dest));
+          return Boolean(exactTarget && ownerPrincipal.allowed_targets.includes(exactTarget.binding_id));
+        }
+        return false;
+      };
+
+      const verifyEventEmitterPermission = ({ caller }) => {
+        if (!caller || caller.machine_id !== localMachineId) return false;
+        const emitterPrincipal = principalForOwner(caller);
+        return Boolean(emitterPrincipal && eventConfiguration.principalIds.includes(emitterPrincipal.id));
+      };
+
+      eventHub = new EventHub({
+        store: eventStore,
+        localMachineId,
+        providers,
+        matcher: { validateMatchRule, evaluateMatch },
+        resolveTargets: resolveEventTargets,
+        verifyTargetPermission: verifyEventTargetPermission,
+        verifyEmitPermission: verifyEventEmitterPermission,
+        deliverConversation: async ({ subscription, target, dedupeKey, text, deliveryPolicy, originChannel, sourceRef, expiresAt, coreMessageId, reconcileOnly, signal }) =>
+          core.deliverEventNotification({
+            localMachineId,
+            subscriptionId: subscription.subscription_id,
+            target,
+            dedupeKey,
+            text,
+            deliveryPolicy,
+            originChannel,
+            sourceRef,
+            expiresAt,
+            coreMessageId,
+            reconcileOnly,
+            signal,
+          }),
+        deliverBoard: async ({ subscription, board, clientPostId, body, reconcileOnly, signal }) => {
+          if (reconcileOnly) return { outcome: "expired", error: "expired_before_dispatch" };
+          if (!boardRuntime) return { outcome: "failed", permanent: true, error: "board_unavailable" };
+          try {
+            const res = await boardRuntime.invoke({
+              action: "post",
+              actorIdentity: Object.freeze(normalizeIdentity(subscription.owner)),
+              board: Object.freeze(board),
+              params: { body, client_post_id: clientPostId },
+              signal,
+            });
+            return { outcome: "accepted", seq: res?.seq };
+          } catch (error) {
+            const code = error instanceof CoreError ? error.code : "board_post_failed";
+            const permanent = ["board_not_found", "board_archived", "forbidden", "invalid_input", "board_post_conflict"].includes(code);
+            return { outcome: permanent ? "failed" : "retry", ...(permanent ? { permanent: true } : {}), retry_after_ms: permanent ? 0 : 2500, error: code };
+          }
+        },
+        onError: message => report(message),
+        now: () => core.nowMs(),
+        tickMs: eventConfiguration.tickMs,
+        maxPendingPerSub: eventConfiguration.maxPendingPerSub,
+        maxSubscriptionsPerOwner: eventConfiguration.maxSubscriptionsPerOwner,
+      });
+
+      detachEvents = core.attachEventEntry({
+        invoke: (ctx, input) => eventHub.invoke(ctx, input),
+        principalIds: eventConfiguration.principalIds,
+        listAddressBookEntries: ownerKey => eventHub.listAddressBookEntries(ownerKey),
+      });
+      eventHub.start();
+    }
+    if (boardConfiguration || eventConfiguration) {
       core.dispatchPending().catch(() => {});
     }
     http = await createMcpHttpServer({ core, principals: configuration.principals, host: configuration.host, port: configuration.port });
@@ -692,7 +938,8 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
       if (!closing) await windowIngress.poll();
     });
     return { url: http.url, address: http.address, close, core, ...(windowIngress ? { windowIngress } : {}),
-      ...(relayBridge ? { relayDispatcher: relayBridge.dispatcher } : {}) };
+      ...(relayBridge ? { relayDispatcher: relayBridge.dispatcher } : {}),
+      ...(eventHub ? { eventHub } : {}) };
   } catch {
     await close().catch(() => {});
     throw new CoreError("startup_failed", "真实测试服务启动失败，请核对配置、状态目录和本机依赖");

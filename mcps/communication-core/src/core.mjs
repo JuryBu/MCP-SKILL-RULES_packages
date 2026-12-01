@@ -29,7 +29,7 @@ import { ChannelContentReader } from "./channel-content.mjs";
 import { batchRecipientNotice } from "./adapters/host-message.mjs";
 import { deriveBatchDedupeKeys, normalizeRecipientsInput, planReplyAllSubMessages, projectBatchSendReceipt, projectVisibilityForRecipient,
   renderPeerRecipientsForReceiver, validateAndDedupeRecipients } from "./multi-recipient.mjs";
-import { isAuthorizedBoardPrincipal, isLocalBoardCaller, isLocalPersonalPrincipal, normalizeBoardInvocation } from "./board-entry-contract.mjs";
+import { isAuthorizedBoardPrincipal, isLocalBoardCaller, isLocalPersonalPrincipal, isLocalSharedHostPrincipal, LOCAL_MODEL_HOSTS, normalizeBoardInvocation } from "./board-entry-contract.mjs";
 
 const DELIVERY_RESULTS = new Set(["accepted", "busy", "failed_before_send", "unknown"]);
 const DELIVERY_BOUNDARIES = new Set(["accepted", "failed_before_send", "unknown", "expired", "unsupported"]);
@@ -343,13 +343,16 @@ class HostReplyPacer {
 export class CommunicationCore {
   #boardEntry;
   #boardNotifyAuthorized = false;
+  #eventEntry;
+  #eventNotifyAuthorized = false;
 
   constructor({ store, targets, principals, adapters, replyForwarding = [], conversationRoutes = [], channelWindows = [], ownerWindowSources = [], downloadLedger, channelDownloadFailure = false, statusProvider, hostContentProvider, automaticReplyForwarding = [], autoCompleteOnReply = false, now = () => Date.now(), deliveryTimeoutMs = 5000, maxConcurrent = 2, qqReplyRecentMs = QQ_REPLY_RECENT_MS }) {
     this.store = store;
     this.targets = targets ?? [];
     this.principals = principals ?? [];
     for (const principal of registryValues(this.principals)) {
-      if (principal?.id === "system:board-notifier" || (typeof principal?.id === "string" && principal.id.startsWith("relay-peer:"))) {
+      if (principal?.id === "system:board-notifier" || principal?.id === "system:event-notifier"
+        || (typeof principal?.id === "string" && principal.id.startsWith("relay-peer:"))) {
         throw new CoreError("invalid_config", "来源标识不得使用核心保留前缀");
       }
     }
@@ -456,9 +459,30 @@ export class CommunicationCore {
         const message = this.store.getMessage(id);
         const sender = message?.envelope?.caller;
         const recipient = message?.envelope?.target;
-        if (message?.source_identity_verified !== true || message?.delivery_status !== "accepted" ||
+        if (message?.delivery_status !== "accepted" ||
           message.target_key !== identityKey(actor) || !sender || !recipient ||
           identityKey(sender) !== message.source_key || identityKey(recipient) !== message.target_key) return null;
+        let trustedSender = message.source_identity_verified === true;
+        if (!trustedSender && message.relay_inbound !== true
+          && message.envelope?.origin?.kind === "agent_message" && LOCAL_MODEL_HOSTS.has(sender.host)
+          && message.principal_id !== "system:board-notifier" && message.principal_id !== "system:event-notifier") {
+          const matches = registryValues(this.principals).filter(p => p.id === message.principal_id);
+          if (matches.length === 1) {
+            const matched = matches[0];
+            if (isLocalSharedHostPrincipal(matched, machineId)
+              && sender.machine_id === machineId
+              && sender.host === matched.caller_scope.host
+              && sender.surface === matched.caller_scope.surface) {
+              trustedSender = true;
+            } else if (!matched.caller_scope
+              && matched.identity?.machine_id === machineId
+              && LOCAL_MODEL_HOSTS.has(matched.identity?.host)
+              && identityKey(matched.identity) === message.source_key) {
+              trustedSender = true;
+            }
+          }
+        }
+        if (!trustedSender) return null;
         return { message_id: id, sender: normalizeIdentity(sender), recipient: normalizeIdentity(recipient), source_verified: true };
       },
     });
@@ -528,6 +552,79 @@ export class CommunicationCore {
         return entry.invoke({ ...invocation, signal, boardReadDataBudgetBytes });
       }
       return entry.invoke({ ...invocation, signal });
+    });
+    entry.pending.add(pending);
+    const clear = () => {
+      entry.pending.delete(pending);
+      linked.cleanup();
+    };
+    pending.then(clear, clear);
+    return pending;
+  }
+
+  attachEventEntry({ invoke, principalIds, listAddressBookEntries } = {}) {
+    this.assertOpen();
+    if (this.#eventEntry || !this.addressBook || typeof invoke !== "function" ||
+      !Array.isArray(principalIds) || principalIds.length < 1 || principalIds.length > 256) {
+      throw new CoreError("invalid_config", "事件订阅入口需要本机通讯录和唯一的引擎");
+    }
+    const allowed = new Set(principalIds);
+    const principals = registryValues(this.principals);
+    if (allowed.size !== principalIds.length || principalIds.some(id => typeof id !== "string" ||
+      !principals.some(principal => principal.id === id && isAuthorizedBoardPrincipal(principal, this.addressBookMachineId)))) {
+      throw new CoreError("invalid_config", "事件订阅只可授权已登记的本机对话或宿主连接");
+    }
+    const lifetime = new AbortController();
+    const detach = () => {
+      if (this.#eventEntry === entry) {
+        this.#eventEntry = undefined;
+        this.addressBook?.setSubscriptionListProvider?.(null);
+      }
+      lifetime.abort(new CoreError("server_closed", "事件订阅入口正在关闭"));
+      return Promise.allSettled(entry.pending);
+    };
+    const entry = { invoke, allowed, detach, signal: lifetime.signal, pending: new Set() };
+    this.#eventEntry = entry;
+    this.#eventNotifyAuthorized = true;
+    if (typeof listAddressBookEntries === "function") {
+      this.addressBook.setSubscriptionListProvider(listAddressBookEntries);
+    }
+    return detach;
+  }
+
+  canUseEventTool(principalId) {
+    if (!this.#eventEntry?.allowed.has(principalId)) return false;
+    const matches = registryValues(this.principals).filter(principal => principal.id === principalId);
+    return matches.length === 1 && isAuthorizedBoardPrincipal(matches[0], this.addressBookMachineId);
+  }
+
+  events(context, input) {
+    const entry = this.#eventEntry;
+    if (!entry) throw new CoreError("events_unavailable", "本机事件订阅尚未启用");
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new CoreError("invalid_input", "事件工具参数必须是对象");
+    }
+    const principal = this.principal(context, input.caller, { remember: false });
+    if (!entry.allowed.has(principal.id) || !isLocalBoardCaller(principal, this.addressBookMachineId)) {
+      throw new CoreError("caller_unverified", "当前连接未获本机事件订阅授权");
+    }
+    const linked = createLinkedAbortSignal({ signals: [context?.signal, entry.signal] });
+    const { signal } = linked;
+    if (signal.aborted) {
+      linked.cleanup();
+      throw new CoreError("request_cancelled", "事件请求已取消");
+    }
+    const pending = Promise.resolve().then(() => {
+      if (signal.aborted) throw new CoreError("request_cancelled", "事件请求已取消");
+      return entry.invoke(
+        {
+          principal,
+          callerIdentity: principal.identity,
+          signal,
+          ...(context?.eventTrace ? { eventTrace: context.eventTrace } : {}),
+        },
+        { ...input, caller: principal.identity },
+      );
     });
     entry.pending.add(pending);
     const clear = () => {
@@ -1030,7 +1127,9 @@ export class CommunicationCore {
       if (input.expires_at === undefined) {
         normalizedInput = { ...normalizedInput, expires_at: defaultExpiresAt };
       }
-      const canonicalDraft = normalizeSendInput({ ...normalizedInput, dedupe_key: "__auto__" }, principal, resolvedTarget);
+      const canonicalDraft = normalizeSendInput({ ...normalizedInput, dedupe_key: "__auto__" }, principal, resolvedTarget, {
+        allowNullExpiry: relayIngress?.allowNullExpiry === true,
+      });
       dedupeKey = `auto-${digest({ ...canonicalDraft, dedupe_key: null, minute_bucket: bucket }).slice(0, 24)}`;
       existing = this.store.findMessageByDedupe(sourceKey, dedupeKey);
       target = existing ? existing.envelope.target : resolvedTarget;
@@ -1038,6 +1137,7 @@ export class CommunicationCore {
     }
     const envelope = copy(normalizeSendInput(normalizedInput, principal, target, {
       preserveLegacyVisibility: Boolean(existing && !Object.hasOwn(existing.envelope, "message_visibility")),
+      allowNullExpiry: relayIngress?.allowNullExpiry === true,
     }));
     const payloadHash = digest(envelope);
     if (existing && existing.payload_hash !== payloadHash) throw new CoreError("dedupe_conflict", "同一去重键已经对应其它消息内容");
@@ -1494,6 +1594,190 @@ export class CommunicationCore {
     };
   }
 
+  async deliverEventNotification({
+    localMachineId,
+    subscriptionId,
+    target,
+    dedupeKey,
+    text,
+    deliveryPolicy = "next_model_boundary",
+    originChannel = "event_hub",
+    sourceRef,
+    expiresAt = null,
+    coreMessageId = null,
+    reconcileOnly = false,
+    signal,
+  } = {}) {
+    if (this.closed || signal?.aborted) {
+      return { outcome: "retry", error: this.closed ? "core_closed" : "request_cancelled" };
+    }
+    if (!this.#eventEntry || !this.#eventNotifyAuthorized) {
+      return { outcome: "failed", permanent: true, error: "events_unavailable" };
+    }
+    const allowedHosts = new Set(["antigravity", "codex", "windsurf"]);
+    let safeMachineId;
+    let safeSubId;
+    let targetIdentity;
+    let safeDedupeKey;
+    let safeChannel;
+    let safeSourceRef;
+    try {
+      safeMachineId = requireText(localMachineId, "localMachineId", 128);
+      safeSubId = requireText(subscriptionId, "subscriptionId", 128);
+      targetIdentity = normalizeIdentity(target?.identity ?? target);
+      safeDedupeKey = requireText(dedupeKey, "dedupeKey", 128);
+      safeChannel = requireText(originChannel, "originChannel", 64);
+      safeSourceRef = requireText(sourceRef ?? `${safeSubId}:${safeDedupeKey}`, "sourceRef", 512);
+      requireText(text, "text", 16384);
+      if (!["next_model_boundary", "when_idle"].includes(deliveryPolicy)) throw new Error("policy");
+    } catch {
+      return { outcome: "failed", permanent: true, error: "invalid_input" };
+    }
+    if ((this.addressBookMachineId && safeMachineId !== this.addressBookMachineId) || !allowedHosts.has(targetIdentity.host)) {
+      return { outcome: "failed", permanent: true, error: "unsupported_target" };
+    }
+
+    const callerIdentity = normalizeIdentity({
+      machine_id: safeMachineId,
+      host: "event",
+      surface: "system",
+      conversation_id: safeSubId,
+    });
+    const sourceKey = identityKey(callerIdentity);
+    const principal = {
+      id: "system:event-notifier",
+      identity: callerIdentity,
+      allowed_targets: [],
+      allowed_target_scopes: [{
+        machine_id: targetIdentity.machine_id,
+        host: targetIdentity.host,
+        surface: targetIdentity.surface,
+      }],
+      origin_kinds: ["external_event"],
+    };
+
+    const inspectExisting = (message) => {
+      const delivery = this.store.getDeliveryForMessage(message.message_id);
+      const status = delivery?.status ?? "unknown";
+      const retryAfterMs = delivery?.evidence?.evidence?.retry_after_ms;
+      if (status === "accepted") {
+        return { outcome: "accepted", message_id: message.message_id };
+      }
+      if (status === "expired") {
+        return { outcome: "expired", message_id: message.message_id, error: "expired" };
+      }
+      if (status === "failed_before_send" || status === "unsupported") {
+        return { outcome: "failed", permanent: true, message_id: message.message_id, error: delivery?.error?.code ?? status };
+      }
+      if (status === "prepared" && delivery?.delivery_id && !this.closed) {
+        this.enqueue(delivery.delivery_id).catch(error => { this.backgroundError = error; });
+      }
+      if (delivery?.evidence?.outcome === "busy") {
+        return {
+          outcome: "busy",
+          message_id: message.message_id,
+          retry_after_ms: Number.isSafeInteger(retryAfterMs) ? retryAfterMs : 2500,
+          error: delivery?.error?.code ?? "busy",
+        };
+      }
+      return {
+        outcome: "retry",
+        message_id: message.message_id,
+        retry_after_ms: Number.isSafeInteger(retryAfterMs) ? retryAfterMs : 2000,
+        error: status,
+      };
+    };
+
+    let existing = null;
+    try {
+      if (typeof coreMessageId === "string" && coreMessageId.trim()) {
+        const byId = this.store.getMessage(coreMessageId.trim());
+        if (byId && byId.source_key === sourceKey && byId.dedupe_key === safeDedupeKey) {
+          existing = byId;
+        }
+      }
+      if (!existing) {
+        existing = this.store.findMessageByDedupe(sourceKey, safeDedupeKey);
+      }
+    } catch (error) {
+      return { outcome: "retry", error: error instanceof CoreError ? error.code : "store_error" };
+    }
+
+    if (existing) {
+      return inspectExisting(existing);
+    }
+    if (reconcileOnly === true) {
+      return { outcome: "expired", error: "expired_before_dispatch" };
+    }
+
+    const isCrossMachine = targetIdentity.machine_id !== safeMachineId;
+    if (isCrossMachine) {
+      return { outcome: "failed", permanent: true, error: "unsupported_target" };
+    }
+    const effectiveExpiresAt = expiresAt;
+
+    let persisted;
+    try {
+      const direct = this.#prepareOutgoing(null, {
+        caller: callerIdentity,
+        target: targetIdentity,
+        origin: { kind: "external_event", channel: safeChannel, source_ref: safeSourceRef },
+        dedupe_key: safeDedupeKey,
+        text,
+        delivery_policy: deliveryPolicy,
+        expires_at: effectiveExpiresAt,
+        reply_required: false,
+        ...(targetIdentity.host === "codex" ? { message_visibility: "hidden" } : {}),
+      }, undefined, { principal, sourceVerified: false, relayInbound: false, allowNullExpiry: effectiveExpiresAt === null });
+      persisted = this.transaction(append => {
+        const record = direct.persist(append);
+        const delivery = this.store.getDeliveryForMessage(record.message_id);
+        return { ...record, delivery_id: delivery?.delivery_id ?? record.delivery_id };
+      });
+    } catch (error) {
+      const code = error instanceof CoreError ? error.code : "prepare_failed";
+      const transient = code === "target_not_found" || code === "pending_capacity" || code === "relay_rate_limited";
+      return { outcome: transient ? "retry" : "failed", ...(transient ? {} : { permanent: true }), retry_after_ms: transient ? 3000 : 0, error: code };
+    }
+
+    const canListenAbort = typeof signal?.addEventListener === "function" && typeof signal?.removeEventListener === "function";
+    if (!persisted.duplicate && persisted.delivery_id && !this.closed) {
+      const task = this.enqueue(persisted.delivery_id).catch(error => {
+        this.backgroundError = error;
+      });
+      let timer;
+      let onAbort;
+      try {
+        await Promise.race([
+          task,
+          new Promise(resolve => {
+            timer = setTimeout(resolve, 350);
+            if (canListenAbort) {
+              if (signal.aborted) {
+                resolve();
+                return;
+              }
+              onAbort = () => resolve();
+              signal.addEventListener("abort", onAbort, { once: true });
+            }
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        if (canListenAbort && onAbort) signal.removeEventListener("abort", onAbort);
+      }
+    }
+
+    if (this.closed) {
+      return { outcome: "retry", message_id: persisted.message_id, error: "core_closed" };
+    }
+    const storedMessage = this.store.getMessage(persisted.message_id);
+    if (!storedMessage) {
+      return { outcome: "retry", message_id: persisted.message_id, error: "store_error" };
+    }
+    return inspectExisting(storedMessage);
+  }
+
   recordRelayedProcessing(messageId, { processing, sequence }) {
     const message = this.store.getMessage(messageId);
     if (!message?.relay_request_id || !["processing", "done", "failed"].includes(processing) ||
@@ -1773,7 +2057,22 @@ export class CommunicationCore {
       allowed_target_scopes: [{ machine_id: target.machine_id, host: target.host, surface: target.surface }],
       origin_kinds: ["agent_message"],
     } : null;
-    const principal = relayPrincipal ?? windowPrincipal ?? forwarded ?? boardNotifyPrincipal ?? this.principal({ principal_id: message.principal_id }, message.envelope.caller);
+    const isEventNotify = message.principal_id === "system:event-notifier"
+      && !message.relay_inbound
+      && message.envelope.origin.kind === "external_event"
+      && message.envelope.caller.host === "event"
+      && message.envelope.caller.surface === "system"
+      && (!this.addressBookMachineId || message.envelope.caller.machine_id === this.addressBookMachineId)
+      && ["antigravity", "codex", "windsurf"].includes(target.host)
+      && this.#eventNotifyAuthorized === true;
+    const eventNotifyPrincipal = isEventNotify ? {
+      id: "system:event-notifier",
+      identity: normalizeIdentity(message.envelope.caller),
+      allowed_targets: [],
+      allowed_target_scopes: [{ machine_id: target.machine_id, host: target.host, surface: target.surface }],
+      origin_kinds: ["external_event"],
+    } : null;
+    const principal = relayPrincipal ?? windowPrincipal ?? forwarded ?? boardNotifyPrincipal ?? eventNotifyPrincipal ?? this.principal({ principal_id: message.principal_id }, message.envelope.caller);
     if (ownerReply && !forwarded) {
       const rules = this.replyForwarding.filter(rule => rule.principal_id === principal.id);
       const sender = message.forward_of?.native_source?.event?.sender_id;
@@ -1781,7 +2080,7 @@ export class CommunicationCore {
         throw new CoreError("source_unverified", "原回信发送者已不在当前本人授权范围");
       }
     }
-    normalizeSendInput(message.envelope, principal, target);
+    normalizeSendInput(message.envelope, principal, target, { allowNullExpiry: isEventNotify });
     if (identityKey(target) !== delivery.target_key || target.adapter_id !== delivery.target_snapshot?.adapter_id) {
       throw new CoreError("binding_changed", "原投递绑定的身份或适配器已经变化");
     }
@@ -1803,7 +2102,7 @@ export class CommunicationCore {
       return;
     }
     if (!["prepared", "unsupported"].includes(delivery.status)) return;
-    if (Date.parse(message.envelope.expires_at) <= this.nowMs()) {
+    if (message.envelope.expires_at !== null && Date.parse(message.envelope.expires_at) <= this.nowMs()) {
       this.transaction(append => this.changeDelivery(deliveryId, "expired", { error: { code: "expired", message: "消息已超过有效期" } }, append));
       return;
     }
@@ -2242,7 +2541,8 @@ export class CommunicationCore {
     if (!isReplyObservableDelivery(delivery)) return null;
     const message = this.store.getMessage(delivery.message_id);
     if (!message) return null;
-    if (message.principal_id === "system:board-notifier" || message.envelope?.origin?.channel === "board_notification") return null;
+    if (message.principal_id === "system:board-notifier" || message.principal_id === "system:event-notifier"
+      || message.envelope?.origin?.channel === "board_notification" || message.envelope?.origin?.kind === "external_event") return null;
     let target;
     try {
       target = this.currentDispatchTarget(message, delivery);
@@ -2717,6 +3017,7 @@ export class CommunicationCore {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
     const boardDrain = this.#boardEntry?.detach();
+    const eventDrain = this.#eventEntry?.detach();
     this.closePromise = (async () => {
       for (const listeners of [...this.waiters.values()]) {
         for (const notify of [...listeners]) notify(false);
@@ -2728,10 +3029,11 @@ export class CommunicationCore {
       for (const controller of this.controllers) controller.abort({ code: "closed" });
       await this.channelContent.close();
       if (this.channelHistoryFallback && this.channelHistoryFallback !== this.channelContent) await this.channelHistoryFallback.close();
-      await boardDrain;
+      await Promise.allSettled([boardDrain, eventDrain]);
       await Promise.allSettled([this.replyPollPromise, ...this.replyInvocations]);
       await this.drain();
       this.#boardNotifyAuthorized = false;
+      this.#eventNotifyAuthorized = false;
       return { closed: true };
     })();
     return this.closePromise;

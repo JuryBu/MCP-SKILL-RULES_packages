@@ -34,6 +34,17 @@ const messages = {
   board_file_too_large: "附件超过交流板单文件限制",
   board_file_hash_conflict: "附件与本机已有同标识文件内容不同，请保留原操作并核对",
   board_quota_exceeded: "交流板已达到文件容量上限，请核对现有用量",
+  events_unavailable: "本机事件订阅尚未启用",
+  event_subscription_not_found: "未找到本对话的事件订阅",
+  event_subscription_paused: "该事件订阅已暂停，请先恢复后再拉取",
+  event_subscription_limit: "本对话事件订阅数已达上限，请先退订不用的订阅",
+  event_alias_conflict: "此事件订阅别名已被本对话其它订阅占用",
+  event_pull_cooldown: "该事件源刚拉取过，请稍后再试",
+  event_poll_busy: "该事件源正在处理其它拉取，请稍后再试",
+  event_backpressure: "该事件订阅待发队列暂满，请保留原事件标识稍后重试",
+  event_loop_detected: "自定义事件因果链跳数超过上限(4)，已拦截防循环",
+  provider_unavailable: "本机未启用此事件来源",
+  invalid_provider_result: "事件来源返回了无效结果",
   mixed_channel_recipients_not_allowed: "请把人类聊天窗口和模型对话分开；每次只发一个人类聊天窗口",
   bundle_transport_unavailable: "文件包通道尚未启用，请缩短正文或先启用文件包通道",
   relay_bundle_too_large: "跨机文件包或附件超出单包体积限制",
@@ -343,11 +354,54 @@ const boardTool = tool("board", "board",
 boardTool.definition.annotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 export { boardTool as communicationBoardTool };
 
-export function communicationToolEntries({ includeContacts = false, includeMultiRecipient = false, includeBoard = false } = {}) {
+const openObjectField = description => ({
+  schema: { type: "object", additionalProperties: true, ...(description ? { description } : {}) },
+  validator: z.record(z.string(), z.unknown()),
+});
+const eventTargetField = oneOfFields([addressField, contactAddressField, boardAddressField, textField(256)]);
+const eventActions = ["subscribe", "list", "get", "update", "pause", "resume", "unsubscribe", "pull_now", "emit", "read_events"];
+const eventsTool = tool("events", "events",
+  "按本次传入的本机对话 caller 订阅、管理或发射通用钩子事件（回执原样回显传入对话）。支持 github、local_file、local_event、timer 四类源与万能条件/进度阈值匹配；默认即时唤醒并短窗合帧，可按需设 when_idle 持久等到空闲再触发；外部事件正文始终标记为不可信数据。", {
+    action: choiceField(eventActions),
+    subscription_id: optional(textField(128)),
+    alias: optional(textField(128)),
+    new_alias: optional(textField(128)),
+    note: optional(textField(256)),
+    provider: optional(choiceField(["github", "local_file", "local_event", "timer"])),
+    source: optional(openObjectField("事件源配置对象（按 provider 类型填写）")),
+    match: optional(openObjectField("可选万能条件与进度阈值匹配规则")),
+    targets: optional(arrayField(eventTargetField, 16)),
+    notify_mode: optional(choiceField(["instant", "digest", "silent"])),
+    delivery_policy: optional(choiceField(["next_model_boundary", "when_idle"])),
+    coalesce_ms: optional(integerField(0, 60000)),
+    digest_interval_ms: optional(integerField(0, 86400000)),
+    misfire_policy: optional(choiceField(["coalesce_once", "skip"])),
+    ttl_ms: optional(nullable(integerField(1000, 31536000000))),
+    poll_interval_sec: optional(integerField(1, 2147483)),
+    dedupe_key: optional(textField(192)),
+    seed_existing: optional(booleanField),
+    status: optional(choiceField(["active", "paused", "all"])),
+    limit: optional(integerField(1, 100)),
+    cursor: optional(textField(1024)),
+    after_event_uid: optional(textField(128)),
+    topic: optional(textField(256)),
+    title: optional(textField(1024)),
+    summary: optional(textField(2048)),
+    payload: optional(openObjectField("自定义事件结构化数据（不超过 16 KiB）")),
+    event_id: optional(textField(256)),
+    trace_id: optional(textField(256)),
+    hop_count: optional(integerField(0, 16)),
+    occurred_at: optional(textField(64)),
+  }, false);
+eventsTool.definition.annotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
+export { eventsTool as communicationEventsTool };
+
+export function communicationToolEntries({ includeContacts = false, includeMultiRecipient = false, includeBoard = false, includeEvents = false } = {}) {
   return [
     ...(includeMultiRecipient ? [multiRecipientTool, ...tools.slice(1)] : tools),
     ...(includeContacts ? [communicationContactsTool] : []),
     ...(includeBoard ? [boardTool] : []),
+    ...(includeEvents ? [eventsTool] : []),
   ];
 }
 
@@ -466,6 +520,7 @@ function makeServer(core, principalId, requestSignal, sharedFacade = false) {
     includeContacts: Boolean(core.addressBook),
     includeMultiRecipient: Boolean(core.messageBatches),
     includeBoard: core.canUseBoardTool?.(principalId, sharedFacade) === true,
+    includeEvents: core.canUseEventTool?.(principalId, sharedFacade) === true,
   };
   const entries = communicationToolEntries(features);
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: listCommunicationToolDefinitions(features) }));
@@ -477,7 +532,7 @@ function makeServer(core, principalId, requestSignal, sharedFacade = false) {
       if (!entry) throw new CoreError("invalid_input", "未知工具");
       const parsed = entry.validator.safeParse(request.params.arguments);
       if (!parsed.success) throw new CoreError("invalid_input", "工具参数无效");
-      if (entry === communicationContactsTool || entry === boardTool) submittedCaller = parsed.data.caller;
+      if (entry === communicationContactsTool || entry === boardTool || entry === eventsTool) submittedCaller = parsed.data.caller;
       linked = createLinkedAbortSignal({ signals: [requestSignal, extra.signal] });
       const { signal } = linked;
       const verboseReceipt = entry.method === "sendMessage" && parsed.data.verbose_receipt === true;

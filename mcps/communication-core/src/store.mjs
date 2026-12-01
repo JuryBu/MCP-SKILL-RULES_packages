@@ -286,6 +286,11 @@ export class MessageStore {
     return this.transaction(() => create({ ...options, database: this.#database, transaction: callback => this.transaction(callback) }));
   }
 
+  openEventStore(create, options) {
+    if (typeof create !== "function") throw new CoreError("invalid_config", "事件订阅存储入口无效");
+    return this.transaction(() => create({ ...options, database: this.#database, transaction: callback => this.transaction(callback) }));
+  }
+
   openRelayAcknowledgements({ now } = {}) {
     return this.transaction(() => new RelayAckStore({ database: this.#database,
       transaction: callback => this.transaction(callback), readMessage: messageId => this.getMessage(messageId), now }));

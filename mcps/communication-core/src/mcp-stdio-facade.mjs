@@ -7,7 +7,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, CallToolResultSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createLinkedAbortSignal, withLinkedAbortSignal } from "./abort-signal.mjs";
-import { communicationBoardTool, communicationContactsTool, communicationToolEntries, listCommunicationToolDefinitions, withSubmittedCaller } from "./mcp-server.mjs";
+import { communicationBoardTool, communicationContactsTool, communicationEventsTool, communicationToolEntries, listCommunicationToolDefinitions, withSubmittedCaller } from "./mcp-server.mjs";
 
 export const FACADE_INSTRUCTIONS =
   "每次填写真实 caller 的 host 与稳定 conversation_id。唯一匹配登记时可省 machine_id、surface；有多个匹配须补齐。已登记的宿主统一入口无需逐个登记CID；broker未提供可信宿主CID，门面按登记选连接，未鉴别实际宿主来源。" +
@@ -220,9 +220,10 @@ export async function createFacadeHttpClient({ url, token, signal, timeoutMs }) 
 export async function createMcpStdioFacade({ registryFile = process.env.COMMUNICATION_CORE_FACADE_REGISTRY, clientFactory = createFacadeHttpClient,
   includeContacts = process.env.COMMUNICATION_CORE_FACADE_CONTACTS === "1",
   includeMultiRecipient = process.env.COMMUNICATION_CORE_FACADE_MULTI_RECIPIENT === "1",
-  includeBoard = process.env.COMMUNICATION_CORE_FACADE_BOARD === "1" } = {}) {
+  includeBoard = process.env.COMMUNICATION_CORE_FACADE_BOARD === "1",
+  includeEvents = process.env.COMMUNICATION_CORE_FACADE_EVENTS === "1" } = {}) {
   try { await readRegistry(registryFile); } catch { throw new Error("facade_config_invalid"); }
-  const features = { includeContacts, includeMultiRecipient, includeBoard };
+  const features = { includeContacts, includeMultiRecipient, includeBoard, includeEvents };
   const entries = communicationToolEntries(features);
   const clients = new Map();
   const ownedClients = new Set();
@@ -248,7 +249,7 @@ export async function createMcpStdioFacade({ registryFile = process.env.COMMUNIC
     const definition = entries.find(entry => entry.definition.name === name);
     const parsed = definition?.validator.safeParse(args);
     if (!parsed?.success || parsed.data.caller.conversation_id === "*") return failure("invalid_input");
-    const submittedCaller = (definition === communicationContactsTool || definition === communicationBoardTool) ? parsed.data.caller : undefined;
+    const submittedCaller = (definition === communicationContactsTool || definition === communicationBoardTool || definition === communicationEventsTool) ? parsed.data.caller : undefined;
     const fail = code => withSubmittedCaller(failure(code), submittedCaller);
     // 强制 isolate：防止 extra.signal 缺省时将长命 lifetime.signal 直接交给不清理监听的 MCP SDK
     const callLinked = createLinkedAbortSignal({ signals: [lifetime.signal, extra.signal], isolate: true });
