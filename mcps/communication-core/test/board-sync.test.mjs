@@ -3654,3 +3654,124 @@ test("周期通知与防抖通知交叠触发绝不并发重入，且关闭后�
   const afterHandles = process.getActiveResourcesInfo();
   assert.equal(afterHandles.length - beforeHandles.length, 0, "防重入压测关闭后活跃句柄增量必须为 0");
 });
+
+test("纯文件补发队列 file_sync_only 重试期间交流板状态与活跃时间推进后，payload 与 dedupeKey 仍字节恒定绝不触发 relay_file_id_conflict", async () => {
+  const tmpDir = createTempDir();
+  let hostCoord = null;
+  try {
+    let nowMs = 1_796_000_000_000;
+    const hostStore = new ContractBoardStore({ privateRoot: path.join(tmpDir, "host-priv"), now: () => nowMs });
+    hostStore.createBoard({ board_id: "bfile-stable", host_machine_id: HOST_ID, title: "补发稳定测试板", creator: HOST_ALICE });
+    hostStore.upsertMember("bfile-stable", CLIENT_BOB);
+    const seeded = hostStore.seedLocalFile("bfile-stable", "f_stable_1", "sync-pack.bin", Buffer.from("stable-file-sync-payload-v1", "utf8"));
+    hostStore.appendPost({
+      boardId: "bfile-stable",
+      author: HOST_ALICE,
+      body: "首帖附带附件",
+      files: [{ ...seeded, sync_machines: ["*"] }],
+      fileSyncTargets: [CLIENT_ID],
+    });
+    const recorded = [];
+    const seenFingerprints = new Map();
+    let fileSyncAttempt = 0;
+    hostCoord = new BoardSyncCoordinator({
+      store: hostStore,
+      localMachineId: HOST_ID,
+      now: () => nowMs,
+      peerMachines: [CLIENT_ID],
+      fileBundlePeers: [CLIENT_ID],
+      limits: { baseRetryMs: 1000 },
+      relaySender: async (req) => {
+        const parsed = req.payloadJson ?? (req.body ? JSON.parse(req.body) : null);
+        if (parsed?.file_sync_only === true) {
+          fileSyncAttempt += 1;
+          const body = JSON.stringify(parsed);
+          const prev = seenFingerprints.get(req.dedupeKey);
+          if (prev !== undefined && prev !== body) {
+            return { ok: false, code: "relay_file_id_conflict" };
+          }
+          seenFingerprints.set(req.dedupeKey, body);
+          recorded.push({ dedupeKey: req.dedupeKey, payloadJson: parsed });
+          if (fileSyncAttempt === 1) return { ok: true, status: "pending_capacity", stage: "prepared" };
+          return { ok: true, status: "sent_verified", stage: "uploaded" };
+        }
+        if (req.allowBundle && Array.isArray(req.attachments) && req.attachments.length > 0) {
+          return { ok: true, status: "pending_capacity", stage: "prepared" };
+        }
+        return { ok: true, status: "sent_verified" };
+      },
+    });
+
+    // 首轮同步：带附件包遇 pending_capacity，文本自动降级发出，附件留待 file_sync_queue
+    await hostCoord.syncTick({ peerMachines: [CLIENT_ID] });
+    const b1 = hostStore.getBoard("bfile-stable");
+    await hostCoord.handleInboundBoardAck({
+      remotePrincipal: { from_machine: CLIENT_ID },
+      frame: {
+        from_machine: CLIENT_ID,
+        body: JSON.stringify({
+          kind: "board_ack",
+          boards: [{
+            board_id: "bfile-stable",
+            ok: true,
+            acked_seq: 1,
+            state_version: b1.state_version,
+            acked_meta_version: b1.meta_version,
+          }],
+        }),
+      },
+    });
+
+    // 越过首次退避，第 1 次 file_sync_queue 发送再遇 pending_capacity
+    nowMs += 300_000;
+    await hostCoord.syncTick({ peerMachines: [CLIENT_ID] });
+    assert.equal(recorded.length, 1);
+
+    // 期间交流板发新帖且推进 state_version、meta_version、last_active_at 与 title
+    nowMs += 60_000;
+    hostStore.appendPost({
+      boardId: "bfile-stable",
+      author: HOST_ALICE,
+      body: "期间追加新帖推进活跃时间",
+    });
+    const boardMut = hostStore.getBoard("bfile-stable");
+    boardMut.title = "补发稳定测试板-改名";
+    boardMut.state_version += 1;
+    boardMut.meta_version += 1;
+    boardMut.last_active_at = new Date(nowMs).toISOString();
+    await hostCoord.handleInboundBoardAck({
+      remotePrincipal: { from_machine: CLIENT_ID },
+      frame: {
+        from_machine: CLIENT_ID,
+        body: JSON.stringify({
+          kind: "board_ack",
+          boards: [{
+            board_id: "bfile-stable",
+            ok: true,
+            acked_seq: 2,
+            state_version: boardMut.state_version,
+            acked_meta_version: boardMut.meta_version,
+          }],
+        }),
+      },
+    });
+
+    // 推进时钟越过退避窗重试 file_sync_queue：dedupeKey 与 payloadJson 必须逐字节一致
+    nowMs += 300_000;
+    const secondRes = await hostCoord.syncTick({ peerMachines: [CLIENT_ID] });
+    const secondStats = secondRes.by_peer[CLIENT_ID];
+    assert.equal(secondStats.errors.length, 0, `重试绝不可报 relay_file_id_conflict: ${JSON.stringify(secondStats.errors)}`);
+    assert.equal(recorded.length, 2);
+    assert.equal(recorded[1].dedupeKey, recorded[0].dedupeKey);
+    assert.deepEqual(recorded[1].payloadJson, recorded[0].payloadJson);
+    assert.deepEqual(recorded[0].payloadJson.boards, [{
+      board_id: "bfile-stable",
+      host_machine_id: HOST_ID,
+      members_included: false,
+      posts: [],
+    }]);
+  } finally {
+    if (hostCoord) await hostCoord.close();
+    cleanupTempDir(tmpDir);
+  }
+});

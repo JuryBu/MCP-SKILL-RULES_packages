@@ -1768,9 +1768,12 @@ export class BoardSyncCoordinator {
       for (const desc of packed) {
         if (!boardMap.has(desc.board_id)) {
           const board = typeof this.#store.getBoard === "function" ? this.#store.getBoard(desc.board_id) : null;
-          boardMap.set(desc.board_id, board
-            ? { ...this.#buildBoardWireSummary(board, { includeMembers: false }), posts: [] }
-            : { board_id: desc.board_id, host_machine_id: this.#localMachineId, members_included: false, posts: [] });
+          boardMap.set(desc.board_id, {
+            board_id: desc.board_id,
+            host_machine_id: board?.host_machine_id ?? this.#localMachineId,
+            members_included: false,
+            posts: [],
+          });
         }
       }
 
@@ -1794,6 +1797,7 @@ export class BoardSyncCoordinator {
       }));
       const dedupeKey = `bfile:${digest({
         target: peerMachineId,
+        boards: payloadJson.boards,
         manifest: payloadJson.file_manifest,
       }).slice(0, 28)}`;
 
