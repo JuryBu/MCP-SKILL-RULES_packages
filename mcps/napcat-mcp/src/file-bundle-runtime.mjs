@@ -14,6 +14,55 @@ function reject(code, message) {
   throw Object.assign(new Error(message), { code });
 }
 
+const acceptanceHoldName = "acceptance-held-transfers.private.json";
+const acceptanceTransferId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
+
+export async function readFileBundleAcceptanceHold(root) {
+  const marker = path.join(root, acceptanceHoldName);
+  let stat;
+  try {
+    stat = await fs.lstat(marker);
+  } catch (error) {
+    if (error?.code === "ENOENT") return new Set();
+    throw error;
+  }
+  const invalid = () => reject("RELAY_FILE_ACCEPTANCE_HOLD_INVALID", "独立文件验收保留清单无效");
+  if (!stat.isFile() || stat.size > 1024 || path.relative(root, await fs.realpath(marker)) !== acceptanceHoldName) invalid();
+  let parsed;
+  try {
+    parsed = JSON.parse(await fs.readFile(marker, "utf8"));
+  } catch {
+    invalid();
+  }
+  const transfers = parsed?.transfer_ids;
+  if (parsed?.schema_version !== 1 || Object.keys(parsed).length !== 2 || !Array.isArray(transfers)
+    || transfers.length < 1 || transfers.length > 8 || new Set(transfers).size !== transfers.length
+    || transfers.some((id) => typeof id !== "string" || !acceptanceTransferId.test(id))) invalid();
+  return new Set(transfers);
+}
+
+export function fileBundleAcceptanceJournal(journal, heldTransfers) {
+  if (!heldTransfers.size) return journal;
+  const held = (value) => heldTransfers.has(value?.offer?.transferId);
+  return {
+    async read(key) {
+      const row = await journal.read(key);
+      return held(row?.value) ? null : row;
+    },
+    async advance(key, revision, value) {
+      if (held(value) || held((await journal.read(key))?.value)) return null;
+      return journal.advance(key, revision, value);
+    },
+    async *scan(options) {
+      for await (const row of journal.scan(options)) if (!held(row.value)) yield row;
+    },
+    async archiveCompleted(key, revision) {
+      if (held((await journal.read(key))?.value)) return false;
+      return journal.archiveCompleted(key, revision);
+    },
+  };
+}
+
 async function privateSubdirectory(root, name) {
   const result = path.join(root, name);
   await fs.mkdir(result, { recursive: true, mode: 0o700 });
@@ -50,7 +99,7 @@ async function spoolUsage(workRoot, limit, signal) {
 
 export async function createFileBundleRuntime({
   localMachine, privateRoot, bundleLimits, quotaLimits, maxSpoolBytes = 512 * 1024 ** 2,
-  oneBot, control, routeAuthorized, resolveLocalFiles, canReleaseIncoming, now = Date.now,
+  oneBot, control, routeAuthorized, resolveLocalFiles, canReleaseIncoming, now = Date.now, heldTransfers = new Set(),
 }) {
   const limits = relayBundleLimits(bundleLimits);
   const spacePolicy = relayFileQuotaPolicy({
@@ -58,7 +107,7 @@ export async function createFileBundleRuntime({
   });
   const root = await fs.realpath(privateRoot);
   const workRoot = await privateSubdirectory(root, "files");
-  const journal = await openRelayFileJournal(await privateSubdirectory(root, "journal"));
+  const journal = fileBundleAcceptanceJournal(await openRelayFileJournal(await privateSubdirectory(root, "journal")), heldTransfers);
   if (!Number.isSafeInteger(maxSpoolBytes) || maxSpoolBytes < limits.maxBundleBytes) {
     reject("RELAY_FILE_RUNTIME_LIMIT", "文件包本机存储限制无效");
   }
@@ -106,6 +155,7 @@ export async function createFileBundleRuntime({
   }
 
   async function prepare({ transferId, to, route, files, expiresAt, requestFingerprint, signal }) {
+    if (heldTransfers.has(transferId)) return { status: "acceptance_held" };
     if (typeof resolveLocalFiles !== "function"
       || (await routeAuthorized(route, "prepare", { peer: to, signal })) !== true) {
       reject("RELAY_FILE_SEND_DENIED", "文件来源或目标路线未获准");

@@ -7,7 +7,7 @@ import path from "node:path";
 import { once } from "node:events";
 import test from "node:test";
 import { writeRelayFileBundle } from "../src/file-bundle-codec.mjs";
-import { openRelayFileJournal } from "../src/file-bundle-journal.mjs";
+import { openRelayFileJournal, relayFileJournalKey } from "../src/file-bundle-journal.mjs";
 import { createRelayFileOffer, createRelayFileTransfer } from "../src/file-bundle-transfer.mjs";
 
 const epoch = 1_790_000_000_000;
@@ -105,6 +105,51 @@ async function setup(context) {
   };
   return { root, source, target, sourceWork, targetWork, sourceJournal, targetJournal, groupDir, counters, group, gate, io, machine, prepare, accept, acceptAck };
 }
+
+test("上传未知的精确类别在重开后仍可查，原目录确认前不再上传", async (context) => {
+  const sample = await setup(context);
+  const ports = { ...sample.io, async upload() {
+    sample.counters.upload += 1;
+    return { status: "unknown", reason: "onebot_upload_timeout" };
+  } };
+  const sender = await sample.machine("source", { ports });
+  const prepared = await sample.prepare(["原文件"], sender);
+  const id = prepared.transferId;
+  assert.equal((await sender.advanceOutgoing(id)).status, "announced");
+  assert.deepEqual(await sender.advanceOutgoing(id), { status: "unknown", state: "uploading", reason: "onebot_upload_timeout" });
+  const journal = await openRelayFileJournal(sample.sourceJournal);
+  const key = relayFileJournalKey("out", "development", id);
+  assert.equal((await journal.read(key)).value.blockedReason, "onebot_upload_timeout");
+  const reopened = await sample.machine("source", { ports });
+  assert.deepEqual(await reopened.advanceOutgoing(id), { status: "unknown", state: "uploading", reason: "onebot_upload_timeout" });
+  sample.group.files.set(id, { id: "observed-local-id", name: prepared.offer.name,
+    bytes: prepared.offer.bytes, uploaderId: originRoute.selfQqId });
+  assert.deepEqual(await reopened.advanceOutgoing(id), { status: "uploaded" });
+  assert.equal((await journal.read(key)).value.blockedReason, null);
+  assert.equal(sample.counters.upload, 1);
+});
+
+test("可信专属目录回执识别同一逻辑包，同时保留发端自己核过的文件标识", async (context) => {
+  const sample = await setup(context);
+  const route = { ...originRoute, legacyTrainingCoexistence: true,
+    fileBundleFolderId: "/pinned", fileBundleFolderName: "comm-relay-bundles" };
+  const original = await sample.prepare(["原文件"], sample.source, route);
+  await sample.source.advanceOutgoing(original.transferId);
+  assert.equal((await sample.source.advanceOutgoing(original.transferId)).status, "uploaded");
+  const senderFile = (await sample.source.readOutgoing(original.transferId)).file;
+  const receiverFile = { ...senderFile, id: "receiver-account-locator" };
+  const notice = observed(recipientRoute, "verified-original-receipt");
+  await assert.rejects(sample.source.acceptReceipt({ offer: original.offer, observed: { ...notice, senderQqId: "99901" },
+    nativeFile: receiverFile }), { code: "RELAY_FILE_SOURCE_MISMATCH" });
+  await assert.rejects(sample.source.acceptReceipt({ offer: original.offer, observed: notice,
+    nativeFile: { ...receiverFile, bytes: receiverFile.bytes + 1 } }), { code: "RELAY_FILE_RECEIPT_MISMATCH" });
+  assert.deepEqual(await sample.source.acceptReceipt({ offer: original.offer, observed: notice,
+    nativeFile: receiverFile }), { status: "received" });
+  assert.deepEqual((await sample.source.readOutgoing(original.transferId)).file, senderFile);
+  assert.deepEqual(await sample.source.acceptReceipt({ offer: original.offer, observed: notice,
+    nativeFile: { ...receiverFile, id: "receiver-later-locator" } }), { status: "received" });
+  assert.equal(sample.counters.upload, 1);
+});
 
 test("同群文件包两阶段都保留群档余量，容量恢复后沿原包继续", async (context) => {
   const sample = await setup(context);

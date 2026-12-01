@@ -4,6 +4,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { createNapCatNotifier } from "../src/core.mjs";
 import { createFileBundleCapacity } from "../src/file-bundle-capacity.mjs";
 import { openRelayFileJournal, relayFileJournalKey } from "../src/file-bundle-journal.mjs";
 import { createFileBundleOneBot } from "../src/file-bundle-onebot.mjs";
@@ -21,6 +23,7 @@ async function fixture(context) {
   await fs.mkdir(journalRoot);
   const journal = await openRelayFileJournal(journalRoot);
   const calls = [];
+  const queries = [];
   const files = [];
   const scopedFiles = [];
   const settings = { allow: true, dropDeleteReply: false, folders: [], capacity: 3, reportZeroBytes: false,
@@ -29,6 +32,9 @@ async function fixture(context) {
   const onebot = async (action, params) => {
     assert.equal(params.group_id, route.groupId);
     calls.push(action);
+    queries.push({ action, ...params });
+    const override = await settings.beforeCall?.(action, params);
+    if (override !== undefined) return override;
     if (action === "get_group_file_system_info") return {
       file_count: String(files.length + scopedFiles.length), limit_count: settings.capacity,
       used_space: settings.reportZeroBytes ? 0 : [...files, ...scopedFiles].reduce((total, file) => total + file.file_size, 0),
@@ -81,8 +87,152 @@ async function fixture(context) {
     });
     return key;
   }
-  return { calls, files, scopedFiles, settings, workRoot, journalRoot, journal, adapter, remember, routeAuthorized };
+  return { calls, queries, files, scopedFiles, settings, workRoot, journalRoot, journal, adapter, remember, routeAuthorized };
 }
+
+test("专属目录上传走原生托管复制和独立 HTTP 时限，不改普通动作预算", async (context) => {
+  const sample = await fixture(context);
+  const folderId = "/relay-board-v1";
+  const file = path.join(sample.workRoot, "source.data");
+  const shared = { ...route, legacyTrainingCoexistence: true, fileBundleFolderId: folderId,
+    fileBundleFolderName: sample.settings.folderName };
+  const offer = { name: "slow-data.ncp", bytes: 4, sha256: digest("data") };
+  await fs.writeFile(file, "data");
+  const start = [];
+  const completed = [];
+  const sender = createNapCatNotifier({
+    cwd: sample.workRoot,
+    env: { NAPCAT_HTTP_URL: "http://127.0.0.1:49179", NAPCAT_ACCESS_TOKEN: "fixture",
+      NAPCAT_HTTP_TIMEOUT_MS: "1000" },
+    async fetchImpl(input, options) {
+      const url = new URL(input);
+      assert.equal(url.origin, "http://127.0.0.1:49179");
+      const args = JSON.parse(options.body);
+      let data;
+      if (url.pathname === "/upload_group_file") {
+        start.push(args.upload_file === true);
+        await delay(1300, null, { signal: options.signal });
+        assert.equal(args.folder, folderId);
+        assert.equal(args.upload_file, true);
+        completed.push({ file_id: "local-id", file_name: args.name, file_size: 4, uploader: route.selfQqId });
+        data = { file_id: "local-id" };
+      } else if (url.pathname === "/get_group_root_files") {
+        data = { files: [], folders: [{ folder_id: folderId, folder_name: shared.fileBundleFolderName,
+          total_file_count: completed.length }] };
+      } else if (url.pathname === "/get_group_files_by_folder") {
+        assert.equal(args.folder_id, folderId);
+        data = { files: completed, folders: [] };
+      } else {
+        throw new Error("unexpected fixture action");
+      }
+      return Response.json({ status: "ok", retcode: 0, data });
+    },
+  });
+  const signal = new AbortController().signal;
+  const callOneBot = sender._relayTransport.callOneBot;
+  await assert.rejects(callOneBot("upload_group_file", { group_id: route.groupId, file, name: offer.name,
+    folder: folderId }, { signal }), { code: "ONEBOT_TIMEOUT" });
+  assert.equal(completed.length, 0);
+  const io = await createFileBundleOneBot({ workRoot: sample.workRoot, callOneBot,
+    routeAuthorized: sample.routeAuthorized, uploadTimeoutMs: 3000 });
+  const result = await io.upload(offer, shared, file, { signal });
+  assert.equal(result.status, "sent");
+  assert.equal(result.file.id, "local-id");
+  assert.deepEqual(start, [false, true]);
+  assert.equal(completed.length, 1);
+  assert.equal(await fs.readFile(file, "utf8"), "data");
+});
+
+test("上传区分源文件、目录和供应方返回，未知仍保留原效果", async (context) => {
+  const sample = await fixture(context);
+  sample.settings.folderId = "/relay-board-v1";
+  const shared = { ...route, legacyTrainingCoexistence: true, fileBundleFolderId: sample.settings.folderId,
+    fileBundleFolderName: sample.settings.folderName };
+  const file = path.join(sample.workRoot, "source.data");
+  const offer = { name: "one-upload.ncp", bytes: 4, sha256: digest("data") };
+  const io = await sample.adapter();
+  assert.deepEqual(await io.upload(offer, shared, file), { status: "not_sent", reason: "local_upload_source_unavailable" });
+  assert.equal(sample.calls.length, 0);
+  await fs.writeFile(file, "data");
+  sample.settings.beforeCall = (action) => {
+    if (action === "upload_group_file") throw Object.assign(new Error("fixture private details"), {
+      code: "ONEBOT_ACTION_FAILED", details: { retcode: 1200, wording: "fixture private detail" },
+    });
+  };
+  assert.deepEqual(await io.upload(offer, shared, file), { status: "unknown", reason: "onebot_upload_retcode_1200" });
+  assert.equal(sample.calls.filter(action => action === "upload_group_file").length, 1);
+  sample.settings.beforeCall = (action) => action === "upload_group_file" ? { file_id: "not-in-scope-yet" } : undefined;
+  assert.deepEqual(await io.upload(offer, shared, file), { status: "unknown", reason: "upload_reply_not_visible_in_scope" });
+});
+
+test("专属子目录用小清单重新核对，再按本次取得的文件标识验收同一原包", async (context) => {
+  const sample = await fixture(context);
+  sample.settings.folderId = "/relay-board-v1";
+  const shared = { ...route, legacyTrainingCoexistence: true, fileBundleFolderId: sample.settings.folderId,
+    fileBundleFolderName: sample.settings.folderName };
+  const offer = { name: "original-data.ncp", bytes: 4, sha256: digest("data") };
+  const original = { file_id: "first-locator", file_name: offer.name, file_size: offer.bytes,
+    uploader: route.peerQqId, busid: 123, group_id: route.groupId };
+  sample.scopedFiles.push(original);
+  const transport = await sample.adapter(async () => new Response("data"));
+  const first = await transport.findUpload(offer, shared, route.peerQqId);
+  assert.equal(first.file.id, "first-locator");
+  original.file_id = "current-locator";
+  const target = path.join(sample.workRoot, "original.data");
+  await transport.download(offer, shared, first.file, target);
+  assert.equal(await fs.readFile(target, "utf8"), "data");
+  assert.deepEqual(sample.queries.map(entry => [entry.action, entry.file_count ?? entry.file_id]), [
+    ["get_group_root_files", 3], ["get_group_files_by_folder", 3],
+    ["get_group_root_files", 3], ["get_group_files_by_folder", 3], ["get_group_file_url", "current-locator"],
+  ]);
+  const forged = path.join(sample.workRoot, "forged.data");
+  const tampered = await sample.adapter(async () => new Response("deny"));
+  await assert.rejects(tampered.download(offer, shared, first.file, forged), { code: "RELAY_FILE_DOWNLOAD_MISMATCH" });
+  await assert.rejects(fs.stat(forged), { code: "ENOENT" });
+  sample.scopedFiles.push({ ...original, file_id: "ambiguous-copy" });
+  await assert.rejects(transport.download(offer, shared, first.file, forged), { code: "RELAY_FILE_OBSERVATION_CHANGED" });
+  assert.equal(sample.calls.filter(action => action === "get_group_file_url").length, 2);
+});
+
+test("同一账号的原生群文件调用串行，根目录混进来的百条不参与收件或回收", async (context) => {
+  const sample = await fixture(context);
+  sample.settings.folderId = "/relay-board-v1";
+  const shared = { ...route, legacyTrainingCoexistence: true, fileBundleFolderId: sample.settings.folderId,
+    fileBundleFolderName: sample.settings.folderName };
+  const offer = { name: "pinned.ncp", bytes: 4 };
+  const original = { file_id: "authoritative-file", file_name: offer.name, file_size: 4, uploader: route.peerQqId, busid: 123 };
+  sample.scopedFiles.push(original);
+  let concurrent = 0;
+  let maximum = 0;
+  sample.settings.beforeCall = async () => {
+    concurrent += 1;
+    maximum = Math.max(maximum, concurrent);
+    await new Promise(resolve => setTimeout(resolve, 8));
+    concurrent -= 1;
+  };
+  const transport = await sample.adapter();
+  const [one, two, quota] = await Promise.all([
+    transport.findUpload(offer, shared, route.peerQqId), transport.findUpload(offer, shared, route.peerQqId),
+    transport.readQuota(shared),
+  ]);
+  assert.equal(maximum, 1);
+  assert.equal(one.file.id, original.file_id);
+  assert.equal(two.file.id, original.file_id);
+  assert.equal(quota.usedBytes, 4);
+
+  sample.settings.beforeCall = async (action) => {
+    if (action === "get_group_files_by_folder") return {
+      folders: [], files: [original, ...Array.from({ length: 100 }, (_unused, index) => ({
+        ...original, file_id: `root-locator-${index}`, file_name: `root-${index}.data`,
+      }))],
+    };
+  };
+  await assert.rejects(transport.findUpload(offer, shared, route.peerQqId), { code: "RELAY_FILE_FOLDER_UNVERIFIED" });
+  sample.settings.beforeCall = undefined;
+  sample.settings.folders = [{ folder_id: sample.settings.folderId, folder_name: sample.settings.folderName, total_file_count: 1 }];
+  await assert.rejects(transport.findUpload(offer, shared, route.peerQqId), { code: "RELAY_FILE_FOLDER_UNVERIFIED" });
+  assert.equal(sample.calls.filter(action => ["get_group_file_url", "delete_group_file", "upload_group_file"].includes(action)).length, 0);
+});
 
 test("群非空却回报使用零字节时，仅凭完整根目录恢复用量，无法核清即保留旧档", async (context) => {
   const fixtureState = await fixture(context);
@@ -139,13 +289,13 @@ test("固定群独立目录缺失或清单截断时不回落到群根目录上�
   const sharedRoute = { ...route, legacyTrainingCoexistence: true };
   await assert.rejects(() => adapter.readQuota(sharedRoute), { code: "RELAY_FILE_FOLDER_REQUIRED" });
   const pinned = { ...sharedRoute, fileBundleFolderId: "/relay-board-v1", fileBundleFolderName: fixtureState.settings.folderName };
-  assert.deepEqual(await adapter.upload(offer, pinned, file), { status: "not_sent", reason: "route_changed" });
+  assert.deepEqual(await adapter.upload(offer, pinned, file), { status: "not_sent", reason: "upload_folder_unverified" });
   fixtureState.settings.folderId = pinned.fileBundleFolderId;
   fixtureState.settings.folderCountDelta = 1;
-  assert.deepEqual(await adapter.upload(offer, pinned, file), { status: "not_sent", reason: "route_changed" });
+  assert.deepEqual(await adapter.upload(offer, pinned, file), { status: "not_sent", reason: "upload_folder_unverified" });
   fixtureState.settings.folderCountDelta = 0;
   fixtureState.settings.folderName = "renamed";
-  assert.deepEqual(await adapter.upload(offer, pinned, file), { status: "not_sent", reason: "route_changed" });
+  assert.deepEqual(await adapter.upload(offer, pinned, file), { status: "not_sent", reason: "upload_folder_unverified" });
   assert.equal(fixtureState.calls.includes("upload_group_file"), false);
   assert.equal(fixtureState.calls.includes("delete_group_file"), false);
 });

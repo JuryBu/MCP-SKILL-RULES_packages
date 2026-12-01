@@ -6,6 +6,7 @@ import { pinnedFileBundleFolderId as pinnedFolderId } from "./file-bundle-route-
 
 const decimal = /^[0-9]+$/u;
 const positiveId = /^[1-9][0-9]{0,31}$/u;
+const folderIndexPageSize = 3;
 
 function issue(code, message) {
   throw Object.assign(new Error(message), { code });
@@ -34,6 +35,23 @@ function groupFile(raw) {
 function sameFile(file, expected) {
   return file?.id === expected.id && file?.name === expected.name
     && file?.bytes === expected.bytes && file?.uploaderId === expected.uploaderId;
+}
+
+function uploadUnconfirmedReason(error) {
+  if (error?.code === "ONEBOT_TIMEOUT") return "onebot_upload_timeout";
+  if (error?.code === "ONEBOT_NETWORK_ERROR") return "onebot_upload_network_error";
+  if (error?.code === "ONEBOT_INVALID_JSON") return "onebot_upload_invalid_response";
+  if (error?.code === "ONEBOT_HTTP_ERROR") {
+    const status = error.details?.status;
+    return Number.isInteger(status) && status >= 100 && status <= 599
+      ? `onebot_upload_http_${status}` : "onebot_upload_http_error";
+  }
+  if (error?.code === "ONEBOT_ACTION_FAILED") {
+    const retcode = error.details?.retcode;
+    return (typeof retcode === "number" || typeof retcode === "string") && /^-?[0-9]{1,6}$/u.test(String(retcode))
+      ? `onebot_upload_retcode_${retcode}` : "onebot_upload_action_failed";
+  }
+  return "onebot_upload_unconfirmed";
 }
 
 function isCompleteFileList(listed, expectedCount) {
@@ -102,13 +120,16 @@ async function confirmLocalChild(root, localPath, allowMissing) {
 
 export async function createFileBundleOneBot({
   workRoot, callOneBot, routeAuthorized, downloadOrigins = [], fileCountLimit = 1500, fetchImpl = fetch,
-  downloadTimeoutMs = 60_000,
+  downloadTimeoutMs = 60_000, uploadTimeoutMs = 45_000,
 }) {
   if (!Number.isSafeInteger(fileCountLimit) || fileCountLimit < 1 || fileCountLimit > 4096) {
     issue("RELAY_FILE_SCAN_LIMIT_INVALID", "群文件扫描上限无效");
   }
   if (!Number.isSafeInteger(downloadTimeoutMs) || downloadTimeoutMs < 1 || downloadTimeoutMs > 600_000) {
     issue("RELAY_FILE_DOWNLOAD_LIMIT_INVALID", "群文件下载期限无效");
+  }
+  if (!Number.isSafeInteger(uploadTimeoutMs) || uploadTimeoutMs < 1 || uploadTimeoutMs > 600_000) {
+    issue("RELAY_FILE_UPLOAD_LIMIT_INVALID", "群文件上传期限无效");
   }
   const root = await fs.realpath(workRoot);
   const origins = new Set(downloadOrigins);
@@ -128,36 +149,58 @@ export async function createFileBundleOneBot({
     return { all: result.files, identities: result.files.map(groupFile).filter(Boolean), folders: result.folders };
   }
 
-  async function rootFiles(route, signal) {
-    await checked(route, "list", signal);
-    return parseFileList(await callOneBot("get_group_root_files", {
-      group_id: route.groupId, file_count: fileCountLimit,
-    }, { signal }));
+  let groupFileTail = Promise.resolve();
+
+  function callGroupFiles(route, operation, action, params, signal, timeoutMs) {
+    const result = groupFileTail.then(async () => {
+      signal?.throwIfAborted();
+      await checked(route, operation, signal);
+      return callOneBot(action, params, { signal, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    });
+    groupFileTail = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  async function rootFiles(route, signal, count = fileCountLimit) {
+    return parseFileList(await callGroupFiles(route, "list", "get_group_root_files", {
+      group_id: route.groupId, file_count: count,
+    }, signal));
   }
 
   async function scopedFiles(route, signal, rootListing) {
     const folderId = pinnedFolderId(route);
     if (!folderId) return rootListing ?? await rootFiles(route, signal);
-    const listed = rootListing ?? await rootFiles(route, signal);
+    const indexCount = Math.min(fileCountLimit, folderIndexPageSize);
+    let listed = rootListing;
+    if (!listed) {
+      listed = await rootFiles(route, signal, indexCount);
+      if (!Array.isArray(listed.folders) || listed.all.length + listed.folders.length > indexCount) {
+        issue("RELAY_FILE_FOLDER_UNVERIFIED", "群文件目录索引的单页范围异常");
+      }
+      if (indexCount < fileCountLimit && !listed.folders.some((folder) => folder?.folder_id === folderId)) {
+        listed = await rootFiles(route, signal);
+      }
+    }
     const matches = Array.isArray(listed.folders) ? listed.folders.filter((folder) => folder?.folder_id === folderId) : [];
     const expectedFileCount = unsigned(matches[0]?.total_file_count);
     if (matches.length !== 1 || matches[0].folder_name !== route.fileBundleFolderName
+      || (matches[0].group_id != null && id(matches[0].group_id) !== route.groupId)
       || expectedFileCount === null || expectedFileCount > fileCountLimit) {
       issue("RELAY_FILE_FOLDER_UNVERIFIED", "未能核实本次群文件目录及文件数");
     }
-    await checked(route, "list", signal);
-    const scoped = parseFileList(await callOneBot("get_group_files_by_folder", {
-      group_id: route.groupId, folder_id: folderId, file_count: fileCountLimit,
-    }, { signal }));
-    if (!isCompleteRoot(scoped, expectedFileCount)) {
+    const scoped = parseFileList(await callGroupFiles(route, "list", "get_group_files_by_folder", {
+      group_id: route.groupId, folder_id: folderId,
+      file_count: Math.min(fileCountLimit, Math.max(folderIndexPageSize, expectedFileCount + 1)),
+    }, signal));
+    if (!isCompleteRoot(scoped, expectedFileCount)
+      || scoped.all.some((file) => file?.group_id != null && id(file.group_id) !== route.groupId)) {
       issue("RELAY_FILE_FOLDER_UNVERIFIED", "本次群文件目录清单不完整");
     }
     return { ...scoped, expectedFileCount, folderId };
   }
 
   async function readQuota(route, { signal } = {}) {
-    await checked(route, "quota", signal);
-    const raw = await callOneBot("get_group_file_system_info", { group_id: route.groupId }, { signal });
+    const raw = await callGroupFiles(route, "quota", "get_group_file_system_info", { group_id: route.groupId }, signal);
     const fileCount = unsigned(raw?.file_count);
     let usedBytes = unsigned(raw?.used_space);
     const folderId = pinnedFolderId(route);
@@ -189,8 +232,13 @@ export async function createFileBundleOneBot({
   }
 
   async function upload(offer, route, localBundle, { signal } = {}) {
-    const file = await confirmLocalChild(root, localBundle, false);
-    if ((await fs.stat(file)).size !== offer.bytes) return { status: "not_sent", reason: "local_size_changed" };
+    let file;
+    try {
+      file = await confirmLocalChild(root, localBundle, false);
+      if ((await fs.stat(file)).size !== offer.bytes) return { status: "not_sent", reason: "local_size_changed" };
+    } catch {
+      return { status: "not_sent", reason: "local_upload_source_unavailable" };
+    }
     let folderId;
     try {
       await checked(route, "upload", signal);
@@ -199,17 +247,26 @@ export async function createFileBundleOneBot({
         await scopedFiles(route, signal);
         await checked(route, "upload", signal);
       }
-    } catch {
-      return { status: "not_sent", reason: "route_changed" };
+    } catch (error) {
+      return { status: "not_sent", reason: error?.code === "RELAY_FILE_FOLDER_UNVERIFIED"
+        ? "upload_folder_unverified" : "route_changed" };
     }
+    let result;
     try {
-      const result = await callOneBot("upload_group_file", {
-        group_id: route.groupId, file, name: offer.name, ...(folderId ? { folder: folderId } : {}),
-      }, { signal });
-      const fileId = typeof result?.file_id === "string" && result.file_id ? result.file_id : undefined;
-      return await findUpload(offer, route, route.selfQqId, { signal, fileId });
+      result = await callGroupFiles(route, "upload", "upload_group_file", {
+        group_id: route.groupId, file, name: offer.name,
+        ...(folderId ? { folder: folderId, upload_file: true } : {}),
+      }, signal, uploadTimeoutMs);
+    } catch (error) {
+      if (error?.code === "RELAY_FILE_ROUTE_DENIED") return { status: "not_sent", reason: "route_changed" };
+      return { status: "unknown", reason: uploadUnconfirmedReason(error) };
+    }
+    const fileId = typeof result?.file_id === "string" && result.file_id ? result.file_id : undefined;
+    try {
+      const located = await findUpload(offer, route, route.selfQqId, { signal, fileId });
+      return located.status === "sent" ? located : { status: "unknown", reason: "upload_reply_not_visible_in_scope" };
     } catch {
-      return { status: "unknown" };
+      return { status: "unknown", reason: "upload_reply_scope_unverified" };
     }
   }
 
@@ -222,15 +279,18 @@ export async function createFileBundleOneBot({
 
   async function downloadToPrivateFile(offer, route, expected, localDestination, signal) {
     const destination = await confirmLocalChild(root, localDestination, true);
-    const live = await inspectFile(route, expected.id, { signal });
-    if (!sameFile(live, expected) || live.uploaderId !== route.peerQqId
-      || live.name !== offer.name || live.bytes !== offer.bytes) {
+    const scoped = pinnedFolderId(route) !== null;
+    if (expected?.uploaderId !== route.peerQqId || expected.name !== offer.name || expected.bytes !== offer.bytes) {
+      issue("RELAY_FILE_OBSERVATION_CHANGED", "原群内文件观察与可信预告不符");
+    }
+    const live = scoped ? (await findUpload(offer, route, route.peerQqId, { signal })).file
+      : await inspectFile(route, expected.id, { signal });
+    if (!live || (!scoped && !sameFile(live, expected))) {
       issue("RELAY_FILE_OBSERVATION_CHANGED", "群内文件身份在下载前变化");
     }
-    await checked(route, "download", signal);
-    const data = await callOneBot("get_group_file_url", {
+    const data = await callGroupFiles(route, "download", "get_group_file_url", {
       group_id: route.groupId, file_id: live.id, ...(live.busId === null ? {} : { busid: live.busId }),
-    }, { signal });
+    }, signal);
     let url;
     try {
       url = new URL(data?.url ?? "");
@@ -294,7 +354,7 @@ export async function createFileBundleOneBot({
         const scoped = await scopedFiles(route, signal, rootListing);
         if (scoped.all.some((raw) => raw?.file_id === fileId)) return false;
         await checked(route, "quota", signal);
-        const raw = await callOneBot("get_group_file_system_info", { group_id: route.groupId }, { signal });
+        const raw = await callGroupFiles(route, "quota", "get_group_file_system_info", { group_id: route.groupId }, signal);
         return completeScopedInventory(rootListing, scoped, unsigned(raw?.file_count));
       }
       const first = await inspectSharedInventory();
@@ -324,7 +384,7 @@ export async function createFileBundleOneBot({
       return { status: "not_sent" };
     }
     try {
-      await callOneBot("delete_group_file", { group_id: route.groupId, file_id: proven.id }, { signal });
+      await callGroupFiles(route, "delete", "delete_group_file", { group_id: route.groupId, file_id: proven.id }, signal);
       return await inspectAbsence(route, proven.id, { signal }) === true ? { status: "removed" } : { status: "unknown" };
     } catch {
       return { status: "unknown" };

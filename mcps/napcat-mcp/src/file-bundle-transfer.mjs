@@ -205,8 +205,13 @@ export async function createRelayFileTransfer({ localMachine, journal, workRoot,
       return written ? { status: "not_sent", reason: outcome.reason, state: initial } : { status: "changed" };
     }
     const next = outcome?.status === "sent" ? accept(outcome, claimed.value) : null;
-    if (!next) return { status: "unknown", state: active };
-    return await transition(claimed, next) ? { status: next.state } : { status: "changed" };
+    if (!next) {
+      const reason = first && typeof outcome?.reason === "string" && /^[a-z0-9_-]{1,80}$/u.test(outcome.reason)
+        ? outcome.reason : claimed.value.blockedReason;
+      if (first && reason && !await transition(claimed, { blockedReason: reason })) return { status: "changed" };
+      return { status: "unknown", state: active, ...(reason ? { reason } : {}) };
+    }
+    return await transition(claimed, { ...next, blockedReason: null }) ? { status: next.state } : { status: "changed" };
   }
 
   async function registerOutgoing({ offer: raw, route: inputRoute, bundlePath, requestFingerprint = null, signal }) {
@@ -397,20 +402,26 @@ export async function createRelayFileTransfer({ localMachine, journal, workRoot,
     if (!equalValue(offer, immutable) || !(await authorized(route, offer.to, "accept_receipt", signal))) {
       fail("RELAY_FILE_RECEIPT_MISMATCH", "收包回执与原预告不符");
     }
-    const file = matchFile(nativeFile, offer, route.selfQqId);
-    if (!file || (current.value.file && !equalValue(current.value.file, file))) {
+    const reportedFile = matchFile(nativeFile, offer, route.selfQqId);
+    const scoped = pinnedFileBundleFolderId(route) !== null;
+    let file = scoped ? matchFile(current.value.file, offer, route.selfQqId) : reportedFile;
+    if (!reportedFile || (current.value.file && (scoped ? !file : !equalValue(current.value.file, reportedFile)))) {
       fail("RELAY_FILE_RECEIPT_MISMATCH", "收包回执引用的群文件身份不符");
     }
-    if (state === "received") return { status: "received" };
+    if (state === "received" && file) return { status: "received" };
     if (state !== "uploaded" && state !== "uploading") return { status: "not_awaiting_receipt" };
     if (state === "uploading") {
       const located = await io.findUpload(offer, route, route.selfQqId, { signal });
-      if (located?.status !== "sent" || !equalValue(matchFile(located.file, offer, route.selfQqId), file)) {
+      const localFile = located?.status === "sent" ? matchFile(located.file, offer, route.selfQqId) : null;
+      if (!localFile || (!scoped && !equalValue(localFile, reportedFile))) {
         return { status: "upload_unverified" };
       }
+      if (scoped) file = localFile;
     }
+    if (!file) fail("RELAY_FILE_RECEIPT_MISMATCH", "本机缺少已核实的原上传文件身份");
     const saved = await transition(current, {
       state: "received", file, uploadedAt: uploadedAt ?? startedAt, receivedAt: now(), receiptMessageId: observed.messageId,
+      blockedReason: null,
     });
     return { status: saved ? "received" : "changed" };
   }

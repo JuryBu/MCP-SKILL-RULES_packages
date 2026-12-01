@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createFileBundleEndpoint, fileBundleTools } from "../src/file-bundle-endpoint.mjs";
+import { relayFileJournalKey } from "../src/file-bundle-journal.mjs";
 
 const outbound = { relayId: "qa-relay", generation: 2, groupId: "5331", selfQqId: "31001", peerQqId: "32001" };
 const inbound = { ...outbound, selfQqId: outbound.peerQqId, peerQqId: outbound.selfQqId };
@@ -154,4 +155,99 @@ test("四个文件包接口基于可信本机入口：长正文只运一包，�
   assert.equal(await fs.readFile(original, "utf8"), "attachment");
   assert.equal(events.length, 2);
   assert.equal(uploads, 1);
+});
+
+test("私有验收保留原事务：迟到原文件和回执守在原位，新文件可独立通过", async (context) => {
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "napcat-file-acceptance-hold-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sending = path.join(root, "out");
+  const receiving = path.join(root, "in");
+  await Promise.all([fs.mkdir(sending), fs.mkdir(receiving)]);
+  const files = new Map();
+  const late = new Map();
+  const frames = [];
+  let firstUpload = true;
+  let uploadCount = 0;
+  let downloadCount = 0;
+  const create = (machine, privateRoot) => createFileBundleEndpoint({
+    authorizeInvocation: async () => true, now: () => epoch, resolveRoute: async () => outbound,
+    runtimeOptions: { localMachine: machine, privateRoot, routeAuthorized: async () => true,
+      oneBot: {
+        downloadOrigins: ["https://private-fixture.invalid"],
+        fetchImpl: async (url) => {
+          downloadCount += 1;
+          return new Response(files.get(new URL(url).pathname.slice(1)).bytes);
+        },
+        callOneBot: async (action, request) => {
+          if (action === "upload_group_file") {
+            uploadCount += 1;
+            const bytes = await fs.readFile(request.file);
+            const id = "file-" + uploadCount;
+            const item = { bytes, id, name: request.name };
+            if (firstUpload) {
+              firstUpload = false;
+              late.set(id, item);
+              throw Object.assign(new Error("original native outcome unknown"), { code: "ONEBOT_TIMEOUT" });
+            }
+            files.set(id, item);
+            return { file_id: id };
+          }
+          if (action === "get_group_file_system_info") {
+            return { file_count: files.size, limit_count: 100, used_space: 1000, total_space: 10 ** 8 };
+          }
+          if (action === "get_group_root_files") {
+            return { folders: [], files: [...files.values()].map(item => ({ file_id: item.id,
+              file_name: item.name, file_size: item.bytes.length, uploader: outbound.selfQqId })) };
+          }
+          if (action === "get_group_file_url") return { url: "https://private-fixture.invalid/" + request.file_id };
+          throw new Error("unexpected fixture action");
+        },
+      },
+      control: { publish: async (op, offer, route, nativeFile) => {
+        const messageId = "observed-" + frames.length;
+        frames.push({ op, offer, nativeFile, observed: { messageId, groupId: route.groupId,
+          relayId: route.relayId, generation: route.generation, senderQqId: route.selfQqId } });
+        return { status: "sent", messageId };
+      }, find: async () => ({ status: "unknown" }) },
+    },
+  });
+  let source = await create("development", sending);
+  let target = await create("training", receiving);
+  const input = { dedupe_key: "keep-old", target_machine: "training", op: "message",
+    source: "codex/desktop/fixture", recipients: ["codex/desktop/fixture-recipient"], meta: { batch_id: "fixture-batch" },
+    payload_json: { body: "old" } };
+  const original = await source.invoke("napcat_file_bundle_send", input, {});
+  await target.ingestControl({ ...frames[0], route: inbound });
+  assert.equal((await source.invoke("napcat_file_bundle_poll", {}, {})).results[0].status, "unknown");
+  const keys = [path.join(sending, "journal", relayFileJournalKey("out", "development", original.bundle_id)),
+    path.join(receiving, "journal", relayFileJournalKey("in", "development", original.bundle_id)),
+    path.join(sending, "requests", relayFileJournalKey("request", "development", original.bundle_id))];
+  const snapshot = async () => Promise.all(keys.map(async (dir) => Promise.all((await fs.readdir(dir)).sort()
+    .map(async (name) => [name, await fs.readFile(path.join(dir, name))]))));
+  const before = await snapshot();
+  const marker = JSON.stringify({ schema_version: 1, transfer_ids: [original.bundle_id] });
+  await Promise.all([sending, receiving].map(dir => fs.writeFile(path.join(dir, "acceptance-held-transfers.private.json"), marker)));
+  source = await create("development", sending);
+  target = await create("training", receiving);
+  const lateFile = late.get("file-1");
+  files.set(lateFile.id, lateFile);
+  assert.equal((await source.ingestControl({ ...frames[0], op: "file_ack", route: outbound, nativeFile: {
+    id: lateFile.id, name: lateFile.name, bytes: lateFile.bytes.length, uploaderId: outbound.selfQqId,
+  }, observed: { ...frames[0].observed, senderQqId: outbound.peerQqId } })).status, "acceptance_held");
+  assert.equal((await target.ingestControl({ ...frames[0], route: inbound })).status, "acceptance_held");
+  assert.equal((await source.invoke("napcat_file_bundle_send", input, {})).stage, "held");
+  assert.deepEqual((await source.invoke("napcat_file_bundle_poll", {}, {})).results, []);
+  assert.deepEqual((await target.invoke("napcat_file_bundle_poll", {}, {})).results, []);
+  const fresh = await source.invoke("napcat_file_bundle_send", { ...input, dedupe_key: "new-only", payload_json: { body: "new" } }, {});
+  assert.notEqual(fresh.bundle_id, original.bundle_id);
+  assert.equal((await source.invoke("napcat_file_bundle_poll", {}, {})).results[0].status, "uploaded");
+  await target.ingestControl({ ...frames[1], route: inbound });
+  assert.equal((await target.invoke("napcat_file_bundle_poll", {}, {})).results[0].status, "received");
+  assert.equal((await target.invoke("napcat_file_bundle_events_read", {}, {})).events[0].payload_json.body, "new");
+  assert.equal(uploadCount, 2);
+  assert.equal(downloadCount, 1);
+  assert.deepEqual(await snapshot(), before);
+  await fs.writeFile(path.join(receiving, "acceptance-held-transfers.private.json"), '{"schema_version":1,"transfer_ids":["*"]}');
+  await assert.rejects(create("training", receiving), { code: "RELAY_FILE_ACCEPTANCE_HOLD_INVALID" });
+  assert.deepEqual(await snapshot(), before);
 });

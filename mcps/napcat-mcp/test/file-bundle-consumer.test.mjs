@@ -35,11 +35,12 @@ test("文件控制帧只读独立分页，原回执待核时保留进度，重�
         return { events: cursor ? [] : [frame(other, "new-operation")], next_cursor: "new-next" };
       }
       return { events: cursor ? [] : [frame(route, "accepted"), frame(route, "needs-original", "file_ack"),
-        frame(route, "ordinary-text", "message"), frame(route, "expired", "file_notice", clock() - 1)], next_cursor: "old-next" };
+        frame(route, "later-new"), frame(route, "ordinary-text", "message"),
+        frame(route, "expired", "file_notice", clock() - 1)], next_cursor: "old-next" };
     },
     decodeVerifiedEvent: (event) => ({ ...event.frame, id: event.event_id }),
     ingestControl: async ({ id, op }) => {
-      if (id === "needs-original" && !upstreamReadable) return { status: "upload_unverified" };
+      if (id === "needs-original" && !upstreamReadable) return { status: "acceptance_held" };
       ingested.add(id);
       return op === "file_ack" ? { status: "received" } : { direction: "in", state: "waiting_file" };
     },
@@ -47,14 +48,54 @@ test("文件控制帧只读独立分页，原回执待核时保留进度，重�
   let consumer = await openFileBundleControlConsumer(options);
   const first = await consumer.sweep();
   assert.deepEqual(first.map((result) => [result.status, result.processed, result.rejected]),
-    [["checking_original", 1, 1], ["read", 1, 0]]);
+    [["checking_original", 2, 1], ["read", 1, 0]]);
   upstreamReadable = true;
   consumer = await openFileBundleControlConsumer(options);
   assert.deepEqual((await consumer.sweep()).map((result) => result.status), ["read", "read"]);
   await consumer.sweep({ relayKeys: [route.relay_key] });
   assert.deepEqual(requests.filter(([name]) => name === "old-qa").map(([, cursor]) => cursor), [null, null, "old-next"]);
   assert.deepEqual(requests.filter(([name]) => name === "next-qa").map(([, cursor]) => cursor), [null, "new-next"]);
-  assert.deepEqual([...ingested].sort(), ["accepted", "needs-original", "new-operation"]);
+  assert.deepEqual([...ingested].sort(), ["accepted", "later-new", "needs-original", "new-operation"]);
+});
+
+test("两笔验收保留件留在原游标，读到后页的新通知；未知效果仍不跳页", async (context) => {
+  const privateRoot = await isolated(context);
+  const reads = [];
+  const handled = [];
+  let holdBoth = false;
+  const consumer = await openFileBundleControlConsumer({
+    privateRoot, now: clock, listScopes: async () => [route],
+    readVerifiedPage: async ({ cursor }) => {
+      reads.push(cursor);
+      if (!cursor) return { events: [frame(route, "before-window")], next_cursor: "pinned" };
+      if (cursor === "pinned") {
+        return { events: [frame(route, "old-receipt", "file_ack"), frame(route, "old-notice")],
+          next_cursor: "after-held", has_more: true };
+      }
+      return { events: [frame(route, "new-notice")], next_cursor: "after-new" };
+    },
+    decodeVerifiedEvent: (event) => ({ ...event.frame, id: event.event_id }),
+    ingestControl: async ({ id }) => {
+      if (id === "old-receipt" && !holdBoth) return { status: "upload_unverified" };
+      if (id === "old-notice" || id === "old-receipt") return { status: "acceptance_held" };
+      handled.push(id);
+      return { direction: "in", state: "waiting_file" };
+    },
+  });
+  assert.equal((await consumer.sweep())[0].status, "read");
+  const checkpointRoot = path.join(privateRoot, "control-checkpoints");
+  const [checkpointName] = await fs.readdir(checkpointRoot);
+  const checkpoint = path.join(checkpointRoot, checkpointName);
+  const before = await fs.readFile(checkpoint);
+  assert.equal((await consumer.sweep())[0].processed, 0);
+  assert.deepEqual(reads, [null, "pinned"]);
+  holdBoth = true;
+  const after = (await consumer.sweep())[0];
+  assert.equal(after.status, "checking_original");
+  assert.equal(after.processed, 1);
+  assert.deepEqual(reads, [null, "pinned", "pinned", "after-held"]);
+  assert.deepEqual(handled, ["before-window", "new-notice"]);
+  assert.deepEqual(await fs.readFile(checkpoint), before);
 });
 
 test("某群游标断档或错群不清零、不消费，另一群继续处理", async (context) => {

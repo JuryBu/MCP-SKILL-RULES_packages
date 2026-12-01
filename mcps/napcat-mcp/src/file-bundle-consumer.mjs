@@ -8,6 +8,7 @@ const consumedCodes = new Set(["RELAY_FILE_CONTROL_INVALID", "RELAY_FILE_SOURCE_
 const gapCodes = new Set(["RELAY_CURSOR_EXPIRED", "RELAY_HISTORY_EXPIRED", "RELAY_HISTORY_GAP", "RELAY_CURSOR_SCOPE_MISMATCH"]);
 const controlOps = new Set(["file_notice", "file_ack"]);
 const routeKey = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u;
+const heldLookaheadPages = 4;
 
 function fault(code, message) {
   throw Object.assign(new Error(message), { code });
@@ -86,46 +87,58 @@ export async function openFileBundleControlConsumer({ privateRoot, listScopes, r
     during.add(key);
     try {
       const file = path.join(checkpoints, key + ".json");
-      const cursor = await readCheckpoint(file, scope);
-      const page = await readVerifiedPage({ ...scope, cursor, limit: 12, signal });
-      signal?.throwIfAborted();
-      if (page?.route_gap || (Array.isArray(page?.route_gaps) && page.route_gaps.some((gap) => !gap?.relay_key
-        || sameScope(scope, gap)))) return { relay_key: scope.relay_key, status: "history_gap" };
-      const events = page?.events;
-      if (!Array.isArray(events) || events.length > 12 || (events.length > 0
-        && (!validCursor(page.next_cursor) || page.next_cursor === cursor))
-        || (page?.route_gaps !== undefined && !Array.isArray(page.route_gaps))
-        || (events.length === 0 && page?.has_more === true) || events.some((event) => !sameScope(scope, event))) {
-        fault("RELAY_FILE_CONTROL_PAGE_INVALID", "中继读取没有返回同一群和代次的有效进度");
-      }
+      let cursor = await readCheckpoint(file, scope);
+      const visitedCursors = new Set();
       let processed = 0;
       let rejected = 0;
-      let retryNeeded = false;
-      for (const event of events) {
+      let pinnedByHold = false;
+      let checkingOriginal = false;
+      let hasMore = false;
+      for (let pageIndex = 0; pageIndex < heldLookaheadPages; pageIndex += 1) {
+        visitedCursors.add(cursor);
+        const page = await readVerifiedPage({ ...scope, cursor, limit: 12, signal });
         signal?.throwIfAborted();
-        if (!controlOps.has(event?.frame?.op)) continue;
-        try {
-          const verified = await decodeVerifiedEvent(event, { signal });
-          signal?.throwIfAborted();
-          if (!verified || (verified.op === "file_notice" && Number.isSafeInteger(verified.offer?.expiresAt)
-            && verified.offer.expiresAt <= now())) {
-            rejected += 1;
-            continue;
-          }
-          const outcome = await ingestControl(verified, { signal });
-          if ((verified.op === "file_notice" && outcome?.direction === "in")
-            || outcome?.status === "received") processed += 1;
-          else if (outcome?.status === "not_found") rejected += 1;
-          else retryNeeded = true;
-        } catch (error) {
-          signal?.throwIfAborted();
-          if (consumedCodes.has(error?.code)) rejected += 1;
-          else retryNeeded = true;
+        if (page?.route_gap || (Array.isArray(page?.route_gaps) && page.route_gaps.some((gap) => !gap?.relay_key
+          || sameScope(scope, gap)))) return { relay_key: scope.relay_key, status: "history_gap" };
+        const events = page?.events;
+        hasMore = page?.has_more === true;
+        if (!Array.isArray(events) || events.length > 12 || (events.length > 0
+          && (!validCursor(page.next_cursor) || visitedCursors.has(page.next_cursor)))
+          || (page?.route_gaps !== undefined && !Array.isArray(page.route_gaps))
+          || (events.length === 0 && hasMore) || events.some((event) => !sameScope(scope, event))) {
+          fault("RELAY_FILE_CONTROL_PAGE_INVALID", "中继读取没有返回同一群和代次的有效进度");
         }
+        let retryNeeded = false;
+        for (const event of events) {
+          signal?.throwIfAborted();
+          if (!controlOps.has(event?.frame?.op)) continue;
+          try {
+            const verified = await decodeVerifiedEvent(event, { signal });
+            signal?.throwIfAborted();
+            if (!verified || (verified.op === "file_notice" && Number.isSafeInteger(verified.offer?.expiresAt)
+              && verified.offer.expiresAt <= now())) {
+              rejected += 1;
+              continue;
+            }
+            const outcome = await ingestControl(verified, { signal });
+            if (outcome?.status === "acceptance_held") pinnedByHold = true;
+            else if ((verified.op === "file_notice" && outcome?.direction === "in")
+              || outcome?.status === "received") processed += 1;
+            else if (outcome?.status === "not_found") rejected += 1;
+            else retryNeeded = true;
+          } catch (error) {
+            signal?.throwIfAborted();
+            if (consumedCodes.has(error?.code)) rejected += 1;
+            else retryNeeded = true;
+          }
+        }
+        checkingOriginal = pinnedByHold || retryNeeded;
+        if (events.length > 0 && !checkingOriginal) await saveCheckpoint(file, scope, page.next_cursor, signal);
+        if (!pinnedByHold || retryNeeded || !hasMore) break;
+        cursor = page.next_cursor;
       }
-      if (events.length > 0 && !retryNeeded) await saveCheckpoint(file, scope, page.next_cursor, signal);
-      return { relay_key: scope.relay_key, status: retryNeeded ? "checking_original" : "read", processed, rejected,
-        has_more: page?.has_more === true };
+      return { relay_key: scope.relay_key, status: checkingOriginal ? "checking_original" : "read", processed, rejected,
+        has_more: hasMore };
     } catch (error) {
       signal?.throwIfAborted();
       if (gapCodes.has(error?.code)) return { relay_key: scope.relay_key, status: "history_gap", code: error.code };

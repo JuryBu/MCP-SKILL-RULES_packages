@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { canArchiveFileBundle, openRelayFileJournal, relayFileJournalKey } from "./file-bundle-journal.mjs";
-import { createFileBundleRuntime } from "./file-bundle-runtime.mjs";
+import { createFileBundleRuntime, fileBundleAcceptanceJournal, readFileBundleAcceptanceHold } from "./file-bundle-runtime.mjs";
 import { verifiedFileNoticeSender } from "./file-bundle-transfer.mjs";
 
 const bodyName = "core-payload.json";
@@ -107,11 +107,12 @@ export async function createFileBundleEndpoint({
 }) {
   const { localMachine } = runtimeOptions;
   const root = await fs.realpath(runtimeOptions.privateRoot);
+  const heldTransfers = await readFileBundleAcceptanceHold(root);
   const requests = await openRelayFileJournal(await subdirectory(root, "requests"));
   const envelopes = await subdirectory(root, "envelopes");
   const descriptor = Symbol("local sealed request body");
   const runtime = await createFileBundleRuntime({
-    ...runtimeOptions, privateRoot: root, now,
+    ...runtimeOptions, privateRoot: root, now, heldTransfers,
     resolveLocalFiles: async (value, scope) => {
       if (!value?.[descriptor]) fault("RELAY_FILE_BODY_INVALID", "只有本机封存的交流核心正文可进入文件包");
       const files = value.attachments.length ? await resolveAttachments(value.attachments, scope) : [];
@@ -123,7 +124,7 @@ export async function createFileBundleEndpoint({
       return claim?.value?.kind === "core-owned-copy" && claim.value.groupId === record.route.groupId;
     },
   });
-  const journal = await openRelayFileJournal(path.join(root, "journal"));
+  const journal = fileBundleAcceptanceJournal(await openRelayFileJournal(path.join(root, "journal")), heldTransfers);
   const controlConsumer = await openControlConsumer?.({ privateRoot: root, ingestControl });
   let buildingRequests = 0;
 
@@ -160,6 +161,10 @@ export async function createFileBundleEndpoint({
       input.reply_group_id ?? null, input.reply_route_generation ?? null, input.allow_disclose_recipients ?? null,
       body, input.attachments ?? []]));
     const transferId = stableTransferId(localMachine, input.source, input.dedupe_key);
+    if (heldTransfers.has(transferId)) {
+      return { ok: true, status: "unknown", stage: "held", bundle_id: transferId,
+        reason: "acceptance_held", outcome_unknown: true };
+    }
     const key = relayFileJournalKey("request", localMachine, transferId);
     let entry = await requests.read(key);
     if (!entry) {
@@ -362,6 +367,7 @@ export async function createFileBundleEndpoint({
   }
 
   async function ingestControl(event, { signal } = {}) {
+    if (heldTransfers.has(event.offer?.transferId)) return { status: "acceptance_held" };
     if (event.op === "file_notice") return runtime.acceptAnnouncement({ ...event, signal });
     if (event.op === "file_ack") {
       const received = await runtime.acceptReceipt({ ...event, signal });
