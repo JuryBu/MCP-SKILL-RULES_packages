@@ -14,7 +14,12 @@ import {
   WINDSURF_PRE_SEND_STAGES,
   WindsurfAcpDeliveryAdapter,
 } from "../src/adapters/windsurf-acp.mjs";
-import { WindsurfAcpTransport } from "../src/transports/windsurf-acp-transport.mjs";
+import {
+  WindsurfAcpTransport,
+  buildWindsurfChildEnv,
+  readIdeProxyEnv,
+} from "../src/transports/windsurf-acp-transport.mjs";
+import { createDevinSessionClient } from "../src/transports/devin-session-client.mjs";
 
 function createFakeAcpChild({ mode, stderr = "", authError = null } = {}) {
   const child = new EventEmitter();
@@ -943,5 +948,178 @@ test("Core WSF deliver 捕获真实 onRequestStarted 后，矛盾返回 busy/fai
     const msg = await core.getMessage({ principal_id: "p" }, { caller, message_id: sent.message.message_id });
     assert.equal(msg.delivery.status, "accepted");
     assert.equal(deliverCalls, 1);
+  }
+});
+
+test("WindsurfAcpTransport 注入同源只读 IDE 代理、WINDSURF_API_SERVER_URL 与 initialize clientEnvironment，父环境优先、畸形代理安全忽略且零泄漏", async t => {
+  const SYNTH_PROXY = "http://127.0.0.1:47899";
+  const SYNTH_WINDSURF_DOMAIN = "https://server.self-serve.windsurf.com";
+
+  // 1. readIdeProxyEnv & buildWindsurfChildEnv 单元测试
+  const env = createWsfEnv(t, { withSession: true, withAuth: true });
+  writeFileSync(
+    path.join(env.userDataDir, "settings.json"),
+    `{\n  // synthetic IDE proxy\n  "http.proxy": "${SYNTH_PROXY}",\n  "http.noProxy": ["localhost", " 127.0.0.1 "],\n}\n`,
+    "utf8",
+  );
+  const stateDb = new DatabaseSync(path.join(env.userDataDir, "globalStorage", "state.vscdb"));
+  stateDb.prepare("UPDATE ItemTable SET value = ? WHERE key = 'windsurfAuthStatus'").run(
+    JSON.stringify({ apiKey: "sk-synthetic-secret-token-should-never-leak", apiServerUrl: SYNTH_WINDSURF_DOMAIN }),
+  );
+  stateDb.close();
+
+  const ideProxy = await readIdeProxyEnv(env.userDataDir, {});
+  assert.deepEqual(ideProxy, {
+    HTTP_PROXY: SYNTH_PROXY,
+    HTTPS_PROXY: SYNTH_PROXY,
+    NO_PROXY: "localhost,127.0.0.1",
+  });
+  const parentWins = await readIdeProxyEnv(env.userDataDir, {
+    HTTPS_PROXY: "http://127.0.0.1:19999",
+    NO_PROXY: "example.local",
+  });
+  assert.deepEqual(parentWins, {});
+
+  const built = buildWindsurfChildEnv({
+    parentEnv: { ACP_BACKEND: "windsurf", CUSTOM_KEEP: "1" },
+    ideProxyEnv: ideProxy,
+    apiServerUrl: SYNTH_WINDSURF_DOMAIN,
+  });
+  assert.equal(Object.hasOwn(built, "ACP_BACKEND"), false, "ACP_BACKEND must remain deleted");
+  assert.equal(built.CUSTOM_KEEP, "1");
+  assert.equal(built.HTTP_PROXY, SYNTH_PROXY);
+  assert.equal(built.HTTPS_PROXY, SYNTH_PROXY);
+  assert.equal(built.NO_PROXY, "localhost,127.0.0.1");
+  assert.equal(built.WINDSURF_API_SERVER_URL, SYNTH_WINDSURF_DOMAIN);
+
+  // 畸形代理 URL 安全忽略
+  const badDir = mkdtempSync(path.join(os.tmpdir(), "wsf-bad-proxy-"));
+  t.after(() => rmSync(badDir, { recursive: true, force: true }));
+  writeFileSync(path.join(badDir, "settings.json"), JSON.stringify({ "http.proxy": "ftp://bad host:99999" }), "utf8");
+  assert.deepEqual(await readIdeProxyEnv(badDir, {}), {});
+
+  // 2. createDevinSessionClient.initialize 校验非法 clientEnvironment
+  {
+    const badClient = createDevinSessionClient({
+      connectorId: "devin-cli",
+      sessionId: "alpha-session",
+      cwd: env.root,
+      sendLine: async () => assert.fail("invalid clientEnvironment must fail before send"),
+    });
+    const badInit = await badClient.initialize({
+      clientEnvironment: { acpBackend: "windsurf", apiKey: "bad\nkey", apiServerUrl: SYNTH_WINDSURF_DOMAIN },
+    });
+    assert.equal(badInit.outcome, "failed_before_send");
+    assert.equal(badInit.reason, "invalid_client_environment");
+    badClient.close();
+  }
+
+  // 3. 端到端验证：子进程收到 IDE 代理 + WINDSURF_API_SERVER_URL，initialize 收到 clientEnvironment，成功投递且零泄漏至 core.sqlite
+  let capturedSpawnEnv = null;
+  let capturedInitMeta = null;
+  let capturedAuthMeta = null;
+  const transport = new WindsurfAcpTransport({
+    appDataDir: env.root,
+    devinBinaryPath: env.binPath,
+    settleDelayMs: 0,
+    parentEnv: { PATH: process.env.PATH ?? "", ACP_BACKEND: "windsurf" },
+    spawnProcess: (_bin, _args, opts) => {
+      capturedSpawnEnv = { ...opts.env };
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.killed = false;
+      child.kill = () => {
+        if (!child.killed) {
+          child.killed = true;
+          queueMicrotask(() => {
+            child.stdout.end();
+            child.stderr.end();
+            child.emit("exit", 0);
+            child.emit("close", 0);
+          });
+        }
+      };
+      let buf = "";
+      child.stdin.on("data", chunk => {
+        buf += chunk.toString("utf8");
+        let nl;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          const reply = payload => child.stdout.write(`${JSON.stringify(payload)}\n`);
+          if (msg.method === "initialize") {
+            capturedInitMeta = msg.params?._meta ?? null;
+            reply({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentCapabilities: { loadSession: true, _meta: { "cognition.ai/daemon": true, "cognition.ai/midTurnPrompts": true } },
+                _meta: { "cognition.ai/daemon": { protocolVersion: 2, pid: 1234 } },
+              },
+            });
+          } else if (msg.method === "authenticate") {
+            capturedAuthMeta = msg.params?._meta ?? null;
+            reply({ jsonrpc: "2.0", id: msg.id, result: {} });
+          } else if (msg.method === "session/load") {
+            reply({ jsonrpc: "2.0", id: msg.id, result: {} });
+          } else if (msg.method === "session/prompt") {
+            reply({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      });
+      return child;
+    },
+  });
+  const realExec = transport.execute;
+  transport.execute = async (file, args, options) => {
+    if (args[0] === "daemon" && args[1] === "status") {
+      return { stdout: "Daemon running (PID 1234), 1 session(s) loaded", stderr: "" };
+    }
+    return realExec(file, args, options);
+  };
+  t.after(() => transport.close());
+
+  const adapter = new WindsurfAcpDeliveryAdapter({
+    clientForTarget: (target, ctx) => transport.clientForTarget(target, ctx),
+    verifyPersistedDelivery: (target, ctx) => transport.verifyPersistedDelivery(target, ctx),
+  });
+  const { core, caller, target, sqlitePath } = makeCoreAndDeliver(t, adapter);
+  const sent = await core.sendMessage({ principal_id: "caller-p" }, {
+    caller,
+    origin: { kind: "agent_message", channel: "antigravity", source_ref: caller.conversation_id },
+    target: { machine_id: target.machine_id, host: target.host, surface: target.surface, conversation_id: target.conversation_id },
+    text: "proxy + domain + clientEnvironment e2e",
+    dedupe_key: "wsf-proxy-domain-clientenv-1",
+  });
+  await core.drain();
+  const readBack = await core.getMessage({ principal_id: "caller-p" }, { caller, message_id: sent.message.message_id });
+  assert.equal(readBack.delivery.status, "accepted");
+  assert.equal(capturedSpawnEnv.HTTP_PROXY, SYNTH_PROXY);
+  assert.equal(capturedSpawnEnv.HTTPS_PROXY, SYNTH_PROXY);
+  assert.equal(capturedSpawnEnv.NO_PROXY, "localhost,127.0.0.1");
+  assert.equal(capturedSpawnEnv.WINDSURF_API_SERVER_URL, SYNTH_WINDSURF_DOMAIN);
+  assert.equal(Object.hasOwn(capturedSpawnEnv, "ACP_BACKEND"), false);
+  assert.deepEqual(capturedInitMeta, {
+    "cognition.ai/clientEnvironment": {
+      acpBackend: "windsurf",
+      apiKey: "sk-synthetic-secret-token-should-never-leak",
+      apiServerUrl: SYNTH_WINDSURF_DOMAIN,
+    },
+  });
+  assert.deepEqual(capturedAuthMeta, {
+    api_key: "sk-synthetic-secret-token-should-never-leak",
+    api_server_url: SYNTH_WINDSURF_DOMAIN,
+  });
+
+  const sqliteRaw = readFileSync(sqlitePath).toString("latin1");
+  const apiRaw = JSON.stringify(readBack);
+  for (const secret of ["sk-synthetic-secret-token", "47899", SYNTH_PROXY, SYNTH_WINDSURF_DOMAIN]) {
+    assert.equal(apiRaw.includes(secret), false, `api must not leak ${secret}`);
+    assert.equal(sqliteRaw.includes(secret), false, `sqlite must not leak ${secret}`);
   }
 });

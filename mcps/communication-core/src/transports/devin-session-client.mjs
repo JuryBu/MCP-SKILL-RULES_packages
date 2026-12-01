@@ -424,8 +424,18 @@ export function createDevinSessionClient({
     };
   }
 
-  function initialize({ signal } = {}) {
+  function initialize({ signal, clientEnvironment } = {}) {
     if (!validSignal(signal)) return Promise.resolve(unsent(null, 'failed_before_send', 'invalid_signal'));
+    if (clientEnvironment !== undefined) {
+      if (
+        !object(clientEnvironment)
+        || !identifier(clientEnvironment.acpBackend, 64)
+        || !identifier(clientEnvironment.apiKey, 4096)
+        || !identifier(clientEnvironment.apiServerUrl, 512)
+      ) {
+        return Promise.resolve(unsent(null, 'failed_before_send', 'invalid_client_environment'));
+      }
+    }
     if (initializeRequest) return initializeRequest.settled ? Promise.resolve(snapshot(initializeRequest)) : initializeRequest.promise;
     const clientCapabilities = {
       fs: { readTextFile: false, writeTextFile: false },
@@ -433,11 +443,23 @@ export function createDevinSessionClient({
       auth: { terminal: false },
     };
     const clientInfo = { name: 'core-daemon-session-client', version: '0.1.0' };
-    const issued = issue('initialize', {
+    const initParams = {
       protocolVersion: 2,
       clientCapabilities,
       clientInfo,
-    }, { signal, onResult(result, request) {
+      ...(clientEnvironment
+        ? {
+            _meta: {
+              'cognition.ai/clientEnvironment': {
+                acpBackend: clientEnvironment.acpBackend,
+                apiKey: clientEnvironment.apiKey,
+                apiServerUrl: clientEnvironment.apiServerUrl,
+              },
+            },
+          }
+        : {}),
+    };
+    const issued = issue('initialize', initParams, { signal, onResult(result, request) {
       if (!object(result) || !object(result.agentCapabilities)) {
         settle(request, 'unknown', 'unsupported_initialize_protocol');
         return;

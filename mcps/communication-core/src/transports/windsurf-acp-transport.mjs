@@ -54,7 +54,131 @@ const MAPPING_PREFIX = "windsurf.acp.messageStore.session.acp/devin-cli/";
 const QUERY_ARG = "--windsurf-acp-transport-sqlite-query";
 const MAX_FRAME_BYTES = 2097152;
 const MAX_STDERR_BYTES = 4096;
+const MAX_SETTINGS_BYTES = 1048576;
 const STALE_TURN_RECONCILE_MS = 15000;
+const ALLOWED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks:", "socks4:", "socks5:", "socks5h:"]);
+
+function stripJsonCommentsAndTrailingCommas(raw) {
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+    if (inStr) {
+      out += ch;
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === "\"") inStr = false;
+      continue;
+    }
+    if (ch === "\"") {
+      inStr = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < raw.length && raw[i] !== "\n") i += 1;
+      out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i += 1;
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,\s*([}\]])/gu, "$1");
+}
+
+function validProxyUrlString(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\u0000-\u001f\u007f\s]/u.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol) || !parsed.hostname) return null;
+    if (parsed.port) {
+      const portNum = Number(parsed.port);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+    }
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+function validApiServerUrlString(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512 || /[\u0000-\u001f\u007f\s]/u.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || !parsed.hostname) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+export async function readIdeProxyEnv(userDataDir, parentEnv = process.env) {
+  const out = {};
+  if (!userDataDir || typeof userDataDir !== "string") return out;
+  const hasParentProxy = Boolean(
+    parentEnv?.HTTP_PROXY || parentEnv?.http_proxy || parentEnv?.HTTPS_PROXY || parentEnv?.https_proxy,
+  );
+  const hasParentNoProxy = Boolean(parentEnv?.NO_PROXY || parentEnv?.no_proxy);
+  if (hasParentProxy && hasParentNoProxy) return out;
+  try {
+    const settingsPath = await safeRegularFile(userDataDir, ["settings.json"]);
+    if (!settingsPath) return out;
+    const st = await files.stat(settingsPath);
+    if (!st.isFile() || st.size > MAX_SETTINGS_BYTES) return out;
+    const raw = (await files.readFile(settingsPath, "utf8")).replace(/^\uFEFF/u, "");
+    const parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(raw));
+    if (!record(parsed)) return out;
+    const proxyUrl = validProxyUrlString(parsed["http.proxy"]);
+    if (!proxyUrl) return out;
+    if (!hasParentProxy) {
+      out.HTTP_PROXY = proxyUrl;
+      out.HTTPS_PROXY = proxyUrl;
+    }
+    if (!hasParentNoProxy && Array.isArray(parsed["http.noProxy"])) {
+      const items = parsed["http.noProxy"]
+        .filter(item => typeof item === "string")
+        .map(item => item.trim())
+        .filter(item => item.length > 0 && !/[\u0000-\u001f\u007f]/u.test(item));
+      if (items.length > 0) {
+        const joined = items.join(",");
+        if (joined.length <= 4096) out.NO_PROXY = joined;
+      }
+    }
+  } catch {}
+  return out;
+}
+
+export function buildWindsurfChildEnv({ parentEnv = process.env, ideProxyEnv = {}, apiServerUrl } = {}) {
+  const env = { ...parentEnv };
+  delete env.ACP_BACKEND;
+  if (ideProxyEnv && typeof ideProxyEnv === "object") {
+    if (!env.HTTP_PROXY && !env.http_proxy && typeof ideProxyEnv.HTTP_PROXY === "string") {
+      env.HTTP_PROXY = ideProxyEnv.HTTP_PROXY;
+    }
+    if (!env.HTTPS_PROXY && !env.https_proxy && typeof ideProxyEnv.HTTPS_PROXY === "string") {
+      env.HTTPS_PROXY = ideProxyEnv.HTTPS_PROXY;
+    }
+    if (!env.NO_PROXY && !env.no_proxy && typeof ideProxyEnv.NO_PROXY === "string") {
+      env.NO_PROXY = ideProxyEnv.NO_PROXY;
+    }
+  }
+  const validApiUrl = validApiServerUrlString(apiServerUrl);
+  if (validApiUrl && !env.WINDSURF_API_SERVER_URL) {
+    env.WINDSURF_API_SERVER_URL = validApiUrl;
+  }
+  return env;
+}
 
 function isDaemonSubcommandRemovedError(err) {
   const combined = `${err?.stderr ?? ""}\n${err?.stdout ?? ""}\n${err?.message ?? ""}`;
@@ -357,6 +481,7 @@ export class WindsurfAcpTransport {
     now = () => Date.now(),
     execute = executeFile,
     spawnProcess = spawn,
+    parentEnv,
   } = {}) {
     this.appDataDir = appDataDir;
     this.userDataDir = appDataDir ? path.join(appDataDir, "Devin", "User") : undefined;
@@ -372,6 +497,7 @@ export class WindsurfAcpTransport {
     this.now = now;
     this.execute = execute;
     this.spawnProcess = spawnProcess;
+    this.parentEnv = parentEnv;
 
     this.active = new Map();
     this.connecting = new Map();
@@ -761,8 +887,19 @@ export class WindsurfAcpTransport {
             let stderrText = "";
             let currentStage = "start_acp";
             try {
-              const env = { ...process.env };
-              delete env.ACP_BACKEND;
+              const baseEnv = this.parentEnv ?? process.env;
+              const ideProxyEnv = await readIdeProxyEnv(this.userDataDir, baseEnv);
+              const stateDb = await safeRegularFile(this.userDataDir, ["globalStorage", "state.vscdb"]);
+              const prefetchedAuth = stateDb
+                ? await this.sqliteQuery({ path: stateDb, kind: "windsurf_auth" }, effSignal)
+                : null;
+              const prefetchedApiUrl = validApiServerUrlString(prefetchedAuth?.api_server_url)
+                ?? (prefetchedAuth?.found && prefetchedAuth?.api_key ? "https://server.codeium.com" : undefined);
+              const env = buildWindsurfChildEnv({
+                parentEnv: baseEnv,
+                ideProxyEnv,
+                apiServerUrl: prefetchedApiUrl,
+              });
               const child = this.spawnProcess(this.devinBinaryPath, spawnArgs, {
                 cwd: resolved.cwd,
                 env,
@@ -884,15 +1021,28 @@ export class WindsurfAcpTransport {
             });
 
             currentStage = "initialize";
-            const initRes = await client.initialize({ signal: effSignal });
+            const clientEnvironment = prefetchedAuth?.state === "ready"
+              && prefetchedAuth.found
+              && typeof prefetchedAuth.api_key === "string"
+              && prefetchedAuth.api_key.length > 0
+              && prefetchedAuth.api_key.length <= 4096
+              && !/[\r\n\u0000]/u.test(prefetchedAuth.api_key)
+              ? {
+                  acpBackend: "windsurf",
+                  apiKey: prefetchedAuth.api_key,
+                  apiServerUrl: prefetchedApiUrl || "https://server.codeium.com",
+                }
+              : undefined;
+            const initRes = await client.initialize({ signal: effSignal, clientEnvironment });
             if (initRes.outcome !== "accepted") {
               client.close("initialize_failed");
               await terminateChild();
               return { client: null, stderrText, failedBeforeAuth: true, failureStage: "initialize" };
             }
             currentStage = "lookup_auth";
-            const stateDb = await safeRegularFile(this.userDataDir, ["globalStorage", "state.vscdb"]);
-            const authInfo = stateDb ? await this.sqliteQuery({ path: stateDb, kind: "windsurf_auth" }, effSignal) : null;
+            const authInfo = prefetchedAuth?.state === "ready"
+              ? prefetchedAuth
+              : (stateDb ? await this.sqliteQuery({ path: stateDb, kind: "windsurf_auth" }, effSignal) : null);
             if (!authInfo || authInfo.state !== "ready" || !authInfo.found || !authInfo.api_key) {
               client.close("auth_unavailable");
               await terminateChild();
