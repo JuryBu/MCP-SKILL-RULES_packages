@@ -2640,6 +2640,95 @@ export class RemoteCoreDispatcher {
     }, { signal });
   }
 
+  #fitStatusReplyPayload(event, frame, requestId, status, allowBundle) {
+    const fullBody = JSON.stringify({ ok: true, status });
+    const safeRecipient = safeEndpointOrSystem(frame.source);
+    const baseMeta = {
+      in_reply_to_request_id: requestId,
+      ok: true,
+      hop_count: 1,
+      observed_at: new Date(this.#now()).toISOString(),
+    };
+    const fits = bodyText => {
+      const size = this.#measureFrame({
+        relay_id: "rly_00000000-0000-0000-0000-000000000000",
+        op: "status_reply",
+        from_machine: this.#localMachineId,
+        to_machine: frame.from_machine,
+        source: "core/system/dispatcher",
+        recipients: [safeRecipient],
+        in_reply_to: frame.relay_id,
+        body: bodyText,
+        meta: baseMeta,
+      });
+      return size.charLength <= this.#limits.maxFrameChars && size.cqLength <= this.#limits.maxFrameChars;
+    };
+    if (fits(fullBody)) {
+      return { body: fullBody, allowBundle: false };
+    }
+
+    const trimReason = value => (typeof value === "string" && value.length > 64 ? `${value.slice(0, 63)}…` : value);
+    const compactModelEntry = (entry, minimal) => {
+      if (!isPlainObject(entry)) return entry;
+      const isUnknown = entry.model === "unknown";
+      const keys = isUnknown
+        ? (minimal ? ["model", "source", "code"] : ["model", "source", "code", "observed_at"])
+        : (minimal
+          ? ["model", "source", "field", "catalog_model_id", "reasoning_effort"]
+          : ["model", "source", "field", "reasoning_effort", "catalog_model_id", "catalog_label", "catalog_code", "observed_at", "step_index"]);
+      const out = {};
+      for (const key of keys) {
+        if (entry[key] === undefined) continue;
+        out[key] = entry[key];
+      }
+      return out;
+    };
+    const buildCompacted = minimal => {
+      if (!isPlainObject(status)) return status;
+      const coreKeys = [
+        "target", "observed_at", "source", "host_online", "conversation_exists", "conversation_running",
+        "can_deliver", "transport_ready", "control_enabled", "control_ready", "host_can_receive",
+        "configured_delivery_modes", "delivery_modes", "raw_status", "code", "reason",
+      ];
+      const out = {};
+      for (const key of coreKeys) {
+        if (status[key] === undefined) continue;
+        if (minimal && key === "reason") continue;
+        out[key] = key === "reason" ? trimReason(status[key]) : status[key];
+      }
+      if (isPlainObject(status.model_observation)) {
+        const obs = {};
+        for (const field of ["current_selection", "last_invocation"]) {
+          if (status.model_observation[field] !== undefined) {
+            obs[field] = compactModelEntry(status.model_observation[field], minimal);
+          }
+        }
+        out.model_observation = obs;
+      }
+      return out;
+    };
+
+    const level1Body = JSON.stringify({ ok: true, status: buildCompacted(false) });
+    if (fits(level1Body)) {
+      return { body: level1Body, allowBundle: false };
+    }
+    const level2Body = JSON.stringify({ ok: true, status: buildCompacted(true) });
+    if (fits(level2Body)) {
+      return { body: level2Body, allowBundle: false };
+    }
+    if (allowBundle && this.#transport.bundleEnabled !== false && typeof this.#transport.sendBundle === "function") {
+      return { body: fullBody, allowBundle: true };
+    }
+    const minimalStatus = buildCompacted(true);
+    if (isPlainObject(minimalStatus)) {
+      minimalStatus.model_observation = {
+        current_selection: { model: "unknown", source: "remote_core_relay", code: "model_metadata_not_observed" },
+        last_invocation: { model: "unknown", source: "remote_core_relay", code: "model_metadata_not_observed" },
+      };
+    }
+    return { body: JSON.stringify({ ok: true, status: minimalStatus }), allowBundle: false };
+  }
+
   #buildTruncatedSnapshotText(fullText, queryMeta, event, frame, baseMeta) {
     const requestedMax = Number.isSafeInteger(queryMeta?.max_chars) && queryMeta.max_chars > 0
       ? queryMeta.max_chars
@@ -3345,13 +3434,21 @@ export class RemoteCoreDispatcher {
         this.#processedCache.set(dedupeId, this.#now());
         return { handled: false, status: "rejected", code: statusDenial.code, op, relay_id: frame.relay_id };
       }
+      const fittedStatus = this.#fitStatusReplyPayload(
+        event,
+        frame,
+        requestId,
+        status,
+        peerPolicy.allow_file_bundle !== false,
+      );
       await this.#sendOriginalRouteReply(event, frame, {
         op: "status_reply",
-        body: JSON.stringify({ ok: true, status }),
+        body: fittedStatus.body,
         meta: {
           in_reply_to_request_id: requestId,
           ok: true,
         },
+        allowBundle: fittedStatus.allowBundle,
         dedupeSuffix: "status_reply",
         signal,
       });

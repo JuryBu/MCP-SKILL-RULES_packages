@@ -400,3 +400,68 @@ test("根目录不完整时不假定原文件已删除", async (context) => {
   assert.equal(await provider.inspectAbsence(route, "old-native-id"), null);
   assert.equal(sample.calls.filter((call) => call === "delete_group_file").length, 0);
 });
+
+test("共用固定群根目录超 1500 旧档且 used_space=0 时，专属子目录收发、配额与回收确认仍正常不死锁", async (context) => {
+  const sample = await fixture(context);
+  sample.settings.folderId = "/relay-board-v1";
+  sample.settings.reportZeroBytes = true;
+  sample.settings.capacity = 10000;
+  const sharedRoute = {
+    ...route,
+    legacyTrainingCoexistence: true,
+    fileBundleFolderId: sample.settings.folderId,
+    fileBundleFolderName: sample.settings.folderName,
+  };
+  // 模拟真机 Members-training 群：根目录有 1720 个历史训练旧档（超过 fileCountLimit=1500），
+  // 且 get_group_file_system_info 返回漂移的 file_count=1498 / used_space=0 / limit_count=10000
+  for (let i = 0; i < 1720; i += 1) {
+    sample.files.push({
+      file_id: `legacy-root-${i}`,
+      file_name: `train-log-${i}.txt`,
+      file_size: 100,
+      uploader: route.peerQqId,
+      busid: 102,
+    });
+  }
+  sample.settings.beforeCall = (action) => {
+    if (action === "get_group_file_system_info") {
+      return {
+        file_count: 1498,
+        limit_count: 10000,
+        used_space: 0,
+        total_space: 10_737_418_240,
+      };
+    }
+    return undefined;
+  };
+  const file = path.join(sample.workRoot, "source.data");
+  await fs.writeFile(file, "bundle-payload-ok", { flag: "wx" });
+  const offer = { name: "ncr-pinned-over-1500.ncp", bytes: 17 };
+  const adapter = await sample.adapter();
+
+  // 1) readQuota 不因根目录 1720 旧档超 1500 抛 RELAY_FILE_LIST_UNKNOWN 或返回 usedBytes=null，且保守取较大文件数
+  const quota = await adapter.readQuota(sharedRoute);
+  assert.equal(quota.fileCapacity, 10000);
+  assert.equal(quota.fileCount, 1720);
+  assert.equal(quota.usedBytes, 1720 * 100);
+  assert.equal(quota.totalBytes, 10_737_418_240);
+
+  // 2) 上传到专属子目录与 findUpload/inspectFile 不受根目录 1720 旧档阻塞
+  const uploaded = await adapter.upload(offer, sharedRoute, file);
+  assert.equal(uploaded.status, "sent");
+  assert.equal(uploaded.file.id, "expected-file-id");
+  const found = await adapter.findUpload(offer, sharedRoute, route.selfQqId);
+  assert.equal(found.status, "sent");
+  assert.equal(found.file.id, "expected-file-id");
+
+  // 3) 回收删除专属子目录旧包并 inspectAbsence 仍能准确核实 removed，不碰根目录 1720 旧档
+  const removed = await adapter.removeConfirmedFile(sharedRoute, uploaded.file);
+  assert.deepEqual(removed, { status: "removed" });
+  assert.equal(sample.scopedFiles.length, 0);
+  assert.equal(sample.files.length, 1720);
+
+  // 4) 安全防线不变：若群内出现其他未核实非空子目录，readQuota 与 inspectAbsence 仍必须返回 null
+  sample.settings.folders = [{ folder_id: "/other-unverified", folder_name: "unknown" }];
+  assert.equal((await adapter.readQuota(sharedRoute)).usedBytes, null);
+  assert.equal(await adapter.inspectAbsence(sharedRoute, "expected-file-id"), null);
+});

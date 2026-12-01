@@ -103,7 +103,7 @@ export async function createFileBundleRuntime({
 }) {
   const limits = relayBundleLimits(bundleLimits);
   const spacePolicy = relayFileQuotaPolicy({
-    maxUploads: oneBot?.fileCountLimit ?? 1500, maxUploadBytes: limits.maxBundleBytes, ...quotaLimits,
+    maxUploads: Math.max(oneBot?.fileCountLimit ?? 1500, 10000), maxUploadBytes: limits.maxBundleBytes, ...quotaLimits,
   });
   const root = await fs.realpath(privateRoot);
   const workRoot = await privateSubdirectory(root, "files");

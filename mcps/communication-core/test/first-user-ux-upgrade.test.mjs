@@ -1302,3 +1302,77 @@ test("9) attachment hardening: blocks symlink escape, non-existent outside probe
   await cleanProbe.close();
   assert.equal(existsSync(orphanDir), false, "stale _relay_outgoing orphan directory must be removed on startup");
 });
+
+test("11. 跨机单对话 get_status 含冗长 model_observation 时自动瘦身不超过 1800 字符帧上限，彻底消除假 remote_timeout", async t => {
+  const lab = await createTwoMachineLab(t, { bundleEnabled: false, trustSourceIdentity: true });
+  const verboseStatus = {
+    target: { machine_id: "train", host: "antigravity", surface: "desktop", conversation_id: "ag-train-1" },
+    observed_at: "2026-12-01T20:39:35.705Z",
+    source: "antigravity_ls",
+    host_online: true,
+    conversation_exists: true,
+    conversation_running: true,
+    can_deliver: true,
+    model_observation: {
+      current_selection: {
+        model: "unknown",
+        source: "antigravity_renderer_model_selection",
+        code: "model_observation_unavailable",
+        reason: "本次有界模型观察未取得可核对结果（附带非常长的一段用于触发1800字符阈值边界的诊断说明文本，确保在真实反重力场景下会稳定触发自动瘦身路径）",
+      },
+      last_invocation: {
+        model: "MODEL_PLACEHOLDER_M535",
+        source: "antigravity_ls_model_usage",
+        field: "steps.metadata.modelUsage.model",
+        provider: "API_PROVIDER_GOOGLE_GEMINI",
+        conversation_id: "ag-train-1",
+        trajectory_id: "d969e1b2-5e7c-475f-96a2-453d6b04645d",
+        catalog_field: "clientModelConfigs.modelOrAlias.model",
+        catalog_source: "antigravity_ls_model_config_data",
+        observed_at: "2026-12-01T20:39:36.700Z",
+        catalog_observed_at: "2026-12-01T20:39:36.705Z",
+        catalog_label: "Gemini 4 Neon (XHigh)",
+        catalog_model_id: "gemini-4-neon-xhigh",
+        step_index: 20379,
+        tail_offset: 20350,
+        step_created_at: "2026-12-01T20:34:28.935199600Z",
+        step_started_at: "2026-12-01T20:34:36.265766300Z",
+        step_completed_at: "2026-12-01T20:34:36.265766300Z",
+        tail_count: 32,
+        extra_verbose_debug_blob: "x".repeat(450),
+      },
+    },
+    transport_ready: true,
+    control_enabled: "unknown",
+    control_ready: "unknown",
+    host_can_receive: true,
+    configured_delivery_modes: { next_model_boundary: true, when_idle: true },
+    delivery_modes: { next_model_boundary: true, when_idle: true },
+    raw_status: "CASCADE_RUN_STATUS_RUNNING",
+  };
+  // 替换 train 侧状态提供器返回超长真实反重力 status（原始序列化远超 1800 字符帧上限）
+  assert.ok(JSON.stringify({ ok: true, status: verboseStatus }).length > 1500);
+  const clientA = await lab.connect(lab.nodeA, lab.nodeA.sharedToken);
+  lab.nodeB.service.core.statusProvider.getStatus = async () => verboseStatus;
+
+  const statusPromise = callOk(clientA, "get_status", {
+    caller: { machine_id: "dev", host: "antigravity", surface: "desktop", conversation_id: "ag-dev-1" },
+    machine_id: "train",
+    host: "antigravity",
+    surface: "desktop",
+    conversation_id: "ag-train-1",
+  });
+  for (let i = 0; i < 10; i += 1) {
+    await delay(25);
+    await lab.nodeB.service.relayDispatcher.pollOnce();
+    await lab.nodeA.service.relayDispatcher.pollOnce();
+  }
+  const statusRes = await statusPromise;
+  assert.equal(statusRes.code, undefined, `unexpected error code: ${JSON.stringify(statusRes)}`);
+  assert.equal(statusRes.host_online, true);
+  assert.equal(statusRes.conversation_exists, true);
+  assert.equal(statusRes.can_deliver, true);
+  assert.equal(statusRes.model_observation?.last_invocation?.catalog_model_id, "gemini-4-neon-xhigh");
+  assert.equal(statusRes.model_observation?.last_invocation?.catalog_label, "Gemini 4 Neon (XHigh)");
+  assert.equal(statusRes.model_observation?.last_invocation?.step_index, 20379);
+});
