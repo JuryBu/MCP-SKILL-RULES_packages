@@ -495,3 +495,133 @@ test("共用固定群根目录超 1500 旧档且 used_space=0 时，专属子目
   assert.equal((await adapter.readQuota(sharedRoute)).usedBytes, null);
   assert.equal(await adapter.inspectAbsence(sharedRoute, "expected-file-id"), null);
 });
+
+test("NTQQ 每次拉专属目录重签随机 file_id 且 root(1500) 返回重复目录项时，满载自动回收与重启对账全通且同名歧义拒删", async (context) => {
+  const sample = await fixture(context);
+  sample.settings.folderId = "/relay-board-v1";
+  sample.settings.reportZeroBytes = true;
+  sample.settings.capacity = 10000;
+  const sharedRoute = {
+    ...route,
+    legacyTrainingCoexistence: true,
+    fileBundleFolderId: sample.settings.folderId,
+    fileBundleFolderName: sample.settings.folderName,
+  };
+  for (let i = 0; i < 1886; i += 1) {
+    sample.files.push({
+      file_id: `legacy-root-${i}`,
+      file_name: `train-log-${i}.txt`,
+      file_size: 100,
+      uploader: route.peerQqId,
+      busid: 102,
+    });
+  }
+  let serverFileCount = 1500;
+  let volatileSeq = 0;
+  const issuedIds = new Map(); // freshFileId -> underlying file_name
+  for (let i = 0; i < 5; i += 1) {
+    const expired = {
+      file_id: `stale-initial-id-${i}`,
+      file_name: `ncr-volatile-${i}.ncp`,
+      file_size: 320,
+      uploader: route.selfQqId,
+      busid: 102,
+    };
+    sample.scopedFiles.push(expired);
+    await sample.remember(expired, { originalRoute: sharedRoute, age: 7_200_000 + i * 1000 });
+  }
+  sample.settings.beforeCall = (action, params) => {
+    if (action === "get_group_file_system_info") {
+      return {
+        file_count: serverFileCount,
+        limit_count: 10000,
+        used_space: 0,
+        total_space: 10_737_418_240,
+      };
+    }
+    if (action === "get_group_root_files") {
+      const folderEntry = {
+        group_id: route.groupId,
+        folder_id: sample.settings.folderId,
+        folder_name: sample.settings.folderName,
+        total_file_count: sample.scopedFiles.length,
+      };
+      // 模拟真机：file_count=3 单页返回 1 条目录；file_count=1500 翻页返回 2 条完全相同目录
+      const folders = params.file_count <= 3
+        ? [...sample.settings.folders, folderEntry]
+        : [...sample.settings.folders, folderEntry, { ...folderEntry }];
+      return {
+        files: params.file_count <= 3 ? sample.files.slice(0, 2) : structuredClone(sample.files),
+        folders,
+      };
+    }
+    if (action === "get_group_files_by_folder") {
+      // 每次拉取都给每个文件重签全新随机 file_id（真实复刻 NapCat FileNapCatOneBotUUID）
+      volatileSeq += 1;
+      const rotated = sample.scopedFiles.map((file, idx) => {
+        const freshId = `volatile-tok-${volatileSeq}-${idx}`;
+        issuedIds.set(freshId, file.file_name);
+        return { ...file, file_id: freshId };
+      });
+      return { files: rotated, folders: [] };
+    }
+    if (action === "delete_group_file") {
+      // 必须使用刚签发的新鲜 file_id，旧 stale-initial-id-* 直接拒删
+      const targetName = issuedIds.get(params.file_id);
+      assert.ok(targetName, `delete_group_file 收到过期或未知 file_id: ${params.file_id}`);
+      const index = sample.scopedFiles.findIndex((file) => file.file_name === targetName);
+      assert.notEqual(index, -1);
+      sample.scopedFiles.splice(index, 1);
+      serverFileCount -= 1;
+      if (sample.settings.dropDeleteReply) throw new Error("reply dropped after applying delete");
+      return {};
+    }
+    return undefined;
+  };
+
+  const adapter = await sample.adapter();
+  // 1) readQuota 不撞 root(1500) 重复目录项
+  const quota = await adapter.readQuota(sharedRoute);
+  assert.equal(quota.fileCount, 1500);
+  assert.equal(quota.usedBytes, 1886 * 100 + 5 * 320);
+
+  // 2) ensureSpace 在随机 file_id 漂移下仍精准回收 3 个过期旧包（1500 -> 1497），inspectAbsence 两次快照不因随机 file_id 失败
+  const limits = { maxUploads: 1500, maxUploadBytes: 16 * 1024 * 1024, reserveFiles: 2, retentionMs: 3_600_000, cleanupBatch: 4 };
+  const makeCapacity = (journal) => createFileBundleCapacity({
+    localMachine: "development", journal, provider: adapter, routeAuthorized: sample.routeAuthorized, limits, now: () => epoch,
+  });
+  const ensured = await makeCapacity(sample.journal).ensureSpace({ bytes: 512 }, sharedRoute);
+  assert.equal(ensured.status, "ready");
+  assert.equal(ensured.headroom, true);
+  assert.equal(ensured.reclaimed.length, 3);
+  assert.equal(serverFileCount, 1497);
+  assert.equal(sample.scopedFiles.length, 2);
+
+  // 3) 掉回包后重启 reconcile 同样在随机 file_id 下确认已删转 removed
+  serverFileCount = 1500;
+  sample.settings.dropDeleteReply = true;
+  const dropped = await makeCapacity(sample.journal).ensureSpace({ bytes: 512 }, sharedRoute);
+  assert.equal(dropped.status, "cleanup_unknown");
+  assert.equal(sample.scopedFiles.length, 1);
+  sample.settings.dropDeleteReply = false;
+  const reopened = await openRelayFileJournal(sample.journalRoot);
+  const reconciled = await makeCapacity(reopened).reconcile(sharedRoute);
+  assert.equal(reconciled.length, 1);
+  assert.equal(reconciled[0].status, "removed");
+
+  // 4) 同名歧义坏反例：专属目录中存在 2 个同名文件时坚决拒删
+  const remaining = sample.scopedFiles[0];
+  sample.scopedFiles.push({ ...remaining, file_id: "duplicate-copy" });
+  serverFileCount = 1500;
+  const beforeDeletes = sample.calls.filter((action) => action === "delete_group_file").length;
+  const blocked = await makeCapacity(reopened).ensureSpace({ bytes: 512 }, sharedRoute);
+  assert.equal(blocked.status, "pending_capacity");
+  assert.equal(sample.calls.filter((action) => action === "delete_group_file").length, beforeDeletes);
+
+  // 5) 目录名篡改坏反例：目录索引出现冲突目录名时直接拒核，未核实其他目录则 readQuota / inspectAbsence 均返回 null
+  sample.settings.folders = [{ folder_id: sample.settings.folderId, folder_name: "tampered-name", total_file_count: 2 }];
+  await assert.rejects(() => adapter.readQuota(sharedRoute), { code: "RELAY_FILE_FOLDER_UNVERIFIED" });
+  sample.settings.folders = [{ folder_id: "/other-unverified", folder_name: "unknown" }];
+  assert.equal((await adapter.readQuota(sharedRoute)).usedBytes, null);
+  assert.equal(await adapter.inspectAbsence(sharedRoute, "any-id", { candidate: { name: "gone.ncp", bytes: 1, uploaderId: route.selfQqId } }), null);
+});

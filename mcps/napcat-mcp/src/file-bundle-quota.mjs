@@ -57,9 +57,16 @@ function eligible(record, route, policy, now) {
     && record.receivedAt <= now - policy.retentionMs;
 }
 
-function exactFile(file, candidate) {
-  return file?.id === candidate.nativeFileId && file?.uploaderId === candidate.uploaderId
+function exactFile(file, candidate, scoped = false) {
+  return typeof file?.id === "string" && file.id.length > 0
+    && (scoped || file.id === candidate.nativeFileId)
+    && file?.uploaderId === candidate.uploaderId
     && file?.name === candidate.name && file?.bytes === candidate.bytes;
+}
+
+function scopedMetaKey(record) {
+  if (typeof record?.uploaderId !== "string" || typeof record?.name !== "string" || !nonnegative(record?.bytes)) return null;
+  return `${record.uploaderId}\0${record.bytes}\0${record.name}`;
 }
 
 export async function ensureRelayFileSpace({ route, incomingBytes, limits, io, now = Date.now(), signal }) {
@@ -83,14 +90,20 @@ export async function ensureRelayFileSpace({ route, incomingBytes, limits, io, n
   if (space.status === "too_large" || space.status === "quota_unknown" || space.headroom) {
     return result(space.status, space.headroom);
   }
+  const scoped = binding.fileBundleFolderId != null;
   const records = await io.readFileRecords(binding, { signal });
   const nativeReferences = new Map();
+  const scopedReferences = new Map();
   for (const record of records) {
     if (record?.groupId !== binding.groupId || typeof record.nativeFileId !== "string") continue;
     nativeReferences.set(record.nativeFileId, (nativeReferences.get(record.nativeFileId) ?? 0) + 1);
+    const meta = scoped ? scopedMetaKey(record) : null;
+    if (meta !== null) scopedReferences.set(meta, (scopedReferences.get(meta) ?? 0) + 1);
   }
   const candidates = records
-    .filter((record) => eligible(record, binding, policy, now) && nativeReferences.get(record.nativeFileId) === 1)
+    .filter((record) => eligible(record, binding, policy, now)
+      && nativeReferences.get(record.nativeFileId) === 1
+      && (!scoped || scopedReferences.get(scopedMetaKey(record)) === 1))
     .sort((left, right) => left.uploadedAt - right.uploadedAt
       || left.nativeFileId.localeCompare(right.nativeFileId));
   const considered = new Set();
@@ -100,8 +113,8 @@ export async function ensureRelayFileSpace({ route, incomingBytes, limits, io, n
     considered.add(candidate.nativeFileId);
     signal?.throwIfAborted();
     if (!(await io.routeStillAuthorized(binding, { signal }))) return result("route_changed");
-    const file = await io.inspectFile(binding, candidate.nativeFileId, { signal });
-    if (!exactFile(file, candidate)) continue;
+    const file = await io.inspectFile(binding, candidate.nativeFileId, { signal, candidate });
+    if (!exactFile(file, candidate, scoped)) continue;
     if (!(await io.routeStillAuthorized(binding, { signal }))) return result("route_changed");
     signal?.throwIfAborted();
     const outcome = await io.removeOwnedOnce(binding, candidate, file, { signal });

@@ -13,8 +13,10 @@ function snapshot(record) {
   };
 }
 
-function exact(left, right) {
-  return left?.id === right?.id && left?.name === right?.name
+function exact(left, right, scoped = false) {
+  return typeof right?.id === "string" && right.id.length > 0
+    && (scoped || left?.id === right?.id)
+    && left?.name === right?.name
     && left?.bytes === right?.bytes && left?.uploaderId === right?.uploaderId;
 }
 
@@ -46,6 +48,7 @@ export function createFileBundleCapacity({ journal, localMachine, provider, rout
 
   async function removeOwnedOnce(route, candidate, observed, { signal } = {}) {
     const options = { signal };
+    const scoped = route?.fileBundleFolderId != null;
     const original = await journal.read(relayFileJournalKey("out", localMachine, candidate.transferId));
     const owned = original && snapshot(original);
     if (!owned || owned.direction !== "out" || owned.state !== "received" || owned.cleanupState != null
@@ -55,10 +58,12 @@ export function createFileBundleCapacity({ journal, localMachine, provider, rout
       || owned.nativeFileId !== candidate.nativeFileId || owned.name !== candidate.name || owned.bytes !== candidate.bytes
       || owned.bundleSha256 !== candidate.bundleSha256 || owned.receivedAt !== candidate.receivedAt
       || !Number.isSafeInteger(owned.receivedAt) || now() - owned.receivedAt < protection.retentionMs
-      || !exact(original.value.file, observed)) return { status: "not_sent" };
+      || !exact(original.value.file, observed, scoped)) return { status: "not_sent" };
     const current = await view(route.groupId, options);
     if (current.some((entry) => entry.cleanupState === "deleting")
-      || current.filter((entry) => entry.nativeFileId === owned.nativeFileId).length !== 1) {
+      || current.filter((entry) => entry.nativeFileId === owned.nativeFileId).length !== 1
+      || (scoped && current.filter((entry) => entry.uploaderId === owned.uploaderId
+        && entry.bytes === owned.bytes && entry.name === owned.name).length !== 1)) {
       return { status: "unknown" };
     }
     if ((await routeAuthorized(original.value.route, "delete", options)) !== true) return { status: "not_sent" };
@@ -67,7 +72,9 @@ export function createFileBundleCapacity({ journal, localMachine, provider, rout
       ...original.value, cleanupState: "deleting", cleanupAttemptId: randomUUID(),
     });
     if (!claim) return { status: "unknown" };
-    const outcome = await provider.removeConfirmedFile(original.value.route, original.value.file, options);
+    const outcome = await provider.removeConfirmedFile(original.value.route, original.value.file, {
+      ...options, ...(scoped ? { allowVolatileId: true } : {}),
+    });
     if (outcome?.status === "not_sent") return await settleCleanup(claim, null) ? outcome : { status: "unknown" };
     if (outcome?.status !== "removed") return { status: "unknown" };
     return await settleCleanup(claim, "removed") ? { status: "removed" } : { status: "unknown" };
@@ -81,7 +88,9 @@ export function createFileBundleCapacity({ journal, localMachine, provider, rout
         || owned.groupId !== route.groupId) continue;
       const options = { signal };
       const permitted = (await routeAuthorized(item.value.route, "reconcile_delete", options)) === true;
-      const gone = permitted ? await provider.inspectAbsence(item.value.route, owned.nativeFileId, options) : null;
+      const gone = permitted ? await provider.inspectAbsence(item.value.route, owned.nativeFileId, {
+        ...options, candidate: item.value.route?.fileBundleFolderId != null ? item.value.file : undefined,
+      }) : null;
       const verified = gone === true && !!await settleCleanup(item, "removed");
       results.push({ nativeFileId: owned.nativeFileId, status: verified ? "removed" : "unknown" });
     }

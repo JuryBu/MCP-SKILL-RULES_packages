@@ -32,9 +32,29 @@ function groupFile(raw) {
   return { id: fileId, name, uploaderId, bytes, busId: unsigned(raw.busid) };
 }
 
-function sameFile(file, expected) {
-  return file?.id === expected.id && file?.name === expected.name
-    && file?.bytes === expected.bytes && file?.uploaderId === expected.uploaderId;
+function sameFile(file, expected, ignoreId = false) {
+  return typeof file?.id === "string" && file.id.length > 0
+    && (ignoreId || file.id === expected.id)
+    && file?.name === expected.name
+    && file?.bytes === expected.bytes
+    && file?.uploaderId === expected.uploaderId;
+}
+
+function dedupeIdenticalFolders(folders) {
+  if (!Array.isArray(folders)) return folders;
+  const seen = new Set();
+  const result = [];
+  for (const folder of folders) {
+    const key = typeof folder?.folder_id === "string"
+      ? JSON.stringify([folder.folder_id, folder.folder_name ?? null, unsigned(folder.total_file_count), folder.group_id == null ? null : id(folder.group_id)])
+      : null;
+    if (key !== null) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    result.push(folder);
+  }
+  return result;
 }
 
 function uploadUnconfirmedReason(error) {
@@ -166,6 +186,13 @@ export async function createFileBundleOneBot({
       && (typeof folder?.folder_id !== "string" || !folder.folder_id || unsigned(folder.total_file_count) !== 0));
   }
 
+  function hasConsistentScopedFolder(folders, route, scopedFolderId) {
+    if (!Array.isArray(folders)) return false;
+    const matched = folders.filter((folder) => folder?.folder_id === scopedFolderId);
+    return matched.length > 0 && matched.every((folder) => folder?.folder_name === route.fileBundleFolderName
+      && (folder?.group_id == null || id(folder.group_id) === route.groupId));
+  }
+
   function parseLooseRootInventory(raw) {
     if (!Array.isArray(raw?.files)) return null;
     const byId = new Map();
@@ -203,7 +230,8 @@ export async function createFileBundleOneBot({
         if (!Array.isArray(rawFull?.folders) || rawFull.folders.length > fileCountLimit) {
           issue("RELAY_FILE_FOLDER_UNVERIFIED", "群文件目录索引异常");
         }
-        folders = rawFull.folders;
+        folders = Array.isArray(rawFull.files) && rawFull.files.length > folderIndexPageSize
+          ? dedupeIdenticalFolders(rawFull.folders) : rawFull.folders;
       }
     }
     const matches = Array.isArray(folders) ? folders.filter((folder) => folder?.folder_id === folderId) : [];
@@ -236,8 +264,9 @@ export async function createFileBundleOneBot({
           ? unsigned(rootListing.identities.reduce((sum, file) => sum + file.bytes, 0)) : null;
       } else {
         const rawRoot = await rootFilesRaw(route, signal);
-        const scoped = await scopedFiles(route, signal, { folders: rawRoot?.folders });
-        if (hasUnverifiedOtherFolders(rawRoot?.folders, scoped.folderId)) {
+        const scoped = await scopedFiles(route, signal);
+        if (hasUnverifiedOtherFolders(rawRoot?.folders, scoped.folderId)
+          || !hasConsistentScopedFolder(rawRoot?.folders, route, scoped.folderId)) {
           usedBytes = null;
         } else if (Array.isArray(rawRoot?.files) && rawRoot.files.length <= fileCountLimit) {
           const rootListing = parseFileList(rawRoot);
@@ -317,11 +346,24 @@ export async function createFileBundleOneBot({
     }
   }
 
-  async function inspectFile(route, fileId, { signal } = {}) {
+  async function inspectFile(route, fileId, { signal, candidate } = {}) {
     const { all, identities } = await scopedFiles(route, signal);
     const matches = identities.filter((file) => file.id === fileId);
-    if (matches.length !== 1 || all.filter((raw) => raw?.file_id === fileId).length !== 1) return null;
-    return matches[0];
+    if (matches.length === 1 && all.filter((raw) => raw?.file_id === fileId).length === 1) {
+      return matches[0];
+    }
+    if (pinnedFolderId(route) && candidate
+      && typeof candidate.name === "string" && candidate.name
+      && typeof candidate.uploaderId === "string" && candidate.uploaderId
+      && Number.isSafeInteger(candidate.bytes) && candidate.bytes >= 0) {
+      const byMeta = identities.filter((file) => file.uploaderId === candidate.uploaderId
+        && file.name === candidate.name && file.bytes === candidate.bytes);
+      if (byMeta.length === 1
+        && all.filter((raw) => raw?.file_name === candidate.name).length === 1) {
+        return byMeta[0];
+      }
+    }
+    return null;
   }
 
   async function downloadToPrivateFile(offer, route, expected, localDestination, signal) {
@@ -390,18 +432,24 @@ export async function createFileBundleOneBot({
     }
   }
 
-  async function inspectAbsence(route, fileId, { signal } = {}) {
-    function identity(identities) {
-      return JSON.stringify(identities.map((file) => JSON.stringify(file)).sort());
+  async function inspectAbsence(route, fileId, { signal, candidate } = {}) {
+    function identity(identities, ignoreVolatileId = false) {
+      return JSON.stringify(identities.map((file) => JSON.stringify(ignoreVolatileId
+        ? { name: file.name, uploaderId: file.uploaderId, bytes: file.bytes, busId: file.busId }
+        : file)).sort());
     }
     if (pinnedFolderId(route)) {
       async function inspectSharedInventory() {
         const rawRoot = await rootFilesRaw(route, signal);
         if (!Array.isArray(rawRoot?.files) || !Array.isArray(rawRoot?.folders)) return null;
         if (rawRoot.files.some((raw) => raw?.file_id === fileId)) return false;
-        const scoped = await scopedFiles(route, signal, { folders: rawRoot.folders });
-        if (hasUnverifiedOtherFolders(rawRoot.folders, scoped.folderId)) return null;
+        const scoped = await scopedFiles(route, signal);
+        if (hasUnverifiedOtherFolders(rawRoot.folders, scoped.folderId)
+          || !hasConsistentScopedFolder(rawRoot.folders, route, scoped.folderId)) return null;
         if (scoped.all.some((raw) => raw?.file_id === fileId)) return false;
+        if (candidate && (scoped.identities.some((file) => file.uploaderId === candidate.uploaderId
+          && file.name === candidate.name && file.bytes === candidate.bytes)
+          || scoped.all.some((raw) => raw?.file_name === candidate.name))) return false;
         await checked(route, "quota", signal);
         const raw = await callGroupFiles(route, "quota", "get_group_file_system_info", { group_id: route.groupId }, signal);
         if (rawRoot.files.length <= fileCountLimit) {
@@ -415,7 +463,7 @@ export async function createFileBundleOneBot({
       if (!first) return first;
       const second = await inspectSharedInventory();
       if (!second) return second;
-      return identity(first) === identity(second) ? true : null;
+      return identity(first, true) === identity(second, true) ? true : null;
     }
     const first = await rootFiles(route, signal);
     if (first.all.some((raw) => raw?.file_id === fileId)) return false;
@@ -428,18 +476,22 @@ export async function createFileBundleOneBot({
       && identity(first.identities) === identity(second.identities) ? true : null;
   }
 
-  async function removeConfirmedFile(route, proven, { signal } = {}) {
+  async function removeConfirmedFile(route, proven, { signal, allowVolatileId = false } = {}) {
     if (proven?.uploaderId !== route.selfQqId) return { status: "not_sent" };
+    const scoped = pinnedFolderId(route) !== null;
+    const relocate = scoped && allowVolatileId === true;
+    let current;
     try {
-      const current = await inspectFile(route, proven.id, { signal });
-      if (!sameFile(current, proven)) return { status: "not_sent" };
+      current = await inspectFile(route, proven.id, { signal, candidate: relocate ? proven : undefined });
+      if (!sameFile(current, proven, relocate)) return { status: "not_sent" };
       await checked(route, "delete", signal);
     } catch {
       return { status: "not_sent" };
     }
     try {
-      await callGroupFiles(route, "delete", "delete_group_file", { group_id: route.groupId, file_id: proven.id }, signal);
-      return await inspectAbsence(route, proven.id, { signal }) === true ? { status: "removed" } : { status: "unknown" };
+      await callGroupFiles(route, "delete", "delete_group_file", { group_id: route.groupId, file_id: current.id }, signal);
+      return await inspectAbsence(route, current.id, { signal, candidate: scoped ? proven : undefined }) === true
+        ? { status: "removed" } : { status: "unknown" };
     } catch {
       return { status: "unknown" };
     }
