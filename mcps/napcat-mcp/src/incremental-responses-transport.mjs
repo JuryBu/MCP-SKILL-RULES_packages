@@ -315,8 +315,28 @@ function reasoningAnchorEvent(event) {
     || /^response\.reasoning_summary_part\.(?:added|done)$/.test(event.type);
 }
 
-function deferrableNativeOutput(event) {
-  if (isNativeReasoningProgressEvent(event)
+const compactionProgressEventKeys = new Set([
+  "type", "item_id", "output_index", "sequence_number", "response_id", "stream_id", "event_id", "obfuscation", "agent",
+]);
+const compactionProgressIdKeys = ["response_id", "stream_id", "event_id"];
+
+export function isCompactionProgressEvent(event) {
+  return Boolean(event && typeof event === "object" && !Array.isArray(event)
+    && event.type === "response.compaction.compacting"
+    && Object.keys(event).every(key => compactionProgressEventKeys.has(key))
+    && typeof event.item_id === "string" && event.item_id.length > 0
+    && Number.isSafeInteger(event.output_index) && event.output_index >= 0
+    && Number.isSafeInteger(event.sequence_number) && event.sequence_number >= 0
+    && compactionProgressIdKeys.every(key => !Object.hasOwn(event, key)
+      || typeof event[key] === "string" && event[key].length > 0)
+    && (!Object.hasOwn(event, "obfuscation") || typeof event.obfuscation === "string")
+    && (!Object.hasOwn(event, "agent") || event.agent && typeof event.agent === "object" && !Array.isArray(event.agent)
+      && Object.keys(event.agent).length === 1 && Object.hasOwn(event.agent, "agent_name")
+      && typeof event.agent.agent_name === "string" && event.agent.agent_name.length > 0));
+}
+
+function deferrableNativeOutput(event, compactionProgress) {
+  if (compactionProgress || isNativeReasoningProgressEvent(event)
     || /^response\.(?:function_call_arguments|custom_tool_call_input)\.(?:delta|done)$/.test(event.type)) return true;
   if (["response.output_item.added", "response.output_item.done"].includes(event.type)) {
     if (compactionItemTypes.has(event.item?.type)) return true;
@@ -330,7 +350,7 @@ function deferrableNativeOutput(event) {
     || event.type === "response.output_text.done" && event.text === "";
 }
 
-export function nativeEventCommitsOutput(event) {
+export function nativeEventCommitsOutput(event, compactionProgress = false) {
   if (isNativeReasoningProgressEvent(event)) return false;
   if (["response.created", "response.in_progress", "response.queued"].includes(event.type)) {
     const output = event.response?.output;
@@ -339,11 +359,11 @@ export function nativeEventCommitsOutput(event) {
     return output.some(item => item?.type !== "reasoning" && !compactionItemTypes.has(item?.type) && itemHasOutput(item));
   }
   if (protocolControlEvent(event)) return false;
-  return !deferrableNativeOutput(event);
+  return !deferrableNativeOutput(event, compactionProgress);
 }
 
-function discardableInterruptEvent(event) {
-  if (reasoningAnchorEvent(event)) return true;
+function discardableInterruptEvent(event, compactionProgress) {
+  if (compactionProgress || reasoningAnchorEvent(event)) return true;
   if (event.type === "response.output_item.added") {
     return ["message", "function_call", "custom_tool_call"].includes(event.item?.type)
       || compactionItemTypes.has(event.item?.type);
@@ -599,11 +619,12 @@ export function createIncrementalResponsesTransport(options = {}) {
     const hardProtocolFrameError = [1002, 1003, 1007, 1008].includes(job.record.closeCode)
       || (nonRetryableWsErrorCodes.has(job.record.wsErrorCode) && job.record.wsErrorCode !== "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH");
     const hardNonPrnfStructureRejection = permanentStructureRejection && upstreamFailureCode !== "previous_response_not_found";
+    const compactionDeadlineExpired = code === "WS_TERMINAL_TIMEOUT" && job.compactionDeadline !== undefined;
     if (!job.record.prewarmCompatibilityFallback && (hardNonPrnfStructureRejection || hardProtocolFrameError)) {
       job.record.permanentRejection = true;
     }
     job.record.retryableWithoutOutput = Boolean(code && !job.record.localRejection && !job.record.permanentRejection
-      && !job.outputObserved && !job.visibleOutputCommitted
+      && !compactionDeadlineExpired && !job.outputObserved && !job.visibleOutputCommitted
       && (job.record.acceptance === false || job.record.terminalOutcome === "failed_no_output")
       && (cancelled && code === "ABORT_ERR" || failurePolicy?.retryable));
     const atomicSafeDisconnect = retryableAtomicDisconnectCodes.has(code)
@@ -615,7 +636,7 @@ export function createIncrementalResponsesTransport(options = {}) {
       && job.payload?.store !== true
       && job.record.responseIdentityConflict === undefined;
     job.record.retryableWithoutDelivery = Boolean(code && !cancelled && !job.record.localRejection
-      && !job.record.permanentRejection && !permanentStructureRejection && !protocolCloseRejected
+      && !job.record.permanentRejection && !permanentStructureRejection && !protocolCloseRejected && !compactionDeadlineExpired
       && !job.record.recoveryReconciliationRequired
       && job.atomicUntilVisibleOutput && !job.visibleOutputCommitted
       && (job.record.safeToEvict || job.record.acceptance === false || job.record.terminalOutcome === "failed_no_output"
@@ -980,6 +1001,18 @@ export function createIncrementalResponsesTransport(options = {}) {
     job.timer.unref?.();
   }
 
+  function armCompactionDeadline(job, startedAt = performance.now()) {
+    if (job.compactionDeadline !== undefined) return;
+    job.compactionDeadline = startedAt + compactionAttemptTimeoutMs;
+    clearTimeout(job.timer);
+    job.compactionTimer = setTimeout(() => {
+      if (job.settled) return;
+      if (job.session?.active === job) failConnection(job.session, "WS_TERMINAL_TIMEOUT");
+      else settle(job, "WS_TERMINAL_TIMEOUT");
+    }, Math.max(0, job.compactionDeadline - performance.now()));
+    job.compactionTimer.unref?.();
+  }
+
   function sendNext(session, job) {
     if (job.settled || session.active !== job) return;
     if (job.draining && job.drainMode === "prewarm") return;
@@ -1270,12 +1303,14 @@ export function createIncrementalResponsesTransport(options = {}) {
     }
     if (responseId) packet.responseId = responseId;
     if (typeof event?.type !== "string") return failConnection(session, "WS_INVALID_EVENT");
-    if (!job.nativeWebSocket && !packet.warm && event.type !== "error" && !reasoningAnchorEvent(event)) {
+    const compactionProgress = !packet.warm && isCompactionProgressEvent(event);
+    if (compactionProgress) armCompactionDeadline(job, packet.startedAt);
+    if (!job.nativeWebSocket && !packet.warm && event.type !== "error" && !compactionProgress && !reasoningAnchorEvent(event)) {
       packet.reasoningAnchorUnsafe = true;
-      if (!discardableInterruptEvent(event)) packet.interruptAnchorUnsafe = true;
+      if (!discardableInterruptEvent(event, compactionProgress)) packet.interruptAnchorUnsafe = true;
     }
     if (job.nativeWebSocket && !packet.warm && !(protocolControlEvent(event)
-      ? interruptedHistoryControlTypes.has(event.type) : discardableInterruptEvent(event))) packet.interruptAnchorUnsafe = true;
+      ? interruptedHistoryControlTypes.has(event.type) : discardableInterruptEvent(event, compactionProgress))) packet.interruptAnchorUnsafe = true;
     if (event.type === "response.created" && typeof event?.response?.id === "string"
       && event.response.id && event.response.status === "in_progress") packet.establishedResponseId = event.response.id;
     if (eventHasOutput(event)) {
@@ -1284,7 +1319,8 @@ export function createIncrementalResponsesTransport(options = {}) {
       if (packet.warm) return failConnection(session, "WS_INVALID_PREWARM_OUTPUT");
     }
     const nonLocalItem = Boolean(event.item && typeof event.item === "object" && !safeLocalItemTypes.has(event.item.type));
-    const nonLocalResponseEvent = typeof event.type === "string" && event.type.startsWith("response.") && !safeLocalResponseEvents.has(event.type) && !protocolControlEvent(event);
+    const nonLocalResponseEvent = event.type.startsWith("response.") && !safeLocalResponseEvents.has(event.type)
+      && !protocolControlEvent(event) && !compactionProgress;
     if (nonLocalItem || nonLocalResponseEvent) {
       job.record.recoveryReconciliationRequired = true;
     }
@@ -1352,7 +1388,9 @@ export function createIncrementalResponsesTransport(options = {}) {
       if (["error", "response.failed"].includes(event.type)
         || event.type === "response.incomplete" && !acknowledgedInterrupt) return sse;
       if (isNativeReasoningProgressEvent(event)) return sse;
-      if (deferrableNativeOutput(event)) {
+      if (deferrableNativeOutput(event, compactionProgress)) {
+        if (compactionProgress && job.compactionProgressBuffered) return null;
+        if (compactionProgress) job.compactionProgressBuffered = true;
         (job.deferredOutput ??= []).push(sse);
         job.deferredOutputBytes = (job.deferredOutputBytes ?? 0) + Buffer.byteLength(sse);
         return null;
@@ -1817,7 +1855,8 @@ export function createIncrementalResponsesTransport(options = {}) {
   }
 
   function createRequestClient({ sessionKey, turnId, operationId, payload, fullInput, recoveryResponseId, url, headers, onPreparationProgress, onPacketSending, onUploadProgress, onDrainReconciliationRequired,
-    retryWithoutOutput = false, nativeWebSocket = false, atomicUntilVisibleOutput = false, allowInterruptedContextRebuild = false, reasoningProgressBudget } = {}) {
+    retryWithoutOutput = false, nativeWebSocket = false, atomicUntilVisibleOutput = false, allowInterruptedContextRebuild = false,
+    compactionRequest = false, reasoningProgressBudget } = {}) {
     let currentRecord;
     let canonicalRecord;
     return {
@@ -1989,14 +2028,9 @@ export function createIncrementalResponsesTransport(options = {}) {
                 session.receiving.add(job);
               }
             }
-            if (job.nativeWebSocket && job.payload && !job.validationError && job.payload.generate !== false && isNativeCompaction(job.payload, job.headers)) {
-              job.compactionDeadline = performance.now() + compactionAttemptTimeoutMs;
-              job.compactionTimer = setTimeout(() => {
-                if (job.settled) return;
-                if (job.session?.active === job) failConnection(job.session, "WS_TERMINAL_TIMEOUT");
-                else settle(job, "WS_TERMINAL_TIMEOUT");
-              }, compactionAttemptTimeoutMs);
-              job.compactionTimer.unref?.();
+            if (job.nativeWebSocket && job.payload && !job.validationError && job.payload.generate !== false
+              && (compactionRequest || isNativeCompaction(job.payload, job.headers))) {
+              armCompactionDeadline(job);
             }
           } catch {
             job.payload = null;

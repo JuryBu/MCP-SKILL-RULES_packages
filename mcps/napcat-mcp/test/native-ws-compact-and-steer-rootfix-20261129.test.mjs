@@ -26,9 +26,12 @@ async function startWsProxyFixture(context, {
   nativeWebSocketEnabled = true,
   managedRecovery = true,
   managedRetryBaseMs = 20,
+  maxNetworkRetries,
   nativeWsRetryOptions = { delayMs: 20, slowDelayMs: 5 },
   interruptTimeoutMs = 1500,
   interruptHandoffTimeoutMs = 2500,
+  compactionAttemptTimeoutMs,
+  transportResponseTimeoutMs = 5000,
 } = {}) {
   const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await once(upstream, "listening");
@@ -56,9 +59,10 @@ async function startWsProxyFixture(context, {
   const wsUrl = `ws://127.0.0.1:${upstream.address().port}/v1/responses`;
   const httpOrigin = `http://127.0.0.1:${upstream.address().port}`;
   const transport = createIncrementalResponsesTransport({
-    responseTimeoutMs: 5000,
+    responseTimeoutMs: transportResponseTimeoutMs,
     interruptTimeoutMs,
     interruptHandoffTimeoutMs,
+    compactionAttemptTimeoutMs,
   });
 
   const proxy = createCodexModelStreamProxy({
@@ -70,6 +74,7 @@ async function startWsProxyFixture(context, {
     ...(nativeWsRetryOptions ? { nativeWsRetryOptions } : {}),
     managedRecovery,
     managedRetryBaseMs,
+    maxNetworkRetries,
     firstProgressTimeoutMs: 5000,
     progressIdleTimeoutMs: 5000,
     onEvent: event => events.push(event),
@@ -279,7 +284,144 @@ test("Case 2: native WS compaction terminated (1006) after output_item.done or f
   }
 });
 
-test("Case 3: HTTP + real incrementalTransport turn/steer cancel after response.created never locks ledger or emits proxy_operation_recovery_protected", async context => {
+test("native compaction progress permits the same peer to reconnect past sixteen disconnects", { timeout: 20000 }, async context => {
+  const metadata = { thread_id: "compact-native-progress", turn_id: "turn-1", request_kind: "compaction" };
+  const state = await startWsProxyFixture(context, {
+    managedRetryBaseMs: 10,
+    onUpstreamMessage({ socket, callIndex, isInterrupt }) {
+      if (isInterrupt) return;
+      const responseId = `resp_compact_progress_${callIndex}`;
+      const item = { type: "compaction_summary", id: `cmp_progress_${callIndex}`, encrypted_content: "opaque-final" };
+      const progressItemId = `cmp_control_${callIndex}`;
+      sendJson(socket, { type: "response.created", sequence_number: 0, response: { id: responseId, status: "in_progress", output: [] } });
+      sendJson(socket, { type: "response.in_progress", sequence_number: 1, response: { id: responseId, status: "in_progress", output: [] } });
+      sendJson(socket, { type: "response.compaction.compacting", sequence_number: 2, output_index: 0, item_id: progressItemId,
+        stream_id: "fixture-stream", event_id: `fixture-event-${callIndex}`, obfuscation: "noise", agent: { agent_name: "compactor" },
+        ...(callIndex % 2 ? { response_id: responseId } : {}) });
+      sendJson(socket, { type: "response.compaction.compacting", sequence_number: 3, output_index: 0, item_id: progressItemId });
+      if (callIndex < 17) {
+        setTimeout(() => socket.terminate(), 8);
+        return;
+      }
+      sendJson(socket, { type: "response.output_item.added", sequence_number: 4, output_index: 0, item: { type: item.type, id: item.id } });
+      sendJson(socket, { type: "response.output_item.done", sequence_number: 5, output_index: 0, item });
+      sendJson(socket, { type: "response.completed", sequence_number: 6, response: { id: responseId, status: "completed", output: [item] } });
+    },
+  });
+  const client = await state.connectNative(metadata);
+  sendJson(client.socket, { type: "response.create", generate: true, model: "fixture-model", store: false,
+    input: [userMsg("history")], client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } });
+  await until(() => client.received.some(event => ["error", "response.failed", "response.completed"].includes(event.type)),
+    16000, "compaction after continuing reconnect");
+  assert.equal(client.received.at(-1).type, "response.completed");
+  assert.equal(client.received.at(-1).response.output[0].encrypted_content, "opaque-final");
+  assert.equal(client.received.filter(event => event.type === "response.created").length, 1);
+  assert.equal(client.received.filter(event => event.type === "response.in_progress").length, 1);
+  assert.equal(client.received.filter(event => event.type === "response.compaction.compacting").length, 1);
+  assert.deepEqual(client.received.map(event => event.sequence_number), [0, 1, 2, 3, 4, 5]);
+  assert.notEqual(client.received.find(event => event.type === "response.compaction.compacting").item_id,
+    client.received.at(-1).response.output[0].id);
+  assert.equal(state.upstreamCalls.length, 18);
+  assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
+});
+
+for (const protection of ["embedded_item", "embedded_output", "unknown_field", "nested_agent_payload", "mistyped_stream_id", "store_requested"]) {
+  test(`compaction progress cannot relax replay protection for ${protection}`, async context => {
+    const metadata = { thread_id: `compact-native-progress-${protection}`, turn_id: "turn-1", request_kind: "compaction" };
+    const state = await startWsProxyFixture(context, {
+      onUpstreamMessage({ socket, isInterrupt }) {
+        if (isInterrupt) return;
+        const responseId = `resp_progress_${protection}`;
+        sendJson(socket, { type: "response.created", response: { id: responseId, status: "in_progress", output: [] } });
+        const event = { type: "response.compaction.compacting", sequence_number: 1, output_index: 0, item_id: "cmp-fixture" };
+        if (protection === "embedded_item") event.item = { id: "tool-fixture", type: "mcp_call", status: "in_progress" };
+        if (protection === "embedded_output") event.response = { id: responseId, output: [{ type: "message", content: "not progress" }] };
+        if (protection === "unknown_field") event.delta = "not progress";
+        if (protection === "nested_agent_payload") event.agent = { agent_name: "fixture", input: "not progress" };
+        if (protection === "mistyped_stream_id") event.stream_id = ["fixture"];
+        sendJson(socket, event);
+        setTimeout(() => socket.terminate(), 8);
+      },
+    });
+    const client = await state.connectNative(metadata);
+    sendJson(client.socket, { type: "response.create", generate: true, model: "fixture-model", store: protection === "store_requested",
+      input: [userMsg("history")], client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } });
+    await until(() => client.received.some(event => event.type === "error") && state.proxy.status().activeRequests === 0);
+    assert.equal(state.upstreamCalls.length, 1);
+    assert.equal(state.proxy.status().operationLedger.protectedOperations, 1);
+    assert.equal(client.received.some(event => event.type === "response.completed"), false);
+  });
+}
+
+test("an explicit proxy network retry limit applies to compaction", async context => {
+  assert.throws(() => createCodexModelStreamProxy({ maxNetworkRetries: 0 }), /maxNetworkRetries/u);
+  const metadata = { thread_id: "compact-retry-limit", turn_id: "turn-1", request_kind: "compaction" };
+  const state = await startWsProxyFixture(context, {
+    maxNetworkRetries: 2,
+    managedRetryBaseMs: 10,
+    onUpstreamMessage({ socket, callIndex, isInterrupt }) {
+      if (isInterrupt) return;
+      sendJson(socket, { type: "response.created", response: { id: `resp_limit_${callIndex}`, status: "in_progress", output: [] } });
+      sendJson(socket, { type: "response.compaction.compacting", sequence_number: 1, output_index: 0, item_id: "cmp-limit" });
+      setTimeout(() => socket.terminate(), 8);
+    },
+  });
+  const client = await state.connectNative(metadata);
+  sendJson(client.socket, { type: "response.create", model: "fixture-model", store: false,
+    input: [userMsg("history")], client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } });
+  await until(() => state.upstreamCalls.length >= 3 && state.proxy.status().activeRequests === 0, 3000, "explicit retry budget exhausted");
+  assert.equal(state.upstreamCalls.length, 3);
+  assert.equal(client.received.some(event => event.type === "response.completed"), false);
+});
+
+test("cancelling a compaction during reconnect prevents another request", async context => {
+  const metadata = { thread_id: "compact-progress-cancel", turn_id: "turn-1", request_kind: "compaction" };
+  const state = await startWsProxyFixture(context, {
+    managedRetryBaseMs: 160,
+    onUpstreamMessage({ socket, isInterrupt }) {
+      if (isInterrupt) return;
+      sendJson(socket, { type: "response.created", response: { id: "resp_cancel_progress", status: "in_progress", output: [] } });
+      sendJson(socket, { type: "response.compaction.compacting", sequence_number: 1, output_index: 0, item_id: "cmp_cancel" });
+      setTimeout(() => socket.terminate(), 8);
+    },
+  });
+  const client = await state.connectNative(metadata);
+  sendJson(client.socket, { type: "response.create", generate: true, model: "fixture-model", store: false,
+    input: [userMsg("history")], client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } });
+  await until(() => state.events.some(event => event.type === "model_recovery_state"
+    && event.phase === "waiting" && event.retryAction === "reconnect"));
+  state.proxy.cancelNativeTurn({ threadId: metadata.thread_id, turnId: metadata.turn_id });
+  await until(() => state.proxy.status().activeRequests === 0);
+  await pause(210);
+  assert.equal(state.upstreamCalls.length, 1);
+  assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
+});
+
+test("compaction progress does not restart a compaction whose hard deadline expired", async context => {
+  const metadata = { thread_id: "compact-progress-hard-deadline", turn_id: "turn-1", request_kind: "compaction" };
+  const state = await startWsProxyFixture(context, {
+    compactionAttemptTimeoutMs: 150,
+    onUpstreamMessage({ socket, isInterrupt }) {
+      if (isInterrupt) return;
+      sendJson(socket, { type: "response.created", response: { id: "resp_progress_deadline", status: "in_progress", output: [] } });
+      let sequenceNumber = 1;
+      const timer = setInterval(() => sendJson(socket, { type: "response.compaction.compacting", sequence_number: sequenceNumber++,
+        output_index: 0, item_id: "cmp_deadline" }), 18);
+      socket.once("close", () => clearInterval(timer));
+    },
+  });
+  const client = await state.connectNative(metadata);
+  sendJson(client.socket, { type: "response.create", generate: true, model: "fixture-model", store: false,
+    input: [userMsg("history")], client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } });
+  await until(() => client.received.some(event => event.type === "error") && state.proxy.status().activeRequests === 0);
+  await pause(60);
+  assert.equal(state.upstreamCalls.length, 1);
+  assert.equal(client.received.some(event => event.type === "response.completed"), false);
+  assert.ok(state.events.some(event => event.type === "native_ws_failure_diagnostic"
+    && event.rawCode === "WS_TERMINAL_TIMEOUT" && event.retryableWithoutDelivery === false));
+});
+
+async function assertHttpWsCancellationCanSteer(context, automaticCompaction) {
   const metadata = { thread_id: "steer-http-ws-thread", turn_id: "steer-http-ws-turn", request_kind: "turn" };
   const state = await startWsProxyFixture(context, {
     onUpstreamMessage({ socket, packet, callIndex, isInterrupt }) {
@@ -296,7 +438,11 @@ test("Case 3: HTTP + real incrementalTransport turn/steer cancel after response.
       sendJson(socket, { type: "response.created", response: { id: responseId, status: "in_progress", output: [] } });
       sendJson(socket, { type: "response.in_progress", response: { id: responseId, status: "in_progress", output: [] } });
       sendJson(socket, { type: "codex.rate_limits", rate_limits: { primary: 50 } });
-      if (callIndex === 0) return;
+      if (callIndex === 0) {
+        if (automaticCompaction) sendJson(socket, { type: "response.compaction.compacting",
+          sequence_number: 2, output_index: 0, item_id: "auto_compaction_before_cancel" });
+        return;
+      }
       sendJson(socket, { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_ok", role: "assistant", status: "in_progress", content: [] } });
       sendJson(socket, { type: "response.output_text.delta", item_id: "msg_ok", output_index: 0, content_index: 0, delta: "steer accepted cleanly" });
       sendJson(socket, {
@@ -312,7 +458,8 @@ test("Case 3: HTTP + real incrementalTransport turn/steer cancel after response.
   });
 
   const first = state.postHttp({ model: "fixture-model", stream: true, input: [userMsg("initial prompt")] }, metadata);
-  await until(() => state.upstreamCalls.length === 1 && first.bodyText.includes("response.in_progress"), 4000, "first request reached in_progress");
+  const firstProgressType = automaticCompaction ? "response.compaction.compacting" : "response.in_progress";
+  await until(() => state.upstreamCalls.length === 1 && first.bodyText.includes(firstProgressType), 4000, "first request reached its expected progress frame");
 
   first.req.destroy();
   await first.done;
@@ -331,6 +478,46 @@ test("Case 3: HTTP + real incrementalTransport turn/steer cancel after response.
   assert.doesNotMatch(secondResult.bodyText, /msg_proxy_|proxy_operation_recovery_protected|上游结果尚未核实|先前请求的恢复记录已保留/);
   assert.equal(state.upstreamCalls.length, 2);
   assert.equal(state.upstreamInterrupts.length, 1);
+  assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
+}
+
+test("Case 3: HTTP + real incrementalTransport turn/steer cancel after response.created never locks ledger or emits proxy_operation_recovery_protected",
+  context => assertHttpWsCancellationCanSteer(context, false));
+
+test("HTTP-to-WebSocket can cancel an ordinary turn after automatic compaction progress without locking its ledger",
+  context => assertHttpWsCancellationCanSteer(context, true));
+
+test("ordinary native WebSocket automatic compaction waits for a differently identified assistant item", async context => {
+  const metadata = { thread_id: "ordinary-auto-compact-ws", turn_id: "turn-1", request_kind: "turn" };
+  const text = "first actual output after automatic compaction";
+  let finishTimer;
+  context.after(() => clearTimeout(finishTimer));
+  const state = await startWsProxyFixture(context, {
+    transportResponseTimeoutMs: 220, compactionAttemptTimeoutMs: 1400,
+    onUpstreamMessage({ socket, isInterrupt }) {
+      if (isInterrupt) return;
+      const response = { id: "auto-compact-response", status: "in_progress", output: [] };
+      sendJson(socket, { type: "response.created", sequence_number: 0, response });
+      sendJson(socket, { type: "response.compaction.compacting", sequence_number: 1, output_index: 0, item_id: "automatic-progress-placeholder" });
+      finishTimer = setTimeout(() => {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        const item = { type: "message", id: "ordinary-final-item", role: "assistant", status: "completed",
+          content: [{ type: "output_text", text }] };
+        sendJson(socket, { type: "response.output_item.added", sequence_number: 2, output_index: 0,
+          item: { ...item, status: "in_progress", content: [] } });
+        sendJson(socket, { type: "response.output_item.done", sequence_number: 3, output_index: 0, item });
+        sendJson(socket, { type: "response.completed", sequence_number: 4, response: { ...response, status: "completed", output: [item] } });
+      }, 430);
+    },
+  });
+  const client = await state.connectNative(metadata);
+  sendJson(client.socket, { type: "response.create", model: "fixture-model", store: false,
+    input: [userMsg("history")], client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } });
+  await until(() => client.received.some(event => ["response.completed", "response.failed", "error"].includes(event.type)));
+  const terminal = client.received.at(-1);
+  assert.equal(terminal.type, "response.completed");
+  assert.equal(terminal.response.output[0]?.content[0]?.text, text);
+  assert.equal(state.upstreamCalls.length, 1);
   assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
 });
 
@@ -728,11 +915,12 @@ test("Case 8 (B-P0-2 red-team TOCTOU): in-flight hosted tool arriving during can
   assert.match(third.bodyText, /先前请求的恢复记录已保留/);
 });
 
-test("Case 9 (A-P0-2 & A-P1-2): HTTP sampling_sse compaction cancel/disconnect, buffered compaction cancel, and holdingToolDone cancel never deadlock turn", async context => {
+test("Case 9: a new HTTP stream can retry progress only, but cannot replay published output or stored work", async context => {
   // 9a: HTTP sampling_sse compaction disconnect + cancel
   {
     const upstreamCalls = [];
     const sockets = new Set();
+    let interruptedOutput = null;
     const upstream = http.createServer((req, res) => {
       const chunks = [];
       req.on("data", c => chunks.push(c));
@@ -747,8 +935,10 @@ test("Case 9 (A-P0-2 & A-P1-2): HTTP sampling_sse compaction cancel/disconnect, 
         }
         res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
         res.write(`data: ${JSON.stringify({ type: "response.created", response: { id: `cmp_sse_${idx}`, status: "in_progress", output: [] } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: "response.compaction.compacting", sequence_number: 1, output_index: 0, item_id: "cmp_item_1" })}\n\n`);
         res.write(`data: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "compaction", id: "cmp_item_1" } })}\n\n`);
         if (idx === 0) {
+          if (interruptedOutput) res.write(`data: ${JSON.stringify(interruptedOutput)}\n\n`);
           setTimeout(() => res.socket?.destroy(), 15);
           return;
         }
@@ -783,11 +973,46 @@ test("Case 9 (A-P0-2 & A-P1-2): HTTP sampling_sse compaction cancel/disconnect, 
     };
     try {
       const mdSse = { thread_id: "http-sse-compact", turn_id: "t1", request_kind: "compaction" };
-      const r1 = await post("/v1/responses", { model: "fixture-model", stream: true, input: [userMsg("hist")] }, mdSse).done;
-      assert.equal(proxy.status().operationLedger.protectedOperations, 0, "sampling_sse compaction disconnect must not lock ledger");
-      const r2 = await post("/v1/responses", { model: "fixture-model", stream: true, input: [userMsg("hist")] }, mdSse).done;
+      const compaction = { model: "fixture-model", stream: true, store: false, input: [userMsg("hist")] };
+      const r1 = await post("/v1/responses", compaction, mdSse).done;
+      assert.equal(upstreamCalls.length, 1, "a stream with emitted frames must not automatically repeat the upstream request");
+      assert.equal((r1.text.match(/"type":"response\.created"/gu) ?? []).length, 1);
+      assert.match(r1.text, /response\.compaction\.compacting/u);
+      assert.doesNotMatch(r1.text, /"type":"response\.completed"/u);
+      assert.equal(proxy.status().operationLedger.protectedOperations, 0);
+      const r2 = await post("/v1/responses", compaction, mdSse).done;
       assert.match(r2.text, /sse_compact_ok/);
       assert.doesNotMatch(r2.text, /上游结果尚未核实|先前请求的恢复记录已保留/);
+      assert.equal(upstreamCalls.length, 2);
+
+      const partialItem = { type: "compaction", id: "cmp_partial", encrypted_content: "published-encrypted-output" };
+      const protectedCases = [
+        { name: "output-done", event: { type: "response.output_item.done", output_index: 0, item: partialItem } },
+        { name: "output-published-early", event: { type: "response.output_item.added", output_index: 0, item: partialItem } },
+        { name: "published-text-done", event: { type: "response.output_text.done", item_id: "published-item", output_index: 0,
+          content_index: 0, text: "completed text frame" } },
+        { name: "nonlocal-progress-payload", event: { type: "response.compaction.compacting", sequence_number: 4, output_index: 0,
+          item_id: "cmp_pretend", item: { type: "mcp_call", id: "tool-payload" } } },
+        { name: "store-requested", event: null, store: true },
+      ];
+      for (const fixture of protectedCases) {
+        upstreamCalls.length = 0;
+        interruptedOutput = fixture.event;
+        const metadata = { ...mdSse, thread_id: `http-compact-${fixture.name}` };
+        const payload = { ...compaction, store: fixture.store === true };
+        const before = proxy.status().operationLedger.protectedOperations;
+        const first = await post("/v1/responses", payload, metadata).done;
+        if (fixture.event?.item?.encrypted_content) assert.match(first.text, /published-encrypted-output/u);
+        assert.equal(upstreamCalls.length, 1, fixture.name);
+        assert.equal(proxy.status().operationLedger.protectedOperations, before + 1, fixture.name);
+        const repeated = await post("/v1/responses", payload, metadata).done;
+        assert.match(repeated.text, /上游结果尚未核实/u, fixture.name);
+        assert.equal(upstreamCalls.length, 1, fixture.name);
+        const next = await post("/v1/responses", compaction, { ...metadata, turn_id: "t2" }).done;
+        assert.match(next.text, /sse_compact_ok/u, fixture.name);
+        assert.equal(upstreamCalls.length, 2, fixture.name);
+      }
+      const protectedBeforeCancel = proxy.status().operationLedger.protectedOperations;
 
       // 9b: buffered /v1/responses/compact downstream cancel
       upstreamCalls.length = 0;
@@ -797,7 +1022,8 @@ test("Case 9 (A-P0-2 & A-P1-2): HTTP sampling_sse compaction cancel/disconnect, 
       b1.req.destroy();
       await b1.done;
       await until(() => proxy.status().activeRequests === 0, 4000, "buffered compact cancelled");
-      assert.equal(proxy.status().operationLedger.protectedOperations, 0, "buffered compaction downstream cancel must not lock ledger");
+      assert.equal(proxy.status().operationLedger.protectedOperations, protectedBeforeCancel,
+        "buffered compaction downstream cancel must not add an unresolved operation");
       const b2 = await post("/v1/responses/compact", { model: "fixture-model", input: [userMsg("hist")] }, mdBuf).done;
       assert.equal(b2.statusCode, 200);
       assert.match(b2.text, /buf_ok/);
@@ -847,6 +1073,143 @@ test("Case 9 (A-P0-2 & A-P1-2): HTTP sampling_sse compaction cancel/disconnect, 
     assert.doesNotMatch(second.bodyText, /先前请求的恢复记录已保留/);
   }
 });
+
+test("HTTP automatic compaction progress switches an ordinary turn to the compaction budget", async context => {
+  const events = [];
+  let completeTimer;
+  const upstream = http.createServer((request, response) => {
+    request.resume();
+    request.once("end", () => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write(`data: ${JSON.stringify({ type: "response.compaction.compacting", sequence_number: 0,
+        output_index: 0, item_id: "auto-progress", stream_id: "auto-stream" })}\n\n`);
+      completeTimer = setTimeout(() => {
+        const item = { type: "message", role: "assistant", id: "real-ordinary", status: "completed",
+          content: [{ type: "output_text", text: "ordinary-after-automatic-compaction" }] };
+        response.end(`data: ${JSON.stringify({ type: "response.completed", sequence_number: 1,
+          response: { id: "auto-response", status: "completed", output: [item] } })}\n\n`);
+      }, 375);
+    });
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const proxy = createCodexModelStreamProxy({ port: 0, upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`,
+    managedRecovery: true, firstProgressTimeoutMs: 200, progressIdleTimeoutMs: 100, compactionAttemptTimeoutMs: 10000,
+    onEvent: event => events.push(event) });
+  context.after(async () => {
+    clearTimeout(completeTimer);
+    await proxy.stop();
+    upstream.closeAllConnections();
+    await new Promise(resolve => upstream.close(resolve));
+  });
+  const status = await proxy.start();
+  const response = await fetch(`http://127.0.0.1:${status.port}/v1/responses`, { method: "POST",
+    headers: { "content-type": "application/json", accept: "text/event-stream", "x-codex-turn-metadata": JSON.stringify({
+      thread_id: "http-auto-compaction", turn_id: "ordinary", request_kind: "turn",
+    }) }, body: JSON.stringify({ model: "fixture-model", stream: true, store: false, input: [userMsg("history")] }) });
+  const body = await response.text();
+  assert.match(body, /"type":"response\.compaction\.compacting"/u);
+  assert.match(body, /ordinary-after-automatic-compaction/u);
+  assert.doesNotMatch(body, /"type":"response\.failed"/u);
+  assert.equal(events.filter(event => event.type === "compaction_control_passthrough").length, 1);
+  assert.equal(proxy.status().operationLedger.protectedOperations, 0);
+});
+
+test("a direct HTTP compaction hard deadline never starts a second upstream attempt", { timeout: 15000 }, async context => {
+  let upstreamCalls = 0;
+  const events = [];
+  const upstream = http.createServer(request => {
+    upstreamCalls += 1;
+    request.resume();
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const proxy = createCodexModelStreamProxy({ port: 0, upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`,
+    managedRecovery: true, managedRetryBaseMs: 10, compactionAttemptTimeoutMs: 10000, onEvent: event => events.push(event) });
+  context.after(async () => {
+    await proxy.stop();
+    upstream.closeAllConnections();
+    await new Promise(resolve => upstream.close(resolve));
+  });
+  const status = await proxy.start();
+  const response = await fetch(`http://127.0.0.1:${status.port}/v1/responses`, { method: "POST",
+    headers: { "content-type": "application/json", accept: "text/event-stream", "x-codex-turn-metadata": JSON.stringify({
+      thread_id: "http-deadline-compaction", turn_id: "deadline", request_kind: "compaction",
+    }) }, body: JSON.stringify({ model: "fixture-model", stream: true, store: false, input: [userMsg("history")] }) });
+  const body = await response.text();
+  assert.equal(upstreamCalls, 1);
+  assert.match(body, /"type":"response\.failed"/u);
+  assert.doesNotMatch(body, /"type":"response\.completed"/u);
+  assert.ok(events.some(event => event.reason === "COMPACTION_CONTROL_TIMEOUT"));
+});
+
+async function assertSourceHttpDoesNotReplayPublishedCompaction(context, includeCreated) {
+  const opaqueItem = { id: "source-compact-item", type: "compaction", encrypted_content: "fixture-opaque" };
+  const attemptEvents = [];
+  const received = [];
+  let upstreamCalls = 0;
+  let firstResponse;
+  const writeFrame = (response, event) => response.write(`data: ${JSON.stringify(event)}\n\n`);
+  const upstream = http.createServer((request, response) => {
+    const attempt = ++upstreamCalls;
+    const responseId = `source-compaction-${attempt}`;
+    request.resume();
+    request.once("end", () => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      if (includeCreated) writeFrame(response, { type: "response.created", response: { id: responseId, status: "in_progress", output: [] } });
+      writeFrame(response, { type: "response.output_item.done", output_index: 0, item: opaqueItem });
+      if (attempt === 1) firstResponse = response;
+      else response.end(`data: ${JSON.stringify({ type: "response.completed",
+        response: { id: responseId, status: "completed", output: [opaqueItem] } })}\n\n`);
+    });
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const origin = `http://127.0.0.1:${upstream.address().port}`;
+  const transport = createIncrementalResponsesTransport({ maxMessageBytes: 16384 });
+  const proxy = createCodexModelStreamProxy({
+    port: 0, upstreamOrigin: origin, incrementalTransport: transport,
+    incrementalUpstreamUrl: origin.replace(/^http:/u, "ws:") + "/v1/responses",
+    maxBufferedRequestBytes: 1024 * 1024, nativeWebSocketEnabled: true, managedRecovery: true, managedRetryBaseMs: 10,
+    onEvent: event => { if (event.type === "native_http_attempt_started") attemptEvents.push(event); },
+  });
+  let peer;
+  context.after(async () => {
+    peer?.terminate();
+    await proxy.stop();
+    transport.close();
+    upstream.closeAllConnections();
+    await new Promise(resolve => upstream.close(resolve));
+  });
+  const status = await proxy.start();
+  const metadata = { thread_id: "source-http-compaction", turn_id: "already-delivered", request_kind: "compaction" };
+  peer = new WebSocket(`ws://127.0.0.1:${status.port}/v1/responses`, {
+    headers: { "x-codex-turn-metadata": JSON.stringify(metadata) },
+  });
+  peer.on("message", bytes => received.push(JSON.parse(bytes.toString())));
+  peer.on("error", () => {});
+  await once(peer, "open");
+  sendJson(peer, { type: "response.create", model: "fixture-model", stream: true, store: false,
+    client_metadata: { thread_id: metadata.thread_id, "x-codex-turn-metadata": JSON.stringify(metadata) },
+    input: [userMsg("x".repeat(2 * 1024 * 1024))] });
+  await until(() => received.some(event => event.type === "response.output_item.done" && event.item?.id === opaqueItem.id),
+    4000, "partial HTTP compaction is on the client wire");
+  firstResponse.destroy();
+  await until(() => peer.readyState === WebSocket.CLOSED || received.some(event => ["error", "response.failed", "response.completed"].includes(event.type)),
+    4000, "HTTP attempt settles");
+  assert.equal(upstreamCalls, 1);
+  assert.equal(attemptEvents.length, 1);
+  assert.equal(received.filter(event => event.type === "response.created").length, includeCreated ? 1 : 0);
+  assert.deepEqual(received.filter(event => event.type === "response.output_item.done").map(event => event.item), [opaqueItem]);
+  assert.equal(received.some(event => event.type === "response.completed"), false);
+  assert.equal(proxy.status().operationLedger.protectedOperations, 1);
+}
+
+test("native source HTTP does not replay a compaction item already delivered over the client WebSocket", { timeout: 10000 },
+  context => assertSourceHttpDoesNotReplayPublishedCompaction(context, true));
+
+test("native source HTTP does not replay a published compaction item without a created frame or response ID", { timeout: 10000 },
+  context => assertSourceHttpDoesNotReplayPublishedCompaction(context, false));
 
 test("Case 10 (B-P1-1): silent upstream ignoring response.interrupt on 0-output cancelled request expires at interruptTimeoutMs instead of stalling 30s handoff budget", async context => {
   const metadata = { thread_id: "silent-drain-thread", turn_id: "silent-drain-turn", request_kind: "turn" };

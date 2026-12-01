@@ -12,7 +12,7 @@ import { registerRootSourcePayload, rootSourcePayload, isRootInputProjection, re
 import { classifyModelFailure, isKnownIncompleteResponse, modelRecoveryAction } from "./model-failure-policy.mjs";
 import { createStreamRecovery, waitForRecoveryAction } from "./codex-stream-recovery.mjs";
 import { INTERNAL_MEMORY_CONNECTION_HEADER, takeInternalMemoryConnectionHeader } from "./internal-memory-request-authority.mjs";
-import { nativeEventCommitsOutput } from "./incremental-responses-transport.mjs";
+import { isCompactionProgressEvent, nativeEventCommitsOutput } from "./incremental-responses-transport.mjs";
 import { createNativeReasoningProgressForwarder, isNativeReasoningProgressEvent } from "./reasoning-progress.mjs";
 
 const require = createRequire(import.meta.url);
@@ -175,10 +175,11 @@ const safeLocalBridgeResponseEvents = new Set([
   "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
   "response.interrupt.accepted", "response.output_item.interrupted",
 ]);
-function isNonLocalSideEffectEvent(event) {
+function isNonLocalSideEffectEvent(event, compactionProgress) {
   if (!event || typeof event !== "object") return false;
   if (event.item && typeof event.item === "object" && !safeLocalBridgeItemTypes.has(event.item.type)) return true;
-  if (typeof event.type === "string" && event.type.startsWith("response.") && !safeLocalBridgeResponseEvents.has(event.type) && !/(?:^|\.)(?:metadata|rate_limits?)$/u.test(event.type)) return true;
+  if (typeof event.type === "string" && event.type.startsWith("response.") && !safeLocalBridgeResponseEvents.has(event.type)
+    && !/(?:^|\.)(?:metadata|rate_limits?)$/u.test(event.type) && !compactionProgress) return true;
   if (Array.isArray(event.response?.output) && event.response.output.some(item => item && !safeLocalBridgeItemTypes.has(item.type))) return true;
   return false;
 }
@@ -665,7 +666,8 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
   isClosing, onEvent = noop, maxPayload, maxConnections, admissionWaitingByteLimit, reserveAdmissionBytes, maxEventBytes = 32 * 1024 * 1024,
   onPacketSending, onPreparationProgress, onUploadProgress, onRequestStart = noop, onRequestEnd = noop, onToolDone = noop,
   onConnectionClosed = noop, nativeWsRetryOptions, getOperation = () => null, onRecoveryState = noop,
-  managedRecovery = false, managedRetryBaseMs = 5000, recoveryWaitLimitMs = 300000, maxNetworkRetries = 16, executeHttpAttempt, prepareBodySource }) {
+  managedRecovery = false, managedRetryBaseMs = 5000, recoveryWaitLimitMs = 300000, maxNetworkRetries, executeHttpAttempt, prepareBodySource }) {
+  const continuousCompactionRecovery = managedRecovery && (maxNetworkRetries == null || maxNetworkRetries === Infinity);
   const effectiveMaxNetworkRetries = Number.isSafeInteger(maxNetworkRetries) && maxNetworkRetries >= 1 ? maxNetworkRetries : 16;
   const jobs = new Set();
   const sourceCleanups = new Set();
@@ -721,20 +723,20 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         try { onRecoveryState({ ...job.recoveryWait }); }
         catch { emit("recovery_state_observer_failed", { operationId: job.operationId }); }
       };
-      const mapClientResponse = (job, raw) => {
+      const mapClientResponse = (job, raw, countSequence) => {
         const responseId = raw.response?.id ?? raw.response_id;
         if (typeof responseId === "string") {
           job.upstreamResponseId = responseId;
           job.publicResponseId ??= responseId;
         }
         if (!job.networkRetry && !job.capacityRetry) {
-          if (Number.isSafeInteger(raw.sequence_number)) job.clientSequence = Math.max(job.clientSequence, raw.sequence_number);
+          if (countSequence && Number.isSafeInteger(raw.sequence_number)) job.clientSequence = Math.max(job.clientSequence, raw.sequence_number);
           return raw;
         }
         const event = structuredClone(raw);
         if (event.response?.id !== undefined) event.response.id = job.publicResponseId;
         if (event.response_id !== undefined) event.response_id = job.publicResponseId;
-        if (/^response\./u.test(event.type ?? "")) event.sequence_number = ++job.clientSequence;
+        if (countSequence && /^response\./u.test(event.type ?? "")) event.sequence_number = ++job.clientSequence;
         return event;
       };
       const replayAllowed = (operation, job) => Boolean(operation) && !job.progressObserved && !job.deliveredExecutableToolDone
@@ -868,9 +870,11 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           || failureEvent.type === "response.failed" && failureEvent.response?.status === "failed")
           && (failureEvent.response?.output === undefined
             || Array.isArray(failureEvent.response.output) && failureEvent.response.output.length === 0);
+        const httpOutputCommitted = job.createdDelivered || outcome.deliveredResponseCreated
+          || outcome.deliveredCompactionOutput || job.deliveredItems.size > 0;
         const sourceCompactionReplay = job.compacting && job.prepared?.sourceBased === true
-          && job.metadata?.request_kind === "compaction" && !job.createdDelivered && !job.progressObserved
-          && !job.deliveredExecutableToolDone && job.deliveredItems.size === 0 && failureWithoutOutput && !outcome.progressObserved
+          && job.metadata?.request_kind === "compaction" && !httpOutputCommitted && !job.progressObserved
+          && !job.deliveredExecutableToolDone && failureWithoutOutput && !outcome.progressObserved
           && outcome.transportRetryWithoutOutput !== false && outcome.transportReconciliationRequired !== true
           && !outcome.deliveredExecutableToolDone && outcome.failure?.category !== "capacity";
         const cancelledCleanHttp = outcome.kind === "cancelled" && !outcome.sawNonLocalSideEffect
@@ -878,6 +882,8 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           && !outcome.sawExecutableToolDone && !outcome.holdingToolDone && job.storeRequested !== true;
         const compactionHttpTransient = job.compacting && outcome.kind !== "completed"
           && ["temporary", "acceptance_unknown"].includes(outcome.policy?.category)
+          && outcome.reason !== "COMPACTION_CONTROL_TIMEOUT"
+          && !httpOutputCommitted
           && !outcome.sawNonLocalSideEffect && !outcome.sawHostedTool && !outcome.sawTool
           && !outcome.deliveredExecutableToolDone && !outcome.sawExecutableToolDone
           && !outcome.holdingToolDone && job.storeRequested !== true;
@@ -1043,7 +1049,8 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             waitForManagedCapacity(job, capacity).catch(nextError => fail(job, nextError));
             return;
           }
-          if (!managedCapacity && job.networkRetryNumber >= effectiveMaxNetworkRetries) {
+          if (!managedCapacity && !(continuousCompactionRecovery && compactionNativeRetry)
+            && job.networkRetryNumber >= effectiveMaxNetworkRetries) {
             job.managedWaiting = false;
             job.waiting = false;
             finishNotice(job, null, "上游连接多次中断，已自动重连仍未恢复，已有信息已保留，请稍后继续。", job.fullInput,
@@ -1088,7 +1095,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           return;
         }
         const skipCompactionFastRestartCooldown = job.compacting && failureOperation?.retryableWithoutDelivery === true
-          && error?.closeCode === 1012;
+          && [1006, 1012].includes(error?.closeCode);
         if (job.attemptStarted !== null && !skipCompactionFastRestartCooldown) {
           retryGate.record({ metadata: job.metadata, error, elapsedMs: performance.now() - job.attemptStarted });
         }
@@ -1485,7 +1492,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             });
             return request;
           } } : createRequestClient({ nativeWebSocket: true, sessionKey, operationId: job.operationId,
-            atomicUntilVisibleOutput: true,
+            atomicUntilVisibleOutput: true, compactionRequest: job.compacting,
             allowInterruptedContextRebuild: managedRecovery && job.ordinaryTurn,
             reasoningProgressBudget: job.reasoningProgress.budget,
             recoveryResponseId: (job.networkRetry || job.capacityRetry) && (job.createdDelivered || job.reasoningProgressObserved)
@@ -1515,8 +1522,11 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                 if (!eventText || eventText === "[DONE]") continue;
                 let event;
                 try { event = JSON.parse(eventText); } catch { return fail(job, { code: "NATIVE_WS_INVALID_EVENT" }); }
-                try { event = job.reasoningProgress.forward(event); }
-                catch (error) { fail(job, error); return; }
+                const compactionProgress = job.generating && isCompactionProgressEvent(event);
+                if (!compactionProgress) {
+                  try { event = job.reasoningProgress.forward(event); }
+                  catch (error) { fail(job, error); return; }
+                }
                 if (!event) continue;
                 const rawResponseId = event.response?.id ?? event.response_id;
                 const observedUpstreamId = typeof rawResponseId === "string" && rawResponseId ? rawResponseId : job.upstreamResponseId;
@@ -1524,7 +1534,11 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                 const observedFailed = !job.httpFallback && event.type === "response.failed"
                   && typeof observedUpstreamId === "string" && event.response?.id === observedUpstreamId
                   && event.response.status === "failed" && Array.isArray(event.response.output);
-                event = mapClientResponse(job, event);
+                const droppedControlFrame = event.type === "response.created" && job.createdDelivered
+                  || job.compacting && (job.networkRetry || job.capacityRetry) && job.inProgressDelivered
+                    && event.type === "response.in_progress" && event.response?.status === "in_progress"
+                    && (event.response.output === undefined || Array.isArray(event.response.output) && event.response.output.length === 0);
+                event = mapClientResponse(job, event, !droppedControlFrame);
                 const executableDone = event.type === "response.output_item.done" && executableNativeTools.has(event.item?.type);
                 const toolFingerprint = executableDone ? recordedNativeToolFingerprint(event.item) : null;
                 if (executableDone && !toolFingerprint) {
@@ -1557,11 +1571,11 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                   job.protocolProgress.toolParameterBytes = Math.min(Number.MAX_SAFE_INTEGER,
                     job.protocolProgress.toolParameterBytes + Buffer.byteLength(doneParam));
                 }
-                if (isNonLocalSideEffectEvent(event)) job.sawNonLocalSideEffect = true;
+                if (isNonLocalSideEffectEvent(event, compactionProgress)) job.sawNonLocalSideEffect = true;
                 if (event.type === "response.output_text.delta" && typeof event.delta === "string" && event.delta.length) {
                   job.protocolProgress.deliveredText = true;
                 }
-                if (!terminalEvent(event) && nativeEventCommitsOutput(event)) {
+                if (!terminalEvent(event) && nativeEventCommitsOutput(event, compactionProgress)) {
                   job.progressObserved = true;
                   job.protocolProgress.firstVisibleEventType ??= typeof event.type === "string" ? event.type.slice(0, 96) : "unknown";
                 }
@@ -1688,8 +1702,9 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                   }
                 }
                 if (peer.readyState === webSocketOpen) {
-                  if (event.type === "response.created" && job.createdDelivered) continue;
+                  if (droppedControlFrame) continue;
                   if (event.type === "response.created") job.createdDelivered = true;
+                  if (event.type === "response.in_progress") job.inProgressDelivered = true;
                   job.recovery.markDelivered(event);
                   if (event.type === "response.output_item.added" && event.item?.type === "message") {
                     job.deliveredItems.set(event.output_index ?? 0, structuredClone(event.item));
