@@ -25,23 +25,66 @@ def run_process(
     timeout: int = 60,
     extra_environment: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    environment = os.environ.copy()
-    environment["PYTHONUTF8"] = "1"
-    environment.update(extra_environment or {})
-    return subprocess.run(
-        arguments,
-        cwd=PACKAGE_ROOT,
-        env=environment,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
+    keys = ("SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "TEMP", "TMP")
+    environment = {name: os.environ[name] for name in keys if name in os.environ}
+    with tempfile.TemporaryDirectory() as data_root:
+        environment.update(
+            PYTHONPATH=str(PACKAGE_ROOT / "src"),
+            PYTHONDONTWRITEBYTECODE="1",
+            PYTHONUTF8="1",
+            USERPROFILE=data_root,
+            HOME=data_root,
+            WECHAT_DOCS_MCP_DATA_ROOT=data_root,
+            CODEX_TOOLKIT_DATA_ROOT=data_root,
+        )
+        environment.update(extra_environment or {})
+        return subprocess.run(
+            arguments,
+            cwd=PACKAGE_ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
 
 
 class ReleaseProbeTests(unittest.TestCase):
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_antigravity_worker_drain_checks_runtime_boolean_without_breaking_v6(self) -> None:
+        script = r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$tokens = $null
+$issues = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:RELEASE_TEST_PS1, [ref]$tokens, [ref]$issues)
+if ($issues.Count) { throw 'release script syntax error' }
+$function = $ast.Find({ param($node)
+  $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-AntigravityWakeIdle'
+}, $true)
+. ([scriptblock]::Create($function.Extent.Text))
+if (-not (Test-AntigravityWakeIdle ([pscustomobject]@{}))) { throw 'v6 must be supported' }
+$state = [pscustomobject]@{ wake_notifiers = [pscustomobject]@{ antigravity = [pscustomobject]@{ worker_active = $true } } }
+if (Test-AntigravityWakeIdle $state) { throw 'busy wake worker accepted' }
+$state.wake_notifiers.antigravity.worker_active = $false
+if (-not (Test-AntigravityWakeIdle $state)) { throw 'idle wake worker rejected' }
+$state.wake_notifiers.antigravity.worker_active = 'unknown'
+try { Test-AntigravityWakeIdle $state; throw 'invalid state was accepted' } catch {
+  if ($_.Exception.Message -ne 'Antigravity wake drain state is unknown') { throw }
+}
+Write-Output 'WAKE_WORKER_DRAIN_CONTRACT_OK'
+exit 0
+"""
+        result = run_process(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+            extra_environment={"RELEASE_TEST_PS1": str(RELEASE_SCRIPT)},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("WAKE_WORKER_DRAIN_CONTRACT_OK", result.stdout)
+
     def test_base64_arguments_preserve_json_property_names(self) -> None:
         encoded = "eyJ0aW1lb3V0Ijo2NS4wLCJmb3JjZV9yZWZyZXNoIjp0cnVlfQ=="
         self.assertEqual(
@@ -137,13 +180,15 @@ class ReleaseProbeTests(unittest.TestCase):
                     "active_wakes_total": 1,
                     "events": 1,
                     "events_total": 1,
+                    "executing_drafts": 0,
                     "expected_legacy_subscriptions": 0,
+                    "host_mode": "native",
                     "pending": 1,
                     "pending_subscriptions": 1,
                     "pending_subscriptions_total": 1,
                     "pending_total": 1,
                     "routes": 1,
-                    "schema_version": 6,
+                    "schema_version": 7,
                     "subscriptions": 2,
                     "subscriptions_total": 2,
                     "wakes": 2,
@@ -260,14 +305,25 @@ class ReleaseProbeTests(unittest.TestCase):
                     str(source),
                 ]
             )
-            self.assertEqual(0, restored.returncode, restored.stderr)
-            self.assertEqual("ok", json.loads(restored.stdout)["integrity"])
+            self.assertNotEqual(0, restored.returncode)
+            self.assertIn("requires an unused destination", restored.stderr)
             connection = sqlite3.connect(source)
             try:
                 route_ids = {row[0] for row in connection.execute("SELECT route_id FROM routes")}
             finally:
                 connection.close()
-            self.assertEqual({"route-backup"}, route_ids)
+            self.assertEqual({"route-backup", "route-after-backup"}, route_ids)
+            recovery = root / "recovery.sqlite3"
+            copied = run_process(
+                [sys.executable, str(PROBE_SCRIPT), "restore-ledger", "--source", str(backup), "--destination", str(recovery)]
+            )
+            self.assertEqual(0, copied.returncode, copied.stderr)
+            self.assertEqual("ok", json.loads(copied.stdout)["integrity"])
+            connection = sqlite3.connect(recovery)
+            try:
+                self.assertEqual([("route-backup",)], connection.execute("SELECT route_id FROM routes").fetchall())
+            finally:
+                connection.close()
 
     def test_package_probe_resolves_inside_expected_root(self) -> None:
         result = run_process(
@@ -283,6 +339,7 @@ class ReleaseProbeTests(unittest.TestCase):
         package = json.loads(result.stdout)
         self.assertTrue(package["inside_release"])
         self.assertEqual(51, package["tool_count"])
+        self.assertEqual(7, package["ledger_schema_version"])
 
 
 @unittest.skipUnless(os.name == "nt" and POWERSHELL, "Windows PowerShell and Junctions required")
@@ -303,14 +360,6 @@ class ReleaseManagerDrillTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        self.package_source = self.root / "src" / "wechat_docs_mcp"
-        shutil.copytree(PACKAGE_ROOT / "src" / "wechat_docs_mcp", self.package_source)
-        inherited_python_path = os.environ.get("PYTHONPATH", "")
-        self.package_environment = {
-            "PYTHONPATH": os.pathsep.join(
-                value for value in (str(self.root / "src"), inherited_python_path) if value
-            )
-        }
 
     def tearDown(self) -> None:
         self.temporary_directory.cleanup()
@@ -331,6 +380,8 @@ class ReleaseManagerDrillTests(unittest.TestCase):
                 str(drill_root),
                 "-CandidateManifestPath",
                 str(self.manifest),
+                "-DrillPackageRoot",
+                str(PACKAGE_ROOT),
                 "-ProbePython",
                 sys.executable,
                 "-ServiceRoot",
@@ -344,8 +395,7 @@ class ReleaseManagerDrillTests(unittest.TestCase):
                 "-StartupProbeTimeoutSeconds",
                 "25",
             ],
-            timeout=90,
-            extra_environment=self.package_environment,
+            timeout=120,
         )
         self.assertEqual(0, result.returncode, result.stderr)
         summary = json.loads(result.stdout)
@@ -367,6 +417,23 @@ class ReleaseManagerDrillTests(unittest.TestCase):
         self.assertTrue(summary["forcedPreCommitFailure"]["rollbackVerified"])
         self.assertTrue(summary["forcedPreCommitFailure"]["ledgerRestoredExactly"])
         self.assertEqual("release-old", summary["forcedPreCommitFailure"]["currentReleaseId"])
+        self.assertEqual(
+            {
+                "verified": True,
+                "explicitRollback": True,
+                "postActivationEventRetained": True,
+                "schemaPath": [6, 7, 6, 7],
+            },
+            summary["hostRollbackFixture"],
+        )
+        for case in summary["successfulCases"]:
+            tools = [entry["tool"] for entry in case["toolHistory"]]
+            self.assertLess(tools.index("tdocs_monitor_poll_stop"), tools.index("tdocs_monitor_poll_start"))
+            self.assertEqual(
+                42.0,
+                next(entry["result"]["interval"] for entry in case["toolHistory"]
+                     if entry["tool"] == "tdocs_monitor_poll_start"),
+            )
 
         missing_validation = json.loads(
             (drill_root / "missing-validation" / "service" / "releases" / "release-candidate" / "service-manifest.json").read_text(encoding="utf-8")
@@ -395,7 +462,7 @@ class ReleaseManagerDrillTests(unittest.TestCase):
             connection = sqlite3.connect(case_root / "data" / "state" / "events.sqlite3")
             try:
                 self.assertEqual(
-                    "6",
+                    "7",
                     connection.execute(
                         "SELECT value FROM schema_meta WHERE key='schema_version'"
                     ).fetchone()[0],
@@ -422,7 +489,10 @@ class ReleaseManagerDrillTests(unittest.TestCase):
             self.assertTrue(rollback["verified"])
             self.assertTrue(rollback["protectedBackendStable"])
             self.assertTrue(rollback["ledgerRestoredExactly"])
+            self.assertTrue(rollback["ledgerPreserved"])
             self.assertTrue(Path(rollback["ledgerBackupPath"]).is_file())
+        stopped_fixture = json.loads((drill_root / "forced-health-failure" / "fixture-health.json").read_text(encoding="utf-8"))
+        self.assertFalse(stopped_fixture["endpoints"]["wechat-docs"]["autoDocumentPoll"])
 
     def test_release_reads_post_migration_ledger_after_status(self) -> None:
         script = RELEASE_SCRIPT.read_text(encoding="utf-8")
@@ -487,6 +557,17 @@ class ReleaseManagerDrillTests(unittest.TestCase):
         self.assertFalse((self.root / "service").exists())
         self.assertFalse((self.root / "data").exists())
         self.assertFalse((self.root / "broker").exists())
+
+    def test_legacy_tool_count_remains_explicit_and_activation_requires_quiescence(self) -> None:
+        result = run_process(
+            [
+                str(POWERSHELL), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                str(RELEASE_SCRIPT), "-Action", "Activate", "-ExpectedCurrentToolCount", "50",
+                "-ExpectedToolCount", "51", "-ConfirmProductionActivation",
+            ]
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("ConfirmTrafficQuiesced", result.stderr)
 
     def test_timeout_contract_accepts_300_and_rejects_above_900(self) -> None:
         accepted = run_process(

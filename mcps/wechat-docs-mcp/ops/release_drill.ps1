@@ -1,5 +1,5 @@
 function New-DrillLayout {
-  param([string]$CaseRoot, [string]$Shape, [string]$SourceManifestPath)
+  param([string]$CaseRoot, [string]$Shape, [string]$SourceManifestPath, [bool]$DocumentsRunning = $true)
   $Service = Join-Path $CaseRoot "service"
   $Data = Join-Path $CaseRoot "data"
   $Broker = Join-Path $CaseRoot "broker"
@@ -29,32 +29,69 @@ function New-DrillLayout {
   Write-JsonAtomic -Path (Join-Path $Service "pointers\candidate.json") -Value (New-ReleasePointer -ReleaseId $CandidateId -ReleasePath $Candidate -SourceCommit "candidate-commit" -Activated $false -Reason "fixture")
   Write-JsonAtomic -Path (Join-Path $Service "pointers\last-known-good.json") -Value (New-ReleasePointer -ReleaseId $OldReleaseId -ReleasePath $OldRelease -SourceCommit "old-commit" -Activated $true -Reason "fixture")
   Write-JsonAtomic -Path (Join-Path $Data "config\service-runtime.json") -Value ([pscustomobject]@{ schemaVersion = 1; releaseId = $OldReleaseId })
-  Write-JsonAtomic -Path (Join-Path $Broker "broker-private.env.json") -Value ([pscustomobject]@{ CODEX_MCP_BROKER_CONTROL_TOKEN = "fixture-token"; WECHAT_DOCS_MCP_ROOT = (Join-Path $Service "current"); WECHAT_DOCS_MCP_PYTHON = "fixture-python"; WECHAT_DOCS_MCP_AUTO_POLL = "1"; WECHAT_DOCS_MCP_POLL_INTERVAL = "5" })
+  Write-JsonAtomic -Path (Join-Path $Broker "broker-private.env.json") -Value ([pscustomobject]@{ CODEX_MCP_BROKER_CONTROL_TOKEN = "fixture-token"; WECHAT_DOCS_MCP_ROOT = (Join-Path $Service "current"); WECHAT_DOCS_MCP_PYTHON = "fixture-python"; WECHAT_DOCS_MCP_AUTO_POLL = "1"; WECHAT_DOCS_MCP_POLL_INTERVAL = "5"; WECHAT_DOCS_MCP_TDOCS_AUTO_POLL = $(if ($DocumentsRunning) { "1" } else { "0" }); WECHAT_DOCS_MCP_TDOCS_POLL_INTERVAL = "42" })
   Write-JsonAtomic -Path (Join-Path $Data "state\supervisor-runtime.json") -Value ([pscustomobject]@{ pid = 7001; healthy = $true; consecutiveFailures = 0; backendPid = 5100; backendGeneration = 3 })
   $FixtureStatePath = Join-Path $CaseRoot "fixture-health.json"
   Write-JsonAtomic -Path $FixtureStatePath -Value ([pscustomobject]@{
     brokerPid = 4242
     endpoints = [pscustomobject]@{
-      "wechat-docs" = [pscustomobject]@{ healthy = $true; toolCount = $ExpectedCurrentToolCount; pid = 5100; generation = 3; autoPoll = $true; pollCycles = 0 }
+      "wechat-docs" = [pscustomobject]@{ healthy = $true; toolCount = $ExpectedCurrentToolCount; pid = 5100; generation = 3; autoPoll = $true; autoDocumentPoll = $DocumentsRunning; pollCycles = 0 }
       napcat = [pscustomobject]@{ healthy = $true; toolCount = 22; pid = 5200; generation = 2 }
     }
     supervisor = [pscustomobject]@{ pid = 7001; healthy = $true; consecutiveFailures = 0; backendPid = 5100; backendGeneration = 3 }
     toolHistory = @()
   })
   $LedgerPath = Join-Path $Data "state\events.sqlite3"
-  $FixtureAction = $(if ($Shape -eq "v2-schema") { "create-v2-fixture" } else { "create-release-v1-fixture" })
+  $FixtureAction = switch ($Shape) {
+    "v2-schema" { "create-v2-fixture" }
+    "v6-schema" { "create-v6-fixture" }
+    default { "create-release-v1-fixture" }
+  }
   & $ProbePython $ProbeScript $FixtureAction --ledger $LedgerPath --route-id "route-fixture" | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "Fixture ledger creation failed" }
   return [pscustomobject]@{ service = $Service; data = $Data; broker = $Broker; oldReleaseId = $OldReleaseId; candidateReleaseId = $CandidateId; fixtureStatePath = $FixtureStatePath }
 }
 
+function Invoke-HostRollbackDrill {
+  param([string]$Root)
+  $Layout = New-DrillLayout -CaseRoot (Join-Path $Root "host-rollback") -Shape "v6-schema" -SourceManifestPath $CandidateManifestPath
+  $Switch = @{
+    Mode = "Fixture"
+    SwitchServiceRoot = $Layout.service
+    SwitchDataRoot = $Layout.data
+    SwitchBrokerRoot = $Layout.broker
+    SwitchRouteId = "route-fixture"
+    SwitchProbePython = $ProbePython
+    FixtureStatePath = $Layout.fixtureStatePath
+  }
+  $Upgrade = Invoke-ReleaseSwitch @Switch -SwitchCandidateReleaseId $Layout.candidateReleaseId -SwitchExpectedCurrentReleaseId $Layout.oldReleaseId -FixtureTargetSchema 7
+  $Append = 'import sys; from wechat_docs_mcp.ledger import EventLedger; EventLedger(sys.argv[1]).ingest_event(''route-fixture'', ''after-activation-fixture'', ''text'', {''text'': ''synthetic''})'
+  & $ProbePython -B -c $Append $Upgrade.ledgerPath | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Could not add the fixture post-activation event" }
+  $Rollback = Restore-ReleaseSwitch -Context $Upgrade
+  $Reupgrade = Invoke-ReleaseSwitch @Switch -SwitchCandidateReleaseId $Layout.candidateReleaseId -SwitchExpectedCurrentReleaseId $Layout.oldReleaseId -FixtureTargetSchema 7
+  $Retained = [int]$Rollback.restoredLedger.events_total -eq ([int]$Upgrade.phaseALedger.events_total + 1) -and [int]$Reupgrade.phaseALedger.events_total -eq [int]$Rollback.restoredLedger.events_total
+  $ExplicitRollback = $null
+  if ($ExpectedCurrentToolCount -eq $ExpectedToolCount) {
+    $Explicit = Invoke-ReleaseSwitch @Switch -SwitchCandidateReleaseId $Layout.oldReleaseId -SwitchExpectedCurrentReleaseId $Layout.candidateReleaseId -FixtureTargetSchema 6
+    $ExplicitRollback = $Explicit.activationResult.status -eq "activated" -and $Explicit.phaseALedger.host_mode -eq "parked" -and (Test-LedgerTransition $Reupgrade.phaseALedger $Explicit.phaseALedger)
+  }
+  return [pscustomobject]@{
+    verified = $Rollback.verified -and $Rollback.ledgerPreserved -and -not $Rollback.ledgerRestoredExactly -and $Retained -and $Reupgrade.phaseALedger.host_mode -eq "native" -and $ExplicitRollback -ne $false
+    explicitRollback = $ExplicitRollback
+    postActivationEventRetained = $Retained
+    schemaPath = @($Upgrade.beforeLedger.schema_version, $Upgrade.phaseALedger.schema_version, $Rollback.restoredLedger.schema_version, $Reupgrade.phaseALedger.schema_version)
+  }
+}
+
 function Invoke-Drill {
   if ([string]::IsNullOrWhiteSpace($CandidateManifestPath)) { throw "Drill requires CandidateManifestPath" }
   $CandidateSourceRoot = Split-Path -Parent (Get-FullPath $CandidateManifestPath)
+  if ($DrillPackageRoot) { $CandidateSourceRoot = Get-FullPath $DrillPackageRoot }
   if ([string]::IsNullOrWhiteSpace($ProbePython)) { $script:ProbePython = Join-Path $CandidateSourceRoot "env\Scripts\python.exe" }
   if (-not (Test-Path -LiteralPath $ProbePython -PathType Leaf)) { throw "Candidate Python not found: $ProbePython" }
   $CandidatePackageInfo = Get-CandidatePackageInfo -PythonPath $ProbePython -ReleasePath $CandidateSourceRoot
-  $CandidatePackage = [pscustomobject]@{ checked = $true; insideRelease = [bool]$CandidatePackageInfo.inside_release; toolCount = [int]$CandidatePackageInfo.tool_count }
+  $CandidatePackage = [pscustomobject]@{ checked = $true; insideRelease = [bool]$CandidatePackageInfo.inside_release; toolCount = [int]$CandidatePackageInfo.tool_count; ledgerSchemaVersion = [int]$CandidatePackageInfo.ledger_schema_version }
   if ($CandidatePackage.insideRelease -ne $true -or $CandidatePackage.toolCount -ne $ExpectedToolCount) { throw "Candidate package readiness probe failed" }
   if ([string]::IsNullOrWhiteSpace($DrillRoot)) { $script:DrillRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("wechat-docs-release-drill-" + [guid]::NewGuid().ToString("N")) }
   $Root = Get-FullPath $DrillRoot
@@ -67,7 +104,7 @@ function Invoke-Drill {
   foreach ($Shape in @("missing-validation", "null-validation", "null-active-backend", "v2-schema")) {
     $CaseRoot = Join-Path $Root $Shape
     $Layout = New-DrillLayout -CaseRoot $CaseRoot -Shape $Shape -SourceManifestPath $CandidateManifestPath
-    $Context = Invoke-ReleaseSwitch -Mode Fixture -SwitchServiceRoot $Layout.service -SwitchDataRoot $Layout.data -SwitchBrokerRoot $Layout.broker -SwitchCandidateReleaseId $Layout.candidateReleaseId -SwitchExpectedCurrentReleaseId $Layout.oldReleaseId -SwitchRouteId "route-fixture" -SwitchProbePython $ProbePython -FixtureStatePath $Layout.fixtureStatePath
+    $Context = Invoke-ReleaseSwitch -Mode Fixture -SwitchServiceRoot $Layout.service -SwitchDataRoot $Layout.data -SwitchBrokerRoot $Layout.broker -SwitchCandidateReleaseId $Layout.candidateReleaseId -SwitchExpectedCurrentReleaseId $Layout.oldReleaseId -SwitchRouteId "route-fixture" -SwitchProbePython $ProbePython -FixtureStatePath $Layout.fixtureStatePath -FixtureTargetSchema $CandidatePackage.ledgerSchemaVersion
     $ActivatedManifest = Read-Json (Join-Path $Layout.service "current\service-manifest.json")
     $FixtureState = Read-Json $Layout.fixtureStatePath
     $Results += [pscustomobject]@{
@@ -84,10 +121,10 @@ function Invoke-Drill {
     }
   }
   $FailureRoot = Join-Path $Root "forced-health-failure"
-  $FailureLayout = New-DrillLayout -CaseRoot $FailureRoot -Shape "missing-validation" -SourceManifestPath $CandidateManifestPath
+  $FailureLayout = New-DrillLayout -CaseRoot $FailureRoot -Shape "v6-schema" -SourceManifestPath $CandidateManifestPath -DocumentsRunning $false
   $FailureCaught = $false
   try {
-    Invoke-ReleaseSwitch -Mode Fixture -SwitchServiceRoot $FailureLayout.service -SwitchDataRoot $FailureLayout.data -SwitchBrokerRoot $FailureLayout.broker -SwitchCandidateReleaseId $FailureLayout.candidateReleaseId -SwitchExpectedCurrentReleaseId $FailureLayout.oldReleaseId -SwitchRouteId "route-fixture" -SwitchProbePython $ProbePython -FixtureStatePath $FailureLayout.fixtureStatePath -FailFixtureHealth | Out-Null
+    Invoke-ReleaseSwitch -Mode Fixture -SwitchServiceRoot $FailureLayout.service -SwitchDataRoot $FailureLayout.data -SwitchBrokerRoot $FailureLayout.broker -SwitchCandidateReleaseId $FailureLayout.candidateReleaseId -SwitchExpectedCurrentReleaseId $FailureLayout.oldReleaseId -SwitchRouteId "route-fixture" -SwitchProbePython $ProbePython -FixtureStatePath $FailureLayout.fixtureStatePath -FixtureTargetSchema $CandidatePackage.ledgerSchemaVersion -FailFixtureHealth | Out-Null
   } catch {
     $FailureCaught = $_.Exception.Message -like "Activation failed before polling resumed and completed a verified rollback:*"
   }
@@ -96,10 +133,10 @@ function Invoke-Drill {
   $FailureVerified = $FailureCaught -and $FailureRollback.verified -eq $true -and (Split-Path -Leaf $FailureCurrent) -eq $FailureLayout.oldReleaseId
 
   $PreCommitRoot = Join-Path $Root "forced-precommit-failure"
-  $PreCommitLayout = New-DrillLayout -CaseRoot $PreCommitRoot -Shape "missing-validation" -SourceManifestPath $CandidateManifestPath
+  $PreCommitLayout = New-DrillLayout -CaseRoot $PreCommitRoot -Shape "v6-schema" -SourceManifestPath $CandidateManifestPath
   $PreCommitCaught = $false
   try {
-    Invoke-ReleaseSwitch -Mode Fixture -SwitchServiceRoot $PreCommitLayout.service -SwitchDataRoot $PreCommitLayout.data -SwitchBrokerRoot $PreCommitLayout.broker -SwitchCandidateReleaseId $PreCommitLayout.candidateReleaseId -SwitchExpectedCurrentReleaseId $PreCommitLayout.oldReleaseId -SwitchRouteId "route-fixture" -SwitchProbePython $ProbePython -FixtureStatePath $PreCommitLayout.fixtureStatePath -FailBeforePollStart | Out-Null
+    Invoke-ReleaseSwitch -Mode Fixture -SwitchServiceRoot $PreCommitLayout.service -SwitchDataRoot $PreCommitLayout.data -SwitchBrokerRoot $PreCommitLayout.broker -SwitchCandidateReleaseId $PreCommitLayout.candidateReleaseId -SwitchExpectedCurrentReleaseId $PreCommitLayout.oldReleaseId -SwitchRouteId "route-fixture" -SwitchProbePython $ProbePython -FixtureStatePath $PreCommitLayout.fixtureStatePath -FixtureTargetSchema $CandidatePackage.ledgerSchemaVersion -FailBeforePollStart | Out-Null
   } catch {
     $PreCommitCaught = $_.Exception.Message -like "Activation failed before polling resumed and completed a verified rollback:*"
   }
@@ -107,13 +144,16 @@ function Invoke-Drill {
   $PreCommitCurrent = Get-JunctionTarget (Join-Path $PreCommitLayout.service "current")
   $PreCommitVerified = $PreCommitCaught -and $PreCommitRollback.verified -eq $true -and $PreCommitRollback.ledgerRestoredExactly -eq $true -and (Split-Path -Leaf $PreCommitCurrent) -eq $PreCommitLayout.oldReleaseId
   $CandidatePackageReady = $CandidatePackage.checked -eq $true -and $CandidatePackage.insideRelease -eq $true -and $CandidatePackage.toolCount -eq $ExpectedToolCount
+  $HostRollback = $(if ($CandidatePackage.ledgerSchemaVersion -eq 7) { Invoke-HostRollbackDrill -Root $Root } else { $null })
+  $HostRollbackVerified = $null -eq $HostRollback -or $HostRollback.verified
   $Summary = [pscustomobject]@{
-    status = $(if ($FailureVerified -and $PreCommitVerified -and $CandidatePackageReady -and @($Results | Where-Object { -not $_.activated -or -not $_.phaseAWatcherFrozen -or -not $_.postCommitStatusVerified -or -not $_.ledgerBackupPresent }).Count -eq 0) { "READY_FOR_ACTIVATION" } else { "DRILL_FAILED" })
+    status = $(if ($FailureVerified -and $PreCommitVerified -and $CandidatePackageReady -and $HostRollbackVerified -and @($Results | Where-Object { -not $_.activated -or -not $_.phaseAWatcherFrozen -or -not $_.postCommitStatusVerified -or -not $_.ledgerBackupPresent }).Count -eq 0) { "READY_FOR_ACTIVATION" } else { "DRILL_FAILED" })
     drillRoot = $Root
     candidatePackage = $CandidatePackage
     successfulCases = $Results
     forcedFailure = [pscustomobject]@{ caught = $FailureCaught; rollbackVerified = [bool]$FailureRollback.verified; currentReleaseId = Split-Path -Leaf $FailureCurrent }
     forcedPreCommitFailure = [pscustomobject]@{ caught = $PreCommitCaught; rollbackVerified = [bool]$PreCommitRollback.verified; ledgerRestoredExactly = [bool]$PreCommitRollback.ledgerRestoredExactly; currentReleaseId = Split-Path -Leaf $PreCommitCurrent }
+    hostRollbackFixture = $HostRollback
     productionTouched = $false
   }
   Write-JsonAtomic -Path (Join-Path $Root "drill-summary.json") -Value $Summary

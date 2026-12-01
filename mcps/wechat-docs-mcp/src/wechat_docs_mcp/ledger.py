@@ -11,6 +11,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
+from .antigravity_authorization import OwnerSourceError, verify_native_owner_reference
+from .antigravity_bridge_client import AntigravityBridgeClient
+from .delivery_target import validate_delivery_target
 from .schema import SCHEMA_VERSION, ensure_schema, legacy_subscription_id
 
 
@@ -477,7 +480,10 @@ class EventLedger:
         context_read_capability: bool = False,
         policy_ref: str | None = None,
         baseline_event_seq: int | None = None,
+        target_host: str = "codex",
+        delivery_policy: str = "next_model_boundary",
     ) -> dict[str, Any]:
+        validate_delivery_target(target_host, delivery_policy)
         if not conversation_id.strip():
             raise LedgerError("CONVERSATION_REQUIRED", "conversation_id 不能为空")
         if generation < 1:
@@ -506,8 +512,8 @@ class EventLedger:
                         INSERT INTO subscriptions(
                           subscription_id,route_id,conversation_id,generation,state,
                           baseline_event_seq,cursor_event_seq,listen_capability,send_capability,
-                          context_read_capability,policy_ref,created_at,updated_at
-                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                          context_read_capability,policy_ref,created_at,updated_at,target_host,delivery_policy
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         subscription_id,
@@ -523,6 +529,8 @@ class EventLedger:
                         policy_ref,
                         now,
                         now,
+                        target_host,
+                        delivery_policy,
                     ),
                 )
         except sqlite3.IntegrityError as error:
@@ -551,6 +559,7 @@ class EventLedger:
         route_id: str = "",
         conversation_id: str = "",
         state: str = "",
+        target_host: str = "",
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         parameters: list[Any] = []
@@ -563,6 +572,9 @@ class EventLedger:
         if state:
             clauses.append("state=?")
             parameters.append(state)
+        if target_host:
+            clauses.append("target_host=?")
+            parameters.append(target_host)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         connection = self._connect()
         try:
@@ -580,6 +592,7 @@ class EventLedger:
         identifier: str,
         *,
         route_id: str = "",
+        require_subscription: bool = False,
     ) -> sqlite3.Row:
         row = connection.execute(
             "SELECT * FROM subscriptions WHERE subscription_id=?",
@@ -589,6 +602,8 @@ class EventLedger:
             if route_id and row["route_id"] != route_id:
                 raise LedgerError("SUBSCRIPTION_ROUTE_MISMATCH", "subscription 不属于指定 route")
             return row
+        if require_subscription:
+            raise LedgerError("SUBSCRIPTION_NOT_FOUND", "指定的 subscription_id 不存在")
         compatibility_route = route_id or identifier
         rows = connection.execute(
             "SELECT * FROM subscriptions WHERE route_id=? AND state='active' ORDER BY generation DESC",
@@ -598,6 +613,8 @@ class EventLedger:
             raise LedgerError("SUBSCRIPTION_NOT_FOUND", f"route 没有 active subscription：{compatibility_route}")
         if len(rows) > 1:
             raise LedgerError("AMBIGUOUS_SUBSCRIPTION", "route 已连接多个 active subscription，必须显式指定 subscription_id")
+        if rows[0]["target_host"] != "codex":
+            raise LedgerError("SUBSCRIPTION_REQUIRED", "非 Codex 的订阅必须显式指定 subscription_id")
         return rows[0]
 
     def set_subscription_state(
@@ -835,10 +852,14 @@ class EventLedger:
                 "wakes": wakes,
             }
 
-    def get_active_wake(self, identifier: str, *, route_id: str = "") -> dict[str, Any] | None:
+    def get_active_wake(
+        self, identifier: str, *, route_id: str = "", require_subscription: bool = False
+    ) -> dict[str, Any] | None:
         connection = self._connect()
         try:
-            subscription = self._resolve_subscription(connection, identifier, route_id=route_id)
+            subscription = self._resolve_subscription(
+                connection, identifier, route_id=route_id, require_subscription=require_subscription
+            )
             row = connection.execute(
                 "SELECT * FROM subscription_wakes WHERE subscription_id=? AND state IN ('prepared','submitted','unknown')",
                 (subscription["subscription_id"],),
@@ -853,6 +874,7 @@ class EventLedger:
         *,
         cooldown_seconds: float = 60.0,
         now: str | None = None,
+        target_host: str = "codex",
     ) -> list[dict[str, Any]]:
         if not 1 <= limit <= 500:
             raise LedgerError("INVALID_LIMIT", "limit 必须在 1 到 500 之间")
@@ -869,6 +891,8 @@ class EventLedger:
                   subscriptions.route_id,
                   subscriptions.conversation_id,
                   subscriptions.policy_ref,
+                  subscriptions.target_host,
+                  subscriptions.delivery_policy,
                   routes.profile,
                   COUNT(event_deliveries.event_id) AS pending_count,
                   MAX(events.event_seq) AS pending_through_sequence,
@@ -883,10 +907,12 @@ class EventLedger:
                 WHERE subscription_wakes.state IN ('prepared','submitted','unknown')
                   AND subscriptions.state='active'
                   AND subscriptions.listen_capability=1
+                  AND subscriptions.target_host=?
                   AND routes.state='active'
                 GROUP BY subscription_wakes.wake_id
                 ORDER BY subscription_wakes.created_at,subscription_wakes.wake_id
                 """,
+                (target_host,),
             ).fetchall()
             for wake in wakes:
                 attempt = connection.execute(
@@ -1048,12 +1074,17 @@ class EventLedger:
             ).fetchone()
         return dict(updated)
 
-    def list_pending(self, identifier: str, limit: int = 100, *, route_id: str = "") -> list[dict[str, Any]]:
+    def list_pending(
+        self, identifier: str, limit: int = 100, *, route_id: str = "",
+        require_subscription: bool = False, compact: bool = False,
+    ) -> list[dict[str, Any]]:
         if not 1 <= limit <= 500:
             raise LedgerError("INVALID_LIMIT", "limit 必须在 1 到 500 之间")
         connection = self._connect()
         try:
-            subscription = self._resolve_subscription(connection, identifier, route_id=route_id)
+            subscription = self._resolve_subscription(
+                connection, identifier, route_id=route_id, require_subscription=require_subscription
+            )
             rows = connection.execute(
                 """
                 SELECT events.*,event_deliveries.delivered_at,event_deliveries.state AS delivery_state
@@ -1067,7 +1098,7 @@ class EventLedger:
             ).fetchall()
         finally:
             connection.close()
-        return [
+        result = [
             {
                 **dict(row),
                 "subscription_id": subscription["subscription_id"],
@@ -1075,6 +1106,10 @@ class EventLedger:
             }
             for row in rows
         ]
+        if compact:
+            for event in result:
+                del event["payload_json"]
+        return result
 
     def ack(
         self,
@@ -1084,13 +1119,16 @@ class EventLedger:
         event_ids: Sequence[str],
         *,
         route_id: str = "",
+        require_subscription: bool = False,
     ) -> dict[str, Any]:
         unique_ids = list(dict.fromkeys(event_ids))
         if not unique_ids:
             raise LedgerError("EMPTY_ACK", "event_ids 不能为空")
         now = utc_now()
         with self._transaction() as connection:
-            subscription = self._resolve_subscription(connection, identifier, route_id=route_id)
+            subscription = self._resolve_subscription(
+                connection, identifier, route_id=route_id, require_subscription=require_subscription
+            )
             if subscription["generation"] != generation:
                 raise LedgerError("STALE_GENERATION", "generation 与 subscription 不一致")
             wake = connection.execute(
@@ -1278,6 +1316,42 @@ class EventLedger:
             raise LedgerError("DEDUPE_KEY_CONFLICT", "dedupe_key 已被使用") from error
         return {"draft_id": draft_id, "content_sha256": content_hash, "state": "PREPARED"}
 
+    def _validate_native_owner_sources(
+        self,
+        draft: dict[str, Any],
+        references: Sequence[dict[str, Any]],
+        *,
+        bridge: AntigravityBridgeClient | None = None,
+        receiver_status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        subscription = (
+            self.get_subscription(draft["subscription_id"]) if draft.get("subscription_id") else None
+        )
+        validated = []
+        for reference in references:
+            expected_host = subscription["target_host"] if subscription is not None else None
+            declared_host = reference.get("host", expected_host or "codex")
+            if declared_host not in ("codex", "antigravity") or (
+                expected_host is not None and declared_host != expected_host
+            ):
+                raise LedgerError("OWNER_SOURCE_MISMATCH", "批准来源与草稿的订阅宿主不一致")
+            if declared_host == "codex":
+                validated.append(reference)
+                continue
+            try:
+                validated.append(
+                    verify_native_owner_reference(
+                        bridge or AntigravityBridgeClient(),
+                        draft,
+                        reference,
+                        expected_conversation_id=subscription["conversation_id"] if subscription else None,
+                        receiver_status=receiver_status,
+                    )
+                )
+            except OwnerSourceError as error:
+                raise LedgerError("OWNER_SOURCE_UNVERIFIED", str(error)) from error
+        return validated
+
     def approve_draft(
         self,
         draft_id: str,
@@ -1285,6 +1359,8 @@ class EventLedger:
         owner_authorization_refs: Sequence[dict[str, Any]],
         dedupe_key: str,
         called_at: str | None = None,
+        *,
+        owner_bridge: AntigravityBridgeClient | None = None,
     ) -> dict[str, Any]:
         if not owner_authorization_refs:
             raise LedgerError("OWNER_AUTH_REQUIRED", "owner_authorization_refs 不能为空")
@@ -1297,6 +1373,16 @@ class EventLedger:
                 raise LedgerError("OWNER_AUTH_INVALID", "授权引用字段不完整或角色不是 user")
             if _parse_datetime(str(reference["authorized_at"])) >= call_time:
                 raise LedgerError("OWNER_AUTH_FUTURE", "授权时间必须早于调用时间")
+        candidate = self.get_draft(draft_id)
+        if candidate["state"] != "PREPARED":
+            raise LedgerError("DRAFT_STATE_INVALID", f"draft 当前状态为 {candidate['state']}")
+        if _parse_datetime(candidate["expires_at"]) <= call_time:
+            raise LedgerError("DRAFT_EXPIRED", "draft 已过期")
+        if payload_sha256(payload) != candidate["content_sha256"]:
+            raise LedgerError("DRAFT_CHANGED", "正文、目标或附件发生变化，旧批准失效")
+        verified_refs = self._validate_native_owner_sources(
+            candidate, owner_authorization_refs, bridge=owner_bridge
+        )
         now = utc_now()
         try:
             with self._transaction() as connection:
@@ -1317,7 +1403,7 @@ class EventLedger:
                     SET state='APPROVED',owner_authorization_refs_json=?,dedupe_key=?,updated_at=?
                     WHERE draft_id=?
                     """,
-                    (canonical_json(list(owner_authorization_refs)), dedupe_key, now, draft_id),
+                    (canonical_json(verified_refs), dedupe_key, now, draft_id),
                 )
         except sqlite3.IntegrityError as error:
             raise LedgerError("DEDUPE_KEY_CONFLICT", "dedupe_key 已被使用") from error
@@ -1711,6 +1797,8 @@ class EventLedger:
         self,
         draft_id: str,
         observation: dict[str, Any],
+        *,
+        owner_bridge: AntigravityBridgeClient | None = None,
     ) -> dict[str, Any]:
         required = {
             "route_id",
@@ -1723,6 +1811,22 @@ class EventLedger:
         }
         if not required.issubset(observation):
             raise LedgerError("OUTBOUND_ATTACHMENT_PROOF_INVALID", "附件发送证明字段不完整")
+        confirmation = observation["remote_confirmation"]
+        if isinstance(confirmation, dict):
+            reference = confirmation.get("owner_confirmation_ref")
+            status = confirmation.get("status")
+            if isinstance(reference, dict) and status in (
+                "receiver_visible_and_downloadable", "receiver_downloaded",
+            ):
+                attachment_candidate = self.get_draft(draft_id)
+                if attachment_candidate["state"] in {"SEND_ATTEMPTED", "UNKNOWN"}:
+                    verified_ref, = self._validate_native_owner_sources(
+                        attachment_candidate, [reference], bridge=owner_bridge, receiver_status=status,
+                    )
+                    observation = {
+                        **observation,
+                        "remote_confirmation": {**confirmation, "owner_confirmation_ref": verified_ref},
+                    }
         with self._transaction() as connection:
             draft = connection.execute(
                 "SELECT * FROM outbound_drafts WHERE draft_id=?", (draft_id,)

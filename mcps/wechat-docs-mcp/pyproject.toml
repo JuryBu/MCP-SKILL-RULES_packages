@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "wechat-docs-mcp"
 version = "0.7.0"
-description = "Local governed WeChat and Tencent Docs event bridge for Codex"
+description = "Local governed WeChat and Tencent Docs event bridge for Codex and Antigravity"
 requires-python = ">=3.12,<3.14"
 dependencies = [
   "httpx>=0.28,<1",
@@ -21,6 +21,12 @@ wechat-docs-mcp = "wechat_docs_mcp.server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/wechat_docs_mcp"]
+artifacts = [
+  "src/wechat_docs_mcp/antigravity_bridge/*.mjs",
+  "src/wechat_docs_mcp/antigravity_bridge/vendor/**/*.mjs",
+  "src/wechat_docs_mcp/antigravity_bridge/vendor-manifest.json",
+]
+exclude = ["src/wechat_docs_mcp/antigravity_bridge/.gitattributes"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -7,6 +7,7 @@ from typing import Any, Sequence
 
 import httpx
 
+from .delivery_target import validate_delivery_target
 from .document_policy import PrivateBindingDocumentMonitorVerifier
 from .ledger import EventLedger, LedgerError, canonical_json, payload_sha256, utc_now
 from .tencent_docs import TencentDocsMcpClient, classify_tool
@@ -273,7 +274,10 @@ class DocumentMonitorStore:
         subscription_id: str | None = None,
         listen_capability: bool = True,
         policy_ref: str | None = None,
+        target_host: str = "codex",
+        delivery_policy: str = "next_model_boundary",
     ) -> dict[str, Any]:
+        validate_delivery_target(target_host, delivery_policy)
         if not conversation_id.strip():
             raise LedgerError("CONVERSATION_REQUIRED", "conversation_id 不能为空")
         if generation < 1:
@@ -297,8 +301,8 @@ class DocumentMonitorStore:
                     INSERT INTO tdocs_monitor_subscriptions(
                       subscription_id,monitor_id,conversation_id,generation,state,
                       baseline_batch_seq,cursor_batch_seq,listen_capability,policy_ref,
-                      created_at,updated_at
-                    ) VALUES(?,?,?,?,'active',?,?,?,?,?,?)
+                      created_at,updated_at,target_host,delivery_policy
+                    ) VALUES(?,?,?,?,'active',?,?,?,?,?,?,?,?)
                     """,
                     (
                         subscription_id,
@@ -311,6 +315,8 @@ class DocumentMonitorStore:
                         policy_ref,
                         now,
                         now,
+                        target_host,
+                        delivery_policy,
                     ),
                 )
         except Exception as error:
@@ -343,6 +349,7 @@ class DocumentMonitorStore:
         monitor_id: str = "",
         conversation_id: str = "",
         state: str = "",
+        target_host: str = "",
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         parameters: list[Any] = []
@@ -350,6 +357,7 @@ class DocumentMonitorStore:
             ("monitor_id", monitor_id),
             ("conversation_id", conversation_id),
             ("state", state),
+            ("target_host", target_host),
         ):
             if value:
                 clauses.append(f"{column}=?")
@@ -659,6 +667,8 @@ class DocumentMonitorStore:
             ).fetchone()
             if wake is None or wake["state"] not in ACTIVE_WAKE_STATES:
                 raise LedgerError("DOCUMENT_WAKE_NOT_ACTIVE", "document wake 不存在或已关闭")
+            if wake["generation"] != generation:
+                raise LedgerError("GENERATION_MISMATCH", "document wake generation 不匹配")
             placeholders = ",".join("?" for _ in unique_ids)
             rows = connection.execute(
                 f"""
@@ -695,28 +705,41 @@ class DocumentMonitorStore:
             "wake_active": pending > 0,
         }
 
-    def list_wakes_for_notification(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_wakes_for_notification(
+        self, limit: int = 100, *, target_host: str = "codex"
+    ) -> list[dict[str, Any]]:
         connection = self.ledger._connect()
         try:
             rows = connection.execute(
                 """
-                SELECT w.*,s.monitor_id,s.conversation_id,s.policy_ref,
+                SELECT w.*,s.monitor_id,s.conversation_id,s.policy_ref,s.target_host,s.delivery_policy,
                        (SELECT COUNT(*) FROM tdocs_batch_deliveries d
                         WHERE d.subscription_id=w.subscription_id AND d.state='PENDING') AS pending_count
                 FROM tdocs_subscription_wakes w
                 JOIN tdocs_monitor_subscriptions s USING(subscription_id)
                 JOIN tdocs_monitors m ON m.monitor_id=s.monitor_id
                 WHERE w.state IN ('prepared','unknown')
+                  AND s.target_host=?
+                  AND NOT EXISTS(SELECT 1 FROM tdocs_notification_blocks b WHERE b.wake_id=w.wake_id)
                   AND s.state='active' AND s.listen_capability=1 AND m.state='active'
                   AND EXISTS(SELECT 1 FROM tdocs_batch_deliveries d
                              WHERE d.subscription_id=w.subscription_id AND d.state='PENDING')
                 ORDER BY w.created_at,w.wake_id LIMIT ?
                 """,
-                (limit,),
+                (target_host, limit),
             ).fetchall()
         finally:
             connection.close()
         return [dict(row) for row in rows]
+
+    def block_wake_notification(self, wake_id: str) -> None:
+        with self.ledger._transaction() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO tdocs_notification_blocks(wake_id) "
+                "SELECT wake_id FROM tdocs_subscription_wakes "
+                "WHERE wake_id=? AND state IN ('prepared','unknown')",
+                (wake_id,),
+            )
 
     def mark_wake_state(
         self, wake_id: str, expected_states: Sequence[str], next_state: str

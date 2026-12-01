@@ -632,5 +632,14 @@ def test_document_monitor_tools_are_registered() -> None:
         "wechat_text_send_execute",
     }.issubset(names)
     assert len(names) == 51
+    schemas = {tool.name: tool.input_schema["properties"] for tool in tools}
+    for named in (
+        "wechat_read_attachments", "wechat_read_image", "wechat_capture_visible_image_preview",
+    ):
+        assert schemas[named]["include_image_blocks"]["default"] is True
+    assert schemas["wechat_events_list"]["compact"]["default"] is False
+    for named in ("wechat_subscription_create", "tdocs_monitor_subscription_create"):
+        assert schemas[named]["target_host"]["default"] == "codex"
+        assert schemas[named]["delivery_policy"]["default"] == "next_model_boundary"
     attachment_verify = next(tool for tool in tools if tool.name == "wechat_attachment_upload_verify")
     assert set(attachment_verify.input_schema["required"]) == {"draft_id", "remote_confirmation"}

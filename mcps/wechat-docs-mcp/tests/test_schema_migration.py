@@ -54,7 +54,7 @@ def test_v1_migrates_with_backup_and_independent_delivery(tmp_path: Path) -> Non
     database = tmp_path / "events.sqlite3"
     _create_v1_database(database)
     ledger = EventLedger(database)
-    assert ledger.schema_info()["schema_version"] == 6
+    assert ledger.schema_info()["schema_version"] == schema.SCHEMA_VERSION
     assert ledger.migration["migrated"] is True
     backup = Path(ledger.migration["backup_path"])
     assert backup.is_file()
@@ -91,7 +91,7 @@ def test_v1_migrates_with_backup_and_independent_delivery(tmp_path: Path) -> Non
         connection.close()
         reopened = EventLedger(database)
         assert reopened.migration == {
-            "schema_version": 6,
+            "schema_version": schema.SCHEMA_VERSION,
             "backup_path": None,
             "migrated": False,
         }
@@ -174,7 +174,7 @@ def test_v2_to_v3_preserves_existing_rows_and_creates_v2_backup(tmp_path: Path) 
     migrated = EventLedger(database)
     backup = Path(migrated.migration["backup_path"])
 
-    assert migrated.schema_info()["schema_version"] == 6
+    assert migrated.schema_info()["schema_version"] == schema.SCHEMA_VERSION
     assert migrated.get_route("route-preserved")["route_id"] == "route-preserved"
     assert ".v2-backup." in backup.name
     assert backup.is_file()
@@ -272,7 +272,7 @@ def test_v4_to_v5_failure_rolls_back_attempt_table_and_keeps_backup(tmp_path: Pa
     assert len(list(tmp_path.glob("events.v4-backup.*.sqlite3"))) == 1
 
 
-def test_v5_to_v6_defaults_context_read_capability_with_backup_and_idempotence(tmp_path: Path) -> None:
+def test_v5_upgrade_defaults_context_read_capability_with_backup_and_idempotence(tmp_path: Path) -> None:
     database = tmp_path / "events.sqlite3"
     ledger = EventLedger(database)
     ledger.register_route("route-v5", identity={"chat_name": "safe"}, state="active")
@@ -291,20 +291,20 @@ def test_v5_to_v6_defaults_context_read_capability_with_backup_and_idempotence(t
     migrated = EventLedger(database)
     after = ledger_state(database, "route-v5")
 
-    assert migrated.migration["schema_version"] == 6
+    assert migrated.migration["schema_version"] == schema.SCHEMA_VERSION
     assert migrated.migration["migrated"] is True
     backup = Path(migrated.migration["backup_path"])
     assert backup.is_file()
     assert ".v5-backup." in backup.name
     assert migrated.get_subscription("subscription-v5")["context_read_capability"] == 0
     assert before["schema_version"] == 5
-    assert after["schema_version"] == 6
+    assert after["schema_version"] == schema.SCHEMA_VERSION
     assert before["business_state_sha256"] == after["business_state_sha256"]
 
     reopened = EventLedger(database)
 
     assert reopened.migration == {
-        "schema_version": 6,
+        "schema_version": schema.SCHEMA_VERSION,
         "backup_path": None,
         "migrated": False,
     }

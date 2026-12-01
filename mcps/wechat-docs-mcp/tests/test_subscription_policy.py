@@ -36,6 +36,21 @@ def test_private_subscription_context_policy_exact_match() -> None:
 
     assert verified.subscription_id == "subscription-synthetic"
     assert verified.generation == 2
+    assert verified.target_host == "codex"
+
+
+def test_private_antigravity_send_has_independent_exact_host_grant() -> None:
+    subscription = {**_subscription(), "target_host": "antigravity"}
+    binding = _binding()
+    with pytest.raises(SubscriptionPolicyError):
+        PrivateBindingSubscriptionPolicyVerifier(binding).verify_context(subscription)
+    binding["subscriptions"][0] = {**subscription, "context_read_capability": False, "send_capability": True}
+    verifier = PrivateBindingSubscriptionPolicyVerifier(binding)
+    assert verifier.verify_send(subscription).target_host == "antigravity"
+    with pytest.raises(SubscriptionPolicyError):
+        verifier.verify_context(subscription)
+    with pytest.raises(SubscriptionPolicyError):
+        verifier.verify_send({**subscription, "target_host": "codex"})
 
 
 @pytest.mark.parametrize(

@@ -14,6 +14,7 @@ from ctypes import wintypes
 from mcp.types import CallToolResult, ImageContent, TextContent
 from PIL import Image, ImageStat
 
+from .attachment_reader import _checked_visual_path, _store_visual_bytes
 from .attachments import AttachmentRegistry
 from .ledger import LedgerError
 
@@ -239,6 +240,8 @@ class VisibleViewCapture:
         event_id: str,
         attachment_ref: str,
         human_assisted_confirmation_ref: str,
+        *,
+        include_image_blocks: bool = True,
     ) -> CallToolResult:
         if not human_assisted_confirmation_ref.strip():
             raise LedgerError(
@@ -261,12 +264,14 @@ class VisibleViewCapture:
         if foreground_after != foreground_before:
             raise LedgerError("VISIBLE_VIEW_FOCUS_CHANGED", "抓取期间前台窗口变化，预览已拒绝")
         capture_sha256 = hashlib.sha256(data).hexdigest()
-        destination = self.derived_root / "visible-previews" / event_id / f"{capture_sha256}.png"
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if not destination.exists():
-            temporary = destination.with_suffix(f".{os.getpid()}.tmp")
-            temporary.write_bytes(data)
-            temporary.replace(destination)
+        preview_root = self.derived_root / "visible-previews"
+        destination = _checked_visual_path(
+            preview_root / event_id / f"{capture_sha256}.png",
+            preview_root,
+            cache_file=True,
+            error_code="VISIBLE_VIEW_PREVIEW_PATH_FORBIDDEN",
+        )
+        _store_visual_bytes(destination, data, capture_sha256)
         payload = attachment["payload"]
         metadata = {
             "subscription_id": subscription_id,
@@ -300,16 +305,28 @@ class VisibleViewCapture:
                 "the viewport may omit off-screen parts of the original image",
             ],
         }
-        return CallToolResult(
-            content=[
-                TextContent(type="text", text=json.dumps(metadata, ensure_ascii=False, sort_keys=True)),
+        content: list[TextContent | ImageContent] = [
+            TextContent(
+                type="text",
+                text=json.dumps(
+                    metadata,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=None if include_image_blocks else (",", ":"),
+                ),
+            )
+        ]
+        if include_image_blocks:
+            content.append(
                 ImageContent(
                     type="image",
                     data=base64.b64encode(data).decode("ascii"),
                     mimeType="image/png",
                     _meta=metadata,
-                ),
-            ],
+                )
+            )
+        return CallToolResult(
+            content=content,
             structuredContent=metadata,
             isError=False,
         )

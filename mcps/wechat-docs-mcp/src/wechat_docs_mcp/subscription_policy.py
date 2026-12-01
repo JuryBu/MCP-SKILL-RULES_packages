@@ -28,6 +28,7 @@ class VerifiedSubscriptionPolicy:
     conversation_id: str
     generation: int
     policy_ref: str
+    target_host: str = "codex"
 
 
 class PrivateBindingSubscriptionPolicyVerifier:
@@ -35,6 +36,12 @@ class PrivateBindingSubscriptionPolicyVerifier:
         self._binding = binding
 
     def verify_context(self, subscription: Mapping[str, Any]) -> VerifiedSubscriptionPolicy:
+        return self._verify(subscription, "context_read_capability")
+
+    def verify_send(self, subscription: Mapping[str, Any]) -> VerifiedSubscriptionPolicy:
+        return self._verify(subscription, "send_capability")
+
+    def _verify(self, subscription: Mapping[str, Any], capability: str) -> VerifiedSubscriptionPolicy:
         if self._binding.get("schemaVersion") not in {1, 2}:
             raise SubscriptionPolicyError(
                 SubscriptionPolicyStatus.UNVERIFIED,
@@ -44,6 +51,7 @@ class PrivateBindingSubscriptionPolicyVerifier:
         route_id = self._required_exact_string(subscription, "route_id")
         conversation_id = self._required_exact_string(subscription, "conversation_id")
         policy_ref = self._required_exact_string(subscription, "policy_ref")
+        target_host = self._target_host(subscription)
         try:
             generation = int(subscription.get("generation"))
         except (TypeError, ValueError) as error:
@@ -74,10 +82,10 @@ class PrivateBindingSubscriptionPolicyVerifier:
             )
 
         candidate = candidates[0]
-        if candidate.get("state") != "active" or candidate.get("context_read_capability") is not True:
+        if candidate.get("state") != "active" or candidate.get(capability) is not True:
             raise SubscriptionPolicyError(
                 SubscriptionPolicyStatus.UNVERIFIED,
-                "private subscription 未同时启用 active 和 context_read_capability",
+                f"private subscription 未同时启用 active 和 {capability}",
             )
         try:
             configured_generation = int(candidate.get("generation"))
@@ -103,11 +111,12 @@ class PrivateBindingSubscriptionPolicyVerifier:
             hmac.compare_digest(configured_conversation_id, conversation_id),
             configured_generation == generation,
             hmac.compare_digest(configured_policy_ref, policy_ref),
+            self._target_host(candidate) == target_host,
         )
         if not all(checks):
             raise SubscriptionPolicyError(
                 SubscriptionPolicyStatus.UNVERIFIED,
-                "private subscription 的 route/conversation/generation/policy_ref 与账本不一致",
+                "private subscription 的 route/conversation/generation/policy_ref/target_host 与账本不一致",
             )
         return VerifiedSubscriptionPolicy(
             subscription_id=subscription_id,
@@ -115,6 +124,7 @@ class PrivateBindingSubscriptionPolicyVerifier:
             conversation_id=conversation_id,
             generation=generation,
             policy_ref=policy_ref,
+            target_host=target_host,
         )
 
     def _subscriptions(self) -> list[Mapping[str, Any]]:
@@ -138,6 +148,16 @@ class PrivateBindingSubscriptionPolicyVerifier:
             and configured == configured.strip()
             and hmac.compare_digest(configured, subscription_id)
         )
+
+    @staticmethod
+    def _target_host(value: Mapping[str, Any]) -> str:
+        host = value.get("target_host", "codex")
+        if not isinstance(host, str) or host not in ("codex", "antigravity"):
+            raise SubscriptionPolicyError(
+                SubscriptionPolicyStatus.UNVERIFIED,
+                "subscription target_host 无效",
+            )
+        return host
 
     @staticmethod
     def _required_exact_string(value: Mapping[str, Any], field: str) -> str:

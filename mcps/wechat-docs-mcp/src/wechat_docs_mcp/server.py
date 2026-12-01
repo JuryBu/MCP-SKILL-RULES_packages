@@ -16,12 +16,15 @@ from typing import Any
 from mcp.server import MCPServer
 from mcp.types import CallToolResult
 
+from .antigravity_bridge_client import AntigravityBridgeClient
+from .antigravity_wakes import AntigravityWakeNotifier, AntigravityWakeWorker
 from .attachment_reader import VisualAttachmentReader
 from .attachments import AttachmentRegistry
 from .context_attachments import ContextAttachmentResolver
 from .context_tokens import ContextTokenCodec
 from .db_observer import RouteBinding, resolve_owner_sender_username
 from .db_watcher import DbWatcher
+from .delivery_target import DeliveryPolicy, TargetHost
 from .document_changes import DocumentChangeCoalescer
 from .document_monitor import DocumentMonitorStore, TencentDocsMonitorService
 from .document_policy import PrivateBindingDocumentMonitorVerifier
@@ -310,6 +313,9 @@ _tdocs_poll_control_lock = threading.RLock()
 _watcher: DbWatcher | None = None
 _wake_notifier: CodexWakeNotifier | None = None
 _tdocs_wake_notifier: TencentDocsWakeNotifier | None = None
+_antigravity_wake_worker: AntigravityWakeWorker | None = None
+_antigravity_wake_lock = threading.Lock()
+_antigravity_schedule_errors: dict[str, str] = {}
 _wake_last_error: str | None = None
 _wake_last_attempt_time: str | None = None
 _tdocs_wake_last_error: str | None = None
@@ -415,8 +421,59 @@ def tdocs_wake_notifier() -> TencentDocsWakeNotifier | None:
         return _tdocs_wake_notifier
 
 
+def _schedule_antigravity_wakes(channel: str) -> None:
+    global _antigravity_wake_worker
+    if not WAKE_ENABLED:
+        return
+    with _antigravity_wake_lock:
+        if _antigravity_wake_worker is None:
+            event_ledger = ledger()
+            bridge = AntigravityBridgeClient()
+            retry_seconds = float(os.environ.get("WECHAT_DOCS_MCP_WAKE_RETRY_SECONDS", "30"))
+            _antigravity_wake_worker = AntigravityWakeWorker(
+                {
+                    "wechat": AntigravityWakeNotifier(
+                        event_ledger, bridge, retry_interval_seconds=retry_seconds,
+                        reminder_cooldown_seconds=WAKE_REMINDER_COOLDOWN_SECONDS,
+                    ),
+                    "tdocs": AntigravityWakeNotifier(
+                        event_ledger, bridge, monitor_store=DocumentMonitorStore(event_ledger),
+                        retry_interval_seconds=retry_seconds,
+                    ),
+                },
+                bridge,
+            )
+        _antigravity_wake_worker.schedule(channel)
+
+
+def _antigravity_wake_status(channel: str) -> dict[str, Any]:
+    with _antigravity_wake_lock:
+        worker = _antigravity_wake_worker
+        schedule_error = _antigravity_schedule_errors.get(channel)
+    return {
+        "enabled": WAKE_ENABLED,
+        **(
+            worker.status(channel) if worker is not None
+            else {"ready": None, "worker_active": False, "message_visibility": "visible"}
+        ),
+        "schedule_error": schedule_error,
+    }
+
+
+def _try_schedule_antigravity_wakes(channel: str) -> None:
+    try:
+        _schedule_antigravity_wakes(channel)
+    except Exception as error:
+        with _antigravity_wake_lock:
+            _antigravity_schedule_errors[channel] = type(error).__name__
+    else:
+        with _antigravity_wake_lock:
+            _antigravity_schedule_errors.pop(channel, None)
+
+
 def _submit_pending_wakes() -> dict[str, Any]:
     global _wake_last_error, _wake_last_attempt_time
+    _try_schedule_antigravity_wakes("wechat")
     notifier = wake_notifier()
     if notifier is None:
         return {"enabled": False, "candidate_count": 0, "submitted_count": 0}
@@ -439,6 +496,7 @@ def _submit_pending_wakes() -> dict[str, Any]:
 
 def _submit_pending_tdocs_wakes() -> dict[str, Any]:
     global _tdocs_wake_last_error, _tdocs_wake_last_attempt_time
+    _try_schedule_antigravity_wakes("tdocs")
     notifier = tdocs_wake_notifier()
     if notifier is None:
         return {"enabled": False, "candidate_count": 0, "submitted_count": 0}
@@ -514,6 +572,14 @@ def wechat_status() -> dict[str, Any]:
         "wake_notifier_ready": notifier_status["ready"],
         "wake_notifier_error": wake_last_error or notifier_status["error_code"],
         "wake_last_attempt_time": wake_last_attempt_time,
+        "wake_notifiers": {
+            "codex": {
+                **notifier_status,
+                "last_error": wake_last_error,
+                "message_visibility": WAKE_MESSAGE_VISIBILITY,
+            },
+            "antigravity": _antigravity_wake_status("wechat"),
+        },
         "tdocs_monitoring": {
             **docs_health,
             "background_polling": tdocs_background_polling,
@@ -523,6 +589,14 @@ def wechat_status() -> dict[str, Any]:
             "wake_notifier_ready": docs_notifier_status["ready"],
             "wake_notifier_error": tdocs_wake_last_error or docs_notifier_status["error_code"],
             "wake_last_attempt_time": tdocs_wake_last_attempt_time,
+            "wake_notifiers": {
+                "codex": {
+                    **docs_notifier_status,
+                    "last_error": tdocs_wake_last_error,
+                    "message_visibility": WAKE_MESSAGE_VISIBILITY,
+                },
+                "antigravity": _antigravity_wake_status("tdocs"),
+            },
         },
         "outbound_enabled": text_outbound_enabled or attachment_outbound_enabled,
         "outbound_text_enabled": text_outbound_enabled,
@@ -538,12 +612,14 @@ def wechat_subscriptions_list(
     route_id: str = "",
     conversation_id: str = "",
     state: str = "",
+    target_host: TargetHost | None = None,
 ) -> list[dict[str, Any]]:
     """List subscription metadata without exposing route titles or message content."""
     return ledger().list_subscriptions(
         route_id=route_id,
         conversation_id=conversation_id,
         state=state,
+        target_host=target_host or "",
     )
 
 
@@ -557,25 +633,30 @@ def wechat_subscription_create(
     send_capability: bool = False,
     context_read_capability: bool = False,
     policy_ref: str = "",
+    target_host: TargetHost = "codex",
+    delivery_policy: DeliveryPolicy = "next_model_boundary",
 ) -> dict[str, Any]:
     """Create an exclusive session for one route/conversation/generation at the current event baseline."""
-    if context_read_capability:
+    if context_read_capability or (target_host == "antigravity" and send_capability):
         if not subscription_id.strip():
             raise LedgerError(
-                "CONTEXT_SUBSCRIPTION_ID_REQUIRED",
-                "启用 context read 时必须先在 private binding 登记稳定 subscription_id",
+                "CONTEXT_SUBSCRIPTION_ID_REQUIRED" if context_read_capability else "SUBSCRIPTION_REQUIRED",
+                "启用历史读取或反重力发送前，必须先在 private binding 登记稳定 subscription_id",
             )
-        PrivateBindingSubscriptionPolicyVerifier(_load_binding_document()).verify_context(
-            {
-                "subscription_id": subscription_id,
-                "route_id": route_id,
-                "conversation_id": conversation_id,
-                "generation": generation,
-                "state": "active",
-                "context_read_capability": True,
-                "policy_ref": policy_ref,
-            }
-        )
+        scope = {
+            "subscription_id": subscription_id,
+            "route_id": route_id,
+            "conversation_id": conversation_id,
+            "generation": generation,
+            "state": "active",
+            "policy_ref": policy_ref,
+            "target_host": target_host,
+        }
+        verifier = PrivateBindingSubscriptionPolicyVerifier(_load_binding_document())
+        if context_read_capability:
+            verifier.verify_context(scope)
+        if target_host == "antigravity" and send_capability:
+            verifier.verify_send(scope)
     return ledger().register_subscription(
         route_id,
         conversation_id,
@@ -585,6 +666,8 @@ def wechat_subscription_create(
         send_capability=send_capability,
         context_read_capability=context_read_capability,
         policy_ref=policy_ref or None,
+        target_host=target_host,
+        delivery_policy=delivery_policy,
     )
 
 
@@ -632,6 +715,12 @@ def wechat_subscription_set_capabilities(
                 "policy_ref": effective_policy_ref,
             }
         )
+    if subscription["target_host"] == "antigravity" and send_capability and (
+        not subscription["send_capability"] or effective_policy_ref != current_policy_ref
+    ):
+        PrivateBindingSubscriptionPolicyVerifier(_load_binding_document()).verify_send(
+            {**subscription, "generation": generation, "policy_ref": effective_policy_ref}
+        )
     return event_ledger.set_subscription_capabilities(
         subscription_id,
         generation,
@@ -647,12 +736,16 @@ def wechat_events_list(
     subscription_id: str = "",
     limit: int = 50,
     route_id: str = "",
+    compact: bool = False,
 ) -> list[dict[str, Any]]:
     """List pending events for one subscription. route_id is a single-subscription compatibility fallback."""
     identifier = subscription_id or route_id
     if not identifier:
         raise ValueError("subscription_id is required")
-    return ledger().list_pending(identifier, limit, route_id=route_id if subscription_id else "")
+    return ledger().list_pending(
+        identifier, limit, route_id=route_id if subscription_id else "",
+        require_subscription=bool(subscription_id), compact=compact,
+    )
 
 
 @mcp.tool()
@@ -701,7 +794,10 @@ def wechat_wake_info(subscription_id: str = "", route_id: str = "") -> dict[str,
     identifier = subscription_id or route_id
     if not identifier:
         raise ValueError("subscription_id is required")
-    wake = ledger().get_active_wake(identifier, route_id=route_id if subscription_id else "")
+    wake = ledger().get_active_wake(
+        identifier, route_id=route_id if subscription_id else "",
+        require_subscription=bool(subscription_id),
+    )
     if wake is None:
         return {
             "subscription_id": subscription_id or None,
@@ -738,6 +834,7 @@ def wechat_events_ack(
         wake_id,
         event_ids,
         route_id=route_id if subscription_id else "",
+        require_subscription=bool(subscription_id),
     )
 
 
@@ -780,6 +877,22 @@ def wechat_poll(force_refresh: bool = False) -> dict[str, Any]:
     }
 
 
+def _verify_antigravity_send_policy(event_ledger: EventLedger, subscription_id: str | None) -> None:
+    if not subscription_id:
+        return
+    try:
+        subscription = event_ledger.get_subscription(subscription_id)
+    except LedgerError as error:
+        if error.code != "SUBSCRIPTION_NOT_FOUND":
+            raise
+        return
+    if subscription["target_host"] != "antigravity":
+        return
+    if subscription["state"] != "active" or not subscription["send_capability"]:
+        raise LedgerError("SUBSCRIPTION_SEND_DISABLED", "反重力订阅未启用发送能力")
+    PrivateBindingSubscriptionPolicyVerifier(_load_binding_document()).verify_send(subscription)
+
+
 @mcp.tool()
 def outbound_prepare(
     route_id: str,
@@ -793,6 +906,7 @@ def outbound_prepare(
         raise ValueError("ttl_seconds must be between 30 and 3600")
     event_ledger = ledger()
     if kind.startswith("wechat_"):
+        _verify_antigravity_send_policy(event_ledger, subscription_id)
         capability_by_kind = {
             "wechat_text": "text",
             "wechat_file": "file",
@@ -824,7 +938,11 @@ def outbound_approve(
     dedupe_key: str,
 ) -> dict[str, Any]:
     """Mechanically approve an unchanged draft using non-empty prior owner message references."""
-    return ledger().approve_draft(draft_id, payload, owner_authorization_refs, dedupe_key)
+    event_ledger = ledger()
+    draft = event_ledger.get_draft(draft_id)
+    if draft["kind"].startswith("wechat_"):
+        _verify_antigravity_send_policy(event_ledger, draft["subscription_id"])
+    return event_ledger.approve_draft(draft_id, payload, owner_authorization_refs, dedupe_key)
 
 
 @mcp.tool()
@@ -892,7 +1010,9 @@ def wechat_text_send_execute(
         raise LedgerError("OUTBOUND_DISABLED", "文字 outbound 未在本机私有运行配置中启用")
     if not 30 <= lease_seconds <= 180:
         raise ValueError("lease_seconds must be between 30 and 180")
-    result = text_outbound_sender(ledger()).execute_text(
+    event_ledger = ledger()
+    _verify_antigravity_send_policy(event_ledger, event_ledger.get_draft(draft_id)["subscription_id"])
+    result = text_outbound_sender(event_ledger).execute_text(
         draft_id=draft_id,
         payload=payload,
         dedupe_key=dedupe_key,
@@ -953,8 +1073,9 @@ def wechat_read_attachments(
     max_images: int = 8,
     max_pixels: int = 24_000_000,
     max_bytes: int = 8 * 1024 * 1024,
+    include_image_blocks: bool = True,
 ) -> CallToolResult:
-    """Read authorized images and document pages with hard count, pixel, and response budgets."""
+    """Read authorized images and pages; use include_image_blocks=false for budgeted local image paths."""
     event_ledger = ledger()
     return attachment_reader(event_ledger).read(
         subscription_id,
@@ -966,6 +1087,7 @@ def wechat_read_attachments(
         max_images=max_images,
         max_pixels=max_pixels,
         max_bytes=max_bytes,
+        include_image_blocks=include_image_blocks,
     )
 
 
@@ -974,6 +1096,7 @@ def wechat_read_image(
     subscription_id: str,
     attachment_ref: str,
     mode: str = "auto",
+    include_image_blocks: bool = True,
 ) -> CallToolResult:
     """Thin single-image wrapper over wechat_read_attachments; arbitrary local paths are rejected."""
     event_ledger = ledger()
@@ -982,6 +1105,7 @@ def wechat_read_image(
         [attachment_ref],
         mode=mode,
         max_images=1,
+        include_image_blocks=include_image_blocks,
     )
 
 
@@ -991,6 +1115,7 @@ def wechat_capture_visible_image_preview(
     event_id: str,
     attachment_ref: str,
     human_assisted_confirmation_ref: str,
+    include_image_blocks: bool = True,
 ) -> CallToolResult:
     """Capture one owner-opened WeChat image viewer without focusing it; returns a non-original preview."""
     event_ledger = ledger()
@@ -999,6 +1124,7 @@ def wechat_capture_visible_image_preview(
         event_id,
         attachment_ref,
         human_assisted_confirmation_ref,
+        include_image_blocks=include_image_blocks,
     )
 
 
@@ -1017,6 +1143,7 @@ def wechat_attachment_upload_prepare(
     if not 30 <= ttl_seconds <= 3600:
         raise ValueError("ttl_seconds must be between 30 and 3600")
     event_ledger = ledger()
+    _verify_antigravity_send_policy(event_ledger, subscription_id)
     PrivateBindingRouteVerifier(_load_binding_document()).verify(
         route_id,
         event_ledger.get_route(route_id),
@@ -1050,6 +1177,7 @@ def wechat_attachment_upload_execute(
     if not 30 <= lease_seconds <= 180:
         raise ValueError("lease_seconds must be between 30 and 180")
     event_ledger = ledger()
+    _verify_antigravity_send_policy(event_ledger, event_ledger.get_draft(draft_id)["subscription_id"])
     result = attachment_outbound_sender(event_ledger).execute(
         draft_id=draft_id,
         payload=payload,
@@ -1161,6 +1289,8 @@ def tdocs_monitor_subscription_create(
     subscription_id: str = "",
     listen_capability: bool = True,
     policy_ref: str = "",
+    target_host: TargetHost = "codex",
+    delivery_policy: DeliveryPolicy = "next_model_boundary",
 ) -> dict[str, Any]:
     """Create one monitor/conversation/generation session at the current batch baseline."""
     return document_monitor_store().register_subscription(
@@ -1170,6 +1300,8 @@ def tdocs_monitor_subscription_create(
         subscription_id=subscription_id or None,
         listen_capability=listen_capability,
         policy_ref=policy_ref or None,
+        target_host=target_host,
+        delivery_policy=delivery_policy,
     )
 
 
@@ -1178,12 +1310,14 @@ def tdocs_monitor_subscriptions_list(
     monitor_id: str = "",
     conversation_id: str = "",
     state: str = "",
+    target_host: TargetHost | None = None,
 ) -> list[dict[str, Any]]:
     """List document-monitor subscriptions without returning document content or resource IDs."""
     return document_monitor_store().list_subscriptions(
         monitor_id=monitor_id,
         conversation_id=conversation_id,
         state=state,
+        target_host=target_host or "",
     )
 
 
@@ -1634,6 +1768,8 @@ def main() -> None:
             tdocs_monitor_poll_stop()
         if auto_poll:
             wechat_poll_stop()
+        if _antigravity_wake_worker is not None:
+            _antigravity_wake_worker.close()
 
 
 if __name__ == "__main__":

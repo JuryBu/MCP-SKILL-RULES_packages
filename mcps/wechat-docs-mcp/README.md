@@ -7,14 +7,22 @@
 - route 表示一个由 `ownerAccountKey + username + chat_type` 精确识别的微信会话；显示标题不参与身份判定。
 - private binding 可按 route 登记当前账号的 `ownerSenderUsername`。消息作者命中该精确身份时一律按 self-sent/outbound 静默入账；数据库方向不可信时只隔离入账，不向 subscription fan-out。
 - 新账号只在私有 enrollment 明确给出当前 owner identity 哈希后才允许短时扫描图片密钥；账号不明或与 route 不符时保持 `WAITING_FOR_KEY`，不会覆盖其他账号缓存。
-- route 与 Codex conversation 是 M:N。每个 subscription 只属于一个 `(route_id, conversation_id, generation)`，事件按 route 只入账一次，再向所有 active subscription 独立投递。
+- route 与本机 Codex、Antigravity 对话是 M:N。每个 subscription 绑定固定的 `target_host`、`route_id`、`conversation_id` 与 `generation`；默认宿主仍为 Codex。同一条事件只按 route 入账一次，再向所有 active subscription 独立投递。
 - 历史上下文读取是独立的、默认关闭的 `context_read_capability`，不会由监听权限自动继承。获准的 subscription 只能按已投递事件或已签名消息锚点读取同一精确 route 的有限双向切片，读取不会创建 delivery/wake，也不会改变 baseline、pending 或 ACK。
 - 每个 subscription 有独立 pending、稳定 logical wake、通知 attempt、ACK、暂停、关闭和能力策略；旧 pending 不会永久压住之后的新消息提醒，一个订阅 ACK 也不影响其它订阅。
-- 微信与腾讯文档提醒直接连接经过校验的本机代理控制入口，不继承系统 HTTP 代理。连接、读写超时和协议异常使用独立错误码；等待重试期间保留最近故障，明确接收成功或完整扫描确认通知已结束后清除，重试沿用原通知身份。
+- 两个宿主的微信与腾讯文档提醒分别运行，传的都是编号，不包含消息或文档正文。Codex 沿用本机代理及 hidden 选项；Antigravity 用随包固定版本的本机桥，只支持 visible，既可在下一处理边界送入，也可设成 `when_idle`。结果不明时只按原编号查回，不把未查到当成未送达。
 - 微信发送与腾讯文档写入都使用不可变草稿、非空 `owner_authorization_refs`、TTL 和 `dedupe_key`。批准只消费一次，`UNKNOWN` 不自动重试。
 - 文件、普通图片和表情先只入账元数据，并生成不可伪造的 `attachment_ref`；按需下载时才解析实体，记录来源事件、实际字节、SHA-256、MIME 和可得尺寸，不自动 OCR、解析、执行或解压。
 - 腾讯文档资源使用独立 monitor 与 M:N subscription，不复用微信 route 身份。首次登记只保存成功只读轮询得到的当前 baseline；变化按 quiet window 5 分钟、max batch 15 分钟合并，同 fingerprint 全局去重。
 - 官方 MCP 的网络错误、JSON-RPC error、tool-level `isError=true` 或分页未完整结果都不会推进文档 baseline。可见 wake 只含 monitor/subscription/generation/wake 和批次数，不含文档正文。
+
+## Antigravity 调用约定
+
+本机两端通过同一个 Streamable HTTP MCP 地址使用这 51 个工具。创建微信或文档订阅时传 `target_host="antigravity"`，两个宿主分别用自己的 `subscription_id` 读取和确认；同一身份字符串发生碰撞时，另选未用的 generation，不复用旧订阅。Codex 旧绑定省略宿主仍有效。不把客户端自报宿主当成授权证明。
+
+反重力侧可以用 `wechat_events_list(compact=True)` 去掉重复的 JSON 字符串；读取图片、文档页或人工辅助预览时传 `include_image_blocks=False`，以 `rendered_path` 或 `preview_path` 交给本机文件查看工具。原件哈希、预览标记、分页游标及预算不变。路径只来自通过授权的附件或派生图，不接受任意文件路径；派生文件会过期，需长期使用时另按原件下载合同处理。
+
+反重力的出站批准与附件收件确认必须能核到对应宿主的真人原件。批准者在原生对话输入独立一行 `APPROVE_WECHAT_DOCS_DRAFT <draft_id> <content_sha256>`；附件接收后用 `CONFIRM_WECHAT_DOCS_ATTACHMENT <draft_id> <content_sha256> <receiver_status>`。用该条原始消息的引用，不用转发、提醒或任何模拟引用。对未绑定微信订阅的腾讯文档草稿，反重力授权引用标记 `host="antigravity"`。这些检查不代替私有策略，微信出站开关仍默认关闭。
 
 ## 微信监听路线
 

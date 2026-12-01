@@ -5,11 +5,13 @@ import hashlib
 import io
 import json
 import math
-import os
+import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import pypdfium2 as pdfium
 from mcp.types import CallToolResult, ImageContent, TextContent
@@ -19,6 +21,7 @@ from .attachments import (
     ATTACHMENT_MATERIALIZATION_TTL_SECONDS,
     AttachmentMaterializer,
     AttachmentRegistry,
+    _sha256,
 )
 from .ledger import LedgerError
 from .office_converter import DERIVED_CACHE_TTL_SECONDS, LocalOfficeConverter
@@ -36,6 +39,12 @@ PDF_RENDER_DPI = 160
 MAX_PDF_RENDER_PIXELS = 32_000_000
 JPEG_PREVIEW_QUALITY = 95
 CURSOR_VERSION = 1
+IMAGE_FILE_SUFFIXES = {
+    "image/png": (".png",),
+    "image/jpeg": (".jpg", ".jpeg"),
+    "image/webp": (".webp",),
+    "image/gif": (".gif",),
+}
 
 
 @dataclass(frozen=True)
@@ -68,6 +77,44 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _wire_size(data: bytes) -> int:
     return 4 * ((len(data) + 2) // 3)
+
+
+def _checked_visual_path(
+    path: Path,
+    root: Path,
+    *,
+    cache_file: bool = False,
+    error_code: str = "ATTACHMENT_VISUAL_PATH_FORBIDDEN",
+) -> Path:
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise LedgerError(error_code, "无法安全解析附件视觉路径") from error
+    if resolved == root or not resolved.is_relative_to(root) or (cache_file and resolved != path):
+        raise LedgerError(error_code, "附件视觉路径不在其允许的目录内或经过了缓存别名")
+    return resolved
+
+
+@contextmanager
+def _atomic_visual_file(destination: Path) -> Iterator[BinaryIO]:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = tempfile.NamedTemporaryFile(
+        mode="wb", dir=destination.parent, prefix=".visual-", suffix=".tmp", delete=False
+    )
+    temporary_path = Path(temporary.name)
+    try:
+        with temporary:
+            yield temporary
+        temporary_path.replace(destination)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _store_visual_bytes(destination: Path, data: bytes, sha256: str) -> None:
+    if destination.is_file() and _sha256(destination) == sha256:
+        return
+    with _atomic_visual_file(destination) as stream:
+        stream.write(data)
 
 
 def _starts_with(path: Path, magic: bytes) -> bool:
@@ -223,7 +270,9 @@ class VisualAttachmentReader:
             attachment, transfer = self.registry.ensure_downloaded(
                 subscription_id, attachment_ref, self.materializer
             )
-            source_path = Path(str(transfer["local_path"])).resolve()
+            source_path = _checked_visual_path(
+                Path(str(transfer["local_path"])), self.registry.intake_root
+            )
             source_sha256 = str(transfer["sha256"])
             mime_type = str(transfer.get("mime_type") or "application/octet-stream")
             suffix = source_path.suffix.lower()
@@ -251,6 +300,9 @@ class VisualAttachmentReader:
                 if self.wxgf_decoder is None:
                     raise LedgerError("ATTACHMENT_WXGF_DECODER_MISSING", "wxgf 解码器未配置")
                 conversion = self.wxgf_decoder.convert(attachment_ref, source_path, source_sha256)
+                decoded_path = _checked_visual_path(
+                    Path(str(conversion["derived_path"])), self.derived_root
+                )
                 originals[-1]["storage_format"] = "wxgf"
                 originals[-1]["conversion"] = {
                     key: value for key, value in conversion.items() if key != "derived_path"
@@ -261,7 +313,7 @@ class VisualAttachmentReader:
                 units.append(
                     VisualUnit(
                         attachment_ref=attachment_ref,
-                        source_path=Path(str(conversion["derived_path"])),
+                        source_path=decoded_path,
                         source_sha256=str(conversion["derived_sha256"]),
                         source_mime_type=str(conversion["derived_mime_type"]),
                         page_number=None,
@@ -269,6 +321,7 @@ class VisualAttachmentReader:
                         source_kind="wxgf_hevc_image",
                         conversion={
                             **conversion,
+                            "derived_path": str(decoded_path),
                             "original_attachment_sha256": source_sha256,
                         },
                     )
@@ -305,6 +358,9 @@ class VisualAttachmentReader:
                 conversion = self.office_converter.convert(
                     attachment_ref, source_path, source_sha256
                 )
+                converted_pdf = _checked_visual_path(
+                    Path(str(conversion["derived_pdf_path"])), self.derived_root
+                )
                 originals[-1]["conversion"] = {
                     key: value
                     for key, value in conversion.items()
@@ -313,7 +369,7 @@ class VisualAttachmentReader:
                 units.extend(
                     self._pdf_units(
                         attachment_ref,
-                        Path(conversion["derived_pdf_path"]),
+                        converted_pdf,
                         str(conversion["derived_pdf_sha256"]),
                         "application/pdf",
                         pages,
@@ -342,7 +398,9 @@ class VisualAttachmentReader:
         return self.derived_root / "pages" / key[:2] / f"{key}.png"
 
     def _render_pdf_page(self, unit: VisualUnit) -> Image.Image:
-        cache = self._page_cache(unit)
+        cache = _checked_visual_path(
+            self._page_cache(unit), self.derived_root / "pages", cache_file=True
+        )
         if cache.is_file():
             try:
                 cached = Image.open(cache)
@@ -365,10 +423,8 @@ class VisualAttachmentReader:
             document.close()
         except Exception as error:
             raise LedgerError("ATTACHMENT_PDF_RENDER_FAILED", "PDF 页面渲染失败") from error
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        temporary = cache.with_suffix(f".{os.getpid()}.tmp")
-        image.save(temporary, format="PNG", optimize=True)
-        temporary.replace(cache)
+        with _atomic_visual_file(cache) as stream:
+            image.save(stream, format="PNG", optimize=True)
         return image
 
     @staticmethod
@@ -451,7 +507,7 @@ class VisualAttachmentReader:
             image, original_width, original_height = self._open_image(unit)
             source_bytes = unit.source_path.read_bytes()
             direct_allowed = (
-                unit.source_mime_type in {"image/png", "image/jpeg", "image/webp", "image/gif"}
+                unit.source_mime_type in IMAGE_FILE_SUFFIXES
                 and len(source_bytes) <= DIRECT_ORIGINAL_MAX_BYTES
                 and original_width * original_height <= DIRECT_ORIGINAL_MAX_PIXELS
                 and original_width * original_height <= remaining_pixels
@@ -509,19 +565,71 @@ class VisualAttachmentReader:
             }
         return data, returned_mime, metadata
 
+    def _materialized_render_path(
+        self, unit: VisualUnit, data: bytes, mime_type: str, sha256: str
+    ) -> Path:
+        suffixes = IMAGE_FILE_SUFFIXES[mime_type]
+        if (
+            unit.page_number is None
+            and sha256 == unit.source_sha256
+            and unit.source_path.suffix.lower() in suffixes
+        ):
+            root = (
+                self.derived_root
+                if unit.source_kind == "wxgf_hevc_image"
+                else self.registry.intake_root
+            )
+            return _checked_visual_path(unit.source_path, root)
+        key = hashlib.sha256(
+            f"{unit.stable_id}\0{unit.source_sha256}\0{sha256}".encode("utf-8")
+        ).hexdigest()
+        root = self.derived_root / "rendered"
+        destination = _checked_visual_path(
+            root / key[:2] / f"{key}{suffixes[0]}", root, cache_file=True
+        )
+        try:
+            _store_visual_bytes(destination, data, sha256)
+        except OSError as error:
+            raise LedgerError(
+                "ATTACHMENT_RENDERED_PATH_WRITE_FAILED",
+                "无法保存预算内的派生图；附件原件仍保留",
+            ) from error
+        return destination
+
+    @staticmethod
+    def _cleanup_visual_files(root: Path, threshold: float, suffixes: set[str]) -> int:
+        removed = 0
+        if not root.is_dir() or root.resolve() != root:
+            return removed
+        for candidate in root.glob("*/*"):
+            if candidate.suffix not in suffixes:
+                continue
+            try:
+                path = _checked_visual_path(candidate, root, cache_file=True)
+            except LedgerError:
+                continue
+            try:
+                if path.is_file() and path.stat().st_mtime < threshold:
+                    path.unlink()
+                    removed += 1
+            except FileNotFoundError:
+                continue
+        return removed
+
     def cleanup_expired(
         self,
         max_age_seconds: int = DERIVED_CACHE_TTL_SECONDS,
         materialized_max_age_seconds: int = ATTACHMENT_MATERIALIZATION_TTL_SECONDS,
     ) -> dict[str, int]:
         threshold = time.time() - max_age_seconds
-        page_root = self.derived_root / "pages"
-        removed_pages = 0
-        if page_root.is_dir():
-            for page in page_root.rglob("*.png"):
-                if page.is_file() and page.stat().st_mtime < threshold:
-                    page.unlink()
-                    removed_pages += 1
+        removed_pages = self._cleanup_visual_files(
+            self.derived_root / "pages", threshold, {".png"}
+        )
+        removed_rendered = self._cleanup_visual_files(
+            self.derived_root / "rendered",
+            threshold,
+            {suffixes[0] for suffixes in IMAGE_FILE_SUFFIXES.values()},
+        )
         removed_office = (
             self.office_converter.cleanup_expired(max_age_seconds)
             if self.office_converter is not None
@@ -535,6 +643,7 @@ class VisualAttachmentReader:
         removed_intake = self.registry.cleanup_expired(materialized_max_age_seconds)
         return {
             "page_cache_files": removed_pages,
+            "rendered_cache_files": removed_rendered,
             "office_cache_entries": removed_office,
             "wxgf_cache_entries": removed_wxgf,
             **removed_intake,
@@ -552,6 +661,7 @@ class VisualAttachmentReader:
         max_images: int = MAX_RETURN_IMAGES,
         max_pixels: int = MAX_RETURN_PIXELS,
         max_bytes: int = MAX_RETURN_BYTES,
+        include_image_blocks: bool = True,
     ) -> CallToolResult:
         if mode not in {"auto", "original"}:
             raise LedgerError("ATTACHMENT_READ_MODE_INVALID", "mode 必须为 auto 或 original")
@@ -599,15 +709,22 @@ class VisualAttachmentReader:
             block_bytes = metadata["returned_wire_bytes"]
             if block_pixels > remaining_pixels or block_bytes > remaining_bytes:
                 raise LedgerError("ATTACHMENT_BUDGET_INTERNAL", "附件渲染结果超过已计算预算")
-            returned.append(metadata)
-            image_blocks.append(
-                ImageContent(
-                    type="image",
-                    data=base64.b64encode(data).decode("ascii"),
-                    mimeType=mime_type,
-                    _meta=metadata,
+            if include_image_blocks:
+                image_blocks.append(
+                    ImageContent(
+                        type="image",
+                        data=base64.b64encode(data).decode("ascii"),
+                        mimeType=mime_type,
+                        _meta=metadata,
+                    )
                 )
-            )
+            else:
+                metadata["rendered_path"] = str(
+                    self._materialized_render_path(
+                        unit, data, mime_type, metadata["returned_sha256"]
+                    )
+                )
+            returned.append(metadata)
             used_pixels += block_pixels
             used_bytes += block_bytes
             next_offset += 1
@@ -638,7 +755,12 @@ class VisualAttachmentReader:
             content=[
                 TextContent(
                     type="text",
-                    text=json.dumps(manifest, ensure_ascii=False, sort_keys=True),
+                    text=json.dumps(
+                        manifest,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=None if include_image_blocks else (",", ":"),
+                    ),
                 ),
                 *image_blocks,
             ],

@@ -1,0 +1,2 @@
+*.mjs -text
+vendor-manifest.json -text

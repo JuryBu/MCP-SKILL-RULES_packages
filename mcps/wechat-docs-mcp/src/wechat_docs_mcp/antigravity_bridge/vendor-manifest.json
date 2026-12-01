@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "vendored_at": "2026-12-01T19:19:15.031Z",
+  "source_repo": "MCP-SKILL-RULES_packages",
+  "source_commit": "10088b31ea490e818f3c9e9ac78f13f2bf3b0114",
+  "node_version_verified": "v24.12.0",
+  "files": [
+    {
+      "path": "vendor/abort-signal.mjs",
+      "source_rel": "mcps/communication-core/src/abort-signal.mjs",
+      "bytes": 3903,
+      "sha256": "37cc5b57788bbea4e2a9f129d5ffee1bdc7c1956634784326d7250d25068ea58"
+    },
+    {
+      "path": "vendor/contracts.mjs",
+      "source_rel": "mcps/communication-core/src/contracts.mjs",
+      "bytes": 9784,
+      "sha256": "8f0001ab3c194fde9ccc540bbdc1d398d660e19e638f60ebf8bbda90159a4acc"
+    },
+    {
+      "path": "vendor/host-model-observation.mjs",
+      "source_rel": "mcps/communication-core/src/host-model-observation.mjs",
+      "bytes": 12543,
+      "sha256": "a05700246990a48bb1da153e5f463806364c2fa4733700e1a9cbe746222cc2f0"
+    },
+    {
+      "path": "vendor/antigravity-summary-index.mjs",
+      "source_rel": "mcps/communication-core/src/antigravity-summary-index.mjs",
+      "bytes": 9441,
+      "sha256": "6ee8987d4f1ad2a4c3d686799a42bc189b561cbe889b9220e0397f0b430ad19b"
+    },
+    {
+      "path": "vendor/transports/antigravity-ls.mjs",
+      "source_rel": "mcps/communication-core/src/transports/antigravity-ls.mjs",
+      "bytes": 36673,
+      "sha256": "0bc875b34125aa13f51eb52e211e5ff0850adc970a1f3aa64eaca234f0d6cf4f"
+    }
+  ]
+}
