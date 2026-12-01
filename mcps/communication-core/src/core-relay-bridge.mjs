@@ -45,7 +45,7 @@ export function prepareCoreRelay(value, localMachineId) {
   const scopes = [];
   for (const item of readArray(value.peers, item => item, 16)) {
     assertExactKeys(item, ["machine_id", "sender_account", "channel", "relay_key", "group_id", "route_generation", "draining_routes", "outbound_scopes", "inbound_targets",
-      "status_targets", "status_hosts", "directory_scopes", "snapshot_permissions", "allow_recipient_lists", "trust_source_identity"], "跨机对端");
+      "inbound_scopes", "status_targets", "status_hosts", "directory_scopes", "snapshot_permissions", "allow_recipient_lists", "trust_source_identity"], "跨机对端");
     const id = requireText(item.machine_id, "对端机器", 128);
     if (id === machineId || id === "*" || id.includes("\0") || peers.has(id)) throw invalid("跨机对端身份重复或无效");
     const localIdentity = input => {
@@ -54,6 +54,9 @@ export function prepareCoreRelay(value, localMachineId) {
       return target;
     };
     const outbound = readArray(item.outbound_scopes ?? [], scope => targetScope(scope, id));
+    const inboundScopes = readArray(item.inbound_scopes ?? [], scope => targetScope(scope, machineId));
+    const inboundHosts = new Set(inboundScopes.map(scopedHost));
+    if (inboundHosts.size !== inboundScopes.length) throw invalid("跨机入站宿主范围重复");
     const activeRoute = configuredRoute(item);
     const draining = readArray(item.draining_routes ?? [], value => {
       assertExactKeys(value, ["relay_key", "group_id", "route_generation"], "原群回执路线");
@@ -80,6 +83,7 @@ export function prepareCoreRelay(value, localMachineId) {
       readableRoutes,
       outbound,
       inbound: new Set(readArray(item.inbound_targets ?? [], localIdentity).map(identityKey)),
+      inboundHosts,
       status: new Set(readArray(item.status_targets ?? [], localIdentity).map(identityKey)),
       statusHosts: new Set(readArray(item.status_hosts ?? [], scope => targetScope(scope, machineId)).map(scopedHost)),
       directory: readArray(item.directory_scopes ?? [], scope => targetScope(scope, machineId)),
@@ -171,7 +175,7 @@ export function attachCoreRelay(core, configuration, machineProviders) {
   function inboundPrincipal(source, target) {
     const peer = peerFor(source.machine_id);
     const address = normalizeIdentity(target);
-    if (!peer.inbound.has(identityKey(address))) throw forbidden();
+    if (!peer.inbound.has(identityKey(address)) && !peer.inboundHosts.has(scopedHost(address))) throw forbidden();
     return { id: `relay-peer:${digest(source).slice(0, 48)}`, identity: source, allowed_targets: target.binding_id ? [target.binding_id] : [],
       allowed_target_scopes: [{ machine_id: machineId, host: address.host, surface: address.surface }], origin_kinds: ["agent_message"] };
   }
@@ -365,7 +369,9 @@ export function attachCoreRelay(core, configuration, machineProviders) {
   function queryLocalStatus({ scope, target, remotePrincipal }) {
     const peer = peerFor(remotePrincipal.from_machine, remotePrincipal);
     const address = scope === "host" ? normalizeHostScope(target) : modelIdentity(target);
-    if (address.machine_id !== machineId || (scope === "host" ? !peer.statusHosts.has(scopedHost(address)) : !peer.status.has(identityKey(address)))) {
+    if (address.machine_id !== machineId || (scope === "host"
+      ? !peer.statusHosts.has(scopedHost(address))
+      : !peer.status.has(identityKey(address)) && !peer.statusHosts.has(scopedHost(address)))) {
       return core.statusProvider.snapshot(address, "remote_core_relay", "forbidden");
     }
     return core.statusProvider.getStatus(address);
@@ -393,7 +399,7 @@ export function attachCoreRelay(core, configuration, machineProviders) {
   }
 
   const policies = Object.fromEntries([...peers].map(([id, peer]) => [id, {
-    allow_message: peer.inbound.size > 0, allow_status: peer.status.size > 0 || peer.statusHosts.size > 0,
+    allow_message: peer.inbound.size > 0 || peer.inboundHosts.size > 0, allow_status: peer.status.size > 0 || peer.statusHosts.size > 0,
     allow_directory: peer.directory.length > 0, allow_snapshot: peer.snapshots.size > 0,
     trust_source_identity: peer.sourceVerified,
     allow_file_bundle: true, group_visibility_policy: peer.fullList ? "full" : "none",
