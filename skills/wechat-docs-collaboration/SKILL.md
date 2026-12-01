@@ -60,3 +60,52 @@ For QQ to WeChat or WeChat to QQ machine tasks, preserve `task_id`, `generation`
 `wechat_status()` separates configured paths, watcher readiness, subscription count, polling, wake notifier, and the outbound flag. A healthy watcher does not prove broker exposure, visible Codex injection, lock-screen stability, backfill, a real UI send backend, database direction verification, or recipient read status.
 
 Read the text and attachment capability fields separately. If the requested transport lacks a visible backend, route proof, or database verifier, preparation may continue when authorized, but execution or `VERIFIED` must not be claimed.
+
+## Multi-Host Support (Codex & Antigravity 2.0)
+
+### 1. Host-scoped subscriptions & wake delivery
+
+- Subscriptions for both WeChat (`subscriptions`) and Tencent Docs monitors (`tdocs_monitor_subscriptions`) record `target_host` (`"codex"` default for legacy/Codex sessions; `"antigravity"` for Antigravity 2.0 sessions) and `delivery_policy` (`"next_model_boundary"` default, or `"when_idle"`). Note: **Codex only supports `"next_model_boundary"`** (`"when_idle"` is rejected for Codex and supported for Antigravity).
+- Both `wechat_subscriptions_list(target_host=...)` and `tdocs_monitor_subscriptions_list(target_host=...)` accept optional `target_host` filtering (`"codex"` or `"antigravity"`).
+- `subscription_policy` / private `binding.json` preserves legacy compatibility (omitted `target_host` maps to `"codex"`) and matches `(route, conversation_id, target_host)` strictly when specified; `context_tokens` / `attctx` remain bound to their `subscription_id` and cannot cross hosts or subscriptions.
+- A single WeChat route or Tencent Docs monitor may have active subscriptions for Codex and Antigravity simultaneously. Each subscription keeps its own pending queue, wake lifecycle, and exact `event_id` / `batch_id` ACK; never use legacy route-only fallbacks when multiple active subscriptions exist.
+- **Visibility & delivery behavior**:
+  - Codex routes wakes through the local Codex proxy and supports `visible` / `hidden` display policy via runtime config.
+  - Antigravity 2.0 routes wakes via the bundled local Antigravity LS bridge (`SendUserCascadeMessage`) and always sends explicit **visible** metadata-only wakes (`[WECHAT_DOCS_WAKE]` / `[TDOCS_MONITOR_WAKE]`), never inheriting Codex's global `hidden` runtime setting. At the bridge layer, any `hidden` request is rejected permanently (`rejected_permanent`, `retryable: false`) without retry loops.
+  - Default delivery policy for Antigravity is `next_model_boundary` (in-flight injection at the next model boundary without cancelling running tools); `when_idle` is optional when queuing is explicitly requested.
+- **Failure & rollback isolation**:
+  - Antigravity wake timeouts or host unavailability are isolated from Codex polling, wakes, and `tdocs_monitor_poll_stop` draining, and reported separately in `wechat_status()` (`wake_notifiers` and `tdocs_monitoring.wake_notifiers`, including zero-subprocess `local_preflight_ready`).
+  - If a wake delivery outcome is `unknown`, the notifier queries the target Antigravity trajectory strictly by the original `notification_id` (`clientMessageId`, shrinking the tail window across `[500, 128, 32, 8]` on large chats; text-hash fallback disabled). Not finding it remains `unknown` and is never treated as "not sent" for automatic resend.
+
+### 2. Antigravity 2.0 response-size, image/document reading & schema-refresh practices
+
+- Antigravity spills MCP tool responses larger than `10 KiB` to disk, re-uploads inline media blocks on subsequent turns, and enforces a `180s` synchronous MCP RPC ceiling:
+  - Prefer `wechat_read_image(..., include_image_blocks=False)` or `wechat_read_attachments(..., include_image_blocks=False)` in Antigravity so the MCP performs full authorization, decryption, materialization, SHA-256 verification, and original-vs-preview labeling, then returns a compact JSON manifest (`< 4 KiB`) with authorized local/derived file paths in `returned[].rendered_path` (including rendered PDF/DOCX/PPTX page PNGs and decoded `wxgf` images) for Antigravity's native `read_file` multimodal reader.
+  - Prefer `wechat_capture_visible_image_preview(..., include_image_blocks=False)` when using the human-assisted viewport fallback; it returns the authorized preview image path in **`preview_path`** (still a non-original viewport preview).
+  - Use `wechat_events_list(..., compact=True)` when listing batches in Antigravity to omit redundant `payload_json` strings and stay comfortably below `10 KiB`.
+  - Keep `wechat_message_context_read` in small Antigravity-friendly pages (e.g., `max_messages <= 10`, `max_chars <= 4000`) because per-message HMAC tokens inflate JSON length quickly above `10 KiB`.
+  - Keep Office-to-PDF and multi-attachment reads in small bounded batches so each tool call finishes well under broker (`120s`) and Antigravity (`180s`) limits.
+- **Registration & parameter schema refresh gate**:
+  - First-time registration of `wechat-docs` in `~/.gemini/config/mcp_config.json` requires a full Antigravity desktop restart; subsequent backend updates reload via the shared broker without restarting Antigravity or Codex.
+  - Because tool count stays `51`, verifying tool count alone does **not** prove new parameters are loaded: after backend hot-reload on an already-registered Antigravity instance, invoke `RefreshMcpServers(shallow=false, serverName="wechat-docs")` and verify all new Antigravity parameter names (`target_host`, `delivery_policy`, `compact`, `include_image_blocks`) appear in `GetMcpServerStates` tool schemas.
+
+### 3. Antigravity owner-approval, exact confirmation phrases & shared-broker trust boundary
+
+- Outbound WeChat sends, file uploads, and Tencent Docs mutations remain governed by immutable drafts, expiry, dedupe, and default-off runtime flags across all hosts, covering both `approve_draft` (`owner_authorization_refs`) and `verify_attachment_draft` (`owner_confirmation_ref`).
+- **Shared-broker trust boundary**: The local shared HTTP broker does not inject a trusted caller-host header, so the shared tool surface is only for trusted local host clients. For drafts bound to an Antigravity WeChat `subscription_id`, the server enforces native Antigravity verification directly from the ledger's `target_host` (cannot be bypassed by omitting `host` or passing `host="codex"`). **For unbound Tencent Docs mutation drafts (`subscription_id=""`), Antigravity MUST explicitly pass `"host": "antigravity"` in every `owner_authorization_refs` entry** so the server executes native trajectory verification instead of falling back to the legacy Codex shape check.
+- **Mandatory workflow & exact single-line confirmation phrases (do not bypass via pre-draft messages or phrase-less persistent policies)**:
+  1. First create the immutable draft via `outbound_prepare` / upload prepare to obtain `draft_id`, `content_sha256`, and `created_at`.
+  2. Present the draft summary and ask the owner to reply in the native Antigravity desktop input box **after** `draft.created_at` with the exact single-line phrase:
+     - Draft approval (`approve_draft`):
+       `APPROVE_WECHAT_DOCS_DRAFT <draft_id> <content_sha256>`
+     - Attachment reception confirmation (`verify_attachment_draft`):
+       `CONFIRM_WECHAT_DOCS_ATTACHMENT <draft_id> <content_sha256> <receiver_status>`
+       (where `<receiver_status>` is `receiver_visible_and_downloadable` or `receiver_downloaded`)
+  3. Pass the exact 5-key reference (plus optional `step_index` strongly recommended for constant-KB streaming on long chats, and optional `trajectory_id`):
+     - `host`: `"antigravity"`
+     - `conversation_id`: Antigravity `cascadeId`
+     - `turn_id`: `metadata.executionId`
+     - `message_item_id`: `userInput.clientMessageId`
+     - `role`: `"user"`
+     - `authorized_at`: `metadata.createdAt` (ISO-8601 with explicit timezone; verified at exact UTC instant `>= draft.created_at`)
+- Because Antigravity logs both human typing and external injections as `USER_INPUT`, the server invokes `verify_owner_input` to positively confirm desktop human UI provenance (`userConfig` + `userAgentSpec` + `CORTEX_STEP_SOURCE_USER_EXPLICIT` + strict `sourceTrajectoryStepInfo`), verify the exact UTC timestamp and exact confirmation phrase via `verified_text`/`text_sha256`, and reject proxy-forwarded envelopes (`[COMMUNICATION_CORE message_id=...]`) or wake envelopes (`[WECHAT_DOCS_WAKE]`, `[TDOCS_MONITOR_WAKE]`). Unverified drafts always remain unapproved.
