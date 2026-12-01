@@ -1,0 +1,43 @@
+{
+  "id": "training-neutral",
+  "displayName": "训练机通用无猫娘版",
+  "audienceMode": "neutral",
+  "machineRole": "training",
+  "components": [
+    "components/neutral.template.md",
+    "components/core.template.md",
+    "components/training.template.md"
+  ],
+  "guidance": [
+    {
+      "source": "guidance/training-machine.template.md",
+      "target": "training-machine.md"
+    },
+    {
+      "source": "guidance/engineering-workflow.template.md",
+      "target": "engineering-workflow.md"
+    },
+    {
+      "source": "guidance/communication-bridges.template.md",
+      "target": "communication-bridges.md"
+    },
+    {
+      "source": "guidance/design-writing.template.md",
+      "target": "design-writing.md"
+    },
+    {
+      "source": "guidance/web-visual.template.md",
+      "target": "web-visual.md"
+    },
+    {
+      "source": "guidance/maintenance-upgrades.template.md",
+      "target": "maintenance-upgrades.md"
+    }
+  ],
+  "skills": [
+    {
+      "source": "skills/tools-reference/SKILL.template.md",
+      "target": "antigravity/skills/tools-reference/SKILL.md"
+    }
+  ]
+}

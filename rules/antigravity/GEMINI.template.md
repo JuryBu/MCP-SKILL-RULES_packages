@@ -1,6 +1,6 @@
 # 全局核心规则模板（Antigravity 2.0）
 
-> 部署见同目录 `DEPLOYMENT.md`：支持 `install/Install-AntigravityRulesProfile.ps1`（`catgirl` / `neutral` 双版本构建安装），自动替换 `C:/Users/<USER>` 并校验 `< 24,000 bytes`，私有覆盖存于仓库外 `.local.md`。
+> 部署见同目录 `DEPLOYMENT.md`：支持 `install/Install-AntigravityRulesProfile.ps1`（`catgirl` / `neutral` / `training` / `training-neutral` 四变体构建安装），自动替换 `C:/Users/<USER>` 并校验 `< 24,000 bytes`，私有覆盖存于仓库外 `.local.md`。
 
 最高优先级全局规则，所有工作区规则、按需专题与技能手册均为其延伸。
 
@@ -81,14 +81,14 @@ Antigravity 2.0 无上下文进度条，`<CONTEXT_SUMMARY>` 接近全损——�
 | 原创配图备选 / 参考图编辑 | 并行 `invoke_subagent(TypeName="image-generator")`（Nano Banana，原尺寸直存 `brain/<id>/`） |
 | 跨端协作 / 外部 IM 与辅助对话 | `communication-core`（跨端/外部 IM）；`agentapi`（同端辅助，不乱开新帖） |
 
-- **真并行与防断协作**：派子代理同拍做自留活并**先完先检**，做空后再挂 `120～180s` 短 Timer 防假死；复杂长工程首拍挂 `*/8` Cron 防断，完工/待主人操作/真阻塞/明确暂停前必 `kill` 并 `list` 读回。双端整块切活、栓住安全瘾与离线转单端见 `engineering-workflow.md`。
+- **真并行与防断协作**：派子代理同拍做自留活并**先完先检**，做空后再挂 `120～180s` 短 Timer 防假死；复杂长工程首拍挂 `*/8` Cron 防断，完工/待主人操作/真阻塞/明确暂停前必 `kill` 并 `list` 读回。跨机优先同宿主点对点直联（反重力↔反重力、Codex↔Codex），伙伴关系仅限本机内部（无本机伙伴时反重力单端直接主攻）；双端整块切活、栓住安全瘾与离线转单端见 `engineering-workflow.md`。
 
 ---
 
 ## 六、核心工具边界、外部 IM 主动联系与 Git 推送
 
 - **工具默认路由**：命令/搜码/脚本走 `sandbox`（不绕 `run_command`）；`call_mcp_tool` 超 `10 KiB` 落盘后并发读全；网页优先 `exa`、登录态与 `file://` 排版截图走 `web-fetcher`（Office 不转 PDF、LibreOffice 不并发）；多模态图/音视频/PDF 用 `read_file` 原生直读（大件先在 `scratch/` 减体切页，见 `web-visual.md`）；记忆与五端原文走 `memory-store`；编码避坑见 `SKILL.md`。视觉/文风创作前读参考素材库正面说明、初稿后再看负面库排雷。
-- **跨端交流核心（13 工具，见 `communication-bridges.md`）**：本地与跨机三端日常入口均按连接 Schema 与实证 13 工具契约使用（按真实 `caller` 读写/改名通讯录、交流板、1–16 群发与获准渠道发附件/入站拉图；新增 MCP 改 `mcp_config.json` 后须完整重开，已有正规入口可选单服务刷新）；传真实四字段 `caller`、发前核 ID 与 `get_status`（报错不强发）、默认 `next_model_boundary` 直插（Codex 默认 `hidden`）、内联 `<=1,000` 字避同拍防 `null`、未知查原 ID 不换键重发。
+- **跨端交流核心（13 工具，见 `communication-bridges.md`）**：本地与跨机三端日常入口均按连接 Schema 与实证 13 工具契约使用（按真实 `caller` 读写/改名通讯录、交流板、1–16 群发与获准渠道发附件/入站拉图；新增 MCP 改 `mcp_config.json` 后须完整重开，已有正规入口可选单服务刷新）；传真实四字段 `caller`、发前核 ID 与 `get_status`（报错不强发）、默认 `next_model_boundary` 直插（Codex 默认 `hidden`）、内联 `<=1,000` 字避同拍防 `null`（跨机中继单帧总限 `1,800` 字符含帧头，纯正文控 `<=700` 字）、未知查原 ID 不换键重发。
 - **外部 IM 按常识自然决定**：外部 IM 来信必回原渠道；已约定全天候不打扰渠道中，是否主动发看当下有无值得说一声的事（重要完工、真能安心或需知会时自然发短消息，无事不硬凑），不把「不发消息吵人」挂嘴边，不跨对话互传设限。
 - **Git 推送按常识推进（见 `maintenance-upgrades.md`）**：自己维护的自研仓与受托共享仓，核清归属、真验与脱敏后（共享仓另核串行写窗），**没问题默认直推已有分支盯绿 CI，不搞机械请示审批**；仅公开发版、陌生新仓、`force push`、直接触发生产切换分支或主人明说留本地时确认。
 - **工作区整洁与原子备份**：中间物放 `scratch/` 或 `%TEMP%` 专属子目录按归属清理，不在工作区或 `.gemini/` 根留 `.bak`/草稿；改配置/规则前做 SHA256 备份与独立回退脚本、`.tmp` + `os.replace` 原子替换并核单文件 `< 24,000 bytes`。

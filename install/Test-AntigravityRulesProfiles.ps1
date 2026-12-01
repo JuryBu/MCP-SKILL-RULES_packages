@@ -22,7 +22,7 @@ $maxHealthyGeminiBytes = 18000
 $tempParent = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\', '/')
 $testRoot = [System.IO.Path]::GetFullPath((Join-Path $tempParent ("agy-rules-test-" + [guid]::NewGuid().ToString("N"))))
 
-$expectedManagedRelativePaths = @(
+$expectedUniversalRelativePaths = @(
     "GEMINI.md",
     "guidance\engineering-workflow.md",
     "guidance\communication-bridges.md",
@@ -31,6 +31,26 @@ $expectedManagedRelativePaths = @(
     "guidance\maintenance-upgrades.md",
     "antigravity\skills\tools-reference\SKILL.md"
 )
+$expectedTrainingRelativePaths = @(
+    "GEMINI.md",
+    "guidance\training-machine.md",
+    "guidance\engineering-workflow.md",
+    "guidance\communication-bridges.md",
+    "guidance\design-writing.md",
+    "guidance\web-visual.md",
+    "guidance\maintenance-upgrades.md",
+    "antigravity\skills\tools-reference\SKILL.md"
+)
+function Get-ExpectedRelativePathsForProfile {
+    param([Parameter(Mandatory = $true)][string]$Profile)
+    if ($Profile -in @("training", "training-neutral")) { return $expectedTrainingRelativePaths }
+    return $expectedUniversalRelativePaths
+}
+function Get-ExpectedAudienceForProfile {
+    param([Parameter(Mandatory = $true)][string]$Profile)
+    if ($Profile -in @("neutral", "training-neutral")) { return "neutral" }
+    return "catgirl"
+}
 
 function Assert-Contains {
     param(
@@ -87,8 +107,10 @@ function Assert-BuiltProfileBundle {
         [switch]$ExpectPlaceholders
     )
 
+    $expectedPaths = Get-ExpectedRelativePathsForProfile -Profile $Profile
+    $audienceMode = Get-ExpectedAudienceForProfile -Profile $Profile
     $fileMap = @{}
-    foreach ($rel in $expectedManagedRelativePaths) {
+    foreach ($rel in $expectedPaths) {
         $fullPath = Join-Path $Root $rel
         $content = Assert-FileFormatAndBudget -Path $fullPath -Context "$Profile ($rel)"
         if ($ExpectPlaceholders) {
@@ -103,7 +125,7 @@ function Assert-BuiltProfileBundle {
 
     $geminiText = $fileMap["GEMINI.md"]
     $maintenanceText = $fileMap["guidance\maintenance-upgrades.md"]
-    $combinedText = ($expectedManagedRelativePaths | ForEach-Object { $fileMap[$_] }) -join "`n"
+    $combinedText = ($expectedPaths | ForEach-Object { $fileMap[$_] }) -join "`n"
 
     # Anti-suffocation guard: keep always-on GEMINI.md well below 24KB to prevent telex jargon compression
     $geminiBytes = ([System.IO.File]::ReadAllBytes((Join-Path $Root "GEMINI.md"))).Length
@@ -114,6 +136,23 @@ function Assert-BuiltProfileBundle {
     # Structural & hard technical invariants (non-brittle ASCII/technical anchors only)
     foreach ($marker in @("read_file", "update_steps", "communication-core", "communication_contacts", "24,000", "force push", "USER_INPUT", "push to a remote only when the user asks", "sandbox_launch", "3m0s", "10 KiB", "PyMuPDF", "150 DPI")) {
         Assert-Contains $combinedText $marker "$Profile structural technical baseline"
+    }
+    if ($Profile -in @("training", "training-neutral")) {
+        foreach ($tMarker in @("local_role = training", "[Antigravity/training]", "ready_to_run=true", "antigravity-model-*", ".gemini/guidance/training-machine.md)")) {
+            Assert-Contains $geminiText $tMarker "$Profile GEMINI.md training-role baseline"
+        }
+        foreach ($tmMarker in @("READ_ONLY_INTAKE", "antigravity-model-*", "Antigravity-Machine: training", "1,800", "<= 700")) {
+            Assert-Contains $fileMap["guidance\training-machine.md"] $tmMarker "$Profile training-machine.md baseline"
+        }
+        $threeLayerMarker = [regex]::Unescape('\u4e09\u5c42\u5206\u9a8c')
+        $dualAccountMarker = [regex]::Unescape('\u53cc\u673a\u540c\u8d26\u53f7\u5bf9\u7167\u6392\u969c')
+        Assert-Contains $fileMap["guidance\training-machine.md"] $threeLayerMarker "$Profile training-machine.md 3-layer verification baseline"
+        Assert-Contains $fileMap["guidance\training-machine.md"] $dualAccountMarker "$Profile training-machine.md dual-machine account check baseline"
+    } else {
+        Assert-NotContains $geminiText "local_role = training" "$Profile negative training-role isolation"
+        if (Test-Path -LiteralPath (Join-Path $Root "guidance\training-machine.md")) {
+            throw "$Profile negative isolation failed: unexpected guidance\training-machine.md found"
+        }
     }
     Assert-Contains $maintenanceText "git add -- <paths>" "$Profile maintenance-upgrades safe staging baseline"
     Assert-Contains $maintenanceText "git diff --cached" "$Profile maintenance-upgrades diff check baseline"
@@ -132,7 +171,7 @@ function Assert-BuiltProfileBundle {
         ([regex]::Unescape('\u5fc5\u62bd\u53d6\u6e05\u6670 WebP \u5173\u952e\u5e27')),
         "*/20"
     )
-    foreach ($rel in $expectedManagedRelativePaths) {
+    foreach ($rel in $expectedPaths) {
         foreach ($toxic in $toxicRegressions) {
             Assert-NotContains $fileMap[$rel] $toxic "$Profile ($rel) toxic regression check"
         }
@@ -145,9 +184,9 @@ function Assert-BuiltProfileBundle {
     $kaomojiWord = [regex]::Unescape('\u989c\u6587\u5b57')
     $kaomojiSample = [regex]::Unescape('(\u30ce\u2200\u00b4)')
 
-    if ($Profile -eq "catgirl") {
+    if ($audienceMode -eq "catgirl") {
         foreach ($marker in @($ownerWord, $catgirlWord)) {
-            Assert-Contains $geminiText $marker "catgirl GEMINI persona"
+            Assert-Contains $geminiText $marker "$Profile GEMINI persona"
         }
         $badReplacements = @(
             ([regex]::Unescape('\u4e3b\u4eba\u76ee\u5f55')),
@@ -168,18 +207,18 @@ function Assert-BuiltProfileBundle {
             ([regex]::Unescape('`\u4ea4\u6d41\u8fd1\u51b5_agy.md`'))
         )
         $bareRecentRegex = '(?<!' + [regex]::Escape($ownerWord) + ')' + [regex]::Unescape('\u4ea4\u6d41\u8fd1\u51b5(_agy)?\.md')
-        foreach ($rel in $expectedManagedRelativePaths) {
+        foreach ($rel in $expectedPaths) {
             foreach ($bad in $badReplacements) {
-                Assert-NotContains $fileMap[$rel] $bad "catgirl ($rel) audience conversion integrity"
+                Assert-NotContains $fileMap[$rel] $bad "$Profile ($rel) audience conversion integrity"
             }
             if ([regex]::IsMatch($fileMap[$rel], $bareRecentRegex)) {
-                throw "catgirl ($rel) missed audience conversion for recent-status filename"
+                throw "$Profile ($rel) missed audience conversion for recent-status filename"
             }
         }
-    } elseif ($Profile -eq "neutral") {
-        foreach ($rel in $expectedManagedRelativePaths) {
+    } elseif ($audienceMode -eq "neutral") {
+        foreach ($rel in $expectedPaths) {
             foreach ($forbidden in @($ownerWord, $catgirlWord, $meowWord, $kaomojiWord, $kaomojiSample)) {
-                Assert-NotContains $fileMap[$rel] $forbidden "neutral ($rel) persona isolation"
+                Assert-NotContains $fileMap[$rel] $forbidden "$Profile ($rel) persona isolation"
             }
         }
     }
@@ -268,16 +307,17 @@ function Assert-Sanitization {
 try {
     New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
 
-    # 1. Build both profiles (catgirl & neutral) with standard user profile
+    # 1. Build all 4 profiles (catgirl, neutral, training, training-neutral) with standard user profile
+    $allProfiles = @("catgirl", "neutral", "training", "training-neutral")
     $stdUserProfile = Join-Path ("C:" + [char]92 + "Users") "ExampleUser"
     $buildRoot = Join-Path $testRoot "build"
-    foreach ($profileId in @("catgirl", "neutral")) {
+    foreach ($profileId in $allProfiles) {
         $outDir = Join-Path $buildRoot $profileId
         & $buildScript -Profile $profileId -OutputDirectory $outDir -TargetUserProfile $stdUserProfile -RulesParentRoot $toolkitRoot | Out-Null
         $null = Assert-BuiltProfileBundle -Root $outDir -Profile $profileId
     }
 
-    # 2. 20-char, 30-char & 30-char-4-space username stress build tests
+    # 2. 20-char, 30-char & 30-char-4-space username stress build tests across all 4 profiles
     $stressCases = @(
         @{ Name = "TwentyCharUser123456"; Dir = "stress-20char"; ExpectUri = $null },
         @{ Name = "ThirtyCharUserName123456789012"; Dir = "stress-30char"; ExpectUri = $null },
@@ -285,16 +325,24 @@ try {
     )
     foreach ($sc in $stressCases) {
         $uProfile = Join-Path ("C:" + [char]92 + "Users") $sc.Name
-        foreach ($profileId in @("catgirl", "neutral")) {
+        foreach ($profileId in $allProfiles) {
             $sDir = Join-Path (Join-Path $testRoot $sc.Dir) $profileId
             & $buildScript -Profile $profileId -OutputDirectory $sDir -TargetUserProfile $uProfile -RulesParentRoot $toolkitRoot | Out-Null
             $sMap = Assert-BuiltProfileBundle -Root $sDir -Profile $profileId
             if ($sc.ExpectUri) {
                 Assert-Contains $sMap["GEMINI.md"] $sc.ExpectUri "$profileId $($sc.Dir) URI encoding"
+                if ($profileId -in @("training", "training-neutral")) {
+                    $tmUriExpected = "file:///C" + ":/Users/" + $sc.ExpectUri + "/.gemini/guidance/training-machine.md"
+                    Assert-Contains $sMap["GEMINI.md"] $tmUriExpected "$profileId $($sc.Dir) training-machine URI link"
+                }
             } else {
                 Assert-Contains $sMap["GEMINI.md"] $sc.Name "$profileId $($sc.Dir) username replacement"
+                if ($profileId -in @("training", "training-neutral")) {
+                    $tmLinkExpected = "file:///C" + ":/Users/" + $sc.Name + "/.gemini/guidance/training-machine.md"
+                    Assert-Contains $sMap["GEMINI.md"] $tmLinkExpected "$profileId $($sc.Dir) training-machine link"
+                }
             }
-            foreach ($rel in $expectedManagedRelativePaths) {
+            foreach ($rel in (Get-ExpectedRelativePathsForProfile -Profile $profileId)) {
                 $bLen = ([System.IO.File]::ReadAllBytes((Join-Path $sDir $rel))).Length
                 if (($maxRuleBytes - $bLen) -lt 500) {
                     throw "$profileId $($sc.Dir) headroom < 500 B for ${rel}: $bLen B"
@@ -429,10 +477,72 @@ try {
     if ([System.IO.File]::ReadAllText((Join-Path $fakeGuidanceDir "account-status.local.md"), $strictUtf8) -cne $privateAccountContent) { throw "Rollback altered account-status.local.md" }
     if (@(Get-ChildItem -LiteralPath $fakeGeminiHome -Recurse -File -Filter "*.tmp.*").Count -gt 0) { throw "Leftover .tmp.* found after atomic install" }
 
+    # 4d. Training profile isolated upgrade, training-neutral switch & full rollback verification
+    $fakeTrainingHome = Join-Path $testRoot "fake-training-home"
+    $fakeTrainingGuidance = Join-Path $fakeTrainingHome "guidance"
+    New-Item -ItemType Directory -Force -Path $fakeTrainingGuidance | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $fakeTrainingGuidance "personal-care.local.md"), $privateCareContent, $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $fakeTrainingGuidance "account-status.local.md"), $privateAccountContent, $utf8NoBom)
+
+    # Start from 7-file neutral baseline, upgrade to 8-file training, switch to 8-file training-neutral, then rollback to neutral baseline
+    & $installScript -Profile "neutral" -GeminiHome $fakeTrainingHome -TargetUserProfile $stdUserProfile -RulesParentRoot $toolkitRoot | Out-Null
+    $null = Assert-BuiltProfileBundle -Root $fakeTrainingHome -Profile "neutral"
+    $neutralGeminiBefore = [System.IO.File]::ReadAllText((Join-Path $fakeTrainingHome "GEMINI.md"), $strictUtf8)
+
+    & $installScript -Profile "training" -GeminiHome $fakeTrainingHome -TargetUserProfile $stdUserProfile -RulesParentRoot $toolkitRoot | Out-Null
+    $null = Assert-BuiltProfileBundle -Root $fakeTrainingHome -Profile "training"
+    $tBackupDirs1 = @(Get-ChildItem -LiteralPath (Join-Path $fakeTrainingHome "backups") -Directory | Sort-Object Name)
+    if ($tBackupDirs1.Count -ne 2) { throw "Expected 2 backup dirs after training upgrade, got $($tBackupDirs1.Count)" }
+    $tUpgradeManifest = (Assert-FileFormatAndBudget -Path (Join-Path $tBackupDirs1[1].FullName "manifest.json") -Context "Training upgrade manifest.json" -SkipSizeLimit) | ConvertFrom-Json
+    if ($tUpgradeManifest.fileCount -ne 7 -or @($tUpgradeManifest.files).Count -ne 7) {
+        throw "Expected 7 backed-up files on neutral->training upgrade, got $($tUpgradeManifest.fileCount)"
+    }
+    $expectedCreatedTm = Join-Path $fakeTrainingGuidance "training-machine.md"
+    if (@($tUpgradeManifest.createdFiles).Count -ne 1 -or @($tUpgradeManifest.createdFiles)[0] -ine $expectedCreatedTm) {
+        throw "Expected createdFiles to contain only training-machine.md on neutral->training upgrade"
+    }
+
+    & $installScript -Profile "training-neutral" -GeminiHome $fakeTrainingHome -TargetUserProfile $stdUserProfile -RulesParentRoot $toolkitRoot | Out-Null
+    $null = Assert-BuiltProfileBundle -Root $fakeTrainingHome -Profile "training-neutral"
+    $tBackupDirs2 = @(Get-ChildItem -LiteralPath (Join-Path $fakeTrainingHome "backups") -Directory | Sort-Object Name)
+    if ($tBackupDirs2.Count -ne 3) { throw "Expected 3 backup dirs after training-neutral switch, got $($tBackupDirs2.Count)" }
+    $tSwitchManifest = (Assert-FileFormatAndBudget -Path (Join-Path $tBackupDirs2[2].FullName "manifest.json") -Context "Training-neutral switch manifest.json" -SkipSizeLimit) | ConvertFrom-Json
+    if ($tSwitchManifest.fileCount -ne 8 -or @($tSwitchManifest.files).Count -ne 8) {
+        throw "Expected 8 backed-up files on training->training-neutral switch, got $($tSwitchManifest.fileCount)"
+    }
+    if ([System.IO.File]::ReadAllText((Join-Path $fakeTrainingGuidance "personal-care.local.md"), $strictUtf8) -cne $privateCareContent) {
+        throw "Training/training-neutral install altered personal-care.local.md"
+    }
+    if ([System.IO.File]::ReadAllText((Join-Path $fakeTrainingGuidance "account-status.local.md"), $strictUtf8) -cne $privateAccountContent) {
+        throw "Training/training-neutral install altered account-status.local.md"
+    }
+
+    # Rollback using neutral->training upgrade manifest: remove created training-machine.md & restore prior 7 files verbatim
+    foreach ($cFile in @($tUpgradeManifest.createdFiles)) {
+        if (Test-Path -LiteralPath $cFile -PathType Leaf) { Remove-Item -LiteralPath $cFile -Force }
+    }
+    if (Test-Path -LiteralPath $expectedCreatedTm) { throw "Training rollback did not remove created training-machine.md" }
+    foreach ($entry in @($tUpgradeManifest.files)) {
+        Copy-Item -LiteralPath $entry.backupPath -Destination $entry.originalPath -Force
+        if ((Get-FileHash -LiteralPath $entry.originalPath -Algorithm SHA256).Hash -ne $entry.sha256) {
+            throw "Training rollback SHA256 mismatch for $($entry.relativePath)"
+        }
+    }
+    if ([System.IO.File]::ReadAllText((Join-Path $fakeTrainingHome "GEMINI.md"), $strictUtf8) -cne $neutralGeminiBefore) {
+        throw "Training rollback did not restore prior neutral GEMINI.md verbatim"
+    }
+    if ([System.IO.File]::ReadAllText((Join-Path $fakeTrainingGuidance "personal-care.local.md"), $strictUtf8) -cne $privateCareContent -or
+        [System.IO.File]::ReadAllText((Join-Path $fakeTrainingGuidance "account-status.local.md"), $strictUtf8) -cne $privateAccountContent) {
+        throw "Training rollback altered private .local.md files"
+    }
+    if (@(Get-ChildItem -LiteralPath $fakeTrainingHome -Recurse -File -Filter "*.tmp.*").Count -gt 0) {
+        throw "Leftover .tmp.* found after training atomic install"
+    }
+
     # 5. Strict 3-layer sanitization scan
     Assert-Sanitization -RulesDirectory $rulesRoot -InstallDirectory $installRoot
 
-    Write-Output "Antigravity Rules engineering checks passed (structural + breathing cap <= $maxHealthyGeminiBytes B + toxic-regression block + dual-profile + rollback + sanitization). Note: model behavior must be verified via real-scenario regression, not static text checks."
+    Write-Output "Antigravity Rules engineering checks passed (structural + breathing cap <= $maxHealthyGeminiBytes B + toxic-regression block + 4-profile[catgirl/neutral/training/training-neutral] + rollback + sanitization). Note: model behavior must be verified via real-scenario regression, not static text checks."
 } finally {
     $resolvedRoot = [System.IO.Path]::GetFullPath($testRoot).TrimEnd('\', '/')
     $resolvedParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $resolvedRoot)).TrimEnd('\', '/')

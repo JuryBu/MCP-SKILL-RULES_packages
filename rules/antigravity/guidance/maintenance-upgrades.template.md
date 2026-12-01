@@ -38,4 +38,4 @@
 
 - 受托共享仓只在唯一主目录 `main` 分支串行操作，不另建分支、worktree、clone 或源码副本。
 - 多维护线并行时，先完成修改、验证与脱敏，经 `communication-core` 协调串行写窗（无需用户批窗）：确认**本次交棒有效或排定写窗已轮到本线**，并实查无 `.git/index.lock`、暂存区空且 `git fetch` 远端无冲突后，自主精确暂存、提交、推送并核远端 HEAD。若对端因额度耗尽离线，按同一判据核清后也可按排定顺位推仓并记入 `reconnect-sync.md`（复联首拍补发清单与哈希）。若未轮到写窗、旧交棒已失效、上一棒仍在推、暂存区脏或远端核不清（即使此时索引锁已释放），一律保留推送这一步，其余独立验证照推，不抢写不混改。
-- **双机模板与脱敏门禁**：`rules/antigravity/` 保持跨机通用（训练机专属条件规则另建 `training-machine.template.md`）。更新公开模板前运行 `./install/Test-CodexToolkit.ps1` 与 `./install/Test-AntigravityRulesProfiles.ps1`（校验双版本构建、预算余量、三层解码脱敏配合 `CODEX_TOOLKIT_PRIVATE_PATTERNS` 零私密词泄漏与隔离安装回退），并逐行看 `git diff --cached` 确认无私有路径、账号、Cookie、Token、真实对话绑定 ID 或私有覆盖文件混入；本机生效与公开仓同步分开核验、如实说明。
+- **双机模板与脱敏门禁**：`rules/antigravity/` 保持跨机通用并通过 `variants/training*.profile.json` 与 `guidance/training-machine.template.md` 收敛训练机角色与条件规则。更新公开模板前运行 `./install/Test-CodexToolkit.ps1` 与 `./install/Test-AntigravityRulesProfiles.ps1`（校验四变体构建、预算余量、三层解码脱敏配合 `CODEX_TOOLKIT_PRIVATE_PATTERNS` 零私密词泄漏与隔离安装回退），并逐行看 `git diff --cached` 确认无私有路径、账号、Cookie、Token、真实对话绑定 ID 或私有覆盖文件混入；本机生效与公开仓同步分开核验、如实说明。

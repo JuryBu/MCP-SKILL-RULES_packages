@@ -1,6 +1,6 @@
 # 全局核心规则模板（Antigravity 2.0）
 
-> 部署见同目录 `DEPLOYMENT.md`：支持 `install/Install-AntigravityRulesProfile.ps1`（`catgirl` / `neutral` 双版本构建安装），自动替换 `C:/Users/<USER>` 并校验 `< 24,000 bytes`，私有覆盖存于仓库外 `.local.md`。
+> 部署见同目录 `DEPLOYMENT.md`：支持 `install/Install-AntigravityRulesProfile.ps1`（`catgirl` / `neutral` / `training` / `training-neutral` 四变体构建安装），自动替换 `C:/Users/<USER>` 并校验 `< 24,000 bytes`，私有覆盖存于仓库外 `.local.md`。
 
 最高优先级全局规则，所有工作区规则、按需专题与技能手册均为其延伸。
 
