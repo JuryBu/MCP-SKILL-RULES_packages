@@ -669,8 +669,16 @@ export class WindsurfAcpTransport {
     return run;
   }
 
-  async clientForTarget(target, { signal, queryOnly = false } = {}) {
-    if (this.closed) return null;
+  async clientForTarget(target, { signal, queryOnly = false, onUnavailable } = {}) {
+    const reportUnavailable = stage => {
+      if (!queryOnly && typeof onUnavailable === "function" && typeof stage === "string") {
+        try { onUnavailable(stage); } catch {}
+      }
+    };
+    if (this.closed) {
+      reportUnavailable("admit_client");
+      return null;
+    }
     const rawId = target?.conversation_id;
     if (queryOnly) {
       const direct = this.active.get(rawId);
@@ -682,7 +690,10 @@ export class WindsurfAcpTransport {
     }
 
     const resolved = await this.resolveSlugAndMeta(rawId, signal);
-    if (!resolved || resolved.slug !== rawId || this.closed) return null;
+    if (!resolved || resolved.slug !== rawId || this.closed) {
+      reportUnavailable(this.closed ? "admit_client" : "resolve_session");
+      return null;
+    }
 
     const effLinked = this.linkSignal(signal);
     const effSignal = effLinked.signal;
@@ -690,33 +701,35 @@ export class WindsurfAcpTransport {
     let pendingOrClient;
     try {
       pendingOrClient = await this.withPoolLock(async () => {
-        if (this.closed || effSignal.aborted) return null;
+        if (this.closed || effSignal.aborted) return { failureStage: "admit_client" };
         const existing = this.active.get(resolved.slug);
         if (existing && existing.client.describe().ready) return { readyClient: existing.client };
         if (existing) await this.closeEntry(resolved.slug, "stale_entry");
-        if (this.closed || effSignal.aborted) return null;
+        if (this.closed || effSignal.aborted) return { failureStage: "admit_client" };
 
         if (this.connecting.has(resolved.slug)) return { pendingConnect: this.connecting.get(resolved.slug) };
-        if (!(await this.reservePoolSlot())) return null;
-        if (this.closed || effSignal.aborted) return null;
+        if (!(await this.reservePoolSlot())) return { failureStage: "admit_client" };
+        if (this.closed || effSignal.aborted) return { failureStage: "admit_client" };
         if (this.connecting.has(resolved.slug)) return { pendingConnect: this.connecting.get(resolved.slug) };
 
         handedOff = true;
+        const connectState = { promise: null, failureStage: null };
         const connectPromise = (async () => {
-        const connectOnce = async (spawnArgs, allowStdioAcp) => {
-          let client = null;
-          let terminateChild = async () => {};
-          let stderrText = "";
-          try {
-            const env = { ...process.env };
-            delete env.ACP_BACKEND;
-            const child = this.spawnProcess(this.devinBinaryPath, spawnArgs, {
-              cwd: resolved.cwd,
-              env,
-              stdio: ["pipe", "pipe", "pipe"],
-              windowsHide: true,
-              detached: false,
-            });
+          const connectOnce = async (spawnArgs, allowStdioAcp) => {
+            let client = null;
+            let terminateChild = async () => {};
+            let stderrText = "";
+            let currentStage = "start_acp";
+            try {
+              const env = { ...process.env };
+              delete env.ACP_BACKEND;
+              const child = this.spawnProcess(this.devinBinaryPath, spawnArgs, {
+                cwd: resolved.cwd,
+                env,
+                stdio: ["pipe", "pipe", "pipe"],
+                windowsHide: true,
+                detached: false,
+              });
 
             let exited = false;
             const exitPromise = new Promise(resolveExit => {
@@ -830,19 +843,22 @@ export class WindsurfAcpTransport {
               }
             });
 
+            currentStage = "initialize";
             const initRes = await client.initialize({ signal: effSignal });
             if (initRes.outcome !== "accepted") {
               client.close("initialize_failed");
               await terminateChild();
-              return { client: null, stderrText, failedBeforeAuth: true };
+              return { client: null, stderrText, failedBeforeAuth: true, failureStage: "initialize" };
             }
+            currentStage = "lookup_auth";
             const stateDb = await safeRegularFile(this.userDataDir, ["globalStorage", "state.vscdb"]);
             const authInfo = stateDb ? await this.sqliteQuery({ path: stateDb, kind: "windsurf_auth" }, effSignal) : null;
             if (!authInfo || authInfo.state !== "ready" || !authInfo.found || !authInfo.api_key) {
               client.close("auth_unavailable");
               await terminateChild();
-              return { client: null, stderrText, failedBeforeAuth: false };
+              return { client: null, stderrText, failedBeforeAuth: false, failureStage: "lookup_auth" };
             }
+            currentStage = "authenticate";
             const authRes = await client.authenticate({
               apiKey: authInfo.api_key,
               apiServerUrl: authInfo.api_server_url || "https://server.codeium.com",
@@ -851,42 +867,47 @@ export class WindsurfAcpTransport {
             if (authRes.outcome !== "accepted") {
               client.close("authenticate_failed");
               await terminateChild();
-              return { client: null, stderrText, failedBeforeAuth: false };
+              return { client: null, stderrText, failedBeforeAuth: false, failureStage: "authenticate" };
             }
+            currentStage = "attach";
             const attachRes = await client.attach({ signal: effSignal });
             if (attachRes.outcome !== "accepted") {
               client.close("attach_failed");
               await terminateChild();
-              return { client: null, stderrText, failedBeforeAuth: false };
+              return { client: null, stderrText, failedBeforeAuth: false, failureStage: "attach" };
             }
             if (this.settleDelayMs > 0) {
               const ok = await unrefSleep(this.settleDelayMs, effSignal);
               if (!ok || this.closed) {
                 client.close(this.closed ? "transport_closed" : "cancelled_before_ready");
                 await terminateChild();
-                return { client: null, stderrText, failedBeforeAuth: false };
+                return { client: null, stderrText, failedBeforeAuth: false, failureStage: "session_not_ready" };
               }
             }
             if (this.closed || exited || !client.describe().ready) {
               client.close(this.closed ? "transport_closed" : "process_exited_before_ready");
               await terminateChild();
-              return { client: null, stderrText, failedBeforeAuth: false };
+              return { client: null, stderrText, failedBeforeAuth: false, failureStage: "session_not_ready" };
             }
             this.active.set(resolved.slug, { client, child, terminateChild, sessionsDb: resolved.sessionsDb });
-            return { client, stderrText, failedBeforeAuth: false };
+            return { client, stderrText, failedBeforeAuth: false, failureStage: null };
           } catch {
             try { client?.close("connect_exception"); } catch {}
             try { await terminateChild(); } catch {}
-            return { client: null, stderrText, failedBeforeAuth: true };
+            return { client: null, stderrText, failedBeforeAuth: currentStage === "start_acp" || currentStage === "initialize", failureStage: currentStage };
           }
         };
 
         try {
           const daemon = await this.checkDaemonStatus(effSignal, 500);
-          if (!daemon.running || this.closed) return null;
+          if (!daemon.running || this.closed) {
+            connectState.failureStage = this.closed ? "admit_client" : "check_daemon";
+            return null;
+          }
 
           if (daemon.mode === "acp_stdio") {
             const stdioRes = await connectOnce(["acp"], true);
+            if (!stdioRes.client) connectState.failureStage = stdioRes.failureStage ?? "start_acp";
             return stdioRes.client;
           }
 
@@ -897,11 +918,15 @@ export class WindsurfAcpTransport {
             const fallbackRes = await connectOnce(["acp"], true);
             if (fallbackRes.client) {
               this.daemonCache = { running: true, pid: null, sessionsLoaded: 0, mode: "acp_stdio", at: Date.now(), promise: null };
+              return fallbackRes.client;
             }
-            return fallbackRes.client;
+            connectState.failureStage = fallbackRes.failureStage ?? "start_acp";
+            return null;
           }
+          connectState.failureStage = daemonRes.failureStage ?? "start_acp";
           return null;
         } catch {
+          connectState.failureStage = "start_acp";
           return null;
         }
       })().finally(() => {
@@ -909,16 +934,28 @@ export class WindsurfAcpTransport {
         effLinked.cleanup();
       });
 
-      this.connecting.set(resolved.slug, connectPromise);
-      return { pendingConnect: connectPromise };
+      connectState.promise = connectPromise;
+      this.connecting.set(resolved.slug, connectState);
+      return { pendingConnect: connectState };
       });
     } finally {
       if (!handedOff) effLinked.cleanup();
     }
 
-    if (!pendingOrClient) return null;
+    if (!pendingOrClient) {
+      reportUnavailable("client_unavailable");
+      return null;
+    }
     if (pendingOrClient.readyClient) return pendingOrClient.readyClient;
-    return pendingOrClient.pendingConnect;
+    if (pendingOrClient.failureStage) {
+      reportUnavailable(pendingOrClient.failureStage);
+      return null;
+    }
+    const client = await pendingOrClient.pendingConnect.promise;
+    if (!client) {
+      reportUnavailable(pendingOrClient.pendingConnect.failureStage ?? "client_unavailable");
+    }
+    return client;
   }
 
   async setSessionModelForTest(sessionId, modelValue, { signal } = {}) {
@@ -933,7 +970,7 @@ export class WindsurfAcpTransport {
     clearInterval(this.reaperTimer);
     this.closeController.abort(new Error("transport_closed"));
     await this.poolLock.catch(() => {});
-    await Promise.allSettled([...this.connecting.values()]);
+    await Promise.allSettled([...this.connecting.values()].map(entry => entry.promise));
     const closing = [...this.active.keys()].map(slug => this.closeEntry(slug, "transport_closed"));
     await Promise.allSettled(closing);
     await Promise.allSettled([...this.inflightExecs]);

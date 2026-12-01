@@ -2,6 +2,20 @@ import { identityKey, normalizeTarget, requireText } from "../contracts.mjs";
 import { renderHostMessage } from "./host-message.mjs";
 
 const OUTCOMES = new Set(["accepted", "busy", "failed_before_send", "unknown"]);
+export const WINDSURF_PRE_SEND_STAGES = Object.freeze([
+  "resolve_session",
+  "admit_client",
+  "check_daemon",
+  "start_acp",
+  "initialize",
+  "lookup_auth",
+  "authenticate",
+  "attach",
+  "client_unavailable",
+  "binding_unverified",
+  "session_not_ready",
+]);
+const DIAGNOSTIC_STAGES = new Set(WINDSURF_PRE_SEND_STAGES);
 const TRANSIENT_CLOSE_REASONS = new Set([
   "pool_lru_evict", "pool_detach_settled_evict", "idle_ttl_expired", "idle_ttl_reconciled", "stale_entry", "process_exited", "eof",
 ]);
@@ -17,9 +31,16 @@ function result(input, outcome, reason, evidence = {}) {
   };
 }
 
-function busy(input, reason, fixedRetryMs) {
+function busy(input, reason, fixedRetryMs, preSendStage) {
   const retryAfterMs = fixedRetryMs ?? Math.min(45000, 1000 * (2 ** Math.min(6, Math.max(0, (input.delivery.attempt_count ?? 1) - 1))));
-  return { ...result(input, "busy", reason, { request_sent: false, retry_after_ms: retryAfterMs }), error: { code: "unavailable" } };
+  return {
+    ...result(input, "busy", reason, {
+      request_sent: false,
+      retry_after_ms: retryAfterMs,
+      ...(DIAGNOSTIC_STAGES.has(preSendStage) ? { pre_send_stage: preSendStage } : {}),
+    }),
+    error: { code: "unavailable" },
+  };
 }
 
 function validInput(input) {
@@ -89,14 +110,20 @@ export class WindsurfAcpDeliveryAdapter {
     }
     let client;
     let description;
+    let preSendStage = "client_unavailable";
+    const onUnavailable = stage => {
+      if (DIAGNOSTIC_STAGES.has(stage)) preSendStage = stage;
+    };
     try {
-      client = await this.clientForTarget(input.target, { signal: input.signal });
-      if (![client?.describe, client?.deliver, client?.query].every(method => typeof method === "function")) return busy(input, "native_client_unavailable");
+      client = await this.clientForTarget(input.target, { signal: input.signal, onUnavailable });
+      if (![client?.describe, client?.deliver, client?.query].every(method => typeof method === "function")) {
+        return busy(input, "native_client_unavailable", undefined, preSendStage);
+      }
       description = await client.describe();
-      if (!matchesBinding(description, input.target)) return busy(input, "native_session_binding_unverified");
-      if (description.ready !== true) return busy(input, "native_session_not_ready");
+      if (!matchesBinding(description, input.target)) return busy(input, "native_session_binding_unverified", undefined, "binding_unverified");
+      if (description.ready !== true) return busy(input, "native_session_not_ready", undefined, "session_not_ready");
     } catch {
-      return busy(input, "native_client_unavailable");
+      return busy(input, "native_client_unavailable", undefined, preSendStage);
     }
 
     let effectivePolicy = input.message.envelope.delivery_policy;

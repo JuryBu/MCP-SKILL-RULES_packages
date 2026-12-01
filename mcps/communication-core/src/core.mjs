@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createLinkedAbortSignal } from "./abort-signal.mjs";
+import { WINDSURF_PRE_SEND_STAGES } from "./adapters/windsurf-acp.mjs";
 import {
   CoreError,
   assertExactKeys,
@@ -124,6 +125,11 @@ function safeAdapterOutcome(result, delivery, method, message) {
     if (suppliedEvidence.connector_id === "devin-cli") evidence.connector_id = "devin-cli";
     if (typeof suppliedEvidence.connection_id === "string" && suppliedEvidence.connection_id.length <= 128) evidence.connection_id = suppliedEvidence.connection_id;
     if (Number.isSafeInteger(suppliedEvidence.protocol_version) && suppliedEvidence.protocol_version >= 2) evidence.protocol_version = suppliedEvidence.protocol_version;
+    if (method === "deliver" && outcome === "busy" && suppliedEvidence.request_sent === false
+      && typeof suppliedEvidence.pre_send_stage === "string"
+      && WINDSURF_PRE_SEND_STAGES.includes(suppliedEvidence.pre_send_stage)) {
+      evidence.pre_send_stage = suppliedEvidence.pre_send_stage;
+    }
   }
   const observedAt = suppliedEvidence?.observed_at;
   if (typeof observedAt === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(observedAt) && Number.isFinite(Date.parse(observedAt))) {
