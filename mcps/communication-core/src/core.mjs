@@ -567,7 +567,7 @@ export class CommunicationCore {
 
   contacts(context, input) {
     const fields = new Map([
-      ["list", ["include_machine_routes"]], ["get", ["contact"]], ["save", ["alias", "target", "note"]],
+      ["list", ["include_machine_routes", "group", "expand_groups"]], ["get", ["contact"]], ["save", ["alias", "target", "note"]],
       ["set_note", ["contact", "note"]], ["rename", ["contact", "alias", "note"]],
       ["save_sender", ["message_id", "alias", "note"]], ["remove", ["contact"]],
     ]).get(input?.action);
@@ -576,7 +576,11 @@ export class CommunicationCore {
     const principal = this.principal(context, input.caller, { remember: false });
     const personal = this.contactAccess(principal);
     if (input.action === "list") return personal ? this.addressBook.list(principal, input) : this.addressBook.listShared(input);
-    if (input.action === "get") return personal ? this.addressBook.resolve(principal, input.contact) : this.addressBook.resolveShared(input.contact);
+    if (input.action === "get") {
+      return personal
+        ? this.addressBook.resolve(principal, input.contact, { allowGroup: true })
+        : this.addressBook.resolveShared(input.contact, { allowGroup: true });
+    }
     if (!personal) throw new CoreError("caller_unverified", "当前入口仅能查看共有通讯录");
     if (input.action === "save") return this.addressBook.saveAddress(principal, input);
     if (input.action === "save_sender") return this.addressBook.saveSender(principal, input);

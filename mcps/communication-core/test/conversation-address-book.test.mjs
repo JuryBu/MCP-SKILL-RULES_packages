@@ -373,3 +373,131 @@ test("remove refuses restoring a colliding shared default alias and rename prune
   assert.equal(renamed.alias, "下线占名");
   assert.equal(book2.resolve(actor, "下线占名").target.conversation_id, "g1");
 });
+
+test("共有通讯录一级可展开分组：默认折叠、按组或选中展开、直呼别名与译名不受折叠影响、防撞名与防直发分组", testContext => {
+  const maintA = { machine_id: localMachine, host: "antigravity", surface: "desktop", conversation_id: "maint-core-ag" };
+  const maintB = { machine_id: localMachine, host: "codex", surface: "desktop", conversation_id: "maint-core-codex" };
+  const maintC = { machine_id: localMachine, host: "antigravity", surface: "desktop", conversation_id: "maint-rules-ag" };
+  const { book } = setup(testContext).open({
+    sharedGroups: [
+      { name: "本机维护对话", description: "开发机常驻双端维护主线（交流核心、全局规则等）" },
+    ],
+    sharedContacts: [
+      sharedContact,
+      { id: "m-core-ag", alias: "交流核心反重力", group: "本机维护对话", note: "交流集成核心反重力主线", target: maintA },
+      { id: "m-core-cx", alias: "交流核心Codex", group: "本机维护对话", note: "交流集成核心Codex搭档", target: maintB },
+      { id: "m-rules-ag", alias: "全局RULES反重力", group: "本机维护对话", note: "全局规则同步反重力主线", target: maintC },
+    ],
+  });
+  const actor = principal(recipient);
+
+  // 1) 默认 list 顶层清爽：仅展示无分组顶层条目 + 1 条折叠分组单元，不平铺 3 位维护对话
+  const top = book.list(actor);
+  assert.equal(top.contacts.length, 2);
+  assert.equal(top.contacts[0].alias, "协作窗口");
+  assert.equal(Object.hasOwn(top.contacts[0], "group"), false);
+  assert.equal(top.contacts[1].entry_kind, "group");
+  assert.equal(top.contacts[1].alias, "本机维护对话");
+  assert.equal(top.contacts[1].collapsed, true);
+  assert.equal(top.contacts[1].count, 3);
+  assert.match(top.contacts[1].note, /开发机常驻双端维护主线/);
+
+  // 2) 选中分组 get(allowGroup=true) 与 list(group=...) 均可展开全部 3 位维护对话
+  const byGet = book.resolve(actor, "本机维护对话", { allowGroup: true });
+  assert.equal(byGet.entry_kind, "group");
+  assert.equal(byGet.expanded, true);
+  assert.equal(byGet.count, 3);
+  assert.deepEqual(byGet.contacts.map(c => c.alias), ["交流核心反重力", "交流核心Codex", "全局RULES反重力"]);
+  assert.ok(byGet.contacts.every(c => c.group === "本机维护对话"));
+
+  const byListGroup = book.list(actor, { group: "本机维护对话" });
+  assert.equal(byListGroup.expanded, true);
+  assert.equal(byListGroup.count, 3);
+  assert.deepEqual(byListGroup.contacts.map(c => c.alias), ["交流核心反重力", "交流核心Codex", "全局RULES反重力"]);
+
+  // 共有只读视图 listShared / resolveShared 同样支持折叠与展开
+  assert.equal(book.listShared().contacts.length, 2);
+  assert.equal(book.listShared({ group: "本机维护对话" }).count, 3);
+  assert.equal(book.resolveShared("本机维护对话", { allowGroup: true }).count, 3);
+  assert.equal(book.listShared({ expand_groups: true }).contacts.length, 4);
+
+  // 3) list(expand_groups=true) 平铺全展开
+  assert.equal(book.list(actor, { expand_groups: true }).contacts.length, 4);
+
+  // 4) 折叠态下不展开也能直接按组内成员别名解析与中文译名，且个人可单独改名/写备注
+  assert.equal(book.resolve(actor, "交流核心Codex").target.conversation_id, "maint-core-codex");
+  assert.equal(book.resolveDisplayName(recipient, maintC), "全局RULES反重力");
+  book.rename(actor, { contact: "交流核心Codex", alias: "我的核心搭档", note: "专属备注" });
+  assert.equal(book.resolve(actor, "我的核心搭档").target.conversation_id, "maint-core-codex");
+  assert.equal(book.resolveDisplayName(recipient, maintB), "我的核心搭档");
+  assert.deepEqual(
+    book.list(actor, { group: "本机维护对话" }).contacts.map(c => c.alias),
+    ["交流核心反重力", "我的核心搭档", "全局RULES反重力"],
+  );
+
+  // 5) 坏反例验红：分组名不可直接作为收件人或直接删改、不可被个人保存/改名抢占、未知分组拒查、非法布尔参数拒查、配置撞名拒启动
+  assert.throws(() => book.resolve(actor, "本机维护对话"), { code: "contact_group_not_direct_target" });
+  assert.throws(() => book.resolveShared("本机维护对话"), { code: "contact_group_not_direct_target" });
+  assert.throws(() => book.resolveBoard(actor, "本机维护对话"), { code: "contact_group_not_direct_target" });
+  assert.throws(() => book.remove(actor, "本机维护对话"), { code: "contact_group_not_direct_target" });
+  assert.throws(() => book.setNote(actor, { contact: "本机维护对话", note: "不能改分组备注" }), { code: "contact_group_not_direct_target" });
+  assert.throws(() => book.rename(actor, { contact: "本机维护对话", alias: "新分组名" }), { code: "contact_group_not_direct_target" });
+  assert.throws(() => book.saveAddress(actor, { alias: "本机维护对话", target: remote }), { code: "shared_alias_reserved" });
+  assert.throws(() => book.rename(actor, { contact: "协作窗口", alias: "本机维护对话" }), { code: "shared_alias_reserved" });
+  assert.throws(() => book.list(actor, { group: "不存在分组" }), { code: "contact_not_found" });
+  assert.throws(() => book.list(actor, { expand_groups: "true" }), { code: "invalid_input" });
+  assert.throws(() => book.listShared({ include_machine_routes: 1 }), { code: "invalid_input" });
+  assert.throws(() => book.list(actor, null), { code: "invalid_input" });
+  assert.throws(() => setup(testContext).open({
+    sharedGroups: [{ name: "协作窗口", description: "撞共有别名" }],
+    sharedContacts: [
+      sharedContact,
+      { id: "m-collide", alias: "维护甲", group: "协作窗口", target: maintA },
+    ],
+  }), { code: "invalid_config" });
+
+  // 6) 0 成员空分组不残留幽灵占名：默认隐藏且不拦截个人保存/查组
+  const { book: emptyGroupBook } = setup(testContext).open({
+    sharedGroups: [{ name: "空预留分组", description: "暂无成员" }],
+    sharedContacts: [sharedContact],
+  });
+  assert.equal(emptyGroupBook.list(actor).contacts.length, 1);
+  assert.throws(() => emptyGroupBook.list(actor, { group: "空预留分组" }), { code: "contact_not_found" });
+  assert.equal(emptyGroupBook.saveAddress(actor, { alias: "空预留分组", target: remote }).alias, "空预留分组");
+
+  // 7) 老对话已有与新增分组同名的个人条目/板代号/共有改名：全视图均标冲突、译名与板列表自动过滤、remove 仍可删除个人冲突条目解套
+  const { open: openLegacy } = setup(testContext);
+  const before = openLegacy({ sharedContacts: [sharedContact] });
+  before.book.saveAddress(actor, { alias: "本机维护对话", target: remote, note: "历史老条目" });
+  before.book.saveBoard(actor, { machine_id: localMachine, board_id: "b-legacy-group", baseTitle: "历史分组名" });
+  before.book.rename(actor, { contact: "协作窗口", alias: "改名撞分组" });
+  before.database.close();
+
+  const after = openLegacy({
+    sharedGroups: [
+      { name: "本机维护对话", description: "新增维护组" },
+      { name: "历史分组名", description: "撞老板别名" },
+      { name: "改名撞分组", description: "撞共有改名" },
+    ],
+    sharedContacts: [
+      sharedContact,
+      { id: "m1", alias: "维护一", group: "本机维护对话", target: maintA },
+      { id: "m2", alias: "维护二", group: "历史分组名", target: maintB },
+      { id: "m3", alias: "维护三", group: "改名撞分组", target: maintC },
+    ],
+  });
+  const collapsedView = after.book.list(actor).contacts;
+  assert.equal(collapsedView.find(c => c.entry_kind === "group" && c.alias === "本机维护对话").alias_conflict, true);
+  assert.equal(collapsedView.find(c => c.scope === "personal" && c.alias === "本机维护对话").alias_conflict, true);
+  assert.equal(collapsedView.find(c => c.scope === "shared" && c.alias === "改名撞分组").alias_conflict, true);
+  const expandedView = after.book.list(actor, { expand_groups: true }).contacts;
+  assert.equal(expandedView.find(c => c.scope === "personal" && c.alias === "本机维护对话").alias_conflict, true);
+  assert.equal(expandedView.find(c => c.scope === "shared" && c.alias === "改名撞分组").alias_conflict, true);
+  assert.equal(after.book.resolveDisplayName(recipient, remote), null);
+  assert.equal(after.book.resolveDisplayName(recipient, { ...sharedContact.target, machine_id: localMachine }), "协作窗口");
+  assert.equal(after.book.listBoardsForIdentity(recipient).some(b => b.alias === "历史分组名"), false);
+  // 老对话可通过 remove 删除同名个人条目解套，删完再调用 remove 才拒拦纯分组名
+  assert.deepEqual(after.book.remove(actor, "本机维护对话"), { removed: true });
+  assert.equal(after.book.resolve(actor, "本机维护对话", { allowGroup: true }).count, 1);
+  assert.throws(() => after.book.remove(actor, "本机维护对话"), { code: "contact_group_not_direct_target" });
+});

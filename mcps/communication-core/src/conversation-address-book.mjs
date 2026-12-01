@@ -84,18 +84,26 @@ export class ConversationAddressBook {
   #machineId;
   #shared = new Map();
   #sharedById = new Map();
+  #sharedGroups = new Map();
   #machineRoutes;
   #readInbound;
   #now;
 
-  constructor({ database, machineId, sharedContacts = [], machineRoutes = [], readInbound, now = () => new Date().toISOString() }) {
+  constructor({ database, machineId, sharedContacts = [], sharedGroups = [], machineRoutes = [], readInbound, now = () => new Date().toISOString() }) {
     this.#database = database;
     this.#machineId = checkedText(machineId, "本机标识", 128);
     this.#readInbound = readInbound;
     this.#now = now;
+    for (const item of sharedGroups) {
+      assertExactKeys(item, ["name", "description"], "共有通讯录分组");
+      const name = checkedText(item.name, "通讯录分组名", 256);
+      const key = aliasKey(name);
+      if (this.#sharedGroups.has(key)) throw new CoreError("invalid_config", "共有通讯录分组名重复");
+      this.#sharedGroups.set(key, Object.freeze({ name, key, description: checkedNote(item.description ?? "") }));
+    }
     const ids = new Set();
     for (const entry of sharedContacts) {
-      assertExactKeys(entry, ["id", "alias", "target", "note", "entry_kind"], "共有联系人");
+      assertExactKeys(entry, ["id", "alias", "target", "note", "entry_kind", "group"], "共有联系人");
       const id = checkedText(entry.id, "共有联系人标识", 128);
       const alias = checkedText(entry.alias, "联系人别名", 256);
       const key = aliasKey(alias);
@@ -106,11 +114,36 @@ export class ConversationAddressBook {
       if (entryKind === "contact") target = checkedAddress(entry.target, this.#machineId);
       else if (entryKind === "board") target = normalizeBoardAddress(entry.target, this.#machineId);
       else throw new CoreError("invalid_config", "共有条目类型无效");
+      let group = null;
+      let groupKey = null;
+      if (entry.group !== undefined) {
+        group = checkedText(entry.group, "通讯录分组名", 256);
+        groupKey = aliasKey(group);
+        if (!this.#sharedGroups.has(groupKey)) {
+          this.#sharedGroups.set(groupKey, Object.freeze({ name: group, key: groupKey, description: "" }));
+        } else {
+          group = this.#sharedGroups.get(groupKey).name;
+        }
+      }
       const frozen = Object.freeze({
-        id, alias, alias_key: key, entry_kind: entryKind, target: Object.freeze(target), note: checkedNote(entry.note ?? ""),
+        id, alias, alias_key: key, entry_kind: entryKind, target: Object.freeze(target),
+        note: checkedNote(entry.note ?? ""), group, group_key: groupKey,
       });
       this.#shared.set(key, frozen);
       this.#sharedById.set(id, frozen);
+    }
+    const populatedGroups = new Set();
+    for (const shared of this.#shared.values()) {
+      if (shared.group_key !== null) populatedGroups.add(shared.group_key);
+    }
+    for (const groupKey of [...this.#sharedGroups.keys()]) {
+      if (!populatedGroups.has(groupKey)) {
+        this.#sharedGroups.delete(groupKey);
+        continue;
+      }
+      if (this.#shared.has(groupKey)) {
+        throw new CoreError("invalid_config", "共有通讯录分组名与共有联系人别名重复");
+      }
     }
     this.#machineRoutes = machineRoutes.map(checkedRoute);
     this.#database.exec(`
@@ -196,8 +229,45 @@ export class ConversationAddressBook {
       shared_id: shared.id,
       entry_kind: shared.entry_kind,
       updated_at: updatedAt,
+      ...(shared.group !== null ? { group: shared.group } : {}),
       ...(savedAlias ? { default_alias: shared.alias } : {}),
       ...(conflict ? { alias_conflict: true } : {}),
+    };
+  }
+
+  #projectGroupSummary(groupMeta, count, conflict = false) {
+    return {
+      alias: groupMeta.name,
+      group: groupMeta.name,
+      note: groupMeta.description || `含 ${count} 位联系人，可用 action="get", contact="${groupMeta.name}" 或 action="list", group="${groupMeta.name}" 展开查看`,
+      scope: "shared",
+      entry_kind: "group",
+      collapsed: true,
+      count,
+      expand_hint: `action="get", contact="${groupMeta.name}" 或 action="list", group="${groupMeta.name}"`,
+      ...(conflict ? { alias_conflict: true } : {}),
+    };
+  }
+
+  #expandGroupEntries(key, groupMeta, personalNames = new Set()) {
+    const { list: effectiveShared, byEffectiveKey } = this.#effectiveSharedEntries(key);
+    const members = effectiveShared
+      .filter(item => item.shared.group_key === groupMeta.key)
+      .map(item => {
+        const conflict = personalNames.has(item.effectiveKey)
+          || this.#sharedGroups.has(item.effectiveKey)
+          || (byEffectiveKey.get(item.effectiveKey)?.length ?? 0) > 1;
+        return this.#sharedContact(key, item.shared, conflict, item.override);
+      });
+    return {
+      alias: groupMeta.name,
+      group: groupMeta.name,
+      note: groupMeta.description,
+      scope: "shared",
+      entry_kind: "group",
+      expanded: true,
+      count: members.length,
+      contacts: members,
     };
   }
 
@@ -225,9 +295,20 @@ export class ConversationAddressBook {
     return matches;
   }
 
-  #resolve(key, name) {
+  #resolve(key, name, { allowGroup = false } = {}) {
+    const groupMeta = this.#sharedGroups.get(name);
     const sharedMatches = this.#resolveSharedEffective(key, name);
     const personal = this.#get(key, name);
+    if (groupMeta) {
+      if (personal || sharedMatches.length > 0) {
+        throw new CoreError("contact_alias_conflict", "共有分组名与现有联系人重名，请先调整别名或直接填写地址");
+      }
+      if (!allowGroup) {
+        throw new CoreError("contact_group_not_direct_target", "这是通讯录分组，请先用 communication_contacts 展开选择具体对话");
+      }
+      const personalRows = this.#database.prepare("SELECT alias_key FROM caller_contacts WHERE owner_key = ?").all(key);
+      return this.#expandGroupEntries(key, groupMeta, new Set(personalRows.map(row => row.alias_key)));
+    }
     if (sharedMatches.length > 1 || (sharedMatches.length === 1 && personal)) {
       throw new CoreError("contact_alias_conflict", "共有与个人通讯录有同名联系人，请先调整别名或直接填写地址");
     }
@@ -239,6 +320,7 @@ export class ConversationAddressBook {
   #put(key, aliasValue, target, noteValue) {
     const alias = checkedText(aliasValue, "联系人别名", 256);
     const name = aliasKey(alias);
+    if (this.#sharedGroups.has(name)) throw new CoreError("shared_alias_reserved", "此别名已用于本机共有通讯录分组");
     if (this.#resolveSharedEffective(key, name).length > 0) throw new CoreError("shared_alias_reserved", "此别名已用于本机共有联系人");
     const note = noteValue === undefined ? null : checkedNote(noteValue);
     if (!this.#get(key, name) && this.#database.prepare("SELECT count(*) AS total FROM caller_contacts WHERE owner_key = ?").get(key).total >= MAX_CONTACTS) {
@@ -262,36 +344,96 @@ export class ConversationAddressBook {
     const key = ownerKey(receiver);
     const { list: effectiveShared, byEffectiveKey } = this.#effectiveSharedEntries(key);
     const ownRows = this.#database.prepare("SELECT alias_key, alias, target_json, entry_kind FROM caller_contacts WHERE owner_key = ? ORDER BY alias_key").all(key);
-    const personal = ownRows.find(row => row.entry_kind === "contact" && !byEffectiveKey.has(row.alias_key) && identityKey(JSON.parse(row.target_json)) === peerKey);
+    const personal = ownRows.find(row => row.entry_kind === "contact"
+      && !byEffectiveKey.has(row.alias_key) && !this.#sharedGroups.has(row.alias_key)
+      && identityKey(JSON.parse(row.target_json)) === peerKey);
     if (personal) return personal.alias;
     const ownKeySet = new Set(ownRows.map(row => row.alias_key));
     for (const item of effectiveShared) {
       if (item.shared.entry_kind === "contact" && identityKey(item.shared.target) === peerKey) {
-        const conflicted = ownKeySet.has(item.effectiveKey) || (byEffectiveKey.get(item.effectiveKey)?.length ?? 0) > 1;
+        const conflicted = ownKeySet.has(item.effectiveKey)
+          || this.#sharedGroups.has(item.effectiveKey)
+          || (byEffectiveKey.get(item.effectiveKey)?.length ?? 0) > 1;
         return conflicted ? item.shared.alias : item.effectiveAlias;
       }
     }
     return null;
   }
 
-  list(principal, { include_machine_routes = false } = {}) {
+  #validateListOptions(options) {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new CoreError("invalid_input", "通讯录列表参数无效");
+    }
+    const { include_machine_routes = false, group, expand_groups = false } = options;
+    if (typeof include_machine_routes !== "boolean") {
+      throw new CoreError("invalid_input", "include_machine_routes 必须是布尔值");
+    }
+    if (typeof expand_groups !== "boolean") {
+      throw new CoreError("invalid_input", "expand_groups 必须是布尔值");
+    }
+    return { include_machine_routes, group, expand_groups };
+  }
+
+  list(principal, options = {}) {
+    const { include_machine_routes, group, expand_groups } = this.#validateListOptions(options);
     const key = ownerKey(bookActor(principal, this.#machineId));
     this.#open(key);
     const personal = this.#database.prepare("SELECT alias_key, alias, target_json, entry_kind, note, updated_at FROM caller_contacts WHERE owner_key = ? ORDER BY alias_key").all(key);
     const personalNames = new Set(personal.map(row => row.alias_key));
+    if (group !== undefined) {
+      const groupMeta = this.#sharedGroups.get(aliasKey(group));
+      if (!groupMeta) throw new CoreError("contact_not_found", "这本通讯录里没有该分组");
+      return {
+        ...this.#expandGroupEntries(key, groupMeta, personalNames),
+        ...(include_machine_routes === true ? { machine_routes: this.#machineRoutes.map(route => ({ ...route })) } : {}),
+      };
+    }
     const { list: effectiveShared, byEffectiveKey } = this.#effectiveSharedEntries(key);
-    const shared = effectiveShared.map(item => {
-      const conflict = personalNames.has(item.effectiveKey) || (byEffectiveKey.get(item.effectiveKey)?.length ?? 0) > 1;
-      return this.#sharedContact(key, item.shared, conflict, item.override);
-    });
+    if (expand_groups === true) {
+      const shared = effectiveShared.map(item => {
+        const conflict = personalNames.has(item.effectiveKey)
+          || this.#sharedGroups.has(item.effectiveKey)
+          || (byEffectiveKey.get(item.effectiveKey)?.length ?? 0) > 1;
+        return this.#sharedContact(key, item.shared, conflict, item.override);
+      });
+      return {
+        contacts: [
+          ...shared,
+          ...personal.map(row => projectPersonal(row, byEffectiveKey.has(row.alias_key) || this.#sharedGroups.has(row.alias_key))),
+        ],
+        ...(include_machine_routes === true ? { machine_routes: this.#machineRoutes.map(route => ({ ...route })) } : {}),
+      };
+    }
+    const topShared = [];
+    const groupCounts = new Map();
+    for (const item of effectiveShared) {
+      if (item.shared.group_key !== null) {
+        groupCounts.set(item.shared.group_key, (groupCounts.get(item.shared.group_key) ?? 0) + 1);
+        continue;
+      }
+      const conflict = personalNames.has(item.effectiveKey)
+        || this.#sharedGroups.has(item.effectiveKey)
+        || (byEffectiveKey.get(item.effectiveKey)?.length ?? 0) > 1;
+      topShared.push(this.#sharedContact(key, item.shared, conflict, item.override));
+    }
+    const collapsedGroups = [];
+    for (const [gKey, meta] of this.#sharedGroups.entries()) {
+      const count = groupCounts.get(gKey) ?? 0;
+      const conflict = personalNames.has(gKey) || byEffectiveKey.has(gKey);
+      if (count > 0) collapsedGroups.push(this.#projectGroupSummary(meta, count, conflict));
+    }
     return {
-      contacts: [...shared, ...personal.map(row => projectPersonal(row, byEffectiveKey.has(row.alias_key)))],
+      contacts: [
+        ...topShared,
+        ...collapsedGroups,
+        ...personal.map(row => projectPersonal(row, byEffectiveKey.has(row.alias_key) || this.#sharedGroups.has(row.alias_key))),
+      ],
       ...(include_machine_routes === true ? { machine_routes: this.#machineRoutes.map(route => ({ ...route })) } : {}),
     };
   }
 
-  resolve(principal, alias) {
-    return this.#resolve(ownerKey(bookActor(principal, this.#machineId)), aliasKey(alias));
+  resolve(principal, alias, options = {}) {
+    return this.#resolve(ownerKey(bookActor(principal, this.#machineId)), aliasKey(alias), options);
   }
 
   resolveBoard(principal, alias) {
@@ -300,15 +442,52 @@ export class ConversationAddressBook {
     return normalizeBoardAddress(entry.target);
   }
 
-  listShared({ include_machine_routes = false } = {}) {
+  listShared(options = {}) {
+    const { include_machine_routes, group, expand_groups } = this.#validateListOptions(options);
+    if (group !== undefined) {
+      const groupMeta = this.#sharedGroups.get(aliasKey(group));
+      if (!groupMeta) throw new CoreError("contact_not_found", "共有通讯录里没有该分组");
+      return {
+        ...this.#expandGroupEntries(null, groupMeta),
+        ...(include_machine_routes === true ? { machine_routes: this.#machineRoutes.map(route => ({ ...route })) } : {}),
+      };
+    }
+    if (expand_groups === true) {
+      return {
+        contacts: [...this.#shared.values()].map(entry => this.#sharedContact(null, entry, false, null)),
+        ...(include_machine_routes === true ? { machine_routes: this.#machineRoutes.map(route => ({ ...route })) } : {}),
+      };
+    }
+    const topShared = [];
+    const groupCounts = new Map();
+    for (const entry of this.#shared.values()) {
+      if (entry.group_key !== null) {
+        groupCounts.set(entry.group_key, (groupCounts.get(entry.group_key) ?? 0) + 1);
+        continue;
+      }
+      topShared.push(this.#sharedContact(null, entry, false, null));
+    }
+    const collapsedGroups = [];
+    for (const [gKey, meta] of this.#sharedGroups.entries()) {
+      const count = groupCounts.get(gKey) ?? 0;
+      if (count > 0) collapsedGroups.push(this.#projectGroupSummary(meta, count));
+    }
     return {
-      contacts: [...this.#shared.values()].map(entry => this.#sharedContact(null, entry, false, null)),
+      contacts: [...topShared, ...collapsedGroups],
       ...(include_machine_routes === true ? { machine_routes: this.#machineRoutes.map(route => ({ ...route })) } : {}),
     };
   }
 
-  resolveShared(alias) {
-    const entry = this.#shared.get(aliasKey(alias));
+  resolveShared(alias, { allowGroup = false } = {}) {
+    const name = aliasKey(alias);
+    const groupMeta = this.#sharedGroups.get(name);
+    if (groupMeta) {
+      if (!allowGroup) {
+        throw new CoreError("contact_group_not_direct_target", "这是通讯录分组，请先用 communication_contacts 展开选择具体对话");
+      }
+      return this.#expandGroupEntries(null, groupMeta);
+    }
+    const entry = this.#shared.get(name);
     if (!entry) throw new CoreError("contact_not_found", "共有通讯录里没有该联系人");
     return this.#sharedContact(null, entry, false, null);
   }
@@ -338,7 +517,7 @@ export class ConversationAddressBook {
     const { byEffectiveKey } = this.#effectiveSharedEntries(key);
     const rows = this.#database.prepare(
       "SELECT alias_key, alias, target_json FROM caller_contacts WHERE owner_key = ? AND entry_kind = 'board' ORDER BY alias_key, alias");
-    return rows.all(key).filter(row => !byEffectiveKey.has(row.alias_key))
+    return rows.all(key).filter(row => !byEffectiveKey.has(row.alias_key) && !this.#sharedGroups.has(row.alias_key))
       .map(row => ({ alias: row.alias, target: normalizeBoardAddress(JSON.parse(row.target_json)) }));
   }
 
@@ -365,11 +544,11 @@ export class ConversationAddressBook {
     `);
     this.#open(key);
     const { byEffectiveKey } = this.#effectiveSharedEntries(key);
-    for (let attempt = 1; attempt <= MAX_CONTACTS + this.#shared.size + 1; attempt += 1) {
+    for (let attempt = 1; attempt <= MAX_CONTACTS + this.#shared.size + this.#sharedGroups.size + 1; attempt += 1) {
       const suffix = attempt === 1 ? "" : "#" + attempt;
       const alias = title.slice(0, 64 - suffix.length).join("").trimEnd() + suffix;
       const name = aliasKey(alias);
-      if (byEffectiveKey.has(name) || this.#get(key, name)) continue;
+      if (byEffectiveKey.has(name) || this.#sharedGroups.has(name) || this.#get(key, name)) continue;
       const saved = insert.get(key, name, alias, target, this.#now(), key, target, key, MAX_CONTACTS);
       const matched = saved ?? findTarget.get(key, target);
       if (matched) return { alias_allocated: true, alias: matched.alias };
@@ -409,6 +588,7 @@ export class ConversationAddressBook {
 
     if (entry.scope === "shared") {
       const shared = this.#sharedById.get(entry.shared_id);
+      if (this.#sharedGroups.has(nextName)) throw new CoreError("shared_alias_reserved", "此别名已用于本机共有通讯录分组");
       const collidingShared = this.#resolveSharedEffective(key, nextName).filter(item => item.shared.id !== shared.id);
       if (collidingShared.length > 0) throw new CoreError("shared_alias_reserved", "此别名已用于本机共有联系人");
       if (this.#get(key, nextName)) throw new CoreError("contact_alias_conflict", "此别名已有其它地址，原地址保持不变");
@@ -441,8 +621,8 @@ export class ConversationAddressBook {
       return this.#sharedContact(key, shared);
     }
 
-    if (this.#resolveSharedEffective(key, nextName).length > 0) {
-      throw new CoreError("shared_alias_reserved", "此别名已用于本机共有联系人");
+    if (this.#sharedGroups.has(nextName) || this.#resolveSharedEffective(key, nextName).length > 0) {
+      throw new CoreError("shared_alias_reserved", "此别名已用于本机共有联系人或分组");
     }
     if (nextName !== currentName && this.#get(key, nextName)) {
       throw new CoreError("contact_alias_conflict", "此别名已有其它地址，原地址保持不变");
@@ -489,6 +669,9 @@ export class ConversationAddressBook {
       if (orphan && !this.#sharedById.has(orphan.shared_id)) {
         const cleaned = this.#database.prepare("DELETE FROM caller_shared_aliases WHERE owner_key = ? AND shared_id = ?").run(key, orphan.shared_id);
         return { removed: cleaned.changes === 1, scope: "shared" };
+      }
+      if (this.#sharedGroups.has(name)) {
+        throw new CoreError("contact_group_not_direct_target", "这是通讯录分组，请先用 communication_contacts 展开选择具体对话");
       }
       return result;
     }

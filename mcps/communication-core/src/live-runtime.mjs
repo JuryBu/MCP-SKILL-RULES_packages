@@ -158,11 +158,12 @@ async function readConfiguration(configPath) {
       const text = await readFile(path, "utf8");
       if (Buffer.byteLength(text, "utf8") > 1048576) throw invalidConfiguration();
       const saved = JSON.parse(text.replace(/^\uFEFF/, ""));
-      assertExactKeys(saved, ["schema_version", "machine_id", "entries", "machine_routes"], "本机共有通讯录配置");
+      assertExactKeys(saved, ["schema_version", "machine_id", "entries", "machine_routes", "groups"], "本机共有通讯录配置");
       if (saved.schema_version !== 1) throw invalidConfiguration();
       addressBook = {
         machineId: requireText(saved.machine_id, "machine_id", 128),
         sharedContacts: boundedList(saved.entries, 512, 0),
+        sharedGroups: boundedList(saved.groups ?? [], 64, 0),
         machineRoutes: boundedList(saved.machine_routes ?? [], 128, 0),
       };
     }

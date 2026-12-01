@@ -20,9 +20,10 @@ const messages = {
   caller_mismatch: "来源对话与当前连接授权不一致",
   caller_unverified: "当前入口只能查看共有通讯录；个人通讯录需要能核实具体对话的连接",
   contacts_unavailable: "本机通讯录尚未启用",
-  shared_alias_reserved: "此别名已用于本机共有联系人，请另取个人别名",
+  shared_alias_reserved: "此别名已用于本机共有联系人或分组，请另取个人别名",
   contact_alias_conflict: "别名有重名或已用于另一地址，请核对原联系人",
-  contact_not_found: "这本通讯录里没有该联系人",
+  contact_not_found: "这本通讯录里没有该联系人或分组",
+  contact_group_not_direct_target: "这是通讯录分组，请先用 communication_contacts 展开选择具体对话，不能直接作为目标或收件人",
   contact_limit: "个人通讯录已达到容量上限，请先移除不用的联系人",
   message_not_recipient: "当前对话无权收录这封原信的发件人，或原信缺少可核实的发件对话",
   board_not_direct_target: "交流板需要使用交流板入口，不能作为对话收件人",
@@ -290,7 +291,7 @@ const contactNoteField = {
   validator: z.string().refine(value => [...value].length <= 256 && Buffer.byteLength(value, "utf8") <= 1024),
 };
 
-export const communicationContactsTool = tool("contacts", "contacts", "查本机共有或个人联系人。个人通讯录可保存地址、按原来信存发件人，或用 rename（contact 原名字、alias 新名字）改自己看到的名字，原地址和其他对话不变。回执带本次传入的对话；联系人不变更授权。", {
+export const communicationContactsTool = tool("contacts", "contacts", "查本机共有或个人联系人。默认 list 会把归组共有条目折叠为一级分组单元（可用 action=\"get\", contact=\"<分组名>\" 或 action=\"list\", group=\"<分组名>\" 展开，也可传 expand_groups=true 全展开；发信仍可直接按组内成员别名命中）。个人通讯录可保存地址、按原来信存发件人，或用 rename（contact 原名字、alias 新名字）改自己看到的名字，原地址和其他对话不变。回执带本次传入的对话；联系人不变更授权。", {
   action: { schema: { type: "string", enum: contactActions }, validator: z.enum(contactActions) },
   contact: optional(contactField),
   alias: optional(contactField),
@@ -298,6 +299,8 @@ export const communicationContactsTool = tool("contacts", "contacts", "查本机
   note: optional(contactNoteField),
   message_id: optional(textField(256)),
   include_machine_routes: optional(booleanField),
+  group: optional(contactField),
+  expand_groups: optional(booleanField),
 }, false);
 
 const boardAddressField = objectField({ machine_id: optional(textField(128)), board_id: textField(128) });
