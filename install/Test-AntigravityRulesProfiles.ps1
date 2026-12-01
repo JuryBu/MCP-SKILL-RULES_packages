@@ -141,7 +141,7 @@ function Assert-BuiltProfileBundle {
         foreach ($tMarker in @("local_role = training", "[Antigravity/training]", "ready_to_run=true", "antigravity-model-*", ".gemini/guidance/training-machine.md)")) {
             Assert-Contains $geminiText $tMarker "$Profile GEMINI.md training-role baseline"
         }
-        foreach ($tmMarker in @("READ_ONLY_INTAKE", "antigravity-model-*", "Antigravity-Machine: training", "1,800", "<= 700")) {
+        foreach ($tmMarker in @("READ_ONLY_INTAKE", "antigravity-model-*", "Antigravity-Machine: training", "1,800", "file-bundle", "attachment_refs")) {
             Assert-Contains $fileMap["guidance\training-machine.md"] $tmMarker "$Profile training-machine.md baseline"
         }
         $threeLayerMarker = [regex]::Unescape('\u4e09\u5c42\u5206\u9a8c')

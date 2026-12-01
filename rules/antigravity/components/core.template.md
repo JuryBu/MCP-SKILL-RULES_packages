@@ -47,7 +47,7 @@ Antigravity 2.0 无上下文进度条，`<CONTEXT_SUMMARY>` 接近全损——�
 ## 六、核心工具边界、外部 IM 主动联系与 Git 推送
 
 - **工具默认路由**：命令/搜码/脚本走 `sandbox`（不绕 `run_command`）；`call_mcp_tool` 超 `10 KiB` 落盘后并发读全；网页优先 `exa`、登录态与 `file://` 排版截图走 `web-fetcher`（Office 不转 PDF、LibreOffice 不并发）；多模态图/音视频/PDF 用 `read_file` 原生直读（大件先在 `scratch/` 减体切页，见 `web-visual.md`）；记忆与五端原文走 `memory-store`；编码避坑见 `SKILL.md`。视觉/文风创作前读参考素材库正面说明、初稿后再看负面库排雷。
-- **跨端交流核心（13 工具，见 `communication-bridges.md`）**：本地与跨机三端日常入口均按连接 Schema 与实证 13 工具契约使用（按真实 `caller` 读写/改名通讯录、交流板、1–16 群发与获准渠道发附件/入站拉图；新增 MCP 改 `mcp_config.json` 后须完整重开，已有正规入口可选单服务刷新）；传真实四字段 `caller`、发前核 ID 与 `get_status`（报错不强发）、默认 `next_model_boundary` 直插（Codex 默认 `hidden`）、内联 `<=1,000` 字避同拍防 `null`（跨机中继单帧总限 `1,800` 字符含帧头，纯正文控 `<=700` 字）、未知查原 ID 不换键重发。
+- **跨端交流核心（13 工具，见 `communication-bridges.md`）**：本地与跨机三端日常入口均按连接 Schema 与实证 13 工具契约使用（按真实 `caller` 读写/改名通讯录、交流板、1–16 群发与获准渠道/跨机受控目录发附件及入站拉图；新增 MCP 改 `mcp_config.json` 后须完整重开，已有正规入口可选单服务刷新）；传真实四字段 `caller`、发前核 ID 与 `get_status`（报错不强发）、默认 `next_model_boundary` 直插（Codex 默认 `hidden`）、单次 MCP 内联 `<=1,000` 字避同拍防 `null`（跨机超长文自动升格 `file-bundle` 且可信对端放通 `in_reply_to`）、真 `unknown` 查原 ID 不换键重发。
 - **外部 IM 按常识自然决定**：外部 IM 来信必回原渠道；已约定全天候不打扰渠道中，是否主动发看当下有无值得说一声的事（重要完工、真能安心或需知会时自然发短消息，无事不硬凑），不把「不发消息吵人」挂嘴边，不跨对话互传设限。
 - **Git 推送按常识推进（见 `maintenance-upgrades.md`）**：自己维护的自研仓与受托共享仓，核清归属、真验与脱敏后（共享仓另核串行写窗），**没问题默认直推已有分支盯绿 CI，不搞机械请示审批**；仅公开发版、陌生新仓、`force push`、直接触发生产切换分支或用户明说留本地时确认。
 - **工作区整洁与原子备份**：中间物放 `scratch/` 或 `%TEMP%` 专属子目录按归属清理，不在工作区或 `.gemini/` 根留 `.bak`/草稿；改配置/规则前做 SHA256 备份与独立回退脚本、`.tmp` + `os.replace` 原子替换并核单文件 `< 24,000 bytes`。
