@@ -2978,12 +2978,36 @@ export class BoardSyncCoordinator {
           ? payload.title.trim()
           : (localBoard?.title ?? boardId);
         const dissolvedByKey = nonEmptyActorKey(payload.dissolved_by_key, payload.creator_key);
+        const parseIdentityKeyTuple = key => {
+          if (typeof key !== "string" || !key.startsWith("[")) return null;
+          try {
+            const parsed = JSON.parse(key);
+            if (Array.isArray(parsed) && parsed.length === 4 && parsed.every(v => typeof v === "string" && v.trim())) {
+              return { machine_id: parsed[0], host: parsed[1], surface: parsed[2], conversation_id: parsed[3] };
+            }
+          } catch {}
+          return null;
+        };
+        const dissolvedActorIdentity = parseIdentityKeyTuple(dissolvedByKey);
+        const resolveDissolvedByDisplay = receiverIdentity => {
+          if (dissolvedActorIdentity && this.#addressBookAdapter && typeof this.#addressBookAdapter.resolveDisplayName === "function") {
+            try {
+              const resolved = this.#addressBookAdapter.resolveDisplayName(receiverIdentity, dissolvedActorIdentity);
+              if (typeof resolved === "string" && resolved.trim()) return resolved.trim();
+            } catch {}
+          }
+          if (dissolvedActorIdentity) {
+            return `${dissolvedActorIdentity.machine_id}/${dissolvedActorIdentity.host}/${dissolvedActorIdentity.conversation_id}`;
+          }
+          return dissolvedByKey;
+        };
         try {
           for (const member of notifyMembers) {
             if (member.machine_id !== this.#localMachineId) continue;
             const memberId = parseStrictIdentity4(member);
             if (!memberId) continue;
             const memberKey = member.member_key ?? identityKey(memberId);
+            const dissolvedByDisplay = resolveDissolvedByDisplay(memberId);
             const dissolvedRecord = {
               dedupe_key: `dissolved:${boardId}:${incomingArchiveVersion}:${memberKey}`,
               board_id: boardId,
@@ -2999,6 +3023,7 @@ export class BoardSyncCoordinator {
                 archive_version: incomingArchiveVersion,
                 archive_reason: "manual_dissolve",
                 dissolved_by_key: dissolvedByKey,
+                ...(dissolvedByDisplay ? { dissolved_by_display: dissolvedByDisplay } : {}),
               }),
               retry_count: 0,
             };

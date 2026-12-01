@@ -227,7 +227,7 @@ export class HostConversationContent {
     assertExactKeys(input, ["caller", "machine_id", "host", "surface", "limit", "cursor", "scope"], "宿主列表");
     const scope = hostScope(input, principal.identity);
     if (!(principal.allowed_host_lists ?? []).some(grant => sameScope(grant, scope))) {
-      throw new CoreError("forbidden", "当前连接没有该宿主列表权限");
+      throw new CoreError("forbidden", "当前连接没有查询该宿主对话列表的权限", { expose_message: true, reason_code: "host_list_not_authorized" });
     }
     const { remote, provider } = this.providerFor(scope, principal);
     if (typeof provider?.list !== "function") throw new CoreError("host_content_unavailable", "宿主列表入口未就绪");
@@ -272,10 +272,12 @@ export class HostConversationContent {
     if (target.conversation_id === "*") throw new CoreError("invalid_input", "请选择一个真实对话");
     if (!(principal.allowed_host_snapshots ?? []).some(grant => sameScope(grant, scope)
       && (grant.all_conversations === true || grant.conversation_id === target.conversation_id))) {
-      throw new CoreError("forbidden", "当前连接没有该对话正文权限");
+      throw new CoreError("forbidden", "当前连接没有读取该对话近期正文的权限", { expose_message: true, reason_code: "host_snapshot_not_authorized" });
     }
     const { remote, provider } = this.providerFor(scope, principal);
-    if (remote && localOnly) throw new CoreError("forbidden", "跨机中继只读取目标机的本地对话");
+    if (remote && localOnly) {
+      throw new CoreError("forbidden", "跨机中继只允许读取目标机的本地对话内容", { expose_message: true, reason_code: "relay_snapshot_local_only" });
+    }
     if (typeof provider?.readRecent !== "function") throw new CoreError("host_content_unavailable", "宿主近期内容入口未就绪");
     const requestedRounds = requireInteger(input.last_rounds ?? 3, "last_rounds", 1, 5);
     const query = querySignal(signal, remote);

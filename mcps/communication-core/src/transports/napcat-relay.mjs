@@ -205,7 +205,7 @@ function sanitizeOptionalDetails(value, depth = 0) {
   if (!isPlainObject(value)) return undefined;
   const out = {};
   for (const key of Reflect.ownKeys(value)) {
-    if (typeof key !== "string" || FORBIDDEN_KEYS.has(key)) continue;
+    if (typeof key !== "string" || FORBIDDEN_KEYS.has(key) || key === "expose_message" || key === "reason_code") continue;
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (!descriptor || !descriptor.enumerable || !Object.hasOwn(descriptor, "value")) continue;
     const clean = sanitizeOptionalDetails(descriptor.value, depth + 1);

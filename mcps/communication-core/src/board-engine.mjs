@@ -612,12 +612,12 @@ export class BoardEngine {
     if (isAdmin) {
       return member;
     }
-    throw new CoreError("forbidden", "仅交流板活跃成员或管理员可执行该操作");
+    throw new CoreError("forbidden", "仅交流板活跃成员或管理员可执行该操作", { expose_message: true, reason_code: "board_member_required" });
   }
 
   #resolveContactIdentity(actor, alias) {
     if (actor.machine_id !== this.#localMachineId) {
-      throw new CoreError("forbidden", "跨机调用不能使用本机通讯录联系人别名");
+      throw new CoreError("forbidden", "跨机调用不能使用本机通讯录联系人别名", { expose_message: true, reason_code: "board_remote_contact_alias_unsupported" });
     }
     if (!this.#addressBookAdapter || typeof this.#addressBookAdapter.resolve !== "function") {
       throw new CoreError("contacts_unavailable", "本机通讯录尚未启用");
@@ -2463,7 +2463,7 @@ export class BoardEngine {
       throw new CoreError("board_archived", "交流板已归档，无法修改订阅偏好");
     }
     if (!member) {
-      throw new CoreError("forbidden", "请先订阅该交流板再调整个人偏好");
+      throw new CoreError("forbidden", "请先订阅该交流板再调整个人偏好", { expose_message: true, reason_code: "board_subscription_required" });
     }
 
     let nextDeliveryMode = member.delivery_mode ?? "poll";
@@ -2477,6 +2477,7 @@ export class BoardEngine {
     // 跨机成员不支持本机即时 event 推送，强制落库 poll 且返回 poll_cross_machine
     const isCrossMachineMember = actor.machine_id !== board.host_machine_id;
     const storedDeliveryMode = isCrossMachineMember ? "poll" : nextDeliveryMode;
+    const downgradedCrossMachineEvent = isCrossMachineMember && params?.delivery_mode === "event";
 
     let nextFilterMode = member.filter_mode ?? "all";
     if (params?.filter_mode !== undefined && params?.filter_mode !== null) {
@@ -2507,6 +2508,9 @@ export class BoardEngine {
       effective_delivery_mode: effectiveDeliveryMode(updated, board.host_machine_id),
       filter_mode: updated.filter_mode,
       filter_targets: updated.filter_targets,
+      ...(downgradedCrossMachineEvent ? {
+        notice: "跨机非宿主交流板不支持本机实时 event 推送，已自动归口为 poll_cross_machine（新帖与 @提及仍会随跨机同步自动送达提醒）",
+      } : {}),
     };
   }
 

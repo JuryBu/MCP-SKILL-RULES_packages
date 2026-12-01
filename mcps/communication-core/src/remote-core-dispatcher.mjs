@@ -1768,6 +1768,8 @@ export class RemoteCoreDispatcher {
       throw new CoreError("relay_rate_limited", "跨机调度器当前处于429退避窗口", {
         retry_after_ms: retryAfterMs,
         backoff_until_ms: this.#backoffUntilMs,
+        request_sent: false,
+        outcome_unknown: false,
       });
     }
 
@@ -1830,7 +1832,9 @@ export class RemoteCoreDispatcher {
     const hasAttachments = attachments.length > 0;
     const exceedsTextBudget = frameEstimate.charLength > this.#limits.maxFrameChars
       || frameEstimate.cqLength > this.#limits.maxFrameChars;
-    const canSendBundle = Boolean(allowBundle) && typeof this.#transport.sendBundle === "function";
+    const canSendBundle = Boolean(allowBundle)
+      && typeof this.#transport.sendBundle === "function"
+      && this.#transport.bundleEnabled !== false;
 
     const sendViaBundle = async () => {
       if (!canSendBundle) {
@@ -1916,7 +1920,8 @@ export class RemoteCoreDispatcher {
     const relayId = viaBundle
       ? (transportResult?.bundle_id ?? transportResult?.relay_id ?? null)
       : (transportResult?.relay_id ?? transportResult?.bundle_id ?? null);
-    const isPendingCapacity = resultStatus === "pending_capacity";
+    const isPendingCapacity = resultStatus === "pending_capacity"
+      || (viaBundle && (resultStatus === "pending" || transportResult?.stage === "prepared"));
     const isUnknown = resultStatus === "unknown" || isOutcomeUnknownResult(transportResult);
     const acceptedOk = !isPendingCapacity && !isUnknown && transportResult?.ok !== false;
     const stage = isPendingCapacity
@@ -2016,6 +2021,17 @@ export class RemoteCoreDispatcher {
       throw new CoreError("invalid_input", `attachments数量不能超过${this.#limits.maxAttachments}`);
     }
 
+    const nowMs = this.#now();
+    if (nowMs < this.#backoffUntilMs) {
+      const retryAfterMs = Math.max(1, this.#backoffUntilMs - nowMs);
+      throw new CoreError("relay_rate_limited", "跨机调度器当前处于429退避窗口", {
+        retry_after_ms: retryAfterMs,
+        backoff_until_ms: this.#backoffUntilMs,
+        request_sent: false,
+        outcome_unknown: false,
+      });
+    }
+
     const sourceEndpoint = formatEndpoint(source, "source");
     const recipientEndpoints = recipients.map((item, idx) => formatEndpoint(item, `recipients[${idx}]`));
     const normalizedAllRecipients = Array.isArray(allRecipients) && allRecipients.length > 0
@@ -2051,7 +2067,8 @@ export class RemoteCoreDispatcher {
     const hasAttachments = attachments.length > 0;
     const exceedsTextBudget = frameEstimate.charLength > this.#limits.maxFrameChars
       || frameEstimate.cqLength > this.#limits.maxFrameChars;
-    const canSendBundle = typeof this.#transport.sendBundle === "function";
+    const canSendBundle = typeof this.#transport.sendBundle === "function"
+      && this.#transport.bundleEnabled !== false;
 
     const sendViaBundle = async () => {
       if (!canSendBundle) {
@@ -2135,7 +2152,8 @@ export class RemoteCoreDispatcher {
     const relayId = viaBundle
       ? (transportResult?.bundle_id ?? transportResult?.relay_id ?? null)
       : (transportResult?.relay_id ?? transportResult?.bundle_id ?? null);
-    const isPendingCapacity = resultStatus === "pending_capacity";
+    const isPendingCapacity = resultStatus === "pending_capacity"
+      || (viaBundle && (resultStatus === "pending" || transportResult?.stage === "prepared"));
     const isUnknown = resultStatus === "unknown" || isOutcomeUnknownResult(transportResult);
     const acceptedOk = !isPendingCapacity && !isUnknown && transportResult?.ok !== false;
 

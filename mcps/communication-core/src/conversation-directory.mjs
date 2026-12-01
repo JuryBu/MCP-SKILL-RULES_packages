@@ -49,7 +49,9 @@ export class ConversationDirectory {
     let target = matches[0] ?? this.store.findBindingByIdentity(key);
     if (target) {
       target = normalizeTarget(target);
-      if (principal && !hasTargetPermission(principal, target)) throw new CoreError("forbidden", "当前来源没有目标发送授权");
+      if (principal && !hasTargetPermission(principal, target)) {
+        throw new CoreError("forbidden", "当前来源没有该目标对话的发送授权，请核对目标机器、宿主与授权范围", { expose_message: true, reason_code: "target_not_authorized" });
+      }
       return target;
     }
     const route = this.route(identity);
@@ -61,7 +63,9 @@ export class ConversationDirectory {
       capabilities: route.capabilities,
       evidence: "address_registered_delivery_unverified",
     });
-    if (principal && !hasTargetPermission(principal, target)) throw new CoreError("forbidden", "当前来源没有目标发送授权");
+    if (principal && !hasTargetPermission(principal, target)) {
+      throw new CoreError("forbidden", "当前来源没有该目标对话的发送授权，请核对目标机器、宿主与授权范围", { expose_message: true, reason_code: "target_not_authorized" });
+    }
     return normalizeTarget(this.store.putBinding(target, { expectedGeneration: 0 }));
   }
 
@@ -71,7 +75,9 @@ export class ConversationDirectory {
       const matches = this.targets.filter(target => target.machine_id === identity.machine_id && target.host === identity.host && target.conversation_id === identity.conversation_id);
       if (matches.length > 1) throw new CoreError("target_not_found", "该对话地址需要明确窗口类型");
       if (matches.length === 1) {
-        if (!hasTargetPermission(principal, matches[0])) throw new CoreError("forbidden", "当前来源没有目标发送授权");
+        if (!hasTargetPermission(principal, matches[0])) {
+          throw new CoreError("forbidden", "当前来源没有该目标对话的发送授权，请核对目标机器、宿主与授权范围", { expose_message: true, reason_code: "target_not_authorized" });
+        }
         return matches[0];
       }
     }

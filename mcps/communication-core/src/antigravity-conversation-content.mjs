@@ -9,7 +9,7 @@ const RUNNING = new Set(["RUNNING", "CASCADE_RUN_STATUS_RUNNING"]);
 const IDLE = new Set(["IDLE", "CASCADE_RUN_STATUS_IDLE", "CASCADE_RUN_STATUS_NOT_LOADED"]);
 const TARGET_SIZE = 8192;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
-const RELAY_HEADER = /^(?:\[COMMUNICATION_CORE(?: |\])|主人在QQ(?:中的引用回信|窗口中的来信)，由交流核心转送。|这条消息来自「[^\r\n]+」代理对话「[^\r\n]+」，由交流核心转送。)/u;
+const RELAY_HEADER = /^(?:\[COMMUNICATION_CORE(?: |\])|主人在QQ(?:中的引用回信|窗口中的来信)，由交流核心转送。|这条消息来自「[^\r\n]+」代理对话「[^\r\n]+」，由交流核心转送。|这条提醒来自交流板「[^\r\n]+」，由交流核心转送。)/u;
 const CATALOG = "catalog:";
 const RESIDENT = "resident:";
 

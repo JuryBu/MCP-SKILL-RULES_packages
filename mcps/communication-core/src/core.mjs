@@ -60,6 +60,25 @@ const ADAPTER_ERROR_MESSAGES = {
   unknown: "适配器尚未确认本次发送结果",
   unavailable: "适配器暂时不可用",
   rate_limited: "适配器暂时受到请求限制",
+  relay_rate_limited: "跨机中继暂时达到频率限制，已保留原消息自动退避重试",
+  pending_capacity: "跨机文件包中继队列暂满，已保留原消息自动退避重试",
+  relay_frame_too_large: "跨机消息超出文本单帧长度上限且未启用文件包通道，已确认尚未发出",
+  bundle_transport_unavailable: "跨机文件包通道未启用，无法发送附件或超长正文，已确认尚未发出",
+  relay_file_route_denied: "跨机文件包路线未获授权，已确认尚未发出",
+  relay_file_caller_denied: "当前调用方或附件路径未通过跨机文件包白名单校验，已确认尚未发出",
+  relay_file_request_invalid: "跨机文件包请求参数无效，已确认尚未发出",
+  relay_file_body_invalid: "跨机文件包正文校验失败，已确认尚未发出",
+  relay_file_id_conflict: "跨机文件包标识与已有请求冲突，已确认尚未发出",
+  relay_bundle_too_large: "跨机文件包超出单包体积限制，已确认尚未发出",
+  relay_bundle_file_count: "跨机文件包附件数量超出上限，已确认尚未发出",
+  relay_route_not_found: "未找到通往目标机器的有效跨机中继路线，已确认尚未发出",
+  relay_route_ambiguous: "通往目标机器的中继路线不唯一，已确认尚未发出",
+  relay_route_drain_expired: "原中继群排空期已过，已确认尚未发出",
+  relay_route_changed: "跨机中继路线已变化，已确认尚未发出",
+  relay_dedupe_conflict: "跨机去重键与已有请求不一致，已确认尚未发出",
+  relay_recipient_disclosure_blocked: "当前中继路线未允许公开同批收件人名单，已确认尚未发出",
+  invalid_input: "跨机发送参数或附件路径无效，已确认尚未发出",
+  unsupported_op: "当前对端或跨机路线暂不支持该操作，已确认尚未发出",
   forbidden: "适配器没有执行授权",
   unsupported: "适配器暂不支持该操作",
 };
@@ -127,7 +146,9 @@ function safeAdapterOutcome(result, delivery, method, message, { requestStarted 
   const suppliedEvidence = result.evidence;
   const kind = suppliedEvidence?.kind;
   if (ADAPTER_EVIDENCE_KINDS.has(kind)) evidence.kind = kind;
-  if (["codex", "windsurf"].includes(delivery.target_snapshot?.host) && outcome === "busy" && kind === "receipt" && suppliedEvidence.request_sent === false) {
+  if ((["codex", "windsurf"].includes(delivery.target_snapshot?.host) && outcome === "busy"
+    || delivery.target_snapshot?.adapter_id === "core-remote-relay" && (outcome === "busy" || outcome === "failed_before_send"))
+    && kind === "receipt" && suppliedEvidence.request_sent === false) {
     evidence.request_sent = false;
   }
   if (delivery.target_snapshot?.host === "windsurf" && kind === "receipt") {
@@ -525,7 +546,9 @@ export class CommunicationCore {
 
   contactAccess(principal) {
     if (!this.addressBook) throw new CoreError("contacts_unavailable", "本机通讯录尚未启用");
-    if (principal.identity.machine_id !== this.addressBookMachineId) throw new CoreError("forbidden", "只可查看本机通讯录");
+    if (principal.identity.machine_id !== this.addressBookMachineId) {
+      throw new CoreError("forbidden", "只可查看当前所属机器的通讯录", { expose_message: true, reason_code: "contacts_machine_mismatch" });
+    }
     return isLocalPersonalPrincipal(principal, this.addressBookMachineId);
   }
 
@@ -574,7 +597,9 @@ export class CommunicationCore {
     requireText(messageId, "message_id", 256);
     const message = this.store.getMessage(messageId);
     if (!message) throw new CoreError("message_not_found", "消息不存在");
-    if (!canAccessMessage(principal, message)) throw new CoreError("forbidden", "当前对话没有该消息的访问授权");
+    if (!canAccessMessage(principal, message)) {
+      throw new CoreError("forbidden", "当前对话不是该消息的发送方或接收方，无权访问该消息", { expose_message: true, reason_code: "message_access_denied" });
+    }
     return message;
   }
 
@@ -738,7 +763,9 @@ export class CommunicationCore {
       const { caller, ...address } = input;
       target = this.resolveAddress(principal, address);
     }
-    if (!hasTargetPermission(principal, target)) throw new CoreError("forbidden", "当前来源没有目标发送授权");
+    if (!hasTargetPermission(principal, target)) {
+      throw new CoreError("forbidden", "当前来源没有该目标对话的发送授权，请核对目标机器、宿主与授权范围", { expose_message: true, reason_code: "target_not_authorized" });
+    }
     return { target: copy(target) };
   }
 
@@ -749,7 +776,9 @@ export class CommunicationCore {
       && target.conversation_id === identity.conversation_id && (reference.surface === undefined || target.surface === identity.surface));
     if (matches.length !== 1) throw new CoreError("host_not_enabled", "该对话地址尚无可用宿主接线");
     const target = normalizeTarget(matches[0]);
-    if (!hasTargetPermission(principal, target)) throw new CoreError("forbidden", "当前来源没有目标发送授权");
+    if (!hasTargetPermission(principal, target)) {
+      throw new CoreError("forbidden", "当前来源没有该目标对话的发送授权，请核对目标机器、宿主与授权范围", { expose_message: true, reason_code: "target_not_authorized" });
+    }
     return target;
   }
 
@@ -770,13 +799,17 @@ export class CommunicationCore {
       if (matches.length > 1) throw new CoreError("target_not_found", "该对话状态地址需要明确窗口类型");
       const known = matches[0];
       target = known ? normalizeTarget(known) : identity;
-      if (!hasTargetPermission(principal, target)) throw new CoreError("forbidden", "当前来源没有该对话状态的读取授权");
+      if (!hasTargetPermission(principal, target)) {
+        throw new CoreError("forbidden", "当前来源没有读取该对话状态的授权", { expose_message: true, reason_code: "status_target_not_authorized" });
+      }
     }
     else {
       const { host, machine_id: machineId, surface } = normalizeHostScope({ host: reference.host, machine_id: reference.machine_id ?? principal.identity.machine_id, surface: reference.surface ?? "desktop" });
       const permitted = principal.allowed_target_scopes?.some(scope => scope.machine_id === machineId && scope.host === host && scope.surface === surface)
         || registryValues(this.targets).some(candidate => candidate.machine_id === machineId && candidate.host === host && candidate.surface === surface && hasTargetPermission(principal, candidate));
-      if (!permitted) throw new CoreError("forbidden", "当前来源没有该宿主状态的读取授权");
+      if (!permitted) {
+        throw new CoreError("forbidden", "当前来源没有读取该宿主状态的授权", { expose_message: true, reason_code: "status_host_not_authorized" });
+      }
       target = { machine_id: machineId, host, surface };
     }
     const status = !this.statusProvider
@@ -1206,37 +1239,44 @@ export class CommunicationCore {
 
   async ingestRelayMessage(inbound) {
     if (!this.remoteRelay) throw new CoreError("unsupported_op", "本机未启用跨机投递");
-    const rows = this.transaction(append => {
-      const relay = this.remoteRelay.planInbound(inbound);
-      return relay.recipients.map(item => {
-        const { target, originMessageId } = item;
-        const targetKey = identityKey(target);
-        const principal = this.remoteRelay.inboundPrincipal(relay.source, target);
-        const batchMeta = relay.recipientsVisible.length > 1 && relay.recipientsVisible.some(peer => identityKey(peer) === targetKey) ? {
-          batch_id: relay.requestId,
-          recipient_group: { batch_id: relay.requestId, recipients: relay.recipientsVisible },
-          recipient_labels: renderPeerRecipientsForReceiver({ receiver: target, allRecipients: relay.recipientsVisible,
-            resolveDisplayName: (receiver, peer) => this.resolveDisplayName(receiver, peer) }).recipient_labels,
-        } : undefined;
-        const dedupeKey = `relay-in:${digest({ origin: relay.relayId, request: relay.requestId, targetKey }).slice(0, 48)}`;
-        const direct = this.#prepareOutgoing(null, {
-          caller: relay.source, target, text: relay.body, origin: { kind: "agent_message", channel: "remote_relay", source_ref: relay.relayId },
-          dedupe_key: dedupeKey, delivery_policy: relay.deliveryPolicy, expires_at: relay.expiresAt,
-          ...(item.inReplyTo ? { in_reply_to: item.inReplyTo } : {}),
-          ...(target.host === "codex" && item.visibility ? { message_visibility: item.visibility } : {}),
-        }, batchMeta, { principal, sourceVerified: relay.sourceVerified });
-        const notice = batchMeta ? batchRecipientNotice({ batch_meta: batchMeta, envelope: direct.envelope }) : null;
-        if (notice && target.host === "codex") requireText(notice + "\n\n" + direct.envelope.text, "群发到 Codex 的正文");
-        const record = direct.persist(append);
-        const originalDelivery = this.store.getDeliveryForMessage(record.message_id);
-        this.relayAcknowledgements.bindInbound({
-          local_message_id: record.message_id, origin_relay_id: relay.relayId, origin_message_id: originMessageId,
-          from_machine: relay.source.machine_id, reply_relay_key: relay.route.relay_key, reply_group_id: relay.route.group_id,
-          reply_route_generation: relay.route.route_generation, target_key: targetKey,
+    const createdFiles = [];
+    let rows;
+    try {
+      rows = this.transaction(append => {
+        const relay = this.remoteRelay.planInbound(inbound, { createdFiles });
+        return relay.recipients.map(item => {
+          const { target, originMessageId } = item;
+          const targetKey = identityKey(target);
+          const principal = this.remoteRelay.inboundPrincipal(relay.source, target);
+          const batchMeta = relay.recipientsVisible.length > 1 && relay.recipientsVisible.some(peer => identityKey(peer) === targetKey) ? {
+            batch_id: relay.requestId,
+            recipient_group: { batch_id: relay.requestId, recipients: relay.recipientsVisible },
+            recipient_labels: renderPeerRecipientsForReceiver({ receiver: target, allRecipients: relay.recipientsVisible,
+              resolveDisplayName: (receiver, peer) => this.resolveDisplayName(receiver, peer) }).recipient_labels,
+          } : undefined;
+          const dedupeKey = `relay-in:${digest({ origin: relay.relayId, request: relay.requestId, targetKey }).slice(0, 48)}`;
+          const direct = this.#prepareOutgoing(null, {
+            caller: relay.source, target, text: relay.body, origin: { kind: "agent_message", channel: "remote_relay", source_ref: relay.relayId },
+            dedupe_key: dedupeKey, delivery_policy: relay.deliveryPolicy, expires_at: relay.expiresAt,
+            ...(item.inReplyTo ? { in_reply_to: item.inReplyTo } : {}),
+            ...(target.host === "codex" && item.visibility ? { message_visibility: item.visibility } : {}),
+          }, batchMeta, { principal, sourceVerified: relay.sourceVerified });
+          const notice = batchMeta ? batchRecipientNotice({ batch_meta: batchMeta, envelope: direct.envelope }) : null;
+          if (notice && target.host === "codex") requireText(notice + "\n\n" + direct.envelope.text, "群发到 Codex 的正文");
+          const record = direct.persist(append);
+          const originalDelivery = this.store.getDeliveryForMessage(record.message_id);
+          this.relayAcknowledgements.bindInbound({
+            local_message_id: record.message_id, origin_relay_id: relay.relayId, origin_message_id: originMessageId,
+            from_machine: relay.source.machine_id, reply_relay_key: relay.route.relay_key, reply_group_id: relay.route.group_id,
+            reply_route_generation: relay.route.route_generation, target_key: targetKey,
+          });
+          return { ...record, delivery_id: originalDelivery.delivery_id, target_key: targetKey, origin_message_id: originMessageId };
         });
-        return { ...record, delivery_id: originalDelivery.delivery_id, target_key: targetKey, origin_message_id: originMessageId };
       });
-    });
+    } catch (error) {
+      if (createdFiles.length) this.remoteRelay.cleanupFiles?.(createdFiles);
+      throw error;
+    }
     const tasks = rows.filter(row => !row.duplicate).map(row => this.enqueue(row.delivery_id));
     let timer;
     try {
@@ -1592,7 +1632,9 @@ export class CommunicationCore {
     assertExactKeys(input, ["caller", "message_id", "delivery_id", "binding_generation", "processing", "note"], "处理回执");
     const principal = this.principal(context, input.caller);
     const message = this.authorizedMessage(principal, input.message_id);
-    if (identityKey(principal.identity) !== message.target_key) throw new CoreError("forbidden", "只有原接收对话可以确认处理状态");
+    if (identityKey(principal.identity) !== message.target_key) {
+      throw new CoreError("forbidden", "只有原接收对话可以确认该消息的处理状态", { expose_message: true, reason_code: "ack_processing_not_recipient" });
+    }
     if (!["processing", "done", "failed"].includes(input.processing)) throw new CoreError("invalid_input", "处理回执状态无效");
     let note;
     if (input.note !== undefined) {
@@ -1875,21 +1917,29 @@ export class CommunicationCore {
   applyOutcome(deliveryId, outcome, queried) {
     this.transaction(append => {
       const current = this.store.getDelivery(deliveryId);
-      if (!current || !["dispatching", "unknown"].includes(current.status)) return;
-      const confirmedUnsentQuery = queried && current.status === "unknown" && ["codex", "windsurf"].includes(current.target_snapshot?.host)
-        && outcome.evidence?.kind === "receipt" && outcome.evidence.operation === "query" && outcome.evidence.request_sent === false;
-      const status = outcome.outcome === "busy" ? queried && !confirmedUnsentQuery ? "unknown" : "prepared" : outcome.outcome;
+      if (!current) return;
+      const normalized = outcome?.evidence?.operation
+        ? outcome
+        : safeAdapterOutcome(outcome, current, queried ? "query" : "deliver", this.store.getMessage(current.message_id));
+      const allowedStatus = ["dispatching", "unknown"].includes(current.status)
+        || (queried && current.status === "prepared" && current.target_snapshot?.adapter_id === "core-remote-relay"
+          && (normalized.outcome === "accepted" || normalized.outcome === "failed_before_send"));
+      if (!allowedStatus) return;
+      const confirmedUnsentQuery = queried && current.status === "unknown"
+        && (["codex", "windsurf"].includes(current.target_snapshot?.host) || current.target_snapshot?.adapter_id === "core-remote-relay")
+        && normalized.evidence?.kind === "receipt" && normalized.evidence.operation === "query" && normalized.evidence.request_sent === false;
+      const status = normalized.outcome === "busy" ? queried && !confirmedUnsentQuery ? "unknown" : "prepared" : normalized.outcome;
       if (queried && current.status === "unknown" && status === "unknown") {
         const preservePartialReceipt = current.evidence?.evidence?.partial_delivery === true
           && current.evidence?.evidence?.native_receipt?.provider === "napcat_owner"
-          && outcome.evidence?.native_receipt === undefined;
+          && normalized.evidence?.native_receipt === undefined;
         if (preservePartialReceipt) return;
-        if (current.evidence?.outcome === outcome.outcome
-          && (current.error?.code ?? null) === (outcome.error?.code ?? null)) {
+        if (current.evidence?.outcome === normalized.outcome
+          && (current.error?.code ?? null) === (normalized.error?.code ?? null)) {
           return;
         }
       }
-      this.changeDelivery(deliveryId, status, { outcome: outcome.outcome, error: outcome.error ?? null, evidence: copy(outcome) }, append);
+      this.changeDelivery(deliveryId, status, { outcome: normalized.outcome, error: normalized.error ?? null, evidence: copy(normalized) }, append);
     });
   }
 

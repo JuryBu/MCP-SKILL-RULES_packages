@@ -629,7 +629,13 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
     if (configuration.addressBook) core.attachAddressBook(configuration.addressBook);
     if (configuration.multiRecipient) core.attachMessageBatches({ machineId: localMachineId });
     if (relayConfiguration) {
-      relayBridge = attachCoreRelay(core, relayConfiguration, machineProviders);
+      const relayAttachmentRoots = relayConfiguration.allowedAttachmentRoots?.length
+        ? relayConfiguration.allowedAttachmentRoots
+        : (boardConfiguration?.allowedUploadRoots ?? []);
+      relayBridge = attachCoreRelay(core, relayConfiguration, machineProviders, {
+        stateDir: directory,
+        allowedAttachmentRoots: relayAttachmentRoots,
+      });
       adapters.set(CORE_RELAY_ADAPTER, relayBridge.adapter);
     }
     await core.start({ deferDispatch: Boolean(boardConfiguration) });

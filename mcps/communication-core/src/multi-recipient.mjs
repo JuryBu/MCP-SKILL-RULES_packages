@@ -20,7 +20,7 @@ const DEFAULT_PREVIEW_MAX_CHARS = 200;
 const RECEIPT_BYTE_BUDGET = 9216;
 const MAX_CODEX_BODY_BYTES = 262144;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/u;
-const RELAY_HEADER_RE = /^(?:\[COMMUNICATION_CORE(?: |\])|主人在QQ(?:中的引用回信|窗口中的来信)，由交流核心转送。|这条消息来自「[^\r\n]+」代理对话「[^\r\n]+」，由交流核心转送。)/u;
+const RELAY_HEADER_RE = /^(?:\[COMMUNICATION_CORE(?: |\])|主人在QQ(?:中的引用回信|窗口中的来信)，由交流核心转送。|这条消息来自「[^\r\n]+」代理对话「[^\r\n]+」，由交流核心转送。|这条提醒来自交流板「[^\r\n]+」，由交流核心转送。)/u;
 const RELAY_MARKER_RE = /\[COMMUNICATION_CORE message_id=[^\s\[\]]+ delivery_id=[^\s\[\]]+\]/u;
 const NOTICE_PREFIX = "同批收件人：";
 

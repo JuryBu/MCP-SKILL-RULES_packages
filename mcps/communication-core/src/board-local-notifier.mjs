@@ -113,7 +113,16 @@ export function formatBoardNotificationText(notification) {
   }
 
   if (kind === "dissolved") {
-    const actor = cleanInline(payload.dissolved_by_display || payload.dissolved_by_key, 120);
+    let rawActor = payload.dissolved_by_display || payload.dissolved_by_key;
+    if (typeof rawActor === "string" && rawActor.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(rawActor);
+        if (Array.isArray(parsed) && parsed.length === 4 && parsed.every(v => typeof v === "string" && v.trim())) {
+          rawActor = `${parsed[0]}/${parsed[1]}/${parsed[3]}`;
+        }
+      } catch {}
+    }
+    const actor = cleanInline(rawActor, 120);
     const restorableNote = payload.restorable === true ? "（管理员仍可按需恢复）" : "";
     const lines = [
       `【交流板解散提醒】「${title}」(${boardId}) 已被归档解散${actor ? `（操作方：${actor}）` : ""}${restorableNote}，后续不再同步新帖。`,

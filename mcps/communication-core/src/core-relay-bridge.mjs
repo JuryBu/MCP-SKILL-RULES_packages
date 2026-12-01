@@ -1,4 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { CoreError, assertExactKeys, digest, identityKey, normalizeIdentity, requireInteger, requireText } from "./contracts.mjs";
 import { normalizeHostScope } from "./conversation-directory.mjs";
 import * as relayEnvelope from "./relay-envelope.mjs";
@@ -8,11 +11,319 @@ export const CORE_RELAY_ADAPTER = "core-remote-relay";
 const HOSTS = new Set(["antigravity", "codex", "windsurf"]);
 const MODEL_MODES = Object.freeze({ next_model_boundary: true, when_idle: true });
 const REPLY_SCOPE = ["machine_id", "host", "surface", "conversation_id"];
+const MAX_RELAY_ATTACHMENTS = 16;
+const MAX_RELAY_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+const MAX_RELAY_TOTAL_ATTACHMENT_BYTES = 15 * 1024 * 1024 + 512 * 1024;
+const MAX_INBOUND_BODY_BYTES = 260000;
+const SENSITIVE_DIR_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".kube"]);
+const SENSITIVE_FILE_PATTERN = /^(?:\.env(?:\..+)?|mcp_config\.json|auth\.json|cookies?\.(?:json|sqlite|db)|.+\.private\.json|.+\.local\.md|.+\.(?:pem|key|p12|pfx|jks|sqlite|sqlite-wal|sqlite-shm|db))$/iu;
+const RESERVED_WINDOWS_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
+const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:[\\/]/;
+const URI_SCHEME_PREFIX = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const HEX64_RE = /^[a-f0-9]{64}$/iu;
+const DEFINITE_PRE_SEND_ERRORS = new Set([
+  "relay_frame_too_large",
+  "bundle_transport_unavailable",
+  "relay_file_route_denied",
+  "relay_file_caller_denied",
+  "relay_file_request_invalid",
+  "relay_file_body_invalid",
+  "relay_file_id_conflict",
+  "relay_bundle_too_large",
+  "relay_bundle_file_count",
+  "relay_route_not_found",
+  "relay_route_ambiguous",
+  "relay_route_drain_expired",
+  "relay_route_changed",
+  "relay_dedupe_conflict",
+  "relay_recipient_disclosure_blocked",
+  "invalid_input",
+  "forbidden",
+  "unsupported_op",
+]);
 
 function invalid(message) { return new CoreError("invalid_config", message); }
-function forbidden() { return new CoreError("forbidden", "这条跨机路线或对话未获授权"); }
+function forbidden(reasonCode = "relay_route_forbidden", message = "这条跨机路线或对话未获授权") {
+  return new CoreError("forbidden", message, { expose_message: true, reason_code: reasonCode });
+}
 function routeIdentity(value) { return [value.relay_key, String(value.group_id), value.route_generation].join("\0"); }
 function scopedHost(value) { return [value.machine_id, value.host, value.surface].join("\0"); }
+function nativeRealPath(targetPath) {
+  let resolved = typeof realpathSync.native === "function" ? realpathSync.native(targetPath) : realpathSync(targetPath);
+  if (process.platform === "win32") {
+    if (/^\\\\\?\\UNC\\/iu.test(resolved)) {
+      throw new CoreError("invalid_input", "不允许使用网络共享路径");
+    }
+    if (resolved.startsWith("\\\\?\\")) {
+      resolved = resolved.slice(4);
+    }
+    if (resolved.startsWith("\\\\") || resolved.startsWith("//")) {
+      throw new CoreError("invalid_input", "不允许使用网络共享路径");
+    }
+  }
+  return resolved;
+}
+function canonicalForCompare(targetPath) {
+  const normalized = path.resolve(targetPath);
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+function isWithinRoot(fileRealPath, rootRealPath) {
+  const rel = path.relative(canonicalForCompare(rootRealPath), canonicalForCompare(fileRealPath));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+function isSensitivePath(realPath) {
+  const parts = realPath.split(/[\\/]+/).filter(Boolean);
+  for (const segment of parts.slice(0, -1)) {
+    if (SENSITIVE_DIR_SEGMENTS.has(segment.toLowerCase())) return true;
+  }
+  return SENSITIVE_FILE_PATTERN.test(path.basename(realPath));
+}
+function isDisallowedRawAttachmentRef(raw) {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 1024 || raw.trim() !== raw || /[\u0000-\u001f\u007f]/.test(raw)) return true;
+  if (raw.startsWith("\\\\") || raw.startsWith("//")) return true;
+  if (URI_SCHEME_PREFIX.test(raw) && !WINDOWS_DRIVE_PREFIX.test(raw)) return true;
+  return !path.isAbsolute(raw);
+}
+function validFileName(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 255
+    && Buffer.byteLength(value, "utf8") <= 255
+    && value === path.basename(value)
+    && !/[<>:"/\\|?*\u0000-\u001f\u007f]/.test(value)
+    && !/[. ]$/.test(value)
+    && value !== "." && value !== ".."
+    && !RESERVED_WINDOWS_NAME.test(value);
+}
+function truncateUtf8(str, maxBytes) {
+  if (Buffer.byteLength(str, "utf8") <= maxBytes) return str;
+  const chars = Array.from(str);
+  let low = 0;
+  let high = chars.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(chars.slice(0, mid).join(""), "utf8") <= maxBytes) low = mid;
+    else high = mid - 1;
+  }
+  return chars.slice(0, low).join("");
+}
+function makeUniqueAttachmentName(baseName, seenCount) {
+  if (seenCount <= 1) return baseName;
+  const suffix = `_${seenCount}`;
+  const rawExt = path.extname(baseName);
+  const ext = Buffer.byteLength(rawExt, "utf8") > 64 ? "" : rawExt;
+  const stem = ext ? baseName.slice(0, -ext.length) : baseName;
+  const maxStemBytes = Math.max(1, 255 - Buffer.byteLength(suffix, "utf8") - Buffer.byteLength(ext, "utf8"));
+  const safeStem = truncateUtf8(stem, maxStemBytes) || "file";
+  return `${safeStem}${suffix}${ext}`;
+}
+function normalizeAllowedRoots(roots) {
+  if (roots === undefined || roots === null) return [];
+  if (!Array.isArray(roots) || roots.length > 32) throw invalid("跨机附件允许根目录配置无效");
+  const seen = new Set();
+  const normalized = [];
+  for (const root of roots) {
+    if (isDisallowedRawAttachmentRef(root)) throw invalid("跨机附件允许根目录配置无效");
+    const resolved = path.resolve(root);
+    const key = canonicalForCompare(resolved);
+    if (!seen.has(key)) {
+      seen.add(key);
+      normalized.push(resolved);
+    }
+  }
+  return Object.freeze(normalized);
+}
+function safeDirToken(value) {
+  const cleaned = String(value ?? "").replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+|\.+$/g, "").slice(0, 80);
+  if (cleaned && !RESERVED_WINDOWS_NAME.test(cleaned)) return cleaned;
+  return `req_${digest(String(value ?? "")).slice(0, 24)}`;
+}
+function sanitizeInboundFileName(rawName, index) {
+  const base = path.basename(String(rawName ?? "").replace(/\\/g, "/"));
+  let cleaned = base.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]+/g, "_").replace(/[. ]+$/g, "").trim();
+  if (!cleaned || cleaned === "." || cleaned === ".." || RESERVED_WINDOWS_NAME.test(cleaned)) {
+    cleaned = `attachment_${index + 1}.bin`;
+  }
+  if (Buffer.byteLength(cleaned, "utf8") > 120) {
+    const ext = truncateUtf8(path.extname(cleaned), 24);
+    const stem = truncateUtf8(cleaned.slice(0, ext ? -ext.length : cleaned.length), Math.max(1, 120 - Buffer.byteLength(ext, "utf8")));
+    cleaned = `${stem}${ext}`;
+  }
+  return cleaned;
+}
+function computeFileSha256Sync(filePath) {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(65536);
+  const fd = openSync(filePath, "r");
+  try {
+    for (;;) {
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead <= 0) break;
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+function copyFileVerifiedSync(sourcePath, destPath, { expectedSha256 = null, expectedBytes = null, maxBytes = MAX_RELAY_ATTACHMENT_BYTES } = {}) {
+  const srcFd = openSync(sourcePath, "r");
+  let dstFd = null;
+  try {
+    const srcStat = fstatSync(srcFd);
+    if (!srcStat.isFile() || srcStat.size <= 0 || srcStat.size > maxBytes) {
+      throw new CoreError("invalid_input", "跨机附件文件类型或体积无效");
+    }
+    if (expectedBytes !== null && srcStat.size !== expectedBytes) {
+      throw new CoreError("invalid_input", "跨机附件字节数与校验记录不一致");
+    }
+    dstFd = openSync(destPath, "wx", 0o600);
+    const hash = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(65536);
+    let totalBytes = 0;
+    for (;;) {
+      const bytesRead = readSync(srcFd, buffer, 0, buffer.length, null);
+      if (bytesRead <= 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        throw new CoreError("relay_bundle_too_large", "跨机附件流式读取超出体积上限");
+      }
+      hash.update(buffer.subarray(0, bytesRead));
+      let offset = 0;
+      while (offset < bytesRead) {
+        offset += writeSync(dstFd, buffer, offset, bytesRead - offset);
+      }
+    }
+    const actualSha256 = hash.digest("hex");
+    if (expectedBytes !== null && totalBytes !== expectedBytes) {
+      throw new CoreError("invalid_input", "跨机附件实际写入字节数与预期不一致");
+    }
+    if (expectedSha256 !== null && actualSha256 !== expectedSha256) {
+      throw new CoreError("invalid_input", "跨机附件在读取期间发生变动，校验和不一致");
+    }
+    return { bytes: totalBytes, sha256: actualSha256 };
+  } catch (error) {
+    if (dstFd !== null) {
+      try { closeSync(dstFd); } catch {}
+      dstFd = null;
+    }
+    try { rmSync(destPath, { force: true }); } catch {}
+    throw error;
+  } finally {
+    if (dstFd !== null) {
+      try { closeSync(dstFd); } catch {}
+    }
+    try { closeSync(srcFd); } catch {}
+  }
+}
+function isRetryableRateLimitError(error) {
+  if (error?.code !== "relay_rate_limited") return false;
+  if (error?.outcomeUnknown === true || error?.details?.outcome_unknown === true) return false;
+  return error?.details?.request_sent === false
+    || error?.details?.backoff_until_ms !== undefined
+    || error?.outcomeUnknown === false
+    || error?.details?.outcome_unknown === false
+    || error?.details?.provider_code === "RELAY_RATE_LIMITED";
+}
+function isDefinitePreSendFailureError(error) {
+  const errCode = typeof error?.code === "string" ? error.code : null;
+  if (!errCode || !DEFINITE_PRE_SEND_ERRORS.has(errCode)) return false;
+  if (error?.outcomeUnknown === true || error?.details?.outcome_unknown === true) return false;
+  return error?.details?.request_sent !== true
+    || error?.outcomeUnknown === false
+    || error?.details?.outcome_unknown === false
+    || error?.name === "RelayError";
+}
+function resolveAllowedRelayAttachments(rawRefs, allowedRoots) {
+  if (!Array.isArray(rawRefs) || rawRefs.length === 0) return [];
+  if (rawRefs.length > MAX_RELAY_ATTACHMENTS) {
+    throw new CoreError("invalid_input", `跨机单条消息最多支持 ${MAX_RELAY_ATTACHMENTS} 个附件`);
+  }
+  if (!allowedRoots.length) {
+    throw forbidden("relay_attachment_roots_unconfigured", "当前未配置跨机附件允许读取目录，无法发送跨机附件");
+  }
+  const resolvedRoots = [];
+  for (const root of allowedRoots) {
+    try {
+      const realRoot = nativeRealPath(root);
+      if (statSync(realRoot).isDirectory()) resolvedRoots.push(realRoot);
+    } catch {}
+  }
+  if (!resolvedRoots.length) {
+    throw forbidden("relay_attachment_roots_unconfigured", "当前配置的跨机附件允许读取目录不可用，无法发送跨机附件");
+  }
+  const usedNames = new Map();
+  const items = [];
+  let totalBytes = 0;
+  for (let index = 0; index < rawRefs.length; index += 1) {
+    const raw = rawRefs[index];
+    if (isDisallowedRawAttachmentRef(raw)) {
+      throw new CoreError("invalid_input", "跨机附件必须填写允许目录内的本地绝对文件路径");
+    }
+    let realPath;
+    try {
+      realPath = nativeRealPath(raw);
+    } catch (error) {
+      if (error instanceof CoreError) throw error;
+      const lexicalResolved = path.resolve(raw);
+      if (!resolvedRoots.some(root => isWithinRoot(lexicalResolved, root))) {
+        throw forbidden("relay_attachment_path_not_allowed", "跨机附件路径不在允许读取的白名单目录内");
+      }
+      throw new CoreError("invalid_input", "跨机附件文件不存在或无法读取");
+    }
+    if (!resolvedRoots.some(root => isWithinRoot(realPath, root))) {
+      throw forbidden("relay_attachment_path_not_allowed", "跨机附件路径不在允许读取的白名单目录内");
+    }
+    if (isSensitivePath(realPath)) {
+      throw forbidden("relay_attachment_sensitive_blocked", "跨机附件命中敏感凭据或私有配置保护规则，已禁止外发");
+    }
+    let info;
+    try {
+      info = statSync(realPath);
+    } catch {
+      throw new CoreError("invalid_input", "跨机附件文件不存在或无法读取");
+    }
+    if (!info.isFile()) throw new CoreError("invalid_input", "跨机附件必须是常规文件");
+    if (info.size <= 0) throw new CoreError("invalid_input", "跨机附件不能为空文件");
+    if (info.size > MAX_RELAY_ATTACHMENT_BYTES) {
+      throw new CoreError("relay_bundle_too_large", "跨机附件超出单文件 15 MiB 限制");
+    }
+    totalBytes += info.size;
+    if (totalBytes > MAX_RELAY_TOTAL_ATTACHMENT_BYTES) {
+      throw new CoreError("relay_bundle_too_large", "跨机附件总大小超出单包 15.5 MiB 限制");
+    }
+    const baseName = path.basename(realPath);
+    if (!validFileName(baseName)) {
+      throw new CoreError("invalid_input", "跨机附件文件名包含不支持的字符或系统保留名");
+    }
+    const lowerName = baseName.toLowerCase();
+    const seenCount = (usedNames.get(lowerName) ?? 0) + 1;
+    usedNames.set(lowerName, seenCount);
+    const uniqueName = makeUniqueAttachmentName(baseName, seenCount);
+    const sha256 = computeFileSha256Sync(realPath);
+    items.push({ name: uniqueName, filePath: realPath, bytes: info.size, sha256 });
+  }
+  return items;
+}
+function appendInboundAttachmentsNotice(body, savedAttachments) {
+  if (!savedAttachments.length) return body;
+  const notice = [
+    "",
+    "【跨机附件（已安全落盘）】",
+    ...savedAttachments.map(item => `- ${item.index}. ${item.name}（${item.bytes} B，SHA256: ${item.sha256.slice(0, 16)}…）\n  路径：${item.saved_path}`),
+  ].join("\n");
+  const combined = `${body}${notice}`;
+  if (Buffer.byteLength(combined, "utf8") <= MAX_INBOUND_BODY_BYTES) return combined;
+  const suffix = `\n…（正文已按上限截断，完整附件路径见下方）${notice}`;
+  const budget = Math.max(64, MAX_INBOUND_BODY_BYTES - Buffer.byteLength(suffix, "utf8"));
+  const units = Array.from(body);
+  let low = 0;
+  let high = units.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(units.slice(0, mid).join(""), "utf8") <= budget) low = mid;
+    else high = mid - 1;
+  }
+  return `${units.slice(0, low).join("")}${suffix}`;
+}
 function readArray(items, convert, max = 64) {
   if (!Array.isArray(items) || items.length > max) throw invalid("跨机授权清单无效");
   return items.map(convert);
@@ -36,11 +347,12 @@ function configuredRoute(value) {
 
 export function prepareCoreRelay(value, localMachineId) {
   if (value === undefined) return null;
-  assertExactKeys(value, ["transport", "peers", "autoPoll", "onError", "limits"], "跨机接线");
+  assertExactKeys(value, ["transport", "peers", "autoPoll", "onError", "limits", "allowedAttachmentRoots"], "跨机接线");
   const machineId = requireText(localMachineId, "本机标识", 128);
   if (!value.transport || typeof value.transport.sendFrame !== "function" || typeof value.transport.poll !== "function" ||
     typeof value.transport.readEvents !== "function") throw invalid("缺少独立跨机传输入口");
   if (value.autoPoll !== undefined && typeof value.autoPoll !== "boolean") throw invalid("跨机轮询配置无效");
+  const allowedAttachmentRoots = normalizeAllowedRoots(value.allowedAttachmentRoots);
   const peers = new Map();
   const scopes = [];
   for (const item of readArray(value.peers, item => item, 16)) {
@@ -96,13 +408,29 @@ export function prepareCoreRelay(value, localMachineId) {
   }
   if (!peers.size || new Set(scopes.map(scopedHost)).size !== scopes.length ||
     new Set([...peers.values()].map(peer => peer.senderAccount)).size !== peers.size) throw invalid("跨机投递范围或发送账号重复");
-  return { machineId, peers, routes: scopes, transport: value.transport, autoPoll: value.autoPoll !== false, onError: value.onError, limits: value.limits };
+  return { machineId, peers, routes: scopes, transport: value.transport, autoPoll: value.autoPoll !== false, onError: value.onError, limits: value.limits, allowedAttachmentRoots };
 }
 
-export function attachCoreRelay(core, configuration, machineProviders) {
+export function attachCoreRelay(core, configuration, machineProviders, runtimeOptions = {}) {
   const { machineId, peers, transport } = configuration;
+  const stateDir = typeof runtimeOptions?.stateDir === "string" && runtimeOptions.stateDir.trim()
+    ? path.resolve(runtimeOptions.stateDir)
+    : null;
+  const effectiveAllowedAttachmentRoots = configuration.allowedAttachmentRoots?.length
+    ? configuration.allowedAttachmentRoots
+    : normalizeAllowedRoots(runtimeOptions?.allowedAttachmentRoots);
   const journal = core.store.openRelayDispatches();
   journal.recoverInterrupted();
+  if (stateDir) {
+    const staleOutgoingRoot = path.join(stateDir, "boards", "_relay_outgoing");
+    try {
+      for (const entry of readdirSync(staleOutgoingRoot, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          rmSync(path.join(staleOutgoingRoot, entry.name), { recursive: true, force: true });
+        }
+      }
+    } catch {}
+  }
   let dispatcher;
   let closing;
   const acknowledgements = core.attachRelayAcknowledgements({ onReady: () => dispatcher?.triggerFlush() });
@@ -110,7 +438,9 @@ export function attachCoreRelay(core, configuration, machineProviders) {
 
   function peerFor(machine, route, active = false) {
     const peer = peers.get(machine);
-    if (!peer || (route && (active ? routeIdentity(route) !== routeIdentity(peer.route) : !peer.readableRoutes.has(routeIdentity(route))))) throw forbidden();
+    if (!peer || (route && (active ? routeIdentity(route) !== routeIdentity(peer.route) : !peer.readableRoutes.has(routeIdentity(route))))) {
+      throw forbidden("relay_route_not_authorized", "未找到已授权的跨机目标机器或中继路线");
+    }
     return peer;
   }
   function verifiedEvent(machine, event) {
@@ -136,7 +466,7 @@ export function attachCoreRelay(core, configuration, machineProviders) {
         ...(typeof receipt?.relay_id === "string" ? { relay_id: receipt.relay_id } : {}) }));
       return receipt;
     } catch (error) {
-      const mayRetry = error?.code === "relay_rate_limited" && error.details?.request_sent === false;
+      const mayRetry = isRetryableRateLimitError(error);
       journal.update(key, value => ({ ...value, phase: mayRetry ? "prepared" : "unknown" }));
       throw error;
     }
@@ -179,21 +509,193 @@ export function attachCoreRelay(core, configuration, machineProviders) {
     return { id: `relay-peer:${digest(source).slice(0, 48)}`, identity: source, allowed_targets: target.binding_id ? [target.binding_id] : [],
       allowed_target_scopes: [{ machine_id: machineId, host: address.host, surface: address.surface }], origin_kinds: ["agent_message"] };
   }
-  function planInbound(inbound) {
+  function inspectInboundStagedFiles(stagedFiles) {
+    if (!Array.isArray(stagedFiles) || stagedFiles.length === 0) return [];
+    if (stagedFiles.length > MAX_RELAY_ATTACHMENTS) {
+      throw new CoreError("invalid_input", `跨机入站附件数量不能超过 ${MAX_RELAY_ATTACHMENTS}`);
+    }
+    const inspected = [];
+    let totalBytes = 0;
+    for (let index = 0; index < stagedFiles.length; index += 1) {
+      const item = stagedFiles[index];
+      const rawPath = item?.filePath ?? item?.file_path;
+      if (isDisallowedRawAttachmentRef(rawPath)) {
+        throw new CoreError("invalid_input", "跨机入站附件缺少有效的本地暂存路径");
+      }
+      const declaredSha = typeof item?.sha256 === "string" ? item.sha256.trim().toLowerCase() : "";
+      if (!HEX64_RE.test(declaredSha)) {
+        throw new CoreError("invalid_input", "跨机入站附件缺少合法 SHA256 校验和");
+      }
+      let linkInfo;
+      let realSrc;
+      let info;
+      try {
+        linkInfo = lstatSync(rawPath);
+        if (linkInfo.isSymbolicLink()) {
+          throw new CoreError("invalid_input", "跨机入站附件暂存文件不允许符号链接");
+        }
+        realSrc = nativeRealPath(rawPath);
+        info = statSync(realSrc);
+      } catch (error) {
+        if (error instanceof CoreError) throw error;
+        throw new CoreError("invalid_input", "跨机入站附件暂存文件不存在或无法读取");
+      }
+      if (isSensitivePath(realSrc)) {
+        throw forbidden("relay_attachment_sensitive_blocked", "跨机入站附件命中敏感路径保护规则");
+      }
+      if (!info.isFile() || info.size <= 0 || info.size > MAX_RELAY_ATTACHMENT_BYTES) {
+        throw new CoreError("invalid_input", "跨机入站附件文件类型或体积无效");
+      }
+      totalBytes += info.size;
+      if (totalBytes > MAX_RELAY_TOTAL_ATTACHMENT_BYTES) {
+        throw new CoreError("relay_bundle_too_large", "跨机入站附件总大小超出限制");
+      }
+      const actualSha256 = computeFileSha256Sync(realSrc);
+      if (declaredSha !== actualSha256) {
+        throw new CoreError("invalid_input", "跨机入站附件 SHA256 校验失败");
+      }
+      const safeName = sanitizeInboundFileName(item?.name ?? path.basename(realSrc), index);
+      inspected.push({ index: index + 1, name: safeName, sourcePath: realSrc, bytes: info.size, sha256: actualSha256 });
+    }
+    return inspected;
+  }
+
+  function cleanupFiles(filePaths) {
+    if (!Array.isArray(filePaths)) return;
+    const parentDirs = new Set();
+    for (const filePath of filePaths) {
+      if (typeof filePath !== "string" || !filePath) continue;
+      parentDirs.add(path.dirname(filePath));
+      try { rmSync(filePath, { force: true }); } catch {}
+    }
+    for (const dir of parentDirs) {
+      try { rmdirSync(dir); } catch {}
+    }
+  }
+
+  function materializeInboundAttachments(scopeKey, inspected, createdFiles = null) {
+    if (!inspected.length) return [];
+    const baseRoot = stateDir
+      ? path.join(stateDir, "relay-attachments")
+      : path.join(tmpdir(), "communication-core-relay-attachments");
+    const destDir = path.join(baseRoot, scopeKey);
+    mkdirSync(destDir, { recursive: true, mode: 0o700 });
+    const saved = [];
+    const newlyCreated = [];
+    try {
+      for (const item of inspected) {
+        const targetName = `${String(item.index).padStart(2, "0")}_${item.name}`;
+        const destPath = path.join(destDir, targetName);
+        let alreadyValid = false;
+        let exists = false;
+        try {
+          const existingStat = statSync(destPath);
+          exists = true;
+          if (existingStat.isFile() && existingStat.size === item.bytes && computeFileSha256Sync(destPath) === item.sha256) {
+            alreadyValid = true;
+          }
+        } catch (error) {
+          if (error?.code !== "ENOENT") throw error;
+        }
+        if (exists && !alreadyValid) {
+          throw new CoreError("dedupe_conflict", "跨机入站附件目标路径已存在不同内容的文件，拒绝静默覆盖");
+        }
+        if (!alreadyValid) {
+          const tmpPath = `${destPath}.tmp.${randomUUID().slice(0, 8)}`;
+          try {
+            copyFileVerifiedSync(item.sourcePath, tmpPath, {
+              expectedSha256: item.sha256,
+              expectedBytes: item.bytes,
+              maxBytes: MAX_RELAY_ATTACHMENT_BYTES,
+            });
+            renameSync(tmpPath, destPath);
+            newlyCreated.push(destPath);
+            if (Array.isArray(createdFiles)) createdFiles.push(destPath);
+          } catch (error) {
+            try { rmSync(tmpPath, { force: true }); } catch {}
+            throw error;
+          }
+        }
+        saved.push({
+          index: item.index,
+          name: item.name,
+          bytes: item.bytes,
+          sha256: item.sha256,
+          saved_path: destPath,
+        });
+      }
+      return saved;
+    } catch (error) {
+      cleanupFiles(newlyCreated);
+      throw error;
+    }
+  }
+
+  function stageOutgoingFilesForSend(requestId, plannedAttachments) {
+    if (!Array.isArray(plannedAttachments) || plannedAttachments.length === 0) {
+      return { stageDir: null, attachments: [] };
+    }
+    const verified = resolveAllowedRelayAttachments(
+      plannedAttachments.map(item => item.filePath),
+      effectiveAllowedAttachmentRoots,
+    );
+    for (let idx = 0; idx < verified.length; idx += 1) {
+      const planned = plannedAttachments[idx];
+      if (planned?.sha256 && verified[idx].sha256 !== planned.sha256) {
+        throw new CoreError("invalid_input", "跨机附件在发送前发生内容变动，已中止发送");
+      }
+      if (Number.isSafeInteger(planned?.bytes) && verified[idx].bytes !== planned.bytes) {
+        throw new CoreError("invalid_input", "跨机附件在发送前发生大小变动，已中止发送");
+      }
+    }
+    if (!stateDir) {
+      return {
+        stageDir: null,
+        attachments: verified.map((item, idx) => ({
+          name: plannedAttachments[idx]?.name ?? item.name,
+          filePath: item.filePath,
+        })),
+      };
+    }
+    const stageDir = path.join(stateDir, "boards", "_relay_outgoing", safeDirToken(requestId));
+    mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+    try {
+      const staged = verified.map((item, idx) => {
+        const displayName = plannedAttachments[idx]?.name ?? item.name;
+        const safeCopyName = `${String(idx + 1).padStart(2, "0")}_${sanitizeInboundFileName(displayName, idx)}`;
+        const stagedPath = path.join(stageDir, safeCopyName);
+        copyFileVerifiedSync(item.filePath, stagedPath, {
+          expectedSha256: plannedAttachments[idx]?.sha256 ?? item.sha256,
+          expectedBytes: plannedAttachments[idx]?.bytes ?? item.bytes,
+          maxBytes: MAX_RELAY_ATTACHMENT_BYTES,
+        });
+        return { name: displayName, filePath: stagedPath };
+      });
+      return { stageDir, attachments: staged };
+    } catch (error) {
+      try { rmSync(stageDir, { recursive: true, force: true }); } catch {}
+      throw error;
+    }
+  }
+
+  function planInbound(inbound, { createdFiles } = {}) {
     const peer = verifiedEvent(inbound.from_machine, inbound.event);
     const source = modelIdentity({ machine_id: peer.machine_id, ...relayEnvelope.parseEndpoint(inbound.source) });
-    if (inbound.staged_files.length) throw new CoreError("unsupported_op", "暂未启用跨机附件接管");
     const sourceVerified = peer.sourceVerified && inbound.source_identity_verified === true;
     const referencedMessage = inbound.meta.reply_origin_message_id;
     let reference = null;
     if (inbound.in_reply_to || referencedMessage !== undefined) {
-      if (!sourceVerified || !inbound.in_reply_to || typeof referencedMessage !== "string") throw forbidden();
+      if (!peer.sourceVerified || !inbound.in_reply_to || typeof referencedMessage !== "string") {
+        throw forbidden("relay_reply_not_authorized", "跨机引用回复未通过可信对端授权校验");
+      }
       const original = core.store.getMessage(requireText(referencedMessage, "原本机消息", 256));
       const grouped = original?.relay_request_id && journal.read(original.relay_request_id);
       if (!original || original.target_key !== identityKey(source) || grouped?.phase !== "relayed" ||
         grouped.to_machine !== source.machine_id ||
         !grouped.members?.some(member => member.message_id === original.message_id && member.target_key === original.target_key) ||
-        grouped.relay_id !== inbound.in_reply_to || routeIdentity(grouped.route) !== routeIdentity(inbound.event)) throw forbidden();
+        grouped.relay_id !== inbound.in_reply_to || routeIdentity(grouped.route) !== routeIdentity(inbound.event)) {
+        throw forbidden("relay_reply_route_mismatch", "跨机引用回复与原消息路线或收发身份不一致");
+      }
       reference = { original: original.message_id, originalSender: original.source_key };
     }
     const requestId = requireText(inbound.meta.request_id, "原请求", 128);
@@ -227,14 +729,19 @@ export function attachCoreRelay(core, configuration, machineProviders) {
     if (recipientsVisible.length > 1 && (new Set(recipientsVisible.map(identityKey)).size !== recipientsVisible.length ||
       recipients.some(({ target }) => !recipientsVisible.some(item => identityKey(item) === identityKey(target))))) throw forbidden();
     const inKey = `in:${digest({ source, requestId }).slice(0, 48)}`;
-    const hash = digest({ source, members, recipientsVisible, body: inbound.body, deliveryPolicy: inbound.meta.delivery_policy, expiresAt,
-      ...(reference ? { reference } : {}) });
     const initial = journal.read(inKey);
-    if (initial && (initial.inbound_hash !== hash || initial.relay_id !== relayId)) throw new CoreError("dedupe_conflict", "跨机原请求内容或路线发生变化");
     if (!initial && Date.parse(expiresAt) <= core.nowMs()) throw new CoreError("expired", "原跨机消息已过期");
+    const inspectedAttachments = inspectInboundStagedFiles(inbound.staged_files);
+    const attachmentDigestItems = inspectedAttachments.map(({ name, bytes, sha256 }) => ({ name, bytes, sha256 }));
+    const hash = digest({ source, members, recipientsVisible, body: inbound.body, deliveryPolicy: inbound.meta.delivery_policy, expiresAt,
+      ...(attachmentDigestItems.length ? { attachments: attachmentDigestItems } : {}),
+      ...(reference ? { reference } : {}) });
+    if (initial && (initial.inbound_hash !== hash || initial.relay_id !== relayId)) throw new CoreError("dedupe_conflict", "跨机原请求内容或路线发生变化");
+    const attachmentScopeKey = `in_${digest({ from_machine: peer.machine_id, source, requestId, relayId }).slice(0, 32)}`;
+    const savedAttachments = materializeInboundAttachments(attachmentScopeKey, inspectedAttachments, createdFiles);
     if (!initial) journal.stage({ request_id: inKey, inbound_hash: hash, relay_id: relayId });
     return { source, recipients, recipientsVisible, requestId, relayId, route: configuredRoute({ ...inbound.event, group_id: String(inbound.event.group_id) }),
-      expiresAt, body: inbound.body,
+      expiresAt, body: appendInboundAttachmentsNotice(inbound.body, savedAttachments),
       deliveryPolicy: inbound.meta.delivery_policy, sourceVerified };
   }
   function stageOutgoing(members, allRecipients) {
@@ -246,20 +753,30 @@ export function attachCoreRelay(core, configuration, machineProviders) {
       const envelope = message.envelope;
       const peer = peerFor(envelope.target.machine_id);
       if (envelope.caller.machine_id !== machineId || envelope.origin.kind !== "agent_message" ||
-        envelope.origin_receipt_binding || envelope.attachment_refs.length) {
-        throw new CoreError("unsupported_op", "跨机试验只接入代理正文；原渠道回执和附件保持原入口");
+        envelope.origin_receipt_binding) {
+        throw new CoreError("unsupported_op", "跨机消息暂只支持代理正文与允许目录附件，原渠道回执绑定请走原渠道");
       }
       if ((allRecipients?.length ?? 1) > 1 && !peer.fullList) {
         throw new CoreError("relay_recipient_disclosure_blocked", "原中继路线未允许披露同批收件人");
       }
-      const group = grouped.get(peer.machine_id) ?? { members: [], reference: null };
+      const group = grouped.get(peer.machine_id) ?? { members: [], reference: null, attachments: null };
+      if (envelope.attachment_refs.length) {
+        if (transport.bundleEnabled === false || typeof transport.sendBundle !== "function") {
+          throw new CoreError("bundle_transport_unavailable", "纯数据文件包通道未启用，无法发送跨机附件");
+        }
+        if (group.attachments === null) {
+          group.attachments = resolveAllowedRelayAttachments(envelope.attachment_refs, effectiveAllowedAttachmentRoots);
+        }
+      }
       if (envelope.in_reply_to) {
         const originalRoute = acknowledgements.inboundRoute(envelope.in_reply_to);
-        if (!message.source_identity_verified) {
-          throw new CoreError("forbidden", "当前共享入口暂不支持跨机引用 in_reply_to，请省略 in_reply_to 直接发送");
+        if (!message.source_identity_verified && !peer.sourceVerified) {
+          throw forbidden("relay_reply_untrusted_source", "当前共享入口对应的跨机对端未开启可信来源授权，请省略 in_reply_to 直接发送");
         }
         if (!originalRoute || originalRoute.from_machine !== peer.machine_id ||
-          originalRoute.target_key !== identityKey(envelope.caller) || group.reference) throw forbidden();
+          originalRoute.target_key !== identityKey(envelope.caller) || group.reference) {
+          throw forbidden("relay_reply_route_mismatch", "跨机引用回复只能指向该对端发给当前对话的原入站消息");
+        }
         const original = { relay_key: originalRoute.reply_relay_key, group_id: originalRoute.reply_group_id,
           route_generation: originalRoute.reply_route_generation };
         if (routeIdentity(peer.route) !== routeIdentity(original)) {
@@ -272,33 +789,86 @@ export function attachCoreRelay(core, configuration, machineProviders) {
         ...(envelope.message_visibility ? { visibility: envelope.message_visibility } : {}) });
       grouped.set(peer.machine_id, group);
     }
-    for (const [machine, { members: group, reference }] of grouped) {
+    for (const [machine, { members: group, reference, attachments }] of grouped) {
       const peer = peerFor(machine);
       const requestId = `req_${randomUUID()}`;
       const recipients = allRecipients ?? group.map(member => normalizeIdentity(core.store.getMessage(member.message_id).envelope.target));
       journal.stage({ request_id: requestId, to_machine: machine, route: peer.route, members: group, all_recipients: recipients, remote: {},
-        ...(reference ? { reference } : {}) });
+        ...(reference ? { reference } : {}),
+        ...(attachments?.length ? { attachments } : {}) });
       for (const member of group) core.store.updateMessage(member.message_id, { relay_request_id: requestId });
     }
   }
   const outcome = (delivery, accepted = false) => ({
     outcome: accepted ? "accepted" : "unknown", delivery_id: delivery.delivery_id, target_key: delivery.target_key, evidence: { kind: "receipt" },
   });
+  const failedBeforeSendOutcome = (delivery, code) => ({
+    outcome: "failed_before_send",
+    delivery_id: delivery.delivery_id,
+    target_key: delivery.target_key,
+    error: { code },
+    evidence: { kind: "receipt", request_sent: false },
+  });
+  const retryableBusyOutcome = (delivery, code, retryAfterMs) => ({
+    outcome: "busy",
+    delivery_id: delivery.delivery_id,
+    target_key: delivery.target_key,
+    error: { code },
+    evidence: { kind: "receipt", request_sent: false, retry_after_ms: retryAfterMs },
+  });
   function query({ message, delivery }) {
     const record = message.relay_request_id && journal.read(message.relay_request_id);
-    return outcome(delivery, record?.remote?.[delivery.target_key]?.delivery_status === "accepted");
+    if (record?.remote?.[delivery.target_key]?.delivery_status === "accepted") {
+      return outcome(delivery, true);
+    }
+    if (record?.failed_before_send?.code) {
+      return failedBeforeSendOutcome(delivery, record.failed_before_send.code);
+    }
+    if (record?.phase === "prepared") {
+      const remaining = Number.isFinite(record.retry_after_until_ms)
+        ? Math.max(1000, Math.min(45000, Math.ceil(record.retry_after_until_ms - core.nowMs())))
+        : 1000;
+      return retryableBusyOutcome(delivery, record.retry_error_code ?? "busy", remaining);
+    }
+    return outcome(delivery, false);
   }
   async function deliver(input) {
     const { message, delivery, signal } = input;
     if (!message.relay_request_id || signal?.aborted) return outcome(delivery);
+    const beforeClaim = journal.read(message.relay_request_id);
+    if (beforeClaim?.phase === "prepared"
+      && Number.isFinite(beforeClaim.retry_after_until_ms)
+      && core.nowMs() < beforeClaim.retry_after_until_ms) {
+      const remaining = Math.max(1000, Math.min(45000, Math.ceil(beforeClaim.retry_after_until_ms - core.nowMs())));
+      return retryableBusyOutcome(delivery, beforeClaim.retry_error_code ?? "relay_rate_limited", remaining);
+    }
     const record = journal.claim(message.relay_request_id);
-    if (!record) return query(input);
+    if (!record) {
+      const latest = journal.read(message.relay_request_id);
+      if (latest?.remote?.[delivery.target_key]?.delivery_status === "accepted") {
+        return outcome(delivery, true);
+      }
+      if (latest?.failed_before_send?.code) {
+        return failedBeforeSendOutcome(delivery, latest.failed_before_send.code);
+      }
+      if (latest?.phase === "submitting" || latest?.phase === "prepared") {
+        const remaining = latest.phase === "prepared" && Number.isFinite(latest.retry_after_until_ms)
+          ? Math.max(1000, Math.min(45000, Math.ceil(latest.retry_after_until_ms - core.nowMs())))
+          : 1000;
+        return retryableBusyOutcome(delivery, latest.retry_error_code ?? "busy", remaining);
+      }
+      return outcome(delivery, false);
+    }
+    let outgoingStageDir = null;
     try {
       const peer = peerFor(record.to_machine, record.route, true);
+      const preparedFiles = stageOutgoingFilesForSend(record.request_id, record.attachments);
+      outgoingStageDir = preparedFiles.stageDir;
       const receipt = await dispatcher.dispatchMessage({
         dedupeKey: record.request_id, targetMachine: record.to_machine, channel: peer.channel,
         source: message.envelope.caller, recipients: record.members.map(item => item.endpoint),
         allRecipients: record.all_recipients, body: message.envelope.text, sourceIdentityVerified: message.source_identity_verified === true,
+        ...(preparedFiles.attachments.length ? { attachments: preparedFiles.attachments } : {}),
         ...(record.reference ? { inReplyTo: record.reference.relay_id } : {}),
         allowDiscloseRecipients: record.all_recipients.length > 1,
         meta: { request_id: record.request_id, delivery_policy: message.envelope.delivery_policy, expires_at: message.envelope.expires_at,
@@ -306,22 +876,73 @@ export function attachCoreRelay(core, configuration, machineProviders) {
           ...(record.reference ? { reply_origin_message_id: record.reference.message_id } : {}) },
         signal,
       });
+      if (receipt?.stage === "pending_capacity"
+        && receipt.outcome_unknown !== true
+        && receipt.stages?.relay_accepted?.outcome_unknown !== true) {
+        const retryAfterMs = 5000;
+        journal.update(record.request_id, current => current.phase === "relayed" ? current : {
+          ...current,
+          phase: "prepared",
+          retry_after_until_ms: core.nowMs() + retryAfterMs,
+          retry_error_code: "pending_capacity",
+        });
+        return retryableBusyOutcome(delivery, "pending_capacity", retryAfterMs);
+      }
       const evidence = receipt.transport_result;
       const expected = evidence && routeIdentity(evidence) === routeIdentity(record.route) && receipt.relay_id;
       journal.update(record.request_id, current => ({
-        ...current, phase: current.phase === "relayed" || (expected && receipt.stages?.relay_accepted?.ok === true &&
+        ...current,
+        phase: current.phase === "relayed" || (expected && receipt.stages?.relay_accepted?.ok === true &&
           receipt.stages?.relay_accepted?.outcome_unknown !== true) ? "relayed" : "unknown",
+        retry_after_until_ms: undefined,
+        retry_error_code: undefined,
         ...(expected && (!current.relay_id || current.relay_id === receipt.relay_id) ? { relay_id: receipt.relay_id } : {}),
       }));
-    } catch {
-      journal.update(record.request_id, current => current.phase === "relayed" ? current : { ...current, phase: "unknown" });
+    } catch (error) {
+      if (isRetryableRateLimitError(error)) {
+        const rawRetry = Number(error?.details?.retry_after_ms);
+        const retryAfterMs = Number.isFinite(rawRetry) && rawRetry > 0
+          ? Math.min(45000, Math.max(1000, Math.ceil(rawRetry)))
+          : 5000;
+        journal.update(record.request_id, current => current.phase === "relayed" ? current : {
+          ...current,
+          phase: "prepared",
+          retry_after_until_ms: core.nowMs() + retryAfterMs,
+          retry_error_code: "relay_rate_limited",
+        });
+        return retryableBusyOutcome(delivery, "relay_rate_limited", retryAfterMs);
+      }
+      if (isDefinitePreSendFailureError(error)) {
+        const errCode = error.code;
+        journal.update(record.request_id, current => current.phase === "relayed"
+          ? current
+          : { ...current, phase: "unknown", failed_before_send: { code: errCode }, retry_after_until_ms: undefined, retry_error_code: undefined });
+        for (const member of record.members) {
+          if (member.delivery_id === delivery.delivery_id) continue;
+          const sibling = core.store.getDelivery(member.delivery_id);
+          if (sibling && (sibling.status === "unknown" || sibling.status === "prepared")) {
+            core.applyOutcome(member.delivery_id, failedBeforeSendOutcome(sibling, errCode), true);
+          }
+        }
+        return failedBeforeSendOutcome(delivery, errCode);
+      }
+      journal.update(record.request_id, current => current.phase === "relayed" ? current : {
+        ...current,
+        phase: "unknown",
+        retry_after_until_ms: undefined,
+        retry_error_code: undefined,
+      });
+    } finally {
+      if (outgoingStageDir) {
+        try { rmSync(outgoingStageDir, { recursive: true, force: true }); } catch {}
+      }
     }
     return query(input);
   }
   function deliveryAck(input) {
     verifiedEvent(input.from_machine, input.event);
     const old = typeof input.request_id === "string" && journal.read(input.request_id);
-    if (!old || old.to_machine !== input.from_machine || old.phase === "prepared" || routeIdentity(old.route) !== routeIdentity(input.event) ||
+    if (!old || old.failed_before_send || old.to_machine !== input.from_machine || old.phase === "prepared" || routeIdentity(old.route) !== routeIdentity(input.event) ||
       (old.relay_id && old.relay_id !== input.origin_relay_id) || !input.origin_relay_id) return;
     if (!input.ok) {
       const code = ["forbidden", "unsupported_op", "invalid_input", "expired", "dedupe_conflict"].includes(input.error?.code)
@@ -359,7 +980,7 @@ export function attachCoreRelay(core, configuration, machineProviders) {
     const group = message?.relay_request_id && journal.read(message.relay_request_id);
     const recipient = group?.members.find(member => member.message_id === input.origin_message_id && member.target_key === message.target_key);
     const priorLocalId = group?.remote?.[message?.target_key]?.local_message_id;
-    if (!group || !recipient || group.phase === "prepared" || group.to_machine !== input.from_machine ||
+    if (!group || group.failed_before_send || !recipient || group.phase === "prepared" || group.to_machine !== input.from_machine ||
       routeIdentity(group.route) !== routeIdentity(input.event) || input.frame?.source !== recipient.endpoint ||
       (group.relay_id && group.relay_id !== input.origin_relay_id) || (priorLocalId && priorLocalId !== input.local_message_id)) return;
     const localId = requireText(input.local_message_id, "目标机原消息", 256);
@@ -430,7 +1051,9 @@ export function attachCoreRelay(core, configuration, machineProviders) {
           if (principal?.address_book_identity_bound !== true || principal.caller_scope != null ||
             principal.shared_facade_request === true ||
             principal.identity?.machine_id !== machineId || !principal.allowed_host_snapshots?.some(grant =>
-              grant.all_conversations !== true && grant.conversation_id && identityKey(grant) === identityKey(target))) throw forbidden();
+              grant.all_conversations !== true && grant.conversation_id && identityKey(grant) === identityKey(target))) {
+            throw forbidden("relay_snapshot_not_authorized", "当前连接未获得该跨机对话近期正文的读取授权");
+          }
           const reply = await dispatcher.querySnapshot({
             targetMachine: peer.machine_id, channel: peer.channel, target, last_rounds: lastRounds,
             max_bytes: 6000, source: principal.identity, sourceIdentityVerified: true, signal,
@@ -445,10 +1068,18 @@ export function attachCoreRelay(core, configuration, machineProviders) {
     }
     machineProviders.set(peer.machine_id, providerMap);
   }
-  const bridge = { adapter: { deliver, query }, dispatcher, planInbound, inboundPrincipal, stageOutgoing,
+  const bridge = { adapter: { deliver, query }, dispatcher, planInbound, inboundPrincipal, stageOutgoing, cleanupFiles,
     observation(message) {
       const record = message?.relay_request_id && journal.read(message.relay_request_id);
       if (!record) return undefined;
+      if (record.failed_before_send?.code) {
+        return {
+          relay_stage: "failed_before_send",
+          target_core: "not_sent",
+          target_host: "not_sent",
+          code: record.failed_before_send.code,
+        };
+      }
       const child = record.remote?.[message.target_key];
       return { relay_stage: record.phase === "relayed" ? "accepted" : record.phase === "prepared" ? "pending" : "unknown",
         target_core: child ? "accepted" : record.rejection ? "rejected" : "unknown",

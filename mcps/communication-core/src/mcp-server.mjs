@@ -35,6 +35,14 @@ const messages = {
   board_quota_exceeded: "交流板已达到文件容量上限，请核对现有用量",
   mixed_channel_recipients_not_allowed: "请把人类聊天窗口和模型对话分开；每次只发一个人类聊天窗口",
   bundle_transport_unavailable: "文件包通道尚未启用，请缩短正文或先启用文件包通道",
+  relay_bundle_too_large: "跨机文件包或附件超出单包体积限制",
+  relay_bundle_file_count: "跨机文件包附件数量超出上限",
+  relay_file_route_denied: "当前跨机文件包路线未获授权",
+  relay_file_caller_denied: "当前调用方或附件路径未通过文件包白名单校验",
+  relay_file_request_invalid: "跨机文件包请求参数无效",
+  relay_file_body_invalid: "跨机文件包正文校验失败",
+  relay_file_id_conflict: "跨机文件包标识与已有请求冲突",
+  pending_capacity: "跨机文件包中继队列暂满，请稍后重试",
   unsupported_op: "当前对端还不支持这项操作",
   remote_timeout: "远端机器在等待窗口内未返回，请沿原请求查询",
   relay_frame_too_large: "消息超过中继单帧限制，请改用文件包",
@@ -346,8 +354,24 @@ export function listCommunicationToolDefinitions(options) {
 
 function toolFailure(error) {
   const code = error instanceof CoreError && /^[a-z][a-z0-9_]{0,63}$/.test(error.code) ? error.code : "internal_error";
-  const message = messages[code] ?? "交流操作未完成，请核对当前消息与绑定状态";
-  return { isError: true, structuredContent: { error: { code, message } }, content: [{ type: "text", text: `${message}（${code}）` }] };
+  const allowTrustedLocalMetadata = error instanceof CoreError && error.name !== "RelayError";
+  const safeReasonCode = allowTrustedLocalMetadata
+    && typeof error.details?.reason_code === "string"
+    && /^[a-z][a-z0-9_]{0,63}$/.test(error.details.reason_code)
+    ? error.details.reason_code
+    : null;
+  const exposedMessage = allowTrustedLocalMetadata
+    && error.details?.expose_message === true
+    && typeof error.message === "string"
+    && error.message.trim().length > 0
+    && error.message.length <= 240
+    && !/[\u0000-\u001f\u007f]/.test(error.message)
+    ? error.message.trim()
+    : null;
+  const message = exposedMessage ?? messages[code] ?? "交流操作未完成，请核对当前消息与绑定状态";
+  const errorPayload = { code, message, ...(safeReasonCode ? { reason_code: safeReasonCode } : {}) };
+  const codeLabel = safeReasonCode ? `${code}:${safeReasonCode}` : code;
+  return { isError: true, structuredContent: { error: errorPayload }, content: [{ type: "text", text: `${message}（${codeLabel}）` }] };
 }
 
 function abortable(operation, signal) {
@@ -387,8 +411,9 @@ export function withSubmittedCaller(result, caller) {
   const structuredContent = { ...result.structuredContent, caller: submitted };
   const error = result.isError && result.structuredContent?.error;
   const callerText = `本次传入的对话：${JSON.stringify(submitted)}`;
+  const errorCodeLabel = error ? (error.reason_code ? `${error.code}:${error.reason_code}` : error.code) : null;
   const content = error
-    ? [{ type: "text", text: `${error.message}（${error.code}）\n${callerText}` }]
+    ? [{ type: "text", text: `${error.message}（${errorCodeLabel}）\n${callerText}` }]
     : result.structuredContent
       ? [{ type: "text", text: `${TOOL_RESULT_TEXT_PREFIX}${JSON.stringify(structuredContent)}` }]
       : [...(result.content ?? []), { type: "text", text: callerText }];

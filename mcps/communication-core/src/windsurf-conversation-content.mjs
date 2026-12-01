@@ -12,7 +12,7 @@ const QUERY_ARG = "--windsurf-conversation-content-readonly-query";
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const CURSOR_RE = /^wsf:(\d{1,14}):([a-z0-9]+(?:-[a-z0-9]+)*)$/u;
 const RELAY_MARKER_RE = /\[COMMUNICATION_CORE message_id=([0-9a-f-]{36}) delivery_id=([0-9a-f-]{36})\]/iu;
-const RELAY_HEADER_RE = /^(?:\[COMMUNICATION_CORE(?: |\])|主人在QQ(?:中的引用回信|窗口中的来信)，由交流核心转送。|这条消息来自「[^\r\n]+」代理对话「[^\r\n]+」，由交流核心转送。)/u;
+const RELAY_HEADER_RE = /^(?:\[COMMUNICATION_CORE(?: |\])|主人在QQ(?:中的引用回信|窗口中的来信)，由交流核心转送。|这条消息来自「[^\r\n]+」代理对话「[^\r\n]+」，由交流核心转送。|这条提醒来自交流板「[^\r\n]+」，由交流核心转送。)/u;
 const MAX_WALK_NODES = 96;
 const SQL_EXCERPT_CHARS = 8400;
 const FULL_MESSAGE_BYTES = 8192;

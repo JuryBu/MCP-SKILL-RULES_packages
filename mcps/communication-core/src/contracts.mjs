@@ -104,7 +104,9 @@ export function normalizeSendInput(input, principal, target, { preserveLegacyVis
   assertExactKeys(input, ["caller", "origin", "target", "dedupe_key", "text", "attachment_refs", "delivery_policy", "reply_required", "expires_at", "in_reply_to", "origin_receipt_binding", "message_visibility"], "消息");
   const caller = normalizeIdentity(input.caller);
   if (identityKey(caller) !== identityKey(principal.identity)) throw new CoreError("caller_mismatch", "来源对话超出当前连接授权");
-  if (!hasTargetPermission(principal, target)) throw new CoreError("forbidden", "当前来源没有目标发送授权");
+  if (!hasTargetPermission(principal, target)) {
+    throw new CoreError("forbidden", "当前来源没有该目标对话的发送授权，请核对目标机器、宿主与授权范围", { expose_message: true, reason_code: "target_not_authorized" });
+  }
   assertExactKeys(input.target, ["machine_id", "host", "surface", "conversation_id", "binding_id", "binding_generation"], "目标");
   if (identityKey(input.target) !== identityKey(target) || input.target.binding_id !== target.binding_id || input.target.binding_generation !== target.binding_generation) {
     throw new CoreError("binding_changed", "目标身份或绑定代次已变化");
