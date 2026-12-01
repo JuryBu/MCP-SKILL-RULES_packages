@@ -34,6 +34,9 @@ function Assert-Guidance {
     $bridgeText = Get-Content -LiteralPath (Join-Path $Root "guidance\communication-bridges.md") -Raw -Encoding UTF8
     Assert-Contains $bridgeText "communication_contacts" "$Profile communication contacts guidance"
     Assert-Contains $bridgeText "communication_board" "$Profile communication board guidance"
+    foreach ($boardField in @('set_subscription', 'filter_mode="mute"', 'filter_targets=[]', 'filter_mode="only"', 'mentions', 'poll_cross_machine')) {
+        Assert-Contains $bridgeText $boardField "$Profile board subscription and notification guidance"
+    }
     if ($bridgeText.Contains([regex]::Unescape('\u677f\u7684\u79c1\u6709\u8fde\u63a5\u6309\u72ec\u7acb\u6388\u6743'))) {
         throw "$Profile retained the retired private-only communication board instruction"
     }
@@ -116,7 +119,10 @@ function Assert-Guidance {
     Assert-Contains $engineeringText ([regex]::Unescape('\u4e0d\u521b\u5efa\u81ea\u52a8\u5316\u8ddf\u8e2a\u67d0\u4e2a\u4efb\u52a1\u7684\u91cc\u7a0b\u7891\u3001\u5931\u8d25\u6216\u5b8c\u6210')) "$Profile concrete tasks stay in the current chat"
     Assert-Contains $engineeringText ([regex]::Unescape('\u672a\u914d\u5bf9\u6216\u5bf9\u7aef\u6682\u4e0d\u53ef\u8fbe')) "$Profile independent work during disconnection"
     Assert-Contains $engineeringText ([regex]::Unescape('\u6838\u5bf9\u5bf9\u65b9\u5b9e\u9645\u63a5\u4e0b\u54ea\u4e9b\u4e8b\u9879')) "$Profile confirmed low-quota handoff"
-    Assert-Contains $engineeringText ([regex]::Unescape('\u53ea\u6709\u53cc\u65b9\u90fd\u786e\u8ba4\u8be5\u51b3\u5b9a\u5f71\u54cd\u6781\u5927')) "$Profile separate consequential decisions from independent work"
+    $isolatedDecisionPattern = [regex]::Unescape('\u53ea\u4fdd\u5168\u8be5\u6b65') + '[\s\S]{0,180}' + [regex]::Unescape('\u72ec\u7acb\u5de5\u4f5c\u5148\u505a')
+    if ($engineeringText -notmatch $isolatedDecisionPattern) {
+        throw "$Profile must separate a blocked action from independent work"
+    }
     if ($engineeringText.Contains(([regex]::Unescape('\u5fc5\u987b\u6210\u529f\u767b\u8bb0\u6216\u590d\u7528\u4e00\u6761')))) {
         throw "$Profile retains an unconditional per-task schedule"
     }
