@@ -4,7 +4,8 @@ import { discoverLocalPbCandidates, localPbResultToRounds } from "./conversation
 import { prepareLocalPbFileCandidates, type LocalPbFileCandidate, type LocalPbReadResult, type PreparedLocalPbCandidates } from "./local-pb-reader.js";
 import { readDevinConversation, DEVIN_NORMALIZATION_VERSION, splitDevinSubagentId } from "./devin-conversation.js";
 import { resolveDevinConversation, discoverDevinConversations, DevinIdentityCache } from "./devin-sqlite.js";
-import { ReadBudget } from "./devin-sqlite-store.js";
+import { isDevinDesktopId, ReadBudget, sameDevinId, sqliteSourceState } from "./devin-sqlite-store.js";
+import { devinDesktopMappingRevision } from "./devin-source-validation.js";
 import { assertHostFileUnchanged, captureHostFile, type HostFileRevision } from "./conversation-host-files.js";
 import { assertHostReadActive, hostCorpusDigest, type HostCorpusSnapshot } from "./conversation-host-projection.js";
 import type { HostCorpusReaderOptions } from "./conversation-corpus-reader-hosts.js";
@@ -32,9 +33,11 @@ export function verifiedCorpusIdentity(conversation: CorpusConversation): Corpus
 
 export function corpusProjectionIdentityMatches(actual: CorpusConversation, expected: CorpusConversation): boolean {
     if (actual.source !== expected.source) return false;
-    if (actual.id === expected.id && (actual.canonicalId || actual.id) === (expected.canonicalId || expected.id)) return true;
+    const sameId = actual.sourceKind?.startsWith("devin-") ? sameDevinId : (left: string, right: string) => left === right;
+    if (sameId(actual.id, expected.id) && sameId(actual.canonicalId || actual.id, expected.canonicalId || expected.id)) return true;
     const identity = verifiedCorpusIdentity(actual);
-    return Boolean(identity && identity.aliases.includes(expected.id) && identity.aliases.includes(expected.canonicalId || expected.id));
+    return Boolean(identity && identity.aliases.some(alias => sameId(alias, expected.id))
+        && identity.aliases.some(alias => sameId(alias, expected.canonicalId || expected.id)));
 }
 
 export async function listBinaryHostConversations(source: "windsurf" | "antigravity", request: CorpusSearchRequest, control: CorpusReadControl, options: HostCorpusReaderOptions): Promise<{ conversations: CorpusConversation[]; statuses: CorpusSourceStatus[] }> {
@@ -79,9 +82,9 @@ export async function listBinaryHostConversations(source: "windsurf" | "antigrav
                 deadlineAt: control.deadlineAt, isCancelled: control.isCancelled,
                 maxBytes: options.devinOptions?.maxBytes, candidateLimit: options.listLimit,
                 readRaw: (id, readOptions) => {
-                    const parent = discovered.conversations.find(summary => summary.canonicalId === id || summary.aliases.includes(id));
+                    const parent = discovered.conversations.find(summary => summary.aliases.some(alias => sameDevinId(alias, id)));
                     return readDevinRawConversation(id, { ...readOptions,
-                        ...(parent ? { identityMode: "physical", physicalSourceKind: parent.sourceKind } as const : {}) });
+                        ...(parent && parent.identityEvidence !== "desktop-session-map" ? { identityMode: "physical", physicalSourceKind: parent.sourceKind } as const : {}) });
                 } });
             warnings.push(...children.warnings);
             partial ||= children.warnings.length > 0;
@@ -126,6 +129,13 @@ async function sqliteSources(paths: string[], control: CorpusReadControl): Promi
 
 function physicalKey(revisions: HostFileRevision[]): string {
     return hostCorpusDigest(revisions.map(item => [item.path, item.sha256]));
+}
+
+function mappedDevinProjectionState(paths: string[], budget: ReadBudget): string {
+    return hostCorpusDigest([devinDesktopMappingRevision(), [...new Set(paths)].sort().map(filename => {
+        budget.check();
+        return sqliteSourceState(filename);
+    })]);
 }
 
 function comparePbCandidates(results: LocalPbReadResult[]): LocalPbReadResult {
@@ -243,21 +253,28 @@ export function createBinaryHostReader(source: "windsurf" | "antigravity", optio
             return snapshot;
         }
         const ownedIdentityCache = options.devinOptions?.identityCache ? undefined : new DevinIdentityCache();
-        const physicalWindow = Boolean(request?.lastRounds && conversation.sourceKind === "devin-desktop"
-            && /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/iu.test(conversation.canonicalId || conversation.id));
-        const child = splitDevinSubagentId(conversation.canonicalId || conversation.id);
-        const physicalCliWindow = Boolean(conversation.sourceKind === "devin-cli");
+        const lookupId = conversation.canonicalId || conversation.id;
+        const child = splitDevinSubagentId(lookupId);
+        const hasAliases = conversation.aliases?.some(alias => !sameDevinId(alias, lookupId));
+        const physicalDesktopLookup = Boolean(request?.lastRounds && conversation.sourceKind === "devin-desktop"
+            && !hasAliases && isDevinDesktopId(lookupId));
+        const physicalCliWindow = conversation.sourceKind === "devin-cli" && !hasAliases && !isDevinDesktopId(lookupId);
         const devinOptions = { ...options.devinOptions, identityCache: options.devinOptions?.identityCache || ownedIdentityCache,
             deadlineMs: options.devinOptions?.deadlineMs ?? Date.now() + (request ? 30000 : 120000),
-            ...(physicalWindow || physicalCliWindow ? { identityMode: "physical" as const,
-                physicalSourceKind: physicalWindow ? "devin-desktop" as const : "devin-cli" as const } : {}),
+            ...(physicalDesktopLookup || physicalCliWindow ? { identityMode: "physical" as const,
+                physicalSourceKind: physicalDesktopLookup ? "devin-desktop" as const : "devin-cli" as const } : {}),
             isCancelled: control.isCancelled };
         try {
-        const summary = await resolveDevinConversation(child?.parentId || conversation.canonicalId || conversation.id, devinOptions);
+        const summary = await resolveDevinConversation(child?.parentId || lookupId, devinOptions);
         if (!summary) return readPb(conversation, request, control);
+        const mappedIdentity = summary.identityEvidence === "desktop-session-map";
+        const physicalWindow = physicalDesktopLookup || Boolean(request?.lastRounds && mappedIdentity
+            && summary.sourceKind === "devin-desktop" && isDevinDesktopId(summary.canonicalId));
+        const validateSqliteSnapshots = physicalCliWindow || mappedIdentity;
         const identityResolvedAt = performance.now();
         const paths = [summary.sourcePath, ...summary.desktopPaths];
-        const before = physicalCliWindow ? [] : await sqliteSources(paths, control);
+        const mappedState = mappedIdentity ? mappedDevinProjectionState(paths, new ReadBudget(devinOptions)) : undefined;
+        const before = validateSqliteSnapshots ? [] : await sqliteSources(paths, control);
         const sourceVerifiedAt = performance.now();
         let devin;
         try {
@@ -273,18 +290,24 @@ export function createBinaryHostReader(source: "windsurf" | "antigravity", optio
         }
         if (!devin) throw new Error("Devin source changed during range lookup");
         for (const item of before) await assertHostFileUnchanged(item, control.isCancelled);
-        for (const filename of physicalCliWindow ? [] : paths) {
+        for (const filename of validateSqliteSnapshots ? [] : paths) {
             const walPath = await fs.realpath(`${filename}-wal`).catch(error => { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; });
             if (Boolean(walPath) !== before.some(item => item.path === walPath)) throw new Error("Devin WAL source set changed during projection");
         }
         const raw = devin.raw;
-        if (physicalCliWindow && await devinOptions.identityCache!.version(paths, new ReadBudget(devinOptions)) !== raw.sourceEvidence?.validationRevision) {
+        if (validateSqliteSnapshots && (!raw.sourceEvidence?.sources ||
+            await devinOptions.identityCache!.version(raw.sourceEvidence.sources.map(source => source.sourcePath), new ReadBudget(devinOptions)) !== raw.sourceEvidence.validationRevision)) {
             throw new Error("Devin SQLite source changed during window projection");
+        }
+        if (mappedState && mappedDevinProjectionState(paths, new ReadBudget(devinOptions)) !== mappedState) {
+            throw new Error("Devin Desktop session mapping changed during window projection");
         }
         const expectedPaths = [...new Set(await Promise.all(paths.map(filename => fs.realpath(filename))))].sort();
         const actualPaths = [...new Set(await Promise.all([raw.summary.sourcePath, ...raw.summary.desktopPaths].map(filename => fs.realpath(filename))))].sort();
         if ((child ? raw.summary.parentConversationId : raw.summary.canonicalId) !== summary.canonicalId
-            || JSON.stringify(expectedPaths) !== JSON.stringify(actualPaths)) {
+            || JSON.stringify(expectedPaths) !== JSON.stringify(actualPaths)
+            || (!child && (mappedIdentity || raw.summary.identityEvidence === "desktop-session-map")
+                && JSON.stringify(raw.summary.aliases) !== JSON.stringify(summary.aliases))) {
             throw new Error("Devin identity source set changed during projection");
         }
         const coverage = child ? undefined : raw.coverage;
@@ -293,25 +316,27 @@ export function createBinaryHostReader(source: "windsurf" | "antigravity", optio
         const origin: CorpusConversation = { ...conversation, id: raw.summary.canonicalId, canonicalId: raw.summary.canonicalId, aliases: raw.summary.aliases,
             title: raw.summary.title, workspace: raw.summary.cwd || conversation.workspace, sourceKind: raw.summary.sourceKind, sourceWarnings: raw.summary.warnings, rolloutPath: raw.summary.sourcePath,
             parentConversationId: raw.summary.parentConversationId, isChildThread: raw.summary.isChildThread };
-        const revision = physicalCliWindow
+        const revision = mappedIdentity
+            ? hostCorpusDigest(["host-devin-map/v1", DEVIN_NORMALIZATION_VERSION, raw.summary.canonicalId, raw.summary.aliases, mappedState])
+            : physicalCliWindow
             ? hostCorpusDigest(["host-devin-window/v1", DEVIN_NORMALIZATION_VERSION, raw.summary.canonicalId,
                 raw.sourceEvidence?.sources?.map(item => [item.sourcePath, item.identity]), raw.nodes, raw.compactions])
             : hostCorpusDigest(["host-devin/v1", DEVIN_NORMALIZATION_VERSION, raw.summary.canonicalId, physicalKey(before)]);
-        if (!child && raw.summary.sourceKind === "devin-cli" && raw.summary.sessionId === raw.summary.canonicalId
-            && raw.summary.identityStatus !== "pending" && raw.summary.desktopPaths.length
-            && ((raw.summary.identityEvidence === "client-message-id" && raw.summary.matchedMessageIds > 0)
-                || (raw.summary.identityEvidence === "tool-call-id" && (raw.summary.matchedToolCallIds || 0) >= 2))) {
+        if (!child && raw.summary.identityStatus !== "pending" && raw.summary.desktopPaths.length
+            && (mappedIdentity || (raw.summary.sourceKind === "devin-cli" && raw.summary.sessionId === raw.summary.canonicalId
+                && ((raw.summary.identityEvidence === "client-message-id" && raw.summary.matchedMessageIds > 0)
+                    || (raw.summary.identityEvidence === "tool-call-id" && (raw.summary.matchedToolCallIds || 0) >= 2))))) {
             verifiedIdentities.set(origin, { authority: "devin-sqlite", source: "windsurf", canonicalId: origin.id,
                 aliases: [...raw.summary.aliases], sourceRevision: revision,
                 evidence: hostCorpusDigest([raw.summary.identityEvidence, raw.summary.matchedMessageIds, raw.summary.matchedToolCallIds,
-                    [...raw.summary.aliases].sort(), physicalKey(before)]) });
+                    [...raw.summary.aliases].sort(), mappedState ?? physicalKey(before)]) });
         }
         const relativeWindow = physicalWindow || Boolean(raw.relativeCoverage);
         const totalRounds = relativeWindow ? undefined : coverage?.totalRounds ?? devin.rounds.at(-1)?.roundIndex ?? 0;
         return { conversation: origin, revision,
             rounds: devin.rounds, roundNumbering: relativeWindow ? "relative" : "absolute", totalRounds, sourceComplete: !relativeWindow && (!coverage || coverage.complete),
             rangeComplete: raw.relativeCoverage?.requestedRangeComplete ?? (!physicalWindow && !partial && (!coverage || (coverage.startRound === (request?.lastRounds ? Math.max(1, totalRounds! - request.lastRounds + 1) : request?.startRound || 1) && coverage.endRound >= Math.min(request?.endRound || totalRounds!, totalRounds!)))),
-            partial, warnings: raw.warnings, sourceBytes: physicalCliWindow ? raw.readMetrics?.bytesRead ?? 0 : before.reduce((sum, item) => sum + item.size, 0),
+            partial, warnings: raw.warnings, sourceBytes: validateSqliteSnapshots ? raw.readMetrics?.bytesRead ?? 0 : before.reduce((sum, item) => sum + item.size, 0),
             timings: { ...(raw.readMetrics || {}), identityCacheHit: Number(raw.readMetrics?.identityCacheHit),
                 bodyTotalMs: raw.readMetrics?.totalMs || 0, identityResolutionMs: identityResolvedAt - started,
                 sourceVerificationMs: sourceVerifiedAt - identityResolvedAt, sourceVerificationBytes: before.reduce((sum, item) => sum + item.size, 0),

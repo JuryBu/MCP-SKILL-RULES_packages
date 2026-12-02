@@ -121,7 +121,7 @@ export async function antigravityConversationFiles(root: AntigravityDataRoot, id
         const override = root.kind === "gui" && kind === "pb" && !options.roots
             ? process.env[pbKind === "active" ? "MEMORY_STORE_ANTIGRAVITY_PB_ACTIVE_ROOT" : "MEMORY_STORE_ANTIGRAVITY_PB_IMPLICIT_ROOT"] : undefined;
         const file = await antigravitySourceFile(override || root.root, override ? `${id}.pb` : relative, kind, pbKind);
-        if (file) files.push(file);
+        if (file && !(relative.endsWith("-wal") && file.size === 0)) files.push(file);
     }
     return files;
 }
@@ -139,7 +139,7 @@ async function metadataRows(root: AntigravityDataRoot, options: AntigravityLocal
     const source = await antigravitySourceFile(root.root, "conversation_summaries.db", "db");
     if (!source) return [];
     const wal = await antigravitySourceFile(root.root, "conversation_summaries.db-wal", "db");
-    const files = wal ? [source, wal] : [source];
+    const files = wal && wal.size > 0 ? [source, wal] : [source];
     const { withAntigravitySqliteSnapshot } = await import("./antigravity-sqlite-snapshot.js");
     return withAntigravitySqliteSnapshot({ files }, options, async database => {
         const columns = new Set(database.prepare("PRAGMA table_info(conversation_summaries)").all().map(row => String(row.name)));

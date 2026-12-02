@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -452,15 +453,13 @@ function normalizeWindsurfTransportError(method: string, error: unknown): Error 
     const normalized = new Error(message.startsWith(`WSF LS ${method} failed:`) ? message : `WSF LS ${method} failed: ${message}`);
     const code = (error as { code?: unknown } | null)?.code;
     if (typeof code === "string" && /^[A-Z0-9_]+$/u.test(code)) Object.assign(normalized, { code });
+    const statusCode = (error as { statusCode?: unknown } | null)?.statusCode;
+    if (typeof statusCode === "number") Object.assign(normalized, { statusCode });
     return normalized;
 }
 
 function isAbortLikeError(error: unknown): boolean {
-    if (error instanceof Error) {
-        if (error.name === "AbortError") return true;
-        if (/aborted/iu.test(error.message)) return true;
-    }
-    return false;
+    return error instanceof Error && error.name === "AbortError";
 }
 
 function wasWindsurfCallCancelled(options: WindsurfLsTransportCallOptions, error: unknown): boolean {
@@ -1296,6 +1295,58 @@ function withWindsurfLsConcurrencyGate(rawTransport: WindsurfLsTransport): Winds
     };
 }
 
+function postWindsurfLsJson(
+    endpoint: WindsurfLsEndpoint,
+    method: string,
+    payload: Record<string, unknown>,
+    signal: AbortSignal,
+    maxResponseBytes?: number,
+): Promise<{ statusCode: number; body: string }> {
+    const requestBody = JSON.stringify(payload);
+    return new Promise((resolve, reject) => {
+        const request = httpRequest({
+            hostname: "127.0.0.1",
+            port: endpoint.port,
+            path: `/${WINDSURF_SERVICE_PREFIX}/${method}`,
+            method: "POST",
+            agent: false,
+            signal,
+            headers: {
+                "content-type": "application/json",
+                "content-length": Buffer.byteLength(requestBody),
+                "accept-encoding": "identity",
+                "connection": "close",
+                "x-codeium-csrf-token": endpoint.csrfToken,
+            },
+        }, response => {
+            const chunks: Buffer[] = [];
+            let bytes = 0;
+            response.once("error", reject);
+            response.once("close", () => {
+                if (!response.complete) reject(new Error("WSF response closed before it completed"));
+            });
+            response.on("data", (chunk: Buffer) => {
+                bytes += chunk.byteLength;
+                if (maxResponseBytes !== undefined && bytes > maxResponseBytes) {
+                    reject(Object.assign(new Error("WSF response exceeded its byte budget"), { code: "WSF_RESPONSE_BYTE_BUDGET" }));
+                    response.destroy();
+                    return;
+                }
+                chunks.push(chunk);
+            });
+            response.once("end", () => {
+                if (!response.complete) {
+                    reject(new Error("WSF response ended before it completed"));
+                    return;
+                }
+                resolve({ statusCode: response.statusCode ?? 0, body: Buffer.concat(chunks, bytes).toString("utf8") });
+            });
+        });
+        request.once("error", reject);
+        request.end(requestBody);
+    });
+}
+
 function createRawWindsurfLsTransport(endpoint: WindsurfLsEndpoint): WindsurfLsTransport {
     return async (method: string, payload: Record<string, unknown> = {}, options: WindsurfLsTransportCallOptions = {}) => {
         let reportedOutcome = false;
@@ -1325,52 +1376,24 @@ function createRawWindsurfLsTransport(endpoint: WindsurfLsEndpoint): WindsurfLsT
             }, 25)
             : undefined;
         cancelWatcher?.unref?.();
-        let fetchStarted = false;
+        let requestStarted = false;
         let responseBodyComplete = false;
         try {
-            fetchStarted = true;
-            const response = await fetch(`http://127.0.0.1:${endpoint.port}/${WINDSURF_SERVICE_PREFIX}/${method}`, {
-                method: "POST",
-                headers: {
-                    "content-type": "application/json",
-                    "x-codeium-csrf-token": endpoint.csrfToken,
-                },
-                body: JSON.stringify(payload),
-                signal: controller.signal,
-            });
-            let text: string;
-            if (options.maxResponseBytes === undefined) text = await response.text();
-            else {
-                const chunks: Uint8Array[] = [];
-                let bytes = 0;
-                const reader = response.body?.getReader();
-                try {
-                    while (reader) {
-                        const chunk = await reader.read();
-                        if (chunk.done) break;
-                        bytes += chunk.value.byteLength;
-                        if (bytes > options.maxResponseBytes) {
-                            controller.abort();
-                            throw Object.assign(new Error("WSF response exceeded its byte budget"), { code: "WSF_RESPONSE_BYTE_BUDGET" });
-                        }
-                        chunks.push(chunk.value);
-                    }
-                } finally { reader?.releaseLock(); }
-                text = Buffer.concat(chunks).toString("utf8");
-            }
+            requestStarted = true;
+            const { statusCode, body } = await postWindsurfLsJson(endpoint, method, payload, controller.signal, options.maxResponseBytes);
             responseBodyComplete = true;
-            if (!response.ok) {
+            if (statusCode < 200 || statusCode >= 300) {
                 reportOutcome({
                     success: false,
-                    errorKind: response.status === 429
+                    errorKind: statusCode === 429
                         ? "rate_limit"
-                        : response.status >= 500 && response.status <= 599
+                        : statusCode >= 500 && statusCode <= 599
                             ? "server_error"
                             : "unknown",
                 });
-                throw new Error(`HTTP ${response.status}: ${truncate(redactSensitive(text), 500)}`);
+                throw Object.assign(new Error(`HTTP ${statusCode}: ${truncate(redactSensitive(body), 500)}`), { statusCode });
             }
-            const result = text.trim() ? JSON.parse(text) : {};
+            const result = body.trim() ? JSON.parse(body) : {};
             reportOutcome({ success: true });
             return result;
         } catch (error) {
@@ -1378,13 +1401,13 @@ function createRawWindsurfLsTransport(endpoint: WindsurfLsEndpoint): WindsurfLsT
                 reportOutcome({ success: false, errorKind: "cancelled" });
                 throw new Error(options.cancelMessage || "cancelled during request");
             }
-            if (isAbortLikeError(error) || Date.now() >= deadlineAt) {
-                if (fetchStarted) reportOutcome({ success: false, errorKind: "timeout" });
+            if (controller.signal.aborted || isAbortLikeError(error) || Date.now() >= deadlineAt) {
+                if (requestStarted) reportOutcome({ success: false, errorKind: "timeout" });
                 throw new Error(options.timeoutMessage || `timed out after ${Math.max(0, remainingMs)}ms`);
             }
             reportOutcome({
                 success: false,
-                errorKind: (error as { code?: string }).code !== "WSF_RESPONSE_BYTE_BUDGET" && fetchStarted && !responseBodyComplete ? "network" : "unknown",
+                errorKind: (error as { code?: string } | null)?.code !== "WSF_RESPONSE_BYTE_BUDGET" && requestStarted && !responseBodyComplete ? "network" : "unknown",
             });
             throw error;
         } finally {
@@ -1526,6 +1549,22 @@ export function windsurfListContainsId(data: unknown, cascadeId: string): boolea
  * 列出近期 WSF 对话：跨「全部」活跃 WSF LS 端点聚合去重（同 cascadeId 取 stepCount 最大），
  * 修「list 只看一个窗口」（失败路径 ④ 连带）。
  */
+function legacyWindsurfDiscoveryDiagnostic(error: unknown): ConversationDiscoveryDiagnostic {
+    const message = error instanceof Error ? error.message : String(error);
+    if ((error as { statusCode?: number } | null)?.statusCode === 404) {
+        return {
+            code: "WSF_LEGACY_LIST_UNAVAILABLE",
+            message: "旧版 Windsurf 的列表接口返回 HTTP 404，本次未覆盖该来源；Devin 本地来源另行检查。",
+            sourceKind: "windsurf-ls",
+        };
+    }
+    return {
+        code: (error as { code?: string } | null)?.code || "WSF_LS_DISCOVERY_FAILED",
+        message,
+        sourceKind: "windsurf-ls",
+    };
+}
+
 async function listLegacyWindsurfThreads(
     limit = 50,
     options: Pick<WindsurfLsTransportCallOptions, "requestClass" | "deadlineAt" | "shouldCancel" | "maxResponseBytes"> & { onDiagnostic?: (diagnostic: ConversationDiscoveryDiagnostic) => void } = {},
@@ -1544,7 +1583,7 @@ async function listLegacyWindsurfThreads(
                 return await listWindsurfConversations(makeTransport(ep), options);
             } catch (error) {
                 if (options.shouldCancel?.()) throw error;
-                options.onDiagnostic?.({ code: (error as { code?: string }).code || "WSF_LS_DISCOVERY_FAILED", message: error instanceof Error ? error.message : String(error), sourceKind: "windsurf-ls" });
+                options.onDiagnostic?.(legacyWindsurfDiscoveryDiagnostic(error));
                 return [] as WindsurfConversationSummary[];
             }
         }))
@@ -1609,7 +1648,7 @@ export async function discoverWindsurfThreads(limit = 50, options: WindsurfDisco
         discoverDevinConversations({ ...options, limit, deadlineMs: deadlineAt, isCancelled }),
         listLegacyWindsurfThreads(limit, { ...options, maxResponseBytes: options.maxBytes ?? 16 * 1024 * 1024, deadlineAt, shouldCancel: isCancelled, onDiagnostic: diagnostic => diagnostics.push(diagnostic) }).catch(error => {
             if (isCancelled()) throw error;
-            diagnostics.push({ code: "WSF_LS_DISCOVERY_FAILED", message: String(error), sourceKind: "windsurf-ls" });
+            diagnostics.push(legacyWindsurfDiscoveryDiagnostic(error));
             return [] as WindsurfConversationSummary[];
         }),
     ]);

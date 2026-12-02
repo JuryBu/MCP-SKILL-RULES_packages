@@ -23,6 +23,7 @@ export function resolveCachedDevinIdentity(id: string, dataRoot = DATA_ROOT): st
 }
 
 export function rememberDevinIdentity(summary: DevinConversationSummary, dataRoot = DATA_ROOT): void {
+    if (summary.identityEvidence === "desktop-session-map") return;
     const release = acquireIdentityLock(dataRoot);
     try {
         const aliases = [...new Set([summary.canonicalId, ...summary.aliases].map(alias => alias.trim().toLowerCase()))];

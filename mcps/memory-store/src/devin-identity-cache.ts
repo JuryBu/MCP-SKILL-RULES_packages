@@ -1,10 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import { DevinReadError, ReadBudget, digest, sourceIdentity } from "./devin-sqlite-store.js";
+import { DevinReadError, ReadBudget, digest, sourceIdentity, sqliteReadTarget } from "./devin-sqlite-store.js";
 import type { DevinSqliteValidation } from "./devin-types.js";
 
 export class DevinIdentityCache {
-    private readonly observers = new Map<string, { database: DatabaseSync; identity: string; token: string }>();
+    private readonly observers = new Map<string, { database: DatabaseSync; identity: string; token: string; immutableRevision?: string }>();
     private cached: { key: string; version: string; value: unknown } | undefined;
     private closed = false;
     private sources: DevinSqliteValidation[] = [];
@@ -28,16 +28,19 @@ export class DevinIdentityCache {
             budget.check();
             const identity = sourceIdentity(filename);
             let observer = this.observers.get(filename);
-            if (observer && observer.identity !== identity) {
+            const readTarget = !observer || observer.identity !== identity || observer.immutableRevision !== undefined
+                ? sqliteReadTarget(filename) : undefined;
+            if (observer && (observer.identity !== identity || (readTarget && observer.immutableRevision !== readTarget.immutableRevision))) {
                 observer.database.close();
                 this.observers.delete(filename);
                 observer = undefined;
             }
             if (!observer) {
-                const database = new sqlite.DatabaseSync(filename, { readOnly: true, allowExtension: false });
+                const { target, immutableRevision } = readTarget!;
+                const database = new sqlite.DatabaseSync(target, { readOnly: true, allowExtension: false });
                 try { database.exec("PRAGMA query_only=ON; PRAGMA cache_size=-64; PRAGMA busy_timeout=0;"); }
                 catch (error) { database.close(); throw error; }
-                observer = { database, identity, token: randomUUID() };
+                observer = { database, identity, token: randomUUID(), immutableRevision };
                 this.observers.set(filename, observer);
             }
             const version = observer.database.prepare("PRAGMA data_version").get();

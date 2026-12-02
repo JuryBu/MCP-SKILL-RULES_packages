@@ -89,7 +89,7 @@ export interface DevinConversationSummary {
     sourceKind: "devin-cli" | "devin-desktop";
     matchedMessageIds: number;
     matchedToolCallIds?: number;
-    identityEvidence?: "client-message-id" | "tool-call-id";
+    identityEvidence?: "client-message-id" | "tool-call-id" | "desktop-session-map";
     identityStatus?: "pending";
     mainChainId?: number;
     partial: boolean;

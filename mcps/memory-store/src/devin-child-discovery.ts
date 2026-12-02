@@ -2,6 +2,11 @@ import { readDevinRawConversation } from "./devin-sqlite.js";
 import { devinSubagentId, selectDevinSubagents, splitDevinSubagentId } from "./devin-conversation.js";
 import type { DevinRawConversation, DevinReadOptions } from "./devin-types.js";
 import type { ListConversationCandidatesOptions, UnifiedConversationCandidate } from "./conversation-filter.js";
+import { isDevinDesktopId, sameDevinId } from "./devin-sqlite-store.js";
+
+function matchesParent(parent: UnifiedConversationCandidate, id: string): boolean {
+    return [parent.id, ...(parent.aliases || [])].some(alias => sameDevinId(alias, id));
+}
 
 export async function discoverDevinChildCandidates(parents: UnifiedConversationCandidate[], options: ListConversationCandidatesOptions & {
     readRaw?: (id: string, options: DevinReadOptions) => Promise<DevinRawConversation | null>;
@@ -12,11 +17,11 @@ export async function discoverDevinChildCandidates(parents: UnifiedConversationC
     const pool = [...parents];
     const explicitParents = [options.parentConversationId, ...(options.conversationIds || []).map(id => splitDevinSubagentId(id)?.parentId)].filter((id): id is string => Boolean(id));
     for (const id of new Set(explicitParents)) {
-        if (!pool.some(parent => [parent.id, ...(parent.aliases || [])].includes(id))) pool.push({ id, dataChain: "windsurf", sourceKind: "devin-cli", title: id, workspace: "", updatedAt: "", detail: "explicit parent lookup" });
+        if (!pool.some(parent => matchesParent(parent, id))) pool.push({ id, dataChain: "windsurf", sourceKind: "devin-cli", title: id, workspace: "", updatedAt: "", detail: "explicit parent lookup" });
     }
     const selected = pool.filter(parent => parent.sourceKind?.startsWith("devin-") && !parent.isChildThread)
-        .filter(parent => !options.parentConversationId || [parent.id, ...(parent.aliases || [])].includes(options.parentConversationId))
-        .filter(parent => !requestedParents?.length || requestedParents.some(id => [parent.id, ...(parent.aliases || [])].includes(id)));
+        .filter(parent => !options.parentConversationId || matchesParent(parent, options.parentConversationId))
+        .filter(parent => !requestedParents?.length || requestedParents.some(id => matchesParent(parent, id)));
     const warnings: string[] = [];
     const candidates: UnifiedConversationCandidate[] = [];
     const verifiedParents: Array<Pick<DevinRawConversation, "summary" | "partial" | "fingerprint">> = [];
@@ -34,7 +39,7 @@ export async function discoverDevinChildCandidates(parents: UnifiedConversationC
         try {
             const physicalKind = parent.sourceKind === "devin-desktop" && !parent.sessionId ? "devin-desktop" : "devin-cli";
             const physicalId = physicalKind === "devin-cli" ? parent.sessionId || parent.id : parent.uuid || parent.id;
-            const verifyAliases = explicit || Boolean(parent.uuid || parent.aliases?.some(alias => /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/iu.test(alias)));
+            const verifyAliases = explicit || Boolean(parent.uuid || parent.aliases?.some(isDevinDesktopId));
             const raw = await (options.readRaw || readDevinRawConversation)(verifyAliases ? parent.id : physicalId, {
                 maxBytes: perParentBytes, deadlineMs: deadlineAt, signal: options.signal,
                 isCancelled, childDiscoveryOnly: true,
@@ -52,7 +57,7 @@ export async function discoverDevinChildCandidates(parents: UnifiedConversationC
             if (raw.summary.identityStatus === "pending") warnings.push(`devin_child_identity_pending:${parent.id}`);
             for (const [agentId, entry] of children) {
                 const parentIds = [raw.summary.id, raw.summary.canonicalId, ...raw.summary.aliases, parent.id, ...(parent.aliases || [])];
-                if (requestedChildren.length && !requestedChildren.some(child => child.agentId === agentId && parentIds.includes(child.parentId))) continue;
+                if (requestedChildren.length && !requestedChildren.some(child => child.agentId === agentId && parentIds.some(id => sameDevinId(id, child.parentId)))) continue;
                 if (candidates.length >= maximumChildren || budgetStopped()) {
                     warnings.push("devin_child_candidate_budget");
                     return { candidates, warnings, verifiedParents };

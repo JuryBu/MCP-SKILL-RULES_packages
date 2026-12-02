@@ -12,15 +12,21 @@ function sourceChanged(): Error {
 
 async function assertDatabaseFiles(metadata: Pick<AntigravityLocalCandidate, "files">, sourcePath: string, options: AntigravityLocalOptions): Promise<AntigravityLocalFile[]> {
     assertAntigravityReadActive(options);
-    const files = metadata.files.filter(file => file.path === sourcePath || file.path === `${sourcePath}-wal`);
+    const files = metadata.files.filter(file => file.path === sourcePath || (file.path === `${sourcePath}-wal` && file.size > 0));
     for (const filename of [sourcePath, `${sourcePath}-wal`]) {
-        const expected = files.find(file => file.path === filename);
+        const isWal = filename.endsWith("-wal");
+        const rawExpected = metadata.files.find(file => file.path === filename);
+        const expected = isWal && rawExpected?.size === 0 ? undefined : rawExpected;
         let actual;
         try { actual = await fs.stat(filename); }
         catch (error) {
             if ((error as NodeJS.ErrnoException).code === "ENOENT" && !expected) continue;
             if ((error as NodeJS.ErrnoException).code === "ENOENT") throw sourceChanged();
             throw error;
+        }
+        if (isWal && actual.isFile() && actual.size === 0) {
+            if (!expected) continue;
+            throw sourceChanged();
         }
         if (!expected || !actual.isFile() || actual.size !== expected.size || actual.mtimeMs !== expected.mtimeMs
             || (expected.ctimeMs !== undefined && actual.ctimeMs !== expected.ctimeMs)
@@ -78,7 +84,7 @@ export async function withAntigravitySqliteSnapshot<Result>(
             if (path.dirname(resolved) !== temporaryBase || !path.basename(resolved).startsWith("memory-store-agy-sqlite-")) {
                 throw new Error("Antigravity SQLite snapshot cleanup target is outside its owned temporary directory");
             }
-            await fs.rm(resolved, { recursive: true, force: true });
+            await fs.rm(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
         }
     }
 }

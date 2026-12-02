@@ -1,3 +1,5 @@
+import http from "node:http";
+import https from "node:https";
 import process from "node:process";
 import { loadConversationData } from "./conversation-bridge.js";
 import { assertCodexSourceVersion, captureCodexSourceVersionAsync } from "./codex-client.js";
@@ -118,13 +120,41 @@ async function execute(payload: CodexFetchWorkerPayload): Promise<CodexFetchWork
 }
 
 let running = false;
+let completed = false;
 let cancellationRequested = false;
+let forcedExitTimer: NodeJS.Timeout | undefined;
+
+function resolvedExitCode(fallback: number): number {
+    if (typeof process.exitCode === "number" && Number.isSafeInteger(process.exitCode)) return process.exitCode;
+    if (typeof process.exitCode === "string") {
+        const parsed = Number(process.exitCode);
+        if (Number.isSafeInteger(parsed)) return parsed;
+    }
+    return fallback;
+}
+
+function scheduleNaturalExitFallback(code: number, reason: string, fallbackMs = 1000): void {
+    if (forcedExitTimer) return;
+    const configured = Number(process.env.MEMORY_STORE_WORKER_EXIT_FALLBACK_MS);
+    const delayMs = Number.isSafeInteger(configured) && configured > 0 ? configured : fallbackMs;
+    forcedExitTimer = setTimeout(() => {
+        process.stderr.write(`[conversation-fetch-worker] forced exit fallback (${reason})\n`);
+        process.exit(resolvedExitCode(code));
+    }, delayMs);
+    forcedExitTimer.unref?.();
+}
 
 process.on("message", message => {
     if (!message || typeof message !== "object") return;
     const command = message as Partial<CodexFetchWorkerCommand>;
     if (command.type === "cancel") {
         cancellationRequested = true;
+        if (!running) {
+            const code = resolvedExitCode(0) || 1;
+            process.exitCode = code;
+            if (process.connected) process.disconnect();
+            scheduleNaturalExitFallback(code, "cancel-before-run", 1000);
+        }
         return;
     }
     if (running || command.type !== "run") return;
@@ -135,7 +165,7 @@ process.on("message", message => {
             if (!isCodexFetchWorkerPayload(payload)) throw new Error("conversation fetch worker payload is invalid");
             const result = await execute(payload);
             await send({ type: "result", result });
-            process.disconnect?.();
+            completed = true;
         } catch (error) {
             const normalized = error instanceof Error ? error : new Error(String(error));
             await send({
@@ -144,12 +174,27 @@ process.on("message", message => {
                 message: normalized.message,
                 stack: normalized.stack,
             }).catch(() => undefined);
-            process.disconnect?.();
             process.exitCode = 1;
+        } finally {
+            http.globalAgent.destroy();
+            https.globalAgent.destroy();
+            if (process.connected) process.disconnect();
+            scheduleNaturalExitFallback(resolvedExitCode(0), "after-run", 1000);
         }
     })();
 });
 
 process.on("disconnect", () => {
-    if (running) process.exit(process.exitCode || 0);
+    cancellationRequested = true;
+    if (!completed) {
+        const code = resolvedExitCode(0) || 1;
+        process.exitCode = code;
+        scheduleNaturalExitFallback(code, running ? "disconnect-while-running" : "disconnect-before-run", running ? 2500 : 1000);
+    }
 });
+if (!process.connected) {
+    cancellationRequested = true;
+    const code = resolvedExitCode(0) || 1;
+    process.exitCode = code;
+    scheduleNaturalExitFallback(code, "disconnected-before-startup", 1000);
+}

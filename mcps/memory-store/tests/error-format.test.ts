@@ -80,6 +80,17 @@ check("明确来源参数错误 code → invalid_input + 不可重试", () => {
     assert.doesNotMatch(classified.hint, /谨慎重试|重试一次/u);
 });
 
+check("Devin 字节上限 → 按 ID 缩小读取，不原样重试", () => {
+    const original = "Devin SQLite reading exceeded maxBytes; no complete result was returned.";
+    for (const input of [errWithCode(original, "DEVIN_BYTE_BUDGET"), original]) {
+        const classified = classifyError(input);
+        assert.equal(classified.category, "budget_exhausted");
+        assert.equal(classified.retryable, false);
+        assert.match(classified.hint, /read_fast/u);
+        assert.doesNotMatch(classified.hint, /background/u);
+    }
+});
+
 check("network → network + retryable", () => {
     const r = classifyError(errWithCode("connect ECONNREFUSED", "ECONNREFUSED"));
     assert.equal(r.category, "network");

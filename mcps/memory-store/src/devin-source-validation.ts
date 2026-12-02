@@ -1,27 +1,18 @@
-import fs from "node:fs";
-import { desktopFiles, devinPaths, digest, isFile, sourceIdentity } from "./devin-sqlite-store.js";
+import { desktopFiles, devinPaths, digest, isFile, sqliteSourceState } from "./devin-sqlite-store.js";
 import type { ConversationSourceFingerprint } from "./conversation-source-cache.js";
+
+export function devinDesktopMappingRevision(): string | null {
+    const { state } = devinPaths();
+    return isFile(state) ? digest(sqliteSourceState(state)) : null;
+}
 
 export function devinSourceValidationRevision(maxDesktopFiles = 512, check?: () => void): string {
     const paths = devinPaths();
-    const filenames = [...(isFile(paths.cli) ? [paths.cli] : []), ...desktopFiles(paths.desktop, maxDesktopFiles, check)].sort();
+    const filenames = [...(isFile(paths.cli) ? [paths.cli] : []), ...(isFile(paths.state) ? [paths.state] : []),
+        ...desktopFiles(paths.desktop, maxDesktopFiles, check)].sort();
     const states = filenames.map(filename => {
         check?.();
-        return [filename, ...[filename, `${filename}-wal`, `${filename}-journal`].map(source => {
-            try {
-                const stat = fs.statSync(source, { bigint: true });
-                if (source !== filename && stat.size === 0n) return null;
-                const descriptor = fs.openSync(source, "r");
-                try {
-                    const header = Buffer.alloc(source === filename ? 100 : 32);
-                    const bytes = fs.readSync(descriptor, header, 0, header.length, 0);
-                    return [sourceIdentity(source), String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs), header.subarray(0, bytes).toString("hex")];
-                } finally { fs.closeSync(descriptor); }
-            } catch (error: any) {
-                if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
-                throw error;
-            }
-        })];
+        return sqliteSourceState(filename);
     });
     return `devin-sqlite/source-v2:${digest([paths, states])}`;
 }

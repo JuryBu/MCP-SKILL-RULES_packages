@@ -5,7 +5,7 @@ import { TextDecoder } from "node:util";
 import { prepareLocalPbFileCandidates, type LocalPbReadResult } from "./local-pb-reader.js";
 import type { ConversationSourceFingerprint } from "./conversation-source-cache.js";
 import type { ConversationRound } from "./trajectory.js";
-import { antigravityConversationFiles, assertAntigravityReadActive, listAntigravityLocalConversations,
+import { antigravityConversationFiles, antigravityDataRoots, antigravityQualifiedId, assertAntigravityReadActive, listAntigravityLocalConversations, splitAntigravityId,
     type AntigravityLocalCandidate, type AntigravityLocalDiagnostic, type AntigravityLocalFile, type AntigravityLocalOptions } from "./antigravity-local-sources.js";
 import { antigravityEventsToRounds, antigravityPbEvents, mergeAntigravityEventSequences, type AntigravityLocalEvent } from "./antigravity-local-projection.js";
 import { readAntigravitySqliteBody, readAntigravitySqliteIndices } from "./antigravity-local-sqlite.js";
@@ -103,9 +103,35 @@ async function hashFile(file: AntigravityLocalFile, options: AntigravityLocalOpt
     return hash.digest("hex");
 }
 
+async function discoverDirectLocalCandidate(conversationId: string, options: AntigravityLocalOptions): Promise<AntigravityLocalCandidate | null> {
+    const { nativeId, kind } = splitAntigravityId(conversationId);
+    const root = antigravityDataRoots(options).find(item => item.kind === kind);
+    if (!root) return null;
+    const files = await antigravityConversationFiles(root, nativeId, options);
+    if (!files.length) return null;
+    const id = antigravityQualifiedId(nativeId, root.kind);
+    const hasPb = files.some(file => file.kind === "pb");
+    const hasJsonl = files.some(file => file.kind === "jsonl");
+    const lastModified = Math.max(0, ...files.map(file => file.mtimeMs));
+    return {
+        id,
+        nativeId,
+        root,
+        title: id,
+        workspace: "",
+        workspaces: [],
+        updatedAt: new Date(lastModified).toISOString(),
+        sourceKind: `antigravity-${root.kind}-${hasPb && hasJsonl ? "pb+jsonl" : hasJsonl ? "jsonl" : hasPb ? "pb" : "sqlite-metadata"}`,
+        sourcePath: files.find(file => file.kind === "jsonl")?.path || files[0].path,
+        isChildThread: false,
+        bytes: files.reduce((sum, file) => sum + file.size, 0),
+        files,
+    };
+}
+
 function sourceRevision(metadata: AntigravityLocalCandidate, files: Array<AntigravityLocalFile & { sha256?: string }>): ConversationSourceFingerprint {
     const revision = createHash("sha256").update(JSON.stringify(["antigravity-local", ANTIGRAVITY_LOCAL_NORMALIZATION_VERSION,
-        metadata.id, metadata.root, metadata.title, metadata.workspace, metadata.parentConversationId, metadata.agentName,
+        metadata.id, metadata.root,
         files.map(file => [file.path, file.kind, file.size, file.mtimeMs, file.ctimeMs, file.ino, file.sha256])])).digest("hex");
     return { size: files.reduce((sum, file) => sum + file.size, 0), mtime: Math.max(0, ...files.map(file => file.mtimeMs)), revision };
 }
@@ -117,12 +143,17 @@ async function assertSourcesUnchanged(metadata: AntigravityLocalCandidate, optio
 }
 
 export async function fingerprintAntigravityLocalConversation(conversationId: string, options: AntigravityLocalOptions = {}): Promise<ConversationSourceFingerprint | null> {
-    const metadata = (await listAntigravityLocalConversations({ ...options, conversationIds: [conversationId], limit: 1 }))[0];
+    const metadata = await discoverDirectLocalCandidate(conversationId, options);
     if (!metadata) return null;
     const maximum = positiveLimit(options.maxBytes, 128 * 1024 * 1024, "maxBytes");
     if (metadata.files.filter(file => file.kind !== "db").reduce((sum, file) => sum + file.size, 0) > maximum) throw new Error("ANTIGRAVITY_LOCAL_BYTE_BUDGET");
     const files: Array<AntigravityLocalFile & { sha256?: string }> = [];
-    for (const file of metadata.files) files.push({ ...file, ...(file.kind !== "db" ? { sha256: await hashFile(file, options) } : {}) });
+    for (const file of metadata.files) {
+        files.push({
+            ...file,
+            sha256: await hashFile(file, options),
+        });
+    }
     await assertSourcesUnchanged(metadata, options);
     return sourceRevision(metadata, files);
 }
@@ -146,7 +177,19 @@ export async function loadAntigravityLocalConversation(conversationId: string, o
             options.onDiagnostic?.(visible);
         }
     };
-    const metadata = (await listAntigravityLocalConversations({ ...options, conversationIds: [conversationId], limit: 1, onDiagnostic: item => diagnose(item.code, item.message, item.sourcePath) }))[0];
+    const direct = await discoverDirectLocalCandidate(conversationId, options);
+    const hasConversationDb = Boolean(direct?.files.some(file => file.kind === "db" && file.path.endsWith(".db")));
+    const metadata = hasConversationDb
+        ? direct!
+        : (await listAntigravityLocalConversations({
+            ...options,
+            conversationIds: [conversationId],
+            limit: 1,
+            onDiagnostic: item => {
+                if (direct && item.code === "ANTIGRAVITY_METADATA_UNAVAILABLE" && /changed while taking SQLite snapshot/u.test(item.message)) return;
+                diagnose(item.code, item.message, item.sourcePath);
+            },
+        }))[0];
     if (!metadata) return null;
     if (!metadata.files.length) throw new Error(`ANTIGRAVITY_BODY_UNAVAILABLE: ${conversationId} has directory metadata only; no local PB, JSONL or conversation SQLite body. GUI and CLI identities remain separate; select a candidate with a readable source.`);
     const maximum = positiveLimit(options.maxBytes, 128 * 1024 * 1024, "maxBytes");
@@ -160,7 +203,12 @@ export async function loadAntigravityLocalConversation(conversationId: string, o
             const merged = mergeAntigravityEventSequences(events, parsed.events);
             events = merged.events;
             files.push({ ...file, sha256: parsed.sha256 });
-        } else files.push({ ...file, ...(file.kind === "pb" ? { sha256: await hashFile(file, options) } : {}) });
+        } else {
+            files.push({
+                ...file,
+                sha256: await hashFile(file, options),
+            });
+        }
     }
     const jsonlEvents = events.length;
     const pbResults: LocalPbReadResult[] = [];

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { setImmediate as yieldImmediate } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
 import type { DevinReadOptions } from "./devin-types.js";
 
@@ -52,8 +53,9 @@ export class ReadBudget {
 
     async take(bytes = 0, countNode = true): Promise<void> {
         this.check();
-        if (!Number.isSafeInteger(bytes) || bytes < 0 || this.bytes + bytes > this.maxBytes) {
-            throw new DevinReadError("DEVIN_BYTE_BUDGET", "Devin SQLite reading exceeded maxBytes; no complete result was returned.");
+        const attemptedBytes = this.bytes + bytes;
+        if (!Number.isSafeInteger(bytes) || bytes < 0 || attemptedBytes > this.maxBytes) {
+            throw new DevinReadError("DEVIN_BYTE_BUDGET", `Devin SQLite reading exceeded maxBytes=${this.maxBytes} bytes (attempted ${attemptedBytes} bytes); no complete result was returned.`);
         }
         if (countNode && ++this.nodes > this.maxNodes) {
             throw new DevinReadError("DEVIN_NODE_BUDGET", "Devin SQLite reading exceeded maxNodes; no complete result was returned.");
@@ -73,6 +75,7 @@ export class ReadBudget {
 export interface DevinPaths {
     cli: string | null;
     desktop: string | null;
+    state: string | null;
 }
 
 export function devinPaths(): DevinPaths {
@@ -84,7 +87,8 @@ export function devinPaths(): DevinPaths {
         : path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "devin", "cli", "sessions.db");
     const desktop = desktopOverride !== undefined ? path.resolve(desktopOverride) : process.platform === "win32" && applicationData
         ? path.join(applicationData, "Devin", "User", "acp-messages") : null;
-    return { cli, desktop };
+    const state = desktop ? path.join(path.dirname(desktop), "globalStorage", "state.vscdb") : null;
+    return { cli, desktop, state };
 }
 
 export function isFile(filename: string | null): filename is string {
@@ -95,9 +99,19 @@ export function isFile(filename: string | null): filename is string {
     }
 }
 
-const desktopFilename = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.db$/i;
+export function isDevinHashedDesktopId(id: string): boolean {
+    return id.length === 40 && /^[0-9a-f]{40}$/iu.test(id);
+}
 
-export function desktopFiles(root: string | null, limit: number, check?: () => void, onLimit?: (error: DevinReadError) => void): string[] {
+export function isDevinDesktopId(id: string): boolean {
+    return isDevinHashedDesktopId(id) || (id.length === 36 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(id));
+}
+
+export function sameDevinId(left: string, right: string): boolean {
+    return left === right || (isDevinDesktopId(left) && isDevinDesktopId(right) && left.toLowerCase() === right.toLowerCase());
+}
+
+export function desktopFiles(root: string | null, limit: number, check?: () => void, onLimit?: (error: DevinReadError) => void, id?: string): string[] {
     if (!root) return [];
     const filenames: string[] = [];
     let directory: fs.Dir;
@@ -108,7 +122,9 @@ export function desktopFiles(root: string | null, limit: number, check?: () => v
     try {
         for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
             check?.();
-            if (!entry.isFile() || !desktopFilename.test(entry.name)) continue;
+            if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".db")) continue;
+            const basename = entry.name.slice(0, -3);
+            if (!isDevinDesktopId(basename) || (id !== undefined && !sameDevinId(id, basename))) continue;
             if (filenames.length >= limit) {
                 const error = new DevinReadError("DEVIN_DESKTOP_BUDGET", "Devin Desktop discovery exceeded maxDesktopFiles; alias uniqueness was not established.");
                 if (!onLimit) throw error;
@@ -124,6 +140,37 @@ export function desktopFiles(root: string | null, limit: number, check?: () => v
 export function sourceIdentity(filename: string): string {
     const stat = fs.statSync(filename, { bigint: true });
     return [fs.realpathSync(filename), stat.dev, stat.ino, stat.birthtimeNs].join("|");
+}
+
+export function sqliteSourceState(filename: string): unknown[] {
+    return [filename, ...[filename, filename + "-wal", filename + "-journal"].map(source => {
+        try {
+            const stat = fs.statSync(source, { bigint: true });
+            if (source !== filename && stat.size === 0n) return null;
+            const descriptor = fs.openSync(source, "r");
+            try {
+                const header = Buffer.alloc(source === filename ? 100 : 32);
+                const bytes = fs.readSync(descriptor, header, 0, header.length, 0);
+                return [sourceIdentity(source), String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs), header.subarray(0, bytes).toString("hex")];
+            } finally { fs.closeSync(descriptor); }
+        } catch (error: any) {
+            if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+            throw error;
+        }
+    })];
+}
+
+export function sqliteReadTarget(filename: string): { target: string | URL; immutableRevision?: string } {
+    if (isFile(filename + "-wal")) return { target: filename };
+    const descriptor = fs.openSync(filename, "r");
+    const header = Buffer.alloc(20);
+    try { fs.readSync(descriptor, header, 0, header.length, 0); } finally { fs.closeSync(descriptor); }
+    if (header[18] !== 2 && header[19] !== 2) return { target: filename };
+    const immutableRevision = digest(sqliteSourceState(filename));
+    if (isFile(filename + "-wal")) return { target: filename };
+    const target = pathToFileURL(filename);
+    target.searchParams.set("immutable", "1");
+    return { target, immutableRevision };
 }
 
 export function digest(value: unknown): string {
@@ -181,7 +228,8 @@ export async function inSnapshot<Result>(filename: string, budget: ReadBudget,
     let transaction = false;
     try {
         const identity = sourceIdentity(filename);
-        database = new sqlite.DatabaseSync(filename, { readOnly: true, allowExtension: false });
+        const { target, immutableRevision } = sqliteReadTarget(filename);
+        database = new sqlite.DatabaseSync(target, { readOnly: true, allowExtension: false });
         const timeout = Math.max(0, Math.min(250, budget.deadline - Date.now()));
         database.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${Math.floor(timeout)}; BEGIN DEFERRED;`);
         transaction = true;
@@ -190,7 +238,8 @@ export async function inSnapshot<Result>(filename: string, budget: ReadBudget,
         await budget.take(Buffer.byteLength(JSON.stringify(schemaRows)));
         const result = await read(database, identity, schema);
         budget.check();
-        if (identity !== sourceIdentity(filename)) {
+        if (identity !== sourceIdentity(filename) ||
+            (immutableRevision !== undefined && (isFile(filename + "-wal") || immutableRevision !== digest(sqliteSourceState(filename))))) {
             throw new DevinReadError("DEVIN_SOURCE_REPLACED", "A Devin database was replaced during reading; the snapshot was discarded.");
         }
         database.exec("COMMIT");

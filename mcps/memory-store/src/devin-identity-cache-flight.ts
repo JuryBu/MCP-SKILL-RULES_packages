@@ -1,5 +1,5 @@
 import { resolveDevinConversation } from "./devin-sqlite.js";
-import { devinSourceValidationRevision } from "./devin-source-validation.js";
+import { devinDesktopMappingRevision, devinSourceValidationRevision } from "./devin-source-validation.js";
 import type { DevinConversationSummary, DevinReadOptions } from "./devin-types.js";
 import type { ConversationSourceFingerprint } from "./conversation-source-cache.js";
 
@@ -12,7 +12,10 @@ const publishedVerifications = new Map<string, DevinPublishedIdentityVerificatio
 
 export function schedulePublishedDevinIdentityVerification(id: string, generation: string, fingerprint: ConversationSourceFingerprint | null,
     aliases: string[]): DevinPublishedIdentityVerification {
-    const key = JSON.stringify([id, generation]);
+    let mappingRevision: string | null;
+    try { mappingRevision = devinDesktopMappingRevision(); }
+    catch { return { status: "deferred", code: "DEVIN_SOURCE_ACCESS" }; }
+    const key = JSON.stringify([id, generation, mappingRevision]);
     const existing = publishedVerifications.get(key);
     if (existing) return { ...existing };
     const state: DevinPublishedIdentityVerification = { status: "pending" };

@@ -6,7 +6,8 @@ import type { DevinConversationSummary, DevinDesktopMessage, DevinRawConversatio
 import { findCliIdentityCandidates, readCliConversations, validateDevinRoundRange, type CliConversation } from "./devin-sqlite-cli.js";
 import { DevinIdentityCache } from "./devin-identity-cache.js";
 import { devinSourceValidationRevision } from "./devin-source-validation.js";
-import { ReadBudget, DevinReadError, asTimestamp, columns, desktopFiles, devinPaths, digest, inSnapshot, isFile, jsonObject } from "./devin-sqlite-store.js";
+import { emptyDevinDesktopMappings, mappedCliSummary, mappedDesktopSummary, readDevinDesktopMappings, type DevinDesktopMappings } from "./devin-desktop-mapping.js";
+import { ReadBudget, DevinReadError, asTimestamp, columns, desktopFiles, devinPaths, digest, inSnapshot, isDevinDesktopId, isDevinHashedDesktopId, isFile, jsonObject, sameDevinId } from "./devin-sqlite-store.js";
 
 export { DevinReadError } from "./devin-sqlite-store.js";
 export { DevinIdentityCache } from "./devin-identity-cache.js";
@@ -44,7 +45,7 @@ function aliasCacheKey(summary: DevinConversationSummary): string {
 }
 
 function rememberVerifiedAliases(summary: DevinConversationSummary): void {
-    if (!summary.identityEvidence || !summary.uuid || summary.aliases.length < 2) return;
+    if (!summary.identityEvidence || summary.identityEvidence === "desktop-session-map" || !summary.uuid || summary.aliases.length < 2) return;
     rememberIsolatedSourceIdentity(summary);
     const key = aliasCacheKey(summary);
     verifiedAliasSummaries.delete(key);
@@ -164,10 +165,32 @@ async function readDesktop(filename: string, budget: ReadBudget, identityOnly = 
     });
 }
 
-async function readCatalog(budget: ReadBudget, identityOnly = false, selectedDesktopFiles?: string[], cliConversationIds?: string[], preparedDesktops?: DesktopConversation[], preparedCli?: CliConversation[]): Promise<CatalogEntry[]> {
+function connectDesktop(entry: CatalogEntry, desktop: DesktopConversation, evidence: NonNullable<DevinConversationSummary["identityEvidence"]>): void {
+    const candidate = entry.cli!;
+    const hasUnidentifiedUsers = desktop.messages.some(message => message.kind === "user_message" && desktopMessageIds([message]).size === 0);
+    const missingUsers = [...desktop.messageIds].some(id => !candidate.messageIds.has(id));
+    entry.desktops.push(desktop);
+    const linked = mappedCliSummary(entry.summary, desktop.summary);
+    entry.summary = {
+        ...linked,
+        matchedMessageIds: new Set(entry.desktops.flatMap(item => [...item.messageIds].filter(id => candidate.messageIds.has(id)))).size,
+        matchedToolCallIds: new Set(entry.desktops.flatMap(item => [...item.toolCallIds].filter(id => candidate.toolCallIds.has(id)))).size,
+        identityEvidence: entry.summary.identityEvidence === "desktop-session-map" || evidence === "desktop-session-map" ? "desktop-session-map"
+            : entry.summary.identityEvidence === "client-message-id" ? "client-message-id" : evidence,
+        partial: entry.summary.partial || hasUnidentifiedUsers || desktop.summary.warnings.includes("DEVIN_DESKTOP_TRUNCATED") || missingUsers,
+        warnings: [...new Set([...entry.summary.warnings, ...desktop.summary.warnings.filter(warning => warning !== "DEVIN_DESKTOP_ONLY_PARTIAL"),
+            ...(hasUnidentifiedUsers ? ["DEVIN_DESKTOP_USER_ID_MISSING"] : []), ...(missingUsers ? ["DEVIN_DESKTOP_USER_HISTORY_NOT_IN_CLI"] : [])])],
+    };
+}
+
+async function readCatalog(budget: ReadBudget, identityOnly = false, selectedDesktopFiles?: string[], cliConversationIds?: string[], preparedDesktops?: DesktopConversation[],
+    preparedCli?: CliConversation[], preparedMappings?: DevinDesktopMappings, uncertain = false): Promise<CatalogEntry[]> {
     const paths = devinPaths();
     const filenames = selectedDesktopFiles ?? desktopFiles(paths.desktop, budget.maxDesktopFiles, () => budget.check());
+    const mappingRevision = !preparedMappings && filenames.length && isFile(paths.state)
+        ? devinSourceValidationRevision(budget.maxDesktopFiles, () => budget.check()) : undefined;
     const cli = preparedCli ?? (isFile(paths.cli) ? await readCliConversations(paths.cli, budget, { identityOnly, conversationIds: cliConversationIds }) : []);
+    const mappings = preparedMappings ?? await readDevinDesktopMappings(paths.state, filenames, budget);
     const results: CatalogEntry[] = cli.map(item => ({ summary: item.summary, cli: item, desktops: [], excludedFromList: item.hidden || item.empty }));
     const entryById = new Map(results.map(entry => [entry.summary.canonicalId, entry]));
     const incompleteIdentityScan = cli.some(conversation => !conversation.empty && conversation.summary.partial);
@@ -192,6 +215,30 @@ async function readCatalog(budget: ReadBudget, identityOnly = false, selectedDes
             results.push({ summary: desktop.summary, desktops: [desktop], excludedFromList: true });
             continue;
         }
+        const mappedSessionId = mappings.byDesktopId.get(desktop.summary.id);
+        if (mappedSessionId && entryById.has(desktop.summary.id)) {
+            desktop.summary.warnings.push("DEVIN_ALIAS_AMBIGUOUS");
+            results.push({ summary: desktop.summary, desktops: [desktop], excludedFromList: false });
+            continue;
+        }
+        if (mappedSessionId) {
+            const mappedEntry = entryById.get(mappedSessionId);
+            if (mappedEntry && !mappedEntry.excludedFromList) {
+                connectDesktop(mappedEntry, desktop, "desktop-session-map");
+            } else {
+                if (mappedEntry) {
+                    results.splice(results.indexOf(mappedEntry), 1);
+                    entryById.delete(mappedSessionId);
+                }
+                desktop.summary = mappedDesktopSummary(desktop.summary, mappedSessionId);
+                results.push({ summary: desktop.summary, desktops: [desktop], excludedFromList: false });
+            }
+            continue;
+        }
+        if (isDevinHashedDesktopId(desktop.summary.id)) {
+            results.push({ summary: desktop.summary, desktops: [desktop], excludedFromList: false });
+            continue;
+        }
         const matches = new Map<CliConversation, number>();
         for (const messageId of desktop.messageIds) {
             for (const candidate of cliByMessageId.get(messageId) ?? []) {
@@ -205,31 +252,24 @@ async function readCatalog(budget: ReadBudget, identityOnly = false, selectedDes
                 for (const candidate of cliByToolCallId.get(toolId) ?? []) matches.set(candidate, (matches.get(candidate) ?? 0) + 1);
             }
         }
-        if (matches.size === 1 && !incompleteIdentityScan) {
+        if (matches.size === 1 && !incompleteIdentityScan && !uncertain) {
             const [candidate, count] = matches.entries().next().value!;
             if (toolIdentity && (count < 2 || [...desktop.toolCallIds].some(id => !candidate.toolCallIds.has(id)))) {
                 desktop.summary.warnings.push("DEVIN_TOOL_IDENTITY_INCOMPLETE");
                 results.push({ summary: desktop.summary, desktops: [desktop], excludedFromList: false });
                 continue;
             }
-            const entry = entryById.get(candidate.summary.canonicalId)!;
-            entry.desktops.push(desktop);
-            entry.summary = {
-                ...entry.summary,
-                uuid: entry.summary.uuid ?? desktop.summary.uuid,
-                aliases: [...new Set([...entry.summary.aliases, desktop.summary.canonicalId])],
-                desktopPaths: [...entry.summary.desktopPaths, filename],
-                matchedMessageIds: new Set(entry.desktops.flatMap(item => [...item.messageIds].filter(id => candidate.messageIds.has(id)))).size,
-                matchedToolCallIds: new Set(entry.desktops.flatMap(item => [...item.toolCallIds].filter(id => candidate.toolCallIds.has(id)))).size,
-                identityEvidence: entry.summary.identityEvidence === "client-message-id" || !toolIdentity ? "client-message-id" : "tool-call-id",
-                partial: entry.summary.partial || hasUnidentifiedUsers || desktop.summary.warnings.includes("DEVIN_DESKTOP_TRUNCATED") || [...desktop.messageIds].some(id => !candidate.messageIds.has(id)),
-                warnings: [...new Set([...entry.summary.warnings, ...desktop.summary.warnings.filter(warning => warning !== "DEVIN_DESKTOP_ONLY_PARTIAL")])],
-            };
-            if (hasUnidentifiedUsers) entry.summary.warnings.push("DEVIN_DESKTOP_USER_ID_MISSING");
-            if ([...desktop.messageIds].some(id => !candidate.messageIds.has(id))) entry.summary.warnings.push("DEVIN_DESKTOP_USER_HISTORY_NOT_IN_CLI");
+            const entry = entryById.get(candidate.summary.canonicalId);
+            if (entry) connectDesktop(entry, desktop, toolIdentity ? "tool-call-id" : "client-message-id");
+            else results.push({ summary: desktop.summary, desktops: [desktop], excludedFromList: false });
         } else {
             if (matches.size > 1) desktop.summary.warnings.push("DEVIN_ALIAS_AMBIGUOUS");
-            if (incompleteIdentityScan) desktop.summary.warnings.push("DEVIN_ALIAS_SCAN_INCOMPLETE");
+            if (incompleteIdentityScan || uncertain) desktop.summary.warnings.push("DEVIN_ALIAS_SCAN_INCOMPLETE");
+            if (uncertain && matches.size === 1) {
+                const candidate = entryById.get(matches.keys().next().value!.summary.canonicalId);
+                if (candidate) candidate.summary = { ...candidate.summary, partial: true,
+                    warnings: [...new Set([...candidate.summary.warnings, "DEVIN_ALIAS_SCAN_INCOMPLETE"])] };
+            }
             results.push({ summary: desktop.summary, desktops: [desktop], excludedFromList: false });
         }
     }
@@ -243,6 +283,9 @@ async function readCatalog(budget: ReadBudget, identityOnly = false, selectedDes
         }
     }
     budget.check();
+    if (mappingRevision && mappings.byDesktopId.size && mappingRevision !== devinSourceValidationRevision(budget.maxDesktopFiles, () => budget.check())) {
+        throw new DevinReadError("DEVIN_IDENTITY_CHANGED", "Devin sources changed during desktop session listing; retry with a fresh snapshot.");
+    }
     return results;
 }
 
@@ -261,53 +304,69 @@ async function desktopSharesIdentity(filename: string, budget: ReadBudget, cli: 
     });
 }
 
-async function readTargetIdentityCatalog(id: string, budget: ReadBudget, filenames?: string[], rangeRequested = false): Promise<CatalogEntry[]> {
+function uniqueDesktopFilename(filenames: string[], id: string): string | undefined {
+    if (!isDevinDesktopId(id)) return undefined;
+    const matches = filenames.filter(filename => sameDevinId(path.parse(filename).name, id));
+    if (matches.length > 1) throw new DevinReadError("DEVIN_ALIAS_AMBIGUOUS", "The Devin Desktop ID identifies more than one physical file.");
+    return matches[0];
+}
+
+async function readTargetIdentityCatalog(id: string, budget: ReadBudget, filenames?: string[], rangeRequested = false,
+    preparedMappings?: DevinDesktopMappings): Promise<CatalogEntry[]> {
     const paths = devinPaths();
     const desktops = filenames ?? desktopFiles(paths.desktop, budget.maxDesktopFiles, () => budget.check());
+    const exactDesktop = uniqueDesktopFilename(desktops, id);
+    const mappings = preparedMappings ?? await readDevinDesktopMappings(paths.state, desktops, budget);
+    const mappedSessionId = exactDesktop ? mappings.byDesktopId.get(id.toLowerCase()) : undefined;
+    const mappedDesktopId = mappings.bySessionId.get(id);
+    let mappedDesktop = mappedDesktopId ? uniqueDesktopFilename(desktops, mappedDesktopId) : undefined;
     const hint = [...verifiedAliasSummaries.entries()].find(([key, summary]) => key === aliasCacheKey(summary)
-        && (summary.aliases.includes(id) || summary.uuid?.toLowerCase() === id.toLowerCase()))?.[1];
-    let cli = isFile(paths.cli) ? (await readCliConversations(paths.cli, budget, { identityOnly: true, sessionId: id }))[0] : undefined;
-    if (!cli && hint?.sessionId && hint.sessionId !== id && isFile(paths.cli)) {
-        cli = (await readCliConversations(paths.cli, budget, { identityOnly: true, sessionId: hint.sessionId }))[0];
+        && summary.aliases.some(alias => sameDevinId(alias, id)))?.[1] as ValidatedDevinSummary | undefined;
+    const verifiedHint = !mappedSessionId && !mappedDesktop && hint?.identitySourceRevision
+        && hint.identitySourceRevision === devinSourceValidationRevision(budget.maxDesktopFiles, () => budget.check()) ? hint : undefined;
+    const cliFilename = isFile(paths.cli) ? paths.cli : undefined;
+    const lookupCli = async (sessionId: string, metadataOnly = false) => cliFilename
+        ? (await readCliConversations(cliFilename, budget, { identityOnly: true, metadataOnly, sessionId }))[0] : undefined;
+    let cli = await lookupCli(id, Boolean(mappedSessionId));
+    if (mappedSessionId) {
+        if (cli) throw new DevinReadError("DEVIN_ALIAS_AMBIGUOUS", "The mapped Devin Desktop ID also identifies an independent CLI session.");
+        cli = await lookupCli(mappedSessionId);
     }
+    if (!cli && verifiedHint?.sessionId && verifiedHint.sessionId !== id) cli = await lookupCli(verifiedHint.sessionId);
+    const conflictingDesktop = mappedDesktop && mappedDesktopId && await lookupCli(mappedDesktopId, true) ? mappedDesktop : undefined;
+    if (conflictingDesktop) mappedDesktop = undefined;
     if (rangeRequested && cli?.summary.warnings.some(warning => /^DEVIN_(?:CHAIN_|SUMMARY_REFERENCE_|INVALID_JSON)/u.test(warning))) {
         throw new DevinReadError("DEVIN_RANGE_UNAVAILABLE", `Cannot establish round boundaries in the selected CLI source: ${cli.summary.warnings.join(", ")}; use a full read to inspect source diagnostics.`);
     }
-    if (hint && (hint as ValidatedDevinSummary).identitySourceRevision
-        && (hint as ValidatedDevinSummary).identitySourceRevision === devinSourceValidationRevision(budget.maxDesktopFiles, () => budget.check())) {
-        const selected = await Promise.all(hint.desktopPaths.map(filename => readDesktop(filename, budget, true)));
-        return readCatalog(budget, true, hint.desktopPaths, [hint.canonicalId], selected, cli ? [cli] : undefined);
+    if (verifiedHint) {
+        const selected: DesktopConversation[] = [];
+        for (const filename of verifiedHint.desktopPaths) selected.push(await readDesktop(filename, budget, true));
+        return readCatalog(budget, true, verifiedHint.desktopPaths, undefined, selected, cli ? [cli] : [], mappings);
     }
     const selected: DesktopConversation[] = [];
-    const exactDesktop = desktops.find(filename => path.parse(filename).name.toLowerCase() === id.toLowerCase());
-    if (cli) {
-        for (const filename of desktops) {
-            budget.check();
-            if (filename === exactDesktop || await desktopSharesIdentity(filename, budget, cli)) selected.push(await readDesktop(filename, budget, true));
-        }
-    } else if (exactDesktop) selected.push(await readDesktop(exactDesktop, budget, true));
+    for (const filename of desktops) {
+        budget.check();
+        if (filename === conflictingDesktop) continue;
+        const desktopId = path.parse(filename).name.toLowerCase();
+        const owner = mappings.byDesktopId.get(desktopId);
+        if (filename === exactDesktop || filename === mappedDesktop || (cli && (owner === cli.summary.sessionId
+            || (!owner && !isDevinHashedDesktopId(desktopId) && await desktopSharesIdentity(filename, budget, cli))))) selected.push(await readDesktop(filename, budget, true));
+    }
     if (!cli && !selected.length) return [];
     if (!selected.length) return [{ summary: cli!.summary, cli, desktops: [], excludedFromList: cli!.hidden || cli!.empty }];
-    if (!isFile(paths.cli)) return selected.map(desktop => ({ summary: desktop.summary, desktops: [desktop], excludedFromList: desktop.hidden || desktop.empty }));
-    const messageIds = [...new Set(selected.flatMap(desktop => [...desktop.messageIds]))];
-    const toolIds = [...new Set(selected.filter(desktop => desktop.messageIds.size === 0).flatMap(desktop => [...desktop.toolCallIds]))];
-    const matches = await findCliIdentityCandidates(paths.cli, budget, messageIds, toolIds, cli && !cli.summary.partial ? [cli.summary.canonicalId] : []);
+    const unmapped = selected.filter(desktop => !isDevinHashedDesktopId(desktop.summary.id) && !mappings.byDesktopId.has(desktop.summary.id));
+    const messageIds = [...new Set(unmapped.flatMap(desktop => [...desktop.messageIds]))];
+    const toolIds = [...new Set(unmapped.filter(desktop => desktop.messageIds.size === 0).flatMap(desktop => [...desktop.toolCallIds]))];
+    const matches = cliFilename && (messageIds.length || toolIds.length)
+        ? await findCliIdentityCandidates(cliFilename, budget, messageIds, toolIds, cli && !cli.summary.partial ? [cli.summary.canonicalId] : [])
+        : { sessionIds: [], uncertain: false };
     const candidateIds = [...new Set([...(cli ? [cli.summary.canonicalId] : []), ...matches.sessionIds])];
-    if (!candidateIds.length) return selected.map(desktop => ({ summary: desktop.summary, desktops: [desktop], excludedFromList: desktop.hidden || desktop.empty }));
     const entries = await readCatalog(budget, true, selected.map(desktop => desktop.summary.sourcePath), candidateIds, selected,
-        cli && candidateIds.length === 1 && candidateIds[0] === cli.summary.canonicalId ? [cli] : undefined);
-    if (matches.uncertain) {
-        for (const entry of entries) {
-            if (!entry.desktops.length || !entry.cli) continue;
-            entry.summary = { ...entry.cli.summary, partial: true, warnings: [...entry.cli.summary.warnings, "DEVIN_ALIAS_SCAN_INCOMPLETE"] };
-            for (const desktop of entry.desktops) entries.push({ summary: { ...desktop.summary,
-                warnings: [...desktop.summary.warnings, "DEVIN_ALIAS_SCAN_INCOMPLETE"] }, desktops: [desktop], excludedFromList: desktop.hidden || desktop.empty });
-            entry.desktops = [];
-        }
-    }
+        !candidateIds.length ? [] : cli && candidateIds.length === 1 && candidateIds[0] === cli.summary.canonicalId ? [cli] : undefined,
+        mappings, matches.uncertain);
     if (!cli && !matches.uncertain) {
         const resolved = findEntry(entries, id);
-        if (resolved?.cli && resolved.summary.canonicalId !== id) return readTargetIdentityCatalog(resolved.summary.canonicalId, budget, desktops, rangeRequested);
+        if (resolved?.cli && resolved.summary.canonicalId !== id) return readTargetIdentityCatalog(resolved.summary.canonicalId, budget, desktops, rangeRequested, mappings);
     }
     return entries;
 }
@@ -324,11 +383,7 @@ async function reuseVerifiedAliases(result: DevinDiscoveryResult, budget: ReadBu
 }
 
 function findEntry(entries: CatalogEntry[], id: string): CatalogEntry | undefined {
-    const exact = entries.find(entry => entry.summary.canonicalId === id);
-    if (exact) return exact;
-    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const matches = entries.filter(entry => entry.summary.aliases.some(alias => alias === id ||
-        (uuidPattern.test(id) && uuidPattern.test(alias) && alias.toLowerCase() === id.toLowerCase())));
+    const matches = entries.filter(entry => entry.summary.aliases.some(alias => sameDevinId(alias, id)));
     if (matches.length > 1) throw new DevinReadError("DEVIN_ALIAS_AMBIGUOUS", "The Devin conversation alias does not identify a unique source.");
     return matches[0];
 }
@@ -336,13 +391,13 @@ function findEntry(entries: CatalogEntry[], id: string): CatalogEntry | undefine
 function catalogSources(budget: ReadBudget, id?: string, options: DevinReadOptions = {}): { filenames: string[]; desktops: string[] } {
     const paths = devinPaths();
     if (options.identityMode === "physical") {
-        const filename = paths.desktop && id && /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/iu.test(id)
-            ? path.join(paths.desktop, `${id.toLowerCase()}.db`) : undefined;
-        const desktops = options.physicalSourceKind !== "devin-cli" && filename && isFile(filename) ? [filename] : [];
+        const filename = options.physicalSourceKind !== "devin-cli" && id && isDevinDesktopId(id)
+            ? uniqueDesktopFilename(desktopFiles(paths.desktop, 2, () => budget.check(), undefined, id), id) : undefined;
+        const desktops = filename ? [filename] : [];
         return { desktops, filenames: [...(options.physicalSourceKind !== "devin-desktop" && isFile(paths.cli) ? [paths.cli] : []), ...desktops].sort() };
     }
     const desktops = desktopFiles(paths.desktop, budget.maxDesktopFiles, () => budget.check());
-    return { desktops, filenames: [...(isFile(paths.cli) ? [paths.cli] : []), ...desktops].sort() };
+    return { desktops, filenames: [...(isFile(paths.cli) ? [paths.cli] : []), ...(desktops.length && isFile(paths.state) ? [paths.state] : []), ...desktops].sort() };
 }
 
 async function readPhysicalIdentityCatalog(id: string, budget: ReadBudget, options: DevinReadOptions): Promise<CatalogEntry[]> {
@@ -368,6 +423,8 @@ async function readIdentityCatalog(id: string, budget: ReadBudget, options: Devi
         const entries = await readTargetIdentityCatalog(id, budget, undefined, Boolean(options.roundRange));
         if (revision === devinSourceValidationRevision(budget.maxDesktopFiles, () => budget.check())) {
             for (const entry of entries) (entry.summary as ValidatedDevinSummary).identitySourceRevision = revision;
+        } else if (entries.some(entry => entry.summary.identityEvidence === "desktop-session-map")) {
+            throw new DevinReadError("DEVIN_IDENTITY_CHANGED", "Devin sources changed during desktop session mapping; retry with a fresh snapshot.");
         }
         return { entries };
     }
@@ -486,30 +543,54 @@ export async function discoverDevinConversations(options: DevinDiscoveryOptions 
         result.partial = true;
         result.diagnostics.push({ code: error instanceof DevinReadError ? error.code : "DEVIN_DISCOVERY_READ", message: error instanceof Error ? error.message : String(error), sourceKind, sourcePath, conversationId });
     };
-    const idsAreCliOnly = options.conversationIds?.length && options.conversationIds.every(id => !/^[\da-f]{8}-[\da-f-]{27,}$/iu.test(id));
+    const requestedIds = options.conversationIds;
+    const idsAreCliOnly = requestedIds?.length && requestedIds.every(id => !isDevinDesktopId(id));
+    let filenames: string[] = [];
+    let mappings = emptyDevinDesktopMappings();
+    let mappingRevision: string | undefined;
+    try {
+        if (!idsAreCliOnly || options.verifyAliases === true || isFile(paths.state)) {
+            filenames = desktopFiles(paths.desktop, budget.maxDesktopFiles, () => budget.check(), error => diagnose(error, "devin-desktop", paths.desktop || ""));
+        }
+        if (!result.partial && filenames.length && isFile(paths.state)) {
+            mappingRevision = devinSourceValidationRevision(budget.maxDesktopFiles, () => budget.check());
+            mappings = await readDevinDesktopMappings(paths.state, filenames, budget);
+            if (mappings.ambiguous) diagnose(new DevinReadError("DEVIN_ALIAS_AMBIGUOUS", "Some Devin Desktop session mappings did not identify a unique physical history."), "devin-desktop", paths.state);
+        }
+    } catch (error) { diagnose(error, "devin-desktop", paths.state || paths.desktop || ""); }
+    const mappedCliId = (id: string) => isDevinDesktopId(id) ? mappings.byDesktopId.get(id.toLowerCase()) : undefined;
+    const requestedCliIds = options.verifyAliases !== true && requestedIds?.length
+        && requestedIds.every(id => !isDevinDesktopId(id) || mappedCliId(id))
+        ? [...new Set(requestedIds.flatMap(id => [id, ...(mappedCliId(id) ? [mappedCliId(id)!] : [])]))] : undefined;
     try {
         if (isFile(paths.cli)) {
             await readCliConversations(paths.cli, budget, { metadataOnly: true,
-                conversationIds: idsAreCliOnly ? options.conversationIds : undefined,
+                conversationIds: requestedCliIds,
                 excludeHidden: true,
                 discovery: options.verifyAliases !== true ? options : undefined,
                 maxConversations: options.limit !== undefined && options.verifyAliases !== true && !options.conversationIds?.length ? Math.min(options.limit, 20_000) + 1 : undefined,
-                acceptSummary: summary => discoveryMatches(summary, options, true), onSession: () => { result.scannedSessions++; },
+                acceptSummary: summary => {
+                    const mapped = mappings.bySessionId.get(summary.id);
+                    return discoveryMatches(mapped ? { ...summary, aliases: [...summary.aliases, mapped] } : summary, options, true);
+                }, onSession: () => { result.scannedSessions++; },
                 onConversation: item => { if (!item.hidden && !item.empty) result.conversations.push(item.summary); },
                 onSessionError: (id, error) => diagnose(error, "devin-cli", paths.cli!, id) });
         }
     } catch (error) { diagnose(error, "devin-cli", paths.cli || ""); }
     const selectedDesktopFiles: string[] = [];
+    const selectedDesktops = new Map<string, DevinConversationSummary>();
     try {
-        const filenames = idsAreCliOnly && options.verifyAliases !== true ? [] : desktopFiles(paths.desktop, budget.maxDesktopFiles, () => budget.check(), error => diagnose(error, "devin-desktop", paths.desktop || ""))
-            .filter(filename => !options.conversationIds?.length || options.verifyAliases === true || options.conversationIds.some(id => path.parse(filename).name.toLowerCase() === id.toLowerCase()));
         for (const filename of filenames) {
+            const desktopId = path.parse(filename).name.toLowerCase();
+            if (requestedIds?.length && options.verifyAliases !== true
+                && !requestedIds.some(id => sameDevinId(id, desktopId) || mappings.bySessionId.get(id) === desktopId)) continue;
             try {
                 budget.check();
                 result.scannedDesktopFiles++;
                 const desktop = await readDesktopMetadata(filename, budget);
                 if (desktop.hidden || desktop.empty) continue;
                 selectedDesktopFiles.push(filename);
+                selectedDesktops.set(desktopId, desktop.summary);
                 result.conversations.push(desktop.summary);
             } catch (error) {
                 diagnose(error, "devin-desktop", filename, path.parse(filename).name);
@@ -517,15 +598,55 @@ export async function discoverDevinConversations(options: DevinDiscoveryOptions 
             }
         }
     } catch (error) { diagnose(error, "devin-desktop", paths.desktop || ""); }
+    const mappedDesktopFiles = new Set<string>();
+    const mappedDesktops = [...mappings.byDesktopId].filter(([id]) => selectedDesktops.has(id));
+    if (mappedDesktops.length) {
+        try {
+            const byId = new Map(result.conversations.filter(summary => summary.sourceKind === "devin-cli").map(summary => [summary.id, summary]));
+            const physicalCliIds = new Set(byId.keys());
+            if (isFile(paths.cli)) {
+                const extraIds = [...new Set(mappedDesktops.flatMap(([desktopId, sessionId]) => [desktopId, sessionId]))]
+                    .filter(id => !byId.has(id));
+                if (extraIds.length) {
+                    const extra = await readCliConversations(paths.cli, budget, { metadataOnly: true, conversationIds: extraIds,
+                        onSession: () => { result.scannedSessions++; } });
+                    for (const item of extra) {
+                        physicalCliIds.add(item.summary.id);
+                        if (!item.hidden && !item.empty) byId.set(item.summary.id, item.summary);
+                    }
+                }
+            }
+            if (mappingRevision !== devinSourceValidationRevision(budget.maxDesktopFiles, () => budget.check())) {
+                throw new DevinReadError("DEVIN_IDENTITY_CHANGED", "Devin sources changed during desktop session discovery; the mapped IDs were not returned.");
+            }
+            const mappedCliSummaries: DevinConversationSummary[] = [];
+            const replacements = new Map<DevinConversationSummary, DevinConversationSummary>();
+            for (const [desktopId, sessionId] of mappedDesktops) {
+                if (physicalCliIds.has(desktopId)) {
+                    diagnose(new DevinReadError("DEVIN_ALIAS_AMBIGUOUS", "The mapped Devin Desktop ID also identifies an independent CLI session."), "devin-desktop", paths.state || "");
+                    continue;
+                }
+                const desktop = selectedDesktops.get(desktopId)!;
+                const cli = byId.get(sessionId);
+                mappedDesktopFiles.add(desktop.sourcePath);
+                if (cli) mappedCliSummaries.push(mappedCliSummary(cli, desktop));
+                else replacements.set(desktop, mappedDesktopSummary(desktop, sessionId));
+            }
+            const connected = new Set(mappedCliSummaries.flatMap(summary => summary.aliases));
+            result.conversations = result.conversations.filter(summary => !connected.has(summary.id)).map(summary => replacements.get(summary) ?? summary);
+            result.conversations.push(...mappedCliSummaries);
+        } catch (error) { diagnose(error, "devin-desktop", paths.state || ""); }
+    }
     if (selectedDesktopFiles.length && options.verifyAliases === true && !result.partial) {
         try {
             const aliasBudget = new ReadBudget({ ...options, maxNodes: Math.min(budget.maxNodes - budget.nodes, 4096), maxBytes: Math.min(budget.remainingBytes, 16 * 1024 * 1024), deadlineMs: Math.min(budget.deadline, Date.now() + 1500) });
             const selected = new Set(result.conversations.map(summary => summary.id));
             const verified = new Set<string>();
             for (const filename of selectedDesktopFiles) {
+                if (mappedDesktopFiles.has(filename)) continue;
                 const id = path.parse(filename).name.toLowerCase();
-                if (verified.has(id)) continue;
-                const entries = await readTargetIdentityCatalog(id, aliasBudget, selectedDesktopFiles);
+                if (isDevinHashedDesktopId(id) || verified.has(id)) continue;
+                const entries = await readTargetIdentityCatalog(id, aliasBudget, selectedDesktopFiles, false, mappings);
                 for (const entry of entries) {
                     if (entry.excludedFromList || !entry.summary.aliases.some(alias => selected.has(alias))) continue;
                     result.conversations = result.conversations.filter(summary => !entry.summary.aliases.includes(summary.id));
@@ -642,6 +763,11 @@ export async function readDevinRawConversation(id: string, options: DevinReadOpt
         }
     }
     const result = entry ? toRaw(entry) : null;
+    const mappingRevision = (result?.summary as ValidatedDevinSummary | undefined)?.identitySourceRevision;
+    if (!effectiveOptions.identityCache && result?.summary.identityEvidence === "desktop-session-map"
+        && mappingRevision !== devinSourceValidationRevision(budget.maxDesktopFiles, () => budget.check())) {
+        throw new DevinReadError("DEVIN_IDENTITY_CHANGED", "Devin sources changed while reading the mapped desktop session; retry with a fresh snapshot.");
+    }
     if (effectiveOptions.identityCache && catalog.version) {
         const after = await effectiveOptions.identityCache.version(catalogSources(budget, id, effectiveOptions).filenames, budget);
         if (after !== catalog.version) throw new DevinReadError("DEVIN_IDENTITY_CHANGED", "Devin sources changed while reading selected bodies; retry with a fresh snapshot.");

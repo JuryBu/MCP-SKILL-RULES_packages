@@ -14,6 +14,7 @@ export type ErrorCategory =
     | "not_found"
     | "permission"
     | "invalid_input"
+    | "budget_exhausted"
     | "network"
     | "unknown";
 
@@ -88,6 +89,15 @@ export function classifyError(err: unknown): ClassifiedError {
 
     const has = (...needles: string[]): boolean =>
         needles.some(n => lower.includes(n) || lowerCode.includes(n));
+
+    if (has("devin_byte_budget", "devin sqlite reading exceeded maxbytes")) {
+        return {
+            category: "budget_exhausted",
+            retryable: false,
+            hint: "Devin 本地原文读取达到字节上限。已知目标对话 ID 时，优先用 read_fast 只读所需轮次；还不知道 ID 时，先用列表按标题或工作区缩小范围。",
+            message,
+        };
+    }
 
     if (
         lowerCode === "etimedout" ||
