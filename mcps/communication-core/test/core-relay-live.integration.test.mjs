@@ -43,7 +43,7 @@ async function lab(context, { bundleEnabled = false, snapshotEnabled = false } =
     allow_recipient_list_disclosure: true, allow_file_bundle_write: bundleEnabled, legacy_training_coexistence: false });
   const issued = { messages: 0, bundles: 0, replies: 0, snapshots: 0, snapshotBundles: 0, nativeReads: 0,
     loseMessageResult: false, loseProcessingResult: false, processingReceipts: 0, breakInbound: false,
-    hideBundleSender: false, holdDelivery: false, held: [], errors: [], failMessage: null };
+    hideBundleSender: false, holdDelivery: false, held: [], errors: [], failMessage: null, beforeBundle: null };
   async function start(machineId, addresses, peer, legacyStart) {
     const name = machineId === machineA ? "a" : "b";
     const configPath = join(directory, `${name}.json`);
@@ -99,7 +99,10 @@ async function lab(context, { bundleEnabled = false, snapshotEnabled = false } =
     if (bundleEnabled) {
       const originalBundle = transport.sendBundle.bind(transport);
       transport.sendBundle = async (input, opts) => {
-        if (input.op === "message") issued.bundles++;
+        if (input.op === "message") {
+          issued.bundles++;
+          await issued.beforeBundle?.(opts.signal);
+        }
         if (input.op === "snapshot_reply") issued.snapshotBundles++;
         return originalBundle(input, opts);
       };
@@ -132,7 +135,9 @@ async function lab(context, { bundleEnabled = false, snapshotEnabled = false } =
           }] };
         } },
       }) },
-      ...(!legacyStart ? { relay: { transport, peers: [peer], autoPoll: false, onError: error => issued.errors.push(error?.code ?? String(error)) } } : {}),
+      ...(!legacyStart ? { relay: { transport, peers: [peer], autoPoll: false,
+        ...(bundleEnabled ? { allowedAttachmentRoots: [directory] } : {}),
+        onError: error => issued.errors.push(error?.code ?? String(error)) } } : {}),
     });
     resources.add(service);
     return { ...service, adapter, databasePath: join(stateDir, "core.sqlite"),
@@ -153,7 +158,7 @@ async function lab(context, { bundleEnabled = false, snapshotEnabled = false } =
     ...(snapshotEnabled ? { snapshot_permissions: [{ caller: sender, target: first }] } : {}) };
   let active = route;
   const configuredPeer = peer => ({ ...peer, ...active, ...(active === route ? {} : { draining_routes: [route] }) });
-  return { issued, getSpoolStats: machineId => bus.getSpoolStats(machineId),
+  return { directory, issued, getSpoolStats: machineId => bus.getSpoolStats(machineId),
     startA: legacyStart => start(machineA, snapshotEnabled ? [sender, otherSender] : [sender], configuredPeer(peerA), legacyStart),
     startB: legacyStart => start(machineB, [first, second], configuredPeer(peerB), legacyStart), connect,
     rotate() {
@@ -323,6 +328,64 @@ test("a long shared message waits for the original file sender and is taken over
   assert.equal(fixture.issued.bundles, 1);
   assert.equal(fixture.getSpoolStats(machineA).outgoingCount, 0);
   assert.equal(fixture.getSpoolStats(machineB).incomingCount, 0);
+});
+
+test("an allowed remote attachment can finish one upload after the former 63 second deadline", { timeout: 5000 }, async context => {
+  const fixture = await lab(context, { bundleEnabled: true });
+  const source = await fixture.startA();
+  const sending = await fixture.connect(source, sender);
+  const attachmentPath = join(fixture.directory, "slow-attachment.txt");
+  await writeFile(attachmentPath, "attachment deadline fixture", "utf8");
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  fixture.issued.beforeBundle = signal => {
+    started.resolve(signal);
+    return release.promise;
+  };
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  let uploadJob;
+  let messageId;
+  try {
+    const sent = await ok(sending, "send_message", { caller: callAs(sender), target: first,
+      text: "跨机附件投递期限", attachment_refs: [attachmentPath] });
+    messageId = sent.message.message_id;
+    uploadJob = source.core.enqueue(sent.delivery.delivery_id);
+    const signal = await started.promise;
+    context.mock.timers.tick(63_001);
+    assert.equal(signal.aborted, false);
+  } finally {
+    release.resolve();
+    context.mock.timers.reset();
+  }
+  await uploadJob;
+  const message = source.core.store.getMessage(messageId);
+  assert.equal(source.core.remoteRelay.observation(message).relay_stage, "accepted");
+  assert.equal(fixture.issued.bundles, 1);
+  assert.equal(fixture.getSpoolStats(machineA).outgoingCount, 1);
+});
+
+test("remote attachment budgets use persisted byte totals and cap the extra allowance", async context => {
+  const fixture = await lab(context);
+  const { core } = await fixture.startA();
+  const journal = core.store.openRelayDispatches();
+  const { estimateDeliveryTimeoutMs } = core.remoteRelay.adapter;
+  const cases = [
+    { sizes: [44], base: 15_000, expected: 251_000 },
+    { sizes: [64], base: 15_000, expected: 331_000 },
+    { sizes: [64, 64], base: 15_000, expected: 587_000 },
+    { sizes: [64, 64], base: 30_000, expected: 600_000 },
+  ];
+  for (const [index, { sizes, base, expected }] of cases.entries()) {
+    const requestId = `fixture-budget-${index}`;
+    journal.stage({ request_id: requestId, attachments: sizes.map(size => ({ bytes: size * 1024 * 1024 })) });
+    const message = { relay_request_id: requestId, envelope: { attachment_refs: sizes.map(() => "not-read-by-estimator") } };
+    assert.equal(estimateDeliveryTimeoutMs({ message, baseTimeoutMs: base }), expected);
+  }
+  const requestId = "fixture-budget-missing";
+  const message = { relay_request_id: requestId, envelope: { attachment_refs: ["not-read-by-estimator"] } };
+  assert.equal(estimateDeliveryTimeoutMs({ message, baseTimeoutMs: 15_000 }), undefined);
+  journal.stage({ request_id: requestId, attachments: [{ bytes: "invalid" }] });
+  assert.equal(estimateDeliveryTimeoutMs({ message, baseTimeoutMs: 15_000 }), undefined);
 });
 
 test("remote snapshot reads require the two exact conversations and return only public snapshot fields via the bundle", async context => {

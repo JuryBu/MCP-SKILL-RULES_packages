@@ -862,6 +862,18 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
     }
     return outcome(delivery, false, record?.cloud_fallback_exhausted);
   }
+  function estimateDeliveryTimeoutMs({ message, baseTimeoutMs }) {
+    if (!message?.relay_request_id || !message.envelope?.attachment_refs?.length) return undefined;
+    const attachments = journal.read(message.relay_request_id)?.attachments;
+    if (!Array.isArray(attachments) || !attachments.length) return undefined;
+    let totalBytes = 0;
+    for (const attachment of attachments) {
+      if (!Number.isSafeInteger(attachment?.bytes) || attachment.bytes <= 0) return undefined;
+      totalBytes += attachment.bytes;
+    }
+    if (!Number.isSafeInteger(totalBytes)) return undefined;
+    return Math.min(600_000, baseTimeoutMs + 60_000 + Math.ceil(totalBytes / (256 * 1024)) * 1000);
+  }
   async function deliver(input) {
     const { message, delivery, signal } = input;
     if (!message.relay_request_id || signal?.aborted) return outcome(delivery);
@@ -1128,7 +1140,7 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
     }
     machineProviders.set(peer.machine_id, providerMap);
   }
-  const bridge = { adapter: { deliver, query }, dispatcher, planInbound, inboundPrincipal, stageOutgoing, cleanupFiles,
+  const bridge = { adapter: { deliver, query, estimateDeliveryTimeoutMs }, dispatcher, planInbound, inboundPrincipal, stageOutgoing, cleanupFiles,
     observation(message) {
       const record = message?.relay_request_id && journal.read(message.relay_request_id);
       if (!record) return undefined;

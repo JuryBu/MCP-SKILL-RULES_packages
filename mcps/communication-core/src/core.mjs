@@ -2216,11 +2216,19 @@ export class CommunicationCore {
       && delivery?.target_snapshot?.adapter_id === "core-remote-relay"
       && typeof message?.envelope?.text === "string"
       && message.envelope.text.length > 1000;
-    const effectiveTimeoutMs = attachmentCount > 0
+    let effectiveTimeoutMs = attachmentCount > 0
       ? Math.max(this.deliveryTimeoutMs, Math.min(1600000, this.deliveryTimeoutMs + attachmentCount * 48000))
       : isLongRelayText
         ? Math.max(this.deliveryTimeoutMs, 35000)
         : this.deliveryTimeoutMs;
+    if (method === "deliver" && typeof adapter.estimateDeliveryTimeoutMs === "function") {
+      try {
+        const estimatedTimeoutMs = adapter.estimateDeliveryTimeoutMs({ message, baseTimeoutMs: this.deliveryTimeoutMs });
+        if (Number.isSafeInteger(estimatedTimeoutMs)) {
+          effectiveTimeoutMs = Math.max(effectiveTimeoutMs, Math.min(1_600_000, estimatedTimeoutMs));
+        }
+      } catch {}
+    }
     const timer = setTimeout(() => controller.abort({ code: "delivery_timeout" }), effectiveTimeoutMs);
     try {
       let returned;
