@@ -821,3 +821,133 @@ test("Stage 10 Live Latency Fix: slow fallback NapCat poll/pollBundles NEVER blo
     await wrapped.close();
   }
 });
+
+test("Dual-channel exhausted error annotation: marks cloud_fallback_exhausted=true on frame & bundle QQ failures, skips on relay_frame_too_large and AbortError", async () => {
+  const offlinePrimary = {
+    bundleEnabled: true,
+    isCloudHealthy: () => false,
+    async sendFrame() { throw createRelayError("NO_ACTIVE_CLOUD_NODES", "all cloud nodes down"); },
+    async sendBundle() { throw createRelayError("NO_ACTIVE_CLOUD_NODES", "all cloud nodes down"); },
+    async poll() { return { ok: true, ingested_count: 0, ignored_count: 0, history_gaps: [] }; },
+    async readEvents() { return { ok: true, events: [], next_cursor: null, has_more: false, route_gaps: [] }; },
+    async close() {},
+  };
+
+  let nextFallbackErr = null;
+  const failingNapcat = {
+    bundleEnabled: true,
+    async sendFrame() { throw nextFallbackErr; },
+    async sendBundle() { throw nextFallbackErr; },
+    async poll() { return { ok: true, ingested_count: 0, ignored_count: 0, history_gaps: [] }; },
+    async readEvents() { return { ok: true, events: [], next_cursor: null, has_more: false, route_gaps: [] }; },
+    async close() {},
+  };
+
+  const wrapped = new FallbackRelayTransport({
+    primary: offlinePrimary,
+    fallback: failingNapcat,
+    ownsPrimary: true,
+    ownsFallback: true,
+  });
+
+  try {
+    // 1. Frame fallback failure -> preserves original code & request_sent, marks cloud_fallback_exhausted=true
+    const qqOfflineErr = Object.assign(new Error("OneBot 3010 ECONNREFUSED"), {
+      code: "ONEBOT_NETWORK_ERROR",
+      outcomeUnknown: false,
+      details: { request_sent: false, outcome_unknown: false },
+    });
+    nextFallbackErr = qqOfflineErr;
+    await assert.rejects(
+      () => wrapped.sendFrame({
+        dedupe_key: "dk_exhaust_frame",
+        target_machine: "training",
+        op: "message",
+        source: "antigravity/desktop/dev",
+        recipients: ["antigravity/desktop/train"],
+        body: "short text",
+        meta: { request_id: "req_ex_1", hop_count: 1 },
+      }),
+      (err) => {
+        assert.equal(err.code, "ONEBOT_NETWORK_ERROR");
+        assert.equal(err.outcomeUnknown, false);
+        assert.equal(err.cloud_fallback_exhausted, true);
+        assert.equal(err.details?.cloud_fallback_exhausted, true);
+        assert.equal(err.details?.fallback_origin, "cloud_relay");
+        assert.equal(err.details?.fallback_channel, "qq");
+        assert.deepEqual(err.details?.attempted_transports, ["cloud", "qq"]);
+        assert.equal(err.details?.request_sent, false);
+        assert.match(err.message, /双云中转不可用且 QQ 兜底失败/);
+        return true;
+      }
+    );
+
+    // 2. Bundle fallback failure -> also marks cloud_fallback_exhausted=true
+    const loginErr = Object.assign(new Error("NAPCAT_MANUAL_LOGIN_REQUIRED"), {
+      code: "NAPCAT_MANUAL_LOGIN_REQUIRED",
+      details: { request_sent: false },
+    });
+    nextFallbackErr = loginErr;
+    await assert.rejects(
+      () => wrapped.sendBundle({
+        dedupe_key: "dk_exhaust_bundle",
+        target_machine: "training",
+        op: "message",
+        source: "antigravity/desktop/dev",
+        recipients: ["antigravity/desktop/train"],
+        payload_json: { op: "message", body: "bundle body" },
+        attachments: [],
+      }),
+      (err) => {
+        assert.equal(err.code, "NAPCAT_MANUAL_LOGIN_REQUIRED");
+        assert.equal(err.cloud_fallback_exhausted, true);
+        assert.equal(err.details?.cloud_fallback_exhausted, true);
+        assert.equal(err.details?.fallback_error_code, "NAPCAT_MANUAL_LOGIN_REQUIRED");
+        return true;
+      }
+    );
+
+    // 3. Long frame > 1800 chars triggers internal bundle-upgrade signal (`relay_frame_too_large`), NOT cloud_fallback_exhausted!
+    await assert.rejects(
+      () => wrapped.sendFrame({
+        dedupe_key: "dk_upgrade_bundle",
+        target_machine: "training",
+        op: "message",
+        source: "antigravity/desktop/dev",
+        recipients: ["antigravity/desktop/train"],
+        body: "A".repeat(2500),
+        meta: { request_id: "req_up_1", hop_count: 1 },
+      }),
+      (err) => {
+        assert.equal(err.code, "relay_frame_too_large");
+        assert.notEqual(err.cloud_fallback_exhausted, true);
+        assert.equal(err.details?.via_cloud_fallback, true);
+        return true;
+      }
+    );
+
+    // 4. AbortError is NOT marked as dual-channel exhaustion
+    const abortErr = Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORT_ERR" });
+    nextFallbackErr = abortErr;
+    await assert.rejects(
+      () => wrapped.sendFrame({
+        dedupe_key: "dk_abort",
+        target_machine: "training",
+        op: "message",
+        source: "antigravity/desktop/dev",
+        recipients: ["antigravity/desktop/train"],
+        body: "short",
+        meta: { request_id: "req_ab_1", hop_count: 1 },
+      }),
+      (err) => {
+        assert.equal(err.code, "ABORT_ERR");
+        assert.notEqual(err.cloud_fallback_exhausted, true);
+        return true;
+      }
+    );
+
+    assert.equal(wrapped.getDiagnostics().stats.dual_channel_exhausted_errors, 2);
+  } finally {
+    await wrapped.close();
+  }
+});

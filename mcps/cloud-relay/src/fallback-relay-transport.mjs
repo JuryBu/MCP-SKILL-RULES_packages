@@ -390,6 +390,7 @@ export class FallbackRelayTransport {
     cloud_recoveries: 0,
     deduped_inbound_events: 0,
     cursor_expirations_recovered: 0,
+    dual_channel_exhausted_errors: 0,
   };
 
   #boundOnNodeConnected = null;
@@ -644,9 +645,48 @@ export class FallbackRelayTransport {
     trimMap(this.#outboundChannelByKey, MAX_SEEN_KEYS);
   }
 
-  async #sendViaFallbackFrame(input, options) {
+  #annotateFallbackExhaustedError(rawErr, { cloudReason = null, cloudError = null, fallbackChannel = "qq" } = {}) {
+    const base = rawErr instanceof Error ? rawErr : new Error(String(rawErr ?? "Fallback transport failed"));
+    const existingDetails = base.details && typeof base.details === "object" && !Array.isArray(base.details)
+      ? base.details
+      : {};
+    const cloudCode = cloudError?.code ? String(cloudError.code) : (cloudReason ? String(cloudReason) : "cloud_unavailable");
+    const fallbackCode = base.code ? String(base.code) : "fallback_send_failed";
+    const origMsg = String(base.message ?? fallbackCode);
+    const annotatedMsg = origMsg.includes("双云中转")
+      ? origMsg
+      : `双云中转不可用且 QQ 兜底失败（双通道均不可用，勿再改试中转云）：${origMsg}`;
+
+    let outErr = base;
+    if (Object.isFrozen(base)) {
+      outErr = new Error(annotatedMsg);
+      if (base.code !== undefined) outErr.code = base.code;
+      if (base.outcomeUnknown !== undefined) outErr.outcomeUnknown = base.outcomeUnknown;
+      if (base.cause !== undefined) outErr.cause = base.cause;
+    } else {
+      outErr.message = annotatedMsg;
+    }
+
+    outErr.cloud_fallback_exhausted = true;
+    outErr.details = {
+      ...existingDetails,
+      cloud_fallback_exhausted: true,
+      fallback_origin: "cloud_relay",
+      fallback_channel: fallbackChannel,
+      attempted_transports: ["cloud", fallbackChannel],
+      cloud_error_code: cloudCode,
+      fallback_error_code: fallbackCode,
+    };
+    this.#stats.dual_channel_exhausted_errors += 1;
+    return outErr;
+  }
+
+  async #sendViaFallbackFrame(input, options, { cloudReason = null, cloudError = null } = {}) {
     if (!this.#fallback) {
-      throw createRelayError("NO_FALLBACK_TRANSPORT", "Cloud relay unavailable and no fallback transport configured");
+      throw this.#annotateFallbackExhaustedError(
+        createRelayError("NO_FALLBACK_TRANSPORT", "Cloud relay unavailable and no fallback transport configured"),
+        { cloudReason, cloudError }
+      );
     }
     const safeCtx = sanitizeFallbackContext(options);
     // If RemoteCoreDispatcher sized the frame under cloud limits, signal `relay_frame_too_large` cleanly
@@ -661,23 +701,29 @@ export class FallbackRelayTransport {
         outcome_unknown: false,
         max_frame_chars: this.#fallbackMaxTextChars,
         fallback_channel: "qq",
+        via_cloud_fallback: true,
       };
       throw err;
     }
     this.#lastFallbackActivityMs = this.#now();
-    const res = await this.#fallback.sendFrame(input, safeCtx);
-    this.#stats.fallback_frames_sent += 1;
-    this.#recordOutboundRoute("fallback", input, res);
-    return res;
+    try {
+      const res = await this.#fallback.sendFrame(input, safeCtx);
+      this.#stats.fallback_frames_sent += 1;
+      this.#recordOutboundRoute("fallback", input, res);
+      return res;
+    } catch (err) {
+      if (isAbortError(err) || options?.signal?.aborted) throw err;
+      throw this.#annotateFallbackExhaustedError(err, { cloudReason, cloudError });
+    }
   }
 
-  async #sendViaFallbackBundle(bundleInput, options) {
+  async #sendViaFallbackBundle(bundleInput, options, { cloudReason = null, cloudError = null } = {}) {
     if (!this.#fallback || typeof this.#fallback.sendBundle !== "function" || this.#fallback.bundleEnabled === false) {
       const err = new Error("Cloud relay unavailable and fallback bundle transport is not enabled");
       err.code = "bundle_transport_unavailable";
       err.outcomeUnknown = false;
       err.details = { request_sent: false, outcome_unknown: false };
-      throw err;
+      throw this.#annotateFallbackExhaustedError(err, { cloudReason, cloudError });
     }
     const safeCtx = sanitizeFallbackContext(options);
     const { maxSingleBytes, totalBytes } = await computeAttachmentsTotalBytes(bundleInput?.attachments);
@@ -695,13 +741,18 @@ export class FallbackRelayTransport {
         actual_max_single_bytes: maxSingleBytes,
         actual_total_bytes: totalBytes,
       };
-      throw err;
+      throw this.#annotateFallbackExhaustedError(err, { cloudReason, cloudError });
     }
     this.#lastFallbackActivityMs = this.#now();
-    const res = await this.#fallback.sendBundle(bundleInput, safeCtx);
-    this.#stats.fallback_bundles_sent += 1;
-    this.#recordOutboundRoute("fallback", bundleInput, res);
-    return res;
+    try {
+      const res = await this.#fallback.sendBundle(bundleInput, safeCtx);
+      this.#stats.fallback_bundles_sent += 1;
+      this.#recordOutboundRoute("fallback", bundleInput, res);
+      return res;
+    } catch (err) {
+      if (isAbortError(err) || options?.signal?.aborted) throw err;
+      throw this.#annotateFallbackExhaustedError(err, { cloudReason, cloudError });
+    }
   }
 
   async sendFrame(input, options = {}) {
@@ -730,7 +781,7 @@ export class FallbackRelayTransport {
         // For idempotent ACK frames, if primary had no active socket (`status: "unknown"`), fall back to QQ immediately.
         if (ACK_OPS.has(op) && (!res?.ok || res.outcome_unknown === true) && this.#fallback) {
           this.#tripCloudCircuit("ack_primary_unavailable");
-          return await this.#sendViaFallbackFrame(input, options);
+          return await this.#sendViaFallbackFrame(input, options, { cloudReason: "ack_primary_unavailable" });
         }
         if (primaryStarted) options.onRequestStarted?.();
         this.#setMode("cloud", "primary_send_ok");
@@ -752,7 +803,10 @@ export class FallbackRelayTransport {
           // Evict unsent ringStore copy so cloud RangeSync never resurrects a frame handed off to QQ.
           this.#primary.evictUnsentEnvelope?.(input?.target_machine, input?.dedupe_key);
           this.#tripCloudCircuit(`primary_frame_error:${err?.code ?? "unknown"}`);
-          return await this.#sendViaFallbackFrame(input, options);
+          return await this.#sendViaFallbackFrame(input, options, {
+            cloudReason: `primary_frame_error:${err?.code ?? "unknown"}`,
+            cloudError: err,
+          });
         }
         if (primaryStarted) options.onRequestStarted?.();
         // Ambiguous timeout or write-then-close after hitting cloud socket: open short circuit for future frames,
@@ -764,7 +818,7 @@ export class FallbackRelayTransport {
 
     if (this.#fallback) {
       this.#setMode("fallback", "primary_unhealthy");
-      return await this.#sendViaFallbackFrame(input, options);
+      return await this.#sendViaFallbackFrame(input, options, { cloudReason: "primary_unhealthy" });
     }
 
     return await this.#primary.sendFrame(input, options);
@@ -804,7 +858,10 @@ export class FallbackRelayTransport {
         if (this.#fallback && isDefiniteNotSentToCloudError(err)) {
           this.#primary.evictUnsentEnvelope?.(bundleInput?.target_machine, bundleInput?.dedupe_key);
           this.#tripCloudCircuit(`primary_bundle_error:${err?.code ?? "unknown"}`);
-          return await this.#sendViaFallbackBundle(bundleInput, options);
+          return await this.#sendViaFallbackBundle(bundleInput, options, {
+            cloudReason: `primary_bundle_error:${err?.code ?? "unknown"}`,
+            cloudError: err,
+          });
         }
         if (primaryStarted) options.onRequestStarted?.();
         this.#tripCloudCircuit(`primary_bundle_ambiguous:${err?.code ?? "unknown"}`);
@@ -814,7 +871,7 @@ export class FallbackRelayTransport {
 
     if (this.#fallback) {
       this.#setMode("fallback", "primary_unhealthy");
-      return await this.#sendViaFallbackBundle(bundleInput, options);
+      return await this.#sendViaFallbackBundle(bundleInput, options, { cloudReason: "primary_unhealthy" });
     }
 
     return await this.#primary.sendBundle(bundleInput, options);
