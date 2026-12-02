@@ -7,6 +7,7 @@ import { CloudRelayTransport } from "./core-relay-transport.mjs";
 const DEFAULT_FALLBACK_COOLDOWN_MS = 5_000;
 const DEFAULT_FALLBACK_IDLE_POLL_MS = 4_000;
 const DEFAULT_FALLBACK_ACTIVE_WINDOW_MS = 60_000;
+const DEFAULT_FALLBACK_ACTIVE_MIN_INTERVAL_MS = 1_500;
 const DEFAULT_FALLBACK_MAX_TEXT_CHARS = 1_800;
 const DEFAULT_FALLBACK_MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 // Match board-sync.mjs multi-file QQ bundle cap (15.75 MiB = 16 MiB - 256 KiB).
@@ -347,6 +348,7 @@ export class FallbackRelayTransport {
   #fallbackCooldownMs;
   #fallbackIdlePollIntervalMs;
   #fallbackActiveWindowMs;
+  #asyncIdleFallbackPoll;
   #fallbackMaxTextChars;
   #fallbackMaxAttachmentBytes;
   #fallbackMaxTotalAttachmentBytes;
@@ -362,6 +364,9 @@ export class FallbackRelayTransport {
   #lastFallbackBundlePollMs = 0;
   #lastFallbackTextDrainMs = 0;
   #lastFallbackBundleDrainMs = 0;
+  #fallbackTextPollInFlight = null;
+  #fallbackBundlePollInFlight = null;
+  #lastFallbackBundlePollCursor = null;
 
   #primaryEventCursor = null;
   #fallbackEventCursor = null;
@@ -401,6 +406,7 @@ export class FallbackRelayTransport {
     fallbackCooldownMs = DEFAULT_FALLBACK_COOLDOWN_MS,
     fallbackIdlePollIntervalMs = DEFAULT_FALLBACK_IDLE_POLL_MS,
     fallbackActiveWindowMs = DEFAULT_FALLBACK_ACTIVE_WINDOW_MS,
+    asyncIdleFallbackPoll = undefined,
     fallbackMaxTextChars = DEFAULT_FALLBACK_MAX_TEXT_CHARS,
     fallbackMaxAttachmentBytes = DEFAULT_FALLBACK_MAX_ATTACHMENT_BYTES,
     fallbackMaxTotalAttachmentBytes = DEFAULT_FALLBACK_MAX_TOTAL_ATTACHMENT_BYTES,
@@ -419,6 +425,9 @@ export class FallbackRelayTransport {
     this.#fallbackCooldownMs = Math.max(500, Number(fallbackCooldownMs) || DEFAULT_FALLBACK_COOLDOWN_MS);
     this.#fallbackIdlePollIntervalMs = Math.max(0, Number(fallbackIdlePollIntervalMs ?? DEFAULT_FALLBACK_IDLE_POLL_MS));
     this.#fallbackActiveWindowMs = Math.max(1_000, Number(fallbackActiveWindowMs) || DEFAULT_FALLBACK_ACTIVE_WINDOW_MS);
+    this.#asyncIdleFallbackPoll = typeof asyncIdleFallbackPoll === "boolean"
+      ? asyncIdleFallbackPoll
+      : this.#fallbackIdlePollIntervalMs > 0;
     this.#fallbackMaxTextChars = Math.max(256, Number(fallbackMaxTextChars) || DEFAULT_FALLBACK_MAX_TEXT_CHARS);
     this.#fallbackMaxAttachmentBytes = Math.max(1024, Number(fallbackMaxAttachmentBytes) || DEFAULT_FALLBACK_MAX_ATTACHMENT_BYTES);
     this.#fallbackMaxTotalAttachmentBytes = Math.max(
@@ -845,8 +854,65 @@ export class FallbackRelayTransport {
 
   #shouldPollFallback(lastPollMs) {
     if (!this.#fallback) return false;
-    if (this.#isFallbackActiveWindow()) return true;
-    return this.#now() - lastPollMs >= this.#fallbackIdlePollIntervalMs;
+    if (!this.#canTryPrimary()) return true;
+    const minInterval = this.#isFallbackActiveWindow()
+      ? Math.min(this.#fallbackIdlePollIntervalMs, DEFAULT_FALLBACK_ACTIVE_MIN_INTERVAL_MS)
+      : this.#fallbackIdlePollIntervalMs;
+    return this.#now() - lastPollMs >= minInterval;
+  }
+
+  #kickBackgroundFallbackTextPoll(params = {}) {
+    if (this.#closed || !this.#fallback || this.#fallbackTextPollInFlight) return;
+    this.#lastFallbackTextPollMs = this.#now();
+    const task = (async () => {
+      try {
+        await this.#fallback.poll(params, {}).catch(() => ({ ok: false, ingested_count: 0, ignored_count: 0, history_gaps: [] }));
+        if (this.#closed) return 0;
+        const added = await this.#drainTextTransport(this.#fallback, "fallback", "fallback", {}).catch(() => 0);
+        if (added > 0 && !this.#closed) {
+          this.#triggerWake();
+        }
+        return added;
+      } finally {
+        if (this.#fallbackTextPollInFlight === task) {
+          this.#fallbackTextPollInFlight = null;
+        }
+      }
+    })();
+    task.catch(() => {});
+    this.#fallbackTextPollInFlight = task;
+  }
+
+  #kickBackgroundFallbackBundlePoll(params = {}) {
+    if (
+      this.#closed ||
+      !this.#fallback ||
+      typeof this.#fallback.pollBundles !== "function" ||
+      this.#fallbackBundlePollInFlight
+    ) {
+      return;
+    }
+    this.#lastFallbackBundlePollMs = this.#now();
+    const task = (async () => {
+      try {
+        const res = await this.#fallback.pollBundles(params, {}).catch(() => ({ ok: false, next_cursor: null }));
+        if (res && Object.prototype.hasOwnProperty.call(res, "next_cursor")) {
+          this.#lastFallbackBundlePollCursor = res.next_cursor ?? null;
+        }
+        if (this.#closed) return 0;
+        const added = await this.#drainBundleTransport(this.#fallback, "fallback", {}).catch(() => 0);
+        if (added > 0 && !this.#closed) {
+          this.#triggerWake();
+        }
+        return added;
+      } finally {
+        if (this.#fallbackBundlePollInFlight === task) {
+          this.#fallbackBundlePollInFlight = null;
+        }
+      }
+    })();
+    task.catch(() => {});
+    this.#fallbackBundlePollInFlight = task;
   }
 
   #ingestTextEvents(events, sourceTag) {
@@ -939,16 +1005,25 @@ export class FallbackRelayTransport {
       return { ok: true, ingested_count: 0, ignored_count: 0, history_gaps: [] };
     }
     const safeCtx = sanitizeFallbackContext(options);
+    const nonBlockingFallback = this.#canTryPrimary() && this.#asyncIdleFallbackPoll;
     const tasks = [
       this.#primary.poll(params, options).catch(() => ({ ok: false, ingested_count: 0, ignored_count: 0, history_gaps: [] })),
     ];
-    let polledFallback = false;
+    let polledFallbackSync = false;
     if (this.#shouldPollFallback(this.#lastFallbackTextPollMs)) {
-      this.#lastFallbackTextPollMs = this.#now();
-      polledFallback = true;
-      tasks.push(
-        this.#fallback.poll(params, safeCtx).catch(() => ({ ok: false, ingested_count: 0, ignored_count: 0, history_gaps: [] }))
-      );
+      if (nonBlockingFallback) {
+        // Cloud is healthy: run idle QQ fallback poll asynchronously so slow NapCat HTTP calls
+        // NEVER block cloud push wakeups or RemoteCoreDispatcher.#pollInFlight.
+        this.#kickBackgroundFallbackTextPoll(params);
+      } else if (this.#fallbackTextPollInFlight) {
+        await this.#fallbackTextPollInFlight.catch(() => 0);
+      } else {
+        this.#lastFallbackTextPollMs = this.#now();
+        polledFallbackSync = true;
+        tasks.push(
+          this.#fallback.poll(params, safeCtx).catch(() => ({ ok: false, ingested_count: 0, ignored_count: 0, history_gaps: [] }))
+        );
+      }
     }
     const results = await Promise.all(tasks);
     const historyGaps = [];
@@ -958,7 +1033,7 @@ export class FallbackRelayTransport {
 
     let added = 0;
     added += await this.#drainTextTransport(this.#primary, "primary", "primary", options).catch(() => 0);
-    if (polledFallback && this.#fallback) {
+    if (polledFallbackSync && this.#fallback) {
       added += await this.#drainTextTransport(this.#fallback, "fallback", "fallback", safeCtx).catch(() => 0);
     }
 
@@ -973,12 +1048,17 @@ export class FallbackRelayTransport {
   async readEvents({ cursor = null, limit = 50 } = {}, options = {}) {
     if (!this.#closed) {
       await this.#drainTextTransport(this.#primary, "primary", "primary", options).catch(() => 0);
+      const nonBlockingFallback = this.#canTryPrimary() && this.#asyncIdleFallbackPoll;
       // Avoid duplicate fallback readEvents in the same pollOnce turn right after poll() drained it.
       const recentlyDrained = this.#now() - this.#lastFallbackTextDrainMs < 250;
       if (this.#fallback && !recentlyDrained && this.#shouldPollFallback(this.#lastFallbackTextPollMs)) {
-        this.#lastFallbackTextPollMs = this.#now();
-        const safeCtx = sanitizeFallbackContext(options);
-        await this.#drainTextTransport(this.#fallback, "fallback", "fallback", safeCtx).catch(() => 0);
+        if (nonBlockingFallback) {
+          this.#kickBackgroundFallbackTextPoll({});
+        } else if (!this.#fallbackTextPollInFlight) {
+          this.#lastFallbackTextPollMs = this.#now();
+          const safeCtx = sanitizeFallbackContext(options);
+          await this.#drainTextTransport(this.#fallback, "fallback", "fallback", safeCtx).catch(() => 0);
+        }
       }
     }
     const afterSeq = cursor !== null && cursor !== undefined ? Number(cursor) || 0 : 0;
@@ -1002,12 +1082,13 @@ export class FallbackRelayTransport {
   }
 
   async #drainBundleTransport(transport, owner, options) {
-    if (!transport || typeof transport.readBundleEvents !== "function") return;
+    if (!transport || typeof transport.readBundleEvents !== "function") return 0;
     const safeCtx = owner === "fallback" ? sanitizeFallbackContext(options) : options;
     // Bundle events are paginated lexicographically by 64-char SHA-256 event_id and removed on ack;
     // every drain pass MUST start from cursor=null and terminate on next_cursor === null || next_cursor === cur
     // (real NapcatRelayTransport does NOT return a `has_more` boolean).
     let cur = null;
+    let addedCount = 0;
     const duplicateIdsToAck = [];
     for (let pageCount = 0; pageCount < 16; pageCount += 1) {
       const page = await transport.readBundleEvents({ cursor: cur, limit: 32 }, safeCtx);
@@ -1041,6 +1122,7 @@ export class FallbackRelayTransport {
         }
         this.#mergedBundles.set(ev.event_id, { owner, event: ev });
         trimMap(this.#mergedBundles, MAX_RETAINED_BUNDLES);
+        addedCount += 1;
       }
       const nextCur = page?.next_cursor ?? null;
       if (events.length === 0 || !nextCur || nextCur === cur) break;
@@ -1056,44 +1138,60 @@ export class FallbackRelayTransport {
         await transport.ackBundleEvents({ event_ids: duplicateIdsToAck.slice(i, i + NAPCAT_ACK_BATCH_SIZE) }, safeCtx).catch(() => {});
       }
     }
+    return addedCount;
   }
 
   async pollBundles(params = {}, options = {}) {
     if (this.#closed) return { ok: true, next_cursor: null };
     const safeCtx = sanitizeFallbackContext(options);
+    const nonBlockingFallback = this.#canTryPrimary() && this.#asyncIdleFallbackPoll;
     const tasks = [];
     if (typeof this.#primary.pollBundles === "function") {
       tasks.push(this.#primary.pollBundles(params, options).catch(() => ({ ok: false })));
     }
-    let polledFallback = false;
+    let polledFallbackSync = false;
     let fallbackPollPromise = null;
     if (
       this.#fallback &&
       typeof this.#fallback.pollBundles === "function" &&
       this.#shouldPollFallback(this.#lastFallbackBundlePollMs)
     ) {
-      this.#lastFallbackBundlePollMs = this.#now();
-      polledFallback = true;
-      fallbackPollPromise = this.#fallback.pollBundles(params, safeCtx).catch(() => ({ ok: false, next_cursor: null }));
-      tasks.push(fallbackPollPromise);
+      if (nonBlockingFallback) {
+        this.#kickBackgroundFallbackBundlePoll(params);
+      } else if (this.#fallbackBundlePollInFlight) {
+        await this.#fallbackBundlePollInFlight.catch(() => 0);
+      } else {
+        this.#lastFallbackBundlePollMs = this.#now();
+        polledFallbackSync = true;
+        fallbackPollPromise = this.#fallback.pollBundles(params, safeCtx).catch(() => ({ ok: false, next_cursor: null }));
+        tasks.push(fallbackPollPromise);
+      }
     }
     await Promise.all(tasks);
     const fallbackPollRes = fallbackPollPromise ? await fallbackPollPromise : null;
-    await this.#drainBundleTransport(this.#primary, "primary", options).catch(() => {});
-    if (polledFallback) {
-      await this.#drainBundleTransport(this.#fallback, "fallback", safeCtx).catch(() => {});
+    if (fallbackPollRes && Object.prototype.hasOwnProperty.call(fallbackPollRes, "next_cursor")) {
+      this.#lastFallbackBundlePollCursor = fallbackPollRes.next_cursor ?? null;
     }
-    return { ok: true, next_cursor: fallbackPollRes?.next_cursor ?? null };
+    await this.#drainBundleTransport(this.#primary, "primary", options).catch(() => 0);
+    if (polledFallbackSync) {
+      await this.#drainBundleTransport(this.#fallback, "fallback", safeCtx).catch(() => 0);
+    }
+    return { ok: true, next_cursor: fallbackPollRes?.next_cursor ?? this.#lastFallbackBundlePollCursor ?? null };
   }
 
   async readBundleEvents({ cursor = null, limit = 32 } = {}, options = {}) {
     if (!this.#closed) {
-      await this.#drainBundleTransport(this.#primary, "primary", options).catch(() => {});
+      await this.#drainBundleTransport(this.#primary, "primary", options).catch(() => 0);
+      const nonBlockingFallback = this.#canTryPrimary() && this.#asyncIdleFallbackPoll;
       const recentlyDrained = this.#now() - this.#lastFallbackBundleDrainMs < 250;
       if (this.#fallback && !recentlyDrained && this.#shouldPollFallback(this.#lastFallbackBundlePollMs)) {
-        this.#lastFallbackBundlePollMs = this.#now();
-        const safeCtx = sanitizeFallbackContext(options);
-        await this.#drainBundleTransport(this.#fallback, "fallback", safeCtx).catch(() => {});
+        if (nonBlockingFallback) {
+          this.#kickBackgroundFallbackBundlePoll({});
+        } else if (!this.#fallbackBundlePollInFlight) {
+          this.#lastFallbackBundlePollMs = this.#now();
+          const safeCtx = sanitizeFallbackContext(options);
+          await this.#drainBundleTransport(this.#fallback, "fallback", safeCtx).catch(() => 0);
+        }
       }
     }
     const keys = [...this.#mergedBundles.keys()].sort();
@@ -1160,6 +1258,19 @@ export class FallbackRelayTransport {
       this.#boundOnNodeConnected = null;
       this.#boundOnNodeDisconnected = null;
 
+      const pendingPolls = [this.#fallbackTextPollInFlight, this.#fallbackBundlePollInFlight].filter(Boolean);
+      if (pendingPolls.length > 0) {
+        let timer = null;
+        await Promise.race([
+          Promise.allSettled(pendingPolls),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, 500);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+
       const closeTasks = [];
       if (this.#ownsPrimary && typeof this.#primary.close === "function") {
         closeTasks.push(this.#primary.close().catch(() => {}));
@@ -1209,6 +1320,7 @@ export async function createCloudFallbackRelay({
   fallbackCooldownMs = DEFAULT_FALLBACK_COOLDOWN_MS,
   fallbackIdlePollIntervalMs = DEFAULT_FALLBACK_IDLE_POLL_MS,
   fallbackActiveWindowMs = DEFAULT_FALLBACK_ACTIVE_WINDOW_MS,
+  asyncIdleFallbackPoll = undefined,
   onModeChange = null,
   onExternalEvent = null,
   logger = null,
@@ -1280,6 +1392,7 @@ export async function createCloudFallbackRelay({
       fallbackCooldownMs,
       fallbackIdlePollIntervalMs,
       fallbackActiveWindowMs,
+      asyncIdleFallbackPoll,
       onModeChange,
     });
 

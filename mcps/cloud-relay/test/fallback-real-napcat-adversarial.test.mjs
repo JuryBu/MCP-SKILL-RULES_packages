@@ -716,3 +716,108 @@ test("Stage 9 P0-4 & Stage 11 E2E: QQ-inbound -> cloud staggered reconnect cross
     return Array.isArray(evs.events) && evs.events.length >= 1;
   }, { timeoutMs: 8_000, label: "EventHub received bridged & trimmed cloud webhook event" });
 });
+
+test("Stage 10 Live Latency Fix: slow fallback NapCat poll/pollBundles NEVER blocks cloud-healthy poll path, still wakes on fallback arrival", async () => {
+  let cloudHealthy = true;
+  let slowTextPolls = 0;
+  let slowBundlePolls = 0;
+  let fallbackTextEvents = [];
+  let wakeCount = 0;
+
+  const fastPrimary = {
+    bundleEnabled: true,
+    isCloudHealthy: () => cloudHealthy,
+    async sendFrame() { return { ok: true, relay_id: "crly_fast" }; },
+    async poll() { return { ok: true, ingested_count: 0, ignored_count: 0, history_gaps: [] }; },
+    async readEvents() { return { ok: true, events: [], next_cursor: null, has_more: false, route_gaps: [] }; },
+    async pollBundles() { return { ok: true, next_cursor: null }; },
+    async readBundleEvents() { return { ok: true, events: [], next_cursor: null, has_more: false, errors: [] }; },
+    async ackBundleEvents() { return { ok: true, acked_count: 0 }; },
+    async close() {},
+  };
+
+  const slowNapcat = {
+    bundleEnabled: true,
+    async poll() {
+      slowTextPolls += 1;
+      await delay(350);
+      fallbackTextEvents.push({
+        event_id: `qq_slow_${slowTextPolls}`,
+        relay_id: `rly_slow_${slowTextPolls}`,
+        source_machine: "training",
+        frame: {
+          op: "message",
+          relay_id: `rly_slow_${slowTextPolls}`,
+          from_machine: "training",
+          to_machine: "development",
+          body: `from-slow-qq-${slowTextPolls}`,
+          meta: { request_id: `req_slow_qq_${slowTextPolls}` },
+        },
+      });
+      return { ok: true, ingested_count: 1, ignored_count: 0, history_gaps: [] };
+    },
+    async readEvents({ cursor }) {
+      const start = cursor ? Number(cursor) : 0;
+      const slice = fallbackTextEvents.slice(start);
+      return {
+        ok: true,
+        events: slice,
+        next_cursor: String(fallbackTextEvents.length),
+        has_more: false,
+        route_gaps: [],
+      };
+    },
+    async pollBundles() {
+      slowBundlePolls += 1;
+      await delay(350);
+      return { ok: true, next_cursor: null };
+    },
+    async readBundleEvents() {
+      return { ok: true, events: [], next_cursor: null, has_more: false, errors: [] };
+    },
+    async ackBundleEvents() { return { ok: true, acked_count: 0 }; },
+    async close() {},
+  };
+
+  const wrapped = new FallbackRelayTransport({
+    primary: fastPrimary,
+    fallback: slowNapcat,
+    ownsPrimary: true,
+    ownsFallback: true,
+    fallbackIdlePollIntervalMs: 8_000,
+  });
+  wrapped.bindLiveService({
+    relayDispatcher: {
+      async pollOnce() {
+        wakeCount += 1;
+      },
+    },
+  });
+
+  try {
+    // 1. Cloud healthy: poll() + pollBundles() MUST return immediately (< 120ms) despite 350ms slow NapCat!
+    const t0 = Date.now();
+    await wrapped.poll({}, {});
+    await wrapped.pollBundles({}, {});
+    const elapsedCloudHealthy = Date.now() - t0;
+    assert.ok(elapsedCloudHealthy < 120, `Cloud-healthy poll+pollBundles blocked by slow NapCat: ${elapsedCloudHealthy}ms`);
+
+    // 2. Background NapCat poll completes after ~350ms and automatically triggers wake + exposes event via readEvents!
+    await waitFor(async () => {
+      const r = await wrapped.readEvents({ cursor: null, limit: 10 });
+      return r.events.length >= 1 && wakeCount >= 1;
+    }, { timeoutMs: 2_500, label: "background fallback poll wakes live service on QQ arrival" });
+    assert.equal(slowTextPolls, 1, "Single serialized background text poll must not stack");
+    assert.equal(slowBundlePolls, 1, "Single serialized background bundle poll must not stack");
+
+    // 3. When cloud goes down, poll() switches back to synchronous fallback await immediately!
+    cloudHealthy = false;
+    const t1 = Date.now();
+    await wrapped.poll({}, {});
+    const elapsedFallback = Date.now() - t1;
+    assert.ok(elapsedFallback >= 280, `Offline fallback poll should await fallback synchronously, got ${elapsedFallback}ms`);
+    assert.equal(slowTextPolls, 2);
+  } finally {
+    await wrapped.close();
+  }
+});
