@@ -912,6 +912,29 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
         });
         return retryableBusyOutcome(delivery, "relay_rate_limited", retryAfterMs);
       }
+      if (error?.outcomeUnknown !== true
+        && (error?.code === "pending_capacity" || error?.details?.reason === "pending_capacity")) {
+        const retryAfterMs = 5000;
+        journal.update(record.request_id, current => current.phase === "relayed" ? current : {
+          ...current,
+          phase: "prepared",
+          retry_after_until_ms: core.nowMs() + retryAfterMs,
+          retry_error_code: "pending_capacity",
+        });
+        return retryableBusyOutcome(delivery, "pending_capacity", retryAfterMs);
+      }
+      if (error?.outcomeUnknown !== true
+        && error?.code === "relay_transport_unconfirmed"
+        && error?.details?.request_sent === false) {
+        const retryAfterMs = 3000;
+        journal.update(record.request_id, current => current.phase === "relayed" ? current : {
+          ...current,
+          phase: "prepared",
+          retry_after_until_ms: core.nowMs() + retryAfterMs,
+          retry_error_code: "relay_transport_busy",
+        });
+        return retryableBusyOutcome(delivery, "relay_transport_busy", retryAfterMs);
+      }
       if (isDefinitePreSendFailureError(error)) {
         const errCode = error.code;
         journal.update(record.request_id, current => current.phase === "relayed"

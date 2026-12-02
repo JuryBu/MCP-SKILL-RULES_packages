@@ -55,6 +55,7 @@ const messages = {
   relay_file_body_invalid: "跨机文件包正文校验失败",
   relay_file_id_conflict: "跨机文件包标识与已有请求冲突",
   pending_capacity: "跨机文件包中继队列暂满，请稍后重试",
+  relay_transport_busy: "跨机中继通道暂时繁忙，已保留原消息自动退避重试",
   unsupported_op: "当前对端还不支持这项操作",
   remote_timeout: "远端机器在等待窗口内未返回，请沿原请求查询",
   relay_frame_too_large: "消息超过中继单帧限制，请改用文件包",

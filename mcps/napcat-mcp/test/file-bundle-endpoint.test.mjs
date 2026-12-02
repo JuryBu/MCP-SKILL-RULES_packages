@@ -251,3 +251,80 @@ test("私有验收保留原事务：迟到原文件和回执守在原位，新�
   await assert.rejects(create("training", receiving), { code: "RELAY_FILE_ACCEPTANCE_HOLD_INVALID" });
   assert.deepEqual(await snapshot(), before);
 });
+
+test("pending_capacity 阻塞停在 prepared 时，同 dedupe_key 重调 send 会主动重推并在扩容后当场 announced", async (context) => {
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "napcat-file-retry-prepared-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sharedOutbound = {
+    ...outbound,
+    legacyTrainingCoexistence: true,
+    fileBundleFolderId: "/relay-board-v1",
+    fileBundleFolderName: "comm-relay-bundles",
+  };
+  let fileCount = 1500;
+  const notices = [];
+  const endpoint = await createFileBundleEndpoint({
+    authorizeInvocation: async () => true,
+    resolveRoute: async () => sharedOutbound,
+    resolveAttachments: async () => [],
+    now: () => epoch,
+    runtimeOptions: {
+      localMachine: "development",
+      privateRoot: root,
+      quotaLimits: { maxUploads: 1500, maxUploadBytes: 64 * 1024, reserveFiles: 2 },
+      routeAuthorized: async () => true,
+      oneBot: {
+        callOneBot: async (action) => {
+          if (action === "get_group_file_system_info") {
+            return { file_count: fileCount, limit_count: 10000, used_space: 0, total_space: 10 ** 9 };
+          }
+          if (action === "get_group_root_files") {
+            return {
+              files: [],
+              folders: [{ group_id: sharedOutbound.groupId, folder_id: "/relay-board-v1", folder_name: "comm-relay-bundles", total_file_count: 0 }],
+            };
+          }
+          if (action === "get_group_files_by_folder") {
+            return { files: [], folders: [] };
+          }
+          throw new Error(`unexpected action: ${action}`);
+        },
+      },
+      control: {
+        publish: async (op, offer) => {
+          notices.push({ op, id: offer.transferId });
+          return { status: "sent", messageId: "notice-1" };
+        },
+        find: async () => ({ status: "unknown" }),
+      },
+    },
+  });
+  const spec = {
+    dedupe_key: "retry-prepared-key",
+    target_machine: "training",
+    op: "message",
+    source: "antigravity/desktop/dev-src",
+    recipients: ["antigravity/desktop/train-dst"],
+    meta: {},
+    payload_json: { body: "A".repeat(2100) },
+  };
+  const first = await endpoint.invoke("napcat_file_bundle_send", spec, {});
+  assert.equal(first.status, "pending_capacity");
+  assert.equal(first.stage, "prepared");
+  assert.equal(first.outcome_unknown, false);
+  assert.equal(notices.length, 0);
+
+  // 仍满载时同 dedupe_key 再次调用：仍清晰返回 pending_capacity 而不落 duplicate 盲等
+  const stillFull = await endpoint.invoke("napcat_file_bundle_send", spec, {});
+  assert.equal(stillFull.status, "pending_capacity");
+  assert.equal(stillFull.stage, "prepared");
+  assert.equal(notices.length, 0);
+
+  // 腾出余量后同 dedupe_key 再次调用：当场推进成 announced
+  fileCount = 1495;
+  const resumed = await endpoint.invoke("napcat_file_bundle_send", spec, {});
+  assert.equal(resumed.status, "announced");
+  assert.equal(resumed.stage, "announced");
+  assert.equal(resumed.bundle_id, first.bundle_id);
+  assert.equal(notices.length, 1);
+});

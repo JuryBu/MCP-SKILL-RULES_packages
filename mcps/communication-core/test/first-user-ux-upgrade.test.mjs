@@ -82,6 +82,14 @@ function makeMemoryTransportHub({ bundleEnabled = true } = {}) {
       raw.sendBundle = async (input, options) => {
         let localCopies = [];
         if (input.op === "message") {
+          if (stats.preSendUnconfirmedOnce) {
+            stats.preSendUnconfirmedOnce = false;
+            const err = new Error("transport busy before send");
+            err.code = "relay_transport_unconfirmed";
+            err.outcomeUnknown = false;
+            err.details = { request_sent: false, lane: "machine_bundle", outcome_unknown: false };
+            throw err;
+          }
           if (stats.pendingCapacityOnce) {
             stats.pendingCapacityOnce = false;
             return {
@@ -1375,4 +1383,24 @@ test("11. 跨机单对话 get_status 含冗长 model_observation 时自动瘦身
   assert.equal(statusRes.model_observation?.last_invocation?.catalog_model_id, "gemini-4-neon-xhigh");
   assert.equal(statusRes.model_observation?.last_invocation?.catalog_label, "Gemini 4 Neon (XHigh)");
   assert.equal(statusRes.model_observation?.last_invocation?.step_index, 20379);
+});
+
+test("12. 发送前 relay_transport_unconfirmed(request_sent:false) 保持 prepared 自动退避重试，不盲落 unknown", async t => {
+  const lab = await createTwoMachineLab(t, { bundleEnabled: true, trustSourceIdentity: true });
+  const clientA = await lab.connect(lab.nodeA, lab.nodeA.sharedToken);
+  const caller = { machine_id: "dev", host: "antigravity", surface: "desktop", conversation_id: "ag-dev-1" };
+  const target = { machine_id: "train", host: "antigravity", surface: "desktop", conversation_id: "ag-train-1" };
+
+  lab.hub.stats.preSendUnconfirmedOnce = true;
+  const longText = "长文退避测试_".repeat(320);
+  const sent = await callOk(clientA, "send_message", { caller, target, text: longText, dedupe_key: "pre-send-unconfirmed-retry" });
+  await lab.nodeA.service.core.drain();
+  const d1 = lab.nodeA.service.core.store.getDelivery(sent.delivery.delivery_id);
+  assert.equal(d1.status, "prepared", "pre-send unconfirmed error must stay prepared rather than unknown");
+  assert.equal(d1.error?.code, "relay_transport_busy");
+
+  await delay(3100);
+  await lab.pump(() => lab.nodeA.service.core.store.getDelivery(sent.delivery.delivery_id)?.status === "accepted");
+  const obs = lab.nodeA.service.core.result(sent.message.message_id).remote_delivery;
+  assert.equal(obs.relay_stage, "accepted");
 });

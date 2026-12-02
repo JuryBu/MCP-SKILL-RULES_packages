@@ -214,25 +214,32 @@ export async function createFileBundleOneBot({
     return parseFileList(await rootFilesRaw(route, signal, count));
   }
 
+  async function fetchScopedFolderIndex(route, signal, folderId) {
+    const indexCount = Math.min(fileCountLimit, folderIndexPageSize);
+    const rawIndex = await rootFilesRaw(route, signal, indexCount);
+    if (!Array.isArray(rawIndex?.folders) || rawIndex.folders.length > fileCountLimit) {
+      issue("RELAY_FILE_FOLDER_UNVERIFIED", "群文件目录索引的单页范围异常");
+    }
+    let folders = rawIndex.folders;
+    let rawRoot = rawIndex;
+    if (indexCount < fileCountLimit && !folders.some((folder) => folder?.folder_id === folderId)) {
+      const rawFull = await rootFilesRaw(route, signal, fileCountLimit);
+      if (!Array.isArray(rawFull?.folders) || rawFull.folders.length > fileCountLimit) {
+        issue("RELAY_FILE_FOLDER_UNVERIFIED", "群文件目录索引异常");
+      }
+      folders = Array.isArray(rawFull.files) && rawFull.files.length > folderIndexPageSize
+        ? dedupeIdenticalFolders(rawFull.folders) : rawFull.folders;
+      rawRoot = rawFull;
+    }
+    return { rawRoot, folders };
+  }
+
   async function scopedFiles(route, signal, rootListing) {
     const folderId = pinnedFolderId(route);
     if (!folderId) return rootListing ?? await rootFiles(route, signal);
-    const indexCount = Math.min(fileCountLimit, folderIndexPageSize);
     let folders = rootListing?.folders;
     if (!Array.isArray(folders)) {
-      const rawIndex = await rootFilesRaw(route, signal, indexCount);
-      if (!Array.isArray(rawIndex?.folders) || rawIndex.folders.length > fileCountLimit) {
-        issue("RELAY_FILE_FOLDER_UNVERIFIED", "群文件目录索引的单页范围异常");
-      }
-      folders = rawIndex.folders;
-      if (indexCount < fileCountLimit && !folders.some((folder) => folder?.folder_id === folderId)) {
-        const rawFull = await rootFilesRaw(route, signal, fileCountLimit);
-        if (!Array.isArray(rawFull?.folders) || rawFull.folders.length > fileCountLimit) {
-          issue("RELAY_FILE_FOLDER_UNVERIFIED", "群文件目录索引异常");
-        }
-        folders = Array.isArray(rawFull.files) && rawFull.files.length > folderIndexPageSize
-          ? dedupeIdenticalFolders(rawFull.folders) : rawFull.folders;
-      }
+      ({ folders } = await fetchScopedFolderIndex(route, signal, folderId));
     }
     const matches = Array.isArray(folders) ? folders.filter((folder) => folder?.folder_id === folderId) : [];
     const expectedFileCount = unsigned(matches[0]?.total_file_count);
@@ -263,22 +270,11 @@ export async function createFileBundleOneBot({
         usedBytes = isCompleteRoot(rootListing, fileCount)
           ? unsigned(rootListing.identities.reduce((sum, file) => sum + file.bytes, 0)) : null;
       } else {
-        const rawRoot = await rootFilesRaw(route, signal);
-        const scoped = await scopedFiles(route, signal);
-        if (hasUnverifiedOtherFolders(rawRoot?.folders, scoped.folderId)
-          || !hasConsistentScopedFolder(rawRoot?.folders, route, scoped.folderId)) {
+        const { rawRoot, folders } = await fetchScopedFolderIndex(route, signal, folderId);
+        const scoped = await scopedFiles(route, signal, { folders });
+        if (hasUnverifiedOtherFolders(folders, scoped.folderId)
+          || !hasConsistentScopedFolder(folders, route, scoped.folderId)) {
           usedBytes = null;
-        } else if (Array.isArray(rawRoot?.files) && rawRoot.files.length <= fileCountLimit) {
-          const rootListing = parseFileList(rawRoot);
-          const combined = completeScopedInventory(rootListing, scoped, fileCount);
-          if (combined) {
-            usedBytes = unsigned(combined.reduce((sum, file) => sum + file.bytes, 0));
-          } else {
-            const merged = new Map();
-            for (const f of rootListing.identities) merged.set(f.id, f);
-            for (const f of scoped.identities) merged.set(f.id, f);
-            usedBytes = unsigned([...merged.values()].reduce((sum, file) => sum + file.bytes, 0));
-          }
         } else {
           const loose = parseLooseRootInventory(rawRoot);
           if (!loose) {
@@ -438,14 +434,15 @@ export async function createFileBundleOneBot({
         ? { name: file.name, uploaderId: file.uploaderId, bytes: file.bytes, busId: file.busId }
         : file)).sort());
     }
-    if (pinnedFolderId(route)) {
+    const scopedFolderId = pinnedFolderId(route);
+    if (scopedFolderId) {
       async function inspectSharedInventory() {
-        const rawRoot = await rootFilesRaw(route, signal);
-        if (!Array.isArray(rawRoot?.files) || !Array.isArray(rawRoot?.folders)) return null;
+        const { rawRoot, folders } = await fetchScopedFolderIndex(route, signal, scopedFolderId);
+        if (!Array.isArray(rawRoot?.files) || !Array.isArray(folders)) return null;
         if (rawRoot.files.some((raw) => raw?.file_id === fileId)) return false;
-        const scoped = await scopedFiles(route, signal);
-        if (hasUnverifiedOtherFolders(rawRoot.folders, scoped.folderId)
-          || !hasConsistentScopedFolder(rawRoot.folders, route, scoped.folderId)) return null;
+        const scoped = await scopedFiles(route, signal, { folders });
+        if (hasUnverifiedOtherFolders(folders, scoped.folderId)
+          || !hasConsistentScopedFolder(folders, route, scoped.folderId)) return null;
         if (scoped.all.some((raw) => raw?.file_id === fileId)) return false;
         if (candidate && (scoped.identities.some((file) => file.uploaderId === candidate.uploaderId
           && file.name === candidate.name && file.bytes === candidate.bytes)
@@ -453,7 +450,7 @@ export async function createFileBundleOneBot({
         await checked(route, "quota", signal);
         const raw = await callGroupFiles(route, "quota", "get_group_file_system_info", { group_id: route.groupId }, signal);
         if (rawRoot.files.length <= fileCountLimit) {
-          const rootListing = parseFileList(rawRoot);
+          const rootListing = parseFileList({ ...rawRoot, folders });
           const complete = completeScopedInventory(rootListing, scoped, unsigned(raw?.file_count));
           if (complete) return complete;
         }

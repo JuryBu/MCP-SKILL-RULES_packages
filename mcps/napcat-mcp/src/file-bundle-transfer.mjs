@@ -262,7 +262,13 @@ export async function createRelayFileTransfer({ localMachine, journal, workRoot,
           signal?.throwIfAborted();
           reason = error?.code ?? "quota_unknown";
         }
-        return reason ? { status: "not_sent", reason, state } : announce(recent);
+        if (reason) {
+          if (recent.value.blockedReason !== reason) {
+            await transition(recent, { blockedReason: reason }).catch(() => {});
+          }
+          return { status: "not_sent", reason, state };
+        }
+        return announce(recent);
       }, signal);
     }
     if (state === "announced" || state === "uploading") {

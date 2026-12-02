@@ -62,6 +62,7 @@ const ADAPTER_ERROR_MESSAGES = {
   rate_limited: "适配器暂时受到请求限制",
   relay_rate_limited: "跨机中继暂时达到频率限制，已保留原消息自动退避重试",
   pending_capacity: "跨机文件包中继队列暂满，已保留原消息自动退避重试",
+  relay_transport_busy: "跨机中继通道暂时繁忙，已确认尚未发出并自动退避重试",
   relay_frame_too_large: "跨机消息超出文本单帧长度上限且未启用文件包通道，已确认尚未发出",
   bundle_transport_unavailable: "跨机文件包通道未启用，无法发送附件或超长正文，已确认尚未发出",
   relay_file_route_denied: "跨机文件包路线未获授权，已确认尚未发出",
@@ -1736,7 +1737,7 @@ export class CommunicationCore {
       });
     } catch (error) {
       const code = error instanceof CoreError ? error.code : "prepare_failed";
-      const transient = code === "target_not_found" || code === "pending_capacity" || code === "relay_rate_limited";
+      const transient = code === "target_not_found" || code === "pending_capacity" || code === "relay_rate_limited" || code === "relay_transport_busy";
       return { outcome: transient ? "retry" : "failed", ...(transient ? {} : { permanent: true }), retry_after_ms: transient ? 3000 : 0, error: code };
     }
 
@@ -2186,9 +2187,15 @@ export class CommunicationCore {
       controller.signal.addEventListener("abort", onAbort, { once: true });
     });
     const attachmentCount = method === "deliver" && Array.isArray(message?.envelope?.attachment_refs) ? message.envelope.attachment_refs.length : 0;
+    const isLongRelayText = method === "deliver"
+      && delivery?.target_snapshot?.adapter_id === "core-remote-relay"
+      && typeof message?.envelope?.text === "string"
+      && message.envelope.text.length > 1000;
     const effectiveTimeoutMs = attachmentCount > 0
       ? Math.max(this.deliveryTimeoutMs, Math.min(1600000, this.deliveryTimeoutMs + attachmentCount * 48000))
-      : this.deliveryTimeoutMs;
+      : isLongRelayText
+        ? Math.max(this.deliveryTimeoutMs, 35000)
+        : this.deliveryTimeoutMs;
     const timer = setTimeout(() => controller.abort({ code: "delivery_timeout" }), effectiveTimeoutMs);
     try {
       let returned;

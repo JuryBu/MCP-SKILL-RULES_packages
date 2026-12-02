@@ -177,7 +177,13 @@ export async function createFileBundleEndpoint({
       fault("RELAY_FILE_ID_CONFLICT", "同一去重编号已用于内容或目标不同的一笔文件传输");
     }
     const existing = await runtime.lookupOutgoing(transferId);
-    if (existing) return status(existing, null, true);
+    if (existing) {
+      if (existing.state === "prepared") {
+        const retried = await runtime.advance(transferId, context);
+        return status(await runtime.lookupOutgoing(transferId), retried, false);
+      }
+      return status(existing, null, true);
+    }
     const directory = await fs.mkdtemp(path.join(envelopes, "body-"));
     const filePath = path.join(directory, bodyName);
     let written = false;

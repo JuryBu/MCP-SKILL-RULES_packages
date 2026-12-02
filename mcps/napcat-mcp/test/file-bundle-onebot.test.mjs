@@ -580,10 +580,11 @@ test("NTQQ 每次拉专属目录重签随机 file_id 且 root(1500) 返回重复
   };
 
   const adapter = await sample.adapter();
-  // 1) readQuota 不撞 root(1500) 重复目录项
+  // 1) readQuota 仅走 file_count=3 小页索引，绝不触发卡死 >30s 的 root(1500) 全量扫描
   const quota = await adapter.readQuota(sharedRoute);
   assert.equal(quota.fileCount, 1500);
-  assert.equal(quota.usedBytes, 1886 * 100 + 5 * 320);
+  assert.equal(quota.usedBytes, 2 * 100 + 5 * 320);
+  assert.equal(sample.queries.filter((entry) => entry.action === "get_group_root_files" && entry.file_count > 3).length, 0);
 
   // 2) ensureSpace 在随机 file_id 漂移下仍精准回收 3 个过期旧包（1500 -> 1497），inspectAbsence 两次快照不因随机 file_id 失败
   const limits = { maxUploads: 1500, maxUploadBytes: 16 * 1024 * 1024, reserveFiles: 2, retentionMs: 3_600_000, cleanupBatch: 4 };
@@ -624,4 +625,81 @@ test("NTQQ 每次拉专属目录重签随机 file_id 且 root(1500) 返回重复
   sample.settings.folders = [{ folder_id: "/other-unverified", folder_name: "unknown" }];
   assert.equal((await adapter.readQuota(sharedRoute)).usedBytes, null);
   assert.equal(await adapter.inspectAbsence(sharedRoute, "any-id", { candidate: { name: "gone.ncp", bytes: 1, uploaderId: route.selfQqId } }), null);
+  // 全程 readQuota + ensureSpace + inspectAbsence 均零次触发大页 root(1500)
+  assert.equal(sample.queries.filter((entry) => entry.action === "get_group_root_files" && entry.file_count > 3).length, 0);
+});
+
+test("共用训练群回归：file_count=1498 且大页 root(>3) 不可用时，默认配额 3000/10m 零饥饿且全链路不触碰大页", async (context) => {
+  const sample = await fixture(context);
+  sample.settings.folderId = "/relay-board-v1";
+  sample.settings.reportZeroBytes = true;
+  sample.settings.capacity = 10000;
+  const sharedRoute = {
+    ...route,
+    legacyTrainingCoexistence: true,
+    fileBundleFolderId: sample.settings.folderId,
+    fileBundleFolderName: sample.settings.folderName,
+  };
+  let serverFileCount = 1498;
+  const recentOwned = {
+    file_id: "owned-11m-ago",
+    file_name: "ncr-recent-11m.ncp",
+    file_size: 400,
+    uploader: route.selfQqId,
+    busid: 102,
+  };
+  sample.scopedFiles.push(recentOwned);
+  await sample.remember(recentOwned, { originalRoute: sharedRoute, age: 11 * 60 * 1000 });
+  sample.settings.beforeCall = (action, params) => {
+    if (action === "get_group_file_system_info") {
+      return {
+        file_count: serverFileCount,
+        limit_count: 10000,
+        used_space: 0,
+        total_space: 10_737_418_240,
+      };
+    }
+    if (action === "get_group_root_files") {
+      if ((params.file_count ?? 0) > 3) {
+        throw Object.assign(new Error("simulated NTQQ >30s hang on large root listing"), { code: "ONEBOT_TIMEOUT" });
+      }
+      return {
+        files: [{ file_id: "legacy-top-1", file_name: "old.txt", file_size: 120, uploader: route.peerQqId }],
+        folders: [{
+          group_id: route.groupId,
+          folder_id: sample.settings.folderId,
+          folder_name: sample.settings.folderName,
+          total_file_count: sample.scopedFiles.length,
+        }],
+      };
+    }
+    if (action === "delete_group_file") {
+      serverFileCount -= 1;
+      const idx = sample.scopedFiles.findIndex((file) => file.file_id === params.file_id);
+      if (idx >= 0) sample.scopedFiles.splice(idx, 1);
+      return {};
+    }
+    return undefined;
+  };
+  const adapter = await sample.adapter();
+  // 默认策略：maxUploads=3000、retentionMs=10m，file_count=1498 直接具备 headroom 绝不饥饿
+  const defaultCap = createFileBundleCapacity({
+    localMachine: "development",
+    journal: sample.journal,
+    provider: adapter,
+    routeAuthorized: sample.routeAuthorized,
+    limits: { maxUploads: 3000, maxUploadBytes: 16 * 1024 * 1024 },
+    now: () => epoch,
+  });
+  const plenty = await defaultCap.ensureSpace({ bytes: 512 }, sharedRoute);
+  assert.equal(plenty.status, "ready");
+  assert.equal(plenty.headroom, true);
+  assert.equal(plenty.reclaimed.length, 0);
+  // 推至 3000 上限时，11 分钟前已收妥旧包即刻按默认 10m retentionMs 自动回收，且 inspectAbsence 零次触碰大页 root(>3)
+  serverFileCount = 3000;
+  const reclaimed = await defaultCap.ensureSpace({ bytes: 512 }, sharedRoute);
+  assert.equal(reclaimed.status, "ready");
+  assert.equal(reclaimed.reclaimed.length, 1);
+  assert.equal(serverFileCount, 2999);
+  assert.equal(sample.queries.filter((entry) => entry.action === "get_group_root_files" && entry.file_count > 3).length, 0);
 });

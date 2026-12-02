@@ -21,7 +21,7 @@ function exact(left, right, scoped = false) {
 }
 
 export function createFileBundleCapacity({ journal, localMachine, provider, routeAuthorized, limits, now = Date.now }) {
-  const protection = { retentionMs: limits?.retentionMs ?? 60 * 60 * 1000 };
+  const protection = { retentionMs: limits?.retentionMs ?? 10 * 60 * 1000 };
 
   async function view(groupId, options) {
     const records = [];
