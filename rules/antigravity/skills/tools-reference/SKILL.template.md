@@ -16,9 +16,12 @@ description: >-
 
 1. **网关与本地门面拓扑**：`exa`、`memory-store`、`sandbox`、`sequential-thinking`、`web-fetcher` 经本机 HTTP 网关 `http://127.0.0.1:14588/<endpoint>/mcp` 接入；`communication-core` 经本地 Node stdio 薄门面（`broker-stdio.mjs` + `COMMUNICATION_CORE_FACADE_REGISTRY`）接入（均配于 `C:/Users/<USER>/.gemini/config/mcp_config.json`）。
 2. **Lazy Loading 与防嵌套参数 `null` 退化**：首调 MCP 工具或传非默认参数前，先 `read_file` 查 `C:/Users/<USER>/.gemini/antigravity/mcp/<serverName>/<toolName>.json` 核字段枚举（`ServerName` 不进 `Arguments`；未用可选字段省略，仅 Schema 标 `type:"null"` 时可传 `null`）。传嵌套对象（如 `caller`/`origin`/`target`）伴多行长文时，单次内联控 `<= 1,000` 字（`<= 2.5 KB`）且避免同拍混发多笔同类调用，防宿主流式解析退化为 `null` 触发 `invalid_input`（长件写盘传路径，遇退化拆拍缩文后复用原 `dedupe_key` 重试）。
-3. **宿主 `call_mcp_tool` `10 KiB` 自动落盘（非故障）**：返回超 `10,240 B` 会无损落盘 `brain/<id>/.system_generated/steps/<n>/output.txt`。策略：① 源头尽量控 `< 9 KB`（大结果写 `scratch/*.json`，查询传 `summary`/`compact`）；② 落盘后 `<= 45 KiB`（`46,080 B`）用 `read_file` 1 次读全，更大按 `ByteOffset=0/46080/...` 同轮并发拉齐或交子代理，不误判截断重跑也不串行翻页。
-4. **显式身份与后台短轮询**：共享网关无隐式当前对话——对话工具必传显式 `conversationId`；持久资源（`sandbox_session`/`sandbox_launch`/`web_interact`/`sandbox_council` 等）全程传同一显式 `ownerId`。后台任务持原 `taskId` 用 `waitSeconds=30～45` 短轮询（不传 `>= 60s`；通用查/取消用 `memory-store` 的 `background_task_status`/`background_task_cancel`）。
-5. **Windows PowerShell 5.1 与 Python 3.9 四大避坑**：
+3. **重启抢跑掉 MCP 的热缓存黏滞与静置自愈（Antigravity 2.0 实证）**：
+   - **现象与机理**：宿主自动更新或服务端重启瞬间，若挂着后台定时任务的对话在启动 `2～3s` 内抢跑恢复、撞上外部 MCP 尚未连完的空窗，会缺失 `<mcp_servers>` 与 `call_mcp_tool`（调任意外部 MCP 报 `unknown tool: "call_mcp_tool"`）；若此后短间隔持续被唤醒并不断命中 Prompt Cache（热缓存保鲜），客户端不会重写系统提示词前缀，从而把「无 MCP 工具表」状态黏住十几分钟。
+   - **无痛自愈与边界**：确认底层 MCP 服务本身正常后，**无需重启 Antigravity、无需重开对话也无需找刷新按钮——将该对话静置约 `6～7` 分钟让 Prompt Cache 自然过期，再发一条消息触发前缀重建，全部已连上的外部 MCP 会自动动态挂回**。注意此法仅适用于原本已配置且服务端已就绪的 MCP 重启抢跑空窗；若是修改硬盘 `mcp_config.json` 新增或切换 MCP，仍须完整重开软件（或使用已证可用的单服务刷新入口）。
+4. **宿主 `call_mcp_tool` `10 KiB` 自动落盘（非故障）**：返回超 `10,240 B` 会无损落盘 `brain/<id>/.system_generated/steps/<n>/output.txt`。策略：① 源头尽量控 `< 9 KB`（大结果写 `scratch/*.json`，查询传 `summary`/`compact`）；② 落盘后 `<= 45 KiB`（`46,080 B`）用 `read_file` 1 次读全，更大按 `ByteOffset=0/46080/...` 同轮并发拉齐或交子代理，不误判截断重跑也不串行翻页。
+5. **显式身份与后台短轮询**：共享网关无隐式当前对话——对话工具必传显式 `conversationId`；持久资源（`sandbox_session`/`sandbox_launch`/`web_interact`/`sandbox_council` 等）全程传同一显式 `ownerId`。后台任务持原 `taskId` 用 `waitSeconds=30～45` 短轮询（不传 `>= 60s`；通用查/取消用 `memory-store` 的 `background_task_status`/`background_task_cancel`）。
+6. **Windows PowerShell 5.1 与 Python 3.9 四大避坑**：
    - **中文管道乱码与引号吞噬**：PS 5.1 避免单行 `python -c`/`node -e` 多层嵌引号或裸写 `$`；管道向 `python -` 传中文前先设 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`，或直接传 `sandbox_exec(language="python", code=...)` / 写 `scratch/*.py`；
    - **Python 3.9 `.pth` 崩坏**：若本机 `site-packages` 含 GBK `.pth`，传 `-X utf8` 或 `PYTHONUTF8=1` 会直接 `UnicodeDecodeError` 崩溃！纯标准库用 `python -S`，需三方库保 `PYTHONUTF8=0` 且代码中用 `sys.stdout.reconfigure(encoding='utf-8')` 和 `open(..., encoding='utf-8')`；
    - **Python 3.9 `f-string`**：`{...}` 内不能出现反斜杠 `\`，先抽成变量再插值；
