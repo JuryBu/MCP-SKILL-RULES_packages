@@ -36,10 +36,14 @@
 |---|---|---|
 | 状态与轮询 | `wechat_status`、`wechat_poll*` | 检查各层状态，手动或后台轮询 |
 | 订阅与事件 | `wechat_subscriptions_*`、`wechat_events_*`、`wechat_wake_info` | M:N 建链、独立读取与精确 ACK |
-| 局部上下文 | `wechat_message_context_read` | 按 subscription 与消息锚点只读恢复同会话入站/主人出站局部上下文 |
+| 局部上下文 | `wechat_message_context_read` | 按发送时间只读恢复同订阅会话的局部上下文、手机同步历史与合并转发摘要 |
 | Outbound 治理 | `outbound_prepare/approve/status/recover/verify`、`wechat_outbound_capabilities` | 草稿审批、状态恢复和严格数据库确认 |
 | 附件 | `wechat_attachment_*`、`wechat_read_attachments`、`wechat_read_image`、`wechat_capture_visible_image_preview` | 精确下载、图片/PDF/Office 可视读取、人工辅助视窗预览、上传草稿、受控执行与数据库确认 |
 | 腾讯文档 | `tdocs_*`、`tdocs_monitor_*` | 高频读、官方完整能力入口、allowlist 监视、M:N 批次投递与精确 ACK |
+
+上下文按源记录的发送时间排列，同秒用本地消息编号固定次序；编号同时限制续读使用的源快照，不能当发送时间。默认能看到已识别的手机同步历史，方向不能判定时仍为 `unknown`；显式填方向就严格筛选。这不产生新投递或提醒。合并转发返回有数量和字符预算的条目，区分文字、原显示时间、发送者及附件清单；内嵌附件没有经过源实体校验，不签发下载引用。旧版续读游标若使用不同的排序，应从同一锚点重新读取第一页。
+
+腾讯文档的 `tdocs_list_nodes` 用 `space_id` 选空间；只在令牌能看见唯一、完整的空间时可省略，旧 `parent_id/page` 用法不变。`tdocs_search` 保留 `pattern/page`，续读可把官方返回的 `next`（数字或数字字符串）直接传为 `offset`。默认按标题搜索，也包括令牌可见的个人文档；只查空间时传 `only_space=true`，会员允许时可显式搜正文。
 
 当前源码包含默认关闭的 Windows 文字与附件发送后端。文字发送不读取或替换剪贴板：目标标题必须先在本地联系人库唯一，执行器以可见窗口完成导航并由 `SessionDraft` 证明空草稿属于精确微信 username，之后才允许隐藏该窗口，通过有超时的同步窗口字符消息写入和发送；草稿写入、清理以及发送后的消息数据库确认都有明确截止时间。完全不做可见导航的隐藏发送仍未启用，正文也不能超过 512 个 UTF-16 单元。附件的产品首选候选是使用标准 20 字节 `CF_HDROP` 的严格无窗口路径，但当前仍为 `candidate=true/enabled=false`：尚未同时证明隐藏状态下的精确 route 身份、整个执行期可见窗口数为零、复杂剪贴板语义恢复和接收端真实可下载。当前执行器仅提供标准 `#32770` 文件选择器这一低打扰回退，以控件身份填写一个已校验的普通文件路径且不替换剪贴板；复杂 OLE、多 TYMED、延迟渲染和 helper 退出后的剪贴板恢复均未获证明，因此不会启用隐藏附件路径。附件开关与文字总开关独立；任一开关缺失、损坏或非布尔时均保持关闭。
 

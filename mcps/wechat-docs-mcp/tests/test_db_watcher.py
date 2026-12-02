@@ -177,6 +177,25 @@ class DbWatcherTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_phone_synced_peer_history_creates_no_delivery_or_wake(self) -> None:
+        self.watcher.poll_and_ingest()
+        connection = sqlite3.connect(self.ledger.path)
+        try:
+            tables = ("events", "event_deliveries", "subscription_wakes")
+            before = [connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in tables]
+            _insert_msg(
+                self.decrypted_dir / "message" / "message_0.db",
+                "wxid_test", 2, "synthetic imported old message",
+                status=0, origin_source=3, real_sender_id=1,
+            )
+            observations, complete = self.watcher.poll_and_ingest()
+            assert complete and len(observations) == 1
+            assert observations[0].payload["direction"] == "unknown"
+            after = [connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in tables]
+            assert after == [before[0] + 1, before[1], before[2]]
+        finally:
+            connection.close()
+
     def test_synced_owner_message_is_outbound_without_delivery(self) -> None:
         self.watcher.poll_and_ingest()
         connection = sqlite3.connect(self.ledger.path)

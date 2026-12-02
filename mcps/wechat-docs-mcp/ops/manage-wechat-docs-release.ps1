@@ -15,6 +15,8 @@ param(
   [int]$ExpectedToolCount = 51,
   [ValidateRange(6, 7)]
   [int]$ExpectedSchemaVersion = 7,
+  [ValidatePattern('^\d+\.\d+\.\d+$')]
+  [string]$ExpectedPackageVersion,
   [string]$ProtectedEndpoint = "napcat",
   [int]$ExpectedProtectedToolCount = 0,
   [string]$BrokerBaseUrl = "http://127.0.0.1:14588",
@@ -26,6 +28,7 @@ param(
   [switch]$ConfirmProductionActivation,
   [switch]$FailBeforePollStart,
   [string]$DrillPackageRoot,
+  [switch]$DrillSameSchemaRollback,
   [string]$BrokerStatePath = $env:CODEX_MCP_BROKER_STATE,
   [switch]$SkipSupervisorCheck,
   [switch]$ConfirmTrafficQuiesced
@@ -222,14 +225,14 @@ function Get-EndpointStartupTimeoutKey {
 }
 
 function Assert-CandidatePackage {
-  param($PackageInfo)
+  param($PackageInfo, [string]$PackageVersion)
   if ($PackageInfo.inside_release -ne $true -or [int]$PackageInfo.tool_count -ne $ExpectedToolCount) {
     throw "Candidate package does not resolve from the final release path with the expected tools"
   }
   if ([int]$PackageInfo.ledger_schema_version -ne $ExpectedSchemaVersion) {
     throw "Candidate ledger schema $($PackageInfo.ledger_schema_version) does not match expected schema $ExpectedSchemaVersion"
   }
-  $ExpectedVersion = $(if ($ExpectedSchemaVersion -eq 7) { "0.8.0" } else { "0.7.0" })
+  $ExpectedVersion = $(if ($PackageVersion) { $PackageVersion } elseif ($ExpectedSchemaVersion -eq 7) { "0.8.0" } else { "0.7.0" })
   if ($PackageInfo.package_version -cne $ExpectedVersion) {
     throw "Candidate package version $($PackageInfo.package_version) does not match $ExpectedVersion"
   }
@@ -758,7 +761,7 @@ function Invoke-ReleaseSwitch {
   $TargetSchema = $FixtureTargetSchema
   if ($Mode -eq "Http") {
     $PackageInfo = Get-CandidatePackageInfo -PythonPath $SwitchProbePython -ReleasePath $CandidatePath
-    Assert-CandidatePackage -PackageInfo $PackageInfo
+    Assert-CandidatePackage -PackageInfo $PackageInfo -PackageVersion $ExpectedPackageVersion
     $TargetSchema = [int]$PackageInfo.ledger_schema_version
   }
   if ($TargetSchema -notin @(6, 7)) { throw "Unsupported candidate ledger schema: $TargetSchema" }

@@ -369,6 +369,116 @@ def _full_slice(fixture: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _insert_synthetic_history(
+    fixture: dict[str, Any],
+    local_id: int,
+    occurred_at: int,
+    content: str,
+    *,
+    local_type: int = 1,
+    origin_source: int = 3,
+) -> None:
+    db_path = fixture["decrypted"] / "message" / "message_0.db"
+    table = _message_table(ROUTE_USERNAME)
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute(
+            f"INSERT INTO [{table}] VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (local_id, 10_000 + local_id, local_type, local_id, 1, occurred_at, 0, origin_source, "", content, 0, 0),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_default_phone_sync_history_does_not_widen_explicit_directions(
+    context_fixture: dict[str, Any],
+) -> None:
+    _insert_synthetic_history(context_fixture, 30, 1_700_000_002, "Imported older message")
+    _insert_synthetic_history(context_fixture, 31, 1_700_000_003, "Unrelated unresolved source", origin_source=0)
+    original = _ledger_state(context_fixture["ledger"])
+    reader = context_fixture["reader"]
+    args = {"anchor_event_id": context_fixture["event_id"], "before": 3, "after": 3}
+    default = reader.read(SUBSCRIPTION_ID, **args)
+    assert [item["local_id"] for item in default["messages"]][:4] == [1, 2, 30, 3]
+    imported = next(item for item in default["messages"] if item["local_id"] == 30)
+    assert imported["direction"] == "unknown"
+    assert imported["message_source"] == "wechat_phone_sync"
+    assert imported["event_id"] is None
+    assert all(item["local_id"] != 31 for item in default["messages"])
+    ordinary = reader.read(SUBSCRIPTION_ID, **args, include_directions=["inbound", "outbound"])
+    assert not {30, 31}.intersection(item["local_id"] for item in ordinary["messages"])
+    unknown = reader.read(SUBSCRIPTION_ID, **args, include_directions=["unknown"])
+    assert [item["local_id"] for item in unknown["messages"]] == [30, 31]
+    assert _ledger_state(context_fixture["ledger"]) == original
+
+
+def test_sync_time_range_continuation_uses_cutoff_and_rejects_legacy_order(
+    context_fixture: dict[str, Any],
+) -> None:
+    _insert_synthetic_history(context_fixture, 40, 1_700_000_002, "Synchronized before anchor")
+    _insert_synthetic_history(context_fixture, 41, 1_700_000_003, "Same time after anchor")
+    reader = context_fixture["reader"]
+    nearby = reader.read(
+        SUBSCRIPTION_ID, anchor_event_id=context_fixture["event_id"], before=1, after=1,
+    )
+    assert [row["local_id"] for row in nearby["messages"]] == [40, 3, 41]
+    assert nearby["source_order"] == "source_time_then_local_id_ascending"
+    range_args = {
+        "start_anchor": nearby["messages"][0]["message_ref"],
+        "end_anchor": context_fixture["event_id"],
+        "max_messages": 1,
+    }
+    first = reader.read(SUBSCRIPTION_ID, **range_args)
+    assert [item["local_id"] for item in first["messages"]] == [40]
+    assert first["source_cutoff_local_id"] == 41
+    _insert_synthetic_history(context_fixture, 42, 1_700_000_002, "Added beyond frozen cutoff")
+    second = reader.read(SUBSCRIPTION_ID, **range_args, continuation_cursor=first["continuation_cursor"])
+    assert [item["local_id"] for item in second["messages"]] == [3]
+    assert second["remaining_count"] == 0
+    codec = context_fixture["codec"]
+    old_claims = codec.decode_cursor(first["continuation_cursor"])
+    old_claims.pop("context_query_version")
+    legacy = codec.encode_cursor(old_claims)
+    with pytest.raises(LedgerError) as error:
+        reader.read(SUBSCRIPTION_ID, **range_args, continuation_cursor=legacy)
+    assert error.value.code == "CONTEXT_CURSOR_MISMATCH"
+
+
+def test_forwarded_record_reads_text_and_names_without_nested_attachment_refs(
+    context_fixture: dict[str, Any],
+) -> None:
+    card = (
+        "<msg><appmsg><type>19</type><title>Shared chat</title><recorditem><![CDATA["
+        "<recordinfo><datalist>"
+        '<dataitem datatype="1"><sourcename>Test colleague</sourcename>'
+        "<sourcetime>2025-01-03 08:30</sourcetime><datadesc>Synthetic forwarded text</datadesc></dataitem>"
+        '<dataitem datatype="2"><sourcename>Test colleague</sourcename><datatitle>demo.png</datatitle></dataitem>'
+        '<dataitem datatype="8"><datatitle>demo.pdf</datatitle><datafmt>pdf</datafmt></dataitem>'
+        "</datalist></recordinfo>]]></recorditem></appmsg></msg>"
+    )
+    _insert_synthetic_history(context_fixture, 32, 1_700_000_003, card, local_type=49)
+    reader = context_fixture["reader"]
+    args = {"anchor_event_id": context_fixture["event_id"], "before": 0, "after": 1}
+    original = _ledger_state(context_fixture["ledger"])
+    result = reader.read(SUBSCRIPTION_ID, **args)
+    message = result["messages"][-1]
+    assert message["visible_text"] == "Shared chat"
+    record = message["forwarded_record"]
+    assert [row["kind"] for row in record["items"]] == ["text", "image", "file"]
+    assert record["items"][0]["source_time"] == "2025-01-03 08:30"
+    assert record["items"][0]["text"] == "Synthetic forwarded text"
+    assert record["items"][2]["filename"] == "demo.pdf"
+    assert record["items"][2]["attachment"] == {"state": "not_located"}
+    assert "attachment_ref" not in json.dumps(record)
+    compact = reader.read(SUBSCRIPTION_ID, **args, max_chars=28)
+    assert compact["used_characters"] <= 28
+    assert compact["messages"][-1]["forwarded_record"]["truncated"] is True
+    text_only = reader.read(SUBSCRIPTION_ID, **args, text_only=True)
+    assert not any("forwarded_record" in item for item in text_only["messages"])
+    assert _ledger_state(context_fixture["ledger"]) == original
+
+
 def test_single_anchor_reads_two_way_context_without_mutating_ledger(
     context_fixture: dict[str, Any],
 ) -> None:

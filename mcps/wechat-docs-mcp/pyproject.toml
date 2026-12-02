@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wechat-docs-mcp"
-version = "0.8.0"
+version = "0.8.1"
 description = "Local governed WeChat and Tencent Docs event bridge for Codex and Antigravity"
 requires-python = ">=3.12,<3.14"
 dependencies = [
@@ -12,6 +12,7 @@ dependencies = [
   "mcp>=2,<3",
   "pillow>=11,<13",
   "pycryptodome>=3.23,<4",
+  "pydantic>=2,<3",
   "pypdfium2>=4.30,<5",
   "zstandard>=0.22,<1",
 ]

@@ -11,10 +11,11 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server import MCPServer
 from mcp.types import CallToolResult
+from pydantic import StrictInt, StrictStr
 
 from .antigravity_bridge_client import AntigravityBridgeClient, BridgeError
 from .antigravity_wakes import AntigravityWakeNotifier, AntigravityWakeWorker
@@ -812,7 +813,12 @@ def wechat_message_context_read(
     max_chars: int = 20_000,
     continuation_cursor: str = "",
 ) -> dict[str, Any]:
-    """Read a bounded two-way message slice for one authorized subscription without changing ACK state."""
+    """Read a bounded, chronological slice for one authorized subscription without changing ACK state.
+
+    Default filters include phone-synced history without asserting its direction.
+    An explicit direction filter is strict. Merged chat cards include a bounded
+    summary; embedded attachments are not direct download references.
+    """
     event_ledger = ledger(read_only=True)
     return message_context_reader(event_ledger).read(
         subscription_id,
@@ -1470,22 +1476,86 @@ async def tdocs_list_spaces() -> dict[str, Any]:
     return await docs_client().call_tool("query_space_list", {})
 
 
+def _tdocs_single_space_id(response: Mapping[str, Any]) -> str:
+    result = response.get("result")
+    if response.get("error") or not isinstance(result, Mapping) or result.get("isError") is True:
+        raise ValueError("TDOCS_SPACE_LOOKUP_FAILED: provide space_id or retry tdocs_list_spaces")
+    payload = result.get("structuredContent")
+    if payload is None:
+        blocks = result.get("content")
+        if isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], Mapping):
+            block = blocks[0]
+            if block.get("type") == "text" and isinstance(block.get("text"), str):
+                try:
+                    payload = json.loads(block["text"])
+                except json.JSONDecodeError:
+                    pass
+    if not isinstance(payload, Mapping) or payload.get("error"):
+        raise ValueError("TDOCS_SPACE_LOOKUP_FAILED: provide space_id or retry tdocs_list_spaces")
+    spaces = payload.get("spaces")
+    if not isinstance(spaces, list) or len(spaces) != 1 or payload.get("has_next") is not False:
+        raise ValueError("TDOCS_SPACE_ID_REQUIRED: use tdocs_list_spaces and specify one space_id")
+    space = spaces[0]
+    space_id = space.get("space_id") if isinstance(space, Mapping) else None
+    if not isinstance(space_id, str) or not space_id.strip():
+        raise ValueError("TDOCS_SPACE_ID_REQUIRED: use tdocs_list_spaces and specify one space_id")
+    return space_id.strip()
+
+
 @mcp.tool()
-async def tdocs_list_nodes(parent_id: str = "", page: int = 0) -> dict[str, Any]:
-    """List Tencent Docs space nodes without modifying content."""
-    arguments: dict[str, Any] = {"num": page}
+async def tdocs_list_nodes(
+    parent_id: str = "", page: int = 0, space_id: str = "",
+) -> dict[str, Any]:
+    """List one Tencent Docs folder or space root, 20 nodes per page from page 0.
+
+    Pass space_id from tdocs_list_spaces. If omitted, it is inferred only when
+    the token sees exactly one space. parent_id and page keep their old meanings.
+    """
+    if page < 0:
+        raise ValueError("TDOCS_PAGE_INVALID: page must be a non-negative integer")
+    client = docs_client()
+    space_id = space_id.strip() or _tdocs_single_space_id(await client.call_tool("query_space_list", {}))
+    arguments: dict[str, Any] = {"space_id": space_id, "num": page}
     if parent_id:
         arguments["parent_id"] = parent_id
-    return await docs_client().call_tool("query_space_node", arguments)
+    return await client.call_tool("query_space_node", arguments)
 
 
 @mcp.tool()
-async def tdocs_search(pattern: str, page: int = 0) -> dict[str, Any]:
-    """Search Tencent Docs titles and content through the official MCP."""
-    return await docs_client().call_tool(
-        "search_space_file",
-        {"pattern": pattern, "queryby": 2, "descending": True, "num": page},
-    )
+async def tdocs_search(
+    pattern: str,
+    page: int = 0,
+    size: int = 20,
+    offset: StrictInt | StrictStr | None = None,
+    search_type: Literal["title", "content", "owner_nick"] = "title",
+    only_space: bool = False,
+) -> dict[str, Any]:
+    """Search Tencent Docs by title, including personal documents by default.
+
+    Legacy callers can pass pattern and zero-based page. For subsequent results
+    pass the official next offset as a number or digit string (with page 0).
+    Use only_space=True to limit results to workspaces. Content search requires
+    the appropriate Tencent Docs membership.
+    """
+    if not pattern.strip():
+        raise ValueError("TDOCS_SEARCH_EMPTY: pattern must not be blank")
+    if isinstance(offset, str) and len(offset) <= 19 and offset.isascii() and offset.isdecimal():
+        offset = int(offset)
+    if page < 0 or not 1 <= size <= 50 or (offset is not None and (type(offset) is not int or page != 0)):
+        raise ValueError("TDOCS_PAGINATION_INVALID: use a non-negative page or integer offset, with size in 1..50")
+    start = page * size if offset is None else offset
+    if not 0 <= start < 2**63:
+        raise ValueError("TDOCS_PAGINATION_INVALID: offset is outside the supported range")
+    arguments: dict[str, Any] = {
+        "search_key": pattern,
+        "from": start,
+        "size": size,
+        "search_type": search_type,
+        "disable_ai_search": True,
+    }
+    if only_space:
+        arguments["only_space"] = True
+    return await docs_client().call_tool("manage.search_file", arguments)
 
 
 @mcp.tool()

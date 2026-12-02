@@ -343,7 +343,7 @@ exit 0
         self.assertTrue(package["inside_release"])
         self.assertEqual(51, package["tool_count"])
         self.assertEqual(7, package["ledger_schema_version"])
-        self.assertEqual("0.8.0", package["package_version"])
+        self.assertEqual("0.8.1", package["package_version"])
         self.assertTrue(package["antigravity_bridge_available"])
         self.assertEqual([], package["missing_bridge_files"])
 
@@ -388,6 +388,11 @@ function Reject-Package($value, [string]$match) {
 $package.antigravity_bridge_available = $false
 Reject-Package $package '*fixed Antigravity bridge files*'
 $package.antigravity_bridge_available = $true
+$package.package_version = '0.8.1'
+Reject-Package $package '*package version*'
+Assert-CandidatePackage -PackageInfo $package -PackageVersion '0.8.1'
+$package.package_version = '0.8.0'
+Assert-CandidatePackage -PackageInfo $package -PackageVersion '0.8.0'
 $package.package_version = '0.7.0'
 Reject-Package $package '*package version*'
 $package.ledger_schema_version = 6
@@ -472,7 +477,10 @@ class ReleaseManagerDrillTests(unittest.TestCase):
                 "5",
                 "-StartupProbeTimeoutSeconds",
                 "25",
+                "-ExpectedPackageVersion",
+                "0.8.1",
                 "-SkipSupervisorCheck",
+                "-DrillSameSchemaRollback",
             ],
             timeout=120,
         )
@@ -505,6 +513,15 @@ class ReleaseManagerDrillTests(unittest.TestCase):
                 "schemaPath": [6, 7, 6, 7],
             },
             summary["hostRollbackFixture"],
+        )
+        self.assertEqual(
+            {
+                "verified": True,
+                "explicitRollback": True,
+                "postActivationEventRetained": True,
+                "schemaPath": [7, 7, 7, 7],
+            },
+            summary["sameSchemaRollbackFixture"],
         )
         for case in summary["successfulCases"]:
             tools = [entry["tool"] for entry in case["toolHistory"]]

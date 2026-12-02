@@ -606,13 +606,14 @@ wheels = [
 
 [[package]]
 name = "wechat-docs-mcp"
-version = "0.8.0"
+version = "0.8.1"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
     { name = "mcp" },
     { name = "pillow" },
     { name = "pycryptodome" },
+    { name = "pydantic" },
     { name = "pypdfium2" },
     { name = "zstandard" },
 ]
@@ -623,6 +624,7 @@ requires-dist = [
     { name = "mcp", specifier = ">=2,<3" },
     { name = "pillow", specifier = ">=11,<13" },
     { name = "pycryptodome", specifier = ">=3.23,<4" },
+    { name = "pydantic", specifier = ">=2,<3" },
     { name = "pypdfium2", specifier = ">=4.30,<5" },
     { name = "zstandard", specifier = ">=0.22,<1" },
 ]

@@ -55,8 +55,13 @@ function New-DrillLayout {
 }
 
 function Invoke-HostRollbackDrill {
-  param([string]$Root)
-  $Layout = New-DrillLayout -CaseRoot (Join-Path $Root "host-rollback") -Shape "v6-schema" -SourceManifestPath $CandidateManifestPath
+  param([string]$Root, [ValidateSet(6, 7)][int]$StartingSchema = 6)
+  $Layout = New-DrillLayout -CaseRoot (Join-Path $Root "host-rollback-v$StartingSchema") -Shape "v6-schema" -SourceManifestPath $CandidateManifestPath
+  if ($StartingSchema -eq 7) {
+    $LedgerPath = Join-Path $Layout.data "state\events.sqlite3"
+    Invoke-FixtureMigration -PythonPath $ProbePython -LedgerPath $LedgerPath -BoundRouteId "route-fixture" -TargetSchema 7
+    Switch-HostLedger -PythonPath $ProbePython -LedgerPath $LedgerPath -TargetSchema 7 | Out-Null
+  }
   $Switch = @{
     Mode = "Fixture"
     SwitchServiceRoot = $Layout.service
@@ -67,7 +72,7 @@ function Invoke-HostRollbackDrill {
     FixtureStatePath = $Layout.fixtureStatePath
   }
   $Upgrade = Invoke-ReleaseSwitch @Switch -SwitchCandidateReleaseId $Layout.candidateReleaseId -SwitchExpectedCurrentReleaseId $Layout.oldReleaseId -FixtureTargetSchema 7
-  $Append = 'import sys; from wechat_docs_mcp.ledger import EventLedger; EventLedger(sys.argv[1]).ingest_event(''route-fixture'', ''after-activation-fixture'', ''text'', {''text'': ''synthetic''})'
+  $Append = 'import sys; from wechat_docs_mcp.ledger import EventLedger; EventLedger(sys.argv[1]).ingest_event(''route-fixture'', ''after-activation-fixture'', ''text'', {''visible_text'': ''synthetic'', ''direction'': ''inbound''})'
   & $ProbePython -B -c $Append $Upgrade.ledgerPath | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "Could not add the fixture post-activation event" }
   $Rollback = Restore-ReleaseSwitch -Context $Upgrade
@@ -75,8 +80,9 @@ function Invoke-HostRollbackDrill {
   $Retained = [int]$Rollback.restoredLedger.events_total -eq ([int]$Upgrade.phaseALedger.events_total + 1) -and [int]$Reupgrade.phaseALedger.events_total -eq [int]$Rollback.restoredLedger.events_total
   $ExplicitRollback = $null
   if ($ExpectedCurrentToolCount -eq $ExpectedToolCount) {
-    $Explicit = Invoke-ReleaseSwitch @Switch -SwitchCandidateReleaseId $Layout.oldReleaseId -SwitchExpectedCurrentReleaseId $Layout.candidateReleaseId -FixtureTargetSchema 6
-    $ExplicitRollback = $Explicit.activationResult.status -eq "activated" -and $Explicit.phaseALedger.host_mode -eq "parked" -and (Test-LedgerTransition $Reupgrade.phaseALedger $Explicit.phaseALedger)
+    $Explicit = Invoke-ReleaseSwitch @Switch -SwitchCandidateReleaseId $Layout.oldReleaseId -SwitchExpectedCurrentReleaseId $Layout.candidateReleaseId -FixtureTargetSchema $StartingSchema
+    $ExpectedHostMode = $(if ($StartingSchema -eq 6) { "parked" } else { "native" })
+    $ExplicitRollback = $Explicit.activationResult.status -eq "activated" -and $Explicit.phaseALedger.host_mode -eq $ExpectedHostMode -and (Test-LedgerTransition $Reupgrade.phaseALedger $Explicit.phaseALedger)
   }
   return [pscustomobject]@{
     verified = $Rollback.verified -and $Rollback.ledgerPreserved -and -not $Rollback.ledgerRestoredExactly -and $Retained -and $Reupgrade.phaseALedger.host_mode -eq "native" -and $ExplicitRollback -ne $false
@@ -93,7 +99,7 @@ function Invoke-Drill {
   if ([string]::IsNullOrWhiteSpace($ProbePython)) { $script:ProbePython = Join-Path $CandidateSourceRoot "env\Scripts\python.exe" }
   if (-not (Test-Path -LiteralPath $ProbePython -PathType Leaf)) { throw "Candidate Python not found: $ProbePython" }
   $CandidatePackageInfo = Get-CandidatePackageInfo -PythonPath $ProbePython -ReleasePath $CandidateSourceRoot
-  Assert-CandidatePackage -PackageInfo $CandidatePackageInfo
+  Assert-CandidatePackage -PackageInfo $CandidatePackageInfo -PackageVersion $ExpectedPackageVersion
   $CandidatePackage = [pscustomobject]@{
     checked = $true
     insideRelease = [bool]$CandidatePackageInfo.inside_release
@@ -155,14 +161,17 @@ function Invoke-Drill {
   $CandidatePackageReady = $CandidatePackage.checked -eq $true -and $CandidatePackage.insideRelease -eq $true -and $CandidatePackage.toolCount -eq $ExpectedToolCount
   $HostRollback = $(if ($CandidatePackage.ledgerSchemaVersion -eq 7) { Invoke-HostRollbackDrill -Root $Root } else { $null })
   $HostRollbackVerified = $null -eq $HostRollback -or $HostRollback.verified
+  $SameSchemaRollback = $(if ($DrillSameSchemaRollback -and $CandidatePackage.ledgerSchemaVersion -eq 7) { Invoke-HostRollbackDrill -Root $Root -StartingSchema 7 } else { $null })
+  $SameSchemaRollbackVerified = -not $DrillSameSchemaRollback -or ($null -ne $SameSchemaRollback -and $SameSchemaRollback.verified)
   $Summary = [pscustomobject]@{
-    status = $(if ($FailureVerified -and $PreCommitVerified -and $CandidatePackageReady -and $HostRollbackVerified -and @($Results | Where-Object { -not $_.activated -or -not $_.phaseAWatcherFrozen -or -not $_.postCommitStatusVerified -or -not $_.ledgerBackupPresent }).Count -eq 0) { "READY_FOR_ACTIVATION" } else { "DRILL_FAILED" })
+    status = $(if ($FailureVerified -and $PreCommitVerified -and $CandidatePackageReady -and $HostRollbackVerified -and $SameSchemaRollbackVerified -and @($Results | Where-Object { -not $_.activated -or -not $_.phaseAWatcherFrozen -or -not $_.postCommitStatusVerified -or -not $_.ledgerBackupPresent }).Count -eq 0) { "READY_FOR_ACTIVATION" } else { "DRILL_FAILED" })
     drillRoot = $Root
     candidatePackage = $CandidatePackage
     successfulCases = $Results
     forcedFailure = [pscustomobject]@{ caught = $FailureCaught; rollbackVerified = [bool]$FailureRollback.verified; candidateWatcherUnavailable = ($null -ne $FailureRollback.candidateWatcherStopError); currentReleaseId = Split-Path -Leaf $FailureCurrent }
     forcedPreCommitFailure = [pscustomobject]@{ caught = $PreCommitCaught; rollbackVerified = [bool]$PreCommitRollback.verified; ledgerRestoredExactly = [bool]$PreCommitRollback.ledgerRestoredExactly; currentReleaseId = Split-Path -Leaf $PreCommitCurrent }
     hostRollbackFixture = $HostRollback
+    sameSchemaRollbackFixture = $SameSchemaRollback
     productionTouched = $false
   }
   Write-JsonAtomic -Path (Join-Path $Root "drill-summary.json") -Value $Summary

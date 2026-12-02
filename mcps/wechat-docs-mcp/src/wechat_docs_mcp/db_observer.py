@@ -32,6 +32,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
+from .forwarded_record import MAX_RECORD_XML_CHARACTERS
+
+MAX_CONTEXT_FORWARD_SOURCE_CHARACTERS = 1_000_000
+
 try:
     import zstandard as zstd
     _ZDCTX = zstd.ZstdDecompressor()
@@ -84,6 +88,9 @@ class Observation:
     payload: dict[str, Any]
     occurred_at: str
     sensitivity: str = "normal"
+    forwarded_source_sha256: str | None = None
+    forwarded_markup: str | None = field(default=None, repr=False)
+    forwarded_limit_state: str | None = None
 
 
 class DbObserver:
@@ -404,6 +411,10 @@ class DbObserver:
         *,
         descending: bool = False,
         limit: int | None = None,
+        chronological: bool = False,
+        start_time_key: tuple[int, int] | None = None,
+        end_time_key: tuple[int, int] | None = None,
+        include_time_bounds: bool = False,
     ) -> list[sqlite3.Row]:
         if limit is not None and limit <= 0:
             return []
@@ -419,11 +430,18 @@ class DbObserver:
         if maximum_local_id is not None:
             where += " AND local_id <= ?"
             parameters.append(maximum_local_id)
+        if start_time_key is not None:
+            where += " AND (create_time, local_id) >= (?, ?)" if include_time_bounds else " AND (create_time, local_id) > (?, ?)"
+            parameters.extend(start_time_key)
+        if end_time_key is not None:
+            where += " AND (create_time, local_id) <= (?, ?)" if include_time_bounds else " AND (create_time, local_id) < (?, ?)"
+            parameters.extend(end_time_key)
         limit_clause = ""
         if limit is not None:
             limit_clause = " LIMIT ?"
             parameters.append(limit)
         order = "DESC" if descending else "ASC"
+        order_clause = f"create_time {order}, local_id {order}" if chronological else f"local_id {order}"
         try:
             return conn.execute(
                 f"""
@@ -434,23 +452,29 @@ class DbObserver:
                        WCDB_CT_message_content, WCDB_CT_source
                 FROM [{table_name}]
                 WHERE {where}
-                ORDER BY local_id {order}{limit_clause}
+                ORDER BY {order_clause}{limit_clause}
                 """,
                 parameters,
             ).fetchall()
         except sqlite3.OperationalError:
             return []
 
-    def _observation_from_row(
-        self, binding: RouteBinding, row: sqlite3.Row
-    ) -> Observation:
-        message = dict(row)
+    def _message_content(
+        self, binding: RouteBinding, message: sqlite3.Row | dict[str, Any], sender_username: str,
+    ) -> str:
         content = self._decompress_field(
             message["message_content"], message["WCDB_CT_message_content"]
         )
-        sender_username = self._sender_name(message["real_sender_id"])
         if binding.chat_type == "group":
             content = self._strip_group_sender_prefix(content, sender_username)
+        return content
+
+    def _observation_from_row(
+        self, binding: RouteBinding, row: sqlite3.Row, *, forwarded_budget: int | None = None,
+    ) -> Observation:
+        message = dict(row)
+        sender_username = self._sender_name(message["real_sender_id"])
+        content = self._message_content(binding, message, sender_username)
         msg_type = self._classify_message(message["local_type"], content)
         visible_text = self._extract_text(content, msg_type)
         attachment_info = self._extract_attachment_info(content, msg_type)
@@ -488,6 +512,17 @@ class DbObserver:
             "source_window_identity": binding.exact_title,
         }
         payload.update(attachment_info)
+        forwarded_sha256 = None
+        forwarded_markup = None
+        forwarded_limit_state = None
+        if forwarded_budget is not None and msg_type == "app" and "<recorditem" in content:
+            forwarded_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            if len(content) > MAX_RECORD_XML_CHARACTERS:
+                forwarded_limit_state = "source_too_large"
+            elif len(content) > forwarded_budget:
+                forwarded_limit_state = "source_budget_exhausted"
+            else:
+                forwarded_markup = content
         return Observation(
             route_id=binding.route_id,
             source_fingerprint=source_fingerprint,
@@ -495,6 +530,9 @@ class DbObserver:
             payload=payload,
             occurred_at=occurred_at,
             sensitivity=sensitivity,
+            forwarded_source_sha256=forwarded_sha256,
+            forwarded_markup=forwarded_markup,
+            forwarded_limit_state=forwarded_limit_state,
         )
 
     # ------------------------------------------------------------------
@@ -576,6 +614,17 @@ class DbObserver:
         finally:
             conn.close()
 
+    def _context_observations(
+        self, binding: RouteBinding, rows: Sequence[sqlite3.Row],
+    ) -> list[Observation]:
+        budget = MAX_CONTEXT_FORWARD_SOURCE_CHARACTERS
+        observations = []
+        for row in rows:
+            observation = self._observation_from_row(binding, row, forwarded_budget=budget)
+            budget -= len(observation.forwarded_markup or "")
+            observations.append(observation)
+        return observations
+
     def read_route_message_window(
         self,
         binding: RouteBinding,
@@ -585,7 +634,7 @@ class DbObserver:
         rows_before: int,
         rows_after: int,
     ) -> list[Observation]:
-        """Read a bounded source window around one exact route message."""
+        """Read bounded neighbours by source time, freezing membership by local_id."""
         if anchor_local_id < 1 or maximum_local_id < anchor_local_id:
             return []
         self._load_sender_cache()
@@ -595,30 +644,56 @@ class DbObserver:
         conn = self._open_read_only(path)
         conn.row_factory = sqlite3.Row
         try:
+            anchor = self._read_message_rows(conn, binding, anchor_local_id, anchor_local_id, limit=2)
+            if len(anchor) != 1:
+                return []
+            anchor_key = (anchor[0]["create_time"], anchor_local_id)
             before = self._read_message_rows(
                 conn,
                 binding,
                 0,
-                anchor_local_id - 1,
+                maximum_local_id,
                 descending=True,
                 limit=rows_before,
-            )
-            anchor = self._read_message_rows(
-                conn,
-                binding,
-                anchor_local_id,
-                anchor_local_id,
-                limit=2,
+                chronological=True,
+                end_time_key=anchor_key,
             )
             after = self._read_message_rows(
                 conn,
                 binding,
-                anchor_local_id + 1,
+                0,
                 maximum_local_id,
                 limit=rows_after,
+                chronological=True,
+                start_time_key=anchor_key,
             )
             ordered = [*reversed(before), *anchor, *after]
-            return [self._observation_from_row(binding, row) for row in ordered]
+            return self._context_observations(binding, ordered)
+        finally:
+            conn.close()
+
+    def read_route_message_time_range(
+        self,
+        binding: RouteBinding,
+        start_time_key: tuple[int, int],
+        end_time_key: tuple[int, int],
+        *,
+        maximum_local_id: int,
+        limit: int,
+    ) -> list[Observation]:
+        """Read one inclusive timestamp range without loosening the source cutoff."""
+        self._load_sender_cache()
+        path = self._msg_db_path()
+        if not path.exists():
+            return []
+        conn = self._open_read_only(path)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = self._read_message_rows(
+                conn, binding, 0, maximum_local_id, limit=limit, chronological=True,
+                start_time_key=start_time_key, end_time_key=end_time_key, include_time_bounds=True,
+            )
+            return self._context_observations(binding, rows)
         finally:
             conn.close()
 

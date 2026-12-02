@@ -6,11 +6,13 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from .context_tokens import ContextTokenCodec
 from .db_observer import DbObserver, Observation, RouteBinding
+from .forwarded_record import MAX_RECORD_PAGE_ITEMS, summarize_forwarded_record
 from .ledger import EventLedger, LedgerError
 from .route_verifier import PrivateBindingRouteVerifier, RouteVerificationError, VerifiedRoute
 from .subscription_policy import (
@@ -24,6 +26,8 @@ MAX_CONTEXT_CHARACTERS = 100_000
 MAX_CONTEXT_SOURCE_ROWS = 20_000
 MAX_CONTEXT_NEIGHBOURS = 100
 INITIAL_CONTEXT_SCAN_ROWS = 32
+_CONTEXT_QUERY_VERSION = 2
+_CONTEXT_SOURCE_ORDER = "source_time_then_local_id_ascending"
 DEFAULT_ATTACHMENT_REF_TTL_SECONDS = 24 * 60 * 60
 _ATTACHMENT_KINDS = {"file", "image", "sticker"}
 _DIRECTIONS = {"inbound", "outbound", "unknown"}
@@ -322,6 +326,7 @@ class MessageContextReader:
         after: int,
         directions: Sequence[str],
         kinds: Sequence[str],
+        include_synced_history: bool,
     ) -> tuple[list[Observation], bool, bool]:
         rows_before = min(
             MAX_CONTEXT_SOURCE_ROWS,
@@ -353,10 +358,10 @@ class MessageContextReader:
             raw_before = source_rows[:anchor_index]
             raw_after = source_rows[anchor_index + 1 :]
             eligible_before = [
-                row for row in raw_before if self._eligible(row, directions, kinds)
+                row for row in raw_before if self._eligible(row, directions, kinds, include_synced_history)
             ]
             eligible_after = [
-                row for row in raw_after if self._eligible(row, directions, kinds)
+                row for row in raw_after if self._eligible(row, directions, kinds, include_synced_history)
             ]
             expand_before = (
                 before > len(eligible_before)
@@ -371,8 +376,8 @@ class MessageContextReader:
             if not expand_before and not expand_after:
                 anchor_row = source_rows[anchor_index]
                 selected = [
-                    *eligible_before[-before:],
-                    *([anchor_row] if self._eligible(anchor_row, directions, kinds) else []),
+                    *(eligible_before[-before:] if before else []),
+                    *([anchor_row] if self._eligible(anchor_row, directions, kinds, include_synced_history) else []),
                     *eligible_after[:after],
                 ]
                 before_limited = (
@@ -421,6 +426,18 @@ class MessageContextReader:
         return matches[0]
 
     @staticmethod
+    def _source_time_key(observation: Observation) -> tuple[int, int]:
+        return (
+            int(datetime.fromisoformat(observation.occurred_at).timestamp()),
+            int(observation.payload["local_id"]),
+        )
+
+    @staticmethod
+    def _is_phone_sync(observation: Observation) -> bool:
+        payload = observation.payload
+        return payload.get("database_status") == 0 and payload.get("database_origin_source") == 3
+
+    @staticmethod
     def _validate_filters(
         include_directions: Sequence[str] | None,
         include_kinds: Sequence[str] | None,
@@ -451,8 +468,12 @@ class MessageContextReader:
         observation: Observation,
         directions: Sequence[str],
         kinds: Sequence[str],
+        include_synced_history: bool,
     ) -> bool:
-        if observation.payload.get("direction") not in directions:
+        direction = observation.payload.get("direction")
+        if direction not in directions and not (
+            include_synced_history and direction == "unknown" and MessageContextReader._is_phone_sync(observation)
+        ):
             return False
         return not kinds or observation.event_type in kinds
 
@@ -602,6 +623,7 @@ class MessageContextReader:
             "kind": observation.event_type,
             "direction": observation.payload.get("direction"),
             "direction_basis": observation.payload.get("direction_basis"),
+            "message_source": "wechat_phone_sync" if self._is_phone_sync(observation) else "wechat_database",
             "sender_display": observation.payload.get("sender_display"),
             "occurred_at": observation.occurred_at,
             "visible_text": str(observation.payload.get("visible_text") or ""),
@@ -646,6 +668,7 @@ class MessageContextReader:
             include_kinds,
             text_only=text_only,
         )
+        include_synced_history = include_directions is None
         single_values = [value for value in (anchor_event_id, anchor_message_ref) if value]
         range_values = [value for value in (start_anchor, end_anchor) if value]
         if range_values:
@@ -669,6 +692,11 @@ class MessageContextReader:
         if continuation_cursor:
             cursor_payload = self.token_codec.decode_cursor(continuation_cursor)
             self._validate_token_scope(scope, cursor_payload)
+            if cursor_payload.get("context_query_version") != _CONTEXT_QUERY_VERSION:
+                raise LedgerError(
+                    "CONTEXT_CURSOR_MISMATCH",
+                    "该续读游标用的是旧版消息顺序，请从原锚点重新读取第一页",
+                )
             try:
                 cutoff_local_id = int(cursor_payload["source_cutoff_local_id"])
             except (KeyError, TypeError, ValueError) as error:
@@ -692,11 +720,6 @@ class MessageContextReader:
             anchor_cutoffs = [
                 value for value in (start_cutoff, end_cutoff) if value is not None
             ]
-            if start_identity.local_id > end_identity.local_id:
-                raise LedgerError(
-                    "CONTEXT_ANCHOR_ORDER_INVALID",
-                    "start_anchor 必须早于或等于 end_anchor",
-                )
         if anchor_cutoffs:
             anchor_cutoff = min(anchor_cutoffs)
             if cursor_payload is not None and cutoff_local_id > anchor_cutoff:
@@ -712,12 +735,20 @@ class MessageContextReader:
             )
 
         if mode == "range":
+            start_time_key = self._source_time_key(self._source_message(scope, start_identity))
+            end_time_key = self._source_time_key(self._source_message(scope, end_identity))
+            if start_time_key > end_time_key:
+                raise LedgerError(
+                    "CONTEXT_ANCHOR_ORDER_INVALID",
+                    "start_anchor 的发送时间必须早于或等于 end_anchor",
+                )
             source_window_limit_reached_before = False
             source_window_limit_reached_after = False
-            source_rows = scope.observer.read_route_messages(
+            source_rows = scope.observer.read_route_message_time_range(
                 scope.binding,
-                minimum_local_id=start_identity.local_id,
-                maximum_local_id=end_identity.local_id,
+                start_time_key,
+                end_time_key,
+                maximum_local_id=cutoff_local_id,
                 limit=MAX_CONTEXT_SOURCE_ROWS + 1,
             )
             if len(source_rows) > MAX_CONTEXT_SOURCE_ROWS:
@@ -725,7 +756,9 @@ class MessageContextReader:
                     "CONTEXT_RANGE_TOO_WIDE",
                     f"范围超过 {MAX_CONTEXT_SOURCE_ROWS} 条源消息，请缩小锚点",
                 )
-            selected = [row for row in source_rows if self._eligible(row, directions, kinds)]
+            selected = [
+                row for row in source_rows if self._eligible(row, directions, kinds, include_synced_history)
+            ]
         else:
             (
                 selected,
@@ -739,6 +772,7 @@ class MessageContextReader:
                 after,
                 directions,
                 kinds,
+                include_synced_history,
             )
 
         selected_source_snapshot = [
@@ -747,6 +781,7 @@ class MessageContextReader:
                 "server_id": self._observation_identity(row).server_id,
                 "source_fingerprint": row.source_fingerprint,
                 "payload_sha256": _canonical_sha256(row.payload),
+                "forwarded_source_sha256": row.forwarded_source_sha256,
             }
             for row in selected
         ]
@@ -768,6 +803,7 @@ class MessageContextReader:
             "before": before,
             "after": after,
             "directions": directions,
+            "include_synced_history": include_synced_history,
             "kinds": kinds,
             "text_only": text_only,
             "source_cutoff_local_id": cutoff_local_id,
@@ -808,6 +844,7 @@ class MessageContextReader:
 
         returned: list[dict[str, Any]] = []
         used_chars = 0
+        used_record_items = 0
         next_offset = offset
         next_text_offset = text_offset
         for selected_index, observation in enumerate(selected[offset:], start=offset):
@@ -832,6 +869,23 @@ class MessageContextReader:
             item["text_total_characters"] = len(text)
             item["text_truncated"] = fragment_start > 0 or fragment_end < len(text)
             used_chars += len(fragment)
+            if observation.forwarded_source_sha256 and fragment_end == len(text):
+                if observation.forwarded_markup is None:
+                    record = {
+                        "state": observation.forwarded_limit_state,
+                        "items": [],
+                        "truncated": True,
+                    }
+                    record_chars = 0
+                else:
+                    record, record_chars = summarize_forwarded_record(
+                        observation.forwarded_markup,
+                        item_limit=MAX_RECORD_PAGE_ITEMS - used_record_items,
+                        character_limit=max_chars - used_chars,
+                    )
+                item["forwarded_record"] = record
+                used_chars += record_chars
+                used_record_items += len(record["items"])
             returned.append(item)
             if fragment_end < len(text):
                 next_offset = selected_index
@@ -851,11 +905,12 @@ class MessageContextReader:
                     "query_fingerprint": query_fingerprint,
                     "source_snapshot_sha256": source_snapshot_sha256,
                     "source_cutoff_local_id": cutoff_local_id,
+                    "context_query_version": _CONTEXT_QUERY_VERSION,
                     "offset": next_offset,
                     "text_offset": next_text_offset,
                 }
             )
-        local_ids = [self._observation_identity(row).local_id for row in selected]
+        local_ids = sorted(self._observation_identity(row).local_id for row in selected)
         source_gap_count = sum(
             1 for previous, current in zip(local_ids, local_ids[1:]) if current > previous + 1
         )
@@ -864,7 +919,7 @@ class MessageContextReader:
             "route_id": scope.subscription["route_id"],
             "mode": mode,
             "source_cutoff_local_id": cutoff_local_id,
-            "source_order": "route_local_id_ascending",
+            "source_order": _CONTEXT_SOURCE_ORDER,
             "messages": returned,
             "returned_count": len(returned),
             "selected_count": len(selected),
