@@ -102,8 +102,16 @@ export async function createFileBundleRuntime({
   oneBot, control, routeAuthorized, resolveLocalFiles, canReleaseIncoming, now = Date.now, heldTransfers = new Set(),
 }) {
   const limits = relayBundleLimits(bundleLimits);
+  const defaultMaxUploads = oneBot?.fileCountLimit ?? 1500;
+  const effectiveMaxUploads = quotaLimits?.maxUploads ?? defaultMaxUploads;
+  const defaultReserveFiles = effectiveMaxUploads >= 100 ? 12 : 2;
+  const defaultCleanupBatch = effectiveMaxUploads >= 100 ? 16 : 4;
   const spacePolicy = relayFileQuotaPolicy({
-    maxUploads: Math.max(oneBot?.fileCountLimit ?? 1500, 3000), maxUploadBytes: limits.maxBundleBytes, ...quotaLimits,
+    maxUploads: defaultMaxUploads,
+    maxUploadBytes: limits.maxBundleBytes,
+    reserveFiles: defaultReserveFiles,
+    cleanupBatch: defaultCleanupBatch,
+    ...quotaLimits,
   });
   const root = await fs.realpath(privateRoot);
   const workRoot = await privateSubdirectory(root, "files");

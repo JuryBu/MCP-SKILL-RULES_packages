@@ -1634,6 +1634,7 @@ export class BoardSyncCoordinator {
           }));
 
           const dedupeKey = `bdelt:${digest({
+            v: 2,
             target: peerMachineId,
             payload: payloadWithFiles,
             attachments: attachments.map(a => a.name),
@@ -1650,7 +1651,7 @@ export class BoardSyncCoordinator {
               source: SYSTEM_SYNC_ENDPOINT,
               recipients: [SYSTEM_SYNC_ENDPOINT],
               body: "",
-              meta: { kind: "host_push_batch" },
+              meta: { kind: "host_push_batch", request_id: dedupeKey },
               payloadJson: payloadWithFiles,
               attachments,
               allowBundle: true,
@@ -1796,6 +1797,7 @@ export class BoardSyncCoordinator {
         filePath: d.filePath,
       }));
       const dedupeKey = `bfile:${digest({
+        v: 2,
         target: peerMachineId,
         boards: payloadJson.boards,
         manifest: payloadJson.file_manifest,
@@ -1810,7 +1812,7 @@ export class BoardSyncCoordinator {
           source: SYSTEM_SYNC_ENDPOINT,
           recipients: [SYSTEM_SYNC_ENDPOINT],
           body: "",
-          meta: { kind: "host_push_batch", file_sync_only: true },
+          meta: { kind: "host_push_batch", file_sync_only: true, request_id: dedupeKey },
           payloadJson,
           attachments,
           allowBundle: true,

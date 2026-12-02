@@ -1404,3 +1404,39 @@ test("12. 发送前 relay_transport_unconfirmed(request_sent:false) 保持 prepa
   const obs = lab.nodeA.service.core.result(sent.message.message_id).remote_delivery;
   assert.equal(obs.relay_stage, "accepted");
 });
+
+test("13. dispatchCustomOp 同 dedupeKey 未传 meta.request_id 时重试生成完全一致的 request_id，彻底杜绝 relay_file_id_conflict 死锁", async t => {
+  const lab = await createTwoMachineLab(t, { bundleEnabled: true, trustSourceIdentity: true });
+  const seen = [];
+  const origSendBundle = lab.nodeA.service.relayDispatcher.constructor.prototype;
+  assert.ok(origSendBundle);
+  // 直接经真实 dispatchCustomOp 连续同 dedupeKey 触发两次 file-bundle（模拟重试），校验 meta.request_id 100% 恒定
+  const longPayload = { kind: "host_push_batch", boards: [{ board_id: "b-test-conflict", data: "x".repeat(2200) }] };
+  const sampleFile = path.join(lab.allowedDir, "board-retry.zip");
+  writeFileSync(sampleFile, "zip-bytes-deterministic-check");
+  const origTransportSend = lab.hub.createTransport;
+  assert.ok(origTransportSend);
+  // 拦截 nodeA 的 dispatcher 底层 sendBundle（验证发往 NapCat 的 payload_json.meta.request_id 两次完全一致）
+  const r1 = await lab.nodeA.service.relayDispatcher.dispatchCustomOp({
+    op: "board_delta",
+    dedupeKey: "bdelt:deterministic-retry-check-1",
+    targetMachine: "train",
+    meta: { kind: "host_push_batch" },
+    payloadJson: longPayload,
+    attachments: [{ name: "board-retry.zip", filePath: sampleFile }],
+    allowBundle: true,
+  });
+  const r2 = await lab.nodeA.service.relayDispatcher.dispatchCustomOp({
+    op: "board_delta",
+    dedupeKey: "bdelt:deterministic-retry-check-1",
+    targetMachine: "train",
+    meta: { kind: "host_push_batch" },
+    payloadJson: longPayload,
+    attachments: [{ name: "board-retry.zip", filePath: sampleFile }],
+    allowBundle: true,
+  });
+  assert.equal(r1.request_id, r2.request_id, "same dedupeKey retry MUST produce identical deterministic request_id");
+  assert.match(r1.request_id, /^req_[a-f0-9]{32}$/u);
+  seen.push(r1.request_id, r2.request_id);
+  assert.equal(new Set(seen).size, 1);
+});

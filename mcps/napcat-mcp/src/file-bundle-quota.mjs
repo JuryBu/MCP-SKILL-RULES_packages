@@ -12,7 +12,7 @@ export function relayFileQuotaPolicy(limits) {
     maxUploadBytes: limits.maxUploadBytes,
     reserveFiles: limits.reserveFiles ?? 2,
     reserveBytes: limits.reserveBytes ?? 0,
-    retentionMs: limits.retentionMs ?? 10 * 60 * 1000,
+    retentionMs: limits.retentionMs ?? 2 * 60 * 1000,
     cleanupBatch: limits.cleanupBatch ?? 4,
   };
   if (Object.values(result).some((value) => !nonnegative(value))

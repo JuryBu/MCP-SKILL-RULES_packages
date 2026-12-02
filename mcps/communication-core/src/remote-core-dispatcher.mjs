@@ -1620,13 +1620,37 @@ export class RemoteCoreDispatcher {
     };
   }
 
-  #measureFrame(frameInput) {
+  #effectiveTextLimits() {
+    const raw = typeof this.#transport?.getEffectiveLimits === "function"
+      ? this.#transport.getEffectiveLimits()
+      : null;
+    const maxFrameChars = Number.isSafeInteger(raw?.maxFrameChars) && raw.maxFrameChars >= 256
+      ? Math.min(raw.maxFrameChars, 262144)
+      : this.#limits.maxFrameChars;
+    const enforceCqBudget = typeof raw?.enforceCqBudget === "boolean"
+      ? raw.enforceCqBudget
+      : true;
+    return { maxFrameChars, enforceCqBudget };
+  }
+
+  #measureFrame(frameInput, effectiveLimits = null) {
+    const limits = effectiveLimits ?? this.#effectiveTextLimits();
+    if (!limits.enforceCqBudget) {
+      const bodyStr = String(frameInput?.body ?? "");
+      const metaLen = frameInput?.meta ? JSON.stringify(frameInput.meta).length : 0;
+      const estimatedLen = bodyStr.length + metaLen + 256;
+      return {
+        charLength: estimatedLen,
+        cqLength: estimatedLen,
+        bodySha256: computeBodySha256(bodyStr),
+      };
+    }
     const encoder = this.#frameCodec && typeof this.#frameCodec.encodeRelayFrame === "function"
       ? this.#frameCodec.encodeRelayFrame
       : envelopeEncodeRelayFrame;
     try {
       const encoded = encoder(frameInput, {
-        maxFrameChars: this.#limits.maxFrameChars,
+        maxFrameChars: limits.maxFrameChars,
         enforceCqBudget: true,
       });
       return {
@@ -1778,7 +1802,7 @@ export class RemoteCoreDispatcher {
     const cleanMeta = isPlainObject(meta) ? cloneJson(meta) : {};
     const requestId = cleanMeta.request_id
       ? requireText(cleanMeta.request_id, "meta.request_id", 128)
-      : `req_${randomUUID()}`;
+      : `req_${digest({ op: cleanOp, to: cleanTargetMachine, source: sourceEndpoint, dedupe_key: cleanDedupeKey }).slice(0, 32)}`;
     const isSystemSource = sourceEndpoint.startsWith("core/system/");
     const effectiveSourceVerified = !isSystemSource && Boolean(sourceIdentityVerified);
     const effectiveBody = payloadJson !== null && body === ""
@@ -1817,6 +1841,7 @@ export class RemoteCoreDispatcher {
       }
     }
 
+    const textLimits = this.#effectiveTextLimits();
     const frameEstimate = this.#measureFrame({
       relay_id: "rly_00000000-0000-0000-0000-000000000000",
       op: cleanOp,
@@ -1827,11 +1852,11 @@ export class RemoteCoreDispatcher {
       in_reply_to: cleanInReplyTo,
       body: effectiveBody,
       meta: frameMeta,
-    });
+    }, textLimits);
 
     const hasAttachments = attachments.length > 0;
-    const exceedsTextBudget = frameEstimate.charLength > this.#limits.maxFrameChars
-      || frameEstimate.cqLength > this.#limits.maxFrameChars;
+    const exceedsTextBudget = frameEstimate.charLength > textLimits.maxFrameChars
+      || frameEstimate.cqLength > textLimits.maxFrameChars;
     const canSendBundle = Boolean(allowBundle)
       && typeof this.#transport.sendBundle === "function"
       && this.#transport.bundleEnabled !== false;
@@ -1844,7 +1869,7 @@ export class RemoteCoreDispatcher {
         throw new CoreError("relay_frame_too_large", "文本帧超出长度或CQ膨胀上限且未启用文件包升格", {
           frame_length: frameEstimate.charLength,
           cq_encoded_length: frameEstimate.cqLength,
-          max_frame_chars: this.#limits.maxFrameChars,
+          max_frame_chars: textLimits.maxFrameChars,
           suggest_file_bundle: true,
         });
       }
@@ -2041,7 +2066,7 @@ export class RemoteCoreDispatcher {
     const cleanMeta = isPlainObject(meta) ? cloneJson(meta) : {};
     const requestId = cleanMeta.request_id
       ? requireText(cleanMeta.request_id, "meta.request_id", 128)
-      : `req_${randomUUID()}`;
+      : `req_${digest({ op: "message", to: cleanTargetMachine, source: sourceEndpoint, dedupe_key: cleanDedupeKey }).slice(0, 32)}`;
     const frameMeta = {
       ...cleanMeta,
       request_id: requestId,
@@ -2052,6 +2077,7 @@ export class RemoteCoreDispatcher {
     const cleanInReplyTo = inReplyTo ? requireText(inReplyTo, "inReplyTo", 256) : null;
     const bodySha256 = computeBodySha256(body);
 
+    const textLimits = this.#effectiveTextLimits();
     const frameEstimate = this.#measureFrame({
       relay_id: "rly_00000000-0000-0000-0000-000000000000",
       op: "message",
@@ -2062,11 +2088,11 @@ export class RemoteCoreDispatcher {
       in_reply_to: cleanInReplyTo,
       body,
       meta: frameMeta,
-    });
+    }, textLimits);
 
     const hasAttachments = attachments.length > 0;
-    const exceedsTextBudget = frameEstimate.charLength > this.#limits.maxFrameChars
-      || frameEstimate.cqLength > this.#limits.maxFrameChars;
+    const exceedsTextBudget = frameEstimate.charLength > textLimits.maxFrameChars
+      || frameEstimate.cqLength > textLimits.maxFrameChars;
     const canSendBundle = typeof this.#transport.sendBundle === "function"
       && this.#transport.bundleEnabled !== false;
 
@@ -2078,7 +2104,7 @@ export class RemoteCoreDispatcher {
         throw new CoreError("relay_frame_too_large", "文本帧超出长度或CQ膨胀上限且文件包通道未启用", {
           frame_length: frameEstimate.charLength,
           cq_encoded_length: frameEstimate.cqLength,
-          max_frame_chars: this.#limits.maxFrameChars,
+          max_frame_chars: textLimits.maxFrameChars,
           suggest_file_bundle: true,
         });
       }
@@ -2588,6 +2614,7 @@ export class RemoteCoreDispatcher {
     }
     const recipients = [safeReplyRecipient];
 
+    const textLimits = this.#effectiveTextLimits();
     const estimate = this.#measureFrame({
       relay_id: "rly_00000000-0000-0000-0000-000000000000",
       op,
@@ -2598,46 +2625,58 @@ export class RemoteCoreDispatcher {
       in_reply_to: frame.relay_id,
       body,
       meta: replyMeta,
-    });
+    }, textLimits);
 
-    const exceeds = estimate.charLength > this.#limits.maxFrameChars || estimate.cqLength > this.#limits.maxFrameChars;
-    if (exceeds && allowBundle && typeof this.#transport.sendBundle === "function") {
-      return this.#transport.sendBundle({
-        dedupe_key: dedupeKey,
-        target_machine: targetMachine,
-        ...replyRoute,
-        op,
-        source,
-        recipients,
-        meta: replyMeta,
-        payload_json: {
-          op,
-          from_machine: this.#localMachineId,
-          to_machine: targetMachine,
-          source,
-          recipients,
-          ...(frame.relay_id ? { in_reply_to: frame.relay_id } : {}),
-          body,
-          body_sha256: computeBodySha256(body),
-          meta: replyMeta,
-          ...(isPlainObject(payloadJson) ? payloadJson : {}),
-        },
-        allow_disclose_recipients: false,
-      }, { signal });
-    }
-
-    return this.#transport.sendFrame({
+    const sendReplyViaBundle = () => this.#transport.sendBundle({
       dedupe_key: dedupeKey,
       target_machine: targetMachine,
       ...replyRoute,
       op,
       source,
       recipients,
-      body,
-      ...(frame.relay_id ? { in_reply_to: frame.relay_id } : {}),
       meta: replyMeta,
+      payload_json: {
+        op,
+        from_machine: this.#localMachineId,
+        to_machine: targetMachine,
+        source,
+        recipients,
+        ...(frame.relay_id ? { in_reply_to: frame.relay_id } : {}),
+        body,
+        body_sha256: computeBodySha256(body),
+        meta: replyMeta,
+        ...(isPlainObject(payloadJson) ? payloadJson : {}),
+      },
       allow_disclose_recipients: false,
     }, { signal });
+
+    const canReplyBundle = Boolean(allowBundle)
+      && typeof this.#transport.sendBundle === "function"
+      && this.#transport.bundleEnabled !== false;
+    const exceeds = estimate.charLength > textLimits.maxFrameChars || estimate.cqLength > textLimits.maxFrameChars;
+    if (exceeds && canReplyBundle) {
+      return await sendReplyViaBundle();
+    }
+
+    try {
+      return await this.#transport.sendFrame({
+        dedupe_key: dedupeKey,
+        target_machine: targetMachine,
+        ...replyRoute,
+        op,
+        source,
+        recipients,
+        body,
+        ...(frame.relay_id ? { in_reply_to: frame.relay_id } : {}),
+        meta: replyMeta,
+        allow_disclose_recipients: false,
+      }, { signal });
+    } catch (error) {
+      if (normalizeRelayErrorCode(error) === "relay_frame_too_large" && canReplyBundle) {
+        return await sendReplyViaBundle();
+      }
+      throw error;
+    }
   }
 
   #fitStatusReplyPayload(event, frame, requestId, status, allowBundle) {
@@ -2649,6 +2688,7 @@ export class RemoteCoreDispatcher {
       hop_count: 1,
       observed_at: new Date(this.#now()).toISOString(),
     };
+    const textLimits = this.#effectiveTextLimits();
     const fits = bodyText => {
       const size = this.#measureFrame({
         relay_id: "rly_00000000-0000-0000-0000-000000000000",
@@ -2660,8 +2700,8 @@ export class RemoteCoreDispatcher {
         in_reply_to: frame.relay_id,
         body: bodyText,
         meta: baseMeta,
-      });
-      return size.charLength <= this.#limits.maxFrameChars && size.cqLength <= this.#limits.maxFrameChars;
+      }, textLimits);
+      return size.charLength <= textLimits.maxFrameChars && size.cqLength <= textLimits.maxFrameChars;
     };
     if (fits(fullBody)) {
       return { body: fullBody, allowBundle: false };
@@ -2752,6 +2792,7 @@ export class RemoteCoreDispatcher {
         hop_count: 1,
         observed_at: observedAtPlaceholder,
       };
+      const textLimits = this.#effectiveTextLimits();
       const size = this.#measureFrame({
         relay_id: "rly_00000000-0000-0000-0000-000000000000",
         op: "snapshot_reply",
@@ -2762,12 +2803,12 @@ export class RemoteCoreDispatcher {
         in_reply_to: frame.relay_id,
         body: slice,
         meta: measuredMeta,
-      });
+      }, textLimits);
       return {
         slice,
         candidateMeta,
         size,
-        fits: size.charLength <= this.#limits.maxFrameChars && size.cqLength <= this.#limits.maxFrameChars,
+        fits: size.charLength <= textLimits.maxFrameChars && size.cqLength <= textLimits.maxFrameChars,
       };
     };
 
@@ -3672,6 +3713,7 @@ export class RemoteCoreDispatcher {
         ...(rawSnapshot.observed_at !== undefined ? { observed_at: rawSnapshot.observed_at } : {}),
         ...(rawSnapshot.title !== undefined ? { title: rawSnapshot.title } : {}),
       } : {};
+      const snapshotTextLimits = this.#effectiveTextLimits();
       const fullEstimate = this.#measureFrame({
         relay_id: "rly_00000000-0000-0000-0000-000000000000",
         op: "snapshot_reply",
@@ -3686,10 +3728,10 @@ export class RemoteCoreDispatcher {
           hop_count: 1,
           observed_at: new Date(this.#now()).toISOString(),
         },
-      });
+      }, snapshotTextLimits);
 
-      const exceedsFrame = fullEstimate.charLength > this.#limits.maxFrameChars
-        || fullEstimate.cqLength > this.#limits.maxFrameChars;
+      const exceedsFrame = fullEstimate.charLength > snapshotTextLimits.maxFrameChars
+        || fullEstimate.cqLength > snapshotTextLimits.maxFrameChars;
       const exceedsRequested = requestedMaxChars !== null && [...snapshotText].length > requestedMaxChars;
       const canUseBundle = typeof this.#transport.sendBundle === "function"
         && this.#transport.bundleEnabled !== false

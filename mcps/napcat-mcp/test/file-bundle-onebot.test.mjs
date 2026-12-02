@@ -629,7 +629,7 @@ test("NTQQ 每次拉专属目录重签随机 file_id 且 root(1500) 返回重复
   assert.equal(sample.queries.filter((entry) => entry.action === "get_group_root_files" && entry.file_count > 3).length, 0);
 });
 
-test("共用训练群回归：file_count=1498 且大页 root(>3) 不可用时，默认配额 3000/10m 零饥饿且全链路不触碰大页", async (context) => {
+test("共用训练群回归：1500 硬限下大页 root(>3) 不可用时，默认 2m/12余量 自动快回收且零触碰大页", async (context) => {
   const sample = await fixture(context);
   sample.settings.folderId = "/relay-board-v1";
   sample.settings.reportZeroBytes = true;
@@ -640,16 +640,18 @@ test("共用训练群回归：file_count=1498 且大页 root(>3) 不可用时，
     fileBundleFolderId: sample.settings.folderId,
     fileBundleFolderName: sample.settings.folderName,
   };
-  let serverFileCount = 1498;
-  const recentOwned = {
-    file_id: "owned-11m-ago",
-    file_name: "ncr-recent-11m.ncp",
-    file_size: 400,
-    uploader: route.selfQqId,
-    busid: 102,
-  };
-  sample.scopedFiles.push(recentOwned);
-  await sample.remember(recentOwned, { originalRoute: sharedRoute, age: 11 * 60 * 1000 });
+  let serverFileCount = 1500;
+  for (let i = 0; i < 15; i += 1) {
+    const owned = {
+      file_id: `owned-3m-ago-${i}`,
+      file_name: `ncr-recent-3m-${i}.ncp`,
+      file_size: 400,
+      uploader: route.selfQqId,
+      busid: 102,
+    };
+    sample.scopedFiles.push(owned);
+    await sample.remember(owned, { originalRoute: sharedRoute, age: 3 * 60 * 1000 + i * 1000 });
+  }
   sample.settings.beforeCall = (action, params) => {
     if (action === "get_group_file_system_info") {
       return {
@@ -682,24 +684,20 @@ test("共用训练群回归：file_count=1498 且大页 root(>3) 不可用时，
     return undefined;
   };
   const adapter = await sample.adapter();
-  // 默认策略：maxUploads=3000、retentionMs=10m，file_count=1498 直接具备 headroom 绝不饥饿
-  const defaultCap = createFileBundleCapacity({
+  // 真实 1500 硬限 + 默认 2m retentionMs + reserveFiles=12 + cleanupBatch=16：
+  // 满载 1500 时一次性回收 13 个 3 分钟前已收妥旧包，将水位直接压回 1487 腾出 12 个安全余量，且全程零触碰大页 root(>3)
+  const cap = createFileBundleCapacity({
     localMachine: "development",
     journal: sample.journal,
     provider: adapter,
     routeAuthorized: sample.routeAuthorized,
-    limits: { maxUploads: 3000, maxUploadBytes: 16 * 1024 * 1024 },
+    limits: { maxUploads: 1500, maxUploadBytes: 16 * 1024 * 1024, reserveFiles: 12, cleanupBatch: 16 },
     now: () => epoch,
   });
-  const plenty = await defaultCap.ensureSpace({ bytes: 512 }, sharedRoute);
-  assert.equal(plenty.status, "ready");
-  assert.equal(plenty.headroom, true);
-  assert.equal(plenty.reclaimed.length, 0);
-  // 推至 3000 上限时，11 分钟前已收妥旧包即刻按默认 10m retentionMs 自动回收，且 inspectAbsence 零次触碰大页 root(>3)
-  serverFileCount = 3000;
-  const reclaimed = await defaultCap.ensureSpace({ bytes: 512 }, sharedRoute);
-  assert.equal(reclaimed.status, "ready");
-  assert.equal(reclaimed.reclaimed.length, 1);
-  assert.equal(serverFileCount, 2999);
+  const ensured = await cap.ensureSpace({ bytes: 512 }, sharedRoute);
+  assert.equal(ensured.status, "ready");
+  assert.equal(ensured.headroom, true);
+  assert.equal(ensured.reclaimed.length, 13);
+  assert.equal(serverFileCount, 1487);
   assert.equal(sample.queries.filter((entry) => entry.action === "get_group_root_files" && entry.file_count > 3).length, 0);
 });
