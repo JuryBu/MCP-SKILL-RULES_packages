@@ -61,7 +61,7 @@ export function storageOrigin(url: string): string | undefined {
 
 export function storageFailureCode(error: unknown): string {
     const typed = error as { code?: string; name?: string; message?: string } | undefined;
-    if (["EACCES", "EPERM", "ENOSPC", "EROFS", "backup-conflict", "deletion-unresolved", "baseline-missing", "profile-link-rejected", "profile-size-limit", "profile-entry-rejected", "recovery-disk-space"].includes(typed?.code ?? "")) return typed!.code!;
+    if (["EACCES", "EPERM", "ENOSPC", "EROFS", "backup-conflict", "deletion-unresolved", "baseline-missing", "origin-size-limit", "profile-link-rejected", "profile-size-limit", "profile-entry-rejected", "recovery-disk-space"].includes(typed?.code ?? "")) return typed!.code!;
     const message = String(typed?.message ?? "");
     if (/timeout|deadline/i.test(message) || typed?.name === "TimeoutError") return "timeout";
     if (/closed|disconnected|destroyed/i.test(message)) return "context-unavailable";

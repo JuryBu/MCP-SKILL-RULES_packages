@@ -22,58 +22,64 @@ interface ConverterTools {
 }
 
 let detectedTools: ConverterTools | null = null;
+let pendingDetection: Promise<ConverterTools> | null = null;
+
+async function findExecutableOnPath(binary: string): Promise<string | undefined> {
+    try {
+        const { stdout } = await execFileAsync("where.exe", [binary]);
+        const found = stdout.trim().split(/\r?\n/)[0]?.trim();
+        return found && fs.existsSync(found) ? found : undefined;
+    } catch {
+        return undefined;
+    }
+}
 
 /**
- * 检测系统上可用的转换工具
+ * 按需检测系统上可用的转换工具（单飞去重 + 并行探测）
  */
 export async function detectConversionTools(): Promise<ConverterTools> {
     if (detectedTools) return detectedTools;
+    if (pendingDetection) return pendingDetection;
 
-    const tools: ConverterTools = {};
+    pendingDetection = (async () => {
+        const tools: ConverterTools = {};
 
-    // 检测 LibreOffice
-    const envLibreOffice = process.env.WEB_FETCHER_LIBREOFFICE_PATH?.trim();
-    if (envLibreOffice && fs.existsSync(envLibreOffice)) {
-        tools.libreoffice = envLibreOffice;
-    }
-    const loSearchPaths = [
-        "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
-        "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
-    ];
-    if (!tools.libreoffice) {
-        for (const p of loSearchPaths) {
-            if (fs.existsSync(p)) {
-                tools.libreoffice = p;
-                break;
+        // 优先检查环境变量与常见安装路径（纯本地 stat，无需起子进程）
+        const envLibreOffice = process.env.WEB_FETCHER_LIBREOFFICE_PATH?.trim();
+        if (envLibreOffice && fs.existsSync(envLibreOffice)) {
+            tools.libreoffice = envLibreOffice;
+        }
+        const loSearchPaths = [
+            "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
+            "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
+        ];
+        if (!tools.libreoffice) {
+            for (const p of loSearchPaths) {
+                if (fs.existsSync(p)) {
+                    tools.libreoffice = p;
+                    break;
+                }
             }
         }
-    }
-    if (!tools.libreoffice) {
-        try {
-            const { stdout } = await execFileAsync("where.exe", ["soffice"]);
-            const found = stdout.trim().split("\n")[0]?.trim();
-            if (found && fs.existsSync(found)) tools.libreoffice = found;
-        } catch { /* not found */ }
-    }
 
-    // 检测 xelatex
-    try {
-        const { stdout } = await execFileAsync("where.exe", ["xelatex"]);
-        const found = stdout.trim().split("\n")[0]?.trim();
-        if (found) tools.xelatex = found;
-    } catch { /* not found */ }
+        const [loFromPath, xelatex, pdflatex] = await Promise.all([
+            tools.libreoffice ? Promise.resolve(tools.libreoffice) : findExecutableOnPath("soffice"),
+            findExecutableOnPath("xelatex"),
+            findExecutableOnPath("pdflatex"),
+        ]);
+        if (!tools.libreoffice && loFromPath) tools.libreoffice = loFromPath;
+        if (xelatex) tools.xelatex = xelatex;
+        if (pdflatex) tools.pdflatex = pdflatex;
 
-    // 检测 pdflatex
-    try {
-        const { stdout } = await execFileAsync("where.exe", ["pdflatex"]);
-        const found = stdout.trim().split("\n")[0]?.trim();
-        if (found) tools.pdflatex = found;
-    } catch { /* not found */ }
+        detectedTools = tools;
+        const toolNames = Object.entries(tools).filter(([, v]) => v).map(([k]) => k).join(", ");
+        console.error(`[web-fetcher] 检测到转换工具: ${toolNames || "无"}`);
+        return tools;
+    })().finally(() => {
+        pendingDetection = null;
+    });
 
-    detectedTools = tools;
-    const toolNames = Object.entries(tools).filter(([, v]) => v).map(([k]) => k).join(", ");
-    console.error(`[web-fetcher] 检测到转换工具: ${toolNames || "无"}`);
-    return tools;
+    return pendingDetection;
 }
 
 // 支持通过 LibreOffice 转换的文件扩展名

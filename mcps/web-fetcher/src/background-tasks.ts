@@ -51,6 +51,8 @@ const tasks = new Map<string, BackgroundTask>();
 const runtimeKey = Symbol('background-task-runtime');
 type RuntimeTask = BackgroundTask & { [runtimeKey]?: { cancel: (reason?: 'cancel' | 'timeout' | 'error', message?: string) => Promise<BackgroundTask> } };
 const TASK_TTL_MS = Number(process.env.WEB_FETCHER_BACKGROUND_TASK_TTL || 30 * 60 * 1000);
+let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+let cleanupDueAt = Infinity;
 const MAX_WAIT_SECONDS = 600;
 const backgroundGate = new OperationGate(2, 16, 'background-work');
 const manualGate = new OperationGate(2, 8, 'background-login');
@@ -92,13 +94,30 @@ function makeTaskId(kind: string): string {
 
 function cleanupTasks(): void {
     const now = Date.now();
+    let nextExpiry = Infinity;
     for (const [id, task] of tasks) {
         if (task.status === "running" || task.status === 'cancelling') continue;
-        const updatedMs = new Date(task.updatedAt).getTime();
-        if (Number.isFinite(updatedMs) && now - updatedMs > TASK_TTL_MS) {
+        const expiresAt = Date.parse(task.updatedAt) + TASK_TTL_MS + 1;
+        if (!Number.isFinite(expiresAt)) continue;
+        if (now >= expiresAt) {
             tasks.delete(id);
+        } else {
+            nextExpiry = Math.min(nextExpiry, expiresAt);
         }
     }
+    scheduleTaskCleanup(nextExpiry);
+}
+
+function scheduleTaskCleanup(expiresAt: number): void {
+    if (!Number.isFinite(expiresAt) || (cleanupTimer && cleanupDueAt <= expiresAt)) return;
+    clearTimeout(cleanupTimer);
+    cleanupDueAt = expiresAt;
+    cleanupTimer = setTimeout(() => {
+        cleanupTimer = undefined;
+        cleanupDueAt = Infinity;
+        cleanupTasks();
+    }, Math.min(2_147_483_647, Math.max(1, expiresAt - Date.now())));
+    cleanupTimer.unref?.();
 }
 
 function resolveDeadline(options?: StartBackgroundTaskOptions): { deadlineMs?: number; maxRunMs?: number } {
@@ -178,6 +197,7 @@ export function startBackgroundTask(
         }
         task.finishedAt = nowIso();
         task.updatedAt = task.finishedAt;
+        scheduleTaskCleanup(Date.parse(task.finishedAt) + TASK_TTL_MS + 1);
     };
 
     const armDeadline = (absoluteDeadline: number) => {

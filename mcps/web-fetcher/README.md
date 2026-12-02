@@ -232,6 +232,12 @@ Codex 模型桥默认值保持 `gpt-5.5` + `model_reasoning_effort=medium` + `mo
 
 `web_fetch_screenshot` 的 `viewport` 用于 HTML 网页的响应式布局。预览 SVG、图片、PDF 或 Office 文件时省略这个字段，输出大小仍按原有参数设置。如果混用了参数，工具会返回说明和 `structuredContent.status="needs_input"`，其中 `executionStarted=false`、`imageCount=0`，按 `retry.omitArguments` 调整后再调用一次。真正执行失败、会话失效或不支持的预览入口仍返回错误。
 
+### 7.5.0 冷启动按需加载、流式存储索引与容量保护
+
+33 个 MCP 工具的 Schema 注册与重依赖模块拆离，启动握手阶段不预加载 `playwright`、`jsdom`、`sharp`、`turndown`、Readability、EPUB 或检查器模块，并在首次实际抓取正文时与浏览器导航并行准备正文解析，命中缓存不启动浏览器。远程非文档静态子资源放行原生加载，回环本地开发地址读写跳过正文缓存以防返回旧正文，截图默认档位仅按需调整宽度并保留既有上下文高度。
+
+`localstorage-backup.json` 改用 256 KiB 分块流式 UTF-8 字节偏移索引与每源 SHA256 冲突检测，避免读取与常规检查时整文件解析大备份；自动与显式落盘启用三档单源容量保护（自动回环 64 KiB、自动外网 512 KiB、显式 2 MiB，均可通过环境变量覆盖），超限时保留原有备份与恢复资料目录并将显式快照标记为 `persist-failed`（`origin-size-limit`）。同时限制 `sharp` 缓存与并发、按需回收空闲裸上下文与 EPUB 解析窗口，并在无活跃浏览器页面时暂停 Windows 内存采样子进程。
+
 ## v7.0: 视觉检查与 AI Review
 
 ### `web_fetch_screenshot` 视觉增强

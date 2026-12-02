@@ -48,6 +48,7 @@ test("real Chrome immediate manual close recovers the final cookie and localStor
         browser = await attach(chrome);
         const context = browser.contexts()[0];
         const page = context.pages()[0];
+        await page.waitForURL(`${origin}/cookie`, { waitUntil: "domcontentloaded", timeout: 10_000 });
         await page.waitForFunction(() => localStorage.getItem("synthetic-login"));
         tracker = new StorageSnapshotTracker(context, { intervalMs: 10000 });
         await tracker.start();

@@ -1,4 +1,4 @@
-import { JSDOM } from "jsdom";
+import { createRequire } from "node:module";
 import { Readability } from "@mozilla/readability";
 import TurndownService from "turndown";
 import {
@@ -14,6 +14,21 @@ import {
 } from "./constants.js";
 
 export type OutputMode = "full" | "compact" | "minimal" | "headings";
+
+const requireForExtractor = createRequire(import.meta.url);
+let jsdomConstructor: typeof import("jsdom").JSDOM | undefined;
+let jsdomLoading: Promise<void> | undefined;
+
+export function prepareContentExtraction(): Promise<void> {
+    if (jsdomConstructor) return Promise.resolve();
+    jsdomLoading ??= import("jsdom").then(module => {
+        jsdomConstructor = module.JSDOM;
+    }, error => {
+        jsdomLoading = undefined;
+        throw error;
+    });
+    return jsdomLoading;
+}
 
 // ===== SPA 空壳检测 =====
 
@@ -310,17 +325,30 @@ function isGarbageContent(markdown: string): boolean {
  */
 function extractByPlatformSelectors(
     document: Document,
-    _url: string,
     config: PlatformConfig,
     docTitle: string,
 ): string | null {
-    // 先移除平台特定噪音
-    for (const selector of config.removeSelectors) {
-        try {
-            document.querySelectorAll(selector).forEach((el) => el.remove());
-        } catch { /* 可能不支持的选择器 */ }
+    const detached: Array<{ element: Element; parent: Node; next: ChildNode | null }> = [];
+    try {
+        for (const selector of config.removeSelectors) {
+            try {
+                document.querySelectorAll(selector).forEach(element => {
+                    if (!element.parentNode) return;
+                    detached.push({ element, parent: element.parentNode, next: element.nextSibling });
+                    element.remove();
+                });
+            } catch { /* 可能不支持的选择器 */ }
+        }
+        return extractPlatformContent(document, config, docTitle);
+    } finally {
+        for (let index = detached.length - 1; index >= 0; index--) {
+            const { element, parent, next } = detached[index];
+            parent.insertBefore(element, next);
+        }
     }
+}
 
+function extractPlatformContent(document: Document, config: PlatformConfig, docTitle: string): string | null {
     // 收集所有匹配到的内容元素
     const contentParts: string[] = [];
     for (const selector of config.contentSelectors) {
@@ -558,6 +586,7 @@ export function extractContent(
     html: string,
     url: string
 ): { title: string; content: string } {
+    const JSDOM = jsdomConstructor ??= (requireForExtractor("jsdom") as typeof import("jsdom")).JSDOM;
     const dom = new JSDOM(html, { url });
     const window = dom.window;
     try {
@@ -577,9 +606,7 @@ function extractDocument(document: Document, html: string, url: string): { title
     const platformConfig = PLATFORM_CONFIGS.find((p) => p.match(url));
     if (platformConfig) {
         console.error(`[web-fetcher] 检测到平台配置，使用专用选择器提取`);
-        // 使用克隆的 document 避免影响后续 fallback
-        const cloneForPlatform = document.cloneNode(true) as Document;
-        const platformResult = extractByPlatformSelectors(cloneForPlatform, url, platformConfig, docTitle);
+        const platformResult = extractByPlatformSelectors(document, platformConfig, docTitle);
         if (platformResult) {
             console.error(`[web-fetcher] 平台选择器提取成功 (${platformResult.length} 字符)`);
             return { title: docTitle, content: platformResult };

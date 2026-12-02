@@ -120,3 +120,43 @@ test("real Edge exports localStorage after the source page is already closed", {
         await new Promise(resolve => server.close(resolve));
     }
 });
+
+test("real Edge retains the original profile when a new localStorage value cannot be backed up", { skip: process.env.WEB_FETCHER_LIVE_LOGIN_TEST !== "1", timeout: 45_000 }, async () => {
+    resetProfile();
+    const { chromium } = await import("playwright");
+    const option = "WEB_FETCHER_MAX_AUTO_LOOPBACK_LOCALSTORAGE_ORIGIN_BYTES";
+    const previousLimit = process.env[option];
+    process.env[option] = String(64 * 1024);
+    const server = http.createServer((_request, response) => {
+        response.writeHead(200, { "Content-Type": "text/html" });
+        response.end("<title>Synthetic capacity fixture</title>");
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const largeValue = "x".repeat(70 * 1024);
+    let context;
+    try {
+        const launch = () => chromium.launchPersistentContext(BROWSER_USER_DATA_DIR, { channel: "msedge", headless: true });
+        context = await launch();
+        const page = context.pages()[0];
+        await page.goto(origin);
+        await page.evaluate(value => localStorage.setItem("over-capacity-auth", value), largeValue);
+        await page.close();
+        browserManager.context = context;
+        await browserManager.close();
+        context = undefined;
+        assert.ok(fs.existsSync(path.join(BROWSER_USER_DATA_DIR, markerName)));
+        const backup = fs.existsSync(LOCALSTORAGE_BACKUP_FILE) ? JSON.parse(fs.readFileSync(LOCALSTORAGE_BACKUP_FILE, "utf8")) : {};
+        assert.equal(backup[origin]?.["over-capacity-auth"], undefined);
+        context = await launch();
+        const reopenedPage = context.pages()[0];
+        await reopenedPage.goto(origin);
+        assert.equal(await reopenedPage.evaluate(() => localStorage.getItem("over-capacity-auth")), largeValue);
+    } finally {
+        if (context) await context.close().catch(() => undefined);
+        if (previousLimit === undefined) delete process.env[option];
+        else process.env[option] = previousLimit;
+        restore();
+        await new Promise(resolve => server.close(resolve));
+    }
+});

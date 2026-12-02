@@ -116,7 +116,7 @@ function toolFixture(expectedResult = modelResult(), screenshotFailure = 'naviga
   };
   const memoryFs = { writeFileSync: (filename, value) => files.set(filename, value), existsSync: filename => files.has(filename) };
   const extractor = {
-    extractContent: () => ({ content: article }), compactContent: content => content.slice(0, 500), truncateContent: content => content,
+    extractContent: () => ({ content: article }), prepareContentExtraction: async () => undefined, compactContent: content => content.slice(0, 500), truncateContent: content => content,
     cleanFooterGarbage: content => content, detectSPAIssue: () => null, detectEncodingIssue: () => false, safePageContent: async () => '<article>fixture</article>',
   };
   const modelBridge = {
@@ -160,7 +160,9 @@ function toolFixture(expectedResult = modelResult(), screenshotFailure = 'naviga
   });
   const fetchPage = loadSource('tools/fetch-page', {
     ...common, fs: memoryFs, child_process: childProcess,
-    '../page-access.js': {}, '../navigation-read.js': {}, '../human-verification.js': {}, '../cache.js': {},
+    '../page-access.js': {}, '../navigation-read.js': {}, '../human-verification.js': {},
+    '../readiness.js': { withContentReadinessTarget: (_target, run) => run() },
+    '../cache.js': { pageCache: { get: () => null, set() {}, delete() {} }, isLoopbackPageUrl: () => false },
   }, ['formatAiSummary']);
   const rich = loadSource('tools/fetch-rich', {
     ...common, '../page-access.js': { samePageTarget: () => true },
@@ -251,6 +253,7 @@ async function ownedCliFixture(context, statusLabel = 'Gemini 3.8 Flash (High)',
       },
     }, 'node:fs': nativeRequire('node:fs'), 'node:fs/promises': nativeRequire('node:fs/promises'),
     './memory-sampler.js': { getRuntimeMemorySampler: forbidden('global memory sampler') },
+    './runtime-registry.js': { CLEANUP_PRIORITIES: { antigravityCli: 50 }, registerCleanupHook() {} },
     './antigravity-types.js': antigravityTypes, './antigravity-models.js': antigravityModels,
     './antigravity-rpc.js': {
       async callAntigravityRpc(endpoint, method, payload, options) {
@@ -376,4 +379,91 @@ test('review regression: a known end_turn retains its text and exposes forced cl
   assert.equal(result.cleanup.confirmed, original.cleanup.confirmed);
   assert.equal(result.cleanup.method, original.cleanup.method);
   assert.equal(fixture.alternateCalls.length, 0);
+});
+
+test('review regression: fetch-page ai_summary gracefully falls back to compact when dynamic model-bridge load or prompt build throws', async () => {
+  const files = new Map();
+  const memoryFs = {
+    writeFileSync: (filename, value) => files.set(filename, value),
+    existsSync: filename => files.has(filename),
+  };
+  const failingBridge = {
+    buildSummaryPrompt() { throw new Error('Synthetic model-bridge prompt build failure'); },
+    async generateSummaryText() { throw new Error('Should not be reached'); },
+  };
+  const page = {
+    url: () => url,
+    viewportSize: () => ({ width: 1920, height: 1080 }),
+    async evaluate() { return { names: [], documentVersion: 1, title: 'Fixture' }; },
+    async content() { return '<article>fixture</article>'; },
+    async close() {},
+    async setViewportSize() {},
+    async waitForTimeout() {},
+  };
+  const fetchPage = loadSource('tools/fetch-page', {
+    '../constants.js': constants,
+    '../browser.js': { browserManager: { lastRetryCount: 0, async navigateTo() { return page; } } },
+    '../session.js': { sessionManager: { get: () => page } },
+    '../viewport.js': viewport,
+    '../request-context.js': requestContext,
+    '../extractor.js': {
+      extractContent: () => ({ content: article }),
+      prepareContentExtraction: async () => undefined,
+      compactContent: content => `COMPACT_FALLBACK:${content.slice(0, 80)}`,
+      truncateContent: content => content,
+      cleanFooterGarbage: content => content,
+      detectSPAIssue: () => null,
+      detectEncodingIssue: () => false,
+    },
+    '../model-bridge.js': failingBridge,
+    '../lifecycle.js': { touchActivity() {} },
+    '../background-tasks.js': { startBackgroundTask: forbidden('bg'), waitForBackgroundTask: forbidden('bg'), formatBackgroundTask: forbidden('bg') },
+    '../page-access.js': {},
+    '../navigation-read.js': {},
+    '../human-verification.js': {},
+    '../readiness.js': { withContentReadinessTarget: (_target, run) => run() },
+    '../cache.js': { pageCache: { get: () => null, set() {}, delete() {} }, isLoopbackPageUrl: () => false },
+    fs: memoryFs,
+    child_process: childProcess,
+  }, ['formatAiSummary']);
+
+  const syncRes = await fetchPage.formatAiSummary(article, url, 'auto', false);
+  assert.equal(syncRes.isError, undefined);
+  assert.match(syncRes.content[0].text, /AI Summary 不可用/);
+  assert.match(syncRes.content[0].text, /Synthetic model-bridge prompt build failure/);
+  assert.match(syncRes.content[0].text, /COMPACT_FALLBACK:/);
+  assert.ok(files.size >= 1, 'Full content temp file must still be retained on fallback');
+
+  // Dynamic import failure path (e.g. module load error) also degrades cleanly without unhandled throw
+  const importFailPage = loadSource('tools/fetch-page', {
+    '../constants.js': constants,
+    '../browser.js': { browserManager: { lastRetryCount: 0, async navigateTo() { return page; } } },
+    '../session.js': { sessionManager: { get: () => page } },
+    '../viewport.js': viewport,
+    '../request-context.js': requestContext,
+    '../extractor.js': {
+      extractContent: () => ({ content: article }),
+      prepareContentExtraction: async () => undefined,
+      compactContent: content => `COMPACT_ON_IMPORT_ERR:${content.slice(0, 60)}`,
+      truncateContent: content => content,
+      cleanFooterGarbage: content => content,
+      detectSPAIssue: () => null,
+      detectEncodingIssue: () => false,
+    },
+    '../model-bridge.js': new Proxy({}, { get() { throw new Error('Synthetic dynamic import getter failure'); } }),
+    '../lifecycle.js': { touchActivity() {} },
+    '../background-tasks.js': { startBackgroundTask: forbidden('bg'), waitForBackgroundTask: forbidden('bg'), formatBackgroundTask: forbidden('bg') },
+    '../page-access.js': {},
+    '../navigation-read.js': {},
+    '../human-verification.js': {},
+    '../readiness.js': { withContentReadinessTarget: (_target, run) => run() },
+    '../cache.js': { pageCache: { get: () => null, set() {}, delete() {} }, isLoopbackPageUrl: () => false },
+    fs: memoryFs,
+    child_process: childProcess,
+  }, ['formatAiSummary']);
+
+  const importErrRes = await importFailPage.formatAiSummary(article, url, 'auto', false);
+  assert.equal(importErrRes.isError, undefined);
+  assert.match(importErrRes.content[0].text, /AI Summary 不可用/);
+  assert.match(importErrRes.content[0].text, /COMPACT_ON_IMPORT_ERR:/);
 });

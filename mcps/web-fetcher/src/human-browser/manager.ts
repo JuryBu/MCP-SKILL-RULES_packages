@@ -13,6 +13,7 @@ import { mergeStorageSnapshots, type OriginStorageEvidence, type StorageSnapshot
 import { desktopManager } from "../desktop/manager.js";
 import { normalizeOwnerId } from "../session.js";
 import { sessionManager } from "../session.js";
+import { CLEANUP_PRIORITIES, registerCleanupHook } from "../runtime-registry.js";
 import { detectHumanVerificationSignals, type HumanVerificationDetection } from "../human-verification.js";
 import { logHumanVerificationAudit } from "../human-audit.js";
 import { BrowserAuthState, installOriginStorage } from '../browser-auth-state.js';
@@ -557,3 +558,4 @@ async function waitForCdpReady(port: number, waitMs: number): Promise<void> {
 }
 
 export const humanBrowserManager = new HumanBrowserManager();
+registerCleanupHook("human-browser", CLEANUP_PRIORITIES.humanBrowser, () => humanBrowserManager.closeAll());

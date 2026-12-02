@@ -33,10 +33,20 @@ test('real server advertises additive 7.3 tool and resource contracts', { timeou
         assert.equal(await fs.readFile(path.join(retainedProfile, 'sentinel.txt'), 'utf8'), marker);
         assert.equal(await fs.readFile(path.join(recentVideo, 'sentinel.txt'), 'utf8'), marker);
         assert.equal(await fs.readFile(path.join(unrelatedDirectory, 'sentinel.txt'), 'utf8'), marker);
+        const cleanupDeadline = Date.now() + 3000;
+        while (Date.now() < cleanupDeadline) {
+            try {
+                await fs.stat(staleVideo);
+                await new Promise(resolve => setTimeout(resolve, 25));
+            } catch (error) {
+                if (error?.code === 'ENOENT') break;
+                throw error;
+            }
+        }
         await assert.rejects(fs.stat(staleVideo), { code: 'ENOENT' });
-        assert.equal(client.getServerVersion()?.version, '7.4.2');
+        assert.equal(client.getServerVersion()?.version, '7.5.0');
         const hello = await client.readResource({ uri: 'web-fetcher://test/hello' });
-        assert.ok(hello.contents.some(item => item.text?.includes('v7.4.2')));
+        assert.ok(hello.contents.some(item => item.text?.includes('v7.5.0')));
         const listed = await client.listTools();
         assert.equal(listed.tools.length, 33);
         const byName = new Map(listed.tools.map(tool => [tool.name, tool]));

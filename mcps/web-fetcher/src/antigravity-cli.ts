@@ -10,6 +10,7 @@ import { getRuntimeMemorySampler, type MemoryProvider } from './memory-sampler.j
 import { antigravityFailure, remainingAntigravityMs, type AntigravityEndpoint, type AntigravityOutcome, type AntigravityRequest, type AntigravityResult } from './antigravity-types.js';
 import { getAntigravityCapacityCandidates, parseAntigravityAgentCatalog, parseAntigravityCatalog, selectAntigravityModel } from './antigravity-models.js';
 import { callAntigravityRpc } from './antigravity-rpc.js';
+import { CLEANUP_PRIORITIES, registerCleanupHook } from './runtime-registry.js';
 
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_PROTOCOL_BYTES = 8 * 1024 * 1024;
@@ -686,3 +687,4 @@ export function getAntigravityCliStatus(): ReturnType<AntigravityCliClient['getS
 export function withCliEndpoint(request: AntigravityRequest, work: (endpoint: AntigravityEndpoint, scopedRequest: AntigravityRequest) => Promise<AntigravityResult>): Promise<AntigravityCliResult> { return defaultClient.withEndpoint(request, work); }
 export function callCliAgent(request: AntigravityRequest): Promise<AntigravityCliResult> { return defaultClient.callAgent(request); }
 export function disposeAntigravityCli(): Promise<void> { return defaultClient.dispose(); }
+registerCleanupHook('antigravity-cli', CLEANUP_PRIORITIES.antigravityCli, () => disposeAntigravityCli());

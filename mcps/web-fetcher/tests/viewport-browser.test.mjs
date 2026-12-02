@@ -168,9 +168,11 @@ test("headless Edge responsive viewport through real MCP HTTP tools", { timeout:
             assert.match(textOf(inspection), /CSS 390 x 844 mobile/);
         });
 
-        await contextTest.test("omitted viewport preserves legacy screenshot quality width and session default", async () => {
+        await contextTest.test("omitted viewport preserves legacy still and rich image dimensions and session default", async () => {
             const screenshot = await call("web_fetch_screenshot", { url, quality: "fast" });
             assert.deepEqual(await dimensions(screenshot), { width: 1024, height: 650 });
+            const rich = await call("web_fetch_rich", { url, quality: "fast", compact: "full" });
+            assert.deepEqual(await dimensions(rich), { width: 1024, height: 650 });
             const session = await call("web_interact", { url, ownerId, action: "evaluate", value: "JSON.stringify({width:innerWidth,height:innerHeight})" });
             assert.match(textOf(session), /"width":900/);
             const sessionId = sessionIdOf(session);

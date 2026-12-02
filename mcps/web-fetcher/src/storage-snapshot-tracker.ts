@@ -9,7 +9,7 @@ export class StorageSnapshotTracker {
     private readonly intervalMs: number;
     private readonly prefix: string;
     private readonly origins = new Set<string>();
-    private readonly pageListeners = new Map<any, (frame: any) => void>();
+    private readonly pageListeners = new Map<any, { navigate: (frame: any) => void; close: () => void }>();
     private pageListener?: (page: any) => void;
     private trackingComplete = false;
     readonly writeState: StorageWriteState;
@@ -49,7 +49,7 @@ export class StorageSnapshotTracker {
     private observePage(page: any): void {
         try {
             this.observeUrl(page.url());
-            if (this.pageListeners.has(page)) return;
+            if (page.isClosed?.() || this.pageListeners.has(page)) return;
             if (typeof page.on !== "function" || typeof page.removeListener !== "function") {
                 this.trackingComplete = false;
                 return;
@@ -67,12 +67,23 @@ export class StorageSnapshotTracker {
                 }
                 try { this.observeUrl(frame.url()); } catch { this.trackingComplete = false; }
             };
+            const close = () => this.detachPage(page);
+            this.pageListeners.set(page, { navigate: listener, close });
             page.on("framenavigated", listener);
-            this.pageListeners.set(page, listener);
+            if (typeof page.once === "function") page.once("close", close);
+            else page.on("close", close);
             for (const frame of page.frames?.() ?? []) listener(frame);
         } catch {
             this.trackingComplete = false;
         }
+    }
+
+    private detachPage(page: any): void {
+        const listeners = this.pageListeners.get(page);
+        if (!listeners) return;
+        this.pageListeners.delete(page);
+        page.removeListener("framenavigated", listeners.navigate);
+        page.removeListener("close", listeners.close);
     }
 
     private schedule(): void {
@@ -104,8 +115,7 @@ export class StorageSnapshotTracker {
         await this.queue;
         if (reason) await this.capture(reason);
         if (this.pageListener) this.context.removeListener("page", this.pageListener);
-        for (const [page, listener] of this.pageListeners) page.removeListener("framenavigated", listener);
-        this.pageListeners.clear();
+        for (const page of this.pageListeners.keys()) this.detachPage(page);
         this.pageListener = undefined;
         return this.summary();
     }

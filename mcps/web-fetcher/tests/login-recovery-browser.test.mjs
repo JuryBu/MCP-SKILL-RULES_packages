@@ -231,13 +231,13 @@ async function stableProfileManifest(profile, context) {
         previous = current;
         if (stableComparisons >= 2) {
             const evidence = { samples, stableComparisons, changedFilesBeforeBaseline: [...observedChanges] };
-            context.diagnostic(`abnormal original profile stability: fingerprintSamples=${samples} stableComparisons=${stableComparisons} changedFilesBeforeBaseline=${observedChanges.size}`);
+            context.diagnostic(`exited original profile stability: fingerprintSamples=${samples} stableComparisons=${stableComparisons} changedFilesBeforeBaseline=${observedChanges.size}`);
             if (observedChanges.size) context.diagnostic(`original profile changed paths before stable baseline: ${JSON.stringify([...observedChanges])}`);
             return { manifest: current, evidence };
         }
     }
     context.diagnostic(`original profile did not stabilize: fingerprintSamples=${samples} changedPaths=${JSON.stringify([...observedChanges])}`);
-    throw new Error("abnormally exited original profile did not reach two stable read-only fingerprint comparisons");
+    throw new Error("exited original profile did not reach two stable read-only fingerprint comparisons");
 }
 
 async function preserveCrashEvidence(fixture, context, summary, probe = "crash") {
@@ -343,11 +343,11 @@ async function runFixture(context, run) {
                 await crashOwnedChrome(browser, chrome);
                 return tracker ? tracker.stop() : undefined;
             },
-            async recover(startUrl, options, fixtureOptions = {}) {
+            async recover(startUrl, options) {
                 assert.ok(chrome.process.exitCode !== null || chrome.process.signalCode !== null, "recovery starts only after original Chrome exit");
                 assert.equal((await recoveryCopyPaths()).length, 0, "recovery starts without old working copies");
-                const stabilized = fixtureOptions.waitForStableProfile ? await stableProfileManifest(chrome.tempProfile, context) : undefined;
-                const beforeManifest = stabilized?.manifest ?? await profileManifest(chrome.tempProfile);
+                const stabilized = await stableProfileManifest(chrome.tempProfile, context);
+                const beforeManifest = stabilized.manifest;
                 const started = Date.now();
                 const recovered = await helper.recoverClosedChromeStorage(chrome, startUrl, options);
                 const afterManifest = await profileManifest(chrome.tempProfile);
@@ -355,7 +355,7 @@ async function runFixture(context, run) {
                 fixture.lastRecoveryResult = recovered;
                 fixture.lastRecoveryEvidence = {
                     changedOriginalFiles: changed,
-                    originalProfileStability: stabilized?.evidence,
+                    originalProfileStability: stabilized.evidence,
                     originalBeforeSha256: Object.fromEntries(beforeManifest),
                     originalAfterSha256: Object.fromEntries(afterManifest),
                 };
@@ -587,7 +587,7 @@ test("real abnormal Chrome exit reports incomplete recovery and retains its unsa
             assert.equal(tracked.localStorageDomains.length, 0, "tracker has no final localStorage fallback after crash");
             assert.equal(tracked.originTrackingComplete, true, "crashed origin coverage remains known");
             const requestsBefore = site.requests;
-            const recovered = await fixture.recover(site.origin, { origins: tracked.observedOrigins, originTrackingComplete: tracked.originTrackingComplete }, { waitForStableProfile: true });
+            const recovered = await fixture.recover(site.origin, { origins: tracked.observedOrigins, originTrackingComplete: tracked.originTrackingComplete });
             const persistentMatches = recovered.cookies.some(cookie => cookie.name === "synthetic-crash-persistent" && cookie.value === finalValue);
             const sessionOnlyMatches = recovered.cookies.some(cookie => cookie.name === "synthetic-crash-session-only" && cookie.value === finalValue);
             const localStorageMatches = helper.getLocalStorageForOrigin(site.origin)?.["synthetic-crash-final"] === finalValue;

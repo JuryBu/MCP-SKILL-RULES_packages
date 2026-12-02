@@ -9,13 +9,12 @@ import { throwIfRequestExpired, remainingRequestMs } from '../request-context.js
 import { detectHumanVerificationSignals } from "../human-verification.js";
 import { viewportSchema, assertViewportTarget, applyExplicitViewport } from "../viewport.js";
 import { withContentReadinessTarget } from "../readiness.js";
-import { extractContent, truncateContent, compactContent, cleanFooterGarbage, detectSPAIssue, detectEncodingIssue, type OutputMode } from "../extractor.js";
-import { pageCache } from "../cache.js";
+import { extractContent, prepareContentExtraction, truncateContent, compactContent, cleanFooterGarbage, detectSPAIssue, detectEncodingIssue, type OutputMode } from "../extractor.js";
+import { isLoopbackPageUrl, pageCache } from "../cache.js";
 import { touchActivity } from "../lifecycle.js";
 import { SUMMARY_CHAIN_VALUES, SUMMARY_PREVIEW_LENGTH, TEMP_PAGE_PREFIX, appendTiming, resolveSummaryModelChain, type SummaryChain } from "../constants.js";
-import { buildSummaryPrompt, generateSummaryText, type SummaryBridgeResult } from "../model-bridge.js";
+import type { SummaryBridgeResult } from "../model-bridge.js";
 import { startBackgroundTask, waitForBackgroundTask, formatBackgroundTask } from "../background-tasks.js";
-import TurndownService from "turndown";
 import { execFile } from "child_process";
 import fs from "fs";
 import path from "path";
@@ -273,6 +272,7 @@ export function registerFetchPage(server: McpServer): void {
 
                                 if (fs.existsSync(htmlPath)) {
                                     const htmlContent = fs.readFileSync(htmlPath, "utf-8");
+                                    const { default: TurndownService } = await import("turndown");
                                     const td = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced", bulletListMarker: "-" });
                                     td.remove(["script", "style", "noscript"]);
                                     const mdContent = td.turndown(htmlContent).trim();
@@ -309,7 +309,7 @@ export function registerFetchPage(server: McpServer): void {
             }
 
             // PageCache: 无特殊参数时使用缓存（scrollCount/waitFor 跳过）
-            const useCache = !params.sessionId && !params.scrollCount && !params.waitFor && !params.viewport;
+            const useCache = !params.sessionId && !params.scrollCount && !params.waitFor && !params.viewport && !isLoopbackPageUrl(sourceUrl);
             if (useCache) {
                 const cached = pageCache.get(sourceUrl);
                 if (cached) {
@@ -324,6 +324,12 @@ export function registerFetchPage(server: McpServer): void {
             }
 
             let page: Page | null | undefined;
+            let extractorPreparation: Promise<void> | undefined;
+            const startExtractorPreparation = () => {
+                if (!extractorPreparation && typeof prepareContentExtraction === "function") {
+                    extractorPreparation = prepareContentExtraction().catch(() => undefined);
+                }
+            };
             try {
                 if (params.sessionId) {
                     page = sessionManager.get(params.sessionId, params.ownerId);
@@ -336,17 +342,22 @@ export function registerFetchPage(server: McpServer): void {
                     if (params.url && !samePageTarget(sourceUrl, params.url)) {
                         throw new Error(`url 与现有会话页面不匹配：当前为 ${sourceUrl}`);
                     }
+                    startExtractorPreparation();
                     await browserManager.checkAndHandleVerification(page, sourceUrl, { waitFor: params.waitFor });
                     if (params.waitFor) await page.waitForSelector(params.waitFor, { timeout: params.timeout ?? 30000 });
                     if (params.scrollCount) await browserManager.scrollPage(page, params.scrollCount);
                 } else {
                     assertViewportTarget(sourceUrl, params.viewport);
-                    page = await withContentReadinessTarget(params.waitFor, () => browserManager.navigateTo(sourceUrl, {
+                    const navigatePromise = withContentReadinessTarget(params.waitFor, () => browserManager.navigateTo(sourceUrl, {
                         viewport: params.viewport,
                         waitFor: params.waitFor,
                         timeout: params.timeout,
                         scrollCount: params.scrollCount,
                     }));
+                    if (!/\.pdf(?:[?#]|$)/i.test(sourceUrl)) {
+                        startExtractorPreparation();
+                    }
+                    page = await navigatePromise;
                 }
                 await applyExplicitViewport(page, params.viewport);
 
@@ -478,6 +489,7 @@ export function registerFetchPage(server: McpServer): void {
                     const fileName = sourceUrl.split('/').pop() || 'PDF';
                     resultContent = `# ${decodeURIComponent(fileName)}\n\n> PDF 文档，共 ${totalPages} 页，提取了 ${pageNums.length} 页文本\n\n${textParts.join('\n\n---\n\n')}`;
                 } else if (snapshot.useIframes) {
+                    const { default: TurndownService } = await import("turndown");
                     const td = new TurndownService({
                         headingStyle: "atx",
                         codeBlockStyle: "fenced",
@@ -490,6 +502,9 @@ export function registerFetchPage(server: McpServer): void {
                     const pageTitle = snapshot.title || "无标题";
                     resultContent = cleanFooterGarbage(truncateContent(`# ${pageTitle}\n\n${iframeMarkdown}`));
                 } else {
+                    if (extractorPreparation) {
+                        await extractorPreparation;
+                    }
                     const html = snapshot.html;
                     let { content } = extractContent(html, sourceUrl);
 
@@ -567,7 +582,10 @@ export function registerFetchPage(server: McpServer): void {
 
                 // 缓存成功结果（仅内容足够丰富时）
                 if (useCache && resultContent && resultContent.length > 100) {
-                    pageCache.set(params.url ?? sourceUrl, resultContent);
+                    const requestedCacheUrl = params.url ?? sourceUrl;
+                    if (!isLoopbackPageUrl(requestedCacheUrl) && !isLoopbackPageUrl(sourceUrl)) {
+                        pageCache.set(requestedCacheUrl, resultContent);
+                    }
                 }
 
                 return appendTiming(await formatOutput(resultContent, sourceUrl, outputMode, modelChain, params.background, params.model), startTime, browserManager.lastRetryCount);
@@ -664,59 +682,59 @@ async function formatAiSummary(content: string, url: string, modelChain: Summary
         fs.writeFileSync(filePath, content.endsWith('\n') ? content : content + '\n', "utf-8");
     } catch { /* non-critical */ }
 
-    // 2. 构造统一 prompt 并通过桥接调用
-    const { prompt } = buildSummaryPrompt(content, url);
-    if (background) {
-        const task = startBackgroundTask("web-fetch-ai-summary", async (runContext) => {
-            const result = await generateSummaryText(prompt, modelChain, getAiSummaryBackgroundTimeoutMs(), runContext.signal, model);
-            runContext.updateMetadata({ modelCall: {
-                chainUsed: result.chainUsed, transport: result.transport, modelUsed: result.modelUsed, modelSource: result.modelSource, outcome: result.outcome,
-                submitted: result.submitted, outcomeUnknown: result.outcomeUnknown, fallbackAllowed: result.fallbackAllowed,
-                ...(result.cleanup ? { cleanup: result.cleanup } : {}),
-            } });
-            if (result.text && result.providerLabel && result.chainUsed) {
-                const summaryChars = result.text.length;
-                const ratio = ((1 - summaryChars / content.length) * 100).toFixed(0);
-                return [
-                    `🤖 AI 摘要 (by ${result.providerLabel})`,
-                    "",
-                    result.text,
-                    result.cleanup?.warnings.length ? `⚠️ CLI 清理: ${result.cleanup.warnings.join("；")}` : "",
-                    "",
-                    "---",
-                    `📄 完整内容保存于: ${filePath}`,
-                    `🔗 使用链路: ${result.chainUsed}${result.transport ? ` / ${result.transport}` : ""}${result.modelUsed ? ` / ${result.modelUsed}` : ""}`,
-                    `📊 原文 ${content.length} 字 → 摘要 ${summaryChars} 字 (压缩 ${ratio}%)`,
-                ].join("\n");
-            }
-            throw new Error([
-                `⚠️ AI Summary 后台任务失败（modelChain=${modelChain}）`,
-                result.error ? `📋 ${result.error}` : "",
-                result.outcome ? `结果: ${result.outcome}；提交生成: ${result.submitted === true ? "是" : "否"}；结果未知: ${result.outcomeUnknown === true ? "是" : "否"}；实际入口: ${result.transport ?? "未启动"}；模型: ${result.modelUsed ?? "未选型"}` : "",
-                `📄 完整内容保存于: ${filePath}`,
-            ].filter(Boolean).join("\n"));
-        }, {
-            maxRunMs: WEB_AI_BACKGROUND_MAX_RUN_MS,
-            timeoutMessage: `Web AI Summary 后台任务超时（${Math.round(WEB_AI_BACKGROUND_MAX_RUN_MS / 1000)}s）`,
-        });
-        return {
-            content: [{
-                type: "text" as const,
-                text: [
-                    "🚀 AI Summary 已转入后台任务",
-                    `🆔 taskId: ${task.id}`,
-                    `🔗 modelChain: ${modelChain}`,
-                    `⏳ deadlineAt: ${task.deadlineAt}`,
-                    `📄 完整内容保存于: ${filePath}`,
-                    "💡 后续调用 web_fetch_page(taskId=\"...\", waitSeconds=30-45) 查询结果",
-                ].join("\n"),
-            }],
-        };
-    }
-
+    // 2. 构造统一 prompt 并通过桥接调用（动态导入与构 prompt 均纳入 try/catch，确保异常安全降级 compact）
     let lastAiSummaryError: string | undefined;
     let modelCall: Omit<SummaryBridgeResult, "text" | "error" | "providerLabel"> | undefined;
     try {
+        const { buildSummaryPrompt, generateSummaryText } = await import("../model-bridge.js");
+        const { prompt } = buildSummaryPrompt(content, url);
+        if (background) {
+            const task = startBackgroundTask("web-fetch-ai-summary", async (runContext) => {
+                const result = await generateSummaryText(prompt, modelChain, getAiSummaryBackgroundTimeoutMs(), runContext.signal, model);
+                runContext.updateMetadata({ modelCall: {
+                    chainUsed: result.chainUsed, transport: result.transport, modelUsed: result.modelUsed, modelSource: result.modelSource, outcome: result.outcome,
+                    submitted: result.submitted, outcomeUnknown: result.outcomeUnknown, fallbackAllowed: result.fallbackAllowed,
+                    ...(result.cleanup ? { cleanup: result.cleanup } : {}),
+                } });
+                if (result.text && result.providerLabel && result.chainUsed) {
+                    const summaryChars = result.text.length;
+                    const ratio = ((1 - summaryChars / content.length) * 100).toFixed(0);
+                    return [
+                        `🤖 AI 摘要 (by ${result.providerLabel})`,
+                        "",
+                        result.text,
+                        result.cleanup?.warnings.length ? `⚠️ CLI 清理: ${result.cleanup.warnings.join("；")}` : "",
+                        "",
+                        "---",
+                        `📄 完整内容保存于: ${filePath}`,
+                        `🔗 使用链路: ${result.chainUsed}${result.transport ? ` / ${result.transport}` : ""}${result.modelUsed ? ` / ${result.modelUsed}` : ""}`,
+                        `📊 原文 ${content.length} 字 → 摘要 ${summaryChars} 字 (压缩 ${ratio}%)`,
+                    ].join("\n");
+                }
+                throw new Error([
+                    `⚠️ AI Summary 后台任务失败（modelChain=${modelChain}）`,
+                    result.error ? `📋 ${result.error}` : "",
+                    result.outcome ? `结果: ${result.outcome}；提交生成: ${result.submitted === true ? "是" : "否"}；结果未知: ${result.outcomeUnknown === true ? "是" : "否"}；实际入口: ${result.transport ?? "未启动"}；模型: ${result.modelUsed ?? "未选型"}` : "",
+                    `📄 完整内容保存于: ${filePath}`,
+                ].filter(Boolean).join("\n"));
+            }, {
+                maxRunMs: WEB_AI_BACKGROUND_MAX_RUN_MS,
+                timeoutMessage: `Web AI Summary 后台任务超时（${Math.round(WEB_AI_BACKGROUND_MAX_RUN_MS / 1000)}s）`,
+            });
+            return {
+                content: [{
+                    type: "text" as const,
+                    text: [
+                        "🚀 AI Summary 已转入后台任务",
+                        `🆔 taskId: ${task.id}`,
+                        `🔗 modelChain: ${modelChain}`,
+                        `⏳ deadlineAt: ${task.deadlineAt}`,
+                        `📄 完整内容保存于: ${filePath}`,
+                        "💡 后续调用 web_fetch_page(taskId=\"...\", waitSeconds=30-45) 查询结果",
+                    ].join("\n"),
+                }],
+            };
+        }
         const result = await generateSummaryText(prompt, modelChain, undefined, undefined, model);
         const { text: _text, error: _error, providerLabel: _providerLabel, ...state } = result;
         modelCall = state;

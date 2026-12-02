@@ -1,8 +1,18 @@
 import { performance } from 'node:perf_hooks';
-import type { Frame, Page } from 'playwright';
+import type { Frame, Page, Request } from 'playwright';
 import { getRequestContext, remainingRequestMs, RequestAdmissionError, throwIfRequestExpired, withRequestStage } from './request-context.js';
 
 type ReadTarget = Page | Frame;
+const nativeAssetTypes = new Set(['image', 'stylesheet', 'font', 'script', 'media']);
+
+export function shouldUseNativeAssetLoading(
+    request: Pick<Request, 'url' | 'isNavigationRequest' | 'method' | 'resourceType'>,
+    isLocalDevelopment: boolean,
+): boolean {
+    if (isLocalDevelopment || request.isNavigationRequest() || request.method() !== 'GET') return false;
+    const url = request.url();
+    return (url.startsWith('https://') || url.startsWith('http://')) && nativeAssetTypes.has(request.resourceType());
+}
 
 export interface NavigationReadOptions {
     phase: string;

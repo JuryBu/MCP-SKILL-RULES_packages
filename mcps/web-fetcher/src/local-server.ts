@@ -1,6 +1,7 @@
 import http from "http";
 import fs from "fs";
 import path from "path";
+import { CLEANUP_PRIORITIES, registerCleanupHook } from "./runtime-registry.js";
 
 /**
  * 临时 HTTP 服务器
@@ -161,6 +162,10 @@ export function stopAllServers(): void {
         stopServer(dir);
     }
 }
+
+registerCleanupHook("local-server", CLEANUP_PRIORITIES.localServer, () => {
+    stopAllServers();
+});
 
 /**
  * 检查 HTML 文件是否属于多文件项目（同目录下有 .js/.css/.json 等关联文件）

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { performance } from "node:perf_hooks";
-import { sessionManager, type SessionManager } from "./session.js";
+import type { SessionManager } from "./session.js";
 import { getRequestContext, OperationGate, RequestAdmissionError, runWithRequestContext, throwIfRequestExpired, withRequestStage } from "./request-context.js";
 import { assertPageAccessible, pageAccessResult, PageAccessError } from './page-access.js';
 import { decorateRuntimeResult } from './runtime-status.js';
@@ -39,7 +39,8 @@ export class ToolConcurrency {
     private readonly control: OperationGate;
     private readonly poll: OperationGate;
     private readonly login: OperationGate;
-    private readonly sessions: SessionManager;
+    private sessions?: SessionManager;
+    private sessionsPromise?: Promise<SessionManager>;
 
     constructor(private readonly options: ToolConcurrencyOptions = {}) {
         const maxQueue = options.maxQueue ?? 64;
@@ -48,7 +49,16 @@ export class ToolConcurrency {
         this.control = new OperationGate(options.maxControl ?? 8, maxQueue, "tool-control");
         this.poll = new OperationGate(options.maxPoll ?? 8, maxQueue, "task-poll");
         this.login = new OperationGate(options.maxLogin ?? 2, 8, "manual-login");
-        this.sessions = options.sessions ?? sessionManager;
+        this.sessions = options.sessions;
+    }
+
+    private async resolveSessions(): Promise<SessionManager> {
+        if (this.sessions) return this.sessions;
+        this.sessionsPromise ??= import("./session.js").then(({ sessionManager }) => {
+            this.sessions = sessionManager;
+            return sessionManager;
+        });
+        return this.sessionsPromise;
     }
 
     getStats() {
@@ -78,11 +88,15 @@ export class ToolConcurrency {
             const context = getRequestContext()!;
             let started = false;
             try {
+                const inspectSession = typeof args.sessionId === 'string' && ['web_interact', 'web_pipeline', 'web_inspect', 'web_fetch_page', 'web_fetch_rich', 'web_fetch_screenshot'].includes(name);
+                const usePageLock = requestClass !== "control" && requestClass !== "poll" && typeof args.sessionId === "string"
+                    && ["web_interact", "web_pipeline", "web_inspect", "desktop_inspect", "desktop_screenshot", "web_fetch_page", "web_fetch_rich", "web_fetch_screenshot"].includes(name);
+                const sessions = inspectSession || usePageLock ? await this.resolveSessions() : undefined;
                 const invoke = async () => this.withPermit(requestClass, async () => {
                     throwIfRequestExpired();
                     started = true;
-                    const inspectedPage = typeof args.sessionId === 'string' && ['web_interact', 'web_pipeline', 'web_inspect', 'web_fetch_page', 'web_fetch_rich', 'web_fetch_screenshot'].includes(name)
-                        ? this.sessions.get(args.sessionId, context.ownerId) : null;
+                    const inspectedPage = inspectSession && sessions
+                        ? sessions.get(args.sessionId as string, context.ownerId) : null;
                     if (inspectedPage && !['navigate', 'goto'].includes(String(args.action))) {
                         await assertPageAccessible(inspectedPage, { url: inspectedPage.url(), waitFor: typeof args.waitFor === 'string' ? args.waitFor : undefined });
                     }
@@ -94,10 +108,8 @@ export class ToolConcurrency {
                     }
                     return result;
                 });
-                const usePageLock = requestClass !== "control" && requestClass !== "poll" && typeof args.sessionId === "string"
-                    && ["web_interact", "web_pipeline", "web_inspect", "desktop_inspect", "desktop_screenshot", "web_fetch_page", "web_fetch_rich", "web_fetch_screenshot"].includes(name);
-                const result = await (usePageLock
-                    ? this.sessions.withOperation(args.sessionId as string, context.ownerId, invoke, { signal: context.signal, deadline: context.deadline, queueTimeoutMs: this.options.queueTimeoutMs })
+                const result = await (usePageLock && sessions
+                    ? sessions.withOperation(args.sessionId as string, context.ownerId, invoke, { signal: context.signal, deadline: context.deadline, queueTimeoutMs: this.options.queueTimeoutMs })
                     : invoke());
                 return result && typeof result === 'object' ? {
                     ...result,

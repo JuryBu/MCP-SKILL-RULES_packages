@@ -6,7 +6,7 @@ import { sessionManager } from "../session.js";
 import { samePageTarget } from "../page-access.js";
 import { randomUUID } from "node:crypto";
 import { viewportSchema, assertViewportTarget, applyExplicitViewport } from "../viewport.js";
-import { extractContent, compactContent, truncateContent, cleanFooterGarbage, detectSPAIssue, detectEncodingIssue, safePageContent, type OutputMode } from "../extractor.js";
+import { extractContent, prepareContentExtraction, compactContent, truncateContent, cleanFooterGarbage, detectSPAIssue, detectEncodingIssue, safePageContent, type OutputMode } from "../extractor.js";
 import { touchActivity } from "../lifecycle.js";
 import {
     QUALITY_PRESETS,
@@ -16,7 +16,21 @@ import {
     SUMMARY_CHAIN_VALUES,
 } from "../constants.js";
 import { saveTempFile, generateCacheKey, splitOversizedImage } from "../temp-store.js";
-import { buildSummaryPrompt, generateSummaryText, type SummaryBridgeResult } from "../model-bridge.js";
+import type { SummaryBridgeResult } from "../model-bridge.js";
+
+const NON_HTML_DOCUMENT_EXTENSION = /\.(?:pdf|docx?|pptx?|xlsx?|ods|odt|odp|rtf|epub|tex|csv|tsv|txt|md|json|ya?ml|xml|zip|jpe?g|png|gif|webp|bmp|tiff?|avif)$/i;
+
+function resolveRichPreferredViewport(url: string, viewportWidth: number, explicitViewport?: unknown): { width: number } | undefined {
+    if (explicitViewport || viewportWidth === 1920) return undefined;
+    try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+        if (NON_HTML_DOCUMENT_EXTENSION.test(decodeURIComponent(parsed.pathname))) return undefined;
+        return { width: viewportWidth };
+    } catch {
+        return undefined;
+    }
+}
 
 const FetchRichInputSchema = z.object({
     viewport: viewportSchema.optional(),
@@ -178,6 +192,12 @@ export function registerFetchRich(server: McpServer): void {
                     }
                 }
 
+                let extractorPreparation: Promise<void> | undefined;
+                const startExtractorPreparation = () => {
+                    if (!extractorPreparation && typeof prepareContentExtraction === "function") {
+                        extractorPreparation = prepareContentExtraction().catch(() => undefined);
+                    }
+                };
                 if (params.sessionId) {
                     page = sessionManager.get(params.sessionId, params.ownerId);
                     if (!page) throw new Error("会话不存在、已关闭或 ownerId 不匹配");
@@ -187,16 +207,21 @@ export function registerFetchRich(server: McpServer): void {
                         throw new Error("sessionId 只支持已打开的普通 http(s) 网页，不支持 file/Office/PDF/EPUB 文档路线");
                     }
                     if (params.url && !samePageTarget(sourceUrl, params.url)) throw new Error(`url 与现有会话页面不匹配：当前为 ${sourceUrl}`);
+                    startExtractorPreparation();
                     await browserManager.checkAndHandleVerification(page, sourceUrl);
                     if (params.scrollCount) await browserManager.scrollPage(page, params.scrollCount);
                 } else {
-                    page = await browserManager.navigateTo(sourceUrl, {
+                    const preferredViewport = resolveRichPreferredViewport(sourceUrl, qConfig.viewportWidth, params.viewport);
+                    const navigatePromise = browserManager.navigateTo(sourceUrl, {
                         viewport: params.viewport,
+                        preferredViewport,
                         timeout: params.timeout,
                         scrollCount: params.scrollCount,
                         pageNumber: params.page,
                         pageNumbers: pageNumbers && pageNumbers.length > 0 ? pageNumbers : undefined,
                     });
+                    startExtractorPreparation();
+                    page = await navigatePromise;
                 }
 
                 // 根据 quality 调整视口（file:// 跳过，防止裁剪）
@@ -247,6 +272,9 @@ export function registerFetchRich(server: McpServer): void {
 
                 // 2) 文本提取
                 const html = await safePageContent(page);
+                if (extractorPreparation) {
+                    await extractorPreparation;
+                }
                 let { content } = extractContent(html, sourceUrl);
 
                 // v5.2: NGA 等 GBK 编码站点修复 — Node.js HTTP + iconv
@@ -313,6 +341,7 @@ export function registerFetchRich(server: McpServer): void {
                 if (compactMode === "ai_summary") {
                     // AI Summary 模式：通过模型桥生成智能摘要
                     try {
+                        const { buildSummaryPrompt, generateSummaryText } = await import("../model-bridge.js");
                         const { prompt } = buildSummaryPrompt(content, sourceUrl);
                         const result = await generateSummaryText(prompt, modelChain, undefined, undefined, params.model);
                         const { text: _text, error: _error, providerLabel: _providerLabel, ...state } = result;

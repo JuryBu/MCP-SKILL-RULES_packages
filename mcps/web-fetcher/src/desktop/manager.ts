@@ -4,6 +4,7 @@ import type { Browser, ElectronApplication, Page } from "playwright";
 import { chromium, _electron as electron } from "playwright";
 import { ensureTempDirs, generateCacheKey, TEMP_DIRS } from "../temp-store.js";
 import { normalizeOwnerId, sessionManager } from "../session.js";
+import { CLEANUP_PRIORITIES, registerCleanupHook } from "../runtime-registry.js";
 import { extractDomStructureFromPage } from "../inspector/dom-inspector.js";
 import type { PageStructure } from "../inspector/types.js";
 import {
@@ -467,3 +468,4 @@ class DesktopManager {
 }
 
 export const desktopManager = new DesktopManager();
+registerCleanupHook("desktop", CLEANUP_PRIORITIES.desktop, () => desktopManager.closeAll());

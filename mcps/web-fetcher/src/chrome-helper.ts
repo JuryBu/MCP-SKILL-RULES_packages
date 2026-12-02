@@ -12,7 +12,7 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import net from "net";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { COOKIES_BACKUP_FILE, LOCALSTORAGE_BACKUP_FILE } from "./constants.js";
 import {
     addStorageIssue, captureBrowserStorage, mergeStorageSnapshots, storageFailureCode, storageOrigin,
@@ -245,6 +245,9 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
     try {
         fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
         fs.renameSync(tmpPath, filePath);
+        if (path.resolve(filePath) === path.resolve(LOCALSTORAGE_BACKUP_FILE)) {
+            invalidateLocalStorageIndex();
+        }
     } finally {
         if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
     }
@@ -333,11 +336,831 @@ export function waitForChromeClose(chromeProcess: ChildProcess): Promise<void> {
     });
 }
 
-// ========== v6.4: localStorage 持久化 ==========
+// ========== v6.4 / v7.5: localStorage 持久化（流式字节索引 + 懒 baseline + 分层熔断） ==========
 
-/** localStorage 备份格式：按域名存储 */
-interface LocalStorageBackup {
-    [domain: string]: { [key: string]: string };
+export interface SaveLocalStorageOptions {
+    maxOriginBytes?: number;
+}
+
+const RESTORE_REVISION_MARKER = "__mcp_web_fetcher_restore_revision__";
+const LOCALSTORAGE_INDEX_CHUNK_BYTES = 256 * 1024;
+const MAX_TOP_LEVEL_KEY_BYTES = 1024 * 1024;
+const MAX_JSON_NESTING_DEPTH = 1024;
+const DEFAULT_MAX_LOCALSTORAGE_ORIGIN_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_AUTO_LOCALSTORAGE_ORIGIN_BYTES = 512 * 1024;
+const DEFAULT_MAX_AUTO_LOOPBACK_LOCALSTORAGE_ORIGIN_BYTES = 64 * 1024;
+
+interface LocalStorageIndexEntry {
+    keyStart: number;
+    keyEnd: number;
+    start: number;
+    end: number;
+    digest: string;
+}
+
+interface LocalStorageIndexCache {
+    filePath: string;
+    size: bigint;
+    mtimeNs: bigint;
+    ctimeNs: bigint;
+    ino: bigint;
+    entries: Map<string, LocalStorageIndexEntry>;
+}
+
+let localStorageIndexCache: LocalStorageIndexCache | null = null;
+
+class StaleLocalStorageIndexError extends Error {
+    constructor() {
+        super("stale localStorage index");
+    }
+}
+
+export function invalidateLocalStorageIndex(): void {
+    localStorageIndexCache = null;
+}
+
+function parsePositiveByteLimit(envName: string, fallback: number): number {
+    const raw = process.env[envName];
+    if (raw === undefined || raw.trim() === "") return fallback;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+    return Math.floor(parsed);
+}
+
+export function getMaxLocalStorageOriginBytes(): number {
+    return parsePositiveByteLimit("WEB_FETCHER_MAX_LOCALSTORAGE_ORIGIN_BYTES", DEFAULT_MAX_LOCALSTORAGE_ORIGIN_BYTES);
+}
+
+export function getMaxAutoLocalStorageOriginBytes(): number {
+    return parsePositiveByteLimit("WEB_FETCHER_MAX_AUTO_LOCALSTORAGE_ORIGIN_BYTES", DEFAULT_MAX_AUTO_LOCALSTORAGE_ORIGIN_BYTES);
+}
+
+export function getMaxAutoLoopbackLocalStorageOriginBytes(): number {
+    return parsePositiveByteLimit("WEB_FETCHER_MAX_AUTO_LOOPBACK_LOCALSTORAGE_ORIGIN_BYTES", DEFAULT_MAX_AUTO_LOOPBACK_LOCALSTORAGE_ORIGIN_BYTES);
+}
+
+function isLoopbackHost(rawHost: string): boolean {
+    let host = rawHost.trim().toLowerCase();
+    if (host.startsWith("[") && host.endsWith("]")) {
+        host = host.slice(1, -1);
+    }
+    if (host.endsWith(".")) {
+        host = host.slice(0, -1);
+    }
+    if (!host) return false;
+    if (host === "localhost" || host.endsWith(".localhost")) return true;
+    if (host === "127.0.0.1" || host === "0.0.0.0" || host === "::1" || host === "0:0:0:0:0:0:0:1" || host === "::") return true;
+    if (/^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(host)) return true;
+    if (host === "::ffff:127.0.0.1" || host === "::ffff:7f00:1") return true;
+    return false;
+}
+
+/**
+ * 判断 origin 是否为本地回环地址（localhost / 127.0.0.1 / ::1 / [::1] / 0.0.0.0 / *.localhost）
+ */
+export function isLoopbackOrigin(origin: string): boolean {
+    if (!origin || typeof origin !== "string") return false;
+    const trimmed = origin.trim();
+    if (!trimmed) return false;
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            return isLoopbackHost(parsed.hostname);
+        }
+        if (trimmed.includes("://")) return false;
+    } catch {
+        if (trimmed.includes("://")) return false;
+    }
+    if (isLoopbackHost(trimmed)) return true;
+    try {
+        const parsed = new URL(`http://${trimmed}`);
+        return isLoopbackHost(parsed.hostname);
+    } catch {
+        return false;
+    }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+const PHASE_TOP_BEFORE_OPEN = 0;
+const PHASE_TOP_EXPECT_KEY_OR_END = 1;
+const PHASE_TOP_EXPECT_KEY = 2;
+const PHASE_TOP_KEY_STRING = 3;
+const PHASE_TOP_EXPECT_COLON = 4;
+const PHASE_TOP_EXPECT_VALUE = 5;
+const PHASE_TOP_AFTER_VALUE = 6;
+const PHASE_TOP_DONE = 7;
+const PHASE_VAL_EXPECT_VALUE = 8;
+const PHASE_VAL_STRING = 9;
+const PHASE_VAL_OBJ_EXPECT_KEY_OR_END = 10;
+const PHASE_VAL_OBJ_EXPECT_KEY = 11;
+const PHASE_VAL_OBJ_KEY_STRING = 12;
+const PHASE_VAL_OBJ_EXPECT_COLON = 13;
+const PHASE_VAL_ARR_EXPECT_VAL_OR_END = 14;
+const PHASE_VAL_AFTER_ITEM = 15;
+const PHASE_VAL_LITERAL = 16;
+const PHASE_VAL_NUMBER = 17;
+
+const CONTAINER_OBJECT = 0;
+const CONTAINER_ARRAY = 1;
+
+const NUM_START_MINUS = 0;
+const NUM_ZERO = 1;
+const NUM_INT = 2;
+const NUM_DOT = 3;
+const NUM_FRAC = 4;
+const NUM_EXP_SIGN = 5;
+const NUM_EXP_FIRST = 6;
+const NUM_EXP = 7;
+
+function isJsonWhitespace(byte: number): boolean {
+    return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
+}
+
+function isHexDigit(byte: number): boolean {
+    return (byte >= 0x30 && byte <= 0x39)
+        || (byte >= 0x41 && byte <= 0x46)
+        || (byte >= 0x61 && byte <= 0x66);
+}
+
+function isValidJsonEscape(byte: number): boolean {
+    return byte === 0x22 || byte === 0x5c || byte === 0x2f
+        || byte === 0x62 || byte === 0x66 || byte === 0x6e
+        || byte === 0x72 || byte === 0x74 || byte === 0x75;
+}
+
+function computeJsonValueDigest(rawBytes: Buffer): string {
+    const hash = createHash("sha256");
+    let inString = false;
+    let escaped = false;
+    let runStart = -1;
+    const len = rawBytes.length;
+
+    for (let i = 0; i < len; i++) {
+        const b = rawBytes[i];
+        if (inString) {
+            if (runStart === -1) runStart = i;
+            if (escaped) {
+                escaped = false;
+            } else if (b === 0x5c) {
+                escaped = true;
+            } else if (b === 0x22) {
+                inString = false;
+            }
+        } else if (isJsonWhitespace(b)) {
+            if (runStart !== -1) {
+                hash.update(rawBytes.subarray(runStart, i));
+                runStart = -1;
+            }
+        } else {
+            if (runStart === -1) runStart = i;
+            if (b === 0x22) {
+                inString = true;
+                escaped = false;
+            }
+        }
+    }
+    if (runStart !== -1) {
+        hash.update(rawBytes.subarray(runStart, len));
+    }
+    return hash.digest("hex");
+}
+
+/**
+ * 256 KiB 分块流式扫描顶层 JSON 对象，仅建立 origin -> UTF-8 字节区间索引（零整文件驻堆）
+ */
+function scanLocalStorageIndex(filePath: string): LocalStorageIndexCache {
+    const invalidError = () => new Error("invalid localStorage backup");
+    const fd = fs.openSync(filePath, "r");
+    try {
+        const stat = fs.fstatSync(fd, { bigint: true });
+        if (!stat.isFile()) throw invalidError();
+
+        const entries = new Map<string, LocalStorageIndexEntry>();
+        const buf = Buffer.allocUnsafe(LOCALSTORAGE_INDEX_CHUNK_BYTES);
+        const stack: number[] = [];
+
+        let phase = PHASE_TOP_BEFORE_OPEN;
+        let escaped = false;
+        let unicodeHexRemaining = 0;
+
+        let currentKeyStart = 0;
+        let currentKeyEnd = 0;
+        let currentKey = "";
+        let keyChunks: Buffer[] = [];
+        let keyByteLength = 0;
+
+        let inTopValue = false;
+        let currentValueStart = 0;
+        let currentHash: ReturnType<typeof createHash> | null = null;
+
+        let literalTarget = "";
+        let literalPos = 0;
+        let numState = NUM_INT;
+
+        let chunkOffset = 0;
+        let bytesRead: number;
+
+        while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+            let i = 0;
+            let keyChunkStart = phase === PHASE_TOP_KEY_STRING ? 0 : -1;
+            let hashRunStart = -1;
+
+            const flushHashTo = (endInChunk: number) => {
+                if (hashRunStart !== -1) {
+                    if (endInChunk > hashRunStart) {
+                        currentHash!.update(buf.subarray(hashRunStart, endInChunk));
+                    }
+                    hashRunStart = -1;
+                }
+            };
+
+            const finishTopValue = (endPos: number, endInChunk: number) => {
+                flushHashTo(endInChunk);
+                const digest = currentHash!.digest("hex");
+                entries.set(currentKey, {
+                    keyStart: currentKeyStart,
+                    keyEnd: currentKeyEnd,
+                    start: currentValueStart,
+                    end: endPos,
+                    digest,
+                });
+                inTopValue = false;
+                currentHash = null;
+                phase = PHASE_TOP_AFTER_VALUE;
+            };
+
+            const startValue = (b: number, idx: number) => {
+                if (phase === PHASE_TOP_EXPECT_VALUE) {
+                    currentValueStart = chunkOffset + idx;
+                    currentHash = createHash("sha256");
+                    inTopValue = true;
+                }
+                if (hashRunStart === -1) hashRunStart = idx;
+
+                if (b === 0x22) {
+                    escaped = false;
+                    unicodeHexRemaining = 0;
+                    phase = PHASE_VAL_STRING;
+                    return;
+                }
+                if (b === 0x7b) {
+                    if (stack.length >= MAX_JSON_NESTING_DEPTH) throw invalidError();
+                    stack.push(CONTAINER_OBJECT);
+                    phase = PHASE_VAL_OBJ_EXPECT_KEY_OR_END;
+                    return;
+                }
+                if (b === 0x5b) {
+                    if (stack.length >= MAX_JSON_NESTING_DEPTH) throw invalidError();
+                    stack.push(CONTAINER_ARRAY);
+                    phase = PHASE_VAL_ARR_EXPECT_VAL_OR_END;
+                    return;
+                }
+                if (b === 0x74) {
+                    literalTarget = "true";
+                    literalPos = 1;
+                    phase = PHASE_VAL_LITERAL;
+                    return;
+                }
+                if (b === 0x66) {
+                    literalTarget = "false";
+                    literalPos = 1;
+                    phase = PHASE_VAL_LITERAL;
+                    return;
+                }
+                if (b === 0x6e) {
+                    literalTarget = "null";
+                    literalPos = 1;
+                    phase = PHASE_VAL_LITERAL;
+                    return;
+                }
+                if (b === 0x2d) {
+                    numState = NUM_START_MINUS;
+                    phase = PHASE_VAL_NUMBER;
+                    return;
+                }
+                if (b === 0x30) {
+                    numState = NUM_ZERO;
+                    phase = PHASE_VAL_NUMBER;
+                    return;
+                }
+                if (b >= 0x31 && b <= 0x39) {
+                    numState = NUM_INT;
+                    phase = PHASE_VAL_NUMBER;
+                    return;
+                }
+                throw invalidError();
+            };
+
+            while (i < bytesRead) {
+                if (phase === PHASE_VAL_STRING || phase === PHASE_VAL_OBJ_KEY_STRING) {
+                    if (hashRunStart === -1) hashRunStart = i;
+                    while (i < bytesRead) {
+                        if (escaped) {
+                            const eb = buf[i];
+                            if (!isValidJsonEscape(eb)) throw invalidError();
+                            if (eb === 0x75) unicodeHexRemaining = 4;
+                            escaped = false;
+                            i++;
+                            continue;
+                        }
+                        if (unicodeHexRemaining > 0) {
+                            if (!isHexDigit(buf[i])) throw invalidError();
+                            unicodeHexRemaining--;
+                            i++;
+                            continue;
+                        }
+                        while (i < bytesRead) {
+                            const sb = buf[i];
+                            if (sb >= 0x20 && sb !== 0x22 && sb !== 0x5c) {
+                                i++;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (i >= bytesRead) break;
+                        const sb = buf[i];
+                        if (sb === 0x5c) {
+                            escaped = true;
+                            i++;
+                        } else if (sb === 0x22) {
+                            const closingPos = chunkOffset + i + 1;
+                            const endInChunk = i + 1;
+                            i++;
+                            if (phase === PHASE_VAL_OBJ_KEY_STRING) {
+                                phase = PHASE_VAL_OBJ_EXPECT_COLON;
+                            } else if (stack.length === 0) {
+                                finishTopValue(closingPos, endInChunk);
+                            } else {
+                                phase = PHASE_VAL_AFTER_ITEM;
+                            }
+                            break;
+                        } else {
+                            throw invalidError();
+                        }
+                    }
+                    continue;
+                }
+
+                if (phase === PHASE_TOP_KEY_STRING) {
+                    while (i < bytesRead) {
+                        if (escaped) {
+                            const eb = buf[i];
+                            if (!isValidJsonEscape(eb)) throw invalidError();
+                            if (eb === 0x75) unicodeHexRemaining = 4;
+                            escaped = false;
+                            i++;
+                            continue;
+                        }
+                        if (unicodeHexRemaining > 0) {
+                            if (!isHexDigit(buf[i])) throw invalidError();
+                            unicodeHexRemaining--;
+                            i++;
+                            continue;
+                        }
+                        while (i < bytesRead) {
+                            const sb = buf[i];
+                            if (sb >= 0x20 && sb !== 0x22 && sb !== 0x5c) {
+                                i++;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (i >= bytesRead) break;
+                        const sb = buf[i];
+                        if (sb === 0x5c) {
+                            escaped = true;
+                            i++;
+                        } else if (sb === 0x22) {
+                            const endInChunk = i + 1;
+                            const partLen = endInChunk - keyChunkStart;
+                            keyByteLength += partLen;
+                            if (keyByteLength > MAX_TOP_LEVEL_KEY_BYTES) throw invalidError();
+                            let rawKeyJson: string;
+                            if (keyChunks.length === 0) {
+                                rawKeyJson = buf.subarray(keyChunkStart, endInChunk).toString("utf8");
+                            } else {
+                                keyChunks.push(buf.subarray(keyChunkStart, endInChunk));
+                                rawKeyJson = Buffer.concat(keyChunks).toString("utf8");
+                            }
+                            try {
+                                const decodedKey = JSON.parse(rawKeyJson);
+                                if (typeof decodedKey !== "string") throw invalidError();
+                                currentKey = decodedKey;
+                            } catch {
+                                throw invalidError();
+                            }
+                            currentKeyEnd = chunkOffset + endInChunk;
+                            keyChunks = [];
+                            keyChunkStart = -1;
+                            phase = PHASE_TOP_EXPECT_COLON;
+                            i++;
+                            break;
+                        } else {
+                            throw invalidError();
+                        }
+                    }
+                    continue;
+                }
+
+                if (phase === PHASE_VAL_NUMBER) {
+                    const b = buf[i];
+                    let consumed = true;
+                    if (numState === NUM_START_MINUS) {
+                        if (b === 0x30) numState = NUM_ZERO;
+                        else if (b >= 0x31 && b <= 0x39) numState = NUM_INT;
+                        else throw invalidError();
+                    } else if (numState === NUM_ZERO) {
+                        if (b === 0x2e) numState = NUM_DOT;
+                        else if (b === 0x65 || b === 0x45) numState = NUM_EXP_SIGN;
+                        else consumed = false;
+                    } else if (numState === NUM_INT) {
+                        if (b >= 0x30 && b <= 0x39) {
+                            // continue integer digits
+                        } else if (b === 0x2e) numState = NUM_DOT;
+                        else if (b === 0x65 || b === 0x45) numState = NUM_EXP_SIGN;
+                        else consumed = false;
+                    } else if (numState === NUM_DOT) {
+                        if (b >= 0x30 && b <= 0x39) numState = NUM_FRAC;
+                        else throw invalidError();
+                    } else if (numState === NUM_FRAC) {
+                        if (b >= 0x30 && b <= 0x39) {
+                            // continue fractional digits
+                        } else if (b === 0x65 || b === 0x45) numState = NUM_EXP_SIGN;
+                        else consumed = false;
+                    } else if (numState === NUM_EXP_SIGN) {
+                        if (b === 0x2b || b === 0x2d) numState = NUM_EXP_FIRST;
+                        else if (b >= 0x30 && b <= 0x39) numState = NUM_EXP;
+                        else throw invalidError();
+                    } else if (numState === NUM_EXP_FIRST) {
+                        if (b >= 0x30 && b <= 0x39) numState = NUM_EXP;
+                        else throw invalidError();
+                    } else {
+                        if (b >= 0x30 && b <= 0x39) {
+                            // continue exponent digits
+                        } else consumed = false;
+                    }
+
+                    if (consumed) {
+                        if (hashRunStart === -1) hashRunStart = i;
+                        i++;
+                    } else if (stack.length === 0) {
+                        finishTopValue(chunkOffset + i, i);
+                    } else {
+                        phase = PHASE_VAL_AFTER_ITEM;
+                    }
+                    continue;
+                }
+
+                if (phase === PHASE_VAL_LITERAL) {
+                    if (buf[i] !== literalTarget.charCodeAt(literalPos)) throw invalidError();
+                    if (hashRunStart === -1) hashRunStart = i;
+                    literalPos++;
+                    i++;
+                    if (literalPos === literalTarget.length) {
+                        if (stack.length === 0) {
+                            finishTopValue(chunkOffset + i, i);
+                        } else {
+                            phase = PHASE_VAL_AFTER_ITEM;
+                        }
+                    }
+                    continue;
+                }
+
+                const b = buf[i];
+
+                if (phase === PHASE_TOP_BEFORE_OPEN) {
+                    if (isJsonWhitespace(b)) { i++; continue; }
+                    if (b !== 0x7b) throw invalidError();
+                    phase = PHASE_TOP_EXPECT_KEY_OR_END;
+                    i++;
+                    continue;
+                }
+
+                if (phase === PHASE_TOP_EXPECT_KEY_OR_END || phase === PHASE_TOP_EXPECT_KEY) {
+                    if (isJsonWhitespace(b)) { i++; continue; }
+                    if (b === 0x7d && phase === PHASE_TOP_EXPECT_KEY_OR_END) {
+                        phase = PHASE_TOP_DONE;
+                        i++;
+                        continue;
+                    }
+                    if (b !== 0x22) throw invalidError();
+                    currentKeyStart = chunkOffset + i;
+                    keyChunks = [];
+                    keyByteLength = 0;
+                    keyChunkStart = i;
+                    escaped = false;
+                    unicodeHexRemaining = 0;
+                    phase = PHASE_TOP_KEY_STRING;
+                    i++;
+                    continue;
+                }
+
+                if (phase === PHASE_TOP_EXPECT_COLON) {
+                    if (isJsonWhitespace(b)) { i++; continue; }
+                    if (b !== 0x3a) throw invalidError();
+                    phase = PHASE_TOP_EXPECT_VALUE;
+                    i++;
+                    continue;
+                }
+
+                if (phase === PHASE_TOP_EXPECT_VALUE || phase === PHASE_VAL_EXPECT_VALUE) {
+                    if (isJsonWhitespace(b)) {
+                        if (inTopValue) flushHashTo(i);
+                        i++;
+                        continue;
+                    }
+                    startValue(b, i);
+                    i++;
+                    continue;
+                }
+
+                if (phase === PHASE_TOP_AFTER_VALUE) {
+                    if (isJsonWhitespace(b)) { i++; continue; }
+                    if (b === 0x2c) {
+                        phase = PHASE_TOP_EXPECT_KEY;
+                        i++;
+                        continue;
+                    }
+                    if (b === 0x7d) {
+                        phase = PHASE_TOP_DONE;
+                        i++;
+                        continue;
+                    }
+                    throw invalidError();
+                }
+
+                if (phase === PHASE_TOP_DONE) {
+                    if (isJsonWhitespace(b)) { i++; continue; }
+                    throw invalidError();
+                }
+
+                if (phase === PHASE_VAL_OBJ_EXPECT_KEY_OR_END || phase === PHASE_VAL_OBJ_EXPECT_KEY) {
+                    if (isJsonWhitespace(b)) {
+                        flushHashTo(i);
+                        i++;
+                        continue;
+                    }
+                    if (b === 0x7d && phase === PHASE_VAL_OBJ_EXPECT_KEY_OR_END) {
+                        if (hashRunStart === -1) hashRunStart = i;
+                        stack.pop();
+                        i++;
+                        if (stack.length === 0) {
+                            finishTopValue(chunkOffset + i, i);
+                        } else {
+                            phase = PHASE_VAL_AFTER_ITEM;
+                        }
+                        continue;
+                    }
+                    if (b !== 0x22) throw invalidError();
+                    if (hashRunStart === -1) hashRunStart = i;
+                    escaped = false;
+                    unicodeHexRemaining = 0;
+                    phase = PHASE_VAL_OBJ_KEY_STRING;
+                    i++;
+                    continue;
+                }
+
+                if (phase === PHASE_VAL_OBJ_EXPECT_COLON) {
+                    if (isJsonWhitespace(b)) {
+                        flushHashTo(i);
+                        i++;
+                        continue;
+                    }
+                    if (b !== 0x3a) throw invalidError();
+                    if (hashRunStart === -1) hashRunStart = i;
+                    phase = PHASE_VAL_EXPECT_VALUE;
+                    i++;
+                    continue;
+                }
+
+                if (phase === PHASE_VAL_ARR_EXPECT_VAL_OR_END) {
+                    if (isJsonWhitespace(b)) {
+                        flushHashTo(i);
+                        i++;
+                        continue;
+                    }
+                    if (b === 0x5d) {
+                        if (hashRunStart === -1) hashRunStart = i;
+                        stack.pop();
+                        i++;
+                        if (stack.length === 0) {
+                            finishTopValue(chunkOffset + i, i);
+                        } else {
+                            phase = PHASE_VAL_AFTER_ITEM;
+                        }
+                        continue;
+                    }
+                    phase = PHASE_VAL_EXPECT_VALUE;
+                    continue;
+                }
+
+                if (phase === PHASE_VAL_AFTER_ITEM) {
+                    if (isJsonWhitespace(b)) {
+                        flushHashTo(i);
+                        i++;
+                        continue;
+                    }
+                    const container = stack[stack.length - 1];
+                    if (container === CONTAINER_OBJECT) {
+                        if (b === 0x2c) {
+                            if (hashRunStart === -1) hashRunStart = i;
+                            phase = PHASE_VAL_OBJ_EXPECT_KEY;
+                            i++;
+                            continue;
+                        }
+                        if (b === 0x7d) {
+                            if (hashRunStart === -1) hashRunStart = i;
+                            stack.pop();
+                            i++;
+                            if (stack.length === 0) {
+                                finishTopValue(chunkOffset + i, i);
+                            }
+                            continue;
+                        }
+                        throw invalidError();
+                    }
+                    if (container === CONTAINER_ARRAY) {
+                        if (b === 0x2c) {
+                            if (hashRunStart === -1) hashRunStart = i;
+                            phase = PHASE_VAL_EXPECT_VALUE;
+                            i++;
+                            continue;
+                        }
+                        if (b === 0x5d) {
+                            if (hashRunStart === -1) hashRunStart = i;
+                            stack.pop();
+                            i++;
+                            if (stack.length === 0) {
+                                finishTopValue(chunkOffset + i, i);
+                            }
+                            continue;
+                        }
+                        throw invalidError();
+                    }
+                    throw invalidError();
+                }
+
+                throw invalidError();
+            }
+
+            if (phase === PHASE_TOP_KEY_STRING && keyChunkStart !== -1 && bytesRead > keyChunkStart) {
+                const partLen = bytesRead - keyChunkStart;
+                keyByteLength += partLen;
+                if (keyByteLength > MAX_TOP_LEVEL_KEY_BYTES) throw invalidError();
+                keyChunks.push(Buffer.from(buf.subarray(keyChunkStart, bytesRead)));
+            }
+            if (inTopValue) {
+                flushHashTo(bytesRead);
+            }
+            chunkOffset += bytesRead;
+        }
+
+        if (phase !== PHASE_TOP_DONE) {
+            throw invalidError();
+        }
+
+        return {
+            filePath,
+            size: stat.size,
+            mtimeNs: stat.mtimeNs,
+            ctimeNs: stat.ctimeNs,
+            ino: stat.ino,
+            entries,
+        };
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
+function getLocalStorageIndex(filePath: string = LOCALSTORAGE_BACKUP_FILE): LocalStorageIndexCache | null {
+    let stat: fs.BigIntStats;
+    try {
+        stat = fs.statSync(filePath, { bigint: true });
+    } catch (error: any) {
+        if (error?.code === "ENOENT") {
+            if (localStorageIndexCache?.filePath === filePath) {
+                localStorageIndexCache = null;
+            }
+            return null;
+        }
+        throw error;
+    }
+
+    if (
+        localStorageIndexCache
+        && localStorageIndexCache.filePath === filePath
+        && localStorageIndexCache.size === stat.size
+        && localStorageIndexCache.mtimeNs === stat.mtimeNs
+        && localStorageIndexCache.ctimeNs === stat.ctimeNs
+        && localStorageIndexCache.ino === stat.ino
+    ) {
+        return localStorageIndexCache;
+    }
+
+    try {
+        const scanned = scanLocalStorageIndex(filePath);
+        localStorageIndexCache = scanned;
+        return scanned;
+    } catch (error) {
+        if (localStorageIndexCache?.filePath === filePath) {
+            localStorageIndexCache = null;
+        }
+        throw error;
+    }
+}
+
+function readIndexedOriginSlice(
+    filePath: string,
+    entry: LocalStorageIndexEntry,
+    expectedKey: string,
+): { value: Record<string, string> | null; rawValueBytes: Buffer } {
+    const totalLen = entry.end - entry.keyStart;
+    const keyLen = entry.keyEnd - entry.keyStart;
+    const valueOffset = entry.start - entry.keyStart;
+    if (totalLen <= 0 || keyLen <= 0 || valueOffset < keyLen || valueOffset >= totalLen) {
+        throw new StaleLocalStorageIndexError();
+    }
+
+    const fd = fs.openSync(filePath, "r");
+    try {
+        const slice = Buffer.allocUnsafe(totalLen);
+        let offset = 0;
+        while (offset < totalLen) {
+            const read = fs.readSync(fd, slice, offset, totalLen - offset, entry.keyStart + offset);
+            if (read === 0) throw new StaleLocalStorageIndexError();
+            offset += read;
+        }
+        let actualKey: unknown;
+        try {
+            actualKey = JSON.parse(slice.subarray(0, keyLen).toString("utf8"));
+        } catch {
+            throw new StaleLocalStorageIndexError();
+        }
+        if (actualKey !== expectedKey) {
+            throw new StaleLocalStorageIndexError();
+        }
+        const rawValueBytes = slice.subarray(valueOffset);
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(rawValueBytes.toString("utf8"));
+        } catch {
+            throw new StaleLocalStorageIndexError();
+        }
+        return {
+            value: isPlainObject(parsed) ? (parsed as Record<string, string>) : null,
+            rawValueBytes,
+        };
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
+function readIndexedOrigin(
+    filePath: string,
+    domain: string,
+    includeDigest = false,
+): { found: boolean; value: Record<string, string> | null; digest?: string } {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const index = getLocalStorageIndex(filePath);
+        if (!index) return { found: false, value: null };
+        const entry = index.entries.get(domain);
+        if (!entry) return { found: false, value: null };
+        try {
+            const { value, rawValueBytes } = readIndexedOriginSlice(filePath, entry, domain);
+            return {
+                found: true,
+                value,
+                digest: includeDigest ? computeJsonValueDigest(rawValueBytes) : undefined,
+            };
+        } catch (error) {
+            if (error instanceof StaleLocalStorageIndexError && attempt === 0) {
+                invalidateLocalStorageIndex();
+                continue;
+            }
+            if (error instanceof StaleLocalStorageIndexError) {
+                throw new Error("invalid localStorage backup");
+            }
+            throw error;
+        }
+    }
+    return { found: false, value: null };
+}
+
+function readCurrentOriginForWrite(parsed: URL, origin: string): Record<string, string> {
+    const exact = readIndexedOrigin(LOCALSTORAGE_BACKUP_FILE, origin);
+    if (exact.found) {
+        return exact.value ?? {};
+    }
+    if (parsed.protocol === "https:" && !parsed.port) {
+        const legacy = readIndexedOrigin(LOCALSTORAGE_BACKUP_FILE, parsed.hostname);
+        if (legacy.found) {
+            return legacy.value ?? {};
+        }
+    }
+    return {};
 }
 
 /**
@@ -345,19 +1168,44 @@ interface LocalStorageBackup {
  */
 function filterLocalStorageValues(data: Record<string, string>): Record<string, string> {
     return Object.fromEntries(Object.entries(data).filter(([key]) =>
-        key !== '__mcp_web_fetcher_restore_revision__' &&
+        key !== RESTORE_REVISION_MARKER &&
         !key.startsWith('__BEACON_') && !key.startsWith('dt_task_lock_') &&
         key !== 'monaco-parts-splash'
     ));
 }
 
-export function saveLocalStorageToBackup(domain: string, data: Record<string, string>, waitBudgetMs?: number): number {
+export function saveLocalStorageToBackup(
+    domain: string,
+    data: Record<string, string>,
+    waitBudgetMs?: number,
+    options?: SaveLocalStorageOptions,
+): number {
+    const maxOriginBytes = options?.maxOriginBytes ?? getMaxLocalStorageOriginBytes();
     return withFileLock(LOCALSTORAGE_BACKUP_FILE, () => {
-        const existing = readJsonFile<LocalStorageBackup>(LOCALSTORAGE_BACKUP_FILE, {});
+        // 先经轻量索引校验已有备份（文件损坏时抛错，绝不静默覆盖）
+        getLocalStorageIndex(LOCALSTORAGE_BACKUP_FILE);
         const filtered = filterLocalStorageValues(data);
+        if (Object.keys(filtered).length === 0) {
+            return 0;
+        }
+        const filteredBytes = Buffer.byteLength(JSON.stringify(filtered), "utf8");
+        if (filteredBytes > maxOriginBytes) {
+            console.error(`[web-fetcher] ⚠️ localStorage 单 origin 体积超限，拒绝写入: ${domain} (${filteredBytes} bytes > ${maxOriginBytes} bytes)`);
+            throw storageWriteError("origin-size-limit");
+        }
 
-        existing[domain] = { ...(existing[domain] || {}), ...filtered };
-        delete existing[domain]['__mcp_web_fetcher_restore_revision__'];
+        const currentDomain = readIndexedOrigin(LOCALSTORAGE_BACKUP_FILE, domain).value ?? {};
+        const mergedDomain = { ...currentDomain, ...filtered };
+        delete mergedDomain[RESTORE_REVISION_MARKER];
+        const mergedBytes = Buffer.byteLength(JSON.stringify(mergedDomain), "utf8");
+        if (mergedBytes > maxOriginBytes) {
+            console.error(`[web-fetcher] ⚠️ localStorage 单 origin 合并后体积超限，拒绝写入: ${domain} (${mergedBytes} bytes > ${maxOriginBytes} bytes)`);
+            throw storageWriteError("origin-size-limit");
+        }
+
+        const existing = readJsonFile<unknown>(LOCALSTORAGE_BACKUP_FILE, {});
+        if (!isPlainObject(existing)) throw new Error("invalid localStorage backup");
+        existing[domain] = mergedDomain;
         writeJsonAtomic(LOCALSTORAGE_BACKUP_FILE, existing);
         console.error(`[web-fetcher] localStorage 已备份: ${domain} (${Object.keys(filtered).length} 个 key)`);
         return Object.keys(filtered).length;
@@ -365,51 +1213,103 @@ export function saveLocalStorageToBackup(domain: string, data: Record<string, st
 }
 
 /**
- * 加载某域名的 localStorage 备份
+ * 加载某域名的 localStorage 备份（按需 O(1) 字节切片读取，未命中不读文件内容）
  */
 export function loadLocalStorageBackup(domain: string): Record<string, string> | null {
-    if (!fs.existsSync(LOCALSTORAGE_BACKUP_FILE)) return null;
     try {
-        const data: LocalStorageBackup = JSON.parse(fs.readFileSync(LOCALSTORAGE_BACKUP_FILE, "utf-8"));
-        return data[domain] || null;
+        const result = readIndexedOrigin(LOCALSTORAGE_BACKUP_FILE, domain);
+        return result.value;
     } catch {
         return null;
     }
 }
 
-export function saveLocalStorageChangesToBackup(origin: string, newValues: Record<string, string>, expectedBase: Record<string, string>, waitBudgetMs?: number): {
-    acceptedValues: Record<string, string>; rejectedKeys: string[];
+function saveLocalStorageChangesLocked(
+    parsed: URL,
+    origin: string,
+    newValues: Record<string, string>,
+    expectedBase: Record<string, string>,
+    maxOriginBytes: number,
+): {
+    acceptedValues: Record<string, string>;
+    rejectedKeys: string[];
+    skippedTooLarge: boolean;
+} {
+    const current = readCurrentOriginForWrite(parsed, origin);
+    const acceptedValues: Record<string, string> = {};
+    const rejectedKeys: string[] = [];
+    for (const [key, value] of Object.entries(filterLocalStorageValues(newValues))) {
+        if (Object.hasOwn(expectedBase, key) && value === expectedBase[key]) {
+            if (!Object.hasOwn(current, key) || current[key] !== value) rejectedKeys.push(key);
+            continue;
+        }
+        const matchesBase = Object.hasOwn(current, key) === Object.hasOwn(expectedBase, key)
+            && (!Object.hasOwn(current, key) || current[key] === expectedBase[key]);
+        if (matchesBase) Object.defineProperty(acceptedValues, key, { value, enumerable: true, configurable: true, writable: true });
+        else rejectedKeys.push(key);
+    }
+    const hasMarker = Object.hasOwn(current, RESTORE_REVISION_MARKER);
+    const acceptedCount = Object.keys(acceptedValues).length;
+    if (acceptedCount === 0 && !hasMarker) {
+        return { acceptedValues, rejectedKeys, skippedTooLarge: false };
+    }
+
+    const nextOriginData = filterLocalStorageValues({ ...current, ...acceptedValues });
+    const originBytes = Buffer.byteLength(JSON.stringify(nextOriginData), "utf8");
+    if (originBytes > maxOriginBytes) {
+        if (acceptedCount === 0) {
+            return { acceptedValues: {}, rejectedKeys, skippedTooLarge: false };
+        }
+        console.error(`[web-fetcher] ⚠️ localStorage 单 origin 体积超限，跳过写入: ${origin} (${originBytes} bytes > ${maxOriginBytes} bytes)`);
+        return { acceptedValues: {}, rejectedKeys, skippedTooLarge: true };
+    }
+
+    const existing = readJsonFile<unknown>(LOCALSTORAGE_BACKUP_FILE, {});
+    if (!isPlainObject(existing)) throw new Error("invalid localStorage backup");
+    existing[origin] = nextOriginData;
+    const legacyEntry = parsed.protocol === "https:" && !parsed.port ? existing[parsed.hostname] : undefined;
+    if (isPlainObject(legacyEntry)) {
+        delete legacyEntry[RESTORE_REVISION_MARKER];
+    }
+    writeJsonAtomic(LOCALSTORAGE_BACKUP_FILE, existing);
+    return { acceptedValues, rejectedKeys, skippedTooLarge: false };
+}
+
+function saveLocalStorageChangesInternal(
+    origin: string,
+    newValues: Record<string, string>,
+    expectedBase: Record<string, string>,
+    waitBudgetMs?: number,
+    options?: SaveLocalStorageOptions,
+): {
+    acceptedValues: Record<string, string>;
+    rejectedKeys: string[];
+    skippedTooLarge: boolean;
 } {
     const parsed = new URL(origin);
     if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.origin !== origin) {
         throw new Error("localStorage changes require an exact HTTP(S) origin");
     }
-    return withFileLock(LOCALSTORAGE_BACKUP_FILE, () => {
-        const existing = readJsonFile<LocalStorageBackup>(LOCALSTORAGE_BACKUP_FILE, {});
-        const current = existing[origin] ?? (parsed.protocol === "https:" && !parsed.port ? existing[parsed.hostname] : undefined) ?? {};
-        const acceptedValues: Record<string, string> = {};
-        const rejectedKeys: string[] = [];
-        for (const [key, value] of Object.entries(filterLocalStorageValues(newValues))) {
-            if (Object.hasOwn(expectedBase, key) && value === expectedBase[key]) {
-                if (!Object.hasOwn(current, key) || current[key] !== value) rejectedKeys.push(key);
-                continue;
-            }
-            const matchesBase = Object.hasOwn(current, key) === Object.hasOwn(expectedBase, key)
-                && (!Object.hasOwn(current, key) || current[key] === expectedBase[key]);
-            if (matchesBase) Object.defineProperty(acceptedValues, key, { value, enumerable: true, configurable: true, writable: true });
-            else rejectedKeys.push(key);
-        }
-        const marker = '__mcp_web_fetcher_restore_revision__';
-        const hasMarker = Object.hasOwn(current, marker);
-        if (Object.keys(acceptedValues).length > 0 || hasMarker) {
-            existing[origin] = filterLocalStorageValues({ ...current, ...acceptedValues });
-            if (parsed.protocol === "https:" && !parsed.port && existing[parsed.hostname]) {
-                delete existing[parsed.hostname][marker];
-            }
-            writeJsonAtomic(LOCALSTORAGE_BACKUP_FILE, existing);
-        }
-        return { acceptedValues, rejectedKeys };
-    }, waitBudgetMs);
+    const maxOriginBytes = options?.maxOriginBytes ?? getMaxLocalStorageOriginBytes();
+    return withFileLock(LOCALSTORAGE_BACKUP_FILE, () =>
+        saveLocalStorageChangesLocked(parsed, origin, newValues, expectedBase, maxOriginBytes),
+        waitBudgetMs,
+    );
+}
+
+export function saveLocalStorageChangesToBackup(
+    origin: string,
+    newValues: Record<string, string>,
+    expectedBase: Record<string, string>,
+    waitBudgetMs?: number,
+    options?: SaveLocalStorageOptions,
+): {
+    acceptedValues: Record<string, string>; rejectedKeys: string[]; skippedTooLarge?: boolean;
+} {
+    const result = saveLocalStorageChangesInternal(origin, newValues, expectedBase, waitBudgetMs, options);
+    return result.skippedTooLarge
+        ? { acceptedValues: result.acceptedValues, rejectedKeys: result.rejectedKeys, skippedTooLarge: true }
+        : { acceptedValues: result.acceptedValues, rejectedKeys: result.rejectedKeys };
 }
 
 function storageWriteError(code: string): Error {
@@ -418,7 +1318,8 @@ function storageWriteError(code: string): Error {
 
 export class StorageWriteState {
     private cookieBase: any[] = [];
-    private storageBase: LocalStorageBackup = {};
+    private readonly storageBase = new Map<string, Record<string, string>>();
+    private readonly initialOriginDigests = new Map<string, string>();
     private cookieError?: unknown;
     private storageError?: unknown;
     private previousCookies?: any[];
@@ -432,9 +1333,45 @@ export class StorageWriteState {
             if (!Array.isArray(this.cookieBase)) throw new Error("invalid cookie backup");
         } catch (error) { this.cookieError = error; }
         try {
-            this.storageBase = readJsonFile<LocalStorageBackup>(LOCALSTORAGE_BACKUP_FILE, {});
-            if (!this.storageBase || Array.isArray(this.storageBase) || typeof this.storageBase !== "object") throw new Error("invalid localStorage backup");
+            const index = getLocalStorageIndex(LOCALSTORAGE_BACKUP_FILE);
+            if (index) {
+                for (const [key, entry] of index.entries) {
+                    this.initialOriginDigests.set(key, entry.digest);
+                }
+            }
         } catch (error) { this.storageError = error; }
+    }
+
+    private loadInitialBaseline(origin: string, parsed: URL): Record<string, string> {
+        const legacyKey = parsed.protocol === "https:" && !parsed.port ? parsed.hostname : undefined;
+        const initialExactDigest = this.initialOriginDigests.get(origin);
+        const initialLegacyDigest = legacyKey ? this.initialOriginDigests.get(legacyKey) : undefined;
+
+        if (initialExactDigest === undefined && initialLegacyDigest === undefined) {
+            return {};
+        }
+
+        const index = getLocalStorageIndex(LOCALSTORAGE_BACKUP_FILE);
+        if (!index) {
+            throw storageWriteError("backup-conflict");
+        }
+
+        if (initialExactDigest !== undefined) {
+            const current = readIndexedOrigin(LOCALSTORAGE_BACKUP_FILE, origin, true);
+            if (!current.found || current.digest !== initialExactDigest) {
+                throw storageWriteError("backup-conflict");
+            }
+            return current.value ? { ...current.value } : {};
+        }
+
+        if (index.entries.has(origin)) {
+            throw storageWriteError("backup-conflict");
+        }
+        const currentLegacy = readIndexedOrigin(LOCALSTORAGE_BACKUP_FILE, legacyKey!, true);
+        if (!currentLegacy.found || currentLegacy.digest !== initialLegacyDigest) {
+            throw storageWriteError("backup-conflict");
+        }
+        return currentLegacy.value ? { ...currentLegacy.value } : {};
     }
 
     saveCookies(cookies: any[], budget: number): number {
@@ -453,17 +1390,36 @@ export class StorageWriteState {
 
     saveLocalStorage(origin: string, values: Record<string, string>, budget: number): number {
         if (this.storageError) throw this.storageError;
+        const parsed = new URL(origin);
+        if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.origin !== origin) {
+            throw new Error("localStorage changes require an exact HTTP(S) origin");
+        }
         const filtered = filterLocalStorageValues(values);
         const previous = this.previousStorage.get(origin);
-        this.previousStorage.set(origin, filtered);
         if (previous && Object.keys(previous).some(key => !Object.hasOwn(filtered, key))) this.storageDeletionPending.add(origin);
         if (this.storageDeletionPending.has(origin)) throw storageWriteError("deletion-unresolved");
-        const parsed = new URL(origin);
-        const baseline = this.storageBase[origin] ?? (parsed.protocol === "https:" && !parsed.port ? this.storageBase[parsed.hostname] : undefined) ?? {};
-        const saved = saveLocalStorageChangesToBackup(origin, filtered, baseline, budget);
-        this.storageBase[origin] = { ...baseline, ...saved.acceptedValues };
-        if (saved.rejectedKeys.length) throw storageWriteError("backup-conflict");
-        return Object.keys(filtered).length;
+        const maxOriginBytes = getMaxLocalStorageOriginBytes();
+        return withFileLock(LOCALSTORAGE_BACKUP_FILE, () => {
+            if (Object.keys(filtered).length === 0) {
+                const current = readCurrentOriginForWrite(parsed, origin);
+                if (!Object.hasOwn(current, RESTORE_REVISION_MARKER)) {
+                    this.previousStorage.set(origin, filtered);
+                    return 0;
+                }
+            }
+            let baseline = this.storageBase.get(origin);
+            if (baseline === undefined) {
+                baseline = this.loadInitialBaseline(origin, parsed);
+            }
+            const saved = saveLocalStorageChangesLocked(parsed, origin, filtered, baseline, maxOriginBytes);
+            if (saved.skippedTooLarge) {
+                throw storageWriteError("origin-size-limit");
+            }
+            this.storageBase.set(origin, filterLocalStorageValues({ ...baseline, ...saved.acceptedValues }));
+            if (saved.rejectedKeys.length) throw storageWriteError("backup-conflict");
+            this.previousStorage.set(origin, filtered);
+            return Object.keys(filtered).length;
+        }, budget);
     }
 }
 

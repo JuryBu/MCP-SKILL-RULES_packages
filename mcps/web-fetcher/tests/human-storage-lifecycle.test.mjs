@@ -74,7 +74,7 @@ async function openOwned() {
     return { session, page, info };
 }
 
-liveTest("managed origin events include a popup closed before the next sample", { timeout: 40_000 }, async () => {
+liveTest("managed origin events include a popup closed before the next sample", { timeout: 40_000 }, async testContext => {
     const { session, page, info } = await openOwned();
     const popupOrigin = origin.replace("127.0.0.1", "localhost");
     await page.evaluate(() => localStorage.setItem("synthetic-root-popup-test", "root-value"));
@@ -84,6 +84,12 @@ liveTest("managed origin events include a popup closed before the next sample", 
     await popup.close();
     assert.ok(session.tracker.summary().observedOrigins.includes(popupOrigin));
     assert.equal(await humanBrowserManager.close(info.humanSessionId, ownerId), true);
+    testContext.diagnostic("managed popup close evidence: " + JSON.stringify({
+        trackerErrors: session.tracker.summary().errors?.length ?? 0,
+        recoveryComplete: session.recoveredSnapshot?.recoveryComplete,
+        recoveryBrowserClosed: session.recoveredSnapshot?.recoveryBrowserClosed,
+        issues: session.recoveredSnapshot?.issues?.map(({ area, phase, code }) => ({ area, phase, code })),
+    }));
     const saved = await readSaved();
     assert.equal(saved.localStorage[popupOrigin]["synthetic-closed-popup-test"], "popup-value");
     assert.equal(await fs.access(session.chrome.tempProfile).then(() => true, () => false), false);

@@ -77,7 +77,8 @@ export class MemorySampler implements MemoryProvider {
     private generation = 0;
     private nextStartAt = 0;
     private closed = false;
-    private closing?: Promise<void>;
+    private suspended = false;
+    private stopping?: Promise<void>;
     private current: MemorySnapshot;
     private readonly platform: NodeJS.Platform;
     private readonly exitHandler = () => { this.child?.kill(); };
@@ -95,7 +96,13 @@ export class MemorySampler implements MemoryProvider {
     }
 
     snapshot(): MemorySnapshot {
-        if (!this.closed && this.platform === 'win32' && !this.child && performance.now() >= this.nextStartAt) this.start();
+        if (!this.closed && !this.stopping && this.platform === 'win32') {
+            if (this.suspended) {
+                this.suspended = false;
+                this.nextStartAt = 0;
+            }
+            if (!this.child && performance.now() >= this.nextStartAt) this.start();
+        }
         return { ...this.current };
     }
 
@@ -134,7 +141,7 @@ export class MemorySampler implements MemoryProvider {
         let buffer = '';
         child.stdout?.setEncoding('utf8');
         child.stdout?.on('data', (chunk: string) => {
-            if (this.closed || this.child !== child) return;
+            if (this.closed || this.suspended || this.child !== child) return;
             buffer += chunk;
             if (buffer.length > 65536) {
                 buffer = '';
@@ -150,12 +157,13 @@ export class MemorySampler implements MemoryProvider {
         });
         child.stderr?.on('data', () => {});
         child.on('error', () => {
-            if (this.child === child) this.publish(this.unavailable('sampler_process_error'));
+            if (!this.closed && !this.suspended && this.child === child) this.publish(this.unavailable('sampler_process_error'));
         });
         child.once('close', () => {
             if (this.child !== child) return;
             this.child = undefined;
             process.removeListener('exit', this.exitHandler);
+            if (this.suspended) return;
             this.nextStartAt = performance.now() + (this.options.restartDelayMs ?? 5000);
             this.publish(this.unavailable(this.closed ? 'sampler_closed' : 'sampler_exited'));
         });
@@ -164,19 +172,43 @@ export class MemorySampler implements MemoryProvider {
         (child.stderr as typeof child.stderr & { unref?: () => void })?.unref?.();
     }
 
-    close(): Promise<void> {
-        if (this.closing) return this.closing;
-        this.closed = true;
-        this.current = this.unavailable('sampler_closed');
-        this.listeners.clear();
+    private stopChild(): Promise<void> {
+        if (this.stopping) return this.stopping;
         const child = this.child;
         if (!child) return Promise.resolve();
-        this.closing = new Promise<void>((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error('Memory sampler did not confirm exit within 5 seconds')), 5000);
-            child.once('close', () => { clearTimeout(timeout); resolve(); });
-            child.kill();
+        const stopped = new Promise<void>((resolve, reject) => {
+            const onClose = () => { clearTimeout(timeout); resolve(); };
+            const timeout = setTimeout(() => {
+                child.removeListener('close', onClose);
+                reject(new Error('Memory sampler did not confirm exit within 5 seconds'));
+            }, 5000);
+            child.once('close', onClose);
+            try {
+                child.kill();
+            } catch (error) {
+                clearTimeout(timeout);
+                child.removeListener('close', onClose);
+                reject(error);
+            }
         });
-        return this.closing;
+        this.stopping = stopped.finally(() => { this.stopping = undefined; });
+        return this.stopping;
+    }
+
+    suspend(): Promise<void> {
+        if (!this.closed && this.platform === 'win32') {
+            this.suspended = true;
+            this.current = this.unavailable('sampler_suspended');
+        }
+        return this.stopChild();
+    }
+
+    close(): Promise<void> {
+        this.closed = true;
+        this.suspended = false;
+        this.current = this.unavailable('sampler_closed');
+        this.listeners.clear();
+        return this.stopChild();
     }
 }
 

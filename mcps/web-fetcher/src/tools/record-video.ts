@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { chromium } from "playwright";
+import type { Browser, BrowserContext } from "playwright";
 import { browserManager } from "../browser.js";
 import { touchActivity } from "../lifecycle.js";
 import {
@@ -10,12 +10,11 @@ import {
     QUALITY_PRESETS,
     appendTiming,
 } from "../constants.js";
-import { saveTempFile, generateCacheKey } from "../temp-store.js";
+import { ensureTempDirs, saveTempFile, generateCacheKey, TEMP_DIRS } from "../temp-store.js";
 import { categorizeFile } from "../converter.js";
+import { getSharp } from "../sharp-runtime.js";
 import fs from "fs";
 import path from "path";
-import os from "os";
-import sharp from "sharp";
 
 const RecordVideoInputSchema = z.object({
     url: z
@@ -223,6 +222,7 @@ async function handleLocalVideo(
                 const jpegBuffer = Buffer.from(jpegB64, "base64");
 
                 // 用 sharp 进一步压缩到 fast 质量
+                const sharp = await getSharp();
                 const compressed = await sharp(jpegBuffer)
                     .jpeg({ quality: qConfig.jpegQuality })
                     .toBuffer();
@@ -255,11 +255,12 @@ async function handleLocalVideo(
  * 网页录制（保留原有 Playwright 录制逻辑，改为默认 file 模式）
  */
 async function handleWebRecording(params: RecordVideoInput, startTime: number): Promise<any> {
-    const tempDir = path.join(os.tmpdir(), `mcp-video-${Date.now()}`);
+    ensureTempDirs();
+    const tempDir = path.join(TEMP_DIRS.recordings, `mcp-video-${Date.now()}-${process.pid}`);
     fs.mkdirSync(tempDir, { recursive: true });
 
-    let context: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | null = null;
-    let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
+    let context: BrowserContext | null = null;
+    let browser: Browser | null = null;
 
     try {
         const timeout = params.timeout ?? DEFAULT_TIMEOUT;
@@ -267,6 +268,7 @@ async function handleWebRecording(params: RecordVideoInput, startTime: number): 
 
         console.error(`[web-fetcher] 开始录制: ${params.url}, 时长 ${duration / 1000}s`);
 
+        const { chromium } = await import("playwright");
         browser = await chromium.launch({ headless: true });
         context = await browser.newContext({
             userAgent: DEFAULT_USER_AGENT,

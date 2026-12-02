@@ -26,6 +26,67 @@ class FakePage extends EventEmitter {
     }
 }
 
+test('a new request waits for idle browser shutdown instead of reusing the closing context', async () => {
+    const manager = createManager();
+    const previous = { pages: () => [] };
+    const next = { pages: () => [] };
+    manager.context = previous;
+    manager.refreshAuthState = async () => {};
+    manager.launch = async () => next;
+    let allowClose;
+    const storagePending = new Promise(resolve => { allowClose = resolve; });
+    manager.closeContextPreservingStorage = async context => {
+        if (context === previous) await storagePending;
+        return true;
+    };
+    const closing = manager.releaseIdleBrowser(20 * 60 * 1000);
+    try {
+        let resolved = false;
+        const reused = manager.getContext().then(context => { resolved = true; return context; });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(resolved, false);
+        allowClose();
+        await closing;
+        assert.equal(await reused, next);
+    } finally {
+        allowClose();
+        await closing;
+        await manager.close();
+        manager.admission.dispose();
+    }
+});
+
+test('the bare context keeps active pages and can close later without closing the main context', async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    const manager = createManager();
+    const main = { pages: () => [] };
+    const bare = { pages: () => [] };
+    manager.context = main;
+    manager.bareContext = bare;
+    const fixture = new FakePage();
+    fixture.context = () => bare;
+    const closedContexts = [];
+    manager.closeContextPreservingStorage = async browserContext => {
+        closedContexts.push(browserContext);
+        return true;
+    };
+    manager.trackActivePage(fixture);
+    try {
+        manager.resetBareIdleTimer();
+        context.mock.timers.tick(5 * 60 * 1000);
+        assert.equal(closedContexts.length, 0);
+        await fixture.close();
+        context.mock.timers.tick(5 * 60 * 1000);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(closedContexts, [bare]);
+        assert.equal(manager.bareContext, null);
+        assert.equal(manager.context, main);
+    } finally {
+        await manager.close();
+        manager.admission.dispose();
+    }
+});
+
 test('browser admission reserves before awaiting page creation and wakes on confirmed close', async () => {
     const manager = createManager();
     let creating = 0;

@@ -1,5 +1,5 @@
 import type { Page } from "playwright";
-import { browserManager } from "./browser.js";
+import { CLEANUP_PRIORITIES, getRegisteredPoolStats, registerCleanupHook } from "./runtime-registry.js";
 import { touchActivity } from "./lifecycle.js";
 import { randomUUID } from "crypto";
 import { getRequestContext, OperationGate, RequestAdmissionError, runWithRequestContext, throwIfRequestExpired, withRequestStage, type AdmissionOptions } from "./request-context.js";
@@ -89,6 +89,7 @@ export class SessionManager {
     }): Promise<string> {
         let page: Page;
         try {
+            const { browserManager } = await import("./browser.js");
             page = await browserManager.navigateTo(url, options);
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -378,6 +379,7 @@ export class SessionManager {
 }
 
 export const sessionManager = new SessionManager();
+registerCleanupHook("sessions", CLEANUP_PRIORITIES.sessions, () => sessionManager.closeAll());
 
 export function formatSessionList(sessions: SessionInfo[]): string {
     if (sessions.length === 0) {
@@ -392,7 +394,7 @@ export function formatSessionList(sessions: SessionInfo[]): string {
 }
 
 export function formatPoolPressureHint(ownerId?: string, options?: { includeAllOwners?: boolean; includeSessionList?: boolean }): string {
-    const pool = browserManager.getPoolStats();
+    const pool = getRegisteredPoolStats();
     if (!pool.isNearLimit) return "";
 
     const owner = normalizeOwnerId(ownerId);

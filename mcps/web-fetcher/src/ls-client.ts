@@ -148,21 +148,14 @@ export function validateAntigravityHub(
 
 async function readHubFiles(directory: string, request: AntigravityRequest, ports: Set<number>): Promise<HubFile[]> {
     if (!ports.size) return [];
-    let entries;
-    try {
-        entries = await fs.readdir(directory, { withFileTypes: true });
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-        throw error;
-    }
     const files: HubFile[] = [];
-    const names = entries.filter(entry => entry.isFile() && /^hub_\d+\.json$/.test(entry.name)
-        && ports.has(Number(entry.name.slice(4, -5))));
-    const metadata = await Promise.all(names.map(async entry => {
+    const candidatesByPort = [...ports].filter(port => Number.isInteger(port) && port > 0 && port <= 65535);
+    const metadata = await Promise.all(candidatesByPort.map(async port => {
         try {
-            const filename = path.join(directory, entry.name);
+            const name = `hub_${port}.json`;
+            const filename = path.join(directory, name);
             const info = await fs.lstat(filename);
-            return info.isFile() && info.size <= MAX_HUB_BYTES ? { filename, name: entry.name, info } : null;
+            return info.isFile() && info.size <= MAX_HUB_BYTES ? { filename, name, info } : null;
         } catch {
             return null;
         }

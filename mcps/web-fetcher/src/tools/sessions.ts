@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { appendTiming } from "../constants.js";
-import { browserManager } from "../browser.js";
+import { getRegisteredPoolStats } from "../runtime-registry.js";
 import { formatPoolPressureHint, formatSessionList, normalizeOwnerId, sessionManager } from "../session.js";
 import { getRuntimeLifecycle } from '../runtime-status.js';
 
@@ -63,7 +63,7 @@ export function registerSessionTools(server: McpServer): void {
             const scope = params.includeAllOwners
                 ? "全部 ownerId"
                 : `ownerId="${normalizeOwnerId(params.ownerId)}"`;
-            const pool = browserManager.getPoolStats();
+            const pool = getRegisteredPoolStats();
             const runtime = getRuntimeLifecycle()?.status();
             const lifecycle = runtime ? `\n后端状态: ${runtime.state} | 上次退出: ${runtime.previousExit?.reason ?? '无记录'}${runtime.previousExit?.at ? ` (${runtime.previousExit.at})` : ''}` : '';
             const pressureHint = formatPoolPressureHint(params.ownerId, {

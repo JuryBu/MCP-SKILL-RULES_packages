@@ -29,6 +29,27 @@ import {
     splitOversizedImage,
     TEMP_DIRS,
 } from "../temp-store.js";
+import { getSharp } from "../sharp-runtime.js";
+
+const NON_HTML_DOCUMENT_EXTENSION = /\.(?:pdf|docx?|pptx?|xlsx?|ods|odt|odp|rtf|epub|tex|csv|tsv|txt|md|json|ya?ml|xml|zip|jpe?g|png|gif|webp|bmp|tiff?|avif)$/i;
+
+function resolvePreferredViewport(
+    url: string,
+    qConfig: QualityConfig,
+    options: { borrowed?: boolean; explicitViewport?: unknown; hasSelector?: boolean; hasTarget?: boolean },
+): { width: number } | undefined {
+    if (options.borrowed || options.explicitViewport || options.hasSelector || options.hasTarget || qConfig.viewportWidth === 1920) {
+        return undefined;
+    }
+    try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+        if (NON_HTML_DOCUMENT_EXTENSION.test(decodeURIComponent(parsed.pathname))) return undefined;
+        return { width: qConfig.viewportWidth };
+    } catch {
+        return undefined;
+    }
+}
 
 // ========== pages 参数解析器 ==========
 // 支持: "all", "1-5", "1,4,5", "1-3,6-9,18" 等格式
@@ -323,7 +344,7 @@ async function capturePdfTarget(params: FetchScreenshotInput, quality: ImageQual
                 } catch {
                     // ignore cleanup failure
                 }
-                const sharp = (await import("sharp")).default;
+                const sharp = await getSharp();
                 return {
                     buffer: await sharp(pngBuffer).jpeg({ quality: qConfig.jpegQuality }).toBuffer(),
                     pageInfo: ` — 第${pptxSearch.page}页`,
@@ -348,7 +369,7 @@ async function capturePdfTarget(params: FetchScreenshotInput, quality: ImageQual
         // ignore cleanup failure
     }
 
-    const sharp = (await import("sharp")).default;
+    const sharp = await getSharp();
     const buffer = await sharp(pngBuffer).jpeg({ quality: qConfig.jpegQuality }).toBuffer();
     return {
         buffer,
@@ -360,8 +381,15 @@ async function capturePdfTarget(params: FetchScreenshotInput, quality: ImageQual
 async function captureWithBrowser(params: FetchScreenshotInput, qConfig: QualityConfig): Promise<CaptureResult> {
     let page: Page | undefined;
     try {
+        const preferredViewport = resolvePreferredViewport(params.url, qConfig, {
+            borrowed: Boolean(params.sessionId),
+            explicitViewport: params.viewport,
+            hasSelector: Boolean(params.selector),
+            hasTarget: Boolean(params.target),
+        });
         page = params.sessionId ? sessionManager.get(params.sessionId, params.ownerId) ?? undefined : await browserManager.navigateTo(params.url, {
             viewport: params.viewport,
+            preferredViewport,
             waitFor: params.selector,
             timeout: params.timeout,
             scrollCount: params.scrollCount,
@@ -455,7 +483,7 @@ async function captureSingle(params: FetchScreenshotInput, quality: ImageQuality
 }
 
 async function normalizeToRgba(buffer: Buffer, width: number, height: number): Promise<Buffer> {
-    const sharp = (await import("sharp")).default;
+    const sharp = await getSharp();
     const pngBuffer = await sharp(buffer).ensureAlpha().png().toBuffer();
     return await sharp({
         create: {
@@ -471,7 +499,7 @@ async function normalizeToRgba(buffer: Buffer, width: number, height: number): P
 }
 
 async function createDiffBuffer(base: Buffer, current: Buffer, jpegQuality: number) {
-    const sharp = (await import("sharp")).default;
+    const sharp = await getSharp();
     const [baseMeta, currentMeta] = await Promise.all([
         sharp(base).metadata(),
         sharp(current).metadata(),
@@ -809,8 +837,15 @@ export function registerFetchScreenshot(server: McpServer): void {
 
             let page;
             try {
+                const preferredViewport = resolvePreferredViewport(params.url, qConfig, {
+                    borrowed: Boolean(borrowedPage),
+                    explicitViewport: params.viewport,
+                    hasSelector: Boolean(params.selector),
+                    hasTarget: Boolean(params.target),
+                });
                 page = borrowedPage ?? await browserManager.navigateTo(params.url, {
                     viewport: params.viewport,
+                    preferredViewport,
                     waitFor: params.selector,
                     timeout: params.timeout,
                     scrollCount: params.scrollCount,

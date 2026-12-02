@@ -2,7 +2,11 @@ import fs from "fs";
 import { createHash } from "node:crypto";
 import type { BrowserContext, Page } from "playwright";
 import { COOKIES_BACKUP_FILE } from "./constants.js";
-import { cookieStorageKey, getLocalStorageForOrigin, saveCookieChangesToBackup, saveLocalStorageChangesToBackup } from "./chrome-helper.js";
+import {
+    cookieStorageKey, getLocalStorageForOrigin, getMaxAutoLocalStorageOriginBytes,
+    getMaxAutoLoopbackLocalStorageOriginBytes, isLoopbackOrigin, saveCookieChangesToBackup,
+    saveLocalStorageChangesToBackup,
+} from "./chrome-helper.js";
 
 const contextStorageBases = new WeakMap<BrowserContext, Map<string, Record<string, string>>>();
 
@@ -107,16 +111,19 @@ export class BrowserAuthState {
         await this.serialized(context, async () => {
             const state = await context.storageState();
             const origins = storageBases(context);
+            const maxRemoteOriginBytes = getMaxAutoLocalStorageOriginBytes();
+            const maxLoopbackOriginBytes = getMaxAutoLoopbackLocalStorageOriginBytes();
             for (const entry of state.origins) {
                 if (!/^https?:\/\//.test(entry.origin)) continue;
+                const maxOriginBytes = isLoopbackOrigin(entry.origin) ? maxLoopbackOriginBytes : maxRemoteOriginBytes;
                 const base = origins.get(entry.origin) ?? {};
                 const changed = Object.fromEntries(entry.localStorage
-                    .filter(item => item.name !== "__mcp_web_fetcher_restore_revision__" && item.value !== base[item.name])
+                    .filter(item => item.name !== "__mcp_web_fetcher_restore_revision__" && !(Object.hasOwn(base, item.name) && base[item.name] === item.value))
                     .map(item => [item.name, item.value]));
                 if (Object.keys(changed).length === 0) continue;
-                const result = saveLocalStorageChangesToBackup(entry.origin, changed, base);
+                const result = saveLocalStorageChangesToBackup(entry.origin, changed, base, undefined, { maxOriginBytes });
                 origins.set(entry.origin, { ...base, ...result.acceptedValues });
-                if (result.rejectedKeys.length > 0) allSaved = false;
+                if (result.rejectedKeys.length > 0 || result.skippedTooLarge) allSaved = false;
             }
         });
         return allSaved;

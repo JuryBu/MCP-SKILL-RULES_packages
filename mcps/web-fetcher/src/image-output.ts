@@ -1,5 +1,5 @@
-import sharp from "sharp";
 import type { ImageContent, TextContent } from "@modelcontextprotocol/sdk/types.js";
+import { getSharp } from "./sharp-runtime.js";
 
 export const INLINE_IMAGE_LIMIT = 10;
 export const INLINE_IMAGE_BASE64_LIMIT = 12 * 1024 * 1024;
@@ -32,6 +32,7 @@ function imageMime(format: string | undefined, compression?: string): string {
 }
 
 export async function inlineImageContent(buffer: Buffer, label: string, autoSplit = true): Promise<Array<TextContent | ImageContent>> {
+    const sharp = await getSharp();
     const metadata = await sharp(buffer).metadata();
     const width = metadata.width;
     const height = metadata.height;

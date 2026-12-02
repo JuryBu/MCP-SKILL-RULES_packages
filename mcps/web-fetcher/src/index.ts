@@ -1,9 +1,15 @@
 #!/usr/bin/env node
 /**
- * MCP Web Fetcher Server v7.0
+ * MCP Web Fetcher Server v7.5.0
  *
  * 使用带 Cookie 的浏览器抓取网页内容，支持需要登录态的网站。
  * 通过 Playwright persistent context 复用专用 profile 中的 Cookie。
+ *
+ * v7.5.0: 冷启动极速化 + 全功能延迟与内存深度精进
+ *   - 33 工具轻量 Zod Schema 注册 + 首次调用按需懒加载，空载零加载 playwright/jsdom/sharp/turndown/readability
+ *   - 零重依赖运行时注册表，按需自注册清理钩子、池状态与 20m 空闲释放
+ *   - 临时目录/文件清理与宿主环境探测全面移出 stdio 握手关键路径
+ *   - localstorage-backup.json 256KB 分块流式字节偏移索引 + 分级止损
  *
  * v7.0: 视觉检查与 AI Review
  *   - web_inspect 支持 DOM/PDF/PPTX 的 structure/detect/ai_review/all
@@ -11,11 +17,6 @@
  *   - AI Review 打包截图 + 结构树 + 几何检测结果，支持后台批量与三链路模型调用
  *
  * v6.4: Stealth 自适应降级系统
- *   - 检测到 400 Bad Request 时自动从完整 stealth (L3) 降级到裸奔模式 (L1)
- *   - 域名级降级记忆：同域后续请求直接使用最佳 stealth level
- *   - 降级前自动清除 Cookie 防止毒 Cookie 污染
- *   - stealth.ts 新增 StealthLevel 类型和 level 参数
- *
  * v6.3.1: UAV 反复弹窗修复 + 截图分片阈值放宽
  * v6.3: Stealth 一致性修复 + 延迟优化
  * v6.1: 多实例隔离 + UAV + 截图视觉就绪
@@ -25,42 +26,17 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { browserManager } from "./browser.js";
-import { sessionManager } from "./session.js";
 import { getIdleTime, logStdinEvent, isParentAlive, checkParentAliveWithTolerance, isAntigravityLS, hasNewerSiblingInstance } from "./lifecycle.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
+import { installToolConcurrency } from "./tool-concurrency.js";
+import { getActiveRequestCount } from "./request-context.js";
+import { initializeRuntimeLifecycle, shouldExitForIdle } from "./runtime-status.js";
+import { runIdleBrowserCheck, runRegisteredCleanups } from "./runtime-registry.js";
+import { registerAllLazyTools } from "./tool-schemas.js";
 
-// 工具注册
-import { registerFetchPage } from "./tools/fetch-page.js";
-import { registerFetchHtml } from "./tools/fetch-html.js";
-import { registerFetchScreenshot } from "./tools/fetch-screenshot.js";
-import { registerListCookies } from "./tools/list-cookies.js";
-import { registerLoginBrowser } from "./tools/login-browser.js";
-import { registerInteract } from "./tools/interact.js";
-import { registerExtractLinks } from "./tools/extract-links.js";
-import { registerRecordVideo } from "./tools/record-video.js";
-import { registerFetchRich } from "./tools/fetch-rich.js";
-import { registerPipeline } from "./tools/pipeline.js";
-import { registerSessionTools } from "./tools/sessions.js";
-import { registerFetchDownload } from "./tools/fetch-download.js";
-import { registerConvertTool } from "./tools/convert-tool.js";
-import { registerBatchScreenshot } from "./tools/batch-screenshot.js";
-import { registerExtractTables } from "./tools/extract-tables.js";
-import { registerInspect } from "./tools/inspect.js";
-import { registerDesktopTools } from "./tools/desktop.js";
-import { registerHumanBrowserTools } from "./tools/human-browser.js";
-import { registerHumanVerification } from './tools/human-verification.js';
-import { desktopManager } from "./desktop/manager.js";
-import { humanBrowserManager } from "./human-browser/manager.js";
-import { installToolConcurrency } from './tool-concurrency.js';
-import { getActiveRequestCount } from './request-context.js';
-import { getLsStatus } from "./ls-client.js";
-import { disposeAntigravityCli } from "./antigravity-cli.js";
-import { getModelBridgeStatus } from "./model-bridge.js";
-import { initializeRuntimeLifecycle, shouldExitForIdle } from './runtime-status.js';
-
+const SERVER_VERSION = "7.5.0";
 const runtimeLifecycle = initializeRuntimeLifecycle();
 
 // === 进程生命周期常量 ===
@@ -69,32 +45,14 @@ const HEARTBEAT_BROWSER_TIMEOUT = 20 * 60 * 1000; // 20 分钟无活动 → 关�
 // 创建 MCP Server 实例
 const server = new McpServer({
     name: "web-fetcher-mcp-server",
-    version: "7.4.2",
+    version: SERVER_VERSION,
 });
 
-// 注册所有工具
+// 注册所有工具（零重依赖懒加载）
 installToolConcurrency(server);
-registerFetchPage(server);
-registerFetchHtml(server);
-registerFetchScreenshot(server);
-registerFetchRich(server);
-registerListCookies(server);
-registerLoginBrowser(server);
-registerInteract(server);
-registerExtractLinks(server);
-registerRecordVideo(server);
-registerPipeline(server);
-registerSessionTools(server);
-registerFetchDownload(server);
-registerConvertTool(server);
-registerBatchScreenshot(server);
-registerExtractTables(server);
-registerInspect(server);
-registerDesktopTools(server);
-registerHumanBrowserTools(server);
-registerHumanVerification(server);
+registerAllLazyTools(server);
 
-// === 测试 Resource 注册（方案D已验证通过，保留供后续使用） ===
+// === Resource 注册 ===
 server.registerResource(
     "web-fetcher-guide",
     "web-fetcher://guide",
@@ -103,6 +61,7 @@ server.registerResource(
         mimeType: "text/markdown",
     },
     async () => {
+        const { getModelBridgeStatus } = await import("./model-bridge.js");
         const status = await getModelBridgeStatus();
         const guide = [
             "# MCP Web Fetcher Guide",
@@ -222,10 +181,10 @@ server.registerResource(
 );
 
 server.registerResource(
-    'web-fetcher-runtime',
-    'web-fetcher://runtime',
-    { description: '当前后端生命周期、上次退出原因与本机只读诊断位置；读取本资源会连接后端', mimeType: 'application/json' },
-    async () => ({ contents: [{ uri: 'web-fetcher://runtime', mimeType: 'application/json', text: JSON.stringify({ ...runtimeLifecycle.status(), stateFile: runtimeLifecycle.stateFile }, null, 2) }] }),
+    "web-fetcher-runtime",
+    "web-fetcher://runtime",
+    { description: "当前后端生命周期、上次退出原因与本机只读诊断位置；读取本资源会连接后端", mimeType: "application/json" },
+    async () => ({ contents: [{ uri: "web-fetcher://runtime", mimeType: "application/json", text: JSON.stringify({ ...runtimeLifecycle.status(), stateFile: runtimeLifecycle.stateFile }, null, 2) }] }),
 );
 
 server.registerResource(
@@ -239,7 +198,7 @@ server.registerResource(
         contents: [
             {
                 uri: "web-fetcher://test/hello",
-                text: "MCP Web Fetcher v7.4.2 - Resource 机制正常\n\n可用于将抓取结果存储为 resource，AI 按需读取。",
+                text: `MCP Web Fetcher v${SERVER_VERSION} - Resource 机制正常\n\n可用于将抓取结果存储为 resource，AI 按需读取。`,
                 mimeType: "text/plain",
             },
         ],
@@ -254,7 +213,7 @@ async function safeCleanupAndExit(reason: string): Promise<void> {
     logStdinEvent(reason);
     console.error(`[web-fetcher] ${reason}`);
     await cleanup();
-    runtimeLifecycle.exit('unknown');
+    runtimeLifecycle.exit("unknown");
     process.exit(0);
 }
 
@@ -267,7 +226,7 @@ process.stdin.on("end", async () => {
     const parentStillAlive = isParentAlive();
     logStdinEvent(`stdin END 等待3s后 — 父 LS ${parentStillAlive ? "仍存活" : "已死亡"}，退出`);
     await cleanup();
-    runtimeLifecycle.exit('stdin-end');
+    runtimeLifecycle.exit("stdin-end");
     process.exit(0);
 });
 
@@ -275,14 +234,14 @@ process.stdin.on("close", async () => {
     const parentAlive = isParentAlive();
     logStdinEvent(`stdin CLOSE — 父 LS ${parentAlive ? "仍存活" : "已死亡"}`);
     await cleanup();
-    runtimeLifecycle.exit('stdin-close');
+    runtimeLifecycle.exit("stdin-close");
     process.exit(0);
 });
 
 process.stdin.on("error", async (err) => {
     logStdinEvent(`stdin ERROR: ${err.message} — 父 LS ${isParentAlive() ? "仍存活" : "已死亡"}`);
     await cleanup();
-    runtimeLifecycle.exit('stdin-error');
+    runtimeLifecycle.exit("stdin-error");
     process.exit(0);
 });
 
@@ -299,7 +258,7 @@ async function heartbeatCheck(): Promise<void> {
         logStdinEvent(`父 LS (PID=${process.ppid}) 连续3次检测失败，确认死亡，MCP 退出`);
         console.error(`[web-fetcher] 父 LS (PID=${process.ppid}) 连续3次检测失败，自动退出`);
         await cleanup();
-        runtimeLifecycle.exit('parent-exit');
+        runtimeLifecycle.exit("parent-exit");
         process.exit(0);
     } else if (status === "degraded") {
         // 单次失败，切换快速检测模式（5s 间隔，加速确认）
@@ -327,58 +286,55 @@ async function heartbeatCheck(): Promise<void> {
             logStdinEvent("检测到同父进程下更新的 web-fetcher 实例，当前实例空闲超时，主动让位退出");
             console.error("[web-fetcher] 检测到更新实例，当前实例空闲超时，主动让位退出");
             await cleanup();
-            runtimeLifecycle.exit('duplicate-retirement');
+            runtimeLifecycle.exit("duplicate-retirement");
             process.exit(0);
         }
     }
 
-    // 浏览器空闲释放：20 分钟无工具调用 → 关闭 Chromium 释放内存
+    // 浏览器空闲释放：20 分钟无工具调用 → 若浏览器已加载且无活跃页，关闭释放内存（未加载时不拉起 playwright）
     const idle = getIdleTime();
-    if (idle > HEARTBEAT_BROWSER_TIMEOUT && getActiveRequestCount() === 0 && browserManager.getPoolStats().activePages === 0) {
-        console.error(`[web-fetcher] ${Math.round(idle / 60000)} 分钟无活动，关闭浏览器释放内存`);
-        await browserManager.closeBrowser();
+    if (idle > HEARTBEAT_BROWSER_TIMEOUT && getActiveRequestCount() === 0) {
+        await runIdleBrowserCheck(idle);
     }
 }
 
-// 启动 stdio 传输
+// 启动 stdio 传输（保留 <1ms 零重依赖临时目录就绪守门，所有重扫描与外部探测全部异步后置）
 async function main(): Promise<void> {
-    console.error(`[web-fetcher] MCP Server v7.4.2 启动中... (ppid=${process.ppid})`);
+    console.error(`[web-fetcher] MCP Server v${SERVER_VERSION} 启动中... (ppid=${process.ppid})`);
     logStdinEvent("STARTED");
 
-    // 清理遗留的临时目录（防止意外中断导致堆积）
-    cleanStaleTempDirs();
-
-    // v4.0: 清理过期临时文件 + 检测转换工具
-    const { cleanOldTempFiles, ensureTempDirs } = await import('./temp-store.js');
+    const { ensureTempDirs } = await import("./temp-store.js");
     ensureTempDirs();
-    cleanOldTempFiles();
-
-    const { detectConversionTools } = await import('./converter.js');
-    await detectConversionTools();
-
-    // AI Summary 三链路状态预热（非阻塞，不影响其他功能）
-    getModelBridgeStatus().then((bridgeStatus) => {
-        const status = getLsStatus();
-        if (status.pid) {
-            console.error(`[web-fetcher] Antigravity LS 已连接 (PID: ${status.pid}, Port: ${status.port})`);
-        } else {
-            console.error("[web-fetcher] Antigravity LS 未发现");
-        }
-
-        console.error(
-            `[web-fetcher] AI Summary 模型链路状态: antigravity=${bridgeStatus.antigravityAvailable ? "entry-found" : "not-found"}, codex=${bridgeStatus.codexAvailable ? "ready" : "down"}, claude-code=${bridgeStatus.claudeCodeAvailable ? "ready" : "down"} (autoFallback=${bridgeStatus.claudeCodeAutoFallbackEnabled ? "on" : "off"})`
-        );
-    }).catch(() => {
-        console.error("[web-fetcher] AI Summary 链路状态检测失败");
-    });
 
     const transport = new StdioServerTransport();
     await server.connect(transport);
     runtimeLifecycle.ready();
 
-    console.error(`[web-fetcher] MCP Server v7.4.1 已启动，绑定父 LS PID=${process.ppid}`);
+    console.error(`[web-fetcher] MCP Server v${SERVER_VERSION} 已启动，绑定父 LS PID=${process.ppid}`);
     logStdinEvent(`BOUND to parent LS PID=${process.ppid}`);
 
+    // 握手完成后异步后台维护（不阻塞首次 tools/list 与工具调用）
+    scheduleDeferredMaintenance();
+    void initializeIdleGuard();
+}
+
+function scheduleDeferredMaintenance(): void {
+    setImmediate(() => {
+        void runDeferredMaintenance();
+    });
+}
+
+async function runDeferredMaintenance(): Promise<void> {
+    try {
+        await cleanStaleTempDirsAsync();
+    } catch { /* 后台清理失败不影响主服务 */ }
+    try {
+        const { cleanOldTempFilesAsync } = await import("./temp-store.js");
+        await cleanOldTempFilesAsync();
+    } catch { /* 后台清理失败不影响主服务 */ }
+}
+
+async function initializeIdleGuard(): Promise<void> {
     // === 非 LS 环境兜底超时 ===
     const isLS = await isAntigravityLS();
     if (isLS) {
@@ -392,7 +348,7 @@ async function main(): Promise<void> {
                 logStdinEvent("非 LS 环境空闲超过 1 小时，兜底退出");
                 console.error("[web-fetcher] 非 LS 环境空闲超过 1 小时，兜底退出");
                 await cleanup();
-                runtimeLifecycle.exit('idle-timeout');
+                runtimeLifecycle.exit("idle-timeout");
                 process.exit(0);
             }
         }, 60000); // 每分钟检查一次
@@ -401,26 +357,36 @@ async function main(): Promise<void> {
 }
 
 /**
- * 清理超过 1 小时的 MCP 视频临时目录
+ * 异步分片清理历史遗留的超过 1 小时的 MCP 视频临时目录（%TEMP%/mcp-video-*）
+ * 每扫描 256 项让出事件循环，绝不阻塞 stdio 握手与正常请求。
  */
-function cleanStaleTempDirs(): void {
+async function cleanStaleTempDirsAsync(): Promise<void> {
     const tmpBase = os.tmpdir();
     const prefixes = ["mcp-video-"];
     const maxAge = 60 * 60 * 1000; // 1 小时
 
     try {
-        const entries = fs.readdirSync(tmpBase);
+        const dir = await fs.promises.opendir(tmpBase);
         let cleaned = 0;
-        for (const entry of entries) {
-            if (!prefixes.some((p) => entry.startsWith(p))) continue;
-            const fullPath = path.join(tmpBase, entry);
-            try {
-                const stat = fs.statSync(fullPath);
-                if (stat.isDirectory() && Date.now() - stat.mtimeMs > maxAge) {
-                    fs.rmSync(fullPath, { recursive: true, force: true });
-                    cleaned++;
+        let scanned = 0;
+        try {
+            for await (const entry of dir) {
+                scanned++;
+                if (scanned % 256 === 0) {
+                    await new Promise<void>(resolve => setImmediate(resolve));
                 }
-            } catch { /* skip */ }
+                if (!prefixes.some((p) => entry.name.startsWith(p))) continue;
+                const fullPath = path.join(tmpBase, entry.name);
+                try {
+                    const stat = await fs.promises.stat(fullPath);
+                    if (stat.isDirectory() && Date.now() - stat.mtimeMs > maxAge) {
+                        await fs.promises.rm(fullPath, { recursive: true, force: true });
+                        cleaned++;
+                    }
+                } catch { /* skip */ }
+            }
+        } finally {
+            await dir.close().catch(() => { });
         }
         if (cleaned > 0) {
             console.error(`[web-fetcher] 已清理 ${cleaned} 个遗留临时目录`);
@@ -429,12 +395,12 @@ function cleanStaleTempDirs(): void {
 }
 
 main().catch((error) => {
-    runtimeLifecycle.exit('startup-error');
+    runtimeLifecycle.exit("startup-error");
     console.error("[web-fetcher] 启动失败:", error);
     process.exit(1);
 });
 
-// 优雅关闭
+// 优雅关闭（仅关闭实际已加载并自注册的重资源，按优先级严格保序）
 let cleanupPromise: Promise<void> | undefined;
 const cleanup = (): Promise<void> => {
     cleanupPromise ??= cleanupResources();
@@ -444,35 +410,19 @@ const cleanup = (): Promise<void> => {
 async function cleanupResources(): Promise<void> {
     console.error("[web-fetcher] 正在关闭...");
     clearInterval(heartbeatTimer);
-    // v4.0: 关闭临时 HTTP 服务器
-    try {
-        const { stopAllServers } = await import('./local-server.js');
-        stopAllServers();
-    } catch { /* ignore */ }
-    const steps: Array<[string, () => Promise<unknown>]> = [
-        ["sessions", () => sessionManager.closeAll()],
-        ["desktop", () => desktopManager.closeAll()],
-        ["human-browser", () => humanBrowserManager.closeAll()],
-        ["antigravity-cli", () => disposeAntigravityCli()],
-        ["browser", () => browserManager.shutdown()],
-    ];
-    for (const [name, close] of steps) {
-        try {
-            await close();
-        } catch (error) {
-            console.error(`[web-fetcher] ${name} 关闭失败: ${error instanceof Error ? error.message : String(error)}`);
-        }
-    }
+    await runRegisteredCleanups((name, error) => {
+        console.error(`[web-fetcher] ${name} 关闭失败: ${error instanceof Error ? error.message : String(error)}`);
+    });
 }
 
 process.on("SIGINT", async () => {
     await cleanup();
-    runtimeLifecycle.exit('signal-int');
+    runtimeLifecycle.exit("signal-int");
     process.exit(0);
 });
 
 process.on("SIGTERM", async () => {
     await cleanup();
-    runtimeLifecycle.exit('signal-term');
+    runtimeLifecycle.exit("signal-term");
     process.exit(0);
 });

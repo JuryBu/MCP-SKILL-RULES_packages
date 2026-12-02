@@ -210,14 +210,20 @@ function sanitizeSafeXhtml(xhtml: string): string {
     return xhtml.replace(doctypeMatch[0], "");
 }
 
-function parseXml(xml: string, stage: string): Document {
+function withDocument<Result>(dom: JSDOM, read: (doc: Document) => Result): Result {
+    try { return read(dom.window.document); }
+    finally { dom.window.close(); }
+}
+
+function readXml<Result>(xml: string, stage: string, read: (doc: Document) => Result): Result {
     assertSafeXml(xml, stage);
-    const dom = new JSDOM(xml, { contentType: "text/xml" });
-    const parserError = dom.window.document.querySelector("parsererror");
-    if (parserError) {
-        throw ebookError("ERR_INVALID_EBOOK_FORMAT", stage, `XML 解析失败: ${parserError.textContent?.slice(0, 160)}`, "请确认 EPUB 元数据 XML 未损坏。");
-    }
-    return dom.window.document;
+    return withDocument(new JSDOM(xml, { contentType: "text/xml" }), doc => {
+        const parserError = doc.querySelector("parsererror");
+        if (parserError) {
+            throw ebookError("ERR_INVALID_EBOOK_FORMAT", stage, `XML 解析失败: ${parserError.textContent?.slice(0, 160)}`, "请确认 EPUB 元数据 XML 未损坏。");
+        }
+        return read(doc);
+    });
 }
 
 function attr(element: Element, name: string): string {
@@ -301,43 +307,44 @@ function countAssets(manifest: Map<string, ManifestItem>): EbookDocument["assets
 
 function tocFromNavXhtml(xhtml: string): EbookTocItem[] {
     const safeXhtml = sanitizeSafeXhtml(xhtml);
-    const dom = new JSDOM(safeXhtml, { contentType: "text/html" });
-    const doc = dom.window.document;
-    const nav = Array.from(doc.querySelectorAll("nav")).find(element =>
-        /\btoc\b/iu.test(element.getAttribute("epub:type") || "")
-        || /\btoc\b/iu.test(element.getAttribute("role") || "")
-    ) ?? doc.querySelector("nav") ?? doc.body;
-    const items: EbookTocItem[] = [];
-    const links = Array.from(nav.querySelectorAll("a[href]"));
-    for (const link of links) {
-        const title = link.textContent?.replace(/\s+/gu, " ").trim() || "";
-        if (!title) continue;
-        let level = 1;
-        let parent = link.parentElement;
-        while (parent && parent !== nav) {
-            if (parent.tagName.toLowerCase() === "ol" || parent.tagName.toLowerCase() === "ul") level += 1;
-            parent = parent.parentElement;
+    return withDocument(new JSDOM(safeXhtml, { contentType: "text/html" }), doc => {
+        const nav = Array.from(doc.querySelectorAll("nav")).find(element =>
+            /\btoc\b/iu.test(element.getAttribute("epub:type") || "")
+            || /\btoc\b/iu.test(element.getAttribute("role") || "")
+        ) ?? doc.querySelector("nav") ?? doc.body;
+        const items: EbookTocItem[] = [];
+        const links = Array.from(nav.querySelectorAll("a[href]"));
+        for (const link of links) {
+            const title = link.textContent?.replace(/\s+/gu, " ").trim() || "";
+            if (!title) continue;
+            let level = 1;
+            let parent = link.parentElement;
+            while (parent && parent !== nav) {
+                if (parent.tagName.toLowerCase() === "ol" || parent.tagName.toLowerCase() === "ul") level += 1;
+                parent = parent.parentElement;
+            }
+            items.push({ title, href: link.getAttribute("href") || undefined, level: Math.max(1, level - 1) });
         }
-        items.push({ title, href: link.getAttribute("href") || undefined, level: Math.max(1, level - 1) });
-    }
-    return items.slice(0, 500);
+        return items.slice(0, 500);
+    });
 }
 
 function tocFromNcx(xml: string): EbookTocItem[] {
-    const doc = parseXml(xml, "ncx");
-    const items: EbookTocItem[] = [];
-    for (const point of childrenByLocalName(doc, "navPoint")) {
-        const title = childTextByLocalName(point, "text");
-        const content = childrenByLocalName(point, "content")[0];
-        let level = 1;
-        let parent = point.parentElement;
-        while (parent) {
-            if (parent.localName.toLowerCase() === "navpoint") level += 1;
-            parent = parent.parentElement;
+    return readXml(xml, "ncx", doc => {
+        const items: EbookTocItem[] = [];
+        for (const point of childrenByLocalName(doc, "navPoint")) {
+            const title = childTextByLocalName(point, "text");
+            const content = childrenByLocalName(point, "content")[0];
+            let level = 1;
+            let parent = point.parentElement;
+            while (parent) {
+                if (parent.localName.toLowerCase() === "navpoint") level += 1;
+                parent = parent.parentElement;
+            }
+            if (title) items.push({ title, href: content?.getAttribute("src") || undefined, level });
         }
-        if (title) items.push({ title, href: content?.getAttribute("src") || undefined, level });
-    }
-    return items.slice(0, 500);
+        return items.slice(0, 500);
+    });
 }
 
 function chapterTitle(markdown: string, fallback: string): string {
@@ -347,6 +354,9 @@ function chapterTitle(markdown: string, fallback: string): string {
     return (firstLine || fallback).slice(0, 120);
 }
 
+const chapterTurndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced", bulletListMarker: "-" });
+chapterTurndown.remove(["script", "style", "noscript"]);
+
 function xhtmlToMarkdown(xhtml: string): string {
     const safeXhtml = sanitizeSafeXhtml(xhtml);
     let dom: JSDOM;
@@ -355,23 +365,24 @@ function xhtmlToMarkdown(xhtml: string): string {
     } catch {
         dom = new JSDOM(safeXhtml, { contentType: "text/html" });
     }
-    const doc = dom.window.document;
-    doc.querySelectorAll("script, style").forEach(element => element.remove());
-    const td = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced", bulletListMarker: "-" });
-    td.remove(["script", "style", "noscript"]);
-    return td.turndown(doc.body?.innerHTML || doc.documentElement.innerHTML || "").replace(/\n{3,}/gu, "\n\n").trim();
+    return withDocument(dom, doc => {
+        doc.querySelectorAll("script, style").forEach(element => element.remove());
+        return chapterTurndown.turndown(doc.body?.innerHTML || doc.documentElement.innerHTML || "").replace(/\n{3,}/gu, "\n\n").trim();
+    });
 }
 
 function findContainerRootfile(container: string): string {
-    const doc = parseXml(container, "container");
-    const rootfile = childrenByLocalName(doc, "rootfile").find(element =>
-        (element.getAttribute("media-type") || "").includes("oebps-package+xml")
-    ) ?? childrenByLocalName(doc, "rootfile")[0];
-    const fullPath = rootfile?.getAttribute("full-path");
-    if (!fullPath) {
-        throw ebookError("ERR_INVALID_EBOOK_FORMAT", "container", "container.xml 中缺少 rootfile full-path。", "请确认 EPUB 文件结构完整。");
-    }
-    return normalizeEntryName(fullPath);
+    return readXml(container, "container", doc => {
+        const rootfiles = childrenByLocalName(doc, "rootfile");
+        const rootfile = rootfiles.find(element =>
+            (element.getAttribute("media-type") || "").includes("oebps-package+xml")
+        ) ?? rootfiles[0];
+        const fullPath = rootfile?.getAttribute("full-path");
+        if (!fullPath) {
+            throw ebookError("ERR_INVALID_EBOOK_FORMAT", "container", "container.xml 中缺少 rootfile full-path。", "请确认 EPUB 文件结构完整。");
+        }
+        return normalizeEntryName(fullPath);
+    });
 }
 
 function extractToc(archive: ZipArchive, manifest: Map<string, ManifestItem>): EbookTocItem[] {
@@ -404,10 +415,11 @@ export function extractEpubDocument(filePath: string, limits: EbookLimits = DEFA
     const opfPath = findContainerRootfile(container);
     const opfDir = path.posix.dirname(opfPath) === "." ? "" : path.posix.dirname(opfPath);
     const opf = readUtf8(readEntry(archive, opfPath));
-    const opfDoc = parseXml(opf, "opf");
-    const metadata = metadataFromOpf(opfDoc);
-    const manifest = manifestFromOpf(opfDoc, opfDir);
-    const spine = spineFromOpf(opfDoc, manifest, limits);
+    const { metadata, manifest, spine } = readXml(opf, "opf", doc => {
+        const metadata = metadataFromOpf(doc);
+        const manifest = manifestFromOpf(doc, opfDir);
+        return { metadata, manifest, spine: spineFromOpf(doc, manifest, limits) };
+    });
     const toc = extractToc(archive, manifest);
     const warnings: string[] = [];
     let totalOutputChars = 0;

@@ -22,6 +22,38 @@ function fakeChild() {
     return child;
 }
 
+test('idle suspend stops the old process and keeps listeners for a fresh lazy generation', async () => {
+    const children = [fakeChild(), fakeChild()];
+    let starts = 0;
+    let notifications = 0;
+    const sampler = new MemorySampler({ platform: 'win32', restartDelayMs: 60000, spawnProcess: () => children[starts++] });
+    sampler.subscribe(() => { notifications++; });
+    assert.equal(starts, 0);
+    const firstSource = sampler.snapshot().sourceId;
+    children[0].stdout.write(message({ sampledAtUnixMs: Date.now() }) + '\n');
+    assert.equal(sampler.snapshot().valid, true);
+
+    const pending = sampler.suspend();
+    assert.equal(sampler.suspend(), pending);
+    assert.equal(sampler.snapshot().reason, 'sampler_suspended');
+    assert.equal(starts, 1);
+    children[0].stdout.write(message({ sequence: 2, sampledAtUnixMs: Date.now() }) + '\n');
+    assert.equal(notifications, 1);
+    await pending;
+    assert.equal(children[0].killCount, 1);
+    assert.equal(starts, 1);
+    const next = sampler.snapshot();
+    assert.equal(next.valid, false);
+    assert.notEqual(next.sourceId, firstSource);
+    assert.equal(starts, 2);
+    children[1].stdout.write(message({ sampledAtUnixMs: Date.now() }) + '\n');
+    assert.equal(sampler.snapshot().valid, true);
+    assert.equal(notifications, 2);
+    await sampler.close();
+    assert.equal(sampler.snapshot().reason, 'sampler_closed');
+    assert.equal(starts, 2);
+});
+
 test('sample times preserve transport delay instead of timestamping receipt as fresh', () => {
     const decoder = new MemorySampleDecoder('source');
     const sample = decoder.decode(message(), 10000, 105000);

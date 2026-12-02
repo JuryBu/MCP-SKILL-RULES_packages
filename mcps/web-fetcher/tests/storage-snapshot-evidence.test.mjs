@@ -129,6 +129,8 @@ test("navigation and popup origins remain tracked after their pages close", asyn
     popup.url = () => "https://popup.example.test/callback";
     browserContext.emit("page", popup);
     popup.emit("close");
+    assert.equal(popup.listenerCount("framenavigated"), 0);
+    assert.equal(popup.listenerCount("close"), 0);
     const result = await tracker.stop();
     assert.deepEqual(result.observedOrigins, [origin, "https://redirect.example.test", "https://popup.example.test"]);
     assert.equal(browserContext.listenerCount("page"), 0);

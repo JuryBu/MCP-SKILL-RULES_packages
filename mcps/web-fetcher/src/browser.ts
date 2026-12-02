@@ -1,4 +1,4 @@
-import { chromium, type BrowserContext, type Page } from "playwright";
+import type { APIResponse, BrowserContext, Page, Request } from "playwright";
 import fs from "fs";
 import path from "path";
 import iconv from "iconv-lite";
@@ -47,8 +47,10 @@ import { PageAdmissionController, type PageLease } from './page-admission.js';
 import { getRuntimeMemorySampler } from './memory-sampler.js';
 import { applyExplicitViewport, assertViewportTarget, type ResponsiveViewport } from './viewport.js';
 import { assertPageAccessible, PageAccessError } from './page-access.js';
-import { readDuringNavigation, isNavigationReadError, NavigationReadError, DocumentChangedError, pageReadFailure } from './navigation-read.js';
+import { readDuringNavigation, isNavigationReadError, NavigationReadError, DocumentChangedError, pageReadFailure, shouldUseNativeAssetLoading } from './navigation-read.js';
 import { RequestAdmissionError } from './request-context.js';
+import { isLoopbackPageUrl } from './cache.js';
+import { CLEANUP_PRIORITIES, registerCleanupHook, registerIdleBrowserCheck, registerPoolStatsProvider } from './runtime-registry.js';
 
 function readPositiveIntEnv(name: string, fallback: number): number {
     const raw = process.env[name];
@@ -65,6 +67,7 @@ class BrowserManager {
     private authState = new BrowserAuthState();
     private context: BrowserContext | null = null;
     private launching: Promise<BrowserContext> | null = null;
+    private browserClosing?: Promise<void>;
     private activePages = new Set<Page>();
     private admission?: PageAdmissionController;
     private pageLeases = new WeakMap<Page, PageLease>();
@@ -87,11 +90,16 @@ class BrowserManager {
     // v6.4: 裸奔 context（L1）— WAF 域名用独立 context，不影响主 context 的 stealth
     private bareContext: BrowserContext | null = null;
     private bareLaunching: Promise<BrowserContext> | null = null;
+    private bareClosing?: Promise<void>;
+    private bareIdleTimer?: ReturnType<typeof setTimeout>;
+    private barePendingPages = 0;
+    private static readonly BARE_IDLE_TIMEOUT = 5 * 60 * 1000;
 
     /**
      * 获取或启动浏览器上下文
      */
     async getContext(): Promise<BrowserContext> {
+        if (this.browserClosing) await this.browserClosing;
         // 健康检查：如果已有 context，验证是否仍可用
         if (this.context) {
             try {
@@ -125,6 +133,7 @@ class BrowserManager {
      * v6.1: 使用 per-PID profile 隔离，避免多实例 SingletonLock 冲突
      */
     private async launch(): Promise<BrowserContext> {
+        const { chromium } = await import("playwright");
         // v6.1: 旧 Cookie 备份迁移（从旧的单一 profile 目录迁移到共享位置）
         this.migrateOldCookieBackup();
 
@@ -226,6 +235,7 @@ class BrowserManager {
      * 按需创建，用于 WAF 高级检测的域名，不影响主 context
      */
     private async getBareContext(): Promise<BrowserContext> {
+        while (this.browserClosing || this.bareClosing) await (this.browserClosing ?? this.bareClosing);
         if (this.bareContext) {
             try {
                 await this.bareContext.pages();
@@ -253,6 +263,7 @@ class BrowserManager {
      * 使用独立的临时 profile，不注入任何 stealth 脚本
      */
     private async launchBareContext(): Promise<BrowserContext> {
+        const { chromium } = await import("playwright");
         const bareProfileDir = BROWSER_USER_DATA_DIR + '-bare';
         if (!fs.existsSync(bareProfileDir)) {
             fs.mkdirSync(bareProfileDir, { recursive: true });
@@ -331,6 +342,7 @@ class BrowserManager {
             pageNumber?: number;
             pageNumbers?: number[];
             viewport?: ResponsiveViewport;
+            preferredViewport?: Pick<ResponsiveViewport, 'width'>;
         }
     ): Promise<Page> {
         // 每次导航重置重试计数
@@ -343,12 +355,33 @@ class BrowserManager {
             // v6.4: 域名级 context 路由 — WAF 域名用 bareContext，其他用主 context
             const targetDomain = this.extractDomain(url);
             const domainLevel = this.domainStealthLevel.get(targetDomain);
-            const context = await withRequestStage('browser.context', () => domainLevel === 1
-                ? this.getBareContext()
-                : this.getContext());
-            page = await this.createManagedPage(context);
-            try { await applyExplicitViewport(page, viewport); }
-            catch (error) { await this.closeFailedPage(page, 'viewport-error'); throw error; }
+            if (domainLevel === 1) {
+                this.barePendingPages++;
+                try {
+                    const context = await withRequestStage('browser.context', () => this.getBareContext());
+                    page = await this.createManagedPage(context);
+                } finally {
+                    this.barePendingPages--;
+                    this.resetBareIdleTimer();
+                }
+            } else {
+                const context = await withRequestStage('browser.context', () => this.getContext());
+                page = await this.createManagedPage(context);
+            }
+            try {
+                if (viewport) {
+                    await applyExplicitViewport(page, viewport);
+                } else if (options?.preferredViewport) {
+                    const preferred = options.preferredViewport;
+                    const current = page.viewportSize();
+                    if (current && current.width !== preferred.width) {
+                        await page.setViewportSize({ width: preferred.width, height: current.height });
+                    }
+                }
+            } catch (error) {
+                await this.closeFailedPage(page, 'viewport-error');
+                throw error;
+            }
         } catch (err) {
             throw err;
         }
@@ -688,11 +721,18 @@ class BrowserManager {
         //   2. 移除 CSP → 防止 Content-Security-Policy 干扰 stealth 注入脚本
         //   3. 移除 X-Frame-Options → 改善 iframe 兼容性
             await page.route('**/*', async (route) => {
+            const request = route.request();
+            const isLocalDevRequest = this.isLocalDevUrl(request.url());
+            if ((isLocalDevRequest && request.method() === 'OPTIONS') || shouldUseNativeAssetLoading(request, isLocalDevRequest)) {
+                await route.continue().catch(() => {});
+                return;
+            }
+
+            let response: APIResponse | undefined;
             try {
-                const isLocalDevRequest = this.isLocalDevUrl(route.request().url());
-                const response = isLocalDevRequest
+                response = isLocalDevRequest && this.canSetLocalDevCacheHeaders(request)
                     ? await route.fetch({
-                        headers: this.withLocalDevNoCacheHeaders(route.request().headers()),
+                        headers: this.withLocalDevNoCacheHeaders(request.headers()),
                         maxRedirects: 0,
                     })
                     : await route.fetch({ maxRedirects: 0 });
@@ -749,6 +789,8 @@ class BrowserManager {
             } catch {
                 // 拦截失败则放行原始请求
                 await route.continue();
+            } finally {
+                await response?.dispose().catch(() => {});
             }
             });
 
@@ -884,6 +926,7 @@ class BrowserManager {
             this.activePages.delete(page);
             this.pageLeases.get(page)?.release();
             this.pageLeases.delete(page);
+            if (this.bareContext && page.context() === this.bareContext) this.resetBareIdleTimer();
         });
     }
 
@@ -936,14 +979,13 @@ class BrowserManager {
     }
 
     private isLocalDevUrl(url: string): boolean {
+        return isLoopbackPageUrl(url);
+    }
+
+    private canSetLocalDevCacheHeaders(request: Request): boolean {
+        if (request.isNavigationRequest()) return true;
         try {
-            const parsed = new URL(url);
-            if (!["http:", "https:"].includes(parsed.protocol)) return false;
-            const hostname = parsed.hostname.toLowerCase();
-            return hostname === "localhost"
-                || hostname === "127.0.0.1"
-                || hostname === "::1"
-                || hostname === "[::1]";
+            return new URL(request.frame().url()).origin === new URL(request.url()).origin;
         } catch {
             return false;
         }
@@ -953,7 +995,7 @@ class BrowserManager {
         const nextHeaders = { ...headers };
         for (const key of Object.keys(nextHeaders)) {
             const normalized = key.toLowerCase();
-            if (normalized === "cache-control" || normalized === "pragma" || normalized === "expires") {
+            if (key.startsWith(":") || normalized === "cache-control" || normalized === "pragma" || normalized === "expires") {
                 delete nextHeaders[key];
             }
         }
@@ -1269,14 +1311,21 @@ class BrowserManager {
      * v6.1: 关闭后清理 per-PID profile 目录
      */
     async close(): Promise<void> {
+        if (this.browserClosing) return this.browserClosing;
+        this.browserClosing = this.closeContexts().finally(() => { this.browserClosing = undefined; });
+        return this.browserClosing;
+    }
+
+    private async closeContexts(): Promise<void> {
         if (this.idleTimer) {
             clearTimeout(this.idleTimer);
             this.idleTimer = null;
         }
-        if (this.bareContext && await this.closeContextPreservingStorage(this.bareContext, BROWSER_USER_DATA_DIR + "-bare", "bare context")) this.bareContext = null;
+        clearTimeout(this.bareIdleTimer);
+        this.bareIdleTimer = undefined;
+        if (this.launching || this.bareLaunching) await Promise.allSettled([this.launching, this.bareLaunching]);
+        await this.closeBareContext();
         if (this.context && await this.closeContextPreservingStorage(this.context, BROWSER_USER_DATA_DIR, "主 context")) this.context = null;
-        this.bareLaunching = null;
-        this.launching = null;
         this.pruneClosedActivePages();
         if (this.context || this.bareContext || this.activePages.size) throw new Error('浏览器关闭未确认，保留页面占用与恢复信息');
         console.error("[web-fetcher] 浏览器已关闭");
@@ -1288,6 +1337,26 @@ class BrowserManager {
      */
     async closeBrowser(): Promise<void> {
         await this.close();
+    }
+
+    async releaseIdleBrowser(idleMs: number): Promise<void> {
+        if (idleMs < BrowserManager.BROWSER_IDLE_TIMEOUT || this.browserClosing || this.launching || this.bareLaunching
+            || this.barePendingPages || getActiveRequestCount() > 0 || this.admission?.stats().queued) return;
+        this.pruneClosedActivePages();
+        if (this.activePages.size > 0) return;
+        if (this.context || this.bareContext) {
+            console.error(`[web-fetcher] ${Math.round(idleMs / 60000)} 分钟无活动，关闭浏览器释放内存`);
+            await this.closeBrowser();
+        }
+        await this.suspendSamplerIfUnused();
+    }
+
+    private async suspendSamplerIfUnused(): Promise<void> {
+        if (getActiveRequestCount() === 0 && !this.context && !this.bareContext && !this.launching
+            && !this.bareLaunching && !this.barePendingPages && this.activePages.size === 0 && this.admission
+            && !this.admission.stats().queued) {
+            await getRuntimeMemorySampler().suspend();
+        }
     }
 
     async shutdown(): Promise<void> {
@@ -1351,9 +1420,38 @@ class BrowserManager {
         }
         this.idleTimer = setTimeout(() => {
             if (getActiveRequestCount() > 0 || this.activePages.size > 0) this.resetIdleTimer();
-            else void this.closeBrowser().catch(error => console.error('[web-fetcher] idle close failed', error));
+            else void this.releaseIdleBrowser(BrowserManager.BROWSER_IDLE_TIMEOUT)
+                .catch(error => console.error('[web-fetcher] idle close failed', error));
         }, BrowserManager.BROWSER_IDLE_TIMEOUT);
         this.idleTimer.unref();
+    }
+
+    private resetBareIdleTimer(): void {
+        clearTimeout(this.bareIdleTimer);
+        this.bareIdleTimer = undefined;
+        const context = this.bareContext;
+        if (!context || this.browserClosing || this.bareClosing) return;
+        this.bareIdleTimer = setTimeout(() => {
+            this.bareIdleTimer = undefined;
+            if (context !== this.bareContext || this.browserClosing || this.bareLaunching || this.barePendingPages) return;
+            this.pruneClosedActivePages();
+            if ([...this.activePages].some(page => page.context() === context)) return;
+            void this.closeBareContext()
+                .then(() => this.suspendSamplerIfUnused())
+                .catch(error => console.error('[web-fetcher] bare context idle close failed', error))
+                .finally(() => { if (this.bareContext === context) this.resetBareIdleTimer(); });
+        }, BrowserManager.BARE_IDLE_TIMEOUT);
+        this.bareIdleTimer.unref();
+    }
+
+    private closeBareContext(): Promise<void> {
+        if (this.bareClosing) return this.bareClosing;
+        const context = this.bareContext;
+        if (!context) return Promise.resolve();
+        this.bareClosing = this.closeContextPreservingStorage(context, BROWSER_USER_DATA_DIR + "-bare", "bare context")
+            .then(closed => { if (closed && this.bareContext === context) this.bareContext = null; })
+            .finally(() => { this.bareClosing = undefined; });
+        return this.bareClosing;
     }
 
     /**
@@ -1484,5 +1582,8 @@ class BrowserManager {
 
 // 导出单例
 export const browserManager = new BrowserManager();
+registerCleanupHook('browser', CLEANUP_PRIORITIES.browser, () => browserManager.shutdown());
+registerPoolStatsProvider(() => browserManager.getPoolStats());
+registerIdleBrowserCheck(idleMs => browserManager.releaseIdleBrowser(idleMs));
 
 // 注意: 进程退出清理已在 index.ts 中统一处理，此处不再注册重复的事件处理器

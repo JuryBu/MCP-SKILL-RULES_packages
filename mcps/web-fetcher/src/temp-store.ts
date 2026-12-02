@@ -2,6 +2,7 @@ import path from "path";
 import os from "os";
 import fs from "fs";
 import crypto from "crypto";
+import { getSharp } from "./sharp-runtime.js";
 
 /**
  * MCP Web Fetcher 临时文件管理器
@@ -114,6 +115,49 @@ export function cleanOldTempFiles(): void {
 }
 
 /**
+ * 异步清理过期临时文件与 recordings 下的过期 mcp-video-* 录制目录（不阻塞启动主线程）
+ */
+export async function cleanOldTempFilesAsync(): Promise<number> {
+    const now = Date.now();
+    let cleaned = 0;
+
+    for (const [category, dir] of Object.entries(TEMP_DIRS)) {
+        let entries: fs.Dirent[];
+        try {
+            entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        } catch {
+            continue;
+        }
+        let scanned = 0;
+        for (const entry of entries) {
+            scanned++;
+            if (scanned % 128 === 0) {
+                await new Promise<void>(resolve => setImmediate(resolve));
+            }
+            const fullPath = path.join(dir, entry.name);
+            try {
+                const stat = await fs.promises.stat(fullPath);
+                if (now - stat.mtimeMs <= MAX_AGE_MS) continue;
+                if (entry.isDirectory()) {
+                    if (category === "recordings" && entry.name.startsWith("mcp-video-")) {
+                        await fs.promises.rm(fullPath, { recursive: true, force: true });
+                        cleaned++;
+                    }
+                } else {
+                    await fs.promises.unlink(fullPath);
+                    cleaned++;
+                }
+            } catch { /* 忽略单个条目错误 */ }
+        }
+    }
+
+    if (cleaned > 0) {
+        console.error(`[web-fetcher] 异步清理了 ${cleaned} 个过期临时文件/目录`);
+    }
+    return cleaned;
+}
+
+/**
  * 生成本地文件的缓存 key（基于路径 + 修改时间 + 文件大小）
  */
 export function fileHashKey(filePath: string): string {
@@ -165,7 +209,7 @@ export async function splitOversizedImage(
 ): Promise<SplitResult> {
     let sharp: typeof import("sharp");
     try {
-        sharp = (await import("sharp")).default;
+        sharp = await getSharp();
     } catch {
         // sharp 不可用，直接保存原图
         const filePath = saveTempFile(category, baseKey, ext, buffer);

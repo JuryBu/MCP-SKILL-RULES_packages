@@ -2,8 +2,34 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
-import { readDuringNavigation, isNavigationReadError, NavigationReadError, pageReadFailure } from '../src/navigation-read.ts';
+import { readDuringNavigation, isNavigationReadError, NavigationReadError, pageReadFailure, shouldUseNativeAssetLoading } from '../src/navigation-read.ts';
 import { runWithRequestContext, getRequestContext } from '../src/request-context.ts';
+
+function assetRequest(resourceType, { url = 'https://example.test/asset', navigation = false, method = 'GET' } = {}) {
+    return {
+        url: () => url,
+        resourceType: () => resourceType,
+        isNavigationRequest: () => navigation,
+        method: () => method,
+    };
+}
+
+test('ordinary remote assets use native browser loading', () => {
+    for (const resourceType of ['image', 'stylesheet', 'font', 'script', 'media']) {
+        assert.equal(shouldUseNativeAssetLoading(assetRequest(resourceType), false), true, resourceType);
+    }
+    assert.equal(shouldUseNativeAssetLoading(assetRequest('image', { url: 'http://example.test/cover' }), false), true);
+});
+
+test('native loading preserves the existing document, loopback and non-asset paths', () => {
+    for (const resourceType of ['document', 'xhr', 'fetch', 'other']) {
+        assert.equal(shouldUseNativeAssetLoading(assetRequest(resourceType), false), false, resourceType);
+    }
+    assert.equal(shouldUseNativeAssetLoading(assetRequest('image', { navigation: true }), false), false);
+    assert.equal(shouldUseNativeAssetLoading(assetRequest('script', { url: 'http://127.0.0.1/script.js' }), true), false);
+    assert.equal(shouldUseNativeAssetLoading(assetRequest('image', { method: 'POST' }), false), false);
+    assert.equal(shouldUseNativeAssetLoading(assetRequest('image', { url: 'file:///cover.png' }), false), false);
+});
 
 function makePage() {
     const page = new EventEmitter();
