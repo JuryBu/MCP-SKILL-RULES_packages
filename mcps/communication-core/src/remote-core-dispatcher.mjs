@@ -210,6 +210,21 @@ function isOutcomeUnknownError(error) {
   );
 }
 
+export function relayErrorMayHaveSent(error) {
+  if (isOutcomeUnknownError(error)) return true;
+  if (error?.outcomeUnknown === false || error?.details?.outcome_unknown === false) return false;
+  return error?.request_sent === true || error?.details?.request_sent === true;
+}
+
+export function isCloudFallbackExhausted(error) {
+  return error?.details?.cloud_fallback_exhausted === true || error?.cloud_fallback_exhausted === true;
+}
+
+function canRetryFrameAsBundle(error) {
+  return normalizeRelayErrorCode(error) === "relay_frame_too_large"
+    && !relayErrorMayHaveSent(error) && !isCloudFallbackExhausted(error);
+}
+
 function normalizeNote(note) {
   if (note === undefined || note === null) return null;
   if (typeof note !== "string" || Buffer.byteLength(note, "utf8") > 1200) {
@@ -1921,7 +1936,7 @@ export class RemoteCoreDispatcher {
             allow_disclose_recipients: Boolean(allowDiscloseRecipients),
           }, { signal });
         } catch (error) {
-          if (normalizeRelayErrorCode(error) === "relay_frame_too_large" && canSendBundle) {
+          if (canSendBundle && canRetryFrameAsBundle(error)) {
             viaBundle = true;
             return sendViaBundle();
           }
@@ -2153,7 +2168,7 @@ export class RemoteCoreDispatcher {
             allow_disclose_recipients: Boolean(allowDiscloseRecipients),
           }, { signal });
         } catch (error) {
-          if (normalizeRelayErrorCode(error) === "relay_frame_too_large" && canSendBundle) {
+          if (canSendBundle && canRetryFrameAsBundle(error)) {
             viaBundle = true;
             return sendViaBundle();
           }

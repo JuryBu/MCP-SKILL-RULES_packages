@@ -40,6 +40,11 @@ function busy(input, reason) {
   return result;
 }
 
+function notifyObserver(observer, event) {
+  if (!observer) return;
+  try { void Promise.resolve(observer(event)).catch(() => {}); } catch {}
+}
+
 function unsupported(input, reason) {
   return receipt(input, "failed_before_send", reason, { error: { code: "unsupported" } });
 }
@@ -235,6 +240,8 @@ export class NapcatOwnerAdapter {
     replyEvents,
     conversationId,
     readSourceTitle,
+    onOfflineFailure,
+    onOfflineRecovered,
     sourceTitleTimeoutMs = SOURCE_TITLE_TIMEOUT_MS,
     allowedAttachmentRoots,
     maxAttachmentBytes = DEFAULT_MAX_ATTACHMENT_BYTES,
@@ -243,6 +250,8 @@ export class NapcatOwnerAdapter {
     if (typeof transport?.status !== "function" || typeof transport?.sendOwnerAlert !== "function"
       || !boundedText(routeKey, 256) || (replyHint !== undefined && !boundedText(replyHint, 80))
       || (readSourceTitle !== undefined && typeof readSourceTitle !== "function")
+      || (onOfflineFailure !== undefined && typeof onOfflineFailure !== "function")
+      || (onOfflineRecovered !== undefined && typeof onOfflineRecovered !== "function")
       || !Number.isSafeInteger(sourceTitleTimeoutMs) || sourceTitleTimeoutMs < 50 || sourceTitleTimeoutMs > 10000
       || !Number.isSafeInteger(maxAttachmentBytes) || maxAttachmentBytes < 1 || maxAttachmentBytes > MAX_CONFIGURED_ATTACHMENT_BYTES
       || !Number.isSafeInteger(maxAttachmentsPerMessage) || maxAttachmentsPerMessage < 1 || maxAttachmentsPerMessage > 32) {
@@ -253,6 +262,8 @@ export class NapcatOwnerAdapter {
     this.routeKey = routeKey;
     this.replyHint = replyHint;
     this.readSourceTitle = readSourceTitle;
+    this.onOfflineFailure = onOfflineFailure;
+    this.onOfflineRecovered = onOfflineRecovered;
     this.sourceTitleTimeoutMs = sourceTitleTimeoutMs;
     this.allowedAttachmentRoots = normalizeAllowedRoots(allowedAttachmentRoots);
     this.maxAttachmentBytes = maxAttachmentBytes;
@@ -309,16 +320,32 @@ export class NapcatOwnerAdapter {
     let summary = format((SOURCE_HOST_NAMES.get(sourceHost) ?? sourceHost) + "对话");
     if (summary.length > 800) return unsupported(input, "owner_alert_summary_too_long");
     if (this.closed || input.signal?.aborted) return busy(input, "aborted_before_send");
+    const deliveryId = input.delivery.delivery_id;
+    const progress = this.#getProgress(deliveryId) ?? { textReceipt: null, attachments: new Map() };
     let status;
     try {
       status = await this.transport.status({ signal: input.signal });
     } catch {
       return busy(input, "status_unavailable_before_send");
     }
-    if (status?.ready !== true || status.ok === false) return busy(input, "napcat_not_ready");
-
-    const deliveryId = input.delivery.delivery_id;
-    const progress = this.#getProgress(deliveryId) ?? { textReceipt: null, attachments: new Map() };
+    if (status?.ready !== true || status.ok === false) {
+      const result = busy(input, "napcat_not_ready");
+      const confirmedUnavailable = (status?.ready === false && status.reachable !== true)
+        || ["ONEBOT_NETWORK_ERROR", "NAPCAT_MANUAL_LOGIN_REQUIRED"].includes(status?.error?.code);
+      if (confirmedUnavailable && !this.closed && !input.signal?.aborted) {
+        notifyObserver(this.onOfflineFailure, {
+          target_key: result.target_key,
+          reason: result.reason,
+          attempt_count: input.delivery.attempt_count,
+          observed_at: result.evidence.observed_at,
+        });
+        if (!progress.textReceipt && !input.delivery.evidence?.evidence?.native_receipt) {
+          result.error.reason_code = "qq_onebot_not_ready";
+          result.evidence.request_sent = false;
+        }
+      }
+      return result;
+    }
     let textReceipt = progress.textReceipt;
 
     if (!textReceipt) {
@@ -375,6 +402,7 @@ export class NapcatOwnerAdapter {
       const accepted = receipt(input, "accepted");
       accepted.evidence.kind = "receipt";
       accepted.evidence.native_receipt = textReceipt;
+      notifyObserver(this.onOfflineRecovered, { target_key: accepted.target_key, observed_at: accepted.evidence.observed_at });
       return accepted;
     }
 
@@ -431,6 +459,7 @@ export class NapcatOwnerAdapter {
     const accepted = receipt(input, "accepted");
     accepted.evidence.kind = "receipt";
     accepted.evidence.native_receipt = { ...textReceipt, attachments: attachmentReceipts };
+    notifyObserver(this.onOfflineRecovered, { target_key: accepted.target_key, observed_at: accepted.evidence.observed_at });
     return accepted;
   }
 

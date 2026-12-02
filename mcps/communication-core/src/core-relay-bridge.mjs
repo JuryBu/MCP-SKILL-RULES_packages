@@ -5,7 +5,7 @@ import path from "node:path";
 import { CoreError, assertExactKeys, digest, identityKey, normalizeIdentity, requireInteger, requireText } from "./contracts.mjs";
 import { normalizeHostScope } from "./conversation-directory.mjs";
 import * as relayEnvelope from "./relay-envelope.mjs";
-import { RemoteCoreDispatcher, createRemoteMachineProviders } from "./remote-core-dispatcher.mjs";
+import { RemoteCoreDispatcher, createRemoteMachineProviders, isCloudFallbackExhausted, relayErrorMayHaveSent } from "./remote-core-dispatcher.mjs";
 
 export const CORE_RELAY_ADAPTER = "core-remote-relay";
 const HOSTS = new Set(["antigravity", "codex", "windsurf"]);
@@ -216,7 +216,7 @@ function copyFileVerifiedSync(sourcePath, destPath, { expectedSha256 = null, exp
 }
 function isRetryableRateLimitError(error) {
   if (error?.code !== "relay_rate_limited") return false;
-  if (error?.outcomeUnknown === true || error?.details?.outcome_unknown === true) return false;
+  if (relayErrorMayHaveSent(error)) return false;
   return error?.details?.request_sent === false
     || error?.details?.backoff_until_ms !== undefined
     || error?.outcomeUnknown === false
@@ -225,12 +225,11 @@ function isRetryableRateLimitError(error) {
 }
 function isDefinitePreSendFailureError(error) {
   const errCode = typeof error?.code === "string" ? error.code : null;
-  if (!errCode || !DEFINITE_PRE_SEND_ERRORS.has(errCode)) return false;
-  if (error?.outcomeUnknown === true || error?.details?.outcome_unknown === true) return false;
-  return error?.details?.request_sent !== true
-    || error?.outcomeUnknown === false
-    || error?.details?.outcome_unknown === false
-    || error?.name === "RelayError";
+  return DEFINITE_PRE_SEND_ERRORS.has(errCode) && !relayErrorMayHaveSent(error);
+}
+
+function fallbackExhaustionFields(value) {
+  return value === true ? { cloud_fallback_exhausted: true } : {};
 }
 function resolveAllowedRelayAttachments(rawRefs, allowedRoots, attachmentLimits = null) {
   const maxFileBytes = Number.isSafeInteger(attachmentLimits?.maxBytes) && attachmentLimits.maxBytes > 0
@@ -829,21 +828,22 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
       for (const member of group) core.store.updateMessage(member.message_id, { relay_request_id: requestId });
     }
   }
-  const outcome = (delivery, accepted = false) => ({
+  const outcome = (delivery, accepted = false, exhausted) => ({
     outcome: accepted ? "accepted" : "unknown", delivery_id: delivery.delivery_id, target_key: delivery.target_key, evidence: { kind: "receipt" },
+    ...(!accepted && exhausted === true ? { error: { code: "unknown", cloud_fallback_exhausted: true } } : {}),
   });
-  const failedBeforeSendOutcome = (delivery, code) => ({
+  const failedBeforeSendOutcome = (delivery, code, exhausted) => ({
     outcome: "failed_before_send",
     delivery_id: delivery.delivery_id,
     target_key: delivery.target_key,
-    error: { code },
+    error: { code, ...fallbackExhaustionFields(exhausted) },
     evidence: { kind: "receipt", request_sent: false },
   });
-  const retryableBusyOutcome = (delivery, code, retryAfterMs) => ({
+  const retryableBusyOutcome = (delivery, code, retryAfterMs, exhausted) => ({
     outcome: "busy",
     delivery_id: delivery.delivery_id,
     target_key: delivery.target_key,
-    error: { code },
+    error: { code, ...fallbackExhaustionFields(exhausted) },
     evidence: { kind: "receipt", request_sent: false, retry_after_ms: retryAfterMs },
   });
   function query({ message, delivery }) {
@@ -852,15 +852,15 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
       return outcome(delivery, true);
     }
     if (record?.failed_before_send?.code) {
-      return failedBeforeSendOutcome(delivery, record.failed_before_send.code);
+      return failedBeforeSendOutcome(delivery, record.failed_before_send.code, record.cloud_fallback_exhausted);
     }
     if (record?.phase === "prepared") {
       const remaining = Number.isFinite(record.retry_after_until_ms)
         ? Math.max(1000, Math.min(45000, Math.ceil(record.retry_after_until_ms - core.nowMs())))
         : 1000;
-      return retryableBusyOutcome(delivery, record.retry_error_code ?? "busy", remaining);
+      return retryableBusyOutcome(delivery, record.retry_error_code ?? "busy", remaining, record.cloud_fallback_exhausted);
     }
-    return outcome(delivery, false);
+    return outcome(delivery, false, record?.cloud_fallback_exhausted);
   }
   async function deliver(input) {
     const { message, delivery, signal } = input;
@@ -870,7 +870,7 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
       && Number.isFinite(beforeClaim.retry_after_until_ms)
       && core.nowMs() < beforeClaim.retry_after_until_ms) {
       const remaining = Math.max(1000, Math.min(45000, Math.ceil(beforeClaim.retry_after_until_ms - core.nowMs())));
-      return retryableBusyOutcome(delivery, beforeClaim.retry_error_code ?? "relay_rate_limited", remaining);
+      return retryableBusyOutcome(delivery, beforeClaim.retry_error_code ?? "relay_rate_limited", remaining, beforeClaim.cloud_fallback_exhausted);
     }
     const record = journal.claim(message.relay_request_id);
     if (!record) {
@@ -879,15 +879,15 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
         return outcome(delivery, true);
       }
       if (latest?.failed_before_send?.code) {
-        return failedBeforeSendOutcome(delivery, latest.failed_before_send.code);
+        return failedBeforeSendOutcome(delivery, latest.failed_before_send.code, latest.cloud_fallback_exhausted);
       }
       if (latest?.phase === "submitting" || latest?.phase === "prepared") {
         const remaining = latest.phase === "prepared" && Number.isFinite(latest.retry_after_until_ms)
           ? Math.max(1000, Math.min(45000, Math.ceil(latest.retry_after_until_ms - core.nowMs())))
           : 1000;
-        return retryableBusyOutcome(delivery, latest.retry_error_code ?? "busy", remaining);
+        return retryableBusyOutcome(delivery, latest.retry_error_code ?? "busy", remaining, latest.cloud_fallback_exhausted);
       }
-      return outcome(delivery, false);
+      return outcome(delivery, false, latest?.cloud_fallback_exhausted);
     }
     let outgoingStageDir = null;
     try {
@@ -926,9 +926,11 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
           receipt.stages?.relay_accepted?.outcome_unknown !== true) ? "relayed" : "unknown",
         retry_after_until_ms: undefined,
         retry_error_code: undefined,
+        cloud_fallback_exhausted: undefined,
         ...(expected && (!current.relay_id || current.relay_id === receipt.relay_id) ? { relay_id: receipt.relay_id } : {}),
       }));
     } catch (error) {
+      const exhausted = isCloudFallbackExhausted(error) ? true : undefined;
       if (isRetryableRateLimitError(error)) {
         const rawRetry = Number(error?.details?.retry_after_ms);
         const retryAfterMs = Number.isFinite(rawRetry) && rawRetry > 0
@@ -939,10 +941,11 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
           phase: "prepared",
           retry_after_until_ms: core.nowMs() + retryAfterMs,
           retry_error_code: "relay_rate_limited",
+          cloud_fallback_exhausted: exhausted,
         });
-        return retryableBusyOutcome(delivery, "relay_rate_limited", retryAfterMs);
+        return retryableBusyOutcome(delivery, "relay_rate_limited", retryAfterMs, exhausted);
       }
-      if (error?.outcomeUnknown !== true
+      if (!relayErrorMayHaveSent(error)
         && (error?.code === "pending_capacity" || error?.details?.reason === "pending_capacity")) {
         const retryAfterMs = 5000;
         journal.update(record.request_id, current => current.phase === "relayed" ? current : {
@@ -950,10 +953,11 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
           phase: "prepared",
           retry_after_until_ms: core.nowMs() + retryAfterMs,
           retry_error_code: "pending_capacity",
+          cloud_fallback_exhausted: exhausted,
         });
-        return retryableBusyOutcome(delivery, "pending_capacity", retryAfterMs);
+        return retryableBusyOutcome(delivery, "pending_capacity", retryAfterMs, exhausted);
       }
-      if (error?.outcomeUnknown !== true
+      if (!relayErrorMayHaveSent(error)
         && error?.code === "relay_transport_unconfirmed"
         && error?.details?.request_sent === false) {
         const retryAfterMs = 3000;
@@ -962,28 +966,31 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
           phase: "prepared",
           retry_after_until_ms: core.nowMs() + retryAfterMs,
           retry_error_code: "relay_transport_busy",
+          cloud_fallback_exhausted: exhausted,
         });
-        return retryableBusyOutcome(delivery, "relay_transport_busy", retryAfterMs);
+        return retryableBusyOutcome(delivery, "relay_transport_busy", retryAfterMs, exhausted);
       }
       if (isDefinitePreSendFailureError(error)) {
         const errCode = error.code;
         journal.update(record.request_id, current => current.phase === "relayed"
           ? current
-          : { ...current, phase: "unknown", failed_before_send: { code: errCode }, retry_after_until_ms: undefined, retry_error_code: undefined });
+          : { ...current, phase: "unknown", failed_before_send: { code: errCode }, retry_after_until_ms: undefined, retry_error_code: undefined,
+            cloud_fallback_exhausted: exhausted });
         for (const member of record.members) {
           if (member.delivery_id === delivery.delivery_id) continue;
           const sibling = core.store.getDelivery(member.delivery_id);
           if (sibling && (sibling.status === "unknown" || sibling.status === "prepared")) {
-            core.applyOutcome(member.delivery_id, failedBeforeSendOutcome(sibling, errCode), true);
+            core.applyOutcome(member.delivery_id, failedBeforeSendOutcome(sibling, errCode, exhausted), true);
           }
         }
-        return failedBeforeSendOutcome(delivery, errCode);
+        return failedBeforeSendOutcome(delivery, errCode, exhausted);
       }
       journal.update(record.request_id, current => current.phase === "relayed" ? current : {
         ...current,
         phase: "unknown",
         retry_after_until_ms: undefined,
         retry_error_code: undefined,
+        cloud_fallback_exhausted: exhausted,
       });
     } finally {
       if (outgoingStageDir) {
@@ -1131,13 +1138,15 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
           target_core: "not_sent",
           target_host: "not_sent",
           code: record.failed_before_send.code,
+          ...fallbackExhaustionFields(record.cloud_fallback_exhausted),
         };
       }
       const child = record.remote?.[message.target_key];
       return { relay_stage: record.phase === "relayed" ? "accepted" : record.phase === "prepared" ? "pending" : "unknown",
         target_core: child ? "accepted" : record.rejection ? "rejected" : "unknown",
         target_host: child?.delivery_status === "accepted" ? "accepted" : "unknown",
-        ...(!child && record.rejection ? { code: record.rejection } : {}) };
+        ...(!child && record.rejection ? { code: record.rejection } : {}),
+        ...(!child ? fallbackExhaustionFields(record.cloud_fallback_exhausted) : {}) };
     },
     start() { dispatcher.recoverInterruptedOutbox(); if (configuration.autoPoll) dispatcher.startPolling(); },
     close() {

@@ -10,6 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { startLiveFromConfig } from "../src/live-runtime.mjs";
 import { MockAdapter } from "../src/adapters/mock.mjs";
+import { CoreError } from "../src/contracts.mjs";
 import { InMemoryRelayBus } from "../src/transports/napcat-relay.mjs";
 import * as relayEnvelope from "../src/relay-envelope.mjs";
 
@@ -42,7 +43,7 @@ async function lab(context, { bundleEnabled = false, snapshotEnabled = false } =
     allow_recipient_list_disclosure: true, allow_file_bundle_write: bundleEnabled, legacy_training_coexistence: false });
   const issued = { messages: 0, bundles: 0, replies: 0, snapshots: 0, snapshotBundles: 0, nativeReads: 0,
     loseMessageResult: false, loseProcessingResult: false, processingReceipts: 0, breakInbound: false,
-    hideBundleSender: false, holdDelivery: false, held: [], errors: [] };
+    hideBundleSender: false, holdDelivery: false, held: [], errors: [], failMessage: null };
   async function start(machineId, addresses, peer, legacyStart) {
     const name = machineId === machineA ? "a" : "b";
     const configPath = join(directory, `${name}.json`);
@@ -69,6 +70,7 @@ async function lab(context, { bundleEnabled = false, snapshotEnabled = false } =
       if (input.op === "snapshot_query") issued.snapshots++;
       if (input.op === "message") {
         issued.messages++;
+        if (issued.failMessage) return issued.failMessage(() => originalSend(input, opts));
         if (issued.loseMessageResult) {
           await originalSend(input, opts);
           return { status: "unknown" };
@@ -454,6 +456,90 @@ test("an unknown physical send is not repeated when the whole source node reopen
   await pump(reopened, receiver, () => reopened.core.store.getDelivery(sent.delivery.delivery_id).status === "accepted");
   assert.equal(fixture.issued.messages, 1);
   assert.equal(receiver.adapter.calls.length, 1);
+});
+
+test("fallback exhaustion after a possible send stays on the original request through reopen without promoting to a bundle", async context => {
+  const fixture = await lab(context, { bundleEnabled: true });
+  const source = await fixture.startA();
+  const client = await fixture.connect(source, sender);
+  fixture.issued.failMessage = async sendOriginal => {
+    await sendOriginal();
+    throw new CoreError("relay_frame_too_large", "private downstream fault", {
+      request_sent: true, outcome_unknown: true, cloud_fallback_exhausted: true,
+    });
+  };
+  const input = { caller: callAs(sender), target: first, text: "隔离验证后备结果未知", dedupe_key: "fixture-cloud-exhausted-unknown" };
+  const sent = await ok(client, "send_message", input);
+  await source.core.dispatchPending();
+  const statusArgs = { caller: callAs(sender), message_id: sent.message.message_id };
+  const beforeReopen = await ok(client, "get_message", statusArgs);
+  assert.equal(beforeReopen.delivery.status, "unknown");
+  assert.equal(beforeReopen.delivery.error.cloud_fallback_exhausted, true);
+  assert.equal(beforeReopen.remote_delivery.cloud_fallback_exhausted, true);
+  assert.match(beforeReopen.delivery.error.message, /沿原消息查询.*不要重发/);
+  assert.doesNotMatch(JSON.stringify(beforeReopen), /默认走云|private downstream fault/);
+  const waited = await ok(client, "wait", { ...statusArgs, wait_ms: 0 });
+  assert.match(JSON.stringify(waited), /"cloud_fallback_exhausted":true/);
+  assert.equal(fixture.issued.messages, 1);
+  assert.equal(fixture.issued.bundles, 0);
+  await source.stop();
+  fixture.issued.failMessage = null;
+
+  const reopened = await fixture.startA();
+  const reconnected = await fixture.connect(reopened, sender);
+  await reopened.core.dispatchPending();
+  const whileUnknown = await ok(reconnected, "get_message", statusArgs);
+  assert.equal(whileUnknown.delivery.status, "unknown");
+  assert.equal(whileUnknown.delivery.error.cloud_fallback_exhausted, true);
+  assert.equal((await ok(reconnected, "send_message", input)).duplicate, true);
+  assert.equal(fixture.issued.messages, 1);
+  assert.equal(fixture.issued.bundles, 0);
+
+  const receiver = await fixture.startB();
+  await pump(reopened, receiver, () => reopened.core.store.getDelivery(sent.delivery.delivery_id)?.status === "accepted");
+  const accepted = await ok(reconnected, "get_message", statusArgs);
+  assert.equal(accepted.delivery.error, null);
+  assert.equal(accepted.remote_delivery.cloud_fallback_exhausted, undefined);
+  assert.equal(receiver.adapter.calls.length, 1);
+});
+
+test("known preflight size failure may still promote to a bundle; non-boolean exhaustion is ignored", async context => {
+  const fixture = await lab(context, { bundleEnabled: true });
+  const source = await fixture.startA();
+  const receiver = await fixture.startB();
+  const client = await fixture.connect(source, sender);
+  fixture.issued.failMessage = async () => {
+    throw new CoreError("relay_frame_too_large", "preflight size rejection", {
+      request_sent: false, outcome_unknown: false, via_cloud_fallback: true, cloud_fallback_exhausted: "true",
+    });
+  };
+  const sent = await ok(client, "send_message", { caller: callAs(sender), target: first, text: "由已证未发送的帧改走文件包", dedupe_key: "fixture-cloud-safe-promotion" });
+  await source.core.dispatchPending();
+  await pump(source, receiver, () => source.core.store.getDelivery(sent.delivery.delivery_id)?.status === "accepted");
+  const read = await ok(client, "get_message", { caller: callAs(sender), message_id: sent.message.message_id });
+  assert.equal(read.delivery.status, "accepted");
+  assert.equal(read.remote_delivery.cloud_fallback_exhausted, undefined);
+  assert.equal(fixture.issued.messages, 1);
+  assert.equal(fixture.issued.bundles, 1);
+  assert.equal(receiver.adapter.calls.length, 1);
+});
+
+test("capacity errors cannot move a possibly submitted relay back into the send queue", async context => {
+  const fixture = await lab(context);
+  const source = await fixture.startA();
+  const client = await fixture.connect(source, sender);
+  fixture.issued.failMessage = async sendOriginal => {
+    await sendOriginal();
+    throw new CoreError("pending_capacity", "late transport error", { outcome_unknown: true, cloud_fallback_exhausted: true });
+  };
+  const sent = await ok(client, "send_message", { caller: callAs(sender), target: first, text: "只查原请求", dedupe_key: "fixture-cloud-capacity-unknown" });
+  await source.core.dispatchPending();
+  const read = await ok(client, "get_message", { caller: callAs(sender), message_id: sent.message.message_id });
+  assert.equal(read.delivery.status, "unknown");
+  assert.equal(read.delivery.error.cloud_fallback_exhausted, true);
+  assert.equal(read.remote_delivery.relay_stage, "unknown");
+  await source.core.dispatchPending();
+  assert.equal(fixture.issued.messages, 1);
 });
 
 test("after restart and route rotation, early processing still binds to the old receipt and new send takes the new route", async context => {

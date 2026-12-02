@@ -37,6 +37,7 @@ import { createGithubProvider } from "./event-providers/github.mjs";
 import { createLocalFileProvider } from "./event-providers/local-file.mjs";
 import { createLocalEventProvider } from "./event-providers/local-event.mjs";
 import { createTimerProvider } from "./event-providers/timer.mjs";
+import { QqOfflineMonitor, createSafeLocalMaintenanceAlertSink } from "./qq-offline-monitor.mjs";
 
 const MAX_ENTRIES = 256;
 const IDENTITY_FIELDS = ["machine_id", "host", "surface", "conversation_id"];
@@ -439,11 +440,53 @@ function prepareEventRuntimeOptions(value, configuration) {
   };
 }
 
-export async function startLiveFromConfig({ configPath, stateDir, endpointFile, onError = () => {}, factories = {}, recoverTerminated = false, relay, boards, events }) {
+function prepareQqOfflineAlertOptions(value) {
+  if (value === undefined) return { enabled: true, options: {}, maintenanceSink: null };
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalidConfiguration();
+  assertExactKeys(value, [
+    "enabled",
+    "failureThreshold",
+    "minOfflineDurationMs",
+    "durationFailureFloor",
+    "alertCooldownMs",
+    "onAlert",
+    "onRecovered",
+    "target",
+    "send",
+    "now",
+  ], "QQ持续离线告警配置");
+  const enabled = value.enabled === undefined ? true : value.enabled;
+  if (typeof enabled !== "boolean") throw invalidConfiguration();
+  if (!enabled) return { enabled: false, options: {}, maintenanceSink: null };
+  if ((value.onAlert !== undefined && typeof value.onAlert !== "function")
+    || (value.onRecovered !== undefined && typeof value.onRecovered !== "function")
+    || (value.now !== undefined && typeof value.now !== "function")) {
+    throw invalidConfiguration();
+  }
+  let maintenanceSink = null;
+  if (value.target !== undefined || value.send !== undefined) {
+    if (value.target === undefined || typeof value.send !== "function") throw invalidConfiguration();
+    maintenanceSink = createSafeLocalMaintenanceAlertSink({ target: value.target, send: value.send });
+  }
+  const options = {
+    ...(value.failureThreshold === undefined ? {} : { failureThreshold: value.failureThreshold }),
+    ...(value.minOfflineDurationMs === undefined ? {} : { minOfflineDurationMs: value.minOfflineDurationMs }),
+    ...(value.durationFailureFloor === undefined ? {} : { durationFailureFloor: value.durationFailureFloor }),
+    ...(value.alertCooldownMs === undefined ? {} : { alertCooldownMs: value.alertCooldownMs }),
+    ...(value.now === undefined ? {} : { now: value.now }),
+    ...(value.onAlert === undefined ? {} : { userOnAlert: value.onAlert }),
+    ...(value.onRecovered === undefined ? {} : { onRecovered: value.onRecovered }),
+  };
+  new QqOfflineMonitor(options);
+  return { enabled: true, maintenanceSink, options };
+}
+
+export async function startLiveFromConfig({ configPath, stateDir, endpointFile, onError = () => {}, factories = {}, recoverTerminated = false, relay, boards, events, qqOfflineAlert }) {
   let configuration;
   let relayConfiguration;
   let boardConfiguration;
   let eventConfiguration;
+  let qqOfflineAlertConfiguration;
   let directory;
   try {
     requireText(configPath, "configPath", 32768);
@@ -455,6 +498,7 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
     relayConfiguration = prepareCoreRelay(relay, configuration.localMachineId);
     boardConfiguration = prepareBoardRuntimeOptions(boards, configuration, directory, relayConfiguration);
     eventConfiguration = prepareEventRuntimeOptions(events, configuration);
+    qqOfflineAlertConfiguration = prepareQqOfflineAlertOptions(qqOfflineAlert);
     if (relayConfiguration && (configuration.adapters.some(entry => entry.id === CORE_RELAY_ADAPTER) ||
       relayConfiguration.routes.some(route => configuration.conversationRoutes.some(existing =>
         ["machine_id", "host", "surface"].every(field => existing[field] === route[field]))))) throw invalidConfiguration();
@@ -489,6 +533,26 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
   let closePromise;
   const scheduledLoops = [];
   const report = message => { try { onError(message); } catch {} };
+  const qqOfflineMonitor = qqOfflineAlertConfiguration.enabled
+    ? new QqOfflineMonitor({
+      ...qqOfflineAlertConfiguration.options,
+      onAlert: payload => {
+        report(`${payload.message}\n`);
+        if (qqOfflineAlertConfiguration.maintenanceSink) {
+          Promise.resolve().then(() => qqOfflineAlertConfiguration.maintenanceSink(payload)).catch(() => {});
+        }
+        if (qqOfflineAlertConfiguration.options.userOnAlert) {
+          Promise.resolve().then(() => qqOfflineAlertConfiguration.options.userOnAlert(payload)).catch(() => {});
+        }
+      },
+    })
+    : null;
+  const qqOfflineHooks = qqOfflineMonitor
+    ? Object.freeze({
+      onOfflineFailure: event => qqOfflineMonitor.recordOfflineFailure(event),
+      onOfflineRecovered: event => qqOfflineMonitor.recordSuccess(event),
+    })
+    : Object.freeze({});
   const close = () => {
     if (closePromise) return closePromise;
     closing = true;
@@ -542,7 +606,11 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
     for (const entry of configuration.adapters) {
       let created;
       let windowTransport;
-      if (Object.hasOwn(factories, entry.kind)) created = await factories[entry.kind]({ ...entry });
+      if (Object.hasOwn(factories, entry.kind)) {
+        created = entry.kind === "napcat_owner"
+          ? await factories[entry.kind]({ ...entry }, qqOfflineHooks)
+          : await factories[entry.kind]({ ...entry });
+      }
       else if (entry.kind === "antigravity") {
         const transport = new AntigravityLsTransport();
         transports.add(transport);
@@ -649,6 +717,7 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
         windowTransport = transport;
         created = new NapcatOwnerAdapter({ transport, routeKey: entry.route_key, replyHint: entry.reply_hint, conversationId: entry.conversation_id,
           readSourceTitle: readOwnerSourceTitle,
+          ...qqOfflineHooks,
           ...(entry.allowed_attachment_roots === undefined ? {} : { allowedAttachmentRoots: entry.allowed_attachment_roots }),
           ...(entry.max_attachment_bytes === undefined ? {} : { maxAttachmentBytes: entry.max_attachment_bytes }),
           ...(entry.max_attachments_per_message === undefined ? {} : { maxAttachmentsPerMessage: entry.max_attachments_per_message }),
@@ -939,7 +1008,8 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
     });
     return { url: http.url, address: http.address, close, core, ...(windowIngress ? { windowIngress } : {}),
       ...(relayBridge ? { relayDispatcher: relayBridge.dispatcher } : {}),
-      ...(eventHub ? { eventHub } : {}) };
+      ...(eventHub ? { eventHub } : {}),
+      ...(qqOfflineMonitor ? { qqOfflineMonitor } : {}) };
   } catch {
     await close().catch(() => {});
     throw new CoreError("startup_failed", "真实测试服务启动失败，请核对配置、状态目录和本机依赖");

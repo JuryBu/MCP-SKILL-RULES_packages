@@ -202,7 +202,7 @@ function tool(name, method, description, fields, readOnly) {
   };
 }
 
-const sendMessageDescription = "用真实 caller、收件地址 target 和正文 text 发消息。target 支持明确地址、已有绑定或已启用通讯录中的联系人；普通代理消息可省 origin，由实际入口补齐来源。默认 next_model_boundary 中途送入，when_idle 仅明确延后，Codex 默认 hidden。未知结果沿原 ID 查询，保持原去重键。";
+const sendMessageDescription = "用真实 caller、收件地址 target 和正文 text 发消息。target 支持明确地址、已有绑定或已启用通讯录中的联系人；普通代理消息可省 origin，由实际入口补齐来源。跨机自动用现役中转，启用云中转时默认先走云，无需传路由参数；发往 QQ 窗口仍走本机 QQ。默认 next_model_boundary 中途送入，when_idle 仅明确延后，Codex 默认 hidden。未知结果沿原 ID 查询，保持原去重键。";
 const sendMessageFields = {
     origin: optional(objectField({
       kind: textField(64, "普通代理协作填写agent_message；本人消息仅由已授权的渠道入口使用human_message，其它来源类型须已在当前连接授权。"),

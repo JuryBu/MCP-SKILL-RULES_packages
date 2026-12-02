@@ -105,6 +105,11 @@ function adapterError(code) {
   return { code: safeCode, message: ADAPTER_ERROR_MESSAGES[safeCode] };
 }
 
+function withCloudFallbackExhausted(error, outcome) {
+  const followUp = outcome === "unknown" ? "本次发送结果仍待核实，请沿原消息查询，不要重发。" : error.message;
+  return { ...error, cloud_fallback_exhausted: true, message: `本次跨机云中转和 QQ 后备均未能完成发送。${followUp}` };
+}
+
 function unknownOutcome(delivery, code) {
   return { outcome: "unknown", delivery_id: delivery.delivery_id, target_key: delivery.target_key, error: adapterError(code) };
 }
@@ -142,6 +147,10 @@ function safeAdapterOutcome(result, delivery, method, message, { requestStarted 
     if (outcome === "busy" || outcome === "failed_before_send" || result.evidence?.request_sent === false) {
       return unknownOutcome(delivery, "invalid_adapter_result");
     }
+  }
+  if (method === "deliver" && delivery.target_snapshot?.host === "qq" && requestStarted
+    && result.error?.reason_code === "qq_onebot_not_ready") {
+    return unknownOutcome(delivery, "invalid_adapter_result");
   }
   const evidence = { operation: method };
   const suppliedEvidence = result.evidence;
@@ -219,6 +228,22 @@ function safeAdapterOutcome(result, delivery, method, message, { requestStarted 
   const suppliedError = result.error;
   if (suppliedError !== undefined && suppliedError !== null) normalized.error = adapterError(suppliedError?.code);
   else if (outcome !== "accepted") normalized.error = adapterError(outcome);
+  const route = delivery.target_snapshot;
+  if (route?.host === "qq" && route.adapter_id !== "core-remote-relay"
+    && method === "deliver" && outcome === "busy" && !requestStarted
+    && suppliedError?.code === "unavailable" && suppliedError.reason_code === "qq_onebot_not_ready"
+    && suppliedError.cloud_fallback_exhausted !== true
+    && kind === "transport" && suppliedEvidence.request_sent === false
+    && suppliedError.request_sent !== true && suppliedEvidence.outcome_unknown !== true
+    && suppliedError.outcome_unknown !== true) {
+    normalized.error.reason_code = "qq_onebot_not_ready";
+    normalized.error.message = "本机 QQ/OneBot 当前不可用，这条 QQ 消息本次未发出，仍在原队列。给 QQ 联系人（含主人私聊）发信需等本机 NapCat 恢复；若要联系另一台机器上的维护对话，请用交流核心跨机直信，已启用云中转时默认走云。";
+    evidence.request_sent = false;
+  }
+  if (route?.adapter_id === "core-remote-relay" && normalized.error && outcome !== "accepted"
+    && suppliedError?.cloud_fallback_exhausted === true) {
+    normalized.error = withCloudFallbackExhausted(normalized.error, outcome);
+  }
   return normalized;
 }
 
@@ -2228,7 +2253,7 @@ export class CommunicationCore {
     this.transaction(append => {
       const current = this.store.getDelivery(deliveryId);
       if (!current) return;
-      const normalized = outcome?.evidence?.operation
+      let normalized = outcome?.evidence?.operation
         ? outcome
         : safeAdapterOutcome(outcome, current, queried ? "query" : "deliver", this.store.getMessage(current.message_id));
       const allowedStatus = ["dispatching", "unknown"].includes(current.status)
@@ -2244,9 +2269,15 @@ export class CommunicationCore {
           && current.evidence?.evidence?.native_receipt?.provider === "napcat_owner"
           && normalized.evidence?.native_receipt === undefined;
         if (preservePartialReceipt) return;
+        const hadCloudFallbackExhausted = current.error?.cloud_fallback_exhausted === true;
+        const observedCloudFallbackExhausted = normalized.error?.cloud_fallback_exhausted === true;
         if (current.evidence?.outcome === normalized.outcome
+          && (hadCloudFallbackExhausted || !observedCloudFallbackExhausted)
           && (current.error?.code ?? null) === (normalized.error?.code ?? null)) {
           return;
+        }
+        if (hadCloudFallbackExhausted && !observedCloudFallbackExhausted && normalized.error) {
+          normalized = { ...normalized, error: withCloudFallbackExhausted(normalized.error, normalized.outcome) };
         }
       }
       this.changeDelivery(deliveryId, status, { outcome: normalized.outcome, error: normalized.error ?? null, evidence: copy(normalized) }, append);
