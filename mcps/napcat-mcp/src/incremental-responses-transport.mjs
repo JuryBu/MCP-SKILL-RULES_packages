@@ -312,6 +312,49 @@ function protocolControlEvent(event) {
     || /(?:^|\.)(?:metadata|rate_limits?)$/.test(event.type);
 }
 
+const interruptControlEventTypes = new Set(["response.interrupt.failed", "response.interrupt.accepted", "response.output_item.interrupted"]);
+const interruptControlResponseStates = new Set(["completed", "failed", "incomplete", "in_progress", "queued", "cancelled"]);
+const interruptControlModes = new Set(["discard_partial_items", "keep_partial_items"]);
+const interruptControlIsoTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
+
+function isInterruptControlEvent(event) {
+  if (!interruptControlEventTypes.has(event?.type)) return false;
+  const itemInterruption = event.type === "response.output_item.interrupted";
+  const responseId = event.type === "response.interrupt.accepted" ? event.response_id ?? event.response?.id : event.response_id;
+  if (typeof responseId !== "string" || responseId.length === 0) return false;
+  if (itemInterruption && (typeof event.item_id !== "string" || !event.item_id
+    || !Number.isSafeInteger(event.output_index) || event.output_index < 0)) return false;
+  const objectFields = (value, check) => Boolean(value && typeof value === "object" && !Array.isArray(value)
+    && Object.entries(value).every(([key, entry]) => check(key, entry)));
+  const statusField = (key, value) => key === "status" && interruptControlResponseStates.has(value)
+    || ["status", "status_code"].includes(key)
+      && (Number.isSafeInteger(value) && value >= 100 && value <= 599 || typeof value === "string" && /^[1-5]\d\d$/u.test(value));
+  const nullableText = value => value === null || typeof value === "string";
+  return objectFields(event, (key, value) => {
+    if (key === "type" || key === "obfuscation") return typeof value === "string";
+    if (["response_id", "event_id", "stream_id", "request_id"].includes(key)) return typeof value === "string" && value.length > 0;
+    if (["code", "message", "reason", "reason_code", "param"].includes(key)) return nullableText(value);
+    if (key === "sequence_number") return Number.isSafeInteger(value) && value >= 0;
+    if (key === "created_at" || key === "timestamp") return Number.isSafeInteger(value) && value >= 0
+      || typeof value === "string" && interruptControlIsoTime.test(value) && Number.isFinite(Date.parse(value));
+    if (key === "mode") return interruptControlModes.has(value);
+    if (key === "agent") return Object.hasOwn(value ?? {}, "agent_name")
+      && objectFields(value, (field, entry) => field === "agent_name" && typeof entry === "string" && entry.length > 0);
+    if (key === "error") return value === null || objectFields(value, (field, entry) =>
+      (["type", "code", "message", "param", "reason", "reason_code"].includes(field) && nullableText(entry)) || statusField(field, entry));
+    if (!itemInterruption && key === "response") return value?.id === responseId && objectFields(value, (field, entry) =>
+      field === "id" || field === "status" && interruptControlResponseStates.has(entry)
+      || field === "output" && Array.isArray(entry) && entry.length === 0);
+    if (event.type === "response.interrupt.accepted" && key === "discard_partial_items") return typeof value === "boolean";
+    if (itemInterruption && (key === "item_id" || key === "output_index")) return true;
+    return statusField(key, value);
+  });
+}
+
+function isInterruptFailureControl(event) {
+  return event?.type === "response.interrupt.failed" && isInterruptControlEvent(event);
+}
+
 function reasoningAnchorEvent(event) {
   if (protocolControlEvent(event)) return true;
   if (event.item !== undefined && event.item?.type !== "reasoning") return false;
@@ -605,6 +648,20 @@ export function createIncrementalResponsesTransport(options = {}) {
     pendingJobs.delete(job);
   }
 
+  function protectQueuedInterruptDrain(job, reason) {
+    try {
+      job.onDrainReconciliationRequired?.({
+        sessionKey: job.session.key, turnId: job.turnId, operationId: job.operationId,
+        acceptance: job.record.acceptance, reason,
+      });
+    } catch {}
+    for (const queued of job.session.queue.filter(candidate => candidate.turnId === job.turnId && !candidate.settled)) {
+      queued.record.localRejection = true;
+      queued.record.recoveryReconciliationRequired = true;
+      settle(queued, "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED");
+    }
+  }
+
   function settle(job, code, httpStatus, cancelled = false, publish) {
     if (job.settled) return;
     const publication = !job.draining ? publish?.() : undefined;
@@ -614,6 +671,13 @@ export function createIncrementalResponsesTransport(options = {}) {
     if (cancelled) job.cancelledAt ??= job.settledAt;
     job.record.state = code ? (cancelled ? "cancelled" : "failed") : "completed";
     job.record.reasonCode = code ?? (job.record.terminalOutcome === "interrupted" ? "response_interrupted" : "response_completed");
+    const unconfirmedInterruptFailure = Boolean(code && job.interruptFailureResponseId
+      && !(cancelled && code === "ABORT_ERR" && job.cleanClientCancellation));
+    if (unconfirmedInterruptFailure) job.record.recoveryReconciliationRequired = true;
+    if (job.drainMode === "interrupt" && (code === "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED" || unconfirmedInterruptFailure)) {
+      protectQueuedInterruptDrain(job, code === "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED"
+        ? "drain_side_effect_observed" : "interrupt_refused_outcome_unknown");
+    }
     if (job.atomicUntilVisibleOutput) job.record.visibleOutputCommitted = job.visibleOutputCommitted;
     const failurePolicy = code ? classifyModelFailure({
       source: "transport", statusCode: httpStatus, code, requestAccepted: job.record.acceptance,
@@ -1299,12 +1363,14 @@ export function createIncrementalResponsesTransport(options = {}) {
         && !packet.establishedResponseId
         && staleOutputNonTool && staleItemNonTool
         && (["error", "response.failed", "response.incomplete", "response.completed",
-          "response.in_progress", "response.queued", "response.output_item.added", "response.output_item.done",
-          "response.interrupt.accepted", "response.output_item.interrupted"].includes(event.type)
+          "response.in_progress", "response.queued", "response.output_item.added", "response.output_item.done"].includes(event.type)
           || /^response\.(?:reasoning_|output_text\.|content_part\.)/u.test(event.type));
-      const staleCompletedEvent = job.nativeWebSocket && !packet.warm
-        && (packet.staleIgnoredCount ?? 0) < 16
-        && (!packet.establishedResponseId || packet.establishedResponseId !== responseId)
+      const canIgnoreStaleControl = (packet.staleIgnoredCount ?? 0) < 16
+        && (!packet.establishedResponseId || packet.establishedResponseId !== responseId);
+      const staleInterruptControl = canIgnoreStaleControl && isInterruptControlEvent(event)
+        && (event.type === "response.interrupt.failed"
+          ? completedRecord?.interruptOvertakenByCompletion === true : completedRecord?.interrupted === true);
+      const staleCompletedEvent = job.nativeWebSocket && !packet.warm && canIgnoreStaleControl && !interruptControlEventTypes.has(event.type)
         && (
           event.type === "response.in_progress"
             && event.response?.status === "in_progress"
@@ -1315,14 +1381,11 @@ export function createIncrementalResponsesTransport(options = {}) {
             && !event.error && !event.response?.error
             && !eventHasOutput(event)
             && (event.response?.output === undefined || Array.isArray(event.response.output) && event.response.output.length === 0)
-          || completedRecord?.interrupted === true
-            && ["response.interrupt.accepted", "response.output_item.interrupted"].includes(event.type)
-            && !event.error && !event.response?.error && !eventHasOutput(event)
           || staleInterruptedIncomplete
           || staleInterruptedPreEstablish
           || protocolControlEvent(event) && !event.error && !event.response?.error
         );
-      if (staleCompletedEvent) {
+      if (staleInterruptControl || staleCompletedEvent) {
         packet.staleIgnoredCount = (packet.staleIgnoredCount ?? 0) + 1;
         try { options.onEvent?.({ type: "stale_completed_response_event_ignored", sessionKey: session.key,
           operationId: job.operationId, eventType: event.type, establishedResponsePresent: Boolean(packet.establishedResponseId),
@@ -1336,13 +1399,16 @@ export function createIncrementalResponsesTransport(options = {}) {
     }
     if (responseId) packet.responseId = responseId;
     if (typeof event?.type !== "string") return failConnection(session, "WS_INVALID_EVENT");
+    const boundInterruptFailure = !packet.warm && packet.establishedResponseId === responseId && packet.interruptSent === true
+      && ["queued", "sent"].includes(job.record.interruptState) && isInterruptFailureControl(event);
+    if (boundInterruptFailure) job.interruptFailureResponseId = responseId;
     const compactionProgress = !packet.warm && isCompactionProgressEvent(event);
     if (compactionProgress) armCompactionDeadline(job, packet.startedAt);
-    if (!job.nativeWebSocket && !packet.warm && event.type !== "error" && !compactionProgress && !reasoningAnchorEvent(event)) {
+    if (!job.nativeWebSocket && !packet.warm && event.type !== "error" && !compactionProgress && !boundInterruptFailure && !reasoningAnchorEvent(event)) {
       packet.reasoningAnchorUnsafe = true;
       if (!discardableInterruptEvent(event, compactionProgress)) packet.interruptAnchorUnsafe = true;
     }
-    if (job.nativeWebSocket && !packet.warm && !(protocolControlEvent(event)
+    if (job.nativeWebSocket && !packet.warm && !boundInterruptFailure && !(protocolControlEvent(event)
       ? interruptedHistoryControlTypes.has(event.type) : discardableInterruptEvent(event, compactionProgress))) packet.interruptAnchorUnsafe = true;
     if (event.type === "response.created" && typeof event?.response?.id === "string"
       && event.response.id && event.response.status === "in_progress") packet.establishedResponseId = event.response.id;
@@ -1353,7 +1419,7 @@ export function createIncrementalResponsesTransport(options = {}) {
     }
     const nonLocalItem = Boolean(event.item && typeof event.item === "object" && !safeLocalItemTypes.has(event.item.type));
     const nonLocalResponseEvent = event.type.startsWith("response.") && !safeLocalResponseEvents.has(event.type)
-      && !protocolControlEvent(event) && !compactionProgress;
+      && !protocolControlEvent(event) && !compactionProgress && !boundInterruptFailure;
     if (nonLocalItem || nonLocalResponseEvent) {
       job.record.recoveryReconciliationRequired = true;
     }
@@ -1370,20 +1436,6 @@ export function createIncrementalResponsesTransport(options = {}) {
     }
     if (job.draining && job.drainMode === "interrupt" && job.record.recoveryReconciliationRequired === true) {
       job.draining = false;
-      try {
-        job.onDrainReconciliationRequired?.({
-          sessionKey: session.key,
-          turnId: job.turnId,
-          operationId: job.operationId,
-          acceptance: job.record.acceptance,
-        });
-      } catch {}
-      const sameTurnQueued = session.queue.filter(queued => queued.turnId === job.turnId && !queued.settled);
-      for (const queued of sameTurnQueued) {
-        queued.record.localRejection = true;
-        queued.record.recoveryReconciliationRequired = true;
-        settle(queued, "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED");
-      }
       return failConnection(session, "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED");
     }
     if (event.type.startsWith("response.")) {
@@ -1414,6 +1466,7 @@ export function createIncrementalResponsesTransport(options = {}) {
     const responseStream = job.response;
     const delivery = () => {
       if (!sse || !job.atomicUntilVisibleOutput || !job.nativeWebSocket || job.visibleOutputCommitted) return sse;
+      if (boundInterruptFailure) return sse;
       if (["response.created", "response.in_progress", "response.queued"].includes(event.type) || protocolControlEvent(event)) {
         if (nativeEventCommitsOutput(event)) job.visibleOutputCommitted = true;
         return sse;
@@ -1590,7 +1643,10 @@ export function createIncrementalResponsesTransport(options = {}) {
     } : null;
     session.cacheBytes = byteLength(committed) + Buffer.byteLength(response.id)
       + (session.cancelledReasoningAnchor ? byteLength(session.cancelledReasoningAnchor) : 0);
-    session.completedIds.set(response.id, { digest: digest(event), interrupted: Boolean(packet.interruptSent) });
+    session.completedIds.set(response.id, { digest: digest(event), interrupted: Boolean(packet.interruptSent),
+      interruptOvertakenByCompletion: (job.nativeWebSocket || job.drainMode === "interrupt")
+        && !packet.warm && packet.interruptSent === true
+        && event.type === "response.completed" && ["queued", "sent"].includes(job.record.interruptState) });
     if (session.completedIds.size > 128) session.completedIds.delete(session.completedIds.keys().next().value);
     if (packet.internalPrewarm) {
       session.wireBytes = 0;
@@ -1977,6 +2033,16 @@ export function createIncrementalResponsesTransport(options = {}) {
         request.abort = () => request.destroy();
         request.cancelAndDrain = () => cancelAndDrain(job);
         request.interrupt = settings => interrupt(job, settings);
+        request.isBoundInterruptFailure = event => job.interruptFailureResponseId !== undefined
+          && event?.response_id === job.interruptFailureResponseId && isInterruptFailureControl(event);
+        request.cancelOnCleanClientClose = () => {
+          if (!job.nativeWebSocket || !job.interruptFailureResponseId || job.settled || job.session?.active !== job
+            || job.session.socket?.readyState !== 1 || job.record.recoveryReconciliationRequired
+            || job.outputObserved || job.visibleOutputCommitted || job.payload?.store === true) return false;
+          job.cleanClientCancellation = true;
+          request.destroy();
+          return true;
+        };
         request.flushHeaders = noop;
         request.setTimeout = (milliseconds, callback) => {
           clearTimeout(job.requestTimer);

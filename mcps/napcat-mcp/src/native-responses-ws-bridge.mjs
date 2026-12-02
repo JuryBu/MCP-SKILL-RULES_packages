@@ -1551,7 +1551,8 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                 let event;
                 try { event = JSON.parse(eventText); } catch { return fail(job, { code: "NATIVE_WS_INVALID_EVENT" }); }
                 const compactionProgress = job.generating && isCompactionProgressEvent(event);
-                if (!compactionProgress) {
+                const boundInterruptFailure = request.isBoundInterruptFailure?.(event) === true;
+                if (!compactionProgress && !boundInterruptFailure) {
                   try { event = job.reasoningProgress.forward(event); }
                   catch (error) { fail(job, error); return; }
                 }
@@ -1599,11 +1600,11 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                   job.protocolProgress.toolParameterBytes = Math.min(Number.MAX_SAFE_INTEGER,
                     job.protocolProgress.toolParameterBytes + Buffer.byteLength(doneParam));
                 }
-                if (isNonLocalSideEffectEvent(event, compactionProgress)) job.sawNonLocalSideEffect = true;
+                if (!boundInterruptFailure && isNonLocalSideEffectEvent(event, compactionProgress)) job.sawNonLocalSideEffect = true;
                 if (event.type === "response.output_text.delta" && typeof event.delta === "string" && event.delta.length) {
                   job.protocolProgress.deliveredText = true;
                 }
-                if (!terminalEvent(event) && nativeEventCommitsOutput(event, compactionProgress)) {
+                if (!boundInterruptFailure && !terminalEvent(event) && nativeEventCommitsOutput(event, compactionProgress)) {
                   job.progressObserved = true;
                   job.protocolProgress.firstVisibleEventType ??= typeof event.type === "string" ? event.type.slice(0, 96) : "unknown";
                 }
@@ -1836,13 +1837,20 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         sourceCleanups.add(preparation);
         preparation.catch(noop).finally(() => sourceCleanups.delete(preparation));
       });
-      peer.once("close", () => {
+      peer.once("close", code => {
         peerClosed = true;
         setAnchor(null);
         for (const controller of preparing) controller.abort();
         clientKeepalive.stop();
         const job = active;
-        if (job) { job.request?.destroy(); release(job, { kind: "cancelled", cancellationOrigin: "downstream_connection" }); }
+        if (job) {
+          const cleanControlOnlyClose = code === 1000 && job.ordinaryTurn && !job.httpFallback && !job.progressObserved
+            && !job.reasoningProgressObserved && job.deliveredItems.size === 0 && job.pendingLocalToolItems.size === 0
+            && job.protocolProgress.toolParameterBytes === 0 && safeForClientCancellation(job, operationFor(job))
+            && job.request?.cancelOnCleanClientClose?.() === true;
+          if (!cleanControlOnlyClose) job.request?.destroy();
+          release(job, { kind: "cancelled", cancellationOrigin: "downstream_connection" });
+        }
         try { onConnectionClosed({ connectionToken, connectionId }); } catch {}
         releaseSession(sessionKey);
       });

@@ -20,6 +20,8 @@ async function until(predicate, timeoutMs = 4000, label = "condition") {
 
 const userMsg = text => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
 const sendJson = (socket, value) => socket.send(JSON.stringify(value));
+const interruptFailure = (response_id, extra = {}) => ({ type: "response.interrupt.failed", response_id,
+  error: { code: "response_already_completed", message: "The owned response already completed" }, ...extra });
 
 async function startWsProxyFixture(context, {
   onUpstreamMessage,
@@ -32,6 +34,7 @@ async function startWsProxyFixture(context, {
   interruptHandoffTimeoutMs = 2500,
   compactionAttemptTimeoutMs,
   transportResponseTimeoutMs = 5000,
+  transportPacketLimit,
 } = {}) {
   const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await once(upstream, "listening");
@@ -59,6 +62,7 @@ async function startWsProxyFixture(context, {
   const wsUrl = `ws://127.0.0.1:${upstream.address().port}/v1/responses`;
   const httpOrigin = `http://127.0.0.1:${upstream.address().port}`;
   const transport = createIncrementalResponsesTransport({
+    maxMessageBytes: transportPacketLimit,
     responseTimeoutMs: transportResponseTimeoutMs,
     interruptTimeoutMs,
     interruptHandoffTimeoutMs,
@@ -68,6 +72,7 @@ async function startWsProxyFixture(context, {
   const proxy = createCodexModelStreamProxy({
     port: 0,
     upstreamOrigin: httpOrigin,
+    internalMemoryStatePath: null,
     incrementalTransport: transport,
     incrementalUpstreamUrl: wsUrl,
     nativeWebSocketEnabled,
@@ -421,20 +426,26 @@ test("compaction progress does not restart a compaction whose hard deadline expi
     && event.rawCode === "WS_TERMINAL_TIMEOUT" && event.retryableWithoutDelivery === false));
 });
 
-async function assertHttpWsCancellationCanSteer(context, automaticCompaction) {
+async function assertHttpWsCancellationCanSteer(context, automaticCompaction, { lateControl, liveFailure } = {}) {
+  const completionOvertakesInterrupt = Boolean(lateControl);
   const metadata = { thread_id: "steer-http-ws-thread", turn_id: "steer-http-ws-turn", request_kind: "turn" };
   const state = await startWsProxyFixture(context, {
     onUpstreamMessage({ socket, packet, callIndex, isInterrupt }) {
       if (isInterrupt) {
+        if (liveFailure) return;
         setTimeout(() => {
           sendJson(socket, {
-            type: "response.incomplete",
-            response: { id: packet.response_id, status: "incomplete", incomplete_details: { reason: "interrupted" }, output: [] },
+            type: completionOvertakesInterrupt ? "response.completed" : "response.incomplete",
+            response: completionOvertakesInterrupt ? { id: packet.response_id, status: "completed", output: [] }
+              : { id: packet.response_id, status: "incomplete", incomplete_details: { reason: "interrupted" }, output: [] },
           });
         }, 60);
         return;
       }
       const responseId = `resp_steer_${callIndex + 1}`;
+      if (callIndex === 1 && completionOvertakesInterrupt) {
+        sendJson(socket, { ...interruptFailure("resp_steer_1"), ...lateControl });
+      }
       sendJson(socket, { type: "response.created", response: { id: responseId, status: "in_progress", output: [] } });
       sendJson(socket, { type: "response.in_progress", response: { id: responseId, status: "in_progress", output: [] } });
       sendJson(socket, { type: "codex.rate_limits", rate_limits: { primary: 50 } });
@@ -471,6 +482,20 @@ async function assertHttpWsCancellationCanSteer(context, automaticCompaction) {
     stream: true,
     input: [userMsg("initial prompt"), userMsg("steered follow-up message")],
   }, metadata);
+  if (liveFailure) {
+    await until(() => state.upstreamInterrupts.length === 1 && state.transport.status().queued === 1, 1000, "steer is queued while the old response drains");
+    const { socket, packet } = state.upstreamInterrupts[0];
+    sendJson(socket, interruptFailure(packet.response_id, { status: "in_progress", error: null, reason: null }));
+    if (liveFailure === "disconnect") {
+      socket.close(1012, "owned failure before terminal");
+      const result = await second.done;
+      assert.doesNotMatch(result.bodyText, /steer accepted cleanly/);
+      assert.equal(state.upstreamCalls.length, 1, "unknown old outcome must not release the queued steer");
+      assert.ok(state.proxy.status().operationLedger.protectedOperations >= 1);
+      return;
+    }
+    sendJson(socket, { type: "response.completed", response: { id: packet.response_id, status: "completed", output: [] } });
+  }
   const secondResult = await second.done;
   assert.equal(secondResult.statusCode, 200);
   assert.match(secondResult.bodyText, /steer accepted cleanly/);
@@ -478,6 +503,11 @@ async function assertHttpWsCancellationCanSteer(context, automaticCompaction) {
   assert.doesNotMatch(secondResult.bodyText, /msg_proxy_|proxy_operation_recovery_protected|上游结果尚未核实|先前请求的恢复记录已保留/);
   assert.equal(state.upstreamCalls.length, 2);
   assert.equal(state.upstreamInterrupts.length, 1);
+  if (completionOvertakesInterrupt || liveFailure) {
+    assert.equal(state.upstreamCalls[1].socket, state.upstreamCalls[0].socket);
+    assert.equal(state.upstreamCalls[1].packet.previous_response_id, "resp_steer_1");
+    assert.doesNotMatch(secondResult.bodyText, /response\.(?:interrupt\.(?:failed|accepted)|output_item\.interrupted)/);
+  }
   assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
 }
 
@@ -486,6 +516,92 @@ test("Case 3: HTTP + real incrementalTransport turn/steer cancel after response.
 
 test("HTTP-to-WebSocket can cancel an ordinary turn after automatic compaction progress without locking its ledger",
   context => assertHttpWsCancellationCanSteer(context, true));
+
+test("late interrupt failure after HTTP cancellation drain does not stop its successor", { timeout: 10000 },
+  context => assertHttpWsCancellationCanSteer(context, false, { lateControl: {} }));
+
+test("late interrupt acceptance after HTTP cancellation drain does not stop its successor", { timeout: 10000 },
+  context => assertHttpWsCancellationCanSteer(context, false, { lateControl: { type: "response.interrupt.accepted", error: null } }));
+
+test("bound live interrupt failure waits for the real completion before releasing the HTTP steer", { timeout: 10000 },
+  context => assertHttpWsCancellationCanSteer(context, false, { liveFailure: "complete" }));
+
+test("bound live interrupt failure then disconnect still protects the old outcome and queued HTTP steer", { timeout: 10000 },
+  context => assertHttpWsCancellationCanSteer(context, false, { liveFailure: "disconnect" }));
+
+for (const scenario of [
+  { name: "uses the genuine response completion", interruptSent: true, completion: true },
+  { name: "retains the guard on an unexpected upstream disconnect", interruptSent: true },
+  { name: "does not lock the ledger on a clean client close with no work", interruptSent: true, clientClose: true },
+  { name: "protects stored work even on a clean client close", interruptSent: true, clientClose: true, store: true },
+  { name: "protects hosted tool work even on a clean client close", interruptSent: true, clientClose: true, hostedTool: true },
+  { name: "protects an unbound failure even on a clean client close", interruptSent: false, clientClose: true },
+  { name: "is not trusted by ID alone", interruptSent: false },
+]) {
+  test(`native live interrupt failure ${scenario.name}`, async context => {
+    const metadata = { thread_id: "native-live-feedback", turn_id: "native-live-feedback-turn", request_kind: "turn" };
+    const responseId = "owned-live-interrupt-response";
+    const state = await startWsProxyFixture(context, {
+      onUpstreamMessage({ socket, isInterrupt }) {
+        if (isInterrupt) sendJson(socket, interruptFailure(responseId, { status: "in_progress", error: null }));
+        else sendJson(socket, { type: "response.created", response: { id: responseId, status: "in_progress", output: [] } });
+      },
+    });
+    const client = await state.connectNative(metadata);
+    sendJson(client.socket, { type: "response.create", model: "fixture-model", store: scenario.store === true,
+      input: [userMsg("active owned turn")], client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } });
+    await until(() => client.received.some(event => event.type === "response.created"));
+    const socket = state.upstreamCalls[0].socket;
+    if (scenario.interruptSent) sendJson(client.socket, { type: "response.interrupt", response_id: responseId, mode: "discard_partial_items" });
+    else sendJson(socket, interruptFailure(responseId, { status: "in_progress", error: null }));
+    await until(() => client.received.some(event => event.type === "response.interrupt.failed"), 4000, "live control reaches the client");
+    assert.equal(client.received.some(event => event.type === "response.completed"), false);
+    assert.equal(state.upstreamInterrupts.length, Number(scenario.interruptSent));
+    if (scenario.completion) {
+      const operationId = state.events.find(event => event.type === "native_ws_interrupt" && event.accepted)?.operationId;
+      assert.ok(operationId);
+      assert.equal(state.transport.getOperation(operationId)?.recoveryReconciliationRequired, false);
+      sendJson(socket, { type: "response.completed", response: { id: responseId, status: "completed",
+        output: [{ type: "message", id: "owned-real-message", role: "assistant", status: "completed",
+          content: [{ type: "output_text", text: "owned response completed normally" }] }] } });
+      await until(() => client.received.some(event => event.type === "response.completed"), 4000, "actual upstream completion");
+      assert.equal(client.received.find(event => event.type === "response.completed").response.output[0].content[0].text,
+        "owned response completed normally");
+      assert.equal(state.transport.getOperation(operationId)?.state, "completed");
+      assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
+      assert.equal(state.upstreamCalls.length, 1);
+      return;
+    }
+    if (scenario.clientClose) {
+      if (scenario.hostedTool) {
+        sendJson(socket, { type: "response.output_item.added", response_id: responseId, output_index: 0,
+          item: { type: "web_search_call", id: "owned-hosted-tool", status: "in_progress" } });
+        await until(() => client.received.some(event => event.item?.id === "owned-hosted-tool"), 4000, "hosted tool is observed");
+      }
+      client.socket.close(1000, "owned client closed normally");
+      await until(() => client.closeInfo?.code === 1000 && state.proxy.status().activeRequests === 0, 4000, "client close and release");
+      assert.equal(state.proxy.status().operationLedger.protectedOperations, Number(scenario.store || scenario.hostedTool || !scenario.interruptSent));
+      if (scenario.interruptSent) {
+        const operationId = state.events.find(event => event.type === "native_ws_interrupt" && event.accepted)?.operationId;
+        const original = state.transport.getOperation(operationId);
+        assert.equal(original?.state, "cancelled");
+        assert.equal(original.canRetry, false, "the original upstream operation cannot be replayed");
+        assert.equal(original.requiresReconciliation, true);
+      }
+      assert.equal(state.upstreamCalls.length, 1);
+      return;
+    }
+    socket.terminate();
+    await until(() => state.events.some(event => event.type === "native_ws_failure_diagnostic"));
+    const failure = state.events.find(event => event.type === "native_ws_failure_diagnostic");
+    assert.equal(failure.progressObserved, !scenario.interruptSent);
+    assert.equal(state.transport.getOperation(failure.operationId)?.recoveryReconciliationRequired, true);
+    assert.equal(state.transport.getOperation(failure.operationId)?.closeCode, 1006);
+    await until(() => state.proxy.status().activeRequests === 0);
+    assert.equal(state.upstreamCalls.length, 1);
+    assert.equal(state.proxy.status().operationLedger.protectedOperations, 1);
+  });
+}
 
 test("ordinary native WebSocket automatic compaction waits for a differently identified assistant item", async context => {
   const metadata = { thread_id: "ordinary-auto-compact-ws", turn_id: "turn-1", request_kind: "turn" };
@@ -673,6 +789,142 @@ test("Case 5: native WS peer cancel with 0 tools and 0 hosted effects releases l
   assert.equal(state.upstreamCalls.length, 2);
   assert.equal(second.received.find(e => e.type === "response.completed")?.response?.output?.[0]?.content?.[0]?.text, "native cancel retry ok");
 });
+
+for (const scenario of [
+  { name: "before the successor response ID", interrupt: true, continued: true },
+  { name: "after the successor response ID", interrupt: true, established: true, continued: true },
+  { name: "during the successor internal prewarm", interrupt: true, warm: true, continued: true },
+  { name: "with owned nullable and stream metadata", interrupt: true, continued: true, extra: {
+    error: { code: null, type: null, message: null, param: null, status: "completed" },
+    code: null, reason: null, message: null, status: "completed", stream_id: "owned-stream", request_id: "owned-request",
+    obfuscation: "abc", mode: "discard_partial_items", param: null, created_at: 1760000000, timestamp: 1760000000000,
+    agent: { agent_name: "owned-agent" },
+  } },
+  { name: "with ISO times and a matching empty response", interrupt: true, continued: true, extra: {
+    mode: "keep_partial_items", created_at: "2026-12-02T22:55:01+08:00", timestamp: "2026-12-02T14:55:01.123Z",
+    response: { id: "resp_owned_before_interrupt", status: "completed", output: [] },
+  } },
+  { name: "from an interrupted item during the successor internal prewarm", interrupt: true, warm: true, continued: true,
+    extra: { type: "response.output_item.interrupted", item_id: "owned-old-item", output_index: 0, error: undefined } },
+  { name: "during an explicit prewarm", interrupt: true, explicitPrewarm: true, continued: true },
+  { name: "from accepted control with an empty response during explicit prewarm", interrupt: true, explicitPrewarm: true, continued: true,
+    extra: { type: "response.interrupt.accepted", response: { id: "resp_owned_before_interrupt", output: [] },
+      discard_partial_items: true, error: undefined } },
+  { name: "with no optional error details", interrupt: true, continued: true, extra: { error: undefined } },
+  { name: "without an interrupt sent for the old response" },
+  { name: "with an output item in the old control frame", interrupt: true,
+    extra: { item: { type: "message", role: "assistant", content: [{ type: "output_text", text: "owned old output" }] } } },
+  { name: "with unknown error payload data", interrupt: true,
+    extra: { error: { code: "response_already_completed", data: { kind: "owned_unclassified_content" } } } },
+  { name: "with output in an accepted sibling", interrupt: true,
+    extra: { type: "response.interrupt.accepted", output: [], error: undefined } },
+  { name: "with nonempty output under an accepted sibling response", interrupt: true,
+    extra: { type: "response.interrupt.accepted", response: { id: "resp_owned_before_interrupt",
+      output: [{ type: "function_call", call_id: "owned-tool", arguments: "{}" }] }, error: undefined } },
+  { name: "above the shared stale control limit", interrupt: true, count: 17 },
+  { name: "with an unexpected agent subfield", interrupt: true,
+    extra: { agent: { agent_name: "owned-agent", delta: "not control metadata" } } },
+  { name: "with an invalid time string", interrupt: true, extra: { timestamp: "not an ISO timestamp" } },
+  { name: "with a fractional time number", interrupt: true, extra: { timestamp: 1234.5 } },
+  { name: "with an empty event ID", interrupt: true, extra: { event_id: "" } },
+  { name: "with a claimed response but no failure response ID", interrupt: true,
+    extra: { response_id: undefined, response: { id: "resp_owned_before_interrupt", status: "completed", output: [] } } },
+  { name: "with nonempty output in a matching failed response", interrupt: true,
+    extra: { response: { id: "resp_owned_before_interrupt", output: [{ type: "message", role: "assistant" }] } } },
+  { name: "from an interrupted item without its index", interrupt: true,
+    extra: { type: "response.output_item.interrupted", item_id: "owned-old-item", error: undefined } },
+  { name: "with inconsistent response IDs", interrupt: true, extra: { response: { id: "resp_other_owned" } } },
+]) {
+  test(`late interrupt failure ${scenario.name}`, { timeout: 10000 }, async context => {
+    const metadata = { thread_id: "late-interrupt-thread", turn_id: "late-interrupt-turn", request_kind: "turn" };
+    const firstId = "resp_owned_before_interrupt";
+    const nextId = "resp_owned_after_interrupt";
+    const created = id => ({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+    const completed = (id, text) => ({ type: "response.completed", response: { id, status: "completed",
+      output: [{ type: "message", id: `msg_${id}`, role: "assistant", status: "completed", content: [{ type: "output_text", text }] }] } });
+    const state = await startWsProxyFixture(context, {
+      transportPacketLimit: scenario.warm ? 4096 : undefined,
+      onUpstreamMessage({ socket, packet, callIndex, isInterrupt }) {
+        if (isInterrupt) {
+          sendJson(socket, completed(firstId, "old reply completed"));
+          return;
+        }
+        if (callIndex === 0) {
+          sendJson(socket, created(firstId));
+          if (!scenario.interrupt) sendJson(socket, completed(firstId, "old reply completed"));
+          return;
+        }
+        if (scenario.established) sendJson(socket, created(nextId));
+        if (callIndex === 1) {
+          for (let index = 0; index < (scenario.count ?? 1); index += 1) {
+            const extra = index % 2 === 1 ? { type: "response.interrupt.accepted", error: undefined } : scenario.extra;
+            sendJson(socket, interruptFailure(firstId, { sequence_number: 3 + index, ...extra }));
+          }
+        }
+        if (packet.generate === false) {
+          const warmId = `resp_owned_warm_${callIndex}`;
+          sendJson(socket, created(warmId));
+          sendJson(socket, { type: "response.completed", response: { id: warmId, status: "completed", output: [] } });
+          return;
+        }
+        if (!scenario.established) sendJson(socket, created(nextId));
+        sendJson(socket, completed(nextId, "successor reply completed"));
+      },
+    });
+    const client = await state.connectNative(metadata);
+    const create = { type: "response.create", model: "fixture-model", store: false,
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } };
+    sendJson(client.socket, { ...create, input: [userMsg("old work")] });
+    await until(() => client.received.some(event => event.type === "response.created"));
+    if (scenario.interrupt) {
+      sendJson(client.socket, { type: "response.interrupt",
+        response_id: client.received.find(event => event.type === "response.created").response.id, mode: "discard_partial_items" });
+    }
+    await until(() => client.received.some(event => event.type === "response.completed"), 4000, "old response completion");
+    const beforeSuccessor = client.received.length;
+    const previous = client.received.find(event => event.type === "response.completed").response.id;
+    const successorInput = scenario.warm
+      ? Array.from({ length: 4 }, (_, index) => userMsg(`owned chunk ${index}: ${"a".repeat(2176)}`))
+      : [userMsg("inserted update")];
+    sendJson(client.socket, { ...create, previous_response_id: previous, input: successorInput,
+      ...(scenario.explicitPrewarm ? { generate: false } : {}) });
+    await until(() => state.upstreamCalls.length >= 2 && state.proxy.status().activeRequests === 0, 4000, "successor settlement");
+    assert.equal(state.upstreamInterrupts.length, Number(Boolean(scenario.interrupt)));
+    const successorCalls = state.upstreamCalls.slice(1);
+    assert.ok(successorCalls.every(call => call.socket === state.upstreamCalls[0].socket));
+    assert.equal(state.upstreamCalls[1].packet.previous_response_id, firstId);
+    if (scenario.warm) {
+      assert.equal(successorCalls[0].packet.generate, false);
+      assert.equal(successorCalls.filter(call => call.packet.generate !== false).length, 1);
+    } else {
+      assert.equal(state.upstreamCalls.length, 2);
+      assert.deepEqual(state.upstreamCalls[1].packet.input, successorInput);
+    }
+    if (scenario.continued) {
+      assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
+      if (scenario.explicitPrewarm) {
+        assert.equal(successorCalls[0].packet.generate, false);
+        await until(() => client.received.slice(beforeSuccessor).some(event => event.type === "response.completed"
+          && event.response?.id === "resp_owned_warm_1"), 4000, "explicit prewarm completion");
+        assert.deepEqual(client.received.slice(beforeSuccessor).filter(event => event.type !== "response.created")
+          .map(event => event.type), ["response.completed"]);
+        return;
+      }
+      await until(() => client.received.slice(beforeSuccessor).some(event =>
+        event.response?.output?.some(item => item.content?.some(part => part.text === "successor reply completed"))), 4000,
+      "the successor's real reply, not a synthetic terminal");
+      const successorEvents = client.received.slice(beforeSuccessor);
+      const terminals = successorEvents.filter(event => ["response.completed", "response.incomplete", "response.failed", "error"].includes(event.type));
+      assert.deepEqual(terminals.map(event => event.type), ["response.completed"]);
+      assert.equal(terminals[0].response.output[0].content[0].text, "successor reply completed");
+      assert.equal(successorEvents.some(event => /^response\.(?:interrupt\.|output_item\.interrupted)/u.test(event.type)), false);
+    } else {
+      assert.equal(state.proxy.status().operationLedger.protectedOperations, 1);
+      assert.equal(client.received.slice(beforeSuccessor).some(event =>
+        event.response?.output?.some(item => item.content?.some(part => part.text === "successor reply completed"))), false);
+    }
+  });
+}
 
 test("Case 6a-c (red-team compaction boundaries): hosted tool, store=true, and close 1002 MUST keep reconciliation protection", async context => {
   for (const mode of ["hosted_tool", "store_true", "close_1002"]) {

@@ -1094,7 +1094,7 @@ function executeTurnAttempt(options) {
           armTimer(progressTimeoutMs, "PROGRESS_IDLE_TIMEOUT");
         }
         if (eventHasSubstantiveWork(event)) sawSubstantiveWork = true;
-        if (isNonLocalSseSideEffectEvent(event, compactionProgress)) sawNonLocalSideEffect = true;
+        if (upstream.isBoundInterruptFailure?.(event) !== true && isNonLocalSseSideEffectEvent(event, compactionProgress)) sawNonLocalSideEffect = true;
         if (["function_call", "custom_tool_call", "local_shell_call"].includes(event?.item?.type)
           || /^response\.(?:function_call_arguments|custom_tool_call_input|local_shell_call)\./u.test(type ?? "")) sawLocalTool = true;
         if (isToolEvent(event)) {
@@ -2445,8 +2445,8 @@ export function createCodexModelStreamProxy(options = {}) {
             onPreparationProgress: (progress) => requestState.onPreparationProgress?.(progress),
             onPacketSending: (progress) => requestState.onPacketSending?.(progress),
             onUploadProgress: (progress) => requestState.onUploadProgress?.(progress),
-            onDrainReconciliationRequired: () => {
-              if (key) { try { operationLedger?.markUnresolvedReconciliation?.(key, { acceptance: "accepted", reason: "drain_side_effect_observed" }); } catch {} }
+            onDrainReconciliationRequired: ({ reason } = {}) => {
+              if (key) { try { operationLedger?.markUnresolvedReconciliation?.(key, { acceptance: "accepted", reason: reason ?? "drain_side_effect_observed" }); } catch {} }
             } }) : null;
         if (upstreamClient) websocketAttempts += 1;
         serverAttempt += 1;
