@@ -40,6 +40,7 @@ function resolveRelayServerBinary() {
     path.join(os.tmpdir(), "cloud-relay-cargo-target", "debug", exe),
     path.join(CLOUD_RELAY_ROOT, "relay-server", "target", "release", exe),
     path.join(CLOUD_RELAY_ROOT, "relay-server", "target", "debug", exe),
+    path.join(os.homedir(), ".gemini", "private", "cloud-relay", "bin", exe),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;

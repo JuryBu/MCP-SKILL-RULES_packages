@@ -232,7 +232,13 @@ function isDefinitePreSendFailureError(error) {
     || error?.details?.outcome_unknown === false
     || error?.name === "RelayError";
 }
-function resolveAllowedRelayAttachments(rawRefs, allowedRoots) {
+function resolveAllowedRelayAttachments(rawRefs, allowedRoots, attachmentLimits = null) {
+  const maxFileBytes = Number.isSafeInteger(attachmentLimits?.maxBytes) && attachmentLimits.maxBytes > 0
+    ? attachmentLimits.maxBytes
+    : MAX_RELAY_ATTACHMENT_BYTES;
+  const maxTotalBytes = Number.isSafeInteger(attachmentLimits?.maxTotalBytes) && attachmentLimits.maxTotalBytes >= maxFileBytes
+    ? attachmentLimits.maxTotalBytes
+    : Math.max(MAX_RELAY_TOTAL_ATTACHMENT_BYTES, maxFileBytes);
   if (!Array.isArray(rawRefs) || rawRefs.length === 0) return [];
   if (rawRefs.length > MAX_RELAY_ATTACHMENTS) {
     throw new CoreError("invalid_input", `跨机单条消息最多支持 ${MAX_RELAY_ATTACHMENTS} 个附件`);
@@ -283,12 +289,12 @@ function resolveAllowedRelayAttachments(rawRefs, allowedRoots) {
     }
     if (!info.isFile()) throw new CoreError("invalid_input", "跨机附件必须是常规文件");
     if (info.size <= 0) throw new CoreError("invalid_input", "跨机附件不能为空文件");
-    if (info.size > MAX_RELAY_ATTACHMENT_BYTES) {
-      throw new CoreError("relay_bundle_too_large", "跨机附件超出单文件 15 MiB 限制");
+    if (info.size > maxFileBytes) {
+      throw new CoreError("relay_bundle_too_large", `跨机附件超出单文件 ${Math.round(maxFileBytes / (1024 * 1024))} MiB 限制`);
     }
     totalBytes += info.size;
-    if (totalBytes > MAX_RELAY_TOTAL_ATTACHMENT_BYTES) {
-      throw new CoreError("relay_bundle_too_large", "跨机附件总大小超出单包 15.5 MiB 限制");
+    if (totalBytes > maxTotalBytes) {
+      throw new CoreError("relay_bundle_too_large", `跨机附件总大小超出单包 ${Math.round(maxTotalBytes / (1024 * 1024) * 10) / 10} MiB 限制`);
     }
     const baseName = path.basename(realPath);
     if (!validFileName(baseName)) {
@@ -509,11 +515,29 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
     return { id: `relay-peer:${digest(source).slice(0, 48)}`, identity: source, allowed_targets: target.binding_id ? [target.binding_id] : [],
       allowed_target_scopes: [{ machine_id: machineId, host: address.host, surface: address.surface }], origin_kinds: ["agent_message"] };
   }
+  function effectiveAttachmentLimits(direction = "outbound") {
+    const raw = typeof transport?.getEffectiveLimits === "function" ? transport.getEffectiveLimits() : null;
+    const maxFileRaw = direction === "inbound"
+      ? (raw?.maxInboundAttachmentBytes ?? raw?.maxAttachmentBytes)
+      : raw?.maxAttachmentBytes;
+    const maxTotalRaw = direction === "inbound"
+      ? (raw?.maxInboundTotalAttachmentBytes ?? raw?.maxTotalAttachmentBytes)
+      : raw?.maxTotalAttachmentBytes;
+    const maxBytes = Number.isSafeInteger(maxFileRaw) && maxFileRaw > 0
+      ? Math.min(maxFileRaw, 1024 * 1024 * 1024)
+      : MAX_RELAY_ATTACHMENT_BYTES;
+    const maxTotalBytes = Number.isSafeInteger(maxTotalRaw) && maxTotalRaw >= maxBytes
+      ? Math.min(maxTotalRaw, 1536 * 1024 * 1024)
+      : Math.max(MAX_RELAY_TOTAL_ATTACHMENT_BYTES, maxBytes);
+    return { maxBytes, maxTotalBytes };
+  }
+
   function inspectInboundStagedFiles(stagedFiles) {
     if (!Array.isArray(stagedFiles) || stagedFiles.length === 0) return [];
     if (stagedFiles.length > MAX_RELAY_ATTACHMENTS) {
       throw new CoreError("invalid_input", `跨机入站附件数量不能超过 ${MAX_RELAY_ATTACHMENTS}`);
     }
+    const { maxBytes: maxInboundBytes, maxTotalBytes: maxInboundTotalBytes } = effectiveAttachmentLimits("inbound");
     const inspected = [];
     let totalBytes = 0;
     for (let index = 0; index < stagedFiles.length; index += 1) {
@@ -543,11 +567,11 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
       if (isSensitivePath(realSrc)) {
         throw forbidden("relay_attachment_sensitive_blocked", "跨机入站附件命中敏感路径保护规则");
       }
-      if (!info.isFile() || info.size <= 0 || info.size > MAX_RELAY_ATTACHMENT_BYTES) {
+      if (!info.isFile() || info.size <= 0 || info.size > maxInboundBytes) {
         throw new CoreError("invalid_input", "跨机入站附件文件类型或体积无效");
       }
       totalBytes += info.size;
-      if (totalBytes > MAX_RELAY_TOTAL_ATTACHMENT_BYTES) {
+      if (totalBytes > maxInboundTotalBytes) {
         throw new CoreError("relay_bundle_too_large", "跨机入站附件总大小超出限制");
       }
       const actualSha256 = computeFileSha256Sync(realSrc);
@@ -606,7 +630,7 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
             copyFileVerifiedSync(item.sourcePath, tmpPath, {
               expectedSha256: item.sha256,
               expectedBytes: item.bytes,
-              maxBytes: MAX_RELAY_ATTACHMENT_BYTES,
+              maxBytes: effectiveAttachmentLimits("inbound").maxBytes,
             });
             renameSync(tmpPath, destPath);
             newlyCreated.push(destPath);
@@ -635,9 +659,11 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
     if (!Array.isArray(plannedAttachments) || plannedAttachments.length === 0) {
       return { stageDir: null, attachments: [] };
     }
+    const outLimits = effectiveAttachmentLimits("outbound");
     const verified = resolveAllowedRelayAttachments(
       plannedAttachments.map(item => item.filePath),
       effectiveAllowedAttachmentRoots,
+      outLimits,
     );
     for (let idx = 0; idx < verified.length; idx += 1) {
       const planned = plannedAttachments[idx];
@@ -667,7 +693,7 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
         copyFileVerifiedSync(item.filePath, stagedPath, {
           expectedSha256: plannedAttachments[idx]?.sha256 ?? item.sha256,
           expectedBytes: plannedAttachments[idx]?.bytes ?? item.bytes,
-          maxBytes: MAX_RELAY_ATTACHMENT_BYTES,
+          maxBytes: outLimits.maxBytes,
         });
         return { name: displayName, filePath: stagedPath };
       });
@@ -765,7 +791,11 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
           throw new CoreError("bundle_transport_unavailable", "纯数据文件包通道未启用，无法发送跨机附件");
         }
         if (group.attachments === null) {
-          group.attachments = resolveAllowedRelayAttachments(envelope.attachment_refs, effectiveAllowedAttachmentRoots);
+          group.attachments = resolveAllowedRelayAttachments(
+            envelope.attachment_refs,
+            effectiveAllowedAttachmentRoots,
+            effectiveAttachmentLimits("outbound"),
+          );
         }
       }
       if (envelope.in_reply_to) {

@@ -990,14 +990,28 @@ export class CloudNodeConnection extends EventEmitter {
       let finished = false;
       let expectedOffset = offset;
       let receivedBytes = 0;
+      let pendingBytes = 0;
+      let socketPaused = false;
+      const DOWNLOAD_HIGH_WATER_BYTES = 2 * 1024 * 1024;
+      const DOWNLOAD_LOW_WATER_BYTES = 512 * 1024;
       let writeChain = Promise.resolve();
       let idleTimer = null;
+
+      const releaseSocketBackpressure = () => {
+        if (socketPaused) {
+          socketPaused = false;
+          try {
+            this.#tlsSocket?.resume?.();
+          } catch {}
+        }
+      };
 
       const resetIdleTimer = () => {
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
           fail(createRelayError("BUNDLE_DOWNLOAD_TIMEOUT", `Bundle download ${bundleId} stalled`));
         }, timeoutMs);
+        idleTimer.unref?.();
       };
 
       const cleanupListeners = () => {
@@ -1007,6 +1021,7 @@ export class CloudNodeConnection extends EventEmitter {
         }
         this.#activeDownloads.delete(reqId);
         combinedSignal.removeEventListener("abort", onAbort);
+        releaseSocketBackpressure();
       };
 
       const fail = (err) => {
@@ -1030,6 +1045,14 @@ export class CloudNodeConnection extends EventEmitter {
       const onChunk = (header, data) => {
         if (finished) return;
         resetIdleTimer();
+        const chunkLen = data?.length ?? 0;
+        pendingBytes += chunkLen;
+        if (!socketPaused && pendingBytes >= DOWNLOAD_HIGH_WATER_BYTES && this.#tlsSocket && typeof this.#tlsSocket.pause === "function") {
+          socketPaused = true;
+          try {
+            this.#tlsSocket.pause();
+          } catch {}
+        }
         writeChain = writeChain.then(async () => {
           if (finished) return;
           if (header.offset !== expectedOffset) {
@@ -1038,16 +1061,20 @@ export class CloudNodeConnection extends EventEmitter {
               `Expected bundle offset ${expectedOffset}, got ${header.offset}`
             );
           }
-          if (data.length > 0) {
+          if (chunkLen > 0) {
             let written = 0;
-            while (written < data.length) {
-              const { bytesWritten } = await handle.write(data, written, data.length - written, null);
+            while (written < chunkLen) {
+              const { bytesWritten } = await handle.write(data, written, chunkLen - written, null);
               if (!bytesWritten) throw createRelayError("BUNDLE_WRITE_FAILED", "No progress writing bundle chunk");
               written += bytesWritten;
             }
             hasher.update(data);
-            expectedOffset += data.length;
-            receivedBytes += data.length;
+            expectedOffset += chunkLen;
+            receivedBytes += chunkLen;
+            pendingBytes = Math.max(0, pendingBytes - chunkLen);
+            if (socketPaused && pendingBytes <= DOWNLOAD_LOW_WATER_BYTES) {
+              releaseSocketBackpressure();
+            }
           }
           if (header.eof) {
             if (Number.isSafeInteger(header.total_bytes) && expectedOffset !== header.total_bytes) {

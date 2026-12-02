@@ -67,9 +67,11 @@ export class CloudRelayTransport {
   #observeLocalHostAcceptance;
 
   #eventSeq = 0;
-  #textEvents = []; // [{ seq, event }]
+  #textEvents = []; // [{ seq, bytes, event }]
+  #textEventsBytes = 0;
   #externalEvents = [];
   #maxRetainedEvents;
+  #maxRetainedBytes;
   #bundleEvents = new Map(); // event_id(64 hex) -> { event, stagingDir }
   #pendingBundleMaterializations = new Set();
   #inboundOriginMap = new Map(); // origin_relay_id -> { from_peer, from_machine, target_entity, request_id }
@@ -77,6 +79,10 @@ export class CloudRelayTransport {
   #persistedCursorSeq = 0;
   #cursorMetaKey;
   #deliveryWatchTimers = new Set();
+  #onDeferredAckFallback = null;
+  #maxTextFrameChars;
+  #maxAttachmentBytes;
+  #maxTotalAttachmentBytes;
   #closed = false;
   #closingPromise = null;
 
@@ -89,7 +95,11 @@ export class CloudRelayTransport {
     localMachineId,
     peers = [],
     stagingRoot = null,
-    maxRetainedEvents = 4096,
+    maxRetainedEvents = 1024,
+    maxRetainedBytes = 8 * 1024 * 1024,
+    maxTextFrameChars = 262_144,
+    maxAttachmentBytes = 64 * 1024 * 1024,
+    maxTotalAttachmentBytes = 128 * 1024 * 1024,
     onInboundReady = null,
     onExternalEvent = null,
     observeLocalHostAcceptance = null,
@@ -105,7 +115,11 @@ export class CloudRelayTransport {
     this.#localMachineId = localMachineId;
     this.#cursorMetaKey = `core_transport_cursor_${localMachineId}`;
     this.#stagingRoot = stagingRoot ?? path.join(os.tmpdir(), `cloud-relay-core-stage-${localMachineId}-${process.pid}`);
-    this.#maxRetainedEvents = Math.max(128, Number(maxRetainedEvents) || 4096);
+    this.#maxRetainedEvents = Math.max(128, Number(maxRetainedEvents) || 1024);
+    this.#maxRetainedBytes = Math.max(512 * 1024, Number(maxRetainedBytes) || (8 * 1024 * 1024));
+    this.#maxTextFrameChars = Math.max(1800, Number(maxTextFrameChars) || 262_144);
+    this.#maxAttachmentBytes = Math.max(15 * 1024 * 1024, Number(maxAttachmentBytes) || (64 * 1024 * 1024));
+    this.#maxTotalAttachmentBytes = Math.max(this.#maxAttachmentBytes, Number(maxTotalAttachmentBytes) || (128 * 1024 * 1024));
     this.#onInboundReady = typeof onInboundReady === "function" ? onInboundReady : null;
     this.#onExternalEvent = typeof onExternalEvent === "function" ? onExternalEvent : null;
     this.#observeLocalHostAcceptance = typeof observeLocalHostAcceptance === "function" ? observeLocalHostAcceptance : null;
@@ -190,6 +204,26 @@ export class CloudRelayTransport {
     return true;
   }
 
+  get pool() {
+    return this.#pool;
+  }
+
+  isCloudHealthy() {
+    return !this.#closed && !this.#pool.isClosed && this.#pool.rankNodesForMessage().length > 0;
+  }
+
+  getEffectiveLimits() {
+    return {
+      maxFrameChars: this.#maxTextFrameChars,
+      enforceCqBudget: false,
+      maxAttachmentBytes: this.#maxAttachmentBytes,
+      maxTotalAttachmentBytes: this.#maxTotalAttachmentBytes,
+      maxInboundAttachmentBytes: this.#maxAttachmentBytes,
+      maxInboundTotalAttachmentBytes: this.#maxTotalAttachmentBytes,
+      activeTransport: "cloud",
+    };
+  }
+
   setInboundReadyHook(fn) {
     this.#onInboundReady = typeof fn === "function" ? fn : null;
   }
@@ -202,14 +236,30 @@ export class CloudRelayTransport {
     this.#onExternalEvent = typeof fn === "function" ? fn : null;
   }
 
+  setDeferredAckFallbackHook(fn) {
+    this.#onDeferredAckFallback = typeof fn === "function" ? fn : null;
+  }
+
+  evictUnsentEnvelope(targetMachine, dedupeKey) {
+    if (!targetMachine || !dedupeKey) return false;
+    try {
+      const peer = this.#peerForMachine(targetMachine);
+      const relayId = deterministicRelayId(this.#localMachineId, peer.machine_id, dedupeKey);
+      return Boolean(this.#pool.ringStore?.deleteEnvelope?.(relayId));
+    } catch {
+      return false;
+    }
+  }
+
   readExternalEvents() {
     return [...this.#externalEvents];
   }
 
   /**
-   * Wire push-driven `pollOnce` wakeup and `150ms` slow-host acceptance healing onto a live `communication-core` service.
+   * Wire push-driven `pollOnce` wakeup, `150ms` slow-host acceptance healing, and optional
+   * `/hook/<token>` -> `EventHub` local_event bridge onto a live `communication-core` service.
    */
-  bindLiveService(service) {
+  bindLiveService(service, { webhookEventCaller = null, webhookTopicPrefix = "cloud.webhook" } = {}) {
     if (service?.core?.store) {
       this.setHostAcceptanceObserver((deliveries) =>
         deliveries.map((d) => {
@@ -222,6 +272,60 @@ export class CloudRelayTransport {
           };
         }),
       );
+    }
+    if (service?.eventHub && typeof service.eventHub.invoke === "function" && webhookEventCaller) {
+      const previousHook = this.#onExternalEvent;
+      this.setExternalEventHook((extRecord) => {
+        try {
+          previousHook?.(extRecord);
+        } catch {}
+        const rawPayload = extRecord?.payload && typeof extRecord.payload === "object" ? extRecord.payload : {};
+        const hookName = String(rawPayload.hook_token ?? rawPayload.source ?? rawPayload.event ?? "generic")
+          .replace(/[^A-Za-z0-9._-]/gu, "_")
+          .slice(0, 64) || "generic";
+        const topic = `${webhookTopicPrefix}.${hookName}`.slice(0, 256);
+        const rawSummary = typeof rawPayload.summary === "string"
+          ? rawPayload.summary
+          : (typeof rawPayload.body === "string" ? rawPayload.body : JSON.stringify(rawPayload));
+        const trimUtf8 = (str, maxBytes) => {
+          const buf = Buffer.from(String(str ?? ""), "utf8");
+          if (buf.length <= maxBytes) return String(str ?? "");
+          let end = maxBytes - 3;
+          while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+          return `${buf.subarray(0, end).toString("utf8")}...`;
+        };
+        const safeSummary = trimUtf8(rawSummary, 1800);
+        let safePayload = {
+          msg_id: extRecord.msg_id,
+          target_entity: extRecord.target_entity,
+          from_peer: extRecord.from_peer,
+          source: rawPayload.source ?? "cloud-webhook",
+          ...(rawPayload.headers && typeof rawPayload.headers === "object" ? { headers: rawPayload.headers } : {}),
+          ...(rawPayload.parsed_body && typeof rawPayload.parsed_body === "object" ? { data: rawPayload.parsed_body } : {}),
+        };
+        if (Buffer.byteLength(JSON.stringify(safePayload), "utf8") > 14_336) {
+          safePayload = {
+            msg_id: extRecord.msg_id,
+            target_entity: extRecord.target_entity,
+            from_peer: extRecord.from_peer,
+            source: rawPayload.source ?? "cloud-webhook",
+            truncated: true,
+            preview: trimUtf8(rawSummary, 4096),
+          };
+        }
+        void service.eventHub.invoke(
+          { caller: webhookEventCaller },
+          {
+            action: "emit",
+            topic,
+            title: trimUtf8(rawPayload.title ?? `Cloud Webhook: ${hookName}`, 240),
+            summary: safeSummary,
+            payload: safePayload,
+            event_id: String(extRecord.msg_id ?? "").slice(0, 120) || undefined,
+            occurred_at: new Date(extRecord.created_at_ms || Date.now()).toISOString(),
+          },
+        ).catch(() => {});
+      });
     }
     if (service?.relayDispatcher && typeof service.relayDispatcher.pollOnce === "function") {
       let wakeRunning = false;
@@ -277,15 +381,25 @@ export class CloudRelayTransport {
   #pushTextEvent(event) {
     this.#eventSeq += 1;
     const seq = this.#eventSeq;
+    const bodyLen = typeof event?.frame?.body === "string"
+      ? Buffer.byteLength(event.frame.body, "utf8")
+      : (typeof event?.frame_text === "string" ? Buffer.byteLength(event.frame_text, "utf8") : 0);
+    const estBytes = bodyLen + 1024;
     this.#textEvents.push({
       seq,
+      bytes: estBytes,
       event: {
         ...event,
         sequence: seq,
       },
     });
-    if (this.#textEvents.length > this.#maxRetainedEvents) {
-      this.#textEvents.splice(0, this.#textEvents.length - this.#maxRetainedEvents);
+    this.#textEventsBytes += estBytes;
+    while (
+      this.#textEvents.length > 1 &&
+      (this.#textEvents.length > this.#maxRetainedEvents || this.#textEventsBytes > this.#maxRetainedBytes)
+    ) {
+      const removed = this.#textEvents.shift();
+      this.#textEventsBytes = Math.max(0, this.#textEventsBytes - (removed?.bytes ?? 0));
     }
     this.#notifyInboundReady();
   }
@@ -596,7 +710,7 @@ export class CloudRelayTransport {
       }
       if (allAccepted) {
         try {
-          this.#pool.reportStateTrack({
+          const rep = this.#pool.reportStateTrack({
             msgId: originRelayId,
             targetEntity,
             fromPeer,
@@ -608,6 +722,23 @@ export class CloudRelayTransport {
               recipient_deliveries: updatedDeliveries,
             },
           });
+          if (!rep?.sentNodeId && this.#onDeferredAckFallback) {
+            this.#onDeferredAckFallback({
+              target_machine: this.#peersByPeerId.get(fromPeer)?.machine_id ?? null,
+              op: "delivery_ack",
+              source: baseMeta.source_endpoint ?? "core/system/dispatcher",
+              recipients: [baseMeta.reply_recipient ?? "core/system/dispatcher"],
+              in_reply_to: originRelayId,
+              body: "",
+              dedupe_key: `deferred_ack_${originRelayId}_s4`,
+              meta: {
+                ok: baseMeta.ok !== false,
+                origin_relay_id: originRelayId,
+                request_id: baseMeta.request_id ?? null,
+                recipient_deliveries: updatedDeliveries,
+              },
+            });
+          }
         } catch {
           // Ignore if pool closed concurrently.
         }
@@ -641,119 +772,133 @@ export class CloudRelayTransport {
     const bodyText = typeof input.body === "string" ? input.body : "";
     const bodySha = computeBodySha256(bodyText);
 
-    // Intercept delivery_ack & processing_ack into native 5-stage state track updates (0 chat noise).
+    // Intercept delivery_ack & processing_ack into native 5-stage state track updates (0 chat noise)
+    // ONLY when originInfo is present (i.e. the original message arrived via cloud in this session).
+    // When originInfo is absent (e.g. original arrived via QQ fallback or prior to restart), route
+    // the ACK as a regular cloud envelope directly to `peer.peer_id` so the sender's subscribed entity
+    // receives it reliably even across staggered reconnects / RangeSync!
     if (op === "delivery_ack") {
-      onRequestStarted?.();
       const originRelayId = input.meta?.origin_relay_id ?? input.in_reply_to;
       const originInfo = this.#inboundOriginMap.get(originRelayId);
-      const deliveries = Array.isArray(input.meta?.recipient_deliveries) ? input.meta.recipient_deliveries : [];
-      const allAccepted = input.meta?.ok !== false && deliveries.length > 0 && deliveries.every((d) => d.delivery_status === "accepted");
-      const stage = allAccepted ? DELIVERY_STAGES.HOST_DELIVERED : DELIVERY_STAGES.CORE_INGESTED;
-      const trackMeta = {
-        ok: input.meta?.ok !== false,
-        origin_relay_id: originRelayId,
-        request_id: input.meta?.request_id ?? originInfo?.request_id ?? null,
-        recipient_deliveries: deliveries,
-        source_endpoint: input.source,
-        reply_recipient: Array.isArray(input.recipients) ? input.recipients[0] : undefined,
-        ...(input.meta?.error ? { error: input.meta.error } : {}),
-      };
-      const rep = this.#pool.reportStateTrack({
-        msgId: originRelayId,
-        targetEntity: originInfo?.target_entity ?? this.#pool.peerId,
-        fromPeer: originInfo?.from_peer ?? peer.peer_id,
-        reporterPeer: this.#pool.peerId,
-        stage,
-        ackSeq: 1,
-        meta: trackMeta,
-      });
+      if (originInfo) {
+        onRequestStarted?.();
+        const deliveries = Array.isArray(input.meta?.recipient_deliveries) ? input.meta.recipient_deliveries : [];
+        const allAccepted = input.meta?.ok !== false && deliveries.length > 0 && deliveries.every((d) => d.delivery_status === "accepted");
+        const stage = allAccepted ? DELIVERY_STAGES.HOST_DELIVERED : DELIVERY_STAGES.CORE_INGESTED;
+        const trackMeta = {
+          ok: input.meta?.ok !== false,
+          origin_relay_id: originRelayId,
+          request_id: input.meta?.request_id ?? originInfo.request_id ?? null,
+          recipient_deliveries: deliveries,
+          source_endpoint: input.source,
+          reply_recipient: Array.isArray(input.recipients) ? input.recipients[0] : undefined,
+          ...(input.meta?.error ? { error: input.meta.error } : {}),
+        };
+        const rep = this.#pool.reportStateTrack({
+          msgId: originRelayId,
+          targetEntity: originInfo.target_entity,
+          fromPeer: originInfo.from_peer,
+          reporterPeer: this.#pool.peerId,
+          stage,
+          ackSeq: 1,
+          meta: trackMeta,
+        });
 
-      if (input.meta?.ok !== false && !allAccepted && deliveries.length > 0) {
-        this.#scheduleDeferredHostAcceptanceCheck(
-          originRelayId,
-          originInfo?.from_peer ?? peer.peer_id,
-          originInfo?.target_entity ?? this.#pool.peerId,
-          trackMeta,
-          deliveries,
-        );
-      }
+        if (input.meta?.ok !== false && !allAccepted && deliveries.length > 0) {
+          this.#scheduleDeferredHostAcceptanceCheck(
+            originRelayId,
+            originInfo.from_peer,
+            originInfo.target_entity,
+            trackMeta,
+            deliveries,
+          );
+        }
 
-      const relayId = deterministicRelayId(this.#localMachineId, peer.machine_id, input.dedupe_key);
-      if (!rep.sentNodeId) {
+        const relayId = deterministicRelayId(this.#localMachineId, peer.machine_id, input.dedupe_key);
+        if (!rep.sentNodeId) {
+          return {
+            ok: false,
+            status: "unknown",
+            relay_id: relayId,
+            relay_key: peer.relay_key,
+            group_id: peer.group_id,
+            route_generation: peer.route_generation,
+            body_sha256: bodySha,
+            outcome_unknown: true,
+          };
+        }
+
         return {
-          ok: false,
-          status: "unknown",
+          ok: true,
+          status: "sent_verified",
           relay_id: relayId,
           relay_key: peer.relay_key,
           group_id: peer.group_id,
           route_generation: peer.route_generation,
           body_sha256: bodySha,
-          outcome_unknown: true,
+          outcome_unknown: false,
         };
       }
-
-      return {
-        ok: true,
-        status: "sent_verified",
-        relay_id: relayId,
-        relay_key: peer.relay_key,
-        group_id: peer.group_id,
-        route_generation: peer.route_generation,
-        body_sha256: bodySha,
-        outcome_unknown: false,
-      };
     }
 
     if (op === "processing_ack") {
-      onRequestStarted?.();
       const originRelayId = input.meta?.origin_relay_id ?? input.in_reply_to;
       const originInfo = this.#inboundOriginMap.get(originRelayId);
-      const localMsgId = input.meta?.local_message_id ?? "msg";
-      const proc = input.meta?.processing ?? "processing";
-      const rep = this.#pool.reportStateTrack({
-        msgId: originRelayId,
-        targetEntity: originInfo?.target_entity ?? this.#pool.peerId,
-        fromPeer: originInfo?.from_peer ?? peer.peer_id,
-        reporterPeer: `${this.#pool.peerId}#${localMsgId}`,
-        stage: DELIVERY_STAGES.PROCESSED,
-        ackSeq: Number(input.meta?.ack_seq ?? 1),
-        result: proc,
-        note: input.meta?.note ?? null,
-        meta: {
-          origin_relay_id: originRelayId,
-          origin_message_id: input.meta?.origin_message_id ?? null,
-          local_message_id: localMsgId,
-          reply_message_id: input.meta?.reply_message_id ?? null,
-          source_endpoint: input.source,
-          reply_recipient: Array.isArray(input.recipients) ? input.recipients[0] : undefined,
-        },
-      });
-      const relayId = deterministicRelayId(this.#localMachineId, peer.machine_id, input.dedupe_key);
-      if (!rep.sentNodeId) {
+      if (originInfo) {
+        onRequestStarted?.();
+        const localMsgId = input.meta?.local_message_id ?? "msg";
+        const proc = input.meta?.processing ?? "processing";
+        const rep = this.#pool.reportStateTrack({
+          msgId: originRelayId,
+          targetEntity: originInfo.target_entity,
+          fromPeer: originInfo.from_peer,
+          reporterPeer: `${this.#pool.peerId}#${localMsgId}`,
+          stage: DELIVERY_STAGES.PROCESSED,
+          ackSeq: Number(input.meta?.ack_seq ?? 1),
+          result: proc,
+          note: input.meta?.note ?? null,
+          meta: {
+            origin_relay_id: originRelayId,
+            origin_message_id: input.meta?.origin_message_id ?? null,
+            local_message_id: localMsgId,
+            reply_message_id: input.meta?.reply_message_id ?? null,
+            source_endpoint: input.source,
+            reply_recipient: Array.isArray(input.recipients) ? input.recipients[0] : undefined,
+          },
+        });
+        const relayId = deterministicRelayId(this.#localMachineId, peer.machine_id, input.dedupe_key);
+        if (!rep.sentNodeId) {
+          return {
+            ok: false,
+            status: "unknown",
+            relay_id: relayId,
+            relay_key: peer.relay_key,
+            group_id: peer.group_id,
+            route_generation: peer.route_generation,
+            body_sha256: bodySha,
+            outcome_unknown: true,
+          };
+        }
         return {
-          ok: false,
-          status: "unknown",
+          ok: true,
+          status: "sent_verified",
           relay_id: relayId,
           relay_key: peer.relay_key,
           group_id: peer.group_id,
           route_generation: peer.route_generation,
           body_sha256: bodySha,
-          outcome_unknown: true,
+          outcome_unknown: false,
         };
       }
-      return {
-        ok: true,
-        status: "sent_verified",
-        relay_id: relayId,
-        relay_key: peer.relay_key,
-        group_id: peer.group_id,
-        route_generation: peer.route_generation,
-        body_sha256: bodySha,
-        outcome_unknown: false,
-      };
     }
 
     const relayId = deterministicRelayId(this.#localMachineId, peer.machine_id, input.dedupe_key);
+    if (!this.isCloudHealthy()) {
+      const err = createRelayError("NO_ACTIVE_CLOUD_NODES", "No authenticated active cloud node available");
+      err.outcomeUnknown = false;
+      err.details = { request_sent: false, outcome_unknown: false };
+      throw err;
+    }
     onRequestStarted?.();
     const sent = await this.#pool.sendMessage({
       targetEntity: peer.peer_id,
@@ -796,6 +941,12 @@ export class CloudRelayTransport {
       ? bundleInput.payload_json
       : {};
     const relayId = deterministicRelayId(this.#localMachineId, peer.machine_id, bundleInput.dedupe_key);
+    if (!this.isCloudHealthy()) {
+      const err = createRelayError("NO_ACTIVE_CLOUD_NODES", "No authenticated active cloud node available");
+      err.outcomeUnknown = false;
+      err.details = { request_sent: false, outcome_unknown: false };
+      throw err;
+    }
 
     onRequestStarted?.();
 
@@ -958,6 +1109,10 @@ export class CloudRelayTransport {
     this.#closed = true;
 
     this.#closingPromise = (async () => {
+      this.#onInboundReady = null;
+      this.#observeLocalHostAcceptance = null;
+      this.#onExternalEvent = null;
+      this.#onDeferredAckFallback = null;
       this.#pool.off("message", this.#boundOnMessage);
       this.#pool.off("state_update", this.#boundOnStateUpdate);
       for (const timer of this.#deliveryWatchTimers) {
@@ -974,6 +1129,10 @@ export class CloudRelayTransport {
         }
       }
       this.#bundleEvents.clear();
+      this.#textEvents = [];
+      this.#textEventsBytes = 0;
+      this.#inboundOriginMap.clear();
+      this.#ingestedMsgIds.clear();
       await Promise.allSettled(cleanups);
       await fs.rm(this.#stagingRoot, { recursive: true, force: true }).catch(() => {});
       if (this.#ownsPool) {

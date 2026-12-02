@@ -7,4 +7,5 @@ export * from "./node-connection.mjs";
 export * from "./relay-pool.mjs";
 export * from "./app-gateway.mjs";
 export * from "./core-relay-transport.mjs";
+export * from "./fallback-relay-transport.mjs";
 export { runCli, getHelpText } from "./cli.mjs";
