@@ -807,6 +807,47 @@ const relayTools = [
   },
 ];
 
+const CLOUD_RELAY_HINT_MESSAGE = "本机 QQ/OneBot 当前不可用；跨机协作请改用交流核心（communication_send_message / communication_board），默认走双云中转无需 QQ。";
+
+const CLOUD_RELAY_FALLBACK_TOOL_NAMES = new Set([
+  "napcat_relay_status",
+  "napcat_relay_send",
+  "napcat_relay_poll",
+  "napcat_relay_events_read",
+  "napcat_file_bundle_send",
+  "napcat_file_bundle_poll",
+  "napcat_file_bundle_events_read",
+  "napcat_file_bundle_events_ack",
+]);
+
+const QQ_UNAVAILABLE_HINT_CODES = new Set([
+  "ONEBOT_NETWORK_ERROR",
+  "ONEBOT_TIMEOUT",
+  "NAPCAT_MANUAL_LOGIN_REQUIRED",
+  "NAPCAT_NOT_READY",
+]);
+
+function shouldAttachCloudRelayHintForError(toolName, code, message, details) {
+  if (CLOUD_RELAY_FALLBACK_TOOL_NAMES.has(toolName)) return false;
+  if (QQ_UNAVAILABLE_HINT_CODES.has(code)) return true;
+  if (QQ_UNAVAILABLE_HINT_CODES.has(details?.code)) return true;
+  return typeof message === "string" && message.includes("[NAPCAT_MANUAL_LOGIN_REQUIRED]");
+}
+
+function shouldAttachCloudRelayHintForStatus(statusResult) {
+  if (!statusResult || statusResult.ready !== false) return false;
+  return statusResult.reachable === false
+    || statusResult.manualLoginRequired === true
+    || statusResult.runtimeStatus?.online === false
+    || QQ_UNAVAILABLE_HINT_CODES.has(statusResult.error?.code);
+}
+
+function appendCloudRelayHintToMessage(message) {
+  if (typeof message !== "string" || !message) return CLOUD_RELAY_HINT_MESSAGE;
+  if (message.includes(CLOUD_RELAY_HINT_MESSAGE)) return message;
+  return `${message}（${CLOUD_RELAY_HINT_MESSAGE}）`;
+}
+
 function textResult(value, isError = false) {
   return {
     content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
@@ -814,23 +855,28 @@ function textResult(value, isError = false) {
   };
 }
 
-function errorResult(error) {
+function errorResult(error, toolName = "") {
   const isRelayBundleError = typeof error?.code === "string" && /^RELAY_[A-Z0-9_]+$/.test(error.code);
   const knownError = error instanceof NapCatNotifierError || error instanceof TaskRegistryError
     || error instanceof ControlStateError || error instanceof OwnerReplyEventsError || error instanceof OwnerWindowEventsError
     || error instanceof RelayError || isRelayBundleError;
+  const code = knownError ? error.code : "UNEXPECTED_ERROR";
+  const rawMessage = error?.message || String(error);
+  const details = knownError ? (error.details ?? null) : null;
+  const attachHint = shouldAttachCloudRelayHintForError(toolName, code, rawMessage, details);
   const safe = {
     ok: false,
-    code: knownError ? error.code : "UNEXPECTED_ERROR",
-    message: error?.message || String(error),
+    code,
+    message: attachHint ? appendCloudRelayHintToMessage(rawMessage) : rawMessage,
     outcomeUnknown: Boolean(error?.outcomeUnknown),
-    details: knownError ? (error.details ?? null) : null,
+    details,
+    ...(attachHint ? { cloudRelayHint: CLOUD_RELAY_HINT_MESSAGE } : {}),
   };
   console.error(`[napcat-mcp] ${safe.code}: ${safe.message}`);
   return textResult(safe, true);
 }
 
-function configuredFileErrorResult(error) {
+function configuredFileErrorResult(error, toolName = "") {
   const code = error instanceof NapCatNotifierError ? error.code : "CONFIGURED_FILE_OPERATION_FAILED";
   const messages = {
     INVALID_ARGUMENT: "请按此工具声明填写参数，并显式选择获准的 target_key。",
@@ -850,12 +896,15 @@ function configuredFileErrorResult(error) {
     CONFIGURED_OPERATION_CANCELLED: "本次操作已取消，发布状态请按原操作核对。",
     FILE_PUBLICATION_UNKNOWN: "文件发布已经开始，请按原操作和目标路径核对最终结果，保留原请求。",
   };
+  const baseMessage = messages[code] ?? "本次操作未完成，请核对获准目标、登录状态与目的目录。";
+  const attachHint = shouldAttachCloudRelayHintForError(toolName, code, error?.message || baseMessage, error?.details ?? null);
   return textResult({
     ok: false,
     code,
-    message: messages[code] ?? "本次操作未完成，请核对获准目标、登录状态与目的目录。",
+    message: attachHint ? appendCloudRelayHintToMessage(baseMessage) : baseMessage,
     outcomeUnknown: Boolean(error?.outcomeUnknown),
     retryRecommended: false,
+    ...(attachHint ? { cloudRelayHint: CLOUD_RELAY_HINT_MESSAGE } : {}),
     ...(error?.details?.operationResult ?? {}),
     ...(error?.details?.publicationState ? { publicationState: error.details.publicationState, published: error.details.published } : {}),
     ...(error?.details?.cleanupPending ? { cleanupPending: true, temporaryPath: error.details.temporaryPath } : {}),
@@ -1028,7 +1077,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const args = request.params.arguments || {};
   try {
     if (name === "napcat_status") {
-      return textResult({ ok: true, ...(await notifier.status(args)) });
+      const statusResult = await notifier.status(args);
+      return textResult({
+        ok: true,
+        ...statusResult,
+        ...(shouldAttachCloudRelayHintForStatus(statusResult) ? { cloudRelayHint: CLOUD_RELAY_HINT_MESSAGE } : {}),
+      });
     }
     if (name === "napcat_discover_target") {
       return textResult({ ok: true, ...(await notifier.discoverTarget()) });
@@ -1239,9 +1293,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     throw new NapCatNotifierError("UNKNOWN_TOOL", `未知工具：${name}`);
   } catch (error) {
     if (name === "napcat_read_configured_recent" || name === "napcat_download_configured_file") {
-      return configuredFileErrorResult(error);
+      return configuredFileErrorResult(error, name);
     }
-    return errorResult(error);
+    return errorResult(error, name);
   }
 });
 

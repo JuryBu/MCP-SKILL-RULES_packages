@@ -68,7 +68,7 @@ test("request classification uses x-codex-turn-metadata and guards resumable tur
   assert.equal(classifyCodexModelRequest({ headers: {} }).guarded, false);
 });
 
-test("late output from a timed out attempt is discarded and stops blind replay via reconciliation", async (t) => {
+test("late output from a timed out stored attempt is discarded and stops blind replay via reconciliation", async (t) => {
   let attempts = 0;
   let delayed;
   const upstream = http.createServer((req, res) => {
@@ -86,7 +86,7 @@ test("late output from a timed out attempt is discarded and stops blind replay v
   const proxy = createCodexModelStreamProxy({ port: 0, upstreamOrigin: `http://127.0.0.1:${upstreamPort}`, firstProgressTimeoutMs: 80, progressIdleTimeoutMs: 80, fastRetryDelayMs: 0 });
   await proxy.start();
   t.after(async () => { clearTimeout(delayed); await proxy.stop(); upstream.closeAllConnections?.(); upstream.close(); });
-  const first = await request(proxy.status().port, { stream: true, tools: [] }, { turnId: "late-out" });
+  const first = await request(proxy.status().port, { stream: true, store: true, tools: [] }, { turnId: "late-out" });
   assert.equal(attempts, 1);
   assert.doesNotMatch(first.body, /OLD/u);
   assert.match(first.body, /上游是否完成了本次请求仍待核对.*停止自动重发/u);
@@ -193,7 +193,8 @@ test("concurrent healthy request is not delayed or cancelled by another stalled 
   const slowFirst = await slow;
   assert.doesNotMatch(slowFirst.body, /slow/u);
   const slowResult = await request(proxy.status().port, { stream: true, tools: [{ type: "function", name: "safe" }] }, { threadId: "slow-thread" });
-  assert.match(slowResult.body, /上游是否完成了本次请求仍待核对.*停止自动重发/u);
+  assert.match(slowResult.body, /"delta":"slow"/u);
+  assert.doesNotMatch(slowResult.body, /上游是否完成|proxy_operation_recovery_protected/u);
 });
 
 test("compaction uses native retry without ordinary idle completion while hosted turns use the guard", async (t) => {
@@ -211,13 +212,16 @@ test("compaction uses native retry without ordinary idle completion while hosted
         return;
       }
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.end(sse({ type: "response.output_text.delta", delta: "summary" }) + sse({ type: "response.completed" }));
+      const item = { type: "compaction", id: "real-compaction", encrypted_content: "opaque-summary" };
+      res.end(sse({ type: "response.output_item.done", output_index: 0, item })
+        + sse({ type: "response.completed", response: { id: "compact-result", status: "completed", output: [item] } }));
       return;
     }
     res.writeHead(200, { "content-type": "text/event-stream" });
     turnAttempts += 1;
     if (turnAttempts === 1) {
       res.write(sse({ type: "response.in_progress" }));
+      res.write(sse({ type: "response.mcp_call.in_progress", item_id: "trusted-execution-marker" }));
       return;
     }
     res.end(sse({ type: "response.output_text.delta", delta: "recovered" }) + sse({ type: "response.completed" }));
@@ -298,7 +302,7 @@ test("unary compact transient failure makes one upstream request and returns JSO
   assert.doesNotMatch(result.body, /response\.completed|response\.output_item/u);
 });
 
-test("stalled direct HTTP attempt ends with a synthetic reconciliation completion without blind replay", async (t) => {
+test("stalled direct HTTP attempt with storage ends with a synthetic reconciliation completion without blind replay", async (t) => {
   let attempts = 0;
   const upstream = http.createServer((req, res) => {
     attempts += 1;
@@ -309,7 +313,7 @@ test("stalled direct HTTP attempt ends with a synthetic reconciliation completio
   const proxy = createCodexModelStreamProxy({ port: 0, upstreamOrigin: `http://127.0.0.1:${upstreamPort}`, firstProgressTimeoutMs: 60, fastRetryDelayMs: 0, progressIdleTimeoutMs: 60, maxConsecutiveAttempts: 2 });
   await proxy.start();
   t.after(async () => { await proxy.stop(); upstream.closeAllConnections?.(); upstream.close(); });
-  const first = await request(proxy.status().port, { stream: true, tools: [] }, { turnId: "stalled-two" });
+  const first = await request(proxy.status().port, { stream: true, store: true, tools: [] }, { turnId: "stalled-two" });
   assert.equal(first.statusCode, 200);
   assert.equal(attempts, 1);
   assert.match(first.body, /上游是否完成了本次请求仍待核对.*停止自动重发/u);

@@ -229,7 +229,7 @@ test("reset before HTTP response is a request error after local request handoff"
   let requests = 0;
   const { proxy, events } = await startFixture(context, request => { requests += 1; request.socket.destroy(); });
   const body = await sendRequest(proxy);
-  assert.match(body, /上游是否完成了本次请求仍待核对.*停止自动重发/u);
+  assert.doesNotMatch(body, /上游是否完成了本次请求仍待核对|response\.completed/u);
   assert.equal(requests, 1);
   const event = attemptEvidence(events);
   assert.equal(event.reason, "ECONNRESET");
@@ -239,7 +239,8 @@ test("reset before HTTP response is a request error after local request handoff"
   assert.equal(event.failureDiagnostics.responseStarted, false);
   assert.equal(event.failureDiagnostics.stage, "awaiting_response");
   assert.equal(event.failureDiagnostics.httpRefusalSignal, "unknown");
-  assert.equal(events.filter(candidate => candidate.type === "native_retry_signal").length, 0);
+  assert.equal(event.requiresReconciliation, false);
+  assert.equal(events.filter(candidate => candidate.type === "native_retry_signal").length, 1);
 });
 
 test("truncated HTTP403 body records response reset and preserves the original terminal branch", { timeout: 5000 }, async context => {
@@ -330,6 +331,7 @@ test("reset before completion cannot expose a buffered executable tool or dispat
   assert.equal(event.sawExecutableToolDone, true);
   assert.equal(event.failureDiagnostics.errorSource, "response");
   assert.equal(event.phase, "tool_completion_barrier");
-  assert.match(body, /上游是否完成了本次请求仍待核对.*停止自动重发/u);
-  assert.equal(events.filter(candidate => candidate.type === "native_retry_signal").length, 0);
+  assert.equal(event.requiresReconciliation, false);
+  assert.doesNotMatch(body, /上游是否完成了本次请求仍待核对|response\.completed/u);
+  assert.equal(events.filter(candidate => candidate.type === "native_retry_signal").length, 1);
 });

@@ -14,7 +14,7 @@ import { createRequestObservation } from "./model-observation-hooks.mjs";
 import { correlationQuality, hashIdentity } from "./observability-utils.mjs";
 import { createStreamRecovery, waitForRetry, waitForRecoveryAction } from "./codex-stream-recovery.mjs";
 import { createToolPreparationDeadline } from "./tool-preparation-deadline.mjs";
-import { createReasoningProgressTracker } from "./reasoning-progress.mjs";
+import { createReasoningProgressTracker, isNativeReasoningProgressEvent } from "./reasoning-progress.mjs";
 import { partialResponsesSseProgress } from "./partial-response-progress.mjs";
 import { parseToolDeliveryProfile, toolIdentityHash } from "./tool-delivery-profile.mjs";
 import { createAdaptiveDeliveryRegistry, deliveryProfileKey } from "./adaptive-delivery.mjs";
@@ -22,6 +22,10 @@ import { createRequestProgressTracker, createRequestWaitBudget, mergeRequestProg
 import { createThreadRecoveryHandoff, recoveryPersistenceDiagnostics } from "./thread-recovery-handoff.mjs";
 import { createModelStreamFailureDiagnostics } from "./model-stream-failure-diagnostics.mjs";
 import { classifyModelFailure, isGenericTemporaryServerCode } from "./model-failure-policy.mjs";
+import { createCompactionResultCheck, evaluateStopOrReconciliationBoundary, genuineCompactionItem,
+  isCompactionResultItem, isDirtyModelConnectionFault, isExecutableModelToolItem, isReadOnlyModelToolProgress,
+  modelEventCommitsClientOutput, modelResponseEffect,
+  requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 import { createModelOperationLedger } from "./model-operation-ledger.mjs";
 import { normalizeInputItemMetadataForComparison } from "./model-input-comparison.mjs";
 import { attachNativeResponsesBridge } from "./native-responses-ws-bridge.mjs";
@@ -192,9 +196,8 @@ function successfulUnaryJson(body, observation = null, onCompletedEvent = null) 
     if (!value || typeof value !== "object" || Array.isArray(value)) return false;
     if (value.error || value.response?.error || value.status !== undefined && value.status !== "completed") return false;
     if (!Array.isArray(value.output)) return false;
-    const compactions = value.output.filter(item => item?.type === "compaction");
-    const successful = compactions.length === 1 && typeof compactions[0].encrypted_content === "string"
-      && compactions[0].encrypted_content.length > 0;
+    const compactions = value.output.filter(isCompactionResultItem);
+    const successful = compactions.length === 1 && genuineCompactionItem(compactions[0]);
     if (successful) onCompletedEvent?.({ type: "response.completed", response: { ...value, status: "completed" } });
     return successful;
   } catch {
@@ -203,8 +206,7 @@ function successfulUnaryJson(body, observation = null, onCompletedEvent = null) 
 }
 
 function isToolResponseItem(item) {
-  const type = typeof item?.type === "string" ? item.type : "";
-  return Boolean(type) && type !== "message" && type !== "reasoning" && !COMPACTION_CONTROL_TYPES.has(type);
+  return isExecutableModelToolItem(item);
 }
 
 function eventPayloadHasContent(event) {
@@ -233,36 +235,6 @@ function isResponsesProtocolType(type) {
 export function isMeaningfulResponsesSseFrame(frame) {
   const parsed = parseSseFrame(frame);
   return parsed.event ? eventPayloadHasContent(parsed.event) : false;
-}
-
-const SAFE_LOCAL_SSE_ITEM_TYPES = new Set([
-  "reasoning", "message", "function_call", "custom_tool_call",
-  ...COMPACTION_CONTROL_TYPES,
-]);
-const SAFE_LOCAL_SSE_RESPONSE_EVENTS = new Set([
-  "response.created", "response.in_progress", "response.queued",
-  "response.completed", "response.failed", "response.incomplete",
-  "response.output_item.added", "response.output_item.done",
-  "response.content_part.added", "response.content_part.done",
-  "response.output_text.delta", "response.output_text.done",
-  "response.refusal.delta", "response.refusal.done",
-  "response.reasoning_text.delta", "response.reasoning_text.done",
-  "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
-  "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
-  "response.function_call_arguments.delta", "response.function_call_arguments.done",
-  "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
-  "response.interrupt.accepted", "response.output_item.interrupted",
-]);
-function isNonLocalSseSideEffectEvent(event, compactionProgress) {
-  if (!event || typeof event !== "object") return false;
-  if (event.item && typeof event.item === "object" && !SAFE_LOCAL_SSE_ITEM_TYPES.has(event.item.type)) return true;
-  const type = typeof event.type === "string" ? event.type : "";
-  if (type.startsWith("response.") && !SAFE_LOCAL_SSE_RESPONSE_EVENTS.has(type)
-    && !/(?:^|\.)(?:metadata|rate_limits?)$/u.test(type) && !compactionProgress) return true;
-  if (event.response?.output !== undefined && event.response?.output !== null) {
-    if (!Array.isArray(event.response.output) || event.response.output.some(item => item && !SAFE_LOCAL_SSE_ITEM_TYPES.has(item.type))) return true;
-  }
-  return false;
 }
 
 function isToolEvent(event) {
@@ -531,9 +503,17 @@ function directHttpConnected(targetUrl, diagnostics) {
     || (targetUrl.protocol === "https:" ? diagnostics.tlsObserved : diagnostics.connectionObserved);
 }
 
-function directHttpReconciliationRequired(outcome, policy, connected, transmission, terminalObserved = false) {
-  return connected && outcome.kind !== "completed" && !terminalObserved && policy.category !== "safety"
-    && !["not_started", "not_sent"].includes(transmission) && !["rejected", "not_sent"].includes(policy.acceptance);
+function directHttpReconciliationRequired(outcome, policy, connected, transmission,
+  { requestEffectsPossible = true, visibleOutput, executableToolDelivered, hostedExecution } = {}) {
+  return evaluateStopOrReconciliationBoundary({
+    completed: outcome.kind === "completed",
+    visibleOutput,
+    executableToolDelivered,
+    hostedExecution,
+    possibleExternalEffects: connected && requestEffectsPossible,
+    acceptance: policy.acceptance,
+    transmission,
+  }).requiresReconciliation;
 }
 
 function executeTurnAttempt(options) {
@@ -575,7 +555,7 @@ function executeTurnAttempt(options) {
     const startedAt = Date.now();
     requestState.terminalFailureEvent = null;
     const waitBudget = compactionRequest ? null : createRequestWaitBudget({ startedAt, uploadAllowanceMs,
-      waitLimitMs: Math.min(consecutiveWaitLimitMs, adaptiveWaitLimitMs) });
+      waitLimitMs: Math.min(consecutiveWaitLimitMs, adaptiveWaitLimitMs), previous: priorWaitState });
     const progressTracker = createRequestProgressTracker(priorWaitState?.progressIdentityState, `attempt-${nativeAttempt ?? startedAt}`);
     const adaptive = compactionRequest ? null : adaptiveRegistry?.begin({ key: adaptiveKey, startedAt, firstProgressTimeoutMs,
       waitLimitMs: adaptiveWaitLimitMs, waitBudget, uploadAllowanceMs, upstreamIdleTimeoutMs,
@@ -597,6 +577,11 @@ function executeTurnAttempt(options) {
     let sawSubstantiveWork = false;
     let sawExecutableToolDone = false;
     let sawCompaction = compactionRequest;
+    const compactionResult = compactionRequest ? createCompactionResultCheck() : null;
+    let establishedResponseId;
+    let visibleOutputWritten = false;
+    let stagedStart = [];
+    let stagedStartBytes = 0;
     let sawHostedTool = false;
     let sawNonLocalSideEffect = false;
     const toolItemTypes = new Set();
@@ -691,13 +676,23 @@ function executeTurnAttempt(options) {
         responseStarted: !localRejection && modelResponseStarted,
         terminalOutcome: localRejection ? undefined : upstream.terminalOutcome,
         terminalEvidence: localRejection ? undefined : upstream.terminalEvidence,
-        progressObserved: lastProgressAt !== null,
+         progressObserved: options.deferEmptyResponseStart
+           ? visibleOutputWritten || deliveredExecutableToolDone || sawNonLocalSideEffect : lastProgressAt !== null,
         toolDelivered: deliveredExecutableToolDone,
         cancelled: outcome.kind === "cancelled",
       });
-      const policy = outcome.reason === "COMPACTION_CONTROL_TIMEOUT" ? { ...failurePolicy, retryable: false } : failurePolicy;
-       const directHttpDeliveryUnresolved = !localRejection
-         && directHttpReconciliationRequired(outcome, policy, httpConnected, transmission, Boolean(terminalFailure));
+      const policy = outcome.reason === "COMPACTION_CONTROL_TIMEOUT" || outcome.reason === "ADAPTIVE_WAIT_LIMIT"
+        ? { ...failurePolicy, retryable: false }
+        : outcome.reason === "ADAPTIVE_UPSTREAM_IDLE_TIMEOUT"
+          ? { ...failurePolicy, category: "temporary", retryable: true }
+          : failurePolicy;
+       const directHttpDeliveryUnresolved = !upstreamClient && !localRejection
+         && directHttpReconciliationRequired(outcome, policy, httpConnected, transmission, {
+           requestEffectsPossible: options.requestEffectsPossible,
+           visibleOutput: visibleOutputWritten && outcome.kind !== "cancelled",
+           executableToolDelivered: deliveredExecutableToolDone,
+           hostedExecution: sawNonLocalSideEffect,
+         });
        resolve({ ...outcome, phase, endCause, policy, httpStatus: upstreamStatusCode,
          ...(!upstreamClient && upstreamResponse && !terminalFailure && QUIET_HTTP_REJECTION_STATUSES.has(upstreamStatusCode)
            ? { observedHttpRejectionStatus: upstreamStatusCode } : {}),
@@ -712,7 +707,7 @@ function executeTurnAttempt(options) {
         elapsedMs: Date.now() - startedAt, uploadAllowanceMs, firstProgressDelayMs: waitBudget?.firstProgressDelayMs() ?? null,
         ...(!sawCompaction ? { ...waitBudget?.snapshot(Date.now()), progressIdentityState: progressTracker.snapshot() } : {}),
         progressObserved: lastProgressAt !== null,
-        deliveredResponseCreated, deliveredCompactionOutput,
+        deliveredResponseCreated, deliveredCompactionOutput, visibleOutputWritten,
         frames, sawContent, sawReplayUnsafeContent, sawSubstantiveWork, sawExecutableToolDone, deliveredExecutableToolDone, holdingToolDone, preparationPending: preparation.active(), sawTool, sawCompaction, sawHostedTool, sawNonLocalSideEffect, toolItemTypes: [...toolItemTypes], toolNames: [...toolNames] });
     };
     const abortWith = (reason) => {
@@ -720,7 +715,8 @@ function executeTurnAttempt(options) {
       upstream.destroy(Object.assign(new Error(reason), { code: reason }));
       const category = reason === "TOOL_PREPARATION_TIMEOUT" ? "tool_preparation"
         : reason === "TOOL_COMPLETION_TIMEOUT" ? "tool_completion" : null;
-      finish({ kind: reason.startsWith("ADAPTIVE_") ? "adaptive_wait_timeout" : category ? "local_phase_timeout" : "retryable_failure", reason, origin: /TIMEOUT$/u.test(reason) ? "local_timer" : "local_limit",
+      finish({ kind: reason.startsWith("ADAPTIVE_") ? "adaptive_wait_timeout" : category ? "local_phase_timeout" : "retryable_failure", reason,
+        origin: isDirtyModelConnectionFault(reason) ? "upstream_transport" : /TIMEOUT$/u.test(reason) ? "local_timer" : "local_limit",
         ...(category || /TIMEOUT$/u.test(reason) ? { failure: { category: category ?? "local_timer" } } : {}), upstreamHeaders });
     };
     const noteCustomToolInputProgress = (type, now) => {
@@ -812,16 +808,15 @@ function executeTurnAttempt(options) {
       }, timeoutMs);
       timer.unref?.();
     };
-    const writeWire = (wire) => {
+    const writeFrame = (wire, deliveredEvent = parseSseFrame(wire).event) => {
       if (adaptiveDeadlineExpired()) return false;
       if (downstream.destroyed || downstream.writableEnded) {
         cancelDownstream();
         return false;
       }
-      const deliveredEvent = parseSseFrame(wire).event;
       if (deliveredEvent?.type === "response.output_item.done") options.onToolDone?.(deliveredEvent.item);
       ensureSseHead(downstream, upstreamHeaders);
-      if (!downstream.write(wire)) {
+      if (!downstream.write(wire) && !waitingForDrain) {
         waitingForDrain = true;
         upstreamResponse?.pause();
         downstream.once("drain", resumeAfterDrain);
@@ -835,12 +830,29 @@ function executeTurnAttempt(options) {
       }
       if (sawCompaction && compactionOutputWasDelivered(deliveredEvent)) deliveredCompactionOutput = true;
       if (isExecutableToolDone(deliveredEvent)) deliveredExecutableToolDone = true;
+      if (modelEventCommitsClientOutput(deliveredEvent)) {
+        visibleOutputWritten = true;
+        upstream.noteOutputPublished?.();
+      }
       requestState.recovery.markDelivered(deliveredEvent);
       return true;
     };
+    const writeWire = wire => {
+      const event = parseSseFrame(wire).event;
+      if (stagedStart.length && (event?.response || event?.response_id || isResponsesProtocolType(event?.type ?? ""))) {
+        const pending = stagedStart;
+        stagedStart = [];
+        stagedStartBytes = 0;
+        for (const entry of pending) {
+          requestState.recovery.observe(entry.event);
+          if (!writeFrame(entry.wire, entry.event)) return false;
+        }
+      }
+      return writeFrame(wire, event);
+    };
     const holdToolWire = (wire) => {
       heldBytes += Buffer.byteLength(wire, "utf8");
-      if (heldBytes > maxBufferedResponseBytes) {
+      if (heldBytes + stagedStartBytes > maxBufferedResponseBytes) {
         abortWith("TOOL_BUFFER_LIMIT");
         return false;
       }
@@ -1049,6 +1061,27 @@ function executeTurnAttempt(options) {
         const parsed = parseSseFrame(frame);
         const event = parsed.event;
         const type = parsed.type;
+        const compactionProgress = isCompactionProgressEvent(event);
+        const boundInterruptFailure = event && upstream.isBoundInterruptFailure?.(event) === true;
+        const effect = event ? modelResponseEffect(event, { compactionProgress, control: boundInterruptFailure, establishedResponseId }) : null;
+        if (effect?.hostedExecution) sawNonLocalSideEffect = sawHostedTool = true;
+        if (effect?.invalidFrame && !["error", "response.failed", "response.incomplete"].includes(type)
+          || advertisedResponsesSse && !event && !parsed.doneMarker && /^data:[ \t]*\S/mu.test(frame)) {
+          return abortWith("SSE_INVALID_RESPONSE_EVENT");
+        }
+        if (effect?.opaqueControl) return;
+        const nestedResponseId = event?.response?.id;
+        const topResponseId = event?.response_id;
+        if (nestedResponseId !== undefined && topResponseId !== undefined && nestedResponseId !== topResponseId
+          || establishedResponseId && (nestedResponseId ?? topResponseId) != null
+            && (nestedResponseId ?? topResponseId) !== establishedResponseId) return abortWith("SSE_INVALID_RESPONSE_EVENT");
+        if (type === "response.created" && typeof nestedResponseId === "string" && nestedResponseId) {
+          establishedResponseId = nestedResponseId;
+        }
+        compactionResult?.observe(event);
+        if (compactionResult && type === "response.completed" && !compactionResult.completed(event)) {
+          return abortWith("SSE_INVALID_RESPONSE_EVENT");
+        }
         if (requestState.internalMemory && type === "response.completed" && Array.isArray(event?.response?.output)) {
           requestState.internalMemoryToolOutput = event.response.output.some(item => ["function_call", "custom_tool_call", "local_shell_call",
             "computer_call", "mcp_call", "tool_search_call"].includes(item?.type));
@@ -1062,17 +1095,26 @@ function executeTurnAttempt(options) {
         lastFrameType = type ?? (parsed.doneMarker ? "[DONE]" : null);
         adaptive?.observe(event, currentChunkAt ?? now);
         if (isResponsesProtocolType(type ?? "")) sawResponsesProtocol = true;
-        requestState.recovery.observe(event);
+        const readOnlyToolProgress = isReadOnlyModelToolProgress(event);
+        const stageStart = options.deferEmptyResponseStart && !deliveredResponseCreated && !visibleOutputWritten && !holdingToolDone
+          && !sawNonLocalSideEffect && (compactionProgress || readOnlyToolProgress || isNativeReasoningProgressEvent(event)
+            || ["response.created", "response.in_progress", "response.queued"].includes(type)
+              && !compactionOutputWasDelivered(event) && !event?.error && !event?.response?.error);
+        if (stageStart) {
+          stagedStartBytes += Buffer.byteLength(wire);
+          if (stagedStartBytes > maxBufferedResponseBytes) return abortWith("SSE_FRAME_LIMIT");
+          stagedStart.push({ wire, event });
+        } else requestState.recovery.observe(event);
         const contextControlFunction = event?.item?.type === "function_call" && CONTEXT_CONTROL_FUNCTION_NAMES.has(event.item.name);
         const preparationWasActive = preparation.active();
         preparation.observe(event, now);
         if (!sawCompaction && (preparationWasActive || preparation.active())) {
           armTimer(Math.max(0, normalDeadline - now), normalReason, true);
         }
-        const compactionProgress = isCompactionProgressEvent(event);
         const startedCompaction = !sawCompaction && (compactionProgress || COMPACTION_CONTROL_TYPES.has(event?.item?.type));
         if (startedCompaction) {
           sawCompaction = true;
+          requestState.compactionObserved = true;
           onEvent({ type: "compaction_control_passthrough", itemType: event.item?.type ?? "compaction", functionName: null, timeoutMs: compactionAttemptTimeoutMs });
         }
         if (startedCompaction || compactionProgress) armTimer(Math.max(0, startedAt + compactionAttemptTimeoutMs - now), "COMPACTION_CONTROL_TIMEOUT");
@@ -1093,8 +1135,15 @@ function executeTurnAttempt(options) {
             : !holdingToolDone && isRetrySafeReasoningProgress(event, completedReasoningProgress) ? reasoningProgressIdleTimeoutMs : progressIdleTimeoutMs;
           armTimer(progressTimeoutMs, "PROGRESS_IDLE_TIMEOUT");
         }
+        if (stageStart) {
+          if (!sawCompaction && readOnlyToolProgress && freshProgressEvent) {
+            lastProgressAt = now;
+            lastProgressType = type;
+            armTimer(progressIdleTimeoutMs, "PROGRESS_IDLE_TIMEOUT");
+          }
+          return;
+        }
         if (eventHasSubstantiveWork(event)) sawSubstantiveWork = true;
-        if (upstream.isBoundInterruptFailure?.(event) !== true && isNonLocalSseSideEffectEvent(event, compactionProgress)) sawNonLocalSideEffect = true;
         if (["function_call", "custom_tool_call", "local_shell_call"].includes(event?.item?.type)
           || /^response\.(?:function_call_arguments|custom_tool_call_input|local_shell_call)\./u.test(type ?? "")) sawLocalTool = true;
         if (isToolEvent(event)) {
@@ -1109,9 +1158,6 @@ function executeTurnAttempt(options) {
           }
           if (event.item?.type) {
             toolItemTypes.add(event.item.type);
-            if (!["function_call", "custom_tool_call", "local_shell_call"].includes(event.item.type)) sawHostedTool = true;
-          } else if (!/^response\.(?:function_call_arguments|custom_tool_call_input|local_shell_call)/u.test(type ?? "")) {
-            sawHostedTool = true;
           }
         }
         if (type === "response.failed" || type === "response.incomplete" || type === "error") {
@@ -1185,6 +1231,7 @@ function executeTurnAttempt(options) {
         },
         onError: (error) => {
           if (settled || requestState.cancelled) return;
+          if (error.code === "SSE_FRAME_LIMIT") return abortWith(error.code);
           finish({ kind: "retryable_failure", reason: error.code ?? "SSE_PARSE_ERROR", upstreamHeaders });
           upstreamResponse?.destroy();
           upstream.destroy();
@@ -1276,28 +1323,38 @@ function executeTurnAttempt(options) {
 }
 
 function analyzeBufferedSse(body, observation = null, onCompletedEvent = null) {
-  let sawCompleted = false;
   let sawResponsesProtocol = false;
-  let compactionItems = 0;
+  let terminal;
+  let invalidFrame = false;
+  let hostedExecution = false;
   let failure = null;
+  const compactionResult = createCompactionResultCheck();
   const parser = createSseFrameParser((_wire, frame) => {
     const parsed = parseSseFrame(frame);
-    observation?.event(parsed.event);
-    if (isResponsesProtocolType(parsed.type ?? "")) sawResponsesProtocol = true;
-    if (parsed.type === "response.completed") {
-      sawCompleted = true;
-      onCompletedEvent?.(parsed.event);
+    const { event, type, doneMarker } = parsed;
+    const effect = event && modelResponseEffect(event, { compactionProgress: isCompactionProgressEvent(event) });
+    hostedExecution ||= effect?.hostedExecution === true;
+    observation?.event(event);
+    if (isResponsesProtocolType(type ?? "")) sawResponsesProtocol = true;
+    if (!event && !doneMarker && /^data:[ \t]*\S/mu.test(frame)
+      || effect?.invalidFrame
+      || terminal && event && type?.startsWith("response.")) invalidFrame = true;
+    compactionResult.observe(event);
+    if (type === "response.completed") {
+      if (!compactionResult.completed(event)) invalidFrame = true;
+      else terminal = event;
     }
-    if (parsed.type === "response.output_item.done" && parsed.event?.item?.type === "compaction") compactionItems += 1;
-    if (parsed.type === "response.failed" || parsed.type === "response.incomplete" || parsed.type === "error") {
-      const nextFailure = responseFailureDetails(parsed.event);
+    if (type === "response.failed" || type === "response.incomplete" || type === "error") {
+      const nextFailure = responseFailureDetails(event);
       if (!failure || (!["permanent", "usage_limit"].includes(failure.category)
         && ["permanent", "usage_limit"].includes(nextFailure.category))) failure = nextFailure;
     }
   });
   parser.push(body);
   parser.end();
-  return { sawCompleted, sawResponsesProtocol, compactionItems, failure };
+  const compactionComplete = Boolean(terminal && !failure && !invalidFrame);
+  if (compactionComplete) onCompletedEvent?.(terminal);
+  return { sawResponsesProtocol, compactionComplete, failure, invalidFrame, hostedExecution };
 }
 
 function replyPendingCompaction(response, acceptance) {
@@ -1333,13 +1390,12 @@ function executeBufferedCompactionAttempt(options) {
         statusCode: outcome.statusCode, code: outcome.failure?.code ?? outcome.reason,
         message: outcome.failure?.message,
         requestTransmissionState,
-        ...(source === "transport" && outcome.kind === "retryable_failure"
+        ...(outcome.kind === "retryable_failure"
           ? { progressObserved: false, toolDelivered: false } : {}),
         cancelled: outcome.kind === "cancelled",
       });
-      const requiresReconciliation = outcome.kind !== "cancelled"
-        && directHttpReconciliationRequired(outcome, classified, connected,
-          requestTransmissionState, outcome.upstreamTerminalObserved === true);
+      const requiresReconciliation = directHttpReconciliationRequired(outcome, classified, connected, requestTransmissionState,
+        { requestEffectsPossible: options.requestEffectsPossible, hostedExecution: outcome.hostedExecution });
       const policy = requiresReconciliation ? { ...classified, retryable: false } : classified;
       resolve({ ...outcome, policy, requestTransmissionState, requiresReconciliation,
         elapsedMs: Date.now() - startedAt, failureDiagnostics: diagnostics });
@@ -1410,14 +1466,15 @@ function executeBufferedCompactionAttempt(options) {
             body: responseBody,
           });
         }
-        if (!analysis.failure && analysis.sawCompleted && analysis.compactionItems === 1) {
+        if (analysis.compactionComplete) {
           return finish({ kind: "completed", statusCode, statusMessage: response.statusMessage, headers: response.headers, body: responseBody });
         }
         const permanent = analysis.failure?.category === "usage_limit" || analysis.failure?.category === "permanent";
         return finish({
           kind: permanent ? "permanent_failure" : "retryable_failure",
-          reason: analysis.failure?.code ?? "COMPACTION_INCOMPLETE",
+          reason: analysis.failure?.code ?? (analysis.invalidFrame ? "SSE_INVALID_RESPONSE_EVENT" : "COMPACTION_INCOMPLETE"),
           failure: analysis.failure,
+          hostedExecution: analysis.hostedExecution,
           upstreamTerminalObserved: Boolean(analysis.failure),
           statusCode,
           statusMessage: response.statusMessage,
@@ -1732,13 +1789,16 @@ export function createCodexModelStreamProxy(options = {}) {
       const compactionRequest = context.kind === "compaction";
       if (compactionRequest && compactionTransport(targetUrl, inspected, request.headers) !== "sampling_sse") {
         outcome = await executeBufferedCompactionAttempt({ requestBody, headers: request.headers, method: request.method, targetUrl,
+          requestEffectsPossible: true,
           beforeUpstreamRequest: flushRecoveryPending,
           timeoutMs: compactionAttemptTimeoutMs, maxBufferedResponseBytes, requestState: state, onEvent: emit });
         settle(outcome);
-        if (!state.cancelled) {
+        if (!state.cancelled && outcome.kind === "completed") {
           writeHeadOnce(response, outcome.statusCode ?? 502, outcome.statusMessage, outcome.headers ?? {});
           response.end(outcome.body ?? Buffer.alloc(0));
-        }
+        } else if (!state.cancelled) internalFailure(response, { code: outcome.policy?.acceptance === "rejected"
+          ? "INTERNAL_MEMORY_UPSTREAM_REJECTED" : "INTERNAL_MEMORY_UPSTREAM_UNRESOLVED",
+        statusCode: outcome.statusCode >= 400 ? outcome.statusCode : 502 });
       } else {
         outcome = await executeTurnAttempt({ requestBody, downstream: response, headers: request.headers, method: request.method, targetUrl,
           beforeUpstreamRequest: flushRecoveryPending,
@@ -1936,20 +1996,21 @@ export function createCodexModelStreamProxy(options = {}) {
       stopResponseKeepalive();
       observation?.ended("failed");
       const omitNotice = QUIET_HTTP_REJECTION_STATUSES.has(details.quietHttpRejectionStatus);
-      const canCountEmptyIdle = identity.requestKind === "turn" && Boolean(key)
+      const hardFailure = evaluateStopOrReconciliationBoundary({ requiresRealCompaction:
+        identity.requestKind === "compaction" || requestState.compactionObserved || details.hardFailure }).terminalPresentation === "non_success";
+      const canCountEmptyIdle = !hardFailure && identity.requestKind === "turn" && Boolean(key)
         && !["safety_policy", "safety", "local_state"].includes(details.category);
       const emptyIdleCount = canCountEmptyIdle && !hasBusinessProgress(identity) ? recordEmptyIdleTurn(identity) : 0;
       const repeatedEmptyIdle = emptyIdleCount >= 3;
       const baseCode = repeatedEmptyIdle ? "proxy_repeated_empty_idle" : details.code ?? details.reason ?? "proxy_request_failed";
-      const code = identity.requestKind === "compaction" && !/compaction/iu.test(baseCode)
+      const code = hardFailure && !/compaction/iu.test(baseCode)
         ? `proxy_compaction_${baseCode}` : baseCode;
       const message = !omitNotice && repeatedEmptyIdle && details.code !== code && details.reason !== code
         ? `${notice}\n连续三个回合没有模型文本或已完成的工具工作，本回合已停止自动继续。` : notice;
       ensureSseHead(response, headers);
       if (key && !details.localRejection) waitTerminals.set(key, { notice: omitNotice ? undefined : message, reason: code,
-        category: details.category, acceptance: details.acceptance, credentialIdentity, updatedAt: Date.now(),
+        category: details.category, acceptance: details.acceptance, credentialIdentity, hardFailure, updatedAt: Date.now(),
         ...(omitNotice ? { quietHttpRejectionStatus: details.quietHttpRejectionStatus } : {}) });
-      const hardFailure = identity.requestKind === "compaction";
       response.end(hardFailure ? requestState.recovery.fail(code, message)
         : requestState.recovery.finish(message, requestState.terminalFailureEvent, { omitNotice }));
       if (hardFailure) counters.failed += 1;
@@ -2194,6 +2255,7 @@ export function createCodexModelStreamProxy(options = {}) {
       finally { bodyPreparations.delete(preparation); }
       requestBody = prepared.requestBody;
       const inspected = prepared.inspected;
+      const requestEffectsPossible = requestMayRunExternalEffects(inspected.payload, { sourceDocument: inspected.sourceDocument });
       if (prepared.sourceBased) request.headers["content-encoding"] = prepared.contentEncoding;
       if (prepared.sourceBased) emit({ type: "request_body_source_ready", encodedBytes: requestBody.bytes,
         decodedBytes: inspected.decodedBytes, nodeCount: inspected.nodeCount,
@@ -2283,6 +2345,7 @@ export function createCodexModelStreamProxy(options = {}) {
         emit({ type: "compaction_attempt_started", internalAttempt: 1, timeoutMs: compactionRemainingMs, classifiedTimeoutMs: compactionAttemptTimeoutMs });
         let outcome;
         let compactionRetryNumber = 0;
+        let invalidCompactionAttempts = 0;
         for (;;) {
           if (key) await operationLedger?.prepareSource(key, inspected.payload, attemptKey({ ...identity, requestKind: "turn" }));
           flushRecoveryPending();
@@ -2295,6 +2358,7 @@ export function createCodexModelStreamProxy(options = {}) {
           recordUpstreamAttemptStarted(serverAttempt, null, "http");
           outcome = await executeBufferedCompactionAttempt({
           beforeUpstreamRequest: flushRecoveryPending,
+          requestEffectsPossible,
           requestBody,
           headers: request.headers,
           method: request.method,
@@ -2312,7 +2376,11 @@ export function createCodexModelStreamProxy(options = {}) {
               emit({ type: "compaction_continuity_recorded" });
             }
           } else if (key) operationLedger?.settle(key, outcome);
-          if (!managedRecovery || requestState.cancelled || outcome.kind === "completed" || !outcome.policy?.retryable) break;
+          const invalidFrame = isDirtyModelConnectionFault(outcome.reason);
+          if (invalidFrame) invalidCompactionAttempts += 1;
+          if (!evaluateStopOrReconciliationBoundary({ completed: outcome.kind === "completed",
+            existingProtection: outcome.requiresReconciliation, cancelled: requestState.cancelled,
+            retryable: managedRecovery && outcome.policy?.retryable, retryExhausted: invalidCompactionAttempts >= 3 }).canRetry) break;
           compactionRetryNumber += 1;
           const delayMs = Math.min(60_000, managedRetryBaseMs * 2 ** Math.min(6, compactionRetryNumber - 1));
           const action = await waitForRecovery({ delayMs, reason: outcome.policy.reasonCode,
@@ -2341,25 +2409,28 @@ export function createCodexModelStreamProxy(options = {}) {
         }
         const preserveUpstreamError = outcome?.kind === "permanent_failure"
           || ["authentication", "quota", "safety", "permanent", "payload_too_large"].includes(outcome.policy?.category);
-        if (preserveUpstreamError && key && outcome.kind !== "completed") {
-          const statusCode = outcome.statusCode >= 400 ? outcome.statusCode
-            : outcome.policy.category === "authentication" ? 401 : outcome.policy.category === "quota" ? 429 : 400;
-          waitTerminals.set(key, { notice: outcome.failure?.message ?? "Compaction request failed.",
-            reason: outcome.policy.reasonCode, category: outcome.policy.category, acceptance: outcome.policy.acceptance,
-            credentialIdentity, updatedAt: Date.now(), httpFailure: { statusCode,
-              headers: typeof outcome.headers?.["www-authenticate"] === "string"
-                ? { "www-authenticate": outcome.headers["www-authenticate"].slice(0, 2048) } : {},
-              error: { code: outcome.policy.reasonCode, type: outcome.policy.reasonCode,
-                message: outcome.failure?.message ?? "Compaction request failed." } } });
-        }
-        if (outcome?.kind === "completed" || preserveUpstreamError) {
+        if (outcome?.kind === "completed") {
           writeHeadOnce(response, outcome.statusCode ?? 502, outcome.statusMessage, outcome.headers ?? {});
           response.end(outcome.body ?? Buffer.alloc(0));
-          if (outcome.kind === "completed") {
-            counters.completed += 1;
-            counters.actualCompletions += 1;
-          }
-          else counters.failed += 1;
+          counters.completed += 1;
+          counters.actualCompletions += 1;
+          return;
+        }
+        if (preserveUpstreamError) {
+          const statusCode = outcome.statusCode >= 400 ? outcome.statusCode
+            : outcome.policy.category === "authentication" ? 401 : outcome.policy.category === "quota" ? 429 : 400;
+          const message = outcome.policy.category === "authentication" ? "压缩请求认证失败，请刷新认证后再试。"
+            : outcome.policy.category === "quota" ? USAGE_LIMIT_NOTICE
+              : "这次压缩没有完成，原有上下文未替换。";
+          const headers = statusCode === 401 && /^Bearer\b/iu.test(outcome.headers?.["www-authenticate"] ?? "")
+            ? { "www-authenticate": "Bearer" } : {};
+          const error = { code: outcome.policy.reasonCode, type: outcome.policy.reasonCode, message };
+          if (key) waitTerminals.set(key, { notice: message,
+            reason: outcome.policy.reasonCode, category: outcome.policy.category, acceptance: outcome.policy.acceptance,
+            credentialIdentity, updatedAt: Date.now(), httpFailure: { statusCode, headers, error } });
+          response.writeHead(statusCode, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers });
+          response.end(JSON.stringify({ error }));
+          counters.failed += 1;
           return;
         }
         response.writeHead(502, {
@@ -2408,7 +2479,8 @@ export function createCodexModelStreamProxy(options = {}) {
       emit({ type: "turn_attempt_started", attemptNumber, maxConsecutiveAttempts, finalAttempt, untrackedIdentity: !key,
         firstProgressTimeoutMs: attemptFirstProgressTimeoutMs, uploadAllowanceMs,
         firstProgressDeadlineMs: compactionRequest ? compactionAttemptTimeoutMs : uploadAllowanceMs + attemptFirstProgressTimeoutMs,
-        firstProgressRetryProbe, waitBudgetRemainingMs: compactionRequest ? null : serverWaitLimitMs,
+        firstProgressRetryProbe, waitBudgetRemainingMs: compactionRequest ? null
+          : Math.max(0, serverWaitLimitMs - (prior?.waitBudgetSpentMs ?? 0)),
         progressIdleTimeoutMs,
         reasoningProgressIdleTimeoutMs,
         toolInputProgressIdleTimeoutMs: attemptToolInputProgressIdleTimeoutMs, progressRetryProbe });
@@ -2416,10 +2488,12 @@ export function createCodexModelStreamProxy(options = {}) {
       let managedRetryNumber = 0;
       let serverAttempt = 0;
       let websocketAttempts = 0;
+      let invalidResponseAttempts = 0;
+      let chainWaitState = prior ?? {};
       const ordinaryGeneratingRequest = identity.requestKind === "turn" && !compactionRequest
         && !hasRequestCompactionTrigger(inspected.payload) && inspected.payload?.generate !== false;
       const fullCapacityPayload = ordinaryGeneratingRequest && inspected.payload?.previous_response_id == null
-        && inspected.payload?.store !== true ? inspected.payload : null;
+        && !requestEffectsPossible ? inspected.payload : null;
       const capacityBlocked = !prepared.sourceBased && fullCapacityPayload && await websocketCapacity.blocked(identity.threadId, fullCapacityPayload,
         { signal: requestState.inspectionAbort.signal });
       let forceHttp = prepared.sourceBased || capacityBlocked
@@ -2441,12 +2515,15 @@ export function createCodexModelStreamProxy(options = {}) {
           && (!inspected.hasImages || options.incrementalImagesEnabled === true)
           ? incrementalTransport.createRequestClient({ sessionKey: identity.threadId, turnId: identity.turnId, operationId: requestId,
             retryWithoutOutput: managedRetryNumber > 0,
+            recoverCleanConnection: managedRecovery && ordinaryGeneratingRequest,
+            trackOutputAtEgress: managedRecovery && ordinaryGeneratingRequest,
             payload: inspected.payload, url: incrementalUpstreamUrl.href, headers: websocketHeaders,
             onPreparationProgress: (progress) => requestState.onPreparationProgress?.(progress),
             onPacketSending: (progress) => requestState.onPacketSending?.(progress),
             onUploadProgress: (progress) => requestState.onUploadProgress?.(progress),
-            onDrainReconciliationRequired: ({ reason } = {}) => {
-              if (key) { try { operationLedger?.markUnresolvedReconciliation?.(key, { acceptance: "accepted", reason: reason ?? "drain_side_effect_observed" }); } catch {} }
+            onDrainReconciliationRequired: ({ reason, boundary } = {}) => {
+              if (key) { try { operationLedger?.markUnresolvedReconciliation?.(key, { acceptance: "accepted",
+                reason: reason ?? "drain_side_effect_observed", boundary }); } catch {} }
             } }) : null;
         if (upstreamClient) websocketAttempts += 1;
         serverAttempt += 1;
@@ -2457,6 +2534,7 @@ export function createCodexModelStreamProxy(options = {}) {
         beforeUpstreamRequest: flushRecoveryPending,
         onToolDone: item => { if (key) operationLedger?.recordTool(key, item); },
         requestBody,
+        requestEffectsPossible,
         downstream: response,
         headers: upstreamClient ? websocketHeaders : request.headers,
         method: request.method,
@@ -2474,7 +2552,7 @@ export function createCodexModelStreamProxy(options = {}) {
         adaptiveKey: identity.requestKind === "turn" ? deliveryProfileKey(request.headers, inspected, upstreamOrigin.origin) : null,
         adaptiveWaitLimitMs,
         consecutiveWaitLimitMs: serverWaitLimitMs,
-        priorWaitState: prior,
+        priorWaitState: chainWaitState,
         uploadAllowanceMs,
         uploadAllowanceMsPerMiB,
         maxUploadAllowanceMs,
@@ -2487,37 +2565,55 @@ export function createCodexModelStreamProxy(options = {}) {
         onEvent: emit,
         onSseReady: managedRecovery && identity.requestKind === "turn" && !compactionRequest ? startResponseKeepalive : undefined,
         requestState,
+        deferEmptyResponseStart: managedRecovery && !requestEffectsPossible && inspected.payload?.generate !== false,
         observation,
         nativeAttempt: attemptNumber,
         upstreamClient,
       });
+        if (!compactionRequest && !outcome.sawCompaction) chainWaitState = mergeRequestWaitState(chainWaitState, outcome);
         recordUpstreamAttemptFinished(outcome, { serverAttempt, nativeAttempt: attemptNumber, transport });
-        const replayWithoutOutput = !outcome.progressObserved && !outcome.sawReplayUnsafeContent
-          && !outcome.sawSubstantiveWork && !outcome.sawTool && !outcome.deliveredExecutableToolDone
-          && !outcome.sawHostedTool && (!outcome.sawCompaction || compactionRequest && outcome.frames === 0);
+        const replayWithoutOutput = !outcome.deliveredExecutableToolDone && !outcome.sawHostedTool
+          && !outcome.sawNonLocalSideEffect && !outcome.visibleOutputWritten && !outcome.deliveredCompactionOutput;
         const transportOperation = upstreamClient ? incrementalTransport?.getOperation?.(requestId) : null;
         const noIrreversibleEffects = !outcome.deliveredExecutableToolDone
           && !outcome.sawHostedTool
           && !outcome.sawNonLocalSideEffect
-          && inspected.payload?.store !== true
+          && !requestEffectsPossible
           && transportOperation?.recoveryReconciliationRequired !== true;
         const cancelledWithoutIrreversibleEffects = outcome.kind === "cancelled" && noIrreversibleEffects;
         const compactionDeadlineExpired = outcome.reason === "COMPACTION_CONTROL_TIMEOUT";
         const unfinishedCompactionTransient = compactionRequest && noIrreversibleEffects && !compactionDeadlineExpired
           && !outcome.deliveredCompactionOutput && !outcome.sawSubstantiveWork && !outcome.sawReplayUnsafeContent && !outcome.sawTool
           && ["temporary", "acceptance_unknown"].includes(outcome.policy?.category);
-        outcome.requiresReconciliation = outcome.kind !== "completed"
-          && !cancelledWithoutIrreversibleEffects
-          && !unfinishedCompactionTransient
-          && (outcome.transportReconciliationRequired === true || transportOperation?.requiresReconciliation === true);
-         if (outcome.requiresReconciliation) outcome.policy = { ...outcome.policy, retryable: false,
+        const dirtyResponse = isDirtyModelConnectionFault(outcome.reason);
+        if (dirtyResponse) invalidResponseAttempts += 1;
+        const boundary = evaluateStopOrReconciliationBoundary({
+          completed: outcome.kind === "completed",
+          existingProtection: !cancelledWithoutIrreversibleEffects && !unfinishedCompactionTransient
+            && (outcome.transportReconciliationRequired === true || transportOperation?.requiresReconciliation === true),
+          visibleOutput: outcome.kind !== "cancelled" && outcome.visibleOutputWritten,
+          executableToolDelivered: outcome.deliveredExecutableToolDone,
+          hostedExecution: outcome.sawNonLocalSideEffect || outcome.sawHostedTool,
+          possibleExternalEffects: !upstreamClient && requestEffectsPossible,
+          transmission: outcome.requestTransmissionState,
+          acceptance: outcome.policy?.acceptance,
+          cancelled: outcome.kind === "cancelled",
+          retryable: outcome.policy?.retryable,
+          retryExhausted: dirtyResponse && invalidResponseAttempts >= 3,
+        });
+        outcome.requiresReconciliation = boundary.requiresReconciliation;
+        if (outcome.requiresReconciliation) outcome.policy = { ...outcome.policy, retryable: false,
            acceptance: outcome.policy?.acceptance === "accepted" || [true, "accepted"].includes(outcome.transportAcceptance) ? "accepted" : "unknown" };
+        else if (dirtyResponse && !boundary.canRetry) {
+          outcome.policy = { ...outcome.policy, retryable: false };
+          outcome.recoveryExhausted = invalidResponseAttempts >= 3;
+        }
         const sameOperationReplay = replayWithoutOutput && !outcome.deliveredResponseCreated && !compactionDeadlineExpired
           && outcome.transportRetryWithoutOutput !== false
           && transportOperation?.canRetry !== false
           && !outcome.requiresReconciliation;
         outcome.nativeRecovery = !compactionRequest && !outcome.sawCompaction
-          && !outcome.requiresReconciliation
+          && !outcome.requiresReconciliation && (!dirtyResponse || boundary.canRetry)
           && ["temporary", "acceptance_unknown"].includes(outcome.policy?.category) && !sameOperationReplay;
         const prewarmOnlyDisconnect = upstreamClient && ordinaryGeneratingRequest
           && !outcome.requiresReconciliation && replayWithoutOutput && noIrreversibleEffects
@@ -2525,7 +2621,7 @@ export function createCodexModelStreamProxy(options = {}) {
         const fallbackPayload = upstreamClient && transportOperation?.prewarmOnlyDisconnected !== true && !outcome.requiresReconciliation
           && ["payload_too_large", "transport_capacity"].includes(outcome.policy?.category) && replayWithoutOutput;
         const fallbackCompatibility = upstreamClient && transportOperation?.prewarmOnlyDisconnected !== true
-          && !outcome.requiresReconciliation && replayWithoutOutput
+          && !outcome.requiresReconciliation && replayWithoutOutput && !outcome.sawTool && !outcome.sawExecutableToolDone
           && (outcome.policy?.httpCompatibilityFallback === true
             || incrementalTransport.getOperation?.(requestId)?.prewarmCompatibilityFallback === true);
         const fallbackPrewarm = prewarmOnlyDisconnect && Array.isArray(fullCapacityPayload?.input)
@@ -2607,6 +2703,10 @@ export function createCodexModelStreamProxy(options = {}) {
         kind: outcome.kind,
         phase: outcome.phase,
         endCause: outcome.endCause,
+        requiresReconciliation: outcome.requiresReconciliation,
+        acceptance: outcome.policy?.acceptance,
+        requestTransmissionState: outcome.requestTransmissionState,
+        requestEffectsPossible,
         failureDiagnostics: outcome.failureDiagnostics,
         contextPreparationHint: outcome.contextPreparationHint,
         reason: outcome.reason,
@@ -2656,16 +2756,22 @@ export function createCodexModelStreamProxy(options = {}) {
         return;
       }
       if (outcome.sawSubstantiveWork || outcome.deliveredExecutableToolDone) recordBusinessProgress(identity);
+      if (outcome.reason === "ADAPTIVE_WAIT_LIMIT" && !outcome.requiresReconciliation) {
+        finishAdaptiveWait(outcome.reason, outcome.upstreamHeaders);
+        return;
+      }
       const nativeRetryFallback = ["temporary", "acceptance_unknown"].includes(outcome.policy?.category)
-        && !outcome.requiresReconciliation && !outcome.sawCompaction && identity.requestKind !== "compaction";
-      if (outcome.policy && !outcome.policy.retryable && !nativeRetryFallback) {
+        && !outcome.requiresReconciliation && !outcome.recoveryExhausted && !outcome.sawCompaction && identity.requestKind !== "compaction";
+      const localWaitFailure = ["adaptive_wait_timeout", "local_phase_timeout"].includes(outcome.kind);
+      if (outcome.policy && !outcome.policy.retryable && !nativeRetryFallback && (!localWaitFailure || outcome.requiresReconciliation)) {
         stopResponseKeepalive();
         const policy = outcome.policy;
-        const unresolved = ["accepted", "unknown"].includes(policy.acceptance)
+        const unresolved = outcome.requiresReconciliation
           && !["authentication", "quota", "safety", "permanent"].includes(policy.category);
         const notice = unresolved
           ? "上游是否完成了本次请求仍待核对，已保留操作状态并停止自动重发，避免重复生成或执行工具。"
-          : policy.category === "authentication" ? "模型认证失败，请重新登录或刷新认证后继续。"
+          : outcome.recoveryExhausted ? "上游连接多次异常，已自动重连仍未恢复，已有信息已保留，请稍后继续。"
+            : policy.category === "authentication" ? "模型认证失败，请重新登录或刷新认证后继续。"
             : policy.category === "quota" ? USAGE_LIMIT_NOTICE
               : policy.category === "safety" ? safetyPolicyNotice(outcome.failure)
                 : permanentFailureNotice(outcome.failure);
@@ -3045,6 +3151,9 @@ export function createCodexModelStreamProxy(options = {}) {
           nativeEvent({ type: "native_http_attempt_started", operationId, attemptNumber, bytes });
           if (attemptNumber > 1) counters.retrySignals += 1;
           const outcome = await executeTurnAttempt({ requestBody, downstream, headers: httpHeaders, method: "POST",
+            requestEffectsPossible: requestMayRunExternalEffects(payload, {
+              sourceDocument: prepared?.sourceBased ? prepared.inspected.sourceDocument : undefined,
+            }),
             beforeUpstreamRequest: flushRecoveryPending, observeDirectHttpTransmission,
             targetUrl: new URL(pathname, upstreamOrigin), firstProgressTimeoutMs, progressIdleTimeoutMs,
             reasoningProgressIdleTimeoutMs, toolInputProgressIdleTimeoutMs: progressIdleTimeoutMs,
@@ -3132,7 +3241,7 @@ export function createCodexModelStreamProxy(options = {}) {
           throw Object.assign(new Error("Native request identity is missing"), { code: "NATIVE_WS_IDENTITY_REQUIRED" });
         }
         if (recoveryHandoff.blocked(identity.threadId)) {
-          throw Object.assign(new Error("Thread handoff is pending"), { code: "NATIVE_WS_HANDOFF_PENDING" });
+          throw Object.assign(new Error("Thread handoff is pending"), { code: "NATIVE_WS_HANDOFF_PENDING", httpStatus: 503 });
         }
         nativeRequestValidation = Object.freeze({ kind: "turn", threadId: identity.threadId,
           turnId: identity.turnId, operationId });
@@ -3178,8 +3287,9 @@ export function createCodexModelStreamProxy(options = {}) {
         if (context.internalMemory) internalMemory.settle(context.internalMemory, { kind, policy, progressObserved,
           requestStarted, deliveredExecutableToolDone, event, responseId: event?.response?.id });
         else {
-           const retainUnresolved = kind !== "completed" && requiresReconciliation === true
-            && ["accepted", "unknown"].includes(reconciliationAcceptance);
+           const retainUnresolved = evaluateStopOrReconciliationBoundary({ completed: kind === "completed",
+             existingProtection: kind !== "completed" && requiresReconciliation === true
+               && ["accepted", "unknown"].includes(reconciliationAcceptance) }).requiresReconciliation;
            const outcome = { kind: kind === "interrupted" && !retainUnresolved ? "completed" : kind,
             policy: retainUnresolved ? { ...policy, acceptance: reconciliationAcceptance, retryable: false } : policy,
             requiresReconciliation: retainUnresolved, deliveredExecutableToolDone, responseId: event?.response?.id };

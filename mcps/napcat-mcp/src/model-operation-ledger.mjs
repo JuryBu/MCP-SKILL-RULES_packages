@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { normalizeInputItemMetadataForComparison } from "./model-input-comparison.mjs";
 import { sourceInputProof } from "./source-input-proof.mjs";
+import { evaluateStopOrReconciliationBoundary } from "./model-stop-boundary.mjs";
 
 const validReason = value => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/u.test(value);
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -198,7 +199,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       const normalized = { phase: "unresolved", acceptance: entry.acceptance,
         reason: "previous_proxy_interrupted", updatedAt: entry.updatedAt,
         ...(entry.threadHash ? { threadHash: entry.threadHash } : {}),
-        ...(entry.requiresReconciliation === true ? { requiresReconciliation: true,
+        ...(entry.requiresReconciliation === true ? { requiresReconciliation: entry.requiresReconciliation,
           ...(entry.reconciliationProof || entry.continuation
             ? { reconciliationProof: clone(entry.reconciliationProof ?? entry.continuation) } : {}) }
           : entry.continuation ? { continuation: clone(entry.continuation) } : {}) };
@@ -333,6 +334,14 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
     recordTool(key, item) {
       const hash = operationHash(key);
       const previous = entries.get(hash);
+      if (previous && item?.type === "local_shell_call") {
+        if (!previous.requiresReconciliation) {
+          const { requiresReconciliation } = evaluateStopOrReconciliationBoundary({ executableToolDelivered: true });
+          entries.set(hash, { ...previous, requiresReconciliation, updatedAt: now() });
+          try { save(); } catch (error) { entries.set(hash, previous); throw error; }
+        }
+        return false;
+      }
       const receipt = toolReceipt(item);
       if (!previous?.continuation || !receipt) return false;
       if (previous.continuation.completedTools.some(value => value.callIdHash === receipt.callIdHash)
@@ -358,10 +367,13 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       const hasRecordedTools = Boolean(outcome.deliveredExecutableToolDone || currentEntry?.continuation?.tools?.length);
       const replayableWithoutTool = (outcome.kind === "cancelled" && !hasRecordedTools) || outcome.policy?.retryable === true
         || (["temporary", "acceptance_unknown"].includes(outcome.policy?.category) && !hasRecordedTools);
-      const requiresReconciliation = currentEntry.requiresReconciliation === true
-        || outcome.requiresReconciliation === true && ["accepted", "unknown"].includes(acceptance);
+      const { requiresReconciliation } = evaluateStopOrReconciliationBoundary({
+        completed: outcome.kind === "completed",
+        existingProtection: currentEntry.requiresReconciliation === true || outcome.requiresReconciliation === true,
+      });
       if (!requiresReconciliation && (outcome.localRejection || outcome.kind === "completed" || ["rejected", "not_sent"].includes(acceptance)
-        || outcome.policy?.terminalOutcome === "failed_no_output" || replayableWithoutTool)) {
+        || outcome.policy?.terminalOutcome === "failed_no_output" || outcome.requiresReconciliation === false && !hasRecordedTools
+        || replayableWithoutTool)) {
         const previous = entries.get(hash);
         const purged = [];
         const currentNow = now();
@@ -400,7 +412,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         reason: validReason(outcome.policy?.reasonCode) ? outcome.policy.reasonCode : "upstream_acceptance_unresolved",
         updatedAt: now() };
       if (requiresReconciliation) {
-        unresolved.requiresReconciliation = true;
+        unresolved.requiresReconciliation = requiresReconciliation;
         const proof = previous.reconciliationProof ?? previous.continuation;
         if (proof) unresolved.reconciliationProof = clone(proof);
         delete unresolved.continuation;
@@ -408,8 +420,8 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       entries.set(hash, unresolved);
       try { save(); } catch (error) { error.requestAccepted = acceptance; throw error; }
     },
-    markUnresolvedReconciliation(key, { acceptance = "accepted", reason = "drain_side_effect_observed" } = {}) {
-      if (typeof key !== "string" || !key) return false;
+    markUnresolvedReconciliation(key, { acceptance = "accepted", reason = "drain_side_effect_observed", boundary } = {}) {
+      if (typeof key !== "string" || !key || boundary?.requiresReconciliation !== true) return false;
       const hash = operationHash(key);
       const previous = entries.get(hash);
       const threadPart = key.split("\u0000")[0];
@@ -421,7 +433,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         acceptance: normalizedAcceptance,
         reason: validReason(reason) ? reason : "drain_side_effect_observed",
         updatedAt: now(),
-        requiresReconciliation: true,
+        requiresReconciliation: boundary.requiresReconciliation,
         ...(threadHash ? { threadHash } : {}),
         ...(proof ? { reconciliationProof: clone(proof) } : {}),
       };
@@ -457,7 +469,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         const previous = entries.get(key);
         const merged = { ...entry, acceptance: previous?.acceptance === "accepted" ? "accepted" : entry.acceptance };
         if (previous?.requiresReconciliation === true) {
-          merged.requiresReconciliation = true;
+          merged.requiresReconciliation = previous.requiresReconciliation;
           delete merged.continuation;
           if (previous.reconciliationProof) merged.reconciliationProof = clone(previous.reconciliationProof);
           else delete merged.reconciliationProof;

@@ -156,7 +156,7 @@ export function buildNetworkUpgradePayload(specification) {
     hashes[key] = digest(candidate);
   }
   for (const filename of ["incremental-responses-transport.mjs", "inner-cold-start-state.mjs", "inner-recovery-control-page.mjs",
-    "model-failure-policy.mjs", "model-operation-ledger.mjs", "model-recovery-notifications.mjs", "upload-allowance-policy.mjs"]) {
+    "model-failure-policy.mjs", "model-operation-ledger.mjs", "model-stop-boundary.mjs", "model-recovery-notifications.mjs", "upload-allowance-policy.mjs"]) {
     if (!files.has(`src/${filename}`)) fail("NETWORK_NEW_MODULE_MISSING");
   }
   const stateRoot = path.join(output, "candidate-state");

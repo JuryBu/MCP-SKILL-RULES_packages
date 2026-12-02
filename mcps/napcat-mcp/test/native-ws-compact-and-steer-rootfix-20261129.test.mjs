@@ -331,13 +331,18 @@ test("native compaction progress permits the same peer to reconnect past sixteen
 });
 
 for (const protection of ["embedded_item", "embedded_output", "unknown_field", "nested_agent_payload", "mistyped_stream_id", "store_requested"]) {
-  test(`compaction progress cannot relax replay protection for ${protection}`, async context => {
+  test(`malformed compaction progress is discarded without hiding committed work: ${protection}`, async context => {
     const metadata = { thread_id: `compact-native-progress-${protection}`, turn_id: "turn-1", request_kind: "compaction" };
     const state = await startWsProxyFixture(context, {
-      onUpstreamMessage({ socket, isInterrupt }) {
+      onUpstreamMessage({ socket, isInterrupt, callIndex }) {
         if (isInterrupt) return;
-        const responseId = `resp_progress_${protection}`;
+        const responseId = `resp_progress_${protection}_${callIndex}`;
         sendJson(socket, { type: "response.created", response: { id: responseId, status: "in_progress", output: [] } });
+        if (callIndex > 0) {
+          sendJson(socket, { type: "response.completed", response: { id: responseId, status: "completed",
+            output: [{ type: "compaction", id: "good-summary", encrypted_content: "actual-encrypted-fixture" }] } });
+          return;
+        }
         const event = { type: "response.compaction.compacting", sequence_number: 1, output_index: 0, item_id: "cmp-fixture" };
         if (protection === "embedded_item") event.item = { id: "tool-fixture", type: "mcp_call", status: "in_progress" };
         if (protection === "embedded_output") event.response = { id: responseId, output: [{ type: "message", content: "not progress" }] };
@@ -351,10 +356,14 @@ for (const protection of ["embedded_item", "embedded_output", "unknown_field", "
     const client = await state.connectNative(metadata);
     sendJson(client.socket, { type: "response.create", generate: true, model: "fixture-model", store: protection === "store_requested",
       input: [userMsg("history")], client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } });
-    await until(() => client.received.some(event => event.type === "error") && state.proxy.status().activeRequests === 0);
-    assert.equal(state.upstreamCalls.length, 1);
-    assert.equal(state.proxy.status().operationLedger.protectedOperations, 1);
-    assert.equal(client.received.some(event => event.type === "response.completed"), false);
+    await until(() => client.received.some(event => ["response.completed", "response.failed", "error"].includes(event.type))
+      && state.proxy.status().activeRequests === 0);
+    const blocked = protection === "embedded_item" || protection === "store_requested";
+    assert.equal(state.upstreamCalls.length, blocked ? 1 : 2);
+    assert.equal(state.proxy.status().operationLedger.protectedOperations, Number(blocked));
+    assert.equal(client.received.find(event => event.type === "response.completed")?.response.output[0]?.encrypted_content,
+      blocked ? undefined : "actual-encrypted-fixture");
+    assert.doesNotMatch(JSON.stringify(client.received), /not progress/u);
   });
 }
 
@@ -469,8 +478,9 @@ async function assertHttpWsCancellationCanSteer(context, automaticCompaction, { 
   });
 
   const first = state.postHttp({ model: "fixture-model", stream: true, input: [userMsg("initial prompt")] }, metadata);
-  const firstProgressType = automaticCompaction ? "response.compaction.compacting" : "response.in_progress";
-  await until(() => state.upstreamCalls.length === 1 && first.bodyText.includes(firstProgressType), 4000, "first request reached its expected progress frame");
+  await until(() => state.upstreamCalls.length === 1 && first.response
+    && (!automaticCompaction || state.events.some(event => event.type === "compaction_control_passthrough")),
+  4000, "first response is open before it delivers output");
 
   first.req.destroy();
   await first.done;
@@ -488,13 +498,7 @@ async function assertHttpWsCancellationCanSteer(context, automaticCompaction, { 
     sendJson(socket, interruptFailure(packet.response_id, { status: "in_progress", error: null, reason: null }));
     if (liveFailure === "disconnect") {
       socket.close(1012, "owned failure before terminal");
-      const result = await second.done;
-      assert.doesNotMatch(result.bodyText, /steer accepted cleanly/);
-      assert.equal(state.upstreamCalls.length, 1, "unknown old outcome must not release the queued steer");
-      assert.ok(state.proxy.status().operationLedger.protectedOperations >= 1);
-      return;
-    }
-    sendJson(socket, { type: "response.completed", response: { id: packet.response_id, status: "completed", output: [] } });
+    } else sendJson(socket, { type: "response.completed", response: { id: packet.response_id, status: "completed", output: [] } });
   }
   const secondResult = await second.done;
   assert.equal(secondResult.statusCode, 200);
@@ -503,7 +507,8 @@ async function assertHttpWsCancellationCanSteer(context, automaticCompaction, { 
   assert.doesNotMatch(secondResult.bodyText, /msg_proxy_|proxy_operation_recovery_protected|上游结果尚未核实|先前请求的恢复记录已保留/);
   assert.equal(state.upstreamCalls.length, 2);
   assert.equal(state.upstreamInterrupts.length, 1);
-  if (completionOvertakesInterrupt || liveFailure) {
+  if (liveFailure === "disconnect") assert.notEqual(state.upstreamCalls[1].socket, state.upstreamCalls[0].socket);
+  else if (completionOvertakesInterrupt || liveFailure) {
     assert.equal(state.upstreamCalls[1].socket, state.upstreamCalls[0].socket);
     assert.equal(state.upstreamCalls[1].packet.previous_response_id, "resp_steer_1");
     assert.doesNotMatch(secondResult.bodyText, /response\.(?:interrupt\.(?:failed|accepted)|output_item\.interrupted)/);
@@ -511,7 +516,7 @@ async function assertHttpWsCancellationCanSteer(context, automaticCompaction, { 
   assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
 }
 
-test("Case 3: HTTP + real incrementalTransport turn/steer cancel after response.created never locks ledger or emits proxy_operation_recovery_protected",
+test("Case 3: HTTP + real transport cancels an open response before any output and preserves steer",
   context => assertHttpWsCancellationCanSteer(context, false));
 
 test("HTTP-to-WebSocket can cancel an ordinary turn after automatic compaction progress without locking its ledger",
@@ -526,25 +531,31 @@ test("late interrupt acceptance after HTTP cancellation drain does not stop its 
 test("bound live interrupt failure waits for the real completion before releasing the HTTP steer", { timeout: 10000 },
   context => assertHttpWsCancellationCanSteer(context, false, { liveFailure: "complete" }));
 
-test("bound live interrupt failure then disconnect still protects the old outcome and queued HTTP steer", { timeout: 10000 },
+test("bound live interrupt failure then disconnect moves the queued HTTP steer to a new session", { timeout: 10000 },
   context => assertHttpWsCancellationCanSteer(context, false, { liveFailure: "disconnect" }));
 
 for (const scenario of [
   { name: "uses the genuine response completion", interruptSent: true, completion: true },
-  { name: "retains the guard on an unexpected upstream disconnect", interruptSent: true },
+  { name: "does not repost an explicitly interrupted empty response after a disconnect", interruptSent: true },
   { name: "does not lock the ledger on a clean client close with no work", interruptSent: true, clientClose: true },
   { name: "protects stored work even on a clean client close", interruptSent: true, clientClose: true, store: true },
   { name: "protects hosted tool work even on a clean client close", interruptSent: true, clientClose: true, hostedTool: true },
-  { name: "protects an unbound failure even on a clean client close", interruptSent: false, clientClose: true },
-  { name: "is not trusted by ID alone", interruptSent: false },
+  { name: "does not leave a lock if the client closes while an unbound control is rejected", interruptSent: false, clientClose: true },
+  { name: "rejects an unbound control and continues on a fresh connection", interruptSent: false },
 ]) {
   test(`native live interrupt failure ${scenario.name}`, async context => {
     const metadata = { thread_id: "native-live-feedback", turn_id: "native-live-feedback-turn", request_kind: "turn" };
     const responseId = "owned-live-interrupt-response";
     const state = await startWsProxyFixture(context, {
-      onUpstreamMessage({ socket, isInterrupt }) {
+      onUpstreamMessage({ socket, isInterrupt, callIndex }) {
         if (isInterrupt) sendJson(socket, interruptFailure(responseId, { status: "in_progress", error: null }));
-        else sendJson(socket, { type: "response.created", response: { id: responseId, status: "in_progress", output: [] } });
+        else {
+          const id = callIndex ? "fresh-live-response" : responseId;
+          sendJson(socket, { type: "response.created", response: { id, status: "in_progress", output: [] } });
+          if (callIndex) sendJson(socket, { type: "response.completed", response: { id, status: "completed",
+            output: [{ type: "message", id: "fresh-live-message", role: "assistant",
+              content: [{ type: "output_text", text: "real reply after discarding the control" }] }] } });
+        }
       },
     });
     const client = await state.connectNative(metadata);
@@ -552,8 +563,23 @@ for (const scenario of [
       input: [userMsg("active owned turn")], client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) } });
     await until(() => client.received.some(event => event.type === "response.created"));
     const socket = state.upstreamCalls[0].socket;
-    if (scenario.interruptSent) sendJson(client.socket, { type: "response.interrupt", response_id: responseId, mode: "discard_partial_items" });
-    else sendJson(socket, interruptFailure(responseId, { status: "in_progress", error: null }));
+    if (!scenario.interruptSent) {
+      sendJson(socket, interruptFailure(responseId, { status: "in_progress", error: null }));
+      if (scenario.clientClose) {
+        client.socket.close(1000, "fixture user cancelled");
+        await until(() => client.closeInfo?.code === 1000 && state.proxy.status().activeRequests === 0);
+        assert.equal(state.upstreamCalls.length, 1);
+      } else {
+        await until(() => client.received.some(event => event.type === "response.completed"));
+        assert.match(JSON.stringify(client.received), /real reply after discarding the control/u);
+        assert.equal(state.upstreamCalls.length, 2);
+        assert.notEqual(state.upstreamCalls[0].socket, state.upstreamCalls[1].socket);
+      }
+      assert.equal(client.received.some(event => event.type === "response.interrupt.failed"), false);
+      assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
+      return;
+    }
+    sendJson(client.socket, { type: "response.interrupt", response_id: responseId, mode: "discard_partial_items" });
     await until(() => client.received.some(event => event.type === "response.interrupt.failed"), 4000, "live control reaches the client");
     assert.equal(client.received.some(event => event.type === "response.completed"), false);
     assert.equal(state.upstreamInterrupts.length, Number(scenario.interruptSent));
@@ -575,7 +601,7 @@ for (const scenario of [
     if (scenario.clientClose) {
       if (scenario.hostedTool) {
         sendJson(socket, { type: "response.output_item.added", response_id: responseId, output_index: 0,
-          item: { type: "web_search_call", id: "owned-hosted-tool", status: "in_progress" } });
+          item: { type: "mcp_call", id: "owned-hosted-tool", status: "in_progress" } });
         await until(() => client.received.some(event => event.item?.id === "owned-hosted-tool"), 4000, "hosted tool is observed");
       }
       client.socket.close(1000, "owned client closed normally");
@@ -586,7 +612,7 @@ for (const scenario of [
         const original = state.transport.getOperation(operationId);
         assert.equal(original?.state, "cancelled");
         assert.equal(original.canRetry, false, "the original upstream operation cannot be replayed");
-        assert.equal(original.requiresReconciliation, true);
+        assert.equal(original.requiresReconciliation, Boolean(scenario.store || scenario.hostedTool));
       }
       assert.equal(state.upstreamCalls.length, 1);
       return;
@@ -594,12 +620,12 @@ for (const scenario of [
     socket.terminate();
     await until(() => state.events.some(event => event.type === "native_ws_failure_diagnostic"));
     const failure = state.events.find(event => event.type === "native_ws_failure_diagnostic");
-    assert.equal(failure.progressObserved, !scenario.interruptSent);
-    assert.equal(state.transport.getOperation(failure.operationId)?.recoveryReconciliationRequired, true);
+    assert.equal(failure.progressObserved, false);
+    assert.equal(state.transport.getOperation(failure.operationId)?.recoveryReconciliationRequired, false);
     assert.equal(state.transport.getOperation(failure.operationId)?.closeCode, 1006);
     await until(() => state.proxy.status().activeRequests === 0);
     assert.equal(state.upstreamCalls.length, 1);
-    assert.equal(state.proxy.status().operationLedger.protectedOperations, 1);
+    assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
   });
 }
 
@@ -675,7 +701,7 @@ test("Case 3b: concurrent steer claim preemption on real incrementalTransport su
   assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
 });
 
-test("Case 4: directHttp steer cancel after response.created releases ledger and successor succeeds", async context => {
+test("Case 4: direct HTTP cancels after accepting headers and before any output, then steer succeeds", async context => {
   const upstreamCalls = [];
   const sockets = new Set();
   const upstream = http.createServer((req, res) => {
@@ -714,6 +740,7 @@ test("Case 4: directHttp steer cancel after response.created releases ledger and
   const sendPost = input => {
     const raw = JSON.stringify({ model: "fixture-model", stream: true, input });
     let text = "";
+    let responseOpened = false;
     const req = http.request({
       hostname: "127.0.0.1",
       port: status.port,
@@ -724,6 +751,7 @@ test("Case 4: directHttp steer cancel after response.created releases ledger and
     const done = new Promise(resolve => {
       req.on("error", error => resolve({ error, text }));
       req.on("response", res => {
+        responseOpened = true;
         res.setEncoding("utf8");
         res.on("data", chunk => { text += chunk; });
         res.on("end", () => resolve({ statusCode: res.statusCode, text }));
@@ -731,11 +759,11 @@ test("Case 4: directHttp steer cancel after response.created releases ledger and
       });
     });
     req.end(raw);
-    return { req, done, get text() { return text; } };
+    return { req, done, get responseOpened() { return responseOpened; } };
   };
 
   const first = sendPost([userMsg("hello")]);
-  await until(() => upstreamCalls.length === 1 && first.text.includes("response.created"), 4000, "directHttp created");
+  await until(() => upstreamCalls.length === 1 && first.responseOpened, 4000, "direct HTTP headers arrive");
   first.req.destroy();
   await first.done;
   await until(() => proxy.status().activeRequests === 0, 4000, "directHttp cleaned");
@@ -891,8 +919,18 @@ for (const scenario of [
     await until(() => state.upstreamCalls.length >= 2 && state.proxy.status().activeRequests === 0, 4000, "successor settlement");
     assert.equal(state.upstreamInterrupts.length, Number(Boolean(scenario.interrupt)));
     const successorCalls = state.upstreamCalls.slice(1);
-    assert.ok(successorCalls.every(call => call.socket === state.upstreamCalls[0].socket));
     assert.equal(state.upstreamCalls[1].packet.previous_response_id, firstId);
+    if (!scenario.continued) {
+      assert.equal(successorCalls.length, 2);
+      assert.notEqual(successorCalls[1].socket, successorCalls[0].socket);
+      await until(() => client.received.slice(beforeSuccessor).some(event => event.type === "response.completed"));
+      const events = client.received.slice(beforeSuccessor);
+      assert.match(JSON.stringify(events), /successor reply completed/u);
+      assert.doesNotMatch(JSON.stringify(events), /owned old output|owned-tool|owned_unclassified_content|response\.interrupt\.failed/u);
+      assert.equal(state.proxy.status().operationLedger.protectedOperations, 0);
+      return;
+    }
+    assert.ok(successorCalls.every(call => call.socket === state.upstreamCalls[0].socket));
     if (scenario.warm) {
       assert.equal(successorCalls[0].packet.generate, false);
       assert.equal(successorCalls.filter(call => call.packet.generate !== false).length, 1);
@@ -918,10 +956,6 @@ for (const scenario of [
       assert.deepEqual(terminals.map(event => event.type), ["response.completed"]);
       assert.equal(terminals[0].response.output[0].content[0].text, "successor reply completed");
       assert.equal(successorEvents.some(event => /^response\.(?:interrupt\.|output_item\.interrupted)/u.test(event.type)), false);
-    } else {
-      assert.equal(state.proxy.status().operationLedger.protectedOperations, 1);
-      assert.equal(client.received.slice(beforeSuccessor).some(event =>
-        event.response?.output?.some(item => item.content?.some(part => part.text === "successor reply completed"))), false);
     }
   });
 }
@@ -938,7 +972,7 @@ test("Case 6a-c (red-team compaction boundaries): hosted tool, store=true, and c
           sendJson(socket, {
             type: "response.output_item.added",
             output_index: 0,
-            item: { type: "web_search_call", id: "ws_1", status: "in_progress" },
+            item: { type: "mcp_call", id: "hosted_guard_1", status: "in_progress" },
           });
           setTimeout(() => socket.close(1012, "restart after hosted tool"), 15);
         } else if (mode === "store_true") {
@@ -989,7 +1023,7 @@ test("Case 6d-f (red-team cancel boundaries): hosted tool, delivered executable 
         const responseId = `resp_cguard_${mode}_${callIndex + 1}`;
         sendJson(socket, { type: "response.created", response: { id: responseId, status: "in_progress", output: [] } });
         if (mode === "hosted_tool") {
-          sendJson(socket, { type: "response.output_item.added", output_index: 0, item: { type: "web_search_call", id: "ws_c1", status: "in_progress" } });
+          sendJson(socket, { type: "response.output_item.added", output_index: 0, item: { type: "mcp_call", id: "cancel_guard_1", status: "in_progress" } });
         } else if (mode === "delivered_tool") {
           // Deliver tool via response.completed so holdingToolDone flushes to client before downstream close,
           // OR use a second non-held scenario; here we verify deliveredExecutableToolDone via direct SSE delivery
@@ -1027,7 +1061,7 @@ test("Case 6d-f (red-team cancel boundaries): hosted tool, delivered executable 
     };
     const first = state.postHttp(body, metadata);
     await until(() => state.upstreamCalls.length === 1 && (
-      mode === "hosted_tool" ? first.bodyText.includes("web_search_call") : first.bodyText.includes("response.created")
+      mode === "hosted_tool" ? first.bodyText.includes("mcp_call") : first.bodyText.includes("response.created")
     ), 4000, `cancel guard ${mode} ready`);
 
     first.req.destroy();
@@ -1064,11 +1098,11 @@ test("Case 6g (ledger unit guard): verified non-reconciliation cancelled settlem
   }), true);
 });
 
-test("Case 7 (B-P0-1 red-team): directHttp cancel MUST fail-closed on code_interpreter_call, unknown response.* events, and response.output hosted tools", async context => {
+test("Case 7: direct HTTP cancellation preserves observed hosted writes from items, events, and terminal output", async context => {
   const vectors = [
     ["code_interpreter_event", { type: "response.code_interpreter_call.interpreting", item_id: "ci_1" }],
-    ["unknown_hosted_event", { type: "response.mcp_list_tools.in_progress", item_id: "mcp_1" }],
-    ["response_output_hosted", { type: "response.in_progress", response: { id: "resp_1", status: "in_progress", output: [{ type: "web_search_call", id: "ws_out_1", status: "in_progress" }] } }],
+    ["hosted_write_event", { type: "response.mcp_call.in_progress", item_id: "mcp_1" }],
+    ["response_output_hosted", { type: "response.in_progress", response: { id: "resp_1", status: "in_progress", output: [{ type: "mcp_call", id: "mcp_out_1", status: "in_progress" }] } }],
   ];
   for (const [label, frame] of vectors) {
     const upstreamCalls = [];
@@ -1148,7 +1182,7 @@ test("Case 8 (B-P0-2 red-team TOCTOU): in-flight hosted tool arriving during can
   });
 
   const first = state.postHttp({ model: "fixture-model", stream: true, input: [userMsg("start")] }, metadata);
-  await until(() => state.upstreamCalls.length === 1 && first.bodyText.includes("response.created"), 4000, "toctou first created");
+  await until(() => state.upstreamCalls.length === 1 && first.response, 4000, "toctou stream before output");
   first.req.destroy();
   await first.done;
 
@@ -1481,7 +1515,7 @@ test("Case 10 (B-P1-1): silent upstream ignoring response.interrupt on 0-output 
   });
 
   const first = state.postHttp({ model: "fixture-model", stream: true, input: [userMsg("hello")] }, metadata);
-  await until(() => state.upstreamCalls.length === 1 && first.bodyText.includes("response.created"), 4000, "silent first created");
+  await until(() => state.upstreamCalls.length === 1 && first.response, 4000, "silent stream before output");
   const t0 = Date.now();
   first.req.destroy();
   await first.done;

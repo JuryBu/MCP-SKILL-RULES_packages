@@ -28,7 +28,7 @@ async function fixture(context, handler, options = {}) {
   let saved;
   const state = options.buffered ? { schemaVersion: 1, profiles: [{ key: deliveryProfileKey({ "chatgpt-account-id": "account-a" }, { model: "model-a" }, origin), mode: "buffered", updatedAt: Date.now(), probeAfter: 0, evidenceStartedAt: 0 }] } : undefined;
   const proxy = createCodexModelStreamProxy({ port: 0, upstreamOrigin: origin, firstProgressTimeoutMs: 80, progressIdleTimeoutMs: 80,
-    adaptiveWaitLimitMs: 400, upstreamIdleTimeoutMs: 140, adaptiveStreamMinSpanMs: 40,
+    adaptiveWaitLimitMs: 400, upstreamIdleTimeoutMs: 140, adaptiveStreamMinSpanMs: 40, fastRetryDelayMs: 0,
     adaptiveDeliveryState: state, onAdaptiveDeliveryStateChange: value => { saved = value; }, onEvent: event => events.push(event), ...options });
   await proxy.start();
   context.after(async () => { await proxy.stop(); upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve)); });
@@ -226,7 +226,7 @@ test("disconnect regression: cancellation preserves the spent balance without ch
   const turn = "disconnect-idle-budget";
   await setup.request({ turn });
   const remaining = setup.events.find(event => event.type === "adaptive_idle_retry_eligible")?.waitBudgetRemainingMs;
-  const chainLimit = setup.proxy.status().consecutiveWaitLimitMs;
+  const chainLimit = Math.min(setup.proxy.status().consecutiveWaitLimitMs, setup.proxy.status().adaptiveWaitLimitMs);
   assert.ok(chainLimit - remaining > 100 && chainLimit - remaining < 200);
   const controller = new AbortController();
   await assert.rejects(setup.request({ turn, signal: controller.signal, onData: () => controller.abort() }));
@@ -245,7 +245,7 @@ test("disconnect regression: exposed hosted work stays unsafe after downstream c
   const hostedId = "hosted-before-disconnect";
   const setup = await fixture(context, (_request, response, count) => {
     if (count === 1) response.write(wire({ type: "response.output_item.added", output_index: 0,
-      item: { type: "web_search_call", id: hostedId, status: "in_progress" } }));
+      item: { type: "mcp_call", id: hostedId, status: "in_progress" } }));
     else if (count > 2) response.end(wire(text("UNEXPECTED_REPLAY")) + wire(done));
   }, { buffered: true, adaptiveWaitLimitMs: 1500, upstreamIdleTimeoutMs: 180 });
   const turn = "disconnect-hosted-safety";
@@ -299,7 +299,7 @@ test("idle retries obey the shared attempt limit and terminal replays do not res
   assert.equal(setup.count(), 2);
 });
 
-for (const partial of [text("PARTIAL"), { type: "response.output_item.added", output_index: 0, item: { type: "web_search_call", id: "hosted", status: "in_progress" } }]) {
+for (const partial of [text("PARTIAL"), { type: "response.output_item.added", output_index: 0, item: { type: "mcp_call", id: "hosted", status: "in_progress" } }]) {
   test(`idle timeout after ${partial.type} does not replay exposed or hosted work`, async context => {
     const setup = await fixture(context, (_request, response) => response.write(wire(partial)), { buffered: true, adaptiveWaitLimitMs: 1000, upstreamIdleTimeoutMs: 120 });
     await setup.request({ turn: "partial-idle" });
@@ -341,19 +341,20 @@ for (const reasoning of [
     const final = await setup.request({ turn: "reasoning-only" });
     assert.ok(final.events.some(event => event.type === "response.completed"));
     assert.equal(setup.events.filter(event => event.type === "native_retry_signal").length, 1);
-    assert.ok(setup.events.some(event => event.type === "retry_exhausted_completed_idle"));
+    assert.ok(setup.events.some(event => event.type === "retry_exhausted_terminal_failure"));
     await setup.request({ turn: "reasoning-only" });
     assert.equal(setup.count(), 2);
   });
 }
 
-test("unknown non-text content still prevents adaptive idle replay", async context => {
+test("unknown output is not published or treated as execution; retries still respect the attempt limit", async context => {
   const setup = await fixture(context, (_request, response) => response.write(wire({ type: "response.unknown_output.delta", delta: "opaque output" })),
-    { buffered: true, adaptiveWaitLimitMs: 1000, upstreamIdleTimeoutMs: 120 });
-  await setup.request({ turn: "unknown-output" });
-  await setup.request({ turn: "unknown-output" });
-  assert.equal(setup.count(), 1);
-  assert.equal(setup.events.some(event => event.type === "native_retry_signal"), false);
+    { buffered: true, adaptiveWaitLimitMs: 1000, upstreamIdleTimeoutMs: 120, maxConsecutiveAttempts: 2 });
+  const first = await setup.request({ turn: "unknown-output" });
+  const last = await setup.request({ turn: "unknown-output" });
+  assert.equal(setup.count(), 2);
+  assert.doesNotMatch(first.body + last.body, /opaque output|上游是否完成了本次请求仍待核对/u);
+  assert.equal(setup.events.filter(event => event.type === "native_retry_signal").length, 1);
 });
 
 for (const [label, fragment, retrySafe] of [
@@ -405,15 +406,18 @@ test("reasoning cannot erase an executable tool from an earlier failed attempt",
   assert.equal(setup.count(), 2);
 });
 
-test("prior streamed work also blocks a later empty adaptive idle replay", async context => {
+test("an interrupted response with streamed text cannot be resubmitted, but a new turn can continue", async context => {
   const setup = await fixture(context, (_request, response, count) => {
     if (count === 1) response.end(wire(text("EARLIER")));
+    else response.end(wire(text("NEW_TURN_OK")) + wire(done));
   }, { buffered: true, adaptiveWaitLimitMs: 1000, upstreamIdleTimeoutMs: 120 });
+  const first = await setup.request({ turn: "prior-progress" });
   await setup.request({ turn: "prior-progress" });
   await setup.request({ turn: "prior-progress" });
-  await setup.request({ turn: "prior-progress" });
-  assert.equal(setup.count(), 2);
-  assert.equal(setup.events.filter(event => event.type === "native_retry_signal").length, 1);
+  assert.match(first.body, /EARLIER/u);
+  assert.equal(setup.count(), 1);
+  assert.equal(setup.events.filter(event => event.type === "native_retry_signal").length, 0);
+  assert.match((await setup.request({ turn: "separate-new-turn" })).body, /NEW_TURN_OK/u);
 });
 
 test("a tool preparation timeout preserves the spent balance but excludes the reconnect gap", async context => {
@@ -433,10 +437,10 @@ test("a tool preparation timeout preserves the spent balance but excludes the re
   assert.ok(starts[2].waitBudgetRemainingMs > 250 && starts[2].waitBudgetRemainingMs < 450);
 });
 
-test("a tool preparation timeout cannot discard an earlier hosted work safety marker", async context => {
+test("hosted work prevents a replay from entering a second tool preparation", async context => {
   const setup = await fixture(context, (_request, response, count) => {
     if (count === 1) {
-      response.end(wire({ type: "response.output_item.added", item: { type: "web_search_call", id: "hosted-prior", status: "in_progress" } })
+      response.end(wire({ type: "response.output_item.added", item: { type: "mcp_call", id: "hosted-prior", status: "in_progress" } })
         + wire({ type: "response.failed", response: { error: { code: "server_error", message: "temporary" } } }));
     } else if (count === 2) {
       response.write(wire({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "pending", call_id: "pending-call", name: "safe", arguments: "" } }));
@@ -446,10 +450,11 @@ test("a tool preparation timeout cannot discard an earlier hosted work safety ma
   await setup.request({ turn: "hosted-then-preparation" });
   const final = await setup.request({ turn: "hosted-then-preparation" });
   assert.ok(final.events.some(event => event.type === "response.completed"));
-  assert.equal(setup.events.filter(event => event.type === "native_retry_signal").length, 1);
-  assert.equal(setup.events.filter(event => event.type === "local_tool_phase_retry_signal").length, 1);
+  assert.equal(setup.events.filter(event => event.type === "native_retry_signal").length, 0);
+  assert.equal(setup.events.filter(event => event.type === "local_tool_phase_retry_signal").length, 0);
+  assert.equal(setup.events.find(event => event.type === "turn_attempt_finished")?.requiresReconciliation, true);
   await setup.request({ turn: "hosted-then-preparation" });
-  assert.equal(setup.count(), 3);
+  assert.equal(setup.count(), 1);
 });
 
 test("healthy body progress can continue beyond the initial buffered wait budget", async context => {

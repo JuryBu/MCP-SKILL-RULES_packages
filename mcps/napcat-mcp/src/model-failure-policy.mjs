@@ -1,3 +1,5 @@
+import { evaluateStopOrReconciliationBoundary, modelLocalAttemptStop } from "./model-stop-boundary.mjs";
+
 const terminalEvidenceRegistry = new WeakMap();
 
 export const isKnownIncompleteResponse = (event, responseId) => event?.type === "response.incomplete"
@@ -8,10 +10,10 @@ export const isKnownIncompleteResponse = (event, responseId) => event?.type === 
 
 export function modelRecoveryAction(policy, { ordinary = false, cancelled = false, localRejection = false,
   outputDelivered = false, clientCanContinue = false } = {}) {
-  if (cancelled || localRejection || !ordinary || !["temporary", "acceptance_unknown"].includes(policy?.category)) return "finish";
-  if (outputDelivered && clientCanContinue) return "continue_in_client";
-  if (!outputDelivered && policy.retryable === true) return "retry_request";
-  return "finish";
+  const permanent = localRejection || !ordinary || !["temporary", "acceptance_unknown"].includes(policy?.category);
+  if (!cancelled && !permanent && outputDelivered && clientCanContinue) return "continue_in_client";
+  return evaluateStopOrReconciliationBoundary({ cancelled, permanent, visibleOutput: outputDelivered,
+    retryable: policy?.retryable === true }).canRetry ? "retry_request" : "finish";
 }
 
 export function createModelFailureTerminalEvidence({ operationId, attempt, generation, packetSequence, responseId, statusCode, error } = {}) {
@@ -77,7 +79,11 @@ function recognizedCode(value) {
   if (typeof value !== "string" || value.length > 80) return undefined;
   const code = value.trim();
   const rule = CODE_RULES.get(code.toLowerCase());
-  return rule ? { ...rule, code } : undefined;
+  if (rule) return { ...rule, code };
+  if (modelLocalAttemptStop(code.toUpperCase()) === "reconnect") {
+    return { category: "temporary", remoteRejection: false, networkFailure: true, priority: CODE_GROUPS.length, code };
+  }
+  return undefined;
 }
 
 function collectSignals(code, message) {

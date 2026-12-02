@@ -5,6 +5,9 @@ import { createRequire } from "node:module";
 import { PassThrough, Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { classifyModelFailure, createModelFailureTerminalEvidence } from "./model-failure-policy.mjs";
+import { createCompactionResultCheck, evaluateStopOrReconciliationBoundary, isDirtyModelConnectionFault,
+  isClientExecutableModelToolItem, isReadOnlyModelToolProgress, modelEventCommitsClientOutput, modelLocalAttemptStop,
+  modelResponseEffect, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 import { MAX_UPLOAD_ALLOWANCE_MS } from "./request-wait-budget.mjs";
 import { createReasoningProgressTracker, createReasoningProgressBudget, DEFAULT_RESPONSES_SESSION_BYTES,
   isNativeReasoningProgressEvent } from "./reasoning-progress.mjs";
@@ -225,7 +228,7 @@ function isBusinessProgress(event) {
     return typeof event.delta === "string" && event.delta.length > 0;
   }
   if (["response.output_item.added", "response.output_item.done"].includes(event.type)) {
-    return ["function_call", "custom_tool_call", "web_search_call", "file_search_call", "code_interpreter_call", "mcp_call"].includes(event.item?.type);
+    return modelEventCommitsClientOutput(event);
   }
   const completedField = {
     "response.output_text.done": "text", "response.reasoning_text.done": "text",
@@ -237,12 +240,14 @@ function isBusinessProgress(event) {
   if (["response.reasoning_summary_part.added", "response.reasoning_summary_part.done", "response.content_part.added", "response.content_part.done"].includes(event.type)) {
     return ["text", "refusal"].some(key => typeof event.part?.[key] === "string" && event.part[key].length > 0);
   }
-  return /^response\.(?:web_search_call|file_search_call|code_interpreter_call|mcp_call|image_generation_call)\.(?:in_progress|searching|interpreting|generating|partial_image|completed)$/.test(event.type);
+  return modelResponseEffect(event).hostedExecution;
 }
 
 function itemHasOutput(item) {
   if (!item || typeof item !== "object") return false;
-  if (!["message", "reasoning"].includes(item.type)) return true;
+  if (isReadOnlyModelToolProgress({ item })) return false;
+  if (!["message", "reasoning"].includes(item.type)) return modelResponseEffect({ type: "response.output_item.added", item }).hostedExecution
+    || modelEventCommitsClientOutput({ type: "response.output_item.done", item }) && item.status === "completed";
   if (typeof item.encrypted_content === "string" && item.encrypted_content.trim()) return true;
   return [item.content, item.summary].some(parts => Array.isArray(parts) && parts.some(part =>
     ["text", "refusal", "audio", "data"].some(key => typeof part?.[key] === "string" && part[key].length > 0)));
@@ -273,43 +278,39 @@ const prewarmTransientCloseCodes = new Set([1000, 1001, 1005, 1006, 1009, 1011, 
 const prewarmTransientSocketErrors = new Set(["ECONNRESET", "ECONNABORTED", "ENETRESET", "EPIPE", "ETIMEDOUT", "ENOTCONN",
   "WS_PONG_TIMEOUT"]);
 const compactionItemTypes = new Set(["compaction", "compaction_trigger", "context_compaction", "compaction_summary"]);
-const safeLocalItemTypes = new Set(["reasoning", "message", "function_call", "custom_tool_call", ...compactionItemTypes]);
-const safeLocalResponseEvents = new Set([
-  "response.created", "response.in_progress", "response.queued",
-  "response.completed", "response.failed", "response.incomplete",
-  "response.output_item.added", "response.output_item.done",
-  "response.content_part.added", "response.content_part.done",
-  "response.output_text.delta", "response.output_text.done",
-  "response.refusal.delta", "response.refusal.done",
-  "response.reasoning_text.delta", "response.reasoning_text.done",
-  "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
-  "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
-  "response.function_call_arguments.delta", "response.function_call_arguments.done",
-  "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
-  "response.interrupt.accepted", "response.output_item.interrupted",
-]);
+
+function operationBoundary(record, retryable = false) {
+  return evaluateStopOrReconciliationBoundary({
+    completed: record.state === "completed",
+    existingProtection: record.state !== "completed" && record.recoveryReconciliationRequired === true,
+    visibleOutput: record.state !== "cancelled" && !record.safeToEvict && record.visibleOutputCommitted === true,
+    hostedExecution: record.hostedExecutionObserved === true,
+    possibleExternalEffects: record.requestMayRunExternalEffects === true,
+    acceptance: record.acceptance,
+    transmission: record.requestTransmissionState,
+    unresolvedSubmission: !record.prewarmOnlyDisconnected && !record.cleanClientCancellation && !record.safeToEvict && record.acceptance !== false
+      && record.terminalOutcome !== "failed_no_output" && !record.retryableWithoutDelivery && !record.cleanConnectionRetry && !record.cleanLocalStop,
+    permanent: record.permanentRejection === true,
+    retryable,
+    discardConnection: record.cleanConnectionRetry === true,
+  });
+}
 
 function operationRequiresReconciliation(record) {
-  return Boolean(record && record.state !== "completed" && (record.recoveryReconciliationRequired === true
-    || record.prewarmOnlyDisconnected !== true && !record.safeToEvict && record.acceptance !== false
-      && record.terminalOutcome !== "failed_no_output"
-      && record.retryableWithoutDelivery !== true));
+  return Boolean(record && operationBoundary(record).requiresReconciliation);
 }
 
 function canRetryOperation(record, retryWithoutOutput = false) {
-  return Boolean(record && !record.safeToEvict && !record.permanentRejection && !record.visibleOutputCommitted
-    && !operationRequiresReconciliation(record)
-    && (record.acceptance === false || record.terminalOutcome === "failed_no_output" && record.retryableWithoutOutput === true
+  return Boolean(record && !record.safeToEvict && ["failed", "cancelled"].includes(record.state)
+    && operationBoundary(record, !record.visibleOutputCommitted
+      && (record.acceptance === false || record.terminalOutcome === "failed_no_output" && record.retryableWithoutOutput === true
       || retryWithoutOutput && (record.retryableWithoutOutput === true
-        || record.atomicUntilVisibleOutput && record.retryableWithoutDelivery === true))
-    && ["failed", "cancelled"].includes(record.state));
+        || record.atomicUntilVisibleOutput && record.retryableWithoutDelivery === true
+        || record.cleanConnectionRetry === true))).canRetry);
 }
 
 function protocolControlEvent(event) {
-  if (typeof event?.type !== "string" || eventHasOutput(event)) return false;
-  return ["ping", "pong", "keepalive", "keep_alive", "heartbeat", "proxy.keepalive"].includes(event.type)
-    || event.type.startsWith("codex.")
-    || /(?:^|\.)(?:metadata|rate_limits?)$/.test(event.type);
+  return interruptedHistoryControlTypes.has(event?.type) && !eventHasOutput(event);
 }
 
 const interruptControlEventTypes = new Set(["response.interrupt.failed", "response.interrupt.accepted", "response.output_item.interrupted"]);
@@ -387,11 +388,11 @@ export function isCompactionProgressEvent(event) {
 }
 
 function deferrableNativeOutput(event, compactionProgress) {
-  if (compactionProgress || isNativeReasoningProgressEvent(event)
+  if (compactionProgress || isReadOnlyModelToolProgress(event) || isNativeReasoningProgressEvent(event)
     || /^response\.(?:function_call_arguments|custom_tool_call_input)\.(?:delta|done)$/.test(event.type)) return true;
   if (["response.output_item.added", "response.output_item.done"].includes(event.type)) {
     if (compactionItemTypes.has(event.item?.type)) return true;
-    if (event.type.endsWith(".added") && ["function_call", "custom_tool_call"].includes(event.item?.type)) return true;
+    if (event.type.endsWith(".added") && ["function_call", "custom_tool_call", "local_shell_call"].includes(event.item?.type)) return true;
     return event.item?.type === "message" && !itemHasOutput(event.item);
   }
   if (["response.content_part.added", "response.content_part.done"].includes(event.type)) {
@@ -402,15 +403,7 @@ function deferrableNativeOutput(event, compactionProgress) {
 }
 
 export function nativeEventCommitsOutput(event, compactionProgress = false) {
-  if (isNativeReasoningProgressEvent(event)) return false;
-  if (["response.created", "response.in_progress", "response.queued"].includes(event.type)) {
-    const output = event.response?.output;
-    if (output === undefined) return false;
-    if (!Array.isArray(output)) return true;
-    return output.some(item => item?.type !== "reasoning" && !compactionItemTypes.has(item?.type) && itemHasOutput(item));
-  }
-  if (protocolControlEvent(event)) return false;
-  return !deferrableNativeOutput(event, compactionProgress);
+  return !compactionProgress && modelEventCommitsClientOutput(event);
 }
 
 function discardableInterruptEvent(event, compactionProgress) {
@@ -486,11 +479,12 @@ export function createIncrementalResponsesTransport(options = {}) {
       prewarmOnlyDisconnected: record.prewarmOnlyDisconnected === true,
       prewarmHttpFallback: record.prewarmHttpFallback === true,
       httpFallbackEligible: record.httpFallbackEligible === true,
+      ...(record.cleanConnectionRetry ? { cleanConnectionRetry: true } : {}),
       ...(record.prewarmOnlyDisconnected ? { retryableWithoutOutput: true } : {}),
-      canRetry: !record.permanentRejection && !record.visibleOutputCommitted && !operationRequiresReconciliation(record)
+      canRetry: ["failed", "cancelled"].includes(record.state) && operationBoundary(record, !record.visibleOutputCommitted
         && (record.acceptance === false || record.terminalOutcome === "failed_no_output" && record.retryableWithoutOutput === true
-        || record.retryableWithoutDelivery === true || record.prewarmOnlyDisconnected === true)
-        && ["failed", "cancelled"].includes(record.state),
+        || record.retryableWithoutDelivery === true || record.prewarmOnlyDisconnected === true
+        || record.cleanConnectionRetry === true)).canRetry,
       requiresReconciliation: operationRequiresReconciliation(record),
       recoveryReconciliationRequired: record.recoveryReconciliationRequired === true,
       ...(record.terminalOutcome ? { terminalOutcome: record.terminalOutcome } : {}),
@@ -649,15 +643,17 @@ export function createIncrementalResponsesTransport(options = {}) {
   }
 
   function protectQueuedInterruptDrain(job, reason) {
+    const boundary = operationBoundary(job.record);
+    if (!boundary.requiresReconciliation) return;
     try {
       job.onDrainReconciliationRequired?.({
         sessionKey: job.session.key, turnId: job.turnId, operationId: job.operationId,
-        acceptance: job.record.acceptance, reason,
+        acceptance: job.record.acceptance, reason, boundary,
       });
     } catch {}
     for (const queued of job.session.queue.filter(candidate => candidate.turnId === job.turnId && !candidate.settled)) {
       queued.record.localRejection = true;
-      queued.record.recoveryReconciliationRequired = true;
+      queued.record.recoveryReconciliationRequired = boundary.requiresReconciliation;
       settle(queued, "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED");
     }
   }
@@ -671,20 +667,33 @@ export function createIncrementalResponsesTransport(options = {}) {
     if (cancelled) job.cancelledAt ??= job.settledAt;
     job.record.state = code ? (cancelled ? "cancelled" : "failed") : "completed";
     job.record.reasonCode = code ?? (job.record.terminalOutcome === "interrupted" ? "response_interrupted" : "response_completed");
+    const visibleOutputCommitted = job.trackOutputAtEgress ? job.record.publicOutputCommitted === true : job.visibleOutputCommitted;
+    const outputObservedForRecovery = visibleOutputCommitted || !job.trackOutputAtEgress && !job.atomicUntilVisibleOutput && job.outputObserved === true;
+    if (job.atomicUntilVisibleOutput || job.trackOutputAtEgress) job.record.visibleOutputCommitted = visibleOutputCommitted;
     const unconfirmedInterruptFailure = Boolean(code && job.interruptFailureResponseId
       && !(cancelled && code === "ABORT_ERR" && job.cleanClientCancellation));
-    if (unconfirmedInterruptFailure) job.record.recoveryReconciliationRequired = true;
-    if (job.drainMode === "interrupt" && (code === "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED" || unconfirmedInterruptFailure)) {
+    if (unconfirmedInterruptFailure) {
+      job.record.recoveryReconciliationRequired = evaluateStopOrReconciliationBoundary({
+        existingProtection: job.record.recoveryReconciliationRequired,
+        visibleOutput: visibleOutputCommitted,
+        hostedExecution: job.record.hostedExecutionObserved,
+        possibleExternalEffects: job.record.requestMayRunExternalEffects,
+        acceptance: job.record.acceptance,
+        transmission: job.record.requestTransmissionState,
+      }).requiresReconciliation;
+    }
+    if (job.drainMode === "interrupt" && (code === "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED"
+      || unconfirmedInterruptFailure && job.record.recoveryReconciliationRequired)) {
       protectQueuedInterruptDrain(job, code === "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED"
         ? "drain_side_effect_observed" : "interrupt_refused_outcome_unknown");
     }
-    if (job.atomicUntilVisibleOutput) job.record.visibleOutputCommitted = job.visibleOutputCommitted;
     const failurePolicy = code ? classifyModelFailure({
       source: "transport", statusCode: httpStatus, code, requestAccepted: job.record.acceptance,
       message: job.record.upstreamFailureSignals ?? job.record.upstreamError,
       requestTransmissionState: job.record.requestTransmissionState,
       wsCloseCode: job.record.closeCode,
-      progressObserved: job.outputObserved === true, terminalEvidence: job.record.terminalEvidence, cancelled,
+       progressObserved: job.record.terminalEvidence || job.localAttemptStop ? outputObservedForRecovery : job.outputObserved === true,
+       terminalEvidence: job.record.terminalEvidence, cancelled,
     }) : null;
     const upstreamFailureCode = String(job.record.upstreamError?.code ?? job.record.upstreamFailureSignals?.error?.code ?? "").toLowerCase();
     const permanentStructureRejection = upstreamFailureCode !== "websocket_connection_limit_reached"
@@ -696,7 +705,7 @@ export function createIncrementalResponsesTransport(options = {}) {
       || (nonRetryableWsErrorCodes.has(job.record.wsErrorCode) && job.record.wsErrorCode !== "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH");
     const hardNonPrnfStructureRejection = permanentStructureRejection && upstreamFailureCode !== "previous_response_not_found";
     const compactionDeadlineExpired = code === "WS_TERMINAL_TIMEOUT" && job.compactionDeadline !== undefined;
-    if (!job.record.prewarmCompatibilityFallback && (hardNonPrnfStructureRejection || hardProtocolFrameError)) {
+    if (!job.record.prewarmCompatibilityFailure && (hardNonPrnfStructureRejection || hardProtocolFrameError)) {
       job.record.permanentRejection = true;
     }
     const prewarmCloseWithHttpFallback = code === "WS_CONNECTION_CLOSED" && job.record.closeCode === 1000
@@ -705,7 +714,7 @@ export function createIncrementalResponsesTransport(options = {}) {
     job.record.prewarmOnlyDisconnected = Boolean(!cancelled && !job.record.localRejection && !job.record.permanentRejection
       && job.record.internalPrewarmSent && !job.record.generationEverStarted
       && !job.outputObserved && !job.visibleOutputCommitted && !job.record.recoveryReconciliationRequired
-      && job.payload && job.payload.generate !== false && job.payload.store !== true && !job.compactionRequest
+      && job.payload && job.payload.generate !== false && !job.record.requestMayRunExternalEffects && !job.compactionRequest
       && !hasRequestCompactionTrigger(job.payload) && !isNativeCompaction(job.payload, job.headers)
       && !job.record.prewarmCompatibilityBlocked
       && !compactionDeadlineExpired && job.record.responseIdentityConflict === undefined
@@ -715,24 +724,45 @@ export function createIncrementalResponsesTransport(options = {}) {
       && (job.record.wsErrorCode === undefined || prewarmTransientSocketErrors.has(job.record.wsErrorCode))
       && (prewarmCloseWithHttpFallback || prewarmNetworkDisconnect));
     job.record.prewarmHttpFallback = job.record.prewarmOnlyDisconnected && (prewarmCloseWithHttpFallback || job.sentPackets >= 2);
-    job.record.retryableWithoutOutput = Boolean(job.record.prewarmOnlyDisconnected || code && !job.record.localRejection && !job.record.permanentRejection
-      && !compactionDeadlineExpired && !job.outputObserved && !job.visibleOutputCommitted
+    const zeroOutputConnectionFault = job.recoverCleanConnection
+      && (job.localAttemptStop === "reconnect" || isDirtyModelConnectionFault(code) || retryableAtomicDisconnectCodes.has(code))
+      && !protocolCloseRejected && !job.record.upstreamFailureSignals && !job.record.upstreamError
+      && !job.record.localRejection && !job.record.permanentRejection && !compactionDeadlineExpired
+      && job.payload?.generate !== false && !job.record.requestMayRunExternalEffects;
+    const cleanFailure = evaluateStopOrReconciliationBoundary({
+      existingProtection: job.record.recoveryReconciliationRequired,
+      visibleOutput: outputObservedForRecovery,
+      hostedExecution: job.record.hostedExecutionObserved,
+      possibleExternalEffects: job.record.requestMayRunExternalEffects,
+      acceptance: job.record.acceptance,
+      transmission: job.record.requestTransmissionState,
+      cancelled,
+      retryable: zeroOutputConnectionFault || Boolean(job.localAttemptStop),
+      discardConnection: true,
+    }).action === "retry_clean_connection";
+    job.record.cleanLocalStop = Boolean(job.localAttemptStop && cleanFailure);
+    job.record.cleanConnectionRetry = zeroOutputConnectionFault && cleanFailure;
+    job.record.retryableWithoutOutput = Boolean(job.record.cleanConnectionRetry || job.record.prewarmOnlyDisconnected
+      || code && !job.record.localRejection && !job.record.permanentRejection
+        && !compactionDeadlineExpired && !job.localAttemptStop && !outputObservedForRecovery
       && (job.record.acceptance === false || job.record.terminalOutcome === "failed_no_output")
       && (cancelled && code === "ABORT_ERR" || failurePolicy?.retryable));
     const atomicSafeDisconnect = retryableAtomicDisconnectCodes.has(code)
       && !protocolCloseRejected
-      && job.payload?.store !== true
+      && !job.record.requestMayRunExternalEffects
       && job.record.responseIdentityConflict === undefined;
     const atomicSafeTemporaryTerminal = (code === "WS_UPSTREAM_ERROR" || code === "WS_HTTP_503")
       && !permanentStructureRejection
-      && job.payload?.store !== true
+      && !job.record.requestMayRunExternalEffects
       && job.record.responseIdentityConflict === undefined;
-    job.record.retryableWithoutDelivery = Boolean(job.record.prewarmOnlyDisconnected || code && !cancelled && !job.record.localRejection
+    job.record.retryableWithoutDelivery = Boolean(job.record.cleanConnectionRetry || job.record.prewarmOnlyDisconnected || code && !cancelled && !job.record.localRejection
       && !job.record.permanentRejection && !permanentStructureRejection && !protocolCloseRejected && !compactionDeadlineExpired
-      && !job.record.recoveryReconciliationRequired
-      && job.atomicUntilVisibleOutput && !job.visibleOutputCommitted
-      && (job.record.safeToEvict || job.record.acceptance === false || job.record.terminalOutcome === "failed_no_output"
-        || job.nativeWebSocket && (atomicSafeDisconnect || atomicSafeTemporaryTerminal))
+      && !evaluateStopOrReconciliationBoundary({ existingProtection: job.record.recoveryReconciliationRequired,
+        hostedExecution: job.record.hostedExecutionObserved, possibleExternalEffects: job.record.requestMayRunExternalEffects,
+        acceptance: job.record.acceptance, transmission: job.record.requestTransmissionState }).requiresReconciliation
+      && (job.atomicUntilVisibleOutput || job.trackOutputAtEgress) && !visibleOutputCommitted && !job.localAttemptStop
+       && (job.record.safeToEvict || job.record.acceptance === false || job.record.terminalOutcome === "failed_no_output"
+        || job.atomicUntilVisibleOutput && job.nativeWebSocket && (atomicSafeDisconnect || atomicSafeTemporaryTerminal))
       && classifyModelFailure({ source: "transport", statusCode: httpStatus, code,
         requestAccepted: job.record.acceptance, message: job.record.upstreamFailureSignals ?? job.record.upstreamError,
         requestTransmissionState: job.record.requestTransmissionState, progressObserved: false,
@@ -1341,8 +1371,7 @@ export function createIncrementalResponsesTransport(options = {}) {
         eventFingerprint: digest(event).slice(0, 16), completedFingerprint: completedDigest?.slice(0, 16) ?? null,
         packetSequence: job.sentPackets, warm: packet.warm === true, nativeWebSocket: job.nativeWebSocket === true,
         outputObserved: job.outputObserved === true, packetOutputObserved: packet.outputObserved === true };
-      job.outputObserved = true;
-      job.record.recoveryReconciliationRequired = true;
+      if (!completedRecord && modelResponseEffect(event).hostedExecution) job.record.hostedExecutionObserved = true;
       return failConnection(session, "WS_RESPONSE_ID_CONFLICT", undefined, { responseIdentityConflict });
     };
     if (nestedId !== undefined && topLevelId !== undefined && nestedId !== topLevelId
@@ -1397,12 +1426,26 @@ export function createIncrementalResponsesTransport(options = {}) {
     if (responseId && packet.responseId && responseId !== packet.responseId) {
       return identityConflict("active_response_id_changed");
     }
-    if (responseId) packet.responseId = responseId;
     if (typeof event?.type !== "string") return failConnection(session, "WS_INVALID_EVENT");
-    const boundInterruptFailure = !packet.warm && packet.establishedResponseId === responseId && packet.interruptSent === true
-      && ["queued", "sent"].includes(job.record.interruptState) && isInterruptFailureControl(event);
+    const boundInterruptControl = !packet.warm && Boolean(packet.establishedResponseId) && packet.establishedResponseId === responseId
+      && packet.interruptSent === true && ["queued", "sent"].includes(job.record.interruptState) && isInterruptControlEvent(event);
+    if (interruptControlEventTypes.has(event.type) && !boundInterruptControl) return failConnection(session, "WS_INVALID_EVENT");
+    const boundInterruptFailure = boundInterruptControl && event.type === "response.interrupt.failed";
     if (boundInterruptFailure) job.interruptFailureResponseId = responseId;
     const compactionProgress = !packet.warm && isCompactionProgressEvent(event);
+    const effect = modelResponseEffect(event, { control: boundInterruptControl || protocolControlEvent(event), compactionProgress,
+      establishedResponseId: packet.establishedResponseId ?? packet.responseId });
+    if (effect.hostedExecution) job.record.hostedExecutionObserved = true;
+    if (effect.invalidFrame) return failConnection(session, "WS_UNKNOWN_RESPONSE_EVENT");
+    if (effect.opaqueControl) return;
+    if (responseId) packet.responseId = responseId;
+    if (!packet.warm && job.compactionRequest) {
+      const resultCheck = job.compactionResultCheck ??= createCompactionResultCheck();
+      resultCheck.observe(event);
+      if (event.type === "response.completed" && !resultCheck.completed(event)) {
+        return failConnection(session, "WS_INVALID_EVENT");
+      }
+    }
     if (compactionProgress) armCompactionDeadline(job, packet.startedAt);
     if (!job.nativeWebSocket && !packet.warm && event.type !== "error" && !compactionProgress && !boundInterruptFailure && !reasoningAnchorEvent(event)) {
       packet.reasoningAnchorUnsafe = true;
@@ -1412,28 +1455,23 @@ export function createIncrementalResponsesTransport(options = {}) {
       ? interruptedHistoryControlTypes.has(event.type) : discardableInterruptEvent(event, compactionProgress))) packet.interruptAnchorUnsafe = true;
     if (event.type === "response.created" && typeof event?.response?.id === "string"
       && event.response.id && event.response.status === "in_progress") packet.establishedResponseId = event.response.id;
-    if (eventHasOutput(event)) {
+    if (eventHasOutput(event) || packet.warm && (event.type === "response.output_item.added"
+      || event.type === "response.output_item.done" || isReadOnlyModelToolProgress(event))) {
       packet.outputObserved = true;
       job.outputObserved = true;
       if (packet.warm) return failConnection(session, "WS_INVALID_PREWARM_OUTPUT");
     }
-    const nonLocalItem = Boolean(event.item && typeof event.item === "object" && !safeLocalItemTypes.has(event.item.type));
-    const nonLocalResponseEvent = event.type.startsWith("response.") && !safeLocalResponseEvents.has(event.type)
-      && !protocolControlEvent(event) && !compactionProgress && !boundInterruptFailure;
-    if (nonLocalItem || nonLocalResponseEvent) {
-      job.record.recoveryReconciliationRequired = true;
-    }
     const responseOutput = event.response?.output;
     const terminalResponseEvent = ["response.completed", "response.failed", "response.incomplete", "error"].includes(event.type);
-    if (responseOutput !== undefined && responseOutput !== null
-      && (!Array.isArray(responseOutput)
-        || responseOutput.some(item => !["reasoning", "message"].includes(item?.type) && !compactionItemTypes.has(item?.type)
-          && (!["function_call", "custom_tool_call"].includes(item?.type)
-            || !["in_progress", "incomplete"].includes(item?.status) || job.visibleOutputCommitted))
-        || terminalResponseEvent && event.type !== "response.completed" && !job.atomicUntilVisibleOutput
-          && responseOutput.some(item => item?.type === "message" && itemHasOutput(item)))) {
-      job.record.recoveryReconciliationRequired = true;
-    }
+    job.record.recoveryReconciliationRequired = evaluateStopOrReconciliationBoundary({
+      existingProtection: job.record.recoveryReconciliationRequired,
+      hostedExecution: job.record.hostedExecutionObserved,
+      visibleOutput: terminalResponseEvent && event.type !== "response.completed" && !job.atomicUntilVisibleOutput
+        && Array.isArray(responseOutput) && responseOutput.some(item => item?.type === "message" && itemHasOutput(item)),
+      executableToolDelivered: !job.recoverCleanConnection && Array.isArray(responseOutput) && responseOutput.some(item =>
+        isClientExecutableModelToolItem(item)
+          && (!["queued", "in_progress", "incomplete"].includes(item?.status) || job.visibleOutputCommitted)),
+    }).requiresReconciliation;
     if (job.draining && job.drainMode === "interrupt" && job.record.recoveryReconciliationRequired === true) {
       job.draining = false;
       return failConnection(session, "WS_DRAIN_SIDE_EFFECT_RECONCILIATION_REQUIRED");
@@ -1453,7 +1491,7 @@ export function createIncrementalResponsesTransport(options = {}) {
       job.record.interruptDiagnostics.lastProgressAt = new Date().toISOString();
       job.record.interruptDiagnostics.progressFrames += 1;
     }
-    if (!packet.warm && (isBusinessProgress(event) || completedReasoningProgress)) refreshPacketTimeout(session, job, packet);
+    if (!packet.warm && (isBusinessProgress(event) || completedReasoningProgress || isReadOnlyModelToolProgress(event))) refreshPacketTimeout(session, job, packet);
     let sse;
     if (!packet.internalPrewarm && !job.draining) {
       const eventLine = /^[\w.:-]+$/.test(event.type) ? `event: ${event.type}\n` : "";
@@ -1481,8 +1519,10 @@ export function createIncrementalResponsesTransport(options = {}) {
         job.deferredOutputBytes = (job.deferredOutputBytes ?? 0) + Buffer.byteLength(sse);
         return null;
       }
-      job.visibleOutputCommitted = true;
-      job.outputObserved = true;
+      if (modelEventCommitsClientOutput(event)) {
+        job.visibleOutputCommitted = true;
+        job.outputObserved = true;
+      }
       const output = (job.deferredOutput ?? []).join("") + sse;
       job.deferredOutput = null;
       job.deferredOutputBytes = 0;
@@ -1556,15 +1596,16 @@ export function createIncrementalResponsesTransport(options = {}) {
         && classifyModelFailure({ source: "sse", statusCode: status, message: event, progressObserved: false }).httpCompatibilityFallback === true) {
         job.record.acceptance = false;
       }
-      const onlyDeferredCompactionOutput = job.atomicUntilVisibleOutput && !job.visibleOutputCommitted
-        && !job.record.recoveryReconciliationRequired
+      const publishedOutput = job.trackOutputAtEgress ? job.record.publicOutputCommitted === true : job.visibleOutputCommitted;
+      const safeToRetryWithoutEffects = !publishedOutput && !job.record.recoveryReconciliationRequired
+        && !job.record.hostedExecutionObserved && !job.record.requestMayRunExternalEffects;
+      const onlyDeferredCompactionOutput = job.atomicUntilVisibleOutput && safeToRetryWithoutEffects
         && Array.isArray(event.response?.output)
-        && (!event.response.output.length
-          || event.response.output.every(item => compactionItemTypes.has(item?.type) || item?.type === "reasoning"));
+        && event.response.output.every(item => compactionItemTypes.has(item?.type) || item?.type === "reasoning");
       if (event.type === "response.failed" && event.response?.status === "failed"
-        && !job.record.prewarmCompatibilityBlocked
-        && event.response.id === packet.establishedResponseId
-        && (!job.outputObserved || onlyDeferredCompactionOutput)
+        && !job.record.prewarmCompatibilityBlocked && safeToRetryWithoutEffects
+        && packet.establishedResponseId && event.response.id === packet.establishedResponseId
+        && (!job.outputObserved || job.trackOutputAtEgress || onlyDeferredCompactionOutput)
         && Array.isArray(event.response.output)
         && (event.response.output.length === 0 || onlyDeferredCompactionOutput)) {
         job.record.terminalOutcome = "failed_no_output";
@@ -1945,7 +1986,8 @@ export function createIncrementalResponsesTransport(options = {}) {
 
   function createRequestClient({ sessionKey, turnId, operationId, payload, fullInput, recoveryResponseId, url, headers, onPreparationProgress, onPacketSending, onUploadProgress, onDrainReconciliationRequired,
     retryWithoutOutput = false, nativeWebSocket = false, atomicUntilVisibleOutput = false, allowInterruptedContextRebuild = false,
-    compactionRequest = false, reasoningProgressBudget } = {}) {
+    trackOutputAtEgress = false,
+    recoverCleanConnection = false, compactionRequest = false, reasoningProgressBudget } = {}) {
     let currentRecord;
     let canonicalRecord;
     return {
@@ -1972,8 +2014,10 @@ export function createIncrementalResponsesTransport(options = {}) {
         if (duplicate && record.acceptance === false) record.acceptance = "unknown";
         const job = { record, operationId, sessionKey, turnId, fullInput: Array.isArray(fullInput) ? fullInput : null, nativeWebSocket: nativeWebSocket === true,
           compactionRequest: compactionRequest === true,
+          recoverCleanConnection: recoverCleanConnection === true,
           recoveryResponseId: typeof recoveryResponseId === "string" ? recoveryResponseId : null,
           atomicUntilVisibleOutput: nativeWebSocket === true && atomicUntilVisibleOutput === true,
+          trackOutputAtEgress: trackOutputAtEgress === true,
           allowInterruptedContextRebuild: nativeWebSocket === true && atomicUntilVisibleOutput === true && allowInterruptedContextRebuild === true,
           progressBudget: nativeWebSocket === true && atomicUntilVisibleOutput === true
             ? reasoningProgressBudget ?? createReasoningProgressBudget(maxSessionBytes) : null,
@@ -2012,7 +2056,12 @@ export function createIncrementalResponsesTransport(options = {}) {
               job.response?.destroy();
               callback(transportError("ABORT_ERR", record));
             } else if (!job.settled) {
-              cancel(job);
+              const localAttemptStop = modelLocalAttemptStop(error?.code);
+              if (localAttemptStop && record.downstreamCancelled !== true) {
+                job.localAttemptStop = localAttemptStop;
+                if (job.session?.active === job) failConnection(job.session, error.code);
+                else settle(job, error.code);
+              } else cancel(job);
               callback(transportError(record.reasonCode, record));
             } else {
               callback(error);
@@ -2032,14 +2081,23 @@ export function createIncrementalResponsesTransport(options = {}) {
         });
         request.abort = () => request.destroy();
         request.cancelAndDrain = () => cancelAndDrain(job);
+        request.noteOutputPublished = () => {
+          if (job.trackOutputAtEgress) job.record.publicOutputCommitted = true;
+        };
+        request.discardDirtyConnection = code => {
+          if (!isDirtyModelConnectionFault(code) || job.settled || job.session?.active !== job) return false;
+          failConnection(job.session, code);
+          return true;
+        };
         request.interrupt = settings => interrupt(job, settings);
         request.isBoundInterruptFailure = event => job.interruptFailureResponseId !== undefined
           && event?.response_id === job.interruptFailureResponseId && isInterruptFailureControl(event);
         request.cancelOnCleanClientClose = () => {
           if (!job.nativeWebSocket || !job.interruptFailureResponseId || job.settled || job.session?.active !== job
             || job.session.socket?.readyState !== 1 || job.record.recoveryReconciliationRequired
-            || job.outputObserved || job.visibleOutputCommitted || job.payload?.store === true) return false;
+            || job.outputObserved || job.visibleOutputCommitted || record.requestMayRunExternalEffects) return false;
           job.cleanClientCancellation = true;
+          job.record.cleanClientCancellation = true;
           request.destroy();
           return true;
         };
@@ -2079,6 +2137,7 @@ export function createIncrementalResponsesTransport(options = {}) {
             }
             job.url = endpoint.href;
             job.payload = structuredClone(payload);
+            record.requestMayRunExternalEffects = requestMayRunExternalEffects(job.payload);
             if (!Array.isArray(job.payload?.input)) throw new Error();
             if (job.nativeWebSocket && (job.payload.type !== "response.create"
               || job.payload.previous_response_id != null && (typeof job.payload.previous_response_id !== "string" || !job.payload.previous_response_id)

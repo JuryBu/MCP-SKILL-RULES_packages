@@ -16,7 +16,12 @@ export function parseSseFrame(frame) {
   if (data.trim() === "[DONE]") return { event: null, type: "[DONE]", doneMarker: true };
   try {
     const event = JSON.parse(data);
-    return { event, type: typeof event?.type === "string" ? event.type : null, doneMarker: false };
+    const payloadType = typeof event?.type === "string" ? event.type : null;
+    const wireType = /^event:[ \t]*(error|response\.(?:failed|incomplete))[ \t]*\r?$/mu.exec(frame)?.[1];
+    if (wireType && event && typeof event === "object" && !Array.isArray(event) && !["error", "response.failed", "response.incomplete"].includes(payloadType)) {
+      return { event: { ...event, type: wireType }, type: wireType, doneMarker: false };
+    }
+    return { event, type: payloadType, doneMarker: false };
   } catch {
     return { event: null, type: null, doneMarker: false };
   }

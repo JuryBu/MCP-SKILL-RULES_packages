@@ -879,11 +879,12 @@ test("failed response replay permission follows each delivered output shape", as
   const cases = [
     { name: "missing output without progress", progress: null, canRetry: true },
     { name: "visible text", progress: { type: "response.output_text.delta", delta: "visible" }, canRetry: false },
-    { name: "partial function item", progress: { type: "response.output_item.added",
-      item: { type: "function_call", call_id: "fixture-tool", arguments: "{}" } }, canRetry: false },
+    { name: "partial function item was not dispatched", progress: { type: "response.output_item.added",
+      item: { type: "function_call", call_id: "fixture-tool", arguments: "{}" } }, canRetry: true },
     { name: "completed executable tool", progress: { type: "response.output_item.done",
       item: { type: "function_call", name: "counter", call_id: "fixture-tool", arguments: "{}" } }, canRetry: false },
-    { name: "search already running", progress: { type: "response.web_search_call.in_progress" }, canRetry: false },
+    { name: "read-only search already running", progress: { type: "response.web_search_call.in_progress" }, canRetry: true },
+    { name: "hosted write already running", progress: { type: "response.mcp_call.in_progress" }, canRetry: false },
     { name: "delivered reasoning summary", progress: { type: "response.reasoning_summary_text.delta", delta: "reasoning" }, canRetry: false },
     { name: "protocol-only progress", progress: { type: "response.in_progress" }, canRetry: true },
   ];
@@ -1797,8 +1798,11 @@ test("managed websocket recovery retries a verified empty failed response before
     request.end(encoded);
   });
   if (!prewarm) {
-    assert.equal(state.messages.length, 1);
-    assert.ok(events.some(e => e.type === "managed_retry_deferred_to_native"));
+    assert.equal(state.messages.length, 2);
+    assert.notEqual(state.messages[1].socket, state.messages[0].socket);
+    assert.match(text, /actual completion/u);
+    assert.equal((text.match(/event: response\.created/g) ?? []).length, 1);
+    assert.doesNotMatch(text, /response\.failed|resp_managed_1/u);
     assert.equal(proxy.status().operationLedger.protectedOperations, 0);
   } else {
     assert.ok(state.messages.length >= 2);

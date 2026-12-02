@@ -308,7 +308,7 @@ test("unary compaction uses its independent 10 second timeout and returns a JSON
     response.flushHeaders();
   }, { buffered: true, maxConsecutiveAttempts: 1 });
   const result = await setup.request({ unary: true, path: "/backend-api/codex/responses/compact" });
-  assert.equal(result.statusCode, 422);
+  assert.equal(result.statusCode, 502);
   assert.match(result.headers["content-type"], /application\/json/u);
   assert.match(JSON.parse(result.body).error?.code ?? "", /COMPACTION_(?:.*TIMEOUT|RESULT_UNCONFIRMED)/u);
   assert.doesNotMatch(result.body, /response\.completed|"role":"assistant"/u);

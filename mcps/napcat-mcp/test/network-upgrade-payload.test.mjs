@@ -10,7 +10,7 @@ import { MAX_UPLOAD_ALLOWANCE_MS } from "../src/request-wait-budget.mjs";
 const digest = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 const names = ["codex-model-stream-proxy-runner.mjs", "codex-model-stream-proxy.mjs", "thread-recovery-handoff.mjs",
   "inner-runner-handoff-control.mjs", "incremental-responses-transport.mjs", "inner-cold-start-state.mjs",
-  "inner-recovery-control-page.mjs", "model-failure-policy.mjs", "model-operation-ledger.mjs",
+  "inner-recovery-control-page.mjs", "model-failure-policy.mjs", "model-operation-ledger.mjs", "model-stop-boundary.mjs",
   "model-recovery-notifications.mjs", "upload-allowance-policy.mjs"];
 
 function fixture(context, { nestedDataRoot = false } = {}) {

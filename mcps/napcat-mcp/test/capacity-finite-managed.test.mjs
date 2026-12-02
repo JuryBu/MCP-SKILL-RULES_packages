@@ -7,7 +7,7 @@ import { createCodexModelStreamProxy } from "../src/codex-model-stream-proxy.mjs
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const sse = event => `data: ${JSON.stringify(event)}\n\n`;
 
-async function fixture(context, { code, protocol = "sse" }) {
+async function fixture(context, { code, protocol = "sse", store = false }) {
   const events = [];
   const requests = [];
   const sockets = new Set();
@@ -65,7 +65,7 @@ async function fixture(context, { code, protocol = "sse" }) {
     context.diagnostic("cleanup: owned sockets/activeRequests/requestBuffer=0");
   });
   const request = () => new Promise((resolve, reject) => {
-    const body = Buffer.from(JSON.stringify({ stream: true, tools: [{ type: "function", name: "safe" }] }));
+    const body = Buffer.from(JSON.stringify({ stream: true, store, tools: [{ type: "function", name: "safe" }] }));
     const chunks = [];
     let settled = false;
     const finish = () => {
@@ -132,8 +132,8 @@ test("managed network server_error continues to eight and cancellation stops rep
   context.diagnostic("upstream=8 client=1 exhausted=0; cancelled at cap; no ninth send after 200ms");
 });
 
-test("managed network ECONNRESET after direct HTTP connect requires reconciliation and stops blind replay", { timeout: 8000 }, async context => {
-  const setup = await fixture(context, { code: "ECONNRESET", protocol: "reset" });
+test("managed network ECONNRESET after sending a stored direct HTTP request stops blind replay", { timeout: 8000 }, async context => {
+  const setup = await fixture(context, { code: "ECONNRESET", protocol: "reset", store: true });
   const body = await setup.request();
   assert.equal(setup.cancelled(), false);
   assert.equal(setup.requests.length, 1);
