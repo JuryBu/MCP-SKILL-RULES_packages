@@ -1,3 +1,5 @@
+import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { queryTool } from "./tool-definitions.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import path from "path";
@@ -5,25 +7,24 @@ import { setImmediate as yieldImmediate } from "node:timers/promises";
 import { touchActivity, appendTiming } from "../lifecycle.js";
 import {
     readGlobalIndex,
-    readWorkspaceIndex,
-    readGeneralIndex,
+    readWorkspaceIndexAsync,
     readMemoryFile,
     getEntryPath,
     readWorkspaceMeta,
     findWorkspaceHash,
-    listWorkspaceHashes,
+    listWorkspaceHashesAsync,
     type GlobalIndex,
 } from "../store.js";
 import { indexCache, type MemoryIndexEntry } from "../cache.js";
 import { saveTempFile } from "../temp-store.js";
 import { fuseSearch, grepInEntries, grepGlobal } from "../search.js";
-import { countRecords } from "../record-store.js";
 import { resolveModelOnlyChainSplit } from "../chain.js";
 import { formatToolError } from "../error-format.js";
 import type { SearchMode, TextBlock } from "../search-engine.js";
 import { modelChainInputSchema } from "./schema-utils.js";
 import { readMemoryQueryBodyPrefix } from "../memory-query-prefix.js";
-import { autoSummaryCurrentnessNotice, inspectIndexedAutoSummaryCurrentness, projectCurrentAutoSummaryAsync } from "../auto-summary-currentness.js";
+import type { MemoryFileObservation } from "../memory-file-observation.js";
+import { autoSummaryCurrentnessNotice, inspectIndexedAutoSummaryCurrentness, inspectIndexedAutoSummaryCurrentnessAsync } from "../auto-summary-currentness.js";
 
 /** 携带来源 hash 的条目（用于全局查询） */
 interface EntryWithSource extends MemoryIndexEntry {
@@ -34,17 +35,21 @@ interface EntryWithSource extends MemoryIndexEntry {
 const BODY_SNIPPET_LIMIT = 3000;
 const BODY_READ_BATCH_SIZE = 16;
 
-async function buildSearchBlocks(entries: MemoryIndexEntry[], hash: string): Promise<TextBlock[]> {
+async function buildSearchBlocks(entries: MemoryIndexEntry[], hash: string, notices: Map<MemoryIndexEntry, string>): Promise<TextBlock[]> {
     const blocks: TextBlock[] = [];
     for (let offset = 0; offset < entries.length; offset += BODY_READ_BATCH_SIZE) {
         const batch = await Promise.allSettled(entries.slice(offset, offset + BODY_READ_BATCH_SIZE).map(async entry => {
             const sourceHash = (entry as EntryWithSource)._sourceHash || hash;
-            const body = await readMemoryQueryBodyPrefix(getEntryPath(sourceHash, entry.id), BODY_SNIPPET_LIMIT) || "";
-            const currentEntry = await projectCurrentAutoSummaryAsync(entry, sourceHash);
+            const filePath = getEntryPath(sourceHash, entry.id);
+            const observation: MemoryFileObservation = { filePath };
+            const body = await readMemoryQueryBodyPrefix(filePath, BODY_SNIPPET_LIMIT, observation) || "";
+            const summary = await inspectIndexedAutoSummaryCurrentnessAsync(entry, sourceHash, observation);
+            const searchableSummary = summary.status === "unverified" ? entry.autoSummary : summary.summary;
+            notices.set(entry, autoSummaryCurrentnessNotice(summary));
             return {
                 id: entry.id,
                 title: entry.title,
-                content: `${entry.title}\n${entry.searchSummary || ""}\n${currentEntry.autoSummary || ""}\n${entry.tags.join(" ")}\n${body}`,
+                content: `${entry.title}\n${entry.searchSummary || ""}\n${searchableSummary || ""}\n${entry.tags.join(" ")}\n${body}`,
                 tags: entry.tags,
                 metadata: { updatedAt: entry.updatedAt },
             };
@@ -64,38 +69,11 @@ async function buildSearchBlocks(entries: MemoryIndexEntry[], hash: string): Pro
  * 无参调用返回当前工作区概览
  */
 export function registerQuery(server: McpServer): void {
-    server.tool(
-        "memory_query",
-        "查询记忆。支持三档深度控制、标签过滤、全文搜索、时间范围过滤。无参调用返回当前工作区概览。",
-        {
-            query: z.string().optional().describe("自然语言查询（搜索 title + searchSummary + tags）"),
-            grep: z.string().optional().describe("正文全文搜索（精确匹配，类似 grep）"),
-            scope: z.enum(["workspace", "global"]).optional().describe("搜索范围：workspace（默认）/ global"),
-            workspace: z.string().optional().describe("工作区路径"),
-            depth: z.enum(["index", "summary", "full"]).optional().describe("返回深度：index（默认）/ summary / full"),
-            mode: z.enum(["auto", "exact", "fuzzy", "smart"]).optional().describe("query 搜索模式：auto/exact/fuzzy/smart，默认 auto"),
-            modelChain: modelChainInputSchema("modelChain", "smart 搜索使用的模型链路；未填回退到 chain，再默认 auto"),
-            chain: modelChainInputSchema("chain", "兼容旧参数：smart 搜索使用的模型链路，modelChain 未填时使用"),
-            tags: z.array(z.string()).optional().describe("按标签过滤"),
-            category: z.string().optional().describe("按类别过滤"),
-            after: z.string().optional().describe("时间过滤：只返回此时间之后更新的记忆（ISO格式或 YYYY-MM-DD）"),
-            before: z.string().optional().describe("时间过滤：只返回此时间之前更新的记忆（ISO格式或 YYYY-MM-DD）"),
-            limit: z.number().optional().describe("返回条数，默认 10"),
-            // ===== EP-S 分层置信度 / AND-OR（全 optional，纯字符串 query 零感知）=====
-            tiers: z.object({
-                high: z.array(z.string()).optional().describe("高置信词（默认权重 2.0）"),
-                med: z.array(z.string()).optional().describe("中置信词（基准权重 1.0）"),
-                low: z.array(z.string()).optional().describe("低置信词（默认权重 0.3，微弱加分）"),
-                required: z.array(z.string()).optional().describe("必含词（硬 AND 过滤，等价 query 里 +词）"),
-                exclude: z.array(z.string()).optional().describe("排除词（硬过滤，等价 query 里 -词）"),
-            }).optional().describe("分层置信度结构化输入；与 query 行内 +/-/^ 合流，同词取高优先档"),
-            tierWeights: z.object({
-                high: z.number().optional(),
-                med: z.number().optional(),
-                low: z.number().optional(),
-            }).optional().describe("覆盖各置信层的 default 权重"),
-            parseInline: z.boolean().optional().describe("是否解析 query 行内 +/-/^/AND/OR/NOT 操作符，默认 true"),
-        },
+    server.tool(queryTool.name, queryTool.description, queryTool.inputSchema, createQueryToolHandler());
+}
+
+export function createQueryToolHandler(): ToolCallback<typeof queryTool.inputSchema> {
+    return (
         async ({ query, grep, scope, workspace, depth, mode, chain, modelChain, tags, category, after, before, limit, tiers, tierWeights, parseInline }) => {
             touchActivity();
             const startTime = Date.now();
@@ -117,7 +95,7 @@ export function registerQuery(server: McpServer): void {
 
                 // scope=global 且无 query/grep/filter/时间 → 全局概览
                 if (searchScope === "global" && !query && !tags && !category && !after && !before) {
-                    return appendTiming(handleGlobalOverview(), startTime);
+                    return appendTiming(await handleGlobalOverview(), startTime);
                 }
 
                 if (wsPath === "general") {
@@ -137,15 +115,15 @@ export function registerQuery(server: McpServer): void {
 
                 // 无参调用 → 当前工作区概览（但有时间过滤时不走概览）
                 if (!query && !tags && !category && !after && !before) {
-                    return appendTiming(handleOverview(hash, wsPath), startTime);
+                    return appendTiming(await handleOverview(hash, wsPath), startTime);
                 }
 
                 // 有 query → 搜索
                 let entries: MemoryIndexEntry[];
                 if (searchScope === "global") {
-                    entries = getAllEntries();
+                    entries = await getAllEntries();
                 } else {
-                    const wsIndex = hash === "general" ? readGeneralIndex() : readWorkspaceIndex(hash);
+                    const wsIndex = await readWorkspaceIndexAsync(hash);
                     entries = wsIndex.entries;
                 }
 
@@ -171,11 +149,12 @@ export function registerQuery(server: McpServer): void {
 
                 // 搜索
                 let results: Array<{ entry: MemoryIndexEntry; score?: number }>;
+                const notices = new Map<MemoryIndexEntry, string>();
                 if (query) {
                     const requestedMode = (mode || "auto") as SearchMode;
                     if (requestedMode === "auto" && entries.length > 0) {
                         const { search: engineSearch } = await import("../search-engine.js");
-                        const blocks = await buildSearchBlocks(entries, hash);
+                        const blocks = await buildSearchBlocks(entries, hash, notices);
                         let engineResults = await engineSearch(blocks, query, {
                             mode: "auto",
                             limit: maxResults,
@@ -197,7 +176,7 @@ export function registerQuery(server: McpServer): void {
                     } else if (entries.length > 0) {
                         try {
                             const { search: engineSearch } = await import("../search-engine.js");
-                            const blocks = await buildSearchBlocks(entries, hash);
+                            const blocks = await buildSearchBlocks(entries, hash, notices);
                             const engineResults = await engineSearch(blocks, query, {
                                 mode: requestedMode,
                                 limit: maxResults,
@@ -209,6 +188,7 @@ export function registerQuery(server: McpServer): void {
                                 score: sr.score,
                             })).filter(r => r.entry);
                         } catch {
+                            notices.clear();
                             results = fuseSearch(entries, query, maxResults, hash);
                         }
                     } else {
@@ -216,14 +196,14 @@ export function registerQuery(server: McpServer): void {
                     }
                 } else {
                     // 无 query 但有 filter → 按时间排序
-                    results = entries
+                    results = [...entries]
                         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
                         .slice(0, maxResults)
                         .map(e => ({ entry: e }));
                 }
 
                 // 格式化输出
-                return appendTiming(formatResults(results, depthMode, hash, searchScope === "global"), startTime);
+                return appendTiming(formatResults(results, depthMode, hash, searchScope === "global", notices), startTime);
             } catch (error) {
                 return appendTiming({
                     content: [{
@@ -237,8 +217,8 @@ export function registerQuery(server: McpServer): void {
 }
 
 // === 概览模式 ===
-function handleOverview(hash: string, wsPath: string) {
-    const wsIndex = hash === "general" ? readGeneralIndex() : readWorkspaceIndex(hash);
+async function handleOverview(hash: string, wsPath: string) {
+    const wsIndex = await readWorkspaceIndexAsync(hash);
     const globalIndex = readGlobalIndex();
 
     const count = wsIndex.entries.length;
@@ -277,7 +257,7 @@ function handleOverview(hash: string, wsPath: string) {
     const displayNormal = normalEntries.slice(0, MAX_TOTAL - displayPinned.length);
 
     // 构建输出
-    const recordCount = countRecords(hash);
+    const recordCount = (await import("../record-store.js")).countRecords(hash);
     const recordHint = recordCount > 0 ? `, ${recordCount} 份对话记录` : "";
     let body = `📚 工作区: ${wsName} (${count} 条记忆${recordHint})\n` +
         `状态: ${isHot ? "🔥已缓存" : "📦未缓存"}\n` +
@@ -304,7 +284,7 @@ function handleOverview(hash: string, wsPath: string) {
 
     // 跨域推荐（仅当不在 general 时）
     if (hash !== "general") {
-        const generalIndex = readGeneralIndex();
+        const generalIndex = await readWorkspaceIndexAsync("general");
         const generalPinnedCount = generalIndex.entries.filter(e => e.pinned === true).length;
         if (generalPinnedCount > 0) {
             body += `\n💡 general 有 ${generalPinnedCount} 条置顶记忆，用 scope=global 查看`;
@@ -319,9 +299,9 @@ function handleOverview(hash: string, wsPath: string) {
 }
 
 // === 全局概览模式（scope=global 无参调用）===
-function handleGlobalOverview() {
+async function handleGlobalOverview() {
     const globalIndex = readGlobalIndex();
-    const generalIndex = readGeneralIndex();
+    const generalIndex = await readWorkspaceIndexAsync("general");
 
     const wsCount = Object.keys(globalIndex.workspaces).length;
     const totalMemories = Object.values(globalIndex.workspaces).reduce((sum, ws) => sum + ws.memoryCount, 0) + generalIndex.entries.length;
@@ -337,10 +317,10 @@ function handleGlobalOverview() {
     }
 
     // 各工作区
-    const hashes = listWorkspaceHashes();
+    const hashes = await listWorkspaceHashesAsync();
     for (const hash of hashes) {
         const meta = readWorkspaceMeta(hash);
-        const wsIndex = readWorkspaceIndex(hash);
+        const wsIndex = await readWorkspaceIndexAsync(hash);
         const isHot = indexCache.has(hash);
         const wsName = meta?.originalPath ? path.basename(meta.originalPath) : hash;
         const pinnedCount = wsIndex.entries.filter(e => e.pinned === true).length;
@@ -423,7 +403,8 @@ function formatResults(
     results: Array<{ entry: EntryWithSource; score?: number }>,
     depth: string,
     hash: string,
-    isGlobal: boolean = false
+    isGlobal: boolean = false,
+    notices?: ReadonlyMap<MemoryIndexEntry, string>,
 ) {
     if (results.length === 0) {
         const hint = isGlobal ? '' : '\n💡 可用 scope="global" 搜索全局记忆';
@@ -460,7 +441,7 @@ function formatResults(
         const e = r.entry;
         const scoreStr = r.score !== undefined ? ` (匹配: ${Math.min(1, Math.max(0, r.score)).toFixed(2)})` : "";
         const sourceHash = (e as EntryWithSource)._sourceHash || hash;
-        const notice = autoSummaryCurrentnessNotice(inspectIndexedAutoSummaryCurrentness(e, sourceHash));
+        const notice = notices?.get(e) ?? autoSummaryCurrentnessNotice(inspectIndexedAutoSummaryCurrentness(e, sourceHash));
 
         if (depth === "summary") {
             const catStr = e.category ? ` | ${e.category}` : "";
@@ -482,21 +463,22 @@ function formatResults(
 }
 
 // === 获取所有工作区的条目 ===
-function getAllEntries(): EntryWithSource[] {
+async function getAllEntries(): Promise<EntryWithSource[]> {
     const all: EntryWithSource[] = [];
 
     // general
-    const generalIndex = readGeneralIndex();
+    const generalIndex = await readWorkspaceIndexAsync("general");
     for (const e of generalIndex.entries) {
         all.push({ ...e, _sourceHash: "general" });
     }
 
     // 各工作区
-    const hashes = listWorkspaceHashes();
-    for (const hash of hashes) {
-        const wsIndex = readWorkspaceIndex(hash);
-        for (const e of wsIndex.entries) {
-            all.push({ ...e, _sourceHash: hash });
+    const hashes = await listWorkspaceHashesAsync();
+    for (let offset = 0; offset < hashes.length; offset += BODY_READ_BATCH_SIZE) {
+        const batch = hashes.slice(offset, offset + BODY_READ_BATCH_SIZE);
+        const indexes = await Promise.all(batch.map(readWorkspaceIndexAsync));
+        for (const [index, wsIndex] of indexes.entries()) {
+            for (const e of wsIndex.entries) all.push({ ...e, _sourceHash: batch[index] });
         }
     }
 

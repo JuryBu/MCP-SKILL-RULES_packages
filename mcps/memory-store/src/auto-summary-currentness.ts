@@ -1,8 +1,10 @@
 import fs from "node:fs";
-import { type MemoryIndexEntry } from "./cache.js";
+import path from "node:path";
+import { BoundedLru, type MemoryIndexEntry } from "./cache.js";
 import { parseAutoSummaryProvenance } from "./auto-summary-provenance.js";
 import { autoSummarySourceFingerprint } from "./auto-summary-snapshot.js";
 import { findMemoryById, getEntryPath, parseMemoryFile } from "./store.js";
+import { registerMemoryFileCacheInvalidator, statMemoryFile, type MemoryFileObservation } from "./memory-file-observation.js";
 
 export interface AutoSummaryCurrentness {
     status: "current" | "stale" | "unverified" | "missing" | "pending" | "failed" | "unavailable";
@@ -12,7 +14,7 @@ export interface AutoSummaryCurrentness {
     sourceGeneratedAt?: string;
 }
 
-export function inspectAutoSummaryCurrentness(content: string | null): AutoSummaryCurrentness {
+export function inspectAutoSummaryCurrentness(content: string | null, expectedFingerprint?: string): AutoSummaryCurrentness {
     const parsed = content === null ? null : parseMemoryFile(content);
     if (!parsed) return { status: "unavailable", summary: "", retained: false, retryBlocked: true };
     const summary = typeof parsed.frontmatter.autoSummary === "string" ? parsed.frontmatter.autoSummary : "";
@@ -24,12 +26,12 @@ export function inspectAutoSummaryCurrentness(content: string | null): AutoSumma
     if (!summary.trim()) return { ...common, status: "missing" };
     const fingerprint = provenance?.summarySource?.sourceFingerprint;
     if (provenance?.status !== "generated" || !fingerprint) return { ...common, status: "unverified", retryBlocked: true };
+    if (expectedFingerprint !== undefined && expectedFingerprint !== fingerprint) return { ...common, status: "stale" };
     if (autoSummarySourceFingerprint(content!) !== fingerprint) return { ...common, status: "stale" };
     return { ...common, status: "current", summary };
 }
 
 const SOURCE_READ_BUDGET = 128 * 1024;
-const CACHE_LIMIT = 256;
 const CACHED_SUMMARY_LIMIT = 4096;
 type SourceIdentity = Pick<fs.BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">;
 interface CachedCurrentness {
@@ -37,7 +39,11 @@ interface CachedCurrentness {
     fingerprint: string;
     state: AutoSummaryCurrentness;
 }
-const currentnessCache = new Map<string, CachedCurrentness>();
+const currentnessCache = new BoundedLru<string, CachedCurrentness>(2048, 4 * 1024 * 1024);
+registerMemoryFileCacheInvalidator(filePath => currentnessCache.delete(filePath), directory => {
+    if (!directory) currentnessCache.clear();
+    else for (const key of currentnessCache.keys()) if (key.startsWith(directory)) currentnessCache.delete(key);
+});
 
 function indexedMetadata(entry: MemoryIndexEntry): { state: AutoSummaryCurrentness; fingerprint?: string } {
     const summary = typeof entry.autoSummary === "string" ? entry.autoSummary : "";
@@ -73,27 +79,27 @@ function sameIdentity(first: SourceIdentity, second: SourceIdentity): boolean {
 }
 
 function cachedState(filePath: string, identity: SourceIdentity, fingerprint: string): AutoSummaryCurrentness | undefined {
-    const cached = currentnessCache.get(filePath);
+    const key = path.resolve(filePath);
+    const cached = currentnessCache.get(key);
     if (!cached || cached.fingerprint !== fingerprint || !sameIdentity(cached.identity, identity)) {
-        currentnessCache.delete(filePath);
+        currentnessCache.delete(key);
         return undefined;
     }
     return { ...cached.state };
 }
 
 function rememberState(filePath: string, identity: SourceIdentity, fingerprint: string, state: AutoSummaryCurrentness): void {
-    currentnessCache.delete(filePath);
+    const key = path.resolve(filePath);
+    currentnessCache.delete(key);
     if (state.summary.length > CACHED_SUMMARY_LIMIT || (state.sourceGeneratedAt !== undefined
         && (typeof state.sourceGeneratedAt !== "string" || state.sourceGeneratedAt.length > 128))) return;
     const snapshot = { dev: identity.dev, ino: identity.ino, size: identity.size, mtimeNs: identity.mtimeNs, ctimeNs: identity.ctimeNs };
-    currentnessCache.set(filePath, { identity: snapshot, fingerprint, state: { ...state } });
-    while (currentnessCache.size > CACHE_LIMIT) currentnessCache.delete(currentnessCache.keys().next().value!);
+    const bytes = (key.length + state.summary.length + fingerprint.length + (state.sourceGeneratedAt?.length ?? 0)) * 2 + 320;
+    currentnessCache.set(key, { identity: snapshot, fingerprint, state: { ...state } }, bytes);
 }
 
 function checkedContent(content: string, fingerprint: string): AutoSummaryCurrentness {
-    const state = inspectAutoSummaryCurrentness(content);
-    if (state.status === "current" && autoSummarySourceFingerprint(content) !== fingerprint) return { ...state, status: "stale", summary: "" };
-    return state;
+    return inspectAutoSummaryCurrentness(content, fingerprint);
 }
 
 export function inspectIndexedAutoSummaryCurrentness(entry: MemoryIndexEntry, hash?: string): AutoSummaryCurrentness {
@@ -138,7 +144,7 @@ export function inspectIndexedAutoSummaryCurrentness(entry: MemoryIndexEntry, ha
     }
 }
 
-export async function inspectIndexedAutoSummaryCurrentnessAsync(entry: MemoryIndexEntry, hash?: string): Promise<AutoSummaryCurrentness> {
+export async function inspectIndexedAutoSummaryCurrentnessAsync(entry: MemoryIndexEntry, hash?: string, observation?: MemoryFileObservation): Promise<AutoSummaryCurrentness> {
     const { state, fingerprint } = indexedMetadata(entry);
     if (!fingerprint) return state;
     let filePath: string | null = null;
@@ -146,6 +152,12 @@ export async function inspectIndexedAutoSummaryCurrentnessAsync(entry: MemoryInd
     try {
         filePath = sourcePath(entry, hash);
         if (!filePath) return { ...state, status: "unavailable", retryBlocked: true };
+        if (observation?.filePath === filePath && currentnessCache.has(filePath)) {
+            try {
+                const cached = cachedState(filePath, await statMemoryFile(filePath, observation), fingerprint);
+                if (cached) return cached;
+            } catch { currentnessCache.delete(filePath); }
+        }
         handle = await fs.promises.open(filePath, "r");
         const before = await handle.stat({ bigint: true });
         if (!before.isFile()) return { ...state, status: "unavailable", retryBlocked: true };
@@ -185,8 +197,8 @@ export function projectCurrentAutoSummary<Entry extends MemoryIndexEntry>(entry:
     return { ...entry, autoSummary: state.status === "unverified" ? entry.autoSummary : state.summary };
 }
 
-export async function projectCurrentAutoSummaryAsync<Entry extends MemoryIndexEntry>(entry: Entry, hash?: string): Promise<Entry> {
-    const state = await inspectIndexedAutoSummaryCurrentnessAsync(entry, hash);
+export async function projectCurrentAutoSummaryAsync<Entry extends MemoryIndexEntry>(entry: Entry, hash?: string, observation?: MemoryFileObservation): Promise<Entry> {
+    const state = await inspectIndexedAutoSummaryCurrentnessAsync(entry, hash, observation);
     return { ...entry, autoSummary: state.status === "unverified" ? entry.autoSummary : state.summary };
 }
 

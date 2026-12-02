@@ -9,11 +9,9 @@
 
 import Fuse from "fuse.js";
 import crypto from "node:crypto";
-import { callModelResponse } from "./model-bridge.js";
 import { resolveChainSplit, type Chain, type ChainInput, type DataChainInput } from "./chain.js";
 import { DEFAULT_ANTIGRAVITY_LS_MODEL } from "./ls-model-defaults.js";
-import { mapGrokModel, type GrokContext } from "./grok-client.js";
-import { getSmartCache, setSmartCache } from "./smart-cache.js";
+import type { GrokContext } from "./grok-client.js";
 import {
     parseQuery,
     type ParsedQuery,
@@ -244,7 +242,6 @@ export function searchExact(
     };
 
     for (const block of blocks) {
-        const lines = block.content.split(/\r?\n/);
         const fullLower = block.content.toLowerCase();
 
         // 命中的 token（在全文任意位置出现即算命中该 token）
@@ -254,7 +251,7 @@ export function searchExact(
         if (isShortQuery) {
             // 短查询特判：严格 AND，所有 token 全命中才召回，score 恒 1.0
             if (hitTokens.length !== tokens.length) continue;
-            const matches = collectMatches(lines, tokens);
+            const matches = collectMatches(block.content.split(/\r?\n/), tokens);
             if (matches.length === 0) continue;
             results.push({
                 id: block.id,
@@ -269,6 +266,7 @@ export function searchExact(
 
         // 长查询：覆盖率打分，低于门槛不召回
         if (coverage < minCoverage) continue;
+        const lines = block.content.split(/\r?\n/);
 
         // 行内共现质量：单行命中 token 数最大值 / 总词数
         let maxLineHits = 0;
@@ -317,9 +315,8 @@ function searchExactAdvanced(
 
     // should token 全集（构 IDF 表用）
     const shouldTokensAll = parsed.should.flatMap(t => t.tokens);
-    const docTextsLower = blocks.map(b => b.content.toLowerCase());
-    const idfTable: IdfTable | null =
-        shouldTokensAll.length > 0 ? buildIdfTable(docTextsLower, shouldTokensAll) : null;
+    const docTextsLower = shouldTokensAll.length > 0 ? blocks.map(block => block.content.toLowerCase()) : undefined;
+    const idfTable: IdfTable | null = docTextsLower ? buildIdfTable(docTextsLower, shouldTokensAll) : null;
 
     const collectMatches = (lines: string[], hitTokens: string[]): MatchDetail[] => {
         const seenLine = new Set<number>();
@@ -346,9 +343,8 @@ function searchExactAdvanced(
     };
 
     const scored: SearchResult[] = [];
-    for (const block of blocks) {
-        const lines = block.content.split(/\r?\n/);
-        const fullLower = block.content.toLowerCase();
+    for (const [index, block] of blocks.entries()) {
+        const fullLower = docTextsLower?.[index] ?? block.content.toLowerCase();
 
         // ── 阶段① 硬过滤 ──
         let pass = true;
@@ -364,6 +360,7 @@ function searchExactAdvanced(
         // ── 阶段② 软排序 ──
         // should 为空（纯 must）：恒 1.0，仅用 must token 收集匹配行。
         if (parsed.should.length === 0) {
+            const lines = block.content.split(/\r?\n/);
             const mustTokens = parsed.must.flatMap(t => t.tokens).filter(t => fullLower.includes(t));
             const matches = collectMatches(lines, mustTokens.length > 0 ? mustTokens : parsed.must.map(t => t.raw));
             scored.push({
@@ -376,6 +373,7 @@ function searchExactAdvanced(
         const wc = weightedCoverage(parsed.should, idfTable, tok => fullLower.includes(tok));
         // 阶段③ 闸一：加权覆盖率门槛（加权语义复用 minCoverage）
         if (wc.coverage < minCoverage) continue;
+        const lines = block.content.split(/\r?\n/);
 
         // 加权行内共现：单行内命中 should token 的加权和 / weightedTotal（行内挤占质量信号）
         let bestLineCoverage = 0;
@@ -728,10 +726,10 @@ function safeCacheField(value: string): string {
     return value.replaceAll(SMART_CACHE_KEY_SEP, "\\0");
 }
 
-function smartCacheScope(modelChain: Chain, modelName: string, grokContext: GrokContext): SmartCacheModelScope {
+async function smartCacheScope(modelChain: Chain, modelName: string, grokContext: GrokContext): Promise<SmartCacheModelScope> {
     return {
         modelChain,
-        modelName: modelChain === "grok" ? mapGrokModel(modelName, grokContext) : modelName,
+        modelName: modelChain === "grok" ? (await import("./grok-client.js")).mapGrokModel(modelName, grokContext) : modelName,
         grokContext,
     };
 }
@@ -747,6 +745,7 @@ async function searchSmart(
     if (blocks.length === 0) return [];
 
     const limit = opts.limit ?? 5;
+    const { getSmartCache, setSmartCache } = await import("./smart-cache.js");
     const chains = resolveChainSplit({ chain: opts.chain, dataChain: opts.dataChain, modelChain: opts.modelChain });
     const modelName = process.env.MEMORY_STORE_LS_MODEL || DEFAULT_ANTIGRAVITY_LS_MODEL;
 
@@ -754,7 +753,7 @@ async function searchSmart(
     // auto 需要等模型桥返回 actual chain 后才能安全确定缓存域，因此不预读旧缓存，避免 auto→grok / auto→antigravity 串用。
     const cacheKey = chains.modelChain === "auto"
         ? null
-        : buildSmartCacheKey(blocks, query, limit, smartCacheScope(chains.modelChain, modelName, SMART_MODEL_CONTEXT));
+        : buildSmartCacheKey(blocks, query, limit, await smartCacheScope(chains.modelChain, modelName, SMART_MODEL_CONTEXT));
     if (cacheKey) {
         const cached = getSmartCache(cacheKey);
         if (cached) return cached;
@@ -831,6 +830,7 @@ ${candidates.join("\n---\n")}
         prefiltered.slice(0, limit).map(r => ({ ...r, matchType: "fuzzy" as SearchMode }));
 
     try {
+        const { callModelResponse } = await import("./model-bridge.js");
         const response = await callModelResponse(
             modelName,
             prompt,
@@ -873,7 +873,7 @@ ${candidates.join("\n---\n")}
             const actualCacheKey = response.chainUsed
                 ? buildSmartCacheKey(blocks, query, limit, {
                     modelChain: response.chainUsed,
-                    modelName: response.modelUsed || smartCacheScope(response.chainUsed, modelName, SMART_MODEL_CONTEXT).modelName,
+                    modelName: response.modelUsed || (await smartCacheScope(response.chainUsed, modelName, SMART_MODEL_CONTEXT)).modelName,
                     grokContext: SMART_MODEL_CONTEXT,
                 })
                 : cacheKey;

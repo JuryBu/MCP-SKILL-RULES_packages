@@ -1,7 +1,7 @@
 import { DATA_CHAIN_VALUES, normalizeDataChain, type DataChain, type DataChainInput } from "./chain.js";
 import {
     getCodexThread,
-    listCodexThreadsForMetadata,
+    listCodexThreadsForMetadataAsync,
     readCodexThreadParentMap,
     type CodexThreadInfo,
 } from "./codex-client.js";
@@ -177,7 +177,7 @@ type DshCandidateMetadata = DshSessionSource & Partial<DshSessionSnapshot>;
 
 const DEFAULT_ADAPTERS: ConversationSourceAdapters = {
     codex: {
-        list: limit => listCodexThreadsForMetadata(limit),
+        list: limit => listCodexThreadsForMetadataAsync(limit),
         get: id => getCodexThread(id),
     },
     "claude-code": {
@@ -290,7 +290,7 @@ function candidateFromCodexThread(item: CodexThreadInfo, parentMap = new Map<str
         agentRole: item.agentRole || null,
         agentNickname: item.agentNickname || null,
         parentConversationId,
-        rootConversationId: rootConversationIdFor(item.id, parentMap),
+        rootConversationId: item.rootConversationId || rootConversationIdFor(item.id, parentMap),
         isChildThread,
     };
 }
@@ -582,11 +582,13 @@ async function listSourceCandidates(
         return adapters.localList ? adapters.localList(source, limit, options) : listLocalSourceCandidates(source, limit, options, diagnostics);
     }
     if (source === "codex") {
-        const parentMap = options.adapters ? new Map<string, string>() : readCodexThreadParentMap();
-        const rows = options.conversationIds?.length
-            ? (await Promise.all(options.conversationIds.map(id => adapters.codex.get(id)))).filter((item): item is CodexThreadInfo => Boolean(item))
-            : await adapters.codex.list(limit);
-        return rows.map(item => candidateFromCodexThread(item, parentMap));
+        if (options.conversationIds?.length) {
+            const parentMap = options.adapters ? new Map<string, string>() : readCodexThreadParentMap();
+            const rows = (await Promise.all(options.conversationIds.map(id => adapters.codex.get(id))))
+                .filter((item): item is CodexThreadInfo => Boolean(item));
+            return rows.map(item => candidateFromCodexThread(item, parentMap));
+        }
+        return (await adapters.codex.list(limit)).map(item => candidateFromCodexThread(item));
     }
     if (source === "claude-code") {
         const discovered = await adapters["claude-code"].discover?.(limit, options);
@@ -703,7 +705,7 @@ function conversationSourceFetchLimit(source: ConversationSource, sourceLimit: n
         || options.parentConversationId?.trim()
         || options.parentQuery?.trim()
         || options.threadMode === "children"
-        || options.threadMode === "all"
+        || (options.threadMode === "all" && source !== "codex")
     );
     if (!needsMetadataLocate) return baseLimit;
     if (source !== "codex" && source !== "claude-code" && source !== "windsurf" && source !== "antigravity") return baseLimit;

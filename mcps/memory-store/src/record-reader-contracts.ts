@@ -1,0 +1,15 @@
+export const RECORD_SECTION_TYPES = [
+    "header",
+    "phase_title",
+    "user_ops",
+    "ai_actions",
+    "decisions",
+    "outputs",
+    "verification",
+    "risks",
+    "lessons",
+    "status",
+    "tail",
+    "tags",
+    "unknown",
+] as const;

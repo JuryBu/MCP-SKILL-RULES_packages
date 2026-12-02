@@ -2,10 +2,6 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { exec } from "child_process";
-import { shouldAutoUpdateRecordAsync } from "./record-generator.js";
-import { findRecordHashAsync, resolveWorkspaceHashForRecord } from "./record-store.js";
-import { loadConversationData } from "./conversation-bridge.js";
-import { detectWorkspaceFromSteps } from "./ls-client.js";
 
 /**
  * MCP Memory Store 进程生命周期管理 v1.7
@@ -131,11 +127,14 @@ export async function waitForPendingRecords(timeoutMs = 90_000): Promise<void> {
 /** 异步检查当前对话是否需要更新 Record，静默后台执行 */
 async function triggerRecordAutoCheck(): Promise<void> {
     try {
+        const { loadConversationData } = await import("./conversation-bridge.js");
         const loaded = await loadConversationData("auto", undefined, { link: "summary" });
         if (!loaded) return;
+        const { findRecordHashAsync, resolveWorkspaceHashForRecord } = await import("./record-store.js");
+        const { shouldAutoUpdateRecordAsync } = await import("./record-generator.js");
         const cascadeId = loaded.conversationId;
         const detectedWs = loaded.chainUsed === "antigravity"
-            ? detectWorkspaceFromSteps(loaded.trajectory?.steps || [])
+            ? (await import("./ls-client.js")).detectWorkspaceFromSteps(loaded.trajectory?.steps || [])
             : (loaded.codexData?.thread.cwd || loaded.claudeCodeData?.thread.cwd);
         const detectedHash = detectedWs ? resolveWorkspaceHashForRecord(detectedWs) : null;
         const existingHash = await findRecordHashAsync(cascadeId);
@@ -244,6 +243,8 @@ let cachedIsLS: boolean | null = null;
 
 export async function isAntigravityLS(): Promise<boolean> {
     if (cachedIsLS !== null) return cachedIsLS;
+
+    if (process.env.CODEX_MCP_WRAPPER === "1") return cachedIsLS = false;
 
     if (process.platform !== "win32") {
         // 非 Windows 暂时默认非 LS（未来可扩展）

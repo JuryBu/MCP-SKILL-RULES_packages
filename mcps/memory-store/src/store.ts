@@ -5,7 +5,9 @@ import crypto from "crypto";
 import { fileURLToPath } from "url";
 import { setTimeout as sleep } from "timers/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { indexCache, type WorkspaceIndex, type MemoryIndexEntry } from "./cache.js";
+import { indexCache, memoryIdLocationCache, type WorkspaceIndex, type MemoryIndexEntry } from "./cache.js";
+import { fileStamp } from "./file-stamp.js";
+import { clearMemoryFileCaches, invalidateMemoryFileCaches } from "./memory-file-observation.js";
 
 /**
  * MCP Memory Store 存储引擎
@@ -27,6 +29,10 @@ const WORKSPACES_DIR = path.join(DATA_ROOT, "workspaces");
 const GENERAL_DIR = path.join(DATA_ROOT, "general");
 const GLOBAL_INDEX_PATH = path.join(DATA_ROOT, "_global_index.json");
 const CONFIG_PATH = path.join(DATA_ROOT, "config.json");
+
+indexCache.setFileCacheInvalidator(hash => clearMemoryFileCaches(
+    hash === undefined ? undefined : path.join(hash === "general" ? GENERAL_DIR : path.join(WORKSPACES_DIR, hash), "entries"),
+));
 
 export { DATA_ROOT, WORKSPACES_DIR, GENERAL_DIR, GLOBAL_INDEX_PATH };
 
@@ -809,49 +815,60 @@ export async function ensureWorkspaceAsync(workspacePath: string): Promise<{ has
  * 读取工作区索引（优先从 LRU 缓存获取）
  */
 export function readWorkspaceIndex(hash: string): WorkspaceIndex {
-    // general 区域有独立路径，统一走 readGeneralIndex 避免路径错误
-    if (hash === "general") return readGeneralIndex();
-
-    // 先查缓存
-    const cached = indexCache.get(hash);
-    if (cached) return cached;
-
-    // 缓存未命中，从文件加载
-    const indexPath = path.join(WORKSPACES_DIR, hash, "_index.json");
-    if (!fs.existsSync(indexPath)) {
+    const indexPath = workspaceIndexPath(hash);
+    try {
+        const stamp = fileStamp(fs.statSync(indexPath, { bigint: true }));
+        const cached = stamp && indexCache.get(hash, stamp);
+        if (cached) return cached;
+        const raw = fs.readFileSync(indexPath, "utf-8");
+        const index: WorkspaceIndex = JSON.parse(raw);
+        if (stamp && fileStamp(fs.statSync(indexPath, { bigint: true })) === stamp) {
+            indexCache.set(hash, index, stamp, Buffer.byteLength(raw));
+        }
+        return index;
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        indexCache.evict(hash);
         return { version: 1, entries: [] };
     }
-
-    const index: WorkspaceIndex = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
-    indexCache.set(hash, index); // 放入缓存
-    return index;
 }
 
 /**
  * 读取 general 区域的索引
  */
 export function readGeneralIndex(): WorkspaceIndex {
-    const cached = indexCache.get("general");
-    if (cached) return cached;
+    return readWorkspaceIndex("general");
+}
 
-    const indexPath = path.join(GENERAL_DIR, "_index.json");
-    if (!fs.existsSync(indexPath)) {
+function workspaceIndexPath(hash: string): string {
+    return path.join(hash === "general" ? GENERAL_DIR : path.join(WORKSPACES_DIR, hash), "_index.json");
+}
+
+export async function readWorkspaceIndexAsync(hash: string): Promise<WorkspaceIndex> {
+    const indexPath = workspaceIndexPath(hash);
+    try {
+        const stamp = fileStamp(await fs.promises.stat(indexPath, { bigint: true }));
+        const cached = stamp && indexCache.get(hash, stamp);
+        if (cached) return cached;
+        const raw = await fs.promises.readFile(indexPath, "utf-8");
+        const index: WorkspaceIndex = JSON.parse(raw);
+        if (stamp && fileStamp(await fs.promises.stat(indexPath, { bigint: true })) === stamp) {
+            indexCache.set(hash, index, stamp, Buffer.byteLength(raw));
+        }
+        return index;
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        indexCache.evict(hash);
         return { version: 1, entries: [] };
     }
-
-    const index: WorkspaceIndex = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
-    indexCache.set("general", index);
-    return index;
 }
 
 /**
  * 写入工作区索引（原子写入 + 更新缓存）
  */
 export function writeWorkspaceIndex(hash: string, index: WorkspaceIndex): void {
-    const dir = hash === "general" ? GENERAL_DIR : path.join(WORKSPACES_DIR, hash);
-    const indexPath = path.join(dir, "_index.json");
-    writeJsonAtomic(indexPath, index);
-    indexCache.set(hash, index); // 更新缓存
+    writeJsonAtomic(workspaceIndexPath(hash), index);
+    indexCache.evict(hash);
 }
 
 /**
@@ -1115,6 +1132,8 @@ export function writeMemoryFile(hash: string, memoryId: string, content: string)
     // 确保 entries 目录存在
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     withMemoryFileWriteLock(hash, memoryId, () => writeTextAtomic(filePath, content));
+    invalidateMemoryFileCaches(filePath);
+    memoryIdLocationCache.delete(memoryId);
 }
 
 /**
@@ -1124,6 +1143,8 @@ export function deleteMemoryFile(hash: string, memoryId: string): boolean {
     const filePath = getEntryPath(hash, memoryId);
     if (!fs.existsSync(filePath)) return false;
     withMemoryFileWriteLock(hash, memoryId, () => fs.unlinkSync(filePath));
+    invalidateMemoryFileCaches(filePath);
+    memoryIdLocationCache.delete(memoryId);
     return true;
 }
 
@@ -1137,12 +1158,22 @@ export function findMemoryById(memoryId: string): { hash: string; entry: MemoryI
     const generalEntry = generalIndex.entries.find(e => e.id === memoryId);
     if (generalEntry) return { hash: "general", entry: generalEntry };
 
+    const location = memoryIdLocationCache.get(memoryId);
+    if (location) {
+        const entry = readWorkspaceIndex(location).entries.find(item => item.id === memoryId);
+        if (entry) return { hash: location, entry };
+        memoryIdLocationCache.delete(memoryId);
+    }
+
     // 再查所有工作区
     const hashes = listWorkspaceHashes();
     for (const hash of hashes) {
         const wsIndex = readWorkspaceIndex(hash);
         const entry = wsIndex.entries.find(e => e.id === memoryId);
-        if (entry) return { hash, entry };
+        if (entry) {
+            memoryIdLocationCache.set(memoryId, hash, (memoryId.length + hash.length) * 2 + 128);
+            return { hash, entry };
+        }
     }
 
     return null;

@@ -109,7 +109,7 @@ test("exact summary with a small result limit reads bounded prefixes and keeps t
     assert.ok(heartbeats > 0, "a heartbeat must run while candidate prefix reads are pending");
     context.diagnostic(JSON.stringify({ candidates: candidates.length, bodyBytes, heartbeats, controlRespondedBeforeQuery }));
 
-    assert.match(textOf(await query({ query: "frontmatterneedle", mode: "exact", depth: "summary", limit: 1 })), /large-/u);
+    assert.match(textOf(await query({ query: "frontmatterneedle", mode: "exact", depth: "summary", limit: 1 })), /未找到/u);
     assert.match(textOf(await query({ query: "beyondprefixneedle", mode: "exact", depth: "summary", limit: 1 })), /未找到/u);
 });
 
@@ -120,7 +120,7 @@ test("immediately resolved reads still yield between bounded candidate batches",
     await query({ query: "batchwarmneedle", mode: "exact", depth: "summary", limit: 1 });
     const candidates = Array.from({ length: 48 }, (_, index) => entry(`cached-${index}`));
     await setIndex(candidates);
-    const content = Buffer.from("cachedprefixneedle " + "x".repeat(3000));
+    const content = Buffer.from("---\ntitle: Test entry\n---\ncachedprefixneedle " + "x".repeat(3000));
     let active = 0;
     let peakActive = 0;
     let opened = 0;
@@ -155,16 +155,17 @@ test("immediately resolved reads still yield between bounded candidate batches",
     assert.equal(controlRespondedBeforeQuery, true);
 });
 
-test("auto and exact preserve raw frontmatter, Unicode and the 3000-unit boundary", async () => {
-    const candidate = entry("unicode-boundary");
+test("auto and exact search indexed metadata and the first 3000 units of Unicode body", async () => {
+    const candidate = entry("unicode-boundary", "indexedtitlemarker");
     await setIndex([candidate]);
-    const start = "---\ntitle: headeronlyneedle\n---\n猫咪边界 ";
+    const start = "猫咪边界 ";
     const prefix = start + "界".repeat(3000 - start.length);
-    await fs.writeFile(getEntryPath("general", candidate.id), prefix + "outsideonlyneedle");
+    await fs.writeFile(getEntryPath("general", candidate.id), "---\ntitle: headeronlyneedle\n---\n" + prefix + "outsideonlyneedle");
     for (const mode of ["exact", "auto"]) {
-        assert.match(textOf(await query({ query: "headeronlyneedle", mode, depth: "summary", limit: 1 })), /unicode-boundary/u);
+        assert.match(textOf(await query({ query: "indexedtitlemarker", mode, depth: "summary", limit: 1 })), /unicode-boundary/u);
         assert.match(textOf(await query({ query: "猫咪边界", mode, depth: "summary", limit: 1 })), /unicode-boundary/u);
     }
+    assert.match(textOf(await query({ query: "headeronlyneedle", mode: "exact", depth: "summary", limit: 1 })), /未找到/u);
     assert.match(textOf(await query({ query: "outsideonlyneedle", mode: "exact", depth: "summary", limit: 1 })), /未找到/u);
 });
 
@@ -193,6 +194,6 @@ test("global candidates read the body from their original workspace", async () =
     await setIndex([]);
     const candidate = entry("other-workspace");
     await setIndex([candidate], "query-fixture-workspace");
-    await fs.writeFile(getEntryPath("query-fixture-workspace", candidate.id), "foreignbodyneedle");
+    await fs.writeFile(getEntryPath("query-fixture-workspace", candidate.id), "---\ntitle: Test entry\n---\nforeignbodyneedle");
     assert.match(textOf(await query({ query: "foreignbodyneedle", mode: "exact", scope: "global", depth: "summary", limit: 1 })), /other-workspace/u);
 });

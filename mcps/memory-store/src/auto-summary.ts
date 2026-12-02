@@ -4,7 +4,7 @@ import type { AutoSummaryGenerationResult } from "./auto-summary-types.js";
 export type { AutoSummaryGenerationResult, AutoSummaryProvenance } from "./auto-summary-types.js";
 import type { Chain } from "./chain.js";
 import { DEFAULT_ANTIGRAVITY_LS_MODEL } from "./ls-model-defaults.js";
-export { captureAutoSummarySnapshot, captureAutoSummaryFileSnapshot, autoSummarySourceFingerprint, type AutoSummarySnapshot } from "./auto-summary-snapshot.js";
+export { captureAutoSummarySnapshot, captureAutoSummaryFileSnapshot, autoSummarySourceFingerprint, shouldGenerateAutoSummaryForUpdate, type AutoSummarySnapshot } from "./auto-summary-snapshot.js";
 export { writeAutoSummaryIfUnchanged, recoverAutoSummaryWriteback, restoreAutoSummaryWriteback, autoSummaryRecoveryInfo, type AutoSummaryWritebackResult } from "./auto-summary-storage.js";
 import { withToolConcurrency } from "./tool-concurrency.js";
 
@@ -54,20 +54,6 @@ export function buildAutoSummaryPrompt(title: string, tags: string[], content: s
 
 记忆输入（JSON）：
 ${JSON.stringify(input)}`;
-}
-
-export function shouldGenerateAutoSummaryForUpdate(input: {
-    contentChanged: boolean;
-    titleChanged: boolean;
-    tagsChanged: boolean;
-    existingAutoSummary?: string;
-    existingSummaryPending?: boolean;
-}): boolean {
-    return input.contentChanged
-        || input.titleChanged
-        || input.tagsChanged
-        || input.existingSummaryPending === true
-        || !input.existingAutoSummary?.trim();
 }
 
 export async function generateAutoSummary(

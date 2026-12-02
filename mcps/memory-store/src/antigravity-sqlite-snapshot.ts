@@ -1,8 +1,10 @@
 import fs from "fs/promises";
-import { createReadStream } from "fs";
+import { createReadStream, createWriteStream } from "fs";
 import os from "os";
 import path from "path";
 import { createHash } from "crypto";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { assertAntigravityReadActive, type AntigravityLocalCandidate, type AntigravityLocalFile, type AntigravityLocalOptions } from "./antigravity-local-sources.js";
 
@@ -44,6 +46,23 @@ async function digestFile(filename: string, options: AntigravityLocalOptions): P
     return digest.digest("hex");
 }
 
+async function copyAndDigestFile(source: string, target: string, options: AntigravityLocalOptions): Promise<string> {
+    const digest = createHash("sha256");
+    const hashWhileCopying = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+            try {
+                assertAntigravityReadActive(options);
+                digest.update(chunk);
+                callback(null, chunk);
+            } catch (error) {
+                callback(error as Error);
+            }
+        },
+    });
+    await pipeline(createReadStream(source), hashWhileCopying, createWriteStream(target, { flags: "wx" }));
+    return digest.digest("hex");
+}
+
 export async function withAntigravitySqliteSnapshot<Result>(
     metadata: Pick<AntigravityLocalCandidate, "files">,
     options: AntigravityLocalOptions,
@@ -65,10 +84,9 @@ export async function withAntigravitySqliteSnapshot<Result>(
         for (const file of files) {
             assertAntigravityReadActive(options);
             const target = file.path.endsWith("-wal") ? `${snapshotPath}-wal` : snapshotPath;
-            await fs.copyFile(file.path, target);
+            const copiedDigest = await copyAndDigestFile(file.path, target, options);
             const sourceDigest = await digestFile(file.path, options);
-            const copiedDigest = await digestFile(target, options);
-            if (sourceDigest !== copiedDigest) throw sourceChanged();
+            if (sourceDigest !== copiedDigest || (await fs.stat(target)).size !== file.size) throw sourceChanged();
         }
         await assertDatabaseFiles(metadata, source.path, options);
         const sqlite = await import("node:sqlite");

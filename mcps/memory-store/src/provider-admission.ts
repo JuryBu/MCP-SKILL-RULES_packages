@@ -30,6 +30,7 @@ import {
     type ProviderLeaseRecoveryRead,
     type ProviderRecoveredLeaseSettlement,
 } from "./provider-control-store.js";
+import { waitForProviderControlReadiness } from "./provider-startup-barrier.js";
 
 export const PROVIDER_ADMISSION_MODES = ["legacy", "shadow", "test", "enforced"] as const;
 export type ProviderAdmissionMode = typeof PROVIDER_ADMISSION_MODES[number];
@@ -212,6 +213,7 @@ export class ProviderAdmission {
 
     async acquire(provider: ProviderId, trafficClass: ProviderTrafficClass, invocation: ProviderAdmissionInvocation): Promise<ProviderAdmissionPermit> {
         assertInvocation(invocation);
+        await waitForProviderControlReadiness();
         if (this.closing || this.closed) throw new ProviderAdmissionError("provider admission 已关闭", "ADMISSION_CLOSED");
         if (!isLiveMode(this.mode)) return this.acquireBypass(provider, trafficClass, invocation);
         if (invocation.signal?.aborted) throw new ProviderAdmissionCancelledError(invocation.attemptId);
@@ -241,6 +243,7 @@ export class ProviderAdmission {
 
     async tryAcquire(provider: ProviderId, trafficClass: ProviderTrafficClass, invocation: ProviderAdmissionInvocation): Promise<ProviderAdmissionPermit | null> {
         assertInvocation(invocation);
+        await waitForProviderControlReadiness();
         if (this.closing || this.closed) throw new ProviderAdmissionError("provider admission 已关闭", "ADMISSION_CLOSED");
         if (!isLiveMode(this.mode)) return await this.acquireBypass(provider, trafficClass, invocation);
         if (invocation.signal?.aborted) throw new ProviderAdmissionCancelledError(invocation.attemptId);
@@ -292,6 +295,8 @@ export class ProviderAdmission {
 
     async wake(provider?: ProviderId): Promise<void> {
         if (!isLiveMode(this.mode) || this.closing || this.closed) return;
+        await waitForProviderControlReadiness();
+        if (this.closing || this.closed) return;
         if (provider) {
             await this.pump(provider);
             return;
@@ -330,6 +335,7 @@ export class ProviderAdmission {
     }
 
     async snapshot(provider: ProviderId): Promise<ProviderAdmissionSnapshot> {
+        await waitForProviderControlReadiness();
         const runtime = this.runtimes[provider];
         if (!isLiveMode(this.mode)) {
             return {
@@ -369,11 +375,13 @@ export class ProviderAdmission {
     }
 
     async readControlState(): Promise<ProviderControlState | null> {
+        await waitForProviderControlReadiness();
         if (!isLiveMode(this.mode)) return null;
         return structuredClone(await this.readCurrentState());
     }
 
     async recoverAttempt(provider: ProviderId, attemptId: string): Promise<ProviderAdmissionLeaseRecovery> {
+        await waitForProviderControlReadiness();
         if (this.mode === "test" && !this.closing && !this.closed) {
             await this.withControlOperation(async () => {
                 const current = await readProviderControlStore(this.storeOptions);
@@ -391,6 +399,7 @@ export class ProviderAdmission {
 
     async settleRecoveredLease(identity: ProviderLeaseIdentity): Promise<ProviderAdmissionRecoveredLeaseSettlement> {
         if (!isLiveMode(this.mode)) return { kind: "already-settled" };
+        await waitForProviderControlReadiness();
         if (this.closed) throw new ProviderAdmissionFencedError("provider admission 已关闭，不能恢复 lease");
         return await this.withControlOperation(async () => {
             await this.ensureOwner();
@@ -415,6 +424,7 @@ export class ProviderAdmission {
 
     async clearTimeFrozen(provider: ProviderId, evidence: string): Promise<ProviderAdmissionManualRecovery> {
         if (!isLiveMode(this.mode)) throw new ProviderAdmissionError("legacy/shadow 模式没有可清除的 live time_frozen", "NO_LIVE_CONTROL");
+        await waitForProviderControlReadiness();
         if (this.closing || this.closed) throw new ProviderAdmissionError("provider admission 已关闭", "ADMISSION_CLOSED");
         if (!evidence.trim()) throw new ProviderAdmissionError("人工解冻必须带可审计证据", "MANUAL_RECOVERY_EVIDENCE_REQUIRED");
         const recovery = await this.withControlOperation(async () => {

@@ -1,3 +1,5 @@
+import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { updateTool } from "./tool-definitions.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { touchActivity, appendTiming } from "../lifecycle.js";
@@ -17,11 +19,9 @@ import {
 } from "../store.js";
 import {
     captureAutoSummaryFileSnapshot,
-    generateAutoSummaryResult,
     shouldGenerateAutoSummaryForUpdate,
-    writeAutoSummaryIfUnchanged,
     type AutoSummarySnapshot,
-} from "../auto-summary.js";
+} from "../auto-summary-snapshot.js";
 import { resolveModelOnlyChainSplit, type Chain } from "../chain.js";
 import { formatToolError } from "../error-format.js";
 import { modelChainInputSchema } from "./schema-utils.js";
@@ -32,22 +32,11 @@ import { parseAutoSummaryProvenance, pendingAutoSummaryProvenance } from "../aut
  * 支持 content 替换 / append 追加 / title/searchSummary/tags 更新
  */
 export function registerUpdate(server: McpServer): void {
-    server.tool(
-        "memory_update",
-        "更新已有记忆的内容、标题、标签、分类或搜索摘要。支持追加模式（append）。",
-        {
-            id: z.string().describe("记忆 ID"),
-            content: z.string().optional().describe("替换全部正文"),
-            append: z.string().optional().describe("追加到正文末尾（自动加时间戳分隔）"),
-            title: z.string().optional().describe("更新标题"),
-            searchSummary: z.string().optional().describe("更新搜索摘要"),
-            tags: z.array(z.string()).optional().describe("新增标签（合并到已有，不覆盖）"),
-            removeTags: z.array(z.string()).optional().describe("移除指定标签"),
-            category: z.enum(["problem-solution", "technical-note", "conversation", "general"]).optional().describe("更新分类"),
-            pinned: z.boolean().optional().describe("设置/取消置顶"),
-            modelChain: modelChainInputSchema("modelChain", "autoSummary 模型链路；未填回退到 chain，再默认 auto"),
-            chain: modelChainInputSchema("chain", "兼容旧参数：autoSummary 模型链路，modelChain 未填时使用"),
-        },
+    server.tool(updateTool.name, updateTool.description, updateTool.inputSchema, createUpdateToolHandler());
+}
+
+export function createUpdateToolHandler(): ToolCallback<typeof updateTool.inputSchema> {
+    return (
         async ({ id, content, append, title, searchSummary, tags, removeTags, category, pinned, chain, modelChain }) => {
             touchActivity();
             const startTime = Date.now();
@@ -252,6 +241,7 @@ async function triggerAutoSummaryUpdate(
     chain: Chain
 ): Promise<void> {
     try {
+        const { generateAutoSummaryResult, writeAutoSummaryIfUnchanged } = await import("../auto-summary.js");
         const generated = await generateAutoSummaryResult(snapshot.title, snapshot.tags, snapshot.body, chain);
         const summary = generated.summary;
 

@@ -1,3 +1,5 @@
+import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { batchTool } from "./tool-definitions.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { touchActivity, appendTiming } from "../lifecycle.js";
@@ -35,41 +37,13 @@ import { autoSummaryCurrentnessNotice, inspectIndexedAutoSummaryCurrentness, pro
  */
 
 /** 单个操作的类型 */
-const OperationSchema = z.object({
-    action: z.enum(["write", "read", "query", "update", "delete"]),
-    // write 参数
-    title: z.string().optional(),
-    content: z.string().optional(),
-    searchSummary: z.string().optional(),
-    tags: z.array(z.string()).optional(),
-    workspace: z.string().optional(),
-    category: z.enum(["problem-solution", "technical-note", "conversation", "general"]).optional(),
-    conversationId: z.string().optional(),
-    // read/update/delete 参数
-    id: z.string().optional(),
-    startLine: z.number().optional(),
-    endLine: z.number().optional(),
-    append: z.string().optional(),
-    // query 参数
-    query: z.string().optional(),
-    grep: z.string().optional(),
-    depth: z.enum(["index", "summary", "full"]).optional(),
-    mode: z.enum(["auto", "exact", "fuzzy", "smart"]).optional(),
-    modelChain: modelChainInputSchema("modelChain"),
-    chain: modelChainInputSchema("chain"),
-    limit: z.number().optional(),
-    // pinned 参数
-    pinned: z.boolean().optional(),
-});
 
 export function registerBatch(server: McpServer): void {
-    server.tool(
-        "memory_batch",
-        "一次调用执行多个记忆操作。适用于批量导入、链式查询、多条更新。最多 20 个操作。",
-        {
-            operations: z.array(OperationSchema).max(20).describe("操作列表（最多 20 个）"),
-            workspace: z.string().optional().describe("统一工作区（可被单个操作覆盖）"),
-        },
+    server.tool(batchTool.name, batchTool.description, batchTool.inputSchema, createBatchToolHandler());
+}
+
+export function createBatchToolHandler(): ToolCallback<typeof batchTool.inputSchema> {
+    return (
         async ({ operations, workspace }) => {
             touchActivity();
             const startTime = Date.now();

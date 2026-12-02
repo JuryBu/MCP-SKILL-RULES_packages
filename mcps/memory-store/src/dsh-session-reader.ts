@@ -176,7 +176,7 @@ const DSH_READER_REVISION = "3";
 const DSH_DEFAULT_MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
 const DSH_DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES = 16 * 1024 * 1024;
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
-const xxhashApi = xxhash();
+let xxhashApi: ReturnType<typeof xxhash> | undefined;
 
 export class DshSessionReaderError extends Error {
     constructor(message: string) {
@@ -1017,7 +1017,7 @@ async function decompressZstdFrame(
     }
     const outputLimit = Math.min(remainingBytes, maxFrameBytes);
     let frameBytes = 0;
-    const checksum = expectedChecksum === undefined ? undefined : (await xxhashApi).create64();
+    const checksum = expectedChecksum === undefined ? undefined : (await (xxhashApi ??= xxhash())).create64();
     const decompressor = new ZstdDecompress(chunk => {
         onOutput?.(chunk);
         check?.();

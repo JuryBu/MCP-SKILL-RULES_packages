@@ -1,4 +1,6 @@
-﻿import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { goldenExtractTool } from "./tool-definitions.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { touchActivity, appendTiming } from "../lifecycle.js";
 import { formatRoundForMessageRoles, type ConversationRound, type ConversationMessageRole } from "../trajectory.js";
@@ -119,25 +121,12 @@ registerBackgroundTaskRecoveryHandler("golden-extract", async (task) => {
 });
 
 export function registerGoldenExtract(server: McpServer, overrides: GoldenExtractDependencies = {}): void {
+    server.tool(goldenExtractTool.name, goldenExtractTool.description, goldenExtractTool.inputSchema, createGoldenExtractToolHandler(overrides));
+}
+
+export function createGoldenExtractToolHandler(overrides: GoldenExtractDependencies = {}): ToolCallback<typeof goldenExtractTool.inputSchema> {
     const dependencies = { ...goldenExtractDefaults, ...overrides };
-    server.tool(
-        "conversation_golden_extract",
-        "从对话中提取关键信息（决策、发现、踩坑经验），并与现有记忆对比去重。帮助发现对话中值得持久化但尚未保存的知识。",
-        {
-            conversationId: z.string().optional().describe("对话 ID；选择progressive范围时必须显式填写当前调用者conversationId，用于任务归属核验"),
-            progressiveTaskId: z.string().optional().describe("已发布范围所属的progressive任务ID，必须与非空rangeRefs配套；两者均未提供时保留原完整缓存路线"),
-            rangeRefs: z.array(z.string().min(1)).optional().describe("明确选择的已发布pcache轮次引用；只提取所选范围，来源与partial标记随结果返回"),
-            stepStart: z.number().optional().describe("起始步骤偏移（从对话的特定位置开始分析）"),
-            stepEnd: z.number().optional().describe("结束步骤偏移"),
-            autoCompare: z.boolean().optional().describe("是否自动与记忆对比去重（默认 true）"),
-            workspace: z.string().optional().describe("搜索去重的目标工作区（默认搜索全部）"),
-            chain: z.enum(CHAIN_COMPAT_INPUT_VALUES).optional().describe("兼容旧参数：dataChain/modelChain 未填时沿用此链路；chain=\"windsurf\" 只作为 dataChain，chain=\"grok\"/\"agy\" 只作为 modelChain"),
-            dataChain: dataChainInputSchema("dataChain", "读取对话数据的宿主链路；未填用 chain，支持 windsurf；agy 与 Grok 只支持 modelChain"),
-            modelChain: modelChainInputSchema("modelChain", "调用模型提取片段的链路；未填用 chain；agy=本地 CLI 的三模型内部 fallback，Grok=本机 progrok proxy。Windsurf 只支持 dataChain"),
-            background: z.boolean().optional().describe("三态后台：true=强制后台立即返回 taskId / false=强制同步 / 不传时自动后台排队，后续用 taskId 查询"),
-            taskId: z.string().optional().describe("查询后台提取任务的 taskId"),
-            waitSeconds: z.number().optional().describe("查询后台任务时等待秒数(1-300)，任务完成时提前返回"),
-        },
+    return (
         async (args) => {
             touchActivity();
             const startTime = Date.now();

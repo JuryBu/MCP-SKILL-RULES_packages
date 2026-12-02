@@ -2952,10 +2952,17 @@ export class RecordSchedulerRuntime {
         const deadline = waitSeconds === undefined
             ? Number.POSITIVE_INFINITY
             : Date.now() + Math.max(0, Math.min(waitSeconds, 300)) * 1000;
+        let pollMs = 25;
         while (true) {
-            const status = this.status(taskId) || this.control.status(taskId);
-            if (!status || isTerminalTaskState(authoritativeSchedulerTaskState(status)) || Date.now() >= deadline) return status;
-            await new Promise(resolve => setTimeout(resolve, 25));
+            const stored = readRecordSchedulerLedgerStoreSync(taskId, { expectPublished: false });
+            const task = stored.kind === "current" ? stored.ledger.task : null;
+            const state = !task || task.repairState === "Required" || task.repairState === "Repairing" ? "RepairRequired" : task.state;
+            if (isTerminalTaskState(state) || Date.now() >= deadline) {
+                const status = this.control.status(taskId);
+                if (isTerminalTaskState(authoritativeSchedulerTaskState(status)) || Date.now() >= deadline) return status;
+            }
+            await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(0, deadline - Date.now()))));
+            pollMs = Math.min(pollMs * 2, 100);
         }
     }
 

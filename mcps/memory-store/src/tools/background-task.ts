@@ -1,5 +1,6 @@
+import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { backgroundTaskStatusTool, backgroundTaskCancelTool } from "./tool-definitions.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { z } from "zod";
 import {
     cancelBackgroundTask,
     formatBackgroundTask,
@@ -7,12 +8,8 @@ import {
     waitForBackgroundTask,
 } from "../background-tasks.js";
 import { touchActivity } from "../lifecycle.js";
-import {
-    formatRecordSchedulerCancel,
-    formatRecordSchedulerTaskStatus,
-    getRecordSchedulerRuntime,
-} from "../record-scheduler-runtime.js";
 import { isTerminalTaskState } from "../record-scheduler-contracts.js";
+import { recordMutationReadinessBarrier, waitForRecordMutationReadiness } from "../record-startup-barrier.js";
 
 function textResponse(text: string) {
     return {
@@ -24,21 +21,14 @@ function schedulerProjectionRepairRequired(task: { id: string; kind: string }): 
     return `⚠️ Record scheduler ${task.kind} ${task.id} 的持久 projection 仍存在，但权威 scheduler ledger 不可读取；拒绝回退 generic status/cancel，需按 RepairRequired 处理`;
 }
 
-const BackgroundTaskStatusSchema = {
-    taskId: z.string().describe("后台任务 ID"),
-    waitSeconds: z.number().optional().describe("查询后台任务时等待秒数(1-300)，任务完成时提前返回"),
-};
 
-const BackgroundTaskCancelSchema = {
-    taskId: z.string().describe("后台任务 ID"),
-    reason: z.string().optional().describe("取消原因，默认 用户取消"),
-};
 
 export async function handleBackgroundTaskStatus(
     taskId: string,
     waitSeconds?: number,
 ): Promise<{ content: Array<{ type: "text"; text: string }> }> {
     touchActivity({ skipRecordAutoCheck: true });
+    const { getRecordSchedulerRuntime, formatRecordSchedulerTaskStatus } = await import("../record-scheduler-runtime.js");
     const runtime = getRecordSchedulerRuntime();
     const schedulerStatus = runtime.status(taskId);
     if (schedulerStatus) {
@@ -60,6 +50,11 @@ export async function handleBackgroundTaskCancel(
     reason?: string,
 ): Promise<{ content: Array<{ type: "text"; text: string }> }> {
     touchActivity({ skipRecordAutoCheck: true });
+    if (recordMutationReadinessBarrier.snapshot().state === "recovering"
+        && (taskId.startsWith("record-scheduler-") || taskId.startsWith("record-update-") || taskId.startsWith("record-batch-update-"))) {
+        await waitForRecordMutationReadiness();
+    }
+    const { getRecordSchedulerRuntime, formatRecordSchedulerCancel } = await import("../record-scheduler-runtime.js");
     const scheduler = await getRecordSchedulerRuntime().cancel(taskId);
     if (scheduler) return textResponse(formatRecordSchedulerCancel(scheduler));
     const projectionHint = getRecordSchedulerProjectionHint(taskId);
@@ -71,17 +66,14 @@ export async function handleBackgroundTaskCancel(
 }
 
 export function registerBackgroundTask(server: McpServer): void {
-    server.tool(
-        "background_task_status",
-        "统一查询 task-backed 后台任务状态。兼容旧入口：record_manage(task_status)、stage_guard(check, taskId)、conversation_read_original(deep_locate_status)、conversation_golden_extract(taskId)。",
-        BackgroundTaskStatusSchema,
-        async ({ taskId, waitSeconds }) => handleBackgroundTaskStatus(taskId, waitSeconds),
-    );
+    server.tool(backgroundTaskStatusTool.name, backgroundTaskStatusTool.description, backgroundTaskStatusTool.inputSchema, createBackgroundTaskStatusToolHandler());
+    server.tool(backgroundTaskCancelTool.name, backgroundTaskCancelTool.description, backgroundTaskCancelTool.inputSchema, createBackgroundTaskCancelToolHandler());
+}
 
-    server.tool(
-        "background_task_cancel",
-        "统一取消 task-backed 后台任务。兼容旧入口：conversation_read_original(deep_locate_cancel)；stage_guard(action=\"cancel\") 保留原“取消 Guard 锁”语义，不走这里。",
-        BackgroundTaskCancelSchema,
-        async ({ taskId, reason }) => handleBackgroundTaskCancel(taskId, reason),
-    );
+export function createBackgroundTaskStatusToolHandler(): ToolCallback<typeof backgroundTaskStatusTool.inputSchema> {
+    return async ({ taskId, waitSeconds }) => handleBackgroundTaskStatus(taskId, waitSeconds);
+}
+
+export function createBackgroundTaskCancelToolHandler(): ToolCallback<typeof backgroundTaskCancelTool.inputSchema> {
+    return async ({ taskId, reason }) => handleBackgroundTaskCancel(taskId, reason);
 }

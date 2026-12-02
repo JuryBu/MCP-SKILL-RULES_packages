@@ -41,6 +41,20 @@ export function autoSummarySourceFingerprint(content: string): string | null {
     return crypto.createHash("sha256").update(parts.prefix + stripAutoSummaryFields(parts.metadata) + parts.suffix).digest("hex");
 }
 
+export function shouldGenerateAutoSummaryForUpdate(input: {
+    contentChanged: boolean;
+    titleChanged: boolean;
+    tagsChanged: boolean;
+    existingAutoSummary?: string;
+    existingSummaryPending?: boolean;
+}): boolean {
+    return input.contentChanged
+        || input.titleChanged
+        || input.tagsChanged
+        || input.existingSummaryPending === true
+        || !input.existingAutoSummary?.trim();
+}
+
 export function captureAutoSummaryFileSnapshot(content: string, fallbackTitle = "", fallbackTags: string[] = []): AutoSummarySnapshot | null {
     const parsed = parseMemoryFile(content);
     const sourceFingerprint = autoSummarySourceFingerprint(content);

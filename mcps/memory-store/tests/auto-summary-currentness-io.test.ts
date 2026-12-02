@@ -132,6 +132,17 @@ try {
     assert.equal(api.projectCurrentAutoSummary(small.entry, "general").autoSummary, "shortsummary");
     assert.equal((await api.projectCurrentAutoSummaryAsync(small.entry, "general")).autoSummary, "shortsummary");
     assert.equal(counters.bytes, 0); evidence("small: sync+async cache hits");
+    reset();
+    assert.equal((await api.projectCurrentAutoSummaryAsync(small.entry, "general", { filePath: small.filePath })).autoSummary, "shortsummary");
+    assert.equal(counters.opens, 0);
+    assert.equal(counters.bytes, 0);
+    evidence("query observation: no additional open on an unchanged summary");
+    const { indexCache } = await import("../src/cache.js");
+    indexCache.clear();
+    reset();
+    assert.equal((await api.projectCurrentAutoSummaryAsync(small.entry, "general", { filePath: small.filePath })).autoSummary, "shortsummary");
+    assert.ok(counters.bytes > 0);
+    evidence("GC discards the source-checked summary cache without changing the memory");
     fs.appendFileSync(small.filePath, " changed");
     reset();
     assert.equal((await api.inspectIndexedAutoSummaryCurrentnessAsync(small.entry, "general")).status, "stale");
@@ -199,6 +210,7 @@ try {
     fs.utimesSync(timestamp.filePath, fixedTime, fixedTime);
     assert.equal(api.inspectIndexedAutoSummaryCurrentness(timestamp.entry, "general").status, "current");
     const oldTimes = fs.statSync(timestamp.filePath, { bigint: true });
+    await new Promise<void>(resolve => setTimeout(resolve, 30));
     fs.writeFileSync(timestamp.filePath, timestamp.content.replace("small current body", "small changed body"));
     fs.utimesSync(timestamp.filePath, fixedTime, fixedTime);
     const restored = fs.statSync(timestamp.filePath, { bigint: true });
@@ -209,15 +221,15 @@ try {
     assert.equal((await api.inspectIndexedAutoSummaryCurrentnessAsync(timestamp.entry, "general")).status, "stale");
     assert.ok(counters.bytes > 0); evidence("same-size rewrite with restored mtime invalidates cache");
 
-    const lru = Array.from({ length: 257 }, (_, index) => fixture(`lru-${index}`));
+    const lru = Array.from({ length: 2049 }, (_, index) => fixture(`lru-${index}`));
     for (const item of lru) assert.equal(api.inspectIndexedAutoSummaryCurrentness(item.entry, "general").status, "current");
     reset();
-    assert.equal(api.inspectIndexedAutoSummaryCurrentness(lru[256].entry, "general").status, "current");
+    assert.equal(api.inspectIndexedAutoSummaryCurrentness(lru[2048].entry, "general").status, "current");
     assert.equal(counters.bytes, 0);
     assert.equal(api.inspectIndexedAutoSummaryCurrentness(lru[0].entry, "general").status, "current");
-    assert.ok(counters.bytes > 0); evidence("256-path LRU: latest cached, oldest evicted");
+    assert.ok(counters.bytes > 0); evidence("2048-path LRU: latest cached, oldest evicted");
     assert.equal(counters.fullReads, 0); assert.equal(networkCalls, 0);
-    console.log("PASS: bounded sync/async I/O, metadata rejection, cache invalidation, growth/replacement, unavailable, hash priority, 256-path LRU; networkCalls=0");
+    console.log("PASS: bounded sync/async I/O, metadata rejection, cache invalidation, growth/replacement, unavailable, hash priority, 2048-path LRU; networkCalls=0");
 } finally {
     readHook = undefined;
     fs.openSync = originalOpen; fs.readSync = originalRead; fs.closeSync = originalClose;

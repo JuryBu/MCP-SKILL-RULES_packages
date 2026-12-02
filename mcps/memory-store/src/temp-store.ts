@@ -74,30 +74,30 @@ export async function createTempFilePathAsync(prefix: string, slug: string): Pro
 /**
  * 清理过期临时文件
  */
-export function cleanOldTempFiles(): void {
+export async function cleanOldTempFiles(): Promise<void> {
     if (!fs.existsSync(TEMP_DIR)) return;
 
     const now = Date.now();
     let cleaned = 0;
 
-    const cleanDir = (dir: string): boolean => {
+    const cleanDir = async (dir: string): Promise<boolean> => {
         let hasLiveEntries = false;
-        const entries = fs.readdirSync(dir, { withFileTypes: true });
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
             const entryPath = path.join(dir, entry.name);
             try {
                 if (entry.isDirectory()) {
-                    const empty = cleanDir(entryPath);
+                    const empty = await cleanDir(entryPath);
                     if (empty) {
-                        fs.rmdirSync(entryPath);
+                        await fs.promises.rmdir(entryPath);
                     } else {
                         hasLiveEntries = true;
                     }
                     continue;
                 }
-                const stat = fs.statSync(entryPath);
+                const stat = await fs.promises.lstat(entryPath);
                 if (stat.isFile() && now - stat.mtimeMs > MAX_AGE_MS) {
-                    fs.unlinkSync(entryPath);
+                    await fs.promises.unlink(entryPath);
                     cleaned++;
                 } else {
                     hasLiveEntries = true;
@@ -110,7 +110,7 @@ export function cleanOldTempFiles(): void {
     };
 
     try {
-        cleanDir(TEMP_DIR);
+    await cleanDir(TEMP_DIR);
     } catch { /* 忽略目录读取错误 */ }
 
     if (cleaned > 0) {

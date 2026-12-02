@@ -1,4 +1,6 @@
-﻿import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { recordTool, ConversationRawSourceSchema } from "./tool-definitions.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import fs from "fs";
 import path from "path";
 import crypto from "node:crypto";
@@ -94,6 +96,7 @@ import {
     isValidBackgroundTaskId,
     recoverBackgroundTask,
     registerBackgroundTaskRecoveryHandler,
+    listPersistedBackgroundTaskIds,
     startBackgroundTask,
     waitForBackgroundTask,
 } from "../background-tasks.js";
@@ -133,7 +136,7 @@ import {
     type RecordUpdateSharedPermit,
 } from "../record-update-coordination.js";
 import type { ConcurrencyGateAcquireOptions, ConcurrencyGatePermit, ConcurrencyGateSnapshot } from "../concurrency-gate.js";
-import { waitForRecordMutationReadiness } from "../record-startup-barrier.js";
+import { recordMutationReadinessBarrier, waitForRecordMutationReadiness } from "../record-startup-barrier.js";
 import type { GrokExecDiagnostics } from "../grok-client.js";
 
 type RecordManageScope = "workspace" | "global" | "general";
@@ -202,7 +205,6 @@ const RecordSourceCacheReferenceSchema = z.object({
     cacheReadStartRound: z.number().int().min(1).optional(),
 });
 
-const ConversationRawSourceSchema = z.enum(["auto", "local", "ls", "cache"]);
 
 const RecordUpdateResumePayloadSchema = z.object({
     kind: z.literal("record-update"),
@@ -705,10 +707,9 @@ function readPersistedRecordTask(taskId: string): BackgroundTask | null {
 
 function listPersistedRecordTasks(): BackgroundTask[] {
     try {
-        if (!fs.existsSync(recordTasksDirPath())) return [];
-        return fs.readdirSync(recordTasksDirPath())
-            .filter(entry => entry.endsWith(".json"))
-            .map(entry => readPersistedRecordTask(entry.slice(0, -5)))
+        return listPersistedBackgroundTaskIds()
+            .filter(taskId => taskId.startsWith("record-scheduler-") || taskId.startsWith("record-update-") || taskId.startsWith("record-batch-update-"))
+            .map(taskId => readPersistedRecordTask(taskId))
             .filter((task): task is BackgroundTask => Boolean(task));
     } catch {
         return [];
@@ -1317,7 +1318,7 @@ function formatSchedulerResumeResult(result: Awaited<ReturnType<RecordSchedulerR
     throw new RecordSchedulerRepairRequiredError("Record scheduler resume 返回了不可结算状态");
 }
 
-function ensureRecordRecoveryHandlersRegistered(): void {
+export function ensureRecordRecoveryHandlersRegistered(): void {
     if (!getBackgroundTaskRecoveryHandler("record-update")) {
         registerBackgroundTaskRecoveryHandler("record-update", async task => ({
             mode: "resume",
@@ -1505,116 +1506,12 @@ async function isSupersededRecordAsync(hash: string, conversationId: string): Pr
  * record_manage — 对话记录管理工具 v1.8
  */
 export function registerRecord(server: McpServer): void {
+    server.tool(recordTool.name, recordTool.description, recordTool.inputSchema, createRecordToolHandler());
+}
+
+export function createRecordToolHandler(): ToolCallback<typeof recordTool.inputSchema> {
     ensureRecordRecoveryHandlersRegistered();
-    server.tool(
-        "record_manage",
-        `管理对话记录（Record）。Record 是对话的结构化过程日志，按模型链路生成并保存来源和版本。
-action:
-- update: 触发 Record 生成/更新（拉取对话内容 → 按 modelChain 生成）
-- list: 列出工作区下所有 Record 概览
-- read: 读取指定 Record（支持行范围）
-- search: 在 Record 中搜索关键词
-- guide: 为长 Record 生成带来源的 read/search 阅读建议，不生成事实摘要
-- edit: 手动修改 Record（content 替换 / append 追加）
-- delete: 删除指定 Record（不传 conversationId 则清空工作区全部 Record）
-- audit_ownership: 只读核查指定conversationId；recordIds显式多目标，auditAll=true明确全范围，limit按唯一ID分组，支持auditCursor续页
-- repair_ownership: 归属修复，默认 dry-run，只输出迁移计划
-- migrate_unknown_chain: 扫描 chain="unknown" 的历史索引，默认只读；仅四宿主权威证据唯一且完整时可显式 apply
-- batch_update: 批量更新工作区内多个对话的 Record（按时间/源/工作区筛选候选，后台执行）
-- bulk_update: batch_update 的安全别名，用于避开共享 broker 对 batch_update 名称的全局拦截
-- recover: 列出或恢复可恢复的 Record 后台任务
-- batch_delete: 删除工作区下所有 Record
-- task_status: 查询后台任务状态（update/batch_update/bulk_update/guide 返回 taskId 后用此查询）
-- cancel: 兼容入口，按 taskId 取消 Record 后台任务；其它后台任务优先使用 background_task_cancel
-- stale_check: 检测范围内哪些 Record 已过期（对话有新内容但 Record 未跟进）；近期列表未找到的 Record 标为 unresolved，仅统计不改动`,
-        {
-            action: z.enum(["update", "list", "read", "search", "guide", "edit", "delete", "batch_update", "bulk_update", "recover", "batch_delete", "task_status", "cancel", "audit_ownership", "repair_ownership", "migrate_unknown_chain", "stale_check"])
-                .describe("操作类型"),
-            conversationId: z.string().optional()
-                .describe("对话 ID（update 不传则自动获取当前对话）；audit默认目标，显式recordIds/auditAll时仅保留调用来源身份"),
-            workspace: z.string().optional()
-                .describe("Record 存储工作区路径；范围操作默认 scope=workspace，必须显式提供非空路径；共享 broker 不从 cwd 或 conversationId 猜测。audit 的来源工作区仍取原对话元数据"),
-            scope: z.enum(["workspace", "global", "general"]).optional()
-                .describe("[list/search/guide/audit_ownership/repair_ownership/migrate_unknown_chain/stale_check] 默认 workspace，须提供 workspace；general 显式选择通用区，global 显式选择全部范围"),
-            includeGeneral: z.boolean().optional()
-                .describe("[list/search/audit_ownership/stale_check] 兼容开关：显式把 general 也并入 workspace 结果，默认 false"),
-            query: z.string().optional()
-                .describe("[search] 搜索关键词"),
-            mode: z.enum(["auto", "exact", "fuzzy", "smart"]).optional()
-                .describe("[search] 搜索模式：auto/exact/fuzzy/smart，默认 auto"),
-            content: z.string().optional()
-                .describe("[edit] 替换全文"),
-            append: z.string().optional()
-                .describe("[edit] 追加到末尾"),
-            startLine: z.number().optional()
-                .describe("[read] 起始行号"),
-            endLine: z.number().optional()
-                .describe("[read] 结束行号"),
-            view: z.enum(["raw", "outline", "state", "outputs", "lessons", "risks", "verification", "phase", "custom"]).optional()
-                .describe("[read] 结构化视图。未传则保持旧全文读取行为"),
-            phaseIds: z.array(z.union([z.string(), z.number()])).optional()
-                .describe("[read/search] 限定 Phase，例如 [1] 或 [\"phase-1\"]"),
-            startBlockId: z.string().optional()
-                .describe("[read] 从指定 reader block 继续读取，通常来自上次结构化读取的 nextReadHint.startBlockId"),
-            sectionTypes: z.array(z.enum(RECORD_SECTION_TYPES)).optional()
-                .describe("[read/search] 限定 Record 区块类型"),
-            include: z.array(z.enum(RECORD_SECTION_TYPES)).optional()
-                .describe("[read] 只包含指定区块类型"),
-            exclude: z.array(z.enum(RECORD_SECTION_TYPES)).optional()
-                .describe("[read] 排除指定区块类型"),
-            maxChars: z.number().optional()
-                .describe("[read/search/guide] 最大输出字符数，结构化读取会按 block 边界截断"),
-            format: z.enum(["text", "json"]).optional()
-                .describe("[read/search/guide/audit_ownership] 返回格式，默认 text；audit JSON包含本页全部结果、覆盖范围及继续游标"),
-            withCitations: z.boolean().optional()
-                .describe("[read] 是否输出 block/行号来源，默认 true"),
-            indexMode: z.enum(["auto", "reuse", "rebuild", "off"]).optional()
-                .describe("[read/search/guide] reader index 策略，auto=复用新鲜索引或懒重建"),
-            recordIds: z.array(z.string()).optional()
-                .describe("[search/guide/audit_ownership] 限定多个 Record ID；audit中显式列表覆盖conversationId目标，不能与auditAll并用"),
-            auditAll: z.boolean().optional()
-                .describe("[audit_ownership] 显式检查所选scope的全部Record，默认false；conversationId此时只作调用来源，按limit分页"),
-            auditCursor: z.string().max(1024).optional()
-                .describe("[audit_ownership] 上一页返回的nextAuditCursor，须保持范围和目标参数；索引变化时拒绝继续"),
-            searchScope: z.enum(["record", "phase", "section", "item"]).optional()
-                .describe("[search] 结果粒度，不复用 scope，避免和 workspace/global/general 冲突"),
-            goal: z.string().optional()
-                .describe("[guide] 阅读目标，用于生成 read/search 建议"),
-            maxRecommendations: z.number().optional()
-                .describe("[guide] 最多返回建议数量，默认 5"),
-            after: z.string().optional()
-                .describe("[batch_update/bulk_update] 只处理此时间之后的对话(ISO/YYYY-MM-DD)"),
-            before: z.string().optional()
-                .describe("[batch_update/bulk_update] 只处理此时间之前的对话"),
-            limit: z.number().int().min(1).max(200).optional()
-                .describe("[list/search/batch_update/bulk_update/audit_ownership/stale_check] 1..200正整数；audit默认50，实际核查唯一ID数，同ID全部副本保留；批量更新非force上限50、force上限200，默认10/200"),
-            force: z.boolean().optional()
-                .describe("[update/batch_update/bulk_update] 强制更新已有Record；update 时绕过“已是最新”短路并重新生成"),
-            stale_only: z.boolean().optional()
-                .describe("[batch_update/bulk_update] 始终只选择已过期的 Record；优先级高于 force"),
-            dryRun: z.boolean().optional()
-                .describe("[repair_ownership] 默认 true，只报告计划不移动文件"),
-            apply: z.boolean().optional()
-                .describe("[migrate_unknown_chain] 默认 false，只读扫描四宿主权威 source evidence；true 时仅对唯一完整 Match 的 Patch 逐条执行 index revision/hash CAS，Conflict/Unresolved 永不写入"),
-            backup: z.boolean().optional()
-                .describe("[repair_ownership] 真正迁移前备份 Record 正文和索引，默认 true"),
-            waitSeconds: z.number().optional()
-                .describe("[task_status] 后台任务查询等待秒数(1-300)，任务完成时提前返回"),
-            background: z.boolean().optional()
-                .describe("[update/batch_update/bulk_update] 三态后台：true=接纳后立即返回 taskId / false=先完成 scheduler L2 接纳，再等待同一 ledger 终态 / 不传时保持自动后台"),
-            parallelMode: z.enum(["off", "auto", "force"]).optional()
-                .describe("[update] 实验性 Record 并行管线：off=关闭(默认)，auto=高密对话自动启用，force=能切出多批时强制启用"),
-            logicalChain: z.enum(["off", "explain", "auto", "strict"]).optional()
-                .describe("[update] Claude Code Record 更新：off=只用指定物理 ID；auto=强证据时合并逻辑续聊链，默认 claude-code 使用 auto"),
-            source: ConversationRawSourceSchema.default("auto")
-                .describe("[update/batch_update/bulk_update] 原始对话来源：auto=自动比较 PB/LS/本地源，local=只读本地 JSONL/PB/DSH，ls=只读 LS，cache=只用最新 fetch 缓存"),
-            taskId: z.string().optional()
-                .describe("[task_status/cancel/recover] 后台任务 ID"),
-            chain: z.enum(CHAIN_COMPAT_INPUT_VALUES).default(DEFAULT_CHAIN)
-                .describe("兼容旧参数：dataChain/modelChain 未传时沿用；chain=\"windsurf\" 只作为 dataChain，chain=\"grok\"/\"agy\" 只作为 modelChain"),
-            dataChain: dataChainInputSchema("dataChain", "对话数据链路：auto=当前宿主优先，支持 antigravity/codex/claude-code/windsurf；agy 与 Grok 只支持 modelChain"),
-            modelChain: modelChainInputSchema("modelChain", "模型链路：auto=Grok→（MEMORY_STORE_AGY_AUTO_ENABLED=1 时）agy→Antigravity→Codex→可选 Claude Code CLI；agy=本地 CLI 的三模型内部 fallback，claude-code=显式 Claude Code CLI；Windsurf 只支持 dataChain"),
-        },
+    return (
         async (args) => {
             const startMs = Date.now();
             touchActivity({
@@ -1642,6 +1539,8 @@ action:
                     || args.action === "edit"
                     || args.action === "delete"
                     || args.action === "batch_delete"
+                    || args.action === "recover"
+                    || (args.action === "cancel" && recordMutationReadinessBarrier.snapshot().state === "recovering")
                     || (args.action === "repair_ownership" && args.dryRun === false)
                     || (args.action === "migrate_unknown_chain" && args.apply === true)
                 ) {

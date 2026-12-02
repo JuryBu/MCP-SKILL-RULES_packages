@@ -11,6 +11,7 @@ import {
     type ProviderAdmissionSnapshot,
 } from "./provider-admission.js";
 import type { ProviderId, ProviderLeaseIdentity, ProviderTrafficClass } from "./provider-control-contracts.js";
+import { waitForProviderControlReadiness } from "./provider-startup-barrier.js";
 
 export type ProviderTransportSettlementKind = "success" | "congestion" | "availability" | "rate-limit" | "unknown" | "local-resource" | "cancelled";
 
@@ -124,8 +125,10 @@ export class ProviderTransportAdapter {
         classifyError: (error: unknown) => ProviderTransportSettlementKind = () => "unknown",
     ): Promise<Value> {
         if (this.closed) return Promise.reject(new Error("provider transport adapter 已关闭"));
-        const shadowExecution = this.mode === "shadow" ? startExecution(execute) : null;
         return this.track((async () => {
+            await waitForProviderControlReadiness();
+            if (this.closed) throw new Error("provider transport adapter 已关闭");
+            const shadowExecution = this.mode === "shadow" ? startExecution(execute) : null;
             const lease = await this.acquire(provider, metadata);
             return await this.executeGranted(
                 lease,
@@ -138,12 +141,20 @@ export class ProviderTransportAdapter {
 
     acquire(provider: ProviderId, metadata: ProviderTransportMetadata = {}): Promise<ProviderTransportLease> {
         if (this.closed) return Promise.reject(new Error("provider transport adapter 已关闭"));
-        return this.track(this.acquireLease(provider, metadata));
+        return this.track((async () => {
+            await waitForProviderControlReadiness();
+            if (this.closed) throw new Error("provider transport adapter 已关闭");
+            return await this.acquireLease(provider, metadata);
+        })());
     }
 
     tryAcquire(provider: ProviderId, metadata: ProviderTransportMetadata = {}): Promise<ProviderTransportLease | null> {
         if (this.closed) return Promise.reject(new Error("provider transport adapter 已关闭"));
-        return this.track(this.tryAcquireLease(provider, metadata));
+        return this.track((async () => {
+            await waitForProviderControlReadiness();
+            if (this.closed) throw new Error("provider transport adapter 已关闭");
+            return await this.tryAcquireLease(provider, metadata);
+        })());
     }
 
     subscribeAvailability(listener: ProviderTransportAvailabilityListener): () => void {
@@ -194,11 +205,13 @@ export class ProviderTransportAdapter {
     }
 
     async recoverAttempt(provider: ProviderId, attemptId: string): Promise<ProviderTransportLeaseRecovery> {
+        await waitForProviderControlReadiness();
         if (!this.admission.recoverAttempt) throw new Error("provider admission 不支持 persisted lease recovery");
         return await this.admission.recoverAttempt(provider, attemptId);
     }
 
     async settleRecoveredLease(identity: ProviderLeaseIdentity): Promise<ProviderTransportRecoveredLeaseSettlement> {
+        await waitForProviderControlReadiness();
         if (!this.admission.settleRecoveredLease) throw new Error("provider admission 不支持 recovered lease settlement");
         const settled = await this.admission.settleRecoveredLease(identity);
         if (settled.kind === "settled") {
@@ -215,6 +228,7 @@ export class ProviderTransportAdapter {
     }
 
     async cancelRecoveredLease(identity: ProviderLeaseIdentity): Promise<ProviderTransportRecoveredLeaseSettlement> {
+        await waitForProviderControlReadiness();
         if (!this.admission.cancelRecoveredLease) throw new Error("provider admission 不支持 recovered lease cancellation");
         const settled = await this.admission.cancelRecoveredLease(identity);
         if (settled.kind === "settled") {
@@ -283,6 +297,7 @@ export class ProviderTransportAdapter {
     }
 
     async admissionSnapshot(provider: ProviderId): Promise<ProviderAdmissionSnapshot> {
+        await waitForProviderControlReadiness();
         return await this.admission.snapshot(provider);
     }
 

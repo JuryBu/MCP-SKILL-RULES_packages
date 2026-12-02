@@ -32,37 +32,19 @@ import {
 } from "./lifecycle.js";
 import { ensureDataDirs } from "./store.js";
 import { cleanOldTempFiles, ensureTempDir } from "./temp-store.js";
-import { initParentLs } from "./ls-client.js";
 import { cleanupRegistryOnExit } from "./ls-registry.js";
 import { VERSION } from "./version.js";
-import { GUIDE_TEXT } from "./guide-text.js";
 import { installToolConcurrency } from "./tool-concurrency.js";
-import { closeIsolatedSourceWorkers } from "./conversation-isolated-source.js";
-import { cleanOldTasks, runBackgroundTaskStartupRecovery } from "./background-tasks.js";
 import {
     assertRecordMutationStartupRecoverySafe,
     recordMutationReadinessBarrier,
 } from "./record-startup-barrier.js";
-import { initializeProviderControlStore, readProviderControlStore } from "./provider-control-store.js";
-import { getProviderTransportAdapter } from "./provider-transport-adapter.js";
-import {
-    closeRecordSchedulerProductionSessions,
-    type RecordSchedulerProductionSessionsHandoff,
-} from "./record-scheduler-production-pump.js";
+import { prepareProviderControlForStartup, providerControlReadinessBarrier } from "./provider-startup-barrier.js";
+import { registerStartupTaskRecoveryHandlers } from "./startup-task-recovery.js";
+import type { RecordSchedulerProductionSessionsHandoff } from "./record-scheduler-production-pump.js";
 
 // 工具注册
-import { registerWrite } from "./tools/write.js";
-import { registerQuery } from "./tools/query.js";
-import { registerRead } from "./tools/read.js";
-import { registerUpdate } from "./tools/update.js";
-import { registerDelete } from "./tools/delete.js";
-import { registerBatch } from "./tools/batch.js";
-import { registerStats } from "./tools/stats.js";
-import { registerConversation } from "./tools/conversation.js";
-import { registerGoldenExtract } from "./tools/golden-extract.js";
-import { registerRecord } from "./tools/record.js";
-import { registerStageGuard } from "./tools/stage-guard.js";
-import { registerBackgroundTask } from "./tools/background-task.js";
+import { registerMemoryTools } from "./tools/lazy-register.js";
 
 // === 进程生命周期 ===
 let isClosing = false; // 防止重复清理
@@ -160,16 +142,23 @@ async function gracefulExit(
     );
     const deadlineAt = Date.now() + shutdownTimeoutMs;
     let exitCode = 0;
-    const sourceClose = closeIsolatedSourceWorkers();
+    const sourceClose = import("./conversation-isolated-source.js").then(module => module.closeIsolatedSourceWorkers());
+    void sourceClose.catch(() => undefined);
 
     console.error(`[memory-store] shutdown scheduler close begin; totalTimeoutMs=${shutdownTimeoutMs}, schedulerTimeoutMs=${schedulerTimeoutMs}`);
-    const schedulerClose = closeRecordSchedulerProductionSessions({
-        timeoutMs: Math.min(schedulerTimeoutMs, shutdownTimeoutMs),
+    const closeRuntimes = Promise.all([
+        import("./record-scheduler-production-pump.js"),
+        import("./provider-transport-adapter.js"),
+    ]).then(([schedulerModule, providerModule]) => {
+        const scheduler = schedulerModule.closeRecordSchedulerProductionSessions({
+            timeoutMs: Math.min(schedulerTimeoutMs, shutdownTimeoutMs),
+        });
+        console.error(`[memory-store] shutdown provider close begin; providerTimeoutMs=${providerTimeoutMs}`);
+        return { scheduler, provider: providerModule.getProviderTransportAdapter().close() };
     });
-
-    // Scheduler 先同步关闭新派发，再立即关闭 provider 入口，避免 legacy 调用在 handoff 等待期继续取得许可。
-    console.error(`[memory-store] shutdown provider close begin; providerTimeoutMs=${providerTimeoutMs}`);
-    const providerClose = getProviderTransportAdapter().close();
+    const schedulerClose = closeRuntimes.then(runtime => runtime.scheduler);
+    const providerClose = closeRuntimes.then(runtime => runtime.provider);
+    void providerClose.catch(() => undefined);
 
     const schedulerResult = await waitForShutdownStep(schedulerClose, deadlineAt, schedulerTimeoutMs);
     if (schedulerResult.kind === "completed") {
@@ -227,18 +216,7 @@ const server = new McpServer({
 installToolConcurrency(server);
 
 // 注册所有 13 个工具
-registerWrite(server);
-registerQuery(server);
-registerRead(server);
-registerUpdate(server);
-registerDelete(server);
-registerBatch(server);
-registerStats(server);
-registerConversation(server);
-registerGoldenExtract(server);
-registerRecord(server);
-registerStageGuard(server);
-registerBackgroundTask(server);
+registerMemoryTools(server);
 
 // === 使用指南 Resource ===
 server.registerResource(
@@ -252,7 +230,7 @@ server.registerResource(
         contents: [
             {
                 uri: "memory-store://guide",
-                text: GUIDE_TEXT,
+                text: (await import("./guide-text.js")).GUIDE_TEXT,
                 mimeType: "text/plain",
             },
         ],
@@ -344,22 +322,29 @@ console.error(`[memory-store] MCP Server v${VERSION} 启动中... (ppid=${proces
 
     // 初始化临时文件目录 + 清理过期文件
     ensureTempDir();
-    cleanOldTempFiles();
-
-    const providerControl = await readProviderControlStore();
-    if (providerControl.kind === "repair-required" && providerControl.repair.reason === "first_install_required") {
-        await initializeProviderControlStore({ initialization: "exclusive-install" });
-        console.error("[memory-store] provider control 首次独占初始化完成");
-    } else if (providerControl.kind === "repair-required") {
-        console.error(`[memory-store] provider control 需要修复，模型派发保持阻塞: ${providerControl.repair.reason}`);
-    }
+    registerStartupTaskRecoveryHandlers();
+    let resumeStartup!: () => void;
+    const afterConnect = new Promise<void>(resolve => { resumeStartup = resolve; });
+    const providerStartup = providerControlReadinessBarrier.start(async () => {
+        await afterConnect;
+        if (isClosing) throw new Error("Provider startup cancelled by shutdown");
+        if (await prepareProviderControlForStartup()) {
+            console.error("[memory-store] provider control 首次独占初始化完成");
+        }
+    });
+    void providerStartup.catch(error => {
+        console.error("[memory-store] provider control 启动检查未通过，模型派发保持阻塞:", error);
+    });
 
     const startupRecovery = recordMutationReadinessBarrier.start(async () => {
-        const cleanupSummary = cleanOldTasks();
-        const recoverySummary = await runBackgroundTaskStartupRecovery();
+        await afterConnect;
+        if (isClosing) throw new Error("Record startup cancelled by shutdown");
+        const { runBackgroundTaskStartupRecovery } = await import("./background-tasks.js");
+        const recoverySummary = await runBackgroundTaskStartupRecovery({ cleanOld: true });
         console.error(
-            `[memory-store] 后台任务恢复扫描完成：generic.scanned=${recoverySummary.generic.scanned}, generic.resumed=${recoverySummary.generic.resumed}, generic.restarted=${recoverySummary.generic.restarted}, generic.error=${recoverySummary.generic.errored}, scheduler.scanned=${recoverySummary.recordScheduler.scanned}, scheduler.rebuilt=${recoverySummary.recordScheduler.rebuilt}, scheduler.repair=${recoverySummary.recordScheduler.repairRequired}, scheduler.unknown=${recoverySummary.recordScheduler.unknownOutcome}; cleanup=${cleanupSummary.deletedTaskIds.length}`,
+            `[memory-store] 后台任务恢复扫描完成：generic.scanned=${recoverySummary.generic.scanned}, generic.resumed=${recoverySummary.generic.resumed}, generic.restarted=${recoverySummary.generic.restarted}, generic.error=${recoverySummary.generic.errored}, scheduler.scanned=${recoverySummary.recordScheduler.scanned}, scheduler.rebuilt=${recoverySummary.recordScheduler.rebuilt}, scheduler.repair=${recoverySummary.recordScheduler.repairRequired}, scheduler.unknown=${recoverySummary.recordScheduler.unknownOutcome}; cleanup=${recoverySummary.cleanup?.deletedTaskIds.length ?? 0}`,
         );
+        if (isClosing) throw new Error("Record startup cancelled by shutdown");
         assertRecordMutationStartupRecoverySafe(recoverySummary);
     });
     void startupRecovery.catch(error => {
@@ -368,6 +353,12 @@ console.error(`[memory-store] MCP Server v${VERSION} 启动中... (ppid=${proces
 
     const transport = new StdioServerTransport();
     await server.connect(transport);
+    setImmediate(resumeStartup);
+    setImmediate(() => {
+        if (!isClosing) void cleanOldTempFiles().catch(error => {
+            console.error("[memory-store] 临时文件清理失败:", error);
+        });
+    });
 
     console.error(`[memory-store] MCP Server v${VERSION} 已启动，绑定父 LS PID=${process.ppid}`);
     logStdinEvent(`BOUND to parent LS PID=${process.ppid}`);
@@ -378,7 +369,7 @@ console.error(`[memory-store] MCP Server v${VERSION} 启动中... (ppid=${proces
         console.error(`[memory-store] 检测到 Antigravity LS 环境，纯 ppid 管理`);
         // 连接 MCP stdio 后再初始化父 LS，避免 initialize 握手被阻塞。
         setTimeout(() => {
-            initParentLs().catch(err => {
+            void import("./ls-client.js").then(module => module.initParentLs()).catch(err => {
                 console.error("[memory-store] 父 LS 初始化异常:", err);
             });
         }, 1500).unref();

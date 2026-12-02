@@ -1,4 +1,6 @@
-﻿import { createHash } from "crypto";
+import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { conversationTool } from "./tool-definitions.js";
+import { createHash } from "crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { corpusToolResult, isCorpusAction, runCorpusAction, type CorpusToolImplementation } from "./conversation-corpus-tool.js";
@@ -118,14 +120,6 @@ import {
     shouldUsePublishedConversationCache,
 } from "../conversation-search-policy.js";
 
-const CONVERSATION_DATA_CHAIN_ALLOWED = "auto|antigravity|codex|claude-code|cc|windsurf|wsf|dsh|deepseek-harness";
-const CONVERSATION_MODEL_CHAIN_ALLOWED = "auto|antigravity|codex|claude-code|cc|grok|agy";
-const corpusExpressionSchema: z.ZodType<CorpusSearchExpression> = z.lazy(() => z.object({
-    term: z.string().min(1).max(4096).optional(),
-    all: z.array(corpusExpressionSchema).max(100).optional(),
-    any: z.array(corpusExpressionSchema).max(100).optional(),
-    not: corpusExpressionSchema.optional(),
-}).strict());
 
 export function codexDirectListQueryId(query: string): string | undefined {
     const value = query.trim().replace(/^codex:\/\/threads\//iu, "");
@@ -157,32 +151,8 @@ export function assertDeepLocateTaskOwner(task: BackgroundTask | null | undefine
     if (payload.ownerConversationId !== conversationId.trim()) throw new Error("deep_locate 任务属于另一调用者");
 }
 
-function conversationDataChainValueSchema(parameterName = "dataChain", description?: string) {
-    const schemaDescription = description
-        ? `${description}；支持 ${CONVERSATION_DATA_CHAIN_ALLOWED}`
-        : `${parameterName} 对话数据链路；支持 ${CONVERSATION_DATA_CHAIN_ALLOWED}`;
-    return dataChainValueSchema(parameterName).describe(schemaDescription);
-}
 
-function conversationDataChainInputSchema(parameterName = "dataChain", description?: string) {
-    return conversationDataChainValueSchema(parameterName, description).optional();
-}
 
-function conversationModelChainInputSchema(parameterName = "modelChain", description?: string) {
-    const schemaDescription = description
-        ? `${description}；支持 ${CONVERSATION_MODEL_CHAIN_ALLOWED}`
-        : `${parameterName} 模型链路；支持 ${CONVERSATION_MODEL_CHAIN_ALLOWED}`;
-    return z.preprocess((input, context) => {
-        if (isDshAlias(input)) {
-            context.addIssue({
-                code: z.ZodIssueCode.custom,
-                message: `${parameterName} 不支持 dsh/deepseek-harness：DSH（DeepSeek Harness）只提供对话数据链路。请使用 dataChain="dsh"，并把 ${parameterName} 设为 ${CONVERSATION_MODEL_CHAIN_ALLOWED}`,
-            });
-            return z.NEVER;
-        }
-        return input;
-    }, modelChainInputSchema(parameterName)).describe(schemaDescription);
-}
 import {
     formatConversationRecallRound,
     selectConversationRecallRange,
@@ -1954,159 +1924,18 @@ export function registerConversation(server: McpServer, dependencies: {
     resolveFetchChain?: typeof resolveConversationChain;
     estimateCodexFetchWork?: typeof estimateCodexFetchWorkAsync;
 } = {}): void {
-    server.tool(
-        "conversation_read_original",
-        `读取对话的原始完整内容（绕过上下文压缩机制）。
-操作模式:
-  list — 按标题/路径/ID/Record/contextProbe 列出候选对话
-  fetch — 拉取对话数据到缓存，返回概览统计
-  search — 在对话中关键词搜索，返回匹配的上下文
-  read — 读取指定轮次范围的对话内容
-  recall — 自动、按轮次或全量恢复 context-only 上下文
-  export — 将可读对话原文持久化导出为 Markdown / PDF
-  deep_locate — 五个数据源后台有预算地深搜正文片段，Codex/Claude Code 保持流式 JSONL 读取
-  search_all — 按具体dataChain或显式dataChains搜索本机五端正文；conversationId是调用者，conversationIds/workspaces限定目标，默认双方正文
-  search_all_status/cancel/resume — 使用同一调用者conversationId和原taskId取得动态结果、取消或恢复；页面大小不截断扫描
-  read_hit — conversationId填调用者，conversationIds填命中目标，dataChain/sourceRevision/轮次固定同一来源；兼容旧目标conversationId用法
-  read_fast — 明确单个dataChain，conversationId指定调用者，conversationIds可选一个目标；末N轮先准备就绪范围，完整历史继续后台构建
-  prepare/prepare_status/cancel/resume — 分段准备历史，默认最新优先，buildOrder=oldest可从前构建；同一taskId持续反馈真实就绪范围
-  read_ready/search_ready/locate_ready/extract_ready — 在完整历史尚未构建完时使用已就绪范围，返回覆盖、暂计状态和稳定引用
-fetch/search/read/recall/export 必须传 conversationId（共享 broker 后端拦截所有无 ID 调用，含 antigravity——跨 session 共享后端无法安全推断「当前对话」）。先用 action="list" 定位 ID。`,
-        {
-            action: z.enum(["list", "fetch", "search", "read", "recall", "export", "deep_locate", "deep_locate_status", "deep_locate_cancel", "search_all", "search_all_status", "search_all_cancel", "search_all_resume", "read_hit", "read_fast", "read_result", "prepare", "prepare_status", "prepare_cancel", "prepare_resume", "read_ready", "search_ready", "locate_ready", "extract_ready"]).default("search")
-                .describe("list/fetch/search/read/recall/export=已有原文功能；deep_locate=有预算定位；search_all及status/cancel/resume=显式单端或多端正文组合搜索和动态任务；read_hit=按命中来源版本/轮次展开；read_fast=无需先完整fetch的指定轮次/近期正文"),
-            conversationId: z.string().optional()
-                .describe("当前调用者的稳定对话ID，目标使用conversationIds。fetch/search/read/recall/单条export兼容省略conversationIds时把本字段作为目标；WSF接受UUID或词对ID，身份核实状态随结果返回"),
-            conversationIds: z.array(z.string()).optional()
-                .describe("目标对话ID数组；fetch/search/read/recall/单条export/read_fast/prepare/read_hit最多一个，省略时兼容读取conversationId；list/deep_locate/search_all/批量export可限定多个目标。conversationId保持调用者身份"),
-            allTerms: z.array(z.string().min(1).max(4096)).max(100).optional()
-                .describe("[search_all] 全部包含的词；默认在同一对话满足，intersectionScope可改同轮/同消息"),
-            anyTerms: z.array(z.string().min(1).max(4096)).max(100).optional()
-                .describe("[search_all] 至少包含其中一个词，与allTerms和excludeTerms组合"),
-            excludeTerms: z.array(z.string().min(1).max(4096)).max(100).optional()
-                .describe("[search_all] 排除词；完整扫描后最终确定是否满足"),
-            searchExpression: corpusExpressionSchema.optional()
-                .describe("[search_all] 可组合布尔表达式：term、all数组、any数组、not子表达式"),
-            intersectionScope: z.enum(["conversation", "round", "message"]).optional()
-                .describe("[search_all] 组合条件范围，默认conversation；可调round/message"),
-            searchSort: z.enum(["latest_match", "activity", "occurrences", "messages"]).optional()
-                .describe("[search_all] 默认latest_match按实际命中消息时间；其它按对话活动/词频/消息数"),
-            caseSensitive: z.boolean().optional()
-                .describe("[search_all] 区分大小写，默认false；中文短词使用原文子串精确计数"),
-            afterRevision: z.number().int().min(0).optional()
-                .describe("[search_all_status] 首次传0；续取传已消费的changes.throughRevision（或nextAfterRevision），changes.hasMore为true继续取；顶层revision是任务最新版本"),
-            sourceRevision: z.string().min(1).optional()
-                .describe("[read_hit] 搜索命中项的来源版本，确保轮次和原文对应"),
-            lastRounds: z.number().int().min(1).max(100000).optional()
-                .describe("[prepare/read_hit/read_fast/read_ready及带progressiveTaskId的read/export] 读取最后几轮，与startRound/endRound择一；旧read未带progressiveTaskId时请改用read_fast，冷来源需扫描采用链以取得正式末轮"),
-            prepareCache: z.boolean().optional()
-                .describe("[read_fast] 默认true，并行准备完整正文缓存，返回可查询/取消/恢复的原taskId；false仅取得所需原文"),
-            progressive: z.boolean().optional()
-                .describe("[fetch/read_fast] 默认true，五端fetch先返回分段准备任务并给可读范围的next；false沿用完整fetch缓存路径，完整来源整理建议background=true"),
-            progressiveTaskId: z.string().optional()
-                .describe("[read/search/export] 使用已就绪范围的原prepare任务；export配rangeRef、lastRounds或明确轮次，仅导出该范围，conversationId填任务调用者"),
-            afterProgressRevision: z.string().regex(/^[a-f0-9]{64}$/).optional()
-                .describe("[prepare_status] 原样回传上次revision并设置waitSeconds，等待新增就绪内容、状态变化或到期"),
-            buildOrder: z.enum(["latest", "oldest"]).optional()
-                .describe("[prepare/fetch/read_fast] 分段构建优先顺序，默认latest从最新内容开始，oldest从最早内容开始"),
-            blockId: z.string().optional()
-                .describe("[read_ready/search_ready] 可选固定已发布块，局部轮号须随blockId使用"),
-            rangeRef: z.string().optional()
-                .describe("[locate_ready/read_ready/extract_ready/export] 稳定单轮引用；export同时填原progressiveTaskId。locate_ready必填，先search_ready取得hits[].ref与next，旧历史加入后仍指向同一正文"),
-            query: z.string().optional()
-                .describe("[list/search] 搜索关键词"),
-            contextProbe: z.string().optional()
-                .describe("[list] 在指定 dataChain(s)/workspaces 中以 50-120 字独特正文匹配五源候选；有时间/字节预算，多命中和 partial 均不自动选中"),
-            depth: z.enum(["brief", "normal", "full"]).default("normal")
-                .describe("[fetch/search/read] 返回详细度：brief=截断100字 / normal=完整文本 / full=含思考+工具结果"),
-            format: z.enum(["markdown", "json"]).optional()
-                .describe("[read_fast/read_hit/read_ready/search_all/search_ready/read_result] 默认按轮次与角色返回可读Markdown；json保留完整结构化结果供程序解析。缓存、来源与引用不变"),
-            compactionMode: z.enum(["folded", "full", "omit"]).optional()
-                .describe("[read] Claude Code 压缩续聊摘要读取方式：folded=默认折叠为临时文件 / full=展开但标记 / omit=仅保留省略标记；未传时 depth=full 自动 full，其余 folded"),
-            mode: z.enum(["auto", "exact", "fuzzy", "smart"]).optional()
-                .describe("[list/search] 匹配模式：auto/exact/fuzzy/smart，默认 auto"),
-            contextRounds: z.number().int().min(0).optional()
-                .describe("[search] 显式请求匹配轮次及前后上下文；未传或 0 只返回短匹配摘录"),
-            limit: z.number().optional()
-                .describe("[list/search] 最多返回多少个匹配"),
-            background: z.boolean().optional()
-                .describe("[deep_locate/exportBatch] 三态后台：true=强制后台 / false=同步兜底（deep_locate 不支持）/ 不传时自动后台返回 taskId"),
-            taskId: z.string().optional()
-                .describe("[deep_locate_status/deep_locate_cancel] 后台任务 ID"),
-            waitSeconds: z.number().optional()
-                .describe("[deep_locate_status] 等待秒数，建议 30-45"),
-            maxFiles: z.number().optional()
-                .describe("[deep_locate/search_all] 每次执行或恢复的最大扫描对话/文件数；search_all到期保留已核结果并返回partial，可沿原taskId恢复"),
-            maxBytes: z.number().optional()
-                .describe("[deep_locate/search_all] 每次执行的来源扫描字节预算；[read] 单段交付字节上限，会覆盖默认约100K字符预算"),
-            maxHits: z.number().optional()
-                .describe("[deep_locate/search] 最大命中数；search的limit别名；[search_ready] 返回的命中轮次引用上限，totalHits保留总数；[search_all] 每次执行新增命中对话数，limit只控制返回页大小"),
-            deadlineMs: z.number().int().min(1).max(600000).optional()
-                .describe("[list contextProbe/deep_locate/search_all/read_hit/read_fast] 本次执行总时间预算（毫秒）；search_all到期保留已确认结果并暂停为partial，沿原taskId恢复"),
-            startRound: z.number().optional()
-                .describe("[read/recall manual] 起始轮次（1-indexed）"),
-            endRound: z.number().optional()
-                .describe("[read/recall manual] 结束轮次"),
-            recallMode: z.enum(["auto", "manual", "full"]).optional()
-                .describe("[recall] auto=按宿主压缩信号恢复 / manual=按 startRound/endRound / full=全部 context-only 内容写临时文件"),
-            continuationCursor: z.string().optional()
-                .describe("[read/read_result/search_all_status] 原响应返回的续读光标；read_result配合同一调用者及结果taskId分页取得大结果全文"),
-            cacheGeneration: z.string().min(1).optional()
-                .describe("[search/read] 固定已发布缓存的同一 generation；可用 search 返回值继续 read，旧代缺失时报恢复建议"),
-            forceRefresh: z.boolean().optional()
-                .describe("[fetch] true=仅本次显式全量重建原文缓存，修复旧检查点映射；可能耗时较长，旧generation及pin保留。默认继续正常增量，不与source=cache/ls或cacheGeneration合用"),
-            exportFormat: z.enum(["markdown", "pdf", "both"]).optional()
-                .describe("[export] 导出格式，markdown=只导出 Markdown，pdf=Markdown+PDF 且以 PDF 为目标，both=两者都生成"),
-            exportScope: z.enum(["full", "rounds", "search"]).optional()
-                .describe("[export] full=整篇对话，rounds=按 startRound/endRound，search=按 query 命中窗口"),
-            outputDir: z.string().optional()
-                .describe("[export] 自定义导出目录；不存在时自动创建。未传则写入 memory-store/exports/conversations/..."),
-            overwrite: z.boolean().optional()
-                .describe("[export] true=允许覆盖 outputDir 下本工具生成的同名文件；默认创建时间戳子目录"),
-            includeAssets: z.boolean().optional()
-                .describe("[export] 是否复制图片/文件到 assets 并重写链接，默认 true"),
-            pdfEmbedAttachments: z.enum(["off", "auto", "force"]).optional()
-                .describe("[export] PDF 原生附件嵌入策略；auto=可用时尝试，off=只生成链接/清单，force=失败时报 warning/失败状态"),
-            extraTypes: z.array(z.enum(["thinking", "tool_results", "code_actions", "code_diffs", "file_views"])).optional()
-                .describe("[fetch/search/read] 额外拉取的内容类型"),
-            messageRoles: z.array(z.enum(["user", "system", "model", "assistant", "tool", "subagent"])).optional()
-                .describe("[search/read/export] 按消息角色选择性匹配、读取或导出。user=真实人类输入与批注，system=规则/压缩/自动事件，model/assistant=模型回复，tool=工具/代码/任务事件，subagent=子代理摘要"),
-            chain: z.enum(CHAIN_COMPAT_INPUT_VALUES).default(DEFAULT_CHAIN)
-                .describe("兼容旧参数：dataChain/modelChain 未填时沿用此链路；chain=\"windsurf\"/\"dsh\"（含别名）只作为 dataChain，chain=\"grok\"/\"agy\" 只作为 modelChain"),
-            dataChain: conversationDataChainInputSchema("dataChain", "读取对话数据的宿主链路；未填用 chain。DSH（DeepSeek Harness，含 deepseek-harness 别名）与 Windsurf 只支持 dataChain；agy 与 Grok 只支持 modelChain"),
-            source: z.enum(["auto", "local", "ls", "cache"]).optional()
-                .describe("原文来源：Codex search/read 未传时只读已发布缓存；显式 auto/local 与 fetch 保持原文校验；ls=旧 Windsurf/Antigravity；cache=固定已发布缓存"),
-            dataChains: z.array(conversationDataChainValueSchema("dataChains")).optional()
-                .describe("[list/deep_locate/search_all/批量export] 显式限定多个数据源，例如 [\"codex\",\"windsurf\",\"dsh\"]；单目标范围操作使用一个具体dataChain，已有taskId的状态/取消/恢复沿用原来源"),
-            workspaces: z.array(z.string()).optional()
-                .describe("[list/export] 批量模式：按工作区路径过滤，可传一个或多个目录"),
-            workspaceMode: z.enum(["contains", "exact", "under", "any", "all"]).optional()
-                .describe("工作区过滤：contains=父子目录任意包含，exact=精确路径，under=候选在指定目录下，any/all=多工作区聚合；默认 contains"),
-            workspaceScope: z.enum(["any", "primary"]).optional()
-                .describe("工作区过滤范围：any=主工作区或关联工作区任意命中，primary=只匹配主工作区；默认 any，保持旧行为"),
-            exportBatch: z.boolean().optional()
-                .describe("[export] true=按 dataChains/workspaces/query 过滤后批量导出多条对话，每条对话独立目录"),
-            batchLimit: z.number().optional()
-                .describe("[export] exportBatch 时最多导出多少条候选，默认沿用 limit"),
-            batchConcurrency: z.number().optional()
-                .describe("[export] exportBatch 时并发导出数，默认 2，最多 4"),
-            sourceFailureMode: z.enum(["warn", "fail"]).optional()
-                .describe("多源查询/导出：warn=单源失败只警告并继续，fail=任一源失败即整体失败；默认 warn"),
-            idResolutionMode: z.enum(["unique", "priority"]).optional()
-                .describe("dataChain=auto 且传 conversationId 时：unique=并行全源唯一匹配，priority=保留旧优先级顺序；默认 unique"),
-            threadMode: z.enum(["main", "children", "all"]).optional()
-                .describe("[list/deep_locate/search_all/export] 线程过滤：main=主线程，children=parentConversationId的子线程，all=全部；按来源可验证关联过滤"),
-            parentConversationId: z.string().optional()
-                .describe("[list/search_all/export] threadMode=children时指定父线程conversationId；search_all需要准确ID"),
-            parentQuery: z.string().optional()
-                .describe("[list/export] threadMode=children 时用标题/ID/工作区唯一定位父线程；不唯一会返回诊断"),
-            parentDataChain: conversationDataChainInputSchema("parentDataChain", "预留：父线程定位的数据源；当前主要用于 Codex 子线程过滤。DSH（DeepSeek Harness，含 deepseek-harness 别名）与 Windsurf 只支持 dataChain；agy 与 Grok 只支持 modelChain"),
-            modelChain: conversationModelChainInputSchema("modelChain", "smart 搜索调用模型的链路；未填用 chain；agy=本地 agy CLI（三模型内部 fallback），Grok=本机 progrok proxy。Windsurf 与 DSH 只支持 dataChain"),
-            link: z.enum(["reference", "summary", "expand_children"]).default(DEFAULT_LINK_MODE)
-                .describe("Codex / WSF Devin 原生子代理呈现：reference=只给身份引用，summary=摘要，expand_children=展开可读取的子代理记录"),
-            logicalChain: z.enum(["off", "explain", "auto", "strict"]).optional()
-                .describe("Claude Code 链路：off=默认只读指定物理 ID；explain=只展示可能续聊候选；auto/strict=强证据时合并为逻辑对话"),
-        },
+    server.tool(conversationTool.name, conversationTool.description, conversationTool.inputSchema, createConversationToolHandler(dependencies));
+}
+
+export function createConversationToolHandler(dependencies: {
+    corpus?: CorpusToolImplementation;
+    listCandidates?: typeof listConversationCandidates;
+    runDeepLocate?: typeof runConversationDeepLocate;
+    loadConversation?: typeof loadConversationData;
+    resolveFetchChain?: typeof resolveConversationChain;
+    estimateCodexFetchWork?: typeof estimateCodexFetchWorkAsync;
+} = {}): ToolCallback<typeof conversationTool.inputSchema> {
+    return (
         async (params) => {
             touchActivity({ skipRecordAutoCheck: true });
             const startTime = Date.now();

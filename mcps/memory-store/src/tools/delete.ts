@@ -1,3 +1,5 @@
+import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { deleteTool } from "./tool-definitions.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { touchActivity, appendTiming } from "../lifecycle.js";
@@ -13,12 +15,11 @@ import { formatToolError } from "../error-format.js";
  * memory_delete — 删除记忆
  */
 export function registerDelete(server: McpServer): void {
-    server.tool(
-        "memory_delete",
-        "删除一条记忆。",
-        {
-            id: z.string().describe("记忆 ID"),
-        },
+    server.tool(deleteTool.name, deleteTool.description, deleteTool.inputSchema, createDeleteToolHandler());
+}
+
+export function createDeleteToolHandler(): ToolCallback<typeof deleteTool.inputSchema> {
+    return (
         async ({ id }) => {
             touchActivity();
             const startTime = Date.now();

@@ -76,6 +76,9 @@ export type BackgroundRecoveryHandler = (
 export const BACKGROUND_TASK_RESUME_VERSION = 1;
 
 const recoveryHandlers = new Map<string, BackgroundRecoveryHandler>();
+type RecoveryHandlerLoader = () => Promise<unknown>;
+const lazyRecoveryHandlers = new Map<string, RecoveryHandlerLoader>();
+const recoveryHandlerLoads = new Map<RecoveryHandlerLoader, Promise<unknown>>();
 const MAX_RESUME_PAYLOAD_BYTES = Number(process.env.MEMORY_STORE_BACKGROUND_RESUME_PAYLOAD_MAX_BYTES || 256 * 1024);
 const MAX_RESUME_PAYLOAD_DEPTH = Number(process.env.MEMORY_STORE_BACKGROUND_RESUME_PAYLOAD_MAX_DEPTH || 16);
 const MAX_RESUME_PAYLOAD_NODES = Number(process.env.MEMORY_STORE_BACKGROUND_RESUME_PAYLOAD_MAX_NODES || 20_000);
@@ -155,16 +158,48 @@ export function registerBackgroundTaskRecoveryHandler(kind: string, handler: Bac
 
 export function unregisterBackgroundTaskRecoveryHandler(kind: string): void {
     recoveryHandlers.delete(kind);
+    lazyRecoveryHandlers.delete(kind);
 }
 
 export function getBackgroundTaskRecoveryHandler(kind: string): BackgroundRecoveryHandler | undefined {
     return recoveryHandlers.get(kind);
 }
 
+export function registerLazyBackgroundTaskRecoveryHandler(kind: string, load: RecoveryHandlerLoader): void {
+    lazyRecoveryHandlers.set(kind, load);
+}
+
+export function hasBackgroundTaskRecoveryHandler(kind: string): boolean {
+    return recoveryHandlers.has(kind) || lazyRecoveryHandlers.has(kind);
+}
+
+export async function loadBackgroundTaskRecoveryHandler(kind: string): Promise<BackgroundRecoveryHandler | undefined> {
+    const registered = recoveryHandlers.get(kind);
+    if (registered) return registered;
+    const load = lazyRecoveryHandlers.get(kind);
+    if (!load) return undefined;
+    let pending = recoveryHandlerLoads.get(load);
+    if (!pending) {
+        pending = Promise.resolve().then(load);
+        recoveryHandlerLoads.set(load, pending);
+    }
+    try {
+        await pending;
+    } catch (error) {
+        if (recoveryHandlerLoads.get(load) === pending) recoveryHandlerLoads.delete(load);
+        throw error;
+    }
+    const handler = recoveryHandlers.get(kind);
+    if (!handler) throw new Error(`Background task recovery module did not register kind=${kind}`);
+    return handler;
+}
+
 export function listBackgroundTaskRecoveryHandlers(): string[] {
-    return Array.from(recoveryHandlers.keys()).sort();
+    return [...new Set([...recoveryHandlers.keys(), ...lazyRecoveryHandlers.keys()])].sort();
 }
 
 export function clearBackgroundTaskRecoveryHandlersForTest(): void {
     recoveryHandlers.clear();
+    lazyRecoveryHandlers.clear();
+    recoveryHandlerLoads.clear();
 }

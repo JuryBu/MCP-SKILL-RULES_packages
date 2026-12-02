@@ -1,3 +1,5 @@
+import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { statsTool } from "./tool-definitions.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import fs from "fs";
@@ -24,13 +26,8 @@ import {
 } from "../store.js";
 import { indexCache } from "../cache.js";
 import { cleanOldTempFiles, TEMP_DIR } from "../temp-store.js";
-import {
-    captureAutoSummaryFileSnapshot,
-    generateAutoSummaryResult,
-    autoSummaryRecoveryInfo,
-    recoverAutoSummaryWriteback,
-    writeAutoSummaryIfUnchanged,
-} from "../auto-summary.js";
+import type { generateAutoSummaryResult } from "../auto-summary.js";
+import { invalidateMemoryFileCaches } from "../memory-file-observation.js";
 import { resolveModelOnlyChainSplit, type Chain } from "../chain.js";
 import { formatToolError } from "../error-format.js";
 import { modelChainInputSchema } from "./schema-utils.js";
@@ -57,20 +54,12 @@ function isSafeFilename(entriesDir: string, filename: string): boolean {
  * overview / detail / gc / archive / unarchive / export / import
  */
 export function registerStats(server: McpServer, dependencies: { generateAutoSummary?: typeof generateAutoSummaryResult } = {}): void {
-    const handleEnhance = (workspace?: string, chain: Chain = "auto") => generateMissingSummaries(workspace, chain, dependencies.generateAutoSummary || generateAutoSummaryResult);
-    server.tool(
-        "memory_stats",
-        "查看记忆系统统计信息，管理冷热归档，导出/导入记忆。",
-        {
-            action: z.enum(["overview", "detail", "gc", "archive", "unarchive", "export", "import", "enhance"]).optional()
-                .describe("操作类型，默认 overview。enhance: 为缺少当前有效autoSummary的记忆补缺；保留未核来源、正在生成及需处理原调用状态的项目"),
-            workspace: z.string().optional().describe("指定工作区（detail/archive/unarchive/export/enhance 时使用）"),
-            ids: z.array(z.string()).optional().describe("指定记忆 ID 列表（export 时使用）"),
-            savePath: z.string().optional().describe("导出文件保存路径（export 时必须）"),
-            zipPath: z.string().optional().describe("导入文件路径（import 时必须）"),
-            modelChain: modelChainInputSchema("modelChain", "enhance 生成 autoSummary 时使用的模型链路；未填回退到 chain，再默认 auto"),
-            chain: modelChainInputSchema("chain", "兼容旧参数：enhance 生成 autoSummary 时使用的模型链路"),
-        },
+    server.tool(statsTool.name, statsTool.description, statsTool.inputSchema, createStatsToolHandler(dependencies));
+}
+
+export function createStatsToolHandler(dependencies: { generateAutoSummary?: typeof generateAutoSummaryResult } = {}): ToolCallback<typeof statsTool.inputSchema> {
+    const handleEnhance = (workspace?: string, chain: Chain = "auto") => generateMissingSummaries(workspace, chain, dependencies.generateAutoSummary);
+    return (
         async ({ action, workspace, ids, savePath, zipPath, chain, modelChain }) => {
             touchActivity();
             const startTime = Date.now();
@@ -82,7 +71,7 @@ export function registerStats(server: McpServer, dependencies: { generateAutoSum
                     case "detail":
                         return appendTiming(handleDetail(workspace), startTime);
                     case "gc":
-                        return appendTiming(handleGc(), startTime);
+                        return appendTiming(await handleGc(), startTime);
                     case "archive":
                         return appendTiming(handleArchive(workspace), startTime);
                     case "unarchive":
@@ -169,7 +158,7 @@ function handleDetail(workspace?: string) {
 
     const wsIndex = readWorkspaceIndex(hash);
 
-    const entries = wsIndex.entries
+    const entries = [...wsIndex.entries]
         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
         .map((e, i) => `  ${i + 1}. [${e.id}] ${e.title} [${e.tags.join(",")}] ${(e.sizeBytes / 1024).toFixed(1)}KB | ${e.updatedAt.slice(0, 10)}`)
         .join("\n");
@@ -189,9 +178,9 @@ function handleDetail(workspace?: string) {
 }
 
 // === gc ===
-function handleGc() {
+async function handleGc() {
     // 清理临时文件
-    cleanOldTempFiles();
+    await cleanOldTempFiles();
 
     // 卸载冷索引缓存
     const before = indexCache.getStats().size;
@@ -280,7 +269,9 @@ function handleArchive(workspace?: string) {
 
     // 删除原文件
     for (const file of files) {
-        fs.unlinkSync(path.join(entriesDir, file));
+        const targetPath = path.join(entriesDir, file);
+        fs.unlinkSync(targetPath);
+        invalidateMemoryFileCaches(targetPath);
     }
 
     // 更新 meta
@@ -330,7 +321,9 @@ function handleUnarchive(workspace?: string) {
             unsafeSkipped++;
             continue;
         }
-        fs.writeFileSync(path.join(entriesDir, filename), content, "utf-8");
+        const targetPath = path.join(entriesDir, filename);
+        fs.writeFileSync(targetPath, content, "utf-8");
+        invalidateMemoryFileCaches(targetPath);
         restored++;
     }
 
@@ -344,6 +337,7 @@ function handleUnarchive(workspace?: string) {
         writeWorkspaceMeta(hash, meta);
     }
 
+    indexCache.evict(hash);
     void syncGlobalIndexForWorkspace(hash).catch(err => console.error("[memory-store] unarchive 全局索引同步失败:", err));
 
     return {
@@ -515,6 +509,7 @@ function handleImport(zipPath?: string) {
                     if (existing?.frontmatter?.updated && incoming?.frontmatter?.updated) {
                         if (new Date(String(incoming.frontmatter.updated)) > new Date(String(existing.frontmatter.updated))) {
                             fs.writeFileSync(targetPath, content, "utf-8");
+                            invalidateMemoryFileCaches(targetPath);
                             updated++;
                         } else {
                             skipped++;
@@ -524,6 +519,7 @@ function handleImport(zipPath?: string) {
                     }
                 } else {
                     fs.writeFileSync(targetPath, content, "utf-8");
+                    invalidateMemoryFileCaches(targetPath);
                     added++;
                 }
             }
@@ -552,6 +548,7 @@ function handleImport(zipPath?: string) {
                 if (existing?.frontmatter?.updated && incoming?.frontmatter?.updated) {
                     if (new Date(String(incoming.frontmatter.updated)) > new Date(String(existing.frontmatter.updated))) {
                         fs.writeFileSync(targetPath, content, "utf-8");
+                        invalidateMemoryFileCaches(targetPath);
                         updated++;
                     } else {
                         skipped++;
@@ -561,6 +558,7 @@ function handleImport(zipPath?: string) {
                 }
             } else {
                 fs.writeFileSync(targetPath, content, "utf-8");
+                invalidateMemoryFileCaches(targetPath);
                 added++;
             }
         }
@@ -577,7 +575,10 @@ function handleImport(zipPath?: string) {
 }
 
 // === enhance ===
-async function generateMissingSummaries(workspace?: string, chain: Chain = "auto", generateSummary: typeof generateAutoSummaryResult = generateAutoSummaryResult) {
+async function generateMissingSummaries(workspace?: string, chain: Chain = "auto", override?: typeof generateAutoSummaryResult) {
+    const { captureAutoSummaryFileSnapshot, generateAutoSummaryResult, autoSummaryRecoveryInfo,
+        recoverAutoSummaryWriteback, writeAutoSummaryIfUnchanged } = await import("../auto-summary.js");
+    const generateSummary = override ?? generateAutoSummaryResult;
     // 收集需要增强的记忆
     const targets: Array<{ hash: string; entry: { id: string; title: string; tags: string[] } }> = [];
     let skipped = 0;

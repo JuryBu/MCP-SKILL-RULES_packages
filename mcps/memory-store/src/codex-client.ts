@@ -600,56 +600,68 @@ function threadFromSqliteRow(
     }, sessionIndex);
 }
 
-function readThreads(limit = 200, includeArchived = false): CodexThreadInfo[] {
-    if (!fs.existsSync(STATE_DB)) return [];
-    const script = `
+const CODEX_THREAD_SNAPSHOT_QUERY = `
 import json, sqlite3, sys
+from pathlib import Path
 db_path = sys.argv[1]
 limit = int(sys.argv[2])
 include_archived = sys.argv[3] == "1"
-conn = sqlite3.connect(db_path)
+include_parents = sys.argv[4] == "1"
+conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
+conn.execute("BEGIN")
 where = "" if include_archived else "where archived=0"
 rows = conn.execute(
     f"select id, rollout_path, cwd, title, source, model, reasoning_effort, agent_nickname, agent_role, updated_at_ms from threads {where} order by updated_at_ms desc limit ?",
     (limit,)
 ).fetchall()
-print(json.dumps([dict(r) for r in rows], ensure_ascii=False))
+parents = []
+if include_parents and conn.execute("select 1 from sqlite_master where type='table' and name='thread_spawn_edges'").fetchone():
+    parents = [tuple(edge) for edge in conn.execute("select child_thread_id, parent_thread_id from thread_spawn_edges") if edge[0] and edge[1]]
+print(json.dumps({"threads": [dict(row) for row in rows], "parents": parents}, ensure_ascii=False))
 `;
-    const rows = execPythonJson(script, [STATE_DB, String(limit), includeArchived ? "1" : "0"]) as any[] || [];
-    return rows.map(row => threadFromSqliteRow(row));
+
+interface CodexThreadSnapshot {
+    threads: Parameters<typeof threadFromSqliteRow>[0][];
+    parents: Array<[string, string]>;
 }
 
-async function readThreadsAsync(limit = 200, includeArchived = false): Promise<CodexThreadInfo[]> {
+function codexThreadSnapshotArgs(limit: number, includeArchived: boolean, includeParents: boolean): string[] {
+    return [STATE_DB, String(limit), includeArchived ? "1" : "0", includeParents ? "1" : "0"];
+}
+
+function mapCodexThreadSnapshot(snapshot: CodexThreadSnapshot, sessionIndex: Map<string, CodexSessionIndexEntry>, includeParents: boolean): CodexThreadInfo[] {
+    const parentMap = includeParents ? new Map(snapshot.parents) : undefined;
+    return snapshot.threads.map(row => {
+        const thread = threadFromSqliteRow(row, sessionIndex);
+        return parentMap ? applyCodexThreadRelations(thread, parentMap) : thread;
+    });
+}
+
+function readThreads(limit = 200, includeArchived = false, includeParents = false): CodexThreadInfo[] {
+    if (!fs.existsSync(STATE_DB)) return [];
+    const snapshot = execPythonJson(CODEX_THREAD_SNAPSHOT_QUERY, codexThreadSnapshotArgs(limit, includeArchived, includeParents)) as CodexThreadSnapshot | null;
+    if (!snapshot?.threads.length) return [];
+    const sessionIndex = readCodexSessionIndexMap();
+    return mapCodexThreadSnapshot(snapshot, sessionIndex, includeParents);
+}
+
+async function readThreadsAsync(limit = 200, includeArchived = false, includeParents = false): Promise<CodexThreadInfo[]> {
     if (!await pathExistsAsync(STATE_DB)) return [];
-    const script = `
-import json, sqlite3, sys
-db_path = sys.argv[1]
-limit = int(sys.argv[2])
-include_archived = sys.argv[3] == "1"
-conn = sqlite3.connect(db_path)
-conn.row_factory = sqlite3.Row
-where = "" if include_archived else "where archived=0"
-rows = conn.execute(
-    f"select id, rollout_path, cwd, title, source, model, reasoning_effort, agent_nickname, agent_role, updated_at_ms from threads {where} order by updated_at_ms desc limit ?",
-    (limit,)
-).fetchall()
-print(json.dumps([dict(r) for r in rows], ensure_ascii=False))
-`;
-    const [rows, sessionIndex] = await Promise.all([
-        execPythonJsonAsync(script, [STATE_DB, String(limit), includeArchived ? "1" : "0"]),
+    const [snapshot, sessionIndex] = await Promise.all([
+        execPythonJsonAsync(CODEX_THREAD_SNAPSHOT_QUERY, codexThreadSnapshotArgs(limit, includeArchived, includeParents)) as Promise<CodexThreadSnapshot | null>,
         readCodexSessionIndexMapAsync(),
     ]);
-    return (rows as any[] || []).map(row => threadFromSqliteRow(row, sessionIndex));
+    return snapshot ? mapCodexThreadSnapshot(snapshot, sessionIndex, includeParents) : [];
 }
 
 function readThreadById(id: string): CodexThreadInfo | null {
     if (!fs.existsSync(STATE_DB)) return null;
     const script = `
-import json, sqlite3, sys
+import json, pathlib, sqlite3, sys
 db_path = sys.argv[1]
 thread_id = sys.argv[2]
-conn = sqlite3.connect(db_path)
+conn = sqlite3.connect(pathlib.Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
 row = conn.execute(
     "select id, rollout_path, cwd, title, source, model, reasoning_effort, agent_nickname, agent_role, updated_at_ms from threads where id = ? limit 1",
@@ -664,10 +676,10 @@ print(json.dumps(dict(row), ensure_ascii=False) if row else "")
 async function readThreadByIdAsync(id: string): Promise<CodexThreadInfo | null> {
     if (!await pathExistsAsync(STATE_DB)) return null;
     const script = `
-import json, sqlite3, sys
+import json, pathlib, sqlite3, sys
 db_path = sys.argv[1]
 thread_id = sys.argv[2]
-conn = sqlite3.connect(db_path)
+conn = sqlite3.connect(pathlib.Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
 row = conn.execute(
     "select id, rollout_path, cwd, title, source, model, reasoning_effort, agent_nickname, agent_role, updated_at_ms from threads where id = ? limit 1",
@@ -682,11 +694,11 @@ print(json.dumps(dict(row), ensure_ascii=False) if row else "")
 function readThreadsByIdPrefix(prefix: string, limit = 2): CodexThreadInfo[] {
     if (!fs.existsSync(STATE_DB)) return [];
     const script = `
-import json, sqlite3, sys
+import json, pathlib, sqlite3, sys
 db_path = sys.argv[1]
 prefix = sys.argv[2]
 limit = int(sys.argv[3])
-conn = sqlite3.connect(db_path)
+conn = sqlite3.connect(pathlib.Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
 rows = conn.execute(
     "select id, rollout_path, cwd, title, source, model, reasoning_effort, agent_nickname, agent_role, updated_at_ms from threads where id like ? order by updated_at_ms desc limit ?",
@@ -701,11 +713,11 @@ print(json.dumps([dict(r) for r in rows], ensure_ascii=False))
 async function readThreadsByIdPrefixAsync(prefix: string, limit = 2): Promise<CodexThreadInfo[]> {
     if (!await pathExistsAsync(STATE_DB)) return [];
     const script = `
-import json, sqlite3, sys
+import json, pathlib, sqlite3, sys
 db_path = sys.argv[1]
 prefix = sys.argv[2]
 limit = int(sys.argv[3])
-conn = sqlite3.connect(db_path)
+conn = sqlite3.connect(pathlib.Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
 rows = conn.execute(
     "select id, rollout_path, cwd, title, source, model, reasoning_effort, agent_nickname, agent_role, updated_at_ms from threads where id like ? order by updated_at_ms desc limit ?",
@@ -918,27 +930,22 @@ export function listCodexThreadsForMetadata(
     limit = Number(process.env.MEMORY_STORE_CODEX_METADATA_THREAD_LIMIT || 20_000),
     includeArchived = false,
 ): CodexThreadInfo[] {
-    const parentMap = readCodexThreadParentMap();
-    return readThreads(Math.max(Math.floor(limit), 1), includeArchived).map(thread => applyCodexThreadRelations(thread, parentMap));
+    return readThreads(Math.max(Math.floor(limit), 1), includeArchived, true);
 }
 
 export async function listCodexThreadsForMetadataAsync(
     limit = Number(process.env.MEMORY_STORE_CODEX_METADATA_THREAD_LIMIT || 20_000),
     includeArchived = false,
 ): Promise<CodexThreadInfo[]> {
-    const [parentMap, threads] = await Promise.all([
-        readCodexThreadParentMapAsync(),
-        readThreadsAsync(Math.max(Math.floor(limit), 1), includeArchived),
-    ]);
-    return threads.map(thread => applyCodexThreadRelations(thread, parentMap));
+    return readThreadsAsync(Math.max(Math.floor(limit), 1), includeArchived, true);
 }
 
 export function readCodexThreadParentMap(): Map<string, string> {
     if (!fs.existsSync(STATE_DB)) return new Map();
     const script = `
-import json, sqlite3, sys
+import json, pathlib, sqlite3, sys
 db_path = sys.argv[1]
-conn = sqlite3.connect(db_path)
+conn = sqlite3.connect(pathlib.Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
 exists = conn.execute("select name from sqlite_master where type='table' and name='thread_spawn_edges'").fetchone()
 if not exists:
     print("[]")
@@ -953,9 +960,9 @@ else:
 export async function readCodexThreadParentMapAsync(): Promise<Map<string, string>> {
     if (!await pathExistsAsync(STATE_DB)) return new Map();
     const script = `
-import json, sqlite3, sys
+import json, pathlib, sqlite3, sys
 db_path = sys.argv[1]
-conn = sqlite3.connect(db_path)
+conn = sqlite3.connect(pathlib.Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
 exists = conn.execute("select name from sqlite_master where type='table' and name='thread_spawn_edges'").fetchone()
 if not exists:
     print("[]")

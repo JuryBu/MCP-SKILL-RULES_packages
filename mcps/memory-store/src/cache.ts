@@ -39,61 +39,89 @@ export interface WorkspaceIndex {
 /** 缓存条目 */
 interface CacheItem {
     index: WorkspaceIndex;
-    lastAccessed: number; // Date.now() 用于 LRU
+    stamp?: string;
 }
+
+export class BoundedLru<Key, Value> {
+    private readonly items = new Map<Key, { value: Value; bytes: number }>();
+    private usedBytes = 0;
+
+    constructor(readonly maxEntries: number, readonly maxBytes: number) {}
+
+    get size(): number { return this.items.size; }
+    get bytes(): number { return this.usedBytes; }
+    keys(): IterableIterator<Key> { return this.items.keys(); }
+    has(key: Key): boolean { return this.items.has(key); }
+
+    get(key: Key): Value | undefined {
+        const item = this.items.get(key);
+        if (!item) return undefined;
+        this.items.delete(key);
+        this.items.set(key, item);
+        return item.value;
+    }
+
+    set(key: Key, value: Value, bytes: number): void {
+        this.delete(key);
+        if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.maxBytes || this.maxEntries <= 0) return;
+        this.items.set(key, { value, bytes });
+        this.usedBytes += bytes;
+        while (this.items.size > this.maxEntries || this.usedBytes > this.maxBytes) {
+            const first = this.items.keys().next();
+            if (first.done) break;
+            this.delete(first.value);
+        }
+    }
+
+    delete(key: Key): void {
+        const item = this.items.get(key);
+        if (!item) return;
+        this.items.delete(key);
+        this.usedBytes -= item.bytes;
+    }
+
+    clear(): void {
+        this.items.clear();
+        this.usedBytes = 0;
+    }
+}
+
+export const memoryIdLocationCache = new BoundedLru<string, string>(4096, 1 * 1024 * 1024);
 
 /**
  * LRU 工作区索引缓存
  */
 export class IndexCache {
-    private cache = new Map<string, CacheItem>();
-    private maxSize: number;
+    private readonly cache: BoundedLru<string, CacheItem>;
 
-    constructor(maxSize: number = 5) {
-        this.maxSize = maxSize;
+    constructor(maxSize = 256, maxBytes = 6 * 1024 * 1024) {
+        this.cache = new BoundedLru(maxSize, maxBytes);
+    }
+
+    private clearFileCaches?: (hash?: string) => void;
+
+    setFileCacheInvalidator(clear: (hash?: string) => void): void {
+        this.clearFileCaches = clear;
     }
 
     /**
      * 获取工作区索引（命中时更新 LRU 时间戳）
      */
-    get(hash: string): WorkspaceIndex | null {
+    get(hash: string, stamp?: string): WorkspaceIndex | null {
         const item = this.cache.get(hash);
         if (!item) return null;
-
-        // 更新访问时间（LRU）
-        item.lastAccessed = Date.now();
+        if (stamp !== undefined && item.stamp !== stamp) {
+            this.cache.delete(hash);
+            return null;
+        }
         return item.index;
     }
 
     /**
      * 设置工作区索引（超出容量时驱逐最旧）
      */
-    set(hash: string, index: WorkspaceIndex): void {
-        // 如果已存在，直接更新
-        if (this.cache.has(hash)) {
-            this.cache.set(hash, { index, lastAccessed: Date.now() });
-            return;
-        }
-
-        // 如果达到上限，驱逐最久未访问的
-        if (this.cache.size >= this.maxSize) {
-            let oldestKey: string | null = null;
-            let oldestTime = Infinity;
-
-            for (const [key, item] of this.cache) {
-                if (item.lastAccessed < oldestTime) {
-                    oldestTime = item.lastAccessed;
-                    oldestKey = key;
-                }
-            }
-
-            if (oldestKey) {
-                this.cache.delete(oldestKey);
-                console.error(`[memory-store] LRU 驱逐工作区索引缓存: ${oldestKey}`);
-            }
-        }
-
-        this.cache.set(hash, { index, lastAccessed: Date.now() });
+    set(hash: string, index: WorkspaceIndex, stamp?: string, jsonBytes = Buffer.byteLength(JSON.stringify(index))): void {
+        this.cache.set(hash, { index, stamp }, jsonBytes * 2 + index.entries.length * 160 + hash.length * 2 + 128);
     }
 
     /**
@@ -101,6 +129,8 @@ export class IndexCache {
      */
     evict(hash: string): void {
         this.cache.delete(hash);
+        memoryIdLocationCache.clear();
+        this.clearFileCaches?.(hash);
     }
 
     /**
@@ -108,6 +138,8 @@ export class IndexCache {
      */
     clear(): void {
         this.cache.clear();
+        memoryIdLocationCache.clear();
+        this.clearFileCaches?.();
     }
 
     /**
@@ -123,11 +155,11 @@ export class IndexCache {
     getStats(): { size: number; maxSize: number; keys: string[] } {
         return {
             size: this.cache.size,
-            maxSize: this.maxSize,
+            maxSize: this.cache.maxEntries,
             keys: Array.from(this.cache.keys()),
         };
     }
 }
 
 // 全局单例
-export const indexCache = new IndexCache(5);
+export const indexCache = new IndexCache();

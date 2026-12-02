@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { fileStamp } from "./file-stamp.js";
 import {
     BACKGROUND_TASK_RESUME_VERSION,
-    getBackgroundTaskRecoveryHandler,
+    hasBackgroundTaskRecoveryHandler,
+    loadBackgroundTaskRecoveryHandler,
     normalizeResumePayload,
     stableJsonHash,
     stableJsonStringify,
@@ -169,6 +171,10 @@ function assertRecordSchedulerProjectionCanStart(taskId: string): void {
 }
 
 const tasks = new Map<string, BackgroundTask>();
+const terminalTasks = new Set<string>();
+const observedTaskFiles = new Map<string, string>();
+const MAX_CACHED_TERMINAL_TASKS = 128;
+let taskDirectoryListing: { stamp: string; ids: string[]; checkedAt: number } | undefined;
 const DEFAULT_TTL_MS = Number(process.env.MEMORY_STORE_BACKGROUND_TASK_TTL || 30 * 60 * 1000);
 const DEFAULT_MAX_RUN_MS = Number(process.env.MEMORY_STORE_BACKGROUND_TASK_MAX_RUN_MS || 15 * 60 * 1000);
 const DEFAULT_BACKGROUND_CONCURRENCY = Number(
@@ -566,6 +572,7 @@ export interface ScanRecordSchedulerTasksSummary {
 export interface BackgroundTaskStartupRecoverySummary {
     generic: ScanOrphanedTasksSummary;
     recordScheduler: ScanRecordSchedulerTasksSummary;
+    cleanup?: CleanOldTasksSummary;
 }
 
 export interface CleanOldTasksSummary {
@@ -701,10 +708,39 @@ function taskClaimPath(taskId: string): string {
     return path.join(TASKS_DIR, `${taskId}.claim`);
 }
 
-function loadTaskIntoMemory(task: BackgroundTask): BackgroundTask {
+function forgetTaskFromMemory(taskId: string): void {
+    tasks.delete(taskId);
+    lastPersistMs.delete(taskId);
+    terminalTasks.delete(taskId);
+    observedTaskFiles.delete(taskId);
+}
+
+function rememberPersistedTerminalTask(task: BackgroundTask): void {
+    if (tasks.get(task.id) !== task) return;
+    terminalTasks.delete(task.id);
+    if (!TERMINAL_TASK_STATUSES.has(task.status)) return;
+    terminalTasks.add(task.id);
+    while (terminalTasks.size > MAX_CACHED_TERMINAL_TASKS) {
+        const oldestId = terminalTasks.values().next().value;
+        if (oldestId === undefined) break;
+        forgetTaskFromMemory(oldestId);
+    }
+}
+
+function taskFileStamp(taskId: string): string | undefined {
+    try {
+        return fileStamp(fs.statSync(taskFilePath(taskId), { bigint: true }));
+    } catch {
+        return undefined;
+    }
+}
+
+function loadTaskIntoMemory(task: BackgroundTask, persisted = true): BackgroundTask {
+    observedTaskFiles.delete(task.id);
     tasks.set(task.id, task);
     const updatedMs = new Date(task.updatedAt).getTime();
     if (Number.isFinite(updatedMs)) lastPersistMs.set(task.id, updatedMs);
+    if (persisted) rememberPersistedTerminalTask(task);
     return task;
 }
 
@@ -786,16 +822,21 @@ function persistTask(
     task: BackgroundTask,
     phase: BackgroundTaskPersistencePhase = "progress",
     strict = isRecordSchedulerTask(task),
-): void {
+): boolean {
     try {
         persistFaultInjector?.(task, phase);
         if (phase === "admission") persistFaultInjector?.(task, "admission-before-write");
         fs.mkdirSync(TASKS_DIR, { recursive: true });
         writeJsonAtomic(taskFilePath(task.id), task);
+        if (taskDirectoryListing && !taskDirectoryListing.ids.includes(task.id)) taskDirectoryListing = undefined;
+        observedTaskFiles.delete(task.id);
         if (phase === "admission") persistFaultInjector?.(task, "admission-after-write");
         lastPersistMs.set(task.id, Date.now());
+        rememberPersistedTerminalTask(task);
+        return true;
     } catch (error) {
         if (strict) throw new BackgroundTaskPersistenceError(task.id, phase, error);
+        return false;
     }
 }
 
@@ -865,7 +906,14 @@ function readPersistedTask(taskId: string): BackgroundTask | null {
  * 只接收终态或已持久挂起，避免用文件态 running 覆盖本进程更鲜活的内存进度。
  */
 function syncTaskFromPersistedState(task: BackgroundTask): boolean {
+    const stamp = RECORD_SCHEDULER_TASK_KINDS.has(task.kind) ? undefined : taskFileStamp(task.id);
+    if (stamp && observedTaskFiles.get(task.id) === stamp) return false;
     const persisted = readPersistedTask(task.id);
+    if (persisted && stamp && taskFileStamp(task.id) === stamp && tasks.get(task.id) === task) {
+        observedTaskFiles.set(task.id, stamp);
+    } else {
+        observedTaskFiles.delete(task.id);
+    }
     if (!persisted || (!TERMINAL_TASK_STATUSES.has(persisted.status) && persisted.status !== "suspended")) return false;
     if (
         task.status === persisted.status
@@ -892,6 +940,7 @@ function syncTaskFromPersistedState(task: BackgroundTask): boolean {
     task.suspensionRevision = persisted.suspensionRevision;
     task.suspensionLedgerRevision = persisted.suspensionLedgerRevision;
     if (task.status === "suspended") scheduleSuspensionTimer(task);
+    rememberPersistedTerminalTask(task);
     return true;
 }
 
@@ -1009,8 +1058,7 @@ function clearRecordSchedulerRecoveryWatch(taskId: string): void {
 function evictForeignRecordSchedulerProjection(taskId: string, ownerPid: number): void {
     const inMemory = tasks.get(taskId);
     if (!inMemory || inMemory.ownerPid !== ownerPid || backgroundTaskExecutions.has(taskId)) return;
-    tasks.delete(taskId);
-    lastPersistMs.delete(taskId);
+    forgetTaskFromMemory(taskId);
 }
 
 function enqueueRecordSchedulerRecoveryRescan(taskId: string, ownerPid: number): void {
@@ -1091,7 +1139,7 @@ export function inspectBackgroundTaskRecovery(task: BackgroundTask): BackgroundT
         if (!suspension.ok) return { recoverable: false, reason: suspension.reason };
         const validation = validateRecoverableTask(task);
         if (!validation.ok) return { recoverable: false, reason: validation.reason };
-        if (!getBackgroundTaskRecoveryHandler(task.kind)) {
+        if (!hasBackgroundTaskRecoveryHandler(task.kind)) {
             return { recoverable: false, reason: `未注册 kind=${task.kind} 的恢复 handler` };
         }
         return { recoverable: true };
@@ -1105,7 +1153,7 @@ export function inspectBackgroundTaskRecovery(task: BackgroundTask): BackgroundT
     if (!liveness.ok) return { recoverable: false, reason: liveness.reason };
     const validation = validateRecoverableTask(task);
     if (!validation.ok) return { recoverable: false, reason: validation.reason };
-    if (!getBackgroundTaskRecoveryHandler(task.kind)) {
+    if (!hasBackgroundTaskRecoveryHandler(task.kind)) {
         return { recoverable: false, reason: `未注册 kind=${task.kind} 的恢复 handler` };
     }
     return { recoverable: true };
@@ -1152,16 +1200,6 @@ async function recoverSuspendedBackgroundTask(persistedTask: BackgroundTask): Pr
             reason: `${validation.reason}；保留 suspended，等待显式人工修复`,
         };
     }
-    const handler = getBackgroundTaskRecoveryHandler(persistedTask.kind);
-    if (!handler) {
-        return {
-            outcome: "loaded",
-            taskId: persistedTask.id,
-            kind: persistedTask.kind,
-            task: loadTaskIntoMemory(persistedTask),
-            reason: `未注册 kind=${persistedTask.kind} 的恢复 handler；保留 suspended`,
-        };
-    }
     const releaseClaim = tryClaimRecovery(persistedTask.id);
     if (!releaseClaim) {
         return {
@@ -1180,6 +1218,16 @@ async function recoverSuspendedBackgroundTask(persistedTask: BackgroundTask): Pr
                 taskId: latestTask.id,
                 kind: latestTask.kind,
                 task: loadTaskIntoMemory(latestTask),
+            };
+        }
+        const handler = await loadBackgroundTaskRecoveryHandler(latestTask.kind);
+        if (!handler) {
+            return {
+                outcome: "loaded",
+                taskId: latestTask.id,
+                kind: latestTask.kind,
+                task: loadTaskIntoMemory(latestTask),
+                reason: `未注册 kind=${latestTask.kind} 的恢复 handler；保留 suspended`,
             };
         }
         const action = await handler(latestTask);
@@ -1244,8 +1292,7 @@ function settleTaskAsError(
     };
     try {
         // 先让磁盘接受终态，再更新内存，避免「内存 error、磁盘仍 running」的分叉。
-        persistTask(nextTask, "recovery");
-        return loadTaskIntoMemory(nextTask);
+        return loadTaskIntoMemory(nextTask, persistTask(nextTask, "recovery"));
     } catch (persistError) {
         console.error("后台任务恢复结算未持久化，保留原状态等待后续恢复：", persistError instanceof Error ? persistError.message : String(persistError));
         return task;
@@ -1289,12 +1336,15 @@ export function getBackgroundTaskMaxRunMs(kind: string): number {
 
 function cleanupExpiredTasksFromMemory(): void {
     const now = Date.now();
-    for (const [id, task] of tasks) {
-        if (!TERMINAL_TASK_STATUSES.has(task.status)) continue;
+    for (const id of terminalTasks) {
+        const task = tasks.get(id);
+        if (!task || !TERMINAL_TASK_STATUSES.has(task.status)) {
+            terminalTasks.delete(id);
+            continue;
+        }
         const updatedMs = new Date(task.updatedAt).getTime();
         if (Number.isFinite(updatedMs) && now - updatedMs > DEFAULT_TTL_MS) {
-            tasks.delete(id);
-            lastPersistMs.delete(id);
+            forgetTaskFromMemory(id);
             // 这里只逐出内存缓存；落盘历史统一由 cleanOldTasks 的 15 天策略和 .preserve 规则管理。
         }
     }
@@ -1312,8 +1362,7 @@ function scheduleBackgroundTask(
     try {
         persistTask(task, "admission");
     } catch (error) {
-        tasks.delete(task.id);
-        lastPersistMs.delete(task.id);
+        forgetTaskFromMemory(task.id);
         throw error;
     }
 
@@ -1725,8 +1774,8 @@ function quarantineRecordSchedulerProjection(taskId: string): string | undefined
     fs.mkdirSync(TASKS_DIR, { recursive: true });
     const quarantinedPath = `${source}.corrupt.${Date.now()}.${process.pid}.${Math.random().toString(16).slice(2)}`;
     fs.renameSync(source, quarantinedPath);
-    tasks.delete(taskId);
-    lastPersistMs.delete(taskId);
+    taskDirectoryListing = undefined;
+    forgetTaskFromMemory(taskId);
     return quarantinedPath;
 }
 
@@ -1737,30 +1786,32 @@ export function getBackgroundTask(taskId: string): BackgroundTask | null {
     const inMemory = tasks.get(taskId);
     if (inMemory) {
         syncTaskFromPersistedState(inMemory);
+        if (terminalTasks.has(taskId)) rememberPersistedTerminalTask(inMemory);
         return inMemory;
     }
     // 文件兜底：本进程没有 → 可能是另一进程创建的任务，或本进程重启前的历史任务。
     const persisted = readPersistedTask(taskId);
     if (!persisted) return null;
+    if (TERMINAL_TASK_STATUSES.has(persisted.status)) return loadTaskIntoMemory(persisted);
     // 文件态 running 的孤儿任务（无对应定时器/协程、永不 settle）按陈旧判定转 error。
     return reconcileStaleTask(persisted);
 }
 
 export function findActiveBackgroundTaskByPrefix(prefix: string): BackgroundTask | null {
     if (!/^[a-z0-9-]+-$/u.test(prefix)) return null;
-    const taskIds = new Set([...tasks.keys()].filter(taskId => taskId.startsWith(prefix)));
-    if (fs.existsSync(TASKS_DIR)) {
-        for (const name of fs.readdirSync(TASKS_DIR)) {
-            if (name.startsWith(prefix) && name.endsWith(".json")) taskIds.add(name.slice(0, -5));
-        }
+    const taskIds = new Set([...tasks.values()]
+        .filter(task => !TERMINAL_TASK_STATUSES.has(task.status) && task.id.startsWith(prefix))
+        .map(task => task.id));
+    for (const taskId of listPersistedBackgroundTaskIds()) {
+        if (taskId.startsWith(prefix)) taskIds.add(taskId);
     }
     return [...taskIds].map(taskId => getBackgroundTask(taskId))
         .filter((task): task is BackgroundTask => Boolean(task && (task.status === "running" || task.status === "suspended")))
         .sort((left, right) => left.startedAt.localeCompare(right.startedAt))[0] || null;
 }
 
-export function cleanOldTasks(maxAgeDays = DEFAULT_CLEAN_OLD_TASK_DAYS): CleanOldTasksSummary {
-    const summary: CleanOldTasksSummary = {
+function emptyTaskCleanupSummary(): CleanOldTasksSummary {
+    return {
         deletedTaskIds: [],
         preservedTaskIds: [],
         keptRunningTaskIds: [],
@@ -1769,76 +1820,108 @@ export function cleanOldTasks(maxAgeDays = DEFAULT_CLEAN_OLD_TASK_DAYS): CleanOl
         deletedDanglingClaimFiles: [],
         deletedDanglingRecoveryFiles: [],
     };
-    if (!fs.existsSync(TASKS_DIR)) return summary;
+}
 
-    const now = Date.now();
-    const maxAgeMs = Math.max(0, maxAgeDays) * 24 * 60 * 60 * 1000;
-    for (const entry of fs.readdirSync(TASKS_DIR)) {
-        if (!entry.endsWith(".json")) continue;
-        const taskId = entry.slice(0, -5);
-        const task = readPersistedTask(taskId);
-        if (!task) {
-            summary.invalidTaskFiles.push(entry);
-            continue;
+function isTaskStateFilename(entry: string): boolean {
+    return entry.endsWith(".json") && !entry.includes(".json.corrupt.");
+}
+
+export function listPersistedBackgroundTaskIds(): readonly string[] {
+    try {
+        const before = fileStamp(fs.statSync(TASKS_DIR, { bigint: true }));
+        if (before && taskDirectoryListing?.stamp === before && Date.now() - taskDirectoryListing.checkedAt < 1000) {
+            return taskDirectoryListing.ids;
         }
-        if (!TERMINAL_TASK_STATUSES.has(task.status)) {
-            summary.keptRunningTaskIds.push(taskId);
-            continue;
-        }
-        if (fs.existsSync(taskPreservePath(taskId))) {
-            summary.preservedTaskIds.push(taskId);
-            continue;
-        }
-        const updatedMs = new Date(task.updatedAt).getTime();
-        if (!Number.isFinite(updatedMs) || now - updatedMs <= maxAgeMs) continue;
-        try {
-            fs.rmSync(taskFilePath(taskId), { force: true });
-            fs.rmSync(taskClaimPath(taskId), { force: true });
-            fs.rmSync(path.join(TASKS_DIR, `${taskId}.guard-pass`), { force: true });
-            tasks.delete(taskId);
-            lastPersistMs.delete(taskId);
-            summary.deletedTaskIds.push(taskId);
-        } catch {
-            summary.invalidTaskFiles.push(entry);
-        }
+        const ids = fs.readdirSync(TASKS_DIR).filter(isTaskStateFilename).map(name => name.slice(0, -5));
+        taskDirectoryListing = before && ids.length <= 8192 && fileStamp(fs.statSync(TASKS_DIR, { bigint: true })) === before
+            ? { stamp: before, ids, checkedAt: Date.now() }
+            : undefined;
+        return ids;
+    } catch (error) {
+        taskDirectoryListing = undefined;
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw error;
     }
-    for (const entry of fs.readdirSync(TASKS_DIR)) {
-        if (!entry.endsWith(".preserve")) continue;
-        const taskId = entry.slice(0, -9);
-        if (fs.existsSync(taskFilePath(taskId))) continue;
-        try {
-            fs.rmSync(path.join(TASKS_DIR, entry), { force: true });
-            summary.deletedDanglingPreserveFiles.push(entry);
-        } catch {
-            summary.invalidTaskFiles.push(entry);
-        }
+}
+
+function cleanTaskSnapshot(
+    entry: string,
+    task: BackgroundTask | null,
+    entries: Set<string>,
+    cutoffMs: number,
+    summary: CleanOldTasksSummary,
+): boolean {
+    if (!task) {
+        summary.invalidTaskFiles.push(entry);
+        return false;
     }
-    for (const entry of fs.readdirSync(TASKS_DIR)) {
-        if (!entry.endsWith(".claim")) continue;
-        const taskId = entry.slice(0, -6);
-        if (fs.existsSync(taskFilePath(taskId))) continue;
-        try {
-            fs.rmSync(path.join(TASKS_DIR, entry), { force: true });
-            summary.deletedDanglingClaimFiles.push(entry);
-        } catch {
-            summary.invalidTaskFiles.push(entry);
-        }
+    const taskId = task.id;
+    if (!TERMINAL_TASK_STATUSES.has(task.status)) {
+        summary.keptRunningTaskIds.push(taskId);
+        return false;
     }
-    for (const entry of fs.readdirSync(TASKS_DIR)) {
-        if (!entry.endsWith(".guard-pass")) continue;
-        const taskId = entry.slice(0, -11);
-        if (fs.existsSync(taskFilePath(taskId))) continue;
-        try {
-            fs.rmSync(path.join(TASKS_DIR, entry), { force: true });
-            summary.deletedDanglingRecoveryFiles.push(entry);
-        } catch {
-            summary.invalidTaskFiles.push(entry);
-        }
+    if (entries.has(`${taskId}.preserve`)) {
+        summary.preservedTaskIds.push(taskId);
+        return false;
     }
+    const updatedMs = Date.parse(task.updatedAt);
+    if (!Number.isFinite(updatedMs) || updatedMs >= cutoffMs) return false;
+    if (fs.existsSync(taskPreservePath(taskId))) {
+        summary.preservedTaskIds.push(taskId);
+        return false;
+    }
+    try {
+        fs.rmSync(taskFilePath(taskId), { force: true });
+        taskDirectoryListing = undefined;
+        fs.rmSync(taskClaimPath(taskId), { force: true });
+        fs.rmSync(path.join(TASKS_DIR, `${taskId}.guard-pass`), { force: true });
+        forgetTaskFromMemory(taskId);
+        summary.deletedTaskIds.push(taskId);
+        entries.delete(entry);
+        entries.delete(`${taskId}.claim`);
+        entries.delete(`${taskId}.guard-pass`);
+        return true;
+    } catch {
+        summary.invalidTaskFiles.push(entry);
+        return false;
+    }
+}
+
+function removeDanglingTaskMarker(entry: string, entries: ReadonlySet<string>, summary: CleanOldTasksSummary): void {
+    if (entry.includes(".json.corrupt.")) return;
+    const suffix = entry.endsWith(".preserve") ? ".preserve"
+        : entry.endsWith(".claim") ? ".claim"
+        : entry.endsWith(".guard-pass") ? ".guard-pass" : null;
+    if (!suffix) return;
+    const taskId = entry.slice(0, -suffix.length);
+    if (entries.has(`${taskId}.json`) || fs.existsSync(taskFilePath(taskId))) return;
+    try {
+        fs.rmSync(path.join(TASKS_DIR, entry), { force: true });
+        const removed = suffix === ".preserve" ? summary.deletedDanglingPreserveFiles
+            : suffix === ".claim" ? summary.deletedDanglingClaimFiles : summary.deletedDanglingRecoveryFiles;
+        removed.push(entry);
+    } catch {
+        summary.invalidTaskFiles.push(entry);
+    }
+}
+
+export function cleanOldTasks(maxAgeDays = DEFAULT_CLEAN_OLD_TASK_DAYS): CleanOldTasksSummary {
+    const summary = emptyTaskCleanupSummary();
+    if (!fs.existsSync(TASKS_DIR)) return summary;
+    const entries = new Set(fs.readdirSync(TASKS_DIR));
+    const cutoff = Date.now() - Math.max(0, maxAgeDays) * 24 * 60 * 60 * 1000;
+    for (const entry of entries) {
+        if (isTaskStateFilename(entry)) cleanTaskSnapshot(entry, readPersistedTask(entry.slice(0, -5)), entries, cutoff, summary);
+    }
+    for (const entry of entries) removeDanglingTaskMarker(entry, entries, summary);
     return summary;
 }
 
 export async function recoverBackgroundTask(taskId: string): Promise<BackgroundTaskRecoveryResult> {
+    return await recoverTaskSnapshot(taskId);
+}
+
+async function recoverTaskSnapshot(taskId: string, snapshotTask?: BackgroundTask | null): Promise<BackgroundTaskRecoveryResult> {
     if (!isValidBackgroundTaskId(taskId)) {
         return {
             outcome: "ignored",
@@ -1848,7 +1931,7 @@ export async function recoverBackgroundTask(taskId: string): Promise<BackgroundT
             reason: "taskId 格式非法",
         };
     }
-    const persistedTask = readPersistedTask(taskId);
+    const persistedTask = snapshotTask === undefined ? readPersistedTask(taskId) : snapshotTask;
     if (!persistedTask) {
         return {
             outcome: "ignored",
@@ -1914,7 +1997,18 @@ export async function recoverBackgroundTask(taskId: string): Promise<BackgroundT
         };
     }
 
-    const handler = getBackgroundTaskRecoveryHandler(persistedTask.kind);
+    let handler: Awaited<ReturnType<typeof loadBackgroundTaskRecoveryHandler>>;
+    try {
+        handler = await loadBackgroundTaskRecoveryHandler(persistedTask.kind);
+    } catch (error) {
+        return {
+            outcome: "error",
+            taskId,
+            kind: persistedTask.kind,
+            task: persistedTask,
+            reason: `恢复入口加载失败，原任务保留：${error instanceof Error ? error.message : String(error)}`,
+        };
+    }
     if (!handler) {
         const reason = persistedTask.kind.includes("deep-locate")
             ? "deep-locate 任务不支持自动恢复"
@@ -2015,6 +2109,10 @@ export async function recoverBackgroundTask(taskId: string): Promise<BackgroundT
 }
 
 export async function scanOrphanedTasks(): Promise<ScanOrphanedTasksSummary> {
+    return await scanTaskFiles();
+}
+
+async function scanTaskFiles(cleanup?: CleanOldTasksSummary): Promise<ScanOrphanedTasksSummary> {
     const summary: ScanOrphanedTasksSummary = {
         scanned: 0,
         loaded: 0,
@@ -2025,19 +2123,33 @@ export async function scanOrphanedTasks(): Promise<ScanOrphanedTasksSummary> {
         ignored: 0,
         results: [],
     };
-    if (!fs.existsSync(TASKS_DIR)) return summary;
-
-    for (const entry of fs.readdirSync(TASKS_DIR).sort()) {
-        if (!entry.endsWith(".json")) continue;
+    let listing: string[];
+    try {
+        listing = await fs.promises.readdir(TASKS_DIR);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return summary;
+        throw error;
+    }
+    const entries = cleanup ? new Set(listing) : undefined;
+    const cutoff = Date.now() - DEFAULT_CLEAN_OLD_TASK_DAYS * 24 * 60 * 60 * 1000;
+    let visited = 0;
+    for (const entry of listing.filter(isTaskStateFilename).sort()) {
+        if (visited++ % 16 === 0) await new Promise<void>(resolve => setImmediate(resolve));
+        const taskId = entry.slice(0, -5);
+        const snapshotTask = cleanup ? readPersistedTask(taskId) : undefined;
+        if (cleanup && entries && cleanTaskSnapshot(entry, snapshotTask ?? null, entries, cutoff, cleanup)) continue;
         summary.scanned++;
-        const result = await recoverBackgroundTask(entry.slice(0, -5));
-        summary.results.push(result);
+        const result = await recoverTaskSnapshot(taskId, snapshotTask);
+        if (!cleanup || result.outcome === "error") summary.results.push(result);
         if (result.outcome === "loaded") summary.loaded++;
         else if (result.outcome === "resumed") summary.resumed++;
         else if (result.outcome === "restarted") summary.restarted++;
         else if (result.outcome === "error") summary.errored++;
         else if (result.outcome === "claimed") summary.claimed++;
         else summary.ignored++;
+    }
+    if (cleanup && entries) {
+        for (const entry of entries) removeDanglingTaskMarker(entry, entries, cleanup);
     }
 
     return summary;
@@ -2056,6 +2168,7 @@ export async function scanRecordSchedulerTasks(): Promise<ScanRecordSchedulerTas
         results: [],
     };
     for (const taskId of listRecordSchedulerLedgerTaskIds()) {
+        if (summary.scanned % 8 === 0) await new Promise<void>(resolve => setImmediate(resolve));
         summary.scanned++;
         const terminalLedger = readAuthoritativeTerminalRecordSchedulerLedger(taskId);
         if (terminalLedger) {
@@ -2213,7 +2326,6 @@ export async function scanRecordSchedulerTasks(): Promise<ScanRecordSchedulerTas
             continue;
         }
 
-        const handler = getBackgroundTaskRecoveryHandler(kind);
         const releaseClaim = tryClaimRecovery(taskId);
         if (!releaseClaim) {
             pushRecordSchedulerRecoveryResult(summary, {
@@ -2227,6 +2339,7 @@ export async function scanRecordSchedulerTasks(): Promise<ScanRecordSchedulerTas
         }
         let quarantinedPath: string | undefined;
         try {
+            const handler = await loadBackgroundTaskRecoveryHandler(kind);
             quarantinedPath = fs.existsSync(taskFilePath(taskId))
                 ? quarantineRecordSchedulerProjection(taskId)
                 : undefined;
@@ -2297,10 +2410,11 @@ export async function scanRecordSchedulerTasks(): Promise<ScanRecordSchedulerTas
     return summary;
 }
 
-export async function runBackgroundTaskStartupRecovery(): Promise<BackgroundTaskStartupRecoverySummary> {
-    const generic = await scanOrphanedTasks();
+export async function runBackgroundTaskStartupRecovery({ cleanOld = false } = {}): Promise<BackgroundTaskStartupRecoverySummary> {
+    const cleanup = cleanOld ? emptyTaskCleanupSummary() : undefined;
+    const generic = await scanTaskFiles(cleanup);
     const recordScheduler = await scanRecordSchedulerTasks();
-    return { generic, recordScheduler };
+    return { generic, recordScheduler, ...(cleanup ? { cleanup } : {}) };
 }
 
 function createSchedulerRecoveryCandidate(
@@ -2498,8 +2612,7 @@ export function formatBackgroundTask(task: BackgroundTask | null): string {
 
 /** 把任务从内存 Map 逐出，仅保留文件态——模拟「在另一进程查询该任务」。 */
 export function __testEvictFromMemory(taskId: string): void {
-    tasks.delete(taskId);
-    lastPersistMs.delete(taskId);
+    forgetTaskFromMemory(taskId);
 }
 
 /** 直接往 tasks/{id}.json 写入一个任意文件态——模拟「另一进程/重启前残留」的孤儿任务。 */
@@ -2533,6 +2646,9 @@ export function __testResetBackgroundTasksForTest(): void {
     backgroundTaskExecutions.clear();
     tasks.clear();
     lastPersistMs.clear();
+    terminalTasks.clear();
+    observedTaskFiles.clear();
+    taskDirectoryListing = undefined;
     persistFaultInjector = undefined;
     recordSchedulerRecoveryRescanTail = Promise.resolve();
     resetBackgroundTaskQueueForTest();

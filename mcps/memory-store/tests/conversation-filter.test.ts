@@ -470,4 +470,21 @@ assert.deepEqual(
     "Windsurf threadMode=children should resolve parentQuery and return child threads",
 );
 
+const codexMetadataLimits: number[] = [];
+const codexMetadataAdapters: ConversationSourceAdapters = {
+    ...adapters,
+    codex: {
+        ...adapters.codex,
+        list: limit => {
+            codexMetadataLimits.push(limit);
+            return adapters.codex.list(limit);
+        },
+    },
+};
+await listConversationCandidates({ dataChains: ["codex"], threadMode: "all", limit: 3, adapters: codexMetadataAdapters });
+assert.equal(codexMetadataLimits[0], 50, "showing children in a recent Codex list must not enumerate the entire metadata directory");
+await listConversationCandidates({ dataChains: ["codex"], threadMode: "all", query: "Teacher", limit: 3, adapters: codexMetadataAdapters });
+const codexLocateLimit = process.env.MEMORY_STORE_CODEX_METADATA_THREAD_LIMIT || process.env.MEMORY_STORE_CONVERSATION_METADATA_THREAD_LIMIT || "20000";
+assert.equal(codexMetadataLimits[1], Math.max(50, Number(codexLocateLimit)), "title lookup keeps its configured deep metadata range");
+
 console.log("conversation-filter tests passed");

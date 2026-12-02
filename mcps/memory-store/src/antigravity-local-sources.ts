@@ -90,9 +90,17 @@ export function splitAntigravityId(id: string): { nativeId: string; kind: "gui" 
     return { nativeId, kind };
 }
 
-export async function antigravitySourceFile(root: string, relative: string, kind: AntigravityLocalFile["kind"], pbKind?: "active" | "implicit"): Promise<AntigravityLocalFile | null> {
+async function antigravityRealRoot(root: string): Promise<string | null> {
     try {
-        const realRoot = await fs.realpath(root);
+        return await fs.realpath(root);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+    }
+}
+
+async function antigravitySourceFileAtRoot(realRoot: string, relative: string, kind: AntigravityLocalFile["kind"], pbKind?: "active" | "implicit"): Promise<AntigravityLocalFile | null> {
+    try {
         const filename = await fs.realpath(path.join(realRoot, relative));
         const contained = path.relative(realRoot, filename);
         if (!contained || contained.startsWith("..") || path.isAbsolute(contained)) throw new Error("Antigravity local source escaped its data root");
@@ -105,10 +113,18 @@ export async function antigravitySourceFile(root: string, relative: string, kind
     }
 }
 
+export async function antigravitySourceFile(root: string, relative: string, kind: AntigravityLocalFile["kind"], pbKind?: "active" | "implicit"): Promise<AntigravityLocalFile | null> {
+    const realRoot = await antigravityRealRoot(root);
+    return realRoot ? antigravitySourceFileAtRoot(realRoot, relative, kind, pbKind) : null;
+}
+
 export async function antigravityConversationFiles(root: AntigravityDataRoot, id: string, options: AntigravityLocalOptions = {}): Promise<AntigravityLocalFile[]> {
+    return antigravityConversationFilesAtRoot(root, await antigravityRealRoot(root.root), id, options);
+}
+
+async function antigravityConversationFilesAtRoot(root: AntigravityDataRoot, realRoot: string | null, id: string, options: AntigravityLocalOptions): Promise<AntigravityLocalFile[]> {
     splitAntigravityId(id);
     assertAntigravityReadActive(options);
-    const files: AntigravityLocalFile[] = [];
     const specifications: Array<[string, AntigravityLocalFile["kind"], ("active" | "implicit")?]> = [
         [`conversations/${id}.pb`, "pb", "active"], [`implicit/${id}.pb`, "pb", "implicit"],
         [`conversations/${id}.db`, "db"],
@@ -116,14 +132,15 @@ export async function antigravityConversationFiles(root: AntigravityDataRoot, id
         [`brain/${id}/.system_generated/logs/transcript_full.jsonl`, "jsonl"],
         [`brain/${id}/.system_generated/logs/transcript.jsonl`, "jsonl"],
     ];
-    for (const [relative, kind, pbKind] of specifications) {
-        assertAntigravityReadActive(options);
+    const resolved = await Promise.all(specifications.map(async ([relative, kind, pbKind]) => {
         const override = root.kind === "gui" && kind === "pb" && !options.roots
             ? process.env[pbKind === "active" ? "MEMORY_STORE_ANTIGRAVITY_PB_ACTIVE_ROOT" : "MEMORY_STORE_ANTIGRAVITY_PB_IMPLICIT_ROOT"] : undefined;
-        const file = await antigravitySourceFile(override || root.root, override ? `${id}.pb` : relative, kind, pbKind);
-        if (file && !(relative.endsWith("-wal") && file.size === 0)) files.push(file);
-    }
-    return files;
+        const file = override ? await antigravitySourceFile(override, `${id}.pb`, kind, pbKind)
+            : realRoot ? await antigravitySourceFileAtRoot(realRoot, relative, kind, pbKind) : null;
+        return file && !(relative.endsWith("-wal") && file.size === 0) ? file : null;
+    }));
+    assertAntigravityReadActive(options);
+    return resolved.filter((file): file is AntigravityLocalFile => file !== null);
 }
 
 function workspaceUris(value: unknown): string[] {
@@ -135,10 +152,13 @@ function workspaceUris(value: unknown): string[] {
     });
 }
 
-async function metadataRows(root: AntigravityDataRoot, options: AntigravityLocalOptions): Promise<Record<string, unknown>[]> {
-    const source = await antigravitySourceFile(root.root, "conversation_summaries.db", "db");
+async function metadataRows(root: AntigravityDataRoot, realRoot: string | null, options: AntigravityLocalOptions): Promise<Record<string, unknown>[]> {
+    if (!realRoot) return [];
+    const [source, wal] = await Promise.all([
+        antigravitySourceFileAtRoot(realRoot, "conversation_summaries.db", "db"),
+        antigravitySourceFileAtRoot(realRoot, "conversation_summaries.db-wal", "db"),
+    ]);
     if (!source) return [];
-    const wal = await antigravitySourceFile(root.root, "conversation_summaries.db-wal", "db");
     const files = wal && wal.size > 0 ? [source, wal] : [source];
     const { withAntigravitySqliteSnapshot } = await import("./antigravity-sqlite-snapshot.js");
     return withAntigravitySqliteSnapshot({ files }, options, async database => {
@@ -189,8 +209,11 @@ export async function listAntigravityLocalConversations(options: AntigravityLoca
         const metadataOnlyIds: string[] = [];
         try {
             assertAntigravityReadActive(options);
+            let realRoot: string | null = null;
+            try { realRoot = await antigravityRealRoot(root.root); }
+            catch (error) { report(root, error); }
             const metadata = new Map<string, Record<string, unknown>>();
-            try { for (const row of await metadataRows(root, options)) metadata.set(String(row.conversation_id), row); }
+            try { for (const row of await metadataRows(root, realRoot, options)) metadata.set(String(row.conversation_id), row); }
             catch (error) { report(root, error); }
             const ids = new Set(metadata.keys());
             if (options.conversationIds?.length) {
@@ -221,11 +244,11 @@ export async function listAntigravityLocalConversations(options: AntigravityLoca
                 const isChildThread = Boolean(parentConversationId || Number(row.nesting_depth));
                 if (options.threadMode === "children" && (id === options.parentConversationId || parentConversationId !== options.parentConversationId)) continue;
                 if (options.threadMode === "main" && isChildThread) continue;
-                const files = await antigravityConversationFiles(root, nativeId, options);
-                if (!files.length && !metadata.has(nativeId)) continue;
                 const workspaces = workspaceUris(row.workspace_uris);
                 const query = options.query?.trim().toLowerCase();
                 if (query && ![id, row.title, row.preview, ...workspaces, row.agent_name].join("\n").toLowerCase().includes(query)) continue;
+                const files = await antigravityConversationFilesAtRoot(root, realRoot, nativeId, options);
+                if (!files.length && !metadata.has(nativeId)) continue;
                 const hasPb = files.some(file => file.kind === "pb");
                 const hasJsonl = files.some(file => file.kind === "jsonl");
                 if (!files.length) metadataOnlyIds.push(id);

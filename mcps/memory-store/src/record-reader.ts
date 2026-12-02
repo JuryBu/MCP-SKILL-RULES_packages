@@ -1,23 +1,10 @@
+import { RECORD_SECTION_TYPES } from "./record-reader-contracts.js";
 import crypto from "crypto";
 
 export const RECORD_READER_VERSION = 1;
 export const RECORD_READER_PARSER_VERSION = "plan12-reader-v1";
 
-export const RECORD_SECTION_TYPES = [
-    "header",
-    "phase_title",
-    "user_ops",
-    "ai_actions",
-    "decisions",
-    "outputs",
-    "verification",
-    "risks",
-    "lessons",
-    "status",
-    "tail",
-    "tags",
-    "unknown",
-] as const;
+export { RECORD_SECTION_TYPES } from "./record-reader-contracts.js";
 
 export type RecordSectionType = typeof RECORD_SECTION_TYPES[number];
 export type RecordReaderView = "raw" | "outline" | "state" | "outputs" | "lessons" | "risks" | "verification" | "phase" | "custom";

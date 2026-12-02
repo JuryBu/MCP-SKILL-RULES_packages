@@ -443,26 +443,17 @@ try {
         assert.equal(readGuardState(state.conversationId, state.stageId, state.childScopeId)?.guardId, state.guardId);
     });
 
-    await step("deep_locate 持久 payload 但无 handler，恢复时由核心标 error", async () => {
+    await step("未注册任务类型的持久 payload 由恢复核心标 error", async () => {
         __testResetBackgroundTasksForTest();
-        const payload = {
-            version: 1,
-            query: "needle",
-            dataChain: "codex",
-            mode: "exact",
-            conversationIds: ["conv-a"],
-            maxFiles: 8,
-            maxBytes: 1024,
-            maxHits: 3,
-        };
-        const deepLocateTaskPathStartedAt = isoMsAgo(5 * 60_000);
-        __testWritePersistedTask(runningTask("deep-locate-task", "conversation-deep-locate", payload, deepLocateTaskPathStartedAt));
+        const taskId = "unregistered-fixture-task";
+        const kind = "unregistered-fixture-kind";
+        __testWritePersistedTask(runningTask(taskId, kind, { version: 1 }, isoMsAgo(5 * 60_000)));
 
-        const recovery = await recoverBackgroundTask("deep-locate-task");
+        const recovery = await recoverBackgroundTask(taskId);
         assert.equal(recovery.outcome, "error");
-        const errored = getBackgroundTask("deep-locate-task");
+        const errored = getBackgroundTask(taskId);
         assert.equal(errored?.status, "error");
-        assert.match(errored?.error || "", /deep-locate/u);
+        assert.match(errored?.error || "", /unregistered-fixture-kind/u);
     });
 
     if (failed) {
