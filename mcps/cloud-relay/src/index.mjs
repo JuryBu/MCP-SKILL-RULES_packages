@@ -4,6 +4,7 @@ export * from "./pure-data-bundle.mjs";
 export * from "./ring-store.mjs";
 export * from "./range-sync.mjs";
 export * from "./node-connection.mjs";
+export * from "./lan-direct.mjs";
 export * from "./relay-pool.mjs";
 export * from "./app-gateway.mjs";
 export * from "./core-relay-transport.mjs";

@@ -3,7 +3,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DELIVERY_STAGES, ORIGIN_KINDS, createRelayError } from "./protocol.mjs";
-import { extractPureDataBundle } from "./pure-data-bundle.mjs";
+import { extractPureDataBundle, packPureDataBundle } from "./pure-data-bundle.mjs";
+import { LanDirectMesh } from "./lan-direct.mjs";
+
+const LAN_ANNOUNCE_OP = "__cloud_relay_lan_announce";
+const LAN_ANNOUNCE_MIN_INTERVAL_MS = 10_000;
 
 function sha256Hex(input) {
   return crypto.createHash("sha256").update(String(input ?? ""), "utf8").digest("hex");
@@ -74,6 +78,8 @@ export class CloudRelayTransport {
   #maxRetainedBytes;
   #bundleEvents = new Map(); // event_id(64 hex) -> { event, stagingDir }
   #pendingBundleMaterializations = new Set();
+  #inFlightCursorSeqs = new Set(); // cursorSeqs currently being asynchronously materialized
+  #completedCursorSeqs = new Set(); // cursorSeqs finished out-of-order waiting for earlier seq
   #inboundOriginMap = new Map(); // origin_relay_id -> { from_peer, from_machine, target_entity, request_id }
   #ingestedMsgIds = new Set();
   #persistedCursorSeq = 0;
@@ -85,9 +91,14 @@ export class CloudRelayTransport {
   #maxTotalAttachmentBytes;
   #closed = false;
   #closingPromise = null;
+  #lanMesh = null;
+  #lanStartPromise = null;
+  #lastLanAnnounceAtMs = 0;
+  #lanBundleErrors = 0;
 
   #boundOnMessage;
   #boundOnStateUpdate;
+  #boundOnNodeConnected;
 
   constructor({
     pool,
@@ -103,6 +114,7 @@ export class CloudRelayTransport {
     onInboundReady = null,
     onExternalEvent = null,
     observeLocalHostAcceptance = null,
+    lanDirect = null,
   } = {}) {
     if (!pool || typeof pool.sendMessage !== "function") {
       throw createRelayError("INVALID_POOL", "CloudRelayTransport requires a valid CloudRelayPool instance");
@@ -140,24 +152,148 @@ export class CloudRelayTransport {
       this.#peersByPeerId.set(peerId, cfg);
     }
 
+    const lanEnabled = lanDirect === true || (lanDirect && typeof lanDirect === "object" && lanDirect.enabled !== false);
+    if (lanEnabled && typeof this.#pool.computeDomainHmac === "function") {
+      const lanOpts = lanDirect && typeof lanDirect === "object" ? lanDirect : {};
+      this.#lanMesh = new LanDirectMesh({
+        localMachineId: this.#localMachineId,
+        localPeerId: this.#pool.peerId,
+        allowedPeers: [...this.#peersByMachine.values()],
+        computeAuthMac: (domain, message) => this.#pool.computeDomainHmac(domain, message),
+        stagingDir: lanOpts.stagingDir ?? path.join(this.#stagingRoot, "_lan-bundles"),
+        listenHost: lanOpts.listenHost,
+        listenPort: lanOpts.listenPort,
+        strictPort: lanOpts.strictPort,
+        connectTimeoutMs: lanOpts.connectTimeoutMs,
+        handshakeTimeoutMs: lanOpts.handshakeTimeoutMs,
+        idleTimeoutMs: lanOpts.idleTimeoutMs,
+        heartbeatIntervalMs: lanOpts.heartbeatIntervalMs,
+        maxBundleBytes: lanOpts.maxBundleBytes,
+        maxCacheBytes: lanOpts.maxCacheBytes,
+        bundleTtlMs: lanOpts.bundleTtlMs,
+        explicitAddresses: lanOpts.explicitAddresses,
+        allowLoopback: lanOpts.allowLoopback,
+      });
+    }
+
     this.#boundOnMessage = (msg) => {
       void this.#onPoolMessage(msg);
     };
     this.#boundOnStateUpdate = (stateTrack) => {
       this.#onPoolStateUpdate(stateTrack);
     };
+    this.#boundOnNodeConnected = () => {
+      if (this.#closed || !this.#lanMesh?.isStarted) return;
+      void this.announceLanCapabilities().catch(() => {});
+    };
 
     this.#pool.on("message", this.#boundOnMessage);
     this.#pool.on("state_update", this.#boundOnStateUpdate);
+    if (typeof this.#pool.on === "function") {
+      this.#pool.on("node_connected", this.#boundOnNodeConnected);
+    }
     this.#replayPendingFromRingStore();
+  }
+
+  get lanMesh() {
+    return this.#lanMesh;
+  }
+
+  getLanDiagnostics() {
+    if (!this.#lanMesh) return { enabled: false };
+    return {
+      ...this.#lanMesh.getDiagnostics(),
+      lan_bundle_errors: this.#lanBundleErrors,
+    };
+  }
+
+  async startLanDirect() {
+    if (!this.#lanMesh || this.#closed) return null;
+    if (this.#lanMesh.isStarted) return this.#lanMesh.getLocalAnnouncement();
+    if (!this.#lanStartPromise) {
+      this.#lanStartPromise = this.#lanMesh
+        .start()
+        .then((ann) => {
+          if (!this.#closed && this.isCloudHealthy()) {
+            void this.announceLanCapabilities({ force: true }).catch(() => {});
+          }
+          return ann;
+        })
+        .catch((err) => {
+          this.#lanStartPromise = null;
+          throw err;
+        });
+    }
+    return await this.#lanStartPromise;
+  }
+
+  async announceLanCapabilities({ force = false, targetMachine = null, reply = false } = {}) {
+    if (this.#closed || !this.#lanMesh?.isStarted || !this.isCloudHealthy()) return false;
+    const now = Date.now();
+    if (!force && !reply && now - this.#lastLanAnnounceAtMs < LAN_ANNOUNCE_MIN_INTERVAL_MS) return false;
+    const ann = this.#lanMesh.getLocalAnnouncement();
+    if (!ann || !Array.isArray(ann.addrs) || ann.addrs.length === 0) return false;
+
+    const bucket = Math.floor(now / 60_000);
+    const targets = targetMachine
+      ? (this.#peersByMachine.has(targetMachine) ? [this.#peersByMachine.get(targetMachine)] : [])
+      : [...this.#peersByMachine.values()];
+    if (targets.length === 0) return false;
+
+    let anySent = false;
+    await Promise.allSettled(
+      targets.map(async (peer) => {
+        const dedupeKey = `lan-ann:${this.#localMachineId}:${peer.machine_id}:${ann.port}:${ann.cert_sha256.slice(0, 12)}:${reply ? "r" : "a"}:${bucket}:${now % 10000}`;
+        try {
+          await this.#pool.sendMessage({
+            targetEntity: peer.peer_id,
+            msgId: deterministicRelayId(this.#localMachineId, peer.machine_id, dedupeKey),
+            dedupeKey,
+            originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+            ttlSec: 300,
+            ephemeral: true,
+            payload: {
+              op: LAN_ANNOUNCE_OP,
+              lan: ann,
+              reply: Boolean(reply),
+            },
+          });
+          anySent = true;
+        } catch {
+          // Best-effort control announcement; do not advance throttle on failure.
+        }
+      })
+    );
+    if (anySent && !reply) {
+      this.#lastLanAnnounceAtMs = now;
+    }
+    return anySent;
   }
 
   #advancePersistedCursor(cursorSeq) {
     const seq = Number(cursorSeq ?? 0);
     if (!Number.isSafeInteger(seq) || seq <= this.#persistedCursorSeq) return;
-    this.#persistedCursorSeq = seq;
+    this.#inFlightCursorSeqs.delete(seq);
+    // Gate cursor advancement so an out-of-order text message never skips past an in-flight bundle.
+    let lowestInFlight = Infinity;
+    for (const activeSeq of this.#inFlightCursorSeqs) {
+      if (activeSeq < lowestInFlight) lowestInFlight = activeSeq;
+    }
+    if (seq > lowestInFlight) {
+      this.#completedCursorSeqs.add(seq);
+      return;
+    }
+    let nextSeq = seq;
+    for (const doneSeq of [...this.#completedCursorSeqs].sort((a, b) => a - b)) {
+      if (doneSeq < lowestInFlight) {
+        if (doneSeq > nextSeq) nextSeq = doneSeq;
+        this.#completedCursorSeqs.delete(doneSeq);
+      }
+    }
+    if (nextSeq <= this.#persistedCursorSeq) return;
+    this.#persistedCursorSeq = nextSeq;
     try {
-      this.#pool.ringStore?.setMetaJson?.(this.#cursorMetaKey, { seq });
+      this.#pool.ringStore?.setMetaJson?.(this.#cursorMetaKey, { seq: nextSeq });
     } catch {
       // Ignore meta write if ringStore is closed.
     }
@@ -450,6 +586,21 @@ export class CloudRelayTransport {
       return;
     }
 
+    if (msg.origin_kind === ORIGIN_KINDS.SYSTEM_CONTROL && payload.op === LAN_ANNOUNCE_OP) {
+      if (this.#lanMesh && payload.lan && payload.lan.machine_id === peer.machine_id) {
+        this.#lanMesh.updatePeerAnnouncement(payload.lan);
+        if (!payload.reply && this.#lanMesh.isStarted && !this.#lanMesh.hasActiveSession(peer.machine_id)) {
+          void this.announceLanCapabilities({ force: true, targetMachine: peer.machine_id, reply: true }).catch(() => {});
+        }
+      }
+      this.#advancePersistedCursor(msg.local_cursor_seq);
+      return;
+    }
+
+    if (this.#lanMesh && payload.lan_hint && payload.lan_hint.machine_id === peer.machine_id) {
+      this.#lanMesh.updatePeerAnnouncement(payload.lan_hint);
+    }
+
     if (this.#inboundOriginMap.size >= 8192) {
       const oldestKey = this.#inboundOriginMap.keys().next().value;
       if (oldestKey !== undefined) this.#inboundOriginMap.delete(oldestKey);
@@ -481,6 +632,10 @@ export class CloudRelayTransport {
     };
 
     if (payload.bundle_ref && payload.bundle_ref.bundle_id) {
+      const seq = Number(msg.local_cursor_seq ?? 0);
+      if (Number.isSafeInteger(seq) && seq > 0) {
+        this.#inFlightCursorSeqs.add(seq);
+      }
       const p = this.#materializeInboundBundle(msg, peer, frameObj, payload.bundle_ref);
       this.#pendingBundleMaterializations.add(p);
       p.finally(() => this.#pendingBundleMaterializations.delete(p));
@@ -543,13 +698,40 @@ export class CloudRelayTransport {
     await fs.mkdir(extractDir, { recursive: true });
 
     try {
-      await this.#pool.downloadBundle({
-        bundleId: bundleRef.bundle_id,
-        outFilePath: archivePath,
-        preferredNodeId: bundleRef.node_id ?? null,
-        expectedSha256: bundleRef.bundle_sha256 ?? null,
-        releaseAfterDownload: true,
-      });
+      let consumedLan = false;
+      if (bundleRef.transport === "lan_direct" && this.#lanMesh) {
+        for (const delayMs of [0, 250, 500]) {
+          if (delayMs > 0) {
+            if (this.#closed) return;
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+          const localHit = await this.#lanMesh.consumeStoredBundle(
+            bundleRef.bundle_id,
+            bundleRef.bundle_sha256 ?? null,
+            archivePath
+          );
+          if (localHit) {
+            consumedLan = true;
+            break;
+          }
+        }
+      }
+      if (!consumedLan) {
+        if (bundleRef.transport === "lan_direct" && !bundleRef.node_id) {
+          throw createRelayError(
+            "LAN_BUNDLE_NOT_FOUND",
+            `LAN-direct bundle ${bundleRef.bundle_id} not found in local staging cache`
+          );
+        }
+        await this.#pool.downloadBundle({
+          bundleId: bundleRef.bundle_id,
+          outFilePath: archivePath,
+          preferredNodeId: bundleRef.node_id ?? null,
+          expectedSha256: bundleRef.bundle_sha256 ?? null,
+          totalBytes: bundleRef.total_bytes ?? null,
+          releaseAfterDownload: true,
+        });
+      }
       const extracted = await extractPureDataBundle({
         bundlePath: archivePath,
         outDir: extractDir,
@@ -599,9 +781,28 @@ export class CloudRelayTransport {
       });
       this.#advancePersistedCursor(msg.local_cursor_seq);
       this.#notifyInboundReady();
-    } catch {
-      this.#ingestedMsgIds.delete(msg.msg_id);
+    } catch (err) {
       await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+      if (err?.code === "LAN_BUNDLE_NOT_FOUND") {
+        // Terminal cache miss after grace retries: advance cursor so replay never wedges forever,
+        // and surface an explicit diagnostic/event rather than silently swallowing.
+        this.#lanBundleErrors += 1;
+        this.#advancePersistedCursor(msg.local_cursor_seq);
+        try {
+          this.#pool.emit?.("lan_bundle_missing", {
+            msg_id: msg.msg_id,
+            bundle_id: bundleRef.bundle_id,
+            from_machine: peer.machine_id,
+            error: err,
+          });
+        } catch {}
+      } else {
+        const seq = Number(msg.local_cursor_seq ?? 0);
+        if (Number.isSafeInteger(seq) && seq > 0) {
+          this.#inFlightCursorSeqs.delete(seq);
+        }
+        this.#ingestedMsgIds.delete(msg.msg_id);
+      }
     }
   }
 
@@ -900,6 +1101,7 @@ export class CloudRelayTransport {
       throw err;
     }
     onRequestStarted?.();
+    const lanHint = this.#lanMesh?.isStarted ? this.#lanMesh.getLocalAnnouncement() : null;
     const sent = await this.#pool.sendMessage({
       targetEntity: peer.peer_id,
       msgId: relayId,
@@ -913,6 +1115,7 @@ export class CloudRelayTransport {
         body: bodyText,
         meta: input.meta ?? {},
         bundle_ref: null,
+        ...(lanHint ? { lan_hint: lanHint } : {}),
       },
       signal,
     });
@@ -960,24 +1163,67 @@ export class CloudRelayTransport {
         originalNames[label] = originalName;
         return { name: label, filePath };
       });
-      const uploaded = await this.#pool.uploadBundle({
-        files,
+      const bundleId = `bnd_${relayId}`;
+      const packed = await packPureDataBundle({
         workDir: this.#stagingRoot,
-        targetEntity: peer.peer_id,
-        expectedReceivers: [peer.peer_id],
-        bundleId: `bnd_${relayId}`,
+        files,
+        compress: true,
         signal,
       });
-      bundleRef = {
-        bundle_id: uploaded.bundle_id,
-        bundle_sha256: uploaded.bundle_sha256,
-        total_bytes: uploaded.total_bytes,
-        node_id: uploaded.node_id,
-        original_names: originalNames,
-      };
+      try {
+        let lanUploaded = null;
+        if (this.#lanMesh?.isStarted) {
+          try {
+            lanUploaded = await this.#lanMesh.pushBundleFile({
+              targetMachine: peer.machine_id,
+              bundleId,
+              bundlePath: packed.bundlePath,
+              bundleSha256: packed.bundleSha256,
+              totalBytes: packed.totalBytes,
+              signal,
+            });
+          } catch (err) {
+            if (signal?.aborted) throw err;
+            this.#lanMesh.recordFallback();
+          }
+        }
+        if (lanUploaded) {
+          bundleRef = {
+            bundle_id: lanUploaded.bundle_id,
+            bundle_sha256: lanUploaded.bundle_sha256,
+            total_bytes: lanUploaded.total_bytes,
+            node_id: null,
+            transport: "lan_direct",
+            original_names: originalNames,
+          };
+        } else {
+          const uploaded = await this.#pool.uploadBundle({
+            bundlePath: packed.bundlePath,
+            bundleSha256: packed.bundleSha256,
+            totalBytes: packed.totalBytes,
+            targetEntity: peer.peer_id,
+            expectedReceivers: [peer.peer_id],
+            bundleId,
+            signal,
+          });
+          bundleRef = {
+            bundle_id: uploaded.bundle_id,
+            bundle_sha256: uploaded.bundle_sha256,
+            total_bytes: uploaded.total_bytes,
+            node_id: uploaded.node_id,
+            transport: "cloud",
+            original_names: originalNames,
+          };
+        }
+      } finally {
+        if (packed?.directory) {
+          await fs.rm(packed.directory, { recursive: true, force: true }).catch(() => {});
+        }
+      }
     }
 
     const bodyText = typeof payloadJson.body === "string" ? payloadJson.body : "";
+    const lanHint = this.#lanMesh?.isStarted ? this.#lanMesh.getLocalAnnouncement() : null;
     const sent = await this.#pool.sendMessage({
       targetEntity: peer.peer_id,
       msgId: relayId,
@@ -994,6 +1240,7 @@ export class CloudRelayTransport {
         raw_payload_json: payloadJson,
         via_bundle: true,
         bundle_ref: bundleRef,
+        ...(lanHint ? { lan_hint: lanHint } : {}),
       },
       signal,
     });
@@ -1115,6 +1362,12 @@ export class CloudRelayTransport {
       this.#onDeferredAckFallback = null;
       this.#pool.off("message", this.#boundOnMessage);
       this.#pool.off("state_update", this.#boundOnStateUpdate);
+      if (typeof this.#pool.off === "function") {
+        this.#pool.off("node_connected", this.#boundOnNodeConnected);
+      }
+      if (this.#lanMesh) {
+        await this.#lanMesh.close().catch(() => {});
+      }
       for (const timer of this.#deliveryWatchTimers) {
         clearTimeout(timer);
       }
@@ -1133,8 +1386,23 @@ export class CloudRelayTransport {
       this.#textEventsBytes = 0;
       this.#inboundOriginMap.clear();
       this.#ingestedMsgIds.clear();
+      this.#inFlightCursorSeqs.clear();
+      this.#completedCursorSeqs.clear();
       await Promise.allSettled(cleanups);
-      await fs.rm(this.#stagingRoot, { recursive: true, force: true }).catch(() => {});
+      // Clean only ephemeral pack/unpack subdirectories; preserve persistent `_lan-bundles` cache across restarts.
+      try {
+        const entries = await fs.readdir(this.#stagingRoot);
+        await Promise.allSettled(
+          entries
+            .filter((name) => name !== "_lan-bundles")
+            .map((name) => fs.rm(path.join(this.#stagingRoot, name), { recursive: true, force: true }).catch(() => {}))
+        );
+        if (!this.#lanMesh) {
+          await fs.rm(this.#stagingRoot, { recursive: true, force: true }).catch(() => {});
+        }
+      } catch {
+        // Ignore if stagingRoot was never created.
+      }
       if (this.#ownsPool) {
         await this.#pool.close();
       }

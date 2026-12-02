@@ -22,6 +22,9 @@ const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const MAX_LZ4_SINGLE_ENTRY_BYTES = 4 * 1024 * 1024; // >4 MiB falls back to streaming deflate to guarantee constant heap
 const MIN_COMPRESS_BYTES = 128;
+export const SMART_COMPRESS_PROBE_BYTES = 64 * 1024;
+export const SMART_COMPRESS_MAX_RATIO = 0.82;
+const MIN_SMART_PROBE_FILE_BYTES = 4 * 1024;
 
 const COMPRESSIBLE_EXTENSIONS = new Set([
   ".txt", ".md", ".markdown", ".json", ".jsonl", ".ndjson",
@@ -89,19 +92,54 @@ export function sameFile(left, right) {
   );
 }
 
+function validateCompressOption(compressOption) {
+  if (
+    compressOption === false ||
+    compressOption === undefined ||
+    compressOption === null ||
+    compressOption === "none"
+  ) {
+    return "none";
+  }
+  if (compressOption === true || compressOption === "deflate") return "deflate";
+  if (compressOption === "lz4") return "lz4";
+  throw createRelayError("RELAY_BUNDLE_COMPRESSION_INVALID", `Unsupported bundle compression: ${String(compressOption)}`);
+}
+
 export function shouldCompressEntry(name, rawBytes, compressOption) {
-  if (!compressOption || rawBytes < MIN_COMPRESS_BYTES) return "none";
+  const normalized = validateCompressOption(compressOption);
+  if (normalized === "none" || rawBytes < MIN_COMPRESS_BYTES) return "none";
   const ext = path.extname(name).toLowerCase();
   if (INCOMPRESSIBLE_EXTENSIONS.has(ext)) return "none";
   if (!COMPRESSIBLE_EXTENSIONS.has(ext)) return "none";
-  if (compressOption === "lz4") {
+  if (normalized === "lz4") {
     return rawBytes <= MAX_LZ4_SINGLE_ENTRY_BYTES ? "lz4" : "deflate";
   }
-  if (compressOption === "deflate" || compressOption === true) {
+  return "deflate";
+}
+
+/**
+ * Extension check + fast 64 KiB entropy/compressibility probe for unknown binary extensions
+ * (e.g. .tar, .sqlite, .db, .exe, .dll, .msi, .dmp, .bin). Keeps PURE-DATA-V2 wire-compatible
+ * while skipping already-compressed files (like .zip.part01 or encrypted blobs) in <1ms.
+ */
+export async function detectEntryCompression(handle, name, rawBytes, compressOption, signal = undefined) {
+  const normalized = validateCompressOption(compressOption);
+  const byExt = shouldCompressEntry(name, rawBytes, normalized);
+  if (byExt !== "none") return byExt;
+  if (normalized === "none" || rawBytes < MIN_SMART_PROBE_FILE_BYTES) {
+    return "none";
+  }
+  const ext = path.extname(name).toLowerCase();
+  if (INCOMPRESSIBLE_EXTENSIONS.has(ext)) return "none";
+  const sampleLen = Math.min(SMART_COMPRESS_PROBE_BYTES, rawBytes);
+  const sample = Buffer.allocUnsafe(sampleLen);
+  await readExactly(handle, sample, sampleLen, 0, signal);
+  const deflated = zlib.deflateRawSync(sample, { level: zlib.constants.Z_BEST_SPEED });
+  if (deflated.length < sampleLen * SMART_COMPRESS_MAX_RATIO) {
     return "deflate";
   }
-  if (compressOption === "none") return "none";
-  throw createRelayError("RELAY_BUNDLE_COMPRESSION_INVALID", `Unsupported bundle compression: ${String(compressOption)}`);
+  return "none";
 }
 
 async function openRegularFile(filePath) {
@@ -196,14 +234,10 @@ function createFileRangeReadable({ handle, start, length, chunkSize = BUNDLE_CHU
         return;
       }
       const toRead = Math.min(chunkSize, length - offset);
-      handle.read(scratch, 0, toRead, start + offset).then(
-        ({ bytesRead }) => {
-          if (bytesRead !== toRead) {
-            this.destroy(createRelayError("RELAY_BUNDLE_TRUNCATED", "Unexpected EOF during streaming read"));
-            return;
-          }
-          offset += bytesRead;
-          const copy = Buffer.from(scratch.subarray(0, bytesRead));
+      readExactly(handle, scratch, toRead, start + offset, signal).then(
+        () => {
+          offset += toRead;
+          const copy = Buffer.from(scratch.subarray(0, toRead));
           if (onChunk) onChunk(copy);
           this.push(copy);
         },
@@ -404,9 +438,10 @@ export async function packPureDataBundle({
         const { handle, original } = await openRegularFile(source.filePath);
         let entrySha256;
         let storedBytes = 0;
-        const compression = shouldCompressEntry(source.name, original.size, compress);
+        let compression = "none";
 
         try {
+          compression = await detectEntryCompression(handle, source.name, original.size, compress, signal);
           const entryHash = createHash("sha256");
           const budget = bounds.maxBundleBytes - bytesWrittenTotal;
 

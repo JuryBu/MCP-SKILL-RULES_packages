@@ -1,0 +1,804 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import tls from "node:tls";
+import {
+  BUNDLE_UPLOAD_CHUNK_BYTES,
+  CloudNodeConnection,
+  CloudRelayPool,
+  CloudRelayTransport,
+  LanDirectMesh,
+  computeDynamicBundleTimeoutMs,
+  discoverLocalLanAddresses,
+  extractPureDataBundle,
+  generateSelfSignedCert,
+  isPrivateLanIpv4,
+  isSafeLanBundleId,
+  packPureDataBundle,
+} from "../src/index.mjs";
+import {
+  FRAME_TYPES,
+  PROTOCOL_VERSION,
+  WIRE_PREFACE,
+  WireFrameDecoder,
+  decodeHybridFramePayload,
+  decodeJsonFramePayload,
+  encodeHybridFrame,
+  encodeJsonFrame,
+} from "../src/protocol.mjs";
+import { computeAuthHmac, sha256Hex, signClusterManifest } from "../src/crypto.mjs";
+
+const CLUSTER_SECRET = "crs_v1_test_lan_bandwidth_secret_0123456789abcdef";
+
+function makeComputeAuthMac(secret) {
+  return (domain, msg) => crypto.createHmac("sha256", secret).update(`${domain}|${msg}`, "utf8").digest("hex");
+}
+
+async function waitFor(predicate, timeoutMs = 6_000, intervalMs = 25) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+async function startMockCloudNode({
+  nodeId = "mock-cloud-1",
+  secret = CLUSTER_SECRET,
+  cert = null,
+  stallOnChunkCount = null,
+  rejectAuth = false,
+  recordUploads = null,
+  requiredSni = null,
+} = {}) {
+  const effectiveCert = cert ?? generateSelfSignedCert(nodeId);
+  const bundles = new Map();
+  const clients = new Set();
+  let seq = 0;
+
+  const server = tls.createServer({ key: effectiveCert.keyPem, cert: effectiveCert.certPem, minVersion: "TLSv1.3" }, (sock) => {
+    const decoder = new WireFrameDecoder();
+    let prefaceSeen = false;
+    let prefaceBuf = Buffer.alloc(0);
+    const challenge = crypto.randomBytes(16).toString("hex");
+    const clientState = { sock, peerId: null, subscribed: new Set(), uploads: new Map(), chunksSeen: 0 };
+    clients.add(clientState);
+
+    sock.on("data", (chunk) => {
+      let body = chunk;
+      if (!prefaceSeen) {
+        prefaceBuf = Buffer.concat([prefaceBuf, chunk]);
+        if (prefaceBuf.length < WIRE_PREFACE.length) return;
+        prefaceSeen = true;
+        body = prefaceBuf.subarray(WIRE_PREFACE.length);
+        prefaceBuf = Buffer.alloc(0);
+        if (requiredSni && sock.servername !== requiredSni) {
+          sock.destroy();
+          return;
+        }
+        sock.write(encodeJsonFrame(FRAME_TYPES.SERVER_HELLO, {
+          protocol: PROTOCOL_VERSION,
+          node_id: nodeId,
+          node_state: "ACTIVE",
+          epoch: 1,
+          challenge,
+        }));
+        if (body.length === 0) return;
+      }
+
+      let frames;
+      try {
+        frames = decoder.push(body);
+      } catch {
+        sock.destroy();
+        return;
+      }
+
+      for (const frame of frames) {
+        if (frame.frameType === FRAME_TYPES.CLIENT_AUTH) {
+          if (rejectAuth) {
+            sock.write(encodeJsonFrame(FRAME_TYPES.AUTH_OK, { ok: false, node_id: nodeId }));
+            sock.destroy();
+            return;
+          }
+          const auth = decodeJsonFramePayload(frame.payload);
+          const expected = computeAuthHmac(secret, {
+            challenge,
+            peer_id: auth.peer_id,
+            machine_id: auth.machine_id,
+            role: auth.role,
+            timestamp_ms: auth.timestamp_ms,
+          });
+          if (auth.hmac !== expected) {
+            sock.destroy();
+            return;
+          }
+          clientState.peerId = auth.peer_id;
+          for (const e of auth.subscribed_entities ?? []) clientState.subscribed.add(e);
+          sock.write(encodeJsonFrame(FRAME_TYPES.AUTH_OK, {
+            ok: true,
+            node_id: nodeId,
+            node_state: "ACTIVE",
+            epoch: 1,
+          }));
+        } else if (frame.frameType === FRAME_TYPES.PING) {
+          const p = decodeJsonFramePayload(frame.payload);
+          sock.write(encodeJsonFrame(FRAME_TYPES.PONG, {
+            seq: p.seq,
+            client_ts_ms: p.client_ts_ms,
+            server_ts_ms: Date.now(),
+            node_state: "ACTIVE",
+            free_bytes: 2 * 1024 * 1024 * 1024,
+          }));
+        } else if (frame.frameType === FRAME_TYPES.RELAY_ENVELOPE) {
+          const env = decodeJsonFramePayload(frame.payload);
+          seq += 1;
+          env.server_seq = seq;
+          sock.write(encodeJsonFrame(FRAME_TYPES.ENVELOPE_ACK, {
+            req_id: env.req_id,
+            msg_id: env.msg_id,
+            status: "STORED",
+            server_seq: seq,
+          }));
+          for (const peer of clients) {
+            if (peer.subscribed.has(env.target_entity)) {
+              peer.sock.write(encodeJsonFrame(FRAME_TYPES.RELAY_ENVELOPE, env));
+            }
+          }
+        } else if (frame.frameType === FRAME_TYPES.BUNDLE_UPLOAD_INIT) {
+          const init = decodeJsonFramePayload(frame.payload);
+          clientState.uploads.set(init.bundle_id, {
+            chunks: [],
+            totalBytes: init.total_bytes,
+            sha256: init.bundle_sha256,
+          });
+          sock.write(encodeJsonFrame(FRAME_TYPES.BUNDLE_COMPLETE, {
+            req_id: init.req_id,
+            bundle_id: init.bundle_id,
+            status: "READY_TO_STREAM",
+          }));
+        } else if (frame.frameType === FRAME_TYPES.BUNDLE_CHUNK) {
+          const { header, data } = decodeHybridFramePayload(frame.payload);
+          clientState.chunksSeen += 1;
+          if (stallOnChunkCount !== null && clientState.chunksSeen >= stallOnChunkCount) {
+            sock.pause();
+            return;
+          }
+          const up = clientState.uploads.get(header.bundle_id);
+          if (up) up.chunks.push(Buffer.from(data));
+        } else if (frame.frameType === FRAME_TYPES.BUNDLE_COMPLETE) {
+          const fin = decodeJsonFramePayload(frame.payload);
+          const up = clientState.uploads.get(fin.bundle_id);
+          const full = up ? Buffer.concat(up.chunks) : Buffer.alloc(0);
+          bundles.set(fin.bundle_id, full);
+          if (recordUploads) recordUploads.push({ nodeId, bundleId: fin.bundle_id, bytes: full.length });
+          sock.write(encodeJsonFrame(FRAME_TYPES.BUNDLE_COMPLETE, {
+            req_id: fin.req_id,
+            bundle_id: fin.bundle_id,
+            status: "STORED",
+            total_bytes: full.length,
+            bundle_sha256: sha256Hex(full),
+          }));
+        } else if (frame.frameType === FRAME_TYPES.BUNDLE_DOWNLOAD_REQ) {
+          const dl = decodeJsonFramePayload(frame.payload);
+          const data = bundles.get(dl.bundle_id) ?? Buffer.alloc(0);
+          const hdr = { req_id: dl.req_id, bundle_id: dl.bundle_id, offset: 0, total_bytes: data.length, eof: true };
+          sock.write(encodeHybridFrame(FRAME_TYPES.BUNDLE_DOWNLOAD_RES, hdr, data));
+        }
+      }
+    });
+    sock.on("error", () => {});
+    sock.on("close", () => clients.delete(clientState));
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  return {
+    nodeId,
+    host: "127.0.0.1",
+    port,
+    cert: effectiveCert,
+    certSha256: effectiveCert.certSha256,
+    bundles,
+    async close() {
+      for (const c of clients) {
+        try { c.sock.destroy(); } catch {}
+      }
+      await new Promise((r) => server.close(() => r()));
+    },
+  };
+}
+
+test("Pure-Node cert, private IP & safe bundleId guards, WireFrameDecoder remainder, and dynamic timeout scaling", () => {
+  const cert = generateSelfSignedCert("unit-test");
+  assert.match(cert.certSha256, /^[a-f0-9]{64}$/);
+  assert.ok(cert.certPem.includes("BEGIN CERTIFICATE"));
+  assert.ok(cert.keyPem.includes("BEGIN PRIVATE KEY"));
+
+  // RFC1918 & Fake-IP / RFC5737 guards
+  assert.equal(isPrivateLanIpv4("192.168.50.10"), true);
+  assert.equal(isPrivateLanIpv4("10.0.1.5"), true);
+  assert.equal(isPrivateLanIpv4("172.16.0.1"), true);
+  assert.equal(isPrivateLanIpv4("198.18.0.2"), false);
+  assert.equal(isPrivateLanIpv4("169.254.1.1"), false);
+  assert.equal(isPrivateLanIpv4("100.64.0.1"), false);
+  assert.equal(isPrivateLanIpv4("203.0.113.10"), false);
+  assert.equal(isPrivateLanIpv4("127.0.0.1", { allowLoopback: false }), false);
+  assert.equal(isPrivateLanIpv4("127.0.0.1", { allowLoopback: true }), true);
+
+  // Safe bundle ID guards (reject traversal & Windows reserved device names)
+  assert.equal(isSafeLanBundleId("bnd_crly_0123abcd"), true);
+  assert.equal(isSafeLanBundleId("."), false);
+  assert.equal(isSafeLanBundleId(".."), false);
+  assert.equal(isSafeLanBundleId("bad."), false);
+  assert.equal(isSafeLanBundleId("CON"), false);
+  assert.equal(isSafeLanBundleId("nul.bin"), false);
+  assert.equal(isSafeLanBundleId("../escape"), false);
+
+  // WireFrameDecoder maxPayloadBytes + drainRemainder
+  const dec = new WireFrameDecoder(512);
+  const f1 = encodeJsonFrame(0x41, { ok: 1 });
+  const f2 = encodeJsonFrame(0x42, { ok: 2 });
+  const sticky = Buffer.concat([f1, f2.subarray(0, 4)]);
+  const out = dec.push(sticky);
+  assert.equal(out.length, 1);
+  const rem = dec.drainRemainder();
+  assert.ok(rem.equals(f2.subarray(0, 4)));
+  assert.equal(dec.bufferedBytes, 0);
+  const dec2 = new WireFrameDecoder(512);
+  assert.equal(dec2.push(Buffer.concat([rem, f2.subarray(4)])).length, 1);
+  assert.throws(() => dec2.push(encodeJsonFrame(0x41, { pad: "x".repeat(600) })), /too large/i);
+
+  const localAddrs = discoverLocalLanAddresses();
+  for (const ip of localAddrs) {
+    assert.equal(isPrivateLanIpv4(ip, { allowLoopback: false }), true);
+  }
+
+  assert.equal(computeDynamicBundleTimeoutMs(0), 60_000);
+  assert.ok(computeDynamicBundleTimeoutMs(44 * 1024 * 1024) >= 250_000);
+  assert.ok(computeDynamicBundleTimeoutMs(64 * 1024 * 1024) >= 350_000);
+  assert.equal(computeDynamicBundleTimeoutMs(512 * 1024 * 1024), 900_000);
+});
+
+test("Smart 64 KiB compressibility probe compresses repetitive unknown binaries, skips incompressible data, and validates compress option", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cr-smart-comp-"));
+  try {
+    const compressiblePath = path.join(tmpDir, "dump.sqlite");
+    const incompressiblePath = path.join(tmpDir, "archive.part01");
+    const repeatBuf = Buffer.from("CATRELAY_SQLITE_PAGE_HEADER_0000111122223333".repeat(6000), "utf8");
+    const randomBuf = crypto.randomBytes(256 * 1024);
+    await fs.writeFile(compressiblePath, repeatBuf);
+    await fs.writeFile(incompressiblePath, randomBuf);
+
+    // Invalid compress option must reject cleanly (even for unknown extension)
+    await assert.rejects(
+      () => packPureDataBundle({ workDir: tmpDir, files: [{ name: "dump.sqlite", filePath: compressiblePath }], compress: "bogus" }),
+      (err) => err?.code === "RELAY_BUNDLE_COMPRESSION_INVALID"
+    );
+
+    const packed = await packPureDataBundle({
+      workDir: tmpDir,
+      files: [
+        { name: "dump.sqlite", filePath: compressiblePath },
+        { name: "archive.part01", filePath: incompressiblePath },
+      ],
+      compress: true,
+    });
+
+    const sqliteEntry = packed.entries.find((e) => e.name === "dump.sqlite");
+    const partEntry = packed.entries.find((e) => e.name === "archive.part01");
+    assert.equal(sqliteEntry.compression, "deflate");
+    assert.ok(sqliteEntry.stored_bytes < sqliteEntry.raw_bytes * 0.15);
+    assert.equal(partEntry.compression, "none");
+    assert.equal(partEntry.stored_bytes, partEntry.raw_bytes);
+
+    const outDir = path.join(tmpDir, "out");
+    const extracted = await extractPureDataBundle({
+      bundlePath: packed.bundlePath,
+      outDir,
+      expected: { sha256: packed.bundleSha256, bytes: packed.totalBytes },
+    });
+    assert.equal(extracted.files.length, 2);
+    assert.ok((await fs.readFile(path.join(outDir, "dump.sqlite"))).equals(repeatBuf));
+    assert.ok((await fs.readFile(path.join(outDir, "archive.part01"))).equals(randomBuf));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Symmetric full-duplex LanDirectMesh: bidirectional pushes, eviction protection, LRU eviction, stale replay rejection, reconnect replacement, and security rejection", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cr-lan-mesh-"));
+  const mac = makeComputeAuthMac(CLUSTER_SECRET);
+  const devCacheDir = path.join(tmpDir, "dev-cache");
+  const devMesh = new LanDirectMesh({
+    localMachineId: "development",
+    allowedPeers: ["training"],
+    computeAuthMac: mac,
+    stagingDir: devCacheDir,
+    listenHost: "127.0.0.1",
+    listenPort: 0,
+    explicitAddresses: ["127.0.0.1"],
+    allowLoopback: true,
+    maxCacheBytes: 4 * 1024 * 1024,
+    evictProtectMs: 60_000, // Protect recent unconsumed entries!
+  });
+  const trainMesh = new LanDirectMesh({
+    localMachineId: "training",
+    allowedPeers: ["development"],
+    computeAuthMac: mac,
+    stagingDir: path.join(tmpDir, "train-cache"),
+    listenHost: "127.0.0.1",
+    listenPort: 0,
+    explicitAddresses: ["127.0.0.1"],
+    allowLoopback: true,
+    maxCacheBytes: 16 * 1024 * 1024,
+    evictProtectMs: 0,
+  });
+
+  try {
+    await devMesh.start();
+    const trainAnn = await trainMesh.start();
+
+    // Only Dev learns Training's address and dials outbound (simulating one-way Public firewall).
+    assert.equal(devMesh.updatePeerAnnouncement(trainAnn, { autoDial: true }), true);
+    // Stale announcement with older ts_ms MUST be rejected!
+    assert.equal(devMesh.updatePeerAnnouncement({ ...trainAnn, port: 1, ts_ms: trainAnn.ts_ms - 10_000 }, { autoDial: false }), false);
+    await waitFor(() => devMesh.hasActiveSession("training") && trainMesh.hasActiveSession("development"));
+
+    // 1. Dev -> Training 3 MiB push
+    const f1Path = path.join(tmpDir, "dev_to_train_3m.bin");
+    const f1Buf = crypto.randomBytes(3 * 1024 * 1024);
+    await fs.writeFile(f1Path, f1Buf);
+    const f1Sha = sha256Hex(f1Buf);
+    const r1 = await devMesh.pushBundleFile({
+      targetMachine: "training",
+      bundleId: "bnd_d2t_1",
+      bundlePath: f1Path,
+      bundleSha256: f1Sha,
+      totalBytes: f1Buf.length,
+    });
+    assert.equal(r1.status, "STORED");
+    assert.equal(r1.transport, "lan_direct");
+    const consumed1 = await trainMesh.consumeStoredBundle("bnd_d2t_1", f1Sha, path.join(tmpDir, "got1.bin"));
+    assert.equal(consumed1?.sha256, f1Sha);
+
+    // 2. Training -> Dev 3 MiB push over SAME reverse full-duplex socket!
+    const f2Path = path.join(tmpDir, "train_to_dev_3m.bin");
+    const f2Buf = crypto.randomBytes(3 * 1024 * 1024);
+    await fs.writeFile(f2Path, f2Buf);
+    const f2Sha = sha256Hex(f2Buf);
+    const r2 = await trainMesh.pushBundleFile({
+      targetMachine: "development",
+      bundleId: "bnd_t2d_1",
+      bundlePath: f2Path,
+      bundleSha256: f2Sha,
+      totalBytes: f2Buf.length,
+    });
+    assert.equal(r2.status, "STORED");
+
+    // 3. Eviction protection: pushing 2.5 MiB while recent unconsumed 3 MiB fills 4 MiB cap MUST fail with LAN_CACHE_QUOTA_EXCEEDED (preserving bnd_t2d_1!)
+    const f3Path = path.join(tmpDir, "train_to_dev_2_5m.bin");
+    const f3Buf = crypto.randomBytes(Math.floor(2.5 * 1024 * 1024));
+    await fs.writeFile(f3Path, f3Buf);
+    const f3Sha = sha256Hex(f3Buf);
+    await assert.rejects(
+      () => trainMesh.pushBundleFile({
+        targetMachine: "development",
+        bundleId: "bnd_t2d_2",
+        bundlePath: f3Path,
+        bundleSha256: f3Sha,
+        totalBytes: f3Buf.length,
+      }),
+      (err) => err?.code === "LAN_CACHE_QUOTA_EXCEEDED"
+    );
+    assert.equal(devMesh.getDiagnostics().cache_entries, 1);
+    assert.equal(devMesh.getDiagnostics().reserved_bytes, 0);
+
+    // 4. Verify zero leftover .part files and corrupted SHA-256 rejection on push
+    await assert.rejects(
+      () => devMesh.pushBundleFile({
+        targetMachine: "training",
+        bundleId: "bnd_bad_sha",
+        bundlePath: f1Path,
+        bundleSha256: "b".repeat(64),
+        totalBytes: f1Buf.length,
+      }),
+      (err) => err?.code === "LAN_HASH_MISMATCH"
+    );
+    const trainFiles = await fs.readdir(path.join(tmpDir, "train-cache"));
+    assert.equal(trainFiles.filter((n) => n.endsWith(".part")).length, 0);
+
+    // 5. Same-direction reconnect replacement (B-P0-2): second Dev instance dials Training while first Dev session is still open;
+    //    Training MUST accept the new same-direction session instead of kicking it dead!
+    const devMesh2 = new LanDirectMesh({
+      localMachineId: "development",
+      allowedPeers: ["training"],
+      computeAuthMac: mac,
+      stagingDir: path.join(tmpDir, "dev2-cache"),
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      explicitAddresses: ["127.0.0.1"],
+      allowLoopback: true,
+    });
+    try {
+      await devMesh2.start();
+      devMesh2.updatePeerAnnouncement(trainAnn, { autoDial: true });
+      await waitFor(() => devMesh2.hasActiveSession("training"));
+      const rReconn = await devMesh2.pushBundleFile({
+        targetMachine: "training",
+        bundleId: "bnd_reconn_ok",
+        bundlePath: f3Path,
+        bundleSha256: f3Sha,
+        totalBytes: f3Buf.length,
+      });
+      assert.equal(rReconn.status, "STORED");
+    } finally {
+      await devMesh2.close();
+    }
+
+    // 6. Adversarial bad-case RED tests: forged cert pin & wrong cluster secret
+    const rogueCertMesh = new LanDirectMesh({
+      localMachineId: "development",
+      allowedPeers: ["training"],
+      computeAuthMac: mac,
+      stagingDir: path.join(tmpDir, "rogue1"),
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      explicitAddresses: ["127.0.0.1"],
+      allowLoopback: true,
+    });
+    try {
+      await rogueCertMesh.start();
+      rogueCertMesh.updatePeerAnnouncement({ ...trainAnn, cert_sha256: "f".repeat(64) }, { autoDial: false });
+      await assert.rejects(
+        () => rogueCertMesh.pushBundleFile({
+          targetMachine: "training",
+          bundleId: "bnd_bad_cert",
+          bundlePath: f1Path,
+          bundleSha256: f1Sha,
+          totalBytes: f1Buf.length,
+        }),
+        (err) => err?.code === "LAN_UNREACHABLE" && /LAN_CERT_PIN_MISMATCH/.test(err.message)
+      );
+      assert.ok(rogueCertMesh.getDiagnostics().stats.auth_rejections >= 1);
+    } finally {
+      await rogueCertMesh.close();
+    }
+
+    const wrongSecretMesh = new LanDirectMesh({
+      localMachineId: "development",
+      allowedPeers: ["training"],
+      computeAuthMac: makeComputeAuthMac("crs_v1_wrong_secret_999999"),
+      stagingDir: path.join(tmpDir, "rogue2"),
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      explicitAddresses: ["127.0.0.1"],
+      allowLoopback: true,
+      handshakeTimeoutMs: 1_000,
+    });
+    try {
+      await wrongSecretMesh.start();
+      const prevRej = trainMesh.getDiagnostics().stats.auth_rejections;
+      wrongSecretMesh.updatePeerAnnouncement(trainAnn, { autoDial: false });
+      await assert.rejects(
+        () => wrongSecretMesh.pushBundleFile({
+          targetMachine: "training",
+          bundleId: "bnd_bad_hmac",
+          bundlePath: f1Path,
+          bundleSha256: f1Sha,
+          totalBytes: f1Buf.length,
+        }),
+        (err) => err?.code === "LAN_UNREACHABLE"
+      );
+      await waitFor(() => trainMesh.getDiagnostics().stats.auth_rejections > prevRej);
+    } finally {
+      await wrongSecretMesh.close();
+    }
+
+    // 7. Persistence across close(): bnd_t2d_1 still exists on disk and reloads after restart!
+    await devMesh.close();
+    const devMeshReload = new LanDirectMesh({
+      localMachineId: "development",
+      allowedPeers: ["training"],
+      computeAuthMac: mac,
+      stagingDir: devCacheDir,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      explicitAddresses: ["127.0.0.1"],
+      allowLoopback: true,
+      maxCacheBytes: 4 * 1024 * 1024,
+      evictProtectMs: 0,
+    });
+    try {
+      await devMeshReload.start();
+      assert.equal(devMeshReload.getDiagnostics().cache_entries, 1);
+      const gotReload = await devMeshReload.consumeStoredBundle("bnd_t2d_1", f2Sha, path.join(tmpDir, "got_reload.bin"));
+      assert.equal(gotReload?.sha256, f2Sha);
+    } finally {
+      await devMeshReload.close();
+    }
+  } finally {
+    await devMesh.close();
+    await trainMesh.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("CloudRelayTransport end-to-end: zero ringStore pollution, LAN direct fastpath + single fallback count + _lan-bundles survival across close()", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cr-e2e-lan-"));
+  const cloudUploads = [];
+  const cloudNode = await startMockCloudNode({ nodeId: "mock-hz-1", recordUploads: cloudUploads });
+
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: cloudNode.nodeId,
+        endpoints: [{ host: cloudNode.host, port: cloudNode.port, high_bandwidth: true }],
+        cert_sha256: cloudNode.certSha256,
+        state: "ACTIVE",
+        priority: 120,
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  const devPool = new CloudRelayPool({
+    clusterSecret: CLUSTER_SECRET,
+    peerId: "M_development",
+    machineId: "development",
+    subscribedEntities: ["M_development"],
+    initialManifest: manifest,
+    autoRangeSync: false,
+  });
+  const trainPool = new CloudRelayPool({
+    clusterSecret: CLUSTER_SECRET,
+    peerId: "M_training",
+    machineId: "training",
+    subscribedEntities: ["M_training"],
+    initialManifest: manifest,
+    autoRangeSync: false,
+  });
+
+  const devStageRoot = path.join(tmpDir, "dev-stage");
+  const devTransport = new CloudRelayTransport({
+    pool: devPool,
+    ownsPool: true,
+    localMachineId: "development",
+    peers: [{ machine_id: "training", peer_id: "M_training" }],
+    stagingRoot: devStageRoot,
+    lanDirect: {
+      enabled: true,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      explicitAddresses: ["127.0.0.1"],
+      allowLoopback: true,
+      connectTimeoutMs: 500,
+    },
+  });
+  const trainTransport = new CloudRelayTransport({
+    pool: trainPool,
+    ownsPool: true,
+    localMachineId: "training",
+    peers: [{ machine_id: "development", peer_id: "M_development" }],
+    stagingRoot: path.join(tmpDir, "train-stage"),
+    lanDirect: {
+      enabled: true,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      explicitAddresses: ["127.0.0.1"],
+      allowLoopback: true,
+      connectTimeoutMs: 500,
+    },
+  });
+
+  try {
+    await devPool.start({ waitForAny: true, timeoutMs: 3_000 });
+    await trainPool.start({ waitForAny: true, timeoutMs: 3_000 });
+    await devTransport.startLanDirect();
+    await trainTransport.startLanDirect();
+
+    await waitFor(() => devTransport.lanMesh.hasActiveSession("training") && trainTransport.lanMesh.hasActiveSession("development"));
+
+    // Verify LAN control announcements did NOT leak to core text events AND did NOT pollute ringStore!
+    assert.equal((await devTransport.readEvents()).events.length, 0);
+    assert.equal(devPool.ringStore.getStats().envelopes, 0, "SYSTEM_CONTROL LAN announces must not pollute ringStore");
+    assert.equal(devPool.ringStore.getStats().stateTracks, 0, "SYSTEM_CONTROL LAN announces must not emit stage-2 stateTracks");
+    assert.equal(trainPool.ringStore.getStats().envelopes, 0, "ephemeral LAN announces must not pollute sender ringStore");
+
+    // 1. Send 2 MiB binary file Training -> Dev via LAN direct (ZERO cloud bundle upload!)
+    const bigFile = path.join(tmpDir, "payload_2m.dat");
+    const bigBuf = crypto.randomBytes(2 * 1024 * 1024);
+    await fs.writeFile(bigFile, bigBuf);
+
+    const res1 = await trainTransport.sendBundle({
+      target_machine: "development",
+      dedupe_key: "dk-lan-1",
+      op: "message",
+      source: "antigravity/desktop/train",
+      recipients: ["antigravity/desktop/dev"],
+      payload_json: { body: "LAN fastpath payload" },
+      attachments: [{ name: "payload_2m.dat", filePath: bigFile }],
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(cloudUploads.length, 0);
+    assert.equal(trainTransport.getLanDiagnostics().stats.lan_bundles_sent, 1);
+
+    const ev1 = await waitFor(async () => {
+      await devTransport.pollBundles();
+      const b = await devTransport.readBundleEvents();
+      return b.events.find((e) => e.payload_json?.body === "LAN fastpath payload");
+    });
+    assert.ok((await fs.readFile(ev1.staged_files[0].filePath)).equals(bigBuf));
+    await devTransport.ackBundleEvents({ event_ids: [ev1.event_id] });
+
+    // 2. Kill Dev's LAN listener -> MUST transparently fall back to cloud AND increment lan_fallback_count by EXACTLY 1!
+    await devTransport.lanMesh.close();
+    const res2 = await trainTransport.sendBundle({
+      target_machine: "development",
+      dedupe_key: "dk-cloud-fallback-2",
+      op: "message",
+      source: "antigravity/desktop/train",
+      recipients: ["antigravity/desktop/dev"],
+      payload_json: { body: "Cloud fallback payload" },
+      attachments: [{ name: "payload_2m.dat", filePath: bigFile }],
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(cloudUploads.length, 1);
+    assert.equal(trainTransport.getLanDiagnostics().stats.lan_fallback_count, 1, "Fallback must be counted once, not twice");
+
+    const ev2 = await waitFor(async () => {
+      await devTransport.pollBundles();
+      const b = await devTransport.readBundleEvents();
+      return b.events.find((e) => e.payload_json?.body === "Cloud fallback payload");
+    });
+    assert.ok((await fs.readFile(ev2.staged_files[0].filePath)).equals(bigBuf));
+    await devTransport.ackBundleEvents({ event_ids: [ev2.event_id] });
+
+    // 3. Verify _lan-bundles directory survives devTransport.close()
+    await devTransport.close();
+    const lanDirStat = await fs.stat(path.join(devStageRoot, "_lan-bundles"));
+    assert.equal(lanDirStat.isDirectory(), true, "_lan-bundles must survive transport close() for restart recovery");
+  } finally {
+    await devTransport.close();
+    await trainTransport.close();
+    await cloudNode.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("True endpointOverrides proof, TLS-then-auth-fail endpoint fallback without corrupting healthy connection, preferredNodeId, and strict BUNDLE_UPLOAD_STALLED", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cr-ep-stall-"));
+  const uploads = [];
+  const sharedCertA = generateSelfSignedCert("node-a");
+  // Primary endpoint accepts TLS with matching cert, then rejects CLIENT_AUTH (tests B-P0-5!)
+  const nodeABadPrimary = await startMockCloudNode({ nodeId: "node-a", cert: sharedCertA, rejectAuth: true });
+  const nodeA = await startMockCloudNode({ nodeId: "node-a", cert: sharedCertA, requiredSni: "catrelay-v1.internal", recordUploads: uploads });
+  const nodeB = await startMockCloudNode({ nodeId: "node-b", recordUploads: uploads });
+  const stallNode = await startMockCloudNode({ nodeId: "node-stall", stallOnChunkCount: 1 });
+
+  const closedSrv = net.createServer();
+  await new Promise((r) => closedSrv.listen(0, "127.0.0.1", r));
+  const deadPort = closedSrv.address().port;
+  await new Promise((r) => closedSrv.close(r));
+
+  // Manifest ONLY has deadPort for node-a! Connection succeeds ONLY if endpointOverrides genuinely overrides manifest!
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: "node-a",
+        endpoints: [{ host: "127.0.0.1", port: deadPort, high_bandwidth: true }],
+        cert_sha256: nodeA.certSha256,
+        state: "ACTIVE",
+        priority: 120,
+      },
+      {
+        node_id: "node-b",
+        endpoints: [{ host: "127.0.0.1", port: nodeB.port, high_bandwidth: true }],
+        cert_sha256: nodeB.certSha256,
+        state: "ACTIVE",
+        priority: 100,
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  const pool = new CloudRelayPool({
+    clusterSecret: CLUSTER_SECRET,
+    peerId: "M_dev",
+    machineId: "dev",
+    subscribedEntities: ["M_dev"],
+    initialManifest: manifest,
+    endpointOverrides: [
+      {
+        node_id: "node-a",
+        cert_sha256: nodeA.certSha256,
+        endpoints: [
+          // First endpoint completes TLS then fails auth; must fall back cleanly to SNI endpoint without polluting failures!
+          { host: "127.0.0.1", port: nodeABadPrimary.port, high_bandwidth: true },
+          { host: "127.0.0.1", port: nodeA.port, servername: "catrelay-v1.internal", high_bandwidth: true },
+        ],
+      },
+      {
+        // Stale override with mismatched cert_sha256 MUST be ignored (protects hot-swap!).
+        node_id: "node-b",
+        cert_sha256: "0".repeat(64),
+        endpoints: [{ host: "127.0.0.1", port: deadPort, high_bandwidth: true }],
+      },
+    ],
+    autoRangeSync: false,
+    connectTimeoutMs: 1_500,
+  });
+
+  const stallConn = new CloudNodeConnection({
+    nodeId: "node-stall",
+    host: "127.0.0.1",
+    port: stallNode.port,
+    expectedCertSha256: stallNode.certSha256,
+    clusterSecret: CLUSTER_SECRET,
+    peerId: "M_dev",
+    machineId: "dev",
+    autoRangeSync: false,
+  });
+
+  try {
+    await pool.start({ waitForAll: true, timeoutMs: 4_000 });
+    await new Promise((r) => setTimeout(r, 150)); // Wait for any delayed close events from failed primary
+    const st = pool.getPoolStatus();
+    const infoA = st.nodes.find((n) => n.node_id === "node-a");
+    assert.equal(infoA?.authenticated, true, "node-a must authenticate via endpointOverrides fallback");
+    assert.equal(infoA?.port, nodeA.port);
+    assert.equal(infoA?.failures, 0, "failed primary endpoint close event must NOT corrupt healthy fallback node");
+    assert.equal(st.nodes.find((n) => n.node_id === "node-b")?.authenticated, true);
+
+    const sampleFile = path.join(tmpDir, "pref.bin");
+    await fs.writeFile(sampleFile, crypto.randomBytes(64 * 1024));
+    const up = await pool.uploadBundle({
+      bundlePath: sampleFile,
+      targetEntity: "M_training",
+      preferredNodeId: "node-b",
+    });
+    assert.equal(up.node_id, "node-b");
+
+    // Strict BUNDLE_UPLOAD_STALLED verification: MUST abort in <5s with BUNDLE_UPLOAD_STALLED AND close dead socket!
+    await stallConn.connect({ deferAutoRangeSync: true });
+    const hugeFile = path.join(tmpDir, "stall_16m.bin");
+    await fs.writeFile(hugeFile, crypto.randomBytes(16 * 1024 * 1024));
+    const t0 = Date.now();
+    await assert.rejects(
+      () => stallConn.uploadBundleFile({
+        bundleId: "bnd_stall_test",
+        bundlePath: hugeFile,
+        bundleSha256: "a".repeat(64),
+        totalBytes: 16 * 1024 * 1024,
+        targetEntity: "M_training",
+        timeoutMs: 15_000,
+        idleTimeoutMs: 1_200,
+        chunkBytes: BUNDLE_UPLOAD_CHUNK_BYTES,
+      }),
+      (err) => err?.code === "BUNDLE_UPLOAD_STALLED"
+    );
+    const stallDt = Date.now() - t0;
+    assert.ok(stallDt < 5_000, `Expected stall abort < 5s, got ${stallDt}ms`);
+    await waitFor(() => !stallConn.isAuthenticated, 1_000);
+  } finally {
+    await stallConn.close();
+    await pool.close();
+    await nodeABadPrimary.close();
+    await nodeA.close();
+    await nodeB.close();
+    await stallNode.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

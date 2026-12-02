@@ -5,11 +5,13 @@ import net from "node:net";
 import tls from "node:tls";
 import {
   BUNDLE_CHUNK_BYTES,
+  BUNDLE_UPLOAD_CHUNK_BYTES,
   FRAME_TYPES,
   NODE_STATES,
   PROTOCOL_VERSION,
   WIRE_PREFACE,
   WireFrameDecoder,
+  computeDynamicBundleTimeoutMs,
   createRelayError,
   decodeHybridFramePayload,
   decodeJsonFramePayload,
@@ -85,12 +87,16 @@ export class CloudNodeConnection extends EventEmitter {
   #handshakeTimeoutMs;
   #requestTimeoutMs;
   #pingIntervalMs;
+  #servername;
+  #alpnProtocols;
 
   #rawSocket = null;
   #tlsSocket = null;
   #decoder = new WireFrameDecoder();
   #pendingRequests = new Map();
   #activeDownloads = new Map();
+  #downloadPendingBytes = 0;
+  #downloadSocketPaused = false;
   #pingTimer = null;
   #pingSeq = 0;
   #closeController = new AbortController();
@@ -142,6 +148,12 @@ export class CloudNodeConnection extends EventEmitter {
     this.#handshakeTimeoutMs = Number(options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS);
     this.#requestTimeoutMs = Number(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
     this.#pingIntervalMs = Number(options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
+    const rawSni = typeof options.servername === "string" ? options.servername.trim() : "";
+    // RFC 6066 forbids IP literals in TLS SNI extension.
+    this.#servername = rawSni && net.isIP(rawSni) === 0 ? rawSni : null;
+    this.#alpnProtocols = Array.isArray(options.alpnProtocols) && options.alpnProtocols.length > 0
+      ? options.alpnProtocols.map((p) => String(p))
+      : null;
   }
 
   get nodeId() {
@@ -368,6 +380,7 @@ export class CloudNodeConnection extends EventEmitter {
       const timer = setTimeout(() => {
         finishReject(createRelayError("CONNECT_TIMEOUT", `TLS connect timeout to ${this.#host}:${this.#port}`));
       }, this.#connectTimeoutMs);
+      timer.unref?.();
 
       this.#closeController.signal.addEventListener("abort", onAbort, { once: true });
 
@@ -387,12 +400,17 @@ export class CloudNodeConnection extends EventEmitter {
 
       rawSocket.once("connect", () => {
         if (settled || this.#closed) return;
-        // Direct TLS upgrade with NO third-party SNI and mandatory strict leaf-DER SHA-256 pinning.
+        rawSocket.setNoDelay(true);
+        // Direct TLS 1.3 upgrade with optional non-IP SNI/ALPN and mandatory strict leaf-DER SHA-256 pinning.
         tlsSocket = tls.connect({
           socket: rawSocket,
+          minVersion: "TLSv1.3",
           rejectUnauthorized: false,
           checkServerIdentity: () => undefined,
+          ...(this.#servername ? { servername: this.#servername } : {}),
+          ...(this.#alpnProtocols ? { ALPNProtocols: this.#alpnProtocols } : {}),
         });
+        tlsSocket.setNoDelay?.(true);
         this.#tlsSocket = tlsSocket;
 
         tlsSocket.once("error", (err) => {
@@ -480,6 +498,7 @@ export class CloudNodeConnection extends EventEmitter {
         this.#pendingRequests.delete(key);
         reject(createRelayError("HANDSHAKE_TIMEOUT", `Timed out waiting for frame 0x${expectedType.toString(16)}`));
       }, timeoutMs);
+      timer.unref?.();
       this.#pendingRequests.set(key, { resolve, reject, timer, expectedType });
     });
   }
@@ -878,91 +897,173 @@ export class CloudNodeConnection extends EventEmitter {
     expectedReceivers = [],
     accessToken = undefined,
     ttlSec = 172_800,
-    timeoutMs = 30_000,
+    timeoutMs = undefined,
+    idleTimeoutMs = 45_000,
+    chunkBytes = BUNDLE_UPLOAD_CHUNK_BYTES,
     signal,
   }) {
     if (!this.#authenticated) {
       throw createRelayError("NOT_AUTHENTICATED", `Node ${this.#nodeId} is not authenticated`);
     }
-    const combinedSignal = signal
-      ? AbortSignal.any([this.#closeController.signal, signal])
-      : this.#closeController.signal;
+    const effectiveTotalTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Number(timeoutMs)
+      : computeDynamicBundleTimeoutMs(totalBytes);
+    const effectiveIdleTimeoutMs = Math.max(
+      1_000,
+      Math.min(
+        effectiveTotalTimeoutMs,
+        Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 ? Number(idleTimeoutMs) : 45_000
+      )
+    );
+    const effectiveChunkBytes = Math.max(
+      BUNDLE_CHUNK_BYTES,
+      Math.min(1024 * 1024, Number.isSafeInteger(chunkBytes) ? chunkBytes : BUNDLE_UPLOAD_CHUNK_BYTES)
+    );
+    const initTimeoutMs = Math.max(15_000, Math.min(effectiveTotalTimeoutMs, 60_000));
+    const finishTimeoutMs = Math.max(60_000, effectiveIdleTimeoutMs, Math.min(effectiveTotalTimeoutMs, 180_000));
+
+    const idleController = new AbortController();
+    const totalController = new AbortController();
+    const signalParts = [this.#closeController.signal, idleController.signal, totalController.signal];
+    if (signal) signalParts.push(signal);
+    const combinedSignal = AbortSignal.any(signalParts);
     combinedSignal.throwIfAborted();
 
-    const initReqId = makeReqId("binit");
-    const initRes = await this.#sendJsonRequest(
-      initReqId,
-      FRAME_TYPES.BUNDLE_UPLOAD_INIT,
-      {
-        req_id: initReqId,
-        bundle_id: bundleId,
-        bundle_sha256: bundleSha256,
-        total_bytes: totalBytes,
-        target_entity: targetEntity,
-        expected_receivers: expectedReceivers,
-        ttl_sec: ttlSec,
-        ...(accessToken ? { access_token: accessToken } : {}),
-      },
-      timeoutMs,
-      combinedSignal,
-    );
-
-    if (initRes.status === "ALREADY_EXISTS") {
-      return { ...initRes, node_id: this.#nodeId, skippedUpload: true };
-    }
-    if (initRes.status !== "READY_TO_STREAM") {
-      throw createRelayError(
-        initRes.error_code ?? "BUNDLE_INIT_REJECTED",
-        initRes.error_message ?? `Unexpected bundle init status: ${initRes.status}`
+    let totalTimer = setTimeout(() => {
+      totalController.abort(
+        createRelayError("BUNDLE_UPLOAD_TIMEOUT", `Bundle upload ${bundleId} exceeded ${effectiveTotalTimeoutMs}ms`)
       );
-    }
+    }, effectiveTotalTimeoutMs);
+    totalTimer.unref?.();
 
-    const startedAt = Date.now();
-    const handle = await fs.open(bundlePath, "r");
-    const chunkBuf = Buffer.allocUnsafe(BUNDLE_CHUNK_BYTES);
-    let offset = 0;
+    let idleTimer = null;
+    const clearIdleTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+    const resetIdleTimer = () => {
+      clearIdleTimer();
+      idleTimer = setTimeout(() => {
+        const stallErr = createRelayError(
+          "BUNDLE_UPLOAD_STALLED",
+          `Bundle upload ${bundleId} made no socket progress for ${effectiveIdleTimeoutMs}ms`
+        );
+        idleController.abort(stallErr);
+        // Proactively tear down stalled/blackholed TLS socket so pool reconnects cleanly.
+        void this.close().catch(() => {});
+      }, effectiveIdleTimeoutMs);
+      idleTimer.unref?.();
+    };
 
     try {
-      while (offset < totalBytes) {
-        combinedSignal.throwIfAborted();
-        const toRead = Math.min(BUNDLE_CHUNK_BYTES, totalBytes - offset);
-        const { bytesRead } = await handle.read(chunkBuf, 0, toRead, offset);
-        if (bytesRead <= 0) {
-          throw createRelayError("BUNDLE_READ_EOF", `Unexpected EOF reading ${bundlePath} at ${offset}`);
-        }
-        const frame = encodeHybridFrame(
-          FRAME_TYPES.BUNDLE_CHUNK,
-          { bundle_id: bundleId, offset },
-          chunkBuf.subarray(0, bytesRead)
-        );
-        await writeChunkWithBackpressure(this.#tlsSocket, frame, combinedSignal);
-        offset += bytesRead;
-      }
-    } finally {
-      await handle.close();
-    }
-
-    const finishReqId = makeReqId("bfin");
-    const finishRes = await this.#sendJsonRequest(
-      finishReqId,
-      FRAME_TYPES.BUNDLE_COMPLETE,
-      {
-        req_id: finishReqId,
-        bundle_id: bundleId,
-        finish: true,
-      },
-      timeoutMs,
-      combinedSignal,
-    );
-    if (finishRes.status !== "STORED" && finishRes.status !== "ALREADY_EXISTS") {
-      throw createRelayError(
-        finishRes.error_code ?? "BUNDLE_FINISH_FAILED",
-        finishRes.error_message ?? `Unexpected bundle finish status: ${finishRes.status}`
+      const initReqId = makeReqId("binit");
+      const initRes = await this.#sendJsonRequest(
+        initReqId,
+        FRAME_TYPES.BUNDLE_UPLOAD_INIT,
+        {
+          req_id: initReqId,
+          bundle_id: bundleId,
+          bundle_sha256: bundleSha256,
+          total_bytes: totalBytes,
+          target_entity: targetEntity,
+          expected_receivers: expectedReceivers,
+          ttl_sec: ttlSec,
+          ...(accessToken ? { access_token: accessToken } : {}),
+        },
+        initTimeoutMs,
+        combinedSignal,
       );
-    }
 
-    this.#recordUploadBps(totalBytes, Math.max(1, Date.now() - startedAt));
-    return { ...finishRes, node_id: this.#nodeId, skippedUpload: false };
+      if (initRes.status === "ALREADY_EXISTS") {
+        return { ...initRes, node_id: this.#nodeId, skippedUpload: true };
+      }
+      if (initRes.status !== "READY_TO_STREAM") {
+        throw createRelayError(
+          initRes.error_code ?? "BUNDLE_INIT_REJECTED",
+          initRes.error_message ?? `Unexpected bundle init status: ${initRes.status}`
+        );
+      }
+
+      const startedAt = Date.now();
+      const handle = await fs.open(bundlePath, "r");
+      const chunkBuf = Buffer.allocUnsafe(effectiveChunkBytes);
+      let offset = 0;
+
+      try {
+        resetIdleTimer();
+        while (offset < totalBytes) {
+          combinedSignal.throwIfAborted();
+          const toRead = Math.min(effectiveChunkBytes, totalBytes - offset);
+          const { bytesRead } = await handle.read(chunkBuf, 0, toRead, offset);
+          if (bytesRead <= 0) {
+            throw createRelayError("BUNDLE_READ_EOF", `Unexpected EOF reading ${bundlePath} at ${offset}`);
+          }
+          const frame = encodeHybridFrame(
+            FRAME_TYPES.BUNDLE_CHUNK,
+            { bundle_id: bundleId, offset },
+            chunkBuf.subarray(0, bytesRead)
+          );
+          await writeChunkWithBackpressure(this.#tlsSocket, frame, combinedSignal);
+          offset += bytesRead;
+          resetIdleTimer();
+        }
+      } finally {
+        clearIdleTimer();
+        await handle.close();
+      }
+
+      const finishReqId = makeReqId("bfin");
+      const finishRes = await this.#sendJsonRequest(
+        finishReqId,
+        FRAME_TYPES.BUNDLE_COMPLETE,
+        {
+          req_id: finishReqId,
+          bundle_id: bundleId,
+          finish: true,
+        },
+        finishTimeoutMs,
+        combinedSignal,
+      );
+      if (finishRes.status !== "STORED" && finishRes.status !== "ALREADY_EXISTS") {
+        throw createRelayError(
+          finishRes.error_code ?? "BUNDLE_FINISH_FAILED",
+          finishRes.error_message ?? `Unexpected bundle finish status: ${finishRes.status}`
+        );
+      }
+
+      this.#recordUploadBps(totalBytes, Math.max(1, Date.now() - startedAt));
+      return { ...finishRes, node_id: this.#nodeId, skippedUpload: false };
+    } finally {
+      clearIdleTimer();
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
+    }
+  }
+
+  #updateDownloadBackpressure(deltaBytes) {
+    const DOWNLOAD_HIGH_WATER_BYTES = 2 * 1024 * 1024;
+    const DOWNLOAD_LOW_WATER_BYTES = 512 * 1024;
+    this.#downloadPendingBytes = Math.max(0, this.#downloadPendingBytes + deltaBytes);
+    if (
+      !this.#downloadSocketPaused &&
+      this.#downloadPendingBytes >= DOWNLOAD_HIGH_WATER_BYTES &&
+      this.#tlsSocket &&
+      typeof this.#tlsSocket.pause === "function"
+    ) {
+      this.#downloadSocketPaused = true;
+      try {
+        this.#tlsSocket.pause();
+      } catch {}
+    } else if (this.#downloadSocketPaused && this.#downloadPendingBytes <= DOWNLOAD_LOW_WATER_BYTES) {
+      this.#downloadSocketPaused = false;
+      try {
+        this.#tlsSocket?.resume?.();
+      } catch {}
+    }
   }
 
   async downloadBundleFile({
@@ -990,19 +1091,16 @@ export class CloudNodeConnection extends EventEmitter {
       let finished = false;
       let expectedOffset = offset;
       let receivedBytes = 0;
-      let pendingBytes = 0;
-      let socketPaused = false;
-      const DOWNLOAD_HIGH_WATER_BYTES = 2 * 1024 * 1024;
-      const DOWNLOAD_LOW_WATER_BYTES = 512 * 1024;
+      let localPendingBytes = 0;
+      let handleClosed = false;
       let writeChain = Promise.resolve();
       let idleTimer = null;
 
-      const releaseSocketBackpressure = () => {
-        if (socketPaused) {
-          socketPaused = false;
-          try {
-            this.#tlsSocket?.resume?.();
-          } catch {}
+      const releaseLocalPending = () => {
+        if (localPendingBytes > 0) {
+          const delta = -localPendingBytes;
+          localPendingBytes = 0;
+          this.#updateDownloadBackpressure(delta);
         }
       };
 
@@ -1021,7 +1119,7 @@ export class CloudNodeConnection extends EventEmitter {
         }
         this.#activeDownloads.delete(reqId);
         combinedSignal.removeEventListener("abort", onAbort);
-        releaseSocketBackpressure();
+        releaseLocalPending();
       };
 
       const fail = (err) => {
@@ -1031,7 +1129,10 @@ export class CloudNodeConnection extends EventEmitter {
         writeChain
           .catch(() => {})
           .finally(async () => {
-            await handle.close().catch(() => {});
+            if (!handleClosed) {
+              handleClosed = true;
+              await handle.close().catch(() => {});
+            }
             await fs.unlink(partPath).catch(() => {});
             reject(err);
           });
@@ -1046,62 +1147,75 @@ export class CloudNodeConnection extends EventEmitter {
         if (finished) return;
         resetIdleTimer();
         const chunkLen = data?.length ?? 0;
-        pendingBytes += chunkLen;
-        if (!socketPaused && pendingBytes >= DOWNLOAD_HIGH_WATER_BYTES && this.#tlsSocket && typeof this.#tlsSocket.pause === "function") {
-          socketPaused = true;
-          try {
-            this.#tlsSocket.pause();
-          } catch {}
+        if (chunkLen > 0) {
+          localPendingBytes += chunkLen;
+          this.#updateDownloadBackpressure(chunkLen);
         }
         writeChain = writeChain.then(async () => {
-          if (finished) return;
-          if (header.offset !== expectedOffset) {
-            throw createRelayError(
-              "BUNDLE_OFFSET_MISMATCH",
-              `Expected bundle offset ${expectedOffset}, got ${header.offset}`
-            );
-          }
-          if (chunkLen > 0) {
-            let written = 0;
-            while (written < chunkLen) {
-              const { bytesWritten } = await handle.write(data, written, chunkLen - written, null);
-              if (!bytesWritten) throw createRelayError("BUNDLE_WRITE_FAILED", "No progress writing bundle chunk");
-              written += bytesWritten;
-            }
-            hasher.update(data);
-            expectedOffset += chunkLen;
-            receivedBytes += chunkLen;
-            pendingBytes = Math.max(0, pendingBytes - chunkLen);
-            if (socketPaused && pendingBytes <= DOWNLOAD_LOW_WATER_BYTES) {
-              releaseSocketBackpressure();
-            }
-          }
-          if (header.eof) {
-            if (Number.isSafeInteger(header.total_bytes) && expectedOffset !== header.total_bytes) {
+          try {
+            if (finished) return;
+            if (header.offset !== expectedOffset) {
               throw createRelayError(
-                "BUNDLE_SIZE_MISMATCH",
-                `Downloaded bundle size ${expectedOffset} !== declared ${header.total_bytes}`
+                "BUNDLE_OFFSET_MISMATCH",
+                `Expected bundle offset ${expectedOffset}, got ${header.offset}`
               );
             }
-            const actualSha256 = hasher.digest("hex");
-            if (expectedSha256 && !timingSafeEqualHex(actualSha256, expectedSha256)) {
-              throw createRelayError(
-                "BUNDLE_SHA256_MISMATCH",
-                `Downloaded bundle SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}`
-              );
+            if (chunkLen > 0) {
+              let written = 0;
+              while (written < chunkLen) {
+                const { bytesWritten } = await handle.write(data, written, chunkLen - written, null);
+                if (!bytesWritten) throw createRelayError("BUNDLE_WRITE_FAILED", "No progress writing bundle chunk");
+                written += bytesWritten;
+              }
+              hasher.update(data);
+              expectedOffset += chunkLen;
+              receivedBytes += chunkLen;
             }
-            await handle.sync();
-            await handle.close();
-            await fs.rename(partPath, outFilePath);
-            finished = true;
-            cleanupListeners();
-            resolve({
-              bundleId,
-              outFilePath,
-              totalBytes: receivedBytes,
-              sha256: actualSha256,
-              nodeId: this.#nodeId,
-            });
+            if (header.eof) {
+              if (Number.isSafeInteger(header.total_bytes) && expectedOffset !== header.total_bytes) {
+                throw createRelayError(
+                  "BUNDLE_SIZE_MISMATCH",
+                  `Downloaded bundle size ${expectedOffset} !== declared ${header.total_bytes}`
+                );
+              }
+              const actualSha256 = hasher.digest("hex");
+              if (expectedSha256 && !timingSafeEqualHex(actualSha256, expectedSha256)) {
+                throw createRelayError(
+                  "BUNDLE_SHA256_MISMATCH",
+                  `Downloaded bundle SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}`
+                );
+              }
+              if (finished) return;
+              await handle.sync();
+              handleClosed = true;
+              await handle.close();
+              if (finished) {
+                await fs.unlink(partPath).catch(() => {});
+                return;
+              }
+              finished = true;
+              cleanupListeners();
+              try {
+                await fs.rename(partPath, outFilePath);
+              } catch (renameErr) {
+                await fs.unlink(partPath).catch(() => {});
+                reject(renameErr);
+                return;
+              }
+              resolve({
+                bundleId,
+                outFilePath,
+                totalBytes: receivedBytes,
+                sha256: actualSha256,
+                nodeId: this.#nodeId,
+              });
+            }
+          } finally {
+            if (chunkLen > 0 && localPendingBytes > 0) {
+              const dec = Math.min(chunkLen, localPendingBytes);
+              localPendingBytes -= dec;
+              this.#updateDownloadBackpressure(-dec);
+            }
           }
         });
         writeChain.catch(fail);

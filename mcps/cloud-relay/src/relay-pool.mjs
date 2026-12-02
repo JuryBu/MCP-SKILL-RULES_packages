@@ -7,6 +7,7 @@ import {
   DELIVERY_STAGES,
   NODE_STATES,
   ORIGIN_KINDS,
+  computeDynamicBundleTimeoutMs,
   createRelayError,
 } from "./protocol.mjs";
 import {
@@ -31,17 +32,31 @@ function makeId(prefix) {
   return `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
 }
 
+function selectOrderedEndpoints(nodeDesc) {
+  const endpoints = Array.isArray(nodeDesc?.endpoints) ? nodeDesc.endpoints.filter((ep) => ep && ep.host && ep.port) : [];
+  if (endpoints.length <= 1) return endpoints;
+  const high = endpoints.filter((ep) => Boolean(ep.high_bandwidth));
+  const rest = endpoints.filter((ep) => !ep.high_bandwidth);
+  return [...high, ...rest];
+}
+
 function selectPrimaryEndpoint(nodeDesc) {
-  const endpoints = Array.isArray(nodeDesc?.endpoints) ? nodeDesc.endpoints : [];
-  if (endpoints.length === 0) return null;
-  const highBw = endpoints.find((ep) => ep?.high_bandwidth);
-  return highBw ?? endpoints[0];
+  return selectOrderedEndpoints(nodeDesc)[0] ?? null;
 }
 
 function endpointSignature(nodeDesc) {
-  const ep = selectPrimaryEndpoint(nodeDesc);
-  if (!ep) return "";
-  return `${ep.host}:${ep.port}:${String(nodeDesc.cert_sha256 ?? "").toLowerCase()}`;
+  const ordered = selectOrderedEndpoints(nodeDesc);
+  if (ordered.length === 0) return "";
+  const cert = String(nodeDesc.cert_sha256 ?? "").toLowerCase();
+  return `${cert}|${ordered
+    .map((ep) => {
+      const sni = typeof ep.servername === "string" ? ep.servername : "";
+      const alpn = Array.isArray(ep.alpn_protocols ?? ep.alpn)
+        ? (ep.alpn_protocols ?? ep.alpn).join(",")
+        : "";
+      return `${ep.host}:${ep.port}:${sni}:${alpn}`;
+    })
+    .join(";")}`;
 }
 
 export class CloudRelayPool extends EventEmitter {
@@ -62,6 +77,7 @@ export class CloudRelayPool extends EventEmitter {
   #probeIntervalMs;
   #allowUnsignedBootstrap;
   #defaultCompression;
+  #endpointOverrides = new Map(); // nodeId -> { certSha256, endpoints }
 
   #manifest = null;
   #entries = new Map(); // nodeId -> { desc, epSig, conn, failures, successCount, lastSelectedAtMs, lastFailureAtMs, reconnectTimer, connecting }
@@ -107,7 +123,44 @@ export class CloudRelayPool extends EventEmitter {
     this.#allowUnsignedBootstrap = Boolean(options.allowUnsignedBootstrap ?? false);
     this.#defaultCompression = options.defaultCompression ?? "lz4";
 
+    if (Array.isArray(options.endpointOverrides)) {
+      for (const item of options.endpointOverrides) {
+        if (!item?.node_id || !Array.isArray(item.endpoints) || item.endpoints.length === 0) continue;
+        this.#endpointOverrides.set(String(item.node_id), {
+          certSha256: item.cert_sha256 ? String(item.cert_sha256).toLowerCase() : null,
+          endpoints: item.endpoints
+            .filter((ep) => ep && ep.host && ep.port)
+            .map((ep) => ({ ...ep })),
+        });
+      }
+    }
+
     this.#bootstrapManifest(options.initialManifest ?? null);
+  }
+
+  #mergeEndpointOverrides(nodeDesc) {
+    if (!nodeDesc?.node_id || this.#endpointOverrides.size === 0) return nodeDesc;
+    const ov = this.#endpointOverrides.get(nodeDesc.node_id);
+    if (!ov || ov.endpoints.length === 0) return nodeDesc;
+    const nodeCert = String(nodeDesc.cert_sha256 ?? "").toLowerCase();
+    if (ov.certSha256 && nodeCert && ov.certSha256 !== nodeCert) {
+      return nodeDesc;
+    }
+    const merged = [];
+    const seen = new Set();
+    const pushEp = (ep) => {
+      if (!ep || !ep.host || !ep.port) return;
+      const alpn = Array.isArray(ep.alpn_protocols ?? ep.alpn)
+        ? (ep.alpn_protocols ?? ep.alpn).join(",")
+        : "";
+      const key = `${ep.host}:${ep.port}:${ep.servername ?? ""}:${alpn}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      merged.push(ep);
+    };
+    for (const ep of ov.endpoints) pushEp(ep);
+    for (const ep of Array.isArray(nodeDesc.endpoints) ? nodeDesc.endpoints : []) pushEp(ep);
+    return { ...nodeDesc, endpoints: merged };
   }
 
   get peerId() {
@@ -132,6 +185,17 @@ export class CloudRelayPool extends EventEmitter {
 
   get isClosed() {
     return this.#closed;
+  }
+
+  /**
+   * Computes a domain-separated HMAC-SHA256 keyed by the pool's cluster secret
+   * without ever exposing the raw secret material outside CloudRelayPool.
+   */
+  computeDomainHmac(domain, message) {
+    return crypto
+      .createHmac("sha256", this.#clusterSecret)
+      .update(`${String(domain)}|${String(message)}`, "utf8")
+      .digest("hex");
   }
 
   #bootstrapManifest(initialManifest) {
@@ -231,10 +295,10 @@ export class CloudRelayPool extends EventEmitter {
     const nodes = Array.isArray(this.#manifest?.nodes) ? this.#manifest.nodes : [];
     const desiredActiveMap = new Map();
 
-    for (const nodeDesc of nodes) {
-      if (!nodeDesc?.node_id) continue;
-      if (nodeDesc.state === NODE_STATES.ACTIVE || nodeDesc.state === NODE_STATES.DRAINING) {
-        desiredActiveMap.set(nodeDesc.node_id, nodeDesc);
+    for (const rawNodeDesc of nodes) {
+      if (!rawNodeDesc?.node_id) continue;
+      if (rawNodeDesc.state === NODE_STATES.ACTIVE || rawNodeDesc.state === NODE_STATES.DRAINING) {
+        desiredActiveMap.set(rawNodeDesc.node_id, this.#mergeEndpointOverrides(rawNodeDesc));
       }
     }
 
@@ -337,6 +401,7 @@ export class CloudRelayPool extends EventEmitter {
       if (this.#closed || this.#entries.get(nodeId) !== entry) return;
       this.#connectEntry(nodeId, entry).catch(() => {});
     }, delayMs);
+    entry.reconnectTimer.unref?.();
   }
 
   async #connectEntry(nodeId, entry) {
@@ -345,101 +410,129 @@ export class CloudRelayPool extends EventEmitter {
     entry.connecting = true;
     this.#clearReconnectTimer(entry);
 
-    const ep = selectPrimaryEndpoint(entry.desc);
-    const conn = new CloudNodeConnection({
-      nodeId,
-      host: ep.host,
-      port: ep.port,
-      highBandwidth: Boolean(ep.high_bandwidth),
-      priority: Number(entry.desc.priority ?? 100),
-      expectedCertSha256: entry.desc.cert_sha256,
-      clusterSecret: this.#clusterSecret,
-      peerId: this.#peerId,
-      machineId: this.#machineId,
-      role: this.#role,
-      subscribedEntities: this.#subscribedEntities,
-      accessTokens: this.#accessTokens,
-      knownEpoch: this.epoch,
-      initialState: entry.desc.state,
-      ringStore: this.#ringStore,
-      autoRangeSync: this.#autoRangeSync,
-      connectTimeoutMs: this.#connectTimeoutMs,
-      pingIntervalMs: this.#pingIntervalMs,
-    });
+    const endpoints = selectOrderedEndpoints(entry.desc);
+    if (endpoints.length === 0) {
+      entry.connecting = false;
+      throw createRelayError("NO_NODE_ENDPOINTS", `Node ${nodeId} has no valid endpoints`);
+    }
 
-    entry.conn = conn;
-    this.#bindConnectionEvents(nodeId, entry, conn);
+    const previousConn = entry.conn;
+    if (previousConn) {
+      entry.conn = null;
+      previousConn.removeAllListeners?.();
+      await previousConn.close().catch(() => {});
+    }
 
-    try {
-      const authOk = await conn.connect({ deferAutoRangeSync: true });
+    let lastErr = null;
+    for (const ep of endpoints) {
       if (this.#closed || this.#entries.get(nodeId) !== entry) {
-        await conn.close();
+        entry.connecting = false;
         return null;
       }
-      entry.failures = 0;
-      entry.connecting = false;
-      if (authOk?.manifest) {
-        const remoteEpoch = Number(authOk.manifest.epoch ?? 0);
-        if (this.#manifest && this.epoch > remoteEpoch && verifyClusterManifest(this.#clusterSecret, this.#manifest)) {
-          // Heal wiped or lagging cloud node with our higher-epoch signed ClusterManifest before RangeSync!
-          await conn.sendAdminControl("sync_manifest", { manifest: this.#manifest }, { timeoutMs: 5_000 }).catch(() => {});
-        } else {
-          await this.applyManifest(authOk.manifest);
+      const conn = new CloudNodeConnection({
+        nodeId,
+        host: ep.host,
+        port: ep.port,
+        highBandwidth: Boolean(ep.high_bandwidth),
+        priority: Number(entry.desc.priority ?? 100),
+        expectedCertSha256: entry.desc.cert_sha256,
+        servername: ep.servername ?? null,
+        alpnProtocols: ep.alpn_protocols ?? ep.alpn ?? null,
+        clusterSecret: this.#clusterSecret,
+        peerId: this.#peerId,
+        machineId: this.#machineId,
+        role: this.#role,
+        subscribedEntities: this.#subscribedEntities,
+        accessTokens: this.#accessTokens,
+        knownEpoch: this.epoch,
+        initialState: entry.desc.state,
+        ringStore: this.#ringStore,
+        autoRangeSync: this.#autoRangeSync,
+        connectTimeoutMs: this.#connectTimeoutMs,
+        pingIntervalMs: this.#pingIntervalMs,
+      });
+
+      try {
+        const authOk = await conn.connect({ deferAutoRangeSync: true });
+        if (this.#closed || this.#entries.get(nodeId) !== entry) {
+          conn.removeAllListeners?.();
+          await conn.close().catch(() => {});
+          return null;
+        }
+        entry.conn = conn;
+        this.#bindConnectionEvents(nodeId, entry, conn);
+        entry.failures = 0;
+        entry.connecting = false;
+        if (authOk?.manifest) {
+          const remoteEpoch = Number(authOk.manifest.epoch ?? 0);
+          if (this.#manifest && this.epoch > remoteEpoch && verifyClusterManifest(this.#clusterSecret, this.#manifest)) {
+            // Heal wiped or lagging cloud node with our higher-epoch signed ClusterManifest before RangeSync!
+            await conn.sendAdminControl("sync_manifest", { manifest: this.#manifest }, { timeoutMs: 5_000 }).catch(() => {});
+          } else {
+            await this.applyManifest(authOk.manifest);
+          }
+        }
+        if (this.#autoRangeSync && !this.#closed && this.#entries.get(nodeId) === entry && entry.conn === conn) {
+          conn.startBackgroundRangeSync();
+        }
+        this.emit("node_connected", { nodeId, authOk, endpoint: { host: ep.host, port: ep.port, servername: ep.servername ?? null } });
+        return authOk;
+      } catch (err) {
+        lastErr = err;
+        conn.removeAllListeners?.();
+        await conn.close().catch(() => {});
+        // Never fall back to another endpoint on cryptographic cert pin failure.
+        if (err.code === "CERT_PIN_MISMATCH" || err.code === "CERT_PIN_MISSING") {
+          break;
         }
       }
-      if (this.#autoRangeSync && !this.#closed && this.#entries.get(nodeId) === entry) {
-        conn.startBackgroundRangeSync();
-      }
-      this.emit("node_connected", { nodeId, authOk });
-      return authOk;
-    } catch (err) {
-      entry.connecting = false;
-      entry.failures += 1;
-      entry.lastFailureAtMs = Date.now();
-      this.emit("node_connect_error", { nodeId, error: err });
-      // Do not blindly hammer a node that failed cryptographic certificate pinning.
-      if (err.code !== "CERT_PIN_MISMATCH" && err.code !== "CERT_PIN_MISSING") {
-        this.#scheduleReconnect(nodeId, entry);
-      }
-      throw err;
     }
+
+    entry.connecting = false;
+    entry.failures += 1;
+    entry.lastFailureAtMs = Date.now();
+    this.emit("node_connect_error", { nodeId, error: lastErr });
+    if (lastErr?.code !== "CERT_PIN_MISMATCH" && lastErr?.code !== "CERT_PIN_MISSING") {
+      this.#scheduleReconnect(nodeId, entry);
+    }
+    throw lastErr;
   }
 
   #bindConnectionEvents(nodeId, entry, conn) {
     conn.on("topology_update", (manifest) => {
-      if (this.#closed || this.#entries.get(nodeId) !== entry) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       this.applyManifest(manifest).catch((err) => this.emit("error", err));
     });
 
     conn.on("drain_notice", (notice) => {
-      if (this.#closed || this.#entries.get(nodeId) !== entry) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       entry.desc = { ...entry.desc, state: notice.node_state ?? NODE_STATES.DRAINING };
       conn.setNodeMetadata({ state: entry.desc.state });
       this.emit("drain_notice", { nodeId, notice });
     });
 
     conn.on("peer_presence", (presence) => {
-      if (this.#closed) return;
+      if (this.#closed || entry.conn !== conn) return;
       this.emit("peer_presence", { nodeId, ...presence });
     });
 
     conn.on("envelope", (envelope, preStored = null) => {
-      if (this.#closed) return;
+      if (this.#closed || entry.conn !== conn) return;
       this.#handleInboundEnvelope(nodeId, conn, envelope, preStored);
     });
 
     conn.on("state_track", (stateUpdate, preStateRes = null) => {
-      if (this.#closed) return;
+      if (this.#closed || entry.conn !== conn) return;
       this.#handleInboundStateTrack(nodeId, stateUpdate, preStateRes);
     });
 
     conn.on("range_sync_complete", (summary) => {
-      if (this.#closed) return;
+      if (this.#closed || entry.conn !== conn) return;
       this.emit("range_sync_complete", summary);
     });
 
     conn.on("disconnected", () => {
-      if (this.#closed || this.#entries.get(nodeId) !== entry) return;
+      if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       entry.failures += 1;
       entry.lastFailureAtMs = Date.now();
       this.emit("node_disconnected", { nodeId });
@@ -449,7 +542,8 @@ export class CloudRelayPool extends EventEmitter {
 
   #handleInboundEnvelope(nodeId, conn, envelope, preStored = null) {
     if (!envelope?.msg_id) return;
-    if (!preStored && this.#ringStore.getEnvelope(envelope.msg_id)) {
+    const isSystemControl = envelope.origin_kind === ORIGIN_KINDS.SYSTEM_CONTROL;
+    if (!isSystemControl && !preStored && this.#ringStore.getEnvelope(envelope.msg_id)) {
       return;
     }
 
@@ -462,6 +556,26 @@ export class CloudRelayPool extends EventEmitter {
       });
     } catch (err) {
       this.emit("decrypt_error", { nodeId, msgId: envelope.msg_id, error: err, envelope });
+      return;
+    }
+
+    if (isSystemControl) {
+      // Ephemeral system_control envelopes (e.g., LAN endpoint announcements) never pollute ringStore
+      // or generate stage-2 MACHINE_RECEIVED state tracks.
+      this.emit("message", {
+        msg_id: envelope.msg_id,
+        dedupe_key: envelope.dedupe_key,
+        from_peer: envelope.from_peer,
+        from_machine: envelope.from_machine,
+        target_entity: envelope.target_entity,
+        origin_kind: envelope.origin_kind,
+        external_event_id: envelope.external_event_id ?? null,
+        created_at_ms: envelope.created_at_ms,
+        local_cursor_seq: 0,
+        node_id: nodeId,
+        payload: decrypted.payload,
+        plain_sha256: envelope.plain_sha256,
+      });
       return;
     }
 
@@ -589,6 +703,7 @@ export class CloudRelayPool extends EventEmitter {
     externalEventId = null,
     createdAtMs = Date.now(),
     ttlSec = 604_800,
+    ephemeral = false,
     compression = "auto",
     accessToken = undefined,
     timeoutMs = this.#sendTimeoutMs,
@@ -633,8 +748,9 @@ export class CloudRelayPool extends EventEmitter {
       ...(resolvedAccessToken ? { access_token: resolvedAccessToken } : {}),
     };
 
+    const skipRingStore = Boolean(ephemeral) || originKind === ORIGIN_KINDS.SYSTEM_CONTROL;
     // Persist locally first so even total cloud outage self-heals via RangeSync backfill upon reconnect.
-    const putRes = this.#ringStore.putEnvelope(envelope, createdAtMs);
+    const putRes = skipRingStore ? { localCursorSeq: null } : this.#ringStore.putEnvelope(envelope, createdAtMs);
 
     const ranked = this.rankNodesForMessage();
     if (ranked.length === 0) {
@@ -651,21 +767,23 @@ export class CloudRelayPool extends EventEmitter {
         candidate.entry.successCount += 1;
         candidate.entry.failures = Math.max(0, candidate.entry.failures - 1);
 
-        const storedState = {
-          msg_id: msgId,
-          target_entity: targetEntity,
-          from_peer: this.#peerId,
-          reporter_peer: candidate.nodeId,
-          stage: DELIVERY_STAGES.CLOUD_STORED,
-          ack_seq: 1,
-          result: null,
-          note: null,
-          meta: { node_seq: ack.node_seq ?? null, status: ack.status },
-          updated_at_ms: ack.stored_at_ms ?? Date.now(),
-        };
-        const stRes = this.#ringStore.upsertStateTrack(storedState);
-        if (stRes.updated) {
-          this.emit("state_update", stRes.current);
+        if (!skipRingStore) {
+          const storedState = {
+            msg_id: msgId,
+            target_entity: targetEntity,
+            from_peer: this.#peerId,
+            reporter_peer: candidate.nodeId,
+            stage: DELIVERY_STAGES.CLOUD_STORED,
+            ack_seq: 1,
+            result: null,
+            note: null,
+            meta: { node_seq: ack.node_seq ?? null, status: ack.status },
+            updated_at_ms: ack.stored_at_ms ?? Date.now(),
+          };
+          const stRes = this.#ringStore.upsertStateTrack(storedState);
+          if (stRes.updated) {
+            this.emit("state_update", stRes.current);
+          }
         }
 
         return {
@@ -740,15 +858,19 @@ export class CloudRelayPool extends EventEmitter {
 
   async uploadBundle({
     bundlePath = null,
+    bundleSha256: precomputedSha256 = null,
+    totalBytes: precomputedBytes = null,
     files = null,
     workDir = os.tmpdir(),
     compress = true,
     bundleId = makeId("bnd"),
     targetEntity,
     expectedReceivers = [],
+    preferredNodeId = null,
     accessToken = undefined,
     ttlSec = 172_800,
-    timeoutMs = 60_000,
+    timeoutMs = undefined,
+    idleTimeoutMs = 45_000,
     signal,
   }) {
     if (!targetEntity) {
@@ -769,35 +891,53 @@ export class CloudRelayPool extends EventEmitter {
       entries = packed.entries;
     } else if (sourcePath) {
       const stat = await fs.stat(sourcePath);
-      totalBytes = stat.size;
-      const hash = crypto.createHash("sha256");
-      const fh = await fs.open(sourcePath, "r");
-      const buf = Buffer.allocUnsafe(64 * 1024);
-      let off = 0;
-      try {
-        while (off < totalBytes) {
-          const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, totalBytes - off), off);
-          if (!bytesRead) break;
-          hash.update(buf.subarray(0, bytesRead));
-          off += bytesRead;
+      totalBytes = Number.isSafeInteger(precomputedBytes) && precomputedBytes === stat.size
+        ? precomputedBytes
+        : stat.size;
+      if (typeof precomputedSha256 === "string" && /^[a-f0-9]{64}$/iu.test(precomputedSha256) && precomputedBytes === stat.size) {
+        bundleSha256 = precomputedSha256.toLowerCase();
+      } else {
+        const hash = crypto.createHash("sha256");
+        const fh = await fs.open(sourcePath, "r");
+        const buf = Buffer.allocUnsafe(64 * 1024);
+        let off = 0;
+        try {
+          while (off < totalBytes) {
+            const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, totalBytes - off), off);
+            if (!bytesRead) break;
+            hash.update(buf.subarray(0, bytesRead));
+            off += bytesRead;
+          }
+        } finally {
+          await fh.close();
         }
-      } finally {
-        await fh.close();
+        bundleSha256 = hash.digest("hex");
       }
-      bundleSha256 = hash.digest("hex");
     } else {
       throw createRelayError("BUNDLE_INPUT_REQUIRED", "uploadBundle requires either files[] or bundlePath");
     }
+
+    const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Number(timeoutMs)
+      : computeDynamicBundleTimeoutMs(totalBytes);
 
     try {
       const ranked = this.rankNodesForBundle(totalBytes);
       if (ranked.length === 0) {
         throw createRelayError("NO_ACTIVE_CLOUD_NODES", "No ACTIVE cloud nodes with sufficient disk available");
       }
+      if (preferredNodeId) {
+        const prefIdx = ranked.findIndex((c) => c.nodeId === preferredNodeId);
+        if (prefIdx > 0) {
+          const [pref] = ranked.splice(prefIdx, 1);
+          ranked.unshift(pref);
+        }
+      }
 
       const resolvedAccessToken = accessToken ?? this.#accessTokens[targetEntity];
       const errors = [];
       for (const candidate of ranked) {
+        signal?.throwIfAborted();
         try {
           const res = await candidate.conn.uploadBundleFile({
             bundleId,
@@ -808,10 +948,12 @@ export class CloudRelayPool extends EventEmitter {
             expectedReceivers,
             accessToken: resolvedAccessToken,
             ttlSec,
-            timeoutMs,
+            timeoutMs: effectiveTimeoutMs,
+            idleTimeoutMs,
             signal,
           });
           candidate.entry.successCount += 1;
+          candidate.entry.failures = Math.max(0, candidate.entry.failures - 1);
           return {
             bundle_id: bundleId,
             bundle_sha256: bundleSha256,
@@ -822,6 +964,9 @@ export class CloudRelayPool extends EventEmitter {
             skipped_upload: Boolean(res.skippedUpload),
           };
         } catch (err) {
+          if (signal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR") {
+            throw err;
+          }
           candidate.entry.failures += 1;
           candidate.entry.lastFailureAtMs = Date.now();
           errors.push({ nodeId: candidate.nodeId, code: err.code, message: err.message });
@@ -848,8 +993,9 @@ export class CloudRelayPool extends EventEmitter {
     outFilePath,
     preferredNodeId = null,
     expectedSha256 = null,
+    totalBytes = null,
     releaseAfterDownload = true,
-    timeoutMs = 60_000,
+    timeoutMs = undefined,
     signal,
   }) {
     const order = [];
@@ -865,14 +1011,19 @@ export class CloudRelayPool extends EventEmitter {
       throw createRelayError("NO_ACTIVE_CLOUD_NODES", "No authenticated cloud nodes available for download");
     }
 
+    const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Number(timeoutMs)
+      : Math.max(45_000, Math.min(180_000, computeDynamicBundleTimeoutMs(totalBytes ?? 0)));
+
     const errors = [];
     for (const item of order) {
+      signal?.throwIfAborted();
       try {
         const res = await item.conn.downloadBundleFile({
           bundleId,
           outFilePath,
           expectedSha256,
-          timeoutMs,
+          timeoutMs: effectiveTimeoutMs,
           signal,
         });
         if (releaseAfterDownload) {
@@ -884,6 +1035,9 @@ export class CloudRelayPool extends EventEmitter {
         }
         return res;
       } catch (err) {
+        if (signal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR") {
+          throw err;
+        }
         errors.push({ nodeId: item.nodeId, code: err.code, message: err.message });
       }
     }

@@ -1,14 +1,44 @@
 export const PROTOCOL_VERSION = "CAT-RELAY-V1";
 export const WIRE_PREFACE = Buffer.from("CRLY\x01", "ascii");
+export const LAN_PROTOCOL_VERSION = "CAT-RELAY-LAN-V1";
+export const LAN_WIRE_PREFACE = Buffer.from("CRLAN\x01", "ascii");
 export const PURE_DATA_MAGIC_V1 = "NAPCAT-PURE-DATA-V1\n";
 export const PURE_DATA_MAGIC_V2 = "CATRELAY-PURE-DATA-V2\n";
 
 export const FRAME_HEADER_BYTES = 5;
-export const MAX_FRAME_PAYLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB per wire frame (bundles stream in 64 KiB chunks)
+export const MAX_FRAME_PAYLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB per wire frame (bundles stream in 64-256 KiB chunks)
 export const BUNDLE_CHUNK_BYTES = 64 * 1024;
+export const BUNDLE_UPLOAD_CHUNK_BYTES = 256 * 1024;
 export const BUCKET_MS = 21_600_000; // 6 hours
 export const DEFAULT_RING_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const ZERO_XOR_HEX = "0".repeat(64);
+
+export const LAN_FRAME_TYPES = Object.freeze({
+  HELLO: 0x40,
+  AUTH: 0x41,
+  AUTH_OK: 0x42,
+  PING: 0x43,
+  PONG: 0x44,
+  BUNDLE_INIT: 0x45,
+  BUNDLE_READY: 0x46,
+  BUNDLE_CHUNK: 0x47,
+  BUNDLE_FINISH: 0x48,
+  BUNDLE_ACK: 0x49,
+  BUNDLE_CANCEL: 0x4a,
+  ERROR: 0x4f,
+});
+
+export function computeDynamicBundleTimeoutMs(
+  totalBytes,
+  { baseMs = 60_000, floorBytesPerSec = 200 * 1024, maxMs = 900_000 } = {}
+) {
+  const safeBase = Math.max(5_000, Number(baseMs) || 60_000);
+  const safeMax = Math.max(safeBase, Number(maxMs) || 900_000);
+  const safeFloor = Math.max(16 * 1024, Number(floorBytesPerSec) || 200 * 1024);
+  const bytes = Math.max(0, Number(totalBytes) || 0);
+  const extraMs = bytes > 0 ? Math.ceil(bytes / safeFloor) * 1000 : 0;
+  return Math.max(safeBase, Math.min(safeMax, safeBase + extraMs));
+}
 
 export const FRAME_TYPES = Object.freeze({
   SERVER_HELLO: 0x01,
@@ -174,6 +204,14 @@ export function decodeHybridFramePayload(payloadBuffer) {
 export class WireFrameDecoder {
   #chunks = [];
   #bufferedBytes = 0;
+  #maxPayloadBytes;
+
+  constructor(maxPayloadBytes = MAX_FRAME_PAYLOAD_BYTES) {
+    this.#maxPayloadBytes = Math.max(
+      256,
+      Math.min(MAX_FRAME_PAYLOAD_BYTES, Number(maxPayloadBytes) || MAX_FRAME_PAYLOAD_BYTES)
+    );
+  }
 
   push(chunk) {
     if (!chunk || chunk.length === 0) return [];
@@ -186,7 +224,7 @@ export class WireFrameDecoder {
       const header = this.#peekHeader();
       const frameType = header.readUInt8(0);
       const payloadLength = header.readUInt32BE(1);
-      if (payloadLength > MAX_FRAME_PAYLOAD_BYTES) {
+      if (payloadLength > this.#maxPayloadBytes) {
         throw new RangeError(`Inbound wire frame too large: ${payloadLength}`);
       }
       const totalNeeded = FRAME_HEADER_BYTES + payloadLength;
@@ -203,6 +241,14 @@ export class WireFrameDecoder {
 
   get bufferedBytes() {
     return this.#bufferedBytes;
+  }
+
+  drainRemainder() {
+    if (this.#bufferedBytes === 0) return Buffer.alloc(0);
+    const out = this.#chunks.length === 1 ? this.#chunks[0] : Buffer.concat(this.#chunks, this.#bufferedBytes);
+    this.#chunks = [];
+    this.#bufferedBytes = 0;
+    return out;
   }
 
   reset() {

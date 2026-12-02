@@ -590,6 +590,9 @@ export class FallbackRelayTransport {
       cloud_pool: typeof this.#primary.pool?.getPoolStatus === "function"
         ? this.#primary.pool.getPoolStatus()
         : null,
+      lan_direct: typeof this.#primary.getLanDiagnostics === "function"
+        ? this.#primary.getLanDiagnostics()
+        : null,
     };
   }
 
@@ -1380,6 +1383,7 @@ export async function createCloudFallbackRelay({
   asyncIdleFallbackPoll = undefined,
   onModeChange = null,
   onExternalEvent = null,
+  lanDirect = undefined,
   logger = null,
 } = {}) {
   if (!localMachineId || typeof localMachineId !== "string") {
@@ -1415,10 +1419,23 @@ export async function createCloudFallbackRelay({
       role: "machine",
       subscribedEntities: [resolvedPeerId],
       initialManifest: cfg.manifest ?? cfg.initialManifest ?? null,
+      endpointOverrides: cfg.endpoint_overrides ?? null,
       ringStorePath: ringStorePath ?? ":memory:",
       autoRangeSync: Boolean(autoRangeSync),
       allowUnsignedBootstrap: Boolean(cfg.allow_unsigned_bootstrap ?? false),
     });
+
+    const envLanDisabled = process.env.CLOUD_RELAY_LAN_DIRECT === "0" || process.env.CLOUD_RELAY_LAN_DIRECT === "false";
+    const envLanPort = Number(process.env.CLOUD_RELAY_LAN_PORT);
+    const resolvedLanDirect = lanDirect === false || (lanDirect === undefined && envLanDisabled)
+      ? false
+      : lanDirect && typeof lanDirect === "object"
+        ? lanDirect
+        : {
+            enabled: true,
+            listenPort: Number.isInteger(envLanPort) && envLanPort > 0 ? envLanPort : 19443,
+            strictPort: false,
+          };
 
     primary = new CloudRelayTransport({
       pool,
@@ -1430,7 +1447,25 @@ export async function createCloudFallbackRelay({
       maxAttachmentBytes,
       maxTotalAttachmentBytes,
       onExternalEvent,
+      lanDirect: resolvedLanDirect,
     });
+
+    if (resolvedLanDirect !== false && typeof primary.startLanDirect === "function") {
+      try {
+        const lanInfo = await primary.startLanDirect();
+        if (lanInfo?.port_fallback) {
+          try {
+            logger?.warn?.(
+              `[cloud-relay] LAN-direct requested port ${lanInfo.requested_port} was busy; fell back to ephemeral port ${lanInfo.port}`
+            );
+          } catch {}
+        }
+      } catch (err) {
+        try {
+          logger?.warn?.(`[cloud-relay] LAN-direct listener deferred/disabled on bind error: ${err?.message ?? err}`);
+        } catch {}
+      }
+    }
 
     try {
       await pool.start({ waitForAny: true, timeoutMs: Math.max(500, Number(connectTimeoutMs) || 3_000) });
