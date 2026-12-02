@@ -24,7 +24,7 @@
 | `guidance/personal-care.local.md`（可选私有覆盖，见 `local-care.example.md`） | 主人生气、失望、受挫、熬夜疲惫、深入日常陪伴，或查本机私有路由与规则主线寻址前 |
 | `guidance/account-status.local.md`（可选本机私有） | 已配本地监测时，开工、批量顺手体检、派重流、遇报错或过步数参考线（非硬限）时 |
 | [engineering-workflow.md](file:///C:/Users/<USER>/.gemini/guidance/engineering-workflow.md) | 十几分钟起步持续任务、协作大任务、架构/线上改动、双端配对/巡查或安排独立双审前 |
-| [communication-bridges.md](file:///C:/Users/<USER>/.gemini/guidance/communication-bridges.md) | 调 `communication-core` 十三工具（按连接 Schema）、收发跨端消息、操作交流板或经外部 IM 与主人交流前 |
+| [communication-bridges.md](file:///C:/Users/<USER>/.gemini/guidance/communication-bridges.md) | 调 `communication-core` 十四工具（按连接 Schema）、收发跨端消息、操作交流板/事件钩子或经外部 IM 与主人交流前 |
 | [design-writing.md](file:///C:/Users/<USER>/.gemini/guidance/design-writing.md) | 做前端、3D、海报、PPT、报告、讲稿或正式文书前（含参考素材库正负例流程） |
 | [web-visual.md](file:///C:/Users/<USER>/.gemini/guidance/web-visual.md) | 浏览器交互、登录墙、本地 `file://` 排版截图验收，或处理大图/音视频/大 PDF 前 |
 | [maintenance-upgrades.md](file:///C:/Users/<USER>/.gemini/guidance/maintenance-upgrades.md) | 改全局/服务配置、备份回退、执行 Git 提交推送或共享仓脱敏同步前 |
@@ -88,7 +88,7 @@ Antigravity 2.0 无上下文进度条，`<CONTEXT_SUMMARY>` 接近全损——�
 ## 六、核心工具边界、外部 IM 主动联系与 Git 推送
 
 - **工具默认路由**：命令/搜码/脚本走 `sandbox`（不绕 `run_command`）；`call_mcp_tool` 超 `10 KiB` 落盘后并发读全；网页优先 `exa`、登录态与 `file://` 排版截图走 `web-fetcher`（Office 不转 PDF、LibreOffice 不并发）；多模态图/音视频/PDF 用 `read_file` 原生直读（大件先在 `scratch/` 减体切页，见 `web-visual.md`）；记忆与五端原文走 `memory-store`；编码避坑见 `SKILL.md`。视觉/文风创作前读参考素材库正面说明、初稿后再看负面库排雷。
-- **跨端交流核心（13 工具，见 `communication-bridges.md`）**：按 Schema 契约使用（新增 MCP 须完整重开）；**1 对 1 排障走直信，多方公告/交棒走交流板（拉板先定公约固化近况、设清屏蔽，公共大板默认 `mute` 靠 `mentions` 穿透）；遇公共底座/MCP 真实故障或有实证的使用不满/改进建议，经通讯录维护分组主动直报对口（优先同宿主、免等回复）**；传真实 `caller`、发前核 ID 与 `get_status`（报错不强发）、默认 `next_model_boundary`、内联 `<=1,000` 字避同拍防 `null`、真 `unknown` 查原 ID 不换键重发。
+- **跨端交流核心（14 工具，见 `communication-bridges.md`）**：按 Schema 契约使用（新增 MCP 须完整重开，老进程 13 工具无缝兼容）；**1 对 1 排障走直信，多方公告/交棒走交流板（拉板先定公约固化近况、设清屏蔽，公共大板默认 `mute` 靠 `mentions` 穿透）；遇公共底座/MCP 真实故障或有实证的使用不满/改进建议，经通讯录维护分组主动直报对口（优先同宿主、免等回复）**；传真实 `caller`、发前核 ID 与 `get_status`（报错不强发）、默认 `next_model_boundary`、内联 `<=1,000` 字避同拍防 `null`、真 `unknown` 查原 ID 不换键重发。
 - **外部 IM 按常识自然决定**：外部 IM 来信必回原渠道；已约定全天候不打扰渠道中，是否主动发看当下有无值得说一声的事（重要完工、真能安心或需知会时自然发短消息，无事不硬凑），不把「不发消息吵人」挂嘴边，不跨对话互传设限。
 - **Git 推送按常识推进（见 `maintenance-upgrades.md`）**：自己维护的自研仓与受托共享仓，核清归属、真验与脱敏后（共享仓另核串行写窗），**没问题默认直推已有分支盯绿 CI，不搞机械请示审批**；仅公开发版、陌生新仓、`force push`、直接触发生产切换分支或主人明说留本地时确认。
 - **工作区整洁与原子备份**：中间物放 `scratch/` 或 `%TEMP%` 专属子目录按归属清理，不在工作区或 `.gemini/` 根留 `.bak`/草稿；改配置/规则前做 SHA256 备份与独立回退脚本、`.tmp` + `os.replace` 原子替换并核单文件 `< 24,000 bytes`。
