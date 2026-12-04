@@ -27,6 +27,7 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
 const DEFAULT_RECONNECT_BASE_MS = 500;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
 const DEFAULT_PROBE_INTERVAL_MS = 60_000;
+const DEFAULT_WATCHDOG_INTERVAL_MS = 30_000;
 
 function makeId(prefix) {
   return `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
@@ -70,11 +71,14 @@ export class CloudRelayPool extends EventEmitter {
   #ownsRingStore;
   #autoRangeSync;
   #pingIntervalMs;
+  #pingTimeoutMs;
   #sendTimeoutMs;
   #connectTimeoutMs;
   #reconnectBaseMs;
   #reconnectMaxMs;
   #probeIntervalMs;
+  #watchdogIntervalMs;
+  #watchdogTimer = null;
   #allowUnsignedBootstrap;
   #defaultCompression;
   #endpointOverrides = new Map(); // nodeId -> { certSha256, endpoints }
@@ -115,11 +119,15 @@ export class CloudRelayPool extends EventEmitter {
 
     this.#autoRangeSync = options.autoRangeSync !== false;
     this.#pingIntervalMs = Number(options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
+    this.#pingTimeoutMs = options.pingTimeoutMs !== undefined ? Math.max(50, Number(options.pingTimeoutMs)) : undefined;
     this.#sendTimeoutMs = Number(options.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS);
     this.#connectTimeoutMs = Number(options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
     this.#reconnectBaseMs = Number(options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
     this.#reconnectMaxMs = Number(options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS);
     this.#probeIntervalMs = Number(options.probeIntervalMs ?? DEFAULT_PROBE_INTERVAL_MS);
+    this.#watchdogIntervalMs = options.watchdogIntervalMs !== undefined
+      ? Number(options.watchdogIntervalMs)
+      : DEFAULT_WATCHDOG_INTERVAL_MS;
     this.#allowUnsignedBootstrap = Boolean(options.allowUnsignedBootstrap ?? false);
     this.#defaultCompression = options.defaultCompression ?? "lz4";
 
@@ -229,6 +237,7 @@ export class CloudRelayPool extends EventEmitter {
       throw createRelayError("POOL_CLOSED", "Cannot start a closed CloudRelayPool");
     }
     this.#started = true;
+    this.#startWatchdog();
     if (!this.#manifest) {
       return { connectedNodes: [] };
     }
@@ -348,6 +357,7 @@ export class CloudRelayPool extends EventEmitter {
         successCount: 0,
         lastSelectedAtMs: 0,
         lastFailureAtMs: 0,
+        lastErrorCode: null,
         reconnectTimer: null,
         connecting: false,
       };
@@ -376,6 +386,30 @@ export class CloudRelayPool extends EventEmitter {
       for (const p of connectPromises) p.catch(() => {});
     } else {
       for (const p of connectPromises) p.catch(() => {});
+    }
+  }
+
+  #startWatchdog() {
+    this.#stopWatchdog();
+    if (!Number.isFinite(this.#watchdogIntervalMs) || this.#watchdogIntervalMs <= 0) return;
+    this.#watchdogTimer = setInterval(() => {
+      if (this.#closed || !this.#started) return;
+      for (const [nodeId, entry] of this.#entries.entries()) {
+        if (entry.connecting || entry.reconnectTimer) continue;
+        if (entry.conn?.isAuthenticated && entry.conn?.isConnected) continue;
+        if (entry.lastErrorCode === "CERT_PIN_MISMATCH" || entry.lastErrorCode === "CERT_PIN_MISSING") {
+          continue;
+        }
+        this.#scheduleReconnect(nodeId, entry);
+      }
+    }, this.#watchdogIntervalMs);
+    this.#watchdogTimer.unref?.();
+  }
+
+  #stopWatchdog() {
+    if (this.#watchdogTimer) {
+      clearInterval(this.#watchdogTimer);
+      this.#watchdogTimer = null;
     }
   }
 
@@ -450,6 +484,7 @@ export class CloudRelayPool extends EventEmitter {
         autoRangeSync: this.#autoRangeSync,
         connectTimeoutMs: this.#connectTimeoutMs,
         pingIntervalMs: this.#pingIntervalMs,
+        ...(this.#pingTimeoutMs !== undefined ? { pingTimeoutMs: this.#pingTimeoutMs } : {}),
       });
 
       try {
@@ -462,7 +497,15 @@ export class CloudRelayPool extends EventEmitter {
         entry.conn = conn;
         this.#bindConnectionEvents(nodeId, entry, conn);
         entry.failures = 0;
+        entry.lastErrorCode = null;
         entry.connecting = false;
+        if (!conn.isAuthenticated || !conn.isConnected) {
+          entry.failures += 1;
+          entry.lastFailureAtMs = Date.now();
+          this.emit("node_disconnected", { nodeId });
+          this.#scheduleReconnect(nodeId, entry);
+          return null;
+        }
         if (authOk?.manifest) {
           const remoteEpoch = Number(authOk.manifest.epoch ?? 0);
           if (this.#manifest && this.epoch > remoteEpoch && verifyClusterManifest(this.#clusterSecret, this.#manifest)) {
@@ -491,6 +534,7 @@ export class CloudRelayPool extends EventEmitter {
     entry.connecting = false;
     entry.failures += 1;
     entry.lastFailureAtMs = Date.now();
+    entry.lastErrorCode = lastErr?.code ?? null;
     this.emit("node_connect_error", { nodeId, error: lastErr });
     if (lastErr?.code !== "CERT_PIN_MISMATCH" && lastErr?.code !== "CERT_PIN_MISSING") {
       this.#scheduleReconnect(nodeId, entry);
@@ -1260,6 +1304,7 @@ export class CloudRelayPool extends EventEmitter {
     if (this.#closed) return;
     this.#closed = true;
     this.#started = false;
+    this.#stopWatchdog();
 
     this.#closingPromise = (async () => {
       const closePromises = [];

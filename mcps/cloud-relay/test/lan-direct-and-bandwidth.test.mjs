@@ -60,6 +60,7 @@ async function startMockCloudNode({
   const effectiveCert = cert ?? generateSelfSignedCert(nodeId);
   const bundles = new Map();
   const clients = new Set();
+  const state = { dropPings: false };
   let seq = 0;
 
   const server = tls.createServer({ key: effectiveCert.keyPem, cert: effectiveCert.certPem, minVersion: "TLSv1.3" }, (sock) => {
@@ -128,6 +129,7 @@ async function startMockCloudNode({
             epoch: 1,
           }));
         } else if (frame.frameType === FRAME_TYPES.PING) {
+          if (state.dropPings) continue;
           const p = decodeJsonFramePayload(frame.payload);
           sock.write(encodeJsonFrame(FRAME_TYPES.PONG, {
             seq: p.seq,
@@ -206,6 +208,9 @@ async function startMockCloudNode({
     cert: effectiveCert,
     certSha256: effectiveCert.certSha256,
     bundles,
+    setDropPings(flag) {
+      state.dropPings = Boolean(flag);
+    },
     async close() {
       for (const c of clients) {
         try { c.sock.destroy(); } catch {}
@@ -800,5 +805,93 @@ test("True endpointOverrides proof, TLS-then-auth-fail endpoint fallback without
     await nodeB.close();
     await stallNode.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Heartbeat timeout drop emits disconnected and CloudRelayPool auto-reconnects without watchdog, and watchdog heals silent drops", async () => {
+  const node = await startMockCloudNode({ nodeId: "node-hb" });
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: "node-hb",
+        endpoints: [{ host: "127.0.0.1", port: node.port, high_bandwidth: true }],
+        cert_sha256: node.certSha256,
+        state: "ACTIVE",
+        priority: 100,
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  // Part 1: Heartbeat 2x timeout MUST emit disconnected and trigger automatic reconnect even with watchdog disabled!
+  const poolA = new CloudRelayPool({
+    clusterSecret: CLUSTER_SECRET,
+    peerId: "M_hb_a",
+    machineId: "hb_a",
+    subscribedEntities: ["M_hb_a"],
+    initialManifest: manifest,
+    autoRangeSync: false,
+    pingIntervalMs: 80,
+    pingTimeoutMs: 60,
+    reconnectBaseMs: 40,
+    reconnectMaxMs: 120,
+    watchdogIntervalMs: 0,
+  });
+
+  // Part 2: Watchdog MUST heal an entry whose connection closed silently without emitting disconnected!
+  const poolB = new CloudRelayPool({
+    clusterSecret: CLUSTER_SECRET,
+    peerId: "M_hb_b",
+    machineId: "hb_b",
+    subscribedEntities: ["M_hb_b"],
+    initialManifest: manifest,
+    autoRangeSync: false,
+    pingIntervalMs: 60_000,
+    reconnectBaseMs: 30,
+    reconnectMaxMs: 100,
+    watchdogIntervalMs: 80,
+  });
+
+  try {
+    let disconnectedCount = 0;
+    let connectedCount = 0;
+    poolA.on("node_disconnected", () => {
+      disconnectedCount += 1;
+      // Restore server PONG right when client drops so the reconnect attempt succeeds cleanly.
+      node.setDropPings(false);
+    });
+    poolA.on("node_connected", () => {
+      connectedCount += 1;
+    });
+
+    await poolA.start({ waitForAll: true, timeoutMs: 3_000 });
+    assert.equal(connectedCount, 1);
+    assert.deepEqual(poolA.getAuthenticatedNodeIds(), ["node-hb"]);
+
+    // Simulate laptop sleep / blackholed half-open TCP: server stops replying to PINGs.
+    node.setDropPings(true);
+    await waitFor(() => disconnectedCount >= 1, 3_000);
+    await waitFor(() => connectedCount >= 2 && poolA.getAuthenticatedNodeIds().includes("node-hb"), 3_000);
+    assert.equal(disconnectedCount, 1, "Must emit disconnected exactly once per heartbeat drop");
+    const pong = await poolA.getConnection("node-hb").ping({ timeoutMs: 1_000 });
+    assert.ok(pong.rttMs >= 0);
+
+    // Part 2: Silently close underlying connection (default close() does not emit disconnected) -> Watchdog must heal it!
+    await poolB.start({ waitForAll: true, timeoutMs: 3_000 });
+    const oldConn = poolB.getConnection("node-hb");
+    assert.ok(oldConn?.isAuthenticated);
+    await oldConn.close(); // Silent external close simulating any missed-event zombie state
+    assert.deepEqual(poolB.getAuthenticatedNodeIds(), []);
+    await waitFor(() => {
+      const cur = poolB.getConnection("node-hb");
+      return Boolean(cur && cur !== oldConn && cur.isAuthenticated);
+    }, 3_000);
+  } finally {
+    await poolA.close();
+    await poolB.close();
+    await node.close();
   }
 });

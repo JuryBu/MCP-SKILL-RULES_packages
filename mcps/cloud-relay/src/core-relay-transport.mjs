@@ -184,7 +184,7 @@ export class CloudRelayTransport {
     };
     this.#boundOnNodeConnected = () => {
       if (this.#closed || !this.#lanMesh?.isStarted) return;
-      void this.announceLanCapabilities().catch(() => {});
+      void this.announceLanCapabilities({ force: true }).catch(() => {});
     };
 
     this.#pool.on("message", this.#boundOnMessage);

@@ -87,6 +87,7 @@ export class CloudNodeConnection extends EventEmitter {
   #handshakeTimeoutMs;
   #requestTimeoutMs;
   #pingIntervalMs;
+  #pingTimeoutMs;
   #servername;
   #alpnProtocols;
 
@@ -105,6 +106,7 @@ export class CloudNodeConnection extends EventEmitter {
   #connected = false;
   #authenticated = false;
   #closed = false;
+  #disconnectedEmitted = false;
   #closingPromise = null;
 
   #nodeState = NODE_STATES.ACTIVE;
@@ -148,6 +150,7 @@ export class CloudNodeConnection extends EventEmitter {
     this.#handshakeTimeoutMs = Number(options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS);
     this.#requestTimeoutMs = Number(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
     this.#pingIntervalMs = Number(options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
+    this.#pingTimeoutMs = Math.max(50, Number(options.pingTimeoutMs ?? 4_000));
     const rawSni = typeof options.servername === "string" ? options.servername.trim() : "";
     // RFC 6066 forbids IP literals in TLS SNI extension.
     this.#servername = rawSni && net.isIP(rawSni) === 0 ? rawSni : null;
@@ -457,6 +460,12 @@ export class CloudNodeConnection extends EventEmitter {
     });
   }
 
+  #emitDisconnectedOnce({ closed, reason = null } = {}) {
+    if (this.#disconnectedEmitted) return;
+    this.#disconnectedEmitted = true;
+    this.emit("disconnected", { nodeId: this.#nodeId, closed, reason });
+  }
+
   #attachSocketHandlers(tlsSocket) {
     tlsSocket.on("data", (chunk) => {
       let frames;
@@ -464,7 +473,7 @@ export class CloudNodeConnection extends EventEmitter {
         frames = this.#decoder.push(chunk);
       } catch (err) {
         this.emit("protocol_error", err);
-        this.close().catch(() => {});
+        this.close({ emitDisconnected: true, reason: "protocol_error" }).catch(() => {});
         return;
       }
       for (const frame of frames) {
@@ -486,7 +495,7 @@ export class CloudNodeConnection extends EventEmitter {
       this.#rejectAllPending(createRelayError("CONNECTION_CLOSED", `Connection closed for ${this.#nodeId}`));
       this.#abortAllDownloads(createRelayError("CONNECTION_CLOSED", `Connection closed for ${this.#nodeId}`));
       if (wasConnected) {
-        this.emit("disconnected", { nodeId: this.#nodeId, closed: this.#closed });
+        this.#emitDisconnectedOnce({ closed: this.#closed, reason: "socket_close" });
       }
     });
   }
@@ -744,14 +753,14 @@ export class CloudNodeConnection extends EventEmitter {
     let consecutivePingFailures = 0;
     this.#pingTimer = setInterval(() => {
       if (!this.#authenticated || this.#closed) return;
-      this.ping()
+      this.ping({ timeoutMs: this.#pingTimeoutMs })
         .then(() => {
           consecutivePingFailures = 0;
         })
         .catch(() => {
           consecutivePingFailures += 1;
           if (consecutivePingFailures >= 2 && !this.#closed) {
-            this.close().catch(() => {});
+            this.close({ emitDisconnected: true, reason: "heartbeat_timeout" }).catch(() => {});
           }
         });
     }, this.#pingIntervalMs);
@@ -952,7 +961,7 @@ export class CloudNodeConnection extends EventEmitter {
         );
         idleController.abort(stallErr);
         // Proactively tear down stalled/blackholed TLS socket so pool reconnects cleanly.
-        void this.close().catch(() => {});
+        void this.close({ emitDisconnected: true, reason: "upload_stalled" }).catch(() => {});
       }, effectiveIdleTimeoutMs);
       idleTimer.unref?.();
     };
@@ -1276,11 +1285,15 @@ export class CloudNodeConnection extends EventEmitter {
     return this.close();
   }
 
-  async close() {
+  async close({ emitDisconnected = false, reason = null } = {}) {
     if (this.#closingPromise) return this.#closingPromise;
+    const wasConnected = this.#connected || this.#authenticated;
     this.#closed = true;
     this.#connected = false;
     this.#authenticated = false;
+    if (emitDisconnected && wasConnected) {
+      this.#emitDisconnectedOnce({ closed: false, reason: reason ?? "internal_drop" });
+    }
 
     this.#closingPromise = (async () => {
       this.#stopHeartbeat();
