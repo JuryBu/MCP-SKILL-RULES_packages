@@ -29,12 +29,28 @@ function assertLoopbackUrl(urlStr) {
   return parsed.toString();
 }
 
+export function splitWorkspaceLabels(workspacePath) {
+  if (typeof workspacePath !== "string") return [];
+  const raw = workspacePath.trim();
+  if (!raw) return [];
+  // Handle multi-root workspace strings joined by CJK ideographic comma `、` or `;`
+  const segments = raw.split(/[、;]+/).map((s) => s.trim()).filter(Boolean);
+  const labels = [];
+  for (const seg of segments) {
+    const cleaned = seg.replace(/^\\\\\?\\/, "").replace(/[\\/]+$/, "");
+    if (!cleaned) continue;
+    const parts = cleaned.split(/[\\/]/).filter(Boolean);
+    const label = parts.length > 0 ? parts[parts.length - 1] : cleaned;
+    if (label && !labels.includes(label)) {
+      labels.push(label);
+    }
+  }
+  return labels;
+}
+
 export function extractWorkspaceLabel(workspacePath) {
-  if (typeof workspacePath !== "string") return null;
-  const cleaned = workspacePath.trim().replace(/^\\\\\?\\/, "").replace(/[\\/]+$/, "");
-  if (!cleaned) return null;
-  const parts = cleaned.split(/[\\/]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : cleaned;
+  const labels = splitWorkspaceLabels(workspacePath);
+  return labels.length > 0 ? labels[0] : null;
 }
 
 function extractJsonFromMcpText(rawBody, contentType = "") {

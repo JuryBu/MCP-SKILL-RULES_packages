@@ -296,9 +296,9 @@ export class CommunicationCoreBridge {
         this.callTool("communication_contacts", { action: "list", expand_groups: true }),
         this.callTool("communication_list_conversations", { scope: "bindings", limit: 100 }),
         this.callTool("communication_board", { action: "list", limit: 50 }),
-        this.callTool("communication_list_conversations", { scope: "host", host: "antigravity", limit: 50 }, { timeoutMs: 4_000 }),
-        this.callTool("communication_list_conversations", { scope: "host", host: "codex", limit: 50 }, { timeoutMs: 4_000 }),
-        this.callTool("communication_list_conversations", { scope: "host", host: "windsurf", limit: 50 }, { timeoutMs: 4_000 }),
+        this.callTool("communication_list_conversations", { scope: "host", host: "antigravity", limit: 50 }, { timeoutMs: 2_000 }),
+        this.callTool("communication_list_conversations", { scope: "host", host: "codex", limit: 50 }, { timeoutMs: 2_000 }),
+        this.callTool("communication_list_conversations", { scope: "host", host: "windsurf", limit: 50 }, { timeoutMs: 2_000 }),
       ]);
 
       const anySuccess =
@@ -509,7 +509,7 @@ export class CommunicationCoreBridge {
               this.callTool(
                 "communication_list_conversations",
                 { scope: "host", machine_id: rm, host: h, limit: 30 },
-                { timeoutMs: 3_000 }
+                { timeoutMs: 1_800 }
               )
             );
           }

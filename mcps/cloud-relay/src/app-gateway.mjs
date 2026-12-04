@@ -17,7 +17,7 @@ import {
   mapGatewayErrorToStatus,
   validateProfileSyncPayload,
 } from "./catlink-rpc.mjs";
-import { extractWorkspaceLabel, normalizeMetadataHost } from "./catlink-metadata-bridge.mjs";
+import { extractWorkspaceLabel, normalizeMetadataHost, splitWorkspaceLabels } from "./catlink-metadata-bridge.mjs";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
@@ -2132,7 +2132,12 @@ export class LocalAppGateway {
       const meta = isLocalMachine ? this.#metadataBridge?.lookup(item.host, item.conversation_id) ?? null : null;
 
       const rawWs = item.workspace || meta?.workspace || null;
-      const wsLabel = item.workspace_label || meta?.workspace_label || extractWorkspaceLabel(rawWs);
+      const splitFromRaw = splitWorkspaceLabels(rawWs);
+      const wsLabel =
+        (item.workspace_label ? extractWorkspaceLabel(item.workspace_label) : null) ||
+        (meta?.workspace_label ? extractWorkspaceLabel(meta.workspace_label) : null) ||
+        splitFromRaw[0] ||
+        null;
 
       const sumSenderTitle =
         sum?.last_message?.sender_display?.title &&
@@ -2172,10 +2177,11 @@ export class LocalAppGateway {
       const srcKind = item.source_kind || item.source || (meta ? "recent_live" : "binding");
       const { related_workspaces: rawRelated, ...safeItem } = item;
       const combinedRelated = [
+        ...splitFromRaw.slice(1),
         ...(Array.isArray(rawRelated) ? rawRelated : []),
         ...(Array.isArray(meta?.related_workspaces) ? meta.related_workspaces : []),
       ];
-      const relatedLabels = [...new Set(combinedRelated.map((w) => extractWorkspaceLabel(w)).filter(Boolean))];
+      const relatedLabels = [...new Set(combinedRelated.flatMap((w) => splitWorkspaceLabels(w)).filter((w) => w && w !== wsLabel))];
 
       return {
         ...safeItem,

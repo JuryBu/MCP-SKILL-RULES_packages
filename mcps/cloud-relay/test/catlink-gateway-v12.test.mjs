@@ -31,6 +31,7 @@ import {
   extractWorkspaceLabel,
   parseConversationListMarkdown,
   signClusterManifest,
+  splitWorkspaceLabels,
 } from "../src/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -219,6 +220,7 @@ test("CatLink v1.2 MetadataBridge + Directory + Search: zero bare UUIDs, board s
   assert.equal(parsedQuick.length, 3);
   assert.equal(parsedQuick[0].workspace_label, "cloud-relay-workspace");
   assert.equal(extractWorkspaceLabel("\\\\?\\C:\\demo\\my-app\\"), "my-app");
+  assert.deepEqual(splitWorkspaceLabels("C:\\demo\\repoA、C:\\demo\\repoB、repoC"), ["repoA", "repoB", "repoC"]);
 
   // Mock memory-store Streamable HTTP MCP server matching REAL async `search_all` -> `search_all_status` contract!
   const metaServer = http.createServer(async (req, res) => {
