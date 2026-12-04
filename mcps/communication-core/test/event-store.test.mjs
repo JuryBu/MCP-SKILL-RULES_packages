@@ -280,3 +280,161 @@ test("legacy event_subscriptions without owner_principal_id auto-migrates and pe
   const preserved = store.updateSubscription(identityKey(OWNER), created.subscription_id, { note: "保留原主体" });
   assert.equal(preserved.owner_principal_id, "authorized-codex-host");
 });
+
+test("recurring timer coalesces new ticks while a target still has an undelivered pending/delivering timer", testContext => {
+  const { database, store, now, advance } = openFixture({ time: Date.parse("2026-12-04T16:00:00.000Z") });
+  testContext.after(() => database.close());
+
+  const targetA = DESTINATION;
+  const targetB = { kind: "conversation", identity: OTHER };
+  const sub = store.createSubscription({
+    owner: OWNER,
+    provider: "timer",
+    source: { kind: "cron", expr: "*/30 * * * *", timezone: "+08:00" },
+    sourceKey: "timer:cron:*/30",
+    alias: "半小时巡查",
+    match: {},
+    targets: [targetA, targetB],
+    deliveryPolicy: "when_idle",
+    coalesceMs: 0,
+    misfirePolicy: "coalesce_once",
+    pollIntervalMs: 60000,
+  });
+
+  // Tick 1: both targets receive 1 delivery; targetA delivers and succeeds, targetB is offline (busy -> pending)
+  const tick1 = store.recordMatchedEventsAndAdvanceCursor({
+    subscriptionId: sub.subscription_id,
+    expectedRevision: sub.revision,
+    events: [{ id: "timer:t1", topic: "timer.fired", title: "巡查 T1", summary: "T1" }],
+    nextCursor: { last_scheduled_at_ms: now() },
+    nextPollAt: now() + 1800000,
+    maxPendingPerSub: 2,
+  });
+  assert.equal(tick1.deliveries, 2);
+  assert.equal(tick1.coalesced_pending, 0);
+
+  const claimed1 = store.claimReadyDeliveries({ nowMs: now(), limit: 16 });
+  assert.equal(claimed1.length, 2);
+  const delA = claimed1.find(row => row.target.identity.conversation_id === OWNER.conversation_id);
+  const delB = claimed1.find(row => row.target.identity.conversation_id === OTHER.conversation_id);
+  store.markDeliveryResult({ deliveryUid: delA.delivery_uid, outcome: "accepted", coreMessageId: "msg-a-1" });
+  store.markDeliveryResult({ deliveryUid: delB.delivery_uid, outcome: "busy", coreMessageId: "msg-b-1", error: "delivery_busy" });
+
+  // Ticks 2..6 while targetB stays offline for hours (even with tight maxPendingPerSub=2!)
+  for (let i = 2; i <= 6; i += 1) {
+    advance(1800000);
+    const tick = store.recordMatchedEventsAndAdvanceCursor({
+      subscriptionId: sub.subscription_id,
+      expectedRevision: sub.revision,
+      events: [{ id: `timer:t${i}`, topic: "timer.fired", title: `巡查 T${i}`, summary: `T${i}` }],
+      nextCursor: { last_scheduled_at_ms: now() },
+      nextPollAt: now() + 1800000,
+      maxPendingPerSub: 2,
+    });
+    // targetA is idle/accepted so it gets 1 new delivery; targetB still has delB pending so it is coalesced (0 new deliveries)
+    assert.equal(tick.recorded, 1);
+    assert.equal(tick.deliveries, 1);
+    assert.equal(tick.coalesced_pending, 1);
+
+    // Drain targetA immediately, keep targetB busy/offline
+    const roundClaim = store.claimReadyDeliveries({ nowMs: now() + 60000, limit: 16 });
+    const roundA = roundClaim.filter(row => row.target.identity.conversation_id === OWNER.conversation_id);
+    const roundB = roundClaim.filter(row => row.target.identity.conversation_id === OTHER.conversation_id);
+    assert.equal(roundA.length, 1);
+    assert.equal(roundB.length, 1);
+    assert.equal(roundB[0].delivery_uid, delB.delivery_uid);
+    store.markDeliveryResult({ deliveryUid: roundA[0].delivery_uid, outcome: "accepted", coreMessageId: `msg-a-${i}` });
+    store.markDeliveryResult({ deliveryUid: roundB[0].delivery_uid, outcome: "busy", coreMessageId: "msg-b-1", error: "delivery_busy" });
+  }
+
+  // Verify targetB still has exactly 1 pending delivery across all 6 ticks, while all 6 events are retained in event_records
+  assert.equal(store.getDeliveryHealth(sub.subscription_id).pending_deliveries, 1);
+  assert.equal(store.listRecentEvents(identityKey(OWNER), sub.subscription_id, { limit: 10 }).events.length, 6);
+
+  // TargetB finally comes back online -> receives ONLY 1 timer delivery (not 6!)
+  advance(120000);
+  const resumed = store.claimReadyDeliveries({ nowMs: now(), limit: 16 });
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0].delivery_uid, delB.delivery_uid);
+  store.markDeliveryResult({ deliveryUid: resumed[0].delivery_uid, outcome: "accepted", coreMessageId: "msg-b-1" });
+  assert.equal(store.getDeliveryHealth(sub.subscription_id).pending_deliveries, 0);
+
+  // Next tick 7 delivers normally to both targets again
+  advance(1800000);
+  const tick7 = store.recordMatchedEventsAndAdvanceCursor({
+    subscriptionId: sub.subscription_id,
+    expectedRevision: sub.revision,
+    events: [{ id: "timer:t7", topic: "timer.fired", title: "巡查 T7", summary: "T7" }],
+    nextCursor: { last_scheduled_at_ms: now() },
+    nextPollAt: now() + 1800000,
+    maxPendingPerSub: 2,
+  });
+  assert.equal(tick7.deliveries, 2);
+  assert.equal(tick7.coalesced_pending, 0);
+
+  // Finite-TTL edge case: an expired-but-unclaimed tick must NOT suppress the next fresh tick
+  const ttlSub = store.createSubscription({
+    owner: OWNER,
+    provider: "timer",
+    source: { kind: "interval", every_sec: 6 },
+    sourceKey: "timer:interval:6s",
+    alias: "短TTL定时",
+    match: {},
+    targets: [targetB],
+    deliveryPolicy: "next_model_boundary",
+    coalesceMs: 0,
+    misfirePolicy: "skip",
+    ttlMs: 5000,
+    pollIntervalMs: 6000,
+  });
+  const firstTtl = store.recordMatchedEventsAndAdvanceCursor({
+    subscriptionId: ttlSub.subscription_id,
+    expectedRevision: ttlSub.revision,
+    events: [{ id: "timer:ttl:1", topic: "timer.fired", title: "TTL 1", summary: "1" }],
+    maxPendingPerSub: 1,
+  });
+  assert.equal(firstTtl.deliveries, 1);
+  // Advance 6s (> 5s TTL) WITHOUT claiming firstTtl yet -> second tick must still enqueue a fresh delivery
+  advance(6000);
+  const secondTtl = store.recordMatchedEventsAndAdvanceCursor({
+    subscriptionId: ttlSub.subscription_id,
+    expectedRevision: ttlSub.revision,
+    events: [{ id: "timer:ttl:2", topic: "timer.fired", title: "TTL 2", summary: "2" }],
+    maxPendingPerSub: 1,
+  });
+  assert.equal(secondTtl.recorded, 1);
+  assert.equal(secondTtl.deliveries, 1);
+  assert.equal(secondTtl.coalesced_pending, 0);
+  const claimedTtl = store.claimReadyDeliveries({ nowMs: now(), limit: 16 }).filter(row => row.subscription_id === ttlSub.subscription_id);
+  assert.equal(claimedTtl.length, 1);
+  assert.equal(claimedTtl[0].event.external_event_id, "timer:ttl:2");
+
+  // Non-timer subscriptions (e.g. github) must NEVER drop deliveries when a target has a pending delivery
+  const ghSub = store.createSubscription({
+    owner: OWNER,
+    provider: "github",
+    source: { repo: "owner/repo", watch: ["issues"] },
+    sourceKey: "github:owner/repo",
+    alias: "仓库监控",
+    match: {},
+    targets: [targetB],
+    deliveryPolicy: "when_idle",
+    coalesceMs: 0,
+    pollIntervalMs: 60000,
+  });
+  store.recordMatchedEventsAndAdvanceCursor({
+    subscriptionId: ghSub.subscription_id,
+    expectedRevision: ghSub.revision,
+    events: [{ id: "gh:1", topic: "github.issue", title: "Issue 1", summary: "1" }],
+  });
+  const gh1 = store.claimReadyDeliveries({ nowMs: now(), limit: 16 }).filter(row => row.subscription_id === ghSub.subscription_id);
+  assert.equal(gh1.length, 1);
+  store.markDeliveryResult({ deliveryUid: gh1[0].delivery_uid, outcome: "busy", coreMessageId: "gh-msg-1" });
+  const gh2 = store.recordMatchedEventsAndAdvanceCursor({
+    subscriptionId: ghSub.subscription_id,
+    expectedRevision: ghSub.revision,
+    events: [{ id: "gh:2", topic: "github.issue", title: "Issue 2", summary: "2" }],
+  });
+  assert.equal(gh2.deliveries, 1);
+  assert.equal(store.getDeliveryHealth(ghSub.subscription_id).pending_deliveries, 2);
+});

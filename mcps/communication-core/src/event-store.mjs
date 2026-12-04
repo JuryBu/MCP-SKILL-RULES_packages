@@ -430,8 +430,57 @@ export class EventStore {
         ids.add(event.id);
         return true;
       });
+      const coalesceRecurringTimer = sub.provider === "timer" && sub.source?.kind !== "once";
+      if (coalesceRecurringTimer && sub.notify_mode !== "silent" && fresh.length) {
+        this.#sql(`UPDATE event_deliveries SET status='expired',last_error='expired',updated_at=?
+          WHERE subscription_id=? AND status IN ('pending','coalescing') AND expires_at IS NOT NULL
+          AND expires_at<=? AND batch_key IS NULL`).run(timestamp, subscriptionId, nowMs);
+      }
+      const busyTargets = coalesceRecurringTimer && sub.notify_mode !== "silent" && fresh.length
+        ? new Set(this.#sql(`SELECT DISTINCT target_key FROM event_deliveries
+          WHERE subscription_id=? AND (
+            status='delivering'
+            OR (status IN ('pending','coalescing') AND (expires_at IS NULL OR expires_at>?))
+          )`).all(subscriptionId, nowMs).map(row => row.target_key))
+        : null;
+      const eligibleTimerTargets = busyTargets
+        ? sub.targets.filter(target => !busyTargets.has(targetKey(target)))
+        : null;
       let regularCount = sub.notify_mode === "silent" ? 0 : fresh.length;
       let overflow = 0;
+      let deliveryCount = 0;
+      let coalescedPending = 0;
+      if (coalesceRecurringTimer) {
+        if (regularCount && eligibleTimerTargets.length) {
+          const maxPending = Math.min(this.#maxPending, maxPendingPerSub ?? this.#maxPending);
+          const { count } = this.#sql(`SELECT count(*) AS count FROM event_deliveries
+            WHERE subscription_id=? AND status IN ('pending','coalescing','delivering')`).get(subscriptionId);
+          if (count + eligibleTimerTargets.length > maxPending) {
+            throw new CoreError("event_backpressure", "订阅待发积压已满，保留原事件和游标");
+          }
+        }
+        const deliverIndex = regularCount && eligibleTimerTargets.length ? fresh.length - 1 : -1;
+        const eventIds = fresh.map((event, index) => {
+          const targets = index === deliverIndex ? eligibleTimerTargets : [];
+          deliveryCount += targets.length;
+          return this.#insertEvent(sub, event, timestamp, nowMs, targets.length > 0, targets);
+        });
+        coalescedPending = regularCount ? Math.max(0, fresh.length * sub.targets.length - deliveryCount) : 0;
+        const pollAt = nextPollAt == null ? null : requireInteger(nextPollAt, "下次轮询时间", 0);
+        this.#sql(`UPDATE event_subscriptions SET cursor_json=coalesce(?,cursor_json),
+          match_state_json=coalesce(?,match_state_json),next_poll_at=coalesce(?,next_poll_at),
+          last_poll_at=coalesce(?,last_poll_at),last_event_at=coalesce(?,last_event_at),
+          consecutive_errors=0,last_error=NULL,trigger_count=trigger_count+?,updated_at=? WHERE subscription_id=?`).run(
+          cursorJson, nextMatchJson, pollAt, pollAt === null ? null : nowMs, fresh.length ? nowMs : null,
+          fresh.length, timestamp, subscriptionId,
+        );
+        if (pollState !== undefined) this.#putPollState(sub.source_key, sub.provider, pollState, nowMs);
+        if (eventIds.length) this.#prune(subscriptionId);
+        return {
+          stale: false, recorded: fresh.length, deliveries: deliveryCount,
+          overflow: 0, coalesced_pending: coalescedPending, event_uids: eventIds,
+        };
+      }
       if (regularCount) {
         const maxPending = Math.min(this.#maxPending, maxPendingPerSub ?? this.#maxPending);
         const { count } = this.#sql(`SELECT count(*) AS count FROM event_deliveries
@@ -468,7 +517,7 @@ export class EventStore {
     });
   }
 
-  #insertEvent(sub, event, timestamp, nowMs, deliver) {
+  #insertEvent(sub, event, timestamp, nowMs, deliver, targetsOverride = null) {
     const eventUid = makeId("evt-");
     this.#sql(`INSERT INTO event_records(event_uid,subscription_id,external_event_id,topic,title,summary,
       payload_json,trace_id,hop_count,occurred_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(
@@ -480,7 +529,8 @@ export class EventStore {
         target_json,delivery_policy,status,window_ms,next_retry_at,expires_at,created_at,updated_at)
         VALUES(?,?,?,?,?,?,'coalescing',?,?,?,?,?)`);
       const windowMs = newDeliveryDelay(sub);
-      for (const target of sub.targets) {
+      const targets = targetsOverride ?? sub.targets;
+      for (const target of targets) {
         inserted.run(makeId("evd-"), sub.subscription_id, eventUid, targetKey(target), encoded(target, "事件目标"),
           sub.delivery_policy, windowMs, nowMs + windowMs, sub.ttl_ms === null ? null : nowMs + sub.ttl_ms, timestamp, timestamp);
       }
