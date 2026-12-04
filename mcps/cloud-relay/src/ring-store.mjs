@@ -69,6 +69,7 @@ export class RelayRingStore {
         dedupe_key TEXT NOT NULL,
         from_peer TEXT NOT NULL,
         target_entity TEXT NOT NULL,
+        logical_entity TEXT NOT NULL DEFAULT '',
         origin_kind TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL,
         bucket_id INTEGER NOT NULL,
@@ -118,7 +119,62 @@ export class RelayRingStore {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS conversation_prefs (
+        entity_id TEXT PRIMARY KEY,
+        read_cursor_seq INTEGER NOT NULL DEFAULT 0,
+        muted INTEGER NOT NULL DEFAULT 0,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS upload_cache_entries (
+        file_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        last_used_ms INTEGER NOT NULL,
+        pin_until_ms INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_upload_cache_lru
+        ON upload_cache_entries (last_used_ms ASC);
+
+      CREATE TABLE IF NOT EXISTS bundle_cache_entries (
+        cache_key TEXT PRIMARY KEY,
+        dir_path TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        last_used_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_bundle_cache_lru
+        ON bundle_cache_entries (last_used_ms ASC);
+
+      CREATE TABLE IF NOT EXISTS outbound_receipts (
+        delivery_id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL,
+        receipt_id TEXT NOT NULL,
+        persisted_at TEXT NOT NULL,
+        route_key TEXT,
+        receipt_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_outbound_receipts_created
+        ON outbound_receipts (created_at_ms ASC);
     `);
+
+    // Safe migration for pre-v1.1 SQLite databases lacking logical_entity column.
+    const cols = this.#db.prepare("PRAGMA table_info(envelopes)").all();
+    if (!cols.some((c) => c.name === "logical_entity")) {
+      this.#db.exec("ALTER TABLE envelopes ADD COLUMN logical_entity TEXT NOT NULL DEFAULT ''");
+    }
+    this.#db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_envelopes_logical_cursor ON envelopes (logical_entity, local_cursor_seq)"
+    );
   }
 
   #prepareStatements() {
@@ -135,11 +191,14 @@ export class RelayRingStore {
       maxCursor: this.#db.prepare("SELECT COALESCE(MAX(local_cursor_seq), 0) AS max_seq FROM envelopes"),
       insertEnv: this.#db.prepare(`
         INSERT INTO envelopes (
-          msg_id, dedupe_key, from_peer, target_entity, origin_kind,
+          msg_id, dedupe_key, from_peer, target_entity, logical_entity, origin_kind,
           created_at_ms, bucket_id, plain_sha256, item_digest_blob,
           raw_envelope_json, byte_size, local_cursor_seq, inserted_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
+      updateLogicalEntity: this.#db.prepare(
+        "UPDATE envelopes SET logical_entity = ? WHERE msg_id = ?"
+      ),
       getStats: this.#db.prepare(
         "SELECT COUNT(*) AS count, COALESCE(SUM(byte_size), 0) AS total_bytes, COALESCE(MAX(local_cursor_seq), 0) AS max_cursor FROM envelopes"
       ),
@@ -182,6 +241,67 @@ export class RelayRingStore {
       listTombstones: this.#db.prepare(
         "SELECT kind, target_id, deleted_at_ms FROM tombstones ORDER BY kind ASC, target_id ASC"
       ),
+      getConvPref: this.#db.prepare(
+        "SELECT entity_id, read_cursor_seq, muted, pinned, updated_at_ms FROM conversation_prefs WHERE entity_id = ?"
+      ),
+      listConvPrefs: this.#db.prepare(
+        "SELECT entity_id, read_cursor_seq, muted, pinned, updated_at_ms FROM conversation_prefs ORDER BY pinned DESC, updated_at_ms DESC"
+      ),
+      upsertConvPref: this.#db.prepare(`
+        INSERT INTO conversation_prefs (entity_id, read_cursor_seq, muted, pinned, updated_at_ms)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(entity_id) DO UPDATE SET
+          read_cursor_seq = MAX(conversation_prefs.read_cursor_seq, excluded.read_cursor_seq),
+          muted = excluded.muted,
+          pinned = excluded.pinned,
+          updated_at_ms = MAX(conversation_prefs.updated_at_ms, excluded.updated_at_ms)
+      `),
+      upsertUploadEntry: this.#db.prepare(`
+        INSERT INTO upload_cache_entries (
+          file_id, name, mime_type, bytes, sha256, file_path, created_at_ms, last_used_ms, pin_until_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(file_id) DO UPDATE SET
+          name = excluded.name,
+          mime_type = excluded.mime_type,
+          bytes = excluded.bytes,
+          sha256 = excluded.sha256,
+          file_path = excluded.file_path,
+          last_used_ms = MAX(upload_cache_entries.last_used_ms, excluded.last_used_ms),
+          pin_until_ms = MAX(upload_cache_entries.pin_until_ms, excluded.pin_until_ms)
+      `),
+      getUploadEntry: this.#db.prepare("SELECT * FROM upload_cache_entries WHERE file_id = ?"),
+      touchUploadEntry: this.#db.prepare(
+        "UPDATE upload_cache_entries SET last_used_ms = ?, pin_until_ms = MAX(pin_until_ms, ?) WHERE file_id = ?"
+      ),
+      deleteUploadEntry: this.#db.prepare("DELETE FROM upload_cache_entries WHERE file_id = ?"),
+      listUploadEntries: this.#db.prepare("SELECT * FROM upload_cache_entries ORDER BY last_used_ms ASC"),
+      clearUploadEntries: this.#db.prepare("DELETE FROM upload_cache_entries"),
+      upsertBundleEntry: this.#db.prepare(`
+        INSERT INTO bundle_cache_entries (cache_key, dir_path, bytes, last_used_ms)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(cache_key) DO UPDATE SET
+          dir_path = excluded.dir_path,
+          bytes = excluded.bytes,
+          last_used_ms = MAX(bundle_cache_entries.last_used_ms, excluded.last_used_ms)
+      `),
+      getBundleEntry: this.#db.prepare("SELECT * FROM bundle_cache_entries WHERE cache_key = ?"),
+      touchBundleEntry: this.#db.prepare("UPDATE bundle_cache_entries SET last_used_ms = ? WHERE cache_key = ?"),
+      deleteBundleEntry: this.#db.prepare("DELETE FROM bundle_cache_entries WHERE cache_key = ?"),
+      listBundleEntries: this.#db.prepare("SELECT * FROM bundle_cache_entries ORDER BY last_used_ms ASC"),
+      clearBundleEntries: this.#db.prepare("DELETE FROM bundle_cache_entries"),
+      getOutboundReceipt: this.#db.prepare("SELECT receipt_json FROM outbound_receipts WHERE delivery_id = ?"),
+      upsertOutboundReceipt: this.#db.prepare(`
+        INSERT INTO outbound_receipts (
+          delivery_id, message_id, receipt_id, persisted_at, route_key, receipt_json, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(delivery_id) DO NOTHING
+      `),
+      countOutboundReceipts: this.#db.prepare("SELECT COUNT(*) AS c FROM outbound_receipts"),
+      pruneOldOutboundReceipts: this.#db.prepare(`
+        DELETE FROM outbound_receipts WHERE delivery_id IN (
+          SELECT delivery_id FROM outbound_receipts ORDER BY created_at_ms ASC LIMIT ?
+        )
+      `),
     };
   }
 
@@ -217,11 +337,15 @@ export class RelayRingStore {
     return Boolean(this.#stmts.isTombstoned.get(String(msgId ?? ""), String(targetEntity ?? "")));
   }
 
-  putEnvelope(envelope, nowMs = Date.now()) {
+  putEnvelope(envelope, nowMs = Date.now(), options = {}) {
     this.#assertOpen();
     if (!envelope || typeof envelope !== "object" || !envelope.msg_id) {
       throw createRelayError("ENVELOPE_INVALID", "Envelope with msg_id is required");
     }
+    const resolvedLogicalEntity =
+      typeof options?.logicalEntity === "string" && options.logicalEntity.trim()
+        ? options.logicalEntity.trim()
+        : envelope.target_entity ?? "";
 
     return this.#withTransaction(() => {
       if (this.#stmts.isTombstoned.get(envelope.msg_id, envelope.target_entity ?? "")) {
@@ -230,6 +354,9 @@ export class RelayRingStore {
 
       const existingById = this.#stmts.getEnvById.get(envelope.msg_id);
       if (existingById) {
+        if (resolvedLogicalEntity && existingById.logical_entity !== resolvedLogicalEntity) {
+          this.#stmts.updateLogicalEntity.run(resolvedLogicalEntity, envelope.msg_id);
+        }
         return {
           status: "DUPLICATE",
           inserted: false,
@@ -262,6 +389,7 @@ export class RelayRingStore {
         envelope.dedupe_key ?? envelope.msg_id,
         envelope.from_peer ?? "",
         envelope.target_entity ?? "",
+        resolvedLogicalEntity,
         envelope.origin_kind ?? "agent_peer",
         createdAtMs,
         bucketId,
@@ -282,6 +410,12 @@ export class RelayRingStore {
         envelope,
       };
     });
+  }
+
+  setLogicalEntity(msgId, logicalEntity) {
+    this.#assertOpen();
+    if (!msgId || typeof logicalEntity !== "string" || !logicalEntity.trim()) return;
+    this.#stmts.updateLogicalEntity.run(logicalEntity.trim(), String(msgId));
   }
 
   prune(nowMs = Date.now()) {
@@ -360,38 +494,358 @@ export class RelayRingStore {
     return results;
   }
 
-  listEnvelopes({ targetEntity = null, sinceCursor = 0, limit = 50, order = "asc" } = {}) {
+  listEnvelopes({
+    targetEntity = null,
+    matchLogicalEntity = false,
+    excludeSystemControl = false,
+    sinceCursor = 0,
+    beforeCursor = null,
+    limit = 50,
+    order = "asc",
+    latest = false,
+  } = {}) {
     this.#assertOpen();
     const safeLimit = Math.max(1, Math.min(500, Number(limit) || 50));
-    const safeCursor = Math.max(0, Number(sinceCursor) || 0);
-    const dir = order === "desc" ? "DESC" : "ASC";
+    const safeSince = Math.max(0, Number(sinceCursor) || 0);
+    const hasBefore = beforeCursor !== null && beforeCursor !== undefined && Number(beforeCursor) > 0;
+    const safeBefore = hasBefore ? Math.floor(Number(beforeCursor)) : null;
 
-    let rows;
+    const where = ["local_cursor_seq > ?"];
+    const params = [safeSince];
+    if (excludeSystemControl) {
+      where.push("origin_kind != 'system_control'");
+      where.push("target_entity != 'L_catlink_rpc'");
+    }
     if (targetEntity) {
-      const stmt = this.#db.prepare(`
-        SELECT raw_envelope_json, local_cursor_seq, bucket_id
-        FROM envelopes
-        WHERE target_entity = ? AND local_cursor_seq > ?
-        ORDER BY local_cursor_seq ${dir}
-        LIMIT ?
-      `);
-      rows = stmt.all(targetEntity, safeCursor, safeLimit);
-    } else {
-      const stmt = this.#db.prepare(`
-        SELECT raw_envelope_json, local_cursor_seq, bucket_id
-        FROM envelopes
-        WHERE local_cursor_seq > ?
-        ORDER BY local_cursor_seq ${dir}
-        LIMIT ?
-      `);
-      rows = stmt.all(safeCursor, safeLimit);
+      if (matchLogicalEntity) {
+        where.push("(target_entity = ? OR logical_entity = ?)");
+        params.push(targetEntity, targetEntity);
+      } else {
+        where.push("target_entity = ?");
+        params.push(targetEntity);
+      }
+    }
+    if (safeBefore !== null) {
+      where.push("local_cursor_seq < ?");
+      params.push(safeBefore);
+    }
+
+    const fetchDesc = order === "desc" || hasBefore || Boolean(latest);
+    const sql = `
+      SELECT raw_envelope_json, local_cursor_seq, bucket_id, logical_entity
+      FROM envelopes
+      WHERE ${where.join(" AND ")}
+      ORDER BY local_cursor_seq ${fetchDesc ? "DESC" : "ASC"}
+      LIMIT ?
+    `;
+    let rows = this.#db.prepare(sql).all(...params, safeLimit);
+    if (fetchDesc && order !== "desc") {
+      rows = rows.reverse();
     }
 
     return rows.map((row) => ({
       envelope: JSON.parse(row.raw_envelope_json),
       localCursorSeq: Number(row.local_cursor_seq),
       bucketId: Number(row.bucket_id),
+      logicalEntity: row.logical_entity || null,
     }));
+  }
+
+  hasOlderEnvelopes({
+    targetEntity = null,
+    matchLogicalEntity = false,
+    excludeSystemControl = false,
+    beforeCursor = 0,
+  } = {}) {
+    this.#assertOpen();
+    const safeBefore = Math.max(0, Math.floor(Number(beforeCursor) || 0));
+    if (safeBefore <= 1) return false;
+    const where = ["local_cursor_seq < ?"];
+    const params = [safeBefore];
+    if (excludeSystemControl) {
+      where.push("origin_kind != 'system_control'");
+      where.push("target_entity != 'L_catlink_rpc'");
+    }
+    if (targetEntity) {
+      if (matchLogicalEntity) {
+        where.push("(target_entity = ? OR logical_entity = ?)");
+        params.push(targetEntity, targetEntity);
+      } else {
+        where.push("target_entity = ?");
+        params.push(targetEntity);
+      }
+    }
+    const row = this.#db.prepare(`SELECT 1 AS hit FROM envelopes WHERE ${where.join(" AND ")} LIMIT 1`).get(...params);
+    return Boolean(row);
+  }
+
+  getConversationPref(entityId) {
+    this.#assertOpen();
+    const row = this.#stmts.getConvPref.get(String(entityId ?? ""));
+    if (!row) {
+      return {
+        entity_id: String(entityId ?? ""),
+        read_cursor_seq: 0,
+        muted: false,
+        pinned: false,
+        updated_at_ms: 0,
+      };
+    }
+    return {
+      entity_id: row.entity_id,
+      read_cursor_seq: Number(row.read_cursor_seq),
+      muted: Boolean(row.muted),
+      pinned: Boolean(row.pinned),
+      updated_at_ms: Number(row.updated_at_ms),
+    };
+  }
+
+  listConversationPrefs() {
+    this.#assertOpen();
+    return this.#stmts.listConvPrefs.all().map((row) => ({
+      entity_id: row.entity_id,
+      read_cursor_seq: Number(row.read_cursor_seq),
+      muted: Boolean(row.muted),
+      pinned: Boolean(row.pinned),
+      updated_at_ms: Number(row.updated_at_ms),
+    }));
+  }
+
+  upsertConversationPref(entityId, patch = {}, nowMs = Date.now()) {
+    this.#assertOpen();
+    const id = String(entityId ?? "").trim();
+    if (!id) {
+      throw createRelayError("ENTITY_ID_REQUIRED", "entity_id is required");
+    }
+    return this.#withTransaction(() => {
+      const existing = this.getConversationPref(id);
+      const rawRead = Number(patch.readCursorSeq ?? patch.read_cursor_seq);
+      const nextRead = Math.max(
+        existing.read_cursor_seq,
+        Number.isFinite(rawRead) && rawRead > 0 ? Math.floor(rawRead) : 0
+      );
+      const rawTs = Number(patch.updatedAtMs ?? patch.updated_at_ms);
+      const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.floor(Number(nowMs)) : Date.now();
+      const incomingTs = Number.isFinite(rawTs) && rawTs > 0 ? Math.floor(rawTs) : safeNow;
+      const allowLwwOverwrite = incomingTs >= existing.updated_at_ms;
+      const nextMuted =
+        allowLwwOverwrite && typeof patch.muted === "boolean" ? patch.muted : existing.muted;
+      const nextPinned =
+        allowLwwOverwrite && typeof patch.pinned === "boolean" ? patch.pinned : existing.pinned;
+      const updatedAtMs = Math.max(existing.updated_at_ms, incomingTs);
+      this.#stmts.upsertConvPref.run(id, nextRead, nextMuted ? 1 : 0, nextPinned ? 1 : 0, updatedAtMs);
+      return this.getConversationPref(id);
+    });
+  }
+
+  listEntitySummaries({ ownerEntity = "P_owner" } = {}) {
+    this.#assertOpen();
+    const rows = this.#db.prepare(`
+      SELECT
+        COALESCE(NULLIF(e.logical_entity, ''), e.target_entity) AS entity_id,
+        COUNT(*) AS total_count,
+        MAX(e.local_cursor_seq) AS max_cursor_seq,
+        MAX(e.created_at_ms) AS last_created_at_ms,
+        COALESCE(p.read_cursor_seq, 0) AS read_cursor_seq,
+        COALESCE(p.muted, 0) AS muted,
+        COALESCE(p.pinned, 0) AS pinned,
+        SUM(
+          CASE
+            WHEN e.local_cursor_seq > COALESCE(p.read_cursor_seq, 0) AND e.origin_kind != 'human_owner'
+            THEN 1 ELSE 0
+          END
+        ) AS unread_count
+      FROM envelopes e
+      LEFT JOIN conversation_prefs p
+        ON p.entity_id = COALESCE(NULLIF(e.logical_entity, ''), e.target_entity)
+      WHERE e.origin_kind != 'system_control'
+        AND e.target_entity != 'L_catlink_rpc'
+      GROUP BY COALESCE(NULLIF(e.logical_entity, ''), e.target_entity)
+      ORDER BY COALESCE(p.pinned, 0) DESC, MAX(e.created_at_ms) DESC
+    `).all();
+    const getLastByCursor = this.#db.prepare(
+      "SELECT raw_envelope_json, local_cursor_seq FROM envelopes WHERE local_cursor_seq = ? LIMIT 1"
+    );
+    const out = rows.map((r) => {
+      const lastRow = getLastByCursor.get(Number(r.max_cursor_seq));
+      return {
+        entity_id: r.entity_id,
+        total_count: Number(r.total_count),
+        max_cursor_seq: Number(r.max_cursor_seq),
+        last_created_at_ms: Number(r.last_created_at_ms),
+        read_cursor_seq: Number(r.read_cursor_seq),
+        muted: Boolean(r.muted),
+        pinned: Boolean(r.pinned),
+        unread_count: Number(r.unread_count ?? 0),
+        last_envelope: lastRow ? JSON.parse(lastRow.raw_envelope_json) : null,
+      };
+    });
+
+    // Aggregate unified owner:inbox summary over all non-control P_owner notifications,
+    // strictly joining against conversation_prefs['owner:inbox'] so mark-read always clears the badge.
+    if (ownerEntity) {
+      const inboxRow = this.#db.prepare(`
+        SELECT
+          COUNT(*) AS total_count,
+          COALESCE(MAX(e.local_cursor_seq), 0) AS max_cursor_seq,
+          COALESCE(MAX(e.created_at_ms), 0) AS last_created_at_ms,
+          COALESCE(p.read_cursor_seq, 0) AS read_cursor_seq,
+          COALESCE(p.muted, 0) AS muted,
+          COALESCE(p.pinned, 1) AS pinned,
+          SUM(
+            CASE
+              WHEN e.local_cursor_seq > COALESCE(p.read_cursor_seq, 0) AND e.origin_kind != 'human_owner'
+              THEN 1 ELSE 0
+            END
+          ) AS unread_count
+        FROM envelopes e
+        LEFT JOIN conversation_prefs p ON p.entity_id = 'owner:inbox'
+        WHERE e.target_entity = ?
+          AND e.origin_kind != 'system_control'
+      `).get(ownerEntity);
+      if (inboxRow && Number(inboxRow.total_count) > 0) {
+        const lastRow = getLastByCursor.get(Number(inboxRow.max_cursor_seq));
+        const inboxSummary = {
+          entity_id: "owner:inbox",
+          total_count: Number(inboxRow.total_count),
+          max_cursor_seq: Number(inboxRow.max_cursor_seq),
+          last_created_at_ms: Number(inboxRow.last_created_at_ms),
+          read_cursor_seq: Number(inboxRow.read_cursor_seq),
+          muted: Boolean(inboxRow.muted),
+          pinned: Boolean(inboxRow.pinned),
+          unread_count: Number(inboxRow.unread_count ?? 0),
+          last_envelope: lastRow ? JSON.parse(lastRow.raw_envelope_json) : null,
+        };
+        const existingIdx = out.findIndex((item) => item.entity_id === "owner:inbox");
+        if (existingIdx >= 0) out[existingIdx] = inboxSummary;
+        else out.unshift(inboxSummary);
+      }
+    }
+
+    return out;
+  }
+
+  upsertUploadCacheEntry(entry) {
+    this.#assertOpen();
+    this.#stmts.upsertUploadEntry.run(
+      entry.file_id,
+      entry.name,
+      entry.mime_type,
+      Number(entry.bytes),
+      entry.sha256,
+      entry.filePath,
+      Number(entry.created_at_ms ?? Date.now()),
+      Number(entry.lastUsedMs ?? Date.now()),
+      Number(entry.pinUntilMs ?? 0)
+    );
+  }
+
+  getUploadCacheEntry(fileId) {
+    this.#assertOpen();
+    const row = this.#stmts.getUploadEntry.get(String(fileId ?? ""));
+    if (!row) return null;
+    return {
+      file_id: row.file_id,
+      name: row.name,
+      mime_type: row.mime_type,
+      bytes: Number(row.bytes),
+      sha256: row.sha256,
+      filePath: row.file_path,
+      created_at_ms: Number(row.created_at_ms),
+      lastUsedMs: Number(row.last_used_ms),
+      pinUntilMs: Number(row.pin_until_ms ?? 0),
+    };
+  }
+
+  touchUploadCacheEntry(fileId, lastUsedMs = Date.now(), pinUntilMs = 0) {
+    this.#assertOpen();
+    this.#stmts.touchUploadEntry.run(Number(lastUsedMs), Number(pinUntilMs), String(fileId));
+  }
+
+  deleteUploadCacheEntry(fileId) {
+    this.#assertOpen();
+    this.#stmts.deleteUploadEntry.run(String(fileId));
+  }
+
+  listUploadCacheEntries() {
+    this.#assertOpen();
+    return this.#stmts.listUploadEntries.all().map((row) => ({
+      file_id: row.file_id,
+      name: row.name,
+      mime_type: row.mime_type,
+      bytes: Number(row.bytes),
+      sha256: row.sha256,
+      filePath: row.file_path,
+      created_at_ms: Number(row.created_at_ms),
+      lastUsedMs: Number(row.last_used_ms),
+      pinUntilMs: Number(row.pin_until_ms ?? 0),
+    }));
+  }
+
+  clearUploadCacheEntries() {
+    this.#assertOpen();
+    this.#stmts.clearUploadEntries.run();
+  }
+
+  upsertBundleCacheEntry(cacheKey, dirPath, bytes, lastUsedMs = Date.now()) {
+    this.#assertOpen();
+    this.#stmts.upsertBundleEntry.run(String(cacheKey), String(dirPath), Number(bytes), Number(lastUsedMs));
+  }
+
+  touchBundleCacheEntry(cacheKey, lastUsedMs = Date.now()) {
+    this.#assertOpen();
+    this.#stmts.touchBundleEntry.run(Number(lastUsedMs), String(cacheKey));
+  }
+
+  deleteBundleCacheEntry(cacheKey) {
+    this.#assertOpen();
+    this.#stmts.deleteBundleEntry.run(String(cacheKey));
+  }
+
+  listBundleCacheEntries() {
+    this.#assertOpen();
+    return this.#stmts.listBundleEntries.all().map((row) => ({
+      cacheKey: row.cache_key,
+      dir: row.dir_path,
+      bytes: Number(row.bytes),
+      lastUsedMs: Number(row.last_used_ms),
+    }));
+  }
+
+  clearBundleCacheEntries() {
+    this.#assertOpen();
+    this.#stmts.clearBundleEntries.run();
+  }
+
+  getOutboundReceipt(deliveryId) {
+    this.#assertOpen();
+    const row = this.#stmts.getOutboundReceipt.get(String(deliveryId ?? ""));
+    if (!row) return null;
+    try {
+      return JSON.parse(row.receipt_json);
+    } catch {
+      return null;
+    }
+  }
+
+  saveOutboundReceipt(deliveryId, receiptObj, { routeKey = null, maxEntries = 4096 } = {}) {
+    this.#assertOpen();
+    return this.#withTransaction(() => {
+      this.#stmts.upsertOutboundReceipt.run(
+        String(deliveryId),
+        String(receiptObj.message_id ?? ""),
+        String(receiptObj.receipt_id ?? ""),
+        String(receiptObj.persisted_at ?? new Date().toISOString()),
+        routeKey ? String(routeKey) : null,
+        JSON.stringify(receiptObj),
+        Date.now()
+      );
+      const total = Number(this.#stmts.countOutboundReceipts.get()?.c ?? 0);
+      if (total > maxEntries) {
+        this.#stmts.pruneOldOutboundReceipts.run(total - Math.floor(maxEntries * 0.75));
+      }
+      return receiptObj;
+    });
   }
 
   upsertStateTrack(update) {

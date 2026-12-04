@@ -1,0 +1,650 @@
+import crypto from "node:crypto";
+import zlib from "node:zlib";
+import { promisify } from "node:util";
+import { ORIGIN_KINDS, createRelayError, encodeJsonFrame, FRAME_TYPES, WIRE_PREFACE } from "./protocol.mjs";
+import {
+  buildEnvelopeAad,
+  computeAuthHmac,
+  deriveEntityAeadKey,
+  sha256Hex,
+} from "./crypto.mjs";
+
+const deflateAsync = promisify(zlib.deflate);
+const inflateAsync = promisify(zlib.inflate);
+
+export const CATLINK_RPC_ENTITY = "L_catlink_rpc";
+export const CATLINK_OWNER_ENTITY = "P_owner";
+export const CATLINK_OP_RPC_REQ = "catlink_rpc";
+export const CATLINK_OP_RPC_RES = "catlink_rpc_reply";
+export const CATLINK_OP_READ_SYNC = "catlink_read_sync";
+export const CATLINK_OP_PREF_SYNC = "catlink_pref_sync";
+
+const MAX_RPC_RESPONSE_RAW_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
+const MAX_RPC_BASE64_CHARS = Math.ceil((MAX_RPC_RESPONSE_RAW_BYTES * 4) / 3) + 64;
+const RPC_COMPRESS_THRESHOLD_BYTES = 16 * 1024; // 16 KiB
+const RPC_TIMESTAMP_WINDOW_MS = 5 * 60 * 1000; // ±5 minutes
+const RPC_REPLAY_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const MAX_SEEN_RPC_IDS = 4096;
+
+function timingSafeHexEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length === 0 || a.length !== b.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+/**
+ * Deterministic canonical JSON serializer (recursively sorts object keys)
+ * so cross-platform clients (Node / Kotlin / Rust) produce identical payload hashes.
+ */
+export function canonicalJson(value) {
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const keys = Object.keys(value)
+    .filter((k) => value[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
+}
+
+/** Legacy v1 token proof (retained for golden-vector backwards compatibility). */
+export function computeRpcTokenProof(authToken, reqId) {
+  return crypto
+    .createHmac("sha256", Buffer.from(String(authToken), "utf8"))
+    .update(`catlink-rpc-v1|${String(reqId)}`, "utf8")
+    .digest("hex");
+}
+
+/**
+ * Hardened v2 RPC token proof binding request ID, timestamp, method, path,
+ * and canonical digest of (query, body, reply_entity) against tampering & replay.
+ */
+export function computeRpcTokenProofV2(
+  authToken,
+  { reqId, tsMs, method = "GET", path = "/", query = {}, body = null, replyEntity = CATLINK_OWNER_ENTITY }
+) {
+  const payloadDigest = sha256Hex(
+    Buffer.from(
+      canonicalJson({
+        query: query && typeof query === "object" ? query : {},
+        body: body ?? null,
+        reply_entity: String(replyEntity || CATLINK_OWNER_ENTITY),
+      }),
+      "utf8"
+    )
+  );
+  const material = `catlink-rpc-v2|${String(reqId)}|${Number(tsMs)}|${String(method).toUpperCase()}|${String(path)}|${payloadDigest}`;
+  return crypto
+    .createHmac("sha256", Buffer.from(String(authToken), "utf8"))
+    .update(material, "utf8")
+    .digest("hex");
+}
+
+export function computeSyncProof(authToken, op, entityId, versionToken) {
+  return crypto
+    .createHmac("sha256", Buffer.from(String(authToken), "utf8"))
+    .update(`catlink-sync-v1|${String(op)}|${String(entityId)}|${String(versionToken)}`, "utf8")
+    .digest("hex");
+}
+
+/**
+ * Strict allowlist for remote 5G RPC routes.
+ * Explicitly excludes /internal/*, /api/v1/pairing/*, /api/v1/bundles/download,
+ * and host-admin topology/webhook/tombstone/pin mutations.
+ */
+export function isAllowedRemoteRpcRoute(method, reqPath) {
+  const m = String(method ?? "").toUpperCase();
+  const pathname = String(reqPath ?? "").split("?")[0];
+  if (!pathname.startsWith("/api/v1/")) return false;
+  if (pathname.startsWith("/api/v1/pairing")) return false;
+  if (pathname === "/api/v1/bundles/download") return false;
+
+  if (m === "GET") {
+    if (
+      pathname === "/api/v1/health" ||
+      pathname === "/api/v1/status" ||
+      pathname === "/api/v1/nodes" ||
+      pathname === "/api/v1/contacts" ||
+      pathname === "/api/v1/directory" ||
+      pathname === "/api/v1/messages" ||
+      pathname === "/api/v1/conversations/state" ||
+      pathname === "/api/v1/storage/stats"
+    ) {
+      return true;
+    }
+    if (/^\/api\/v1\/boards\/[^/]+\/[^/]+\/posts$/.test(pathname)) return true;
+    return false;
+  }
+
+  if (m === "POST") {
+    if (
+      pathname === "/api/v1/messages" ||
+      pathname === "/api/v1/sync" ||
+      pathname === "/api/v1/storage/clear-cache"
+    ) {
+      return true;
+    }
+    if (/^\/api\/v1\/messages\/[^/]+\/state$/.test(pathname)) return true;
+    if (/^\/api\/v1\/conversations\/[^/]+\/(?:read|mute)$/.test(pathname)) return true;
+    if (/^\/api\/v1\/boards\/[^/]+\/[^/]+\/posts$/.test(pathname)) return true;
+    return false;
+  }
+
+  return false;
+}
+
+/**
+ * Runs inside the development-machine CatLink Bridge.
+ * Listens for end-to-end encrypted `catlink_rpc` requests relayed over
+ * dual-cloud TCP 443 (zero cloud-server binary changes required) and
+ * dispatches strictly allowlisted routes through LocalAppGateway.
+ */
+export class CatLinkRpcResponder {
+  #pool;
+  #gateway;
+  #authToken;
+  #rpcEntity;
+  #ownerEntity;
+  #onMessageBound;
+  #started = false;
+  #inflight = new Set();
+  #seenReqIds = new Map(); // req_id -> seenAtMs (bounded anti-replay window)
+
+  constructor({
+    pool,
+    gateway,
+    authToken,
+    rpcEntity = CATLINK_RPC_ENTITY,
+    ownerEntity = CATLINK_OWNER_ENTITY,
+  }) {
+    if (!pool || !gateway) {
+      throw createRelayError("CATLINK_RPC_INVALID", "CatLinkRpcResponder requires pool and gateway");
+    }
+    if (typeof authToken !== "string" || authToken.length < 8) {
+      throw createRelayError("CATLINK_RPC_TOKEN_INVALID", "CatLinkRpcResponder requires authToken (>= 8 chars)");
+    }
+    this.#pool = pool;
+    this.#gateway = gateway;
+    this.#authToken = authToken;
+    this.#rpcEntity = rpcEntity;
+    this.#ownerEntity = ownerEntity;
+    this.#onMessageBound = (record) => {
+      void this.#handleInboundRecord(record);
+    };
+  }
+
+  start() {
+    if (this.#started) return;
+    this.#started = true;
+    this.#pool.on("message", this.#onMessageBound);
+  }
+
+  stop() {
+    if (!this.#started) return;
+    this.#started = false;
+    this.#pool.off("message", this.#onMessageBound);
+    this.#inflight.clear();
+    this.#seenReqIds.clear();
+  }
+
+  #pruneSeenReqIds(nowMs) {
+    for (const [id, seenAt] of this.#seenReqIds.entries()) {
+      if (nowMs - seenAt > RPC_REPLAY_TTL_MS || this.#seenReqIds.size > MAX_SEEN_RPC_IDS) {
+        this.#seenReqIds.delete(id);
+      } else {
+        break;
+      }
+    }
+  }
+
+  async #handleInboundRecord(record) {
+    if (!this.#started || !record || typeof record !== "object") return;
+    const payload = record.payload;
+    if (!payload || typeof payload !== "object") return;
+
+    // Cross-device read watermark / mute preference synchronization (owner channel + HMAC verified)
+    if (
+      (payload.op === CATLINK_OP_READ_SYNC || payload.op === CATLINK_OP_PREF_SYNC) &&
+      record.from_peer !== this.#pool.peerId &&
+      record.target_entity === this.#ownerEntity
+    ) {
+      const meta = payload.meta ?? {};
+      if (typeof meta.entity_id !== "string" || !meta.entity_id) return;
+      const versionToken =
+        payload.op === CATLINK_OP_READ_SYNC
+          ? String(meta.read_cursor_seq ?? 0)
+          : String(meta.updated_at_ms ?? 0);
+      const expectedSyncProof = computeSyncProof(this.#authToken, payload.op, meta.entity_id, versionToken);
+      if (!timingSafeHexEqual(meta.sync_proof, expectedSyncProof)) {
+        return;
+      }
+
+      if (payload.op === CATLINK_OP_READ_SYNC) {
+        const pref = this.#pool.updateConversationPref(meta.entity_id, {
+          readCursorSeq: meta.read_cursor_seq,
+          updatedAtMs: meta.updated_at_ms ?? record.created_at_ms,
+        });
+        this.#gateway.broadcastExternalEvent("read_sync", pref, meta.entity_id);
+      } else {
+        const pref = this.#pool.updateConversationPref(meta.entity_id, {
+          ...(typeof meta.muted === "boolean" ? { muted: meta.muted } : {}),
+          ...(typeof meta.pinned === "boolean" ? { pinned: meta.pinned } : {}),
+          updatedAtMs: meta.updated_at_ms ?? record.created_at_ms,
+        });
+        this.#gateway.broadcastExternalEvent("conversation_pref_updated", pref, meta.entity_id);
+      }
+      return;
+    }
+
+    if (payload.op !== CATLINK_OP_RPC_REQ) return;
+    if (record.target_entity !== this.#rpcEntity) return;
+    if (record.from_peer === this.#pool.peerId) return;
+
+    let req;
+    try {
+      req = typeof payload.body === "string" ? JSON.parse(payload.body) : payload.meta;
+    } catch {
+      return;
+    }
+    if (!req || typeof req !== "object" || typeof req.req_id !== "string" || !req.req_id) return;
+    if (this.#inflight.has(req.req_id)) return;
+
+    const nowMs = Date.now();
+    this.#pruneSeenReqIds(nowMs);
+
+    const replyEntity =
+      typeof req.reply_entity === "string" && req.reply_entity.length > 0
+        ? req.reply_entity
+        : this.#ownerEntity;
+    const method = String(req.method ?? "GET").toUpperCase();
+    const reqPath = String(req.path ?? "/api/v1/health");
+    const query = req.query && typeof req.query === "object" ? req.query : {};
+    const reqBody = req.body ?? null;
+
+    this.#inflight.add(req.req_id);
+    try {
+      let result;
+      const tsMs = Number(req.ts_ms);
+      if (!Number.isFinite(tsMs) || Math.abs(nowMs - tsMs) > RPC_TIMESTAMP_WINDOW_MS) {
+        result = {
+          status: 401,
+          body: { ok: false, error_code: "RPC_TIMESTAMP_EXPIRED", error_message: "RPC timestamp outside allowed window" },
+        };
+      } else if (this.#seenReqIds.has(req.req_id)) {
+        result = {
+          status: 409,
+          body: { ok: false, error_code: "RPC_REPLAY_DETECTED", error_message: "Duplicate RPC req_id rejected" },
+        };
+      } else {
+        const expectedV2 = computeRpcTokenProofV2(this.#authToken, {
+          reqId: req.req_id,
+          tsMs,
+          method,
+          path: reqPath,
+          query,
+          body: reqBody,
+          replyEntity,
+        });
+        const proofOk =
+          typeof req.token_proof_v2 === "string"
+            ? timingSafeHexEqual(req.token_proof_v2, expectedV2)
+            : typeof req.token_proof === "string" && timingSafeHexEqual(req.token_proof, expectedV2);
+
+        if (!proofOk) {
+          result = {
+            status: 401,
+            body: { ok: false, error_code: "UNAUTHORIZED", error_message: "Invalid or tampered CatLink RPC proof" },
+          };
+        } else if (!isAllowedRemoteRpcRoute(method, reqPath)) {
+          this.#seenReqIds.set(req.req_id, nowMs);
+          result = {
+            status: 403,
+            body: {
+              ok: false,
+              error_code: "REMOTE_RPC_FORBIDDEN",
+              error_message: `Route ${method} ${reqPath} is forbidden over remote RPC`,
+            },
+          };
+        } else {
+          this.#seenReqIds.set(req.req_id, nowMs);
+          result = await this.#gateway.dispatchInternal({
+            method,
+            path: reqPath,
+            query,
+            body: reqBody,
+            authToken: this.#authToken,
+            context: { source: "remote_rpc" },
+          });
+        }
+      }
+
+      let rawJson = JSON.stringify(result.body ?? {});
+      if (Buffer.byteLength(rawJson, "utf8") > MAX_RPC_RESPONSE_RAW_BYTES) {
+        result = {
+          status: 413,
+          body: { ok: false, error_code: "RPC_RESPONSE_TOO_LARGE", error_message: "RPC response exceeds 2 MiB cap" },
+        };
+        rawJson = JSON.stringify(result.body);
+      }
+
+      let responseBody = rawJson;
+      let encoding = "json";
+      if (Buffer.byteLength(rawJson, "utf8") >= RPC_COMPRESS_THRESHOLD_BYTES) {
+        const compressed = await deflateAsync(Buffer.from(rawJson, "utf8"), { level: 6 });
+        if (compressed.length < Buffer.byteLength(rawJson, "utf8")) {
+          responseBody = compressed.toString("base64");
+          encoding = "deflate-base64";
+        }
+      }
+
+      await this.#pool.sendMessage({
+        targetEntity: replyEntity,
+        originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+        dedupeKey: `catlink-rpc-reply:${req.req_id}:${record.msg_id}`,
+        payload: {
+          op: CATLINK_OP_RPC_RES,
+          source: this.#pool.peerId,
+          recipients: [record.from_peer],
+          in_reply_to: record.msg_id,
+          body: responseBody,
+          meta: {
+            req_id: req.req_id,
+            status: result.status ?? 200,
+            encoding,
+            responded_at_ms: Date.now(),
+          },
+        },
+      });
+    } catch (err) {
+      await this.#pool
+        .sendMessage({
+          targetEntity: replyEntity,
+          originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+          dedupeKey: `catlink-rpc-reply:${req.req_id}:${record.msg_id}`,
+          payload: {
+            op: CATLINK_OP_RPC_RES,
+            source: this.#pool.peerId,
+            recipients: [record.from_peer],
+            in_reply_to: record.msg_id,
+            body: JSON.stringify({
+              ok: false,
+              error_code: err?.code ?? "RPC_INTERNAL_ERROR",
+              error_message: err?.message ?? "Failed to handle CatLink RPC",
+            }),
+            meta: {
+              req_id: req.req_id,
+              status: 500,
+              encoding: "json",
+              responded_at_ms: Date.now(),
+            },
+          },
+        })
+        .catch(() => {});
+    } finally {
+      this.#inflight.delete(req.req_id);
+    }
+  }
+}
+
+/**
+ * Reference client for remote 5G / off-LAN devices (used in Node black-box tests
+ * and serves as 1:1 protocol reference for Android Kotlin foreground service).
+ */
+export class CatLinkRpcClient {
+  #pool;
+  #authToken;
+  #rpcEntity;
+  #replyEntity;
+  #pending = new Map();
+  #onMessageBound;
+  #started = false;
+
+  constructor({
+    pool,
+    authToken,
+    rpcEntity = CATLINK_RPC_ENTITY,
+    replyEntity = CATLINK_OWNER_ENTITY,
+  }) {
+    if (!pool) {
+      throw createRelayError("CATLINK_RPC_INVALID", "CatLinkRpcClient requires pool");
+    }
+    this.#pool = pool;
+    this.#authToken = authToken;
+    this.#rpcEntity = rpcEntity;
+    this.#replyEntity = replyEntity;
+    this.#onMessageBound = (record) => {
+      void this.#handleReply(record);
+    };
+  }
+
+  start() {
+    if (this.#started) return;
+    this.#started = true;
+    this.#pool.on("message", this.#onMessageBound);
+  }
+
+  stop() {
+    if (!this.#started) return;
+    this.#started = false;
+    this.#pool.off("message", this.#onMessageBound);
+    for (const entry of this.#pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(createRelayError("RPC_CLIENT_CLOSED", "CatLinkRpcClient stopped"));
+    }
+    this.#pending.clear();
+  }
+
+  async #handleReply(record) {
+    const payload = record?.payload;
+    if (!payload || payload.op !== CATLINK_OP_RPC_RES) return;
+    const reqId = payload.meta?.req_id;
+    if (!reqId || !this.#pending.has(reqId)) return;
+
+    const entry = this.#pending.get(reqId);
+    this.#pending.delete(reqId);
+    clearTimeout(entry.timer);
+
+    try {
+      let jsonStr = typeof payload.body === "string" ? payload.body : "";
+      if (payload.meta?.encoding === "deflate-base64") {
+        if (jsonStr.length > MAX_RPC_BASE64_CHARS) {
+          throw createRelayError("RPC_REPLY_TOO_LARGE", "Compressed RPC reply exceeds safety limit");
+        }
+        const inflated = await inflateAsync(Buffer.from(jsonStr, "base64"), {
+          maxOutputLength: MAX_RPC_RESPONSE_RAW_BYTES,
+        });
+        jsonStr = inflated.toString("utf8");
+      } else if (Buffer.byteLength(jsonStr, "utf8") > MAX_RPC_RESPONSE_RAW_BYTES) {
+        throw createRelayError("RPC_REPLY_TOO_LARGE", "RPC reply exceeds safety limit");
+      }
+      const parsed = jsonStr ? JSON.parse(jsonStr) : {};
+      entry.resolve({
+        status: Number(payload.meta?.status ?? 200),
+        body: parsed,
+      });
+    } catch (err) {
+      entry.reject(createRelayError("RPC_REPLY_DECODE_FAILED", `Failed to decode RPC reply: ${err.message}`));
+    }
+  }
+
+  async request({
+    method = "GET",
+    path: reqPath = "/api/v1/health",
+    query = {},
+    body = null,
+    timeoutMs = 15_000,
+    reqId: explicitReqId = null,
+    tsMs: explicitTsMs = null,
+  } = {}) {
+    if (!this.#started) this.start();
+    const reqId = explicitReqId || `rpc_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
+    const tsMs =
+      explicitTsMs !== null && explicitTsMs !== undefined && Number.isFinite(Number(explicitTsMs))
+        ? Number(explicitTsMs)
+        : Date.now();
+    const upperMethod = String(method).toUpperCase();
+    const tokenProofV2 = computeRpcTokenProofV2(this.#authToken, {
+      reqId,
+      tsMs,
+      method: upperMethod,
+      path: reqPath,
+      query,
+      body,
+      replyEntity: this.#replyEntity,
+    });
+
+    let timer = null;
+    const responsePromise = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        this.#pending.delete(reqId);
+        reject(createRelayError("RPC_TIMEOUT", `CatLink RPC ${upperMethod} ${reqPath} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.#pending.set(reqId, { resolve, reject, timer });
+    });
+
+    try {
+      await this.#pool.sendMessage({
+        targetEntity: this.#rpcEntity,
+        // Ephemeral SYSTEM_CONTROL guarantees zero ringStore / RangeSync pollution!
+        originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+        dedupeKey: `catlink-rpc-req:${reqId}:${crypto.randomBytes(4).toString("hex")}`,
+        payload: {
+          op: CATLINK_OP_RPC_REQ,
+          source: this.#pool.peerId,
+          recipients: [this.#rpcEntity],
+          body: JSON.stringify({
+            req_id: reqId,
+            ts_ms: tsMs,
+            method: upperMethod,
+            path: reqPath,
+            query,
+            body,
+            reply_entity: this.#replyEntity,
+            token_proof: tokenProofV2,
+            token_proof_v2: tokenProofV2,
+          }),
+        },
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      this.#pending.delete(reqId);
+      responsePromise.catch(() => {});
+      throw err;
+    }
+
+    return await responsePromise;
+  }
+}
+
+/**
+ * Deterministic cross-platform golden test vectors (Node 24 <-> Rust <-> Android Kotlin API 26+)
+ * ensuring bit-exact interoperability for CRLY1 framing, HMAC-SHA256 handshake,
+ * ChaCha20-Poly1305 AEAD, and CatLink RPC v1/v2 token proofs.
+ */
+export function buildCrossPlatformGoldenVectors() {
+  const clusterSecret = "demo-catlink-golden-secret-32-bytes-000000";
+  const authToken = "demo-catlink-app-token-00000000";
+  const peerId = "P_owner_mobile_demo";
+  const machineId = "android_demo";
+  const role = "client";
+  const challenge = "0123456789abcdef0123456789abcdef";
+  const timestampMs = 1796390400000;
+  const nonceHex = "00112233445566778899aabb";
+  const msgId = "msg_golden_0001";
+  const targetEntity = "P_owner";
+  const fromPeer = peerId;
+  const originKind = ORIGIN_KINDS.HUMAN_OWNER;
+  const createdAtMs = timestampMs;
+
+  const authHmac = computeAuthHmac(clusterSecret, {
+    challenge,
+    peer_id: peerId,
+    machine_id: machineId,
+    role,
+    timestamp_ms: timestampMs,
+  });
+
+  const plainObj = {
+    op: "message",
+    body: "你好猫猫连线 CatLink 🐾",
+    sender_display: { title: "主人", host: "catlink_android", machine_id: machineId },
+  };
+  const rawBytes = Buffer.from(JSON.stringify(plainObj), "utf8");
+  const plainSha256 = sha256Hex(rawBytes);
+  const key32 = deriveEntityAeadKey(clusterSecret, targetEntity);
+  const aad = buildEnvelopeAad({
+    msg_id: msgId,
+    from_peer: fromPeer,
+    target_entity: targetEntity,
+    origin_kind: originKind,
+    created_at_ms: createdAtMs,
+  });
+  const nonce = Buffer.from(nonceHex, "hex");
+  const cipher = crypto.createCipheriv("chacha20-poly1305", key32, nonce, { authTagLength: 16 });
+  cipher.setAAD(aad);
+  const combinedCiphertext = Buffer.concat([cipher.update(rawBytes), cipher.final(), cipher.getAuthTag()]);
+
+  const pingObj = { ts_ms: timestampMs };
+  const pingFrameHex = encodeJsonFrame(FRAME_TYPES.PING, pingObj).toString("hex");
+  const reqId = "rpc_golden_0001";
+  const rpcProofHex = computeRpcTokenProof(authToken, reqId);
+  const rpcProofV2Hex = computeRpcTokenProofV2(authToken, {
+    reqId,
+    tsMs: timestampMs,
+    method: "GET",
+    path: "/api/v1/directory",
+    query: { refresh: "1" },
+    body: null,
+    replyEntity: "P_owner",
+  });
+
+  return {
+    schema: "catlink-relay-golden-v1",
+    wire_preface_hex: WIRE_PREFACE.toString("hex"),
+    cluster_secret: clusterSecret,
+    auth_token: authToken,
+    handshake: {
+      peer_id: peerId,
+      machine_id: machineId,
+      role,
+      challenge,
+      timestamp_ms: timestampMs,
+      expected_auth_hmac_hex: authHmac,
+    },
+    aead_chacha20_poly1305: {
+      msg_id: msgId,
+      target_entity: targetEntity,
+      from_peer: fromPeer,
+      origin_kind: originKind,
+      created_at_ms: createdAtMs,
+      compression: "none",
+      nonce_hex: nonceHex,
+      plaintext_json: rawBytes.toString("utf8"),
+      expected_key_hex: key32.toString("hex"),
+      expected_aad_utf8: aad.toString("utf8"),
+      expected_plain_sha256: plainSha256,
+      expected_ciphertext_b64: combinedCiphertext.toString("base64"),
+    },
+    wire_frame_ping: {
+      frame_type: FRAME_TYPES.PING,
+      payload_json: JSON.stringify(pingObj),
+      expected_frame_hex: pingFrameHex,
+    },
+    catlink_rpc_proof: {
+      req_id: reqId,
+      expected_token_proof_hex: rpcProofHex,
+    },
+    catlink_rpc_proof_v2: {
+      req_id: reqId,
+      ts_ms: timestampMs,
+      method: "GET",
+      path: "/api/v1/directory",
+      query: { refresh: "1" },
+      body: null,
+      reply_entity: "P_owner",
+      expected_token_proof_v2_hex: rpcProofV2Hex,
+    },
+  };
+}

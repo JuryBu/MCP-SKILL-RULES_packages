@@ -91,7 +91,7 @@
 ### 3.1 健康检查与状态监控
 
 - **`GET /api/v1/health`**（免鉴权）
-  - 响应 `200 OK`：`{ "ok": true, "service": "cloud-relay-app-gateway", "version": "1.0", "epoch": 3 }`
+  - 响应 `200 OK`：`{ "ok": true, "service": "cloud-relay-app-gateway", "version": "1.1", "epoch": 3 }`
 
 - **`GET /api/v1/status`**（需鉴权）
   - 响应 `200 OK`：返回本机 `peer_id`、`machine_id`、`role`、`epoch`、`subscribed_entities`、全部已连接云节点实时指标（`ewma_rtt_ms`、`last_rtt_ms`、`ewma_upload_bps`、`free_bytes`、`high_bandwidth`、`state`、`failures`、`success_count`）以及本地 7 天环形库统计（`envelopes`、`totalBytes`、`stateTracks`、`tombstones`）。
@@ -112,13 +112,16 @@
 
 - **`GET /api/v1/messages`**（需鉴权）
   - 查询参数：
-    - `target_entity`（可选）：按逻辑主体过滤（如 `L_board_demo` 或 `M_training`）。
+    - `target_entity`（可选）：按逻辑主体过滤（如 `L_board_demo`、`conv:development:antigravity:<id>` 或 `P_owner`）。
     - `since_cursor`（可选，默认 `0`）：按本机单调游标 `local_cursor_seq` 增量拉取。
+    - `before_cursor`（可选，v1.1 新增）：向上翻页加载更早消息（严格 `< before_cursor`）。
+    - `latest`（可选，v1.1 新增，`1`/`true`）：首次打开会话直接拉取最新 `limit` 条并按 `order` 排列。
     - `limit`（可选，默认 `50`，范围 `1..500`）。
     - `order`（可选，`asc` | `desc`，默认 `asc`）。
-  - 响应 `200 OK`：`{ "ok": true, "data": { "messages": CleanMessageView[], "next_cursor": 42 } }`
+  - 响应 `200 OK`：`{ "ok": true, "data": { "messages": CleanMessageView[], "next_cursor": 42, "oldest_cursor": 10, "newest_cursor": 42, "has_more": true } }`
 
 - **`POST /api/v1/messages`**（需鉴权）
+  - 请求体除原有字段外，v1.1 新增 `file_ids: string[]`（引用经 `/api/v1/files/upload` 上传的文件，适配手机与 WebView 零绝对路径依赖）与可选 `core_target` / `core_in_reply_to`（挂载 `CommunicationCoreBridge` 时自动投递至真实宿主机对话并推进五段状态轨）。
   - 请求体：
     ```json
     {
@@ -187,7 +190,7 @@
   - 热更新本地连接池实时订阅的逻辑主体集合并平滑重握手生效。
 
 - **`POST /api/v1/webhooks`**（需鉴权）
-  - 请求体：`{ "hook_token": "gh_catcloud_01", "target_entity": "L_event_github", "github_secret": "optional", "target_node_id": "cloud-sh-1" }`
+  - 请求体：`{ "hook_token": "gh_demo_01", "target_entity": "L_event_github", "github_secret": "optional", "target_node_id": "cloud-sh-1" }`
 
 - **`POST /api/v1/tombstones`**（需鉴权）
   - 请求体：`{ "kind": "entity" | "message", "target_id": "L_dead_board" }`
@@ -210,8 +213,11 @@
 | `drain_notice` | `{ node_id, node_state, epoch, replacement_nodes }` | 某云节点进入 `DRAINING`/`IDLE` |
 | `peer_presence` | `{ nodeId, peer_id, machine_id, online, observed_at_ms }` | 对端机器或人类端上线/离线 |
 | `range_sync_complete` | `{ nodeId, pulledCount, pushedCount, statePulledCount, statePushedCount }` | 单节点双向范围指纹反哺对账完成 |
-| `pong` | `{ ts_ms }` | 响应客户端 JSON `ping` |
-| `subscribed` | `{ entities: string[] }` | 确认客户端按逻辑主体过滤订阅 |
+| `owner_notification` | `CleanMessageView` | 收到发往主人收件箱（`owner:inbox`）的新出站通知 |
+| `read_sync` | `{ entity_id, read_cursor_seq, muted, pinned, updated_at_ms }` | 跨端已读游标单调推进 |
+| `conversation_pref_updated` | `{ entity_id, read_cursor_seq, muted, pinned, updated_at_ms }` | 跨端静音或置顶偏好更新 |
+| `pong` | 顶层字段 `{ type: "pong", ts_ms }`（无 `data` 包装） | 响应客户端 JSON `ping` |
+| `subscribed` | 顶层字段 `{ type: "subscribed", entities: string[] }`（无 `data` 包装） | 确认客户端按逻辑主体过滤订阅 |
 
 ### 4.2 客户端可发送指令
 
@@ -235,3 +241,30 @@
 | `404` | `NOT_FOUND` | 未知路由 |
 | `413` | `HTTP_BODY_TOO_LARGE` | 请求体超过 `2 MiB` 上限 |
 | `500` | `NO_ACTIVE_CLOUD_NODES` / `ALL_CLOUD_NODES_FAILED` / `ACCESS_PIN_REQUIRED` | 底层多云连接池投递或管理指令失败 |
+
+---
+
+## 6. v1.1 增量扩展规范（CatLink 双端正式契约）
+
+### 6.1 全机目录、交流板与跨端已读漫游
+- **`GET /api/v1/directory`**（可选 `?refresh=1`）：返回 `sections.inbox`、`sections.boards`、`sections.conversations`（开发机/训练机全部获准对话，带真实标题、机器徽章、宿主、未读数、静音/置顶态、最新消息预览）与 `sections.devices`（含未来远控预留位）。
+- **`GET /api/v1/conversations/state`**：返回 `{ ok: true, data: { prefs: [...] } }`（全部已持久化的会话 `read_cursor_seq` / `muted` / `pinned`）。
+- **`POST /api/v1/conversations/:entityId/read`**：请求体 `{ "read_cursor_seq"?: number }`（单调递增绝不回退；`owner:inbox` 与 `P_owner` 自动归一消红点），持久化后广播 WS `read_sync` 并携带 `sync_proof` 同步至云端 `P_owner`。
+- **`POST /api/v1/conversations/:entityId/mute`**：请求体 `{ "muted"?: boolean, "pinned"?: boolean }`（带 LWW 防乱序覆盖），持久化并跨端广播 `conversation_pref_updated`。
+- **`GET /api/v1/boards/:machineId/:boardId/posts`**（`?after_seq=0&limit=50`）与 **`POST /api/v1/boards/:machineId/:boardId/posts`**（`{ body, mentions?, file_ids?, client_post_id? }`）：直通交流板真实楼层读写（同时兼容经 `GET/POST /api/v1/messages` 使用 `target_entity="board:<machine>:<boardId>"` 透明访问）。
+
+### 6.2 真流式图文上传、安全灯箱预览与重启持久化反堆积（LRU 硬封顶）
+- **`POST /api/v1/files/upload`**：支持 RFC 7578 严格 `multipart/form-data`（含 `filename*=UTF-8''...` 中文文件名）与原始二进制真流式落盘（`?filename=` 或 `X-Filename`/`X-File-Name` 自动解码），单件硬上限 `64 MiB`，保留清洗后原扩展名，元数据持久化至 SQLite 并在重启时自动清扫孤儿 `.tmp` / 未跟踪文件并执行 LRU 硬封顶（默认 `128 MiB`）。
+- **`GET /api/v1/files/:fileId`** 与 **`GET /api/v1/bundles/:bundleId/entries/:name`**：支持 `?token=` 鉴权、`Range`（`206 Partial Content`）、`ETag`（`304`）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与 `Content-Security-Policy: sandbox`；安全图片/音视频允许 `inline`，`.pdf`/`.svg`/`.html` 等强制 `attachment` 阻断同源脚本风险；普通 JSON API 仅接受 `Authorization: Bearer` 禁用 query token。
+- **`GET /api/v1/storage/stats`** 与 **`POST /api/v1/storage/clear-cache`**：实时观测环形库与临时缓存字节占用，一键清零并物理清扫磁盘残余缓存文件（保留正在流式传输中的活跃引用）。
+
+### 6.3 3 秒扫码配对、可选局域网固定证书 HTTPS 与 5G 双云 `:443` 同构远程 RPC
+- **`GET /api/v1/pairing/qr`**（**严格仅限本机回环调用，远端 5G RPC 返 `403 LOOPBACK_ONLY`**）：返回桌面/手机一键导入所需的 `version`、`endpoints`、`auth_token`、`owner_peer_id`、`qr_text` 与 `catlink://pair/v1?...` 结构化配对载荷（含可选局域网 TLS 指纹、多云节点 `:443` + `SNI=catrelay-v1.internal` + `cert_sha256` 指纹）。
+- **5G 加密同构 RPC（零改云端中继服务端）**：
+  - 出门在外的客户端直连多云 `:443` 发送临时控制帧（`origin_kind: "system_control"`，绝不污染 7 天聊天环形库）`RelayEnvelope`（`target_entity: "L_catlink_rpc"`, `op: "catlink_rpc"`, `body: JSON({ req_id, ts_ms, method, path, query, body, reply_entity, token_proof_v2 })`，其中 `token_proof_v2 = HMAC-SHA256(auth_token, "catlink-rpc-v2|" + req_id + "|" + ts_ms + "|" + method + "|" + path + "|" + sha256(canonicalJson({query, body, reply_entity})))`）；
+  - 开发机 `CatLinkRpcResponder` 严格校验 `±5 分钟` 时间窗、10 分钟防重放窗口、`token_proof_v2` 签名与最小权限路由白名单（阻断 `/internal/*`、`/api/v1/pairing/*`、`/api/v1/bundles/download`、主机文件路径及管理运维口），通过后复用 `dispatchInternal` 回传 `op: "catlink_rpc_reply"`（超 `16 KiB` 自动 `deflate-base64` 压缩，客户端解压设 `2 MiB` 防炸弹上限）；
+  - 跨端互操作标准向量见同目录 `catlink-golden-vectors.json`（含 v1 与 v2 向量，供 Node / Rust / Android Kotlin API 26+ 比特级单测互验）。
+
+### 6.4 本机回环交流核心出站接管（仅 `127.0.0.1` + 独立 `>=24` 位内部 Token）
+- **`POST /internal/owner-outbound`**：接收 `communication-core` 发往获准私人/通知群目标的消息与 `staged_path` 附件（强要求配置 `allowed_staged_roots`，单句柄流式校验字节数与 64-hex SHA-256，校验失败自动回滚已存临时文件并返 `422`；绝不泄露 `staged_path`），按 `delivery_id` 并发合流与 SHA-256 无碰撞幂等落盘（双索引至 `P_owner` 与来源对话 `conv:...`，回执写入独立 SQLite 表）并返回 `{ status: "accepted", message_id, delivery_id, receipt_id, persisted_at }`，同步广播 WS `message` + `owner_notification` 并加密推送至云端 `P_owner`。
+- **`GET /internal/owner-outbound/:deliveryId`**：断回执幂等对账（已落盘返 `200` 原回执，不存在返 `404 { status: "not_found", delivery_id }`）。

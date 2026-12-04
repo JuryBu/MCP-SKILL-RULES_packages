@@ -1,0 +1,415 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import https from "node:https";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { LocalAppGateway } from "./app-gateway.mjs";
+import { CommunicationCoreBridge, DEFAULT_CATLINK_CALLER } from "./catlink-core-bridge.mjs";
+import { CATLINK_OWNER_ENTITY, CATLINK_RPC_ENTITY, CatLinkRpcResponder } from "./catlink-rpc.mjs";
+import { createRelayError } from "./protocol.mjs";
+import { CloudRelayPool } from "./relay-pool.mjs";
+import { RelayRingStore } from "./ring-store.mjs";
+
+function normalizeIpv4Address(raw) {
+  if (typeof raw !== "string") return "";
+  if (raw.startsWith("::ffff:")) return raw.slice(7);
+  return raw;
+}
+
+function isPrivateLanIpv4Internal(ip) {
+  const clean = normalizeIpv4Address(ip);
+  const parts = clean.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  if (a === 127 || a === 0) return false;
+  if (a === 169 && b === 254) return false; // APIPA
+  if (a === 198 && (b === 18 || b === 19)) return false; // Virtual TUN Fake-IP range
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function isAllowedLanClientAddress(remoteAddr) {
+  const clean = normalizeIpv4Address(remoteAddr);
+  return clean === "127.0.0.1" || clean === "::1" || isPrivateLanIpv4Internal(clean);
+}
+
+export function discoverPhysicalLanIpv4s() {
+  const ifaces = os.networkInterfaces();
+  const preferred = [];
+  const secondary = [];
+  const skipPattern = /(vethernet|hyper-v|wsl|docker|virtualbox|vmware|tailscale|wireguard|zerotier|tun|tap|loopback)/i;
+  for (const [name, list] of Object.entries(ifaces)) {
+    if (!Array.isArray(list)) continue;
+    const isVirtual = skipPattern.test(name);
+    for (const addr of list) {
+      if (!addr || addr.internal || addr.family !== "IPv4") continue;
+      if (!isPrivateLanIpv4Internal(addr.address)) continue;
+      if (isVirtual) secondary.push(addr.address);
+      else preferred.push(addr.address);
+    }
+  }
+  return [...new Set([...preferred, ...secondary])];
+}
+
+async function writeFileAtomic(filePath, content) {
+  const dir = path.dirname(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  await fs.writeFile(tmp, content, "utf8");
+  await fs.rename(tmp, filePath);
+}
+
+function computeCertPemSha256(certPem) {
+  const x509 = new crypto.X509Certificate(certPem);
+  return x509.fingerprint256.replace(/:/g, "").toLowerCase();
+}
+
+/**
+ * Starts a standalone CatLink Bridge daemon:
+ * - Loopback HTTP+WS gateway (desktop Tauri UI + internal communication-core owner-outbound)
+ * - Optional LAN-only pinned-TLS HTTPS+WSS listener (RFC 1918 private LAN clients only; never exposes /internal/* or /pairing/qr)
+ * - Dual-cloud TCP 443 encrypted 5G RPC responder (strict allowlist + V2 proof + anti-replay)
+ * - Dynamic communication-core MCP bridge + QR pairing provider + optional desktop bootstrap file
+ */
+export async function startCatLinkBridge(config) {
+  if (!config || typeof config !== "object") {
+    throw createRelayError("CATLINK_BRIDGE_CONFIG_INVALID", "Bridge config object is required");
+  }
+  const cloudCfgPath = config.cloud_config_path ? path.resolve(config.cloud_config_path) : null;
+  let cloudCfg = config.cloud_config ?? null;
+  if (!cloudCfg && cloudCfgPath) {
+    const raw = await fs.readFile(cloudCfgPath, "utf8");
+    cloudCfg = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  }
+  if (!cloudCfg?.cluster_secret) {
+    throw createRelayError("CATLINK_BRIDGE_CLOUD_CONFIG_INVALID", "cloud_config with cluster_secret is required");
+  }
+
+  const peerId = config.peer_id || "P_dev_bridge";
+  const machineId = config.machine_id || "development";
+  const ownerEntity = config.owner_entity || CATLINK_OWNER_ENTITY;
+  const rpcEntity = config.rpc_entity || CATLINK_RPC_ENTITY;
+  const authToken = config.auth_token;
+  const internalToken = config.internal_token ?? null;
+  const workDir = path.resolve(config.work_dir || path.join(os.tmpdir(), "catlink-bridge-work"));
+  const ringStorePath = config.ring_store_path ? path.resolve(config.ring_store_path) : path.join(workDir, "catlink-ring.sqlite");
+
+  await fs.mkdir(workDir, { recursive: true });
+  const ringStore = new RelayRingStore({
+    dbPath: ringStorePath,
+    maxEntries: Number(config.ring_max_entries ?? 4096),
+    maxBytes: Number(config.ring_max_bytes ?? 48 * 1024 * 1024),
+  });
+
+  const subscribed = [
+    ...new Set([
+      ownerEntity,
+      rpcEntity,
+      ...(Array.isArray(config.extra_subscribed_entities) ? config.extra_subscribed_entities : []),
+    ]),
+  ];
+
+  const pool = new CloudRelayPool({
+    peerId,
+    machineId,
+    role: config.role || "client",
+    clusterSecret: cloudCfg.cluster_secret,
+    ringStore,
+    initialManifest: cloudCfg.manifest ?? null,
+    endpointOverrides: cloudCfg.endpoint_overrides ?? null,
+    subscribedEntities: subscribed,
+    connectTimeoutMs: Number(config.connect_timeout_ms ?? 5000),
+  });
+
+  let coreBridge = null;
+  if (config.core_bridge && (config.core_bridge.endpoint_file || config.core_bridge.endpoint_url)) {
+    coreBridge = new CommunicationCoreBridge({
+      endpointFile: config.core_bridge.endpoint_file ?? null,
+      endpointUrl: config.core_bridge.endpoint_url ?? null,
+      bearerToken: config.core_bridge.bearer_token ?? "",
+      caller: config.core_bridge.caller ?? DEFAULT_CATLINK_CALLER,
+      localMachineId: machineId,
+    });
+  }
+
+  let lanTlsInfo = null;
+  let lanServer = null;
+  const lanSockets = new Set();
+
+  const pairingProvider = async ({ cloudNodes, epoch }) => {
+    const lanIps = discoverPhysicalLanIpv4s();
+    const sni = config.pairing?.sni || "catrelay-v1.internal";
+    const lanPort = lanTlsInfo?.port ?? Number(config.pairing?.lan_port ?? 0);
+    const lanCertSha256 = lanTlsInfo?.cert_sha256 ?? "";
+
+    // Build client-importable endpoints list (compatible with CatLink Desktop/Android SettingsPage)
+    const endpoints = [];
+    if (lanPort > 0 && lanCertSha256) {
+      for (const ip of lanIps) {
+        endpoints.push({
+          url: `https://${ip}:${lanPort}`,
+          sni: "catlink-lan.internal",
+          cert_sha256: lanCertSha256,
+          label: `局域网直连 (${ip})`,
+          mode: "http",
+        });
+      }
+    }
+    for (const node of cloudNodes) {
+      const ep = Array.isArray(node.endpoints) ? node.endpoints[0] : null;
+      if (ep?.host && ep?.port) {
+        endpoints.push({
+          url: `tls://${ep.host}:${ep.port}`,
+          sni,
+          cert_sha256: node.cert_sha256 ?? "",
+          label: `云节点 ${node.node_id}`,
+          mode: "cloud_rpc",
+          node_id: node.node_id,
+        });
+      }
+    }
+
+    const payload = {
+      v: 1,
+      cluster_id: cloudCfg.manifest?.cluster_id || "catlink-cluster",
+      epoch,
+      machine_id: machineId,
+      owner_entity: ownerEntity,
+      rpc_entity: rpcEntity,
+      sni,
+      lan_endpoints: lanPort > 0 ? lanIps.map((host) => ({ host, port: lanPort, cert_sha256: lanCertSha256 })) : [],
+      cloud_nodes: cloudNodes,
+      auth_token: authToken,
+      cluster_secret: cloudCfg.cluster_secret,
+      issued_at_ms: Date.now(),
+    };
+    const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+    const uri = `catlink://pair/v1?machine=${encodeURIComponent(machineId)}&epoch=${epoch}#p=${encodedPayload}`;
+
+    // Export both top-level SettingsPage-compatible JSON fields AND structured URI/payload
+    const importableJson = JSON.stringify(
+      {
+        version: 1,
+        endpoints,
+        auth_token: authToken,
+        cluster_secret: cloudCfg.cluster_secret,
+        owner_peer_id: ownerEntity,
+        rpc_entity: rpcEntity,
+        sni,
+      },
+      null,
+      2
+    );
+
+    return {
+      version: 1,
+      endpoints,
+      auth_token: authToken,
+      cluster_secret: cloudCfg.cluster_secret,
+      owner_peer_id: ownerEntity,
+      qr_text: importableJson,
+      uri,
+      payload,
+    };
+  };
+
+  const gateway = new LocalAppGateway({
+    pool,
+    authToken,
+    internalToken,
+    host: config.listen_host || "127.0.0.1",
+    port: Number(config.listen_port ?? 19800),
+    bundleWorkDir: workDir,
+    uploadRoot: config.upload_root ? path.resolve(config.upload_root) : path.join(workDir, "uploads"),
+    bundleCacheRoot: config.bundle_cache_root ? path.resolve(config.bundle_cache_root) : path.join(workDir, "preview-cache"),
+    maxUploadBytes: Number(config.max_upload_bytes ?? 64 * 1024 * 1024),
+    uploadCacheBudgetBytes: Number(config.upload_cache_budget_bytes ?? 128 * 1024 * 1024),
+    bundleCacheBudgetBytes: Number(config.bundle_cache_budget_bytes ?? 128 * 1024 * 1024),
+    coreBridge,
+    pairingProvider,
+    ownerSyncEntity: ownerEntity,
+    allowedStagedRoots: Array.isArray(config.allowed_staged_roots) ? config.allowed_staged_roots : null,
+  });
+
+  const rpcResponder = new CatLinkRpcResponder({
+    pool,
+    gateway,
+    authToken,
+    rpcEntity,
+    ownerEntity,
+  });
+
+  // Start pool best-effort (never block loopback startup if internet is momentarily down)
+  if (config.connect_cloud !== false && cloudCfg.manifest?.nodes?.length > 0) {
+    await pool.start({ waitForAny: true, timeoutMs: Number(config.startup_cloud_wait_ms ?? 3500) }).catch(() => {});
+  }
+  await gateway.start();
+
+  // Optional LAN-only pinned-TLS HTTPS+WSS listener for in-home Android/phone instant connectivity
+  if (config.lan_tls?.enabled && config.lan_tls?.key_pem_path && config.lan_tls?.cert_pem_path) {
+    const [keyPem, certPem] = await Promise.all([
+      fs.readFile(path.resolve(config.lan_tls.key_pem_path), "utf8"),
+      fs.readFile(path.resolve(config.lan_tls.cert_pem_path), "utf8"),
+    ]);
+    const certSha256 = computeCertPemSha256(certPem);
+    const srv = https.createServer({ key: keyPem, cert: certPem, minVersion: "TLSv1.2" }, (req, res) => {
+      if (!isAllowedLanClientAddress(req.socket?.remoteAddress)) {
+        res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error_code: "LAN_ONLY", error_message: "Private LAN client required" }));
+        return;
+      }
+      gateway.handleClientHttpRequest(req, res, { source: "lan_tls" }).catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error_code: err?.code ?? "INTERNAL_ERROR", error_message: err?.message ?? "Error" }));
+        }
+      });
+    });
+    srv.headersTimeout = 30_000;
+    srv.requestTimeout = 120_000;
+    srv.on("connection", (sock) => {
+      lanSockets.add(sock);
+      sock.once("close", () => lanSockets.delete(sock));
+    });
+    srv.on("upgrade", (req, socket, head) => {
+      if (!isAllowedLanClientAddress(req.socket?.remoteAddress)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      gateway.handleClientWsUpgrade(req, socket, head, { source: "lan_tls" });
+    });
+    const lanPort = Number(config.lan_tls.port ?? 19843);
+    const lanHost = config.lan_tls.host || "0.0.0.0";
+    await new Promise((resolve, reject) => {
+      srv.once("error", reject);
+      srv.listen(lanPort, lanHost, () => {
+        srv.off("error", reject);
+        const addr = srv.address();
+        lanServer = srv;
+        lanTlsInfo = {
+          host: addr.address,
+          port: addr.port,
+          cert_sha256: certSha256,
+          lan_ips: discoverPhysicalLanIpv4s(),
+        };
+        resolve();
+      });
+    });
+  }
+
+  rpcResponder.start();
+
+  const runtimeInfo = {
+    version: 1,
+    state: "listening",
+    pid: process.pid,
+    peer_id: peerId,
+    machine_id: machineId,
+    host: gateway.address.address,
+    port: gateway.address.port,
+    base_url: gateway.baseUrl,
+    ws_url: gateway.wsUrl,
+    ...(lanTlsInfo ? { lan_tls: lanTlsInfo } : {}),
+    started_at: new Date().toISOString(),
+  };
+
+  const runtimeFile = config.runtime_file ? path.resolve(config.runtime_file) : null;
+  if (runtimeFile) {
+    await writeFileAtomic(runtimeFile, JSON.stringify(runtimeInfo, null, 2) + "\n");
+  }
+
+  // Optional local desktop Tauri auto-discovery bootstrap file (out-of-repo private dir only)
+  const bootstrapFile = config.bootstrap_file ? path.resolve(config.bootstrap_file) : null;
+  if (bootstrapFile) {
+    await writeFileAtomic(
+      bootstrapFile,
+      JSON.stringify(
+        {
+          gateway_url: gateway.baseUrl,
+          auth_token: authToken,
+          machine_id: machineId,
+          updated_at: new Date().toISOString(),
+        },
+        null,
+        2
+      ) + "\n"
+    );
+  }
+
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    rpcResponder.stop();
+    if (lanServer) {
+      for (const s of [...lanSockets]) {
+        try {
+          s.destroy();
+        } catch {}
+      }
+      lanSockets.clear();
+      const srv = lanServer;
+      lanServer = null;
+      await new Promise((resolve) => srv.close(() => resolve()));
+    }
+    await gateway.close().catch(() => {});
+    await pool.close().catch(() => {});
+    ringStore.close();
+    if (runtimeFile) {
+      await writeFileAtomic(
+        runtimeFile,
+        JSON.stringify({ ...runtimeInfo, state: "stopped", stopped_at: new Date().toISOString() }, null, 2) + "\n"
+      ).catch(() => {});
+    }
+  };
+
+  return {
+    pool,
+    gateway,
+    rpcResponder,
+    coreBridge,
+    runtimeInfo,
+    lanTlsInfo,
+    close,
+  };
+}
+
+async function runMainFromCli() {
+  const args = process.argv.slice(2);
+  let configPath = null;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--config" && args[i + 1]) {
+      configPath = args[++i];
+    }
+  }
+  if (!configPath) {
+    console.error("Usage: node src/catlink-bridge.mjs --config <path-to-private-config.json>");
+    process.exit(2);
+  }
+  const raw = await fs.readFile(path.resolve(configPath), "utf8");
+  const cfg = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  const bridge = await startCatLinkBridge(cfg);
+  console.log(JSON.stringify({ event: "catlink_bridge_listening", ...bridge.runtimeInfo }));
+
+  let shuttingDown = false;
+  const handleExit = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void bridge.close().finally(() => process.exit(0));
+  };
+  process.once("SIGINT", handleExit);
+  process.once("SIGTERM", handleExit);
+}
+
+const isDirectEntry =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isDirectEntry) {
+  runMainFromCli().catch((err) => {
+    console.error(JSON.stringify({ event: "catlink_bridge_fatal", code: err?.code ?? "FATAL", message: err?.message ?? String(err) }));
+    process.exit(1);
+  });
+}

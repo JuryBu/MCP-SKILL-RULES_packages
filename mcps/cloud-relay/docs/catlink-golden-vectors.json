@@ -1,0 +1,49 @@
+{
+  "schema": "catlink-relay-golden-v1",
+  "wire_preface_hex": "43524c5901",
+  "cluster_secret": "demo-catlink-golden-secret-32-bytes-000000",
+  "auth_token": "demo-catlink-app-token-00000000",
+  "handshake": {
+    "peer_id": "P_owner_mobile_demo",
+    "machine_id": "android_demo",
+    "role": "client",
+    "challenge": "0123456789abcdef0123456789abcdef",
+    "timestamp_ms": 1796390400000,
+    "expected_auth_hmac_hex": "a0688980959afffed41ad997ad31f8378f327f3cb98e5f62ec45798f930b866a"
+  },
+  "aead_chacha20_poly1305": {
+    "msg_id": "msg_golden_0001",
+    "target_entity": "P_owner",
+    "from_peer": "P_owner_mobile_demo",
+    "origin_kind": "human_owner",
+    "created_at_ms": 1796390400000,
+    "compression": "none",
+    "nonce_hex": "00112233445566778899aabb",
+    "plaintext_json": "{\"op\":\"message\",\"body\":\"你好猫猫连线 CatLink 🐾\",\"sender_display\":{\"title\":\"主人\",\"host\":\"catlink_android\",\"machine_id\":\"android_demo\"}}",
+    "expected_key_hex": "14550155bbc165c3b9302447e5bb966e8d52448cbc29bde7beec7da678ffa3f6",
+    "expected_aad_utf8": "CAT-ENV-V1|msg_golden_0001|P_owner_mobile_demo|P_owner|human_owner|1796390400000",
+    "expected_plain_sha256": "dafadaf44466bfece679c3a2a7df66684716248e3c0922f88cabea5b195193d9",
+    "expected_ciphertext_b64": "pfZAVsthSFuOFhHlss2O3YPq0jZbWHUq9u7tfpQPhwkYSpfXbOlm0bmwyJKWxn+6TaH7vPZGKanU8/5DHjig4GaAk5F5NczMCSbW5vF7g+LBDDMOR7Ay0ZMwrRT4CAILIaw+nS8RhD6hwszF0IAb7ILc8EnKkBXYDRdgFrzeLKTt/xx37ZwjlOXEy7XKJzQKhYyi7MenDPFfPedCkzLAn1Fe"
+  },
+  "wire_frame_ping": {
+    "frame_type": 6,
+    "payload_json": "{\"ts_ms\":1796390400000}",
+    "expected_frame_hex": "06000000177b2274735f6d73223a313739363339303430303030307d"
+  },
+  "catlink_rpc_proof": {
+    "req_id": "rpc_golden_0001",
+    "expected_token_proof_hex": "b0a13a09d848a32e7e2bc1ff60606d8addd8645705ccbf0811ec4da9069e0322"
+  },
+  "catlink_rpc_proof_v2": {
+    "req_id": "rpc_golden_0001",
+    "ts_ms": 1796390400000,
+    "method": "GET",
+    "path": "/api/v1/directory",
+    "query": {
+      "refresh": "1"
+    },
+    "body": null,
+    "reply_entity": "P_owner",
+    "expected_token_proof_v2_hex": "704cf87050db4d783c7b17ac0ce1866384d4c4b3bbb79dd33575cbbe7315e980"
+  }
+}

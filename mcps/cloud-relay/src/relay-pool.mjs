@@ -623,9 +623,19 @@ export class CloudRelayPool extends EventEmitter {
       return;
     }
 
+    const logicalEntity =
+      decrypted.payload?.op === "owner_outbound" &&
+      typeof decrypted.payload?.meta?.conversation_entity === "string" &&
+      decrypted.payload.meta.conversation_entity.trim()
+        ? decrypted.payload.meta.conversation_entity.trim()
+        : null;
+
     let putRes;
     try {
-      putRes = preStored ?? this.#ringStore.putEnvelope(envelope);
+      putRes = preStored ?? this.#ringStore.putEnvelope(envelope, Date.now(), { logicalEntity });
+      if (preStored && logicalEntity) {
+        this.#ringStore.setLogicalEntity(envelope.msg_id, logicalEntity);
+      }
     } catch (err) {
       this.emit("inbound_error", { nodeId, error: err, envelope });
       return;
@@ -750,6 +760,7 @@ export class CloudRelayPool extends EventEmitter {
     ephemeral = false,
     compression = "auto",
     accessToken = undefined,
+    logicalEntity = null,
     timeoutMs = this.#sendTimeoutMs,
     signal,
   }) {
@@ -793,8 +804,18 @@ export class CloudRelayPool extends EventEmitter {
     };
 
     const skipRingStore = Boolean(ephemeral) || originKind === ORIGIN_KINDS.SYSTEM_CONTROL;
+    const resolvedLogicalEntity =
+      typeof logicalEntity === "string" && logicalEntity.trim()
+        ? logicalEntity.trim()
+        : payload?.op === "owner_outbound" &&
+            typeof payload?.meta?.conversation_entity === "string" &&
+            payload.meta.conversation_entity.trim()
+          ? payload.meta.conversation_entity.trim()
+          : null;
     // Persist locally first so even total cloud outage self-heals via RangeSync backfill upon reconnect.
-    const putRes = skipRingStore ? { localCursorSeq: null } : this.#ringStore.putEnvelope(envelope, createdAtMs);
+    const putRes = skipRingStore
+      ? { localCursorSeq: null }
+      : this.#ringStore.putEnvelope(envelope, createdAtMs, { logicalEntity: resolvedLogicalEntity });
 
     const ranked = this.rankNodesForMessage();
     if (ranked.length === 0) {
@@ -1222,8 +1243,82 @@ export class CloudRelayPool extends EventEmitter {
     return await Promise.all(tasks);
   }
 
-  queryMessages({ targetEntity = null, sinceCursor = 0, limit = 50, order = "asc" } = {}) {
-    const rows = this.#ringStore.listEnvelopes({ targetEntity, sinceCursor, limit, order });
+  storeLocalMessage({
+    targetEntity,
+    payload,
+    originKind = ORIGIN_KINDS.AGENT_PEER,
+    dedupeKey = null,
+    msgId = null,
+    fromMachine = null,
+    logicalEntity = null,
+    createdAtMs = Date.now(),
+  }) {
+    const resolvedMsgId = msgId || `msg_${createdAtMs}_${crypto.randomBytes(6).toString("hex")}`;
+    const resolvedDedupeKey = dedupeKey || `dedupe_${resolvedMsgId}`;
+    const encrypted = encryptRelayPayload({
+      clusterSecret: this.#clusterSecret,
+      msg_id: resolvedMsgId,
+      from_peer: this.#peerId,
+      target_entity: targetEntity,
+      origin_kind: originKind,
+      created_at_ms: createdAtMs,
+      payload,
+    });
+    const envelope = {
+      msg_id: resolvedMsgId,
+      dedupe_key: resolvedDedupeKey,
+      from_peer: this.#peerId,
+      from_machine: fromMachine || this.#machineId,
+      target_entity: targetEntity,
+      origin_kind: originKind,
+      created_at_ms: createdAtMs,
+      compression: encrypted.compression,
+      nonce_hex: encrypted.nonce_hex,
+      ciphertext_b64: encrypted.ciphertext_b64,
+      plain_sha256: encrypted.plain_sha256,
+    };
+    const resolvedLogicalEntity =
+      typeof logicalEntity === "string" && logicalEntity.trim()
+        ? logicalEntity.trim()
+        : payload?.op === "owner_outbound" &&
+            typeof payload?.meta?.conversation_entity === "string" &&
+            payload.meta.conversation_entity.trim()
+          ? payload.meta.conversation_entity.trim()
+          : null;
+    const stored = this.#ringStore.putEnvelope(envelope, createdAtMs, { logicalEntity: resolvedLogicalEntity });
+    return {
+      msg_id: resolvedMsgId,
+      dedupe_key: resolvedDedupeKey,
+      plain_sha256: encrypted.plain_sha256,
+      local_cursor_seq: stored.localCursorSeq ?? null,
+      status: stored.status,
+      inserted: stored.inserted,
+      envelope,
+      node_id: null,
+      ack: null,
+    };
+  }
+
+  queryMessages({
+    targetEntity = null,
+    matchLogicalEntity = false,
+    excludeSystemControl = false,
+    sinceCursor = 0,
+    beforeCursor = null,
+    limit = 50,
+    order = "asc",
+    latest = false,
+  } = {}) {
+    const rows = this.#ringStore.listEnvelopes({
+      targetEntity,
+      matchLogicalEntity,
+      excludeSystemControl,
+      sinceCursor,
+      beforeCursor,
+      limit,
+      order,
+      latest,
+    });
     const out = [];
     for (const row of rows) {
       const env = row.envelope;
@@ -1245,6 +1340,7 @@ export class CloudRelayPool extends EventEmitter {
         from_peer: env.from_peer,
         from_machine: env.from_machine,
         target_entity: env.target_entity,
+        logical_entity: row.logicalEntity || payload?.meta?.conversation_entity || env.target_entity,
         origin_kind: env.origin_kind,
         external_event_id: env.external_event_id ?? null,
         created_at_ms: env.created_at_ms,
@@ -1253,6 +1349,79 @@ export class CloudRelayPool extends EventEmitter {
         payload,
         decrypt_error: decryptError,
         states,
+      });
+    }
+    return out;
+  }
+
+  hasOlderMessages({ targetEntity = null, matchLogicalEntity = false, excludeSystemControl = false, beforeCursor = 0 } = {}) {
+    return this.#ringStore.hasOlderEnvelopes({ targetEntity, matchLogicalEntity, excludeSystemControl, beforeCursor });
+  }
+
+  listConversationPrefs() {
+    return this.#ringStore.listConversationPrefs();
+  }
+
+  getConversationPref(entityId) {
+    return this.#ringStore.getConversationPref(entityId);
+  }
+
+  updateConversationPref(entityId, patch = {}) {
+    return this.#ringStore.upsertConversationPref(entityId, patch);
+  }
+
+  listEntitySummaries(options = {}) {
+    const rawSummaries = this.#ringStore.listEntitySummaries(options);
+    return rawSummaries.map((item) => {
+      let lastMessage = null;
+      if (item.last_envelope) {
+        const env = item.last_envelope;
+        let payload = null;
+        try {
+          payload = decryptRelayPayload({
+            clusterSecret: this.#clusterSecret,
+            envelope: env,
+            parseJson: true,
+          }).payload;
+        } catch {
+          payload = null;
+        }
+        lastMessage = {
+          msg_id: env.msg_id,
+          from_peer: env.from_peer,
+          from_machine: env.from_machine,
+          origin_kind: env.origin_kind,
+          created_at_ms: env.created_at_ms,
+          local_cursor_seq: item.max_cursor_seq,
+          body: typeof payload?.body === "string" ? payload.body : "",
+          sender_display: payload?.sender_display ?? null,
+          has_bundle: Boolean(payload?.bundle_ref),
+        };
+      }
+      return {
+        entity_id: item.entity_id,
+        total_count: item.total_count,
+        max_cursor_seq: item.max_cursor_seq,
+        last_created_at_ms: item.last_created_at_ms,
+        read_cursor_seq: item.read_cursor_seq,
+        muted: item.muted,
+        pinned: item.pinned,
+        unread_count: item.unread_count,
+        last_message: lastMessage,
+      };
+    });
+  }
+
+  getEffectiveCloudNodes() {
+    const out = [];
+    for (const [nodeId, entry] of this.#entries.entries()) {
+      const merged = this.#mergeEndpointOverrides(entry.desc);
+      out.push({
+        node_id: nodeId,
+        state: merged.state,
+        cert_sha256: merged.cert_sha256,
+        priority: merged.priority ?? 100,
+        endpoints: merged.endpoints ?? [],
       });
     }
     return out;
@@ -1287,6 +1456,8 @@ export class CloudRelayPool extends EventEmitter {
         success_count: entry.successCount,
       });
     }
+    const ringStats = this.#ringStore.getStats();
+    const lanInfo = typeof this.lanStatusProvider === "function" ? this.lanStatusProvider() : null;
     return {
       peer_id: this.#peerId,
       machine_id: this.#machineId,
@@ -1295,7 +1466,10 @@ export class CloudRelayPool extends EventEmitter {
       subscribed_entities: [...this.#subscribedEntities],
       nodes,
       manifest_nodes: this.#manifest?.nodes ?? [],
-      ring_store: this.#ringStore.getStats(),
+      ring_store: ringStats,
+      ring_stats: ringStats,
+      lan_mesh: lanInfo?.lan_mesh ?? { enabled: false, connected_peers: [], port: 0, rtt_ms: null },
+      lan_peers: Array.isArray(lanInfo?.lan_peers) ? lanInfo.lan_peers : [],
     };
   }
 
