@@ -21,7 +21,8 @@ const DEFAULT_ALLOWED_EVENTS = [
 ];
 const STALE_LOCK_MINUTES = 15;
 const DEFAULT_GROUP_FILE_COUNT_LIMIT = 1500;
-const DEFAULT_GROUP_FILE_CLEANUP_BATCH = 100;
+const DEFAULT_GROUP_FILE_CLEANUP_BATCH = 150;
+const DEFAULT_GROUP_FILE_CLEANUP_PACE_MS = 60;
 const DEFAULT_GROUP_FILE_SCAN_COUNT = 2000;
 const RELAY_FILE_BUNDLE_NAME_RE = /^ncr-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}-[a-f0-9]{16}\.ncp$/u;
 const RECONCILIATION_CLOCK_SKEW_MS = 60 * 60 * 1000;
@@ -1195,6 +1196,12 @@ export function createNapCatNotifier(options = {}) {
     1,
     500,
   );
+  const groupFileCleanupPaceMs = positiveInteger(
+    env.NAPCAT_GROUP_FILE_CLEANUP_PACE_MS,
+    DEFAULT_GROUP_FILE_CLEANUP_PACE_MS,
+    0,
+    5000,
+  );
   const groupFileScanCount = positiveInteger(
     env.NAPCAT_GROUP_FILE_SCAN_COUNT,
     Math.max(DEFAULT_GROUP_FILE_SCAN_COUNT, groupFileCountLimit),
@@ -1676,7 +1683,11 @@ export function createNapCatNotifier(options = {}) {
       })
       .slice(0, groupFileCleanupBatch);
 
-    for (const { file } of candidates) {
+    for (let index = 0; index < candidates.length; index += 1) {
+      const { file } = candidates[index];
+      if (index > 0 && groupFileCleanupPaceMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, groupFileCleanupPaceMs));
+      }
       try {
         await callOneBot("delete_group_file", {
           group_id: groupId,

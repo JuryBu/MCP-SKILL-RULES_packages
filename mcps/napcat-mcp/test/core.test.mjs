@@ -1234,7 +1234,7 @@ test("group file upload deletes oldest files before upload at effective file cou
     uploader_name: index % 2 === 0 ? "ExampleBot" : "ExampleUser",
     modify_time: 1783000000 + index,
   })).reverse();
-  const fixture = await createFixture({ groupFiles: existingFiles });
+  const fixture = await createFixture({ groupFiles: existingFiles, env: { NAPCAT_GROUP_FILE_CLEANUP_PACE_MS: "0" } });
   try {
     const filePath = path.join(fixture.temporaryRoot, "at-cap.zip");
     fs.writeFileSync(filePath, "at-count-cap", "utf8");
@@ -1250,20 +1250,20 @@ test("group file upload deletes oldest files before upload at effective file cou
     assert.equal(result.groupFileCleanup.cleanupNeeded, true);
     assert.equal(result.groupFileCleanup.reportedFileCount, 1500);
     assert.equal(result.groupFileCleanup.listedRootFiles, 1500);
-    assert.equal(result.groupFileCleanup.deletedCount, 100);
+    assert.equal(result.groupFileCleanup.deletedCount, 150);
     assert.equal(result.groupFileCleanup.failedCount, 0);
     assert.equal(result.groupFileCleanup.deletedSample[0].fileName, "old-0000.zip");
 
     const deleteCalls = fixture.calls.filter((call) => call.action === "delete_group_file");
-    assert.equal(deleteCalls.length, 100);
+    assert.equal(deleteCalls.length, 150);
     assert.deepEqual(
       deleteCalls.slice(0, 3).map((call) => call.body.file_id),
       ["old-file-0000", "old-file-0001", "old-file-0002"],
     );
-    assert.equal(deleteCalls.at(-1).body.file_id, "old-file-0099");
+    assert.equal(deleteCalls.at(-1).body.file_id, "old-file-0149");
     assert.equal(fixture.groupFiles.some((file) => file.file_id === "old-file-0000"), false);
-    assert.equal(fixture.groupFiles.some((file) => file.file_id === "old-file-0100"), true);
-    assert.equal(fixture.groupFiles.length, 1401);
+    assert.equal(fixture.groupFiles.some((file) => file.file_id === "old-file-0150"), true);
+    assert.equal(fixture.groupFiles.length, 1351);
 
     const firstDeleteIndex = fixture.calls.findIndex((call) => call.action === "delete_group_file");
     const uploadIndex = fixture.calls.findIndex((call) => call.action === "upload_group_file");

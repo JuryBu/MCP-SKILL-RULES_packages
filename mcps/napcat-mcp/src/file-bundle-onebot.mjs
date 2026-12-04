@@ -140,7 +140,7 @@ async function confirmLocalChild(root, localPath, allowMissing) {
 
 export async function createFileBundleOneBot({
   workRoot, callOneBot, routeAuthorized, downloadOrigins = [], fileCountLimit = 1500, fetchImpl = fetch,
-  downloadTimeoutMs = 60_000, uploadTimeoutMs = 45_000,
+  downloadTimeoutMs = 60_000, uploadTimeoutMs = 45_000, deleteBatchPaceMs = 60,
 }) {
   if (!Number.isSafeInteger(fileCountLimit) || fileCountLimit < 1 || fileCountLimit > 4096) {
     issue("RELAY_FILE_SCAN_LIMIT_INVALID", "群文件扫描上限无效");
@@ -150,6 +150,9 @@ export async function createFileBundleOneBot({
   }
   if (!Number.isSafeInteger(uploadTimeoutMs) || uploadTimeoutMs < 1 || uploadTimeoutMs > 600_000) {
     issue("RELAY_FILE_UPLOAD_LIMIT_INVALID", "群文件上传期限无效");
+  }
+  if (!Number.isSafeInteger(deleteBatchPaceMs) || deleteBatchPaceMs < 0 || deleteBatchPaceMs > 5000) {
+    issue("RELAY_FILE_DELETE_PACE_INVALID", "群文件批量清理间隔无效");
   }
   const root = await fs.realpath(workRoot);
   const origins = new Set(downloadOrigins);
@@ -342,8 +345,8 @@ export async function createFileBundleOneBot({
     }
   }
 
-  async function inspectFile(route, fileId, { signal, candidate } = {}) {
-    const { all, identities } = await scopedFiles(route, signal);
+  function matchFileInListing(listing, route, fileId, candidate) {
+    const { all, identities } = listing;
     const matches = identities.filter((file) => file.id === fileId);
     if (matches.length === 1 && all.filter((raw) => raw?.file_id === fileId).length === 1) {
       return matches[0];
@@ -360,6 +363,16 @@ export async function createFileBundleOneBot({
       }
     }
     return null;
+  }
+
+  async function listScopeSnapshot(route, { signal } = {}) {
+    const listing = await scopedFiles(route, signal);
+    return { ...listing, folderId: pinnedFolderId(route) };
+  }
+
+  async function inspectFile(route, fileId, { signal, candidate, snapshot } = {}) {
+    const listing = snapshot ?? await scopedFiles(route, signal);
+    return matchFileInListing(listing, route, fileId, candidate);
   }
 
   async function downloadToPrivateFile(offer, route, expected, localDestination, signal) {
@@ -494,5 +507,98 @@ export async function createFileBundleOneBot({
     }
   }
 
-  return { readQuota, findUpload, upload, inspectFile, download, inspectAbsence, removeConfirmedFile };
+  async function paceDelete(paceIndex, signal) {
+    if (!(paceIndex > 0 && deleteBatchPaceMs > 0)) return;
+    signal?.throwIfAborted();
+    await new Promise((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, deleteBatchPaceMs);
+      timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  async function deleteConfirmedFromSnapshot(route, proven, liveFile, { signal, allowVolatileId = false, paceIndex = 0 } = {}) {
+    if (proven?.uploaderId !== route.selfQqId) return { status: "not_sent" };
+    const scoped = pinnedFolderId(route) !== null;
+    const relocate = scoped && allowVolatileId === true;
+    try {
+      if (!sameFile(liveFile, proven, relocate)) return { status: "not_sent" };
+      await checked(route, "delete", signal);
+      await paceDelete(paceIndex, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return { status: "not_sent" };
+    }
+    try {
+      await callGroupFiles(route, "delete", "delete_group_file", { group_id: route.groupId, file_id: liveFile.id }, signal);
+      return { status: "removed_deferred", deletedId: liveFile.id };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return { status: "unknown" };
+    }
+  }
+
+  async function verifyBatchAbsence(route, entries, { signal } = {}) {
+    const results = new Map();
+    if (!Array.isArray(entries) || entries.length === 0) return { verified: true, results };
+    const scopedFolderId = pinnedFolderId(route);
+    const snapIdentity = (identities, ignoreVolatileId = false) => JSON.stringify(
+      identities.map((file) => JSON.stringify(ignoreVolatileId
+        ? { name: file.name, uploaderId: file.uploaderId, bytes: file.bytes, busId: file.busId }
+        : file)).sort(),
+    );
+    if (scopedFolderId) {
+      const readScopedSnap = async () => {
+        const { rawRoot, folders } = await fetchScopedFolderIndex(route, signal, scopedFolderId);
+        if (!Array.isArray(rawRoot?.files) || !Array.isArray(folders)) return null;
+        const scoped = await scopedFiles(route, signal, { folders });
+        if (hasUnverifiedOtherFolders(folders, scoped.folderId)
+          || !hasConsistentScopedFolder(folders, route, scoped.folderId)) return null;
+        return { rawRoot, scoped };
+      };
+      const first = await readScopedSnap();
+      if (!first) return { verified: false, results };
+      const second = await readScopedSnap();
+      if (!second || snapIdentity(first.scoped.identities, true) !== snapIdentity(second.scoped.identities, true)) {
+        return { verified: false, results };
+      }
+      for (const entry of entries) {
+        const presentInRoot = second.rawRoot.files.some((raw) => raw?.file_id === entry.id);
+        const presentInScoped = second.scoped.all.some((raw) => raw?.file_id === entry.id)
+          || (entry.candidate && (second.scoped.identities.some((file) => file.uploaderId === entry.candidate.uploaderId
+            && file.name === entry.candidate.name && file.bytes === entry.candidate.bytes)
+            || second.scoped.all.some((raw) => raw?.file_name === entry.candidate.name)));
+        results.set(entry.id, !presentInRoot && !presentInScoped);
+      }
+      return { verified: true, results };
+    }
+    const first = await rootFiles(route, signal);
+    const firstQuota = await readQuota(route, { signal });
+    if (!isCompleteRoot(first, firstQuota.fileCount)) return { verified: false, results };
+    const second = await rootFiles(route, signal);
+    const secondQuota = await readQuota(route, { signal });
+    if (!isCompleteRoot(second, secondQuota.fileCount)
+      || JSON.stringify(firstQuota) !== JSON.stringify(secondQuota)
+      || snapIdentity(first.identities) !== snapIdentity(second.identities)) {
+      return { verified: false, results };
+    }
+    for (const entry of entries) {
+      const present = second.all.some((raw) => raw?.file_id === entry.id);
+      results.set(entry.id, !present);
+    }
+    return { verified: true, results };
+  }
+
+  return {
+    readQuota, findUpload, upload, inspectFile, download, inspectAbsence, removeConfirmedFile,
+    listScopeSnapshot, deleteConfirmedFromSnapshot, verifyBatchAbsence,
+    _defaultRemoveConfirmedFile: removeConfirmedFile,
+  };
 }

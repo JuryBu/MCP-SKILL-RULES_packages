@@ -7,17 +7,18 @@ function nonnegative(value) {
 }
 
 export function relayFileQuotaPolicy(limits) {
+  const largeGroup = Number.isSafeInteger(limits?.maxUploads) && limits.maxUploads >= 200;
   const result = {
     maxUploads: limits.maxUploads,
     maxUploadBytes: limits.maxUploadBytes,
-    reserveFiles: limits.reserveFiles ?? 2,
+    reserveFiles: limits.reserveFiles ?? (largeGroup ? 150 : 2),
     reserveBytes: limits.reserveBytes ?? 0,
     retentionMs: limits.retentionMs ?? 2 * 60 * 1000,
-    cleanupBatch: limits.cleanupBatch ?? 4,
+    cleanupBatch: limits.cleanupBatch ?? (largeGroup ? 180 : 4),
   };
   if (Object.values(result).some((value) => !nonnegative(value))
     || result.maxUploads < 1 || result.maxUploadBytes < 1
-    || result.cleanupBatch < 1 || result.cleanupBatch > 32) {
+    || result.cleanupBatch < 1 || result.cleanupBatch > 250) {
     throw Object.assign(new Error("群文件容量配置无效"), { code: "RELAY_FILE_QUOTA_POLICY_INVALID" });
   }
   return result;
@@ -86,7 +87,8 @@ export async function ensureRelayFileSpace({ route, incomingBytes, limits, io, n
   const result = (status, headroom = false) => ({ status, headroom, reclaimed });
   signal?.throwIfAborted();
   if (!(await io.routeStillAuthorized(binding, { signal }))) return result("route_changed");
-  let space = measureSpace(await io.readQuota(binding, { signal }), policy, incomingBytes);
+  let rawQuota = await io.readQuota(binding, { signal });
+  let space = measureSpace(rawQuota, policy, incomingBytes);
   if (space.status === "too_large" || space.status === "quota_unknown" || space.headroom) {
     return result(space.status, space.headroom);
   }
@@ -106,22 +108,82 @@ export async function ensureRelayFileSpace({ route, incomingBytes, limits, io, n
       && (!scoped || scopedReferences.get(scopedMetaKey(record)) === 1))
     .sort((left, right) => left.uploadedAt - right.uploadedAt
       || left.nativeFileId.localeCompare(right.nativeFileId));
+  const cleanupBatch = candidates.length > 0 && typeof io.beginCleanupBatch === "function"
+    ? await io.beginCleanupBatch(binding, { signal })
+    : null;
+  let estimatedQuota = { ...rawQuota };
+  let batchFinished = false;
+  let deferredCount = 0;
+  const finalizeBatch = async (settleSignal) => {
+    if (!cleanupBatch || batchFinished || typeof io.finishCleanupBatch !== "function") return { status: "ok", settledIds: [] };
+    batchFinished = true;
+    const settled = await io.finishCleanupBatch(binding, cleanupBatch, { signal: settleSignal });
+    if (Array.isArray(settled?.settledIds)) {
+      for (const settledId of settled.settledIds) reclaimed.push(settledId);
+    }
+    return settled;
+  };
   const considered = new Set();
-  for (const candidate of candidates) {
-    if (considered.size >= policy.cleanupBatch || space.headroom) break;
-    if (considered.has(candidate.nativeFileId)) continue;
-    considered.add(candidate.nativeFileId);
-    signal?.throwIfAborted();
-    if (!(await io.routeStillAuthorized(binding, { signal }))) return result("route_changed");
-    const file = await io.inspectFile(binding, candidate.nativeFileId, { signal, candidate });
-    if (!exactFile(file, candidate, scoped)) continue;
-    if (!(await io.routeStillAuthorized(binding, { signal }))) return result("route_changed");
-    signal?.throwIfAborted();
-    const outcome = await io.removeOwnedOnce(binding, candidate, file, { signal });
-    if (outcome?.status === "unknown") return result("cleanup_unknown");
-    if (outcome?.status !== "removed") continue;
-    reclaimed.push(candidate.nativeFileId);
-    space = measureSpace(await io.readQuota(binding, { signal }), policy, incomingBytes);
+  let earlyReturn = null;
+  try {
+    for (const candidate of candidates) {
+      if (considered.size >= policy.cleanupBatch || space.headroom) break;
+      if (considered.has(candidate.nativeFileId)) continue;
+      considered.add(candidate.nativeFileId);
+      signal?.throwIfAborted();
+      if (!(await io.routeStillAuthorized(binding, { signal }))) {
+        earlyReturn = "route_changed";
+        break;
+      }
+      const file = await io.inspectFile(binding, candidate.nativeFileId, { signal, candidate, cleanupBatch });
+      if (!exactFile(file, candidate, scoped)) continue;
+      if (!(await io.routeStillAuthorized(binding, { signal }))) {
+        earlyReturn = "route_changed";
+        break;
+      }
+      signal?.throwIfAborted();
+      const outcome = await io.removeOwnedOnce(binding, candidate, file, { signal, cleanupBatch });
+      if (outcome?.status === "unknown") {
+        earlyReturn = "cleanup_unknown";
+        break;
+      }
+      if (outcome?.status !== "removed" && outcome?.status !== "removed_deferred") continue;
+      if (outcome.status === "removed") {
+        reclaimed.push(candidate.nativeFileId);
+      } else {
+        deferredCount += 1;
+      }
+      estimatedQuota = {
+        ...estimatedQuota,
+        fileCount: Math.max(0, estimatedQuota.fileCount - 1),
+        usedBytes: Math.max(0, estimatedQuota.usedBytes - (nonnegative(file.bytes) ? file.bytes : 0)),
+      };
+      space = measureSpace(estimatedQuota, policy, incomingBytes);
+    }
+  } finally {
+    if (cleanupBatch && !batchFinished && deferredCount > 0) {
+      if (signal?.aborted) {
+        const settleController = new AbortController();
+        const settleTimer = setTimeout(() => settleController.abort(), 10_000);
+        settleTimer.unref?.();
+        try {
+          await finalizeBatch(settleController.signal);
+        } catch {
+        } finally {
+          clearTimeout(settleTimer);
+        }
+      } else {
+        await finalizeBatch(signal).catch(() => {});
+      }
+    }
+  }
+  signal?.throwIfAborted();
+  const settled = await finalizeBatch(signal);
+  if (earlyReturn === "route_changed") return result("route_changed");
+  if (earlyReturn === "cleanup_unknown" || settled?.status === "unknown") return result("cleanup_unknown");
+  if (reclaimed.length > 0) {
+    rawQuota = await io.readQuota(binding, { signal });
+    space = measureSpace(rawQuota, policy, incomingBytes);
     if (space.status === "quota_unknown" || space.status === "too_large") return result(space.status);
   }
   signal?.throwIfAborted();

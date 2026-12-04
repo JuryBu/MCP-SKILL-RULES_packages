@@ -185,15 +185,25 @@ export function createTaskRouter(options = {}) {
   const historyCount = Math.max(1, Math.min(50, Number(options.historyCount ?? 50)));
   const historyMaxPages = Math.max(1, Math.min(200, Number(options.historyMaxPages ?? 40)));
   const controlHistoryLookbackMs = Math.max(0, Number(options.controlHistoryLookbackMs ?? 15 * 60 * 1000));
+  const fullScanResyncIntervalMs = Math.max(60_000, Number(options.fullScanResyncIntervalMs ?? 6 * 60 * 60 * 1000));
+  const steadyStateLookbackMs = Math.max(controlHistoryLookbackMs, Number(options.steadyStateLookbackMs ?? 15 * 60 * 1000));
   const wakeLeaseMs = Math.max(1000, Number(options.wakeLeaseMs ?? 300000));
   const businessReminderIntervalMs = Math.max(60_000, Number(options.businessReminderIntervalMs ?? 12 * 60 * 60 * 1000));
   const now = typeof options.now === "function" ? options.now : () => new Date();
   const isMaintenanceActive = typeof options.isMaintenanceActive === "function"
     ? options.isMaintenanceActive
     : () => false;
+  let lastCoveredNewestAt = null;
+  let lastFullScanAt = null;
+  let lastTaskSignature = "";
+
+  function taskSignature(tasks) {
+    return tasks.map((task) => `${task.taskId}:${task.generation}:${task.ledgerInitialized ? 1 : 0}`).sort().join("\0");
+  }
 
   function historyBoundary(tasks) {
-    const candidates = [now().getTime() - controlHistoryLookbackMs];
+    const currentTime = now().getTime();
+    const candidates = [currentTime - controlHistoryLookbackMs];
     for (const task of tasks) {
       for (const value of [task.lastSeenAt, task.lastAckedAt, task.createdAt]) {
         const timestamp = Date.parse(value ?? "");
@@ -203,11 +213,27 @@ export function createTaskRouter(options = {}) {
         }
       }
     }
-    return Math.min(...candidates);
+    const rawBoundary = Math.min(...candidates);
+    const sig = taskSignature(tasks);
+    const hasUninitialized = tasks.some((task) => !task.ledgerInitialized);
+    const canUseIncremental = !hasUninitialized
+      && lastFullScanAt !== null
+      && lastCoveredNewestAt !== null
+      && sig === lastTaskSignature
+      && currentTime >= lastFullScanAt
+      && currentTime - lastFullScanAt < fullScanResyncIntervalMs;
+    if (!canUseIncremental) {
+      return { boundary: rawBoundary, fullScan: true, taskSig: sig };
+    }
+    return {
+      boundary: Math.max(rawBoundary, lastCoveredNewestAt - steadyStateLookbackMs),
+      fullScan: false,
+      taskSig: sig,
+    };
   }
 
   async function readHistoryForScan(tasks) {
-    const boundary = historyBoundary(tasks);
+    const { boundary, fullScan, taskSig } = historyBoundary(tasks);
     const first = await notifier.readRecentMessages({ count: historyCount });
     const messagesByKey = new Map();
     for (const message of first.messages ?? []) messagesByKey.set(historyMessageKey(message), message);
@@ -254,6 +280,7 @@ export function createTaskRouter(options = {}) {
     }
     const messages = [...messagesByKey.values()]
       .sort((left, right) => (messageTimestamp(left) ?? 0) - (messageTimestamp(right) ?? 0));
+    const newestMessageTs = messages.length ? messageTimestamp(messages.at(-1)) : null;
     return {
       messages,
       scannedCount: messages.length,
@@ -261,6 +288,7 @@ export function createTaskRouter(options = {}) {
       historyComplete,
       stopReason,
       boundaryAt: new Date(boundary).toISOString(),
+      _scanMeta: { fullScan, taskSig, newestMessageTs },
     };
   }
 
@@ -270,11 +298,9 @@ export function createTaskRouter(options = {}) {
       const eligible = history.messages
         .filter((message) => eligibleMessage(task, message))
         .sort((left, right) => messageTimestamp(left) - messageTimestamp(right));
-      if (!eligible.length) {
-        return { taskId: task.taskId, outcome: "no_new_message", scannedCount: history.scannedCount };
-      }
+      const hasExistingPending = Array.isArray(task.pendingMessages) && task.pendingMessages.length > 0;
       let messagesToObserve = eligible;
-      if (!task.ledgerInitialized) {
+      if (eligible.length && !task.ledgerInitialized) {
         const lastAckedAt = task.lastAckedAt === null ? null : Date.parse(task.lastAckedAt);
         const acknowledgedIndex = task.lastAckedSeq > 0
           ? eligible.findLastIndex((message) => messageSequence(message) === task.lastAckedSeq)
@@ -283,7 +309,7 @@ export function createTaskRouter(options = {}) {
           ? eligible.slice(acknowledgedIndex + 1)
           : eligible.filter((message) => lastAckedAt === null || messageTimestamp(message) >= lastAckedAt);
       }
-      if (!messagesToObserve.length) {
+      if (!messagesToObserve.length && !hasExistingPending) {
         return { taskId: task.taskId, outcome: "no_new_message", scannedCount: history.scannedCount };
       }
       const validMessages = [];
@@ -304,7 +330,38 @@ export function createTaskRouter(options = {}) {
         validMessages.push(message);
         validInputs.push(entry);
       }
-      if (!validMessages.length) {
+      let seenTask = task;
+      let machineReceipts = [];
+      let conversationReceipts = [];
+      if (validMessages.length) {
+        const observed = observeMessagesWithIsolation(
+          registry,
+          task,
+          validMessages,
+          validInputs,
+          skippedMalformedMessages,
+        );
+        const acceptedMessages = observed.acceptedMessages;
+        seenTask = observed.seenTask;
+        if (!acceptedMessages.length || !seenTask) {
+          if (!hasExistingPending) {
+            return {
+              taskId: task.taskId,
+              outcome: "malformed_messages_skipped",
+              scannedCount: history.scannedCount,
+              skippedMalformedMessages,
+            };
+          }
+          seenTask = task;
+        } else {
+          machineReceipts = controlPlane
+            ? await controlPlane.acknowledgeBusinessMessages(acceptedMessages, "machine_received")
+            : [];
+          conversationReceipts = controlPlane
+            ? await controlPlane.acknowledgeBusinessMessages(acceptedMessages, "conversation_received")
+            : [];
+        }
+      } else if (!hasExistingPending) {
         return {
           taskId: task.taskId,
           outcome: "malformed_messages_skipped",
@@ -312,29 +369,6 @@ export function createTaskRouter(options = {}) {
           skippedMalformedMessages,
         };
       }
-      const observed = observeMessagesWithIsolation(
-        registry,
-        task,
-        validMessages,
-        validInputs,
-        skippedMalformedMessages,
-      );
-      const acceptedMessages = observed.acceptedMessages;
-      const seenTask = observed.seenTask;
-      if (!acceptedMessages.length || !seenTask) {
-        return {
-          taskId: task.taskId,
-          outcome: "malformed_messages_skipped",
-          scannedCount: history.scannedCount,
-          skippedMalformedMessages,
-        };
-      }
-      const machineReceipts = controlPlane
-        ? await controlPlane.acknowledgeBusinessMessages(acceptedMessages, "machine_received")
-        : [];
-      const conversationReceipts = controlPlane
-        ? await controlPlane.acknowledgeBusinessMessages(acceptedMessages, "conversation_received")
-        : [];
       const pendingMessages = seenTask.pendingMessages
         .sort((left, right) => Date.parse(left.messageAt) - Date.parse(right.messageAt));
       const newMessages = pendingMessages
@@ -544,6 +578,21 @@ export function createTaskRouter(options = {}) {
     const ownerReplies = controlPlane ? await controlPlane.scanOwnerReplies() : null;
     const results = [];
     for (const task of tasks) results.push(await scanTask(task, history));
+    const controlOk = !controlGroup || (controlGroup.outcome !== "control_scan_error" && !controlGroup.error);
+    const tasksOk = results.every((result) => result.outcome !== "scan_error");
+    const meta = history._scanMeta;
+    if (controlOk && tasksOk && meta && history.stopReason !== "missing_receiver_local_anchor") {
+      const canAdvanceAnchor = meta.fullScan || history.historyComplete === true;
+      if (canAdvanceAnchor && meta.newestMessageTs !== null) {
+        lastCoveredNewestAt = lastCoveredNewestAt === null
+          ? meta.newestMessageTs
+          : Math.max(lastCoveredNewestAt, meta.newestMessageTs);
+      }
+      if (meta.fullScan && meta.newestMessageTs !== null) {
+        lastFullScanAt = now().getTime();
+        lastTaskSignature = meta.taskSig;
+      }
+    }
     return {
       scannedAt: new Date().toISOString(),
       openTaskCount: tasks.length,

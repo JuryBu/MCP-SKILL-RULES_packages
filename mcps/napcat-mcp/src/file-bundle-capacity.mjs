@@ -46,7 +46,51 @@ export function createFileBundleCapacity({ journal, localMachine, provider, rout
     return null;
   }
 
-  async function removeOwnedOnce(route, candidate, observed, { signal } = {}) {
+  const supportsBatchCleanup = typeof provider.listScopeSnapshot === "function"
+    && typeof provider.deleteConfirmedFromSnapshot === "function"
+    && typeof provider.verifyBatchAbsence === "function"
+    && provider.removeConfirmedFile === provider._defaultRemoveConfirmedFile;
+
+  async function beginCleanupBatch(route, { signal } = {}) {
+    if (!supportsBatchCleanup) return null;
+    const [snapshot, groupRecords] = await Promise.all([
+      provider.listScopeSnapshot(route, { signal }),
+      view(route.groupId, { signal }),
+    ]);
+    return { snapshot, groupRecords, pendingVerifications: [], deletedCount: 0 };
+  }
+
+  async function finishCleanupBatch(route, cleanupBatch, { signal } = {}) {
+    if (!cleanupBatch || cleanupBatch.pendingVerifications.length === 0) {
+      return { status: "ok", settledIds: [] };
+    }
+    const batchItems = cleanupBatch.pendingVerifications.splice(0);
+    let check;
+    try {
+      check = await provider.verifyBatchAbsence(route, batchItems.map((item) => ({
+        id: item.deletedId,
+        candidate: item.candidate,
+      })), { signal });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return { status: "unknown", settledIds: [] };
+    }
+    if (!check?.verified) return { status: "unknown", settledIds: [] };
+    let allSettled = true;
+    const settledIds = [];
+    for (const item of batchItems) {
+      if (check.results.get(item.deletedId) === true) {
+        const ok = await settleCleanup(item.claim, "removed");
+        if (ok) settledIds.push(item.nativeFileId);
+        else allSettled = false;
+      } else {
+        allSettled = false;
+      }
+    }
+    return { status: allSettled ? "ok" : "unknown", settledIds };
+  }
+
+  async function removeOwnedOnce(route, candidate, observed, { signal, cleanupBatch } = {}) {
     const options = { signal };
     const scoped = route?.fileBundleFolderId != null;
     const original = await journal.read(relayFileJournalKey("out", localMachine, candidate.transferId));
@@ -59,7 +103,7 @@ export function createFileBundleCapacity({ journal, localMachine, provider, rout
       || owned.bundleSha256 !== candidate.bundleSha256 || owned.receivedAt !== candidate.receivedAt
       || !Number.isSafeInteger(owned.receivedAt) || now() - owned.receivedAt < protection.retentionMs
       || !exact(original.value.file, observed, scoped)) return { status: "not_sent" };
-    const current = await view(route.groupId, options);
+    const current = cleanupBatch?.groupRecords ?? await view(route.groupId, options);
     if (current.some((entry) => entry.cleanupState === "deleting")
       || current.filter((entry) => entry.nativeFileId === owned.nativeFileId).length !== 1
       || (scoped && current.filter((entry) => entry.uploaderId === owned.uploaderId
@@ -72,6 +116,23 @@ export function createFileBundleCapacity({ journal, localMachine, provider, rout
       ...original.value, cleanupState: "deleting", cleanupAttemptId: randomUUID(),
     });
     if (!claim) return { status: "unknown" };
+    if (cleanupBatch && supportsBatchCleanup) {
+      const outcome = await provider.deleteConfirmedFromSnapshot(original.value.route, original.value.file, observed, {
+        ...options,
+        ...(scoped ? { allowVolatileId: true } : {}),
+        paceIndex: cleanupBatch.deletedCount,
+      });
+      if (outcome?.status === "not_sent") return await settleCleanup(claim, null) ? outcome : { status: "unknown" };
+      if (outcome?.status !== "removed_deferred") return { status: "unknown" };
+      cleanupBatch.deletedCount += 1;
+      cleanupBatch.pendingVerifications.push({
+        claim,
+        nativeFileId: candidate.nativeFileId,
+        deletedId: outcome.deletedId,
+        candidate: scoped ? original.value.file : undefined,
+      });
+      return { status: "removed_deferred" };
+    }
     const outcome = await provider.removeConfirmedFile(original.value.route, original.value.file, {
       ...options, ...(scoped ? { allowVolatileId: true } : {}),
     });
@@ -107,7 +168,14 @@ export function createFileBundleCapacity({ journal, localMachine, provider, rout
           await reconcile(route, options);
           return view(route.groupId, options);
         },
-        inspectFile: (_, fileId, options) => provider.inspectFile(route, fileId, options),
+        ...(supportsBatchCleanup ? {
+          beginCleanupBatch: (_, options) => beginCleanupBatch(route, options),
+          finishCleanupBatch: (_, batch, options) => finishCleanupBatch(route, batch, options),
+        } : {}),
+        inspectFile: (_, fileId, options) => provider.inspectFile(route, fileId, {
+          ...options,
+          snapshot: options?.cleanupBatch?.snapshot,
+        }),
         removeOwnedOnce,
       },
     });

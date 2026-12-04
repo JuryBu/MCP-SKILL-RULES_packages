@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-  [ValidateRange(1, 3600)][int]$IntervalSeconds = 30,
+  [ValidateRange(0, 3600)][int]$IntervalSeconds = 0,
   [string]$DataRoot = "",
   [string]$BrokerRoot = $env:CODEX_TOOLKIT_BROKER_ROOT,
   [switch]$RequireNoStopMarker
@@ -97,6 +97,18 @@ function Quote-Argument {
   return '"' + $Value.Replace('"', '\"') + '"'
 }
 
+$IntervalMilliseconds = if ($IntervalSeconds -gt 0) { $IntervalSeconds * 1000 } else { 120000 }
+if ($IntervalSeconds -eq 0 -and (Test-Path -LiteralPath $PrivateEnvPath)) {
+  try {
+    $PrivateEnv = Get-Content -LiteralPath $PrivateEnvPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $ConfiguredMilliseconds = [int]$PrivateEnv.NAPCAT_TASK_ROUTER_INTERVAL_MS
+    if ($ConfiguredMilliseconds -ge 10000 -and $ConfiguredMilliseconds -le 3600000) {
+      $IntervalMilliseconds = $ConfiguredMilliseconds
+    }
+  } catch {
+  }
+}
+
 $Arguments = @(
   $RunnerPath,
   "--registry", $RegistryPath,
@@ -108,7 +120,7 @@ $Arguments = @(
   "--lock", $LockPath,
   "--maintenance-file", $MaintenanceFilePath,
   "--alert-file", $AlertFilePath,
-  "--interval-ms", ([string]($IntervalSeconds * 1000)),
+  "--interval-ms", ([string]$IntervalMilliseconds),
   "--private-env", $PrivateEnvPath
 )
 $ArgumentLine = ($Arguments | ForEach-Object { Quote-Argument -Value $_ }) -join " "
@@ -138,7 +150,7 @@ if ($null -eq $RuntimeState) { throw "任务路由进程未在 10 秒内写出�
 [pscustomobject]@{
   started = $true
   pid = [int]$RuntimeState.pid
-  intervalSeconds = $IntervalSeconds
+  intervalSeconds = ($IntervalMilliseconds / 1000)
   runtimeStatePath = $RuntimeStatePath
   logPath = $LogPath
 } | ConvertTo-Json -Depth 8

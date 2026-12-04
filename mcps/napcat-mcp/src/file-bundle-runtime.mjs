@@ -104,8 +104,8 @@ export async function createFileBundleRuntime({
   const limits = relayBundleLimits(bundleLimits);
   const defaultMaxUploads = oneBot?.fileCountLimit ?? 1500;
   const effectiveMaxUploads = quotaLimits?.maxUploads ?? defaultMaxUploads;
-  const defaultReserveFiles = effectiveMaxUploads >= 100 ? 12 : 2;
-  const defaultCleanupBatch = effectiveMaxUploads >= 100 ? 16 : 4;
+  const defaultReserveFiles = effectiveMaxUploads >= 200 ? 150 : (effectiveMaxUploads >= 100 ? 12 : 2);
+  const defaultCleanupBatch = effectiveMaxUploads >= 200 ? 180 : (effectiveMaxUploads >= 100 ? 16 : 4);
   const spacePolicy = relayFileQuotaPolicy({
     maxUploads: defaultMaxUploads,
     maxUploadBytes: limits.maxBundleBytes,

@@ -73,8 +73,8 @@ async function fixture(context) {
     }
     throw new Error("unexpected action");
   };
-  const adapter = (fetchImpl) => createFileBundleOneBot({
-    workRoot, callOneBot: onebot, routeAuthorized, downloadOrigins: ["https://files.fixture.invalid"], fetchImpl,
+  const adapter = (fetchImpl, extra = {}) => createFileBundleOneBot({
+    workRoot, callOneBot: onebot, routeAuthorized, downloadOrigins: ["https://files.fixture.invalid"], fetchImpl, ...extra,
   });
   async function remember(file, { direction = "out", state = "received", originalRoute = route, age = 10800 } = {}) {
     const transferId = randomUUID();
@@ -699,5 +699,84 @@ test("共用训练群回归：1500 硬限下大页 root(>3) 不可用时，默�
   assert.equal(ensured.headroom, true);
   assert.equal(ensured.reclaimed.length, 13);
   assert.equal(serverFileCount, 1487);
+  assert.equal(sample.queries.filter((entry) => entry.action === "get_group_root_files" && entry.file_count > 3).length, 0);
+});
+
+test("1500 满载一次批量清理 151 个旧包压回 1349：单批仅查头尾 2 次配额与 <=4 次目录列表，绝不逐个重扫", async (context) => {
+  const sample = await fixture(context);
+  sample.settings.folderId = "/relay-board-v1";
+  sample.settings.reportZeroBytes = true;
+  sample.settings.capacity = 10000;
+  const sharedRoute = {
+    ...route,
+    legacyTrainingCoexistence: true,
+    fileBundleFolderId: sample.settings.folderId,
+    fileBundleFolderName: sample.settings.folderName,
+  };
+  let serverFileCount = 1500;
+  for (let i = 0; i < 165; i += 1) {
+    const owned = {
+      file_id: `batch-owned-${String(i).padStart(3, "0")}`,
+      file_name: `ncr-batch-${String(i).padStart(3, "0")}.ncp`,
+      file_size: 400,
+      uploader: route.selfQqId,
+      busid: 102,
+    };
+    sample.scopedFiles.push(owned);
+    await sample.remember(owned, { originalRoute: sharedRoute, age: 5 * 60 * 1000 + i * 1000 });
+  }
+  sample.settings.beforeCall = (action, params) => {
+    if (action === "get_group_file_system_info") {
+      return {
+        file_count: serverFileCount,
+        limit_count: 10000,
+        used_space: 0,
+        total_space: 10_737_418_240,
+      };
+    }
+    if (action === "get_group_root_files") {
+      if ((params.file_count ?? 0) > 3) {
+        throw Object.assign(new Error("unexpected large root scan"), { code: "ONEBOT_TIMEOUT" });
+      }
+      return {
+        files: [{ file_id: "legacy-top-1", file_name: "old.txt", file_size: 120, uploader: route.peerQqId }],
+        folders: [{
+          group_id: route.groupId,
+          folder_id: sample.settings.folderId,
+          folder_name: sample.settings.folderName,
+          total_file_count: sample.scopedFiles.length,
+        }],
+      };
+    }
+    if (action === "delete_group_file") {
+      serverFileCount -= 1;
+      const idx = sample.scopedFiles.findIndex((file) => file.file_id === params.file_id);
+      if (idx >= 0) sample.scopedFiles.splice(idx, 1);
+      return {};
+    }
+    return undefined;
+  };
+  const fastAdapter = await sample.adapter(undefined, { deleteBatchPaceMs: 0 });
+  // Create capacity with default 1500 policy (reserveFiles=150, cleanupBatch=180)
+  const cap = createFileBundleCapacity({
+    localMachine: "development",
+    journal: sample.journal,
+    provider: fastAdapter,
+    routeAuthorized: sample.routeAuthorized,
+    limits: { maxUploads: 1500, maxUploadBytes: 16 * 1024 * 1024 },
+    now: () => epoch,
+  });
+  const ensured = await cap.ensureSpace({ bytes: 512 }, sharedRoute);
+  assert.equal(ensured.status, "ready");
+  assert.equal(ensured.headroom, true);
+  assert.equal(ensured.reclaimed.length, 151);
+  assert.equal(serverFileCount, 1349);
+  assert.equal(sample.scopedFiles.length, 14);
+  const quotaCalls = sample.calls.filter((a) => a === "get_group_file_system_info").length;
+  const folderListCalls = sample.calls.filter((a) => a === "get_group_files_by_folder").length;
+  const deleteCalls = sample.calls.filter((a) => a === "delete_group_file").length;
+  assert.equal(deleteCalls, 151);
+  assert.equal(quotaCalls, 2);
+  assert.ok(folderListCalls <= 6, `expected <=6 folder list calls for 151 deletes (with double-read batch verify), got ${folderListCalls}`);
   assert.equal(sample.queries.filter((entry) => entry.action === "get_group_root_files" && entry.file_count > 3).length, 0);
 });

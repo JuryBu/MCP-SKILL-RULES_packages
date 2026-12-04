@@ -591,3 +591,121 @@ test("multiple open tasks share one fixed-group history read", async () => {
   assert.equal(result.wakeCount, 2);
   assert.deepEqual(wakes.map((entry) => entry.threadId), ["thread-a", "thread-b"]);
 });
+
+test("steady-state scans stop at recent anchor instead of re-paginating stale months-old tasks", async () => {
+  const baseMs = Date.parse("2026-12-04T12:00:00.000Z");
+  // Simulate 150 recent messages spanning the last 3 hours (1 per minute, newest = baseMs)
+  const allMessages = Array.from({ length: 150 }, (_, index) => message(index + 1, {
+    taskId: "other-task",
+    time: new Date(baseMs - (149 - index) * 60_000).toISOString(),
+  }));
+  let totalReadCalls = 0;
+  let currentNow = baseMs + 30_000;
+  let tasks = [task({
+    taskId: "ancient-open-task",
+    createdAt: "2026-08-02T09:32:26.000Z",
+    lastSeenAt: "2026-08-07T13:48:20.000Z",
+  })];
+  const registry = {
+    list: () => tasks,
+    observeMessages: () => tasks[0],
+    acquireWakeLease: () => ({ acquired: false, reason: "no_pending" }),
+    confirmWakeSent: () => {},
+    releaseWakeLease: () => {},
+  };
+  const notifier = {
+    async readRecentMessages(input) {
+      totalReadCalls += 1;
+      if (input.message_seq === undefined) return { scannedCount: 50, messages: allMessages.slice(100) };
+      const anchor = Number(input.message_seq);
+      const start = Math.max(0, anchor - 51);
+      const end = Math.max(0, anchor - 1);
+      return { scannedCount: end - start, messages: allMessages.slice(start, end) };
+    },
+  };
+  const router = createTaskRouter({
+    registry,
+    notifier,
+    bridge: { wake: async () => ({ outcome: "accepted" }) },
+    now: () => new Date(currentNow),
+  });
+  // First (cold-start) scan paginates through all available pages
+  const first = await router.scanOnce();
+  assert.equal(first.history.pagesScanned, 4);
+  const callsAfterFirst = totalReadCalls;
+  // Second and third steady-state scans cover the 50 latest messages (spanning 50m > 15m steady lookback) in 1 page!
+  currentNow += 180_000;
+  const second = await router.scanOnce();
+  assert.equal(second.history.pagesScanned, 1);
+  currentNow += 180_000;
+  const third = await router.scanOnce();
+  assert.equal(third.history.pagesScanned, 1);
+  assert.equal(totalReadCalls - callsAfterFirst, 2);
+  // When a new open task is registered, router performs a fresh full scan automatically
+  tasks = [...tasks, task({ taskId: "newly-opened-task", generation: 1, createdAt: "2026-12-04T09:00:00.000Z" })];
+  const afterNewTask = await router.scanOnce();
+  assert.equal(afterNewTask.history.pagesScanned, 4);
+});
+
+test("incremental scan still wakes existing ledger pendingMessages even when pushed off page 1", async () => {
+  const baseMs = Date.parse("2026-12-04T12:00:00.000Z");
+  let currentNow = baseMs;
+  const wakes = [];
+  const existingPending = {
+    messageSeq: 10,
+    messageAt: new Date(baseMs - 30 * 60_000).toISOString(),
+    replyRequired: false,
+    expectedReply: null,
+    replyDeadlineAt: null,
+    nextCheckAt: null,
+    lastRemindedAt: null,
+  };
+  let currentTask = task({
+    taskId: "pending-task",
+    createdAt: new Date(baseMs - 60 * 60_000).toISOString(),
+    lastSeenAt: existingPending.messageAt,
+    pendingMessages: [existingPending],
+  });
+  const recentOnly = Array.from({ length: 50 }, (_, idx) => message(100 + idx, {
+    taskId: "other-task",
+    time: new Date(baseMs - (49 - idx) * 60_000).toISOString(),
+  }));
+  const registry = {
+    list: () => [{ ...currentTask }],
+    observeMessages: () => currentTask,
+    acquireWakeLease: ({ wakeId }) => ({ acquired: true, wakeSentAt: new Date(currentNow).toISOString(), wakeId }),
+    confirmWakeSent: () => {
+      currentTask = {
+        ...currentTask,
+        pendingMessages: currentTask.pendingMessages.map((m) => ({ ...m, lastRemindedAt: new Date(currentNow).toISOString() })),
+      };
+    },
+    releaseWakeLease: () => {},
+  };
+  let busy = true;
+  const router = createTaskRouter({
+    registry,
+    notifier: {
+      readRecentMessages: async (input) => (input.message_seq === undefined ? { scannedCount: 50, messages: recentOnly } : { scannedCount: 0, messages: [] }),
+    },
+    bridge: {
+      wake: async (input) => {
+        if (busy) return { outcome: "busy", status: "busy" };
+        wakes.push(input);
+        return { outcome: "accepted", status: "busy", turn: { id: "t-1" } };
+      },
+    },
+    now: () => new Date(currentNow),
+  });
+  // First scan: thread busy, pending remains
+  const first = await router.scanOnce();
+  assert.equal(first.results[0].outcome, "thread_busy");
+  // Second scan (incremental, page 1 only has other-task): must still wake existingPending!
+  currentNow += 180_000;
+  busy = false;
+  const second = await router.scanOnce();
+  assert.equal(second.history.pagesScanned, 1);
+  assert.equal(second.wakeCount, 1);
+  assert.equal(wakes.length, 1);
+  assert.deepEqual(wakes[0].pendingMessageSeqs, [10]);
+});

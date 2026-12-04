@@ -125,3 +125,39 @@ test("只有本次上传能放下时不谎报预留余量，也不扩大清理�
     status: "ready", headroom: false, reclaimed: [],
   });
 });
+
+test("1500 大群上限默认一次清理 151 个留足 150 空位，且配额查询只打头尾 2 次", async () => {
+  let fileCount = 1500;
+  const records = Array.from({ length: 170 }, (_, idx) => record(`old-${String(idx).padStart(3, "0")}`, now - 500_000 + idx * 1000));
+  const files = new Map(records.map((value) => [value.nativeFileId, {
+    id: value.nativeFileId, name: value.name, bytes: value.bytes, uploaderId: value.uploaderId,
+  }]));
+  const calls = [];
+  const deleted = [];
+  const io = {
+    async routeStillAuthorized() { return true; },
+    async readQuota() {
+      calls.push("quota");
+      return { fileCount, fileCapacity: 10_000, usedBytes: fileCount * 100, totalBytes: 10_000_000 };
+    },
+    async readFileRecords() { return records; },
+    async inspectFile(_, nativeFileId) { return files.get(nativeFileId); },
+    async removeOwnedOnce(_, candidate, observed) {
+      assert.equal(candidate.nativeFileId, observed.id);
+      deleted.push(observed.id);
+      fileCount -= 1;
+      return { status: "removed" };
+    },
+  };
+  const result = await ensureRelayFileSpace({
+    route, incomingBytes: 200,
+    limits: { maxUploads: 1500, maxUploadBytes: 16 * 1024 * 1024 },
+    io, now,
+  });
+  assert.equal(result.status, "ready");
+  assert.equal(result.headroom, true);
+  assert.equal(result.reclaimed.length, 151);
+  assert.equal(deleted.length, 151);
+  assert.equal(fileCount, 1349);
+  assert.equal(calls.length, 2);
+});
