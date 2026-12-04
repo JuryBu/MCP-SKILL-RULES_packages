@@ -11,6 +11,13 @@
       "username": "synthetic-room@chatroom",
       "ownerSenderUsername": "synthetic-owner-wxid",
       "state": "enrolling",
+      "selfServeReadOnly": {
+        "enabled": false,
+        "audience": "local_mcp",
+        "context_read_capability": false,
+        "allowed_hosts": [],
+        "policy_ref": "receiver-owned-local-context-policy"
+      },
       "outbound": {
         "enabled": false,
         "text": false,

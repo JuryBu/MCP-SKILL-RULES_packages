@@ -268,6 +268,100 @@ def test_context_capability_create_requires_private_first_stable_subscription(
     assert created["context_read_capability"] == 1
 
 
+def _enable_local_context_policy(allowed_hosts: list[str]) -> None:
+    binding = json.loads(server.BINDING_FILE.read_text(encoding="utf-8"))
+    binding["routes"][0]["selfServeReadOnly"] = {
+        "enabled": True,
+        "audience": "local_mcp",
+        "context_read_capability": True,
+        "allowed_hosts": allowed_hosts,
+        "policy_ref": "synthetic-shared-context",
+    }
+    server.BINDING_FILE.write_text(json.dumps(binding), encoding="utf-8")
+
+
+@pytest.mark.parametrize("host", ["codex", "antigravity"])
+def test_self_service_context_create_uses_current_baseline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, host: str,
+) -> None:
+    event_ledger = configure_private_layer(monkeypatch, tmp_path)
+    _enable_local_context_policy(["codex", "antigravity"])
+    old_event = event_ledger.ingest_event(
+        "route-synthetic", "old-synthetic-message", "text", {"visible_text": "old"},
+    )
+
+    created = server.wechat_subscription_create(
+        "route-synthetic",
+        "conversation-unlisted",
+        1,
+        target_host=host,
+        context_read_capability=True,
+    )
+
+    assert created["context_read_capability"] == 1
+    assert created["send_capability"] == 0
+    assert created["target_host"] == host
+    assert created["baseline_event_seq"] == old_event["event_seq"]
+    assert server.wechat_events_list(subscription_id=created["subscription_id"]) == []
+    assert server.wechat_wake_info(subscription_id=created["subscription_id"])["wake_id"] is None
+
+
+def test_self_service_context_upgrade_keeps_pending_and_never_adds_send(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    event_ledger = configure_private_layer(monkeypatch, tmp_path)
+    _enable_local_context_policy(["codex", "antigravity"])
+    created = server.wechat_subscription_create(
+        "route-synthetic", "conversation-existing", 1, target_host="antigravity",
+    )
+    subscription_id = created["subscription_id"]
+    event_ledger.ingest_event(
+        "route-synthetic", "pending-synthetic-message", "text", {"visible_text": "pending"},
+    )
+    pending_before = server.wechat_events_list(subscription_id=subscription_id)
+    wake_before = server.wechat_wake_info(subscription_id=subscription_id)
+    assert len(pending_before) == 1
+    assert wake_before["wake_id"]
+
+    upgraded = server.wechat_subscription_set_capabilities(
+        subscription_id, 1, listen_capability=True, send_capability=False,
+        context_read_capability=True,
+    )
+
+    assert upgraded["context_read_capability"] == 1
+    assert upgraded["send_capability"] == 0
+    assert upgraded["baseline_event_seq"] == created["baseline_event_seq"]
+    assert upgraded["target_host"] == created["target_host"]
+    assert server.wechat_events_list(subscription_id=subscription_id) == pending_before
+    assert server.wechat_wake_info(subscription_id=subscription_id) == wake_before
+    with pytest.raises(LedgerError) as send_denied:
+        server.wechat_subscription_set_capabilities(
+            subscription_id, 1, listen_capability=True, send_capability=True,
+            context_read_capability=False, policy_ref="different-synthetic-policy",
+        )
+    assert send_denied.value.code == "SELF_SERVICE_READ_ONLY"
+
+
+def test_self_service_context_respects_host_and_explicit_subscription_policy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    configure_private_layer(monkeypatch, tmp_path)
+    _enable_local_context_policy(["codex"])
+
+    with pytest.raises(LedgerError) as host_denied:
+        server.wechat_subscription_create(
+            "route-synthetic", "conversation-unlisted", 1, target_host="antigravity",
+            context_read_capability=True,
+        )
+    assert host_denied.value.code == "CONTEXT_SUBSCRIPTION_ID_REQUIRED"
+    with pytest.raises(SubscriptionPolicyError) as explicit_denied:
+        server.wechat_subscription_set_capabilities(
+            "subscription-synthetic", 1, listen_capability=True, send_capability=False,
+            context_read_capability=True,
+        )
+    assert explicit_denied.value.code == "UNVERIFIED"
+
+
 def test_context_private_gate_does_not_expand_to_listen_send_disable_or_state_checks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

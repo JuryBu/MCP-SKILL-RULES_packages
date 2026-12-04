@@ -391,6 +391,53 @@ def _insert_synthetic_history(
         connection.close()
 
 
+def test_new_self_service_subscription_can_read_latest_history_without_delivery(
+    context_fixture: dict[str, Any],
+) -> None:
+    fixture = context_fixture
+    private_route = next(entry for entry in fixture["binding_document"]["routes"] if entry["route_id"] == ROUTE_ID)
+    private_route["selfServeReadOnly"] = {
+        "enabled": True,
+        "audience": "local_mcp",
+        "context_read_capability": True,
+        "allowed_hosts": ["antigravity"],
+        "policy_ref": "synthetic-shared-context",
+    }
+    ledger = fixture["ledger"]
+    created = ledger.register_subscription(
+        ROUTE_ID,
+        "conversation-new-history",
+        1,
+        target_host="antigravity",
+        context_read_capability=True,
+        policy_ref="self-serve-context:synthetic-shared-context",
+    )
+    subscription_id = created["subscription_id"]
+    _insert_synthetic_history(fixture, 8, 1_699_999_999, "Older imported source row")
+    initial_state = _ledger_state(ledger)
+
+    first = fixture["reader"].read(subscription_id, latest=True, before=6, max_messages=2)
+    assert [message["local_id"] for message in first["messages"]] == [1, 2]
+    assert first["continuation_cursor"]
+    _insert_synthetic_history(fixture, 9, 1_700_000_009, "After the first page")
+    rest = fixture["reader"].read(
+        subscription_id, latest=True, before=6, continuation_cursor=first["continuation_cursor"],
+    )
+    assert [message["local_id"] for message in rest["messages"]] == [3, 4, 5, 6, 7]
+    image = next(message for message in rest["messages"] if message["kind"] == "image")
+    attachment_ref = image["attachment"]["attachment_ref"]
+    assert fixture["resolver"].resolve(subscription_id, attachment_ref)["kind"] == "image"
+    assert _ledger_state(ledger) == initial_state
+
+    private_route["selfServeReadOnly"]["enabled"] = False
+    with pytest.raises(LedgerError) as context_denied:
+        fixture["reader"].read(subscription_id, latest=True)
+    assert context_denied.value.code == "CONTEXT_PRIVATE_POLICY_UNVERIFIED"
+    with pytest.raises(LedgerError) as attachment_denied:
+        fixture["resolver"].resolve(subscription_id, attachment_ref)
+    assert attachment_denied.value.code == "CONTEXT_PRIVATE_POLICY_UNVERIFIED"
+
+
 def test_default_phone_sync_history_does_not_widen_explicit_directions(
     context_fixture: dict[str, Any],
 ) -> None:

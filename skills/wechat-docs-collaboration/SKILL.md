@@ -29,6 +29,12 @@ One route event is materialized once, then intentionally delivered to every acti
 
 Each subscription has at most one active merged wake. Pending 0 to 1 creates it; later messages join the same set. Do not infer order from WeChat row numbers, file sizes, message indexes, or UUID lexical order.
 
+## Subscribe and read history
+
+For a route explicitly approved for local self-service history, call `wechat_subscription_create` for this conversation with `context_read_capability=true`, `send_capability=false`, and leave `subscription_id` and `policy_ref` empty. To add history to an existing listen-only subscription, use `wechat_subscription_set_capabilities` with its original subscription ID and generation, again leaving `policy_ref` empty. The upgrade preserves unread deliveries and does not replay old history. Listen permission alone does not authorize historical reads; report a missing or revoked policy instead of trying other routes or subscriptions.
+
+Call `wechat_message_context_read(subscription_id=..., latest=true)` to read a bounded slice from the newest source message when there is no existing anchor. Use explicit message or event anchors for other ranges. This reads the current source snapshot without changing pending deliveries; check `wechat_status` before assuming a stale snapshot is current. Resolve a historical attachment only through the issuing subscription and its returned attachment reference.
+
 ## Govern outbound and document mutations
 
 Route enrollment and listening never imply permission to send. A human-facing WeChat send, file upload, Tencent Docs create/update, or other mutation requires an unchanged, unexpired draft, a non-empty earlier-user `owner_authorization_refs` list, and a unique `dedupe_key`, unless a receiver-private policy contains an applicable persistent owner authorization.

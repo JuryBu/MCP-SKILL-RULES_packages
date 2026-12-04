@@ -625,6 +625,26 @@ class DbObserver:
             observations.append(observation)
         return observations
 
+    def read_latest_route_message(
+        self,
+        binding: RouteBinding,
+        maximum_local_id: int,
+    ) -> Observation | None:
+        """Find the newest source-time message at a fixed local-id cutoff."""
+        self._load_sender_cache()
+        path = self._msg_db_path()
+        if maximum_local_id < 1 or not path.exists():
+            return None
+        conn = self._open_read_only(path)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = self._read_message_rows(
+                conn, binding, 0, maximum_local_id, descending=True, limit=1, chronological=True,
+            )
+            return self._observation_from_row(binding, rows[0], forwarded_budget=0) if rows else None
+        finally:
+            conn.close()
+
     def read_route_message_window(
         self,
         binding: RouteBinding,

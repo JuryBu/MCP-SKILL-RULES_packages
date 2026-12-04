@@ -21,7 +21,13 @@ receiver private layer
 
 ## 私有历史读取策略
 
-启用局部上下文读取至少同时满足：账本与 private binding 都唯一精确匹配同一 `subscription_id/route_id/conversation_id/generation`；两层均为 active 且 `context_read_capability=true`；两层非空 `policy_ref` constant-time 一致并明确允许该 route 的局部双向上下文；当前活动微信账号与 route owner scope 一致。每次上下文读取与 `attctx_` 解析都会重新读取并核验私有策略，缺失、重复、漂移或撤销立即 fail-closed。返回的 `msgctx_`、`attctx_` 与 continuation 只在本机私有 HMAC key 下有效，不得写入公开日志或跨 subscription 共享。
+逐订阅授权仍要求账本与 private binding 唯一精确匹配 `subscription_id/route_id/conversation_id/generation/target_host`、两层均为 active、`context_read_capability=true` 且策略引用一致。关闭监听不等于打开历史，更不授予发送权限。
+
+需要让两个宿主的工作对话自主订阅时，可对**明确获准让本机调用者读取历史的精确微信会话**启用 `routes[].selfServeReadOnly`。它默认关闭；启用需要 `enabled=true`、`context_read_capability=true`、`audience="local_mcp"`、有效的 `policy_ref` 与允许的 `allowed_hosts`。这项配置授权给所有能调用该**本机** MCP 的客户端；`allowed_hosts` 约束提醒的目的宿主，不鉴别调用者。共享入口没有可信的当前对话身份。对不能共享给本机调用者的微信会话保持关闭，也不要在远程暴露的 MCP 入口启用。已逐订阅配置过的会话仍遵循逐订阅策略，不能转用自助绕过拒绝。
+
+自助创建时指定 `context_read_capability=true` 与 `send_capability=false`，由服务分配订阅 ID 和策略引用。已有的未单独配置的监听订阅可用 `wechat_subscription_set_capabilities` 原地加开，保留待处理、提醒和游标；自助订阅不能换普通策略开启发送。刚建完还没收到事件的订阅，可用 `wechat_message_context_read(latest=true)` 按快照读取最近一条消息及其前文，不回放、不入账、不改确认状态。
+
+两种授权方式都核对活动微信账号与精确会话身份，每次正文和 `attctx_` 读取都重新查私有策略。关闭自助授权时禁用历史正文和已签发的历史附件引用，不清未读；回退旧版时自助历史读取会被旧版拒绝，既有监听和账本继续使用。返回的 `msgctx_`、`attctx_` 与 continuation 只在本机有效，不在公开日志中记录，也不跨订阅共享。
 
 `target_host` 也必须精确一致，省略只兼容已有 Codex 订阅。Antigravity 的发送订阅另需私有匹配条目的 `send_capability=true`，与历史上下文权限无关。向外发送前继续验证微信会话、草稿和总开关；其原生用户批准与接收确认只保存查回标识，不保存通过核验的原始对话正文。
 

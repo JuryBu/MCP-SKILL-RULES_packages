@@ -34,7 +34,7 @@ from .message_context import MessageContextReader
 from .outbound import SafeTextOutbound
 from .office_converter import LocalOfficeConverter
 from .route_verifier import PrivateBindingRouteVerifier
-from .subscription_policy import PrivateBindingSubscriptionPolicyVerifier
+from .subscription_policy import PrivateBindingSubscriptionPolicyVerifier, is_self_service_context_ref
 from .runtime_flags import resolve_private_runtime_environment_value, resolve_private_runtime_gate
 from .tencent_docs import TencentDocsMcpClient, classify_tool
 from .wake_notifier import (
@@ -685,13 +685,15 @@ def wechat_subscription_create(
     target_host: TargetHost = "codex",
     delivery_policy: DeliveryPolicy = "next_model_boundary",
 ) -> dict[str, Any]:
-    """Create an exclusive session for one route/conversation/generation at the current event baseline."""
+    """Create a subscription at the current event baseline.
+
+    For self-service context on an approved local route, set context_read_capability=true,
+    keep send_capability=false, and leave subscription_id and policy_ref empty.
+    """
+    event_ledger = ledger()
+    if send_capability and is_self_service_context_ref(policy_ref):
+        raise LedgerError("SELF_SERVICE_READ_ONLY", "自助历史读取策略不授予发送权限")
     if context_read_capability or (target_host == "antigravity" and send_capability):
-        if not subscription_id.strip():
-            raise LedgerError(
-                "CONTEXT_SUBSCRIPTION_ID_REQUIRED" if context_read_capability else "SUBSCRIPTION_REQUIRED",
-                "启用历史读取或反重力发送前，必须先在 private binding 登记稳定 subscription_id",
-            )
         scope = {
             "subscription_id": subscription_id,
             "route_id": route_id,
@@ -700,13 +702,35 @@ def wechat_subscription_create(
             "state": "active",
             "policy_ref": policy_ref,
             "target_host": target_host,
+            "send_capability": send_capability,
         }
         verifier = PrivateBindingSubscriptionPolicyVerifier(_load_binding_document())
+        ledger_route = None
+        if context_read_capability and not send_capability and (
+            not policy_ref or is_self_service_context_ref(policy_ref)
+        ):
+            ledger_route = event_ledger.get_route(route_id)
+            if not policy_ref:
+                policy_ref = verifier.self_service_context_ref(scope, ledger_route) or ""
+                if policy_ref:
+                    subscription_id = subscription_id or str(uuid.uuid4())
+        if not subscription_id.strip():
+            if context_read_capability and not send_capability:
+                raise LedgerError(
+                    "CONTEXT_SUBSCRIPTION_ID_REQUIRED",
+                    "自助读取历史请留空 subscription_id 和 policy_ref，并使用获准自助的微信会话；"
+                    "逐订阅授权请填写已有的 ID 和策略引用",
+                )
+            raise LedgerError(
+                "CONTEXT_SUBSCRIPTION_ID_REQUIRED" if context_read_capability else "SUBSCRIPTION_REQUIRED",
+                "涉及发送时必须使用已登记的私有订阅",
+            )
+        scope.update(subscription_id=subscription_id, policy_ref=policy_ref)
         if context_read_capability:
-            verifier.verify_context(scope)
+            verifier.verify_context(scope, ledger_route)
         if target_host == "antigravity" and send_capability:
             verifier.verify_send(scope)
-    return ledger().register_subscription(
+    return event_ledger.register_subscription(
         route_id,
         conversation_id,
         generation,
@@ -739,7 +763,11 @@ def wechat_subscription_set_capabilities(
     context_read_capability: bool | None = None,
     policy_ref: str = "",
 ) -> dict[str, Any]:
-    """Update independent listen/send/context-read capabilities; send or context read requires private policy."""
+    """Update independent capabilities without changing the subscription baseline or its deliveries.
+
+    To enable self-service context on an existing listen-only subscription, use
+    its subscription_id and generation, leave policy_ref empty, and keep send_capability=false.
+    """
     event_ledger = ledger()
     subscription = event_ledger.get_subscription(subscription_id)
     effective_context_read = (
@@ -748,7 +776,15 @@ def wechat_subscription_set_capabilities(
         else context_read_capability
     )
     current_policy_ref = str(subscription.get("policy_ref") or "")
+    if is_self_service_context_ref(current_policy_ref):
+        if send_capability:
+            raise LedgerError("SELF_SERVICE_READ_ONLY", "自助订阅不支持发送")
+        if policy_ref and not is_self_service_context_ref(policy_ref):
+            raise LedgerError("SELF_SERVICE_READ_ONLY", "自助订阅不能换用普通策略")
+        policy_ref = policy_ref or current_policy_ref
     effective_policy_ref = policy_ref or current_policy_ref
+    if send_capability and is_self_service_context_ref(effective_policy_ref):
+        raise LedgerError("SELF_SERVICE_READ_ONLY", "自助历史读取策略不授予发送权限")
     requires_context_recheck = (
         context_read_capability is True
         or effective_policy_ref != current_policy_ref
@@ -756,14 +792,21 @@ def wechat_subscription_set_capabilities(
         or (send_capability and not subscription.get("send_capability"))
     )
     if effective_context_read and requires_context_recheck:
-        PrivateBindingSubscriptionPolicyVerifier(_load_binding_document()).verify_context(
-            {
-                **subscription,
-                "generation": generation,
-                "context_read_capability": True,
-                "policy_ref": effective_policy_ref,
-            }
-        )
+        verifier = PrivateBindingSubscriptionPolicyVerifier(_load_binding_document())
+        scope = {**subscription, "generation": generation, "send_capability": send_capability}
+        ledger_route = None
+        if not send_capability and (
+            is_self_service_context_ref(effective_policy_ref)
+            or (context_read_capability is True and not policy_ref)
+        ):
+            ledger_route = event_ledger.get_route(subscription["route_id"])
+            if not policy_ref or (
+                is_self_service_context_ref(current_policy_ref) and policy_ref == current_policy_ref
+            ):
+                auto_ref = verifier.self_service_context_ref(scope, ledger_route)
+                if auto_ref:
+                    policy_ref = effective_policy_ref = auto_ref
+        verifier.verify_context({**scope, "policy_ref": effective_policy_ref}, ledger_route)
     if subscription["target_host"] == "antigravity" and send_capability and (
         not subscription["send_capability"] or effective_policy_ref != current_policy_ref
     ):
@@ -812,12 +855,15 @@ def wechat_message_context_read(
     max_messages: int = 50,
     max_chars: int = 20_000,
     continuation_cursor: str = "",
+    latest: bool = False,
 ) -> dict[str, Any]:
     """Read a bounded, chronological slice for one authorized subscription without changing ACK state.
 
     Default filters include phone-synced history without asserting its direction.
     An explicit direction filter is strict. Merged chat cards include a bounded
     summary; embedded attachments are not direct download references.
+    Set latest without an anchor to read the latest source message and its
+    preceding messages, even if the subscription has not received deliveries.
     """
     event_ledger = ledger(read_only=True)
     return message_context_reader(event_ledger).read(
@@ -834,6 +880,7 @@ def wechat_message_context_read(
         max_messages=max_messages,
         max_chars=max_chars,
         continuation_cursor=continuation_cursor,
+        latest=latest,
     )
 
 

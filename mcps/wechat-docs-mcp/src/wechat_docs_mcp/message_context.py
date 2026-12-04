@@ -18,6 +18,7 @@ from .route_verifier import PrivateBindingRouteVerifier, RouteVerificationError,
 from .subscription_policy import (
     PrivateBindingSubscriptionPolicyVerifier,
     SubscriptionPolicyError,
+    is_self_service_context_ref,
 )
 
 
@@ -110,16 +111,22 @@ class ContextRouteAuthorizer:
                 "CONTEXT_POLICY_REF_REQUIRED",
                 "subscription 缺少 context read policy_ref，拒绝读取历史上下文",
             )
+        ledger_route = (
+            self.ledger.get_route(str(subscription["route_id"]))
+            if is_self_service_context_ref(subscription.get("policy_ref"))
+            else None
+        )
         try:
             PrivateBindingSubscriptionPolicyVerifier(self.binding_document).verify_context(
-                subscription
+                subscription, ledger_route
             )
         except SubscriptionPolicyError as error:
             raise LedgerError(
                 f"CONTEXT_PRIVATE_POLICY_{error.code}",
                 str(error),
             ) from error
-        ledger_route = self.ledger.get_route(str(subscription["route_id"]))
+        if ledger_route is None:
+            ledger_route = self.ledger.get_route(str(subscription["route_id"]))
         try:
             verified = PrivateBindingRouteVerifier(self.binding_document).verify_identity(
                 str(subscription["route_id"]),
@@ -647,6 +654,7 @@ class MessageContextReader:
         max_messages: int = 50,
         max_chars: int = 20_000,
         continuation_cursor: str = "",
+        latest: bool = False,
     ) -> dict[str, Any]:
         if not 0 <= before <= MAX_CONTEXT_NEIGHBOURS or not 0 <= after <= MAX_CONTEXT_NEIGHBOURS:
             raise LedgerError(
@@ -671,7 +679,15 @@ class MessageContextReader:
         include_synced_history = include_directions is None
         single_values = [value for value in (anchor_event_id, anchor_message_ref) if value]
         range_values = [value for value in (start_anchor, end_anchor) if value]
-        if range_values:
+        if latest:
+            if single_values or range_values:
+                raise LedgerError(
+                    "CONTEXT_ANCHOR_MODE_INVALID",
+                    "latest 不能与显式锚点同时使用",
+                )
+            mode = "latest"
+            after = 0
+        elif range_values:
             if len(range_values) != 2 or single_values:
                 raise LedgerError(
                     "CONTEXT_ANCHOR_MODE_INVALID",
@@ -709,7 +725,16 @@ class MessageContextReader:
         else:
             cutoff_local_id = current_max_local_id
 
-        if mode == "single":
+        if mode == "latest":
+            latest_message = scope.observer.read_latest_route_message(scope.binding, cutoff_local_id)
+            if latest_message is None:
+                raise LedgerError(
+                    "CONTEXT_SOURCE_EMPTY",
+                    "当前快照没有可用的消息锚点，请先检查微信采集状态",
+                )
+            start_identity = end_identity = self._observation_identity(latest_message)
+            anchor_cutoffs = []
+        elif mode == "single":
             anchor_value = anchor_event_id or anchor_message_ref
             anchor, anchor_cutoff = self._resolve_anchor(scope, anchor_value)
             start_identity = end_identity = anchor

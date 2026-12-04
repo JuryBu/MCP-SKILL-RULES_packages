@@ -6,6 +6,15 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from .route_verifier import PrivateBindingRouteVerifier, RouteVerificationError
+
+
+_SELF_SERVICE_CONTEXT_PREFIX = "self-serve-context:"
+
+
+def is_self_service_context_ref(value: object) -> bool:
+    return isinstance(value, str) and value.startswith(_SELF_SERVICE_CONTEXT_PREFIX)
+
 
 class SubscriptionPolicyStatus(StrEnum):
     VERIFIED = "VERIFIED"
@@ -35,11 +44,104 @@ class PrivateBindingSubscriptionPolicyVerifier:
     def __init__(self, binding: Mapping[str, Any]) -> None:
         self._binding = binding
 
-    def verify_context(self, subscription: Mapping[str, Any]) -> VerifiedSubscriptionPolicy:
+    def verify_context(
+        self,
+        subscription: Mapping[str, Any],
+        ledger_route: Mapping[str, Any] | None = None,
+    ) -> VerifiedSubscriptionPolicy:
+        policy_ref = subscription.get("policy_ref")
+        if is_self_service_context_ref(policy_ref):
+            reference = self.self_service_context_ref(subscription, ledger_route)
+            if reference is None or reference != policy_ref:
+                raise SubscriptionPolicyError(
+                    SubscriptionPolicyStatus.UNVERIFIED,
+                    "route 自助历史读取未启用，或其策略已撤销或变更",
+                )
+            return VerifiedSubscriptionPolicy(
+                subscription_id=self._required_exact_string(subscription, "subscription_id"),
+                route_id=self._required_exact_string(subscription, "route_id"),
+                conversation_id=self._required_exact_string(subscription, "conversation_id"),
+                generation=subscription["generation"],
+                policy_ref=reference,
+                target_host=self._target_host(subscription),
+            )
         return self._verify(subscription, "context_read_capability")
 
     def verify_send(self, subscription: Mapping[str, Any]) -> VerifiedSubscriptionPolicy:
+        if is_self_service_context_ref(subscription.get("policy_ref")):
+            raise SubscriptionPolicyError(
+                SubscriptionPolicyStatus.UNVERIFIED,
+                "自助历史读取策略不授予发送权限",
+            )
         return self._verify(subscription, "send_capability")
+
+    def self_service_context_ref(
+        self,
+        subscription: Mapping[str, Any],
+        ledger_route: Mapping[str, Any] | None,
+    ) -> str | None:
+        if self._binding.get("schemaVersion") != 2 or ledger_route is None:
+            return None
+        route_id = self._required_exact_string(subscription, "route_id")
+        conversation_id = self._required_exact_string(subscription, "conversation_id")
+        target_host = self._target_host(subscription)
+        routes = self._binding.get("routes")
+        if not isinstance(routes, list):
+            return None
+        matching_routes = [
+            entry
+            for entry in routes
+            if isinstance(entry, Mapping) and entry.get("route_id") == route_id
+        ]
+        if len(matching_routes) != 1:
+            return None
+        configured = matching_routes[0].get("selfServeReadOnly")
+        if (
+            not isinstance(configured, Mapping)
+            or configured.get("enabled") is not True
+            or configured.get("context_read_capability") is not True
+            or configured.get("audience") != "local_mcp"
+        ):
+            return None
+        allowed_hosts = configured.get("allowed_hosts")
+        if (
+            not isinstance(allowed_hosts, list)
+            or not all(host in ("codex", "antigravity") for host in allowed_hosts)
+            or len(allowed_hosts) != len(set(allowed_hosts))
+            or target_host not in allowed_hosts
+        ):
+            return None
+        generation = subscription.get("generation")
+        send_capability = subscription.get("send_capability")
+        if (
+            type(generation) is not int
+            or generation < 1
+            or subscription.get("state") != "active"
+            or not (send_capability is False or (type(send_capability) is int and send_capability == 0))
+        ):
+            return None
+        private_subscriptions = self._binding.get("subscriptions", [])
+        if not isinstance(private_subscriptions, list) or not all(
+            isinstance(entry, Mapping) for entry in private_subscriptions
+        ):
+            return None
+        if any(
+            (
+                subscription.get("subscription_id")
+                and entry.get("subscription_id") == subscription["subscription_id"]
+            )
+            or (entry.get("route_id") == route_id and entry.get("conversation_id") == conversation_id)
+            for entry in private_subscriptions
+        ):
+            return None
+        try:
+            PrivateBindingRouteVerifier(self._binding).verify_identity(route_id, ledger_route)
+        except RouteVerificationError:
+            return None
+        ref = self._required_exact_string(configured, "policy_ref")
+        if is_self_service_context_ref(ref):
+            return None
+        return _SELF_SERVICE_CONTEXT_PREFIX + ref
 
     def _verify(self, subscription: Mapping[str, Any], capability: str) -> VerifiedSubscriptionPolicy:
         if self._binding.get("schemaVersion") not in {1, 2}:
