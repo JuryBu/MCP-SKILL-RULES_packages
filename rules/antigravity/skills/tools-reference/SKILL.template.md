@@ -45,6 +45,7 @@ description: >-
 - **`schedule` 双模式与 `512k/5m0s` 自动压缩**：
   - 短巡检 Timer：主线自留活做空且仍在等子代理时挂 `schedule(DurationSeconds=120～180, TimerCondition="any", Prompt="...")`；
   - 防断 Cron：复杂长工程第 1 拍挂 `schedule(CronExpression="*/8 * * * *", Prompt="...")`（`ExactTiming=false`/`IsDaemon=false`），`manage_task(list)` 记 `TaskId`；异常恢复先核原 `TaskId` 防 `list` 漏显叠挂；完工/待操作/真阻塞/明确暂停前必 `kill` 读回；调 `schedule` 同拍附简述，不下拍空响应防 `ERROR_MESSAGE`；
+  - 跨重启常驻定时分工（Antigravity 2.0 实证）：内置 `schedule` 挂在宿主进程内存里，即使设 `IsDaemon=true`，服务端重启时仍会被宿主直接清空且不自动重建。因此随当前任务跑的临时防断用内置 `schedule`；需跨软件重启或开机长期存活的定期任务（如常驻巡查），改用独立常驻的交流核心事件引擎 `communication_events(provider="timer", delivery_policy="when_idle", misfire_policy="coalesce_once")`（多机巡查可配合双机互探防单点）；
   - `language_server.exe`（`v2.32.1+`）在 `~520k`（按窗口比例折算）触发自动压缩，流超时硬限 `5m0s`——查 `transcript.jsonl` 末条 `input_tokens + cache_read_tokens`，达 `380k～430k` 备近况提 `/compact`，`>=440k` 慎发大批重流。
 - **`web-fetcher 7.4.1+` 模型摘要与多模态指针**：`web_fetch_page(outputMode="ai_summary")`、`web_fetch_rich(compact="ai_summary")`、`web_inspect(mode="ai_review"|"all")` 支持 `model`/`modelChain`（现代链 `Hydrogen XHigh -> Hydrogen High -> Carbon High`，视觉 `Carbon High`）；其中 **`web_fetch_page`/`web_inspect` 长任务传 `background=true` + 30～45s 轮询（`web_fetch_rich` 仅同步无 `background` 字段，长页拆 `page` 后台摘要 + 独立截图）**，核 `_meta.modelCall` 与 `cleanup`。`read_file` 原生直读图/音视频/大 PDF（`PyMuPDF` 切页与 `150 DPI` 瘦身）及 `file://` 排版验收详规见 `guidance/web-visual.md`。
 
