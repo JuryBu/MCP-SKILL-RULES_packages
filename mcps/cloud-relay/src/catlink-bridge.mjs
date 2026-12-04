@@ -115,7 +115,7 @@ export async function startCatLinkBridge(config) {
   const pool = new CloudRelayPool({
     peerId,
     machineId,
-    role: config.role || "client",
+    role: config.role || "machine",
     clusterSecret: cloudCfg.cluster_secret,
     ringStore,
     initialManifest: cloudCfg.manifest ?? null,
