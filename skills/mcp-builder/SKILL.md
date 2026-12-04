@@ -32,7 +32,7 @@ Clear, descriptive tool names help agents find the right tools quickly. Use cons
 Agents benefit from concise tool descriptions and the ability to filter/paginate results. Design tools that return focused, relevant data. Some clients support code execution which can help agents filter and process data efficiently.
 
 **Actionable Error Messages:**
-Error messages should guide agents toward solutions with specific suggestions and next steps.
+Error messages should guide agents toward solutions with specific suggestions and next steps. For routine business errors (invalid input, permission denied, not found, state conflicts), catch and classify them inside the tool handler and return sanitized, readable Markdown (reason, error code/category, retryability, and next steps) alongside an explicit structured failure contract (e.g. `structuredContent: { ok: false, error: { code, message, ... } }`, covering failure shapes in `outputSchema` if defined) instead of setting MCP tool `isError: true`—which causes clients such as Codex Desktop to render disruptive red error banners and split the call out of its collapsed tool group (reserve native `isError`/protocol errors for unhandled faults, and never hide real failures or break existing callers). Internal consumers checking known MCP dependencies should recognize both native `isError`/transport errors and the dependency's documented failure contract without treating arbitrary `error` fields in third-party payloads as failures.
 
 #### 1.2 Study MCP Protocol Documentation
 
