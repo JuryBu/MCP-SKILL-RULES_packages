@@ -9,6 +9,7 @@ import { RemoteCoreDispatcher, createRemoteMachineProviders, isCloudFallbackExha
 
 export const CORE_RELAY_ADAPTER = "core-remote-relay";
 const HOSTS = new Set(["antigravity", "codex", "windsurf"]);
+const CATLINK_ID_RE = /^[a-zA-Z0-9_.:-]{1,200}$/;
 const MODEL_MODES = Object.freeze({ next_model_boundary: true, when_idle: true });
 const REPLY_SCOPE = ["machine_id", "host", "surface", "conversation_id"];
 const MAX_RELAY_ATTACHMENTS = 16;
@@ -340,6 +341,24 @@ function modelIdentity(value) {
   relayEnvelope.formatEndpoint(identity);
   return identity;
 }
+function isCatlinkCallerIdentity(value) {
+  return Boolean(value && value.host === "catlink" && value.surface === "bridge"
+    && typeof value.conversation_id === "string" && CATLINK_ID_RE.test(value.conversation_id));
+}
+function catlinkSourceIdentity(value) {
+  assertExactKeys(value, REPLY_SCOPE, "跨机CatLink来源地址");
+  const identity = normalizeIdentity(value);
+  if (!isCatlinkCallerIdentity(identity)) {
+    throw forbidden("relay_human_source_not_authorized", "跨机本人消息只允许受控CatLink来源");
+  }
+  relayEnvelope.formatEndpoint(identity);
+  return identity;
+}
+function isCatlinkHumanOrigin(origin) {
+  return Boolean(origin && origin.kind === "human_message" && origin.channel === "catlink"
+    && typeof origin.source_ref === "string" && origin.source_ref.length > 0 && origin.source_ref.length <= 256
+    && origin.source_ref === origin.source_ref.trim() && !/[\u0000-\u001f\u007f]/.test(origin.source_ref));
+}
 function targetScope(value, machineId) {
   assertExactKeys(value, ["host", "surface"], "跨机宿主范围");
   if (!HOSTS.has(value.host)) throw invalid("仅能接入本阶段支持的跨机宿主");
@@ -507,10 +526,19 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
       };
     },
   });
-  function inboundPrincipal(source, target) {
+  function inboundPrincipal(source, target, origin) {
     const peer = peerFor(source.machine_id);
     const address = normalizeIdentity(target);
     if (!peer.inbound.has(identityKey(address)) && !peer.inboundHosts.has(scopedHost(address))) throw forbidden();
+    const isHuman = origin?.kind === "human_message";
+    if (isHuman) {
+      if (!peer.sourceVerified || !isCatlinkCallerIdentity(source) || !isCatlinkHumanOrigin(origin)) {
+        throw forbidden("relay_human_source_not_authorized", "跨机本人消息未通过可信CatLink来源校验");
+      }
+      return { id: `relay-peer-human:${digest(source).slice(0, 48)}`, identity: source, allowed_targets: target.binding_id ? [target.binding_id] : [],
+        allowed_target_scopes: [{ machine_id: machineId, host: address.host, surface: address.surface }], origin_kinds: ["human_message"] };
+    }
+    if (!HOSTS.has(source.host)) throw forbidden();
     return { id: `relay-peer:${digest(source).slice(0, 48)}`, identity: source, allowed_targets: target.binding_id ? [target.binding_id] : [],
       allowed_target_scopes: [{ machine_id: machineId, host: address.host, surface: address.surface }], origin_kinds: ["agent_message"] };
   }
@@ -705,8 +733,29 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
 
   function planInbound(inbound, { createdFiles } = {}) {
     const peer = verifiedEvent(inbound.from_machine, inbound.event);
-    const source = modelIdentity({ machine_id: peer.machine_id, ...relayEnvelope.parseEndpoint(inbound.source) });
+    const hasHumanMeta = inbound.meta?.origin_kind !== undefined
+      || inbound.meta?.origin_channel !== undefined
+      || inbound.meta?.origin_source_ref !== undefined;
+    let inboundOrigin;
+    let source;
     const sourceVerified = peer.sourceVerified && inbound.source_identity_verified === true;
+    if (hasHumanMeta) {
+      if (!sourceVerified) {
+        throw forbidden("relay_human_source_not_authorized", "跨机本人消息未通过可信对端来源认证");
+      }
+      const candidateOrigin = {
+        kind: inbound.meta.origin_kind,
+        channel: inbound.meta.origin_channel,
+        source_ref: inbound.meta.origin_source_ref,
+      };
+      if (!isCatlinkHumanOrigin(candidateOrigin)) {
+        throw forbidden("relay_human_source_not_authorized", "跨机本人消息只支持受控CatLink渠道");
+      }
+      source = catlinkSourceIdentity({ machine_id: peer.machine_id, ...relayEnvelope.parseEndpoint(inbound.source) });
+      inboundOrigin = Object.freeze(candidateOrigin);
+    } else {
+      source = modelIdentity({ machine_id: peer.machine_id, ...relayEnvelope.parseEndpoint(inbound.source) });
+    }
     const referencedMessage = inbound.meta.reply_origin_message_id;
     let reference = null;
     if (inbound.in_reply_to || referencedMessage !== undefined) {
@@ -732,11 +781,14 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
     }));
     if (members.length !== byEndpoint.size || byEndpoint.size !== inbound.recipients.length || inbound.recipients.length === 0 ||
       new Set(inbound.recipients).size !== inbound.recipients.length) throw forbidden();
+    if (inboundOrigin && inbound.recipients.length !== 1) {
+      throw forbidden("relay_human_source_not_authorized", "跨机CatLink本人消息仅支持单目标投递");
+    }
     const recipients = inbound.recipients.map(endpoint => {
       const member = byEndpoint.get(endpoint);
       if (!member) throw forbidden();
       const address = modelIdentity({ machine_id: machineId, ...relayEnvelope.parseEndpoint(endpoint) });
-      const target = core.resolveAddress(inboundPrincipal(source, address), address);
+      const target = core.resolveAddress(inboundPrincipal(source, address, inboundOrigin), address);
       return { target: { ...address, binding_id: target.binding_id, binding_generation: target.binding_generation },
         originMessageId: requireText(member.message_id, "原消息", 256), visibility: member.visibility,
         ...(reference?.originalSender === identityKey(address) ? { inReplyTo: reference.original } : {}) };
@@ -746,7 +798,7 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
     if (!Number.isFinite(Date.parse(expiresAt))) {
       throw new CoreError("expired", "原跨机消息已过期");
     }
-    const recipientsVisible = peer.fullList ? readArray(inbound.all_recipients, item => {
+    const recipientsVisible = !inboundOrigin && peer.fullList ? readArray(inbound.all_recipients, item => {
       const separator = item.indexOf("/");
       if (separator < 1) throw forbidden();
       return modelIdentity({ machine_id: item.slice(0, separator), ...relayEnvelope.parseEndpoint(item.slice(separator + 1)) });
@@ -759,6 +811,7 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
     const inspectedAttachments = inspectInboundStagedFiles(inbound.staged_files);
     const attachmentDigestItems = inspectedAttachments.map(({ name, bytes, sha256 }) => ({ name, bytes, sha256 }));
     const hash = digest({ source, members, recipientsVisible, body: inbound.body, deliveryPolicy: inbound.meta.delivery_policy, expiresAt,
+      ...(inboundOrigin ? { origin: inboundOrigin } : {}),
       ...(attachmentDigestItems.length ? { attachments: attachmentDigestItems } : {}),
       ...(reference ? { reference } : {}) });
     if (initial && (initial.inbound_hash !== hash || initial.relay_id !== relayId)) throw new CoreError("dedupe_conflict", "跨机原请求内容或路线发生变化");
@@ -767,7 +820,8 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
     if (!initial) journal.stage({ request_id: inKey, inbound_hash: hash, relay_id: relayId });
     return { source, recipients, recipientsVisible, requestId, relayId, route: configuredRoute({ ...inbound.event, group_id: String(inbound.event.group_id) }),
       expiresAt, body: appendInboundAttachmentsNotice(inbound.body, savedAttachments),
-      deliveryPolicy: inbound.meta.delivery_policy, sourceVerified };
+      deliveryPolicy: inbound.meta.delivery_policy, sourceVerified,
+      ...(inboundOrigin ? { origin: inboundOrigin } : {}) };
   }
   function stageOutgoing(members, allRecipients) {
     const grouped = new Map();
@@ -777,14 +831,29 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
       if (delivery.target_snapshot.adapter_id !== CORE_RELAY_ADAPTER) continue;
       const envelope = message.envelope;
       const peer = peerFor(envelope.target.machine_id);
-      if (envelope.caller.machine_id !== machineId || envelope.origin.kind !== "agent_message" ||
-        envelope.origin_receipt_binding) {
-        throw new CoreError("unsupported_op", "跨机消息暂只支持代理正文与允许目录附件，原渠道回执绑定请走原渠道");
+      const isCatlinkHuman = isCatlinkCallerIdentity(envelope.caller)
+        && isCatlinkHumanOrigin(envelope.origin)
+        && message.source_identity_verified === true;
+      if (envelope.caller.machine_id !== machineId
+        || (envelope.origin.kind !== "agent_message" && !isCatlinkHuman)
+        || envelope.origin_receipt_binding) {
+        throw new CoreError("unsupported_op", "跨机消息暂只支持代理正文、已认证CatLink本人消息与允许目录附件，原渠道回执绑定请走原渠道");
+      }
+      if (isCatlinkHuman && (allRecipients?.length ?? 1) > 1) {
+        throw new CoreError("unsupported_op", "跨机CatLink本人消息暂不支持多目标群发");
       }
       if ((allRecipients?.length ?? 1) > 1 && !peer.fullList) {
         throw new CoreError("relay_recipient_disclosure_blocked", "原中继路线未允许披露同批收件人");
       }
-      const group = grouped.get(peer.machine_id) ?? { members: [], reference: null, attachments: null };
+      const group = grouped.get(peer.machine_id) ?? { members: [], reference: null, attachments: null, humanOrigin: null };
+      if (isCatlinkHuman) {
+        if (group.members.length > 0 || group.humanOrigin) {
+          throw new CoreError("unsupported_op", "跨机CatLink本人消息仅支持单目标独立投递");
+        }
+        group.humanOrigin = { kind: "human_message", channel: "catlink", source_ref: envelope.origin.source_ref };
+      } else if (group.humanOrigin) {
+        throw new CoreError("unsupported_op", "跨机CatLink本人消息不能与代理消息混发");
+      }
       if (envelope.attachment_refs.length) {
         if (transport.bundleEnabled === false || typeof transport.sendBundle !== "function") {
           throw new CoreError("bundle_transport_unavailable", "纯数据文件包通道未启用，无法发送跨机附件");
@@ -818,13 +887,14 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
         ...(envelope.message_visibility ? { visibility: envelope.message_visibility } : {}) });
       grouped.set(peer.machine_id, group);
     }
-    for (const [machine, { members: group, reference, attachments }] of grouped) {
+    for (const [machine, { members: group, reference, attachments, humanOrigin }] of grouped) {
       const peer = peerFor(machine);
       const requestId = `req_${randomUUID()}`;
       const recipients = allRecipients ?? group.map(member => normalizeIdentity(core.store.getMessage(member.message_id).envelope.target));
       journal.stage({ request_id: requestId, to_machine: machine, route: peer.route, members: group, all_recipients: recipients, remote: {},
         ...(reference ? { reference } : {}),
-        ...(attachments?.length ? { attachments } : {}) });
+        ...(attachments?.length ? { attachments } : {}),
+        ...(humanOrigin ? { human_origin: humanOrigin } : {}) });
       for (const member of group) core.store.updateMessage(member.message_id, { relay_request_id: requestId });
     }
   }
@@ -915,7 +985,12 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
         allowDiscloseRecipients: record.all_recipients.length > 1,
         meta: { request_id: record.request_id, delivery_policy: message.envelope.delivery_policy, expires_at: message.envelope.expires_at,
           origin_members: record.members.map(({ endpoint, message_id, visibility }) => ({ endpoint, message_id, ...(visibility ? { visibility } : {}) })),
-          ...(record.reference ? { reply_origin_message_id: record.reference.message_id } : {}) },
+          ...(record.reference ? { reply_origin_message_id: record.reference.message_id } : {}),
+          ...(record.human_origin ? {
+            origin_kind: record.human_origin.kind,
+            origin_channel: record.human_origin.channel,
+            origin_source_ref: record.human_origin.source_ref,
+          } : {}) },
         signal,
       });
       if (receipt?.stage === "pending_capacity"

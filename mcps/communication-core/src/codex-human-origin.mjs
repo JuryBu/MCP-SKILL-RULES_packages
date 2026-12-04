@@ -17,13 +17,14 @@ export function normalizeCodexRelay(value) {
 
 export function normalizeCodexHumanSource(input) {
   if (input?.origin?.channel === "napcat_owner_window") return normalizeCodexWindowHumanSource(input);
+  if (input?.origin?.channel === "catlink") return normalizeCodexCatlinkHumanSource(input);
   const origin = input?.origin;
   const relay = input?.relay;
   const forward = input?.forward_of;
   const native = forward?.native_source;
   const route = native?.route;
   const event = native?.event;
-  if (input.window_source !== undefined || !onlyKeys(origin, ["kind", "channel", "source_ref"]) || origin.kind !== "human_message"
+  if (input.window_source !== undefined || input.catlink_source !== undefined || !onlyKeys(origin, ["kind", "channel", "source_ref"]) || origin.kind !== "human_message"
     || origin.channel !== "napcat_owner_reply" || typeof origin.source_ref !== "string"
     || !onlyKeys(relay, ["host", "conversation_id"]) || relay.host !== "codex" || !identifier(relay.conversation_id)
     || !identifier(input.in_reply_to) || !onlyKeys(forward, ["message_id", "delivery_id", "native_source"])
@@ -73,7 +74,7 @@ export function normalizeCodexWindowHumanSource(input) {
     && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value);
   if (!onlyKeys(origin, ["kind", "channel", "source_ref"]) || origin.kind !== "human_message" || origin.channel !== "napcat_owner_window"
     || !onlyKeys(relay, ["host", "conversation_id"]) || relay.host !== "codex" || !identifier(relay.conversation_id)
-    || input.in_reply_to !== undefined || input.forward_of !== undefined
+    || input.in_reply_to !== undefined || input.forward_of !== undefined || input.catlink_source !== undefined
     || !onlyKeys(native, ["provider", "route", "window", "window_binding", "owner_sender_allowlist", "event"]) || native.provider !== "napcat_owner_window"
     || !onlyKeys(route, ["route_key", "conversation_id", "target_key", "generation"])
     || !routeIdentifier(route.route_key) || !routeIdentifier(route.target_key) || route.conversation_id !== relay.conversation_id
@@ -108,6 +109,34 @@ export function normalizeCodexWindowHumanSource(input) {
       window_binding: { generation: binding.generation, owner_key: binding.owner_key, target: { ...target } },
       owner_sender_allowlist: [...native.owner_sender_allowlist],
       event: { event_id: event.event_id, message_id: event.message_id, message_seq: event.message_seq, sender_id: event.sender_id, text: event.text, content: event.content },
+    },
+  };
+}
+
+export function normalizeCodexCatlinkHumanSource(input) {
+  const fail = () => { throw new CoreError("codex_invalid_human_source", "Codex猫猫连线本人来源缺少准确且有限的身份"); };
+  const origin = input?.origin;
+  const relay = input?.relay;
+  const source = input?.catlink_source;
+  if (!onlyKeys(origin, ["kind", "channel", "source_ref"]) || origin.kind !== "human_message"
+    || origin.channel !== "catlink" || !routeIdentifier(origin.source_ref)
+    || !onlyKeys(relay, ["host", "conversation_id"]) || relay.host !== "codex" || !identifier(relay.conversation_id)
+    || input.forward_of !== undefined || input.window_source !== undefined
+    || (input.in_reply_to !== undefined && !identifier(input.in_reply_to))
+    || !onlyKeys(source, ["provider", "machine_id", "host", "surface", "conversation_id"])
+    || source.provider !== "catlink_owner"
+    || !identifier(source.machine_id) || source.host !== "catlink"
+    || source.surface !== "bridge" || !identifier(source.conversation_id)) fail();
+  return {
+    origin: { kind: origin.kind, channel: origin.channel, source_ref: origin.source_ref },
+    relay: { host: relay.host, conversation_id: relay.conversation_id },
+    ...(input.in_reply_to !== undefined ? { in_reply_to: input.in_reply_to } : {}),
+    catlink_source: {
+      provider: source.provider,
+      machine_id: source.machine_id,
+      host: source.host,
+      surface: source.surface,
+      conversation_id: source.conversation_id,
     },
   };
 }

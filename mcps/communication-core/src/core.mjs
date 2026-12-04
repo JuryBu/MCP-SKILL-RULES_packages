@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createLinkedAbortSignal } from "./abort-signal.mjs";
+import { isCatLinkOwnerAdapterId, safeCatLinkOwnerReceipt } from "./adapters/catlink-owner.mjs";
 import {
   WINDSURF_AUTH_ERROR_CATEGORIES,
   WINDSURF_PRE_SEND_STAGES,
@@ -51,6 +52,10 @@ const MAX_RECENT_QQ_DELIVERIES = 128;
 const MAX_ACTIVE_QQ_PER_POLL = 16;
 const MAX_REPLIED_MESSAGES_CACHE = 8192;
 const ADAPTER_ERROR_MESSAGES = {
+  catlink_target_invalid: "当前目标不是本机已配置的猫猫连线路线。",
+  catlink_bridge_rejected: "猫猫连线拒绝了本次提交，请检查桥接凭据和收件配置；未改用 QQ。",
+  catlink_attachment_unavailable: "附件未能通过本机发件目录、类型或大小核验，尚未交给猫猫连线。",
+  catlink_receipt_unconfirmed: "猫猫连线的落盘回执尚未确认，请查这笔原投递，不要改走 QQ 重发。",
   adapter_error: "适配器调用失败，发送结果待核实",
   delivery_timeout: "适配器调用超时，发送结果待核实",
   closed: "交流核心关闭，发送结果待核实",
@@ -134,7 +139,8 @@ function hasObservablePartialQqReceipt(delivery) {
 }
 
 function isReplyObservableDelivery(delivery) {
-  return Boolean(delivery && (delivery.status === "accepted" || hasObservablePartialQqReceipt(delivery)));
+  return Boolean(delivery && !isCatLinkOwnerAdapterId(delivery.target_snapshot?.adapter_id)
+    && (delivery.status === "accepted" || hasObservablePartialQqReceipt(delivery)));
 }
 
 function safeAdapterOutcome(result, delivery, method, message, { requestStarted = false } = {}) {
@@ -187,6 +193,13 @@ function safeAdapterOutcome(result, delivery, method, message, { requestStarted 
   const retryAfterMs = suppliedEvidence?.retry_after_ms;
   if (Number.isSafeInteger(retryAfterMs) && retryAfterMs >= 0 && retryAfterMs <= 45000) evidence.retry_after_ms = retryAfterMs;
   const nativeReceipt = suppliedEvidence?.native_receipt;
+  if (outcome === "accepted" && isCatLinkOwnerAdapterId(delivery.target_snapshot?.adapter_id)) {
+    const receipt = delivery.target_snapshot?.host === "qq" && kind === "receipt"
+      ? safeCatLinkOwnerReceipt(nativeReceipt, delivery.message_id, delivery.delivery_id)
+      : null;
+    if (!receipt) return unknownOutcome(delivery, "invalid_adapter_result");
+    evidence.native_receipt = receipt;
+  }
   const isConfirmedPartialAttachmentUnknown = outcome === "unknown"
     && method === "deliver"
     && suppliedEvidence?.partial_delivery === true
@@ -371,10 +384,12 @@ export class CommunicationCore {
   #boardNotifyAuthorized = false;
   #eventEntry;
   #eventNotifyAuthorized = false;
+  #catLinkOwnerTargets;
 
-  constructor({ store, targets, principals, adapters, replyForwarding = [], conversationRoutes = [], channelWindows = [], ownerWindowSources = [], downloadLedger, channelDownloadFailure = false, statusProvider, hostContentProvider, automaticReplyForwarding = [], autoCompleteOnReply = false, now = () => Date.now(), deliveryTimeoutMs = 5000, maxConcurrent = 2, qqReplyRecentMs = QQ_REPLY_RECENT_MS }) {
+  constructor({ store, targets, principals, adapters, catLinkOwnerTargets = new Map(), replyForwarding = [], conversationRoutes = [], channelWindows = [], ownerWindowSources = [], downloadLedger, channelDownloadFailure = false, statusProvider, hostContentProvider, automaticReplyForwarding = [], autoCompleteOnReply = false, now = () => Date.now(), deliveryTimeoutMs = 5000, maxConcurrent = 2, qqReplyRecentMs = QQ_REPLY_RECENT_MS }) {
     this.store = store;
     this.targets = targets ?? [];
+    this.#catLinkOwnerTargets = new Map(catLinkOwnerTargets);
     this.principals = principals ?? [];
     for (const principal of registryValues(this.principals)) {
       if (principal?.id === "system:board-notifier" || principal?.id === "system:event-notifier"
@@ -1110,6 +1125,13 @@ export class CommunicationCore {
     }
   }
 
+  #catLinkOwnerTarget(target) {
+    const selected = this.#catLinkOwnerTargets.get(target.binding_id);
+    return selected && isCatLinkOwnerAdapterId(selected.adapter_id)
+      && selected.binding_generation === target.binding_generation && identityKey(selected) === identityKey(target)
+      ? selected : null;
+  }
+
   #prepareOutgoing(context, input, batchMeta, relayIngress) {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new CoreError("invalid_input", "消息必须是对象");
     const principal = relayIngress?.principal ?? this.principal(context, input.caller);
@@ -1178,7 +1200,9 @@ export class CommunicationCore {
       const messageId = randomUUID();
       const deliveryId = randomUUID();
       const createdAt = this.timestamp();
-      const replyForwardBinding = replyForwardBindingForMessage(this.replyForwarding, principal, target) ?? this.automaticReplyBinding(principal, target);
+      const outgoingTarget = envelope.in_reply_to ? target : this.#catLinkOwnerTarget(target) ?? target;
+      const replyForwardBinding = isCatLinkOwnerAdapterId(outgoingTarget.adapter_id) ? null
+        : replyForwardBindingForMessage(this.replyForwarding, principal, target) ?? this.automaticReplyBinding(principal, target);
       this.store.insertMessage({
         message_id: messageId,
         source_key: sourceKey,
@@ -1204,7 +1228,7 @@ export class CommunicationCore {
         delivery_id: deliveryId,
         message_id: messageId,
         target_key: identityKey(envelope.target),
-        target_snapshot: copy(target),
+        target_snapshot: copy(outgoingTarget),
         status: "prepared",
         attempt_count: 0,
         created_at: createdAt,
@@ -1377,8 +1401,9 @@ export class CommunicationCore {
         return relay.recipients.map(item => {
           const { target, originMessageId } = item;
           const targetKey = identityKey(target);
-          const principal = this.remoteRelay.inboundPrincipal(relay.source, target);
-          const batchMeta = relay.recipientsVisible.length > 1 && relay.recipientsVisible.some(peer => identityKey(peer) === targetKey) ? {
+          const principal = this.remoteRelay.inboundPrincipal(relay.source, target, relay.origin);
+          const batchMeta = (relay.origin?.kind ?? "agent_message") === "agent_message"
+            && relay.recipientsVisible.length > 1 && relay.recipientsVisible.some(peer => identityKey(peer) === targetKey) ? {
             batch_id: relay.requestId,
             recipient_group: { batch_id: relay.requestId, recipients: relay.recipientsVisible },
             recipient_labels: renderPeerRecipientsForReceiver({ receiver: target, allRecipients: relay.recipientsVisible,
@@ -1386,7 +1411,8 @@ export class CommunicationCore {
           } : undefined;
           const dedupeKey = `relay-in:${digest({ origin: relay.relayId, request: relay.requestId, targetKey }).slice(0, 48)}`;
           const direct = this.#prepareOutgoing(null, {
-            caller: relay.source, target, text: relay.body, origin: { kind: "agent_message", channel: "remote_relay", source_ref: relay.relayId },
+            caller: relay.source, target, text: relay.body,
+            origin: relay.origin ?? { kind: "agent_message", channel: "remote_relay", source_ref: relay.relayId },
             dedupe_key: dedupeKey, delivery_policy: relay.deliveryPolicy, expires_at: relay.expiresAt,
             ...(item.inReplyTo ? { in_reply_to: item.inReplyTo } : {}),
             ...(target.host === "codex" && item.visibility ? { message_visibility: item.visibility } : {}),
@@ -2063,7 +2089,7 @@ export class CommunicationCore {
     const forwarded = dynamicForward ? this.forwardedMessagePrincipal(message) : null;
     const target = this.target(message.envelope.target.binding_id);
     if (message.relay_inbound && !this.remoteRelay) throw new CoreError("target_not_found", "跨机原授权入口尚未接回");
-    const relayPrincipal = message.relay_inbound ? this.remoteRelay.inboundPrincipal(message.envelope.caller, target) : null;
+    const relayPrincipal = message.relay_inbound ? this.remoteRelay.inboundPrincipal(message.envelope.caller, target, message.envelope.origin) : null;
     const isBoardNotify = message.principal_id === "system:board-notifier"
       && !message.relay_inbound
       && message.envelope.origin.kind === "agent_message"
@@ -2107,10 +2133,11 @@ export class CommunicationCore {
       }
     }
     normalizeSendInput(message.envelope, principal, target, { allowNullExpiry: isEventNotify });
-    if (identityKey(target) !== delivery.target_key || target.adapter_id !== delivery.target_snapshot?.adapter_id) {
+    const outgoingTarget = isCatLinkOwnerAdapterId(delivery.target_snapshot?.adapter_id) ? this.#catLinkOwnerTarget(target) : target;
+    if (!outgoingTarget || identityKey(outgoingTarget) !== delivery.target_key || outgoingTarget.adapter_id !== delivery.target_snapshot?.adapter_id) {
       throw new CoreError("binding_changed", "原投递绑定的身份或适配器已经变化");
     }
-    return target;
+    return outgoingTarget;
   }
 
   async processDelivery(deliveryId) {

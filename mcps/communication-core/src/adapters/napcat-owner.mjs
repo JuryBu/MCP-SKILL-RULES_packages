@@ -102,7 +102,7 @@ function normalizeAllowedRoots(roots) {
   return Object.freeze(out);
 }
 
-function resolveAllowedAttachments(attachments, { allowedAttachmentRoots, maxAttachmentBytes, maxAttachmentsPerMessage }) {
+export function resolveAllowedAttachments(attachments, { allowedAttachmentRoots, maxAttachmentBytes, maxAttachmentsPerMessage }) {
   if (attachments.length === 0) return { ok: true, items: [] };
   if (!allowedAttachmentRoots.length) return { ok: false, reason: "attachments_unsupported" };
   if (attachments.length > maxAttachmentsPerMessage) return { ok: false, reason: "too_many_attachments" };
@@ -207,7 +207,7 @@ export function createOwnerSourceTitleReader({ localMachineId, principals, reade
   };
 }
 
-async function optionalSourceTitle(reader, message, signal, timeoutMs) {
+export async function optionalSourceTitle(reader, message, signal, timeoutMs) {
   if (!reader || signal?.aborted) return null;
   const linked = createLinkedAbortSignal({ signals: [signal], timeoutMs });
   const lookup = linked.signal;

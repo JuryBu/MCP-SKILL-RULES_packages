@@ -62,14 +62,24 @@ export class CodexProxyTransport {
       if (request.source.origin.kind === "human_message") {
         if (!this.#relay) throw rejected();
         if (request.source.origin.channel === "napcat_owner_window" && identityVersion !== 2) throw rejected("codex_invalid_human_source");
+        if (request.source.origin.channel === "catlink" && identityVersion !== 2) throw rejected("codex_invalid_human_source");
         source = normalizeCodexHumanSource({ origin: request.source.origin, relay: this.#relay,
           in_reply_to: request.in_reply_to, forward_of: request.forward_of,
-          window_source: request.window_source, target: request.target, binding_generation: request.target.binding_generation, text: request.body?.text });
-        if (request.source.caller?.host !== "qq"
-          || request.source.caller.conversation_id !== (source.window_source ?? source.forward_of.native_source).route.target_key) throw rejected("codex_invalid_human_source");
-        if (source.window_source && request.source.caller.surface !== source.window_source.window.type) throw rejected("codex_invalid_human_source");
+          window_source: request.window_source, catlink_source: request.catlink_source,
+          target: request.target, binding_generation: request.target.binding_generation, text: request.body?.text });
+        if (source.catlink_source) {
+          if (request.source.caller?.machine_id !== source.catlink_source.machine_id
+            || request.source.caller?.host !== "catlink"
+            || request.source.caller?.surface !== "bridge"
+            || request.source.caller?.conversation_id !== source.catlink_source.conversation_id) throw rejected("codex_invalid_human_source");
+        } else {
+          if (request.source.caller?.host !== "qq"
+            || request.source.caller.conversation_id !== (source.window_source ?? source.forward_of.native_source).route.target_key) throw rejected("codex_invalid_human_source");
+          if (source.window_source && request.source.caller.surface !== source.window_source.window.type) throw rejected("codex_invalid_human_source");
+        }
       } else {
-        if (["napcat_owner_reply", "napcat_owner_window"].includes(request.source.origin.channel) || request.forward_of !== undefined || request.window_source !== undefined) throw rejected();
+        if (["napcat_owner_reply", "napcat_owner_window", "catlink"].includes(request.source.origin.channel)
+          || request.forward_of !== undefined || request.window_source !== undefined || request.catlink_source !== undefined) throw rejected();
         source = { origin: {
           kind: "agent",
           host: requireText(request.source.caller?.host, "source_host", 64),
@@ -87,7 +97,12 @@ export class CodexProxyTransport {
         origin: source.origin,
         target: { host: "codex", conversation_id: controlIdentifier(request.target.conversation_id),
           ...(identityVersion === 2 ? { machine_id: requireText(request.target.machine_id, "target_machine_id", 128), surface: requireText(request.target.surface, "target_surface", 64) } : {}) },
-        ...(source.relay ? { relay: source.relay, ...(source.window_source ? { window_source: source.window_source, text: request.body.text } : { in_reply_to: source.in_reply_to, forward_of: source.forward_of }) } : {}),
+        ...(source.relay ? { relay: source.relay,
+          ...(source.window_source
+            ? { window_source: source.window_source, text: request.body.text }
+            : source.catlink_source
+              ? { catlink_source: source.catlink_source, ...(source.in_reply_to !== undefined ? { in_reply_to: source.in_reply_to } : {}) }
+              : { in_reply_to: source.in_reply_to, forward_of: source.forward_of }) } : {}),
       };
     } catch (error) {
       throw rejected(error instanceof CoreError ? error.code : "invalid_input");
@@ -178,7 +193,7 @@ export class CodexProxyTransport {
       sourceMatches = delivery?.origin?.kind === "agent" && delivery.origin.host === expected.origin.host
         && delivery.origin.conversation_id === expected.origin.conversation_id
         && delivery.origin.machine_id === expected.origin.machine_id && delivery.origin.surface === expected.origin.surface
-        && !["relay", "in_reply_to", "forward_of", "window_source"].some(key => Object.hasOwn(delivery, key))
+        && !["relay", "in_reply_to", "forward_of", "window_source", "catlink_source"].some(key => Object.hasOwn(delivery, key))
         && (request.message_visibility === undefined ? delivery.message_visibility === undefined || delivery.message_visibility === "visible"
           : delivery.message_visibility === request.message_visibility);
     }

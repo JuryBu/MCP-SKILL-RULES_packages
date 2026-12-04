@@ -86,6 +86,15 @@ export class CodexDeliveryAdapter {
       ...(Object.hasOwn(message.envelope, "message_visibility") ? { message_visibility: message.envelope.message_visibility } : {}),
       ...(message.envelope.origin?.kind === "human_message" && message.envelope.origin.channel === "napcat_owner_window" ? {
         window_source: message.native_window_source,
+      } : message.envelope.origin?.kind === "human_message" && message.envelope.origin.channel === "catlink" ? {
+        catlink_source: {
+          provider: "catlink_owner",
+          machine_id: message.envelope.caller?.machine_id,
+          host: message.envelope.caller?.host,
+          surface: message.envelope.caller?.surface,
+          conversation_id: message.envelope.caller?.conversation_id,
+        },
+        ...(message.envelope.in_reply_to ? { in_reply_to: message.envelope.in_reply_to } : {}),
       } : message.envelope.origin?.kind === "human_message" ? {
         in_reply_to: message.envelope.in_reply_to,
         forward_of: message.forward_of,

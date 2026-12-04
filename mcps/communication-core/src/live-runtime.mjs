@@ -13,6 +13,7 @@ import { CodexProxyTransport } from "./transports/codex-proxy.mjs";
 import { loadCodexSourceRecovery, loadCodexStatusSource } from "./codex-source-recovery.mjs";
 import { NapcatMcpTransport } from "./transports/napcat-mcp.mjs";
 import { createOwnerSourceTitleReader, NapcatOwnerAdapter } from "./adapters/napcat-owner.mjs";
+import { CatLinkOwnerAdapter, catLinkOwnerAdapterId, catLinkOwnerBridgePort, isCatLinkOwnerAdapterId, validateCatLinkOwnerToken } from "./adapters/catlink-owner.mjs";
 import { acquireRuntimeLease } from "./runtime-lease.mjs";
 import { normalizeReplyForwardingRules } from "./reply-forwarding.mjs";
 import { normalizeHostScope } from "./conversation-directory.mjs";
@@ -57,6 +58,28 @@ function uniqueTextList(value, name, maximum = MAX_ENTRIES, minimum = 1, maxByte
   const values = boundedList(value, maximum, minimum).map(entry => requireText(entry, name, maxBytes));
   if (new Set(values).size !== values.length) throw invalidConfiguration();
   return values;
+}
+
+function catLinkOutboundConfiguration(value, targets, adapters, principals, localMachineId) {
+  if (value === undefined) return undefined;
+  assertExactKeys(value, ["base_url", "bearer_token", "routes"], "猫猫连线出站配置");
+  if (!localMachineId) throw invalidConfiguration();
+  catLinkOwnerBridgePort(value.base_url);
+  const bearerToken = validateCatLinkOwnerToken(value.bearer_token);
+  if (principals.some(principal => principal.token === bearerToken)) throw invalidConfiguration();
+  const usedSurfaces = new Set();
+  const routes = boundedList(value.routes, 2).map(route => {
+    assertExactKeys(route, ["binding_id", "mode"], "猫猫连线出站路线");
+    const bindingId = requireText(route.binding_id, "catlink.binding_id", 128);
+    const target = targets.find(candidate => candidate.binding_id === bindingId);
+    const adapter = adapters.find(candidate => candidate.id === target?.adapter_id);
+    if (route.mode !== "catlink_primary" || target?.machine_id !== localMachineId || target.host !== "qq"
+      || !["private", "group"].includes(target.surface) || usedSurfaces.has(target.surface)
+      || adapter?.kind !== "napcat_owner") throw invalidConfiguration();
+    usedSurfaces.add(target.surface);
+    return { target: { ...target, adapter_id: catLinkOwnerAdapterId(bindingId) }, legacyAdapter: adapter };
+  });
+  return { baseUrl: value.base_url, bearerToken, routes };
 }
 
 function ownerReplyConfiguration(value) {
@@ -156,7 +179,7 @@ async function readConfiguration(configPath) {
     const text = await readFile(configPath, "utf8");
     if (Buffer.byteLength(text, "utf8") > 1048576) throw invalidConfiguration();
     const configuration = JSON.parse(text.replace(/^\uFEFF/, ""));
-    assertExactKeys(configuration, ["adapter_mode", "host", "port", "principals", "targets", "adapters", "allowed_conversation_ids", "delivery_timeout_ms", "reply_forwarding", "conversation_routes", "channel_windows", "window_ingress_enabled", "status_hosts", "address_book_file", "local_machine_id", "multi_recipient_enabled"], "真实测试配置");
+    assertExactKeys(configuration, ["adapter_mode", "host", "port", "principals", "targets", "adapters", "allowed_conversation_ids", "delivery_timeout_ms", "reply_forwarding", "conversation_routes", "channel_windows", "window_ingress_enabled", "status_hosts", "address_book_file", "local_machine_id", "multi_recipient_enabled", "catlink_outbound"], "真实测试配置");
     if (configuration.adapter_mode !== "live_test") throw invalidConfiguration();
     let addressBook;
     if (configuration.address_book_file !== undefined) {
@@ -191,7 +214,7 @@ async function readConfiguration(configPath) {
         : ["id", "kind", "conversation_index_file"];
       assertExactKeys(entry, allowed, "接入模块");
       const id = requireText(entry.id, "adapter.id", 128);
-      if (adapterIds.has(id) || !ADAPTER_KINDS.has(entry.kind)) throw invalidConfiguration();
+      if (adapterIds.has(id) || isCatLinkOwnerAdapterId(id) || !ADAPTER_KINDS.has(entry.kind)) throw invalidConfiguration();
       adapterIds.add(id);
       if (entry.kind === "codex_proxy") {
         const connectionFile = requireText(entry.connection_file, "connection_file", 32768);
@@ -344,10 +367,11 @@ async function readConfiguration(configPath) {
       || (declaredMachineId !== undefined && addressBook && declaredMachineId !== addressBook.machineId)) throw invalidConfiguration();
     const knownMachines = new Set([...targets.map(target => target.machine_id), ...principals.map(principal => principal.identity.machine_id)]);
     const localMachineId = declaredMachineId ?? addressBook?.machineId ?? (knownMachines.size === 1 ? knownMachines.values().next().value : null);
+    const catLinkOutbound = catLinkOutboundConfiguration(configuration.catlink_outbound, targets, adapters, principals, localMachineId);
     const multiRecipient = configuration.multi_recipient_enabled ?? false;
     if (typeof multiRecipient !== "boolean" || (multiRecipient && localMachineId === null)) throw invalidConfiguration();
     return { host, port, deliveryTimeoutMs, targets, principals, adapters, replyForwarding, conversationRoutes, automaticReplyForwarding,
-      channelWindows, windowIngressEnabled, ownerWindowSources, statusHosts, addressBook, localMachineId, multiRecipient };
+      channelWindows, windowIngressEnabled, ownerWindowSources, statusHosts, addressBook, localMachineId, multiRecipient, catLinkOutbound };
   } catch {
     throw invalidConfiguration();
   }
@@ -737,6 +761,19 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
       if (!adapter || typeof adapter.deliver !== "function" || typeof adapter.query !== "function" || (adapter.close !== undefined && typeof adapter.close !== "function")) throw invalidConfiguration();
       adapters.set(entry.id, adapter);
     }
+    const catLinkTargets = new Map();
+    for (const { target, legacyAdapter } of configuration.catLinkOutbound?.routes ?? []) {
+      const adapter = new CatLinkOwnerAdapter({
+        target, baseUrl: configuration.catLinkOutbound.baseUrl, bearerToken: configuration.catLinkOutbound.bearerToken,
+        routeKey: legacyAdapter.route_key, readSourceTitle: readOwnerSourceTitle,
+        allowedAttachmentRoots: legacyAdapter.allowed_attachment_roots,
+        maxAttachmentBytes: legacyAdapter.max_attachment_bytes,
+        maxAttachmentsPerMessage: legacyAdapter.max_attachments_per_message,
+      });
+      adapters.set(target.adapter_id, adapter);
+      ownedAdapters.add(adapter);
+      catLinkTargets.set(target.binding_id, target);
+    }
     let channelDownloadFailure = false;
     if (configuration.principals.some(principal => principal.allowed_channel_reads?.length || principal.allowed_channel_downloads?.length)) {
       try { downloadLedger = await createChannelDownloadLedger({ stateDir: join(directory, "channel-downloads") }); }
@@ -745,7 +782,7 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
         report("附件原操作记录未就绪，已停止新下载；普通消息、历史读取与状态继续可用\n");
       }
     }
-    core = new CommunicationCore({ targets: configuration.targets, principals: configuration.principals, adapters, replyForwarding: configuration.replyForwarding,
+    core = new CommunicationCore({ targets: configuration.targets, principals: configuration.principals, adapters, catLinkOwnerTargets: catLinkTargets, replyForwarding: configuration.replyForwarding,
       conversationRoutes: [...configuration.conversationRoutes, ...(relayConfiguration?.routes ?? [])], automaticReplyForwarding: configuration.automaticReplyForwarding,
       channelWindows: configuration.channelWindows,
       ownerWindowSources: configuration.ownerWindowSources, downloadLedger, channelDownloadFailure, autoCompleteOnReply: true,
