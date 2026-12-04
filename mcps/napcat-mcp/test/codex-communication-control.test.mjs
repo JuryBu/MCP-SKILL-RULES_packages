@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { createCodexCommunicationControl } from "../src/codex-communication-control.mjs";
+import { decodeDeliveryLedgerLockTimes, estimateDeliveryLedgerBootEpochMs } from "../src/codex-communication-ledger.mjs";
 import { createCodexCommunicationAttachment } from "../src/codex-communication-attachment.mjs";
 import { createCodexCommunicationTransport } from "../src/codex-communication-transport.mjs";
 import { createWakeVisibilityAdapter } from "../src/wake-visibility.mjs";
@@ -670,6 +671,366 @@ test("ledger locks exclude other processes and failed competitors do not release
   const reopened = current.create();
   await reopened.start();
 });
+
+const archivedLedgerLocks = root => fs.readdirSync(root).filter(name => name.startsWith("ledger.json.lock.exited."));
+
+function putLedgerLock(ledgerPath, { stamp, ...fields }) {
+  const lockPath = `${ledgerPath}.lock`;
+  const bytes = JSON.stringify({ version: 1, pid: process.pid, owner: "fixture-old-owner", ...fields });
+  fs.writeFileSync(lockPath, bytes, { flag: "wx" });
+  fs.utimesSync(lockPath, stamp / 1000, stamp / 1000);
+  return bytes;
+}
+
+function simulateLockBirthtime(context, ledgerPath, timestampMs) {
+  const originalLstat = fs.lstatSync;
+  context.mock.method(fs, "lstatSync", (filename, options) => {
+    const stat = originalLstat(filename, options);
+    if (filename === `${ledgerPath}.lock` && options?.bigint === true) stat.birthtimeNs = BigInt(timestampMs) * 1_000_000n;
+    return stat;
+  });
+}
+
+function verifiedLockObservation({ lockPath, pid }, facts = {}) {
+  return { pid, exclusive: true, sha256: createHash("sha256").update(fs.readFileSync(lockPath)).digest("hex"),
+    clockBootEpochMs: estimateDeliveryLedgerBootEpochMs(), clockShiftMs: 0, ...facts };
+}
+
+test("new lock carries optional recovery times without probing a healthy startup", async context => {
+  let probes = 0;
+  const before = Date.now();
+  const state = await fixture(context, undefined, { ledgerLockOwnerProbe() { probes += 1; return null; } });
+  const lock = JSON.parse(fs.readFileSync(`${state.ledgerPath}.lock`, "utf8"));
+  assert.deepEqual(Object.keys(lock).sort(), ["owner", "pid", "version"]);
+  assert.equal(lock.version, 1);
+  assert.equal(lock.pid, process.pid);
+  assert.match(lock.owner, /^[a-z0-9-]{1,80}$/iu);
+  const metadata = decodeDeliveryLedgerLockTimes(lock.owner);
+  assert.ok(metadata.createdAtMs >= before && metadata.createdAtMs <= Date.now());
+  assert.ok(Math.abs(metadata.bootEpochMs - estimateDeliveryLedgerBootEpochMs()) < 3000);
+  assert.equal(probes, 0);
+});
+
+for (const format of ["legacy", "stamped"]) {
+  test(`${format} delivery lock from a previous boot is archived without disturbing confirmed deliveries`, async context => {
+    const state = await fixture(context);
+    await state.post();
+    const originalLedger = fs.readFileSync(state.ledgerPath);
+    await state.control.close();
+    const previousWrite = estimateDeliveryLedgerBootEpochMs() - 90_000;
+    const lock = putLedgerLock(state.ledgerPath, { stamp: previousWrite,
+      ...(format === "stamped" ? { bootEpochMs: previousWrite - 360_000, createdAtMs: previousWrite } : {}) });
+    simulateLockBirthtime(context, state.ledgerPath, previousWrite);
+    const restarted = state.create({ ledgerLockOwnerProbe: input => verifiedLockObservation(input) });
+    const address = await restarted.start();
+    const archived = archivedLedgerLocks(state.root);
+    assert.equal(archived.length, 1);
+    assert.equal(fs.readFileSync(path.join(state.root, archived[0]), "utf8"), lock);
+    assert.deepEqual(fs.readFileSync(state.ledgerPath), originalLedger);
+    assert.equal((await state.get(undefined, undefined, address)).body.delivery.status, "confirmed");
+    assert.equal(state.calls.length, 1);
+    assert.equal(fs.existsSync(`${state.ledgerPath}.recovery-gate`), false);
+  });
+}
+
+test("same-boot recycled pid is reclaimed only when the process started after the lock write", async context => {
+  const state = await fixture(context);
+  await state.control.close();
+  const stamp = Date.now() - 10_000;
+  const lock = putLedgerLock(state.ledgerPath, { stamp, createdAtMs: stamp });
+  simulateLockBirthtime(context, state.ledgerPath, stamp);
+  for (const facts of [{ startedAtMs: stamp - 5000 }, { startedAtMs: stamp + 1000, clockShiftMs: 6000 },
+    { startedAtMs: stamp + 1000, clockBootEpochMs: undefined }]) {
+    const refused = state.create({ ledgerLockOwnerProbe: input => verifiedLockObservation(input, facts) });
+    await assert.rejects(refused.start(), { code: "ledger_locked" });
+  }
+  assert.equal(fs.readFileSync(`${state.ledgerPath}.lock`, "utf8"), lock);
+  const restarted = state.create({ ledgerLockOwnerProbe: input => verifiedLockObservation(input, { startedAtMs: stamp + 1000 }) });
+  await restarted.start();
+  const archived = archivedLedgerLocks(state.root);
+  assert.equal(archived.length, 1);
+  assert.equal(fs.readFileSync(path.join(state.root, archived[0]), "utf8"), lock);
+});
+
+test("an inaccessible or mismatched Windows proof does not reclaim a lock despite old timestamps", async context => {
+  const state = await fixture(context);
+  await state.control.close();
+  const prior = estimateDeliveryLedgerBootEpochMs() - 90_000;
+  const lock = putLedgerLock(state.ledgerPath, { stamp: prior });
+  simulateLockBirthtime(context, state.ledgerPath, prior);
+  for (const probe of [() => null, input => verifiedLockObservation(input, { exclusive: false }),
+    input => verifiedLockObservation(input, { sha256: "invalid" }),
+    input => verifiedLockObservation(input, { pid: input.pid + 1 }),
+    input => verifiedLockObservation(input, { clockBootEpochMs: undefined }),
+    input => verifiedLockObservation(input, { clockBootEpochMs: prior - 60_000 }),
+    input => verifiedLockObservation(input, { clockShiftMs: 120_000 })]) {
+    await assert.rejects(state.create({ ledgerLockOwnerProbe: probe }).start(), { code: "ledger_locked" });
+  }
+  assert.equal(fs.readFileSync(`${state.ledgerPath}.lock`, "utf8"), lock);
+  assert.deepEqual(archivedLedgerLocks(state.root), []);
+});
+
+test("a proved system host with the reused pid cannot be the Node ledger owner", async context => {
+  const state = await fixture(context);
+  await state.control.close();
+  const lock = putLedgerLock(state.ledgerPath, { stamp: Date.now() - 3000 });
+  const restarted = state.create({ ledgerLockOwnerProbe: input => verifiedLockObservation(input, { knownSystemHost: true }) });
+  await restarted.start();
+  const archived = archivedLedgerLocks(state.root);
+  assert.equal(archived.length, 1);
+  assert.equal(fs.readFileSync(path.join(state.root, archived[0]), "utf8"), lock);
+});
+
+test("recovery cannot archive a lock changed after the process proof", async context => {
+  const state = await fixture(context);
+  await state.control.close();
+  const previousWrite = estimateDeliveryLedgerBootEpochMs() - 90_000;
+  putLedgerLock(state.ledgerPath, { stamp: previousWrite });
+  simulateLockBirthtime(context, state.ledgerPath, previousWrite);
+  const replacement = JSON.stringify({ version: 1, pid: process.pid, owner: "new-owner" });
+  const next = state.create({ ledgerLockOwnerProbe(input) {
+    const evidence = verifiedLockObservation(input);
+    fs.writeFileSync(input.lockPath, replacement, "utf8");
+    return evidence;
+  } });
+  await assert.rejects(next.start(), { code: "ledger_locked" });
+  assert.equal(fs.readFileSync(`${state.ledgerPath}.lock`, "utf8"), replacement);
+  assert.deepEqual(archivedLedgerLocks(state.root), []);
+  assert.equal(fs.existsSync(`${state.ledgerPath}.recovery-gate`), false);
+});
+
+test("the recovery gate preserves the lock when the ledger path stops being usable", async context => {
+  const state = await fixture(context);
+  await state.control.close();
+  const originalLedger = fs.readFileSync(state.ledgerPath);
+  const previousLedger = `${state.ledgerPath}.before-path-change`;
+  const lock = putLedgerLock(state.ledgerPath, { stamp: Date.now() - 5000 });
+  const changed = state.create({ ledgerLockOwnerProbe(input) {
+    const evidence = verifiedLockObservation(input, { knownSystemHost: true });
+    fs.renameSync(state.ledgerPath, previousLedger);
+    fs.mkdirSync(state.ledgerPath);
+    return evidence;
+  } });
+  await assert.rejects(changed.start(), { code: "ledger_locked" });
+  assert.equal(fs.lstatSync(state.ledgerPath).isDirectory(), true);
+  assert.deepEqual(fs.readFileSync(previousLedger), originalLedger);
+  assert.equal(fs.readFileSync(`${state.ledgerPath}.lock`, "utf8"), lock);
+  assert.deepEqual(archivedLedgerLocks(state.root), []);
+});
+
+test("closing control during an owner inspection preserves the previous lock", async context => {
+  const state = await fixture(context);
+  await state.control.close();
+  const bytes = putLedgerLock(state.ledgerPath, { stamp: estimateDeliveryLedgerBootEpochMs() - 90_000 });
+  let inspect;
+  const inspection = new Promise(resolve => { inspect = resolve; });
+  let resume;
+  const waiting = new Promise(resolve => { resume = resolve; });
+  const control = state.create({ async ledgerLockOwnerProbe(input) {
+    inspect();
+    await waiting;
+    return verifiedLockObservation(input);
+  } });
+  const starting = control.start();
+  await inspection;
+  const closing = control.close();
+  resume();
+  await assert.rejects(starting, { code: "control_closed" });
+  await closing;
+  assert.equal(fs.readFileSync(`${state.ledgerPath}.lock`, "utf8"), bytes);
+  assert.deepEqual(archivedLedgerLocks(state.root), []);
+});
+
+test("invalid optional lock timestamps are preserved without probing", async context => {
+  const state = await fixture(context);
+  await state.control.close();
+  const bytes = putLedgerLock(state.ledgerPath, { stamp: Date.now() - 3000, createdAtMs: "wrong" });
+  let probes = 0;
+  await assert.rejects(state.create({ ledgerLockOwnerProbe() { probes += 1; return null; } }).start(), { code: "ledger_locked" });
+  assert.equal(probes, 0);
+  assert.equal(fs.readFileSync(`${state.ledgerPath}.lock`, "utf8"), bytes);
+  assert.deepEqual(archivedLedgerLocks(state.root), []);
+});
+
+test("the Windows sharing check refuses a held lock and a backdated lock whose PID is still live",
+  { skip: process.platform !== "win32" }, async context => {
+    const state = await fixture(context);
+    await state.control.close();
+    const lockPath = `${state.ledgerPath}.lock`;
+    const descriptor = fs.openSync(lockPath, "wx", 0o600);
+    const bytes = JSON.stringify({ version: 1, pid: process.pid, owner: "fixture-live-writer" });
+    try {
+      fs.writeFileSync(descriptor, bytes, "utf8");
+      const old = (estimateDeliveryLedgerBootEpochMs() - 90_000) / 1000;
+      fs.futimesSync(descriptor, old, old);
+      await assert.rejects(state.create().start(), { code: "ledger_locked" });
+      assert.equal(fs.readFileSync(lockPath, "utf8"), bytes);
+      assert.deepEqual(archivedLedgerLocks(state.root), []);
+    } finally { fs.closeSync(descriptor); }
+    await assert.rejects(state.create().start(), { code: "ledger_locked" });
+    assert.equal(fs.readFileSync(lockPath, "utf8"), bytes);
+    assert.deepEqual(archivedLedgerLocks(state.root), []);
+  });
+
+test("a definitely exited child lock is recovered without a Windows process probe", async context => {
+  const state = await fixture(context);
+  await state.control.close();
+  const child = spawn(process.execPath, ["-e", "process.exit(0)"], { windowsHide: true });
+  const exitCode = await new Promise((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+  assert.equal(exitCode, 0);
+  const lock = putLedgerLock(state.ledgerPath, { stamp: Date.now() - 5000, pid: child.pid });
+  let probes = 0;
+  await state.create({ ledgerLockOwnerProbe() { probes += 1; return null; } }).start();
+  assert.equal(probes, 0);
+  const archived = archivedLedgerLocks(state.root);
+  assert.equal(archived.length, 1);
+  assert.equal(fs.readFileSync(path.join(state.root, archived[0]), "utf8"), lock);
+});
+
+test("knownSystemHost reclaims even under slight clock rollback and osBootEpochMs tolerates sleep uptime drift while rejecting invalid values", async context => {
+  const state = await fixture(context);
+  await state.control.close();
+  const futureStamp = Date.now() + 15_000;
+  const rollbackLock = putLedgerLock(state.ledgerPath, { stamp: futureStamp, createdAtMs: futureStamp });
+  simulateLockBirthtime(context, state.ledgerPath, futureStamp);
+  const reopenedSystem = state.create({ ledgerLockOwnerProbe: input => verifiedLockObservation(input, { knownSystemHost: true }) });
+  await reopenedSystem.start();
+  assert.equal(archivedLedgerLocks(state.root).length, 1);
+  assert.equal(fs.readFileSync(path.join(state.root, archivedLedgerLocks(state.root)[0]), "utf8"), rollbackLock);
+  await reopenedSystem.close();
+
+  const driftedBoot = estimateDeliveryLedgerBootEpochMs() - 8 * 3600_000;
+  const previousWrite = driftedBoot - 120_000;
+  const sleepLock = putLedgerLock(state.ledgerPath, { stamp: previousWrite, bootEpochMs: previousWrite - 60_000, createdAtMs: previousWrite });
+  simulateLockBirthtime(context, state.ledgerPath, previousWrite);
+  for (const invalidOsBoot of [null, -1, "bad"]) {
+    await assert.rejects(state.create({ ledgerLockOwnerProbe: input => verifiedLockObservation(input, {
+      clockBootEpochMs: driftedBoot, osBootEpochMs: invalidOsBoot, clockShiftMs: 0,
+    }) }).start(), { code: "ledger_locked" });
+  }
+  const reopenedSleep = state.create({ ledgerLockOwnerProbe: input => verifiedLockObservation(input, {
+    clockBootEpochMs: driftedBoot, osBootEpochMs: driftedBoot, clockShiftMs: 0,
+  }) });
+  await reopenedSleep.start();
+  assert.equal(archivedLedgerLocks(state.root).length, 2);
+  assert.ok(archivedLedgerLocks(state.root).some(name => fs.readFileSync(path.join(state.root, name), "utf8") === sleepLock));
+});
+
+test("stale recovery-gate from an exited process self-heals while live or malformed gates stay fail-closed", async context => {
+  const state = await fixture(context);
+  await state.control.close();
+  const gatePath = `${state.ledgerPath}.recovery-gate`;
+  const exitedChild = spawn(process.execPath, ["-e", "process.exit(0)"], { windowsHide: true });
+  await new Promise((resolve, reject) => { exitedChild.once("error", reject); exitedChild.once("close", resolve); });
+  const lock = putLedgerLock(state.ledgerPath, { stamp: Date.now() - 5000, pid: exitedChild.pid });
+
+  for (const badGate of ["", "{", JSON.stringify({ version: 1, pid: process.pid, ts: Date.now() }), JSON.stringify({ version: 2, pid: exitedChild.pid, ts: 1 })]) {
+    fs.writeFileSync(gatePath, badGate, "utf8");
+    await assert.rejects(state.create({ ledgerLockOwnerProbe() { return null; } }).start(), { code: "ledger_locked" });
+    assert.equal(fs.readFileSync(gatePath, "utf8"), badGate);
+    fs.unlinkSync(gatePath);
+  }
+
+  fs.writeFileSync(gatePath, JSON.stringify({ version: 1, pid: exitedChild.pid, ts: Date.now() - 10_000 }), "utf8");
+  const healed = state.create({ ledgerLockOwnerProbe() { return null; } });
+  await healed.start();
+  assert.equal(fs.existsSync(gatePath), false);
+  assert.equal(archivedLedgerLocks(state.root).length, 1);
+  assert.equal(fs.readFileSync(path.join(state.root, archivedLedgerLocks(state.root)[0]), "utf8"), lock);
+});
+
+test("closing control aborts the inspection signal passed to the owner probe", async context => {
+  const state = await fixture(context);
+  await state.control.close();
+  putLedgerLock(state.ledgerPath, { stamp: estimateDeliveryLedgerBootEpochMs() - 90_000 });
+  let seenSignal;
+  let entered;
+  const probeEntered = new Promise(resolve => { entered = resolve; });
+  const control = state.create({ ledgerLockOwnerProbe(input) {
+    seenSignal = input.signal;
+    entered();
+    return new Promise(resolve => {
+      if (input.signal?.aborted) { resolve(null); return; }
+      input.signal?.addEventListener("abort", () => resolve(null), { once: true });
+    });
+  } });
+  const starting = control.start();
+  await probeEntered;
+  assert.equal(seenSignal?.aborted, false);
+  const closing = control.close();
+  assert.equal(seenSignal?.aborted, true);
+  await assert.rejects(starting, { code: "control_closed" });
+  await closing;
+});
+
+test("real Windows probe reclaims stale lock held by an elevated svchost PID via Win32_Process CreationDate for both previous-boot and same-boot reuse",
+  { skip: process.platform !== "win32" }, async context => {
+    const psExe = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const probeTarget = await new Promise((resolve, reject) => {
+      const script = `
+        $boot = ([DateTimeOffset](Get-CimInstance Win32_OperatingSystem -Property LastBootUpTime).LastBootUpTime).ToUnixTimeMilliseconds()
+        $picked = $null
+        foreach ($p in (Get-Process -Name svchost -ErrorAction SilentlyContinue)) {
+          $hasPath = $false
+          try { if ($p.Path) { $hasPath = $true } } catch {}
+          if ($hasPath) { continue }
+          $cim = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $p.Id) -Property CreationDate -ErrorAction SilentlyContinue
+          if (-not $cim -or -not $cim.CreationDate) { continue }
+          $created = ([DateTimeOffset]$cim.CreationDate).ToUnixTimeMilliseconds()
+          if ($created - $boot -ge 8000) {
+            $picked = @{ pid = $p.Id; createdAtMs = $created; bootMs = $boot }
+            break
+          }
+        }
+        if ($picked) { $picked | ConvertTo-Json -Compress }
+      `;
+      const child = spawn(psExe, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true });
+      let out = "";
+      child.stdout.on("data", chunk => { out += chunk; });
+      child.once("error", reject);
+      child.once("close", () => resolve(out.trim() ? JSON.parse(out.trim()) : null));
+    });
+    if (!probeTarget) return;
+
+    const setNtfsTimes = (filePath, epochMs) => new Promise((resolve, reject) => {
+      const iso = new Date(epochMs).toISOString();
+      const child = spawn(psExe, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+        `$t = [DateTimeOffset]::Parse($env:T).UtcDateTime; [IO.File]::SetCreationTimeUtc($env:P, $t); [IO.File]::SetLastWriteTimeUtc($env:P, $t)`],
+      { windowsHide: true, env: { ...process.env, P: filePath, T: iso } });
+      child.once("error", reject);
+      child.once("close", code => code === 0 ? resolve() : reject(new Error(`ntfs time failed: ${code}`)));
+    });
+
+    // 1. Previous-boot legacy 3-key lock with elevated svchost PID
+    const state = await fixture(context);
+    await state.post();
+    const originalLedger = fs.readFileSync(state.ledgerPath);
+    await state.control.close();
+    const lockPath = `${state.ledgerPath}.lock`;
+    const prevLock = JSON.stringify({ version: 1, pid: probeTarget.pid, owner: "legacy-svchost-prev-boot" });
+    fs.writeFileSync(lockPath, prevLock, { flag: "wx" });
+    await setNtfsTimes(lockPath, probeTarget.bootMs - 180_000);
+    const recoveredPrev = state.create();
+    const prevAddr = await recoveredPrev.start();
+    assert.equal(archivedLedgerLocks(state.root).length, 1);
+    assert.equal(fs.readFileSync(path.join(state.root, archivedLedgerLocks(state.root)[0]), "utf8"), prevLock);
+    assert.deepEqual(fs.readFileSync(state.ledgerPath), originalLedger);
+    assert.equal((await state.get(undefined, undefined, prevAddr)).body.delivery.status, "confirmed");
+    await recoveredPrev.close();
+
+    // 2. Same-boot PID reuse: lock written AFTER current boot (so previous_boot cannot fire) but BEFORE elevated svchost CreationDate
+    const sameBootWriteMs = probeTarget.bootMs + 1000;
+    if (probeTarget.createdAtMs - sameBootWriteMs > 5000) {
+      const sameBootLock = JSON.stringify({ version: 1, pid: probeTarget.pid, owner: "same-boot-svchost-reused" });
+      fs.writeFileSync(lockPath, sameBootLock, { flag: "wx" });
+      await setNtfsTimes(lockPath, sameBootWriteMs);
+      const recoveredReused = state.create();
+      await recoveredReused.start();
+      assert.equal(archivedLedgerLocks(state.root).length, 2);
+      assert.ok(archivedLedgerLocks(state.root).some(name => fs.readFileSync(path.join(state.root, name), "utf8") === sameBootLock));
+      await recoveredReused.close();
+    }
+  });
 
 test("accepted-result persistence failures are unknown and block retries even after reopening", async context => {
   let failRename = false;

@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
+import { execFile } from "node:child_process";
 import { isIP } from "node:net";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { createCodexCommunicationLedger } from "./codex-communication-ledger.mjs";
+import { promisify } from "node:util";
+import { createCodexCommunicationLedger, decodeDeliveryLedgerLockTimes, estimateDeliveryLedgerBootEpochMs } from "./codex-communication-ledger.mjs";
 import { createCodexThreadReadHandler, isCodexThreadReadPath } from "./codex-thread-read-control.mjs";
 import { HUMAN_SOURCE_KEYS, humanSourceFrom } from "./codex-communication-origin.mjs";
 import { AGENT_PRIORITY_NOTICE_V1 } from "./codex-communication-transport.mjs";
@@ -131,22 +133,118 @@ function readBody(request, maximum) {
   });
 }
 
-function isPidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
-  if (pid === process.pid) return true;
+const millisecondsToNanoseconds = 1_000_000n;
+const lockBootGraceMs = 60_000;
+const validEpochMs = value => Number.isSafeInteger(value) && value > 0;
+const execFileAsync = promisify(execFile);
+const windowsLockProbe = `
+$ErrorActionPreference = "Stop"
+$processId = [int]$env:CODEX_LEDGER_LOCK_PROBE_PID
+try {
+  $held = [IO.File]::Open($env:CODEX_LEDGER_LOCK_PROBE_PATH, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+} catch { return }
+try {
+  if ($held.Length -lt 1 -or $held.Length -gt 256) { return }
+  $digest = [Security.Cryptography.SHA256]::Create()
+  try { $fingerprint = [BitConverter]::ToString($digest.ComputeHash($held)).Replace("-", "").ToLowerInvariant() }
+  finally { $digest.Dispose() }
+  $startedAtMs = $null
+  $knownSystemHost = $false
+  $hasProcessPath = $false
+  $systemHostPath = [IO.Path]::Combine([Environment]::SystemDirectory, "svchost.exe")
+  try {
+    $observed = Get-Process -Id $processId -ErrorAction Stop
+    try { if ($observed.StartTime) { $startedAtMs = ([DateTimeOffset]$observed.StartTime).ToUnixTimeMilliseconds() } } catch {}
+    try {
+      if ($observed.Path) {
+        $hasProcessPath = $true
+        $knownSystemHost = $observed.Path -ieq $systemHostPath
+      }
+    } catch {}
+  } catch {}
+  if ($startedAtMs -eq $null -or -not $hasProcessPath) {
+    try {
+      $cim = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId=" + $processId) -Property CreationDate,ExecutablePath -ErrorAction Stop
+      if ($cim) {
+        if ($startedAtMs -eq $null -and $cim.CreationDate) { $startedAtMs = ([DateTimeOffset]$cim.CreationDate).ToUnixTimeMilliseconds() }
+        if (-not $hasProcessPath -and $cim.ExecutablePath) { $knownSystemHost = $cim.ExecutablePath -ieq $systemHostPath }
+      }
+    } catch {}
+  }
+  $proof = @{ pid = $processId; exclusive = $true; sha256 = $fingerprint; startedAtMs = $startedAtMs; knownSystemHost = $knownSystemHost }
+  if (-not $knownSystemHost) {
+    try {
+      $osInfo = Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -ErrorAction Stop
+      if ($osInfo -and $osInfo.LastBootUpTime) { $proof.osBootEpochMs = ([DateTimeOffset]$osInfo.LastBootUpTime).ToUnixTimeMilliseconds() }
+    } catch {}
+    try {
+      $bootEvent = Get-WinEvent -FilterHashtable @{LogName="System"; ProviderName="Microsoft-Windows-Kernel-General"; Id=12} -MaxEvents 1 -ErrorAction Stop
+      $bootFields = @{}
+      foreach ($field in ([xml]($bootEvent.ToXml())).Event.EventData.Data) { $bootFields[$field.Name] = [string]$field.'#text' }
+      if ($bootFields["StartTime"]) {
+        $shiftMs = 0L
+        $complete = $true
+        $timeEvents = @()
+        try {
+          $xpath = "*[System[Provider[@Name='Microsoft-Windows-Kernel-General'] and EventID=1 and EventRecordID>" + $bootEvent.RecordId + "]]"
+          $timeEvents = @(Get-WinEvent -LogName System -FilterXPath $xpath -MaxEvents 256 -ErrorAction Stop)
+        } catch {
+          if ($_.FullyQualifiedErrorId -notlike "NoMatchingEventsFound*") { $complete = $false }
+        }
+        if ($timeEvents.Count -ge 256) { $complete = $false }
+        if ($complete) {
+          foreach ($entry in $timeEvents) {
+            $fields = @{}
+            foreach ($field in ([xml]($entry.ToXml())).Event.EventData.Data) { $fields[$field.Name] = [string]$field.'#text' }
+            if (-not $fields["OldTime"] -or -not $fields["NewTime"]) { $complete = $false; break }
+            $deltaMs = ([DateTimeOffset]$fields["NewTime"] - [DateTimeOffset]$fields["OldTime"]).TotalMilliseconds
+            if (-not ($fields["Reason"] -eq "2" -and $deltaMs -ge 0)) {
+              $shiftMs += [long][Math]::Ceiling([Math]::Abs($deltaMs))
+            }
+          }
+        }
+        if ($complete) {
+          $proof.clockBootEpochMs = ([DateTimeOffset]$bootFields["StartTime"]).ToUnixTimeMilliseconds()
+          $proof.clockShiftMs = $shiftMs
+        }
+      }
+    } catch {}
+  }
+  $proof | ConvertTo-Json -Compress
+} finally { $held.Dispose() }
+`;
+
+async function inspectWindowsLedgerLock({ lockPath, pid, signal }) {
+  const systemRoot = process.env.SystemRoot;
+  if (process.platform !== "win32" || !systemRoot || !path.isAbsolute(systemRoot) || signal?.aborted) return null;
+  const executable = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  try {
+    const { stdout } = await execFileAsync(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsLockProbe], {
+      timeout: 5000, maxBuffer: 4096, windowsHide: true, signal,
+      env: { ...process.env, CODEX_LEDGER_LOCK_PROBE_PATH: lockPath, CODEX_LEDGER_LOCK_PROBE_PID: String(pid) },
+    });
+    return JSON.parse(stdout);
+  } catch { return null; }
+}
+
+function pidHasExited(pid) {
+  if (pid === process.pid) return false;
   try {
     process.kill(pid, 0);
-    return true;
+    return false;
   } catch (error) {
-    return error?.code !== "ESRCH";
+    return error?.code === "ESRCH";
   }
 }
 
-function readStaleLockCandidate(lockPath) {
+const sameLockStat = (left, right) => left.dev === right.dev && left.ino === right.ino && left.size === right.size
+  && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs && left.birthtimeNs === right.birthtimeNs;
+
+function readLedgerLockSnapshot(lockPath) {
   let stat;
   try { stat = fs.lstatSync(lockPath, { bigint: true }); }
   catch { return null; }
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 1n || stat.size > 256n) return null;
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size < 1n || stat.size > 256n) return null;
   let bytes;
   try { bytes = fs.readFileSync(lockPath); }
   catch { return null; }
@@ -158,45 +256,113 @@ function readStaleLockCandidate(lockPath) {
       return value;
     });
   } catch { return null; }
-  if (!onlyKeys(parsed, ["version", "pid", "owner"]) || parsed.version !== 1
-    || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0
+  if (!onlyKeys(parsed, ["version", "pid", "owner", "bootEpochMs", "createdAtMs"]) || parsed.version !== 1
+    || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0 || parsed.pid > 0x7fffffff
+    || ["bootEpochMs", "createdAtMs"].some(key => Object.hasOwn(parsed, key) && !validEpochMs(parsed[key]))
     || typeof parsed.owner !== "string" || !/^[a-z0-9-]{1,80}$/iu.test(parsed.owner)) return null;
-  if (isPidAlive(parsed.pid)) return null;
+  const ownerTimes = decodeDeliveryLedgerLockTimes(parsed.owner);
+  if (!ownerTimes || Object.keys(ownerTimes).some(key => Object.hasOwn(parsed, key) && parsed[key] !== ownerTimes[key])) return null;
+  const metadata = { ...ownerTimes, ...parsed };
+  if (metadata.bootEpochMs !== undefined && metadata.createdAtMs !== undefined && metadata.bootEpochMs > metadata.createdAtMs) return null;
   let after;
   try { after = fs.lstatSync(lockPath, { bigint: true }); }
   catch { return null; }
-  if (!after.isFile() || after.isSymbolicLink() || after.dev !== stat.dev || after.ino !== stat.ino || after.size !== stat.size) return null;
-  return { pid: parsed.pid, owner: parsed.owner, dev: stat.dev, ino: stat.ino, size: stat.size, sha256: hash(bytes) };
+  if (!after.isFile() || after.isSymbolicLink() || after.nlink !== 1n || !sameLockStat(stat, after)) return null;
+  return { ...metadata, stat, sha256: hash(bytes) };
 }
 
-function reclaimExitedLedgerLock({ ledgerPath, server, now }) {
-  if (!server?.listening) return { reclaimed: false };
+function staleLedgerLockReason(candidate, observation, nowMs) {
+  if (observation?.exclusive !== true || observation.pid !== candidate.pid || observation.sha256 !== candidate.sha256) return null;
+  if (observation.knownSystemHost === true) return "pid_system_host";
+  const stampedAt = BigInt(candidate.createdAtMs ?? 0) * millisecondsToNanoseconds;
+  const writtenAt = [candidate.stat.mtimeNs, candidate.stat.birthtimeNs, stampedAt].reduce((latest, current) => current > latest ? current : latest);
+  if (writtenAt <= 0n || writtenAt >= (BigInt(nowMs) + 1n) * millisecondsToNanoseconds) return null;
+  const { clockBootEpochMs, clockShiftMs, startedAtMs, osBootEpochMs } = observation;
+  if (!validEpochMs(clockBootEpochMs) || !Number.isSafeInteger(clockShiftMs) || clockShiftMs < 0 || clockShiftMs > lockBootGraceMs) return null;
+  const bootEpochMs = osBootEpochMs !== undefined
+    ? (validEpochMs(osBootEpochMs) ? osBootEpochMs : undefined)
+    : estimateDeliveryLedgerBootEpochMs(nowMs);
+  if (!bootEpochMs || Math.abs(clockBootEpochMs - bootEpochMs) > clockShiftMs + lockBootGraceMs) return null;
+  const latestPossibleWrite = writtenAt + BigInt(clockShiftMs + 2) * millisecondsToNanoseconds;
+  const bootCutoffMs = Math.min(clockBootEpochMs, bootEpochMs) - lockBootGraceMs;
+  if (bootCutoffMs > 0 && latestPossibleWrite < BigInt(bootCutoffMs) * millisecondsToNanoseconds
+    && (candidate.bootEpochMs === undefined || candidate.bootEpochMs < bootCutoffMs)) return "previous_boot";
+  if (validEpochMs(startedAtMs) && startedAtMs >= bootCutoffMs && startedAtMs <= nowMs
+    && BigInt(startedAtMs) * millisecondsToNanoseconds > latestPossibleWrite) return "pid_reused";
+  return null;
+}
+
+function canOpenLedgerPath(ledgerPath) {
+  try { return fs.lstatSync(ledgerPath).isFile(); }
+  catch (error) { return error?.code === "ENOENT"; }
+}
+
+function openRecoveryGate(gatePath) {
+  try {
+    const fd = fs.openSync(gatePath, "wx", 0o600);
+    return { fd, stat: fs.fstatSync(fd, { bigint: true }) };
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+  }
+  let stat;
+  try { stat = fs.lstatSync(gatePath, { bigint: true }); }
+  catch { return null; }
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size < 1n || stat.size > 256n) return null;
+  let bytes;
+  try { bytes = fs.readFileSync(gatePath); }
+  catch { return null; }
+  if (BigInt(bytes.length) !== stat.size) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(bytes.toString("utf8"), (key, value) => {
+      if (["__proto__", "constructor", "prototype"].includes(key)) throw new Error("invalid_gate");
+      return value;
+    });
+  } catch { return null; }
+  if (!onlyKeys(parsed, ["version", "pid", "ts"]) || parsed.version !== 1
+    || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0 || parsed.pid > 0x7fffffff
+    || !Number.isSafeInteger(parsed.ts) || parsed.ts < 0 || !pidHasExited(parsed.pid)) return null;
+  let after;
+  try { after = fs.lstatSync(gatePath, { bigint: true }); }
+  catch { return null; }
+  if (!after.isFile() || after.isSymbolicLink() || after.nlink !== 1n || !sameLockStat(stat, after)) return null;
+  try { fs.unlinkSync(gatePath); }
+  catch (error) { if (error?.code !== "ENOENT") return null; }
+  const fd = fs.openSync(gatePath, "wx", 0o600);
+  return { fd, stat: fs.fstatSync(fd, { bigint: true }) };
+}
+
+async function reclaimExitedLedgerLock({ ledgerPath, server, now, isClosed, signal, probe }) {
+  if (!server?.listening || isClosed()) return { reclaimed: false };
   const address = server.address();
   if (!address || typeof address !== "object" || !(address.port > 0)) return { reclaimed: false };
   const resolvedLedger = path.resolve(ledgerPath);
   const lockPath = `${resolvedLedger}.lock`;
   const gatePath = `${resolvedLedger}.recovery-gate`;
-  const candidate = readStaleLockCandidate(lockPath);
-  if (!candidate) return { reclaimed: false };
-  try {
-    const ledgerStat = fs.lstatSync(resolvedLedger);
-    if (!ledgerStat.isFile() || ledgerStat.isSymbolicLink()) return { reclaimed: false };
-  } catch (error) {
-    if (error?.code !== "ENOENT") return { reclaimed: false };
+  const candidate = readLedgerLockSnapshot(lockPath);
+  if (!candidate || !canOpenLedgerPath(resolvedLedger)) return { reclaimed: false };
+  let reason = pidHasExited(candidate.pid) ? "pid_exited" : null;
+  if (!reason) {
+    try {
+      const observation = await probe({ lockPath, pid: candidate.pid, signal });
+      reason = staleLedgerLockReason(candidate, observation, Date.now());
+    } catch {}
   }
+  if (!reason || !server.listening || isClosed()) return { reclaimed: false };
   let gateFd;
   let gateStat;
   try {
-    gateFd = fs.openSync(gatePath, "wx", 0o600);
-    gateStat = fs.fstatSync(gateFd, { bigint: true });
+    const opened = openRecoveryGate(gatePath);
+    if (!opened) return { reclaimed: false };
+    gateFd = opened.fd;
+    gateStat = opened.stat;
     const rawTs = Number(new Date(now()));
     const ts = Number.isSafeInteger(rawTs) && rawTs >= 0 ? rawTs : Date.now();
     fs.writeFileSync(gateFd, JSON.stringify({ version: 1, pid: process.pid, ts }), "utf8");
     fs.fsyncSync(gateFd);
-    const latest = readStaleLockCandidate(lockPath);
-    if (!latest || latest.pid !== candidate.pid || latest.owner !== candidate.owner
-      || latest.dev !== candidate.dev || latest.ino !== candidate.ino
-      || latest.sha256 !== candidate.sha256 || isPidAlive(latest.pid) || !server.listening) {
+    const latest = readLedgerLockSnapshot(lockPath);
+    if (!latest || !sameLockStat(latest.stat, candidate.stat) || latest.sha256 !== candidate.sha256 || !canOpenLedgerPath(resolvedLedger)
+      || reason === "pid_exited" && !pidHasExited(latest.pid) || !server.listening || isClosed()) {
       return { reclaimed: false };
     }
     let archivePath = `${lockPath}.exited.${ts}.${latest.pid}.lock`;
@@ -207,7 +373,7 @@ function reclaimExitedLedgerLock({ ledgerPath, server, now }) {
     }
     if (fs.existsSync(archivePath)) return { reclaimed: false };
     fs.renameSync(lockPath, archivePath);
-    return { reclaimed: true, archivePath, exitedPid: latest.pid };
+    return { reclaimed: true, archivePath, exitedPid: latest.pid, reason };
   } catch {
     return { reclaimed: false };
   } finally {
@@ -378,6 +544,7 @@ export function createCodexCommunicationControl(options = {}) {
   const active = new Map();
   const targetTails = new Map();
   const handlers = new Set();
+  const probeAbort = new AbortController();
   let server;
   let starting;
   let closing;
@@ -619,7 +786,9 @@ export function createCodexCommunicationControl(options = {}) {
             await options.ownedColdLockRecovery({ host, port: server.address().port });
           }
           if (closed) throw failure(503, "control_closed");
-          reclaimExitedLedgerLock({ ledgerPath, server, now });
+          await reclaimExitedLedgerLock({ ledgerPath, server, now, isClosed: () => closed, signal: probeAbort.signal,
+            probe: options.ledgerLockOwnerProbe ?? inspectWindowsLedgerLock });
+          if (closed) throw failure(503, "control_closed");
           ledger.open();
           for (const record of ledger.values()) indexVisibility(record);
           transport.setVisibilitySource?.({ lookup: lookupVisibility, onBound: visibilityBound, readable: () => !closed && ledger.writable,
@@ -637,6 +806,7 @@ export function createCodexCommunicationControl(options = {}) {
     close() {
       closing ??= (async () => {
         closed = true;
+        probeAbort.abort();
         if (starting) await starting.catch(() => {});
         if (server?.listening) {
           const stopped = new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

@@ -1,9 +1,26 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 function ledgerError(code) {
   return Object.assign(new Error(code), { code });
+}
+
+export function estimateDeliveryLedgerBootEpochMs(nowMs = Date.now()) {
+  const uptimeMs = Math.floor(os.uptime() * 1000);
+  const bootEpochMs = nowMs - uptimeMs;
+  return Number.isSafeInteger(uptimeMs) && uptimeMs >= 0 && Number.isSafeInteger(bootEpochMs) && bootEpochMs > 0
+    ? bootEpochMs : undefined;
+}
+
+export function decodeDeliveryLedgerLockTimes(owner) {
+  const stamps = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-t1-(\d{1,16})-(\d{1,16})$/u.exec(owner);
+  if (!stamps) return {};
+  const bootEpochMs = Number(stamps[1]);
+  const createdAtMs = Number(stamps[2]);
+  if (!Number.isSafeInteger(bootEpochMs) || !Number.isSafeInteger(createdAtMs) || createdAtMs <= 0 || bootEpochMs > createdAtMs) return null;
+  return { ...(bootEpochMs > 0 ? { bootEpochMs } : {}), createdAtMs };
 }
 
 function syncDirectory(directory) {
@@ -22,7 +39,7 @@ export function createCodexCommunicationLedger({ ledgerPath, validateRecord, rec
   const filename = path.resolve(ledgerPath);
   const lockPath = `${filename}.lock`;
   const records = new Map();
-  const lockContent = JSON.stringify({ version: 1, pid: process.pid, owner: randomUUID() });
+  let lockContent;
   let lockDescriptor;
   let lockWritten = false;
   let faulted = false;
@@ -47,8 +64,8 @@ export function createCodexCommunicationLedger({ ledgerPath, validateRecord, rec
   function close() {
     if (lockDescriptor === undefined) return;
     try {
-      const held = fs.fstatSync(lockDescriptor);
-      const current = fs.lstatSync(lockPath);
+      const held = fs.fstatSync(lockDescriptor, { bigint: true });
+      const current = fs.lstatSync(lockPath, { bigint: true });
       if (current.isFile() && held.dev === current.dev && held.ino === current.ino
         && (!lockWritten || fs.readFileSync(lockPath, "utf8") === lockContent)) fs.unlinkSync(lockPath);
     } catch (error) {
@@ -67,6 +84,11 @@ export function createCodexCommunicationLedger({ ledgerPath, validateRecord, rec
       throw ledgerError(error.code === "EEXIST" ? "ledger_locked" : "ledger_lock_failed");
     }
     try {
+      lockWritten = false;
+      const createdAtMs = Date.now();
+      const bootEpochMs = estimateDeliveryLedgerBootEpochMs(createdAtMs) ?? 0;
+      const owner = `${randomUUID()}-t1-${bootEpochMs}-${createdAtMs}`;
+      lockContent = JSON.stringify({ version: 1, pid: process.pid, owner });
       fs.writeFileSync(lockDescriptor, lockContent, "utf8");
       fs.fsyncSync(lockDescriptor);
       lockWritten = true;
