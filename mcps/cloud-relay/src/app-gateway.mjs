@@ -9,10 +9,15 @@ import { DELIVERY_STAGES, ORIGIN_KINDS, STAGE_NAMES, createRelayError } from "./
 import { extractPureDataBundle } from "./pure-data-bundle.mjs";
 import {
   CATLINK_OP_PREF_SYNC,
+  CATLINK_OP_PROFILE_SYNC,
   CATLINK_OP_READ_SYNC,
   CATLINK_OWNER_ENTITY,
   computeSyncProof,
+  computeSyncProofV2,
+  mapGatewayErrorToStatus,
+  validateProfileSyncPayload,
 } from "./catlink-rpc.mjs";
+import { extractWorkspaceLabel, normalizeMetadataHost } from "./catlink-metadata-bridge.mjs";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
@@ -23,9 +28,21 @@ const DEFAULT_UPLOAD_CACHE_BUDGET_BYTES = 128 * 1024 * 1024; // 128 MiB strict L
 const DEFAULT_BUNDLE_CACHE_BUDGET_BYTES = 128 * 1024 * 1024; // 128 MiB strict LRU cap (anti-bloat)
 const MAX_CONCURRENT_UPLOADS = 4;
 const LOCAL_DELIVERY_PIN_MS = 120_000; // Protect just-delivered local attachments from immediate LRU eviction
+const DEFAULT_DELIVERY_TRACKER_TIMEOUT_MS = 600_000; // 10 min bounded tracker budget
+const DEFAULT_DELIVERY_TRACKER_POLL_MS = 15_000; // 15s wait slice
+const MAX_TRACKERS_PER_ENTITY = 4;
 const RESERVED_WINDOWS_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
 const INTERNAL_TOKEN_RE = /^[A-Za-z0-9._~+/-]+=*$/u;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/iu;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CHATABLE_HOSTS = new Set(["antigravity", "codex", "windsurf", "claude-code", "dsh"]);
+const OFFLINE_STATUS_CODES = new Set([
+  "codex_no_ready_client",
+  "codex_proxy_closed",
+  "ls_process_not_found",
+  "ls_host_unavailable",
+]);
+const TERMINAL_FAILED_DELIVERIES = new Set(["failed_before_send", "expired", "unsupported", "rejected"]);
 
 const SAFE_INLINE_MIMES = new Map([
   [".png", "image/png"],
@@ -38,9 +55,35 @@ const SAFE_INLINE_MIMES = new Map([
   [".ico", "image/x-icon"],
   [".mp4", "video/mp4"],
   [".webm", "video/webm"],
+  [".weba", "audio/webm"],
   [".mp3", "audio/mpeg"],
   [".wav", "audio/wav"],
   [".ogg", "audio/ogg"],
+  [".opus", "audio/ogg"],
+  [".m4a", "audio/mp4"],
+  [".aac", "audio/aac"],
+]);
+
+const SAFE_AUDIO_EXPLICIT_MIMES = new Set([
+  "audio/webm",
+  "audio/ogg",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/mp4",
+  "audio/aac",
+]);
+
+const SAFE_AUDIO_CONTAINER_EXTS = new Set([
+  ".webm",
+  ".weba",
+  ".ogg",
+  ".opus",
+  ".wav",
+  ".mp3",
+  ".m4a",
+  ".aac",
 ]);
 
 const DOWNLOAD_ONLY_MIMES = new Map([
@@ -169,8 +212,18 @@ function isPathInsideRoot(rootPath, candidatePath) {
   return Boolean(rel) && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 }
 
-function detectMimeAndDisposition(fileName) {
+function normalizeExplicitMime(rawMime) {
+  if (typeof rawMime !== "string") return "";
+  return rawMime.split(";")[0].trim().toLowerCase();
+}
+
+function detectMimeAndDisposition(fileName, explicitMime = null) {
   const ext = path.extname(String(fileName ?? "")).toLowerCase();
+  const normExplicit = normalizeExplicitMime(explicitMime);
+  if (normExplicit && SAFE_AUDIO_EXPLICIT_MIMES.has(normExplicit) && SAFE_AUDIO_CONTAINER_EXTS.has(ext)) {
+    const canonical = normExplicit === "audio/x-wav" ? "audio/wav" : normExplicit === "audio/mp3" ? "audio/mpeg" : normExplicit;
+    return { mime: canonical, inline: true };
+  }
   if (SAFE_INLINE_MIMES.has(ext)) {
     return { mime: SAFE_INLINE_MIMES.get(ext), inline: true };
   }
@@ -178,6 +231,48 @@ function detectMimeAndDisposition(fileName) {
     return { mime: DOWNLOAD_ONLY_MIMES.get(ext), inline: false };
   }
   return { mime: "application/octet-stream", inline: false };
+}
+
+function cleanConversationTitle(raw) {
+  return String(raw ?? "")
+    .replace(/\s*(?:…|\.\.\.)?\s*\[titleTruncated\]\s*$/i, "")
+    .trim();
+}
+
+function looksLikeRawConversationId(title, convId = "") {
+  const t = cleanConversationTitle(title);
+  if (!t) return true;
+  if (t === "(无标题)" || t === "无标题" || t === "(untitled)") return true;
+  if (convId && t === convId) return true;
+  if (UUID_RE.test(t)) return true;
+  if (/^conversation-[a-z0-9]{8,}$/i.test(t)) return true;
+  if (/^conv:[^:]+:[^:]+:/i.test(t)) return true;
+  if (/^[a-z]+-[a-z]+(?:-[a-z0-9]+)?$/.test(t) && t.length <= 28) return true;
+  return false;
+}
+
+function formatHostFriendlyLabel(host) {
+  const h = normalizeMetadataHost(host);
+  if (h === "antigravity") return "Antigravity";
+  if (h === "codex") return "Codex";
+  if (h === "windsurf") return "Windsurf";
+  if (h === "claude-code") return "Claude Code";
+  if (h === "dsh") return "DSH";
+  return host ? String(host) : "会话";
+}
+
+function buildFriendlyFallbackTitle({ host, workspaceLabel, conversationId }) {
+  const hostLabel = formatHostFriendlyLabel(host);
+  const shortId = String(conversationId ?? "").replace(/^conversation-/, "").slice(0, 8);
+  if (workspaceLabel) {
+    return shortId ? `${hostLabel} · ${workspaceLabel} (${shortId})` : `${hostLabel} · ${workspaceLabel}`;
+  }
+  return shortId ? `${hostLabel} 会话 (${shortId})` : `${hostLabel} 会话`;
+}
+
+function extractContentTypeFromPartHeaders(headersText) {
+  const m = /content-type:\s*([^\r\n;]+)/i.exec(String(headersText ?? ""));
+  return m ? m[1].trim().toLowerCase() : null;
 }
 
 function extractFilenameFromDisposition(headersText) {
@@ -257,6 +352,7 @@ function parseMultipartSingleFile(rawBuffer, contentTypeHeader) {
     if (filename) {
       return {
         filename,
+        contentType: extractContentTypeFromPartHeaders(headersText),
         data: rawBuffer.subarray(dataStart, nextDelimPos),
       };
     }
@@ -463,7 +559,7 @@ function writeJson(res, statusCode, obj) {
   res.end(body);
 }
 
-async function streamFileWithRange(req, res, filePath, displayName) {
+async function streamFileWithRange(req, res, filePath, displayName, explicitMime = null) {
   let st;
   try {
     st = await fs.stat(filePath);
@@ -478,7 +574,7 @@ async function streamFileWithRange(req, res, filePath, displayName) {
     writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found" });
     return;
   }
-  const { mime, inline } = detectMimeAndDisposition(displayName);
+  const { mime, inline } = detectMimeAndDisposition(displayName, explicitMime);
   const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
   if (req.headers["if-none-match"] === etag) {
     res.writeHead(304, { ETag: etag });
@@ -562,6 +658,9 @@ export class LocalAppGateway {
   #uploadCacheBudgetBytes;
   #bundleCacheBudgetBytes;
   #coreBridge;
+  #metadataBridge;
+  #deliveryTrackerTimeoutMs;
+  #deliveryTrackerPollMs;
   #pairingProvider;
   #ownerSyncEntity;
   #allowedStagedRoots;
@@ -580,6 +679,7 @@ export class LocalAppGateway {
   #pinnedBundleCounts = new Map(); // safeKey -> refCount
   #activeUploads = 0;
   #activeDeliveryTrackers = new Set(); // AbortController
+  #activeEntityTrackers = new Map(); // entityId -> Array<{ msgId, coreMessageId, ac, complete }>
 
   constructor({
     pool,
@@ -594,6 +694,9 @@ export class LocalAppGateway {
     uploadCacheBudgetBytes = DEFAULT_UPLOAD_CACHE_BUDGET_BYTES,
     bundleCacheBudgetBytes = DEFAULT_BUNDLE_CACHE_BUDGET_BYTES,
     coreBridge = null,
+    metadataBridge = null,
+    deliveryTrackerTimeoutMs = DEFAULT_DELIVERY_TRACKER_TIMEOUT_MS,
+    deliveryTrackerPollMs = DEFAULT_DELIVERY_TRACKER_POLL_MS,
     pairingProvider = null,
     ownerSyncEntity = null,
     allowedStagedRoots = null,
@@ -652,6 +755,15 @@ export class LocalAppGateway {
       Number(bundleCacheBudgetBytes) || DEFAULT_BUNDLE_CACHE_BUDGET_BYTES
     );
     this.#coreBridge = coreBridge ?? null;
+    this.#metadataBridge = metadataBridge ?? null;
+    this.#deliveryTrackerTimeoutMs = Math.max(
+      2_000,
+      Number(deliveryTrackerTimeoutMs) || DEFAULT_DELIVERY_TRACKER_TIMEOUT_MS
+    );
+    this.#deliveryTrackerPollMs = Math.max(
+      250,
+      Math.min(45_000, Number(deliveryTrackerPollMs) || DEFAULT_DELIVERY_TRACKER_POLL_MS)
+    );
     this.#pairingProvider = typeof pairingProvider === "function" ? pairingProvider : null;
     this.#ownerSyncEntity = ownerSyncEntity ?? null;
     this.#allowedStagedRoots = Array.isArray(allowedStagedRoots)
@@ -778,6 +890,10 @@ export class LocalAppGateway {
   async start() {
     if (this.#server && this.#boundAddress) return this.#boundAddress;
     this.#closed = false;
+    // Idempotently backfill logical_entity for legacy pre-v1.2 owner_outbound rows so old replies don't pollute owner:inbox
+    try {
+      this.#pool.backfillOwnerLogicalEntities(this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY);
+    } catch {}
     await this.#reconcileCachesOnStartup();
 
     const srv = http.createServer((req, res) => {
@@ -824,25 +940,7 @@ export class LocalAppGateway {
 
   #writeHttpError(res, err, { internalOutbound = false } = {}) {
     if (res.headersSent) return;
-    let status = 500;
-    if (internalOutbound && ["FILE_EMPTY", "FILE_TOO_LARGE", "ATTACHMENT_VERIFY_FAILED"].includes(err?.code)) {
-      status = 422;
-    } else if (err?.code === "HTTP_BODY_TOO_LARGE" || err?.code === "FILE_TOO_LARGE") {
-      status = 413;
-    } else if (err?.code === "UPLOAD_BUSY") {
-      status = 429;
-    } else if (
-      err?.code === "HTTP_JSON_INVALID" ||
-      err?.code === "URL_INVALID" ||
-      err?.code === "FILE_EMPTY" ||
-      err?.code === "MULTIPART_BOUNDARY_MISSING" ||
-      err?.code === "MULTIPART_BOUNDARY_INVALID" ||
-      err?.code === "MULTIPART_FILE_NOT_FOUND"
-    ) {
-      status = 400;
-    } else if (err?.code === "ATTACHMENT_VERIFY_FAILED") {
-      status = 422;
-    }
+    const status = mapGatewayErrorToStatus(err, { internalOutbound });
     writeJson(res, status, {
       ok: false,
       error_code: err?.code ?? "INTERNAL_ERROR",
@@ -874,20 +972,27 @@ export class LocalAppGateway {
         op === "catlink_rpc" ||
         op === "catlink_rpc_reply" ||
         op === CATLINK_OP_READ_SYNC ||
-        op === CATLINK_OP_PREF_SYNC
+        op === CATLINK_OP_PREF_SYNC ||
+        op === CATLINK_OP_PROFILE_SYNC
       ) {
         return;
       }
       const states = this.#pool.ringStore.getStatesForMessage(record.msg_id);
+      const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
       const isOwnerOutbound = op === "owner_outbound";
-      const logicalTarget =
+      let logicalTarget =
         isOwnerOutbound && typeof record?.payload?.meta?.conversation_entity === "string"
           ? record.payload.meta.conversation_entity
           : record.target_entity;
+      if (logicalTarget === ownerEntity) {
+        logicalTarget = "owner:inbox";
+      }
       const clean = formatCleanMessage({ ...record, target_entity: logicalTarget, states });
-      this.#broadcastWs({ type: "message", data: clean }, clean.target_entity);
-      if (isOwnerOutbound) {
+      // v1.2: Emit a SINGLE event per message so owner:inbox never double-counts unread or double-pops desktop notifications!
+      if (logicalTarget === "owner:inbox") {
         this.#broadcastWs({ type: "owner_notification", data: clean }, "owner:inbox");
+      } else {
+        this.#broadcastWs({ type: "message", data: clean }, clean.target_entity);
       }
     });
 
@@ -979,10 +1084,10 @@ export class LocalAppGateway {
     }
   }
 
-  async #commitStoredFile({ fileId, safeName, tmpPath, bytes, sha256, pinUntilMs = 0 }) {
+  async #commitStoredFile({ fileId, safeName, tmpPath, bytes, sha256, pinUntilMs = 0, explicitMime = null }) {
     const ext = safeStorageExtension(safeName);
     const destPath = path.join(this.#uploadRoot, `${fileId}${ext}`);
-    const { mime } = detectMimeAndDisposition(safeName);
+    const { mime } = detectMimeAndDisposition(safeName, explicitMime);
     try {
       await fs.rename(tmpPath, destPath);
     } catch (err) {
@@ -1015,7 +1120,7 @@ export class LocalAppGateway {
     };
   }
 
-  async #storeUploadedBuffer(dataBuffer, originalName, { pinUntilMs = 0 } = {}) {
+  async #storeUploadedBuffer(dataBuffer, originalName, { pinUntilMs = 0, explicitMime = null } = {}) {
     if (dataBuffer.length <= 0) {
       throw createRelayError("FILE_EMPTY", "Uploaded file is empty");
     }
@@ -1040,6 +1145,7 @@ export class LocalAppGateway {
       bytes: dataBuffer.length,
       sha256,
       pinUntilMs,
+      explicitMime,
     });
   }
 
@@ -1048,7 +1154,7 @@ export class LocalAppGateway {
    * Streams directly to a .tmp file while incrementally computing SHA-256 and enforcing maxUploadBytes,
    * keeping heap usage ~64 KiB even for 64 MiB uploads.
    */
-  async #storeUploadedStream(req, originalName) {
+  async #storeUploadedStream(req, originalName, { explicitMime = null } = {}) {
     const safeName = sanitizeSafeFileName(originalName, "upload.bin");
     const fileId = `f_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
     await fs.mkdir(this.#uploadRoot, { recursive: true });
@@ -1107,6 +1213,7 @@ export class LocalAppGateway {
         tmpPath,
         bytes: totalBytes,
         sha256: hash.digest("hex"),
+        explicitMime,
       });
     } catch (err) {
       await fs.unlink(tmpPath).catch(() => {});
@@ -1228,6 +1335,7 @@ export class LocalAppGateway {
         tmpPath,
         bytes: copiedBytes,
         sha256: actualSha,
+        explicitMime: typeof att.mime_type === "string" ? att.mime_type : null,
       });
     } catch (err) {
       await fs.unlink(tmpPath).catch(() => {});
@@ -1411,10 +1519,13 @@ export class LocalAppGateway {
       const src = body.source && typeof body.source === "object" ? body.source : {};
       const targetSurface = body.target_surface === "group" ? "group" : "private";
       const routeKey = typeof body.route_key === "string" && body.route_key.trim() ? body.route_key.trim() : null;
-      const logicalEntity =
-        src.machine_id && src.host && src.conversation_id
-          ? `conv:${src.machine_id}:${src.host}:${src.conversation_id}`
-          : "owner:inbox";
+      const normSrcHost = normalizeMetadataHost(src.host ?? "");
+      let logicalEntity = "owner:inbox";
+      if (src.machine_id && src.conversation_id && CHATABLE_HOSTS.has(normSrcHost)) {
+        logicalEntity = `conv:${src.machine_id}:${normSrcHost}:${src.conversation_id}`;
+      } else if (src.machine_id && src.conversation_id && normSrcHost === "board") {
+        logicalEntity = `board:${src.machine_id}:${src.conversation_id}`;
+      }
 
       const plainPayload = {
         op: "owner_outbound",
@@ -1495,8 +1606,16 @@ export class LocalAppGateway {
         payload: plainPayload,
         states: [],
       });
-      this.#broadcastWs({ type: "message", data: clean }, logicalEntity);
-      this.#broadcastWs({ type: "owner_notification", data: clean }, "owner:inbox");
+      // v1.2: Emit single canonical WS event per outbound: owner:inbox gets ONLY owner_notification (no double unread!),
+      // while assigned conv:/board: gets ONLY message (never mirrored into owner:inbox!).
+      if (logicalEntity === "owner:inbox") {
+        this.#broadcastWs({ type: "owner_notification", data: clean }, "owner:inbox");
+      } else {
+        this.#broadcastWs({ type: "message", data: clean }, logicalEntity);
+        if (logicalEntity.startsWith("conv:")) {
+          this.#completeActiveTrackersForEntity(logicalEntity, { replyCreatedAtMs: nowMs, note: "对方已回复" });
+        }
+      }
 
       return receiptObj;
     } catch (err) {
@@ -1539,93 +1658,643 @@ export class LocalAppGateway {
     writeJson(res, 404, { status: "not_found", delivery_id: deliveryId });
   }
 
+  #emitPresenceUpdate({ entityId, msgId = null, phase = "idle", status = null, text = "", note = null }) {
+    if (!entityId) return;
+    const now = Date.now();
+    this.#broadcastWs(
+      {
+        type: "presence_update",
+        data: {
+          entity_id: entityId,
+          target_entity: entityId,
+          phase,
+          status: status ?? phase,
+          text: typeof text === "string" ? text : "",
+          note: note ?? (text || null),
+          msg_id: msgId,
+          last_msg_id: msgId,
+          updated_at_ms: now,
+        },
+      },
+      entityId
+    );
+  }
+
+  #completeActiveTrackersForEntity(entityId, { replyCreatedAtMs = Date.now(), note = "对方已回复" } = {}) {
+    const list = this.#activeEntityTrackers.get(entityId);
+    if (!list || list.length === 0) return;
+    // Only auto-complete messages sent BEFORE (or within 2s of) this reply; never prematurely finish a newer burst M2!
+    const toComplete = [];
+    const remaining = [];
+    for (const entry of list) {
+      if (entry.createdAtMs <= replyCreatedAtMs + 2_000) {
+        toComplete.push(entry);
+      } else {
+        remaining.push(entry);
+      }
+    }
+    if (remaining.length > 0) {
+      this.#activeEntityTrackers.set(entityId, remaining);
+    } else {
+      this.#activeEntityTrackers.delete(entityId);
+    }
+    const suppressIdle = remaining.length > 0;
+    for (const entry of toComplete) {
+      try {
+        entry.complete({ result: "done", note, phase: "idle", text: "", suppressIdle });
+      } catch {}
+    }
+  }
+
   /**
-   * Non-blocking bounded tracker that follows a core-accepted message via communication_wait
-   * to advance the 5-stage progress rail to stage 4 (HOST_DELIVERED) and stage 5 (PROCESSED).
+   * Non-blocking bounded tracker that follows a core-accepted message via communication_wait(until="any")
+   * to advance the 5-stage progress rail to stage 4 (HOST_DELIVERED) and stage 5 (PROCESSED),
+   * and broadcasts lightweight `presence_update` WS events (`thinking`, `typing`, `done_no_reply`, `offline`, `idle`).
    */
-  #trackCoreMessageDelivery({ msgId, targetEntity, coreMessageId, initialCursor = null }) {
+  #trackCoreMessageDelivery({
+    msgId,
+    targetEntity,
+    coreMessageId,
+    coreTarget = null,
+    initialCursor = null,
+    initialDelivered = false,
+    createdAtMs = Date.now(),
+  }) {
     if (!this.#coreBridge || !coreMessageId || this.#closed) return;
     const ac = new AbortController();
     this.#activeDeliveryTrackers.add(ac);
+
+    let finished = false;
+    let sentStage4 = Boolean(initialDelivered);
+    let processingAckSeq = 0;
+
+    const removeSelfFromEntityMap = () => {
+      const curList = this.#activeEntityTrackers.get(targetEntity);
+      if (!curList) return 0;
+      const idx = curList.indexOf(trackerEntry);
+      if (idx >= 0) curList.splice(idx, 1);
+      if (curList.length === 0) {
+        this.#activeEntityTrackers.delete(targetEntity);
+        return 0;
+      }
+      return curList.length;
+    };
+
+    const ensureStage4 = () => {
+      if (sentStage4) return;
+      sentStage4 = true;
+      this.#pool.reportStateTrack({
+        msgId,
+        targetEntity,
+        fromPeer: this.#pool.peerId,
+        reporterPeer: this.#pool.peerId,
+        stage: DELIVERY_STAGES.HOST_DELIVERED,
+        ackSeq: 1,
+        meta: { core_message_id: coreMessageId },
+      });
+    };
+
+    const complete = ({ result = "done", note = null, phase = "idle", text = "", suppressIdle = false } = {}) => {
+      if (finished) return;
+      finished = true;
+      const othersRemaining = removeSelfFromEntityMap();
+      if (result === "done") ensureStage4();
+      this.#pool.reportStateTrack({
+        msgId,
+        targetEntity,
+        fromPeer: this.#pool.peerId,
+        reporterPeer: this.#pool.peerId,
+        stage: DELIVERY_STAGES.PROCESSED,
+        ackSeq: Math.max(processingAckSeq + 100, 100),
+        result,
+        note,
+        meta: { core_message_id: coreMessageId },
+      });
+      if (!(phase === "idle" && (suppressIdle || othersRemaining > 0))) {
+        this.#emitPresenceUpdate({
+          entityId: targetEntity,
+          msgId,
+          phase,
+          status: result,
+          text,
+          note,
+        });
+      }
+      try {
+        ac.abort();
+      } catch {}
+    };
+
+    const trackerEntry = { msgId, coreMessageId, createdAtMs, ac, complete };
+    const entityList = this.#activeEntityTrackers.get(targetEntity) ?? [];
+    entityList.push(trackerEntry);
+    while (entityList.length > MAX_TRACKERS_PER_ENTITY) {
+      const oldest = entityList.shift();
+      try {
+        oldest?.ac.abort();
+      } catch {}
+    }
+    this.#activeEntityTrackers.set(targetEntity, entityList);
+
     (async () => {
       let cursor = initialCursor;
-      const deadline = Date.now() + 30_000;
-      let sentStage4 = false;
+      const deadline = Date.now() + this.#deliveryTrackerTimeoutMs;
+      let consecutiveIdleProbes = 0;
+      let idleHintEmitted = false;
+      let emptyLoopStreak = 0;
+      let transientErrorStreak = 0;
+
+      const sleepAbortable = (ms) =>
+        new Promise((resolve) => {
+          if (ac.signal.aborted || this.#closed) return resolve();
+          const t = setTimeout(resolve, ms);
+          t.unref?.();
+          ac.signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(t);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+
+      const processEvents = (events) => {
+        for (const ev of events) {
+          if (!ev || typeof ev !== "object" || finished) continue;
+          const kind = ev.kind;
+          const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+
+          if (kind === "delivery") {
+            const st = data.status;
+            if (st === "accepted") {
+              ensureStage4();
+              this.#emitPresenceUpdate({
+                entityId: targetEntity,
+                msgId,
+                phase: "thinking",
+                status: "thinking",
+                text: "已送达，对方正在准备回复...",
+              });
+            } else if (TERMINAL_FAILED_DELIVERIES.has(st)) {
+              complete({
+                result: "failed",
+                note: data.error?.message || st,
+                phase: st === "failed_before_send" ? "offline" : "idle",
+                text:
+                  st === "failed_before_send"
+                    ? "对方离线或投递失败"
+                    : st === "unsupported"
+                      ? "目标当前不支持此投递方式"
+                      : "投递超时未送达",
+              });
+              return true;
+            } else if (st === "unknown") {
+              this.#emitPresenceUpdate({
+                entityId: targetEntity,
+                msgId,
+                phase: "queued",
+                status: "unknown",
+                text: "投递结果确认中...",
+              });
+            }
+          } else if (kind === "processing") {
+            const proc = data.processing;
+            const note = typeof data.note === "string" && data.note.trim() ? data.note.trim() : null;
+            if (proc === "processing") {
+              ensureStage4();
+              processingAckSeq += 1;
+              consecutiveIdleProbes = 0;
+              idleHintEmitted = false;
+              this.#pool.reportStateTrack({
+                msgId,
+                targetEntity,
+                fromPeer: this.#pool.peerId,
+                reporterPeer: this.#pool.peerId,
+                stage: DELIVERY_STAGES.PROCESSED,
+                ackSeq: processingAckSeq,
+                result: "processing",
+                note,
+                meta: { core_message_id: coreMessageId },
+              });
+              this.#emitPresenceUpdate({
+                entityId: targetEntity,
+                msgId,
+                phase: "typing",
+                status: "processing",
+                text: note || "对方正在处理中...",
+                note,
+              });
+            } else if (proc === "done") {
+              // Preserve done_no_reply badge when processing completed without an immediate outbound reply
+              complete({
+                result: "done",
+                note,
+                phase: "done_no_reply",
+                text: note || "已阅并处理完成",
+              });
+              return true;
+            } else if (proc === "failed") {
+              complete({
+                result: "failed",
+                note: note || "处理失败",
+                phase: "idle",
+                text: note || "处理失败",
+              });
+              return true;
+            }
+          } else if (kind === "reply") {
+            complete({ result: "done", note: "对方已回复", phase: "idle", text: "" });
+            return true;
+          }
+        }
+        return finished;
+      };
+
       try {
-        while (!this.#closed && !ac.signal.aborted && Date.now() < deadline) {
-          const remaining = Math.min(10_000, Math.max(1_000, deadline - Date.now()));
-          const res = await this.#coreBridge.waitForMessageStatus({
-            messageId: coreMessageId,
-            afterCursor: cursor,
-            waitMs: remaining,
-            signal: ac.signal,
-          });
+        while (!this.#closed && !ac.signal.aborted && !finished && Date.now() < deadline) {
+          const pollSlice = idleHintEmitted
+            ? Math.min(30_000, this.#deliveryTrackerPollMs * 2)
+            : this.#deliveryTrackerPollMs;
+          const remaining = Math.min(pollSlice, Math.max(250, deadline - Date.now()));
+          let res;
+          try {
+            res = await this.#coreBridge.waitForMessageStatus({
+              messageId: coreMessageId,
+              afterCursor: cursor,
+              waitMs: remaining,
+              until: "any",
+              signal: ac.signal,
+            });
+            transientErrorStreak = 0;
+          } catch (err) {
+            if (finished || ac.signal.aborted || this.#closed) return;
+            transientErrorStreak += 1;
+            if (transientErrorStreak >= 3) {
+              throw err;
+            }
+            await sleepAbortable(Math.min(3_000, 600 * transientErrorStreak));
+            continue;
+          }
+          if (finished || ac.signal.aborted) return;
           cursor = res?.next_cursor ?? cursor;
-          const deliveryStatus = res?.message?.delivery_status ?? res?.delivery?.status ?? null;
-          const processing = res?.message?.processing ?? null;
 
-          if (!sentStage4 && deliveryStatus === "accepted") {
-            sentStage4 = true;
-            this.#pool.reportStateTrack({
-              msgId,
-              targetEntity,
-              fromPeer: this.#pool.peerId,
-              reporterPeer: this.#pool.peerId,
-              stage: DELIVERY_STAGES.HOST_DELIVERED,
-              ackSeq: 1,
-              meta: { core_message_id: coreMessageId },
-            });
+          const events = Array.isArray(res?.events) ? res.events : [];
+          if (events.length > 0) {
+            consecutiveIdleProbes = 0;
+            emptyLoopStreak = 0;
+            if (processEvents(events)) return;
+            continue;
           }
 
-          if (processing === "processing") {
-            this.#pool.reportStateTrack({
-              msgId,
-              targetEntity,
-              fromPeer: this.#pool.peerId,
-              reporterPeer: this.#pool.peerId,
-              stage: DELIVERY_STAGES.PROCESSED,
-              ackSeq: 1,
-              result: "processing",
-              note: res?.message?.processing_note ?? null,
-              meta: { core_message_id: coreMessageId },
-            });
-          } else if (processing === "done" || processing === "failed") {
-            this.#pool.reportStateTrack({
-              msgId,
-              targetEntity,
-              fromPeer: this.#pool.peerId,
-              reporterPeer: this.#pool.peerId,
-              stage: DELIVERY_STAGES.PROCESSED,
-              ackSeq: 2,
-              result: processing,
-              note: res?.message?.processing_note ?? null,
-              meta: { core_message_id: coreMessageId },
-            });
-            return;
-          } else if (deliveryStatus === "failed_before_send" || deliveryStatus === "expired") {
-            this.#pool.reportStateTrack({
-              msgId,
-              targetEntity,
-              fromPeer: this.#pool.peerId,
-              reporterPeer: this.#pool.peerId,
-              stage: DELIVERY_STAGES.PROCESSED,
-              ackSeq: 2,
-              result: "failed",
-              note: deliveryStatus,
-              meta: { core_message_id: coreMessageId },
-            });
-            return;
+          // Backwards-compatible fallback for mocks returning top-level `res.message`
+          const legacyDelivery = res?.message?.delivery_status ?? res?.delivery?.status ?? null;
+          const legacyProc = res?.message?.processing ?? null;
+          const legacyNote = res?.message?.processing_note ?? null;
+          if (legacyDelivery || (legacyProc && legacyProc !== "pending")) {
+            emptyLoopStreak = 0;
+            const synth = [];
+            if (legacyDelivery) synth.push({ kind: "delivery", data: { status: legacyDelivery } });
+            if (legacyProc && legacyProc !== "pending") {
+              synth.push({ kind: "processing", data: { processing: legacyProc, note: legacyNote } });
+            }
+            if (synth.length > 0 && processEvents(synth)) return;
           }
-          if (res?.timed_out) {
-            // brief check ended; continue until overall 30s budget
+
+          // Prevent hot busy-spin if wait returns immediately with timed_out:false & no terminal progress
+          if (!res?.timed_out) {
+            emptyLoopStreak += 1;
+            await sleepAbortable(Math.min(2_000, 300 * emptyLoopStreak));
+            continue;
+          }
+          emptyLoopStreak = 0;
+
+          // When wait slice timed out with no new events, probe target conversation live status
+          if (coreTarget && !finished && !ac.signal.aborted) {
+            const statusRes = await this.#coreBridge
+              .getConversationStatus({ target: coreTarget, signal: ac.signal })
+              .catch(() => null);
+            if (finished || ac.signal.aborted) return;
+
+            const isOffline =
+              statusRes &&
+              (statusRes.host_online === false ||
+                statusRes.conversation_exists === false ||
+                statusRes.can_deliver === false ||
+                OFFLINE_STATUS_CODES.has(statusRes.code));
+
+            if (isOffline) {
+              this.#emitPresenceUpdate({
+                entityId: targetEntity,
+                msgId,
+                phase: "offline",
+                status: "offline",
+                text: "对方当前不在线",
+              });
+              consecutiveIdleProbes += 1;
+              if (consecutiveIdleProbes >= 2 && !sentStage4) {
+                return;
+              }
+            } else if (statusRes?.conversation_running === true) {
+              consecutiveIdleProbes = 0;
+              idleHintEmitted = false;
+              this.#emitPresenceUpdate({
+                entityId: targetEntity,
+                msgId,
+                phase: processingAckSeq > 0 ? "typing" : "thinking",
+                status: processingAckSeq > 0 ? "processing" : "thinking",
+                text: processingAckSeq > 0 ? "对方正在处理中..." : "对方正在思考中...",
+              });
+            } else if (sentStage4 && statusRes?.conversation_running === "unknown") {
+              // Keepalive gentle hint when host status is tri-state "unknown" so UI doesn't prematurely timeout to idle
+              this.#emitPresenceUpdate({
+                entityId: targetEntity,
+                msgId,
+                phase: processingAckSeq > 0 ? "typing" : "thinking",
+                status: "thinking",
+                text: "已送达，等待对方响应...",
+              });
+            } else if (sentStage4 && statusRes && statusRes.conversation_running === false) {
+              consecutiveIdleProbes += 1;
+              if (consecutiveIdleProbes >= 2) {
+                const msgSnap = await this.#coreBridge
+                  .getMessageStatus({ messageId: coreMessageId, signal: ac.signal })
+                  .catch(() => null);
+                const finalProc = msgSnap?.message?.processing ?? null;
+                const snapDelivery = msgSnap?.delivery?.status ?? msgSnap?.message?.delivery_status ?? null;
+                if (finalProc === "done" || finalProc === "failed") {
+                  complete({
+                    result: finalProc,
+                    note: msgSnap?.message?.processing_note ?? null,
+                    phase: finalProc === "done" ? "done_no_reply" : "idle",
+                    text: finalProc === "done" ? msgSnap?.message?.processing_note || "已阅并处理完成" : "处理失败",
+                  });
+                  return;
+                }
+                if (TERMINAL_FAILED_DELIVERIES.has(snapDelivery)) {
+                  complete({ result: "failed", note: snapDelivery, phase: "idle", text: "投递失败" });
+                  return;
+                }
+                // Emit done_no_reply hint WITHOUT killing tracker so delayed replies still auto-complete Stage 5!
+                if (!idleHintEmitted) {
+                  idleHintEmitted = true;
+                  this.#emitPresenceUpdate({
+                    entityId: targetEntity,
+                    msgId,
+                    phase: "done_no_reply",
+                    status: "done_no_reply",
+                    text: "对方已收到消息，当前暂无新回复",
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        if (!finished && !this.#closed && !ac.signal.aborted) {
+          const othersRemaining = removeSelfFromEntityMap();
+          if (othersRemaining === 0) {
+            this.#emitPresenceUpdate({
+              entityId: targetEntity,
+              msgId,
+              phase: "idle",
+              status: "timeout",
+              text: "",
+            });
           }
         }
       } catch {
-        // Best-effort tracker; never crash gateway on core restart or abort
+        // Best-effort tracker; on terminal error reset presence to idle if no newer tracker is active
+        if (!finished && !this.#closed && !ac.signal.aborted) {
+          const othersRemaining = removeSelfFromEntityMap();
+          if (othersRemaining === 0) {
+            this.#emitPresenceUpdate({
+              entityId: targetEntity,
+              msgId,
+              phase: "idle",
+              status: "error",
+              text: "",
+            });
+          }
+        }
       } finally {
         this.#activeDeliveryTrackers.delete(ac);
+        removeSelfFromEntityMap();
       }
     })();
+  }
+
+  /**
+   * Builds fused directory conversations (communication-core contacts + live hosts + bindings
+   * + optional memory-store metadata cache) with zero raw UUID titles and clean workspace labels.
+   */
+  async #buildEnrichedDirectory({ forceRefresh = false } = {}) {
+    const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+    const rawSummaries = this.#pool.listEntitySummaries({ ownerEntity });
+    const summaryById = new Map(rawSummaries.map((s) => [s.entity_id, s]));
+    const prefs = this.#pool.listConversationPrefs();
+    const prefById = new Map(prefs.map((p) => [p.entity_id, p]));
+
+    let coreDir = { conversations: [], boards: [] };
+    if (this.#coreBridge) {
+      try {
+        coreDir = await this.#coreBridge.getDirectory({ forceRefresh });
+      } catch {
+        coreDir = { conversations: [], boards: [] };
+      }
+    }
+
+    if (this.#metadataBridge) {
+      const cached = this.#metadataBridge.getCachedEntries();
+      const shouldWaitCold = (cached.length === 0 && !this.#metadataBridge.isInCooldown()) || forceRefresh;
+      if (shouldWaitCold) {
+        let timer = null;
+        try {
+          await Promise.race([
+            this.#metadataBridge.refresh({ force: forceRefresh }).catch(() => {}),
+            new Promise((r) => {
+              timer = setTimeout(r, cached.length === 0 ? 1_200 : 400);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+    }
+
+    const convById = new Map();
+    const enrichConv = (item) => {
+      const sum = summaryById.get(item.entity_id);
+      const pref = prefById.get(item.entity_id);
+      // Only consult local memory-store metadata for local-machine conversations (never cross-match training machine IDs!)
+      const isLocalMachine = !item.machine_id || item.machine_id === this.#pool.machineId;
+      const meta = isLocalMachine ? this.#metadataBridge?.lookup(item.host, item.conversation_id) ?? null : null;
+
+      const rawWs = item.workspace || meta?.workspace || null;
+      const wsLabel = item.workspace_label || meta?.workspace_label || extractWorkspaceLabel(rawWs);
+
+      const sumSenderTitle =
+        sum?.last_message?.sender_display?.title &&
+        sum.last_message.sender_display.title !== "主人" &&
+        !looksLikeRawConversationId(sum.last_message.sender_display.title, item.conversation_id)
+          ? cleanConversationTitle(sum.last_message.sender_display.title)
+          : null;
+
+      const metaTitle = meta?.title ? cleanConversationTitle(meta.title) : "";
+      const itemTitle = item.title ? cleanConversationTitle(item.title) : "";
+      const itemAlias = item.alias ? cleanConversationTitle(item.alias) : "";
+
+      let resolvedTitle = itemAlias || null;
+      if (!resolvedTitle && metaTitle && !looksLikeRawConversationId(metaTitle, item.conversation_id)) {
+        resolvedTitle = metaTitle;
+      }
+      if (!resolvedTitle && itemTitle && !looksLikeRawConversationId(itemTitle, item.conversation_id)) {
+        resolvedTitle = itemTitle;
+      }
+      if (!resolvedTitle && sumSenderTitle) {
+        resolvedTitle = sumSenderTitle;
+      }
+      if (!resolvedTitle) {
+        resolvedTitle = buildFriendlyFallbackTitle({
+          host: item.host,
+          workspaceLabel: wsLabel,
+          conversationId: item.conversation_id,
+        });
+      }
+
+      const lastActivityMs =
+        Math.max(
+          Number(item.last_active_at || item.last_activity_ms || 0),
+          Number(meta?.last_active_at || 0),
+          Number(sum?.last_created_at_ms || 0)
+        ) || null;
+      const srcKind = item.source_kind || item.source || (meta ? "recent_live" : "binding");
+      const { related_workspaces: rawRelated, ...safeItem } = item;
+      const combinedRelated = [
+        ...(Array.isArray(rawRelated) ? rawRelated : []),
+        ...(Array.isArray(meta?.related_workspaces) ? meta.related_workspaces : []),
+      ];
+      const relatedLabels = [...new Set(combinedRelated.map((w) => extractWorkspaceLabel(w)).filter(Boolean))];
+
+      return {
+        ...safeItem,
+        title: resolvedTitle,
+        // Expose clean project folder label in `workspace` (never leak local username absolute paths!)
+        workspace: wsLabel || null,
+        workspace_label: wsLabel || null,
+        ...(relatedLabels.length > 0 ? { related_workspaces: relatedLabels } : {}),
+        last_active_at: lastActivityMs,
+        last_activity_ms: lastActivityMs,
+        source: srcKind,
+        source_kind: srcKind,
+        unread_count: sum?.unread_count ?? item.unread_count ?? 0,
+        read_cursor_seq: pref?.read_cursor_seq ?? sum?.read_cursor_seq ?? 0,
+        muted: pref?.muted ?? sum?.muted ?? false,
+        pinned: pref?.pinned ?? sum?.pinned ?? false,
+        last_message: sum?.last_message ?? null,
+      };
+    };
+
+    for (const c of coreDir.conversations) {
+      const enriched = enrichConv(c);
+      convById.set(enriched.entity_id, enriched);
+    }
+
+    // Merge recent live local conversations sorted by activity (even before any core binding exists!)
+    if (this.#metadataBridge) {
+      const metaEntries = [...this.#metadataBridge.getCachedEntries()].sort(
+        (a, b) => (b.last_active_at ?? 0) - (a.last_active_at ?? 0)
+      );
+      let added = 0;
+      for (const m of metaEntries) {
+        if (convById.has(m.entity_id)) continue;
+        if (added >= 80) break;
+        convById.set(m.entity_id, enrichConv({ ...m, kind: "conversation", source: "recent_live" }));
+        added += 1;
+      }
+    }
+
+    const conversations = [...convById.values()].sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return (b.last_activity_ms ?? 0) - (a.last_activity_ms ?? 0);
+    });
+
+    const enrichBoard = (item) => {
+      const sum = summaryById.get(item.entity_id);
+      const pref = prefById.get(item.entity_id);
+      const lastActivityMs = Math.max(Number(item.last_active_at || 0), Number(sum?.last_created_at_ms || 0)) || null;
+      return {
+        ...item,
+        source: "board",
+        source_kind: "board",
+        last_active_at: lastActivityMs,
+        last_activity_ms: lastActivityMs,
+        unread_count: sum?.unread_count ?? item.unread_count ?? 0,
+        read_cursor_seq: pref?.read_cursor_seq ?? sum?.read_cursor_seq ?? 0,
+        muted: pref?.muted ?? sum?.muted ?? false,
+        pinned: pref?.pinned ?? sum?.pinned ?? false,
+        last_message: sum?.last_message ?? null,
+      };
+    };
+
+    // Sanitize ring_summaries so unindexed historical entities NEVER leak bare UUIDs as fallback titles
+    const summaries = rawSummaries.map((s) => {
+      const enrichedConv = convById.get(s.entity_id);
+      if (enrichedConv) {
+        return {
+          ...s,
+          title: enrichedConv.title,
+          workspace: enrichedConv.workspace,
+          machine_id: enrichedConv.machine_id,
+          host: enrichedConv.host,
+        };
+      }
+      if (s.entity_id === "owner:inbox") {
+        return { ...s, title: "主人通知收件箱" };
+      }
+      if (typeof s.entity_id === "string" && s.entity_id.startsWith("conv:")) {
+        const parts = s.entity_id.split(":");
+        const mId = parts[1] || this.#pool.machineId;
+        const hName = parts[2] || "antigravity";
+        const cId = parts.slice(3).join(":");
+        const rawSender = s.last_message?.sender_display?.title;
+        const friendly =
+          rawSender && rawSender !== "主人" && !looksLikeRawConversationId(rawSender, cId)
+            ? cleanConversationTitle(rawSender)
+            : buildFriendlyFallbackTitle({ host: hName, workspaceLabel: null, conversationId: cId });
+        return { ...s, title: friendly, machine_id: mId, host: hName, conversation_id: cId };
+      }
+      return s;
+    });
+
+    const workspaceCounts = new Map();
+    const bumpWs = (ws) => {
+      if (!ws) return;
+      workspaceCounts.set(ws, (workspaceCounts.get(ws) ?? 0) + 1);
+    };
+    for (const c of conversations) {
+      bumpWs(c.workspace);
+      if (Array.isArray(c.related_workspaces)) {
+        for (const rw of c.related_workspaces) bumpWs(rw);
+      }
+    }
+    const workspaces = [...workspaceCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([ws]) => ws);
+
+    const recent = conversations.filter((c) => c.source_kind === "recent_live").slice(0, 30);
+
+    return {
+      ownerEntity,
+      summaries,
+      summaryById,
+      prefById,
+      conversations,
+      recent,
+      boards: coreDir.boards.map(enrichBoard),
+      workspaces,
+    };
   }
 
   handleClientWsUpgrade(req, socket, head, { source = "local_http" } = {}) {
@@ -1778,7 +2447,7 @@ export class LocalAppGateway {
         body: {
           ok: true,
           service: "cloud-relay-app-gateway",
-          version: "1.1",
+          version: "1.2",
           epoch: this.#pool.epoch,
         },
       };
@@ -1824,33 +2493,16 @@ export class LocalAppGateway {
 
     if (upperMethod === "GET" && pathname === "/api/v1/directory") {
       const forceRefresh = getParam("refresh") === "1" || getParam("refresh") === "true";
-      const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
-      const summaries = this.#pool.listEntitySummaries({ ownerEntity });
-      const summaryById = new Map(summaries.map((s) => [s.entity_id, s]));
-      const prefs = this.#pool.listConversationPrefs();
-      const prefById = new Map(prefs.map((p) => [p.entity_id, p]));
-
-      let coreDir = { conversations: [], boards: [] };
-      if (this.#coreBridge) {
-        try {
-          coreDir = await this.#coreBridge.getDirectory({ forceRefresh });
-        } catch {
-          coreDir = { conversations: [], boards: [] };
-        }
-      }
-
-      const enrich = (item) => {
-        const sum = summaryById.get(item.entity_id);
-        const pref = prefById.get(item.entity_id);
-        return {
-          ...item,
-          unread_count: sum?.unread_count ?? item.unread_count ?? 0,
-          read_cursor_seq: pref?.read_cursor_seq ?? sum?.read_cursor_seq ?? 0,
-          muted: pref?.muted ?? sum?.muted ?? false,
-          pinned: pref?.pinned ?? sum?.pinned ?? false,
-          last_message: sum?.last_message ?? null,
-        };
-      };
+      const {
+        ownerEntity,
+        summaries,
+        summaryById,
+        prefById,
+        conversations,
+        recent,
+        boards,
+        workspaces,
+      } = await this.#buildEnrichedDirectory({ forceRefresh });
 
       const inboxSum = summaryById.get("owner:inbox");
       const inboxPref = prefById.get("owner:inbox");
@@ -1858,12 +2510,15 @@ export class LocalAppGateway {
         {
           entity_id: "owner:inbox",
           kind: "inbox",
+          source: "inbox",
+          source_kind: "inbox",
           title: "主人通知收件箱",
           unread_count: inboxSum?.unread_count ?? 0,
           read_cursor_seq: inboxPref?.read_cursor_seq ?? inboxSum?.read_cursor_seq ?? 0,
           muted: inboxPref?.muted ?? false,
           pinned: inboxPref ? inboxPref.pinned : true,
           last_message: inboxSum?.last_message ?? null,
+          last_activity_ms: inboxSum?.last_created_at_ms ?? null,
         },
       ];
 
@@ -1901,16 +2556,305 @@ export class LocalAppGateway {
             owner_peer_id: ownerEntity,
             local_machine_id: this.#pool.machineId,
             updated_at_ms: Date.now(),
+            workspaces,
             sections: {
               inbox,
-              boards: coreDir.boards.map(enrich),
-              conversations: coreDir.conversations.map(enrich),
+              boards,
+              conversations,
+              recent,
               devices,
             },
             ring_summaries: summaries,
           },
         },
       };
+    }
+
+    if (upperMethod === "GET" && pathname === "/api/v1/conversations/search") {
+      const q = (getParam("q") ?? "").trim();
+      const qLower = q.toLowerCase();
+      const qTokens = qLower.split(/\s+/).filter(Boolean);
+      const machineFilter = (getParam("machine_id") ?? "").trim().toLowerCase();
+      const rawHostFilter = (getParam("host") ?? "").trim();
+      const hostFilter =
+        rawHostFilter && rawHostFilter.toLowerCase() !== "all" ? normalizeMetadataHost(rawHostFilter) : "";
+      const wsFilter = (getParam("workspace") ?? "").trim().toLowerCase();
+      const searchBodyFlag = getParam("search_body") === "1" || getParam("search_body") === "true";
+      const limit = Math.max(1, Math.min(100, Number(getParam("limit") ?? 30) || 30));
+
+      const dir = await this.#buildEnrichedDirectory({ forceRefresh: false });
+      const candidates = new Map();
+      const upsertCandidate = (raw, extraSnippet = null) => {
+        if (!raw?.entity_id) return;
+        const prev = candidates.get(raw.entity_id);
+        const ws = raw.workspace_label || raw.workspace || prev?.workspace || null;
+        const rawRel = [
+          ...(Array.isArray(prev?.related_workspaces) ? prev.related_workspaces : []),
+          ...(Array.isArray(raw.related_workspaces) ? raw.related_workspaces : []),
+        ];
+        const relLabels = [...new Set(rawRel.map((w) => extractWorkspaceLabel(w) || w).filter(Boolean))];
+        const alias = raw.alias || prev?.alias || null;
+        const cleanRawTitle = raw.title ? cleanConversationTitle(raw.title) : "";
+        const title = alias
+          ? cleanConversationTitle(alias)
+          : prev?.source_kind === "shared_contact" &&
+              prev?.title &&
+              !looksLikeRawConversationId(prev.title, prev.conversation_id)
+            ? prev.title
+            : cleanRawTitle && !looksLikeRawConversationId(cleanRawTitle, raw.conversation_id)
+              ? cleanRawTitle
+              : prev?.title ||
+                buildFriendlyFallbackTitle({
+                  host: raw.host ?? prev?.host,
+                  workspaceLabel: ws,
+                  conversationId: raw.conversation_id ?? prev?.conversation_id,
+                });
+        const lastMs = Math.max(
+          Number(raw.last_activity_ms || raw.last_active_at || 0),
+          Number(prev?.last_activity_ms || 0)
+        ) || null;
+        candidates.set(raw.entity_id, {
+          entity_id: raw.entity_id,
+          conversation_id: raw.conversation_id || prev?.conversation_id || raw.entity_id,
+          title,
+          machine_id: raw.machine_id || prev?.machine_id || this.#pool.machineId,
+          host: normalizeMetadataHost(raw.host || prev?.host || "antigravity"),
+          workspace: ws,
+          workspace_label: ws,
+          ...(relLabels.length > 0 ? { related_workspaces: relLabels } : {}),
+          alias: raw.alias || prev?.alias || null,
+          note: raw.note || prev?.note || null,
+          group: raw.group || prev?.group || null,
+          source: prev?.source === "shared_contact" ? "shared_contact" : raw.source || raw.source_kind || prev?.source || "recent_live",
+          source_kind: prev?.source_kind === "shared_contact" ? "shared_contact" : raw.source_kind || raw.source || prev?.source_kind || "recent_live",
+          online: raw.online ?? prev?.online ?? null,
+          running: raw.running ?? prev?.running ?? null,
+          last_activity_ms: lastMs,
+          last_active_at: lastMs,
+          snippet: extraSnippet || raw.snippet || raw.match_snippet || prev?.snippet || null,
+        });
+      };
+
+      for (const c of dir.conversations) upsertCandidate(c);
+      if (this.#metadataBridge) {
+        for (const m of this.#metadataBridge.getCachedEntries()) {
+          upsertCandidate({
+            ...m,
+            workspace: m.workspace_label || extractWorkspaceLabel(m.workspace),
+            source: "recent_live",
+            source_kind: "recent_live",
+          });
+        }
+      }
+
+      if (qLower) {
+        const localHits = this.#pool.searchLocalMessages({ query: qLower, limit: 40 });
+        for (const lh of localHits) {
+          if (!lh.entity_id.startsWith("conv:")) continue;
+          const parts = lh.entity_id.split(":");
+          upsertCandidate(
+            {
+              entity_id: lh.entity_id,
+              machine_id: parts[1] || this.#pool.machineId,
+              host: parts[2] || lh.sender_display?.host || "antigravity",
+              conversation_id: parts.slice(3).join(":"),
+              title: lh.sender_display?.title || null,
+              last_activity_ms: lh.last_active_at,
+              source: "recent_live",
+              source_kind: "recent_live",
+            },
+            lh.match_snippet
+          );
+        }
+      }
+
+      const scoreAndFilter = () => {
+        const scored = [];
+        for (const item of candidates.values()) {
+          if (machineFilter && machineFilter !== "all" && String(item.machine_id).toLowerCase() !== machineFilter) {
+            continue;
+          }
+          if (hostFilter && normalizeMetadataHost(item.host) !== hostFilter) {
+            continue;
+          }
+          if (wsFilter && wsFilter !== "all") {
+            const wsPool = [
+              String(item.workspace ?? ""),
+              String(item.group ?? ""),
+              ...(Array.isArray(item.related_workspaces) ? item.related_workspaces.map(String) : []),
+            ]
+              .join("\n")
+              .toLowerCase();
+            if (!wsPool.includes(wsFilter)) continue;
+          }
+          let score = 0;
+          if (qTokens.length > 0) {
+            const titleL = String(item.title ?? "").toLowerCase();
+            const aliasL = String(item.alias ?? "").toLowerCase();
+            const noteL = String(item.note ?? "").toLowerCase();
+            const wsL = [
+              String(item.workspace ?? ""),
+              String(item.group ?? ""),
+              ...(Array.isArray(item.related_workspaces) ? item.related_workspaces.map(String) : []),
+            ]
+              .join(" ")
+              .toLowerCase();
+            const cidL = String(item.conversation_id ?? "").toLowerCase();
+            const snipL = String(item.snippet ?? "").toLowerCase();
+            const combined = `${titleL} ${aliasL} ${noteL} ${wsL} ${cidL} ${snipL}`;
+            if (!qTokens.every((tok) => combined.includes(tok))) continue;
+
+            if (titleL === qLower || aliasL === qLower) score += 120;
+            else if (titleL.startsWith(qLower) || aliasL.startsWith(qLower)) score += 90;
+            else if (qTokens.every((tok) => titleL.includes(tok) || aliasL.includes(tok))) score += 65;
+            else if (qTokens.every((tok) => noteL.includes(tok) || wsL.includes(tok))) score += 45;
+            else if (qTokens.some((tok) => snipL.includes(tok))) score += 35;
+            else score += 25;
+          }
+          if (item.source_kind === "shared_contact") score += 15;
+          if (item.running) score += 10;
+          scored.push({ item, score });
+        }
+        scored.sort((a, b) => b.score - a.score || (b.item.last_activity_ms ?? 0) - (a.item.last_activity_ms ?? 0));
+        return scored.map((s) => s.item);
+      };
+
+      let matched = scoreAndFilter();
+      // Bounded full-archive body search via memory-store ONLY when explicitly requested (`search_body=1`)
+      if (
+        this.#metadataBridge &&
+        searchBodyFlag &&
+        q.length >= 2 &&
+        (!machineFilter || machineFilter === "all" || machineFilter === this.#pool.machineId.toLowerCase())
+      ) {
+        const bodyHits = await this.#metadataBridge
+          .searchBody({
+            query: q,
+            host: hostFilter || null,
+            deadlineMs: 4_500,
+            limit: Math.min(20, limit),
+          })
+          .catch(() => []);
+        if (bodyHits.length > 0) {
+          for (const bh of bodyHits) {
+            upsertCandidate(
+              {
+                ...bh,
+                workspace: bh.workspace_label || extractWorkspaceLabel(bh.workspace),
+                source: "recent_live",
+                source_kind: "recent_live",
+              },
+              bh.match_snippet
+            );
+          }
+          matched = scoreAndFilter();
+        }
+      }
+
+      const hits = matched.slice(0, limit);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            hits,
+            items: hits,
+            total: matched.length,
+            workspaces: dir.workspaces,
+          },
+        },
+      };
+    }
+
+    if (upperMethod === "GET" && pathname === "/api/v1/profile/sync") {
+      const saved = this.#pool.getOwnerProfileSync();
+      const hasProfile = Number(saved?.version ?? 0) > 0 && saved?.profile && Object.keys(saved.profile).length > 0;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            sync_version: Number(saved?.version ?? 0),
+            updated_at_ms: Number(saved?.updated_at_ms ?? 0),
+            profile: hasProfile ? saved.profile : null,
+          },
+        },
+      };
+    }
+
+    if ((upperMethod === "PUT" || upperMethod === "POST") && pathname === "/api/v1/profile/sync") {
+      const payload = body ?? {};
+      const isWrapped =
+        payload &&
+        typeof payload === "object" &&
+        !Array.isArray(payload) &&
+        payload.profile &&
+        typeof payload.profile === "object" &&
+        !Array.isArray(payload.profile) &&
+        payload.version !== 2;
+      const profileObj = isWrapped ? payload.profile : payload;
+      const forceReplace = isWrapped ? Boolean(payload.replace) : true;
+      const updatedAtMs = Number(payload.updated_at_ms ?? profileObj?.updated_at_ms ?? Date.now()) || Date.now();
+      validateProfileSyncPayload(profileObj);
+
+      const saved = this.#pool.saveOwnerProfileSync({
+        profile: profileObj,
+        updatedAtMs,
+        forceReplace,
+        validateMerged: validateProfileSyncPayload,
+      });
+      const responseData = {
+        applied: saved.applied,
+        sync_version: Number(saved.current.version ?? 0),
+        updated_at_ms: Number(saved.current.updated_at_ms ?? 0),
+        profile: saved.current.profile,
+      };
+      if (saved.applied) {
+        // Broadcast dual-compatible flat + wrapped payload so both UI App.tsx and explicit wrappers work seamlessly
+        this.#broadcastWs(
+          {
+            type: "profile_sync",
+            data: {
+              ...responseData.profile,
+              sync_version: responseData.sync_version,
+              updated_at_ms: responseData.updated_at_ms,
+              profile: responseData.profile,
+            },
+          },
+          null
+        );
+        if (this.#ownerSyncEntity && this.#pool.getAuthenticatedNodeIds().length > 0) {
+          // Always broadcast authoritative full snapshot with replace=true & payload-bound v2 HMAC proof
+          const syncProofV2 = computeSyncProofV2(
+            this.#authToken,
+            CATLINK_OP_PROFILE_SYNC,
+            "profile",
+            String(responseData.updated_at_ms),
+            { profile: responseData.profile, replace: true }
+          );
+          void this.#pool
+            .sendMessage({
+              targetEntity: this.#ownerSyncEntity,
+              originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+              dedupeKey: `profile-sync:${responseData.updated_at_ms}:${responseData.sync_version}`,
+              payload: {
+                op: CATLINK_OP_PROFILE_SYNC,
+                source: this.#pool.peerId,
+                recipients: [this.#ownerSyncEntity],
+                body: JSON.stringify(responseData.profile),
+                meta: {
+                  version: responseData.sync_version,
+                  updated_at_ms: responseData.updated_at_ms,
+                  replace: true,
+                  sync_proof: syncProofV2,
+                  sync_proof_v2: syncProofV2,
+                },
+              },
+            })
+            .catch(() => {});
+        }
+      }
+      return { status: 200, body: { ok: true, data: responseData } };
     }
 
     if (upperMethod === "GET" && pathname === "/api/v1/conversations/state") {
@@ -1937,6 +2881,9 @@ export class LocalAppGateway {
       this.#broadcastWs({ type: "read_sync", data: pref }, entityId);
       if (this.#ownerSyncEntity && this.#pool.getAuthenticatedNodeIds().length > 0) {
         const syncProof = computeSyncProof(this.#authToken, CATLINK_OP_READ_SYNC, entityId, pref.read_cursor_seq);
+        const syncProofV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_READ_SYNC, entityId, pref.read_cursor_seq, {
+          read_cursor_seq: pref.read_cursor_seq,
+        });
         void this.#pool
           .sendMessage({
             targetEntity: this.#ownerSyncEntity,
@@ -1947,7 +2894,7 @@ export class LocalAppGateway {
               source: this.#pool.peerId,
               recipients: [this.#ownerSyncEntity],
               body: "",
-              meta: { ...pref, sync_proof: syncProof },
+              meta: { ...pref, sync_proof: syncProof, sync_proof_v2: syncProofV2 },
             },
           })
           .catch(() => {});
@@ -1967,6 +2914,10 @@ export class LocalAppGateway {
       this.#broadcastWs({ type: "conversation_pref_updated", data: pref }, entityId);
       if (this.#ownerSyncEntity && this.#pool.getAuthenticatedNodeIds().length > 0) {
         const syncProof = computeSyncProof(this.#authToken, CATLINK_OP_PREF_SYNC, entityId, pref.updated_at_ms);
+        const syncProofV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_PREF_SYNC, entityId, pref.updated_at_ms, {
+          muted: pref.muted,
+          pinned: pref.pinned,
+        });
         void this.#pool
           .sendMessage({
             targetEntity: this.#ownerSyncEntity,
@@ -1977,7 +2928,7 @@ export class LocalAppGateway {
               source: this.#pool.peerId,
               recipients: [this.#ownerSyncEntity],
               body: "",
-              meta: { ...pref, sync_proof: syncProof },
+              meta: { ...pref, sync_proof: syncProof, sync_proof_v2: syncProofV2 },
             },
           })
           .catch(() => {});
@@ -2118,6 +3069,7 @@ export class LocalAppGateway {
           for (const fid of payload.file_ids) {
             const f = this.#uploadedFiles.get(String(fid));
             if (!f) {
+              for (const pId of pinnedIds) this.#unpinUpload(pId);
               return {
                 status: 400,
                 body: { ok: false, error_code: "UPLOADED_FILE_NOT_FOUND", error_message: `Unknown or evicted file_id: ${fid}` },
@@ -2213,10 +3165,12 @@ export class LocalAppGateway {
       const isInboxQuery = requestedEntity === "owner:inbox" || requestedEntity === ownerEntity;
       const queryTarget = isInboxQuery ? ownerEntity : requestedEntity;
       const matchLogicalEntity = Boolean(requestedEntity && !isInboxQuery);
+      const unassignedOnly = isInboxQuery && getParam("include_all") !== "1" && getParam("include_all") !== "true";
 
       const rows = this.#pool.queryMessages({
         targetEntity: queryTarget,
         matchLogicalEntity,
+        unassignedOnly,
         excludeSystemControl: true,
         sinceCursor,
         beforeCursor,
@@ -2243,6 +3197,7 @@ export class LocalAppGateway {
           ? this.#pool.hasOlderMessages({
               targetEntity: queryTarget,
               matchLogicalEntity,
+              unassignedOnly,
               excludeSystemControl: true,
               beforeCursor: oldestCursor,
             })
@@ -2424,6 +3379,24 @@ export class LocalAppGateway {
           };
         }
 
+        // Resolve CatLink in_reply_to quote context from local ringStore (safe across both local & core replies)
+        let replyPreview =
+          payload.meta && typeof payload.meta === "object" && payload.meta.reply_preview
+            ? payload.meta.reply_preview
+            : null;
+        if (!replyPreview && typeof payload.in_reply_to === "string" && payload.in_reply_to.trim()) {
+          const orig = this.#pool.getMessageById(payload.in_reply_to.trim());
+          if (orig?.payload) {
+            const excerpt = String(orig.payload.body ?? "").replace(/\s+/g, " ").trim().slice(0, 140);
+            replyPreview = {
+              msg_id: orig.msg_id,
+              sender: orig.payload.sender_display?.title || orig.from_peer || "对方",
+              excerpt: excerpt || (orig.payload.meta?.attachments?.length ? "[附件]" : ""),
+              core_message_id: orig.payload.meta?.core_message_id ?? null,
+            };
+          }
+        }
+
         const plainPayload = {
           op: payload.op ?? "message",
           source: payload.source ?? this.#pool.peerId,
@@ -2433,6 +3406,7 @@ export class LocalAppGateway {
           meta: {
             ...(payload.meta && typeof payload.meta === "object" ? payload.meta : {}),
             ...(attachmentMetaList.length > 0 ? { attachments: attachmentMetaList } : {}),
+            ...(replyPreview ? { reply_preview: replyPreview } : {}),
           },
           bundle_ref: bundleRef,
           sender_display: payload.sender_display ?? {
@@ -2442,10 +3416,14 @@ export class LocalAppGateway {
           },
         };
 
+        const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+        const resolvedLogicalEntity = targetEntity === ownerEntity ? "owner:inbox" : null;
+
         let sent;
         if (this.#pool.getAuthenticatedNodeIds().length > 0) {
           sent = await this.#pool.sendMessage({
             targetEntity,
+            logicalEntity: resolvedLogicalEntity,
             payload: plainPayload,
             originKind: payload.origin_kind ?? ORIGIN_KINDS.HUMAN_OWNER,
             dedupeKey: payload.dedupe_key,
@@ -2454,6 +3432,7 @@ export class LocalAppGateway {
         } else if (this.#coreBridge && (payload.core_target || targetEntity.startsWith("conv:"))) {
           sent = this.#pool.storeLocalMessage({
             targetEntity,
+            logicalEntity: resolvedLogicalEntity,
             payload: plainPayload,
             originKind: payload.origin_kind ?? ORIGIN_KINDS.HUMAN_OWNER,
             dedupeKey: payload.dedupe_key,
@@ -2462,6 +3441,7 @@ export class LocalAppGateway {
         } else {
           sent = await this.#pool.sendMessage({
             targetEntity,
+            logicalEntity: resolvedLogicalEntity,
             payload: plainPayload,
             originKind: payload.origin_kind ?? ORIGIN_KINDS.HUMAN_OWNER,
             dedupeKey: payload.dedupe_key,
@@ -2485,33 +3465,96 @@ export class LocalAppGateway {
             }
           }
           if (coreTarget) {
-            coreReceipt = await this.#coreBridge.sendToConversation({
-              target: coreTarget,
-              text: plainPayload.body,
-              attachments: resolvedFiles,
-              inReplyTo: payload.core_in_reply_to ?? null,
-              dedupeKey: sent.dedupe_key,
-            });
-            const deliveryStatus = coreReceipt?.message?.delivery_status ?? coreReceipt?.delivery?.status;
-            const stage =
-              deliveryStatus === "accepted" ? DELIVERY_STAGES.HOST_DELIVERED : DELIVERY_STAGES.CORE_INGESTED;
-            const coreMessageId = coreReceipt?.message?.message_id ?? null;
-            this.#pool.reportStateTrack({
-              msgId: sent.msg_id,
-              targetEntity,
-              fromPeer: this.#pool.peerId,
-              reporterPeer: this.#pool.peerId,
-              stage,
-              ackSeq: 1,
-              meta: { core_message_id: coreMessageId },
-            });
-            if (coreMessageId && deliveryStatus !== "failed_before_send") {
-              this.#trackCoreMessageDelivery({
+            const textForCore =
+              replyPreview && replyPreview.excerpt && !plainPayload.body.startsWith("> ")
+                ? `> 引用 ${replyPreview.sender}：${replyPreview.excerpt}\n\n${plainPayload.body}`
+                : plainPayload.body;
+            try {
+              coreReceipt = await this.#coreBridge.sendToConversation({
+                target: coreTarget,
+                text: textForCore,
+                attachments: resolvedFiles,
+                inReplyTo: payload.core_in_reply_to ?? null,
+                dedupeKey: sent.dedupe_key,
+              });
+            } catch (sendErr) {
+              // Mark stored message as failed so no ghost pending bubble lingers on UI
+              this.#pool.reportStateTrack({
                 msgId: sent.msg_id,
                 targetEntity,
-                coreMessageId,
-                initialCursor: coreReceipt?.next_cursor ?? null,
+                fromPeer: this.#pool.peerId,
+                reporterPeer: this.#pool.peerId,
+                stage: DELIVERY_STAGES.PROCESSED,
+                ackSeq: 100,
+                result: "failed",
+                note: sendErr?.message ?? "发送失败",
               });
+              this.#emitPresenceUpdate({
+                entityId: targetEntity,
+                msgId: sent.msg_id,
+                phase: "idle",
+                status: "failed",
+                text: sendErr?.message ?? "发送失败",
+              });
+              throw sendErr;
+            }
+            const deliveryStatus = coreReceipt?.message?.delivery_status ?? coreReceipt?.delivery?.status;
+            const coreMessageId = coreReceipt?.message?.message_id ?? null;
+            if (TERMINAL_FAILED_DELIVERIES.has(deliveryStatus)) {
+              const failText =
+                deliveryStatus === "failed_before_send"
+                  ? "对方离线或投递失败"
+                  : deliveryStatus === "unsupported"
+                    ? "目标当前不支持此投递方式"
+                    : "投递超时未送达";
+              this.#pool.reportStateTrack({
+                msgId: sent.msg_id,
+                targetEntity,
+                fromPeer: this.#pool.peerId,
+                reporterPeer: this.#pool.peerId,
+                stage: DELIVERY_STAGES.PROCESSED,
+                ackSeq: 100,
+                result: "failed",
+                note: coreReceipt?.delivery?.error?.message || deliveryStatus,
+                meta: { core_message_id: coreMessageId },
+              });
+              this.#emitPresenceUpdate({
+                entityId: targetEntity,
+                msgId: sent.msg_id,
+                phase: deliveryStatus === "failed_before_send" ? "offline" : "idle",
+                status: "failed",
+                text: failText,
+              });
+            } else {
+              const deliveredNow = deliveryStatus === "accepted";
+              const stage = deliveredNow ? DELIVERY_STAGES.HOST_DELIVERED : DELIVERY_STAGES.CORE_INGESTED;
+              this.#pool.reportStateTrack({
+                msgId: sent.msg_id,
+                targetEntity,
+                fromPeer: this.#pool.peerId,
+                reporterPeer: this.#pool.peerId,
+                stage,
+                ackSeq: 1,
+                meta: { core_message_id: coreMessageId },
+              });
+              this.#emitPresenceUpdate({
+                entityId: targetEntity,
+                msgId: sent.msg_id,
+                phase: deliveredNow ? "thinking" : "queued",
+                status: deliveredNow ? "thinking" : "queued",
+                text: deliveredNow ? "已送达，对方正在准备回复..." : "核心已入账，正在投递...",
+              });
+              if (coreMessageId) {
+                this.#trackCoreMessageDelivery({
+                  msgId: sent.msg_id,
+                  targetEntity,
+                  coreMessageId,
+                  coreTarget,
+                  initialCursor: coreReceipt?.next_cursor ?? null,
+                  initialDelivered: deliveredNow,
+                  createdAtMs: sent.envelope.created_at_ms ?? Date.now(),
+                });
+              }
             }
           }
         }
@@ -2799,7 +3842,7 @@ export class LocalAppGateway {
     if (isAllowedLocalCorsOrigin(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, Range");
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
     }
     if (method === "OPTIONS") {
       res.writeHead(204);
@@ -2836,6 +3879,7 @@ export class LocalAppGateway {
       this.#activeUploads += 1;
       try {
         const contentType = String(req.headers["content-type"] ?? "");
+        const explicitHeaderMime = String(req.headers["x-mime-type"] ?? "");
         const headerFilename = tryDecodeFilenameHeader(
           req.headers["x-filename"] ?? req.headers["x-file-name"] ?? ""
         );
@@ -2844,9 +3888,13 @@ export class LocalAppGateway {
         if (contentType.toLowerCase().includes("multipart/form-data")) {
           const rawBuf = await readRawBodyBounded(req, this.#maxUploadBytes + 64 * 1024);
           const parsed = parseMultipartSingleFile(rawBuf, contentType);
-          stored = await this.#storeUploadedBuffer(parsed.data, parsed.filename);
+          stored = await this.#storeUploadedBuffer(parsed.data, parsed.filename, {
+            explicitMime: explicitHeaderMime || parsed.contentType || null,
+          });
         } else {
-          stored = await this.#storeUploadedStream(req, filename);
+          stored = await this.#storeUploadedStream(req, filename, {
+            explicitMime: explicitHeaderMime || contentType || null,
+          });
         }
         writeJson(res, 200, { ok: true, data: stored });
       } finally {
@@ -2872,7 +3920,7 @@ export class LocalAppGateway {
       this.#pool.ringStore.touchUploadCacheEntry(fileId, meta.lastUsedMs, meta.pinUntilMs ?? 0);
       this.#pinUpload(fileId);
       try {
-        await streamFileWithRange(req, res, meta.filePath, meta.name);
+        await streamFileWithRange(req, res, meta.filePath, meta.name, meta.mime_type);
       } finally {
         this.#unpinUpload(fileId);
       }
@@ -2913,7 +3961,7 @@ export class LocalAppGateway {
 
     // Standard JSON API endpoints (query token forbidden on JSON APIs to prevent URL log leakage)
     const token = extractBearerToken(req, urlObj, { allowQueryToken: false });
-    const body = method === "POST" ? await readJsonBody(req) : null;
+    const body = method === "POST" || method === "PUT" ? await readJsonBody(req) : null;
     const result = await this.dispatchInternal({
       method,
       path: pathname,
@@ -2937,6 +3985,7 @@ export class LocalAppGateway {
         } catch {}
       }
       this.#activeDeliveryTrackers.clear();
+      this.#activeEntityTrackers.clear();
 
       this.#unbindPoolEvents();
 

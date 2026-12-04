@@ -2,10 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createRelayError } from "./protocol.mjs";
+import { extractWorkspaceLabel } from "./catlink-metadata-bridge.mjs";
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 const DEFAULT_DIRECTORY_CACHE_MS = 5_000;
 const MAX_CORE_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB bounded read
+const SOURCE_RANK = Object.freeze({ shared_contact: 3, recent_live: 2, binding: 1 });
 
 export const DEFAULT_CATLINK_CALLER = Object.freeze({
   machine_id: "development",
@@ -138,10 +140,20 @@ function parseAuthorKey(authorKey) {
   return { machine_id: "", host: "board" };
 }
 
+function parseTimestampMs(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    const ms = Date.parse(raw.trim());
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
 /**
  * Zero-intrusion bridge client talking to a local communication-core HTTP MCP endpoint
  * (strictly loopback 127.0.0.1 / localhost). Supports dynamic runtime endpoint file discovery
- * with automatic reload after core hot-swaps.
+ * with automatic reload after core hot-swaps, per-conversation ordered delivery, live host
+ * discovery (antigravity/codex/windsurf), and full 5-stage event tracking.
  */
 export class CommunicationCoreBridge {
   #endpointUrl;
@@ -153,8 +165,11 @@ export class CommunicationCoreBridge {
   #directoryCacheMs;
   #cachedDirectory = null;
   #cachedDirectoryAt = 0;
+  #cachedDirGen = 0;
+  #nextDirGen = 1;
   #inflightDirectory = null;
   #surfaceByEntityId = new Map();
+  #sendChains = new Map(); // targetKey -> Promise tail (guarantees FIFO burst ordering per conversation)
   #reqSeq = 1;
 
   constructor({
@@ -275,76 +290,162 @@ export class CommunicationCoreBridge {
       return await this.#inflightDirectory;
     }
 
+    const myGen = this.#nextDirGen++;
     const task = (async () => {
-      const [contactsRes, bindingsRes, boardsRes] = await Promise.allSettled([
+      const [contactsRes, bindingsRes, boardsRes, liveAgRes, liveCodexRes, liveWsfRes] = await Promise.allSettled([
         this.callTool("communication_contacts", { action: "list", expand_groups: true }),
         this.callTool("communication_list_conversations", { scope: "bindings", limit: 100 }),
         this.callTool("communication_board", { action: "list", limit: 50 }),
+        this.callTool("communication_list_conversations", { scope: "host", host: "antigravity", limit: 50 }, { timeoutMs: 4_000 }),
+        this.callTool("communication_list_conversations", { scope: "host", host: "codex", limit: 50 }, { timeoutMs: 4_000 }),
+        this.callTool("communication_list_conversations", { scope: "host", host: "windsurf", limit: 50 }, { timeoutMs: 4_000 }),
       ]);
 
       const anySuccess =
         contactsRes.status === "fulfilled" ||
         bindingsRes.status === "fulfilled" ||
-        boardsRes.status === "fulfilled";
+        boardsRes.status === "fulfilled" ||
+        liveAgRes.status === "fulfilled" ||
+        liveCodexRes.status === "fulfilled" ||
+        liveWsfRes.status === "fulfilled";
 
-      const conversations = [];
-      const seenConvKeys = new Set();
-      const boards = [];
-      const seenBoardKeys = new Set();
+      const convMap = new Map();
+      const boardMap = new Map();
+      const nextSurfaces = new Map();
 
-      const pushConv = (item) => {
+      const mergeConv = (item, incomingSource) => {
         if (!item?.conversation_id || !item?.host) return;
         const machineId = item.machine_id || this.#localMachineId;
         const surface = item.surface || "desktop";
         const entityId = `conv:${machineId}:${item.host}:${item.conversation_id}`;
-        this.#surfaceByEntityId.set(entityId, surface);
-        if (seenConvKeys.has(entityId)) return;
-        seenConvKeys.add(entityId);
-        conversations.push({
-          entity_id: entityId,
-          kind: "conversation",
-          machine_id: machineId,
-          host: item.host,
-          surface,
-          conversation_id: item.conversation_id,
-          title: item.title || item.alias || item.conversation_id,
-          alias: item.alias || null,
-          note: item.note || null,
-          group: item.group || null,
-          online: item.online ?? null,
-          running: item.running ?? null,
-        });
+        nextSurfaces.set(entityId, surface);
+
+        const ws = typeof item.workspace === "string" && item.workspace.trim() ? item.workspace.trim() : null;
+        const wsLabel = extractWorkspaceLabel(ws);
+        const activeMs = parseTimestampMs(item.last_active_at ?? item.updated_at);
+        const rawTitle = typeof item.title === "string" && item.title.trim() ? item.title.trim() : null;
+        const rawAlias = typeof item.alias === "string" && item.alias.trim() ? item.alias.trim() : null;
+        const isRunning = item.running !== undefined ? Boolean(item.running) : item.status === "running" ? true : null;
+        const isOnline =
+          item.online !== undefined
+            ? Boolean(item.online)
+            : item.status === "running" || item.status === "idle"
+              ? true
+              : null;
+
+        const existing = convMap.get(entityId);
+        if (!existing) {
+          convMap.set(entityId, {
+            entity_id: entityId,
+            kind: "conversation",
+            machine_id: machineId,
+            host: item.host,
+            surface,
+            conversation_id: item.conversation_id,
+            title: rawAlias || rawTitle || item.conversation_id,
+            has_real_title: Boolean(rawAlias || (rawTitle && rawTitle !== item.conversation_id)),
+            alias: rawAlias,
+            note: item.note || null,
+            group: item.group || null,
+            workspace: ws,
+            workspace_label: wsLabel,
+            last_active_at: activeMs,
+            source: incomingSource,
+            online: isOnline,
+            running: isRunning,
+          });
+          return;
+        }
+
+        // Upgrade existing entry with richer metadata without losing higher-priority source/alias
+        if ((SOURCE_RANK[incomingSource] ?? 0) > (SOURCE_RANK[existing.source] ?? 0)) {
+          existing.source = incomingSource;
+        }
+        if (rawAlias && !existing.alias) {
+          existing.alias = rawAlias;
+          existing.title = rawAlias;
+          existing.has_real_title = true;
+        } else if (!existing.has_real_title && rawTitle && rawTitle !== item.conversation_id) {
+          existing.title = rawTitle;
+          existing.has_real_title = true;
+        }
+        if (!existing.note && item.note) existing.note = item.note;
+        if (!existing.group && item.group) existing.group = item.group;
+        if (!existing.workspace && ws) {
+          existing.workspace = ws;
+          existing.workspace_label = wsLabel;
+        }
+        if (activeMs && (!existing.last_active_at || activeMs > existing.last_active_at)) {
+          existing.last_active_at = activeMs;
+        }
+        if (existing.running === null && isRunning !== null) existing.running = isRunning;
+        if (existing.online === null && isOnline !== null) existing.online = isOnline;
       };
 
-      const pushBoard = (b) => {
+      const mergeBoard = (b, { authoritative = false } = {}) => {
         const boardId = b?.board_id;
         if (!boardId) return;
         const machineId = b.host_machine_id || b.machine_id || this.#localMachineId;
         const entityId = `board:${machineId}:${boardId}`;
-        if (seenBoardKeys.has(entityId)) return;
-        seenBoardKeys.add(entityId);
         const latestFloor = Number(b.board_seq ?? b.last_seq ?? b.latest_floor ?? 0);
-        boards.push({
-          entity_id: entityId,
-          board_id: boardId,
-          machine_id: machineId,
-          kind: "board",
-          title: b.title || b.alias || boardId,
-          alias: b.alias || null,
-          status: b.status || "active",
-          member_count: Number(b.member_count ?? 0),
-          last_seq: latestFloor,
-          latest_floor: latestFloor,
-          unread_count: Number(b.unread_count ?? 0),
-          delivery_mode: b.delivery_mode ?? null,
-          subscription_state: b.subscription_state ?? null,
-          last_active_at: b.last_active_at ?? null,
-        });
+        const memberCount = Number(b.member_count ?? 0);
+        const unreadCount = Number(b.unread_count ?? 0);
+        const lastActiveAt = parseTimestampMs(b.last_active_at);
+        const existing = boardMap.get(entityId);
+        if (!existing) {
+          boardMap.set(entityId, {
+            entity_id: entityId,
+            board_id: boardId,
+            machine_id: machineId,
+            kind: "board",
+            title: b.title || b.alias || boardId,
+            alias: b.alias || null,
+            status: b.status || "active",
+            member_count: memberCount,
+            last_seq: latestFloor,
+            latest_floor: latestFloor,
+            unread_count: unreadCount,
+            delivery_mode: b.delivery_mode ?? null,
+            subscription_state: b.subscription_state ?? null,
+            last_active_at: lastActiveAt,
+            source: "board",
+          });
+          return;
+        }
+        // Merge without ever zeroing authoritative floor/unread/member stats!
+        if (b.alias && !existing.alias) existing.alias = b.alias;
+        if (authoritative) {
+          if (b.title) existing.title = b.title;
+          if (b.status) existing.status = b.status;
+          existing.member_count = memberCount;
+          existing.last_seq = latestFloor;
+          existing.latest_floor = latestFloor;
+          existing.unread_count = unreadCount;
+          existing.delivery_mode = b.delivery_mode ?? existing.delivery_mode;
+          existing.subscription_state = b.subscription_state ?? existing.subscription_state;
+          if (lastActiveAt) existing.last_active_at = lastActiveAt;
+        } else {
+          if (existing.title === boardId && (b.title || b.alias)) existing.title = b.title || b.alias;
+          if (memberCount > existing.member_count) existing.member_count = memberCount;
+          if (latestFloor > existing.latest_floor) {
+            existing.last_seq = latestFloor;
+            existing.latest_floor = latestFloor;
+          }
+          if (unreadCount > existing.unread_count) existing.unread_count = unreadCount;
+        }
       };
 
+      // 0. Authoritative boards first so floor/unread/member_count are NEVER zeroed by contacts
+      if (boardsRes.status === "fulfilled") {
+        const rawBoards = Array.isArray(boardsRes.value?.boards) ? boardsRes.value.boards : [];
+        for (const b of rawBoards) {
+          mergeBoard(b, { authoritative: true });
+        }
+      }
+
+      // 1. Shared & personal contacts (`shared_contact`)
       if (contactsRes.status === "fulfilled") {
         const cData = contactsRes.value ?? {};
-        // Real communication-core returns `contacts[]`; also accept legacy mock keys.
         const lists = [
           ...(Array.isArray(cData.contacts) ? cData.contacts : []),
           ...(Array.isArray(cData.shared) ? cData.shared : []),
@@ -357,29 +458,76 @@ export class CommunicationCoreBridge {
           const tgt = entry.target;
           if (!tgt || typeof tgt !== "object") continue;
           if (entry.entry_kind === "board" || tgt.board_id) {
-            pushBoard({
-              board_id: tgt.board_id,
-              host_machine_id: tgt.machine_id || tgt.host_machine_id,
-              title: entry.alias || entry.note || tgt.board_id,
-              alias: entry.alias,
-            });
+            mergeBoard(
+              {
+                board_id: tgt.board_id,
+                host_machine_id: tgt.machine_id || tgt.host_machine_id,
+                title: entry.alias || entry.note || tgt.board_id,
+                alias: entry.alias,
+              },
+              { authoritative: false }
+            );
             continue;
           }
           if (!tgt.conversation_id || !tgt.host) continue;
           if (tgt.host === "qq" || tgt.host === "board") continue;
-          pushConv({
-            ...tgt,
-            alias: entry.alias,
-            title: entry.alias || entry.note || tgt.conversation_id,
-            note: entry.note,
-            group: entry.group ?? (Array.isArray(entry.group_path) ? entry.group_path.join(" / ") : null),
-          });
+          mergeConv(
+            {
+              ...tgt,
+              alias: entry.alias,
+              title: entry.alias || entry.note || tgt.conversation_id,
+              note: entry.note,
+              group: entry.group ?? (Array.isArray(entry.group_path) ? entry.group_path.join(" / ") : null),
+            },
+            "shared_contact"
+          );
         }
       }
 
+      // 2. Live host conversations across antigravity/codex/windsurf (`recent_live`), including discovered remote machines
+      for (const liveRes of [liveAgRes, liveCodexRes, liveWsfRes]) {
+        if (liveRes.status !== "fulfilled") continue;
+        const list = Array.isArray(liveRes.value?.conversations) ? liveRes.value.conversations : [];
+        for (const item of list) {
+          if (!item?.conversation_id || !item?.host || item.host === "qq" || item.host === "catlink") continue;
+          mergeConv(item, "recent_live");
+        }
+      }
+
+      // Discover remote machines mentioned in shared contacts (e.g. `training`) and best-effort pull their live hosts
+      const remoteMachines = new Set();
+      for (const c of convMap.values()) {
+        if (c.machine_id && c.machine_id !== this.#localMachineId) {
+          remoteMachines.add(c.machine_id);
+        }
+      }
+      if (remoteMachines.size > 0) {
+        const remoteTasks = [];
+        for (const rm of [...remoteMachines].slice(0, 3)) {
+          for (const h of ["antigravity", "codex", "windsurf"]) {
+            remoteTasks.push(
+              this.callTool(
+                "communication_list_conversations",
+                { scope: "host", machine_id: rm, host: h, limit: 30 },
+                { timeoutMs: 3_000 }
+              )
+            );
+          }
+        }
+        const remoteResults = await Promise.allSettled(remoteTasks);
+        for (const rr of remoteResults) {
+          if (rr.status !== "fulfilled") continue;
+          const list = Array.isArray(rr.value?.conversations) ? rr.value.conversations : [];
+          for (const item of list) {
+            if (!item?.conversation_id || !item?.host || item.host === "qq" || item.host === "catlink") continue;
+            mergeConv(item, "recent_live");
+          }
+        }
+      }
+
+      // 3. Historical bindings (`binding`)
       if (bindingsRes.status === "fulfilled") {
         const bData = bindingsRes.value ?? {};
-        // Real communication-core returns `targets[]`; also accept legacy keys.
         const items = Array.isArray(bData.targets)
           ? bData.targets
           : Array.isArray(bData.conversations)
@@ -390,28 +538,28 @@ export class CommunicationCoreBridge {
         for (const item of items) {
           const tgt = item?.target ?? item;
           if (!tgt?.conversation_id || !tgt?.host || tgt.host === "qq" || tgt.host === "catlink") continue;
-          pushConv({
-            ...tgt,
-            title: item.title || item.display_name || tgt.conversation_id,
-          });
-        }
-      }
-
-      if (boardsRes.status === "fulfilled") {
-        const rawBoards = Array.isArray(boardsRes.value?.boards) ? boardsRes.value.boards : [];
-        for (const b of rawBoards) {
-          pushBoard(b);
+          mergeConv(
+            {
+              ...tgt,
+              title: item.title || item.display_name || tgt.conversation_id,
+              workspace: item.workspace ?? null,
+              updated_at: item.updated_at ?? null,
+            },
+            "binding"
+          );
         }
       }
 
       const out = {
-        conversations,
-        boards,
+        conversations: [...convMap.values()],
+        boards: [...boardMap.values()],
         updated_at_ms: Date.now(),
       };
-      if (anySuccess) {
+      if (anySuccess && myGen >= this.#cachedDirGen) {
+        this.#cachedDirGen = myGen;
         this.#cachedDirectory = out;
         this.#cachedDirectoryAt = out.updated_at_ms;
+        this.#surfaceByEntityId = nextSurfaces;
       }
       return out;
     })();
@@ -428,10 +576,7 @@ export class CommunicationCoreBridge {
 
   /**
    * Sends a human_message (channel="catlink") to a local or remote conversation.
-   * Respects core adapter boundaries:
-   * - Local AG/Codex/WSF targets reject `attachment_refs`, so verified local attachment
-   *   paths + SHA-256 digests are cleanly appended to the message body instead.
-   * - Cross-machine targets receive `attachment_refs` (verified paths under allowed root).
+   * Serializes burst sends per target conversation so rapid multi-message bursts arrive strictly in FIFO order.
    */
   async sendToConversation({
     target,
@@ -443,48 +588,89 @@ export class CommunicationCoreBridge {
     channel = "catlink",
     sourceRef = "owner-catlink",
   }) {
-    const isRemote = Boolean(target?.machine_id && target.machine_id !== this.#localMachineId);
-    let finalText = String(text ?? "");
-    const remoteRefs = [];
+    const chainKey = `${target?.machine_id || this.#localMachineId}:${target?.host ?? ""}:${target?.conversation_id ?? ""}`;
+    const prev = this.#sendChains.get(chainKey) ?? Promise.resolve();
+    const run = prev
+      .catch(() => {})
+      .then(async () => {
+        const isRemote = Boolean(target?.machine_id && target.machine_id !== this.#localMachineId);
+        let finalText = String(text ?? "");
+        const remoteRefs = [];
 
-    if (Array.isArray(attachments) && attachments.length > 0) {
-      if (isRemote) {
-        for (const att of attachments) {
-          if (att?.filePath) remoteRefs.push(att.filePath);
+        if (Array.isArray(attachments) && attachments.length > 0) {
+          if (isRemote) {
+            for (const att of attachments) {
+              if (att?.filePath) remoteRefs.push(att.filePath);
+            }
+          } else {
+            const lines = attachments.map(
+              (att, i) =>
+                `${i + 1}. ${att.name ?? path.basename(att.filePath)} (${att.bytes ?? 0} B, sha256=${att.sha256 ?? "unknown"})\n   本地路径：${att.filePath}`
+            );
+            finalText = `${finalText}${finalText ? "\n\n" : ""}【CatLink 附件】\n${lines.join("\n")}`;
+          }
         }
-      } else {
-        const lines = attachments.map(
-          (att, i) => `${i + 1}. ${att.name ?? path.basename(att.filePath)} (${att.bytes ?? 0} B, sha256=${att.sha256 ?? "unknown"})\n   本地路径：${att.filePath}`
-        );
-        finalText = `${finalText}${finalText ? "\n\n" : ""}【CatLink 附件】\n${lines.join("\n")}`;
-      }
-    }
 
-    const args = {
-      target,
-      text: finalText || "（附件消息）",
-      delivery_policy: "next_model_boundary",
-      dedupe_key: dedupeKey || `catlink:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`,
-      origin: {
-        kind: originKind,
-        channel,
-        source_ref: sourceRef,
-      },
-      ...(remoteRefs.length > 0 ? { attachment_refs: remoteRefs } : {}),
-      ...(inReplyTo ? { in_reply_to: inReplyTo } : {}),
-    };
-    return await this.callTool("communication_send_message", args);
+        const args = {
+          target,
+          text: finalText || "（附件消息）",
+          delivery_policy: "next_model_boundary",
+          dedupe_key: dedupeKey || `catlink:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`,
+          origin: {
+            kind: originKind,
+            channel,
+            source_ref: sourceRef,
+          },
+          ...(remoteRefs.length > 0 ? { attachment_refs: remoteRefs } : {}),
+          ...(inReplyTo ? { in_reply_to: inReplyTo } : {}),
+        };
+        return await this.callTool("communication_send_message", args);
+      });
+
+    const tail = run.then(() => {}, () => {});
+    this.#sendChains.set(chainKey, tail);
+    tail.finally(() => {
+      if (this.#sendChains.get(chainKey) === tail) {
+        this.#sendChains.delete(chainKey);
+      }
+    });
+    return await run;
   }
 
-  async waitForMessageStatus({ messageId, afterCursor = null, waitMs = 25_000, signal = null }) {
+  /**
+   * Waits for ANY delivery / processing / reply event (explicitly `until: "any"` so stage 4 & 5
+   * fire immediately instead of blocking on `until: "reply"` default).
+   */
+  async waitForMessageStatus({ messageId, afterCursor = null, waitMs = 15_000, until = "any", signal = null }) {
+    const safeWaitMs = Math.max(500, Math.min(45_000, Number(waitMs) || 15_000));
     return await this.callTool(
       "communication_wait",
       {
         message_id: messageId,
+        until,
+        limit: 50,
         ...(afterCursor ? { after_cursor: afterCursor } : {}),
-        wait_ms: Math.max(500, Math.min(45_000, Number(waitMs) || 25_000)),
+        wait_ms: safeWaitMs,
       },
-      { timeoutMs: Math.max(5_000, Number(waitMs) + 5_000), signal }
+      { timeoutMs: Math.max(5_000, safeWaitMs + 6_000), signal }
+    );
+  }
+
+  async getMessageStatus({ messageId, signal = null }) {
+    return await this.callTool("communication_get_message", { message_id: messageId }, { timeoutMs: 8_000, signal });
+  }
+
+  async getConversationStatus({ target, signal = null }) {
+    if (!target?.host || !target?.conversation_id) return null;
+    return await this.callTool(
+      "communication_get_status",
+      {
+        machine_id: target.machine_id || this.#localMachineId,
+        host: target.host,
+        surface: target.surface || "desktop",
+        conversation_id: target.conversation_id,
+      },
+      { timeoutMs: 6_000, signal }
     );
   }
 

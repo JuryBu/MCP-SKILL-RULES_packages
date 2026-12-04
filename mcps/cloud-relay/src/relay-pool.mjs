@@ -1302,7 +1302,9 @@ export class CloudRelayPool extends EventEmitter {
   queryMessages({
     targetEntity = null,
     matchLogicalEntity = false,
+    unassignedOnly = false,
     excludeSystemControl = false,
+    includeStates = true,
     sinceCursor = 0,
     beforeCursor = null,
     limit = 50,
@@ -1312,6 +1314,7 @@ export class CloudRelayPool extends EventEmitter {
     const rows = this.#ringStore.listEnvelopes({
       targetEntity,
       matchLogicalEntity,
+      unassignedOnly,
       excludeSystemControl,
       sinceCursor,
       beforeCursor,
@@ -1333,7 +1336,7 @@ export class CloudRelayPool extends EventEmitter {
       } catch (err) {
         decryptError = err.code ?? "DECRYPT_ERROR";
       }
-      const states = this.#ringStore.getStatesForMessage(env.msg_id);
+      const states = includeStates ? this.#ringStore.getStatesForMessage(env.msg_id) : [];
       out.push({
         msg_id: env.msg_id,
         dedupe_key: env.dedupe_key,
@@ -1354,8 +1357,116 @@ export class CloudRelayPool extends EventEmitter {
     return out;
   }
 
-  hasOlderMessages({ targetEntity = null, matchLogicalEntity = false, excludeSystemControl = false, beforeCursor = 0 } = {}) {
-    return this.#ringStore.hasOlderEnvelopes({ targetEntity, matchLogicalEntity, excludeSystemControl, beforeCursor });
+  hasOlderMessages({
+    targetEntity = null,
+    matchLogicalEntity = false,
+    unassignedOnly = false,
+    excludeSystemControl = false,
+    beforeCursor = 0,
+  } = {}) {
+    return this.#ringStore.hasOlderEnvelopes({
+      targetEntity,
+      matchLogicalEntity,
+      unassignedOnly,
+      excludeSystemControl,
+      beforeCursor,
+    });
+  }
+
+  getOwnerProfileSync() {
+    return this.#ringStore.getOwnerProfileSync();
+  }
+
+  saveOwnerProfileSync(input) {
+    return this.#ringStore.saveOwnerProfileSync(input);
+  }
+
+  getMessageById(msgId) {
+    if (!msgId) return null;
+    const row = this.#ringStore.getEnvelope(String(msgId));
+    if (!row?.envelope) return null;
+    const env = row.envelope;
+    let payload = null;
+    try {
+      payload = decryptRelayPayload({
+        clusterSecret: this.#clusterSecret,
+        envelope: env,
+        parseJson: true,
+      }).payload;
+    } catch {
+      payload = null;
+    }
+    return {
+      msg_id: env.msg_id,
+      from_peer: env.from_peer,
+      from_machine: env.from_machine,
+      target_entity: env.target_entity,
+      origin_kind: env.origin_kind,
+      created_at_ms: env.created_at_ms,
+      local_cursor_seq: row.localCursorSeq,
+      payload,
+    };
+  }
+
+  backfillOwnerLogicalEntities(ownerEntity = "P_owner") {
+    const rows = this.#ringStore.listUnbackfilledOwnerEnvelopes(ownerEntity, 2000);
+    let updated = 0;
+    for (const row of rows) {
+      try {
+        const dec = decryptRelayPayload({
+          clusterSecret: this.#clusterSecret,
+          envelope: row.envelope,
+          parseJson: true,
+        });
+        const convEntity =
+          dec.payload?.op === "owner_outbound" &&
+          typeof dec.payload?.meta?.conversation_entity === "string" &&
+          dec.payload.meta.conversation_entity.trim()
+            ? dec.payload.meta.conversation_entity.trim()
+            : "owner:inbox";
+        this.#ringStore.setLogicalEntity(row.msg_id, convEntity);
+        updated += 1;
+      } catch {
+        // Ignore undecryptable legacy envelopes
+      }
+    }
+    return updated;
+  }
+
+  searchLocalMessages({ query, limit = 30, scanLimit = 300 } = {}) {
+    const tokens = String(query ?? "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (tokens.length === 0) return [];
+    const rows = this.queryMessages({
+      excludeSystemControl: true,
+      includeStates: false,
+      limit: scanLimit,
+      order: "desc",
+      latest: true,
+    });
+    const hitsByEntity = new Map();
+    for (const r of rows) {
+      const body = typeof r.payload?.body === "string" ? r.payload.body : "";
+      const title = typeof r.payload?.sender_display?.title === "string" ? r.payload.sender_display.title : "";
+      const haystack = `${title}\n${body}`.toLowerCase();
+      if (!tokens.every((tok) => haystack.includes(tok))) continue;
+      const entityId = r.logical_entity || r.target_entity;
+      if (!entityId || hitsByEntity.has(entityId)) continue;
+      const idx = body.toLowerCase().indexOf(tokens[0]);
+      const start = Math.max(0, idx - 24);
+      const snippet = idx >= 0 ? body.slice(start, start + 120).replace(/\s+/g, " ").trim() : body.slice(0, 120);
+      hitsByEntity.set(entityId, {
+        entity_id: entityId,
+        last_active_at: r.created_at_ms,
+        match_snippet: snippet,
+        sender_display: r.payload?.sender_display ?? null,
+      });
+      if (hitsByEntity.size >= limit) break;
+    }
+    return [...hitsByEntity.values()];
   }
 
   listConversationPrefs() {

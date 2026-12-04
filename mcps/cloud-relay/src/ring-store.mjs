@@ -12,6 +12,7 @@ import { computeItemDigestBytes, computeStateDigestBytes, xorDigestInto } from "
 
 const DEFAULT_MAX_ENTRIES = 4096;
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
+const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000; // Prevent future-clock LWW lockouts
 
 export function computeBucketId(createdAtMs) {
   return Math.floor(Number(createdAtMs) / BUCKET_MS);
@@ -497,6 +498,7 @@ export class RelayRingStore {
   listEnvelopes({
     targetEntity = null,
     matchLogicalEntity = false,
+    unassignedOnly = false,
     excludeSystemControl = false,
     sinceCursor = 0,
     beforeCursor = null,
@@ -524,6 +526,9 @@ export class RelayRingStore {
         where.push("target_entity = ?");
         params.push(targetEntity);
       }
+    }
+    if (unassignedOnly) {
+      where.push("(logical_entity = '' OR logical_entity = 'owner:inbox' OR logical_entity = target_entity)");
     }
     if (safeBefore !== null) {
       where.push("local_cursor_seq < ?");
@@ -554,6 +559,7 @@ export class RelayRingStore {
   hasOlderEnvelopes({
     targetEntity = null,
     matchLogicalEntity = false,
+    unassignedOnly = false,
     excludeSystemControl = false,
     beforeCursor = 0,
   } = {}) {
@@ -574,6 +580,9 @@ export class RelayRingStore {
         where.push("target_entity = ?");
         params.push(targetEntity);
       }
+    }
+    if (unassignedOnly) {
+      where.push("(logical_entity = '' OR logical_entity = 'owner:inbox' OR logical_entity = target_entity)");
     }
     const row = this.#db.prepare(`SELECT 1 AS hit FROM envelopes WHERE ${where.join(" AND ")} LIMIT 1`).get(...params);
     return Boolean(row);
@@ -626,7 +635,11 @@ export class RelayRingStore {
       );
       const rawTs = Number(patch.updatedAtMs ?? patch.updated_at_ms);
       const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.floor(Number(nowMs)) : Date.now();
-      const incomingTs = Number.isFinite(rawTs) && rawTs > 0 ? Math.floor(rawTs) : safeNow;
+      const maxAllowedTs = safeNow + MAX_FUTURE_CLOCK_SKEW_MS;
+      const incomingTs =
+        Number.isFinite(rawTs) && rawTs > 0
+          ? Math.min(Math.floor(rawTs), maxAllowedTs)
+          : safeNow;
       const allowLwwOverwrite = incomingTs >= existing.updated_at_ms;
       const nextMuted =
         allowLwwOverwrite && typeof patch.muted === "boolean" ? patch.muted : existing.muted;
@@ -660,9 +673,13 @@ export class RelayRingStore {
         ON p.entity_id = COALESCE(NULLIF(e.logical_entity, ''), e.target_entity)
       WHERE e.origin_kind != 'system_control'
         AND e.target_entity != 'L_catlink_rpc'
+        AND NOT (
+          e.target_entity = ?
+          AND (e.logical_entity = '' OR e.logical_entity = 'owner:inbox' OR e.logical_entity = ?)
+        )
       GROUP BY COALESCE(NULLIF(e.logical_entity, ''), e.target_entity)
       ORDER BY COALESCE(p.pinned, 0) DESC, MAX(e.created_at_ms) DESC
-    `).all();
+    `).all(ownerEntity ?? "", ownerEntity ?? "");
     const getLastByCursor = this.#db.prepare(
       "SELECT raw_envelope_json, local_cursor_seq FROM envelopes WHERE local_cursor_seq = ? LIMIT 1"
     );
@@ -681,8 +698,7 @@ export class RelayRingStore {
       };
     });
 
-    // Aggregate unified owner:inbox summary over all non-control P_owner notifications,
-    // strictly joining against conversation_prefs['owner:inbox'] so mark-read always clears the badge.
+    // Aggregate owner:inbox summary ONLY over system/unassigned notifications (NOT duplicated from conv:... private replies!)
     if (ownerEntity) {
       const inboxRow = this.#db.prepare(`
         SELECT
@@ -701,8 +717,9 @@ export class RelayRingStore {
         FROM envelopes e
         LEFT JOIN conversation_prefs p ON p.entity_id = 'owner:inbox'
         WHERE e.target_entity = ?
+          AND (e.logical_entity = '' OR e.logical_entity = 'owner:inbox' OR e.logical_entity = ?)
           AND e.origin_kind != 'system_control'
-      `).get(ownerEntity);
+      `).get(ownerEntity, ownerEntity);
       if (inboxRow && Number(inboxRow.total_count) > 0) {
         const lastRow = getLastByCursor.get(Number(inboxRow.max_cursor_seq));
         const inboxSummary = {
@@ -723,6 +740,65 @@ export class RelayRingStore {
     }
 
     return out;
+  }
+
+  listUnbackfilledOwnerEnvelopes(ownerEntity = "P_owner", limit = 1000) {
+    this.#assertOpen();
+    if (!ownerEntity) return [];
+    const safeLimit = Math.max(1, Math.min(5000, Number(limit) || 1000));
+    const rows = this.#db
+      .prepare(
+        `SELECT msg_id, raw_envelope_json FROM envelopes
+         WHERE target_entity = ?
+           AND (logical_entity = '' OR logical_entity = ?)
+           AND origin_kind != 'system_control'
+         ORDER BY local_cursor_seq DESC
+         LIMIT ?`
+      )
+      .all(ownerEntity, ownerEntity, safeLimit);
+    return rows.map((r) => ({ msg_id: r.msg_id, envelope: JSON.parse(r.raw_envelope_json) }));
+  }
+
+  getOwnerProfileSync() {
+    this.#assertOpen();
+    return this.getMetaJson("catlink_owner_profile_sync", {
+      version: 0,
+      updated_at_ms: 0,
+      profile: {},
+    });
+  }
+
+  saveOwnerProfileSync({ profile, updatedAtMs = Date.now(), forceReplace = false, validateMerged = null, nowMs = Date.now() } = {}) {
+    this.#assertOpen();
+    if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
+      throw createRelayError("PROFILE_INVALID", "profile object is required");
+    }
+    return this.#withTransaction(() => {
+      const current = this.getOwnerProfileSync();
+      const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.floor(Number(nowMs)) : Date.now();
+      const maxAllowedTs = safeNow + MAX_FUTURE_CLOCK_SKEW_MS;
+      const rawTs = Number(updatedAtMs);
+      const safeTs =
+        Number.isFinite(rawTs) && rawTs > 0
+          ? Math.min(Math.floor(rawTs), maxAllowedTs)
+          : safeNow;
+      if (safeTs < Number(current.updated_at_ms ?? 0)) {
+        return { applied: false, current };
+      }
+      const mergedProfile = forceReplace
+        ? { ...profile }
+        : { ...(current.profile ?? {}), ...profile };
+      if (typeof validateMerged === "function") {
+        validateMerged(mergedProfile);
+      }
+      const next = {
+        version: Number(current.version ?? 0) + 1,
+        updated_at_ms: Math.max(Number(current.updated_at_ms ?? 0), safeTs),
+        profile: mergedProfile,
+      };
+      this.setMetaJson("catlink_owner_profile_sync", next);
+      return { applied: true, current: next };
+    });
   }
 
   upsertUploadCacheEntry(entry) {

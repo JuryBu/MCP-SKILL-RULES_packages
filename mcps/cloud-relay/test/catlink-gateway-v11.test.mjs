@@ -192,7 +192,7 @@ test("CatLink v1.1 Gateway: pagination, streaming upload/multipart/XSS, restart 
     // 1. Health, Pairing, and Query-Token Prohibition on JSON APIs
     const health = await (await fetch(`${base}/api/v1/health`)).json();
     assert.equal(health.ok, true);
-    assert.equal(health.version, "1.1");
+    assert.equal(health.version, "1.2");
 
     const queryTokenJsonApi = await fetch(`${base}/api/v1/status?token=${authToken}`);
     assert.equal(queryTokenJsonApi.status, 401, "Standard JSON API must reject ?token= query auth");
@@ -474,21 +474,52 @@ test("CatLink v1.1 Gateway: pagination, streaming upload/multipart/XSS, restart 
     ).json();
     assert.deepEqual(lookupHit, rA1);
 
-    // Query by BOTH conv:... AND owner:inbox must return both messages with zero staged_path leakage!
+    // Query by conv:... returns both messages with zero staged_path leakage!
     const convHistory = await (
       await fetch(`${base2}/api/v1/messages?target_entity=${encodeURIComponent("conv:development:antigravity:demo-conv")}`, { headers })
     ).json();
     assert.equal(convHistory.data.messages.length, 2, "Conversation history must include owner-outbound messages from this conv");
     assert.equal(JSON.stringify(convHistory).includes("allowed-staged"), false, "Must NEVER leak host staged_path");
 
-    const inboxHistory = await (
+    // v1.2: Assigned conv:... outbound MUST NOT duplicate into owner:inbox by default (include_all=1 still exposes raw P_owner stream)
+    const inboxDefault = await (
       await fetch(`${base2}/api/v1/messages?target_entity=${encodeURIComponent("owner:inbox")}`, { headers })
     ).json();
-    assert.equal(inboxHistory.data.messages.length, 2, "owner:inbox must aggregate owner-outbound messages");
+    assert.equal(inboxDefault.data.messages.length, 0, "Assigned conv:... outbound must NOT mirror into owner:inbox");
+    const inboxAll = await (
+      await fetch(`${base2}/api/v1/messages?target_entity=${encodeURIComponent("owner:inbox")}&include_all=1`, { headers })
+    ).json();
+    assert.equal(inboxAll.data.messages.length, 2, "include_all=1 should still inspect full P_owner stream");
 
-    // Directory shows unread_count = 2 on owner:inbox -> mark owner:inbox read -> unread_count becomes 0!
+    const dirAssignedOnly = await (await fetch(`${base2}/api/v1/directory`, { headers })).json();
+    assert.equal(dirAssignedOnly.data.sections.inbox[0].unread_count, 0, "owner:inbox badge must stay 0 for assigned conv:... replies");
+
+    // Unassigned system notification (no source.conversation_id) DOES land in owner:inbox and clears on /read!
+    const sysRes = await (
+      await fetch(`${base2}/internal/owner-outbound`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${internalToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          version: 1,
+          message_id: "core-msg-sys-1",
+          delivery_id: "core-del-sys-1",
+          route_key: "owner-private",
+          target_surface: "private",
+          source: { machine_id: "development", title: "系统巡查提醒" },
+          text: "无归属系统级巡查告警",
+          created_at: new Date().toISOString(),
+        }),
+      })
+    ).json();
+    assert.equal(sysRes.status, "accepted");
+
+    const inboxSys = await (
+      await fetch(`${base2}/api/v1/messages?target_entity=${encodeURIComponent("owner:inbox")}`, { headers })
+    ).json();
+    assert.equal(inboxSys.data.messages.length, 1);
+
     const dirBefore = await (await fetch(`${base2}/api/v1/directory`, { headers })).json();
-    assert.equal(dirBefore.data.sections.inbox[0].unread_count, 2);
+    assert.equal(dirBefore.data.sections.inbox[0].unread_count, 1);
     await fetch(`${base2}/api/v1/conversations/${encodeURIComponent("owner:inbox")}/read`, {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },

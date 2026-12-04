@@ -57,18 +57,24 @@ async function runWithConcurrency(items, limit, worker, signal) {
   return results;
 }
 
-function verifyInboundEnvelopeBeforeStore(clusterSecret, env) {
-  if (!env || typeof env !== "object" || !env.msg_id) return false;
-  if (!clusterSecret) return true;
+function inspectInboundEnvelopeBeforeStore(clusterSecret, env) {
+  if (!env || typeof env !== "object" || !env.msg_id) return { ok: false, logicalEntity: null };
+  if (!clusterSecret) return { ok: true, logicalEntity: null };
   try {
-    decryptRelayPayload({
+    const dec = decryptRelayPayload({
       clusterSecret,
       envelope: env,
-      parseJson: false,
+      parseJson: true,
     });
-    return true;
+    const logicalEntity =
+      dec.payload?.op === "owner_outbound" &&
+      typeof dec.payload?.meta?.conversation_entity === "string" &&
+      dec.payload.meta.conversation_entity.trim()
+        ? dec.payload.meta.conversation_entity.trim()
+        : null;
+    return { ok: true, logicalEntity };
   } catch {
-    return false;
+    return { ok: false, logicalEntity: null };
   }
 }
 
@@ -125,8 +131,9 @@ export async function runRangeSync({
 
   if (Array.isArray(summaryRes?.envelopes)) {
     for (const env of summaryRes.envelopes) {
-      if (!verifyInboundEnvelopeBeforeStore(clusterSecret, env)) continue;
-      const stored = ringStore.putEnvelope(env, nowMs);
+      const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env);
+      if (!inspected.ok) continue;
+      const stored = ringStore.putEnvelope(env, nowMs, { logicalEntity: inspected.logicalEntity });
       if (stored.inserted) {
         fetchedEnvelopes += 1;
         if (onEnvelopeFetched) await onEnvelopeFetched(env, stored);
@@ -199,8 +206,9 @@ export async function runRangeSync({
       );
       if (Array.isArray(fetchRes?.envelopes)) {
         for (const env of fetchRes.envelopes) {
-          if (!verifyInboundEnvelopeBeforeStore(clusterSecret, env)) continue;
-          const stored = ringStore.putEnvelope(env, nowMs);
+          const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env);
+          if (!inspected.ok) continue;
+          const stored = ringStore.putEnvelope(env, nowMs, { logicalEntity: inspected.logicalEntity });
           if (stored.inserted) {
             fetchedEnvelopes += 1;
             if (onEnvelopeFetched) await onEnvelopeFetched(env, stored);

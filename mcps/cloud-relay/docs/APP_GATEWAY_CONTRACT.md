@@ -10,7 +10,7 @@
 - **鉴权方式**：除 `GET /api/v1/health` 外，所有 HTTP 与 WebSocket 请求均强制校验本地 Bearer Token（常量时间比对 `crypto.timingSafeEqual`）：
   - **HTTP**：请求头携带 `Authorization: Bearer <auth_token>`。
   - **WebSocket**（`/api/v1/ws`）：请求头携带 `Authorization: Bearer <auth_token>`，或浏览器端原生 WebSocket 使用查询参数 `?token=<auth_token>`。
-- **CORS 策略**：按 `new URL(origin)` 严格解析 `hostname` 白名单（仅放行 `127.0.0.1`、`localhost`、`[::1]`、`tauri.localhost` 及 `tauri://localhost`，阻断 `localhost.evil.com` 等前缀绕过）放行 `GET, POST, OPTIONS`。
+- **CORS 策略**：按 `new URL(origin)` 严格解析 `hostname` 白名单（仅放行 `127.0.0.1`、`localhost`、`[::1]`、`tauri.localhost` 及 `tauri://localhost`，阻断 `localhost.evil.com` 等前缀绕过）放行 `GET, POST, PUT, OPTIONS`。
 - **请求体上限**：HTTP JSON Body 上限 `2 MiB`；单条 WebSocket 帧上限 `2 MiB`。
 - **通用响应封装**：
   - 成功：`{ "ok": true, "data": ... }`
@@ -91,7 +91,7 @@
 ### 3.1 健康检查与状态监控
 
 - **`GET /api/v1/health`**（免鉴权）
-  - 响应 `200 OK`：`{ "ok": true, "service": "cloud-relay-app-gateway", "version": "1.1", "epoch": 3 }`
+  - 响应 `200 OK`：`{ "ok": true, "service": "cloud-relay-app-gateway", "version": "1.2", "epoch": 3 }`
 
 - **`GET /api/v1/status`**（需鉴权）
   - 响应 `200 OK`：返回本机 `peer_id`、`machine_id`、`role`、`epoch`、`subscribed_entities`、全部已连接云节点实时指标（`ewma_rtt_ms`、`last_rtt_ms`、`ewma_upload_bps`、`free_bytes`、`high_bandwidth`、`state`、`failures`、`success_count`）以及本地 7 天环形库统计（`envelopes`、`totalBytes`、`stateTracks`、`tombstones`）。
@@ -213,7 +213,9 @@
 | `drain_notice` | `{ node_id, node_state, epoch, replacement_nodes }` | 某云节点进入 `DRAINING`/`IDLE` |
 | `peer_presence` | `{ nodeId, peer_id, machine_id, online, observed_at_ms }` | 对端机器或人类端上线/离线 |
 | `range_sync_complete` | `{ nodeId, pulledCount, pushedCount, statePulledCount, statePushedCount }` | 单节点双向范围指纹反哺对账完成 |
-| `owner_notification` | `CleanMessageView` | 收到发往主人收件箱（`owner:inbox`）的新出站通知 |
+| `owner_notification` | `CleanMessageView` | 收到发往主人收件箱（`owner:inbox`）的无归属系统提醒或全局通知（v1.2 起不再重复镜像已归属具体 `conv:...` 的私聊出站） |
+| `presence_update` | `{ entity_id, target_entity, phase, status, text, note, msg_id, last_msg_id, updated_at_ms }` | 实时对话状态反馈（`queued` / `thinking` / `typing` / `done_no_reply` / `offline` / `idle`） |
+| `profile_sync` | `{ sync_version, updated_at_ms, profile }` | 跨端个人配置（备注名、头像、个人通讯录、通知偏好与外观设置）同步更新 |
 | `read_sync` | `{ entity_id, read_cursor_seq, muted, pinned, updated_at_ms }` | 跨端已读游标单调推进 |
 | `conversation_pref_updated` | `{ entity_id, read_cursor_seq, muted, pinned, updated_at_ms }` | 跨端静音或置顶偏好更新 |
 | `pong` | 顶层字段 `{ type: "pong", ts_ms }`（无 `data` 包装） | 响应客户端 JSON `ping` |
@@ -268,3 +270,33 @@
 ### 6.4 本机回环交流核心出站接管（仅 `127.0.0.1` + 独立 `>=24` 位内部 Token）
 - **`POST /internal/owner-outbound`**：接收 `communication-core` 发往获准私人/通知群目标的消息与 `staged_path` 附件（强要求配置 `allowed_staged_roots`，单句柄流式校验字节数与 64-hex SHA-256，校验失败自动回滚已存临时文件并返 `422`；绝不泄露 `staged_path`），按 `delivery_id` 并发合流与 SHA-256 无碰撞幂等落盘（双索引至 `P_owner` 与来源对话 `conv:...`，回执写入独立 SQLite 表）并返回 `{ status: "accepted", message_id, delivery_id, receipt_id, persisted_at }`，同步广播 WS `message` + `owner_notification` 并加密推送至云端 `P_owner`。
 - **`GET /internal/owner-outbound/:deliveryId`**：断回执幂等对账（已落盘返 `200` 原回执，不存在返 `404 { status: "not_found", delivery_id }`）。
+
+---
+
+## 7. v1.2 增量扩展规范（CatLink v0.2 全链路体验升级）
+
+### 7.1 消除 `owner:inbox` 重复镜像
+- 有明确来源对话归属（`conv:<machine>:<host>:<conversation_id>`）的 `owner_outbound` 消息在线路上仍同步至 `P_owner`（保障 5G 单订阅实时收取），但在本地索引、未读统计、`GET /api/v1/messages?target_entity=owner:inbox` 与 WS `owner_notification` 中均不再重复镜像至 `owner:inbox`。
+- `owner:inbox` 仅承接无明确会话归属的系统提醒/全局通知（调试或审计可显式传 `?include_all=1` 读取全部 `P_owner` 记录）。
+
+### 7.2 零裸 UUID 真标题目录、工作区筛选与全机新老对话模糊搜索
+- **`GET /api/v1/directory`**：并行融合交流核心通讯录（`shared_contact`）、各宿主实时活对话（`antigravity`/`codex`/`windsurf`，`recent_live`）、历史绑定（`binding`）与可选本机 `MemoryStoreMetadataBridge` 后台缓存（90s TTL，非阻塞零热路径延迟）：
+  - 每条会话提供人类可读 `title`（杜绝裸 UUID）、净化后的工程名 `workspace`/`workspace_label`（不暴露本地绝对路径）、`last_activity_ms`/`last_active_at`、`source`/`source_kind`、`online`/`running`；
+  - 顶层返回去重排序后的 `workspaces: string[]` 及 `sections.recent`。
+- **`GET /api/v1/conversations/search`**（同步纳入 5G 远程 RPC 白名单）：
+  - 查询参数：`q`（模糊关键词）、`machine_id`、`host`、`workspace`、`search_body=0|1`、`limit`（默认 `30`，上限 `100`）；
+  - 联合检索全机目录、元数据缓存（最多 300 条新老对话）、本地环形库消息正文及可选有界归档正文检索，返回 `{ hits, items, total, workspaces }`。
+
+### 7.3 跨端个人配置加密云同步
+- **`GET /api/v1/profile/sync`** 与 **`PUT / POST /api/v1/profile/sync`**（同步纳入 5G 远程 RPC 白名单）：
+  - 持久化主人显示名、压缩头像（单件 `<= 32 KiB`）、自定义备注/个人通讯录/通知策略/置顶/紧凑表情包（上限 `60` 条）与外观偏好（总包上限 `256 KiB`，含合并后复验与原型键防御，显式拒绝大于 `4 KiB` 的原始大壁纸字段返 `413 PROFILE_TOO_LARGE`）；
+  - 基于 LWW 时间戳防旧包倒灌并带 `+5 分钟` 未来时钟钳位防锁死；写入后广播兼容扁平与嵌套结构的 WS `profile_sync`，并经 `P_owner` 发送绑定正文与 `replace` 标志的 V2 HMAC 验签 `catlink_profile_sync` 临时控制帧实现跨端同步（不污染聊天环形库）。
+
+### 7.4 五段进度勾根修、轻量状态反馈与连续发信 FIFO 保序
+- 修复 `CommunicationCoreBridge.waitForMessageStatus` 显式传 `until: "any"` 并解析真实 `events[]`（`delivery`/`processing`/`reply`），追踪窗口扩展至 10 分钟；
+- 支持同消息多次递增 `processing` 进度与 `note` 推送，并同步广播 WS `presence_update`（含 `queued` / `thinking` / `typing` / `done_no_reply` / `offline` / `idle`）；
+- 当目标 `conv:...` 产生实际出站回复时，自动把该会话活跃追踪器推进至 Stage 5 `done` 并清空输入中状态；同一目标会话的快速连发经 per-target FIFO 链严格保序。
+
+### 7.5 语音 MIME 白名单与回复引用上下文链
+- `/api/v1/files/upload` 与 `/api/v1/files/:fileId` 完整支持 `audio/webm`、`audio/ogg`、`audio/wav`、`audio/mpeg`、`audio/mp4`、`audio/aac` 及 `.opus`/`.m4a`/`.weba`，保留显式安全音频 `Content-Type`/`X-Mime-Type`（`.webm` 录音保持 `audio/webm` 不误判为视频）；
+- `POST /api/v1/messages` 携带 CatLink `in_reply_to` 时自动检索原信摘要写入 `meta.reply_preview` 并在转发至交流核心时附纯净引用行，避免触发核心 `in_reply_to_mismatch`。

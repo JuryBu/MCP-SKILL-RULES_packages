@@ -6,7 +6,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LocalAppGateway } from "./app-gateway.mjs";
 import { CommunicationCoreBridge, DEFAULT_CATLINK_CALLER } from "./catlink-core-bridge.mjs";
-import { CATLINK_OWNER_ENTITY, CATLINK_RPC_ENTITY, CatLinkRpcResponder } from "./catlink-rpc.mjs";
+import { MemoryStoreMetadataBridge } from "./catlink-metadata-bridge.mjs";
+import {
+  CATLINK_OWNER_ENTITY,
+  CATLINK_RPC_ENTITY,
+  CatLinkRpcResponder,
+  mapGatewayErrorToStatus,
+} from "./catlink-rpc.mjs";
 import { createRelayError } from "./protocol.mjs";
 import { CloudRelayPool } from "./relay-pool.mjs";
 import { RelayRingStore } from "./ring-store.mjs";
@@ -135,6 +141,21 @@ export async function startCatLinkBridge(config) {
     });
   }
 
+  let metadataBridge = null;
+  if (config.metadata_bridge?.endpoint_url) {
+    metadataBridge = new MemoryStoreMetadataBridge({
+      endpointUrl: config.metadata_bridge.endpoint_url,
+      callerConversationId: config.metadata_bridge.caller_conversation_id ?? "catlink-metadata-reader",
+      localMachineId: machineId,
+      dataChains: Array.isArray(config.metadata_bridge.data_chains)
+        ? config.metadata_bridge.data_chains
+        : ["antigravity", "codex", "windsurf", "claude-code", "dsh"],
+      cacheTtlMs: Number(config.metadata_bridge.cache_ttl_ms ?? 90_000),
+      maxEntries: Number(config.metadata_bridge.max_entries ?? 300),
+      timeoutMs: Number(config.metadata_bridge.timeout_ms ?? 10_000),
+    });
+  }
+
   let lanTlsInfo = null;
   let lanServer = null;
   const lanSockets = new Set();
@@ -229,6 +250,7 @@ export async function startCatLinkBridge(config) {
     uploadCacheBudgetBytes: Number(config.upload_cache_budget_bytes ?? 128 * 1024 * 1024),
     bundleCacheBudgetBytes: Number(config.bundle_cache_budget_bytes ?? 128 * 1024 * 1024),
     coreBridge,
+    metadataBridge,
     pairingProvider,
     ownerSyncEntity: ownerEntity,
     allowedStagedRoots: Array.isArray(config.allowed_staged_roots) ? config.allowed_staged_roots : null,
@@ -263,7 +285,8 @@ export async function startCatLinkBridge(config) {
       }
       gateway.handleClientHttpRequest(req, res, { source: "lan_tls" }).catch((err) => {
         if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+          const status = mapGatewayErrorToStatus(err);
+          res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
           res.end(JSON.stringify({ ok: false, error_code: err?.code ?? "INTERNAL_ERROR", error_message: err?.message ?? "Error" }));
         }
       });
@@ -302,6 +325,7 @@ export async function startCatLinkBridge(config) {
   }
 
   rpcResponder.start();
+  metadataBridge?.start();
 
   const runtimeInfo = {
     version: 1,
@@ -344,6 +368,7 @@ export async function startCatLinkBridge(config) {
   const close = async () => {
     if (closed) return;
     closed = true;
+    metadataBridge?.close();
     rpcResponder.stop();
     if (lanServer) {
       for (const s of [...lanSockets]) {
@@ -372,6 +397,7 @@ export async function startCatLinkBridge(config) {
     gateway,
     rpcResponder,
     coreBridge,
+    metadataBridge,
     runtimeInfo,
     lanTlsInfo,
     close,
