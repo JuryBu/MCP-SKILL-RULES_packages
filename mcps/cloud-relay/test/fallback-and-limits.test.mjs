@@ -492,6 +492,13 @@ test("Stage 8 Full Blackbox: multi-cloud primary + automatic NapCat QQ fallback 
       ownsFallback: true,
       fallbackCooldownMs: 2_000,
       fallbackIdlePollIntervalMs: 300,
+      fallbackIdleBundlePollIntervalMs: 300,
+      fallbackDegradedPollIntervalMs: 120,
+      fallbackActivePollIntervalMs: 80,
+      fallbackDegradedBundlePollIntervalMs: 120,
+      fallbackActiveBundlePollIntervalMs: 80,
+      fallbackErrorBackoffBaseMs: 200,
+      fallbackErrorBackoffMaxMs: 600,
     });
 
     const adapter = new MockAdapter();

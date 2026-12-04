@@ -196,6 +196,12 @@ test("Stage 9 Real NapcatRelayTransport Contract: dual-arg poll/pollBundles, >32
     ownsPrimary: true,
     ownsFallback: true,
     fallbackIdlePollIntervalMs: 0,
+    fallbackIdleBundlePollIntervalMs: 0,
+    fallbackDegradedPollIntervalMs: 0,
+    fallbackActivePollIntervalMs: 0,
+    fallbackDegradedBundlePollIntervalMs: 0,
+    fallbackActiveBundlePollIntervalMs: 0,
+    fallbackErrorBackoffBaseMs: 0,
   });
 
   try {
@@ -587,6 +593,11 @@ test("Stage 9 P0-4 & Stage 11 E2E: QQ-inbound -> cloud staggered reconnect cross
       ownsPrimary: true,
       ownsFallback: true,
       fallbackIdlePollIntervalMs: 80,
+      fallbackIdleBundlePollIntervalMs: 80,
+      fallbackDegradedPollIntervalMs: 60,
+      fallbackActivePollIntervalMs: 50,
+      fallbackDegradedBundlePollIntervalMs: 60,
+      fallbackActiveBundlePollIntervalMs: 50,
       fallbackCooldownMs: 1_000,
     });
 
@@ -785,6 +796,9 @@ test("Stage 10 Live Latency Fix: slow fallback NapCat poll/pollBundles NEVER blo
     ownsPrimary: true,
     ownsFallback: true,
     fallbackIdlePollIntervalMs: 8_000,
+    fallbackIdleBundlePollIntervalMs: 8_000,
+    fallbackDegradedPollIntervalMs: 200,
+    fallbackActivePollIntervalMs: 200,
   });
   wrapped.bindLiveService({
     relayDispatcher: {
@@ -949,5 +963,156 @@ test("Dual-channel exhausted error annotation: marks cloud_fallback_exhausted=tr
     assert.equal(wrapped.getDiagnostics().stats.dual_channel_exhausted_errors, 2);
   } finally {
     await wrapped.close();
+  }
+});
+
+test("Anti-risk-control QQ fallback polling: cloud-healthy 10m bundle throttle, degraded jittered caps, inner-failure backoff & cursor preservation", async () => {
+  let virtualNow = 1_796_400_000_000;
+  let cloudHealthy = true;
+  let textPollCalls = 0;
+  let bundlePollCalls = 0;
+  const textPollTimes = [];
+  const bundlePollTimes = [];
+  let nextTextResult = () => ({ ok: true, ingested_count: 0, ignored_count: 0, history_gaps: [] });
+  let nextBundleResult = () => ({ ok: true, next_cursor: "cur_saved_42" });
+
+  // Deterministic pseudo-random sequence spanning [0.05..0.95] to verify real non-fixed jitter.
+  const randSeq = [0.1, 0.9, 0.3, 0.8, 0.2, 0.7, 0.4, 0.95, 0.05, 0.6];
+  let randIdx = 0;
+  const detRandom = () => {
+    const v = randSeq[randIdx % randSeq.length];
+    randIdx += 1;
+    return v;
+  };
+
+  const mockPrimary = {
+    bundleEnabled: true,
+    isCloudHealthy: () => cloudHealthy,
+    async sendFrame() { return { ok: true, relay_id: "crly_ok" }; },
+    async poll() { return { ok: true, ingested_count: 0, ignored_count: 0, history_gaps: [] }; },
+    async readEvents() { return { ok: true, events: [], next_cursor: null, has_more: false, route_gaps: [] }; },
+    async pollBundles() { return { ok: true, next_cursor: null }; },
+    async readBundleEvents() { return { ok: true, events: [], next_cursor: null, has_more: false, errors: [] }; },
+    async ackBundleEvents() { return { ok: true, acked_count: 0 }; },
+    async close() {},
+  };
+
+  const mockNapcat = {
+    bundleEnabled: true,
+    async poll() {
+      textPollCalls += 1;
+      textPollTimes.push(virtualNow);
+      return nextTextResult();
+    },
+    async readEvents() {
+      return { ok: true, events: [], next_cursor: null, has_more: false, route_gaps: [] };
+    },
+    async pollBundles() {
+      bundlePollCalls += 1;
+      bundlePollTimes.push(virtualNow);
+      return nextBundleResult();
+    },
+    async readBundleEvents() {
+      return { ok: true, events: [], next_cursor: null, has_more: false, errors: [] };
+    },
+    async ackBundleEvents() { return { ok: true, acked_count: 0 }; },
+    async close() {},
+  };
+
+  // Use production defaults (60s idle text, 600s idle bundle, 18s degraded text, 45s degraded bundle, 30s..300s backoff).
+  const transport = new FallbackRelayTransport({
+    primary: mockPrimary,
+    fallback: mockNapcat,
+    asyncIdleFallbackPoll: false, // Synchronous for deterministic virtual-clock stepping
+    now: () => virtualNow,
+    random: detRandom,
+  });
+
+  try {
+    // 1. Cloud-healthy cold start MUST NOT burst getGroupFileList immediately!
+    await transport.poll({}, {});
+    await transport.pollBundles({}, {});
+    assert.equal(bundlePollCalls, 0, "Cold-start healthy cloud must defer initial bundle poll by ~10m");
+    assert.equal(textPollCalls, 1);
+
+    // 2. Simulate 1 hour (720 ticks of RemoteCoreDispatcher's 5s idle loop) while cloud is healthy.
+    for (let i = 0; i < 720; i += 1) {
+      virtualNow += 5_000;
+      await transport.poll({}, {});
+      await transport.pollBundles({}, {});
+    }
+    // 600s ±20% over 3600s => ~5..7 calls (99.2% reduction vs 720!)
+    assert.ok(bundlePollCalls >= 4 && bundlePollCalls <= 8, `Expected 4..8 healthy bundle polls/hour, got ${bundlePollCalls}`);
+    // 60s ±20% over 3600s => ~50..72 calls
+    assert.ok(textPollCalls >= 48 && textPollCalls <= 75, `Expected 48..75 healthy text polls/hour, got ${textPollCalls}`);
+    // Verify jitter produces varying inter-poll intervals (never robotic fixed period).
+    const textDeltas = new Set();
+    for (let i = 1; i < textPollTimes.length; i += 1) {
+      textDeltas.add(textPollTimes[i] - textPollTimes[i - 1]);
+    }
+    assert.ok(textDeltas.size >= 3, `Text poll intervals must be jittered, saw only ${[...textDeltas].join(",")}`);
+
+    // 3. Cloud goes down (degraded mode): simulate 10 minutes (120 ticks of 5s loop) — MUST NOT hammer every 5s!
+    const preDegradedText = textPollCalls;
+    const preDegradedBundle = bundlePollCalls;
+    cloudHealthy = false;
+    for (let i = 0; i < 120; i += 1) {
+      virtualNow += 5_000;
+      await transport.poll({}, {});
+      await transport.pollBundles({}, {});
+    }
+    const degTextCalls = textPollCalls - preDegradedText;
+    const degBundleCalls = bundlePollCalls - preDegradedBundle;
+    // 18s ±25% over 600s => ~25..42 calls (vs 120!)
+    assert.ok(degTextCalls >= 22 && degTextCalls <= 45, `Expected 22..45 degraded text polls/10m, got ${degTextCalls}`);
+    // 45s ±25% over 600s => ~10..19 calls (vs 120!)
+    assert.ok(degBundleCalls >= 9 && degBundleCalls <= 20, `Expected 9..20 degraded bundle polls/10m, got ${degBundleCalls}`);
+
+    // 4. Inner-failure detection (reconcile_needed / control error / thrown error) triggers exponential backoff
+    //    AND NEVER clears preserved #lastFallbackBundlePollCursor!
+    virtualNow += 120_000;
+    nextBundleResult = () => ({ ok: true, next_cursor: "cur_saved_42" });
+    const seedRes = await transport.pollBundles({}, {});
+    assert.equal(seedRes.next_cursor, "cur_saved_42");
+
+    // 4a. Top-level ok:true but inner results contains reconcile_needed -> counts as failure #1 (30s backoff floor)
+    virtualNow += 120_000;
+    nextBundleResult = () => ({ ok: true, next_cursor: null, results: [{ status: "reconcile_needed" }] });
+    const err1Res = await transport.pollBundles({}, {});
+    assert.equal(err1Res.next_cursor, "cur_saved_42", "Failure must NEVER clear saved bundle cursor");
+    assert.equal(transport.getDiagnostics().fallback_poll_state.bundle_consecutive_errors, 1);
+
+    // 4b. Top-level ok:true with control.ok=false -> failure #2 (60s backoff)
+    const callsAfterErr1 = bundlePollCalls;
+    virtualNow += 20_000; // Still inside backoff window (even if cloud flips true->false!)
+    cloudHealthy = true;
+    await transport.pollBundles({}, {});
+    cloudHealthy = false;
+    await transport.pollBundles({}, {});
+    assert.equal(bundlePollCalls, callsAfterErr1, "Cloud <-> fallback transition must NEVER bypass active error backoff");
+
+    virtualNow += 60_000; // Advance past 1st backoff (<=36s + 45s degraded floor)
+    nextBundleResult = () => ({ ok: true, control: { ok: false, error: "rate_limited" } });
+    const err2Res = await transport.pollBundles({}, {});
+    assert.equal(err2Res.next_cursor, "cur_saved_42");
+    assert.equal(transport.getDiagnostics().fallback_poll_state.bundle_consecutive_errors, 2);
+
+    // 4c. Thrown error -> failure #3 (120s backoff)
+    virtualNow += 90_000;
+    nextBundleResult = () => { throw new Error("ETIMEDOUT"); };
+    const err3Res = await transport.pollBundles({}, {});
+    assert.equal(err3Res.next_cursor, "cur_saved_42");
+    assert.equal(transport.getDiagnostics().fallback_poll_state.bundle_consecutive_errors, 3);
+    const nextAllowed3 = transport.getDiagnostics().fallback_poll_state.next_bundle_poll_at_ms;
+    assert.ok(nextAllowed3 - virtualNow >= 90_000, `3rd error must back off ~120s±20%, got ${nextAllowed3 - virtualNow}ms`);
+
+    // 4d. Recovery clears consecutive error counter cleanly
+    virtualNow = nextAllowed3 + 1_000;
+    nextBundleResult = () => ({ ok: true, next_cursor: "cur_saved_99" });
+    const recRes = await transport.pollBundles({}, {});
+    assert.equal(recRes.next_cursor, "cur_saved_99");
+    assert.equal(transport.getDiagnostics().fallback_poll_state.bundle_consecutive_errors, 0);
+  } finally {
+    await transport.close();
   }
 });
