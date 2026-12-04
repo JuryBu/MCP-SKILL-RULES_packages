@@ -343,7 +343,7 @@ exit 0
         self.assertTrue(package["inside_release"])
         self.assertEqual(51, package["tool_count"])
         self.assertEqual(7, package["ledger_schema_version"])
-        self.assertEqual("0.8.2", package["package_version"])
+        self.assertEqual("0.8.3", package["package_version"])
         self.assertTrue(package["antigravity_bridge_available"])
         self.assertEqual([], package["missing_bridge_files"])
 
@@ -478,7 +478,7 @@ class ReleaseManagerDrillTests(unittest.TestCase):
                 "-StartupProbeTimeoutSeconds",
                 "25",
                 "-ExpectedPackageVersion",
-                "0.8.2",
+                "0.8.3",
                 "-SkipSupervisorCheck",
                 "-DrillSameSchemaRollback",
             ],

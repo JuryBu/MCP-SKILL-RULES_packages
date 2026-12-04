@@ -35,6 +35,8 @@ For a route explicitly approved for local self-service history, call `wechat_sub
 
 Call `wechat_message_context_read(subscription_id=..., latest=true)` to read a bounded slice from the newest source message when there is no existing anchor. Use explicit message or event anchors for other ranges. This reads the current source snapshot without changing pending deliveries; check `wechat_status` before assuming a stale snapshot is current. Resolve a historical attachment only through the issuing subscription and its returned attachment reference.
 
+For a merged-record child with `attachment_ref_kind=context_forwarded`, reuse the signed reference in `wechat_read_image` or `wechat_read_attachments`. An original can be retrieved with `wechat_attachment_download` using the same reference and an empty `event_id`. By default this reads matching locally cached WeChat `Rec` items using the existing local verifier without launching WeChat or fetching external links; a reference is not proof that the item is cached locally. If `auto` returns `quality=preview`, do not report an original; if not cached locally, report that clearly.
+
 ## Govern outbound and document mutations
 
 Route enrollment and listening never imply permission to send. A human-facing WeChat send, file upload, Tencent Docs create/update, or other mutation requires an unchanged, unexpired draft, a non-empty earlier-user `owner_authorization_refs` list, and a unique `dedupe_key`, unless a receiver-private policy contains an applicable persistent owner authorization.

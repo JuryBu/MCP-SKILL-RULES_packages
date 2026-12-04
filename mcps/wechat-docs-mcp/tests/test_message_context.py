@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sqlite3
 from pathlib import Path
 from typing import Any
 
 import pytest
+from PIL import Image
 
 from wechat_docs_mcp.attachments import AttachmentRegistry
 from wechat_docs_mcp.context_attachments import ContextAttachmentResolver
@@ -524,6 +526,380 @@ def test_forwarded_record_reads_text_and_names_without_nested_attachment_refs(
     text_only = reader.read(SUBSCRIPTION_ID, **args, text_only=True)
     assert not any("forwarded_record" in item for item in text_only["messages"])
     assert _ledger_state(context_fixture["ledger"]) == original
+
+
+def _forwarded_test_asset(format_name: str, size: tuple[int, int]) -> bytes:
+    buffer = io.BytesIO()
+    with Image.new("RGB", size, "purple") as image:
+        image.save(buffer, format=format_name)
+    return buffer.getvalue()
+
+
+def _forwarded_test_digest(data: bytes) -> str:
+    return hashlib.md5(data, usedforsecurity=False).hexdigest()
+
+
+@pytest.fixture()
+def forwarded_fixture(context_fixture: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    from wechat_docs_mcp import server
+
+    original = _forwarded_test_asset("PNG", (64, 48))
+    thumb = _forwarded_test_asset("JPEG", (16, 12))
+    document = _forwarded_test_asset("PDF", (48, 36))
+    card = (
+        "<msg><appmsg><type>19</type><title>Shared attachments</title><recorditem>"
+        "<recordinfo><datalist>"
+        f'<dataitem datatype="02"><datafmt>png</datafmt><datatitle>sample.png</datatitle>'
+        f"<fullmd5>{_forwarded_test_digest(original).upper()}</fullmd5><datasize>{len(original)}</datasize>"
+        f"<thumbfullmd5>{_forwarded_test_digest(thumb)}</thumbfullmd5><thumbsize>{len(thumb)}</thumbsize>"
+        "<dataurl>https://example.invalid/unused</dataurl></dataitem>"
+        '<dataitem datatype="17"><recordinfo><datalist>'
+        f'<dataitem datatype="8"><datatitle>sample.pdf</datatitle><datafmt>pdf</datafmt>'
+        f"<fullmd5>{_forwarded_test_digest(document)}</fullmd5><datasize>{len(document)}</datasize>"
+        "</dataitem></datalist></recordinfo></dataitem></datalist></recordinfo>"
+        "</recorditem></appmsg></msg>"
+    )
+    _insert_synthetic_history(context_fixture, 33, 1_700_000_051, card, local_type=49)
+    result = context_fixture["reader"].read(SUBSCRIPTION_ID, latest=True, before=0)
+    record = result["messages"][0]["forwarded_record"]
+    image_attachment = record["items"][0]["attachment"]
+    file_attachment = record["items"][1]["items"][0]["attachment"]
+    assert record["returned_item_count"] == 3
+    assert image_attachment["item_path"] == [1]
+    assert image_attachment["preview_declared"] is True
+    assert file_attachment["item_path"] == [2, 1]
+    assert file_attachment["preview_declared"] is False
+    assert "example.invalid" not in json.dumps(record)
+    image_ref = image_attachment["attachment_ref"]
+    file_ref = file_attachment["attachment_ref"]
+    image_metadata = context_fixture["resolver"].resolve(SUBSCRIPTION_ID, image_ref)
+    export_root = context_fixture["tmp_path"] / "exports"
+    scope_dir = export_root / image_metadata["owner_account_key_sha256"] / image_metadata["route_identity_sha256"]
+    scope_dir.mkdir(parents=True)
+    monkeypatch.setenv("WECHAT_DOCS_MCP_FORWARDED_EXPORT_ROOT", str(export_root))
+    monkeypatch.setattr(server, "ledger", lambda **_: context_fixture["ledger"])
+    monkeypatch.setattr(server, "context_attachment_resolver", lambda _: context_fixture["resolver"])
+    monkeypatch.setattr(server, "ATTACHMENT_INTAKE_ROOT", context_fixture["tmp_path"] / "intake")
+    monkeypatch.setattr(server, "ATTACHMENT_DERIVED_ROOT", context_fixture["tmp_path"] / "derived")
+    monkeypatch.setattr(server, "ATTACHMENT_UPLOAD_ROOT", context_fixture["tmp_path"] / "uploads")
+
+    def ordinary_source_must_not_be_used(_: EventLedger) -> None:
+        raise AssertionError("forwarded items must not enter the ordinary attachment source")
+
+    monkeypatch.setattr(server, "attachment_source_resolver", ordinary_source_must_not_be_used)
+    return {
+        **context_fixture,
+        "server": server,
+        "card": card,
+        "scope_dir": scope_dir,
+        "image_ref": image_ref,
+        "file_ref": file_ref,
+        "original": original,
+        "thumb": thumb,
+        "document": document,
+    }
+
+
+def _forwarded_export_path(fixture: dict[str, Any], kind: str, data: bytes) -> Path:
+    return fixture["scope_dir"] / f"{kind}-{_forwarded_test_digest(data)}-{len(data)}"
+
+
+def test_forwarded_image_previews_but_never_downloads_thumbnail_as_original(
+    forwarded_fixture: dict[str, Any],
+) -> None:
+    fixture = forwarded_fixture
+    server = fixture["server"]
+    image_ref = fixture["image_ref"]
+    original_state = _ledger_state(fixture["ledger"])
+    with pytest.raises(LedgerError) as missing:
+        server.wechat_read_image(SUBSCRIPTION_ID, image_ref)
+    assert missing.value.code == "FORWARDED_EXPORT_NOT_AVAILABLE"
+    _forwarded_export_path(fixture, "image", fixture["thumb"]).write_bytes(fixture["thumb"])
+    preview = server.wechat_read_image(SUBSCRIPTION_ID, image_ref)
+    preview_info = preview.structured_content["originals"][0]
+    assert preview_info["quality"] == "preview"
+    assert preview_info["matches_event_original"] is False
+    assert preview_info["sha256"] == hashlib.sha256(fixture["thumb"]).hexdigest()
+    assert preview.content[1].type == "image"
+    assert preview_info["event_original_byte_count"] == len(fixture["original"])
+    with pytest.raises(LedgerError) as original_only:
+        server.wechat_read_image(SUBSCRIPTION_ID, image_ref, mode="original")
+    assert original_only.value.code == "FORWARDED_EXPORT_NOT_AVAILABLE"
+    with pytest.raises(LedgerError) as download:
+        server.wechat_attachment_download(SUBSCRIPTION_ID, "", image_ref, "strict-original")
+    assert download.value.code == "FORWARDED_EXPORT_NOT_AVAILABLE"
+    _forwarded_export_path(fixture, "image", fixture["original"]).write_bytes(fixture["original"])
+    original = server.wechat_read_image(SUBSCRIPTION_ID, image_ref, mode="original")
+    original_info = original.structured_content["originals"][0]
+    assert original_info["matches_event_original"] is True
+    assert original_info["sha256"] == hashlib.sha256(fixture["original"]).hexdigest()
+    assert Path(original_info["local_path"]).suffix == ".png"
+    original_state.pop("attachment_transfers")
+    current_state = _ledger_state(fixture["ledger"])
+    current_state.pop("attachment_transfers")
+    assert current_state == original_state
+
+
+def test_forwarded_nested_pdf_uses_existing_download_and_page_reader(
+    forwarded_fixture: dict[str, Any],
+) -> None:
+    fixture = forwarded_fixture
+    server = fixture["server"]
+    file_ref = fixture["file_ref"]
+    document = fixture["document"]
+    _forwarded_export_path(fixture, "file", document).write_bytes(document)
+    download = server.wechat_attachment_download(SUBSCRIPTION_ID, "", file_ref, "pdf")
+    downloaded = Path(download["local_path"])
+    assert downloaded.name == "sample.pdf"
+    assert downloaded.read_bytes() == document
+    assert download["sha256"] == hashlib.sha256(document).hexdigest()
+    assert json.loads(download["result_json"])["matches_event_original"] is True
+    with pytest.raises(LedgerError) as repeated:
+        server.wechat_attachment_download(SUBSCRIPTION_ID, "", file_ref, "pdf")
+    assert repeated.value.code == "DEDUPE_KEY_CONFLICT"
+    with pytest.raises(LedgerError) as mismatched_event:
+        server.wechat_attachment_download(SUBSCRIPTION_ID, fixture["event_id"], file_ref, "unrelated")
+    assert mismatched_event.value.code == "ATTACHMENT_FORWARDED_DOWNLOAD_SCOPE"
+    ordinary_ref = next(
+        item["attachment"]["attachment_ref"]
+        for item in _full_slice(fixture)["messages"] if item["kind"] == "image"
+    )
+    with pytest.raises(LedgerError) as ordinary:
+        server.wechat_attachment_download(SUBSCRIPTION_ID, "", ordinary_ref, "ordinary")
+    assert ordinary.value.code == "ATTACHMENT_FORWARDED_DOWNLOAD_SCOPE"
+    visual = server.wechat_read_attachments(
+        SUBSCRIPTION_ID, [file_ref], pages={file_ref: [1]}, include_image_blocks=False,
+    )
+    assert Path(visual.structured_content["returned"][0]["rendered_path"]).is_file()
+    assert len(visual.content) == 1
+
+
+def test_forwarded_media_cannot_use_other_subscriptions_and_rechecks_parent(
+    forwarded_fixture: dict[str, Any],
+) -> None:
+    fixture = forwarded_fixture
+    image_ref = fixture["image_ref"]
+    server = fixture["server"]
+    _forwarded_export_path(fixture, "image", fixture["original"]).write_bytes(fixture["original"])
+    server.wechat_read_image(SUBSCRIPTION_ID, image_ref)
+    for subscription in (SECOND_SUBSCRIPTION_ID, OTHER_SUBSCRIPTION_ID):
+        with pytest.raises(LedgerError) as crossed:
+            server.wechat_read_image(subscription, image_ref)
+        assert crossed.value.code == "ATTCTX_SCOPE_MISMATCH"
+    index = len("attctx_") + 6
+    tampered = image_ref[:index] + ("B" if image_ref[index] == "A" else "A") + image_ref[index + 1:]
+    with pytest.raises(LedgerError) as unsigned:
+        server.wechat_read_image(SUBSCRIPTION_ID, tampered)
+    assert unsigned.value.code == "TOKEN_INVALID"
+    codec = fixture["codec"]
+    malformed = codec.decode_attachment_ref(image_ref)
+    malformed["forwarded_item_path"] = [True]
+    invalid_path = codec.encode_attachment_ref(malformed, ttl_seconds=60)
+    with pytest.raises(LedgerError) as invalid:
+        server.wechat_read_image(SUBSCRIPTION_ID, invalid_path)
+    assert invalid.value.code == "ATTCTX_TOKEN_INVALID"
+    message_db = fixture["decrypted"] / "message" / "message_0.db"
+    with sqlite3.connect(message_db) as connection:
+        connection.execute(
+            f"UPDATE [{_message_table(ROUTE_USERNAME)}] SET message_content=? WHERE local_id=33",
+            (fixture["card"].replace("<datatitle>sample.png", "<datatitle>different.png"),),
+        )
+    with pytest.raises(LedgerError) as changed:
+        server.wechat_read_image(SUBSCRIPTION_ID, image_ref)
+    assert changed.value.code == "ATTCTX_SOURCE_DRIFT"
+
+
+@pytest.mark.parametrize("kind", ("image", "file"))
+def test_forwarded_export_mismatch_is_not_materialized(
+    forwarded_fixture: dict[str, Any], kind: str,
+) -> None:
+    fixture = forwarded_fixture
+    data = fixture["thumb"] if kind == "image" else fixture["document"]
+    export_path = _forwarded_export_path(fixture, kind, data)
+    export_path.write_bytes(b"?" * len(data))
+    with pytest.raises(LedgerError) as mismatched:
+        if kind == "image":
+            fixture["server"].wechat_read_image(SUBSCRIPTION_ID, fixture["image_ref"])
+        else:
+            fixture["server"].wechat_attachment_download(
+                SUBSCRIPTION_ID, "", fixture["file_ref"], "bad-file"
+            )
+    assert mismatched.value.code == "FORWARDED_EXPORT_INTEGRITY_MISMATCH"
+    transfers = _ledger_state(fixture["ledger"])["attachment_transfers"]
+    assert len(transfers) == 1
+    assert not list((fixture["tmp_path"] / "intake").rglob("*.partial"))
+
+
+def _encode_v2_dat(plain: bytes, aes_key: bytes, xor_key: int) -> bytes:
+    import struct
+    from Crypto.Cipher import AES
+    from Crypto.Util.Padding import pad
+
+    aes_size = min(1024, len(plain))
+    xor_size = min(16, max(0, len(plain) - aes_size))
+    aes_cipher = AES.new(aes_key, AES.MODE_ECB).encrypt(pad(plain[:aes_size], AES.block_size))
+    raw_mid = plain[aes_size : len(plain) - xor_size]
+    xor_tail = bytes(byte ^ xor_key for byte in plain[len(plain) - xor_size :])
+    return b"\x07\x08V2\x08\x07" + struct.pack("<LL", aes_size, xor_size) + b"\x00" + aes_cipher + raw_mid + xor_tail
+
+
+def _seed_local_rec_hardlink_db(
+    decrypted: Path,
+    username_md5: str,
+    month: str,
+    *,
+    image_rows: list[tuple[str, int, str, int, bytes]] = (),
+    file_rows: list[tuple[str, int, str, int, bytes]] = (),
+) -> None:
+    hardlink_dir = decrypted / "hardlink"
+    hardlink_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(hardlink_dir / "hardlink.db") as conn:
+        conn.execute("CREATE TABLE dir2id (rowid INTEGER PRIMARY KEY, username TEXT)")
+        conn.execute("INSERT INTO dir2id (rowid, username) VALUES (1, ?), (2, ?), (3, ?)", (username_md5, month, "0" * 32))
+        conn.execute(
+            "CREATE TABLE image_hardlink_info_v4 (md5 TEXT, type INTEGER, file_name TEXT, file_size INTEGER, dir1 INTEGER, dir2 INTEGER, extra_buffer BLOB)"
+        )
+        for md5, hl_type, fname, fsize, eb in image_rows:
+            conn.execute(
+                "INSERT INTO image_hardlink_info_v4 VALUES (?,?,?,?,?,?,?)",
+                (md5, hl_type, fname, fsize, 1 if hl_type == 4 else 3, 2, eb),
+            )
+        conn.execute(
+            "CREATE TABLE file_hardlink_info_v4 (md5 TEXT, type INTEGER, file_name TEXT, file_size INTEGER, dir1 INTEGER, dir2 INTEGER, extra_buffer BLOB)"
+        )
+        for md5, hl_type, fname, fsize, eb in file_rows:
+            conn.execute(
+                "INSERT INTO file_hardlink_info_v4 VALUES (?,?,?,?,?,?,?)",
+                (md5, hl_type, fname, fsize, 1, 2, eb),
+            )
+        conn.commit()
+
+
+def test_forwarded_local_rec_v2_image_decrypts_original_and_preview(
+    forwarded_fixture: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime
+    from wechat_docs_mcp.image_key_manager import ImageKeyManager, ImageKeyMaterial
+    from wechat_docs_mcp.wechat_attachment_source import WechatAttachmentSourceResolver
+
+    fixture = forwarded_fixture
+    server = fixture["server"]
+    monkeypatch.delenv("WECHAT_DOCS_MCP_FORWARDED_EXPORT_ROOT", raising=False)
+    account_root = fixture["tmp_path"] / "wechat_account"
+    key_root = fixture["tmp_path"] / "img_keys"
+    owner_sha = fixture["resolver"].resolve(SUBSCRIPTION_ID, fixture["image_ref"])["owner_account_key_sha256"]
+    aes_key = b"AbCdEf0123456789"
+    xor_key = 0x5A
+    ImageKeyManager(key_root)._persist(
+        ImageKeyMaterial(aes_key=aes_key, xor_key=xor_key, source="account_cache", owner_account_key_sha256=owner_sha),
+        validated_content_md5=_forwarded_test_digest(fixture["original"]),
+    )
+    username_md5 = hashlib.md5(ROUTE_USERNAME.encode("utf-8")).hexdigest()
+    # Parent card create_time in context_fixture is 1775000300
+    with sqlite3.connect(fixture["decrypted"] / "message" / "message_0.db") as conn:
+        create_time = int(conn.execute(f"SELECT create_time FROM [{_message_table(ROUTE_USERNAME)}] WHERE local_id=33").fetchone()[0])
+    month = datetime.fromtimestamp(create_time).strftime("%Y-%m")
+    rec_id = "a9051d779e8d6884"
+    eb = b"\n\x10" + rec_id.encode("ascii") + b"\x10\x01"
+    orig_md5 = _forwarded_test_digest(fixture["original"])
+    _seed_local_rec_hardlink_db(
+        fixture["decrypted"],
+        username_md5,
+        month,
+        image_rows=[
+            (orig_md5, 1, "decoy.dat", len(fixture["original"]), b""),
+            (orig_md5, 4, "0", len(fixture["original"]), eb),
+        ],
+    )
+    rec_img_dir = account_root / "msg" / "attach" / username_md5 / month / "Rec" / rec_id / "Img"
+    rec_img_dir.mkdir(parents=True, exist_ok=True)
+    resolver = WechatAttachmentSourceResolver(
+        fixture["ledger"],
+        fixture["resolver"].authorizer.binding_document,
+        fixture["decrypted"],
+        account_root,
+        image_key_root=key_root,
+        active_owner_account_key_sha256=owner_sha,
+    )
+    monkeypatch.setattr(server, "attachment_source_resolver", lambda _ledger: resolver)
+
+    # 1. Neither original nor thumb cached -> clear ATTACHMENT_FORWARDED_NOT_CACHED
+    with pytest.raises(LedgerError) as not_cached:
+        server.wechat_read_image(SUBSCRIPTION_ID, fixture["image_ref"])
+    assert not_cached.value.code == "ATTACHMENT_FORWARDED_NOT_CACHED"
+
+    # 2. Only encrypted thumb cached -> auto returns preview; original & download refuse preview
+    (rec_img_dir / "0_t").write_bytes(_encode_v2_dat(fixture["thumb"], aes_key, xor_key))
+    preview = server.wechat_read_image(SUBSCRIPTION_ID, fixture["image_ref"], mode="auto")
+    p_info = preview.structured_content["originals"][0]
+    assert p_info["quality"] == "preview"
+    assert p_info["matches_event_original"] is False
+    assert p_info["sha256"] == hashlib.sha256(fixture["thumb"]).hexdigest()
+    with pytest.raises(LedgerError) as strict_orig:
+        server.wechat_read_image(SUBSCRIPTION_ID, fixture["image_ref"], mode="original")
+    assert strict_orig.value.code == "ATTACHMENT_FORWARDED_NOT_CACHED"
+    with pytest.raises(LedgerError) as strict_dl:
+        server.wechat_attachment_download(SUBSCRIPTION_ID, "", fixture["image_ref"], "dl-no-preview")
+    assert strict_dl.value.code == "ATTACHMENT_FORWARDED_NOT_CACHED"
+
+    # 3. Encrypted original cached -> original & download decrypt exact original PNG
+    (rec_img_dir / "0").write_bytes(_encode_v2_dat(fixture["original"], aes_key, xor_key))
+    original = server.wechat_read_image(SUBSCRIPTION_ID, fixture["image_ref"], mode="original")
+    o_info = original.structured_content["originals"][0]
+    assert o_info["quality"] == "original"
+    assert o_info["matches_event_original"] is True
+    assert o_info["sha256"] == hashlib.sha256(fixture["original"]).hexdigest()
+    assert Path(o_info["local_path"]).suffix == ".png"
+    dl = server.wechat_attachment_download(SUBSCRIPTION_ID, "", fixture["image_ref"], "dl-orig")
+    assert dl["state"] == "VERIFIED"
+    assert dl["source_kind"] == "wechat_v2_image_dat"
+    assert Path(dl["local_path"]).read_bytes() == fixture["original"]
+
+
+def test_forwarded_local_rec_type6_file_downloads_and_reads_pages(
+    forwarded_fixture: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime
+    from wechat_docs_mcp.wechat_attachment_source import WechatAttachmentSourceResolver
+
+    fixture = forwarded_fixture
+    server = fixture["server"]
+    monkeypatch.delenv("WECHAT_DOCS_MCP_FORWARDED_EXPORT_ROOT", raising=False)
+    account_root = fixture["tmp_path"] / "wechat_account_file"
+    owner_sha = fixture["resolver"].resolve(SUBSCRIPTION_ID, fixture["file_ref"])["owner_account_key_sha256"]
+    username_md5 = hashlib.md5(ROUTE_USERNAME.encode("utf-8")).hexdigest()
+    with sqlite3.connect(fixture["decrypted"] / "message" / "message_0.db") as conn:
+        create_time = int(conn.execute(f"SELECT create_time FROM [{_message_table(ROUTE_USERNAME)}] WHERE local_id=33").fetchone()[0])
+    month = datetime.fromtimestamp(create_time).strftime("%Y-%m")
+    rec_id = "a904aa0fb68e1255"
+    eb = b"\n\x10" + rec_id.encode("ascii") + b"\x1a\x010"
+    doc = fixture["document"]
+    _seed_local_rec_hardlink_db(
+        fixture["decrypted"],
+        username_md5,
+        month,
+        file_rows=[(_forwarded_test_digest(doc), 6, "sample.pdf", len(doc), eb)],
+    )
+    f_dir = account_root / "msg" / "attach" / username_md5 / month / "Rec" / rec_id / "F" / "0"
+    f_dir.mkdir(parents=True, exist_ok=True)
+    (f_dir / "sample.pdf").write_bytes(doc)
+    resolver = WechatAttachmentSourceResolver(
+        fixture["ledger"],
+        fixture["resolver"].authorizer.binding_document,
+        fixture["decrypted"],
+        account_root,
+        active_owner_account_key_sha256=owner_sha,
+    )
+    monkeypatch.setattr(server, "attachment_source_resolver", lambda _ledger: resolver)
+
+    dl = server.wechat_attachment_download(SUBSCRIPTION_ID, "", fixture["file_ref"], "rec-pdf")
+    assert dl["state"] == "VERIFIED"
+    assert dl["source_kind"] == "wechat_local_file"
+    assert Path(dl["local_path"]).read_bytes() == doc
+    visual = server.wechat_read_attachments(
+        SUBSCRIPTION_ID, [fixture["file_ref"]], pages={fixture["file_ref"]: [1]}, include_image_blocks=False,
+    )
+    assert Path(visual.structured_content["returned"][0]["rendered_path"]).is_file()
 
 
 def test_single_anchor_reads_two_way_context_without_mutating_ledger(

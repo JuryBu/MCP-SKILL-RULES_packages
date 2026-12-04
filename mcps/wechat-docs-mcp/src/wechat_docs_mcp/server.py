@@ -22,6 +22,7 @@ from .antigravity_wakes import AntigravityWakeNotifier, AntigravityWakeWorker
 from .attachment_reader import VisualAttachmentReader
 from .attachments import AttachmentRegistry
 from .context_attachments import ContextAttachmentResolver
+from .forwarded_exports import ForwardedExportMaterializer
 from .context_tokens import ContextTokenCodec
 from .db_observer import RouteBinding, resolve_owner_sender_username
 from .db_watcher import DbWatcher
@@ -210,6 +211,12 @@ class _LazyWechatAttachmentMaterializer:
         self.event_ledger = event_ledger
 
     def materialize(self, attachment: Mapping[str, Any], destination: Path) -> str:
+        if attachment.get("reference_kind") == "context_forwarded":
+            root = (os.environ.get("WECHAT_DOCS_MCP_FORWARDED_EXPORT_ROOT") or "").strip()
+            if root:
+                return ForwardedExportMaterializer(Path(root)).materialize(
+                    attachment, destination
+                )
         return attachment_source_resolver(self.event_ledger).materialize(
             attachment,
             destination,
@@ -861,7 +868,7 @@ def wechat_message_context_read(
 
     Default filters include phone-synced history without asserting its direction.
     An explicit direction filter is strict. Merged chat cards include a bounded
-    summary; embedded attachments are not direct download references.
+    summary and may issue signed references for verified child identities.
     Set latest without an anchor to read the latest source message and its
     preceding messages, even if the subscription has not received deliveries.
     """
@@ -1147,19 +1154,24 @@ def wechat_attachment_download(
     dedupe_key: str,
     destination_dir: str = "",
 ) -> dict[str, Any]:
-    """Materialize one precisely delivered attachment without overwriting existing files."""
+    """Materialize an original without overwriting files. A signed forwarded child uses an empty event_id."""
     event_ledger = ledger()
+    is_context_ref = attachment_ref.startswith("attctx_")
     return AttachmentRegistry(
         event_ledger,
         ATTACHMENT_INTAKE_ROOT,
         ATTACHMENT_UPLOAD_ROOT,
+        _LazyContextAttachmentResolver(event_ledger) if is_context_ref else None,
     ).download(
         subscription_id,
         event_id,
         attachment_ref,
         destination_dir,
         dedupe_key,
-        attachment_source_resolver(event_ledger),
+        (
+            _LazyWechatAttachmentMaterializer(event_ledger)
+            if is_context_ref else attachment_source_resolver(event_ledger)
+        ),
     )
 
 

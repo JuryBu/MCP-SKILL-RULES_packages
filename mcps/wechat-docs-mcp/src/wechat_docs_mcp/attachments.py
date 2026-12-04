@@ -14,10 +14,15 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
+from .forwarded_exports import FORWARDED_EXPORT_PREVIEW
 from .ledger import EventLedger, LedgerError, utc_now
 
 
 ATTACHMENT_MATERIALIZATION_TTL_SECONDS = 24 * 60 * 60
+
+
+def is_preview_source(source_kind: str | None) -> bool:
+    return source_kind in {"wechat_v2_image_preview", FORWARDED_EXPORT_PREVIEW}
 
 
 def _safe_file_name(value: str) -> str:
@@ -195,7 +200,9 @@ class AttachmentRegistry:
             )
         return {**dict(rows[0]), "payload": json.loads(rows[0]["payload_json"])}
 
-    def _verified_download(self, subscription_id: str, attachment_ref: str) -> dict[str, Any] | None:
+    def _verified_download(
+        self, subscription_id: str, attachment_ref: str, *, require_original: bool = False
+    ) -> dict[str, Any] | None:
         connection = self.ledger._connect()
         try:
             rows = connection.execute(
@@ -211,6 +218,8 @@ class AttachmentRegistry:
             connection.close()
         for row in rows:
             transfer = dict(row)
+            if require_original and is_preview_source(transfer.get("source_kind")):
+                continue
             local_path = transfer.get("local_path")
             if not isinstance(local_path, str):
                 continue
@@ -273,9 +282,14 @@ class AttachmentRegistry:
         subscription_id: str,
         attachment_ref: str,
         materializer: AttachmentMaterializer,
+        *,
+        require_forwarded_original: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         attachment = self.attachment_for_ref(subscription_id, attachment_ref)
-        existing = self._verified_download(subscription_id, attachment_ref)
+        is_forwarded = attachment.get("reference_kind") == "context_forwarded"
+        existing = self._verified_download(
+            subscription_id, attachment_ref, require_original=is_forwarded and require_forwarded_original
+        )
         if existing is not None:
             return attachment, existing
         destination = self._destination_directory(
@@ -284,6 +298,8 @@ class AttachmentRegistry:
             / hashlib.sha256(subscription_id.encode("utf-8")).hexdigest()[:16]
         )
         if attachment_ref.startswith("attctx_"):
+            if is_forwarded:
+                attachment["allow_forwarded_preview"] = not require_forwarded_original
             prepared = self._prepare_context_download(
                 subscription_id,
                 attachment,
@@ -312,6 +328,8 @@ class AttachmentRegistry:
         attachment: Mapping[str, Any],
         dedupe_key: str,
     ) -> dict[str, Any]:
+        if not dedupe_key.strip():
+            raise LedgerError("DEDUPE_KEY_REQUIRED", "dedupe_key 不能为空")
         attachment_ref = str(attachment["attachment_ref"])
         expected_md5 = str(attachment.get("content_md5") or "").strip().lower()
         if not re.fullmatch(r"[0-9a-f]{32}", expected_md5):
@@ -552,6 +570,18 @@ class AttachmentRegistry:
         dedupe_key: str,
         materializer: AttachmentMaterializer,
     ) -> dict[str, Any]:
+        if attachment_ref.startswith("attctx_"):
+            attachment = self.attachment_for_ref(subscription_id, attachment_ref)
+            if attachment.get("reference_kind") != "context_forwarded" or event_id != "":
+                raise LedgerError(
+                    "ATTACHMENT_FORWARDED_DOWNLOAD_SCOPE",
+                    "仅转发卡子项可用历史引用下载，请将 event_id 留空",
+                )
+            directory = self._destination_directory(destination_dir or None)
+            prepared = self._prepare_context_download(subscription_id, attachment, dedupe_key)
+            return self._materialize_prepared_attachment(
+                attachment, prepared, directory, materializer
+            )
         attachment = self._attachment_for_delivery(subscription_id, event_id, attachment_ref)
         prepared = self.prepare_download(
             subscription_id,
@@ -580,7 +610,7 @@ class AttachmentRegistry:
             if not partial.is_file():
                 raise LedgerError("ATTACHMENT_NOT_MATERIALIZED", "底层适配器没有产生附件实体")
             actual_size = partial.stat().st_size
-            is_preview = source_kind == "wechat_v2_image_preview"
+            is_preview = is_preview_source(source_kind)
             expected_size = attachment.get("byte_count")
             if not is_preview and expected_size is not None and int(expected_size) != actual_size:
                 raise LedgerError("ATTACHMENT_SIZE_MISMATCH", "附件字节数与消息元数据不一致")
@@ -589,7 +619,9 @@ class AttachmentRegistry:
                 raise LedgerError("ATTACHMENT_MD5_MISMATCH", "附件 MD5 与消息元数据不一致")
             inspected = inspect_file(partial)
             name = str(attachment.get("file_name") or prepared["file_name"])
-            if not Path(name).suffix and inspected["suffix"]:
+            if attachment.get("reference_kind") == "context_forwarded" and attachment["kind"] == "image":
+                name = f"{Path(name).stem}{'-preview' if is_preview else ''}{inspected['suffix']}"
+            elif not Path(name).suffix and inspected["suffix"]:
                 name += inspected["suffix"]
             final_path = self._copy_without_overwrite(partial, directory, name)
             return self.record_downloaded(
@@ -628,7 +660,7 @@ class AttachmentRegistry:
         size = materialized.stat().st_size
         digest = _sha256(materialized)
         inspected = inspect_file(materialized)
-        is_preview = source_kind == "wechat_v2_image_preview"
+        is_preview = is_preview_source(source_kind)
         failure: LedgerError | None = None
         with self.ledger._transaction() as connection:
             transfer = connection.execute(

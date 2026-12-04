@@ -41,7 +41,11 @@
 | 附件 | `wechat_attachment_*`、`wechat_read_attachments`、`wechat_read_image`、`wechat_capture_visible_image_preview` | 精确下载、图片/PDF/Office 可视读取、人工辅助视窗预览、上传草稿、受控执行与数据库确认 |
 | 腾讯文档 | `tdocs_*`、`tdocs_monitor_*` | 高频读、官方完整能力入口、allowlist 监视、M:N 批次投递与精确 ACK |
 
-上下文按源记录的发送时间排列，同秒用本地消息编号固定次序；编号同时限制续读使用的源快照，不能当发送时间。默认能看到已识别的手机同步历史，方向不能判定时仍为 `unknown`；显式填方向就严格筛选。这不产生新投递或提醒。合并转发返回有数量和字符预算的条目，区分文字、原显示时间、发送者及附件清单；内嵌附件没有经过源实体校验，不签发下载引用。旧版续读游标若使用不同的排序，应从同一锚点重新读取第一页。
+上下文按源记录的发送时间排列，同秒用本地消息编号固定次序；编号同时限制续读使用的源快照，不能当发送时间。默认能看到已识别的手机同步历史，方向不能判定时仍为 `unknown`；显式填方向就严格筛选。这不产生新投递或提醒。旧版续读游标若使用不同的排序，应从同一锚点重新读取第一页。
+
+合并转发摘要按既有条目和字符预算展开。能从源卡唯一核对 MD5、大小的图片或普通文件会得到 `attctx_` 引用。它只绑定当前订阅、父卡和卡内序号路径；签发引用不代表文件已找到。用 `wechat_read_image` 或 `wechat_read_attachments` 读取，用 `wechat_attachment_download(event_id="")` 下载原件。仅有校验通过的缩略图时，`auto` 可返回 `quality=preview`；`original` 模式和下载不会用预览代替原件。其它媒体和元数据不足的条目只列摘要。
+
+转发子项默认复用本机微信已缓存的 `Rec` 附件（经现有本地只读解密与 MD5/大小校验链路，仅使用本机已缓存账号密钥，不自动打开微信客户端，也不访问转发卡中的外部链接）；本机尚未缓存时会明确报错。可选地，维护者也可通过 `WECHAT_DOCS_MCP_FORWARDED_EXPORT_ROOT` 指定已获准明文导出目录（`<owner_account_key_sha256>/<route_identity_sha256>/<kind>-<md5>-<byte_count>`）。旧的普通消息附件入口不变。
 
 腾讯文档的 `tdocs_list_nodes` 用 `space_id` 选空间；只在令牌能看见唯一、完整的空间时可省略，旧 `parent_id/page` 用法不变。`tdocs_search` 保留 `pattern/page`，续读可把官方返回的 `next`（数字或数字字符串）直接传为 `offset`。默认按标题搜索，也包括令牌可见的个人文档；只查空间时传 `only_space=true`，会员允许时可显式搜正文。
 

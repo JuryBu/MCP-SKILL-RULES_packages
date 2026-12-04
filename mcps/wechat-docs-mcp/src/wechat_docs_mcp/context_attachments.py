@@ -8,11 +8,13 @@ from typing import Any
 
 from .context_tokens import ContextTokenCodec
 from .db_observer import RouteBinding
+from .forwarded_record import forwarded_media_at, valid_forwarded_item_path
 from .ledger import EventLedger, LedgerError
 from .message_context import ContextRouteAuthorizer, ContextRouteScope
 
 
 _MD5_PATTERN = re.compile(r"[0-9a-f]{32}")
+_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 _SUPPORTED_KINDS = {"file", "image", "sticker"}
 
 
@@ -89,17 +91,40 @@ class ContextAttachmentResolver:
         content_md5 = str(payload.get("content_md5") or "").strip().casefold()
         if not server_id or kind not in _SUPPORTED_KINDS or not _MD5_PATTERN.fullmatch(content_md5):
             raise LedgerError("ATTCTX_TOKEN_INVALID", "attctx 消息身份或附件元数据无效")
+        if local_id > cutoff_local_id:
+            raise LedgerError("ATTCTX_TOKEN_INVALID", "attctx 消息超出签发时的源快照")
+        is_forwarded = "forwarded_item_path" in payload or "forwarded_source_sha256" in payload
+        if is_forwarded:
+            item_path = payload.get("forwarded_item_path")
+            source_sha256 = payload.get("forwarded_source_sha256")
+            if (
+                not isinstance(item_path, list)
+                or not valid_forwarded_item_path(item_path)
+                or not isinstance(source_sha256, str)
+                or not _SHA256_PATTERN.fullmatch(source_sha256)
+                or kind not in {"image", "file"}
+            ):
+                raise LedgerError("ATTCTX_TOKEN_INVALID", "转发附件的子项路径或来源无效")
         current_max_local_id = scope.observer.max_local_id(scope.binding)
         if current_max_local_id < cutoff_local_id:
             raise LedgerError(
                 "ATTCTX_SOURCE_CUTOFF_DRIFT",
                 "当前 route 源快照早于 attctx 签发时的 cutoff",
             )
-        rows = scope.observer.read_route_messages(
-            scope.binding,
-            minimum_local_id=local_id,
-            maximum_local_id=local_id,
-        )
+        if is_forwarded:
+            rows = scope.observer.read_route_message_window(
+                scope.binding,
+                local_id,
+                maximum_local_id=cutoff_local_id,
+                rows_before=0,
+                rows_after=0,
+            )
+        else:
+            rows = scope.observer.read_route_messages(
+                scope.binding,
+                minimum_local_id=local_id,
+                maximum_local_id=local_id,
+            )
         matches = [
             row
             for row in rows
@@ -111,6 +136,42 @@ class ContextAttachmentResolver:
                 "无法在授权 route 中唯一定位 attctx 源消息",
             )
         observation = matches[0]
+        if is_forwarded:
+            if (
+                observation.event_type != "app"
+                or observation.forwarded_markup is None
+                or not hmac.compare_digest(observation.forwarded_source_sha256 or "", source_sha256)
+            ):
+                raise LedgerError("ATTCTX_SOURCE_DRIFT", "原始转发卡已变更或不再可读")
+            media = forwarded_media_at(observation.forwarded_markup, item_path)
+            if (
+                media is None
+                or media.kind != kind
+                or media.byte_count != byte_count
+                or not hmac.compare_digest(media.content_md5, content_md5)
+            ):
+                raise LedgerError("ATTCTX_SOURCE_DRIFT", "转发卡中的附件身份不再匹配")
+            return {
+                "attachment_ref": attachment_ref,
+                "reference_kind": "context_forwarded",
+                "event_id": None,
+                "route_id": scope.subscription["route_id"],
+                "kind": kind,
+                "local_id": local_id,
+                "server_id": server_id,
+                "file_name": media.file_name,
+                "byte_count": byte_count,
+                "content_md5": content_md5,
+                "preview_md5": media.preview_md5,
+                "preview_byte_count": media.preview_byte_count,
+                "forwarded_item_path": item_path,
+                "owner_account_key_sha256": scope.verified_route.owner_account_key_sha256,
+                "route_identity_sha256": scope.verified_route.identity_sha256,
+                "created_at": observation.occurred_at,
+                "observed_at": None,
+                "source_fingerprint": observation.source_fingerprint,
+                "source_cutoff_local_id": cutoff_local_id,
+            }
         source_md5 = str(observation.payload.get("attachment_md5") or "").strip().casefold()
         try:
             source_size = int(observation.payload.get("attachment_size"))

@@ -657,9 +657,403 @@ class WechatAttachmentSourceResolver:
             os.fsync(stream.fileno())
         return source_kind
 
+    @staticmethod
+    def _extract_rec_location(extra_buffer: bytes | None) -> tuple[str | None, str | None]:
+        if not extra_buffer:
+            return None, None
+        rec_id: str | None = None
+        sub_dir: str | None = None
+        index = 0
+        length = len(extra_buffer)
+        while index < length:
+            tag = extra_buffer[index]
+            index += 1
+            wire = tag & 0x07
+            field_number = tag >> 3
+            if wire == 2:
+                shift = 0
+                value_len = 0
+                while index < length:
+                    byte = extra_buffer[index]
+                    index += 1
+                    value_len |= (byte & 0x7F) << shift
+                    if not (byte & 0x80):
+                        break
+                    shift += 7
+                chunk = extra_buffer[index : index + value_len]
+                index += value_len
+                if field_number == 1 and re.fullmatch(rb"[0-9a-f]{16}", chunk):
+                    rec_id = chunk.decode("ascii")
+                elif field_number == 3 and re.fullmatch(rb"[A-Za-z0-9_-]{1,32}", chunk):
+                    sub_dir = chunk.decode("ascii")
+            elif wire == 0:
+                while index < length and (extra_buffer[index] & 0x80):
+                    index += 1
+                index += 1
+            elif wire == 5:
+                index += 4
+            elif wire == 1:
+                index += 8
+            else:
+                break
+        if rec_id is None:
+            match = re.search(rb"(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])", extra_buffer)
+            if match:
+                rec_id = match.group(0).decode("ascii")
+        return rec_id, sub_dir
+
+    @staticmethod
+    def _safe_resolved_file(candidate: Path, allowed_root: Path) -> Path | None:
+        try:
+            if not candidate.is_file():
+                return None
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(allowed_root.resolve())
+        except (OSError, ValueError):
+            return None
+        return resolved
+
+    def _decrypt_cached_image_bytes(
+        self,
+        data: bytes,
+        owner_account_key_sha256: str,
+        expected_size: int,
+        content_md5: str,
+    ) -> bytes | None:
+        if len(data) > MAX_ATTACHMENT_BYTES + 64:
+            return None
+        if len(data) >= 31 and data[:6] == b"\x07\x08V2\x08\x07":
+            try:
+                material = self.image_key_manager.resolve(
+                    owner_account_key_sha256,
+                    validate=lambda candidate: self._validated_material(
+                        candidate,
+                        data,
+                        expected_size,
+                        content_md5,
+                    ),
+                    resolve_scanned_aes=lambda _aes_key: None,
+                    validated_content_md5=content_md5,
+                    allow_scan=False,
+                    scan_timeout_seconds=0,
+                )
+                decrypted = self._decrypt_v2_image(data, material.aes_key, material.xor_key)
+            except LedgerError:
+                return None
+            if len(decrypted) == expected_size and hashlib.md5(decrypted).hexdigest() == content_md5:
+                return decrypted
+            return None
+        if (
+            len(data) == expected_size
+            and hashlib.md5(data).hexdigest() == content_md5
+            and (
+                data.startswith(b"\xff\xd8\xff")
+                or data.startswith(b"\x89PNG\r\n\x1a\n")
+                or data.startswith((b"GIF87a", b"GIF89a", b"RIFF", b"wxgf"))
+            )
+        ):
+            return data
+        return None
+
+    def _query_forwarded_hardlink_rows(
+        self,
+        table: str,
+        hardlink_type: int,
+        username_md5: str,
+        content_md5: str,
+        byte_count: int,
+        parent_month: str,
+    ) -> list[tuple[str, str, bytes | None]]:
+        database = self.decrypted_dir / "hardlink" / "hardlink.db"
+        if not database.is_file():
+            return []
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = sqlite3.connect(
+                f"{database.resolve().as_uri()}?mode=ro", uri=True, timeout=0.1
+            )
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                f"""
+                SELECT h.file_name, d2.username AS dir2_name, h.extra_buffer
+                FROM {table} AS h
+                JOIN dir2id AS d1 ON d1.rowid = h.dir1
+                JOIN dir2id AS d2 ON d2.rowid = h.dir2
+                WHERE h.type = ?
+                  AND d1.username = ?
+                  AND lower(h.md5) = ?
+                  AND h.file_size = ?
+                """,
+                (hardlink_type, username_md5, content_md5, byte_count),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        finally:
+            if connection is not None:
+                connection.close()
+        ordered = [
+            (str(row["file_name"]), str(row["dir2_name"]), row["extra_buffer"])
+            for row in rows
+            if row["file_name"] and row["dir2_name"]
+        ]
+        ordered.sort(key=lambda item: (0 if item[1] == parent_month else 1, item[1], item[0]))
+        return ordered
+
+    def _materialize_forwarded_image(
+        self,
+        attachment: Mapping[str, Any],
+        username: str,
+        owner_account_key_sha256: str,
+        create_time: int,
+        destination: Path,
+    ) -> str:
+        content_md5 = str(attachment.get("content_md5") or "").strip().lower()
+        try:
+            expected_size = int(attachment.get("byte_count") or 0)
+        except (TypeError, ValueError):
+            expected_size = 0
+        if not re.fullmatch(r"[0-9a-f]{32}", content_md5) or expected_size <= 0:
+            raise LedgerError("ATTACHMENT_FORWARDED_METADATA", "转发图片缺少有效 MD5 或字节数")
+        username_md5 = hashlib.md5(username.encode("utf-8")).hexdigest()
+        parent_month = datetime.fromtimestamp(create_time).strftime("%Y-%m")
+        route_attach_root = self.account_root / "msg" / "attach" / username_md5
+        orig_rows = self._query_forwarded_hardlink_rows(
+            "image_hardlink_info_v4",
+            4,
+            username_md5,
+            content_md5,
+            expected_size,
+            parent_month,
+        )
+        preview_candidates: list[Path] = []
+        for file_name, dir2_name, extra_buffer in orig_rows:
+            rec_id, _ = self._extract_rec_location(extra_buffer)
+            if not rec_id:
+                continue
+            try:
+                safe_name = _safe_file_name(file_name)
+                safe_month = _safe_file_name(dir2_name)
+            except LedgerError:
+                continue
+            img_dir = route_attach_root / safe_month / "Rec" / rec_id / "Img"
+            orig_path = self._safe_resolved_file(img_dir / safe_name, route_attach_root)
+            if orig_path is not None:
+                decrypted = self._decrypt_cached_image_bytes(
+                    orig_path.read_bytes(),
+                    owner_account_key_sha256,
+                    expected_size,
+                    content_md5,
+                )
+                if decrypted is not None:
+                    with destination.open("xb") as stream:
+                        stream.write(decrypted)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    return "wechat_v2_image_dat"
+            thumb_sibling = self._safe_resolved_file(
+                img_dir / f"{safe_name}_t",
+                route_attach_root,
+            )
+            if thumb_sibling is not None:
+                preview_candidates.append(thumb_sibling)
+
+        preview_md5 = str(attachment.get("preview_md5") or "").strip().lower()
+        try:
+            preview_size = int(attachment.get("preview_byte_count") or 0)
+        except (TypeError, ValueError):
+            preview_size = 0
+        if (
+            attachment.get("allow_forwarded_preview")
+            and re.fullmatch(r"[0-9a-f]{32}", preview_md5)
+            and preview_size > 0
+        ):
+            thumb_rows = self._query_forwarded_hardlink_rows(
+                "image_hardlink_info_v4",
+                4,
+                username_md5,
+                preview_md5,
+                preview_size,
+                parent_month,
+            )
+            for file_name, dir2_name, extra_buffer in thumb_rows:
+                rec_id, _ = self._extract_rec_location(extra_buffer)
+                if not rec_id:
+                    continue
+                try:
+                    safe_name = _safe_file_name(file_name)
+                    safe_month = _safe_file_name(dir2_name)
+                except LedgerError:
+                    continue
+                cand = self._safe_resolved_file(
+                    route_attach_root / safe_month / "Rec" / rec_id / "Img" / safe_name,
+                    route_attach_root,
+                )
+                if cand is not None and cand not in preview_candidates:
+                    preview_candidates.append(cand)
+            for thumb_path in preview_candidates:
+                decrypted = self._decrypt_cached_image_bytes(
+                    thumb_path.read_bytes(),
+                    owner_account_key_sha256,
+                    preview_size,
+                    preview_md5,
+                )
+                if decrypted is not None:
+                    with destination.open("xb") as stream:
+                        stream.write(decrypted)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    return "wechat_v2_image_preview"
+        raise LedgerError(
+            "ATTACHMENT_FORWARDED_NOT_CACHED",
+            "转发卡内的图片当前尚未在本机微信缓存（不自动打开微信或联网下载）",
+        )
+
+    def _materialize_forwarded_file(
+        self,
+        attachment: Mapping[str, Any],
+        username: str,
+        create_time: int,
+        destination: Path,
+    ) -> str:
+        content_md5 = str(attachment.get("content_md5") or "").strip().lower()
+        try:
+            expected_size = int(attachment.get("byte_count") or 0)
+        except (TypeError, ValueError):
+            expected_size = 0
+        if not re.fullmatch(r"[0-9a-f]{32}", content_md5) or expected_size <= 0:
+            raise LedgerError("ATTACHMENT_FORWARDED_METADATA", "转发文件缺少有效 MD5 或字节数")
+        if expected_size > MAX_ATTACHMENT_BYTES:
+            raise LedgerError("ATTACHMENT_TOO_LARGE", "转发文件超过允许读取上限")
+        username_md5 = hashlib.md5(username.encode("utf-8")).hexdigest()
+        parent_month = datetime.fromtimestamp(create_time).strftime("%Y-%m")
+        route_attach_root = self.account_root / "msg" / "attach" / username_md5
+        candidates: list[Path] = []
+        rec_rows = self._query_forwarded_hardlink_rows(
+            "file_hardlink_info_v4",
+            6,
+            username_md5,
+            content_md5,
+            expected_size,
+            parent_month,
+        )
+        for file_name, dir2_name, extra_buffer in rec_rows:
+            rec_id, sub_dir = self._extract_rec_location(extra_buffer)
+            if not rec_id:
+                continue
+            try:
+                safe_name = _safe_file_name(file_name)
+                safe_month = _safe_file_name(dir2_name)
+            except LedgerError:
+                continue
+            f_dir = route_attach_root / safe_month / "Rec" / rec_id / "F"
+            rel_candidates = [f_dir / sub_dir / safe_name] if sub_dir else []
+            rel_candidates.append(f_dir / safe_name)
+            for cand in rel_candidates:
+                resolved = self._safe_resolved_file(cand, route_attach_root)
+                if resolved is not None and resolved not in candidates:
+                    candidates.append(resolved)
+
+        # Fallback: same-account downloaded copy under msg/file/<month>/<file_name> with exact MD5+size
+        database = self.decrypted_dir / "hardlink" / "hardlink.db"
+        if not candidates and database.is_file():
+            file_root = self.account_root / "msg" / "file"
+            connection: sqlite3.Connection | None = None
+            try:
+                connection = sqlite3.connect(
+                    f"{database.resolve().as_uri()}?mode=ro", uri=True, timeout=0.1
+                )
+                connection.row_factory = sqlite3.Row
+                rows = connection.execute(
+                    """
+                    SELECT h.file_name, d2.username AS dir2_name
+                    FROM file_hardlink_info_v4 AS h
+                    LEFT JOIN dir2id AS d2 ON d2.rowid = h.dir2
+                    WHERE lower(h.md5) = ? AND h.file_size = ?
+                    """,
+                    (content_md5, expected_size),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+            finally:
+                if connection is not None:
+                    connection.close()
+            for row in rows:
+                try:
+                    safe_name = _safe_file_name(str(row["file_name"]))
+                except LedgerError:
+                    continue
+                months = [str(row["dir2_name"])] if row["dir2_name"] else []
+                if parent_month not in months:
+                    months.append(parent_month)
+                for month in months:
+                    try:
+                        safe_month = _safe_file_name(month)
+                    except LedgerError:
+                        continue
+                    resolved = self._safe_resolved_file(
+                        file_root / safe_month / safe_name,
+                        file_root,
+                    )
+                    if resolved is not None and resolved not in candidates:
+                        candidates.append(resolved)
+
+        for source in candidates:
+            try:
+                if source.stat().st_size != expected_size:
+                    continue
+            except OSError:
+                continue
+            if _md5(source) != content_md5:
+                continue
+            digest = hashlib.md5()
+            copied = 0
+            with source.open("rb") as input_stream, destination.open("xb") as output_stream:
+                while chunk := input_stream.read(1024 * 1024):
+                    copied += len(chunk)
+                    if copied > expected_size:
+                        raise LedgerError("ATTACHMENT_SIZE_MISMATCH", "转发文件在读取过程中大小变化")
+                    digest.update(chunk)
+                    output_stream.write(chunk)
+                output_stream.flush()
+                os.fsync(output_stream.fileno())
+            if copied != expected_size or digest.hexdigest() != content_md5:
+                raise LedgerError("ATTACHMENT_MD5_MISMATCH", "转发文件未通过字节数或 MD5 校验")
+            return "wechat_local_file"
+        raise LedgerError(
+            "ATTACHMENT_FORWARDED_NOT_CACHED",
+            "转发卡内的文件当前尚未在本机微信缓存（不自动打开微信或联网下载）",
+        )
+
+    def _materialize_forwarded(
+        self,
+        attachment: Mapping[str, Any],
+        destination: Path,
+    ) -> str:
+        username, owner_account_key_sha256 = self._verified_identity(attachment)
+        _root, create_time = self._message_content(attachment)
+        kind = str(attachment.get("kind") or "")
+        if kind == "image":
+            return self._materialize_forwarded_image(
+                attachment,
+                username,
+                owner_account_key_sha256,
+                create_time,
+                destination,
+            )
+        if kind == "file":
+            return self._materialize_forwarded_file(
+                attachment,
+                username,
+                create_time,
+                destination,
+            )
+        raise LedgerError("ATTACHMENT_KIND_UNSUPPORTED", f"不支持的转发附件类型：{kind}")
+
     def materialize(self, attachment: Mapping[str, Any], destination: Path) -> str:
         if destination.exists():
             raise LedgerError("ATTACHMENT_PARTIAL_EXISTS", "临时附件路径已存在")
+        if attachment.get("reference_kind") == "context_forwarded":
+            return self._materialize_forwarded(attachment, destination)
         root, create_time = self._message_content(attachment)
         kind = str(attachment["kind"])
         if kind == "file":

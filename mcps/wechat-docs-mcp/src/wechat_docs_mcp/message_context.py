@@ -12,7 +12,7 @@ from typing import Any
 
 from .context_tokens import ContextTokenCodec
 from .db_observer import DbObserver, Observation, RouteBinding
-from .forwarded_record import MAX_RECORD_PAGE_ITEMS, summarize_forwarded_record
+from .forwarded_record import MAX_RECORD_PAGE_ITEMS, ForwardedMedia, summarize_forwarded_record
 from .ledger import EventLedger, LedgerError
 from .route_verifier import PrivateBindingRouteVerifier, RouteVerificationError, VerifiedRoute
 from .subscription_policy import (
@@ -596,6 +596,39 @@ class MessageContextReader:
         )
         return summary
 
+    def _forwarded_attachment_summary(
+        self,
+        scope: ContextRouteScope,
+        observation: Observation,
+        cutoff_local_id: int,
+        path: tuple[int, ...],
+        media: ForwardedMedia,
+    ) -> dict[str, Any]:
+        identity = self._observation_identity(observation)
+        if identity.local_id < 1 or not identity.server_id or identity.server_id == "0":
+            return {"state": "not_located"}
+        return {
+            "state": "reference_ready_not_materialized",
+            "attachment_ref_kind": "context_forwarded",
+            "item_path": list(path),
+            "byte_count": media.byte_count,
+            "preview_declared": bool(media.preview_md5),
+            "attachment_ref": self.token_codec.encode_attachment_ref(
+                {
+                    **self._token_scope(scope),
+                    "local_id": identity.local_id,
+                    "server_id": identity.server_id,
+                    "kind": media.kind,
+                    "content_md5": media.content_md5,
+                    "byte_count": media.byte_count,
+                    "source_cutoff_local_id": cutoff_local_id,
+                    "forwarded_item_path": list(path),
+                    "forwarded_source_sha256": observation.forwarded_source_sha256,
+                },
+                ttl_seconds=self.attachment_ref_ttl_seconds,
+            ),
+        }
+
     def _message_item(
         self,
         scope: ContextRouteScope,
@@ -907,10 +940,13 @@ class MessageContextReader:
                         observation.forwarded_markup,
                         item_limit=MAX_RECORD_PAGE_ITEMS - used_record_items,
                         character_limit=max_chars - used_chars,
+                        summarize_attachment=lambda path, media: self._forwarded_attachment_summary(
+                            scope, observation, cutoff_local_id, path, media
+                        ),
                     )
                 item["forwarded_record"] = record
                 used_chars += record_chars
-                used_record_items += len(record["items"])
+                used_record_items += record.get("returned_item_count", 0)
             returned.append(item)
             if fragment_end < len(text):
                 next_offset = selected_index

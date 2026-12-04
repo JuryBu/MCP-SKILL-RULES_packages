@@ -22,6 +22,7 @@ from .attachments import (
     AttachmentMaterializer,
     AttachmentRegistry,
     _sha256,
+    is_preview_source,
 )
 from .ledger import LedgerError
 from .office_converter import DERIVED_CACHE_TTL_SECONDS, LocalOfficeConverter
@@ -256,6 +257,8 @@ class VisualAttachmentReader:
         attachment_refs: list[str],
         pages: dict[str, list[int]],
         page_ranges: dict[str, list[str]],
+        *,
+        require_forwarded_original: bool = False,
     ) -> tuple[list[VisualUnit], list[dict[str, Any]]]:
         if not attachment_refs:
             raise LedgerError("ATTACHMENT_REFS_REQUIRED", "attachment_refs 不能为空")
@@ -268,7 +271,10 @@ class VisualAttachmentReader:
         originals: list[dict[str, Any]] = []
         for attachment_ref in attachment_refs:
             attachment, transfer = self.registry.ensure_downloaded(
-                subscription_id, attachment_ref, self.materializer
+                subscription_id,
+                attachment_ref,
+                self.materializer,
+                require_forwarded_original=require_forwarded_original,
             )
             source_path = _checked_visual_path(
                 Path(str(transfer["local_path"])), self.registry.intake_root
@@ -288,10 +294,10 @@ class VisualAttachmentReader:
                 "local_path": str(source_path),
                 "quality": (
                     "preview"
-                    if transfer.get("source_kind") == "wechat_v2_image_preview"
+                    if is_preview_source(transfer.get("source_kind"))
                     else "original"
                 ),
-                "matches_event_original": transfer.get("source_kind") != "wechat_v2_image_preview",
+                "matches_event_original": not is_preview_source(transfer.get("source_kind")),
                 "event_original_byte_count": attachment.get("byte_count"),
                 "event_original_md5": attachment.get("content_md5"),
             }
@@ -674,7 +680,11 @@ class VisualAttachmentReader:
         page_map = pages or {}
         range_map = page_ranges or {}
         units, originals = self._units(
-            subscription_id, attachment_refs, page_map, range_map
+            subscription_id,
+            attachment_refs,
+            page_map,
+            range_map,
+            require_forwarded_original=mode == "original",
         )
         fingerprint_input = {
             "subscription_id": subscription_id,
