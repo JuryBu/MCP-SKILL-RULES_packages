@@ -829,19 +829,44 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
         ["timer", timerProvider],
       ]);
 
-      const principalForOwner = ownerIdentity => {
+      const matchPrincipalForOwner = (principal, ownerIdentity) => {
+        if (!principal) return null;
+        if (!principal.caller_scope) {
+          return identityKey(principal.identity) === identityKey(ownerIdentity) ? principal : null;
+        }
+        if (principal.caller_scope.machine_id === ownerIdentity.machine_id
+          && principal.caller_scope.host === ownerIdentity.host
+          && principal.caller_scope.surface === ownerIdentity.surface) {
+          return { ...principal, identity: normalizeIdentity(ownerIdentity) };
+        }
+        return null;
+      };
+
+      const isEventAuthorizedPrincipal = principalId =>
+        typeof principalId === "string" && eventConfiguration.principalIds.includes(principalId);
+
+      const principalForOwner = (ownerIdentity, options = {}) => {
+        const hasExplicitPrincipal = Boolean(options && (Object.hasOwn(options, "principal") || Object.hasOwn(options, "principalId")));
+        const explicitId = options?.principal?.id ?? options?.principalId ?? null;
+        if (explicitId !== null) {
+          if (!isEventAuthorizedPrincipal(explicitId)) return null;
+          const configured = configuration.principals.find(p => p.id === explicitId);
+          return matchPrincipalForOwner(configured, ownerIdentity);
+        }
+        if (hasExplicitPrincipal && options?.principal !== undefined) return null;
+        const authorizedPrincipals = configuration.principals.filter(p => isEventAuthorizedPrincipal(p.id));
         const key = identityKey(ownerIdentity);
-        const exact = configuration.principals.find(p => !p.caller_scope && identityKey(p.identity) === key);
+        const exact = authorizedPrincipals.find(p => !p.caller_scope && identityKey(p.identity) === key);
         if (exact) return exact;
-        const scoped = configuration.principals.find(p => p.caller_scope
+        const scoped = authorizedPrincipals.find(p => p.caller_scope
           && p.caller_scope.machine_id === ownerIdentity.machine_id
           && p.caller_scope.host === ownerIdentity.host
           && p.caller_scope.surface === ownerIdentity.surface);
         return scoped ? { ...scoped, identity: normalizeIdentity(ownerIdentity) } : null;
       };
 
-      const resolveEventTargets = (caller, rawTargets) => {
-        const ownerPrincipal = principalForOwner(caller);
+      const resolveEventTargets = (caller, rawTargets, options = {}) => {
+        const ownerPrincipal = principalForOwner(caller, options);
         if (!ownerPrincipal) throw new CoreError("forbidden", "当前对话未获事件订阅授权");
         const resolved = [];
         const seen = new Set();
@@ -911,9 +936,9 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
         return resolved;
       };
 
-      const verifyEventTargetPermission = (ownerIdentity, target) => {
-        const ownerPrincipal = principalForOwner(ownerIdentity);
-        if (!ownerPrincipal || !eventConfiguration.principalIds.includes(ownerPrincipal.id)) return false;
+      const verifyEventTargetPermission = (ownerIdentity, target, options = {}) => {
+        const ownerPrincipal = principalForOwner(ownerIdentity, options);
+        if (!ownerPrincipal || !isEventAuthorizedPrincipal(ownerPrincipal.id)) return false;
         if (target?.kind === "board") {
           return Boolean(boardRuntime) && core.canUseBoardTool(ownerPrincipal.id);
         }
@@ -930,10 +955,13 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
         return false;
       };
 
-      const verifyEventEmitterPermission = ({ caller }) => {
+      const verifyEventEmitterPermission = ({ caller, context }) => {
         if (!caller || caller.machine_id !== localMachineId) return false;
-        const emitterPrincipal = principalForOwner(caller);
-        return Boolean(emitterPrincipal && eventConfiguration.principalIds.includes(emitterPrincipal.id));
+        const options = context && Object.hasOwn(context, "principal")
+          ? { principal: context.principal, principalId: context.principal?.id ?? null }
+          : {};
+        const emitterPrincipal = principalForOwner(caller, options);
+        return Boolean(emitterPrincipal && isEventAuthorizedPrincipal(emitterPrincipal.id));
       };
 
       eventHub = new EventHub({

@@ -567,7 +567,8 @@ test("U2: send_message 短文原样保留、长文默认精简预览与 status_h
         verbose_receipt: invalidVerbose,
       },
     });
-    assert.equal(rejected.isError, true);
+    assert.equal(rejected.isError, false);
+    assert.equal(rejected.structuredContent.ok, false);
     assert.equal(rejected.structuredContent.error.code, "invalid_input");
   }
 
@@ -582,9 +583,10 @@ test("U2: send_message 短文原样保留、长文默认精简预览与 status_h
       expires_at: "2030-01-01T00:00:00.000Z",
     },
   });
-  assert.equal(conflict.isError, true);
+  assert.equal(conflict.isError, false);
+  assert.equal(conflict.structuredContent.ok, false);
   assert.equal(conflict.structuredContent.error.code, "dedupe_conflict");
-  assert.match(conflict.content[0].text, /去重键与已有消息参数不一致/);
+  assert.match(conflict.content[0].text, /同一去重键下的原请求不一致/);
   assert.match(conflict.content[0].text, /dedupe_conflict/);
 });
 
@@ -1017,7 +1019,8 @@ test("U5: 省略 expires_at/dedupe_key 自动去重与 24h 过期、deliveries_t
       name: "communication_send_message",
       arguments: { caller: sourceIdentity, origin, target, text: "非法参数测试", ...badPatch },
     });
-    assert.equal(rejected.isError, true);
+    assert.equal(rejected.isError, false);
+    assert.equal(rejected.structuredContent.ok, false);
     assert.equal(rejected.structuredContent.error.code, "invalid_input");
   }
 

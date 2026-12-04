@@ -2,6 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { isMcpToolFailure } from "./mcp-result.mjs";
 import { startLiveFromConfig } from "../src/live-runtime.mjs";
 import { AntigravityDeliveryAdapter } from "../src/adapters/antigravity.mjs";
 import { AntigravityLsTransport } from "../src/transports/antigravity-ls.mjs";
@@ -43,7 +44,7 @@ try {
   await client.connect(new StreamableHTTPClientTransport(new URL(runtime.url), { requestInit: { headers: { Authorization: `Bearer ${principal.token}` } } }));
   async function call(name, input) {
     const response = await client.callTool({ name, arguments: input }, undefined, { timeout: 55000 });
-    if (response.isError) throw new Error("核心工具调用失败");
+    if (isMcpToolFailure(response)) throw new Error("核心工具调用失败");
     return response.structuredContent;
   }
   const resolved = await call("communication_resolve_target", { caller: principal.identity, binding_id: request.input.target.binding_id });

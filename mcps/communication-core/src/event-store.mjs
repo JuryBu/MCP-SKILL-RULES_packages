@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS event_subscriptions (
   subscription_id TEXT PRIMARY KEY,
   owner_key TEXT NOT NULL,
   owner_json TEXT NOT NULL CHECK (json_valid(owner_json)),
+  owner_principal_id TEXT,
   alias TEXT NOT NULL,
   alias_key TEXT NOT NULL,
   note TEXT NOT NULL DEFAULT '',
@@ -240,7 +241,13 @@ export class EventStore {
     this.#write = transaction;
     this.#now = now;
     this.#maxPending = requireInteger(maxPendingPerSub, "每订阅待发上限", 1, 256);
-    this.#write(() => this.#database.exec(SCHEMA));
+    this.#write(() => {
+      this.#database.exec(SCHEMA);
+      const columns = this.#database.prepare("PRAGMA table_info(event_subscriptions)").all();
+      if (!columns.some(column => column.name === "owner_principal_id")) {
+        this.#database.exec("ALTER TABLE event_subscriptions ADD COLUMN owner_principal_id TEXT");
+      }
+    });
   }
 
   #sql(sql) {
@@ -268,6 +275,7 @@ export class EventStore {
   createSubscription(input) {
     const owner = normalizeIdentity(input.owner);
     const ownerKey = identityKey(owner);
+    const ownerPrincipalId = input.ownerPrincipalId == null ? null : shortText(input.ownerPrincipalId, "订阅主体标识", 128);
     const dedupeKey = input.dedupeKey == null ? null : shortText(input.dedupeKey, "订阅去重键", 192);
     return this.#write(() => {
       const duplicate = this.getByDedupeKey(ownerKey, dedupeKey);
@@ -282,11 +290,11 @@ export class EventStore {
       const sourceKey = shortText(input.sourceKey, "事件源归并键", 4096);
       const current = this.#now();
       this.#sql(`INSERT INTO event_subscriptions
-        (subscription_id,owner_key,owner_json,alias,alias_key,note,provider,source_json,source_key,match_json,
+        (subscription_id,owner_key,owner_json,owner_principal_id,alias,alias_key,note,provider,source_json,source_key,match_json,
          targets_json,notify_mode,delivery_policy,coalesce_ms,digest_interval_ms,misfire_policy,ttl_ms,poll_interval_ms,
          status,dedupe_key,cursor_json,next_poll_at,created_at,updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-        id, ownerKey, encoded(owner, "订阅所有者"), conf.alias, aliasKey(conf.alias), conf.note, provider,
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        id, ownerKey, encoded(owner, "订阅所有者"), ownerPrincipalId, conf.alias, aliasKey(conf.alias), conf.note, provider,
         encoded(input.source, "事件源"), sourceKey, conf.matchJson, conf.targetsJson, conf.mode, conf.policy,
         conf.coalesceMs, conf.digestInterval, conf.misfire, conf.ttl, conf.pollInterval, conf.status, dedupeKey,
         encoded(input.cursor ?? {}, "事件游标", MAX_CURSOR_BYTES), input.nextPollAt ?? current, isoTime(current), isoTime(current),
@@ -334,12 +342,15 @@ export class EventStore {
       const current = this.getSubscription(ownerKey, idOrAlias);
       if (!current) return null;
       const conf = normalizedConfig(patch, current);
+      const ownerPrincipalId = patch.ownerPrincipalId === undefined
+        ? (current.owner_principal_id ?? null)
+        : (patch.ownerPrincipalId === null ? null : shortText(patch.ownerPrincipalId, "订阅主体标识", 128));
       this.#assertAliasAvailable(ownerKey, conf.alias, current.subscription_id);
       const nowMs = this.#now();
-      this.#sql(`UPDATE event_subscriptions SET alias=?,alias_key=?,note=?,match_json=?,match_state_json=?,
+      this.#sql(`UPDATE event_subscriptions SET owner_principal_id=?,alias=?,alias_key=?,note=?,match_json=?,match_state_json=?,
         targets_json=?,notify_mode=?,delivery_policy=?,coalesce_ms=?,digest_interval_ms=?,misfire_policy=?,
         ttl_ms=?,poll_interval_ms=?,status=?,next_poll_at=?,revision=revision+1,updated_at=? WHERE subscription_id=?`).run(
-        conf.alias, aliasKey(conf.alias), conf.note, conf.matchJson,
+        ownerPrincipalId, conf.alias, aliasKey(conf.alias), conf.note, conf.matchJson,
         patch.match === undefined ? encoded(current.match_state, "匹配状态") : "{}", conf.targetsJson,
         conf.mode, conf.policy, conf.coalesceMs, conf.digestInterval, conf.misfire, conf.ttl, conf.pollInterval,
         conf.status, current.status === "paused" && conf.status === "active" ? nowMs : current.next_poll_at,

@@ -27,7 +27,7 @@ const FIELDS = {
 };
 
 function publicSubscription(subscription) {
-  const { owner, owner_key, alias_key, source_key, revision, dedupe_key, match_state, duplicate, ...fields } = subscription;
+  const { owner, owner_key, owner_principal_id, alias_key, source_key, revision, dedupe_key, match_state, duplicate, ...fields } = subscription;
   return fields;
 }
 
@@ -233,11 +233,12 @@ export class EventHub {
     return requireInteger(requestedMs, "轮询间隔", minimum, 2147483647);
   }
 
-  async #targets(caller, raw, signal) {
+  async #targets(caller, raw, signal, principal = null) {
     if (!Array.isArray(raw) || raw.length < 1 || raw.length > 16) {
       throw new CoreError("invalid_input", "请选择 1 至 16 个具体对话或交流板");
     }
-    const resolved = await this.#resolveTargets(caller, raw);
+    const auth = principal ? { principal, principalId: principal.id ?? null } : undefined;
+    const resolved = auth ? await this.#resolveTargets(caller, raw, auth) : await this.#resolveTargets(caller, raw);
     this.#assertOpen(signal);
     if (!Array.isArray(resolved) || !resolved.length || resolved.length > 16) {
       throw new CoreError("invalid_input", "无法将目标解析为具体对话或交流板");
@@ -246,7 +247,8 @@ export class EventHub {
       if (!["conversation", "board"].includes(target?.kind)) {
         throw new CoreError("invalid_input", "通讯录分组不能直接作为订阅目标");
       }
-      if (this.#verifyTarget(caller, target) !== true) {
+      const allowed = auth ? this.#verifyTarget(caller, target, auth) : this.#verifyTarget(caller, target);
+      if (allowed !== true) {
         throw new CoreError("forbidden", "当前对话不能向所选目标投递事件");
       }
     }
@@ -270,7 +272,7 @@ export class EventHub {
       const page = this.#store.listSubscriptions(ownerKey, input);
       return { caller, ...page, subscriptions: page.subscriptions.map(sub => this.#project(sub)) };
     }
-    if (input.action === "subscribe") return this.#subscribe(caller, ownerKey, input, context?.signal);
+    if (input.action === "subscribe") return this.#subscribe(caller, ownerKey, input, context?.signal, context?.principal ?? null);
     if (input.action === "emit") return { caller, ...(await this.#emit(caller, context, input)) };
 
     const selector = selectSubscription(input, { changeAlias: input.action === "update" });
@@ -313,7 +315,15 @@ export class EventHub {
       if (patch.match !== undefined) patch.match = this.#matcher.validateMatchRule?.(patch.match) ?? patch.match;
       const newAlias = input.new_alias ?? (input.subscription_id !== undefined ? input.alias : undefined);
       if (newAlias !== undefined) patch.alias = newAlias;
-      if (input.targets !== undefined) patch.targets = await this.#targets(caller, input.targets, context?.signal);
+      if (input.targets !== undefined) {
+        patch.targets = await this.#targets(caller, input.targets, context?.signal, context?.principal ?? null);
+        if (context?.principal?.id) patch.ownerPrincipalId = context.principal.id;
+      } else if (sub.owner_principal_id == null && context?.principal?.id) {
+        const auth = { principal: context.principal, principalId: context.principal.id };
+        if (sub.targets.every(target => this.#verifyTarget(caller, target, auth) === true)) {
+          patch.ownerPrincipalId = context.principal.id;
+        }
+      }
       if (input.poll_interval_sec !== undefined) {
         const provider = this.#provider(sub.provider);
         const validated = await provider.validateSource(sub.source, { localMachineId: this.#machine, caller });
@@ -327,7 +337,7 @@ export class EventHub {
     return { caller, subscription: this.#project(updated) };
   }
 
-  async #subscribe(caller, ownerKey, input, signal) {
+  async #subscribe(caller, ownerKey, input, signal, principal = null) {
     const dedupeKey = input.dedupe_key === undefined ? undefined : requireText(input.dedupe_key, "订阅去重键", 192).trim();
     const existing = this.#store.getByDedupeKey(ownerKey, dedupeKey);
     if (existing) return { caller, subscription: this.#project(existing), duplicate: true };
@@ -336,7 +346,7 @@ export class EventHub {
       const result = await this.#creates.get(key);
       return { ...result, duplicate: true };
     }
-    const creating = this.#create(caller, input, signal, dedupeKey);
+    const creating = this.#create(caller, input, signal, dedupeKey, principal);
     if (key !== null) this.#creates.set(key, creating);
     try {
       return await creating;
@@ -345,7 +355,7 @@ export class EventHub {
     }
   }
 
-  async #create(caller, input, signal, dedupeKey) {
+  async #create(caller, input, signal, dedupeKey, principal = null) {
     const provider = this.#provider(requireText(input.provider, "事件来源", 32));
     if (!input.source || typeof input.source !== "object" || Array.isArray(input.source)) {
       throw new CoreError("invalid_input", "事件源须为对象");
@@ -359,7 +369,7 @@ export class EventHub {
     const providerKey = requireText(validated.sourceKey, "来源归并键", 4000);
     const sourceKey = providerKey.startsWith(input.provider + ":") ? providerKey : input.provider + ":" + providerKey;
     const pollIntervalMs = this.#interval(provider, validated, input.poll_interval_sec);
-    const targets = await this.#targets(caller, input.targets === undefined ? [caller] : input.targets, signal);
+    const targets = await this.#targets(caller, input.targets === undefined ? [caller] : input.targets, signal, principal);
     const match = this.#matcher.validateMatchRule?.(input.match ?? {}) ?? input.match ?? {};
     let seeded = {};
     if (input.seed_existing !== false && provider.seed) {
@@ -375,7 +385,7 @@ export class EventHub {
     }
     this.#assertOpen(signal);
     const subscription = this.#store.createSubscription({
-      ...writeFields(input), owner: caller, provider: input.provider, source: validated.normalizedSource, sourceKey,
+      ...writeFields(input), owner: caller, ownerPrincipalId: principal?.id ?? null, provider: input.provider, source: validated.normalizedSource, sourceKey,
       alias, match, targets, pollIntervalMs, dedupeKey, cursor: seeded.cursor, pollState: seeded.pollState,
       nextPollAt: seeded.nextPollAt,
       maxSubscriptionsPerOwner: this.#maxOwner,
@@ -703,7 +713,7 @@ export class EventHub {
     try {
       if (this.#closed || !current || current.status !== "active") {
         result = { outcome: "retry", error: "request_cancelled" };
-      } else if (this.#verifyTarget(current.owner, first.target) !== true) {
+      } else if (this.#verifyTarget(current.owner, first.target, { principalId: current.owner_principal_id ?? null, subscription: current }) !== true) {
         result = { outcome: "failed", permanent: true, error: "target_permission_denied" };
       } else {
         result = await withLinkedAbortSignal({ signals: [this.#shutdown.signal], timeoutMs: 15000 }, async ({ signal }) => {

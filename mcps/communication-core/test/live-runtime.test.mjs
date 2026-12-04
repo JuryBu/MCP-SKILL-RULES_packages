@@ -336,12 +336,14 @@ test("live board runtime allows authorized local shared host scope to open an ex
   // 3) Impersonating another host or calling as non-member fails closed with exact submitted caller echoed
   const nonMemberCaller = { host: identity.host, conversation_id: "fixture-uninvited-conv" };
   const deniedRead = await facade.callTool("communication_board", { caller: nonMemberCaller, action: "read", board: { board_id: boardId } });
-  assert.equal(deniedRead.isError, true);
+  assert.equal(deniedRead.isError, false);
+  assert.equal(deniedRead.structuredContent?.ok, false);
   assert.equal(deniedRead.structuredContent?.error?.code, "forbidden");
   assert.deepEqual(deniedRead.structuredContent?.caller, nonMemberCaller);
   const otherHostCaller = { host: "windsurf", conversation_id: identity.conversation_id };
   const deniedHost = await facade.callTool("communication_board", { caller: otherHostCaller, action: "list" });
-  assert.equal(deniedHost.isError, true);
+  assert.equal(deniedHost.isError, false);
+  assert.equal(deniedHost.structuredContent?.ok, false);
   assert.equal(deniedHost.structuredContent?.error?.code, "caller_unregistered");
   assert.deepEqual(deniedHost.structuredContent?.caller, otherHostCaller);
 });

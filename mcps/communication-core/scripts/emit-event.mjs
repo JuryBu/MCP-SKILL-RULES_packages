@@ -528,7 +528,7 @@ export async function emitLocalEventViaHttp(options = {}) {
     };
   }
 
-  if (toolResult.isError) {
+  if (toolResult.isError || toolResult.structuredContent?.ok === false || toolResult.structuredContent?.error) {
     return {
       ok: false,
       status: response.status,

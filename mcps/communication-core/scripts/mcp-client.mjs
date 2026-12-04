@@ -2,6 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { isMcpToolFailure } from "./mcp-result.mjs";
 
 const options = {};
 for (let index = 2; index < process.argv.length; index += 2) {
@@ -26,7 +27,7 @@ try {
   await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${connection.token}` } } }));
   async function call(name, input) {
     const response = await client.callTool({ name, arguments: input }, undefined, { timeout: 55000 });
-    if (response.isError) throw new Error("核心拒绝本次调用，请查询原请求");
+    if (isMcpToolFailure(response)) throw new Error("核心拒绝本次调用，请查询原请求");
     return response.structuredContent;
   }
   const sent = await call("communication_send_message", request.input);

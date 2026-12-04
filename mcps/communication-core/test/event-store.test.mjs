@@ -215,3 +215,68 @@ test("rolling history retains live deliveries and pagination, and unsubscribe de
   assert.equal(database.prepare("SELECT count(*) AS count FROM event_deliveries").get().count, 0);
   assert.equal(database.prepare("SELECT count(*) AS count FROM event_records").get().count, 0);
 });
+
+test("legacy event_subscriptions without owner_principal_id auto-migrates and persists ownerPrincipalId", testContext => {
+  const dir = mkdtempSync(join(tmpdir(), "event-store-migrate-"));
+  const dbPath = join(dir, "legacy.sqlite");
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE event_subscriptions (
+      subscription_id TEXT PRIMARY KEY,
+      owner_key TEXT NOT NULL,
+      owner_json TEXT NOT NULL CHECK (json_valid(owner_json)),
+      alias TEXT NOT NULL,
+      alias_key TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      provider TEXT NOT NULL CHECK (provider IN ('github','local_file','local_event','timer','http_poll','webhook')),
+      source_json TEXT NOT NULL CHECK (json_valid(source_json)),
+      source_key TEXT NOT NULL,
+      match_json TEXT NOT NULL CHECK (json_valid(match_json)),
+      match_state_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(match_state_json)),
+      targets_json TEXT NOT NULL CHECK (json_valid(targets_json)),
+      notify_mode TEXT NOT NULL DEFAULT 'instant' CHECK (notify_mode IN ('instant','digest','silent')),
+      delivery_policy TEXT NOT NULL DEFAULT 'next_model_boundary' CHECK (delivery_policy IN ('next_model_boundary','when_idle')),
+      coalesce_ms INTEGER NOT NULL DEFAULT 4000,
+      digest_interval_ms INTEGER NOT NULL DEFAULT 0,
+      misfire_policy TEXT NOT NULL DEFAULT 'coalesce_once' CHECK (misfire_policy IN ('coalesce_once','skip')),
+      ttl_ms INTEGER,
+      poll_interval_ms INTEGER NOT NULL DEFAULT 60000,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused')),
+      dedupe_key TEXT,
+      cursor_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(cursor_json)),
+      next_poll_at INTEGER NOT NULL DEFAULT 0,
+      last_poll_at INTEGER,
+      last_event_at INTEGER,
+      consecutive_errors INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      trigger_count INTEGER NOT NULL DEFAULT 0,
+      revision INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (owner_key, alias_key),
+      UNIQUE (owner_key, dedupe_key)
+    ) STRICT;
+  `);
+  legacyDb.prepare(`INSERT INTO event_subscriptions
+    (subscription_id,owner_key,owner_json,alias,alias_key,provider,source_json,source_key,match_json,targets_json,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    "sub-0123456789abcdef", identityKey(OWNER), JSON.stringify(OWNER), "旧库存量", "旧库存量",
+    "local_event", JSON.stringify({ topic: "legacy" }), "local_event:legacy", "{}", JSON.stringify([DESTINATION]),
+    "2026-12-02T00:00:00.000Z", "2026-12-02T00:00:00.000Z",
+  );
+  legacyDb.close();
+
+  const { database, store } = openFixture({ path: dbPath });
+  testContext.after(() => {
+    database.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const migrated = store.getSubscriptionById("sub-0123456789abcdef");
+  assert.equal(migrated.owner_principal_id, null);
+  const updatedLegacy = store.updateSubscription(identityKey(OWNER), migrated.subscription_id, { ownerPrincipalId: "authorized-codex-host" });
+  assert.equal(updatedLegacy.owner_principal_id, "authorized-codex-host");
+  const created = subscription(store, { alias: "新订阅", ownerPrincipalId: "authorized-codex-host" });
+  assert.equal(created.owner_principal_id, "authorized-codex-host");
+  const preserved = store.updateSubscription(identityKey(OWNER), created.subscription_id, { note: "保留原主体" });
+  assert.equal(preserved.owner_principal_id, "authorized-codex-host");
+});

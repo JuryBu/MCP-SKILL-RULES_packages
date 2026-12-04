@@ -30,9 +30,63 @@ const errors = {
   request_cancelled: "本次等待已取消，请查询原请求状态并保持原去重键",
 };
 
+const checkInput = "核对参数、对象或状态，修正后再发起一次调用；不要自动重试原请求。";
+const checkCaller = "核对本次实际调用的对话及登记范围，不要换身份重试。";
+const checkAuthorization = "核对当前连接的授权范围；不要重试这笔被拒的请求。";
+const checkOriginal = "先查询原操作及对象状态，不要另发一笔来替代原请求。";
+const businessFailures = new Map([
+  ["invalid_input", ["本次工具参数未通过校验。", checkInput]],
+  ["invalid_cursor", ["本次查询的游标无效。", "使用原查询返回的有效游标，不要自动重试这个游标。"]],
+  ["caller_unregistered", ["当前对话未获唯一登记授权。", checkCaller]],
+  ["caller_unverified", ["当前连接没有核实到可执行此操作的对话身份。", checkCaller]],
+  ["caller_mismatch", ["来源对话与当前连接授权不一致。", checkCaller]],
+  ["forbidden", ["当前连接没有这项操作的授权。", checkAuthorization]],
+  ["target_not_found", ["未找到指定的目标。", checkInput]],
+  ["message_not_found", ["未找到指定的原消息。", checkOriginal]],
+  ["contact_not_found", ["没有找到指定的联系人或分组。", checkInput]],
+  ["board_not_found", ["未找到可访问的交流板。", checkInput]],
+  ["board_archived", ["指定的交流板已归档。", checkOriginal]],
+  ["board_post_conflict", ["发帖标识与已有内容冲突。", checkOriginal]],
+  ["board_quota_exceeded", ["交流板文件容量已达上限。", "先核对已有文件用量，不要自动重试。"]],
+  ["contact_alias_conflict", ["联系人别名与已有条目冲突。", checkOriginal]],
+  ["shared_alias_reserved", ["这个别名已用于本机共有联系人或分组。", checkInput]],
+  ["event_subscription_not_found", ["未找到指定的事件订阅。", checkOriginal]],
+  ["event_subscription_paused", ["指定的事件订阅已暂停。", checkOriginal]],
+  ["event_subscription_limit", ["当前对话的事件订阅数已达上限。", "先查看本对话已有的订阅；不要自动重试。"]],
+  ["event_alias_conflict", ["订阅别名与已有订阅冲突。", checkOriginal]],
+  ["dedupe_conflict", ["本次参数与同一去重键下的原请求不一致。", checkOriginal]],
+  ["processing_conflict", ["原消息已有完成状态，不能改为此次请求的状态。", checkOriginal]],
+  ["invalid_state", ["原对象的当前状态不允许这项操作。", checkOriginal]],
+]);
+const recognizedDenials = new Map([
+  ["target_not_authorized", "当前来源没有对目标对话执行该操作的授权。"],
+  ["board_member_required", "这项操作只对交流板的活跃成员或管理员开放。"],
+  ["board_subscription_required", "当前对话未订阅这块交流板，不能调整它的个人偏好。"],
+  ["board_remote_contact_alias_unsupported", "跨机交流板调用不接受本机通讯录别名。"],
+  ["relay_route_forbidden", "这条跨机路线或目标对话未获授权。"],
+  ["relay_route_not_authorized", "当前连接未获目标机器或中继路线的授权。"],
+]);
+
 function failure(code) {
   const message = errors[code];
   return { isError: true, structuredContent: { error: { code, message } }, content: [{ type: "text", text: `${message}（${code}）` }] };
+}
+
+function presentBusinessFailure(result) {
+  const state = result.structuredContent;
+  const error = state?.error;
+  const guide = businessFailures.get(error?.code);
+  if (result.isError !== true || !guide || state.ok === true) return result;
+  if ([state, error, error.details].some(fields => fields?.request_sent === true || fields?.outcome_unknown === true
+      || fields?.outcomeUnknown === true || fields?.status === "unknown" || fields?.outcome === "unknown")) return result;
+  const reason = error.reason_code;
+  if (state.reason_code !== undefined || error.details?.reason_code !== undefined) return result;
+  const description = reason === undefined ? guide[0] : error.code === "forbidden" ? recognizedDenials.get(reason) : undefined;
+  if (!description) return result;
+  const codeLabel = reason === undefined ? error.code : `${error.code}:${reason}`;
+  const lines = ["**操作未完成**", "", description, "", `- 错误码：\`${codeLabel}\``, `- 下一步：${guide[1]}`];
+  if (state.caller) lines.push("", "本次传入的对话：", "```json", JSON.stringify(state.caller), "```");
+  return { ...result, isError: false, structuredContent: { ...state, ok: false }, content: [{ type: "text", text: lines.join("\n") }] };
 }
 
 function invalidConfig() {
@@ -247,10 +301,11 @@ export async function createMcpStdioFacade({ registryFile = process.env.COMMUNIC
   async function callTool(name, args, extra = {}) {
     if (lifetime.signal.aborted) return failure("facade_closed");
     const definition = entries.find(entry => entry.definition.name === name);
-    const parsed = definition?.validator.safeParse(args);
-    if (!parsed?.success || parsed.data.caller.conversation_id === "*") return failure("invalid_input");
+    if (!definition) return failure("invalid_input");
+    const parsed = definition.validator.safeParse(args);
+    if (!parsed.success || parsed.data.caller.conversation_id === "*") return presentBusinessFailure(failure("invalid_input"));
     const submittedCaller = (definition === communicationContactsTool || definition === communicationBoardTool || definition === communicationEventsTool) ? parsed.data.caller : undefined;
-    const fail = code => withSubmittedCaller(failure(code), submittedCaller);
+    const fail = code => presentBusinessFailure(withSubmittedCaller(failure(code), submittedCaller));
     // 强制 isolate：防止 extra.signal 缺省时将长命 lifetime.signal 直接交给不清理监听的 MCP SDK
     const callLinked = createLinkedAbortSignal({ signals: [lifetime.signal, extra.signal], isolate: true });
     const { signal } = callLinked;
@@ -295,7 +350,7 @@ export async function createMcpStdioFacade({ registryFile = process.env.COMMUNIC
         const result = await withSignal(() => client.callTool({ name, arguments: { ...parsed.data, caller } }, undefined, { signal, timeout: CALL_TIMEOUT_MS, maxTotalTimeout: CALL_TIMEOUT_MS, resetTimeoutOnProgress: false }), signal);
         const validated = CallToolResultSchema.safeParse(result);
         if (!validated.success) throw new Error("core_call_failed");
-        return withSubmittedCaller(validated.data, submittedCaller);
+        return presentBusinessFailure(withSubmittedCaller(validated.data, submittedCaller));
       } catch {
         entry.retired = true;
         return fail(signal.aborted ? "request_cancelled" : started ? "core_call_failed" : "core_connect_failed");

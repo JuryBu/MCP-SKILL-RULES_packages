@@ -725,3 +725,323 @@ test("Plan 12 对抗验收：三端真实宿主适配器渲染/投递 external_e
   });
   assert.equal(cronSkipped.eventsBySubId.get("sub-skip-2").length, 0);
 });
+
+test("事件主体授权根修：旧精确主体与共享宿主共存不误拦、延迟触发按原主体重查，且拒绝未授权借权与撤权投递", async context => {
+  const root = mkdtempSync(join(tmpdir(), "comm-core-event-principal-"));
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const sharedBook = join(root, "shared.json");
+  writeFileSync(sharedBook, JSON.stringify({
+    schema_version: 1,
+    machine_id: "dev-p",
+    entries: [
+      { id: "peer-ag", alias: "反重力伙伴", target: { machine_id: "dev-p", host: "antigravity", surface: "desktop", conversation_id: "ag-peer" } },
+    ],
+  }), "utf8");
+
+  const legacyExactToken = "legacy-exact-codex-token-123456";
+  const sharedCodexToken = "shared-codex-host-token-654321";
+  const narrowExactAgToken = "narrow-exact-ag-token-999999";
+  const sharedAgToken = "shared-ag-host-token-888888";
+
+  const legacyCodexCaller = { machine_id: "dev-p", host: "codex", surface: "desktop", conversation_id: "codex-legacy-maint" };
+  const narrowAgCaller = { machine_id: "dev-p", host: "antigravity", surface: "desktop", conversation_id: "ag-narrow-exact" };
+  const peerAgCaller = { machine_id: "dev-p", host: "antigravity", surface: "desktop", conversation_id: "ag-peer" };
+
+  const cfgPath = join(root, "live.config.json");
+  const writeConfig = ({
+    codexAllowedTargetScopes = [
+      { machine_id: "dev-p", host: "codex", surface: "desktop" },
+      { machine_id: "dev-p", host: "antigravity", surface: "desktop" },
+    ],
+    legacyExactEventEligible = false,
+  } = {}) => {
+    writeFileSync(cfgPath, JSON.stringify({
+      adapter_mode: "live_test",
+      host: "127.0.0.1",
+      port: 0,
+      local_machine_id: "dev-p",
+      address_book_file: sharedBook,
+      multi_recipient_enabled: true,
+      allowed_conversation_ids: ["codex-legacy-maint", "ag-narrow-exact", "ag-peer"],
+      adapters: [
+        { id: "ag-adapter", kind: "antigravity" },
+        { id: "codex-adapter", kind: "codex_proxy", connection_file: join(root, "unused.json") },
+      ],
+      principals: [
+        // 故意把未获事件授权的旧精确主体排在共享宿主前面，精确复现生产 active-service.config.json 顺序
+        {
+          id: "legacy-exact-codex",
+          token: legacyExactToken,
+          identity: legacyCodexCaller,
+          allowed_targets: ["peer-ag-bind"],
+          ...(legacyExactEventEligible ? { address_book_identity_bound: true } : {}),
+          origin_kinds: ["agent_message"],
+        },
+        {
+          id: "authorized-codex-host",
+          token: sharedCodexToken,
+          identity: { machine_id: "dev-p", host: "codex", surface: "desktop", conversation_id: "*" },
+          caller_scope: { machine_id: "dev-p", host: "codex", surface: "desktop" },
+          allowed_targets: [],
+          allowed_target_scopes: codexAllowedTargetScopes,
+          origin_kinds: ["agent_message"],
+        },
+        {
+          id: "narrow-exact-ag",
+          token: narrowExactAgToken,
+          identity: narrowAgCaller,
+          allowed_targets: ["peer-ag-bind"],
+          address_book_identity_bound: true,
+          origin_kinds: ["agent_message"],
+        },
+        {
+          id: "authorized-antigravity-host",
+          token: sharedAgToken,
+          identity: { machine_id: "dev-p", host: "antigravity", surface: "desktop", conversation_id: "*" },
+          caller_scope: { machine_id: "dev-p", host: "antigravity", surface: "desktop" },
+          allowed_targets: [],
+          allowed_target_scopes: [
+            { machine_id: "dev-p", host: "antigravity", surface: "desktop" },
+            { machine_id: "dev-p", host: "codex", surface: "desktop" },
+          ],
+          origin_kinds: ["agent_message"],
+        },
+      ],
+      targets: [
+        {
+          machine_id: "dev-p", host: "antigravity", surface: "desktop", conversation_id: "ag-peer",
+          binding_id: "peer-ag-bind", binding_generation: 1, adapter_id: "ag-adapter",
+          capabilities: { next_model_boundary: true, when_idle: true }, evidence: "e2e",
+        },
+      ],
+      conversation_routes: [
+        { machine_id: "dev-p", host: "antigravity", surface: "desktop", adapter_id: "ag-adapter", capabilities: { next_model_boundary: true, when_idle: true } },
+        { machine_id: "dev-p", host: "codex", surface: "desktop", adapter_id: "codex-adapter", capabilities: { next_model_boundary: true, when_idle: true } },
+      ],
+    }), "utf8");
+  };
+
+  const delivered = [];
+  let holdWhenIdleBusy = false;
+  const openHandles = [];
+  const makeAdapter = host => () => ({
+    async deliver({ message, delivery }) {
+      if (holdWhenIdleBusy && message.envelope.delivery_policy === "when_idle") {
+        return { outcome: "busy", delivery_id: delivery.delivery_id, target_key: delivery.target_key, evidence: { operation: "deliver", kind: "receipt", retry_after_ms: 80 } };
+      }
+      delivered.push({ host, target: message.envelope.target.conversation_id, text: message.envelope.text });
+      return { outcome: "accepted", delivery_id: delivery.delivery_id, target_key: delivery.target_key, evidence: { operation: "deliver", kind: "receipt" } };
+    },
+    async query({ delivery }) {
+      return { outcome: "accepted", delivery_id: delivery.delivery_id, target_key: delivery.target_key, evidence: { operation: "query", kind: "receipt" } };
+    },
+    async close() {},
+  });
+
+  const startSvc = async ({ eventPrincipalIds, boardPrincipalIds }) => {
+    const svc = await startLiveFromConfig({
+      configPath: cfgPath,
+      stateDir,
+      endpointFile: join(root, "endpoint.json"),
+      recoverTerminated: true,
+      factories: { antigravity: makeAdapter("antigravity"), codex_proxy: makeAdapter("codex") },
+      boards: {
+        enabled: true,
+        principalIds: boardPrincipalIds,
+        superAdminIdentities: [peerAgCaller],
+      },
+      events: {
+        enabled: true,
+        principalIds: eventPrincipalIds,
+        tickMs: 40,
+      },
+    });
+    openHandles.push(() => svc.close());
+    return svc;
+  };
+
+  context.after(async () => {
+    while (openHandles.length) {
+      const fn = openHandles.pop();
+      await fn().catch(() => {});
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // 第一阶段：生产同款配置（legacy-exact-codex 不在 events/boards，authorized-codex-host 在）
+  writeConfig();
+  let svc = await startSvc({
+    eventPrincipalIds: ["authorized-codex-host", "narrow-exact-ag", "authorized-antigravity-host"],
+    boardPrincipalIds: ["authorized-codex-host", "authorized-antigravity-host"],
+  });
+  const sharedCodexSdk = await createSdkClient(svc.url, sharedCodexToken, true);
+  const legacyExactSdk = await createSdkClient(svc.url, legacyExactToken, false);
+  const narrowExactAgSdk = await createSdkClient(svc.url, narrowExactAgToken, false);
+  openHandles.push(() => sharedCodexSdk.close(), () => legacyExactSdk.close(), () => narrowExactAgSdk.close());
+
+  // 1) 未授权的旧精确主体连接调 events 必须直接拒绝（MCP 层直接不暴露该工具，内核层拒 caller_unverified），绝不回退借用 authorized-codex-host 的权限
+  const unauthSub = await legacyExactSdk.call("communication_events", {
+    caller: legacyCodexCaller,
+    action: "subscribe",
+    alias: "未授权直连尝试",
+    provider: "local_event",
+    source: { topic_pattern: "denied.*" },
+  });
+  assert.equal(unauthSub.isError, true);
+  assert.equal(unauthSub.structuredContent.error.code, "invalid_input");
+  assert.throws(
+    () => svc.core.events({ principal_id: "legacy-exact-codex" }, {
+      caller: legacyCodexCaller,
+      action: "subscribe",
+      alias: "未授权内核尝试",
+      provider: "local_event",
+      source: { topic_pattern: "denied.*" },
+    }),
+    { code: "caller_unverified" },
+  );
+
+  // 2) 窄权限精确主体（仅允许 peer-ag，未授权跨 codex 或 board）绝不回退借用同宿主共享主体权限
+  const overreachConv = await narrowExactAgSdk.call("communication_events", {
+    caller: narrowAgCaller,
+    action: "subscribe",
+    alias: "越权跨对话尝试",
+    provider: "local_event",
+    source: { topic_pattern: "over.*" },
+    targets: [legacyCodexCaller],
+  });
+  assert.equal(overreachConv.isError, true);
+  assert.equal(overreachConv.structuredContent.error.code, "forbidden");
+
+  // 3) 同一老维护对话经共享宿主连接创建交流板、订阅延迟 timer + local_event（含通讯录别名目标 + 交流板目标）全通并实际触发
+  const boardRes = await sharedCodexSdk.call("communication_board", {
+    caller: legacyCodexCaller,
+    action: "create",
+    title: "老维护对话事件板",
+  });
+  assert.equal(boardRes.isError ?? false, false, JSON.stringify(boardRes));
+  const boardId = boardRes.structuredContent.board_id ?? boardRes.structuredContent.board?.board_id;
+
+  const overreachBoard = await narrowExactAgSdk.call("communication_events", {
+    caller: narrowAgCaller,
+    action: "subscribe",
+    alias: "越权交流板尝试",
+    provider: "local_event",
+    source: { topic_pattern: "over.board.*" },
+    targets: [{ machine_id: "dev-p", board_id: boardId }],
+  });
+  assert.equal(overreachBoard.isError, true);
+  assert.equal(overreachBoard.structuredContent.error.code, "forbidden");
+
+  const timerRes = await sharedCodexSdk.call("communication_events", {
+    caller: legacyCodexCaller,
+    action: "subscribe",
+    alias: "老维护闹钟",
+    provider: "timer",
+    source: { kind: "once", at: new Date(Date.now() + 100).toISOString(), title: "老维护对话延迟闹钟到点" },
+    targets: [legacyCodexCaller, { contact: "反重力伙伴" }, { machine_id: "dev-p", board_id: boardId }],
+    coalesce_ms: 0,
+  });
+  assert.equal(timerRes.isError ?? false, false, JSON.stringify(timerRes));
+  assert.equal(Object.hasOwn(timerRes.structuredContent.subscription, "owner_principal_id"), false);
+
+  const selfGotTimer = await waitFor(() => delivered.find(d => d.target === "codex-legacy-maint" && d.text.includes("老维护对话延迟闹钟到点")), 4000);
+  const peerGotTimer = await waitFor(() => delivered.find(d => d.target === "ag-peer" && d.text.includes("老维护对话延迟闹钟到点")), 4000);
+  assert.ok(selfGotTimer, "共享入口下的老维护对话应收到 timer 延迟触发");
+  assert.ok(peerGotTimer, "通讯录别名解析出的跨对话目标也应收到 timer 延迟触发");
+  const boardPosts = await waitFor(async () => {
+    const r = await sharedCodexSdk.call("communication_board", { caller: legacyCodexCaller, action: "read", board: { machine_id: "dev-p", board_id: boardId } });
+    return r.structuredContent.posts.length > 0 ? r.structuredContent.posts : null;
+  }, 4000);
+  assert.ok(boardPosts && boardPosts[0].body.includes("老维护对话延迟闹钟到点"));
+
+  // 验证老维护对话经共享宿主 emit local_event 也不被误拦
+  const hookRes = await sharedCodexSdk.call("communication_events", {
+    caller: legacyCodexCaller,
+    action: "subscribe",
+    alias: "老维护本地钩子",
+    provider: "local_event",
+    source: { topic_pattern: "maint.*" },
+    targets: [legacyCodexCaller],
+    coalesce_ms: 0,
+  });
+  assert.equal(hookRes.isError ?? false, false, JSON.stringify(hookRes));
+  const emitRes = await sharedCodexSdk.call("communication_events", {
+    caller: legacyCodexCaller,
+    action: "emit",
+    topic: "maint.ready",
+    title: "老维护发射成功",
+  });
+  assert.equal(emitRes.isError ?? false, false, JSON.stringify(emitRes));
+  assert.equal(emitRes.structuredContent.recorded, 1);
+  const hookGot = await waitFor(() => delivered.find(d => d.target === "codex-legacy-maint" && d.text.includes("老维护发射成功")), 4000);
+  assert.ok(hookGot);
+
+  // 4) 撤权反例准备：先创建一条延迟 600ms 的 timer 订阅（由 authorized-codex-host 授权），再停机并撤权重启！
+  const revokedTimerRes = await sharedCodexSdk.call("communication_events", {
+    caller: legacyCodexCaller,
+    action: "subscribe",
+    alias: "撤权后不得触发",
+    provider: "timer",
+    source: { kind: "once", at: new Date(Date.now() + 350).toISOString(), title: "这条被撤权后绝对不能送达" },
+    targets: [legacyCodexCaller],
+    coalesce_ms: 0,
+  });
+  assert.equal(revokedTimerRes.isError ?? false, false, JSON.stringify(revokedTimerRes));
+  const revokedSubId = revokedTimerRes.structuredContent.subscription.subscription_id;
+
+  // 同批再准备一条跨对话目标订阅，用于验证「保留 events 权限但撤掉目标 scope」时延迟触发同样被拒
+  const narrowedTimerRes = await sharedCodexSdk.call("communication_events", {
+    caller: legacyCodexCaller,
+    action: "subscribe",
+    alias: "缩权后不得跨投",
+    provider: "timer",
+    source: { kind: "once", at: new Date(Date.now() + 700).toISOString(), title: "这条缩权后绝对不能跨投AG" },
+    targets: [peerAgCaller],
+    coalesce_ms: 0,
+  });
+  assert.equal(narrowedTimerRes.isError ?? false, false, JSON.stringify(narrowedTimerRes));
+  const narrowedSubId = narrowedTimerRes.structuredContent.subscription.subscription_id;
+
+  await sharedCodexSdk.close();
+  await legacyExactSdk.close();
+  await narrowExactAgSdk.close();
+  await svc.close();
+
+  // 第二阶段（撤权反例 1）：把 authorized-codex-host 从 events.principalIds 撤出，同时故意把 legacy-exact-codex 放进 events.principalIds！
+  // 验证原由 authorized-codex-host 创建的订阅绝不会跨主体借用 legacy-exact-codex 放行！
+  writeConfig({ legacyExactEventEligible: true });
+  svc = await startSvc({
+    eventPrincipalIds: ["legacy-exact-codex", "authorized-antigravity-host"],
+    boardPrincipalIds: ["authorized-antigravity-host"],
+  });
+  const legacyAfterRevokeSdk = await createSdkClient(svc.url, legacyExactToken, false);
+  openHandles.push(() => legacyAfterRevokeSdk.close());
+  const revokedDenied = await waitFor(async () => {
+    const g = await legacyAfterRevokeSdk.call("communication_events", { caller: legacyCodexCaller, action: "get", subscription_id: revokedSubId });
+    return g.structuredContent?.subscription?.last_delivery_issue?.last_error === "target_permission_denied" ? g.structuredContent.subscription : null;
+  }, 5000);
+  assert.ok(revokedDenied, "撤出原 authorized-codex-host 事件授权后，延迟触发重查必须判 target_permission_denied 且不借用另一主体");
+  assert.equal(delivered.some(d => d.text.includes("这条被撤权后绝对不能送达")), false);
+  await legacyAfterRevokeSdk.close();
+  await svc.close();
+
+  // 第三阶段（撤权反例 2）：恢复 authorized-codex-host 在 events.principalIds，但收窄其 allowed_target_scopes 移除 antigravity
+  writeConfig({
+    codexAllowedTargetScopes: [{ machine_id: "dev-p", host: "codex", surface: "desktop" }],
+  });
+  svc = await startSvc({
+    eventPrincipalIds: ["authorized-codex-host", "authorized-antigravity-host"],
+    boardPrincipalIds: ["authorized-antigravity-host"],
+  });
+  const sharedAfterNarrowSdk = await createSdkClient(svc.url, sharedCodexToken, true);
+  openHandles.push(() => sharedAfterNarrowSdk.close());
+  const narrowedDenied = await waitFor(async () => {
+    const g = await sharedAfterNarrowSdk.call("communication_events", { caller: legacyCodexCaller, action: "get", subscription_id: narrowedSubId });
+    return g.structuredContent?.subscription?.last_delivery_issue?.last_error === "target_permission_denied" ? g.structuredContent.subscription : null;
+  }, 5000);
+  assert.ok(narrowedDenied, "收窄目标 scope 后延迟触发重查必须判 target_permission_denied");
+  assert.equal(delivered.some(d => d.text.includes("这条缩权后绝对不能跨投AG")), false);
+  await sharedAfterNarrowSdk.close();
+  await svc.close();
+});

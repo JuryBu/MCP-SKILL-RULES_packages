@@ -16,6 +16,7 @@ import { MessageStore } from "../src/store.mjs";
 import { MockAdapter } from "../src/adapters/mock.mjs";
 import { communicationTools, createMcpHttpServer, listCommunicationToolDefinitions } from "../src/mcp-server.mjs";
 import { createMcpStdioFacade, FACADE_INSTRUCTIONS } from "../src/mcp-stdio-facade.mjs";
+import { isMcpToolFailure } from "../scripts/mcp-result.mjs";
 
 const moduleRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const caller = { machine_id: "facade-synthetic-machine", host: "codex", surface: "test", conversation_id: "facade-synthetic-source" };
@@ -161,6 +162,65 @@ test("the shared contacts and board facade forwards writes and echoes exact subm
   assert.equal(errorCode(denied), "caller_unregistered");
   assert.deepEqual(denied.structuredContent.caller, foreignCaller);
   assert.equal(mocks.created.length, 1);
+});
+
+function assertBusinessFailure(response, code) {
+  assert.equal(response.isError, false);
+  assert.equal(response.structuredContent.ok, false);
+  assert.equal(errorCode(response), code);
+  assert.equal(isMcpToolFailure(response), true);
+  assert.match(response.content[0].text, /^\*\*操作未完成\*\*/u);
+  assert.match(response.content[0].text, /下一步/u);
+}
+
+test("event denials and local argument errors still fail with a Markdown result", async context => {
+  const files = await fixture(context);
+  const error = { code: "forbidden", message: "当前连接没有这项操作的授权" };
+  let calls = 0;
+  const mocks = mockClients(async () => {
+    calls += 1;
+    return { isError: true, structuredContent: { error }, content: [{ type: "text", text: "raw backend fixture text" }] };
+  });
+  const facade = await files.facade({ includeEvents: true, ...mocks });
+  const denied = await facade.callTool("communication_events", { action: "subscribe", caller, provider: "timer",
+    alias: "facade-error-fixture", source: { kind: "cron", expr: "*/15 * * * *", timezone: "+00:00" }, targets: [caller] });
+  assertBusinessFailure(denied, "forbidden");
+  assert.deepEqual(denied.structuredContent.error, error);
+  assert.deepEqual(denied.structuredContent.caller, caller);
+  assert.match(denied.content[0].text, /本次传入的对话：/u);
+  assert.match(denied.content[0].text, /不要重试/u);
+  assert.doesNotMatch(denied.content[0].text, /raw backend fixture text/u);
+  const invalid = await facade.callTool("communication_events", { action: "invalid-action", caller });
+  assertBusinessFailure(invalid, "invalid_input");
+  assert.equal((await facade.callTool("communication_not_a_tool", { caller })).isError, true);
+  assert.equal(calls, 1);
+});
+
+test("policy, unknown outcomes and unclassified results retain the original error signal", async context => {
+  const files = await fixture(context);
+  let reply;
+  const facade = await files.facade(mockClients(async () => reply));
+  for (const structuredContent of [
+    { error: { code: "cyber_policy", message: "safety refusal fixture" } },
+    { error: { code: "forbidden", reason_code: "cyber_policy", message: "wrapped safety refusal fixture" } },
+    { error: { code: "new_backend_error", message: "unclassified error fixture" } },
+    { error: { code: "core_call_failed", message: "unknown result fixture" } },
+    { error: { code: "forbidden", message: "safety fixture with typed outcome", outcome_unknown: true } },
+    { error: { code: "invalid_state", message: "submitted request fixture" }, request_sent: true },
+  ]) {
+    reply = { isError: true, structuredContent, content: [{ type: "text", text: "original error fixture" }] };
+    assert.deepEqual(await facade.callTool(listTool, { caller }), reply);
+  }
+});
+
+test("MCP script readers recognise old and new failures without changing normal results", () => {
+  for (const response of [
+    { isError: true },
+    { isError: false, structuredContent: { ok: false, error: { code: "forbidden" } } },
+    { structuredContent: { ok: false } },
+    { structuredContent: { error: { code: "forbidden" } } },
+  ]) assert.equal(isMcpToolFailure(response), true);
+  assert.equal(isMcpToolFailure({ structuredContent: { ok: true, delivery: { status: "accepted" } } }), false);
 });
 
 test("duplicate files, identities and tokens are rejected rather than selecting the first profile", async context => {
@@ -673,20 +733,19 @@ test("real stdio host-scoped facade renames inherited contacts, opens an existin
 
   // 3) Non-member convB still denied on existing board; error still echoes exact submitted short caller
   const deniedNonMember = await client.callTool({ name: "communication_board", arguments: { caller: shortB, action: "read", board: existingBoard } });
-  assert.equal(deniedNonMember.isError, true);
-  assert.equal(errorCode(deniedNonMember), "forbidden");
+  assertBusinessFailure(deniedNonMember, "forbidden");
+  assert.equal(deniedNonMember.structuredContent.error.reason_code, "board_member_required");
+  assert.match(deniedNonMember.content[0].text, /活跃成员或管理员/u);
   assert.deepEqual(deniedNonMember.structuredContent.caller, shortB);
 
   // 4) Foreign machine & other-host impersonation still rejected with exact submitted caller echoed
   const impersonatedHost = { host: "codex", conversation_id: peerCodex.conversation_id };
   const deniedHost = await client.callTool({ name: "communication_board", arguments: { caller: impersonatedHost, action: "list" } });
-  assert.equal(deniedHost.isError, true);
-  assert.equal(errorCode(deniedHost), "caller_unregistered");
+  assertBusinessFailure(deniedHost, "caller_unregistered");
   assert.deepEqual(deniedHost.structuredContent.caller, impersonatedHost);
 
   const foreignMachine = { machine_id: "remote-machine", host: "antigravity", surface: "desktop", conversation_id: convA.conversation_id };
   const deniedForeign = await client.callTool({ name: "communication_contacts", arguments: { caller: foreignMachine, action: "list" } });
-  assert.equal(deniedForeign.isError, true);
-  assert.equal(errorCode(deniedForeign), "caller_unregistered");
+  assertBusinessFailure(deniedForeign, "caller_unregistered");
   assert.deepEqual(deniedForeign.structuredContent.caller, foreignMachine);
 });

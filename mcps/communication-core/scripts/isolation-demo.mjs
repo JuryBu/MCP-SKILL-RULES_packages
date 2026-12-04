@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { isMcpToolFailure } from "./mcp-result.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const temporaryRoot = fs.realpathSync(os.tmpdir());
@@ -85,7 +86,7 @@ async function connect(url, principal) {
 
 async function call(client, name, args) {
   const result = await client.callTool({ name, arguments: args });
-  assert.notEqual(result.isError, true, JSON.stringify(result.content));
+  assert.equal(isMcpToolFailure(result), false, JSON.stringify(result.content));
   assert.ok(result.structuredContent);
   return result.structuredContent;
 }
