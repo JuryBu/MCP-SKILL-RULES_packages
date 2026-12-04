@@ -5,6 +5,7 @@ const MAX_STEPS = 500;
 const USER_INPUT_TYPES = new Set(["user_input", "CORTEX_STEP_TYPE_USER_INPUT"]);
 const PLANNER_RESPONSE_TYPES = new Set(["planner_response", "CORTEX_STEP_TYPE_PLANNER_RESPONSE"]);
 const DONE_STATUSES = new Set(["DONE", "CORTEX_STEP_STATUS_DONE"]);
+const RUNNING_STATUSES = new Set(["RUNNING", "CASCADE_RUN_STATUS_RUNNING", "running"]);
 const DELIVERY_STRATEGIES = {
   next_model_boundary: "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
   when_idle: "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE",
@@ -79,6 +80,16 @@ export class AntigravityDeliveryAdapter {
       }
       const policy = input.message.envelope.delivery_policy;
       if (!Object.hasOwn(DELIVERY_STRATEGIES, policy)) return result(input, "failed_before_send", "unsupported_delivery_policy");
+      if (policy === "when_idle"
+        && input.message.envelope.origin?.kind === "external_event"
+        && typeof description?.status === "string"
+        && RUNNING_STATUSES.has(description.status)) {
+        return {
+          ...result(input, "busy", "target_running_waiting_for_idle"),
+          error: { code: "unavailable" },
+          evidence: { kind: "query", retry_after_ms: 5000 },
+        };
+      }
       payload = {
         cascadeId: input.target.conversation_id,
         items: [{ text: render(input) }],

@@ -482,3 +482,35 @@ test("query and observation never read thinking/raw fields or turn host acceptan
   assert.equal((await adapter.observeReply(makeInput())).native_message_id, "native-reply");
   assert.equal(invocations.some(invocation => invocation.method === "SendUserCascadeMessage"), false);
 });
+
+test("external_event when_idle waits in core while Antigravity is RUNNING instead of stacking UI Queued Messages", async () => {
+  const description = { status: "CASCADE_RUN_STATUS_RUNNING" };
+  const { adapter, invocations } = fixture({ description });
+  const makeEventInput = (policy) => {
+    const input = makeInput();
+    input.message.envelope.caller = { machine_id: "development", host: "event", surface: "system", conversation_id: "sub-timer-1" };
+    input.message.envelope.origin = { kind: "external_event", channel: "event_hub", source_ref: "sub-timer-1:event-batch-1" };
+    input.message.envelope.delivery_policy = policy;
+    return input;
+  };
+
+  // While RUNNING, external_event when_idle returns busy without calling SendUserCascadeMessage
+  const busyReceipt = await adapter.deliver(makeEventInput("when_idle"));
+  assertReceipt(busyReceipt, "busy");
+  assert.equal(busyReceipt.reason, "target_running_waiting_for_idle");
+  assert.equal(busyReceipt.evidence.retry_after_ms, 5000);
+  assert.equal(invocations.some(invocation => invocation.method === "SendUserCascadeMessage"), false);
+
+  // While RUNNING, external_event next_model_boundary still injects immediately
+  const steerReceipt = await adapter.deliver(makeEventInput("next_model_boundary"));
+  assertReceipt(steerReceipt, "accepted");
+  assert.equal(invocations.at(-1).method, "SendUserCascadeMessage");
+  assert.equal(invocations.at(-1).payload.deliveryStrategy, "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION");
+
+  // Once IDLE, external_event when_idle delivers with WHEN_IDLE strategy
+  description.status = "CASCADE_RUN_STATUS_IDLE";
+  const idleReceipt = await adapter.deliver(makeEventInput("when_idle"));
+  assertReceipt(idleReceipt, "accepted");
+  assert.equal(invocations.at(-1).method, "SendUserCascadeMessage");
+  assert.equal(invocations.at(-1).payload.deliveryStrategy, "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE");
+});
