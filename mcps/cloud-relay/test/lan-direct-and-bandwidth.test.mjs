@@ -895,3 +895,130 @@ test("Heartbeat timeout drop emits disconnected and CloudRelayPool auto-reconnec
     await node.close();
   }
 });
+
+test("Transient CERT_PIN_MISMATCH never permanently wedges reconnects: rejects bad cert, falls back to pinned alternate, and auto-recovers when real server returns", async () => {
+  const realNode = await startMockCloudNode({ nodeId: "node-pin-recover" });
+  const rogueNode = await startMockCloudNode({ nodeId: "node-pin-recover" }); // Distinct self-signed cert!
+  assert.notEqual(realNode.certSha256, rogueNode.certSha256);
+
+  // Part 1: Hijacked primary endpoint + valid secondary endpoint -> emits security_warning, still falls back and connects to real pinned endpoint!
+  const dualEpManifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: "node-pin-recover",
+        state: "ACTIVE",
+        priority: 100,
+        cert_sha256: realNode.certSha256,
+        endpoints: [
+          { host: "127.0.0.1", port: rogueNode.port, high_bandwidth: true },
+          { host: "127.0.0.1", port: realNode.port, high_bandwidth: false },
+        ],
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+  const poolFallback = new CloudRelayPool({
+    clusterSecret: CLUSTER_SECRET,
+    peerId: "M_pin_fb",
+    machineId: "pin_fb",
+    subscribedEntities: ["M_pin_fb"],
+    initialManifest: dualEpManifest,
+    autoRangeSync: false,
+    connectTimeoutMs: 1_500,
+    reconnectBaseMs: 30,
+    reconnectMaxMs: 90,
+    watchdogIntervalMs: 80,
+  });
+
+  // Part 2: Single endpoint temporarily hijacked during WAN flap -> strict rejection, exposes last_error_code in getPoolStatus,
+  // schedules conservative probe, and auto-recovers 100% once the real pinned server returns on the same port!
+  let serveRogue = true;
+  const proxySockets = new Set();
+  const switchingServer = net.createServer((clientSock) => {
+    const upstream = net.connect({ host: "127.0.0.1", port: serveRogue ? rogueNode.port : realNode.port });
+    proxySockets.add(clientSock);
+    proxySockets.add(upstream);
+    const cleanup = () => {
+      proxySockets.delete(clientSock);
+      proxySockets.delete(upstream);
+      clientSock.destroy();
+      upstream.destroy();
+    };
+    clientSock.on("error", cleanup);
+    upstream.on("error", cleanup);
+    clientSock.on("close", cleanup);
+    upstream.on("close", cleanup);
+    clientSock.pipe(upstream);
+    upstream.pipe(clientSock);
+  });
+  await new Promise((resolve) => switchingServer.listen(0, "127.0.0.1", resolve));
+  const switchPort = switchingServer.address().port;
+
+  const singleEpManifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: "node-pin-recover",
+        state: "ACTIVE",
+        priority: 100,
+        cert_sha256: realNode.certSha256,
+        endpoints: [{ host: "127.0.0.1", port: switchPort, servername: "catrelay-v1.internal", high_bandwidth: true }],
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+  const poolRecover = new CloudRelayPool({
+    clusterSecret: CLUSTER_SECRET,
+    peerId: "M_pin_rec",
+    machineId: "pin_rec",
+    subscribedEntities: ["M_pin_rec"],
+    initialManifest: singleEpManifest,
+    autoRangeSync: false,
+    connectTimeoutMs: 1_500,
+    reconnectBaseMs: 30,
+    reconnectMaxMs: 100,
+    watchdogIntervalMs: 80,
+  });
+
+  try {
+    const fbWarnings = [];
+    poolFallback.on("security_warning", (w) => fbWarnings.push(w));
+    await poolFallback.start({ waitForAll: true, timeoutMs: 3_000 });
+    assert.deepEqual(poolFallback.getAuthenticatedNodeIds(), ["node-pin-recover"]);
+    assert.ok(fbWarnings.some((w) => w.code === "CERT_PIN_MISMATCH"), "Must emit security_warning for rogue endpoint");
+
+    // Part 2: Start while endpoint is hijacked -> MUST NOT authenticate, MUST report CERT_PIN_MISMATCH & schedule reconnect!
+    const recWarnings = [];
+    poolRecover.on("security_warning", (w) => recWarnings.push(w));
+    await poolRecover.start({ waitForAny: false });
+    await waitFor(() => {
+      const st = poolRecover.getPoolStatus().nodes.find((n) => n.node_id === "node-pin-recover");
+      return st && st.failures >= 1 && st.last_error_code === "CERT_PIN_MISMATCH";
+    }, 3_000);
+    const badStatus = poolRecover.getPoolStatus().nodes.find((n) => n.node_id === "node-pin-recover");
+    assert.equal(badStatus.authenticated, false);
+    assert.equal(badStatus.last_error_code, "CERT_PIN_MISMATCH");
+    assert.ok(badStatus.reconnect_scheduled || badStatus.connecting, "Must keep conservative probe alive instead of wedging permanently");
+    assert.ok(recWarnings.some((w) => w.code === "CERT_PIN_MISMATCH"));
+
+    // WAN recovers -> real pinned certificate returns on the same port -> MUST auto-heal without restart!
+    serveRogue = false;
+    await waitFor(() => poolRecover.getAuthenticatedNodeIds().includes("node-pin-recover"), 3_000);
+    const healedStatus = poolRecover.getPoolStatus().nodes.find((n) => n.node_id === "node-pin-recover");
+    assert.equal(healedStatus.authenticated, true);
+    assert.equal(healedStatus.failures, 0);
+    assert.equal(healedStatus.last_error_code, null);
+  } finally {
+    await poolFallback.close();
+    await poolRecover.close();
+    for (const s of [...proxySockets]) s.destroy();
+    await new Promise((r) => switchingServer.close(() => r()));
+    await realNode.close();
+    await rogueNode.close();
+  }
+});

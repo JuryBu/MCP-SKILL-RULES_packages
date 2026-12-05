@@ -401,8 +401,18 @@ export class CloudNodeConnection extends EventEmitter {
         finishReject(createRelayError("TCP_CONNECT_ERROR", `TCP connect failed: ${err.message}`, { cause: err }));
       });
 
+      rawSocket.once("close", () => {
+        if (!settled && !tlsSocket) {
+          this.#closeController.signal.removeEventListener("abort", onAbort);
+          finishReject(createRelayError("CONNECTION_CLOSED", "TCP socket closed before connect"));
+        }
+      });
+
       rawSocket.once("connect", () => {
-        if (settled || this.#closed) return;
+        if (settled || this.#closed) {
+          if (!rawSocket.destroyed) rawSocket.destroy();
+          return;
+        }
         rawSocket.setNoDelay(true);
         // Direct TLS 1.3 upgrade with optional non-IP SNI/ALPN and mandatory strict leaf-DER SHA-256 pinning.
         tlsSocket = tls.connect({
@@ -430,6 +440,10 @@ export class CloudNodeConnection extends EventEmitter {
 
         tlsSocket.once("secureConnect", () => {
           this.#closeController.signal.removeEventListener("abort", onAbort);
+          if (settled || this.#closed || tlsSocket.destroyed || !rawSocket || rawSocket.destroyed) {
+            finishReject(createRelayError("CONNECTION_CLOSED", `TLS socket closed during secureConnect for ${this.#nodeId}`));
+            return;
+          }
           const peerCert = tlsSocket.getPeerCertificate(false);
           if (!peerCert || !Buffer.isBuffer(peerCert.raw) || peerCert.raw.length === 0) {
             finishReject(createRelayError("CERT_PIN_MISSING", `Peer ${this.#nodeId} presented no leaf certificate`));

@@ -479,6 +479,50 @@ async function runMainFromCli() {
   const bridge = await startCatLinkBridge(cfg);
   console.log(JSON.stringify({ event: "catlink_bridge_listening", ...bridge.runtimeInfo }));
 
+  // Lightweight throttled cloud-pool diagnostics in bridge.log for rapid WAN-flap forensics
+  const lastErrLogAt = new Map();
+  bridge.pool.on("node_connected", ({ nodeId, endpoint }) => {
+    lastErrLogAt.delete(nodeId);
+    console.error(
+      JSON.stringify({
+        event: "cloud_node_connected",
+        ts: new Date().toISOString(),
+        node_id: nodeId,
+        port: endpoint?.port ?? null,
+      })
+    );
+  });
+  bridge.pool.on("node_disconnected", ({ nodeId }) => {
+    console.error(JSON.stringify({ event: "cloud_node_disconnected", ts: new Date().toISOString(), node_id: nodeId }));
+  });
+  bridge.pool.on("node_connect_error", ({ nodeId, error }) => {
+    const code = error?.code ?? "CONNECT_ERROR";
+    const key = `${nodeId}:${code}`;
+    const now = Date.now();
+    if (now - (lastErrLogAt.get(key) ?? 0) < 60_000) return;
+    lastErrLogAt.set(key, now);
+    console.error(
+      JSON.stringify({
+        event: "cloud_node_connect_error",
+        ts: new Date().toISOString(),
+        node_id: nodeId,
+        code,
+        message: String(error?.message ?? "").slice(0, 200),
+      })
+    );
+  });
+  bridge.pool.on("security_warning", (warn) => {
+    console.error(
+      JSON.stringify({
+        event: "cloud_security_warning",
+        ts: new Date().toISOString(),
+        code: warn?.code ?? "SECURITY_WARNING",
+        node_id: warn?.nodeId ?? null,
+        port: warn?.endpoint?.port ?? null,
+      })
+    );
+  });
+
   let shuttingDown = false;
   const handleExit = () => {
     if (shuttingDown) return;

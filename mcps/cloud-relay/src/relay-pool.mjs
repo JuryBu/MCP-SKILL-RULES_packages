@@ -367,8 +367,12 @@ export class CloudRelayPool extends EventEmitter {
         lastSelectedAtMs: 0,
         lastFailureAtMs: 0,
         lastErrorCode: null,
+        lastErrorMessage: null,
         reconnectTimer: null,
+        nextReconnectAtMs: 0,
         connecting: false,
+        connectingStartedAtMs: 0,
+        connectAttemptId: 0,
       };
       this.#entries.set(nodeId, entry);
       connectPromises.push(this.#connectEntry(nodeId, entry));
@@ -403,13 +407,34 @@ export class CloudRelayPool extends EventEmitter {
     if (!Number.isFinite(this.#watchdogIntervalMs) || this.#watchdogIntervalMs <= 0) return;
     this.#watchdogTimer = setInterval(() => {
       if (this.#closed || !this.#started) return;
+      const now = Date.now();
       for (const [nodeId, entry] of this.#entries.entries()) {
-        if (entry.connecting || entry.reconnectTimer) continue;
         if (entry.conn?.isAuthenticated && entry.conn?.isConnected) continue;
-        if (entry.lastErrorCode === "CERT_PIN_MISMATCH" || entry.lastErrorCode === "CERT_PIN_MISSING") {
-          continue;
+        if (entry.connecting) {
+          const epCount = Math.max(1, selectOrderedEndpoints(entry.desc).length);
+          const maxStuckMs = Math.max(60_000, epCount * (this.#connectTimeoutMs + 5_000) + 30_000);
+          if (entry.connectingStartedAtMs > 0 && now - entry.connectingStartedAtMs >= maxStuckMs) {
+            const stuckMs = now - entry.connectingStartedAtMs;
+            entry.connectAttemptId += 1;
+            entry.connecting = false;
+            entry.connectingStartedAtMs = 0;
+            entry.lastErrorCode = "CONNECT_STUCK_RESET";
+            entry.lastErrorMessage = `Connect attempt stuck for ${stuckMs}ms; reset by watchdog`;
+            entry.lastFailureAtMs = now;
+            this.emit("node_connect_error", {
+              nodeId,
+              error: createRelayError("CONNECT_STUCK_RESET", entry.lastErrorMessage),
+            });
+          } else {
+            continue;
+          }
         }
-        this.#scheduleReconnect(nodeId, entry);
+        if (entry.reconnectTimer) continue;
+        const isCertPinError =
+          entry.lastErrorCode === "CERT_PIN_MISMATCH" || entry.lastErrorCode === "CERT_PIN_MISSING";
+        this.#scheduleReconnect(nodeId, entry, {
+          minDelayMs: isCertPinError ? this.#reconnectMaxMs : 0,
+        });
       }
     }, this.#watchdogIntervalMs);
     this.#watchdogTimer.unref?.();
@@ -427,20 +452,28 @@ export class CloudRelayPool extends EventEmitter {
       clearTimeout(entry.reconnectTimer);
       entry.reconnectTimer = null;
     }
+    if (entry) {
+      entry.nextReconnectAtMs = 0;
+    }
   }
 
-  #scheduleReconnect(nodeId, entry) {
+  #scheduleReconnect(nodeId, entry, { minDelayMs = 0 } = {}) {
     if (this.#closed || !this.#started) return;
     if (this.#entries.get(nodeId) !== entry) return;
     if (entry.reconnectTimer || entry.connecting) return;
 
     const exp = Math.min(entry.failures, 8);
-    const baseDelay = Math.min(this.#reconnectMaxMs, this.#reconnectBaseMs * (2 ** exp));
+    const baseDelay = Math.max(
+      Math.max(0, Number(minDelayMs) || 0),
+      Math.min(this.#reconnectMaxMs, this.#reconnectBaseMs * (2 ** exp))
+    );
     const jitter = Math.floor(Math.random() * Math.min(250, baseDelay * 0.2));
     const delayMs = baseDelay + jitter;
+    entry.nextReconnectAtMs = Date.now() + delayMs;
 
     entry.reconnectTimer = setTimeout(() => {
       entry.reconnectTimer = null;
+      entry.nextReconnectAtMs = 0;
       if (this.#closed || this.#entries.get(nodeId) !== entry) return;
       this.#connectEntry(nodeId, entry).catch(() => {});
     }, delayMs);
@@ -450,104 +483,125 @@ export class CloudRelayPool extends EventEmitter {
   async #connectEntry(nodeId, entry) {
     if (this.#closed || this.#entries.get(nodeId) !== entry) return null;
     if (entry.connecting) return null;
+    const attemptId = ++entry.connectAttemptId;
     entry.connecting = true;
+    entry.connectingStartedAtMs = Date.now();
     this.#clearReconnectTimer(entry);
 
-    const endpoints = selectOrderedEndpoints(entry.desc);
-    if (endpoints.length === 0) {
-      entry.connecting = false;
-      throw createRelayError("NO_NODE_ENDPOINTS", `Node ${nodeId} has no valid endpoints`);
-    }
-
-    const previousConn = entry.conn;
-    if (previousConn) {
-      entry.conn = null;
-      previousConn.removeAllListeners?.();
-      await previousConn.close().catch(() => {});
-    }
+    const isStillCurrentAttempt = () =>
+      !this.#closed && this.#entries.get(nodeId) === entry && entry.connectAttemptId === attemptId;
 
     let lastErr = null;
-    for (const ep of endpoints) {
-      if (this.#closed || this.#entries.get(nodeId) !== entry) {
-        entry.connecting = false;
-        return null;
+    try {
+      const endpoints = selectOrderedEndpoints(entry.desc);
+      if (endpoints.length === 0) {
+        throw createRelayError("NO_NODE_ENDPOINTS", `Node ${nodeId} has no valid endpoints`);
       }
-      const conn = new CloudNodeConnection({
-        nodeId,
-        host: ep.host,
-        port: ep.port,
-        highBandwidth: Boolean(ep.high_bandwidth),
-        priority: Number(entry.desc.priority ?? 100),
-        expectedCertSha256: entry.desc.cert_sha256,
-        servername: ep.servername ?? null,
-        alpnProtocols: ep.alpn_protocols ?? ep.alpn ?? null,
-        clusterSecret: this.#clusterSecret,
-        peerId: this.#peerId,
-        machineId: this.#machineId,
-        role: this.#role,
-        subscribedEntities: this.#subscribedEntities,
-        accessTokens: this.#accessTokens,
-        knownEpoch: this.epoch,
-        initialState: entry.desc.state,
-        ringStore: this.#ringStore,
-        autoRangeSync: this.#autoRangeSync,
-        connectTimeoutMs: this.#connectTimeoutMs,
-        pingIntervalMs: this.#pingIntervalMs,
-        ...(this.#pingTimeoutMs !== undefined ? { pingTimeoutMs: this.#pingTimeoutMs } : {}),
-      });
 
-      try {
-        const authOk = await conn.connect({ deferAutoRangeSync: true });
-        if (this.#closed || this.#entries.get(nodeId) !== entry) {
+      const previousConn = entry.conn;
+      if (previousConn) {
+        entry.conn = null;
+        previousConn.removeAllListeners?.();
+        await previousConn.close().catch(() => {});
+      }
+
+      for (const ep of endpoints) {
+        if (!isStillCurrentAttempt()) return null;
+        const conn = new CloudNodeConnection({
+          nodeId,
+          host: ep.host,
+          port: ep.port,
+          highBandwidth: Boolean(ep.high_bandwidth),
+          priority: Number(entry.desc.priority ?? 100),
+          expectedCertSha256: entry.desc.cert_sha256,
+          servername: ep.servername ?? null,
+          alpnProtocols: ep.alpn_protocols ?? ep.alpn ?? null,
+          clusterSecret: this.#clusterSecret,
+          peerId: this.#peerId,
+          machineId: this.#machineId,
+          role: this.#role,
+          subscribedEntities: this.#subscribedEntities,
+          accessTokens: this.#accessTokens,
+          knownEpoch: this.epoch,
+          initialState: entry.desc.state,
+          ringStore: this.#ringStore,
+          autoRangeSync: this.#autoRangeSync,
+          connectTimeoutMs: this.#connectTimeoutMs,
+          pingIntervalMs: this.#pingIntervalMs,
+          ...(this.#pingTimeoutMs !== undefined ? { pingTimeoutMs: this.#pingTimeoutMs } : {}),
+        });
+
+        try {
+          const authOk = await conn.connect({ deferAutoRangeSync: true });
+          if (!isStillCurrentAttempt()) {
+            conn.removeAllListeners?.();
+            await conn.close().catch(() => {});
+            return null;
+          }
+          entry.conn = conn;
+          this.#bindConnectionEvents(nodeId, entry, conn);
+          entry.failures = 0;
+          entry.lastErrorCode = null;
+          entry.lastErrorMessage = null;
+          entry.nextReconnectAtMs = 0;
+          entry.connecting = false;
+          entry.connectingStartedAtMs = 0;
+          if (!conn.isAuthenticated || !conn.isConnected) {
+            entry.failures += 1;
+            entry.lastFailureAtMs = Date.now();
+            this.emit("node_disconnected", { nodeId });
+            this.#scheduleReconnect(nodeId, entry);
+            return null;
+          }
+          if (authOk?.manifest) {
+            const remoteEpoch = Number(authOk.manifest.epoch ?? 0);
+            if (this.#manifest && this.epoch > remoteEpoch && verifyClusterManifest(this.#clusterSecret, this.#manifest)) {
+              // Heal wiped or lagging cloud node with our higher-epoch signed ClusterManifest before RangeSync!
+              await conn.sendAdminControl("sync_manifest", { manifest: this.#manifest }, { timeoutMs: 5_000 }).catch(() => {});
+            } else {
+              await this.applyManifest(authOk.manifest);
+            }
+          }
+          if (this.#autoRangeSync && isStillCurrentAttempt() && entry.conn === conn) {
+            conn.startBackgroundRangeSync();
+          }
+          this.emit("node_connected", { nodeId, authOk, endpoint: { host: ep.host, port: ep.port, servername: ep.servername ?? null } });
+          return authOk;
+        } catch (err) {
+          lastErr = err;
           conn.removeAllListeners?.();
           await conn.close().catch(() => {});
-          return null;
-        }
-        entry.conn = conn;
-        this.#bindConnectionEvents(nodeId, entry, conn);
-        entry.failures = 0;
-        entry.lastErrorCode = null;
-        entry.connecting = false;
-        if (!conn.isAuthenticated || !conn.isConnected) {
-          entry.failures += 1;
-          entry.lastFailureAtMs = Date.now();
-          this.emit("node_disconnected", { nodeId });
-          this.#scheduleReconnect(nodeId, entry);
-          return null;
-        }
-        if (authOk?.manifest) {
-          const remoteEpoch = Number(authOk.manifest.epoch ?? 0);
-          if (this.#manifest && this.epoch > remoteEpoch && verifyClusterManifest(this.#clusterSecret, this.#manifest)) {
-            // Heal wiped or lagging cloud node with our higher-epoch signed ClusterManifest before RangeSync!
-            await conn.sendAdminControl("sync_manifest", { manifest: this.#manifest }, { timeoutMs: 5_000 }).catch(() => {});
-          } else {
-            await this.applyManifest(authOk.manifest);
+          if (err?.code === "CERT_PIN_MISMATCH" || err?.code === "CERT_PIN_MISSING") {
+            // Reject this untrusted connection strictly (zero credentials sent), emit warning,
+            // and still allow trying alternate pinned endpoints (each enforces its own strict SHA-256 pin).
+            this.emit("security_warning", {
+              code: err.code,
+              nodeId,
+              endpoint: { host: ep.host, port: ep.port, servername: ep.servername ?? null },
+              message: err.message,
+            });
           }
         }
-        if (this.#autoRangeSync && !this.#closed && this.#entries.get(nodeId) === entry && entry.conn === conn) {
-          conn.startBackgroundRangeSync();
-        }
-        this.emit("node_connected", { nodeId, authOk, endpoint: { host: ep.host, port: ep.port, servername: ep.servername ?? null } });
-        return authOk;
-      } catch (err) {
-        lastErr = err;
-        conn.removeAllListeners?.();
-        await conn.close().catch(() => {});
-        // Never fall back to another endpoint on cryptographic cert pin failure.
-        if (err.code === "CERT_PIN_MISMATCH" || err.code === "CERT_PIN_MISSING") {
-          break;
-        }
+      }
+    } finally {
+      if (entry.connectAttemptId === attemptId) {
+        entry.connecting = false;
+        entry.connectingStartedAtMs = 0;
       }
     }
 
-    entry.connecting = false;
+    if (!isStillCurrentAttempt()) return null;
     entry.failures += 1;
     entry.lastFailureAtMs = Date.now();
-    entry.lastErrorCode = lastErr?.code ?? null;
+    entry.lastErrorCode = lastErr?.code ?? "CONNECT_FAILED";
+    entry.lastErrorMessage = lastErr?.message ? String(lastErr.message).slice(0, 240) : null;
     this.emit("node_connect_error", { nodeId, error: lastErr });
-    if (lastErr?.code !== "CERT_PIN_MISMATCH" && lastErr?.code !== "CERT_PIN_MISSING") {
-      this.#scheduleReconnect(nodeId, entry);
-    }
+    // Even on transient ISP/captive-portal CERT_PIN_* interruptions during WAN flaps, never permanently
+    // wedge the node at 0/N: enforce strict pin rejection on every attempt and probe conservatively.
+    const isCertPinError = lastErr?.code === "CERT_PIN_MISMATCH" || lastErr?.code === "CERT_PIN_MISSING";
+    this.#scheduleReconnect(nodeId, entry, {
+      minDelayMs: isCertPinError ? this.#reconnectMaxMs : 0,
+    });
     throw lastErr;
   }
 
@@ -1675,6 +1729,12 @@ export class CloudRelayPool extends EventEmitter {
         ...metrics,
         failures: entry.failures,
         success_count: entry.successCount,
+        connecting: Boolean(entry.connecting),
+        reconnect_scheduled: Boolean(entry.reconnectTimer),
+        next_reconnect_at_ms: entry.nextReconnectAtMs || null,
+        last_failure_at_ms: entry.lastFailureAtMs || null,
+        last_error_code: entry.lastErrorCode ?? null,
+        last_error_message: entry.lastErrorMessage ?? null,
       });
     }
     const ringStats = this.#ringStore.getStats();
