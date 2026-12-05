@@ -129,6 +129,12 @@ function recoveryMessageBody(event) {
   const serverAttempt = event.attemptStarted === true ? event.serverAttempt : event.nextServerAttempt;
   const context = [transport === "http" ? "HTTP" : transport === "ws" ? "WebSocket" : null,
     serverAttempt > 0 ? `上游请求第${serverAttempt}次` : null].filter(Boolean);
+  if (event.phase === "waiting" && transport === "ws" && event.reason === "WS_CONNECTION_ERROR"
+    && ["rejected", "not_sent"].includes(event.acceptance) && automaticRecoveryCycle(event)
+    && nonnegative(event.retryAfterMs) && event.retryAfterMs > 0) {
+    const seconds = Math.ceil(event.retryAfterMs / 1_000);
+    return `模型连接中断，约 ${seconds} 秒后进行第${event.retryNumber}次 WebSocket 重连，可取消当前回合`;
+  }
   let message;
   if (event.phase === "failed") message = `${cause}，本次请求的自动恢复已结束，请核对错误后继续`;
   else if (event.phase === "stopped") message = userInterrupted(event) ? "当前回合已按请求停止" : "本次请求连接已关闭";

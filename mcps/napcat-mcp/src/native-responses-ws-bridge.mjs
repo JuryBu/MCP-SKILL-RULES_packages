@@ -1088,7 +1088,8 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             acceptance: operation.acceptance === false ? "rejected" : operation.acceptance === true ? "accepted" : "unknown",
             httpStatusCode: Number.isInteger(error?.httpStatus) ? error.httpStatus : null, startedAt: Date.now(),
             category: recoveryPolicy.category, retryAction: job.httpFallback ? "retry" : "reconnect", attemptStarted: false };
-          recoveryState(job, "waiting", recoveryCycle);
+          recoveryState(job, "waiting", !job.httpFallback && error?.code === "WS_CONNECTION_ERROR"
+            ? { ...recoveryCycle, retryAfterMs: delayMs } : recoveryCycle);
           waitForRecoveryAction(delayMs, job, { onKeepalive: () => {
             if (isClosing?.() || peerClosed || peer.readyState !== webSocketOpen) job.cancel();
           }, keepaliveIntervalMs: 100 }).then(action => {
