@@ -369,7 +369,13 @@ const eventsTool = tool("events", "events",
     new_alias: optional(textField(128)),
     note: optional(textField(256)),
     provider: optional(choiceField(["github", "local_file", "local_event", "timer"])),
-    source: optional(openObjectField("事件源配置对象（按 provider 类型填写）")),
+    source: optional(openObjectField(
+      "事件源配置对象（按 provider 填写）：" +
+      "timer={kind:\"cron\",expr:\"*/12 * * * *\",timezone?,title?,summary?,payload?} 或 {kind:\"once\",at:\"ISO8601\",timezone?,title?,summary?,payload?}；" +
+      "github={repo:\"owner/name\",events?,state?,per_page?,auth_profile?}；" +
+      "local_file={path,format?:\"jsonl\"|\"json\"|\"text_lines\"|\"dir_new_files\",encoding?,topic?}；" +
+      "local_event={topic_pattern,allowed_emitters?}",
+    )),
     match: optional(openObjectField("可选万能条件与进度阈值匹配规则")),
     targets: optional(arrayField(eventTargetField, 16)),
     notify_mode: optional(choiceField(["instant", "digest", "silent"])),

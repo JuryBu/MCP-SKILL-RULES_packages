@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CoreError } from "../src/contracts.mjs";
-import { createMcpHttpServer } from "../src/mcp-server.mjs";
+import { createMcpHttpServer, listCommunicationToolDefinitions } from "../src/mcp-server.mjs";
 import { parseCliArguments, runCli, startFromConfig } from "../src/cli.mjs";
 
 const caller = { machine_id: "synthetic-machine", host: "synthetic-host", surface: "desktop", conversation_id: "synthetic-source" };
@@ -583,4 +583,20 @@ test("CLI支持带BOM的UTF8配置，启动后正常关闭自有核心与SQLite"
   await service.close();
   await service.close();
   assert.ok((await stat(join(stateDir, "core.sqlite"))).size > 0);
+});
+
+test("communication_events 的 source Schema 描述包含四类事件源关键字段提示", () => {
+  const defs = listCommunicationToolDefinitions({ includeEvents: true });
+  const eventsDef = defs.find(item => item.name === "communication_events");
+  assert.ok(eventsDef, "缺少 communication_events 工具定义");
+  const desc = eventsDef.inputSchema?.properties?.source?.description ?? "";
+  for (const token of [
+    'timer={kind:"cron",expr:',
+    '{kind:"once",at:',
+    'github={repo:',
+    'local_file={path',
+    'local_event={topic_pattern',
+  ]) {
+    assert.ok(desc.includes(token), `source 描述缺少关键提示: ${token}`);
+  }
 });
