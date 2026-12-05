@@ -1,6 +1,6 @@
 # 跨端交流核心与外部消息渠道规范（Antigravity 2.0）
 
-调用 `communication-core` 十四工具（按连接 Schema 核准）、处理 `[COMMUNICATION_CORE ...]` 入站消息、操作交流板与事件钩子、按 ID 与本机其它反重力/Codex 对话协同，或通过外部 IM（QQ/微信等）与用户交流前读取本专题。已读未变且正文仍在上下文时跨轮复用。
+调用 `communication-core` 十四工具（按连接 Schema 核准）、处理 `[COMMUNICATION_CORE ...]` 入站消息、操作交流板与事件钩子、按 ID 与本机其它反重力/Codex 对话协同，或通过外部 IM / 猫猫连线（CatLink）与用户交流前读取本专题。已读未变且正文仍在上下文时跨轮复用。
 
 ---
 
@@ -29,7 +29,7 @@
 - `communication_get_status`：**只读实时查询**整端在线态（仅传 `host`；整端探测 `can_deliver="unknown"` 属正常态，判离线认准 `host_can_receive=false`/`transport_ready=false`）或单对话存在/运行/投递能力与只读 `model_observation`（区分 `current_selection` 与 `last_invocation`，不懒登记写库；跨机单对话查询自动逐级瘦身 2–10s 实回最新模型与步数）。
 - `communication_read_channel_messages` / `communication_download_attachment`：只读查询获准外部渠道窗口最近消息（含未 `@` 内容，不消费事件）及按当次返回的内存 `attachment_ref` 下载附件（支持普通图片与文件原件拉取看图，不传 URL/裸 `fileId`；结果 `unknown` 查原记录不换引用重下，仅明确失败传原 `expected_operation_id` + `retry_failed: true` 重试）；支持引用回复 4 小时热池、多条连续引用全量转发，以及群聊精确命中已登记 bot 原消息且通过授权校验时免 `@`（普通群聊约束不变）。
 - `communication_manage_channel_binding`：按代次 `bind`/`get`/`list`/`remove` 获准聊天窗口；`bind`/`remove` 前先 `get` 拿准 `generation`（未登记 `binding: null` 传 `0`，含 `deleted: true` 墓碑或更新自身须传当前 `generation`，遇冲突不强抢）；必核 `capture` 为 `consumer_enabled: true`、`status: "ready"`、`native_status: "open"` 且无 `gap`/`last_error` 才算采集就绪（`remove` 必传准确 `expected_generation` 并核实变 `"closed"`）。
-- **多机实证与未上线边界（区分已实证、待重登与后续项）**：跨机中继已支持热切为**自建多云常驻信道主干（`FallbackRelayTransport`）+ 外部 IM 全自动透明兜底**——日常跨机直信、附件、`get_status` 与交流板同步**默认不填额外参数调交流核心即自动走多云主干**（亚秒至秒级，不再依赖本机 QQ/外部 IM 在线）；云健康态直信动态松绑至 `256 KiB` 文本 / `64 MiB` 单件 / `128 MiB` 总量，多云全断自动降级外部 IM 时回退 `1,800` 字 / `15 MiB`（跨机交流板同步文件暂沿用 `15 MiB`）；公网验签 Webhook `cloud.webhook.*` 在已配机可接入事件引擎。**跨机协作优先直接走交流核心（由核心自动择路），非多云降级态的旧 NapCat/QQ 走不通就改试交流核心多云中转，不必原地死等**（旧 NapCat 任务仍按原协议独立维护，不互相替代 ACK；面向用户本人的私聊/获准群聊仍走开发机本机外部 IM，独立云客户端另归后续）。跨机三端互通、可信对端共享入口跨机 `in_reply_to`、第 14 工具 `communication_events` 与二级折叠维护分组（成员以当次 `list`/`get` 实返为准）及 `save_sender` 修复、前置拒发细分原因码与限流退避回收、离线排队自动补投均按各机实际热切与连接 Schema 实测口径记录；已登记的开机计划任务在真实自然重登前如实标注「待下次自然重登验证」；跨机交付继续排除他机专用本地实验流代理脚本与 `antigravity-model-*`；经核心读完整历史、跨端全文搜、经核心切模型及未配置渠道仍属后续项，不提前写成已上线。
+- **多机实证与未上线边界（区分已实证、待重登与后续项）**：跨机中继已支持热切为**自建多云常驻信道主干（`FallbackRelayTransport`）+ 外部 IM 全自动透明兜底**——日常跨机直信、附件、`get_status` 与交流板同步**默认不填额外参数调交流核心即自动走多云主干**（亚秒至秒级，不再依赖本机 QQ/外部 IM 在线）；云健康态直信动态松绑至 `256 KiB` 文本 / `64 MiB` 单件 / `128 MiB` 总量，多云全断自动降级外部 IM 时回退 `1,800` 字 / `15 MiB`（跨机交流板同步文件暂沿用 `15 MiB`）；公网验签 Webhook `cloud.webhook.*` 在已配机可接入事件引擎。**跨机协作优先直接走交流核心（由核心自动择路），非多云降级态的旧 NapCat/QQ 走不通就改试交流核心多云中转，不必原地死等**（旧 NapCat 任务仍按原协议独立维护，不互相替代 ACK；面向用户本人的私聊已支持猫猫连线（CatLink）单聊回环出站与本人入站，通过 `catlink_primary` 挂载在私聊路由上，旧 QQ 群聊与私聊引用回复继续沿原通道保留）。跨机三端互通、可信对端共享入口跨机 `in_reply_to`、第 14 工具 `communication_events` 与二级折叠维护分组（成员以当次 `list`/`get` 实返为准）及 `save_sender` 修复、前置拒发细分原因码与限流退避回收、离线排队自动补投均按各机实际热切与连接 Schema 实测口径记录；已登记的开机计划任务在真实自然重登前如实标注「待下次自然重登验证」；跨机交付继续排除他机专用本地实验流代理脚本与 `antigravity-model-*`；经核心读完整历史、跨端全文搜、经核心切模型及未配置渠道仍属后续项，不提前写成已上线。
 
 ### 2. 五条发信防坑要点
 1. **真实四字段 `caller`**：每次必传当前会话真实 `{machine_id, host: "antigravity", surface: "desktop", conversation_id: "<当前真实ID>"}`，不用 `"*"` 或借用他线身份。
@@ -42,7 +42,9 @@
 
 ## 三、外部 IM 主动沟通、按意义及时报信与健康验收
 
-1. **外部 IM 来信必回原渠道**：收到经核心转送的外部 IM 本人消息，调查前简短说明和最终结果一律沿原关联（`in_reply_to` 填本条入站 `message_id`、正文自然中文不手搓 `[CQ:...]`、无需等回复设 `reply_required=false`）送回原渠道，绝不让用户在原渠道空等。
+1. **外部 IM 与猫猫连线（CatLink）来信必立刻更新状态并经核心回送（绝不只在 IDE 窗口打字）**：
+   - **猫猫连线（`channel=catlink` / `source_ref=owner-catlink`）精确出站防坑**：**勿填 `host="catlink"`**（会报 `host_not_enabled`），也**勿把 CatLink 入站 `message_id` 填进 `in_reply_to`**（跨 host 会报 `invalid_reply`，且核心刻意将带 `in_reply_to` 留给旧 QQ 原渠道回复）；正确做法是调 `communication_send_message` 发给本机通讯录已登记的私聊别名（如 `target: {contact: "用户私聊"}`）且**省略 `in_reply_to`**（无需等回复设 `reply_required=false`），由 `catlink-owner` 适配器透明推回手机/电脑猫猫连线对话框（遇 `catlink_receipt_unconfirmed` 沿原投递查，不改走 QQ 重发）。收到来信首拍立刻 `communication_ack_processing(processing)` 更新状态，需要调查时先经私聊路由简短回一句告知已收到正在查，能秒答的小问题直接答清；办妥后再经同一路由发清晰结论并 `ack_processing(done)`，不让用户在客户端对话框干等。
+   - **旧 QQ 等外部 IM 来信**：调查前简短说明与最终结果一律沿原关联（`in_reply_to` 填本条入站 `message_id`、正文自然中文不手搓 `[CQ:...]`、无需等回复设 `reply_required=false`）送回原渠道，并同步推进 `ack_processing`。
 2. **外部 IM 按常识自然决定发或不发（既非「一定要发」，亦非「一定不发」）**：
    - **时段与许可按私有约定优先**：用户已在 `personal-care.local.md` 明确全天候不打扰的渠道（如 QQ），夜间或休息不构成静默理由；未作约定的渠道在休息时段只暂停普通提醒，后台代理协作仍按默认 `next_model_boundary` 照推。
    - **完全按常识看值不值得说，破除两个极端**：外部 IM 通知不是机械规定——有真正值得说一声的事（重要完工、真能让用户安心的进展、需知会/拍板/协助的问题、安全暂停、人工登录与持续中断）时，通过已获准路由自然发一声；没必要专门打一声招呼的普通碎步或心跳就自然不发，不用为了走流程硬凑一条。**也别把「不发消息吵人 / 未发催扰」当口头禅挂嘴边，更不在跨对话间互传自我设限**（除非用户当轮明说暂别发）。
