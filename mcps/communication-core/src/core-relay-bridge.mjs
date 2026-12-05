@@ -810,7 +810,9 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
     if (!initial && Date.parse(expiresAt) <= core.nowMs()) throw new CoreError("expired", "原跨机消息已过期");
     const inspectedAttachments = inspectInboundStagedFiles(inbound.staged_files);
     const attachmentDigestItems = inspectedAttachments.map(({ name, bytes, sha256 }) => ({ name, bytes, sha256 }));
+    const replyRequired = inbound.meta?.reply_required === true;
     const hash = digest({ source, members, recipientsVisible, body: inbound.body, deliveryPolicy: inbound.meta.delivery_policy, expiresAt,
+      ...(replyRequired ? { replyRequired: true } : {}),
       ...(inboundOrigin ? { origin: inboundOrigin } : {}),
       ...(attachmentDigestItems.length ? { attachments: attachmentDigestItems } : {}),
       ...(reference ? { reference } : {}) });
@@ -821,6 +823,7 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
     return { source, recipients, recipientsVisible, requestId, relayId, route: configuredRoute({ ...inbound.event, group_id: String(inbound.event.group_id) }),
       expiresAt, body: appendInboundAttachmentsNotice(inbound.body, savedAttachments),
       deliveryPolicy: inbound.meta.delivery_policy, sourceVerified,
+      ...(replyRequired ? { replyRequired: true } : {}),
       ...(inboundOrigin ? { origin: inboundOrigin } : {}) };
   }
   function stageOutgoing(members, allRecipients) {
@@ -984,6 +987,7 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
         ...(record.reference ? { inReplyTo: record.reference.relay_id } : {}),
         allowDiscloseRecipients: record.all_recipients.length > 1,
         meta: { request_id: record.request_id, delivery_policy: message.envelope.delivery_policy, expires_at: message.envelope.expires_at,
+          ...(message.envelope.reply_required === true ? { reply_required: true } : {}),
           origin_members: record.members.map(({ endpoint, message_id, visibility }) => ({ endpoint, message_id, ...(visibility ? { visibility } : {}) })),
           ...(record.reference ? { reply_origin_message_id: record.reference.message_id } : {}),
           ...(record.human_origin ? {
@@ -1137,7 +1141,7 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
         remote: { ...current.remote, [message.target_key]: { local_message_id: localId, delivery_status: "accepted" } } }));
     });
   }
-  function queryLocalStatus({ scope, target, remotePrincipal }) {
+  async function queryLocalStatus({ scope, target, remotePrincipal }) {
     const peer = peerFor(remotePrincipal.from_machine, remotePrincipal);
     const address = scope === "host" ? normalizeHostScope(target) : modelIdentity(target);
     if (address.machine_id !== machineId || (scope === "host"
@@ -1145,7 +1149,16 @@ export function attachCoreRelay(core, configuration, machineProviders, runtimeOp
       : !peer.status.has(identityKey(address)) && !peer.statusHosts.has(scopedHost(address)))) {
       return core.statusProvider.snapshot(address, "remote_core_relay", "forbidden");
     }
-    return core.statusProvider.getStatus(address);
+    const status = await core.statusProvider.getStatus(address);
+    if (!core.closed && typeof core.buildConsumptionActivity === "function") {
+      try {
+        const activity = core.buildConsumptionActivity(address, status);
+        if (activity) return { ...status, consumption_activity: activity };
+      } catch {
+        // 消费活跃度观测为增量诊断，异常时保持主状态原样返回
+      }
+    }
+    return status;
   }
   async function queryLocalDirectory({ host, surface, limit, cursor, remotePrincipal }) {
     const peer = peerFor(remotePrincipal.from_machine, remotePrincipal);

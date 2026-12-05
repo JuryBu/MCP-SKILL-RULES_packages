@@ -19,6 +19,36 @@ const MESSAGE_PATCH_FIELDS = [
 const DELIVERY_PATCH_FIELDS = [
   "status", "attempt_count", "updated_at", "error", "last_error", "evidence",
 ];
+const REPLY_ALERT_KINDS = new Set(["unanswered_timeout", "done_without_reply"]);
+const AGENT_HOSTS_SQL = "('antigravity', 'codex', 'windsurf')";
+const REPLY_ACTIVITY_FIELDS = `
+  d.created_at, d.status AS delivery_status,
+  json_extract(m.record_json, '$.processing') AS processing,
+  json_type(m.record_json, '$.envelope.reply_required') = 'true' AS reply_required,
+  COALESCE(
+    (SELECT created_at FROM message_events WHERE message_id = m.message_id AND kind = 'delivery'
+      AND json_extract(data_json, '$.status') = 'accepted' ORDER BY sequence LIMIT 1),
+    CASE WHEN d.status = 'accepted' THEN json_extract(d.record_json, '$.updated_at') END
+  ) AS accepted_at,
+  (SELECT created_at FROM message_events WHERE message_id = m.message_id AND kind = 'processing'
+    ORDER BY sequence DESC LIMIT 1) AS last_ack_at,
+  (SELECT created_at FROM message_events WHERE message_id = m.message_id AND kind = 'processing'
+    AND json_extract(data_json, '$.processing') = 'done' ORDER BY sequence DESC LIMIT 1) AS done_at,
+  (SELECT created_at FROM message_events WHERE message_id = m.message_id AND kind = 'reply'
+    ORDER BY sequence DESC LIMIT 1) AS last_reply_at`;
+const REPLY_AGENT_RECORDS = `
+  json_extract(m.record_json, '$.envelope.origin.kind') = 'agent_message'
+  AND COALESCE(json_extract(m.record_json, '$.principal_id'), '') NOT GLOB 'system:*'
+  AND CASE WHEN json_valid(m.source_key) THEN json_extract(m.source_key, '$[1]') IN ${AGENT_HOSTS_SQL} ELSE 0 END
+  AND CASE WHEN json_valid(d.target_key) THEN json_extract(d.target_key, '$[1]') IN ${AGENT_HOSTS_SQL} ELSE 0 END
+  AND m.source_key <> d.target_key`;
+
+function replyActivityIso(value) {
+  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) {
+    throw new CoreError("invalid_input", "回复活动时间无效");
+  }
+  return new Date(value).toISOString();
+}
 
 function encodeJson(value, name) {
   try {
@@ -206,8 +236,11 @@ export class MessageStore {
           record_json TEXT NOT NULL CHECK (json_valid(record_json))
         ) STRICT;
         CREATE INDEX IF NOT EXISTS deliveries_status_id ON deliveries (status, delivery_id);
+        CREATE INDEX IF NOT EXISTS deliveries_status_created_message ON deliveries (status, created_at, message_id);
         CREATE INDEX IF NOT EXISTS deliveries_target ON deliveries (target_key);
         CREATE INDEX IF NOT EXISTS deliveries_target_status_id ON deliveries (target_key, status, delivery_id);
+        CREATE INDEX IF NOT EXISTS deliveries_target_created ON deliveries (target_key, created_at);
+        CREATE INDEX IF NOT EXISTS deliveries_created ON deliveries (created_at);
         CREATE TABLE IF NOT EXISTS message_events (
           message_id TEXT NOT NULL REFERENCES messages (message_id),
           sequence INTEGER NOT NULL CHECK (sequence BETWEEN 1 AND 9007199254740991),
@@ -215,6 +248,18 @@ export class MessageStore {
           data_json TEXT NOT NULL CHECK (json_valid(data_json)),
           created_at TEXT NOT NULL,
           PRIMARY KEY (message_id, sequence)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS reply_overdue_state (
+          key TEXT PRIMARY KEY NOT NULL,
+          value TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS reply_overdue_alerts (
+          message_id TEXT NOT NULL REFERENCES messages (message_id),
+          alert_kind TEXT NOT NULL CHECK (alert_kind IN ('unanswered_timeout', 'done_without_reply')),
+          alerted_at TEXT NOT NULL,
+          alert_message_id TEXT,
+          root_cause TEXT NOT NULL,
+          PRIMARY KEY (message_id, alert_kind)
         ) STRICT;
         CREATE TABLE IF NOT EXISTS conversation_bindings (
           binding_id TEXT PRIMARY KEY NOT NULL
@@ -584,6 +629,165 @@ export class MessageStore {
   getMessage(messageId) {
     this.#assertOpen();
     return decodeRecord(this.#database.prepare("SELECT record_json FROM messages WHERE message_id = ?").get(messageId));
+  }
+
+  openReplyOverdueStore() {
+    this.#assertOpen();
+    const getEnabledSinceAt = () => {
+      this.#assertOpen();
+      return this.#database.prepare("SELECT value FROM reply_overdue_state WHERE key = 'enabled_since_at'").get()?.value ?? null;
+    };
+    return Object.freeze({
+      getEnabledSinceAt,
+      ensureEnabledSinceAt: (value) => {
+        this.#assertOpen();
+        this.#database.prepare("INSERT OR IGNORE INTO reply_overdue_state (key, value) VALUES ('enabled_since_at', ?)")
+          .run(replyActivityIso(value));
+        return getEnabledSinceAt();
+      },
+      hasAlerted: (messageId, alertKind) => {
+        this.#assertOpen();
+        return Boolean(this.#database.prepare("SELECT 1 FROM reply_overdue_alerts WHERE message_id = ? AND alert_kind = ?")
+          .get(messageId, alertKind));
+      },
+      recordAlert: ({ messageId, alertKind, alertedAt, alertMessageId, rootCause }) => {
+        this.#assertOpen();
+        requireText(messageId, "message_id");
+        if (!REPLY_ALERT_KINDS.has(alertKind)) throw new CoreError("invalid_input", "回复超期类型无效");
+        requireText(alertMessageId, "alert_message_id");
+        requireText(rootCause, "root_cause", 128);
+        return this.#database.prepare(`
+          INSERT OR IGNORE INTO reply_overdue_alerts (message_id, alert_kind, alerted_at, alert_message_id, root_cause)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(messageId, alertKind, replyActivityIso(alertedAt), alertMessageId, rootCause).changes === 1;
+      },
+    });
+  }
+
+  hasReplyEvent(messageId) {
+    this.#assertOpen();
+    requireText(messageId, "message_id");
+    return Boolean(this.#database.prepare("SELECT 1 FROM message_events WHERE message_id = ? AND kind = 'reply' LIMIT 1")
+      .get(messageId));
+  }
+
+  listReplyRequiredCandidates({ sinceIso, limit = 100, localMachineId, messageId, acceptedBefore, doneBefore, after } = {}) {
+    this.#assertOpen();
+    requireInteger(limit, "limit", 1, MAX_PAGE_SIZE);
+    const boundaries = [replyActivityIso(sinceIso)];
+    const sourceFilter = localMachineId === undefined ? "" : "AND json_extract(m.record_json, '$.envelope.caller.machine_id') = ?";
+    if (localMachineId !== undefined) boundaries.push(requireText(localMachineId, "machine_id"));
+    const messageFilter = messageId === undefined ? "" : "AND d.message_id = ?";
+    if (messageId !== undefined) boundaries.push(requireText(messageId, "message_id"));
+    const afterFilter = after ? "AND (d.created_at, d.message_id) > (?, ?)" : "";
+    if (after) boundaries.push(replyActivityIso(after.created_at), requireText(after.message_id, "message_id"));
+    const dueFilter = acceptedBefore === undefined ? "" : `AND (
+      (candidate.processing = 'done' AND candidate.done_at <= ?)
+      OR (candidate.processing <> 'done' AND candidate.accepted_at <= ?)
+    )`;
+    if (acceptedBefore !== undefined) boundaries.push(replyActivityIso(doneBefore), replyActivityIso(acceptedBefore));
+    return this.#database.prepare(`
+      WITH candidate AS (
+        SELECT d.message_id, m.source_key, d.target_key,
+          json_extract(m.record_json, '$.principal_id') AS principal_id, ${REPLY_ACTIVITY_FIELDS}
+        FROM deliveries d JOIN messages m ON m.message_id = d.message_id
+        WHERE d.created_at >= ? AND d.status = 'accepted'
+          AND ${REPLY_AGENT_RECORDS} ${sourceFilter} ${messageFilter} ${afterFilter}
+          AND json_type(m.record_json, '$.envelope.reply_required') = 'true'
+          AND json_extract(m.record_json, '$.processing') IN ('pending', 'processing', 'done')
+          AND NOT EXISTS (SELECT 1 FROM message_events WHERE message_id = m.message_id AND kind = 'reply')
+      )
+      SELECT * FROM candidate
+      WHERE NOT EXISTS (
+        SELECT 1 FROM reply_overdue_alerts a WHERE a.message_id = candidate.message_id
+          AND a.alert_kind = CASE candidate.processing WHEN 'done' THEN 'done_without_reply' ELSE 'unanswered_timeout' END
+      ) ${dueFilter}
+      ORDER BY created_at, message_id
+      LIMIT ?
+    `).all(...boundaries, limit).map(row => {
+      const asIdentity = (key) => {
+        const [machine_id, host, surface, conversation_id] = JSON.parse(key);
+        return { machine_id, host, surface, conversation_id };
+      };
+      return {
+        message_id: row.message_id,
+        source: asIdentity(row.source_key),
+        target: asIdentity(row.target_key),
+        principal_id: row.principal_id,
+        created_at: row.created_at,
+        delivery_status: row.delivery_status,
+        processing: row.processing,
+        accepted_at: row.accepted_at,
+        done_at: row.done_at,
+        origin_kind: "agent_message",
+        reply_count: 0,
+      };
+    });
+  }
+
+  summarizeConsumptionActivity({
+    targetKey, hostScope, nowMs = Date.now(), windowMs = 86_400_000, stallThresholdMs = 600_000, doneGraceMs = 60_000,
+  } = {}) {
+    this.#assertOpen();
+    requireInteger(nowMs, "nowMs");
+    requireInteger(windowMs, "windowMs", 1);
+    requireInteger(stallThresholdMs, "stallThresholdMs", 1);
+    requireInteger(doneGraceMs, "doneGraceMs", 1);
+    if ((typeof targetKey === "string") === Boolean(hostScope)) {
+      throw new CoreError("invalid_input", "回复活动需要指定对话或宿主之一");
+    }
+    const upperTime = new Date(nowMs).toISOString();
+    const lowerTime = new Date(nowMs - windowMs).toISOString();
+    let prefix;
+    if (hostScope) {
+      prefix = JSON.stringify([hostScope.machine_id, hostScope.host, hostScope.surface]).slice(0, -1);
+    }
+    const result = {
+      last_ack_at: null,
+      last_reply_at: null,
+      last_activity_at: null,
+      pending_reply_required_count: 0,
+      stalled_reply_required_count: 0,
+      done_without_reply_count: 0,
+      unprocessed_accepted_count: 0,
+      oldest_unanswered_age_ms: null,
+    };
+    const newest = (previous, current) => (
+      current && current >= lowerTime && current <= upperTime && (previous === null || current > previous) ? current : previous
+    );
+    const rows = this.#database.prepare(`
+      SELECT ${REPLY_ACTIVITY_FIELDS}
+      FROM deliveries d JOIN messages m ON m.message_id = d.message_id
+      WHERE ${prefix === undefined ? "d.target_key = ?" : "d.target_key >= ? AND d.target_key < ?"}
+        AND d.created_at BETWEEN ? AND ? AND ${REPLY_AGENT_RECORDS}
+    `).iterate(...(prefix === undefined ? [targetKey] : [prefix + ",", prefix + "-"]), lowerTime, upperTime);
+    for (const row of rows) {
+      result.last_ack_at = newest(result.last_ack_at, row.last_ack_at);
+      result.last_reply_at = newest(result.last_reply_at, row.last_reply_at);
+      for (const timestamp of [row.accepted_at, row.last_ack_at, row.last_reply_at]) {
+        result.last_activity_at = newest(result.last_activity_at, timestamp);
+      }
+      if (row.delivery_status !== "accepted") continue;
+      if (!row.reply_required || row.last_reply_at !== null) continue;
+      const age = nowMs - Date.parse(row.accepted_at);
+      if (row.processing === "pending" && Number.isFinite(age) && age >= stallThresholdMs) {
+        result.unprocessed_accepted_count += 1;
+      }
+      if (row.processing === "done") {
+        const doneAge = nowMs - Date.parse(row.done_at);
+        if (!Number.isFinite(doneAge) || doneAge < doneGraceMs) continue;
+        result.done_without_reply_count += 1;
+      } else if (row.processing === "pending" || row.processing === "processing") {
+        result.pending_reply_required_count += 1;
+        if (Number.isFinite(age) && age >= stallThresholdMs) result.stalled_reply_required_count += 1;
+      } else {
+        continue;
+      }
+      if (Number.isFinite(age) && age >= 0 && (result.oldest_unanswered_age_ms === null || age > result.oldest_unanswered_age_ms)) {
+        result.oldest_unanswered_age_ms = age;
+      }
+    }
+    return result;
   }
 
   findMessageByDedupe(sourceKey, dedupeKey) {

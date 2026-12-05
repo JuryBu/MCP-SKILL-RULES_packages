@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createLinkedAbortSignal } from "./abort-signal.mjs";
+import { compactConsumptionActivity } from "./consumption-activity.mjs";
 import { CoreError, digest, requireInteger, requireText } from "./contracts.mjs";
 import {
   RELAY_FRAME_START,
@@ -1325,6 +1326,7 @@ export function createRemoteMachineProviders(
               : {}),
             ...(snapshot.code ? { code: snapshot.code } : {}),
             ...(snapshot.last_observed ? { last_observed: snapshot.last_observed } : {}),
+            ...(snapshot.consumption_activity !== undefined ? { consumption_activity: snapshot.consumption_activity } : {}),
           };
         },
 
@@ -1342,6 +1344,7 @@ export function createRemoteMachineProviders(
               : {}),
             ...(snapshot.raw_status !== undefined ? { raw_status: snapshot.raw_status } : {}),
             ...(snapshot.code ? { code: snapshot.code } : {}),
+            ...(snapshot.consumption_activity !== undefined ? { consumption_activity: snapshot.consumption_activity } : {}),
           };
         },
 
@@ -2727,10 +2730,12 @@ export class RemoteCoreDispatcher {
       if (!isPlainObject(entry)) return entry;
       const isUnknown = entry.model === "unknown";
       const keys = isUnknown
-        ? (minimal ? ["model", "source", "code"] : ["model", "source", "code", "observed_at"])
+        ? (minimal
+          ? ["model", "source", "code"]
+          : ["model", "source", "code", "observed_at", "latest_step_at"])
         : (minimal
-          ? ["model", "source", "field", "catalog_model_id", "reasoning_effort"]
-          : ["model", "source", "field", "reasoning_effort", "catalog_model_id", "catalog_label", "catalog_code", "observed_at", "step_index"]);
+          ? ["model", "source", "field", "catalog_model_id", "reasoning_effort", "step_completed_at", "observation_freshness"]
+          : ["model", "source", "field", "reasoning_effort", "catalog_model_id", "catalog_label", "catalog_code", "observed_at", "step_index", "step_completed_at", "observation_freshness"]);
       const out = {};
       for (const key of keys) {
         if (entry[key] === undefined) continue;
@@ -2754,11 +2759,16 @@ export class RemoteCoreDispatcher {
       if (isPlainObject(status.model_observation)) {
         const obs = {};
         for (const field of ["current_selection", "last_invocation"]) {
-          if (status.model_observation[field] !== undefined) {
-            obs[field] = compactModelEntry(status.model_observation[field], minimal);
-          }
+          if (status.model_observation[field] === undefined) continue;
+          if (field === "current_selection" && status.model_observation[field]?.model === "unknown") continue;
+          obs[field] = compactModelEntry(status.model_observation[field], minimal);
         }
         out.model_observation = obs;
+      }
+      if (isPlainObject(status.consumption_activity)) {
+        const omitModelTimestamp = typeof out.model_observation?.last_invocation?.step_completed_at === "string";
+        const compactedActivity = compactConsumptionActivity(status.consumption_activity, true, { omitModelTimestamp });
+        if (compactedActivity) out.consumption_activity = compactedActivity;
       }
       return out;
     };
@@ -2780,6 +2790,36 @@ export class RemoteCoreDispatcher {
         current_selection: { model: "unknown", source: "remote_core_relay", code: "model_metadata_not_observed" },
         last_invocation: { model: "unknown", source: "remote_core_relay", code: "model_metadata_not_observed" },
       };
+      if (isPlainObject(status?.consumption_activity)) {
+        const restoredActivity = compactConsumptionActivity(status.consumption_activity, true, { omitModelTimestamp: false });
+        if (restoredActivity) {
+          minimalStatus.consumption_activity = restoredActivity;
+          const withRestored = JSON.stringify({ ok: true, status: minimalStatus });
+          if (fits(withRestored)) {
+            return { body: withRestored, allowBundle: false };
+          }
+          minimalStatus.consumption_activity = {
+            scope: restoredActivity.scope,
+            health_hint: restoredActivity.health_hint,
+            ...(restoredActivity.last_model_completed_at ? { last_model_completed_at: restoredActivity.last_model_completed_at } : {}),
+            ...(restoredActivity.stalled_reply_required_count ? { stalled_reply_required_count: restoredActivity.stalled_reply_required_count } : {}),
+            ...(restoredActivity.done_without_reply_count ? { done_without_reply_count: restoredActivity.done_without_reply_count } : {}),
+          };
+          const withCompactTs = JSON.stringify({ ok: true, status: minimalStatus });
+          if (fits(withCompactTs)) {
+            return { body: withCompactTs, allowBundle: false };
+          }
+          minimalStatus.consumption_activity = {
+            scope: restoredActivity.scope,
+            health_hint: restoredActivity.health_hint,
+          };
+          const withTiny = JSON.stringify({ ok: true, status: minimalStatus });
+          if (fits(withTiny)) {
+            return { body: withTiny, allowBundle: false };
+          }
+        }
+        delete minimalStatus.consumption_activity;
+      }
     }
     return { body: JSON.stringify({ ok: true, status: minimalStatus }), allowBundle: false };
   }

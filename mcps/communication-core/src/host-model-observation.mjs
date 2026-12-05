@@ -52,12 +52,13 @@ function provenance(value) {
   for (const field of ["step_index", "tail_offset"]) {
     if (Number.isSafeInteger(value?.[field]) && value[field] >= 0) result[field] = value[field];
   }
-  for (const field of ["step_created_at", "step_started_at", "step_completed_at"]) {
+  for (const field of ["step_created_at", "step_started_at", "step_completed_at", "latest_step_at", "trajectory_updated_at"]) {
     const timestamp = value?.[field];
     if (typeof timestamp === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/u.test(timestamp)
       && Number.isFinite(Date.parse(timestamp))) result[field] = timestamp;
   }
-  if (Number.isSafeInteger(value?.tail_count) && value.tail_count >= 0 && value.tail_count <= 32) result.tail_count = value.tail_count;
+  if (Number.isSafeInteger(value?.tail_count) && value.tail_count >= 0 && value.tail_count <= 128) result.tail_count = value.tail_count;
+  if (["live_tail", "cached_last_known"].includes(value?.observation_freshness)) result.observation_freshness = value.observation_freshness;
   return result;
 }
 

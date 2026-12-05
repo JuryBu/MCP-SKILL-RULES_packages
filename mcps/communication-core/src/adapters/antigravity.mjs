@@ -81,7 +81,6 @@ export class AntigravityDeliveryAdapter {
       const policy = input.message.envelope.delivery_policy;
       if (!Object.hasOwn(DELIVERY_STRATEGIES, policy)) return result(input, "failed_before_send", "unsupported_delivery_policy");
       if (policy === "when_idle"
-        && input.message.envelope.origin?.kind === "external_event"
         && typeof description?.status === "string"
         && RUNNING_STATUSES.has(description.status)) {
         return {

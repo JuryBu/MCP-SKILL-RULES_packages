@@ -1,4 +1,5 @@
 import { createLinkedAbortSignal } from "./abort-signal.mjs";
+import { projectConsumptionActivity } from "./consumption-activity.mjs";
 import { codexModelObservation, projectModelObservation, unknownModelObservation } from "./host-model-observation.mjs";
 
 const UNKNOWN = "unknown";
@@ -187,6 +188,7 @@ export function createAntigravityStatusReader(transport, { configured_delivery_m
         model_observation: unknownModelObservation(target.host === "windsurf" ? "windsurf_ls_describe" : "antigravity_ls_describe", "model_metadata_not_exposed"),
         ...(typeof transport.describeModel === "function" ? { model_context: {
           cascade_id: description.cascade_id, trajectory_id: description.trajectory_id, step_count: description.step_count,
+          ...(typeof description.updated_at === "string" ? { updated_at: description.updated_at } : {}),
         } } : {}),
       };
     },
@@ -307,6 +309,11 @@ export class HostStatusProvider {
       status.delivery_modes = modes(value.delivery_modes);
       if (hasConversation) status.model_observation = projectModelObservation(value.model_observation, relaySource);
       if (rawStatus(value) !== undefined) status.raw_status = rawStatus(value);
+      const activity = projectConsumptionActivity(value.consumption_activity, {
+        lastInvocation: status.model_observation?.last_invocation ?? null,
+        observedAtMs: Date.parse(status.observed_at),
+      });
+      if (activity) status.consumption_activity = activity;
       return status;
     }
     const result = this.snapshot(target, source, undefined, configured, sendingConfigured(reader));

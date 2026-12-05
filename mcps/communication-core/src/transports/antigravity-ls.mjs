@@ -14,6 +14,9 @@ const METHODS = new Set(["GetAllCascadeTrajectories", "GetCascadeTrajectorySteps
 const CONTENT_INDEX_BYTES = 2 * 1024 * 1024;
 const CONTENT_TAIL_BYTES = 768 * 1024;
 const CONTENT_TAIL_STEPS = 128;
+const MODEL_FAST_TAIL_STEPS = 32;
+const MODEL_DEEP_TAIL_STEPS = 128;
+const MODEL_CACHE_LIMIT = 256;
 const CONTENT_INDEX_ENTRIES = 4000;
 const HUB_MAX_BYTES = 16 * 1024;
 const HUB_FALLBACK_STAT_LIMIT = 64;
@@ -309,6 +312,7 @@ export class AntigravityLsTransport {
     this.timeoutMs = requireInteger(timeoutMs, "timeoutMs", 50, 30000);
     this.maxResponseBytes = requireInteger(maxResponseBytes, "maxResponseBytes", 1024, 16 * 1024 * 1024);
     this.endpoints = new Map();
+    this.lastKnownInvocations = new Map();
     this.closeController = new AbortController();
     this.closed = false;
     this.submissionTracking = true;
@@ -383,12 +387,14 @@ export class AntigravityLsTransport {
             let description;
             if (summary) {
               if (summary.trajectoryMetadata?.rootConversationId !== cascadeId) continue;
+              const updatedAt = summary.lastModifiedTime ?? summary.updatedAt ?? summary.lastModified;
               description = {
                 cascade_id: cascadeId,
                 trajectory_id: requireText(summary.trajectoryId, "trajectory_id", 256),
                 status: requireText(summary.status, "status", 128),
                 step_count: requireInteger(summary.stepCount ?? 0, "step_count", 0),
                 title: typeof summary.summary === "string" ? summary.summary : "",
+                ...(typeof updatedAt === "string" && Number.isFinite(Date.parse(updatedAt)) ? { updated_at: updatedAt } : {}),
               };
             } else {
               const stored = await this.request(endpoint, "GetCascadeTrajectorySteps", { cascadeId, stepOffset: 0 }, operationSignal);
@@ -549,9 +555,19 @@ export class AntigravityLsTransport {
     });
   }
 
+  #rememberInvocation(cacheKey, record) {
+    if (this.lastKnownInvocations.has(cacheKey)) {
+      this.lastKnownInvocations.delete(cacheKey);
+    } else if (this.lastKnownInvocations.size >= MODEL_CACHE_LIMIT) {
+      const oldest = this.lastKnownInvocations.keys().next().value;
+      if (oldest !== undefined) this.lastKnownInvocations.delete(oldest);
+    }
+    this.lastKnownInvocations.set(cacheKey, record);
+  }
+
   async describeModel(target, { signal, description, kind } = {}) {
     const source = kind === "current_selection" ? "antigravity_renderer_model_selection" : "antigravity_ls_model_usage";
-    const missing = code => ({ model: "unknown", source, code });
+    const missing = (code, extra = {}) => ({ model: "unknown", source, code, ...extra });
     return withLinkedAbortSignal({ signals: [signal], timeoutMs: 1500 }, async ({ signal: operationSignal }) => {
       const endpoint = this.endpoints.get(target?.conversation_id);
       if (this.closed || operationSignal.aborted || description?.cascade_id !== target?.conversation_id
@@ -560,30 +576,95 @@ export class AntigravityLsTransport {
       if (kind === "current_selection") return readAntigravityRendererModel(target, endpoint, {
         fetchImpl: this.fetchImpl, WebSocketImpl: this.WebSocketImpl, signal: operationSignal,
       });
-      if (kind !== "last_invocation" || !Number.isSafeInteger(description.step_count) || description.step_count < 1) return missing("model_tail_unavailable");
-      const offset = Math.max(0, description.step_count - 32);
-      try {
-        const body = await this.request(endpoint, "GetCascadeTrajectorySteps", { cascadeId: target.conversation_id, stepOffset: offset }, operationSignal);
-        if (!Array.isArray(body.steps) || body.steps.length > 32) return missing("model_tail_mismatch");
-        let latest;
+      const trajectoryUpdatedAt = typeof description?.updated_at === "string" && Number.isFinite(Date.parse(description.updated_at))
+        ? description.updated_at
+        : undefined;
+      const cacheKey = `${target.conversation_id}\0${description.trajectory_id}`;
+      if (kind !== "last_invocation" || !Number.isSafeInteger(description.step_count) || description.step_count < 1) {
+        return missing("model_tail_unavailable", trajectoryUpdatedAt ? { trajectory_updated_at: trajectoryUpdatedAt } : {});
+      }
+      const inspectWindow = async (windowSize, maxBytes, windowSignal = operationSignal) => {
+        const offset = Math.max(0, description.step_count - windowSize);
+        const body = await this.request(
+          endpoint,
+          "GetCascadeTrajectorySteps",
+          { cascadeId: target.conversation_id, stepOffset: offset },
+          windowSignal,
+          ...(maxBytes !== undefined ? [{ maxResponseBytes: maxBytes }] : []),
+        );
+        if (!Array.isArray(body.steps) || body.steps.length > windowSize) return { mismatch: true, offset };
+        let latest = null;
+        let latestStepAt;
         for (const [index, step] of body.steps.entries()) {
           const identity = step.metadata?.sourceTrajectoryStepInfo;
           if (identity?.cascadeId !== target.conversation_id || identity?.trajectoryId !== description.trajectory_id
-            || identity.stepIndex !== offset + index) return missing("model_tail_mismatch");
-          if (typeof step.metadata?.modelUsage?.model === "string") latest = { step, index: identity.stepIndex };
+            || identity.stepIndex !== offset + index) return { mismatch: true, offset };
+          const stepAt = step.metadata?.completedAt ?? step.metadata?.startedAt ?? step.metadata?.createdAt;
+          if (typeof stepAt === "string" && Number.isFinite(Date.parse(stepAt))) latestStepAt = stepAt;
+          const modelName = step.metadata?.modelUsage?.model;
+          if (typeof modelName === "string" && modelName.trim() && modelName.trim().toLowerCase() !== "unknown") {
+            latest = { step, index: identity.stepIndex };
+          }
         }
-        if (!latest) return missing("model_tail_unavailable");
-        return {
-          model: latest.step.metadata.modelUsage.model, source, field: "steps.metadata.modelUsage.model", observed_at: new Date().toISOString(),
-          conversation_id: target.conversation_id, trajectory_id: description.trajectory_id, step_index: latest.index,
-          tail_offset: offset, tail_count: body.steps.length,
-          ...(typeof latest.step.metadata.createdAt === "string" ? { step_created_at: latest.step.metadata.createdAt } : {}),
-          ...(typeof latest.step.metadata.startedAt === "string" ? { step_started_at: latest.step.metadata.startedAt } : {}),
-          ...(typeof latest.step.metadata.completedAt === "string" ? { step_completed_at: latest.step.metadata.completedAt } : {}),
-          ...(typeof latest.step.metadata.modelUsage.apiProvider === "string" ? { provider: latest.step.metadata.modelUsage.apiProvider } : {}),
+        return { mismatch: false, offset, count: body.steps.length, latest, latestStepAt };
+      };
+      try {
+        const fast = await inspectWindow(MODEL_FAST_TAIL_STEPS);
+        if (fast.mismatch) return missing("model_tail_mismatch");
+        let chosen = fast;
+        let latestStepAt = fast.latestStepAt;
+        if (!fast.latest && fast.offset > 0 && !operationSignal.aborted) {
+          const deepLinked = createLinkedAbortSignal({ signals: [operationSignal], timeoutMs: 350 });
+          try {
+            const deep = await inspectWindow(MODEL_DEEP_TAIL_STEPS, CONTENT_TAIL_BYTES, deepLinked.signal);
+            if (deep.mismatch) return missing("model_tail_mismatch");
+            if (deep.latestStepAt && !latestStepAt) latestStepAt = deep.latestStepAt;
+            if (deep.latest) chosen = deep;
+          } catch {
+            // 深尾回探超时或过大时局部收敛，回退至快路径与缓存保底
+          } finally {
+            deepLinked.cleanup();
+          }
+        }
+        const timingMeta = {
+          ...(latestStepAt ? { latest_step_at: latestStepAt } : {}),
+          ...(trajectoryUpdatedAt ? { trajectory_updated_at: trajectoryUpdatedAt } : {}),
         };
+        if (chosen.latest) {
+          const record = {
+            model: chosen.latest.step.metadata.modelUsage.model,
+            source,
+            field: "steps.metadata.modelUsage.model",
+            observed_at: new Date().toISOString(),
+            conversation_id: target.conversation_id,
+            trajectory_id: description.trajectory_id,
+            step_index: chosen.latest.index,
+            tail_offset: chosen.offset,
+            tail_count: chosen.count,
+            observation_freshness: "live_tail",
+            ...timingMeta,
+            ...(typeof chosen.latest.step.metadata.createdAt === "string" ? { step_created_at: chosen.latest.step.metadata.createdAt } : {}),
+            ...(typeof chosen.latest.step.metadata.startedAt === "string" ? { step_started_at: chosen.latest.step.metadata.startedAt } : {}),
+            ...(typeof chosen.latest.step.metadata.completedAt === "string" ? { step_completed_at: chosen.latest.step.metadata.completedAt } : {}),
+            ...(typeof chosen.latest.step.metadata.modelUsage.apiProvider === "string" ? { provider: chosen.latest.step.metadata.modelUsage.apiProvider } : {}),
+          };
+          this.#rememberInvocation(cacheKey, record);
+          return record;
+        }
+        const cached = this.lastKnownInvocations.get(cacheKey);
+        if (cached) {
+          this.#rememberInvocation(cacheKey, cached);
+          return {
+            ...cached,
+            observed_at: new Date().toISOString(),
+            observation_freshness: "cached_last_known",
+            ...timingMeta,
+          };
+        }
+        return missing("model_tail_unavailable", timingMeta);
       } catch {
-        return missing(operationSignal.aborted ? "model_observation_timeout" : "model_observation_unavailable");
+        return missing(operationSignal.aborted ? "model_observation_timeout" : "model_observation_unavailable",
+          trajectoryUpdatedAt ? { trajectory_updated_at: trajectoryUpdatedAt } : {});
       }
     });
   }
@@ -672,5 +753,6 @@ export class AntigravityLsTransport {
     this.closed = true;
     this.closeController.abort();
     this.endpoints.clear();
+    this.lastKnownInvocations.clear();
   }
 }

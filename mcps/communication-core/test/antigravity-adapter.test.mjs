@@ -194,12 +194,20 @@ test("empty JSON object confirms only host acceptance", async () => {
   });
 });
 
-test("when_idle explicitly selects WHEN_IDLE without consulting idle/running status", async () => {
+test("when_idle waits in core while target is RUNNING and submits WHEN_IDLE once IDLE", async () => {
+  const description = { status: "running" };
   const input = makeInput();
   input.message.envelope.delivery_policy = "when_idle";
-  const { adapter, invocations } = fixture({ description: { status: "running" } });
+  const { adapter, invocations } = fixture({ description });
+  const busyReceipt = await adapter.deliver(input);
+  assertReceipt(busyReceipt, "busy", input);
+  assert.equal(busyReceipt.reason, "target_running_waiting_for_idle");
+  assert.equal(busyReceipt.evidence.retry_after_ms, 5000);
+  assert.equal(invocations.some(invocation => invocation.method === "SendUserCascadeMessage"), false);
+
+  description.status = "CASCADE_RUN_STATUS_IDLE";
   assertReceipt(await adapter.deliver(input), "accepted", input);
-  assert.equal(invocations[1].payload.deliveryStrategy, "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE");
+  assert.equal(invocations.at(-1).payload.deliveryStrategy, "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE");
 });
 
 test("missing or wrong root cannot be replaced by a matching trajectory and is never sent", async () => {

@@ -13,6 +13,7 @@ import { CodexProxyTransport } from "./transports/codex-proxy.mjs";
 import { loadCodexSourceRecovery, loadCodexStatusSource } from "./codex-source-recovery.mjs";
 import { NapcatMcpTransport } from "./transports/napcat-mcp.mjs";
 import { createOwnerSourceTitleReader, NapcatOwnerAdapter } from "./adapters/napcat-owner.mjs";
+import { REPLY_OVERDUE_PRINCIPAL_ID } from "./adapters/host-message.mjs";
 import { CatLinkOwnerAdapter, catLinkOwnerAdapterId, catLinkOwnerBridgePort, isCatLinkOwnerAdapterId, validateCatLinkOwnerToken } from "./adapters/catlink-owner.mjs";
 import { acquireRuntimeLease } from "./runtime-lease.mjs";
 import { normalizeReplyForwardingRules } from "./reply-forwarding.mjs";
@@ -39,6 +40,7 @@ import { createLocalFileProvider } from "./event-providers/local-file.mjs";
 import { createLocalEventProvider } from "./event-providers/local-event.mjs";
 import { createTimerProvider } from "./event-providers/timer.mjs";
 import { QqOfflineMonitor, createSafeLocalMaintenanceAlertSink } from "./qq-offline-monitor.mjs";
+import { DEFAULT_OVERDUE_POLL_INTERVAL_MS, normalizeReplyOverdueThresholds, ReplyOverdueMonitor } from "./reply-overdue-monitor.mjs";
 
 const MAX_ENTRIES = 256;
 const IDENTITY_FIELDS = ["machine_id", "host", "surface", "conversation_id"];
@@ -285,7 +287,8 @@ async function readConfiguration(configPath) {
       assertExactKeys(entry, ["id", "token", "identity", "allowed_targets", "origin_kinds", "channel_component", "caller_scope", "allowed_target_scopes", "allowed_channel_reads", "allowed_channel_downloads", "allowed_host_lists", "allowed_host_snapshots", "address_book_identity_bound"], "连接授权");
       assertExactKeys(entry.identity, IDENTITY_FIELDS, "来源对话身份");
       const id = requireText(entry.id, "principal.id", 128);
-      if (id === "system:board-notifier" || id === "system:event-notifier" || id.startsWith("relay-peer:")) throw invalidConfiguration();
+      if (id === "system:board-notifier" || id === "system:event-notifier"
+        || id === REPLY_OVERDUE_PRINCIPAL_ID || id.startsWith("relay-peer:")) throw invalidConfiguration();
       const token = requireText(entry.token, "principal.token", 4096);
       if (!/^[A-Za-z0-9._~+/-]+=*$/.test(token) || principalIds.has(id) || tokens.has(token)) throw invalidConfiguration();
       principalIds.add(id);
@@ -505,12 +508,25 @@ function prepareQqOfflineAlertOptions(value) {
   return { enabled: true, maintenanceSink, options };
 }
 
-export async function startLiveFromConfig({ configPath, stateDir, endpointFile, onError = () => {}, factories = {}, recoverTerminated = false, relay, boards, events, qqOfflineAlert }) {
+function prepareReplyOverdueAlertOptions(value, localMachineId) {
+  if (value === false) return null;
+  const options = value ?? {};
+  assertExactKeys(options, ["enabled", "pollIntervalMs", "overdueMs", "doneGraceMs", "maxAgeMs", "maxAlertsPerTick", "statusTimeoutMs", "onError"], "回复超期提醒配置");
+  const { enabled = true, pollIntervalMs = DEFAULT_OVERDUE_POLL_INTERVAL_MS, onError: alertOnError, ...thresholdInput } = options;
+  if (typeof enabled !== "boolean") throw invalidConfiguration();
+  if (alertOnError !== undefined && typeof alertOnError !== "function") throw invalidConfiguration();
+  if (!enabled || !localMachineId) return null;
+  requireInteger(pollIntervalMs, "pollIntervalMs", 100, 86_400_000);
+  return { pollIntervalMs, thresholds: normalizeReplyOverdueThresholds(thresholdInput), ...(alertOnError ? { onError: alertOnError } : {}) };
+}
+
+export async function startLiveFromConfig({ configPath, stateDir, endpointFile, onError = () => {}, factories = {}, recoverTerminated = false, relay, boards, events, qqOfflineAlert, replyOverdueAlert }) {
   let configuration;
   let relayConfiguration;
   let boardConfiguration;
   let eventConfiguration;
   let qqOfflineAlertConfiguration;
+  let replyOverdueConfiguration;
   let directory;
   try {
     requireText(configPath, "configPath", 32768);
@@ -523,6 +539,7 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
     boardConfiguration = prepareBoardRuntimeOptions(boards, configuration, directory, relayConfiguration);
     eventConfiguration = prepareEventRuntimeOptions(events, configuration);
     qqOfflineAlertConfiguration = prepareQqOfflineAlertOptions(qqOfflineAlert);
+    replyOverdueConfiguration = prepareReplyOverdueAlertOptions(replyOverdueAlert, configuration.localMachineId);
     if (relayConfiguration && (configuration.adapters.some(entry => entry.id === CORE_RELAY_ADAPTER) ||
       relayConfiguration.routes.some(route => configuration.conversationRoutes.some(existing =>
         ["machine_id", "host", "surface"].every(field => existing[field] === route[field]))))) throw invalidConfiguration();
@@ -537,7 +554,7 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
   const windowTransports = new Map();
   const localMachineId = configuration.localMachineId;
   const machineProviders = new Map();
-  const statusProvider = new HostStatusProvider({ localMachineId, machineProviders });
+  const statusProvider = new HostStatusProvider({ localMachineId, machineProviders, modelTimeoutMs: 1000 });
   const hostContentProviders = Object.create(null);
   const ownerTitleProviders = new Map();
   const readOwnerSourceTitle = createOwnerSourceTitleReader({ localMachineId, principals: configuration.principals, readers: ownerTitleProviders });
@@ -551,12 +568,21 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
   let detachBoard;
   let eventHub;
   let detachEvents;
+  let replyOverdueMonitor;
+  const replyOverdueController = replyOverdueConfiguration ? new AbortController() : null;
   let windowIngress;
   let windowIngressNeedsSync = false;
   let closing = false;
   let closePromise;
   const scheduledLoops = [];
   const report = message => { try { onError(message); } catch {} };
+  const reportReplyOverdue = message => {
+    try {
+      if (typeof replyOverdueConfiguration?.onError === "function") {
+        Promise.resolve(replyOverdueConfiguration.onError(message)).catch(() => {});
+      }
+    } catch {}
+  };
   const qqOfflineMonitor = qqOfflineAlertConfiguration.enabled
     ? new QqOfflineMonitor({
       ...qqOfflineAlertConfiguration.options,
@@ -580,6 +606,7 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
   const close = () => {
     if (closePromise) return closePromise;
     closing = true;
+    replyOverdueController?.abort();
     for (const loop of scheduledLoops) clearInterval(loop.timer);
     const boardDrain = detachBoard?.();
     const eventDrain = detachEvents?.();
@@ -787,12 +814,31 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
       channelWindows: configuration.channelWindows,
       ownerWindowSources: configuration.ownerWindowSources, downloadLedger, channelDownloadFailure, autoCompleteOnReply: true,
       statusProvider, hostContentProvider: new HostConversationContent({ providers: hostContentProviders, localMachineId, machineProviders }),
+      localMachineId, replyOverdueEnabled: replyOverdueConfiguration !== null,
       deliveryTimeoutMs: configuration.deliveryTimeoutMs,
       qqReplyRecentMs: 4 * 60 * 60 * 1000 });
     if (typeof core.pollReplies !== "function") throw new CoreError("startup_failed", "真实测试核心依赖尚未就绪");
     await mkdir(directory, { recursive: true, mode: 0o700 });
     store = new MessageStore({ filePath: join(directory, "core.sqlite") });
     core.store = store;
+    if (replyOverdueConfiguration) {
+      try {
+        replyOverdueMonitor = new ReplyOverdueMonitor({
+          ...replyOverdueConfiguration.thresholds,
+          store, overdueStore: store.openReplyOverdueStore(), localMachineId,
+          now: () => core.nowMs(),
+          deliverNotice: input => core.deliverReplyOverdueNotice(input),
+          inspectTargetStatus: async (target, options) => {
+            const status = await statusProvider.getStatus(target, options);
+            const consumptionActivity = core.buildConsumptionActivity(target, status);
+            return consumptionActivity ? { ...status, consumption_activity: consumptionActivity } : status;
+          },
+          onError: reportReplyOverdue,
+        });
+      } catch {
+        reportReplyOverdue("回复超期提醒暂未就绪，普通消息投递继续可用。\n");
+      }
+    }
     if (configuration.addressBook) core.attachAddressBook(configuration.addressBook);
     if (configuration.multiRecipient) core.attachMessageBatches({ machineId: localMachineId });
     if (relayConfiguration) {
@@ -1064,6 +1110,10 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
     relayBridge?.start();
     schedule(250, () => core.dispatchPending());
     schedule(1000, () => core.pollReplies());
+    if (replyOverdueMonitor) schedule(replyOverdueConfiguration.pollIntervalMs, async () => {
+      try { await replyOverdueMonitor.scanOnce({ signal: replyOverdueController.signal }); }
+      catch { reportReplyOverdue("交流核心本轮回复超期检查未完成。\n"); }
+    });
     if (windowIngress) schedule(1000, async () => {
       if (windowIngressNeedsSync) {
         windowIngressNeedsSync = false;
@@ -1074,6 +1124,7 @@ export async function startLiveFromConfig({ configPath, stateDir, endpointFile, 
     return { url: http.url, address: http.address, close, core, ...(windowIngress ? { windowIngress } : {}),
       ...(relayBridge ? { relayDispatcher: relayBridge.dispatcher } : {}),
       ...(eventHub ? { eventHub } : {}),
+      ...(replyOverdueMonitor ? { replyOverdueMonitor } : {}),
       ...(qqOfflineMonitor ? { qqOfflineMonitor } : {}) };
   } catch {
     await close().catch(() => {});

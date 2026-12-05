@@ -27,7 +27,9 @@ import { ConversationDirectory, normalizeConversationAddress, normalizeHostScope
 import { ChannelBindingManager } from "./channel-bindings.mjs";
 import { OwnerWindowMessages } from "./owner-window-messages.mjs";
 import { ChannelContentReader } from "./channel-content.mjs";
-import { batchRecipientNotice } from "./adapters/host-message.mjs";
+import { batchRecipientNotice, isReplyOverdueNotice, REPLY_OVERDUE_PRINCIPAL_ID } from "./adapters/host-message.mjs";
+import { buildConsumptionActivity as buildActivitySummary, projectConsumptionActivity } from "./consumption-activity.mjs";
+import { replyOverdueDedupeKey } from "./reply-overdue-monitor.mjs";
 import { deriveBatchDedupeKeys, normalizeRecipientsInput, planReplyAllSubMessages, projectBatchSendReceipt, projectVisibilityForRecipient,
   renderPeerRecipientsForReceiver, validateAndDedupeRecipients } from "./multi-recipient.mjs";
 import { isAuthorizedBoardPrincipal, isLocalBoardCaller, isLocalPersonalPrincipal, isLocalSharedHostPrincipal, LOCAL_MODEL_HOSTS, normalizeBoardInvocation } from "./board-entry-contract.mjs";
@@ -385,14 +387,17 @@ export class CommunicationCore {
   #eventEntry;
   #eventNotifyAuthorized = false;
   #catLinkOwnerTargets;
+  #localMachineId;
+  #replyOverdueEnabled;
 
-  constructor({ store, targets, principals, adapters, catLinkOwnerTargets = new Map(), replyForwarding = [], conversationRoutes = [], channelWindows = [], ownerWindowSources = [], downloadLedger, channelDownloadFailure = false, statusProvider, hostContentProvider, automaticReplyForwarding = [], autoCompleteOnReply = false, now = () => Date.now(), deliveryTimeoutMs = 5000, maxConcurrent = 2, qqReplyRecentMs = QQ_REPLY_RECENT_MS }) {
+  constructor({ store, targets, principals, adapters, catLinkOwnerTargets = new Map(), replyForwarding = [], conversationRoutes = [], channelWindows = [], ownerWindowSources = [], downloadLedger, channelDownloadFailure = false, statusProvider, hostContentProvider, automaticReplyForwarding = [], autoCompleteOnReply = false, localMachineId, replyOverdueEnabled = true, now = () => Date.now(), deliveryTimeoutMs = 5000, maxConcurrent = 2, qqReplyRecentMs = QQ_REPLY_RECENT_MS }) {
     this.store = store;
     this.targets = targets ?? [];
     this.#catLinkOwnerTargets = new Map(catLinkOwnerTargets);
     this.principals = principals ?? [];
     for (const principal of registryValues(this.principals)) {
       if (principal?.id === "system:board-notifier" || principal?.id === "system:event-notifier"
+        || principal?.id === REPLY_OVERDUE_PRINCIPAL_ID
         || (typeof principal?.id === "string" && principal.id.startsWith("relay-peer:"))) {
         throw new CoreError("invalid_config", "来源标识不得使用核心保留前缀");
       }
@@ -400,6 +405,8 @@ export class CommunicationCore {
     this.adapters = adapters ?? {};
     this.directory = conversationRoutes.length ? new ConversationDirectory({ store, targets: registryValues(this.targets), routes: conversationRoutes }) : null;
     this.statusProvider = statusProvider;
+    this.#localMachineId = localMachineId;
+    this.#replyOverdueEnabled = replyOverdueEnabled === true;
     this.hostContentProvider = hostContentProvider;
     this.addressBook = null;
     this.relayAcknowledgements = null;
@@ -954,10 +961,18 @@ export class CommunicationCore {
       }
       target = { machine_id: machineId, host, surface };
     }
-    const status = !this.statusProvider
+    const observed = !this.statusProvider
       ? { target, observed_at: this.timestamp(), host_online: "unknown", conversation_exists: "unknown", conversation_running: "unknown", can_deliver: "unknown",
           delivery_modes: { next_model_boundary: "unknown", when_idle: "unknown" }, source: "status_provider_not_enabled" }
       : await this.statusProvider.getStatus(target, { signal: context.signal });
+    const { consumption_activity: omittedActivity, ...status } = observed;
+    const canReadActivity = target.conversation_id !== undefined || principal.allowed_target_scopes?.some(scope => (
+      scope.machine_id === target.machine_id && scope.host === target.host && scope.surface === target.surface
+    ));
+    if (canReadActivity) {
+      const activity = this.buildConsumptionActivity(target, observed);
+      if (activity) status.consumption_activity = activity;
+    }
     if (!this.closed && target.conversation_id !== undefined && typeof this.store?.latestDeliveryIssueForTarget === "function") {
       const issue = this.store.latestDeliveryIssueForTarget(identityKey(target));
       if (issue) {
@@ -970,6 +985,30 @@ export class CommunicationCore {
       }
     }
     return status;
+  }
+
+  buildConsumptionActivity(target, status) {
+    if (this.closed || !LOCAL_MODEL_HOSTS.has(target?.host)) return null;
+    const scope = target.conversation_id === undefined ? "host" : "conversation";
+    const localMachine = this.#localMachineId ?? this.addressBookMachineId;
+    if (target.machine_id !== localMachine) {
+      const activity = projectConsumptionActivity(status?.consumption_activity, {
+        lastInvocation: status?.model_observation?.last_invocation ?? null,
+        observedAtMs: Date.parse(status?.observed_at),
+      });
+      return activity?.scope === scope ? activity : null;
+    }
+    if (typeof this.store?.summarizeConsumptionActivity !== "function") return null;
+    try {
+      const nowMs = this.nowMs();
+      const summary = this.store.summarizeConsumptionActivity({
+        ...(scope === "host" ? { hostScope: target } : { targetKey: identityKey(target) }),
+        nowMs,
+      });
+      return buildActivitySummary({ scope, status, summary, nowMs });
+    } catch {
+      return null;
+    }
   }
 
   automaticReplyBinding(principal, target) {
@@ -1414,6 +1453,7 @@ export class CommunicationCore {
             caller: relay.source, target, text: relay.body,
             origin: relay.origin ?? { kind: "agent_message", channel: "remote_relay", source_ref: relay.relayId },
             dedupe_key: dedupeKey, delivery_policy: relay.deliveryPolicy, expires_at: relay.expiresAt,
+            ...(relay.replyRequired ? { reply_required: true } : {}),
             ...(item.inReplyTo ? { in_reply_to: item.inReplyTo } : {}),
             ...(target.host === "codex" && item.visibility ? { message_visibility: item.visibility } : {}),
           }, batchMeta, { principal, sourceVerified: relay.sourceVerified });
@@ -1440,6 +1480,80 @@ export class CommunicationCore {
     } finally { clearTimeout(timer); }
     return { deliveries: rows.map(row => ({ local_message_id: row.message_id, target_key: row.target_key,
       origin_message_id: row.origin_message_id, delivery_status: this.store.getDelivery(row.delivery_id)?.status ?? "unknown" })) };
+  }
+
+  #replyOverduePrincipal(message, target) {
+    const machineId = this.#localMachineId ?? this.addressBookMachineId;
+    const { caller: source, target: originalTarget, origin, reply_required: replyRequired } = message?.envelope ?? {};
+    if (!this.#replyOverdueEnabled || !machineId || source?.machine_id !== machineId
+      || replyRequired !== true || origin?.kind !== "agent_message" || message.relay_inbound
+      || message.principal_id?.startsWith("system:") || !LOCAL_MODEL_HOSTS.has(source.host)
+      || !LOCAL_MODEL_HOSTS.has(originalTarget?.host) || message.source_key === message.target_key
+      || identityKey(source) !== identityKey(target)) {
+      return null;
+    }
+    return {
+      id: REPLY_OVERDUE_PRINCIPAL_ID,
+      identity: { machine_id: machineId, host: "reply-overdue", surface: "system", conversation_id: "reply-overdue-monitor" },
+      allowed_targets: [],
+      allowed_target_scopes: [{ machine_id: source.machine_id, host: source.host, surface: source.surface }],
+      origin_kinds: ["agent_message"],
+    };
+  }
+
+  #replyOverdueStillNeeded(original, alertKind) {
+    return this.store.getDeliveryForMessage(original.message_id)?.status === "accepted"
+      && !this.store.hasReplyEvent(original.message_id)
+      && (alertKind === "done_without_reply"
+        ? original.processing === "done"
+        : original.processing === "pending" || original.processing === "processing");
+  }
+
+  deliverReplyOverdueNotice({ target, originalMessageId, alertKind, dedupeKey, text, signal } = {}) {
+    if (this.closed || signal?.aborted) return { accepted: false, reason: "cancelled" };
+    requireText(originalMessageId, "original_message_id", 95);
+    if ((alertKind !== "unanswered_timeout" && alertKind !== "done_without_reply")
+      || dedupeKey !== replyOverdueDedupeKey(originalMessageId, alertKind)) {
+      throw new CoreError("invalid_input", "回复超期提醒与原消息不匹配");
+    }
+    const targetIdentity = normalizeIdentity(target);
+    let persisted;
+    try {
+      persisted = this.transaction(append => {
+        const original = this.store.getMessage(originalMessageId);
+        const principal = this.#replyOverduePrincipal(original, targetIdentity);
+        if (!principal || !this.#replyOverdueStillNeeded(original, alertKind)) return null;
+        const existing = this.store.findMessageByDedupe(identityKey(principal.identity), dedupeKey);
+        if (existing) {
+          if (!isReplyOverdueNotice(existing) || existing.target_key !== identityKey(targetIdentity)) {
+            throw new CoreError("dedupe_conflict", "回复超期提醒的原收件人不匹配");
+          }
+          return { message_id: existing.message_id, delivery_id: this.store.getDeliveryForMessage(existing.message_id)?.delivery_id, duplicate: true };
+        }
+        const direct = this.#prepareOutgoing(null, {
+          caller: principal.identity,
+          target: targetIdentity,
+          origin: { kind: "agent_message", channel: "reply_overdue_monitor", source_ref: originalMessageId },
+          dedupe_key: dedupeKey,
+          text,
+          delivery_policy: "next_model_boundary",
+          reply_required: false,
+          ...(targetIdentity.host === "codex" ? { message_visibility: "hidden" } : {}),
+        }, undefined, { principal, sourceVerified: false, relayInbound: false });
+        return direct.persist(append);
+      });
+    } catch (error) {
+      if (error instanceof CoreError && ["host_not_enabled", "target_not_found", "forbidden"].includes(error.code)) {
+        return { accepted: false, reason: error.code };
+      }
+      throw error;
+    }
+    if (!persisted) return { accepted: false, reason: "reply_overdue_not_needed" };
+    if (!persisted.duplicate) {
+      this.enqueue(persisted.delivery_id).catch(error => { this.backgroundError = error; });
+    }
+    const status = this.store.getDeliveryForMessage(persisted.message_id)?.status;
+    return { ...persisted, accepted: status === "accepted", prepared: status === "prepared" || status === "dispatching" };
   }
 
   async deliverLocalBoardNotification({ localMachineId, boardId, member, dedupeKey, text, signal } = {}) {
@@ -2124,7 +2238,24 @@ export class CommunicationCore {
       allowed_target_scopes: [{ machine_id: target.machine_id, host: target.host, surface: target.surface }],
       origin_kinds: ["external_event"],
     } : null;
-    const principal = relayPrincipal ?? windowPrincipal ?? forwarded ?? boardNotifyPrincipal ?? eventNotifyPrincipal ?? this.principal({ principal_id: message.principal_id }, message.envelope.caller);
+    let replyOverduePrincipal = null;
+    if (message.principal_id === REPLY_OVERDUE_PRINCIPAL_ID) {
+      const { origin, caller, dedupe_key: dedupeKey, reply_required: replyRequired, in_reply_to: inReplyTo } = message.envelope;
+      const original = this.store.getMessage(origin.source_ref);
+      const alertKind = ["unanswered_timeout", "done_without_reply"]
+        .find(kind => replyOverdueDedupeKey(origin.source_ref, kind) === dedupeKey);
+      if (isReplyOverdueNotice(message) && !message.relay_inbound && replyRequired === false && inReplyTo === null && alertKind) {
+        replyOverduePrincipal = this.#replyOverduePrincipal(original, target);
+      }
+      if (!replyOverduePrincipal || identityKey(caller) !== identityKey(replyOverduePrincipal.identity)) {
+        throw new CoreError("source_unverified", "回复超期提醒不能用于此收件人");
+      }
+      if (["prepared", "unsupported"].includes(delivery.status) && !this.#replyOverdueStillNeeded(original, alertKind)) {
+        throw new CoreError("reply_overdue_not_needed", "原信已有更新，这条回复超期提醒未发送");
+      }
+    }
+    const principal = relayPrincipal ?? windowPrincipal ?? forwarded ?? boardNotifyPrincipal ?? eventNotifyPrincipal
+      ?? replyOverduePrincipal ?? this.principal({ principal_id: message.principal_id }, message.envelope.caller);
     if (ownerReply && !forwarded) {
       const rules = this.replyForwarding.filter(rule => rule.principal_id === principal.id);
       const sender = message.forward_of?.native_source?.event?.sender_id;
@@ -2615,6 +2746,7 @@ export class CommunicationCore {
     const message = this.store.getMessage(delivery.message_id);
     if (!message) return null;
     if (message.principal_id === "system:board-notifier" || message.principal_id === "system:event-notifier"
+      || message.principal_id === REPLY_OVERDUE_PRINCIPAL_ID
       || message.envelope?.origin?.channel === "board_notification" || message.envelope?.origin?.kind === "external_event") return null;
     let target;
     try {

@@ -32,6 +32,16 @@ function extractBoardLabel(text, fallbackId) {
   return fallbackId;
 }
 
+export const REPLY_OVERDUE_PRINCIPAL_ID = "system:reply-overdue-monitor";
+
+export function isReplyOverdueNotice(message) {
+  const envelope = message?.envelope;
+  return message?.principal_id === REPLY_OVERDUE_PRINCIPAL_ID
+    && envelope?.origin?.kind === "agent_message" && envelope.origin.channel === "reply_overdue_monitor"
+    && envelope.caller?.host === "reply-overdue" && envelope.caller.surface === "system"
+    && envelope.caller.conversation_id === "reply-overdue-monitor";
+}
+
 export function renderHostMessage(input, { includePriorityNotice = true } = {}) {
   const envelope = input.message.envelope;
   const caller = normalizeIdentity(envelope.caller);
@@ -75,7 +85,9 @@ export function renderHostMessage(input, { includePriorityNotice = true } = {}) 
           ? `这条提醒来自交流板「${extractBoardLabel(bodyText, caller.conversation_id)}」，由交流核心转送。`
           : eventNotification
             ? `这条提醒来自外部/自定义事件源（订阅「${caller.conversation_id}」），由交流核心转送。`
-            : `这条消息来自「${caller.host}」代理对话「${caller.conversation_id}」，由交流核心转送。`;
+            : isReplyOverdueNotice(input.message)
+              ? "这是交流核心发出的回复超期提醒。"
+              : `这条消息来自「${caller.host}」代理对话「${caller.conversation_id}」，由交流核心转送。`;
   return [
     headerLine,
     ...(batchNotice ? [batchNotice] : []),
