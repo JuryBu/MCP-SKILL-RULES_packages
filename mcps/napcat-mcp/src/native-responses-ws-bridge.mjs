@@ -10,6 +10,7 @@ import { inspectJsonBodySource } from "./source-json-inspection.mjs";
 import { registerRootSourcePayload, rootSourcePayload, isRootInputProjection, retainRootInput, releaseRootInput,
   combineRootInputs, projectRootSourcePayload, composeRootSourceBody } from "./source-root-admission.mjs";
 import { classifyModelFailure, isKnownIncompleteResponse, modelRecoveryAction } from "./model-failure-policy.mjs";
+import { PRESENTED_SAFETY_REPLAY } from "./model-operation-ledger.mjs";
 import { evaluateStopOrReconciliationBoundary, isClientExecutableModelToolItem, isDirtyModelConnectionFault,
   modelResponseEffect, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 import { createStreamRecovery, waitForRecoveryAction } from "./codex-stream-recovery.mjs";
@@ -147,11 +148,16 @@ function nativeWsCapacityFailure(error) {
       && /^(?:selected model is at capacity\b|server overloaded\b)/iu.test(value.message.trim())));
 }
 
+const upstreamSafetyNotice = "上游安全策略拒绝了本次请求，本轮已停止自动重试，已有信息已保留。";
+
 function nativeFailureNotice(error) {
+  if (error?.code === "MODEL_OPERATION_REPLAY_BLOCKED" && error[PRESENTED_SAFETY_REPLAY] === true) {
+    return "本机已拦住这次重复发送，已有记录已保留。";
+  }
   const diagnosis = classifyModelFailure({ source: "sse", code: error?.code, message: error });
   if (diagnosis.category === "quota") return "当前账号额度已耗尽，请等待额度恢复、购买额外额度或切换账号。";
   if (diagnosis.category === "authentication") return "模型认证失败，请重新登录或刷新认证后继续。";
-  if (diagnosis.category === "safety") return "上游安全策略拒绝了本次请求，本轮已停止自动重试，已有信息已保留。";
+  if (diagnosis.category === "safety") return upstreamSafetyNotice;
   if (diagnosis.reasonCode === "context_length_exceeded") return "本次请求超过上游上下文长度限制，已停止自动重试，请缩减或压缩上下文后再试。";
   if (nativeWsCapacityFailure(error)) return "当前模型暂时满载，本轮已保留已有信息，请稍后继续。";
   return "本次模型响应未完成，已有信息已保留，请继续。";
@@ -1228,7 +1234,23 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         setAnchor(!invalidateAnchor && fullInput ? { id: completed.response.id, input: fullInput, output: completed.response.output, local: true } : null);
         if (!job.settlementFailed) retryGate.clear(job.metadata);
         emit(type, { operationId: job.operationId, ...diagnostics, ...(invalidateAnchor ? { anchorInvalidated: true } : {}), ...fields });
-        for (const outgoing of outgoingEvents) if (peer.readyState === webSocketOpen) { clientKeepalive.note(); peer.send(JSON.stringify(outgoing)); }
+        const recordPresentation = job.context?.recordSafetyNoticePresentation;
+        const safetyPolicy = event && notice === upstreamSafetyNotice && typeof recordPresentation === "function"
+          ? classifyModelFailure({ source: "sse", message: event }) : null;
+        const trackPresentation = diagnostics.failureSource === "sse" && diagnostics.requestTransmissionState === "response_received"
+          && safetyPolicy?.category === "safety" && safetyPolicy.retryable === false;
+        let framesRemaining = outgoingEvents.length;
+        let presentationFailed = false;
+        for (const outgoing of outgoingEvents) {
+          if (peer.readyState !== webSocketOpen) break;
+          clientKeepalive.note();
+          const frame = JSON.stringify(outgoing);
+          if (!trackPresentation) peer.send(frame);
+          else peer.send(frame, sendFailure => {
+            if (sendFailure) presentationFailed = true;
+            if (--framesRemaining === 0 && !presentationFailed && !peerClosed) recordPresentation(safetyPolicy.reasonCode);
+          });
+        }
       };
       const receive = async (data, binary, prepared) => {
         if (peerClosed) return;
@@ -1416,9 +1438,11 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             && (!threadId || threadId === metadata.thread_id);
           const replayPayload = sourceDocument ? payload : fullInput ? { ...payload, input: fullInput } : null;
           if (replayPayload) delete replayPayload.previous_response_id;
+          const replayNoticeScope = job.ordinaryTurn && !prepared?.sourceBased && Buffer.isBuffer(data)
+            ? `${connectionId}:${crypto.createHash("sha256").update(data).digest("hex")}` : undefined;
           job.admissionAttempt = admitRequest(job, () => onRequestStart({ sessionKey, operationId: job.operationId, metadata,
               payload: localAnchor && replayPayload ? replayPayload : payload, headers, bytes: data.byteLength,
-               connectionToken, connectionId, requestPath: handshake.url, admissionLease: job.admissionLease, prepared }));
+               connectionToken, connectionId, requestPath: handshake.url, admissionLease: job.admissionLease, prepared, replayNoticeScope }));
           job.context = await job.admissionAttempt;
           job.started = true;
           const authorizedExtract = job.context?.internalMemory?.kind === "extract";

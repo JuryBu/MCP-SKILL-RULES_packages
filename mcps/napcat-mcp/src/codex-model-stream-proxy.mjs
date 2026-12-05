@@ -3210,7 +3210,8 @@ export function createCodexModelStreamProxy(options = {}) {
       onPreparationProgress: progress => nativeEvent({ type: "native_ws_preparation_progress", ...progress }),
       onUploadProgress: progress => nativeEvent({ type: "native_ws_upload_progress", ...progress }),
       onConnectionClosed: ({ connectionToken }) => internalMemory.revoke({ connectionToken }),
-      onRequestStart: async ({ metadata, payload, prepared, headers, bytes, operationId, connectionToken, connectionId, requestPath, admissionLease }) => {
+      onRequestStart: async ({ metadata, payload, prepared, headers, bytes, operationId, connectionToken, connectionId, requestPath, admissionLease,
+        replayNoticeScope }) => {
         const lease = prepared?.lease ?? admissionLease ?? requestBufferBudget.lease();
         if (!prepared?.lease && !admissionLease && !lease.reserve(bytes * 2)) {
           lease.release();
@@ -3249,10 +3250,10 @@ export function createCodexModelStreamProxy(options = {}) {
         flushRecoveryPending();
         await operationLedger?.prepareSource(key, payload, attemptKey({ ...identity, requestKind: "turn" }));
         flushRecoveryPending();
-        operationLedger?.begin(key, payload);
+        const recordSafetyNoticePresentation = operationLedger?.begin(key, payload, replayNoticeScope);
         const compactionTicket = operationLedger?.captureCompaction(attemptKey({ ...identity, requestKind: "turn" }), key, payload);
         nativeActive.set(operationId, { threadId: identity.threadId, turnId: identity.turnId });
-        return { key, lease, operationId, compactionTicket };
+        return { key, lease, operationId, compactionTicket, recordSafetyNoticePresentation };
         } catch (error) {
           if (!admissionLease) lease.release();
           if (nativeRequestValidation && error && typeof error === "object") {

@@ -3,6 +3,8 @@ import { normalizeInputItemMetadataForComparison } from "./model-input-compariso
 import { sourceInputProof } from "./source-input-proof.mjs";
 import { evaluateStopOrReconciliationBoundary } from "./model-stop-boundary.mjs";
 
+export const PRESENTED_SAFETY_REPLAY = Symbol("presented-safety-replay");
+
 const validReason = value => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/u.test(value);
 const clone = value => JSON.parse(JSON.stringify(value));
 const operationHash = key => crypto.createHash("sha256").update(key).digest("hex");
@@ -154,6 +156,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
   let dirtyFromReadPrune = false;
   const compactionTickets = new WeakMap();
   const requestGeneration = Symbol("model-operation-request-generation");
+  const presentedSafetyNotices = new WeakMap();
   const snapshot = () => ({ schemaVersion: 1, entries: [...entries].map(([key, entry]) => [key, clone(entry)]) });
   const pruneExpired = (persist = false) => {
     const currentNow = now();
@@ -249,9 +252,10 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       await source.prepare({ entry, checkpoint: completed.get(hash), entryValid: validContinuation(entry?.continuation) });
       if (turnKey && turnKey !== key) await source.prepare({ checkpoint: completed.get(operationHash(turnKey)) });
     },
-    begin(key, payload) {
+    begin(key, payload, replayNoticeScope) {
       const currentNow = now();
       const hash = operationHash(key);
+      const generation = {};
       const expiredRemoved = [];
       for (const [k, entry] of entries) {
         if (entryExpired(entry, currentNow)) {
@@ -264,7 +268,15 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
       };
       const previous = entries.get(hash);
       try {
-        if (previous && !canContinue(previous, payload)) throw Object.assign(new Error("MODEL_OPERATION_REPLAY_BLOCKED"), { code: "MODEL_OPERATION_REPLAY_BLOCKED" });
+        if (previous && !canContinue(previous, payload)) {
+          const error = Object.assign(new Error("MODEL_OPERATION_REPLAY_BLOCKED"), { code: "MODEL_OPERATION_REPLAY_BLOCKED" });
+          const notice = presentedSafetyNotices.get(previous[requestGeneration]);
+          if (notice && previous.phase === "unresolved" && previous.reason === notice.reason
+            && notice.scope === replayNoticeScope) {
+            Object.defineProperty(error, PRESENTED_SAFETY_REPLAY, { value: true });
+          }
+          throw error;
+        }
         const checkpoint = completed.get(hash);
         if (!previous && checkpoint && !checkpointAccepts(checkpoint, payload)) {
           throw Object.assign(new Error("MODEL_OPERATION_REPLAY_BLOCKED"), { code: "MODEL_OPERATION_REPLAY_BLOCKED" });
@@ -281,7 +293,7 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
           continuation.completedTools = clone(checkpoint.tools);
           if (checkpoint.compaction) continuation.compaction = clone(checkpoint.compaction);
         }
-        entries.set(hash, { [requestGeneration]: {}, phase: "submitting", acceptance: "unknown", reason: "request_submitting", updatedAt: currentNow,
+        entries.set(hash, { [requestGeneration]: generation, phase: "submitting", acceptance: "unknown", reason: "request_submitting", updatedAt: currentNow,
           threadHash: operationHash(key.split("\u0000")[0]), ...(continuation ? { continuation } : {}) });
         save();
       } catch (error) {
@@ -293,6 +305,12 @@ export function createModelOperationLedger({ state, onStateChange, onExpired, ma
         try { onExpired?.(expiredRemoved.map(([k, entry]) => ({ key: k, reason: "ttl_expired", updatedAt: entry.updatedAt,
           threadHash: entry.threadHash ?? null, requiresReconciliation: entry.requiresReconciliation === true }))); } catch {}
       }
+      if (replayNoticeScope) return reason => {
+        const entry = entries.get(hash);
+        if (entry?.[requestGeneration] === generation && entry.phase === "unresolved" && entry.reason === reason) {
+          presentedSafetyNotices.set(generation, { reason, scope: replayNoticeScope });
+        }
+      };
     },
     captureCompaction(turnKey, requestKey, payload) {
       if (typeof turnKey !== "string" || typeof requestKey !== "string"
