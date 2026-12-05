@@ -7,6 +7,7 @@ import {
   CATLINK_OP_PREF_SYNC,
   CATLINK_OP_PROFILE_SYNC,
   CATLINK_OP_READ_SYNC,
+  CATLINK_OP_REQUEST_CLIENT_LOGS,
   CATLINK_OWNER_ENTITY,
   mapGatewayErrorToStatus,
 } from "./catlink-rpc.mjs";
@@ -276,7 +277,8 @@ export class LocalAppGateway {
         op === "catlink_rpc_reply" ||
         op === CATLINK_OP_READ_SYNC ||
         op === CATLINK_OP_PREF_SYNC ||
-        op === CATLINK_OP_PROFILE_SYNC
+        op === CATLINK_OP_PROFILE_SYNC ||
+        op === CATLINK_OP_REQUEST_CLIENT_LOGS
       ) {
         return;
       }
@@ -591,12 +593,23 @@ export class LocalAppGateway {
       });
     }
 
-    // 3. Client diagnostics logs
+    // 3. Client diagnostics logs (upload, loopback listing, and loopback active remote fetch)
     if (upperMethod === "POST" && pathname === "/api/v1/diagnostics/client-logs") {
       return await this.#diagnosticsStore.handlePost({ body, source, context });
     }
     if (upperMethod === "GET" && pathname === "/api/v1/diagnostics/client-logs") {
       return await this.#diagnosticsStore.handleList({ isLocalHttp });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/diagnostics/request-logs") {
+      return await this.#diagnosticsStore.handleRequestLogs({
+        body,
+        isLocalHttp,
+        pool: this.#pool,
+        authToken: this.#authToken,
+        ownerSyncEntity: this.#ownerSyncEntity,
+        broadcastWs: (ev, tgt) => this.#broadcastWs(ev, tgt),
+        getWsClientCount: () => this.#wsClients.size,
+      });
     }
 
     // 4. Messages, state tracks & boards
@@ -761,6 +774,7 @@ export class LocalAppGateway {
 
     this.#closingPromise = (async () => {
       this.#directoryService.close();
+      this.#diagnosticsStore.close();
       this.#mediaStore.clearTransientState();
       this.#deliveryTracker.close();
       this.#unbindPoolEvents();

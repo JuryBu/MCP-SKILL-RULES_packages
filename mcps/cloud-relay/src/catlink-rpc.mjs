@@ -20,6 +20,7 @@ export const CATLINK_OP_RPC_RES = "catlink_rpc_reply";
 export const CATLINK_OP_READ_SYNC = "catlink_read_sync";
 export const CATLINK_OP_PREF_SYNC = "catlink_pref_sync";
 export const CATLINK_OP_PROFILE_SYNC = "catlink_profile_sync";
+export const CATLINK_OP_REQUEST_CLIENT_LOGS = "catlink_request_client_logs";
 
 const MAX_RPC_RESPONSE_RAW_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
 const MAX_RPC_REQUEST_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB inbound RPC request body cap

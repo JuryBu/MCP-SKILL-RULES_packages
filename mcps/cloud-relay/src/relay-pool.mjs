@@ -884,6 +884,7 @@ export class CloudRelayPool extends EventEmitter {
           local_cursor_seq: putRes.localCursorSeq ?? null,
           node_id: first.candidate.nodeId,
           fanout_all_nodes: true,
+          fanout_node_ids: ranked.map((c) => c.nodeId),
           ack: first.ack,
           envelope,
           plain_sha256: encrypted.plain_sha256,

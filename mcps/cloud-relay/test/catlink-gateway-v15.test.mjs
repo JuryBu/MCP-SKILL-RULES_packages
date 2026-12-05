@@ -10,12 +10,14 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
+  CATLINK_OP_REQUEST_CLIENT_LOGS,
   CATLINK_OWNER_ENTITY,
   CloudRelayPool,
   DELIVERY_STAGES,
   LocalAppGateway,
   ORIGIN_KINDS,
   RelayRingStore,
+  computeSyncProofV2,
   decodeWsFrames,
 } from "../src/index.mjs";
 import { signClusterManifest } from "../src/crypto.mjs";
@@ -1245,6 +1247,261 @@ test("CatLink v1.5: Mock dual-node reportStateTrack(fanoutAllNodes=true) fans ou
   } finally {
     await pool.close().catch(() => {});
     ringStore.close();
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("CatLink v1.5: POST /api/v1/diagnostics/request-logs pushes WS event, awaits client upload, enforces LOOPBACK_ONLY & cleans up on close", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v15-reqlogs-"));
+  const ringStore = new RelayRingStore({ dbPath: path.join(tmpDir, "ring.sqlite") });
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_catlink_bridge",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore,
+    subscribedEntities: [CATLINK_OWNER_ENTITY],
+  });
+  const gateway = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    bundleWorkDir: tmpDir,
+    diagnosticsRoot: path.join(tmpDir, "diagnostics"),
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+  });
+
+  let ws;
+  try {
+    await gateway.start();
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+
+    // 1. Non-loopback (5G RPC or LAN TLS) MUST be strictly rejected with 403 LOOPBACK_ONLY
+    const remoteRes = await gateway.dispatchInternal({
+      method: "POST",
+      path: "/api/v1/diagnostics/request-logs",
+      body: { target_platform: "android" },
+      authToken: AUTH_TOKEN,
+      context: { source: "remote_5g_rpc" },
+    });
+    assert.equal(remoteRes.status, 403);
+    assert.equal(remoteRes.body.error_code, "LOOPBACK_ONLY");
+
+    // 2. Connect simulated CatLink client WS & trigger active fetch with wait_timeout_ms
+    ws = await connectTestWs(gateway.baseUrl, AUTH_TOKEN);
+    const reqPromise = fetch(`${gateway.baseUrl}/api/v1/diagnostics/request-logs`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        target_platform: "android",
+        reason: "assistant_live_check",
+        wait_timeout_ms: 4000,
+      }),
+    }).then((r) => r.json());
+
+    // Wait until WS client receives request_client_logs event
+    await waitUntil(() => ws.events.some((e) => e.type === "request_client_logs"), 2000);
+    const ev = ws.events.find((e) => e.type === "request_client_logs");
+    assert.ok(ev.data.request_id.startsWith("dlog_"));
+    assert.equal(ev.data.target_platform, "android");
+    assert.equal(ev.data.reason, "assistant_live_check");
+
+    // Simulated Android client silently uploads diagnostics referencing request_id (both reason & extra)
+    const upRes = await (
+      await fetch(`${gateway.baseUrl}/api/v1/diagnostics/client-logs`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          device_id: "android-demo-phone",
+          platform: "android",
+          app_version: "0.3.4",
+          reason: `remote_fetch_${ev.data.request_id}`,
+          logs: "2026-12-05 INFO RelayPushService connected cleanly",
+          extra: { source: "android_bg_service", request_id: ev.data.request_id },
+        }),
+      })
+    ).json();
+    assert.equal(upRes.ok, true);
+    assert.equal(upRes.data.request_id, ev.data.request_id);
+
+    // Waiting request-logs call MUST immediately resolve with newly stored filename & path!
+    const fetchRes = await reqPromise;
+    assert.equal(fetchRes.ok, true);
+    assert.equal(fetchRes.data.timed_out, false);
+    assert.equal(fetchRes.data.ws_clients_notified, 1);
+    assert.equal(fetchRes.data.reports.length, 1);
+    assert.equal(fetchRes.data.reports[0].filename, upRes.data.filename);
+    assert.equal(fetchRes.data.reports[0].platform, "android");
+    assert.equal(fetchRes.data.reports[0].device_id, "android-demo-phone");
+    assert.ok(existsSync(fetchRes.data.reports[0].file_path));
+
+    // 3. Timeout case when no matching client replies -> resolves cleanly with timed_out=true
+    const toRes = await (
+      await fetch(`${gateway.baseUrl}/api/v1/diagnostics/request-logs`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ target_platform: "nonexistent", wait_timeout_ms: 80, include_cloud: false }),
+      })
+    ).json();
+    assert.equal(toRes.ok, true);
+    assert.equal(toRes.data.timed_out, true);
+    assert.equal(toRes.data.reports.length, 0);
+
+    // 4. gateway.close() immediately unblocks any pending long wait without hanging
+    const longWait = gateway.dispatchInternal({
+      method: "POST",
+      path: "/api/v1/diagnostics/request-logs",
+      body: { wait_timeout_ms: 15_000, include_cloud: false },
+      authToken: AUTH_TOKEN,
+      context: { source: "local_http" },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    ws.close();
+    ws = null;
+    await gateway.close();
+    const closedRes = await longWait;
+    assert.equal(closedRes.status, 200);
+    assert.equal(closedRes.body.data.timed_out, true);
+  } finally {
+    ws?.close();
+    await gateway.close().catch(() => {});
+    await pool.close().catch(() => {});
+    ringStore.close();
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("CatLink v1.5: Real dual-cloud request-logs fans out V2-authenticated catlink_request_client_logs to secondary cloud with zero ring pollution", async (t) => {
+  const binPath = findRelayBinary();
+  if (!binPath) {
+    t.skip("cat-relay-server binary not present on this machine");
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v15-reqlogs-5g-"));
+  const nodeA = await spawnRelayServer(binPath, {
+    nodeId: "cloud-diag-a",
+    workDir: path.join(tmpDir, "node-a"),
+    clusterSecret: CLUSTER_SECRET,
+    priority: 100,
+  });
+  const nodeB = await spawnRelayServer(binPath, {
+    nodeId: "cloud-diag-b",
+    workDir: path.join(tmpDir, "node-b"),
+    clusterSecret: CLUSTER_SECRET,
+    priority: 10,
+  });
+
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    cluster_id: "catlink-v15-diag-5g",
+    epoch: 6,
+    updated_at_ms: Date.now(),
+    nodes: [
+      { node_id: "cloud-diag-a", endpoints: [{ host: "127.0.0.1", port: nodeA.port }], cert_sha256: nodeA.certSha256, state: "ACTIVE", priority: 100 },
+      { node_id: "cloud-diag-b", endpoints: [{ host: "127.0.0.1", port: nodeB.port }], cert_sha256: nodeB.certSha256, state: "ACTIVE", priority: 10 },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+  const mobileManifestB = signClusterManifest(CLUSTER_SECRET, {
+    cluster_id: "catlink-v15-diag-5g",
+    epoch: 6,
+    updated_at_ms: Date.now(),
+    nodes: [
+      { node_id: "cloud-diag-b", endpoints: [{ host: "127.0.0.1", port: nodeB.port }], cert_sha256: nodeB.certSha256, state: "ACTIVE", priority: 10 },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  const bridgeStore = new RelayRingStore({ dbPath: path.join(tmpDir, "bridge.sqlite") });
+  const mobileStore = new RelayRingStore({ dbPath: path.join(tmpDir, "mobile.sqlite") });
+  const bridgePool = new CloudRelayPool({
+    peerId: "P_dev_catlink_bridge",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: bridgeStore,
+    initialManifest: manifest,
+    subscribedEntities: [CATLINK_OWNER_ENTITY],
+  });
+  const mobilePool = new CloudRelayPool({
+    peerId: "P_owner_android_5g",
+    machineId: "mobile",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: mobileStore,
+    initialManifest: mobileManifestB,
+    subscribedEntities: [CATLINK_OWNER_ENTITY],
+  });
+  const gateway = new LocalAppGateway({
+    pool: bridgePool,
+    authToken: AUTH_TOKEN,
+    bundleWorkDir: tmpDir,
+    diagnosticsRoot: path.join(tmpDir, "diagnostics"),
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+  });
+
+  try {
+    await bridgePool.start({ waitForAny: true, timeoutMs: 8000 });
+    await waitUntil(() => bridgePool.getAuthenticatedNodeIds().length === 2, 6000);
+    await mobilePool.start({ waitForAny: true, timeoutMs: 8000 });
+    await gateway.start();
+
+    const receivedControl = [];
+    mobilePool.on("message", (rec) => {
+      if (rec?.payload?.op === CATLINK_OP_REQUEST_CLIENT_LOGS) receivedControl.push(rec);
+    });
+
+    const reqRes = await (
+      await fetch(`${gateway.baseUrl}/api/v1/diagnostics/request-logs`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          request_id: "dlog_5g_probe01",
+          target_platform: "android",
+          reason: "5g_remote_diag",
+          include_cloud: true,
+        }),
+      })
+    ).json();
+    assert.equal(reqRes.ok, true);
+    assert.equal(reqRes.data.cloud_nodes_notified.length, 2);
+
+    await waitUntil(() => receivedControl.length > 0, 5000);
+    const meta = receivedControl[0].payload.meta;
+    assert.equal(meta.request_id, "dlog_5g_probe01");
+    assert.equal(meta.target_platform, "android");
+    assert.equal(meta.reason, "5g_remote_diag");
+
+    const expectedProof = computeSyncProofV2(
+      AUTH_TOKEN,
+      CATLINK_OP_REQUEST_CLIENT_LOGS,
+      "diagnostics",
+      "dlog_5g_probe01",
+      {
+        target_device_id: meta.target_device_id ?? "",
+        target_platform: meta.target_platform ?? "",
+        reason: meta.reason ?? "",
+        requested_at_ms: meta.requested_at_ms,
+      }
+    );
+    assert.equal(meta.sync_proof_v2, expectedProof);
+
+    // Zero ring pollution: system_control frame must NOT appear in owner:inbox chat messages
+    const inboxMsgs = await (
+      await fetch(`${gateway.baseUrl}/api/v1/messages?target_entity=owner:inbox&include_all=1`, {
+        headers: { Authorization: `Bearer ${AUTH_TOKEN}` },
+      })
+    ).json();
+    assert.equal(
+      (inboxMsgs.data?.messages ?? []).some((m) => m.op === CATLINK_OP_REQUEST_CLIENT_LOGS),
+      false
+    );
+  } finally {
+    await gateway.close().catch(() => {});
+    await mobilePool.close().catch(() => {});
+    await bridgePool.close().catch(() => {});
+    mobileStore.close();
+    bridgeStore.close();
+    await nodeA.close();
+    await nodeB.close();
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });

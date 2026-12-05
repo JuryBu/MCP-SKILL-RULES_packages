@@ -380,3 +380,11 @@
 ### 10.2 状态轨多云扇出与网关解耦架构
 - **`reportStateTrack(..., { fanoutAllNodes: true })`**：CatLink 五段状态轨上报同步广播至全部已鉴权活跃云节点，确保单连任意一台云节点的 5G 手机实时收到 `state_update` 进度推进，不再受双云 RTT 偏置遗漏。
 - **模块化清晰分层（`src/gateway/*`）**：将原 6,300+ 行单体 `src/app-gateway.mjs` 解耦为 `http-utils.mjs`、`media-store.mjs`、`media-routes.mjs`、`diagnostics-store.mjs`、`delivery-tracker.mjs`、`directory-service.mjs`、`context-refs.mjs`、`owner-outbound.mjs`、`routes-messages.mjs`、`routes-system.mjs` 与轻量门面 `src/app-gateway.mjs`，对外 API、导出符号与构造签名保持 100% 向后兼容，`GET /api/v1/health` 版本号升级为 `"1.5"`。
+
+### 10.3 本机主动拉取在线客户端诊断日志（`POST /api/v1/diagnostics/request-logs`）
+- **严格本机回环鉴权（`LOOPBACK_ONLY`）**：仅允许 `127.0.0.1` + Bearer Token 调用（**绝不纳入 5G RPC 白名单**，非回环/远端请求固定返 `403 LOOPBACK_ONLY`）。
+- **请求体**：`{ request_id?, target_device_id?, target_platform?, reason?, wait_timeout_ms?: 0..30000, expected_count?: 1..8, include_cloud?: true }`。
+- **双轨实时通知**：
+  1. 向全部在线本机与局域网 TLS WebSocket 客户端广播 `{"type":"request_client_logs","data":{"request_id","target_device_id?","target_platform?","reason","requested_at_ms"}}`；
+  2. `include_cloud !== false` 时同步向全部已鉴权活跃云节点扇出 `origin_kind: "system_control"`、`op: "catlink_request_client_logs"` 控制帧至 `P_owner`（附 `sync_proof_v2 = computeSyncProofV2(authToken, "catlink_request_client_logs", "diagnostics", request_id, { target_device_id, target_platform, reason, requested_at_ms })`，绝不污染本地聊天环形库）。
+- **可选等待直返落盘结果**：当 `wait_timeout_ms > 0` 时，网关在发广播前先登记等待器；客户端静默回传至 `POST /api/v1/diagnostics/client-logs`（带 `request_id`、`extra.request_id` 或 `reason="remote_fetch_<request_id>"`）一旦落盘达 `expected_count` 立刻提前返回 `{ request_id, ws_clients_notified, cloud_nodes_notified, waited_ms, timed_out, reports: [{ report_id, filename, file_path, bytes, platform, device_id, app_version, reason, request_id, stored_at }] }`。
