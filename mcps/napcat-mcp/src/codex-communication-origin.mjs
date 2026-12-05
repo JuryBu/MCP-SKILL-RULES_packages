@@ -1,4 +1,4 @@
-export const HUMAN_SOURCE_KEYS = ["relay", "in_reply_to", "forward_of", "window_source"];
+export const HUMAN_SOURCE_KEYS = ["relay", "in_reply_to", "forward_of", "window_source", "catlink_source"];
 
 const identifier = value => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,200}$/.test(value);
 const nativeRouteIdentifier = value => typeof value === "string" && value.length > 0 && value.length <= 256
@@ -20,7 +20,7 @@ function windowSourceFrom(input) {
   if (!onlyKeys(origin, ["kind", "channel", "source_ref"]) || origin.kind !== "human_message"
     || origin.channel !== "napcat_owner_window"
     || !onlyKeys(relay, ["host", "conversation_id"]) || relay.host !== "codex" || !identifier(relay.conversation_id)
-    || Object.hasOwn(input, "in_reply_to") || Object.hasOwn(input, "forward_of")
+    || Object.hasOwn(input, "in_reply_to") || Object.hasOwn(input, "forward_of") || Object.hasOwn(input, "catlink_source")
     || !onlyKeys(source, ["provider", "route", "window", "window_binding", "owner_sender_allowlist", "event"])
     || source.provider !== "napcat_owner_window"
     || !onlyKeys(route, ["route_key", "conversation_id", "target_key", "generation"])
@@ -68,8 +68,30 @@ function windowSourceFrom(input) {
   };
 }
 
+function catlinkSourceFrom(input) {
+  const { origin, relay, catlink_source: source } = input;
+  if (!onlyKeys(origin, ["kind", "channel", "source_ref"]) || origin.kind !== "human_message"
+    || origin.channel !== "catlink" || !nativeRouteIdentifier(origin.source_ref)
+    || !onlyKeys(relay, ["host", "conversation_id"]) || relay.host !== "codex" || !identifier(relay.conversation_id)
+    || Object.hasOwn(input, "window_source") || Object.hasOwn(input, "forward_of")
+    || (Object.hasOwn(input, "in_reply_to") && !identifier(input.in_reply_to))
+    || !onlyKeys(source, ["provider", "machine_id", "host", "surface", "conversation_id"])
+    || source.provider !== "catlink_owner" || !identifier(source.machine_id)
+    || source.host !== "catlink" || source.surface !== "bridge" || !identifier(source.conversation_id)) {
+    throw Object.assign(new TypeError("Invalid finite CatLink owner source"), { code: "INVALID_HUMAN_SOURCE" });
+  }
+  return {
+    origin: { kind: origin.kind, channel: origin.channel, source_ref: origin.source_ref },
+    relay: { host: relay.host, conversation_id: relay.conversation_id },
+    ...(Object.hasOwn(input, "in_reply_to") ? { in_reply_to: input.in_reply_to } : {}),
+    catlink_source: { provider: source.provider, machine_id: source.machine_id, host: source.host,
+      surface: source.surface, conversation_id: source.conversation_id },
+  };
+}
+
 export function humanSourceFrom(input) {
   if (input?.origin?.channel === "napcat_owner_window") return windowSourceFrom(input);
+  if (input?.origin?.channel === "catlink") return catlinkSourceFrom(input);
   const origin = input?.origin;
   const relay = input?.relay;
   const forward = input?.forward_of;
@@ -77,7 +99,8 @@ export function humanSourceFrom(input) {
   const route = native?.route;
   const event = native?.event;
   if (!onlyKeys(origin, ["kind", "channel", "source_ref"]) || origin.kind !== "human_message"
-    || origin.channel !== "napcat_owner_reply" || typeof origin.source_ref !== "string" || Object.hasOwn(input, "window_source")
+    || origin.channel !== "napcat_owner_reply" || typeof origin.source_ref !== "string"
+    || Object.hasOwn(input, "window_source") || Object.hasOwn(input, "catlink_source")
     || !onlyKeys(relay, ["host", "conversation_id"]) || relay.host !== "codex" || !identifier(relay.conversation_id)
     || !identifier(input.in_reply_to) || !onlyKeys(forward, ["message_id", "delivery_id", "native_source"])
     || forward.message_id !== input.in_reply_to || !identifier(forward.delivery_id)

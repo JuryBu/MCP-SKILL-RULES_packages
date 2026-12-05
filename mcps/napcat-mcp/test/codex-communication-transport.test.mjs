@@ -90,6 +90,23 @@ test("human QQ reply uses the original idle start and exact busy steer with opaq
   });
 });
 
+test("CatLink renders validated owner text, not an agent notice, on idle start and busy steer", async () => {
+  const value = input({
+    origin: { kind: "human_message", channel: "catlink", source_ref: "catlink-event:fixture" },
+    relay: { host: "codex", conversation_id: "core-fixture" },
+    catlink_source: { provider: "catlink_owner", machine_id: "fixture-machine", host: "catlink", surface: "bridge", conversation_id: "fixture-owner" },
+  });
+  for (const busy of [false, true]) {
+    const state = fake({ thread: busy ? { status: "active", turns: [{ id: turnId, status: "inProgress" }] } : {} });
+    const delivered = await state.transport.inspectAndDispatch(value, { beforeMutation: async () => {
+      assert.equal(state.calls.length, 0);
+    } });
+    assert.equal(delivered.outcome, "accepted");
+    assert.equal(delivered.injection_method, busy ? "turn/steer" : "turn/start");
+    assert.equal(state.calls[0].params.input[0].text, `【主人猫猫连线（CatLink）来信，经可信交流核心转交】\n\n${value.text}\n\n消息 ID：${value.message_id}`);
+  }
+});
+
 test("transport independently rejects malformed human provenance and agent mixing before subscription or mutation", async () => {
   const changes = [
     body => { body.origin.source_ref = "owner-event:forged"; },

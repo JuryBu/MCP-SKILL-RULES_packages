@@ -42,6 +42,81 @@ function humanInput(overrides = {}) {
 const humanOrigins = [{ host: "codex", conversation_id: "core-fixture", owner_reply_channels: ["napcat_owner_reply"] }];
 const humanScope = { source_host: "codex", source_conversation_id: "core-fixture" };
 
+function catlinkInput(overrides = {}) {
+  return input({
+    delivery_id: "catlink-fixture-delivery", message_id: "catlink-fixture-message",
+    origin: { kind: "human_message", channel: "catlink", source_ref: "catlink-event:fixture" },
+    relay: { host: "codex", conversation_id: "core-fixture" },
+    catlink_source: { provider: "catlink_owner", machine_id: "fixture-machine", host: "catlink", surface: "bridge", conversation_id: "fixture-owner" },
+    ...overrides,
+  });
+}
+
+test("CatLink opt-in is relay-specific; disabling it on reopen preserves receipts and QQ delivery", async context => {
+  const state = await fixture(context, undefined, { allowedOrigins: [
+    { ...humanOrigins[0], owner_reply_channels: ["napcat_owner_reply", "napcat_owner_window", "catlink"] },
+  ] });
+  const value = catlinkInput({ in_reply_to: "original-fixture-message" });
+  const first = await state.post(value);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.delivery.outcome, "accepted");
+  for (const [key, field] of Object.entries(value)) assert.deepEqual(first.body.delivery[key], field);
+  assert.deepEqual(state.calls, [value]);
+  const saved = fs.readFileSync(state.ledgerPath);
+  const reorderedSource = Object.fromEntries(Object.entries(value.catlink_source).reverse());
+  assert.equal((await state.post({ ...value, catlink_source: reorderedSource })).body.delivery.attempt_count, 1);
+  assert.equal((await state.post({ ...value, in_reply_to: "different-fixture-message" })).status, 409);
+  await state.control.close();
+  const reopened = state.create({ allowedOrigins: humanOrigins });
+  const destination = await reopened.start();
+  const receipt = await state.get(value.delivery_id, humanScope, destination);
+  assert.equal(receipt.status, 200);
+  assert.deepEqual(receipt.body.delivery, first.body.delivery);
+  assert.equal((await state.post(catlinkInput({ delivery_id: "catlink-disabled-fixture" }), {}, destination)).status, 403);
+  assert.deepEqual(fs.readFileSync(state.ledgerPath), saved);
+  assert.equal((await state.post(humanInput(), {}, destination)).body.delivery.outcome, "accepted");
+  assert.deepEqual(state.calls, [value, humanInput()]);
+});
+
+test("CatLink rejects other grants and mixed provenance before persistence or dispatch", async context => {
+  const state = await fixture(context, undefined, { allowedOrigins: [
+    { ...humanOrigins[0], owner_reply_channels: ["napcat_owner_reply", "napcat_owner_window"] },
+    { ...humanOrigins[0], conversation_id: "catlink-core-fixture", owner_reply_channels: ["catlink"] },
+  ] });
+  const legit = catlinkInput({ relay: { host: "codex", conversation_id: "catlink-core-fixture" } });
+  const qq = humanInput({ relay: legit.relay });
+  qq.forward_of.native_source.route.conversation_id = legit.relay.conversation_id;
+  const saved = fs.readFileSync(state.ledgerPath);
+  assert.equal((await state.post(legit, { authorization: "Bearer wrong" })).status, 401);
+  assert.equal((await state.post(catlinkInput())).status, 403);
+  assert.equal((await state.post(qq)).status, 403);
+  assert.equal((await state.post(input({ catlink_source: legit.catlink_source }))).status, 400);
+  assert.equal((await state.post(humanInput({ catlink_source: legit.catlink_source }))).status, 400);
+  for (const invalidate of [
+    value => { delete value.catlink_source; },
+    value => { value.catlink_source.provider = "napcat_owner"; },
+    value => { value.catlink_source.host = "qq"; },
+    value => { value.catlink_source.surface = "desktop"; },
+    value => { value.catlink_source.machine_id = ""; },
+    value => { value.catlink_source.conversation_id = "bad id"; },
+    value => { value.catlink_source.extra = true; },
+    value => { value.relay.host = "antigravity"; },
+    value => { value.origin.source_ref = ""; },
+    value => { value.origin.source_ref = "x".repeat(257); },
+    value => { value.origin.source_ref = "left\u0000right"; },
+    value => { value.forward_of = null; },
+    value => { value.window_source = null; },
+    value => { value.in_reply_to = "bad id"; },
+  ]) {
+    const value = structuredClone(legit);
+    invalidate(value);
+    assert.equal((await state.post(value)).status, 400);
+  }
+  assert.deepEqual(state.calls, []);
+  assert.deepEqual(fs.readFileSync(state.ledgerPath), saved);
+  assert.equal((await state.post(legit)).body.delivery.outcome, "accepted");
+});
+
 test("new omitted visibility is hidden, persists full human provenance and treats explicit defaults idempotently", async context => {
   const state = await fixture(context, undefined, { allowedOrigins: humanOrigins });
   const value = humanInput();
@@ -1525,6 +1600,64 @@ test("host scopes admit fresh concrete CIDs and preserve the actual source and t
   assert.equal(state.calls.length, 2);
 });
 
+test("host scopes admit explicit windsurf and cross-machine grants without granting unlisted peers or human channels", async context => {
+  const state = await fixture(context, undefined, {
+    allowedOrigins: [
+      { scope: "host", machine_id: "development", host: "windsurf", surface: "desktop" },
+      { scope: "host", machine_id: "training", host: "codex", surface: "desktop" },
+      { scope: "host", machine_id: "training", host: "antigravity", surface: "desktop" },
+      { scope: "host", machine_id: "training", host: "windsurf", surface: "desktop" },
+    ],
+    allowedTargets: [{ scope: "host", machine_id: "development", host: "codex", surface: "desktop", binding_generation: 7 }],
+  });
+  const approved = [
+    ["development", "windsurf"],
+    ["training", "codex"],
+    ["training", "antigravity"],
+    ["training", "windsurf"],
+  ];
+  for (const [machine_id, host] of approved) {
+    const value = hostScopeInput({
+      delivery_id: `cross-${machine_id}-${host}`,
+      message_id: `cross-msg-${machine_id}-${host}`,
+      origin: { kind: "agent", machine_id, host, surface: "desktop", conversation_id: `cid-${machine_id}-${host}` },
+      target: { host: "codex", machine_id: "development", surface: "desktop", conversation_id: "dev-codex-target" },
+    });
+    const posted = await state.post(value);
+    assert.equal(posted.status, 200, `${machine_id}/${host}`);
+    assert.equal(posted.body.delivery.outcome, "accepted");
+    assert.deepEqual(posted.body.delivery.origin, value.origin);
+    assert.deepEqual((await state.get(value.delivery_id, hostScopeQuery(value))).body.delivery, posted.body.delivery);
+  }
+  const rejectedCases = [
+    hostScopeInput({
+      delivery_id: "reject-dev-codex-unlisted",
+      origin: { kind: "agent", machine_id: "development", host: "codex", surface: "desktop", conversation_id: "cid-unlisted" },
+      target: { host: "codex", machine_id: "development", surface: "desktop", conversation_id: "dev-codex-target" },
+    }),
+    hostScopeInput({
+      delivery_id: "reject-other-machine-windsurf",
+      origin: { kind: "agent", machine_id: "unapproved-machine", host: "windsurf", surface: "desktop", conversation_id: "cid-other" },
+      target: { host: "codex", machine_id: "development", surface: "desktop", conversation_id: "dev-codex-target" },
+    }),
+    hostScopeInput({
+      delivery_id: "reject-training-web-surface",
+      origin: { kind: "agent", machine_id: "training", host: "windsurf", surface: "web", conversation_id: "cid-web" },
+      target: { host: "codex", machine_id: "development", surface: "desktop", conversation_id: "dev-codex-target" },
+    }),
+    catlinkInput({
+      delivery_id: "reject-catlink-from-host-scope-only",
+      target: { host: "codex", machine_id: "development", surface: "desktop", conversation_id: "dev-codex-target" },
+    }),
+  ];
+  for (const rejectedValue of rejectedCases) {
+    const res = await state.post(rejectedValue);
+    assert.equal(res.status, 403, rejectedValue.delivery_id);
+    assert.equal(res.body.error.code, "origin_not_allowed");
+  }
+  assert.equal(state.calls.length, approved.length);
+});
+
 test("host scopes keep legacy grants exact and never infer a host grant from an old CID", async context => {
   const legacy = await fixture(context);
   assert.equal((await legacy.post(input())).status, 200);
@@ -1587,7 +1720,7 @@ test("host scopes validate explicit grants without enabling wildcards other host
   const target = hostScopeSettings().allowedTargets[0];
   const invalidOrigins = [
     { ...origin, scope: "all" }, { ...origin, machine_id: "*" }, { ...origin, surface: "*" },
-    { ...origin, host: "windsurf" }, { ...origin, surface: "web" }, { ...origin, conversation_id: "*" },
+    { ...origin, host: "qq" }, { ...origin, host: "catlink" }, { ...origin, surface: "web" }, { ...origin, conversation_id: "*" },
     { ...origin, conversation_id: "concrete-profile-cid" }, { ...origin, owner_reply_channels: ["napcat_owner_reply"] },
     { scope: "host", host: "codex", surface: "desktop" }, { scope: "host", host: "codex", machine_id: origin.machine_id },
   ];

@@ -405,26 +405,28 @@ export function createCodexCommunicationControl(options = {}) {
   if (options.threadRead?.readToken === token) throw failure(400, "thread_read_token_must_differ");
   const origins = new Set();
   const originScopes = new Set();
-  const ownerRelays = new Set();
-  const ownerWindowRelays = new Set();
+  const ownerRelaysByChannel = new Map([
+    ["napcat_owner_reply", new Set()],
+    ["napcat_owner_window", new Set()],
+    ["catlink", new Set()],
+  ]);
   const targets = new Map();
   const targetScopes = new Map();
   for (const origin of allowedOrigins) {
     if (origin?.scope === "host") {
       if (!onlyKeys(origin, ["scope", "machine_id", "host", "surface"]) || !identifier(origin.machine_id)
-        || !["codex", "antigravity"].includes(origin.host) || origin.surface !== "desktop") throw failure(400, "invalid_allowed_origin");
+        || !HOSTS.has(origin.host) || origin.surface !== "desktop") throw failure(400, "invalid_allowed_origin");
       originScopes.add(hostScopeKey(origin));
       continue;
     }
     if (!onlyKeys(origin, ["host", "conversation_id", "owner_reply_channels"]) || !HOSTS.has(origin.host) || !identifier(origin.conversation_id)
       || (origin.owner_reply_channels !== undefined && (!Array.isArray(origin.owner_reply_channels)
-        || origin.owner_reply_channels.length > 2 || new Set(origin.owner_reply_channels).size !== origin.owner_reply_channels.length
-        || origin.owner_reply_channels.some(channel => !["napcat_owner_reply", "napcat_owner_window"].includes(channel))
+        || origin.owner_reply_channels.length > ownerRelaysByChannel.size || new Set(origin.owner_reply_channels).size !== origin.owner_reply_channels.length
+        || origin.owner_reply_channels.some(channel => !ownerRelaysByChannel.has(channel))
         || (origin.owner_reply_channels.length > 0 && origin.host !== "codex")))) throw failure(400, "invalid_allowed_origin");
     const identity = JSON.stringify([origin.host, origin.conversation_id]);
     origins.add(identity);
-    if (origin.owner_reply_channels?.includes("napcat_owner_reply")) ownerRelays.add(identity);
-    if (origin.owner_reply_channels?.includes("napcat_owner_window")) ownerWindowRelays.add(identity);
+    for (const channel of origin.owner_reply_channels ?? []) ownerRelaysByChannel.get(channel).add(identity);
   }
   for (const target of allowedTargets) {
     if (target?.scope === "host") {
@@ -640,8 +642,7 @@ export function createCodexCommunicationControl(options = {}) {
     if (existing) sameRecord(existing, digest, payload);
     const source = sourceScope(payload);
     if (payload.origin.kind === "human_message") {
-      const relays = payload.origin.channel === "napcat_owner_window" ? ownerWindowRelays : ownerRelays;
-      if (!relays.has(JSON.stringify([source.host, source.conversation_id]))) throw failure(403, "origin_not_allowed");
+      if (!ownerRelaysByChannel.get(payload.origin.channel)?.has(JSON.stringify([source.host, source.conversation_id]))) throw failure(403, "origin_not_allowed");
     }
     const running = active.get(payload.delivery_id);
     if (running) {

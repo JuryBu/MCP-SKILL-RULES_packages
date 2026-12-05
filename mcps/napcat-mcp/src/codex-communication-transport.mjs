@@ -675,13 +675,14 @@ function externalInput(input) {
       || !object(input.target) || Object.keys(input.target).some(key => !["host", "conversation_id"].includes(key))
       || !boundedIdentifier(input.target.conversation_id)
       || !input.text.length || Buffer.byteLength(input.text, "utf8") > 256 * 1024) {
-      throw failure("INVALID_COMMUNICATION_INPUT", "Expected bounded QQ owner reply fields");
+      throw failure("INVALID_COMMUNICATION_INPUT", "Expected bounded owner message fields");
     }
-    return `【主人QQ回复，经可信交流核心转交】\n\n${input.text}\n\n消息 ID：${input.message_id}`;
+    const label = input.origin.channel === "catlink" ? "主人猫猫连线（CatLink）来信" : "主人QQ回复";
+    return `【${label}，经可信交流核心转交】\n\n${input.text}\n\n消息 ID：${input.message_id}`;
   }
   if (HUMAN_SOURCE_KEYS.some(key => Object.hasOwn(input, key))
     || Object.hasOwn(input.origin, "channel") || Object.hasOwn(input.origin, "source_ref")) {
-    throw failure("INVALID_COMMUNICATION_INPUT", "Agent delivery contains QQ owner reply fields");
+    throw failure("INVALID_COMMUNICATION_INPUT", "Agent delivery contains owner message fields");
   }
   const notice = input.agent_render_variant === AGENT_PRIORITY_NOTICE_V1 ? `${AGENT_PRIORITY_NOTICE}\n\n` : "";
   return `【外部代理协作，来源：${input.origin.host}】\n\n${notice}${input.text}\n\n消息 ID：${input.message_id}`;
