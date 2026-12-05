@@ -155,6 +155,19 @@ export class RelayRingStore {
       CREATE INDEX IF NOT EXISTS idx_bundle_cache_lru
         ON bundle_cache_entries (last_used_ms ASC);
 
+      CREATE TABLE IF NOT EXISTS chat_thumbs (
+        file_id TEXT PRIMARY KEY,
+        mime_type TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        last_used_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_chat_thumbs_lru
+        ON chat_thumbs (last_used_ms ASC);
+
       CREATE TABLE IF NOT EXISTS outbound_receipts (
         delivery_id TEXT PRIMARY KEY,
         message_id TEXT NOT NULL,
@@ -305,6 +318,21 @@ export class RelayRingStore {
       deleteBundleEntry: this.#db.prepare("DELETE FROM bundle_cache_entries WHERE cache_key = ?"),
       listBundleEntries: this.#db.prepare("SELECT * FROM bundle_cache_entries ORDER BY last_used_ms ASC"),
       clearBundleEntries: this.#db.prepare("DELETE FROM bundle_cache_entries"),
+      upsertChatThumb: this.#db.prepare(`
+        INSERT INTO chat_thumbs (
+          file_id, mime_type, bytes, sha256, file_path, created_at_ms, last_used_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(file_id) DO UPDATE SET
+          mime_type = excluded.mime_type,
+          bytes = excluded.bytes,
+          sha256 = excluded.sha256,
+          file_path = excluded.file_path,
+          last_used_ms = MAX(chat_thumbs.last_used_ms, excluded.last_used_ms)
+      `),
+      getChatThumb: this.#db.prepare("SELECT * FROM chat_thumbs WHERE file_id = ?"),
+      touchChatThumb: this.#db.prepare("UPDATE chat_thumbs SET last_used_ms = ? WHERE file_id = ?"),
+      deleteChatThumb: this.#db.prepare("DELETE FROM chat_thumbs WHERE file_id = ?"),
+      listChatThumbs: this.#db.prepare("SELECT * FROM chat_thumbs ORDER BY last_used_ms ASC"),
       getOutboundReceipt: this.#db.prepare("SELECT receipt_json FROM outbound_receipts WHERE delivery_id = ?"),
       upsertOutboundReceipt: this.#db.prepare(`
         INSERT INTO outbound_receipts (
@@ -935,6 +963,57 @@ export class RelayRingStore {
   clearBundleCacheEntries() {
     this.#assertOpen();
     this.#stmts.clearBundleEntries.run();
+  }
+
+  upsertChatThumbEntry(entry) {
+    this.#assertOpen();
+    this.#stmts.upsertChatThumb.run(
+      String(entry.file_id),
+      String(entry.mime_type),
+      Number(entry.bytes),
+      String(entry.sha256),
+      String(entry.filePath),
+      Number(entry.created_at_ms ?? Date.now()),
+      Number(entry.lastUsedMs ?? Date.now())
+    );
+  }
+
+  getChatThumbEntry(fileId) {
+    this.#assertOpen();
+    const row = this.#stmts.getChatThumb.get(String(fileId ?? ""));
+    if (!row) return null;
+    return {
+      file_id: row.file_id,
+      mime_type: row.mime_type,
+      bytes: Number(row.bytes),
+      sha256: row.sha256,
+      filePath: row.file_path,
+      created_at_ms: Number(row.created_at_ms),
+      lastUsedMs: Number(row.last_used_ms),
+    };
+  }
+
+  touchChatThumbEntry(fileId, lastUsedMs = Date.now()) {
+    this.#assertOpen();
+    this.#stmts.touchChatThumb.run(Number(lastUsedMs), String(fileId));
+  }
+
+  deleteChatThumbEntry(fileId) {
+    this.#assertOpen();
+    this.#stmts.deleteChatThumb.run(String(fileId));
+  }
+
+  listChatThumbEntries() {
+    this.#assertOpen();
+    return this.#stmts.listChatThumbs.all().map((row) => ({
+      file_id: row.file_id,
+      mime_type: row.mime_type,
+      bytes: Number(row.bytes),
+      sha256: row.sha256,
+      filePath: row.file_path,
+      created_at_ms: Number(row.created_at_ms),
+      lastUsedMs: Number(row.last_used_ms),
+    }));
   }
 
   getOutboundReceipt(deliveryId) {

@@ -30,8 +30,14 @@ const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES = 2 * 1024 * 1024;
 const MAX_WS_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_UPLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB single file
-const DEFAULT_UPLOAD_CACHE_BUDGET_BYTES = 128 * 1024 * 1024; // 128 MiB strict LRU cap (anti-bloat)
+const DEFAULT_UPLOAD_CACHE_BUDGET_BYTES = 512 * 1024 * 1024; // 512 MiB chat original media LRU cap (anti-bloat)
 const DEFAULT_TRANSFER_BUDGET_BYTES = 512 * 1024 * 1024; // 512 MiB persistent File Transfer Assistant budget
+const DEFAULT_CHAT_THUMBS_BUDGET_BYTES = 128 * 1024 * 1024; // 128 MiB persistent light thumbnail LRU cap (~3000+ WebP)
+const MAX_CHAT_THUMB_BYTES = 128 * 1024; // 128 KiB single thumbnail hard cap
+const MAX_CHAT_THUMB_B64_CHARS = Math.ceil((MAX_CHAT_THUMB_BYTES * 4) / 3) + 32;
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const MAX_CLIENT_DIAGNOSTICS_BYTES = 512 * 1024; // 512 KiB single client diagnostics log upload cap
+const MAX_CLIENT_DIAGNOSTICS_FILES = 20; // Rolling cap of 20 most recent diagnostics reports
 const DEFAULT_BUNDLE_CACHE_BUDGET_BYTES = 128 * 1024 * 1024; // 128 MiB strict LRU cap (anti-bloat)
 const DEFAULT_CATLINK_BUNDLE_TTL_SEC = 21_600; // 6 hours fallback TTL (0x25 normally deletes immediately)
 const DEFAULT_EXPORT_INLINE_MAX_BYTES = 1_258_291; // 1.2 MiB fast inline path for 5G RPC
@@ -96,6 +102,47 @@ const SAFE_AUDIO_EXPLICIT_MIMES = new Set([
   "audio/mp4",
   "audio/aac",
 ]);
+
+const ALLOWED_THUMB_MIMES = new Map([
+  ["image/webp", { mime: "image/webp", ext: ".webp" }],
+  ["image/jpeg", { mime: "image/jpeg", ext: ".jpg" }],
+  ["image/jpg", { mime: "image/jpeg", ext: ".jpg" }],
+  ["image/png", { mime: "image/png", ext: ".png" }],
+]);
+
+function validateChatThumbPayload(rawBuf, rawMime) {
+  if (!Buffer.isBuffer(rawBuf) || rawBuf.length === 0) {
+    throw createRelayError("THUMB_INVALID", "Thumbnail payload is empty");
+  }
+  if (rawBuf.length > MAX_CHAT_THUMB_BYTES) {
+    throw createRelayError("THUMB_TOO_LARGE", `Thumbnail exceeds ${MAX_CHAT_THUMB_BYTES} bytes limit`);
+  }
+  const cleanMime = String(rawMime ?? "").split(";")[0].trim().toLowerCase();
+  const spec = ALLOWED_THUMB_MIMES.get(cleanMime);
+  if (!spec) {
+    throw createRelayError(
+      "THUMB_INVALID",
+      `Unsupported thumbnail Content-Type "${cleanMime || "unknown"}" (allowed: image/webp, image/jpeg, image/png)`
+    );
+  }
+  if (spec.mime === "image/webp") {
+    const ok =
+      rawBuf.length >= 12 &&
+      rawBuf[0] === 0x52 && rawBuf[1] === 0x49 && rawBuf[2] === 0x46 && rawBuf[3] === 0x46 &&
+      rawBuf[8] === 0x57 && rawBuf[9] === 0x45 && rawBuf[10] === 0x42 && rawBuf[11] === 0x50;
+    if (!ok) throw createRelayError("THUMB_INVALID", "Thumbnail bytes do not match WebP magic header");
+  } else if (spec.mime === "image/jpeg") {
+    const ok = rawBuf.length >= 3 && rawBuf[0] === 0xff && rawBuf[1] === 0xd8 && rawBuf[2] === 0xff;
+    if (!ok) throw createRelayError("THUMB_INVALID", "Thumbnail bytes do not match JPEG magic header");
+  } else if (spec.mime === "image/png") {
+    const ok =
+      rawBuf.length >= 8 &&
+      rawBuf[0] === 0x89 && rawBuf[1] === 0x50 && rawBuf[2] === 0x4e && rawBuf[3] === 0x47 &&
+      rawBuf[4] === 0x0d && rawBuf[5] === 0x0a && rawBuf[6] === 0x1a && rawBuf[7] === 0x0a;
+    if (!ok) throw createRelayError("THUMB_INVALID", "Thumbnail bytes do not match PNG magic header");
+  }
+  return spec;
+}
 
 const SAFE_AUDIO_CONTAINER_EXTS = new Set([
   ".webm",
@@ -703,10 +750,13 @@ export class LocalAppGateway {
   #bundleWorkDir;
   #uploadRoot;
   #transferRoot;
+  #chatThumbsRoot;
+  #diagnosticsRoot;
   #bundleCacheRoot;
   #maxUploadBytes;
   #uploadCacheBudgetBytes;
   #transferBudgetBytes;
+  #chatThumbsBudgetBytes;
   #bundleCacheBudgetBytes;
   #catlinkBundleTtlSec;
   #coreBridge;
@@ -724,14 +774,21 @@ export class LocalAppGateway {
   #closed = false;
   #closingPromise = null;
   #uploadedFiles = new Map(); // file_id -> meta (mirrored to ringStore SQLite for restart persistence)
+  #chatThumbs = new Map(); // file_id -> { file_id, mime_type, bytes, sha256, filePath, created_at_ms, lastUsedMs }
   #bundleCacheMeta = new Map(); // safeBundleKey -> { dir, bytes, lastUsedMs }
   #inflightBundleDownloads = new Map(); // bundleId -> Promise<dir>
   #inflightOutboundDeliveries = new Map(); // delivery_id -> Promise<receiptObj>
   #pinnedUploadCounts = new Map(); // file_id -> refCount
+  #pinnedThumbCounts = new Map(); // file_id -> refCount
   #pinnedBundleCounts = new Map(); // safeKey -> refCount
   #activeTempPaths = new Set(); // Normalized active .tmp/.cbin paths protected from concurrent clear-cache sweeps
   #activeUploads = 0;
   #activeExports = 0;
+  #activeThumbWrites = 0;
+  #lruTouchSeq = 0;
+  #thumbWriteQueues = new Map(); // file_id -> Promise chain serializing per-id thumbnail writes
+  #budgetLocks = new Map(); // scopeKey -> Promise chain preventing concurrent LRU over-eviction
+  #diagnosticsWriteQueue = Promise.resolve();
   #activeDeliveryTrackers = new Set(); // AbortController
   #activeEntityTrackers = new Map(); // entityId -> Array<{ msgId, coreMessageId, ac, complete }>
   #closeController = new AbortController();
@@ -751,10 +808,13 @@ export class LocalAppGateway {
     bundleWorkDir = os.tmpdir(),
     uploadRoot = null,
     transferRoot = null,
+    chatThumbsRoot = null,
+    diagnosticsRoot = null,
     bundleCacheRoot = null,
     maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES,
     uploadCacheBudgetBytes = DEFAULT_UPLOAD_CACHE_BUDGET_BYTES,
     transferBudgetBytes = DEFAULT_TRANSFER_BUDGET_BYTES,
+    chatThumbsBudgetBytes = DEFAULT_CHAT_THUMBS_BUDGET_BYTES,
     bundleCacheBudgetBytes = DEFAULT_BUNDLE_CACHE_BUDGET_BYTES,
     catlinkBundleTtlSec = DEFAULT_CATLINK_BUNDLE_TTL_SEC,
     dirCacheFreshMs = DEFAULT_DIR_CACHE_FRESH_MS,
@@ -808,6 +868,12 @@ export class LocalAppGateway {
     this.#bundleWorkDir = bundleWorkDir;
     this.#uploadRoot = uploadRoot ? path.resolve(uploadRoot) : path.join(bundleWorkDir, "catlink-uploads");
     this.#transferRoot = transferRoot ? path.resolve(transferRoot) : path.join(bundleWorkDir, "catlink-transfer");
+    this.#chatThumbsRoot = chatThumbsRoot
+      ? path.resolve(chatThumbsRoot)
+      : path.join(bundleWorkDir, "catlink-chat-thumbs");
+    this.#diagnosticsRoot = diagnosticsRoot
+      ? path.resolve(diagnosticsRoot)
+      : path.join(bundleWorkDir, "catlink-diagnostics");
     this.#bundleCacheRoot = bundleCacheRoot
       ? path.resolve(bundleCacheRoot)
       : path.join(bundleWorkDir, "catlink-bundle-cache");
@@ -819,6 +885,10 @@ export class LocalAppGateway {
     this.#transferBudgetBytes = Math.max(
       this.#maxUploadBytes,
       Number(transferBudgetBytes) || DEFAULT_TRANSFER_BUDGET_BYTES
+    );
+    this.#chatThumbsBudgetBytes = Math.max(
+      MAX_CHAT_THUMB_BYTES,
+      Number(chatThumbsBudgetBytes) || DEFAULT_CHAT_THUMBS_BUDGET_BYTES
     );
     this.#bundleCacheBudgetBytes = Math.max(
       4 * 1024 * 1024,
@@ -870,6 +940,61 @@ export class LocalAppGateway {
     return this.#transferRoot;
   }
 
+  get chatThumbsRoot() {
+    return this.#chatThumbsRoot;
+  }
+
+  get diagnosticsRoot() {
+    return this.#diagnosticsRoot;
+  }
+
+  #nextTouchSeq() {
+    this.#lruTouchSeq += 1;
+    return this.#lruTouchSeq;
+  }
+
+  #isLiveUploadPath(normPath) {
+    if (this.#activeTempPaths.has(normPath)) return true;
+    for (const item of this.#uploadedFiles.values()) {
+      if (normalizeUploadScope(item.scope) !== "transfer" && this.#normPath(item.filePath) === normPath) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #isLiveThumbPath(normPath) {
+    if (this.#activeTempPaths.has(normPath)) return true;
+    for (const item of this.#chatThumbs.values()) {
+      if (this.#normPath(item.filePath) === normPath) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async #hasLiveThumbOnDisk(fileId) {
+    const thumb = this.#chatThumbs.get(fileId);
+    if (!thumb) return false;
+    const st = await fs.stat(thumb.filePath).catch(() => null);
+    if (st && st.isFile()) return true;
+    this.#chatThumbs.delete(fileId);
+    this.#pool.ringStore.deleteChatThumbEntry(fileId);
+    return false;
+  }
+
+  #runSerializedBudget(key, fn) {
+    const prev = this.#budgetLocks.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tracked = next.finally(() => {
+      if (this.#budgetLocks.get(key) === tracked) {
+        this.#budgetLocks.delete(key);
+      }
+    });
+    this.#budgetLocks.set(key, tracked);
+    return next;
+  }
+
   #pinUpload(fileId) {
     this.#pinnedUploadCounts.set(fileId, (this.#pinnedUploadCounts.get(fileId) ?? 0) + 1);
   }
@@ -878,6 +1003,16 @@ export class LocalAppGateway {
     const next = (this.#pinnedUploadCounts.get(fileId) ?? 1) - 1;
     if (next <= 0) this.#pinnedUploadCounts.delete(fileId);
     else this.#pinnedUploadCounts.set(fileId, next);
+  }
+
+  #pinThumb(fileId) {
+    this.#pinnedThumbCounts.set(fileId, (this.#pinnedThumbCounts.get(fileId) ?? 0) + 1);
+  }
+
+  #unpinThumb(fileId) {
+    const next = (this.#pinnedThumbCounts.get(fileId) ?? 1) - 1;
+    if (next <= 0) this.#pinnedThumbCounts.delete(fileId);
+    else this.#pinnedThumbCounts.set(fileId, next);
   }
 
   #pinBundle(safeKey) {
@@ -899,6 +1034,7 @@ export class LocalAppGateway {
   async #reconcileCachesOnStartup() {
     await fs.mkdir(this.#uploadRoot, { recursive: true });
     await fs.mkdir(this.#transferRoot, { recursive: true });
+    await fs.mkdir(this.#chatThumbsRoot, { recursive: true });
     await fs.mkdir(this.#bundleCacheRoot, { recursive: true });
 
     this.#uploadedFiles.clear();
@@ -941,6 +1077,34 @@ export class LocalAppGateway {
       const full = path.join(this.#transferRoot, ent.name);
       const norm = process.platform === "win32" ? path.resolve(full).toLowerCase() : path.resolve(full);
       if (ent.name.includes(".tmp.") || !knownTransferPaths.has(norm)) {
+        await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    // Reconcile persistent light chat thumbnails (independent from uploadRoot & immune to clear-cache!)
+    this.#chatThumbs.clear();
+    const persistedThumbs = this.#pool.ringStore.listChatThumbEntries();
+    const knownThumbPaths = new Set();
+    for (const item of persistedThumbs) {
+      if (!isPathInsideRoot(this.#chatThumbsRoot, item.filePath)) {
+        this.#pool.ringStore.deleteChatThumbEntry(item.file_id);
+        continue;
+      }
+      const st = await fs.stat(item.filePath).catch(() => null);
+      if (!st || !st.isFile()) {
+        this.#pool.ringStore.deleteChatThumbEntry(item.file_id);
+        continue;
+      }
+      const hydrated = { ...item, bytes: st.size };
+      this.#chatThumbs.set(item.file_id, hydrated);
+      knownThumbPaths.add(this.#normPath(item.filePath));
+    }
+
+    const diskThumbEntries = await fs.readdir(this.#chatThumbsRoot, { withFileTypes: true }).catch(() => []);
+    for (const ent of diskThumbEntries) {
+      const full = path.join(this.#chatThumbsRoot, ent.name);
+      const norm = this.#normPath(full);
+      if (ent.name.includes(".tmp.") || !knownThumbPaths.has(norm)) {
         await fs.rm(full, { recursive: true, force: true }).catch(() => {});
       }
     }
@@ -989,6 +1153,7 @@ export class LocalAppGateway {
 
     await this.#enforceUploadCacheBudget("upload");
     await this.#enforceUploadCacheBudget("transfer");
+    await this.#enforceChatThumbBudget();
     await this.#enforceBundleCacheBudget();
   }
 
@@ -1166,26 +1331,125 @@ export class LocalAppGateway {
 
   async #enforceUploadCacheBudget(scope = "upload") {
     const normScope = normalizeUploadScope(scope);
-    const budget = normScope === "transfer" ? this.#transferBudgetBytes : this.#uploadCacheBudgetBytes;
-    const scopedItems = [];
-    let totalBytes = 0;
-    for (const item of this.#uploadedFiles.values()) {
-      if (normalizeUploadScope(item.scope) !== normScope) continue;
-      scopedItems.push(item);
-      totalBytes += item.bytes;
+    return await this.#runSerializedBudget(`upload:${normScope}`, async () => {
+      const budget = normScope === "transfer" ? this.#transferBudgetBytes : this.#uploadCacheBudgetBytes;
+      const scopedItems = [];
+      let totalBytes = 0;
+      for (const item of this.#uploadedFiles.values()) {
+        if (normalizeUploadScope(item.scope) !== normScope) continue;
+        scopedItems.push(item);
+        totalBytes += item.bytes;
+      }
+      if (totalBytes <= budget) return;
+      const now = Date.now();
+      scopedItems.sort((a, b) => a.lastUsedMs - b.lastUsedMs || (a.touchSeq ?? 0) - (b.touchSeq ?? 0));
+      for (const item of scopedItems) {
+        if (totalBytes <= budget) break;
+        if (!this.#uploadedFiles.has(item.file_id)) continue;
+        if ((this.#pinnedUploadCounts.get(item.file_id) ?? 0) > 0) continue;
+        if ((item.pinUntilMs ?? 0) > now) continue;
+        this.#uploadedFiles.delete(item.file_id);
+        this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
+        await fs.unlink(item.filePath).catch(() => {});
+        totalBytes -= item.bytes;
+      }
+    });
+  }
+
+  async #enforceChatThumbBudget() {
+    return await this.#runSerializedBudget("chat_thumbs", async () => {
+      let totalBytes = 0;
+      for (const item of this.#chatThumbs.values()) {
+        totalBytes += item.bytes;
+      }
+      if (totalBytes <= this.#chatThumbsBudgetBytes) return;
+      const sorted = [...this.#chatThumbs.values()].sort(
+        (a, b) => a.lastUsedMs - b.lastUsedMs || (a.touchSeq ?? 0) - (b.touchSeq ?? 0)
+      );
+      for (const item of sorted) {
+        if (totalBytes <= this.#chatThumbsBudgetBytes) break;
+        if (!this.#chatThumbs.has(item.file_id)) continue;
+        if ((this.#pinnedThumbCounts.get(item.file_id) ?? 0) > 0) continue;
+        this.#chatThumbs.delete(item.file_id);
+        this.#pool.ringStore.deleteChatThumbEntry(item.file_id);
+        await fs.unlink(item.filePath).catch(() => {});
+        totalBytes -= item.bytes;
+      }
+    });
+  }
+
+  async #storeChatThumb(fileId, rawBuf, rawMime) {
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(String(fileId ?? ""))) {
+      throw createRelayError("THUMB_INVALID", "Invalid file_id for thumbnail");
     }
-    if (totalBytes <= budget) return;
-    const now = Date.now();
-    scopedItems.sort((a, b) => a.lastUsedMs - b.lastUsedMs);
-    for (const item of scopedItems) {
-      if (totalBytes <= budget) break;
-      if ((this.#pinnedUploadCounts.get(item.file_id) ?? 0) > 0) continue;
-      if ((item.pinUntilMs ?? 0) > now) continue;
-      this.#uploadedFiles.delete(item.file_id);
-      this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
-      await fs.unlink(item.filePath).catch(() => {});
-      totalBytes -= item.bytes;
-    }
+    const spec = validateChatThumbPayload(rawBuf, rawMime);
+    const sha256 = crypto.createHash("sha256").update(rawBuf).digest("hex");
+
+    const prevQueue = this.#thumbWriteQueues.get(fileId) ?? Promise.resolve();
+    const runTask = prevQueue.catch(() => {}).then(async () => {
+      await fs.mkdir(this.#chatThumbsRoot, { recursive: true });
+      const destPath = path.join(this.#chatThumbsRoot, `${fileId}${spec.ext}`);
+      const normDest = this.#normPath(destPath);
+      const tmpPath = path.join(
+        this.#chatThumbsRoot,
+        `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}${spec.ext}`
+      );
+      const normTmp = this.#normPath(tmpPath);
+      // Protect BOTH tmpPath and destPath before rename so concurrent clear-cache NEVER sweeps the newly renamed thumb!
+      this.#activeTempPaths.add(normTmp);
+      this.#activeTempPaths.add(normDest);
+      this.#activeThumbWrites += 1;
+      this.#pinThumb(fileId);
+      try {
+        await fs.writeFile(tmpPath, rawBuf);
+        try {
+          await fs.rename(tmpPath, destPath);
+        } catch (err) {
+          await fs.unlink(tmpPath).catch(() => {});
+          throw err;
+        }
+        const prev = this.#chatThumbs.get(fileId);
+        const oldPathToRemove =
+          prev && prev.filePath && this.#normPath(prev.filePath) !== normDest ? prev.filePath : null;
+        const now = Date.now();
+        const entry = {
+          file_id: fileId,
+          mime_type: spec.mime,
+          bytes: rawBuf.length,
+          sha256,
+          filePath: destPath,
+          created_at_ms: prev?.created_at_ms ?? now,
+          lastUsedMs: now,
+          touchSeq: this.#nextTouchSeq(),
+        };
+        // Update memory + SQLite FIRST before removing old extension file (crash-safe & zero 404 window!)
+        this.#chatThumbs.set(fileId, entry);
+        this.#pool.ringStore.upsertChatThumbEntry(entry);
+        if (oldPathToRemove) {
+          await fs.unlink(oldPathToRemove).catch(() => {});
+        }
+        await this.#enforceChatThumbBudget();
+        return {
+          file_id: entry.file_id,
+          mime_type: entry.mime_type,
+          bytes: entry.bytes,
+          sha256: entry.sha256,
+          preview_url: `/api/v1/files/${entry.file_id}?variant=thumb`,
+        };
+      } finally {
+        this.#activeTempPaths.delete(normTmp);
+        this.#activeTempPaths.delete(normDest);
+        this.#activeThumbWrites = Math.max(0, this.#activeThumbWrites - 1);
+        this.#unpinThumb(fileId);
+      }
+    });
+    const cleanup = runTask.catch(() => {}).finally(() => {
+      if (this.#thumbWriteQueues.get(fileId) === cleanup) {
+        this.#thumbWriteQueues.delete(fileId);
+      }
+    });
+    this.#thumbWriteQueues.set(fileId, cleanup);
+    return await runTask;
   }
 
   async #enforceBundleCacheBudget() {
@@ -1220,39 +1484,47 @@ export class LocalAppGateway {
     await fs.mkdir(targetRoot, { recursive: true });
     const ext = safeStorageExtension(safeName);
     const destPath = path.join(targetRoot, `${fileId}${ext}`);
+    const normDest = this.#normPath(destPath);
     const { mime } = detectMimeAndDisposition(safeName, explicitMime);
+    // Protect destPath across the rename -> map-insert window against concurrent clear-cache sweeps!
+    this.#activeTempPaths.add(normDest);
     try {
-      await fs.rename(tmpPath, destPath);
-    } catch (err) {
-      await fs.unlink(tmpPath).catch(() => {});
-      throw err;
-    }
+      try {
+        await fs.rename(tmpPath, destPath);
+      } catch (err) {
+        await fs.unlink(tmpPath).catch(() => {});
+        throw err;
+      }
 
-    const now = Date.now();
-    const meta = {
-      file_id: fileId,
-      name: safeName,
-      mime_type: mime,
-      bytes,
-      sha256,
-      filePath: destPath,
-      scope: normScope,
-      created_at_ms: now,
-      lastUsedMs: now,
-      pinUntilMs,
-    };
-    this.#uploadedFiles.set(fileId, meta);
-    this.#pool.ringStore.upsertUploadCacheEntry(meta);
-    await this.#enforceUploadCacheBudget(normScope);
-    return {
-      file_id: meta.file_id,
-      name: meta.name,
-      mime_type: meta.mime_type,
-      bytes: meta.bytes,
-      sha256: meta.sha256,
-      scope: meta.scope,
-      preview_url: `/api/v1/files/${meta.file_id}`,
-    };
+      const now = Date.now();
+      const meta = {
+        file_id: fileId,
+        name: safeName,
+        mime_type: mime,
+        bytes,
+        sha256,
+        filePath: destPath,
+        scope: normScope,
+        created_at_ms: now,
+        lastUsedMs: now,
+        touchSeq: this.#nextTouchSeq(),
+        pinUntilMs,
+      };
+      this.#uploadedFiles.set(fileId, meta);
+      this.#pool.ringStore.upsertUploadCacheEntry(meta);
+      await this.#enforceUploadCacheBudget(normScope);
+      return {
+        file_id: meta.file_id,
+        name: meta.name,
+        mime_type: meta.mime_type,
+        bytes: meta.bytes,
+        sha256: meta.sha256,
+        scope: meta.scope,
+        preview_url: `/api/v1/files/${meta.file_id}`,
+      };
+    } finally {
+      this.#activeTempPaths.delete(normDest);
+    }
   }
 
   async #storeUploadedBuffer(dataBuffer, originalName, { pinUntilMs = 0, explicitMime = null, scope = "upload" } = {}) {
@@ -1722,6 +1994,7 @@ export class LocalAppGateway {
           originKind: ORIGIN_KINDS.AGENT_PEER,
           dedupeKey,
           msgId: persistedMsgId,
+          fanoutAllNodes: true,
         });
         persistedMsgId = sent.msg_id;
         localCursorSeq = sent.local_cursor_seq ?? null;
@@ -3341,7 +3614,7 @@ export class LocalAppGateway {
         body: {
           ok: true,
           service: "cloud-relay-app-gateway",
-          version: "1.3",
+          version: "1.4",
           peer_id: this.#pool.peerId,
           machine_id: this.#pool.machineId,
           epoch: this.#pool.epoch,
@@ -3776,6 +4049,7 @@ export class LocalAppGateway {
               targetEntity: this.#ownerSyncEntity,
               originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
               dedupeKey: `profile-sync:${responseData.updated_at_ms}:${responseData.sync_version}`,
+              fanoutAllNodes: true,
               payload: {
                 op: CATLINK_OP_PROFILE_SYNC,
                 source: this.#pool.peerId,
@@ -3828,6 +4102,7 @@ export class LocalAppGateway {
             targetEntity: this.#ownerSyncEntity,
             originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
             dedupeKey: `read-sync:${entityId}:${pref.read_cursor_seq}`,
+            fanoutAllNodes: true,
             payload: {
               op: CATLINK_OP_READ_SYNC,
               source: this.#pool.peerId,
@@ -3862,6 +4137,7 @@ export class LocalAppGateway {
             targetEntity: this.#ownerSyncEntity,
             originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
             dedupeKey: `pref-sync:${entityId}:${pref.updated_at_ms}`,
+            fanoutAllNodes: true,
             payload: {
               op: CATLINK_OP_PREF_SYNC,
               source: this.#pool.peerId,
@@ -3876,9 +4152,10 @@ export class LocalAppGateway {
     }
 
     if (upperMethod === "GET" && pathname === "/api/v1/storage/stats") {
-      const [uploadStats, transferStats, bundleCacheStats] = await Promise.all([
+      const [uploadStats, transferStats, chatThumbsStats, bundleCacheStats] = await Promise.all([
         getDirectoryBytes(this.#uploadRoot),
         getDirectoryBytes(this.#transferRoot),
+        getDirectoryBytes(this.#chatThumbsRoot),
         getDirectoryBytes(this.#bundleCacheRoot),
       ]);
       let uploadTracked = 0;
@@ -3903,6 +4180,11 @@ export class LocalAppGateway {
               budget_bytes: this.#transferBudgetBytes,
               tracked_items: transferTracked,
             },
+            chat_thumbs: {
+              ...chatThumbsStats,
+              budget_bytes: this.#chatThumbsBudgetBytes,
+              tracked_items: this.#chatThumbs.size,
+            },
             bundle_preview_cache: {
               ...bundleCacheStats,
               budget_bytes: this.#bundleCacheBudgetBytes,
@@ -3914,38 +4196,55 @@ export class LocalAppGateway {
     }
 
     if (upperMethod === "POST" && pathname === "/api/v1/storage/clear-cache") {
+      const clearUploads =
+        body?.clear_uploads === true ||
+        getParam("clear_uploads") === "1" ||
+        getParam("clear_uploads") === "true";
       let clearedBytes = 0;
       const pinnedPaths = new Set();
 
-      // Strictly preserve scope === "transfer" files & transferRoot — clear-cache NEVER wipes File Transfer Assistant!
-      for (const [fid, item] of [...this.#uploadedFiles.entries()]) {
-        if (normalizeUploadScope(item.scope) === "transfer") continue;
-        if ((this.#pinnedUploadCounts.get(fid) ?? 0) > 0) {
-          pinnedPaths.add(
-            process.platform === "win32" ? path.resolve(item.filePath).toLowerCase() : path.resolve(item.filePath)
-          );
-          continue;
+      // v1.4 safe cache clear:
+      // - Default (clear_uploads !== true): NEVER wipes chat uploads/, transfer/, or chat-thumbs/!
+      //   Only cleans preview-cache/ and untracked orphan/temp debris.
+      // - Explicit { clear_uploads: true }: clears non-pinned scope === "upload" originals ONLY,
+      //   still strictly preserving transfer/ and chat-thumbs/ so history never shows broken images!
+      if (clearUploads) {
+        for (const [fid, item] of [...this.#uploadedFiles.entries()]) {
+          if (normalizeUploadScope(item.scope) === "transfer") continue;
+          if ((this.#pinnedUploadCounts.get(fid) ?? 0) > 0) {
+            pinnedPaths.add(this.#normPath(item.filePath));
+            continue;
+          }
+          clearedBytes += item.bytes;
+          this.#uploadedFiles.delete(fid);
+          this.#pool.ringStore.deleteUploadCacheEntry(fid);
+          await fs.unlink(item.filePath).catch(() => {});
         }
-        clearedBytes += item.bytes;
-        this.#uploadedFiles.delete(fid);
-        this.#pool.ringStore.deleteUploadCacheEntry(fid);
-        await fs.unlink(item.filePath).catch(() => {});
       }
 
-      // Sweep any remaining untracked files on disk inside uploadRoot (never touches transferRoot or live/inflight uploads!)
-      const liveUploadPaths = new Set(pinnedPaths);
-      for (const item of this.#uploadedFiles.values()) {
-        if (normalizeUploadScope(item.scope) !== "transfer") {
-          liveUploadPaths.add(this.#normPath(item.filePath));
-        }
-      }
+      // Sweep ONLY untracked orphan files / stale .tmp debris inside uploadRoot (LIVE re-check per file eliminates TOCTOU race!)
       const diskUploads = await fs.readdir(this.#uploadRoot, { withFileTypes: true }).catch(() => []);
       for (const ent of diskUploads) {
         const full = path.join(this.#uploadRoot, ent.name);
         const norm = this.#normPath(full);
-        if (liveUploadPaths.has(norm) || this.#activeTempPaths.has(norm)) continue;
+        if (pinnedPaths.has(norm) || this.#isLiveUploadPath(norm)) continue;
         if (this.#activeUploads > 0 && ent.name.includes(".tmp.")) continue;
         const st = await fs.stat(full).catch(() => null);
+        // Re-verify live maps right after await fs.stat before unlinking!
+        if (pinnedPaths.has(norm) || this.#isLiveUploadPath(norm)) continue;
+        if (st?.isFile()) clearedBytes += st.size;
+        await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+      }
+
+      // Sweep ONLY untracked orphan / stale .tmp debris inside chatThumbsRoot (NEVER deletes tracked chat_thumbs!)
+      const diskThumbs = await fs.readdir(this.#chatThumbsRoot, { withFileTypes: true }).catch(() => []);
+      for (const ent of diskThumbs) {
+        const full = path.join(this.#chatThumbsRoot, ent.name);
+        const norm = this.#normPath(full);
+        if (this.#isLiveThumbPath(norm)) continue;
+        if (this.#activeThumbWrites > 0 && ent.name.includes(".tmp.")) continue;
+        const st = await fs.stat(full).catch(() => null);
+        if (this.#isLiveThumbPath(norm)) continue;
         if (st?.isFile()) clearedBytes += st.size;
         await fs.rm(full, { recursive: true, force: true }).catch(() => {});
       }
@@ -3977,7 +4276,19 @@ export class LocalAppGateway {
         await fs.rm(full, { recursive: true, force: true }).catch(() => {});
       }
 
-      return { status: 200, body: { ok: true, data: { cleared_bytes: clearedBytes } } };
+      // Sweep non-active CBIN-V1 temp debris in bundleWorkDir
+      const diskWork = await fs.readdir(this.#bundleWorkDir, { withFileTypes: true }).catch(() => []);
+      for (const ent of diskWork) {
+        if (!ent.isFile() || !/^(?:imp|exp)_.*\.tmp\..*\.cbin(?:\..*\.part)?$/i.test(ent.name)) continue;
+        const full = path.join(this.#bundleWorkDir, ent.name);
+        const norm = this.#normPath(full);
+        if (this.#activeTempPaths.has(norm)) continue;
+        const st = await fs.stat(full).catch(() => null);
+        if (st?.isFile()) clearedBytes += st.size;
+        await fs.unlink(full).catch(() => {});
+      }
+
+      return { status: 200, body: { ok: true, data: { cleared_bytes: clearedBytes, cleared_uploads: clearUploads } } };
     }
 
     if (upperMethod === "GET" && pathname === "/api/v1/transfer/items") {
@@ -4221,11 +4532,235 @@ export class LocalAppGateway {
       }
     }
 
+    if (upperMethod === "POST" && pathname === "/api/v1/diagnostics/client-logs") {
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "DIAGNOSTICS_INVALID", error_message: "JSON diagnostics object is required" },
+        };
+      }
+      const sanitizeSlug = (val, fallback, maxLen = 32) => {
+        const cleaned = String(val ?? "")
+          .trim()
+          .replace(/[^a-zA-Z0-9._-]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .slice(0, maxLen);
+        return cleaned || fallback;
+      };
+      const deviceId = sanitizeSlug(body.device_id, "unknown-device", 48);
+      const platform = sanitizeSlug(body.platform, "unknown", 24).toLowerCase();
+      const appVersion = String(body.app_version ?? "").trim().slice(0, 48) || "unknown";
+      const reason = sanitizeSlug(body.reason, "manual", 32).toLowerCase();
+      const logs = body.logs;
+      const hasValidLogs =
+        (typeof logs === "string" && logs.length > 0) ||
+        (Array.isArray(logs) && logs.length > 0);
+      const crashTrace = typeof body.crash_trace === "string" ? body.crash_trace : null;
+      if (!hasValidLogs && !crashTrace) {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "DIAGNOSTICS_INVALID", error_message: "logs or crash_trace is required" },
+        };
+      }
+      const receivedAt = new Date().toISOString();
+      const reportId = `diag_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
+      const recordObj = {
+        report_id: reportId,
+        received_at: receivedAt,
+        source,
+        ...(context?.callerPeerId ? { caller_peer_id: context.callerPeerId } : {}),
+        device_id: deviceId,
+        platform,
+        app_version: appVersion,
+        reason,
+        ...(crashTrace !== null ? { crash_trace: crashTrace } : {}),
+        logs: logs ?? [],
+        ...(body.extra && typeof body.extra === "object" && !Array.isArray(body.extra) ? { extra: body.extra } : {}),
+      };
+      const serialized = JSON.stringify(recordObj, null, 2) + "\n";
+      const bytes = Buffer.byteLength(serialized, "utf8");
+      if (bytes > MAX_CLIENT_DIAGNOSTICS_BYTES) {
+        return {
+          status: 413,
+          body: {
+            ok: false,
+            error_code: "DIAGNOSTICS_TOO_LARGE",
+            error_message: `Diagnostics payload (${bytes} bytes) exceeds ${MAX_CLIENT_DIAGNOSTICS_BYTES} bytes cap`,
+          },
+        };
+      }
+      const tsTag = receivedAt.replace(/[-:]/g, "").replace("T", "-").replace(/\.\d+Z$/, "");
+      const filename = `${tsTag}_${platform}_${deviceId}_${reason}_${crypto.randomBytes(3).toString("hex")}.json`;
+      const writeResult = await (this.#diagnosticsWriteQueue = this.#diagnosticsWriteQueue
+        .catch(() => {})
+        .then(async () => {
+          await fs.mkdir(this.#diagnosticsRoot, { recursive: true });
+          const destPath = path.join(this.#diagnosticsRoot, filename);
+          const tmpPath = path.join(
+            this.#diagnosticsRoot,
+            `${filename}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`
+          );
+          await fs.writeFile(tmpPath, serialized, "utf8");
+          try {
+            await fs.rename(tmpPath, destPath);
+          } catch (err) {
+            await fs.unlink(tmpPath).catch(() => {});
+            throw err;
+          }
+          // Rolling retention: keep only the newest MAX_CLIENT_DIAGNOSTICS_FILES (20) JSON reports
+          const ents = await fs.readdir(this.#diagnosticsRoot, { withFileTypes: true }).catch(() => []);
+          const jsonFiles = [];
+          for (const ent of ents) {
+            if (!ent.isFile() || !ent.name.endsWith(".json") || ent.name.includes(".tmp.")) continue;
+            const full = path.join(this.#diagnosticsRoot, ent.name);
+            const st = await fs.stat(full).catch(() => null);
+            if (st?.isFile()) jsonFiles.push({ name: ent.name, full, mtimeMs: st.mtimeMs });
+          }
+          jsonFiles.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+          for (const stale of jsonFiles.slice(MAX_CLIENT_DIAGNOSTICS_FILES)) {
+            await fs.unlink(stale.full).catch(() => {});
+          }
+          return { kept_files: Math.min(jsonFiles.length, MAX_CLIENT_DIAGNOSTICS_FILES) };
+        }));
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            report_id: reportId,
+            filename,
+            bytes,
+            stored_at: receivedAt,
+            kept_files: writeResult.kept_files,
+          },
+        },
+      };
+    }
+
+    if (upperMethod === "GET" && pathname === "/api/v1/diagnostics/client-logs") {
+      if (!isLocalHttp) {
+        return {
+          status: 403,
+          body: { ok: false, error_code: "LOOPBACK_ONLY", error_message: "Diagnostics listing is restricted to local loopback" },
+        };
+      }
+      const ents = await fs.readdir(this.#diagnosticsRoot, { withFileTypes: true }).catch(() => []);
+      const files = [];
+      for (const ent of ents) {
+        if (!ent.isFile() || !ent.name.endsWith(".json") || ent.name.includes(".tmp.")) continue;
+        const full = path.join(this.#diagnosticsRoot, ent.name);
+        const st = await fs.stat(full).catch(() => null);
+        if (st?.isFile()) {
+          files.push({ filename: ent.name, bytes: st.size, updated_at_ms: Math.floor(st.mtimeMs) });
+        }
+      }
+      files.sort((a, b) => b.updated_at_ms - a.updated_at_ms || b.filename.localeCompare(a.filename));
+      return { status: 200, body: { ok: true, data: { files: files.slice(0, MAX_CLIENT_DIAGNOSTICS_FILES) } } };
+    }
+
+    const thumbPutMatch = /^\/api\/v1\/files\/([a-zA-Z0-9_-]{8,64})\/thumb$/.exec(pathname);
+    if (upperMethod === "PUT" && thumbPutMatch) {
+      const fileId = thumbPutMatch[1];
+      const b64 =
+        typeof body === "string"
+          ? body
+          : typeof body?.data_b64 === "string"
+            ? body.data_b64
+            : typeof body?.thumb_b64 === "string"
+              ? body.thumb_b64
+              : "";
+      // Strip MIME whitespace/line-wraps BEFORE length & strict RFC 4648 base64 validation!
+      const compactB64 = b64.replace(/\s+/g, "");
+      if (!compactB64) {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "THUMB_INVALID", error_message: "data_b64 is required for JSON/RPC thumb upload" },
+        };
+      }
+      if (!STRICT_BASE64_RE.test(compactB64)) {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "THUMB_INVALID", error_message: "Malformed base64 payload in data_b64" },
+        };
+      }
+      if (compactB64.length > MAX_CHAT_THUMB_B64_CHARS) {
+        return {
+          status: 413,
+          body: { ok: false, error_code: "THUMB_TOO_LARGE", error_message: `Thumbnail exceeds ${MAX_CHAT_THUMB_BYTES} bytes limit` },
+        };
+      }
+      const rawBuf = Buffer.from(compactB64, "base64");
+      const rawMime =
+        (typeof body === "object" && body !== null ? body.mime_type ?? body.content_type : null) ??
+        getParam("mime_type") ??
+        getParam("content_type") ??
+        "image/webp";
+      const stored = await this.#storeChatThumb(fileId, rawBuf, rawMime);
+      return { status: 200, body: { ok: true, data: stored } };
+    }
+
     const exportBundleMatch = /^\/api\/v1\/files\/([a-zA-Z0-9_-]{8,64})\/export-bundle$/.exec(pathname);
     if (upperMethod === "POST" && exportBundleMatch) {
       const fileId = exportBundleMatch[1];
+      const payload = body ?? {};
+      const variant = String(payload.variant ?? getParam("variant") ?? "").trim().toLowerCase();
+
+      // Fast 1-RTT persistent thumbnail export (works even after original media was LRU-evicted!)
+      if (variant === "thumb") {
+        const thumb = this.#chatThumbs.get(fileId);
+        if (thumb) {
+          this.#pinThumb(fileId);
+          try {
+            const st = await fs.stat(thumb.filePath).catch(() => null);
+            if (st && st.isFile()) {
+              thumb.lastUsedMs = Date.now();
+              thumb.touchSeq = this.#nextTouchSeq();
+              this.#pool.ringStore.touchChatThumbEntry(fileId, thumb.lastUsedMs);
+              const rawBuf = await fs.readFile(thumb.filePath);
+              return {
+                status: 200,
+                body: {
+                  ok: true,
+                  data: {
+                    mode: "inline",
+                    variant: "thumb",
+                    encoding: "raw",
+                    data_b64: rawBuf.toString("base64"),
+                    bytes: rawBuf.length,
+                    plain_bytes: rawBuf.length,
+                    plain_sha256: thumb.sha256,
+                    mime_type: thumb.mime_type,
+                    mime: thumb.mime_type,
+                    name: path.basename(thumb.filePath),
+                    file_id: fileId,
+                  },
+                },
+              };
+            }
+            // Stale missing thumb on disk -> clean up index and fall back to original
+            this.#chatThumbs.delete(fileId);
+            this.#pool.ringStore.deleteChatThumbEntry(fileId);
+          } finally {
+            this.#unpinThumb(fileId);
+          }
+        }
+      }
+
       const meta = this.#uploadedFiles.get(fileId);
       if (!meta) {
+        if (variant !== "thumb" && (await this.#hasLiveThumbOnDisk(fileId))) {
+          return {
+            status: 410,
+            body: {
+              ok: false,
+              error_code: "ORIGINAL_EVICTED",
+              has_thumb: true,
+              thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
+              error_message: `Original file evicted under storage budget; thumbnail still available: ${fileId}`,
+            },
+          };
+        }
         return {
           status: 404,
           body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `File not found or evicted: ${fileId}` },
@@ -4237,7 +4772,6 @@ export class LocalAppGateway {
           body: { ok: false, error_code: "EXPORT_BUSY", error_message: "Too many concurrent file exports" },
         };
       }
-      const payload = body ?? {};
       const forceBundle = Boolean(payload.force_bundle);
       const requestedInlineMax =
         payload.inline_max_bytes !== undefined ? Number(payload.inline_max_bytes) : DEFAULT_EXPORT_INLINE_MAX_BYTES;
@@ -4246,12 +4780,27 @@ export class LocalAppGateway {
         : DEFAULT_EXPORT_INLINE_MAX_BYTES;
 
       meta.lastUsedMs = Date.now();
+      meta.touchSeq = this.#nextTouchSeq();
       this.#pool.ringStore.touchUploadCacheEntry(fileId, meta.lastUsedMs, meta.pinUntilMs ?? 0);
       this.#activeExports += 1;
       this.#pinUpload(fileId);
       try {
         const st = await fs.stat(meta.filePath).catch(() => null);
         if (!st || !st.isFile()) {
+          this.#uploadedFiles.delete(fileId);
+          this.#pool.ringStore.deleteUploadCacheEntry(fileId);
+          if (variant !== "thumb" && (await this.#hasLiveThumbOnDisk(fileId))) {
+            return {
+              status: 410,
+              body: {
+                ok: false,
+                error_code: "ORIGINAL_EVICTED",
+                has_thumb: true,
+                thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
+                error_message: `Original file missing on disk; thumbnail still available: ${fileId}`,
+              },
+            };
+          }
           return {
             status: 404,
             body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `File missing on disk: ${fileId}` },
@@ -4277,6 +4826,7 @@ export class LocalAppGateway {
               ok: true,
               data: {
                 mode: "inline",
+                ...(variant === "thumb" ? { variant: "original-fallback" } : {}),
                 encoding,
                 data_b64: outBuf.toString("base64"),
                 bytes: rawBuf.length,
@@ -4347,6 +4897,7 @@ export class LocalAppGateway {
               ok: true,
               data: {
                 mode: "bundle",
+                ...(variant === "thumb" ? { variant: "original-fallback" } : {}),
                 format: "cbin-v1",
                 bundle_id: uploaded.bundle_id,
                 node_id: uploaded.node_id,
@@ -4936,6 +5487,7 @@ export class LocalAppGateway {
             : null;
 
         let sent;
+        const isOwnerChannelSend = wireTargetEntity === ownerEntity;
         if (this.#pool.getAuthenticatedNodeIds().length > 0) {
           sent = await this.#pool.sendMessage({
             targetEntity: wireTargetEntity,
@@ -4944,6 +5496,7 @@ export class LocalAppGateway {
             originKind: effectiveOriginKind,
             dedupeKey: payload.dedupe_key,
             msgId: payload.msg_id,
+            fanoutAllNodes: isOwnerChannelSend,
           });
         } else if (isTransferTarget || (this.#coreBridge && (payload.core_target || targetEntity.startsWith("conv:")))) {
           sent = this.#pool.storeLocalMessage({
@@ -4962,6 +5515,7 @@ export class LocalAppGateway {
             originKind: effectiveOriginKind,
             dedupeKey: payload.dedupe_key,
             msgId: payload.msg_id,
+            fanoutAllNodes: isOwnerChannelSend,
           });
         }
 
@@ -5448,6 +6002,107 @@ export class LocalAppGateway {
       return;
     }
 
+    const thumbPutHttpMatch = /^\/api\/v1\/files\/([a-zA-Z0-9_-]{8,64})\/thumb$/.exec(pathname);
+    if (method === "PUT" && thumbPutHttpMatch) {
+      const token = extractBearerToken(req, urlObj, { allowQueryToken: false });
+      if (!timingSafeTokenEqual(token, this.#authToken)) {
+        writeJson(res, 401, { ok: false, error_code: "UNAUTHORIZED", error_message: "Missing or invalid Bearer token" });
+        return;
+      }
+      const contentType = String(req.headers["content-type"] ?? "");
+      if (contentType.toLowerCase().includes("application/json")) {
+        const jsonBody = await readJsonBody(req);
+        const result = await this.dispatchInternal({
+          method,
+          path: pathname,
+          query: urlObj.searchParams,
+          body: jsonBody,
+          authToken: token,
+          context: { source },
+        });
+        writeJson(res, result.status, result.body);
+        return;
+      }
+      const fileId = thumbPutHttpMatch[1];
+      const explicitHeaderMime = String(req.headers["x-mime-type"] ?? "");
+      const declaredLen = Number(req.headers["content-length"]);
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_CHAT_THUMB_BYTES) {
+        res.setHeader("Connection", "close");
+        writeJson(res, 413, {
+          ok: false,
+          error_code: "THUMB_TOO_LARGE",
+          error_message: `Thumbnail exceeds ${MAX_CHAT_THUMB_BYTES} bytes limit`,
+        });
+        req.resume();
+        return;
+      }
+      let hardRejected = false;
+      const rawBuf = await new Promise((resolve, reject) => {
+        const chunks = [];
+        let total = 0;
+        let overflow = false;
+        let settled = false;
+        const doneErr = (err) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        };
+        req.on("data", (chunk) => {
+          if (settled) return;
+          total += chunk.length;
+          if (total > MAX_CHAT_THUMB_BYTES) {
+            overflow = true;
+            chunks.length = 0;
+            // For oversized chunked streams (>512 KiB), write a clean 413 JSON response with graceful TCP FIN
+            // (avoid immediate req.destroy() RST which discards buffered 413 bytes on Windows loopback!)
+            if (total > MAX_CHAT_THUMB_BYTES * 4) {
+              hardRejected = true;
+              settled = true;
+              res.setHeader("Connection", "close");
+              res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  error_code: "THUMB_TOO_LARGE",
+                  error_message: `Thumbnail exceeds ${MAX_CHAT_THUMB_BYTES} bytes limit`,
+                }),
+                () => {
+                  try {
+                    req.resume();
+                    res.socket?.end();
+                    const forceTimer = setTimeout(() => {
+                      try {
+                        res.socket?.destroy();
+                      } catch {}
+                    }, 250);
+                    forceTimer.unref?.();
+                  } catch {}
+                }
+              );
+              resolve(null);
+            }
+            return;
+          }
+          chunks.push(chunk);
+        });
+        req.on("end", () => {
+          if (settled) return;
+          settled = true;
+          if (overflow) {
+            reject(createRelayError("THUMB_TOO_LARGE", `Thumbnail exceeds ${MAX_CHAT_THUMB_BYTES} bytes limit`));
+            return;
+          }
+          resolve(chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total));
+        });
+        req.on("error", doneErr);
+        req.on("aborted", () => doneErr(createRelayError("HTTP_ABORTED", "Request aborted by client")));
+      });
+      if (hardRejected || rawBuf === null) return;
+      const stored = await this.#storeChatThumb(fileId, rawBuf, explicitHeaderMime || contentType);
+      writeJson(res, 200, { ok: true, data: stored });
+      return;
+    }
+
     const fileGetMatch = /^\/api\/v1\/files\/([a-zA-Z0-9_-]{8,64})$/.exec(pathname);
     if (method === "GET" && fileGetMatch) {
       const token = extractBearerToken(req, urlObj, { allowQueryToken: true });
@@ -5456,12 +6111,88 @@ export class LocalAppGateway {
         return;
       }
       const fileId = fileGetMatch[1];
+      const variant = String(urlObj.searchParams.get("variant") ?? "").trim().toLowerCase();
+
+      if (variant === "thumb") {
+        const thumb = this.#chatThumbs.get(fileId);
+        if (thumb) {
+          this.#pinThumb(fileId);
+          try {
+            const st = await fs.stat(thumb.filePath).catch(() => null);
+            if (st && st.isFile()) {
+              thumb.lastUsedMs = Date.now();
+              thumb.touchSeq = this.#nextTouchSeq();
+              this.#pool.ringStore.touchChatThumbEntry(fileId, thumb.lastUsedMs);
+              res.setHeader("X-CatLink-Variant", "thumb");
+              await streamFileWithRange(req, res, thumb.filePath, path.basename(thumb.filePath), thumb.mime_type);
+              return;
+            }
+            this.#chatThumbs.delete(fileId);
+            this.#pool.ringStore.deleteChatThumbEntry(fileId);
+          } finally {
+            this.#unpinThumb(fileId);
+          }
+        }
+        // No thumbnail stored yet -> gracefully fall back to original if available on disk
+        const fallbackMeta = this.#uploadedFiles.get(fileId);
+        if (!fallbackMeta) {
+          writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
+          return;
+        }
+        const fbStat = await fs.stat(fallbackMeta.filePath).catch(() => null);
+        if (!fbStat || !fbStat.isFile()) {
+          this.#uploadedFiles.delete(fileId);
+          this.#pool.ringStore.deleteUploadCacheEntry(fileId);
+          writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
+          return;
+        }
+        fallbackMeta.lastUsedMs = Date.now();
+        fallbackMeta.touchSeq = this.#nextTouchSeq();
+        this.#pool.ringStore.touchUploadCacheEntry(fileId, fallbackMeta.lastUsedMs, fallbackMeta.pinUntilMs ?? 0);
+        this.#pinUpload(fileId);
+        try {
+          res.setHeader("X-CatLink-Variant", "original-fallback");
+          await streamFileWithRange(req, res, fallbackMeta.filePath, fallbackMeta.name, fallbackMeta.mime_type);
+        } finally {
+          this.#unpinUpload(fileId);
+        }
+        return;
+      }
+
       const meta = this.#uploadedFiles.get(fileId);
       if (!meta) {
+        if (await this.#hasLiveThumbOnDisk(fileId)) {
+          writeJson(res, 410, {
+            ok: false,
+            error_code: "ORIGINAL_EVICTED",
+            has_thumb: true,
+            thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
+            error_message: "Original media was evicted under storage budget; thumbnail is still available",
+          });
+          return;
+        }
+        writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
+        return;
+      }
+      const origStat = await fs.stat(meta.filePath).catch(() => null);
+      if (!origStat || !origStat.isFile()) {
+        this.#uploadedFiles.delete(fileId);
+        this.#pool.ringStore.deleteUploadCacheEntry(fileId);
+        if (await this.#hasLiveThumbOnDisk(fileId)) {
+          writeJson(res, 410, {
+            ok: false,
+            error_code: "ORIGINAL_EVICTED",
+            has_thumb: true,
+            thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
+            error_message: "Original media is no longer on disk; thumbnail is still available",
+          });
+          return;
+        }
         writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
         return;
       }
       meta.lastUsedMs = Date.now();
+      meta.touchSeq = this.#nextTouchSeq();
       this.#pool.ringStore.touchUploadCacheEntry(fileId, meta.lastUsedMs, meta.pinUntilMs ?? 0);
       this.#pinUpload(fileId);
       try {

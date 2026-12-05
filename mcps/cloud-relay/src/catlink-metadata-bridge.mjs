@@ -1,3 +1,5 @@
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { createRelayError } from "./protocol.mjs";
 
@@ -9,7 +11,170 @@ const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_BODY_SEARCH = 2;
 const BODY_SEARCH_CACHE_TTL_MS = 10_000;
 const MAX_BODY_SEARCH_CACHE = 32;
+const TRANSCRIPT_TAIL_PRIMARY_BYTES = 512 * 1024; // 512 KiB fast tail read for huge active transcripts
+const TRANSCRIPT_TAIL_EXPANDED_BYTES = 2 * 1024 * 1024; // 2 MiB expanded tail read
+const TRANSCRIPT_TAIL_MAX_BYTES = 6 * 1024 * 1024; // 6 MiB ceiling for heavy multi-tool rounds (zero OOM on 55+ MiB logs)
+const SAFE_CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{8,128}$/;
 const SUPPORTED_HOSTS = ["antigravity", "codex", "windsurf", "claude-code", "dsh"];
+
+export function isPendingHistoryPlaceholder(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return false;
+  return (
+    raw.includes("⏳") ||
+    /对话历史(?:正在)?准备|正在准备对话历史|对话历史仍在准备|历史缓存准备中|所需范围尚未就绪|当前所选范围与角色没有可见正文|prepare_status|preparing\s+conversation\s+history|history\s+is\s+being\s+prepared/i.test(
+      raw
+    )
+  );
+}
+
+function isNonReadyHistoryStatus(status) {
+  const s = String(status ?? "").trim().toLowerCase();
+  return (
+    s === "error" ||
+    s === "running" ||
+    s === "queued" ||
+    s === "preparing" ||
+    s === "pending" ||
+    s === "resumable" ||
+    s === "cancelled" ||
+    s === "canceled" ||
+    s === "failed" ||
+    s === "needs_preparation"
+  );
+}
+
+function formatTruncationSuffix(maxBytes) {
+  const kb = (maxBytes / 1024).toFixed(maxBytes % 1024 === 0 ? 0 : 1);
+  return `\n…（已按 ${kb} KiB 上限截断）`;
+}
+
+function truncateUtf8Safe(text, maxBytes, suffix = "…") {
+  const str = String(text ?? "");
+  if (Buffer.byteLength(str, "utf8") <= maxBytes) return { text: str, truncated: false };
+  const budget = Math.max(32, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  let acc = "";
+  let accBytes = 0;
+  for (const ch of str) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (accBytes + chBytes > budget) break;
+    acc += ch;
+    accBytes += chBytes;
+  }
+  return { text: acc.trimEnd() + suffix, truncated: true };
+}
+
+function stripAntigravityUserEnvelope(rawContent) {
+  let s = String(rawContent ?? "").trim();
+  if (!s) return "";
+  // Extract inner <USER_REQUEST>...</USER_REQUEST> and drop trailing <ADDITIONAL_METADATA>
+  const reqMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(s);
+  if (reqMatch) {
+    s = reqMatch[1].trim();
+  } else {
+    s = s.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "").trim();
+  }
+  if (!s) return "";
+  // Filter out system/automated envelopes: cron wakeups, context summaries, real communication-core relay envelopes
+  // Use anchored header patterns so legitimate owner messages mentioning "[COMMUNICATION_CORE" in quotes are NEVER dropped!
+  const isCommCoreRelayEnvelope =
+    /^这条(?:消息|提醒)来自[^\n]*由交流核心转送。/m.test(s) ||
+    /^\[COMMUNICATION_CORE\s+message_id=/m.test(s);
+  if (
+    isCommCoreRelayEnvelope ||
+    s.startsWith("<CONTEXT_SUMMARY>") ||
+    /^\[schedule\]/i.test(s) ||
+    /^\[[^\]]*防断定时\]/.test(s)
+  ) {
+    return "";
+  }
+  return s;
+}
+
+async function readTailChunkUtf8(filePath, maxTailBytes) {
+  const fh = await fs.open(filePath, "r");
+  try {
+    const st = await fh.stat();
+    if (!st.isFile() || st.size === 0) return { text: "", fromStart: true, fileSize: 0 };
+    const readLen = Math.min(st.size, maxTailBytes);
+    const startOffset = Math.max(0, st.size - readLen);
+    const buf = Buffer.allocUnsafe(readLen);
+    const { bytesRead } = await fh.read(buf, 0, readLen, startOffset);
+    let text = buf.subarray(0, bytesRead).toString("utf8");
+    if (startOffset > 0) {
+      // Drop potentially truncated first line
+      const firstNl = text.indexOf("\n");
+      text = firstNl >= 0 ? text.slice(firstNl + 1) : "";
+    }
+    return { text, fromStart: startOffset === 0, fileSize: st.size };
+  } finally {
+    await fh.close();
+  }
+}
+
+export function extractRecentRoundsFromTranscriptText(tailText, { rounds = 3, maxBytes = 3600 } = {}) {
+  const safeRounds = Math.max(1, Math.min(5, Math.floor(Number(rounds) || 3)));
+  const safeMaxBytes = Math.max(256, Math.min(4096, Math.floor(Number(maxBytes) || 3600)));
+  const lines = String(tailText ?? "").split(/\r?\n/);
+
+  const parsedRounds = [];
+  let current = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed[0] !== "{") continue;
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    const stepType = String(obj.type ?? obj.step_type ?? "");
+    if (stepType === "USER_INPUT" || stepType === "USER_EXPLICIT") {
+      const cleanUser = stripAntigravityUserEnvelope(obj.content ?? obj.text ?? obj.user_input ?? "");
+      // Always close the previous round boundary even when this USER_INPUT is filtered cron/relay noise,
+      // so subsequent system/cron PLANNER_RESPONSE can NEVER overwrite the previous owner round's answer!
+      if (current) {
+        parsedRounds.push(current);
+        current = null;
+      }
+      if (!cleanUser) continue;
+      current = { user: cleanUser, assistantFinal: "", assistantAny: "" };
+    } else if (stepType === "PLANNER_RESPONSE" && current) {
+      const reply = String(obj.content ?? obj.response ?? "").trim();
+      if (!reply) continue;
+      current.assistantAny = reply;
+      if (!Array.isArray(obj.tool_calls) || obj.tool_calls.length === 0) {
+        current.assistantFinal = reply;
+      }
+    }
+  }
+  if (current) parsedRounds.push(current);
+  if (parsedRounds.length === 0) return null;
+
+  const picked = parsedRounds.slice(-safeRounds);
+  const perTurnBudget = Math.max(220, Math.floor((safeMaxBytes - 120) / Math.max(1, picked.length * 2)));
+  const formatted = picked
+    .map((r, idx) => {
+      const u = truncateUtf8Safe(r.user, perTurnBudget, "…").text;
+      const aRaw = r.assistantFinal || r.assistantAny;
+      const linesOut = [`[第 ${idx + 1} 轮]`, `主人：${u}`];
+      if (aRaw) {
+        linesOut.push(`助手：${truncateUtf8Safe(aRaw, perTurnBudget, "…").text}`);
+      }
+      return linesOut.join("\n");
+    })
+    .join("\n\n");
+
+  const finalOut = truncateUtf8Safe(formatted, safeMaxBytes, formatTruncationSuffix(safeMaxBytes));
+  return {
+    excerpt: finalOut.text,
+    rounds_requested: safeRounds,
+    rounds_found: picked.length,
+    truncated: finalOut.truncated,
+    source: "local_transcript_tail",
+  };
+}
 
 export function normalizeMetadataHost(rawHost) {
   const h = String(rawHost ?? "").trim().toLowerCase();
@@ -202,6 +367,7 @@ export class MemoryStoreMetadataBridge {
   #activeBodySearches = 0;
   #inflightBodySearches = new Map();
   #bodySearchCache = new Map();
+  #antigravityBrainRoot = null;
 
   constructor({
     endpointUrl,
@@ -212,6 +378,7 @@ export class MemoryStoreMetadataBridge {
     failureCooldownMs = DEFAULT_FAILURE_COOLDOWN_MS,
     maxEntries = DEFAULT_MAX_ENTRIES,
     timeoutMs = DEFAULT_TIMEOUT_MS,
+    antigravityBrainRoot = undefined,
   }) {
     if (!endpointUrl) {
       throw createRelayError("METADATA_BRIDGE_INVALID", "endpointUrl is required");
@@ -228,6 +395,14 @@ export class MemoryStoreMetadataBridge {
     this.#failureCooldownMs = Math.max(1_000, Number(failureCooldownMs) || DEFAULT_FAILURE_COOLDOWN_MS);
     this.#maxEntries = Math.max(20, Math.min(500, Number(maxEntries) || DEFAULT_MAX_ENTRIES));
     this.#timeoutMs = Math.max(2_000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
+    if (antigravityBrainRoot === null || antigravityBrainRoot === false) {
+      this.#antigravityBrainRoot = null;
+    } else if (typeof antigravityBrainRoot === "string" && antigravityBrainRoot.trim()) {
+      this.#antigravityBrainRoot = path.resolve(antigravityBrainRoot.trim());
+    } else {
+      const home = os.homedir();
+      this.#antigravityBrainRoot = home ? path.join(home, ".gemini", "antigravity", "brain") : null;
+    }
   }
 
   isInCooldown() {
@@ -630,10 +805,55 @@ export class MemoryStoreMetadataBridge {
     }
   }
 
+  async #readAntigravityTranscriptTail({ conversationId, rounds = 3, maxBytes = 3600 }) {
+    if (!this.#antigravityBrainRoot) return null;
+    const cid = String(conversationId ?? "").trim();
+    if (!SAFE_CONVERSATION_ID_RE.test(cid)) return null;
+    let realBrainRoot;
+    try {
+      realBrainRoot = await fs.realpath(this.#antigravityBrainRoot);
+    } catch {
+      return null;
+    }
+    const normRoot = process.platform === "win32" ? realBrainRoot.toLowerCase() : realBrainRoot;
+    const logsDir = path.join(realBrainRoot, cid, ".system_generated", "logs");
+    const candidates = [path.join(logsDir, "transcript.jsonl"), path.join(logsDir, "transcript_full.jsonl")];
+    const windowSizes = [TRANSCRIPT_TAIL_PRIMARY_BYTES, TRANSCRIPT_TAIL_EXPANDED_BYTES, TRANSCRIPT_TAIL_MAX_BYTES];
+    for (const filePath of candidates) {
+      try {
+        const realFile = await fs.realpath(filePath);
+        const normFile = process.platform === "win32" ? realFile.toLowerCase() : realFile;
+        const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+        if (!normFile.startsWith(prefix)) continue;
+
+        let bestParsed = null;
+        for (const winBytes of windowSizes) {
+          const chunk = await readTailChunkUtf8(realFile, winBytes);
+          if (!chunk.fileSize) break;
+          const parsed = extractRecentRoundsFromTranscriptText(chunk.text, { rounds, maxBytes });
+          if (parsed) bestParsed = parsed;
+          if ((bestParsed && bestParsed.rounds_found >= rounds) || chunk.fromStart || chunk.fileSize <= winBytes) {
+            break;
+          }
+        }
+        if (bestParsed && bestParsed.excerpt) {
+          return bestParsed;
+        }
+      } catch {
+        // File missing or unreadable -> try next candidate or fall back to memory-store MCP
+      }
+    }
+    return null;
+  }
+
   /**
    * Reads the most recent N clean Q&A rounds (user + model/assistant only, zero tool noise)
-   * of a local conversation via memory-store `read_fast` (`prepareCache: false`) for `@` context refs.
-   * Bounded by strict timeout and byte budget; gracefully degrades to null if unavailable.
+   * of a local conversation for `@` context refs:
+   * 1. For local Antigravity conversations (including huge 55+ MiB active transcripts), reads the tail
+   *    of transcript.jsonl directly (<15ms, bounded <=6 MiB max progressive tail, zero cache-prep blocking).
+   * 2. Falls back to memory-store `read_fast`, parsing BOTH structuredContent AND plain-text task envelopes,
+   *    optionally waiting briefly (<=2.5s) on `prepare_status` -> `read_ready(taskId)`, and STRICTLY blocking
+   *    "⏳ 对话历史准备" / empty-range placeholders (returning null for clean 5-coordinate degradation).
    */
   async readRecentRounds({ host, conversationId, rounds = 3, maxBytes = 3600, timeoutMs = 3_800 } = {}) {
     if (this.#closed) return null;
@@ -644,29 +864,30 @@ export class MemoryStoreMetadataBridge {
     const safeMaxBytes = Math.max(256, Math.min(4096, Math.floor(Number(maxBytes) || 3600)));
     const safeTimeout = Math.max(1500, Math.min(6000, Math.floor(Number(timeoutMs) || 3800)));
 
-    try {
-      const rpc = await this.#callTool(
-        "conversation_read_original",
-        {
-          action: "read_fast",
-          conversationId: this.#callerConversationId,
-          conversationIds: [cid],
-          dataChain: normHost,
-          lastRounds: safeRounds,
-          depth: "normal",
-          messageRoles: ["user", "model", "assistant"],
-          prepareCache: false,
-          format: "markdown",
-          deadlineMs: Math.max(1000, safeTimeout - 400),
-        },
-        { timeoutMs: safeTimeout }
-      );
+    // Fast path for huge/active local Antigravity transcripts (never run placeholder heuristic on real local Q&A!)
+    if (normHost === "antigravity" && this.#antigravityBrainRoot) {
+      const tailRes = await this.#readAntigravityTranscriptTail({
+        conversationId: cid,
+        rounds: safeRounds,
+        maxBytes: safeMaxBytes,
+      });
+      if (tailRes && tailRes.excerpt) {
+        return tailRes;
+      }
+    }
 
+    const extractTextFromMcpResult = (rpc) => {
       const result = rpc?.result ?? {};
       const sc = result.structuredContent;
       let rawText = "";
+      let status = "";
+      let taskId = "";
+      let detailText = "";
       if (sc && typeof sc === "object") {
-        if (sc.ok === false || sc.error) return null;
+        if (sc.ok === false || sc.error) return { rawText: "", status: "error", taskId: "", detailText: "" };
+        status = String(sc.status ?? "").trim().toLowerCase();
+        taskId = typeof sc.taskId === "string" ? sc.taskId.trim() : "";
+        detailText = String(sc.detail ?? sc.message ?? "").trim();
         if (typeof sc.markdown === "string" && sc.markdown.trim()) {
           rawText = sc.markdown;
         } else if (typeof sc.content === "string" && sc.content.trim()) {
@@ -688,34 +909,120 @@ export class MemoryStoreMetadataBridge {
             .join("\n\n");
         }
       }
-      if (!rawText && Array.isArray(result.content)) {
-        rawText = result.content.find((c) => c?.type === "text" && typeof c.text === "string")?.text ?? "";
+      const contentText = Array.isArray(result.content)
+        ? result.content.find((c) => c?.type === "text" && typeof c.text === "string")?.text ?? ""
+        : "";
+      if (!rawText && contentText) {
+        rawText = contentText;
       }
-      const cleaned = String(rawText ?? "").trim();
-      if (!cleaned) return null;
-
-      // Byte-accurate UTF-8 truncation (never splits multi-byte CJK chars)
-      let truncated = false;
-      let excerpt = cleaned;
-      if (Buffer.byteLength(cleaned, "utf8") > safeMaxBytes) {
-        truncated = true;
-        const suffix = "\n…（已按 4 KiB 上限截断）";
-        const budget = Math.max(64, safeMaxBytes - Buffer.byteLength(suffix, "utf8"));
-        let acc = "";
-        let accBytes = 0;
-        for (const ch of cleaned) {
-          const chBytes = Buffer.byteLength(ch, "utf8");
-          if (accBytes + chBytes > budget) break;
-          acc += ch;
-          accBytes += chBytes;
+      const cleanText = String(rawText ?? "").trim();
+      // Real memory-store progressive results return plain markdown text without structuredContent:
+      // parse taskId and ready/preparing status directly from the text envelope!
+      if (!taskId && cleanText) {
+        const tidMatch = /(?:taskId|任务\s*ID)\s*[：:=`"]*\s*([a-zA-Z0-9_-]{6,80})/i.exec(cleanText);
+        if (tidMatch) taskId = tidMatch[1].trim();
+      }
+      if (!status && cleanText) {
+        if (/✅\s*所需范围已经就绪|read_ready/i.test(cleanText) && taskId) {
+          status = "ready";
+        } else if (isPendingHistoryPlaceholder(cleanText)) {
+          status = "preparing";
         }
-        excerpt = acc.trimEnd() + suffix;
+      }
+      return { rawText: cleanText, status, taskId, detailText };
+    };
+
+    try {
+      const startedAt = Date.now();
+      const rpc = await this.#callTool(
+        "conversation_read_original",
+        {
+          action: "read_fast",
+          conversationId: this.#callerConversationId,
+          conversationIds: [cid],
+          dataChain: normHost,
+          lastRounds: safeRounds,
+          depth: "normal",
+          messageRoles: ["user", "model", "assistant"],
+          prepareCache: false,
+          progressive: false,
+          format: "markdown",
+          deadlineMs: Math.max(1000, safeTimeout - 400),
+        },
+        { timeoutMs: safeTimeout }
+      );
+
+      let { rawText: cleaned, status, taskId, detailText } = extractTextFromMcpResult(rpc);
+
+      // If memory-store returned a progressive envelope (already ready OR preparing) with taskId,
+      // wait briefly (<=2s) if preparing and fetch actual rounds via read_ready WITH required taskId!
+      const isPending = isNonReadyHistoryStatus(status) || isPendingHistoryPlaceholder(cleaned) || isPendingHistoryPlaceholder(detailText);
+      const isProgressiveReadyStub =
+        status === "ready" && Boolean(taskId) && (/✅\s*所需范围已经就绪|read_ready/i.test(cleaned) || !cleaned);
+
+      if (taskId && (isPending || isProgressiveReadyStub)) {
+        let readyToFetch = isProgressiveReadyStub;
+        if (!readyToFetch) {
+          const remainingMs = safeTimeout - (Date.now() - startedAt);
+          if (remainingMs >= 1200) {
+            const waitSec = Math.max(1, Math.min(2, Math.floor((remainingMs - 400) / 1000)));
+            const statusRpc = await this.#callTool(
+              "conversation_read_original",
+              {
+                action: "prepare_status",
+                conversationId: this.#callerConversationId,
+                taskId,
+                waitSeconds: waitSec,
+              },
+              { timeoutMs: Math.max(1500, remainingMs) }
+            ).catch(() => null);
+            const stInfo = statusRpc ? extractTextFromMcpResult(statusRpc) : null;
+            if (stInfo && (stInfo.status === "ready" || stInfo.status === "completed" || stInfo.status === "done")) {
+              readyToFetch = true;
+            }
+          }
+        }
+        if (readyToFetch) {
+          const readyRpc = await this.#callTool(
+            "conversation_read_original",
+            {
+              action: "read_ready",
+              conversationId: this.#callerConversationId,
+              taskId,
+              conversationIds: [cid],
+              dataChain: normHost,
+              lastRounds: safeRounds,
+              depth: "normal",
+              messageRoles: ["user", "model", "assistant"],
+              format: "markdown",
+            },
+            { timeoutMs: 2200 }
+          ).catch(() => null);
+          if (readyRpc) {
+            const readyInfo = extractTextFromMcpResult(readyRpc);
+            cleaned = readyInfo.rawText;
+            status = readyInfo.status;
+            detailText = readyInfo.detailText;
+          }
+        }
       }
 
+      // Strictly block pending placeholder text, non-ready status, or empty-range stubs from leaking into context_refs!
+      if (
+        !cleaned ||
+        isNonReadyHistoryStatus(status) ||
+        isPendingHistoryPlaceholder(cleaned) ||
+        isPendingHistoryPlaceholder(detailText) ||
+        (/✅\s*所需范围已经就绪/i.test(cleaned) && /read_ready/i.test(cleaned))
+      ) {
+        return null;
+      }
+
+      const finalOut = truncateUtf8Safe(cleaned, safeMaxBytes, formatTruncationSuffix(safeMaxBytes));
       return {
-        excerpt,
+        excerpt: finalOut.text,
         rounds_requested: safeRounds,
-        truncated,
+        truncated: finalOut.truncated,
       };
     } catch {
       return null;

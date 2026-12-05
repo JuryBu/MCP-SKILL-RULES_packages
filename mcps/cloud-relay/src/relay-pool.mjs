@@ -765,6 +765,8 @@ export class CloudRelayPool extends EventEmitter {
     compression = "auto",
     accessToken = undefined,
     logicalEntity = null,
+    preferredNodeId = null,
+    fanoutAllNodes = false,
     timeoutMs = this.#sendTimeoutMs,
     signal,
   }) {
@@ -821,36 +823,91 @@ export class CloudRelayPool extends EventEmitter {
     if (ranked.length === 0) {
       throw createRelayError("NO_ACTIVE_CLOUD_NODES", "No authenticated ACTIVE cloud nodes available");
     }
+    if (preferredNodeId) {
+      const prefIdx = ranked.findIndex((c) => c.nodeId === preferredNodeId);
+      if (prefIdx > 0) {
+        const [pref] = ranked.splice(prefIdx, 1);
+        ranked.unshift(pref);
+      }
+    }
+
+    const recordCloudStored = (candidate, ack) => {
+      if (skipRingStore) return;
+      const storedState = {
+        msg_id: msgId,
+        target_entity: targetEntity,
+        from_peer: this.#peerId,
+        reporter_peer: candidate.nodeId,
+        stage: DELIVERY_STAGES.CLOUD_STORED,
+        ack_seq: 1,
+        result: null,
+        note: null,
+        meta: { node_seq: ack.node_seq ?? null, status: ack.status },
+        updated_at_ms: ack.stored_at_ms ?? Date.now(),
+      };
+      const stRes = this.#ringStore.upsertStateTrack(storedState);
+      if (stRes.updated) {
+        this.emit("state_update", stRes.current);
+      }
+    };
+
+    const sendOne = async (candidate) => {
+      signal?.throwIfAborted();
+      candidate.entry.lastSelectedAtMs = Date.now();
+      try {
+        // Always reuse identical msg_id & dedupe_key across failover / fanout attempts.
+        const ack = await candidate.conn.sendEnvelope(envelope, { timeoutMs, signal });
+        candidate.entry.successCount += 1;
+        candidate.entry.failures = Math.max(0, candidate.entry.failures - 1);
+        recordCloudStored(candidate, ack);
+        return { candidate, ack };
+      } catch (err) {
+        candidate.entry.failures += 1;
+        candidate.entry.lastFailureAtMs = Date.now();
+        throw { nodeId: candidate.nodeId, err };
+      }
+    };
+
+    // Multi-cloud fanout mode (for P_owner pushes & catlink_rpc_reply):
+    // Dispatches simultaneously to all ACTIVE cloud nodes so single-node 5G mobile clients ALWAYS receive
+    // replies & live pushes regardless of which cloud node they are currently connected to, while resolving
+    // immediately as soon as the first (or preferred) node ACKs (zero tail-latency penalty from a slow sibling!).
+    if (fanoutAllNodes && ranked.length > 1) {
+      const attempts = ranked.map((candidate) => sendOne(candidate));
+      // Prevent unhandled rejections from sibling nodes after Promise.any resolves
+      for (const p of attempts) p.catch(() => {});
+      try {
+        const first = await Promise.any(attempts);
+        return {
+          msg_id: msgId,
+          dedupe_key: dedupeKey,
+          local_cursor_seq: putRes.localCursorSeq ?? null,
+          node_id: first.candidate.nodeId,
+          fanout_all_nodes: true,
+          ack: first.ack,
+          envelope,
+          plain_sha256: encrypted.plain_sha256,
+        };
+      } catch (aggErr) {
+        const aggErrors = Array.isArray(aggErr?.errors) ? aggErr.errors : [];
+        const pinErr = aggErrors.find((e) => e?.err?.code === "ACCESS_PIN_REQUIRED");
+        if (pinErr) {
+          this.#ringStore.deleteEnvelope(msgId);
+          throw pinErr.err;
+        }
+        throw createRelayError(
+          "ALL_CLOUD_NODES_FAILED",
+          `Failed to send ${msgId} across ${ranked.length} active nodes: ${aggErrors.map((e) => `${e.nodeId}:${e.err?.code ?? "ERR"}`).join(", ")}`,
+          { msgId, dedupeKey, attempts: aggErrors.map((e) => ({ nodeId: e.nodeId, code: e.err?.code, message: e.err?.message })) }
+        );
+      }
+    }
 
     const errors = [];
     for (const candidate of ranked) {
       signal?.throwIfAborted();
-      candidate.entry.lastSelectedAtMs = Date.now();
       try {
-        // Always reuse identical msg_id & dedupe_key across failover attempts.
-        const ack = await candidate.conn.sendEnvelope(envelope, { timeoutMs, signal });
-        candidate.entry.successCount += 1;
-        candidate.entry.failures = Math.max(0, candidate.entry.failures - 1);
-
-        if (!skipRingStore) {
-          const storedState = {
-            msg_id: msgId,
-            target_entity: targetEntity,
-            from_peer: this.#peerId,
-            reporter_peer: candidate.nodeId,
-            stage: DELIVERY_STAGES.CLOUD_STORED,
-            ack_seq: 1,
-            result: null,
-            note: null,
-            meta: { node_seq: ack.node_seq ?? null, status: ack.status },
-            updated_at_ms: ack.stored_at_ms ?? Date.now(),
-          };
-          const stRes = this.#ringStore.upsertStateTrack(storedState);
-          if (stRes.updated) {
-            this.emit("state_update", stRes.current);
-          }
-        }
-
+        const { ack } = await sendOne(candidate);
         return {
           msg_id: msgId,
           dedupe_key: dedupeKey,
@@ -860,9 +917,8 @@ export class CloudRelayPool extends EventEmitter {
           envelope,
           plain_sha256: encrypted.plain_sha256,
         };
-      } catch (err) {
-        candidate.entry.failures += 1;
-        candidate.entry.lastFailureAtMs = Date.now();
+      } catch (wrapped) {
+        const err = wrapped?.err ?? wrapped;
         errors.push({ nodeId: candidate.nodeId, code: err.code, message: err.message });
         // Fail fast on deterministic access/auth rejection and evict unauthorized local copy.
         if (err.code === "ACCESS_PIN_REQUIRED") {
@@ -1561,10 +1617,17 @@ export class CloudRelayPool extends EventEmitter {
 
   getEffectiveCloudNodes() {
     const out = [];
-    for (const [nodeId, entry] of this.#entries.entries()) {
-      const merged = this.#mergeEndpointOverrides(entry.desc);
+    const sourceDescs =
+      this.#entries.size > 0
+        ? [...this.#entries.values()].map((e) => e.desc)
+        : Array.isArray(this.#manifest?.nodes)
+          ? this.#manifest.nodes
+          : [];
+    for (const desc of sourceDescs) {
+      if (!desc?.node_id) continue;
+      const merged = this.#mergeEndpointOverrides(desc);
       out.push({
-        node_id: nodeId,
+        node_id: merged.node_id,
         state: merged.state,
         cert_sha256: merged.cert_sha256,
         priority: merged.priority ?? 100,

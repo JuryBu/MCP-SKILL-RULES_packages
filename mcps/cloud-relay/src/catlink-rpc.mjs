@@ -39,8 +39,18 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   if (internalOutbound && ["FILE_EMPTY", "FILE_TOO_LARGE", "ATTACHMENT_VERIFY_FAILED"].includes(code)) {
     return 422;
   }
-  if (code === "HTTP_BODY_TOO_LARGE" || code === "FILE_TOO_LARGE" || code === "PROFILE_TOO_LARGE" || code === "CBIN_TOO_LARGE") {
+  if (
+    code === "HTTP_BODY_TOO_LARGE" ||
+    code === "FILE_TOO_LARGE" ||
+    code === "THUMB_TOO_LARGE" ||
+    code === "DIAGNOSTICS_TOO_LARGE" ||
+    code === "PROFILE_TOO_LARGE" ||
+    code === "CBIN_TOO_LARGE"
+  ) {
     return 413;
+  }
+  if (code === "ORIGINAL_EVICTED") {
+    return 410;
   }
   if (code === "UPLOAD_BUSY" || code === "EXPORT_BUSY") {
     return 429;
@@ -61,6 +71,8 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "HTTP_JSON_INVALID" ||
     code === "URL_INVALID" ||
     code === "FILE_EMPTY" ||
+    code === "THUMB_INVALID" ||
+    code === "DIAGNOSTICS_INVALID" ||
     code === "PROFILE_INVALID" ||
     code === "CBIN_INVALID" ||
     code === "IMPORT_BUNDLE_INVALID" ||
@@ -261,6 +273,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
 
   if (m === "PUT") {
     if (pathname === "/api/v1/profile/sync") return true;
+    if (/^\/api\/v1\/files\/[a-zA-Z0-9_-]{8,64}\/thumb$/.test(pathname)) return true;
     return false;
   }
 
@@ -270,7 +283,8 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/profile/sync" ||
       pathname === "/api/v1/sync" ||
       pathname === "/api/v1/storage/clear-cache" ||
-      pathname === "/api/v1/files/import-bundle"
+      pathname === "/api/v1/files/import-bundle" ||
+      pathname === "/api/v1/diagnostics/client-logs"
     ) {
       return true;
     }
@@ -571,10 +585,13 @@ export class CatLinkRpcResponder {
         }
       }
 
+      const inboundNodeId = record.node_id ?? record.received_from_node ?? null;
       await this.#pool.sendMessage({
         targetEntity: replyEntity,
         originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
         dedupeKey: `catlink-rpc-reply:${req.req_id}:${record.msg_id}`,
+        preferredNodeId: inboundNodeId,
+        fanoutAllNodes: true,
         payload: {
           op: CATLINK_OP_RPC_RES,
           source: this.#pool.peerId,
@@ -591,11 +608,14 @@ export class CatLinkRpcResponder {
       });
     } catch (err) {
       const errStatus = mapGatewayErrorToStatus(err);
+      const inboundNodeId = record.node_id ?? record.received_from_node ?? null;
       await this.#pool
         .sendMessage({
           targetEntity: replyEntity,
           originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
           dedupeKey: `catlink-rpc-reply:${req.req_id}:${record.msg_id}`,
+          preferredNodeId: inboundNodeId,
+          fanoutAllNodes: true,
           payload: {
             op: CATLINK_OP_RPC_RES,
             source: this.#pool.peerId,

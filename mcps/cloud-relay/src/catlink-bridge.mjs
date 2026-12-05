@@ -42,22 +42,44 @@ function isAllowedLanClientAddress(remoteAddr) {
   return clean === "127.0.0.1" || clean === "::1" || isPrivateLanIpv4Internal(clean);
 }
 
-export function discoverPhysicalLanIpv4s() {
-  const ifaces = os.networkInterfaces();
+const DEFAULT_BRIDGE_RING_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days local owner history retention (cloud range-sync still bounded to 7d)
+const DEFAULT_BRIDGE_RING_MAX_ENTRIES = 32_768;
+const DEFAULT_BRIDGE_RING_MAX_BYTES = 128 * 1024 * 1024; // 128 MiB SQLite WAL envelope store
+const DEFAULT_BRIDGE_UPLOAD_BUDGET_BYTES = 512 * 1024 * 1024; // 512 MiB chat original media LRU cap
+const DEFAULT_BRIDGE_CHAT_THUMBS_BUDGET_BYTES = 128 * 1024 * 1024; // 128 MiB persistent light thumbnail LRU cap
+
+function isKnownVirtualSubnet(ip) {
+  const clean = normalizeIpv4Address(ip);
+  const parts = clean.split(".").map(Number);
+  if (parts.length !== 4) return false;
+  const [a, b, c] = parts;
+  // VirtualBox Host-Only (192.168.56.x), libvirt default (192.168.122.x), QEMU/Android Emulator NAT (10.0.2.x)
+  if (a === 192 && b === 168 && (c === 56 || c === 122)) return true;
+  if (a === 10 && b === 0 && c === 2) return true;
+  return false;
+}
+
+function positiveFiniteInt(value, fallback, min = 1) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= min ? Math.floor(n) : fallback;
+}
+
+export function discoverPhysicalLanIpv4s(networkInterfacesFn = os.networkInterfaces) {
+  const ifaces = networkInterfacesFn();
   const preferred = [];
-  const secondary = [];
-  const skipPattern = /(vethernet|hyper-v|wsl|docker|virtualbox|vmware|tailscale|wireguard|zerotier|tun|tap|loopback)/i;
+  const skipPattern =
+    /(?:^|[\s_\-(])(?:vethernet|veth\d*|hyper-v|wsl|docker|virtualbox|vmware|vmnet\d*|vbox|virbr\d*|br-[a-f0-9]+|podman|lxc|tailscale|wireguard|wg\d*|zerotier|zt\w*|hamachi|radmin|oray|pgy|tun\d*|tap\d*|utun\d*|loopback|catcloud|clash|mihomo|sing-box|meta|bluetooth|npcap)/i;
   for (const [name, list] of Object.entries(ifaces)) {
     if (!Array.isArray(list)) continue;
-    const isVirtual = skipPattern.test(name);
+    if (skipPattern.test(name)) continue;
     for (const addr of list) {
       if (!addr || addr.internal || addr.family !== "IPv4") continue;
       if (!isPrivateLanIpv4Internal(addr.address)) continue;
-      if (isVirtual) secondary.push(addr.address);
-      else preferred.push(addr.address);
+      if (isKnownVirtualSubnet(addr.address)) continue;
+      preferred.push(addr.address);
     }
   }
-  return [...new Set([...preferred, ...secondary])];
+  return [...new Set(preferred)];
 }
 
 async function writeFileAtomic(filePath, content) {
@@ -106,8 +128,9 @@ export async function startCatLinkBridge(config) {
   await fs.mkdir(workDir, { recursive: true });
   const ringStore = new RelayRingStore({
     dbPath: ringStorePath,
-    maxEntries: Number(config.ring_max_entries ?? 4096),
-    maxBytes: Number(config.ring_max_bytes ?? 48 * 1024 * 1024),
+    maxEntries: positiveFiniteInt(config.ring_max_entries, DEFAULT_BRIDGE_RING_MAX_ENTRIES, 64),
+    maxBytes: positiveFiniteInt(config.ring_max_bytes, DEFAULT_BRIDGE_RING_MAX_BYTES, 1024 * 1024),
+    ttlMs: positiveFiniteInt(config.ring_ttl_ms, DEFAULT_BRIDGE_RING_TTL_MS, 60_000),
   });
 
   const subscribed = [
@@ -153,6 +176,7 @@ export async function startCatLinkBridge(config) {
       cacheTtlMs: Number(config.metadata_bridge.cache_ttl_ms ?? 90_000),
       maxEntries: Number(config.metadata_bridge.max_entries ?? 300),
       timeoutMs: Number(config.metadata_bridge.timeout_ms ?? 10_000),
+      antigravityBrainRoot: config.metadata_bridge.antigravity_brain_root ?? undefined,
     });
   }
 
@@ -167,6 +191,7 @@ export async function startCatLinkBridge(config) {
     const lanCertSha256 = lanTlsInfo?.cert_sha256 ?? "";
 
     // Build client-importable endpoints list (compatible with CatLink Desktop/Android SettingsPage)
+    const activeCloudNodes = cloudNodes.filter((n) => n && n.state !== "DRAINING");
     const endpoints = [];
     if (lanPort > 0 && lanCertSha256) {
       for (const ip of lanIps) {
@@ -179,7 +204,7 @@ export async function startCatLinkBridge(config) {
         });
       }
     }
-    for (const node of cloudNodes) {
+    for (const node of activeCloudNodes) {
       const ep = Array.isArray(node.endpoints) ? node.endpoints[0] : null;
       if (ep?.host && ep?.port) {
         endpoints.push({
@@ -202,14 +227,36 @@ export async function startCatLinkBridge(config) {
       owner_entity: ownerEntity,
       rpc_entity: rpcEntity,
       sni,
-      lan_endpoints: lanPort > 0 ? lanIps.map((host) => ({ host, port: lanPort, cert_sha256: lanCertSha256 })) : [],
-      cloud_nodes: cloudNodes,
+      lan_endpoints:
+        lanPort > 0 && lanCertSha256 ? lanIps.map((host) => ({ host, port: lanPort, cert_sha256: lanCertSha256 })) : [],
+      cloud_nodes: activeCloudNodes,
       auth_token: authToken,
       cluster_secret: cloudCfg.cluster_secret,
       issued_at_ms: Date.now(),
     };
     const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
     const uri = `catlink://pair/v1?machine=${encodeURIComponent(machineId)}&epoch=${epoch}#p=${encodedPayload}`;
+
+    // v1.4 ultra-compact zero-dependency QR payload (no zlib, ~520-600 chars for fast mobile scanning)
+    const compactLan = lanPort > 0 && lanCertSha256 ? lanIps.map((host) => [host, lanPort, lanCertSha256]) : [];
+    const compactClouds = [];
+    for (const node of activeCloudNodes) {
+      const ep = Array.isArray(node.endpoints) ? node.endpoints[0] : null;
+      if (ep?.host && ep?.port) {
+        compactClouds.push([node.node_id, ep.host, Number(ep.port), node.cert_sha256 ?? ""]);
+      }
+    }
+    const compactObj = {
+      v: 2,
+      t: authToken,
+      s: cloudCfg.cluster_secret,
+      o: ownerEntity,
+      n: sni,
+      l: compactLan,
+      c: compactClouds,
+      ...(peerId && peerId !== "P_dev_catlink_bridge" ? { b: peerId } : {}),
+    };
+    const compactUri = `catlink://p2#${Buffer.from(JSON.stringify(compactObj), "utf8").toString("base64url")}`;
 
     // Export both top-level SettingsPage-compatible JSON fields AND structured URI/payload
     const importableJson = JSON.stringify(
@@ -236,6 +283,7 @@ export async function startCatLinkBridge(config) {
       bridge_peer_id: peerId,
       qr_text: importableJson,
       uri,
+      compact_uri: compactUri,
       payload,
     };
   };
@@ -249,10 +297,13 @@ export async function startCatLinkBridge(config) {
     bundleWorkDir: workDir,
     uploadRoot: config.upload_root ? path.resolve(config.upload_root) : path.join(workDir, "uploads"),
     transferRoot: config.transfer_root ? path.resolve(config.transfer_root) : path.join(workDir, "transfer"),
+    chatThumbsRoot: config.chat_thumbs_root ? path.resolve(config.chat_thumbs_root) : path.join(workDir, "chat-thumbs"),
+    diagnosticsRoot: config.diagnostics_root ? path.resolve(config.diagnostics_root) : path.join(workDir, "diagnostics"),
     bundleCacheRoot: config.bundle_cache_root ? path.resolve(config.bundle_cache_root) : path.join(workDir, "preview-cache"),
     maxUploadBytes: Number(config.max_upload_bytes ?? 64 * 1024 * 1024),
-    uploadCacheBudgetBytes: Number(config.upload_cache_budget_bytes ?? 128 * 1024 * 1024),
+    uploadCacheBudgetBytes: Number(config.upload_cache_budget_bytes ?? DEFAULT_BRIDGE_UPLOAD_BUDGET_BYTES),
     transferBudgetBytes: Number(config.transfer_budget_bytes ?? 512 * 1024 * 1024),
+    chatThumbsBudgetBytes: Number(config.chat_thumbs_budget_bytes ?? DEFAULT_BRIDGE_CHAT_THUMBS_BUDGET_BYTES),
     bundleCacheBudgetBytes: Number(config.bundle_cache_budget_bytes ?? 128 * 1024 * 1024),
     catlinkBundleTtlSec: Number(config.catlink_bundle_ttl_sec ?? 21_600),
     coreBridge,

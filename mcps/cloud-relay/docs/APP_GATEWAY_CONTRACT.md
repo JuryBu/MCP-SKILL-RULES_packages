@@ -264,7 +264,7 @@
 ### 6.3 3 秒扫码配对、可选局域网固定证书 HTTPS 与 5G 双云 `:443` 同构远程 RPC
 - **`GET /api/v1/pairing/qr`**（**严格仅限本机回环调用，远端 5G RPC 返 `403 LOOPBACK_ONLY`**）：返回桌面/手机一键导入所需的 `version`、`endpoints`、`auth_token`、`owner_peer_id`、`qr_text` 与 `catlink://pair/v1?...` 结构化配对载荷（含可选局域网 TLS 指纹、多云节点 `:443` + `SNI=catrelay-v1.internal` + `cert_sha256` 指纹）。
 - **5G 加密同构 RPC（零改云端中继服务端）**：
-  - 出门在外的客户端直连多云 `:443` 发送临时控制帧（`origin_kind: "system_control"`，绝不污染 7 天聊天环形库）`RelayEnvelope`（`target_entity: "L_catlink_rpc"`, `op: "catlink_rpc"`, `body: JSON({ req_id, ts_ms, method, path, query, body, reply_entity, token_proof_v2 })`，其中 `token_proof_v2 = HMAC-SHA256(auth_token, "catlink-rpc-v2|" + req_id + "|" + ts_ms + "|" + method + "|" + path + "|" + sha256(canonicalJson({query, body, reply_entity})))`）；
+  - 出门在外的客户端直连多云 `:443` 发送临时控制帧（`origin_kind: "system_control"`，绝不污染本地聊天环形库）`RelayEnvelope`（`target_entity: "L_catlink_rpc"`, `op: "catlink_rpc"`, `body: JSON({ req_id, ts_ms, method, path, query, body, reply_entity, token_proof_v2 })`，其中 `token_proof_v2 = HMAC-SHA256(auth_token, "catlink-rpc-v2|" + req_id + "|" + ts_ms + "|" + method + "|" + path + "|" + sha256(canonicalJson({query, body, reply_entity})))`）；
   - 开发机 `CatLinkRpcResponder` 严格校验 `±5 分钟` 时间窗、10 分钟防重放窗口、`token_proof_v2` 签名与最小权限路由白名单（阻断 `/internal/*`、`/api/v1/pairing/*`、`/api/v1/bundles/download`、主机文件路径及管理运维口），通过后复用 `dispatchInternal` 回传 `op: "catlink_rpc_reply"`（超 `16 KiB` 自动 `deflate-base64` 压缩，客户端解压设 `2 MiB` 防炸弹上限）；
   - 跨端互操作标准向量见同目录 `catlink-golden-vectors.json`（含 v1 与 v2 向量，供 Node / Rust / Android Kotlin API 26+ 比特级单测互验）。
 
@@ -330,5 +330,36 @@
 
 ### 8.4 目录异步提速（`< 20ms`）
 - 命中热缓存且未显式传 `?refresh=1` 时，`GET /api/v1/directory` 立即叠加本机 SQLite 实时未读/预览并返回（`< 20ms`），若缓存超过 `5s` 则在后台无阻塞刷新并在结构变化时推送 WS `directory_updated`。
-- `/api/v1/files/upload` 与 `/api/v1/files/:fileId` 完整支持 `audio/webm`、`audio/ogg`、`audio/wav`、`audio/mpeg`、`audio/mp4`、`audio/aac` 及 `.opus`/`.m4a`/`.weba`，保留显式安全音频 `Content-Type`/`X-Mime-Type`（`.webm` 录音保持 `audio/webm` 不误判为视频）；
-- `POST /api/v1/messages` 携带 CatLink `in_reply_to` 时自动检索原信摘要写入 `meta.reply_preview` 并在转发至交流核心时附纯净引用行，避免触发核心 `in_reply_to_mismatch`。
+
+---
+
+## 9. v1.4 增量扩展规范（三层控顶存储与缩略图、90 天留存、紧凑配对码与大对话快抽）
+
+### 9.1 三层控顶存储、常驻轻缩略图与安全清缓存
+- **安全默认清缓存（`POST /api/v1/storage/clear-cache`）**：
+  - 默认（不传或 `clear_uploads !== true`）**仅清理 `preview-cache/` 与各目录未追踪孤儿/`.tmp` 残片**，绝不误删聊天原图 `uploads/`、文件传输助手 `transfer/` 或缩略图 `chat-thumbs/`；
+  - 仅显式传 `{ "clear_uploads": true }`（或 `?clear_uploads=1`）时清理非活跃聊天原图（仍严格保护 `transfer/` 与 `chat-thumbs/`）。
+- **独立缩略图池与预算升级**：
+  - `uploads/` 聊天原图池 LRU 预算升级至 **512 MiB**；
+  - 新增独立 `chat-thumbs/` 目录与 SQLite `chat_thumbs` 表（**128 MiB** LRU 预算，约存 3000+ 张轻 WebP，清缓存永不删除）；
+  - **`GET /api/v1/storage/stats`**：新增 `chat_thumbs: { bytes, files, budget_bytes, tracked_items }`。
+- **缩略图存取与原图淘汰降级**：
+  - **`PUT /api/v1/files/:file_id/thumb`**（同步纳入 5G RPC 白名单，幂等覆盖）：HTTP/LAN 支持原始二进制（`<= 128 KiB`，`Content-Type: image/webp | image/jpeg | image/png` 并校验真实文件魔数），JSON / 5G RPC 支持 `{ data_b64, mime_type }`；
+  - **`GET /api/v1/files/:file_id?variant=thumb`** 与 **`POST /api/v1/files/:file_id/export-bundle`（`{ variant: "thumb" }`）**：优先返 `chat-thumbs/` 缩略图（响应头 `X-CatLink-Variant: thumb`），无缩略图时回退原图；
+  - 当原图已按 LRU 淘汰或被显式清理、但缩略图仍在时，请求原图返 **`410 Gone`** + `{ ok: false, error_code: "ORIGINAL_EVICTED", has_thumb: true, thumb_url }`，聊天列表靠缩略图永不裂图。
+
+### 9.2 90 天本地环库留存与云反哺边界隔离
+- `startCatLinkBridge` 默认环库留存升级为 **90 天 / 32,768 条 / 128 MiB** 并透传 `config.ring_ttl_ms`；
+- 云端 `RangeSync` 同步窗口继续保持 `DEFAULT_RING_TTL_MS`（7 天），绝不将超 7 天的本地归档倒灌云端内存。
+
+### 9.3 虚拟网卡剔除与无压缩紧凑二维码 `compact_uri`
+- `discoverPhysicalLanIpv4s()` 严格剔除 VMware/Hyper-V/WSL/Docker/WireGuard/ZeroTier/VPN 等虚拟网卡及常见虚拟子网（`192.168.56.x`/`192.168.122.x`/`10.0.2.x`），不回退虚拟网卡；
+- **`GET /api/v1/pairing/qr`** 在保留兼容 `uri` / `qr_text` / `endpoints` 的同时，剔除 `DRAINING` 云节点并新增零依赖无压缩紧凑载荷 `compact_uri = "catlink://p2#" + base64url(JSON({ v: 2, t, s, o, n, l: [[ip, port, certSha]], c: [[nodeId, ip, port, certSha]], b?: bridge_peer_id }))`（仅在 `bridge_peer_id !== "P_dev_catlink_bridge"` 时附 `b`，约 520～600 字符），大幅降低二维码密度提升扫码速度。
+
+### 9.4 超大活跃对话倒序快抽与占位文案强拦截
+- 本地 `antigravity` 对话（含 50+ MiB 活跃长日志）在 `@` 引用摘录时优先仅读 `transcript.jsonl` 末尾（`512 KiB -> 2 MiB -> 6 MiB` 三档渐进尾读并做 `fs.realpath` 越界防护）倒序快抽干净人机轮次（按行首锚点剥除交流核心代理封套与 `[schedule]` 定时噪音、绝不误删正文提及、严格断轮防串台）；
+- 走 `memory-store` `read_fast` 时同步兼容 `structuredContent` 与纯文本任务回执，有 `taskId` 时短等 `prepare_status` 后带 `taskId` 调 `read_ready`，仍未就绪或空范围占位则拦截返回 `null`，优雅降级为纯净 5 坐标名片指路。
+
+### 9.5 5G 多云原路回包扇出与客户端诊断日志回传
+- **5G 多云确定性送达**：`CatLinkRpcResponder` 回复 `catlink_rpc_reply` 优先原路返回来路云节点并多云扇出（`preferredNodeId + fanoutAllNodes: true`），网关所有发往 `P_owner` 的实时消息、已读与配置同步均多云扇出，确保单连任意一台云节点的 5G 手机 100% 收到全部回包与推送、不因双云无同步或 RTT 偏置转圈丢失；
+- **`POST /api/v1/diagnostics/client-logs`**（Bearer 鉴权，同步纳入 5G RPC 白名单）：接收 `{ device_id, platform, app_version, reason, crash_trace?, logs }`（单次硬上限 **512 KiB**，超限返 `413 DIAGNOSTICS_TOO_LARGE`），原子落盘至独立 `diagnostics/` 目录并自动滚动保留最新 **20 份**；本机回环另提供只读 `GET /api/v1/diagnostics/client-logs` 列表查询。

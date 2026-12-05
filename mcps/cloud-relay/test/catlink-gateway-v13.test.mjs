@@ -419,23 +419,40 @@ test("CatLink v1.3: owner:transfer persistent store, clear-cache isolation, rest
     assert.equal(trMsgs.data.messages.length, 2);
     assert.equal(trMsgs.data.messages[0].target_entity, "owner:transfer");
 
-    // 4. Storage stats separates uploads_cache vs transfer_store; clear-cache wipes uploads/ ONLY, NEVER transfer/!
+    // 4. Storage stats separates uploads_cache vs transfer_store vs chat_thumbs;
+    //    default clear-cache preserves BOTH chat uploads/ AND transfer/; explicit { clear_uploads: true } clears uploads/ ONLY, NEVER transfer/!
     const statsBefore = await (await fetch(`${ctx1.gateway.baseUrl}/api/v1/storage/stats`, { headers })).json();
     assert.equal(statsBefore.data.uploads_cache.tracked_items, 1);
     assert.equal(statsBefore.data.transfer_store.tracked_items, 1);
     assert.equal(statsBefore.data.transfer_store.budget_bytes, 512 * 1024 * 1024);
+    assert.equal(statsBefore.data.uploads_cache.budget_bytes, 512 * 1024 * 1024);
+    assert.equal(statsBefore.data.chat_thumbs.budget_bytes, 128 * 1024 * 1024);
 
-    const clearRes = await (
+    const clearDefault = await (
       await fetch(`${ctx1.gateway.baseUrl}/api/v1/storage/clear-cache`, { method: "POST", headers, body: "{}" })
     ).json();
+    assert.equal(clearDefault.ok, true);
+    assert.equal(clearDefault.data.cleared_uploads, false);
+    const statsAfterDefault = await (await fetch(`${ctx1.gateway.baseUrl}/api/v1/storage/stats`, { headers })).json();
+    assert.equal(statsAfterDefault.data.uploads_cache.tracked_items, 1, "default clear-cache preserves chat uploads");
+    assert.equal(statsAfterDefault.data.transfer_store.tracked_items, 1, "default clear-cache preserves transfer_store");
+
+    const clearRes = await (
+      await fetch(`${ctx1.gateway.baseUrl}/api/v1/storage/clear-cache`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_uploads: true }),
+      })
+    ).json();
     assert.equal(clearRes.ok, true);
+    assert.equal(clearRes.data.cleared_uploads, true);
     assert.ok(clearRes.data.cleared_bytes >= 26);
 
     const statsAfter = await (await fetch(`${ctx1.gateway.baseUrl}/api/v1/storage/stats`, { headers })).json();
     assert.equal(statsAfter.data.uploads_cache.tracked_items, 0);
     assert.equal(statsAfter.data.transfer_store.tracked_items, 1, "clear-cache must NEVER wipe transfer_store!");
 
-    // Ephemeral file gone (404), transfer file still downloadable (200)
+    // Chat upload cleared only on explicit clear_uploads=true (404 when no thumb), transfer file still downloadable (200)
     assert.equal((await fetch(`${ctx1.gateway.baseUrl}/api/v1/files/${tmpUpload.data.file_id}`, { headers })).status, 404);
     assert.equal((await fetch(`${ctx1.gateway.baseUrl}/api/v1/files/${trFileId}`, { headers })).status, 200);
 

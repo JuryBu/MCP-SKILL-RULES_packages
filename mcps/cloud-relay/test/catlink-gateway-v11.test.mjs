@@ -192,7 +192,7 @@ test("CatLink v1.1 Gateway: pagination, streaming upload/multipart/XSS, restart 
     // 1. Health, Pairing, and Query-Token Prohibition on JSON APIs
     const health = await (await fetch(`${base}/api/v1/health`)).json();
     assert.equal(health.ok, true);
-    assert.equal(health.version, "1.3");
+    assert.equal(health.version, "1.4");
 
     const queryTokenJsonApi = await fetch(`${base}/api/v1/status?token=${authToken}`);
     assert.equal(queryTokenJsonApi.status, 401, "Standard JSON API must reject ?token= query auth");
@@ -321,14 +321,35 @@ test("CatLink v1.1 Gateway: pagination, streaming upload/multipart/XSS, restart 
     assert.equal(filesPostRestart.includes("crashed.tmp.9999"), false, "Leftover .tmp must be swept on restart");
     const persistedPreview = await fetch(`${base2}${up1.data.preview_url}?token=${authToken}`);
     assert.equal(persistedPreview.status, 200, "Valid upload must survive gateway restart without 404");
+    await persistedPreview.arrayBuffer();
 
-    // Eviction & physical clear-cache sweep
+    // Eviction & physical clear-cache sweep (v1.4: default clear-cache preserves tracked uploads and sweeps stray debris; explicit clear_uploads wipes tracked uploads)
     await fs.writeFile(path.join(uploadRoot, "manual-stray.dat"), Buffer.alloc(1024, 0x33));
-    const cleared = await (await fetch(`${base2}/api/v1/storage/clear-cache`, { method: "POST", headers })).json();
-    assert.equal(cleared.ok, true);
-    assert.ok(cleared.data.cleared_bytes > 0);
+    const clearedDefault = await (
+      await fetch(`${base2}/api/v1/storage/clear-cache`, { method: "POST", headers, body: "{}" })
+    ).json();
+    assert.equal(clearedDefault.ok, true);
+    assert.equal(clearedDefault.data.cleared_uploads, false);
+    assert.ok(clearedDefault.data.cleared_bytes >= 1024, "default clear-cache must still sweep untracked stray files");
+    const statsAfterDefault = await (await fetch(`${base2}/api/v1/storage/stats`, { headers })).json();
+    assert.equal(statsAfterDefault.data.uploads_cache.tracked_items, 3, "default clear-cache must NOT delete tracked chat uploads");
+    const previewAlive = await fetch(`${base2}${up1.data.preview_url}?token=${authToken}`);
+    assert.equal(previewAlive.status, 200);
+    await previewAlive.arrayBuffer();
+    // Allow server-side stream close / unpin microtask to settle before explicit clear_uploads
+    await new Promise((r) => setTimeout(r, 25));
+
+    const clearedExplicit = await (
+      await fetch(`${base2}/api/v1/storage/clear-cache`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_uploads: true }),
+      })
+    ).json();
+    assert.equal(clearedExplicit.ok, true);
+    assert.equal(clearedExplicit.data.cleared_uploads, true);
     const statsAfter = await (await fetch(`${base2}/api/v1/storage/stats`, { headers })).json();
-    assert.equal(statsAfter.data.uploads_cache.bytes, 0, "clear-cache must wipe even untracked stray files");
+    assert.equal(statsAfter.data.uploads_cache.bytes, 0, "explicit clear_uploads=true must clear tracked chat uploads");
 
     // 6. Conversation pref monotonic + NaN/LWW safety
     const read1 = await (
