@@ -240,3 +240,32 @@ test("steer回合的旧助手正文不作为本次消息回信", async () => {
   assert.equal(reads, 1);
   await client.close();
 });
+
+test("POST 确定性前置 4xx 白名单拒绝附带 request_sent=false 元数据，409/5xx/未知码/GET 保持不确认", async () => {
+  for (const [status, code] of [[403, "origin_not_allowed"], [403, "target_not_allowed"], [400, "invalid_delivery"], [401, "unauthorized"]]) {
+    const client = transport(async () => Response.json({ ok: false, error: { code } }, { status }));
+    await assert.rejects(client.submit(request), error =>
+      error.code === "codex_control_http_error"
+      && error.details?.request_sent === false
+      && error.details?.control_rejection === true
+      && error.details?.http_status === status
+      && error.details?.control_error_code === code);
+    await client.close();
+  }
+  for (const [status, body] of [
+    [409, { ok: false, error: { code: "delivery_id_conflict" } }],
+    [500, { ok: false, error: { code: "origin_not_allowed" } }],
+    [403, { ok: false, error: { code: "unlisted_private_code" } }],
+  ]) {
+    const client = transport(async () => Response.json(body, { status }));
+    await assert.rejects(client.submit(request), error =>
+      error.code === "codex_control_http_error"
+      && error.details?.control_rejection === undefined
+      && error.details?.request_sent === undefined);
+    await client.close();
+  }
+  const getClient = transport(async () => Response.json({ ok: false, error: { code: "origin_not_allowed" } }, { status: 403 }));
+  await assert.rejects(getClient.query({ delivery_id: request.delivery_id }, { request }), error =>
+    error.code === "codex_control_http_error" && error.details?.control_rejection === undefined);
+  await getClient.close();
+});

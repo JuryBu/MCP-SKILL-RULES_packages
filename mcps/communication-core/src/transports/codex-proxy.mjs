@@ -4,6 +4,48 @@ import { normalizeCodexHumanSource, normalizeCodexRelay } from "../codex-human-o
 import { CodexSourceRecovery } from "../codex-source-recovery.mjs";
 
 const OUTCOMES = new Set(["accepted", "busy", "failed_before_send", "unknown"]);
+const CONTROL_PRE_SEND_REJECTION_STATUSES = new Set([400, 401, 403, 413, 415, 422]);
+const CONTROL_PRE_SEND_REJECTION_CODES = new Set([
+  "origin_not_allowed",
+  "target_not_allowed",
+  "invalid_delivery",
+  "unsupported_visibility",
+  "body_too_large",
+  "json_required",
+  "invalid_json",
+  "unauthorized",
+  "loopback_required",
+]);
+
+async function readControlRejectionCode(response) {
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 4096) return null;
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (parsed?.ok === false && typeof parsed?.error?.code === "string"
+      && CONTROL_PRE_SEND_REJECTION_CODES.has(parsed.error.code)) {
+      return parsed.error.code;
+    }
+  } catch {
+  }
+  return null;
+}
 
 function unavailable(code = "codex_control_unconfirmed", details) {
   return new CoreError(code, "Codex控制入口尚未取得可核对结果", details);
@@ -133,7 +175,22 @@ export class CodexProxyTransport {
             : response.status === 504 ? "host_content_timeout" : "host_content_unavailable";
         throw unavailable(code);
       }
-      if (!response.ok) throw unavailable("codex_control_http_error");
+      if (!response.ok) {
+        if (method === "POST" && CONTROL_PRE_SEND_REJECTION_STATUSES.has(response.status)) {
+          const controlErrorCode = await readControlRejectionCode(response);
+          if (controlErrorCode) {
+            throw unavailable("codex_control_http_error", {
+              request_sent: false,
+              control_rejection: true,
+              http_status: response.status,
+              control_error_code: controlErrorCode,
+            });
+          }
+        } else {
+          await response.body?.cancel().catch(() => {});
+        }
+        throw unavailable("codex_control_http_error");
+      }
       const reader = response.body?.getReader();
       if (!reader) throw unavailable();
       const chunks = [];

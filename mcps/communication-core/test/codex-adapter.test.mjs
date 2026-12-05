@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { CodexDeliveryAdapter } from "../src/adapters/codex.mjs";
+import { CodexProxyTransport } from "../src/transports/codex-proxy.mjs";
 import { renderHostMessage } from "../src/adapters/host-message.mjs";
 
 const target = { machine_id: "isolation-machine", host: "codex", surface: "desktop", conversation_id: "receiver", binding_id: "receiver-binding", binding_generation: 2 };
@@ -89,4 +90,34 @@ test("a response with wrong native target or generation remains unknown", async 
   } });
   assert.equal((await adapter.deliver(input)).outcome, "unknown");
   assert.equal((await adapter.query(input)).outcome, "unknown");
+});
+
+test("CodexProxyTransport 前置 4xx 白名单拒绝映射为 failed_before_send 精准码，409/5xx/裸文本仍保 unknown", async () => {
+  const makeAdapter = fetchImpl => new CodexDeliveryAdapter({
+    transport: new CodexProxyTransport({ baseUrl: "http://127.0.0.1:12345", token: "synthetic-token", fetchImpl }),
+  });
+  const cases = [
+    [403, { ok: false, error: { code: "origin_not_allowed" } }, "failed_before_send", "codex_control_origin_not_allowed"],
+    [403, { ok: false, error: { code: "target_not_allowed" } }, "failed_before_send", "codex_control_target_not_allowed"],
+    [400, { ok: false, error: { code: "invalid_delivery" } }, "failed_before_send", "codex_control_invalid_delivery"],
+    [401, { ok: false, error: { code: "unauthorized" } }, "failed_before_send", "forbidden"],
+  ];
+  for (const [status, payload, expectedOutcome, expectedCode] of cases) {
+    const adapter = makeAdapter(async () => Response.json(payload, { status }));
+    const res = await adapter.deliver(input);
+    assert.equal(res.outcome, expectedOutcome);
+    assert.equal(res.error?.code, expectedCode);
+    await adapter.transport.close();
+  }
+  for (const respFactory of [
+    () => Response.json({ ok: false, error: { code: "delivery_id_conflict" } }, { status: 409 }),
+    () => Response.json({ ok: false, error: { code: "origin_not_allowed" } }, { status: 500 }),
+    () => new Response("plain-403-secret", { status: 403 }),
+  ]) {
+    const adapter = makeAdapter(async () => respFactory());
+    const res = await adapter.deliver(input);
+    assert.equal(res.outcome, "unknown");
+    assert.equal(JSON.stringify(res).includes("plain-403-secret"), false);
+    await adapter.transport.close();
+  }
 });

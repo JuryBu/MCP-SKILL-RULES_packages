@@ -149,6 +149,21 @@ export class CodexDeliveryAdapter {
         return { delivery_id: input.delivery.delivery_id, target_key: identityKey(input.target), outcome: "failed_before_send",
           error: { code: error.code === "codex_unsupported_request" ? "unsupported" : "invalid_input" } };
       }
+      if (error instanceof CoreError && error.details?.request_sent === false && error.details?.control_rejection === true) {
+        const controlCode = typeof error.details.control_error_code === "string" ? error.details.control_error_code : "";
+        const mappedCode = controlCode === "origin_not_allowed" ? "codex_control_origin_not_allowed"
+          : controlCode === "target_not_allowed" ? "codex_control_target_not_allowed"
+            : ["unauthorized", "loopback_required"].includes(controlCode) ? "forbidden"
+              : "codex_control_invalid_delivery";
+        return {
+          delivery_id: input.delivery.delivery_id,
+          target_key: identityKey(input.target),
+          outcome: "failed_before_send",
+          reason: controlCode ? `codex_control_${controlCode}` : "codex_control_rejected",
+          error: { code: mappedCode },
+          evidence: { kind: "transport" },
+        };
+      }
       if (error instanceof CoreError && error.code === "codex_control_not_connected" && error.details?.request_sent === false) {
         const retryAfterMs = Math.min(45000, 1000 * (2 ** Math.min(6, Math.max(0, (input.delivery.attempt_count ?? 1) - 1))));
         return { delivery_id: input.delivery.delivery_id, target_key: identityKey(input.target), outcome: "busy", error: { code: "unavailable" }, evidence: { kind: "query", retry_after_ms: retryAfterMs } };
