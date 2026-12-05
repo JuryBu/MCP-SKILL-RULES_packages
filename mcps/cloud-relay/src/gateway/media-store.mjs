@@ -1,0 +1,1017 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import fsSync from "node:fs";
+import path from "node:path";
+import { createRelayError } from "../protocol.mjs";
+import { extractPureDataBundle } from "../pure-data-bundle.mjs";
+import {
+  CORE_REMOTE_MAX_ATTACHMENTS,
+  CORE_REMOTE_MAX_SINGLE_ATTACHMENT_BYTES,
+  CORE_REMOTE_MAX_TOTAL_ATTACHMENT_BYTES,
+  CORE_SENSITIVE_FILE_RE,
+  DEFAULT_BUNDLE_CACHE_BUDGET_BYTES,
+  DEFAULT_CHAT_THUMBS_BUDGET_BYTES,
+  DEFAULT_MAX_UPLOAD_BYTES,
+  DEFAULT_TRANSFER_BUDGET_BYTES,
+  DEFAULT_UPLOAD_CACHE_BUDGET_BYTES,
+  MAX_CHAT_THUMB_BYTES,
+  SHA256_HEX_RE,
+  detectMimeAndDisposition,
+  getDirectoryBytes,
+  isPathInsideRoot,
+  normFsPath,
+  normalizeUploadScope,
+  safeStorageExtension,
+  sanitizeSafeFileName,
+  validateChatThumbPayload,
+} from "./http-utils.mjs";
+
+/**
+ * Bounded disk & SQLite storage engine for CatLink media caches:
+ * - `uploads/` (512 MiB LRU chat originals)
+ * - `transfer/` (512 MiB persistent File Transfer Assistant)
+ * - `chat-thumbs/` (128 MiB persistent light thumbnails, immune to clear-cache)
+ * - `preview-cache/` (128 MiB extracted cloud bundle previews)
+ */
+export class CatLinkMediaStore {
+  #pool;
+  #bundleWorkDir;
+  #uploadRoot;
+  #transferRoot;
+  #chatThumbsRoot;
+  #bundleCacheRoot;
+  #maxUploadBytes;
+  #uploadCacheBudgetBytes;
+  #transferBudgetBytes;
+  #chatThumbsBudgetBytes;
+  #bundleCacheBudgetBytes;
+  #allowedStagedRoots;
+
+  #uploadedFiles = new Map();
+  #chatThumbs = new Map();
+  #bundleCacheMeta = new Map();
+  #inflightBundleDownloads = new Map();
+  #pinnedUploadCounts = new Map();
+  #pinnedThumbCounts = new Map();
+  #pinnedBundleCounts = new Map();
+  #activeTempPaths = new Set();
+  #thumbWriteQueues = new Map();
+  #budgetLocks = new Map();
+  #activeUploads = 0;
+  #activeExports = 0;
+  #activeThumbWrites = 0;
+  #lruTouchSeq = 0;
+
+  constructor({
+    pool,
+    bundleWorkDir,
+    uploadRoot,
+    transferRoot,
+    chatThumbsRoot,
+    bundleCacheRoot,
+    maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES,
+    uploadCacheBudgetBytes = DEFAULT_UPLOAD_CACHE_BUDGET_BYTES,
+    transferBudgetBytes = DEFAULT_TRANSFER_BUDGET_BYTES,
+    chatThumbsBudgetBytes = DEFAULT_CHAT_THUMBS_BUDGET_BYTES,
+    bundleCacheBudgetBytes = DEFAULT_BUNDLE_CACHE_BUDGET_BYTES,
+    allowedStagedRoots = null,
+  }) {
+    this.#pool = pool;
+    this.#bundleWorkDir = bundleWorkDir;
+    this.#uploadRoot = path.resolve(uploadRoot);
+    this.#transferRoot = path.resolve(transferRoot);
+    this.#chatThumbsRoot = path.resolve(chatThumbsRoot);
+    this.#bundleCacheRoot = path.resolve(bundleCacheRoot);
+    this.#maxUploadBytes = Math.max(1024, Number(maxUploadBytes) || DEFAULT_MAX_UPLOAD_BYTES);
+    this.#uploadCacheBudgetBytes = Math.max(
+      this.#maxUploadBytes,
+      Number(uploadCacheBudgetBytes) || DEFAULT_UPLOAD_CACHE_BUDGET_BYTES
+    );
+    this.#transferBudgetBytes = Math.max(
+      this.#maxUploadBytes,
+      Number(transferBudgetBytes) || DEFAULT_TRANSFER_BUDGET_BYTES
+    );
+    this.#chatThumbsBudgetBytes = Math.max(
+      MAX_CHAT_THUMB_BYTES,
+      Number(chatThumbsBudgetBytes) || DEFAULT_CHAT_THUMBS_BUDGET_BYTES
+    );
+    this.#bundleCacheBudgetBytes = Math.max(
+      4 * 1024 * 1024,
+      Number(bundleCacheBudgetBytes) || DEFAULT_BUNDLE_CACHE_BUDGET_BYTES
+    );
+    this.#allowedStagedRoots = allowedStagedRoots;
+  }
+
+  get uploadRoot() { return this.#uploadRoot; }
+  get transferRoot() { return this.#transferRoot; }
+  get chatThumbsRoot() { return this.#chatThumbsRoot; }
+  get bundleCacheRoot() { return this.#bundleCacheRoot; }
+  get bundleWorkDir() { return this.#bundleWorkDir; }
+  get maxUploadBytes() { return this.#maxUploadBytes; }
+  get transferBudgetBytes() { return this.#transferBudgetBytes; }
+  get allowedStagedRoots() { return this.#allowedStagedRoots; }
+
+  #nextTouchSeq() {
+    this.#lruTouchSeq += 1;
+    return this.#lruTouchSeq;
+  }
+
+  tryAcquireUploadSlot(maxConcurrent) {
+    if (this.#activeUploads >= maxConcurrent) return false;
+    this.#activeUploads += 1;
+    return true;
+  }
+  releaseUploadSlot() {
+    this.#activeUploads = Math.max(0, this.#activeUploads - 1);
+  }
+  tryAcquireExportSlot(maxConcurrent) {
+    if (this.#activeExports >= maxConcurrent) return false;
+    this.#activeExports += 1;
+    return true;
+  }
+  releaseExportSlot() {
+    this.#activeExports = Math.max(0, this.#activeExports - 1);
+  }
+  addActiveTempPath(normPath) { this.#activeTempPaths.add(normPath); }
+  deleteActiveTempPath(normPath) { this.#activeTempPaths.delete(normPath); }
+
+  getUploadedFile(fileId) { return this.#uploadedFiles.get(String(fileId ?? "")) ?? null; }
+  listAllUploadedFiles() { return this.#uploadedFiles.values(); }
+  getChatThumb(fileId) { return this.#chatThumbs.get(String(fileId ?? "")) ?? null; }
+  isUploadPinned(fileId) { return (this.#pinnedUploadCounts.get(fileId) ?? 0) > 0; }
+
+  touchUploadedFile(fileId, { pinUntilMs = 0 } = {}) {
+    const meta = this.#uploadedFiles.get(String(fileId ?? ""));
+    if (!meta) return null;
+    const now = Date.now();
+    meta.lastUsedMs = now;
+    meta.touchSeq = this.#nextTouchSeq();
+    if (pinUntilMs > 0) meta.pinUntilMs = Math.max(meta.pinUntilMs ?? 0, pinUntilMs);
+    this.#pool.ringStore.touchUploadCacheEntry(meta.file_id, meta.lastUsedMs, meta.pinUntilMs ?? 0);
+    return meta;
+  }
+
+  touchChatThumb(fileId) {
+    const thumb = this.#chatThumbs.get(String(fileId ?? ""));
+    if (!thumb) return null;
+    thumb.lastUsedMs = Date.now();
+    thumb.touchSeq = this.#nextTouchSeq();
+    this.#pool.ringStore.touchChatThumbEntry(fileId, thumb.lastUsedMs);
+    return thumb;
+  }
+
+  dropStaleUpload(fileId) {
+    this.#uploadedFiles.delete(fileId);
+    this.#pool.ringStore.deleteUploadCacheEntry(fileId);
+  }
+
+  dropStaleThumb(fileId) {
+    this.#chatThumbs.delete(fileId);
+    this.#pool.ringStore.deleteChatThumbEntry(fileId);
+  }
+
+  async deleteUploadedFile(fileId) {
+    const meta = this.#uploadedFiles.get(fileId);
+    if (!meta) return false;
+    this.#uploadedFiles.delete(fileId);
+    this.#pool.ringStore.deleteUploadCacheEntry(fileId);
+    await fs.unlink(meta.filePath).catch(() => {});
+    return true;
+  }
+
+  listRecentTransferFiles(limit = 5) {
+    return [...this.#uploadedFiles.values()]
+      .filter((f) => normalizeUploadScope(f.scope) === "transfer")
+      .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))
+      .slice(0, limit);
+  }
+
+  pinUpload(fileId) {
+    this.#pinnedUploadCounts.set(fileId, (this.#pinnedUploadCounts.get(fileId) ?? 0) + 1);
+  }
+  unpinUpload(fileId) {
+    const next = (this.#pinnedUploadCounts.get(fileId) ?? 1) - 1;
+    if (next <= 0) this.#pinnedUploadCounts.delete(fileId);
+    else this.#pinnedUploadCounts.set(fileId, next);
+  }
+  pinThumb(fileId) {
+    this.#pinnedThumbCounts.set(fileId, (this.#pinnedThumbCounts.get(fileId) ?? 0) + 1);
+  }
+  unpinThumb(fileId) {
+    const next = (this.#pinnedThumbCounts.get(fileId) ?? 1) - 1;
+    if (next <= 0) this.#pinnedThumbCounts.delete(fileId);
+    else this.#pinnedThumbCounts.set(fileId, next);
+  }
+  pinBundle(safeKey) {
+    this.#pinnedBundleCounts.set(safeKey, (this.#pinnedBundleCounts.get(safeKey) ?? 0) + 1);
+  }
+  unpinBundle(safeKey) {
+    const next = (this.#pinnedBundleCounts.get(safeKey) ?? 1) - 1;
+    if (next <= 0) this.#pinnedBundleCounts.delete(safeKey);
+    else this.#pinnedBundleCounts.set(safeKey, next);
+  }
+
+  #isLiveUploadPath(normPath) {
+    if (this.#activeTempPaths.has(normPath)) return true;
+    for (const item of this.#uploadedFiles.values()) {
+      if (normalizeUploadScope(item.scope) !== "transfer" && normFsPath(item.filePath) === normPath) return true;
+    }
+    return false;
+  }
+
+  #isLiveThumbPath(normPath) {
+    if (this.#activeTempPaths.has(normPath)) return true;
+    for (const item of this.#chatThumbs.values()) {
+      if (normFsPath(item.filePath) === normPath) return true;
+    }
+    return false;
+  }
+
+  async hasLiveThumbOnDisk(fileId) {
+    const thumb = this.#chatThumbs.get(fileId);
+    if (!thumb) return false;
+    const st = await fs.stat(thumb.filePath).catch(() => null);
+    if (st && st.isFile()) return true;
+    this.dropStaleThumb(fileId);
+    return false;
+  }
+
+  #runSerializedBudget(key, fn) {
+    const prev = this.#budgetLocks.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tracked = next.finally(() => {
+      if (this.#budgetLocks.get(key) === tracked) this.#budgetLocks.delete(key);
+    });
+    this.#budgetLocks.set(key, tracked);
+    return next;
+  }
+
+  clearTransientState() {
+    this.#activeTempPaths.clear();
+  }
+
+  async rollbackUploadedFiles(fileIds) {
+    for (const fid of fileIds) {
+      await this.deleteUploadedFile(fid);
+    }
+  }
+
+  async reconcileOnStartup() {
+    await fs.mkdir(this.#uploadRoot, { recursive: true });
+    await fs.mkdir(this.#transferRoot, { recursive: true });
+    await fs.mkdir(this.#chatThumbsRoot, { recursive: true });
+    await fs.mkdir(this.#bundleCacheRoot, { recursive: true });
+
+    this.#uploadedFiles.clear();
+    const persistedUploads = this.#pool.ringStore.listUploadCacheEntries();
+    const knownUploadPaths = new Set();
+    const knownTransferPaths = new Set();
+    for (const item of persistedUploads) {
+      const scope = normalizeUploadScope(item.scope);
+      const expectedRoot = scope === "transfer" ? this.#transferRoot : this.#uploadRoot;
+      if (!isPathInsideRoot(expectedRoot, item.filePath)) {
+        this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
+        continue;
+      }
+      const st = await fs.stat(item.filePath).catch(() => null);
+      if (!st || !st.isFile()) {
+        this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
+        continue;
+      }
+      this.#uploadedFiles.set(item.file_id, { ...item, scope, bytes: st.size });
+      const normPath = normFsPath(item.filePath);
+      if (scope === "transfer") knownTransferPaths.add(normPath);
+      else knownUploadPaths.add(normPath);
+    }
+
+    for (const [rootDir, knownSet] of [
+      [this.#uploadRoot, knownUploadPaths],
+      [this.#transferRoot, knownTransferPaths],
+    ]) {
+      const entries = await fs.readdir(rootDir, { withFileTypes: true }).catch(() => []);
+      for (const ent of entries) {
+        const full = path.join(rootDir, ent.name);
+        if (ent.name.includes(".tmp.") || !knownSet.has(normFsPath(full))) {
+          await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    }
+
+    this.#chatThumbs.clear();
+    const persistedThumbs = this.#pool.ringStore.listChatThumbEntries();
+    const knownThumbPaths = new Set();
+    for (const item of persistedThumbs) {
+      if (!isPathInsideRoot(this.#chatThumbsRoot, item.filePath)) {
+        this.#pool.ringStore.deleteChatThumbEntry(item.file_id);
+        continue;
+      }
+      const st = await fs.stat(item.filePath).catch(() => null);
+      if (!st || !st.isFile()) {
+        this.#pool.ringStore.deleteChatThumbEntry(item.file_id);
+        continue;
+      }
+      this.#chatThumbs.set(item.file_id, { ...item, bytes: st.size });
+      knownThumbPaths.add(normFsPath(item.filePath));
+    }
+    const diskThumbEntries = await fs.readdir(this.#chatThumbsRoot, { withFileTypes: true }).catch(() => []);
+    for (const ent of diskThumbEntries) {
+      const full = path.join(this.#chatThumbsRoot, ent.name);
+      if (ent.name.includes(".tmp.") || !knownThumbPaths.has(normFsPath(full))) {
+        await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    this.#bundleCacheMeta.clear();
+    const persistedBundles = this.#pool.ringStore.listBundleCacheEntries();
+    const knownBundleDirs = new Set();
+    for (const item of persistedBundles) {
+      if (!isPathInsideRoot(this.#bundleCacheRoot, item.dir)) {
+        this.#pool.ringStore.deleteBundleCacheEntry(item.cacheKey);
+        continue;
+      }
+      const st = await fs.stat(item.dir).catch(() => null);
+      if (!st || !st.isDirectory()) {
+        this.#pool.ringStore.deleteBundleCacheEntry(item.cacheKey);
+        continue;
+      }
+      const dirStats = await getDirectoryBytes(item.dir);
+      this.#bundleCacheMeta.set(item.cacheKey, { dir: item.dir, bytes: dirStats.bytes, lastUsedMs: item.lastUsedMs });
+      knownBundleDirs.add(normFsPath(item.dir));
+    }
+    const diskBundleEntries = await fs.readdir(this.#bundleCacheRoot, { withFileTypes: true }).catch(() => []);
+    for (const ent of diskBundleEntries) {
+      const full = path.join(this.#bundleCacheRoot, ent.name);
+      if (ent.name.includes(".tmp.") || ent.name.endsWith(".v2") || !knownBundleDirs.has(normFsPath(full))) {
+        await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    const diskWorkEntries = await fs.readdir(this.#bundleWorkDir, { withFileTypes: true }).catch(() => []);
+    for (const ent of diskWorkEntries) {
+      if (ent.isFile() && /^(?:imp|exp)_.*\.tmp\..*\.cbin(?:\..*\.part)?$/i.test(ent.name)) {
+        await fs.unlink(path.join(this.#bundleWorkDir, ent.name)).catch(() => {});
+      }
+    }
+
+    await this.#enforceUploadCacheBudget("upload");
+    await this.#enforceUploadCacheBudget("transfer");
+    await this.#enforceChatThumbBudget();
+    await this.#enforceBundleCacheBudget();
+  }
+
+  async #enforceUploadCacheBudget(scope = "upload") {
+    const normScope = normalizeUploadScope(scope);
+    return await this.#runSerializedBudget(`upload:${normScope}`, async () => {
+      const budget = normScope === "transfer" ? this.#transferBudgetBytes : this.#uploadCacheBudgetBytes;
+      const scopedItems = [];
+      let totalBytes = 0;
+      for (const item of this.#uploadedFiles.values()) {
+        if (normalizeUploadScope(item.scope) !== normScope) continue;
+        scopedItems.push(item);
+        totalBytes += item.bytes;
+      }
+      if (totalBytes <= budget) return;
+      const now = Date.now();
+      scopedItems.sort((a, b) => a.lastUsedMs - b.lastUsedMs || (a.touchSeq ?? 0) - (b.touchSeq ?? 0));
+      for (const item of scopedItems) {
+        if (totalBytes <= budget) break;
+        if (!this.#uploadedFiles.has(item.file_id)) continue;
+        if ((this.#pinnedUploadCounts.get(item.file_id) ?? 0) > 0) continue;
+        if ((item.pinUntilMs ?? 0) > now) continue;
+        this.#uploadedFiles.delete(item.file_id);
+        this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
+        await fs.unlink(item.filePath).catch(() => {});
+        totalBytes -= item.bytes;
+      }
+    });
+  }
+
+  async #enforceChatThumbBudget() {
+    return await this.#runSerializedBudget("chat_thumbs", async () => {
+      let totalBytes = 0;
+      for (const item of this.#chatThumbs.values()) totalBytes += item.bytes;
+      if (totalBytes <= this.#chatThumbsBudgetBytes) return;
+      const sorted = [...this.#chatThumbs.values()].sort(
+        (a, b) => a.lastUsedMs - b.lastUsedMs || (a.touchSeq ?? 0) - (b.touchSeq ?? 0)
+      );
+      for (const item of sorted) {
+        if (totalBytes <= this.#chatThumbsBudgetBytes) break;
+        if (!this.#chatThumbs.has(item.file_id)) continue;
+        if ((this.#pinnedThumbCounts.get(item.file_id) ?? 0) > 0) continue;
+        this.#chatThumbs.delete(item.file_id);
+        this.#pool.ringStore.deleteChatThumbEntry(item.file_id);
+        await fs.unlink(item.filePath).catch(() => {});
+        totalBytes -= item.bytes;
+      }
+    });
+  }
+
+  async #enforceBundleCacheBudget() {
+    return await this.#runSerializedBudget("bundle_cache", async () => {
+      let totalBytes = 0;
+      for (const item of this.#bundleCacheMeta.values()) totalBytes += item.bytes;
+      if (totalBytes <= this.#bundleCacheBudgetBytes) return;
+      const sorted = [...this.#bundleCacheMeta.entries()].sort((a, b) => a[1].lastUsedMs - b[1].lastUsedMs);
+      for (const [key, item] of sorted) {
+        if (totalBytes <= this.#bundleCacheBudgetBytes) break;
+        if (!this.#bundleCacheMeta.has(key)) continue;
+        if ((this.#pinnedBundleCounts.get(key) ?? 0) > 0) continue;
+        this.#bundleCacheMeta.delete(key);
+        this.#pool.ringStore.deleteBundleCacheEntry(key);
+        await fs.rm(item.dir, { recursive: true, force: true }).catch(() => {});
+        totalBytes -= item.bytes;
+      }
+    });
+  }
+
+  async storeChatThumb(fileId, rawBuf, rawMime) {
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(String(fileId ?? ""))) {
+      throw createRelayError("THUMB_INVALID", "Invalid file_id for thumbnail");
+    }
+    const spec = validateChatThumbPayload(rawBuf, rawMime);
+    const sha256 = crypto.createHash("sha256").update(rawBuf).digest("hex");
+
+    const prevQueue = this.#thumbWriteQueues.get(fileId) ?? Promise.resolve();
+    const runTask = prevQueue.catch(() => {}).then(async () => {
+      await fs.mkdir(this.#chatThumbsRoot, { recursive: true });
+      const destPath = path.join(this.#chatThumbsRoot, `${fileId}${spec.ext}`);
+      const normDest = normFsPath(destPath);
+      const tmpPath = path.join(
+        this.#chatThumbsRoot,
+        `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}${spec.ext}`
+      );
+      const normTmp = normFsPath(tmpPath);
+      this.#activeTempPaths.add(normTmp);
+      this.#activeTempPaths.add(normDest);
+      this.#activeThumbWrites += 1;
+      this.pinThumb(fileId);
+      try {
+        await fs.writeFile(tmpPath, rawBuf);
+        try {
+          await fs.rename(tmpPath, destPath);
+        } catch (err) {
+          await fs.unlink(tmpPath).catch(() => {});
+          throw err;
+        }
+        const prev = this.#chatThumbs.get(fileId);
+        const oldPathToRemove =
+          prev && prev.filePath && normFsPath(prev.filePath) !== normDest ? prev.filePath : null;
+        const now = Date.now();
+        const entry = {
+          file_id: fileId,
+          mime_type: spec.mime,
+          bytes: rawBuf.length,
+          sha256,
+          filePath: destPath,
+          created_at_ms: prev?.created_at_ms ?? now,
+          lastUsedMs: now,
+          touchSeq: this.#nextTouchSeq(),
+        };
+        this.#chatThumbs.set(fileId, entry);
+        this.#pool.ringStore.upsertChatThumbEntry(entry);
+        if (oldPathToRemove) await fs.unlink(oldPathToRemove).catch(() => {});
+        await this.#enforceChatThumbBudget();
+        return {
+          file_id: entry.file_id,
+          mime_type: entry.mime_type,
+          bytes: entry.bytes,
+          sha256: entry.sha256,
+          preview_url: `/api/v1/files/${entry.file_id}?variant=thumb`,
+        };
+      } finally {
+        this.#activeTempPaths.delete(normTmp);
+        this.#activeTempPaths.delete(normDest);
+        this.#activeThumbWrites = Math.max(0, this.#activeThumbWrites - 1);
+        this.unpinThumb(fileId);
+      }
+    });
+    const cleanup = runTask.catch(() => {}).finally(() => {
+      if (this.#thumbWriteQueues.get(fileId) === cleanup) this.#thumbWriteQueues.delete(fileId);
+    });
+    this.#thumbWriteQueues.set(fileId, cleanup);
+    return await runTask;
+  }
+
+  async commitStoredFile({
+    fileId,
+    safeName,
+    tmpPath,
+    bytes,
+    sha256,
+    pinUntilMs = 0,
+    explicitMime = null,
+    scope = "upload",
+  }) {
+    const normScope = normalizeUploadScope(scope);
+    const targetRoot = normScope === "transfer" ? this.#transferRoot : this.#uploadRoot;
+    await fs.mkdir(targetRoot, { recursive: true });
+    const ext = safeStorageExtension(safeName);
+    const destPath = path.join(targetRoot, `${fileId}${ext}`);
+    const normDest = normFsPath(destPath);
+    const { mime } = detectMimeAndDisposition(safeName, explicitMime);
+    this.#activeTempPaths.add(normDest);
+    try {
+      try {
+        await fs.rename(tmpPath, destPath);
+      } catch (err) {
+        await fs.unlink(tmpPath).catch(() => {});
+        throw err;
+      }
+
+      const now = Date.now();
+      const meta = {
+        file_id: fileId,
+        name: safeName,
+        mime_type: mime,
+        bytes,
+        sha256,
+        filePath: destPath,
+        scope: normScope,
+        created_at_ms: now,
+        lastUsedMs: now,
+        touchSeq: this.#nextTouchSeq(),
+        pinUntilMs,
+      };
+      this.#uploadedFiles.set(fileId, meta);
+      this.#pool.ringStore.upsertUploadCacheEntry(meta);
+      await this.#enforceUploadCacheBudget(normScope);
+      return {
+        file_id: meta.file_id,
+        name: meta.name,
+        mime_type: meta.mime_type,
+        bytes: meta.bytes,
+        sha256: meta.sha256,
+        scope: meta.scope,
+        preview_url: `/api/v1/files/${meta.file_id}`,
+      };
+    } finally {
+      this.#activeTempPaths.delete(normDest);
+    }
+  }
+
+  async storeUploadedBuffer(dataBuffer, originalName, { pinUntilMs = 0, explicitMime = null, scope = "upload" } = {}) {
+    if (dataBuffer.length <= 0) throw createRelayError("FILE_EMPTY", "Uploaded file is empty");
+    if (dataBuffer.length > this.#maxUploadBytes) {
+      throw createRelayError("FILE_TOO_LARGE", `File exceeds max upload limit (${this.#maxUploadBytes} bytes)`);
+    }
+    const normScope = normalizeUploadScope(scope);
+    const targetRoot = normScope === "transfer" ? this.#transferRoot : this.#uploadRoot;
+    const safeName = sanitizeSafeFileName(originalName, "upload.bin");
+    const fileId = `f_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
+    const sha256 = crypto.createHash("sha256").update(dataBuffer).digest("hex");
+    await fs.mkdir(targetRoot, { recursive: true });
+    const tmpPath = path.join(targetRoot, `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+    const normTmp = normFsPath(tmpPath);
+    this.#activeTempPaths.add(normTmp);
+    try {
+      try {
+        await fs.writeFile(tmpPath, dataBuffer);
+      } catch (err) {
+        await fs.unlink(tmpPath).catch(() => {});
+        throw err;
+      }
+      return await this.commitStoredFile({
+        fileId,
+        safeName,
+        tmpPath,
+        bytes: dataBuffer.length,
+        sha256,
+        pinUntilMs,
+        explicitMime,
+        scope: normScope,
+      });
+    } finally {
+      this.#activeTempPaths.delete(normTmp);
+    }
+  }
+
+  async storeUploadedStream(req, originalName, { explicitMime = null, scope = "upload" } = {}) {
+    const normScope = normalizeUploadScope(scope);
+    const targetRoot = normScope === "transfer" ? this.#transferRoot : this.#uploadRoot;
+    const safeName = sanitizeSafeFileName(originalName, "upload.bin");
+    const fileId = `f_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
+    await fs.mkdir(targetRoot, { recursive: true });
+    const tmpPath = path.join(targetRoot, `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+    const normTmp = normFsPath(tmpPath);
+    this.#activeTempPaths.add(normTmp);
+
+    const hash = crypto.createHash("sha256");
+    let totalBytes = 0;
+    const writeStream = fsSync.createWriteStream(tmpPath, { flags: "wx" });
+
+    try {
+      await new Promise((resolve, reject) => {
+        let settled = false;
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          writeStream.destroy();
+          reject(err);
+        };
+        writeStream.on("error", fail);
+        req.on("error", fail);
+        req.on("aborted", () => fail(createRelayError("HTTP_ABORTED", "Upload aborted by client")));
+        req.on("data", (chunk) => {
+          if (settled) return;
+          totalBytes += chunk.length;
+          if (totalBytes > this.#maxUploadBytes) {
+            fail(createRelayError("FILE_TOO_LARGE", `File exceeds max upload limit (${this.#maxUploadBytes} bytes)`));
+            req.destroy();
+            return;
+          }
+          hash.update(chunk);
+          if (!writeStream.write(chunk)) {
+            req.pause();
+            writeStream.once("drain", () => { if (!settled) req.resume(); });
+          }
+        });
+        req.on("end", () => {
+          if (settled) return;
+          writeStream.end(() => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          });
+        });
+      });
+
+      if (totalBytes <= 0) {
+        await fs.unlink(tmpPath).catch(() => {});
+        throw createRelayError("FILE_EMPTY", "Uploaded file is empty");
+      }
+
+      return await this.commitStoredFile({
+        fileId,
+        safeName,
+        tmpPath,
+        bytes: totalBytes,
+        sha256: hash.digest("hex"),
+        explicitMime,
+        scope: normScope,
+      });
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => {});
+      throw err;
+    } finally {
+      this.#activeTempPaths.delete(normTmp);
+    }
+  }
+
+  async copyVerifiedStagedAttachment(att) {
+    if (!this.#allowedStagedRoots || this.#allowedStagedRoots.length === 0) {
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", "allowedStagedRoots must be configured to accept staged attachments");
+    }
+    const stagedPath = typeof att.staged_path === "string" ? att.staged_path : "";
+    if (!stagedPath) {
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", "Attachment staged_path is required on loopback");
+    }
+    const expectedBytes = Number(att.bytes);
+    if (!Number.isInteger(expectedBytes) || expectedBytes <= 0) {
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment bytes must be a positive integer for ${att.name ?? "file"}`);
+    }
+    if (expectedBytes > this.#maxUploadBytes) {
+      throw createRelayError("FILE_TOO_LARGE", `Staged attachment exceeds max upload limit (${this.#maxUploadBytes} bytes)`);
+    }
+    const expectedSha = typeof att.sha256 === "string" ? att.sha256.trim().toLowerCase() : "";
+    if (!SHA256_HEX_RE.test(expectedSha)) {
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Valid 64-hex sha256 is required for ${att.name ?? "file"}`);
+    }
+
+    let realStaged;
+    try {
+      realStaged = await fs.realpath(stagedPath);
+    } catch {
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Staged attachment not accessible: ${att.name ?? "file"}`);
+    }
+
+    let rootAllowed = false;
+    for (const root of this.#allowedStagedRoots) {
+      const realRoot = await fs.realpath(root).catch(() => path.resolve(root));
+      if (isPathInsideRoot(realRoot, realStaged)) {
+        rootAllowed = true;
+        break;
+      }
+    }
+    if (!rootAllowed) {
+      throw createRelayError("ATTACHMENT_VERIFY_FAILED", "Staged attachment outside allowed roots");
+    }
+
+    const safeName = sanitizeSafeFileName(att.name ?? path.basename(realStaged), "attachment.bin");
+    const fileId = `f_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
+    await fs.mkdir(this.#uploadRoot, { recursive: true });
+    const tmpPath = path.join(this.#uploadRoot, `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+    const normTmp = normFsPath(tmpPath);
+    this.#activeTempPaths.add(normTmp);
+
+    const openFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
+    let handle = null;
+    try {
+      handle = await fs.open(realStaged, openFlags);
+      const [openedStat, linkStat] = await Promise.all([handle.stat(), fs.lstat(realStaged)]);
+      if (
+        !openedStat.isFile() ||
+        !linkStat.isFile() ||
+        openedStat.dev !== linkStat.dev ||
+        openedStat.ino !== linkStat.ino ||
+        openedStat.size !== expectedBytes
+      ) {
+        throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment size/identity mismatch for ${safeName}`);
+      }
+
+      const hash = crypto.createHash("sha256");
+      let copiedBytes = 0;
+      const readStream = handle.createReadStream({ autoClose: false });
+      const writeStream = fsSync.createWriteStream(tmpPath, { flags: "wx" });
+      await new Promise((resolve, reject) => {
+        let settled = false;
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          readStream.destroy();
+          writeStream.destroy();
+          reject(err);
+        };
+        readStream.on("error", fail);
+        writeStream.on("error", fail);
+        readStream.on("data", (chunk) => {
+          if (settled) return;
+          copiedBytes += chunk.length;
+          if (copiedBytes > expectedBytes) {
+            fail(createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment grew during read: ${safeName}`));
+            return;
+          }
+          hash.update(chunk);
+          if (!writeStream.write(chunk)) {
+            readStream.pause();
+            writeStream.once("drain", () => { if (!settled) readStream.resume(); });
+          }
+        });
+        readStream.on("end", () => {
+          if (settled) return;
+          writeStream.end(() => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          });
+        });
+      });
+
+      const actualSha = hash.digest("hex");
+      if (copiedBytes !== expectedBytes || actualSha !== expectedSha) {
+        throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Attachment SHA-256 mismatch for ${safeName}`);
+      }
+
+      return await this.commitStoredFile({
+        fileId,
+        safeName,
+        tmpPath,
+        bytes: copiedBytes,
+        sha256: actualSha,
+        explicitMime: typeof att.mime_type === "string" ? att.mime_type : null,
+      });
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => {});
+      throw err;
+    } finally {
+      this.#activeTempPaths.delete(normTmp);
+      if (handle) await handle.close().catch(() => {});
+    }
+  }
+
+  async ensureBundleExtracted(bundleId, preferredNodeId = null) {
+    const safeKey = crypto.createHash("sha256").update(String(bundleId), "utf8").digest("hex").slice(0, 32);
+    const cached = this.#bundleCacheMeta.get(safeKey);
+    if (cached) {
+      const exists = await fs.stat(cached.dir).then((s) => s.isDirectory()).catch(() => false);
+      if (exists) {
+        cached.lastUsedMs = Date.now();
+        this.#pool.ringStore.touchBundleCacheEntry(safeKey, cached.lastUsedMs);
+        return { safeKey, dir: cached.dir };
+      }
+      this.#bundleCacheMeta.delete(safeKey);
+      this.#pool.ringStore.deleteBundleCacheEntry(safeKey);
+    }
+    if (this.#inflightBundleDownloads.has(safeKey)) {
+      return await this.#inflightBundleDownloads.get(safeKey);
+    }
+
+    const task = (async () => {
+      const outDir = path.join(this.#bundleCacheRoot, safeKey);
+      const tmpDir = path.join(this.#bundleCacheRoot, `${safeKey}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+      const tmpArchive = path.join(this.#bundleCacheRoot, `${safeKey}_${crypto.randomBytes(4).toString("hex")}.v2`);
+      await fs.mkdir(tmpDir, { recursive: true });
+      try {
+        await this.#pool.downloadBundle({
+          bundleId,
+          outFilePath: tmpArchive,
+          preferredNodeId,
+          releaseAfterDownload: false,
+        });
+        await extractPureDataBundle({ bundlePath: tmpArchive, outDir: tmpDir });
+        await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+        await fs.rename(tmpDir, outDir);
+        const stats = await getDirectoryBytes(outDir);
+        const now = Date.now();
+        this.#bundleCacheMeta.set(safeKey, { dir: outDir, bytes: stats.bytes, lastUsedMs: now });
+        this.#pool.ringStore.upsertBundleCacheEntry(safeKey, outDir, stats.bytes, now);
+        this.pinBundle(safeKey);
+        try {
+          await this.#enforceBundleCacheBudget();
+        } finally {
+          this.unpinBundle(safeKey);
+        }
+        return { safeKey, dir: outDir };
+      } catch (err) {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        throw err;
+      } finally {
+        await fs.unlink(tmpArchive).catch(() => {});
+      }
+    })();
+
+    this.#inflightBundleDownloads.set(safeKey, task);
+    try {
+      return await task;
+    } finally {
+      this.#inflightBundleDownloads.delete(safeKey);
+    }
+  }
+
+  async stageFilesForCoreUpload(files, { isRemote = false } = {}) {
+    if (!Array.isArray(files) || files.length === 0) {
+      return { stagedFiles: [], skippedNotes: [], cleanup: async () => {} };
+    }
+    const stagedFiles = [];
+    const skippedNotes = [];
+    const tempStagePaths = [];
+    let remoteTotalBytes = 0;
+
+    const cleanup = async () => {
+      for (const p of tempStagePaths) {
+        this.#activeTempPaths.delete(normFsPath(p));
+        await fs.unlink(p).catch(() => {});
+      }
+    };
+
+    try {
+      await fs.mkdir(this.#uploadRoot, { recursive: true });
+      for (const f of files) {
+        if (!f?.filePath) continue;
+        const size = Number(f.bytes ?? 0) || (await fs.stat(f.filePath).catch(() => null))?.size || 0;
+        if (isRemote) {
+          if (stagedFiles.length >= CORE_REMOTE_MAX_ATTACHMENTS) {
+            skippedNotes.push(`${f.name}（超出跨机单条 16 件附件上限，仅保留元数据）`);
+            continue;
+          }
+          if (size <= 0) {
+            skippedNotes.push(`${f.name}（空文件跳过跨机直传）`);
+            continue;
+          }
+          if (size > CORE_REMOTE_MAX_SINGLE_ATTACHMENT_BYTES) {
+            skippedNotes.push(`${f.name}（${(size / (1024 * 1024)).toFixed(1)} MiB 超出跨机 15 MiB 附件上限，已保留元数据与 SHA-256）`);
+            continue;
+          }
+          if (remoteTotalBytes + size > CORE_REMOTE_MAX_TOTAL_ATTACHMENT_BYTES) {
+            skippedNotes.push(`${f.name}（超出跨机总附件 15.5 MiB 上限，已保留元数据）`);
+            continue;
+          }
+          if (CORE_SENSITIVE_FILE_RE.test(f.name)) {
+            skippedNotes.push(`${f.name}（命中敏感后缀保护，跳过跨机附件直传，仅保留元数据）`);
+            continue;
+          }
+          remoteTotalBytes += size;
+        }
+
+        if (isPathInsideRoot(this.#uploadRoot, f.filePath)) {
+          stagedFiles.push(f);
+          continue;
+        }
+        const ext = safeStorageExtension(f.name);
+        const stagePath = path.join(
+          this.#uploadRoot,
+          `corestage_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}.tmp.${process.pid}${ext}`
+        );
+        this.#activeTempPaths.add(normFsPath(stagePath));
+        tempStagePaths.push(stagePath);
+        try {
+          await fs.link(f.filePath, stagePath);
+        } catch {
+          await fs.copyFile(f.filePath, stagePath);
+        }
+        stagedFiles.push({ ...f, filePath: stagePath });
+      }
+      return { stagedFiles, skippedNotes, cleanup };
+    } catch (err) {
+      await cleanup();
+      throw err;
+    }
+  }
+
+  async getStorageStats() {
+    const [uploadStats, transferStats, chatThumbsStats, bundleCacheStats] = await Promise.all([
+      getDirectoryBytes(this.#uploadRoot),
+      getDirectoryBytes(this.#transferRoot),
+      getDirectoryBytes(this.#chatThumbsRoot),
+      getDirectoryBytes(this.#bundleCacheRoot),
+    ]);
+    let uploadTracked = 0;
+    let transferTracked = 0;
+    for (const item of this.#uploadedFiles.values()) {
+      if (normalizeUploadScope(item.scope) === "transfer") transferTracked += 1;
+      else uploadTracked += 1;
+    }
+    return {
+      ring_store: this.#pool.ringStore.getStats(),
+      uploads_cache: { ...uploadStats, budget_bytes: this.#uploadCacheBudgetBytes, tracked_items: uploadTracked },
+      transfer_store: { ...transferStats, budget_bytes: this.#transferBudgetBytes, tracked_items: transferTracked },
+      chat_thumbs: { ...chatThumbsStats, budget_bytes: this.#chatThumbsBudgetBytes, tracked_items: this.#chatThumbs.size },
+      bundle_preview_cache: {
+        ...bundleCacheStats,
+        budget_bytes: this.#bundleCacheBudgetBytes,
+        tracked_items: this.#bundleCacheMeta.size,
+      },
+    };
+  }
+
+  async clearCache({ clearUploads = false } = {}) {
+    let clearedBytes = 0;
+    const pinnedPaths = new Set();
+
+    if (clearUploads) {
+      for (const [fid, item] of [...this.#uploadedFiles.entries()]) {
+        if (normalizeUploadScope(item.scope) === "transfer") continue;
+        if ((this.#pinnedUploadCounts.get(fid) ?? 0) > 0) {
+          pinnedPaths.add(normFsPath(item.filePath));
+          continue;
+        }
+        clearedBytes += item.bytes;
+        this.#uploadedFiles.delete(fid);
+        this.#pool.ringStore.deleteUploadCacheEntry(fid);
+        await fs.unlink(item.filePath).catch(() => {});
+      }
+    }
+
+    const diskUploads = await fs.readdir(this.#uploadRoot, { withFileTypes: true }).catch(() => []);
+    for (const ent of diskUploads) {
+      const full = path.join(this.#uploadRoot, ent.name);
+      const norm = normFsPath(full);
+      if (pinnedPaths.has(norm) || this.#isLiveUploadPath(norm)) continue;
+      if (this.#activeUploads > 0 && ent.name.includes(".tmp.")) continue;
+      const st = await fs.stat(full).catch(() => null);
+      if (pinnedPaths.has(norm) || this.#isLiveUploadPath(norm)) continue;
+      if (st?.isFile()) clearedBytes += st.size;
+      await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+    }
+
+    const diskThumbs = await fs.readdir(this.#chatThumbsRoot, { withFileTypes: true }).catch(() => []);
+    for (const ent of diskThumbs) {
+      const full = path.join(this.#chatThumbsRoot, ent.name);
+      const norm = normFsPath(full);
+      if (this.#isLiveThumbPath(norm)) continue;
+      if (this.#activeThumbWrites > 0 && ent.name.includes(".tmp.")) continue;
+      const st = await fs.stat(full).catch(() => null);
+      if (this.#isLiveThumbPath(norm)) continue;
+      if (st?.isFile()) clearedBytes += st.size;
+      await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+    }
+
+    const pinnedDirs = new Set();
+    for (const [key, item] of [...this.#bundleCacheMeta.entries()]) {
+      if ((this.#pinnedBundleCounts.get(key) ?? 0) > 0) {
+        pinnedDirs.add(normFsPath(item.dir));
+        continue;
+      }
+      clearedBytes += item.bytes;
+      this.#bundleCacheMeta.delete(key);
+      this.#pool.ringStore.deleteBundleCacheEntry(key);
+      await fs.rm(item.dir, { recursive: true, force: true }).catch(() => {});
+    }
+
+    const liveBundleDirs = new Set(pinnedDirs);
+    for (const item of this.#bundleCacheMeta.values()) liveBundleDirs.add(normFsPath(item.dir));
+    const diskBundles = await fs.readdir(this.#bundleCacheRoot, { withFileTypes: true }).catch(() => []);
+    for (const ent of diskBundles) {
+      const full = path.join(this.#bundleCacheRoot, ent.name);
+      const norm = normFsPath(full);
+      if (liveBundleDirs.has(norm)) continue;
+      if (this.#inflightBundleDownloads.size > 0 && (ent.name.includes(".tmp.") || ent.name.endsWith(".v2"))) continue;
+      const dirInfo = ent.isDirectory()
+        ? await getDirectoryBytes(full)
+        : { bytes: (await fs.stat(full).catch(() => null))?.size ?? 0 };
+      clearedBytes += dirInfo.bytes;
+      await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+    }
+
+    const diskWork = await fs.readdir(this.#bundleWorkDir, { withFileTypes: true }).catch(() => []);
+    for (const ent of diskWork) {
+      if (!ent.isFile() || !/^(?:imp|exp)_.*\.tmp\..*\.cbin(?:\..*\.part)?$/i.test(ent.name)) continue;
+      const full = path.join(this.#bundleWorkDir, ent.name);
+      if (this.#activeTempPaths.has(normFsPath(full))) continue;
+      const st = await fs.stat(full).catch(() => null);
+      if (st?.isFile()) clearedBytes += st.size;
+      await fs.unlink(full).catch(() => {});
+    }
+
+    return { cleared_bytes: clearedBytes, cleared_uploads: clearUploads };
+  }
+}

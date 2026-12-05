@@ -1,0 +1,417 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { ORIGIN_KINDS } from "../protocol.mjs";
+import { extractPureDataBundle } from "../pure-data-bundle.mjs";
+import {
+  CATLINK_OP_PREF_SYNC,
+  CATLINK_OP_PROFILE_SYNC,
+  CATLINK_OP_READ_SYNC,
+  CATLINK_OWNER_ENTITY,
+  computeSyncProof,
+  computeSyncProofV2,
+  validateProfileSyncPayload,
+} from "../catlink-rpc.mjs";
+import { safeDecodeURIComponent } from "./http-utils.mjs";
+
+const LOCAL_ONLY_ADMIN_PATHS = new Set([
+  "/api/v1/nodes/add",
+  "/api/v1/nodes/replace",
+  "/api/v1/nodes/drain",
+  "/api/v1/cluster/drain",
+  "/api/v1/webhooks",
+  "/api/v1/bundles/download",
+  "/api/v1/entities/pin",
+  "/api/v1/subscriptions",
+  "/api/v1/tombstones",
+]);
+
+/**
+ * Handles system status, contacts, profile/read/mute cloud sync, pairing QR,
+ * and loopback-restricted host-admin routes.
+ */
+export async function handleSystemAndSyncRoutes({
+  upperMethod,
+  pathname,
+  body,
+  isLocalHttp,
+  pool,
+  authToken,
+  ownerSyncEntity,
+  pairingProvider,
+  bundleWorkDir,
+  broadcastWs,
+}) {
+  if (upperMethod === "GET" && pathname === "/api/v1/status") {
+    return { status: 200, body: { ok: true, data: pool.getPoolStatus() } };
+  }
+
+  if (upperMethod === "GET" && pathname === "/api/v1/nodes") {
+    const status = pool.getPoolStatus();
+    return {
+      status: 200,
+      body: { ok: true, data: { epoch: status.epoch, nodes: status.nodes, manifest_nodes: status.manifest_nodes } },
+    };
+  }
+
+  if (upperMethod === "GET" && pathname === "/api/v1/contacts") {
+    return { status: 200, body: { ok: true, data: pool.getContacts() } };
+  }
+
+  if (upperMethod === "POST" && pathname === "/api/v1/contacts") {
+    if (!isLocalHttp) {
+      return { status: 403, body: { ok: false, error_code: "LOCAL_ONLY", error_message: "Contacts write is local-only" } };
+    }
+    return { status: 200, body: { ok: true, data: pool.saveContacts(body ?? {}) } };
+  }
+
+  if (upperMethod === "GET" && pathname === "/api/v1/profile/sync") {
+    const saved = pool.getOwnerProfileSync();
+    const hasProfile = Number(saved?.version ?? 0) > 0 && saved?.profile && Object.keys(saved.profile).length > 0;
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          sync_version: Number(saved?.version ?? 0),
+          updated_at_ms: Number(saved?.updated_at_ms ?? 0),
+          profile: hasProfile ? saved.profile : null,
+        },
+      },
+    };
+  }
+
+  if ((upperMethod === "PUT" || upperMethod === "POST") && pathname === "/api/v1/profile/sync") {
+    const payload = body ?? {};
+    const isWrapped =
+      payload &&
+      typeof payload === "object" &&
+      !Array.isArray(payload) &&
+      payload.profile &&
+      typeof payload.profile === "object" &&
+      !Array.isArray(payload.profile) &&
+      payload.version !== 2;
+    const profileObj = isWrapped ? payload.profile : payload;
+    const forceReplace = isWrapped ? Boolean(payload.replace) : true;
+    const updatedAtMs = Number(payload.updated_at_ms ?? profileObj?.updated_at_ms ?? Date.now()) || Date.now();
+    validateProfileSyncPayload(profileObj);
+
+    const saved = pool.saveOwnerProfileSync({
+      profile: profileObj,
+      updatedAtMs,
+      forceReplace,
+      validateMerged: validateProfileSyncPayload,
+    });
+    const responseData = {
+      applied: saved.applied,
+      sync_version: Number(saved.current.version ?? 0),
+      updated_at_ms: Number(saved.current.updated_at_ms ?? 0),
+      profile: saved.current.profile,
+    };
+    if (saved.applied) {
+      broadcastWs(
+        {
+          type: "profile_sync",
+          data: {
+            ...responseData.profile,
+            sync_version: responseData.sync_version,
+            updated_at_ms: responseData.updated_at_ms,
+            profile: responseData.profile,
+          },
+        },
+        null
+      );
+      if (ownerSyncEntity && pool.getAuthenticatedNodeIds().length > 0) {
+        const syncProofV2 = computeSyncProofV2(
+          authToken,
+          CATLINK_OP_PROFILE_SYNC,
+          "profile",
+          String(responseData.updated_at_ms),
+          { profile: responseData.profile, replace: true }
+        );
+        void pool
+          .sendMessage({
+            targetEntity: ownerSyncEntity,
+            originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+            dedupeKey: `profile-sync:${responseData.updated_at_ms}:${responseData.sync_version}`,
+            fanoutAllNodes: true,
+            payload: {
+              op: CATLINK_OP_PROFILE_SYNC,
+              source: pool.peerId,
+              recipients: [ownerSyncEntity],
+              body: JSON.stringify(responseData.profile),
+              meta: {
+                version: responseData.sync_version,
+                updated_at_ms: responseData.updated_at_ms,
+                replace: true,
+                sync_proof: syncProofV2,
+                sync_proof_v2: syncProofV2,
+              },
+            },
+          })
+          .catch(() => {});
+      }
+    }
+    return { status: 200, body: { ok: true, data: responseData } };
+  }
+
+  if (upperMethod === "GET" && pathname === "/api/v1/conversations/state") {
+    return { status: 200, body: { ok: true, data: { prefs: pool.listConversationPrefs() } } };
+  }
+
+  const readMatch = /^\/api\/v1\/conversations\/([^/]+)\/read$/.exec(pathname);
+  if (upperMethod === "POST" && readMatch) {
+    const rawEntityId = safeDecodeURIComponent(readMatch[1]);
+    const entityId = rawEntityId === CATLINK_OWNER_ENTITY ? "owner:inbox" : rawEntityId;
+    const payload = body ?? {};
+    let readCursorSeq = Number(payload.read_cursor_seq);
+    if (!Number.isFinite(readCursorSeq) || readCursorSeq <= 0) {
+      const summaries = pool.listEntitySummaries({ ownerEntity: ownerSyncEntity ?? CATLINK_OWNER_ENTITY });
+      const found = summaries.find((s) => s.entity_id === entityId);
+      readCursorSeq = found?.max_cursor_seq ?? 0;
+    }
+    const pref = pool.updateConversationPref(entityId, { readCursorSeq });
+    broadcastWs({ type: "read_sync", data: pref }, entityId);
+    if (ownerSyncEntity && pool.getAuthenticatedNodeIds().length > 0) {
+      const syncProof = computeSyncProof(authToken, CATLINK_OP_READ_SYNC, entityId, pref.read_cursor_seq);
+      const syncProofV2 = computeSyncProofV2(authToken, CATLINK_OP_READ_SYNC, entityId, pref.read_cursor_seq, {
+        read_cursor_seq: pref.read_cursor_seq,
+      });
+      void pool
+        .sendMessage({
+          targetEntity: ownerSyncEntity,
+          originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+          dedupeKey: `read-sync:${entityId}:${pref.read_cursor_seq}`,
+          fanoutAllNodes: true,
+          payload: {
+            op: CATLINK_OP_READ_SYNC,
+            source: pool.peerId,
+            recipients: [ownerSyncEntity],
+            body: "",
+            meta: { ...pref, sync_proof: syncProof, sync_proof_v2: syncProofV2 },
+          },
+        })
+        .catch(() => {});
+    }
+    return { status: 200, body: { ok: true, data: pref } };
+  }
+
+  const muteMatch = /^\/api\/v1\/conversations\/([^/]+)\/mute$/.exec(pathname);
+  if (upperMethod === "POST" && muteMatch) {
+    const rawEntityId = safeDecodeURIComponent(muteMatch[1]);
+    const entityId = rawEntityId === CATLINK_OWNER_ENTITY ? "owner:inbox" : rawEntityId;
+    const payload = body ?? {};
+    const patch = {};
+    if (typeof payload.muted === "boolean") patch.muted = payload.muted;
+    if (typeof payload.pinned === "boolean") patch.pinned = payload.pinned;
+    const pref = pool.updateConversationPref(entityId, patch);
+    broadcastWs({ type: "conversation_pref_updated", data: pref }, entityId);
+    if (ownerSyncEntity && pool.getAuthenticatedNodeIds().length > 0) {
+      const syncProof = computeSyncProof(authToken, CATLINK_OP_PREF_SYNC, entityId, pref.updated_at_ms);
+      const syncProofV2 = computeSyncProofV2(authToken, CATLINK_OP_PREF_SYNC, entityId, pref.updated_at_ms, {
+        muted: pref.muted,
+        pinned: pref.pinned,
+      });
+      void pool
+        .sendMessage({
+          targetEntity: ownerSyncEntity,
+          originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+          dedupeKey: `pref-sync:${entityId}:${pref.updated_at_ms}`,
+          fanoutAllNodes: true,
+          payload: {
+            op: CATLINK_OP_PREF_SYNC,
+            source: pool.peerId,
+            recipients: [ownerSyncEntity],
+            body: "",
+            meta: { ...pref, sync_proof: syncProof, sync_proof_v2: syncProofV2 },
+          },
+        })
+        .catch(() => {});
+    }
+    return { status: 200, body: { ok: true, data: pref } };
+  }
+
+  if (upperMethod === "GET" && pathname === "/api/v1/pairing/qr") {
+    if (!isLocalHttp) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          error_code: "LOOPBACK_ONLY",
+          error_message: "Pairing QR containing cluster credentials is restricted to local loopback",
+        },
+      };
+    }
+    if (!pairingProvider) {
+      return {
+        status: 503,
+        body: { ok: false, error_code: "PAIRING_NOT_CONFIGURED", error_message: "Pairing provider is not configured on this gateway" },
+      };
+    }
+    const pairData = await pairingProvider({ cloudNodes: pool.getEffectiveCloudNodes(), epoch: pool.epoch });
+    return { status: 200, body: { ok: true, data: pairData } };
+  }
+
+  if (!isLocalHttp && LOCAL_ONLY_ADMIN_PATHS.has(pathname)) {
+    return {
+      status: 403,
+      body: { ok: false, error_code: "LOCAL_ONLY", error_message: `${pathname} is restricted to local loopback` },
+    };
+  }
+
+  if (upperMethod === "POST" && pathname === "/api/v1/nodes/add") {
+    const payload = body ?? {};
+    const node = payload.node ?? payload;
+    if (!node?.node_id || !Array.isArray(node.endpoints) || !node.cert_sha256) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "NODE_DESCRIPTOR_INVALID", error_message: "node_id, endpoints[], and cert_sha256 are required" },
+      };
+    }
+    const result = await pool.addNode(node, { targetNodeId: payload.target_node_id ?? null });
+    return { status: 200, body: { ok: true, data: result } };
+  }
+
+  if (upperMethod === "POST" && pathname === "/api/v1/nodes/replace") {
+    const payload = body ?? {};
+    if (!payload.old_node_id || !payload.new_node) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "REPLACE_PARAMS_INVALID", error_message: "old_node_id and new_node are required" },
+      };
+    }
+    const result = await pool.replaceNode({
+      oldNodeId: payload.old_node_id,
+      newNode: payload.new_node,
+      targetNodeId: payload.target_node_id ?? null,
+    });
+    return { status: 200, body: { ok: true, data: result } };
+  }
+
+  if (upperMethod === "POST" && pathname === "/api/v1/webhooks") {
+    const payload = body ?? {};
+    if (!payload.hook_token || !payload.target_entity) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "WEBHOOK_PARAMS_INVALID", error_message: "hook_token and target_entity are required" },
+      };
+    }
+    const result = await pool.registerWebhook({
+      hookToken: payload.hook_token,
+      targetEntity: payload.target_entity,
+      githubSecret: payload.github_secret ?? null,
+      targetNodeId: payload.target_node_id ?? null,
+    });
+    return { status: 200, body: { ok: true, data: result } };
+  }
+
+  if (upperMethod === "POST" && (pathname === "/api/v1/nodes/drain" || pathname === "/api/v1/cluster/drain")) {
+    const payload = body ?? {};
+    if (!payload.old_node_id) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "DRAIN_PARAMS_INVALID", error_message: "old_node_id is required" },
+      };
+    }
+    const result = await pool.drainNode({ oldNodeId: payload.old_node_id, targetNodeId: payload.target_node_id ?? null });
+    return { status: 200, body: { ok: true, data: result } };
+  }
+
+  if (upperMethod === "POST" && pathname === "/api/v1/bundles/download") {
+    const payload = body ?? {};
+    if (!payload.bundle_id || (!payload.out_file_path && !payload.extract_dir)) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error_code: "BUNDLE_DOWNLOAD_PARAMS_INVALID",
+          error_message: "bundle_id and either out_file_path or extract_dir are required",
+        },
+      };
+    }
+    const tempBundlePath = payload.out_file_path
+      ? path.resolve(payload.out_file_path)
+      : path.join(bundleWorkDir, `dl_${Date.now()}_${crypto.randomBytes(6).toString("hex")}.v2`);
+    await fs.mkdir(path.dirname(tempBundlePath), { recursive: true });
+    try {
+      const dlRes = await pool.downloadBundle({
+        bundleId: payload.bundle_id,
+        outFilePath: tempBundlePath,
+        preferredNodeId: payload.preferred_node_id ?? null,
+        expectedSha256: payload.expected_sha256 ?? null,
+        releaseAfterDownload: payload.release_after_download !== false,
+      });
+      let extracted = null;
+      if (payload.extract_dir) {
+        const outDir = path.resolve(payload.extract_dir);
+        await fs.mkdir(outDir, { recursive: true });
+        extracted = await extractPureDataBundle({ bundlePath: tempBundlePath, outDir });
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            ...dlRes,
+            bundle_path: payload.out_file_path ? tempBundlePath : null,
+            extracted_files: extracted?.files ?? null,
+          },
+        },
+      };
+    } finally {
+      if (!payload.out_file_path) {
+        await fs.unlink(tempBundlePath).catch(() => {});
+      }
+    }
+  }
+
+  if (upperMethod === "POST" && pathname === "/api/v1/sync") {
+    const payload = body ?? {};
+    const result = await pool.triggerRangeSyncAll({
+      entities: Array.isArray(payload.entities) ? payload.entities : undefined,
+    });
+    return { status: 200, body: { ok: true, data: result } };
+  }
+
+  if (upperMethod === "POST" && pathname === "/api/v1/entities/pin") {
+    const payload = body ?? {};
+    if (!payload.entity_id) {
+      return { status: 400, body: { ok: false, error_code: "ENTITY_ID_REQUIRED", error_message: "entity_id is required" } };
+    }
+    const result = await pool.setEntityPin({
+      entityId: payload.entity_id,
+      accessPin: payload.access_pin ?? null,
+      pinVerifierHash: payload.pin_verifier_hash ?? null,
+      targetNodeId: payload.target_node_id ?? null,
+    });
+    return { status: 200, body: { ok: true, data: result } };
+  }
+
+  if (upperMethod === "POST" && pathname === "/api/v1/subscriptions") {
+    const payload = body ?? {};
+    if (!Array.isArray(payload.entities)) {
+      return { status: 400, body: { ok: false, error_code: "SUBSCRIPTIONS_INVALID", error_message: "entities[] is required" } };
+    }
+    const result = await pool.updateSubscriptions(payload.entities, { accessTokens: payload.access_tokens ?? null });
+    return { status: 200, body: { ok: true, data: result } };
+  }
+
+  if (upperMethod === "POST" && pathname === "/api/v1/tombstones") {
+    const payload = body ?? {};
+    const normalizedKind = payload.kind === "msg" ? "message" : payload.kind;
+    if ((normalizedKind !== "entity" && normalizedKind !== "message") || !payload.target_id) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "TOMBSTONE_PARAMS_INVALID", error_message: "kind ('entity'|'message') and target_id are required" },
+      };
+    }
+    const result = await pool.addTombstone({
+      kind: normalizedKind,
+      targetId: payload.target_id,
+      targetNodeId: payload.target_node_id ?? null,
+    });
+    return { status: 200, body: { ok: true, data: result } };
+  }
+
+  return null;
+}

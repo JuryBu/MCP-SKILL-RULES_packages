@@ -1,0 +1,678 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import zlib from "node:zlib";
+import { promisify } from "node:util";
+import { createRelayError } from "../protocol.mjs";
+import { decryptCbinV1ToFile, encryptFileToCbinV1 } from "../catlink-bin-crypto.mjs";
+import { CATLINK_OWNER_ENTITY } from "../catlink-rpc.mjs";
+import {
+  ALREADY_COMPRESSED_EXTS,
+  DEFAULT_EXPORT_INLINE_MAX_BYTES,
+  MAX_CHAT_THUMB_B64_CHARS,
+  MAX_CHAT_THUMB_BYTES,
+  MAX_CONCURRENT_EXPORTS,
+  MAX_CONCURRENT_UPLOADS,
+  SHA256_HEX_RE,
+  STRICT_BASE64_RE,
+  TRANSFER_ENTITY_ID,
+  classifyTransferItemKind,
+  isPathInsideRoot,
+  normFsPath,
+  normalizeUploadScope,
+  parseMultipartSingleFile,
+  readRawBodyBounded,
+  safeDecodeURIComponent,
+  sanitizeBundleEntryRelPath,
+  sanitizeSafeFileName,
+  streamFileWithRange,
+  tryDecodeFilenameHeader,
+  writeJson,
+} from "./http-utils.mjs";
+
+const gzipAsync = promisify(zlib.gzip);
+
+/**
+ * HTTP binary streaming & JSON/5G RPC route handlers layered over `CatLinkMediaStore`:
+ * - `GET /api/v1/transfer/items` & `DELETE /api/v1/transfer/files/:id`
+ * - `POST /api/v1/files/import-bundle` & `POST /api/v1/files/:id/export-bundle`
+ * - `PUT /api/v1/files/:id/thumb` (JSON/RPC & raw binary)
+ * - `POST /api/v1/files/upload` (streaming raw & multipart), `GET /api/v1/files/:id`, `GET /api/v1/bundles/:id/entries/:name`
+ */
+export class CatLinkMediaRoutes {
+  #pool;
+  #mediaStore;
+  #ownerSyncEntity;
+  #catlinkBundleTtlSec;
+
+  constructor({ pool, mediaStore, ownerSyncEntity = null, catlinkBundleTtlSec }) {
+    this.#pool = pool;
+    this.#mediaStore = mediaStore;
+    this.#ownerSyncEntity = ownerSyncEntity;
+    this.#catlinkBundleTtlSec = catlinkBundleTtlSec;
+  }
+
+  listTransferItems({ limit = 50 } = {}) {
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+    const transferMessages = this.#pool.queryMessages({
+      targetEntity: TRANSFER_ENTITY_ID,
+      matchLogicalEntity: true,
+      excludeSystemControl: true,
+      includeStates: false,
+      limit: Math.min(200, safeLimit * 2),
+      order: "desc",
+      latest: true,
+    });
+
+    const msgByFileId = new Map();
+    const textItems = [];
+    for (const m of transferMessages) {
+      const atts = Array.isArray(m.payload?.meta?.attachments) ? m.payload.meta.attachments : [];
+      for (const a of atts) {
+        if (a?.file_id && !msgByFileId.has(a.file_id)) msgByFileId.set(a.file_id, m);
+      }
+      const bodyStr = typeof m.payload?.body === "string" ? m.payload.body.trim() : "";
+      if (atts.length === 0 && bodyStr) {
+        const firstLine = bodyStr.split(/\r?\n/)[0].trim().slice(0, 60);
+        textItems.push({
+          item_id: m.msg_id,
+          msg_id: m.msg_id,
+          kind: "text",
+          name: firstLine || "文本备忘",
+          body_preview: bodyStr.slice(0, 200),
+          created_at_ms: m.created_at_ms,
+          from_machine: m.from_machine || this.#pool.machineId,
+        });
+      }
+    }
+
+    const fileItems = [];
+    let usedBytes = 0;
+    for (const f of this.#mediaStore.listAllUploadedFiles()) {
+      if (normalizeUploadScope(f.scope) !== "transfer") continue;
+      usedBytes += f.bytes;
+      const linkedMsg = msgByFileId.get(f.file_id);
+      fileItems.push({
+        item_id: f.file_id,
+        ...(linkedMsg ? { msg_id: linkedMsg.msg_id } : {}),
+        file_id: f.file_id,
+        kind: classifyTransferItemKind(f.mime_type),
+        name: f.name,
+        bytes: f.bytes,
+        mime_type: f.mime_type,
+        sha256: f.sha256,
+        scope: "transfer",
+        preview_url: `/api/v1/files/${f.file_id}`,
+        created_at_ms: f.created_at_ms,
+        from_machine: linkedMsg?.from_machine || this.#pool.machineId,
+      });
+    }
+
+    const combined = [...fileItems, ...textItems]
+      .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))
+      .slice(0, safeLimit);
+
+    return {
+      items: combined,
+      files: fileItems.sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0)).slice(0, safeLimit),
+      total: fileItems.length + textItems.length,
+      used_bytes: usedBytes,
+      budget_bytes: this.#mediaStore.transferBudgetBytes,
+    };
+  }
+
+  async deleteTransferFile(fileId) {
+    const meta = this.#mediaStore.getUploadedFile(fileId);
+    if (!meta || normalizeUploadScope(meta.scope) !== "transfer") {
+      return {
+        status: 404,
+        body: { ok: false, error_code: "TRANSFER_FILE_NOT_FOUND", error_message: `Transfer file not found: ${fileId}` },
+      };
+    }
+    if (this.#mediaStore.isUploadPinned(fileId)) {
+      return {
+        status: 409,
+        body: { ok: false, error_code: "FILE_IN_USE", error_message: `Transfer file ${fileId} is currently in use` },
+      };
+    }
+    await this.#mediaStore.deleteUploadedFile(fileId);
+    return {
+      status: 200,
+      body: { ok: true, data: { deleted: true, file_id: fileId, freed_bytes: meta.bytes } },
+    };
+  }
+
+  async handleImportBundle(body) {
+    const payload = body ?? {};
+    const bundleId = typeof payload.bundle_id === "string" ? payload.bundle_id.trim() : "";
+    const plainSha = typeof payload.plain_sha256 === "string" ? payload.plain_sha256.trim().toLowerCase() : "";
+    const rawBundleSha =
+      typeof payload.bundle_sha256 === "string" && payload.bundle_sha256.trim()
+        ? payload.bundle_sha256.trim().toLowerCase()
+        : typeof payload.sha256 === "string" && payload.sha256.trim()
+          ? payload.sha256.trim().toLowerCase()
+          : null;
+    if (!bundleId || !SHA256_HEX_RE.test(plainSha)) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "IMPORT_BUNDLE_INVALID", error_message: "bundle_id and valid 64-hex plain_sha256 are required" },
+      };
+    }
+    if (rawBundleSha && !SHA256_HEX_RE.test(rawBundleSha)) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "IMPORT_BUNDLE_INVALID", error_message: "bundle_sha256 / sha256 must be a valid 64-hex string when provided" },
+      };
+    }
+    if (!this.#mediaStore.tryAcquireUploadSlot(MAX_CONCURRENT_UPLOADS)) {
+      return { status: 429, body: { ok: false, error_code: "UPLOAD_BUSY", error_message: "Too many concurrent uploads" } };
+    }
+
+    const scope = normalizeUploadScope(payload.scope);
+    const targetRoot = scope === "transfer" ? this.#mediaStore.transferRoot : this.#mediaStore.uploadRoot;
+    const safeName = sanitizeSafeFileName(payload.name ?? "mobile-upload.bin", "mobile-upload.bin");
+    const explicitMime =
+      typeof payload.mime_type === "string" && payload.mime_type.trim()
+        ? payload.mime_type.trim()
+        : typeof payload.mime === "string" && payload.mime.trim()
+          ? payload.mime.trim()
+          : null;
+    const preferredNodeId = typeof payload.node_id === "string" && payload.node_id.trim() ? payload.node_id.trim() : null;
+    const declaredTotalBytes = Number(payload.total_bytes);
+    const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+
+    const fileId = `f_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
+    const tmpCbinPath = path.join(this.#mediaStore.bundleWorkDir, `imp_${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.cbin`);
+    const tmpPlainPath = path.join(targetRoot, `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+    const normTmpCbin = normFsPath(tmpCbinPath);
+    const normTmpPlain = normFsPath(tmpPlainPath);
+
+    this.#mediaStore.addActiveTempPath(normTmpCbin);
+    this.#mediaStore.addActiveTempPath(normTmpPlain);
+    try {
+      await fs.mkdir(this.#mediaStore.bundleWorkDir, { recursive: true });
+      await fs.mkdir(targetRoot, { recursive: true });
+
+      const dlRes = await this.#pool.downloadBundle({
+        bundleId,
+        outFilePath: tmpCbinPath,
+        preferredNodeId,
+        expectedSha256: rawBundleSha,
+        totalBytes: Number.isFinite(declaredTotalBytes) && declaredTotalBytes > 0 ? declaredTotalBytes : null,
+        releaseAfterDownload: false,
+      });
+
+      const key32 = this.#pool.deriveEntityKey(ownerEntity);
+      const decRes = await decryptCbinV1ToFile({
+        inputPath: tmpCbinPath,
+        outputPath: tmpPlainPath,
+        key32,
+        bundleId,
+        expectedPlainSha256: plainSha,
+        maxPlainBytes: this.#mediaStore.maxUploadBytes,
+      });
+
+      const stored = await this.#mediaStore.commitStoredFile({
+        fileId,
+        safeName,
+        tmpPath: tmpPlainPath,
+        bytes: decRes.plainBytes,
+        sha256: decRes.plainSha256,
+        explicitMime,
+        scope,
+      });
+
+      const released = this.#pool.releaseBundle({ bundleId, nodeId: dlRes.nodeId });
+      return {
+        status: 200,
+        body: { ok: true, data: { ...stored, bundle_released: released, source_node_id: dlRes.nodeId } },
+      };
+    } catch (err) {
+      await fs.unlink(tmpPlainPath).catch(() => {});
+      throw err;
+    } finally {
+      this.#mediaStore.releaseUploadSlot();
+      this.#mediaStore.deleteActiveTempPath(normTmpCbin);
+      this.#mediaStore.deleteActiveTempPath(normTmpPlain);
+      await fs.unlink(tmpCbinPath).catch(() => {});
+    }
+  }
+
+  async handleJsonThumbPut({ fileId, body, getParam }) {
+    const b64 =
+      typeof body === "string"
+        ? body
+        : typeof body?.data_b64 === "string"
+          ? body.data_b64
+          : typeof body?.thumb_b64 === "string"
+            ? body.thumb_b64
+            : "";
+    const compactB64 = b64.replace(/\s+/g, "");
+    if (!compactB64) {
+      return { status: 400, body: { ok: false, error_code: "THUMB_INVALID", error_message: "data_b64 is required for JSON/RPC thumb upload" } };
+    }
+    if (!STRICT_BASE64_RE.test(compactB64)) {
+      return { status: 400, body: { ok: false, error_code: "THUMB_INVALID", error_message: "Malformed base64 payload in data_b64" } };
+    }
+    if (compactB64.length > MAX_CHAT_THUMB_B64_CHARS) {
+      return { status: 413, body: { ok: false, error_code: "THUMB_TOO_LARGE", error_message: `Thumbnail exceeds ${MAX_CHAT_THUMB_BYTES} bytes limit` } };
+    }
+    const rawBuf = Buffer.from(compactB64, "base64");
+    const rawMime =
+      (typeof body === "object" && body !== null ? body.mime_type ?? body.content_type : null) ??
+      getParam("mime_type") ??
+      getParam("content_type") ??
+      "image/webp";
+    const stored = await this.#mediaStore.storeChatThumb(fileId, rawBuf, rawMime);
+    return { status: 200, body: { ok: true, data: stored } };
+  }
+
+  async handleExportBundle({ fileId, body, getParam, source, context }) {
+    const payload = body ?? {};
+    const variant = String(payload.variant ?? getParam("variant") ?? "").trim().toLowerCase();
+
+    if (variant === "thumb") {
+      const thumb = this.#mediaStore.getChatThumb(fileId);
+      if (thumb) {
+        this.#mediaStore.pinThumb(fileId);
+        try {
+          const st = await fs.stat(thumb.filePath).catch(() => null);
+          if (st && st.isFile()) {
+            this.#mediaStore.touchChatThumb(fileId);
+            const rawBuf = await fs.readFile(thumb.filePath);
+            return {
+              status: 200,
+              body: {
+                ok: true,
+                data: {
+                  mode: "inline",
+                  variant: "thumb",
+                  encoding: "raw",
+                  data_b64: rawBuf.toString("base64"),
+                  bytes: rawBuf.length,
+                  plain_bytes: rawBuf.length,
+                  plain_sha256: thumb.sha256,
+                  mime_type: thumb.mime_type,
+                  mime: thumb.mime_type,
+                  name: path.basename(thumb.filePath),
+                  file_id: fileId,
+                },
+              },
+            };
+          }
+          this.#mediaStore.dropStaleThumb(fileId);
+        } finally {
+          this.#mediaStore.unpinThumb(fileId);
+        }
+      }
+    }
+
+    const meta = this.#mediaStore.getUploadedFile(fileId);
+    if (!meta) {
+      if (variant !== "thumb" && (await this.#mediaStore.hasLiveThumbOnDisk(fileId))) {
+        return {
+          status: 410,
+          body: {
+            ok: false,
+            error_code: "ORIGINAL_EVICTED",
+            has_thumb: true,
+            thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
+            error_message: `Original file evicted under storage budget; thumbnail still available: ${fileId}`,
+          },
+        };
+      }
+      return { status: 404, body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `File not found or evicted: ${fileId}` } };
+    }
+    if (!this.#mediaStore.tryAcquireExportSlot(MAX_CONCURRENT_EXPORTS)) {
+      return { status: 429, body: { ok: false, error_code: "EXPORT_BUSY", error_message: "Too many concurrent file exports" } };
+    }
+
+    const forceBundle = Boolean(payload.force_bundle);
+    const requestedInlineMax =
+      payload.inline_max_bytes !== undefined ? Number(payload.inline_max_bytes) : DEFAULT_EXPORT_INLINE_MAX_BYTES;
+    const inlineMaxBytes = Number.isFinite(requestedInlineMax)
+      ? Math.max(0, Math.min(DEFAULT_EXPORT_INLINE_MAX_BYTES, Math.floor(requestedInlineMax)))
+      : DEFAULT_EXPORT_INLINE_MAX_BYTES;
+
+    this.#mediaStore.touchUploadedFile(fileId);
+    this.#mediaStore.pinUpload(fileId);
+    try {
+      const st = await fs.stat(meta.filePath).catch(() => null);
+      if (!st || !st.isFile()) {
+        this.#mediaStore.dropStaleUpload(fileId);
+        if (variant !== "thumb" && (await this.#mediaStore.hasLiveThumbOnDisk(fileId))) {
+          return {
+            status: 410,
+            body: {
+              ok: false,
+              error_code: "ORIGINAL_EVICTED",
+              has_thumb: true,
+              thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
+              error_message: `Original file missing on disk; thumbnail still available: ${fileId}`,
+            },
+          };
+        }
+        return { status: 404, body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `File missing on disk: ${fileId}` } };
+      }
+
+      if (!forceBundle && st.size <= inlineMaxBytes) {
+        const rawBuf = await fs.readFile(meta.filePath);
+        const ext = path.extname(meta.name).toLowerCase();
+        let outBuf = rawBuf;
+        let encoding = "raw";
+        if (!ALREADY_COMPRESSED_EXTS.has(ext) && rawBuf.length >= 1024) {
+          const gz = await gzipAsync(rawBuf, { level: 6 });
+          if (gz.length < rawBuf.length) {
+            outBuf = gz;
+            encoding = "gzip";
+          }
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              mode: "inline",
+              ...(variant === "thumb" ? { variant: "original-fallback" } : {}),
+              encoding,
+              data_b64: outBuf.toString("base64"),
+              bytes: rawBuf.length,
+              plain_bytes: rawBuf.length,
+              plain_sha256: meta.sha256,
+              mime_type: meta.mime_type,
+              mime: meta.mime_type,
+              name: meta.name,
+              file_id: meta.file_id,
+            },
+          },
+        };
+      }
+
+      if (this.#pool.getAuthenticatedNodeIds().length === 0) {
+        return {
+          status: 503,
+          body: { ok: false, error_code: "NO_ACTIVE_CLOUD_NODES", error_message: "No authenticated cloud relay node available for bundle export" },
+        };
+      }
+      const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+      const verifiedCallerPeer =
+        source === "remote_rpc" && typeof context?.callerPeerId === "string" && context.callerPeerId.trim()
+          ? context.callerPeerId.trim()
+          : "";
+      const receiverPeer =
+        verifiedCallerPeer ||
+        (typeof payload.receiver_peer === "string" && payload.receiver_peer.trim()) ||
+        "P_owner_android";
+      const preferredNodeId =
+        typeof payload.node_id === "string" && payload.node_id.trim() ? payload.node_id.trim() : null;
+      const bundleId = `cbin_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
+      const tmpCbinPath = path.join(this.#mediaStore.bundleWorkDir, `exp_${bundleId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.cbin`);
+      const normTmpCbin = normFsPath(tmpCbinPath);
+      this.#mediaStore.addActiveTempPath(normTmpCbin);
+      try {
+        await fs.mkdir(this.#mediaStore.bundleWorkDir, { recursive: true });
+        const key32 = this.#pool.deriveEntityKey(ownerEntity);
+        const enc = await encryptFileToCbinV1({
+          inputPath: meta.filePath,
+          outputPath: tmpCbinPath,
+          key32,
+          bundleId,
+          maxPlainBytes: this.#mediaStore.maxUploadBytes,
+        });
+        const uploaded = await this.#pool.uploadBundle({
+          bundlePath: tmpCbinPath,
+          bundleSha256: enc.bundleSha256,
+          totalBytes: enc.totalBytes,
+          bundleId,
+          targetEntity: ownerEntity,
+          expectedReceivers: [receiverPeer],
+          preferredNodeId,
+          ttlSec: this.#catlinkBundleTtlSec,
+        });
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              mode: "bundle",
+              ...(variant === "thumb" ? { variant: "original-fallback" } : {}),
+              format: "cbin-v1",
+              bundle_id: uploaded.bundle_id,
+              node_id: uploaded.node_id,
+              total_bytes: uploaded.total_bytes,
+              plain_bytes: enc.plainBytes,
+              bundle_sha256: uploaded.bundle_sha256,
+              sha256: uploaded.bundle_sha256,
+              plain_sha256: enc.plainSha256,
+              chunk_plain_size: enc.chunkPlainSize,
+              expected_receiver: receiverPeer,
+              mime_type: meta.mime_type,
+              mime: meta.mime_type,
+              name: meta.name,
+              file_id: meta.file_id,
+            },
+          },
+        };
+      } finally {
+        this.#mediaStore.deleteActiveTempPath(normTmpCbin);
+        await fs.unlink(tmpCbinPath).catch(() => {});
+      }
+    } finally {
+      this.#mediaStore.releaseExportSlot();
+      this.#mediaStore.unpinUpload(fileId);
+    }
+  }
+
+  async handleHttpFileUpload(req, res, urlObj) {
+    if (!this.#mediaStore.tryAcquireUploadSlot(MAX_CONCURRENT_UPLOADS)) {
+      writeJson(res, 429, { ok: false, error_code: "UPLOAD_BUSY", error_message: "Too many concurrent uploads" });
+      return;
+    }
+    try {
+      const contentType = String(req.headers["content-type"] ?? "");
+      const explicitHeaderMime = String(req.headers["x-mime-type"] ?? "");
+      const headerFilename = tryDecodeFilenameHeader(req.headers["x-filename"] ?? req.headers["x-file-name"] ?? "");
+      const filename = urlObj.searchParams.get("filename") || headerFilename || "upload.bin";
+      const uploadScope = normalizeUploadScope(urlObj.searchParams.get("scope") ?? req.headers["x-catlink-scope"] ?? "upload");
+      let stored;
+      if (contentType.toLowerCase().includes("multipart/form-data")) {
+        const rawBuf = await readRawBodyBounded(req, this.#mediaStore.maxUploadBytes + 64 * 1024);
+        const parsed = parseMultipartSingleFile(rawBuf, contentType);
+        stored = await this.#mediaStore.storeUploadedBuffer(parsed.data, parsed.filename, {
+          explicitMime: explicitHeaderMime || parsed.contentType || null,
+          scope: uploadScope,
+        });
+      } else {
+        stored = await this.#mediaStore.storeUploadedStream(req, filename, {
+          explicitMime: explicitHeaderMime || contentType || null,
+          scope: uploadScope,
+        });
+      }
+      writeJson(res, 200, { ok: true, data: stored });
+    } finally {
+      this.#mediaStore.releaseUploadSlot();
+    }
+  }
+
+  async handleHttpBinaryThumbPut(req, res, fileId) {
+    const contentType = String(req.headers["content-type"] ?? "");
+    const explicitHeaderMime = String(req.headers["x-mime-type"] ?? "");
+    const declaredLen = Number(req.headers["content-length"]);
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_CHAT_THUMB_BYTES) {
+      res.setHeader("Connection", "close");
+      writeJson(res, 413, {
+        ok: false,
+        error_code: "THUMB_TOO_LARGE",
+        error_message: `Thumbnail exceeds ${MAX_CHAT_THUMB_BYTES} bytes limit`,
+      });
+      req.resume();
+      return;
+    }
+    let hardRejected = false;
+    const rawBuf = await new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      let overflow = false;
+      let settled = false;
+      const doneErr = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      req.on("data", (chunk) => {
+        if (settled) return;
+        total += chunk.length;
+        if (total > MAX_CHAT_THUMB_BYTES) {
+          overflow = true;
+          chunks.length = 0;
+          if (total > MAX_CHAT_THUMB_BYTES * 4) {
+            hardRejected = true;
+            settled = true;
+            res.setHeader("Connection", "close");
+            res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error_code: "THUMB_TOO_LARGE",
+                error_message: `Thumbnail exceeds ${MAX_CHAT_THUMB_BYTES} bytes limit`,
+              }),
+              () => {
+                try {
+                  req.resume();
+                  res.socket?.end();
+                  const forceTimer = setTimeout(() => {
+                    try { res.socket?.destroy(); } catch {}
+                  }, 250);
+                  forceTimer.unref?.();
+                } catch {}
+              }
+            );
+            resolve(null);
+          }
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on("end", () => {
+        if (settled) return;
+        settled = true;
+        if (overflow) {
+          reject(createRelayError("THUMB_TOO_LARGE", `Thumbnail exceeds ${MAX_CHAT_THUMB_BYTES} bytes limit`));
+          return;
+        }
+        resolve(chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total));
+      });
+      req.on("error", doneErr);
+      req.on("aborted", () => doneErr(createRelayError("HTTP_ABORTED", "Request aborted by client")));
+    });
+    if (hardRejected || rawBuf === null) return;
+    const stored = await this.#mediaStore.storeChatThumb(fileId, rawBuf, explicitHeaderMime || contentType);
+    writeJson(res, 200, { ok: true, data: stored });
+  }
+
+  async handleHttpFileGet(req, res, urlObj, fileId) {
+    const variant = String(urlObj.searchParams.get("variant") ?? "").trim().toLowerCase();
+    if (variant === "thumb") {
+      const thumb = this.#mediaStore.getChatThumb(fileId);
+      if (thumb) {
+        this.#mediaStore.pinThumb(fileId);
+        try {
+          const st = await fs.stat(thumb.filePath).catch(() => null);
+          if (st && st.isFile()) {
+            this.#mediaStore.touchChatThumb(fileId);
+            res.setHeader("X-CatLink-Variant", "thumb");
+            await streamFileWithRange(req, res, thumb.filePath, path.basename(thumb.filePath), thumb.mime_type);
+            return;
+          }
+          this.#mediaStore.dropStaleThumb(fileId);
+        } finally {
+          this.#mediaStore.unpinThumb(fileId);
+        }
+      }
+      const fallbackMeta = this.#mediaStore.getUploadedFile(fileId);
+      if (!fallbackMeta) {
+        writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
+        return;
+      }
+      const fbStat = await fs.stat(fallbackMeta.filePath).catch(() => null);
+      if (!fbStat || !fbStat.isFile()) {
+        this.#mediaStore.dropStaleUpload(fileId);
+        writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
+        return;
+      }
+      this.#mediaStore.touchUploadedFile(fileId);
+      this.#mediaStore.pinUpload(fileId);
+      try {
+        res.setHeader("X-CatLink-Variant", "original-fallback");
+        await streamFileWithRange(req, res, fallbackMeta.filePath, fallbackMeta.name, fallbackMeta.mime_type);
+      } finally {
+        this.#mediaStore.unpinUpload(fileId);
+      }
+      return;
+    }
+
+    const meta = this.#mediaStore.getUploadedFile(fileId);
+    if (!meta) {
+      if (await this.#mediaStore.hasLiveThumbOnDisk(fileId)) {
+        writeJson(res, 410, {
+          ok: false,
+          error_code: "ORIGINAL_EVICTED",
+          has_thumb: true,
+          thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
+          error_message: "Original media was evicted under storage budget; thumbnail is still available",
+        });
+        return;
+      }
+      writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
+      return;
+    }
+    const origStat = await fs.stat(meta.filePath).catch(() => null);
+    if (!origStat || !origStat.isFile()) {
+      this.#mediaStore.dropStaleUpload(fileId);
+      if (await this.#mediaStore.hasLiveThumbOnDisk(fileId)) {
+        writeJson(res, 410, {
+          ok: false,
+          error_code: "ORIGINAL_EVICTED",
+          has_thumb: true,
+          thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
+          error_message: "Original media is no longer on disk; thumbnail is still available",
+        });
+        return;
+      }
+      writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
+      return;
+    }
+    this.#mediaStore.touchUploadedFile(fileId);
+    this.#mediaStore.pinUpload(fileId);
+    try {
+      await streamFileWithRange(req, res, meta.filePath, meta.name, meta.mime_type);
+    } finally {
+      this.#mediaStore.unpinUpload(fileId);
+    }
+  }
+
+  async handleHttpBundleEntryGet(req, res, urlObj, rawBundleId, rawEntryPath) {
+    const bundleId = safeDecodeURIComponent(rawBundleId);
+    const rawEntryName = safeDecodeURIComponent(rawEntryPath);
+    const safeRelPath = sanitizeBundleEntryRelPath(rawEntryName);
+    if (!safeRelPath) {
+      writeJson(res, 400, { ok: false, error_code: "ENTRY_NAME_INVALID", error_message: "Invalid bundle entry path" });
+      return;
+    }
+    const { safeKey, dir: extractedDir } = await this.#mediaStore.ensureBundleExtracted(
+      bundleId,
+      urlObj.searchParams.get("node_id") || null
+    );
+    const targetPath = path.resolve(extractedDir, ...safeRelPath.split("/"));
+    if (!isPathInsideRoot(extractedDir, targetPath)) {
+      writeJson(res, 400, { ok: false, error_code: "ENTRY_PATH_FORBIDDEN", error_message: "Path traversal blocked" });
+      return;
+    }
+    this.#mediaStore.pinBundle(safeKey);
+    try {
+      await streamFileWithRange(req, res, targetPath, path.basename(safeRelPath));
+    } finally {
+      this.#mediaStore.unpinBundle(safeKey);
+    }
+  }
+}

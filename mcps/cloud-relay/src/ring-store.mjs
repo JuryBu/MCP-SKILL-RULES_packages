@@ -180,6 +180,27 @@ export class RelayRingStore {
 
       CREATE INDEX IF NOT EXISTS idx_outbound_receipts_created
         ON outbound_receipts (created_at_ms ASC);
+
+      CREATE TABLE IF NOT EXISTS delivery_trackers (
+        msg_id TEXT PRIMARY KEY,
+        core_message_id TEXT NOT NULL,
+        target_entity TEXT NOT NULL,
+        core_target_json TEXT,
+        cursor TEXT,
+        sent_stage4 INTEGER NOT NULL DEFAULT 0,
+        processing_ack_seq INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        terminal_result TEXT,
+        terminal_note TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_delivery_trackers_status
+        ON delivery_trackers (status, updated_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_delivery_trackers_entity_status
+        ON delivery_trackers (target_entity, status, created_at_ms ASC);
     `);
 
     // Safe migration for pre-v1.1 SQLite databases lacking logical_entity column.
@@ -345,6 +366,110 @@ export class RelayRingStore {
         DELETE FROM outbound_receipts WHERE delivery_id IN (
           SELECT delivery_id FROM outbound_receipts ORDER BY created_at_ms ASC LIMIT ?
         )
+      `),
+      upsertDeliveryTracker: this.#db.prepare(`
+        INSERT INTO delivery_trackers (
+          msg_id, core_message_id, target_entity, core_target_json, cursor,
+          sent_stage4, processing_ack_seq, status, terminal_result, terminal_note,
+          created_at_ms, updated_at_ms, expires_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(msg_id) DO UPDATE SET
+          core_message_id = excluded.core_message_id,
+          target_entity = excluded.target_entity,
+          core_target_json = COALESCE(excluded.core_target_json, delivery_trackers.core_target_json),
+          cursor = COALESCE(excluded.cursor, delivery_trackers.cursor),
+          sent_stage4 = MAX(delivery_trackers.sent_stage4, excluded.sent_stage4),
+          processing_ack_seq = MAX(delivery_trackers.processing_ack_seq, excluded.processing_ack_seq),
+          status = CASE
+            WHEN delivery_trackers.status IN ('completed', 'expired') THEN delivery_trackers.status
+            ELSE excluded.status
+          END,
+          terminal_result = COALESCE(delivery_trackers.terminal_result, excluded.terminal_result),
+          terminal_note = COALESCE(delivery_trackers.terminal_note, excluded.terminal_note),
+          updated_at_ms = MAX(delivery_trackers.updated_at_ms, excluded.updated_at_ms),
+          expires_at_ms = MAX(delivery_trackers.expires_at_ms, excluded.expires_at_ms)
+      `),
+      getDeliveryTracker: this.#db.prepare("SELECT * FROM delivery_trackers WHERE msg_id = ?"),
+      listActiveDeliveryTrackers: this.#db.prepare(`
+        SELECT * FROM delivery_trackers
+        WHERE status IN ('active', 'slow_poll')
+        ORDER BY updated_at_ms ASC
+        LIMIT ?
+      `),
+      listSlowPollDeliveryTrackers: this.#db.prepare(`
+        SELECT * FROM delivery_trackers
+        WHERE status = 'slow_poll'
+        ORDER BY updated_at_ms ASC, created_at_ms ASC
+        LIMIT ?
+      `),
+      countSlowPollDeliveryTrackers: this.#db.prepare(`
+        SELECT COUNT(*) AS c FROM delivery_trackers WHERE status = 'slow_poll'
+      `),
+      listActiveDeliveryTrackersByEntity: this.#db.prepare(`
+        SELECT * FROM delivery_trackers
+        WHERE target_entity = ? AND status IN ('active', 'slow_poll') AND created_at_ms <= ?
+        ORDER BY created_at_ms ASC
+      `),
+      completeDeliveryTracker: this.#db.prepare(`
+        UPDATE delivery_trackers
+        SET status = ?,
+            terminal_result = COALESCE(?, terminal_result),
+            terminal_note = COALESCE(?, terminal_note),
+            sent_stage4 = MAX(sent_stage4, ?),
+            processing_ack_seq = MAX(processing_ack_seq, ?),
+            updated_at_ms = ?
+        WHERE msg_id = ? AND status IN ('active', 'slow_poll')
+      `),
+      updateDeliveryTrackerProgress: this.#db.prepare(`
+        UPDATE delivery_trackers
+        SET cursor = COALESCE(?, cursor),
+            sent_stage4 = MAX(sent_stage4, ?),
+            processing_ack_seq = MAX(processing_ack_seq, ?),
+            status = COALESCE(?, status),
+            updated_at_ms = ?
+        WHERE msg_id = ? AND status IN ('active', 'slow_poll')
+      `),
+      pruneDeliveryTrackers: this.#db.prepare(`
+        DELETE FROM delivery_trackers
+        WHERE status IN ('completed', 'expired') AND updated_at_ms < ?
+      `),
+      listUnfinishedCoreStateTracks: this.#db.prepare(`
+        SELECT s.msg_id, s.reporter_peer, s.target_entity, s.stage, s.ack_seq, s.result,
+               s.note, s.meta_json, s.updated_at_ms, e.logical_entity, e.created_at_ms
+        FROM state_tracks s
+        LEFT JOIN envelopes e ON e.msg_id = s.msg_id
+        LEFT JOIN delivery_trackers dt ON dt.msg_id = s.msg_id
+        WHERE s.reporter_peer = ?
+          AND dt.msg_id IS NULL
+          AND s.updated_at_ms >= ?
+          AND (s.stage IN (3, 4) OR (s.stage = 5 AND s.result = 'processing'))
+          AND json_extract(s.meta_json, '$.core_message_id') IS NOT NULL
+          AND LENGTH(TRIM(CAST(json_extract(s.meta_json, '$.core_message_id') AS TEXT))) > 0
+          AND NOT EXISTS (
+            SELECT 1 FROM state_tracks t2
+            WHERE t2.msg_id = s.msg_id AND t2.stage = 5 AND t2.result IN ('done', 'failed')
+          )
+        ORDER BY s.updated_at_ms DESC
+        LIMIT ?
+      `),
+      hasNewerAssistantReplyByCursor: this.#db.prepare(`
+        SELECT 1 AS hit
+        FROM envelopes
+        WHERE logical_entity = ?
+          AND origin_kind = 'agent_peer'
+          AND msg_id LIKE 'msg_out_%'
+          AND local_cursor_seq > ?
+          AND created_at_ms >= ?
+        LIMIT 1
+      `),
+      hasNewerAssistantReplyByTime: this.#db.prepare(`
+        SELECT 1 AS hit
+        FROM envelopes
+        WHERE logical_entity = ?
+          AND origin_kind = 'agent_peer'
+          AND msg_id LIKE 'msg_out_%'
+          AND created_at_ms >= ?
+        LIMIT 1
       `),
     };
   }
@@ -1045,6 +1170,180 @@ export class RelayRingStore {
       }
       return receiptObj;
     });
+  }
+
+  #hydrateDeliveryTrackerRow(row) {
+    if (!row) return null;
+    let coreTarget = null;
+    if (typeof row.core_target_json === "string" && row.core_target_json) {
+      try {
+        coreTarget = JSON.parse(row.core_target_json);
+      } catch {
+        coreTarget = null;
+      }
+    }
+    return {
+      msg_id: row.msg_id,
+      core_message_id: row.core_message_id,
+      target_entity: row.target_entity,
+      core_target: coreTarget,
+      cursor: row.cursor ?? null,
+      sent_stage4: Boolean(row.sent_stage4),
+      processing_ack_seq: Number(row.processing_ack_seq ?? 0),
+      status: row.status,
+      terminal_result: row.terminal_result ?? null,
+      terminal_note: row.terminal_note ?? null,
+      created_at_ms: Number(row.created_at_ms),
+      updated_at_ms: Number(row.updated_at_ms),
+      expires_at_ms: Number(row.expires_at_ms),
+    };
+  }
+
+  upsertDeliveryTracker(record) {
+    this.#assertOpen();
+    if (!record?.msg_id || !record?.core_message_id || !record?.target_entity) {
+      throw createRelayError("DELIVERY_TRACKER_INVALID", "msg_id, core_message_id, and target_entity are required");
+    }
+    const now = Date.now();
+    const createdAtMs = Number(record.created_at_ms ?? now);
+    const updatedAtMs = Number(record.updated_at_ms ?? now);
+    const expiresAtMs = Number(record.expires_at_ms ?? createdAtMs + 24 * 60 * 60 * 1000);
+    const coreTargetJson =
+      record.core_target && typeof record.core_target === "object" ? JSON.stringify(record.core_target) : null;
+    this.#stmts.upsertDeliveryTracker.run(
+      String(record.msg_id),
+      String(record.core_message_id),
+      String(record.target_entity),
+      coreTargetJson,
+      record.cursor !== undefined && record.cursor !== null ? String(record.cursor) : null,
+      record.sent_stage4 ? 1 : 0,
+      Math.max(0, Math.floor(Number(record.processing_ack_seq ?? 0))),
+      String(record.status ?? "active"),
+      record.terminal_result !== undefined && record.terminal_result !== null ? String(record.terminal_result) : null,
+      record.terminal_note !== undefined && record.terminal_note !== null ? String(record.terminal_note) : null,
+      createdAtMs,
+      updatedAtMs,
+      expiresAtMs
+    );
+    return this.getDeliveryTracker(record.msg_id);
+  }
+
+  getDeliveryTracker(msgId) {
+    this.#assertOpen();
+    return this.#hydrateDeliveryTrackerRow(this.#stmts.getDeliveryTracker.get(String(msgId ?? "")));
+  }
+
+  updateDeliveryTrackerProgress(
+    msgId,
+    { cursor = null, sentStage4 = false, processingAckSeq = 0, status = null, updatedAtMs = Date.now() } = {}
+  ) {
+    this.#assertOpen();
+    this.#stmts.updateDeliveryTrackerProgress.run(
+      cursor !== undefined && cursor !== null ? String(cursor) : null,
+      sentStage4 ? 1 : 0,
+      Math.max(0, Math.floor(Number(processingAckSeq ?? 0))),
+      status ? String(status) : null,
+      Number(updatedAtMs ?? Date.now()),
+      String(msgId)
+    );
+  }
+
+  completeDeliveryTracker(
+    msgId,
+    {
+      status = "completed",
+      terminalResult = null,
+      terminalNote = null,
+      sentStage4 = false,
+      processingAckSeq = 0,
+      updatedAtMs = Date.now(),
+    } = {}
+  ) {
+    this.#assertOpen();
+    this.#stmts.completeDeliveryTracker.run(
+      String(status),
+      terminalResult !== undefined && terminalResult !== null ? String(terminalResult) : null,
+      terminalNote !== undefined && terminalNote !== null ? String(terminalNote) : null,
+      sentStage4 ? 1 : 0,
+      Math.max(0, Math.floor(Number(processingAckSeq ?? 0))),
+      Number(updatedAtMs ?? Date.now()),
+      String(msgId)
+    );
+  }
+
+  listActiveDeliveryTrackers({ limit = 200 } = {}) {
+    this.#assertOpen();
+    const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 200));
+    return this.#stmts.listActiveDeliveryTrackers.all(safeLimit).map((r) => this.#hydrateDeliveryTrackerRow(r));
+  }
+
+  listSlowPollDeliveryTrackers({ limit = 20 } = {}) {
+    this.#assertOpen();
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 20));
+    return this.#stmts.listSlowPollDeliveryTrackers.all(safeLimit).map((r) => this.#hydrateDeliveryTrackerRow(r));
+  }
+
+  countSlowPollDeliveryTrackers() {
+    this.#assertOpen();
+    return Number(this.#stmts.countSlowPollDeliveryTrackers.get()?.c ?? 0);
+  }
+
+  listActiveDeliveryTrackersByEntity(targetEntity, { maxCreatedAtMs = Date.now() } = {}) {
+    this.#assertOpen();
+    if (!targetEntity) return [];
+    return this.#stmts.listActiveDeliveryTrackersByEntity
+      .all(String(targetEntity), Number(maxCreatedAtMs))
+      .map((r) => this.#hydrateDeliveryTrackerRow(r));
+  }
+
+  pruneDeliveryTrackers(cutoffMs = Date.now() - 7 * 24 * 60 * 60 * 1000) {
+    this.#assertOpen();
+    const res = this.#stmts.pruneDeliveryTrackers.run(Number(cutoffMs));
+    return Number(res.changes ?? 0);
+  }
+
+  listUnfinishedCoreStateTracks({ reporterPeer, minUpdatedAtMs = 0, limit = 100 } = {}) {
+    this.#assertOpen();
+    if (!reporterPeer) return [];
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
+    const rows = this.#stmts.listUnfinishedCoreStateTracks.all(String(reporterPeer), Number(minUpdatedAtMs) || 0, safeLimit);
+    const out = [];
+    for (const r of rows) {
+      let meta = {};
+      try {
+        meta = JSON.parse(r.meta_json || "{}");
+      } catch {
+        meta = {};
+      }
+      const coreMessageId = typeof meta?.core_message_id === "string" ? meta.core_message_id.trim() : "";
+      if (!coreMessageId) continue;
+      out.push({
+        msg_id: r.msg_id,
+        core_message_id: coreMessageId,
+        target_entity: r.logical_entity || r.target_entity,
+        stage: Number(r.stage),
+        ack_seq: Number(r.ack_seq ?? 0),
+        result: r.result ?? null,
+        note: r.note ?? null,
+        created_at_ms: Number(r.created_at_ms ?? r.updated_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      });
+    }
+    return out;
+  }
+
+  hasNewerAssistantReply({ logicalEntity, origMsgId = null, afterCreatedAtMs = 0 }) {
+    this.#assertOpen();
+    if (!logicalEntity) return false;
+    const entity = String(logicalEntity);
+    const ts = Number(afterCreatedAtMs) || 0;
+    if (origMsgId) {
+      const orig = this.#stmts.getEnvById.get(String(origMsgId));
+      if (orig && Number.isFinite(Number(orig.local_cursor_seq))) {
+        return Boolean(this.#stmts.hasNewerAssistantReplyByCursor.get(entity, Number(orig.local_cursor_seq), ts));
+      }
+    }
+    return Boolean(this.#stmts.hasNewerAssistantReplyByTime.get(entity, ts));
   }
 
   upsertStateTrack(update) {

@@ -1,0 +1,797 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { DELIVERY_STAGES, ORIGIN_KINDS } from "../protocol.mjs";
+import { CATLINK_OWNER_ENTITY } from "../catlink-rpc.mjs";
+import { resolveContextRefs } from "./context-refs.mjs";
+import {
+  LOCAL_DELIVERY_PIN_MS,
+  TERMINAL_FAILED_DELIVERIES,
+  TRANSFER_ENTITY_ID,
+  formatCleanMessage,
+  isPathInsideRoot,
+  safeDecodeURIComponent,
+  sanitizeSafeFileName,
+} from "./http-utils.mjs";
+
+/**
+ * Handles message & board routes:
+ * - `GET /api/v1/boards/:machine/:boardId/members`
+ * - `GET|POST /api/v1/boards/:machine/:boardId/posts`
+ * - `GET|POST /api/v1/messages`
+ * - `POST /api/v1/messages/:msgId/state`
+ */
+export async function handleMessageAndBoardRoutes({
+  upperMethod,
+  pathname,
+  getParam,
+  body,
+  source,
+  isLocalHttp,
+  pool,
+  coreBridge,
+  metadataBridge,
+  mediaStore,
+  directoryService,
+  deliveryTracker,
+  broadcastWs,
+  ownerSyncEntity,
+  catlinkBundleTtlSec,
+}) {
+  const boardMembersMatch = /^\/api\/v1\/boards\/([^/]+)\/([^/]+)\/members$/.exec(pathname);
+  if (upperMethod === "GET" && boardMembersMatch) {
+    if (!coreBridge) {
+      return {
+        status: 503,
+        body: { ok: false, error_code: "CORE_BRIDGE_UNAVAILABLE", error_message: "Core bridge not configured" },
+      };
+    }
+    const machineId = safeDecodeURIComponent(boardMembersMatch[1]);
+    const boardId = safeDecodeURIComponent(boardMembersMatch[2]);
+    const forceRefresh = getParam("refresh") === "1" || getParam("refresh") === "true";
+    const res = await coreBridge.queryBoardMembers({ machineId, boardId, forceRefresh });
+    const members = directoryService.enrichBoardMemberList(res.members);
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          board_id: res.board_id,
+          host_machine_id: res.host_machine_id,
+          status: res.status ?? "active",
+          members,
+          items: members,
+          total: members.length,
+        },
+      },
+    };
+  }
+
+  const boardPostsMatch = /^\/api\/v1\/boards\/([^/]+)\/([^/]+)\/posts$/.exec(pathname);
+  if (boardPostsMatch) {
+    if (!coreBridge) {
+      return {
+        status: 503,
+        body: { ok: false, error_code: "CORE_BRIDGE_UNAVAILABLE", error_message: "Core bridge not configured" },
+      };
+    }
+    const machineId = safeDecodeURIComponent(boardPostsMatch[1]);
+    const boardId = safeDecodeURIComponent(boardPostsMatch[2]);
+    if (upperMethod === "GET") {
+      const afterSeq = Number(getParam("after_seq") ?? 0);
+      const limit = Number(getParam("limit") ?? 50);
+      const res = await coreBridge.readBoardPosts({ machineId, boardId, afterSeq, limit });
+      return { status: 200, body: { ok: true, data: res } };
+    }
+    if (upperMethod === "POST") {
+      const payload = body ?? {};
+      const effectiveOrigin = payload.origin_kind ?? ORIGIN_KINDS.HUMAN_OWNER;
+      const files = [];
+      const pinnedIds = [];
+      if (Array.isArray(payload.file_ids)) {
+        for (const fid of payload.file_ids) {
+          const f = mediaStore.getUploadedFile(String(fid));
+          if (!f) {
+            for (const pId of pinnedIds) mediaStore.unpinUpload(pId);
+            return {
+              status: 400,
+              body: { ok: false, error_code: "UPLOADED_FILE_NOT_FOUND", error_message: `Unknown or evicted file_id: ${fid}` },
+            };
+          }
+          mediaStore.touchUploadedFile(f.file_id, { pinUntilMs: Date.now() + LOCAL_DELIVERY_PIN_MS });
+          mediaStore.pinUpload(f.file_id);
+          pinnedIds.push(f.file_id);
+          files.push({ path: f.filePath, name: f.name, bytes: f.bytes });
+        }
+      }
+      let ctxResolved = { promptBlock: "", attachmentsToAttach: [], pinnedFileIds: [], previewList: [] };
+      let stageResult = { stagedFiles: [], skippedNotes: [], cleanup: async () => {} };
+      try {
+        if (Array.isArray(payload.context_refs) && payload.context_refs.length > 0) {
+          ctxResolved = await resolveContextRefs({
+            pool,
+            mediaStore,
+            metadataBridge,
+            directoryService,
+            ownerSyncEntity,
+            contextRefs: payload.context_refs,
+            targetIsRemote: machineId !== pool.machineId,
+            originKind: effectiveOrigin,
+          });
+          for (const att of ctxResolved.attachmentsToAttach) {
+            if (!files.some((x) => x.path === att.filePath)) {
+              files.push({ path: att.filePath, name: att.name, bytes: att.bytes });
+            }
+          }
+        }
+        stageResult = await mediaStore.stageFilesForCoreUpload(
+          files.map((f) => ({ filePath: f.path, name: f.name, bytes: f.bytes })),
+          { isRemote: machineId !== pool.machineId }
+        );
+        const normalizedMentions = await directoryService.normalizeBoardMentions({
+          machineId,
+          boardId,
+          mentions: Array.isArray(payload.mentions) ? payload.mentions : [],
+        });
+        const rawBody = String(payload.body ?? "");
+        const extraNotes =
+          stageResult.skippedNotes.length > 0
+            ? `\n\n【附件直传提示】\n${stageResult.skippedNotes.map((n) => `- ${n}`).join("\n")}`
+            : "";
+        const finalBody = ctxResolved.promptBlock
+          ? `${rawBody}${rawBody ? "\n\n" : ""}${ctxResolved.promptBlock}${extraNotes}`
+          : `${rawBody}${extraNotes}`;
+        const res = await coreBridge.postBoardMessage({
+          machineId,
+          boardId,
+          body: finalBody,
+          mentions: normalizedMentions,
+          files: stageResult.stagedFiles.map((f) => ({ path: f.filePath, name: f.name })),
+          clientPostId: payload.client_post_id ?? null,
+        });
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              ...res,
+              ...(ctxResolved.previewList.length > 0
+                ? { context_refs: ctxResolved.previewList, context_refs_preview: ctxResolved.previewList }
+                : {}),
+            },
+          },
+        };
+      } finally {
+        await stageResult.cleanup();
+        for (const fid of pinnedIds) mediaStore.unpinUpload(fid);
+        for (const fid of ctxResolved.pinnedFileIds) mediaStore.unpinUpload(fid);
+      }
+    }
+  }
+
+  if (upperMethod === "GET" && pathname === "/api/v1/messages") {
+    const requestedEntity = getParam("target_entity") || null;
+    const sinceCursor = Number(getParam("since_cursor") ?? 0);
+    const beforeParam = getParam("before_cursor");
+    const beforeCursor = beforeParam !== null && beforeParam !== "" ? Number(beforeParam) : null;
+    const limit = Number(getParam("limit") ?? 50);
+    const order = getParam("order") === "desc" ? "desc" : "asc";
+    const latest = getParam("latest") === "1" || getParam("latest") === "true";
+
+    const boardMatch = requestedEntity ? /^board:([^:]+):(.+)$/.exec(requestedEntity) : null;
+    if (boardMatch && coreBridge) {
+      const boardRes = await coreBridge.readBoardPosts({
+        machineId: boardMatch[1],
+        boardId: boardMatch[2],
+        afterSeq: Math.max(0, sinceCursor),
+        limit,
+      });
+      const posts = Array.isArray(boardRes.posts) ? boardRes.posts : [];
+      const converted = posts.map((p) =>
+        formatCleanMessage({
+          msg_id: p.post_id,
+          dedupe_key: p.post_id,
+          target_entity: requestedEntity,
+          from_peer: p.author_title,
+          from_machine: p.author_machine,
+          origin_kind: ORIGIN_KINDS.AGENT_PEER,
+          created_at_ms: p.created_at_ms,
+          local_cursor_seq: p.seq,
+          floor_number: p.floor,
+          payload: {
+            op: "board_post",
+            body: p.body || "",
+            recipients: [requestedEntity],
+            meta: {
+              ...(p.attachments?.length ? { attachments: p.attachments } : {}),
+              ...(Array.isArray(p.mentions) && p.mentions.length > 0 ? { mentions: p.mentions } : {}),
+            },
+            sender_display: { title: p.author_title, host: p.author_host, machine_id: p.author_machine },
+          },
+          states: [],
+        })
+      );
+      const oldest = converted.length > 0 ? converted[0].local_cursor_seq : null;
+      const newest = converted.length > 0 ? converted[converted.length - 1].local_cursor_seq : sinceCursor;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            messages: order === "desc" ? [...converted].reverse() : converted,
+            next_cursor: newest,
+            oldest_cursor: oldest,
+            newest_cursor: newest,
+            has_more: Boolean(boardRes.has_more),
+          },
+        },
+      };
+    }
+
+    const ownerEntity = ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+    const isInboxQuery = requestedEntity === "owner:inbox" || requestedEntity === ownerEntity;
+    const queryTarget = isInboxQuery ? ownerEntity : requestedEntity;
+    const matchLogicalEntity = Boolean(requestedEntity && !isInboxQuery);
+    const unassignedOnly = isInboxQuery && getParam("include_all") !== "1" && getParam("include_all") !== "true";
+
+    const rows = pool.queryMessages({
+      targetEntity: queryTarget,
+      matchLogicalEntity,
+      unassignedOnly,
+      excludeSystemControl: true,
+      sinceCursor,
+      beforeCursor,
+      limit,
+      order,
+      latest,
+    });
+
+    const formattedMessages = rows.map((r) => {
+      const displayTarget = isInboxQuery
+        ? r.target_entity === ownerEntity
+          ? "owner:inbox"
+          : r.target_entity
+        : (r.payload?.op === "owner_outbound" ||
+              r.payload?.op === "owner_transfer" ||
+              r.logical_entity === TRANSFER_ENTITY_ID) &&
+            r.logical_entity
+          ? r.logical_entity
+          : r.target_entity;
+      return formatCleanMessage({ ...r, target_entity: displayTarget });
+    });
+
+    const cursors = rows.map((r) => r.local_cursor_seq).filter((n) => Number.isFinite(n));
+    const oldestCursor = cursors.length > 0 ? Math.min(...cursors) : null;
+    const newestCursor = cursors.length > 0 ? Math.max(...cursors) : sinceCursor;
+    const hasMore =
+      oldestCursor !== null
+        ? pool.hasOlderMessages({
+            targetEntity: queryTarget,
+            matchLogicalEntity,
+            unassignedOnly,
+            excludeSystemControl: true,
+            beforeCursor: oldestCursor,
+          })
+        : false;
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          messages: formattedMessages,
+          next_cursor: newestCursor,
+          oldest_cursor: oldestCursor,
+          newest_cursor: newestCursor,
+          has_more: hasMore,
+        },
+      },
+    };
+  }
+
+  if (upperMethod === "POST" && pathname === "/api/v1/messages") {
+    const payload = body ?? {};
+    const targetEntity = payload.target_entity;
+    if (typeof targetEntity !== "string" || !targetEntity) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "TARGET_ENTITY_REQUIRED", error_message: "target_entity is required" },
+      };
+    }
+
+    if (!isLocalHttp && Array.isArray(payload.files) && payload.files.length > 0) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          error_code: "REMOTE_HOST_PATHS_FORBIDDEN",
+          error_message: "Remote clients must upload files via /api/v1/files/upload and pass file_ids",
+        },
+      };
+    }
+
+    const resolvedFiles = [];
+    const attachmentMetaList = [];
+    const pinnedIds = [];
+
+    if (Array.isArray(payload.files)) {
+      const allowedRoots = [
+        mediaStore.uploadRoot,
+        mediaStore.transferRoot,
+        mediaStore.bundleWorkDir,
+        os.tmpdir(),
+        ...(mediaStore.allowedStagedRoots ?? []),
+      ];
+      for (const f of payload.files) {
+        if (!f || typeof f.filePath !== "string" || !f.filePath) continue;
+        const abs = path.resolve(f.filePath);
+        const realAbs = await fs.realpath(abs).catch(() => abs);
+        let okRoot = false;
+        for (const root of allowedRoots) {
+          const realRoot = await fs.realpath(root).catch(() => path.resolve(root));
+          if (isPathInsideRoot(realRoot, realAbs)) {
+            okRoot = true;
+            break;
+          }
+        }
+        if (!okRoot) {
+          return {
+            status: 403,
+            body: {
+              ok: false,
+              error_code: "HOST_FILE_PATH_FORBIDDEN",
+              error_message: "Host filePath is outside allowed upload/work roots",
+            },
+          };
+        }
+        const st = await fs.stat(realAbs).catch(() => null);
+        resolvedFiles.push({
+          name: sanitizeSafeFileName(f.name ?? path.basename(realAbs), "file.bin"),
+          filePath: realAbs,
+          bytes: st?.size ?? 0,
+          sha256: "",
+        });
+      }
+    }
+
+    if (Array.isArray(payload.file_ids)) {
+      for (const fid of payload.file_ids) {
+        const meta = mediaStore.getUploadedFile(String(fid));
+        if (!meta) {
+          for (const pId of pinnedIds) mediaStore.unpinUpload(pId);
+          return {
+            status: 400,
+            body: { ok: false, error_code: "UPLOADED_FILE_NOT_FOUND", error_message: `Unknown file_id: ${fid}` },
+          };
+        }
+        mediaStore.touchUploadedFile(meta.file_id, { pinUntilMs: Date.now() + LOCAL_DELIVERY_PIN_MS });
+        mediaStore.pinUpload(meta.file_id);
+        pinnedIds.push(meta.file_id);
+        resolvedFiles.push({
+          name: meta.name,
+          filePath: meta.filePath,
+          bytes: meta.bytes,
+          sha256: meta.sha256,
+        });
+        attachmentMetaList.push({
+          file_id: meta.file_id,
+          name: meta.name,
+          mime_type: meta.mime_type,
+          bytes: meta.bytes,
+          sha256: meta.sha256,
+          preview_url: `/api/v1/files/${meta.file_id}`,
+        });
+      }
+    }
+
+    let ctxResolved = { promptBlock: "", attachmentsToAttach: [], pinnedFileIds: [], previewList: [] };
+    try {
+      const effectiveOriginKind = payload.origin_kind ?? ORIGIN_KINDS.HUMAN_OWNER;
+      const boardMatch = /^board:([^:]+):(.+)$/.exec(targetEntity);
+      const targetMachineFromEntity = boardMatch
+        ? boardMatch[1]
+        : targetEntity.startsWith("conv:")
+          ? targetEntity.split(":")[1] || pool.machineId
+          : payload.core_target?.machine_id || pool.machineId;
+      const targetIsRemote = Boolean(targetMachineFromEntity && targetMachineFromEntity !== pool.machineId);
+
+      if (Array.isArray(payload.context_refs) && payload.context_refs.length > 0) {
+        ctxResolved = await resolveContextRefs({
+          pool,
+          mediaStore,
+          metadataBridge,
+          directoryService,
+          ownerSyncEntity,
+          contextRefs: payload.context_refs,
+          targetIsRemote,
+          originKind: effectiveOriginKind,
+        });
+      }
+
+      if (boardMatch && coreBridge) {
+        const boardFiles = resolvedFiles.map((f) => ({ filePath: f.filePath, name: f.name, bytes: f.bytes }));
+        for (const att of ctxResolved.attachmentsToAttach) {
+          if (!boardFiles.some((x) => x.filePath === att.filePath)) {
+            boardFiles.push({ filePath: att.filePath, name: att.name, bytes: att.bytes });
+          }
+        }
+        const boardStage = await mediaStore.stageFilesForCoreUpload(boardFiles, { isRemote: targetIsRemote });
+        let boardPostRes;
+        try {
+          const normalizedMentions = await directoryService.normalizeBoardMentions({
+            machineId: boardMatch[1],
+            boardId: boardMatch[2],
+            mentions: Array.isArray(payload.mentions) ? payload.mentions : [],
+          });
+          const rawBoardBody = typeof payload.body === "string" ? payload.body : "";
+          const extraNotes =
+            boardStage.skippedNotes.length > 0
+              ? `\n\n【附件直传提示】\n${boardStage.skippedNotes.map((n) => `- ${n}`).join("\n")}`
+              : "";
+          const boardBodyWithCtx = ctxResolved.promptBlock
+            ? `${rawBoardBody}${rawBoardBody ? "\n\n" : ""}${ctxResolved.promptBlock}${extraNotes}`
+            : `${rawBoardBody}${extraNotes}`;
+          boardPostRes = await coreBridge.postBoardMessage({
+            machineId: boardMatch[1],
+            boardId: boardMatch[2],
+            body: boardBodyWithCtx,
+            mentions: normalizedMentions,
+            files: boardStage.stagedFiles.map((f) => ({ path: f.filePath, name: f.name })),
+            clientPostId: payload.dedupe_key ?? null,
+          });
+        } finally {
+          await boardStage.cleanup();
+        }
+        const rawBoardBody = typeof payload.body === "string" ? payload.body : "";
+        const floor = Number(boardPostRes?.post?.seq ?? boardPostRes?.seq ?? 0);
+        const cleanBoardMsg = formatCleanMessage({
+          msg_id: boardPostRes?.post?.post_id ?? `board_${boardMatch[2]}_${floor || Date.now()}`,
+          dedupe_key: payload.dedupe_key ?? null,
+          target_entity: targetEntity,
+          from_peer: pool.peerId,
+          from_machine: pool.machineId,
+          origin_kind: ORIGIN_KINDS.HUMAN_OWNER,
+          created_at_ms: Date.now(),
+          local_cursor_seq: floor || null,
+          floor_number: floor || null,
+          payload: {
+            op: "board_post",
+            body: rawBoardBody,
+            recipients: [targetEntity],
+            meta: {
+              ...(attachmentMetaList.length > 0 ? { attachments: attachmentMetaList } : {}),
+              ...(ctxResolved.previewList.length > 0
+                ? { context_refs: ctxResolved.previewList, context_refs_preview: ctxResolved.previewList }
+                : {}),
+            },
+            sender_display: payload.sender_display ?? {
+              title: "主人",
+              host: "catlink",
+              machine_id: pool.machineId,
+            },
+          },
+          states: [],
+        });
+        broadcastWs({ type: "message", data: cleanBoardMsg }, targetEntity);
+        return { status: 200, body: { ok: true, data: { message: cleanBoardMsg, board_receipt: boardPostRes } } };
+      }
+
+      const ownerEntity = ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+      const isTransferTarget = targetEntity === TRANSFER_ENTITY_ID;
+      const isLocalConvTarget = targetEntity.startsWith(`conv:${pool.machineId}:`);
+      const wireTargetEntity = isTransferTarget ? ownerEntity : targetEntity;
+
+      const allFilesHaveIds = resolvedFiles.length > 0 && attachmentMetaList.length === resolvedFiles.length;
+      const skipRedundantCloudUpload =
+        allFilesHaveIds &&
+        !payload.force_cloud_bundle &&
+        ((source === "local_http" && isLocalConvTarget) || isTransferTarget);
+
+      let bundleRef = payload.bundle_ref ?? null;
+      if (resolvedFiles.length > 0 && !skipRedundantCloudUpload && pool.getAuthenticatedNodeIds().length > 0) {
+        try {
+          const uploaded = await pool.uploadBundle({
+            files: resolvedFiles.map((f) => ({ name: f.name, filePath: f.filePath })),
+            workDir: mediaStore.bundleWorkDir,
+            targetEntity: wireTargetEntity,
+            expectedReceivers: Array.isArray(payload.expected_receivers) ? payload.expected_receivers : [],
+            ttlSec: catlinkBundleTtlSec,
+          });
+          bundleRef = {
+            bundle_id: uploaded.bundle_id,
+            bundle_sha256: uploaded.bundle_sha256,
+            total_bytes: uploaded.total_bytes,
+            node_id: uploaded.node_id,
+            entries: uploaded.entries,
+          };
+        } catch (uploadErr) {
+          if (!isTransferTarget) throw uploadErr;
+        }
+      }
+
+      let replyPreview =
+        payload.meta && typeof payload.meta === "object" && payload.meta.reply_preview ? payload.meta.reply_preview : null;
+      if (!replyPreview && typeof payload.in_reply_to === "string" && payload.in_reply_to.trim()) {
+        const orig = pool.getMessageById(payload.in_reply_to.trim());
+        if (orig?.payload) {
+          const excerpt = String(orig.payload.body ?? "").replace(/\s+/g, " ").trim().slice(0, 140);
+          replyPreview = {
+            msg_id: orig.msg_id,
+            sender: orig.payload.sender_display?.title || orig.from_peer || "对方",
+            excerpt: excerpt || (orig.payload.meta?.attachments?.length ? "[附件]" : ""),
+            core_message_id: orig.payload.meta?.core_message_id ?? null,
+          };
+        }
+      }
+
+      const plainPayload = {
+        op: payload.op ?? (isTransferTarget ? "owner_transfer" : "message"),
+        source: payload.source ?? pool.peerId,
+        recipients: Array.isArray(payload.recipients) ? payload.recipients : [targetEntity],
+        in_reply_to: payload.in_reply_to ?? null,
+        body: typeof payload.body === "string" ? payload.body : "",
+        meta: {
+          ...(payload.meta && typeof payload.meta === "object" ? payload.meta : {}),
+          ...(isTransferTarget ? { conversation_entity: TRANSFER_ENTITY_ID } : {}),
+          ...(attachmentMetaList.length > 0 ? { attachments: attachmentMetaList } : {}),
+          ...(replyPreview ? { reply_preview: replyPreview } : {}),
+          ...(ctxResolved.previewList.length > 0
+            ? { context_refs: ctxResolved.previewList, context_refs_preview: ctxResolved.previewList }
+            : {}),
+        },
+        bundle_ref: bundleRef,
+        sender_display: payload.sender_display ?? {
+          title: isTransferTarget ? "主人" : pool.peerId,
+          host: "cloud_app",
+          machine_id: pool.machineId,
+        },
+      };
+
+      const resolvedLogicalEntity = isTransferTarget
+        ? TRANSFER_ENTITY_ID
+        : targetEntity === ownerEntity
+          ? "owner:inbox"
+          : null;
+
+      let sent;
+      const isOwnerChannelSend = wireTargetEntity === ownerEntity;
+      if (pool.getAuthenticatedNodeIds().length > 0) {
+        sent = await pool.sendMessage({
+          targetEntity: wireTargetEntity,
+          logicalEntity: resolvedLogicalEntity,
+          payload: plainPayload,
+          originKind: effectiveOriginKind,
+          dedupeKey: payload.dedupe_key,
+          msgId: payload.msg_id,
+          fanoutAllNodes: isOwnerChannelSend,
+        });
+      } else if (isTransferTarget || (coreBridge && (payload.core_target || targetEntity.startsWith("conv:")))) {
+        sent = pool.storeLocalMessage({
+          targetEntity: wireTargetEntity,
+          logicalEntity: resolvedLogicalEntity,
+          payload: plainPayload,
+          originKind: effectiveOriginKind,
+          dedupeKey: payload.dedupe_key,
+          msgId: payload.msg_id,
+        });
+      } else {
+        sent = await pool.sendMessage({
+          targetEntity: wireTargetEntity,
+          logicalEntity: resolvedLogicalEntity,
+          payload: plainPayload,
+          originKind: effectiveOriginKind,
+          dedupeKey: payload.dedupe_key,
+          msgId: payload.msg_id,
+          fanoutAllNodes: isOwnerChannelSend,
+        });
+      }
+
+      let coreReceipt = null;
+      if (coreBridge && (payload.core_target || targetEntity.startsWith("conv:"))) {
+        let coreTarget = payload.core_target ?? null;
+        if (!coreTarget && targetEntity.startsWith("conv:")) {
+          const parts = targetEntity.split(":");
+          if (parts.length >= 4) {
+            coreTarget = {
+              machine_id: parts[1],
+              host: parts[2],
+              surface: payload.surface ?? coreBridge.getKnownSurface(targetEntity, "desktop"),
+              conversation_id: parts.slice(3).join(":"),
+            };
+          }
+        }
+        if (coreTarget) {
+          const rawCoreAttachments = [...resolvedFiles];
+          if (targetIsRemote) {
+            for (const att of ctxResolved.attachmentsToAttach) {
+              if (!rawCoreAttachments.some((x) => x.filePath === att.filePath)) {
+                rawCoreAttachments.push(att);
+              }
+            }
+          }
+          const coreStage = targetIsRemote
+            ? await mediaStore.stageFilesForCoreUpload(rawCoreAttachments, { isRemote: true })
+            : { stagedFiles: rawCoreAttachments, skippedNotes: [], cleanup: async () => {} };
+          let textForCore =
+            replyPreview && replyPreview.excerpt && !plainPayload.body.startsWith("> ")
+              ? `> 引用 ${replyPreview.sender}：${replyPreview.excerpt}\n\n${plainPayload.body}`
+              : plainPayload.body;
+          if (ctxResolved.promptBlock) {
+            textForCore = `${textForCore}${textForCore ? "\n\n" : ""}${ctxResolved.promptBlock}`;
+          }
+          if (coreStage.skippedNotes.length > 0) {
+            textForCore = `${textForCore}${textForCore ? "\n\n" : ""}【跨机附件直传提示】\n${coreStage.skippedNotes.map((n) => `- ${n}`).join("\n")}`;
+          }
+          try {
+            coreReceipt = await coreBridge.sendToConversation({
+              target: coreTarget,
+              text: textForCore,
+              attachments: coreStage.stagedFiles,
+              inReplyTo: payload.core_in_reply_to ?? null,
+              dedupeKey: sent.dedupe_key,
+            });
+          } catch (sendErr) {
+            pool.reportStateTrack({
+              msgId: sent.msg_id,
+              targetEntity,
+              fromPeer: pool.peerId,
+              reporterPeer: pool.peerId,
+              stage: DELIVERY_STAGES.PROCESSED,
+              ackSeq: 100,
+              result: "failed",
+              note: sendErr?.message ?? "发送失败",
+              fanoutAllNodes: true,
+            });
+            deliveryTracker.emitPresenceUpdate({
+              entityId: targetEntity,
+              msgId: sent.msg_id,
+              phase: "idle",
+              status: "failed",
+              text: sendErr?.message ?? "发送失败",
+            });
+            throw sendErr;
+          } finally {
+            await coreStage.cleanup();
+          }
+
+          const deliveryStatus = coreReceipt?.message?.delivery_status ?? coreReceipt?.delivery?.status;
+          const coreMessageId = coreReceipt?.message?.message_id ?? null;
+          if (TERMINAL_FAILED_DELIVERIES.has(deliveryStatus)) {
+            const failText =
+              deliveryStatus === "failed_before_send"
+                ? "对方离线或投递失败"
+                : deliveryStatus === "unsupported"
+                  ? "目标当前不支持此投递方式"
+                  : "投递超时未送达";
+            pool.reportStateTrack({
+              msgId: sent.msg_id,
+              targetEntity,
+              fromPeer: pool.peerId,
+              reporterPeer: pool.peerId,
+              stage: DELIVERY_STAGES.PROCESSED,
+              ackSeq: 100,
+              result: "failed",
+              note: coreReceipt?.delivery?.error?.message || deliveryStatus,
+              meta: { core_message_id: coreMessageId },
+              fanoutAllNodes: true,
+            });
+            deliveryTracker.emitPresenceUpdate({
+              entityId: targetEntity,
+              msgId: sent.msg_id,
+              phase: deliveryStatus === "failed_before_send" ? "offline" : "idle",
+              status: "failed",
+              text: failText,
+            });
+          } else {
+            const deliveredNow = deliveryStatus === "accepted";
+            const stage = deliveredNow ? DELIVERY_STAGES.HOST_DELIVERED : DELIVERY_STAGES.CORE_INGESTED;
+            pool.reportStateTrack({
+              msgId: sent.msg_id,
+              targetEntity,
+              fromPeer: pool.peerId,
+              reporterPeer: pool.peerId,
+              stage,
+              ackSeq: 1,
+              meta: { core_message_id: coreMessageId },
+              fanoutAllNodes: true,
+            });
+            deliveryTracker.emitPresenceUpdate({
+              entityId: targetEntity,
+              msgId: sent.msg_id,
+              phase: deliveredNow ? "thinking" : "queued",
+              status: deliveredNow ? "thinking" : "queued",
+              text: deliveredNow ? "已送达，对方正在准备回复..." : "核心已入账，正在投递...",
+            });
+            if (coreMessageId) {
+              deliveryTracker.track({
+                msgId: sent.msg_id,
+                targetEntity,
+                coreMessageId,
+                coreTarget,
+                initialCursor: coreReceipt?.next_cursor ?? null,
+                initialDelivered: deliveredNow,
+                createdAtMs: sent.envelope.created_at_ms ?? Date.now(),
+              });
+            }
+          }
+        }
+      }
+
+      const states = pool.ringStore.getStatesForMessage(sent.msg_id);
+      const clean = formatCleanMessage({
+        msg_id: sent.msg_id,
+        dedupe_key: sent.dedupe_key,
+        target_entity: targetEntity,
+        from_peer: pool.peerId,
+        from_machine: pool.machineId,
+        origin_kind: sent.envelope.origin_kind,
+        created_at_ms: sent.envelope.created_at_ms,
+        local_cursor_seq: sent.local_cursor_seq ?? null,
+        plain_sha256: sent.plain_sha256,
+        payload: plainPayload,
+        states,
+      });
+
+      broadcastWs({ type: "message", data: clean }, targetEntity);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            message: clean,
+            node_id: sent.node_id,
+            ack: sent.ack,
+            ...(coreReceipt ? { core_receipt: coreReceipt } : {}),
+          },
+        },
+      };
+    } finally {
+      for (const pId of pinnedIds) mediaStore.unpinUpload(pId);
+      for (const pId of ctxResolved.pinnedFileIds) mediaStore.unpinUpload(pId);
+    }
+  }
+
+  const stateMatch = /^\/api\/v1\/messages\/([^/]+)\/state$/.exec(pathname);
+  if (upperMethod === "POST" && stateMatch) {
+    const msgId = safeDecodeURIComponent(stateMatch[1]);
+    const payload = body ?? {};
+    const stage = Number(payload.stage);
+    if (!Number.isInteger(stage) || stage < 1 || stage > 5) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "STAGE_INVALID", error_message: "stage must be an integer between 1 and 5" },
+      };
+    }
+    const existing = pool.ringStore.getEnvelope(msgId);
+    const targetEntity = payload.target_entity ?? existing?.envelope?.target_entity ?? "";
+    const fromPeer = payload.from_peer ?? existing?.envelope?.from_peer ?? "";
+    const updated = pool.reportStateTrack({
+      msgId,
+      targetEntity,
+      fromPeer,
+      reporterPeer: payload.reporter_peer ?? pool.peerId,
+      stage,
+      ackSeq: Number(payload.ack_seq ?? 1),
+      result: payload.result ?? null,
+      note: payload.note ?? null,
+      meta: payload.meta ?? {},
+      fanoutAllNodes: true,
+    });
+    if (
+      updated.updated ||
+      (updated.current?.stage === DELIVERY_STAGES.PROCESSED &&
+        (updated.current?.result === "done" || updated.current?.result === "failed"))
+    ) {
+      deliveryTracker.markExternalState(msgId, {
+        stage: updated.current?.stage ?? stage,
+        result: updated.current?.result ?? payload.result ?? null,
+        note: updated.current?.note ?? payload.note ?? null,
+        targetEntity: targetEntity || updated.current?.target_entity || null,
+        ackSeq: updated.current?.ack_seq ?? Number(payload.ack_seq ?? 1),
+      });
+    }
+    return { status: 200, body: { ok: true, data: updated } };
+  }
+
+  return null;
+}

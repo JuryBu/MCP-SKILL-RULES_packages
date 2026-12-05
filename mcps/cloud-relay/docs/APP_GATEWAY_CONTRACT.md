@@ -91,7 +91,7 @@
 ### 3.1 健康检查与状态监控
 
 - **`GET /api/v1/health`**（免鉴权）
-  - 响应 `200 OK`：`{ "ok": true, "service": "cloud-relay-app-gateway", "version": "1.3", "peer_id": "P_dev_bridge", "machine_id": "development", "epoch": 3 }`
+  - 响应 `200 OK`：`{ "ok": true, "service": "cloud-relay-app-gateway", "version": "1.5", "peer_id": "P_dev_bridge", "machine_id": "development", "epoch": 3 }`
 
 - **`GET /api/v1/status`**（需鉴权）
   - 响应 `200 OK`：返回本机 `peer_id`、`machine_id`、`role`、`epoch`、`subscribed_entities`、全部已连接云节点实时指标（`ewma_rtt_ms`、`last_rtt_ms`、`ewma_upload_bps`、`free_bytes`、`high_bandwidth`、`state`、`failures`、`success_count`）以及本地 7 天环形库统计（`envelopes`、`totalBytes`、`stateTracks`、`tombstones`）。
@@ -243,7 +243,8 @@
 | `401` | `UNAUTHORIZED` | Bearer Token 缺失或校验不通过 |
 | `404` | `NOT_FOUND` | 未知路由 |
 | `413` | `HTTP_BODY_TOO_LARGE` | 请求体超过 `2 MiB` 上限 |
-| `500` | `NO_ACTIVE_CLOUD_NODES` / `ALL_CLOUD_NODES_FAILED` / `ACCESS_PIN_REQUIRED` | 底层多云连接池投递或管理指令失败 |
+| `503` | `NO_ACTIVE_CLOUD_NODES` / `ALL_CLOUD_NODES_FAILED` | 底层多云连接池当前无可用活跃云节点或投递失败 |
+| `500` | `ACCESS_PIN_REQUIRED` / 内部异常 | 底层管理指令或未预期内部错误 |
 
 ---
 
@@ -363,3 +364,19 @@
 ### 9.5 5G 多云原路回包扇出与客户端诊断日志回传
 - **5G 多云确定性送达**：`CatLinkRpcResponder` 回复 `catlink_rpc_reply` 优先原路返回来路云节点并多云扇出（`preferredNodeId + fanoutAllNodes: true`），网关所有发往 `P_owner` 的实时消息、已读与配置同步均多云扇出，确保单连任意一台云节点的 5G 手机 100% 收到全部回包与推送、不因双云无同步或 RTT 偏置转圈丢失；
 - **`POST /api/v1/diagnostics/client-logs`**（Bearer 鉴权，同步纳入 5G RPC 白名单）：接收 `{ device_id, platform, app_version, reason, crash_trace?, logs }`（单次硬上限 **512 KiB**，超限返 `413 DIAGNOSTICS_TOO_LARGE`），原子落盘至独立 `diagnostics/` 目录并自动滚动保留最新 **20 份**；本机回环另提供只读 `GET /api/v1/diagnostics/client-logs` 列表查询。
+
+---
+
+## 10. v1.5 增量扩展规范（重启可恢复持久化追踪、长任务低功耗核查、多云状态扇出与模块化重构）
+
+### 10.1 重启可恢复持久化追踪表与双阶段长任务守护
+- **SQLite 持久化追踪表（`delivery_trackers`）**：每次发往 `communication-core` 目标对话的消息，立即将 `catlink_msg_id <-> core_message_id`、目标坐标、游标、`sent_stage4`、`processing_ack_seq`、`status`（`active` | `slow_poll` | `completed` | `expired`）及 `expires_at_ms` 写入本地 SQLite，不再因热重启或升级丢弃内存追踪映射。
+- **双阶段追踪与零耗电静默**：
+  - **热追踪期（`0..10 分钟`，可配置）**：沿用 `communication_wait(until="any")` 秒级实时推进 Stage 4 / `processing` / `done` / `failed` 与 `presence_update`；
+  - **长任务低功耗慢核查期（`10 分钟..24 小时`，默认每 60s 单定时器批量核查）**：热追踪超时或单会话并发超过 4 条时，释放长轮询并平稳降级为 `slow_poll`，一旦目标 Agent 在几十分钟甚至数小时后调用 `ack_processing(done/failed)` 或经 `/internal/owner-outbound` 发回新回复，旧气泡立即推进至终态 `stage=5`（空载自动停掉慢核查定时器，零后台空转）；满 7 天的已终结记录自动清理防库膨胀。
+- **启动自动自愈对账（含历史存量滞留气泡捞起）**：
+  - 网关每次 `start()` 后非阻塞执行 `recoverOnStartup()`，以受控并发（最多 4 路）对所有未闭环的 `delivery_trackers` **以及近 7 天内 `state_tracks` 中尚未终态且带 `meta.core_message_id` 的旧版存量气泡**逐一查核交流核心 `communication_get_message`：已 `done`/`failed`/投递失败的立刻补齐 Stage 4/5 终态并广播 WS `state_update`；对端未显式 `ack` 但本会话已有更新助手回复的旧 `pending` 气泡自动闭合为 `done("对方已回复")`；遇交流核心瞬态重启错误则保留在 `slow_poll` 稍后自动重查。
+
+### 10.2 状态轨多云扇出与网关解耦架构
+- **`reportStateTrack(..., { fanoutAllNodes: true })`**：CatLink 五段状态轨上报同步广播至全部已鉴权活跃云节点，确保单连任意一台云节点的 5G 手机实时收到 `state_update` 进度推进，不再受双云 RTT 偏置遗漏。
+- **模块化清晰分层（`src/gateway/*`）**：将原 6,300+ 行单体 `src/app-gateway.mjs` 解耦为 `http-utils.mjs`、`media-store.mjs`、`media-routes.mjs`、`diagnostics-store.mjs`、`delivery-tracker.mjs`、`directory-service.mjs`、`context-refs.mjs`、`owner-outbound.mjs`、`routes-messages.mjs`、`routes-system.mjs` 与轻量门面 `src/app-gateway.mjs`，对外 API、导出符号与构造签名保持 100% 向后兼容，`GET /api/v1/health` 版本号升级为 `"1.5"`。

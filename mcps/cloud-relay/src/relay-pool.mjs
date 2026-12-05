@@ -946,6 +946,7 @@ export class CloudRelayPool extends EventEmitter {
     note = null,
     meta = {},
     updatedAtMs = Date.now(),
+    fanoutAllNodes = false,
   }) {
     const update = {
       msg_id: msgId,
@@ -960,21 +961,30 @@ export class CloudRelayPool extends EventEmitter {
       updated_at_ms: updatedAtMs,
     };
     const res = this.#ringStore.upsertStateTrack(update);
+    if (res.tombstoned || !res.updated) {
+      return {
+        updated: false,
+        tombstoned: Boolean(res.tombstoned),
+        current: res.current,
+        sentNodeId: null,
+        sentNodeIds: [],
+      };
+    }
     const ranked = this.rankNodesForMessage();
     let sentNodeId = null;
+    const sentNodeIds = [];
     for (const candidate of ranked) {
       try {
         candidate.conn.sendStateUpdate(update);
-        sentNodeId = candidate.nodeId;
-        break;
+        if (!sentNodeId) sentNodeId = candidate.nodeId;
+        sentNodeIds.push(candidate.nodeId);
+        if (!fanoutAllNodes) break;
       } catch {
         // Try next active node.
       }
     }
-    if (res.updated) {
-      this.emit("state_update", res.current);
-    }
-    return { updated: res.updated, current: res.current, sentNodeId };
+    this.emit("state_update", res.current);
+    return { updated: true, tombstoned: false, current: res.current, sentNodeId, sentNodeIds };
   }
 
   async uploadBundle({
