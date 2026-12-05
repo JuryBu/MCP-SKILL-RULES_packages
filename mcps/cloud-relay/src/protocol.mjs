@@ -108,6 +108,25 @@ export function createRelayError(code, message, extra = undefined) {
   return err;
 }
 
+/**
+ * Resolves the canonical logical entity for P_owner-routed envelopes (`owner_outbound` and `owner_transfer`)
+ * so assigned conv:/board: replies and File Transfer Assistant items never pollute owner:inbox.
+ */
+export function resolveOwnerLogicalEntity(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const rawMetaEntity =
+    typeof payload?.meta?.conversation_entity === "string"
+      ? payload.meta.conversation_entity.trim()
+      : "";
+  if ((payload.op === "owner_outbound" || payload.op === "owner_transfer") && rawMetaEntity) {
+    return rawMetaEntity;
+  }
+  if (rawMetaEntity === "owner:transfer") {
+    return "owner:transfer";
+  }
+  return null;
+}
+
 export function isTerminalStageResult(result) {
   return result === "done" || result === "failed";
 }

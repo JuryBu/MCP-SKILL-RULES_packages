@@ -170,6 +170,10 @@ export class CommunicationCoreBridge {
   #inflightDirectory = null;
   #surfaceByEntityId = new Map();
   #sendChains = new Map(); // targetKey -> Promise tail (guarantees FIFO burst ordering per conversation)
+  #boardMembersCache = new Map(); // `${machineId}:${boardId}` -> { members, fetchedAtMs }
+  #inflightBoardMembers = new Map(); // `${machineId}:${boardId}` -> Promise
+  #activeControllers = new Set();
+  #closed = false;
   #reqSeq = 1;
 
   constructor({
@@ -204,6 +208,18 @@ export class CommunicationCoreBridge {
     return { ...this.#caller };
   }
 
+  close() {
+    this.#closed = true;
+    for (const ac of [...this.#activeControllers]) {
+      try {
+        ac.abort();
+      } catch {}
+    }
+    this.#activeControllers.clear();
+    this.#inflightBoardMembers.clear();
+    this.#inflightDirectory = null;
+  }
+
   getKnownSurface(entityId, fallback = "desktop") {
     return this.#surfaceByEntityId.get(entityId) ?? fallback;
   }
@@ -229,6 +245,9 @@ export class CommunicationCoreBridge {
   }
 
   async #postRpcOnce(url, body, timeoutMs, signal) {
+    if (this.#closed) {
+      throw createRelayError("CORE_BRIDGE_CLOSED", "CommunicationCoreBridge is closed");
+    }
     const headers = {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
@@ -236,22 +255,28 @@ export class CommunicationCoreBridge {
     if (this.#bearerToken) {
       headers.Authorization = `Bearer ${this.#bearerToken}`;
     }
+    const ac = new AbortController();
+    this.#activeControllers.add(ac);
     const timeoutSig = AbortSignal.timeout(timeoutMs);
-    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
-    const resp = await fetch(url, {
-      method: "POST",
-      headers,
-      body,
-      redirect: "error",
-      signal: combinedSignal,
-    });
-    const text = await readBoundedResponseText(resp, MAX_CORE_RESPONSE_BYTES);
-    if (!resp.ok) {
-      const code = resp.status === 404 ? "CORE_MCP_HTTP_404" : resp.status === 401 ? "CORE_MCP_HTTP_401" : "CORE_MCP_HTTP_ERROR";
-      throw createRelayError(code, `communication-core HTTP ${resp.status}: ${text.slice(0, 200)}`);
+    const combinedSignal = signal ? AbortSignal.any([ac.signal, signal, timeoutSig]) : AbortSignal.any([ac.signal, timeoutSig]);
+    try {
+      const resp = await fetch(url, {
+        method: "POST",
+        headers,
+        body,
+        redirect: "error",
+        signal: combinedSignal,
+      });
+      const text = await readBoundedResponseText(resp, MAX_CORE_RESPONSE_BYTES);
+      if (!resp.ok) {
+        const code = resp.status === 404 ? "CORE_MCP_HTTP_404" : resp.status === 401 ? "CORE_MCP_HTTP_401" : "CORE_MCP_HTTP_ERROR";
+        throw createRelayError(code, `communication-core HTTP ${resp.status}: ${text.slice(0, 200)}`);
+      }
+      const rpc = extractJsonFromMcpResponse(text, resp.headers.get("content-type") ?? "");
+      return parseCoreToolResult(rpc);
+    } finally {
+      this.#activeControllers.delete(ac);
     }
-    const rpc = extractJsonFromMcpResponse(text, resp.headers.get("content-type") ?? "");
-    return parseCoreToolResult(rpc);
   }
 
   async callTool(toolName, args = {}, { timeoutMs = this.#timeoutMs, signal = null } = {}) {
@@ -719,5 +744,100 @@ export class CommunicationCoreBridge {
       ...(Array.isArray(files) && files.length > 0 ? { files } : {}),
       ...(clientPostId ? { client_post_id: clientPostId } : {}),
     });
+  }
+
+  getCachedBoardMembers(machineId = this.#localMachineId, boardId = "") {
+    if (!boardId) return null;
+    const key = `${machineId || this.#localMachineId}:${boardId}`;
+    const entry = this.#boardMembersCache.get(key);
+    if (!entry) return null;
+    return entry.members;
+  }
+
+  async queryBoardMembers({ machineId = this.#localMachineId, boardId, forceRefresh = false, signal = null } = {}) {
+    if (!boardId) {
+      throw createRelayError("BOARD_ID_REQUIRED", "boardId is required");
+    }
+    const resolvedMachine = machineId || this.#localMachineId;
+    const cacheKey = `${resolvedMachine}:${boardId}`;
+    const cached = this.#boardMembersCache.get(cacheKey);
+    if (!forceRefresh && cached && Date.now() - cached.fetchedAtMs < 30_000) {
+      return {
+        board_id: boardId,
+        host_machine_id: resolvedMachine,
+        members: cached.members,
+        cached: true,
+      };
+    }
+    if (!forceRefresh && this.#inflightBoardMembers.has(cacheKey)) {
+      return await this.#inflightBoardMembers.get(cacheKey);
+    }
+
+    const task = (async () => {
+      const raw = await this.callTool(
+        "communication_board",
+        {
+          action: "query_members",
+          board: { machine_id: resolvedMachine, board_id: boardId },
+        },
+        { timeoutMs: 6_000, signal }
+      );
+      const rawMembers = Array.isArray(raw?.members) ? raw.members : [];
+      const members = rawMembers.map((m) => {
+        const id = m?.identity && typeof m.identity === "object" ? m.identity : m;
+        const mMachine = id?.machine_id || resolvedMachine;
+        const mHost = id?.host || "";
+        const mSurface = id?.surface || "desktop";
+        const mConvId = id?.conversation_id || "";
+        const entityId = mMachine && mHost && mConvId ? `conv:${mMachine}:${mHost}:${mConvId}` : m?.member_key || "";
+        const displayName =
+          (typeof m?.display_name === "string" && m.display_name.trim()) ||
+          (typeof m?.alias === "string" && m.alias.trim()) ||
+          mConvId ||
+          m?.member_key ||
+          "成员";
+        return {
+          member_id: entityId || m?.member_key || displayName,
+          entity_id: entityId || undefined,
+          member_key: m?.member_key ?? undefined,
+          alias: typeof m?.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : undefined,
+          title: displayName,
+          display_name: displayName,
+          machine_id: mMachine,
+          host: mHost,
+          surface: mSurface,
+          conversation_id: mConvId,
+          role: m?.role ?? (m?.subscription_state === "active" ? "member" : m?.subscription_state ?? "member"),
+          subscription_state: m?.subscription_state ?? "active",
+          delivery_mode: m?.effective_delivery_mode ?? m?.delivery_mode ?? null,
+          filter_mode: m?.filter_mode ?? null,
+          joined_at: m?.joined_at ?? null,
+        };
+      });
+
+      this.#boardMembersCache.delete(cacheKey);
+      if (this.#boardMembersCache.size >= 64) {
+        const oldestKey = this.#boardMembersCache.keys().next().value;
+        if (oldestKey) this.#boardMembersCache.delete(oldestKey);
+      }
+      this.#boardMembersCache.set(cacheKey, { members, fetchedAtMs: Date.now() });
+
+      return {
+        board_id: raw?.board_id ?? boardId,
+        host_machine_id: raw?.host_machine_id ?? resolvedMachine,
+        status: raw?.status ?? "active",
+        members,
+        cached: false,
+      };
+    })();
+
+    this.#inflightBoardMembers.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      if (this.#inflightBoardMembers.get(cacheKey) === task) {
+        this.#inflightBoardMembers.delete(cacheKey);
+      }
+    }
   }
 }

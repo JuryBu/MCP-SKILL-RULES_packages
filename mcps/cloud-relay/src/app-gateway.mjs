@@ -5,8 +5,11 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
+import zlib from "node:zlib";
+import { promisify } from "node:util";
 import { DELIVERY_STAGES, ORIGIN_KINDS, STAGE_NAMES, createRelayError } from "./protocol.mjs";
 import { extractPureDataBundle } from "./pure-data-bundle.mjs";
+import { decryptCbinV1ToFile, encryptFileToCbinV1 } from "./catlink-bin-crypto.mjs";
 import {
   CATLINK_OP_PREF_SYNC,
   CATLINK_OP_PROFILE_SYNC,
@@ -19,14 +22,33 @@ import {
 } from "./catlink-rpc.mjs";
 import { extractWorkspaceLabel, normalizeMetadataHost, splitWorkspaceLabels } from "./catlink-metadata-bridge.mjs";
 
+const gzipAsync = promisify(zlib.gzip);
+
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const TRANSFER_ENTITY_ID = "owner:transfer";
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES = 2 * 1024 * 1024;
 const MAX_WS_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_UPLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB single file
 const DEFAULT_UPLOAD_CACHE_BUDGET_BYTES = 128 * 1024 * 1024; // 128 MiB strict LRU cap (anti-bloat)
+const DEFAULT_TRANSFER_BUDGET_BYTES = 512 * 1024 * 1024; // 512 MiB persistent File Transfer Assistant budget
 const DEFAULT_BUNDLE_CACHE_BUDGET_BYTES = 128 * 1024 * 1024; // 128 MiB strict LRU cap (anti-bloat)
+const DEFAULT_CATLINK_BUNDLE_TTL_SEC = 21_600; // 6 hours fallback TTL (0x25 normally deletes immediately)
+const DEFAULT_EXPORT_INLINE_MAX_BYTES = 1_258_291; // 1.2 MiB fast inline path for 5G RPC
+const MAX_CONTEXT_REFS = 6;
+const MAX_CONTEXT_REF_ITEM_BYTES = 4096;
+const MAX_CONTEXT_REFS_TOTAL_BYTES = 8192;
+const DEFAULT_DIR_CACHE_FRESH_MS = 5_000;
+const CORE_REMOTE_MAX_SINGLE_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+const CORE_REMOTE_MAX_TOTAL_ATTACHMENT_BYTES = Math.floor(15.5 * 1024 * 1024);
+const CORE_REMOTE_MAX_ATTACHMENTS = 16;
+const CORE_SENSITIVE_FILE_RE = /(?:^|[._-])(?:env|local\.md|sqlite|sqlite-wal|sqlite-shm|pem|key|p12|pfx|credentials|secret|token)(?:$|\.)/iu;
+const ALREADY_COMPRESSED_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".mp4", ".webm", ".weba",
+  ".mp3", ".ogg", ".opus", ".m4a", ".aac", ".zip", ".gz", ".7z", ".br", ".zst",
+]);
 const MAX_CONCURRENT_UPLOADS = 4;
+const MAX_CONCURRENT_EXPORTS = 4;
 const LOCAL_DELIVERY_PIN_MS = 120_000; // Protect just-delivered local attachments from immediate LRU eviction
 const DEFAULT_DELIVERY_TRACKER_TIMEOUT_MS = 600_000; // 10 min bounded tracker budget
 const DEFAULT_DELIVERY_TRACKER_POLL_MS = 15_000; // 15s wait slice
@@ -231,6 +253,33 @@ function detectMimeAndDisposition(fileName, explicitMime = null) {
     return { mime: DOWNLOAD_ONLY_MIMES.get(ext), inline: false };
   }
   return { mime: "application/octet-stream", inline: false };
+}
+
+function normalizeUploadScope(rawScope) {
+  return String(rawScope ?? "").trim().toLowerCase() === "transfer" ? "transfer" : "upload";
+}
+
+function classifyTransferItemKind(mimeType) {
+  const m = String(mimeType ?? "").toLowerCase();
+  if (m.startsWith("image/")) return "image";
+  if (m.startsWith("audio/")) return "voice";
+  return "file";
+}
+
+function truncateUtf8Bytes(input, maxBytes, suffix = "") {
+  const text = String(input ?? "");
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const budget = Math.max(16, maxBytes - suffixBytes);
+  let out = "";
+  let used = 0;
+  for (const ch of text) {
+    const b = Buffer.byteLength(ch, "utf8");
+    if (used + b > budget) break;
+    out += ch;
+    used += b;
+  }
+  return out.trimEnd() + suffix;
 }
 
 function cleanConversationTitle(raw) {
@@ -653,10 +702,13 @@ export class LocalAppGateway {
   #port;
   #bundleWorkDir;
   #uploadRoot;
+  #transferRoot;
   #bundleCacheRoot;
   #maxUploadBytes;
   #uploadCacheBudgetBytes;
+  #transferBudgetBytes;
   #bundleCacheBudgetBytes;
+  #catlinkBundleTtlSec;
   #coreBridge;
   #metadataBridge;
   #deliveryTrackerTimeoutMs;
@@ -677,9 +729,18 @@ export class LocalAppGateway {
   #inflightOutboundDeliveries = new Map(); // delivery_id -> Promise<receiptObj>
   #pinnedUploadCounts = new Map(); // file_id -> refCount
   #pinnedBundleCounts = new Map(); // safeKey -> refCount
+  #activeTempPaths = new Set(); // Normalized active .tmp/.cbin paths protected from concurrent clear-cache sweeps
   #activeUploads = 0;
+  #activeExports = 0;
   #activeDeliveryTrackers = new Set(); // AbortController
   #activeEntityTrackers = new Map(); // entityId -> Array<{ msgId, coreMessageId, ac, complete }>
+  #closeController = new AbortController();
+  #cachedEnrichedDir = null;
+  #cachedEnrichedDirAt = 0;
+  #cachedEnrichedDirSig = "";
+  #bgDirRefreshPromise = null;
+  #directoryServedCount = 0;
+  #dirCacheFreshMs = DEFAULT_DIR_CACHE_FRESH_MS;
 
   constructor({
     pool,
@@ -689,10 +750,14 @@ export class LocalAppGateway {
     port = 0,
     bundleWorkDir = os.tmpdir(),
     uploadRoot = null,
+    transferRoot = null,
     bundleCacheRoot = null,
     maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES,
     uploadCacheBudgetBytes = DEFAULT_UPLOAD_CACHE_BUDGET_BYTES,
+    transferBudgetBytes = DEFAULT_TRANSFER_BUDGET_BYTES,
     bundleCacheBudgetBytes = DEFAULT_BUNDLE_CACHE_BUDGET_BYTES,
+    catlinkBundleTtlSec = DEFAULT_CATLINK_BUNDLE_TTL_SEC,
+    dirCacheFreshMs = DEFAULT_DIR_CACHE_FRESH_MS,
     coreBridge = null,
     metadataBridge = null,
     deliveryTrackerTimeoutMs = DEFAULT_DELIVERY_TRACKER_TIMEOUT_MS,
@@ -742,6 +807,7 @@ export class LocalAppGateway {
     this.#port = Number(port);
     this.#bundleWorkDir = bundleWorkDir;
     this.#uploadRoot = uploadRoot ? path.resolve(uploadRoot) : path.join(bundleWorkDir, "catlink-uploads");
+    this.#transferRoot = transferRoot ? path.resolve(transferRoot) : path.join(bundleWorkDir, "catlink-transfer");
     this.#bundleCacheRoot = bundleCacheRoot
       ? path.resolve(bundleCacheRoot)
       : path.join(bundleWorkDir, "catlink-bundle-cache");
@@ -750,10 +816,16 @@ export class LocalAppGateway {
       this.#maxUploadBytes,
       Number(uploadCacheBudgetBytes) || DEFAULT_UPLOAD_CACHE_BUDGET_BYTES
     );
+    this.#transferBudgetBytes = Math.max(
+      this.#maxUploadBytes,
+      Number(transferBudgetBytes) || DEFAULT_TRANSFER_BUDGET_BYTES
+    );
     this.#bundleCacheBudgetBytes = Math.max(
       4 * 1024 * 1024,
       Number(bundleCacheBudgetBytes) || DEFAULT_BUNDLE_CACHE_BUDGET_BYTES
     );
+    this.#catlinkBundleTtlSec = Math.max(60, Math.min(172_800, Number(catlinkBundleTtlSec) || DEFAULT_CATLINK_BUNDLE_TTL_SEC));
+    this.#dirCacheFreshMs = Math.max(500, Number(dirCacheFreshMs) || DEFAULT_DIR_CACHE_FRESH_MS);
     this.#coreBridge = coreBridge ?? null;
     this.#metadataBridge = metadataBridge ?? null;
     this.#deliveryTrackerTimeoutMs = Math.max(
@@ -775,6 +847,11 @@ export class LocalAppGateway {
     return this.#boundAddress;
   }
 
+  #normPath(p) {
+    const abs = path.resolve(p);
+    return process.platform === "win32" ? abs.toLowerCase() : abs;
+  }
+
   get baseUrl() {
     if (!this.#boundAddress) return null;
     return `http://${formatHostForUrl(this.#boundAddress.address)}:${this.#boundAddress.port}`;
@@ -787,6 +864,10 @@ export class LocalAppGateway {
 
   get uploadRoot() {
     return this.#uploadRoot;
+  }
+
+  get transferRoot() {
+    return this.#transferRoot;
   }
 
   #pinUpload(fileId) {
@@ -817,13 +898,17 @@ export class LocalAppGateway {
    */
   async #reconcileCachesOnStartup() {
     await fs.mkdir(this.#uploadRoot, { recursive: true });
+    await fs.mkdir(this.#transferRoot, { recursive: true });
     await fs.mkdir(this.#bundleCacheRoot, { recursive: true });
 
     this.#uploadedFiles.clear();
     const persistedUploads = this.#pool.ringStore.listUploadCacheEntries();
     const knownUploadPaths = new Set();
+    const knownTransferPaths = new Set();
     for (const item of persistedUploads) {
-      if (!isPathInsideRoot(this.#uploadRoot, item.filePath)) {
+      const scope = normalizeUploadScope(item.scope);
+      const expectedRoot = scope === "transfer" ? this.#transferRoot : this.#uploadRoot;
+      if (!isPathInsideRoot(expectedRoot, item.filePath)) {
         this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
         continue;
       }
@@ -832,11 +917,12 @@ export class LocalAppGateway {
         this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
         continue;
       }
-      const hydrated = { ...item, bytes: st.size };
+      const hydrated = { ...item, scope, bytes: st.size };
       this.#uploadedFiles.set(item.file_id, hydrated);
-      knownUploadPaths.add(
-        process.platform === "win32" ? path.resolve(item.filePath).toLowerCase() : path.resolve(item.filePath)
-      );
+      const normPath =
+        process.platform === "win32" ? path.resolve(item.filePath).toLowerCase() : path.resolve(item.filePath);
+      if (scope === "transfer") knownTransferPaths.add(normPath);
+      else knownUploadPaths.add(normPath);
     }
 
     // Sweep orphan files & leftover .tmp files in uploadRoot
@@ -845,6 +931,16 @@ export class LocalAppGateway {
       const full = path.join(this.#uploadRoot, ent.name);
       const norm = process.platform === "win32" ? path.resolve(full).toLowerCase() : path.resolve(full);
       if (ent.name.includes(".tmp.") || !knownUploadPaths.has(norm)) {
+        await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    // Sweep orphan files & leftover .tmp files in transferRoot (strictly isolated from uploadRoot!)
+    const diskTransferEntries = await fs.readdir(this.#transferRoot, { withFileTypes: true }).catch(() => []);
+    for (const ent of diskTransferEntries) {
+      const full = path.join(this.#transferRoot, ent.name);
+      const norm = process.platform === "win32" ? path.resolve(full).toLowerCase() : path.resolve(full);
+      if (ent.name.includes(".tmp.") || !knownTransferPaths.has(norm)) {
         await fs.rm(full, { recursive: true, force: true }).catch(() => {});
       }
     }
@@ -883,13 +979,25 @@ export class LocalAppGateway {
       }
     }
 
-    await this.#enforceUploadCacheBudget();
+    // Sweep crash-residue CBIN-V1 temp files in bundleWorkDir (can be up to 64 MiB each)
+    const diskWorkEntries = await fs.readdir(this.#bundleWorkDir, { withFileTypes: true }).catch(() => []);
+    for (const ent of diskWorkEntries) {
+      if (ent.isFile() && /^(?:imp|exp)_.*\.tmp\..*\.cbin(?:\..*\.part)?$/i.test(ent.name)) {
+        await fs.unlink(path.join(this.#bundleWorkDir, ent.name)).catch(() => {});
+      }
+    }
+
+    await this.#enforceUploadCacheBudget("upload");
+    await this.#enforceUploadCacheBudget("transfer");
     await this.#enforceBundleCacheBudget();
   }
 
   async start() {
     if (this.#server && this.#boundAddress) return this.#boundAddress;
     this.#closed = false;
+    if (this.#closeController.signal.aborted) {
+      this.#closeController = new AbortController();
+    }
     // Idempotently backfill logical_entity for legacy pre-v1.2 owner_outbound rows so old replies don't pollute owner:inbox
     try {
       this.#pool.backfillOwnerLogicalEntities(this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY);
@@ -933,6 +1041,11 @@ export class LocalAppGateway {
         srv.close();
       } catch {}
       throw err;
+    }
+
+    // Non-blocking directory warm-up so even the first GET /api/v1/directory hits warm cache (<20ms)
+    if (this.#coreBridge || this.#metadataBridge) {
+      void this.#refreshDirectoryInBackground().catch(() => {});
     }
 
     return this.#boundAddress;
@@ -979,16 +1092,19 @@ export class LocalAppGateway {
       }
       const states = this.#pool.ringStore.getStatesForMessage(record.msg_id);
       const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
-      const isOwnerOutbound = op === "owner_outbound";
+      const metaLogical =
+        typeof record?.payload?.meta?.conversation_entity === "string" && record.payload.meta.conversation_entity.trim()
+          ? record.payload.meta.conversation_entity.trim()
+          : "";
       let logicalTarget =
-        isOwnerOutbound && typeof record?.payload?.meta?.conversation_entity === "string"
-          ? record.payload.meta.conversation_entity
+        ((op === "owner_outbound" || op === "owner_transfer") && metaLogical) || metaLogical === TRANSFER_ENTITY_ID
+          ? metaLogical
           : record.target_entity;
       if (logicalTarget === ownerEntity) {
         logicalTarget = "owner:inbox";
       }
       const clean = formatCleanMessage({ ...record, target_entity: logicalTarget, states });
-      // v1.2: Emit a SINGLE event per message so owner:inbox never double-counts unread or double-pops desktop notifications!
+      // v1.2/v1.3: Emit a SINGLE event per message so owner:inbox never double-counts unread or swallows owner:transfer!
       if (logicalTarget === "owner:inbox") {
         this.#broadcastWs({ type: "owner_notification", data: clean }, "owner:inbox");
       } else {
@@ -1048,16 +1164,21 @@ export class LocalAppGateway {
     }
   }
 
-  async #enforceUploadCacheBudget() {
+  async #enforceUploadCacheBudget(scope = "upload") {
+    const normScope = normalizeUploadScope(scope);
+    const budget = normScope === "transfer" ? this.#transferBudgetBytes : this.#uploadCacheBudgetBytes;
+    const scopedItems = [];
     let totalBytes = 0;
     for (const item of this.#uploadedFiles.values()) {
+      if (normalizeUploadScope(item.scope) !== normScope) continue;
+      scopedItems.push(item);
       totalBytes += item.bytes;
     }
-    if (totalBytes <= this.#uploadCacheBudgetBytes) return;
+    if (totalBytes <= budget) return;
     const now = Date.now();
-    const sorted = [...this.#uploadedFiles.values()].sort((a, b) => a.lastUsedMs - b.lastUsedMs);
-    for (const item of sorted) {
-      if (totalBytes <= this.#uploadCacheBudgetBytes) break;
+    scopedItems.sort((a, b) => a.lastUsedMs - b.lastUsedMs);
+    for (const item of scopedItems) {
+      if (totalBytes <= budget) break;
       if ((this.#pinnedUploadCounts.get(item.file_id) ?? 0) > 0) continue;
       if ((item.pinUntilMs ?? 0) > now) continue;
       this.#uploadedFiles.delete(item.file_id);
@@ -1084,9 +1205,21 @@ export class LocalAppGateway {
     }
   }
 
-  async #commitStoredFile({ fileId, safeName, tmpPath, bytes, sha256, pinUntilMs = 0, explicitMime = null }) {
+  async #commitStoredFile({
+    fileId,
+    safeName,
+    tmpPath,
+    bytes,
+    sha256,
+    pinUntilMs = 0,
+    explicitMime = null,
+    scope = "upload",
+  }) {
+    const normScope = normalizeUploadScope(scope);
+    const targetRoot = normScope === "transfer" ? this.#transferRoot : this.#uploadRoot;
+    await fs.mkdir(targetRoot, { recursive: true });
     const ext = safeStorageExtension(safeName);
-    const destPath = path.join(this.#uploadRoot, `${fileId}${ext}`);
+    const destPath = path.join(targetRoot, `${fileId}${ext}`);
     const { mime } = detectMimeAndDisposition(safeName, explicitMime);
     try {
       await fs.rename(tmpPath, destPath);
@@ -1103,62 +1236,77 @@ export class LocalAppGateway {
       bytes,
       sha256,
       filePath: destPath,
+      scope: normScope,
       created_at_ms: now,
       lastUsedMs: now,
       pinUntilMs,
     };
     this.#uploadedFiles.set(fileId, meta);
     this.#pool.ringStore.upsertUploadCacheEntry(meta);
-    await this.#enforceUploadCacheBudget();
+    await this.#enforceUploadCacheBudget(normScope);
     return {
       file_id: meta.file_id,
       name: meta.name,
       mime_type: meta.mime_type,
       bytes: meta.bytes,
       sha256: meta.sha256,
+      scope: meta.scope,
       preview_url: `/api/v1/files/${meta.file_id}`,
     };
   }
 
-  async #storeUploadedBuffer(dataBuffer, originalName, { pinUntilMs = 0, explicitMime = null } = {}) {
+  async #storeUploadedBuffer(dataBuffer, originalName, { pinUntilMs = 0, explicitMime = null, scope = "upload" } = {}) {
     if (dataBuffer.length <= 0) {
       throw createRelayError("FILE_EMPTY", "Uploaded file is empty");
     }
     if (dataBuffer.length > this.#maxUploadBytes) {
       throw createRelayError("FILE_TOO_LARGE", `File exceeds max upload limit (${this.#maxUploadBytes} bytes)`);
     }
+    const normScope = normalizeUploadScope(scope);
+    const targetRoot = normScope === "transfer" ? this.#transferRoot : this.#uploadRoot;
     const safeName = sanitizeSafeFileName(originalName, "upload.bin");
     const fileId = `f_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
     const sha256 = crypto.createHash("sha256").update(dataBuffer).digest("hex");
-    await fs.mkdir(this.#uploadRoot, { recursive: true });
-    const tmpPath = path.join(this.#uploadRoot, `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+    await fs.mkdir(targetRoot, { recursive: true });
+    const tmpPath = path.join(targetRoot, `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+    const normTmp = this.#normPath(tmpPath);
+    this.#activeTempPaths.add(normTmp);
     try {
-      await fs.writeFile(tmpPath, dataBuffer);
-    } catch (err) {
-      await fs.unlink(tmpPath).catch(() => {});
-      throw err;
+      try {
+        await fs.writeFile(tmpPath, dataBuffer);
+      } catch (err) {
+        await fs.unlink(tmpPath).catch(() => {});
+        throw err;
+      }
+      return await this.#commitStoredFile({
+        fileId,
+        safeName,
+        tmpPath,
+        bytes: dataBuffer.length,
+        sha256,
+        pinUntilMs,
+        explicitMime,
+        scope: normScope,
+      });
+    } finally {
+      this.#activeTempPaths.delete(normTmp);
     }
-    return await this.#commitStoredFile({
-      fileId,
-      safeName,
-      tmpPath,
-      bytes: dataBuffer.length,
-      sha256,
-      pinUntilMs,
-      explicitMime,
-    });
   }
 
   /**
-   * True streaming upload for raw binary POST /api/v1/files/upload:
+   * True streaming upload for raw binary POST /api/v1/files/upload (and /api/v1/uploads):
    * Streams directly to a .tmp file while incrementally computing SHA-256 and enforcing maxUploadBytes,
    * keeping heap usage ~64 KiB even for 64 MiB uploads.
    */
-  async #storeUploadedStream(req, originalName, { explicitMime = null } = {}) {
+  async #storeUploadedStream(req, originalName, { explicitMime = null, scope = "upload" } = {}) {
+    const normScope = normalizeUploadScope(scope);
+    const targetRoot = normScope === "transfer" ? this.#transferRoot : this.#uploadRoot;
     const safeName = sanitizeSafeFileName(originalName, "upload.bin");
     const fileId = `f_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
-    await fs.mkdir(this.#uploadRoot, { recursive: true });
-    const tmpPath = path.join(this.#uploadRoot, `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+    await fs.mkdir(targetRoot, { recursive: true });
+    const tmpPath = path.join(targetRoot, `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+    const normTmp = this.#normPath(tmpPath);
+    this.#activeTempPaths.add(normTmp);
 
     const hash = crypto.createHash("sha256");
     let totalBytes = 0;
@@ -1214,10 +1362,13 @@ export class LocalAppGateway {
         bytes: totalBytes,
         sha256: hash.digest("hex"),
         explicitMime,
+        scope: normScope,
       });
     } catch (err) {
       await fs.unlink(tmpPath).catch(() => {});
       throw err;
+    } finally {
+      this.#activeTempPaths.delete(normTmp);
     }
   }
 
@@ -1268,6 +1419,8 @@ export class LocalAppGateway {
     const fileId = `f_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
     await fs.mkdir(this.#uploadRoot, { recursive: true });
     const tmpPath = path.join(this.#uploadRoot, `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+    const normTmp = this.#normPath(tmpPath);
+    this.#activeTempPaths.add(normTmp);
 
     const openFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
     let handle = null;
@@ -1341,6 +1494,7 @@ export class LocalAppGateway {
       await fs.unlink(tmpPath).catch(() => {});
       throw err;
     } finally {
+      this.#activeTempPaths.delete(normTmp);
       if (handle) await handle.close().catch(() => {});
     }
   }
@@ -1503,6 +1657,7 @@ export class LocalAppGateway {
             workDir: this.#bundleWorkDir,
             targetEntity: this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY,
             expectedReceivers: [],
+            ttlSec: this.#catlinkBundleTtlSec,
           });
           bundleRef = {
             bundle_id: uploaded.bundle_id,
@@ -2230,17 +2385,22 @@ export class LocalAppGateway {
       const sum = summaryById.get(item.entity_id);
       const pref = prefById.get(item.entity_id);
       const lastActivityMs = Math.max(Number(item.last_active_at || 0), Number(sum?.last_created_at_ms || 0)) || null;
+      const rawMembers = this.#coreBridge?.getCachedBoardMembers?.(item.machine_id, item.board_id) ?? null;
+      const enrichedMembers = Array.isArray(rawMembers)
+        ? this.#enrichBoardMemberList(rawMembers, convById)
+        : undefined;
       return {
         ...item,
         source: "board",
         source_kind: "board",
         last_active_at: lastActivityMs,
         last_activity_ms: lastActivityMs,
-        unread_count: sum?.unread_count ?? item.unread_count ?? 0,
+        unread_count: Math.max(Number(item.unread_count ?? 0), Number(sum?.unread_count ?? 0)),
         read_cursor_seq: pref?.read_cursor_seq ?? sum?.read_cursor_seq ?? 0,
         muted: pref?.muted ?? sum?.muted ?? false,
         pinned: pref?.pinned ?? sum?.pinned ?? false,
         last_message: sum?.last_message ?? null,
+        ...(enrichedMembers ? { members: enrichedMembers } : {}),
       };
     };
 
@@ -2258,6 +2418,9 @@ export class LocalAppGateway {
       }
       if (s.entity_id === "owner:inbox") {
         return { ...s, title: "主人通知收件箱" };
+      }
+      if (s.entity_id === TRANSFER_ENTITY_ID) {
+        return { ...s, title: "文件传输助手" };
       }
       if (typeof s.entity_id === "string" && s.entity_id.startsWith("conv:")) {
         const parts = s.entity_id.split(":");
@@ -2290,7 +2453,306 @@ export class LocalAppGateway {
       .map(([ws]) => ws);
 
     const recent = conversations.filter((c) => c.source_kind === "recent_live").slice(0, 30);
+    const boards = coreDir.boards.map(enrichBoard);
 
+    const built = {
+      ownerEntity,
+      summaries,
+      summaryById,
+      prefById,
+      conversations,
+      recent,
+      boards,
+      workspaces,
+    };
+
+    if (!this.#closed) {
+      const nextSig = this.#computeDirectorySignature(built);
+      this.#cachedEnrichedDir = {
+        ownerEntity,
+        conversations,
+        recent,
+        boards,
+        workspaces,
+      };
+      this.#cachedEnrichedDirAt = Date.now();
+      this.#cachedEnrichedDirSig = nextSig;
+    }
+
+    return built;
+  }
+
+  #enrichBoardMemberList(rawMembers, convById = null) {
+    if (!Array.isArray(rawMembers)) return [];
+    return rawMembers.map((m) => {
+      const entityId =
+        m.entity_id ||
+        (m.machine_id && m.host && m.conversation_id ? `conv:${m.machine_id}:${m.host}:${m.conversation_id}` : "");
+      const knownConv = entityId && convById ? convById.get(entityId) : null;
+      const isLocal = !m.machine_id || m.machine_id === this.#pool.machineId;
+      const meta = isLocal && m.conversation_id ? this.#metadataBridge?.lookup(m.host, m.conversation_id) ?? null : null;
+      let resolvedTitle = cleanConversationTitle(m.title || m.display_name || "");
+      if (looksLikeRawConversationId(resolvedTitle, m.conversation_id)) {
+        if (knownConv?.title && !looksLikeRawConversationId(knownConv.title, m.conversation_id)) {
+          resolvedTitle = knownConv.title;
+        } else if (meta?.title && !looksLikeRawConversationId(meta.title, m.conversation_id)) {
+          resolvedTitle = cleanConversationTitle(meta.title);
+        } else if (m.conversation_id) {
+          resolvedTitle = buildFriendlyFallbackTitle({
+            host: m.host,
+            workspaceLabel: knownConv?.workspace_label ?? meta?.workspace_label ?? null,
+            conversationId: m.conversation_id,
+          });
+        }
+      }
+      return {
+        ...m,
+        member_id: m.member_id || entityId || m.member_key || resolvedTitle,
+        entity_id: entityId || m.entity_id,
+        alias:
+          m.alias && !looksLikeRawConversationId(m.alias, m.conversation_id)
+            ? m.alias
+            : resolvedTitle || m.title || "成员",
+        title: resolvedTitle || m.title || "成员",
+        display_name: resolvedTitle || m.display_name || m.title || "成员",
+        workspace: knownConv?.workspace ?? meta?.workspace_label ?? m.workspace ?? undefined,
+        online: knownConv?.online ?? (knownConv?.running ? true : m.online),
+      };
+    });
+  }
+
+  /**
+   * Normalizes frontend board @mentions (display aliases, conv:... IDs, or raw strings) into
+   * communication-core board-engine.mjs accepted specs (exact member_key JSON string, m/h/cid, or { contact: alias }).
+   */
+  async #normalizeBoardMentions({ machineId, boardId, mentions }) {
+    if (!Array.isArray(mentions) || mentions.length === 0) return [];
+    let boardMembers = this.#coreBridge?.getCachedBoardMembers?.(machineId, boardId) ?? null;
+    if (!boardMembers && this.#coreBridge?.queryBoardMembers) {
+      const queried = await this.#coreBridge
+        .queryBoardMembers({ machineId, boardId, forceRefresh: false, signal: this.#closeController.signal })
+        .catch(() => null);
+      boardMembers = queried?.members ?? null;
+    }
+    const convById = new Map((this.#cachedEnrichedDir?.conversations ?? []).map((c) => [c.entity_id, c]));
+    const enrichedMembers = Array.isArray(boardMembers) ? this.#enrichBoardMemberList(boardMembers, convById) : [];
+
+    const out = [];
+    for (const rawItem of mentions) {
+      if (rawItem && typeof rawItem === "object" && !Array.isArray(rawItem)) {
+        out.push(rawItem);
+        continue;
+      }
+      if (typeof rawItem !== "string") continue;
+      const trimmed = rawItem.trim().replace(/^@+/, "").trim();
+      if (!trimmed) continue;
+
+      // Already a valid identityKey JSON array string or machine/host/cid spec
+      if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+        out.push(trimmed);
+        continue;
+      }
+      if (/^[^/\s]+\/[^/\s]+\/[^/\s]+(?:\/[^/\s]+)?$/.test(trimmed)) {
+        out.push(trimmed);
+        continue;
+      }
+
+      const lower = trimmed.toLowerCase();
+      const matched = enrichedMembers.find(
+        (m) =>
+          (m.member_key && m.member_key === trimmed) ||
+          (m.entity_id && m.entity_id.toLowerCase() === lower) ||
+          (m.member_id && m.member_id.toLowerCase() === lower) ||
+          (m.title && m.title.toLowerCase() === lower) ||
+          (m.display_name && m.display_name.toLowerCase() === lower) ||
+          (m.alias && m.alias.toLowerCase() === lower)
+      );
+      if (matched?.member_key) {
+        out.push(matched.member_key);
+        continue;
+      }
+      if (trimmed.startsWith("conv:")) {
+        const parts = trimmed.split(":");
+        if (parts.length >= 4) {
+          out.push(`${parts[1]}/${parts[2]}/${parts.slice(3).join(":")}`);
+          continue;
+        }
+      }
+      // Fallback: contact alias object accepted by communication-core board-engine
+      out.push({ contact: trimmed });
+    }
+    return out;
+  }
+
+  /**
+   * Stages files outside uploadRoot (e.g. from persistent transferRoot) temporarily inside uploadRoot
+   * so communication-core's allowedUploadRoots accepts them for board posts & cross-machine sends,
+   * and enforces communication-core's 15 MiB / 15.5 MiB / sensitive-filename limits on remote targets.
+   */
+  async #stageFilesForCoreUpload(files, { isRemote = false } = {}) {
+    if (!Array.isArray(files) || files.length === 0) {
+      return { stagedFiles: [], skippedNotes: [], cleanup: async () => {} };
+    }
+    const stagedFiles = [];
+    const skippedNotes = [];
+    const tempStagePaths = [];
+    let remoteTotalBytes = 0;
+
+    const cleanup = async () => {
+      for (const p of tempStagePaths) {
+        this.#activeTempPaths.delete(this.#normPath(p));
+        await fs.unlink(p).catch(() => {});
+      }
+    };
+
+    try {
+      await fs.mkdir(this.#uploadRoot, { recursive: true });
+      for (const f of files) {
+        if (!f?.filePath) continue;
+        const size = Number(f.bytes ?? 0) || (await fs.stat(f.filePath).catch(() => null))?.size || 0;
+        if (isRemote) {
+          if (stagedFiles.length >= CORE_REMOTE_MAX_ATTACHMENTS) {
+            skippedNotes.push(`${f.name}（超出跨机单条 16 件附件上限，仅保留元数据）`);
+            continue;
+          }
+          if (size <= 0) {
+            skippedNotes.push(`${f.name}（空文件跳过跨机直传）`);
+            continue;
+          }
+          if (size > CORE_REMOTE_MAX_SINGLE_ATTACHMENT_BYTES) {
+            skippedNotes.push(`${f.name}（${(size / (1024 * 1024)).toFixed(1)} MiB 超出跨机 15 MiB 附件上限，已保留元数据与 SHA-256）`);
+            continue;
+          }
+          if (remoteTotalBytes + size > CORE_REMOTE_MAX_TOTAL_ATTACHMENT_BYTES) {
+            skippedNotes.push(`${f.name}（超出跨机总附件 15.5 MiB 上限，已保留元数据）`);
+            continue;
+          }
+          if (CORE_SENSITIVE_FILE_RE.test(f.name)) {
+            skippedNotes.push(`${f.name}（命中敏感后缀保护，跳过跨机附件直传，仅保留元数据）`);
+            continue;
+          }
+          remoteTotalBytes += size;
+        }
+
+        if (isPathInsideRoot(this.#uploadRoot, f.filePath)) {
+          stagedFiles.push(f);
+          continue;
+        }
+        // Temporarily hardlink (or copy) transferRoot file inside uploadRoot so communication-core accepts it!
+        const ext = safeStorageExtension(f.name);
+        const stagePath = path.join(
+          this.#uploadRoot,
+          `corestage_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}.tmp.${process.pid}${ext}`
+        );
+        const normStage = this.#normPath(stagePath);
+        this.#activeTempPaths.add(normStage);
+        tempStagePaths.push(stagePath);
+        try {
+          await fs.link(f.filePath, stagePath);
+        } catch {
+          await fs.copyFile(f.filePath, stagePath);
+        }
+        stagedFiles.push({ ...f, filePath: stagePath });
+      }
+      return { stagedFiles, skippedNotes, cleanup };
+    } catch (err) {
+      await cleanup();
+      throw err;
+    }
+  }
+
+  #computeDirectorySignature(dir) {
+    const convSig = (dir.conversations ?? [])
+      .map((c) => `${c.entity_id}|${c.title}|${c.workspace ?? ""}|${c.online ? 1 : 0}|${c.running ? 1 : 0}`)
+      .join(";");
+    const boardSig = (dir.boards ?? [])
+      .map((b) => `${b.entity_id}|${b.title}|${b.latest_floor ?? 0}|${b.member_count ?? 0}|${b.members?.length ?? 0}`)
+      .join(";");
+    const wsSig = (dir.workspaces ?? []).join(",");
+    return crypto.createHash("sha256").update(`${convSig}\n${boardSig}\n${wsSig}`, "utf8").digest("hex").slice(0, 24);
+  }
+
+  #overlayFreshSummariesOnDirectory(cachedDir) {
+    const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+    const rawSummaries = this.#pool.listEntitySummaries({ ownerEntity });
+    const summaryById = new Map(rawSummaries.map((s) => [s.entity_id, s]));
+    const prefs = this.#pool.listConversationPrefs();
+    const prefById = new Map(prefs.map((p) => [p.entity_id, p]));
+
+    const convById = new Map();
+    const conversations = cachedDir.conversations
+      .map((c) => {
+        const sum = summaryById.get(c.entity_id);
+        const pref = prefById.get(c.entity_id);
+        const lastActivityMs = Math.max(Number(c.last_activity_ms || 0), Number(sum?.last_created_at_ms || 0)) || null;
+        const merged = {
+          ...c,
+          last_active_at: lastActivityMs,
+          last_activity_ms: lastActivityMs,
+          unread_count: sum?.unread_count ?? 0,
+          read_cursor_seq: pref?.read_cursor_seq ?? sum?.read_cursor_seq ?? 0,
+          muted: pref?.muted ?? sum?.muted ?? false,
+          pinned: pref?.pinned ?? sum?.pinned ?? false,
+          last_message: sum?.last_message ?? c.last_message ?? null,
+        };
+        convById.set(merged.entity_id, merged);
+        return merged;
+      })
+      .sort((a, b) => {
+        if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        return (b.last_activity_ms ?? 0) - (a.last_activity_ms ?? 0);
+      });
+
+    const boards = cachedDir.boards.map((b) => {
+      const sum = summaryById.get(b.entity_id);
+      const pref = prefById.get(b.entity_id);
+      const cachedMembers = this.#coreBridge?.getCachedBoardMembers?.(b.machine_id, b.board_id) ?? null;
+      const members = Array.isArray(cachedMembers)
+        ? this.#enrichBoardMemberList(cachedMembers, convById)
+        : b.members;
+      const lastActivityMs = Math.max(Number(b.last_activity_ms || 0), Number(sum?.last_created_at_ms || 0)) || null;
+      return {
+        ...b,
+        last_active_at: lastActivityMs,
+        last_activity_ms: lastActivityMs,
+        unread_count: Math.max(Number(b.unread_count ?? 0), Number(sum?.unread_count ?? 0)),
+        read_cursor_seq: pref?.read_cursor_seq ?? sum?.read_cursor_seq ?? 0,
+        muted: pref?.muted ?? sum?.muted ?? false,
+        pinned: pref?.pinned ?? sum?.pinned ?? false,
+        last_message: sum?.last_message ?? b.last_message ?? null,
+        ...(members ? { members } : {}),
+      };
+    });
+
+    const summaries = rawSummaries.map((s) => {
+      const enrichedConv = convById.get(s.entity_id);
+      if (enrichedConv) {
+        return {
+          ...s,
+          title: enrichedConv.title,
+          workspace: enrichedConv.workspace,
+          machine_id: enrichedConv.machine_id,
+          host: enrichedConv.host,
+        };
+      }
+      if (s.entity_id === "owner:inbox") return { ...s, title: "主人通知收件箱" };
+      if (s.entity_id === TRANSFER_ENTITY_ID) return { ...s, title: "文件传输助手" };
+      if (typeof s.entity_id === "string" && s.entity_id.startsWith("conv:")) {
+        const parts = s.entity_id.split(":");
+        const mId = parts[1] || this.#pool.machineId;
+        const hName = parts[2] || "antigravity";
+        const cId = parts.slice(3).join(":");
+        const rawSender = s.last_message?.sender_display?.title;
+        const friendly =
+          rawSender && rawSender !== "主人" && !looksLikeRawConversationId(rawSender, cId)
+            ? cleanConversationTitle(rawSender)
+            : buildFriendlyFallbackTitle({ host: hName, workspaceLabel: null, conversationId: cId });
+        return { ...s, title: friendly, machine_id: mId, host: hName, conversation_id: cId };
+      }
+      return s;
+    });
+
+    const recent = conversations.filter((c) => c.source_kind === "recent_live").slice(0, 30);
     return {
       ownerEntity,
       summaries,
@@ -2298,9 +2760,435 @@ export class LocalAppGateway {
       prefById,
       conversations,
       recent,
-      boards: coreDir.boards.map(enrichBoard),
-      workspaces,
+      boards,
+      workspaces: cachedDir.workspaces,
     };
+  }
+
+  #refreshDirectoryInBackground() {
+    if (this.#closed) return Promise.resolve();
+    if (this.#bgDirRefreshPromise) return this.#bgDirRefreshPromise;
+    const prevSig = this.#cachedEnrichedDirSig;
+    const task = (async () => {
+      try {
+        const built = await this.#buildEnrichedDirectory({ forceRefresh: false });
+        // Best-effort warm board members cache for up to 8 boards without blocking HTTP responses
+        if (this.#coreBridge?.queryBoardMembers && Array.isArray(built.boards) && built.boards.length > 0 && !this.#closed) {
+          const toWarm = built.boards.slice(0, 8);
+          await Promise.allSettled(
+            toWarm.map((b) =>
+              this.#coreBridge
+                .queryBoardMembers({
+                  machineId: b.machine_id,
+                  boardId: b.board_id,
+                  forceRefresh: false,
+                  signal: this.#closeController.signal,
+                })
+                .catch(() => null)
+            )
+          );
+          if (!this.#closed && this.#cachedEnrichedDir) {
+            const convById = new Map(this.#cachedEnrichedDir.conversations.map((c) => [c.entity_id, c]));
+            this.#cachedEnrichedDir.boards = this.#cachedEnrichedDir.boards.map((b) => {
+              const cachedMembers = this.#coreBridge.getCachedBoardMembers(b.machine_id, b.board_id);
+              return cachedMembers ? { ...b, members: this.#enrichBoardMemberList(cachedMembers, convById) } : b;
+            });
+            this.#cachedEnrichedDirSig = this.#computeDirectorySignature(this.#cachedEnrichedDir);
+          }
+        }
+        if (!this.#closed && this.#cachedEnrichedDirSig !== prevSig && (Boolean(prevSig) || this.#directoryServedCount > 0)) {
+          this.#broadcastWs({
+            type: "directory_updated",
+            data: {
+              updated_at_ms: Date.now(),
+              conversation_count: built.conversations.length,
+              board_count: built.boards.length,
+              workspaces: built.workspaces,
+            },
+          });
+        }
+      } catch {
+        // Background refresh is strictly best-effort
+      }
+    })();
+    this.#bgDirRefreshPromise = task;
+    task.finally(() => {
+      if (this.#bgDirRefreshPromise === task) this.#bgDirRefreshPromise = null;
+    });
+    return task;
+  }
+
+  /**
+   * Resolves cross-window `context_refs[]` (`transfer` & `conversation`) strictly for `human_owner` messages.
+   * Always includes complete 5 conversation coordinates (`machine_id`, `host`, `conversation_id`, `workspace`, `title`)
+   * and enforces strict UTF-8 byte caps (<=4 KiB per ref, <=8 KiB total).
+   */
+  async #resolveContextRefs({ contextRefs, targetIsRemote = false, originKind = ORIGIN_KINDS.HUMAN_OWNER } = {}) {
+    if (!Array.isArray(contextRefs) || contextRefs.length === 0) {
+      return { promptBlock: "", attachmentsToAttach: [], pinnedFileIds: [], previewList: [] };
+    }
+    if (originKind !== ORIGIN_KINDS.HUMAN_OWNER) {
+      throw createRelayError(
+        "CONTEXT_REF_FORBIDDEN",
+        "context_refs are strictly restricted to human_owner messages"
+      );
+    }
+    if (contextRefs.length > MAX_CONTEXT_REFS) {
+      throw createRelayError(
+        "CONTEXT_REF_INVALID",
+        `At most ${MAX_CONTEXT_REFS} context_refs are allowed per message`
+      );
+    }
+
+    const pinnedFileIds = [];
+    const attachmentsToAttach = [];
+    const attachedFileIdSet = new Set();
+    const previewList = [];
+    const structuredSections = []; // { header: string, body: string } so coordinates are NEVER chopped by 8 KiB cap!
+
+    const cachedConvsById = new Map(
+      (this.#cachedEnrichedDir?.conversations ?? []).map((c) => [c.entity_id, c])
+    );
+    const cachedBoardsById = new Map(
+      (this.#cachedEnrichedDir?.boards ?? []).map((b) => [b.entity_id, b])
+    );
+    let ringSummariesById = null;
+    const getRingSummary = (eid) => {
+      if (!ringSummariesById) {
+        const ownerEnt = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+        ringSummariesById = new Map(this.#pool.listEntitySummaries({ ownerEntity: ownerEnt }).map((s) => [s.entity_id, s]));
+      }
+      return ringSummariesById.get(eid) ?? null;
+    };
+
+    const pinAndTrackFile = (fileId, { requireTransferScope = false } = {}) => {
+      const f = this.#uploadedFiles.get(String(fileId));
+      if (!f) return null;
+      if (requireTransferScope && normalizeUploadScope(f.scope) !== "transfer") return null;
+      const now = Date.now();
+      f.lastUsedMs = now;
+      f.pinUntilMs = Math.max(f.pinUntilMs ?? 0, now + LOCAL_DELIVERY_PIN_MS);
+      this.#pool.ringStore.touchUploadCacheEntry(f.file_id, f.lastUsedMs, f.pinUntilMs);
+      if (!attachedFileIdSet.has(f.file_id)) {
+        attachedFileIdSet.add(f.file_id);
+        this.#pinUpload(f.file_id);
+        pinnedFileIds.push(f.file_id);
+        attachmentsToAttach.push({
+          file_id: f.file_id,
+          name: f.name,
+          mime_type: f.mime_type,
+          bytes: f.bytes,
+          sha256: f.sha256,
+          filePath: f.filePath,
+        });
+      }
+      return f;
+    };
+
+    try {
+      for (const rawRef of contextRefs) {
+        if (!rawRef || typeof rawRef !== "object" || Array.isArray(rawRef)) continue;
+        const kind = String(rawRef.kind ?? "").trim().toLowerCase();
+
+        if (kind === "transfer") {
+          const refFiles = [];
+          const refNotes = [];
+          const explicitFileIds = Array.isArray(rawRef.file_ids) ? rawRef.file_ids : [];
+          const explicitMsgIds = Array.isArray(rawRef.message_ids) ? rawRef.message_ids : [];
+
+          for (const fid of explicitFileIds) {
+            const f = pinAndTrackFile(fid, { requireTransferScope: true });
+            if (f) refFiles.push(f);
+          }
+
+          for (const mid of explicitMsgIds) {
+            const msg = this.#pool.getMessageById(String(mid));
+            if (!msg) continue;
+            // Strictly scope transfer message_ids to owner:transfer so arbitrary conversations cannot be leaked
+            const isTransferMsg =
+              msg.logical_entity === TRANSFER_ENTITY_ID ||
+              msg.target_entity === TRANSFER_ENTITY_ID ||
+              msg.payload?.op === "owner_transfer" ||
+              msg.payload?.meta?.conversation_entity === TRANSFER_ENTITY_ID;
+            if (!isTransferMsg) continue;
+            const bodyText = typeof msg.payload?.body === "string" ? msg.payload.body.trim() : "";
+            if (bodyText) {
+              refNotes.push(truncateUtf8Bytes(bodyText, 1200, "…"));
+            }
+            const msgAtts = Array.isArray(msg.payload?.meta?.attachments) ? msg.payload.meta.attachments : [];
+            for (const att of msgAtts) {
+              if (!att?.file_id) continue;
+              const f = pinAndTrackFile(att.file_id);
+              if (f && !refFiles.some((x) => x.file_id === f.file_id)) {
+                refFiles.push(f);
+              }
+            }
+          }
+
+          if (refFiles.length === 0 && refNotes.length === 0 && Number(rawRef.recent_count) > 0) {
+            const count = Math.max(1, Math.min(5, Math.floor(Number(rawRef.recent_count))));
+            const recentTransfers = [...this.#uploadedFiles.values()]
+              .filter((f) => normalizeUploadScope(f.scope) === "transfer")
+              .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))
+              .slice(0, count);
+            for (const rf of recentTransfers) {
+              const pinned = pinAndTrackFile(rf.file_id);
+              if (pinned) refFiles.push(pinned);
+            }
+          }
+
+          const label = typeof rawRef.label === "string" && rawRef.label.trim() ? rawRef.label.trim().slice(0, 80) : "";
+          const headerLine = `【引用：文件传输助手${label ? ` · ${label}` : ""}】`;
+          const bodyLines = [];
+          if (refFiles.length > 0) {
+            refFiles.forEach((f, idx) => {
+              if (targetIsRemote) {
+                bodyLines.push(`${idx + 1}. ${f.name} (${f.bytes} B, mime=${f.mime_type}, sha256=${f.sha256}) [已随跨机附件直传]`);
+              } else {
+                bodyLines.push(`${idx + 1}. ${f.name} (${f.bytes} B, mime=${f.mime_type}, sha256=${f.sha256})\n   本地路径：${f.filePath}`);
+              }
+            });
+          }
+          if (refNotes.length > 0) {
+            bodyLines.push("备忘摘录：");
+            refNotes.forEach((n, idx) => bodyLines.push(`- [${idx + 1}] ${n}`));
+          }
+          if (refFiles.length === 0 && refNotes.length === 0) {
+            bodyLines.push("（引用指向文件传输助手，当前未匹配到有效文件或文本）");
+          }
+          structuredSections.push({
+            header: headerLine,
+            body: truncateUtf8Bytes(bodyLines.join("\n"), MAX_CONTEXT_REF_ITEM_BYTES - Buffer.byteLength(headerLine, "utf8") - 8, "\n…（已截断）"),
+          });
+          previewList.push({
+            kind: "transfer",
+            entity_id: TRANSFER_ENTITY_ID,
+            label: label || "文件传输助手",
+            file_ids: refFiles.map((f) => f.file_id),
+            files: refFiles.map((f) => ({
+              file_id: f.file_id,
+              name: f.name,
+              bytes: f.bytes,
+              mime_type: f.mime_type,
+              preview_url: `/api/v1/files/${f.file_id}`,
+            })),
+            note_count: refNotes.length,
+          });
+          continue;
+        }
+
+        if (kind === "board" || (kind === "conversation" && typeof rawRef.entity_id === "string" && rawRef.entity_id.trim().startsWith("board:"))) {
+          const rawEid = typeof rawRef.entity_id === "string" ? rawRef.entity_id.trim() : "";
+          const bMatch = /^board:([^:]+):(.+)$/.exec(rawEid);
+          const machineId = (typeof rawRef.machine_id === "string" && rawRef.machine_id.trim()) || bMatch?.[1] || this.#pool.machineId;
+          const boardId = (typeof rawRef.board_id === "string" && rawRef.board_id.trim()) || bMatch?.[2] || (typeof rawRef.conversation_id === "string" ? rawRef.conversation_id.trim() : "");
+          if (!boardId) {
+            throw createRelayError("CONTEXT_REF_INVALID", "board context_ref requires board:<machine>:<board_id>");
+          }
+          const entityId = `board:${machineId}:${boardId}`;
+          const knownBoard = cachedBoardsById.get(entityId);
+          const title = cleanConversationTitle(rawRef.title || knownBoard?.title || boardId);
+          const headerBlock = [
+            `【引用交流板：${title}】`,
+            `基础坐标：machine_id=${machineId} | host=board | board_id=${boardId} | title=${title}`,
+          ].join("\n");
+          structuredSections.push({
+            header: headerBlock,
+            body: "（交流板坐标指路：可使用 communication_board(action=\"read\", board={machine_id, board_id}) 读取完整帖文）",
+          });
+          previewList.push({
+            kind: "board",
+            entity_id: entityId,
+            machine_id: machineId,
+            host: "board",
+            board_id: boardId,
+            title,
+            label: typeof rawRef.label === "string" && rawRef.label.trim() ? rawRef.label.trim() : title,
+          });
+          continue;
+        }
+
+        if (kind === "conversation") {
+          let entityId = typeof rawRef.entity_id === "string" ? rawRef.entity_id.trim() : "";
+          let machineId = typeof rawRef.machine_id === "string" ? rawRef.machine_id.trim() : "";
+          let host = typeof rawRef.host === "string" ? rawRef.host.trim() : "";
+          let conversationId = typeof rawRef.conversation_id === "string" ? rawRef.conversation_id.trim() : "";
+
+          if (entityId.startsWith("conv:")) {
+            const parts = entityId.split(":");
+            if (parts.length >= 4) {
+              if (!machineId) machineId = parts[1];
+              if (!host) host = parts[2];
+              if (!conversationId) conversationId = parts.slice(3).join(":");
+            }
+          }
+          host = host ? normalizeMetadataHost(host) : "";
+          if (!machineId) machineId = this.#pool.machineId;
+          if (!entityId && machineId && host && conversationId) {
+            entityId = `conv:${machineId}:${host}:${conversationId}`;
+          }
+          // Enforce strict single-conversation isolation: reject aggregate/system entities like P_owner, owner:inbox, L_catlink_rpc
+          if (!entityId || !entityId.startsWith("conv:") || !conversationId) {
+            throw createRelayError(
+              "CONTEXT_REF_INVALID",
+              "conversation context_ref must target a concrete conv:<machine>:<host>:<conversation_id> entity"
+            );
+          }
+
+          const known = entityId ? cachedConvsById.get(entityId) : null;
+          const ringFallback = !known && entityId ? getRingSummary(entityId) : null;
+          const isLocalConv = machineId === this.#pool.machineId;
+          const metaEntry = isLocalConv && conversationId ? this.#metadataBridge?.lookup(host || null, conversationId) ?? null : null;
+          if (!host) host = known?.host || metaEntry?.host || "antigravity";
+
+          const rawWorkspace =
+            (typeof rawRef.workspace === "string" && rawRef.workspace.trim()) ||
+            known?.workspace ||
+            metaEntry?.workspace_label ||
+            extractWorkspaceLabel(metaEntry?.workspace) ||
+            "";
+          const workspace = extractWorkspaceLabel(rawWorkspace) || rawWorkspace || "(未标注)";
+
+          const ringSenderTitle =
+            ringFallback?.last_message?.sender_display?.title &&
+            ringFallback.last_message.sender_display.title !== "主人"
+              ? ringFallback.last_message.sender_display.title
+              : "";
+          const rawTitle =
+            (typeof rawRef.title === "string" && rawRef.title.trim()) ||
+            known?.title ||
+            metaEntry?.title ||
+            ringSenderTitle ||
+            "";
+          const title =
+            rawTitle && !looksLikeRawConversationId(rawTitle, conversationId)
+              ? cleanConversationTitle(rawTitle)
+              : buildFriendlyFallbackTitle({
+                  host,
+                  workspaceLabel: workspace === "(未标注)" ? null : workspace,
+                  conversationId,
+                });
+
+          const rawRounds = rawRef.recent_rounds !== undefined ? Number(rawRef.recent_rounds) : 0;
+          const recentRounds = Number.isFinite(rawRounds) ? Math.max(0, Math.min(5, Math.floor(rawRounds))) : 0;
+          const explicitMsgIds = Array.isArray(rawRef.message_ids) ? rawRef.message_ids : [];
+
+          // ALWAYS include all 5 Owner-mandated coordinates (`machine_id`, `host`, `conversation_id`, `workspace`, `title`)
+          const headerBlock = [
+            `【引用对话：${title}】`,
+            `基础坐标：machine_id=${machineId} | host=${host} | conversation_id=${conversationId} | workspace=${workspace} | title=${title}`,
+          ].join("\n");
+
+          const ownerEntityForRef = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+          let excerptText = "";
+          if (explicitMsgIds.length > 0 && entityId) {
+            const pickedLines = [];
+            for (const mid of explicitMsgIds.slice(0, 10)) {
+              const msg = this.#pool.getMessageById(String(mid));
+              if (!msg) continue;
+              // Match via logical_entity (covers owner_outbound assistant replies routed over P_owner!) and never match raw P_owner target_entity
+              const msgLogical = msg.logical_entity || msg.payload?.meta?.conversation_entity || null;
+              const matchesEntity =
+                msgLogical === entityId || (msg.target_entity !== ownerEntityForRef && msg.target_entity === entityId);
+              if (!matchesEntity) continue;
+              const who = msg.origin_kind === ORIGIN_KINDS.HUMAN_OWNER ? "主人" : msg.payload?.sender_display?.title || "助手";
+              const bodyStr = typeof msg.payload?.body === "string" ? msg.payload.body.trim() : "";
+              if (bodyStr) pickedLines.push(`${who}：${truncateUtf8Bytes(bodyStr, 800, "…")}`);
+            }
+            if (pickedLines.length > 0) {
+              excerptText = `指定消息摘录：\n${pickedLines.join("\n")}`;
+            }
+          }
+
+          if (!excerptText && recentRounds > 0) {
+            if (isLocalConv && this.#metadataBridge?.readRecentRounds && conversationId) {
+              const readRes = await this.#metadataBridge
+                .readRecentRounds({
+                  host,
+                  conversationId,
+                  rounds: recentRounds,
+                  maxBytes: 3200,
+                })
+                .catch(() => null);
+              if (readRes?.excerpt) {
+                excerptText = `近 ${recentRounds} 轮摘录：\n${readRes.excerpt}`;
+              }
+            }
+            if (!excerptText && entityId) {
+              // Fallback to local CatLink ringStore messages (also covers remote `training` conversations cached locally)
+              const recentRows = this.#pool.queryMessages({
+                targetEntity: entityId,
+                matchLogicalEntity: true,
+                excludeSystemControl: true,
+                includeStates: false,
+                limit: recentRounds * 2,
+                order: "asc",
+                latest: true,
+              });
+              const lines = recentRows
+                .map((r) => {
+                  const who = r.origin_kind === ORIGIN_KINDS.HUMAN_OWNER ? "主人" : r.payload?.sender_display?.title || "助手";
+                  const b = typeof r.payload?.body === "string" ? r.payload.body.trim() : "";
+                  return b ? `${who}：${truncateUtf8Bytes(b, 600, "…")}` : "";
+                })
+                .filter(Boolean);
+              if (lines.length > 0) {
+                excerptText = `近 ${recentRounds} 轮摘录：\n${lines.join("\n")}`;
+              }
+            }
+          }
+
+          const bodyText = excerptText
+            ? truncateUtf8Bytes(
+                excerptText,
+                Math.max(256, MAX_CONTEXT_REF_ITEM_BYTES - Buffer.byteLength(headerBlock, "utf8") - 16),
+                "\n…（单条引用已按 4 KiB 上限截断）"
+              )
+            : "（纯坐标指路：如需深查该对话更多原文或跨机联动，可按以上完整坐标直接调用 communication-core 或 memory-store）";
+
+          structuredSections.push({ header: headerBlock, body: bodyText });
+          previewList.push({
+            kind: "conversation",
+            entity_id: entityId,
+            machine_id: machineId,
+            host,
+            conversation_id: conversationId,
+            workspace,
+            title,
+            recent_rounds: recentRounds,
+            label: typeof rawRef.label === "string" && rawRef.label.trim() ? rawRef.label.trim() : title,
+            has_excerpt: Boolean(excerptText),
+          });
+          continue;
+        }
+
+        throw createRelayError("CONTEXT_REF_INVALID", `Unsupported context_ref kind: ${kind || "(empty)"}`);
+      }
+    } catch (err) {
+      for (const fid of pinnedFileIds) this.#unpinUpload(fid);
+      throw err;
+    }
+
+    // Reserve ALL section headers (with complete 5-dimension coordinates!) FIRST, then divide remaining 8 KiB budget fairly across excerpts!
+    let promptBlock = "";
+    if (structuredSections.length > 0) {
+      const separatorOverhead = (structuredSections.length - 1) * 2 + structuredSections.length * 2;
+      const totalHeaderBytes = structuredSections.reduce((acc, s) => acc + Buffer.byteLength(s.header, "utf8"), 0);
+      const remainingBodyBudget = Math.max(0, MAX_CONTEXT_REFS_TOTAL_BYTES - totalHeaderBytes - separatorOverhead);
+      const perBodyCap = Math.floor(remainingBodyBudget / structuredSections.length);
+      const rendered = structuredSections.map((s) => {
+        if (!s.body || perBodyCap < 48) return s.header;
+        const bodyBytes = Buffer.byteLength(s.body, "utf8");
+        const finalBody =
+          bodyBytes <= perBodyCap
+            ? s.body
+            : truncateUtf8Bytes(s.body, perBodyCap, "\n…（总上下文按 8 KiB 均衡截断，所有坐标完整保留）");
+        return `${s.header}\n${finalBody}`;
+      });
+      promptBlock = rendered.join("\n\n");
+    }
+
+    return { promptBlock, attachmentsToAttach, pinnedFileIds, previewList };
   }
 
   handleClientWsUpgrade(req, socket, head, { source = "local_http" } = {}) {
@@ -2453,7 +3341,9 @@ export class LocalAppGateway {
         body: {
           ok: true,
           service: "cloud-relay-app-gateway",
-          version: "1.2",
+          version: "1.3",
+          peer_id: this.#pool.peerId,
+          machine_id: this.#pool.machineId,
           epoch: this.#pool.epoch,
         },
       };
@@ -2499,6 +3389,26 @@ export class LocalAppGateway {
 
     if (upperMethod === "GET" && pathname === "/api/v1/directory") {
       const forceRefresh = getParam("refresh") === "1" || getParam("refresh") === "true";
+      let dirData;
+      if (!forceRefresh && !this.#cachedEnrichedDir && this.#bgDirRefreshPromise) {
+        // Coalesce cold-start request onto the already-running startup warm-up instead of double-fetching!
+        await this.#bgDirRefreshPromise.catch(() => {});
+      }
+      if (!forceRefresh && this.#cachedEnrichedDir) {
+        // Fast warm-cache path (<5ms): overlay fresh local SQLite summaries/prefs immediately,
+        // and refresh core/metadata asynchronously in the background if stale.
+        dirData = this.#overlayFreshSummariesOnDirectory(this.#cachedEnrichedDir);
+        if (Date.now() - this.#cachedEnrichedDirAt >= this.#dirCacheFreshMs) {
+          void this.#refreshDirectoryInBackground().catch(() => {});
+        }
+      } else {
+        dirData = await this.#buildEnrichedDirectory({ forceRefresh });
+        // Best-effort warm board members cache in background after cold/forced build
+        if (this.#coreBridge?.queryBoardMembers && dirData.boards.length > 0 && !this.#closed) {
+          void this.#refreshDirectoryInBackground().catch(() => {});
+        }
+      }
+      this.#directoryServedCount += 1;
       const {
         ownerEntity,
         summaries,
@@ -2508,7 +3418,7 @@ export class LocalAppGateway {
         recent,
         boards,
         workspaces,
-      } = await this.#buildEnrichedDirectory({ forceRefresh });
+      } = dirData;
 
       const inboxSum = summaryById.get("owner:inbox");
       const inboxPref = prefById.get("owner:inbox");
@@ -2525,6 +3435,25 @@ export class LocalAppGateway {
           pinned: inboxPref ? inboxPref.pinned : true,
           last_message: inboxSum?.last_message ?? null,
           last_activity_ms: inboxSum?.last_created_at_ms ?? null,
+        },
+      ];
+
+      const transferSum = summaryById.get(TRANSFER_ENTITY_ID);
+      const transferPref = prefById.get(TRANSFER_ENTITY_ID);
+      const transfer = [
+        {
+          entity_id: TRANSFER_ENTITY_ID,
+          kind: "transfer",
+          source: "transfer",
+          source_kind: "transfer",
+          title: "文件传输助手",
+          note: "手机↔电脑双向极速互传文件、图片与备忘，512 MiB 独立空间",
+          unread_count: transferSum?.unread_count ?? 0,
+          read_cursor_seq: transferPref?.read_cursor_seq ?? transferSum?.read_cursor_seq ?? 0,
+          muted: transferPref?.muted ?? false,
+          pinned: transferPref ? transferPref.pinned : true,
+          last_message: transferSum?.last_message ?? null,
+          last_activity_ms: transferSum?.last_created_at_ms ?? null,
         },
       ];
 
@@ -2560,11 +3489,13 @@ export class LocalAppGateway {
           ok: true,
           data: {
             owner_peer_id: ownerEntity,
+            bridge_peer_id: this.#pool.peerId,
             local_machine_id: this.#pool.machineId,
             updated_at_ms: Date.now(),
             workspaces,
             sections: {
               inbox,
+              transfer,
               boards,
               conversations,
               recent,
@@ -2588,7 +3519,9 @@ export class LocalAppGateway {
       const searchBodyFlag = getParam("search_body") === "1" || getParam("search_body") === "true";
       const limit = Math.max(1, Math.min(100, Number(getParam("limit") ?? 30) || 30));
 
-      const dir = await this.#buildEnrichedDirectory({ forceRefresh: false });
+      const dir = this.#cachedEnrichedDir
+        ? this.#overlayFreshSummariesOnDirectory(this.#cachedEnrichedDir)
+        : await this.#buildEnrichedDirectory({ forceRefresh: false });
       const candidates = new Map();
       const upsertCandidate = (raw, extraSnippet = null) => {
         if (!raw?.entity_id) return;
@@ -2943,10 +3876,17 @@ export class LocalAppGateway {
     }
 
     if (upperMethod === "GET" && pathname === "/api/v1/storage/stats") {
-      const [uploadStats, bundleCacheStats] = await Promise.all([
+      const [uploadStats, transferStats, bundleCacheStats] = await Promise.all([
         getDirectoryBytes(this.#uploadRoot),
+        getDirectoryBytes(this.#transferRoot),
         getDirectoryBytes(this.#bundleCacheRoot),
       ]);
+      let uploadTracked = 0;
+      let transferTracked = 0;
+      for (const item of this.#uploadedFiles.values()) {
+        if (normalizeUploadScope(item.scope) === "transfer") transferTracked += 1;
+        else uploadTracked += 1;
+      }
       return {
         status: 200,
         body: {
@@ -2956,7 +3896,12 @@ export class LocalAppGateway {
             uploads_cache: {
               ...uploadStats,
               budget_bytes: this.#uploadCacheBudgetBytes,
-              tracked_items: this.#uploadedFiles.size,
+              tracked_items: uploadTracked,
+            },
+            transfer_store: {
+              ...transferStats,
+              budget_bytes: this.#transferBudgetBytes,
+              tracked_items: transferTracked,
             },
             bundle_preview_cache: {
               ...bundleCacheStats,
@@ -2972,7 +3917,9 @@ export class LocalAppGateway {
       let clearedBytes = 0;
       const pinnedPaths = new Set();
 
+      // Strictly preserve scope === "transfer" files & transferRoot — clear-cache NEVER wipes File Transfer Assistant!
       for (const [fid, item] of [...this.#uploadedFiles.entries()]) {
+        if (normalizeUploadScope(item.scope) === "transfer") continue;
         if ((this.#pinnedUploadCounts.get(fid) ?? 0) > 0) {
           pinnedPaths.add(
             process.platform === "win32" ? path.resolve(item.filePath).toLowerCase() : path.resolve(item.filePath)
@@ -2985,12 +3932,19 @@ export class LocalAppGateway {
         await fs.unlink(item.filePath).catch(() => {});
       }
 
-      // Sweep any remaining untracked files on disk inside uploadRoot
+      // Sweep any remaining untracked files on disk inside uploadRoot (never touches transferRoot or live/inflight uploads!)
+      const liveUploadPaths = new Set(pinnedPaths);
+      for (const item of this.#uploadedFiles.values()) {
+        if (normalizeUploadScope(item.scope) !== "transfer") {
+          liveUploadPaths.add(this.#normPath(item.filePath));
+        }
+      }
       const diskUploads = await fs.readdir(this.#uploadRoot, { withFileTypes: true }).catch(() => []);
       for (const ent of diskUploads) {
         const full = path.join(this.#uploadRoot, ent.name);
-        const norm = process.platform === "win32" ? path.resolve(full).toLowerCase() : path.resolve(full);
-        if (pinnedPaths.has(norm)) continue;
+        const norm = this.#normPath(full);
+        if (liveUploadPaths.has(norm) || this.#activeTempPaths.has(norm)) continue;
+        if (this.#activeUploads > 0 && ent.name.includes(".tmp.")) continue;
         const st = await fs.stat(full).catch(() => null);
         if (st?.isFile()) clearedBytes += st.size;
         await fs.rm(full, { recursive: true, force: true }).catch(() => {});
@@ -2999,9 +3953,7 @@ export class LocalAppGateway {
       const pinnedDirs = new Set();
       for (const [key, item] of [...this.#bundleCacheMeta.entries()]) {
         if ((this.#pinnedBundleCounts.get(key) ?? 0) > 0) {
-          pinnedDirs.add(
-            process.platform === "win32" ? path.resolve(item.dir).toLowerCase() : path.resolve(item.dir)
-          );
+          pinnedDirs.add(this.#normPath(item.dir));
           continue;
         }
         clearedBytes += item.bytes;
@@ -3010,17 +3962,416 @@ export class LocalAppGateway {
         await fs.rm(item.dir, { recursive: true, force: true }).catch(() => {});
       }
 
+      const liveBundleDirs = new Set(pinnedDirs);
+      for (const item of this.#bundleCacheMeta.values()) {
+        liveBundleDirs.add(this.#normPath(item.dir));
+      }
       const diskBundles = await fs.readdir(this.#bundleCacheRoot, { withFileTypes: true }).catch(() => []);
       for (const ent of diskBundles) {
         const full = path.join(this.#bundleCacheRoot, ent.name);
-        const norm = process.platform === "win32" ? path.resolve(full).toLowerCase() : path.resolve(full);
-        if (pinnedDirs.has(norm)) continue;
+        const norm = this.#normPath(full);
+        if (liveBundleDirs.has(norm)) continue;
+        if (this.#inflightBundleDownloads.size > 0 && (ent.name.includes(".tmp.") || ent.name.endsWith(".v2"))) continue;
         const dirInfo = ent.isDirectory() ? await getDirectoryBytes(full) : { bytes: (await fs.stat(full).catch(() => null))?.size ?? 0 };
         clearedBytes += dirInfo.bytes;
         await fs.rm(full, { recursive: true, force: true }).catch(() => {});
       }
 
       return { status: 200, body: { ok: true, data: { cleared_bytes: clearedBytes } } };
+    }
+
+    if (upperMethod === "GET" && pathname === "/api/v1/transfer/items") {
+      const limit = Math.max(1, Math.min(200, Number(getParam("limit") ?? 50) || 50));
+      const transferMessages = this.#pool.queryMessages({
+        targetEntity: TRANSFER_ENTITY_ID,
+        matchLogicalEntity: true,
+        excludeSystemControl: true,
+        includeStates: false,
+        limit: Math.min(200, limit * 2),
+        order: "desc",
+        latest: true,
+      });
+
+      const msgByFileId = new Map();
+      const textItems = [];
+      for (const m of transferMessages) {
+        const atts = Array.isArray(m.payload?.meta?.attachments) ? m.payload.meta.attachments : [];
+        for (const a of atts) {
+          if (a?.file_id && !msgByFileId.has(a.file_id)) {
+            msgByFileId.set(a.file_id, m);
+          }
+        }
+        const bodyStr = typeof m.payload?.body === "string" ? m.payload.body.trim() : "";
+        if (atts.length === 0 && bodyStr) {
+          const firstLine = bodyStr.split(/\r?\n/)[0].trim().slice(0, 60);
+          textItems.push({
+            item_id: m.msg_id,
+            msg_id: m.msg_id,
+            kind: "text",
+            name: firstLine || "文本备忘",
+            body_preview: bodyStr.slice(0, 200),
+            created_at_ms: m.created_at_ms,
+            from_machine: m.from_machine || this.#pool.machineId,
+          });
+        }
+      }
+
+      const fileItems = [];
+      let usedBytes = 0;
+      for (const f of this.#uploadedFiles.values()) {
+        if (normalizeUploadScope(f.scope) !== "transfer") continue;
+        usedBytes += f.bytes;
+        const linkedMsg = msgByFileId.get(f.file_id);
+        fileItems.push({
+          item_id: f.file_id,
+          ...(linkedMsg ? { msg_id: linkedMsg.msg_id } : {}),
+          file_id: f.file_id,
+          kind: classifyTransferItemKind(f.mime_type),
+          name: f.name,
+          bytes: f.bytes,
+          mime_type: f.mime_type,
+          sha256: f.sha256,
+          scope: "transfer",
+          preview_url: `/api/v1/files/${f.file_id}`,
+          created_at_ms: f.created_at_ms,
+          from_machine: linkedMsg?.from_machine || this.#pool.machineId,
+        });
+      }
+
+      const combined = [...fileItems, ...textItems]
+        .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))
+        .slice(0, limit);
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            items: combined,
+            files: fileItems.sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0)).slice(0, limit),
+            total: fileItems.length + textItems.length,
+            used_bytes: usedBytes,
+            budget_bytes: this.#transferBudgetBytes,
+          },
+        },
+      };
+    }
+
+    const deleteTransferMatch = /^\/api\/v1\/transfer\/files\/([a-zA-Z0-9_-]{8,64})$/.exec(pathname);
+    if (upperMethod === "DELETE" && deleteTransferMatch) {
+      const fileId = deleteTransferMatch[1];
+      const meta = this.#uploadedFiles.get(fileId);
+      if (!meta || normalizeUploadScope(meta.scope) !== "transfer") {
+        return {
+          status: 404,
+          body: {
+            ok: false,
+            error_code: "TRANSFER_FILE_NOT_FOUND",
+            error_message: `Transfer file not found: ${fileId}`,
+          },
+        };
+      }
+      if ((this.#pinnedUploadCounts.get(fileId) ?? 0) > 0) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error_code: "FILE_IN_USE",
+            error_message: `Transfer file ${fileId} is currently in use`,
+          },
+        };
+      }
+      this.#uploadedFiles.delete(fileId);
+      this.#pool.ringStore.deleteUploadCacheEntry(fileId);
+      await fs.unlink(meta.filePath).catch(() => {});
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            deleted: true,
+            file_id: fileId,
+            freed_bytes: meta.bytes,
+          },
+        },
+      };
+    }
+
+    if (upperMethod === "POST" && pathname === "/api/v1/files/import-bundle") {
+      const payload = body ?? {};
+      const bundleId = typeof payload.bundle_id === "string" ? payload.bundle_id.trim() : "";
+      const plainSha = typeof payload.plain_sha256 === "string" ? payload.plain_sha256.trim().toLowerCase() : "";
+      const rawBundleSha =
+        typeof payload.bundle_sha256 === "string" && payload.bundle_sha256.trim()
+          ? payload.bundle_sha256.trim().toLowerCase()
+          : typeof payload.sha256 === "string" && payload.sha256.trim()
+            ? payload.sha256.trim().toLowerCase()
+            : null;
+      if (!bundleId || !SHA256_HEX_RE.test(plainSha)) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error_code: "IMPORT_BUNDLE_INVALID",
+            error_message: "bundle_id and valid 64-hex plain_sha256 are required",
+          },
+        };
+      }
+      if (rawBundleSha && !SHA256_HEX_RE.test(rawBundleSha)) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error_code: "IMPORT_BUNDLE_INVALID",
+            error_message: "bundle_sha256 / sha256 must be a valid 64-hex string when provided",
+          },
+        };
+      }
+      if (this.#activeUploads >= MAX_CONCURRENT_UPLOADS) {
+        return {
+          status: 429,
+          body: { ok: false, error_code: "UPLOAD_BUSY", error_message: "Too many concurrent uploads" },
+        };
+      }
+
+      const scope = normalizeUploadScope(payload.scope);
+      const targetRoot = scope === "transfer" ? this.#transferRoot : this.#uploadRoot;
+      const safeName = sanitizeSafeFileName(payload.name ?? "mobile-upload.bin", "mobile-upload.bin");
+      const explicitMime =
+        typeof payload.mime_type === "string" && payload.mime_type.trim()
+          ? payload.mime_type.trim()
+          : typeof payload.mime === "string" && payload.mime.trim()
+            ? payload.mime.trim()
+            : null;
+      const preferredNodeId = typeof payload.node_id === "string" && payload.node_id.trim() ? payload.node_id.trim() : null;
+      const declaredTotalBytes = Number(payload.total_bytes);
+      const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+
+      const fileId = `f_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
+      const tmpCbinPath = path.join(
+        this.#bundleWorkDir,
+        `imp_${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.cbin`
+      );
+      const tmpPlainPath = path.join(
+        targetRoot,
+        `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`
+      );
+      const normTmpCbin = this.#normPath(tmpCbinPath);
+      const normTmpPlain = this.#normPath(tmpPlainPath);
+
+      this.#activeUploads += 1;
+      this.#activeTempPaths.add(normTmpCbin);
+      this.#activeTempPaths.add(normTmpPlain);
+      try {
+        await fs.mkdir(this.#bundleWorkDir, { recursive: true });
+        await fs.mkdir(targetRoot, { recursive: true });
+
+        // Download first without releasing; only fire 0x25 BUNDLE_RELEASE_ACK after decrypt & SHA-256 commit succeed!
+        const dlRes = await this.#pool.downloadBundle({
+          bundleId,
+          outFilePath: tmpCbinPath,
+          preferredNodeId,
+          expectedSha256: rawBundleSha,
+          totalBytes: Number.isFinite(declaredTotalBytes) && declaredTotalBytes > 0 ? declaredTotalBytes : null,
+          releaseAfterDownload: false,
+        });
+
+        const key32 = this.#pool.deriveEntityKey(ownerEntity);
+        const decRes = await decryptCbinV1ToFile({
+          inputPath: tmpCbinPath,
+          outputPath: tmpPlainPath,
+          key32,
+          bundleId,
+          expectedPlainSha256: plainSha,
+          maxPlainBytes: this.#maxUploadBytes,
+        });
+
+        const stored = await this.#commitStoredFile({
+          fileId,
+          safeName,
+          tmpPath: tmpPlainPath,
+          bytes: decRes.plainBytes,
+          sha256: decRes.plainSha256,
+          explicitMime,
+          scope,
+        });
+
+        // Immediately release cloud bundle via 0x25 so cloud relay disk drops back to 0!
+        const released = this.#pool.releaseBundle({ bundleId, nodeId: dlRes.nodeId });
+
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              ...stored,
+              bundle_released: released,
+              source_node_id: dlRes.nodeId,
+            },
+          },
+        };
+      } catch (err) {
+        await fs.unlink(tmpPlainPath).catch(() => {});
+        throw err;
+      } finally {
+        this.#activeUploads -= 1;
+        this.#activeTempPaths.delete(normTmpCbin);
+        this.#activeTempPaths.delete(normTmpPlain);
+        await fs.unlink(tmpCbinPath).catch(() => {});
+      }
+    }
+
+    const exportBundleMatch = /^\/api\/v1\/files\/([a-zA-Z0-9_-]{8,64})\/export-bundle$/.exec(pathname);
+    if (upperMethod === "POST" && exportBundleMatch) {
+      const fileId = exportBundleMatch[1];
+      const meta = this.#uploadedFiles.get(fileId);
+      if (!meta) {
+        return {
+          status: 404,
+          body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `File not found or evicted: ${fileId}` },
+        };
+      }
+      if (this.#activeExports >= MAX_CONCURRENT_EXPORTS) {
+        return {
+          status: 429,
+          body: { ok: false, error_code: "EXPORT_BUSY", error_message: "Too many concurrent file exports" },
+        };
+      }
+      const payload = body ?? {};
+      const forceBundle = Boolean(payload.force_bundle);
+      const requestedInlineMax =
+        payload.inline_max_bytes !== undefined ? Number(payload.inline_max_bytes) : DEFAULT_EXPORT_INLINE_MAX_BYTES;
+      const inlineMaxBytes = Number.isFinite(requestedInlineMax)
+        ? Math.max(0, Math.min(DEFAULT_EXPORT_INLINE_MAX_BYTES, Math.floor(requestedInlineMax)))
+        : DEFAULT_EXPORT_INLINE_MAX_BYTES;
+
+      meta.lastUsedMs = Date.now();
+      this.#pool.ringStore.touchUploadCacheEntry(fileId, meta.lastUsedMs, meta.pinUntilMs ?? 0);
+      this.#activeExports += 1;
+      this.#pinUpload(fileId);
+      try {
+        const st = await fs.stat(meta.filePath).catch(() => null);
+        if (!st || !st.isFile()) {
+          return {
+            status: 404,
+            body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `File missing on disk: ${fileId}` },
+          };
+        }
+
+        // Fast 1-RTT inline path for files <= 1.2 MiB
+        if (!forceBundle && st.size <= inlineMaxBytes) {
+          const rawBuf = await fs.readFile(meta.filePath);
+          const ext = path.extname(meta.name).toLowerCase();
+          let outBuf = rawBuf;
+          let encoding = "raw";
+          if (!ALREADY_COMPRESSED_EXTS.has(ext) && rawBuf.length >= 1024) {
+            const gz = await gzipAsync(rawBuf, { level: 6 });
+            if (gz.length < rawBuf.length) {
+              outBuf = gz;
+              encoding = "gzip";
+            }
+          }
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                mode: "inline",
+                encoding,
+                data_b64: outBuf.toString("base64"),
+                bytes: rawBuf.length,
+                plain_bytes: rawBuf.length,
+                plain_sha256: meta.sha256,
+                mime_type: meta.mime_type,
+                mime: meta.mime_type,
+                name: meta.name,
+                file_id: meta.file_id,
+              },
+            },
+          };
+        }
+
+        // Streaming CBIN-V1 cloud bundle path for large files (>1.2 MiB or force_bundle=true)
+        if (this.#pool.getAuthenticatedNodeIds().length === 0) {
+          return {
+            status: 503,
+            body: {
+              ok: false,
+              error_code: "NO_ACTIVE_CLOUD_NODES",
+              error_message: "No authenticated cloud relay node available for bundle export",
+            },
+          };
+        }
+        const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+        // On authenticated remote 5G RPC, always bind expected_receivers to the verified callerPeerId so 0x25 matches Rust session.peer_id!
+        const verifiedCallerPeer =
+          source === "remote_rpc" && typeof context?.callerPeerId === "string" && context.callerPeerId.trim()
+            ? context.callerPeerId.trim()
+            : "";
+        const receiverPeer =
+          verifiedCallerPeer ||
+          (typeof payload.receiver_peer === "string" && payload.receiver_peer.trim()) ||
+          "P_owner_android";
+        const preferredNodeId =
+          typeof payload.node_id === "string" && payload.node_id.trim() ? payload.node_id.trim() : null;
+        const bundleId = `cbin_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
+        const tmpCbinPath = path.join(
+          this.#bundleWorkDir,
+          `exp_${bundleId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.cbin`
+        );
+        const normTmpCbin = this.#normPath(tmpCbinPath);
+        this.#activeTempPaths.add(normTmpCbin);
+        try {
+          await fs.mkdir(this.#bundleWorkDir, { recursive: true });
+          const key32 = this.#pool.deriveEntityKey(ownerEntity);
+          const enc = await encryptFileToCbinV1({
+            inputPath: meta.filePath,
+            outputPath: tmpCbinPath,
+            key32,
+            bundleId,
+            maxPlainBytes: this.#maxUploadBytes,
+          });
+          const uploaded = await this.#pool.uploadBundle({
+            bundlePath: tmpCbinPath,
+            bundleSha256: enc.bundleSha256,
+            totalBytes: enc.totalBytes,
+            bundleId,
+            targetEntity: ownerEntity,
+            expectedReceivers: [receiverPeer],
+            preferredNodeId,
+            ttlSec: this.#catlinkBundleTtlSec,
+          });
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                mode: "bundle",
+                format: "cbin-v1",
+                bundle_id: uploaded.bundle_id,
+                node_id: uploaded.node_id,
+                total_bytes: uploaded.total_bytes,
+                plain_bytes: enc.plainBytes,
+                bundle_sha256: uploaded.bundle_sha256,
+                sha256: uploaded.bundle_sha256,
+                plain_sha256: enc.plainSha256,
+                chunk_plain_size: enc.chunkPlainSize,
+                expected_receiver: receiverPeer,
+                mime_type: meta.mime_type,
+                mime: meta.mime_type,
+                name: meta.name,
+                file_id: meta.file_id,
+              },
+            },
+          };
+        } finally {
+          this.#activeTempPaths.delete(normTmpCbin);
+          await fs.unlink(tmpCbinPath).catch(() => {});
+        }
+      } finally {
+        this.#activeExports -= 1;
+        this.#unpinUpload(fileId);
+      }
     }
 
     if (upperMethod === "GET" && pathname === "/api/v1/pairing/qr") {
@@ -3051,6 +4402,36 @@ export class LocalAppGateway {
       return { status: 200, body: { ok: true, data: pairData } };
     }
 
+    const boardMembersMatch = /^\/api\/v1\/boards\/([^/]+)\/([^/]+)\/members$/.exec(pathname);
+    if (upperMethod === "GET" && boardMembersMatch) {
+      if (!this.#coreBridge) {
+        return {
+          status: 503,
+          body: { ok: false, error_code: "CORE_BRIDGE_UNAVAILABLE", error_message: "Core bridge not configured" },
+        };
+      }
+      const machineId = safeDecodeURIComponent(boardMembersMatch[1]);
+      const boardId = safeDecodeURIComponent(boardMembersMatch[2]);
+      const forceRefresh = getParam("refresh") === "1" || getParam("refresh") === "true";
+      const res = await this.#coreBridge.queryBoardMembers({ machineId, boardId, forceRefresh });
+      const convById = new Map((this.#cachedEnrichedDir?.conversations ?? []).map((c) => [c.entity_id, c]));
+      const members = this.#enrichBoardMemberList(res.members, convById);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            board_id: res.board_id,
+            host_machine_id: res.host_machine_id,
+            status: res.status ?? "active",
+            members,
+            items: members,
+            total: members.length,
+          },
+        },
+      };
+    }
+
     const boardPostsMatch = /^\/api\/v1\/boards\/([^/]+)\/([^/]+)\/posts$/.exec(pathname);
     if (boardPostsMatch) {
       if (!this.#coreBridge) {
@@ -3069,6 +4450,7 @@ export class LocalAppGateway {
       }
       if (upperMethod === "POST") {
         const payload = body ?? {};
+        const effectiveOrigin = payload.origin_kind ?? ORIGIN_KINDS.HUMAN_OWNER;
         const files = [];
         const pinnedIds = [];
         if (Array.isArray(payload.file_ids)) {
@@ -3090,18 +4472,62 @@ export class LocalAppGateway {
             files.push({ path: f.filePath, name: f.name });
           }
         }
+        let ctxResolved = { promptBlock: "", attachmentsToAttach: [], pinnedFileIds: [], previewList: [] };
+        let stageResult = { stagedFiles: [], skippedNotes: [], cleanup: async () => {} };
         try {
+          if (Array.isArray(payload.context_refs) && payload.context_refs.length > 0) {
+            ctxResolved = await this.#resolveContextRefs({
+              contextRefs: payload.context_refs,
+              targetIsRemote: machineId !== this.#pool.machineId,
+              originKind: effectiveOrigin,
+            });
+            for (const att of ctxResolved.attachmentsToAttach) {
+              if (!files.some((x) => x.path === att.filePath)) {
+                files.push({ path: att.filePath, name: att.name, bytes: att.bytes });
+              }
+            }
+          }
+          stageResult = await this.#stageFilesForCoreUpload(
+            files.map((f) => ({ filePath: f.path, name: f.name, bytes: f.bytes })),
+            { isRemote: machineId !== this.#pool.machineId }
+          );
+          const normalizedMentions = await this.#normalizeBoardMentions({
+            machineId,
+            boardId,
+            mentions: Array.isArray(payload.mentions) ? payload.mentions : [],
+          });
+          const rawBody = String(payload.body ?? "");
+          const extraNotes =
+            stageResult.skippedNotes.length > 0
+              ? `\n\n【附件直传提示】\n${stageResult.skippedNotes.map((n) => `- ${n}`).join("\n")}`
+              : "";
+          const finalBody = ctxResolved.promptBlock
+            ? `${rawBody}${rawBody ? "\n\n" : ""}${ctxResolved.promptBlock}${extraNotes}`
+            : `${rawBody}${extraNotes}`;
           const res = await this.#coreBridge.postBoardMessage({
             machineId,
             boardId,
-            body: String(payload.body ?? ""),
-            mentions: Array.isArray(payload.mentions) ? payload.mentions : [],
-            files,
+            body: finalBody,
+            mentions: normalizedMentions,
+            files: stageResult.stagedFiles.map((f) => ({ path: f.filePath, name: f.name })),
             clientPostId: payload.client_post_id ?? null,
           });
-          return { status: 200, body: { ok: true, data: res } };
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                ...res,
+                ...(ctxResolved.previewList.length > 0
+                  ? { context_refs: ctxResolved.previewList, context_refs_preview: ctxResolved.previewList }
+                  : {}),
+              },
+            },
+          };
         } finally {
+          await stageResult.cleanup();
           for (const fid of pinnedIds) this.#unpinUpload(fid);
+          for (const fid of ctxResolved.pinnedFileIds) this.#unpinUpload(fid);
         }
       }
     }
@@ -3140,7 +4566,10 @@ export class LocalAppGateway {
               op: "board_post",
               body: p.body || "",
               recipients: [requestedEntity],
-              meta: p.attachments?.length ? { attachments: p.attachments } : {},
+              meta: {
+                ...(p.attachments?.length ? { attachments: p.attachments } : {}),
+                ...(Array.isArray(p.mentions) && p.mentions.length > 0 ? { mentions: p.mentions } : {}),
+              },
               sender_display: {
                 title: p.author_title,
                 host: p.author_host,
@@ -3188,8 +4617,11 @@ export class LocalAppGateway {
       const formattedMessages = rows.map((r) => {
         const displayTarget =
           isInboxQuery
-            ? r.target_entity
-            : r.payload?.op === "owner_outbound" && r.logical_entity
+            ? r.target_entity === ownerEntity
+              ? "owner:inbox"
+              : r.target_entity
+            : (r.payload?.op === "owner_outbound" || r.payload?.op === "owner_transfer" || r.logical_entity === TRANSFER_ENTITY_ID) &&
+                r.logical_entity
               ? r.logical_entity
               : r.target_entity;
         return formatCleanMessage({ ...r, target_entity: displayTarget });
@@ -3256,6 +4688,7 @@ export class LocalAppGateway {
           const abs = path.resolve(f.filePath);
           const allowedRoots = [
             this.#uploadRoot,
+            this.#transferRoot,
             this.#bundleWorkDir,
             os.tmpdir(),
             ...(this.#allowedStagedRoots ?? []),
@@ -3322,18 +4755,61 @@ export class LocalAppGateway {
         }
       }
 
+      let ctxResolved = { promptBlock: "", attachmentsToAttach: [], pinnedFileIds: [], previewList: [] };
       try {
-        // Transparent routing for board:<machine>:<boardId> via POST /api/v1/messages
+        const effectiveOriginKind = payload.origin_kind ?? ORIGIN_KINDS.HUMAN_OWNER;
         const boardMatch = /^board:([^:]+):(.+)$/.exec(targetEntity);
-        if (boardMatch && this.#coreBridge) {
-          const boardPostRes = await this.#coreBridge.postBoardMessage({
-            machineId: boardMatch[1],
-            boardId: boardMatch[2],
-            body: typeof payload.body === "string" ? payload.body : "",
-            mentions: Array.isArray(payload.mentions) ? payload.mentions : [],
-            files: resolvedFiles.map((f) => ({ path: f.filePath, name: f.name })),
-            clientPostId: payload.dedupe_key ?? null,
+        const targetMachineFromEntity = boardMatch
+          ? boardMatch[1]
+          : targetEntity.startsWith("conv:")
+            ? targetEntity.split(":")[1] || this.#pool.machineId
+            : payload.core_target?.machine_id || this.#pool.machineId;
+        const targetIsRemote = Boolean(targetMachineFromEntity && targetMachineFromEntity !== this.#pool.machineId);
+
+        if (Array.isArray(payload.context_refs) && payload.context_refs.length > 0) {
+          ctxResolved = await this.#resolveContextRefs({
+            contextRefs: payload.context_refs,
+            targetIsRemote,
+            originKind: effectiveOriginKind,
           });
+        }
+
+        // Transparent routing for board:<machine>:<boardId> via POST /api/v1/messages
+        if (boardMatch && this.#coreBridge) {
+          const boardFiles = resolvedFiles.map((f) => ({ filePath: f.filePath, name: f.name, bytes: f.bytes }));
+          for (const att of ctxResolved.attachmentsToAttach) {
+            if (!boardFiles.some((x) => x.filePath === att.filePath)) {
+              boardFiles.push({ filePath: att.filePath, name: att.name, bytes: att.bytes });
+            }
+          }
+          const boardStage = await this.#stageFilesForCoreUpload(boardFiles, { isRemote: targetIsRemote });
+          let boardPostRes;
+          try {
+            const normalizedMentions = await this.#normalizeBoardMentions({
+              machineId: boardMatch[1],
+              boardId: boardMatch[2],
+              mentions: Array.isArray(payload.mentions) ? payload.mentions : [],
+            });
+            const rawBoardBody = typeof payload.body === "string" ? payload.body : "";
+            const extraNotes =
+              boardStage.skippedNotes.length > 0
+                ? `\n\n【附件直传提示】\n${boardStage.skippedNotes.map((n) => `- ${n}`).join("\n")}`
+                : "";
+            const boardBodyWithCtx = ctxResolved.promptBlock
+              ? `${rawBoardBody}${rawBoardBody ? "\n\n" : ""}${ctxResolved.promptBlock}${extraNotes}`
+              : `${rawBoardBody}${extraNotes}`;
+            boardPostRes = await this.#coreBridge.postBoardMessage({
+              machineId: boardMatch[1],
+              boardId: boardMatch[2],
+              body: boardBodyWithCtx,
+              mentions: normalizedMentions,
+              files: boardStage.stagedFiles.map((f) => ({ path: f.filePath, name: f.name })),
+              clientPostId: payload.dedupe_key ?? null,
+            });
+          } finally {
+            await boardStage.cleanup();
+          }
+          const rawBoardBody = typeof payload.body === "string" ? payload.body : "";
           const floor = Number(boardPostRes?.post?.seq ?? boardPostRes?.seq ?? 0);
           const cleanBoardMsg = formatCleanMessage({
             msg_id: boardPostRes?.post?.post_id ?? `board_${boardMatch[2]}_${floor || Date.now()}`,
@@ -3347,9 +4823,14 @@ export class LocalAppGateway {
             floor_number: floor || null,
             payload: {
               op: "board_post",
-              body: typeof payload.body === "string" ? payload.body : "",
+              body: rawBoardBody,
               recipients: [targetEntity],
-              meta: attachmentMetaList.length > 0 ? { attachments: attachmentMetaList } : {},
+              meta: {
+                ...(attachmentMetaList.length > 0 ? { attachments: attachmentMetaList } : {}),
+                ...(ctxResolved.previewList.length > 0
+                  ? { context_refs: ctxResolved.previewList, context_refs_preview: ctxResolved.previewList }
+                  : {}),
+              },
               sender_display: payload.sender_display ?? {
                 title: "主人",
                 host: "catlink",
@@ -3368,21 +4849,43 @@ export class LocalAppGateway {
           };
         }
 
+        const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+        const isTransferTarget = targetEntity === TRANSFER_ENTITY_ID;
+        const isLocalConvTarget = targetEntity.startsWith(`conv:${this.#pool.machineId}:`);
+        const wireTargetEntity = isTransferTarget ? ownerEntity : targetEntity;
+
+        // Optimization: Local desktop -> local Agent AND owner:transfer sends with file_id-backed attachments
+        // skip redundant unreleased cloud bundle uploads! Mobile 5G pulls any file_id on demand via /export-bundle + 0x25 instant release.
+        const allFilesHaveIds = resolvedFiles.length > 0 && attachmentMetaList.length === resolvedFiles.length;
+        const skipRedundantCloudUpload =
+          allFilesHaveIds &&
+          !payload.force_cloud_bundle &&
+          ((source === "local_http" && isLocalConvTarget) || isTransferTarget);
+
         let bundleRef = payload.bundle_ref ?? null;
-        if (resolvedFiles.length > 0 && this.#pool.getAuthenticatedNodeIds().length > 0) {
-          const uploaded = await this.#pool.uploadBundle({
-            files: resolvedFiles.map((f) => ({ name: f.name, filePath: f.filePath })),
-            workDir: this.#bundleWorkDir,
-            targetEntity,
-            expectedReceivers: Array.isArray(payload.expected_receivers) ? payload.expected_receivers : [],
-          });
-          bundleRef = {
-            bundle_id: uploaded.bundle_id,
-            bundle_sha256: uploaded.bundle_sha256,
-            total_bytes: uploaded.total_bytes,
-            node_id: uploaded.node_id,
-            entries: uploaded.entries,
-          };
+        if (
+          resolvedFiles.length > 0 &&
+          !skipRedundantCloudUpload &&
+          this.#pool.getAuthenticatedNodeIds().length > 0
+        ) {
+          try {
+            const uploaded = await this.#pool.uploadBundle({
+              files: resolvedFiles.map((f) => ({ name: f.name, filePath: f.filePath })),
+              workDir: this.#bundleWorkDir,
+              targetEntity: wireTargetEntity,
+              expectedReceivers: Array.isArray(payload.expected_receivers) ? payload.expected_receivers : [],
+              ttlSec: this.#catlinkBundleTtlSec,
+            });
+            bundleRef = {
+              bundle_id: uploaded.bundle_id,
+              bundle_sha256: uploaded.bundle_sha256,
+              total_bytes: uploaded.total_bytes,
+              node_id: uploaded.node_id,
+              entries: uploaded.entries,
+            };
+          } catch (uploadErr) {
+            if (!isTransferTarget) throw uploadErr;
+          }
         }
 
         // Resolve CatLink in_reply_to quote context from local ringStore (safe across both local & core replies)
@@ -3404,52 +4907,59 @@ export class LocalAppGateway {
         }
 
         const plainPayload = {
-          op: payload.op ?? "message",
+          op: payload.op ?? (isTransferTarget ? "owner_transfer" : "message"),
           source: payload.source ?? this.#pool.peerId,
           recipients: Array.isArray(payload.recipients) ? payload.recipients : [targetEntity],
           in_reply_to: payload.in_reply_to ?? null,
           body: typeof payload.body === "string" ? payload.body : "",
           meta: {
             ...(payload.meta && typeof payload.meta === "object" ? payload.meta : {}),
+            ...(isTransferTarget ? { conversation_entity: TRANSFER_ENTITY_ID } : {}),
             ...(attachmentMetaList.length > 0 ? { attachments: attachmentMetaList } : {}),
             ...(replyPreview ? { reply_preview: replyPreview } : {}),
+            ...(ctxResolved.previewList.length > 0
+              ? { context_refs: ctxResolved.previewList, context_refs_preview: ctxResolved.previewList }
+              : {}),
           },
           bundle_ref: bundleRef,
           sender_display: payload.sender_display ?? {
-            title: this.#pool.peerId,
+            title: isTransferTarget ? "主人" : this.#pool.peerId,
             host: "cloud_app",
             machine_id: this.#pool.machineId,
           },
         };
 
-        const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
-        const resolvedLogicalEntity = targetEntity === ownerEntity ? "owner:inbox" : null;
+        const resolvedLogicalEntity = isTransferTarget
+          ? TRANSFER_ENTITY_ID
+          : targetEntity === ownerEntity
+            ? "owner:inbox"
+            : null;
 
         let sent;
         if (this.#pool.getAuthenticatedNodeIds().length > 0) {
           sent = await this.#pool.sendMessage({
-            targetEntity,
+            targetEntity: wireTargetEntity,
             logicalEntity: resolvedLogicalEntity,
             payload: plainPayload,
-            originKind: payload.origin_kind ?? ORIGIN_KINDS.HUMAN_OWNER,
+            originKind: effectiveOriginKind,
             dedupeKey: payload.dedupe_key,
             msgId: payload.msg_id,
           });
-        } else if (this.#coreBridge && (payload.core_target || targetEntity.startsWith("conv:"))) {
+        } else if (isTransferTarget || (this.#coreBridge && (payload.core_target || targetEntity.startsWith("conv:")))) {
           sent = this.#pool.storeLocalMessage({
-            targetEntity,
+            targetEntity: wireTargetEntity,
             logicalEntity: resolvedLogicalEntity,
             payload: plainPayload,
-            originKind: payload.origin_kind ?? ORIGIN_KINDS.HUMAN_OWNER,
+            originKind: effectiveOriginKind,
             dedupeKey: payload.dedupe_key,
             msgId: payload.msg_id,
           });
         } else {
           sent = await this.#pool.sendMessage({
-            targetEntity,
+            targetEntity: wireTargetEntity,
             logicalEntity: resolvedLogicalEntity,
             payload: plainPayload,
-            originKind: payload.origin_kind ?? ORIGIN_KINDS.HUMAN_OWNER,
+            originKind: effectiveOriginKind,
             dedupeKey: payload.dedupe_key,
             msgId: payload.msg_id,
           });
@@ -3471,15 +4981,33 @@ export class LocalAppGateway {
             }
           }
           if (coreTarget) {
-            const textForCore =
+            const rawCoreAttachments = [...resolvedFiles];
+            // For remote conversations, pass transfer ref files via communication-core attachment_refs (staged into uploadRoot & size-checked!)
+            if (targetIsRemote) {
+              for (const att of ctxResolved.attachmentsToAttach) {
+                if (!rawCoreAttachments.some((x) => x.filePath === att.filePath)) {
+                  rawCoreAttachments.push(att);
+                }
+              }
+            }
+            const coreStage = targetIsRemote
+              ? await this.#stageFilesForCoreUpload(rawCoreAttachments, { isRemote: true })
+              : { stagedFiles: rawCoreAttachments, skippedNotes: [], cleanup: async () => {} };
+            let textForCore =
               replyPreview && replyPreview.excerpt && !plainPayload.body.startsWith("> ")
                 ? `> 引用 ${replyPreview.sender}：${replyPreview.excerpt}\n\n${plainPayload.body}`
                 : plainPayload.body;
+            if (ctxResolved.promptBlock) {
+              textForCore = `${textForCore}${textForCore ? "\n\n" : ""}${ctxResolved.promptBlock}`;
+            }
+            if (coreStage.skippedNotes.length > 0) {
+              textForCore = `${textForCore}${textForCore ? "\n\n" : ""}【跨机附件直传提示】\n${coreStage.skippedNotes.map((n) => `- ${n}`).join("\n")}`;
+            }
             try {
               coreReceipt = await this.#coreBridge.sendToConversation({
                 target: coreTarget,
                 text: textForCore,
-                attachments: resolvedFiles,
+                attachments: coreStage.stagedFiles,
                 inReplyTo: payload.core_in_reply_to ?? null,
                 dedupeKey: sent.dedupe_key,
               });
@@ -3503,6 +5031,8 @@ export class LocalAppGateway {
                 text: sendErr?.message ?? "发送失败",
               });
               throw sendErr;
+            } finally {
+              await coreStage.cleanup();
             }
             const deliveryStatus = coreReceipt?.message?.delivery_status ?? coreReceipt?.delivery?.status;
             const coreMessageId = coreReceipt?.message?.message_id ?? null;
@@ -3595,6 +5125,7 @@ export class LocalAppGateway {
         };
       } finally {
         for (const pId of pinnedIds) this.#unpinUpload(pId);
+        for (const pId of ctxResolved.pinnedFileIds) this.#unpinUpload(pId);
       }
     }
 
@@ -3847,8 +5378,11 @@ export class LocalAppGateway {
     const origin = req.headers.origin;
     if (isAllowedLocalCorsOrigin(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
-      res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, Range");
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, Range"
+      );
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
     }
     if (method === "OPTIONS") {
       res.writeHead(204);
@@ -3872,7 +5406,7 @@ export class LocalAppGateway {
     }
 
     // Binary streaming endpoints (upload + preview/download with Range)
-    if (method === "POST" && pathname === "/api/v1/files/upload") {
+    if (method === "POST" && (pathname === "/api/v1/files/upload" || pathname === "/api/v1/uploads")) {
       const token = extractBearerToken(req, urlObj, { allowQueryToken: false });
       if (!timingSafeTokenEqual(token, this.#authToken)) {
         writeJson(res, 401, { ok: false, error_code: "UNAUTHORIZED", error_message: "Missing or invalid Bearer token" });
@@ -3890,16 +5424,21 @@ export class LocalAppGateway {
           req.headers["x-filename"] ?? req.headers["x-file-name"] ?? ""
         );
         const filename = urlObj.searchParams.get("filename") || headerFilename || "upload.bin";
+        const uploadScope = normalizeUploadScope(
+          urlObj.searchParams.get("scope") ?? req.headers["x-catlink-scope"] ?? "upload"
+        );
         let stored;
         if (contentType.toLowerCase().includes("multipart/form-data")) {
           const rawBuf = await readRawBodyBounded(req, this.#maxUploadBytes + 64 * 1024);
           const parsed = parseMultipartSingleFile(rawBuf, contentType);
           stored = await this.#storeUploadedBuffer(parsed.data, parsed.filename, {
             explicitMime: explicitHeaderMime || parsed.contentType || null,
+            scope: uploadScope,
           });
         } else {
           stored = await this.#storeUploadedStream(req, filename, {
             explicitMime: explicitHeaderMime || contentType || null,
+            scope: uploadScope,
           });
         }
         writeJson(res, 200, { ok: true, data: stored });
@@ -3985,6 +5524,13 @@ export class LocalAppGateway {
     this.#closed = true;
 
     this.#closingPromise = (async () => {
+      try {
+        this.#closeController.abort();
+      } catch {}
+      this.#cachedEnrichedDir = null;
+      this.#bgDirRefreshPromise = null;
+      this.#activeTempPaths.clear();
+
       for (const ac of [...this.#activeDeliveryTrackers]) {
         try {
           ac.abort();

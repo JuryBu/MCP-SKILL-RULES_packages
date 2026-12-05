@@ -10,7 +10,7 @@
 - **鉴权方式**：除 `GET /api/v1/health` 外，所有 HTTP 与 WebSocket 请求均强制校验本地 Bearer Token（常量时间比对 `crypto.timingSafeEqual`）：
   - **HTTP**：请求头携带 `Authorization: Bearer <auth_token>`。
   - **WebSocket**（`/api/v1/ws`）：请求头携带 `Authorization: Bearer <auth_token>`，或浏览器端原生 WebSocket 使用查询参数 `?token=<auth_token>`。
-- **CORS 策略**：按 `new URL(origin)` 严格解析 `hostname` 白名单（仅放行 `127.0.0.1`、`localhost`、`[::1]`、`tauri.localhost` 及 `tauri://localhost`，阻断 `localhost.evil.com` 等前缀绕过）放行 `GET, POST, PUT, OPTIONS`。
+- **CORS 策略**：按 `new URL(origin)` 严格解析 `hostname` 白名单（仅放行 `127.0.0.1`、`localhost`、`[::1]`、`tauri.localhost` 及 `tauri://localhost`，阻断 `localhost.evil.com` 等前缀绕过）放行 `GET, POST, PUT, DELETE, OPTIONS`（含 `X-CatLink-Scope` 头）。
 - **请求体上限**：HTTP JSON Body 上限 `2 MiB`；单条 WebSocket 帧上限 `2 MiB`。
 - **通用响应封装**：
   - 成功：`{ "ok": true, "data": ... }`
@@ -91,7 +91,7 @@
 ### 3.1 健康检查与状态监控
 
 - **`GET /api/v1/health`**（免鉴权）
-  - 响应 `200 OK`：`{ "ok": true, "service": "cloud-relay-app-gateway", "version": "1.2", "epoch": 3 }`
+  - 响应 `200 OK`：`{ "ok": true, "service": "cloud-relay-app-gateway", "version": "1.3", "peer_id": "P_dev_bridge", "machine_id": "development", "epoch": 3 }`
 
 - **`GET /api/v1/status`**（需鉴权）
   - 响应 `200 OK`：返回本机 `peer_id`、`machine_id`、`role`、`epoch`、`subscribed_entities`、全部已连接云节点实时指标（`ewma_rtt_ms`、`last_rtt_ms`、`ewma_upload_bps`、`free_bytes`、`high_bandwidth`、`state`、`failures`、`success_count`）以及本地 7 天环形库统计（`envelopes`、`totalBytes`、`stateTracks`、`tombstones`）。
@@ -218,6 +218,7 @@
 | `profile_sync` | `{ sync_version, updated_at_ms, profile }` | 跨端个人配置（备注名、头像、个人通讯录、通知偏好与外观设置）同步更新 |
 | `read_sync` | `{ entity_id, read_cursor_seq, muted, pinned, updated_at_ms }` | 跨端已读游标单调推进 |
 | `conversation_pref_updated` | `{ entity_id, read_cursor_seq, muted, pinned, updated_at_ms }` | 跨端静音或置顶偏好更新 |
+| `directory_updated` | `{ updated_at_ms, conversation_count, board_count, workspaces }` | 后台异步目录刷新发现会话/交流板/工作区变化时推送 |
 | `pong` | 顶层字段 `{ type: "pong", ts_ms }`（无 `data` 包装） | 响应客户端 JSON `ping` |
 | `subscribed` | 顶层字段 `{ type: "subscribed", entities: string[] }`（无 `data` 包装） | 确认客户端按逻辑主体过滤订阅 |
 
@@ -298,5 +299,36 @@
 - 当目标 `conv:...` 产生实际出站回复时，自动把该会话活跃追踪器推进至 Stage 5 `done` 并清空输入中状态；同一目标会话的快速连发经 per-target FIFO 链严格保序。
 
 ### 7.5 语音 MIME 白名单与回复引用上下文链
+- 支持 `.webm` / `.weba` / `.ogg` / `.opus` / `.wav` / `.mp3` / `.m4a` / `.aac` 安全语音流式上传与 `inline` 播放（保留 `audio/webm` 不误判视频，仍严格拦截伪造 `.svg`/`.bin`）。
+- `POST /api/v1/messages` 传入 `in_reply_to` 时自动从本地环形库解析原信，生成 `meta.reply_preview` 并向核心目标对话注入简洁引用行。
+
+---
+
+## 8. v1.3 增量扩展规范（文件传输助手、跨窗口引用、5G 流式大附件与目录提速）
+
+### 8.1 内置「文件传输助手」（`owner:transfer`）与 512 MiB 独立持久存储
+- **`GET /api/v1/directory`**：内置 `sections.transfer: [{ entity_id: "owner:transfer", kind: "transfer", title: "文件传输助手", pinned: true, ... }]`；消息经云端 `P_owner` 跨端同步（`logical_entity = "owner:transfer"`, `op = "owner_transfer"`），**绝不计入 `owner:inbox` 未读或触发 `owner_notification`**。
+- **双路由上传与独立空间**：`POST /api/v1/files/upload` 与兼容别名 `POST /api/v1/uploads` 均支持 `?scope=transfer` 或请求头 `X-CatLink-Scope: transfer`，落盘至独立 `transfer/` 目录（默认 **512 MiB** 独立配额），**`POST /api/v1/storage/clear-cache` 永不删除 `transfer/`**。
+- **`GET /api/v1/storage/stats`**：新增 `transfer_store: { bytes, files, budget_bytes, tracked_items }`（与 `uploads_cache` 独立计数）。
+- **`GET /api/v1/transfer/items?limit=50`** 与 **`DELETE /api/v1/transfer/files/:file_id`**（均纳入 5G RPC 白名单）：列出传输助手文件与文本备忘并支持精确删除（流式传输中返回 `409 FILE_IN_USE`）。
+
+### 8.2 跨窗口引用 `context_refs[]` 与交流板真实成员 `@`
+- **严格鉴权**：`POST /api/v1/messages` 与 `POST /api/v1/boards/:machineId/:boardId/posts` 接受 `context_refs[]`（最多 6 条），**仅允许 `origin_kind === "human_owner"`**，非主人来源返 `403 CONTEXT_REF_FORBIDDEN`。
+- **两类引用形态**：
+  - `{ kind: "transfer", file_ids?, message_ids?, recent_count?, label? }`：本机目标 Agent 在正文附本地绝对路径 + 字节数 + SHA-256 便于原生 `read_file`；跨机目标 Agent 自动走 `communication-core` `attachment_refs` 直传；`message_ids` 严格限定仅归属 `owner:transfer`。
+  - `{ kind: "conversation", entity_id?, machine_id?, host?, conversation_id?, workspace?, title?, recent_rounds?: 0..5, message_ids? }`：无论 `recent_rounds=0`（纯坐标指路卡）或 `1..5`（通过 `memory-store` `read_fast(prepareCache=false)` 提取纯净问答并回退本地环形库），**每条必附完整 5 维基础坐标（`machine_id` / `host` / `conversation_id` / `workspace` / `title`）**；单条按 UTF-8 截断 `<= 4 KiB`，总注入块 `<= 8 KiB`，并存 `meta.context_refs_preview` 供前端折叠展示。
+- **`GET /api/v1/boards/:machineId/:boardId/members`**（纳入 5G RPC 白名单）：调用 `communication_board(action="query_members")` 并补全标题与在线态，同时缓存至目录 `sections.boards[].members`。
+
+### 8.3 5G 流式加密大附件（`CBIN-V1`）与云端 `0x25` 秒删（零改云端）
+- **`CBIN-V1` 格式**（跨端确定性黄金向量见 `docs/catlink-golden-vectors.json#cbin_v1`）：
+  - 密钥：`deriveEntityAeadKey(clusterSecret, "P_owner")`（32B）；
+  - 30B 固定头：`ASCII "CBIN\x01"`(5B) + `flags=0x00`(1B) + `UInt32BE chunk_plain_size`(4B, 默认 `262144`) + `UInt64BE plain_total_bytes`(8B, `1..64 MiB`) + `base_nonce`(12B)；
+  - 分块（`i = 0..N-1`）：`[4B UInt32BE cipher_len(=plain+16)][ChaCha20-Poly1305(key, nonce_i, plain, aad_i) || tag16]`，其中 `nonce_i` 为 `base_nonce` 末尾 4B（UInt32BE）异或 `i`，`aad_i` 为 UTF-8 `catlink-bin-v1|<bundle_id>|<i>|<isLast?"1":"0">`。
+- **`POST /api/v1/files/import-bundle`**（纳入 5G RPC 白名单）：手机流式 `0x20..0x22` 上云（`expected_receivers: [bridge_peer_id]`）后调此口传 `{ bundle_id, node_id?, name, mime?, scope?, total_bytes?, bundle_sha256|sha256?, plain_sha256 }`；网关流式拉回解密并核对 `plain_sha256` 落盘后，立即发 `0x25 BUNDLE_RELEASE_ACK` 秒删云包并返回标准 `file_id` 元数据。
+- **`POST /api/v1/files/:file_id/export-bundle`**（纳入 5G RPC 白名单）：手机 5G 按需拉取任意本机 `file_id`（含本机免冗余上云的历史图）；`<= 1.2 MiB` 走 1-RTT `mode: "inline"`（`raw`/`gzip` + base64）；大于则流式加密 `CBIN-V1` 经 `0x20..0x22` 上云（`expected_receivers: [receiver_peer || callerPeerId || "P_owner_android"]`，兜底 TTL `6 小时`）返回 `mode: "bundle"`，手机拉完回 `0x25` 秒删云包。
+- **本机直发免冗余上云**：桌面本机 `local_http` 发往本机 `conv:<localMachine>:...` 且带附件时，跳过冗余云端 `uploadBundle`（文件留存本机 `uploads/`/`transfer/`，手机端随时按需走 `export-bundle` 拉取绝不裂图）。
+
+### 8.4 目录异步提速（`< 20ms`）
+- 命中热缓存且未显式传 `?refresh=1` 时，`GET /api/v1/directory` 立即叠加本机 SQLite 实时未读/预览并返回（`< 20ms`），若缓存超过 `5s` 则在后台无阻塞刷新并在结构变化时推送 WS `directory_updated`。
 - `/api/v1/files/upload` 与 `/api/v1/files/:fileId` 完整支持 `audio/webm`、`audio/ogg`、`audio/wav`、`audio/mpeg`、`audio/mp4`、`audio/aac` 及 `.opus`/`.m4a`/`.weba`，保留显式安全音频 `Content-Type`/`X-Mime-Type`（`.webm` 录音保持 `audio/webm` 不误判为视频）；
 - `POST /api/v1/messages` 携带 CatLink `in_reply_to` 时自动检索原信摘要写入 `meta.reply_preview` 并在转发至交流核心时附纯净引用行，避免触发核心 `in_reply_to_mismatch`。

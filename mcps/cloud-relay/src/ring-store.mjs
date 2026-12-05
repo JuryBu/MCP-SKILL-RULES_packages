@@ -138,7 +138,8 @@ export class RelayRingStore {
         file_path TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL,
         last_used_ms INTEGER NOT NULL,
-        pin_until_ms INTEGER NOT NULL DEFAULT 0
+        pin_until_ms INTEGER NOT NULL DEFAULT 0,
+        scope TEXT NOT NULL DEFAULT 'upload'
       );
 
       CREATE INDEX IF NOT EXISTS idx_upload_cache_lru
@@ -175,6 +176,15 @@ export class RelayRingStore {
     }
     this.#db.exec(
       "CREATE INDEX IF NOT EXISTS idx_envelopes_logical_cursor ON envelopes (logical_entity, local_cursor_seq)"
+    );
+
+    // Safe migration for pre-v1.3 SQLite databases lacking upload_cache_entries.scope column.
+    const uploadCols = this.#db.prepare("PRAGMA table_info(upload_cache_entries)").all();
+    if (!uploadCols.some((c) => c.name === "scope")) {
+      this.#db.exec("ALTER TABLE upload_cache_entries ADD COLUMN scope TEXT NOT NULL DEFAULT 'upload'");
+    }
+    this.#db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_upload_cache_scope_lru ON upload_cache_entries (scope, last_used_ms ASC)"
     );
   }
 
@@ -259,8 +269,8 @@ export class RelayRingStore {
       `),
       upsertUploadEntry: this.#db.prepare(`
         INSERT INTO upload_cache_entries (
-          file_id, name, mime_type, bytes, sha256, file_path, created_at_ms, last_used_ms, pin_until_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          file_id, name, mime_type, bytes, sha256, file_path, created_at_ms, last_used_ms, pin_until_ms, scope
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_id) DO UPDATE SET
           name = excluded.name,
           mime_type = excluded.mime_type,
@@ -268,7 +278,8 @@ export class RelayRingStore {
           sha256 = excluded.sha256,
           file_path = excluded.file_path,
           last_used_ms = MAX(upload_cache_entries.last_used_ms, excluded.last_used_ms),
-          pin_until_ms = MAX(upload_cache_entries.pin_until_ms, excluded.pin_until_ms)
+          pin_until_ms = MAX(upload_cache_entries.pin_until_ms, excluded.pin_until_ms),
+          scope = excluded.scope
       `),
       getUploadEntry: this.#db.prepare("SELECT * FROM upload_cache_entries WHERE file_id = ?"),
       touchUploadEntry: this.#db.prepare(
@@ -276,7 +287,11 @@ export class RelayRingStore {
       ),
       deleteUploadEntry: this.#db.prepare("DELETE FROM upload_cache_entries WHERE file_id = ?"),
       listUploadEntries: this.#db.prepare("SELECT * FROM upload_cache_entries ORDER BY last_used_ms ASC"),
+      listUploadEntriesByScopeDesc: this.#db.prepare(
+        "SELECT * FROM upload_cache_entries WHERE scope = ? ORDER BY created_at_ms DESC LIMIT ?"
+      ),
       clearUploadEntries: this.#db.prepare("DELETE FROM upload_cache_entries"),
+      clearUploadEntriesByScope: this.#db.prepare("DELETE FROM upload_cache_entries WHERE scope = ?"),
       upsertBundleEntry: this.#db.prepare(`
         INSERT INTO bundle_cache_entries (cache_key, dir_path, bytes, last_used_ms)
         VALUES (?, ?, ?, ?)
@@ -461,6 +476,7 @@ export class RelayRingStore {
       envelope: JSON.parse(row.raw_envelope_json),
       localCursorSeq: Number(row.local_cursor_seq),
       bucketId: Number(row.bucket_id),
+      logicalEntity: row.logical_entity || null,
     };
   }
 
@@ -803,6 +819,7 @@ export class RelayRingStore {
 
   upsertUploadCacheEntry(entry) {
     this.#assertOpen();
+    const scope = entry.scope === "transfer" ? "transfer" : "upload";
     this.#stmts.upsertUploadEntry.run(
       entry.file_id,
       entry.name,
@@ -812,7 +829,8 @@ export class RelayRingStore {
       entry.filePath,
       Number(entry.created_at_ms ?? Date.now()),
       Number(entry.lastUsedMs ?? Date.now()),
-      Number(entry.pinUntilMs ?? 0)
+      Number(entry.pinUntilMs ?? 0),
+      scope
     );
   }
 
@@ -830,6 +848,7 @@ export class RelayRingStore {
       created_at_ms: Number(row.created_at_ms),
       lastUsedMs: Number(row.last_used_ms),
       pinUntilMs: Number(row.pin_until_ms ?? 0),
+      scope: row.scope === "transfer" ? "transfer" : "upload",
     };
   }
 
@@ -855,12 +874,37 @@ export class RelayRingStore {
       created_at_ms: Number(row.created_at_ms),
       lastUsedMs: Number(row.last_used_ms),
       pinUntilMs: Number(row.pin_until_ms ?? 0),
+      scope: row.scope === "transfer" ? "transfer" : "upload",
+    }));
+  }
+
+  listUploadCacheEntriesByScope(scope = "transfer", { limit = 50 } = {}) {
+    this.#assertOpen();
+    const normScope = scope === "transfer" ? "transfer" : "upload";
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 50));
+    return this.#stmts.listUploadEntriesByScopeDesc.all(normScope, safeLimit).map((row) => ({
+      file_id: row.file_id,
+      name: row.name,
+      mime_type: row.mime_type,
+      bytes: Number(row.bytes),
+      sha256: row.sha256,
+      filePath: row.file_path,
+      created_at_ms: Number(row.created_at_ms),
+      lastUsedMs: Number(row.last_used_ms),
+      pinUntilMs: Number(row.pin_until_ms ?? 0),
+      scope: row.scope === "transfer" ? "transfer" : "upload",
     }));
   }
 
   clearUploadCacheEntries() {
     this.#assertOpen();
     this.#stmts.clearUploadEntries.run();
+  }
+
+  clearUploadCacheEntriesByScope(scope = "upload") {
+    this.#assertOpen();
+    const normScope = scope === "transfer" ? "transfer" : "upload";
+    this.#stmts.clearUploadEntriesByScope.run(normScope);
   }
 
   upsertBundleCacheEntry(cacheKey, dirPath, bytes, lastUsedMs = Date.now()) {

@@ -94,7 +94,7 @@ export async function startCatLinkBridge(config) {
     throw createRelayError("CATLINK_BRIDGE_CLOUD_CONFIG_INVALID", "cloud_config with cluster_secret is required");
   }
 
-  const peerId = config.peer_id || "P_dev_bridge";
+  const peerId = config.peer_id || "P_dev_catlink_bridge";
   const machineId = config.machine_id || "development";
   const ownerEntity = config.owner_entity || CATLINK_OWNER_ENTITY;
   const rpcEntity = config.rpc_entity || CATLINK_RPC_ENTITY;
@@ -198,6 +198,7 @@ export async function startCatLinkBridge(config) {
       cluster_id: cloudCfg.manifest?.cluster_id || "catlink-cluster",
       epoch,
       machine_id: machineId,
+      bridge_peer_id: peerId,
       owner_entity: ownerEntity,
       rpc_entity: rpcEntity,
       sni,
@@ -218,6 +219,7 @@ export async function startCatLinkBridge(config) {
         auth_token: authToken,
         cluster_secret: cloudCfg.cluster_secret,
         owner_peer_id: ownerEntity,
+        bridge_peer_id: peerId,
         rpc_entity: rpcEntity,
         sni,
       },
@@ -231,6 +233,7 @@ export async function startCatLinkBridge(config) {
       auth_token: authToken,
       cluster_secret: cloudCfg.cluster_secret,
       owner_peer_id: ownerEntity,
+      bridge_peer_id: peerId,
       qr_text: importableJson,
       uri,
       payload,
@@ -245,10 +248,13 @@ export async function startCatLinkBridge(config) {
     port: Number(config.listen_port ?? 19800),
     bundleWorkDir: workDir,
     uploadRoot: config.upload_root ? path.resolve(config.upload_root) : path.join(workDir, "uploads"),
+    transferRoot: config.transfer_root ? path.resolve(config.transfer_root) : path.join(workDir, "transfer"),
     bundleCacheRoot: config.bundle_cache_root ? path.resolve(config.bundle_cache_root) : path.join(workDir, "preview-cache"),
     maxUploadBytes: Number(config.max_upload_bytes ?? 64 * 1024 * 1024),
     uploadCacheBudgetBytes: Number(config.upload_cache_budget_bytes ?? 128 * 1024 * 1024),
+    transferBudgetBytes: Number(config.transfer_budget_bytes ?? 512 * 1024 * 1024),
     bundleCacheBudgetBytes: Number(config.bundle_cache_budget_bytes ?? 128 * 1024 * 1024),
+    catlinkBundleTtlSec: Number(config.catlink_bundle_ttl_sec ?? 21_600),
     coreBridge,
     metadataBridge,
     pairingProvider,
@@ -368,6 +374,7 @@ export async function startCatLinkBridge(config) {
   const close = async () => {
     if (closed) return;
     closed = true;
+    coreBridge?.close?.();
     metadataBridge?.close();
     rpcResponder.stop();
     if (lanServer) {

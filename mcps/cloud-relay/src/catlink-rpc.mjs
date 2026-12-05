@@ -8,6 +8,7 @@ import {
   deriveEntityAeadKey,
   sha256Hex,
 } from "./crypto.mjs";
+import { buildCbinV1GoldenVector } from "./catlink-bin-crypto.mjs";
 
 const deflateAsync = promisify(zlib.deflate);
 const inflateAsync = promisify(zlib.inflate);
@@ -38,24 +39,48 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   if (internalOutbound && ["FILE_EMPTY", "FILE_TOO_LARGE", "ATTACHMENT_VERIFY_FAILED"].includes(code)) {
     return 422;
   }
-  if (code === "HTTP_BODY_TOO_LARGE" || code === "FILE_TOO_LARGE" || code === "PROFILE_TOO_LARGE") {
+  if (code === "HTTP_BODY_TOO_LARGE" || code === "FILE_TOO_LARGE" || code === "PROFILE_TOO_LARGE" || code === "CBIN_TOO_LARGE") {
     return 413;
   }
-  if (code === "UPLOAD_BUSY") {
+  if (code === "UPLOAD_BUSY" || code === "EXPORT_BUSY") {
     return 429;
+  }
+  if (code === "FILE_NOT_FOUND" || code === "TRANSFER_FILE_NOT_FOUND" || code === "BUNDLE_NOT_FOUND") {
+    return 404;
+  }
+  if (code === "FILE_IN_USE") {
+    return 409;
+  }
+  if (code === "CONTEXT_REF_FORBIDDEN") {
+    return 403;
+  }
+  if (code === "NO_ACTIVE_CLOUD_NODES") {
+    return 503;
   }
   if (
     code === "HTTP_JSON_INVALID" ||
     code === "URL_INVALID" ||
     code === "FILE_EMPTY" ||
     code === "PROFILE_INVALID" ||
+    code === "CBIN_INVALID" ||
+    code === "IMPORT_BUNDLE_INVALID" ||
+    code === "EXPORT_BUNDLE_INVALID" ||
+    code === "CONTEXT_REF_INVALID" ||
+    code === "BOARD_ID_REQUIRED" ||
     code === "MULTIPART_BOUNDARY_MISSING" ||
     code === "MULTIPART_BOUNDARY_INVALID" ||
     code === "MULTIPART_FILE_NOT_FOUND"
   ) {
     return 400;
   }
-  if (code === "ATTACHMENT_VERIFY_FAILED") {
+  if (
+    code === "ATTACHMENT_VERIFY_FAILED" ||
+    code === "CBIN_FORMAT_INVALID" ||
+    code === "CBIN_DECRYPT_FAILED" ||
+    code === "CBIN_SHA256_MISMATCH" ||
+    code === "BUNDLE_SHA256_MISMATCH" ||
+    code === "BUNDLE_SIZE_MISMATCH"
+  ) {
     return 422;
   }
   return 500;
@@ -225,11 +250,12 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/messages" ||
       pathname === "/api/v1/conversations/state" ||
       pathname === "/api/v1/profile/sync" ||
-      pathname === "/api/v1/storage/stats"
+      pathname === "/api/v1/storage/stats" ||
+      pathname === "/api/v1/transfer/items"
     ) {
       return true;
     }
-    if (/^\/api\/v1\/boards\/[^/]+\/[^/]+\/posts$/.test(pathname)) return true;
+    if (/^\/api\/v1\/boards\/[^/]+\/[^/]+\/(?:posts|members)$/.test(pathname)) return true;
     return false;
   }
 
@@ -243,13 +269,20 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/messages" ||
       pathname === "/api/v1/profile/sync" ||
       pathname === "/api/v1/sync" ||
-      pathname === "/api/v1/storage/clear-cache"
+      pathname === "/api/v1/storage/clear-cache" ||
+      pathname === "/api/v1/files/import-bundle"
     ) {
       return true;
     }
+    if (/^\/api\/v1\/files\/[a-zA-Z0-9_-]{8,64}\/export-bundle$/.test(pathname)) return true;
     if (/^\/api\/v1\/messages\/[^/]+\/state$/.test(pathname)) return true;
     if (/^\/api\/v1\/conversations\/[^/]+\/(?:read|mute)$/.test(pathname)) return true;
     if (/^\/api\/v1\/boards\/[^/]+\/[^/]+\/posts$/.test(pathname)) return true;
+    return false;
+  }
+
+  if (m === "DELETE") {
+    if (/^\/api\/v1\/transfer\/files\/[a-zA-Z0-9_-]{8,64}$/.test(pathname)) return true;
     return false;
   }
 
@@ -512,7 +545,7 @@ export class CatLinkRpcResponder {
             query,
             body: reqBody,
             authToken: this.#authToken,
-            context: { source: "remote_rpc" },
+            context: { source: "remote_rpc", callerPeerId: record.from_peer },
           });
         }
       }
@@ -528,9 +561,11 @@ export class CatLinkRpcResponder {
 
       let responseBody = rawJson;
       let encoding = "json";
-      if (Buffer.byteLength(rawJson, "utf8") >= RPC_COMPRESS_THRESHOLD_BYTES) {
+      const rawJsonBytes = Buffer.byteLength(rawJson, "utf8");
+      if (rawJsonBytes >= RPC_COMPRESS_THRESHOLD_BYTES) {
         const compressed = await deflateAsync(Buffer.from(rawJson, "utf8"), { level: 6 });
-        if (compressed.length < Buffer.byteLength(rawJson, "utf8")) {
+        const compressedBase64Bytes = Math.ceil(compressed.length / 3) * 4;
+        if (compressedBase64Bytes < rawJsonBytes) {
           responseBody = compressed.toString("base64");
           encoding = "deflate-base64";
         }
@@ -844,5 +879,6 @@ export function buildCrossPlatformGoldenVectors() {
       reply_entity: "P_owner",
       expected_token_proof_v2_hex: rpcProofV2Hex,
     },
+    cbin_v1: buildCbinV1GoldenVector({ clusterSecret, entity: targetEntity }),
   };
 }

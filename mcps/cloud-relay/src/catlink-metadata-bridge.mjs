@@ -629,4 +629,96 @@ export class MemoryStoreMetadataBridge {
       }
     }
   }
+
+  /**
+   * Reads the most recent N clean Q&A rounds (user + model/assistant only, zero tool noise)
+   * of a local conversation via memory-store `read_fast` (`prepareCache: false`) for `@` context refs.
+   * Bounded by strict timeout and byte budget; gracefully degrades to null if unavailable.
+   */
+  async readRecentRounds({ host, conversationId, rounds = 3, maxBytes = 3600, timeoutMs = 3_800 } = {}) {
+    if (this.#closed) return null;
+    const normHost = normalizeMetadataHost(host);
+    const cid = String(conversationId ?? "").trim();
+    if (!cid || !SUPPORTED_HOSTS.includes(normHost)) return null;
+    const safeRounds = Math.max(1, Math.min(5, Math.floor(Number(rounds) || 3)));
+    const safeMaxBytes = Math.max(256, Math.min(4096, Math.floor(Number(maxBytes) || 3600)));
+    const safeTimeout = Math.max(1500, Math.min(6000, Math.floor(Number(timeoutMs) || 3800)));
+
+    try {
+      const rpc = await this.#callTool(
+        "conversation_read_original",
+        {
+          action: "read_fast",
+          conversationId: this.#callerConversationId,
+          conversationIds: [cid],
+          dataChain: normHost,
+          lastRounds: safeRounds,
+          depth: "normal",
+          messageRoles: ["user", "model", "assistant"],
+          prepareCache: false,
+          format: "markdown",
+          deadlineMs: Math.max(1000, safeTimeout - 400),
+        },
+        { timeoutMs: safeTimeout }
+      );
+
+      const result = rpc?.result ?? {};
+      const sc = result.structuredContent;
+      let rawText = "";
+      if (sc && typeof sc === "object") {
+        if (sc.ok === false || sc.error) return null;
+        if (typeof sc.markdown === "string" && sc.markdown.trim()) {
+          rawText = sc.markdown;
+        } else if (typeof sc.content === "string" && sc.content.trim()) {
+          rawText = sc.content;
+        } else if (Array.isArray(sc.rounds) && sc.rounds.length > 0) {
+          rawText = sc.rounds
+            .map((r, idx) => {
+              const msgs = Array.isArray(r.messages) ? r.messages : [];
+              const lines = msgs
+                .map((m) => {
+                  const role = m.role === "user" ? "主人" : "助手";
+                  const txt = String(m.text ?? m.content ?? "").trim();
+                  return txt ? `${role}：${txt}` : "";
+                })
+                .filter(Boolean);
+              return lines.length > 0 ? `[第 ${r.round ?? idx + 1} 轮]\n${lines.join("\n")}` : "";
+            })
+            .filter(Boolean)
+            .join("\n\n");
+        }
+      }
+      if (!rawText && Array.isArray(result.content)) {
+        rawText = result.content.find((c) => c?.type === "text" && typeof c.text === "string")?.text ?? "";
+      }
+      const cleaned = String(rawText ?? "").trim();
+      if (!cleaned) return null;
+
+      // Byte-accurate UTF-8 truncation (never splits multi-byte CJK chars)
+      let truncated = false;
+      let excerpt = cleaned;
+      if (Buffer.byteLength(cleaned, "utf8") > safeMaxBytes) {
+        truncated = true;
+        const suffix = "\n…（已按 4 KiB 上限截断）";
+        const budget = Math.max(64, safeMaxBytes - Buffer.byteLength(suffix, "utf8"));
+        let acc = "";
+        let accBytes = 0;
+        for (const ch of cleaned) {
+          const chBytes = Buffer.byteLength(ch, "utf8");
+          if (accBytes + chBytes > budget) break;
+          acc += ch;
+          accBytes += chBytes;
+        }
+        excerpt = acc.trimEnd() + suffix;
+      }
+
+      return {
+        excerpt,
+        rounds_requested: safeRounds,
+        truncated,
+      };
+    } catch {
+      return null;
+    }
+  }
 }

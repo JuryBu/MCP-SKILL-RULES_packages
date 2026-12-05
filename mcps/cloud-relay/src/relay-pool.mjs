@@ -9,10 +9,12 @@ import {
   ORIGIN_KINDS,
   computeDynamicBundleTimeoutMs,
   createRelayError,
+  resolveOwnerLogicalEntity,
 } from "./protocol.mjs";
 import {
   decryptRelayPayload,
   deriveAccessPinToken,
+  deriveEntityAeadKey,
   derivePinVerifierHash,
   encryptRelayPayload,
   verifyClusterManifest,
@@ -204,6 +206,13 @@ export class CloudRelayPool extends EventEmitter {
       .createHmac("sha256", this.#clusterSecret)
       .update(`${String(domain)}|${String(message)}`, "utf8")
       .digest("hex");
+  }
+
+  /**
+   * Derives the 32-byte ChaCha20-Poly1305 entity key without exposing raw clusterSecret.
+   */
+  deriveEntityKey(entityId = "P_owner") {
+    return deriveEntityAeadKey(this.#clusterSecret, entityId);
   }
 
   #bootstrapManifest(initialManifest) {
@@ -623,12 +632,7 @@ export class CloudRelayPool extends EventEmitter {
       return;
     }
 
-    const logicalEntity =
-      decrypted.payload?.op === "owner_outbound" &&
-      typeof decrypted.payload?.meta?.conversation_entity === "string" &&
-      decrypted.payload.meta.conversation_entity.trim()
-        ? decrypted.payload.meta.conversation_entity.trim()
-        : null;
+    const logicalEntity = resolveOwnerLogicalEntity(decrypted.payload);
 
     let putRes;
     try {
@@ -807,11 +811,7 @@ export class CloudRelayPool extends EventEmitter {
     const resolvedLogicalEntity =
       typeof logicalEntity === "string" && logicalEntity.trim()
         ? logicalEntity.trim()
-        : payload?.op === "owner_outbound" &&
-            typeof payload?.meta?.conversation_entity === "string" &&
-            payload.meta.conversation_entity.trim()
-          ? payload.meta.conversation_entity.trim()
-          : null;
+        : resolveOwnerLogicalEntity(payload);
     // Persist locally first so even total cloud outage self-heals via RangeSync backfill upon reconnect.
     const putRes = skipRingStore
       ? { localCursorSeq: null }
@@ -1100,17 +1100,61 @@ export class CloudRelayPool extends EventEmitter {
         }
         return res;
       } catch (err) {
-        if (signal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR") {
+        if (
+          signal?.aborted ||
+          err?.name === "AbortError" ||
+          err?.code === "ABORT_ERR" ||
+          err?.code === "BUNDLE_SHA256_MISMATCH" ||
+          err?.code === "BUNDLE_SIZE_MISMATCH" ||
+          err?.code === "ACCESS_PIN_REQUIRED"
+        ) {
           throw err;
         }
         errors.push({ nodeId: item.nodeId, code: err.code, message: err.message });
       }
+    }
+    if (errors.length > 0 && errors.every((e) => e.code === "BUNDLE_NOT_FOUND")) {
+      throw createRelayError(
+        "BUNDLE_NOT_FOUND",
+        `Bundle ${bundleId} not found on any active cloud node`,
+        { bundleId, attempts: errors }
+      );
     }
     throw createRelayError(
       "ALL_BUNDLE_DOWNLOADS_FAILED",
       `Failed to download bundle ${bundleId}: ${errors.map((e) => `${e.nodeId}:${e.code}`).join(", ")}`,
       { bundleId, attempts: errors }
     );
+  }
+
+  /**
+   * Sends 0x25 BUNDLE_RELEASE_ACK to a specific cloud node (or all connected nodes if omitted)
+   * so the cloud immediately deletes the bundle once all expected_receivers have ACKed.
+   */
+  releaseBundle({ bundleId, nodeId = null, receiverPeer = this.#peerId }) {
+    if (!bundleId) return false;
+    if (nodeId) {
+      const conn = this.#entries.get(nodeId)?.conn;
+      if (conn?.isAuthenticated) {
+        try {
+          conn.sendBundleReleaseAck({ bundleId, receiverPeer });
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+    let anySent = false;
+    for (const entry of this.#entries.values()) {
+      if (entry.conn?.isAuthenticated) {
+        try {
+          entry.conn.sendBundleReleaseAck({ bundleId, receiverPeer });
+          anySent = true;
+        } catch {}
+      }
+    }
+    return anySent;
   }
 
   #pickAdminConnection(targetNodeId = null) {
@@ -1280,11 +1324,7 @@ export class CloudRelayPool extends EventEmitter {
     const resolvedLogicalEntity =
       typeof logicalEntity === "string" && logicalEntity.trim()
         ? logicalEntity.trim()
-        : payload?.op === "owner_outbound" &&
-            typeof payload?.meta?.conversation_entity === "string" &&
-            payload.meta.conversation_entity.trim()
-          ? payload.meta.conversation_entity.trim()
-          : null;
+        : resolveOwnerLogicalEntity(payload);
     const stored = this.#ringStore.putEnvelope(envelope, createdAtMs, { logicalEntity: resolvedLogicalEntity });
     return {
       msg_id: resolvedMsgId,
@@ -1401,6 +1441,7 @@ export class CloudRelayPool extends EventEmitter {
       from_peer: env.from_peer,
       from_machine: env.from_machine,
       target_entity: env.target_entity,
+      logical_entity: row.logicalEntity || resolveOwnerLogicalEntity(payload) || env.target_entity,
       origin_kind: env.origin_kind,
       created_at_ms: env.created_at_ms,
       local_cursor_seq: row.localCursorSeq,
@@ -1418,12 +1459,7 @@ export class CloudRelayPool extends EventEmitter {
           envelope: row.envelope,
           parseJson: true,
         });
-        const convEntity =
-          dec.payload?.op === "owner_outbound" &&
-          typeof dec.payload?.meta?.conversation_entity === "string" &&
-          dec.payload.meta.conversation_entity.trim()
-            ? dec.payload.meta.conversation_entity.trim()
-            : "owner:inbox";
+        const convEntity = resolveOwnerLogicalEntity(dec.payload) ?? "owner:inbox";
         this.#ringStore.setLogicalEntity(row.msg_id, convEntity);
         updated += 1;
       } catch {

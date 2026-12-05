@@ -8,6 +8,7 @@ export * from "./lan-direct.mjs";
 export * from "./relay-pool.mjs";
 export * from "./app-gateway.mjs";
 export * from "./catlink-rpc.mjs";
+export * from "./catlink-bin-crypto.mjs";
 export * from "./catlink-core-bridge.mjs";
 export * from "./catlink-metadata-bridge.mjs";
 export * from "./catlink-bridge.mjs";

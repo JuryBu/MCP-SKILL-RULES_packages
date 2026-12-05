@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { DEFAULT_RING_TTL_MS, shouldAdvanceStateTrack } from "./protocol.mjs";
+import { DEFAULT_RING_TTL_MS, resolveOwnerLogicalEntity, shouldAdvanceStateTrack } from "./protocol.mjs";
 import { decryptRelayPayload } from "./crypto.mjs";
 
 const FETCH_BATCH_SIZE = 200;
@@ -66,12 +66,7 @@ function inspectInboundEnvelopeBeforeStore(clusterSecret, env) {
       envelope: env,
       parseJson: true,
     });
-    const logicalEntity =
-      dec.payload?.op === "owner_outbound" &&
-      typeof dec.payload?.meta?.conversation_entity === "string" &&
-      dec.payload.meta.conversation_entity.trim()
-        ? dec.payload.meta.conversation_entity.trim()
-        : null;
+    const logicalEntity = resolveOwnerLogicalEntity(dec.payload);
     return { ok: true, logicalEntity };
   } catch {
     return { ok: false, logicalEntity: null };
