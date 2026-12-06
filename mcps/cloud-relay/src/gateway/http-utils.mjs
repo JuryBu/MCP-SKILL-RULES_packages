@@ -634,7 +634,7 @@ export function writeJson(res, statusCode, obj) {
   res.end(body);
 }
 
-export async function streamFileWithRange(req, res, filePath, displayName, explicitMime = null) {
+export async function streamFileWithRange(req, res, filePath, displayName, explicitMime = null, options = {}) {
   let st;
   try {
     st = await fs.stat(filePath);
@@ -650,19 +650,29 @@ export async function streamFileWithRange(req, res, filePath, displayName, expli
     return;
   }
   const { mime, inline } = detectMimeAndDisposition(displayName, explicitMime);
-  const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
-  if (req.headers["if-none-match"] === etag) {
-    res.writeHead(304, { ETag: etag });
+  const etag =
+    typeof options?.etagOverride === "string" && options.etagOverride.length > 0
+      ? options.etagOverride
+      : `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+  const rawInm = typeof req.headers["if-none-match"] === "string" ? req.headers["if-none-match"].trim() : "";
+  const bareEtag = etag.replace(/^W\//, "").replace(/^"|"$/g, "");
+  const bareInm = rawInm.replace(/^W\//, "").replace(/^"|"$/g, "");
+  if (rawInm && (rawInm === etag || bareInm === bareEtag)) {
+    res.writeHead(304, { ETag: etag, "Referrer-Policy": "no-referrer" });
     res.end();
     return;
   }
 
   const encodedName = encodeURIComponent(displayName);
+  const cacheControl =
+    typeof options?.cacheControlOverride === "string" && options.cacheControlOverride.length > 0
+      ? options.cacheControlOverride
+      : "private, max-age=300";
   const commonHeaders = {
     "Content-Type": mime,
     "Accept-Ranges": "bytes",
     ETag: etag,
-    "Cache-Control": "private, max-age=300",
+    "Cache-Control": cacheControl,
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Content-Security-Policy": "default-src 'none'; img-src 'self'; media-src 'self'; sandbox",

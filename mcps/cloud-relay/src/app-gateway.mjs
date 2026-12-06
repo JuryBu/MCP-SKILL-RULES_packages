@@ -7,6 +7,8 @@ import {
   CATLINK_OP_PREF_SYNC,
   CATLINK_OP_PROFILE_SYNC,
   CATLINK_OP_READ_SYNC,
+  CATLINK_OP_REMOTE_CLIPBOARD,
+  CATLINK_OP_REMOTE_SIGNAL,
   CATLINK_OP_REQUEST_CLIENT_LOGS,
   CATLINK_OWNER_ENTITY,
   mapGatewayErrorToStatus,
@@ -47,16 +49,17 @@ import { CatLinkDiagnosticsStore } from "./gateway/diagnostics-store.mjs";
 import { CatLinkDeliveryTracker } from "./gateway/delivery-tracker.mjs";
 import { CatLinkDirectoryService } from "./gateway/directory-service.mjs";
 import { CatLinkOwnerOutboundBridge } from "./gateway/owner-outbound.mjs";
+import { CatLinkRemoteControl } from "./gateway/remote-control.mjs";
 import { handleMessageAndBoardRoutes } from "./gateway/routes-messages.mjs";
 import { handleSystemAndSyncRoutes } from "./gateway/routes-system.mjs";
 
 export { decodeWsFrames, encodeWsFrame, formatCleanMessage };
 
 /**
- * Modular CatLink LocalAppGateway coordinator (v1.5):
+ * Modular CatLink LocalAppGateway coordinator (v1.6):
  * Delegates media/cache storage, client diagnostics, restart-resilient delivery tracking,
- * directory fusion/search, owner-outbound bridging, and JSON API routing to cohesive submodules
- * under `src/gateway/`.
+ * directory fusion/search, owner-outbound bridging, Phase 2 remote-control plane, and JSON API routing
+ * to cohesive submodules under `src/gateway/`.
  */
 export class LocalAppGateway {
   #pool;
@@ -77,6 +80,7 @@ export class LocalAppGateway {
   #deliveryTracker;
   #directoryService;
   #ownerOutboundBridge;
+  #remoteControl;
 
   #server = null;
   #httpSockets = new Set();
@@ -114,6 +118,10 @@ export class LocalAppGateway {
     pairingProvider = null,
     ownerSyncEntity = null,
     allowedStagedRoots = null,
+    remoteControl = null,
+    remoteConfig = null,
+    remoteHostAdapter = null,
+    lanIpsProvider = null,
   }) {
     if (!pool) {
       throw createRelayError("GATEWAY_CONFIG_INVALID", "LocalAppGateway requires a CloudRelayPool instance");
@@ -203,6 +211,19 @@ export class LocalAppGateway {
       maxLifetimeMs: deliveryTrackerMaxLifetimeMs,
     });
 
+    this.#remoteControl =
+      remoteControl ??
+      new CatLinkRemoteControl({
+        pool,
+        authToken: this.#authToken,
+        ownerSyncEntity: this.#ownerSyncEntity,
+        broadcastWs,
+        hostAdapter: remoteHostAdapter,
+        workDir: bundleWorkDir,
+        remoteConfig: remoteConfig ?? {},
+        lanIpsProvider,
+      });
+
     this.#directoryService = new CatLinkDirectoryService({
       pool,
       coreBridge: this.#coreBridge,
@@ -210,6 +231,7 @@ export class LocalAppGateway {
       ownerSyncEntity: this.#ownerSyncEntity,
       broadcastWs,
       dirCacheFreshMs,
+      remoteReadyProvider: () => this.#remoteControl.isRemoteReady(),
     });
 
     this.#ownerOutboundBridge = new CatLinkOwnerOutboundBridge({
@@ -222,6 +244,10 @@ export class LocalAppGateway {
       bundleWorkDir,
       catlinkBundleTtlSec: this.#catlinkBundleTtlSec,
     });
+  }
+
+  get remoteControl() {
+    return this.#remoteControl;
   }
 
   get address() { return this.#boundAddress; }
@@ -278,7 +304,9 @@ export class LocalAppGateway {
         op === CATLINK_OP_READ_SYNC ||
         op === CATLINK_OP_PREF_SYNC ||
         op === CATLINK_OP_PROFILE_SYNC ||
-        op === CATLINK_OP_REQUEST_CLIENT_LOGS
+        op === CATLINK_OP_REQUEST_CLIENT_LOGS ||
+        op === CATLINK_OP_REMOTE_CLIPBOARD ||
+        op === CATLINK_OP_REMOTE_SIGNAL
       ) {
         return;
       }
@@ -362,6 +390,7 @@ export class LocalAppGateway {
     this.#closingPromise = null;
     this.#deliveryTracker.resetForStart();
     this.#directoryService.resetForStart();
+    this.#remoteControl.resetForStart();
 
     try {
       this.#pool.backfillOwnerLogicalEntities(this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY);
@@ -534,7 +563,7 @@ export class LocalAppGateway {
         body: {
           ok: true,
           service: "cloud-relay-app-gateway",
-          version: "1.5",
+          version: "1.6",
           peer_id: this.#pool.peerId,
           machine_id: this.#pool.machineId,
           epoch: this.#pool.epoch,
@@ -610,6 +639,26 @@ export class LocalAppGateway {
         broadcastWs: (ev, tgt) => this.#broadcastWs(ev, tgt),
         getWsClientCount: () => this.#wsClients.size,
       });
+    }
+
+    // 3b. Phase 2 Remote Control plane & bidirectional clipboard (zero video data through Bridge)
+    if (upperMethod === "GET" && pathname === "/api/v1/remote/devices") {
+      return await this.#remoteControl.handleGetDevices({ getParam });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/session/prepare") {
+      return await this.#remoteControl.handleSessionPrepare({ body });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/session/stop") {
+      return await this.#remoteControl.handleSessionStop({ body });
+    }
+    if (upperMethod === "GET" && pathname === "/api/v1/remote/clipboard") {
+      return await this.#remoteControl.handleGetClipboard();
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/clipboard") {
+      return await this.#remoteControl.handlePostClipboard({ body, source });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/signal") {
+      return await this.#remoteControl.handleSignal({ body });
     }
 
     // 4. Messages, state tracks & boards
@@ -742,6 +791,20 @@ export class LocalAppGateway {
       return;
     }
 
+    const remoteWallpaperMatch = /^\/api\/v1\/remote\/devices\/([^/]+)\/wallpaper$/.exec(pathname);
+    if (method === "GET" && remoteWallpaperMatch) {
+      const headerToken = extractBearerToken(req, urlObj, { allowQueryToken: false });
+      const token = headerToken || extractBearerToken(req, urlObj, { allowQueryToken: true });
+      if (!timingSafeTokenEqual(token, this.#authToken)) {
+        writeJson(res, 401, { ok: false, error_code: "UNAUTHORIZED", error_message: "Missing or invalid Bearer token" });
+        return;
+      }
+      await this.#remoteControl.handleHttpWallpaperGet(req, res, safeDecodeURIComponent(remoteWallpaperMatch[1]), {
+        usedQueryToken: !headerToken && Boolean(token),
+      });
+      return;
+    }
+
     const bundleEntryMatch = /^\/api\/v1\/bundles\/([^/]+)\/entries\/(.+)$/.exec(pathname);
     if (method === "GET" && bundleEntryMatch) {
       const token = extractBearerToken(req, urlObj, { allowQueryToken: true });
@@ -775,6 +838,7 @@ export class LocalAppGateway {
     this.#closingPromise = (async () => {
       this.#directoryService.close();
       this.#diagnosticsStore.close();
+      this.#remoteControl.close();
       this.#mediaStore.clearTransientState();
       this.#deliveryTracker.close();
       this.#unbindPoolEvents();

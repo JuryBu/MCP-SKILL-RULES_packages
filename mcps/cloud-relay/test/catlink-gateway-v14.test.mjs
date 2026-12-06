@@ -418,7 +418,7 @@ test("CatLink v1.4: Three-tier storage, chat-thumbs lifecycle, safe clear-cache,
           method: "POST",
           headers: { ...headers, "Content-Type": "application/json" },
           body: JSON.stringify({
-            device_id: "redmagic-demo",
+            device_id: "phone-demo",
             platform: "android",
             app_version: "0.3.1",
             reason: `test_${i}`,
@@ -920,7 +920,7 @@ test("CatLink v1.4: Real dual-cloud asymmetric 5G RPC reply routing, P_owner fan
     // 1. Mobile on lower-priority cloud-mobile-b calls 5G RPC -> MUST get reply back immediately!
     const hRes = await mobileRpc.request({ method: "GET", path: "/api/v1/health", timeoutMs: 6000 });
     assert.equal(hRes.status, 200);
-    assert.equal(hRes.body.version, "1.5");
+    assert.equal(hRes.body.version, "1.6");
 
     // 2. Mobile sends client diagnostics log over 5G RPC -> stored on dev diagnostics/!
     const diagRes = await mobileRpc.request({

@@ -21,6 +21,8 @@ export const CATLINK_OP_READ_SYNC = "catlink_read_sync";
 export const CATLINK_OP_PREF_SYNC = "catlink_pref_sync";
 export const CATLINK_OP_PROFILE_SYNC = "catlink_profile_sync";
 export const CATLINK_OP_REQUEST_CLIENT_LOGS = "catlink_request_client_logs";
+export const CATLINK_OP_REMOTE_CLIPBOARD = "catlink_remote_clipboard";
+export const CATLINK_OP_REMOTE_SIGNAL = "catlink_remote_signal";
 
 const MAX_RPC_RESPONSE_RAW_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
 const MAX_RPC_REQUEST_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB inbound RPC request body cap
@@ -46,26 +48,43 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "THUMB_TOO_LARGE" ||
     code === "DIAGNOSTICS_TOO_LARGE" ||
     code === "PROFILE_TOO_LARGE" ||
-    code === "CBIN_TOO_LARGE"
+    code === "CBIN_TOO_LARGE" ||
+    code === "CLIPBOARD_TOO_LARGE" ||
+    code === "SIGNAL_TOO_LARGE"
   ) {
     return 413;
   }
   if (code === "ORIGINAL_EVICTED") {
     return 410;
   }
-  if (code === "UPLOAD_BUSY" || code === "EXPORT_BUSY") {
+  if (code === "UPLOAD_BUSY" || code === "EXPORT_BUSY" || code === "RATE_LIMITED") {
     return 429;
   }
-  if (code === "FILE_NOT_FOUND" || code === "TRANSFER_FILE_NOT_FOUND" || code === "BUNDLE_NOT_FOUND") {
+  if (
+    code === "FILE_NOT_FOUND" ||
+    code === "TRANSFER_FILE_NOT_FOUND" ||
+    code === "BUNDLE_NOT_FOUND" ||
+    code === "SESSION_NOT_FOUND" ||
+    code === "DEVICE_NOT_FOUND" ||
+    code === "WALLPAPER_UNAVAILABLE"
+  ) {
     return 404;
   }
   if (code === "FILE_IN_USE") {
     return 409;
   }
-  if (code === "CONTEXT_REF_FORBIDDEN") {
+  if (code === "CONTEXT_REF_FORBIDDEN" || code === "LOOPBACK_ONLY") {
     return 403;
   }
-  if (code === "NO_ACTIVE_CLOUD_NODES") {
+  if (
+    code === "NO_ACTIVE_CLOUD_NODES" ||
+    code === "APOLLO_NOT_INSTALLED" ||
+    code === "APOLLO_START_FAILED" ||
+    code === "APOLLO_API_TIMEOUT" ||
+    code === "APOLLO_API_UNREACHABLE" ||
+    code === "CLIPBOARD_WRITE_TIMEOUT" ||
+    code === "GATEWAY_CLOSED"
+  ) {
     return 503;
   }
   if (
@@ -82,7 +101,11 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "BOARD_ID_REQUIRED" ||
     code === "MULTIPART_BOUNDARY_MISSING" ||
     code === "MULTIPART_BOUNDARY_INVALID" ||
-    code === "MULTIPART_FILE_NOT_FOUND"
+    code === "MULTIPART_FILE_NOT_FOUND" ||
+    code === "REMOTE_INVALID" ||
+    code === "REMOTE_CONFIG_INVALID" ||
+    code === "PIN_INVALID" ||
+    code === "SIGNAL_INVALID"
   ) {
     return 400;
   }
@@ -264,7 +287,9 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/conversations/state" ||
       pathname === "/api/v1/profile/sync" ||
       pathname === "/api/v1/storage/stats" ||
-      pathname === "/api/v1/transfer/items"
+      pathname === "/api/v1/transfer/items" ||
+      pathname === "/api/v1/remote/devices" ||
+      pathname === "/api/v1/remote/clipboard"
     ) {
       return true;
     }
@@ -285,7 +310,11 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/sync" ||
       pathname === "/api/v1/storage/clear-cache" ||
       pathname === "/api/v1/files/import-bundle" ||
-      pathname === "/api/v1/diagnostics/client-logs"
+      pathname === "/api/v1/diagnostics/client-logs" ||
+      pathname === "/api/v1/remote/session/prepare" ||
+      pathname === "/api/v1/remote/session/stop" ||
+      pathname === "/api/v1/remote/clipboard" ||
+      pathname === "/api/v1/remote/signal"
     ) {
       return true;
     }
@@ -478,6 +507,73 @@ export class CatLinkRpcResponder {
       return;
     }
 
+    // Inbound 5G remote clipboard / signal control frames (strictly V2-authenticated, never echoed back to cloud)
+    if (
+      payload.op === CATLINK_OP_REMOTE_CLIPBOARD &&
+      record.from_peer !== this.#pool.peerId &&
+      record.target_entity === this.#ownerEntity &&
+      typeof payload.body === "string"
+    ) {
+      if (Buffer.byteLength(payload.body, "utf8") > 256 * 1024) return;
+      const meta = payload.meta ?? {};
+      const deviceId = typeof meta.device_id === "string" ? meta.device_id.trim() : "";
+      const seqStr = meta.seq !== undefined && meta.seq !== null ? String(meta.seq) : "";
+      const updatedAtMs = Number(meta.updated_at_ms ?? 0);
+      const originDeviceId = typeof meta.origin_device_id === "string" ? meta.origin_device_id : "remote_5g";
+      const bodySha = sha256Hex(Buffer.from(payload.body, "utf8"));
+      if (!deviceId || !seqStr || meta.sha256 !== bodySha) return;
+      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_REMOTE_CLIPBOARD, deviceId, seqStr, {
+        origin_device_id: originDeviceId,
+        sha256: bodySha,
+        updated_at_ms: updatedAtMs,
+      });
+      const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+      if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
+      await this.#gateway.remoteControl?.applyInboundCloudClipboard?.({
+        text: payload.body,
+        originDeviceId,
+      });
+      return;
+    }
+
+    if (
+      payload.op === CATLINK_OP_REMOTE_SIGNAL &&
+      record.from_peer !== this.#pool.peerId &&
+      record.target_entity === this.#ownerEntity &&
+      typeof payload.body === "string"
+    ) {
+      if (Buffer.byteLength(payload.body, "utf8") > 16 * 1024) return;
+      const meta = payload.meta ?? {};
+      const sessionId = typeof meta.session_id === "string" ? meta.session_id.trim() : "";
+      const signalId = typeof meta.signal_id === "string" ? meta.signal_id.trim() : "";
+      const deviceId = typeof meta.device_id === "string" ? meta.device_id.trim() : "";
+      const fromDeviceId = typeof meta.from_device_id === "string" ? meta.from_device_id : "remote_5g";
+      const kind = typeof meta.kind === "string" ? meta.kind.trim() : "";
+      const tsMs = Number(meta.ts_ms ?? 0);
+      const bodySha = sha256Hex(Buffer.from(payload.body, "utf8"));
+      if (!sessionId || !signalId || !kind || meta.payload_sha256 !== bodySha) return;
+      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_REMOTE_SIGNAL, sessionId, signalId, {
+        device_id: deviceId,
+        from_device_id: fromDeviceId,
+        kind,
+        payload_sha256: bodySha,
+        ts_ms: tsMs,
+      });
+      const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+      if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
+      let parsedPayload = {};
+      try { parsedPayload = JSON.parse(payload.body); } catch { return; }
+      this.#gateway.remoteControl?.applyInboundCloudSignal?.({
+        signalId,
+        sessionId,
+        fromDeviceId,
+        kind,
+        payload: parsedPayload,
+        tsMs,
+      });
+      return;
+    }
+
     if (payload.op !== CATLINK_OP_RPC_REQ) return;
     if (record.target_entity !== this.#rpcEntity) return;
     if (record.from_peer === this.#pool.peerId) return;
@@ -499,10 +595,15 @@ export class CatLinkRpcResponder {
     const nowMs = Date.now();
     this.#pruneSeenReqIds(nowMs);
 
-    const replyEntity =
-      typeof req.reply_entity === "string" && req.reply_entity.length > 0
-        ? req.reply_entity
-        : this.#ownerEntity;
+    // Restrict reply target strictly to ownerEntity (prevent unauthenticated arbitrary-entity amplification)
+    if (
+      typeof req.reply_entity === "string" &&
+      req.reply_entity.length > 0 &&
+      req.reply_entity !== this.#ownerEntity
+    ) {
+      return;
+    }
+    const replyEntity = this.#ownerEntity;
     const method = String(req.method ?? "GET").toUpperCase();
     const reqPath = String(req.path ?? "/api/v1/health");
     const query = req.query && typeof req.query === "object" ? req.query : {};
@@ -511,6 +612,7 @@ export class CatLinkRpcResponder {
     this.#inflight.add(req.req_id);
     try {
       let result;
+      let authenticated = false;
       const tsMs = Number(req.ts_ms);
       if (!Number.isFinite(tsMs) || Math.abs(nowMs - tsMs) > RPC_TIMESTAMP_WINDOW_MS) {
         result = {
@@ -543,6 +645,7 @@ export class CatLinkRpcResponder {
             body: { ok: false, error_code: "UNAUTHORIZED", error_message: "Invalid or tampered CatLink RPC proof" },
           };
         } else if (!isAllowedRemoteRpcRoute(method, reqPath)) {
+          authenticated = true;
           this.#seenReqIds.set(req.req_id, nowMs);
           result = {
             status: 403,
@@ -553,6 +656,7 @@ export class CatLinkRpcResponder {
             },
           };
         } else {
+          authenticated = true;
           this.#seenReqIds.set(req.req_id, nowMs);
           result = await this.#gateway.dispatchInternal({
             method,
@@ -592,7 +696,7 @@ export class CatLinkRpcResponder {
         originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
         dedupeKey: `catlink-rpc-reply:${req.req_id}:${record.msg_id}`,
         preferredNodeId: inboundNodeId,
-        fanoutAllNodes: true,
+        fanoutAllNodes: authenticated,
         payload: {
           op: CATLINK_OP_RPC_RES,
           source: this.#pool.peerId,

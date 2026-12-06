@@ -192,7 +192,7 @@ test("CatLink v1.1 Gateway: pagination, streaming upload/multipart/XSS, restart 
     // 1. Health, Pairing, and Query-Token Prohibition on JSON APIs
     const health = await (await fetch(`${base}/api/v1/health`)).json();
     assert.equal(health.ok, true);
-    assert.equal(health.version, "1.5");
+    assert.equal(health.version, "1.6");
 
     const queryTokenJsonApi = await fetch(`${base}/api/v1/status?token=${authToken}`);
     assert.equal(queryTokenJsonApi.status, 401, "Standard JSON API must reject ?token= query auth");

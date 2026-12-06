@@ -23,6 +23,7 @@ export class CatLinkDirectoryService {
   #ownerSyncEntity;
   #broadcastWs;
   #dirCacheFreshMs;
+  #remoteReadyProvider;
   #closed = false;
   #closeController = new AbortController();
   #cachedEnrichedDir = null;
@@ -38,6 +39,7 @@ export class CatLinkDirectoryService {
     ownerSyncEntity = null,
     broadcastWs,
     dirCacheFreshMs = DEFAULT_DIR_CACHE_FRESH_MS,
+    remoteReadyProvider = null,
   }) {
     this.#pool = pool;
     this.#coreBridge = coreBridge ?? null;
@@ -45,6 +47,7 @@ export class CatLinkDirectoryService {
     this.#ownerSyncEntity = ownerSyncEntity ?? null;
     this.#broadcastWs = broadcastWs;
     this.#dirCacheFreshMs = Math.max(500, Number(dirCacheFreshMs) || DEFAULT_DIR_CACHE_FRESH_MS);
+    this.#remoteReadyProvider = typeof remoteReadyProvider === "function" ? remoteReadyProvider : null;
   }
 
   resetForStart() {
@@ -551,7 +554,7 @@ export class CatLinkDirectoryService {
         online: true,
         link_mode: "local",
         rtt_ms: 1,
-        remote_desktop_ready: false,
+        remote_desktop_ready: Boolean(this.#remoteReadyProvider?.()),
       },
       ...(Array.isArray(poolStatus.lan_peers)
         ? poolStatus.lan_peers.map((lp) => ({

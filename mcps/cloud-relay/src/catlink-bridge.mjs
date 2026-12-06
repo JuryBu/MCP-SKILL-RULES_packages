@@ -311,6 +311,8 @@ export async function startCatLinkBridge(config) {
     pairingProvider,
     ownerSyncEntity: ownerEntity,
     allowedStagedRoots: Array.isArray(config.allowed_staged_roots) ? config.allowed_staged_roots : null,
+    remoteConfig: config.remote_control && typeof config.remote_control === "object" ? config.remote_control : {},
+    lanIpsProvider: discoverPhysicalLanIpv4s,
   });
 
   const rpcResponder = new CatLinkRpcResponder({

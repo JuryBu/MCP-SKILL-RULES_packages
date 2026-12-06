@@ -1,0 +1,1025 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import { existsSync } from "node:fs";
+import fs from "node:fs/promises";
+import https from "node:https";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+import {
+  CATLINK_OP_REMOTE_CLIPBOARD,
+  CATLINK_OP_REMOTE_SIGNAL,
+  CATLINK_OWNER_ENTITY,
+  CATLINK_RPC_ENTITY,
+  CatLinkRpcResponder,
+  CloudRelayPool,
+  LocalAppGateway,
+  ORIGIN_KINDS,
+  RelayRingStore,
+  computeRpcTokenProofV2,
+  computeSyncProofV2,
+  decodeWsFrames,
+} from "../src/index.mjs";
+import { sha256Hex, signClusterManifest } from "../src/crypto.mjs";
+import { RemoteHostAdapter } from "../src/gateway/remote-host-adapter.mjs";
+import { generateSelfSignedCert } from "../src/lan-direct.mjs";
+
+const CLUSTER_SECRET = "catlink-v16-remote-cluster-secret-32-bytes-000";
+const AUTH_TOKEN = "catlink-v16-remote-auth-token-00000001";
+
+function makeValidWebp(sizeBytes = 128) {
+  const buf = Buffer.alloc(sizeBytes, 0x3b);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(sizeBytes - 8, 4);
+  buf.write("WEBP", 8, "ascii");
+  buf.write("VP8 ", 12, "ascii");
+  return buf;
+}
+
+function createFakeRemoteHostAdapter({ wallpaperPath = null, initialInstalled = true } = {}) {
+  let installed = initialInstalled;
+  let running = false;
+  let clipboard = "初始宿主机剪贴板内容";
+  let stopCalls = 0;
+  let launchCalls = 0;
+  let stopDelayMs = 0;
+  const pairedClients = new Set();
+  const pairCalls = [];
+  const clipReads = { count: 0 };
+
+  return {
+    state: {
+      setInstalled: (v) => { installed = Boolean(v); },
+      setRunning: (v) => { running = Boolean(v); },
+      setStopDelayMs: (ms) => { stopDelayMs = Number(ms) || 0; },
+      setClipboardExternal: (txt) => { clipboard = String(txt); },
+      getClipboard: () => clipboard,
+      getStopCalls: () => stopCalls,
+      getLaunchCalls: () => launchCalls,
+      getPairCalls: () => pairCalls,
+      getClipReadCount: () => clipReads.count,
+    },
+    apolloPorts: {
+      https: 47984,
+      http: 47989,
+      web: 47990,
+      rtsp: 48010,
+      video_udp: 47998,
+      control_udp: 47999,
+      audio_udp: 48000,
+    },
+    resetForStart() {},
+    isApolloInstalled: () => installed,
+    getLanIps: () => ["198.51.100.10"],
+    async getHostCapabilities() {
+      return {
+        hostname: "DEMO-DEV-HOST",
+        os: "Windows 10.0.22631",
+        displays: [
+          { id: "\\\\.\\DISPLAY1", name: "Integrated Panel", primary: true, width: 1920, height: 1080, refresh_hz: 120, x: 0, y: 0 },
+        ],
+        gpus: ["Demo Integrated GPU (AMD)", "Demo Discrete GPU (NVIDIA)"],
+        gpu_encoders: ["amf", "nvenc"],
+        wallpaper_path: wallpaperPath,
+      };
+    },
+    async getWallpaperThumbnail() {
+      if (!wallpaperPath || !existsSync(wallpaperPath)) return null;
+      const st = await fs.stat(wallpaperPath);
+      return { etag: "wp_demo_etag_001", filePath: wallpaperPath, bytes: st.size, mime: "image/webp" };
+    },
+    async readClipboardText() {
+      clipReads.count += 1;
+      return clipboard;
+    },
+    async writeClipboardText(txt) {
+      clipboard = String(txt);
+    },
+    async getApolloStatus() {
+      return {
+        installed,
+        running,
+        http_ready: running,
+        web_ready: running,
+        ports: this.apolloPorts,
+      };
+    },
+    async listApolloApps() {
+      return [
+        { name: "Desktop", uuid: "app-desktop-01", virtual_display: false },
+        { name: "Virtual Desktop (20:9)", uuid: "app-vdisp-02", virtual_display: true },
+      ];
+    },
+    async isClientPaired({ clientUuid = "", clientName = "" } = {}) {
+      if (clientUuid) return pairedClients.has(clientUuid);
+      return Boolean(clientName && pairedClients.has(clientName));
+    },
+    async ensureApolloRunning({ displayMode }) {
+      if (!installed) return { installed: false, running: false, error_code: "APOLLO_NOT_INSTALLED", ports: this.apolloPorts };
+      let launched = false;
+      if (!running) {
+        running = true;
+        launchCalls += 1;
+        launched = true;
+      }
+      return { installed: true, running: true, http_ready: true, web_ready: true, launched, displayMode, ports: this.apolloPorts };
+    },
+    async pairApolloPin({ pin, clientName }) {
+      if (!/^\d{4}$/.test(String(pin ?? ""))) {
+        const err = new Error("PIN must be 4 digits");
+        err.code = "PIN_INVALID";
+        throw err;
+      }
+      pairCalls.push({ pin, clientName });
+      pairedClients.add(clientName);
+      return { accepted: true, status_code: 200, message: "paired" };
+    },
+    async stopApollo() {
+      if (stopDelayMs > 0) await new Promise((r) => setTimeout(r, stopDelayMs));
+      stopCalls += 1;
+      running = false;
+      return { stopped: true, via: "mock" };
+    },
+    close() {},
+  };
+}
+
+async function connectTestWs(baseUrl, token) {
+  const parsed = new URL(baseUrl);
+  const events = [];
+  const decoderState = { buffer: Buffer.alloc(0) };
+  let upgraded = false;
+  let headBuf = Buffer.alloc(0);
+
+  const socket = await new Promise((resolve, reject) => {
+    const s = net.connect({ host: parsed.hostname, port: Number(parsed.port) }, () => {
+      const key = crypto.randomBytes(16).toString("base64");
+      s.write(
+        `GET /api/v1/ws?token=${encodeURIComponent(token)} HTTP/1.1\r\n` +
+          `Host: ${parsed.host}\r\n` +
+          `Upgrade: websocket\r\n` +
+          `Connection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n\r\n`
+      );
+    });
+    s.on("error", reject);
+    s.on("data", (chunk) => {
+      if (!upgraded) {
+        headBuf = Buffer.concat([headBuf, chunk]);
+        const idx = headBuf.indexOf("\r\n\r\n");
+        if (idx === -1) return;
+        const headerText = headBuf.subarray(0, idx).toString("utf8");
+        if (!headerText.includes("101")) {
+          reject(new Error(`WS upgrade failed: ${headerText.split("\r\n")[0]}`));
+          return;
+        }
+        upgraded = true;
+        const rest = headBuf.subarray(idx + 4);
+        if (rest.length > 0) {
+          for (const f of decodeWsFrames(decoderState, rest)) {
+            if (f.opcode === 0x1) {
+              try { events.push(JSON.parse(f.payload.toString("utf8"))); } catch {}
+            }
+          }
+        }
+        resolve(s);
+        return;
+      }
+      for (const f of decodeWsFrames(decoderState, chunk)) {
+        if (f.opcode === 0x1) {
+          try { events.push(JSON.parse(f.payload.toString("utf8"))); } catch {}
+        }
+      }
+    });
+  });
+
+  return {
+    events,
+    close: () => {
+      try { socket.destroy(); } catch {}
+    },
+  };
+}
+
+async function waitUntil(fn, timeoutMs = 4000, intervalMs = 30) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
+}
+
+test("CatLink v1.6 Remote Control: devices, wallpaper ETag/304 & no-store, pre-validated PIN, NaN/null guards, grace reclaim, concurrent lifecycle & clipboard", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v16-remote-"));
+  const wpFile = path.join(tmpDir, "demo-wallpaper.webp");
+  await fs.writeFile(wpFile, makeValidWebp(512));
+
+  const ringStore = new RelayRingStore({ dbPath: path.join(tmpDir, "ring.sqlite") });
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_catlink_bridge",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore,
+    subscribedEntities: [CATLINK_OWNER_ENTITY],
+  });
+  const fakeHost = createFakeRemoteHostAdapter({ wallpaperPath: wpFile, initialInstalled: false });
+  const gateway = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    bundleWorkDir: tmpDir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    remoteHostAdapter: fakeHost,
+    remoteConfig: {
+      device_id: "dev_demo_host",
+      remote_relay_secret: "demo-remote-relay-hmac-secret-32-bytes",
+      remote_relay_sni: "catremote-v1.internal",
+      idle_shutdown_sec: 1,
+      clipboard_poll_ms: 180,
+    },
+  });
+
+  let ws;
+  try {
+    await gateway.start();
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+
+    // 1. Health reports version 1.6 and directory reflects remote_desktop_ready=false before install
+    const health = await (await fetch(`${gateway.baseUrl}/api/v1/health`)).json();
+    assert.equal(health.version, "1.6");
+    const dirBefore = await (await fetch(`${gateway.baseUrl}/api/v1/directory?refresh=1`, { headers })).json();
+    assert.equal(dirBefore.data.sections.devices[0].remote_desktop_ready, false);
+
+    // 2. GET /api/v1/remote/devices & wallpaper binary + exact dev.wallpaper_etag 304 + query-token no-store
+    const devRes = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/devices?include_wallpaper_b64=1`, { headers })
+    ).json();
+    assert.equal(devRes.ok, true);
+    const dev = devRes.data.devices[0];
+    assert.equal(dev.device_id, "dev_demo_host");
+    assert.equal(dev.displays[0].refresh_hz, 120);
+    assert.deepEqual(dev.gpu_encoders, ["amf", "nvenc"]);
+    assert.ok(dev.wallpaper_thumb_b64 && Buffer.from(dev.wallpaper_thumb_b64, "base64").length === 512);
+
+    const wpHttp1 = await fetch(`${gateway.baseUrl}${dev.wallpaper_url}?token=${encodeURIComponent(AUTH_TOKEN)}`);
+    assert.equal(wpHttp1.status, 200);
+    assert.equal(wpHttp1.headers.get("content-type"), "image/webp");
+    assert.equal(wpHttp1.headers.get("cache-control"), "private, no-store");
+    assert.equal(wpHttp1.headers.get("etag"), `"${dev.wallpaper_etag}"`);
+    assert.equal((await wpHttp1.arrayBuffer()).byteLength, 512);
+
+    // Using dev.wallpaper_etag directly in If-None-Match MUST return 304!
+    const wpHttp304 = await fetch(`${gateway.baseUrl}/api/v1/remote/devices/${encodeURIComponent(pool.peerId)}/wallpaper`, {
+      headers: { Authorization: `Bearer ${AUTH_TOKEN}`, "If-None-Match": dev.wallpaper_etag },
+    });
+    assert.equal(wpHttp304.status, 304);
+
+    // 3. Negative case: prepare when Apollo is NOT installed -> 503 APOLLO_NOT_INSTALLED
+    const notInst = await fetch(`${gateway.baseUrl}/api/v1/remote/session/prepare`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ display_mode: "virtual_20_9", fps: 120 }),
+    });
+    assert.equal(notInst.status, 503);
+    assert.equal((await notInst.json()).error_code, "APOLLO_NOT_INSTALLED");
+
+    // 4. Negative case: invalid 3-digit PIN -> 400 PIN_INVALID and MUST NOT wake Apollo (launchCalls === 0!)
+    fakeHost.state.setInstalled(true);
+    const dirAfter = await (await fetch(`${gateway.baseUrl}/api/v1/directory?refresh=1`, { headers })).json();
+    assert.equal(dirAfter.data.sections.devices[0].remote_desktop_ready, true);
+
+    const badPin = await fetch(`${gateway.baseUrl}/api/v1/remote/session/prepare`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ pin: "123", client_name: "CatLink-Phone-Demo" }),
+    });
+    assert.equal(badPin.status, 400);
+    assert.equal((await badPin.json()).error_code, "PIN_INVALID");
+    assert.equal(fakeHost.state.getLaunchCalls(), 0, "Invalid PIN must never wake Apollo");
+
+    // 5. Prepare with NaN ticket_ttl_sec falls back safely to valid numeric exp, wakes Apollo, lists apps & auto-pairs PIN
+    ws = await connectTestWs(gateway.baseUrl, AUTH_TOKEN);
+    const prepRes = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          display_mode: "virtual_20_9",
+          fps: 120,
+          bitrate_kbps: 25_000,
+          ticket_ttl_sec: "not_a_number",
+          client_name: "CatLink-Phone-Demo",
+          pin: "4829",
+        }),
+      })
+    ).json();
+    assert.equal(prepRes.ok, true);
+    assert.equal(prepRes.data.width, 2480);
+    assert.equal(prepRes.data.height, 1116);
+    assert.equal(prepRes.data.apollo.running, true);
+    assert.equal(prepRes.data.apollo.apps.length, 2);
+    assert.equal(prepRes.data.pairing.auto_paired, true);
+    assert.equal(fakeHost.state.getPairCalls().length, 1);
+
+    const vOk = gateway.remoteControl.verifySessionTicket(prepRes.data.ticket, undefined, { expectedDeviceId: "dev_demo_host" });
+    assert.equal(vOk.valid, true);
+    assert.equal(vOk.payload.cap_kbps, 18_000);
+    assert.equal(gateway.remoteControl.verifySessionTicket(prepRes.data.ticket, undefined, { expectedDeviceId: "other_dev" }).reason, "DEVICE_MISMATCH");
+    assert.equal(gateway.remoteControl.verifySessionTicket(prepRes.data.ticket + "x").valid, false);
+    assert.equal(
+      gateway.remoteControl.verifySessionTicket(prepRes.data.ticket, Math.floor(Date.now() / 1000) + 9999).reason,
+      "TICKET_EXPIRED"
+    );
+
+    // 6. Bidirectional clipboard + 413 guard + loop-free idempotency + host WS push
+    const tooBig = await fetch(`${gateway.baseUrl}/api/v1/remote/clipboard`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "x".repeat(260 * 1024) }),
+    });
+    assert.equal(tooBig.status, 413);
+
+    const setClip = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/clipboard`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "手机拖选复制的中文测试文本喵～", origin_device_id: "android_phone_demo" }),
+      })
+    ).json();
+    assert.equal(setClip.data.applied, true);
+    assert.equal(fakeHost.state.getClipboard(), "手机拖选复制的中文测试文本喵～");
+
+    const dupClip = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/clipboard`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "手机拖选复制的中文测试文本喵～", origin_device_id: "android_phone_demo" }),
+      })
+    ).json();
+    assert.equal(dupClip.data.applied, false);
+    assert.equal(dupClip.data.seq, setClip.data.seq);
+
+    fakeHost.state.setClipboardExternal("电脑端刚复制的代码片段 const x = 42;");
+    await waitUntil(
+      () => ws.events.some((e) => e.type === "remote_clipboard" && e.data?.text === "电脑端刚复制的代码片段 const x = 42;"),
+      2500
+    );
+
+    // 7. Stop with idle_shutdown_sec: null MUST keep default grace window (NOT immediate kill!)
+    const stopNullIdle = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ session_id: prepRes.data.session_id, immediate: false, idle_shutdown_sec: null }),
+      })
+    ).json();
+    assert.equal(stopNullIdle.data.apollo_stop_action, "scheduled_in_1s");
+    assert.equal(fakeHost.state.getStopCalls(), 0);
+
+    // Re-prepare cancels pending grace shutdown
+    const prep2 = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ display_mode: "primary", client_name: "CatLink-Phone-Demo" }),
+      })
+    ).json();
+    assert.equal(prep2.data.pairing.paired, true);
+    await new Promise((r) => setTimeout(r, 1150));
+    assert.equal(fakeHost.state.getStopCalls(), 0, "Re-prepare during grace window must cancel idle Apollo stop");
+
+    // 8. Concurrent stop(immediate) + prepare MUST serialize cleanly so Apollo ends running!
+    fakeHost.state.setStopDelayMs(120);
+    const [stopConc, prepConc] = await Promise.all([
+      fetch(`${gateway.baseUrl}/api/v1/remote/session/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ session_id: prep2.data.session_id, immediate: true }),
+      }).then((r) => r.json()),
+      new Promise((r) => setTimeout(r, 20)).then(() =>
+        fetch(`${gateway.baseUrl}/api/v1/remote/session/prepare`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ display_mode: "primary", client_name: "CatLink-Phone-Demo" }),
+        }).then((r) => r.json())
+      ),
+    ]);
+    fakeHost.state.setStopDelayMs(0);
+    assert.equal(stopConc.ok, true);
+    assert.equal(prepConc.ok, true);
+    assert.equal((await fakeHost.getApolloStatus()).running, true, "Serialized lifecycle must leave Apollo running after concurrent stop+prepare");
+
+    // 9. Immediate stop reclaims Apollo & stops clipboard polling; idle POST clipboard does NOT silently drop old text after host local copy
+    const stopNow = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ session_id: prepConc.data.session_id, immediate: true }),
+      })
+    ).json();
+    assert.equal(stopNow.data.apollo_stop_action, "stopped_immediately");
+    const readsAfterStop = fakeHost.state.getClipReadCount();
+    await new Promise((r) => setTimeout(r, 420));
+    assert.equal(fakeHost.state.getClipReadCount(), readsAfterStop, "Clipboard monitor must stop completely when idle");
+
+    fakeHost.state.setClipboardExternal("IDLE_LOCAL_CHANGE");
+    const reapplyOld = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/clipboard`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "电脑端刚复制的代码片段 const x = 42;", origin_device_id: "android_phone_demo" }),
+      })
+    ).json();
+    assert.equal(reapplyOld.data.applied, true);
+    assert.equal(fakeHost.state.getClipboard(), "电脑端刚复制的代码片段 const x = 42;");
+  } finally {
+    ws?.close();
+    await gateway.close().catch(() => {});
+    await pool.close().catch(() => {});
+    ringStore.close();
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+function findRelayBinary() {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    process.env.CAT_RELAY_SERVER_BIN,
+    path.resolve(here, "../server/target/release/cat-relay-server.exe"),
+    path.resolve(here, "../server/target/release/cat-relay-server"),
+    path.resolve(here, "../relay-server/target/release/cat-relay-server.exe"),
+    path.resolve(here, "../relay-server/target/release/cat-relay-server"),
+  ].filter(Boolean);
+  return candidates.find((p) => existsSync(p)) ?? null;
+}
+
+async function spawnRelayServer(binPath, { nodeId, workDir, clusterSecret, priority = 100 }) {
+  await fs.mkdir(workDir, { recursive: true });
+  const proc = spawn(
+    binPath,
+    ["--node-id", nodeId, "--listen", "127.0.0.1:0", "--data-dir", workDir, "--cluster-secret", clusterSecret, "--priority", String(priority), "--worker-threads", "2"],
+    { stdio: ["ignore", "pipe", "ignore"], windowsHide: true }
+  );
+  const rl = readline.createInterface({ input: proc.stdout });
+  const listening = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} reject(new Error(`Timeout ${nodeId}`)); }, 10_000);
+    proc.once("exit", (code) => { clearTimeout(timer); reject(new Error(`${nodeId} exit ${code}`)); });
+    rl.on("line", (line) => {
+      try {
+        const obj = JSON.parse(line);
+        if (obj.event === "listening" && obj.listen) { clearTimeout(timer); resolve(obj); }
+      } catch {}
+    });
+  });
+  rl.on("line", () => {});
+  const port = Number(String(listening.listen).split(":").pop());
+  return {
+    port,
+    certSha256: listening.cert_sha256,
+    close: async () => {
+      rl.close();
+      if (proc.exitCode === null) {
+        proc.kill("SIGKILL");
+        await new Promise((r) => proc.once("exit", r)).catch(() => {});
+      }
+    },
+  };
+}
+
+test("CatLink v1.6 Remote Control 5G E2E: Real dual-cloud RPC allowlist, payload-bound signal sync_proof_v2, inbound 5G frames & tamper/amplification rejection", async (t) => {
+  const binPath = findRelayBinary();
+  if (!binPath) {
+    t.skip("cat-relay-server binary not present");
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v16-remote-5g-"));
+  const nodeA = await spawnRelayServer(binPath, { nodeId: "relay-node-a", workDir: path.join(tmpDir, "a"), clusterSecret: CLUSTER_SECRET, priority: 100 });
+  const nodeB = await spawnRelayServer(binPath, { nodeId: "relay-node-b", workDir: path.join(tmpDir, "b"), clusterSecret: CLUSTER_SECRET, priority: 100 });
+
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    cluster_id: "catlink-v16-remote-5g",
+    epoch: 7,
+    updated_at_ms: Date.now(),
+    nodes: [
+      { node_id: "relay-node-a", endpoints: [{ host: "127.0.0.1", port: nodeA.port }], cert_sha256: nodeA.certSha256, state: "ACTIVE", priority: 100 },
+      { node_id: "relay-node-b", endpoints: [{ host: "127.0.0.1", port: nodeB.port }], cert_sha256: nodeB.certSha256, state: "ACTIVE", priority: 100 },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+  const mobileManifest = signClusterManifest(CLUSTER_SECRET, {
+    cluster_id: "catlink-v16-remote-5g",
+    epoch: 7,
+    updated_at_ms: Date.now(),
+    nodes: [
+      { node_id: "relay-node-b", endpoints: [{ host: "127.0.0.1", port: nodeB.port }], cert_sha256: nodeB.certSha256, state: "ACTIVE", priority: 100 },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  const bridgeStore = new RelayRingStore({ dbPath: path.join(tmpDir, "bridge.sqlite") });
+  const mobileStore = new RelayRingStore({ dbPath: path.join(tmpDir, "mobile.sqlite") });
+  const bridgePool = new CloudRelayPool({
+    peerId: "P_dev_catlink_bridge",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: bridgeStore,
+    initialManifest: manifest,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, CATLINK_RPC_ENTITY],
+  });
+  const mobilePool = new CloudRelayPool({
+    peerId: "P_owner_android_5g",
+    machineId: "mobile",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: mobileStore,
+    initialManifest: mobileManifest,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, "L_victim_entity"],
+  });
+  const fakeHost = createFakeRemoteHostAdapter({ initialInstalled: true });
+  const gateway = new LocalAppGateway({
+    pool: bridgePool,
+    authToken: AUTH_TOKEN,
+    bundleWorkDir: tmpDir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    remoteHostAdapter: fakeHost,
+    remoteConfig: {
+      device_id: "dev_5g_host",
+      preferred_relay_node_id: "relay-node-b",
+    },
+  });
+  const rpcResponder = new CatLinkRpcResponder({
+    pool: bridgePool,
+    gateway,
+    authToken: AUTH_TOKEN,
+    rpcEntity: CATLINK_RPC_ENTITY,
+    ownerEntity: CATLINK_OWNER_ENTITY,
+  });
+
+  const send5gRpc = async (method, reqPath, body = null, query = {}) => {
+    const reqId = `rpc_v16_${crypto.randomBytes(4).toString("hex")}`;
+    const tsMs = Date.now();
+    const proof = computeRpcTokenProofV2(AUTH_TOKEN, {
+      reqId,
+      tsMs,
+      method,
+      path: reqPath,
+      query,
+      body,
+      replyEntity: CATLINK_OWNER_ENTITY,
+    });
+    const replyPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`5G RPC timeout ${method} ${reqPath}`)), 5000);
+      const onMsg = (rec) => {
+        if (rec?.payload?.op === "catlink_rpc_reply" && rec?.payload?.meta?.req_id === reqId) {
+          clearTimeout(timer);
+          mobilePool.off("message", onMsg);
+          resolve({ status: rec.payload.meta.status, body: JSON.parse(rec.payload.body) });
+        }
+      };
+      mobilePool.on("message", onMsg);
+    });
+    await mobilePool.sendMessage({
+      targetEntity: CATLINK_RPC_ENTITY,
+      originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+      payload: {
+        op: "catlink_rpc",
+        source: "P_owner_android_5g",
+        recipients: [CATLINK_RPC_ENTITY],
+        body: JSON.stringify({ req_id: reqId, ts_ms: tsMs, method, path: reqPath, query, body, reply_entity: CATLINK_OWNER_ENTITY, token_proof_v2: proof }),
+      },
+    });
+    return await replyPromise;
+  };
+
+  let hostWs;
+  try {
+    await bridgePool.start({ waitForAny: true, timeoutMs: 8000 });
+    await waitUntil(() => bridgePool.getAuthenticatedNodeIds().length === 2, 6000);
+    await mobilePool.start({ waitForAny: true, timeoutMs: 8000 });
+    await gateway.start();
+    rpcResponder.start();
+    hostWs = await connectTestWs(gateway.baseUrl, AUTH_TOKEN);
+
+    const receivedControl = [];
+    const victimReceived = [];
+    mobilePool.on("message", (rec) => {
+      if (rec?.target_entity === "L_victim_entity") victimReceived.push(rec);
+      if (rec?.payload?.op === CATLINK_OP_REMOTE_CLIPBOARD || rec?.payload?.op === CATLINK_OP_REMOTE_SIGNAL) {
+        receivedControl.push(rec);
+      }
+    });
+
+    // 1. preferred_relay_node_id ranks relay-node-b first (no hardcoded geo string!)
+    const devRpc = await send5gRpc("GET", "/api/v1/remote/devices");
+    assert.equal(devRpc.status, 200);
+    assert.equal(devRpc.body.data.devices[0].relay_nodes[0].node_id, "relay-node-b");
+
+    // 2. Prepare + signal + clipboard -> mobile receives payload-bound V2-authenticated control frames
+    const prepRpc = await send5gRpc("POST", "/api/v1/remote/session/prepare", { display_mode: "virtual_20_9", fps: 120 });
+    assert.equal(prepRpc.status, 200);
+    const sid = prepRpc.body.data.session_id;
+
+    const clipRpc = await send5gRpc("POST", "/api/v1/remote/clipboard", { text: "5G远控剪贴板内容", origin_device_id: "android_5g" });
+    assert.equal(clipRpc.status, 200);
+
+    const sigRpc = await send5gRpc("POST", "/api/v1/remote/signal", {
+      session_id: sid,
+      kind: "p2p_offer",
+      from_device_id: "android_5g",
+      payload: { ip: "198.51.100.44", port: 44444 },
+    });
+    assert.equal(sigRpc.status, 200);
+
+    await waitUntil(
+      () =>
+        receivedControl.some((r) => r.payload.op === CATLINK_OP_REMOTE_CLIPBOARD) &&
+        receivedControl.some((r) => r.payload.op === CATLINK_OP_REMOTE_SIGNAL),
+      5000
+    );
+
+    // Verify signal sync_proof_v2 cryptographically binds payload_sha256 + device_id + from_device_id!
+    const sigMsg = receivedControl.find((r) => r.payload.op === CATLINK_OP_REMOTE_SIGNAL);
+    const bodySha = sha256Hex(Buffer.from(sigMsg.payload.body, "utf8"));
+    assert.equal(sigMsg.payload.meta.payload_sha256, bodySha);
+    const expectedSigProof = computeSyncProofV2(AUTH_TOKEN, CATLINK_OP_REMOTE_SIGNAL, sid, sigMsg.payload.meta.signal_id, {
+      device_id: "dev_5g_host",
+      from_device_id: "android_5g",
+      kind: "p2p_offer",
+      payload_sha256: bodySha,
+      ts_ms: sigMsg.payload.meta.ts_ms,
+    });
+    assert.equal(sigMsg.payload.meta.sync_proof_v2, expectedSigProof);
+
+    // 3. Inbound 5G tamper rejection: attacker modifies signal payload.body keeping old sync_proof_v2 -> MUST be rejected!
+    const wsBeforeTamper = hostWs.events.length;
+    await mobilePool.sendMessage({
+      targetEntity: CATLINK_OWNER_ENTITY,
+      originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+      payload: {
+        op: CATLINK_OP_REMOTE_SIGNAL,
+        source: "P_owner_android_5g",
+        recipients: [CATLINK_OWNER_ENTITY],
+        body: JSON.stringify({ ip: "203.0.113.99", port: 6666 }), // Tampered!
+        meta: sigMsg.payload.meta,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(
+      hostWs.events.slice(wsBeforeTamper).some((e) => e.type === "remote_signal" && e.data?.payload?.ip === "203.0.113.99"),
+      false,
+      "Tampered 5G remote_signal MUST be rejected"
+    );
+
+    // 4. Valid inbound 5G P_owner remote_clipboard & remote_signal ARE applied locally (and NOT echoed back to cloud!)
+    const inboundText = "5G对称控制帧直写宿主机";
+    const inSha = sha256Hex(Buffer.from(inboundText, "utf8"));
+    const inTs = Date.now();
+    const inClipProof = computeSyncProofV2(AUTH_TOKEN, CATLINK_OP_REMOTE_CLIPBOARD, "android_5g", "77", {
+      origin_device_id: "android_5g",
+      sha256: inSha,
+      updated_at_ms: inTs,
+    });
+    const cloudClipsBefore = receivedControl.filter((r) => r.payload.op === CATLINK_OP_REMOTE_CLIPBOARD).length;
+    await mobilePool.sendMessage({
+      targetEntity: CATLINK_OWNER_ENTITY,
+      originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+      payload: {
+        op: CATLINK_OP_REMOTE_CLIPBOARD,
+        source: "P_owner_android_5g",
+        recipients: [CATLINK_OWNER_ENTITY],
+        body: inboundText,
+        meta: {
+          device_id: "android_5g",
+          origin_device_id: "android_5g",
+          seq: 77,
+          sha256: inSha,
+          updated_at_ms: inTs,
+          sync_proof_v2: inClipProof,
+        },
+      },
+    });
+    await waitUntil(() => fakeHost.state.getClipboard() === inboundText, 3000);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(
+      receivedControl.filter((r) => r.payload.op === CATLINK_OP_REMOTE_CLIPBOARD).length,
+      cloudClipsBefore,
+      "Inbound 5G clipboard must NOT echo back to cloud nodes"
+    );
+
+    // 5. Unauthenticated arbitrary reply_entity amplification MUST be silently dropped
+    await mobilePool.sendMessage({
+      targetEntity: CATLINK_RPC_ENTITY,
+      originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+      payload: {
+        op: "catlink_rpc",
+        source: "P_owner_android_5g",
+        recipients: [CATLINK_RPC_ENTITY],
+        body: JSON.stringify({
+          req_id: "rpc_amp_attack",
+          ts_ms: Date.now(),
+          method: "GET",
+          path: "/api/v1/health",
+          reply_entity: "L_victim_entity",
+          token_proof_v2: "bad",
+        }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(victimReceived.length, 0, "Unauthenticated arbitrary reply_entity MUST produce zero amplification replies");
+
+    // 6. Wallpaper binary route blocked over 5G JSON RPC & zero ring pollution
+    const blockedWp = await send5gRpc("GET", "/api/v1/remote/devices/dev_5g_host/wallpaper");
+    assert.equal(blockedWp.status, 403);
+    assert.equal(blockedWp.body.error_code, "REMOTE_RPC_FORBIDDEN");
+    const inbox = await (
+      await fetch(`${gateway.baseUrl}/api/v1/messages?target_entity=owner:inbox&include_all=1`, {
+        headers: { Authorization: `Bearer ${AUTH_TOKEN}` },
+      })
+    ).json();
+    assert.equal(
+      (inbox.data?.messages ?? []).some((m) => m.op === CATLINK_OP_REMOTE_CLIPBOARD || m.op === CATLINK_OP_REMOTE_SIGNAL),
+      false
+    );
+  } finally {
+    hostWs?.close();
+    rpcResponder.stop();
+    await gateway.close().catch(() => {});
+    await mobilePool.close().catch(() => {});
+    await bridgePool.close().catch(() => {});
+    mobileStore.close();
+    bridgeStore.close();
+    await nodeA.close();
+    await nodeB.close();
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("CatLink v1.6 Apollo v0.4.6 Cookie auth + fail-open rejection + Legacy Basic fallback + mid-write clipboard race gate + orphan expiry", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v16-apollo-"));
+  const tlsIdentity = generateSelfSignedCert("127.0.0.1");
+
+  // 1. Realistic Apollo v0.4.6 loopback HTTPS server: rejects Basic Auth (401), requires POST /api/login -> Cookie
+  let cookieCounter = 0;
+  let activeCookie = "";
+  const apolloLog = [];
+  const apolloServer = https.createServer({ key: tlsIdentity.keyPem, cert: tlsIdentity.certPem }, (req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      let body = {};
+      try { body = JSON.parse(raw || "{}"); } catch {}
+      apolloLog.push({ method: req.method, url: req.url, cookie: req.headers.cookie || "" });
+
+      if (req.url === "/api/login" && req.method === "POST") {
+        if (body.username === "catlink_admin" && body.password === "demo_pass_not_secret") {
+          cookieCounter += 1;
+          activeCookie = `auth=apollo_cookie_${cookieCounter}`;
+          res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": `${activeCookie}; HttpOnly; Path=/` });
+          res.end(JSON.stringify({ status: true }));
+          return;
+        }
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: false, error: "Invalid credentials" }));
+        return;
+      }
+
+      // Strictly require active Cookie (Basic Auth MUST fail with 401 like real Apollo v0.4.6!)
+      if (!activeCookie || req.headers.cookie !== activeCookie) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: false, error: "Unauthorized" }));
+        return;
+      }
+
+      if (req.url === "/api/clients/list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ named_certs: [{ uuid: "client-uuid-demo-01", name: "CatLink-Phone-Demo" }] }));
+        return;
+      }
+      if (req.url === "/api/apps") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ apps: [{ name: "Desktop", uuid: "u1" }, { name: "Virtual Desktop (20:9)", uuid: "u2", "virtual-display": true }] }));
+        return;
+      }
+      if (req.url === "/api/pin") {
+        if (body.pin === "8888") {
+          // Non-JSON HTML 200 MUST NOT fail-open as accepted!
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end("<html><body>Unexpected Error Page</body></html>");
+          return;
+        }
+        if (body.pin === "9999") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: false, error: "PIN expired" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: true, message: "OK" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  // 2. Legacy Sunshine HTTPS server (/api/login returns 404 -> adapter falls back to HTTP Basic Auth)
+  const legacyServer = https.createServer({ key: tlsIdentity.keyPem, cert: tlsIdentity.certPem }, (req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.url === "/api/login") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      if (req.headers.authorization?.startsWith("Basic ") && req.url === "/api/pin") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "true" }));
+        return;
+      }
+      res.writeHead(401);
+      res.end();
+    });
+  });
+
+  await new Promise((r) => apolloServer.listen(0, "127.0.0.1", r));
+  await new Promise((r) => legacyServer.listen(0, "127.0.0.1", r));
+  const apolloPort = apolloServer.address().port;
+  const legacyPort = legacyServer.address().port;
+
+  // Test managed manifest auto-discovery
+  const managedDir = path.join(tmpDir, "managed-apollo");
+  await fs.mkdir(path.join(managedDir, "config"), { recursive: true });
+  await fs.writeFile(
+    path.join(managedDir, "config", "apollo-managed.private.json"),
+    JSON.stringify({
+      apollo_dir: managedDir,
+      executable: path.join(managedDir, "sunshine.exe"),
+      config_file: path.join(managedDir, "config", "sunshine.conf"),
+      webui_port: apolloPort,
+      webui_user: "catlink_admin",
+      webui_pass: "demo_pass_not_secret",
+    }),
+    "utf8"
+  );
+
+  const apolloAdapter = new RemoteHostAdapter({ workDir: tmpDir, apolloDir: managedDir });
+  const legacyAdapter = new RemoteHostAdapter({
+    workDir: tmpDir,
+    apolloApiUrl: `https://127.0.0.1:${legacyPort}`,
+    apolloUsername: "legacy_u",
+    apolloPassword: "legacy_p",
+    loadManagedManifest: false,
+  });
+  const ssrfAdapter = new RemoteHostAdapter({ workDir: tmpDir, apolloApiUrl: "https://198.51.100.99:47990", loadManagedManifest: false });
+  const httpSchemeAdapter = new RemoteHostAdapter({ workDir: tmpDir, apolloApiUrl: "http://127.0.0.1:47990", loadManagedManifest: false });
+
+  // 3. Deterministic mid-write clipboard race test with explicit latches (zero timing flakes!)
+  const ringStore = new RelayRingStore({ dbPath: path.join(tmpDir, "race.sqlite") });
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_race_test",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore,
+    subscribedEntities: [CATLINK_OWNER_ENTITY],
+  });
+  let currentClip = "OLD_HOST_CLIP";
+  let stopCount = 0;
+  let armMidWritePoll = false;
+  let writeEnteredResolve;
+  const writeEntered = new Promise((r) => { writeEnteredResolve = r; });
+  let releaseWrite;
+  const writeGate = new Promise((r) => { releaseWrite = r; });
+  let pollEnteredResolve;
+  const pollEntered = new Promise((r) => { pollEnteredResolve = r; });
+  let releasePoll;
+  const pollGate = new Promise((r) => { releasePoll = r; });
+
+  const racingAdapter = {
+    apolloPorts: { http: 47989, https: 47984, web: 47990, rtsp: 48010, video_udp: 47998, control_udp: 47999, audio_udp: 48000 },
+    resetForStart() {},
+    isApolloInstalled: () => true,
+    getLanIps: () => [],
+    async getHostCapabilities() { return { hostname: "RACE-HOST", os: "Windows", displays: [], gpus: [], gpu_encoders: [], wallpaper_path: null }; },
+    async getWallpaperThumbnail() { return null; },
+    async getApolloStatus() { return { installed: true, running: true, http_ready: true, web_ready: true, ports: this.apolloPorts }; },
+    async isClientPaired() { return true; },
+    async ensureApolloRunning() { return { installed: true, running: true, http_ready: true, web_ready: true, ports: this.apolloPorts }; },
+    async readClipboardText() {
+      if (armMidWritePoll) {
+        armMidWritePoll = false;
+        pollEnteredResolve();
+        await pollGate;
+        return "OLD_HOST_CLIP";
+      }
+      return currentClip;
+    },
+    async writeClipboardText(txt) {
+      writeEnteredResolve();
+      await writeGate;
+      currentClip = txt;
+    },
+    async stopApollo() {
+      stopCount += 1;
+      return { stopped: true, via: "mock" };
+    },
+    close() {},
+  };
+
+  const gateway = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    bundleWorkDir: tmpDir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    remoteHostAdapter: racingAdapter,
+    remoteConfig: {
+      device_id: "dev_race_host",
+      remote_relay_secret: "race-secret-32-bytes-000000000000",
+      clipboard_poll_ms: 100,
+      session_max_idle_ms: 600,
+      idle_shutdown_sec: 0,
+    },
+  });
+
+  try {
+    // Verify Apollo v0.4.6 Cookie auth, apps list, client uuid pairing, re-login on 401 & HTML 200 fail-closed!
+    assert.equal(await apolloAdapter.isClientPaired({ clientUuid: "client-uuid-demo-01" }), true);
+    assert.equal(await apolloAdapter.isClientPaired({ clientName: "CatLink-Mobile" }), false, "Generic client name must not false-match");
+    const apps = await apolloAdapter.listApolloApps();
+    assert.equal(apps.length, 2);
+    assert.equal(apps[1].virtual_display, true);
+
+    const okPair = await apolloAdapter.pairApolloPin({ pin: "1234", clientName: "CatLink-Phone-Demo" });
+    assert.equal(okPair.accepted, true);
+
+    // Expire cookie on server -> next call MUST automatically re-login and succeed!
+    activeCookie = "auth=rotated_force_401";
+    const okAfterRotate = await apolloAdapter.pairApolloPin({ pin: "5678", clientName: "CatLink-Phone-Demo" });
+    assert.equal(okAfterRotate.accepted, true);
+    assert.equal(cookieCounter, 2, "Must auto re-login once on 401");
+
+    // Non-JSON HTML 200 MUST be rejected (fail-closed!)
+    const htmlFail = await apolloAdapter.pairApolloPin({ pin: "8888", clientName: "CatLink-Phone-Demo" });
+    assert.equal(htmlFail.accepted, false);
+    const expFail = await apolloAdapter.pairApolloPin({ pin: "9999", clientName: "CatLink-Phone-Demo" });
+    assert.equal(expFail.accepted, false);
+    assert.equal(expFail.message, "PIN expired");
+
+    // Legacy Sunshine Basic Auth fallback works seamlessly
+    const legacyPair = await legacyAdapter.pairApolloPin({ pin: "2468", clientName: "CatLink-Phone-Demo" });
+    assert.equal(legacyPair.accepted, true);
+
+    // Non-loopback & non-https URLs strictly rejected
+    await assert.rejects(() => ssrfAdapter.pairApolloPin({ pin: "1234", clientName: "X" }), (e) => e?.code === "LOOPBACK_ONLY");
+    await assert.rejects(() => httpSchemeAdapter.pairApolloPin({ pin: "1234", clientName: "X" }), (e) => e?.code === "REMOTE_CONFIG_INVALID");
+
+    // Deterministic mid-write clipboard race: start a slow read -> start POST write -> write finishes -> slow old read returns -> MUST NOT revert!
+    await gateway.start();
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+    await (await fetch(`${gateway.baseUrl}/api/v1/remote/session/prepare`, { method: "POST", headers, body: "{}" })).json();
+
+    armMidWritePoll = true;
+    await pollEntered; // Poll is deterministically paused inside readClipboardText()!
+
+    const postPromise = fetch(`${gateway.baseUrl}/api/v1/remote/clipboard`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "NEW_MOBILE_CLIP", origin_device_id: "phone_demo" }),
+    }).then((r) => r.json());
+    await writeEntered;
+    releaseWrite();
+    const postRes = await postPromise;
+    assert.equal(postRes.data.applied, true);
+    const seqAfterPost = postRes.data.seq;
+
+    // Now release the stale poll read returning OLD_HOST_CLIP -> MUST be discarded!
+    releasePoll();
+    await new Promise((r) => setTimeout(r, 150));
+
+    const clipCheck = await (await fetch(`${gateway.baseUrl}/api/v1/remote/clipboard`, { headers })).json();
+    assert.equal(clipCheck.data.text, "NEW_MOBILE_CLIP");
+    assert.equal(clipCheck.data.seq, seqAfterPost);
+
+    // Wait for orphan session expiry -> auto-reclaim stops Apollo
+    await waitUntil(() => stopCount >= 1, 2000);
+    assert.ok(stopCount >= 1);
+  } finally {
+    apolloAdapter.close();
+    legacyAdapter.close();
+    ssrfAdapter.close();
+    httpSchemeAdapter.close();
+    await gateway.close().catch(() => {});
+    await pool.close().catch(() => {});
+    ringStore.close();
+    await new Promise((r) => apolloServer.close(r));
+    await new Promise((r) => legacyServer.close(r));
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

@@ -1,0 +1,1119 @@
+import crypto from "node:crypto";
+import { ORIGIN_KINDS, createRelayError } from "../protocol.mjs";
+import {
+  CATLINK_OP_REMOTE_CLIPBOARD,
+  CATLINK_OP_REMOTE_SIGNAL,
+  computeSyncProofV2,
+} from "../catlink-rpc.mjs";
+import { streamFileWithRange, truncateUtf8Bytes, writeJson } from "./http-utils.mjs";
+import {
+  MAX_REMOTE_CLIPBOARD_BYTES,
+  MAX_WALLPAPER_THUMB_BYTES,
+  RemoteHostAdapter,
+  clampedFiniteInt,
+} from "./remote-host-adapter.mjs";
+
+const MAX_ACTIVE_SESSIONS = 8;
+const MAX_CLIPBOARD_WRITE_QUEUE = 4;
+const DEFAULT_TICKET_TTL_SEC = 60;
+const MAX_TICKET_TTL_SEC = 300;
+const DEFAULT_IDLE_SHUTDOWN_SEC = 120;
+const MAX_IDLE_SHUTDOWN_SEC = 1_800;
+const DEFAULT_CLIPBOARD_POLL_MS = 600;
+const DEFAULT_SESSION_MAX_IDLE_MS = 4 * 60 * 60 * 1000;
+const MAX_SIGNAL_PAYLOAD_BYTES = 16 * 1024;
+const ALLOWED_DISPLAY_MODES = new Set(["primary", "virtual_20_9", "virtual_custom"]);
+const ALLOWED_TRANSPORTS = new Set(["auto", "lan", "p2p", "relay"]);
+
+function sha256Hex(input) {
+  return crypto.createHash("sha256").update(Buffer.from(String(input ?? ""), "utf8")).digest("hex");
+}
+
+function sanitizeShortToken(raw, maxLen = 64) {
+  return String(raw ?? "")
+    .trim()
+    .replace(/[^a-zA-Z0-9._:-]+/g, "_")
+    .slice(0, maxLen);
+}
+
+/**
+ * Control-plane & signaling coordinator for CatLink Phase 2 Remote Control.
+ * Strictly isolated from video/audio data planes so CatLink-Bridge stays inside its 96 MiB memory cap.
+ */
+export class CatLinkRemoteControl {
+  #pool;
+  #authToken;
+  #ownerSyncEntity;
+  #broadcastWs;
+  #hostAdapter;
+  #deviceId;
+  #relaySni;
+  #preferredRelayNodeId;
+  #remoteRelayCerts;
+  #ticketSecret;
+  #defaultIdleShutdownSec;
+  #defaultRelayMaxKbps;
+  #clipboardPollMs;
+  #sessionMaxIdleMs;
+  #stunServers;
+  #rateLimitDisabled;
+
+  #sessions = new Map(); // sessionId -> sessionObj
+  #lifecycleChain = Promise.resolve();
+  #preparingCount = 0;
+  #idleShutdownTimer = null;
+  #clipboardPollTimer = null;
+  #clipboardWatcherStop = null;
+  #clipboardBaselineReady = false;
+  #clipboardPolling = false;
+  #clipboardWritingCount = 0;
+  #clipboardWriteGen = 0;
+  #clipboardWriteQueued = 0;
+  #clipboardWriteChain = Promise.resolve();
+  #clipboardSeq = 0;
+  #clipboardText = "";
+  #clipboardSha256 = sha256Hex("");
+  #clipboardOrigin = "host";
+  #clipboardUpdatedAtMs = 0;
+  #rateBuckets = new Map(); // bucketKey -> { windowStartMs, count }
+  #closed = false;
+
+  constructor({
+    pool,
+    authToken,
+    ownerSyncEntity = null,
+    broadcastWs,
+    hostAdapter = null,
+    workDir = null,
+    remoteConfig = {},
+    lanIpsProvider = null,
+  }) {
+    this.#pool = pool;
+    this.#authToken = String(authToken ?? "");
+    this.#ownerSyncEntity = ownerSyncEntity ?? null;
+    this.#broadcastWs = typeof broadcastWs === "function" ? broadcastWs : () => {};
+    const cfg = remoteConfig && typeof remoteConfig === "object" ? remoteConfig : {};
+    this.#deviceId = sanitizeShortToken(cfg.device_id || `dev_${pool.machineId || "local"}`, 48) || "dev_local";
+    this.#relaySni = String(cfg.remote_relay_sni || "catremote-v1.internal").trim();
+    this.#preferredRelayNodeId = typeof cfg.preferred_relay_node_id === "string" ? cfg.preferred_relay_node_id.trim() : "";
+    this.#remoteRelayCerts =
+      cfg.remote_relay_certs && typeof cfg.remote_relay_certs === "object" ? { ...cfg.remote_relay_certs } : {};
+    const explicitSecret = String(cfg.remote_relay_secret || "").trim();
+    if (explicitSecret) {
+      this.#ticketSecret = explicitSecret;
+    } else if (this.#authToken.length >= 8) {
+      this.#ticketSecret = crypto
+        .createHmac("sha256", Buffer.from(this.#authToken, "utf8"))
+        .update("catlink-remote-ticket-v1", "utf8")
+        .digest("hex");
+    } else {
+      // Never fall back to a static secret string
+      this.#ticketSecret = crypto.randomBytes(32).toString("hex");
+    }
+    this.#defaultIdleShutdownSec = clampedFiniteInt(
+      cfg.idle_shutdown_sec,
+      DEFAULT_IDLE_SHUTDOWN_SEC,
+      0,
+      MAX_IDLE_SHUTDOWN_SEC
+    );
+    this.#defaultRelayMaxKbps = clampedFiniteInt(cfg.relay_max_bitrate_kbps, 18_000, 1_000, 40_000);
+    this.#clipboardPollMs = clampedFiniteInt(cfg.clipboard_poll_ms, DEFAULT_CLIPBOARD_POLL_MS, 100, 5_000);
+    this.#sessionMaxIdleMs = clampedFiniteInt(
+      cfg.session_max_idle_ms,
+      DEFAULT_SESSION_MAX_IDLE_MS,
+      500,
+      24 * 60 * 60 * 1000
+    );
+    this.#rateLimitDisabled = cfg.rate_limit_disabled === true;
+    this.#stunServers =
+      Array.isArray(cfg.stun_servers) && cfg.stun_servers.length > 0
+        ? cfg.stun_servers.map(String)
+        : ["stun:stun.miwifi.com:3478", "stun:stun.qq.com:3478"];
+
+    this.#hostAdapter =
+      hostAdapter ??
+      new RemoteHostAdapter({
+        workDir: cfg.work_dir ?? (workDir ? `${workDir}/remote` : undefined),
+        cacheDir: cfg.cache_dir,
+        apolloDir: cfg.apollo_dir,
+        apolloExe: cfg.apollo_exe,
+        apolloArgs: cfg.apollo_args,
+        apolloManagedFile: cfg.apollo_managed_file,
+        apolloApiUrl: cfg.apollo_api_url,
+        apolloUsername: cfg.apollo_username,
+        apolloPassword: cfg.apollo_password,
+        apolloStateFile: cfg.apollo_state_file,
+        apolloPorts: cfg.apollo_ports,
+        managedStartCmd: cfg.managed_start_cmd,
+        managedStopCmd: cfg.managed_stop_cmd,
+        startupWaitMs: cfg.startup_wait_ms,
+        ffmpegPath: cfg.ffmpeg_path,
+        lanIpsProvider: lanIpsProvider ?? cfg.lan_ips_provider,
+      });
+  }
+
+  get deviceId() {
+    return this.#deviceId;
+  }
+
+  isRemoteReady() {
+    return Boolean(this.#hostAdapter?.isApolloInstalled?.());
+  }
+
+  #matchesLocalDevice(id) {
+    return id === this.#deviceId || id === this.#pool.machineId || id === this.#pool.peerId;
+  }
+
+  #checkRateLimit(bucket, maxPerWindow, windowMs = 10_000) {
+    if (this.#rateLimitDisabled) return true;
+    const now = Date.now();
+    let entry = this.#rateBuckets.get(bucket);
+    if (!entry || now - entry.windowStartMs >= windowMs) {
+      entry = { windowStartMs: now, count: 0 };
+      this.#rateBuckets.set(bucket, entry);
+    }
+    if (entry.count >= maxPerWindow) return false;
+    entry.count += 1;
+    return true;
+  }
+
+  #runLifecycleSerialized(fn) {
+    const next = this.#lifecycleChain.then(fn, fn);
+    this.#lifecycleChain = next.then(() => {}, () => {});
+    return next;
+  }
+
+  resetForStart() {
+    this.#closed = false;
+    this.#hostAdapter?.resetForStart?.();
+  }
+
+  #signSessionTicket(payloadObj) {
+    const bodyB64 = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
+    const mac = crypto
+      .createHmac("sha256", Buffer.from(this.#ticketSecret, "utf8"))
+      .update(`CRMT-TICKET-V1|${bodyB64}`, "utf8")
+      .digest("base64url");
+    return `${bodyB64}.${mac}`;
+  }
+
+  verifySessionTicket(ticket, nowSec = Math.floor(Date.now() / 1000), { expectedDeviceId = null } = {}) {
+    const parts = String(ticket ?? "").split(".");
+    if (parts.length !== 2) return { valid: false, reason: "FORMAT_INVALID" };
+    const [bodyB64, sigB64] = parts;
+    const expected = crypto
+      .createHmac("sha256", Buffer.from(this.#ticketSecret, "utf8"))
+      .update(`CRMT-TICKET-V1|${bodyB64}`, "utf8")
+      .digest("base64url");
+    const a = Buffer.from(sigB64, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { valid: false, reason: "SIGNATURE_INVALID" };
+    }
+    try {
+      const payload = JSON.parse(Buffer.from(bodyB64, "base64url").toString("utf8"));
+      if (
+        !payload ||
+        typeof payload !== "object" ||
+        Array.isArray(payload) ||
+        typeof payload.sid !== "string" ||
+        payload.sid.length === 0 ||
+        typeof payload.exp !== "number" ||
+        !Number.isFinite(payload.exp)
+      ) {
+        return { valid: false, reason: "PAYLOAD_INVALID" };
+      }
+      if (typeof payload.iat === "number" && Number.isFinite(payload.iat) && payload.iat > nowSec + 60) {
+        return { valid: false, reason: "TICKET_NOT_YET_VALID" };
+      }
+      if (payload.exp < nowSec) {
+        return { valid: false, reason: "TICKET_EXPIRED" };
+      }
+      if (expectedDeviceId && payload.dev !== expectedDeviceId) {
+        return { valid: false, reason: "DEVICE_MISMATCH" };
+      }
+      return { valid: true, payload };
+    } catch {
+      return { valid: false, reason: "PAYLOAD_INVALID" };
+    }
+  }
+
+  #buildRelayEndpoints() {
+    const effective = this.#pool.getEffectiveCloudNodes?.() ?? [];
+    const nodes = [];
+    for (const node of effective) {
+      if (!node?.node_id || node.state === "DRAINING" || node.state === "IDLE") continue;
+      const ep = Array.isArray(node.endpoints) ? node.endpoints[0] : null;
+      if (!ep?.host) continue;
+      const overrideCert = this.#remoteRelayCerts[node.node_id];
+      nodes.push({
+        node_id: node.node_id,
+        host: ep.host,
+        port: 443,
+        sni: this.#relaySni,
+        cert_sha256: typeof overrideCert === "string" && overrideCert ? overrideCert : (node.cert_sha256 ?? ""),
+        priority: Number(node.priority ?? 100),
+      });
+    }
+    nodes.sort((a, b) => {
+      const prioDiff = b.priority - a.priority;
+      if (prioDiff !== 0) return prioDiff;
+      if (this.#preferredRelayNodeId) {
+        const aPref = a.node_id === this.#preferredRelayNodeId ? -1 : 0;
+        const bPref = b.node_id === this.#preferredRelayNodeId ? -1 : 0;
+        if (aPref !== bPref) return aPref - bPref;
+      }
+      return a.node_id.localeCompare(b.node_id);
+    });
+    return nodes;
+  }
+
+  #cancelIdleShutdown() {
+    if (this.#idleShutdownTimer) {
+      clearTimeout(this.#idleShutdownTimer);
+      this.#idleShutdownTimer = null;
+    }
+  }
+
+  #scheduleIdleShutdown(delaySec) {
+    this.#cancelIdleShutdown();
+    if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
+    const execStop = () => {
+      void this.#runLifecycleSerialized(async () => {
+        if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
+        await this.#hostAdapter.stopApollo().catch(() => {});
+      });
+    };
+    if (delaySec <= 0) {
+      execStop();
+      return;
+    }
+    this.#idleShutdownTimer = setTimeout(() => {
+      this.#idleShutdownTimer = null;
+      execStop();
+    }, delaySec * 1000);
+    this.#idleShutdownTimer.unref?.();
+  }
+
+  #ingestHostClipboardSample(text, { fromWatcher = false } = {}) {
+    if (this.#closed || this.#sessions.size === 0 || this.#clipboardWritingCount > 0) return;
+    const normalized = truncateUtf8Bytes(String(text ?? ""), MAX_REMOTE_CLIPBOARD_BYTES);
+    const digest = sha256Hex(normalized);
+    if (!this.#clipboardBaselineReady) {
+      // First observation after prepare only aligns baseline without broadcasting stale host secret
+      this.#clipboardText = normalized;
+      this.#clipboardSha256 = digest;
+      this.#clipboardOrigin = this.#deviceId;
+      this.#clipboardUpdatedAtMs = Date.now();
+      this.#clipboardBaselineReady = true;
+      return;
+    }
+    if (digest === this.#clipboardSha256) return;
+    this.#clipboardText = normalized;
+    this.#clipboardSha256 = digest;
+    this.#clipboardSeq += 1;
+    this.#clipboardOrigin = this.#deviceId;
+    this.#clipboardUpdatedAtMs = Date.now();
+    this.#fanoutClipboardEvent({ includeCloud: true, fromWatcher });
+  }
+
+  #ensureClipboardMonitor() {
+    if (this.#closed || this.#sessions.size === 0) return;
+    // Prefer single long-lived OS sequence watcher (zero repeated PowerShell cold-starts)
+    if (!this.#clipboardWatcherStop && typeof this.#hostAdapter.startClipboardWatcher === "function") {
+      const stopFn = this.#hostAdapter.startClipboardWatcher(
+        (text) => this.#ingestHostClipboardSample(text, { fromWatcher: true }),
+        { pollMs: this.#clipboardPollMs }
+      );
+      if (typeof stopFn === "function") {
+        this.#clipboardWatcherStop = stopFn;
+      }
+    }
+    if (!this.#clipboardPollTimer) {
+      // When watcher is active, timer only runs lightweight orphan-session sweep (every max(1s, pollMs))
+      const timerInterval = this.#clipboardWatcherStop ? Math.max(1_000, this.#clipboardPollMs) : this.#clipboardPollMs;
+      this.#clipboardPollTimer = setInterval(() => {
+        void this.#pollHostClipboardOnce();
+      }, timerInterval);
+      this.#clipboardPollTimer.unref?.();
+    }
+  }
+
+  #stopClipboardMonitorIfIdle() {
+    if (this.#sessions.size > 0) return;
+    if (this.#clipboardWatcherStop) {
+      try { this.#clipboardWatcherStop(); } catch {}
+      this.#clipboardWatcherStop = null;
+    }
+    if (this.#clipboardPollTimer) {
+      clearInterval(this.#clipboardPollTimer);
+      this.#clipboardPollTimer = null;
+    }
+    this.#clipboardBaselineReady = false;
+  }
+
+  #pruneStaleSessions(nowMs = Date.now()) {
+    let pruned = 0;
+    for (const [sid, s] of this.#sessions.entries()) {
+      if (nowMs - Number(s.last_activity_ms ?? s.created_at_ms ?? 0) > this.#sessionMaxIdleMs) {
+        this.#sessions.delete(sid);
+        pruned += 1;
+      }
+    }
+    if (pruned > 0 && this.#sessions.size === 0) {
+      this.#stopClipboardMonitorIfIdle();
+      this.#scheduleIdleShutdown(this.#defaultIdleShutdownSec);
+    }
+    return pruned;
+  }
+
+  async #pollHostClipboardOnce() {
+    if (this.#closed) return;
+    this.#pruneStaleSessions();
+    if (this.#sessions.size === 0 || this.#clipboardWatcherStop) return;
+    if (this.#clipboardPolling || this.#clipboardWritingCount > 0) return;
+    this.#clipboardPolling = true;
+    const readGen = this.#clipboardWriteGen;
+    try {
+      const text = await this.#hostAdapter.readClipboardText();
+      // Discard stale read if any write started or finished while read was in-flight
+      if (this.#closed || this.#clipboardWritingCount > 0 || readGen !== this.#clipboardWriteGen) return;
+      this.#ingestHostClipboardSample(text, { fromWatcher: false });
+    } catch {
+      // Ignore transient clipboard lock while another app holds OpenClipboard
+    } finally {
+      this.#clipboardPolling = false;
+    }
+  }
+
+  #fanoutClipboardEvent({ includeCloud = true } = {}) {
+    const eventData = {
+      device_id: this.#deviceId,
+      origin_device_id: this.#clipboardOrigin,
+      seq: this.#clipboardSeq,
+      sha256: this.#clipboardSha256,
+      text: this.#clipboardText,
+      bytes: Buffer.byteLength(this.#clipboardText, "utf8"),
+      updated_at_ms: this.#clipboardUpdatedAtMs,
+    };
+    this.#broadcastWs({ type: "remote_clipboard", data: eventData }, null);
+    if (includeCloud && this.#ownerSyncEntity && this.#pool.getAuthenticatedNodeIds().length > 0) {
+      const syncProofV2 = computeSyncProofV2(
+        this.#authToken,
+        CATLINK_OP_REMOTE_CLIPBOARD,
+        this.#deviceId,
+        String(this.#clipboardSeq),
+        {
+          origin_device_id: this.#clipboardOrigin,
+          sha256: this.#clipboardSha256,
+          updated_at_ms: this.#clipboardUpdatedAtMs,
+        }
+      );
+      void this.#pool
+        .sendMessage({
+          targetEntity: this.#ownerSyncEntity,
+          originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+          dedupeKey: `remote-clip:${this.#deviceId}:${this.#clipboardSeq}`,
+          fanoutAllNodes: true,
+          payload: {
+            op: CATLINK_OP_REMOTE_CLIPBOARD,
+            source: this.#pool.peerId,
+            recipients: [this.#ownerSyncEntity],
+            body: this.#clipboardText,
+            meta: {
+              device_id: this.#deviceId,
+              origin_device_id: this.#clipboardOrigin,
+              seq: this.#clipboardSeq,
+              sha256: this.#clipboardSha256,
+              updated_at_ms: this.#clipboardUpdatedAtMs,
+              sync_proof: syncProofV2,
+              sync_proof_v2: syncProofV2,
+            },
+          },
+        })
+        .catch(() => {});
+    }
+  }
+
+  async handleGetDevices({ getParam }) {
+    const forceRefresh = getParam("refresh") === "1" || getParam("refresh") === "true";
+    const includeWallpaperB64 = getParam("include_wallpaper_b64") === "1" || getParam("include_wallpaper_b64") === "true";
+
+    // Refresh hardware capabilities first so wallpaper thumbnail always sees the fresh path on ?refresh=1
+    const [caps, apollo] = await Promise.all([
+      this.#hostAdapter.getHostCapabilities({ forceRefresh }),
+      this.#hostAdapter.getApolloStatus(),
+    ]);
+    const thumb = await this.#hostAdapter.getWallpaperThumbnail({ caps });
+
+    let wallpaperB64 = null;
+    if (includeWallpaperB64 && thumb?.filePath) {
+      try {
+        const fsMod = await import("node:fs/promises");
+        const buf = await fsMod.readFile(thumb.filePath);
+        if (buf.length > 0 && buf.length <= MAX_WALLPAPER_THUMB_BYTES) {
+          wallpaperB64 = buf.toString("base64");
+        }
+      } catch {
+        wallpaperB64 = null;
+      }
+    }
+
+    const activeSessions = [...this.#sessions.values()].map((s) => ({
+      session_id: s.session_id,
+      client_name: s.client_name,
+      display_mode: s.display_mode,
+      width: s.width,
+      height: s.height,
+      fps: s.fps,
+      created_at_ms: s.created_at_ms,
+    }));
+
+    const device = {
+      device_id: this.#deviceId,
+      machine_id: this.#pool.machineId,
+      peer_id: this.#pool.peerId,
+      hostname: caps.hostname,
+      os: caps.os,
+      online: true,
+      remote_ready: apollo.installed,
+      apollo_installed: apollo.installed,
+      apollo_running: apollo.running,
+      apollo_ports: apollo.ports,
+      gpus: caps.gpus,
+      gpu_encoders: caps.gpu_encoders,
+      displays: caps.displays,
+      lan_ips: this.#hostAdapter.getLanIps(),
+      relay_nodes: this.#buildRelayEndpoints(),
+      active_session_count: activeSessions.length,
+      active_sessions: activeSessions,
+      wallpaper_etag: thumb?.etag ?? null,
+      wallpaper_mime: thumb?.mime ?? null,
+      wallpaper_bytes: thumb?.bytes ?? 0,
+      wallpaper_url: thumb ? `/api/v1/remote/devices/${encodeURIComponent(this.#deviceId)}/wallpaper` : null,
+      ...(includeWallpaperB64 ? { wallpaper_thumb_b64: wallpaperB64 } : {}),
+    };
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          devices: [device],
+          updated_at_ms: Date.now(),
+        },
+      },
+    };
+  }
+
+  async handleHttpWallpaperGet(req, res, deviceId, { usedQueryToken = false } = {}) {
+    if (!this.#matchesLocalDevice(deviceId)) {
+      const safeId = sanitizeShortToken(deviceId, 64);
+      writeJson(res, 404, { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${safeId}` });
+      return;
+    }
+    const thumb = await this.#hostAdapter.getWallpaperThumbnail();
+    if (!thumb?.filePath) {
+      writeJson(res, 404, { ok: false, error_code: "WALLPAPER_UNAVAILABLE", error_message: "Desktop wallpaper thumbnail unavailable" });
+      return;
+    }
+    await streamFileWithRange(req, res, thumb.filePath, `wallpaper_${thumb.etag}.webp`, "image/webp", {
+      etagOverride: `"${thumb.etag}"`,
+      cacheControlOverride: usedQueryToken ? "private, no-store" : "private, max-age=300",
+    });
+  }
+
+  async handleSessionPrepare({ body }) {
+    if (this.#closed) {
+      return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+    }
+    if (!this.#checkRateLimit("prepare", 12, 10_000)) {
+      return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote prepare requests" } };
+    }
+
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    const targetDevice = payload.device_id ? String(payload.device_id).trim() : this.#deviceId;
+    if (!this.#matchesLocalDevice(targetDevice)) {
+      return {
+        status: 404,
+        body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${sanitizeShortToken(targetDevice, 64)}` },
+      };
+    }
+
+    // Pure input validation BEFORE cancelling shutdown timers or waking Apollo
+    const hasPin = payload.pin !== undefined && payload.pin !== null && String(payload.pin).trim() !== "";
+    const cleanPin = hasPin ? String(payload.pin).trim() : "";
+    if (hasPin && !/^\d{4}$/.test(cleanPin)) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "PIN_INVALID", error_message: "Apollo pairing PIN must be exactly 4 digits" },
+      };
+    }
+    const ttlSec = clampedFiniteInt(payload.ticket_ttl_sec, DEFAULT_TICKET_TTL_SEC, 15, MAX_TICKET_TTL_SEC);
+
+    const displayMode = ALLOWED_DISPLAY_MODES.has(payload.display_mode) ? payload.display_mode : "primary";
+    const transport = ALLOWED_TRANSPORTS.has(payload.transport) ? payload.transport : "auto";
+    const rawW = Number(payload.width);
+    const width =
+      payload.width !== null && payload.width !== undefined && Number.isInteger(rawW) && rawW >= 640 && rawW <= 7680
+        ? rawW
+        : displayMode === "virtual_20_9"
+          ? 2480
+          : null;
+    const rawH = Number(payload.height);
+    const height =
+      payload.height !== null && payload.height !== undefined && Number.isInteger(rawH) && rawH >= 480 && rawH <= 4320
+        ? rawH
+        : displayMode === "virtual_20_9"
+          ? 1116
+          : null;
+    const fps = clampedFiniteInt(payload.fps, 60, 15, 240);
+    const bitrateKbps = clampedFiniteInt(payload.bitrate_kbps, 12_000, 500, 100_000);
+    const clientUuid = sanitizeShortToken(payload.client_uuid || "", 64);
+    const clientName =
+      String(payload.client_name ?? "CatLink-Mobile")
+        .replace(/[\u0000-\u001f\u007f]/g, "")
+        .trim()
+        .slice(0, 64) || "CatLink-Mobile";
+
+    this.#preparingCount += 1;
+    let launchedByThisCall = false;
+    try {
+      this.#cancelIdleShutdown();
+
+      // Serialize Apollo wake-up against any in-flight stopApollo() so newly started Apollo is never killed
+      const apollo = await this.#runLifecycleSerialized(async () => {
+        if (this.#closed) return { installed: false, running: false, error_code: "GATEWAY_CLOSED" };
+        this.#cancelIdleShutdown();
+        return await this.#hostAdapter.ensureApolloRunning({ displayMode, width, height, fps });
+      });
+
+      if (this.#closed || apollo.error_code === "GATEWAY_CLOSED") {
+        return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+      }
+      launchedByThisCall = Boolean(apollo.launched);
+
+      if (apollo.error_code === "APOLLO_NOT_INSTALLED") {
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            error_code: "APOLLO_NOT_INSTALLED",
+            error_message: "Managed portable Apollo is not installed yet on this host",
+            data: { apollo },
+          },
+        };
+      }
+      if (!apollo.running) {
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            error_code: "APOLLO_START_FAILED",
+            error_message: "Failed to wake Apollo within startup timeout",
+            data: { apollo },
+          },
+        };
+      }
+
+      const apolloApps = typeof this.#hostAdapter.listApolloApps === "function"
+        ? await this.#hostAdapter.listApolloApps().catch(() => [])
+        : [];
+      if (this.#closed) {
+        return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+      }
+
+      let pairing = { paired: await this.#hostAdapter.isClientPaired({ clientUuid, clientName }), auto_paired: false };
+      if (hasPin) {
+        const pairRes = await this.#hostAdapter.pairApolloPin({ pin: cleanPin, clientName });
+        pairing = {
+          paired: Boolean(pairRes.accepted),
+          auto_paired: Boolean(pairRes.accepted),
+          status_code: pairRes.status_code,
+          message: pairRes.message,
+        };
+      }
+      if (this.#closed) {
+        return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+      }
+
+      while (this.#sessions.size >= MAX_ACTIVE_SESSIONS) {
+        const oldestKey = this.#sessions.keys().next().value;
+        this.#sessions.delete(oldestKey);
+      }
+
+      const nowMs = Date.now();
+      const sessionId = `rsess_${nowMs.toString(36)}_${crypto.randomBytes(6).toString("hex")}`;
+      const iatSec = Math.floor(nowMs / 1000);
+      const expSec = iatSec + ttlSec;
+      const ticket = this.#signSessionTicket({
+        sid: sessionId,
+        dev: this.#deviceId,
+        m: this.#pool.machineId,
+        iat: iatSec,
+        exp: expSec,
+        mode: displayMode,
+        cap_kbps: Math.min(bitrateKbps, this.#defaultRelayMaxKbps),
+      });
+
+      const sessionObj = {
+        session_id: sessionId,
+        device_id: this.#deviceId,
+        client_uuid: clientUuid || null,
+        client_name: clientName,
+        display_mode: displayMode,
+        width,
+        height,
+        fps,
+        bitrate_kbps: bitrateKbps,
+        transport,
+        ticket,
+        created_at_ms: nowMs,
+        expires_at_ms: expSec * 1000,
+        last_activity_ms: nowMs,
+      };
+      this.#sessions.set(sessionId, sessionObj);
+
+      // Seed current host clipboard baseline (protected against concurrent POST write)
+      const baseGen = this.#clipboardWriteGen;
+      try {
+        const curClip = await this.#hostAdapter.readClipboardText();
+        if (!this.#closed && this.#clipboardWritingCount === 0 && baseGen === this.#clipboardWriteGen) {
+          const curSha = sha256Hex(curClip);
+          this.#clipboardText = curClip;
+          this.#clipboardSha256 = curSha;
+          this.#clipboardOrigin = this.#deviceId;
+          this.#clipboardUpdatedAtMs = nowMs;
+          this.#clipboardBaselineReady = true;
+        }
+      } catch {
+        this.#clipboardBaselineReady = false;
+      }
+
+      if (this.#closed) {
+        this.#sessions.delete(sessionId);
+        return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+      }
+
+      this.#ensureClipboardMonitor();
+
+      const lanIps = this.#hostAdapter.getLanIps();
+      const ports = this.#hostAdapter.apolloPorts;
+      const relayNodes = this.#buildRelayEndpoints();
+
+      const responseData = {
+        session_id: sessionId,
+        device_id: this.#deviceId,
+        ticket,
+        expires_at_ms: sessionObj.expires_at_ms,
+        display_mode: displayMode,
+        width,
+        height,
+        fps,
+        bitrate_kbps: bitrateKbps,
+        relay_max_bitrate_kbps: this.#defaultRelayMaxKbps,
+        apollo: { ...apollo, apps: apolloApps },
+        pairing,
+        endpoints: {
+          lan: lanIps.map((ip) => ({ host: ip, ports })),
+          p2p_stun: this.#stunServers,
+          relay: {
+            sni: this.#relaySni,
+            nodes: relayNodes,
+          },
+        },
+      };
+      this.#broadcastWs(
+        {
+          type: "remote_session_state",
+          data: {
+            state: "prepared",
+            session_id: sessionId,
+            device_id: this.#deviceId,
+            display_mode: displayMode,
+            active_session_count: this.#sessions.size,
+            updated_at_ms: nowMs,
+          },
+        },
+        null
+      );
+      return { status: 200, body: { ok: true, data: responseData } };
+    } catch (err) {
+      if (launchedByThisCall && this.#sessions.size === 0 && !this.#closed) {
+        this.#scheduleIdleShutdown(this.#defaultIdleShutdownSec);
+      }
+      throw err;
+    } finally {
+      this.#preparingCount = Math.max(0, this.#preparingCount - 1);
+    }
+  }
+
+  async handleSessionStop({ body }) {
+    if (!this.#checkRateLimit("stop", 12, 10_000)) {
+      return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote stop requests" } };
+    }
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    const sessionId = typeof payload.session_id === "string" ? payload.session_id.trim() : "";
+    const immediate = payload.immediate === true;
+    const idleShutdownSec = clampedFiniteInt(
+      payload.idle_shutdown_sec,
+      this.#defaultIdleShutdownSec,
+      0,
+      MAX_IDLE_SHUTDOWN_SEC
+    );
+
+    let removedCount = 0;
+    if (sessionId) {
+      if (this.#sessions.delete(sessionId)) removedCount = 1;
+    } else {
+      removedCount = this.#sessions.size;
+      this.#sessions.clear();
+    }
+
+    this.#stopClipboardMonitorIfIdle();
+
+    let apolloStopAction = "kept_running";
+    if (this.#sessions.size === 0 && this.#preparingCount === 0) {
+      if (immediate || idleShutdownSec === 0) {
+        this.#cancelIdleShutdown();
+        const stopRes = await this.#runLifecycleSerialized(async () => {
+          if (this.#sessions.size > 0 || this.#preparingCount > 0) {
+            return { skipped: true };
+          }
+          return await this.#hostAdapter.stopApollo();
+        });
+        if (stopRes?.skipped) {
+          apolloStopAction = "kept_running";
+        } else {
+          apolloStopAction = stopRes?.stopped ? "stopped_immediately" : "stop_attempted";
+        }
+      } else {
+        this.#scheduleIdleShutdown(idleShutdownSec);
+        apolloStopAction = `scheduled_in_${idleShutdownSec}s`;
+      }
+    }
+
+    this.#broadcastWs(
+      {
+        type: "remote_session_state",
+        data: {
+          state: "stopped",
+          session_id: sessionId || null,
+          device_id: this.#deviceId,
+          active_session_count: this.#sessions.size,
+          apollo_stop_action: apolloStopAction,
+          updated_at_ms: Date.now(),
+        },
+      },
+      null
+    );
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          stopped_sessions: removedCount,
+          active_session_count: this.#sessions.size,
+          apollo_stop_action: apolloStopAction,
+          idle_shutdown_sec: immediate ? 0 : idleShutdownSec,
+        },
+      },
+    };
+  }
+
+  async handleGetClipboard() {
+    const readGen = this.#clipboardWriteGen;
+    try {
+      const text = await this.#hostAdapter.readClipboardText();
+      if (!this.#closed && this.#clipboardWritingCount === 0 && readGen === this.#clipboardWriteGen) {
+        const digest = sha256Hex(text);
+        if (digest !== this.#clipboardSha256 || this.#clipboardUpdatedAtMs === 0) {
+          this.#clipboardText = text;
+          this.#clipboardSha256 = digest;
+          this.#clipboardSeq += 1;
+          this.#clipboardOrigin = this.#deviceId;
+          this.#clipboardUpdatedAtMs = Date.now();
+        }
+      }
+    } catch {
+      // Fall back to last cached clipboard snapshot
+    }
+    for (const s of this.#sessions.values()) s.last_activity_ms = Date.now();
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          device_id: this.#deviceId,
+          origin_device_id: this.#clipboardOrigin,
+          seq: this.#clipboardSeq,
+          sha256: this.#clipboardSha256,
+          text: this.#clipboardText,
+          bytes: Buffer.byteLength(this.#clipboardText, "utf8"),
+          updated_at_ms: this.#clipboardUpdatedAtMs,
+        },
+      },
+    };
+  }
+
+  async handlePostClipboard({ body, source = "local_http" }) {
+    if (this.#closed) {
+      return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+    }
+    if (!this.#checkRateLimit("clipboard", 24, 10_000)) {
+      return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many clipboard sync requests" } };
+    }
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : null;
+    if (!payload || typeof payload.text !== "string") {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "REMOTE_INVALID", error_message: "Clipboard string field 'text' is required" },
+      };
+    }
+    const bytes = Buffer.byteLength(payload.text, "utf8");
+    if (bytes > MAX_REMOTE_CLIPBOARD_BYTES) {
+      return {
+        status: 413,
+        body: {
+          ok: false,
+          error_code: "CLIPBOARD_TOO_LARGE",
+          error_message: `Clipboard text (${bytes} bytes) exceeds ${MAX_REMOTE_CLIPBOARD_BYTES} bytes cap`,
+        },
+      };
+    }
+
+    if (this.#clipboardWriteQueued >= MAX_CLIPBOARD_WRITE_QUEUE) {
+      return {
+        status: 429,
+        body: { ok: false, error_code: "RATE_LIMITED", error_message: "Clipboard write queue is busy" },
+      };
+    }
+
+    const originDeviceId = sanitizeShortToken(payload.origin_device_id || "remote_client", 48) || "remote_client";
+    const digest = sha256Hex(payload.text);
+    const includeCloud = source !== "inbound_cloud";
+
+    this.#clipboardWriteQueued += 1;
+    const runWrite = async () => {
+      try {
+        if (this.#closed) {
+          return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+        }
+        for (const s of this.#sessions.values()) s.last_activity_ms = Date.now();
+
+        // Only trust cached sha256 short-circuit when an active session monitor keeps cache fresh
+        let unchanged = false;
+        if (this.#sessions.size > 0 && this.#clipboardUpdatedAtMs > 0 && digest === this.#clipboardSha256) {
+          unchanged = true;
+        } else if (this.#sessions.size === 0) {
+          try {
+            const liveText = await this.#hostAdapter.readClipboardText();
+            if (sha256Hex(liveText) === digest) {
+              this.#clipboardText = liveText;
+              this.#clipboardSha256 = digest;
+              this.#clipboardUpdatedAtMs = Date.now();
+              unchanged = true;
+            }
+          } catch {}
+        }
+
+        if (!unchanged) {
+          this.#clipboardWritingCount += 1;
+          this.#clipboardWriteGen += 1; // Invalidate reads started before write
+          try {
+            await this.#hostAdapter.writeClipboardText(payload.text);
+          } finally {
+            this.#clipboardWriteGen += 1; // Invalidate any read started mid-write
+            this.#clipboardWritingCount = Math.max(0, this.#clipboardWritingCount - 1);
+          }
+          if (this.#closed) {
+            return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+          }
+          this.#clipboardText = payload.text;
+          this.#clipboardSha256 = digest;
+          this.#clipboardSeq += 1;
+          this.#clipboardOrigin = originDeviceId;
+          this.#clipboardUpdatedAtMs = Date.now();
+          this.#clipboardBaselineReady = true;
+          this.#fanoutClipboardEvent({ includeCloud });
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              applied: !unchanged,
+              device_id: this.#deviceId,
+              origin_device_id: this.#clipboardOrigin,
+              seq: this.#clipboardSeq,
+              sha256: this.#clipboardSha256,
+              bytes,
+              updated_at_ms: this.#clipboardUpdatedAtMs,
+            },
+          },
+        };
+      } finally {
+        this.#clipboardWriteQueued = Math.max(0, this.#clipboardWriteQueued - 1);
+      }
+    };
+
+    const next = this.#clipboardWriteChain.then(runWrite, runWrite);
+    this.#clipboardWriteChain = next.then(() => {}, () => {});
+    return await next;
+  }
+
+  /**
+   * Consumes authenticated inbound 5G `P_owner` `catlink_remote_clipboard` control frames:
+   * writes host clipboard and broadcasts locally to WS without echoing back to cloud nodes.
+   */
+  async applyInboundCloudClipboard({ text, originDeviceId = "remote_5g" }) {
+    if (this.#closed || typeof text !== "string") return { applied: false };
+    const res = await this.handlePostClipboard({
+      body: { text, origin_device_id: originDeviceId },
+      source: "inbound_cloud",
+    });
+    return { applied: Boolean(res?.body?.data?.applied), seq: res?.body?.data?.seq ?? this.#clipboardSeq };
+  }
+
+  /**
+   * Consumes authenticated inbound 5G `P_owner` `catlink_remote_signal` control frames
+   * and forwards them to local WS listeners without re-fanning out to cloud nodes.
+   */
+  applyInboundCloudSignal({ signalId, sessionId, fromDeviceId, kind, payload, tsMs }) {
+    if (this.#closed) return false;
+    const session = this.#sessions.get(String(sessionId || "").trim());
+    if (!session) return false;
+    session.last_activity_ms = Date.now();
+    this.#broadcastWs(
+      {
+        type: "remote_signal",
+        data: {
+          signal_id: sanitizeShortToken(signalId || `rsig_in_${Date.now().toString(36)}`, 64),
+          session_id: session.session_id,
+          device_id: this.#deviceId,
+          from_device_id: sanitizeShortToken(fromDeviceId || "remote_5g", 48),
+          kind: sanitizeShortToken(kind || "", 32),
+          payload: payload && typeof payload === "object" ? payload : {},
+          ts_ms: Number.isFinite(Number(tsMs)) ? Number(tsMs) : Date.now(),
+        },
+      },
+      null
+    );
+    return true;
+  }
+
+  async handleSignal({ body }) {
+    if (this.#closed) {
+      return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+    }
+    if (!this.#checkRateLimit("signal", 40, 10_000)) {
+      return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote signaling requests" } };
+    }
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : null;
+    const sessionId = typeof payload?.session_id === "string" ? payload.session_id.trim() : "";
+    const kind = sanitizeShortToken(payload?.kind || "", 32);
+    if (!sessionId || !kind) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "SIGNAL_INVALID", error_message: "session_id and kind are required" },
+      };
+    }
+    const session = this.#sessions.get(sessionId);
+    if (!session) {
+      return {
+        status: 404,
+        body: {
+          ok: false,
+          error_code: "SESSION_NOT_FOUND",
+          error_message: `Unknown remote session: ${sanitizeShortToken(sessionId, 64)}`,
+        },
+      };
+    }
+    const signalPayload = payload.payload && typeof payload.payload === "object" ? payload.payload : {};
+    const serialized = JSON.stringify(signalPayload);
+    if (Buffer.byteLength(serialized, "utf8") > MAX_SIGNAL_PAYLOAD_BYTES) {
+      return {
+        status: 413,
+        body: { ok: false, error_code: "SIGNAL_TOO_LARGE", error_message: "Signal payload exceeds 16 KiB limit" },
+      };
+    }
+
+    const nowMs = Date.now();
+    session.last_activity_ms = nowMs;
+    const signalId = `rsig_${nowMs.toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
+    const fromDeviceId = sanitizeShortToken(payload.from_device_id || "client", 48) || "client";
+    const payloadSha256 = sha256Hex(serialized);
+    const eventData = {
+      signal_id: signalId,
+      session_id: sessionId,
+      device_id: this.#deviceId,
+      from_device_id: fromDeviceId,
+      kind,
+      payload: signalPayload,
+      payload_sha256: payloadSha256,
+      ts_ms: nowMs,
+    };
+    this.#broadcastWs({ type: "remote_signal", data: eventData }, null);
+    if (this.#ownerSyncEntity && this.#pool.getAuthenticatedNodeIds().length > 0) {
+      const syncProofV2 = computeSyncProofV2(
+        this.#authToken,
+        CATLINK_OP_REMOTE_SIGNAL,
+        sessionId,
+        signalId,
+        {
+          device_id: this.#deviceId,
+          from_device_id: fromDeviceId,
+          kind,
+          payload_sha256: payloadSha256,
+          ts_ms: eventData.ts_ms,
+        }
+      );
+      void this.#pool
+        .sendMessage({
+          targetEntity: this.#ownerSyncEntity,
+          originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+          dedupeKey: `remote-sig:${signalId}`,
+          fanoutAllNodes: true,
+          payload: {
+            op: CATLINK_OP_REMOTE_SIGNAL,
+            source: this.#pool.peerId,
+            recipients: [this.#ownerSyncEntity],
+            body: serialized,
+            meta: {
+              signal_id: signalId,
+              session_id: sessionId,
+              device_id: this.#deviceId,
+              from_device_id: fromDeviceId,
+              kind,
+              payload_sha256: payloadSha256,
+              ts_ms: eventData.ts_ms,
+              sync_proof: syncProofV2,
+              sync_proof_v2: syncProofV2,
+            },
+          },
+        })
+        .catch(() => {});
+    }
+    return { status: 200, body: { ok: true, data: { signal_id: signalId, session_id: sessionId, kind } } };
+  }
+
+  close() {
+    this.#closed = true;
+    this.#cancelIdleShutdown();
+    if (this.#clipboardWatcherStop) {
+      try { this.#clipboardWatcherStop(); } catch {}
+      this.#clipboardWatcherStop = null;
+    }
+    if (this.#clipboardPollTimer) {
+      clearInterval(this.#clipboardPollTimer);
+      this.#clipboardPollTimer = null;
+    }
+    this.#sessions.clear();
+    this.#clipboardText = "";
+    this.#clipboardSha256 = sha256Hex("");
+    this.#clipboardBaselineReady = false;
+    this.#rateBuckets.clear();
+    this.#hostAdapter?.close?.();
+  }
+}
