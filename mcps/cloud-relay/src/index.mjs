@@ -12,6 +12,7 @@ export * from "./catlink-bin-crypto.mjs";
 export * from "./catlink-core-bridge.mjs";
 export * from "./catlink-metadata-bridge.mjs";
 export * from "./catlink-bridge.mjs";
+export * from "./remote-tunnel.mjs";
 export * from "./core-relay-transport.mjs";
 export * from "./fallback-relay-transport.mjs";
 export { runCli, getHelpText } from "./cli.mjs";

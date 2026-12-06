@@ -8,6 +8,10 @@ description = "Zero-C pure-Rust static multi-cloud persistent message & bundle r
 name = "cat-relay-server"
 path = "src/main.rs"
 
+[[bin]]
+name = "cat-remote-relay"
+path = "src/bin/cat_remote_relay.rs"
+
 [profile.release]
 opt-level = "s"
 lto = "thin"

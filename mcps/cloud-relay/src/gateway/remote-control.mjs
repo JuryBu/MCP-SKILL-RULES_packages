@@ -1,4 +1,7 @@
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { ORIGIN_KINDS, createRelayError } from "../protocol.mjs";
 import {
   CATLINK_OP_REMOTE_CLIPBOARD,
@@ -50,6 +53,7 @@ export class CatLinkRemoteControl {
   #relaySni;
   #preferredRelayNodeId;
   #remoteRelayCerts;
+  #remoteRelayPorts;
   #ticketSecret;
   #defaultIdleShutdownSec;
   #defaultRelayMaxKbps;
@@ -59,6 +63,8 @@ export class CatLinkRemoteControl {
   #rateLimitDisabled;
 
   #sessions = new Map(); // sessionId -> sessionObj
+  #tunnelProcs = new Map(); // sessionId -> { child, stdinClosed }
+  #onProcessExitBound;
   #lifecycleChain = Promise.resolve();
   #preparingCount = 0;
   #idleShutdownTimer = null;
@@ -98,8 +104,10 @@ export class CatLinkRemoteControl {
     this.#preferredRelayNodeId = typeof cfg.preferred_relay_node_id === "string" ? cfg.preferred_relay_node_id.trim() : "";
     this.#remoteRelayCerts =
       cfg.remote_relay_certs && typeof cfg.remote_relay_certs === "object" ? { ...cfg.remote_relay_certs } : {};
+    this.#remoteRelayPorts =
+      cfg.remote_relay_ports && typeof cfg.remote_relay_ports === "object" ? { ...cfg.remote_relay_ports } : {};
     const explicitSecret = String(cfg.remote_relay_secret || "").trim();
-    if (explicitSecret) {
+    if (explicitSecret.length >= 16) {
       this.#ticketSecret = explicitSecret;
     } else if (this.#authToken.length >= 8) {
       this.#ticketSecret = crypto
@@ -150,6 +158,9 @@ export class CatLinkRemoteControl {
         ffmpegPath: cfg.ffmpeg_path,
         lanIpsProvider: lanIpsProvider ?? cfg.lan_ips_provider,
       });
+
+    this.#onProcessExitBound = () => this.#stopAllTunnels();
+    process.once("exit", this.#onProcessExitBound);
   }
 
   get deviceId() {
@@ -197,7 +208,11 @@ export class CatLinkRemoteControl {
     return `${bodyB64}.${mac}`;
   }
 
-  verifySessionTicket(ticket, nowSec = Math.floor(Date.now() / 1000), { expectedDeviceId = null } = {}) {
+  verifySessionTicket(
+    ticket,
+    nowSec = Math.floor(Date.now() / 1000),
+    { expectedDeviceId = null, expectedRole = null } = {}
+  ) {
     const parts = String(ticket ?? "").split(".");
     if (parts.length !== 2) return { valid: false, reason: "FORMAT_INVALID" };
     const [bodyB64, sigB64] = parts;
@@ -223,6 +238,9 @@ export class CatLinkRemoteControl {
       ) {
         return { valid: false, reason: "PAYLOAD_INVALID" };
       }
+      if (expectedRole && payload.role && payload.role !== expectedRole) {
+        return { valid: false, reason: "ROLE_MISMATCH" };
+      }
       if (typeof payload.iat === "number" && Number.isFinite(payload.iat) && payload.iat > nowSec + 60) {
         return { valid: false, reason: "TICKET_NOT_YET_VALID" };
       }
@@ -246,12 +264,14 @@ export class CatLinkRemoteControl {
       const ep = Array.isArray(node.endpoints) ? node.endpoints[0] : null;
       if (!ep?.host) continue;
       const overrideCert = this.#remoteRelayCerts[node.node_id];
+      const overridePort = clampedFiniteInt(this.#remoteRelayPorts[node.node_id], 443, 1, 65535);
       nodes.push({
         node_id: node.node_id,
         host: ep.host,
-        port: 443,
+        port: overridePort,
         sni: this.#relaySni,
-        cert_sha256: typeof overrideCert === "string" && overrideCert ? overrideCert : (node.cert_sha256 ?? ""),
+        // Never fall back to message-relay cert_sha256; cat-remote-relay has its own pinned cert
+        cert_sha256: typeof overrideCert === "string" && /^[a-f0-9]{64}$/i.test(overrideCert) ? overrideCert.toLowerCase() : "",
         priority: Number(node.priority ?? 100),
       });
     }
@@ -352,11 +372,115 @@ export class CatLinkRemoteControl {
     this.#clipboardBaselineReady = false;
   }
 
+  #stopTunnelForSession(sessionId) {
+    const child = this.#tunnelProcs.get(sessionId);
+    if (!child) return;
+    this.#tunnelProcs.delete(sessionId);
+    try { child.stdin?.end(); } catch {}
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill(); } catch {}
+    }
+  }
+
+  #stopAllTunnels() {
+    for (const [sid, child] of this.#tunnelProcs.entries()) {
+      this.#tunnelProcs.delete(sid);
+      try { child.stdin?.end(); } catch {}
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill(); } catch {}
+      }
+    }
+  }
+
+  #buildMinimalChildEnv() {
+    const allow = ["PATH", "Path", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "ComSpec", "TEMP", "TMP", "HOME"];
+    const env = {};
+    for (const k of allow) {
+      if (process.env[k] !== undefined) env[k] = process.env[k];
+    }
+    return env;
+  }
+
+  #spawnRelayTunnelIfRequested({ sessionId, hostTicket, relayNodes, relayNodeId = "", transport = "auto", autoSpawn = false }) {
+    if (this.#closed || !this.#sessions.has(sessionId) || (!autoSpawn && transport !== "relay")) {
+      return { spawned: false, reason: "not_requested" };
+    }
+    let targetNode = null;
+    if (relayNodeId) {
+      targetNode = relayNodes.find((n) => n.node_id === relayNodeId) ?? null;
+      if (!targetNode) {
+        return { spawned: false, reason: "relay_node_not_found" };
+      }
+    } else {
+      targetNode = relayNodes.find((n) => typeof n.cert_sha256 === "string" && /^[a-f0-9]{64}$/i.test(n.cert_sha256)) ?? null;
+    }
+    if (!targetNode || !targetNode.host || !/^[a-f0-9]{64}$/i.test(String(targetNode.cert_sha256 || ""))) {
+      return { spawned: false, reason: "no_pinned_relay_node" };
+    }
+    const ports = this.#hostAdapter.apolloPorts;
+    const allowedTcp = [ports.https, ports.http, ports.rtsp].filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+    const allowedUdp = [ports.video_udp, ports.control_udp, ports.audio_udp].filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+    const videoPort = Number.isInteger(ports.video_udp) ? ports.video_udp : 47998;
+
+    const tunnelScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../remote-tunnel.mjs");
+    this.#stopTunnelForSession(sessionId);
+
+    // Isolated short-lived child process with minimal env whitelist & stdin-only ticket delivery
+    const child = spawn(
+      process.execPath,
+      [
+        tunnelScript,
+        "--host",
+        String(targetNode.host),
+        "--port",
+        String(targetNode.port || 443),
+        "--sni",
+        String(targetNode.sni || this.#relaySni),
+        "--cert-sha256",
+        String(targetNode.cert_sha256),
+        "--allowed-tcp-ports",
+        allowedTcp.join(","),
+        "--allowed-udp-ports",
+        allowedUdp.join(","),
+        "--video-udp-port",
+        String(videoPort),
+      ],
+      {
+        stdio: ["pipe", "ignore", "pipe"],
+        windowsHide: true,
+        env: this.#buildMinimalChildEnv(),
+      }
+    );
+    let stderrBytes = 0;
+    child.stderr?.on("data", (d) => {
+      stderrBytes += d.length;
+      if (stderrBytes > 4096) child.stderr?.pause();
+    });
+    child.stdin?.on("error", () => {});
+    // Write single-line host ticket to stdin (keep pipe open as parent-death signal until stop/close)
+    try { child.stdin?.write(`${hostTicket}\n`, "utf8"); } catch {}
+
+    child.once("error", () => {
+      if (this.#tunnelProcs.get(sessionId) === child) this.#tunnelProcs.delete(sessionId);
+    });
+    child.once("exit", () => {
+      if (this.#tunnelProcs.get(sessionId) === child) this.#tunnelProcs.delete(sessionId);
+    });
+    this.#tunnelProcs.set(sessionId, child);
+    return {
+      spawned: true,
+      node_id: targetNode.node_id,
+      port: targetNode.port || 443,
+      sni: targetNode.sni || this.#relaySni,
+    };
+  }
+
   #pruneStaleSessions(nowMs = Date.now()) {
     let pruned = 0;
     for (const [sid, s] of this.#sessions.entries()) {
       if (nowMs - Number(s.last_activity_ms ?? s.created_at_ms ?? 0) > this.#sessionMaxIdleMs) {
         this.#sessions.delete(sid);
+        this.#stopTunnelForSession(sid);
         pruned += 1;
       }
     }
@@ -640,13 +764,14 @@ export class CatLinkRemoteControl {
       while (this.#sessions.size >= MAX_ACTIVE_SESSIONS) {
         const oldestKey = this.#sessions.keys().next().value;
         this.#sessions.delete(oldestKey);
+        this.#stopTunnelForSession(oldestKey);
       }
 
       const nowMs = Date.now();
       const sessionId = `rsess_${nowMs.toString(36)}_${crypto.randomBytes(6).toString("hex")}`;
       const iatSec = Math.floor(nowMs / 1000);
       const expSec = iatSec + ttlSec;
-      const ticket = this.#signSessionTicket({
+      const baseTicketClaims = {
         sid: sessionId,
         dev: this.#deviceId,
         m: this.#pool.machineId,
@@ -654,7 +779,10 @@ export class CatLinkRemoteControl {
         exp: expSec,
         mode: displayMode,
         cap_kbps: Math.min(bitrateKbps, this.#defaultRelayMaxKbps),
-      });
+      };
+      // Issue role-bound tickets so a client ticket can NEVER impersonate host (and vice versa)
+      const clientTicket = this.#signSessionTicket({ ...baseTicketClaims, role: "client" });
+      const hostTicket = this.#signSessionTicket({ ...baseTicketClaims, role: "host" });
 
       const sessionObj = {
         session_id: sessionId,
@@ -667,7 +795,6 @@ export class CatLinkRemoteControl {
         fps,
         bitrate_kbps: bitrateKbps,
         transport,
-        ticket,
         created_at_ms: nowMs,
         expires_at_ms: expSec * 1000,
         last_activity_ms: nowMs,
@@ -690,9 +817,12 @@ export class CatLinkRemoteControl {
         this.#clipboardBaselineReady = false;
       }
 
-      if (this.#closed) {
+      if (this.#closed || !this.#sessions.has(sessionId)) {
         this.#sessions.delete(sessionId);
-        return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+        return {
+          status: 503,
+          body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote session cancelled during preparation" },
+        };
       }
 
       this.#ensureClipboardMonitor();
@@ -700,11 +830,19 @@ export class CatLinkRemoteControl {
       const lanIps = this.#hostAdapter.getLanIps();
       const ports = this.#hostAdapter.apolloPorts;
       const relayNodes = this.#buildRelayEndpoints();
+      const relayTunnel = this.#spawnRelayTunnelIfRequested({
+        sessionId,
+        hostTicket,
+        relayNodes,
+        relayNodeId: typeof payload.relay_node_id === "string" ? payload.relay_node_id.trim() : "",
+        transport,
+        autoSpawn: payload.auto_spawn_relay_tunnel === true,
+      });
 
       const responseData = {
         session_id: sessionId,
         device_id: this.#deviceId,
-        ticket,
+        ticket: clientTicket,
         expires_at_ms: sessionObj.expires_at_ms,
         display_mode: displayMode,
         width,
@@ -714,6 +852,7 @@ export class CatLinkRemoteControl {
         relay_max_bitrate_kbps: this.#defaultRelayMaxKbps,
         apollo: { ...apollo, apps: apolloApps },
         pairing,
+        relay_tunnel: relayTunnel,
         endpoints: {
           lan: lanIps.map((ip) => ({ host: ip, ports })),
           p2p_stun: this.#stunServers,
@@ -765,9 +904,11 @@ export class CatLinkRemoteControl {
     let removedCount = 0;
     if (sessionId) {
       if (this.#sessions.delete(sessionId)) removedCount = 1;
+      this.#stopTunnelForSession(sessionId);
     } else {
       removedCount = this.#sessions.size;
       this.#sessions.clear();
+      this.#stopAllTunnels();
     }
 
     this.#stopClipboardMonitorIfIdle();
@@ -1100,6 +1241,7 @@ export class CatLinkRemoteControl {
 
   close() {
     this.#closed = true;
+    process.off("exit", this.#onProcessExitBound);
     this.#cancelIdleShutdown();
     if (this.#clipboardWatcherStop) {
       try { this.#clipboardWatcherStop(); } catch {}
@@ -1110,6 +1252,7 @@ export class CatLinkRemoteControl {
       this.#clipboardPollTimer = null;
     }
     this.#sessions.clear();
+    this.#stopAllTunnels();
     this.#clipboardText = "";
     this.#clipboardSha256 = sha256Hex("");
     this.#clipboardBaselineReady = false;

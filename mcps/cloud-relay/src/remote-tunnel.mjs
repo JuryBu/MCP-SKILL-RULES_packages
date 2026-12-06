@@ -1,0 +1,1057 @@
+import crypto from "node:crypto";
+import dgram from "node:dgram";
+import EventEmitter from "node:events";
+import net from "node:net";
+import tls from "node:tls";
+import { pathToFileURL } from "node:url";
+import { createRelayError } from "./protocol.mjs";
+import { sha256Hex, timingSafeEqualHex } from "./crypto.mjs";
+
+export const REMOTE_WIRE_MAGIC = Buffer.from("CRMT1\0", "ascii");
+export const FLAG_HIGH_PRIO = 0x00;
+export const FLAG_VIDEO_DROPPABLE = 0x01;
+export const FLAG_PING = 0x80;
+export const FLAG_PONG = 0x81;
+
+export const MUX_OP_TCP_OPEN = 0x01;
+export const MUX_OP_TCP_DATA = 0x02;
+export const MUX_OP_TCP_CLOSE = 0x03;
+export const MUX_OP_UDP_DGRAM = 0x04;
+
+export const MAX_DATA_FRAME_BYTES = 65_536;
+export const MUX_HEADER_BYTES = 8;
+export const MAX_MUX_BODY_BYTES = MAX_DATA_FRAME_BYTES - MUX_HEADER_BYTES;
+export const MAX_UDP_PAYLOAD_BYTES = 65_507; // IPv4 UDP safe payload max
+
+// Strict loopback-only Apollo/Sunshine port allowlists (zero arbitrary internal port forwarding!)
+export const DEFAULT_ALLOWED_TCP_PORTS = Object.freeze([47984, 47989, 48010]);
+export const DEFAULT_ALLOWED_UDP_PORTS = Object.freeze([47998, 47999, 48000]);
+export const DEFAULT_VIDEO_UDP_PORT = 47998;
+
+const SENDER_HIGH_WATER_BYTES = 256 * 1024;
+const SENDER_MAX_VIDEO_FRAMES = 64;
+const SENDER_MAX_VIDEO_BYTES = 256 * 1024;
+const SENDER_MAX_HIGH_FRAMES = 256;
+const KEEPALIVE_PING_MS = 25_000;
+const UDP_IDLE_REAP_MS = 15 * 60 * 1000; // 15m (never kills silent audio streams during pauses)
+
+function filterValidPorts(ports) {
+  const out = new Set();
+  for (const raw of ports ?? []) {
+    const p = Number(raw);
+    if (Number.isInteger(p) && p >= 1 && p <= 65535) out.add(p);
+  }
+  return out;
+}
+
+export function encodeRelayFrame(flags, payloadBuf) {
+  const buf = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf ?? "");
+  if (buf.length > MAX_DATA_FRAME_BYTES) {
+    throw createRelayError("FRAME_TOO_LARGE", `Remote relay frame (${buf.length}B) exceeds ${MAX_DATA_FRAME_BYTES}B`);
+  }
+  const out = Buffer.allocUnsafe(5 + buf.length);
+  out[0] = flags & 0xff;
+  out.writeUInt32BE(buf.length, 1);
+  if (buf.length > 0) buf.copy(out, 5);
+  return out;
+}
+
+export function encodeMuxPayload(op, targetPort, streamId, bodyBuf = null) {
+  const body = bodyBuf ? (Buffer.isBuffer(bodyBuf) ? bodyBuf : Buffer.from(bodyBuf)) : Buffer.alloc(0);
+  if (body.length > MAX_MUX_BODY_BYTES) {
+    throw createRelayError("MUX_BODY_TOO_LARGE", `Mux payload (${body.length}B) exceeds ${MAX_MUX_BODY_BYTES}B`);
+  }
+  const out = Buffer.allocUnsafe(MUX_HEADER_BYTES + body.length);
+  out[0] = op & 0xff;
+  out[1] = 0;
+  out.writeUInt16BE(targetPort & 0xffff, 2);
+  out.writeUInt32BE(streamId >>> 0, 4);
+  if (body.length > 0) body.copy(out, MUX_HEADER_BYTES);
+  return out;
+}
+
+/** Single-allocation relay+mux encoder for hot 120fps streaming path. */
+export function encodeMuxRelayFrame(flags, op, targetPort, streamId, bodyBuf = null) {
+  const body = bodyBuf ? (Buffer.isBuffer(bodyBuf) ? bodyBuf : Buffer.from(bodyBuf)) : Buffer.alloc(0);
+  if (body.length > MAX_MUX_BODY_BYTES) {
+    throw createRelayError("MUX_BODY_TOO_LARGE", `Mux payload (${body.length}B) exceeds ${MAX_MUX_BODY_BYTES}B`);
+  }
+  const payloadLen = MUX_HEADER_BYTES + body.length;
+  const out = Buffer.allocUnsafe(5 + payloadLen);
+  out[0] = flags & 0xff;
+  out.writeUInt32BE(payloadLen, 1);
+  out[5] = op & 0xff;
+  out[6] = 0;
+  out.writeUInt16BE(targetPort & 0xffff, 7);
+  out.writeUInt32BE(streamId >>> 0, 9);
+  if (body.length > 0) body.copy(out, 13);
+  return out;
+}
+
+export function decodeMuxPayload(payloadBuf) {
+  if (!Buffer.isBuffer(payloadBuf) || payloadBuf.length < MUX_HEADER_BYTES) return null;
+  return {
+    op: payloadBuf[0],
+    targetPort: payloadBuf.readUInt16BE(2),
+    streamId: payloadBuf.readUInt32BE(4),
+    body: payloadBuf.subarray(MUX_HEADER_BYTES),
+  };
+}
+
+/**
+ * Chunk-list frame decoder avoiding O(N^2) Buffer.concat CPU/GC amplification on fragmented inputs.
+ */
+class RelayFrameDecoder {
+  #chunks = [];
+  #total = 0;
+  #offset = 0;
+
+  #peekBytes(count) {
+    const out = Buffer.allocUnsafe(count);
+    let written = 0;
+    let chunkIdx = 0;
+    let off = this.#offset;
+    while (written < count) {
+      const c = this.#chunks[chunkIdx];
+      const avail = c.length - off;
+      const take = Math.min(avail, count - written);
+      c.copy(out, written, off, off + take);
+      written += take;
+      chunkIdx += 1;
+      off = 0;
+    }
+    return out;
+  }
+
+  #consume(count) {
+    let rem = count;
+    while (rem > 0) {
+      const first = this.#chunks[0];
+      const avail = first.length - this.#offset;
+      if (rem < avail) {
+        this.#offset += rem;
+        this.#total -= rem;
+        return;
+      }
+      rem -= avail;
+      this.#total -= avail;
+      this.#chunks.shift();
+      this.#offset = 0;
+    }
+  }
+
+  push(chunk) {
+    if (!chunk || chunk.length === 0) return [];
+    this.#chunks.push(chunk);
+    this.#total += chunk.length;
+    const frames = [];
+    while (this.#total >= 5) {
+      const hdr = this.#peekBytes(5);
+      const flags = hdr[0];
+      const len = hdr.readUInt32BE(1);
+      if (len > MAX_DATA_FRAME_BYTES) {
+        throw createRelayError("FRAME_TOO_LARGE", `Inbound relay frame length ${len} exceeds max ${MAX_DATA_FRAME_BYTES}`);
+      }
+      if (this.#total < 5 + len) break;
+      this.#consume(5);
+      const payload = len > 0 ? this.#peekBytes(len) : Buffer.alloc(0);
+      if (len > 0) this.#consume(len);
+      frames.push({ flags, payload });
+    }
+    return frames;
+  }
+}
+
+/**
+ * Dual-priority outbound writer matching Rust `PriorityQueue` semantics on Node.js side:
+ * - Prevents Node TLSSocket FIFO write buffer bloat / OOM under 5G congestion.
+ * - Drops oldest droppable video frames immediately when congested so control/input/TCP never stall.
+ * - Applies pause/resume backpressure to local TCP producers when high-priority queue fills.
+ */
+class DualPrioritySender {
+  #socket;
+  #highQueue = [];
+  #videoQueue = [];
+  #videoBytes = 0;
+  #draining = false;
+  #closed = false;
+  #onBackpressureChange;
+  #backpressured = false;
+  #droppedVideoCount = 0;
+  #onDrainBound;
+
+  constructor(socket, { onBackpressureChange = null } = {}) {
+    this.#socket = socket;
+    this.#onBackpressureChange = typeof onBackpressureChange === "function" ? onBackpressureChange : null;
+    this.#onDrainBound = () => {
+      this.#draining = false;
+      this.#flush();
+    };
+    socket.on("drain", this.#onDrainBound);
+  }
+
+  get droppedVideoCount() {
+    return this.#droppedVideoCount;
+  }
+
+  #setBackpressure(active) {
+    if (this.#backpressured === active) return;
+    this.#backpressured = active;
+    try { this.#onBackpressureChange?.(active); } catch {}
+  }
+
+  enqueue(flags, encodedFrameBuf) {
+    if (this.#closed || !this.#socket || this.#socket.destroyed) return false;
+    if (flags === FLAG_VIDEO_DROPPABLE) {
+      // If socket write buffer is already saturated and video queue is backing up, evict oldest stale video frame
+      const len = encodedFrameBuf.length;
+      while (
+        this.#videoQueue.length >= SENDER_MAX_VIDEO_FRAMES ||
+        (this.#videoBytes + len > SENDER_MAX_VIDEO_BYTES && this.#videoQueue.length > 0)
+      ) {
+        const evicted = this.#videoQueue.shift();
+        this.#videoBytes = Math.max(0, this.#videoBytes - evicted.length);
+        this.#droppedVideoCount += 1;
+      }
+      this.#videoQueue.push(encodedFrameBuf);
+      this.#videoBytes += len;
+    } else {
+      this.#highQueue.push(encodedFrameBuf);
+      if (this.#highQueue.length >= SENDER_MAX_HIGH_FRAMES) {
+        this.#setBackpressure(true);
+      }
+    }
+    this.#flush();
+    return true;
+  }
+
+  #flush() {
+    if (this.#closed || this.#draining || !this.#socket || this.#socket.destroyed) return;
+    while (this.#highQueue.length > 0 || this.#videoQueue.length > 0) {
+      if (this.#socket.writableNeedDrain || this.#socket.writableLength >= SENDER_HIGH_WATER_BYTES) {
+        this.#draining = true;
+        if (this.#highQueue.length >= Math.floor(SENDER_MAX_HIGH_FRAMES / 2)) {
+          this.#setBackpressure(true);
+        }
+        return;
+      }
+      let nextBuf;
+      if (this.#highQueue.length > 0) {
+        nextBuf = this.#highQueue.shift();
+      } else {
+        nextBuf = this.#videoQueue.shift();
+        this.#videoBytes = Math.max(0, this.#videoBytes - nextBuf.length);
+      }
+      try {
+        const ok = this.#socket.write(nextBuf);
+        if (!ok) {
+          this.#draining = true;
+          if (this.#highQueue.length >= Math.floor(SENDER_MAX_HIGH_FRAMES / 2)) {
+            this.#setBackpressure(true);
+          }
+          return;
+        }
+      } catch {
+        this.close();
+        return;
+      }
+    }
+    this.#setBackpressure(false);
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#socket?.off?.("drain", this.#onDrainBound);
+    this.#highQueue.length = 0;
+    this.#videoQueue.length = 0;
+    this.#videoBytes = 0;
+    this.#setBackpressure(false);
+  }
+}
+
+/**
+ * Connects to `cat-remote-relay` over TLS 1.3 with mandatory leaf cert SHA-256 pinning,
+ * registers data handlers strictly AFTER pin verification, sends the stateless handshake,
+ * and resolves once paired with the remote peer.
+ */
+export async function connectRemoteRelay({
+  host,
+  port = 443,
+  sni = "catremote-v1.internal",
+  certSha256,
+  role,
+  ticket,
+  connectTimeoutMs = 8_000,
+  pairTimeoutMs = 30_000,
+}) {
+  const expectedPin = String(certSha256 ?? "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expectedPin)) {
+    throw createRelayError("CERT_PIN_INVALID", "connectRemoteRelay requires a valid 64-hex certSha256 pin");
+  }
+  const cleanSni = String(sni ?? "").trim();
+  if (!cleanSni || net.isIP(cleanSni) !== 0) {
+    throw createRelayError("SNI_INVALID", "connectRemoteRelay requires a valid DNS SNI hostname");
+  }
+  if (role !== "host" && role !== "client") {
+    throw createRelayError("ROLE_INVALID", "role must be 'host' or 'client'");
+  }
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let pinVerified = false;
+    let paired = false;
+    let handshakeBuf = Buffer.alloc(0);
+    let activeTimer = null;
+
+    const fail = (err, sock) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(activeTimer);
+      try { sock?.destroy(); } catch {}
+      reject(err);
+    };
+
+    const socket = tls.connect({
+      host,
+      port: Number(port),
+      servername: cleanSni,
+      minVersion: "TLSv1.3",
+      rejectUnauthorized: false, // Enforced below via strict leaf certificate SHA-256 pin before any I/O
+      ALPNProtocols: [],
+    });
+
+    activeTimer = setTimeout(
+      () => fail(createRelayError("RELAY_CONNECT_TIMEOUT", "Timed out connecting to remote relay"), socket),
+      connectTimeoutMs
+    );
+    activeTimer.unref?.();
+
+    const onHandshakeData = (chunk) => {
+      if (!pinVerified || paired || settled) return;
+      if (handshakeBuf.length + chunk.length > 8192) {
+        fail(createRelayError("RELAY_HANDSHAKE_INVALID", "Handshake reply exceeded 8 KiB cap"), socket);
+        return;
+      }
+      handshakeBuf = Buffer.concat([handshakeBuf, chunk]);
+      if (handshakeBuf.length < 4) return;
+      const replyLen = handshakeBuf.readUInt32BE(0);
+      if (replyLen === 0 || replyLen > 4096) {
+        fail(createRelayError("RELAY_HANDSHAKE_INVALID", "Invalid remote relay reply length"), socket);
+        return;
+      }
+      if (handshakeBuf.length < 4 + replyLen) return;
+      const jsonBytes = handshakeBuf.subarray(4, 4 + replyLen);
+      const trailing = Buffer.from(handshakeBuf.subarray(4 + replyLen));
+      let reply;
+      try {
+        reply = JSON.parse(jsonBytes.toString("utf8"));
+      } catch {
+        fail(createRelayError("RELAY_HANDSHAKE_INVALID", "Malformed remote relay handshake reply"), socket);
+        return;
+      }
+      if (!reply?.ok || !reply?.paired) {
+        fail(
+          createRelayError(reply?.error_code || "RELAY_REJECTED", reply?.error_message || "Remote relay rejected session"),
+          socket
+        );
+        return;
+      }
+      paired = true;
+      settled = true;
+      clearTimeout(activeTimer);
+      socket.off("data", onHandshakeData);
+      resolve({ socket, reply, trailing });
+    };
+
+    socket.once("error", (err) => fail(err, socket));
+    socket.once("close", () => {
+      if (!settled) fail(createRelayError("RELAY_CLOSED_PREMATURELY", "Remote relay closed before pairing"), socket);
+    });
+
+    socket.once("secureConnect", () => {
+      if (settled) return;
+      const peerCert = socket.getPeerCertificate(false);
+      const rawDer = peerCert?.raw;
+      if (!Buffer.isBuffer(rawDer) || rawDer.length === 0) {
+        fail(createRelayError("CERT_PIN_MISSING", "Remote relay did not present a leaf certificate"), socket);
+        return;
+      }
+      const actualPin = sha256Hex(rawDer);
+      if (!timingSafeEqualHex(actualPin, expectedPin)) {
+        fail(
+          createRelayError("CERT_PIN_MISMATCH", `Remote relay cert pin mismatch (expected ${expectedPin.slice(0, 12)}, got ${actualPin.slice(0, 12)})`),
+          socket
+        );
+        return;
+      }
+      pinVerified = true;
+      socket.setNoDelay(true);
+      clearTimeout(activeTimer);
+      activeTimer = setTimeout(
+        () => fail(createRelayError("RELAY_PAIR_TIMEOUT", "Timed out waiting for peer pairing on remote relay"), socket),
+        pairTimeoutMs
+      );
+      activeTimer.unref?.();
+
+      // Bind data handler strictly AFTER certificate pin verification succeeds!
+      socket.on("data", onHandshakeData);
+
+      const hsBody = Buffer.from(JSON.stringify({ role, ticket }), "utf8");
+      const lenBuf = Buffer.allocUnsafe(4);
+      lenBuf.writeUInt32BE(hsBody.length, 0);
+      socket.write(Buffer.concat([REMOTE_WIRE_MAGIC, lenBuf, hsBody]));
+    });
+  });
+}
+
+/**
+ * Pure user-space zero-TUN Host Tunnel agent (runs as an isolated short-lived process per 5G relay session,
+ * strictly outside CatLink-Bridge's 96 MiB memory cap).
+ */
+export class RemoteTunnelHost extends EventEmitter {
+  #relayOpts;
+  #allowedTcpPorts;
+  #allowedUdpPorts;
+  #videoUdpPort;
+  #maxTcpStreams;
+  #maxUdpSockets;
+  #socket = null;
+  #sender = null;
+  #decoder = new RelayFrameDecoder();
+  #tcpStreams = new Map(); // streamId -> net.Socket
+  #closingTcp = new Set(); // half-closed sockets tracked until full close
+  #udpSockets = new Map(); // `${targetPort}:${streamId}` -> { sock, targetPort, streamId, lastActiveMs }
+  #udpSweepTimer = null;
+  #keepaliveTimer = null;
+  #closed = false;
+
+  constructor({
+    host,
+    port = 443,
+    sni = "catremote-v1.internal",
+    certSha256,
+    ticket,
+    allowedTcpPorts = DEFAULT_ALLOWED_TCP_PORTS,
+    allowedUdpPorts = DEFAULT_ALLOWED_UDP_PORTS,
+    videoUdpPort = DEFAULT_VIDEO_UDP_PORT,
+    maxTcpStreams = 32,
+    maxUdpSockets = 32,
+    connectTimeoutMs = 8_000,
+    pairTimeoutMs = 30_000,
+  }) {
+    super();
+    this.#relayOpts = { host, port, sni, certSha256, role: "host", ticket, connectTimeoutMs, pairTimeoutMs };
+    this.#allowedTcpPorts = filterValidPorts(allowedTcpPorts);
+    this.#allowedUdpPorts = filterValidPorts(allowedUdpPorts);
+    this.#videoUdpPort = Number(videoUdpPort);
+    this.#maxTcpStreams = Math.max(4, Math.min(128, Number(maxTcpStreams) || 32));
+    this.#maxUdpSockets = Math.max(4, Math.min(128, Number(maxUdpSockets) || 32));
+  }
+
+  get droppedVideoCount() {
+    return this.#sender?.droppedVideoCount ?? 0;
+  }
+
+  async start() {
+    const { socket, reply, trailing } = await connectRemoteRelay(this.#relayOpts);
+    if (this.#closed || socket.destroyed) {
+      try { socket.destroy(); } catch {}
+      throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelHost closed during startup");
+    }
+    this.#socket = socket;
+    this.#sender = new DualPrioritySender(socket, {
+      onBackpressureChange: (paused) => {
+        for (const s of this.#tcpStreams.values()) {
+          if (!s.destroyed) {
+            if (paused) s.pause();
+            else s.resume();
+          }
+        }
+      },
+    });
+    socket.on("data", (chunk) => this.#onRelayData(chunk));
+    socket.once("close", () => this.close());
+    socket.once("error", () => this.close());
+
+    this.#udpSweepTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [k, entry] of this.#udpSockets.entries()) {
+        if (now - entry.lastActiveMs > UDP_IDLE_REAP_MS) {
+          this.#udpSockets.delete(k);
+          try { entry.sock.close(); } catch {}
+        }
+      }
+    }, 60_000);
+    this.#udpSweepTimer.unref?.();
+
+    this.#keepaliveTimer = setInterval(() => {
+      if (!this.#closed) {
+        this.#sender?.enqueue(FLAG_PING, encodeRelayFrame(FLAG_PING, Buffer.from("ka")));
+      }
+    }, KEEPALIVE_PING_MS);
+    this.#keepaliveTimer.unref?.();
+
+    if (trailing.length > 0) this.#onRelayData(trailing);
+    return reply;
+  }
+
+  #sendMux(flags, op, targetPort, streamId, body = null) {
+    if (this.#closed || !this.#sender) return false;
+    return this.#sender.enqueue(flags, encodeMuxRelayFrame(flags, op, targetPort, streamId, body));
+  }
+
+  #onRelayData(chunk) {
+    if (this.#closed) return;
+    let frames;
+    try {
+      frames = this.#decoder.push(chunk);
+    } catch {
+      this.close();
+      return;
+    }
+    for (const f of frames) {
+      if (f.flags === FLAG_PONG) {
+        this.emit("pong", f.payload);
+        continue;
+      }
+      if (f.flags === FLAG_PING) continue;
+      const mux = decodeMuxPayload(f.payload);
+      if (!mux) continue;
+      if (mux.op === MUX_OP_TCP_OPEN) {
+        this.#handleTcpOpen(mux.targetPort, mux.streamId);
+      } else if (mux.op === MUX_OP_TCP_DATA) {
+        const s = this.#tcpStreams.get(mux.streamId);
+        if (s && !s.destroyed && mux.body.length > 0) {
+          const ok = s.write(mux.body);
+          if (!ok && this.#socket && !this.#socket.destroyed) {
+            this.#socket.pause();
+            s.once("drain", () => {
+              if (!this.#closed && this.#socket && !this.#socket.destroyed) this.#socket.resume();
+            });
+          }
+        }
+      } else if (mux.op === MUX_OP_TCP_CLOSE) {
+        const s = this.#tcpStreams.get(mux.streamId);
+        if (s) {
+          this.#tcpStreams.delete(mux.streamId);
+          s.removeAllListeners("data");
+          this.#closingTcp.add(s);
+          const killer = setTimeout(() => { try { s.destroy(); } catch {} }, 2_000);
+          killer.unref?.();
+          s.once("close", () => {
+            clearTimeout(killer);
+            this.#closingTcp.delete(s);
+          });
+          try { s.end(); } catch { try { s.destroy(); } catch {} }
+        }
+      } else if (mux.op === MUX_OP_UDP_DGRAM) {
+        this.#handleUdpFromClient(mux.targetPort, mux.streamId, mux.body);
+      }
+    }
+  }
+
+  #handleTcpOpen(targetPort, streamId) {
+    if (!this.#allowedTcpPorts.has(targetPort) || this.#tcpStreams.size >= this.#maxTcpStreams) {
+      this.#sendMux(FLAG_HIGH_PRIO, MUX_OP_TCP_CLOSE, targetPort, streamId);
+      return;
+    }
+    const existing = this.#tcpStreams.get(streamId);
+    if (existing) {
+      this.#tcpStreams.delete(streamId);
+      try { existing.destroy(); } catch {}
+    }
+
+    const localSock = net.connect({ host: "127.0.0.1", port: targetPort });
+    localSock.setNoDelay(true);
+    this.#tcpStreams.set(streamId, localSock);
+
+    localSock.on("data", (data) => {
+      for (let off = 0; off < data.length; off += MAX_MUX_BODY_BYTES) {
+        const slice = data.subarray(off, Math.min(data.length, off + MAX_MUX_BODY_BYTES));
+        this.#sendMux(FLAG_HIGH_PRIO, MUX_OP_TCP_DATA, targetPort, streamId, slice);
+      }
+    });
+    const cleanup = () => {
+      if (this.#tcpStreams.get(streamId) === localSock) {
+        this.#tcpStreams.delete(streamId);
+        this.#sendMux(FLAG_HIGH_PRIO, MUX_OP_TCP_CLOSE, targetPort, streamId);
+      }
+    };
+    localSock.once("close", cleanup);
+    localSock.once("error", cleanup);
+  }
+
+  #handleUdpFromClient(targetPort, streamId, body) {
+    if (!this.#allowedUdpPorts.has(targetPort) || body.length === 0 || body.length > MAX_UDP_PAYLOAD_BYTES) return;
+    const key = `${targetPort}:${streamId}`;
+    let entry = this.#udpSockets.get(key);
+    if (!entry) {
+      if (this.#udpSockets.size >= this.#maxUdpSockets) {
+        // Evict least-recently-used UDP socket
+        let oldestKey = null;
+        let oldestTs = Infinity;
+        for (const [k, v] of this.#udpSockets.entries()) {
+          if (v.lastActiveMs < oldestTs) {
+            oldestTs = v.lastActiveMs;
+            oldestKey = k;
+          }
+        }
+        if (oldestKey) {
+          const evicted = this.#udpSockets.get(oldestKey);
+          this.#udpSockets.delete(oldestKey);
+          try { evicted?.sock?.close(); } catch {}
+        }
+      }
+      const sock = dgram.createSocket("udp4");
+      entry = { sock, targetPort, streamId, lastActiveMs: Date.now() };
+      this.#udpSockets.set(key, entry);
+      const outFlags = targetPort === this.#videoUdpPort ? FLAG_VIDEO_DROPPABLE : FLAG_HIGH_PRIO;
+      sock.on("message", (msg) => {
+        entry.lastActiveMs = Date.now();
+        if (msg.length <= MAX_UDP_PAYLOAD_BYTES) {
+          this.#sendMux(outFlags, MUX_OP_UDP_DGRAM, targetPort, streamId, msg);
+        }
+      });
+      sock.on("error", (err) => {
+        // Ignore transient Windows ICMP Port Unreachable ECONNRESET without killing stream socket
+        if (err?.code === "ECONNRESET") return;
+        this.#udpSockets.delete(key);
+        try { sock.close(); } catch {}
+      });
+      sock.bind(0, "127.0.0.1");
+    }
+    entry.lastActiveMs = Date.now();
+    try {
+      entry.sock.send(body, targetPort, "127.0.0.1", () => {});
+    } catch {}
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    if (this.#udpSweepTimer) {
+      clearInterval(this.#udpSweepTimer);
+      this.#udpSweepTimer = null;
+    }
+    if (this.#keepaliveTimer) {
+      clearInterval(this.#keepaliveTimer);
+      this.#keepaliveTimer = null;
+    }
+    this.#sender?.close();
+    this.#sender = null;
+    for (const s of this.#tcpStreams.values()) {
+      try { s.destroy(); } catch {}
+    }
+    this.#tcpStreams.clear();
+    for (const s of this.#closingTcp) {
+      try { s.destroy(); } catch {}
+    }
+    this.#closingTcp.clear();
+    for (const entry of this.#udpSockets.values()) {
+      try { entry.sock.close(); } catch {}
+    }
+    this.#udpSockets.clear();
+    try { this.#socket?.destroy(); } catch {}
+    this.#socket = null;
+    this.emit("close");
+  }
+}
+
+/**
+ * Pure user-space zero-TUN Client Tunnel (reference implementation & 1:1 protocol guide for Android Kotlin).
+ * Supports multi-peer/port-switching UDP via per-peer streamId LRU table & full dual-priority backpressure.
+ */
+export class RemoteTunnelClient extends EventEmitter {
+  #relayOpts;
+  #tcpMappings;
+  #udpMappings;
+  #videoUdpPort;
+  #maxTcpStreams;
+  #socket = null;
+  #sender = null;
+  #decoder = new RelayFrameDecoder();
+  #tcpServers = [];
+  #tcpStreams = new Map(); // streamId -> { sock, targetPort }
+  #closingTcp = new Set();
+  #nextStreamId = 1;
+  #udpListeners = new Map(); // targetPort -> { sock, peerToStream: Map, streamToPeer: Map }
+  #pendingPings = new Map(); // nonce -> { resolve, reject, timer }
+  #keepaliveTimer = null;
+  #closed = false;
+
+  constructor({
+    host,
+    port = 443,
+    sni = "catremote-v1.internal",
+    certSha256,
+    ticket,
+    tcpMappings = [],
+    udpMappings = [],
+    videoUdpPort = DEFAULT_VIDEO_UDP_PORT,
+    maxTcpStreams = 32,
+    connectTimeoutMs = 8_000,
+    pairTimeoutMs = 30_000,
+  }) {
+    super();
+    this.#relayOpts = { host, port, sni, certSha256, role: "client", ticket, connectTimeoutMs, pairTimeoutMs };
+    this.#tcpMappings = tcpMappings;
+    this.#udpMappings = udpMappings;
+    this.#videoUdpPort = Number(videoUdpPort);
+    this.#maxTcpStreams = Math.max(4, Math.min(128, Number(maxTcpStreams) || 32));
+  }
+
+  get droppedVideoCount() {
+    return this.#sender?.droppedVideoCount ?? 0;
+  }
+
+  async start() {
+    try {
+      const { socket, reply, trailing } = await connectRemoteRelay(this.#relayOpts);
+      if (this.#closed || socket.destroyed) {
+        try { socket.destroy(); } catch {}
+        throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed during startup");
+      }
+      this.#socket = socket;
+      this.#sender = new DualPrioritySender(socket, {
+        onBackpressureChange: (paused) => {
+          for (const entry of this.#tcpStreams.values()) {
+            if (!entry.sock.destroyed) {
+              if (paused) entry.sock.pause();
+              else entry.sock.resume();
+            }
+          }
+        },
+      });
+      socket.on("data", (chunk) => this.#onRelayData(chunk));
+      socket.once("close", () => this.close());
+      socket.once("error", () => this.close());
+
+      const boundTcp = {};
+      for (const m of this.#tcpMappings) {
+        const server = net.createServer((clientSock) => {
+          if (this.#closed || this.#tcpStreams.size >= this.#maxTcpStreams) {
+            try { clientSock.destroy(); } catch {}
+            return;
+          }
+          clientSock.setNoDelay(true);
+          const streamId = (this.#nextStreamId = (this.#nextStreamId + 1) >>> 0 || 1);
+          this.#tcpStreams.set(streamId, { sock: clientSock, targetPort: m.targetPort });
+          this.#sendMux(FLAG_HIGH_PRIO, MUX_OP_TCP_OPEN, m.targetPort, streamId);
+          clientSock.on("data", (data) => {
+            for (let off = 0; off < data.length; off += MAX_MUX_BODY_BYTES) {
+              const slice = data.subarray(off, Math.min(data.length, off + MAX_MUX_BODY_BYTES));
+              this.#sendMux(FLAG_HIGH_PRIO, MUX_OP_TCP_DATA, m.targetPort, streamId, slice);
+            }
+          });
+          const cleanup = () => {
+            if (this.#tcpStreams.has(streamId)) {
+              this.#tcpStreams.delete(streamId);
+              this.#sendMux(FLAG_HIGH_PRIO, MUX_OP_TCP_CLOSE, m.targetPort, streamId);
+            }
+          };
+          clientSock.once("close", cleanup);
+          clientSock.once("error", cleanup);
+        });
+        await new Promise((resolve, reject) => {
+          const onErr = (err) => reject(err);
+          server.once("error", onErr);
+          server.listen(m.localPort ?? 0, "127.0.0.1", () => {
+            server.off("error", onErr);
+            server.on("error", () => {});
+            resolve();
+          });
+        });
+        this.#tcpServers.push(server);
+        boundTcp[m.targetPort] = server.address().port;
+      }
+
+      const boundUdp = {};
+      for (const m of this.#udpMappings) {
+        const sock = dgram.createSocket("udp4");
+        const entry = {
+          sock,
+          targetPort: m.targetPort,
+          peerToStream: new Map(), // "ip:port" -> { streamId, address, port, lastSeenMs }
+          streamToPeer: new Map(), // streamId -> { key, address, port }
+          nextUdpStreamId: 1,
+        };
+        const outFlags = m.targetPort === this.#videoUdpPort ? FLAG_VIDEO_DROPPABLE : FLAG_HIGH_PRIO;
+        sock.on("message", (msg, rinfo) => {
+          if (msg.length === 0 || msg.length > MAX_UDP_PAYLOAD_BYTES) return;
+          const peerKey = `${rinfo.address}:${rinfo.port}`;
+          let mapping = entry.peerToStream.get(peerKey);
+          if (!mapping) {
+            if (entry.peerToStream.size >= 32) {
+              let oldestKey = null;
+              let oldestTs = Infinity;
+              for (const [k, v] of entry.peerToStream.entries()) {
+                if (v.lastSeenMs < oldestTs) {
+                  oldestTs = v.lastSeenMs;
+                  oldestKey = k;
+                }
+              }
+              if (oldestKey) {
+                const ev = entry.peerToStream.get(oldestKey);
+                entry.peerToStream.delete(oldestKey);
+                if (ev) entry.streamToPeer.delete(ev.streamId);
+              }
+            }
+            const sid = (entry.nextUdpStreamId = (entry.nextUdpStreamId + 1) >>> 0 || 1);
+            mapping = { streamId: sid, address: rinfo.address, port: rinfo.port, lastSeenMs: Date.now() };
+            entry.peerToStream.set(peerKey, mapping);
+            entry.streamToPeer.set(sid, { key: peerKey, address: rinfo.address, port: rinfo.port });
+          } else {
+            mapping.lastSeenMs = Date.now();
+          }
+          this.#sendMux(outFlags, MUX_OP_UDP_DGRAM, m.targetPort, mapping.streamId, msg);
+        });
+        await new Promise((resolve, reject) => {
+          const onErr = (err) => reject(err);
+          sock.once("error", onErr);
+          sock.bind(m.localPort ?? 0, "127.0.0.1", () => {
+            sock.off("error", onErr);
+            sock.on("error", () => {}); // Permanent error guard prevents Windows WSAECONNRESET crashes
+            resolve();
+          });
+        });
+        this.#udpListeners.set(m.targetPort, entry);
+        boundUdp[m.targetPort] = sock.address().port;
+      }
+
+      if (this.#closed) {
+        this.close();
+        throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed during bind");
+      }
+
+      this.#keepaliveTimer = setInterval(() => {
+        if (!this.#closed) {
+          this.#sender?.enqueue(FLAG_PING, encodeRelayFrame(FLAG_PING, Buffer.from("ka")));
+        }
+      }, KEEPALIVE_PING_MS);
+      this.#keepaliveTimer.unref?.();
+
+      if (trailing.length > 0) this.#onRelayData(trailing);
+      return { reply, boundTcp, boundUdp };
+    } catch (err) {
+      this.close();
+      throw err;
+    }
+  }
+
+  async ping(timeoutMs = 3_000) {
+    if (this.#closed || !this.#sender) {
+      throw createRelayError("RELAY_CLOSED", "RemoteTunnelClient is closed");
+    }
+    const nonce = crypto.randomBytes(8).toString("hex");
+    const t0 = performance.now();
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pendingPings.delete(nonce);
+        reject(createRelayError("RELAY_PING_TIMEOUT", "Remote relay ping timed out"));
+      }, timeoutMs);
+      timer.unref?.();
+      this.#pendingPings.set(nonce, {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve(Number((performance.now() - t0).toFixed(2)));
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+        timer,
+      });
+      this.#sender.enqueue(FLAG_PING, encodeRelayFrame(FLAG_PING, Buffer.from(nonce, "utf8")));
+    });
+  }
+
+  #sendMux(flags, op, targetPort, streamId, body = null) {
+    if (this.#closed || !this.#sender) return false;
+    return this.#sender.enqueue(flags, encodeMuxRelayFrame(flags, op, targetPort, streamId, body));
+  }
+
+  #onRelayData(chunk) {
+    if (this.#closed) return;
+    let frames;
+    try {
+      frames = this.#decoder.push(chunk);
+    } catch {
+      this.close();
+      return;
+    }
+    for (const f of frames) {
+      if (f.flags === FLAG_PONG) {
+        const key = f.payload.toString("utf8");
+        const pending = this.#pendingPings.get(key);
+        if (pending) {
+          this.#pendingPings.delete(key);
+          pending.resolve();
+        }
+        continue;
+      }
+      if (f.flags === FLAG_PING) continue;
+      const mux = decodeMuxPayload(f.payload);
+      if (!mux) continue;
+      if (mux.op === MUX_OP_TCP_DATA) {
+        const entry = this.#tcpStreams.get(mux.streamId);
+        if (entry && !entry.sock.destroyed && mux.body.length > 0) {
+          const ok = entry.sock.write(mux.body);
+          if (!ok && this.#socket && !this.#socket.destroyed) {
+            this.#socket.pause();
+            entry.sock.once("drain", () => {
+              if (!this.#closed && this.#socket && !this.#socket.destroyed) this.#socket.resume();
+            });
+          }
+        }
+      } else if (mux.op === MUX_OP_TCP_CLOSE) {
+        const entry = this.#tcpStreams.get(mux.streamId);
+        if (entry) {
+          this.#tcpStreams.delete(mux.streamId);
+          entry.sock.removeAllListeners("data");
+          this.#closingTcp.add(entry.sock);
+          const killer = setTimeout(() => { try { entry.sock.destroy(); } catch {} }, 2_000);
+          killer.unref?.();
+          entry.sock.once("close", () => {
+            clearTimeout(killer);
+            this.#closingTcp.delete(entry.sock);
+          });
+          try { entry.sock.end(); } catch { try { entry.sock.destroy(); } catch {} }
+        }
+      } else if (mux.op === MUX_OP_UDP_DGRAM) {
+        const entry = this.#udpListeners.get(mux.targetPort);
+        const peer = entry?.streamToPeer.get(mux.streamId);
+        if (peer && mux.body.length > 0 && mux.body.length <= MAX_UDP_PAYLOAD_BYTES) {
+          try {
+            entry.sock.send(mux.body, peer.port, peer.address, () => {});
+          } catch {}
+        }
+      }
+    }
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    if (this.#keepaliveTimer) {
+      clearInterval(this.#keepaliveTimer);
+      this.#keepaliveTimer = null;
+    }
+    this.#sender?.close();
+    this.#sender = null;
+    for (const pending of this.#pendingPings.values()) {
+      pending.reject(createRelayError("RELAY_CLOSED", "RemoteTunnelClient closed before pong arrived"));
+    }
+    this.#pendingPings.clear();
+    for (const s of this.#tcpServers) {
+      try { s.close(); } catch {}
+    }
+    this.#tcpServers = [];
+    for (const entry of this.#tcpStreams.values()) {
+      try { entry.sock.destroy(); } catch {}
+    }
+    this.#tcpStreams.clear();
+    for (const s of this.#closingTcp) {
+      try { s.destroy(); } catch {}
+    }
+    this.#closingTcp.clear();
+    for (const entry of this.#udpListeners.values()) {
+      try { entry.sock.close(); } catch {}
+    }
+    this.#udpListeners.clear();
+    try { this.#socket?.destroy(); } catch {}
+    this.#socket = null;
+    this.emit("close");
+  }
+}
+
+function parseStrictCliArgs(argv) {
+  const map = new Map();
+  for (let i = 0; i < argv.length; i += 2) {
+    const flag = argv[i];
+    const val = argv[i + 1];
+    if (!flag || !flag.startsWith("--") || val === undefined || val.startsWith("--")) {
+      throw new Error(`Invalid CLI argument pair near '${flag ?? ""}'`);
+    }
+    map.set(flag, val);
+  }
+  return map;
+}
+
+async function readTicketFromStdinOrEnv() {
+  const fromEnv = process.env.CATLINK_REMOTE_TICKET;
+  if (fromEnv) {
+    delete process.env.CATLINK_REMOTE_TICKET;
+    return fromEnv.trim();
+  }
+  return await new Promise((resolve, reject) => {
+    let buf = "";
+    const timer = setTimeout(() => reject(new Error("Timed out reading ticket from stdin")), 5_000);
+    const onData = (chunk) => {
+      buf += chunk.toString("utf8");
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) {
+        clearTimeout(timer);
+        process.stdin.off("data", onData);
+        resolve(buf.slice(0, nl).trim());
+      } else if (buf.length > 4096) {
+        clearTimeout(timer);
+        process.stdin.off("data", onData);
+        reject(new Error("Ticket from stdin exceeded 4 KiB"));
+      }
+    };
+    process.stdin.on("data", onData);
+    process.stdin.once("end", () => {
+      clearTimeout(timer);
+      resolve(buf.trim());
+    });
+  });
+}
+
+// Standalone isolated CLI entrypoint (host mode):
+// Reads session ticket once from stdin (zero cmdline exposure) and exits automatically if parent closes stdin!
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  (async () => {
+    const cli = parseStrictCliArgs(process.argv.slice(2));
+    const host = cli.get("--host") || "";
+    const port = Number(cli.get("--port") || "443");
+    const sni = cli.get("--sni") || "catremote-v1.internal";
+    const certSha256 = cli.get("--cert-sha256") || "";
+    const allowedTcpPorts = cli.has("--allowed-tcp-ports")
+      ? cli.get("--allowed-tcp-ports").split(",").map(Number)
+      : DEFAULT_ALLOWED_TCP_PORTS;
+    const allowedUdpPorts = cli.has("--allowed-udp-ports")
+      ? cli.get("--allowed-udp-ports").split(",").map(Number)
+      : DEFAULT_ALLOWED_UDP_PORTS;
+    const videoUdpPort = cli.has("--video-udp-port") ? Number(cli.get("--video-udp-port")) : DEFAULT_VIDEO_UDP_PORT;
+
+    const ticket = await readTicketFromStdinOrEnv();
+    if (!host || !certSha256 || !ticket) {
+      console.error("Usage: node src/remote-tunnel.mjs --host IP --port 443 --sni SNI --cert-sha256 HEX (ticket on stdin line 1)");
+      process.exit(2);
+    }
+
+    const tunnel = new RemoteTunnelHost({
+      host,
+      port,
+      sni,
+      certSha256,
+      ticket,
+      allowedTcpPorts,
+      allowedUdpPorts,
+      videoUdpPort,
+    });
+    tunnel.on("close", () => process.exit(0));
+    // Parent-death guard: closing stdin pipe immediately tears down orphan tunnel child!
+    process.stdin.once("close", () => tunnel.close());
+    process.stdin.once("end", () => tunnel.close());
+    process.on("SIGTERM", () => tunnel.close());
+    process.on("SIGINT", () => tunnel.close());
+
+    const reply = await tunnel.start();
+    console.log(JSON.stringify({ event: "paired", sid: reply.sid, cap_kbps: reply.cap_kbps ?? null }));
+  })().catch((err) => {
+    console.error(JSON.stringify({ event: "error", code: err?.code ?? "TUNNEL_ERROR", message: err?.message ?? String(err) }));
+    process.exit(1);
+  });
+}
