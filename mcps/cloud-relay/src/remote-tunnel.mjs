@@ -25,7 +25,7 @@ export const MAX_UDP_PAYLOAD_BYTES = 65_507; // IPv4 UDP safe payload max
 
 // Strict loopback-only Apollo/Sunshine port allowlists (zero arbitrary internal port forwarding!)
 export const DEFAULT_ALLOWED_TCP_PORTS = Object.freeze([47984, 47989, 48010]);
-export const DEFAULT_ALLOWED_UDP_PORTS = Object.freeze([47998, 47999, 48000]);
+export const DEFAULT_ALLOWED_UDP_PORTS = Object.freeze([47998, 47999, 48000, 48002, 48010]);
 export const DEFAULT_VIDEO_UDP_PORT = 47998;
 
 const SENDER_HIGH_WATER_BYTES = 256 * 1024;

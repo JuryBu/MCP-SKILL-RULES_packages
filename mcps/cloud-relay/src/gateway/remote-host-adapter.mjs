@@ -732,8 +732,10 @@ while ($true) {
     const b64 = buf.toString("base64");
     const ps = [
       "$b64 = [Console]::In.ReadToEnd().Trim();",
-      "$txt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64));",
-      "Set-Clipboard -Value $txt;",
+      "if ([string]::IsNullOrEmpty($b64)) { Set-Clipboard -Value $null } else {",
+      "  $txt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64));",
+      "  if ($txt.Length -eq 0) { Set-Clipboard -Value $null } else { Set-Clipboard -Value $txt }",
+      "}",
     ].join(" ");
     await new Promise((resolve, reject) => {
       let settled = false;

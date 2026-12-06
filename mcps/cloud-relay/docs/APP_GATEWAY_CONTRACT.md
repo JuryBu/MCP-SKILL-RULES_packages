@@ -411,3 +411,17 @@
 - **`GET /api/v1/remote/clipboard`** 与 **`POST /api/v1/remote/clipboard`**：支持 UTF-8 文本（硬上限 `256 KiB`，超限返 `413 CLIPBOARD_TOO_LARGE`），通过 `sha256 + origin_device_id + seq` 与写前后双代数守卫彻底防回环；仅在存在活跃远控会话时启用单常驻低开销剪贴板观察器（Win32 `GetClipboardSequenceNumber()` 600ms 轻检测，零重复冷启，会话归零立即销毁）；宿主机变化实时推 WS `remote_clipboard` 与 5G `P_owner` V2 验签控制帧 `catlink_remote_clipboard`（支持反向入站消费且不二次回灌云端）。
 - **`POST /api/v1/remote/signal`**：校验活跃 `session_id` 与载荷上限（`16 KiB`），经 WS `remote_signal` 与双云 `catlink_remote_signal`（`sync_proof_v2` 完整绑定 `payload_sha256`、`device_id`、`from_device_id`、`kind`、`ts_ms`）实时交换 UDP P2P 打洞候选地址与隧道信令（支持 5G 入站验签转发至本机 WS）。
 - **新增 WebSocket 推送事件**：`remote_session_state`（会话 `prepared`/`stopped` 状态及活跃会话数）、`remote_clipboard`（双向剪贴板更新）、`remote_signal`（穿透/隧道信令事件）。
+
+### 11.4 Stage 4 5G 纯用户态零 TUN 远控中继协议（`CRMT1` + `CRMT-MUX-V1`）
+- **零 VPN 共存设计**：独立纯 Rust 零存储中继 `cat-remote-relay` 监听云端 `127.0.0.1:8443`（经前端 `TCP 443` `SNI=catremote-v1.internal` 零解密四层透传）；宿主机 `remote-tunnel.mjs` 作为按需隔离短命子进程运行，绝不占 `CatLink-Bridge` 96 MiB 堆内存，也绝不占用 Android `VpnService` / Windows TUN。
+- **建连与角色绑定握手（TLS 1.3 + 强制叶证书 `cert_sha256` 钉扎）**：
+  1. 客户端以 `SNI = catremote-v1.internal` 建立 TLS 1.3 连接，**必须在验证叶证书 DER `SHA-256 === endpoints.relay.nodes[i].cert_sha256` 之后**才发送任何数据；
+  2. 发送 6 字节魔数 `CRMT1\0` + `u32_be json_len (<=4096)` + UTF-8 JSON `{"role":"client","ticket":"<prepare返回的client_ticket>"}`（宿主机侧持独立 `role:"host"` 票据，彼此不可互冒；同 `sid` 配对消费后即进防重放表拒收重放）；
+  3. 双方凑齐后中继下发 `u32_be json_len` + `{"ok":true,"paired":true,"sid":"...","cap_kbps":18000}` 进入全双工二进制帧直通。
+- **抗 5G 队头阻塞双优先级帧（5 字节定长头）**：`[u8 flags][u32_be payload_len (<=65536)][payload]`
+  - `flags = 0x00`（高优可靠）：TCP 端口（`47984/47989/48010`）、UDP 控制键鼠（`47999`）与 UDP 音频（`48000`），永不丢包、严格优先出队；
+  - `flags = 0x01`（低时延可丢旧视频）：UDP 视频流（`47998`），两端及中继均配固定上界环形丢旧队列，5G 抖动拥塞时立刻丢弃最旧未发视频帧，保键鼠触控零粘滞；
+  - `flags = 0x80` / `0x81`：中继原生 `PING` / `PONG`（`<= 64 B`）用于 25s 保活与实时 RTT 探测。
+- **内部多路复用子帧（`CRMT-MUX-V1`，8 字节头）**：`[u8 op][u8 0][u16_be target_port][u32_be stream_id][body]`
+  - `op = 0x01` `TCP_OPEN` / `0x02` `TCP_DATA` / `0x03` `TCP_CLOSE`（宿主机严格白名单仅转发 `127.0.0.1` 的 Apollo TCP 端口）；
+  - `op = 0x04` `UDP_DGRAM`（`<= 65,507 B`，宿主机严格白名单仅转发 `127.0.0.1` 的 Apollo UDP 端口，客户端按本地源 `ip:port` 映射独立 `stream_id` 防多流串台）。

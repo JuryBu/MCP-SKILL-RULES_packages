@@ -419,7 +419,13 @@ export class CatLinkRemoteControl {
     }
     const ports = this.#hostAdapter.apolloPorts;
     const allowedTcp = [ports.https, ports.http, ports.rtsp].filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
-    const allowedUdp = [ports.video_udp, ports.control_udp, ports.audio_udp].filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+    const allowedUdp = [
+      ...new Set(
+        [ports.video_udp, ports.control_udp, ports.audio_udp, ports.mic_udp ?? 48002, ports.rtsp ?? 48010].filter(
+          (p) => Number.isInteger(p) && p >= 1 && p <= 65535
+        )
+      ),
+    ];
     const videoPort = Number.isInteger(ports.video_udp) ? ports.video_udp : 47998;
 
     const tunnelScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../remote-tunnel.mjs");
