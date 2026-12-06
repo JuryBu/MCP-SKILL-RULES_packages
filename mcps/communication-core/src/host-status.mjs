@@ -1,5 +1,7 @@
 import { createLinkedAbortSignal } from "./abort-signal.mjs";
-import { projectConsumptionActivity } from "./consumption-activity.mjs";
+import {
+  currentExecutionFailure, executionFailureLabel, projectConsumptionActivity, projectExecutionFailure, projectExecutorTerminationReason,
+} from "./consumption-activity.mjs";
 import { codexModelObservation, projectModelObservation, unknownModelObservation } from "./host-model-observation.mjs";
 
 const UNKNOWN = "unknown";
@@ -183,12 +185,16 @@ export function createAntigravityStatusReader(transport, { configured_delivery_m
       if (description?.cascade_id !== target.conversation_id || typeof description?.trajectory_id !== "string" || !description.trajectory_id.trim()) {
         return { conversation_exists: UNKNOWN, conversation_running: UNKNOWN, code: "ls_target_mismatch" };
       }
+      const terminationReason = projectExecutorTerminationReason(description.latest_executor_termination_reason);
+      const modelStatus = rawStatus(description);
       return {
         host_online: true, conversation_exists: true, status: description.status,
         model_observation: unknownModelObservation(target.host === "windsurf" ? "windsurf_ls_describe" : "antigravity_ls_describe", "model_metadata_not_exposed"),
         ...(typeof transport.describeModel === "function" ? { model_context: {
           cascade_id: description.cascade_id, trajectory_id: description.trajectory_id, step_count: description.step_count,
+          ...(modelStatus !== undefined ? { status: modelStatus } : {}),
           ...(typeof description.updated_at === "string" ? { updated_at: description.updated_at } : {}),
+          ...(terminationReason ? { latest_executor_termination_reason: terminationReason } : {}),
         } } : {}),
       };
     },
@@ -309,11 +315,26 @@ export class HostStatusProvider {
       status.delivery_modes = modes(value.delivery_modes);
       if (hasConversation) status.model_observation = projectModelObservation(value.model_observation, relaySource);
       if (rawStatus(value) !== undefined) status.raw_status = rawStatus(value);
+      if (hasConversation && target.host === "antigravity" && status.conversation_exists === true) {
+        const failure = projectExecutionFailure(value.execution_failure, status);
+        if (failure) status.execution_failure = failure;
+      }
       const activity = projectConsumptionActivity(value.consumption_activity, {
         lastInvocation: status.model_observation?.last_invocation ?? null,
         observedAtMs: Date.parse(status.observed_at),
       });
-      if (activity) status.consumption_activity = activity;
+      if (activity) {
+        const activeFailure = activity.scope === "conversation" ? currentExecutionFailure(status) : undefined;
+        if (activeFailure) Object.assign(activity, {
+          health_hint: "execution_failed",
+          hint_reason: `目标最近一次执行失败：${executionFailureLabel(activeFailure.code)}`,
+        });
+        else if (activity.health_hint === "execution_failed") {
+          activity.health_hint = "unknown";
+          delete activity.hint_reason;
+        }
+        status.consumption_activity = activity;
+      }
       return status;
     }
     const result = this.snapshot(target, source, undefined, configured, sendingConfigured(reader));
@@ -387,6 +408,10 @@ export class HostStatusProvider {
         const modelSignal = linked.signal;
         try {
           const observation = await read(reader, "observeModel", target, modelSignal, "status_conversation_unsupported", { kind, context: conversation.value?.model_context });
+          if (kind === "last_invocation" && target.host === "antigravity") {
+            const failure = projectExecutionFailure(observation.value?.execution_failure, result);
+            if (failure) result.execution_failure = failure;
+          }
           result.model_observation[kind] = observation.value
             ? projectModelObservation({ [kind]: observation.value }, source)[kind]
             : unknownModelObservation(source, modelSignal.aborted ? "model_observation_timeout" : "model_observation_unavailable")[kind];

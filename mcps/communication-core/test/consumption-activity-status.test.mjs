@@ -7,12 +7,14 @@ import {
   buildConsumptionActivity,
   compactConsumptionActivity,
   projectConsumptionActivity,
+  projectExecutionFailure,
 } from "../src/consumption-activity.mjs";
 import { identityKey } from "../src/contracts.mjs";
 import { CommunicationCore } from "../src/core.mjs";
 import { attachCoreRelay, prepareCoreRelay } from "../src/core-relay-bridge.mjs";
 import { projectModelObservation } from "../src/host-model-observation.mjs";
-import { HostStatusProvider } from "../src/host-status.mjs";
+import { createAntigravityStatusReader, HostStatusProvider } from "../src/host-status.mjs";
+import { cqEncodedLength, encodeRelayFrame } from "../src/relay-envelope.mjs";
 import { RemoteCoreDispatcher } from "../src/remote-core-dispatcher.mjs";
 import { MessageStore } from "../src/store.mjs";
 import { AntigravityLsTransport } from "../src/transports/antigravity-ls.mjs";
@@ -333,6 +335,77 @@ test("projectConsumptionActivity & compactConsumptionActivity: 严格白名单�
   assert.equal(projectConsumptionActivity({ scope: "bad", health_hint: "healthy" }), undefined);
 });
 
+const failedAt = "2026-12-06T11:30:01.000Z";
+const priorTermination = "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL";
+const failureSample = {
+  code: "plan_model_not_specified", occurred_at: failedAt, current: true, termination_reason: priorTermination,
+};
+
+test("执行失败投影只收固定字段，当前失败优先于健康或滞留，历史失败不覆盖新运行", () => {
+  assert.deepEqual(projectExecutionFailure({
+    ...failureSample, shortError: "PRIVATE_FIXTURE_ERROR", config: { auth: "PRIVATE_FIXTURE_CONFIG" },
+  }), failureSample);
+  assert.equal(projectExecutionFailure({ ...failureSample, code: "__proto__" }), undefined);
+  assert.equal(projectExecutionFailure({ ...failureSample, current: "true" }), undefined);
+  assert.deepEqual(projectExecutionFailure({
+    ...failureSample, occurred_at: "PRIVATE_FIXTURE_DATE", termination_reason: "PRIVATE_FIXTURE_TERMINATION",
+  }), { code: "plan_model_not_specified", current: true });
+  const status = { host_online: true, conversation_exists: true, conversation_running: false, execution_failure: failureSample };
+  const activity = buildConsumptionActivity({ status, summary: { stalled_reply_required_count: 1 } });
+  assert.equal(activity.health_hint, "execution_failed");
+  assert.match(activity.hint_reason, /未指定有效的规划模型/u);
+  assert.equal(projectConsumptionActivity(activity).health_hint, "execution_failed");
+  assert.equal(compactConsumptionActivity(activity, true).health_hint, "execution_failed");
+  assert.equal(buildConsumptionActivity({ status: { ...status, conversation_running: true } }).health_hint, "healthy");
+  assert.notEqual(buildConsumptionActivity({ status: { ...status, raw_status: "CASCADE_RUN_STATUS_RUNNING" } }).health_hint, "execution_failed");
+  assert.notEqual(buildConsumptionActivity({ status: { ...status, conversation_running: "unknown" } }).health_hint, "execution_failed");
+  assert.equal(buildConsumptionActivity({ status: { ...status, execution_failure: { ...failureSample, current: false } } }).health_hint, "healthy");
+  assert.equal(buildConsumptionActivity({ scope: "host", status }).health_hint, "healthy");
+  assert.equal(buildConsumptionActivity({ status: { ...status, host_online: false } }).health_hint, "unknown");
+});
+
+test("反重力状态在读不到模型时仍给错误步，旧终止原因不掩盖缺模错", async context => {
+  let running = false;
+  const descriptions = [];
+  const candidateReader = createAntigravityStatusReader({
+    async describeHost() { return { host_online: true, transport_ready: true }; },
+    async describe(address) {
+      return {
+        cascade_id: address.conversation_id, trajectory_id: "fixture-trajectory",
+        step_count: 38, status: running ? "RUNNING" : "IDLE",
+        latest_executor_termination_reason: priorTermination,
+      };
+    },
+    async describeModel(_address, { description, kind }) {
+      descriptions.push({ description, kind });
+      if (kind === "last_invocation") {
+        return {
+          model: "unknown", code: "model_tail_unavailable",
+          execution_failure: { ...failureSample, shortError: "PRIVATE_FIXTURE_ERROR" },
+        };
+      }
+      return { model: "unknown", execution_failure: { code: "executor_error", current: true } };
+    },
+  }, { configured_delivery_modes: { next_model_boundary: true, when_idle: true } });
+  const provider = new HostStatusProvider({ localMachineId: "training", providers: { antigravity: candidateReader } });
+  context.after(() => provider.close());
+  const stopped = await provider.getStatus(target);
+  assert.equal(descriptions[0].kind, "last_invocation");
+  assert.equal(descriptions[0].description.status, "IDLE");
+  assert.equal(descriptions[0].description.latest_executor_termination_reason, priorTermination);
+  assert.equal(stopped.model_observation.last_invocation.model, "unknown");
+  assert.deepEqual(stopped.execution_failure, failureSample);
+  assert.doesNotMatch(JSON.stringify(stopped), /PRIVATE_FIXTURE_ERROR/u);
+  assert.equal(buildConsumptionActivity({ status: stopped }).health_hint, "execution_failed");
+  running = true;
+  const resumed = await provider.getStatus({ ...target, conversation_id: "noncached-running-conversation" });
+  assert.deepEqual(resumed.execution_failure, { ...failureSample, current: false });
+  assert.equal(resumed.conversation_running, true);
+  assert.notEqual(buildConsumptionActivity({ status: resumed }).health_hint, "execution_failed");
+  const hostTarget = { machine_id: target.machine_id, host: target.host, surface: target.surface };
+  assert.equal((await provider.getStatus(hostTarget)).execution_failure, undefined);
+});
+
 test("HostStatusProvider + RemoteCoreDispatcher: 跨机 status_reply 瘦身保留 step_completed_at/consumption_activity 且兼容旧版无该字段", async context => {
   const remoteActivity = buildConsumptionActivity({
     scope: "conversation",
@@ -517,6 +590,108 @@ test("HostStatusProvider + RemoteCoreDispatcher: 跨机 status_reply 瘦身保�
   assert.equal(parsed.status.model_observation.last_invocation.observation_freshness, "cached_last_known");
   assert.equal(parsed.status.consumption_activity.health_hint, "possible_stall");
   assert.equal(parsed.status.consumption_activity.stalled_reply_required_count, 1);
+});
+
+test("跨机直发和 1800 字 CQ 降级都保住执行错误，旧端可读统计，新端恢复精准状态", async context => {
+  const sent = [];
+  let rawStatus = "IDLE";
+  const dispatcher = new RemoteCoreDispatcher({
+    localMachineId: "training",
+    transport: {
+      bundleEnabled: false,
+      async sendFrame(frame) { sent.push(frame); return { status: "sent", relay_id: frame.relay_id }; },
+      async pollInbound() { return []; },
+    },
+    policy: { defaults: { allow_status: false, allow_file_bundle: false }, peers: { development: { allow_status: true } } },
+    localHandlers: {
+      async queryLocalStatus({ target: requested }) {
+        return {
+          target: requested, source: "antigravity_ls", observed_at: failedAt, host_online: true,
+          conversation_exists: true, conversation_running: false, can_deliver: true,
+          raw_status: rawStatus,
+          execution_failure: { ...failureSample, shortError: "PRIVATE_FIXTURE_WIRE_ERROR" },
+          consumption_activity: { scope: "conversation", health_hint: "execution_failed", stalled_reply_required_count: 1 },
+        };
+      },
+    },
+  });
+  context.after(() => dispatcher.close());
+  const inspect = async (suffix, explicitFrame) => {
+    const outcome = await dispatcher.handleInboundEvent({
+      event_id: `ev-execution-${suffix}`, relay_key: "relay-dev-train", group_id: "group-test",
+      route_generation: 1, source_machine: "development", sender_verified: true,
+      frame: explicitFrame ?? {
+        relay_id: `rly_status_execution_${suffix}`, op: "status_query", from_machine: "development", to_machine: "training",
+        source: "antigravity/desktop/fixture-requester", recipients: [`antigravity/desktop/${target.conversation_id}`], body: "",
+        meta: { hop_count: 1, request_id: `req-execution-${suffix}`, scope: "conversation", target },
+      },
+    });
+    assert.equal(outcome.status, "applied", JSON.stringify(outcome));
+    const frame = sent.at(-1);
+    const { frameText } = encodeRelayFrame({
+      ...frame, from_machine: "training", to_machine: frame.target_machine,
+      relay_id: "rly_00000000-0000-0000-0000-000000000000",
+    }, { maxFrameChars: 1800 });
+    assert.ok(cqEncodedLength(frameText) <= 1800);
+    const wire = JSON.parse(frame.body).status;
+    assert.equal(wire.consumption_activity.health_hint, "unknown");
+    assert.doesNotMatch(JSON.stringify(wire), /PRIVATE_FIXTURE_WIRE_ERROR/u);
+    return wire;
+  };
+  const full = await inspect("full");
+  assert.deepEqual(full.execution_failure, failureSample);
+  assert.equal(full.consumption_activity.stalled_reply_required_count, 1);
+
+  rawStatus = "unused oversized status ".repeat(100);
+  const compact = await inspect("compact");
+  const withoutTermination = { code: failureSample.code, current: true, occurred_at: failedAt };
+  assert.deepEqual(compact.execution_failure, withoutTermination);
+  assert.equal(compact.raw_status, undefined);
+
+  const systemEndpoint = "core/system/dispatcher";
+  const constrainedTarget = { ...target, conversation_id: "a".repeat(120) + "&".repeat(136) };
+  const requestId = "req_00000000-0000-0000-0000-000000000000";
+  const relayId = "rly_00000000-0000-0000-0000-000000000000";
+  const constrainedQuery = {
+    relay_id: relayId, op: "status_query", from_machine: "development", to_machine: "training",
+    source: systemEndpoint, recipients: [systemEndpoint], body: "",
+    meta: { request_id: requestId, scope: "conversation", target: constrainedTarget, hop_count: 1 },
+  };
+  assert.ok(encodeRelayFrame(constrainedQuery).cqLength <= 1800);
+  assert.throws(() => encodeRelayFrame({
+    relay_id: "rly_00000000-0000-0000-0000-000000000001", op: "status_reply",
+    from_machine: "training", to_machine: "development", in_reply_to: relayId,
+    source: systemEndpoint, recipients: [systemEndpoint],
+    meta: { in_reply_to_request_id: requestId, ok: true, hop_count: 1, observed_at: failedAt },
+    body: JSON.stringify({ ok: true, status: {
+      target: constrainedTarget, observed_at: failedAt, source: "antigravity_ls", host_online: true,
+      conversation_exists: true, conversation_running: false, can_deliver: true,
+      consumption_activity: { scope: "conversation", health_hint: "unknown" },
+      execution_failure: { code: failureSample.code, current: true },
+    } }),
+  }), error => error.code === "relay_frame_too_large" && error.details.cq_encoded_length > 1800);
+  const tight = await inspect("constrained", constrainedQuery);
+  assert.deepEqual(tight.target, constrainedTarget);
+  assert.equal(tight.execution_failure.code, failureSample.code);
+  assert.equal(tight.execution_failure.current, true);
+  assert.equal(projectConsumptionActivity(tight.consumption_activity).health_hint, "unknown");
+
+  let remoteStatus = compact;
+  const provider = new HostStatusProvider({
+    localMachineId: "development",
+    machineProviders: new Map([["training", new Map([["antigravity", {
+      async getRemoteStatus(requested) { return { ...remoteStatus, target: requested }; },
+    }]])]]),
+  });
+  context.after(() => provider.close());
+  const restored = await provider.getStatus(target);
+  assert.deepEqual(restored.execution_failure, withoutTermination);
+  assert.equal(restored.consumption_activity.health_hint, "execution_failed");
+  assert.match(restored.consumption_activity.hint_reason, /未指定有效的规划模型/u);
+  remoteStatus = { ...compact, conversation_running: "unknown", raw_status: "CASCADE_RUN_STATUS_RUNNING" };
+  const running = await provider.getStatus({ ...target, conversation_id: "remote-conversation-now-running" });
+  assert.deepEqual(running.execution_failure, { ...withoutTermination, current: false });
+  assert.equal(running.consumption_activity.health_hint, "unknown");
 });
 
 test("R1双审坏反例1: MessageStore.summarizeConsumptionActivity 严格拦截1秒新pending、单向通知、60s宽限done与unknown宿主假绿灯", context => {
@@ -844,4 +1019,221 @@ test("R1双审坏反例4: 跨机 core-relay-bridge 发送 reply_required=true �
   assert.equal(sum.done_without_reply_count, 1);
   const act = buildConsumptionActivity({ scope: "conversation", nowMs: Date.now() + 120_000, status: { host_online: true, conversation_exists: true, conversation_running: false }, summary: sum });
   assert.equal(act.health_hint, "done_without_reply");
+});
+
+
+test("Plan 14 R1 真实 A→B 全链路端到端 + 旧端 5 档枚举兼容回归（AntigravityLsTransport → HostStatusProvider → RemoteCoreDispatcher → ReplyOverdueMonitor）", async context => {
+  const { AntigravityLsTransport } = await import("../src/transports/antigravity-ls.mjs");
+  const { createAntigravityStatusReader } = await import("../src/host-status.mjs");
+  const { ReplyOverdueMonitor } = await import("../src/reply-overdue-monitor.mjs");
+
+  const trainTarget = {
+    machine_id: "training",
+    host: "antigravity",
+    surface: "desktop",
+    conversation_id: "synthetic-target-e2e",
+  };
+  const devSender = {
+    machine_id: "development",
+    host: "antigravity",
+    surface: "desktop",
+    conversation_id: "synthetic-sender-e2e",
+  };
+  const errIso = "2026-12-06T10:41:46.018Z";
+
+  // 1) 真实 AntigravityLsTransport 观测隐式配置丢失报错现场（含旧 NO_TOOL_CALL 终止原因与无 modelUsage）
+  const lsTransport = new AntigravityLsTransport({
+    discover: async () => [{ pid: 40001, csrf: "csrf-e2e", ports: [54321] }],
+    fetchImpl: async url => {
+      const method = url.split("/").at(-1);
+      if (method === "GetAllCascadeTrajectories") {
+        return Response.json({
+          trajectorySummaries: {
+            [trainTarget.conversation_id]: {
+              trajectoryId: "traj-e2e-1",
+              status: "CASCADE_RUN_STATUS_IDLE",
+              stepCount: 2,
+              lastModifiedTime: errIso,
+              latestExecutorTerminationReason: "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL",
+              trajectoryMetadata: { rootConversationId: trainTarget.conversation_id },
+            },
+          },
+        });
+      }
+      if (method === "GetCascadeTrajectorySteps") {
+        return Response.json({
+          steps: [
+            {
+              type: "CORTEX_STEP_TYPE_USER_INPUT",
+              status: "CORTEX_STEP_STATUS_DONE",
+              metadata: {
+                createdAt: "2026-12-06T10:41:46.000Z",
+                sourceTrajectoryStepInfo: { stepIndex: 0, cascadeId: trainTarget.conversation_id, trajectoryId: "traj-e2e-1" },
+              },
+              userInput: { items: [{ text: "巡查消息" }] },
+            },
+            {
+              type: "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+              status: "CORTEX_STEP_STATUS_DONE",
+              metadata: {
+                createdAt: errIso,
+                sourceTrajectoryStepInfo: { stepIndex: 1, cascadeId: trainTarget.conversation_id, trajectoryId: "traj-e2e-1" },
+              },
+              errorMessage: {
+                error: {
+                  shortError: "failed to construct executor: plan model not specified; you must specify a valid model",
+                  fullError: "SECRET_STACK_TRACE_MUST_NEVER_LEAK C:\\Users\\Private",
+                },
+              },
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  context.after(() => lsTransport.close());
+
+  const trainStatusProvider = new HostStatusProvider({
+    localMachineId: "training",
+    providers: {
+      antigravity: createAntigravityStatusReader(lsTransport, {
+        configured_delivery_modes: { next_model_boundary: true, when_idle: true },
+      }),
+    },
+  });
+  context.after(() => trainStatusProvider.close());
+
+  // 2) 真实训练机侧状态 + 消费活跃度构建
+  const localTrainStatus = await trainStatusProvider.getStatus(trainTarget);
+  assert.equal(localTrainStatus.conversation_exists, true);
+  assert.equal(localTrainStatus.conversation_running, false);
+  assert.equal(localTrainStatus.model_observation.last_invocation.model, "unknown");
+  assert.deepEqual(localTrainStatus.execution_failure, {
+    code: "plan_model_not_specified",
+    occurred_at: errIso,
+    current: true,
+    termination_reason: "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL",
+  });
+  assert.doesNotMatch(JSON.stringify(localTrainStatus), /SECRET_STACK_TRACE|Users\\Private|shortError/u);
+  const trainActivity = buildConsumptionActivity({
+    scope: "conversation",
+    nowMs: Date.parse("2026-12-06T10:52:00.000Z"),
+    status: localTrainStatus,
+    summary: { pending_reply_required_count: 1, stalled_reply_required_count: 1, unprocessed_accepted_count: 1, oldest_unanswered_age_ms: 614_000 },
+  });
+  assert.equal(trainActivity.health_hint, "execution_failed");
+
+  // 3) 经真实 RemoteCoreDispatcher 编码 1800 字安全跨机帧
+  const sentFrames = [];
+  const trainDispatcher = new RemoteCoreDispatcher({
+    localMachineId: "training",
+    transport: {
+      bundleEnabled: false,
+      async sendFrame(frame) { sentFrames.push(frame); return { status: "sent", relay_id: frame.relay_id }; },
+      async pollInbound() { return []; },
+    },
+    policy: { defaults: { allow_status: false, allow_file_bundle: false }, peers: { development: { allow_status: true } } },
+    localHandlers: {
+      async queryLocalStatus() {
+        return { ...localTrainStatus, consumption_activity: trainActivity };
+      },
+    },
+  });
+  context.after(() => trainDispatcher.close());
+
+  const dispatched = await trainDispatcher.handleInboundEvent({
+    event_id: "ev-e2e-plan14",
+    relay_key: "rk-e2e",
+    group_id: "g-e2e",
+    route_generation: 1,
+    source_machine: "development",
+    sender_verified: true,
+    frame: {
+      relay_id: "rly_e2e_plan14_001",
+      op: "status_query",
+      from_machine: "development",
+      to_machine: "training",
+      source: `antigravity/desktop/${devSender.conversation_id}`,
+      recipients: [`antigravity/desktop/${trainTarget.conversation_id}`],
+      body: "",
+      meta: { hop_count: 1, request_id: "req_e2e_plan14", scope: "conversation", target: trainTarget },
+    },
+  });
+  assert.equal(dispatched.status, "applied");
+  assert.equal(sentFrames.length, 1);
+  const wireStatus = JSON.parse(sentFrames[0].body).status;
+
+  // 4a) 验证未升级旧端（严格 5 档 HEALTH_HINTS 白名单）绝不丢弃 consumption_activity
+  const LEGACY_5_HINTS = new Set(["healthy", "busy", "possible_stall", "done_without_reply", "unknown"]);
+  assert.equal(LEGACY_5_HINTS.has(wireStatus.consumption_activity.health_hint), true);
+  assert.equal(wireStatus.consumption_activity.stalled_reply_required_count, 1);
+
+  // 4b) 新开发机 HostStatusProvider 接收后完整还原 execution_failure 与 execution_failed
+  const devStatusProvider = new HostStatusProvider({
+    localMachineId: "development",
+    machineProviders: new Map([["training", new Map([["antigravity", {
+      source: "remote_core_relay",
+      cursorGeneration: 1,
+      configured_delivery_modes: { next_model_boundary: true, when_idle: true },
+      async getRemoteStatus() { return wireStatus; },
+    }]])]]),
+  });
+  context.after(() => devStatusProvider.close());
+  const remoteView = await devStatusProvider.getStatus(trainTarget);
+  assert.equal(remoteView.execution_failure?.code, "plan_model_not_specified");
+  assert.equal(remoteView.execution_failure?.current, true);
+  assert.equal(remoteView.consumption_activity?.health_hint, "execution_failed");
+
+  // 5) 送入真实 ReplyOverdueMonitor，验证跨机逾期告警精准识别未指定规划模型并拒绝跨机乱归因
+  const dir = mkdtempSync(join(tmpdir(), "plan14-e2e-overdue-"));
+  const store = new MessageStore({ filePath: join(dir, "dev.sqlite") });
+  context.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const acceptedMs = Date.parse("2026-12-06T10:41:45.000Z");
+  const nowMs = Date.parse("2026-12-06T10:53:00.000Z");
+  const overdueStore = store.openReplyOverdueStore();
+  overdueStore.ensureEnabledSinceAt(new Date(acceptedMs - 60_000).toISOString());
+  const sourceKey = identityKey(devSender);
+  const targetKey = identityKey(trainTarget);
+  store.insertMessage({
+    message_id: "msg-e2e-plan14-1",
+    source_key: sourceKey,
+    target_key: targetKey,
+    created_at: new Date(acceptedMs - 500).toISOString(),
+    dedupe_key: "dk-e2e-plan14-1",
+    payload_hash: "fixture-e2e",
+    principal_id: "p-dev",
+    processing: "pending",
+    envelope: {
+      caller: devSender,
+      target: trainTarget,
+      origin: { kind: "agent_message" },
+      text: "请查巡查",
+      reply_required: true,
+    },
+    delivery_status: "accepted",
+  });
+  store.insertDelivery({
+    delivery_id: "del-e2e-plan14-1",
+    message_id: "msg-e2e-plan14-1",
+    target_key: targetKey,
+    status: "accepted",
+    created_at: new Date(acceptedMs - 500).toISOString(),
+    updated_at: new Date(acceptedMs).toISOString(),
+  });
+  const notices = [];
+  const monitor = new ReplyOverdueMonitor({
+    store,
+    overdueStore,
+    localMachineId: "development",
+    now: () => nowMs,
+    inspectTargetStatus: async reqTarget => devStatusProvider.getStatus(reqTarget),
+    deliverNotice: async payload => { notices.push(payload); return { prepared: true, message_id: "notice-e2e-1" }; },
+  });
+  const scanned = await monitor.scanOnce();
+  assert.equal(scanned.alerted, 1);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /未指定有效的规划模型/u);
+  assert.match(notices[0].text, /跨机状态不能确认与这封原信的关系/u);
+  assert.doesNotMatch(notices[0].text, /SECRET_STACK_TRACE|shortError/u);
 });

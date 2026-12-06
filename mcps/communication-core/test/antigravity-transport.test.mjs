@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AntigravityLsTransport, compactAntigravitySteps } from "../src/transports/antigravity-ls.mjs";
+import {
+  AntigravityLsTransport,
+  classifyAntigravityErrorStep,
+  compactAntigravitySteps,
+  evaluateAntigravityExecutionFailure,
+} from "../src/transports/antigravity-ls.mjs";
 
 const target = { conversation_id: "test-cascade" };
 const summary = { trajectorySummaries: { "test-cascade": { trajectoryId: "test-trajectory", status: "CASCADE_RUN_STATUS_IDLE", stepCount: 2, summary: "测试", trajectoryMetadata: { rootConversationId: "test-cascade" } } } };
@@ -165,4 +170,564 @@ test("第二次只读定位失败明确尚未发送，未知HTTP结果继续保�
   await assert.rejects(client.call("SendUserCascadeMessage", { cascadeId: target.conversation_id }, { target }), error => error.requestSent === false);
   const uncertain = setup(async url => { if (url.endsWith("GetAllCascadeTrajectories")) return Response.json(summary); throw new Error("write result unavailable"); });
   await assert.rejects(uncertain.call("SendUserCascadeMessage", { cascadeId: target.conversation_id }, { target }), error => error.requestSent !== false);
+});
+
+test("错误步白名单分类与步骤压缩严格脱敏，零原始错误/堆栈/凭据泄漏", () => {
+  const secretSentinel = "SECRET_PATH_TOKEN_98765";
+  const ts = "2026-12-06T10:39:27.747Z";
+  const cases = [
+    {
+      name: "plan_model_not_specified",
+      shortError: `failed to construct executor: plan model not specified; you must specify a valid model (${secretSentinel})`,
+      expected: "plan_model_not_specified",
+    },
+    {
+      name: "policy_blocked",
+      shortError: `A response attempt was blocked by content safety filters: sensitive words (${secretSentinel})`,
+      expected: "policy_blocked",
+    },
+    {
+      name: "api_error_eof",
+      shortError: `API error (attempt 3): Post "https://example.invalid/streamGenerateContent": EOF (${secretSentinel})`,
+      expected: "api_error",
+    },
+    {
+      name: "api_error_400",
+      shortError: `FAILED_PRECONDITION (code 400): User location is not supported (${secretSentinel})`,
+      expected: "api_error",
+    },
+    {
+      name: "executor_error_generic",
+      shortError: `unexpected runtime panic (${secretSentinel})`,
+      expected: "executor_error",
+    },
+  ];
+  for (const tc of cases) {
+    const rawStep = {
+      type: "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+      status: "CORTEX_STEP_STATUS_DONE",
+      metadata: { createdAt: ts, sourceTrajectoryStepInfo: { stepIndex: 10, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+      errorMessage: {
+        shouldShowUser: true,
+        error: {
+          errorCode: 2,
+          userErrorMessage: "Agent execution terminated due to error.",
+          shortError: tc.shortError,
+          modelErrorMessage: tc.shortError,
+          fullError: `stack: ${secretSentinel}`,
+        },
+      },
+    };
+    const classified = classifyAntigravityErrorStep(rawStep);
+    assert.deepEqual(classified, { code: tc.expected, occurred_at: ts }, tc.name);
+    const compacted = compactAntigravitySteps({ steps: [rawStep] }, 10);
+    assert.deepEqual(compacted.steps[0].execution_error, { code: tc.expected, occurred_at: ts }, tc.name);
+    assert.equal(JSON.stringify(compacted).includes(secretSentinel), false, `must not leak raw error in ${tc.name}`);
+  }
+});
+
+test("describeModel 不依赖读到模型名即透出脱敏 execution_failure，旧报错绝不覆盖新进展或 RUNNING", async () => {
+  const errAt = "2026-12-06T11:00:06.018Z";
+  const errSteps = [
+    {
+      type: "CORTEX_STEP_TYPE_USER_INPUT",
+      status: "CORTEX_STEP_STATUS_DONE",
+      metadata: { createdAt: "2026-12-06T11:00:06.000Z", sourceTrajectoryStepInfo: { stepIndex: 0, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+      userInput: { items: [{ text: "ping" }], clientMessageId: "d-1" },
+    },
+    {
+      type: "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+      status: "CORTEX_STEP_STATUS_DONE",
+      metadata: { createdAt: errAt, sourceTrajectoryStepInfo: { stepIndex: 1, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+      errorMessage: { error: { shortError: "failed to construct executor: plan model not specified; you must specify a valid model", fullError: "RAW_SECRET_STACK" } },
+    },
+  ];
+
+  // 1. 还原后台丢失隐式配置现场：摘要 terminationReason 仍是 NO_TOOL_CALL 且尾步无任何 modelUsage，仍须报 plan_model_not_specified + current:true
+  const summaryWithNoToolCall = structuredClone(summary);
+  summaryWithNoToolCall.trajectorySummaries["test-cascade"].latestExecutorTerminationReason = "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL";
+  const transport = setup(async url => Response.json(url.endsWith("GetAllCascadeTrajectories") ? summaryWithNoToolCall : { steps: errSteps }));
+  try {
+    const desc = await transport.describe(target);
+    assert.equal(desc.latest_executor_termination_reason, "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL");
+    const obs = await transport.describeModel(target, { description: desc, kind: "last_invocation" });
+    assert.equal(obs.model, "unknown");
+    assert.equal(obs.code, "model_tail_unavailable");
+    assert.deepEqual(obs.execution_failure, {
+      code: "plan_model_not_specified",
+      occurred_at: errAt,
+      current: true,
+      termination_reason: "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL",
+    });
+    assert.equal(JSON.stringify(obs).includes("RAW_SECRET_STACK"), false);
+  } finally {
+    await transport.close();
+  }
+
+  // 2. 错误步后已有新 PLANNER_RESPONSE 推进 -> current:false；或当前 RUNNING -> current:false
+  const recoveredSteps = [
+    ...errSteps,
+    {
+      type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+      status: "CORTEX_STEP_STATUS_DONE",
+      metadata: { completedAt: "2026-12-06T11:02:00.000Z", sourceTrajectoryStepInfo: { stepIndex: 2, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+      plannerResponse: { response: "ok" },
+    },
+  ];
+  assert.equal(evaluateAntigravityExecutionFailure({ steps: recoveredSteps, status: "CASCADE_RUN_STATUS_IDLE" }).current, false);
+  assert.equal(evaluateAntigravityExecutionFailure({ steps: errSteps, status: "CASCADE_RUN_STATUS_RUNNING" }).current, false);
+
+  // 3. 尾步无 ERROR_MESSAGE 但 terminationReason=ERROR 且非 RUNNING、尾步非正常回复 -> executor_error current:true
+  const termOnly = evaluateAntigravityExecutionFailure({
+    steps: [{ type: "CORTEX_STEP_TYPE_VIEW_FILE", status: "CORTEX_STEP_STATUS_ERROR", metadata: { createdAt: errAt } }],
+    status: "CASCADE_RUN_STATUS_IDLE",
+    terminationReason: "EXECUTOR_TERMINATION_REASON_ERROR",
+  });
+  assert.deepEqual(termOnly, {
+    code: "executor_error",
+    occurred_at: errAt,
+    current: true,
+    termination_reason: "EXECUTOR_TERMINATION_REASON_ERROR",
+  });
+});
+
+test("recoverPlanModelIfNeeded 精确捕获紧邻 plan_model_not_specified 并原样回填同轨迹原配置（含长工具链锚点），绝不重发原正文", async () => {
+  const validConfig = {
+    plannerConfig: {
+      declarativeMixinConfig: { tools: [{ name: "read_file", builtin: true }] },
+      planModel: "MODEL_PLACEHOLDER_M528",
+      useAiCredits: true,
+    },
+    executorConfig: { useCoreDirect: true },
+    conversationHistoryConfig: {},
+  };
+  const stepList = [];
+  // step 10: 远古历史 USER_INPUT 带 lastUserConfig（模拟 300 步长工具链之后）
+  for (let i = 0; i < 320; i += 1) {
+    stepList.push({
+      type: i === 10 ? "CORTEX_STEP_TYPE_USER_INPUT" : "CORTEX_STEP_TYPE_VIEW_FILE",
+      status: "CORTEX_STEP_STATUS_DONE",
+      metadata: { sourceTrajectoryStepInfo: { stepIndex: i, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+      ...(i === 10 ? { userInput: { items: [{ text: "历史消息" }], lastUserConfig: validConfig } } : {}),
+    });
+  }
+  // step 320: 本次刚发送的 USER_INPUT；step 321: 紧邻 plan model not specified 报错步
+  stepList.push({
+    type: "CORTEX_STEP_TYPE_USER_INPUT",
+    status: "CORTEX_STEP_STATUS_DONE",
+    metadata: { sourceTrajectoryStepInfo: { stepIndex: 320, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+    userInput: { items: [{ text: "ORIGINAL_BODY_MUST_NOT_REPEAT" }], clientMessageId: "del-320" },
+  });
+  stepList.push({
+    type: "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+    status: "CORTEX_STEP_STATUS_DONE",
+    metadata: { createdAt: "2026-12-06T11:00:06.018Z", sourceTrajectoryStepInfo: { stepIndex: 321, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+    errorMessage: { error: { shortError: "failed to construct executor: plan model not specified; you must specify a valid model" } },
+  });
+
+  const sentPayloads = [];
+  const longSummary = {
+    trajectorySummaries: {
+      "test-cascade": {
+        trajectoryId: "test-trajectory",
+        status: "CASCADE_RUN_STATUS_IDLE",
+        stepCount: 320,
+        lastUserInputStepIndex: 10,
+        summary: "长工具链会话",
+        trajectoryMetadata: { rootConversationId: "test-cascade" },
+      },
+    },
+  };
+  const transport = setup(async (url, options) => {
+    const method = url.split("/").at(-1);
+    const body = JSON.parse(options.body);
+    if (method === "GetAllCascadeTrajectories") return Response.json(longSummary);
+    if (method === "GetCascadeTrajectorySteps") {
+      return Response.json({ steps: stepList.slice(body.stepOffset) });
+    }
+    if (method === "SendUserCascadeMessage") {
+      sentPayloads.push(body);
+      return Response.json({});
+    }
+    throw new Error(`unexpected ${method}`);
+  }, { postSendCheckDelaysMs: [1, 1], modelRecoveryCooldownMs: 30_000 });
+
+  try {
+    const desc = await transport.describe(target);
+    assert.equal(desc.last_user_input_step_index, 10);
+    const outcome = await transport.recoverPlanModelIfNeeded(target, { deliveryId: "del-320", description: desc });
+    assert.deepEqual(outcome, { recovered: true });
+    assert.equal(sentPayloads.length, 1);
+    assert.equal(sentPayloads[0].cascadeId, "test-cascade");
+    assert.equal(sentPayloads[0].clientMessageId, "del-320:plan-model-recovery");
+    assert.deepEqual(sentPayloads[0].cascadeConfig, validConfig);
+    assert.equal(sentPayloads[0].items[0].text.includes("ORIGINAL_BODY_MUST_NOT_REPEAT"), false);
+
+    // 冷却窗内再次命中同一轨迹绝不重复发第二条恢复唤醒
+    const second = await transport.recoverPlanModelIfNeeded(target, { deliveryId: "del-320", description: desc });
+    assert.deepEqual(second, { recovered: false, reason: "cooldown_active" });
+    assert.equal(sentPayloads.length, 1);
+  } finally {
+    await transport.close();
+  }
+});
+
+test("recoverPlanModelIfNeeded 安全反例：非缺模错、异轨迹配置、无效模型名、并发撞车与 RUNNING 态一律严控不乱发", async () => {
+  const validConfig = { plannerConfig: { planModel: "MODEL_PLACEHOLDER_M528" }, executorConfig: { useCoreDirect: true } };
+
+  // 1. policy_blocked / api_error 绝不触发恢复唤醒
+  for (const errText of [
+    "A response attempt was blocked by content safety filters",
+    "API error (attempt 3): EOF",
+  ]) {
+    let sends = 0;
+    const steps = [
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 0, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { lastUserConfig: validConfig } },
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 1, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { clientMessageId: "del-err" } },
+      { type: "CORTEX_STEP_TYPE_ERROR_MESSAGE", metadata: { sourceTrajectoryStepInfo: { stepIndex: 2, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, errorMessage: { error: { shortError: errText } } },
+    ];
+    const transport = setup(async (url, options) => {
+      const m = url.split("/").at(-1);
+      if (m === "GetAllCascadeTrajectories") return Response.json(summary);
+      if (m === "GetCascadeTrajectorySteps") return Response.json({ steps: steps.slice(JSON.parse(options.body).stepOffset) });
+      sends += 1;
+      return Response.json({});
+    }, { postSendCheckDelaysMs: [1] });
+    try {
+      const desc = await transport.describe(target);
+      const res = await transport.recoverPlanModelIfNeeded(target, { deliveryId: "del-err", description: desc });
+      assert.equal(res.recovered, false);
+      assert.equal(sends, 0);
+    } finally {
+      await transport.close();
+    }
+  }
+
+  // 2. 异 trajectoryId 或非法/unknown planModel 配置绝不借用
+  {
+    let sends = 0;
+    const badSteps = [
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 0, cascadeId: "test-cascade", trajectoryId: "foreign-trajectory" } }, userInput: { lastUserConfig: validConfig } },
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 1, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { lastUserConfig: { plannerConfig: { planModel: "unknown" } } } },
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 2, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { clientMessageId: "del-no-cfg" } },
+      { type: "CORTEX_STEP_TYPE_ERROR_MESSAGE", metadata: { sourceTrajectoryStepInfo: { stepIndex: 3, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, errorMessage: { error: { shortError: "plan model not specified" } } },
+    ];
+    const transport = setup(async (url, options) => {
+      const m = url.split("/").at(-1);
+      if (m === "GetAllCascadeTrajectories") return Response.json(summary);
+      if (m === "GetCascadeTrajectorySteps") return Response.json({ steps: badSteps.slice(JSON.parse(options.body).stepOffset) });
+      sends += 1;
+      return Response.json({});
+    }, { postSendCheckDelaysMs: [1] });
+    try {
+      const desc = await transport.describe(target);
+      const res = await transport.recoverPlanModelIfNeeded(target, { deliveryId: "del-no-cfg", description: desc });
+      assert.deepEqual(res, { recovered: false, reason: "no_recoverable_config" });
+      assert.equal(sends, 0);
+    } finally {
+      await transport.close();
+    }
+  }
+
+  // 3. 并发两路同时撞 plan_model_not_specified 仅发 1 次恢复唤醒；RUNNING 态直接跳过
+  {
+    let sends = 0;
+    const steps = [
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 0, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { userConfig: validConfig } },
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 1, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { clientMessageId: "del-race" } },
+      { type: "CORTEX_STEP_TYPE_ERROR_MESSAGE", metadata: { sourceTrajectoryStepInfo: { stepIndex: 2, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, errorMessage: { error: { shortError: "plan model not specified" } } },
+    ];
+    const transport = setup(async (url, options) => {
+      const m = url.split("/").at(-1);
+      if (m === "GetAllCascadeTrajectories") return Response.json(summary);
+      if (m === "GetCascadeTrajectorySteps") return Response.json({ steps: steps.slice(JSON.parse(options.body).stepOffset) });
+      sends += 1;
+      await new Promise(r => setTimeout(r, 15));
+      return Response.json({});
+    }, { postSendCheckDelaysMs: [1], modelRecoveryCooldownMs: 30_000 });
+    try {
+      const desc = await transport.describe(target);
+      const runningSkip = await transport.recoverPlanModelIfNeeded(target, {
+        deliveryId: "del-race",
+        description: { ...desc, status: "CASCADE_RUN_STATUS_RUNNING" },
+      });
+      assert.deepEqual(runningSkip, { recovered: false, reason: "target_running" });
+      assert.equal(sends, 0);
+
+      const [r1, r2] = await Promise.all([
+        transport.recoverPlanModelIfNeeded(target, { deliveryId: "del-race", description: desc }),
+        transport.recoverPlanModelIfNeeded(target, { deliveryId: "del-race", description: desc }),
+      ]);
+      assert.equal(sends, 1, "concurrent hits must deduplicate to a single recovery wake");
+      assert.equal([r1.recovered, r2.recovered].filter(Boolean).length, 1);
+    } finally {
+      await transport.close();
+    }
+  }
+});
+
+
+test("R1对抗回归：真实无截断长尾 + 900KiB大步 + step 0 锚点 + 超限回退缓存 + 冷会话NOT_LOADED + 用户切模放弃", async () => {
+  const validConfig = { plannerConfig: { planModel: "MODEL_PLACEHOLDER_M528" }, executorConfig: { useCoreDirect: true } };
+
+  // 1. step 0 为唯一历史 USER_INPUT 且尾部紧跟 900 KiB 大工具输出（>768 KiB），仍可精确命中并恢复
+  {
+    const bigText = "X".repeat(900 * 1024);
+    const steps = [
+      {
+        type: "CORTEX_STEP_TYPE_USER_INPUT",
+        metadata: { sourceTrajectoryStepInfo: { stepIndex: 0, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+        userInput: { items: [{ text: "首次输入" }], lastUserConfig: validConfig },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_GENERIC",
+        metadata: { sourceTrajectoryStepInfo: { stepIndex: 1, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+        generic: { output: bigText },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_USER_INPUT",
+        metadata: { sourceTrajectoryStepInfo: { stepIndex: 2, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+        userInput: { items: [{ text: "新来信" }], clientMessageId: "del-big" },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+        metadata: { sourceTrajectoryStepInfo: { stepIndex: 3, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+        errorMessage: { error: { shortError: "failed to construct executor: plan model not specified; you must specify a valid model" } },
+      },
+    ];
+    const sent = [];
+    const transport = setup(async (url, options) => {
+      const m = url.split("/").at(-1);
+      const body = JSON.parse(options.body);
+      if (m === "GetAllCascadeTrajectories") {
+        return Response.json({
+          trajectorySummaries: {
+            "test-cascade": {
+              trajectoryId: "test-trajectory",
+              status: "CASCADE_RUN_STATUS_IDLE",
+              stepCount: 2,
+              lastUserInputStepIndex: 0,
+              trajectoryMetadata: { rootConversationId: "test-cascade" },
+            },
+          },
+        });
+      }
+      if (m === "GetCascadeTrajectorySteps") return Response.json({ steps: steps.slice(body.stepOffset) });
+      if (m === "SendUserCascadeMessage") {
+        sent.push(body);
+        return Response.json({});
+      }
+      throw new Error(m);
+    }, { postSendCheckDelaysMs: [1] });
+    try {
+      const desc = await transport.describe(target);
+      assert.equal(desc.last_user_input_step_index, 0);
+      const outcome = await transport.recoverPlanModelIfNeeded(target, { deliveryId: "del-big", description: desc });
+      assert.deepEqual(outcome, { recovered: true });
+      assert.equal(sent.length, 1);
+      assert.deepEqual(sent[0].cascadeConfig, validConfig);
+    } finally {
+      await transport.close();
+    }
+  }
+
+  // 2. 冷会话 NOT_LOADED（persisted_trajectory_steps）自动填充 last_user_input_step_index 与配置缓存；
+  // 即使后续前翻撞 ls_response_too_large 也能借同轨迹缓存安全恢复
+  {
+    const coldSteps = [
+      {
+        type: "CORTEX_STEP_TYPE_USER_INPUT",
+        status: "CORTEX_STEP_STATUS_DONE",
+        metadata: { sourceTrajectoryStepInfo: { stepIndex: 0, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+        userInput: { items: [{ text: "冷会话首步" }], userConfig: validConfig },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        status: "CORTEX_STEP_STATUS_DONE",
+        metadata: { sourceTrajectoryStepInfo: { stepIndex: 1, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+        plannerResponse: { response: "收到" },
+      },
+    ];
+    let afterSend = false;
+    const sent = [];
+    const transport = setup(async (url, options) => {
+      const m = url.split("/").at(-1);
+      const body = JSON.parse(options.body);
+      if (m === "GetAllCascadeTrajectories") return Response.json({ trajectorySummaries: {} });
+      if (m === "GetCascadeTrajectorySteps") {
+        if (!afterSend) return Response.json({ steps: coldSteps.slice(body.stepOffset) });
+        if (body.stepOffset === 0) {
+          // 模拟前翻到 step 0 撞超限
+          return Response.json({ steps: [{ huge: "Y".repeat(6000) }] });
+        }
+        return Response.json({
+          steps: [
+            {
+              type: "CORTEX_STEP_TYPE_USER_INPUT",
+              metadata: { sourceTrajectoryStepInfo: { stepIndex: 2, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+              userInput: { items: [{ text: "唤醒冷会话" }], clientMessageId: "del-cold" },
+            },
+            {
+              type: "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+              metadata: { sourceTrajectoryStepInfo: { stepIndex: 3, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+              errorMessage: { error: { shortError: "plan model not specified" } },
+            },
+          ],
+        });
+      }
+      if (m === "SendUserCascadeMessage") {
+        sent.push(body);
+        return Response.json({});
+      }
+      throw new Error(m);
+    }, { postSendCheckDelaysMs: [1], maxResponseBytes: 4096 });
+    try {
+      const desc = await transport.describe(target);
+      assert.equal(desc.status, "CASCADE_RUN_STATUS_NOT_LOADED");
+      assert.equal(desc.last_user_input_step_index, 0);
+      afterSend = true;
+      const outcome = await transport.recoverPlanModelIfNeeded(target, { deliveryId: "del-cold", description: desc });
+      assert.deepEqual(outcome, { recovered: true });
+      assert.equal(sent.length, 1);
+      assert.deepEqual(sent[0].cascadeConfig, validConfig);
+    } finally {
+      await transport.close();
+    }
+  }
+
+  // 3. 报错步之后用户刚手动切模继续（steps[userPos + 2] 有非错误步），必须放弃补发旧配置
+  {
+    let sends = 0;
+    const steps = [
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 0, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { userConfig: validConfig } },
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 1, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { clientMessageId: "del-manual" } },
+      { type: "CORTEX_STEP_TYPE_ERROR_MESSAGE", metadata: { sourceTrajectoryStepInfo: { stepIndex: 2, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, errorMessage: { error: { shortError: "plan model not specified" } } },
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 3, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { items: [{ text: "我切了新模型继续" }] } },
+    ];
+    const transport = setup(async (url, options) => {
+      const m = url.split("/").at(-1);
+      if (m === "GetAllCascadeTrajectories") return Response.json(summary);
+      if (m === "GetCascadeTrajectorySteps") return Response.json({ steps: steps.slice(JSON.parse(options.body).stepOffset) });
+      sends += 1;
+      return Response.json({});
+    }, { postSendCheckDelaysMs: [1] });
+    try {
+      const desc = await transport.describe(target);
+      const res = await transport.recoverPlanModelIfNeeded(target, { deliveryId: "del-manual", description: desc });
+      assert.deepEqual(res, { recovered: false, reason: "already_progressed" });
+      assert.equal(sends, 0);
+    } finally {
+      await transport.close();
+    }
+  }
+
+  // 4. MODEL_UNSPECIFIED / 超 64KiB 配置一律拦截；错误分类严守主字段优先、安全拦截优先与 gRPC 码大小写敏感
+  {
+    assert.equal(classifyAntigravityErrorStep({
+      type: "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+      errorMessage: {
+        error: {
+          shortError: "blocked by content safety filter",
+          fullError: "debug echo: plan model not specified",
+        },
+      },
+    })?.code, "policy_blocked");
+    assert.equal(classifyAntigravityErrorStep({
+      type: "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+      errorMessage: { error: { shortError: "local internal error in executor setup" } },
+    })?.code, "executor_error");
+    assert.equal(classifyAntigravityErrorStep({
+      type: "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+      errorMessage: { error: { shortError: "rpc status INTERNAL from upstream" } },
+    })?.code, "api_error");
+
+    const oversizeConfig = { plannerConfig: { planModel: "MODEL_PLACEHOLDER_M528" }, blob: "Z".repeat(70 * 1024) };
+    let sends = 0;
+    const steps = [
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 0, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { lastUserConfig: { plannerConfig: { planModel: "MODEL_UNSPECIFIED" } } } },
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 1, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { lastUserConfig: oversizeConfig } },
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", metadata: { sourceTrajectoryStepInfo: { stepIndex: 2, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, userInput: { clientMessageId: "del-badcfg" } },
+      { type: "CORTEX_STEP_TYPE_ERROR_MESSAGE", metadata: { sourceTrajectoryStepInfo: { stepIndex: 3, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } }, errorMessage: { error: { shortError: "plan model not specified" } } },
+    ];
+    const transport = setup(async (url, options) => {
+      const m = url.split("/").at(-1);
+      if (m === "GetAllCascadeTrajectories") return Response.json(summary);
+      if (m === "GetCascadeTrajectorySteps") return Response.json({ steps: steps.slice(JSON.parse(options.body).stepOffset) });
+      sends += 1;
+      return Response.json({});
+    }, { postSendCheckDelaysMs: [1] });
+    try {
+      const desc = await transport.describe(target);
+      const res = await transport.recoverPlanModelIfNeeded(target, { deliveryId: "del-badcfg", description: desc });
+      assert.deepEqual(res, { recovered: false, reason: "no_recoverable_config" });
+      assert.equal(sends, 0);
+    } finally {
+      await transport.close();
+    }
+  }
+
+  // 5. evaluateAntigravityExecutionFailure 坏反例：
+  // (a) 报错步后仅跟裸 USER_INPUT / CHECKPOINT / EPHEMERAL_MESSAGE 不得洗白为 current: false
+  const noFakeGreen = evaluateAntigravityExecutionFailure({
+    status: "CASCADE_RUN_STATUS_IDLE",
+    steps: [
+      { type: "CORTEX_STEP_TYPE_ERROR_MESSAGE", metadata: { createdAt: "2026-12-06T11:00:00.000Z" }, errorMessage: { error: { shortError: "plan model not specified" } } },
+      { type: "CORTEX_STEP_TYPE_CHECKPOINT" },
+      { type: "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE" },
+      { type: "CORTEX_STEP_TYPE_USER_INPUT", userInput: { items: [{ text: "又发一条仍未执行" }] } },
+    ],
+  });
+  assert.equal(noFakeGreen?.code, "plan_model_not_specified");
+  assert.equal(noFakeGreen?.current, true);
+
+  // (b) 历史已恢复 ERROR_MESSAGE 后最新工具步以 EXECUTOR_TERMINATION_REASON_ERROR 失败，不被旧错截胡
+  const newerTerminationError = evaluateAntigravityExecutionFailure({
+    status: "CASCADE_RUN_STATUS_IDLE",
+    terminationReason: "EXECUTOR_TERMINATION_REASON_ERROR",
+    steps: [
+      { type: "CORTEX_STEP_TYPE_ERROR_MESSAGE", metadata: { createdAt: "2026-12-06T10:00:00.000Z" }, errorMessage: { error: { shortError: "API error: EOF" } } },
+      { type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", status: "CORTEX_STEP_STATUS_DONE", metadata: { completedAt: "2026-12-06T10:01:00.000Z" } },
+      { type: "CORTEX_STEP_TYPE_MCP_TOOL", status: "CORTEX_STEP_STATUS_ERROR", metadata: { completedAt: "2026-12-06T11:05:00.000Z" } },
+    ],
+  });
+  assert.equal(newerTerminationError?.code, "executor_error");
+  assert.equal(newerTerminationError?.current, true);
+  assert.equal(newerTerminationError?.occurred_at, "2026-12-06T11:05:00.000Z");
+
+  // 6. describeModel 深尾 deep.mismatch 局部收敛，保留快路径 execution_failure 绝不丢块
+  {
+    let stepCalls = 0;
+    const fastSteps = Array.from({ length: 32 }, (_u, idx) => ({
+      type: idx === 31 ? "CORTEX_STEP_TYPE_ERROR_MESSAGE" : "CORTEX_STEP_TYPE_USER_INPUT",
+      status: "CORTEX_STEP_STATUS_DONE",
+      metadata: {
+        createdAt: "2026-12-06T11:10:00.000Z",
+        sourceTrajectoryStepInfo: { stepIndex: 68 + idx, cascadeId: "test-cascade", trajectoryId: "test-trajectory" },
+      },
+      ...(idx === 31 ? { errorMessage: { error: { shortError: "plan model not specified" } } } : { userInput: { items: [{ text: "x" }] } }),
+    }));
+    const transport = setup(async (url, options) => {
+      const m = url.split("/").at(-1);
+      if (m === "GetAllCascadeTrajectories") return Response.json(summary);
+      if (m === "GetCascadeTrajectorySteps") {
+        stepCalls += 1;
+        if (stepCalls === 1) return Response.json({ steps: fastSteps });
+        // 深尾回探模拟并发新增长步致 mismatch
+        return Response.json({ steps: Array.from({ length: 130 }, () => ({})) });
+      }
+      throw new Error(m);
+    });
+    try {
+      const desc = await transport.describe(target);
+      const obs = await transport.describeModel(target, {
+        description: { ...desc, step_count: 100 },
+        kind: "last_invocation",
+      });
+      assert.equal(obs.code, "model_tail_unavailable");
+      assert.equal(obs.execution_failure?.code, "plan_model_not_specified");
+      assert.equal(obs.execution_failure?.current, true);
+    } finally {
+      await transport.close();
+    }
+  }
 });

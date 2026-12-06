@@ -22,6 +22,245 @@ const HUB_MAX_BYTES = 16 * 1024;
 const HUB_FALLBACK_STAT_LIMIT = 64;
 const HUB_FALLBACK_READ_LIMIT = 16;
 const HUB_CLOCK_SKEW_MS = 15000;
+const ISO_TS_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/u;
+const ERROR_STEP_TYPES = new Set(["error_message", "CORTEX_STEP_TYPE_ERROR_MESSAGE"]);
+const USER_INPUT_STEP_TYPES = new Set(["user_input", "CORTEX_STEP_TYPE_USER_INPUT"]);
+const PLANNER_RESPONSE_STEP_TYPES = new Set(["planner_response", "CORTEX_STEP_TYPE_PLANNER_RESPONSE"]);
+const RUNNING_STATUS_SET = new Set(["RUNNING", "CASCADE_RUN_STATUS_RUNNING", "running"]);
+const ERROR_STATUS_SET = new Set(["ERROR", "CORTEX_STEP_STATUS_ERROR"]);
+const DEFAULT_POST_SEND_CHECK_DELAYS_MS = Object.freeze([50, 150]);
+const DEFAULT_MODEL_RECOVERY_COOLDOWN_MS = 30_000;
+const MODEL_RECOVERY_LOOKBACK_STEPS = 256;
+const MODEL_RECOVERY_MAX_CONFIG_BYTES = 64 * 1024;
+const MODEL_RECOVERY_CACHE_LIMIT = 256;
+export const PLAN_MODEL_RECOVERY_SUFFIX = ":plan-model-recovery";
+export const PLAN_MODEL_RECOVERY_TEXT = "[交流核心自动恢复提示] 因后台临时缺少会话模型配置，紧邻上一条刚送达的交流核心消息未能自动启动执行。现已按本对话原模型配置完成恢复唤醒，请直接处理上一条交流核心消息，无需单独回复本提示。";
+const PLAN_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/u;
+const NON_PROGRESS_STEP_TYPES = new Set([
+  "user_input",
+  "CORTEX_STEP_TYPE_USER_INPUT",
+  "error_message",
+  "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+  "checkpoint",
+  "CORTEX_STEP_TYPE_CHECKPOINT",
+  "conversation_history",
+  "CORTEX_STEP_TYPE_CONVERSATION_HISTORY",
+  "ephemeral_message",
+  "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE",
+  "system_message",
+  "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+]);
+
+export const ANTIGRAVITY_EXECUTION_FAILURE_CODES = Object.freeze([
+  "plan_model_not_specified",
+  "api_error",
+  "policy_blocked",
+  "executor_error",
+]);
+export const ANTIGRAVITY_TERMINATION_REASONS = Object.freeze([
+  "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL",
+  "EXECUTOR_TERMINATION_REASON_TERMINAL_CUSTOM_HOOK",
+  "EXECUTOR_TERMINATION_REASON_USER_CANCELED",
+  "EXECUTOR_TERMINATION_REASON_ERROR",
+]);
+const TERMINATION_REASON_SET = new Set(ANTIGRAVITY_TERMINATION_REASONS);
+
+function normalizeTerminationReason(value) {
+  return typeof value === "string" && TERMINATION_REASON_SET.has(value) ? value : undefined;
+}
+
+function validIsoTimestamp(value) {
+  return typeof value === "string" && ISO_TS_RE.test(value) && Number.isFinite(Date.parse(value)) ? value : undefined;
+}
+
+function stepOccurredAt(step) {
+  return validIsoTimestamp(step?.metadata?.completedAt)
+    ?? validIsoTimestamp(step?.metadata?.startedAt)
+    ?? validIsoTimestamp(step?.metadata?.createdAt);
+}
+
+function isErrorStep(step) {
+  return Boolean(step && typeof step === "object"
+    && (ERROR_STEP_TYPES.has(step.type) || (step.errorMessage && typeof step.errorMessage === "object" && !Array.isArray(step.errorMessage))));
+}
+
+function isUserInputStep(step) {
+  return Boolean(step && typeof step === "object"
+    && (USER_INPUT_STEP_TYPES.has(step.type) || (step.userInput && typeof step.userInput === "object" && !Array.isArray(step.userInput))));
+}
+
+function isRealExecutionProgressStep(step) {
+  if (!step || typeof step !== "object") return false;
+  if (isErrorStep(step) || ERROR_STATUS_SET.has(step.status)) return false;
+  if (isUserInputStep(step)) return false;
+  if (typeof step.type === "string" && NON_PROGRESS_STEP_TYPES.has(step.type)) return false;
+  if (PLANNER_RESPONSE_STEP_TYPES.has(step.type) || (step.plannerResponse && typeof step.plannerResponse === "object")) return true;
+  const modelName = step.metadata?.modelUsage?.model;
+  if (typeof modelName === "string" && modelName.trim() && modelName.trim().toLowerCase() !== "unknown") return true;
+  return typeof step.type === "string" && step.type.length > 0;
+}
+
+function boundedPrimaryErrorText(step) {
+  const errObj = step?.errorMessage?.error;
+  if (!errObj || typeof errObj !== "object" || Array.isArray(errObj)) return "";
+  const parts = [];
+  for (const key of ["shortError", "modelErrorMessage", "userErrorMessage"]) {
+    if (typeof errObj[key] === "string" && errObj[key]) {
+      parts.push(errObj[key].slice(0, 1024));
+    }
+  }
+  return parts.join(" ");
+}
+
+function boundedFallbackFullErrorText(step) {
+  const full = step?.errorMessage?.error?.fullError;
+  return typeof full === "string" && full ? full.slice(0, 1024) : "";
+}
+
+export function classifyAntigravityErrorStep(step) {
+  if (!isErrorStep(step)) return null;
+  const primary = boundedPrimaryErrorText(step);
+  const scanText = primary || boundedFallbackFullErrorText(step);
+  let code = "executor_error";
+  if (/content\s+safety\s+filter|blocked\s+by\s+(?:content\s+)?safety|tos_violation|policy\s+violation|sensitive\s+words\s+that\s+violat/iu.test(scanText)) {
+    code = "policy_blocked";
+  } else if (/plan\s+model\s+not\s+specified|you\s+must\s+specify\s+a\s+valid\s+model/iu.test(scanText)) {
+    code = "plan_model_not_specified";
+  } else if (
+    /\bapi\s+error\b|streamGenerateContent|\b(?:code\s+(?:400|401|403|404|429|500|502|503|504)|HTTP\s+(?:400|401|403|404|429|5\d\d))\b|\b(?:EOF|wsarecv|ECONNRESET|ECONNREFUSED|ETIMEDOUT|TLS|forcibly\s+closed|request\s+failed)\b/iu.test(scanText)
+    || /\b(?:FAILED_PRECONDITION|RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL|NOT_FOUND)\b/u.test(scanText)
+  ) {
+    code = "api_error";
+  }
+  const occurredAt = stepOccurredAt(step);
+  return {
+    code,
+    ...(occurredAt ? { occurred_at: occurredAt } : {}),
+  };
+}
+
+export function evaluateAntigravityExecutionFailure({ steps = [], status, terminationReason } = {}) {
+  const safeTerminationReason = normalizeTerminationReason(terminationReason);
+  const running = typeof status === "string" && RUNNING_STATUS_SET.has(status);
+  let lastErrorIndex = -1;
+  let lastError = null;
+  for (let i = 0; i < steps.length; i += 1) {
+    const classified = classifyAntigravityErrorStep(steps[i]);
+    if (classified) {
+      lastErrorIndex = i;
+      lastError = classified;
+    }
+  }
+  if (lastError) {
+    let progressedAfterError = false;
+    for (let i = lastErrorIndex + 1; i < steps.length; i += 1) {
+      if (isRealExecutionProgressStep(steps[i])) {
+        progressedAfterError = true;
+        break;
+      }
+    }
+    if (!progressedAfterError) {
+      return {
+        code: lastError.code,
+        ...(lastError.occurred_at ? { occurred_at: lastError.occurred_at } : {}),
+        current: !running,
+        ...(safeTerminationReason ? { termination_reason: safeTerminationReason } : {}),
+      };
+    }
+    if (safeTerminationReason === "EXECUTOR_TERMINATION_REASON_ERROR") {
+      const tailStep = steps.at(-1);
+      const tailLooksCompleted = Boolean(tailStep
+        && PLANNER_RESPONSE_STEP_TYPES.has(tailStep.type)
+        && !ERROR_STATUS_SET.has(tailStep.status));
+      if (!tailLooksCompleted) {
+        const occurredAt = tailStep && ERROR_STATUS_SET.has(tailStep.status) ? stepOccurredAt(tailStep) : undefined;
+        return {
+          code: "executor_error",
+          ...(occurredAt ? { occurred_at: occurredAt } : {}),
+          current: !running,
+          termination_reason: safeTerminationReason,
+        };
+      }
+    }
+    return {
+      code: lastError.code,
+      ...(lastError.occurred_at ? { occurred_at: lastError.occurred_at } : {}),
+      current: false,
+      ...(safeTerminationReason ? { termination_reason: safeTerminationReason } : {}),
+    };
+  }
+  if (safeTerminationReason === "EXECUTOR_TERMINATION_REASON_ERROR") {
+    const tailStep = steps.at(-1);
+    const tailLooksCompleted = Boolean(tailStep
+      && PLANNER_RESPONSE_STEP_TYPES.has(tailStep.type)
+      && !ERROR_STATUS_SET.has(tailStep.status));
+    const occurredAt = tailStep && ERROR_STATUS_SET.has(tailStep.status) ? stepOccurredAt(tailStep) : undefined;
+    return {
+      code: "executor_error",
+      ...(occurredAt ? { occurred_at: occurredAt } : {}),
+      current: !running && !tailLooksCompleted,
+      termination_reason: safeTerminationReason,
+    };
+  }
+  return null;
+}
+
+function isValidPlanModelIdentifier(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || !PLAN_MODEL_ID_RE.test(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower === "unknown" || lower.includes("unspecified")) return false;
+  return true;
+}
+
+function extractValidCascadeConfig(step) {
+  const userInput = step?.userInput;
+  if (!userInput || typeof userInput !== "object" || Array.isArray(userInput)) return null;
+  for (const key of ["userConfig", "lastUserConfig"]) {
+    const candidate = userInput[key];
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
+    const planModel = candidate.plannerConfig?.planModel;
+    if (!isValidPlanModelIdentifier(planModel)) continue;
+    const requestedModel = candidate.plannerConfig?.requestedModel;
+    if (requestedModel !== undefined && requestedModel !== null) {
+      if (typeof requestedModel !== "object" || Array.isArray(requestedModel)) continue;
+      if (requestedModel.model !== undefined && !isValidPlanModelIdentifier(requestedModel.model)) continue;
+    }
+    let serialized;
+    try {
+      serialized = JSON.stringify(candidate);
+    } catch {
+      continue;
+    }
+    if (!serialized || Buffer.byteLength(serialized, "utf8") > MODEL_RECOVERY_MAX_CONFIG_BYTES) continue;
+    try {
+      return JSON.parse(serialized);
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function unrefSleep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    let onAbort;
+    const timer = setTimeout(() => {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    timer.unref?.();
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
 
 function workspaceLabels(summary, metadata) {
   const uris = [
@@ -277,6 +516,7 @@ export function compactAntigravitySteps(body, stepOffset = 0) {
       const input = step.userInput;
       const response = step.plannerResponse;
       const toolCalls = response?.toolCalls;
+      const executionError = classifyAntigravityErrorStep(step);
       return {
         index,
         type: typeof step.type === "string" ? step.type : "",
@@ -289,6 +529,7 @@ export function compactAntigravitySteps(body, stepOffset = 0) {
         execution_id: typeof step.metadata?.executionId === "string" ? step.metadata.executionId : null,
         ...(step.metadata?.isInterruptingStep === true ? { interrupting: true } : {}),
         model: typeof step.metadata?.modelUsage?.model === "string" ? step.metadata.modelUsage.model : null,
+        ...(executionError ? { execution_error: executionError } : {}),
         ...(input ? { user_input: {
           text: Array.isArray(input.items) ? input.items.map(item => typeof item.text === "string" ? item.text : "").join("\n") : "",
           client_message_id: typeof input.clientMessageId === "string" ? input.clientMessageId : null,
@@ -305,14 +546,34 @@ export function compactAntigravitySteps(body, stepOffset = 0) {
 }
 
 export class AntigravityLsTransport {
-  constructor({ discover = discoverAntigravityProcesses, fetchImpl = fetch, WebSocketImpl = WebSocket, timeoutMs = 8000, maxResponseBytes = 8 * 1024 * 1024 } = {}) {
+  constructor({
+    discover = discoverAntigravityProcesses,
+    fetchImpl = fetch,
+    WebSocketImpl = WebSocket,
+    timeoutMs = 8000,
+    maxResponseBytes = 8 * 1024 * 1024,
+    postSendCheckDelaysMs = DEFAULT_POST_SEND_CHECK_DELAYS_MS,
+    modelRecoveryCooldownMs = DEFAULT_MODEL_RECOVERY_COOLDOWN_MS,
+    now = () => Date.now(),
+  } = {}) {
     this.discover = discover;
     this.fetchImpl = fetchImpl;
     this.WebSocketImpl = WebSocketImpl;
     this.timeoutMs = requireInteger(timeoutMs, "timeoutMs", 50, 30000);
     this.maxResponseBytes = requireInteger(maxResponseBytes, "maxResponseBytes", 1024, 16 * 1024 * 1024);
+    this.postSendCheckDelaysMs = Array.isArray(postSendCheckDelaysMs)
+      ? postSendCheckDelaysMs.filter(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 5000).slice(0, 4)
+      : [...DEFAULT_POST_SEND_CHECK_DELAYS_MS];
+    this.modelRecoveryCooldownMs = Number.isSafeInteger(modelRecoveryCooldownMs) && modelRecoveryCooldownMs >= 0 && modelRecoveryCooldownMs <= 3_600_000
+      ? modelRecoveryCooldownMs
+      : DEFAULT_MODEL_RECOVERY_COOLDOWN_MS;
+    this.now = typeof now === "function" ? now : () => Date.now();
     this.endpoints = new Map();
     this.lastKnownInvocations = new Map();
+    this.lastKnownCascadeConfigs = new Map();
+    this.recoveryCooldowns = new Map();
+    this.recoveryInFlight = new Map();
+    this.activeRecoveries = new Set();
     this.closeController = new AbortController();
     this.closed = false;
     this.submissionTracking = true;
@@ -388,6 +649,10 @@ export class AntigravityLsTransport {
             if (summary) {
               if (summary.trajectoryMetadata?.rootConversationId !== cascadeId) continue;
               const updatedAt = summary.lastModifiedTime ?? summary.updatedAt ?? summary.lastModified;
+              const terminationReason = normalizeTerminationReason(summary.latestExecutorTerminationReason);
+              const lastUserStep = Number.isSafeInteger(summary.lastUserInputStepIndex) && summary.lastUserInputStepIndex >= 0
+                ? summary.lastUserInputStepIndex
+                : undefined;
               description = {
                 cascade_id: cascadeId,
                 trajectory_id: requireText(summary.trajectoryId, "trajectory_id", 256),
@@ -395,6 +660,8 @@ export class AntigravityLsTransport {
                 step_count: requireInteger(summary.stepCount ?? 0, "step_count", 0),
                 title: typeof summary.summary === "string" ? summary.summary : "",
                 ...(typeof updatedAt === "string" && Number.isFinite(Date.parse(updatedAt)) ? { updated_at: updatedAt } : {}),
+                ...(terminationReason ? { latest_executor_termination_reason: terminationReason } : {}),
+                ...(lastUserStep !== undefined ? { last_user_input_step_index: lastUserStep } : {}),
               };
             } else {
               const stored = await this.request(endpoint, "GetCascadeTrajectorySteps", { cascadeId, stepOffset: 0 }, operationSignal);
@@ -403,7 +670,28 @@ export class AntigravityLsTransport {
               const trajectories = new Set(steps.map(step => step.trajectory_id));
               if (trajectories.size !== 1) continue;
               const trajectoryId = requireText(steps[0].trajectory_id, "trajectory_id", 256);
-              description = { cascade_id: cascadeId, trajectory_id: trajectoryId, status: "CASCADE_RUN_STATUS_NOT_LOADED", step_count: steps.length, title: "", identity_source: "persisted_trajectory_steps" };
+              let persistedLastUserStep;
+              const rawSteps = Array.isArray(stored?.steps) ? stored.steps : [];
+              const cacheKey = `${cascadeId}\0${trajectoryId}`;
+              for (let idx = 0; idx < rawSteps.length; idx += 1) {
+                const rawStep = rawSteps[idx];
+                if (!isUserInputStep(rawStep)) continue;
+                const stepIdx = Number.isSafeInteger(steps[idx]?.index) ? steps[idx].index : idx;
+                persistedLastUserStep = stepIdx;
+                const observedConfig = extractValidCascadeConfig(rawStep);
+                if (observedConfig) {
+                  this.#rememberCascadeConfig(cacheKey, stepIdx, observedConfig);
+                }
+              }
+              description = {
+                cascade_id: cascadeId,
+                trajectory_id: trajectoryId,
+                status: "CASCADE_RUN_STATUS_NOT_LOADED",
+                step_count: steps.length,
+                title: "",
+                identity_source: "persisted_trajectory_steps",
+                ...(persistedLastUserStep !== undefined ? { last_user_input_step_index: persistedLastUserStep } : {}),
+              };
             }
             matches.push({ endpoint, description });
           } catch {
@@ -412,7 +700,19 @@ export class AntigravityLsTransport {
         }
       }
       if (matches.length !== 1) throw failure(matches.length ? "ls_target_ambiguous" : "ls_target_unavailable");
-      this.endpoints.set(cascadeId, { ...matches[0].endpoint, trajectory_id: matches[0].description.trajectory_id, observed_at: Date.now() });
+      this.endpoints.set(cascadeId, {
+        ...matches[0].endpoint,
+        trajectory_id: matches[0].description.trajectory_id,
+        status: matches[0].description.status,
+        step_count: matches[0].description.step_count,
+        ...(matches[0].description.latest_executor_termination_reason
+          ? { latest_executor_termination_reason: matches[0].description.latest_executor_termination_reason }
+          : {}),
+        ...(matches[0].description.last_user_input_step_index !== undefined
+          ? { last_user_input_step_index: matches[0].description.last_user_input_step_index }
+          : {}),
+        observed_at: Date.now(),
+      });
       return matches[0];
     });
   }
@@ -605,23 +905,38 @@ export class AntigravityLsTransport {
           if (typeof modelName === "string" && modelName.trim() && modelName.trim().toLowerCase() !== "unknown") {
             latest = { step, index: identity.stepIndex };
           }
+          if (isUserInputStep(step)) {
+            const observedConfig = extractValidCascadeConfig(step);
+            if (observedConfig) {
+              this.#rememberCascadeConfig(cacheKey, identity.stepIndex, observedConfig);
+            }
+          }
         }
-        return { mismatch: false, offset, count: body.steps.length, latest, latestStepAt };
+        return { mismatch: false, offset, count: body.steps.length, latest, latestStepAt, steps: body.steps };
       };
       try {
         const fast = await inspectWindow(MODEL_FAST_TAIL_STEPS);
         if (fast.mismatch) return missing("model_tail_mismatch");
+        const effectiveStatus = typeof description.status === "string" ? description.status : endpoint.status;
+        const effectiveTermination = description.latest_executor_termination_reason ?? endpoint.latest_executor_termination_reason;
+        const executionFailure = evaluateAntigravityExecutionFailure({
+          steps: fast.steps,
+          status: effectiveStatus,
+          terminationReason: effectiveTermination,
+        });
+        const failureMeta = executionFailure ? { execution_failure: executionFailure } : {};
         let chosen = fast;
         let latestStepAt = fast.latestStepAt;
         if (!fast.latest && fast.offset > 0 && !operationSignal.aborted) {
           const deepLinked = createLinkedAbortSignal({ signals: [operationSignal], timeoutMs: 350 });
           try {
             const deep = await inspectWindow(MODEL_DEEP_TAIL_STEPS, CONTENT_TAIL_BYTES, deepLinked.signal);
-            if (deep.mismatch) return missing("model_tail_mismatch");
-            if (deep.latestStepAt && !latestStepAt) latestStepAt = deep.latestStepAt;
-            if (deep.latest) chosen = deep;
+            if (!deep.mismatch) {
+              if (deep.latestStepAt && !latestStepAt) latestStepAt = deep.latestStepAt;
+              if (deep.latest) chosen = deep;
+            }
           } catch {
-            // 深尾回探超时或过大时局部收敛，回退至快路径与缓存保底
+            // 深尾回探超时、过大或并发步进漂移时局部收敛，保留快路径的 execution_failure 与缓存保底
           } finally {
             deepLinked.cleanup();
           }
@@ -629,6 +944,7 @@ export class AntigravityLsTransport {
         const timingMeta = {
           ...(latestStepAt ? { latest_step_at: latestStepAt } : {}),
           ...(trajectoryUpdatedAt ? { trajectory_updated_at: trajectoryUpdatedAt } : {}),
+          ...failureMeta,
         };
         if (chosen.latest) {
           const record = {
@@ -642,14 +958,15 @@ export class AntigravityLsTransport {
             tail_offset: chosen.offset,
             tail_count: chosen.count,
             observation_freshness: "live_tail",
-            ...timingMeta,
+            ...(latestStepAt ? { latest_step_at: latestStepAt } : {}),
+            ...(trajectoryUpdatedAt ? { trajectory_updated_at: trajectoryUpdatedAt } : {}),
             ...(typeof chosen.latest.step.metadata.createdAt === "string" ? { step_created_at: chosen.latest.step.metadata.createdAt } : {}),
             ...(typeof chosen.latest.step.metadata.startedAt === "string" ? { step_started_at: chosen.latest.step.metadata.startedAt } : {}),
             ...(typeof chosen.latest.step.metadata.completedAt === "string" ? { step_completed_at: chosen.latest.step.metadata.completedAt } : {}),
             ...(typeof chosen.latest.step.metadata.modelUsage.apiProvider === "string" ? { provider: chosen.latest.step.metadata.modelUsage.apiProvider } : {}),
           };
           this.#rememberInvocation(cacheKey, record);
-          return record;
+          return { ...record, ...failureMeta };
         }
         const cached = this.lastKnownInvocations.get(cacheKey);
         if (cached) {
@@ -749,10 +1066,255 @@ export class AntigravityLsTransport {
     return compactAntigravitySteps(body, stepOffset);
   }
 
+  #rememberCascadeConfig(cacheKey, stepIndex, config) {
+    const existing = this.lastKnownCascadeConfigs.get(cacheKey);
+    if (existing && existing.stepIndex > stepIndex) return;
+    if (this.lastKnownCascadeConfigs.has(cacheKey)) {
+      this.lastKnownCascadeConfigs.delete(cacheKey);
+    } else if (this.lastKnownCascadeConfigs.size >= MODEL_RECOVERY_CACHE_LIMIT) {
+      const oldest = this.lastKnownCascadeConfigs.keys().next().value;
+      if (oldest !== undefined) this.lastKnownCascadeConfigs.delete(oldest);
+    }
+    this.lastKnownCascadeConfigs.set(cacheKey, { stepIndex, config });
+  }
+
+  #rememberRecoveryCooldown(cacheKey, nowMs) {
+    if (this.recoveryCooldowns.has(cacheKey)) {
+      this.recoveryCooldowns.delete(cacheKey);
+    } else if (this.recoveryCooldowns.size >= MODEL_RECOVERY_CACHE_LIMIT) {
+      const oldest = this.recoveryCooldowns.keys().next().value;
+      if (oldest !== undefined) this.recoveryCooldowns.delete(oldest);
+    }
+    this.recoveryCooldowns.set(cacheKey, nowMs);
+  }
+
+  async #findRecoverableCascadeConfig(endpoint, cascadeId, trajectoryId, { matchedUserStepIndex, lastUserStepIndex, signal } = {}) {
+    const cacheKey = `${cascadeId}\0${trajectoryId}`;
+    const upperBound = Number.isSafeInteger(matchedUserStepIndex) && matchedUserStepIndex > 0 ? matchedUserStepIndex : 0;
+    let foundStepIndex = -1;
+    let foundConfig = null;
+    const probeOffsets = [];
+    const seenOffsets = new Set();
+    const pushOffset = offset => {
+      if (!Number.isSafeInteger(offset) || offset < 0) return;
+      if (upperBound > 0 && offset >= upperBound) return;
+      if (seenOffsets.has(offset)) return;
+      seenOffsets.add(offset);
+      probeOffsets.push(offset);
+    };
+    // 优先精准命中上一条 USER_INPUT，避免真实 LS 无 limit 参数时向前多拉大工具链撞响应上限
+    if (Number.isSafeInteger(lastUserStepIndex) && lastUserStepIndex >= 0 && (upperBound === 0 || lastUserStepIndex < upperBound)) {
+      pushOffset(lastUserStepIndex);
+    }
+    if (upperBound > 0) {
+      for (const span of [32, 96, MODEL_RECOVERY_LOOKBACK_STEPS]) {
+        pushOffset(Math.max(0, upperBound - span));
+      }
+    }
+    for (const offset of probeOffsets) {
+      if (this.closed || signal?.aborted) return null;
+      let body;
+      try {
+        body = await this.request(
+          endpoint,
+          "GetCascadeTrajectorySteps",
+          { cascadeId, stepOffset: offset },
+          signal,
+          { maxResponseBytes: this.maxResponseBytes },
+        );
+      } catch (error) {
+        if (error?.code === "ls_cancelled" || this.closed || signal?.aborted) return null;
+        // 真实 LS 无 limit 参数，前翻过远撞响应用尽时停止继续前翻，回退同轨迹缓存
+        break;
+      }
+      if (!Array.isArray(body?.steps) || !body.steps.length) continue;
+      for (let i = body.steps.length - 1; i >= 0; i -= 1) {
+        const step = body.steps[i];
+        const identity = step?.metadata?.sourceTrajectoryStepInfo;
+        if (identity?.cascadeId !== cascadeId || identity?.trajectoryId !== trajectoryId) continue;
+        const stepIdx = Number.isSafeInteger(identity.stepIndex) ? identity.stepIndex : offset + i;
+        if (upperBound > 0 && stepIdx >= upperBound) continue;
+        if (!isUserInputStep(step)) continue;
+        const config = extractValidCascadeConfig(step);
+        if (config) {
+          foundStepIndex = stepIdx;
+          foundConfig = config;
+          this.#rememberCascadeConfig(cacheKey, foundStepIndex, config);
+          break;
+        }
+      }
+      if (foundConfig) break;
+    }
+    const cached = this.lastKnownCascadeConfigs.get(cacheKey);
+    if (cached && (!foundConfig || cached.stepIndex > foundStepIndex)) {
+      return structuredClone(cached.config);
+    }
+    return foundConfig;
+  }
+
+  schedulePlanModelRecoveryIfNeeded(target, { deliveryId, description } = {}) {
+    if (this.closed) return null;
+    const task = this.recoverPlanModelIfNeeded(target, { deliveryId, description }).catch(() => ({ recovered: false, reason: "recovery_failed" }));
+    this.activeRecoveries.add(task);
+    void task.finally(() => {
+      this.activeRecoveries.delete(task);
+    });
+    return task;
+  }
+
+  async recoverPlanModelIfNeeded(target, { deliveryId, description, signal } = {}) {
+    if (this.closed || signal?.aborted || !this.postSendCheckDelaysMs.length) return { recovered: false, reason: "skipped" };
+    const cascadeId = target?.conversation_id;
+    const trajectoryId = description?.trajectory_id;
+    if (typeof cascadeId !== "string" || !cascadeId || typeof trajectoryId !== "string" || !trajectoryId) {
+      return { recovered: false, reason: "missing_identity" };
+    }
+    if (typeof deliveryId !== "string" || !deliveryId) return { recovered: false, reason: "missing_delivery_id" };
+    const endpoint = this.endpoints.get(cascadeId);
+    if (!endpoint || endpoint.trajectory_id !== trajectoryId) return { recovered: false, reason: "endpoint_missing" };
+    const latestStatus = typeof endpoint.status === "string" ? endpoint.status : description?.status;
+    if ((typeof description?.status === "string" && RUNNING_STATUS_SET.has(description.status))
+      || (typeof latestStatus === "string" && RUNNING_STATUS_SET.has(latestStatus))) {
+      return { recovered: false, reason: "target_running" };
+    }
+    const prevStepCount = Math.max(
+      Number.isSafeInteger(description?.step_count) && description.step_count >= 0 ? description.step_count : 0,
+      Number.isSafeInteger(endpoint.step_count) && endpoint.step_count >= 0 ? endpoint.step_count : 0,
+    );
+    const probeOffsets = prevStepCount > 0 ? [prevStepCount, Math.max(0, prevStepCount - 2)] : [0];
+    const linked = createLinkedAbortSignal({
+      signals: [this.closeController.signal, signal],
+      timeoutMs: Math.min(this.timeoutMs, 2500),
+    });
+    const opSignal = linked.signal;
+    try {
+      let matchedUserStepIndex = -1;
+      let hitPlanModelError = false;
+      let anyProbeSucceeded = false;
+      for (const delayMs of this.postSendCheckDelaysMs) {
+        if (delayMs > 0) {
+          const slept = await unrefSleep(delayMs, opSignal);
+          if (!slept || this.closed || opSignal.aborted) return { recovered: false, reason: "aborted" };
+        }
+        let body = null;
+        let usedOffset = probeOffsets[0];
+        let userPos = -1;
+        for (const candidateOffset of probeOffsets) {
+          if (this.closed || opSignal.aborted) return { recovered: false, reason: "aborted" };
+          let fetched;
+          try {
+            fetched = await this.request(
+              endpoint,
+              "GetCascadeTrajectorySteps",
+              { cascadeId, stepOffset: candidateOffset },
+              opSignal,
+              { maxResponseBytes: this.maxResponseBytes },
+            );
+          } catch (error) {
+            if (error?.code === "ls_cancelled" || this.closed || opSignal.aborted) return { recovered: false, reason: "aborted" };
+            continue;
+          }
+          anyProbeSucceeded = true;
+          if (!Array.isArray(fetched?.steps)) continue;
+          let pos = -1;
+          for (let i = fetched.steps.length - 1; i >= 0; i -= 1) {
+            const step = fetched.steps[i];
+            const identity = step?.metadata?.sourceTrajectoryStepInfo;
+            if (identity && (identity.cascadeId !== cascadeId || identity.trajectoryId !== trajectoryId)) continue;
+            if (step?.userInput?.clientMessageId === deliveryId) {
+              pos = i;
+              matchedUserStepIndex = Number.isSafeInteger(identity?.stepIndex) ? identity.stepIndex : candidateOffset + i;
+              break;
+            }
+          }
+          body = fetched;
+          usedOffset = candidateOffset;
+          userPos = pos;
+          if (userPos !== -1) break;
+        }
+        if (!body || !Array.isArray(body.steps)) continue;
+        if (userPos === -1) continue;
+        const nextStep = body.steps[userPos + 1];
+        if (!nextStep) continue;
+        const nextIdentity = nextStep.metadata?.sourceTrajectoryStepInfo;
+        if (nextIdentity && (nextIdentity.cascadeId !== cascadeId || nextIdentity.trajectoryId !== trajectoryId)) {
+          return { recovered: false, reason: "identity_mismatch" };
+        }
+        const classified = classifyAntigravityErrorStep(nextStep);
+        if (classified?.code === "plan_model_not_specified") {
+          // 防覆盖用户刚手动切模继续：若报错步之后已出现任何非错误步（新输入/新回复/新工具），立即放弃补发旧配置
+          const trailingSteps = body.steps.slice(userPos + 2);
+          if (trailingSteps.some(step => step && typeof step === "object" && !isErrorStep(step) && !ERROR_STATUS_SET.has(step.status))) {
+            return { recovered: false, reason: "already_progressed" };
+          }
+          hitPlanModelError = true;
+          break;
+        }
+        return { recovered: false, reason: classified ? `other_error:${classified.code}` : "executor_started", probe_offset: usedOffset };
+      }
+      if (!anyProbeSucceeded) return { recovered: false, reason: "probe_failed" };
+      if (!hitPlanModelError) return { recovered: false, reason: "no_plan_model_error" };
+
+      const cacheKey = `${cascadeId}\0${trajectoryId}`;
+      if (this.recoveryInFlight.has(cacheKey)) {
+        return { recovered: false, reason: "joined_inflight" };
+      }
+      const nowMs = this.now();
+      const lastAttempt = this.recoveryCooldowns.get(cacheKey);
+      if (lastAttempt !== undefined && this.modelRecoveryCooldownMs > 0 && nowMs - lastAttempt >= 0 && nowMs - lastAttempt < this.modelRecoveryCooldownMs) {
+        return { recovered: false, reason: "cooldown_active" };
+      }
+
+      const task = (async () => {
+        const lastUserStepIdx = Number.isSafeInteger(endpoint.last_user_input_step_index) && endpoint.last_user_input_step_index >= 0
+          ? endpoint.last_user_input_step_index
+          : (Number.isSafeInteger(description?.last_user_input_step_index) && description.last_user_input_step_index >= 0
+            ? description.last_user_input_step_index
+            : -1);
+        const recoveredConfig = await this.#findRecoverableCascadeConfig(endpoint, cascadeId, trajectoryId, {
+          matchedUserStepIndex,
+          lastUserStepIndex: lastUserStepIdx,
+          signal: opSignal,
+        });
+        if (!recoveredConfig || this.closed || opSignal.aborted) {
+          return { recovered: false, reason: "no_recoverable_config" };
+        }
+        this.#rememberRecoveryCooldown(cacheKey, this.now());
+        await this.request(endpoint, "SendUserCascadeMessage", {
+          cascadeId,
+          items: [{ text: PLAN_MODEL_RECOVERY_TEXT }],
+          clientMessageId: `${deliveryId}${PLAN_MODEL_RECOVERY_SUFFIX}`,
+          deliveryStrategy: "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+          blocking: false,
+          cascadeConfig: recoveredConfig,
+        }, opSignal);
+        return { recovered: true };
+      })();
+      this.recoveryInFlight.set(cacheKey, task);
+      try {
+        return await task;
+      } finally {
+        if (this.recoveryInFlight.get(cacheKey) === task) this.recoveryInFlight.delete(cacheKey);
+      }
+    } catch {
+      return { recovered: false, reason: "recovery_failed" };
+    } finally {
+      linked.cleanup();
+    }
+  }
+
   async close() {
     this.closed = true;
     this.closeController.abort();
+    const pendingRecoveries = [...this.activeRecoveries];
+    if (pendingRecoveries.length) {
+      await Promise.allSettled(pendingRecoveries);
+    }
     this.endpoints.clear();
     this.lastKnownInvocations.clear();
+    this.lastKnownCascadeConfigs.clear();
+    this.recoveryCooldowns.clear();
+    this.recoveryInFlight.clear();
+    this.activeRecoveries.clear();
   }
 }

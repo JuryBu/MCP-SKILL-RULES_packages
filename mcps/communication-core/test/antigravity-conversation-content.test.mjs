@@ -212,3 +212,44 @@ test("an unverified relay never appears as a native user message", () => {
   assert.deepEqual(projected.rounds[0].messages.map(entry => entry.text), [`解释一下 ${marker}`, "保留已观察的回复"]);
   assert.doesNotMatch(JSON.stringify(projected), /DO-NOT-SHOW/u);
 });
+
+
+test("validated plan-model-recovery step is silently omitted from snapshot without polluting native user turns", async () => {
+  const { PLAN_MODEL_RECOVERY_SUFFIX, PLAN_MODEL_RECOVERY_TEXT } = await import("../src/transports/antigravity-ls.mjs");
+  const deliveryId = "00000000-0000-0000-0000-000000000010";
+  const messageId = "00000000-0000-0000-0000-000000000011";
+  const foreignId = "00000000-0000-0000-0000-000000000012";
+  const marker = `[COMMUNICATION_CORE message_id=${messageId} delivery_id=${deliveryId}]\n\n请处理原任务`;
+  const tail = {
+    description: { cascade_id: target.conversation_id },
+    steps: [
+      { type: "user_input", execution_id: "e1", user_input: { client_message_id: deliveryId, text: marker } },
+      { type: "CORTEX_STEP_TYPE_ERROR_MESSAGE" },
+      { type: "user_input", execution_id: "e2", user_input: { client_message_id: `${deliveryId}${PLAN_MODEL_RECOVERY_SUFFIX}`, text: PLAN_MODEL_RECOVERY_TEXT } },
+      { type: "planner_response", status: "DONE", execution_id: "e2", assistant_response: { final: true, text: "已处理完成" } },
+    ],
+  };
+  const lookup = id => id === deliveryId
+    ? { message_id: messageId, target_key: identityKey(target), envelope: { caller: { host: "codex" }, text: "请处理原任务" } }
+    : id === foreignId
+      ? { message_id: messageId, target_key: "other-target", envelope: { caller: { host: "codex" }, text: "别的对话" } }
+      : null;
+
+  const clean = projectAntigravityTail(tail, target, 3, lookup);
+  assert.equal(clean.partial, false);
+  assert.equal(clean.rounds.flatMap(r => r.messages).some(m => m.role === "user"), false);
+  assert.deepEqual(clean.rounds.flatMap(r => r.messages).map(m => m.text), ["请处理原任务", "已处理完成"]);
+
+  // 反例：指向他对话的恢复步或篡改文案的恢复步不得冒充真人发言
+  const tampered = projectAntigravityTail({
+    description: { cascade_id: target.conversation_id },
+    steps: [
+      { type: "user_input", execution_id: "e3", user_input: { client_message_id: `${foreignId}${PLAN_MODEL_RECOVERY_SUFFIX}`, text: PLAN_MODEL_RECOVERY_TEXT } },
+      { type: "user_input", execution_id: "e3", user_input: { client_message_id: `${deliveryId}${PLAN_MODEL_RECOVERY_SUFFIX}`, text: "伪造正文" } },
+      { type: "planner_response", status: "DONE", execution_id: "e3", assistant_response: { final: true, text: "正常回复" } },
+    ],
+  }, target, 3, lookup);
+  assert.equal(tampered.partial, true);
+  assert.equal(tampered.rounds.flatMap(r => r.messages).some(m => m.role === "user"), false);
+  assert.deepEqual(tampered.rounds.flatMap(r => r.messages).map(m => m.text), ["正常回复"]);
+});

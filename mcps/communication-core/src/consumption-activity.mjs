@@ -2,7 +2,21 @@ export const DEFAULT_ACTIVITY_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_STALL_THRESHOLD_MS = 10 * 60 * 1000;
 export const DEFAULT_DONE_GRACE_MS = 60 * 1000;
 
-const HEALTH_HINTS = new Set(["healthy", "busy", "possible_stall", "done_without_reply", "unknown"]);
+const HEALTH_HINTS = new Set(["healthy", "busy", "possible_stall", "done_without_reply", "execution_failed", "unknown"]);
+const EXECUTION_FAILURE_LABELS = Object.freeze({
+  plan_model_not_specified: "未指定有效的规划模型",
+  api_error: "上游 API 报错",
+  policy_blocked: "请求被安全策略拦截",
+  executor_error: "执行器报错",
+});
+const EXECUTOR_TERMINATION_REASONS = new Set([
+  "EXECUTOR_TERMINATION_REASON_ERROR",
+  "EXECUTOR_TERMINATION_REASON_USER_CANCELED",
+  "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL",
+  "EXECUTOR_TERMINATION_REASON_TERMINAL_CUSTOM_HOOK",
+]);
+const RUNNING_ACTIVITY_STATUSES = new Set(["RUNNING", "CASCADE_RUN_STATUS_RUNNING"]);
+const STOPPED_ACTIVITY_STATUSES = new Set(["IDLE", "NOT_LOADED", "CASCADE_RUN_STATUS_IDLE", "CASCADE_RUN_STATUS_NOT_LOADED"]);
 const FRESHNESS_VALUES = new Set(["live_tail", "cached_last_known", "unavailable"]);
 const SCOPES = new Set(["conversation", "host"]);
 const ISO_TS_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/u;
@@ -15,6 +29,35 @@ function validIso(value) {
   if (typeof value !== "string" || !ISO_TS_RE.test(value)) return null;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? value : null;
+}
+
+export function projectExecutorTerminationReason(value) {
+  return EXECUTOR_TERMINATION_REASONS.has(value) ? value : undefined;
+}
+
+export function projectExecutionFailure(value, status) {
+  if (!isPlainObject(value) || typeof value.code !== "string"
+    || !Object.hasOwn(EXECUTION_FAILURE_LABELS, value.code) || typeof value.current !== "boolean") return undefined;
+  const occurredAt = validIso(value.occurred_at);
+  const terminationReason = projectExecutorTerminationReason(value.termination_reason);
+  const observedStopped = status === undefined || (status?.host_online !== false && status?.conversation_exists !== false
+    && status?.conversation_running !== true && !RUNNING_ACTIVITY_STATUSES.has(status?.raw_status)
+    && (status?.conversation_running === false || STOPPED_ACTIVITY_STATUSES.has(status?.raw_status)));
+  return {
+    code: value.code,
+    ...(occurredAt ? { occurred_at: occurredAt } : {}),
+    current: value.current && observedStopped,
+    ...(terminationReason ? { termination_reason: terminationReason } : {}),
+  };
+}
+
+export function currentExecutionFailure(status) {
+  const failure = projectExecutionFailure(status?.execution_failure, status);
+  return failure?.current ? failure : undefined;
+}
+
+export function executionFailureLabel(code) {
+  return Object.hasOwn(EXECUTION_FAILURE_LABELS, code) ? EXECUTION_FAILURE_LABELS[code] : EXECUTION_FAILURE_LABELS.executor_error;
 }
 
 function nonNegativeInt(value, fallback = 0) {
@@ -105,6 +148,7 @@ export function buildConsumptionActivity({
   const hostOnline = status?.host_online;
   const conversationExists = status?.conversation_exists;
   const conversationRunning = status?.conversation_running;
+  const executionFailure = safeScope === "conversation" ? currentExecutionFailure(status) : undefined;
 
   let healthHint = "unknown";
   let hintReason;
@@ -112,6 +156,9 @@ export function buildConsumptionActivity({
   if (hostOnline === false || (safeScope === "conversation" && conversationExists === false)) {
     healthHint = "unknown";
     hintReason = hostOnline === false ? "目标宿主离线" : "目标对话不存在";
+  } else if (executionFailure) {
+    healthHint = "execution_failed";
+    hintReason = `目标最近一次执行失败：${executionFailureLabel(executionFailure.code)}`;
   } else if (stalledReplyRequired > 0) {
     const recentlyProgressing = conversationRunning === true
       && ((modelCompletedAgeMs !== null && modelCompletedAgeMs < safeStallMs)

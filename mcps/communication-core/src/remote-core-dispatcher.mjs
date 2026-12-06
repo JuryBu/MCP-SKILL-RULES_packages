@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createLinkedAbortSignal } from "./abort-signal.mjs";
-import { compactConsumptionActivity } from "./consumption-activity.mjs";
+import { compactConsumptionActivity, projectExecutionFailure } from "./consumption-activity.mjs";
 import { CoreError, digest, requireInteger, requireText } from "./contracts.mjs";
 import {
   RELAY_FRAME_START,
@@ -1343,6 +1343,7 @@ export function createRemoteMachineProviders(
               ? { model_observation: snapshot.model_observation }
               : {}),
             ...(snapshot.raw_status !== undefined ? { raw_status: snapshot.raw_status } : {}),
+            ...(snapshot.execution_failure !== undefined ? { execution_failure: snapshot.execution_failure } : {}),
             ...(snapshot.code ? { code: snapshot.code } : {}),
             ...(snapshot.consumption_activity !== undefined ? { consumption_activity: snapshot.consumption_activity } : {}),
           };
@@ -2698,6 +2699,20 @@ export class RemoteCoreDispatcher {
   }
 
   #fitStatusReplyPayload(event, frame, requestId, status, allowBundle) {
+    let executionFailure;
+    if (isPlainObject(status)) {
+      const { execution_failure: observation, ...wireStatus } = status;
+      if (status.target?.host === "antigravity" && typeof status.target.conversation_id === "string"
+        && status.conversation_exists === true) {
+        executionFailure = projectExecutionFailure(observation, status);
+      }
+      if (executionFailure) wireStatus.execution_failure = executionFailure;
+      if (wireStatus.consumption_activity?.health_hint === "execution_failed") {
+        const { hint_reason: unusedReason, ...compatibleActivity } = wireStatus.consumption_activity;
+        wireStatus.consumption_activity = { ...compatibleActivity, health_hint: "unknown" };
+      }
+      status = wireStatus;
+    }
     const fullBody = JSON.stringify({ ok: true, status });
     const safeRecipient = safeEndpointOrSystem(frame.source);
     const baseMeta = {
@@ -2770,6 +2785,10 @@ export class RemoteCoreDispatcher {
         const compactedActivity = compactConsumptionActivity(status.consumption_activity, true, { omitModelTimestamp });
         if (compactedActivity) out.consumption_activity = compactedActivity;
       }
+      if (executionFailure) {
+        const { termination_reason: unusedTerminationReason, ...compactFailure } = executionFailure;
+        out.execution_failure = minimal ? compactFailure : executionFailure;
+      }
       return out;
     };
 
@@ -2821,7 +2840,34 @@ export class RemoteCoreDispatcher {
         delete minimalStatus.consumption_activity;
       }
     }
-    return { body: JSON.stringify({ ok: true, status: minimalStatus }), allowBundle: false };
+    const minimalBody = JSON.stringify({ ok: true, status: minimalStatus });
+    const keepActivity = status.consumption_activity?.scope === "conversation";
+    if (!executionFailure || (fits(minimalBody) && (!keepActivity || minimalStatus.consumption_activity))) {
+      return { body: minimalBody, allowBundle: false };
+    }
+    const { machine_id, host, surface, conversation_id } = minimalStatus.target;
+    const { host_online, conversation_exists, conversation_running, can_deliver } = minimalStatus;
+    const { code, current } = executionFailure;
+    const essential = {
+      target: { machine_id, host, surface, conversation_id },
+      conversation_exists, conversation_running: current ? false : conversation_running,
+      execution_failure: { code, current },
+    };
+    const compatible = keepActivity
+      ? { ...essential, consumption_activity: { scope: "conversation", health_hint: "unknown" } }
+      : essential;
+    for (const candidate of [
+      { ...compatible, host_online, can_deliver, execution_failure: minimalStatus.execution_failure },
+      { ...compatible, execution_failure: minimalStatus.execution_failure },
+      compatible,
+      essential,
+    ]) {
+      const body = JSON.stringify({ ok: true, status: candidate });
+      if (fits(body)) return { body, allowBundle: false };
+    }
+    const errorBody = JSON.stringify({ ok: false, error: { code: "relay_frame_too_large", message: "远端状态超出当前中继帧长度" } });
+    if (fits(errorBody)) return { body: errorBody, allowBundle: false };
+    throw new CoreError("relay_frame_too_large", "无法在当前中继帧内返回状态");
   }
 
   #buildTruncatedSnapshotText(fullText, queryMeta, event, frame, baseMeta) {

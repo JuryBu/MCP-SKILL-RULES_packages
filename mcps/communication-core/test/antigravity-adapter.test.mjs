@@ -522,3 +522,151 @@ test("external_event when_idle waits in core while Antigravity is RUNNING instea
   assert.equal(invocations.at(-1).method, "SendUserCascadeMessage");
   assert.equal(invocations.at(-1).payload.deliveryStrategy, "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE");
 });
+
+test("deliver invokes optional recoverPlanModelIfNeeded only when non-RUNNING and never degrades HTTP-200 acceptance on recovery failure", async () => {
+  const calls = [];
+  const makeAdapterWithRecovery = (status, recoverImpl) => new AntigravityDeliveryAdapter({
+    transport: {
+      async describe() {
+        return { cascade_id: "root-cascade", trajectory_id: "distinct-trajectory", status, step_count: 5 };
+      },
+      async call(method, payload) {
+        calls.push({ method, payload });
+        return {};
+      },
+      async readSteps() {
+        return { steps: [] };
+      },
+      async recoverPlanModelIfNeeded(actualTarget, ctx) {
+        calls.push({ method: "recoverPlanModelIfNeeded", target: actualTarget, ctx });
+        return recoverImpl(ctx);
+      },
+    },
+  });
+
+  // 1. RUNNING target skips recoverPlanModelIfNeeded completely
+  const runningAdapter = makeAdapterWithRecovery("CASCADE_RUN_STATUS_RUNNING", () => assert.fail("must not probe when RUNNING"));
+  assertReceipt(await runningAdapter.deliver(makeInput()), "accepted");
+  assert.equal(calls.filter(c => c.method === "recoverPlanModelIfNeeded").length, 0);
+
+  // 2. IDLE target triggers recoverPlanModelIfNeeded and stays accepted even if recovery throws
+  const failingRecoveryAdapter = makeAdapterWithRecovery("CASCADE_RUN_STATUS_IDLE", async () => {
+    throw new Error("transient recovery probe error");
+  });
+  const receipt = await failingRecoveryAdapter.deliver(makeInput());
+  assertReceipt(receipt, "accepted");
+  assert.deepEqual(receipt.evidence, { kind: "transport" });
+  assert.equal(calls.filter(c => c.method === "recoverPlanModelIfNeeded").length, 1);
+  assert.equal(calls.filter(c => c.method === "SendUserCascadeMessage").length, 2);
+});
+
+
+test("observeReply skips a single validated plan-model-recovery step and still stops on unrelated user input", async () => {
+  const mkAdapter = steps => new AntigravityDeliveryAdapter({
+    transport: {
+      async describe() {
+        return { cascade_id: "root-cascade", trajectory_id: "distinct-trajectory", status: "CASCADE_RUN_STATUS_IDLE", step_count: steps.length };
+      },
+      async call() { return {}; },
+      async readSteps() { return { steps }; },
+    },
+  });
+
+  // 1. 正例：原输入 -> plan_model_not_specified -> 合法 :plan-model-recovery -> 真正回复
+  const recoveredAdapter = mkAdapter([
+    userStep(0),
+    { index: 1, type: "CORTEX_STEP_TYPE_ERROR_MESSAGE", status: "CORTEX_STEP_STATUS_DONE", execution_error: { code: "plan_model_not_specified" } },
+    userStep(2, { user_input: { text: "[交流核心自动恢复提示]", client_message_id: "original-delivery:plan-model-recovery" } }),
+    replyStep(3, { assistant_response: { text: "已按原配置恢复并处理完原消息", message_id: "reply-after-recovery", final: true } }),
+  ]);
+  const observed = await recoveredAdapter.observeReply(makeInput());
+  assert.equal(observed?.native_message_id, "reply-after-recovery");
+  assert.equal(observed?.text, "已按原配置恢复并处理完原消息");
+
+  // 2. 反例：无关的新 USER_INPUT 仍必须立刻截断
+  const unrelatedAdapter = mkAdapter([
+    userStep(0),
+    { index: 1, type: "CORTEX_STEP_TYPE_ERROR_MESSAGE", status: "CORTEX_STEP_STATUS_DONE", execution_error: { code: "plan_model_not_specified" } },
+    userStep(2, { user_input: { text: "别人发的新消息", client_message_id: "other-delivery" } }),
+    replyStep(3, { assistant_response: { text: "不应采给原消息", message_id: "reply-unrelated", final: true } }),
+  ]);
+  assert.equal(await unrelatedAdapter.observeReply(makeInput()), null);
+
+  // 3. 反例：没有 plan_model_not_specified 报错步时，不得跳过 :plan-model-recovery
+  const noErrorAdapter = mkAdapter([
+    userStep(0),
+    userStep(1, { user_input: { text: "伪造恢复步", client_message_id: "original-delivery:plan-model-recovery" } }),
+    replyStep(2, { assistant_response: { text: "不应误采", message_id: "reply-no-error", final: true } }),
+  ]);
+  assert.equal(await noErrorAdapter.observeReply(makeInput()), null);
+});
+
+test("CommunicationCore deliveryTimeoutMs never degrades HTTP-200 acceptance to unknown when background recovery is slow", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { CommunicationCore } = await import("../src/core.mjs");
+  const { MessageStore } = await import("../src/store.mjs");
+
+  const dir = mkdtempSync(join(tmpdir(), "ag-recovery-nonblocking-"));
+  const store = new MessageStore({ filePath: join(dir, "core.sqlite") });
+  let scheduledCount = 0;
+  let recoveryFinished = false;
+  let timerRef = null;
+  const fakeTransport = {
+    submissionTracking: true,
+    async describe() {
+      return { cascade_id: "root-cascade", trajectory_id: "distinct-trajectory", status: "CASCADE_RUN_STATUS_IDLE", step_count: 10 };
+    },
+    async call(_m, _p, { onRequestStarted } = {}) {
+      onRequestStarted?.();
+      return {};
+    },
+    async readSteps() { return { steps: [] }; },
+    schedulePlanModelRecoveryIfNeeded() {
+      scheduledCount += 1;
+      return new Promise(resolve => {
+        timerRef = setTimeout(() => {
+          recoveryFinished = true;
+          resolve({ recovered: false });
+        }, 350);
+        timerRef.unref?.();
+      });
+    },
+  };
+  const adapter = new AntigravityDeliveryAdapter({ transport: fakeTransport });
+  const sender = { machine_id: "isolated-machine", host: "codex", surface: "desktop", conversation_id: "source-conversation" };
+  const core = new CommunicationCore({
+    localMachineId: "isolated-machine",
+    store,
+    deliveryTimeoutMs: 120,
+    targets: [{ ...target, adapter_id: "ag-test", capabilities: { next_model_boundary: true, when_idle: true } }],
+    principals: [{ id: "sender-p", identity: sender, allowed_targets: [target.binding_id], origin_kinds: ["agent_message"] }],
+    adapters: { "ag-test": adapter },
+  });
+  try {
+    await core.start();
+    const startMs = Date.now();
+    const sent = await core.sendMessage({ principal_id: "sender-p", identity: sender }, {
+      caller: sender,
+      origin: { kind: "agent_message", channel: "host_mcp", source_ref: "source-event" },
+      target,
+      dedupe_key: "nonblocking-recovery-1",
+      text: "非阻塞测试消息",
+      delivery_policy: "next_model_boundary",
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+    });
+    await core.drain();
+    const delivery = store.getDeliveryForMessage(sent.message.message_id);
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(delivery?.status, "accepted", `must stay accepted, got ${JSON.stringify(delivery)}`);
+    assert.equal(scheduledCount, 1);
+    assert.equal(recoveryFinished, false, "deliver must return accepted before slow 350ms background recovery completes");
+    assert.ok(elapsedMs < 300, `acceptance should not wait for background recovery (${elapsedMs}ms)`);
+  } finally {
+    if (timerRef) clearTimeout(timerRef);
+    await core.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

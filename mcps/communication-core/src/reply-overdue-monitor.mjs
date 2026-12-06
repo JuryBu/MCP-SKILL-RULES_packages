@@ -1,6 +1,8 @@
 import { createLinkedAbortSignal } from "./abort-signal.mjs";
 import { identityKey } from "./contracts.mjs";
-import { DEFAULT_DONE_GRACE_MS, DEFAULT_STALL_THRESHOLD_MS } from "./consumption-activity.mjs";
+import {
+  currentExecutionFailure, DEFAULT_DONE_GRACE_MS, DEFAULT_STALL_THRESHOLD_MS, executionFailureLabel,
+} from "./consumption-activity.mjs";
 
 export const DEFAULT_OVERDUE_POLL_INTERVAL_MS = 30_000;
 export const DEFAULT_OVERDUE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -8,6 +10,12 @@ export const DEFAULT_OVERDUE_MAX_ALERTS_PER_TICK = 8;
 export const DEFAULT_OVERDUE_STATUS_TIMEOUT_MS = 3_000;
 
 const AGENT_HOSTS = new Set(["antigravity", "codex", "windsurf"]);
+const EXECUTION_FAILURE_SUGGESTIONS = Object.freeze({
+  plan_model_not_specified: "可以核对目标对话的规划模型配置；不要重发已接收的原信。",
+  api_error: "可以查目标宿主的上游服务状态；不要重发已接收的原信。",
+  policy_blocked: "先核对请求是否在允许范围内；不要自动重试或换通道发同一请求。",
+  executor_error: "可以查目标对话的最近执行并联系其维护对话；不重复投递原信。",
+});
 
 export function replyOverdueDedupeKey(messageId, alertKind) {
   return `reply-overdue:${messageId}:${alertKind}`;
@@ -59,7 +67,7 @@ function formatTargetSummary(target) {
   return `${target.machine_id}/${target.host}/${target.conversation_id}`;
 }
 
-function classifyRootCause({ alertKind, processing, targetStatus }) {
+function classifyRootCause({ alertKind, processing, targetStatus, createdAt, acceptedAt, acrossMachines }) {
   if (alertKind === "done_without_reply") {
     return {
       code: "done_without_reply",
@@ -78,6 +86,34 @@ function classifyRootCause({ alertKind, processing, targetStatus }) {
       summary: "目标宿主当前离线，原消息虽已 accepted 入队但尚未产生回复",
       suggestion: "请确认目标端软件与网络在线态，必要时联系对应维护对话或稍后复查。",
     };
+  }
+  const failure = currentExecutionFailure(targetStatus);
+  if (failure) {
+    const label = executionFailureLabel(failure.code);
+    if (acrossMachines) {
+      return {
+        code: "target_execution_failure_unattributed",
+        summary: `目标对话最近一次执行失败：${label}；跨机状态不能确认与这封原信的关系`,
+        suggestion: EXECUTION_FAILURE_SUGGESTIONS[failure.code],
+      };
+    }
+    const failureMs = Date.parse(failure.occurred_at);
+    const createdMs = Date.parse(createdAt);
+    const acceptedMs = Date.parse(acceptedAt);
+    const beforeOriginal = Number.isFinite(failureMs) && Number.isFinite(createdMs) && failureMs < createdMs;
+    if (!beforeOriginal) {
+      const hasOrder = Number.isFinite(failureMs) && Number.isFinite(acceptedMs);
+      const afterReceipt = hasOrder && failureMs >= acceptedMs;
+      return {
+        code: afterReceipt ? `target_execution_${failure.code}` : "target_execution_failure_unattributed",
+        summary: afterReceipt
+          ? `原信接收后，目标对话出现执行失败：${label}；尚不能确认是这封原信触发的`
+          : hasOrder
+            ? `目标对话最近一次执行失败：${label}；错误记录早于原信的接收回执，不能确认与原信有关`
+            : `目标对话最近一次执行失败：${label}；缺少时间证据，不能和这封原信对应`,
+        suggestion: EXECUTION_FAILURE_SUGGESTIONS[failure.code],
+      };
+    }
   }
   if (isStall) {
     return {
@@ -315,6 +351,9 @@ export class ReplyOverdueMonitor {
             alertKind: candidate.alertKind,
             processing: current.processing,
             targetStatus,
+            createdAt: current.created_at,
+            acceptedAt: current.accepted_at,
+            acrossMachines: candidate.source.machine_id !== candidate.target.machine_id,
           });
           const text = buildAlertText({
             candidate,

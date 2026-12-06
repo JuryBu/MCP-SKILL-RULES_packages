@@ -1,9 +1,11 @@
 import { identityKey } from "../contracts.mjs";
+import { PLAN_MODEL_RECOVERY_SUFFIX } from "../transports/antigravity-ls.mjs";
 import { renderHostMessage as render } from "./host-message.mjs";
 
 const MAX_STEPS = 500;
 const USER_INPUT_TYPES = new Set(["user_input", "CORTEX_STEP_TYPE_USER_INPUT"]);
 const PLANNER_RESPONSE_TYPES = new Set(["planner_response", "CORTEX_STEP_TYPE_PLANNER_RESPONSE"]);
+const ERROR_MESSAGE_TYPES = new Set(["error_message", "CORTEX_STEP_TYPE_ERROR_MESSAGE"]);
 const DONE_STATUSES = new Set(["DONE", "CORTEX_STEP_STATUS_DONE"]);
 const RUNNING_STATUSES = new Set(["RUNNING", "CASCADE_RUN_STATUS_RUNNING", "running"]);
 const DELIVERY_STRATEGIES = {
@@ -105,6 +107,25 @@ export class AntigravityDeliveryAdapter {
       if (!response || typeof response !== "object" || Array.isArray(response)) {
         return result(input, "unknown", "missing_transport_result");
       }
+      if (!(typeof description?.status === "string" && RUNNING_STATUSES.has(description.status))) {
+        const triggerRecovery = typeof this.transport.schedulePlanModelRecoveryIfNeeded === "function"
+          ? () => this.transport.schedulePlanModelRecoveryIfNeeded(input.target, {
+              deliveryId: input.delivery.delivery_id,
+              description,
+            })
+          : (typeof this.transport.recoverPlanModelIfNeeded === "function"
+            ? () => this.transport.recoverPlanModelIfNeeded(input.target, {
+                deliveryId: input.delivery.delivery_id,
+                description,
+              })
+            : null);
+        if (triggerRecovery) {
+          // 投递已获宿主 HTTP 200 确认：立即返回 accepted，绝不因后台恢复等待导致外层超时翻 unknown 或推迟 accepted_at
+          try {
+            Promise.resolve(triggerRecovery()).catch(() => {});
+          } catch {}
+        }
+      }
       return result(input, "accepted", null, "transport");
     } catch (error) {
       if (error?.requestSent === false) {
@@ -148,11 +169,35 @@ export class AntigravityDeliveryAdapter {
       let previousIndex = steps[originalPosition].index;
       if (!Number.isSafeInteger(previousIndex) || previousIndex < 0) return null;
       let selected = null;
+      let skippedRecovery = false;
+      let sawPlanModelErrorOnly = false;
+      let sawNonPlanModelStepBeforeRecovery = false;
+      const expectedRecoveryClientId = `${input.delivery.delivery_id}${PLAN_MODEL_RECOVERY_SUFFIX}`;
       for (let position = originalPosition + 1; position < steps.length; position += 1) {
         const step = steps[position];
         if (!Number.isSafeInteger(step?.index) || step.index !== previousIndex + 1) return null;
         previousIndex = step.index;
-        if (isUserInput(step)) return selected;
+        if (isUserInput(step)) {
+          if (selected === null
+            && !skippedRecovery
+            && sawPlanModelErrorOnly
+            && !sawNonPlanModelStepBeforeRecovery
+            && step.user_input?.client_message_id === expectedRecoveryClientId
+            && matchesStepIdentity(step, description)) {
+            skippedRecovery = true;
+            continue;
+          }
+          return selected;
+        }
+        if (ERROR_MESSAGE_TYPES.has(step.type) && step.execution_error?.code === "plan_model_not_specified") {
+          if (!skippedRecovery && selected === null && !sawNonPlanModelStepBeforeRecovery) {
+            sawPlanModelErrorOnly = true;
+          }
+          continue;
+        }
+        if (!skippedRecovery && selected === null) {
+          sawNonPlanModelStepBeforeRecovery = true;
+        }
         if (!PLANNER_RESPONSE_TYPES.has(step.type) || !DONE_STATUSES.has(step.status)) continue;
         if (!matchesStepIdentity(step, description)) return null;
         const response = step.assistant_response;

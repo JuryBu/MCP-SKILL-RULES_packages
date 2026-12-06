@@ -211,6 +211,63 @@ test("a temporarily unreachable sender does not block subsequent overdue origina
   assert.deepEqual(attempts, ["unavailable-first", "available-next"]);
 });
 
+test("逾期提醒区分当前执行失败、无时间关联、旧失败和已经恢复运行", async context => {
+  const { store } = await setupStore(context);
+  const acceptedMs = epoch + 1000;
+  let nowMs = epoch;
+  const observations = new Map([
+    ["missing-model", { execution_failure: { code: "plan_model_not_specified", current: true, occurred_at: iso(acceptedMs + 18), shortError: "PRIVATE_FIXTURE_ERROR" } }],
+    ["before-receipt", { execution_failure: { code: "plan_model_not_specified", current: true, occurred_at: iso(acceptedMs + 18) } }],
+    ["blocked", { execution_failure: { code: "policy_blocked", current: true } }],
+    ["older-api", { execution_failure: { code: "api_error", current: true, occurred_at: iso(acceptedMs - 1) } }],
+    ["running-again", { conversation_running: true, execution_failure: { code: "executor_error", current: true, occurred_at: iso(acceptedMs + 30) } }],
+  ]);
+  const { monitor, notices } = monitorFixture(store, {
+    now: () => nowMs,
+    inspectTargetStatus: target => ({
+      host_online: true, conversation_exists: true, conversation_running: false, ...observations.get(target.conversation_id),
+    }),
+  });
+  for (const name of observations.keys()) {
+    seed(store, { messageId: name, target: { ...receiver, conversation_id: name }, acceptedMs: name === "before-receipt" ? acceptedMs + 200 : acceptedMs });
+  }
+  nowMs += 11 * minuteMs;
+  assert.equal((await monitor.scanOnce()).alerted, 5);
+  const alerts = new Map(notices.map(notice => [notice.originalMessageId, notice.text]));
+  assert.match(alerts.get("missing-model"), /原信接收后.*未指定有效的规划模型.*尚不能确认是这封原信触发/u);
+  assert.doesNotMatch(alerts.get("missing-model"), /PRIVATE_FIXTURE_ERROR/u);
+  assert.match(alerts.get("before-receipt"), /未指定有效的规划模型.*早于原信的接收回执.*不能确认/u);
+  assert.match(alerts.get("blocked"), /安全策略拦截.*缺少时间证据/u);
+  assert.match(alerts.get("blocked"), /不要自动重试或换通道/u);
+  assert.doesNotMatch(alerts.get("older-api"), /上游 API 报错/u);
+  assert.match(alerts.get("running-again"), /仍在运行/u);
+  assert.doesNotMatch(alerts.get("running-again"), /执行器报错/u);
+});
+
+test("跨机逾期提醒不比较两机时钟，也不把目标的一次错误归给两封原信", async context => {
+  const { store } = await setupStore(context);
+  const acceptedMs = epoch + 1000;
+  let nowMs = epoch;
+  const clockOffsets = { "slow-clock": -5 * minuteMs, "fast-clock": 5 * minuteMs };
+  const { monitor, notices } = monitorFixture(store, {
+    now: () => nowMs,
+    inspectTargetStatus: target => ({
+      host_online: true, conversation_exists: true, conversation_running: false,
+      execution_failure: { code: "api_error", current: true, occurred_at: iso(acceptedMs + clockOffsets[target.conversation_id]) },
+    }),
+  });
+  for (const targetId of Object.keys(clockOffsets)) {
+    const target = { ...receiver, machine_id: "training", conversation_id: targetId };
+    for (const index of [1, 2]) seed(store, { messageId: `${targetId}-${index}`, target, acceptedMs: acceptedMs + index });
+  }
+  nowMs += 11 * minuteMs;
+  assert.equal((await monitor.scanOnce()).alerted, 4);
+  for (const notice of notices) {
+    assert.match(notice.text, /上游 API 报错.*跨机状态不能确认与这封原信的关系/u);
+    assert.doesNotMatch(notice.text, /原信接收后|早于原信/u);
+  }
+});
+
 test("consumption activity aggregates exact recipient or one host without returning raw messages", async context => {
   const { store } = await setupStore(context);
   const base = Date.now() - 20 * minuteMs;

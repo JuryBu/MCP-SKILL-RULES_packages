@@ -1,5 +1,6 @@
 import { withLinkedAbortSignal } from "./abort-signal.mjs";
 import { CoreError, identityKey } from "./contracts.mjs";
+import { PLAN_MODEL_RECOVERY_SUFFIX, PLAN_MODEL_RECOVERY_TEXT } from "./transports/antigravity-ls.mjs";
 
 const USER_INPUT = new Set(["user_input", "CORTEX_STEP_TYPE_USER_INPUT"]);
 const PLANNER_RESPONSE = new Set(["planner_response", "CORTEX_STEP_TYPE_PLANNER_RESPONSE"]);
@@ -26,6 +27,18 @@ function originalSender(step, target, getMessageForDelivery) {
   const id = step.user_input?.client_message_id;
   const hasRelayHeader = typeof text === "string" && RELAY_HEADER.test(text);
   const unverified = { omitted: true, partial: true };
+  if (typeof id === "string" && id.endsWith(PLAN_MODEL_RECOVERY_SUFFIX)) {
+    const baseId = id.slice(0, -PLAN_MODEL_RECOVERY_SUFFIX.length);
+    if (UUID.test(baseId) && typeof getMessageForDelivery === "function") {
+      const original = getMessageForDelivery(baseId);
+      if (original) {
+        return original.target_key === identityKey(target) && text === PLAN_MODEL_RECOVERY_TEXT
+          ? { omitted: true }
+          : unverified;
+      }
+    }
+    return text === PLAN_MODEL_RECOVERY_TEXT ? unverified : null;
+  }
   if (typeof getMessageForDelivery !== "function" || typeof id !== "string" || !UUID.test(id)) return hasRelayHeader ? unverified : null;
   const original = getMessageForDelivery(id);
   if (!original) return hasRelayHeader ? unverified : null;

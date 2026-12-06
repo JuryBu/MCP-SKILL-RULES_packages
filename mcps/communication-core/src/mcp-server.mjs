@@ -235,7 +235,7 @@ multiRecipientTool.validator = multiRecipientTool.validator.refine(input => (inp
 
 const tools = [
   tool("send_message", "sendMessage", sendMessageDescription, sendMessageFields, false),
-  tool("get_status", "getStatus", "只读查询宿主在线、目标对话运行与中途投递能力；具体对话另含可取得的模型观察及其来源、时间，区分当前配置与最近实际调用。未知明确保留，不从旧回复或本人休息推断状态。", {
+  tool("get_status", "getStatus", "只读查询宿主在线、目标对话运行与中途投递能力；具体对话另含可取得的模型观察（区分当前配置与最近实际调用）、近期消费活跃度与尾部执行器报错状态。未知明确保留，不从旧回复或本人休息推断状态。", {
     binding_id: optional(textField(128)), machine_id: optional(textField(128)), host: optional(textField(64)), surface: optional(textField(64)), conversation_id: optional(textField(256)), contact: optional(contactField),
   }, true),
   tool("ack_processing", "ackProcessing", "由接收对话确认指定消息的处理状态（必填：caller、message_id、processing；delivery_id与binding_generation可选，省略时由核心按已鉴权接收方自动解析；可选note附简短进度备注），具体状态由核心校验。", {
