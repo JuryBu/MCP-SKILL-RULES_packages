@@ -56,6 +56,11 @@ const MAX_FRAME_BYTES = 2097152;
 const MAX_STDERR_BYTES = 4096;
 const MAX_SETTINGS_BYTES = 1048576;
 const STALE_TURN_RECONCILE_MS = 15000;
+const DEFAULT_WINDSURF_API_SERVER_URL = "https://server.codeium.com";
+const KNOWN_DAEMON_API_SERVER_URLS = Object.freeze([
+  "https://server.self-serve.windsurf.com",
+  DEFAULT_WINDSURF_API_SERVER_URL,
+]);
 const ALLOWED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks:", "socks4:", "socks5:", "socks5h:"]);
 
 function stripJsonCommentsAndTrailingCommas(raw) {
@@ -159,7 +164,13 @@ export async function readIdeProxyEnv(userDataDir, parentEnv = process.env) {
   return out;
 }
 
-export function buildWindsurfChildEnv({ parentEnv = process.env, ideProxyEnv = {}, apiServerUrl } = {}) {
+export function buildWindsurfChildEnv({
+  parentEnv = process.env,
+  ideProxyEnv = {},
+  apiServerUrl,
+  omitApiServerUrl = false,
+  overrideApiServerUrl = false,
+} = {}) {
   const env = { ...parentEnv };
   delete env.ACP_BACKEND;
   if (ideProxyEnv && typeof ideProxyEnv === "object") {
@@ -173,9 +184,18 @@ export function buildWindsurfChildEnv({ parentEnv = process.env, ideProxyEnv = {
       env.NO_PROXY = ideProxyEnv.NO_PROXY;
     }
   }
-  const validApiUrl = validApiServerUrlString(apiServerUrl);
-  if (validApiUrl && !env.WINDSURF_API_SERVER_URL) {
-    env.WINDSURF_API_SERVER_URL = validApiUrl;
+  if (omitApiServerUrl) {
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === "WINDSURF_API_SERVER_URL") delete env[key];
+    }
+  } else {
+    const validApiUrl = validApiServerUrlString(apiServerUrl);
+    const existingKeys = Object.keys(env).filter(key => key.toUpperCase() === "WINDSURF_API_SERVER_URL");
+    const hasExisting = existingKeys.some(key => typeof env[key] === "string" && env[key].length > 0);
+    if (validApiUrl && (overrideApiServerUrl || !hasExisting)) {
+      for (const key of existingKeys) delete env[key];
+      env.WINDSURF_API_SERVER_URL = validApiUrl;
+    }
   }
   return env;
 }
@@ -187,6 +207,10 @@ function isDaemonSubcommandRemovedError(err) {
 
 function isProcessModelUnsupportedError(text) {
   return /(?:unexpected|unrecognized|unknown)\s+(?:argument|option|flag)\s+['"`]?--process-model['"`]?|--process-model[^\n]{0,80}(?:unknown|unrecognized|unexpected|not\s+found|unsupported)/iu.test(text ?? "");
+}
+
+function isDaemonApiServerMismatchError(text) {
+  return /daemon\s+does\s+not\s+serve\s+this\s+client['’]?s\s+api\s+server/iu.test(text ?? "");
 }
 
 function record(value) {
@@ -881,25 +905,43 @@ export class WindsurfAcpTransport {
         handedOff = true;
         const connectState = { promise: null, failureStage: null, failureDetail: null };
         const connectPromise = (async () => {
-          const connectOnce = async (spawnArgs, allowStdioAcp) => {
+          let cachedPrefetch = null;
+          const loadPrefetch = async () => {
+            if (cachedPrefetch) return cachedPrefetch;
+            const baseEnv = this.parentEnv ?? process.env;
+            const ideProxyEnv = await readIdeProxyEnv(this.userDataDir, baseEnv);
+            const stateDb = await safeRegularFile(this.userDataDir, ["globalStorage", "state.vscdb"]);
+            const prefetchedAuth = stateDb
+              ? await this.sqliteQuery({ path: stateDb, kind: "windsurf_auth" }, effSignal)
+              : null;
+            const prefetchedApiUrl = validApiServerUrlString(prefetchedAuth?.api_server_url)
+              ?? (prefetchedAuth?.found && prefetchedAuth?.api_key ? DEFAULT_WINDSURF_API_SERVER_URL : undefined);
+            cachedPrefetch = { baseEnv, ideProxyEnv, stateDb, prefetchedAuth, prefetchedApiUrl };
+            return cachedPrefetch;
+          };
+
+          const connectOnce = async (spawnArgs, allowStdioAcp, connectOptions = {}) => {
+            const {
+              omitApiServerUrl = false,
+              overrideApiServerUrl,
+              omitClientEnvironment = false,
+            } = connectOptions;
             let client = null;
             let terminateChild = async () => {};
             let stderrText = "";
             let currentStage = "start_acp";
+            let attemptedApiServerUrl = null;
+            let usedClientEnvironment = false;
             try {
-              const baseEnv = this.parentEnv ?? process.env;
-              const ideProxyEnv = await readIdeProxyEnv(this.userDataDir, baseEnv);
-              const stateDb = await safeRegularFile(this.userDataDir, ["globalStorage", "state.vscdb"]);
-              const prefetchedAuth = stateDb
-                ? await this.sqliteQuery({ path: stateDb, kind: "windsurf_auth" }, effSignal)
-                : null;
-              const prefetchedApiUrl = validApiServerUrlString(prefetchedAuth?.api_server_url)
-                ?? (prefetchedAuth?.found && prefetchedAuth?.api_key ? "https://server.codeium.com" : undefined);
+              const { baseEnv, ideProxyEnv, stateDb, prefetchedAuth, prefetchedApiUrl } = await loadPrefetch();
               const env = buildWindsurfChildEnv({
                 parentEnv: baseEnv,
                 ideProxyEnv,
-                apiServerUrl: prefetchedApiUrl,
+                apiServerUrl: overrideApiServerUrl ?? prefetchedApiUrl,
+                omitApiServerUrl,
+                overrideApiServerUrl: Boolean(overrideApiServerUrl),
               });
+              attemptedApiServerUrl = validApiServerUrlString(env.WINDSURF_API_SERVER_URL);
               const child = this.spawnProcess(this.devinBinaryPath, spawnArgs, {
                 cwd: resolved.cwd,
                 env,
@@ -1021,7 +1063,8 @@ export class WindsurfAcpTransport {
             });
 
             currentStage = "initialize";
-            const clientEnvironment = prefetchedAuth?.state === "ready"
+            const clientEnvironment = !omitClientEnvironment
+              && prefetchedAuth?.state === "ready"
               && prefetchedAuth.found
               && typeof prefetchedAuth.api_key === "string"
               && prefetchedAuth.api_key.length > 0
@@ -1030,14 +1073,22 @@ export class WindsurfAcpTransport {
               ? {
                   acpBackend: "windsurf",
                   apiKey: prefetchedAuth.api_key,
-                  apiServerUrl: prefetchedApiUrl || "https://server.codeium.com",
+                  apiServerUrl: prefetchedApiUrl || DEFAULT_WINDSURF_API_SERVER_URL,
                 }
               : undefined;
+            usedClientEnvironment = Boolean(clientEnvironment);
             const initRes = await client.initialize({ signal: effSignal, clientEnvironment });
             if (initRes.outcome !== "accepted") {
               client.close("initialize_failed");
               await terminateChild();
-              return { client: null, stderrText, failedBeforeAuth: true, failureStage: "initialize" };
+              return {
+                client: null,
+                stderrText,
+                failedBeforeAuth: true,
+                failureStage: "initialize",
+                attemptedApiServerUrl,
+                usedClientEnvironment,
+              };
             }
             currentStage = "lookup_auth";
             const authInfo = prefetchedAuth?.state === "ready"
@@ -1049,9 +1100,13 @@ export class WindsurfAcpTransport {
               return { client: null, stderrText, failedBeforeAuth: false, failureStage: "lookup_auth" };
             }
             currentStage = "authenticate";
+            const daemonApiServerUrl = validApiServerUrlString(initRes.evidence?.daemon_api_server_url);
+            const authApiServerUrl = daemonApiServerUrl
+              ?? validApiServerUrlString(authInfo.api_server_url)
+              ?? DEFAULT_WINDSURF_API_SERVER_URL;
             const authRes = await client.authenticate({
               apiKey: authInfo.api_key,
-              apiServerUrl: authInfo.api_server_url || "https://server.codeium.com",
+              apiServerUrl: authApiServerUrl,
               signal: effSignal,
             });
             if (authRes.outcome !== "accepted") {
@@ -1115,7 +1170,37 @@ export class WindsurfAcpTransport {
           const daemonRes = await connectOnce(["acp", "--process-model", "daemon"], false);
           if (daemonRes.client) return daemonRes.client;
 
-          if (!this.closed && !effSignal.aborted && daemonRes.failedBeforeAuth && isProcessModelUnsupportedError(daemonRes.stderrText)) {
+          let lastDaemonRes = daemonRes;
+          if (!this.closed && !effSignal.aborted && lastDaemonRes.failedBeforeAuth && isDaemonApiServerMismatchError(lastDaemonRes.stderrText)) {
+            const triedUrls = new Set();
+            if (lastDaemonRes.attemptedApiServerUrl) triedUrls.add(lastDaemonRes.attemptedApiServerUrl);
+            const alignAttempts = [];
+            if (lastDaemonRes.usedClientEnvironment || lastDaemonRes.attemptedApiServerUrl) {
+              alignAttempts.push({ omitApiServerUrl: true, omitClientEnvironment: true });
+            }
+            for (const knownUrl of KNOWN_DAEMON_API_SERVER_URLS) {
+              if (!triedUrls.has(knownUrl)) {
+                alignAttempts.push({ overrideApiServerUrl: knownUrl, omitClientEnvironment: true });
+              }
+            }
+            for (const attempt of alignAttempts) {
+              if (this.closed || effSignal.aborted) break;
+              if (attempt.overrideApiServerUrl && triedUrls.has(attempt.overrideApiServerUrl)) continue;
+              const retryRes = await connectOnce(["acp", "--process-model", "daemon"], false, attempt);
+              if (retryRes.client) return retryRes.client;
+              lastDaemonRes = retryRes;
+              if (attempt.omitApiServerUrl) {
+                triedUrls.add(DEFAULT_WINDSURF_API_SERVER_URL);
+              } else if (attempt.overrideApiServerUrl) {
+                triedUrls.add(attempt.overrideApiServerUrl);
+              }
+              if (!retryRes.failedBeforeAuth || !isDaemonApiServerMismatchError(retryRes.stderrText)) {
+                break;
+              }
+            }
+          }
+
+          if (!this.closed && !effSignal.aborted && lastDaemonRes.failedBeforeAuth && isProcessModelUnsupportedError(lastDaemonRes.stderrText)) {
             const fallbackRes = await connectOnce(["acp"], true);
             if (fallbackRes.client) {
               this.daemonCache = { running: true, pid: null, sessionsLoaded: 0, mode: "acp_stdio", at: Date.now(), promise: null };
@@ -1125,8 +1210,8 @@ export class WindsurfAcpTransport {
             connectState.failureDetail = connectState.failureStage === "authenticate" ? (fallbackRes.failureDetail ?? null) : null;
             return null;
           }
-          connectState.failureStage = daemonRes.failureStage ?? "start_acp";
-          connectState.failureDetail = connectState.failureStage === "authenticate" ? (daemonRes.failureDetail ?? null) : null;
+          connectState.failureStage = lastDaemonRes.failureStage ?? "start_acp";
+          connectState.failureDetail = connectState.failureStage === "authenticate" ? (lastDaemonRes.failureDetail ?? null) : null;
           return null;
         } catch {
           connectState.failureStage = "start_acp";

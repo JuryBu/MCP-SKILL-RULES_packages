@@ -70,6 +70,19 @@ function identifier(value, maximum = 256) {
   return typeof value === 'string' && value.length > 0 && value.length <= maximum && !/[\r\n\u0000]/u.test(value);
 }
 
+function validHttpUrl(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 512 || /[\u0000-\u001f\u007f\s]/u.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.hostname) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
 function validSignal(signal) {
   return signal == null || (typeof signal.aborted === 'boolean' && typeof signal.addEventListener === 'function' && typeof signal.removeEventListener === 'function');
 }
@@ -483,6 +496,7 @@ export function createDevinSessionClient({
       wireProtocolVersion = result.protocolVersion;
       protocolVersion = result.protocolVersion === 2 ? 2 : (isDaemonV2 ? daemonInfo.protocolVersion : 2);
       daemonPid = isDaemonV2 && Number.isSafeInteger(daemonInfo.pid) && daemonInfo.pid > 0 ? daemonInfo.pid : null;
+      const daemonApiServerUrl = isDaemonV2 ? validHttpUrl(daemonInfo.apiServerUrl) : null;
       initialized = true;
       const hasLoad = agent.loadSession === true && (isDaemonV2 || isStdioAcp);
       capabilities = {
@@ -493,7 +507,13 @@ export function createDevinSessionClient({
         daemon: isDaemonV2 || agent._meta?.['cognition.ai/daemon'] === true,
         local_idle_gate: (isDaemonV2 || isStdioAcp) && typeof checkSessionIdle === 'function',
       };
-      settle(request, 'accepted', undefined, { kind: 'initialize_ack', rpc_id: request.id, wire_protocol_version: wireProtocolVersion, ...binding() });
+      settle(request, 'accepted', undefined, {
+        kind: 'initialize_ack',
+        rpc_id: request.id,
+        wire_protocol_version: wireProtocolVersion,
+        ...(daemonApiServerUrl ? { daemon_api_server_url: daemonApiServerUrl } : {}),
+        ...binding(),
+      });
     } });
     initializeRequest = issued.request;
     return start(issued);

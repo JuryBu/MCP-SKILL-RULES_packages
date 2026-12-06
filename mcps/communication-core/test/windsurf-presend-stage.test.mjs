@@ -1123,3 +1123,222 @@ test("WindsurfAcpTransport 注入同源只读 IDE 代理、WINDSURF_API_SERVER_U
     assert.equal(sqliteRaw.includes(secret), false, `sqlite must not leak ${secret}`);
   }
 });
+
+test("WindsurfAcpTransport 在运行中 daemon 与 state.vscdb 域名漂移时自动双向对齐重连，拒绝畸形 daemon URL、不吞真实 auth_rejected 且零泄漏", async t => {
+  const CODEIUM_URL = "https://server.codeium.com";
+  const SELF_SERVE_URL = "https://server.self-serve.windsurf.com";
+  const SECRET_KEY = "sk-synthetic-secret-token-should-never-leak";
+
+  // 0. buildWindsurfChildEnv omit/override 大小写无关覆盖
+  {
+    const omitted = buildWindsurfChildEnv({
+      parentEnv: { windsurf_api_server_url: SELF_SERVE_URL, KEEP: "yes" },
+      apiServerUrl: SELF_SERVE_URL,
+      omitApiServerUrl: true,
+    });
+    assert.equal(omitted.KEEP, "yes");
+    assert.equal(Object.keys(omitted).some(k => k.toUpperCase() === "WINDSURF_API_SERVER_URL"), false);
+
+    const overridden = buildWindsurfChildEnv({
+      parentEnv: { windsurf_api_server_url: CODEIUM_URL },
+      apiServerUrl: SELF_SERVE_URL,
+      overrideApiServerUrl: true,
+    });
+    assert.equal(overridden.WINDSURF_API_SERVER_URL, SELF_SERVE_URL);
+    assert.equal(Object.keys(overridden).filter(k => k.toUpperCase() === "WINDSURF_API_SERVER_URL").length, 1);
+  }
+
+  function makeDriftChild({ daemonUrl, advertisedDaemonUrl = daemonUrl, authError = null, spawnRecord }) {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.killed = false;
+    child.kill = () => {
+      if (!child.killed) {
+        child.killed = true;
+        queueMicrotask(() => {
+          child.stdout.end();
+          child.stderr.end();
+          child.emit("exit", 0);
+          child.emit("close", 0);
+        });
+      }
+    };
+    const requestedUrl = spawnRecord.envUrl ?? CODEIUM_URL;
+    const isMatched = requestedUrl === daemonUrl;
+    let buf = "";
+    child.stdin.on("data", chunk => {
+      buf += chunk.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const reply = payload => child.stdout.write(`${JSON.stringify(payload)}\n`);
+        if (msg.method === "initialize") {
+          spawnRecord.initMeta = msg.params?._meta ?? null;
+          if (!isMatched) {
+            child.stderr.write("devin acp: the daemon does not serve this client's API server; serving in-process\n");
+            reply({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentCapabilities: { loadSession: true },
+              },
+            });
+            continue;
+          }
+          reply({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: true, _meta: { "cognition.ai/daemon": true, "cognition.ai/midTurnPrompts": true } },
+              _meta: { "cognition.ai/daemon": { protocolVersion: 2, pid: 4820, apiServerUrl: advertisedDaemonUrl } },
+            },
+          });
+        } else if (msg.method === "authenticate") {
+          spawnRecord.authMeta = msg.params?._meta ?? null;
+          if (authError) {
+            reply({ jsonrpc: "2.0", id: msg.id, error: authError });
+            continue;
+          }
+          if (msg.params?._meta?.api_server_url !== daemonUrl) {
+            reply({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: {
+                code: -32603,
+                message: `Authentication failed: this login is for ${msg.params?._meta?.api_server_url}, and this connection uses ${daemonUrl}`,
+              },
+            });
+            continue;
+          }
+          reply({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else if (msg.method === "session/load") {
+          reply({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else if (msg.method === "session/prompt") {
+          reply({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        }
+      }
+    });
+    return child;
+  }
+
+  async function runDriftScenario({ label, stateUrl, daemonUrl, advertisedDaemonUrl = daemonUrl, authError = null, parentEnv = { PATH: process.env.PATH ?? "" } }) {
+    const env = createWsfEnv(t, { withSession: true, withAuth: true });
+    const stateDb = new DatabaseSync(path.join(env.userDataDir, "globalStorage", "state.vscdb"));
+    stateDb.prepare("UPDATE ItemTable SET value = ? WHERE key = 'windsurfAuthStatus'").run(
+      JSON.stringify({ apiKey: SECRET_KEY, apiServerUrl: stateUrl }),
+    );
+    stateDb.close();
+
+    const spawns = [];
+    const transport = new WindsurfAcpTransport({
+      appDataDir: env.root,
+      devinBinaryPath: env.binPath,
+      settleDelayMs: 0,
+      parentEnv,
+      spawnProcess: (_bin, args, opts) => {
+        const rec = { args: [...args], envUrl: opts.env.WINDSURF_API_SERVER_URL ?? null, initMeta: null, authMeta: null };
+        spawns.push(rec);
+        return makeDriftChild({ daemonUrl, advertisedDaemonUrl, authError, spawnRecord: rec });
+      },
+    });
+    const realExec = transport.execute;
+    transport.execute = async (file, args, options) => {
+      if (args[0] === "daemon" && args[1] === "status") {
+        return { stdout: "Daemon running (PID 4820), 2 session(s) loaded", stderr: "" };
+      }
+      return realExec(file, args, options);
+    };
+    t.after(() => transport.close());
+
+    const adapter = new WindsurfAcpDeliveryAdapter({
+      clientForTarget: (target, ctx) => transport.clientForTarget(target, ctx),
+      verifyPersistedDelivery: (target, ctx) => transport.verifyPersistedDelivery(target, ctx),
+    });
+    const { core, caller, target, sqlitePath } = makeCoreAndDeliver(t, adapter);
+    const sent = await core.sendMessage({ principal_id: "caller-p" }, {
+      caller,
+      origin: { kind: "agent_message", channel: "antigravity", source_ref: caller.conversation_id },
+      target: { machine_id: target.machine_id, host: target.host, surface: target.surface, conversation_id: target.conversation_id },
+      text: `drift scenario ${label}`,
+      dedupe_key: `wsf-drift-${label}`,
+    });
+    await core.drain();
+    const readBack = await core.getMessage({ principal_id: "caller-p" }, { caller, message_id: sent.message.message_id });
+    return { readBack, spawns, sqlitePath };
+  }
+
+  // 1. 正例 A（今日开发机切号）：state.vscdb=self-serve, daemon=codeium.com -> 自动省略冲突 URL 与 clientEnvironment 重连并按 daemon 域名鉴权成功
+  {
+    const { readBack, spawns, sqlitePath } = await runDriftScenario({
+      label: "forward",
+      stateUrl: SELF_SERVE_URL,
+      daemonUrl: CODEIUM_URL,
+    });
+    assert.equal(readBack.delivery.status, "accepted");
+    assert.equal(spawns.length, 2, "initial mismatch + 1 daemon-aligned reconnect");
+    assert.equal(spawns[0].envUrl, SELF_SERVE_URL);
+    assert.equal(spawns[0].initMeta?.["cognition.ai/clientEnvironment"]?.apiServerUrl, SELF_SERVE_URL);
+    assert.equal(spawns[1].envUrl, null, "reconnect must omit conflicting WINDSURF_API_SERVER_URL");
+    assert.equal(spawns[1].initMeta, null, "reconnect must omit conflicting clientEnvironment");
+    assert.deepEqual(spawns[1].authMeta, { api_key: SECRET_KEY, api_server_url: CODEIUM_URL });
+    const apiRaw = JSON.stringify(readBack);
+    const sqliteRaw = readFileSync(sqlitePath).toString("latin1");
+    for (const secret of [SECRET_KEY, CODEIUM_URL, SELF_SERVE_URL]) {
+      assert.equal(apiRaw.includes(secret), false, `api must not leak ${secret}`);
+      assert.equal(sqliteRaw.includes(secret), false, `sqlite must not leak ${secret}`);
+    }
+  }
+
+  // 2. 正例 B（反向切号）：state.vscdb=codeium.com, daemon=self-serve -> 自动切至 self-serve 域重连成功
+  {
+    const { readBack, spawns } = await runDriftScenario({
+      label: "reverse",
+      stateUrl: CODEIUM_URL,
+      daemonUrl: SELF_SERVE_URL,
+    });
+    assert.equal(readBack.delivery.status, "accepted");
+    assert.equal(spawns.length, 3, "initial + omit default + explicit self-serve");
+    assert.equal(spawns[2].envUrl, SELF_SERVE_URL);
+    assert.equal(spawns[2].initMeta, null);
+    assert.deepEqual(spawns[2].authMeta, { api_key: SECRET_KEY, api_server_url: SELF_SERVE_URL });
+  }
+
+  // 3. 反例 C：daemon 声明畸形 apiServerUrl（file://）时被忽略，安全回落至 state.vscdb 合法 URL
+  {
+    const { readBack, spawns } = await runDriftScenario({
+      label: "bad-daemon-url",
+      stateUrl: SELF_SERVE_URL,
+      daemonUrl: SELF_SERVE_URL,
+      advertisedDaemonUrl: "file:///C:/secret/evil",
+    });
+    assert.equal(readBack.delivery.status, "accepted");
+    assert.equal(spawns.length, 1);
+    assert.equal(spawns[0].authMeta.api_server_url, SELF_SERVE_URL);
+  }
+
+  // 4. 反例 D：对齐连上 daemon 后 authenticate 返回真实 auth_rejected -> 立即停止不继续盲试并保留精确脱敏诊断
+  {
+    const { readBack, spawns, sqlitePath } = await runDriftScenario({
+      label: "auth-rejected",
+      stateUrl: SELF_SERVE_URL,
+      daemonUrl: CODEIUM_URL,
+      authError: { code: -32603, message: "Authentication failed: API key rejected (raw-secret-999)" },
+    });
+    assert.equal(readBack.delivery.status, "prepared");
+    assert.equal(readBack.delivery.evidence.outcome, "busy");
+    assert.equal(readBack.delivery.evidence.evidence.pre_send_stage, "authenticate");
+    assert.equal(readBack.delivery.evidence.evidence.auth_error_category, "auth_rejected");
+    assert.equal(readBack.delivery.evidence.evidence.rpc_error_code, -32603);
+    assert.equal(spawns.length, 2, "must stop immediately after real authenticate rejection");
+    const sqliteRaw = readFileSync(sqlitePath).toString("latin1");
+    assert.equal(sqliteRaw.includes("raw-secret-999"), false);
+    assert.equal(sqliteRaw.includes(SECRET_KEY), false);
+  }
+});

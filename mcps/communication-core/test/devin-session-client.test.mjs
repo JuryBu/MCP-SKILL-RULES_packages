@@ -470,3 +470,49 @@ test('264137-byte synthetic native metadata fits frame headroom; larger than 2 M
     console.log('CORE_METADATA_BOUNDARY {"accepted_frame_bytes":264137,"rejected_frame_bytes":2097153}');
   } finally { target.client.close(); }
 });
+
+test('daemon v2 initialize exposes validated daemon_api_server_url only on initialize_ack without leaking into describe or deliver evidence', async () => {
+  const validDaemonUrl = 'https://server.codeium.com';
+  const target = harness();
+  try {
+    const initPromise = target.client.initialize();
+    await tick();
+    target.reply(target.wire[0], {
+      protocolVersion: 1,
+      agentCapabilities: { loadSession: true, _meta: { 'cognition.ai/daemon': true, 'cognition.ai/midTurnPrompts': true } },
+      _meta: { 'cognition.ai/daemon': { protocolVersion: 2, pid: 4820, apiServerUrl: validDaemonUrl } },
+    });
+    const initRes = await initPromise;
+    assert.equal(initRes.outcome, 'accepted');
+    assert.equal(initRes.evidence.daemon_api_server_url, validDaemonUrl);
+    assert.equal(JSON.stringify(target.client.describe()).includes(validDaemonUrl), false);
+    const attachPromise = target.client.attach();
+    await tick();
+    target.reply(target.wire[1], {});
+    const attachRes = await attachPromise;
+    assert.equal(attachRes.outcome, 'accepted');
+    assert.equal(JSON.stringify(attachRes).includes(validDaemonUrl), false);
+    const delivered = target.client.deliver(input('daemon-url-isolation'));
+    await tick();
+    target.reply(target.wire[2], { messageId: 'native-isolated' });
+    const receipt = await delivered;
+    assert.equal(receipt.outcome, 'accepted');
+    assert.equal(JSON.stringify(receipt).includes(validDaemonUrl), false);
+  } finally { target.client.close(); }
+
+  for (const badUrl of ['file:///etc/passwd', 'javascript:alert(1)', 'https://bad host/x', `https://example.com/${'a'.repeat(520)}`, 12345]) {
+    const badTarget = harness();
+    try {
+      const initPromise = badTarget.client.initialize();
+      await tick();
+      badTarget.reply(badTarget.wire[0], {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, _meta: { 'cognition.ai/daemon': true, 'cognition.ai/midTurnPrompts': true } },
+        _meta: { 'cognition.ai/daemon': { protocolVersion: 2, pid: 4820, apiServerUrl: badUrl } },
+      });
+      const initRes = await initPromise;
+      assert.equal(initRes.outcome, 'accepted');
+      assert.equal(Object.hasOwn(initRes.evidence, 'daemon_api_server_url'), false);
+    } finally { badTarget.client.close(); }
+  }
+});
