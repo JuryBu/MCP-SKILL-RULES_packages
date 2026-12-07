@@ -483,7 +483,7 @@ async function runMainFromCli() {
 
   // Lightweight throttled cloud-pool diagnostics in bridge.log for rapid WAN-flap forensics
   const lastErrLogAt = new Map();
-  bridge.pool.on("node_connected", ({ nodeId, endpoint }) => {
+  bridge.pool.on("node_connected", ({ nodeId, endpoint, promoted }) => {
     lastErrLogAt.delete(nodeId);
     console.error(
       JSON.stringify({
@@ -491,6 +491,7 @@ async function runMainFromCli() {
         ts: new Date().toISOString(),
         node_id: nodeId,
         port: endpoint?.port ?? null,
+        ...(promoted ? { promoted: true } : {}),
       })
     );
   });

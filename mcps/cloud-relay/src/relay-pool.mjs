@@ -30,6 +30,8 @@ const DEFAULT_RECONNECT_BASE_MS = 500;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
 const DEFAULT_PROBE_INTERVAL_MS = 60_000;
 const DEFAULT_WATCHDOG_INTERVAL_MS = 30_000;
+const DEFAULT_PRIMARY_PROMOTE_BASE_MS = 60_000;
+const DEFAULT_PRIMARY_PROMOTE_MAX_MS = 300_000;
 
 function makeId(prefix) {
   return `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
@@ -80,6 +82,8 @@ export class CloudRelayPool extends EventEmitter {
   #reconnectMaxMs;
   #probeIntervalMs;
   #watchdogIntervalMs;
+  #primaryPromoteBaseMs;
+  #primaryPromoteMaxMs;
   #watchdogTimer = null;
   #allowUnsignedBootstrap;
   #defaultCompression;
@@ -130,6 +134,12 @@ export class CloudRelayPool extends EventEmitter {
     this.#watchdogIntervalMs = options.watchdogIntervalMs !== undefined
       ? Number(options.watchdogIntervalMs)
       : DEFAULT_WATCHDOG_INTERVAL_MS;
+    this.#primaryPromoteBaseMs = options.primaryPromoteBaseMs !== undefined
+      ? Math.max(0, Number(options.primaryPromoteBaseMs))
+      : DEFAULT_PRIMARY_PROMOTE_BASE_MS;
+    this.#primaryPromoteMaxMs = options.primaryPromoteMaxMs !== undefined
+      ? Math.max(this.#primaryPromoteBaseMs, Number(options.primaryPromoteMaxMs))
+      : Math.max(this.#primaryPromoteBaseMs, DEFAULT_PRIMARY_PROMOTE_MAX_MS);
     this.#allowUnsignedBootstrap = Boolean(options.allowUnsignedBootstrap ?? false);
     this.#defaultCompression = options.defaultCompression ?? "lz4";
 
@@ -327,6 +337,12 @@ export class CloudRelayPool extends EventEmitter {
       if (!nextDesc || endpointSignature(nextDesc) !== entry.epSig) {
         this.#clearReconnectTimer(entry);
         this.#entries.delete(nodeId);
+        if (entry.probingConn) {
+          const pConn = entry.probingConn;
+          entry.probingConn = null;
+          pConn.removeAllListeners?.();
+          closePromises.push(pConn.close().catch(() => {}));
+        }
         if (entry.conn) {
           const retiringConn = entry.conn;
           if (retiringConn.pendingRequestCount > 0) {
@@ -373,6 +389,12 @@ export class CloudRelayPool extends EventEmitter {
         connecting: false,
         connectingStartedAtMs: 0,
         connectAttemptId: 0,
+        activeEndpoint: null,
+        activeEndpointIndex: 0,
+        probingPrimary: false,
+        probingConn: null,
+        primaryProbeFailures: 0,
+        nextPrimaryProbeAtMs: 0,
       };
       this.#entries.set(nodeId, entry);
       connectPromises.push(this.#connectEntry(nodeId, entry));
@@ -409,7 +431,21 @@ export class CloudRelayPool extends EventEmitter {
       if (this.#closed || !this.#started) return;
       const now = Date.now();
       for (const [nodeId, entry] of this.#entries.entries()) {
-        if (entry.conn?.isAuthenticated && entry.conn?.isConnected) continue;
+        if (entry.conn?.isAuthenticated && entry.conn?.isConnected) {
+          // If connected on a lower-priority fallback endpoint (e.g. :80 after a transient WAN flap),
+          // periodically probe higher-priority endpoints (e.g. :443 SNI) and Make-Before-Break promote!
+          if (
+            entry.activeEndpointIndex > 0 &&
+            !entry.connecting &&
+            !entry.probingPrimary &&
+            this.#primaryPromoteBaseMs > 0 &&
+            entry.nextPrimaryProbeAtMs > 0 &&
+            now >= entry.nextPrimaryProbeAtMs
+          ) {
+            void this.#probeAndPromotePrimary(nodeId, entry).catch(() => {});
+          }
+          continue;
+        }
         if (entry.connecting) {
           const epCount = Math.max(1, selectOrderedEndpoints(entry.desc).length);
           const maxStuckMs = Math.max(60_000, epCount * (this.#connectTimeoutMs + 5_000) + 30_000);
@@ -498,6 +534,12 @@ export class CloudRelayPool extends EventEmitter {
         throw createRelayError("NO_NODE_ENDPOINTS", `Node ${nodeId} has no valid endpoints`);
       }
 
+      const previousProbe = entry.probingConn;
+      if (previousProbe) {
+        entry.probingConn = null;
+        previousProbe.removeAllListeners?.();
+        await previousProbe.close().catch(() => {});
+      }
       const previousConn = entry.conn;
       if (previousConn) {
         entry.conn = null;
@@ -505,7 +547,8 @@ export class CloudRelayPool extends EventEmitter {
         await previousConn.close().catch(() => {});
       }
 
-      for (const ep of endpoints) {
+      for (let epIndex = 0; epIndex < endpoints.length; epIndex += 1) {
+        const ep = endpoints[epIndex];
         if (!isStillCurrentAttempt()) return null;
         const conn = new CloudNodeConnection({
           nodeId,
@@ -539,6 +582,13 @@ export class CloudRelayPool extends EventEmitter {
             return null;
           }
           entry.conn = conn;
+          entry.activeEndpoint = { host: ep.host, port: ep.port, servername: ep.servername ?? null };
+          entry.activeEndpointIndex = epIndex;
+          entry.primaryProbeFailures = 0;
+          entry.nextPrimaryProbeAtMs =
+            epIndex > 0 && this.#primaryPromoteBaseMs > 0
+              ? Date.now() + this.#computePrimaryProbeDelayMs(0)
+              : 0;
           this.#bindConnectionEvents(nodeId, entry, conn);
           entry.failures = 0;
           entry.lastErrorCode = null;
@@ -603,6 +653,186 @@ export class CloudRelayPool extends EventEmitter {
       minDelayMs: isCertPinError ? this.#reconnectMaxMs : 0,
     });
     throw lastErr;
+  }
+
+  #computePrimaryProbeDelayMs(failures, { minDelayMs = 0 } = {}) {
+    if (this.#primaryPromoteBaseMs <= 0) return 0;
+    const exp = Math.min(Math.max(0, Number(failures) || 0), 4);
+    const base = Math.max(
+      Math.max(0, Number(minDelayMs) || 0),
+      Math.min(this.#primaryPromoteMaxMs, this.#primaryPromoteBaseMs * (2 ** exp))
+    );
+    const jitterCap = this.#primaryPromoteBaseMs >= 1_000 ? Math.min(5_000, Math.floor(base * 0.1)) : 0;
+    const jitter = jitterCap > 0 ? Math.floor(Math.random() * jitterCap) : 0;
+    return base + jitter;
+  }
+
+  /**
+   * Make-Before-Break background probe that promotes a node currently stuck on a fallback
+   * endpoint (e.g. TCP :80) back to its preferred higher-priority endpoint (e.g. TCP :443 SNI)
+   * without dropping the healthy fallback connection if the probe fails.
+   */
+  async #probeAndPromotePrimary(nodeId, entry) {
+    if (this.#closed || !this.#started || this.#entries.get(nodeId) !== entry) return false;
+    if (entry.connecting || entry.probingPrimary || entry.activeEndpointIndex <= 0) return false;
+    const baseConn = entry.conn;
+    if (!baseConn?.isAuthenticated || !baseConn?.isConnected) return false;
+
+    const endpoints = selectOrderedEndpoints(entry.desc);
+    const betterCount = Math.min(entry.activeEndpointIndex, endpoints.length);
+    if (betterCount <= 0) {
+      entry.nextPrimaryProbeAtMs = 0;
+      return false;
+    }
+
+    const attemptId = entry.connectAttemptId;
+    const fromEndpoint = entry.activeEndpoint ? { ...entry.activeEndpoint } : null;
+    entry.probingPrimary = true;
+    let sawCertPinErr = false;
+
+    try {
+      for (let idx = 0; idx < betterCount; idx += 1) {
+        if (
+          this.#closed ||
+          !this.#started ||
+          this.#entries.get(nodeId) !== entry ||
+          entry.connectAttemptId !== attemptId ||
+          entry.conn !== baseConn
+        ) {
+          return false;
+        }
+        const ep = endpoints[idx];
+        const probeConn = new CloudNodeConnection({
+          nodeId,
+          host: ep.host,
+          port: ep.port,
+          highBandwidth: Boolean(ep.high_bandwidth),
+          priority: Number(entry.desc.priority ?? 100),
+          expectedCertSha256: entry.desc.cert_sha256,
+          servername: ep.servername ?? null,
+          alpnProtocols: ep.alpn_protocols ?? ep.alpn ?? null,
+          clusterSecret: this.#clusterSecret,
+          peerId: this.#peerId,
+          machineId: this.#machineId,
+          role: this.#role,
+          subscribedEntities: this.#subscribedEntities,
+          accessTokens: this.#accessTokens,
+          knownEpoch: this.epoch,
+          initialState: entry.desc.state,
+          ringStore: this.#ringStore,
+          autoRangeSync: this.#autoRangeSync,
+          connectTimeoutMs: this.#connectTimeoutMs,
+          pingIntervalMs: this.#pingIntervalMs,
+          ...(this.#pingTimeoutMs !== undefined ? { pingTimeoutMs: this.#pingTimeoutMs } : {}),
+        });
+        entry.probingConn = probeConn;
+
+        try {
+          const authOk = await probeConn.connect({ deferAutoRangeSync: true });
+          if (entry.probingConn === probeConn) entry.probingConn = null;
+          if (
+            this.#closed ||
+            !this.#started ||
+            this.#entries.get(nodeId) !== entry ||
+            entry.connectAttemptId !== attemptId ||
+            entry.conn !== baseConn ||
+            !probeConn.isAuthenticated ||
+            !probeConn.isConnected
+          ) {
+            probeConn.removeAllListeners?.();
+            await probeConn.close().catch(() => {});
+            return false;
+          }
+
+          // Atomic Make-Before-Break swap: detach old fallback listeners first so draining it never fires disconnected!
+          baseConn.removeAllListeners?.();
+          const toEndpoint = { host: ep.host, port: ep.port, servername: ep.servername ?? null };
+          entry.conn = probeConn;
+          entry.activeEndpoint = toEndpoint;
+          entry.activeEndpointIndex = idx;
+          entry.primaryProbeFailures = 0;
+          entry.nextPrimaryProbeAtMs =
+            idx > 0 && this.#primaryPromoteBaseMs > 0
+              ? Date.now() + this.#computePrimaryProbeDelayMs(0)
+              : 0;
+          entry.lastErrorCode = null;
+          entry.lastErrorMessage = null;
+          this.#bindConnectionEvents(nodeId, entry, probeConn);
+
+          // Gracefully retire previous fallback connection without dropping any in-flight requests
+          if (baseConn.pendingRequestCount > 0) {
+            this.#retiringConnections.add(baseConn);
+            baseConn.drainAndClose({ graceMs: 3_000 }).catch(() => {}).finally(() => {
+              this.#retiringConnections.delete(baseConn);
+            });
+          } else {
+            void baseConn.close().catch(() => {});
+          }
+
+          if (authOk?.manifest) {
+            const remoteEpoch = Number(authOk.manifest.epoch ?? 0);
+            if (this.#manifest && this.epoch > remoteEpoch && verifyClusterManifest(this.#clusterSecret, this.#manifest)) {
+              await probeConn.sendAdminControl("sync_manifest", { manifest: this.#manifest }, { timeoutMs: 5_000 }).catch(() => {});
+            } else {
+              await this.applyManifest(authOk.manifest);
+            }
+          }
+          if (this.#autoRangeSync && !this.#closed && this.#entries.get(nodeId) === entry && entry.conn === probeConn) {
+            probeConn.startBackgroundRangeSync();
+          }
+
+          this.emit("node_endpoint_promoted", {
+            nodeId,
+            fromEndpoint,
+            toEndpoint,
+            authOk,
+          });
+          this.emit("node_connected", {
+            nodeId,
+            authOk,
+            endpoint: toEndpoint,
+            promoted: true,
+          });
+          return true;
+        } catch (err) {
+          if (entry.probingConn === probeConn) entry.probingConn = null;
+          probeConn.removeAllListeners?.();
+          await probeConn.close().catch(() => {});
+          if (err?.code === "CERT_PIN_MISMATCH" || err?.code === "CERT_PIN_MISSING") {
+            sawCertPinErr = true;
+            this.emit("security_warning", {
+              code: err.code,
+              nodeId,
+              endpoint: { host: ep.host, port: ep.port, servername: ep.servername ?? null },
+              message: err.message,
+            });
+          }
+        }
+      }
+
+      if (
+        !this.#closed &&
+        this.#entries.get(nodeId) === entry &&
+        entry.conn === baseConn &&
+        entry.activeEndpointIndex > 0
+      ) {
+        entry.primaryProbeFailures += 1;
+        entry.nextPrimaryProbeAtMs =
+          Date.now() +
+          this.#computePrimaryProbeDelayMs(entry.primaryProbeFailures, {
+            minDelayMs: sawCertPinErr ? this.#primaryPromoteMaxMs : 0,
+          });
+      }
+      return false;
+    } finally {
+      entry.probingPrimary = false;
+      if (entry.probingConn) {
+        const leftover = entry.probingConn;
+        entry.probingConn = null;
+        leftover.removeAllListeners?.();
+        void leftover.close().catch(() => {});
+      }
+    }
   }
 
   #bindConnectionEvents(nodeId, entry, conn) {
@@ -1735,6 +1965,9 @@ export class CloudRelayPool extends EventEmitter {
         last_failure_at_ms: entry.lastFailureAtMs || null,
         last_error_code: entry.lastErrorCode ?? null,
         last_error_message: entry.lastErrorMessage ?? null,
+        on_fallback_endpoint: entry.activeEndpointIndex > 0,
+        probing_primary: Boolean(entry.probingPrimary),
+        next_primary_probe_at_ms: entry.nextPrimaryProbeAtMs || null,
       });
     }
     const ringStats = this.#ringStore.getStats();
@@ -1765,6 +1998,12 @@ export class CloudRelayPool extends EventEmitter {
       const closePromises = [];
       for (const [nodeId, entry] of this.#entries.entries()) {
         this.#clearReconnectTimer(entry);
+        if (entry.probingConn) {
+          const pConn = entry.probingConn;
+          entry.probingConn = null;
+          pConn.removeAllListeners?.();
+          closePromises.push(pConn.close().catch(() => {}));
+        }
         if (entry.conn) {
           closePromises.push(entry.conn.close().catch(() => {}));
         }

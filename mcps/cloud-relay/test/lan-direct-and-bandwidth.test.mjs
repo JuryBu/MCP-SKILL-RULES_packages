@@ -1022,3 +1022,140 @@ test("Transient CERT_PIN_MISMATCH never permanently wedges reconnects: rejects b
     await rogueNode.close();
   }
 });
+
+test("Fallback endpoint (:80) automatically Make-Before-Break promotes back to primary (:443 SNI) once recovered, with zero disconnect gap", async () => {
+  const sharedCert = generateSelfSignedCert("node-promote");
+  const primaryReal = await startMockCloudNode({
+    nodeId: "node-promote",
+    cert: sharedCert,
+    requiredSni: "catrelay-v1.internal",
+  });
+  const fallbackReal = await startMockCloudNode({
+    nodeId: "node-promote",
+    cert: sharedCert,
+  });
+  const roguePrimary = await startMockCloudNode({ nodeId: "node-promote" });
+  const sharedSha256 = primaryReal.certSha256;
+  assert.notEqual(sharedSha256, roguePrimary.certSha256);
+
+  // TCP proxy standing in for primary :443 endpoint: initially hijacked (rogue cert), later recovers to primaryReal!
+  let primaryHijacked = true;
+  const proxySockets = new Set();
+  const primaryProxy = net.createServer((clientSock) => {
+    const upstream = net.connect({
+      host: "127.0.0.1",
+      port: primaryHijacked ? roguePrimary.port : primaryReal.port,
+    });
+    proxySockets.add(clientSock);
+    proxySockets.add(upstream);
+    const cleanup = () => {
+      proxySockets.delete(clientSock);
+      proxySockets.delete(upstream);
+      clientSock.destroy();
+      upstream.destroy();
+    };
+    clientSock.on("error", cleanup);
+    upstream.on("error", cleanup);
+    clientSock.on("close", cleanup);
+    upstream.on("close", cleanup);
+    clientSock.pipe(upstream);
+    upstream.pipe(clientSock);
+  });
+  await new Promise((resolve) => primaryProxy.listen(0, "127.0.0.1", resolve));
+  const primaryPort = primaryProxy.address().port;
+
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: "node-promote",
+        state: "ACTIVE",
+        priority: 100,
+        cert_sha256: sharedSha256,
+        endpoints: [
+          { host: "127.0.0.1", port: fallbackReal.port, high_bandwidth: false },
+        ],
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  const pool = new CloudRelayPool({
+    clusterSecret: CLUSTER_SECRET,
+    peerId: "M_promote_dev",
+    machineId: "development",
+    subscribedEntities: ["M_promote_dev"],
+    initialManifest: manifest,
+    endpointOverrides: [
+      {
+        node_id: "node-promote",
+        cert_sha256: sharedSha256,
+        endpoints: [
+          { host: "127.0.0.1", port: primaryPort, servername: "catrelay-v1.internal", high_bandwidth: true },
+          { host: "127.0.0.1", port: fallbackReal.port, high_bandwidth: false },
+        ],
+      },
+    ],
+    autoRangeSync: false,
+    connectTimeoutMs: 1_500,
+    watchdogIntervalMs: 40,
+    primaryPromoteBaseMs: 80,
+    primaryPromoteMaxMs: 160,
+  });
+
+  try {
+    const promotedEvents = [];
+    const disconnectedEvents = [];
+    const warnings = [];
+    pool.on("node_endpoint_promoted", (ev) => promotedEvents.push(ev));
+    pool.on("node_disconnected", (ev) => disconnectedEvents.push(ev));
+    pool.on("security_warning", (w) => warnings.push(w));
+
+    // 1. Starts during WAN flap: primary fails CERT_PIN_MISMATCH -> immediately connects to fallback (:80)!
+    await pool.start({ waitForAll: true, timeoutMs: 3_000 });
+    const fbStatus = pool.getPoolStatus().nodes.find((n) => n.node_id === "node-promote");
+    assert.equal(fbStatus.authenticated, true);
+    assert.equal(fbStatus.port, fallbackReal.port);
+    assert.equal(fbStatus.on_fallback_endpoint, true);
+    assert.ok(fbStatus.next_primary_probe_at_ms > 0);
+    assert.ok(warnings.length >= 1);
+
+    // 2. While primary is STILL hijacked, background probe fails conservatively WITHOUT dropping healthy fallback!
+    const warningsAfterConnect = warnings.length;
+    await waitFor(() => warnings.length > warningsAfterConnect, 2_000);
+    const stillHealthy = pool.getPoolStatus().nodes.find((n) => n.node_id === "node-promote");
+    assert.equal(stillHealthy.authenticated, true);
+    assert.equal(stillHealthy.port, fallbackReal.port);
+    assert.equal(stillHealthy.failures, 0, "Failed primary promotion probe must never penalize healthy fallback connection");
+    assert.equal(disconnectedEvents.length, 0);
+
+    // 3. WAN recovers: primary returns real pinned cert -> pool automatically Make-Before-Break promotes back to primary!
+    primaryHijacked = false;
+    await waitFor(() => {
+      const cur = pool.getPoolStatus().nodes.find((n) => n.node_id === "node-promote");
+      return cur && cur.authenticated && cur.port === primaryPort;
+    }, 3_000);
+
+    const promotedStatus = pool.getPoolStatus().nodes.find((n) => n.node_id === "node-promote");
+    assert.equal(promotedStatus.port, primaryPort);
+    assert.equal(promotedStatus.on_fallback_endpoint, false);
+    assert.equal(promotedStatus.next_primary_probe_at_ms, null);
+    assert.equal(promotedEvents.length, 1);
+    assert.equal(promotedEvents[0].fromEndpoint.port, fallbackReal.port);
+    assert.equal(promotedEvents[0].toEndpoint.port, primaryPort);
+    assert.equal(disconnectedEvents.length, 0, "Make-Before-Break promotion must produce zero node_disconnected events");
+
+    // Verify new primary connection is live & responsive
+    const pong = await pool.getConnection("node-promote").ping({ timeoutMs: 1_000 });
+    assert.ok(pong.rttMs >= 0);
+  } finally {
+    await pool.close();
+    for (const s of [...proxySockets]) s.destroy();
+    await new Promise((r) => primaryProxy.close(() => r()));
+    await primaryReal.close();
+    await fallbackReal.close();
+    await roguePrimary.close();
+  }
+});
