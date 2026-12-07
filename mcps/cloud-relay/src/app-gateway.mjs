@@ -645,6 +645,9 @@ export class LocalAppGateway {
     if (upperMethod === "GET" && pathname === "/api/v1/remote/devices") {
       return await this.#remoteControl.handleGetDevices({ getParam });
     }
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/session/warmup") {
+      return await this.#remoteControl.handleSessionWarmup({ body });
+    }
     if (upperMethod === "POST" && pathname === "/api/v1/remote/session/prepare") {
       return await this.#remoteControl.handleSessionPrepare({ body });
     }

@@ -311,6 +311,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/storage/clear-cache" ||
       pathname === "/api/v1/files/import-bundle" ||
       pathname === "/api/v1/diagnostics/client-logs" ||
+      pathname === "/api/v1/remote/session/warmup" ||
       pathname === "/api/v1/remote/session/prepare" ||
       pathname === "/api/v1/remote/session/stop" ||
       pathname === "/api/v1/remote/clipboard" ||

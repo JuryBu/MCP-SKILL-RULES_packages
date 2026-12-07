@@ -337,6 +337,7 @@ test("Stage 4 Control-Plane Integration: CatLinkRemoteControl spawns isolated re
     initialManifest: manifest,
     subscribedEntities: [CATLINK_OWNER_ENTITY],
   });
+  let stopCalls = 0;
   const fakeHost = {
     apolloPorts: {
       https: 47984,
@@ -358,7 +359,7 @@ test("Stage 4 Control-Plane Integration: CatLinkRemoteControl spawns isolated re
     async ensureApolloRunning() { return { installed: true, running: true, http_ready: true, web_ready: true, ports: this.apolloPorts }; },
     async readClipboardText() { return ""; },
     async writeClipboardText() {},
-    async stopApollo() { return { stopped: true, via: "mock" }; },
+    async stopApollo() { stopCalls += 1; return { stopped: true, via: "mock" }; },
     close() {},
   };
   const gateway = new LocalAppGateway({
@@ -373,10 +374,14 @@ test("Stage 4 Control-Plane Integration: CatLinkRemoteControl spawns isolated re
       remote_relay_sni: "catremote-v1.internal",
       remote_relay_certs: { "relay-node-a": relay.certSha256 },
       remote_relay_ports: { "relay-node-a": relay.port },
+      idle_shutdown_sec: 0,
+      session_max_idle_ms: 15_000,
+      tunnel_exit_grace_ms: 250,
     },
   });
 
   let clientTunnel = null;
+  let clientTunnel2 = null;
   try {
     await gateway.start();
     const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
@@ -435,8 +440,45 @@ test("Stage 4 Control-Plane Integration: CatLinkRemoteControl spawns isolated re
       clientClosed,
       new Promise((_, reject) => setTimeout(() => reject(new Error("Subprocess tunnel not torn down on stop()")), 2000)),
     ]);
+
+    // Clear the first badNodePrep session so only the next tunnel session exists, then verify auto-reclaim after tunnel exit!
+    await fetch(`${gateway.baseUrl}/api/v1/remote/session/stop`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ immediate: true }),
+    });
+    const stopsBeforeDrop = stopCalls;
+
+    const prep2 = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ transport: "relay", relay_node_id: "relay-node-a" }),
+      })
+    ).json();
+    assert.equal(prep2.data.relay_tunnel.spawned, true);
+
+    clientTunnel2 = new RemoteTunnelClient({
+      host: "127.0.0.1",
+      port: relay.port,
+      sni: "catremote-v1.internal",
+      certSha256: relay.certSha256,
+      ticket: prep2.data.ticket,
+      tcpMappings: [{ localPort: 0, targetPort: customHttpPort }],
+    });
+    const started2 = await clientTunnel2.start();
+    assert.equal(started2.reply.paired, true);
+
+    // Abruptly close mobile client WITHOUT calling /session/stop -> host tunnel exits -> session auto-reclaims after tunnel_exit_grace_ms!
+    clientTunnel2.close();
+    const deadline = Date.now() + 2500;
+    while (stopCalls === stopsBeforeDrop && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(stopCalls > stopsBeforeDrop, "Host must auto-reclaim session & stop Apollo after 443 tunnel exits without reconnect");
   } finally {
     clientTunnel?.close();
+    clientTunnel2?.close();
     await gateway.close().catch(() => {});
     await pool.close().catch(() => {});
     ringStore.close();

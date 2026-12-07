@@ -243,6 +243,7 @@ export class RemoteHostAdapter {
   #inflightClipRead = null;
   #inflightApolloStart = null;
   #inflightApolloStop = null;
+  #inflightApolloLogin = null;
   #clipWatcherChild = null;
   #focusProbe = new WindowsInputFocusProbe();
   #closed = false;
@@ -730,7 +731,7 @@ while ($true) {
     this.#focusProbe.warmup();
   }
 
-  async queryInputFocus() {
+  async queryInputFocus(options = {}) {
     if (this.#closed) {
       return {
         editable: false,
@@ -739,10 +740,13 @@ while ($true) {
         reason: "adapter_closed",
         has_caret: false,
         caret_blinking: false,
+        pointer_in_focus_rect: null,
+        point_editable: null,
+        focus_rect: null,
         elapsed_ms: 0,
       };
     }
-    return await this.#focusProbe.query();
+    return await this.#focusProbe.query(options);
   }
 
   stopInputFocusProbe() {
@@ -812,8 +816,8 @@ while ($true) {
   async getApolloStatus() {
     const installed = this.isApolloInstalled();
     const [httpUp, webUp] = await Promise.all([
-      isTcpPortOpen("127.0.0.1", this.#apolloPorts.http, 400),
-      isTcpPortOpen("127.0.0.1", this.#apolloPorts.web, 400),
+      isTcpPortOpen("127.0.0.1", this.#apolloPorts.http, 200),
+      isTcpPortOpen("127.0.0.1", this.#apolloPorts.web, 200),
     ]);
     return {
       installed,
@@ -826,21 +830,29 @@ while ($true) {
 
   async #loginApolloCookie() {
     if (!this.#apolloUsername && !this.#apolloPassword) return { ok: false, fallbackBasic: false };
-    const res = await requestLoopbackHttpsJson(`${this.#apolloApiUrl}/api/login`, {
-      method: "POST",
-      bodyObj: { username: this.#apolloUsername, password: this.#apolloPassword },
-      timeoutMs: 4_000,
-    });
-    if (res.status === 404 || res.status === 405) {
-      // Legacy Sunshine without /api/login -> fall back to HTTP Basic Auth
-      return { ok: false, fallbackBasic: true };
-    }
-    const cookie = extractCookieHeader(res.headers["set-cookie"]);
-    if (res.status >= 200 && res.status < 300 && cookie) {
-      this.#apolloCookie = cookie;
-      return { ok: true, fallbackBasic: false };
-    }
-    return { ok: false, fallbackBasic: false, status: res.status };
+    if (this.#inflightApolloLogin) return await this.#inflightApolloLogin;
+    this.#inflightApolloLogin = (async () => {
+      try {
+        const res = await requestLoopbackHttpsJson(`${this.#apolloApiUrl}/api/login`, {
+          method: "POST",
+          bodyObj: { username: this.#apolloUsername, password: this.#apolloPassword },
+          timeoutMs: 4_000,
+        });
+        if (res.status === 404 || res.status === 405) {
+          // Legacy Sunshine without /api/login -> fall back to HTTP Basic Auth
+          return { ok: false, fallbackBasic: true };
+        }
+        const cookie = extractCookieHeader(res.headers["set-cookie"]);
+        if (res.status >= 200 && res.status < 300 && cookie) {
+          this.#apolloCookie = cookie;
+          return { ok: true, fallbackBasic: false };
+        }
+        return { ok: false, fallbackBasic: false, status: res.status };
+      } finally {
+        this.#inflightApolloLogin = null;
+      }
+    })();
+    return await this.#inflightApolloLogin;
   }
 
   /**
@@ -983,7 +995,7 @@ while ($true) {
 
         const deadline = Date.now() + this.#startupWaitMs;
         while (!this.#closed && !spawnErr && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 250));
+          await new Promise((r) => setTimeout(r, 80));
           if (spawnErr) break;
           const cur = await this.getApolloStatus();
           if (cur.http_ready && cur.web_ready) {

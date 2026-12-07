@@ -4,6 +4,7 @@ import readline from "node:readline";
 const DEFAULT_IDLE_EXIT_MS = 90_000;
 const DEFAULT_WARM_TIMEOUT_MS = 450;
 const DEFAULT_COLD_TIMEOUT_MS = 2_500;
+const DEFAULT_POINTER_TOLERANCE_PX = 12;
 const MAX_CONSECUTIVE_CRASHES = 3;
 const CRASH_COOLDOWN_MS = 5_000;
 
@@ -106,8 +107,12 @@ const EDITABLE_ARIA_ROLES = new Set(["textbox", "searchbox"]);
 
 const FOCUS_PROBE_CSHARP = String.raw`
 using System;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+
+[StructLayout(LayoutKind.Sequential)]
+public struct CatLinkPoint { public int X; public int Y; }
 
 [ComImport, Guid("B32A92B5-BC25-4078-9C08-D7EE95C48E03"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface ICatLinkUiaCacheRequest {
@@ -140,11 +145,11 @@ public interface ICatLinkUia {
   int CompareRuntimeIds(IntPtr runtimeId1, IntPtr runtimeId2);
   ICatLinkUiaElement GetRootElement();
   ICatLinkUiaElement ElementFromHandle(IntPtr hwnd);
-  ICatLinkUiaElement ElementFromPoint(long pt);
+  ICatLinkUiaElement ElementFromPoint(CatLinkPoint pt);
   ICatLinkUiaElement GetFocusedElement();
   ICatLinkUiaElement GetRootElementBuildCache(ICatLinkUiaCacheRequest cacheRequest);
   ICatLinkUiaElement ElementFromHandleBuildCache(IntPtr hwnd, ICatLinkUiaCacheRequest cacheRequest);
-  ICatLinkUiaElement ElementFromPointBuildCache(long pt, ICatLinkUiaCacheRequest cacheRequest);
+  ICatLinkUiaElement ElementFromPointBuildCache(CatLinkPoint pt, ICatLinkUiaCacheRequest cacheRequest);
   ICatLinkUiaElement GetFocusedElementBuildCache(ICatLinkUiaCacheRequest cacheRequest);
   IntPtr CreateTreeWalker(IntPtr pCondition);
   IntPtr ControlViewWalker { get; }
@@ -161,11 +166,9 @@ public class CatLinkCUIAutomation8 {}
 
 public static class CatLinkInputFocusProbe {
   [StructLayout(LayoutKind.Sequential)]
-  public struct POINT { public int X; public int Y; }
-  [StructLayout(LayoutKind.Sequential)]
   public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
   [StructLayout(LayoutKind.Sequential)]
-  public struct CURSORINFO { public int cbSize; public int flags; public IntPtr hCursor; public POINT ptScreenPos; }
+  public struct CURSORINFO { public int cbSize; public int flags; public IntPtr hCursor; public CatLinkPoint ptScreenPos; }
   [StructLayout(LayoutKind.Sequential)]
   public struct GUITHREADINFO {
     public int cbSize; public int flags; public IntPtr hwndActive; public IntPtr hwndFocus;
@@ -173,6 +176,8 @@ public static class CatLinkInputFocusProbe {
     public IntPtr hwndCaret; public RECT rcCaret;
   }
 
+  [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CURSORINFO pci);
   [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr hInstance, int lpCursorName);
   [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
@@ -190,6 +195,7 @@ public static class CatLinkInputFocusProbe {
   static ICatLinkUia _uia;
   static ICatLinkUiaCacheRequest _req;
 
+  const int PID_BoundingRectangle = 30001;
   const int PID_ControlType = 30003;
   const int PID_IsKeyboardFocusable = 30009;
   const int PID_IsEnabled = 30010;
@@ -203,12 +209,35 @@ public static class CatLinkInputFocusProbe {
   const int PID_AriaRole = 30101;
   const int PID_IsTextEditPatternAvailable = 30149;
 
+  struct UiaSnapshot {
+    public bool ok;
+    public int ct;
+    public bool en;
+    public bool pw;
+    public bool kb;
+    public bool hasVal;
+    public bool valRo;
+    public bool hasTxt;
+    public bool hasTxtEdit;
+    public int legState;
+    public string uiaClass;
+    public string fw;
+    public string aria;
+    public double[] rect;
+  }
+
   public static void Init() {
+    // Align GetCursorInfo().ptScreenPos and UIA BoundingRectangle strictly in physical pixels
+    try {
+      if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) { SetProcessDPIAware(); }
+    } catch {
+      try { SetProcessDPIAware(); } catch {}
+    }
     try {
       _uia = (ICatLinkUia)(new CatLinkCUIAutomation8());
       _req = _uia.CreateCacheRequest();
       int[] pids = new int[] {
-        PID_ControlType, PID_IsKeyboardFocusable, PID_IsEnabled, PID_ClassName,
+        PID_BoundingRectangle, PID_ControlType, PID_IsKeyboardFocusable, PID_IsEnabled, PID_ClassName,
         PID_IsPassword, PID_FrameworkId, PID_IsTextPatternAvailable, PID_IsValuePatternAvailable,
         PID_ValueIsReadOnly, PID_LegacyState, PID_AriaRole, PID_IsTextEditPatternAvailable
       };
@@ -245,6 +274,46 @@ public static class CatLinkInputFocusProbe {
     try { v = el.GetCachedPropertyValue(pid); return v as string ?? ""; }
     catch { return ""; }
     finally { ReleaseIfCom(v); }
+  }
+
+  static double[] ReadRect(ICatLinkUiaElement el) {
+    object v = null;
+    try {
+      v = el.GetCachedPropertyValue(PID_BoundingRectangle);
+      double[] arr = v as double[];
+      if (arr != null && arr.Length == 4) {
+        for (int i = 0; i < 4; i++) {
+          if (double.IsNaN(arr[i]) || double.IsInfinity(arr[i])) return null;
+        }
+        return arr;
+      }
+      return null;
+    } catch { return null; }
+    finally { ReleaseIfCom(v); }
+  }
+
+  static UiaSnapshot ExtractSnapshot(ICatLinkUiaElement el) {
+    var snap = new UiaSnapshot();
+    snap.valRo = true;
+    snap.uiaClass = "";
+    snap.fw = "";
+    snap.aria = "";
+    if (el == null) return snap;
+    snap.ok = true;
+    snap.ct = ReadInt(el, PID_ControlType, 0);
+    snap.en = ReadBool(el, PID_IsEnabled, true);
+    snap.pw = ReadBool(el, PID_IsPassword, false);
+    snap.kb = ReadBool(el, PID_IsKeyboardFocusable, false);
+    snap.uiaClass = ReadStr(el, PID_ClassName);
+    snap.fw = ReadStr(el, PID_FrameworkId);
+    snap.hasVal = ReadBool(el, PID_IsValuePatternAvailable, false);
+    snap.valRo = ReadBool(el, PID_ValueIsReadOnly, true);
+    snap.hasTxt = ReadBool(el, PID_IsTextPatternAvailable, false);
+    snap.hasTxtEdit = ReadBool(el, PID_IsTextEditPatternAvailable, false);
+    snap.legState = ReadInt(el, PID_LegacyState, 0);
+    snap.aria = ReadStr(el, PID_AriaRole);
+    snap.rect = ReadRect(el);
+    return snap;
   }
 
   static string GetWinClass(IntPtr hwnd) {
@@ -293,11 +362,21 @@ public static class CatLinkInputFocusProbe {
     return sb.ToString();
   }
 
+  static string FormatRect(double[] r) {
+    if (r == null || r.Length != 4) return "null";
+    return string.Format(
+      CultureInfo.InvariantCulture,
+      "{{\"left\":{0},\"top\":{1},\"width\":{2},\"height\":{3}}}",
+      Math.Round(r[0]), Math.Round(r[1]), Math.Round(r[2]), Math.Round(r[3])
+    );
+  }
+
   public static string ProbeJson() {
     string cursorKind = "other";
     var ci = new CURSORINFO();
     ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
-    if (GetCursorInfo(ref ci) && (ci.flags & 1) != 0) {
+    bool hasCi = GetCursorInfo(ref ci);
+    if (hasCi && (ci.flags & 1) != 0) {
       if (ci.hCursor == H_IBEAM) cursorKind = "ibeam";
       else if (ci.hCursor == H_ARROW) cursorKind = "arrow";
     }
@@ -320,40 +399,42 @@ public static class CatLinkInputFocusProbe {
       fgProc = GetProcBaseName(pid);
     }
 
-    bool uiaOk = false;
-    int ct = 0; bool en = false; bool pw = false; bool kb = false;
-    bool hasVal = false; bool valRo = true; bool hasTxt = false; bool hasTxtEdit = false;
-    int legState = 0;
-    string uiaClass = "", fw = "", aria = "";
+    var focusSnap = new UiaSnapshot();
+    focusSnap.valRo = true;
+    var pointSnap = new UiaSnapshot();
+    pointSnap.valRo = true;
 
     if (_uia != null && _req != null) {
-      ICatLinkUiaElement el = null;
+      ICatLinkUiaElement fEl = null;
       try {
-        el = _uia.GetFocusedElementBuildCache(_req);
-        if (el != null) {
-          uiaOk = true;
-          ct = ReadInt(el, PID_ControlType, 0);
-          en = ReadBool(el, PID_IsEnabled, true);
-          pw = ReadBool(el, PID_IsPassword, false);
-          kb = ReadBool(el, PID_IsKeyboardFocusable, false);
-          uiaClass = ReadStr(el, PID_ClassName);
-          fw = ReadStr(el, PID_FrameworkId);
-          hasVal = ReadBool(el, PID_IsValuePatternAvailable, false);
-          valRo = ReadBool(el, PID_ValueIsReadOnly, true);
-          hasTxt = ReadBool(el, PID_IsTextPatternAvailable, false);
-          hasTxtEdit = ReadBool(el, PID_IsTextEditPatternAvailable, false);
-          legState = ReadInt(el, PID_LegacyState, 0);
-          aria = ReadStr(el, PID_AriaRole);
-        }
+        fEl = _uia.GetFocusedElementBuildCache(_req);
+        if (fEl != null) focusSnap = ExtractSnapshot(fEl);
       } catch {
-        uiaOk = false;
+        focusSnap.ok = false;
       } finally {
-        ReleaseIfCom(el);
+        ReleaseIfCom(fEl);
+      }
+
+      if (hasCi) {
+        ICatLinkUiaElement pEl = null;
+        try {
+          pEl = _uia.ElementFromPointBuildCache(ci.ptScreenPos, _req);
+          if (pEl != null) pointSnap = ExtractSnapshot(pEl);
+        } catch {
+          pointSnap.ok = false;
+        } finally {
+          ReleaseIfCom(pEl);
+        }
       }
     }
 
+    string ptrJson = hasCi
+      ? ("{\"x\":" + ci.ptScreenPos.X + ",\"y\":" + ci.ptScreenPos.Y + "}")
+      : "null";
+
     return "{"
       + "\"cursor_kind\":\"" + cursorKind + "\","
+      + "\"pointer_pos\":" + ptrJson + ","
       + "\"has_caret\":" + (hasCaret ? "true" : "false") + ","
       + "\"caret_blinking\":" + (caretBlinking ? "true" : "false") + ","
       + "\"caret_non_empty\":" + (caretNonEmpty ? "true" : "false") + ","
@@ -361,19 +442,31 @@ public static class CatLinkInputFocusProbe {
       + "\"active_class\":\"" + Esc(activeClass) + "\","
       + "\"focus_style\":" + focusStyle + ","
       + "\"fg_proc\":\"" + Esc(fgProc) + "\","
-      + "\"uia_ok\":" + (uiaOk ? "true" : "false") + ","
-      + "\"control_type_id\":" + ct + ","
-      + "\"is_enabled\":" + (en ? "true" : "false") + ","
-      + "\"is_password\":" + (pw ? "true" : "false") + ","
-      + "\"is_kb_focusable\":" + (kb ? "true" : "false") + ","
-      + "\"has_value_pattern\":" + (hasVal ? "true" : "false") + ","
-      + "\"value_read_only\":" + (valRo ? "true" : "false") + ","
-      + "\"has_text_pattern\":" + (hasTxt ? "true" : "false") + ","
-      + "\"has_text_edit_pattern\":" + (hasTxtEdit ? "true" : "false") + ","
-      + "\"legacy_state\":" + legState + ","
-      + "\"uia_class\":\"" + Esc(uiaClass) + "\","
-      + "\"framework_id\":\"" + Esc(fw) + "\","
-      + "\"aria_role\":\"" + Esc(aria) + "\""
+      + "\"uia_ok\":" + (focusSnap.ok ? "true" : "false") + ","
+      + "\"control_type_id\":" + focusSnap.ct + ","
+      + "\"is_enabled\":" + (focusSnap.en ? "true" : "false") + ","
+      + "\"is_password\":" + (focusSnap.pw ? "true" : "false") + ","
+      + "\"is_kb_focusable\":" + (focusSnap.kb ? "true" : "false") + ","
+      + "\"has_value_pattern\":" + (focusSnap.hasVal ? "true" : "false") + ","
+      + "\"value_read_only\":" + (focusSnap.valRo ? "true" : "false") + ","
+      + "\"has_text_pattern\":" + (focusSnap.hasTxt ? "true" : "false") + ","
+      + "\"has_text_edit_pattern\":" + (focusSnap.hasTxtEdit ? "true" : "false") + ","
+      + "\"legacy_state\":" + focusSnap.legState + ","
+      + "\"uia_class\":\"" + Esc(focusSnap.uiaClass) + "\","
+      + "\"framework_id\":\"" + Esc(focusSnap.fw) + "\","
+      + "\"aria_role\":\"" + Esc(focusSnap.aria) + "\","
+      + "\"focus_rect\":" + FormatRect(focusSnap.rect) + ","
+      + "\"point_uia_ok\":" + (pointSnap.ok ? "true" : "false") + ","
+      + "\"point_control_type_id\":" + pointSnap.ct + ","
+      + "\"point_is_enabled\":" + (pointSnap.en ? "true" : "false") + ","
+      + "\"point_is_password\":" + (pointSnap.pw ? "true" : "false") + ","
+      + "\"point_has_value_pattern\":" + (pointSnap.hasVal ? "true" : "false") + ","
+      + "\"point_value_read_only\":" + (pointSnap.valRo ? "true" : "false") + ","
+      + "\"point_has_text_pattern\":" + (pointSnap.hasTxt ? "true" : "false") + ","
+      + "\"point_has_text_edit_pattern\":" + (pointSnap.hasTxtEdit ? "true" : "false") + ","
+      + "\"point_legacy_state\":" + pointSnap.legState + ","
+      + "\"point_uia_class\":\"" + Esc(pointSnap.uiaClass) + "\","
+      + "\"point_aria_role\":\"" + Esc(pointSnap.aria) + "\""
       + "}";
   }
 }
@@ -404,13 +497,99 @@ function normalizeCursorKind(raw) {
   return "other";
 }
 
+function normalizeRect(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const left = Number(raw.left);
+  const top = Number(raw.top);
+  const width = Number(raw.width);
+  const height = Number(raw.height);
+  if (![left, top, width, height].every(Number.isFinite)) return null;
+  if (width <= 0 || height <= 0) return null;
+  return { left, top, width, height };
+}
+
+function normalizePoint(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const x = Number(raw.x);
+  const y = Number(raw.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
+function classifyUiaElement({
+  controlType,
+  isEnabled,
+  isPassword,
+  hasValuePattern,
+  valueReadOnly,
+  hasTextPattern,
+  hasTextEditPattern,
+  legacyReadOnly,
+  ariaRole,
+  isTerminalWindow,
+  hasCaret,
+  caretBlinking,
+  caretNonEmpty,
+  cursorKind,
+  allowCaretSignals,
+}) {
+  if (!isEnabled) return { editable: false, reason: "uia_disabled" };
+  if (hasValuePattern && valueReadOnly) return { editable: false, reason: "uia_value_readonly" };
+  if (NON_EDITABLE_CONTROL_TYPES.has(controlType)) return { editable: false, reason: "uia_non_editable_control" };
+  if (isPassword) return { editable: true, reason: "uia_password" };
+  if (controlType === "Edit") {
+    if (legacyReadOnly && !hasTextEditPattern && !(hasValuePattern && !valueReadOnly)) {
+      return { editable: false, reason: "uia_edit_readonly" };
+    }
+    return { editable: true, reason: "uia_edit" };
+  }
+  if (hasTextEditPattern && !legacyReadOnly && controlType !== "Text") {
+    return { editable: true, reason: "uia_text_edit_pattern" };
+  }
+  if (EDITABLE_ARIA_ROLES.has(ariaRole) && !legacyReadOnly) {
+    return { editable: true, reason: "uia_aria_textbox" };
+  }
+  if (controlType === "ComboBox") {
+    if (hasValuePattern && !valueReadOnly && (hasTextPattern || (allowCaretSignals && hasCaret)) && !legacyReadOnly) {
+      return { editable: true, reason: "uia_editable_combobox" };
+    }
+    return { editable: false, reason: "uia_readonly_combobox" };
+  }
+  if (isTerminalWindow) {
+    return { editable: true, reason: "terminal_input" };
+  }
+  if (controlType === "Document") {
+    if (hasValuePattern && !valueReadOnly && !legacyReadOnly) {
+      return { editable: true, reason: "uia_document_writable" };
+    }
+    if (allowCaretSignals && hasCaret && caretBlinking && caretNonEmpty && !legacyReadOnly) {
+      return { editable: true, reason: "uia_document_caret" };
+    }
+    return { editable: false, reason: "uia_document_readonly" };
+  }
+  if (
+    hasValuePattern &&
+    !valueReadOnly &&
+    !legacyReadOnly &&
+    (hasTextPattern || (allowCaretSignals && hasCaret) || cursorKind === "ibeam")
+  ) {
+    return { editable: true, reason: "uia_writable_custom" };
+  }
+  if (allowCaretSignals && hasCaret && caretBlinking && caretNonEmpty && !legacyReadOnly && controlType !== "Text") {
+    return { editable: true, reason: "win32_caret_blinking" };
+  }
+  return { editable: false, reason: "uia_not_editable" };
+}
+
 /**
- * Pure deterministic classifier turning raw Win32 + UIA3 focus signals into an
- * editable-input decision with strict anti-false-positive read-only guards.
+ * Pure deterministic classifier turning raw Win32 + UIA3 focus & pointer signals into an
+ * editable-input decision with strict anti-false-positive read-only and pointer-hit guards.
  */
-export function evaluateInputFocus(raw) {
+export function evaluateInputFocus(raw, { requirePointerHit = false, pointerTolerancePx = DEFAULT_POINTER_TOLERANCE_PX } = {}) {
   const s = raw && typeof raw === "object" ? raw : {};
   const cursorKind = normalizeCursorKind(s.cursor_kind);
+  const pointerPos = normalizePoint(s.pointer_pos);
+  const focusRect = normalizeRect(s.focus_rect);
   const hasCaret = Boolean(s.has_caret);
   const caretBlinking = Boolean(s.caret_blinking);
   const caretNonEmpty = s.caret_non_empty !== undefined ? Boolean(s.caret_non_empty) : hasCaret;
@@ -443,93 +622,128 @@ export function evaluateInputFocus(raw) {
     TERMINAL_CLASS_RE.test(activeClass) ||
     TERMINAL_CLASS_RE.test(uiaClass);
 
-  const out = (editable, reason) => ({
+  // Evaluate element directly under pointer (when available)
+  const pointUiaOk = Boolean(s.point_uia_ok);
+  const pointControlTypeId = Number(s.point_control_type_id ?? 0) || 0;
+  const pointControlType =
+    typeof s.point_control_type === "string" && s.point_control_type.trim()
+      ? s.point_control_type.trim()
+      : pointUiaOk
+        ? UIA_CONTROL_TYPE_NAMES[pointControlTypeId] ?? "Unknown"
+        : null;
+  let pointEditable = typeof s.point_editable === "boolean" ? s.point_editable : null;
+  let pointReason = null;
+  if (pointEditable === null && pointUiaOk) {
+    const pUiaClass = String(s.point_uia_class ?? "").trim();
+    const pIsTerminal = TERMINAL_CLASS_RE.test(pUiaClass) || (TERMINAL_PROCESS_NAMES.has(fgProc) && !NON_EDITABLE_CONTROL_TYPES.has(pointControlType));
+    const pRes = classifyUiaElement({
+      controlType: pointControlType || "Unknown",
+      isEnabled: s.point_is_enabled !== false,
+      isPassword: Boolean(s.point_is_password),
+      hasValuePattern: Boolean(s.point_has_value_pattern),
+      valueReadOnly: s.point_value_read_only !== false,
+      hasTextPattern: Boolean(s.point_has_text_pattern),
+      hasTextEditPattern: Boolean(s.point_has_text_edit_pattern),
+      legacyReadOnly: ((Number(s.point_legacy_state ?? 0) || 0) & STATE_SYSTEM_READONLY) !== 0,
+      ariaRole: String(s.point_aria_role ?? "").trim().toLowerCase(),
+      isTerminalWindow: pIsTerminal,
+      hasCaret: false,
+      caretBlinking: false,
+      caretNonEmpty: false,
+      cursorKind,
+      allowCaretSignals: false,
+    });
+    pointEditable = pRes.editable;
+    pointReason = pRes.reason;
+  }
+
+  // Degenerate <=2px hidden proxy rects (e.g. Monaco/xterm hidden <textarea>) are NOT meaningful visual click bounds
+  const hasVisualFocusRect = Boolean(focusRect && focusRect.width > 2 && focusRect.height > 2);
+  const tol = Math.max(0, Math.min(64, Number.isFinite(Number(pointerTolerancePx)) ? Number(pointerTolerancePx) : DEFAULT_POINTER_TOLERANCE_PX));
+  let pointerInFocusRect = null;
+  if (typeof s.pointer_in_focus_rect === "boolean") {
+    pointerInFocusRect = s.pointer_in_focus_rect;
+  } else if (hasVisualFocusRect && pointerPos) {
+    pointerInFocusRect =
+      pointerPos.x >= focusRect.left - tol &&
+      pointerPos.x <= focusRect.left + focusRect.width + tol &&
+      pointerPos.y >= focusRect.top - tol &&
+      pointerPos.y <= focusRect.top + focusRect.height + tol;
+  }
+
+  const buildOut = (editable, reason) => ({
     editable,
     cursor_kind: cursorKind,
     control_type: controlType,
     reason,
     has_caret: hasCaret,
     caret_blinking: caretBlinking,
+    pointer_in_focus_rect: pointerInFocusRect,
+    point_editable: pointEditable,
+    focus_rect: focusRect,
+    ...(pointerPos ? { pointer_pos: pointerPos } : {}),
+    ...(pointControlType ? { point_control_type: pointControlType } : {}),
   });
 
-  // 1. Hard read-only & disabled vetoes (prevent spurious keyboard popups on read-only views)
-  if (uiaOk && !isEnabled) {
-    return out(false, "uia_disabled");
-  }
+  // Step 1: Evaluate global focused element (with hard read-only vetoes)
+  let baseEditable = false;
+  let baseReason = "no_editable_focus";
   if (win32EditReadOnly) {
-    return out(false, "win32_edit_readonly");
-  }
-  if (uiaOk && hasValuePattern && valueReadOnly) {
-    return out(false, "uia_value_readonly");
-  }
-  if (uiaOk && NON_EDITABLE_CONTROL_TYPES.has(controlType)) {
-    return out(false, "uia_non_editable_control");
-  }
-
-  // 2. Strong UIA editable signals
-  if (uiaOk) {
-    if (isPassword) {
-      return out(true, "uia_password");
-    }
-    if (controlType === "Edit") {
-      if (legacyReadOnly && !hasTextEditPattern && !(hasValuePattern && !valueReadOnly)) {
-        return out(false, "uia_edit_readonly");
-      }
-      return out(true, "uia_edit");
-    }
-    if (hasTextEditPattern && !legacyReadOnly && controlType !== "Text") {
-      return out(true, "uia_text_edit_pattern");
-    }
-    if (EDITABLE_ARIA_ROLES.has(ariaRole) && !legacyReadOnly) {
-      return out(true, "uia_aria_textbox");
-    }
-    if (controlType === "ComboBox") {
-      if (hasValuePattern && !valueReadOnly && (hasTextPattern || hasCaret) && !legacyReadOnly) {
-        return out(true, "uia_editable_combobox");
-      }
-      return out(false, "uia_readonly_combobox");
-    }
-    if (isTerminalWindow) {
-      return out(true, "terminal_input");
-    }
-    if (controlType === "Document") {
-      if (hasValuePattern && !valueReadOnly && !legacyReadOnly) {
-        return out(true, "uia_document_writable");
-      }
-      if (hasCaret && caretBlinking && caretNonEmpty && !legacyReadOnly) {
-        return out(true, "uia_document_caret");
-      }
-      return out(false, "uia_document_readonly");
-    }
-    // Custom / Group / Pane / DataItem (e.g. Electron / Qt / custom chat inputs)
-    if (
-      hasValuePattern &&
-      !valueReadOnly &&
-      !legacyReadOnly &&
-      (hasTextPattern || hasCaret || cursorKind === "ibeam")
-    ) {
-      return out(true, "uia_writable_custom");
-    }
-    if (hasCaret && caretBlinking && caretNonEmpty && !legacyReadOnly && controlType !== "Text") {
-      return out(true, "win32_caret_blinking");
-    }
-    return out(false, "uia_not_editable");
+    baseEditable = false;
+    baseReason = "win32_edit_readonly";
+  } else if (uiaOk) {
+    const fRes = classifyUiaElement({
+      controlType,
+      isEnabled,
+      isPassword,
+      hasValuePattern,
+      valueReadOnly,
+      hasTextPattern,
+      hasTextEditPattern,
+      legacyReadOnly,
+      ariaRole,
+      isTerminalWindow,
+      hasCaret,
+      caretBlinking,
+      caretNonEmpty,
+      cursorKind,
+      allowCaretSignals: true,
+    });
+    baseEditable = fRes.editable;
+    baseReason = fRes.reason;
+  } else if (isTerminalWindow) {
+    baseEditable = true;
+    baseReason = "terminal_fallback";
+  } else if (hasCaret && caretBlinking && caretNonEmpty) {
+    baseEditable = true;
+    baseReason = "win32_caret_fallback";
   }
 
-  // 3. Fallback when UIA is unavailable (e.g. elevated window or transient COM error)
-  if (isTerminalWindow) {
-    return out(true, "terminal_fallback");
+  // Step 2: Optional pointer-hit guard (suppresses stale focus popups when clicking non-input areas like chat body/images)
+  if (requirePointerHit) {
+    if (baseEditable) {
+      if (pointerInFocusRect === false) {
+        if (pointEditable === true) {
+          return buildOut(true, "point_editable_hit");
+        }
+        return buildOut(false, "pointer_outside_focus_rect");
+      }
+      // Even with a degenerate hidden proxy rect (e.g. 1x1 Monaco textarea), block explicit clicks on non-editable chrome
+      if (pointerInFocusRect === null && pointEditable === false && pointControlType && NON_EDITABLE_CONTROL_TYPES.has(pointControlType)) {
+        return buildOut(false, "pointer_on_non_editable");
+      }
+    } else if (pointEditable === true && pointReason !== "uia_not_editable") {
+      // User clicked directly onto an editable input whose focus transition is still settling
+      return buildOut(true, "point_editable_hit");
+    }
   }
-  if (hasCaret && caretBlinking && caretNonEmpty) {
-    return out(true, "win32_caret_fallback");
-  }
-  // Never trigger keyboard solely from IDC_IBEAM without focus/caret evidence (avoids read-only web text)
-  return out(false, "no_editable_focus");
+
+  return buildOut(baseEditable, baseReason);
 }
 
 /**
  * Lazy on-demand persistent Windows focus probe using CUIAutomation8 + CacheRequest
- * (~1-2 ms warm query latency, 0 MiB idle footprint via auto idle shutdown).
+ * (~3-5 ms warm query latency including bounding rect + point element, 0 MiB idle footprint).
  */
 export class WindowsInputFocusProbe {
   #idleExitMs;
@@ -541,7 +755,7 @@ export class WindowsInputFocusProbe {
   #ready = false;
   #readyPromise = null;
   #pendingWaiter = null;
-  #inflightQuery = null;
+  #inflightRawQuery = null;
   #idleTimer = null;
   #consecutiveCrashes = 0;
   #cooldownUntilMs = 0;
@@ -709,24 +923,11 @@ export class WindowsInputFocusProbe {
     void this.#ensureStarted().catch(() => {});
   }
 
-  async query() {
-    const startMs = Date.now();
-    if (process.platform !== "win32" || this.#closed) {
-      return {
-        editable: false,
-        cursor_kind: "other",
-        control_type: "Unknown",
-        reason: "unsupported_platform",
-        has_caret: false,
-        caret_blinking: false,
-        elapsed_ms: 0,
-      };
+  async #sampleRaw() {
+    if (this.#inflightRawQuery) {
+      return await this.#inflightRawQuery;
     }
-    if (this.#inflightQuery) {
-      return await this.#inflightQuery;
-    }
-
-    this.#inflightQuery = (async () => {
+    this.#inflightRawQuery = (async () => {
       try {
         const wasReady = this.#ready;
         await this.#ensureStarted();
@@ -754,29 +955,55 @@ export class WindowsInputFocusProbe {
           }
         });
         this.#armIdleTimer();
-        const raw = JSON.parse(line);
-        const evaluated = evaluateInputFocus(raw);
-        return {
-          ...evaluated,
-          elapsed_ms: Math.max(0, Date.now() - startMs),
-        };
+        return { ok: true, raw: JSON.parse(line) };
       } catch {
-        return {
-          editable: false,
-          cursor_kind: "other",
-          control_type: "Unknown",
-          reason: "probe_degraded",
-          has_caret: false,
-          caret_blinking: false,
-          degraded: true,
-          elapsed_ms: Math.max(0, Date.now() - startMs),
-        };
+        return { ok: false, raw: null };
       } finally {
-        this.#inflightQuery = null;
+        this.#inflightRawQuery = null;
       }
     })();
+    return await this.#inflightRawQuery;
+  }
 
-    return await this.#inflightQuery;
+  async query(options = {}) {
+    const startMs = Date.now();
+    if (process.platform !== "win32" || this.#closed) {
+      return {
+        editable: false,
+        cursor_kind: "other",
+        control_type: "Unknown",
+        reason: "unsupported_platform",
+        has_caret: false,
+        caret_blinking: false,
+        pointer_in_focus_rect: null,
+        point_editable: null,
+        focus_rect: null,
+        elapsed_ms: 0,
+      };
+    }
+
+    const sampled = await this.#sampleRaw();
+    if (!sampled.ok || !sampled.raw) {
+      return {
+        editable: false,
+        cursor_kind: "other",
+        control_type: "Unknown",
+        reason: "probe_degraded",
+        has_caret: false,
+        caret_blinking: false,
+        pointer_in_focus_rect: null,
+        point_editable: null,
+        focus_rect: null,
+        degraded: true,
+        elapsed_ms: Math.max(0, Date.now() - startMs),
+      };
+    }
+
+    const evaluated = evaluateInputFocus(sampled.raw, options);
+    return {
+      ...evaluated,
+      elapsed_ms: Math.max(0, Date.now() - startMs),
+    };
   }
 
   stop() {

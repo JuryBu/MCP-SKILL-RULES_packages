@@ -20,10 +20,15 @@ const MAX_ACTIVE_SESSIONS = 8;
 const MAX_CLIPBOARD_WRITE_QUEUE = 4;
 const DEFAULT_TICKET_TTL_SEC = 60;
 const MAX_TICKET_TTL_SEC = 300;
-const DEFAULT_IDLE_SHUTDOWN_SEC = 120;
+const DEFAULT_IDLE_SHUTDOWN_SEC = 45;
 const MAX_IDLE_SHUTDOWN_SEC = 1_800;
+const DEFAULT_WARMUP_TTL_SEC = 60;
+const MIN_WARMUP_TTL_SEC = 1;
+const MAX_WARMUP_TTL_SEC = 180;
 const DEFAULT_CLIPBOARD_POLL_MS = 600;
-const DEFAULT_SESSION_MAX_IDLE_MS = 4 * 60 * 60 * 1000;
+const DEFAULT_SESSION_MAX_IDLE_MS = 4 * 60 * 1000; // 4 minutes without heartbeat/activity
+const DEFAULT_TUNNEL_EXIT_GRACE_MS = 60 * 1000; // 60s reconnect window after 443 tunnel exits
+const DEFAULT_TUNNEL_ACTIVE_MAX_IDLE_MS = 4 * 60 * 60 * 1000; // Hard safety cap even while tunnel is alive
 const MAX_SIGNAL_PAYLOAD_BYTES = 16 * 1024;
 const ALLOWED_DISPLAY_MODES = new Set(["primary", "virtual_20_9", "virtual_custom"]);
 const ALLOWED_TRANSPORTS = new Set(["auto", "lan", "p2p", "relay"]);
@@ -59,6 +64,7 @@ export class CatLinkRemoteControl {
   #defaultRelayMaxKbps;
   #clipboardPollMs;
   #sessionMaxIdleMs;
+  #tunnelExitGraceMs;
   #stunServers;
   #rateLimitDisabled;
 
@@ -68,6 +74,9 @@ export class CatLinkRemoteControl {
   #lifecycleChain = Promise.resolve();
   #preparingCount = 0;
   #idleShutdownTimer = null;
+  #warmupTimer = null;
+  #warmupCancelled = false;
+  #warmupToken = 0;
   #clipboardPollTimer = null;
   #clipboardWatcherStop = null;
   #clipboardBaselineReady = false;
@@ -129,8 +138,14 @@ export class CatLinkRemoteControl {
     this.#sessionMaxIdleMs = clampedFiniteInt(
       cfg.session_max_idle_ms,
       DEFAULT_SESSION_MAX_IDLE_MS,
-      500,
+      200,
       24 * 60 * 60 * 1000
+    );
+    this.#tunnelExitGraceMs = clampedFiniteInt(
+      cfg.tunnel_exit_grace_ms,
+      DEFAULT_TUNNEL_EXIT_GRACE_MS,
+      100,
+      10 * 60 * 1000
     );
     this.#rateLimitDisabled = cfg.rate_limit_disabled === true;
     this.#stunServers =
@@ -196,6 +211,7 @@ export class CatLinkRemoteControl {
 
   resetForStart() {
     this.#closed = false;
+    this.#warmupCancelled = false;
     this.#hostAdapter?.resetForStart?.();
   }
 
@@ -295,6 +311,49 @@ export class CatLinkRemoteControl {
     }
   }
 
+  #cancelWarmupTimer() {
+    if (this.#warmupTimer) {
+      clearTimeout(this.#warmupTimer);
+      this.#warmupTimer = null;
+    }
+  }
+
+  #scheduleWarmupExpiry(ttlSec, expectedToken) {
+    this.#cancelWarmupTimer();
+    if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
+    this.#warmupTimer = setTimeout(() => {
+      this.#warmupTimer = null;
+      if (this.#closed || this.#warmupToken !== expectedToken) return;
+      if (this.#sessions.size > 0 || this.#preparingCount > 0) return;
+      this.#warmupCancelled = true;
+      this.#hostAdapter?.stopInputFocusProbe?.();
+      this.#scheduleIdleShutdown(0);
+    }, ttlSec * 1000);
+    this.#warmupTimer.unref?.();
+  }
+
+  async #seedClipboardBaselineAsync(seedTimeMs) {
+    const baseGen = this.#clipboardWriteGen;
+    try {
+      const curClip = await this.#hostAdapter.readClipboardText();
+      if (
+        !this.#closed &&
+        this.#sessions.size > 0 &&
+        !this.#clipboardBaselineReady &&
+        this.#clipboardWritingCount === 0 &&
+        baseGen === this.#clipboardWriteGen
+      ) {
+        this.#clipboardText = curClip;
+        this.#clipboardSha256 = sha256Hex(curClip);
+        this.#clipboardOrigin = this.#deviceId;
+        this.#clipboardUpdatedAtMs = seedTimeMs;
+        this.#clipboardBaselineReady = true;
+      }
+    } catch {
+      // Leave baseline unseeded; watcher or next explicit GET/POST will seed safely
+    }
+  }
+
   #scheduleIdleShutdown(delaySec) {
     this.#cancelIdleShutdown();
     if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
@@ -352,8 +411,9 @@ export class CatLinkRemoteControl {
       }
     }
     if (!this.#clipboardPollTimer) {
-      // When watcher is active, timer only runs lightweight orphan-session sweep (every max(1s, pollMs))
-      const timerInterval = this.#clipboardWatcherStop ? Math.max(1_000, this.#clipboardPollMs) : this.#clipboardPollMs;
+      // When watcher is active, timer only runs lightweight orphan-session sweep (auto-tightens for short idle budgets)
+      const sweepCap = Math.min(1_000, Math.max(80, Math.floor(Math.min(this.#sessionMaxIdleMs, this.#tunnelExitGraceMs) / 3)));
+      const timerInterval = this.#clipboardWatcherStop ? sweepCap : Math.min(this.#clipboardPollMs, sweepCap);
       this.#clipboardPollTimer = setInterval(() => {
         void this.#pollHostClipboardOnce();
       }, timerInterval);
@@ -470,12 +530,22 @@ export class CatLinkRemoteControl {
     try { child.stdin?.write(`${hostTicket}\n`, "utf8"); } catch {}
 
     child.once("error", () => {
-      if (this.#tunnelProcs.get(sessionId) === child) this.#tunnelProcs.delete(sessionId);
+      if (this.#tunnelProcs.get(sessionId) === child) {
+        this.#tunnelProcs.delete(sessionId);
+        const sess = this.#sessions.get(sessionId);
+        if (sess && !sess.tunnel_exited_at_ms) sess.tunnel_exited_at_ms = Date.now();
+      }
     });
     child.once("exit", () => {
-      if (this.#tunnelProcs.get(sessionId) === child) this.#tunnelProcs.delete(sessionId);
+      if (this.#tunnelProcs.get(sessionId) === child) {
+        this.#tunnelProcs.delete(sessionId);
+        const sess = this.#sessions.get(sessionId);
+        if (sess && !sess.tunnel_exited_at_ms) sess.tunnel_exited_at_ms = Date.now();
+      }
     });
     this.#tunnelProcs.set(sessionId, child);
+    const activeSess = this.#sessions.get(sessionId);
+    if (activeSess) activeSess.tunnel_exited_at_ms = null;
     return {
       spawned: true,
       node_id: targetNode.node_id,
@@ -487,7 +557,21 @@ export class CatLinkRemoteControl {
   #pruneStaleSessions(nowMs = Date.now()) {
     let pruned = 0;
     for (const [sid, s] of this.#sessions.entries()) {
-      if (nowMs - Number(s.last_activity_ms ?? s.created_at_ms ?? 0) > this.#sessionMaxIdleMs) {
+      const lastAct = Number(s.last_activity_ms ?? s.created_at_ms ?? 0);
+      const hasActiveTunnel = this.#tunnelProcs.has(sid);
+      const tunnelExitedAt = Number(s.tunnel_exited_at_ms ?? 0);
+      let stale = false;
+      if (hasActiveTunnel) {
+        // Keep legacy 5G streaming clients alive while the tunnel process is healthy, bounded by a 4h safety cap
+        stale = nowMs - lastAct > DEFAULT_TUNNEL_ACTIVE_MAX_IDLE_MS;
+      } else if (tunnelExitedAt > 0 && nowMs - tunnelExitedAt >= this.#tunnelExitGraceMs && lastAct <= tunnelExitedAt) {
+        // 443 tunnel exited and no reconnect/heartbeat arrived within grace window (default 60s)
+        stale = true;
+      } else if (nowMs - lastAct > this.#sessionMaxIdleMs) {
+        // No heartbeat/activity and no active tunnel past idle timeout (default 4 minutes)
+        stale = true;
+      }
+      if (stale) {
         this.#sessions.delete(sid);
         this.#stopTunnelForSession(sid);
         pruned += 1;
@@ -656,6 +740,129 @@ export class CatLinkRemoteControl {
     });
   }
 
+  async handleSessionWarmup({ body }) {
+    if (this.#closed) {
+      return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+    }
+    if (!this.#checkRateLimit("warmup", 12, 10_000)) {
+      return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote warmup requests" } };
+    }
+
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    const targetDevice = String(payload.device_id ?? payload.host_id ?? "").trim();
+    if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
+      return {
+        status: 404,
+        body: {
+          ok: false,
+          error_code: "DEVICE_NOT_FOUND",
+          error_message: `Unknown remote device: ${sanitizeShortToken(targetDevice, 64)}`,
+        },
+      };
+    }
+
+    const cancel = payload.cancel === true;
+    const ttlSec = clampedFiniteInt(payload.ttl_sec, DEFAULT_WARMUP_TTL_SEC, MIN_WARMUP_TTL_SEC, MAX_WARMUP_TTL_SEC);
+
+    if (cancel) {
+      this.#warmupToken += 1;
+      this.#cancelWarmupTimer();
+      this.#warmupCancelled = true;
+      if (this.#sessions.size > 0 || this.#preparingCount > 0) {
+        const data = {
+          warmed: false,
+          cancelled: true,
+          action: "kept_active_session",
+          device_id: this.#deviceId,
+          active_session_count: this.#sessions.size,
+        };
+        return { status: 200, body: { ok: true, ...data, data } };
+      }
+      this.#hostAdapter?.stopInputFocusProbe?.();
+      this.#scheduleIdleShutdown(0);
+      const data = {
+        warmed: false,
+        cancelled: true,
+        action: "cancelled_and_reclaimed",
+        device_id: this.#deviceId,
+        active_session_count: 0,
+      };
+      return { status: 200, body: { ok: true, ...data, data } };
+    }
+
+    if (!this.#hostAdapter.isApolloInstalled()) {
+      const data = {
+        warmed: false,
+        reason: "apollo_not_installed",
+        apollo_installed: false,
+        apollo_running: false,
+        device_id: this.#deviceId,
+        ttl_sec: ttlSec,
+      };
+      return { status: 200, body: { ok: true, ...data, data } };
+    }
+
+    const myToken = ++this.#warmupToken;
+    this.#warmupCancelled = false;
+    this.#cancelIdleShutdown();
+    this.#hostAdapter?.warmupInputFocus?.();
+
+    const expiresAtMs = Date.now() + ttlSec * 1000;
+    if (this.#sessions.size === 0 && this.#preparingCount === 0) {
+      this.#scheduleWarmupExpiry(ttlSec, myToken);
+    } else {
+      this.#cancelWarmupTimer();
+    }
+
+    const st = await this.#hostAdapter.getApolloStatus();
+    if (st.http_ready && st.web_ready) {
+      const data = {
+        warmed: true,
+        already_running: true,
+        launching: false,
+        apollo_installed: true,
+        apollo_running: true,
+        device_id: this.#deviceId,
+        active_session_count: this.#sessions.size,
+        ttl_sec: ttlSec,
+        expires_at_ms: expiresAtMs,
+      };
+      return { status: 200, body: { ok: true, ...data, data } };
+    }
+
+    // Launch Apollo asynchronously (reused seamlessly by any incoming /prepare via single-flight #inflightApolloStart)
+    void this.#runLifecycleSerialized(async () => {
+      if (this.#closed || this.#warmupCancelled || this.#warmupToken !== myToken) return;
+      if (this.#sessions.size > 0) return;
+      this.#cancelIdleShutdown();
+      await this.#hostAdapter.ensureApolloRunning({ displayMode: "primary" }).catch(() => {});
+      // Re-check after cold-start completes: if user left device page or warmup expired mid-launch, reclaim immediately!
+      // Note: a newer non-cancelled warmup re-arms #warmupTimer and keeps #warmupCancelled=false, so it is never disrupted.
+      if (
+        !this.#closed &&
+        this.#sessions.size === 0 &&
+        this.#preparingCount === 0 &&
+        (this.#warmupCancelled || !this.#warmupTimer)
+      ) {
+        this.#hostAdapter?.stopInputFocusProbe?.();
+        await this.#hostAdapter.stopApollo().catch(() => {});
+      }
+    });
+
+    const data = {
+      warmed: true,
+      already_running: false,
+      launching: true,
+      apollo_installed: true,
+      apollo_running: Boolean(st.running),
+      device_id: this.#deviceId,
+      active_session_count: this.#sessions.size,
+      ttl_sec: ttlSec,
+      expires_at_ms: expiresAtMs,
+    };
+    return { status: 200, body: { ok: true, ...data, data } };
+  }
+
   async handleSessionPrepare({ body }) {
     if (this.#closed) {
       return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
@@ -712,6 +919,9 @@ export class CatLinkRemoteControl {
     this.#preparingCount += 1;
     let launchedByThisCall = false;
     try {
+      this.#warmupToken += 1;
+      this.#warmupCancelled = false;
+      this.#cancelWarmupTimer();
       this.#cancelIdleShutdown();
 
       // Serialize Apollo wake-up against any in-flight stopApollo() so newly started Apollo is never killed
@@ -749,14 +959,17 @@ export class CatLinkRemoteControl {
         };
       }
 
-      const apolloApps = typeof this.#hostAdapter.listApolloApps === "function"
-        ? await this.#hostAdapter.listApolloApps().catch(() => [])
-        : [];
+      const [apolloApps, alreadyPaired] = await Promise.all([
+        typeof this.#hostAdapter.listApolloApps === "function"
+          ? this.#hostAdapter.listApolloApps().catch(() => [])
+          : Promise.resolve([]),
+        this.#hostAdapter.isClientPaired({ clientUuid, clientName }).catch(() => false),
+      ]);
       if (this.#closed) {
         return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
       }
 
-      let pairing = { paired: await this.#hostAdapter.isClientPaired({ clientUuid, clientName }), auto_paired: false };
+      let pairing = { paired: Boolean(alreadyPaired), auto_paired: false };
       if (hasPin) {
         const pairRes = await this.#hostAdapter.pairApolloPin({ pin: cleanPin, clientName });
         pairing = {
@@ -807,32 +1020,13 @@ export class CatLinkRemoteControl {
         created_at_ms: nowMs,
         expires_at_ms: expSec * 1000,
         last_activity_ms: nowMs,
+        last_heartbeat_ms: 0,
+        tunnel_exited_at_ms: null,
       };
       this.#sessions.set(sessionId, sessionObj);
 
-      // Seed current host clipboard baseline (protected against concurrent POST write)
-      const baseGen = this.#clipboardWriteGen;
-      try {
-        const curClip = await this.#hostAdapter.readClipboardText();
-        if (!this.#closed && this.#clipboardWritingCount === 0 && baseGen === this.#clipboardWriteGen) {
-          const curSha = sha256Hex(curClip);
-          this.#clipboardText = curClip;
-          this.#clipboardSha256 = curSha;
-          this.#clipboardOrigin = this.#deviceId;
-          this.#clipboardUpdatedAtMs = nowMs;
-          this.#clipboardBaselineReady = true;
-        }
-      } catch {
-        this.#clipboardBaselineReady = false;
-      }
-
-      if (this.#closed || !this.#sessions.has(sessionId)) {
-        this.#sessions.delete(sessionId);
-        return {
-          status: 503,
-          body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote session cancelled during preparation" },
-        };
-      }
+      // Seed host clipboard baseline asynchronously so PowerShell cold-start (~1.2s) never blocks /prepare
+      void this.#seedClipboardBaselineAsync(nowMs);
 
       this.#ensureClipboardMonitor();
 
@@ -1177,14 +1371,19 @@ export class CatLinkRemoteControl {
           },
         };
       }
+      const nowMs = Date.now();
       const maybeSid = typeof payload?.session_id === "string" ? payload.session_id.trim() : "";
       if (maybeSid) {
         const s = this.#sessions.get(maybeSid);
-        if (s) s.last_activity_ms = Date.now();
+        if (s) s.last_activity_ms = nowMs;
+      } else {
+        for (const s of this.#sessions.values()) s.last_activity_ms = nowMs;
       }
+      const requirePointerHit = payload?.require_pointer_hit === true;
+      const pointerTolerancePx = clampedFiniteInt(payload?.pointer_tolerance_px, 12, 0, 64);
       const probeRes =
         typeof this.#hostAdapter?.queryInputFocus === "function"
-          ? await this.#hostAdapter.queryInputFocus()
+          ? await this.#hostAdapter.queryInputFocus({ requirePointerHit, pointerTolerancePx })
           : {
               editable: false,
               cursor_kind: "other",
@@ -1192,6 +1391,9 @@ export class CatLinkRemoteControl {
               reason: "unsupported",
               has_caret: false,
               caret_blinking: false,
+              pointer_in_focus_rect: null,
+              point_editable: null,
+              focus_rect: null,
               elapsed_ms: 0,
             };
       const focusData = {
@@ -1205,6 +1407,12 @@ export class CatLinkRemoteControl {
         reason: String(probeRes?.reason || "none"),
         has_caret: Boolean(probeRes?.has_caret),
         caret_blinking: Boolean(probeRes?.caret_blinking),
+        pointer_in_focus_rect:
+          typeof probeRes?.pointer_in_focus_rect === "boolean" ? probeRes.pointer_in_focus_rect : null,
+        point_editable: typeof probeRes?.point_editable === "boolean" ? probeRes.point_editable : null,
+        focus_rect: probeRes?.focus_rect && typeof probeRes.focus_rect === "object" ? probeRes.focus_rect : null,
+        ...(probeRes?.pointer_pos ? { pointer_pos: probeRes.pointer_pos } : {}),
+        ...(probeRes?.point_control_type ? { point_control_type: String(probeRes.point_control_type) } : {}),
         elapsed_ms: Number.isFinite(Number(probeRes?.elapsed_ms)) ? Number(probeRes.elapsed_ms) : 0,
         ...(probeRes?.degraded ? { degraded: true } : {}),
       };
@@ -1215,6 +1423,64 @@ export class CatLinkRemoteControl {
           ok: true,
           ...focusData,
           data: focusData,
+        },
+      };
+    }
+
+    // Lightweight remote session keepalive heartbeat (extends active session lease without WS/cloud fanout)
+    if (action === "heartbeat" || kind === "heartbeat") {
+      if (!this.#checkRateLimit("signal_heartbeat", 30, 10_000)) {
+        return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote heartbeat requests" } };
+      }
+      const targetHost = String(payload?.host_id ?? payload?.device_id ?? "").trim();
+      if (targetHost && !this.#matchesLocalDevice(targetHost)) {
+        return {
+          status: 404,
+          body: {
+            ok: false,
+            error_code: "DEVICE_NOT_FOUND",
+            error_message: `Unknown remote device: ${sanitizeShortToken(targetHost, 64)}`,
+          },
+        };
+      }
+      const nowMs = Date.now();
+      const maybeSid = typeof payload?.session_id === "string" ? payload.session_id.trim() : "";
+      let active = false;
+      if (maybeSid) {
+        const s = this.#sessions.get(maybeSid);
+        if (s) {
+          s.last_activity_ms = nowMs;
+          s.last_heartbeat_ms = nowMs;
+          s.tunnel_exited_at_ms = null;
+          active = true;
+        }
+      } else if (this.#sessions.size > 0) {
+        for (const s of this.#sessions.values()) {
+          s.last_activity_ms = nowMs;
+          s.last_heartbeat_ms = nowMs;
+          s.tunnel_exited_at_ms = null;
+        }
+        active = true;
+      }
+      if (active) {
+        this.#cancelIdleShutdown();
+        this.#cancelWarmupTimer();
+      }
+      const hbData = {
+        active,
+        expired: Boolean(maybeSid && !active),
+        session_id: maybeSid || null,
+        device_id: this.#deviceId,
+        active_session_count: this.#sessions.size,
+        ttl_ms: this.#sessionMaxIdleMs,
+        ts_ms: nowMs,
+      };
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          ...hbData,
+          data: hbData,
         },
       };
     }
@@ -1310,8 +1576,11 @@ export class CatLinkRemoteControl {
 
   close() {
     this.#closed = true;
+    this.#warmupCancelled = true;
+    this.#warmupToken += 1;
     process.off("exit", this.#onProcessExitBound);
     this.#cancelIdleShutdown();
+    this.#cancelWarmupTimer();
     if (this.#clipboardWatcherStop) {
       try { this.#clipboardWatcherStop(); } catch {}
       this.#clipboardWatcherStop = null;

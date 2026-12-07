@@ -665,6 +665,7 @@ test("CatLink v1.6 Remote Control 5G E2E: Real dual-cloud RPC allowlist, payload
     const focusRpc = await send5gRpc("POST", "/api/v1/remote/signal", {
       host_id: "dev_5g_host",
       action: "query_input_focus",
+      require_pointer_hit: true,
     });
     assert.equal(focusRpc.status, 200);
     assert.equal(focusRpc.body.ok, true);
@@ -673,6 +674,25 @@ test("CatLink v1.6 Remote Control 5G E2E: Real dual-cloud RPC allowlist, payload
     assert.equal(focusRpc.body.control_type, "Edit");
     assert.equal(focusRpc.body.data.editable, true);
     assert.equal(focusRpc.body.data.control_type, "Edit");
+
+    // 5G RPC allowlists /api/v1/remote/session/warmup and signal action=heartbeat
+    const warmupRpc = await send5gRpc("POST", "/api/v1/remote/session/warmup", {
+      device_id: "dev_5g_host",
+      ttl_sec: 45,
+    });
+    assert.equal(warmupRpc.status, 200);
+    assert.equal(warmupRpc.body.ok, true);
+    assert.equal(warmupRpc.body.warmed, true);
+
+    const hbRpc = await send5gRpc("POST", "/api/v1/remote/signal", {
+      host_id: "dev_5g_host",
+      session_id: sid,
+      action: "heartbeat",
+    });
+    assert.equal(hbRpc.status, 200);
+    assert.equal(hbRpc.body.ok, true);
+    assert.equal(hbRpc.body.active, true);
+    assert.equal(hbRpc.body.data.active, true);
 
     await waitUntil(
       () =>
@@ -1289,7 +1309,7 @@ test("CatLink v1.6+ Input Focus Classifier: accurate editable vs read-only matri
     true
   );
 
-  // 15. UIA unavailable fallback: ibeam alone -> FALSE, blinking caret -> TRUE
+    // 15. UIA unavailable fallback: ibeam alone -> FALSE, blinking caret -> TRUE
   assert.equal(
     evaluateInputFocus({ cursor_kind: "ibeam", has_caret: false, uia_ok: false }).editable,
     false
@@ -1298,6 +1318,86 @@ test("CatLink v1.6+ Input Focus Classifier: accurate editable vs read-only matri
     evaluateInputFocus({ cursor_kind: "arrow", has_caret: true, caret_blinking: true, caret_non_empty: true, uia_ok: false }).editable,
     true
   );
+
+  // 16. v0.4.3 Antigravity stale bottom-composer focus guard: clicking chat body/images while focus stays on bottom input
+  const agStaleBase = {
+    cursor_kind: "arrow",
+    pointer_pos: { x: 900, y: 400 }, // Clicked upper chat body / image area
+    fg_proc: "Antigravity",
+    uia_ok: true,
+    control_type_id: 50003, // ComboBox (bottom composer)
+    is_enabled: true,
+    has_value_pattern: true,
+    value_read_only: false,
+    has_text_pattern: true,
+    has_text_edit_pattern: true,
+    aria_role: "combobox",
+    focus_rect: { left: 400, top: 1380, width: 1200, height: 110 },
+    point_uia_ok: true,
+    point_control_type_id: 50033, // Pane (chat body)
+    point_is_enabled: true,
+    point_has_value_pattern: false,
+    point_has_text_edit_pattern: false,
+  };
+  // Legacy call without requirePointerHit keeps backwards-compatible editable=true while exposing pointer_in_focus_rect=false
+  const agLegacy = evaluateInputFocus(agStaleBase, { requirePointerHit: false });
+  assert.equal(agLegacy.editable, true);
+  assert.equal(agLegacy.pointer_in_focus_rect, false);
+  assert.equal(agLegacy.point_editable, false);
+  assert.deepEqual(agLegacy.focus_rect, { left: 400, top: 1380, width: 1200, height: 110 });
+
+  // v0.4.3 call with requirePointerHit=true suppresses false keyboard popup!
+  const agGuarded = evaluateInputFocus(agStaleBase, { requirePointerHit: true, pointerTolerancePx: 12 });
+  assert.equal(agGuarded.editable, false);
+  assert.equal(agGuarded.reason, "pointer_outside_focus_rect");
+  assert.equal(agGuarded.pointer_in_focus_rect, false);
+  assert.equal(agGuarded.point_editable, false);
+
+  // Clicking inside bottom composer (even within 12px border tolerance, or on child Text span) -> STILL TRUE!
+  const agInsideTol = evaluateInputFocus(
+    { ...agStaleBase, pointer_pos: { x: 405, y: 1370 }, point_control_type_id: 50020 }, // 10px above top border, child Text node
+    { requirePointerHit: true, pointerTolerancePx: 12 }
+  );
+  assert.equal(agInsideTol.editable, true);
+  assert.equal(agInsideTol.pointer_in_focus_rect, true);
+
+  // Clicking directly onto a second Edit box before focus settles -> TRUE via point_editable_hit!
+  const agSecondInput = evaluateInputFocus(
+    {
+      ...agStaleBase,
+      point_control_type_id: 50004, // Edit under pointer
+      point_has_value_pattern: true,
+      point_value_read_only: false,
+    },
+    { requirePointerHit: true }
+  );
+  assert.equal(agSecondInput.editable, true);
+  assert.equal(agSecondInput.point_editable, true);
+  assert.equal(agSecondInput.reason, "point_editable_hit");
+
+  // Degenerate 1x1 hidden proxy textarea (Monaco/VS Code): does NOT misfire pointer_outside_focus_rect on code pane,
+  // but DOES block explicit clicks on non-editable Button/TabItem chrome!
+  const monacoBase = {
+    cursor_kind: "ibeam",
+    pointer_pos: { x: 800, y: 500 },
+    uia_ok: true,
+    control_type_id: 50004,
+    is_enabled: true,
+    has_text_edit_pattern: true,
+    focus_rect: { left: 100, top: 100, width: 1, height: 1 },
+    point_uia_ok: true,
+    point_control_type_id: 50033, // Code editor Pane
+    point_is_enabled: true,
+  };
+  const monacoCodeTap = evaluateInputFocus(monacoBase, { requirePointerHit: true });
+  assert.equal(monacoCodeTap.editable, true);
+  assert.equal(monacoCodeTap.pointer_in_focus_rect, null);
+  const monacoTabTap = evaluateInputFocus(
+    { ...monacoBase, point_control_type_id: 50019 }, // TabItem
+    { requirePointerHit: true }
+  );
+  assert.equal(monacoTabTap.editable, false);
+  assert.equal(monacoTabTap.reason, "pointer_on_non_editable");
 });
 
 test("CatLink v1.6+ POST /api/v1/remote/signal query_input_focus: HTTP contract, warmup/stop lifecycle, zero WS spam & live Windows probe", async () => {
@@ -1388,18 +1488,25 @@ test("CatLink v1.6+ POST /api/v1/remote/signal query_input_focus: HTTP contract,
     assert.equal(stop.ok, true);
     assert.equal(fakeHost.state.getFocusStops(), 1);
 
-    // 4. Real Windows CUIAutomation8 probe smoke test (concurrent single-flight + fast warm queries + clean close)
+    // 4. Real Windows CUIAutomation8 probe smoke test (concurrent single-flight + fast warm queries + bounding rect & point fields + clean close)
     if (realProbe) {
-      const [c1, c2, c3] = await Promise.all([realProbe.query(), realProbe.query(), realProbe.query()]);
+      const [c1, c2, c3] = await Promise.all([
+        realProbe.query({ requirePointerHit: false }),
+        realProbe.query({ requirePointerHit: true }),
+        realProbe.query({ requirePointerHit: false }),
+      ]);
       assert.equal(typeof c1.editable, "boolean");
       assert.ok(["ibeam", "arrow", "other"].includes(c1.cursor_kind));
       assert.equal(typeof c1.control_type, "string");
       assert.equal(c1.degraded, undefined, "Live Windows focus probe should not degrade");
       assert.equal(c2.control_type, c1.control_type);
       assert.equal(c3.editable, c1.editable);
+      assert.ok(c1.pointer_in_focus_rect === null || typeof c1.pointer_in_focus_rect === "boolean");
+      assert.ok(c1.point_editable === null || typeof c1.point_editable === "boolean");
+      assert.ok(c1.focus_rect === null || (typeof c1.focus_rect.width === "number" && c1.focus_rect.width > 0));
 
-      const warm1 = await realProbe.query();
-      const warm2 = await realProbe.query();
+      const warm1 = await realProbe.query({ requirePointerHit: true });
+      const warm2 = await realProbe.query({ requirePointerHit: true });
       assert.equal(warm1.degraded, undefined);
       assert.ok(warm2.elapsed_ms < 250, `Expected fast warm query, got ${warm2.elapsed_ms}ms`);
       realProbe.close();
@@ -1407,6 +1514,144 @@ test("CatLink v1.6+ POST /api/v1/remote/signal query_input_focus: HTTP contract,
   } finally {
     realProbe?.close();
     ws?.close();
+    await gateway.close().catch(() => {});
+    await pool.close().catch(() => {});
+    ringStore.close();
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("CatLink v1.6+ v0.4.3 Warmup TTL/Cancel, Non-Blocking Prepare Clipboard Seed, Heartbeat Lease & Fast Orphan Reclaim", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v16-warmup-hb-"));
+  const ringStore = new RelayRingStore({ dbPath: path.join(tmpDir, "ring.sqlite") });
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_warmup_test",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore,
+    subscribedEntities: [CATLINK_OWNER_ENTITY],
+  });
+
+  let slowClipStarted = false;
+  const fakeHost = createFakeRemoteHostAdapter({ initialInstalled: true });
+  const origReadClip = fakeHost.readClipboardText.bind(fakeHost);
+  fakeHost.readClipboardText = async () => {
+    slowClipStarted = true;
+    await new Promise((r) => setTimeout(r, 450)); // Simulate slow PowerShell clipboard cold-start
+    return await origReadClip();
+  };
+
+  const gateway = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    bundleWorkDir: tmpDir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    remoteHostAdapter: fakeHost,
+    remoteConfig: {
+      device_id: "dev_warmup_host",
+      idle_shutdown_sec: 0,
+      session_max_idle_ms: 450,
+      tunnel_exit_grace_ms: 250,
+      clipboard_poll_ms: 120,
+    },
+  });
+
+  try {
+    await gateway.start();
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+
+    // 1. POST /session/warmup launches Apollo in background and auto-reclaims after short TTL when no session starts
+    const w1 = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/warmup`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ device_id: "dev_warmup_host", ttl_sec: 1 }),
+      })
+    ).json();
+    assert.equal(w1.ok, true);
+    assert.equal(w1.warmed, true);
+    assert.equal(w1.launching, true);
+    await waitUntil(() => fakeHost.state.getLaunchCalls() >= 1, 1500);
+    // Hard TTL insurance (1s) must stop Apollo & focus probe when user never enters remote session
+    await waitUntil(() => fakeHost.state.getStopCalls() >= 1, 2500);
+    assert.ok(fakeHost.state.getFocusStops() >= 1);
+
+    // 2. POST /session/warmup cancel=true immediately reclaims when idle, and preserves active session when busy
+    await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/warmup`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ device_id: "dev_warmup_host", ttl_sec: 60 }),
+      })
+    ).json();
+    await waitUntil(async () => (await fakeHost.getApolloStatus()).running, 1500);
+    const stopsBeforeCancel = fakeHost.state.getStopCalls();
+    const wCancel = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/warmup`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ device_id: "dev_warmup_host", cancel: true }),
+      })
+    ).json();
+    assert.equal(wCancel.ok, true);
+    assert.equal(wCancel.action, "cancelled_and_reclaimed");
+    await waitUntil(() => fakeHost.state.getStopCalls() > stopsBeforeCancel, 1500);
+
+    // 3. POST /session/prepare does NOT block on slow 450ms readClipboardText()!
+    const tPrep = Date.now();
+    const prep = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ display_mode: "primary" }),
+      })
+    ).json();
+    const prepElapsed = Date.now() - tPrep;
+    assert.equal(prep.ok, true);
+    assert.equal(slowClipStarted, true);
+    assert.ok(prepElapsed < 250, `Expected non-blocking prepare (<250ms), got ${prepElapsed}ms`);
+
+    // Cancel warmup while session is active MUST NOT kill Apollo!
+    const stopsWhileActive = fakeHost.state.getStopCalls();
+    const wKeep = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/warmup`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ device_id: "dev_warmup_host", cancel: true }),
+      })
+    ).json();
+    assert.equal(wKeep.action, "kept_active_session");
+    assert.equal(fakeHost.state.getStopCalls(), stopsWhileActive);
+
+    // 4. Heartbeat extends session past 450ms idle timeout; stopping heartbeats triggers automatic idle reclaim!
+    const sid = prep.data.session_id;
+    for (let i = 0; i < 3; i++) {
+      await new Promise((r) => setTimeout(r, 220));
+      const hb = await (
+        await fetch(`${gateway.baseUrl}/api/v1/remote/signal`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ host_id: "dev_warmup_host", session_id: sid, action: "heartbeat" }),
+        })
+      ).json();
+      assert.equal(hb.ok, true);
+      assert.equal(hb.active, true);
+    }
+    assert.equal(fakeHost.state.getStopCalls(), stopsWhileActive, "Active heartbeats must prevent idle reclaim");
+
+    // Stop sending heartbeats -> orphan session expires & Apollo automatically shuts down!
+    await waitUntil(() => fakeHost.state.getStopCalls() > stopsWhileActive, 2500);
+    const hbExpired = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/signal`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ host_id: "dev_warmup_host", session_id: sid, action: "heartbeat" }),
+      })
+    ).json();
+    assert.equal(hbExpired.ok, true);
+    assert.equal(hbExpired.active, false);
+    assert.equal(hbExpired.expired, true);
+  } finally {
     await gateway.close().catch(() => {});
     await pool.close().catch(() => {});
     ringStore.close();
