@@ -10,6 +10,7 @@ import readline from "node:readline";
 import { promisify } from "node:util";
 import { createRelayError } from "../protocol.mjs";
 import { truncateUtf8Bytes } from "./http-utils.mjs";
+import { WindowsInputFocusProbe } from "./remote-input-focus.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -243,6 +244,7 @@ export class RemoteHostAdapter {
   #inflightApolloStart = null;
   #inflightApolloStop = null;
   #clipWatcherChild = null;
+  #focusProbe = new WindowsInputFocusProbe();
   #closed = false;
 
   constructor(options = {}) {
@@ -328,6 +330,7 @@ export class RemoteHostAdapter {
 
   resetForStart() {
     this.#closed = false;
+    this.#focusProbe.resetForStart();
   }
 
   get apolloPorts() {
@@ -722,6 +725,30 @@ while ($true) {
     }
   }
 
+  warmupInputFocus() {
+    if (this.#closed) return;
+    this.#focusProbe.warmup();
+  }
+
+  async queryInputFocus() {
+    if (this.#closed) {
+      return {
+        editable: false,
+        cursor_kind: "other",
+        control_type: "Unknown",
+        reason: "adapter_closed",
+        has_caret: false,
+        caret_blinking: false,
+        elapsed_ms: 0,
+      };
+    }
+    return await this.#focusProbe.query();
+  }
+
+  stopInputFocusProbe() {
+    this.#focusProbe.stop();
+  }
+
   async writeClipboardText(text) {
     const str = String(text ?? "");
     const buf = Buffer.from(str, "utf8");
@@ -1106,6 +1133,7 @@ while ($true) {
   close() {
     this.#closed = true;
     this.stopClipboardWatcher();
+    this.#focusProbe.close();
     this.#apolloCookie = "";
   }
 }

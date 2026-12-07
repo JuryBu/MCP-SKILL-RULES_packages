@@ -339,6 +339,8 @@ export class CatLinkRemoteControl {
 
   #ensureClipboardMonitor() {
     if (this.#closed || this.#sessions.size === 0) return;
+    // Asynchronously prewarm the Win32/UIA3 input-focus probe so the first mobile tap hits ~1-2 ms warm path
+    this.#hostAdapter?.warmupInputFocus?.();
     // Prefer single long-lived OS sequence watcher (zero repeated PowerShell cold-starts)
     if (!this.#clipboardWatcherStop && typeof this.#hostAdapter.startClipboardWatcher === "function") {
       const stopFn = this.#hostAdapter.startClipboardWatcher(
@@ -369,6 +371,7 @@ export class CatLinkRemoteControl {
       clearInterval(this.#clipboardPollTimer);
       this.#clipboardPollTimer = null;
     }
+    this.#hostAdapter?.stopInputFocusProbe?.();
     this.#clipboardBaselineReady = false;
   }
 
@@ -1154,12 +1157,72 @@ export class CatLinkRemoteControl {
     if (this.#closed) {
       return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
     }
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : null;
+    const action = sanitizeShortToken(payload?.action || "", 32);
+    const kind = sanitizeShortToken(payload?.kind || "", 32);
+
+    // Lightweight synchronous host input-focus probe (for mobile auto-keyboard popup on editable fields)
+    if (action === "query_input_focus" || kind === "query_input_focus") {
+      if (!this.#checkRateLimit("signal_focus", 60, 10_000)) {
+        return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many input focus queries" } };
+      }
+      const targetHost = String(payload?.host_id ?? payload?.device_id ?? "").trim();
+      if (targetHost && !this.#matchesLocalDevice(targetHost)) {
+        return {
+          status: 404,
+          body: {
+            ok: false,
+            error_code: "DEVICE_NOT_FOUND",
+            error_message: `Unknown remote device: ${sanitizeShortToken(targetHost, 64)}`,
+          },
+        };
+      }
+      const maybeSid = typeof payload?.session_id === "string" ? payload.session_id.trim() : "";
+      if (maybeSid) {
+        const s = this.#sessions.get(maybeSid);
+        if (s) s.last_activity_ms = Date.now();
+      }
+      const probeRes =
+        typeof this.#hostAdapter?.queryInputFocus === "function"
+          ? await this.#hostAdapter.queryInputFocus()
+          : {
+              editable: false,
+              cursor_kind: "other",
+              control_type: "Unknown",
+              reason: "unsupported",
+              has_caret: false,
+              caret_blinking: false,
+              elapsed_ms: 0,
+            };
+      const focusData = {
+        editable: Boolean(probeRes?.editable),
+        cursor_kind:
+          probeRes?.cursor_kind === "ibeam" || probeRes?.cursor_kind === "arrow"
+            ? probeRes.cursor_kind
+            : "other",
+        control_type: String(probeRes?.control_type || "Unknown"),
+        device_id: this.#deviceId,
+        reason: String(probeRes?.reason || "none"),
+        has_caret: Boolean(probeRes?.has_caret),
+        caret_blinking: Boolean(probeRes?.caret_blinking),
+        elapsed_ms: Number.isFinite(Number(probeRes?.elapsed_ms)) ? Number(probeRes.elapsed_ms) : 0,
+        ...(probeRes?.degraded ? { degraded: true } : {}),
+      };
+      // Expose fields at both top-level and `data` so clients using either convention parse cleanly
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          ...focusData,
+          data: focusData,
+        },
+      };
+    }
+
     if (!this.#checkRateLimit("signal", 40, 10_000)) {
       return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote signaling requests" } };
     }
-    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : null;
     const sessionId = typeof payload?.session_id === "string" ? payload.session_id.trim() : "";
-    const kind = sanitizeShortToken(payload?.kind || "", 32);
     if (!sessionId || !kind) {
       return {
         status: 400,

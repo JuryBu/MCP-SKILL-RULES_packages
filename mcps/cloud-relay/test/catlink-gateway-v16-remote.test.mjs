@@ -26,6 +26,7 @@ import {
 } from "../src/index.mjs";
 import { sha256Hex, signClusterManifest } from "../src/crypto.mjs";
 import { RemoteHostAdapter } from "../src/gateway/remote-host-adapter.mjs";
+import { WindowsInputFocusProbe, evaluateInputFocus } from "../src/gateway/remote-input-focus.mjs";
 import { generateSelfSignedCert } from "../src/lan-direct.mjs";
 
 const CLUSTER_SECRET = "catlink-v16-remote-cluster-secret-32-bytes-000";
@@ -47,6 +48,17 @@ function createFakeRemoteHostAdapter({ wallpaperPath = null, initialInstalled = 
   let stopCalls = 0;
   let launchCalls = 0;
   let stopDelayMs = 0;
+  let focusWarmups = 0;
+  let focusStops = 0;
+  let focusResult = {
+    editable: true,
+    cursor_kind: "ibeam",
+    control_type: "Edit",
+    reason: "uia_edit",
+    has_caret: true,
+    caret_blinking: true,
+    elapsed_ms: 4,
+  };
   const pairedClients = new Set();
   const pairCalls = [];
   const clipReads = { count: 0 };
@@ -56,6 +68,9 @@ function createFakeRemoteHostAdapter({ wallpaperPath = null, initialInstalled = 
       setInstalled: (v) => { installed = Boolean(v); },
       setRunning: (v) => { running = Boolean(v); },
       setStopDelayMs: (ms) => { stopDelayMs = Number(ms) || 0; },
+      setFocusResult: (res) => { focusResult = { ...res }; },
+      getFocusWarmups: () => focusWarmups,
+      getFocusStops: () => focusStops,
       setClipboardExternal: (txt) => { clipboard = String(txt); },
       getClipboard: () => clipboard,
       getStopCalls: () => stopCalls,
@@ -143,6 +158,15 @@ function createFakeRemoteHostAdapter({ wallpaperPath = null, initialInstalled = 
       stopCalls += 1;
       running = false;
       return { stopped: true, via: "mock" };
+    },
+    warmupInputFocus() {
+      focusWarmups += 1;
+    },
+    async queryInputFocus() {
+      return { ...focusResult };
+    },
+    stopInputFocusProbe() {
+      focusStops += 1;
     },
     close() {},
   };
@@ -637,6 +661,19 @@ test("CatLink v1.6 Remote Control 5G E2E: Real dual-cloud RPC allowlist, payload
     });
     assert.equal(sigRpc.status, 200);
 
+    // 5G RPC query_input_focus works without session_id and returns both top-level and data fields without cloud spam
+    const focusRpc = await send5gRpc("POST", "/api/v1/remote/signal", {
+      host_id: "dev_5g_host",
+      action: "query_input_focus",
+    });
+    assert.equal(focusRpc.status, 200);
+    assert.equal(focusRpc.body.ok, true);
+    assert.equal(focusRpc.body.editable, true);
+    assert.equal(focusRpc.body.cursor_kind, "ibeam");
+    assert.equal(focusRpc.body.control_type, "Edit");
+    assert.equal(focusRpc.body.data.editable, true);
+    assert.equal(focusRpc.body.data.control_type, "Edit");
+
     await waitUntil(
       () =>
         receivedControl.some((r) => r.payload.op === CATLINK_OP_REMOTE_CLIPBOARD) &&
@@ -1020,6 +1057,359 @@ test("CatLink v1.6 Apollo v0.4.6 Cookie auth + fail-open rejection + Legacy Basi
     ringStore.close();
     await new Promise((r) => apolloServer.close(r));
     await new Promise((r) => legacyServer.close(r));
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("CatLink v1.6+ Input Focus Classifier: accurate editable vs read-only matrix across Chrome, Electron, Win32, Terminal & fallback", () => {
+  // 1. Real Electron/Antigravity chat composer (ComboBox + TextEditPattern + writable ValuePattern) -> TRUE
+  const agComposer = evaluateInputFocus({
+    cursor_kind: "arrow",
+    has_caret: false,
+    caret_blinking: false,
+    fg_proc: "Antigravity",
+    uia_ok: true,
+    control_type_id: 50003,
+    is_enabled: true,
+    has_value_pattern: true,
+    value_read_only: false,
+    has_text_pattern: true,
+    has_text_edit_pattern: true,
+    aria_role: "combobox",
+  });
+  assert.equal(agComposer.editable, true);
+  assert.equal(agComposer.control_type, "ComboBox");
+
+  // 2. Electron/Antigravity chat reading pane -> FALSE
+  const agPane = evaluateInputFocus({
+    cursor_kind: "arrow",
+    uia_ok: true,
+    control_type_id: 50033,
+    is_enabled: true,
+    has_value_pattern: false,
+    has_text_edit_pattern: false,
+  });
+  assert.equal(agPane.editable, false);
+  assert.equal(agPane.control_type, "Pane");
+
+  // 3. Chrome/Edge read-only web article even with IDC_IBEAM cursor -> FALSE (critical anti-false-positive!)
+  const chromeArticle = evaluateInputFocus({
+    cursor_kind: "ibeam",
+    has_caret: false,
+    uia_ok: true,
+    control_type_id: 50030, // Document
+    is_enabled: true,
+    has_value_pattern: false,
+    has_text_pattern: true,
+    has_text_edit_pattern: false,
+    legacy_state: 0x40,
+  });
+  assert.equal(chromeArticle.editable, false);
+  assert.equal(chromeArticle.cursor_kind, "ibeam");
+  assert.equal(chromeArticle.control_type, "Document");
+
+  // 4. Standard Edit input -> TRUE
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "ibeam",
+      uia_ok: true,
+      control_type_id: 50004,
+      is_enabled: true,
+      has_value_pattern: true,
+      value_read_only: false,
+    }).editable,
+    true
+  );
+
+  // 5. Password field -> TRUE
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "arrow",
+      uia_ok: true,
+      control_type_id: 50004,
+      is_enabled: true,
+      is_password: true,
+    }).editable,
+    true
+  );
+
+  // 6. Read-only <input readonly> -> FALSE
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "ibeam",
+      uia_ok: true,
+      control_type_id: 50004,
+      is_enabled: true,
+      has_value_pattern: true,
+      value_read_only: true,
+    }).editable,
+    false
+  );
+
+  // 7. Disabled <input disabled> -> FALSE
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "arrow",
+      uia_ok: true,
+      control_type_id: 50004,
+      is_enabled: false,
+      has_value_pattern: true,
+      value_read_only: false,
+    }).editable,
+    false
+  );
+
+  // 8. Win32 ES_READONLY Edit -> FALSE (and non-Edit class with 0x0800 bit NOT misclassified!)
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "ibeam",
+      focus_class: "Edit",
+      focus_style: 0x50010800, // ES_READONLY
+      has_caret: true,
+      caret_blinking: true,
+      uia_ok: true,
+      control_type_id: 50004,
+      is_enabled: true,
+    }).editable,
+    false
+  );
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "arrow",
+      focus_class: "Chrome_WidgetWin_1",
+      focus_style: 0x15c70800, // bit 0x0800 is NOT ES_READONLY on Chrome_WidgetWin_1!
+      uia_ok: true,
+      control_type_id: 50004,
+      is_enabled: true,
+      has_value_pattern: true,
+      value_read_only: false,
+    }).editable,
+    true
+  );
+
+  // 9. Read-only DropDownList ComboBox -> FALSE vs editable ComboBox -> TRUE
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "arrow",
+      uia_ok: true,
+      control_type_id: 50003,
+      is_enabled: true,
+      has_value_pattern: true,
+      value_read_only: false,
+      has_text_pattern: false,
+      has_text_edit_pattern: false,
+      has_caret: false,
+    }).editable,
+    false
+  );
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "ibeam",
+      uia_ok: true,
+      control_type_id: 50003,
+      is_enabled: true,
+      has_value_pattern: true,
+      value_read_only: false,
+      has_caret: true,
+    }).editable,
+    true
+  );
+
+  // 10. Win11 Notepad / rich editable Document (TextEditPattern) -> TRUE
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "ibeam",
+      uia_ok: true,
+      control_type_id: 50030,
+      is_enabled: true,
+      has_text_edit_pattern: true,
+    }).editable,
+    true
+  );
+
+  // 11. Web contenteditable div with aria_role=textbox -> TRUE
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "ibeam",
+      uia_ok: true,
+      control_type_id: 50026, // Group
+      is_enabled: true,
+      aria_role: "textbox",
+    }).editable,
+    true
+  );
+
+  // 12. Windows Terminal text surface -> TRUE, but clicking terminal TabItem/Button -> FALSE
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "ibeam",
+      fg_proc: "WindowsTerminal",
+      uia_class: "TermControl",
+      uia_ok: true,
+      control_type_id: 50030,
+      is_enabled: true,
+    }).editable,
+    true
+  );
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "arrow",
+      fg_proc: "WindowsTerminal",
+      uia_ok: true,
+      control_type_id: 50019, // TabItem
+      is_enabled: true,
+    }).editable,
+    false
+  );
+
+  // 13. Desktop ListItem / Button -> FALSE even if stale caret exists
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "arrow",
+      has_caret: true,
+      caret_blinking: true,
+      uia_ok: true,
+      control_type_id: 50007, // ListItem
+      is_enabled: true,
+    }).editable,
+    false
+  );
+
+  // 14. Custom self-drawn chat box with active blinking caret -> TRUE
+  assert.equal(
+    evaluateInputFocus({
+      cursor_kind: "ibeam",
+      has_caret: true,
+      caret_blinking: true,
+      caret_non_empty: true,
+      uia_ok: true,
+      control_type_id: 50025, // Custom
+      is_enabled: true,
+    }).editable,
+    true
+  );
+
+  // 15. UIA unavailable fallback: ibeam alone -> FALSE, blinking caret -> TRUE
+  assert.equal(
+    evaluateInputFocus({ cursor_kind: "ibeam", has_caret: false, uia_ok: false }).editable,
+    false
+  );
+  assert.equal(
+    evaluateInputFocus({ cursor_kind: "arrow", has_caret: true, caret_blinking: true, caret_non_empty: true, uia_ok: false }).editable,
+    true
+  );
+});
+
+test("CatLink v1.6+ POST /api/v1/remote/signal query_input_focus: HTTP contract, warmup/stop lifecycle, zero WS spam & live Windows probe", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v16-focus-"));
+  const ringStore = new RelayRingStore({ dbPath: path.join(tmpDir, "ring.sqlite") });
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_focus_test",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore,
+    subscribedEntities: [CATLINK_OWNER_ENTITY],
+  });
+  const fakeHost = createFakeRemoteHostAdapter({ initialInstalled: true });
+  const gateway = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    bundleWorkDir: tmpDir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    remoteHostAdapter: fakeHost,
+    remoteConfig: { device_id: "dev_focus_host" },
+  });
+
+  let ws;
+  const realProbe = process.platform === "win32" ? new WindowsInputFocusProbe({ idleExitMs: 15_000 }) : null;
+  try {
+    await gateway.start();
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+    ws = await connectTestWs(gateway.baseUrl, AUTH_TOKEN);
+
+    // 1. Query with matching host_id (no session_id needed), verify dual-level fields & zero remote_signal WS broadcast
+    const wsBefore = ws.events.length;
+    fakeHost.state.setFocusResult({
+      editable: false,
+      cursor_kind: "arrow",
+      control_type: "Pane",
+      reason: "uia_not_editable",
+      has_caret: false,
+      caret_blinking: false,
+      elapsed_ms: 2,
+    });
+    const res1 = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/signal`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ host_id: "dev_focus_host", action: "query_input_focus" }),
+      })
+    ).json();
+    assert.equal(res1.ok, true);
+    assert.equal(res1.editable, false);
+    assert.equal(res1.cursor_kind, "arrow");
+    assert.equal(res1.control_type, "Pane");
+    assert.equal(res1.data.editable, false);
+    assert.equal(res1.data.control_type, "Pane");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      ws.events.slice(wsBefore).some((e) => e.type === "remote_signal"),
+      false,
+      "query_input_focus must not spam remote_signal WebSocket events"
+    );
+
+    // 2. Mismatched host_id returns 404 DEVICE_NOT_FOUND
+    const badHost = await fetch(`${gateway.baseUrl}/api/v1/remote/signal`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ host_id: "other_unknown_host", action: "query_input_focus" }),
+    });
+    assert.equal(badHost.status, 404);
+    assert.equal((await badHost.json()).error_code, "DEVICE_NOT_FOUND");
+
+    // 3. Session prepare triggers warmupInputFocus(); session stop triggers stopInputFocusProbe()
+    assert.equal(fakeHost.state.getFocusWarmups(), 0);
+    const prep = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ display_mode: "primary" }),
+      })
+    ).json();
+    assert.equal(prep.ok, true);
+    assert.equal(fakeHost.state.getFocusWarmups(), 1);
+    const stop = await (
+      await fetch(`${gateway.baseUrl}/api/v1/remote/session/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ session_id: prep.data.session_id, immediate: true }),
+      })
+    ).json();
+    assert.equal(stop.ok, true);
+    assert.equal(fakeHost.state.getFocusStops(), 1);
+
+    // 4. Real Windows CUIAutomation8 probe smoke test (concurrent single-flight + fast warm queries + clean close)
+    if (realProbe) {
+      const [c1, c2, c3] = await Promise.all([realProbe.query(), realProbe.query(), realProbe.query()]);
+      assert.equal(typeof c1.editable, "boolean");
+      assert.ok(["ibeam", "arrow", "other"].includes(c1.cursor_kind));
+      assert.equal(typeof c1.control_type, "string");
+      assert.equal(c1.degraded, undefined, "Live Windows focus probe should not degrade");
+      assert.equal(c2.control_type, c1.control_type);
+      assert.equal(c3.editable, c1.editable);
+
+      const warm1 = await realProbe.query();
+      const warm2 = await realProbe.query();
+      assert.equal(warm1.degraded, undefined);
+      assert.ok(warm2.elapsed_ms < 250, `Expected fast warm query, got ${warm2.elapsed_ms}ms`);
+      realProbe.close();
+    }
+  } finally {
+    realProbe?.close();
+    ws?.close();
+    await gateway.close().catch(() => {});
+    await pool.close().catch(() => {});
+    ringStore.close();
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });
