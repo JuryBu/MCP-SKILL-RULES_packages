@@ -102,3 +102,43 @@ test("non-antigravity custom executablePath does not implicitly scan default ant
   const found = await mod.discoverAntigravityProcesses({ executablePath: "C:\\Windsurf\\language_server_windows_x64.exe" });
   assert.deepEqual(found, []);
 });
+
+
+test("2.34.0 hub mode probes only known httpPort in describe() and describeHost(), never hitting sibling httpsPort with plain HTTP", async context => {
+  const now = Date.now();
+  const rows = [
+    { pid: 404, csrf: null, created_ms: now, ports: [50430, 50365, 50366], host_pid: 400, host_ports: [50356] },
+  ];
+  const { mod, daemonDir } = await setupFixture(context, rows);
+  await writeFile(join(daemonDir, "hub_50366.json"), JSON.stringify({
+    pid: 404, httpsPort: 50365, httpPort: 50366, lsVersion: "2.38.0", csrfToken: "hub-tls-quiet-token",
+  }));
+
+  const hitPorts = [];
+  const transport = new mod.AntigravityLsTransport({
+    discover: opts => mod.discoverAntigravityProcesses({ ...opts, executablePath, daemonDir }),
+    fetchImpl: async url => {
+      const port = Number(new URL(url).port);
+      hitPorts.push(port);
+      if (port !== 50366) throw new Error(`unexpected HTTP hit on non-httpPort ${port}`);
+      return Response.json({
+        trajectorySummaries: {
+          "11111111-2222-4333-8444-555555555555": {
+            trajectoryId: "traj-quiet",
+            status: "CASCADE_RUN_STATUS_IDLE",
+            stepCount: 1,
+            trajectoryMetadata: { rootConversationId: "11111111-2222-4333-8444-555555555555" },
+          },
+        },
+      });
+    },
+  });
+  context.after(() => transport.close());
+
+  const hostRes = await transport.describeHost();
+  assert.equal(hostRes.host_online, true);
+  assert.equal(hostRes.responding_pid, 404);
+  const desc = await transport.describe({ conversation_id: "11111111-2222-4333-8444-555555555555" });
+  assert.equal(desc.trajectory_id, "traj-quiet");
+  assert.deepEqual(hitPorts, [50366, 50366]);
+});

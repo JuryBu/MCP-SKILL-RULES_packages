@@ -9,6 +9,8 @@ import { antigravityWorkspaceLabels } from "../antigravity-summary-index.mjs";
 
 const execute = promisify(execFile);
 const discoveryFlights = new Map();
+const hubKnownHttpPorts = new Map();
+const HUB_KNOWN_PORTS_LIMIT = 32;
 const SERVICE = "exa.language_server_pb.LanguageServerService";
 const METHODS = new Set(["GetAllCascadeTrajectories", "GetCascadeTrajectorySteps", "GetCascadeTrajectoryGeneratorMetadata", "GetCascadeModelConfigData", "SendUserCascadeMessage"]);
 const CONTENT_INDEX_BYTES = 2 * 1024 * 1024;
@@ -325,7 +327,26 @@ async function parseHubContent(filePath, mtimeMs, pid, portSet, signal) {
   if (parsed.pid !== pid || !Number.isInteger(parsed.httpPort) || !portSet.has(parsed.httpPort)) return null;
   const csrf = validCsrfText(parsed.csrfToken);
   if (!csrf) return null;
-  return { csrf, httpPort: parsed.httpPort, mtimeMs };
+  const httpsPort = Number.isInteger(parsed.httpsPort) && parsed.httpsPort > 0 && parsed.httpsPort <= 65535
+    && parsed.httpsPort !== parsed.httpPort
+    ? parsed.httpsPort
+    : null;
+  return { csrf, httpPort: parsed.httpPort, httpsPort, mtimeMs };
+}
+
+function rememberHubKnownPorts(pid, httpPort, httpsPort) {
+  if (hubKnownHttpPorts.has(pid)) hubKnownHttpPorts.delete(pid);
+  else if (hubKnownHttpPorts.size >= HUB_KNOWN_PORTS_LIMIT) {
+    const oldest = hubKnownHttpPorts.keys().next().value;
+    if (oldest !== undefined) hubKnownHttpPorts.delete(oldest);
+  }
+  hubKnownHttpPorts.set(pid, { httpPort, httpsPort });
+}
+
+function getKnownHubPorts(candidate) {
+  const known = hubKnownHttpPorts.get(candidate?.pid);
+  if (!known || !Array.isArray(candidate?.ports) || !candidate.ports.includes(known.httpPort)) return null;
+  return known;
 }
 
 async function readHubRecord(filePath, pid, portSet, minMtimeMs, signal) {
@@ -400,6 +421,7 @@ async function resolveHubDaemonCandidate(pid, allPorts, createdMs, daemonDir, si
   if (matches.some(item => item.mtimeMs === best.mtimeMs && (item.csrf !== best.csrf || item.httpPort !== best.httpPort))) {
     return null;
   }
+  rememberHubKnownPorts(pid, best.httpPort, best.httpsPort);
   return { csrf: best.csrf, ports: [best.httpPort, ...allPorts.filter(port => port !== best.httpPort)].slice(0, 8) };
 }
 
@@ -470,6 +492,7 @@ async function queryAntigravityProcesses(expected, daemonDir, signal) {
         csrf = requireText(resolved.csrf, "csrf", 4096);
         ports = resolved.ports;
       } else {
+        hubKnownHttpPorts.delete(pid);
         const checked = validCsrfText(requireText(candidate.csrf, "csrf", 4096));
         if (!checked) throw failure();
         csrf = checked;
@@ -638,12 +661,19 @@ export class AntigravityLsTransport {
       if (operationSignal.aborted) throw failure("ls_cancelled");
       const matches = [];
       for (const candidate of candidates) {
-        for (const port of candidate.ports) {
+        const knownHub = getKnownHubPorts(candidate);
+        const candidatePorts = knownHub
+          ? [knownHub.httpPort, ...candidate.ports.filter(port => port !== knownHub.httpPort && port !== knownHub.httpsPort)]
+          : candidate.ports;
+        let hubPrimaryResponded = false;
+        for (const port of candidatePorts) {
+          if (knownHub && hubPrimaryResponded) break;
           const endpoint = { pid: candidate.pid, csrf: candidate.csrf, port, ls_ports: candidate.ports,
             ...(candidate.host_pid ? { host_pid: candidate.host_pid, host_ports: candidate.host_ports } : {}),
           };
           try {
             const body = await this.request(endpoint, "GetAllCascadeTrajectories", {}, operationSignal);
+            if (knownHub && port === knownHub.httpPort) hubPrimaryResponded = true;
             const summary = body.trajectorySummaries?.[cascadeId];
             let description;
             if (summary) {
@@ -1031,10 +1061,25 @@ export class AntigravityLsTransport {
       if (!Array.isArray(candidates)) throw failure("ls_discovery_failed");
       instanceCount = candidates.length;
       if (!instanceCount) return { source, host_online: false, instance_count: 0, code: "ls_process_not_found" };
-      const probes = candidates.flatMap(candidate => candidate.ports.map(async port => {
-        await Promise.race([this.request({ pid: candidate.pid, csrf: candidate.csrf, port }, "GetAllCascadeTrajectories", {}, controller.signal), aborted]);
-        return candidate.pid;
-      }));
+      const probes = candidates
+        .filter(candidate => Array.isArray(candidate.ports) && candidate.ports.length > 0)
+        .map(async candidate => {
+          const knownHub = getKnownHubPorts(candidate);
+          const orderedPorts = knownHub
+            ? [knownHub.httpPort, ...candidate.ports.filter(port => port !== knownHub.httpPort && port !== knownHub.httpsPort)]
+            : candidate.ports;
+          let lastError;
+          for (const port of orderedPorts) {
+            if (controller.signal.aborted || this.closed) throw failure(this.closed ? "ls_closed" : controller.signal.reason);
+            try {
+              await Promise.race([this.request({ pid: candidate.pid, csrf: candidate.csrf, port }, "GetAllCascadeTrajectories", {}, controller.signal), aborted]);
+              return candidate.pid;
+            } catch (error) {
+              lastError = error;
+            }
+          }
+          throw lastError ?? failure("ls_host_unavailable");
+        });
       if (!probes.length) return { source, host_online: "unknown", instance_count: instanceCount, code: "ls_endpoint_not_found" };
       const pid = await Promise.any(probes);
       if (controller.signal.aborted || this.closed) return { source, host_online: "unknown", instance_count: instanceCount, code: this.closed ? "ls_closed" : controller.signal.reason };

@@ -1112,3 +1112,35 @@ test("private Codex v2 wrapper cancellation and invalid snapshots add no probe o
   await assert.rejects(abortedDuringRead, /cancel during snapshot/u);
   assert.equal(requests, 0);
 });
+
+
+test("AG describeHost probes ports sequentially per candidate (no TLS noise on sibling HTTPS ports) and falls back if ports[0] fails", async context => {
+  const probedPorts = [];
+  const agPrimaryOk = transport(context, {
+    discover: async () => [{ ...candidate, ports: [59903, 59902, 59904] }],
+    fetchImpl: async url => {
+      const port = Number(new URL(url).port);
+      probedPorts.push(port);
+      if (port === 59903) return Response.json({});
+      throw new Error("should not hit sibling HTTPS port when primary HTTP port succeeds");
+    },
+  });
+  const okRes = await agPrimaryOk.describeHost();
+  assert.equal(okRes.host_online, true);
+  assert.equal(okRes.responding_pid, candidate.pid);
+  assert.deepEqual(probedPorts, [59903]);
+
+  const fallbackPorts = [];
+  const agFallback = transport(context, {
+    discover: async () => [{ ...candidate, ports: [59902, 59903] }],
+    fetchImpl: async url => {
+      const port = Number(new URL(url).port);
+      fallbackPorts.push(port);
+      if (port === 59903) return Response.json({});
+      throw new Error("TLS handshake error on port 59902");
+    },
+  });
+  const fbRes = await agFallback.describeHost();
+  assert.equal(fbRes.host_online, true);
+  assert.deepEqual(fallbackPorts, [59902, 59903]);
+});
