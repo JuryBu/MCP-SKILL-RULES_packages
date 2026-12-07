@@ -774,3 +774,39 @@ for (const routes of [true, false]) {
     assert.equal(state.snapshots().length, 3);
   });
 }
+
+
+test("rejects lookalike malformed UUID conversation IDs for antigravity/codex before creating lazy bindings or messages", async context => {
+  const { isMalformedUuidLookalike, normalizeConversationAddress } = await import("../src/conversation-directory.mjs");
+  const state = await fixture(context);
+
+  const badIds = [
+    "11111111-2222-4333-8444-5555555555555", // 37 chars (extra digit in last segment)
+    "11111111-2222-4333-8444-55555555555",   // 35 chars (missing digit)
+    "11111111-2222-4333-8444-55555555555g",  // non-hex char in UUID
+  ];
+  for (const badId of badIds) {
+    assert.equal(isMalformedUuidLookalike(badId), true, `must detect malformed UUID: ${badId}`);
+    for (const host of ["antigravity", "codex"]) {
+      const badTarget = { machine_id: callerA.machine_id, host, surface: "desktop", conversation_id: badId };
+      expectFailure(await state.raw(callerA, "resolve_target", address(badTarget)), "invalid_input");
+      expectFailure(await state.raw(callerA, "send_message", sendInput(callerA, badTarget)), "invalid_input");
+      assert.equal(state.store.findBindingByIdentity(identityKey(badTarget)), null, "must not pollute conversation_bindings");
+    }
+    // Non-UUID hosts (e.g. windsurf) remain unaffected
+    assert.equal(
+      normalizeConversationAddress({ machine_id: "m1", host: "windsurf", surface: "desktop", conversation_id: badId }, "m1").conversation_id,
+      badId,
+    );
+  }
+  assert.equal(state.calls.deliveries.length, 0);
+
+  // Standard 36-char UUID and non-UUID synthetic IDs pass cleanly
+  const validUuid = "11111111-2222-4333-8444-555555555555";
+  assert.equal(isMalformedUuidLookalike(validUuid), false);
+  assert.equal(isMalformedUuidLookalike("synthetic-target-conv-0001"), false);
+  const resolved = await state.call(callerA, "resolve_target", address({
+    machine_id: callerA.machine_id, host: "antigravity", surface: "desktop", conversation_id: validUuid,
+  }));
+  assert.equal(resolved.target.conversation_id, validUuid);
+});

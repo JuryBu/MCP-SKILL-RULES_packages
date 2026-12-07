@@ -12,10 +12,25 @@ export function normalizeHostScope(value) {
   };
 }
 
+const UUID_HOSTS = new Set(["antigravity", "codex"]);
+const STANDARD_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const LOOKALIKE_UUID_RE = /^[0-9a-z]{6,10}-[0-9a-z]{3,6}-[0-9a-z]{3,6}-[0-9a-z]{3,6}-[0-9a-z]{9,16}$/iu;
+
+export function isMalformedUuidLookalike(conversationId) {
+  if (typeof conversationId !== "string" || STANDARD_UUID_RE.test(conversationId)) return false;
+  if (!LOOKALIKE_UUID_RE.test(conversationId)) return false;
+  const stripped = conversationId.replaceAll("-", "");
+  const hexChars = (stripped.match(/[0-9a-f]/giu) ?? []).length;
+  return hexChars / stripped.length >= 0.75;
+}
+
 export function normalizeConversationAddress(value, machineId) {
   assertExactKeys(value, ["machine_id", "host", "surface", "conversation_id"], "对话地址");
   const identity = normalizeIdentity({ ...value, machine_id: value.machine_id ?? machineId });
   if (identity.conversation_id === "*") throw new CoreError("invalid_input", "对话地址须填写具体对话ID");
+  if (UUID_HOSTS.has(identity.host) && isMalformedUuidLookalike(identity.conversation_id)) {
+    throw new CoreError("invalid_input", "对话ID疑似拼错的标准UUID（应为 8-4-4-4-12 共 36 位十六进制字符），请核对完整对话ID后重试");
+  }
   return identity;
 }
 
