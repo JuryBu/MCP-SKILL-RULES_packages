@@ -1,4 +1,4 @@
-import { DELIVERY_STAGES } from "../protocol.mjs";
+import { CATLINK_PEER_SYNC_ENTITY, DELIVERY_STAGES } from "../protocol.mjs";
 import {
   DEFAULT_DELIVERY_TRACKER_MAX_LIFETIME_MS,
   DEFAULT_DELIVERY_TRACKER_POLL_MS,
@@ -44,6 +44,7 @@ export class CatLinkDeliveryTracker {
   #pool;
   #coreBridge;
   #broadcastWs;
+  #ownerSyncEntity;
   #timeoutMs;
   #pollMs;
   #slowPollMs;
@@ -64,6 +65,7 @@ export class CatLinkDeliveryTracker {
     pool,
     coreBridge = null,
     broadcastWs,
+    ownerSyncEntity = null,
     timeoutMs = DEFAULT_DELIVERY_TRACKER_TIMEOUT_MS,
     pollMs = DEFAULT_DELIVERY_TRACKER_POLL_MS,
     slowPollMs = DEFAULT_DELIVERY_TRACKER_SLOW_POLL_MS,
@@ -72,6 +74,7 @@ export class CatLinkDeliveryTracker {
     this.#pool = pool;
     this.#coreBridge = coreBridge ?? null;
     this.#broadcastWs = broadcastWs;
+    this.#ownerSyncEntity = ownerSyncEntity ?? null;
     this.#timeoutMs = Math.max(500, Number(timeoutMs) || DEFAULT_DELIVERY_TRACKER_TIMEOUT_MS);
     this.#pollMs = Math.max(100, Math.min(45_000, Number(pollMs) || DEFAULT_DELIVERY_TRACKER_POLL_MS));
     this.#slowPollMs = Math.max(50, Number(slowPollMs) || DEFAULT_DELIVERY_TRACKER_SLOW_POLL_MS);
@@ -141,6 +144,12 @@ export class CatLinkDeliveryTracker {
     if (this.#pool.ringStore?.isClosed) {
       return { updated: false, tombstoned: false, current: null, sentNodeId: null, sentNodeIds: [] };
     }
+    const isConv = typeof targetEntity === "string" && targetEntity.startsWith("conv:");
+    const mirrorEntities = this.#ownerSyncEntity && isConv ? [CATLINK_PEER_SYNC_ENTITY] : null;
+    const stateMeta = {
+      ...(coreMessageId ? { core_message_id: coreMessageId } : {}),
+      ...(isConv ? { conversation_entity: targetEntity } : {}),
+    };
     return this.#pool.reportStateTrack({
       msgId,
       targetEntity,
@@ -150,8 +159,9 @@ export class CatLinkDeliveryTracker {
       ackSeq,
       result,
       note,
-      meta: coreMessageId ? { core_message_id: coreMessageId } : {},
+      meta: stateMeta,
       fanoutAllNodes: true,
+      mirrorEntities,
     });
   }
 

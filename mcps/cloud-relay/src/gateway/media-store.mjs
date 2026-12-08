@@ -191,8 +191,20 @@ export class CatLinkMediaStore {
   }
   unpinUpload(fileId) {
     const next = (this.#pinnedUploadCounts.get(fileId) ?? 1) - 1;
-    if (next <= 0) this.#pinnedUploadCounts.delete(fileId);
-    else this.#pinnedUploadCounts.set(fileId, next);
+    if (next <= 0) {
+      this.#pinnedUploadCounts.delete(fileId);
+      const item = this.#uploadedFiles.get(fileId);
+      if (
+        item &&
+        normalizeUploadScope(item.scope) === "transfer" &&
+        !this.#pool.ringStore?.isClosed &&
+        this.#pool.isTransferFileTombstoned(fileId)
+      ) {
+        void this.deleteUploadedFile(fileId).catch(() => {});
+      }
+    } else {
+      this.#pinnedUploadCounts.set(fileId, next);
+    }
   }
   pinThumb(fileId) {
     this.#pinnedThumbCounts.set(fileId, (this.#pinnedThumbCounts.get(fileId) ?? 0) + 1);
@@ -273,6 +285,11 @@ export class CatLinkMediaStore {
         this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
         continue;
       }
+      if (scope === "transfer" && this.#pool.isTransferFileTombstoned(item.file_id)) {
+        this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
+        await fs.unlink(item.filePath).catch(() => {});
+        continue;
+      }
       const st = await fs.stat(item.filePath).catch(() => null);
       if (!st || !st.isFile()) {
         this.#pool.ringStore.deleteUploadCacheEntry(item.file_id);
@@ -303,6 +320,11 @@ export class CatLinkMediaStore {
     for (const item of persistedThumbs) {
       if (!isPathInsideRoot(this.#chatThumbsRoot, item.filePath)) {
         this.#pool.ringStore.deleteChatThumbEntry(item.file_id);
+        continue;
+      }
+      if (this.#pool.isTransferFileTombstoned(item.file_id)) {
+        this.#pool.ringStore.deleteChatThumbEntry(item.file_id);
+        await fs.unlink(item.filePath).catch(() => {});
         continue;
       }
       const st = await fs.stat(item.filePath).catch(() => null);
@@ -501,6 +523,7 @@ export class CatLinkMediaStore {
     pinUntilMs = 0,
     explicitMime = null,
     scope = "upload",
+    createdAtMs = null,
   }) {
     const normScope = normalizeUploadScope(scope);
     const targetRoot = normScope === "transfer" ? this.#transferRoot : this.#uploadRoot;
@@ -519,6 +542,8 @@ export class CatLinkMediaStore {
       }
 
       const now = Date.now();
+      const effectiveCreatedAtMs =
+        Number.isFinite(Number(createdAtMs)) && Number(createdAtMs) > 0 ? Math.floor(Number(createdAtMs)) : now;
       const meta = {
         file_id: fileId,
         name: safeName,
@@ -527,7 +552,7 @@ export class CatLinkMediaStore {
         sha256,
         filePath: destPath,
         scope: normScope,
-        created_at_ms: now,
+        created_at_ms: effectiveCreatedAtMs,
         lastUsedMs: now,
         touchSeq: this.#nextTouchSeq(),
         pinUntilMs,
@@ -961,6 +986,19 @@ export class CatLinkMediaStore {
       if (pinnedPaths.has(norm) || this.#isLiveUploadPath(norm)) continue;
       if (st?.isFile()) clearedBytes += st.size;
       await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+    }
+
+    // Only sweep inactive leftover `.tmp.` fragments inside transferRoot (never delete tracked transfer items)
+    const diskTransfer = await fs.readdir(this.#transferRoot, { withFileTypes: true }).catch(() => []);
+    for (const ent of diskTransfer) {
+      if (!ent.isFile() || !ent.name.includes(".tmp.")) continue;
+      const full = path.join(this.#transferRoot, ent.name);
+      const norm = normFsPath(full);
+      if (this.#activeTempPaths.has(norm) || this.#activeUploads > 0) continue;
+      const st = await fs.stat(full).catch(() => null);
+      if (this.#activeTempPaths.has(norm)) continue;
+      if (st?.isFile()) clearedBytes += st.size;
+      await fs.unlink(full).catch(() => {});
     }
 
     const diskThumbs = await fs.readdir(this.#chatThumbsRoot, { withFileTypes: true }).catch(() => []);

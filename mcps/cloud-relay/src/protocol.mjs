@@ -108,21 +108,35 @@ export function createRelayError(code, message, extra = undefined) {
   return err;
 }
 
+export const TRANSFER_TOMBSTONE_ENTITY_ID = "sys:transfer_tombstone";
+export const CATLINK_PEER_SYNC_ENTITY = "L_catlink_owner_sync";
+
 /**
- * Resolves the canonical logical entity for P_owner-routed envelopes (`owner_outbound` and `owner_transfer`)
- * so assigned conv:/board: replies and File Transfer Assistant items never pollute owner:inbox.
+ * Resolves the canonical logical entity for P_owner / peer-sync routed envelopes (`owner_outbound`,
+ * `owner_transfer`, `owner_sent`, `message` with `meta.conversation_entity`, and `owner_transfer_delete`)
+ * so assigned conv:/board: messages, File Transfer Assistant items, and deletion tombstones never pollute owner:inbox.
  */
 export function resolveOwnerLogicalEntity(payload) {
   if (!payload || typeof payload !== "object") return null;
+  if (payload.op === "owner_transfer_delete") {
+    return TRANSFER_TOMBSTONE_ENTITY_ID;
+  }
   const rawMetaEntity =
     typeof payload?.meta?.conversation_entity === "string"
       ? payload.meta.conversation_entity.trim()
       : "";
-  if ((payload.op === "owner_outbound" || payload.op === "owner_transfer") && rawMetaEntity) {
+  if (!rawMetaEntity) return null;
+  if (
+    payload.op === "owner_outbound" ||
+    payload.op === "owner_transfer" ||
+    payload.op === "owner_sent" ||
+    payload.op === "message" ||
+    rawMetaEntity.startsWith("conv:") ||
+    rawMetaEntity.startsWith("board:") ||
+    rawMetaEntity === "owner:transfer" ||
+    rawMetaEntity === TRANSFER_TOMBSTONE_ENTITY_ID
+  ) {
     return rawMetaEntity;
-  }
-  if (rawMetaEntity === "owner:transfer") {
-    return "owner:transfer";
   }
   return null;
 }

@@ -148,6 +148,9 @@ export class CatLinkOwnerOutboundBridge {
             bytes: stored.bytes,
             sha256: stored.sha256,
             preview_url: stored.preview_url,
+            source_machine: this.#pool.machineId,
+            source_peer: this.#pool.peerId,
+            created_at_ms: stored.created_at_ms ?? receivedAtMs,
           });
         }
       }

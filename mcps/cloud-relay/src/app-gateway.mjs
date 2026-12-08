@@ -2,14 +2,17 @@ import crypto from "node:crypto";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { createRelayError } from "./protocol.mjs";
+import { CATLINK_PEER_SYNC_ENTITY, TRANSFER_TOMBSTONE_ENTITY_ID, createRelayError } from "./protocol.mjs";
 import {
+  CATLINK_OP_DEVICE_PRESENCE,
   CATLINK_OP_PREF_SYNC,
   CATLINK_OP_PROFILE_SYNC,
   CATLINK_OP_READ_SYNC,
   CATLINK_OP_REMOTE_CLIPBOARD,
   CATLINK_OP_REMOTE_SIGNAL,
   CATLINK_OP_REQUEST_CLIENT_LOGS,
+  CATLINK_OP_THUMB_SYNC,
+  CATLINK_OP_TRANSFER_DELETE,
   CATLINK_OWNER_ENTITY,
   mapGatewayErrorToStatus,
 } from "./catlink-rpc.mjs";
@@ -50,6 +53,7 @@ import { CatLinkDeliveryTracker } from "./gateway/delivery-tracker.mjs";
 import { CatLinkDirectoryService } from "./gateway/directory-service.mjs";
 import { CatLinkOwnerOutboundBridge } from "./gateway/owner-outbound.mjs";
 import { CatLinkRemoteControl } from "./gateway/remote-control.mjs";
+import { CatLinkPeerSync } from "./gateway/peer-sync.mjs";
 import { handleMessageAndBoardRoutes } from "./gateway/routes-messages.mjs";
 import { handleSystemAndSyncRoutes } from "./gateway/routes-system.mjs";
 
@@ -81,6 +85,7 @@ export class LocalAppGateway {
   #directoryService;
   #ownerOutboundBridge;
   #remoteControl;
+  #peerSync;
 
   #server = null;
   #httpSockets = new Set();
@@ -122,6 +127,8 @@ export class LocalAppGateway {
     remoteConfig = null,
     remoteHostAdapter = null,
     lanIpsProvider = null,
+    lanTlsInfoProvider = null,
+    peerSyncConfig = null,
   }) {
     if (!pool) {
       throw createRelayError("GATEWAY_CONFIG_INVALID", "LocalAppGateway requires a CloudRelayPool instance");
@@ -205,6 +212,7 @@ export class LocalAppGateway {
       pool,
       coreBridge: this.#coreBridge,
       broadcastWs,
+      ownerSyncEntity: this.#ownerSyncEntity,
       timeoutMs: deliveryTrackerTimeoutMs,
       pollMs: deliveryTrackerPollMs,
       slowPollMs: deliveryTrackerSlowPollMs,
@@ -224,6 +232,21 @@ export class LocalAppGateway {
         lanIpsProvider,
       });
 
+    const psc = peerSyncConfig && typeof peerSyncConfig === "object" ? peerSyncConfig : {};
+    this.#peerSync = new CatLinkPeerSync({
+      pool,
+      authToken: this.#authToken,
+      ownerSyncEntity: this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY,
+      mediaStore: this.#mediaStore,
+      remoteControl: this.#remoteControl,
+      broadcastWs,
+      lanTlsInfoProvider,
+      peerRpcTimeoutMs: psc.peer_rpc_timeout_ms,
+      presenceIntervalMs: psc.presence_interval_ms,
+    });
+    this.#mediaRoutes.setPeerSync(this.#peerSync);
+    this.#remoteControl.setPeerSync(this.#peerSync);
+
     this.#directoryService = new CatLinkDirectoryService({
       pool,
       coreBridge: this.#coreBridge,
@@ -232,6 +255,7 @@ export class LocalAppGateway {
       broadcastWs,
       dirCacheFreshMs,
       remoteReadyProvider: () => this.#remoteControl.isRemoteReady(),
+      peerSync: this.#peerSync,
     });
 
     this.#ownerOutboundBridge = new CatLinkOwnerOutboundBridge({
@@ -248,6 +272,10 @@ export class LocalAppGateway {
 
   get remoteControl() {
     return this.#remoteControl;
+  }
+
+  get peerSync() {
+    return this.#peerSync;
   }
 
   get address() { return this.#boundAddress; }
@@ -279,6 +307,7 @@ export class LocalAppGateway {
       ok: false,
       error_code: err?.code ?? "INTERNAL_ERROR",
       error_message: err?.message ?? "Internal gateway error",
+      ...(typeof err?.source_machine === "string" && err.source_machine ? { source_machine: err.source_machine } : {}),
     });
   }
 
@@ -306,7 +335,11 @@ export class LocalAppGateway {
         op === CATLINK_OP_PROFILE_SYNC ||
         op === CATLINK_OP_REQUEST_CLIENT_LOGS ||
         op === CATLINK_OP_REMOTE_CLIPBOARD ||
-        op === CATLINK_OP_REMOTE_SIGNAL
+        op === CATLINK_OP_REMOTE_SIGNAL ||
+        op === CATLINK_OP_DEVICE_PRESENCE ||
+        op === CATLINK_OP_THUMB_SYNC ||
+        op === CATLINK_OP_TRANSFER_DELETE ||
+        record?.payload?.meta?.conversation_entity === TRANSFER_TOMBSTONE_ENTITY_ID
       ) {
         return;
       }
@@ -317,7 +350,8 @@ export class LocalAppGateway {
           ? record.payload.meta.conversation_entity.trim()
           : "";
       let logicalTarget =
-        ((op === "owner_outbound" || op === "owner_transfer") && metaLogical) || metaLogical === TRANSFER_ENTITY_ID
+        ((op === "owner_outbound" || op === "owner_transfer" || op === "owner_sent" || op === "message") && metaLogical) ||
+        metaLogical === TRANSFER_ENTITY_ID
           ? metaLogical
           : record.target_entity;
       if (logicalTarget === ownerEntity) logicalTarget = "owner:inbox";
@@ -326,11 +360,29 @@ export class LocalAppGateway {
         this.#broadcastWs({ type: "owner_notification", data: clean }, "owner:inbox");
       } else {
         this.#broadcastWs({ type: "message", data: clean }, clean.target_entity);
+        // Complete any local delivery trackers on peer Bridges when an assistant reply arrives over P_owner
+        if (op === "owner_outbound" && logicalTarget.startsWith("conv:")) {
+          this.#deliveryTracker.completeForEntity(logicalTarget, {
+            replyCreatedAtMs: Math.max(Number(record.created_at_ms ?? 0), Date.now()),
+            note: "对方已回复",
+          });
+        }
       }
     });
 
     bind("state_update", (state) => {
-      const formatted = formatStateEntry(state);
+      const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+      let resolvedTarget = state?.meta?.conversation_entity || state?.target_entity || "";
+      if ((resolvedTarget === ownerEntity || resolvedTarget === CATLINK_PEER_SYNC_ENTITY) && state?.msg_id) {
+        const envRow = this.#pool.ringStore.getEnvelope(state.msg_id);
+        if (envRow?.logicalEntity && envRow.logicalEntity !== ownerEntity && envRow.logicalEntity !== CATLINK_PEER_SYNC_ENTITY) {
+          resolvedTarget = envRow.logicalEntity;
+        }
+      }
+      if (resolvedTarget === TRANSFER_TOMBSTONE_ENTITY_ID || resolvedTarget === CATLINK_PEER_SYNC_ENTITY) {
+        return;
+      }
+      const formatted = formatStateEntry({ ...state, target_entity: resolvedTarget });
       this.#broadcastWs({ type: "state_update", data: formatted }, formatted.target_entity);
       if (
         state?.reporter_peer !== this.#pool.peerId &&
@@ -341,7 +393,7 @@ export class LocalAppGateway {
           stage: state.stage,
           result: state.result,
           note: state.note ?? null,
-          targetEntity: state.target_entity ?? null,
+          targetEntity: resolvedTarget || null,
           ackSeq: state.ack_seq ?? 0,
         });
       }
@@ -563,7 +615,7 @@ export class LocalAppGateway {
         body: {
           ok: true,
           service: "cloud-relay-app-gateway",
-          version: "1.6",
+          version: "1.7",
           peer_id: this.#pool.peerId,
           machine_id: this.#pool.machineId,
           epoch: this.#pool.epoch,
@@ -598,7 +650,12 @@ export class LocalAppGateway {
     }
     if (upperMethod === "GET" && pathname === "/api/v1/transfer/items") {
       const limit = Number(getParam("limit") ?? 50);
-      return { status: 200, body: { ok: true, data: this.#mediaRoutes.listTransferItems({ limit }) } };
+      const includeTombstones = getParam("include_tombstones") === "1" || getParam("include_tombstones") === "true";
+      const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true";
+      return {
+        status: 200,
+        body: { ok: true, data: this.#mediaRoutes.listTransferItems({ limit, includeTombstones, directOnly }) },
+      };
     }
     const deleteTransferMatch = /^\/api\/v1\/transfer\/files\/([a-zA-Z0-9_-]{8,64})$/.exec(pathname);
     if (upperMethod === "DELETE" && deleteTransferMatch) {
@@ -655,7 +712,7 @@ export class LocalAppGateway {
       return await this.#remoteControl.handleSessionStop({ body });
     }
     if (upperMethod === "GET" && pathname === "/api/v1/remote/clipboard") {
-      return await this.#remoteControl.handleGetClipboard();
+      return await this.#remoteControl.handleGetClipboard({ getParam });
     }
     if (upperMethod === "POST" && pathname === "/api/v1/remote/clipboard") {
       return await this.#remoteControl.handlePostClipboard({ body, source });
@@ -678,6 +735,7 @@ export class LocalAppGateway {
       mediaStore: this.#mediaStore,
       directoryService: this.#directoryService,
       deliveryTracker: this.#deliveryTracker,
+      peerSync: this.#peerSync,
       broadcastWs: (ev, tgt) => this.#broadcastWs(ev, tgt),
       ownerSyncEntity: this.#ownerSyncEntity,
       catlinkBundleTtlSec: this.#catlinkBundleTtlSec,
@@ -804,6 +862,7 @@ export class LocalAppGateway {
       }
       await this.#remoteControl.handleHttpWallpaperGet(req, res, safeDecodeURIComponent(remoteWallpaperMatch[1]), {
         usedQueryToken: !headerToken && Boolean(token),
+        directOnly: urlObj.searchParams.get("direct_only") === "1" || urlObj.searchParams.get("direct_only") === "true",
       });
       return;
     }
@@ -839,6 +898,7 @@ export class LocalAppGateway {
     this.#closed = true;
 
     this.#closingPromise = (async () => {
+      this.#peerSync.close();
       this.#directoryService.close();
       this.#diagnosticsStore.close();
       this.#remoteControl.close();

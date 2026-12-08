@@ -67,6 +67,8 @@ export class CatLinkRemoteControl {
   #tunnelExitGraceMs;
   #stunServers;
   #rateLimitDisabled;
+  #explicitRemoteReady = null;
+  #peerSync = null;
 
   #sessions = new Map(); // sessionId -> sessionObj
   #tunnelProcs = new Map(); // sessionId -> { child, stdinClosed }
@@ -148,6 +150,7 @@ export class CatLinkRemoteControl {
       10 * 60 * 1000
     );
     this.#rateLimitDisabled = cfg.rate_limit_disabled === true;
+    this.#explicitRemoteReady = typeof cfg.remote_ready === "boolean" ? cfg.remote_ready : null;
     this.#stunServers =
       Array.isArray(cfg.stun_servers) && cfg.stun_servers.length > 0
         ? cfg.stun_servers.map(String)
@@ -182,8 +185,21 @@ export class CatLinkRemoteControl {
     return this.#deviceId;
   }
 
+  get activeSessionCount() {
+    return this.#sessions.size;
+  }
+
+  setPeerSync(peerSync) {
+    this.#peerSync = peerSync ?? null;
+  }
+
   isRemoteReady() {
+    if (this.#explicitRemoteReady === false) return false;
     return Boolean(this.#hostAdapter?.isApolloInstalled?.());
+  }
+
+  matchesLocalDevice(id) {
+    return this.#matchesLocalDevice(id);
   }
 
   #matchesLocalDevice(id) {
@@ -652,10 +668,7 @@ export class CatLinkRemoteControl {
     }
   }
 
-  async handleGetDevices({ getParam }) {
-    const forceRefresh = getParam("refresh") === "1" || getParam("refresh") === "true";
-    const includeWallpaperB64 = getParam("include_wallpaper_b64") === "1" || getParam("include_wallpaper_b64") === "true";
-
+  async buildLocalDeviceSnapshot({ forceRefresh = false, includeWallpaperB64 = false } = {}) {
     // Refresh hardware capabilities first so wallpaper thumbnail always sees the fresh path on ?refresh=1
     const [caps, apollo] = await Promise.all([
       this.#hostAdapter.getHostCapabilities({ forceRefresh }),
@@ -686,14 +699,14 @@ export class CatLinkRemoteControl {
       created_at_ms: s.created_at_ms,
     }));
 
-    const device = {
+    return {
       device_id: this.#deviceId,
       machine_id: this.#pool.machineId,
       peer_id: this.#pool.peerId,
       hostname: caps.hostname,
       os: caps.os,
       online: true,
-      remote_ready: apollo.installed,
+      remote_ready: this.#explicitRemoteReady === false ? false : apollo.installed,
       apollo_installed: apollo.installed,
       apollo_running: apollo.running,
       apollo_ports: apollo.ports,
@@ -710,21 +723,86 @@ export class CatLinkRemoteControl {
       wallpaper_url: thumb ? `/api/v1/remote/devices/${encodeURIComponent(this.#deviceId)}/wallpaper` : null,
       ...(includeWallpaperB64 ? { wallpaper_thumb_b64: wallpaperB64 } : {}),
     };
+  }
+
+  async handleGetDevices({ getParam }) {
+    const forceRefresh = getParam("refresh") === "1" || getParam("refresh") === "true";
+    const includeWallpaperB64 = getParam("include_wallpaper_b64") === "1" || getParam("include_wallpaper_b64") === "true";
+    const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true";
+
+    const localDevice = await this.buildLocalDeviceSnapshot({ forceRefresh, includeWallpaperB64 });
+    const devices = [localDevice];
+    if (!directOnly && this.#peerSync?.listRemoteDevices) {
+      const remotes = this.#peerSync
+        .listRemoteDevices()
+        .filter((rd) => rd && rd.device_id !== localDevice.device_id && rd.machine_id !== localDevice.machine_id);
+      if (includeWallpaperB64 && remotes.length > 0 && this.#peerSync.fetchRemoteDeviceWallpaper) {
+        await Promise.allSettled(
+          remotes.map(async (rd) => {
+            if (!rd.online || !rd.wallpaper_etag) return;
+            const wp = await this.#peerSync.fetchRemoteDeviceWallpaper(rd.device_id).catch(() => null);
+            if (wp?.buf && wp.buf.length > 0) {
+              rd.wallpaper_thumb_b64 = wp.buf.toString("base64");
+              rd.wallpaper_mime = wp.mime || rd.wallpaper_mime || "image/webp";
+              rd.wallpaper_etag = wp.etag || rd.wallpaper_etag;
+            }
+          })
+        );
+      }
+      devices.push(...remotes);
+    }
 
     return {
       status: 200,
       body: {
         ok: true,
         data: {
-          devices: [device],
+          devices,
           updated_at_ms: Date.now(),
         },
       },
     };
   }
 
-  async handleHttpWallpaperGet(req, res, deviceId, { usedQueryToken = false } = {}) {
+  async handleHttpWallpaperGet(req, res, deviceId, { usedQueryToken = false, directOnly = false } = {}) {
     if (!this.#matchesLocalDevice(deviceId)) {
+      if (!directOnly && this.#peerSync?.getRemotePeer) {
+        const peer = this.#peerSync.getRemotePeer(deviceId);
+        if (peer && this.#peerSync.isPeerOnline(peer)) {
+          const rawInm = typeof req.headers["if-none-match"] === "string" ? req.headers["if-none-match"].trim() : "";
+          const normInm = rawInm ? rawInm.replace(/^W\//, "").replace(/^"|"$/g, "") : "";
+          if (normInm && peer.wallpaper_etag && normInm === peer.wallpaper_etag) {
+            res.writeHead(304, { ETag: `"${peer.wallpaper_etag}"`, "Referrer-Policy": "no-referrer" });
+            res.end();
+            return;
+          }
+          const remoteWp = await this.#peerSync.fetchRemoteDeviceWallpaper(deviceId);
+          if (remoteWp?.buf && remoteWp.buf.length > 0) {
+            const etag = `"${remoteWp.etag}"`;
+            if (normInm && normInm === remoteWp.etag) {
+              res.writeHead(304, { ETag: etag, "Referrer-Policy": "no-referrer" });
+              res.end();
+              return;
+            }
+            res.writeHead(200, {
+              "Content-Type": remoteWp.mime || "image/webp",
+              "Content-Length": String(remoteWp.buf.length),
+              ETag: etag,
+              "Cache-Control": usedQueryToken ? "private, no-store" : "private, max-age=300",
+              "X-Content-Type-Options": "nosniff",
+              "Referrer-Policy": "no-referrer",
+            });
+            res.end(remoteWp.buf);
+            return;
+          }
+          writeJson(res, 404, {
+            ok: false,
+            error_code: "WALLPAPER_UNAVAILABLE",
+            error_message: `Remote wallpaper unavailable for ${sanitizeShortToken(deviceId, 64)}`,
+          });
+          return;
+        }
+      }
       const safeId = sanitizeShortToken(deviceId, 64);
       writeJson(res, 404, { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${safeId}` });
       return;
@@ -751,6 +829,15 @@ export class CatLinkRemoteControl {
     const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
     const targetDevice = String(payload.device_id ?? payload.host_id ?? "").trim();
     if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
+      const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
+      if (remotePeer && !payload._proxied) {
+        return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+          method: "POST",
+          path: "/api/v1/remote/session/warmup",
+          body: { ...payload, _proxied: true },
+          timeoutMs: 12_000,
+        });
+      }
       return {
         status: 404,
         body: {
@@ -874,6 +961,15 @@ export class CatLinkRemoteControl {
     const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
     const targetDevice = payload.device_id ? String(payload.device_id).trim() : this.#deviceId;
     if (!this.#matchesLocalDevice(targetDevice)) {
+      const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
+      if (remotePeer && !payload._proxied) {
+        return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+          method: "POST",
+          path: "/api/v1/remote/session/prepare",
+          body: { ...payload, _proxied: true },
+          timeoutMs: 25_000,
+        });
+      }
       return {
         status: 404,
         body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${sanitizeShortToken(targetDevice, 64)}` },
@@ -1095,6 +1191,22 @@ export class CatLinkRemoteControl {
       return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote stop requests" } };
     }
     const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    const targetDevice = String(payload.device_id ?? payload.host_id ?? "").trim();
+    if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
+      const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
+      if (remotePeer && !payload._proxied) {
+        return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+          method: "POST",
+          path: "/api/v1/remote/session/stop",
+          body: { ...payload, _proxied: true },
+          timeoutMs: 12_000,
+        });
+      }
+      return {
+        status: 404,
+        body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${targetDevice}` },
+      };
+    }
     const sessionId = typeof payload.session_id === "string" ? payload.session_id.trim() : "";
     const immediate = payload.immediate === true;
     const idleShutdownSec = clampedFiniteInt(
@@ -1166,7 +1278,24 @@ export class CatLinkRemoteControl {
     };
   }
 
-  async handleGetClipboard() {
+  async handleGetClipboard({ getParam } = {}) {
+    const targetDevice = typeof getParam === "function" ? String(getParam("device_id") ?? getParam("host_id") ?? "").trim() : "";
+    const directOnly = typeof getParam === "function" && (getParam("direct_only") === "1" || getParam("direct_only") === "true");
+    if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
+      const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
+      if (remotePeer && !directOnly) {
+        return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+          method: "GET",
+          path: "/api/v1/remote/clipboard",
+          query: { device_id: remotePeer.device_id, direct_only: "1" },
+          timeoutMs: 8_000,
+        });
+      }
+      return {
+        status: 404,
+        body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${targetDevice}` },
+      };
+    }
     const readGen = this.#clipboardWriteGen;
     try {
       const text = await this.#hostAdapter.readClipboardText();
@@ -1213,6 +1342,22 @@ export class CatLinkRemoteControl {
       return {
         status: 400,
         body: { ok: false, error_code: "REMOTE_INVALID", error_message: "Clipboard string field 'text' is required" },
+      };
+    }
+    const targetDevice = String(payload.device_id ?? payload.host_id ?? "").trim();
+    if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
+      const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
+      if (remotePeer && !payload._proxied) {
+        return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+          method: "POST",
+          path: "/api/v1/remote/clipboard",
+          body: { ...payload, _proxied: true },
+          timeoutMs: 8_000,
+        });
+      }
+      return {
+        status: 404,
+        body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${targetDevice}` },
       };
     }
     const bytes = Buffer.byteLength(payload.text, "utf8");
@@ -1362,6 +1507,15 @@ export class CatLinkRemoteControl {
       }
       const targetHost = String(payload?.host_id ?? payload?.device_id ?? "").trim();
       if (targetHost && !this.#matchesLocalDevice(targetHost)) {
+        const remotePeer = this.#peerSync?.getRemotePeer?.(targetHost);
+        if (remotePeer && !payload._proxied) {
+          return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+            method: "POST",
+            path: "/api/v1/remote/signal",
+            body: { ...payload, _proxied: true },
+            timeoutMs: 8_000,
+          });
+        }
         return {
           status: 404,
           body: {
@@ -1434,6 +1588,15 @@ export class CatLinkRemoteControl {
       }
       const targetHost = String(payload?.host_id ?? payload?.device_id ?? "").trim();
       if (targetHost && !this.#matchesLocalDevice(targetHost)) {
+        const remotePeer = this.#peerSync?.getRemotePeer?.(targetHost);
+        if (remotePeer && !payload._proxied) {
+          return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+            method: "POST",
+            path: "/api/v1/remote/signal",
+            body: { ...payload, _proxied: true },
+            timeoutMs: 8_000,
+          });
+        }
         return {
           status: 404,
           body: {
@@ -1487,6 +1650,22 @@ export class CatLinkRemoteControl {
 
     if (!this.#checkRateLimit("signal", 40, 10_000)) {
       return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote signaling requests" } };
+    }
+    const targetDevice = String(payload?.device_id ?? payload?.host_id ?? "").trim();
+    if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
+      const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
+      if (remotePeer && !payload?._proxied) {
+        return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+          method: "POST",
+          path: "/api/v1/remote/signal",
+          body: { ...payload, _proxied: true },
+          timeoutMs: 8_000,
+        });
+      }
+      return {
+        status: 404,
+        body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${targetDevice}` },
+      };
     }
     const sessionId = typeof payload?.session_id === "string" ? payload.session_id.trim() : "";
     if (!sessionId || !kind) {

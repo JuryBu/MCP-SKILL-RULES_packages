@@ -24,6 +24,7 @@ export async function resolveContextRefs({
   mediaStore,
   metadataBridge = null,
   directoryService = null,
+  peerSync = null,
   ownerSyncEntity = null,
   contextRefs,
   targetIsRemote = false,
@@ -57,9 +58,14 @@ export async function resolveContextRefs({
     return ringSummariesById.get(eid) ?? null;
   };
 
-  const pinAndTrackFile = (fileId, { requireTransferScope = false } = {}) => {
-    const f = mediaStore.getUploadedFile(String(fileId));
-    if (!f) return null;
+  const pinAndTrackFile = async (fileId, { requireTransferScope = false } = {}) => {
+    const fid = String(fileId ?? "").trim();
+    if (!fid || pool.isTransferFileTombstoned(fid)) return null;
+    let f = mediaStore.getUploadedFile(fid);
+    if (!f && peerSync) {
+      f = await peerSync.ensureRemoteTransferFile(fid, { variant: "original" }).catch(() => null);
+    }
+    if (!f || pool.isTransferFileTombstoned(f.file_id)) return null;
     if (requireTransferScope && normalizeUploadScope(f.scope) !== "transfer") return null;
     mediaStore.touchUploadedFile(f.file_id, { pinUntilMs: Date.now() + LOCAL_DELIVERY_PIN_MS });
     if (!attachedFileIdSet.has(f.file_id)) {
@@ -90,7 +96,7 @@ export async function resolveContextRefs({
         const explicitMsgIds = Array.isArray(rawRef.message_ids) ? rawRef.message_ids : [];
 
         for (const fid of explicitFileIds) {
-          const f = pinAndTrackFile(fid, { requireTransferScope: true });
+          const f = await pinAndTrackFile(fid, { requireTransferScope: true });
           if (f) refFiles.push(f);
         }
 
@@ -110,7 +116,7 @@ export async function resolveContextRefs({
           const msgAtts = Array.isArray(msg.payload?.meta?.attachments) ? msg.payload.meta.attachments : [];
           for (const att of msgAtts) {
             if (!att?.file_id) continue;
-            const f = pinAndTrackFile(att.file_id);
+            const f = await pinAndTrackFile(att.file_id);
             if (f && !refFiles.some((x) => x.file_id === f.file_id)) {
               refFiles.push(f);
             }
@@ -119,9 +125,24 @@ export async function resolveContextRefs({
 
         if (refFiles.length === 0 && refNotes.length === 0 && Number(rawRef.recent_count) > 0) {
           const count = Math.max(1, Math.min(5, Math.floor(Number(rawRef.recent_count))));
-          const recentTransfers = mediaStore.listRecentTransferFiles(count);
+          const mergedById = new Map();
+          for (const rf of mediaStore.listRecentTransferFiles(count * 2)) {
+            if (!pool.isTransferFileTombstoned(rf.file_id)) {
+              mergedById.set(rf.file_id, { file_id: rf.file_id, created_at_ms: rf.created_at_ms ?? 0 });
+            }
+          }
+          if (peerSync?.collectRemoteTransferCatalog) {
+            for (const [fid, rf] of peerSync.collectRemoteTransferCatalog().entries()) {
+              if (!mergedById.has(fid) && !pool.isTransferFileTombstoned(fid)) {
+                mergedById.set(fid, { file_id: fid, created_at_ms: rf.created_at_ms ?? 0 });
+              }
+            }
+          }
+          const recentTransfers = [...mergedById.values()]
+            .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))
+            .slice(0, count);
           for (const rf of recentTransfers) {
-            const pinned = pinAndTrackFile(rf.file_id);
+            const pinned = await pinAndTrackFile(rf.file_id);
             if (pinned) refFiles.push(pinned);
           }
         }

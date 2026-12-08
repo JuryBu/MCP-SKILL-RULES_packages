@@ -273,9 +273,9 @@ test("CatLink v1.6 Remote Control: devices, wallpaper ETag/304 & no-store, pre-v
     await gateway.start();
     const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
 
-    // 1. Health reports version 1.6 and directory reflects remote_desktop_ready=false before install
+    // 1. Health reports version 1.7 and directory reflects remote_desktop_ready=false before install
     const health = await (await fetch(`${gateway.baseUrl}/api/v1/health`)).json();
-    assert.equal(health.version, "1.6");
+    assert.equal(health.version, "1.7");
     const dirBefore = await (await fetch(`${gateway.baseUrl}/api/v1/directory?refresh=1`, { headers })).json();
     assert.equal(dirBefore.data.sections.devices[0].remote_desktop_ready, false);
 

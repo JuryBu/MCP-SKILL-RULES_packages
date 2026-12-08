@@ -920,7 +920,7 @@ test("CatLink v1.4: Real dual-cloud asymmetric 5G RPC reply routing, P_owner fan
     // 1. Mobile on lower-priority cloud-mobile-b calls 5G RPC -> MUST get reply back immediately!
     const hRes = await mobileRpc.request({ method: "GET", path: "/api/v1/health", timeoutMs: 6000 });
     assert.equal(hRes.status, 200);
-    assert.equal(hRes.body.version, "1.6");
+    assert.equal(hRes.body.version, "1.7");
 
     // 2. Mobile sends client diagnostics log over 5G RPC -> stored on dev diagnostics/!
     const diagRes = await mobileRpc.request({

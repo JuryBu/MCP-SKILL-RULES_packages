@@ -10,6 +10,7 @@ import {
   CATLINK_OWNER_ENTITY,
   computeSyncProof,
   computeSyncProofV2,
+  sanitizeProfileSyncPayload,
   validateProfileSyncPayload,
 } from "../catlink-rpc.mjs";
 import { safeDecodeURIComponent } from "./http-utils.mjs";
@@ -91,7 +92,7 @@ export async function handleSystemAndSyncRoutes({
       typeof payload.profile === "object" &&
       !Array.isArray(payload.profile) &&
       payload.version !== 2;
-    const profileObj = isWrapped ? payload.profile : payload;
+    const profileObj = sanitizeProfileSyncPayload(isWrapped ? payload.profile : payload);
     const forceReplace = isWrapped ? Boolean(payload.replace) : true;
     const updatedAtMs = Number(payload.updated_at_ms ?? profileObj?.updated_at_ms ?? Date.now()) || Date.now();
     validateProfileSyncPayload(profileObj);
@@ -164,31 +165,60 @@ export async function handleSystemAndSyncRoutes({
     const rawEntityId = safeDecodeURIComponent(readMatch[1]);
     const entityId = rawEntityId === CATLINK_OWNER_ENTITY ? "owner:inbox" : rawEntityId;
     const payload = body ?? {};
+    const effectiveOwner = ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
     let readCursorSeq = Number(payload.read_cursor_seq);
     if (!Number.isFinite(readCursorSeq) || readCursorSeq <= 0) {
-      const summaries = pool.listEntitySummaries({ ownerEntity: ownerSyncEntity ?? CATLINK_OWNER_ENTITY });
+      const summaries = pool.listEntitySummaries({ ownerEntity: effectiveOwner });
       const found = summaries.find((s) => s.entity_id === entityId);
       readCursorSeq = found?.max_cursor_seq ?? 0;
     }
-    const pref = pool.updateConversationPref(entityId, { readCursorSeq });
+    const anchor = pool.getLatestEnvelopeAnchorForEntity({
+      entityId,
+      cursorSeq: readCursorSeq,
+      ownerEntity: effectiveOwner,
+    });
+    const anchorTs = Number(anchor?.created_at_ms ?? 0);
+    const maxExplicitTs = Math.max(anchorTs, Date.now() + 5_000);
+    const explicitTs = Number(payload.read_until_ts_ms);
+    const clampedExplicitTs = Number.isFinite(explicitTs) && explicitTs > 0 ? Math.min(Math.floor(explicitTs), maxExplicitTs) : 0;
+    const readUntilTsMs = Math.max(clampedExplicitTs, anchorTs);
+    const readMsgId =
+      (typeof payload.read_msg_id === "string" && payload.read_msg_id.trim()) || anchor?.msg_id || "";
+    const pref = pool.updateConversationPref(entityId, {
+      readCursorSeq,
+      ...(readUntilTsMs > 0 ? { readUntilTsMs } : {}),
+      ...(readMsgId ? { readMsgId } : {}),
+    });
     broadcastWs({ type: "read_sync", data: pref }, entityId);
     if (ownerSyncEntity && pool.getAuthenticatedNodeIds().length > 0) {
-      const syncProof = computeSyncProof(authToken, CATLINK_OP_READ_SYNC, entityId, pref.read_cursor_seq);
+      // Keep sync_proof_v2 strictly bound to { read_cursor_seq } so existing v0.4.4/v0.4.5 mobile clients
+      // continue verifying computer read_sync frames seamlessly; authenticate extended cross-machine anchors with sync_proof_v3.
       const syncProofV2 = computeSyncProofV2(authToken, CATLINK_OP_READ_SYNC, entityId, pref.read_cursor_seq, {
         read_cursor_seq: pref.read_cursor_seq,
+      });
+      const syncProofV3 = computeSyncProofV2(authToken, CATLINK_OP_READ_SYNC, entityId, pref.read_cursor_seq, {
+        read_cursor_seq: pref.read_cursor_seq,
+        read_until_ts_ms: pref.read_until_ts_ms,
+        read_msg_id: pref.read_msg_id,
+        source_machine: pool.machineId,
       });
       void pool
         .sendMessage({
           targetEntity: ownerSyncEntity,
           originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
-          dedupeKey: `read-sync:${entityId}:${pref.read_cursor_seq}`,
+          dedupeKey: `read-sync:${pool.machineId}:${entityId}:${pref.read_cursor_seq}:${pref.read_until_ts_ms}`,
           fanoutAllNodes: true,
           payload: {
             op: CATLINK_OP_READ_SYNC,
             source: pool.peerId,
             recipients: [ownerSyncEntity],
             body: "",
-            meta: { ...pref, sync_proof: syncProof, sync_proof_v2: syncProofV2 },
+            meta: {
+              ...pref,
+              source_machine: pool.machineId,
+              sync_proof_v2: syncProofV2,
+              sync_proof_v3: syncProofV3,
+            },
           },
         })
         .catch(() => {});
@@ -207,7 +237,6 @@ export async function handleSystemAndSyncRoutes({
     const pref = pool.updateConversationPref(entityId, patch);
     broadcastWs({ type: "conversation_pref_updated", data: pref }, entityId);
     if (ownerSyncEntity && pool.getAuthenticatedNodeIds().length > 0) {
-      const syncProof = computeSyncProof(authToken, CATLINK_OP_PREF_SYNC, entityId, pref.updated_at_ms);
       const syncProofV2 = computeSyncProofV2(authToken, CATLINK_OP_PREF_SYNC, entityId, pref.updated_at_ms, {
         muted: pref.muted,
         pinned: pref.pinned,
@@ -223,7 +252,7 @@ export async function handleSystemAndSyncRoutes({
             source: pool.peerId,
             recipients: [ownerSyncEntity],
             body: "",
-            meta: { ...pref, sync_proof: syncProof, sync_proof_v2: syncProofV2 },
+            meta: { ...pref, sync_proof_v2: syncProofV2 },
           },
         })
         .catch(() => {});

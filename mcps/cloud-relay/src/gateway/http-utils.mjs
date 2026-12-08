@@ -539,9 +539,13 @@ export function decodeWsFrames(state, chunk) {
 }
 
 export function formatStateEntry(st) {
+  const logicalTarget =
+    typeof st?.meta?.conversation_entity === "string" && st.meta.conversation_entity.trim()
+      ? st.meta.conversation_entity.trim()
+      : st.target_entity;
   return {
     msg_id: st.msg_id,
-    target_entity: st.target_entity,
+    target_entity: logicalTarget,
     from_peer: st.from_peer,
     reporter_peer: st.reporter_peer,
     stage: st.stage,

@@ -124,10 +124,21 @@ export class RelayRingStore {
       CREATE TABLE IF NOT EXISTS conversation_prefs (
         entity_id TEXT PRIMARY KEY,
         read_cursor_seq INTEGER NOT NULL DEFAULT 0,
+        read_until_ts_ms INTEGER NOT NULL DEFAULT 0,
+        read_msg_id TEXT NOT NULL DEFAULT '',
         muted INTEGER NOT NULL DEFAULT 0,
         pinned INTEGER NOT NULL DEFAULT 0,
         updated_at_ms INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS transfer_tombstones (
+        file_id TEXT PRIMARY KEY,
+        deleted_at_ms INTEGER NOT NULL,
+        deleted_by_machine TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_transfer_tombstones_deleted
+        ON transfer_tombstones (deleted_at_ms DESC);
 
       CREATE TABLE IF NOT EXISTS upload_cache_entries (
         file_id TEXT PRIMARY KEY,
@@ -220,6 +231,15 @@ export class RelayRingStore {
     this.#db.exec(
       "CREATE INDEX IF NOT EXISTS idx_upload_cache_scope_lru ON upload_cache_entries (scope, last_used_ms ASC)"
     );
+
+    // Safe migration for pre-v1.7 SQLite databases lacking cross-machine read anchor columns.
+    const prefCols = this.#db.prepare("PRAGMA table_info(conversation_prefs)").all();
+    if (!prefCols.some((c) => c.name === "read_until_ts_ms")) {
+      this.#db.exec("ALTER TABLE conversation_prefs ADD COLUMN read_until_ts_ms INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!prefCols.some((c) => c.name === "read_msg_id")) {
+      this.#db.exec("ALTER TABLE conversation_prefs ADD COLUMN read_msg_id TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   #prepareStatements() {
@@ -287,20 +307,43 @@ export class RelayRingStore {
         "SELECT kind, target_id, deleted_at_ms FROM tombstones ORDER BY kind ASC, target_id ASC"
       ),
       getConvPref: this.#db.prepare(
-        "SELECT entity_id, read_cursor_seq, muted, pinned, updated_at_ms FROM conversation_prefs WHERE entity_id = ?"
+        "SELECT entity_id, read_cursor_seq, read_until_ts_ms, read_msg_id, muted, pinned, updated_at_ms FROM conversation_prefs WHERE entity_id = ?"
       ),
       listConvPrefs: this.#db.prepare(
-        "SELECT entity_id, read_cursor_seq, muted, pinned, updated_at_ms FROM conversation_prefs ORDER BY pinned DESC, updated_at_ms DESC"
+        "SELECT entity_id, read_cursor_seq, read_until_ts_ms, read_msg_id, muted, pinned, updated_at_ms FROM conversation_prefs ORDER BY pinned DESC, updated_at_ms DESC"
       ),
       upsertConvPref: this.#db.prepare(`
-        INSERT INTO conversation_prefs (entity_id, read_cursor_seq, muted, pinned, updated_at_ms)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO conversation_prefs (entity_id, read_cursor_seq, read_until_ts_ms, read_msg_id, muted, pinned, updated_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(entity_id) DO UPDATE SET
           read_cursor_seq = MAX(conversation_prefs.read_cursor_seq, excluded.read_cursor_seq),
+          read_until_ts_ms = MAX(conversation_prefs.read_until_ts_ms, excluded.read_until_ts_ms),
+          read_msg_id = CASE
+            WHEN excluded.read_until_ts_ms >= conversation_prefs.read_until_ts_ms AND excluded.read_msg_id != ''
+              THEN excluded.read_msg_id
+            ELSE conversation_prefs.read_msg_id
+          END,
           muted = excluded.muted,
           pinned = excluded.pinned,
           updated_at_ms = MAX(conversation_prefs.updated_at_ms, excluded.updated_at_ms)
       `),
+      upsertTransferTombstone: this.#db.prepare(`
+        INSERT INTO transfer_tombstones (file_id, deleted_at_ms, deleted_by_machine)
+        VALUES (?, ?, ?)
+        ON CONFLICT(file_id) DO UPDATE SET
+          deleted_at_ms = MAX(transfer_tombstones.deleted_at_ms, excluded.deleted_at_ms),
+          deleted_by_machine = CASE
+            WHEN excluded.deleted_at_ms >= transfer_tombstones.deleted_at_ms AND excluded.deleted_by_machine != ''
+              THEN excluded.deleted_by_machine
+            ELSE transfer_tombstones.deleted_by_machine
+          END
+      `),
+      getTransferTombstone: this.#db.prepare(
+        "SELECT file_id, deleted_at_ms, deleted_by_machine FROM transfer_tombstones WHERE file_id = ?"
+      ),
+      listTransferTombstones: this.#db.prepare(
+        "SELECT file_id, deleted_at_ms, deleted_by_machine FROM transfer_tombstones ORDER BY deleted_at_ms DESC LIMIT ?"
+      ),
       upsertUploadEntry: this.#db.prepare(`
         INSERT INTO upload_cache_entries (
           file_id, name, mime_type, bytes, sha256, file_path, created_at_ms, last_used_ms, pin_until_ms, scope
@@ -686,6 +729,8 @@ export class RelayRingStore {
     if (excludeSystemControl) {
       where.push("origin_kind != 'system_control'");
       where.push("target_entity != 'L_catlink_rpc'");
+      where.push("target_entity NOT LIKE 'L_catlink_rpc:%'");
+      where.push("logical_entity != 'sys:transfer_tombstone'");
     }
     if (targetEntity) {
       if (matchLogicalEntity) {
@@ -740,6 +785,8 @@ export class RelayRingStore {
     if (excludeSystemControl) {
       where.push("origin_kind != 'system_control'");
       where.push("target_entity != 'L_catlink_rpc'");
+      where.push("target_entity NOT LIKE 'L_catlink_rpc:%'");
+      where.push("logical_entity != 'sys:transfer_tombstone'");
     }
     if (targetEntity) {
       if (matchLogicalEntity) {
@@ -764,6 +811,8 @@ export class RelayRingStore {
       return {
         entity_id: String(entityId ?? ""),
         read_cursor_seq: 0,
+        read_until_ts_ms: 0,
+        read_msg_id: "",
         muted: false,
         pinned: false,
         updated_at_ms: 0,
@@ -772,6 +821,8 @@ export class RelayRingStore {
     return {
       entity_id: row.entity_id,
       read_cursor_seq: Number(row.read_cursor_seq),
+      read_until_ts_ms: Number(row.read_until_ts_ms ?? 0),
+      read_msg_id: String(row.read_msg_id ?? ""),
       muted: Boolean(row.muted),
       pinned: Boolean(row.pinned),
       updated_at_ms: Number(row.updated_at_ms),
@@ -783,6 +834,8 @@ export class RelayRingStore {
     return this.#stmts.listConvPrefs.all().map((row) => ({
       entity_id: row.entity_id,
       read_cursor_seq: Number(row.read_cursor_seq),
+      read_until_ts_ms: Number(row.read_until_ts_ms ?? 0),
+      read_msg_id: String(row.read_msg_id ?? ""),
       muted: Boolean(row.muted),
       pinned: Boolean(row.pinned),
       updated_at_ms: Number(row.updated_at_ms),
@@ -802,9 +855,20 @@ export class RelayRingStore {
         existing.read_cursor_seq,
         Number.isFinite(rawRead) && rawRead > 0 ? Math.floor(rawRead) : 0
       );
-      const rawTs = Number(patch.updatedAtMs ?? patch.updated_at_ms);
       const safeNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.floor(Number(nowMs)) : Date.now();
       const maxAllowedTs = safeNow + MAX_FUTURE_CLOCK_SKEW_MS;
+      const rawReadTs = Number(patch.readUntilTsMs ?? patch.read_until_ts_ms);
+      const safeIncomingReadTs =
+        Number.isFinite(rawReadTs) && rawReadTs > 0 ? Math.min(Math.floor(rawReadTs), maxAllowedTs) : 0;
+      const nextReadUntilTs = Math.max(existing.read_until_ts_ms, safeIncomingReadTs);
+      const rawReadMsgId = typeof (patch.readMsgId ?? patch.read_msg_id) === "string"
+        ? String(patch.readMsgId ?? patch.read_msg_id).trim()
+        : "";
+      const nextReadMsgId =
+        rawReadMsgId && safeIncomingReadTs >= existing.read_until_ts_ms
+          ? rawReadMsgId
+          : existing.read_msg_id || rawReadMsgId;
+      const rawTs = Number(patch.updatedAtMs ?? patch.updated_at_ms);
       const incomingTs =
         Number.isFinite(rawTs) && rawTs > 0
           ? Math.min(Math.floor(rawTs), maxAllowedTs)
@@ -815,8 +879,183 @@ export class RelayRingStore {
       const nextPinned =
         allowLwwOverwrite && typeof patch.pinned === "boolean" ? patch.pinned : existing.pinned;
       const updatedAtMs = Math.max(existing.updated_at_ms, incomingTs);
-      this.#stmts.upsertConvPref.run(id, nextRead, nextMuted ? 1 : 0, nextPinned ? 1 : 0, updatedAtMs);
+      this.#stmts.upsertConvPref.run(
+        id,
+        nextRead,
+        nextReadUntilTs,
+        nextReadMsgId,
+        nextMuted ? 1 : 0,
+        nextPinned ? 1 : 0,
+        updatedAtMs
+      );
       return this.getConversationPref(id);
+    });
+  }
+
+  getLatestEnvelopeAnchorForEntity({ entityId, cursorSeq = 0, ownerEntity = "P_owner" } = {}) {
+    this.#assertOpen();
+    const id = String(entityId ?? "").trim();
+    if (!id) return null;
+    const isInbox = id === "owner:inbox" || id === ownerEntity;
+    const safeCursor = Number.isFinite(Number(cursorSeq)) && Number(cursorSeq) > 0 ? Math.floor(Number(cursorSeq)) : 0;
+    let row;
+    if (isInbox) {
+      if (safeCursor > 0) {
+        row = this.#db.prepare(`
+          SELECT msg_id, created_at_ms, local_cursor_seq
+          FROM envelopes
+          WHERE target_entity = ?
+            AND (logical_entity = '' OR logical_entity = 'owner:inbox' OR logical_entity = ?)
+            AND origin_kind != 'system_control'
+            AND logical_entity != 'sys:transfer_tombstone'
+            AND local_cursor_seq <= ?
+          ORDER BY created_at_ms DESC, local_cursor_seq DESC
+          LIMIT 1
+        `).get(ownerEntity, ownerEntity, safeCursor);
+      } else {
+        row = this.#db.prepare(`
+          SELECT msg_id, created_at_ms, local_cursor_seq
+          FROM envelopes
+          WHERE target_entity = ?
+            AND (logical_entity = '' OR logical_entity = 'owner:inbox' OR logical_entity = ?)
+            AND origin_kind != 'system_control'
+            AND logical_entity != 'sys:transfer_tombstone'
+          ORDER BY created_at_ms DESC, local_cursor_seq DESC
+          LIMIT 1
+        `).get(ownerEntity, ownerEntity);
+      }
+    } else if (safeCursor > 0) {
+      row = this.#db.prepare(`
+        SELECT msg_id, created_at_ms, local_cursor_seq
+        FROM envelopes
+        WHERE (target_entity = ? OR logical_entity = ?)
+          AND origin_kind != 'system_control'
+          AND logical_entity != 'sys:transfer_tombstone'
+          AND local_cursor_seq <= ?
+        ORDER BY created_at_ms DESC, local_cursor_seq DESC
+        LIMIT 1
+      `).get(id, id, safeCursor);
+    } else {
+      row = this.#db.prepare(`
+        SELECT msg_id, created_at_ms, local_cursor_seq
+        FROM envelopes
+        WHERE (target_entity = ? OR logical_entity = ?)
+          AND origin_kind != 'system_control'
+          AND logical_entity != 'sys:transfer_tombstone'
+        ORDER BY created_at_ms DESC, local_cursor_seq DESC
+        LIMIT 1
+      `).get(id, id);
+    }
+    if (!row) return null;
+    return {
+      msg_id: String(row.msg_id),
+      created_at_ms: Number(row.created_at_ms),
+      local_cursor_seq: Number(row.local_cursor_seq),
+    };
+  }
+
+  resolveLocalCursorForReadSync({ entityId, readMsgId = "", readUntilTsMs = 0, ownerEntity = "P_owner" } = {}) {
+    this.#assertOpen();
+    const id = String(entityId ?? "").trim();
+    if (!id) return { local_cursor_seq: 0, read_until_ts_ms: 0, read_msg_id: "" };
+    const isInbox = id === "owner:inbox" || id === ownerEntity;
+    let resolvedCursor = 0;
+    let resolvedTs = Number.isFinite(Number(readUntilTsMs)) && Number(readUntilTsMs) > 0 ? Math.floor(Number(readUntilTsMs)) : 0;
+    let resolvedMsgId = typeof readMsgId === "string" ? readMsgId.trim() : "";
+
+    if (resolvedMsgId) {
+      const envRow = this.#stmts.getEnvById.get(resolvedMsgId);
+      if (envRow) {
+        const matchesEntity = isInbox
+          ? envRow.target_entity === ownerEntity &&
+            (envRow.logical_entity === "" || envRow.logical_entity === "owner:inbox" || envRow.logical_entity === ownerEntity)
+          : envRow.target_entity === id || envRow.logical_entity === id;
+        if (matchesEntity) {
+          resolvedCursor = Math.max(resolvedCursor, Number(envRow.local_cursor_seq ?? 0));
+          resolvedTs = Math.max(resolvedTs, Number(envRow.created_at_ms ?? 0));
+        }
+      }
+    }
+
+    if (resolvedTs > 0) {
+      const tsRow = isInbox
+        ? this.#db.prepare(`
+            SELECT COALESCE(MAX(local_cursor_seq), 0) AS max_seq
+            FROM envelopes
+            WHERE target_entity = ?
+              AND (logical_entity = '' OR logical_entity = 'owner:inbox' OR logical_entity = ?)
+              AND origin_kind != 'system_control'
+              AND logical_entity != 'sys:transfer_tombstone'
+              AND created_at_ms <= ?
+          `).get(ownerEntity, ownerEntity, resolvedTs)
+        : this.#db.prepare(`
+            SELECT COALESCE(MAX(local_cursor_seq), 0) AS max_seq
+            FROM envelopes
+            WHERE (target_entity = ? OR logical_entity = ?)
+              AND origin_kind != 'system_control'
+              AND logical_entity != 'sys:transfer_tombstone'
+              AND created_at_ms <= ?
+          `).get(id, id, resolvedTs);
+      resolvedCursor = Math.max(resolvedCursor, Number(tsRow?.max_seq ?? 0));
+    }
+
+    return {
+      local_cursor_seq: resolvedCursor,
+      read_until_ts_ms: resolvedTs,
+      read_msg_id: resolvedMsgId,
+    };
+  }
+
+  upsertTransferTombstone(fileId, deletedAtMs = Date.now(), deletedByMachine = "") {
+    this.#assertOpen();
+    const fid = String(fileId ?? "").trim();
+    if (!fid) return null;
+    const ts = Number.isFinite(Number(deletedAtMs)) && Number(deletedAtMs) > 0 ? Math.floor(Number(deletedAtMs)) : Date.now();
+    this.#stmts.upsertTransferTombstone.run(fid, ts, String(deletedByMachine ?? "").trim());
+    return this.getTransferTombstone(fid);
+  }
+
+  getTransferTombstone(fileId) {
+    this.#assertOpen();
+    const row = this.#stmts.getTransferTombstone.get(String(fileId ?? "").trim());
+    if (!row) return null;
+    return {
+      file_id: row.file_id,
+      deleted_at_ms: Number(row.deleted_at_ms),
+      deleted_by_machine: String(row.deleted_by_machine ?? ""),
+    };
+  }
+
+  isTransferFileTombstoned(fileId) {
+    return Boolean(this.getTransferTombstone(fileId));
+  }
+
+  listTransferTombstones({ limit = 2000 } = {}) {
+    this.#assertOpen();
+    const safeLimit = Math.max(1, Math.min(10_000, Number(limit) || 2000));
+    return this.#stmts.listTransferTombstones.all(safeLimit).map((row) => ({
+      file_id: row.file_id,
+      deleted_at_ms: Number(row.deleted_at_ms),
+      deleted_by_machine: String(row.deleted_by_machine ?? ""),
+    }));
+  }
+
+  mergeTransferTombstones(items = []) {
+    this.#assertOpen();
+    if (!Array.isArray(items) || items.length === 0) return { merged: 0 };
+    return this.#withTransaction(() => {
+      let merged = 0;
+      for (const item of items) {
+        const fid = typeof item?.file_id === "string" ? item.file_id.trim() : "";
+        if (!fid) continue;
+        const ts = Number.isFinite(Number(item.deleted_at_ms)) && Number(item.deleted_at_ms) > 0
+          ? Math.floor(Number(item.deleted_at_ms))
+          : Date.now();
+        const by = typeof item.deleted_by_machine === "string" ? item.deleted_by_machine.trim() : "";
+        this.#stmts.upsertTransferTombstone.run(fid, ts, by);
+        merged += 1;
+      }
+      return { merged };
     });
   }
 
@@ -829,11 +1068,14 @@ export class RelayRingStore {
         MAX(e.local_cursor_seq) AS max_cursor_seq,
         MAX(e.created_at_ms) AS last_created_at_ms,
         COALESCE(p.read_cursor_seq, 0) AS read_cursor_seq,
+        COALESCE(p.read_until_ts_ms, 0) AS read_until_ts_ms,
         COALESCE(p.muted, 0) AS muted,
         COALESCE(p.pinned, 0) AS pinned,
         SUM(
           CASE
-            WHEN e.local_cursor_seq > COALESCE(p.read_cursor_seq, 0) AND e.origin_kind != 'human_owner'
+            WHEN e.local_cursor_seq > COALESCE(p.read_cursor_seq, 0)
+              AND (COALESCE(p.read_until_ts_ms, 0) <= 0 OR e.created_at_ms > COALESCE(p.read_until_ts_ms, 0))
+              AND e.origin_kind != 'human_owner'
             THEN 1 ELSE 0
           END
         ) AS unread_count
@@ -842,6 +1084,9 @@ export class RelayRingStore {
         ON p.entity_id = COALESCE(NULLIF(e.logical_entity, ''), e.target_entity)
       WHERE e.origin_kind != 'system_control'
         AND e.target_entity != 'L_catlink_rpc'
+        AND e.target_entity NOT LIKE 'L_catlink_rpc:%'
+        AND e.target_entity != 'L_catlink_owner_sync'
+        AND e.logical_entity != 'sys:transfer_tombstone'
         AND NOT (
           e.target_entity = ?
           AND (e.logical_entity = '' OR e.logical_entity = 'owner:inbox' OR e.logical_entity = ?)
@@ -875,11 +1120,14 @@ export class RelayRingStore {
           COALESCE(MAX(e.local_cursor_seq), 0) AS max_cursor_seq,
           COALESCE(MAX(e.created_at_ms), 0) AS last_created_at_ms,
           COALESCE(p.read_cursor_seq, 0) AS read_cursor_seq,
+          COALESCE(p.read_until_ts_ms, 0) AS read_until_ts_ms,
           COALESCE(p.muted, 0) AS muted,
           COALESCE(p.pinned, 1) AS pinned,
           SUM(
             CASE
-              WHEN e.local_cursor_seq > COALESCE(p.read_cursor_seq, 0) AND e.origin_kind != 'human_owner'
+              WHEN e.local_cursor_seq > COALESCE(p.read_cursor_seq, 0)
+                AND (COALESCE(p.read_until_ts_ms, 0) <= 0 OR e.created_at_ms > COALESCE(p.read_until_ts_ms, 0))
+                AND e.origin_kind != 'human_owner'
               THEN 1 ELSE 0
             END
           ) AS unread_count
@@ -888,6 +1136,7 @@ export class RelayRingStore {
         WHERE e.target_entity = ?
           AND (e.logical_entity = '' OR e.logical_entity = 'owner:inbox' OR e.logical_entity = ?)
           AND e.origin_kind != 'system_control'
+          AND e.logical_entity != 'sys:transfer_tombstone'
       `).get(ownerEntity, ownerEntity);
       if (inboxRow && Number(inboxRow.total_count) > 0) {
         const lastRow = getLastByCursor.get(Number(inboxRow.max_cursor_seq));
@@ -930,11 +1179,17 @@ export class RelayRingStore {
 
   getOwnerProfileSync() {
     this.#assertOpen();
-    return this.getMetaJson("catlink_owner_profile_sync", {
+    const stored = this.getMetaJson("catlink_owner_profile_sync", {
       version: 0,
       updated_at_ms: 0,
       profile: {},
     });
+    if (stored && stored.profile && typeof stored.profile === "object" && Object.prototype.hasOwnProperty.call(stored.profile, "solar_location")) {
+      const cleaned = { ...stored.profile };
+      delete cleaned.solar_location;
+      return { ...stored, profile: cleaned };
+    }
+    return stored;
   }
 
   saveOwnerProfileSync({ profile, updatedAtMs = Date.now(), forceReplace = false, validateMerged = null, nowMs = Date.now() } = {}) {
@@ -957,6 +1212,9 @@ export class RelayRingStore {
       const mergedProfile = forceReplace
         ? { ...profile }
         : { ...(current.profile ?? {}), ...profile };
+      if (Object.prototype.hasOwnProperty.call(mergedProfile, "solar_location")) {
+        delete mergedProfile.solar_location;
+      }
       if (typeof validateMerged === "function") {
         validateMerged(mergedProfile);
       }
@@ -1320,7 +1578,10 @@ export class RelayRingStore {
       out.push({
         msg_id: r.msg_id,
         core_message_id: coreMessageId,
-        target_entity: r.logical_entity || r.target_entity,
+        target_entity:
+          r.logical_entity ||
+          (typeof meta?.conversation_entity === "string" && meta.conversation_entity.trim()) ||
+          r.target_entity,
         stage: Number(r.stage),
         ack_seq: Number(r.ack_seq ?? 0),
         result: r.result ?? null,

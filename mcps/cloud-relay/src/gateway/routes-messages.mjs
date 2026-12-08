@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { DELIVERY_STAGES, ORIGIN_KINDS } from "../protocol.mjs";
+import { CATLINK_PEER_SYNC_ENTITY, DELIVERY_STAGES, ORIGIN_KINDS } from "../protocol.mjs";
 import { CATLINK_OWNER_ENTITY } from "../catlink-rpc.mjs";
 import { resolveContextRefs } from "./context-refs.mjs";
 import {
@@ -34,6 +34,7 @@ export async function handleMessageAndBoardRoutes({
   mediaStore,
   directoryService,
   deliveryTracker,
+  peerSync = null,
   broadcastWs,
   ownerSyncEntity,
   catlinkBundleTtlSec,
@@ -90,7 +91,10 @@ export async function handleMessageAndBoardRoutes({
       const pinnedIds = [];
       if (Array.isArray(payload.file_ids)) {
         for (const fid of payload.file_ids) {
-          const f = mediaStore.getUploadedFile(String(fid));
+          let f = mediaStore.getUploadedFile(String(fid));
+          if (!f && peerSync?.ensureRemoteTransferFile) {
+            f = await peerSync.ensureRemoteTransferFile(String(fid), { variant: "original" }).catch(() => null);
+          }
           if (!f) {
             for (const pId of pinnedIds) mediaStore.unpinUpload(pId);
             return {
@@ -113,6 +117,7 @@ export async function handleMessageAndBoardRoutes({
             mediaStore,
             metadataBridge,
             directoryService,
+            peerSync,
             ownerSyncEntity,
             contextRefs: payload.context_refs,
             targetIsRemote: machineId !== pool.machineId,
@@ -253,11 +258,21 @@ export async function handleMessageAndBoardRoutes({
           : r.target_entity
         : (r.payload?.op === "owner_outbound" ||
               r.payload?.op === "owner_transfer" ||
+              r.payload?.op === "owner_sent" ||
+              r.payload?.op === "message" ||
               r.logical_entity === TRANSFER_ENTITY_ID) &&
-            r.logical_entity
+            r.logical_entity &&
+            r.logical_entity !== ownerEntity
           ? r.logical_entity
           : r.target_entity;
-      return formatCleanMessage({ ...r, target_entity: displayTarget });
+      const normalizedStates = Array.isArray(r.states)
+        ? r.states.map((st) =>
+            st && (st.target_entity === ownerEntity || st.target_entity === CATLINK_PEER_SYNC_ENTITY)
+              ? { ...st, target_entity: displayTarget }
+              : st
+          )
+        : r.states;
+      return formatCleanMessage({ ...r, target_entity: displayTarget, states: normalizedStates });
     });
 
     const cursors = rows.map((r) => r.local_cursor_seq).filter((n) => Number.isFinite(n));
@@ -356,7 +371,10 @@ export async function handleMessageAndBoardRoutes({
 
     if (Array.isArray(payload.file_ids)) {
       for (const fid of payload.file_ids) {
-        const meta = mediaStore.getUploadedFile(String(fid));
+        let meta = mediaStore.getUploadedFile(String(fid));
+        if (!meta && peerSync) {
+          meta = await peerSync.ensureRemoteTransferFile(String(fid), { variant: "original" });
+        }
         if (!meta) {
           for (const pId of pinnedIds) mediaStore.unpinUpload(pId);
           return {
@@ -380,6 +398,10 @@ export async function handleMessageAndBoardRoutes({
           bytes: meta.bytes,
           sha256: meta.sha256,
           preview_url: `/api/v1/files/${meta.file_id}`,
+          source_machine: pool.machineId,
+          source_peer: pool.peerId,
+          created_at_ms: meta.created_at_ms,
+          ...(mediaStore.getChatThumb(meta.file_id) ? { has_thumb: true } : {}),
         });
       }
     }
@@ -401,6 +423,7 @@ export async function handleMessageAndBoardRoutes({
           mediaStore,
           metadataBridge,
           directoryService,
+          peerSync,
           ownerSyncEntity,
           contextRefs: payload.context_refs,
           targetIsRemote,
@@ -479,7 +502,10 @@ export async function handleMessageAndBoardRoutes({
       const ownerEntity = ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
       const isTransferTarget = targetEntity === TRANSFER_ENTITY_ID;
       const isLocalConvTarget = targetEntity.startsWith(`conv:${pool.machineId}:`);
-      const wireTargetEntity = isTransferTarget ? ownerEntity : targetEntity;
+      // Mirror owner-sent `conv:...` messages onto `P_owner` when ownerSyncEntity is enabled
+      // so every peer Bridge sharing `P_owner` receives both owner outbound & assistant replies via cloud + RangeSync.
+      const mirrorConvOnOwnerChannel = Boolean(ownerSyncEntity && targetEntity.startsWith("conv:"));
+      const wireTargetEntity = isTransferTarget || mirrorConvOnOwnerChannel ? ownerEntity : targetEntity;
 
       const allFilesHaveIds = resolvedFiles.length > 0 && attachmentMetaList.length === resolvedFiles.length;
       const skipRedundantCloudUpload =
@@ -533,6 +559,7 @@ export async function handleMessageAndBoardRoutes({
         meta: {
           ...(payload.meta && typeof payload.meta === "object" ? payload.meta : {}),
           ...(isTransferTarget ? { conversation_entity: TRANSFER_ENTITY_ID } : {}),
+          ...(mirrorConvOnOwnerChannel ? { conversation_entity: targetEntity } : {}),
           ...(attachmentMetaList.length > 0 ? { attachments: attachmentMetaList } : {}),
           ...(replyPreview ? { reply_preview: replyPreview } : {}),
           ...(ctxResolved.previewList.length > 0
@@ -549,9 +576,11 @@ export async function handleMessageAndBoardRoutes({
 
       const resolvedLogicalEntity = isTransferTarget
         ? TRANSFER_ENTITY_ID
-        : targetEntity === ownerEntity
-          ? "owner:inbox"
-          : null;
+        : mirrorConvOnOwnerChannel
+          ? targetEntity
+          : targetEntity === ownerEntity
+            ? "owner:inbox"
+            : null;
 
       let sent;
       const isOwnerChannelSend = wireTargetEntity === ownerEntity;
@@ -622,6 +651,8 @@ export async function handleMessageAndBoardRoutes({
           if (coreStage.skippedNotes.length > 0) {
             textForCore = `${textForCore}${textForCore ? "\n\n" : ""}【跨机附件直传提示】\n${coreStage.skippedNotes.map((n) => `- ${n}`).join("\n")}`;
           }
+          const mirrorStateEntities = mirrorConvOnOwnerChannel ? [CATLINK_PEER_SYNC_ENTITY] : null;
+          const convStateMeta = targetEntity.startsWith("conv:") ? { conversation_entity: targetEntity } : {};
           try {
             coreReceipt = await coreBridge.sendToConversation({
               target: coreTarget,
@@ -640,7 +671,9 @@ export async function handleMessageAndBoardRoutes({
               ackSeq: 100,
               result: "failed",
               note: sendErr?.message ?? "发送失败",
+              meta: convStateMeta,
               fanoutAllNodes: true,
+              mirrorEntities: mirrorStateEntities,
             });
             deliveryTracker.emitPresenceUpdate({
               entityId: targetEntity,
@@ -672,8 +705,9 @@ export async function handleMessageAndBoardRoutes({
               ackSeq: 100,
               result: "failed",
               note: coreReceipt?.delivery?.error?.message || deliveryStatus,
-              meta: { core_message_id: coreMessageId },
+              meta: { ...convStateMeta, core_message_id: coreMessageId },
               fanoutAllNodes: true,
+              mirrorEntities: mirrorStateEntities,
             });
             deliveryTracker.emitPresenceUpdate({
               entityId: targetEntity,
@@ -692,8 +726,9 @@ export async function handleMessageAndBoardRoutes({
               reporterPeer: pool.peerId,
               stage,
               ackSeq: 1,
-              meta: { core_message_id: coreMessageId },
+              meta: { ...convStateMeta, core_message_id: coreMessageId },
               fanoutAllNodes: true,
+              mirrorEntities: mirrorStateEntities,
             });
             deliveryTracker.emitPresenceUpdate({
               entityId: targetEntity,
@@ -763,8 +798,19 @@ export async function handleMessageAndBoardRoutes({
       };
     }
     const existing = pool.ringStore.getEnvelope(msgId);
-    const targetEntity = payload.target_entity ?? existing?.envelope?.target_entity ?? "";
+    const ownerEntity = ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+    const rawTarget =
+      payload.target_entity ??
+      (existing?.logicalEntity && existing.logicalEntity !== ownerEntity ? existing.logicalEntity : null) ??
+      existing?.envelope?.target_entity ??
+      "";
+    const targetEntity = String(rawTarget);
+    const isConv = targetEntity.startsWith("conv:");
     const fromPeer = payload.from_peer ?? existing?.envelope?.from_peer ?? "";
+    const stateMeta = {
+      ...(payload.meta && typeof payload.meta === "object" ? payload.meta : {}),
+      ...(isConv ? { conversation_entity: targetEntity } : {}),
+    };
     const updated = pool.reportStateTrack({
       msgId,
       targetEntity,
@@ -774,8 +820,9 @@ export async function handleMessageAndBoardRoutes({
       ackSeq: Number(payload.ack_seq ?? 1),
       result: payload.result ?? null,
       note: payload.note ?? null,
-      meta: payload.meta ?? {},
+      meta: stateMeta,
       fanoutAllNodes: true,
+      mirrorEntities: ownerSyncEntity && isConv ? [CATLINK_PEER_SYNC_ENTITY] : null,
     });
     if (
       updated.updated ||

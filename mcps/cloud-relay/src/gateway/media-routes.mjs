@@ -44,15 +44,21 @@ export class CatLinkMediaRoutes {
   #mediaStore;
   #ownerSyncEntity;
   #catlinkBundleTtlSec;
+  #peerSync;
 
-  constructor({ pool, mediaStore, ownerSyncEntity = null, catlinkBundleTtlSec }) {
+  constructor({ pool, mediaStore, ownerSyncEntity = null, catlinkBundleTtlSec, peerSync = null }) {
     this.#pool = pool;
     this.#mediaStore = mediaStore;
     this.#ownerSyncEntity = ownerSyncEntity;
     this.#catlinkBundleTtlSec = catlinkBundleTtlSec;
+    this.#peerSync = peerSync ?? null;
   }
 
-  listTransferItems({ limit = 50 } = {}) {
+  setPeerSync(peerSync) {
+    this.#peerSync = peerSync ?? null;
+  }
+
+  listTransferItems({ limit = 50, includeTombstones = false, directOnly = false } = {}) {
     const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
     const transferMessages = this.#pool.queryMessages({
       targetEntity: TRANSFER_ENTITY_ID,
@@ -65,15 +71,20 @@ export class CatLinkMediaRoutes {
     });
 
     const msgByFileId = new Map();
+    const attMetaByFileId = new Map();
     const textItems = [];
     for (const m of transferMessages) {
       const atts = Array.isArray(m.payload?.meta?.attachments) ? m.payload.meta.attachments : [];
       for (const a of atts) {
-        if (a?.file_id && !msgByFileId.has(a.file_id)) msgByFileId.set(a.file_id, m);
+        if (a?.file_id && !msgByFileId.has(a.file_id)) {
+          msgByFileId.set(a.file_id, m);
+          attMetaByFileId.set(a.file_id, a);
+        }
       }
       const bodyStr = typeof m.payload?.body === "string" ? m.payload.body.trim() : "";
       if (atts.length === 0 && bodyStr) {
         const firstLine = bodyStr.split(/\r?\n/)[0].trim().slice(0, 60);
+        const fromMachine = m.from_machine || this.#pool.machineId;
         textItems.push({
           item_id: m.msg_id,
           msg_id: m.msg_id,
@@ -81,20 +92,34 @@ export class CatLinkMediaRoutes {
           name: firstLine || "文本备忘",
           body_preview: bodyStr.slice(0, 200),
           created_at_ms: m.created_at_ms,
-          from_machine: m.from_machine || this.#pool.machineId,
+          from_machine: fromMachine,
+          source_machine: fromMachine,
+          source_peer: m.from_peer || "",
+          local_cached: true,
         });
       }
     }
 
-    const fileItems = [];
+    const remoteCatalog = this.#peerSync?.collectRemoteTransferCatalog?.() ?? null;
+    const fileById = new Map();
     let usedBytes = 0;
     for (const f of this.#mediaStore.listAllUploadedFiles()) {
       if (normalizeUploadScope(f.scope) !== "transfer") continue;
+      if (this.#pool.isTransferFileTombstoned(f.file_id)) continue;
       usedBytes += f.bytes;
       const linkedMsg = msgByFileId.get(f.file_id);
-      fileItems.push({
+      const linkedAtt = attMetaByFileId.get(f.file_id);
+      const remoteMeta = remoteCatalog?.get(f.file_id) ?? null;
+      const sourceMachine = String(
+        linkedAtt?.source_machine || remoteMeta?.source_machine || linkedMsg?.from_machine || this.#pool.machineId
+      );
+      const sourcePeer = String(
+        linkedAtt?.source_peer || remoteMeta?.source_peer || linkedMsg?.from_peer || this.#pool.peerId
+      );
+      const hasThumb = Boolean(this.#mediaStore.getChatThumb(f.file_id) || linkedAtt?.has_thumb || remoteMeta?.has_thumb);
+      fileById.set(f.file_id, {
         item_id: f.file_id,
-        ...(linkedMsg ? { msg_id: linkedMsg.msg_id } : {}),
+        ...(linkedMsg ? { msg_id: linkedMsg.msg_id } : remoteMeta?.msg_id ? { msg_id: remoteMeta.msg_id } : {}),
         file_id: f.file_id,
         kind: classifyTransferItemKind(f.mime_type),
         name: f.name,
@@ -103,11 +128,42 @@ export class CatLinkMediaRoutes {
         sha256: f.sha256,
         scope: "transfer",
         preview_url: `/api/v1/files/${f.file_id}`,
+        ...(hasThumb ? { thumb_url: `/api/v1/files/${f.file_id}?variant=thumb`, has_thumb: true } : {}),
         created_at_ms: f.created_at_ms,
-        from_machine: linkedMsg?.from_machine || this.#pool.machineId,
+        from_machine: sourceMachine,
+        source_machine: sourceMachine,
+        source_peer: sourcePeer,
+        local_cached: true,
       });
     }
 
+    if (!directOnly && remoteCatalog) {
+      for (const [fid, rf] of remoteCatalog.entries()) {
+        if (fileById.has(fid) || this.#pool.isTransferFileTombstoned(fid)) continue;
+        if (rf.source_machine === this.#pool.machineId) continue;
+        const hasThumb = Boolean(this.#mediaStore.getChatThumb(fid) || rf.has_thumb);
+        fileById.set(fid, {
+          item_id: fid,
+          ...(rf.msg_id ? { msg_id: rf.msg_id } : {}),
+          file_id: fid,
+          kind: classifyTransferItemKind(rf.mime_type),
+          name: rf.name,
+          bytes: rf.bytes,
+          mime_type: rf.mime_type,
+          sha256: rf.sha256,
+          scope: "transfer",
+          preview_url: `/api/v1/files/${fid}`,
+          ...(hasThumb ? { thumb_url: `/api/v1/files/${fid}?variant=thumb`, has_thumb: true } : {}),
+          created_at_ms: rf.created_at_ms,
+          from_machine: rf.source_machine,
+          source_machine: rf.source_machine,
+          source_peer: rf.source_peer || "",
+          local_cached: false,
+        });
+      }
+    }
+
+    const fileItems = [...fileById.values()];
     const combined = [...fileItems, ...textItems]
       .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))
       .slice(0, safeLimit);
@@ -118,27 +174,46 @@ export class CatLinkMediaRoutes {
       total: fileItems.length + textItems.length,
       used_bytes: usedBytes,
       budget_bytes: this.#mediaStore.transferBudgetBytes,
+      ...(includeTombstones ? { tombstones: this.#pool.listTransferTombstones({ limit: 500 }) } : {}),
     };
   }
 
   async deleteTransferFile(fileId) {
     const meta = this.#mediaStore.getUploadedFile(fileId);
-    if (!meta || normalizeUploadScope(meta.scope) !== "transfer") {
+    const hasLocalTransfer = Boolean(meta && normalizeUploadScope(meta.scope) === "transfer");
+    const remoteCatalog = this.#peerSync?.collectRemoteTransferCatalog?.();
+    const hasRemoteTransfer = Boolean(remoteCatalog?.has(fileId));
+
+    if (!hasLocalTransfer && !hasRemoteTransfer) {
       return {
         status: 404,
         body: { ok: false, error_code: "TRANSFER_FILE_NOT_FOUND", error_message: `Transfer file not found: ${fileId}` },
       };
     }
-    if (this.#mediaStore.isUploadPinned(fileId)) {
+    if (hasLocalTransfer && this.#mediaStore.isUploadPinned(fileId)) {
       return {
         status: 409,
         body: { ok: false, error_code: "FILE_IN_USE", error_message: `Transfer file ${fileId} is currently in use` },
       };
     }
-    await this.#mediaStore.deleteUploadedFile(fileId);
+    let freedBytes = 0;
+    if (hasLocalTransfer) {
+      freedBytes = meta.bytes;
+      await this.#mediaStore.deleteUploadedFile(fileId);
+    }
+    const localThumb = this.#mediaStore.getChatThumb(fileId);
+    if (localThumb) {
+      this.#mediaStore.dropStaleThumb(fileId);
+      await fs.unlink(localThumb.filePath).catch(() => {});
+    }
+    if (this.#peerSync) {
+      await this.#peerSync.broadcastTransferDelete(fileId, Date.now());
+    } else {
+      this.#pool.upsertTransferTombstone(fileId, Date.now(), this.#pool.machineId);
+    }
     return {
       status: 200,
-      body: { ok: true, data: { deleted: true, file_id: fileId, freed_bytes: meta.bytes } },
+      body: { ok: true, data: { deleted: true, file_id: fileId, freed_bytes: freedBytes } },
     };
   }
 
@@ -264,15 +339,28 @@ export class CatLinkMediaRoutes {
       getParam("content_type") ??
       "image/webp";
     const stored = await this.#mediaStore.storeChatThumb(fileId, rawBuf, rawMime);
+    const linked = this.#mediaStore.getUploadedFile(fileId);
+    if (this.#peerSync && linked && normalizeUploadScope(linked.scope) === "transfer") {
+      void this.#peerSync.broadcastTransferThumb(fileId, rawBuf, stored.mime_type).catch(() => {});
+    }
     return { status: 200, body: { ok: true, data: stored } };
   }
 
   async handleExportBundle({ fileId, body, getParam, source, context }) {
     const payload = body ?? {};
     const variant = String(payload.variant ?? getParam("variant") ?? "").trim().toLowerCase();
+    const directOnly =
+      payload.direct_only === true || getParam("direct_only") === "1" || getParam("direct_only") === "true";
+
+    if (this.#pool.isTransferFileTombstoned(fileId)) {
+      return { status: 404, body: { ok: false, error_code: "FILE_NOT_FOUND", error_message: `Transfer file deleted: ${fileId}` } };
+    }
 
     if (variant === "thumb") {
-      const thumb = this.#mediaStore.getChatThumb(fileId);
+      let thumb = this.#mediaStore.getChatThumb(fileId);
+      if (!thumb && !directOnly && this.#peerSync) {
+        thumb = await this.#peerSync.ensureRemoteTransferFile(fileId, { variant: "thumb" }).catch(() => null);
+      }
       if (thumb) {
         this.#mediaStore.pinThumb(fileId);
         try {
@@ -305,9 +393,23 @@ export class CatLinkMediaRoutes {
           this.#mediaStore.unpinThumb(fileId);
         }
       }
+      // Never fall back to uploading full original CBIN-V1 bundles for cross-Bridge direct thumb probes
+      if (directOnly) {
+        return { status: 404, body: { ok: false, error_code: "THUMB_NOT_FOUND", error_message: `Thumbnail not available: ${fileId}` } };
+      }
     }
 
-    const meta = this.#mediaStore.getUploadedFile(fileId);
+    let meta = this.#mediaStore.getUploadedFile(fileId);
+    if (meta) {
+      const existingStat = await fs.stat(meta.filePath).catch(() => null);
+      if (!existingStat || !existingStat.isFile()) {
+        this.#mediaStore.dropStaleUpload(fileId);
+        meta = null;
+      }
+    }
+    if (!meta && !directOnly && this.#peerSync) {
+      meta = await this.#peerSync.ensureRemoteTransferFile(fileId, { variant: "original" });
+    }
     if (!meta) {
       if (variant !== "thumb" && (await this.#mediaStore.hasLiveThumbOnDisk(fileId))) {
         return {
@@ -567,13 +669,25 @@ export class CatLinkMediaRoutes {
     });
     if (hardRejected || rawBuf === null) return;
     const stored = await this.#mediaStore.storeChatThumb(fileId, rawBuf, explicitHeaderMime || contentType);
+    const linked = this.#mediaStore.getUploadedFile(fileId);
+    if (this.#peerSync && linked && normalizeUploadScope(linked.scope) === "transfer") {
+      void this.#peerSync.broadcastTransferThumb(fileId, rawBuf, stored.mime_type).catch(() => {});
+    }
     writeJson(res, 200, { ok: true, data: stored });
   }
 
   async handleHttpFileGet(req, res, urlObj, fileId) {
     const variant = String(urlObj.searchParams.get("variant") ?? "").trim().toLowerCase();
+    const directOnly = urlObj.searchParams.get("direct_only") === "1" || urlObj.searchParams.get("direct_only") === "true";
+    if (this.#pool.isTransferFileTombstoned(fileId)) {
+      writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "Transfer file has been deleted" });
+      return;
+    }
     if (variant === "thumb") {
-      const thumb = this.#mediaStore.getChatThumb(fileId);
+      let thumb = this.#mediaStore.getChatThumb(fileId);
+      if (!thumb && !directOnly && this.#peerSync) {
+        thumb = await this.#peerSync.ensureRemoteTransferFile(fileId, { variant: "thumb" }).catch(() => null);
+      }
       if (thumb) {
         this.#mediaStore.pinThumb(fileId);
         try {
@@ -589,9 +703,15 @@ export class CatLinkMediaRoutes {
           this.#mediaStore.unpinThumb(fileId);
         }
       }
+      // For cross-Bridge direct_only thumb fetches, never fall back to streaming huge originals.
+      // For local UI thumb requests, only fall back to an ALREADY-LOCAL cached original (never trigger remote original fetch).
+      if (directOnly) {
+        writeJson(res, 404, { ok: false, error_code: "THUMB_NOT_FOUND", error_message: "Thumbnail not available" });
+        return;
+      }
       const fallbackMeta = this.#mediaStore.getUploadedFile(fileId);
       if (!fallbackMeta) {
-        writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
+        writeJson(res, 404, { ok: false, error_code: "THUMB_NOT_FOUND", error_message: "Thumbnail not available" });
         return;
       }
       const fbStat = await fs.stat(fallbackMeta.filePath).catch(() => null);
@@ -611,8 +731,21 @@ export class CatLinkMediaRoutes {
       return;
     }
 
-    const meta = this.#mediaStore.getUploadedFile(fileId);
-    if (!meta) {
+    let meta = this.#mediaStore.getUploadedFile(fileId);
+    let origStat = meta ? await fs.stat(meta.filePath).catch(() => null) : null;
+    if (meta && (!origStat || !origStat.isFile())) {
+      this.#mediaStore.dropStaleUpload(fileId);
+      meta = null;
+      origStat = null;
+    }
+    if (!meta && !directOnly && this.#peerSync) {
+      meta = await this.#peerSync.ensureRemoteTransferFile(fileId, { variant: "original" });
+      if (meta) {
+        origStat = await fs.stat(meta.filePath).catch(() => null);
+      }
+    }
+    if (!meta || !origStat || !origStat.isFile()) {
+      if (meta) this.#mediaStore.dropStaleUpload(fileId);
       if (await this.#mediaStore.hasLiveThumbOnDisk(fileId)) {
         writeJson(res, 410, {
           ok: false,
@@ -620,22 +753,6 @@ export class CatLinkMediaRoutes {
           has_thumb: true,
           thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
           error_message: "Original media was evicted under storage budget; thumbnail is still available",
-        });
-        return;
-      }
-      writeJson(res, 404, { ok: false, error_code: "FILE_NOT_FOUND", error_message: "File not found or evicted" });
-      return;
-    }
-    const origStat = await fs.stat(meta.filePath).catch(() => null);
-    if (!origStat || !origStat.isFile()) {
-      this.#mediaStore.dropStaleUpload(fileId);
-      if (await this.#mediaStore.hasLiveThumbOnDisk(fileId)) {
-        writeJson(res, 410, {
-          ok: false,
-          error_code: "ORIGINAL_EVICTED",
-          has_thumb: true,
-          thumb_url: `/api/v1/files/${fileId}?variant=thumb`,
-          error_message: "Original media is no longer on disk; thumbnail is still available",
         });
         return;
       }

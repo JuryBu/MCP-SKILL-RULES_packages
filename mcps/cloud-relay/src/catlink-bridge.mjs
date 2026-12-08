@@ -9,8 +9,10 @@ import { CommunicationCoreBridge, DEFAULT_CATLINK_CALLER } from "./catlink-core-
 import { MemoryStoreMetadataBridge } from "./catlink-metadata-bridge.mjs";
 import {
   CATLINK_OWNER_ENTITY,
+  CATLINK_PEER_SYNC_ENTITY,
   CATLINK_RPC_ENTITY,
   CatLinkRpcResponder,
+  getMachineRpcEntity,
   mapGatewayErrorToStatus,
 } from "./catlink-rpc.mjs";
 import { createRelayError } from "./protocol.mjs";
@@ -120,6 +122,14 @@ export async function startCatLinkBridge(config) {
   const machineId = config.machine_id || "development";
   const ownerEntity = config.owner_entity || CATLINK_OWNER_ENTITY;
   const rpcEntity = config.rpc_entity || CATLINK_RPC_ENTITY;
+  const rpcPrimary = config.rpc_primary !== false;
+  const machineRpcEntity = config.machine_rpc_entity || getMachineRpcEntity(machineId);
+  const activeRpcEntities = [
+    ...new Set([
+      ...(rpcPrimary ? [rpcEntity] : []),
+      machineRpcEntity,
+    ]),
+  ];
   const authToken = config.auth_token;
   const internalToken = config.internal_token ?? null;
   const workDir = path.resolve(config.work_dir || path.join(os.tmpdir(), "catlink-bridge-work"));
@@ -136,7 +146,8 @@ export async function startCatLinkBridge(config) {
   const subscribed = [
     ...new Set([
       ownerEntity,
-      rpcEntity,
+      CATLINK_PEER_SYNC_ENTITY,
+      ...activeRpcEntities,
       ...(Array.isArray(config.extra_subscribed_entities) ? config.extra_subscribed_entities : []),
     ]),
   ];
@@ -313,20 +324,26 @@ export async function startCatLinkBridge(config) {
     allowedStagedRoots: Array.isArray(config.allowed_staged_roots) ? config.allowed_staged_roots : null,
     remoteConfig: config.remote_control && typeof config.remote_control === "object" ? config.remote_control : {},
     lanIpsProvider: discoverPhysicalLanIpv4s,
+    lanTlsInfoProvider: () => {
+      if (!lanTlsInfo) return null;
+      if (lanTlsInfo.is_loopback) return lanTlsInfo;
+      return { ...lanTlsInfo, lan_ips: discoverPhysicalLanIpv4s() };
+    },
+    peerSyncConfig: config.peer_sync && typeof config.peer_sync === "object" ? config.peer_sync : {},
   });
 
   const rpcResponder = new CatLinkRpcResponder({
     pool,
     gateway,
     authToken,
-    rpcEntity,
+    rpcEntity: rpcPrimary ? rpcEntity : machineRpcEntity,
+    rpcEntities: activeRpcEntities,
+    rpcPrimary,
     ownerEntity,
   });
 
-  // Start pool best-effort (never block loopback startup if internet is momentarily down)
-  if (config.connect_cloud !== false && cloudCfg.manifest?.nodes?.length > 0) {
-    await pool.start({ waitForAny: true, timeoutMs: Number(config.startup_cloud_wait_ms ?? 3500) }).catch(() => {});
-  }
+  // Start local gateway, LAN TLS, RPC responder & peerSync BEFORE connecting cloud pool
+  // so zero inbound 5G RPC / device presence / RangeSync frames are missed during boot reconciliation.
   await gateway.start();
 
   // Optional LAN-only pinned-TLS HTTPS+WSS listener for in-home Android/phone instant connectivity
@@ -346,7 +363,16 @@ export async function startCatLinkBridge(config) {
         if (!res.headersSent) {
           const status = mapGatewayErrorToStatus(err);
           res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error_code: err?.code ?? "INTERNAL_ERROR", error_message: err?.message ?? "Error" }));
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error_code: err?.code ?? "INTERNAL_ERROR",
+              error_message: err?.message ?? "Error",
+              ...(typeof err?.source_machine === "string" && err.source_machine
+                ? { source_machine: err.source_machine }
+                : {}),
+            })
+          );
         }
       });
     });
@@ -372,11 +398,13 @@ export async function startCatLinkBridge(config) {
         srv.off("error", reject);
         const addr = srv.address();
         lanServer = srv;
+        const isLoopback = lanHost === "127.0.0.1" || lanHost === "::1";
         lanTlsInfo = {
           host: addr.address,
           port: addr.port,
           cert_sha256: certSha256,
-          lan_ips: discoverPhysicalLanIpv4s(),
+          is_loopback: isLoopback,
+          lan_ips: isLoopback ? [addr.address] : discoverPhysicalLanIpv4s(),
         };
         resolve();
       });
@@ -384,7 +412,13 @@ export async function startCatLinkBridge(config) {
   }
 
   rpcResponder.start();
+  gateway.peerSync?.start?.();
   metadataBridge?.start();
+
+  // Connect cloud pool best-effort after all listeners are bound (never block loopback startup)
+  if (config.connect_cloud !== false && cloudCfg.manifest?.nodes?.length > 0) {
+    await pool.start({ waitForAny: true, timeoutMs: Number(config.startup_cloud_wait_ms ?? 3500) }).catch(() => {});
+  }
 
   const runtimeInfo = {
     version: 1,
@@ -392,6 +426,8 @@ export async function startCatLinkBridge(config) {
     pid: process.pid,
     peer_id: peerId,
     machine_id: machineId,
+    rpc_primary: rpcPrimary,
+    rpc_entities: activeRpcEntities,
     host: gateway.address.address,
     port: gateway.address.port,
     base_url: gateway.baseUrl,

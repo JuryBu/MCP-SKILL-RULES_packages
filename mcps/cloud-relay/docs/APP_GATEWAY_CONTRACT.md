@@ -91,7 +91,7 @@
 ### 3.1 健康检查与状态监控
 
 - **`GET /api/v1/health`**（免鉴权）
-  - 响应 `200 OK`：`{ "ok": true, "service": "cloud-relay-app-gateway", "version": "1.6", "peer_id": "P_dev_bridge", "machine_id": "development", "epoch": 3 }`
+  - 响应 `200 OK`：`{ "ok": true, "service": "cloud-relay-app-gateway", "version": "1.7", "peer_id": "P_dev_bridge", "machine_id": "development", "epoch": 3 }`
 
 - **`GET /api/v1/status`**（需鉴权）
   - 响应 `200 OK`：返回本机 `peer_id`、`machine_id`、`role`、`epoch`、`subscribed_entities`、全部已连接云节点实时指标（`ewma_rtt_ms`、`last_rtt_ms`、`ewma_upload_bps`、`free_bytes`、`high_bandwidth`、`state`、`failures`、`success_count`）以及本地 7 天环形库统计（`envelopes`、`totalBytes`、`stateTracks`、`tombstones`）。
@@ -431,3 +431,33 @@
 - **内部多路复用子帧（`CRMT-MUX-V1`，8 字节头）**：`[u8 op][u8 0][u16_be target_port][u32_be stream_id][body]`
   - `op = 0x01` `TCP_OPEN` / `0x02` `TCP_DATA` / `0x03` `TCP_CLOSE`（宿主机严格白名单仅转发 `127.0.0.1` 的 Apollo TCP 端口）；
   - `op = 0x04` `UDP_DGRAM`（`<= 65,507 B`，宿主机严格白名单仅转发 `127.0.0.1` 的 Apollo UDP 端口，客户端按本地源 `ip:port` 映射独立 `stream_id` 防多流串台）。
+
+---
+
+## 12. v1.7 增量扩展规范（多机同号 `P_owner` 与文件传输助手多机同步）
+
+> 零改动云端 Rust `cat-relay-server` 二进制，支持开发机、训练机等多台宿主机运行对等 `CatLink-Bridge` 并与手机端共享同号 `P_owner`。
+
+### 12.1 定向分片 5G RPC（零抢答）
+- **配置字段 `rpc_primary`（默认 `true`）**：
+  - 主网桥（开发机，`rpc_primary: true`）订阅 `["P_owner", "L_catlink_rpc", "L_catlink_rpc:<machine_id>"]`，100% 向后兼容手机端默认裸 `L_catlink_rpc`；
+  - 副网桥（训练机，`rpc_primary: false`）仅订阅 `["P_owner", "L_catlink_rpc:<machine_id>"]`，绝不抢答 5G 手机默认请求；
+  - 双 Bridge 之间按需文件拉取、离线重连追平与远控控制面代理统一走定向实体 `L_catlink_rpc:<target_machine>`。
+
+### 12.2 双向对话镜像、双机同步频道（`L_catlink_owner_sync`）与五段状态轨
+- 所有由 CatLink 发起的 `conv:...` 主人出站消息归口云端 `P_owner`（`fanoutAllNodes: true`），真实会话坐标写入 `logical_entity = conv:...` 与 `meta.conversation_entity = conv:...`；对端 Bridge 接收后静默入库并广播本地 WS `message`（**绝不再次调用 `coreBridge.sendToConversation`，零回声**）；收到云端 `owner_outbound` 自动闭合本机 `delivery_trackers`；
+- 五段状态轨主目标保持 `conv:...`（100% 兼容现役手机端零误投 `owner:inbox`），并镜像上报至 Bridge 专用频道 **`L_catlink_owner_sync`**（所有 Bridge 自动订阅、手机不订阅），对端 Bridge 入库前自动还原 `meta.conversation_entity`；
+- 跨机单聊图片/附件与助手出站图片同步支持按需从源机透明拉取（无 404 裂图）。
+
+### 12.3 文件传输助手（`owner:transfer`）多机同步、持久删除墓碑与按需流式拉取
+- **`GET /api/v1/transfer/items`**：融合本机与远端传输项元数据，新增 `source_machine`、`source_peer`、`local_cached: boolean`、`thumb_url?: string`（附可选查询参数 `?direct_only=1` 阻断代理环路、`?include_tombstones=1` 供对端追平）；图片缩略图（`<= 32 KiB`）自动经 `catlink_thumb_sync`（`sync_proof_v2`）同步。
+- **`DELETE /api/v1/transfer/files/:file_id`**：支持删除本机或仅存远端的传输项，写入本地 `transfer_tombstones` 表并将持久删除墓碑发往双机专用频道 `L_catlink_owner_sync`（`logical_entity = "sys:transfer_tombstone"`, `op = "owner_transfer_delete"`，附 `sync_proof_v2`，享 7 天 RangeSync 离线自愈且绝不在旧手机 `P_owner` 制造幽灵会话），同时在 `P_owner` 发送轻量 `SYSTEM_CONTROL` 即时帧并广播 WS `transfer_item_deleted`。
+- **透明按需单飞拉取**：访问 `GET /api/v1/files/:file_id`、`POST /api/v1/files/:file_id/export-bundle` 或 `@文件传输助手`（`context_refs[]`）命中本机未缓存的远端文件时，Bridge 自动按序执行：① 同局域网 Pinned TLS 直拉（独立无池化 `createConnection` 先强验叶证书 DER SHA-256 指纹再发 Bearer 头、严格 RFC 1918 私网校验、携带 `?direct_only=1`）；② 异网经定向 `L_catlink_rpc:<source_machine>` 走 `export-bundle`（`<= 1.2 MiB` 内联且解压封顶 1.2 MiB，大文件 `CBIN-V1` 加密流式传输并 `0x25` 秒删云包）；③ 源机离线时快速失败返回 **`503 SOURCE_MACHINE_OFFLINE`**（附 `source_machine` 字段，5G RPC 同样透传）。
+
+### 12.4 跨机已读逻辑锚点（`sync_proof_v3`）、剪贴板隔离、多机远控代理与离线重连追平
+- **跨机已读锚点**：`catlink_read_sync` 保持 `sync_proof_v2` 严格仅绑定 `{ read_cursor_seq }`（100% 兼容现役 `v0.4.4`/`v0.4.5` 手机 5G 端），并新增 `sync_proof_v3` 强认证扩展跨机锚点 `read_until_ts_ms`（按 `MAX(created_at_ms)` 取值）、`read_msg_id` 与 `source_machine`；副网桥拒绝无 V3 锚点的裸远端游标以防污染红点。
+- **远控剪贴板隔离**：`catlink_remote_clipboard` 严禁同号他机 Bridge 误写，拒绝 `target_device_id` 不匹配的帧且要求本机存在活跃远控会话（兼容手机 `device_id: "android_5g"`）。
+- **多机设备在线聚合与控制面代理**：新增 `catlink_device_presence`（`sync_proof_v2` + `±5min` 时间窗 + LWW 单调校验，按云节点集合跟踪在线态防单云抖动误杀），支持显式 `remote_ready: false` 配置开关，自动聚合 `GET /api/v1/remote/devices`（支持 `include_wallpaper_b64=1` 并发拉取远端壁纸）与 `GET /api/v1/directory#sections.devices`；对非本机 `device_id` 的 `warmup`/`prepare`/`stop`/`clipboard`/`signal`/`wallpaper` 自动透明代理，未知设备一律返 `404 DEVICE_NOT_FOUND`。
+- **离线重连自动追平与 `solar_location` 护栏**：Bridge 上线/重连后自动向在线对端拉取 `profile/sync`、`conversations/state` 与 `transfer/items?include_tombstones=1&direct_only=1` 按 LWW 合并；全部 `profile/sync` 读写与合并路径统一剥离单机 `solar_location` 字段。
+- **新增错误码**：`503 SOURCE_MACHINE_OFFLINE`、`502 REMOTE_PROXY_FAILED`、`504 PEER_RPC_TIMEOUT`、`404 THUMB_NOT_FOUND`。
+- **新增 WebSocket 推送事件**：`transfer_item_deleted`（`{ file_id, deleted_at_ms, source_machine }`）。

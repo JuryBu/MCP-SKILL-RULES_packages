@@ -24,6 +24,7 @@ export class CatLinkDirectoryService {
   #broadcastWs;
   #dirCacheFreshMs;
   #remoteReadyProvider;
+  #peerSync;
   #closed = false;
   #closeController = new AbortController();
   #cachedEnrichedDir = null;
@@ -40,6 +41,7 @@ export class CatLinkDirectoryService {
     broadcastWs,
     dirCacheFreshMs = DEFAULT_DIR_CACHE_FRESH_MS,
     remoteReadyProvider = null,
+    peerSync = null,
   }) {
     this.#pool = pool;
     this.#coreBridge = coreBridge ?? null;
@@ -48,6 +50,11 @@ export class CatLinkDirectoryService {
     this.#broadcastWs = broadcastWs;
     this.#dirCacheFreshMs = Math.max(500, Number(dirCacheFreshMs) || DEFAULT_DIR_CACHE_FRESH_MS);
     this.#remoteReadyProvider = typeof remoteReadyProvider === "function" ? remoteReadyProvider : null;
+    this.#peerSync = peerSync ?? null;
+  }
+
+  setPeerSync(peerSync) {
+    this.#peerSync = peerSync ?? null;
   }
 
   resetForStart() {
@@ -545,30 +552,51 @@ export class CatLinkDirectoryService {
     ];
 
     const poolStatus = this.#pool.getPoolStatus();
-    const devices = [
-      {
-        device_id: this.#pool.peerId,
-        machine_id: this.#pool.machineId,
-        title: this.#pool.machineId === "development" ? "开发机" : this.#pool.machineId,
-        role: "desktop",
-        online: true,
-        link_mode: "local",
-        rtt_ms: 1,
-        remote_desktop_ready: Boolean(this.#remoteReadyProvider?.()),
-      },
-      ...(Array.isArray(poolStatus.lan_peers)
-        ? poolStatus.lan_peers.map((lp) => ({
-            device_id: lp.peer_id ?? lp.machine_id,
-            machine_id: lp.machine_id,
-            title: lp.machine_id === "training" ? "训练机" : lp.machine_id,
-            role: "desktop",
-            online: Boolean(lp.connected),
-            link_mode: lp.connected ? "lan_19443" : "cloud_443",
-            rtt_ms: lp.rtt_ms ?? null,
-            remote_desktop_ready: false,
-          }))
-        : []),
-    ];
+    const friendlyTitle = (mId) =>
+      mId === "development" ? "开发机" : mId === "training" ? "训练机" : mId || "主机";
+    const deviceByMachine = new Map();
+    deviceByMachine.set(this.#pool.machineId, {
+      device_id: this.#pool.peerId,
+      machine_id: this.#pool.machineId,
+      title: friendlyTitle(this.#pool.machineId),
+      role: "desktop",
+      online: true,
+      link_mode: "local",
+      rtt_ms: 1,
+      remote_desktop_ready: Boolean(this.#remoteReadyProvider?.()),
+    });
+    if (Array.isArray(poolStatus.lan_peers)) {
+      for (const lp of poolStatus.lan_peers) {
+        if (!lp?.machine_id || deviceByMachine.has(lp.machine_id)) continue;
+        deviceByMachine.set(lp.machine_id, {
+          device_id: lp.peer_id ?? lp.machine_id,
+          machine_id: lp.machine_id,
+          title: friendlyTitle(lp.machine_id),
+          role: "desktop",
+          online: Boolean(lp.connected),
+          link_mode: lp.connected ? "lan_19443" : "cloud_443",
+          rtt_ms: lp.rtt_ms ?? null,
+          remote_desktop_ready: false,
+        });
+      }
+    }
+    if (this.#peerSync?.listRemoteDevices) {
+      for (const rd of this.#peerSync.listRemoteDevices()) {
+        if (!rd?.machine_id || rd.machine_id === this.#pool.machineId) continue;
+        const prev = deviceByMachine.get(rd.machine_id);
+        deviceByMachine.set(rd.machine_id, {
+          device_id: rd.device_id || prev?.device_id || rd.machine_id,
+          machine_id: rd.machine_id,
+          title: friendlyTitle(rd.machine_id),
+          role: "desktop",
+          online: Boolean(rd.online || prev?.online),
+          link_mode: prev?.link_mode || (Array.isArray(rd.lan_ips) && rd.lan_ips.length > 0 ? "lan_tls" : "cloud_443"),
+          rtt_ms: prev?.rtt_ms ?? null,
+          remote_desktop_ready: Boolean(rd.remote_ready),
+        });
+      }
+    }
+    const devices = [...deviceByMachine.values()];
 
     return {
       status: 200,
@@ -657,6 +685,20 @@ export class CatLinkDirectoryService {
     };
 
     for (const c of dir.conversations) upsertCandidate(c);
+    for (const s of dir.summaries ?? []) {
+      if (!s?.entity_id || !s.entity_id.startsWith("conv:")) continue;
+      const parts = s.entity_id.split(":");
+      upsertCandidate({
+        entity_id: s.entity_id,
+        machine_id: parts[1] || this.#pool.machineId,
+        host: parts[2] || "antigravity",
+        conversation_id: parts.slice(3).join(":"),
+        title: s.last_message?.sender_display?.title || null,
+        last_activity_ms: s.last_created_at_ms ?? 0,
+        source: "recent_live",
+        source_kind: "recent_live",
+      });
+    }
     if (this.#metadataBridge) {
       for (const m of this.#metadataBridge.getCachedEntries()) {
         upsertCandidate({

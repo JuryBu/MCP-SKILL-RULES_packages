@@ -4,9 +4,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  CATLINK_PEER_SYNC_ENTITY,
   DELIVERY_STAGES,
   NODE_STATES,
   ORIGIN_KINDS,
+  TRANSFER_TOMBSTONE_ENTITY_ID,
   computeDynamicBundleTimeoutMs,
   createRelayError,
   resolveOwnerLogicalEntity,
@@ -934,8 +936,14 @@ export class CloudRelayPool extends EventEmitter {
       return;
     }
 
-    // Automatically emit stage 2 MACHINE_RECEIVED state track for envelopes from other peers.
-    if (envelope.from_peer !== this.#peerId && conn.isAuthenticated) {
+    // Automatically emit stage 2 MACHINE_RECEIVED state track for envelopes from other peers
+    // (skip internal peer-sync / transfer-tombstone control channels to avoid ghost state noise).
+    if (
+      envelope.from_peer !== this.#peerId &&
+      conn.isAuthenticated &&
+      logicalEntity !== TRANSFER_TOMBSTONE_ENTITY_ID &&
+      envelope.target_entity !== CATLINK_PEER_SYNC_ENTITY
+    ) {
       const receivedState = {
         msg_id: envelope.msg_id,
         target_entity: envelope.target_entity,
@@ -945,7 +953,10 @@ export class CloudRelayPool extends EventEmitter {
         ack_seq: 1,
         result: null,
         note: null,
-        meta: { received_via_node: nodeId },
+        meta: {
+          received_via_node: nodeId,
+          ...(logicalEntity && logicalEntity !== envelope.target_entity ? { conversation_entity: logicalEntity } : {}),
+        },
         updated_at_ms: Date.now(),
       };
       const stRes = this.#ringStore.upsertStateTrack(receivedState);
@@ -978,7 +989,23 @@ export class CloudRelayPool extends EventEmitter {
 
   #handleInboundStateTrack(_nodeId, stateUpdate, preStateRes = null) {
     try {
-      const res = preStateRes ?? this.#ringStore.upsertStateTrack(stateUpdate);
+      let normalized = stateUpdate;
+      if (normalized?.target_entity === CATLINK_PEER_SYNC_ENTITY) {
+        const resolvedConv =
+          typeof normalized?.meta?.conversation_entity === "string"
+            ? normalized.meta.conversation_entity.trim()
+            : "";
+        if (!resolvedConv) return;
+        const rawReporter = String(normalized.reporter_peer ?? "");
+        const canonicalReporter = rawReporter.endsWith(":sync") ? rawReporter.slice(0, -5) : rawReporter;
+        if (canonicalReporter === this.#peerId) return;
+        normalized = {
+          ...normalized,
+          target_entity: resolvedConv,
+          reporter_peer: canonicalReporter,
+        };
+      }
+      const res = preStateRes ?? this.#ringStore.upsertStateTrack(normalized);
       if (res.updated) {
         this.emit("state_update", res.current);
       }
@@ -1117,6 +1144,7 @@ export class CloudRelayPool extends EventEmitter {
 
     const recordCloudStored = (candidate, ack) => {
       if (skipRingStore) return;
+      if (resolvedLogicalEntity === TRANSFER_TOMBSTONE_ENTITY_ID || targetEntity === CATLINK_PEER_SYNC_ENTITY) return;
       const storedState = {
         msg_id: msgId,
         target_entity: targetEntity,
@@ -1126,7 +1154,13 @@ export class CloudRelayPool extends EventEmitter {
         ack_seq: 1,
         result: null,
         note: null,
-        meta: { node_seq: ack.node_seq ?? null, status: ack.status },
+        meta: {
+          node_seq: ack.node_seq ?? null,
+          status: ack.status,
+          ...(resolvedLogicalEntity && resolvedLogicalEntity !== targetEntity
+            ? { conversation_entity: resolvedLogicalEntity }
+            : {}),
+        },
         updated_at_ms: ack.stored_at_ms ?? Date.now(),
       };
       const stRes = this.#ringStore.upsertStateTrack(storedState);
@@ -1232,6 +1266,7 @@ export class CloudRelayPool extends EventEmitter {
     meta = {},
     updatedAtMs = Date.now(),
     fanoutAllNodes = false,
+    mirrorEntities = null,
   }) {
     const update = {
       msg_id: msgId,
@@ -1255,12 +1290,28 @@ export class CloudRelayPool extends EventEmitter {
         sentNodeIds: [],
       };
     }
+    const mirrors = Array.isArray(mirrorEntities)
+      ? mirrorEntities.filter((e) => typeof e === "string" && e && e !== targetEntity)
+      : [];
     const ranked = this.rankNodesForMessage();
     let sentNodeId = null;
     const sentNodeIds = [];
     for (const candidate of ranked) {
       try {
         candidate.conn.sendStateUpdate(update);
+        for (const mEnt of mirrors) {
+          candidate.conn.sendStateUpdate({
+            ...update,
+            target_entity: mEnt,
+            // Use distinct `:sync` reporter suffix so Rust server's (msg_id, reporter_peer) primary key
+            // advances and forwards the mirrored copy to peer Bridges without colliding with the primary state row.
+            reporter_peer: `${update.reporter_peer}:sync`,
+            meta: {
+              ...(update.meta && typeof update.meta === "object" ? update.meta : {}),
+              conversation_entity: update.meta?.conversation_entity || targetEntity,
+            },
+          });
+        }
         if (!sentNodeId) sentNodeId = candidate.nodeId;
         sentNodeIds.push(candidate.nodeId);
         if (!fanoutAllNodes) break;
@@ -1866,6 +1917,30 @@ export class CloudRelayPool extends EventEmitter {
 
   updateConversationPref(entityId, patch = {}) {
     return this.#ringStore.upsertConversationPref(entityId, patch);
+  }
+
+  getLatestEnvelopeAnchorForEntity(options = {}) {
+    return this.#ringStore.getLatestEnvelopeAnchorForEntity(options);
+  }
+
+  resolveLocalCursorForReadSync(options = {}) {
+    return this.#ringStore.resolveLocalCursorForReadSync(options);
+  }
+
+  upsertTransferTombstone(fileId, deletedAtMs = Date.now(), deletedByMachine = this.#machineId) {
+    return this.#ringStore.upsertTransferTombstone(fileId, deletedAtMs, deletedByMachine);
+  }
+
+  isTransferFileTombstoned(fileId) {
+    return this.#ringStore.isTransferFileTombstoned(fileId);
+  }
+
+  listTransferTombstones(options = {}) {
+    return this.#ringStore.listTransferTombstones(options);
+  }
+
+  mergeTransferTombstones(items = []) {
+    return this.#ringStore.mergeTransferTombstones(items);
   }
 
   listEntitySummaries(options = {}) {

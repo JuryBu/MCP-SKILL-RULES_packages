@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
-import { ORIGIN_KINDS, createRelayError, encodeJsonFrame, FRAME_TYPES, WIRE_PREFACE } from "./protocol.mjs";
+import { CATLINK_PEER_SYNC_ENTITY, ORIGIN_KINDS, createRelayError, encodeJsonFrame, FRAME_TYPES, WIRE_PREFACE } from "./protocol.mjs";
 import {
   buildEnvelopeAad,
   computeAuthHmac,
@@ -13,6 +13,7 @@ import { buildCbinV1GoldenVector } from "./catlink-bin-crypto.mjs";
 const deflateAsync = promisify(zlib.deflate);
 const inflateAsync = promisify(zlib.inflate);
 
+export { CATLINK_PEER_SYNC_ENTITY };
 export const CATLINK_RPC_ENTITY = "L_catlink_rpc";
 export const CATLINK_OWNER_ENTITY = "P_owner";
 export const CATLINK_OP_RPC_REQ = "catlink_rpc";
@@ -23,6 +24,14 @@ export const CATLINK_OP_PROFILE_SYNC = "catlink_profile_sync";
 export const CATLINK_OP_REQUEST_CLIENT_LOGS = "catlink_request_client_logs";
 export const CATLINK_OP_REMOTE_CLIPBOARD = "catlink_remote_clipboard";
 export const CATLINK_OP_REMOTE_SIGNAL = "catlink_remote_signal";
+export const CATLINK_OP_DEVICE_PRESENCE = "catlink_device_presence";
+export const CATLINK_OP_THUMB_SYNC = "catlink_thumb_sync";
+export const CATLINK_OP_TRANSFER_DELETE = "owner_transfer_delete";
+
+export function getMachineRpcEntity(machineId) {
+  const clean = String(machineId ?? "local").trim().replace(/[^a-zA-Z0-9._-]+/g, "_");
+  return `${CATLINK_RPC_ENTITY}:${clean || "local"}`;
+}
 
 const MAX_RPC_RESPONSE_RAW_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
 const MAX_RPC_REQUEST_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB inbound RPC request body cap
@@ -78,6 +87,7 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   }
   if (
     code === "NO_ACTIVE_CLOUD_NODES" ||
+    code === "SOURCE_MACHINE_OFFLINE" ||
     code === "APOLLO_NOT_INSTALLED" ||
     code === "APOLLO_START_FAILED" ||
     code === "APOLLO_API_TIMEOUT" ||
@@ -86,6 +96,12 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "GATEWAY_CLOSED"
   ) {
     return 503;
+  }
+  if (code === "REMOTE_PROXY_FAILED") {
+    return 502;
+  }
+  if (code === "PEER_RPC_TIMEOUT") {
+    return 504;
   }
   if (
     code === "HTTP_JSON_INVALID" ||
@@ -132,6 +148,22 @@ function hasForbiddenKeysDeep(value, depth = 0) {
     if (hasForbiddenKeysDeep(value[k], depth + 1)) return true;
   }
   return false;
+}
+
+/**
+ * Strips machine-local-only profile fields (such as `solar_location`) before persisting or
+ * broadcasting cloud profile sync, so multiple PCs sharing `P_owner` never overwrite each other's locality.
+ */
+export function sanitizeProfileSyncPayload(profileObj) {
+  if (!profileObj || typeof profileObj !== "object" || Array.isArray(profileObj)) {
+    return profileObj;
+  }
+  if (!Object.prototype.hasOwnProperty.call(profileObj, "solar_location")) {
+    return profileObj;
+  }
+  const clone = { ...profileObj };
+  delete clone.solar_location;
+  return clone;
 }
 
 export function validateProfileSyncPayload(profileObj) {
@@ -345,7 +377,9 @@ export class CatLinkRpcResponder {
   #gateway;
   #authToken;
   #rpcEntity;
+  #rpcEntities;
   #ownerEntity;
+  #rpcPrimary;
   #onMessageBound;
   #started = false;
   #inflight = new Set();
@@ -356,6 +390,8 @@ export class CatLinkRpcResponder {
     gateway,
     authToken,
     rpcEntity = CATLINK_RPC_ENTITY,
+    rpcEntities = null,
+    rpcPrimary = true,
     ownerEntity = CATLINK_OWNER_ENTITY,
   }) {
     if (!pool || !gateway) {
@@ -368,10 +404,20 @@ export class CatLinkRpcResponder {
     this.#gateway = gateway;
     this.#authToken = authToken;
     this.#rpcEntity = rpcEntity;
+    this.#rpcPrimary = rpcPrimary !== false;
+    const entityList = Array.isArray(rpcEntities) && rpcEntities.length > 0 ? rpcEntities : [rpcEntity];
+    this.#rpcEntities = new Set(entityList.filter((e) => typeof e === "string" && e.trim().length > 0));
+    if (this.#rpcEntities.size === 0 && rpcEntity) {
+      this.#rpcEntities.add(rpcEntity);
+    }
     this.#ownerEntity = ownerEntity;
     this.#onMessageBound = (record) => {
       void this.#handleInboundRecord(record).catch(() => {});
     };
+  }
+
+  get rpcEntities() {
+    return [...this.#rpcEntities];
   }
 
   start() {
@@ -416,36 +462,150 @@ export class CatLinkRpcResponder {
         payload.op === CATLINK_OP_READ_SYNC
           ? String(meta.read_cursor_seq ?? 0)
           : String(meta.updated_at_ms ?? 0);
-      const v2Fields =
-        payload.op === CATLINK_OP_READ_SYNC
-          ? { read_cursor_seq: Number(meta.read_cursor_seq ?? 0) }
-          : {
-              ...(typeof meta.muted === "boolean" ? { muted: meta.muted } : {}),
-              ...(typeof meta.pinned === "boolean" ? { pinned: meta.pinned } : {}),
-            };
-      const expectedV2 = computeSyncProofV2(this.#authToken, payload.op, entityId, versionToken, v2Fields);
-      const expectedV1 = computeSyncProof(this.#authToken, payload.op, entityId, versionToken);
-      const proofValid =
-        typeof meta.sync_proof_v2 === "string"
-          ? timingSafeHexEqual(meta.sync_proof_v2, expectedV2)
-          : timingSafeHexEqual(meta.sync_proof, expectedV2) || timingSafeHexEqual(meta.sync_proof, expectedV1);
-      if (!proofValid) {
-        return;
-      }
 
-      if (payload.op === CATLINK_OP_READ_SYNC) {
-        const pref = this.#pool.updateConversationPref(entityId, {
-          readCursorSeq: meta.read_cursor_seq,
-          updatedAtMs: meta.updated_at_ms ?? record.created_at_ms,
+      if (payload.op === CATLINK_OP_PREF_SYNC) {
+        // Strictly require V2 payload-bound proof covering muted/pinned (blocks V1 downgrade)
+        const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_PREF_SYNC, entityId, versionToken, {
+          ...(typeof meta.muted === "boolean" ? { muted: meta.muted } : {}),
+          ...(typeof meta.pinned === "boolean" ? { pinned: meta.pinned } : {}),
         });
-        this.#gateway.broadcastExternalEvent("read_sync", pref, entityId);
-      } else {
+        const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+        if (!timingSafeHexEqual(proofProvided, expectedV2)) {
+          return;
+        }
         const pref = this.#pool.updateConversationPref(entityId, {
           ...(typeof meta.muted === "boolean" ? { muted: meta.muted } : {}),
           ...(typeof meta.pinned === "boolean" ? { pinned: meta.pinned } : {}),
           updatedAtMs: meta.updated_at_ms ?? record.created_at_ms,
         });
         this.#gateway.broadcastExternalEvent("conversation_pref_updated", pref, entityId);
+        return;
+      }
+
+      // CATLINK_OP_READ_SYNC:
+      // - Keep sync_proof_v2 bound strictly to { read_cursor_seq } for 100% compatibility with v0.4.4/v0.4.5 mobile.
+      // - Extended cross-machine anchors (read_until_ts_ms / read_msg_id / source_machine) MUST be authenticated by sync_proof_v3.
+      const rawReadTs = Number(meta.read_until_ts_ms ?? 0);
+      const hasReadUntilTs = Number.isFinite(rawReadTs) && rawReadTs > 0;
+      const rawReadMsgId = typeof meta.read_msg_id === "string" ? meta.read_msg_id.trim() : "";
+      const rawSourceMachine = typeof meta.source_machine === "string" ? meta.source_machine.trim() : "";
+      const hasExtendedAnchors = hasReadUntilTs || rawReadMsgId.length > 0 || rawSourceMachine.length > 0;
+      const hasProofV3 = typeof meta.sync_proof_v3 === "string" && meta.sync_proof_v3.length > 0;
+
+      let v3Authenticated = false;
+      if (hasProofV3 || hasExtendedAnchors) {
+        const expectedV3 = computeSyncProofV2(this.#authToken, CATLINK_OP_READ_SYNC, entityId, versionToken, {
+          read_cursor_seq: Number(meta.read_cursor_seq ?? 0),
+          read_until_ts_ms: hasReadUntilTs ? rawReadTs : 0,
+          read_msg_id: rawReadMsgId,
+          ...(rawSourceMachine ? { source_machine: rawSourceMachine } : {}),
+        });
+        const providedV3 = hasProofV3
+          ? meta.sync_proof_v3
+          : typeof meta.sync_proof_v2 === "string"
+            ? meta.sync_proof_v2
+            : meta.sync_proof;
+        if (!timingSafeHexEqual(providedV3, expectedV3)) {
+          return;
+        }
+        v3Authenticated = true;
+      } else {
+        const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_READ_SYNC, entityId, versionToken, {
+          read_cursor_seq: Number(meta.read_cursor_seq ?? 0),
+        });
+        const expectedV1 = computeSyncProof(this.#authToken, CATLINK_OP_READ_SYNC, entityId, versionToken);
+        const legacyValid =
+          typeof meta.sync_proof_v2 === "string"
+            ? timingSafeHexEqual(meta.sync_proof_v2, expectedV2)
+            : timingSafeHexEqual(meta.sync_proof, expectedV2) || timingSafeHexEqual(meta.sync_proof, expectedV1);
+        if (!legacyValid) {
+          return;
+        }
+      }
+
+      const sourceMachine = rawSourceMachine || (typeof record.from_machine === "string" ? record.from_machine.trim() : "");
+      const isCrossMachinePeer = Boolean(sourceMachine && sourceMachine !== this.#pool.machineId);
+      let targetLocalCursor = Number(meta.read_cursor_seq ?? 0);
+      let readUntilTsMs = v3Authenticated && hasReadUntilTs ? rawReadTs : 0;
+      let readMsgId = v3Authenticated ? rawReadMsgId : "";
+
+      if (v3Authenticated && (readUntilTsMs > 0 || readMsgId)) {
+        const translated = this.#pool.resolveLocalCursorForReadSync({
+          entityId,
+          readMsgId,
+          readUntilTsMs,
+          ownerEntity: this.#ownerEntity,
+        });
+        targetLocalCursor = translated.local_cursor_seq;
+        readUntilTsMs = Math.max(readUntilTsMs, translated.read_until_ts_ms);
+        if (!readMsgId && translated.read_msg_id) readMsgId = translated.read_msg_id;
+      } else if (!this.#rpcPrimary) {
+        // Secondary Bridges (e.g. training) have independent local_cursor_seq numbering:
+        // never let anchor-less legacy read_cursor_seq from mobile/primary poison local unread counts.
+        return;
+      } else if (
+        isCrossMachinePeer &&
+        (Boolean(this.#gateway.peerSync?.getRemotePeer?.(sourceMachine)) ||
+          Boolean(this.#gateway.peerSync?.getRemotePeer?.(record.from_peer)) ||
+          sourceMachine === "training" ||
+          sourceMachine === "development")
+      ) {
+        // Never accept raw local_cursor_seq from another PC Bridge without V3 anchors.
+        return;
+      }
+
+      const pref = this.#pool.updateConversationPref(entityId, {
+        readCursorSeq: targetLocalCursor,
+        ...(readUntilTsMs > 0 ? { readUntilTsMs } : {}),
+        ...(readMsgId ? { readMsgId } : {}),
+        updatedAtMs: meta.updated_at_ms ?? record.created_at_ms,
+      });
+      this.#gateway.broadcastExternalEvent("read_sync", pref, entityId);
+
+      // When primary Bridge consumes an anchor-less legacy mobile read_sync, enrich with local anchor
+      // and broadcast V3 read_sync so secondary Bridges converge safely without cursor pollution.
+      if (!v3Authenticated && this.#rpcPrimary && pref.read_cursor_seq > 0) {
+        const anchor = this.#pool.getLatestEnvelopeAnchorForEntity({
+          entityId,
+          cursorSeq: pref.read_cursor_seq,
+          ownerEntity: this.#ownerEntity,
+        });
+        if (anchor && (anchor.created_at_ms > 0 || anchor.msg_id)) {
+          const enriched = this.#pool.updateConversationPref(entityId, {
+            readCursorSeq: pref.read_cursor_seq,
+            ...(anchor.created_at_ms > 0 ? { readUntilTsMs: anchor.created_at_ms } : {}),
+            ...(anchor.msg_id ? { readMsgId: anchor.msg_id } : {}),
+          });
+          const proofV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_READ_SYNC, entityId, enriched.read_cursor_seq, {
+            read_cursor_seq: enriched.read_cursor_seq,
+          });
+          const proofV3 = computeSyncProofV2(this.#authToken, CATLINK_OP_READ_SYNC, entityId, enriched.read_cursor_seq, {
+            read_cursor_seq: enriched.read_cursor_seq,
+            read_until_ts_ms: enriched.read_until_ts_ms,
+            read_msg_id: enriched.read_msg_id,
+            source_machine: this.#pool.machineId,
+          });
+          void this.#pool
+            .sendMessage({
+              targetEntity: this.#ownerEntity,
+              originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+              dedupeKey: `read-sync-bridge:${this.#pool.machineId}:${entityId}:${enriched.read_cursor_seq}:${enriched.read_until_ts_ms}`,
+              fanoutAllNodes: true,
+              payload: {
+                op: CATLINK_OP_READ_SYNC,
+                source: this.#pool.peerId,
+                recipients: [this.#ownerEntity],
+                body: "",
+                meta: {
+                  ...enriched,
+                  source_machine: this.#pool.machineId,
+                  sync_proof_v2: proofV2,
+                  sync_proof_v3: proofV3,
+                },
+              },
+            })
+            .catch(() => {});
+        }
       }
       return;
     }
@@ -483,9 +643,10 @@ export class CatLinkRpcResponder {
         return;
       }
       let saved;
+      const sanitizedProfile = sanitizeProfileSyncPayload(profileObj);
       try {
         saved = this.#pool.saveOwnerProfileSync({
-          profile: profileObj,
+          profile: sanitizedProfile,
           updatedAtMs,
           forceReplace: replaceFlag,
           validateMerged: validateProfileSyncPayload,
@@ -530,9 +691,118 @@ export class CatLinkRpcResponder {
       });
       const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
       if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
-      await this.#gateway.remoteControl?.applyInboundCloudClipboard?.({
+      // Strictly isolate inbound cloud clipboard:
+      // 1) If target_device_id is specified, it must match this host.
+      // 2) Never let a peer desktop Bridge overwrite another desktop Bridge's clipboard.
+      // 3) Only accept inbound remote clipboard while this host actually has an active remote session.
+      const rc = this.#gateway.remoteControl;
+      const targetDeviceId = typeof meta.target_device_id === "string" ? meta.target_device_id.trim() : "";
+      if (targetDeviceId && rc?.matchesLocalDevice && !rc.matchesLocalDevice(targetDeviceId)) {
+        return;
+      }
+      const isFromPeerBridge =
+        Boolean(this.#gateway.peerSync?.getRemotePeer?.(deviceId)) ||
+        Boolean(this.#gateway.peerSync?.getRemotePeer?.(record.from_peer)) ||
+        (deviceId.startsWith("dev_") && rc?.matchesLocalDevice && !rc.matchesLocalDevice(deviceId));
+      if (isFromPeerBridge) {
+        return;
+      }
+      if (rc && typeof rc.activeSessionCount === "number" && rc.activeSessionCount <= 0) {
+        return;
+      }
+      await rc?.applyInboundCloudClipboard?.({
         text: payload.body,
         originDeviceId,
+      });
+      return;
+    }
+
+    // Multi-machine peer Bridge presence broadcast (V2 authenticated, never echoed back to cloud)
+    if (
+      payload.op === CATLINK_OP_DEVICE_PRESENCE &&
+      record.from_peer !== this.#pool.peerId &&
+      record.target_entity === this.#ownerEntity &&
+      typeof payload.body === "string"
+    ) {
+      if (Buffer.byteLength(payload.body, "utf8") > 32 * 1024) return;
+      const meta = payload.meta ?? {};
+      const deviceId = typeof meta.device_id === "string" ? meta.device_id.trim() : "";
+      const updatedAtMs = Number(meta.updated_at_ms ?? 0);
+      const bodySha = sha256Hex(Buffer.from(payload.body, "utf8"));
+      if (
+        !deviceId ||
+        !Number.isFinite(updatedAtMs) ||
+        updatedAtMs <= 0 ||
+        Math.abs(Date.now() - updatedAtMs) > RPC_TIMESTAMP_WINDOW_MS ||
+        meta.payload_sha256 !== bodySha
+      ) {
+        return;
+      }
+      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_DEVICE_PRESENCE, deviceId, String(updatedAtMs), {
+        payload_sha256: bodySha,
+      });
+      const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+      if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
+      let parsedPresence = null;
+      try { parsedPresence = JSON.parse(payload.body); } catch { return; }
+      this.#gateway.peerSync?.ingestDevicePresence?.(parsedPresence, {
+        fromPeer: record.from_peer,
+        fromMachine: record.from_machine,
+        fromNodeId: record.received_from_node || record.node_id || "",
+      });
+      return;
+    }
+
+    // Cross-machine lightweight transfer thumbnail sync (<= 32 KiB, V2 authenticated)
+    if (
+      payload.op === CATLINK_OP_THUMB_SYNC &&
+      record.from_peer !== this.#pool.peerId &&
+      record.target_entity === this.#ownerEntity &&
+      typeof payload.body === "string"
+    ) {
+      if (Buffer.byteLength(payload.body, "utf8") > 64 * 1024) return;
+      const meta = payload.meta ?? {};
+      const fileId = typeof meta.file_id === "string" ? meta.file_id.trim() : "";
+      const mimeType = typeof meta.mime_type === "string" ? meta.mime_type.trim() : "image/webp";
+      const expectedSha = typeof meta.sha256 === "string" ? meta.sha256.trim().toLowerCase() : "";
+      const updatedAtMs = Number(meta.updated_at_ms ?? 0);
+      if (!fileId || !expectedSha || !Number.isFinite(updatedAtMs) || updatedAtMs <= 0) return;
+      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_THUMB_SYNC, fileId, String(updatedAtMs), {
+        mime_type: mimeType,
+        sha256: expectedSha,
+      });
+      const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+      if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
+      await this.#gateway.peerSync?.ingestTransferThumb?.({
+        fileId,
+        dataB64: payload.body,
+        mimeType,
+        expectedSha256: expectedSha,
+      });
+      return;
+    }
+
+    // Durable cross-machine File Transfer Assistant delete tombstone (V2 authenticated;
+    // persisted on L_catlink_owner_sync for RangeSync + transient SYSTEM_CONTROL on P_owner)
+    if (
+      payload.op === CATLINK_OP_TRANSFER_DELETE &&
+      record.from_peer !== this.#pool.peerId &&
+      (record.target_entity === this.#ownerEntity || record.target_entity === CATLINK_PEER_SYNC_ENTITY)
+    ) {
+      const meta = payload.meta ?? {};
+      const fileId = typeof meta.file_id === "string" ? meta.file_id.trim() : "";
+      const deletedAtMs = Number(meta.deleted_at_ms ?? 0);
+      const sourceMachine = typeof meta.source_machine === "string" ? meta.source_machine.trim() : "";
+      if (!fileId || !Number.isFinite(deletedAtMs) || deletedAtMs <= 0) return;
+      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_TRANSFER_DELETE, fileId, String(deletedAtMs), {
+        source_machine: sourceMachine,
+      });
+      const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+      if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
+      await this.#gateway.peerSync?.ingestTransferDelete?.({
+        fileId,
+        deletedAtMs,
+        sourceMachine,
       });
       return;
     }
@@ -576,7 +846,7 @@ export class CatLinkRpcResponder {
     }
 
     if (payload.op !== CATLINK_OP_RPC_REQ) return;
-    if (record.target_entity !== this.#rpcEntity) return;
+    if (!this.#rpcEntities.has(record.target_entity)) return;
     if (record.from_peer === this.#pool.peerId) return;
 
     let req;
@@ -731,6 +1001,9 @@ export class CatLinkRpcResponder {
               ok: false,
               error_code: err?.code ?? "RPC_INTERNAL_ERROR",
               error_message: err?.message ?? "Failed to handle CatLink RPC",
+              ...(typeof err?.source_machine === "string" && err.source_machine
+                ? { source_machine: err.source_machine }
+                : {}),
             }),
             meta: {
               req_id: req.req_id,
@@ -836,8 +1109,11 @@ export class CatLinkRpcClient {
     timeoutMs = 15_000,
     reqId: explicitReqId = null,
     tsMs: explicitTsMs = null,
+    rpcEntity: explicitRpcEntity = null,
+    fanoutAllNodes = false,
   } = {}) {
     if (!this.#started) this.start();
+    const targetRpcEntity = explicitRpcEntity || this.#rpcEntity;
     const reqId = explicitReqId || `rpc_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
     const tsMs =
       explicitTsMs !== null && explicitTsMs !== undefined && Number.isFinite(Number(explicitTsMs))
@@ -860,19 +1136,23 @@ export class CatLinkRpcClient {
         this.#pending.delete(reqId);
         reject(createRelayError("RPC_TIMEOUT", `CatLink RPC ${upperMethod} ${reqPath} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
+      timer.unref?.();
       this.#pending.set(reqId, { resolve, reject, timer });
     });
+    // Prevent unhandledRejection if stop() rejects responsePromise while sendMessage() is still awaiting
+    responsePromise.catch(() => {});
 
     try {
       await this.#pool.sendMessage({
-        targetEntity: this.#rpcEntity,
+        targetEntity: targetRpcEntity,
         // Ephemeral SYSTEM_CONTROL guarantees zero ringStore / RangeSync pollution!
         originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
         dedupeKey: `catlink-rpc-req:${reqId}:${crypto.randomBytes(4).toString("hex")}`,
+        fanoutAllNodes: Boolean(fanoutAllNodes),
         payload: {
           op: CATLINK_OP_RPC_REQ,
           source: this.#pool.peerId,
-          recipients: [this.#rpcEntity],
+          recipients: [targetRpcEntity],
           body: JSON.stringify({
             req_id: reqId,
             ts_ms: tsMs,

@@ -1,0 +1,1542 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import fsSync from "node:fs";
+import https from "node:https";
+import net from "node:net";
+import path from "node:path";
+import tls from "node:tls";
+import zlib from "node:zlib";
+import { promisify } from "node:util";
+import {
+  CATLINK_PEER_SYNC_ENTITY,
+  ORIGIN_KINDS,
+  TRANSFER_TOMBSTONE_ENTITY_ID,
+  computeDynamicBundleTimeoutMs,
+  createRelayError,
+} from "../protocol.mjs";
+import { decryptCbinV1ToFile } from "../catlink-bin-crypto.mjs";
+import {
+  CATLINK_OP_DEVICE_PRESENCE,
+  CATLINK_OP_THUMB_SYNC,
+  CATLINK_OP_TRANSFER_DELETE,
+  CATLINK_OWNER_ENTITY,
+  CatLinkRpcClient,
+  computeSyncProofV2,
+  getMachineRpcEntity,
+  sanitizeProfileSyncPayload,
+  validateProfileSyncPayload,
+} from "../catlink-rpc.mjs";
+import {
+  DEFAULT_EXPORT_INLINE_MAX_BYTES,
+  MAX_CHAT_THUMB_BYTES,
+  SHA256_HEX_RE,
+  TRANSFER_ENTITY_ID,
+  normFsPath,
+  normalizeUploadScope,
+  sanitizeSafeFileName,
+} from "./http-utils.mjs";
+
+const gunzipAsync = promisify(zlib.gunzip);
+
+const PEER_ONLINE_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_PRESENCE_INTERVAL_MS = 60_000;
+const MIN_REPLY_PRESENCE_GAP_MS = 1_000;
+const MIN_RECONCILE_GAP_MS = 30_000;
+const LAN_FETCH_TIMEOUT_MS = 2_000;
+const MAX_REMOTE_CATALOG_EXTRAS = 500;
+const MAX_SYNC_THUMB_BYTES = 32 * 1024;
+const MAX_PEER_LAN_IPS = 8;
+const MAX_TRANSPORT_HISTORY = 256;
+const REMOTE_CATALOG_META_KEY = "catlink_remote_transfer_catalog";
+const WALLPAPER_CACHE_TTL_MS = 30_000;
+
+function isValidPrivateLanIpv4(ip, { allowLoopback = false } = {}) {
+  if (typeof ip !== "string") return false;
+  const s = ip.trim();
+  if (!net.isIPv4(s)) return false;
+  const parts = s.split(".").map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  if (parts[0] === 10) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  if (allowLoopback && s === "127.0.0.1") return true;
+  return false;
+}
+
+function sha256Hex(bufOrStr) {
+  return crypto
+    .createHash("sha256")
+    .update(Buffer.isBuffer(bufOrStr) ? bufOrStr : Buffer.from(String(bufOrStr ?? ""), "utf8"))
+    .digest("hex");
+}
+
+function timingSafeHexEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length === 0 || a.length !== b.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+export function formatFriendlyMachineLabel(machineId) {
+  if (machineId === "development") return "开发机";
+  if (machineId === "training") return "训练机";
+  return String(machineId || "对端设备");
+}
+
+/**
+ * Multi-machine `P_owner` peer coordinator (v1.7):
+ * - Peer Bridge presence discovery (`catlink_device_presence`, carrying LAN TLS addr + pinned cert fingerprint)
+ * - Directed per-machine RPC client (`L_catlink_rpc:<machine_id>`)
+ * - Cross-machine File Transfer Assistant catalog fusion, durable deletion tombstones,
+ *   thumbnail sync, and on-demand single-flight file fetch (LAN Pinned TLS first -> CBIN-V1 cloud fallback)
+ * - Startup / reconnect lightweight LWW snapshot reconciliation (profile, read/pref, transfer catalog & tombstones)
+ */
+export class CatLinkPeerSync {
+  #pool;
+  #authToken;
+  #ownerSyncEntity;
+  #mediaStore;
+  #remoteControl;
+  #broadcastWs;
+  #lanTlsInfoProvider;
+  #peerRpcTimeoutMs;
+  #presenceIntervalMs;
+
+  #rpcClient = null;
+  #remotePeers = new Map(); // machineId -> presence record
+  #remoteCatalogExtras = new Map(); // fileId -> metadata from peer snapshots (covers pre-7d history)
+  #inflightFileFetches = new Map(); // `${fileId}:${variant}` -> Promise
+  #inflightReconciles = new Map(); // machineId -> Promise
+  #lastReconcileAtMs = new Map(); // machineId -> ts
+  #wallpaperCache = new Map(); // deviceId -> { buf, mime, etag, fetchedAtMs }
+  #lastReplyPresenceByPeer = new Map(); // machineId -> ts
+  #activeLanRequests = new Set(); // active ClientRequest handles for deterministic close()
+  #presenceTimer = null;
+  #lastBroadcastAtMs = 0;
+  #poolHandlers = [];
+  #started = false;
+  #closed = false;
+
+  constructor({
+    pool,
+    authToken,
+    ownerSyncEntity = CATLINK_OWNER_ENTITY,
+    mediaStore,
+    remoteControl = null,
+    broadcastWs = () => {},
+    lanTlsInfoProvider = null,
+    peerRpcTimeoutMs = 15_000,
+    presenceIntervalMs = DEFAULT_PRESENCE_INTERVAL_MS,
+  }) {
+    this.#pool = pool;
+    this.#authToken = String(authToken ?? "");
+    this.#ownerSyncEntity = ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+    this.#mediaStore = mediaStore;
+    this.#remoteControl = remoteControl ?? null;
+    this.#broadcastWs = typeof broadcastWs === "function" ? broadcastWs : () => {};
+    this.#lanTlsInfoProvider = typeof lanTlsInfoProvider === "function" ? lanTlsInfoProvider : null;
+    this.#peerRpcTimeoutMs = Math.max(1_000, Number(peerRpcTimeoutMs) || 15_000);
+    this.#presenceIntervalMs = Math.max(5_000, Number(presenceIntervalMs) || DEFAULT_PRESENCE_INTERVAL_MS);
+  }
+
+  setLanTlsInfoProvider(fn) {
+    this.#lanTlsInfoProvider = typeof fn === "function" ? fn : null;
+  }
+
+  start() {
+    if (this.#started) return;
+    this.#closed = false;
+    this.#started = true;
+    this.#loadPersistedRemoteCatalog();
+
+    if (this.#pool && this.#authToken.length >= 8 && this.#ownerSyncEntity) {
+      this.#rpcClient = new CatLinkRpcClient({
+        pool: this.#pool,
+        authToken: this.#authToken,
+        rpcEntity: getMachineRpcEntity(this.#pool.machineId),
+        replyEntity: this.#ownerSyncEntity,
+      });
+      this.#rpcClient.start();
+    }
+
+    const bind = (ev, fn) => {
+      this.#pool.on(ev, fn);
+      this.#poolHandlers.push({ ev, fn });
+    };
+    bind("node_connected", () => {
+      if (this.#closed) return;
+      void this.broadcastLocalPresence({ forceRefresh: false, requestReply: true }).catch(() => {});
+      // Also schedule throttled reconcile against known online peers after short (<5m) reconnects
+      for (const peer of this.#remotePeers.values()) {
+        if (this.isPeerOnline(peer)) {
+          void this.reconcileFromPeer(peer.machine_id).catch(() => {});
+        }
+      }
+    });
+    bind("peer_presence", (ev) => {
+      if (this.#closed || !ev || typeof ev !== "object") return;
+      const mId = typeof ev.machine_id === "string" ? ev.machine_id.trim() : "";
+      if (!mId || mId === this.#pool.machineId) return;
+      const existing = this.#remotePeers.get(mId);
+      if (!existing || ev.peer_id !== existing.peer_id) return;
+      const nodeId = typeof ev.nodeId === "string" && ev.nodeId.trim() ? ev.nodeId.trim() : "";
+      if (!existing.online_nodes) existing.online_nodes = new Set();
+      if (ev.online === true) {
+        if (nodeId) existing.online_nodes.add(nodeId);
+        if (existing.online === false) {
+          existing.online = true;
+          existing.last_seen_at_ms = Date.now();
+          this.#broadcastWs({ type: "remote_devices_updated", data: { machine_id: mId, device_id: existing.device_id, online: true } }, null);
+        }
+      } else if (ev.online === false) {
+        if (nodeId) existing.online_nodes.delete(nodeId);
+        // Only mark globally offline when ALL observed cloud nodes report peer gone (prevents single-cloud blip outage)
+        if (existing.online_nodes.size === 0 && existing.online !== false) {
+          existing.online = false;
+          this.#broadcastWs({ type: "remote_devices_updated", data: { machine_id: mId, online: false } }, null);
+        }
+      }
+    });
+
+    // Hydrate any durable transfer deletion tombstones already stored in ringStore (e.g. from RangeSync)
+    void this.#reconcileLocalDurableDeletes().catch(() => {});
+
+    if (this.#pool.getAuthenticatedNodeIds().length > 0) {
+      void this.broadcastLocalPresence({ forceRefresh: false, requestReply: true }).catch(() => {});
+    }
+
+    this.#presenceTimer = setInterval(() => {
+      if (this.#closed) return;
+      if (this.#pool.getAuthenticatedNodeIds().length > 0) {
+        void this.broadcastLocalPresence({ forceRefresh: false }).catch(() => {});
+      }
+    }, this.#presenceIntervalMs);
+    this.#presenceTimer.unref?.();
+  }
+
+  close() {
+    this.#closed = true;
+    this.#started = false;
+    if (this.#presenceTimer) {
+      clearInterval(this.#presenceTimer);
+      this.#presenceTimer = null;
+    }
+    for (const { ev, fn } of this.#poolHandlers) {
+      this.#pool.off(ev, fn);
+    }
+    this.#poolHandlers = [];
+    this.#rpcClient?.stop();
+    this.#rpcClient = null;
+    for (const req of this.#activeLanRequests) {
+      try { req.destroy(); } catch {}
+    }
+    this.#activeLanRequests.clear();
+    this.#inflightFileFetches.clear();
+    this.#inflightReconciles.clear();
+    this.#wallpaperCache.clear();
+    this.#remotePeers.clear();
+    this.#remoteCatalogExtras.clear();
+    this.#lastReconcileAtMs.clear();
+    this.#lastReplyPresenceByPeer.clear();
+    this.#lastFileFetchTransport.clear();
+  }
+
+  #loadPersistedRemoteCatalog() {
+    this.#remoteCatalogExtras.clear();
+    try {
+      const saved = this.#pool.ringStore.getMetaJson(REMOTE_CATALOG_META_KEY, []);
+      if (!Array.isArray(saved)) return;
+      for (const item of saved) {
+        if (!item?.file_id || this.#pool.isTransferFileTombstoned(item.file_id)) continue;
+        if (item.source_machine === this.#pool.machineId) continue;
+        this.#remoteCatalogExtras.set(item.file_id, item);
+      }
+    } catch {
+      // Ignore corrupt meta cache
+    }
+  }
+
+  #persistRemoteCatalog() {
+    try {
+      const list = [...this.#remoteCatalogExtras.values()]
+        .filter((x) => x?.file_id && !this.#pool.isTransferFileTombstoned(x.file_id))
+        .sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))
+        .slice(0, MAX_REMOTE_CATALOG_EXTRAS);
+      if (list.length < this.#remoteCatalogExtras.size) {
+        this.#remoteCatalogExtras = new Map(list.map((x) => [x.file_id, x]));
+      }
+      this.#pool.ringStore.setMetaJson(REMOTE_CATALOG_META_KEY, list);
+    } catch {
+      // Best-effort persistence
+    }
+  }
+
+  async #reconcileLocalDurableDeletes() {
+    if (this.#closed || this.#pool.ringStore?.isClosed) return;
+    const rows = this.#pool.ringStore.listEnvelopes({
+      targetEntity: TRANSFER_TOMBSTONE_ENTITY_ID,
+      matchLogicalEntity: true,
+      excludeSystemControl: false,
+      limit: 500,
+      order: "desc",
+      latest: true,
+    });
+    for (const row of rows) {
+      try {
+        const msg = this.#pool.getMessageById(row.envelope?.msg_id);
+        const payload = msg?.payload;
+        if (payload?.op !== CATLINK_OP_TRANSFER_DELETE) continue;
+        const meta = payload.meta ?? {};
+        const fileId = typeof meta.file_id === "string" ? meta.file_id.trim() : "";
+        const deletedAtMs = Number(meta.deleted_at_ms ?? 0);
+        const sourceMachine = typeof meta.source_machine === "string" ? meta.source_machine.trim() : "";
+        if (!fileId || !Number.isFinite(deletedAtMs) || deletedAtMs <= 0) continue;
+        const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_TRANSFER_DELETE, fileId, String(deletedAtMs), {
+          source_machine: sourceMachine,
+        });
+        const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+        if (!timingSafeHexEqual(proofProvided, expectedV2)) continue;
+        await this.ingestTransferDelete({ fileId, deletedAtMs, sourceMachine, emitWs: false });
+      } catch {
+        // Skip invalid record
+      }
+    }
+  }
+
+  async broadcastLocalPresence({ forceRefresh = false, requestReply = false } = {}) {
+    if (this.#closed || !this.#ownerSyncEntity || !this.#authToken) return false;
+    if (this.#pool.getAuthenticatedNodeIds().length === 0) return false;
+
+    const nowMs = Date.now();
+    let baseDevice = null;
+    if (this.#remoteControl?.buildLocalDeviceSnapshot) {
+      try {
+        baseDevice = await this.#remoteControl.buildLocalDeviceSnapshot({ forceRefresh });
+      } catch {
+        baseDevice = null;
+      }
+    }
+    const lanInfo = this.#lanTlsInfoProvider ? this.#lanTlsInfoProvider() : null;
+    const deviceId = baseDevice?.device_id || `dev_${this.#pool.machineId}`;
+    const lanIps =
+      Array.isArray(lanInfo?.lan_ips) && lanInfo.lan_ips.length > 0
+        ? lanInfo.lan_ips
+        : Array.isArray(baseDevice?.lan_ips)
+          ? baseDevice.lan_ips
+          : [];
+
+    const presenceObj = {
+      device_id: deviceId,
+      machine_id: this.#pool.machineId,
+      peer_id: this.#pool.peerId,
+      hostname: baseDevice?.hostname || this.#pool.machineId,
+      os: baseDevice?.os || `${process.platform}`,
+      online: true,
+      remote_ready: Boolean(baseDevice?.remote_ready),
+      apollo_installed: Boolean(baseDevice?.apollo_installed),
+      apollo_running: Boolean(baseDevice?.apollo_running),
+      apollo_ports: baseDevice?.apollo_ports ?? null,
+      gpus: Array.isArray(baseDevice?.gpus) ? baseDevice.gpus : [],
+      gpu_encoders: Array.isArray(baseDevice?.gpu_encoders) ? baseDevice.gpu_encoders : [],
+      displays: Array.isArray(baseDevice?.displays) ? baseDevice.displays : [],
+      lan_ips: lanIps,
+      lan_tls_port: Number(lanInfo?.port ?? 0) || 0,
+      lan_cert_sha256: typeof lanInfo?.cert_sha256 === "string" ? lanInfo.cert_sha256.toLowerCase() : "",
+      relay_nodes: Array.isArray(baseDevice?.relay_nodes) ? baseDevice.relay_nodes : [],
+      active_session_count: Number(baseDevice?.active_session_count ?? 0),
+      active_sessions: Array.isArray(baseDevice?.active_sessions) ? baseDevice.active_sessions : [],
+      wallpaper_etag: baseDevice?.wallpaper_etag ?? null,
+      wallpaper_mime: baseDevice?.wallpaper_mime ?? null,
+      wallpaper_bytes: Number(baseDevice?.wallpaper_bytes ?? 0),
+      ...(requestReply ? { request_reply: true } : {}),
+      updated_at_ms: nowMs,
+    };
+
+    const bodyStr = JSON.stringify(presenceObj);
+    const bodySha = sha256Hex(bodyStr);
+    const syncProofV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_DEVICE_PRESENCE, deviceId, String(nowMs), {
+      payload_sha256: bodySha,
+    });
+    this.#lastBroadcastAtMs = nowMs;
+
+    await this.#pool
+      .sendMessage({
+        targetEntity: this.#ownerSyncEntity,
+        originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+        dedupeKey: `device-presence:${deviceId}:${nowMs}`,
+        fanoutAllNodes: true,
+        payload: {
+          op: CATLINK_OP_DEVICE_PRESENCE,
+          source: this.#pool.peerId,
+          recipients: [this.#ownerSyncEntity],
+          body: bodyStr,
+          meta: {
+            device_id: deviceId,
+            machine_id: this.#pool.machineId,
+            updated_at_ms: nowMs,
+            payload_sha256: bodySha,
+            sync_proof: syncProofV2,
+            sync_proof_v2: syncProofV2,
+          },
+        },
+      })
+      .catch(() => {});
+    return true;
+  }
+
+  ingestDevicePresence(presenceObj, { fromPeer = "", fromMachine = "", fromNodeId = "" } = {}) {
+    if (this.#closed || !presenceObj || typeof presenceObj !== "object") return false;
+    const machineId = String(presenceObj.machine_id || fromMachine || "").trim();
+    if (!machineId || machineId === this.#pool.machineId) return false;
+
+    const nowMs = Date.now();
+    const incomingUpdatedAtMs = Number(presenceObj.updated_at_ms ?? nowMs);
+    if (!Number.isFinite(incomingUpdatedAtMs) || incomingUpdatedAtMs <= 0) return false;
+    const prev = this.#remotePeers.get(machineId);
+    // Monotonic LWW guard: ignore out-of-order / replayed stale presence frames
+    if (prev && incomingUpdatedAtMs < Number(prev.updated_at_ms ?? 0)) {
+      return false;
+    }
+    const wasOfflineOrNew = !prev || prev.online === false || nowMs - prev.last_seen_at_ms > PEER_ONLINE_TTL_MS;
+    const deviceId = String(presenceObj.device_id || `dev_${machineId}`).trim();
+    const localLanInfo = this.#lanTlsInfoProvider ? this.#lanTlsInfoProvider() : null;
+    const allowLoopback = Boolean(localLanInfo?.is_loopback);
+    const filteredLanIps = Array.isArray(presenceObj.lan_ips)
+      ? [
+          ...new Set(
+            presenceObj.lan_ips
+              .filter((x) => typeof x === "string" && isValidPrivateLanIpv4(x, { allowLoopback }))
+              .map((x) => x.trim())
+          ),
+        ].slice(0, MAX_PEER_LAN_IPS)
+      : [];
+    const rawLanPort = Number(presenceObj.lan_tls_port ?? 0);
+    const safeLanPort = Number.isInteger(rawLanPort) && rawLanPort >= 1 && rawLanPort <= 65535 ? rawLanPort : 0;
+    const onlineNodes = prev?.online_nodes ? new Set(prev.online_nodes) : new Set();
+    if (typeof fromNodeId === "string" && fromNodeId.trim()) {
+      onlineNodes.add(fromNodeId.trim());
+    }
+
+    const normalized = {
+      device_id: deviceId,
+      machine_id: machineId,
+      peer_id: String(presenceObj.peer_id || fromPeer || `P_${machineId}_catlink_bridge`),
+      hostname: String(presenceObj.hostname || machineId),
+      os: String(presenceObj.os || ""),
+      online: true,
+      online_nodes: onlineNodes,
+      remote_ready: Boolean(presenceObj.remote_ready),
+      apollo_installed: Boolean(presenceObj.apollo_installed),
+      apollo_running: Boolean(presenceObj.apollo_running),
+      apollo_ports: presenceObj.apollo_ports ?? null,
+      gpus: Array.isArray(presenceObj.gpus) ? presenceObj.gpus : [],
+      gpu_encoders: Array.isArray(presenceObj.gpu_encoders) ? presenceObj.gpu_encoders : [],
+      displays: Array.isArray(presenceObj.displays) ? presenceObj.displays : [],
+      lan_ips: filteredLanIps,
+      lan_tls_port: safeLanPort,
+      lan_cert_sha256:
+        typeof presenceObj.lan_cert_sha256 === "string" && SHA256_HEX_RE.test(presenceObj.lan_cert_sha256)
+          ? presenceObj.lan_cert_sha256.toLowerCase()
+          : "",
+      relay_nodes: Array.isArray(presenceObj.relay_nodes) ? presenceObj.relay_nodes : [],
+      active_session_count: Number(presenceObj.active_session_count ?? 0),
+      active_sessions: Array.isArray(presenceObj.active_sessions) ? presenceObj.active_sessions : [],
+      wallpaper_etag: presenceObj.wallpaper_etag ?? null,
+      wallpaper_mime: presenceObj.wallpaper_mime ?? null,
+      wallpaper_bytes: Number(presenceObj.wallpaper_bytes ?? 0),
+      wallpaper_url: presenceObj.wallpaper_etag
+        ? `/api/v1/remote/devices/${encodeURIComponent(deviceId)}/wallpaper`
+        : null,
+      updated_at_ms: incomingUpdatedAtMs,
+      last_seen_at_ms: nowMs,
+    };
+
+    if (prev && prev.wallpaper_etag !== normalized.wallpaper_etag) {
+      this.#wallpaperCache.delete(deviceId);
+    }
+    this.#remotePeers.set(machineId, normalized);
+
+    if (wasOfflineOrNew || presenceObj.request_reply === true) {
+      if (wasOfflineOrNew) {
+        this.#broadcastWs({ type: "remote_devices_updated", data: { machine_id: machineId, device_id: deviceId, online: true } }, null);
+      }
+      const lastReply = this.#lastReplyPresenceByPeer.get(machineId) ?? 0;
+      if (nowMs - lastReply >= MIN_REPLY_PRESENCE_GAP_MS) {
+        this.#lastReplyPresenceByPeer.set(machineId, nowMs);
+        void this.broadcastLocalPresence({ forceRefresh: false, requestReply: false }).catch(() => {});
+      }
+      if (wasOfflineOrNew) {
+        void this.reconcileFromPeer(machineId).catch(() => {});
+      }
+    }
+    return true;
+  }
+
+  getRemotePeer(identifier) {
+    const key = String(identifier ?? "").trim();
+    if (!key || key === this.#pool.machineId || key === this.#pool.peerId) return null;
+    const direct = this.#remotePeers.get(key);
+    if (direct) return direct;
+    for (const peer of this.#remotePeers.values()) {
+      if (peer.device_id === key || peer.peer_id === key || peer.machine_id === key) {
+        return peer;
+      }
+    }
+    return null;
+  }
+
+  isPeerOnline(peer) {
+    if (!peer) return false;
+    return peer.online !== false && Date.now() - Number(peer.last_seen_at_ms ?? 0) <= PEER_ONLINE_TTL_MS;
+  }
+
+  listRemoteDevices() {
+    const nowMs = Date.now();
+    const out = [];
+    for (const peer of this.#remotePeers.values()) {
+      const online = peer.online !== false && nowMs - Number(peer.last_seen_at_ms ?? 0) <= PEER_ONLINE_TTL_MS;
+      out.push({
+        device_id: peer.device_id,
+        machine_id: peer.machine_id,
+        peer_id: peer.peer_id,
+        hostname: peer.hostname,
+        os: peer.os,
+        online,
+        remote_ready: Boolean(peer.remote_ready),
+        apollo_installed: Boolean(peer.apollo_installed),
+        apollo_running: Boolean(peer.apollo_running),
+        apollo_ports: peer.apollo_ports,
+        gpus: peer.gpus,
+        gpu_encoders: peer.gpu_encoders,
+        displays: peer.displays,
+        lan_ips: peer.lan_ips,
+        relay_nodes: peer.relay_nodes,
+        active_session_count: peer.active_session_count,
+        active_sessions: peer.active_sessions,
+        wallpaper_etag: peer.wallpaper_etag,
+        wallpaper_mime: peer.wallpaper_mime,
+        wallpaper_bytes: peer.wallpaper_bytes,
+        wallpaper_url: peer.wallpaper_url,
+      });
+    }
+    out.sort((a, b) => a.machine_id.localeCompare(b.machine_id));
+    return out;
+  }
+
+  async callPeerRpc(targetMachineId, { method = "GET", path: reqPath = "/api/v1/health", query = {}, body = null, timeoutMs } = {}) {
+    const mId = String(targetMachineId ?? "").trim();
+    if (!mId || mId === this.#pool.machineId) {
+      throw createRelayError("REMOTE_INVALID", "Peer RPC target must be a remote machine_id");
+    }
+    const knownPeer = this.getRemotePeer(mId);
+    if (knownPeer && knownPeer.online === false) {
+      throw createRelayError(
+        "SOURCE_MACHINE_OFFLINE",
+        `来源设备（${formatFriendlyMachineLabel(mId)}）当前离线，上线后可自动拉取`,
+        { source_machine: mId }
+      );
+    }
+    if (!this.#rpcClient || this.#pool.getAuthenticatedNodeIds().length === 0) {
+      throw createRelayError(
+        "SOURCE_MACHINE_OFFLINE",
+        `来源设备（${formatFriendlyMachineLabel(mId)}）当前离线，上线后可自动拉取`,
+        { source_machine: mId }
+      );
+    }
+    const targetRpcEntity = getMachineRpcEntity(mId);
+    const requestedTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : this.#peerRpcTimeoutMs;
+    const effectiveTimeout =
+      knownPeer && this.isPeerOnline(knownPeer) ? requestedTimeout : Math.min(requestedTimeout, 6_000);
+    try {
+      return await this.#rpcClient.request({
+        method,
+        path: reqPath,
+        query,
+        body,
+        timeoutMs: effectiveTimeout,
+        rpcEntity: targetRpcEntity,
+        fanoutAllNodes: false,
+      });
+    } catch (err) {
+      if (err?.code === "RPC_TIMEOUT") {
+        const peer = this.getRemotePeer(mId);
+        if (!this.isPeerOnline(peer)) {
+          throw createRelayError(
+            "SOURCE_MACHINE_OFFLINE",
+            `来源设备（${formatFriendlyMachineLabel(mId)}）当前离线，上线后可自动拉取`,
+            { source_machine: mId }
+          );
+        }
+        throw createRelayError("PEER_RPC_TIMEOUT", `对端设备（${formatFriendlyMachineLabel(mId)}）响应超时`, {
+          source_machine: mId,
+        });
+      }
+      throw err;
+    }
+  }
+
+  collectRemoteTransferCatalog() {
+    const byFileId = new Map();
+
+    // 1. Seed from persisted peer snapshot extras (covers items older than 7-day cloud ring window)
+    for (const [fid, item] of this.#remoteCatalogExtras.entries()) {
+      if (!fid || this.#pool.isTransferFileTombstoned(fid)) continue;
+      if (item.source_machine === this.#pool.machineId) continue;
+      byFileId.set(fid, { ...item });
+    }
+
+    // 2. Overlay fresh P_owner `owner:transfer` envelopes (most authoritative & real-time)
+    const transferMessages = this.#pool.queryMessages({
+      targetEntity: TRANSFER_ENTITY_ID,
+      matchLogicalEntity: true,
+      excludeSystemControl: true,
+      includeStates: false,
+      limit: 400,
+      order: "desc",
+      latest: true,
+    });
+    for (const m of transferMessages) {
+      const atts = Array.isArray(m.payload?.meta?.attachments) ? m.payload.meta.attachments : [];
+      for (const a of atts) {
+        const fid = typeof a?.file_id === "string" ? a.file_id.trim() : "";
+        if (!fid || this.#pool.isTransferFileTombstoned(fid)) continue;
+        const sourceMachine = String(a.source_machine || m.from_machine || this.#pool.machineId);
+        const sourcePeer = String(a.source_peer || m.from_peer || "");
+        const prev = byFileId.get(fid);
+        byFileId.set(fid, {
+          file_id: fid,
+          msg_id: m.msg_id,
+          name: sanitizeSafeFileName(a.name || prev?.name || "transfer.bin", "transfer.bin"),
+          bytes: Number(a.bytes ?? prev?.bytes ?? 0),
+          mime_type: String(a.mime_type || prev?.mime_type || "application/octet-stream"),
+          sha256: typeof a.sha256 === "string" ? a.sha256.toLowerCase() : prev?.sha256 || "",
+          created_at_ms: Number(a.created_at_ms ?? m.created_at_ms ?? prev?.created_at_ms ?? Date.now()),
+          source_machine: sourceMachine,
+          source_peer: sourcePeer,
+          has_thumb: Boolean(a.has_thumb || prev?.has_thumb),
+        });
+      }
+    }
+    return byFileId;
+  }
+
+  async broadcastTransferThumb(fileId, rawBuf, mimeType) {
+    if (this.#closed || !this.#ownerSyncEntity || !this.#authToken) return false;
+    if (!Buffer.isBuffer(rawBuf) || rawBuf.length === 0 || rawBuf.length > MAX_SYNC_THUMB_BYTES) return false;
+    if (this.#pool.getAuthenticatedNodeIds().length === 0) return false;
+
+    const updatedAtMs = Date.now();
+    const digest = sha256Hex(rawBuf);
+    const syncProofV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_THUMB_SYNC, fileId, String(updatedAtMs), {
+      mime_type: mimeType,
+      sha256: digest,
+    });
+    await this.#pool
+      .sendMessage({
+        targetEntity: this.#ownerSyncEntity,
+        originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+        dedupeKey: `thumb-sync:${fileId}:${digest.slice(0, 16)}`,
+        fanoutAllNodes: true,
+        payload: {
+          op: CATLINK_OP_THUMB_SYNC,
+          source: this.#pool.peerId,
+          recipients: [this.#ownerSyncEntity],
+          body: rawBuf.toString("base64"),
+          meta: {
+            file_id: fileId,
+            mime_type: mimeType,
+            sha256: digest,
+            updated_at_ms: updatedAtMs,
+            sync_proof: syncProofV2,
+            sync_proof_v2: syncProofV2,
+          },
+        },
+      })
+      .catch(() => {});
+    return true;
+  }
+
+  async ingestTransferThumb({ fileId, dataB64, mimeType, expectedSha256 }) {
+    if (this.#closed || !fileId || typeof dataB64 !== "string") return false;
+    if (this.#pool.isTransferFileTombstoned(fileId)) return false;
+    const rawBuf = Buffer.from(dataB64.replace(/\s+/g, ""), "base64");
+    if (rawBuf.length === 0 || rawBuf.length > MAX_CHAT_THUMB_BYTES) return false;
+    if (expectedSha256 && sha256Hex(rawBuf) !== expectedSha256.toLowerCase()) return false;
+    await this.#mediaStore.storeChatThumb(fileId, rawBuf, mimeType).catch(() => {});
+    return true;
+  }
+
+  async broadcastTransferDelete(fileId, deletedAtMs = Date.now()) {
+    const fid = String(fileId ?? "").trim();
+    if (!fid) return false;
+    const ts = Number.isFinite(Number(deletedAtMs)) && Number(deletedAtMs) > 0 ? Math.floor(Number(deletedAtMs)) : Date.now();
+    this.#pool.upsertTransferTombstone(fid, ts, this.#pool.machineId);
+    if (this.#remoteCatalogExtras.delete(fid)) {
+      this.#persistRemoteCatalog();
+    }
+    this.#broadcastWs(
+      {
+        type: "transfer_item_deleted",
+        data: { file_id: fid, deleted_at_ms: ts, source_machine: this.#pool.machineId },
+      },
+      null
+    );
+
+    if (this.#ownerSyncEntity && this.#authToken) {
+      const syncProofV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_TRANSFER_DELETE, fid, String(ts), {
+        source_machine: this.#pool.machineId,
+      });
+      const payload = {
+        op: CATLINK_OP_TRANSFER_DELETE,
+        source: this.#pool.peerId,
+        recipients: [this.#ownerSyncEntity],
+        body: "",
+        meta: {
+          file_id: fid,
+          deleted_at_ms: ts,
+          source_machine: this.#pool.machineId,
+          conversation_entity: TRANSFER_TOMBSTONE_ENTITY_ID,
+          sync_proof: syncProofV2,
+          sync_proof_v2: syncProofV2,
+        },
+      };
+      const dedupeKey = `transfer-del:${fid}`;
+      const msgId = `msg_tdel_${sha256Hex(fid).slice(0, 28)}`;
+      // 1. Persist durable tombstone on Bridge-only channel `L_catlink_owner_sync` (full 7d RangeSync
+      //    without ever creating a ghost conversation in existing v0.4.4/v0.4.5 mobile P_owner clients).
+      if (this.#pool.getAuthenticatedNodeIds().length > 0) {
+        await this.#pool
+          .sendMessage({
+            targetEntity: CATLINK_PEER_SYNC_ENTITY,
+            logicalEntity: TRANSFER_TOMBSTONE_ENTITY_ID,
+            originKind: ORIGIN_KINDS.HUMAN_OWNER,
+            dedupeKey,
+            msgId,
+            fanoutAllNodes: true,
+            payload,
+          })
+          .catch(() => {});
+        // 2. Also send a transient SYSTEM_CONTROL notification on P_owner for real-time mobile clients
+        //    (silently ignored by legacy v0.4.4/v0.4.5 mobile clients, zero ghost session).
+        void this.#pool
+          .sendMessage({
+            targetEntity: this.#ownerSyncEntity,
+            originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+            dedupeKey: `transfer-del-ctl:${fid}:${ts}`,
+            fanoutAllNodes: true,
+            payload,
+          })
+          .catch(() => {});
+      } else {
+        this.#pool.storeLocalMessage({
+          targetEntity: CATLINK_PEER_SYNC_ENTITY,
+          logicalEntity: TRANSFER_TOMBSTONE_ENTITY_ID,
+          originKind: ORIGIN_KINDS.HUMAN_OWNER,
+          dedupeKey,
+          msgId,
+          payload,
+          createdAtMs: ts,
+        });
+      }
+    }
+    return true;
+  }
+
+  async ingestTransferDelete({ fileId, deletedAtMs, sourceMachine = "", emitWs = true }) {
+    const fid = String(fileId ?? "").trim();
+    if (!fid) return false;
+    const alreadyTombstoned = this.#pool.isTransferFileTombstoned(fid);
+    this.#pool.upsertTransferTombstone(fid, deletedAtMs, sourceMachine);
+    if (this.#remoteCatalogExtras.delete(fid)) {
+      this.#persistRemoteCatalog();
+    }
+    const localFile = this.#mediaStore.getUploadedFile(fid);
+    if (localFile && normalizeUploadScope(localFile.scope) === "transfer" && !this.#mediaStore.isUploadPinned(fid)) {
+      await this.#mediaStore.deleteUploadedFile(fid).catch(() => {});
+    }
+    const localThumb = this.#mediaStore.getChatThumb(fid);
+    if (localThumb) {
+      this.#mediaStore.dropStaleThumb(fid);
+      await fs.unlink(localThumb.filePath).catch(() => {});
+    }
+    if (emitWs && !alreadyTombstoned) {
+      this.#broadcastWs(
+        {
+          type: "transfer_item_deleted",
+          data: { file_id: fid, deleted_at_ms: deletedAtMs, source_machine: sourceMachine || "remote" },
+        },
+        null
+      );
+    }
+    return true;
+  }
+
+  async #pinnedLanHttpsGet({ ip, port, certSha256, reqPath, maxBytes, writeToPath = null }) {
+    const localLanInfo = this.#lanTlsInfoProvider ? this.#lanTlsInfoProvider() : null;
+    if (!isValidPrivateLanIpv4(ip, { allowLoopback: Boolean(localLanInfo?.is_loopback) })) {
+      throw createRelayError("LAN_IP_FORBIDDEN", `Refusing non-private LAN target IP: ${ip}`);
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw createRelayError("LAN_PORT_INVALID", `Invalid LAN TLS port: ${port}`);
+    }
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let writeStream = null;
+      let req = null;
+      const cleanupReq = () => {
+        if (req) this.#activeLanRequests.delete(req);
+      };
+      const doneErr = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupReq();
+        if (writeStream && !writeStream.closed && !writeStream.destroyed) {
+          let finished = false;
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            reject(err);
+          };
+          const fallbackTimer = setTimeout(finish, 500);
+          fallbackTimer.unref?.();
+          writeStream.once("close", () => {
+            clearTimeout(fallbackTimer);
+            finish();
+          });
+          try { writeStream.destroy(); } catch { finish(); }
+        } else {
+          try { writeStream?.destroy(); } catch {}
+          reject(err);
+        }
+      };
+
+      // Disable global Keep-Alive pool and verify leaf cert SHA-256 BEFORE emitting HTTP headers / Bearer token
+      const pinnedAgent = new https.Agent({ keepAlive: false });
+      pinnedAgent.createConnection = (options, cb) => {
+        const sock = tls.connect({
+          host: ip,
+          port,
+          rejectUnauthorized: false,
+          servername: "catlink-lan.internal",
+          minVersion: "TLSv1.2",
+        });
+        let handedOff = false;
+        const failConnect = (err) => {
+          if (handedOff) return;
+          handedOff = true;
+          try { sock.destroy(); } catch {}
+          cb(err);
+        };
+        sock.setTimeout(LAN_FETCH_TIMEOUT_MS, () => {
+          failConnect(createRelayError("LAN_FETCH_TIMEOUT", "LAN TLS handshake timed out"));
+        });
+        sock.once("error", failConnect);
+        sock.once("secureConnect", () => {
+          sock.setTimeout(0);
+          const peerCert = sock.getPeerCertificate?.(false);
+          const actualFp = Buffer.isBuffer(peerCert?.raw) && peerCert.raw.length > 0
+            ? crypto.createHash("sha256").update(peerCert.raw).digest("hex")
+            : typeof peerCert?.fingerprint256 === "string"
+              ? peerCert.fingerprint256.replace(/:/g, "").toLowerCase()
+              : "";
+          if (!actualFp || !timingSafeHexEqual(actualFp, certSha256)) {
+            failConnect(createRelayError("LAN_CERT_PIN_MISMATCH", "Peer LAN TLS certificate fingerprint mismatch"));
+            return;
+          }
+          if (handedOff) return;
+          handedOff = true;
+          sock.off("error", failConnect);
+          cb(null, sock);
+        });
+        return sock;
+      };
+
+      req = https.request(
+        {
+          host: ip,
+          port,
+          path: reqPath,
+          method: "GET",
+          agent: pinnedAgent,
+          headers: { Authorization: `Bearer ${this.#authToken}`, Connection: "close" },
+          timeout: LAN_FETCH_TIMEOUT_MS,
+        },
+        (res) => {
+          const status = res.statusCode ?? 500;
+          const contentType = String(res.headers["content-type"] ?? "");
+          const etag = typeof res.headers.etag === "string" ? res.headers.etag : null;
+          if (status !== 200) {
+            const errChunks = [];
+            let errBytes = 0;
+            res.on("data", (c) => {
+              errBytes += c.length;
+              if (errBytes <= 16_384) errChunks.push(c);
+            });
+            res.on("end", () => {
+              if (settled) return;
+              settled = true;
+              cleanupReq();
+              resolve({ status, contentType, etag, bodyBuf: Buffer.concat(errChunks), bytes: errBytes, sha256: "" });
+            });
+            res.on("aborted", () => doneErr(createRelayError("LAN_FETCH_ABORTED", "Remote LAN response aborted")));
+            res.on("close", () => {
+              if (!settled && !res.complete) {
+                doneErr(createRelayError("LAN_FETCH_ABORTED", "Remote LAN response closed prematurely"));
+              }
+            });
+            res.on("error", doneErr);
+            return;
+          }
+
+          const hash = crypto.createHash("sha256");
+          let totalBytes = 0;
+          const chunks = writeToPath ? null : [];
+          if (writeToPath) {
+            writeStream = fsSync.createWriteStream(writeToPath, { flags: "wx" });
+            writeStream.on("error", doneErr);
+          }
+
+          res.on("data", (chunk) => {
+            if (settled) return;
+            totalBytes += chunk.length;
+            if (totalBytes > maxBytes) {
+              res.destroy();
+              doneErr(createRelayError("FILE_TOO_LARGE", `Remote LAN file exceeds limit (${maxBytes} bytes)`));
+              return;
+            }
+            hash.update(chunk);
+            if (writeStream) {
+              if (!writeStream.write(chunk)) {
+                res.pause();
+                writeStream.once("drain", () => { if (!settled) res.resume(); });
+              }
+            } else {
+              chunks.push(chunk);
+            }
+          });
+          res.on("aborted", () => doneErr(createRelayError("LAN_FETCH_ABORTED", "Remote LAN file stream aborted")));
+          res.on("close", () => {
+            if (!settled && !res.complete) {
+              doneErr(createRelayError("LAN_FETCH_ABORTED", "Remote LAN file stream closed before completion"));
+            }
+          });
+          res.on("error", doneErr);
+          res.on("end", () => {
+            if (settled) return;
+            if (!res.complete) {
+              doneErr(createRelayError("LAN_FETCH_ABORTED", "Remote LAN file stream truncated"));
+              return;
+            }
+            const digest = hash.digest("hex");
+            if (writeStream) {
+              writeStream.end(() => {
+                if (settled) return;
+                settled = true;
+                cleanupReq();
+                resolve({ status: 200, contentType, etag, bodyBuf: null, bytes: totalBytes, sha256: digest });
+              });
+            } else {
+              settled = true;
+              cleanupReq();
+              resolve({ status: 200, contentType, etag, bodyBuf: Buffer.concat(chunks, totalBytes), bytes: totalBytes, sha256: digest });
+            }
+          });
+        }
+      );
+
+      this.#activeLanRequests.add(req);
+      req.on("timeout", () => {
+        req.destroy(createRelayError("LAN_FETCH_TIMEOUT", "LAN peer fetch timed out"));
+      });
+      req.on("error", doneErr);
+      req.end();
+    });
+  }
+
+  #resolveRemoteFileMeta(fileId) {
+    const catalog = this.collectRemoteTransferCatalog();
+    const transferMeta = catalog.get(fileId);
+    if (transferMeta && transferMeta.source_machine && transferMeta.source_machine !== this.#pool.machineId) {
+      return { ...transferMeta, scope: "transfer" };
+    }
+    // Fallback: look up recent mirrored conversation / owner_outbound attachments so cross-machine chat images never 404
+    const recentMsgs = this.#pool.queryMessages({
+      targetEntity: this.#ownerSyncEntity,
+      matchLogicalEntity: false,
+      excludeSystemControl: true,
+      includeStates: false,
+      limit: 300,
+      order: "desc",
+      latest: true,
+    });
+    for (const m of recentMsgs) {
+      const atts = Array.isArray(m.payload?.meta?.attachments) ? m.payload.meta.attachments : [];
+      for (const a of atts) {
+        if (a?.file_id !== fileId) continue;
+        const srcMachine = String(a.source_machine || m.from_machine || "");
+        if (!srcMachine || srcMachine === this.#pool.machineId) continue;
+        const isTransfer = m.logical_entity === TRANSFER_ENTITY_ID || m.payload?.op === "owner_transfer";
+        return {
+          file_id: fileId,
+          msg_id: m.msg_id,
+          name: sanitizeSafeFileName(a.name || "attachment.bin", "attachment.bin"),
+          bytes: Number(a.bytes ?? 0),
+          mime_type: String(a.mime_type || "application/octet-stream"),
+          sha256: typeof a.sha256 === "string" ? a.sha256.toLowerCase() : "",
+          created_at_ms: Number(a.created_at_ms ?? m.created_at_ms ?? Date.now()),
+          source_machine: srcMachine,
+          source_peer: String(a.source_peer || m.from_peer || ""),
+          has_thumb: Boolean(a.has_thumb),
+          scope: isTransfer ? "transfer" : "upload",
+        };
+      }
+    }
+    return null;
+  }
+
+  #recordFileFetchTransport(fileId, transport) {
+    this.#lastFileFetchTransport.delete(fileId);
+    this.#lastFileFetchTransport.set(fileId, transport);
+    while (this.#lastFileFetchTransport.size > MAX_TRANSPORT_HISTORY) {
+      const oldest = this.#lastFileFetchTransport.keys().next().value;
+      if (oldest === undefined) break;
+      this.#lastFileFetchTransport.delete(oldest);
+    }
+  }
+
+  /**
+   * Transparently fetches a remote File Transfer Assistant or mirrored chat file (or thumbnail)
+   * from its source Bridge with single-flight deduplication, SHA-256 verification, and local LRU caching.
+   */
+  async ensureRemoteTransferFile(fileId, { variant = "original" } = {}) {
+    const fid = String(fileId ?? "").trim();
+    if (!fid || this.#closed) return null;
+    if (this.#pool.isTransferFileTombstoned(fid)) return null;
+
+    if (variant === "thumb") {
+      const existingThumb = this.#mediaStore.getChatThumb(fid);
+      if (existingThumb) return existingThumb;
+    } else {
+      const existingFile = this.#mediaStore.getUploadedFile(fid);
+      if (existingFile) return existingFile;
+    }
+
+    const meta = this.#resolveRemoteFileMeta(fid);
+    if (!meta || !meta.source_machine || meta.source_machine === this.#pool.machineId) {
+      return null;
+    }
+
+    const flightKey = `${fid}:${variant}`;
+    if (this.#inflightFileFetches.has(flightKey)) {
+      return await this.#inflightFileFetches.get(flightKey);
+    }
+
+    const task = this.#fetchRemoteTransferFileInternal(fid, meta, variant);
+    this.#inflightFileFetches.set(flightKey, task);
+    try {
+      return await task;
+    } finally {
+      if (this.#inflightFileFetches.get(flightKey) === task) {
+        this.#inflightFileFetches.delete(flightKey);
+      }
+    }
+  }
+
+  #lastFileFetchTransport = new Map(); // fileId -> "lan_tls" | "cloud_rpc_inline" | "cloud_rpc_cbin"
+
+  getLastFileFetchTransport(fileId) {
+    return this.#lastFileFetchTransport.get(String(fileId ?? "")) ?? null;
+  }
+
+  async #fetchRemoteTransferFileInternal(fileId, meta, variant) {
+    const sourceMachine = meta.source_machine;
+    const targetScope = normalizeUploadScope(meta.scope || "transfer");
+    const targetRoot = targetScope === "transfer" ? this.#mediaStore.transferRoot : this.#mediaStore.uploadRoot;
+    const expectedSha = typeof meta.sha256 === "string" && SHA256_HEX_RE.test(meta.sha256) ? meta.sha256.toLowerCase() : "";
+    const peer = this.getRemotePeer(sourceMachine);
+
+    // Path A: Direct LAN Pinned TLS streaming fetch (zero cloud hops, full LAN speed)
+    if (peer && this.isPeerOnline(peer) && peer.lan_tls_port > 0 && peer.lan_cert_sha256 && peer.lan_ips.length > 0) {
+      for (const ip of peer.lan_ips) {
+        if (variant === "thumb") {
+          try {
+            const res = await this.#pinnedLanHttpsGet({
+              ip,
+              port: peer.lan_tls_port,
+              certSha256: peer.lan_cert_sha256,
+              reqPath: `/api/v1/files/${encodeURIComponent(fileId)}?variant=thumb&direct_only=1`,
+              maxBytes: MAX_CHAT_THUMB_BYTES,
+            });
+            if (res.status === 200 && res.bodyBuf && res.bodyBuf.length > 0) {
+              if (this.#pool.isTransferFileTombstoned(fileId)) return null;
+              await this.#mediaStore.storeChatThumb(fileId, res.bodyBuf, res.contentType || "image/webp");
+              return this.#mediaStore.getChatThumb(fileId);
+            }
+            if (res.status === 404) return null;
+          } catch {
+            // Try next LAN IP or fall back to cloud RPC
+          }
+          continue;
+        }
+
+        await fs.mkdir(targetRoot, { recursive: true });
+        const tmpPath = path.join(
+          targetRoot,
+          `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`
+        );
+        const normTmp = normFsPath(tmpPath);
+        this.#mediaStore.addActiveTempPath(normTmp);
+        try {
+          const res = await this.#pinnedLanHttpsGet({
+            ip,
+            port: peer.lan_tls_port,
+            certSha256: peer.lan_cert_sha256,
+            reqPath: `/api/v1/files/${encodeURIComponent(fileId)}?direct_only=1`,
+            maxBytes: this.#mediaStore.maxUploadBytes,
+            writeToPath: tmpPath,
+          });
+          if (res.status === 404) {
+            await fs.unlink(tmpPath).catch(() => {});
+            return null;
+          }
+          if (res.status === 410) {
+            await fs.unlink(tmpPath).catch(() => {});
+            throw createRelayError("ORIGINAL_EVICTED", `Original file evicted on ${sourceMachine}: ${fileId}`);
+          }
+          if (res.status === 200) {
+            if (res.bytes <= 0) {
+              await fs.unlink(tmpPath).catch(() => {});
+              throw createRelayError("FILE_EMPTY", "Remote file is empty");
+            }
+            if (expectedSha && res.sha256 !== expectedSha) {
+              await fs.unlink(tmpPath).catch(() => {});
+              throw createRelayError("ATTACHMENT_VERIFY_FAILED", `SHA-256 mismatch fetching ${fileId} from ${sourceMachine}`);
+            }
+            if (targetScope === "transfer" && this.#pool.isTransferFileTombstoned(fileId)) {
+              await fs.unlink(tmpPath).catch(() => {});
+              return null;
+            }
+            await this.#mediaStore.commitStoredFile({
+              fileId,
+              safeName: sanitizeSafeFileName(meta.name || "transfer.bin", "transfer.bin"),
+              tmpPath,
+              bytes: res.bytes,
+              sha256: res.sha256,
+              explicitMime: meta.mime_type || res.contentType || null,
+              scope: targetScope,
+              createdAtMs: meta.created_at_ms,
+            });
+            if (targetScope === "transfer" && this.#pool.isTransferFileTombstoned(fileId)) {
+              await this.#mediaStore.deleteUploadedFile(fileId).catch(() => {});
+              return null;
+            }
+            this.#recordFileFetchTransport(fileId, "lan_tls");
+            return this.#mediaStore.getUploadedFile(fileId);
+          }
+          await fs.unlink(tmpPath).catch(() => {});
+        } catch (err) {
+          await fs.unlink(tmpPath).catch(() => {});
+          if (err?.code === "ORIGINAL_EVICTED" || err?.code === "ATTACHMENT_VERIFY_FAILED") throw err;
+          // Try next LAN IP or fall back to cloud RPC
+        } finally {
+          this.#mediaStore.deleteActiveTempPath(normTmp);
+        }
+      }
+    }
+
+    // Path B: Directed cloud RPC (`L_catlink_rpc:<source_machine>`) + CBIN-V1 streaming bundle with 0x25 instant cloud release
+    const dynamicExportTimeout = Math.max(30_000, computeDynamicBundleTimeoutMs(Number(meta.bytes ?? 0)));
+    let rpcRes;
+    try {
+      rpcRes = await this.callPeerRpc(sourceMachine, {
+        method: "POST",
+        path: `/api/v1/files/${encodeURIComponent(fileId)}/export-bundle`,
+        body: {
+          direct_only: true,
+          receiver_peer: this.#pool.peerId,
+          ...(variant === "thumb" ? { variant: "thumb" } : {}),
+        },
+        timeoutMs: dynamicExportTimeout,
+      });
+    } catch (err) {
+      if (err?.code === "SOURCE_MACHINE_OFFLINE") {
+        throw createRelayError(
+          "SOURCE_MACHINE_OFFLINE",
+          `来源设备（${formatFriendlyMachineLabel(sourceMachine)}）当前离线，上线后可自动拉取`,
+          { source_machine: sourceMachine }
+        );
+      }
+      throw err;
+    }
+
+    if (rpcRes.status === 404) return null;
+    if (rpcRes.status === 410) {
+      throw createRelayError("ORIGINAL_EVICTED", `Original file evicted on ${sourceMachine}: ${fileId}`);
+    }
+    if (rpcRes.status !== 200 || !rpcRes.body?.ok || !rpcRes.body?.data) {
+      throw createRelayError(
+        rpcRes.body?.error_code || "REMOTE_PROXY_FAILED",
+        rpcRes.body?.error_message || `Failed to export ${fileId} from ${sourceMachine}`,
+        { source_machine: sourceMachine }
+      );
+    }
+
+    const data = rpcRes.body.data;
+    if (variant === "thumb") {
+      if (data.mode === "bundle" && typeof data.bundle_id === "string" && data.bundle_id) {
+        // Guard against orphan cloud bundle leak if an older peer unexpectedly exported original bundle
+        this.#pool.releaseBundle({ bundleId: data.bundle_id, nodeId: data.node_id || null });
+        return null;
+      }
+      if (data.mode === "inline" && typeof data.data_b64 === "string") {
+        if (this.#pool.isTransferFileTombstoned(fileId)) return null;
+        let buf = Buffer.from(data.data_b64, "base64");
+        if (data.encoding === "gzip") {
+          buf = await gunzipAsync(buf, { maxOutputLength: MAX_CHAT_THUMB_BYTES });
+        }
+        await this.#mediaStore.storeChatThumb(fileId, buf, data.mime_type || data.mime || "image/webp");
+        return this.#mediaStore.getChatThumb(fileId);
+      }
+      return null;
+    }
+
+    await fs.mkdir(targetRoot, { recursive: true });
+    const tmpPlainPath = path.join(
+      targetRoot,
+      `${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`
+    );
+    const normTmpPlain = normFsPath(tmpPlainPath);
+    this.#mediaStore.addActiveTempPath(normTmpPlain);
+
+    try {
+      if (data.mode === "inline" && typeof data.data_b64 === "string") {
+        let rawBuf = Buffer.from(data.data_b64, "base64");
+        if (data.encoding === "gzip") {
+          rawBuf = await gunzipAsync(rawBuf, { maxOutputLength: DEFAULT_EXPORT_INLINE_MAX_BYTES });
+        }
+        if (rawBuf.length <= 0) throw createRelayError("FILE_EMPTY", "Exported inline file is empty");
+        const actualSha = sha256Hex(rawBuf);
+        const wantSha = expectedSha || (typeof data.plain_sha256 === "string" ? data.plain_sha256.toLowerCase() : "");
+        if (wantSha && actualSha !== wantSha) {
+          throw createRelayError("ATTACHMENT_VERIFY_FAILED", `Inline SHA-256 mismatch for ${fileId}`);
+        }
+        if (targetScope === "transfer" && this.#pool.isTransferFileTombstoned(fileId)) {
+          return null;
+        }
+        await fs.writeFile(tmpPlainPath, rawBuf);
+        await this.#mediaStore.commitStoredFile({
+          fileId,
+          safeName: sanitizeSafeFileName(data.name || meta.name || "transfer.bin", "transfer.bin"),
+          tmpPath: tmpPlainPath,
+          bytes: rawBuf.length,
+          sha256: actualSha,
+          explicitMime: data.mime_type || meta.mime_type || null,
+          scope: targetScope,
+          createdAtMs: meta.created_at_ms,
+        });
+        if (targetScope === "transfer" && this.#pool.isTransferFileTombstoned(fileId)) {
+          await this.#mediaStore.deleteUploadedFile(fileId).catch(() => {});
+          return null;
+        }
+        this.#recordFileFetchTransport(fileId, "cloud_rpc_inline");
+        return this.#mediaStore.getUploadedFile(fileId);
+      }
+
+      if (data.mode === "bundle" && typeof data.bundle_id === "string" && data.bundle_id) {
+        const tmpCbinPath = path.join(
+          this.#mediaStore.bundleWorkDir,
+          `imp_${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.cbin`
+        );
+        const normTmpCbin = normFsPath(tmpCbinPath);
+        this.#mediaStore.addActiveTempPath(normTmpCbin);
+        try {
+          await fs.mkdir(this.#mediaStore.bundleWorkDir, { recursive: true });
+          const dlRes = await this.#pool.downloadBundle({
+            bundleId: data.bundle_id,
+            outFilePath: tmpCbinPath,
+            preferredNodeId: data.node_id || null,
+            expectedSha256: data.bundle_sha256 || data.sha256 || null,
+            totalBytes: Number(data.total_bytes) || null,
+            releaseAfterDownload: false,
+          });
+          const key32 = this.#pool.deriveEntityKey(this.#ownerSyncEntity);
+          const wantPlainSha = expectedSha || (typeof data.plain_sha256 === "string" ? data.plain_sha256.toLowerCase() : "");
+          const decRes = await decryptCbinV1ToFile({
+            inputPath: tmpCbinPath,
+            outputPath: tmpPlainPath,
+            key32,
+            bundleId: data.bundle_id,
+            expectedPlainSha256: wantPlainSha,
+            maxPlainBytes: this.#mediaStore.maxUploadBytes,
+          });
+          this.#pool.releaseBundle({ bundleId: data.bundle_id, nodeId: dlRes.nodeId });
+          if (targetScope === "transfer" && this.#pool.isTransferFileTombstoned(fileId)) {
+            await fs.unlink(tmpPlainPath).catch(() => {});
+            return null;
+          }
+          await this.#mediaStore.commitStoredFile({
+            fileId,
+            safeName: sanitizeSafeFileName(data.name || meta.name || "transfer.bin", "transfer.bin"),
+            tmpPath: tmpPlainPath,
+            bytes: decRes.plainBytes,
+            sha256: decRes.plainSha256,
+            explicitMime: data.mime_type || meta.mime_type || null,
+            scope: targetScope,
+            createdAtMs: meta.created_at_ms,
+          });
+          if (targetScope === "transfer" && this.#pool.isTransferFileTombstoned(fileId)) {
+            await this.#mediaStore.deleteUploadedFile(fileId).catch(() => {});
+            return null;
+          }
+          this.#recordFileFetchTransport(fileId, "cloud_rpc_cbin");
+          return this.#mediaStore.getUploadedFile(fileId);
+        } finally {
+          this.#mediaStore.deleteActiveTempPath(normTmpCbin);
+          await fs.unlink(tmpCbinPath).catch(() => {});
+        }
+      }
+
+      throw createRelayError("REMOTE_PROXY_FAILED", `Unsupported export mode from ${sourceMachine}: ${data.mode}`);
+    } catch (err) {
+      await fs.unlink(tmpPlainPath).catch(() => {});
+      throw err;
+    } finally {
+      this.#mediaStore.deleteActiveTempPath(normTmpPlain);
+    }
+  }
+
+  /**
+   * Fetches a remote device's desktop wallpaper thumbnail (LAN Pinned TLS first -> peer RPC fallback).
+   */
+  async fetchRemoteDeviceWallpaper(deviceId) {
+    const peer = this.getRemotePeer(deviceId);
+    if (!peer || !this.isPeerOnline(peer)) return null;
+
+    const cached = this.#wallpaperCache.get(peer.device_id);
+    if (
+      cached &&
+      Date.now() - cached.fetchedAtMs < WALLPAPER_CACHE_TTL_MS &&
+      (!peer.wallpaper_etag || cached.etag === peer.wallpaper_etag)
+    ) {
+      return cached;
+    }
+
+    if (peer.lan_tls_port > 0 && peer.lan_cert_sha256 && peer.lan_ips.length > 0) {
+      for (const ip of peer.lan_ips) {
+        try {
+          const res = await this.#pinnedLanHttpsGet({
+            ip,
+            port: peer.lan_tls_port,
+            certSha256: peer.lan_cert_sha256,
+            reqPath: `/api/v1/remote/devices/${encodeURIComponent(peer.device_id)}/wallpaper?direct_only=1`,
+            maxBytes: 256 * 1024,
+          });
+          if (res.status === 200 && res.bodyBuf && res.bodyBuf.length > 0) {
+            const entry = {
+              buf: res.bodyBuf,
+              mime: res.contentType || peer.wallpaper_mime || "image/webp",
+              etag: (res.etag || peer.wallpaper_etag || sha256Hex(res.bodyBuf).slice(0, 16)).replace(/^"|"$/g, ""),
+              fetchedAtMs: Date.now(),
+            };
+            this.#wallpaperCache.set(peer.device_id, entry);
+            return entry;
+          }
+        } catch {
+          // Fall back to peer RPC
+        }
+      }
+    }
+
+    try {
+      const res = await this.callPeerRpc(peer.machine_id, {
+        method: "GET",
+        path: "/api/v1/remote/devices",
+        query: { include_wallpaper_b64: "1", direct_only: "1" },
+        timeoutMs: 8_000,
+      });
+      const dev = Array.isArray(res?.body?.data?.devices)
+        ? res.body.data.devices.find((d) => d.device_id === peer.device_id || d.machine_id === peer.machine_id)
+        : null;
+      if (dev?.wallpaper_thumb_b64) {
+        const buf = Buffer.from(dev.wallpaper_thumb_b64, "base64");
+        if (buf.length > 0) {
+          const entry = {
+            buf,
+            mime: dev.wallpaper_mime || "image/webp",
+            etag: String(dev.wallpaper_etag || sha256Hex(buf).slice(0, 16)).replace(/^"|"$/g, ""),
+            fetchedAtMs: Date.now(),
+          };
+          this.#wallpaperCache.set(peer.device_id, entry);
+          return entry;
+        }
+      }
+    } catch {
+      // Best-effort
+    }
+    return null;
+  }
+
+  /**
+   * Pulls lightweight LWW state snapshots (profile, conversation read/pref, transfer catalog & tombstones)
+   * from an online peer Bridge on startup / reconnect so offline changes converge immediately.
+   */
+  async reconcileFromPeer(targetMachineId, { force = false } = {}) {
+    const mId = String(targetMachineId ?? "").trim();
+    if (!mId || mId === this.#pool.machineId || this.#closed) return { ok: false, skipped: true };
+    const nowMs = Date.now();
+    if (!force && nowMs - (this.#lastReconcileAtMs.get(mId) ?? 0) < MIN_RECONCILE_GAP_MS) {
+      return { ok: false, skipped: true };
+    }
+    if (this.#inflightReconciles.has(mId)) {
+      return await this.#inflightReconciles.get(mId);
+    }
+
+    const task = (async () => {
+      this.#lastReconcileAtMs.set(mId, Date.now());
+      const [profileRes, stateRes, transferRes] = await Promise.allSettled([
+        this.callPeerRpc(mId, { method: "GET", path: "/api/v1/profile/sync", timeoutMs: 8_000 }),
+        this.callPeerRpc(mId, { method: "GET", path: "/api/v1/conversations/state", timeoutMs: 8_000 }),
+        this.callPeerRpc(mId, {
+          method: "GET",
+          path: "/api/v1/transfer/items",
+          query: { limit: "200", include_tombstones: "1", direct_only: "1" },
+          timeoutMs: 8_000,
+        }),
+      ]);
+
+      let profileUpdated = false;
+      if (profileRes.status === "fulfilled" && profileRes.value?.status === 200) {
+        const d = profileRes.value.body?.data;
+        if (d?.profile && Number(d.updated_at_ms) > 0) {
+          try {
+            const sanitized = sanitizeProfileSyncPayload(d.profile);
+            validateProfileSyncPayload(sanitized);
+            const saved = this.#pool.saveOwnerProfileSync({
+              profile: sanitized,
+              updatedAtMs: Number(d.updated_at_ms),
+              forceReplace: true,
+              validateMerged: validateProfileSyncPayload,
+            });
+            if (saved.applied) {
+              profileUpdated = true;
+              this.#broadcastWs(
+                {
+                  type: "profile_sync",
+                  data: {
+                    ...saved.current.profile,
+                    sync_version: saved.current.version,
+                    updated_at_ms: saved.current.updated_at_ms,
+                    profile: saved.current.profile,
+                  },
+                },
+                null
+              );
+            }
+          } catch {
+            // Ignore invalid remote profile
+          }
+        }
+      }
+
+      let prefsMerged = 0;
+      if (stateRes.status === "fulfilled" && stateRes.value?.status === 200) {
+        const prefs = Array.isArray(stateRes.value.body?.data?.prefs) ? stateRes.value.body.data.prefs : [];
+        for (const p of prefs) {
+          if (!p?.entity_id) continue;
+          const prevLocal = this.#pool.getConversationPref(p.entity_id);
+          const readUntilTsMs = Number(p.read_until_ts_ms ?? 0);
+          const readMsgId = typeof p.read_msg_id === "string" ? p.read_msg_id.trim() : "";
+          let localCursor = 0;
+          let resolvedTs = readUntilTsMs;
+          if (readUntilTsMs > 0 || readMsgId) {
+            const translated = this.#pool.resolveLocalCursorForReadSync({
+              entityId: p.entity_id,
+              readMsgId,
+              readUntilTsMs,
+              ownerEntity: this.#ownerSyncEntity,
+            });
+            localCursor = translated.local_cursor_seq;
+            resolvedTs = Math.max(resolvedTs, translated.read_until_ts_ms);
+          }
+          const remoteUpdatedAtMs = Number(p.updated_at_ms ?? 0);
+          const canApplyLwwFlags =
+            Number.isFinite(remoteUpdatedAtMs) &&
+            remoteUpdatedAtMs > 0 &&
+            remoteUpdatedAtMs > Number(prevLocal.updated_at_ms ?? 0);
+          const hasReadAdvance =
+            localCursor > Number(prevLocal.read_cursor_seq ?? 0) ||
+            resolvedTs > Number(prevLocal.read_until_ts_ms ?? 0);
+          if (!hasReadAdvance && !canApplyLwwFlags) continue;
+          const nextPref = this.#pool.updateConversationPref(p.entity_id, {
+            ...(localCursor > 0 ? { readCursorSeq: localCursor } : {}),
+            ...(resolvedTs > 0 ? { readUntilTsMs: resolvedTs } : {}),
+            ...(readMsgId ? { readMsgId } : {}),
+            ...(canApplyLwwFlags && typeof p.muted === "boolean" ? { muted: p.muted } : {}),
+            ...(canApplyLwwFlags && typeof p.pinned === "boolean" ? { pinned: p.pinned } : {}),
+            updatedAtMs: canApplyLwwFlags ? remoteUpdatedAtMs : Math.max(Number(prevLocal.updated_at_ms ?? 0), 1),
+          });
+          if (hasReadAdvance) {
+            this.#broadcastWs({ type: "read_sync", data: nextPref }, p.entity_id);
+          }
+          if (canApplyLwwFlags && (nextPref.muted !== prevLocal.muted || nextPref.pinned !== prevLocal.pinned)) {
+            this.#broadcastWs({ type: "conversation_pref_updated", data: nextPref }, p.entity_id);
+          }
+          prefsMerged += 1;
+        }
+      }
+
+      let tombstonesMerged = 0;
+      let catalogAdded = 0;
+      if (transferRes.status === "fulfilled" && transferRes.value?.status === 200) {
+        const d = transferRes.value.body?.data ?? {};
+        const tombstones = Array.isArray(d.tombstones) ? d.tombstones : [];
+        for (const t of tombstones) {
+          if (!t?.file_id) continue;
+          await this.ingestTransferDelete({
+            fileId: t.file_id,
+            deletedAtMs: Number(t.deleted_at_ms ?? Date.now()),
+            sourceMachine: String(t.deleted_by_machine || mId),
+            emitWs: true,
+          });
+          tombstonesMerged += 1;
+        }
+        const files = Array.isArray(d.files) ? d.files : [];
+        let catalogDirty = false;
+        for (const f of files) {
+          const fid = typeof f?.file_id === "string" ? f.file_id.trim() : "";
+          if (!fid || this.#pool.isTransferFileTombstoned(fid)) continue;
+          const srcMachine = String(f.source_machine || f.from_machine || mId);
+          if (srcMachine === this.#pool.machineId) continue;
+          if (!this.#remoteCatalogExtras.has(fid)) {
+            this.#remoteCatalogExtras.set(fid, {
+              file_id: fid,
+              msg_id: f.msg_id ?? null,
+              name: sanitizeSafeFileName(f.name || "transfer.bin", "transfer.bin"),
+              bytes: Number(f.bytes ?? 0),
+              mime_type: String(f.mime_type || "application/octet-stream"),
+              sha256: typeof f.sha256 === "string" ? f.sha256.toLowerCase() : "",
+              created_at_ms: Number(f.created_at_ms ?? Date.now()),
+              source_machine: srcMachine,
+              source_peer: String(f.source_peer || ""),
+              has_thumb: Boolean(f.thumb_url || f.has_thumb),
+            });
+            catalogAdded += 1;
+            catalogDirty = true;
+          }
+        }
+        if (catalogDirty) this.#persistRemoteCatalog();
+      }
+
+      return { ok: true, profileUpdated, prefsMerged, tombstonesMerged, catalogAdded };
+    })();
+
+    this.#inflightReconciles.set(mId, task);
+    try {
+      return await task;
+    } finally {
+      if (this.#inflightReconciles.get(mId) === task) {
+        this.#inflightReconciles.delete(mId);
+      }
+    }
+  }
+}
