@@ -772,3 +772,35 @@ async fn reconnects_automatically_after_transient_drop_and_flags_reannounce_on_c
     left.close().await;
     right_rotated.close().await;
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn auto_detects_private_lan_ipv4_when_bound_unspecified() {
+    let work = TempRoot::new();
+    let mut opts = LanDirectOptions::new(
+        "dev-auto",
+        "M_dev-auto",
+        "cluster-secret-auto-lan-detect",
+        work.path("auto"),
+    );
+    opts.bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+    opts.allowed_peers
+        .insert("peer-b".to_string(), "M_peer-b".to_string());
+    let mesh = LanDirectMesh::start(opts).await.unwrap();
+    let detected = comm_core::serve::relay::lan_direct::detect_private_lan_ipv4s();
+    assert!(
+        !detected.is_empty(),
+        "expected at least one local private LAN IPv4 address on Windows host"
+    );
+    for ip in &detected {
+        assert!(
+            comm_core::serve::relay::lan_direct::is_private_lan_ipv4(*ip, false),
+            "non-private IP leaked into LAN announcement: {ip}"
+        );
+    }
+    let ann = mesh
+        .local_announcement()
+        .expect("announcement must be populated automatically for 0.0.0.0 bind");
+    assert_eq!(ann.addrs, detected);
+    mesh.close().await;
+}

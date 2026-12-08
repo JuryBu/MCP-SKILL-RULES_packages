@@ -160,6 +160,148 @@ pub fn is_private_lan_ipv4(address: Ipv4Addr, allow_loopback: bool) -> bool {
         || (first == 192 && second == 168)
 }
 
+fn is_virtual_adapter_name(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const PATS: &[&str] = &[
+        "vmware",
+        "vmnet",
+        "virtualbox",
+        "vbox",
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "docker",
+        "tap",
+        "tun",
+        "catcloud",
+        "mihomo",
+        "zerotier",
+        "tailscale",
+        "wireguard",
+        "bluetooth",
+        "loopback",
+        "isatap",
+        "teredo",
+    ];
+    PATS.iter().any(|p| lower.contains(p))
+}
+
+fn private_lan_rank(ip: Ipv4Addr) -> u8 {
+    match ip.octets() {
+        [192, 168, _, _] => 0,
+        [10, _, _, _] => 1,
+        [172, b, _, _] if (16..=31).contains(&b) => 2,
+        _ => 3,
+    }
+}
+
+/// Automatically enumerate local UP private LAN IPv4 addresses (excluding loopback, APIPA,
+/// CGNAT, TUN/VPN/virtual adapters unless no physical LAN NIC exists), matching Node `lan-direct.mjs`.
+#[cfg(windows)]
+pub fn detect_private_lan_ipv4s() -> Vec<Ipv4Addr> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    unsafe fn pwstr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < 256 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 32 * 1024;
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+    for _ in 0..3 {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut buf_len,
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            break;
+        }
+        if rc == ERROR_BUFFER_OVERFLOW && buf_len > 0 && buf_len <= 4 * 1024 * 1024 {
+            buf.resize(buf_len as usize, 0);
+            continue;
+        }
+        return Vec::new();
+    }
+
+    let mut physical: Vec<Ipv4Addr> = Vec::new();
+    let mut virtual_fallback: Vec<Ipv4Addr> = Vec::new();
+    let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    let mut guard = 0usize;
+    while !cur.is_null() && guard < 256 {
+        guard += 1;
+        let adapter = unsafe { &*cur };
+        cur = adapter.Next;
+        // Skip non-UP or software loopback (IfType == 24) or tunnel (IfType == 131)
+        if adapter.OperStatus != IfOperStatusUp || adapter.IfType == 24 {
+            continue;
+        }
+        let friendly = unsafe { pwstr_to_string(adapter.FriendlyName) };
+        let desc = unsafe { pwstr_to_string(adapter.Description) };
+        let is_virt = adapter.IfType == 131
+            || is_virtual_adapter_name(&friendly)
+            || is_virtual_adapter_name(&desc);
+
+        let mut uni = adapter.FirstUnicastAddress;
+        let mut u_guard = 0usize;
+        while !uni.is_null() && u_guard < 64 {
+            u_guard += 1;
+            let ua = unsafe { &*uni };
+            uni = ua.Next;
+            let sa = ua.Address.lpSockaddr;
+            if sa.is_null() || (ua.Address.iSockaddrLength as usize) < std::mem::size_of::<SOCKADDR_IN>() {
+                continue;
+            }
+            let sin = unsafe { &*(sa as *const SOCKADDR_IN) };
+            if sin.sin_family != AF_INET {
+                continue;
+            }
+            let b = unsafe { sin.sin_addr.S_un.S_un_b };
+            let ip = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+            if !is_private_lan_ipv4(ip, false) {
+                continue;
+            }
+            if is_virt {
+                virtual_fallback.push(ip);
+            } else {
+                physical.push(ip);
+            }
+        }
+    }
+
+    let mut chosen = if !physical.is_empty() {
+        physical
+    } else {
+        virtual_fallback
+    };
+    chosen.sort_by_key(|ip| (private_lan_rank(*ip), *ip));
+    chosen.dedup();
+    chosen.truncate(MAX_ADVERTISED_ADDRESSES);
+    chosen
+}
+
+#[cfg(not(windows))]
+pub fn detect_private_lan_ipv4s() -> Vec<Ipv4Addr> {
+    Vec::new()
+}
+
 pub fn is_safe_lan_bundle_id(bundle_id: &str) -> bool {
     if bundle_id.is_empty()
         || bundle_id.len() > 128
@@ -188,7 +330,11 @@ pub struct LanDirectMesh {
 impl LanDirectMesh {
     pub async fn start(mut options: LanDirectOptions) -> RelayResult<Self> {
         options.validate()?;
-        if options.advertised_addrs.is_empty() && !options.bind_addr.ip().is_unspecified() {
+        let auto_detect_addrs =
+            options.advertised_addrs.is_empty() && options.bind_addr.ip().is_unspecified();
+        if auto_detect_addrs {
+            options.advertised_addrs = detect_private_lan_ipv4s();
+        } else if options.advertised_addrs.is_empty() && !options.bind_addr.ip().is_unspecified() {
             options.advertised_addrs.push(*options.bind_addr.ip());
         }
         let mut seen = std::collections::HashSet::new();
@@ -222,6 +368,7 @@ impl LanDirectMesh {
         let session_limit = options.allowed_peers.len().saturating_mul(2).clamp(16, 128);
         let inner = Arc::new(Inner {
             options,
+            auto_detect_addrs,
             cache,
             cert_sha256,
             listen_port,
@@ -500,7 +647,7 @@ impl LanDirectMesh {
             "started": !inner.closed.is_cancelled(),
             "listen_port": inner.listen_port,
             "port_fallback": inner.port_fallback,
-            "local_addrs": inner.options.advertised_addrs,
+            "local_addrs": inner.current_advertised_addrs(),
             "cert_sha256_prefix": &inner.cert_sha256[..16],
             "sessions": sessions,
             "announced_peers": announced,
@@ -530,6 +677,7 @@ impl Drop for LanDirectMesh {
 
 struct Inner {
     options: LanDirectOptions,
+    auto_detect_addrs: bool,
     cache: cache::LanCache,
     cert_sha256: String,
     listen_port: u16,
@@ -567,12 +715,26 @@ struct ReceivedAnnouncement {
 }
 
 impl Inner {
+    fn current_advertised_addrs(&self) -> Vec<Ipv4Addr> {
+        if self.auto_detect_addrs {
+            let live = detect_private_lan_ipv4s();
+            if !live.is_empty() {
+                return live;
+            }
+        }
+        self.options.advertised_addrs.clone()
+    }
+
     fn announcement(&self) -> Option<LanAnnouncement> {
-        (!self.closed.is_cancelled()).then(|| LanAnnouncement {
+        let addrs = self.current_advertised_addrs();
+        if self.closed.is_cancelled() || addrs.is_empty() {
+            return None;
+        }
+        Some(LanAnnouncement {
             v: 1,
             machine_id: self.options.local_machine_id.clone(),
             peer_id: self.options.local_peer_id.clone(),
-            addrs: self.options.advertised_addrs.clone(),
+            addrs,
             port: self.listen_port,
             cert_sha256: self.cert_sha256.clone(),
             ts_ms: now_ms(),
