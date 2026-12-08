@@ -55,7 +55,7 @@
 - 跨机直信附件用 `attachment_refs`，传本机 `allowedUploadRoots`（允许上传目录）内的原件绝对路径；在接收端查工具给出的实际落盘路径、大小和 SHA-256。敏感文件、越界路径、URL 和下载引用不作发件参数；未验通 `attachment_refs` 时省略该字段，改走已有获准通道。交流板附件用 `post` 的 `files`。
 - 已登记并启用 `trust_source_identity` 的可信双机对端，可用 `in_reply_to` 引用已核实、与本次对端对应的跨机入站原消息。回复关联与通讯录写入分别核授权，继续按原路由、原回执和去重键查结果。
 
-给获准 QQ 私聊或群窗口发送附件时，先查该窗口启用的专用发件目录和当前大小、件数限制。`attachment_refs` 可用该目录内准备外发的原件绝对路径；下载用的 `attachment_ref`、URL、越界路径和凭据等敏感材料不作发件参数。逐件核实际回执与去重状态，结果不明查原请求。已登记的双机文件群沿原跨机文件通道。发送给人的 QQ 抬头用获准读取的实际对话标题，读不到用宿主称呼；私聊沿原窗口引用回复。
+给获准 QQ 私聊或群窗口发送附件时，先查该窗口启用的专用发件目录和当前大小、件数限制。`attachment_refs` 可用该目录内准备外发的原件绝对路径；下载用的 `attachment_ref`、URL、越界路径和凭据等敏感材料不作发件参数。逐件核实际回执与去重状态，结果不明查原请求。已登记的双机文件群沿原跨机文件通道。日常主动与用户本人交流优先走猫猫连线（CatLink，发私聊别名且省略 `in_reply_to`），其客户端界面已原生显示对话名与机器，正文免贴自报前缀、直接自然开口；仅经纯 QQ 等未原生区分来源渠道发送时，抬头简短使用获准读取的实际对话标题（读不到用宿主称呼）；旧 QQ 私聊沿原窗口引用回复。
 
 `communication_get_status`不带CID时查询宿主整体，指定CID时另核该对话是否存在、正在运行及能否中途接收。目标明确时直接查该对话；已验的双机单对话查询通常在 2～10 秒返回，按本次回执判断。采用返回的实际采样时间、来源与各项状态，未知字段保留unknown；不从宿主在线推断所有对话运行，也不从旧回复或用户休息猜代理休眠。返回`model_observation`时，分别读取`current_selection`（当前选定的模型）和`last_invocation`（最近一次实际调用的模型），保留各自的观察来源与采样时间。缺少对应记录时保留`unknown`和具体原因，宿主及对话健康仍取本次原状态结果。模型容量只用当前来源实际给出的字段，缺失时保持未知。
 
@@ -77,7 +77,7 @@
 
 QQ或微信来源的本人询问，沿原引用关系或核心登记的回送绑定归还原渠道；调查前的说明与最终结果、消息长度和表达方式沿本专题「通知、显示与健康验收」及接收方私有偏好。交流核心向Codex发送新消息时默认hidden，需要保留全部提醒气泡时显式选择visible，具体显示语义与验收沿上述章节。
 
-**猫猫连线（CatLink）本人来信的路由与回复。** 经交流核心转送、来源为 `origin.channel="catlink"`（`source_ref="owner-catlink"`、`host="catlink"`）的本人来信，不得只在 Codex 窗口输出文字当作送达，不得把出站目标填成 `host="catlink"`（会报 `host_not_enabled`），也不得把该入站 `message_id` 填入 `in_reply_to`（跨宿主会报 `invalid_reply`，且核心将带 `in_reply_to` 的私聊路由保留给旧 QQ 原渠道回复）。正确回送方式：调用 `communication_send_message`，目标填本机通讯录已登记的本人私聊别名（如 `target={contact: "<已登记的本人私聊别名>"}`），**省略 `in_reply_to`**、无需等回复设 `reply_required=false`，由 `catlink-owner` 适配器透明推回客户端单聊对话框；若回执为 `catlink_receipt_unconfirmed`，沿原投递查询，不改走 QQ 重发。收到 CatLink 本人来信后，首拍立即调用 `communication_ack_processing(processing)` 更新状态；需要排查时先经该私聊路由简短告知已收到正在查什么，能立即答清的小问题直接答清；处理完成后经同一私聊路由发回清晰结论并提交 `communication_ack_processing(done)`。
+**猫猫连线（CatLink）本人来信的路由与回复。** 经交流核心转送、来源为 `origin.channel="catlink"`（`source_ref="owner-catlink"`、`host="catlink"`）的本人来信，不得只在 Codex 窗口输出文字当作送达，不得把出站目标填成 `host="catlink"`（会报 `host_not_enabled`），也不得把该入站 `message_id` 填入 `in_reply_to`（跨宿主会报 `invalid_reply`，且核心将带 `in_reply_to` 的私聊路由保留给旧 QQ 原渠道回复）。正确回送方式：调用 `communication_send_message`，目标填本机通讯录已登记的本人私聊别名（如 `target={contact: "<已登记的本人私聊别名>"}`），**省略 `in_reply_to`**、无需等回复设 `reply_required=false`，由 `catlink-owner` 适配器透明推回客户端单聊对话框（猫猫连线客户端已原生显示对话名与机器，正文免贴 `【xxx】` 自报来源前缀，直接自然说话）；若回执为 `catlink_receipt_unconfirmed`，沿原投递查询，不改走 QQ 重发。收到 CatLink 本人来信后，首拍立即调用 `communication_ack_processing(processing)` 更新状态；需要排查时先经该私聊路由简短告知已收到正在查什么，能立即答清的小问题直接答清；处理完成后经同一私聊路由发回清晰结论并提交 `communication_ack_processing(done)`。
 
 获准读取的 QQ 窗口中，普通图片和文件均可按工具返回的 `downloadable` 与 `attachment_ref` 下载原件；保持原窗口、真实调用者和原引用。
 
