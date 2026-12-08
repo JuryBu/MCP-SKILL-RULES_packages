@@ -1,0 +1,1418 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use clap::Args;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use url::Url;
+
+use crate::win32_discover::normalize_win_path;
+
+#[cfg(windows)]
+use crate::win32_discover::{unix_ms_to_iso, win32};
+
+const MAX_RECORD_BYTES: u64 = 65_536;
+const DEFAULT_READINESS_TIMEOUT_MS: u64 = 40_000;
+const DEFAULT_NODE_OPTIONS: &[&str] = &["--max-old-space-size=384", "--max-semi-space-size=8"];
+
+#[derive(Debug, Clone, Args)]
+pub struct LaunchArgs {
+    /// Path to launcher spec JSON file.
+    #[arg(long)]
+    pub spec: PathBuf,
+
+    /// Read-only inspection of running core state.
+    #[arg(long, conflicts_with = "start")]
+    pub check: bool,
+
+    /// Ensure core is running and supervise until exit.
+    #[arg(long, conflicts_with = "check")]
+    pub start: bool,
+
+    /// Optional path to diagnostic log file (defaults to <spec_dir>/startup-diagnostic.log).
+    #[arg(long)]
+    pub diagnostic_log: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherSpec {
+    pub node: String,
+    pub module_root: String,
+    pub entry: String,
+    pub config_path: String,
+    pub state_dir: String,
+    pub endpoint_file: String,
+    pub user_sid: String,
+    #[serde(default)]
+    pub node_options: Option<Vec<String>>,
+    #[serde(default)]
+    pub readiness_timeout_ms: Option<u64>,
+}
+
+impl LauncherSpec {
+    pub fn effective_node_options(&self) -> Vec<String> {
+        match &self.node_options {
+            Some(opts) => opts.clone(),
+            None => DEFAULT_NODE_OPTIONS.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    pub fn effective_readiness_timeout_ms(&self) -> u64 {
+        self.readiness_timeout_ms
+            .unwrap_or(DEFAULT_READINESS_TIMEOUT_MS)
+            .clamp(1_000, 300_000)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum UrlField {
+    Absent,
+    Present(String),
+    InvalidNull,
+}
+
+impl Default for UrlField {
+    fn default() -> Self {
+        Self::Absent
+    }
+}
+
+fn deserialize_url_field<'de, D>(deserializer: D) -> Result<UrlField, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::String(s) => Ok(UrlField::Present(s)),
+        serde_json::Value::Null => Ok(UrlField::InvalidNull),
+        _ => Err(serde::de::Error::custom("url must be a string")),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RuntimeRecord {
+    version: u32,
+    state: String,
+    pid: u32,
+    owner_id: String,
+    started_at: String,
+    #[serde(default)]
+    closed_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_url_field")]
+    url: UrlField,
+    config_path: String,
+    state_dir: String,
+    endpoint_file: String,
+}
+
+#[derive(Debug, Clone)]
+struct RecordSnapshot {
+    text: String,
+    record: RuntimeRecord,
+}
+
+#[derive(Debug, Clone)]
+pub struct OsProcessInfo {
+    pub pid: u32,
+    pub executable: Option<String>,
+    pub command: Option<String>,
+    pub created_ms: Option<i64>,
+    pub owner_sid: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OsListenerInfo {
+    pub port: u16,
+    pub address: String,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct OsSnapshot {
+    pub user_sid: Option<String>,
+    pub boot_time_ms: i64,
+    pub processes: Vec<OsProcessInfo>,
+    pub listeners: Vec<OsListenerInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpPortState {
+    Listening,
+    Closed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InspectionResult {
+    pub status: String,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reused_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reused_executable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_sha256: Option<BTreeMap<String, Option<String>>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LaunchReceipt {
+    at: String,
+    mode: String,
+    #[serde(flatten)]
+    inspection: InspectionResult,
+    started: bool,
+    readiness_timed_out: bool,
+}
+
+fn sha256_hex(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn path_key(p: &Path) -> String {
+    normalize_win_path(&p.to_string_lossy())
+}
+
+fn canonical_like_js(raw: &Path) -> Result<PathBuf, std::io::Error> {
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(raw)
+    };
+    match fs::canonicalize(&abs) {
+        Ok(p) => Ok(p),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let Some(parent) = abs.parent() else {
+                return Err(err);
+            };
+            let Some(name) = abs.file_name() else {
+                return Err(err);
+            };
+            if parent == abs {
+                return Err(err);
+            }
+            Ok(canonical_like_js(parent)?.join(name))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn path_exists_no_follow(path: &Path) -> Result<bool, std::io::Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_record_at(path: &Path) -> Result<Option<RecordSnapshot>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("record-unreadable".to_string()),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_RECORD_BYTES {
+        return Err("record-shape".to_string());
+    }
+    let text = fs::read_to_string(path).map_err(|_| "record-read".to_string())?;
+    if text.len() as u64 > MAX_RECORD_BYTES {
+        return Err("record-size".to_string());
+    }
+    let record: RuntimeRecord =
+        serde_json::from_str(&text).map_err(|_| "record-json".to_string())?;
+    Ok(Some(RecordSnapshot { text, record }))
+}
+
+fn parse_iso_ms(raw: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+fn record_port(record: &RuntimeRecord) -> Result<Option<u16>, String> {
+    let raw_url = match &record.url {
+        UrlField::Absent => return Ok(None),
+        UrlField::InvalidNull => return Err("endpoint-scope".to_string()),
+        UrlField::Present(s) => s,
+    };
+    let parsed = Url::parse(raw_url).map_err(|_| "endpoint-scope".to_string())?;
+    let host = parsed.host_str().unwrap_or("");
+    let host_ok = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    if parsed.scheme() != "http"
+        || !host_ok
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/mcp"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("endpoint-scope".to_string());
+    }
+    let port = parsed.port_or_known_default().ok_or("endpoint-port")?;
+    if port == 0 {
+        return Err("endpoint-port".to_string());
+    }
+    Ok(Some(port))
+}
+
+/// Parse Windows command-line quoting (exact parity with launch-core.mjs `commandWords`).
+pub fn command_words(command: &str) -> Result<Vec<String>, &'static str> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut words = Vec::new();
+    let mut pos = 0usize;
+    while pos < chars.len() {
+        while pos < chars.len() && chars[pos].is_whitespace() {
+            pos += 1;
+        }
+        if pos == chars.len() {
+            break;
+        }
+        let mut word = String::new();
+        let mut quoted = false;
+        while pos < chars.len() && (quoted || !chars[pos].is_whitespace()) {
+            let mut slashes = 0usize;
+            while pos < chars.len() && chars[pos] == '\\' {
+                slashes += 1;
+                pos += 1;
+            }
+            if pos < chars.len() && chars[pos] == '"' {
+                for _ in 0..(slashes / 2) {
+                    word.push('\\');
+                }
+                if slashes % 2 == 1 {
+                    word.push('"');
+                } else {
+                    quoted = !quoted;
+                }
+                pos += 1;
+            } else {
+                for _ in 0..slashes {
+                    word.push('\\');
+                }
+                if pos < chars.len() {
+                    word.push(chars[pos]);
+                    pos += 1;
+                }
+            }
+        }
+        if quoted {
+            return Err("command-quoting");
+        }
+        words.push(word);
+    }
+    Ok(words)
+}
+
+pub fn matches_command(command: &str, spec: &LauncherSpec) -> bool {
+    let Ok(words) = command_words(command) else {
+        return false;
+    };
+    let options = spec.effective_node_options();
+    let option_count = if words.get(1).is_some_and(|w| w.starts_with("--")) {
+        options.len()
+    } else {
+        0
+    };
+    if option_count > 0 {
+        for (idx, opt) in options.iter().enumerate() {
+            if words.get(idx + 1).map(String::as_str) != Some(opt.as_str()) {
+                return false;
+            }
+        }
+    }
+    let Some(entry) = words.get(1 + option_count) else {
+        return false;
+    };
+    let expected_entry_key = normalize_win_path(&spec.entry);
+    let entry_matches = if entry.contains(':') {
+        normalize_win_path(entry) == expected_entry_key
+    } else {
+        let lower = entry.to_ascii_lowercase();
+        lower == "scripts/live-service.mjs" || lower == r"scripts\live-service.mjs"
+    };
+    if !entry_matches {
+        return false;
+    }
+
+    let mut fields: HashMap<&str, String> = HashMap::from([
+        ("--config", normalize_win_path(&spec.config_path)),
+        ("--state-dir", normalize_win_path(&spec.state_dir)),
+        ("--endpoint-file", normalize_win_path(&spec.endpoint_file)),
+    ]);
+    let mut recovery = false;
+    let mut pos = 2 + option_count;
+    while pos < words.len() {
+        let opt = words[pos].as_str();
+        if opt == "--recover-terminated" && !recovery {
+            recovery = true;
+            pos += 1;
+            continue;
+        }
+        let Some(expected) = fields.remove(opt) else {
+            return false;
+        };
+        pos += 1;
+        let Some(val) = words.get(pos) else {
+            return false;
+        };
+        let Ok(canon) = canonical_like_js(Path::new(val)) else {
+            return false;
+        };
+        if path_key(&canon) != expected {
+            return false;
+        }
+        pos += 1;
+    }
+    fields.is_empty()
+}
+
+pub fn native_tcp_state(port: u16, host: &str) -> TcpPortState {
+    let addr: SocketAddr = match format!("{host}:{port}").parse() {
+        Ok(a) => a,
+        Err(_) => return TcpPortState::Unknown,
+    };
+    match TcpStream::connect_timeout(&addr, Duration::from_millis(750)) {
+        Ok(stream) => {
+            drop(stream);
+            TcpPortState::Listening
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => TcpPortState::Closed,
+        Err(_) => TcpPortState::Unknown,
+    }
+}
+
+#[cfg(windows)]
+pub fn native_os_snapshot(pids: &[u32], ports: &[u16]) -> Result<OsSnapshot, String> {
+    let user_sid = win32::current_user_sid();
+    let boot_time_ms = win32::boot_time_unix_ms();
+
+    let mut processes = Vec::new();
+    for &pid in pids {
+        if let Some(info) = win32::inspect_process_by_pid(pid) {
+            processes.push(OsProcessInfo {
+                pid: info.pid,
+                executable: info.executable,
+                command: info.command,
+                created_ms: info.created_ms,
+                owner_sid: info.owner_sid,
+            });
+        }
+    }
+
+    let port_set: HashSet<u16> = ports.iter().copied().collect();
+    let listeners = if port_set.is_empty() {
+        Vec::new()
+    } else {
+        win32::list_tcp_listeners()
+            .into_iter()
+            .filter(|l| port_set.contains(&l.port))
+            .map(|l| OsListenerInfo {
+                port: l.port,
+                address: l.address,
+                pid: l.pid,
+            })
+            .collect()
+    };
+
+    Ok(OsSnapshot {
+        user_sid,
+        boot_time_ms,
+        processes,
+        listeners,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn native_os_snapshot(_pids: &[u32], _ports: &[u16]) -> Result<OsSnapshot, String> {
+    Err("windows-required".to_string())
+}
+
+fn uncertain(
+    reason: impl Into<String>,
+    record_sha256: Option<BTreeMap<String, Option<String>>>,
+) -> InspectionResult {
+    InspectionResult {
+        status: "uncertain".to_string(),
+        reason: reason.into(),
+        pid: None,
+        url: None,
+        created: None,
+        reused_pid: None,
+        reused_executable: None,
+        record_sha256,
+    }
+}
+
+pub fn inspect_core_with<F, P>(
+    spec: &LauncherSpec,
+    mut os_snapshot: F,
+    mut port_state: P,
+) -> InspectionResult
+where
+    F: FnMut(&[u32], &[u16]) -> Result<OsSnapshot, String>,
+    P: FnMut(u16, &str) -> TcpPortState,
+{
+    let scope_fields = [
+        &spec.node,
+        &spec.module_root,
+        &spec.entry,
+        &spec.config_path,
+        &spec.state_dir,
+        &spec.endpoint_file,
+    ];
+    for field in scope_fields {
+        let p = Path::new(field);
+        let Ok(canon) = canonical_like_js(p) else {
+            return uncertain("scope-or-record-unreadable", None);
+        };
+        if path_key(&canon) != normalize_win_path(field) {
+            return uncertain("scope-or-record-unreadable", None);
+        }
+    }
+
+    let is_file = |raw: &str| {
+        fs::symlink_metadata(raw)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+    };
+    let is_dir = |raw: &str| {
+        fs::symlink_metadata(raw)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+    };
+    if !is_file(&spec.node)
+        || !is_dir(&spec.module_root)
+        || !is_file(&spec.entry)
+        || !is_file(&spec.config_path)
+        || !is_dir(&spec.state_dir)
+    {
+        return uncertain("scope-or-record-unreadable", None);
+    }
+
+    let endpoint_path = PathBuf::from(&spec.endpoint_file);
+    let endpoint_lock_path = PathBuf::from(format!("{}.runtime-lock", spec.endpoint_file));
+    let state_lock_path = PathBuf::from(format!("{}.runtime-lock", spec.state_dir));
+    let paths = [endpoint_path, endpoint_lock_path, state_lock_path];
+
+    for lock_path in &paths[1..] {
+        let rec_marker = PathBuf::from(format!("{}.recovering", lock_path.to_string_lossy()));
+        match path_exists_no_follow(&rec_marker) {
+            Ok(true) => return uncertain("existing-recovery-marker", None),
+            Ok(false) => {}
+            Err(_) => return uncertain("scope-or-record-unreadable", None),
+        }
+    }
+
+    let mut snapshots: Vec<Option<RecordSnapshot>> = Vec::with_capacity(3);
+    for p in &paths {
+        match read_record_at(p) {
+            Ok(snap) => snapshots.push(snap),
+            Err(_) => return uncertain("scope-or-record-unreadable", None),
+        }
+    }
+
+    let records: Vec<&RuntimeRecord> = snapshots
+        .iter()
+        .filter_map(|s| s.as_ref().map(|x| &x.record))
+        .collect();
+
+    for rec in &records {
+        if rec.version != 1
+            || !matches!(rec.state.as_str(), "starting" | "listening" | "closed")
+            || rec.pid == 0
+            || rec.owner_id.is_empty()
+            || parse_iso_ms(&rec.started_at).is_none()
+        {
+            return uncertain("scope-or-record-unreadable", None);
+        }
+        for (actual, expected) in [
+            (&rec.config_path, &spec.config_path),
+            (&rec.state_dir, &spec.state_dir),
+            (&rec.endpoint_file, &spec.endpoint_file),
+        ] {
+            let Ok(canon) = canonical_like_js(Path::new(actual)) else {
+                return uncertain("scope-or-record-unreadable", None);
+            };
+            if path_key(&canon) != normalize_win_path(expected) {
+                return uncertain("scope-or-record-unreadable", None);
+            }
+        }
+        if matches!(rec.url, UrlField::InvalidNull) {
+            return uncertain("scope-or-record-unreadable", None);
+        }
+        if rec.state == "listening" && !matches!(rec.url, UrlField::Present(_)) {
+            return uncertain("scope-or-record-unreadable", None);
+        }
+        if rec.state == "closed"
+            && rec
+                .closed_at
+                .as_deref()
+                .and_then(parse_iso_ms)
+                .is_none()
+        {
+            return uncertain("scope-or-record-unreadable", None);
+        }
+    }
+
+    let endpoint = snapshots[0].as_ref().map(|s| &s.record);
+    let endpoint_lease = snapshots[1].as_ref().map(|s| &s.record);
+    let state_lease = snapshots[2].as_ref().map(|s| &s.record);
+
+    if let Some(ep) = endpoint {
+        if !matches!(ep.state.as_str(), "listening" | "closed") {
+            return uncertain("scope-or-record-unreadable", None);
+        }
+        if let Some(ep_lease) = endpoint_lease {
+            if ep.owner_id != ep_lease.owner_id || ep.state != ep_lease.state {
+                return uncertain("scope-or-record-unreadable", None);
+            }
+        }
+    }
+
+    let mut pid_set = Vec::new();
+    for rec in &records {
+        if !pid_set.contains(&rec.pid) {
+            pid_set.push(rec.pid);
+        }
+    }
+    let mut url_set = Vec::new();
+    for rec in &records {
+        if let UrlField::Present(ref u) = rec.url {
+            if !url_set.contains(u) {
+                url_set.push(u.clone());
+            }
+        }
+    }
+    if pid_set.len() > 1 || url_set.len() > 1 {
+        return uncertain("scope-or-record-unreadable", None);
+    }
+
+    let database_path = Path::new(&spec.state_dir).join("core.sqlite");
+    let database_exists = match path_exists_no_follow(&database_path) {
+        Ok(b) => b,
+        Err(_) => return uncertain("scope-or-record-unreadable", None),
+    };
+    if database_exists && state_lease.is_none() {
+        return uncertain("scope-or-record-unreadable", None);
+    }
+
+    let mut ports = Vec::new();
+    for rec in &records {
+        match record_port(rec) {
+            Ok(Some(port)) => {
+                if !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return uncertain("scope-or-record-unreadable", None),
+        }
+    }
+
+    let mut record_sha256 = BTreeMap::new();
+    for (p, snap) in paths.iter().zip(snapshots.iter()) {
+        let base = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        record_sha256.insert(base, snap.as_ref().map(|s| sha256_hex(&s.text)));
+    }
+    let evidence = Some(record_sha256);
+
+    let Ok(os_snap) = os_snapshot(&pid_set, &ports) else {
+        return uncertain("os-inspection-unavailable", None);
+    };
+    if os_snap.user_sid.as_deref() != Some(spec.user_sid.as_str()) {
+        return uncertain("wrong-current-user", None);
+    }
+
+    let stable = |paths: &[PathBuf; 3], snapshots: &[Option<RecordSnapshot>]| -> bool {
+        for (p, orig) in paths.iter().zip(snapshots.iter()) {
+            let Ok(cur) = read_record_at(p) else {
+                return false;
+            };
+            let orig_text = orig.as_ref().map(|s| s.text.as_str());
+            let cur_text = cur.as_ref().map(|s| s.text.as_str());
+            if cur_text != orig_text {
+                return false;
+            }
+        }
+        true
+    };
+
+    let is_stale_pid_reused = |snap: &OsSnapshot, proc_info: &OsProcessInfo| -> bool {
+        if records.is_empty()
+            || pid_set.len() != 1
+            || proc_info.pid != pid_set[0]
+            || !snap.listeners.is_empty()
+        {
+            return false;
+        }
+        let matched_cmd = proc_info
+            .command
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .is_some_and(|cmd| matches_command(cmd, spec));
+        if matched_cmd {
+            return false;
+        }
+        let mut latest_started = i64::MIN;
+        for rec in &records {
+            let Some(ms) = parse_iso_ms(&rec.started_at) else {
+                return false;
+            };
+            latest_started = latest_started.max(ms);
+        }
+        if snap.boot_time_ms > latest_started + 5_000
+            && proc_info
+                .created_ms
+                .map_or(true, |c| c >= snap.boot_time_ms - 5_000)
+        {
+            return true;
+        }
+        let Some(created_ms) = proc_info.created_ms else {
+            return false;
+        };
+        if created_ms <= latest_started + 5_000 {
+            return false;
+        }
+        let diff_owner = proc_info.owner_sid.as_deref() != Some(spec.user_sid.as_str());
+        let diff_exe = proc_info
+            .executable
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .is_some_and(|exe| normalize_win_path(exe) != normalize_win_path(&spec.node));
+        let diff_cmd = proc_info
+            .command
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && !matched_cmd;
+        diff_owner || diff_exe || diff_cmd
+    };
+
+    let mut stale_reused_proc: Option<OsProcessInfo> = None;
+    if !os_snap.processes.is_empty() {
+        if os_snap.processes.len() == 1 && is_stale_pid_reused(&os_snap, &os_snap.processes[0]) {
+            stale_reused_proc = Some(os_snap.processes[0].clone());
+        } else {
+            if os_snap.processes.len() != 1
+                || endpoint.is_none()
+                || endpoint_lease.is_none()
+                || state_lease.is_none()
+                || records.iter().any(|r| r.state != "listening")
+            {
+                return uncertain("incomplete-active-identity", evidence);
+            }
+            let current = &os_snap.processes[0];
+            let ep = endpoint.unwrap();
+            let exe_ok = current
+                .executable
+                .as_deref()
+                .is_some_and(|e| normalize_win_path(e) == normalize_win_path(&spec.node));
+            let cmd_ok = matches_command(current.command.as_deref().unwrap_or(""), spec);
+            if current.pid != ep.pid
+                || current.owner_sid.as_deref() != Some(spec.user_sid.as_str())
+                || !exe_ok
+                || !cmd_ok
+            {
+                return uncertain("process-identity-mismatch", evidence);
+            }
+            let Some(created_ms) = current.created_ms else {
+                return uncertain("pid-reuse-or-start-time-mismatch", evidence);
+            };
+            for rec in &records {
+                let Some(started_ms) = parse_iso_ms(&rec.started_at) else {
+                    return uncertain("pid-reuse-or-start-time-mismatch", evidence);
+                };
+                if started_ms < created_ms - 2_000 || started_ms - created_ms > 120_000 {
+                    return uncertain("pid-reuse-or-start-time-mismatch", evidence);
+                }
+            }
+            let Some(&port) = ports.first() else {
+                return uncertain("endpoint-not-owned-and-listening", evidence);
+            };
+            let listener_ok = os_snap.listeners.iter().any(|l| {
+                l.pid == current.pid
+                    && l.port == port
+                    && matches!(l.address.as_str(), "127.0.0.1" | "::1" | "0.0.0.0" | "::")
+            });
+            if !listener_ok || port_state(port, "127.0.0.1") != TcpPortState::Listening {
+                return uncertain("endpoint-not-owned-and-listening", evidence);
+            }
+            if !stable(&paths, &snapshots) {
+                return uncertain("identity-changed-during-inspection", None);
+            }
+            #[cfg(windows)]
+            let created_iso = unix_ms_to_iso(created_ms);
+            #[cfg(not(windows))]
+            let created_iso = DateTime::from_timestamp_millis(created_ms)
+                .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true));
+            return InspectionResult {
+                status: "running".to_string(),
+                reason: "three-records-process-owner-command-and-port-match".to_string(),
+                pid: Some(current.pid),
+                url: match &ep.url {
+                    UrlField::Present(u) => Some(u.clone()),
+                    _ => None,
+                },
+                created: created_iso,
+                reused_pid: None,
+                reused_executable: None,
+                record_sha256: evidence,
+            };
+        }
+    }
+
+    if !os_snap.listeners.is_empty() {
+        return uncertain("old-port-not-confirmed-closed", evidence);
+    }
+    if stale_reused_proc.is_some() {
+        for &port in &ports {
+            if port_state(port, "127.0.0.1") != TcpPortState::Closed {
+                return uncertain("old-port-not-confirmed-closed", evidence);
+            }
+        }
+    }
+
+    let Ok(rechecked) = os_snapshot(&pid_set, &ports) else {
+        return uncertain("termination-unconfirmed", evidence);
+    };
+    if rechecked.user_sid.as_deref() != Some(spec.user_sid.as_str())
+        || !stable(&paths, &snapshots)
+    {
+        return uncertain("identity-changed-during-inspection", evidence);
+    }
+    if !rechecked.listeners.is_empty() {
+        return uncertain("old-port-not-confirmed-closed", evidence);
+    }
+    if !rechecked.processes.is_empty() {
+        if stale_reused_proc.is_none()
+            || rechecked.processes.len() != 1
+            || !is_stale_pid_reused(&rechecked, &rechecked.processes[0])
+        {
+            return uncertain("identity-changed-during-inspection", evidence);
+        }
+    }
+    let db_now = match path_exists_no_follow(&database_path) {
+        Ok(b) => b,
+        Err(_) => return uncertain("termination-unconfirmed", evidence),
+    };
+    let mut rec_marker_now = false;
+    for lock_path in &paths[1..] {
+        let rec_marker = PathBuf::from(format!("{}.recovering", lock_path.to_string_lossy()));
+        match path_exists_no_follow(&rec_marker) {
+            Ok(true) => rec_marker_now = true,
+            Ok(false) => {}
+            Err(_) => return uncertain("termination-unconfirmed", evidence),
+        }
+    }
+    if db_now != database_exists || rec_marker_now {
+        return uncertain("scope-changed-during-termination-check", evidence);
+    }
+
+    if let Some(reused) = stale_reused_proc {
+        return InspectionResult {
+            status: "terminated".to_string(),
+            reason: "stale-pid-reused-by-unrelated-process-and-old-port-closed".to_string(),
+            pid: None,
+            url: None,
+            created: None,
+            reused_pid: Some(reused.pid),
+            reused_executable: reused.executable,
+            record_sha256: evidence,
+        };
+    }
+
+    InspectionResult {
+        status: "terminated".to_string(),
+        reason: if !records.is_empty() {
+            "exact-scope-pids-absent-and-both-loopbacks-closed".to_string()
+        } else {
+            "no-runtime-records-or-database".to_string()
+        },
+        pid: None,
+        url: None,
+        created: None,
+        reused_pid: None,
+        reused_executable: None,
+        record_sha256: evidence,
+    }
+}
+
+pub fn inspect_core(spec: &LauncherSpec) -> InspectionResult {
+    inspect_core_with(spec, native_os_snapshot, native_tcp_state)
+}
+
+#[cfg(windows)]
+fn bind_child_to_kill_on_close_job(pid: u32) -> Option<win32::OwnedHandle> {
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    if pid == 0 {
+        return None;
+    }
+    let job = win32::OwnedHandle::from_raw(unsafe { CreateJobObjectW(null(), null()) })?;
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let set_ok = unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if set_ok == 0 {
+        return None;
+    }
+    let proc_handle = win32::OwnedHandle::from_raw(unsafe {
+        OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid)
+    })?;
+    let assigned = unsafe { AssignProcessToJobObject(job.raw(), proc_handle.raw()) };
+    if assigned == 0 {
+        return None;
+    }
+    Some(job)
+}
+
+async fn wait_child_or_shutdown_signal(child: &mut tokio::process::Child) -> i32 {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let mut ctrl_c = windows::ctrl_c().ok();
+        let mut ctrl_break = windows::ctrl_break().ok();
+        let mut ctrl_close = windows::ctrl_close().ok();
+        let mut ctrl_shutdown = windows::ctrl_shutdown().ok();
+
+        async fn recv_opt(sig: &mut Option<windows::CtrlC>) {
+            match sig {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        async fn recv_break(sig: &mut Option<windows::CtrlBreak>) {
+            match sig {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        async fn recv_close(sig: &mut Option<windows::CtrlClose>) {
+            match sig {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        async fn recv_shutdown(sig: &mut Option<windows::CtrlShutdown>) {
+            match sig {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+
+        tokio::select! {
+            res = child.wait() => {
+                match res {
+                    Ok(status) => status.code().unwrap_or(1),
+                    Err(_) => 1,
+                }
+            }
+            _ = recv_opt(&mut ctrl_c) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                0
+            }
+            _ = recv_break(&mut ctrl_break) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                0
+            }
+            _ = recv_close(&mut ctrl_close) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                0
+            }
+            _ = recv_shutdown(&mut ctrl_shutdown) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                0
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        tokio::select! {
+            res = child.wait() => {
+                match res {
+                    Ok(status) => status.code().unwrap_or(1),
+                    Err(_) => 1,
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                0
+            }
+        }
+    }
+}
+
+fn append_diagnostic_line(path: &Path, json_line: &str) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{json_line}");
+    }
+}
+
+pub async fn run(args: LaunchArgs) -> i32 {
+    let is_start = args.start;
+    let mode = if is_start { "--start" } else { "--check" };
+
+    let spec_raw = match fs::read_to_string(&args.spec) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Failed to read launcher spec {:?}: {err}", args.spec);
+            return 2;
+        }
+    };
+    let spec: LauncherSpec = match serde_json::from_str(&spec_raw) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Invalid launcher spec JSON: {err}");
+            return 2;
+        }
+    };
+
+    let diag_log = args.diagnostic_log.unwrap_or_else(|| {
+        args.spec
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("startup-diagnostic.log")
+    });
+
+    if !is_start {
+        let inspection = inspect_core(&spec);
+        let ok = inspection.status == "running";
+        let receipt = LaunchReceipt {
+            at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            mode: mode.to_string(),
+            inspection,
+            started: false,
+            readiness_timed_out: false,
+        };
+        println!("{}", serde_json::to_string(&receipt).unwrap_or_default());
+        return if ok { 0 } else { 3 };
+    }
+
+    // --start mode
+    let before = inspect_core(&spec);
+    if before.status != "terminated" {
+        let ok = before.status == "running";
+        let receipt = LaunchReceipt {
+            at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            mode: mode.to_string(),
+            inspection: before,
+            started: false,
+            readiness_timed_out: false,
+        };
+        let line = serde_json::to_string(&receipt).unwrap_or_default();
+        println!("{line}");
+        append_diagnostic_line(&diag_log, &line);
+        return if ok { 0 } else { 3 };
+    }
+
+    let mut cmd = Command::new(&spec.node);
+    for opt in spec.effective_node_options() {
+        cmd.arg(opt);
+    }
+    cmd.arg(&spec.entry)
+        .arg("--config")
+        .arg(&spec.config_path)
+        .arg("--state-dir")
+        .arg(&spec.state_dir)
+        .arg("--endpoint-file")
+        .arg(&spec.endpoint_file)
+        .arg("--recover-terminated")
+        .current_dir(&spec.module_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("Failed to spawn core child process: {err}");
+            return 1;
+        }
+    };
+    let child_pid = child.id().unwrap_or(0);
+    #[cfg(windows)]
+    let _child_job_guard = bind_child_to_kill_on_close_job(child_pid);
+
+    let listening = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let listening_clone = Arc::clone(&listening);
+    if let Some(mut stdout) = child.stdout.take() {
+        tokio::spawn(async move {
+            const MAX_LINE_BYTES: usize = 8192;
+            let mut chunk = [0u8; 2048];
+            let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+            let mut skipping_oversized_line = false;
+
+            while let Ok(n) = stdout.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                // After readiness is observed, drain stdout allocation-free to prevent EPIPE.
+                if listening_clone.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                for &b in &chunk[..n] {
+                    if b == b'\n' {
+                        if !skipping_oversized_line && !line_buf.is_empty() {
+                            let line = String::from_utf8_lossy(&line_buf);
+                            let trimmed = line.trim_end_matches('\r');
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                                if val.get("event").and_then(|v| v.as_str()) == Some("listening") {
+                                    listening_clone
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                        }
+                        line_buf.clear();
+                        skipping_oversized_line = false;
+                    } else if !skipping_oversized_line {
+                        if line_buf.len() < MAX_LINE_BYTES {
+                            line_buf.push(b);
+                        } else {
+                            line_buf.clear();
+                            skipping_oversized_line = true;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    let stderr_clone = Arc::clone(&stderr_tail);
+    if let Some(mut stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&buf[..n]);
+                if let Ok(mut guard) = stderr_clone.lock() {
+                    guard.push_str(&chunk);
+                    if guard.len() > 4096 {
+                        let cut = guard.len() - 4096;
+                        let mut valid_cut = cut;
+                        while valid_cut < guard.len() && !guard.is_char_boundary(valid_cut) {
+                            valid_cut += 1;
+                        }
+                        guard.drain(..valid_cut);
+                    }
+                }
+            }
+        });
+    }
+
+    let timeout = Duration::from_millis(spec.effective_readiness_timeout_ms());
+    let deadline = Instant::now() + timeout;
+    let mut exited_early: Option<i32> = None;
+
+    while !listening.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exited_early = Some(status.code().unwrap_or(1));
+                break;
+            }
+            Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(_) => {
+                exited_early = Some(1);
+                break;
+            }
+        }
+    }
+
+    let readiness_timed_out =
+        !listening.load(std::sync::atomic::Ordering::Acquire) && exited_early.is_none();
+    let inspection = inspect_core(&spec);
+    let started = inspection.status == "running" && inspection.pid == Some(child_pid);
+
+    let receipt = LaunchReceipt {
+        at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        mode: mode.to_string(),
+        inspection: inspection.clone(),
+        started,
+        readiness_timed_out,
+    };
+    let receipt_line = serde_json::to_string(&receipt).unwrap_or_default();
+    println!("{receipt_line}");
+    append_diagnostic_line(&diag_log, &receipt_line);
+
+    let mut exit_code = if inspection.status == "running" { 0 } else { 3 };
+
+    let child_exit_code = if let Some(code) = exited_early {
+        code
+    } else {
+        wait_child_or_shutdown_signal(&mut child).await
+    };
+
+    if child_exit_code != 0 {
+        exit_code = child_exit_code;
+        let tail = stderr_tail
+            .lock()
+            .map(|g| {
+                let trimmed = g.trim();
+                if trimmed.len() > 1500 {
+                    let mut cut = trimmed.len() - 1500;
+                    while cut < trimmed.len() && !trimmed.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    trimmed[cut..].to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            })
+            .unwrap_or_default();
+        let exit_rec = serde_json::json!({
+            "at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            "mode": "--child-exit",
+            "pid": child_pid,
+            "exit_code": child_exit_code,
+            "stderr_tail": tail,
+        });
+        append_diagnostic_line(&diag_log, &exit_rec.to_string());
+    }
+
+    exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_windows_command_words_identically_to_js() {
+        let cmd = r#""C:\Program Files\nodejs\node.exe" --max-old-space-size=384 --max-semi-space-size=8 "C:\dir with space\entry.mjs" --config "C:\a\cfg.json" --recover-terminated"#;
+        let words = command_words(cmd).unwrap();
+        assert_eq!(
+            words,
+            vec![
+                r"C:\Program Files\nodejs\node.exe",
+                "--max-old-space-size=384",
+                "--max-semi-space-size=8",
+                r"C:\dir with space\entry.mjs",
+                "--config",
+                r"C:\a\cfg.json",
+                "--recover-terminated",
+            ]
+        );
+        assert!(command_words(r#"node.exe "unclosed"#).is_err());
+    }
+
+    #[test]
+    fn inspect_core_handles_terminated_running_and_stale_pid_reuse() {
+        let tmp = std::env::temp_dir().join(format!(
+            "comm-core-launch-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("state")).unwrap();
+        let node = tmp.join("node.exe");
+        let entry = tmp.join("live.mjs");
+        let cfg = tmp.join("cfg.json");
+        let ep = tmp.join("endpoint.json");
+        fs::write(&node, b"fake").unwrap();
+        fs::write(&entry, b"fake").unwrap();
+        fs::write(&cfg, b"{}").unwrap();
+
+        let canon_tmp = fs::canonicalize(&tmp).unwrap();
+        let clean = |p: PathBuf| {
+            let s = p.to_string_lossy().to_string();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        };
+        let spec = LauncherSpec {
+            node: clean(canon_tmp.join("node.exe")),
+            module_root: clean(canon_tmp.clone()),
+            entry: clean(canon_tmp.join("live.mjs")),
+            config_path: clean(canon_tmp.join("cfg.json")),
+            state_dir: clean(canon_tmp.join("state")),
+            endpoint_file: clean(canon_tmp.join("endpoint.json")),
+            user_sid: "S-1-5-21-1000".to_string(),
+            node_options: None,
+            readiness_timeout_ms: Some(5_000),
+        };
+
+        // 1) Clean state with no records -> terminated
+        let res = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: 1_700_000_000_000,
+                    processes: vec![],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(res.status, "terminated");
+        assert_eq!(res.reason, "no-runtime-records-or-database");
+
+        // 2) Active 3 records + matching process + listening port -> running
+        let now_ms = 1_700_000_100_000i64;
+        let started_iso = DateTime::from_timestamp_millis(now_ms + 500)
+            .unwrap()
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let rec = serde_json::json!({
+            "version": 1,
+            "state": "listening",
+            "pid": 4242,
+            "owner_id": "owner-1",
+            "started_at": started_iso,
+            "url": "http://127.0.0.1:59999/mcp",
+            "config_path": spec.config_path,
+            "state_dir": spec.state_dir,
+            "endpoint_file": spec.endpoint_file,
+        })
+        .to_string();
+        fs::write(&ep, &rec).unwrap();
+        fs::write(format!("{}.runtime-lock", spec.endpoint_file), &rec).unwrap();
+        fs::write(format!("{}.runtime-lock", spec.state_dir), &rec).unwrap();
+
+        let cmd = format!(
+            "\"{}\" --max-old-space-size=384 --max-semi-space-size=8 \"{}\" --config \"{}\" --state-dir \"{}\" --endpoint-file \"{}\" --recover-terminated",
+            spec.node, spec.entry, spec.config_path, spec.state_dir, spec.endpoint_file
+        );
+
+        let running = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: 1_700_000_000_000,
+                    processes: vec![OsProcessInfo {
+                        pid: 4242,
+                        executable: Some(spec.node.clone()),
+                        command: Some(cmd.clone()),
+                        created_ms: Some(now_ms),
+                        owner_sid: Some("S-1-5-21-1000".to_string()),
+                    }],
+                    listeners: vec![OsListenerInfo {
+                        port: 59999,
+                        address: "127.0.0.1".to_string(),
+                        pid: 4242,
+                    }],
+                })
+            },
+            |_port, _host| TcpPortState::Listening,
+        );
+        assert_eq!(running.status, "running");
+        assert_eq!(running.pid, Some(4242));
+
+        // 3) Stale PID reused by unrelated process after reboot -> terminated
+        let reused = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: now_ms + 60_000,
+                    processes: vec![OsProcessInfo {
+                        pid: 4242,
+                        executable: Some(r"C:\Windows\System32\svchost.exe".to_string()),
+                        command: Some("svchost.exe -k netsvcs".to_string()),
+                        created_ms: Some(now_ms + 65_000),
+                        owner_sid: Some("S-1-5-18".to_string()),
+                    }],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(reused.status, "terminated");
+        assert_eq!(reused.reused_pid, Some(4242));
+
+        // 4) Bad-case: explicit "url": null must be rejected as uncertain
+        let null_url_rec = serde_json::json!({
+            "version": 1,
+            "state": "closed",
+            "pid": 4242,
+            "owner_id": "owner-1",
+            "started_at": started_iso,
+            "closed_at": started_iso,
+            "url": null,
+            "config_path": spec.config_path,
+            "state_dir": spec.state_dir,
+            "endpoint_file": spec.endpoint_file,
+        })
+        .to_string();
+        fs::write(&ep, &null_url_rec).unwrap();
+        fs::write(format!("{}.runtime-lock", spec.endpoint_file), &null_url_rec).unwrap();
+        fs::write(format!("{}.runtime-lock", spec.state_dir), &null_url_rec).unwrap();
+        let bad_null = inspect_core_with(
+            &spec,
+            |_pids, _ports| {
+                Ok(OsSnapshot {
+                    user_sid: Some("S-1-5-21-1000".to_string()),
+                    boot_time_ms: 1_700_000_000_000,
+                    processes: vec![],
+                    listeners: vec![],
+                })
+            },
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(bad_null.status, "uncertain");
+
+        // 5) Bad-case: non-existent module_root must be rejected as uncertain
+        let mut bad_root_spec = spec.clone();
+        bad_root_spec.module_root = format!("{}\\missing-module-root", clean(canon_tmp.clone()));
+        let bad_root = inspect_core_with(
+            &bad_root_spec,
+            |_pids, _ports| panic!("must fail before os_snapshot"),
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(bad_root.status, "uncertain");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

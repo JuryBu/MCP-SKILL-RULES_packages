@@ -312,3 +312,61 @@ test("a discovery that aborts during invocation still has its late rejection obs
   await nextTick();
   assert.equal(transport.endpoints.size, 0);
 });
+
+test("uses COMMUNICATION_CORE_NATIVE_BIN discover-ag when present and falls back cleanly to PowerShell on failure", async context => {
+  const fake = await fixture(context);
+  const prevEnv = process.env.COMMUNICATION_CORE_NATIVE_BIN;
+  context.after(() => {
+    if (prevEnv === undefined) delete process.env.COMMUNICATION_CORE_NATIVE_BIN;
+    else process.env.COMMUNICATION_CORE_NATIVE_BIN = prevEnv;
+  });
+
+  // Point COMMUNICATION_CORE_NATIVE_BIN to an existing .exe (node.exe itself) so lstat passes
+  process.env.COMMUNICATION_CORE_NATIVE_BIN = process.execPath;
+
+  const first = fake.discoverAntigravityProcesses({ executablePath });
+  await nextTick();
+  assert.equal(fake.calls.length, 1);
+  assert.equal(fake.calls[0].file, process.execPath);
+  assert.deepEqual(fake.calls[0].args, ["discover-ag", "--executable-path", executablePath]);
+  fake.calls[0].complete();
+  assert.deepEqual(await first, [candidate]);
+
+  // When native binary fails, it falls back transparently to powershell.exe
+  const second = fake.discoverAntigravityProcesses({ executablePath });
+  await nextTick();
+  assert.equal(fake.calls.length, 2);
+  assert.equal(fake.calls[1].file, process.execPath);
+  fake.calls[1].fail();
+  await nextTick();
+  assert.equal(fake.calls.length, 3);
+  assert.equal(fake.calls[2].file, "powershell.exe");
+  fake.calls[2].complete();
+  assert.deepEqual(await second, [candidate]);
+
+  // Bad-case 1: native returns malformed JSON -> falls back transparently to powershell.exe
+  const third = fake.discoverAntigravityProcesses({ executablePath });
+  await nextTick();
+  assert.equal(fake.calls.length, 4);
+  assert.equal(fake.calls[3].file, process.execPath);
+  fake.calls[3].completeRaw("{not-valid-json");
+  await nextTick();
+  assert.equal(fake.calls.length, 5);
+  assert.equal(fake.calls[4].file, "powershell.exe");
+  fake.calls[4].complete();
+  assert.deepEqual(await third, [candidate]);
+
+  // Bad-case 2: caller aborts while native discovery is failing -> rejects ls_cancelled without invoking powershell.exe
+  const ac = new AbortController();
+  const fourth = assert.rejects(
+    fake.discoverAntigravityProcesses({ executablePath, signal: ac.signal }),
+    { code: "ls_cancelled" },
+  );
+  await nextTick();
+  assert.equal(fake.calls.length, 6);
+  assert.equal(fake.calls[5].file, process.execPath);
+  ac.abort();
+  await fourth;
+  await nextTick();
+  assert.equal(fake.calls.length, 6, "aborted native discovery must never spawn powershell.exe");
+});

@@ -3,3 +3,5 @@ node_modules/
 *.sqlite-shm
 *.sqlite-wal
 runtime/
+bin/*.exe
+

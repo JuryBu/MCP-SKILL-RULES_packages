@@ -8,7 +8,7 @@ import { CoreError, stableStringify } from "../contracts.mjs";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_BUNDLE_TIMEOUT_MS = 30_000;
-const DEFAULT_STDIO_IDLE_CLOSE_MS = 30_000;
+const DEFAULT_STDIO_IDLE_CLOSE_MS = 10_000;
 const MIN_STDIO_IDLE_CLOSE_MS = 50;
 const MAX_STDIO_IDLE_CLOSE_MS = 3_600_000;
 const MIN_TIMEOUT_MS = 100;
@@ -331,7 +331,16 @@ function validateTimeoutMs(value, fallback, name) {
 }
 
 function validateStdioIdleCloseMs(value) {
-  if (value === undefined) return DEFAULT_STDIO_IDLE_CLOSE_MS;
+  if (value === undefined) {
+    const rawEnv = process.env.COMMUNICATION_CORE_NAPCAT_STDIO_IDLE_CLOSE_MS;
+    if (typeof rawEnv === "string" && rawEnv.trim() !== "") {
+      const parsed = Number(rawEnv.trim());
+      if (Number.isSafeInteger(parsed) && (parsed === 0 || (parsed >= MIN_STDIO_IDLE_CLOSE_MS && parsed <= MAX_STDIO_IDLE_CLOSE_MS))) {
+        return parsed;
+      }
+    }
+    return DEFAULT_STDIO_IDLE_CLOSE_MS;
+  }
   if (value === 0) return 0;
   if (!Number.isSafeInteger(value) || value < MIN_STDIO_IDLE_CLOSE_MS || value > MAX_STDIO_IDLE_CLOSE_MS) {
     throw invalidConfig(`stdioIdleCloseMs 必须是 0 或 ${MIN_STDIO_IDLE_CLOSE_MS}..${MAX_STDIO_IDLE_CLOSE_MS} 毫秒的安全整数`);

@@ -1,0 +1,2449 @@
+{
+  "version": 1,
+  "server_name": "communication-core-broker-facade",
+  "server_version": "0.1.0",
+  "instructions": "每次填写真实 caller 的 host 与稳定 conversation_id。唯一匹配登记时可省 machine_id、surface；有多个匹配须补齐。已登记的宿主统一入口无需逐个登记CID；broker未提供可信宿主CID，门面按登记选连接，未鉴别实际宿主来源。目标按端和对话ID寻址，也可用原绑定或已启用的联系人。普通代理发送可省 origin，本人来源需要原授权。发送默认next_model_boundary，能中途插入就插入；仅明确延后时用when_idle。Codex新消息默认hidden，可用message_visibility=visible。QQ来信回原QQ。等待投递或回复与确认处理分开，实际处理后才ACK。结果未知时查原请求ID，保持原dedupe_key，不自动重发。门面只连接原核心，不启动服务。已启用通讯录或交流板的本机入口按传入 caller 操作个人通讯录与交流板，回执原样回显传入对话，不扩大原有跨端授权。QQ 最近内容无需绑定或启用采集；下载使用本调用者在对应窗口取得的 attachment_ref，结果未知先核原请求与目录。普通发送可省 dedupe_key 与 expires_at（同分钟去重、24h 过期）；ack_processing 可只填 caller、message_id、processing，附可选进度 note；合法 in_reply_to 回信可确认原信。",
+  "tools": [
+    {
+      "name": "communication_send_message",
+      "feature": null,
+      "definition": {
+        "name": "communication_send_message",
+        "description": "用真实 caller、收件地址 target 和正文 text 发消息。target 支持明确地址、已有绑定或已启用通讯录中的联系人；普通代理消息可省 origin，由实际入口补齐来源。跨机自动用现役中转，启用云中转时默认先走云，无需传路由参数；发往 QQ 窗口仍走本机 QQ。默认 next_model_boundary 中途送入，when_idle 仅明确延后，Codex 默认 hidden。未知结果沿原 ID 查询，保持原去重键。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "origin": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "description": "普通代理协作填写agent_message；本人消息仅由已授权的渠道入口使用human_message，其它来源类型须已在当前连接授权。"
+                },
+                "channel": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "description": "原始来源渠道，例如codex或antigravity；保留实际来源。"
+                },
+                "source_ref": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "description": "可核对的原来源引用；代理协作通常填写当前真实对话ID。"
+                }
+              },
+              "required": [
+                "kind",
+                "channel",
+                "source_ref"
+              ],
+              "additionalProperties": false
+            },
+            "target": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "machine_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "host": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "surface": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "conversation_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "binding_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "binding_generation": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "machine_id",
+                    "host",
+                    "conversation_id",
+                    "binding_id",
+                    "binding_generation"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "machine_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "host": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "surface": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "conversation_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "host",
+                    "conversation_id"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "contact": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "contact"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "dedupe_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "可选；省略时按来源、目标、回复对象、正文与当前分钟桶自动生成去重键，显式传入须非空。"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 262144
+            },
+            "attachment_refs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "maxItems": 32
+            },
+            "delivery_policy": {
+              "type": "string",
+              "enum": [
+                "next_model_boundary",
+                "when_idle"
+              ],
+              "default": "next_model_boundary",
+              "description": "默认能中途插入就插入，原工具继续；仅明确要求延后或宿主确实只支持空闲时用when_idle"
+            },
+            "message_visibility": {
+              "type": "string",
+              "enum": [
+                "hidden",
+                "visible"
+              ],
+              "description": "仅用于Codex注入，省略时新消息默认hidden；visible保留全部消息气泡"
+            },
+            "reply_required": {
+              "type": "boolean"
+            },
+            "expires_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "可选；省略时默认24小时后过期，显式传入须为有效ISO时间。"
+            },
+            "in_reply_to": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "origin_receipt_binding": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "component": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "resource_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "generation": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    },
+                    "wake_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "notification_id": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 256
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "event_ids": {
+                      "type": "array",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "integer"
+                          }
+                        ]
+                      },
+                      "maxItems": 1000
+                    }
+                  },
+                  "required": [
+                    "component",
+                    "resource_id",
+                    "generation",
+                    "wake_id",
+                    "event_ids"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "verbose_receipt": {
+              "type": "boolean",
+              "description": "传true返回完整长envelope.text，默认超240字返回预览（text_preview/text_length）。"
+            }
+          },
+          "required": [
+            "caller",
+            "target",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      },
+      "multi_recipient_definition": {
+        "name": "communication_send_message",
+        "description": "用真实 caller、收件地址 target 和正文 text 发消息。target 支持明确地址、已有绑定或已启用通讯录中的联系人；普通代理消息可省 origin，由实际入口补齐来源。跨机自动用现役中转，启用云中转时默认先走云，无需传路由参数；发往 QQ 窗口仍走本机 QQ。默认 next_model_boundary 中途送入，when_idle 仅明确延后，Codex 默认 hidden。未知结果沿原 ID 查询，保持原去重键。本机启用群发时，可用 targets 一次注明 1–16 位收件人，与 target 二选一。实际收件对话各有原消息 ID 和处理确认；每次重试保持原去重键与收件人名单。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "origin": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "description": "普通代理协作填写agent_message；本人消息仅由已授权的渠道入口使用human_message，其它来源类型须已在当前连接授权。"
+                },
+                "channel": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "description": "原始来源渠道，例如codex或antigravity；保留实际来源。"
+                },
+                "source_ref": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "description": "可核对的原来源引用；代理协作通常填写当前真实对话ID。"
+                }
+              },
+              "required": [
+                "kind",
+                "channel",
+                "source_ref"
+              ],
+              "additionalProperties": false
+            },
+            "target": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "machine_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "host": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "surface": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "conversation_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "binding_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "binding_generation": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "machine_id",
+                    "host",
+                    "conversation_id",
+                    "binding_id",
+                    "binding_generation"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "machine_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "host": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "surface": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "conversation_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "host",
+                    "conversation_id"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "contact": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "contact"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "dedupe_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "可选；省略时按来源、目标、回复对象、正文与当前分钟桶自动生成去重键，显式传入须非空。"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 262144
+            },
+            "attachment_refs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "maxItems": 32
+            },
+            "delivery_policy": {
+              "type": "string",
+              "enum": [
+                "next_model_boundary",
+                "when_idle"
+              ],
+              "default": "next_model_boundary",
+              "description": "默认能中途插入就插入，原工具继续；仅明确要求延后或宿主确实只支持空闲时用when_idle"
+            },
+            "message_visibility": {
+              "type": "string",
+              "enum": [
+                "hidden",
+                "visible"
+              ],
+              "description": "仅用于Codex注入，省略时新消息默认hidden；visible保留全部消息气泡"
+            },
+            "reply_required": {
+              "type": "boolean"
+            },
+            "expires_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "可选；省略时默认24小时后过期，显式传入须为有效ISO时间。"
+            },
+            "in_reply_to": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "origin_receipt_binding": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "component": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "resource_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "generation": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    },
+                    "wake_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "notification_id": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 256
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "event_ids": {
+                      "type": "array",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "integer"
+                          }
+                        ]
+                      },
+                      "maxItems": 1000
+                    }
+                  },
+                  "required": [
+                    "component",
+                    "resource_id",
+                    "generation",
+                    "wake_id",
+                    "event_ids"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "verbose_receipt": {
+              "type": "boolean",
+              "description": "传true返回完整长envelope.text，默认超240字返回预览（text_preview/text_length）。"
+            },
+            "targets": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "machine_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "host": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "surface": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "conversation_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      },
+                      "binding_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "binding_generation": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": [
+                      "machine_id",
+                      "host",
+                      "conversation_id",
+                      "binding_id",
+                      "binding_generation"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "machine_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "host": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "surface": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "conversation_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "host",
+                      "conversation_id"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "contact": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "contact"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "required": [
+            "caller",
+            "text"
+          ],
+          "additionalProperties": false,
+          "oneOf": [
+            {
+              "required": [
+                "target"
+              ]
+            },
+            {
+              "required": [
+                "targets"
+              ]
+            }
+          ]
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_get_status",
+      "feature": null,
+      "definition": {
+        "name": "communication_get_status",
+        "description": "只读查询宿主在线、目标对话运行与中途投递能力；具体对话另含可取得的模型观察（区分当前配置与最近实际调用）、近期消费活跃度与尾部执行器报错状态。未知明确保留，不从旧回复或本人休息推断状态。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "binding_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "machine_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "surface": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "conversation_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "contact": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "required": [
+            "caller"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_ack_processing",
+      "feature": null,
+      "definition": {
+        "name": "communication_ack_processing",
+        "description": "由接收对话确认指定消息的处理状态（必填：caller、message_id、processing；delivery_id与binding_generation可选，省略时由核心按已鉴权接收方自动解析；可选note附简短进度备注），具体状态由核心校验。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "message_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "delivery_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "binding_generation": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "processing": {
+              "type": "string",
+              "enum": [
+                "processing",
+                "done",
+                "failed"
+              ]
+            },
+            "note": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 560,
+              "description": "可选；进行中或状态流转时的简短进度备注（最多280字符，原始UTF-8不超过1200字节；终态重复确认保持幂等忽略新备注）。"
+            }
+          },
+          "required": [
+            "caller",
+            "message_id",
+            "processing"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_get_message",
+      "feature": null,
+      "definition": {
+        "name": "communication_get_message",
+        "description": "读取当前来源或接收方有权访问的消息、投递状态与后续事件游标。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "message_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "required": [
+            "caller",
+            "message_id"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_wait",
+      "feature": null,
+      "definition": {
+        "name": "communication_wait",
+        "description": "从消息游标之后分页等待事件。单次等待最多45000毫秒，超时或关闭时结束，回复判定由核心执行。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "message_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "after_cursor": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "until": {
+              "type": "string",
+              "enum": [
+                "reply",
+                "delivery",
+                "processing",
+                "any"
+              ]
+            },
+            "wait_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 45000
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          },
+          "required": [
+            "caller",
+            "message_id"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_list_conversations",
+      "feature": null,
+      "definition": {
+        "name": "communication_list_conversations",
+        "description": "默认列获准对话绑定。scope=host 时指定宿主，分页列已授权的对话，单页最多50条；可选机器和入口类型。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "cursor": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "machine_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "surface": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "bindings",
+                "host"
+              ],
+              "default": "bindings"
+            }
+          },
+          "required": [
+            "caller"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_read_recent_snapshot",
+      "feature": null,
+      "definition": {
+        "name": "communication_read_recent_snapshot",
+        "description": "只读扫一眼获准的 Codex、反重力或 WSF 对话。跨机读取须两端单独授权到具体对话；按发言者、时间和实际来源整理近期 Markdown。完整历史与搜索使用 memory-store。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "target": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "machine_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "host": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "surface": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "conversation_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "host",
+                    "conversation_id"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "contact": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "contact"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "last_rounds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5
+            }
+          },
+          "required": [
+            "caller",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_resolve_target",
+      "feature": null,
+      "definition": {
+        "name": "communication_resolve_target",
+        "description": "按宿主端和对话ID解析目标，或兼容旧binding_id。已启用宿主无需逐对话开通；返回身份及投递接线，实际在线状态另查。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "binding_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "machine_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "surface": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "conversation_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "contact": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "required": [
+            "caller"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_read_channel_messages",
+      "feature": null,
+      "definition": {
+        "name": "communication_read_channel_messages",
+        "description": "只读查询已获准QQ窗口的最近消息，包含未@或未引用的普通内容。无需登记采集，不确认原事件；完整宿主历史继续使用原文读取入口。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "channel": {
+              "type": "string",
+              "enum": [
+                "qq"
+              ]
+            },
+            "window_type": {
+              "type": "string",
+              "enum": [
+                "private",
+                "group"
+              ]
+            },
+            "window_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            },
+            "cursor": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          },
+          "required": [
+            "caller",
+            "channel",
+            "window_type",
+            "window_id"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_download_attachment",
+      "feature": null,
+      "definition": {
+        "name": "communication_download_attachment",
+        "description": "下载已从获准QQ窗口最近消息取得的附件引用，核原消息和窗口归属。默认存本任务临时目录，拒绝覆盖；不接受URL或裸文件ID，结果未知不自动重下。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "channel": {
+              "type": "string",
+              "enum": [
+                "qq"
+              ]
+            },
+            "window_type": {
+              "type": "string",
+              "enum": [
+                "private",
+                "group"
+              ]
+            },
+            "window_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "attachment_ref": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "destination_dir": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "retry_failed": {
+              "type": "boolean"
+            },
+            "expected_operation_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "显式重试时填写刚才已确认失败的原operation_id；保留未知操作，不自动建立替代请求。"
+            }
+          },
+          "required": [
+            "caller",
+            "channel",
+            "window_type",
+            "window_id",
+            "attachment_ref"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_manage_channel_binding",
+      "feature": null,
+      "definition": {
+        "name": "communication_manage_channel_binding",
+        "description": "当前对话自行登记、查询或移除QQ及已启用微信聊天窗口对应的模型对话。普通发送无需先建立窗口绑定；更新按原代次核对，保留其它对话归属。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "bind",
+                "get",
+                "list",
+                "remove"
+              ]
+            },
+            "channel": {
+              "type": "string",
+              "enum": [
+                "qq",
+                "wechat"
+              ]
+            },
+            "window_type": {
+              "type": "string",
+              "enum": [
+                "private",
+                "group"
+              ]
+            },
+            "window_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "expected_generation": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "after_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "required": [
+            "caller",
+            "action"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_contacts",
+      "feature": "contacts",
+      "definition": {
+        "name": "communication_contacts",
+        "description": "查本机共有或个人联系人。默认 list 会把归组共有条目折叠为一级分组单元（可用 action=\"get\", contact=\"<分组名>\" 或 action=\"list\", group=\"<分组名>\" 展开，也可传 expand_groups=true 全展开；发信仍可直接按组内成员别名命中）。个人通讯录可保存地址、按原来信存发件人，或用 rename（contact 原名字、alias 新名字）改自己看到的名字，原地址和其他对话不变。回执带本次传入的对话；联系人不变更授权。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "list",
+                "get",
+                "save",
+                "set_note",
+                "rename",
+                "save_sender",
+                "remove"
+              ]
+            },
+            "contact": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "alias": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "target": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "note": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "message_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "include_machine_routes": {
+              "type": "boolean"
+            },
+            "group": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "expand_groups": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "caller",
+            "action"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "name": "communication_board",
+      "feature": "board",
+      "definition": {
+        "name": "communication_board",
+        "description": "按本次传入的本机对话 caller 查看或操作交流板（回执原样回显传入对话）。create 和 list 无需填写 board；其他动作可用个人短代号 {contact} 或板地址 {machine_id,board_id}。delete_archived 会永久移除已归档的板，须提供该次归档版本。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "create",
+                "list",
+                "subscribe",
+                "unsubscribe",
+                "invite",
+                "post",
+                "read",
+                "set_subscription",
+                "query_members",
+                "update_settings",
+                "dissolve",
+                "restore",
+                "delete_archived"
+              ]
+            },
+            "board": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "machine_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "board_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    }
+                  },
+                  "required": [
+                    "board_id"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "contact": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "contact"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "settings": {
+              "type": "object",
+              "properties": {
+                "default_file_sync_machines": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "maxItems": 64
+                },
+                "default_poll_interval_sec": {
+                  "type": "integer",
+                  "minimum": 60,
+                  "maximum": 3600
+                },
+                "auto_archive_days": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3650
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "cursor": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "members": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "machine_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "host": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "surface": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "conversation_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "host",
+                      "conversation_id"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "contact": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "contact"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 768
+                  }
+                ]
+              },
+              "maxItems": 128
+            },
+            "body": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 65536
+            },
+            "mentions": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "machine_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "host": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "surface": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "conversation_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "host",
+                      "conversation_id"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "contact": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "contact"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 768
+                  }
+                ]
+              },
+              "maxItems": 128
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096,
+                    "description": "本机已获准上传目录内的文件"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 480
+                  },
+                  "bundle_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "bundle_label": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 16
+            },
+            "sync_machines": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "maxItems": 64
+            },
+            "client_post_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "after_seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "max_total_chars": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65536
+            },
+            "author_keys": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 768
+              },
+              "maxItems": 128
+            },
+            "delivery_mode": {
+              "type": "string",
+              "enum": [
+                "poll",
+                "event"
+              ]
+            },
+            "filter_mode": {
+              "type": "string",
+              "enum": [
+                "all",
+                "mute",
+                "only"
+              ]
+            },
+            "filter_targets": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "machine_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "host": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "surface": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "conversation_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "host",
+                      "conversation_id"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "contact": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "contact"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 768
+                  }
+                ]
+              },
+              "maxItems": 128
+            },
+            "expected_archive_version": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "expected_state_version": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "caller",
+            "action"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": true
+        }
+      }
+    },
+    {
+      "name": "communication_events",
+      "feature": "events",
+      "definition": {
+        "name": "communication_events",
+        "description": "按本次传入的本机对话 caller 订阅、管理或发射通用钩子事件（回执原样回显传入对话）。支持 github、local_file、local_event、timer 四类源与万能条件/进度阈值匹配；默认即时唤醒并短窗合帧，可按需设 when_idle 持久等到空闲再触发；外部事件正文始终标记为不可信数据。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "type": "object",
+              "properties": {
+                "machine_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "surface": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "conversation_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "host",
+                "conversation_id"
+              ],
+              "additionalProperties": false
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "subscribe",
+                "list",
+                "get",
+                "update",
+                "pause",
+                "resume",
+                "unsubscribe",
+                "pull_now",
+                "emit",
+                "read_events"
+              ]
+            },
+            "subscription_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "alias": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "new_alias": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "note": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "provider": {
+              "type": "string",
+              "enum": [
+                "github",
+                "local_file",
+                "local_event",
+                "timer"
+              ]
+            },
+            "source": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "事件源配置对象（按 provider 填写）：timer={kind:\"cron\",expr:\"*/12 * * * *\",timezone?,title?,summary?,payload?} 或 {kind:\"once\",at:\"ISO8601\",timezone?,title?,summary?,payload?}；github={repo:\"owner/name\",events?,state?,per_page?,auth_profile?}；local_file={path,format?:\"jsonl\"|\"json\"|\"text_lines\"|\"dir_new_files\",encoding?,topic?}；local_event={topic_pattern,allowed_emitters?}"
+            },
+            "match": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "可选万能条件与进度阈值匹配规则"
+            },
+            "targets": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "machine_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "host": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "surface": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "conversation_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "host",
+                      "conversation_id"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "contact": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "contact"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "machine_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "board_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      }
+                    },
+                    "required": [
+                      "board_id"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  }
+                ]
+              },
+              "maxItems": 16
+            },
+            "notify_mode": {
+              "type": "string",
+              "enum": [
+                "instant",
+                "digest",
+                "silent"
+              ]
+            },
+            "delivery_policy": {
+              "type": "string",
+              "enum": [
+                "next_model_boundary",
+                "when_idle"
+              ]
+            },
+            "coalesce_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 60000
+            },
+            "digest_interval_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400000
+            },
+            "misfire_policy": {
+              "type": "string",
+              "enum": [
+                "coalesce_once",
+                "skip"
+              ]
+            },
+            "ttl_ms": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1000,
+                  "maximum": 31536000000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "poll_interval_sec": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483
+            },
+            "dedupe_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 192
+            },
+            "seed_existing": {
+              "type": "boolean"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "active",
+                "paused",
+                "all"
+              ]
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "cursor": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "after_event_uid": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "topic": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "summary": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            },
+            "payload": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "自定义事件结构化数据（不超过 16 KiB）"
+            },
+            "event_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "trace_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "hop_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 16
+            },
+            "occurred_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "caller",
+            "action"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": true
+        }
+      }
+    }
+  ]
+}

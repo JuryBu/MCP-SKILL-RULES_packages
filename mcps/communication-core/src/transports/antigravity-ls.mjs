@@ -1,13 +1,17 @@
 import { execFile } from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { promisify } from "node:util";
-import { join, win32 } from "node:path";
+import { dirname, join, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createLinkedAbortSignal, withLinkedAbortSignal } from "../abort-signal.mjs";
 import { CoreError, requireInteger, requireText } from "../contracts.mjs";
 import { readAntigravityRendererModel } from "../host-model-observation.mjs";
 import { antigravityWorkspaceLabels } from "../antigravity-summary-index.mjs";
 
 const execute = promisify(execFile);
+const PACKAGE_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+const DEFAULT_NATIVE_BIN_PATH = join(PACKAGE_ROOT, "bin", "comm-core.exe");
 const discoveryFlights = new Map();
 const hubKnownHttpPorts = new Map();
 const HUB_KNOWN_PORTS_LIMIT = 32;
@@ -540,6 +544,29 @@ export async function discoverAntigravityProcesses({ signal, executablePath, dae
   }
 }
 
+function resolveNativeDiscoveryBin() {
+  const configured = process.env.COMMUNICATION_CORE_NATIVE_BIN;
+  let candidate;
+  if (configured !== undefined) {
+    const trimmed = configured.trim();
+    if (!trimmed || /^(?:0|false|off|no)$/iu.test(trimmed)) return null;
+    if (!/^[A-Za-z]:[\\/]/u.test(trimmed) || /[\u0000-\u001f\u007f]/u.test(trimmed) || !/\.exe$/iu.test(trimmed)) {
+      return null;
+    }
+    candidate = win32.normalize(trimmed);
+  } else {
+    candidate = DEFAULT_NATIVE_BIN_PATH;
+  }
+  try {
+    const st = lstatSync(candidate);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    if (win32.normalize(realpathSync(candidate)).toLowerCase() !== candidate.toLowerCase()) return null;
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
 async function queryAntigravityProcesses(expected, daemonDir, signal) {
   const executableName = win32.basename(expected);
   const escaped = expected.replaceAll("'", "''");
@@ -548,10 +575,38 @@ async function queryAntigravityProcesses(expected, daemonDir, signal) {
   const script = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $items=@(); $processes=@(Get-CimInstance Win32_Process -Filter "Name='${escapedName}'"); $listening=@(); if($processes.Count){$listening=@(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue)}; foreach($process in $processes){if($process.ExecutablePath -ne '${escaped}'){continue}; $match=[regex]::Match([string]$process.CommandLine,'--csrf_token(?:=|\\s+)([^\\s]+)'); $rawCsrf=if($match.Success){$match.Groups[1].Value.Trim('"')}else{''}; $csrf=if($rawCsrf.Length -gt 0){$rawCsrf}else{$null}; $createdMs=$null; try{if($process.CreationDate){$createdMs=[int64][Math]::Floor(($process.CreationDate.ToUniversalTime()-[datetime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)).TotalMilliseconds)}}catch{$createdMs=$null}; $ports=@($listening | Where-Object OwningProcess -eq $process.ProcessId | Select-Object -ExpandProperty LocalPort -Unique); $hostId=$null; $hostPorts=@(); try{$hostProcess=Get-Process -Id $process.ParentProcessId -ErrorAction SilentlyContinue; if($hostProcess -and $hostProcess.Path -eq '${hostExecutable}'){$hostId=$hostProcess.Id; $hostPorts=@($listening | Where-Object OwningProcess -eq $hostId | Select-Object -ExpandProperty LocalPort -Unique)}}catch{$hostId=$null; $hostPorts=@()}; $items+=[PSCustomObject]@{pid=$process.ProcessId;csrf=$csrf;created_ms=$createdMs;ports=$ports;host_pid=$hostId;host_ports=$hostPorts}}; ConvertTo-Json -InputObject @($items) -Compress -Depth 4`;
   let closed;
   try {
-    const pending = execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { signal, windowsHide: true, timeout: 8000, maxBuffer: 128 * 1024, encoding: "utf8" });
-    if (pending.child) closed = new Promise(resolve => pending.child.once("close", resolve));
-    const { stdout } = await pending;
-    const decoded = JSON.parse(stdout.replace(/^\uFEFF/, "").trim());
+    let decoded;
+    const nativeBin = resolveNativeDiscoveryBin();
+    if (signal?.aborted) throw failure("ls_cancelled");
+    if (nativeBin) {
+      let nativeClosed;
+      try {
+        const nativePending = execute(nativeBin, ["discover-ag", "--executable-path", expected], { signal, windowsHide: true, timeout: 4000, maxBuffer: 128 * 1024, encoding: "utf8" });
+        if (nativePending.child) {
+          nativeClosed = new Promise(resolve => {
+            nativePending.child.once("close", resolve);
+            nativePending.child.once("error", resolve);
+          });
+        }
+        const { stdout: nativeStdout } = await nativePending;
+        const parsedNative = JSON.parse(nativeStdout.replace(/^\uFEFF/, "").trim());
+        if (Array.isArray(parsedNative) && parsedNative.length <= 16) {
+          decoded = parsedNative;
+        }
+      } catch (nativeErr) {
+        if (signal?.aborted || nativeErr?.name === "AbortError") throw failure("ls_cancelled");
+        decoded = undefined;
+      } finally {
+        await nativeClosed;
+      }
+    }
+    if (signal?.aborted) throw failure("ls_cancelled");
+    if (decoded === undefined) {
+      const pending = execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { signal, windowsHide: true, timeout: 8000, maxBuffer: 128 * 1024, encoding: "utf8" });
+      if (pending.child) closed = new Promise(resolve => pending.child.once("close", resolve));
+      const { stdout } = await pending;
+      decoded = JSON.parse(stdout.replace(/^\uFEFF/, "").trim());
+    }
     if (!Array.isArray(decoded) || decoded.length > 16) throw failure();
     const results = [];
     for (const candidate of decoded) {
@@ -586,7 +641,9 @@ async function queryAntigravityProcesses(expected, daemonDir, signal) {
     if (results.length > 8) throw failure();
     return results;
   } catch (error) {
-    if (error instanceof CoreError && error.code === "ls_cancelled") throw error;
+    if ((error instanceof CoreError && error.code === "ls_cancelled") || signal?.aborted || error?.name === "AbortError") {
+      throw failure("ls_cancelled");
+    }
     throw failure("ls_discovery_failed");
   } finally {
     await closed;
