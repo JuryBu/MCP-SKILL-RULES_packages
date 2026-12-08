@@ -32,8 +32,11 @@ const RUNNING_STATUS_SET = new Set(["RUNNING", "CASCADE_RUN_STATUS_RUNNING", "ru
 const ERROR_STATUS_SET = new Set(["ERROR", "CORTEX_STEP_STATUS_ERROR"]);
 const DEFAULT_POST_SEND_CHECK_DELAYS_MS = Object.freeze([50, 150]);
 const DEFAULT_MODEL_RECOVERY_COOLDOWN_MS = 30_000;
+const MODEL_RECOVERY_TIMEOUT_MS = 6_000;
 const MODEL_RECOVERY_LOOKBACK_STEPS = 256;
 const MODEL_RECOVERY_MAX_CONFIG_BYTES = 64 * 1024;
+const MODEL_RECOVERY_GENMETA_PROBE_BYTES = 2 * 1024 * 1024;
+const MODEL_RECOVERY_GENMETA_MAX_PROBES = 18;
 const MODEL_RECOVERY_CACHE_LIMIT = 256;
 export const PLAN_MODEL_RECOVERY_SUFFIX = ":plan-model-recovery";
 export const PLAN_MODEL_RECOVERY_TEXT = "[交流核心自动恢复提示] 因后台临时缺少会话模型配置，紧邻上一条刚送达的交流核心消息未能自动启动执行。现已按本对话原模型配置完成恢复唤醒，请直接处理上一条交流核心消息，无需单独回复本提示。";
@@ -216,33 +219,104 @@ function isValidPlanModelIdentifier(value) {
   return true;
 }
 
+function isPlainObject(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function serializeBoundedCascadeConfig(candidate) {
+  let serialized;
+  try {
+    serialized = JSON.stringify(candidate);
+  } catch {
+    return null;
+  }
+  if (!serialized || Buffer.byteLength(serialized, "utf8") > MODEL_RECOVERY_MAX_CONFIG_BYTES) return null;
+  try {
+    return JSON.parse(serialized);
+  } catch {
+    return null;
+  }
+}
+
 function extractValidCascadeConfig(step) {
   const userInput = step?.userInput;
-  if (!userInput || typeof userInput !== "object" || Array.isArray(userInput)) return null;
+  if (!isPlainObject(userInput)) return null;
   for (const key of ["userConfig", "lastUserConfig"]) {
     const candidate = userInput[key];
-    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
+    if (!isPlainObject(candidate)) continue;
     const planModel = candidate.plannerConfig?.planModel;
     if (!isValidPlanModelIdentifier(planModel)) continue;
     const requestedModel = candidate.plannerConfig?.requestedModel;
     if (requestedModel !== undefined && requestedModel !== null) {
-      if (typeof requestedModel !== "object" || Array.isArray(requestedModel)) continue;
+      if (!isPlainObject(requestedModel)) continue;
       if (requestedModel.model !== undefined && !isValidPlanModelIdentifier(requestedModel.model)) continue;
     }
-    let serialized;
-    try {
-      serialized = JSON.stringify(candidate);
-    } catch {
-      continue;
-    }
-    if (!serialized || Buffer.byteLength(serialized, "utf8") > MODEL_RECOVERY_MAX_CONFIG_BYTES) continue;
-    try {
-      return JSON.parse(serialized);
-    } catch {
-      continue;
-    }
+    const serialized = serializeBoundedCascadeConfig(candidate);
+    if (serialized) return serialized;
   }
   return null;
+}
+
+export function extractCascadeConfigFromGeneratorMetadata(entry) {
+  if (!isPlainObject(entry) || !isPlainObject(entry.plannerConfig)) return null;
+  const rawPlanner = entry.plannerConfig;
+  const planModel = rawPlanner.planModel;
+  if (!isValidPlanModelIdentifier(planModel)) return null;
+  const requestedModel = rawPlanner.requestedModel;
+  if (requestedModel !== undefined && requestedModel !== null) {
+    if (!isPlainObject(requestedModel)) return null;
+    if (requestedModel.model !== undefined && !isValidPlanModelIdentifier(requestedModel.model)) return null;
+  }
+  const chatModelName = entry.chatModel?.model;
+  if (typeof chatModelName === "string" && chatModelName.trim()) {
+    const trimmedChatModel = chatModelName.trim();
+    if (trimmedChatModel.toLowerCase() !== "unknown" && isValidPlanModelIdentifier(trimmedChatModel) && trimmedChatModel !== planModel) {
+      return null;
+    }
+  }
+  const plannerConfig = { planModel };
+  if (requestedModel !== undefined && requestedModel !== null) {
+    plannerConfig.requestedModel = requestedModel;
+  }
+  if (isPlainObject(rawPlanner.declarativeMixinConfig)) {
+    plannerConfig.declarativeMixinConfig = rawPlanner.declarativeMixinConfig;
+  }
+  if (isPlainObject(rawPlanner.customizationDiscoveryConfig)) {
+    const discovery = {};
+    const rawSkills = rawPlanner.customizationDiscoveryConfig.skills;
+    if (isPlainObject(rawSkills) && Array.isArray(rawSkills.builtinSkillNames)) {
+      const names = rawSkills.builtinSkillNames.filter(name => typeof name === "string" && name.length > 0);
+      if (names.length) discovery.skills = { builtinSkillNames: names };
+    }
+    const rawAgents = rawPlanner.customizationDiscoveryConfig.agents;
+    if (isPlainObject(rawAgents) && Array.isArray(rawAgents.builtinAgentNames)) {
+      const names = rawAgents.builtinAgentNames.filter(name => typeof name === "string" && name.length > 0);
+      if (names.length) discovery.agents = { builtinAgentNames: names };
+    }
+    if (Object.keys(discovery).length) plannerConfig.customizationDiscoveryConfig = discovery;
+  }
+  const autoExecutionPolicy = rawPlanner.toolConfig?.runCommand?.autoCommandConfig?.autoExecutionPolicy;
+  if (typeof autoExecutionPolicy === "string" && autoExecutionPolicy.trim()) {
+    plannerConfig.toolConfig = {
+      runCommand: {
+        autoCommandConfig: {
+          autoExecutionPolicy: autoExecutionPolicy.trim(),
+        },
+      },
+    };
+  }
+  if (typeof rawPlanner.useAiCredits === "boolean") plannerConfig.useAiCredits = rawPlanner.useAiCredits;
+  if (typeof rawPlanner.supportsLatexRendering === "boolean") plannerConfig.supportsLatexRendering = rawPlanner.supportsLatexRendering;
+  const candidate = {
+    plannerConfig,
+    ...(plannerConfig.declarativeMixinConfig
+      ? {
+          executorConfig: { useCoreDirect: true },
+          conversationHistoryConfig: {},
+        }
+      : {}),
+  };
+  return serializeBoundedCascadeConfig(candidate);
 }
 
 function unrefSleep(ms, signal) {
@@ -1133,7 +1207,102 @@ export class AntigravityLsTransport {
     this.recoveryCooldowns.set(cacheKey, nowMs);
   }
 
-  async #findRecoverableCascadeConfig(endpoint, cascadeId, trajectoryId, { matchedUserStepIndex, lastUserStepIndex, signal } = {}) {
+  async #findCascadeConfigFromGeneratorMetadata(endpoint, cascadeId, trajectoryId, { prevStepCount = 0, signal } = {}) {
+    if (this.closed || signal?.aborted) return null;
+    const currentEndpoint = this.endpoints.get(cascadeId);
+    if (currentEndpoint && currentEndpoint.trajectory_id !== trajectoryId) return null;
+    const probeMaxBytes = Math.min(this.maxResponseBytes, MODEL_RECOVERY_GENMETA_PROBE_BYTES);
+    const extractFromList = list => {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const entry = list[i];
+        let stepIndex = -1;
+        if (Array.isArray(entry?.stepIndices) && entry.stepIndices.length > 0) {
+          let validIndices = true;
+          let maxIdx = -1;
+          for (const idx of entry.stepIndices) {
+            if (!Number.isSafeInteger(idx) || idx < 0) {
+              validIndices = false;
+              break;
+            }
+            if (idx > maxIdx) maxIdx = idx;
+          }
+          if (!validIndices || (prevStepCount > 0 && maxIdx >= prevStepCount)) continue;
+          stepIndex = maxIdx;
+        }
+        const config = extractCascadeConfigFromGeneratorMetadata(entry);
+        if (config) return { stepIndex, config };
+      }
+      return null;
+    };
+    const probeOffset = async (offset, maxBytes) => {
+      if (this.closed || signal?.aborted) return { kind: "abort" };
+      try {
+        const body = await this.request(
+          endpoint,
+          "GetCascadeTrajectoryGeneratorMetadata",
+          { cascadeId, generatorMetadataOffset: offset },
+          signal,
+          { maxResponseBytes: maxBytes },
+        );
+        if (Array.isArray(body?.generatorMetadata) && body.generatorMetadata.length > 0) {
+          return { kind: "hit", list: body.generatorMetadata };
+        }
+        return { kind: "empty" };
+      } catch (error) {
+        if (error?.code === "ls_cancelled" || this.closed || signal?.aborted) return { kind: "abort" };
+        if (error?.code === "ls_response_too_large") return { kind: "too_large" };
+        return { kind: "error" };
+      }
+    };
+
+    let probes = 0;
+    let lo = 0;
+    let hi = null;
+    if (prevStepCount <= 32) {
+      const first = await probeOffset(0, probeMaxBytes);
+      probes += 1;
+      if (first.kind === "hit") return extractFromList(first.list);
+      if (first.kind !== "too_large") return null;
+      lo = 1;
+    }
+
+    const maxUpper = Math.max(prevStepCount + 16, 1_000_000);
+    let cursor = Math.max(lo, Math.max(1, Math.floor(prevStepCount / 4)));
+    while (hi === null && probes < MODEL_RECOVERY_GENMETA_MAX_PROBES) {
+      const result = await probeOffset(cursor, probeMaxBytes);
+      probes += 1;
+      if (result.kind === "hit") return extractFromList(result.list);
+      if (result.kind === "abort" || result.kind === "error") return null;
+      if (result.kind === "empty") {
+        hi = cursor;
+        break;
+      }
+      lo = cursor + 1;
+      if (cursor >= maxUpper) break;
+      cursor = Math.min(maxUpper, Math.max(lo, cursor * 2));
+    }
+
+    while (hi !== null && lo < hi && probes < MODEL_RECOVERY_GENMETA_MAX_PROBES) {
+      const mid = Math.floor((lo + hi) / 2);
+      const result = await probeOffset(mid, probeMaxBytes);
+      probes += 1;
+      if (result.kind === "hit") return extractFromList(result.list);
+      if (result.kind === "abort" || result.kind === "error") return null;
+      if (result.kind === "empty") {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+
+    if (hi !== null && hi > 0 && lo >= hi && this.maxResponseBytes > probeMaxBytes && probes < MODEL_RECOVERY_GENMETA_MAX_PROBES) {
+      const lastTry = await probeOffset(hi - 1, Math.min(this.maxResponseBytes, 4 * 1024 * 1024));
+      if (lastTry.kind === "hit") return extractFromList(lastTry.list);
+    }
+    return null;
+  }
+
+  async #findRecoverableCascadeConfig(endpoint, cascadeId, trajectoryId, { matchedUserStepIndex, lastUserStepIndex, prevStepCount = 0, signal } = {}) {
     const cacheKey = `${cascadeId}\0${trajectoryId}`;
     const upperBound = Number.isSafeInteger(matchedUserStepIndex) && matchedUserStepIndex > 0 ? matchedUserStepIndex : 0;
     let foundStepIndex = -1;
@@ -1169,7 +1338,7 @@ export class AntigravityLsTransport {
         );
       } catch (error) {
         if (error?.code === "ls_cancelled" || this.closed || signal?.aborted) return null;
-        // 真实 LS 无 limit 参数，前翻过远撞响应用尽时停止继续前翻，回退同轨迹缓存
+        // 真实 LS 无 limit 参数，前翻过远撞响应用尽时停止继续前翻，回退同轨迹缓存或生成器元数据
         break;
       }
       if (!Array.isArray(body?.steps) || !body.steps.length) continue;
@@ -1194,7 +1363,18 @@ export class AntigravityLsTransport {
     if (cached && (!foundConfig || cached.stepIndex > foundStepIndex)) {
       return structuredClone(cached.config);
     }
-    return foundConfig;
+    if (foundConfig) return foundConfig;
+    // 兜底：长对话最近 256 步 USER_INPUT 均丢去 userConfig/lastUserConfig 且冷启动无缓存时，
+    // 按 generatorMetadataOffset 有界二分提取同轨迹最近一次真实执行的 plannerConfig（零改模）
+    const fromGenMeta = await this.#findCascadeConfigFromGeneratorMetadata(endpoint, cascadeId, trajectoryId, {
+      prevStepCount: upperBound > 0 ? upperBound : prevStepCount,
+      signal,
+    });
+    if (fromGenMeta?.config) {
+      this.#rememberCascadeConfig(cacheKey, Math.max(0, fromGenMeta.stepIndex), fromGenMeta.config);
+      return structuredClone(fromGenMeta.config);
+    }
+    return null;
   }
 
   schedulePlanModelRecoveryIfNeeded(target, { deliveryId, description } = {}) {
@@ -1229,7 +1409,7 @@ export class AntigravityLsTransport {
     const probeOffsets = prevStepCount > 0 ? [prevStepCount, Math.max(0, prevStepCount - 2)] : [0];
     const linked = createLinkedAbortSignal({
       signals: [this.closeController.signal, signal],
-      timeoutMs: Math.min(this.timeoutMs, 2500),
+      timeoutMs: Math.min(this.timeoutMs, MODEL_RECOVERY_TIMEOUT_MS),
     });
     const opSignal = linked.signal;
     try {
@@ -1244,6 +1424,7 @@ export class AntigravityLsTransport {
         let body = null;
         let usedOffset = probeOffsets[0];
         let userPos = -1;
+        let atPrevBody = null;
         for (const candidateOffset of probeOffsets) {
           if (this.closed || opSignal.aborted) return { recovered: false, reason: "aborted" };
           let fetched;
@@ -1261,6 +1442,9 @@ export class AntigravityLsTransport {
           }
           anyProbeSucceeded = true;
           if (!Array.isArray(fetched?.steps)) continue;
+          if (candidateOffset === prevStepCount && atPrevBody === null) {
+            atPrevBody = fetched;
+          }
           let pos = -1;
           for (let i = fetched.steps.length - 1; i >= 0; i -= 1) {
             const step = fetched.steps[i];
@@ -1277,25 +1461,68 @@ export class AntigravityLsTransport {
           userPos = pos;
           if (userPos !== -1) break;
         }
-        if (!body || !Array.isArray(body.steps)) continue;
-        if (userPos === -1) continue;
-        const nextStep = body.steps[userPos + 1];
-        if (!nextStep) continue;
-        const nextIdentity = nextStep.metadata?.sourceTrajectoryStepInfo;
-        if (nextIdentity && (nextIdentity.cascadeId !== cascadeId || nextIdentity.trajectoryId !== trajectoryId)) {
-          return { recovered: false, reason: "identity_mismatch" };
-        }
-        const classified = classifyAntigravityErrorStep(nextStep);
-        if (classified?.code === "plan_model_not_specified") {
-          // 防覆盖用户刚手动切模继续：若报错步之后已出现任何非错误步（新输入/新回复/新工具），立即放弃补发旧配置
-          const trailingSteps = body.steps.slice(userPos + 2);
-          if (trailingSteps.some(step => step && typeof step === "object" && !isErrorStep(step) && !ERROR_STATUS_SET.has(step.status))) {
-            return { recovered: false, reason: "already_progressed" };
+        if (userPos !== -1 && body && Array.isArray(body.steps)) {
+          const nextStep = body.steps[userPos + 1];
+          if (!nextStep) continue;
+          const nextIdentity = nextStep.metadata?.sourceTrajectoryStepInfo;
+          if (nextIdentity && (nextIdentity.cascadeId !== cascadeId || nextIdentity.trajectoryId !== trajectoryId)) {
+            return { recovered: false, reason: "identity_mismatch" };
           }
-          hitPlanModelError = true;
-          break;
+          const classified = classifyAntigravityErrorStep(nextStep);
+          if (classified?.code === "plan_model_not_specified") {
+            // 防覆盖用户刚手动切模继续：若报错步之后已出现任何非错误步（新输入/新回复/新工具），立即放弃补发旧配置
+            const trailingSteps = body.steps.slice(userPos + 2);
+            if (trailingSteps.some(step => step && typeof step === "object" && !isErrorStep(step) && !ERROR_STATUS_SET.has(step.status))) {
+              return { recovered: false, reason: "already_progressed" };
+            }
+            hitPlanModelError = true;
+            break;
+          }
+          return { recovered: false, reason: classified ? `other_error:${classified.code}` : "executor_started", probe_offset: usedOffset };
         }
-        return { recovered: false, reason: classified ? `other_error:${classified.code}` : "executor_started", probe_offset: usedOffset };
+        // 兼容 Antigravity 2.38+ 裸报错形态：缺失模型配置时 SendUserCascadeMessage 返 HTTP 200 后
+        // 在 preInvocationHooks(message_delivery) 写入 USER_INPUT 前即失败，仅在 stepIndex >= prevStepCount 追加裸 ERROR_MESSAGE
+        if (atPrevBody && Array.isArray(atPrevBody.steps) && atPrevBody.steps.length > 0) {
+          const newSteps = [];
+          for (let i = 0; i < atPrevBody.steps.length; i += 1) {
+            const step = atPrevBody.steps[i];
+            const identity = step?.metadata?.sourceTrajectoryStepInfo;
+            if (identity && (identity.cascadeId !== cascadeId || identity.trajectoryId !== trajectoryId)) {
+              return { recovered: false, reason: "identity_mismatch" };
+            }
+            const stepIdx = Number.isSafeInteger(identity?.stepIndex) ? identity.stepIndex : prevStepCount + i;
+            if (stepIdx < prevStepCount) continue;
+            newSteps.push({ step, stepIdx });
+          }
+          if (!newSteps.length) continue;
+          let barePlanModelPos = -1;
+          let firstOtherErrorCode = null;
+          for (let i = 0; i < newSteps.length; i += 1) {
+            const classified = classifyAntigravityErrorStep(newSteps[i].step);
+            if (classified?.code === "plan_model_not_specified") {
+              if (barePlanModelPos === -1) barePlanModelPos = i;
+            } else if (classified && !firstOtherErrorCode) {
+              firstOtherErrorCode = classified.code;
+            }
+          }
+          if (barePlanModelPos !== -1) {
+            const afterBareError = newSteps.slice(barePlanModelPos + 1);
+            if (afterBareError.some(({ step }) => step && typeof step === "object" && !isErrorStep(step) && !ERROR_STATUS_SET.has(step.status))) {
+              return { recovered: false, reason: "already_progressed" };
+            }
+            const beforeBareError = newSteps.slice(0, barePlanModelPos);
+            if (beforeBareError.some(({ step }) => step && typeof step === "object" && !isErrorStep(step) && !ERROR_STATUS_SET.has(step.status))) {
+              continue;
+            }
+            matchedUserStepIndex = newSteps[barePlanModelPos].stepIdx;
+            hitPlanModelError = true;
+            break;
+          }
+          const allErrors = newSteps.every(({ step }) => isErrorStep(step) || ERROR_STATUS_SET.has(step?.status));
+          if (allErrors && firstOtherErrorCode) {
+            return { recovered: false, reason: `other_error:${firstOtherErrorCode}`, probe_offset: prevStepCount };
+          }
+        }
       }
       if (!anyProbeSucceeded) return { recovered: false, reason: "probe_failed" };
       if (!hitPlanModelError) return { recovered: false, reason: "no_plan_model_error" };
@@ -1319,6 +1546,7 @@ export class AntigravityLsTransport {
         const recoveredConfig = await this.#findRecoverableCascadeConfig(endpoint, cascadeId, trajectoryId, {
           matchedUserStepIndex,
           lastUserStepIndex: lastUserStepIdx,
+          prevStepCount,
           signal: opSignal,
         });
         if (!recoveredConfig || this.closed || opSignal.aborted) {
