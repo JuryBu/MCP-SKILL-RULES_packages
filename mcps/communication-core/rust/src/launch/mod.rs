@@ -54,12 +54,49 @@ pub struct LauncherSpec {
     pub endpoint_file: String,
     pub user_sid: String,
     #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub deployment_file: Option<String>,
+    #[serde(default)]
     pub node_options: Option<Vec<String>>,
     #[serde(default)]
     pub readiness_timeout_ms: Option<u64>,
 }
 
+fn is_comm_core_binary_path(raw: &str) -> bool {
+    let norm = normalize_win_path(raw);
+    let file_name = norm.rsplit('\\').next().unwrap_or("");
+    file_name == "comm-core.exe" || file_name == "comm-core"
+}
+
+fn is_node_binary_path(raw: &str) -> bool {
+    let norm = normalize_win_path(raw);
+    let file_name = norm.rsplit('\\').next().unwrap_or("");
+    file_name == "node.exe" || file_name == "node"
+}
+
 impl LauncherSpec {
+    pub fn is_rust_serve(&self) -> bool {
+        if self.mode.as_deref() == Some("rust_serve") {
+            return true;
+        }
+        is_comm_core_binary_path(&self.entry)
+    }
+
+    /// Unified executable check for rust_serve mode:
+    /// requires `normalize_win_path(node) == normalize_win_path(entry)` or a `comm-core` binary,
+    /// and strictly rejects `node.exe` so `node.exe serve ...` can never be spawned or matched.
+    pub fn validate_rust_serve_executable(&self) -> bool {
+        if !self.is_rust_serve() {
+            return true;
+        }
+        if is_node_binary_path(&self.node) {
+            return false;
+        }
+        normalize_win_path(&self.node) == normalize_win_path(&self.entry)
+            || is_comm_core_binary_path(&self.node)
+    }
+
     pub fn effective_node_options(&self) -> Vec<String> {
         match &self.node_options {
             Some(opts) => opts.clone(),
@@ -324,40 +361,58 @@ pub fn matches_command(command: &str, spec: &LauncherSpec) -> bool {
     let Ok(words) = command_words(command) else {
         return false;
     };
-    let options = spec.effective_node_options();
-    let option_count = if words.get(1).is_some_and(|w| w.starts_with("--")) {
-        options.len()
-    } else {
-        0
-    };
-    if option_count > 0 {
-        for (idx, opt) in options.iter().enumerate() {
-            if words.get(idx + 1).map(String::as_str) != Some(opt.as_str()) {
-                return false;
-            }
-        }
-    }
-    let Some(entry) = words.get(1 + option_count) else {
-        return false;
-    };
-    let expected_entry_key = normalize_win_path(&spec.entry);
-    let entry_matches = if entry.contains(':') {
-        normalize_win_path(entry) == expected_entry_key
-    } else {
-        let lower = entry.to_ascii_lowercase();
-        lower == "scripts/live-service.mjs" || lower == r"scripts\live-service.mjs"
-    };
-    if !entry_matches {
-        return false;
-    }
-
     let mut fields: HashMap<&str, String> = HashMap::from([
         ("--config", normalize_win_path(&spec.config_path)),
         ("--state-dir", normalize_win_path(&spec.state_dir)),
         ("--endpoint-file", normalize_win_path(&spec.endpoint_file)),
     ]);
+    if let Some(ref dep) = spec.deployment_file {
+        if !dep.trim().is_empty() {
+            fields.insert("--deployment", normalize_win_path(dep));
+        }
+    }
+    let mut pos = if spec.is_rust_serve() {
+        if !spec.validate_rust_serve_executable() {
+            return false;
+        }
+        if words.first().is_some_and(|w| is_node_binary_path(w)) {
+            return false;
+        }
+        if words.get(1).map(String::as_str) != Some("serve") {
+            return false;
+        }
+        2
+    } else {
+        let options = spec.effective_node_options();
+        let option_count = if words.get(1).is_some_and(|w| w.starts_with("--")) {
+            options.len()
+        } else {
+            0
+        };
+        if option_count > 0 {
+            for (idx, opt) in options.iter().enumerate() {
+                if words.get(idx + 1).map(String::as_str) != Some(opt.as_str()) {
+                    return false;
+                }
+            }
+        }
+        let Some(entry) = words.get(1 + option_count) else {
+            return false;
+        };
+        let expected_entry_key = normalize_win_path(&spec.entry);
+        let entry_matches = if entry.contains(':') {
+            normalize_win_path(entry) == expected_entry_key
+        } else {
+            let lower = entry.to_ascii_lowercase();
+            lower == "scripts/live-service.mjs" || lower == r"scripts\live-service.mjs"
+        };
+        if !entry_matches {
+            return false;
+        }
+        2 + option_count
+    };
+
     let mut recovery = false;
-    let mut pos = 2 + option_count;
     while pos < words.len() {
         let opt = words[pos].as_str();
         if opt == "--recover-terminated" && !recovery {
@@ -383,12 +438,27 @@ pub fn matches_command(command: &str, spec: &LauncherSpec) -> bool {
     fields.is_empty()
 }
 
+fn resolve_tcp_probe_addr(port: u16, host: &str) -> Option<SocketAddr> {
+    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(SocketAddr::new(ip, port));
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return Some(SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        ));
+    }
+    format!("{host}:{port}").parse().ok()
+}
+
 pub fn native_tcp_state(port: u16, host: &str) -> TcpPortState {
-    let addr: SocketAddr = match format!("{host}:{port}").parse() {
-        Ok(a) => a,
-        Err(_) => return TcpPortState::Unknown,
+    let Some(addr) = resolve_tcp_probe_addr(port, host) else {
+        return TcpPortState::Unknown;
     };
-    match TcpStream::connect_timeout(&addr, Duration::from_millis(750)) {
+    // Windows loopback SYN retry takes ~1-2s before delivering WSAECONNREFUSED on a closed port,
+    // while listening ports connect in <1ms; 2500ms guarantees deterministic Closed vs Listening!
+    match TcpStream::connect_timeout(&addr, Duration::from_millis(2500)) {
         Ok(stream) => {
             drop(stream);
             TcpPortState::Listening
@@ -420,7 +490,7 @@ pub fn native_os_snapshot(pids: &[u32], ports: &[u16]) -> Result<OsSnapshot, Str
     let listeners = if port_set.is_empty() {
         Vec::new()
     } else {
-        win32::list_tcp_listeners()
+        win32::try_list_tcp_listeners()?
             .into_iter()
             .filter(|l| port_set.contains(&l.port))
             .map(|l| OsListenerInfo {
@@ -504,6 +574,19 @@ where
         || !is_dir(&spec.state_dir)
     {
         return uncertain("scope-or-record-unreadable", None);
+    }
+    if !spec.validate_rust_serve_executable() {
+        return uncertain("rust-serve-executable-mismatch", None);
+    }
+    if let Some(ref dep) = spec.deployment_file {
+        if !dep.trim().is_empty() {
+            let Ok(canon) = canonical_like_js(Path::new(dep)) else {
+                return uncertain("scope-or-record-unreadable", None);
+            };
+            if path_key(&canon) != normalize_win_path(dep) || !is_file(dep) {
+                return uncertain("scope-or-record-unreadable", None);
+            }
+        }
     }
 
     let endpoint_path = PathBuf::from(&spec.endpoint_file);
@@ -900,7 +983,29 @@ fn bind_child_to_kill_on_close_job(pid: u32) -> Option<win32::OwnedHandle> {
     Some(job)
 }
 
-async fn wait_child_or_shutdown_signal(child: &mut tokio::process::Child) -> i32 {
+async fn graceful_stop_child(child: &mut tokio::process::Child, rust_serve: bool) {
+    if rust_serve {
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(b"shutdown\n").await;
+            let _ = stdin.flush().await;
+            drop(stdin);
+            if tokio::time::timeout(Duration::from_secs(8), child.wait())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+async fn wait_child_or_shutdown_signal(
+    child: &mut tokio::process::Child,
+    rust_serve: bool,
+) -> i32 {
     #[cfg(windows)]
     {
         use tokio::signal::windows;
@@ -950,23 +1055,19 @@ async fn wait_child_or_shutdown_signal(child: &mut tokio::process::Child) -> i32
                 }
             }
             _ = recv_opt(&mut ctrl_c) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                graceful_stop_child(child, rust_serve).await;
                 0
             }
             _ = recv_break(&mut ctrl_break) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                graceful_stop_child(child, rust_serve).await;
                 0
             }
             _ = recv_close(&mut ctrl_close) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                graceful_stop_child(child, rust_serve).await;
                 0
             }
             _ = recv_shutdown(&mut ctrl_shutdown) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                graceful_stop_child(child, rust_serve).await;
                 0
             }
         }
@@ -981,8 +1082,7 @@ async fn wait_child_or_shutdown_signal(child: &mut tokio::process::Child) -> i32
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                graceful_stop_child(child, rust_serve).await;
                 0
             }
         }
@@ -993,6 +1093,24 @@ fn append_diagnostic_line(path: &Path, json_line: &str) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{json_line}");
     }
+}
+
+fn read_stderr_tail(stderr_tail: &Arc<Mutex<String>>) -> String {
+    stderr_tail
+        .lock()
+        .map(|g| {
+            let trimmed = g.trim();
+            if trimmed.len() > 1500 {
+                let mut cut = trimmed.len() - 1500;
+                while cut < trimmed.len() && !trimmed.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                trimmed[cut..].to_string()
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .unwrap_or_default()
 }
 
 pub async fn run(args: LaunchArgs) -> i32 {
@@ -1052,20 +1170,43 @@ pub async fn run(args: LaunchArgs) -> i32 {
         return if ok { 0 } else { 3 };
     }
 
-    let mut cmd = Command::new(&spec.node);
-    for opt in spec.effective_node_options() {
-        cmd.arg(opt);
+    let rust_serve = spec.is_rust_serve();
+    if rust_serve && !spec.validate_rust_serve_executable() {
+        let receipt = LaunchReceipt {
+            at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            mode: mode.to_string(),
+            inspection: uncertain("rust-serve-executable-mismatch", None),
+            started: false,
+            readiness_timed_out: false,
+        };
+        let line = serde_json::to_string(&receipt).unwrap_or_default();
+        println!("{line}");
+        append_diagnostic_line(&diag_log, &line);
+        return 3;
     }
-    cmd.arg(&spec.entry)
-        .arg("--config")
+    let mut cmd = Command::new(&spec.node);
+    if rust_serve {
+        cmd.arg("serve");
+    } else {
+        for opt in spec.effective_node_options() {
+            cmd.arg(opt);
+        }
+        cmd.arg(&spec.entry);
+    }
+    cmd.arg("--config")
         .arg(&spec.config_path)
         .arg("--state-dir")
         .arg(&spec.state_dir)
         .arg("--endpoint-file")
-        .arg(&spec.endpoint_file)
-        .arg("--recover-terminated")
+        .arg(&spec.endpoint_file);
+    if let Some(ref dep) = spec.deployment_file {
+        if !dep.trim().is_empty() {
+            cmd.arg("--deployment").arg(dep);
+        }
+    }
+    cmd.arg("--recover-terminated")
         .current_dir(&spec.module_root)
-        .stdin(Stdio::null())
+        .stdin(if rust_serve { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -1189,31 +1330,33 @@ pub async fn run(args: LaunchArgs) -> i32 {
     println!("{receipt_line}");
     append_diagnostic_line(&diag_log, &receipt_line);
 
+    if (readiness_timed_out || inspection.status != "running") && exited_early.is_none() {
+        graceful_stop_child(&mut child, rust_serve).await;
+        let tail = read_stderr_tail(&stderr_tail);
+        let abort_rec = serde_json::json!({
+            "at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            "mode": "--readiness-abort",
+            "pid": child_pid,
+            "readiness_timed_out": readiness_timed_out,
+            "inspection_status": inspection.status,
+            "inspection_reason": inspection.reason,
+            "stderr_tail": tail,
+        });
+        append_diagnostic_line(&diag_log, &abort_rec.to_string());
+        return 3;
+    }
+
     let mut exit_code = if inspection.status == "running" { 0 } else { 3 };
 
     let child_exit_code = if let Some(code) = exited_early {
         code
     } else {
-        wait_child_or_shutdown_signal(&mut child).await
+        wait_child_or_shutdown_signal(&mut child, rust_serve).await
     };
 
     if child_exit_code != 0 {
         exit_code = child_exit_code;
-        let tail = stderr_tail
-            .lock()
-            .map(|g| {
-                let trimmed = g.trim();
-                if trimmed.len() > 1500 {
-                    let mut cut = trimmed.len() - 1500;
-                    while cut < trimmed.len() && !trimmed.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    trimmed[cut..].to_string()
-                } else {
-                    trimmed.to_string()
-                }
-            })
-            .unwrap_or_default();
+        let tail = read_stderr_tail(&stderr_tail);
         let exit_rec = serde_json::json!({
             "at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
             "mode": "--child-exit",
@@ -1279,6 +1422,8 @@ mod tests {
             state_dir: clean(canon_tmp.join("state")),
             endpoint_file: clean(canon_tmp.join("endpoint.json")),
             user_sid: "S-1-5-21-1000".to_string(),
+            mode: None,
+            deployment_file: None,
             node_options: None,
             readiness_timeout_ms: Some(5_000),
         };
@@ -1413,6 +1558,83 @@ mod tests {
         );
         assert_eq!(bad_root.status, "uncertain");
 
+        // 6) Rust serve mode command matching & deployment_file verification
+        let dep = tmp.join("deploy.json");
+        fs::write(&dep, b"{}").unwrap();
+        let exe = tmp.join("comm-core.exe");
+        fs::write(&exe, b"fake").unwrap();
+        let rust_spec = LauncherSpec {
+            node: clean(canon_tmp.join("comm-core.exe")),
+            module_root: clean(canon_tmp.clone()),
+            entry: clean(canon_tmp.join("comm-core.exe")),
+            config_path: clean(canon_tmp.join("cfg.json")),
+            state_dir: clean(canon_tmp.join("state")),
+            endpoint_file: clean(canon_tmp.join("endpoint.json")),
+            user_sid: "S-1-5-21-1000".to_string(),
+            mode: Some("rust_serve".to_string()),
+            deployment_file: Some(clean(canon_tmp.join("deploy.json"))),
+            node_options: None,
+            readiness_timeout_ms: Some(5_000),
+        };
+        assert!(rust_spec.is_rust_serve());
+        let rust_cmd = format!(
+            "\"{}\" serve --config \"{}\" --state-dir \"{}\" --endpoint-file \"{}\" --deployment \"{}\" --recover-terminated",
+            rust_spec.node,
+            rust_spec.config_path,
+            rust_spec.state_dir,
+            rust_spec.endpoint_file,
+            rust_spec.deployment_file.as_ref().unwrap(),
+        );
+        assert!(matches_command(&rust_cmd, &rust_spec));
+        let bad_rust_cmd = format!(
+            "\"{}\" facade --config \"{}\" --state-dir \"{}\" --endpoint-file \"{}\"",
+            rust_spec.node, rust_spec.config_path, rust_spec.state_dir, rust_spec.endpoint_file,
+        );
+        assert!(!matches_command(&bad_rust_cmd, &rust_spec));
+
+        // 7) Bad-case: rust_serve with node.exe must be rejected (never allow `node.exe serve ...`)
+        let mut mismatched_rust_spec = rust_spec.clone();
+        mismatched_rust_spec.node = clean(canon_tmp.join("node.exe"));
+        assert!(mismatched_rust_spec.is_rust_serve());
+        assert!(!mismatched_rust_spec.validate_rust_serve_executable());
+        let bad_node_serve_cmd = format!(
+            "\"{}\" serve --config \"{}\" --state-dir \"{}\" --endpoint-file \"{}\" --deployment \"{}\"",
+            mismatched_rust_spec.node,
+            mismatched_rust_spec.config_path,
+            mismatched_rust_spec.state_dir,
+            mismatched_rust_spec.endpoint_file,
+            mismatched_rust_spec.deployment_file.as_ref().unwrap(),
+        );
+        assert!(!matches_command(&bad_node_serve_cmd, &mismatched_rust_spec));
+        let bad_rust_inspect = inspect_core_with(
+            &mismatched_rust_spec,
+            |_pids, _ports| panic!("must fail before os_snapshot"),
+            |_port, _host| TcpPortState::Closed,
+        );
+        assert_eq!(bad_rust_inspect.status, "uncertain");
+        assert_eq!(bad_rust_inspect.reason, "rust-serve-executable-mismatch");
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn native_tcp_state_handles_ipv6_loopback_without_bracket_error() {
+        assert_eq!(
+            resolve_tcp_probe_addr(8080, "::1"),
+            Some("[::1]:8080".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_tcp_probe_addr(8080, "[::1]"),
+            Some("[::1]:8080".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_tcp_probe_addr(8080, "localhost"),
+            Some("127.0.0.1:8080".parse().unwrap())
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(native_tcp_state(port, "127.0.0.1"), TcpPortState::Listening);
+        drop(listener);
+        assert_eq!(native_tcp_state(port, "127.0.0.1"), TcpPortState::Closed);
     }
 }

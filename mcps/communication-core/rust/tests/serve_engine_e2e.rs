@@ -1,0 +1,1032 @@
+//! End-to-end integration tests for Phase 2 M5 `CoreEngine` + `RunningMcpHttpServer` + `CoreStore`.
+//! Exercises all core MCP tools over live HTTP JSON-RPC, graceful Markdown error formatting,
+//! malformed UUID guards, lock-free `communication_wait` wakeup, nested address book groups,
+//! board file uploads, event `when_idle` / anti-loop / `[EXTERNAL_EVENT]` delivery, and
+//! production cold-snapshot compatibility.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use comm_core::serve::config::{
+    BoardsDeploymentConfig, DeploymentConfig, EventsDeploymentConfig, IdentityConfig,
+    ServiceConfig,
+};
+use comm_core::serve::engine::{CoreEngine, EngineToolAdapter};
+use comm_core::serve::http::RunningMcpHttpServer;
+use comm_core::serve::store::CoreStore;
+use http::{header, Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use serde_json::{json, Value};
+
+const TEST_TOKEN: &str = "test_token_m5_engine_e2e_0123456789";
+
+async fn mcp_call(url: &str, method: &str, params: Value) -> Value {
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(0)
+        .build_http();
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(url)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header("x-communication-core-shared-facade", "1")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&raw).unwrap()
+}
+
+async fn call_tool(url: &str, name: &str, args: Value) -> Value {
+    let resp = mcp_call(
+        url,
+        "tools/call",
+        json!({ "name": name, "arguments": args }),
+    )
+    .await;
+    resp["result"].clone()
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "comm-core-m5-e2e-{}-{}-{}",
+        label,
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn exercises_full_14_tool_engine_over_http_with_graceful_errors_and_wait_wakeup() {
+    let root = temp_dir("full");
+    let state_dir = root.join("actor-state");
+    let upload_root = root.join("uploads");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&upload_root).unwrap();
+
+    // Create sample upload file
+    let sample_upload = upload_root.join("note.txt");
+    fs::write(&sample_upload, b"hello phase2 board file").unwrap();
+
+    // Shared address book with 2-level nested groups
+    let ab_path = root.join("address-book.json");
+    fs::write(
+        &ab_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "machine_id": "development",
+            "groups": [
+                { "name": "本机维护对话", "description": "一级分组" },
+                { "name": "MCP维护对话", "parent": "本机维护对话", "description": "二级子分组" }
+            ],
+            "entries": [
+                {
+                    "id": "codex-partner",
+                    "alias": "测试Codex搭档",
+                    "group": "本机维护对话",
+                    "target": {
+                        "machine_id": "development",
+                        "host": "codex",
+                        "surface": "desktop",
+                        "conversation_id": "22222222-3333-4444-5555-666666666666"
+                    }
+                },
+                {
+                    "id": "sandbox-mcp",
+                    "alias": "Sandbox维护",
+                    "group": "MCP维护对话",
+                    "target": {
+                        "machine_id": "development",
+                        "host": "antigravity",
+                        "surface": "desktop",
+                        "conversation_id": "11111111-2222-3333-4444-555555555555"
+                    }
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cfg: ServiceConfig = serde_json::from_value(json!({
+        "local_machine_id": "development",
+        "address_book_file": ab_path.to_string_lossy(),
+        "multi_recipient_enabled": true,
+        "adapter_mode": "mock",
+        "host": "127.0.0.1",
+        "port": 0,
+        "delivery_timeout_ms": 5000,
+        "principals": [
+            {
+                "id": "authorized-antigravity-host",
+                "token": TEST_TOKEN,
+                "identity": {
+                    "machine_id": "development",
+                    "host": "antigravity",
+                    "surface": "desktop",
+                    "conversation_id": "*"
+                },
+                "caller_scope": {
+                    "machine_id": "development",
+                    "host": "antigravity",
+                    "surface": "desktop"
+                },
+                "allowed_targets": [],
+                "allowed_target_scopes": [
+                    { "machine_id": "development", "host": "antigravity", "surface": "desktop" },
+                    { "machine_id": "development", "host": "codex", "surface": "desktop" }
+                ],
+                "origin_kinds": ["agent_message"]
+            }
+        ],
+        "targets": [],
+        "conversation_routes": [
+            {
+                "machine_id": "development",
+                "host": "antigravity",
+                "surface": "desktop",
+                "adapter_id": "antigravity-ls",
+                "capabilities": { "next_model_boundary": true, "when_idle": true }
+            },
+            {
+                "machine_id": "development",
+                "host": "codex",
+                "surface": "desktop",
+                "adapter_id": "codex-local-control",
+                "capabilities": { "next_model_boundary": true, "when_idle": true }
+            }
+        ]
+    }))
+    .unwrap();
+
+    let deployment = DeploymentConfig {
+        boards: Some(BoardsDeploymentConfig {
+            enabled: true,
+            principal_ids: vec!["authorized-antigravity-host".to_string()],
+            super_admin_identities: vec![IdentityConfig {
+                machine_id: "development".to_string(),
+                host: "antigravity".to_string(),
+                surface: "desktop".to_string(),
+                conversation_id: "33333333-4444-5555-6666-777777777777".to_string(),
+            }],
+            allowed_upload_roots: vec![upload_root.clone()],
+            peer_machine_ids: vec![],
+            file_bundle_peers: vec![],
+            auto_notify_local_members: false,
+            notify_interval_ms: 15_000,
+        }),
+        events: Some(EventsDeploymentConfig {
+            enabled: true,
+            principal_ids: vec!["authorized-antigravity-host".to_string()],
+            allowed_file_roots: vec![upload_root.clone()],
+        }),
+        cloud_relay: None,
+        text_relay: None,
+        qq_offline_alert: None,
+    };
+
+    let store = CoreStore::open(&state_dir.join("core.sqlite")).unwrap();
+    let creds = cfg.build_credentials().unwrap();
+    let engine = CoreEngine::build(store, cfg, state_dir.clone(), Some(deployment)).unwrap();
+    let bg = engine.spawn_background_loops();
+    let server = RunningMcpHttpServer::bind(0, creds, Arc::new(EngineToolAdapter(Arc::clone(&engine))))
+        .await
+        .unwrap();
+    let url = server.url.clone();
+
+    let caller_a = json!({
+        "machine_id": "development",
+        "host": "antigravity",
+        "surface": "desktop",
+        "conversation_id": "33333333-4444-5555-6666-777777777777"
+    });
+    let caller_b = json!({
+        "machine_id": "development",
+        "host": "antigravity",
+        "surface": "desktop",
+        "conversation_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    });
+
+    // 1) tools/list exposes all 14 unwrapped MCP tool definitions with valid `inputSchema`
+    let list_res = mcp_call(&url, "tools/list", json!({})).await;
+    let tools = list_res["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 14);
+    for t in tools {
+        assert!(t["name"].is_string(), "missing name: {t}");
+        assert!(t["description"].is_string(), "missing description: {t}");
+        assert!(t["inputSchema"].is_object(), "missing top-level inputSchema: {t}");
+    }
+    let send_def = tools
+        .iter()
+        .find(|t| t["name"] == "communication_send_message")
+        .unwrap();
+    assert!(
+        send_def.pointer("/inputSchema/properties/targets").is_some(),
+        "send_message must expose multi-recipient targets schema"
+    );
+
+    // 2) Upstream HTTP server returns `isError: true` + structured error on dev-v14 37-char typo UUID
+    //    (so `comm-core facade` converts allowlisted codes into graceful `isError: false` Markdown)
+    let bad_uuid = call_tool(
+        &url,
+        "communication_resolve_target",
+        json!({
+            "caller": caller_a,
+            "host": "antigravity",
+            "conversation_id": "33333333-4444-5555-6666-7777777777770"
+        }),
+    )
+    .await;
+    assert_eq!(bad_uuid.get("isError"), Some(&Value::Bool(true)));
+    assert_eq!(bad_uuid["structuredContent"]["ok"], false);
+    assert_eq!(bad_uuid["structuredContent"]["error"]["code"], "invalid_input");
+
+    // 2b) Negative tests: unauthorized host list & snapshot MUST be rejected with `forbidden`!
+    let deny_list = call_tool(
+        &url,
+        "communication_list_conversations",
+        json!({ "caller": caller_a, "scope": "host", "host": "antigravity" }),
+    )
+    .await;
+    assert_eq!(deny_list["structuredContent"]["error"]["code"], "forbidden");
+
+    let deny_snap = call_tool(
+        &url,
+        "communication_read_recent_snapshot",
+        json!({ "caller": caller_a, "target": caller_b, "last_rounds": 2 }),
+    )
+    .await;
+    assert_eq!(deny_snap["structuredContent"]["error"]["code"], "forbidden");
+
+    // 3) Address book: nested groups + personal rename of shared contact + group-as-target rejection
+    let ab_root = call_tool(
+        &url,
+        "communication_contacts",
+        json!({ "caller": caller_a, "action": "list" }),
+    )
+    .await;
+    assert!(ab_root["structuredContent"]["caller"].is_object());
+    assert!(ab_root["structuredContent"].get("submitted_caller").is_none());
+    assert_eq!(ab_root["structuredContent"]["groups"][0]["name"], "本机维护对话");
+    assert_eq!(ab_root["structuredContent"]["groups"][0]["entry_count"], 2);
+
+    let ab_sub = call_tool(
+        &url,
+        "communication_contacts",
+        json!({ "caller": caller_a, "action": "list", "group": "MCP维护对话" }),
+    )
+    .await;
+    assert_eq!(ab_sub["structuredContent"]["entries"][0]["alias"], "Sandbox维护");
+
+    let rename_shared = call_tool(
+        &url,
+        "communication_contacts",
+        json!({
+            "caller": caller_a,
+            "action": "rename",
+            "contact": "测试Codex搭档",
+            "alias": "搭档小C"
+        }),
+    )
+    .await;
+    assert_eq!(rename_shared["structuredContent"]["entry"]["alias"], "搭档小C");
+
+    // Sending to a group name must return `contact_group_not_direct_target`
+    let group_send = call_tool(
+        &url,
+        "communication_send_message",
+        json!({
+            "caller": caller_a,
+            "target": { "contact": "本机维护对话" },
+            "text": "should fail"
+        }),
+    )
+    .await;
+    assert_eq!(group_send.get("isError"), Some(&Value::Bool(true)));
+    assert_eq!(
+        group_send["structuredContent"]["error"]["code"],
+        "contact_group_not_direct_target"
+    );
+
+    // 4) Send message -> background dispatcher accepts -> lock-free `wait(until="processing")` wakes on ack!
+    let send_res = call_tool(
+        &url,
+        "communication_send_message",
+        json!({
+            "caller": caller_a,
+            "target": caller_b,
+            "dedupe_key": "e2e-msg-1",
+            "reply_required": true,
+            "text": "hello native rust serve"
+        }),
+    )
+    .await;
+    let msg_id = send_res["structuredContent"]["message"]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cursor0 = send_res["structuredContent"]["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait for mock delivery acceptance
+    let wait_del = call_tool(
+        &url,
+        "communication_wait",
+        json!({
+            "caller": caller_a,
+            "message_id": msg_id,
+            "after_cursor": cursor0,
+            "until": "delivery",
+            "timeout_ms": 3000
+        }),
+    )
+    .await;
+    assert_eq!(wait_del["structuredContent"]["matched"], true);
+    let cursor1 = wait_del["structuredContent"]["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Spawn waiter for processing=done, then ack concurrently
+    let url_wait = url.clone();
+    let caller_a_wait = caller_a.clone();
+    let msg_id_wait = msg_id.clone();
+    let waiter = tokio::spawn(async move {
+        call_tool(
+            &url_wait,
+            "communication_wait",
+            json!({
+                "caller": caller_a_wait,
+                "message_id": msg_id_wait,
+                "after_cursor": cursor1,
+                "until": "processing",
+                "timeout_ms": 5000
+            }),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let ack_res = call_tool(
+        &url,
+        "communication_ack_processing",
+        json!({
+            "caller": caller_b,
+            "message_id": msg_id,
+            "processing": "done",
+            "note": "verified in e2e"
+        }),
+    )
+    .await;
+    assert_eq!(ack_res["structuredContent"]["message"]["processing"], "done");
+
+    let waited = waiter.await.unwrap();
+    assert_eq!(waited["structuredContent"]["matched"], true);
+    assert_eq!(waited["structuredContent"]["matched_by"], "processing");
+
+    // 5) Multi-recipient batch send (`targets: [...]`) with multibyte Chinese >96-byte dedupe_key (UTF-8 panic regression!)
+    let batch_res = call_tool(
+        &url,
+        "communication_send_message",
+        json!({
+            "caller": caller_a,
+            "targets": [
+                caller_b,
+                { "contact": "搭档小C" }
+            ],
+            "dedupe_key": "a中文去重键超九十六字节测试中文去重键超九十六字节测试中文去重键超九十六字节测试",
+            "text": "broadcast test"
+        }),
+    )
+    .await;
+    assert_eq!(batch_res["structuredContent"]["recipient_count"], 2);
+
+    // 6) Board lifecycle + security negative tests: path traversal & non-member unauthorized read!
+    let traversal = call_tool(
+        &url,
+        "communication_board",
+        json!({
+            "caller": caller_a,
+            "action": "post",
+            "board": { "board_id": "../../../escaped-pwn" },
+            "body": "should not touch disk",
+            "files": [{ "path": sample_upload.to_string_lossy() }]
+        }),
+    )
+    .await;
+    assert_eq!(traversal["structuredContent"]["error"]["code"], "invalid_input");
+    assert!(!root.join("escaped-pwn").exists());
+
+    let b_create = call_tool(
+        &url,
+        "communication_board",
+        json!({ "caller": caller_a, "action": "create", "title": "Rust 合池测试板" }),
+    )
+    .await;
+    let board_id = b_create["structuredContent"]["board"]["board_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Non-member caller_b must be blocked from reading private board
+    let non_member_read = call_tool(
+        &url,
+        "communication_board",
+        json!({
+            "caller": caller_b,
+            "action": "read",
+            "board": { "board_id": board_id }
+        }),
+    )
+    .await;
+    assert_eq!(non_member_read["structuredContent"]["error"]["code"], "forbidden");
+
+    let b_list = call_tool(
+        &url,
+        "communication_board",
+        json!({ "caller": caller_a, "action": "list" }),
+    )
+    .await;
+    assert!(b_list["structuredContent"]["boards"].is_array());
+
+    let b_post = call_tool(
+        &url,
+        "communication_board",
+        json!({
+            "caller": caller_a,
+            "action": "post",
+            "board_id": board_id,
+            "body": "首帖实测",
+            "files": [{ "path": sample_upload.to_string_lossy() }]
+        }),
+    )
+    .await;
+    assert_eq!(b_post["structuredContent"]["post"]["seq"], 1);
+    assert_eq!(b_post["structuredContent"]["post"]["files"].as_array().unwrap().len(), 1);
+
+    // Reject path outside allowed_upload_roots
+    let bad_upload = call_tool(
+        &url,
+        "communication_board",
+        json!({
+            "caller": caller_a,
+            "action": "post",
+            "board_id": board_id,
+            "body": "escape attempt",
+            "files": [{ "path": ab_path.to_string_lossy() }]
+        }),
+    )
+    .await;
+    assert_eq!(bad_upload["structuredContent"]["error"]["code"], "forbidden");
+
+    let b_dissolve = call_tool(
+        &url,
+        "communication_board",
+        json!({ "caller": caller_a, "action": "dissolve", "board_id": board_id }),
+    )
+    .await;
+    assert_eq!(b_dissolve["structuredContent"]["board"]["status"], "archived");
+
+    let b_restore = call_tool(
+        &url,
+        "communication_board",
+        json!({ "caller": caller_a, "action": "restore", "board_id": board_id }),
+    )
+    .await;
+    assert_eq!(b_restore["structuredContent"]["board"]["status"], "active");
+
+    // 7) Universal Events: subscribe `when_idle` (ttl_ms must be null!), emit local_event, verify anti-loop hop >= 4
+    let sub_res = call_tool(
+        &url,
+        "communication_events",
+        json!({
+            "caller": caller_a,
+            "action": "subscribe",
+            "alias": "部署完成钩子",
+            "provider": "local_event",
+            "source": { "topic": "deploy.*" },
+            "match": { "topic": "deploy.*" },
+            "targets": [caller_b],
+            "delivery_policy": "when_idle",
+            "coalesce_ms": 0
+        }),
+    )
+    .await;
+    assert!(sub_res["structuredContent"]["subscription"]["ttl_ms"].is_null());
+
+    // Confirm virtual `我的事件订阅` appears in contacts root list
+    let ab_with_ev = call_tool(
+        &url,
+        "communication_contacts",
+        json!({ "caller": caller_a, "action": "list" }),
+    )
+    .await;
+    let groups = ab_with_ev["structuredContent"]["groups"].as_array().unwrap();
+    assert!(groups.iter().any(|g| g["name"] == "我的事件订阅"));
+
+    let emit_res = call_tool(
+        &url,
+        "communication_events",
+        json!({
+            "caller": caller_a,
+            "action": "emit",
+            "topic": "deploy.done",
+            "title": "Rust 编译通过",
+            "summary": "所有测试全绿"
+        }),
+    )
+    .await;
+    assert_eq!(emit_res["structuredContent"]["matched_subscriptions"], 1);
+
+    let loop_block = call_tool(
+        &url,
+        "communication_events",
+        json!({
+            "caller": caller_a,
+            "action": "emit",
+            "topic": "deploy.done",
+            "title": "循环事件",
+            "hop_count": 4
+        }),
+    )
+    .await;
+    assert_eq!(loop_block["structuredContent"]["error"]["code"], "event_loop_detected");
+
+    // 8) Channel binding bind -> list -> remove
+    let cb_bind = call_tool(
+        &url,
+        "communication_manage_channel_binding",
+        json!({
+            "caller": caller_a,
+            "action": "bind",
+            "channel": "qq",
+            "component": "napcat",
+            "window_type": "private",
+            "window_id": "123456"
+        }),
+    )
+    .await;
+    let wk = cb_bind["structuredContent"]["window_key"].as_str().unwrap().to_string();
+    let cb_rm = call_tool(
+        &url,
+        "communication_manage_channel_binding",
+        json!({
+            "caller": caller_a,
+            "action": "remove",
+            "window_key": wk,
+            "expected_generation": 1
+        }),
+    )
+    .await;
+    assert_eq!(cb_rm["structuredContent"]["removed"], true);
+
+    // Graceful shutdown + SQLite quick_check
+    engine.shutdown.cancel();
+    server.close();
+    for h in bg {
+        let _ = h.await;
+    }
+    engine.lock_store().quick_check().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn codex_proxy_busy_and_pre_send_rejection_never_become_accepted() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Spin up a real local mock Codex Proxy returning distinct negative outcomes per request
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_handle = tokio::spawn(async move {
+        for idx in 0..4 {
+            let Ok((mut sock, _)) = mock_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let req_body = req_text
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b)
+                .unwrap_or("{}");
+            let req_json: Value = serde_json::from_str(req_body).unwrap_or_else(|_| json!({}));
+            let did = req_json["delivery_id"].as_str().unwrap_or("");
+            let mid = req_json["message_id"].as_str().unwrap_or("");
+            let tid = req_json["target"]["conversation_id"].as_str().unwrap_or("");
+
+            let body = match idx {
+                // 1) ok=true, outcome=busy, request_sent=false -> MUST stay busy/prepared (NOT accepted)
+                0 => json!({
+                    "ok": true,
+                    "delivery": {
+                        "delivery_id": did,
+                        "message_id": mid,
+                        "thread_id": tid,
+                        "outcome": "busy",
+                        "request_sent": false,
+                        "reason": "turn_active"
+                    }
+                })
+                .to_string(),
+                // 2) ok=true, outcome=failed_before_send, request_sent=false -> MUST fail cleanly
+                1 => json!({
+                    "ok": true,
+                    "delivery": {
+                        "delivery_id": did,
+                        "message_id": mid,
+                        "thread_id": tid,
+                        "outcome": "failed_before_send",
+                        "request_sent": false,
+                        "reason": "thread_closed"
+                    }
+                })
+                .to_string(),
+                // 3) ok=false -> MUST be unknown
+                2 => r#"{"ok":false,"error":{"code":"internal"}}"#.to_string(),
+                // 4) Negative test (P0-4): outcome=accepted & request_sent=true WITHOUT echoing delivery_id/message_id/thread_id -> MUST be unknown!
+                _ => r#"{"ok":true,"delivery":{"outcome":"accepted","request_sent":true}}"#.to_string(),
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let root = temp_dir("codex-neg");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let conn_file = root.join("codex-conn.json");
+    fs::write(
+        &conn_file,
+        json!({
+            "base_url": format!("http://{mock_addr}"),
+            "token": "mock-codex-token-1234567890",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cfg_json = json!({
+        "local_machine_id": "development",
+        "host": "127.0.0.1",
+        "port": 0,
+        "delivery_timeout_ms": 5000,
+        "adapters": [
+            {
+                "id": "codex-local",
+                "kind": "codex_proxy",
+                "connection_file": conn_file.to_string_lossy(),
+            }
+        ],
+        "principals": [
+            {
+                "id": "p-ag",
+                "token": "tok-codex-neg-test-1234567890",
+                "identity": { "machine_id": "development", "host": "antigravity", "surface": "desktop", "conversation_id": "*" },
+                "caller_scope": { "machine_id": "development", "host": "antigravity", "surface": "desktop" },
+                "allowed_targets": ["t-codex"],
+                "origin_kinds": ["agent_message"]
+            }
+        ],
+        "targets": [
+            {
+                "machine_id": "development",
+                "host": "codex",
+                "surface": "desktop",
+                "conversation_id": "019a0000-0000-7000-8000-000000000001",
+                "binding_id": "t-codex",
+                "binding_generation": 1,
+                "adapter_id": "codex-local",
+                "capabilities": { "next_model_boundary": true, "when_idle": true }
+            }
+        ]
+    });
+    let cfg: ServiceConfig = serde_json::from_value(cfg_json).unwrap();
+    let store = CoreStore::open(&state_dir.join("core.sqlite")).unwrap();
+    let engine = CoreEngine::build(store, cfg, state_dir, None).unwrap();
+
+    let principal = engine.config.principals[0].clone();
+    let caller = comm_core::serve::store::StoreIdentity {
+        machine_id: "development".to_string(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "11111111-1111-4111-8111-111111111111".to_string(),
+    };
+    let target = json!({
+        "machine_id": "development",
+        "host": "codex",
+        "surface": "desktop",
+        "conversation_id": "019a0000-0000-7000-8000-000000000001"
+    });
+
+    // 1) Busy -> must stay prepared + enter exponential backoff (NEVER accepted!)
+    let r1 = comm_core::serve::engine::messaging::handle_send_message(
+        &engine,
+        &principal,
+        &caller,
+        &json!({ "target": target, "dedupe_key": "neg-busy", "text": "busy check" }),
+    )
+    .await
+    .unwrap();
+    let m1 = r1["message"]["message_id"].as_str().unwrap().to_string();
+    let d1 = r1["delivery"]["delivery_id"].as_str().unwrap().to_string();
+    comm_core::serve::engine::messaging::dispatch_pending_once(&engine).await;
+    let st1 = engine.lock_store().get_message(&m1).unwrap().unwrap();
+    assert_ne!(st1["delivery_status"], "accepted", "busy must never be accepted: {st1}");
+    assert_eq!(st1["delivery_status"], "prepared");
+    assert!(engine.is_delivery_in_backoff(&d1), "busy delivery must enter backoff");
+
+    // 2) failed_before_send -> must transition to failed_before_send (NOT accepted)
+    let r2 = comm_core::serve::engine::messaging::handle_send_message(
+        &engine,
+        &principal,
+        &caller,
+        &json!({ "target": target, "dedupe_key": "neg-fbs", "text": "fbs check" }),
+    )
+    .await
+    .unwrap();
+    let m2 = r2["message"]["message_id"].as_str().unwrap().to_string();
+    comm_core::serve::engine::messaging::dispatch_pending_once(&engine).await;
+    let st2 = engine.lock_store().get_message(&m2).unwrap().unwrap();
+    assert_eq!(st2["delivery_status"], "failed_before_send", "expected failed_before_send: {st2}");
+
+    // 3) ok=false -> must transition to unknown (NOT accepted)
+    let r3 = comm_core::serve::engine::messaging::handle_send_message(
+        &engine,
+        &principal,
+        &caller,
+        &json!({ "target": target, "dedupe_key": "neg-not-ok", "text": "not-ok check" }),
+    )
+    .await
+    .unwrap();
+    let m3 = r3["message"]["message_id"].as_str().unwrap().to_string();
+    comm_core::serve::engine::messaging::dispatch_pending_once(&engine).await;
+    let st3 = engine.lock_store().get_message(&m3).unwrap().unwrap();
+    assert_eq!(st3["delivery_status"], "unknown", "ok=false must become unknown: {st3}");
+
+    // 4) outcome=accepted WITHOUT echoed delivery_id/message_id/thread_id -> MUST become unknown (zero false-green!)
+    let r4 = comm_core::serve::engine::messaging::handle_send_message(
+        &engine,
+        &principal,
+        &caller,
+        &json!({ "target": target, "dedupe_key": "neg-missing-ids", "text": "missing ids check" }),
+    )
+    .await
+    .unwrap();
+    let m4 = r4["message"]["message_id"].as_str().unwrap().to_string();
+    comm_core::serve::engine::messaging::dispatch_pending_once(&engine).await;
+    let st4 = engine.lock_store().get_message(&m4).unwrap().unwrap();
+    assert_eq!(
+        st4["delivery_status"], "unknown",
+        "accepted receipt missing echoed IDs must become unknown: {st4}"
+    );
+
+    let _ = mock_handle.await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cron_half_hour_and_external_event_origin_envelope_match_node_contract() {
+    // 1) Verify `*/30 * * * *` at 2026-12-08T22:10:46+08:00 schedules strictly for 22:30:00+08:00 (NOT immediately!)
+    let t_2210 = chrono::DateTime::parse_from_rfc3339("2026-12-08T22:10:46+08:00")
+        .unwrap()
+        .timestamp_millis();
+    let t_2230 = chrono::DateTime::parse_from_rfc3339("2026-12-08T22:30:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+    let next_ms = comm_core::serve::engine::events::compute_next_cron_time_ms("*/30 * * * *", t_2210, 480)
+        .unwrap();
+    assert_eq!(next_ms, t_2230, "*/30 cron must advance to next half-hour slot");
+
+    // 2) Verify external event delivery uses system:event-notifier + external_event/event_hub + lowercase provider
+    let root = temp_dir("evt-envelope");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let cfg: ServiceConfig = serde_json::from_value(json!({
+        "local_machine_id": "development",
+        "adapter_mode": "mock",
+        "host": "127.0.0.1",
+        "port": 0,
+        "delivery_timeout_ms": 5000,
+        "principals": [{
+            "id": "authorized-antigravity-host",
+            "token": "tok-evt-env-test-1234567890",
+            "identity": { "machine_id": "development", "host": "antigravity", "surface": "desktop", "conversation_id": "*" },
+            "caller_scope": { "machine_id": "development", "host": "antigravity", "surface": "desktop" },
+            "allowed_targets": [],
+            "allowed_target_scopes": [{ "machine_id": "development", "host": "antigravity", "surface": "desktop" }],
+            "origin_kinds": ["agent_message"]
+        }],
+        "targets": [],
+        "conversation_routes": [{
+            "machine_id": "development",
+            "host": "antigravity",
+            "surface": "desktop",
+            "adapter_id": "antigravity-ls",
+            "capabilities": { "next_model_boundary": true, "when_idle": true }
+        }]
+    }))
+    .unwrap();
+    let deployment = DeploymentConfig {
+        boards: None,
+        events: Some(EventsDeploymentConfig {
+            enabled: true,
+            principal_ids: vec!["authorized-antigravity-host".to_string()],
+            allowed_file_roots: vec![],
+        }),
+        cloud_relay: None,
+        text_relay: None,
+        qq_offline_alert: None,
+    };
+    let store = CoreStore::open(&state_dir.join("core.sqlite")).unwrap();
+    let engine = CoreEngine::build(store, cfg, state_dir, Some(deployment)).unwrap();
+    let principal = engine.config.principals[0].clone();
+    let caller = comm_core::serve::store::StoreIdentity {
+        machine_id: "development".to_string(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "11111111-1111-4111-8111-111111111111".to_string(),
+    };
+    let sub_out = comm_core::serve::engine::events::handle_events_tool(
+        &engine,
+        &principal,
+        &caller,
+        &json!({
+            "action": "subscribe",
+            "alias": "巡检钩子",
+            "provider": "local_event",
+            "source": { "topic": "patrol.*" },
+            "targets": [caller],
+            "delivery_policy": "when_idle",
+            "coalesce_ms": 0
+        }),
+    )
+    .unwrap();
+    let sub_id = sub_out["subscription"]["subscription_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    comm_core::serve::engine::events::handle_events_tool(
+        &engine,
+        &principal,
+        &caller,
+        &json!({
+            "action": "emit",
+            "topic": "patrol.ping",
+            "title": "半点巡检",
+            "summary": "核对外部事件封装"
+        }),
+    )
+    .unwrap();
+    comm_core::serve::engine::events::tick_events_once(&engine).await;
+
+    // Inspect staged message directly in SQLite: MUST have event/system caller, external_event/event_hub origin,
+    // null expires_at for when_idle, and lowercase `provider=local_event` (NEVER `LocalEvent` or `agent_message`)!
+    let store = engine.lock_store();
+    let tkey = comm_core::serve::store::identity_key(&caller).unwrap();
+    let dels = store
+        .list_deliveries_for_targets(&[tkey.as_str()], None, 10, None)
+        .unwrap();
+    assert_eq!(dels.len(), 1);
+    let msg_id = dels[0]["message_id"].as_str().unwrap();
+    let msg = store.get_message(msg_id).unwrap().unwrap();
+    assert_eq!(msg["principal_id"], "system:event-notifier");
+    assert_eq!(msg["envelope"]["caller"]["host"], "event");
+    assert_eq!(msg["envelope"]["caller"]["surface"], "system");
+    assert_eq!(msg["envelope"]["caller"]["conversation_id"], sub_id);
+    assert_eq!(msg["envelope"]["origin"]["kind"], "external_event");
+    assert_eq!(msg["envelope"]["origin"]["channel"], "event_hub");
+    assert!(msg["envelope"]["origin"]["source_ref"].as_str().unwrap().starts_with(&format!("{sub_id}:")));
+    assert!(msg["envelope"]["expires_at"].is_null(), "when_idle event must keep null expires_at");
+    let body_text = msg["envelope"]["text"].as_str().unwrap();
+    assert!(
+        body_text.starts_with(&format!("[EXTERNAL_EVENT provider=local_event sub={sub_id} topic=patrol.ping]")),
+        "expected lowercase provider header, got: {body_text}"
+    );
+    drop(store);
+
+    // 3) Verify `once` timer firing is NOT starved by premature `Paused` status (R5-A P0 regression!)
+    let past_at = (chrono::Utc::now() - chrono::Duration::seconds(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let once_sub = comm_core::serve::engine::events::handle_events_tool(
+        &engine,
+        &principal,
+        &caller,
+        &json!({
+            "action": "subscribe",
+            "alias": "一次性提醒",
+            "provider": "timer",
+            "source": { "kind": "once", "at": past_at, "title": "准点一次性事件", "summary": "不能被Paused吞掉" },
+            "targets": [caller],
+            "delivery_policy": "next_model_boundary",
+            "coalesce_ms": 0
+        }),
+    )
+    .unwrap();
+    let once_id = once_sub["subscription"]["subscription_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    comm_core::serve::engine::events::tick_events_once(&engine).await;
+    let store2 = engine.lock_store();
+    let dels2 = store2
+        .list_deliveries_for_targets(&[tkey.as_str()], None, 10, None)
+        .unwrap();
+    assert_eq!(dels2.len(), 2, "once timer must actually deliver instead of starving in Paused state");
+    let once_msg_found = dels2.iter().any(|d| {
+        let mid = d["message_id"].as_str().unwrap();
+        let m = store2.get_message(mid).unwrap().unwrap();
+        m["envelope"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with(&format!("[EXTERNAL_EVENT provider=timer sub={once_id} topic=timer.fired]"))
+    });
+    assert!(once_msg_found, "expected lowercase provider=timer delivery for once subscription");
+    drop(store2);
+
+    // 4) Verify paired `{ caller, target }` snapshot authorization rejects wrong caller and allows exact caller (R5-B P0-7!)
+    let snap_principal = comm_core::serve::config::PrincipalConfig {
+        id: "relay-peer:training:snapshot".to_string(),
+        token: String::new(),
+        identity: IdentityConfig {
+            machine_id: "training".to_string(),
+            host: "antigravity".to_string(),
+            surface: "desktop".to_string(),
+            conversation_id: "*".to_string(),
+        },
+        caller_scope: None,
+        address_book_identity_bound: false,
+        allowed_targets: Vec::new(),
+        allowed_target_scopes: Vec::new(),
+        origin_kinds: vec!["agent_message".to_string()],
+        allowed_channel_reads: Vec::new(),
+        allowed_channel_downloads: Vec::new(),
+        allowed_host_lists: Vec::new(),
+        allowed_host_snapshots: vec![comm_core::serve::config::HostSnapshotScopeConfig {
+            machine_id: "development".to_string(),
+            host: "antigravity".to_string(),
+            surface: "desktop".to_string(),
+            conversation_id: Some("11111111-1111-4111-8111-111111111111".to_string()),
+            caller: Some(IdentityConfig {
+                machine_id: "training".to_string(),
+                host: "antigravity".to_string(),
+                surface: "desktop".to_string(),
+                conversation_id: "22222222-2222-4222-8222-222222222222".to_string(),
+            }),
+        }],
+        channel_component: None,
+    };
+    let wrong_remote_caller = comm_core::serve::store::StoreIdentity {
+        machine_id: "training".to_string(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "99999999-9999-4999-8999-999999999999".to_string(),
+    };
+    let right_remote_caller = comm_core::serve::store::StoreIdentity {
+        machine_id: "training".to_string(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "22222222-2222-4222-8222-222222222222".to_string(),
+    };
+    let snap_args = json!({ "target": caller, "last_rounds": 1 });
+    let wrong_res = comm_core::serve::engine::status::handle_read_recent_snapshot(
+        &engine,
+        &snap_principal,
+        &wrong_remote_caller,
+        &snap_args,
+    )
+    .await;
+    assert_eq!(wrong_res.unwrap_err().code, "forbidden", "wrong remote caller must be blocked");
+    let right_res = comm_core::serve::engine::status::handle_read_recent_snapshot(
+        &engine,
+        &snap_principal,
+        &right_remote_caller,
+        &snap_args,
+    )
+    .await;
+    assert!(right_res.is_ok(), "authorized paired remote caller must succeed, got: {right_res:?}");
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1,0 +1,1611 @@
+//! Cross-machine inbound relay event ingestion (`src/core-relay-bridge.mjs` & `remote-core-dispatcher.mjs` parity).
+//! Receives decoded `RelayInboundEvent` items from Codex M4 `FallbackRelayTransport`,
+//! authorizes them via dedicated peer-scoped principals (NEVER `principals[0]`!),
+//! persists messages / ACKs / board deltas / external webhooks into `CoreStore`,
+//! wakes local host delivery, and answers inbound `status_query`/`list_query`/`snapshot_query`.
+
+use std::sync::Arc;
+
+use chrono::{SecondsFormat, Utc};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::serve::config::{IdentityConfig, PrincipalConfig};
+use crate::serve::engine::auth::{default_surface_for_host, safe_utf8_prefix, sha256_hex};
+use crate::serve::engine::status::{
+    handle_get_status, handle_list_conversations, handle_read_recent_snapshot,
+    resolve_concrete_identity,
+};
+use crate::serve::engine::CoreEngine;
+use crate::serve::relay::{RelayInboundEvent, RelaySendRequest};
+use crate::serve::store::{
+    identity_key, BoardArchiveReason, BoardDeliveryMode, BoardFilterMode, BoardIdentity,
+    BoardPostAppend, BoardPostDraft, BoardPostFile, BoardPostReplay, BoardRemoteMember,
+    BoardRemoteSnapshot, BoardRemoteTombstone, BoardSettings, BoardStatus, BoardSubscriptionState,
+    BoardSyncAdvance, RelayAckRoute, StoreIdentity,
+};
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Build strictly isolated FAIL-CLOSED synthetic principals per inbound operation
+/// so `status_targets` never leaks into message delivery, and `inbound_scopes` never leaks into directory enumeration!
+fn base_relay_principal(from_machine: &str, suffix: &str) -> PrincipalConfig {
+    PrincipalConfig {
+        id: format!("relay-peer:{from_machine}:{suffix}"),
+        token: String::new(),
+        identity: IdentityConfig {
+            machine_id: from_machine.to_string(),
+            host: "antigravity".to_string(),
+            surface: "desktop".to_string(),
+            conversation_id: "*".to_string(),
+        },
+        caller_scope: None,
+        address_book_identity_bound: false,
+        allowed_targets: Vec::new(),
+        allowed_target_scopes: Vec::new(),
+        origin_kinds: vec!["agent_message".to_string(), "human_message".to_string()],
+        allowed_channel_reads: Vec::new(),
+        allowed_channel_downloads: Vec::new(),
+        allowed_host_lists: Vec::new(),
+        allowed_host_snapshots: Vec::new(),
+        channel_component: None,
+    }
+}
+
+fn build_relay_message_principal(engine: &CoreEngine, from_machine: &str) -> PrincipalConfig {
+    let policy = engine.get_relay_peer_policy(from_machine).unwrap_or_default();
+    let mut p = base_relay_principal(from_machine, "message");
+    p.allowed_targets = policy.inbound_targets;
+    p.allowed_target_scopes = policy.inbound_scopes;
+    p
+}
+
+fn build_relay_status_principal(engine: &CoreEngine, from_machine: &str) -> PrincipalConfig {
+    let policy = engine.get_relay_peer_policy(from_machine).unwrap_or_default();
+    let mut p = base_relay_principal(from_machine, "status");
+    let mut targets = policy.inbound_targets;
+    for st in policy.status_targets {
+        if !targets.contains(&st) {
+            targets.push(st);
+        }
+    }
+    let mut scopes = policy.inbound_scopes;
+    for sh in &policy.status_hosts {
+        if !scopes.iter().any(|s| {
+            s.machine_id == sh.machine_id && s.host == sh.host && s.surface == sh.surface
+        }) {
+            scopes.push(sh.clone());
+        }
+    }
+    p.allowed_targets = targets;
+    p.allowed_target_scopes = scopes.clone();
+    p.allowed_host_lists = scopes;
+    p
+}
+
+fn build_relay_directory_principal(engine: &CoreEngine, from_machine: &str) -> PrincipalConfig {
+    let policy = engine.get_relay_peer_policy(from_machine).unwrap_or_default();
+    let mut p = base_relay_principal(from_machine, "directory");
+    p.allowed_host_lists = policy.directory_scopes;
+    p
+}
+
+fn build_relay_snapshot_principal(engine: &CoreEngine, from_machine: &str) -> PrincipalConfig {
+    let policy = engine.get_relay_peer_policy(from_machine).unwrap_or_default();
+    let mut p = base_relay_principal(from_machine, "snapshot");
+    p.allowed_host_snapshots = policy.snapshot_scopes;
+    p
+}
+
+fn parse_recipient_identity(raw: &Value, local_machine_id: &str) -> Option<StoreIdentity> {
+    if let Some(s) = raw.as_str() {
+        let parts: Vec<&str> = s.splitn(3, '/').collect();
+        if parts.len() == 3 {
+            return Some(StoreIdentity {
+                machine_id: local_machine_id.to_string(),
+                host: parts[0].to_string(),
+                surface: parts[1].to_string(),
+                conversation_id: parts[2].to_string(),
+            });
+        } else if parts.len() == 2 {
+            return Some(StoreIdentity {
+                machine_id: local_machine_id.to_string(),
+                host: parts[0].to_string(),
+                surface: default_surface_for_host(parts[0]).to_string(),
+                conversation_id: parts[1].to_string(),
+            });
+        }
+        return None;
+    }
+    let r_obj = raw.as_object()?;
+    let host = r_obj.get("host").and_then(Value::as_str).unwrap_or("antigravity");
+    let cid = r_obj.get("conversation_id").and_then(Value::as_str)?;
+    if cid.is_empty() {
+        return None;
+    }
+    Some(StoreIdentity {
+        machine_id: r_obj
+            .get("machine_id")
+            .and_then(Value::as_str)
+            .unwrap_or(local_machine_id)
+            .to_string(),
+        host: host.to_string(),
+        surface: r_obj
+            .get("surface")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| default_surface_for_host(host))
+            .to_string(),
+        conversation_id: cid.to_string(),
+    })
+}
+
+/// Process a single decoded inbound cross-machine relay event.
+/// Returns `true` if durably persisted (or terminal/handled) and safe to `acknowledge()`,
+/// or `false` on transient error so M4 retains the event for retry.
+pub async fn ingest_relay_inbound_event(engine: &Arc<CoreEngine>, event: RelayInboundEvent) -> bool {
+    match event.op.as_str() {
+        "message" => ingest_remote_message(engine, event).await,
+        "delivery_ack" => {
+            ingest_delivery_ack(engine, &event);
+            true
+        }
+        "processing_ack" => {
+            ingest_processing_ack(engine, &event);
+            true
+        }
+        "status_query" => {
+            answer_status_query(engine, &event).await;
+            true
+        }
+        "list_query" => {
+            answer_list_query(engine, &event).await;
+            true
+        }
+        "snapshot_query" => {
+            answer_snapshot_query(engine, &event).await;
+            true
+        }
+        "board_delta" | "board_state_sync" => {
+            ingest_board_sync_frame(engine, &event).await;
+            true
+        }
+        "board_dissolved" => {
+            ingest_board_dissolved(engine, &event).await;
+            true
+        }
+        "board_ack" => {
+            ingest_board_ack(engine, &event);
+            true
+        }
+        "external_event" | "webhook" => {
+            ingest_cloud_webhook(engine, &event);
+            true
+        }
+        other => {
+            eprintln!(
+                "{}",
+                json!({ "event": "relay_inbound_unhandled_op", "op": other, "relay_id": event.relay_id })
+            );
+            true
+        }
+    }
+}
+
+async fn send_reply_frame(
+    engine: &Arc<CoreEngine>,
+    event: &RelayInboundEvent,
+    op: &str,
+    dedupe_suffix: &str,
+    meta: Value,
+    body: String,
+) {
+    let Some(bridge) = engine.get_relay_bridge() else {
+        return;
+    };
+    let req = RelaySendRequest {
+        target_machine: event.from_machine.clone(),
+        op: op.to_string(),
+        dedupe_key: format!("reply:{}:{dedupe_suffix}", event.relay_id),
+        source: format!("core/system/{}", engine.local_machine_id),
+        recipients: vec![json!("core/system/dispatcher")],
+        in_reply_to: Some(event.relay_id.clone()),
+        body,
+        meta,
+        attachments: Vec::new(),
+    };
+    let _ = bridge.send_frame(req).await;
+}
+
+async fn answer_status_query(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) {
+    let request_id = event
+        .frame
+        .pointer("/meta/request_id")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let principal = build_relay_status_principal(engine, &event.from_machine);
+    let caller = StoreIdentity {
+        machine_id: engine.local_machine_id.clone(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "remote-status-query".to_string(),
+    };
+    let mut args_map = serde_json::Map::new();
+    if let Some(target) = event.frame.pointer("/meta/target").and_then(Value::as_object) {
+        for (k, v) in target {
+            if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                continue;
+            }
+            args_map.insert(k.clone(), v.clone());
+        }
+    }
+    args_map.insert("machine_id".to_string(), json!(engine.local_machine_id));
+    match handle_get_status(engine, &principal, &caller, &Value::Object(args_map)).await {
+        Ok(status) => {
+            let body = serde_json::to_string(&json!({ "ok": true, "status": status }))
+                .unwrap_or_else(|_| "{}".to_string());
+            send_reply_frame(
+                engine,
+                event,
+                "status_reply",
+                "status_reply",
+                json!({ "in_reply_to_request_id": request_id, "ok": true }),
+                body,
+            )
+            .await;
+        }
+        Err(err) => {
+            send_reply_frame(
+                engine,
+                event,
+                "status_reply",
+                "status_reply_err",
+                json!({
+                    "in_reply_to_request_id": request_id,
+                    "ok": false,
+                    "error": { "code": err.code, "message": err.message },
+                }),
+                String::new(),
+            )
+            .await;
+        }
+    }
+}
+
+async fn answer_list_query(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) {
+    let request_id = event
+        .frame
+        .pointer("/meta/request_id")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let principal = build_relay_directory_principal(engine, &event.from_machine);
+    let caller = StoreIdentity {
+        machine_id: engine.local_machine_id.clone(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "remote-list-query".to_string(),
+    };
+    let mut args_map = serde_json::Map::new();
+    args_map.insert("scope".to_string(), json!("host"));
+    args_map.insert("machine_id".to_string(), json!(engine.local_machine_id));
+    for k in ["host", "surface", "limit", "cursor", "query"] {
+        if let Some(v) = event.frame.pointer(&format!("/meta/{k}")) {
+            args_map.insert(k.to_string(), v.clone());
+        }
+    }
+    match handle_list_conversations(engine, &principal, &caller, &Value::Object(args_map)).await {
+        Ok(res) => {
+            let body = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string());
+            send_reply_frame(
+                engine,
+                event,
+                "list_reply",
+                "list_reply",
+                json!({ "in_reply_to_request_id": request_id, "ok": true }),
+                body,
+            )
+            .await;
+        }
+        Err(err) => {
+            send_reply_frame(
+                engine,
+                event,
+                "list_reply",
+                "list_reply_err",
+                json!({
+                    "in_reply_to_request_id": request_id,
+                    "ok": false,
+                    "error": { "code": err.code, "message": err.message },
+                }),
+                String::new(),
+            )
+            .await;
+        }
+    }
+}
+
+async fn answer_snapshot_query(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) {
+    let request_id = event
+        .frame
+        .pointer("/meta/request_id")
+        .cloned()
+        .unwrap_or(Value::Null);
+    // Remote snapshots require explicit per-conversation grant (with paired `caller` verification!).
+    // Extract the REAL remote caller from `meta.caller` or authenticated `frame.source` (bound to `event.from_machine`).
+    let principal = build_relay_snapshot_principal(engine, &event.from_machine);
+    let caller = if let Some(c_obj) = event.frame.pointer("/meta/caller").and_then(Value::as_object) {
+        let host = c_obj
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("antigravity");
+        let surface = c_obj
+            .get("surface")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| default_surface_for_host(host));
+        let cid = c_obj
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        StoreIdentity {
+            machine_id: event.from_machine.clone(),
+            host: host.to_string(),
+            surface: surface.to_string(),
+            conversation_id: cid.to_string(),
+        }
+    } else {
+        let src_str = event.frame.get("source").and_then(Value::as_str).unwrap_or("");
+        let parts: Vec<&str> = src_str.splitn(3, '/').collect();
+        let (h, s, c) = if parts.len() == 3 {
+            (parts[0], parts[1], parts[2])
+        } else if parts.len() == 2 {
+            (parts[0], default_surface_for_host(parts[0]), parts[1])
+        } else {
+            ("", "", "")
+        };
+        StoreIdentity {
+            machine_id: event.from_machine.clone(),
+            host: h.to_string(),
+            surface: s.to_string(),
+            conversation_id: c.to_string(),
+        }
+    };
+    let mut args_map = serde_json::Map::new();
+    if let Some(target) = event.frame.pointer("/meta/target") {
+        args_map.insert("target".to_string(), target.clone());
+    }
+    if let Some(lr) = event.frame.pointer("/meta/last_rounds") {
+        args_map.insert("last_rounds".to_string(), lr.clone());
+    }
+    match handle_read_recent_snapshot(engine, &principal, &caller, &Value::Object(args_map)).await {
+        Ok(res) => {
+            // Align with Node `snapshot_reply`: top-level REPLY_SCOPE 4 fields + `rounds` + `meta.structured_body: true`
+            let mut normalized = res.clone();
+            if let Some(obj) = normalized.as_object_mut() {
+                let tgt = obj
+                    .get("target")
+                    .cloned()
+                    .or_else(|| event.frame.pointer("/meta/target").cloned());
+                if let Some(t_obj) = tgt.as_ref().and_then(Value::as_object) {
+                    for k in ["machine_id", "host", "surface", "conversation_id"] {
+                        if !obj.contains_key(k) {
+                            if let Some(v) = t_obj.get(k) {
+                                obj.insert(k.to_string(), v.clone());
+                            }
+                        }
+                    }
+                }
+                if !obj.contains_key("rounds") {
+                    if let Some(turns) = obj.get("turns").cloned() {
+                        obj.insert("rounds".to_string(), turns);
+                    } else if let Some(msgs) = obj.get("messages").cloned() {
+                        obj.insert("rounds".to_string(), msgs);
+                    }
+                }
+            }
+            let body = serde_json::to_string(&normalized).unwrap_or_else(|_| "{}".to_string());
+            send_reply_frame(
+                engine,
+                event,
+                "snapshot_reply",
+                "snapshot_reply",
+                json!({
+                    "in_reply_to_request_id": request_id,
+                    "ok": true,
+                    "structured_body": true,
+                }),
+                body,
+            )
+            .await;
+        }
+        Err(err) => {
+            send_reply_frame(
+                engine,
+                event,
+                "snapshot_reply",
+                "snapshot_reply_err",
+                json!({
+                    "in_reply_to_request_id": request_id,
+                    "ok": false,
+                    "error": { "code": err.code, "message": err.message },
+                }),
+                String::new(),
+            )
+            .await;
+        }
+    }
+}
+
+fn extract_board_sync_payload(event: &RelayInboundEvent) -> Option<Value> {
+    if let Some(d) = event.frame.get("data").filter(|v| v.is_object()) {
+        return Some(d.clone());
+    }
+    if let Some(rd) = event.frame.pointer("/meta/relay_data").filter(|v| v.is_object()) {
+        return Some(rd.clone());
+    }
+    event
+        .frame
+        .get("body")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+}
+
+fn parse_wire_board_status(raw: Option<&str>) -> BoardStatus {
+    match raw {
+        Some("archived") => BoardStatus::Archived,
+        _ => BoardStatus::Active,
+    }
+}
+
+fn parse_wire_archive_reason(raw: Option<&str>) -> Option<BoardArchiveReason> {
+    match raw {
+        Some("manual_dissolve") => Some(BoardArchiveReason::ManualDissolve),
+        Some("auto_inactive_31d" | "inactivity_timeout") => Some(BoardArchiveReason::AutoInactive31d),
+        _ => None,
+    }
+}
+
+fn parse_wire_members(raw: Option<&Value>) -> Vec<(BoardIdentity, BoardSubscriptionState, BoardDeliveryMode, BoardFilterMode, Vec<String>, Option<String>)> {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in arr {
+        let ident_val = m.get("identity").unwrap_or(m);
+        let Ok(ident) = serde_json::from_value::<BoardIdentity>(ident_val.clone()) else {
+            continue;
+        };
+        let sub_state = match m.get("subscription_state").and_then(Value::as_str) {
+            Some("unsubscribed") => BoardSubscriptionState::Unsubscribed,
+            _ => BoardSubscriptionState::Active,
+        };
+        let del_mode = match m.get("delivery_mode").and_then(Value::as_str) {
+            Some("poll") => BoardDeliveryMode::Poll,
+            _ => BoardDeliveryMode::Event,
+        };
+        let flt_mode = match m.get("filter_mode").and_then(Value::as_str) {
+            Some("mute") => BoardFilterMode::Mute,
+            Some("only" | "selected") => BoardFilterMode::Only,
+            _ => BoardFilterMode::All,
+        };
+        let flt_targets: Vec<String> = m
+            .get("filter_targets")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let joined_at = m.get("joined_at").and_then(Value::as_str).map(str::to_string);
+        out.push((ident, sub_state, del_mode, flt_mode, flt_targets, joined_at));
+    }
+    out
+}
+
+fn apply_snapshot_from_wire(
+    store: &mut crate::serve::store::CoreStore,
+    from_machine: &str,
+    b: &Value,
+    force_manual_dissolve: bool,
+) -> Option<(String, i64, i64, i64)> {
+    let board_id = b.get("board_id").and_then(Value::as_str)?;
+    let host_machine_id = b
+        .get("host_machine_id")
+        .and_then(Value::as_str)
+        .unwrap_or(from_machine);
+    let now = now_iso();
+    let title = b.get("title").and_then(Value::as_str).unwrap_or(board_id);
+    let status = if force_manual_dissolve {
+        BoardStatus::Archived
+    } else {
+        parse_wire_board_status(b.get("status").and_then(Value::as_str))
+    };
+    let state_version = b.get("state_version").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let meta_version = b.get("meta_version").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let archive_version = b.get("archive_version").and_then(Value::as_i64).unwrap_or(0).max(0);
+    let archive_reason = if force_manual_dissolve {
+        Some(BoardArchiveReason::ManualDissolve)
+    } else {
+        parse_wire_archive_reason(b.get("archive_reason").and_then(Value::as_str))
+    };
+    let settings: BoardSettings = b
+        .get("settings")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let created_at = b.get("created_at").and_then(Value::as_str).unwrap_or(&now);
+    let last_active_at = b.get("last_active_at").and_then(Value::as_str).unwrap_or(created_at);
+    let archived_at = if force_manual_dissolve {
+        Some(b.get("archived_at").and_then(Value::as_str).unwrap_or(&now))
+    } else {
+        b.get("archived_at").and_then(Value::as_str)
+    };
+    let creator_key = b.get("creator_key").and_then(Value::as_str);
+    let dissolved_by_key = b.get("dissolved_by_key").and_then(Value::as_str);
+    let parsed_members = parse_wire_members(b.get("members"));
+    let remote_members: Vec<BoardRemoteMember<'_>> = parsed_members
+        .iter()
+        .map(|(ident, sub, del, flt, targets, joined)| BoardRemoteMember {
+            identity: ident,
+            subscription_state: *sub,
+            delivery_mode: *del,
+            filter_mode: *flt,
+            filter_targets: targets,
+            joined_at: joined.as_deref(),
+        })
+        .collect();
+    let _ = store.apply_remote_board_snapshot(
+        from_machine,
+        BoardRemoteSnapshot {
+            board_id,
+            host_machine_id,
+            title,
+            status,
+            state_version,
+            meta_version,
+            archive_version,
+            archive_reason,
+            settings,
+            creator_key,
+            created_at,
+            last_active_at,
+            archived_at,
+            dissolved_by_key,
+            members: &remote_members,
+            now_iso: &now,
+        },
+    );
+    Some((board_id.to_string(), state_version, meta_version, archive_version))
+}
+
+fn apply_single_wire_post(
+    engine: &CoreEngine,
+    store: &mut crate::serve::store::CoreStore,
+    from_machine: &str,
+    board_id: &str,
+    state_ver: i64,
+    post_val: &Value,
+    fallback_origin_id: &str,
+) -> Option<i64> {
+    let author: BoardIdentity = serde_json::from_value(post_val.get("author")?.clone()).ok()?;
+    let seq = post_val.get("seq").and_then(Value::as_i64).unwrap_or(0);
+    if seq < 1 {
+        return None;
+    }
+    let body = post_val.get("body").and_then(Value::as_str).unwrap_or("");
+    let mentions: Vec<String> = post_val
+        .get("mentions")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let files: Vec<BoardPostFile> = post_val
+        .get("files")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let created_at = post_val
+        .get("created_at")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(now_iso);
+    let origin_post_id = post_val
+        .get("origin_client_post_id")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_origin_id);
+    if let Ok(res) = store.apply_remote_board_post(BoardPostReplay {
+        board_id,
+        host_machine_id: from_machine,
+        seq,
+        incoming_state_version: state_ver,
+        post: BoardPostDraft {
+            author: &author,
+            body,
+            mentions: &mentions,
+            files: &files,
+            created_at: &created_at,
+            origin_client_post_id: origin_post_id,
+        },
+    }) {
+        if res.applied {
+            if let (Some(post), Ok(Some(board))) = (res.post, store.get_board(board_id)) {
+                crate::serve::engine::board_notifier::enqueue_post_notifications(
+                    store,
+                    &board,
+                    &post,
+                    &engine.local_machine_id,
+                );
+            }
+        }
+        return Some(seq);
+    }
+    None
+}
+
+async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) {
+    let Some(payload) = extract_board_sync_payload(event) else {
+        return;
+    };
+    let kind = payload
+        .get("kind")
+        .or_else(|| event.frame.pointer("/meta/kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let mut acks: Vec<Value> = Vec::new();
+    {
+        let mut store = engine.lock_store();
+        match kind {
+            "host_deleted_tombstone" => {
+                // ONLY `board_state_sync` + `kind == "host_deleted_tombstone"` permanently tombstones a board!
+                if event.op != "board_state_sync" {
+                    return;
+                }
+                if let Some(tombs) = payload.get("tombstones").and_then(Value::as_array) {
+                    let now = now_iso();
+                    for t in tombs {
+                        let Some(bid) = t.get("board_id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let fver = t.get("final_state_version").and_then(Value::as_i64).unwrap_or(1).max(1);
+                        let del_by = t.get("deleted_by_key").and_then(Value::as_str);
+                        let del_at = t.get("deleted_at").and_then(Value::as_str).unwrap_or(&now);
+                        let _ = store.apply_remote_board_tombstone(
+                            &event.from_machine,
+                            BoardRemoteTombstone {
+                                board_id: bid,
+                                host_machine_id: &event.from_machine,
+                                final_state_version: fver,
+                                deleted_by_key: del_by,
+                                deleted_at: del_at,
+                                now_iso: &now,
+                            },
+                        );
+                        acks.push(json!({ "board_id": bid, "tombstone_version": fver }));
+                    }
+                }
+            }
+            "host_state_push" | "host_push_batch" => {
+                if let Some(boards) = payload.get("boards").and_then(Value::as_array) {
+                    for b in boards {
+                        let Some((bid, st_ver, meta_ver, _arch_ver)) =
+                            apply_snapshot_from_wire(&mut store, &event.from_machine, b, false)
+                        else {
+                            continue;
+                        };
+                        let mut max_seq = 0i64;
+                        if let Some(posts) = b.get("posts").and_then(Value::as_array) {
+                            for p in posts {
+                                if let Some(s) = apply_single_wire_post(
+                                    engine,
+                                    &mut store,
+                                    &event.from_machine,
+                                    &bid,
+                                    st_ver,
+                                    p,
+                                    &event.relay_id,
+                                ) {
+                                    max_seq = max_seq.max(s);
+                                }
+                            }
+                        }
+                        acks.push(json!({
+                            "board_id": bid,
+                            "acked_seq": max_seq,
+                            "acked_state_version": st_ver,
+                            "acked_meta_version": meta_ver,
+                        }));
+                    }
+                }
+            }
+            "client_post_submit" => {
+                // Remote participant submitted a post to a board hosted on THIS machine
+                // Support both Node `actor` and Rust `author` fields + preserve `files`!
+                if let (Some(bid), Some(author_val)) = (
+                    payload.get("board_id").and_then(Value::as_str),
+                    payload.get("actor").or_else(|| payload.get("author")),
+                ) {
+                    if let (Ok(author), Ok(Some(board))) = (
+                        serde_json::from_value::<BoardIdentity>(author_val.clone()),
+                        store.get_board(bid),
+                    ) {
+                        if board.host_machine_id == engine.local_machine_id
+                            && author.machine_id == event.from_machine
+                        {
+                            let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
+                            let mentions: Vec<String> = payload
+                                .get("mentions")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                                .unwrap_or_default();
+                            let files: Vec<BoardPostFile> = payload
+                                .get("files")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                .unwrap_or_default();
+                            let origin_id = payload
+                                .get("origin_client_post_id")
+                                .or_else(|| payload.get("local_post_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or(&event.relay_id);
+                            let now = now_iso();
+                            let created_at = payload.get("created_at").and_then(Value::as_str).unwrap_or(&now);
+                            if let Ok(res) = store.append_board_post(BoardPostAppend {
+                                board_id: bid,
+                                host_machine_id: &engine.local_machine_id,
+                                post: BoardPostDraft {
+                                    author: &author,
+                                    body,
+                                    mentions: &mentions,
+                                    files: &files,
+                                    created_at,
+                                    origin_client_post_id: origin_id,
+                                },
+                            }) {
+                                if !res.deduplicated {
+                                    crate::serve::engine::board_notifier::enqueue_post_notifications(
+                                        &mut store,
+                                        &board,
+                                        &res.post,
+                                        &engine.local_machine_id,
+                                    );
+                                }
+                                acks.push(json!({
+                                    "board_id": bid,
+                                    "local_post_id": payload.get("local_post_id"),
+                                    "acked_seq": res.post.seq,
+                                    "acked_state_version": board.state_version,
+                                    "acked_meta_version": board.meta_version,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Single-post fallback format `{ board_id, post }`
+                if let (Some(bid), Some(post_val)) = (
+                    payload
+                        .get("board_id")
+                        .or_else(|| event.frame.pointer("/meta/board_id"))
+                        .and_then(Value::as_str),
+                    payload.get("post"),
+                ) {
+                    let st_ver = payload.get("state_version").and_then(Value::as_i64).unwrap_or(0);
+                    if let Some(seq) = apply_single_wire_post(
+                        engine,
+                        &mut store,
+                        &event.from_machine,
+                        bid,
+                        st_ver,
+                        post_val,
+                        &event.relay_id,
+                    ) {
+                        acks.push(json!({ "board_id": bid, "acked_seq": seq }));
+                    }
+                }
+            }
+        }
+    }
+
+    if !acks.is_empty() {
+        let mut boards_ack: Vec<Value> = Vec::new();
+        let mut tombs_ack: Vec<Value> = Vec::new();
+        let mut control_replies: Vec<Value> = Vec::new();
+        for a in &acks {
+            if a.get("tombstone_version").is_some() {
+                tombs_ack.push(json!({
+                    "ok": true,
+                    "board_id": a["board_id"],
+                    "final_state_version": a["tombstone_version"],
+                }));
+            } else {
+                let st_ver = a.get("acked_state_version").cloned().unwrap_or(json!(0));
+                let seq = a.get("acked_seq").cloned().unwrap_or(json!(0));
+                let lpid = a.get("local_post_id").and_then(Value::as_str);
+                boards_ack.push(json!({
+                    "ok": true,
+                    "board_id": a["board_id"],
+                    "local_post_id": a.get("local_post_id").cloned().unwrap_or(Value::Null),
+                    "acked_seq": seq,
+                    "state_version": st_ver,
+                    "acked_state_version": st_ver,
+                    "acked_meta_version": a.get("acked_meta_version").cloned().unwrap_or(json!(0)),
+                }));
+                if let Some(lp) = lpid {
+                    control_replies.push(json!({
+                        "ok": true,
+                        "status": "acked",
+                        "board_id": a["board_id"],
+                        "local_post_id": lp,
+                        "seq": seq,
+                        "state_version": st_ver,
+                    }));
+                }
+            }
+        }
+        let mut ack_payload = json!({
+            "kind": "board_ack",
+            "acks": acks,
+            "boards": boards_ack,
+            "tombstones": tombs_ack,
+        });
+        if !control_replies.is_empty() {
+            ack_payload["control_replies"] = Value::Array(control_replies.clone());
+            if control_replies.len() == 1 {
+                ack_payload["control_reply"] = control_replies[0].clone();
+            }
+        }
+        let body = serde_json::to_string(&ack_payload).unwrap_or_else(|_| "{}".to_string());
+        send_reply_frame(
+            engine,
+            event,
+            "board_ack",
+            "board_ack",
+            json!({ "kind": "board_ack", "relay_data": ack_payload }),
+            body,
+        )
+        .await;
+    }
+}
+
+/// CRITICAL (B/P0-6): In Node `board-sync.mjs:1340-1435`, `op: "board_dissolved"` is a
+/// RECOVERABLE manual-dissolve archive (`status: "archived", archive_reason: "manual_dissolve"`),
+/// NEVER an irreversible permanent deletion tombstone! Send `board_ack` back so host stops retrying.
+async fn ingest_board_dissolved(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) {
+    let Some(payload) = extract_board_sync_payload(event) else {
+        return;
+    };
+    let applied = {
+        let mut store = engine.lock_store();
+        apply_snapshot_from_wire(&mut store, &event.from_machine, &payload, true)
+    };
+    if let Some((bid, st_ver, meta_ver, arch_ver)) = applied {
+        let dissolve_ver = arch_ver.max(st_ver);
+        let ack_entry = json!({
+            "ok": true,
+            "board_id": bid,
+            "acked_seq": 0,
+            "state_version": st_ver,
+            "acked_state_version": st_ver,
+            "acked_meta_version": meta_ver,
+            "notified_dissolve_version": dissolve_ver,
+        });
+        let ack_payload = json!({
+            "kind": "board_ack",
+            "acks": [ack_entry.clone()],
+            "boards": [ack_entry],
+            "tombstones": [],
+        });
+        let body = serde_json::to_string(&ack_payload).unwrap_or_else(|_| "{}".to_string());
+        send_reply_frame(
+            engine,
+            event,
+            "board_ack",
+            "board_dissolved_ack",
+            json!({ "kind": "board_ack", "relay_data": ack_payload }),
+            body,
+        )
+        .await;
+    }
+}
+
+fn ingest_board_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
+    let Some(payload) = extract_board_sync_payload(event) else {
+        return;
+    };
+    let now = now_iso();
+    let mut store = engine.lock_store();
+
+    // Only transition outbox when `event.from_machine` owns `item.host_machine_id`,
+    // and map rejections honestly to RejectedArchived/RejectedDeleted/DeadLetter (NEVER false Acked!).
+    let settle_outbox = |store: &mut crate::serve::store::CoreStore,
+                         local_post_id: &str,
+                         ok_flag: bool,
+                         status_hint: Option<&str>,
+                         err_code: Option<&str>| {
+        if let Ok(Some(item)) = store.get_board_remote_outbox(local_post_id) {
+            if item.host_machine_id != event.from_machine {
+                return;
+            }
+            if matches!(
+                item.status,
+                crate::serve::store::BoardOutboxStatus::Sent
+                    | crate::serve::store::BoardOutboxStatus::Unknown
+                    | crate::serve::store::BoardOutboxStatus::Pending
+            ) {
+                let target_status = if ok_flag {
+                    crate::serve::store::BoardOutboxStatus::Acked
+                } else {
+                    match status_hint.or(err_code) {
+                        Some("rejected_archived" | "board_archived") => {
+                            crate::serve::store::BoardOutboxStatus::RejectedArchived
+                        }
+                        Some("rejected_deleted" | "board_deleted_tombstone" | "board_not_found") => {
+                            crate::serve::store::BoardOutboxStatus::RejectedDeleted
+                        }
+                        _ => crate::serve::store::BoardOutboxStatus::DeadLetter,
+                    }
+                };
+                let _ = store.patch_board_outbox_status(
+                    local_post_id,
+                    crate::serve::store::BoardOutboxPatch {
+                        expected_status: item.status,
+                        expected_updated_at: &item.updated_at,
+                        status: target_status,
+                        retry_count: None,
+                        next_retry_at: None,
+                        last_error_code: if ok_flag { None } else { Some(err_code.or(status_hint)) },
+                        now_iso: &now,
+                    },
+                );
+            }
+        }
+    };
+
+    if let Some(acks) = payload.get("acks").and_then(Value::as_array) {
+        for ack in acks {
+            if ack.get("ok").and_then(Value::as_bool) == Some(false) {
+                if let Some(lpid) = ack.get("local_post_id").and_then(Value::as_str) {
+                    settle_outbox(
+                        &mut store,
+                        lpid,
+                        false,
+                        ack.get("status").and_then(Value::as_str),
+                        ack.pointer("/error/code").and_then(Value::as_str),
+                    );
+                }
+                continue;
+            }
+            if let Some(lpid) = ack.get("local_post_id").and_then(Value::as_str) {
+                settle_outbox(&mut store, lpid, true, None, None);
+            }
+            let Some(bid) = ack.get("board_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(tver) = ack
+                .get("tombstone_version")
+                .or_else(|| ack.get("final_state_version"))
+                .and_then(Value::as_i64)
+            {
+                let _ = store.ack_board_tombstone_sync(bid, &event.from_machine, tver);
+                continue;
+            }
+            let seq = ack.get("acked_seq").and_then(Value::as_i64).unwrap_or(0);
+            let st = ack
+                .get("acked_state_version")
+                .or_else(|| ack.get("state_version"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let mv = ack
+                .get("acked_meta_version")
+                .or_else(|| ack.get("meta_version"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let dv = ack.get("notified_dissolve_version").and_then(Value::as_i64).unwrap_or(0);
+            let _ = store.advance_board_sync_state(
+                bid,
+                &event.from_machine,
+                BoardSyncAdvance {
+                    acked_seq: seq,
+                    acked_state_version: st,
+                    acked_meta_version: mv,
+                    notified_dissolve_version: dv,
+                    synced_at: Some(&now),
+                },
+            );
+        }
+    }
+
+    if let Some(boards) = payload.get("boards").and_then(Value::as_array) {
+        for b in boards {
+            if b.get("ok").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if let Some(lpid) = b.get("local_post_id").and_then(Value::as_str) {
+                settle_outbox(&mut store, lpid, true, None, None);
+            }
+            if let Some(bid) = b.get("board_id").and_then(Value::as_str) {
+                let seq = b.get("acked_seq").and_then(Value::as_i64).unwrap_or(0);
+                let st = b
+                    .get("acked_state_version")
+                    .or_else(|| b.get("state_version"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let mv = b
+                    .get("acked_meta_version")
+                    .or_else(|| b.get("meta_version"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let dv = b.get("notified_dissolve_version").and_then(Value::as_i64).unwrap_or(0);
+                let _ = store.advance_board_sync_state(
+                    bid,
+                    &event.from_machine,
+                    BoardSyncAdvance {
+                        acked_seq: seq,
+                        acked_state_version: st,
+                        acked_meta_version: mv,
+                        notified_dissolve_version: dv,
+                        synced_at: Some(&now),
+                    },
+                );
+            }
+        }
+    }
+    if let Some(tombs) = payload.get("tombstones").and_then(Value::as_array) {
+        for t in tombs {
+            if t.get("ok").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if let (Some(bid), Some(fver)) = (
+                t.get("board_id").and_then(Value::as_str),
+                t.get("final_state_version")
+                    .or_else(|| t.get("tombstone_version"))
+                    .and_then(Value::as_i64),
+            ) {
+                let _ = store.ack_board_tombstone_sync(bid, &event.from_machine, fver);
+            }
+        }
+    }
+    let mut ctrl_items: Vec<&Value> = Vec::new();
+    if let Some(cr) = payload.get("control_reply").filter(|v| v.is_object()) {
+        ctrl_items.push(cr);
+    }
+    if let Some(arr) = payload.get("control_replies").and_then(Value::as_array) {
+        for cr in arr {
+            if cr.is_object() {
+                ctrl_items.push(cr);
+            }
+        }
+    }
+    for cr in ctrl_items {
+        if let Some(lpid) = cr.get("local_post_id").and_then(Value::as_str) {
+            let ok_flag = cr.get("ok").and_then(Value::as_bool) == Some(true);
+            let st_hint = cr.get("status").and_then(Value::as_str);
+            let err_code = cr
+                .pointer("/error/code")
+                .or_else(|| cr.get("error_code"))
+                .and_then(Value::as_str);
+            settle_outbox(&mut store, lpid, ok_flag, st_hint, err_code);
+        }
+    }
+}
+
+fn ingest_cloud_webhook(engine: &CoreEngine, event: &RelayInboundEvent) {
+    let raw_payload = event
+        .frame
+        .get("payload")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| {
+            event
+                .frame
+                .get("body")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        })
+        .unwrap_or_else(|| {
+            json!({
+                "raw_body": event.frame.get("body").cloned().unwrap_or(Value::Null),
+                "meta": event.frame.get("meta").cloned().unwrap_or(Value::Null),
+            })
+        });
+    let hook_name: String = raw_payload
+        .get("hook_token")
+        .or_else(|| raw_payload.get("source"))
+        .or_else(|| raw_payload.get("event"))
+        .and_then(Value::as_str)
+        .unwrap_or("generic")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .take(64)
+        .collect();
+    let topic = event
+        .frame
+        .pointer("/meta/topic")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("cloud.webhook.{hook_name}"));
+    let title = raw_payload
+        .get("title")
+        .or_else(|| event.frame.pointer("/meta/title"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Cloud Webhook: {hook_name}"));
+    let summary = raw_payload
+        .get("summary")
+        .or_else(|| event.frame.pointer("/meta/summary"))
+        .or_else(|| event.frame.get("body"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let _ = crate::serve::engine::events::ingest_external_webhook_event(
+        engine,
+        &topic,
+        &title,
+        safe_utf8_prefix(&summary, 1800),
+        &event.relay_id,
+        raw_payload,
+    );
+}
+
+async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEvent) -> bool {
+    let frame = &event.frame;
+    let source_str = frame.get("source").and_then(Value::as_str).unwrap_or("");
+    let parts: Vec<&str> = source_str.splitn(3, '/').collect();
+    let (src_host, src_surface, src_conv) = if parts.len() == 3 {
+        (parts[0], parts[1], parts[2])
+    } else if parts.len() == 2 {
+        (parts[0], default_surface_for_host(parts[0]), parts[1])
+    } else {
+        ("antigravity", "desktop", source_str)
+    };
+    let remote_caller = StoreIdentity {
+        machine_id: event.from_machine.clone(),
+        host: src_host.to_string(),
+        surface: src_surface.to_string(),
+        conversation_id: src_conv.to_string(),
+    };
+    let Ok(source_key) = identity_key(&remote_caller) else {
+        return true;
+    };
+
+    let recipients = frame
+        .get("recipients")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if recipients.is_empty() {
+        return true;
+    }
+
+    let body = frame.get("body").and_then(Value::as_str).unwrap_or("");
+    let meta = frame.get("meta").cloned().unwrap_or_else(|| json!({}));
+    let relay_request_id = meta
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or(&event.relay_id)
+        .to_string();
+    // Map `endpoint -> origin_message_id` from Node's `meta.origin_members` (fixes B/P0-5!)
+    let mut origin_members_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Some(arr) = meta.get("origin_members").and_then(Value::as_array) {
+        for m in arr {
+            if let (Some(ep), Some(mid)) = (
+                m.get("endpoint").and_then(Value::as_str),
+                m.get("message_id").and_then(Value::as_str),
+            ) {
+                origin_members_map.insert(ep.to_string(), mid.to_string());
+            }
+        }
+    }
+    let delivery_policy = meta
+        .get("delivery_policy")
+        .and_then(Value::as_str)
+        .unwrap_or("next_model_boundary");
+    let reply_required = meta
+        .get("reply_required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let in_reply_to = frame.get("in_reply_to").and_then(Value::as_str);
+
+    let mut full_body = body.to_string();
+    if !event.attachments.is_empty() {
+        full_body.push_str("\n\n【跨机附件（已安全落盘）】");
+        for (idx, att) in event.attachments.iter().enumerate() {
+            full_body.push_str(&format!(
+                "\n- {}. {}（{} B，SHA256: {}…）\n  路径：{}",
+                idx + 1,
+                att.original_name,
+                att.bytes,
+                safe_utf8_prefix(&att.sha256, 16),
+                att.local_path.to_string_lossy()
+            ));
+        }
+    }
+
+    let principal = build_relay_message_principal(engine, &event.from_machine);
+    let verified_route = event.original_route();
+    let mut all_persisted = true;
+    let mut delivered_receipts: Vec<Value> = Vec::new();
+
+    for raw_r in recipients {
+        let Some(target_id) = parse_recipient_identity(&raw_r, &engine.local_machine_id) else {
+            continue;
+        };
+        if target_id.machine_id != engine.local_machine_id || target_id.conversation_id.is_empty() {
+            continue;
+        }
+        let resolved = match resolve_concrete_identity(engine, &principal, &target_id, None, None) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let ep_str = format!(
+            "{}/{}/{}",
+            target_id.host, target_id.surface, target_id.conversation_id
+        );
+        let origin_msg_id = origin_members_map
+            .get(&ep_str)
+            .cloned()
+            .unwrap_or_else(|| relay_request_id.clone());
+
+        let local_message_id = Uuid::new_v4().to_string();
+        let local_delivery_id = Uuid::new_v4().to_string();
+        let created_at = now_iso();
+        let dedupe_key = format!(
+            "rly-in:{}:{}",
+            event.relay_id,
+            safe_utf8_prefix(&resolved.binding_id, 32)
+        );
+        let payload_hash = sha256_hex(
+            json!({ "relay_id": event.relay_id, "target": resolved.target_key, "body": full_body })
+                .to_string()
+                .as_bytes(),
+        );
+
+        let message_rec = json!({
+            "message_id": local_message_id,
+            "source_key": source_key,
+            "target_key": resolved.target_key,
+            "dedupe_key": dedupe_key,
+            "payload_hash": payload_hash,
+            "principal_id": principal.id,
+            "relay_inbound": true,
+            "relay_request_id": relay_request_id,
+            "envelope": {
+                "caller": remote_caller,
+                "origin": {
+                    "kind": "agent_message",
+                    "channel": "remote_relay",
+                    "source_ref": event.relay_id,
+                },
+                "target": resolved.to_target_json(),
+                "dedupe_key": dedupe_key,
+                "text": full_body,
+                "attachment_refs": [],
+                "delivery_policy": delivery_policy,
+                "reply_required": reply_required,
+                "expires_at": (Utc::now() + chrono::Duration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true),
+                "in_reply_to": in_reply_to,
+                "origin_receipt_binding": Value::Null,
+            },
+            "created_at": created_at,
+            "delivery_status": "prepared",
+        });
+
+        let delivery_rec = json!({
+            "delivery_id": local_delivery_id,
+            "message_id": local_message_id,
+            "target_key": resolved.target_key,
+            "target_snapshot": resolved.to_snapshot_json(),
+            "status": "prepared",
+            "attempt_count": 0,
+            "created_at": created_at,
+            "updated_at": created_at,
+        });
+
+        let staged_id = {
+            let mut store = engine.lock_store();
+            match store.stage_message(&message_rec, &delivery_rec) {
+                Ok(staged) if !staged.duplicate => {
+                    let mid = staged.message["message_id"]
+                        .as_str()
+                        .unwrap_or(&local_message_id)
+                        .to_string();
+                    let (r_key, r_group, r_gen) = match verified_route {
+                        Some(ref r) => (r.relay_key.clone(), r.group_id.clone(), r.route_generation),
+                        None => (
+                            format!("cloud-{}", event.from_machine),
+                            format!("M_{}", event.from_machine),
+                            1,
+                        ),
+                    };
+                    if store
+                        .bind_relay_inbound(&RelayAckRoute {
+                            local_message_id: mid.clone(),
+                            origin_relay_id: event.relay_id.clone(),
+                            origin_message_id: origin_msg_id.clone(),
+                            from_machine: event.from_machine.clone(),
+                            reply_relay_key: r_key,
+                            reply_group_id: r_group,
+                            reply_route_generation: r_gen,
+                            target_key: resolved.target_key.clone(),
+                        })
+                        .is_err()
+                    {
+                        all_persisted = false;
+                        None
+                    } else {
+                        // Honest delivery_ack: only staged locally ("prepared"), NOT false-green "accepted"!
+                        delivered_receipts.push(json!({
+                            "local_message_id": mid,
+                            "origin_message_id": origin_msg_id,
+                            "target_key": resolved.target_key,
+                            "delivery_status": "prepared",
+                        }));
+                        Some(mid)
+                    }
+                }
+                Ok(staged) => {
+                    if let Some(mid) = staged.message["message_id"].as_str() {
+                        let cur_st = staged.message["delivery_status"]
+                            .as_str()
+                            .unwrap_or("prepared");
+                        let ack_st = if cur_st == "accepted" { "accepted" } else { "prepared" };
+                        delivered_receipts.push(json!({
+                            "local_message_id": mid,
+                            "origin_message_id": origin_msg_id,
+                            "target_key": resolved.target_key,
+                            "delivery_status": ack_st,
+                        }));
+                    }
+                    None
+                }
+                Err(_) => {
+                    all_persisted = false;
+                    None
+                }
+            }
+        };
+
+        if let Some(mid) = staged_id {
+            engine.notify_message_event(&mid);
+            engine.wake_dispatcher();
+        }
+    }
+
+    if all_persisted && !delivered_receipts.is_empty() {
+        send_reply_frame(
+            engine,
+            &event,
+            "delivery_ack",
+            "delivery_ack",
+            json!({
+                "ok": true,
+                "origin_relay_id": event.relay_id,
+                "request_id": relay_request_id,
+                "recipient_deliveries": delivered_receipts,
+            }),
+            String::new(),
+        )
+        .await;
+    }
+
+    all_persisted
+}
+
+fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
+    let meta = event.frame.get("meta").unwrap_or(&Value::Null);
+    let meta_ok = meta.get("ok").and_then(Value::as_bool);
+    let request_id = meta.get("request_id").and_then(Value::as_str);
+
+    // Collect (origin_message_id, target_status) updates cleanly without defaulting failures to "accepted"!
+    let mut updates: Vec<(String, String)> = Vec::new();
+    if meta_ok == Some(false) {
+        let rej_code = meta
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            .unwrap_or("remote_rejected");
+        if let Some(req_id) = request_id {
+            let store = engine.lock_store();
+            if let Ok(Some(disp)) = store.read_relay_dispatch(req_id) {
+                if let Some(members) = disp.get("members").and_then(Value::as_array) {
+                    for m in members {
+                        if let Some(mid) = m.get("message_id").and_then(Value::as_str) {
+                            updates.push((mid.to_string(), format!("rejected:{rej_code}")));
+                        }
+                    }
+                }
+            }
+        }
+        if updates.is_empty() {
+            if let Some(orig) = meta
+                .get("origin_message_id")
+                .or_else(|| meta.get("request_id"))
+                .and_then(Value::as_str)
+            {
+                updates.push((orig.to_string(), format!("rejected:{rej_code}")));
+            }
+        }
+    } else if let Some(rows) = meta.get("recipient_deliveries").and_then(Value::as_array) {
+        let disp_members: std::collections::HashMap<String, String> = request_id
+            .and_then(|rid| engine.lock_store().read_relay_dispatch(rid).ok().flatten())
+            .and_then(|d| d.get("members").and_then(Value::as_array).cloned())
+            .map(|arr| {
+                arr.into_iter()
+                    .filter_map(|m| {
+                        Some((
+                            m.get("target_key")?.as_str()?.to_string(),
+                            m.get("message_id")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for row in rows {
+            let Some(st) = row.get("delivery_status").and_then(Value::as_str) else {
+                continue;
+            };
+            let mid = row
+                .get("origin_message_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    row.get("target_key")
+                        .and_then(Value::as_str)
+                        .and_then(|tk| disp_members.get(tk).cloned())
+                });
+            if let Some(mid) = mid {
+                if matches!(st, "accepted" | "failed_before_send" | "unknown") {
+                    updates.push((mid, st.to_string()));
+                }
+            }
+        }
+    } else if let (Some(orig), Some(st)) = (
+        meta.get("origin_message_id")
+            .or_else(|| meta.get("request_id"))
+            .and_then(Value::as_str),
+        meta.get("delivery_status").and_then(Value::as_str),
+    ) {
+        if matches!(st, "accepted" | "failed_before_send" | "unknown") {
+            updates.push((orig.to_string(), st.to_string()));
+        }
+    }
+
+    let mut store = engine.lock_store();
+    for (orig_msg_id, raw_st) in updates {
+        let (final_st, err_code) = if let Some(code) = raw_st.strip_prefix("rejected:") {
+            ("failed_before_send", Some(code))
+        } else {
+            (raw_st.as_str(), None)
+        };
+        if let Ok(Some(del)) = store.get_delivery_for_message(&orig_msg_id) {
+            let prev_status = del["status"].as_str().unwrap_or("");
+            let prev_attempt = del["attempt_count"].as_i64().unwrap_or(0);
+            if let Some(did) = del["delivery_id"].as_str() {
+                if prev_status != "accepted" && prev_status != final_st {
+                    let mut patch = json!({
+                        "status": final_st,
+                        "updated_at": now_iso(),
+                        "evidence": {
+                            "outcome": final_st,
+                            "source": "remote_relay_delivery_ack",
+                            "relay_id": event.relay_id,
+                        }
+                    });
+                    if let Some(code) = err_code {
+                        patch["error"] = json!({ "code": code, "message": "远端机器拒收了跨机消息" });
+                    }
+                    let _ = store.commit_delivery_transition(
+                        did,
+                        prev_status,
+                        prev_attempt,
+                        &patch,
+                        Some(final_st),
+                    );
+                    engine.notify_message_event(&orig_msg_id);
+                }
+            }
+        }
+    }
+}
+
+fn processing_rank(state: &str) -> u8 {
+    match state {
+        "pending" => 0,
+        "processing" => 1,
+        "done" | "failed" => 2,
+        _ => 0,
+    }
+}
+
+fn ingest_processing_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
+    let Some(orig_msg_id) = event
+        .frame
+        .pointer("/meta/origin_message_id")
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let Some(processing) = event
+        .frame
+        .pointer("/meta/processing")
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    if !matches!(processing, "processing" | "done" | "failed") {
+        return;
+    }
+    let ack_seq = event
+        .frame
+        .pointer("/meta/ack_seq")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+
+    let mut store = engine.lock_store();
+    if let Ok(Some(msg)) = store.get_message(orig_msg_id) {
+        // Verify source machine matches the original message's target machine (prevents cross-peer spoof!)
+        let target_machine_ok = msg
+            .get("target_key")
+            .and_then(Value::as_str)
+            .and_then(|tk| serde_json::from_str::<Vec<String>>(tk).ok())
+            .and_then(|parts| parts.first().cloned())
+            .is_some_and(|mid| mid == event.from_machine);
+        if !target_machine_ok {
+            return;
+        }
+        // Strictly enforce monotonic partial order: terminal (`done`/`failed`) is NEVER overwritten or regressed!
+        let cur_state = msg.get("processing").and_then(Value::as_str).unwrap_or("pending");
+        let cur_rank = processing_rank(cur_state);
+        let in_rank = processing_rank(processing);
+        if cur_rank >= 2 || in_rank < cur_rank {
+            return;
+        }
+        let prev_seq = msg
+            .get("remote_processing_sequence")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if ack_seq <= prev_seq {
+            return;
+        }
+        let mut patch = json!({
+            "processing": processing,
+            "remote_processing_sequence": ack_seq,
+        });
+        if let Some(note) = event.frame.pointer("/meta/note").and_then(Value::as_str) {
+            patch["processing_note"] = json!(note);
+        }
+        if store.update_message(orig_msg_id, &patch).is_ok() {
+            // Align with Node `core-relay-bridge.mjs:1141`: a valid remote `processing_ack` proves
+            // the message was delivered and observed, so promote `unknown`/`prepared` delivery -> `accepted`!
+            if let Ok(Some(del)) = store.get_delivery_for_message(orig_msg_id) {
+                let prev_status = del["status"].as_str().unwrap_or("");
+                let prev_attempt = del["attempt_count"].as_i64().unwrap_or(0);
+                if matches!(prev_status, "unknown" | "prepared") {
+                    if let Some(did) = del["delivery_id"].as_str() {
+                        let del_patch = json!({
+                            "status": "accepted",
+                            "updated_at": now_iso(),
+                            "evidence": {
+                                "outcome": "accepted",
+                                "source": "remote_relay_processing_ack",
+                                "relay_id": event.relay_id,
+                            }
+                        });
+                        let _ = store.commit_delivery_transition(
+                            did,
+                            prev_status,
+                            prev_attempt,
+                            &del_patch,
+                            Some("accepted"),
+                        );
+                    }
+                }
+            }
+            let _ = store.append_event(
+                orig_msg_id,
+                "processing",
+                &json!({
+                    "processing": processing,
+                    "source": "remote_relay_processing_ack",
+                    "ack_seq": ack_seq,
+                }),
+            );
+            engine.notify_message_event(orig_msg_id);
+        }
+    }
+}

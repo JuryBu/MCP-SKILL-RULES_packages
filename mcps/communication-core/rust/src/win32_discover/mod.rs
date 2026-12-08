@@ -431,14 +431,21 @@ pub(crate) mod win32 {
         })
     }
 
+    pub(crate) fn try_list_tcp_listeners() -> Result<Vec<TcpListenerEntry>, String> {
+        let mut out = Vec::new();
+        collect_tcp4_listeners(&mut out)?;
+        collect_tcp6_listeners(&mut out)?;
+        Ok(out)
+    }
+
     pub(crate) fn list_tcp_listeners() -> Vec<TcpListenerEntry> {
         let mut out = Vec::new();
-        collect_tcp4_listeners(&mut out);
-        collect_tcp6_listeners(&mut out);
+        let _ = collect_tcp4_listeners(&mut out);
+        let _ = collect_tcp6_listeners(&mut out);
         out
     }
 
-    fn collect_tcp4_listeners(out: &mut Vec<TcpListenerEntry>) {
+    fn collect_tcp4_listeners(out: &mut Vec<TcpListenerEntry>) -> Result<(), String> {
         let mut size: u32 = 0;
         let rc = unsafe {
             GetExtendedTcpTable(
@@ -450,8 +457,11 @@ pub(crate) mod win32 {
                 0,
             )
         };
-        if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR) || size == 0 {
-            return;
+        if rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR {
+            return Err(format!("GetExtendedTcpTable(AF_INET) probe failed: {rc}"));
+        }
+        if size == 0 {
+            return Ok(());
         }
         let mut words = vec![0u32; ((size as usize).saturating_add(4096) + 3) / 4];
         for _ in 0..3 {
@@ -471,7 +481,7 @@ pub(crate) mod win32 {
                 let valid_bytes = (cap as usize).min(buf_bytes);
                 let row_offset = offset_of!(MIB_TCPTABLE_OWNER_PID, table);
                 if valid_bytes < row_offset {
-                    return;
+                    return Ok(());
                 }
                 let count = unsafe { std::ptr::read(words.as_ptr()) } as usize;
                 let max_count = (valid_bytes - row_offset) / size_of::<MIB_TCPROW_OWNER_PID>();
@@ -495,18 +505,19 @@ pub(crate) mod win32 {
                         pid: row.dwOwningPid,
                     });
                 }
-                return;
+                return Ok(());
             }
             if rc == ERROR_INSUFFICIENT_BUFFER {
                 let new_words = ((cap as usize).saturating_add(4096) + 3) / 4;
                 words.resize(new_words, 0);
             } else {
-                return;
+                return Err(format!("GetExtendedTcpTable(AF_INET) failed: {rc}"));
             }
         }
+        Err("GetExtendedTcpTable(AF_INET) buffer retries exhausted".to_string())
     }
 
-    fn collect_tcp6_listeners(out: &mut Vec<TcpListenerEntry>) {
+    fn collect_tcp6_listeners(out: &mut Vec<TcpListenerEntry>) -> Result<(), String> {
         let mut size: u32 = 0;
         let rc = unsafe {
             GetExtendedTcpTable(
@@ -518,8 +529,11 @@ pub(crate) mod win32 {
                 0,
             )
         };
-        if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR) || size == 0 {
-            return;
+        if rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR {
+            return Err(format!("GetExtendedTcpTable(AF_INET6) probe failed: {rc}"));
+        }
+        if size == 0 {
+            return Ok(());
         }
         let mut words = vec![0u32; ((size as usize).saturating_add(4096) + 3) / 4];
         for _ in 0..3 {
@@ -539,7 +553,7 @@ pub(crate) mod win32 {
                 let valid_bytes = (cap as usize).min(buf_bytes);
                 let row_offset = offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
                 if valid_bytes < row_offset {
-                    return;
+                    return Ok(());
                 }
                 let count = unsafe { std::ptr::read(words.as_ptr()) } as usize;
                 let max_count = (valid_bytes - row_offset) / size_of::<MIB_TCP6ROW_OWNER_PID>();
@@ -563,15 +577,16 @@ pub(crate) mod win32 {
                         pid: row.dwOwningPid,
                     });
                 }
-                return;
+                return Ok(());
             }
             if rc == ERROR_INSUFFICIENT_BUFFER {
                 let new_words = ((cap as usize).saturating_add(4096) + 3) / 4;
                 words.resize(new_words, 0);
             } else {
-                return;
+                return Err(format!("GetExtendedTcpTable(AF_INET6) failed: {rc}"));
             }
         }
+        Err("GetExtendedTcpTable(AF_INET6) buffer retries exhausted".to_string())
     }
 
     pub(crate) fn discover_matching_processes(expected: &Path) -> Result<Vec<DiscoveredProcess>, String> {

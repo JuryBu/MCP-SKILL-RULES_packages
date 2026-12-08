@@ -1,0 +1,328 @@
+//! Consolidated native Rust communication-core server (`comm-core serve`).
+//! Replaces both `live-service` (~200 MB Node) and `launch-core.mjs` (~56 MB Node)
+//! with a single ~15–25 MB native static binary sharing the exact 31-table `core.sqlite`.
+
+use std::fs;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{SecondsFormat, Utc};
+use clap::Args;
+use serde_json::json;
+
+pub mod channels;
+pub mod config;
+pub mod engine;
+pub mod hosts;
+pub mod http;
+pub mod lease;
+pub mod relay;
+pub mod store;
+
+use self::config::{DeploymentConfig, ServiceConfig};
+use self::engine::{CoreEngine, EngineToolAdapter};
+use self::http::{CoreHttpServerConfig, RunningMcpHttpServer};
+use self::lease::ActiveRuntimeLease;
+use self::store::CoreStore;
+
+#[derive(Debug, Clone, Args)]
+pub struct ServeArgs {
+    /// Path to active-service.config.json.
+    #[arg(long)]
+    pub config: PathBuf,
+
+    /// Path to actor-state directory (contains core.sqlite).
+    #[arg(long)]
+    pub state_dir: PathBuf,
+
+    /// Path to active-service.endpoint.json.
+    #[arg(long)]
+    pub endpoint_file: PathBuf,
+
+    /// Optional path to deployment JSON (boards / events / cloudRelay / alerts).
+    #[arg(long)]
+    pub deployment: Option<PathBuf>,
+
+    /// Allow recovering a confirmed-terminated runtime lock cleanly.
+    #[arg(long, default_value_t = false)]
+    pub recover_terminated: bool,
+}
+
+pub async fn run(args: ServeArgs) -> i32 {
+    match run_inner(args).await {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "serve_start_failed",
+                    "message": err,
+                })
+            );
+            1
+        }
+    }
+}
+
+async fn run_inner(args: ServeArgs) -> Result<(), String> {
+    let config = ServiceConfig::load_from_path(&args.config)?;
+    let deployment = match args.deployment {
+        Some(ref p) => Some(DeploymentConfig::load_from_path(p)?),
+        None => None,
+    };
+
+    fs::create_dir_all(&args.state_dir)
+        .map_err(|e| format!("failed to create state_dir: {e}"))?;
+
+    // 1) Acquire exclusive three-record runtime lease before touching SQLite
+    let mut lease = ActiveRuntimeLease::acquire(
+        &args.config,
+        &args.state_dir,
+        &args.endpoint_file,
+        args.recover_terminated,
+    )
+    .map_err(|e| format!("lease acquire failed: {e}"))?;
+
+    // 2) Open & validate 31-table CoreStore + recover any interrupted in-flight deliveries
+    let db_path = args.state_dir.join("core.sqlite");
+    let mut store = if db_path.exists() {
+        CoreStore::open_existing(&db_path).map_err(|e| format!("open_existing core.sqlite: {e}"))?
+    } else {
+        CoreStore::open(&db_path).map_err(|e| format!("open core.sqlite: {e}"))?
+    };
+    store
+        .quick_check()
+        .map_err(|e| format!("core.sqlite quick_check failed: {e}"))?;
+
+    let now_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let now_ms = Utc::now().timestamp_millis();
+    for round in 0..20 {
+        match store.recover_interrupted_deliveries(&now_iso, 500) {
+            Ok(0) => break,
+            Ok(_) => {
+                if round == 19 {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "startup_recovery_warn",
+                            "step": "recover_interrupted_deliveries",
+                            "message": "reached 20-round cap while interrupted deliveries remained",
+                        })
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "event": "startup_recovery_warn",
+                        "step": "recover_interrupted_deliveries",
+                        "message": err.to_string(),
+                    })
+                );
+                break;
+            }
+        }
+    }
+    if let Err(err) = store.recover_relay_dispatches() {
+        eprintln!(
+            "{}",
+            json!({
+                "event": "startup_recovery_warn",
+                "step": "recover_relay_dispatches",
+                "message": err.to_string(),
+            })
+        );
+    }
+    if let Err(err) = store.recover_relay_acks(now_ms) {
+        eprintln!(
+            "{}",
+            json!({
+                "event": "startup_recovery_warn",
+                "step": "recover_relay_acks",
+                "message": err.to_string(),
+            })
+        );
+    }
+    if let Err(err) = store.recover_interrupted_event_deliveries(now_ms) {
+        eprintln!(
+            "{}",
+            json!({
+                "event": "startup_recovery_warn",
+                "step": "recover_interrupted_event_deliveries",
+                "message": err.to_string(),
+            })
+        );
+    }
+    if let Err(err) = store.recover_interrupted_board_sync(now_ms, 60_000) {
+        eprintln!(
+            "{}",
+            json!({
+                "event": "startup_recovery_warn",
+                "step": "recover_interrupted_board_sync",
+                "message": err.to_string(),
+            })
+        );
+    }
+
+    // 3) Build consolidated CoreEngine & start background dispatch / event loops
+    let credentials = config.build_credentials()?;
+    let bind_port = config.port;
+    let engine = CoreEngine::build(store, config, args.state_dir.clone(), deployment.clone())?;
+    let mut bg_handles = engine.spawn_background_loops();
+
+    // 3b) Bootstrap native Rust CloudRelay (:443/:80 + LAN :19443 + OneBot direct fallback) if enabled
+    let relay_runtime = if let Some(ref dep) = deployment {
+        match engine::relay_bridge::bootstrap_cloud_relay(&engine, dep).await {
+            Ok(Some((bridge, mut handles))) => {
+                bg_handles.append(&mut handles);
+                Some(bridge)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    json!({ "event": "cloud_relay_bootstrap_warn", "message": err })
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // 4) Bind stateless MCP HTTP server & publish active-service.endpoint.json
+    let handler = Arc::new(EngineToolAdapter(Arc::clone(&engine)));
+    let http_cfg = CoreHttpServerConfig {
+        host: engine.config.host.clone(),
+        port: bind_port,
+        include_contacts: engine.address_book.is_some(),
+        include_multi_recipient: engine.config.multi_recipient_enabled,
+        include_boards: engine.boards_config.as_ref().is_some_and(|b| b.enabled),
+        include_events: engine.events_config.as_ref().is_some_and(|e| e.enabled),
+        ..CoreHttpServerConfig::default()
+    };
+    let http_server = RunningMcpHttpServer::bind_with_config(http_cfg, credentials, handler).await?;
+    let listening_url = http_server.url.clone();
+
+    lease
+        .publish(&listening_url)
+        .map_err(|e| format!("lease publish failed: {e}"))?;
+
+    // Emit machine-readable listening banner on stdout (matches launch-core / live-service contract)
+    let banner = json!({
+        "event": "listening",
+        "url": listening_url,
+        "pid": std::process::id(),
+        "runtime": "comm-core-rust",
+        "cloud_relay": relay_runtime.as_ref().map(|r| r.diagnostics()),
+    });
+    let _ = writeln!(std::io::stdout(), "{banner}");
+    let _ = std::io::stdout().flush();
+
+    // 5) Wait for graceful shutdown signal (Ctrl+C, SIGTERM, Windows close/shutdown, or stdin command)
+    wait_for_shutdown_signal().await;
+
+    // 6) Deterministic graceful drain & lease closure (bounded <= 4s total, well within launch's 8s cap)
+    engine.shutdown.cancel();
+    http_server.close_and_wait().await;
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(3_500);
+    if let Some(relay) = relay_runtime {
+        let _ = tokio::time::timeout(Duration::from_secs(2), relay.close()).await;
+    }
+    if !bg_handles.is_empty() {
+        let remaining = drain_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_secs(2));
+        let timed_out = if remaining.is_zero() {
+            true
+        } else {
+            tokio::time::timeout(remaining, futures_util::future::join_all(bg_handles.iter_mut()))
+                .await
+                .is_err()
+        };
+        if timed_out {
+            for handle in &bg_handles {
+                if !handle.is_finished() {
+                    handle.abort();
+                }
+            }
+        }
+    }
+    drop(bg_handles);
+    drop(engine);
+    let _ = lease.close();
+    drop(lease);
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    // Use a dedicated OS thread instead of `tokio::io::stdin()` so a blocked stdin read
+    // never blocks `tokio::runtime::Runtime::drop` during shutdown.
+    let (stdin_tx, stdin_rx) = tokio::sync::oneshot::channel::<()>();
+    let _ = std::thread::Builder::new()
+        .name("comm-core-stdin-watcher".to_string())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut lock = stdin.lock();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match lock.read_line(&mut line) {
+                    Ok(0) => break, // EOF in detached service mode: exit silently without triggering shutdown
+                    Ok(_) => {
+                        let cmd = line.trim();
+                        if cmd.eq_ignore_ascii_case("shutdown")
+                            || cmd.eq_ignore_ascii_case("exit")
+                            || cmd.eq_ignore_ascii_case("quit")
+                        {
+                            let _ = stdin_tx.send(());
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+    let stdin_shutdown = async move {
+        if stdin_rx.await.is_err() {
+            // Keep pending if stdin reached EOF in detached background service mode
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        let mut ctrl_c = tokio::signal::windows::ctrl_c().ok();
+        let mut ctrl_break = tokio::signal::windows::ctrl_break().ok();
+        let mut ctrl_close = tokio::signal::windows::ctrl_close().ok();
+        let mut ctrl_shutdown = tokio::signal::windows::ctrl_shutdown().ok();
+
+        tokio::select! {
+            _ = async {
+                if let Some(ref mut s) = ctrl_c { s.recv().await; } else { std::future::pending::<()>().await; }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = ctrl_break { s.recv().await; } else { std::future::pending::<()>().await; }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = ctrl_close { s.recv().await; } else { std::future::pending::<()>().await; }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = ctrl_shutdown { s.recv().await; } else { std::future::pending::<()>().await; }
+            } => {}
+            _ = stdin_shutdown => {}
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = stdin_shutdown => {}
+        }
+    }
+}

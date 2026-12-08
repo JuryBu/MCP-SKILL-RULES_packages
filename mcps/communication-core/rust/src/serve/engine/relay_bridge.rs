@@ -1,0 +1,1518 @@
+//! Production bridge welding Codex M4 (`CloudRelayTransport` + `LanDirectMesh` +
+//! `FallbackRelayTransport`) and M3 (`OneBotClient` + `relay_envelope`) into M5 `CoreEngine`.
+//!
+//! Strictly follows M4 persistence & ownership contracts:
+//! - Materializes inbound temp attachments into `<state_dir>/relay-inbound-attachments/r_<sha256>/`
+//!   (immune to `relay_id=".."` path traversal, symlink rejection, atomic write, SHA-256 verified)
+//!   BEFORE calling `FallbackRelayTransport::acknowledge(&event)`.
+//! - Persists inbound messages / board deltas / webhooks into `CoreStore` BEFORE acknowledging.
+//! - Uses `OneBotClient` directly as the optional QQ fallback backend (zero external `napcat-runtime`),
+//!   advancing `last_seq` ONLY upon `acknowledge()`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{SecondsFormat, Utc};
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::serve::channels::onebot::OneBotClient;
+use crate::serve::channels::relay_envelope::{
+    decode_relay_frame, encode_relay_frame, EncodeRelayInput, RelayEndpoint,
+};
+use crate::serve::config::{CloudRelayDeploymentConfig, DeploymentConfig, ScopeConfig};
+use crate::serve::engine::auth::{default_surface_for_host, sha256_hex};
+use crate::serve::engine::errors::EngineError;
+use crate::serve::engine::inbound_relay::ingest_relay_inbound_event;
+use crate::serve::engine::{CoreEngine, RelayBridge, RelayPeerInboundPolicy};
+use crate::serve::relay::lan_direct::{LanDirectMesh, LanDirectOptions};
+use crate::serve::relay::node_conn::NodeAuthConfig;
+use crate::serve::relay::pool::CloudRelayPoolConfig;
+use crate::serve::relay::ring_store::RelayRingStore;
+use crate::serve::relay::{
+    CloudRelayTransport, CloudRelayTransportOptions, FallbackPolicy, FallbackRelayTransport,
+    RelayBackend, RelayError, RelayFuture, RelayInboundAttachment, RelayInboundEvent,
+    RelayPeerConfig, RelayPollKind, RelayRouteIdentity, RelaySendRequest, RelaySendResult,
+};
+use crate::serve::store::{
+    BoardOutboxPatch, BoardOutboxStatus, RelayAckOutcome, StoreIdentity,
+};
+
+const MAX_INBOUND_MATERIALIZE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn endpoint_from_target_key(target_key: &str, fallback_machine: &str) -> String {
+    if let Ok(parts) = serde_json::from_str::<Vec<String>>(target_key) {
+        if parts.len() == 4 && !parts[1].is_empty() && !parts[3].is_empty() {
+            let surf = if parts[2].is_empty() {
+                default_surface_for_host(&parts[1])
+            } else {
+                parts[2].as_str()
+            };
+            return format!("{}/{}/{}", parts[1], surf, parts[3]);
+        }
+    }
+    format!("core/system/{fallback_machine}")
+}
+
+/// Direct OneBot v11 HTTP fallback backend implementing Codex M4's `RelayBackend`.
+/// Permanently replaces external Node `napcat-runtime` subprocesses.
+/// Advances per-group `last_seq` ONLY inside `acknowledge()` so unpersisted events are never lost.
+pub struct OneBotRelayBackend {
+    local_machine_id: String,
+    client: OneBotClient,
+    peers: HashMap<String, RelayPeerConfig>,
+    acked_seq: Mutex<HashMap<String, i64>>,
+}
+
+impl OneBotRelayBackend {
+    pub fn new(
+        local_machine_id: String,
+        client: OneBotClient,
+        peers: Vec<RelayPeerConfig>,
+    ) -> Self {
+        let map = peers
+            .into_iter()
+            .map(|p| (p.machine_id.clone(), p))
+            .collect();
+        Self {
+            local_machine_id,
+            client,
+            peers: map,
+            acked_seq: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl RelayBackend for OneBotRelayBackend {
+    fn send<'call>(
+        &'call self,
+        request: &'call RelaySendRequest,
+        cancel: &'call CancellationToken,
+    ) -> RelayFuture<'call, RelaySendResult> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(RelayError::new("ABORT_ERR", "cancelled").before_send());
+            }
+            let Some(peer) = self.peers.get(&request.target_machine) else {
+                return Err(
+                    RelayError::new("relay_route_not_found", "unknown QQ fallback peer")
+                        .before_send(),
+                );
+            };
+            let relay_id = format!("rly_{}", Uuid::new_v4());
+            let src_parts: Vec<&str> = request.source.splitn(3, '/').collect();
+            let source_ep = if src_parts.len() == 3 {
+                RelayEndpoint {
+                    host: src_parts[0].to_string(),
+                    surface: src_parts[1].to_string(),
+                    conversation_id: src_parts[2].to_string(),
+                }
+            } else {
+                RelayEndpoint {
+                    host: "antigravity".to_string(),
+                    surface: "desktop".to_string(),
+                    conversation_id: request.source.clone(),
+                }
+            };
+            let recipients_eps: Vec<RelayEndpoint> = request
+                .recipients
+                .iter()
+                .map(|r| {
+                    if let Some(s) = r.as_str() {
+                        let parts: Vec<&str> = s.splitn(3, '/').collect();
+                        if parts.len() == 3 {
+                            return RelayEndpoint {
+                                host: parts[0].to_string(),
+                                surface: parts[1].to_string(),
+                                conversation_id: parts[2].to_string(),
+                            };
+                        } else if parts.len() == 2 {
+                            return RelayEndpoint {
+                                host: parts[0].to_string(),
+                                surface: default_surface_for_host(parts[0]).to_string(),
+                                conversation_id: parts[1].to_string(),
+                            };
+                        }
+                    }
+                    RelayEndpoint {
+                        host: r["host"].as_str().unwrap_or("antigravity").to_string(),
+                        surface: r["surface"].as_str().unwrap_or("desktop").to_string(),
+                        conversation_id: r["conversation_id"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                            .to_string(),
+                    }
+                })
+                .collect();
+            let frame = EncodeRelayInput {
+                relay_id: Some(relay_id.clone()),
+                op: request.op.clone(),
+                from_machine: self.local_machine_id.clone(),
+                to_machine: request.target_machine.clone(),
+                source: source_ep,
+                recipients: recipients_eps,
+                in_reply_to: request.in_reply_to.clone(),
+                body: request.body.clone(),
+                meta: request.meta.clone(),
+            };
+            let encoded = encode_relay_frame(&frame, 1800, true)
+                .map_err(|e| RelayError::new("relay_frame_too_large", e.to_string()).before_send())?;
+            self.client
+                .send_group_msg(&peer.group_id, &encoded.frame_text)
+                .await
+                .map_err(|e| RelayError::new("qq_onebot_send_failed", e.to_string()).unknown())?;
+            Ok(RelaySendResult {
+                relay_id,
+                transport_mode: "qq_fallback".to_string(),
+                node_id: None,
+                bundle_id: None,
+            })
+        })
+    }
+
+    fn poll<'call>(
+        &'call self,
+        kind: RelayPollKind,
+        cancel: &'call CancellationToken,
+    ) -> RelayFuture<'call, Vec<RelayInboundEvent>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() || kind == RelayPollKind::Bundles {
+                return Ok(Vec::new());
+            }
+            let mut events = Vec::new();
+            for peer in self.peers.values() {
+                if peer.group_id.is_empty() || !peer.group_id.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(data) = self
+                    .client
+                    .get_group_msg_history(&peer.group_id, None, 20)
+                    .await
+                else {
+                    continue;
+                };
+                let Some(msgs) = data.get("messages").and_then(Value::as_array) else {
+                    continue;
+                };
+                let prev_seq = self
+                    .acked_seq
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&peer.group_id).copied())
+                    .unwrap_or(0);
+
+                for m in msgs {
+                    let seq = m.get("message_seq").and_then(Value::as_i64).unwrap_or(0);
+                    if seq <= prev_seq {
+                        continue;
+                    }
+                    let raw_text = m
+                        .get("raw_message")
+                        .or_else(|| m.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Ok(decoded) = decode_relay_frame(raw_text, 1800) {
+                        if decoded.to_machine == self.local_machine_id
+                            && decoded.from_machine == peer.machine_id
+                        {
+                            let recs: Vec<Value> = decoded
+                                .recipients
+                                .iter()
+                                .map(|ep| {
+                                    json!(format!("{}/{}/{}", ep.host, ep.surface, ep.conversation_id))
+                                })
+                                .collect();
+                            events.push(RelayInboundEvent {
+                                seq: seq.max(0) as u64,
+                                relay_id: decoded.relay_id,
+                                from_machine: decoded.from_machine,
+                                transport_mode: "qq_fallback".to_string(),
+                                op: decoded.op,
+                                frame: json!({
+                                    "source": decoded.source_text,
+                                    "recipients": recs,
+                                    "in_reply_to": decoded.in_reply_to,
+                                    "body": decoded.body,
+                                    "meta": decoded.meta,
+                                    "route_binding": RelayRouteIdentity::from(peer),
+                                }),
+                                attachments: Vec::new(),
+                                received_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(events)
+        })
+    }
+
+    fn acknowledge<'call>(
+        &'call self,
+        event: &'call RelayInboundEvent,
+    ) -> RelayFuture<'call, ()> {
+        Box::pin(async move {
+            if let Some(peer) = self.peers.get(&event.from_machine) {
+                if let Ok(mut g) = self.acked_seq.lock() {
+                    let cur = g.entry(peer.group_id.clone()).or_insert(0);
+                    *cur = (*cur).max(event.seq as i64);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn configured_route(&self, target_machine: &str) -> Option<RelayRouteIdentity> {
+        self.peers.get(target_machine).map(RelayRouteIdentity::from)
+    }
+
+    fn bundles_enabled(&self) -> bool {
+        false
+    }
+
+    fn healthy(&self) -> bool {
+        true
+    }
+
+    fn diagnostics(&self) -> Value {
+        json!({
+            "kind": "onebot_direct_rust",
+            "peers": self.peers.keys().collect::<Vec<_>>(),
+        })
+    }
+
+    fn close(&self) -> RelayFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// M5 implementation of `RelayBridge` backed by Codex M4's `FallbackRelayTransport`.
+pub struct M4RelayBridge {
+    transport: Arc<FallbackRelayTransport>,
+    local_machine_id: String,
+    peer_machines: Vec<String>,
+    pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, EngineError>>>>>,
+    last_board_push_at: Arc<Mutex<HashMap<(String, String), std::time::Instant>>>,
+    shutdown: CancellationToken,
+}
+
+impl M4RelayBridge {
+    pub fn new(
+        transport: Arc<FallbackRelayTransport>,
+        local_machine_id: String,
+        peer_machines: Vec<String>,
+        shutdown: CancellationToken,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            transport,
+            local_machine_id,
+            peer_machines,
+            pending_rpc: Arc::new(Mutex::new(HashMap::new())),
+            last_board_push_at: Arc::new(Mutex::new(HashMap::new())),
+            shutdown,
+        })
+    }
+
+    pub fn diagnostics(&self) -> Value {
+        self.transport.diagnostics()
+    }
+
+    pub async fn close(&self) {
+        let _ = self.transport.close().await;
+    }
+
+    /// Spawn inbound event consumer, outbound processing-ACK pump, and board sync pump.
+    pub fn spawn_workers(
+        self: &Arc<Self>,
+        engine: Arc<CoreEngine>,
+    ) -> Vec<JoinHandle<()>> {
+        let _ = self.transport.start_inbound();
+        let mut handles = Vec::new();
+
+        // 1) Inbound fan-in consumer (push subscription + periodic pull fallback)
+        let bridge_in = Arc::clone(self);
+        let engine_in = Arc::clone(&engine);
+        handles.push(tokio::spawn(async move {
+            let mut rx = bridge_in.transport.subscribe();
+            loop {
+                tokio::select! {
+                    _ = bridge_in.shutdown.cancelled() => break,
+                    ev = rx.recv() => {
+                        if let Ok(event) = ev {
+                            bridge_in.handle_inbound_with_ack(&engine_in, event).await;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                        for kind in [RelayPollKind::Frames, RelayPollKind::Bundles] {
+                            if let Ok(events) = bridge_in.transport.poll(kind, &bridge_in.shutdown).await {
+                                for event in events {
+                                    bridge_in.handle_inbound_with_ack(&engine_in, event).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+
+        // 2) Outbound `relay_outbox` processing_ack pump
+        let bridge_out = Arc::clone(self);
+        let engine_out = Arc::clone(&engine);
+        handles.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = bridge_out.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                        bridge_out.drain_relay_outbox_once(&engine_out).await;
+                    }
+                }
+            }
+        }));
+
+        // 3) Outbound cross-machine board sync & tombstone pump (3s tick)
+        let bridge_brd = Arc::clone(self);
+        let engine_brd = Arc::clone(&engine);
+        handles.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = bridge_brd.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                        bridge_brd.drain_board_sync_once(&engine_brd).await;
+                    }
+                }
+            }
+        }));
+
+        handles
+    }
+
+    async fn handle_inbound_with_ack(&self, engine: &Arc<CoreEngine>, mut event: RelayInboundEvent) {
+        // 1) Resolve pending RPC replies directly (supports Node's `meta.in_reply_to_request_id`!)
+        if matches!(
+            event.op.as_str(),
+            "status_reply" | "list_reply" | "snapshot_reply"
+        ) {
+            if let Some(req_id) = event
+                .frame
+                .pointer("/meta/in_reply_to_request_id")
+                .or_else(|| event.frame.pointer("/meta/request_id"))
+                .or_else(|| event.frame.get("in_reply_to"))
+                .and_then(Value::as_str)
+            {
+                let tx = self
+                    .pending_rpc
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| m.remove(req_id));
+                if let Some(tx) = tx {
+                    let meta_ok = event.frame.pointer("/meta/ok").and_then(Value::as_bool);
+                    if meta_ok == Some(false) {
+                        let code = event
+                            .frame
+                            .pointer("/meta/error/code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("remote_error");
+                        let msg = event
+                            .frame
+                            .pointer("/meta/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("远端查询失败");
+                        let _ = tx.send(Err(EngineError::new(code, msg)));
+                    } else {
+                        let parsed = event
+                            .frame
+                            .get("body")
+                            .and_then(Value::as_str)
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .or_else(|| event.frame.get("data").cloned())
+                            .or_else(|| event.frame.pointer("/meta/status").cloned())
+                            .or_else(|| event.frame.pointer("/meta/reply").cloned())
+                            .unwrap_or_else(|| event.frame.clone());
+                        if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+                            let code = parsed
+                                .pointer("/error/code")
+                                .and_then(Value::as_str)
+                                .unwrap_or("remote_error");
+                            let msg = parsed
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("远端查询返回失败");
+                            let _ = tx.send(Err(EngineError::new(code, msg)));
+                        } else if event.op == "status_reply" {
+                            let unwrapped = parsed
+                                .get("status")
+                                .filter(|v| v.is_object())
+                                .cloned()
+                                .unwrap_or(parsed);
+                            let _ = tx.send(Ok(unwrapped));
+                        } else {
+                            let _ = tx.send(Ok(parsed));
+                        }
+                    }
+                }
+            }
+            let _ = self.transport.acknowledge(&event).await;
+            return;
+        }
+
+        // 2) Copy inbound temp attachments into M5-owned persistent directory BEFORE ack!
+        if !event.attachments.is_empty() {
+            match materialize_inbound_attachments(&engine.state_dir, &event.relay_id, &event.attachments) {
+                Ok(persisted) => {
+                    event.attachments = persisted;
+                }
+                Err(_) => {
+                    // Leave unacknowledged so M4 can retry safely!
+                    return;
+                }
+            }
+        }
+
+        // 3) Persist into CoreStore / answer inbound queries / sync boards / emit webhooks
+        let persisted = ingest_relay_inbound_event(engine, event.clone()).await;
+
+        // 4) Acknowledge ONLY AFTER durable persistence succeeded
+        if persisted {
+            let _ = self.transport.acknowledge(&event).await;
+        }
+    }
+
+    async fn drain_relay_outbox_once(&self, engine: &CoreEngine) {
+        let now_ms = Utc::now().timestamp_millis();
+        let ready = {
+            let store = engine.lock_store();
+            store.ready_relay_acks(now_ms, 16).unwrap_or_default()
+        };
+        for item in ready {
+            let Some(event_id) = item.get("event_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let claimed = {
+                let store = engine.lock_store();
+                store.claim_relay_ack(event_id, now_ms).ok().flatten()
+            };
+            let Some(rec) = claimed else {
+                continue;
+            };
+            let attempt = rec.get("attempt").and_then(Value::as_i64).unwrap_or(1);
+            let target_machine = rec["from_machine"].as_str().unwrap_or("").to_string();
+            let target_key = rec["target_key"].as_str().unwrap_or("");
+            // CRITICAL: Node `core-relay-bridge.mjs:1135` requires `frame.source === recipient.endpoint`!
+            let source_ep = endpoint_from_target_key(target_key, &self.local_machine_id);
+            let mut meta = json!({
+                "hop_count": 1,
+                "origin_message_id": rec["origin_message_id"],
+                "origin_relay_id": rec["origin_relay_id"],
+                "local_message_id": rec["local_message_id"],
+                "ack_seq": rec["ack_seq"],
+                "processing": rec["processing"],
+                "observed_at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            });
+            if let Some(note) = rec.get("note").and_then(Value::as_str) {
+                meta["note"] = json!(note);
+            }
+            let req = RelaySendRequest {
+                target_machine: target_machine.clone(),
+                op: "processing_ack".to_string(),
+                dedupe_key: format!("pack:{event_id}"),
+                source: source_ep,
+                recipients: vec![json!("core/system/dispatcher")],
+                in_reply_to: rec["origin_relay_id"].as_str().map(str::to_string),
+                body: String::new(),
+                meta,
+                attachments: Vec::new(),
+            };
+            let configured = self.transport.configured_route(&target_machine);
+            let orig_route = rec
+                .get("reply_relay_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && !s.starts_with(&format!("cloud-{target_machine}")))
+                .map(|rk| RelayRouteIdentity {
+                    machine_id: target_machine.clone(),
+                    peer_id: configured
+                        .as_ref()
+                        .map(|c| c.peer_id.clone())
+                        .unwrap_or_else(|| format!("M_{target_machine}")),
+                    sender_account: configured
+                        .as_ref()
+                        .map(|c| c.sender_account.clone())
+                        .unwrap_or_default(),
+                    relay_key: rk.to_string(),
+                    group_id: rec
+                        .get("reply_group_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| configured.as_ref().map(|c| c.group_id.clone()))
+                        .unwrap_or_default(),
+                    route_generation: rec
+                        .get("reply_route_generation")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(1)
+                        .max(1),
+                });
+            let send_res = if let Some(ref route) = orig_route {
+                if configured.as_ref() == Some(route) {
+                    self.transport
+                        .send_for_route(&req, route, false, &self.shutdown)
+                        .await
+                } else {
+                    self.transport.send(&req, &self.shutdown).await
+                }
+            } else {
+                self.transport.send(&req, &self.shutdown).await
+            };
+            let outcome = match send_res {
+                Ok(_) => RelayAckOutcome::Accepted,
+                Err(e) if matches!(
+                    e.code.as_str(),
+                    "relay_route_not_found"
+                        | "relay_route_changed"
+                        | "relay_route_drain_expired"
+                        | "relay_dedupe_conflict"
+                        | "relay_frame_too_large"
+                        | "invalid_input"
+                        | "unsupported_op"
+                ) => RelayAckOutcome::PermanentRejection,
+                Err(e) if e.known_unsent() => RelayAckOutcome::FailedBeforeSend,
+                Err(_) => RelayAckOutcome::Unknown,
+            };
+            let store = engine.lock_store();
+            let _ = store.settle_relay_ack(event_id, attempt, outcome, Utc::now().timestamp_millis());
+        }
+    }
+
+    async fn drain_board_sync_once(&self, engine: &CoreEngine) {
+        let now_ms = Utc::now().timestamp_millis();
+        let now_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+
+        let mut peer_list = self.peer_machines.clone();
+        if let Some(ref bcfg) = engine.boards_config {
+            for peer in &bcfg.peer_machine_ids {
+                if !peer_list.contains(peer) {
+                    peer_list.push(peer.clone());
+                }
+            }
+        }
+
+        // 1) Drain board_remote_outbox items per remote host machine
+        let mut due_outbox = Vec::new();
+        {
+            let store = engine.lock_store();
+            for peer_mid in &peer_list {
+                if peer_mid == &self.local_machine_id {
+                    continue;
+                }
+                if let Ok(mut items) = store.list_due_board_remote_outbox(peer_mid, now_ms, 8) {
+                    due_outbox.append(&mut items);
+                }
+            }
+        }
+        for item in due_outbox {
+            if item.host_machine_id == self.local_machine_id {
+                continue;
+            }
+            let claimed = {
+                let mut store = engine.lock_store();
+                store
+                    .claim_board_remote_outbox(
+                        &item.local_post_id,
+                        &item.host_machine_id,
+                        now_ms,
+                        &now_iso,
+                    )
+                    .ok()
+                    .flatten()
+            };
+            let Some(rec) = claimed else {
+                continue;
+            };
+            // Align with Node `board-sync.mjs:2171-2185` (#verifyClientSourcePrincipal):
+            // `source` MUST be `<host>/<surface>/<conversation_id>` of the post actor (NEVER `core/system/*`!),
+            // and `meta.kind` MUST be `"client_post_submit"`.
+            let actor_source = serde_json::from_str::<Value>(&rec.payload_json)
+                .ok()
+                .and_then(|v| {
+                    let a = v.get("actor").or_else(|| v.get("author"))?;
+                    let host = a.get("host")?.as_str()?;
+                    let surface = a
+                        .get("surface")
+                        .and_then(Value::as_str)
+                        .unwrap_or_else(|| default_surface_for_host(host));
+                    let cid = a.get("conversation_id")?.as_str()?;
+                    if host.is_empty() || cid.is_empty() {
+                        return None;
+                    }
+                    Some(format!("{host}/{surface}/{cid}"))
+                })
+                .unwrap_or_else(|| format!("core/system/{}", self.local_machine_id));
+            let retry_bucket = now_ms / 30_000;
+            let req = RelaySendRequest {
+                target_machine: rec.host_machine_id.clone(),
+                op: "board_delta".to_string(),
+                dedupe_key: format!("brd-out:{}:{}", rec.local_post_id, retry_bucket),
+                source: actor_source,
+                recipients: vec![json!("core/system/dispatcher")],
+                in_reply_to: None,
+                body: rec.payload_json.clone(),
+                meta: json!({
+                    "kind": "client_post_submit",
+                    "board_id": rec.board_id,
+                    "op_kind": rec.op_kind,
+                    "local_post_id": rec.local_post_id,
+                }),
+                attachments: Vec::new(),
+            };
+            // Keep in `Unknown` with 30s retry until peer `board_ack` confirms `Acked` (or permanent rejection),
+            // because `list_due_board_remote_outbox` scans `('pending', 'unknown')`.
+            let (new_status, next_retry) = match self.transport.send(&req, &self.shutdown).await {
+                Ok(_) => (BoardOutboxStatus::Unknown, Some(now_ms + 30_000)),
+                Err(e) if e.known_unsent() => (BoardOutboxStatus::Pending, Some(now_ms + 15_000)),
+                Err(_) => (BoardOutboxStatus::Unknown, Some(now_ms + 30_000)),
+            };
+            let mut store = engine.lock_store();
+            let _ = store.patch_board_outbox_status(
+                &rec.local_post_id,
+                BoardOutboxPatch {
+                    expected_status: BoardOutboxStatus::Dispatching,
+                    expected_updated_at: &rec.updated_at,
+                    status: new_status,
+                    retry_count: Some(rec.retry_count + 1),
+                    next_retry_at: next_retry,
+                    last_error_code: None,
+                    now_iso: &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                },
+            );
+        }
+
+        // 2) Drain board_tombstone_sync items per peer machine (Node wire format: op="board_state_sync", kind="host_deleted_tombstone")
+        let mut due_tombs = Vec::new();
+        {
+            let store = engine.lock_store();
+            for peer_mid in &peer_list {
+                if peer_mid == &self.local_machine_id {
+                    continue;
+                }
+                if let Ok(mut items) = store.list_pending_board_tombstone_syncs(peer_mid, now_ms, 8) {
+                    due_tombs.append(&mut items);
+                }
+            }
+        }
+        for tomb in due_tombs {
+            if tomb.peer_machine_id == self.local_machine_id {
+                continue;
+            }
+            let payload_val = json!({
+                "kind": "host_deleted_tombstone",
+                "tombstones": [{
+                    "board_id": tomb.board_id,
+                    "host_machine_id": tomb.host_machine_id,
+                    "final_state_version": tomb.final_state_version,
+                    "deleted_by_key": tomb.deleted_by_key,
+                    "deleted_at": tomb.deleted_at,
+                }]
+            });
+            let body = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
+            let req = RelaySendRequest {
+                target_machine: tomb.peer_machine_id.clone(),
+                op: "board_state_sync".to_string(),
+                dedupe_key: format!(
+                    "btomb:{}:{}:{}:{}",
+                    tomb.board_id,
+                    tomb.peer_machine_id,
+                    tomb.final_state_version,
+                    now_ms / 30_000
+                ),
+                source: format!("core/system/{}", self.local_machine_id),
+                recipients: vec![json!("core/system/dispatcher")],
+                in_reply_to: None,
+                body,
+                meta: json!({
+                    "kind": "host_deleted_tombstone",
+                    "board_id": tomb.board_id,
+                    "relay_data": payload_val,
+                }),
+                attachments: Vec::new(),
+            };
+            // Never falsely ACK tombstones on send! Back off 30s and wait for peer `board_ack`
+            // (processed in `inbound_relay::ingest_board_ack`) to durably mark tombstone acked.
+            let _ = self.transport.send(&req, &self.shutdown).await;
+            let mut store = engine.lock_store();
+            let _ = store.backoff_board_tombstone_sync(
+                &tomb.board_id,
+                &tomb.peer_machine_id,
+                now_ms + 30_000,
+            );
+        }
+
+        // 3) Host-side active board delta & dissolved push to peers (aligned with Node board-sync.mjs)
+        let host_pushes: Vec<(String, RelaySendRequest, String, i64, i64, i64)> = {
+            let store = engine.lock_store();
+            let mut out = Vec::new();
+            let all_boards = store
+                .list_host_boards(&self.local_machine_id, 64)
+                .unwrap_or_default();
+            for board in all_boards {
+                if board.host_machine_id != self.local_machine_id {
+                    continue;
+                }
+                let members = store.list_board_members(&board.board_id, true).unwrap_or_default();
+                for peer_mid in &peer_list {
+                    if peer_mid == &self.local_machine_id {
+                        continue;
+                    }
+                    let has_peer_member = members.iter().any(|m| m.identity.machine_id == *peer_mid);
+                    if !has_peer_member {
+                        continue;
+                    }
+                    let sync_state = store
+                        .get_board_sync_state(&board.board_id, peer_mid)
+                        .ok()
+                        .flatten();
+                    let acked_seq = sync_state.as_ref().map(|s| s.last_acked_seq).unwrap_or(0);
+                    let acked_state = sync_state.as_ref().map(|s| s.last_acked_state_version).unwrap_or(0);
+                    let acked_meta = sync_state.as_ref().map(|s| s.last_acked_meta_version).unwrap_or(0);
+                    let new_posts = store
+                        .read_board_posts(&board.board_id, acked_seq, 20, None)
+                        .unwrap_or_default();
+                    let need_state = board.state_version > acked_state || board.meta_version > acked_meta;
+                    if new_posts.is_empty() && !need_state {
+                        continue;
+                    }
+                    let max_seq = new_posts.last().map(|p| p.seq).unwrap_or(acked_seq);
+                    let board_summary = json!({
+                        "board_id": board.board_id,
+                        "host_machine_id": board.host_machine_id,
+                        "title": board.title,
+                        "status": board.status,
+                        "state_version": board.state_version,
+                        "meta_version": board.meta_version,
+                        "archive_version": board.archive_version,
+                        "archive_reason": board.archive_reason,
+                        "settings": board.settings,
+                        "creator_key": board.creator_key,
+                        "created_at": board.created_at,
+                        "last_active_at": board.last_active_at,
+                        "archived_at": board.archived_at,
+                        "dissolved_by_key": board.dissolved_by_key,
+                        "members": members,
+                        "posts": new_posts,
+                    });
+                    let payload_val = json!({
+                        "kind": "host_push_batch",
+                        "boards": [board_summary],
+                    });
+                    let body = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
+                    let req = RelaySendRequest {
+                        target_machine: peer_mid.clone(),
+                        op: "board_delta".to_string(),
+                        dedupe_key: format!(
+                            "bpush:{}:{}:{}:{}:{}:{}",
+                            board.board_id,
+                            peer_mid,
+                            max_seq,
+                            board.state_version,
+                            board.meta_version,
+                            now_ms / 30_000
+                        ),
+                        source: format!("core/system/{}", self.local_machine_id),
+                        recipients: vec![json!("core/system/dispatcher")],
+                        in_reply_to: None,
+                        body,
+                        meta: json!({
+                            "kind": "host_push_batch",
+                            "board_id": board.board_id,
+                            "relay_data": payload_val,
+                        }),
+                        attachments: Vec::new(),
+                    };
+                    out.push((peer_mid.clone(), req, board.board_id.clone(), max_seq, board.state_version, board.meta_version));
+                    if out.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        for (peer_mid, req, board_id, _max_seq, _st_ver, _meta_ver) in host_pushes {
+            let key = (board_id.clone(), peer_mid.clone());
+            let in_cooldown = self
+                .last_board_push_at
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&key).copied())
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+            if in_cooldown {
+                continue;
+            }
+            // Do NOT advance board_sync_state prematurely on send; wait for remote `board_ack`!
+            if self.transport.send(&req, &self.shutdown).await.is_ok() {
+                if let Ok(mut m) = self.last_board_push_at.lock() {
+                    m.insert(key, std::time::Instant::now());
+                }
+            }
+        }
+    }
+
+    async fn rpc_query(
+        &self,
+        target_machine: &str,
+        op: &str,
+        meta: Value,
+        source_override: Option<String>,
+    ) -> Result<Value, EngineError> {
+        let req_id = format!("rpc-{}", Uuid::new_v4());
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut map) = self.pending_rpc.lock() {
+            map.insert(req_id.clone(), tx);
+        }
+        let mut full_meta = meta;
+        if let Some(obj) = full_meta.as_object_mut() {
+            obj.insert("request_id".to_string(), json!(req_id));
+        }
+        let req = RelaySendRequest {
+            target_machine: target_machine.to_string(),
+            op: op.to_string(),
+            dedupe_key: req_id.clone(),
+            source: source_override.unwrap_or_else(|| format!("core/system/{}", self.local_machine_id)),
+            recipients: vec![json!("core/system/dispatcher")],
+            in_reply_to: None,
+            body: String::new(),
+            meta: full_meta,
+            attachments: Vec::new(),
+        };
+        if let Err(e) = self.transport.send(&req, &self.shutdown).await {
+            if let Ok(mut map) = self.pending_rpc.lock() {
+                map.remove(&req_id);
+            }
+            return Err(EngineError::new("relay_provider_error", e.message));
+        }
+        match tokio::time::timeout(Duration::from_secs(12), rx).await {
+            Ok(Ok(res)) => res,
+            _ => {
+                if let Ok(mut map) = self.pending_rpc.lock() {
+                    map.remove(&req_id);
+                }
+                Err(EngineError::new("remote_timeout", "远端机器在等待窗口内未返回"))
+            }
+        }
+    }
+}
+
+impl RelayBridge for M4RelayBridge {
+    fn send_frame(
+        &self,
+        req: RelaySendRequest,
+    ) -> BoxFuture<'static, Result<RelaySendResult, EngineError>> {
+        let transport = Arc::clone(&self.transport);
+        let cancel = self.shutdown.clone();
+        Box::pin(async move {
+            transport
+                .send(&req, &cancel)
+                .await
+                .map_err(|e| EngineError::new(e.code, e.message))
+        })
+    }
+
+    fn query_remote_status(
+        &self,
+        target_machine: &str,
+        target: &StoreIdentity,
+    ) -> BoxFuture<'static, Result<Value, EngineError>> {
+        let transport = Arc::clone(&self.transport);
+        let pending_rpc = Arc::clone(&self.pending_rpc);
+        let local_machine = self.local_machine_id.clone();
+        let shutdown = self.shutdown.clone();
+        let tm = target_machine.to_string();
+        let scope = if target.conversation_id.is_empty() { "host" } else { "conversation" };
+        let meta = json!({
+            "scope": scope,
+            "target": target,
+        });
+        Box::pin(async move {
+            let helper = M4RelayBridge {
+                transport,
+                local_machine_id: local_machine,
+                peer_machines: Vec::new(),
+                pending_rpc,
+                last_board_push_at: Arc::new(Mutex::new(HashMap::new())),
+                shutdown,
+            };
+            helper.rpc_query(&tm, "status_query", meta, None).await
+        })
+    }
+
+    fn query_remote_list(
+        &self,
+        target_machine: &str,
+        host: &str,
+        surface: &str,
+        limit: usize,
+        query: Option<&str>,
+        cursor: Option<&str>,
+    ) -> BoxFuture<'static, Result<Value, EngineError>> {
+        let transport = Arc::clone(&self.transport);
+        let pending_rpc = Arc::clone(&self.pending_rpc);
+        let local_machine = self.local_machine_id.clone();
+        let shutdown = self.shutdown.clone();
+        let tm = target_machine.to_string();
+        let mut meta = json!({ "host": host, "surface": surface, "limit": limit, "query": query });
+        if let Some(c) = cursor {
+            meta["cursor"] = json!(c);
+        }
+        Box::pin(async move {
+            let helper = M4RelayBridge {
+                transport,
+                local_machine_id: local_machine,
+                peer_machines: Vec::new(),
+                pending_rpc,
+                last_board_push_at: Arc::new(Mutex::new(HashMap::new())),
+                shutdown,
+            };
+            helper.rpc_query(&tm, "list_query", meta, None).await
+        })
+    }
+
+    fn query_remote_snapshot(
+        &self,
+        target_machine: &str,
+        caller: &StoreIdentity,
+        target: &StoreIdentity,
+        last_rounds: usize,
+    ) -> BoxFuture<'static, Result<Value, EngineError>> {
+        let transport = Arc::clone(&self.transport);
+        let pending_rpc = Arc::clone(&self.pending_rpc);
+        let local_machine = self.local_machine_id.clone();
+        let shutdown = self.shutdown.clone();
+        let tm = target_machine.to_string();
+        let caller_source = format!("{}/{}/{}", caller.host, caller.surface, caller.conversation_id);
+        let meta = json!({
+            "caller": caller,
+            "target": target,
+            "last_rounds": last_rounds,
+        });
+        Box::pin(async move {
+            let helper = M4RelayBridge {
+                transport,
+                local_machine_id: local_machine,
+                peer_machines: Vec::new(),
+                pending_rpc,
+                last_board_push_at: Arc::new(Mutex::new(HashMap::new())),
+                shutdown,
+            };
+            helper
+                .rpc_query(&tm, "snapshot_query", meta, Some(caller_source))
+                .await
+        })
+    }
+}
+
+fn sanitize_inbound_filename(raw: &str, idx: usize) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if u <= 0x1F || u == 0x7F || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    let upper = trimmed.to_ascii_uppercase();
+    let stem = upper.split('.').next().unwrap_or("");
+    let reserved = matches!(
+        stem,
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || reserved {
+        format!("attachment_{}.bin", idx + 1)
+    } else {
+        trimmed
+    }
+}
+
+fn materialize_inbound_attachments(
+    state_dir: &Path,
+    relay_id: &str,
+    items: &[RelayInboundAttachment],
+) -> Result<Vec<RelayInboundAttachment>, String> {
+    // Use SHA-256 derived directory token so `relay_id=".."` can NEVER traverse outside state_dir!
+    let dir_token = format!("r_{}", &sha256_hex(relay_id.as_bytes())[..24]);
+    let dest_dir = state_dir.join("relay-inbound-attachments").join(dir_token);
+    fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+    let mut persisted = Vec::with_capacity(items.len());
+    let mut created_files = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let meta = fs::symlink_metadata(&item.local_path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            for p in &created_files {
+                let _ = fs::remove_file(p);
+            }
+            return Err("inbound attachment must be a regular non-symlink file".to_string());
+        }
+        if meta.len() == 0 || meta.len() > MAX_INBOUND_MATERIALIZE_BYTES {
+            for p in &created_files {
+                let _ = fs::remove_file(p);
+            }
+            return Err("inbound attachment size out of bounds".to_string());
+        }
+        let data = fs::read(&item.local_path).map_err(|e| e.to_string())?;
+        let actual_sha = sha256_hex(&data);
+        if !item.sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&item.sha256) {
+            for p in &created_files {
+                let _ = fs::remove_file(p);
+            }
+            return Err("inbound attachment sha256 mismatch".to_string());
+        }
+        let safe_name = sanitize_inbound_filename(&item.original_name, idx);
+        let final_path = dest_dir.join(format!("{:02}_{safe_name}", idx + 1));
+        let tmp_path = dest_dir.join(format!(".tmp_{}_{:02}", Uuid::new_v4().simple(), idx + 1));
+        if let Err(e) = fs::write(&tmp_path, &data) {
+            let _ = fs::remove_file(&tmp_path);
+            for p in &created_files {
+                let _ = fs::remove_file(p);
+            }
+            return Err(e.to_string());
+        }
+        if let Err(e) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            for p in &created_files {
+                let _ = fs::remove_file(p);
+            }
+            return Err(e.to_string());
+        }
+        created_files.push(final_path.clone());
+        persisted.push(RelayInboundAttachment {
+            original_name: safe_name,
+            local_path: final_path,
+            bytes: data.len() as u64,
+            sha256: actual_sha,
+        });
+    }
+    Ok(persisted)
+}
+
+/// Bootstrap full native Rust CloudRelay + LAN 19443 + OneBot fallback from `DeploymentConfig`.
+pub async fn bootstrap_cloud_relay(
+    engine: &Arc<CoreEngine>,
+    deployment: &DeploymentConfig,
+) -> Result<Option<(Arc<M4RelayBridge>, Vec<JoinHandle<()>>)>, String> {
+    let Some(ref cr_cfg) = deployment.cloud_relay else {
+        return Ok(None);
+    };
+    if !cr_cfg.enabled {
+        return Ok(None);
+    }
+    let Some(ref cloud_cfg_path) = cr_cfg.cloud_config_path else {
+        return Ok(None);
+    };
+    let raw = fs::read_to_string(cloud_cfg_path)
+        .map_err(|e| format!("read cloudConfigPath failed: {e}"))?;
+    let cloud_json: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("parse cloudConfigPath failed: {e}"))?;
+
+    let cluster_secret = cloud_json
+        .get("cluster_secret")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "cloudConfigPath missing cluster_secret".to_string())?
+        .to_string();
+    let local_machine = engine.local_machine_id.clone();
+    let local_peer_id = format!("M_{local_machine}");
+
+    let (peers, profile_onebot, peer_policies) = load_peers_and_onebot(&local_machine, deployment);
+    if peers.is_empty() {
+        return Ok(None);
+    }
+    engine.set_relay_peer_policies(peer_policies);
+
+    let mut auth = NodeAuthConfig::new(&cluster_secret, &local_peer_id, &local_machine);
+    auth.subscribed_entities = vec![local_peer_id.clone()];
+    if let Some(ms) = cr_cfg.connect_timeout_ms {
+        auth.connect_timeout = Duration::from_millis(ms.clamp(500, 30_000));
+    }
+
+    let initial_manifest = cloud_json.get("manifest").cloned();
+    let mut pool_cfg = CloudRelayPoolConfig::new(auth, initial_manifest);
+    if let Some(overrides) = cloud_json.get("endpoint_overrides").and_then(Value::as_array) {
+        pool_cfg.endpoint_overrides = overrides.clone();
+    }
+    pool_cfg.connect_timeout = Duration::from_millis(cr_cfg.connect_timeout_ms.unwrap_or(4_000));
+
+    let ring_path = cr_cfg
+        .ring_store_path
+        .clone()
+        .unwrap_or_else(|| engine.state_dir.join("relay-ring.sqlite"));
+    let ring = RelayRingStore::open(&ring_path)
+        .map_err(|e| format!("open relay ring store failed: {e}"))?
+        .into_shared();
+
+    let staging_root = cr_cfg
+        .staging_root
+        .clone()
+        .unwrap_or_else(|| engine.state_dir.join("relay-staging"));
+    fs::create_dir_all(&staging_root).map_err(|e| format!("create staging_root failed: {e}"))?;
+
+    // Start LAN 19443 direct mesh (non-fatal if port unavailable)
+    let lan_mesh = start_optional_lan(&local_machine, &local_peer_id, &cluster_secret, &staging_root, &peers).await;
+
+    let mut opts = CloudRelayTransportOptions::new(peers.clone(), staging_root);
+    if let Some(max_att) = cr_cfg.max_attachment_bytes {
+        opts.limits.max_file_bytes = max_att.clamp(1024, 1024 * 1024 * 1024);
+    }
+    if let Some(max_total) = cr_cfg.max_total_attachment_bytes {
+        opts.limits.max_extracted_bytes = max_total.clamp(opts.limits.max_file_bytes, 1536 * 1024 * 1024);
+        opts.limits.max_bundle_bytes = opts.limits.max_extracted_bytes.saturating_add(4 * 1024 * 1024);
+    }
+    if let Some(ref b) = deployment.boards {
+        opts.allowed_attachment_roots = b.allowed_upload_roots.clone();
+    }
+    let cloud_transport = CloudRelayTransport::start(pool_cfg, ring, opts, lan_mesh)
+        .await
+        .map_err(|e| format!("start CloudRelayTransport failed: {e}"))?;
+
+    // Optional native OneBot fallback (zero external napcat-runtime!)
+    let fallback_backend: Option<Arc<dyn RelayBackend>> = if let Some(ob) = profile_onebot {
+        Some(Arc::new(OneBotRelayBackend::new(
+            local_machine.clone(),
+            ob,
+            peers.clone(),
+        )) as Arc<dyn RelayBackend>)
+    } else {
+        engine.onebot_clients.values().next().map(|ob| {
+            Arc::new(OneBotRelayBackend::new(
+                local_machine.clone(),
+                (**ob).clone(),
+                peers.clone(),
+            )) as Arc<dyn RelayBackend>
+        })
+    };
+
+    let mut policy = FallbackPolicy::default();
+    if let Some(ms) = cr_cfg.fallback_cooldown_ms {
+        policy.cloud_cooldown = Duration::from_millis(ms.clamp(1_000, 60_000));
+    }
+    if let Some(ms) = cr_cfg.fallback_idle_poll_interval_ms {
+        policy.idle_frames = Duration::from_millis(ms.clamp(5_000, 3_600_000));
+    }
+    if let Some(ref b) = deployment.boards {
+        policy.allowed_attachment_roots = b
+            .allowed_upload_roots
+            .iter()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .collect();
+    }
+
+    let fallback_transport = Arc::new(
+        FallbackRelayTransport::with_policy(cloud_transport, fallback_backend, policy)
+            .map_err(|e| format!("build FallbackRelayTransport failed: {e}"))?,
+    );
+
+    let peer_machines: Vec<String> = peers.iter().map(|p| p.machine_id.clone()).collect();
+    let bridge = M4RelayBridge::new(
+        fallback_transport,
+        local_machine,
+        peer_machines,
+        engine.shutdown.clone(),
+    );
+    engine.attach_relay_bridge(Arc::clone(&bridge) as Arc<dyn RelayBridge>);
+    let handles = bridge.spawn_workers(Arc::clone(engine));
+    Ok(Some((bridge, handles)))
+}
+
+async fn start_optional_lan(
+    local_machine: &str,
+    local_peer_id: &str,
+    cluster_secret: &str,
+    staging_root: &Path,
+    peers: &[RelayPeerConfig],
+) -> Option<Arc<LanDirectMesh>> {
+    let mut lan_opts = LanDirectOptions::new(
+        local_machine,
+        local_peer_id,
+        cluster_secret,
+        staging_root.join("_lan-bundles"),
+    );
+    lan_opts.bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 19443);
+    lan_opts.allowed_peers = peers
+        .iter()
+        .map(|p| (p.machine_id.clone(), p.peer_id.clone()))
+        .collect::<BTreeMap<_, _>>();
+    LanDirectMesh::start(lan_opts).await.ok().map(Arc::new)
+}
+
+fn load_peers_and_onebot(
+    local_machine: &str,
+    deployment: &DeploymentConfig,
+) -> (
+    Vec<RelayPeerConfig>,
+    Option<OneBotClient>,
+    HashMap<String, RelayPeerInboundPolicy>,
+) {
+    let mut policies: HashMap<String, RelayPeerInboundPolicy> = HashMap::new();
+
+    // 1) Prefer exact peer routes, inbound scopes & OneBot credentials from `deployment.textRelay.profileFile`
+    if let Some(ref tr) = deployment.text_relay {
+        if let Some(ref profile_path) = tr.profile_file {
+            if let Ok(raw) = fs::read_to_string(profile_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                    let mut peers = Vec::new();
+                    if let Some(arr) = val.get("peers").and_then(Value::as_array) {
+                        for p in arr {
+                            let Some(mid) = p.get("machine_id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            if mid == local_machine {
+                                continue;
+                            }
+                            let relay_key = p.get("relay_key").and_then(Value::as_str).unwrap_or("").to_string();
+                            let group_id = p.get("group_id").and_then(Value::as_str).unwrap_or("").to_string();
+                            let sender_account = p.get("sender_account").and_then(Value::as_str).unwrap_or("").to_string();
+                            let route_generation = p.get("route_generation").and_then(Value::as_i64).unwrap_or(1).max(1);
+                            let channel = p.get("channel").and_then(Value::as_str).unwrap_or("qq").to_string();
+
+                            // Parse full peer inbound/status/directory/snapshot policies (fail-closed!)
+                            let parse_scopes = |key: &str| -> Vec<ScopeConfig> {
+                                p.get(key)
+                                    .and_then(Value::as_array)
+                                    .map(|scopes| {
+                                        scopes
+                                            .iter()
+                                            .filter_map(|s| {
+                                                Some(ScopeConfig {
+                                                    machine_id: s
+                                                        .get("machine_id")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or(local_machine)
+                                                        .to_string(),
+                                                    host: s.get("host")?.as_str()?.to_string(),
+                                                    surface: s
+                                                        .get("surface")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("desktop")
+                                                        .to_string(),
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            let parse_targets = |key: &str| -> Vec<String> {
+                                p.get(key)
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|item| {
+                                                if let Some(s) = item.as_str() {
+                                                    return Some(s.to_string());
+                                                }
+                                                let obj = item.as_object()?;
+                                                if let Some(bid) = obj.get("binding_id").and_then(Value::as_str) {
+                                                    return Some(bid.to_string());
+                                                }
+                                                let host = obj.get("host").and_then(Value::as_str)?;
+                                                let cid = obj.get("conversation_id").and_then(Value::as_str)?;
+                                                let mid_val = obj
+                                                    .get("machine_id")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or(local_machine);
+                                                let surf = obj
+                                                    .get("surface")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or_else(|| default_surface_for_host(host));
+                                                crate::serve::store::identity_key(&StoreIdentity {
+                                                    machine_id: mid_val.to_string(),
+                                                    host: host.to_string(),
+                                                    surface: surf.to_string(),
+                                                    conversation_id: cid.to_string(),
+                                                })
+                                                .ok()
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            let inbound_scopes = parse_scopes("inbound_scopes");
+                            let inbound_targets = parse_targets("inbound_targets");
+                            let status_targets = parse_targets("status_targets");
+                            let status_hosts = parse_scopes("status_hosts");
+                            let directory_scopes = parse_scopes("directory_scopes");
+                            let snapshot_scopes = p
+                                .get("snapshot_permissions")
+                                .or_else(|| p.get("allowed_host_snapshots"))
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|s| {
+                                            // Support both Node paired `{ caller, target }` and flat `{ host, surface, conversation_id }`;
+                                            // ALWAYS preserve `caller` constraint when present so unauthorized remote callers cannot read snapshots!
+                                            let target_obj = s.get("target").filter(|v| v.is_object()).unwrap_or(s);
+                                            let caller_cfg = s.get("caller").and_then(|c| {
+                                                let c_obj = c.as_object()?;
+                                                let chost = c_obj.get("host")?.as_str()?.to_string();
+                                                let ccid = c_obj.get("conversation_id")?.as_str()?.to_string();
+                                                let csurf = c_obj
+                                                    .get("surface")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or_else(|| default_surface_for_host(&chost))
+                                                    .to_string();
+                                                let cmid = c_obj
+                                                    .get("machine_id")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or(mid)
+                                                    .to_string();
+                                                Some(crate::serve::config::IdentityConfig {
+                                                    machine_id: cmid,
+                                                    host: chost,
+                                                    surface: csurf,
+                                                    conversation_id: ccid,
+                                                })
+                                            });
+                                            Some(crate::serve::config::HostSnapshotScopeConfig {
+                                                machine_id: target_obj
+                                                    .get("machine_id")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or(local_machine)
+                                                    .to_string(),
+                                                host: target_obj.get("host")?.as_str()?.to_string(),
+                                                surface: target_obj
+                                                    .get("surface")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("desktop")
+                                                    .to_string(),
+                                                conversation_id: target_obj
+                                                    .get("conversation_id")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::to_string),
+                                                caller: caller_cfg,
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            policies.insert(
+                                mid.to_string(),
+                                RelayPeerInboundPolicy {
+                                    allow_status: !status_hosts.is_empty()
+                                        || !status_targets.is_empty()
+                                        || !inbound_scopes.is_empty()
+                                        || !inbound_targets.is_empty(),
+                                    allow_directory: !directory_scopes.is_empty()
+                                        || !inbound_scopes.is_empty(),
+                                    inbound_scopes,
+                                    inbound_targets,
+                                    status_targets,
+                                    status_hosts,
+                                    directory_scopes,
+                                    snapshot_scopes,
+                                },
+                            );
+
+                            peers.push(RelayPeerConfig {
+                                machine_id: mid.to_string(),
+                                peer_id: format!("M_{mid}"),
+                                sender_account: if sender_account.is_empty() {
+                                    format!("M_{mid}")
+                                } else {
+                                    sender_account
+                                },
+                                relay_key: if relay_key.is_empty() {
+                                    format!("cloud-{local_machine}-{mid}")
+                                } else {
+                                    relay_key
+                                },
+                                group_id,
+                                route_generation,
+                                channel,
+                            });
+                        }
+                    }
+
+                    // Resolve relative `onebot.token_file` relative to `profileFile` directory (fixes A/P0-6!)
+                    let profile_dir = profile_path.parent().unwrap_or_else(|| Path::new("."));
+                    let onebot = val.get("onebot").and_then(|ob| {
+                        let base_url = ob.get("base_url").and_then(Value::as_str)?;
+                        let token = ob
+                            .get("token_file")
+                            .and_then(Value::as_str)
+                            .and_then(|tf| {
+                                let tp = Path::new(tf);
+                                let full = if tp.is_absolute() {
+                                    tp.to_path_buf()
+                                } else {
+                                    profile_dir.join(tp)
+                                };
+                                match fs::read_to_string(&full) {
+                                    Ok(s) => Some(s),
+                                    Err(err) => {
+                                        eprintln!(
+                                            "{}",
+                                            json!({
+                                                "event": "relay_onebot_token_read_warn",
+                                                "error": err.to_string()
+                                            })
+                                        );
+                                        None
+                                    }
+                                }
+                            })
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
+                        OneBotClient::new(base_url, &token, 10_000).ok()
+                    });
+
+                    if !peers.is_empty() {
+                        return (peers, onebot, policies);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: derive peers from boards.peerMachineIds
+    let mut machines: Vec<String> = Vec::new();
+    if let Some(ref b) = deployment.boards {
+        for m in &b.peer_machine_ids {
+            if m != local_machine && !machines.contains(m) {
+                machines.push(m.clone());
+            }
+        }
+    }
+    let peers = machines
+        .into_iter()
+        .map(|m| {
+            let mut pair = [local_machine.to_string(), m.clone()];
+            pair.sort();
+            RelayPeerConfig {
+                machine_id: m.clone(),
+                peer_id: format!("M_{m}"),
+                sender_account: format!("M_{m}"),
+                relay_key: format!("cloud-{}-{}", pair[0], pair[1]),
+                group_id: format!("L_pair_{}_{}", pair[0], pair[1]),
+                route_generation: 1,
+                channel: "cloud-relay".to_string(),
+            }
+        })
+        .collect();
+    (peers, None, policies)
+}
+
+#[allow(dead_code)]
+fn _keep_unused_cfg(_c: &CloudRelayDeploymentConfig) {}
