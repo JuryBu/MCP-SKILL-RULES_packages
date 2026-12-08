@@ -222,6 +222,26 @@ pub struct BoardListPage {
     pub next_offset: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BoardDirectoryItem {
+    #[serde(flatten)]
+    pub board: Board,
+    pub is_member: bool,
+    pub member_count: i64,
+    pub subscription_state: Option<BoardSubscriptionState>,
+    pub delivery_mode: Option<BoardDeliveryMode>,
+    pub last_read_seq: i64,
+    pub unread_count: i64,
+    pub last_synced_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BoardDirectoryPage {
+    pub items: Vec<BoardDirectoryItem>,
+    pub total: i64,
+    pub next_offset: Option<i64>,
+}
+
 impl CoreStore {
     pub fn get_board(&self, board_id: &str) -> StoreResult<Option<Board>> {
         validate_board_id(board_id)?;
@@ -324,6 +344,97 @@ impl CoreStore {
             };
             let end = offset + items.len() as i64;
             Ok(BoardListPage {
+                items,
+                total,
+                next_offset: (end < total).then_some(end),
+            })
+        };
+        if !self.conn.is_autocommit() {
+            return select_page(&self.conn);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let page = select_page(&tx)?;
+        tx.commit()?;
+        Ok(page)
+    }
+
+    pub fn count_active_board_members(&self, board_id: &str) -> StoreResult<i64> {
+        validate_board_id(board_id)?;
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM board_members WHERE board_id = ?1 AND subscription_state = 'active'",
+            params![board_id],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
+    /// Super-admin board directory listing: returns all boards stored locally, annotated with
+    /// active `member_count` and whether `viewer` is currently an active member (`is_member`).
+    /// Unjoined boards expose `subscription_state = None`, `delivery_mode = None`, `unread_count = 0`.
+    pub fn list_all_boards_for_viewer(
+        &self,
+        viewer: &BoardIdentity,
+        status: Option<BoardStatus>,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<BoardDirectoryPage> {
+        let viewer_key = viewer.key()?;
+        number(limit, 1, 100, "board_list_limit")?;
+        number(offset, 0, MAX_SAFE_INTEGER, "board_list_offset")?;
+        let select_page = |conn: &Connection| -> StoreResult<BoardDirectoryPage> {
+            let filter = status.map(BoardStatus::as_str);
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM boards AS board WHERE (?1 IS NULL OR board.status = ?1)",
+                params![filter],
+                |row| row.get(0),
+            )?;
+            let items = {
+                let mut stmt = conn.prepare(
+                    "SELECT board.*,
+                        member.subscription_state AS member_subscription_state,
+                        member.delivery_mode AS member_delivery_mode,
+                        member.last_read_seq AS member_last_read_seq,
+                        (SELECT COUNT(*) FROM board_members WHERE board_id = board.board_id AND subscription_state = 'active') AS member_count,
+                        (SELECT MAX(last_synced_at) FROM board_sync_state WHERE board_id = board.board_id) AS last_synced_at
+                     FROM boards AS board
+                     LEFT JOIN board_members AS member
+                       ON member.board_id = board.board_id AND member.member_key = ?1
+                     WHERE (?2 IS NULL OR board.status = ?2)
+                     ORDER BY board.last_active_at DESC, board.board_id ASC
+                     LIMIT ?3 OFFSET ?4",
+                )?;
+                rows(
+                    &mut stmt,
+                    params![viewer_key, filter, limit, offset],
+                    |row| {
+                        let board = decode_board(row)?;
+                        let subscription_state: Option<BoardSubscriptionState> =
+                            row.get("member_subscription_state")?;
+                        let delivery_mode: Option<BoardDeliveryMode> =
+                            row.get("member_delivery_mode")?;
+                        let last_read_seq: i64 =
+                            row.get::<_, Option<i64>>("member_last_read_seq")?.unwrap_or(0);
+                        let member_count: i64 = row.get("member_count")?;
+                        let is_member = subscription_state == Some(BoardSubscriptionState::Active);
+                        Ok(BoardDirectoryItem {
+                            unread_count: if is_member {
+                                (board.board_seq - last_read_seq).max(0)
+                            } else {
+                                0
+                            },
+                            is_member,
+                            member_count,
+                            delivery_mode,
+                            subscription_state,
+                            last_read_seq,
+                            last_synced_at: row.get("last_synced_at")?,
+                            board,
+                        })
+                    },
+                )?
+            };
+            let end = offset + items.len() as i64;
+            Ok(BoardDirectoryPage {
                 items,
                 total,
                 next_offset: (end < total).then_some(end),

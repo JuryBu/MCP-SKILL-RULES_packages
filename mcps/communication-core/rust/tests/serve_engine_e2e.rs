@@ -1365,3 +1365,188 @@ async fn cross_machine_in_reply_to_bidirectional_wire_parity() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn super_admin_lists_all_boards_with_membership_flags_while_normal_agent_stays_isolated() {
+    use comm_core::serve::config::{
+        BoardsDeploymentConfig, DeploymentConfig, IdentityConfig, ServiceConfig,
+    };
+    use comm_core::serve::engine::boards::handle_board_tool;
+    use comm_core::serve::engine::CoreEngine;
+    use comm_core::serve::store::{CoreStore, StoreIdentity};
+
+    let root = temp_dir("board-super-list");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let db_path = state_dir.join("core.sqlite");
+    let store = CoreStore::open(&db_path).unwrap();
+
+    let cfg: ServiceConfig = serde_json::from_value(json!({
+        "local_machine_id": "development",
+        "adapter_mode": "mock",
+        "host": "127.0.0.1",
+        "port": 0,
+        "delivery_timeout_ms": 5000,
+        "principals": [
+            {
+                "id": "authorized-antigravity-host",
+                "token": "tok-ag-1234567890",
+                "identity": { "machine_id": "development", "host": "antigravity", "surface": "desktop", "conversation_id": "*" },
+                "caller_scope": { "machine_id": "development", "host": "antigravity", "surface": "desktop" },
+                "allowed_targets": [],
+                "allowed_target_scopes": [{ "machine_id": "development", "host": "antigravity", "surface": "desktop" }],
+                "origin_kinds": ["agent_message"]
+            },
+            {
+                "id": "authorized-catlink-owner",
+                "token": "tok-catlink-owner-1234567890",
+                "identity": { "machine_id": "development", "host": "catlink", "surface": "bridge", "conversation_id": "owner-catlink" },
+                "allowed_targets": [],
+                "allowed_target_scopes": [],
+                "origin_kinds": ["human_message"]
+            }
+        ],
+        "targets": [],
+        "conversation_routes": []
+    }))
+    .unwrap();
+
+    let deployment = DeploymentConfig {
+        boards: Some(BoardsDeploymentConfig {
+            enabled: true,
+            principal_ids: vec![
+                "authorized-antigravity-host".to_string(),
+                "authorized-catlink-owner".to_string(),
+            ],
+            super_admin_identities: vec![IdentityConfig {
+                machine_id: "development".to_string(),
+                host: "catlink".to_string(),
+                surface: "bridge".to_string(),
+                conversation_id: "owner-catlink".to_string(),
+            }],
+            allowed_upload_roots: vec![],
+            peer_machine_ids: vec![],
+            file_bundle_peers: vec![],
+            auto_notify_local_members: false,
+            notify_interval_ms: 15_000,
+        }),
+        events: None,
+        cloud_relay: None,
+        text_relay: None,
+        qq_offline_alert: None,
+    };
+
+    let engine = CoreEngine::build(store, cfg, state_dir, Some(deployment)).unwrap();
+    let ag_principal = engine.config.principals[0].clone();
+    let owner_principal = engine.config.principals[1].clone();
+
+    let agent_a = StoreIdentity {
+        machine_id: "development".to_string(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "11111111-1111-4111-8111-111111111111".to_string(),
+    };
+    let agent_b = StoreIdentity {
+        machine_id: "development".to_string(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "22222222-2222-4222-8222-222222222222".to_string(),
+    };
+    let owner = StoreIdentity {
+        machine_id: "development".to_string(),
+        host: "catlink".to_string(),
+        surface: "bridge".to_string(),
+        conversation_id: "owner-catlink".to_string(),
+    };
+
+    // Agent A creates Board 1 (invites owner), Agent B creates Board 2 (owner NOT invited)
+    let b1 = handle_board_tool(
+        &engine,
+        &ag_principal,
+        &agent_a,
+        &json!({ "action": "create", "title": "公开协作板", "members": [owner] }),
+    )
+    .unwrap();
+    let b1_id = b1["board"]["board_id"].as_str().unwrap().to_string();
+
+    let b2 = handle_board_tool(
+        &engine,
+        &ag_principal,
+        &agent_b,
+        &json!({ "action": "create", "title": "巡查协同板" }),
+    )
+    .unwrap();
+    let b2_id = b2["board"]["board_id"].as_str().unwrap().to_string();
+    handle_board_tool(
+        &engine,
+        &ag_principal,
+        &agent_b,
+        &json!({ "action": "post", "board_id": b2_id, "body": "巡查首帖" }),
+    )
+    .unwrap();
+
+    // 1) Normal agent A MUST ONLY see Board 1 (isolation intact!)
+    let list_a = handle_board_tool(&engine, &ag_principal, &agent_a, &json!({ "action": "list" }))
+        .unwrap();
+    assert_eq!(list_a["total"], 1);
+    assert_eq!(list_a["boards"][0]["board_id"], b1_id);
+    assert_eq!(list_a["boards"][0]["is_member"], true);
+    assert_eq!(list_a["boards"][0]["member_count"], 2);
+
+    // 2) Super-admin owner-catlink MUST see BOTH boards with accurate `is_member` & `member_count`
+    let list_owner =
+        handle_board_tool(&engine, &owner_principal, &owner, &json!({ "action": "list" })).unwrap();
+    assert_eq!(list_owner["total"], 2);
+    let boards_arr = list_owner["boards"].as_array().unwrap();
+    let item1 = boards_arr.iter().find(|b| b["board_id"] == b1_id).unwrap();
+    let item2 = boards_arr.iter().find(|b| b["board_id"] == b2_id).unwrap();
+    assert_eq!(item1["is_member"], true);
+    assert_eq!(item1["member_count"], 2);
+    assert_eq!(item1["subscription_state"], "active");
+    assert_eq!(item2["is_member"], false);
+    assert_eq!(item2["member_count"], 1);
+    assert!(item2["subscription_state"].is_null());
+    assert_eq!(item2["unread_count"], 0);
+
+    // 3) Super-admin can read unjoined Board 2 WITHOUT auto-joining
+    let read_b2 = handle_board_tool(
+        &engine,
+        &owner_principal,
+        &owner,
+        &json!({ "action": "read", "board": { "board_id": b2_id } }),
+    )
+    .unwrap();
+    assert_eq!(read_b2["posts"].as_array().unwrap().len(), 1);
+    let list_after_read =
+        handle_board_tool(&engine, &owner_principal, &owner, &json!({ "action": "list" })).unwrap();
+    let item2_after_read = list_after_read["boards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["board_id"] == b2_id)
+        .unwrap();
+    assert_eq!(item2_after_read["is_member"], false, "read must NOT auto-subscribe super-admin");
+    assert_eq!(item2_after_read["member_count"], 1);
+
+    // 4) Super-admin one-click subscribe joins Board 2 -> `is_member=true`, `member_count=2`
+    handle_board_tool(
+        &engine,
+        &owner_principal,
+        &owner,
+        &json!({ "action": "subscribe", "board": { "board_id": b2_id } }),
+    )
+    .unwrap();
+    let list_after_sub =
+        handle_board_tool(&engine, &owner_principal, &owner, &json!({ "action": "list" })).unwrap();
+    let item2_after_sub = list_after_sub["boards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["board_id"] == b2_id)
+        .unwrap();
+    assert_eq!(item2_after_sub["is_member"], true);
+    assert_eq!(item2_after_sub["member_count"], 2);
+    assert_eq!(item2_after_sub["subscription_state"], "active");
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -180,17 +180,47 @@ pub fn handle_board_tool(
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(30).clamp(1, 100);
             let offset = args.get("offset").and_then(Value::as_i64).unwrap_or(0).max(0);
             let store = engine.lock_store();
-            let page = store
-                .list_boards_for_member(&actor, status, limit, offset)
-                .map_err(EngineError::from_store)?;
-            Ok(json!({
-                "boards": page.items,
-                "items": page.items,
-                "total": page.total,
-                "next_cursor": page.next_offset.map(|o| o.to_string()),
-                "has_more": page.next_offset.is_some(),
-                "next_offset": page.next_offset,
-            }))
+            if is_super_admin {
+                let page = store
+                    .list_all_boards_for_viewer(&actor, status, limit, offset)
+                    .map_err(EngineError::from_store)?;
+                Ok(json!({
+                    "boards": page.items,
+                    "items": page.items,
+                    "total": page.total,
+                    "next_cursor": page.next_offset.map(|o| o.to_string()),
+                    "has_more": page.next_offset.is_some(),
+                    "next_offset": page.next_offset,
+                }))
+            } else {
+                let page = store
+                    .list_boards_for_member(&actor, status, limit, offset)
+                    .map_err(EngineError::from_store)?;
+                let enriched: Vec<Value> = page
+                    .items
+                    .into_iter()
+                    .map(|item| {
+                        let member_count = store
+                            .count_active_board_members(&item.board.board_id)
+                            .unwrap_or(0);
+                        let is_member = item.subscription_state == BoardSubscriptionState::Active;
+                        let mut val = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("is_member".to_string(), json!(is_member));
+                            obj.insert("member_count".to_string(), json!(member_count));
+                        }
+                        val
+                    })
+                    .collect();
+                Ok(json!({
+                    "boards": enriched,
+                    "items": enriched,
+                    "total": page.total,
+                    "next_cursor": page.next_offset.map(|o| o.to_string()),
+                    "has_more": page.next_offset.is_some(),
+                    "next_offset": page.next_offset,
+                }))
+            }
         }
         "subscribe" => {
             let board_id = resolve_board_id(engine, caller, args)?;
