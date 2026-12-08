@@ -932,11 +932,21 @@ impl RelayBridge for M4RelayBridge {
         let local_machine = self.local_machine_id.clone();
         let shutdown = self.shutdown.clone();
         let tm = target_machine.to_string();
-        let scope = if target.conversation_id.is_empty() { "host" } else { "conversation" };
-        let meta = json!({
-            "scope": scope,
-            "target": target,
-        });
+        let meta = if target.conversation_id.is_empty() {
+            json!({
+                "scope": "host",
+                "target": {
+                    "machine_id": target.machine_id,
+                    "host": target.host,
+                    "surface": target.surface,
+                },
+            })
+        } else {
+            json!({
+                "scope": "conversation",
+                "target": target,
+            })
+        };
         Box::pin(async move {
             let helper = M4RelayBridge {
                 transport,

@@ -813,5 +813,8 @@ fn load_codex_client_from_file(path: &Path, timeout_ms: u64) -> Result<CodexProx
         .and_then(Value::as_str)
         .ok_or_else(|| "missing token".to_string())?;
     let read_tok = val.get("content_read_token").and_then(Value::as_str);
-    CodexProxyClient::new(base_url, token, read_tok, timeout_ms).map_err(|e| e.to_string())
+    let relay = val.get("relay").cloned();
+    CodexProxyClient::new(base_url, token, read_tok, timeout_ms)
+        .map(|c| c.with_relay(relay))
+        .map_err(|e| e.to_string())
 }

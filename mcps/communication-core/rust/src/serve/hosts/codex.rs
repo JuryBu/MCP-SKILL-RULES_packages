@@ -44,6 +44,7 @@ pub struct CodexProxyClient {
     base_origin: String,
     token: String,
     content_read_token: Option<String>,
+    relay: Option<Value>,
     timeout: Duration,
 }
 
@@ -88,8 +89,18 @@ impl CodexProxyClient {
             base_origin: format!("http://{}:{}", host, parsed.port().unwrap()),
             token: token.to_string(),
             content_read_token: read_tok,
+            relay: None,
             timeout: Duration::from_millis(timeout_ms.clamp(50, 30_000)),
         })
+    }
+
+    pub fn with_relay(mut self, relay: Option<Value>) -> Self {
+        self.relay = relay.filter(|v| v.is_object());
+        self
+    }
+
+    pub fn relay(&self) -> Option<&Value> {
+        self.relay.as_ref()
     }
 
     pub async fn request_json(

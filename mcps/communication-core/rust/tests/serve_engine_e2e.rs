@@ -628,6 +628,13 @@ async fn codex_proxy_busy_and_pre_send_rejection_never_become_accepted() {
                 .map(|(_, b)| b)
                 .unwrap_or("{}");
             let req_json: Value = serde_json::from_str(req_body).unwrap_or_else(|_| json!({}));
+            // Strict Codex Proxy wire contract: agent `origin` MUST NOT carry extra `channel`/`source_ref` keys!
+            let origin_obj = req_json["origin"].as_object().expect("missing origin object");
+            assert_eq!(origin_obj.get("kind").and_then(Value::as_str), Some("agent"));
+            assert!(
+                !origin_obj.contains_key("channel") && !origin_obj.contains_key("source_ref"),
+                "Codex agent origin must not contain extra channel/source_ref keys: {origin_obj:?}"
+            );
             let did = req_json["delivery_id"].as_str().unwrap_or("");
             let mid = req_json["message_id"].as_str().unwrap_or("");
             let tid = req_json["target"]["conversation_id"].as_str().unwrap_or("");
