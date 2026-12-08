@@ -324,8 +324,8 @@ export class RemoteHostAdapter {
     this.#preferWindowsService = options.preferWindowsService !== false;
     this.#serviceController =
       options.serviceController && typeof options.serviceController === "object" ? options.serviceController : null;
-    this.#startupWaitMs = clampedFiniteInt(options.startupWaitMs, 20_000, 1_000, 30_000);
-    this.#serviceStopWaitMs = clampedFiniteInt(options.serviceStopWaitMs, 22_000, 500, 30_000);
+    this.#startupWaitMs = clampedFiniteInt(options.startupWaitMs, 25_000, 1_000, 45_000);
+    this.#serviceStopWaitMs = clampedFiniteInt(options.serviceStopWaitMs, 30_000, 500, 45_000);
     this.#ffmpegPath = options.ffmpegPath
       ? String(options.ffmpegPath)
       : RemoteHostAdapter.#resolveDefaultFfmpegPath({ apolloDir: this.#apolloDir, workDir: this.#workDir });
@@ -504,9 +504,11 @@ $uacSvc = $false
 if ($svcName -and $apolloRoot) {
   $svcKey = Get-ItemProperty -Path ("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\" + $svcName) -ErrorAction SilentlyContinue
   if ($null -ne $svcKey -and ([int]$svcKey.Start -eq 3)) {
-    $imgClean = ([string]$svcKey.ImagePath -replace '"', '').Trim().ToLower()
+    $rawImg = [string]$svcKey.ImagePath
+    $hasLeadSpace = $rawImg.Length -gt 0 -and [char]::IsWhiteSpace($rawImg[0])
+    $imgClean = ($rawImg -replace '"', '').Trim().ToLower()
     $rootPrefix = ($apolloRoot.TrimEnd('\\') + '\\').ToLower()
-    if ($imgClean.StartsWith($rootPrefix) -and ($imgClean -match 'sunshinesvc')) {
+    if (-not $hasLeadSpace -and $imgClean.StartsWith($rootPrefix) -and ($imgClean -match 'sunshinesvc')) {
       $id = [Security.Principal.WindowsIdentity]::GetCurrent()
       $isAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
       if ($isAdmin) {
