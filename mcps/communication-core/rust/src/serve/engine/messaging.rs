@@ -542,7 +542,7 @@ fn stage_single_message(
         .as_bytes(),
     );
 
-    let message_rec = json!({
+    let mut message_rec = json!({
         "message_id": message_id,
         "source_key": source_key,
         "target_key": resolved.target_key,
@@ -554,6 +554,9 @@ fn stage_single_message(
         "created_at": created_at,
         "delivery_status": "prepared",
     });
+    if principal.caller_scope.is_none() && principal.identity.conversation_id != "*" {
+        message_rec["source_identity_verified"] = json!(true);
+    }
 
     let delivery_rec = json!({
         "delivery_id": delivery_id,
@@ -1107,6 +1110,38 @@ async fn execute_single_delivery(
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        let source_key_str = message["source_key"].as_str().unwrap_or("");
+        let local_in_reply_to = message
+            .pointer("/envelope/in_reply_to")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Map local `in_reply_to` (local inbound message_id) to Node `core-relay-bridge.mjs` wire protocol:
+        // frame `in_reply_to` = `origin_relay_id`, `meta.reply_origin_message_id` = `origin_message_id`.
+        let mut relay_in_reply_to: Option<String> = None;
+        let mut reply_origin_message_id: Option<String> = None;
+        if let Some(irt) = local_in_reply_to {
+            let route_opt = {
+                let store = engine.lock_store();
+                store.relay_inbound_route(irt).ok().flatten()
+            };
+            let Some(route) = route_opt else {
+                return DeliveryExecOutcome::FailedBeforeSend(
+                    "relay_reply_route_mismatch".to_string(),
+                    "跨机引用回复只能指向该对端发给当前对话的原入站消息".to_string(),
+                );
+            };
+            if route.from_machine != machine_id || route.target_key != source_key_str {
+                return DeliveryExecOutcome::FailedBeforeSend(
+                    "relay_reply_route_mismatch".to_string(),
+                    "跨机引用回复只能指向该对端发给当前对话的原入站消息".to_string(),
+                );
+            }
+            relay_in_reply_to = Some(route.origin_relay_id);
+            reply_origin_message_id = Some(route.origin_message_id);
+        }
+
         let dispatch_record = json!({
             "request_id": request_id,
             "to_machine": machine_id,
@@ -1128,30 +1163,44 @@ async fn execute_single_delivery(
             let _ = store.update_message(message_id, &json!({ "relay_request_id": request_id }));
         }
 
+        let mut relay_meta = json!({
+            "request_id": request_id,
+            "delivery_policy": delivery_policy,
+            "expires_at": expires_at_val,
+            "origin_members": [{
+                "endpoint": endpoint_str,
+                "message_id": message_id,
+                "visibility": visibility,
+            }],
+        });
+        if reply_required {
+            relay_meta["reply_required"] = json!(true);
+        }
+        if let Some(ref orig_mid) = reply_origin_message_id {
+            relay_meta["reply_origin_message_id"] = json!(orig_mid);
+        }
+        if message.get("source_identity_verified").and_then(Value::as_bool) == Some(true) {
+            relay_meta["source_identity_verified"] = json!(true);
+        }
+        if message.pointer("/envelope/origin/kind").and_then(Value::as_str) == Some("human_message")
+            && message.pointer("/envelope/origin/channel").and_then(Value::as_str) == Some("catlink")
+        {
+            relay_meta["origin_kind"] = json!("human_message");
+            relay_meta["origin_channel"] = json!("catlink");
+            if let Some(sr) = message.pointer("/envelope/origin/source_ref").and_then(Value::as_str) {
+                relay_meta["origin_source_ref"] = json!(sr);
+            }
+        }
+
         let req = RelaySendRequest {
             target_machine: machine_id.to_string(),
             op: "message".to_string(),
             dedupe_key: relay_dedupe_key,
             source: format!("{}/{}/{}", caller.host, caller.surface, caller.conversation_id),
             recipients: vec![json!(endpoint_str)],
-            in_reply_to: message
-                .pointer("/envelope/in_reply_to")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            in_reply_to: relay_in_reply_to,
             body: text.to_string(),
-            meta: json!({
-                "request_id": request_id,
-                "origin_message_id": message_id,
-                "delivery_id": delivery_id,
-                "delivery_policy": delivery_policy,
-                "reply_required": reply_required,
-                "expires_at": expires_at_val,
-                "origin_members": [{
-                    "endpoint": endpoint_str,
-                    "message_id": message_id,
-                    "visibility": visibility,
-                }],
-            }),
+            meta: relay_meta,
             attachments,
         };
         return match bridge.send_frame(req).await {

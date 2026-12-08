@@ -1200,7 +1200,85 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
         .get("reply_required")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let in_reply_to = frame.get("in_reply_to").and_then(Value::as_str);
+    let frame_in_reply_to = frame
+        .get("in_reply_to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reply_origin_msg_id = meta
+        .get("reply_origin_message_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Resolve and verify cross-machine `in_reply_to` (`core-relay-bridge.mjs` parity):
+    // frame `in_reply_to` carries `origin_relay_id`, `meta.reply_origin_message_id` carries original local message_id.
+    let mut verified_reply_ref: Option<(String, String)> = None; // (original_local_message_id, original_source_key)
+    if frame_in_reply_to.is_some() || reply_origin_msg_id.is_some() {
+        let (Some(ref_relay_id), Some(orig_mid)) = (frame_in_reply_to, reply_origin_msg_id) else {
+            send_reply_frame(
+                engine,
+                &event,
+                "delivery_ack",
+                "delivery_ack_denied_reply_auth",
+                json!({
+                    "ok": false,
+                    "origin_relay_id": event.relay_id,
+                    "request_id": relay_request_id,
+                    "error": {
+                        "code": "forbidden",
+                        "message": "跨机引用回复缺少合法原消息标识或中继回执",
+                    },
+                }),
+                String::new(),
+            )
+            .await;
+            return true;
+        };
+        let lookup = {
+            let store = engine.lock_store();
+            store.get_message(orig_mid).ok().flatten().and_then(|orig| {
+                if orig["target_key"].as_str() != Some(source_key.as_str()) {
+                    return None;
+                }
+                if let Some(req_id) = orig.get("relay_request_id").and_then(Value::as_str) {
+                    if let Ok(Some(disp)) = store.read_relay_dispatch(req_id) {
+                        if disp.get("to_machine").and_then(Value::as_str) != Some(event.from_machine.as_str()) {
+                            return None;
+                        }
+                        if let Some(saved_rid) = disp.get("relay_id").and_then(Value::as_str) {
+                            if saved_rid != ref_relay_id {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                let orig_src = orig["source_key"].as_str()?.to_string();
+                Some((orig_mid.to_string(), orig_src))
+            })
+        };
+        let Some(pair) = lookup else {
+            send_reply_frame(
+                engine,
+                &event,
+                "delivery_ack",
+                "delivery_ack_denied_reply_mismatch",
+                json!({
+                    "ok": false,
+                    "origin_relay_id": event.relay_id,
+                    "request_id": relay_request_id,
+                    "error": {
+                        "code": "forbidden",
+                        "message": "跨机引用回复与原消息路线或收发身份不一致",
+                    },
+                }),
+                String::new(),
+            )
+            .await;
+            return true;
+        };
+        verified_reply_ref = Some(pair);
+    }
 
     let mut full_body = body.to_string();
     if !event.attachments.is_empty() {
@@ -1221,6 +1299,7 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
     let verified_route = event.original_route();
     let mut all_persisted = true;
     let mut delivered_receipts: Vec<Value> = Vec::new();
+    let mut any_resolved = false;
 
     for raw_r in recipients {
         let Some(target_id) = parse_recipient_identity(&raw_r, &engine.local_machine_id) else {
@@ -1233,6 +1312,11 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
             Ok(r) => r,
             Err(_) => continue,
         };
+        any_resolved = true;
+        let mapped_in_reply_to: Option<&str> = verified_reply_ref
+            .as_ref()
+            .filter(|(_, orig_src)| *orig_src == resolved.target_key)
+            .map(|(orig_mid, _)| orig_mid.as_str());
         let ep_str = format!(
             "{}/{}/{}",
             target_id.host, target_id.surface, target_id.conversation_id
@@ -1279,7 +1363,7 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
                 "delivery_policy": delivery_policy,
                 "reply_required": reply_required,
                 "expires_at": (Utc::now() + chrono::Duration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true),
-                "in_reply_to": in_reply_to,
+                "in_reply_to": mapped_in_reply_to,
                 "origin_receipt_binding": Value::Null,
             },
             "created_at": created_at,
@@ -1363,6 +1447,9 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
 
         if let Some(mid) = staged_id {
             engine.notify_message_event(&mid);
+            if let Some(orig_id) = mapped_in_reply_to {
+                engine.notify_message_event(orig_id);
+            }
             engine.wake_dispatcher();
         }
     }
@@ -1378,6 +1465,24 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
                 "origin_relay_id": event.relay_id,
                 "request_id": relay_request_id,
                 "recipient_deliveries": delivered_receipts,
+            }),
+            String::new(),
+        )
+        .await;
+    } else if all_persisted && !any_resolved {
+        send_reply_frame(
+            engine,
+            &event,
+            "delivery_ack",
+            "delivery_ack_denied_forbidden",
+            json!({
+                "ok": false,
+                "origin_relay_id": event.relay_id,
+                "request_id": relay_request_id,
+                "error": {
+                    "code": "forbidden",
+                    "message": "目标对话未获该来源机器跨机投递授权",
+                },
             }),
             String::new(),
         )
@@ -1465,6 +1570,12 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
         }
     }
 
+    let remote_rej_msg = meta
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("远端机器拒收了跨机消息");
     let mut store = engine.lock_store();
     for (orig_msg_id, raw_st) in updates {
         let (final_st, err_code) = if let Some(code) = raw_st.strip_prefix("rejected:") {
@@ -1487,7 +1598,7 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
                         }
                     });
                     if let Some(code) = err_code {
-                        patch["error"] = json!({ "code": code, "message": "远端机器拒收了跨机消息" });
+                        patch["error"] = json!({ "code": code, "message": remote_rej_msg });
                     }
                     let _ = store.commit_delivery_transition(
                         did,

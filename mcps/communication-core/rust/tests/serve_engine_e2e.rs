@@ -1037,3 +1037,331 @@ async fn cron_half_hour_and_external_event_origin_envelope_match_node_contract()
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn cross_machine_in_reply_to_bidirectional_wire_parity() {
+    use comm_core::serve::config::{
+        DeploymentConfig, ScopeConfig, ServiceConfig,
+    };
+    use comm_core::serve::engine::errors::EngineError;
+    use comm_core::serve::engine::inbound_relay::ingest_relay_inbound_event;
+    use comm_core::serve::engine::{CoreEngine, RelayBridge, RelayPeerInboundPolicy};
+    use comm_core::serve::relay::{RelayInboundEvent, RelaySendRequest, RelaySendResult};
+    use comm_core::serve::store::{identity_key, CoreStore, RelayAckRoute, StoreIdentity, WaitFor};
+    use futures_util::future::BoxFuture;
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureBridge {
+        sent: Mutex<Vec<RelaySendRequest>>,
+    }
+    impl RelayBridge for CaptureBridge {
+        fn send_frame(
+            &self,
+            req: RelaySendRequest,
+        ) -> BoxFuture<'static, Result<RelaySendResult, EngineError>> {
+            let mut g = self.sent.lock().unwrap();
+            let idx = g.len() + 1;
+            g.push(req);
+            let rid = format!("crly_local_sent_{idx}");
+            Box::pin(async move {
+                Ok(RelaySendResult {
+                    relay_id: rid,
+                    transport_mode: "cloud".to_string(),
+                    node_id: Some("node-test".to_string()),
+                    bundle_id: None,
+                })
+            })
+        }
+        fn query_remote_status(
+            &self,
+            _: &str,
+            _: &StoreIdentity,
+        ) -> BoxFuture<'static, Result<Value, EngineError>> {
+            Box::pin(async { Err(EngineError::new("unsupported", "mock")) })
+        }
+        fn query_remote_list(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: usize,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> BoxFuture<'static, Result<Value, EngineError>> {
+            Box::pin(async { Err(EngineError::new("unsupported", "mock")) })
+        }
+        fn query_remote_snapshot(
+            &self,
+            _: &str,
+            _: &StoreIdentity,
+            _: &StoreIdentity,
+            _: usize,
+        ) -> BoxFuture<'static, Result<Value, EngineError>> {
+            Box::pin(async { Err(EngineError::new("unsupported", "mock")) })
+        }
+    }
+
+    let root = temp_dir("cross-reply");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let db_path = state_dir.join("core.sqlite");
+    let store = CoreStore::open(&db_path).unwrap();
+
+    let cfg: ServiceConfig = serde_json::from_value(json!({
+        "local_machine_id": "development",
+        "adapter_mode": "mock",
+        "host": "127.0.0.1",
+        "port": 0,
+        "delivery_timeout_ms": 5000,
+        "principals": [{
+            "id": "authorized-antigravity-host",
+            "token": "tok-cross-reply-1234567890",
+            "identity": { "machine_id": "development", "host": "antigravity", "surface": "desktop", "conversation_id": "*" },
+            "caller_scope": { "machine_id": "development", "host": "antigravity", "surface": "desktop" },
+            "allowed_targets": [],
+            "allowed_target_scopes": [
+                { "machine_id": "development", "host": "antigravity", "surface": "desktop" },
+                { "machine_id": "training", "host": "antigravity", "surface": "desktop" }
+            ],
+            "origin_kinds": ["agent_message"]
+        }],
+        "targets": [],
+        "conversation_routes": [{
+            "machine_id": "development",
+            "host": "antigravity",
+            "surface": "desktop",
+            "adapter_id": "antigravity-ls",
+            "capabilities": { "next_model_boundary": true, "when_idle": true }
+        }]
+    }))
+    .unwrap();
+    let engine = CoreEngine::build(store, cfg, state_dir, Some(DeploymentConfig::default())).unwrap();
+    let principal = engine.config.principals[0].clone();
+    let bridge = Arc::new(CaptureBridge {
+        sent: Mutex::new(Vec::new()),
+    });
+    engine.attach_relay_bridge(Arc::clone(&bridge) as Arc<dyn RelayBridge>);
+
+    let mut policies = std::collections::HashMap::new();
+    policies.insert(
+        "training".to_string(),
+        RelayPeerInboundPolicy {
+            allow_status: true,
+            allow_directory: true,
+            inbound_scopes: vec![ScopeConfig {
+                machine_id: "development".to_string(),
+                host: "antigravity".to_string(),
+                surface: "desktop".to_string(),
+            }],
+            inbound_targets: Vec::new(),
+            status_targets: Vec::new(),
+            status_hosts: Vec::new(),
+            directory_scopes: Vec::new(),
+            snapshot_scopes: Vec::new(),
+        },
+    );
+    engine.set_relay_peer_policies(policies);
+
+    let local_conv = StoreIdentity {
+        machine_id: "development".to_string(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "aaaa1111-1111-4111-8111-111111111111".to_string(),
+    };
+    let remote_conv = StoreIdentity {
+        machine_id: "training".to_string(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "bbbb2222-2222-4222-8222-222222222222".to_string(),
+    };
+    let local_key = identity_key(&local_conv).unwrap();
+    let remote_key = identity_key(&remote_conv).unwrap();
+
+    // 1) Seed an inbound message from `training` bound in `relay_inbound_map`
+    let inbound_local_id = "cccc3333-3333-4333-8333-333333333333";
+    {
+        let mut st = engine.lock_store();
+        let now = "2026-12-08T15:00:00.000Z";
+        st.stage_message(
+            &json!({
+                "message_id": inbound_local_id,
+                "source_key": remote_key,
+                "target_key": local_key,
+                "dedupe_key": "seed-in-1",
+                "payload_hash": "a".repeat(64),
+                "principal_id": "relay-peer:training:message",
+                "relay_inbound": true,
+                "envelope": {
+                    "caller": remote_conv,
+                    "origin": { "kind": "agent_message", "channel": "remote_relay", "source_ref": "crly_remote_origin_123" },
+                    "target": local_conv,
+                    "dedupe_key": "seed-in-1",
+                    "text": "from training",
+                    "attachment_refs": [],
+                    "delivery_policy": "next_model_boundary",
+                    "reply_required": true,
+                    "expires_at": "2026-12-09T15:00:00.000Z",
+                    "in_reply_to": null,
+                    "origin_receipt_binding": null,
+                },
+                "created_at": now,
+                "delivery_status": "accepted",
+            }),
+            &json!({
+                "delivery_id": "del-seed-in-1",
+                "message_id": inbound_local_id,
+                "target_key": local_key,
+                "target_snapshot": {
+                    "machine_id": "development",
+                    "host": "antigravity",
+                    "surface": "desktop",
+                    "conversation_id": local_conv.conversation_id,
+                    "binding_id": "b-seed",
+                    "binding_generation": 1,
+                    "adapter_id": "antigravity-ls",
+                    "evidence": "test",
+                    "capabilities": { "next_model_boundary": true, "when_idle": true }
+                },
+                "status": "accepted",
+                "attempt_count": 1,
+                "created_at": now,
+                "updated_at": now,
+            }),
+        )
+        .unwrap();
+        st.bind_relay_inbound(&RelayAckRoute {
+            local_message_id: inbound_local_id.to_string(),
+            origin_relay_id: "crly_remote_origin_123".to_string(),
+            origin_message_id: "remote-orig-msg-456".to_string(),
+            from_machine: "training".to_string(),
+            reply_relay_key: "qq-members-training-v1".to_string(),
+            reply_group_id: "9000000001".to_string(),
+            reply_route_generation: 1,
+            target_key: local_key.clone(),
+        })
+        .unwrap();
+    }
+
+    // 2) Outbound cross-machine reply with `in_reply_to = inbound_local_id`
+    let send_res = comm_core::serve::engine::messaging::handle_send_message(
+        &engine,
+        &principal,
+        &local_conv,
+        &json!({
+            "target": remote_conv,
+            "text": "Phase 2 reply",
+            "in_reply_to": inbound_local_id,
+            "dedupe_key": "test-cross-reply-ok",
+        }),
+    )
+    .await
+    .unwrap();
+    let out_msg_id = send_res["message"]["message_id"].as_str().unwrap().to_string();
+
+    // Run one delivery pump cycle
+    comm_core::serve::engine::messaging::dispatch_pending_once(&engine).await;
+    let sent_req = {
+        let g = bridge.sent.lock().unwrap();
+        assert_eq!(g.len(), 1, "expected 1 cross-machine frame sent");
+        g[0].clone()
+    };
+    assert_eq!(
+        sent_req.in_reply_to.as_deref(),
+        Some("crly_remote_origin_123"),
+        "wire in_reply_to MUST carry origin_relay_id, not local UUID"
+    );
+    assert_eq!(
+        sent_req.meta["reply_origin_message_id"],
+        "remote-orig-msg-456",
+        "meta.reply_origin_message_id MUST carry remote origin_message_id"
+    );
+    assert_eq!(
+        sent_req.meta["origin_members"][0]["message_id"], out_msg_id,
+        "origin_members[0].message_id must match outbound message_id"
+    );
+
+    // 3) Outbound cross-machine reply with unknown `in_reply_to` MUST fail before staging (`reply_not_found`)
+    let bad_send = comm_core::serve::engine::messaging::handle_send_message(
+        &engine,
+        &principal,
+        &local_conv,
+        &json!({
+            "target": remote_conv,
+            "text": "bad reply",
+            "in_reply_to": "nonexistent-local-id",
+            "dedupe_key": "test-cross-reply-bad",
+        }),
+    )
+    .await;
+    assert_eq!(bad_send.unwrap_err().code, "reply_not_found");
+    assert_eq!(bridge.sent.lock().unwrap().len(), 1, "bad in_reply_to must NOT send relay frame");
+
+    // 4) Inbound cross-machine reply from `training` referencing our outbound `out_msg_id` + `crly_local_sent_1`
+    let inbound_reply_ev = RelayInboundEvent {
+        seq: 10,
+        relay_id: "crly_remote_reply_999".to_string(),
+        from_machine: "training".to_string(),
+        transport_mode: "cloud".to_string(),
+        op: "message".to_string(),
+        frame: json!({
+            "source": format!("antigravity/desktop/{}", remote_conv.conversation_id),
+            "recipients": [format!("antigravity/desktop/{}", local_conv.conversation_id)],
+            "in_reply_to": "crly_local_sent_1",
+            "body": "训练机回信收到成品！",
+            "meta": {
+                "request_id": "req_remote_reply_999",
+                "reply_origin_message_id": out_msg_id,
+                "delivery_policy": "next_model_boundary",
+                "origin_members": [{
+                    "endpoint": format!("antigravity/desktop/{}", local_conv.conversation_id),
+                    "message_id": "remote-reply-mid-999",
+                    "visibility": "hidden",
+                }],
+            },
+        }),
+        attachments: Vec::new(),
+        received_at: "2026-12-08T15:05:00.000Z".to_string(),
+    };
+    assert!(ingest_relay_inbound_event(&engine, inbound_reply_ev).await);
+    let page = engine
+        .lock_store()
+        .message_event_page(&out_msg_id, None, WaitFor::Any, 50)
+        .unwrap();
+    let reply_ev = page.events.iter().find(|e| e.kind == "reply");
+    assert!(reply_ev.is_some(), "original outbound message must record a `reply` event");
+    let local_reply_mid = reply_ev.unwrap().data["message_id"].as_str().unwrap();
+    let local_reply_msg = engine.lock_store().get_message(local_reply_mid).unwrap().unwrap();
+    assert_eq!(
+        local_reply_msg["envelope"]["in_reply_to"], out_msg_id,
+        "inbound cross-machine reply must map envelope.in_reply_to to local original message_id"
+    );
+
+    // 5) Remote rejection `delivery_ack` must preserve remote error.message verbatim
+    let rej_ack_ev = RelayInboundEvent {
+        seq: 11,
+        relay_id: "ack_rej_test".to_string(),
+        from_machine: "training".to_string(),
+        transport_mode: "cloud".to_string(),
+        op: "delivery_ack".to_string(),
+        frame: json!({
+            "source": "core/system/training",
+            "recipients": ["core/system/dispatcher"],
+            "meta": {
+                "ok": false,
+                "request_id": sent_req.meta["request_id"],
+                "error": {
+                    "code": "forbidden",
+                    "message": "跨机引用回复未通过可信对端授权校验",
+                },
+            },
+        }),
+        attachments: Vec::new(),
+        received_at: "2026-12-08T15:06:00.000Z".to_string(),
+    };
+    assert!(ingest_relay_inbound_event(&engine, rej_ack_ev).await);
+    let out_del = engine.lock_store().get_delivery_for_message(&out_msg_id).unwrap().unwrap();
+    assert_eq!(out_del["status"], "failed_before_send");
+    assert_eq!(out_del["error"]["message"], "跨机引用回复未通过可信对端授权校验");
+
+    let _ = fs::remove_dir_all(&root);
+}
