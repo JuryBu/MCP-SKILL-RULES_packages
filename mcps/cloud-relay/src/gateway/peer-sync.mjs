@@ -49,6 +49,12 @@ const MAX_PEER_LAN_IPS = 8;
 const MAX_TRANSPORT_HISTORY = 256;
 const REMOTE_CATALOG_META_KEY = "catlink_remote_transfer_catalog";
 const WALLPAPER_CACHE_TTL_MS = 30_000;
+const PEER_DIR_CACHE_TTL_MS = 30_000;
+const PEER_DIR_STALE_TTL_MS = 10 * 60 * 1000;
+const PEER_DIR_FAIL_COOLDOWN_MS = 15_000;
+const MAX_PEER_DIR_CONVS = 250;
+const MAX_PEER_DIR_BOARDS = 50;
+const MAX_PEER_DIR_BYTES = 1024 * 1024; // 1 MiB safety cap for LAN TLS directory JSON
 
 function isValidPrivateLanIpv4(ip, { allowLoopback = false } = {}) {
   if (typeof ip !== "string") return false;
@@ -108,9 +114,14 @@ export class CatLinkPeerSync {
   #inflightFileFetches = new Map(); // `${fileId}:${variant}` -> Promise
   #inflightReconciles = new Map(); // machineId -> Promise
   #lastReconcileAtMs = new Map(); // machineId -> ts
+  #peerDirectories = new Map(); // machineId -> { machine_id, conversations, boards, sig, fetchedAtMs }
+  #inflightDirFetches = new Map(); // machineId -> { promise, force }
+  #lastDirFetchFailAtMs = new Map(); // machineId -> ts
+  #onPeerDirectoryUpdated = null;
   #wallpaperCache = new Map(); // deviceId -> { buf, mime, etag, fetchedAtMs }
   #lastReplyPresenceByPeer = new Map(); // machineId -> ts
   #activeLanRequests = new Set(); // active ClientRequest handles for deterministic close()
+  #activeLanSockets = new Set(); // in-flight handshake TLS sockets for deterministic close()
   #presenceTimer = null;
   #lastBroadcastAtMs = 0;
   #poolHandlers = [];
@@ -141,6 +152,10 @@ export class CatLinkPeerSync {
 
   setLanTlsInfoProvider(fn) {
     this.#lanTlsInfoProvider = typeof fn === "function" ? fn : null;
+  }
+
+  setPeerDirectoryUpdatedCallback(fn) {
+    this.#onPeerDirectoryUpdated = typeof fn === "function" ? fn : null;
   }
 
   start() {
@@ -231,8 +246,16 @@ export class CatLinkPeerSync {
       try { req.destroy(); } catch {}
     }
     this.#activeLanRequests.clear();
+    for (const sock of this.#activeLanSockets) {
+      try { sock.destroy(); } catch {}
+    }
+    this.#activeLanSockets.clear();
     this.#inflightFileFetches.clear();
     this.#inflightReconciles.clear();
+    this.#peerDirectories.clear();
+    this.#inflightDirFetches.clear();
+    this.#lastDirFetchFailAtMs.clear();
+    this.#onPeerDirectoryUpdated = null;
     this.#wallpaperCache.clear();
     this.#remotePeers.clear();
     this.#remoteCatalogExtras.clear();
@@ -820,6 +843,9 @@ export class CatLinkPeerSync {
           servername: "catlink-lan.internal",
           minVersion: "TLSv1.2",
         });
+        this.#activeLanSockets.add(sock);
+        sock.once("close", () => this.#activeLanSockets.delete(sock));
+        sock.unref?.();
         let handedOff = false;
         const failConnect = (err) => {
           if (handedOff) return;
@@ -1376,6 +1402,210 @@ export class CatLinkPeerSync {
     return null;
   }
 
+  getCachedPeerDirectories() {
+    const nowMs = Date.now();
+    const out = [];
+    for (const [key, entry] of this.#peerDirectories.entries()) {
+      if (!entry || entry.machine_id === this.#pool.machineId || nowMs - Number(entry.fetchedAtMs ?? 0) > PEER_DIR_STALE_TTL_MS) {
+        this.#peerDirectories.delete(key);
+        continue;
+      }
+      out.push(entry);
+    }
+    return out;
+  }
+
+  hasOnlinePeers() {
+    for (const peer of this.#remotePeers.values()) {
+      if (this.isPeerOnline(peer)) return true;
+    }
+    return false;
+  }
+
+  hasOnlinePeerMachine(machineId) {
+    const peer = this.getRemotePeer(machineId);
+    return Boolean(peer && this.isPeerOnline(peer));
+  }
+
+  hasStaleOnlinePeerDirectories() {
+    const nowMs = Date.now();
+    for (const peer of this.#remotePeers.values()) {
+      if (!this.isPeerOnline(peer)) continue;
+      const lastFail = this.#lastDirFetchFailAtMs.get(peer.machine_id) ?? 0;
+      if (lastFail > 0 && nowMs - lastFail < PEER_DIR_FAIL_COOLDOWN_MS) continue;
+      const cached = this.#peerDirectories.get(peer.machine_id);
+      if (!cached || nowMs - Number(cached.fetchedAtMs ?? 0) >= PEER_DIR_CACHE_TTL_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #normalizeRemoteDirectoryPayload(targetMachineId, dirData) {
+    if (!dirData || typeof dirData !== "object") return null;
+    const sections = dirData.sections && typeof dirData.sections === "object" ? dirData.sections : {};
+    const rawConvs = Array.isArray(sections.conversations) ? sections.conversations : [];
+    const rankOf = (c) => {
+      const sk = c?.source_kind || c?.source;
+      return sk === "shared_contact" ? 3 : sk === "recent_live" ? 2 : 1;
+    };
+    const prioritizedConvs = [...rawConvs].sort(
+      (a, b) => rankOf(b) - rankOf(a) || (Number(b?.last_activity_ms || b?.last_active_at || 0) - Number(a?.last_activity_ms || a?.last_active_at || 0))
+    );
+    const conversations = [];
+    const seenConvIds = new Set();
+    for (const c of prioritizedConvs) {
+      if (!c || typeof c !== "object" || typeof c.entity_id !== "string" || !c.entity_id) continue;
+      const mId = typeof c.machine_id === "string" && c.machine_id.trim() ? c.machine_id.trim() : targetMachineId;
+      if (mId !== targetMachineId) continue;
+      if (seenConvIds.has(c.entity_id)) continue;
+      seenConvIds.add(c.entity_id);
+      const { unread_count: _u, read_cursor_seq: _r, muted: _m, pinned: _p, last_message: _l, ...cleanConv } = c;
+      conversations.push({ ...cleanConv, machine_id: targetMachineId });
+      if (conversations.length >= MAX_PEER_DIR_CONVS) break;
+    }
+
+    const rawBoards = Array.isArray(sections.boards) ? sections.boards : [];
+    const boards = [];
+    const seenBoardIds = new Set();
+    for (const b of rawBoards) {
+      if (!b || typeof b !== "object" || typeof b.entity_id !== "string" || !b.entity_id) continue;
+      const hostMachine = String(b.machine_id || b.host_machine_id || targetMachineId).trim();
+      if (hostMachine !== targetMachineId) continue;
+      if (seenBoardIds.has(b.entity_id)) continue;
+      seenBoardIds.add(b.entity_id);
+      const { read_cursor_seq: _r, muted: _m, pinned: _p, last_message: _l, ...cleanBoard } = b;
+      boards.push({ ...cleanBoard, machine_id: targetMachineId });
+      if (boards.length >= MAX_PEER_DIR_BOARDS) break;
+    }
+
+    const sig = sha256Hex(
+      `${conversations.map((c) => `${c.entity_id}|${c.title ?? ""}|${c.source_kind ?? ""}|${c.workspace ?? ""}|${c.online ? 1 : 0}|${c.running ? 1 : 0}`).join(";")}\n${boards.map((b) => `${b.entity_id}|${b.title ?? ""}|${b.latest_floor ?? 0}|${b.member_count ?? 0}`).join(";")}`
+    ).slice(0, 24);
+
+    return {
+      machine_id: targetMachineId,
+      conversations,
+      boards,
+      sig,
+      fetchedAtMs: Date.now(),
+    };
+  }
+
+  /**
+   * Fetches a peer Bridge's local-only directory (`GET /api/v1/directory?direct_only=1`),
+   * preferring direct LAN Pinned TLS and falling back to directed cloud RPC (`L_catlink_rpc:<machine>`).
+   */
+  async refreshPeerDirectory(targetMachineId, { force = false } = {}) {
+    const mId = String(targetMachineId ?? "").trim();
+    if (!mId || mId === this.#pool.machineId || this.#closed) return null;
+    const prev = this.#peerDirectories.get(mId);
+    const nowMs = Date.now();
+    if (!force && prev && nowMs - Number(prev.fetchedAtMs ?? 0) < PEER_DIR_CACHE_TTL_MS) {
+      return prev;
+    }
+    const lastFail = this.#lastDirFetchFailAtMs.get(mId) ?? 0;
+    if (!force && lastFail > 0 && nowMs - lastFail < PEER_DIR_FAIL_COOLDOWN_MS) {
+      return prev ?? null;
+    }
+    const inflight = this.#inflightDirFetches.get(mId);
+    if (inflight) {
+      if (!force || inflight.force) {
+        return await inflight.promise;
+      }
+      await inflight.promise.catch(() => {});
+      if (this.#closed) return null;
+    }
+
+    const task = (async () => {
+      const peer = this.getRemotePeer(mId);
+      let dirData = null;
+
+      // Path A: Direct LAN Pinned TLS (sub-50ms, zero cloud traffic)
+      if (peer && this.isPeerOnline(peer) && peer.lan_tls_port > 0 && peer.lan_cert_sha256 && peer.lan_ips.length > 0) {
+        for (const ip of peer.lan_ips) {
+          try {
+            const res = await this.#pinnedLanHttpsGet({
+              ip,
+              port: peer.lan_tls_port,
+              certSha256: peer.lan_cert_sha256,
+              reqPath: `/api/v1/directory?direct_only=1${force ? "&refresh=1" : ""}`,
+              maxBytes: MAX_PEER_DIR_BYTES,
+            });
+            if (res.status === 200 && res.bodyBuf && res.bodyBuf.length > 0) {
+              const parsed = JSON.parse(res.bodyBuf.toString("utf8"));
+              if (parsed?.ok && parsed?.data) {
+                dirData = parsed.data;
+                break;
+              }
+            }
+          } catch {
+            // Try next LAN IP or fall back to cloud RPC
+          }
+        }
+      }
+
+      // Path B: Directed Cloud RPC (`L_catlink_rpc:<machine_id>`)
+      if (!dirData && !this.#closed) {
+        try {
+          const rpcRes = await this.callPeerRpc(mId, {
+            method: "GET",
+            path: "/api/v1/directory",
+            query: force ? { direct_only: "1", refresh: "1" } : { direct_only: "1" },
+            timeoutMs: 8_000,
+          });
+          if (rpcRes?.status === 200 && rpcRes?.body?.ok && rpcRes?.body?.data) {
+            dirData = rpcRes.body.data;
+          }
+        } catch {
+          // Best-effort when peer is temporarily unreachable
+        }
+      }
+
+      if (this.#closed) return null;
+      if (!dirData) {
+        this.#lastDirFetchFailAtMs.set(mId, Date.now());
+        return prev ?? null;
+      }
+      const normalized = this.#normalizeRemoteDirectoryPayload(mId, dirData);
+      if (!normalized) {
+        this.#lastDirFetchFailAtMs.set(mId, Date.now());
+        return prev ?? null;
+      }
+
+      this.#lastDirFetchFailAtMs.delete(mId);
+      const changed = !prev || prev.sig !== normalized.sig;
+      this.#peerDirectories.set(mId, normalized);
+      if (changed && this.#onPeerDirectoryUpdated) {
+        try {
+          this.#onPeerDirectoryUpdated(mId, normalized);
+        } catch {}
+      }
+      return normalized;
+    })();
+
+    const entry = { promise: task, force: Boolean(force) };
+    this.#inflightDirFetches.set(mId, entry);
+    try {
+      return await task;
+    } finally {
+      if (this.#inflightDirFetches.get(mId) === entry) {
+        this.#inflightDirFetches.delete(mId);
+      }
+    }
+  }
+
+  async refreshAllPeerDirectories({ force = false } = {}) {
+    if (this.#closed) return [];
+    const targets = [];
+    for (const peer of this.#remotePeers.values()) {
+      if (this.isPeerOnline(peer)) targets.push(peer.machine_id);
+    }
+    if (targets.length === 0) return [];
+    const results = await Promise.allSettled(targets.map((mId) => this.refreshPeerDirectory(mId, { force })));
+    return results.filter((r) => r.status === "fulfilled" && r.value).map((r) => r.value);
+  }
+
   /**
    * Pulls lightweight LWW state snapshots (profile, conversation read/pref, transfer catalog & tombstones)
    * from an online peer Bridge on startup / reconnect so offline changes converge immediately.
@@ -1393,7 +1623,7 @@ export class CatLinkPeerSync {
 
     const task = (async () => {
       this.#lastReconcileAtMs.set(mId, Date.now());
-      const [profileRes, stateRes, transferRes] = await Promise.allSettled([
+      const [profileRes, stateRes, transferRes, dirRes] = await Promise.allSettled([
         this.callPeerRpc(mId, { method: "GET", path: "/api/v1/profile/sync", timeoutMs: 8_000 }),
         this.callPeerRpc(mId, { method: "GET", path: "/api/v1/conversations/state", timeoutMs: 8_000 }),
         this.callPeerRpc(mId, {
@@ -1402,7 +1632,12 @@ export class CatLinkPeerSync {
           query: { limit: "200", include_tombstones: "1", direct_only: "1" },
           timeoutMs: 8_000,
         }),
+        this.refreshPeerDirectory(mId, { force: true }),
       ]);
+
+      if (this.#closed || this.#pool.ringStore?.isClosed) {
+        return { ok: false, skipped: true };
+      }
 
       let profileUpdated = false;
       if (profileRes.status === "fulfilled" && profileRes.value?.status === 200) {
@@ -1415,6 +1650,7 @@ export class CatLinkPeerSync {
               profile: sanitized,
               updatedAtMs: Number(d.updated_at_ms),
               forceReplace: true,
+              allowDestructiveWipe: false,
               validateMerged: validateProfileSyncPayload,
             });
             if (saved.applied) {
@@ -1527,7 +1763,14 @@ export class CatLinkPeerSync {
         if (catalogDirty) this.#persistRemoteCatalog();
       }
 
-      return { ok: true, profileUpdated, prefsMerged, tombstonesMerged, catalogAdded };
+      return {
+        ok: true,
+        profileUpdated,
+        prefsMerged,
+        tombstonesMerged,
+        catalogAdded,
+        directoryRefreshed: dirRes.status === "fulfilled" && Boolean(dirRes.value),
+      };
     })();
 
     this.#inflightReconciles.set(mId, task);

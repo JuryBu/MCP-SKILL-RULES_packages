@@ -6,8 +6,17 @@ import {
   TRANSFER_ENTITY_ID,
   buildFriendlyFallbackTitle,
   cleanConversationTitle,
+  looksLikeFriendlyFallbackTitle,
   looksLikeRawConversationId,
 } from "./http-utils.mjs";
+
+const PEER_DIR_WAIT_BUDGET_MS = 1_800;
+
+function sourceKindRank(sk) {
+  if (sk === "shared_contact") return 3;
+  if (sk === "recent_live") return 2;
+  return 1;
+}
 
 /**
  * Fused conversation & board directory service:
@@ -30,7 +39,12 @@ export class CatLinkDirectoryService {
   #cachedEnrichedDir = null;
   #cachedEnrichedDirAt = 0;
   #cachedEnrichedDirSig = "";
+  #cachedEnrichedDirGen = 0;
+  #dirBuildGen = 0;
+  #cachedDirectDir = null;
+  #cachedDirectDirAt = 0;
   #bgDirRefreshPromise = null;
+  #bgDirRefreshDirty = false;
   #directoryServedCount = 0;
 
   constructor({
@@ -68,9 +82,27 @@ export class CatLinkDirectoryService {
     return this.#cachedEnrichedDir;
   }
 
+  getKnownSurface(entityId, fallback = "desktop") {
+    const convs = this.#cachedEnrichedDir?.conversations ?? [];
+    const hit = convs.find((c) => c?.entity_id === entityId);
+    if (hit && typeof hit.surface === "string" && hit.surface.trim()) {
+      return hit.surface.trim();
+    }
+    return fallback;
+  }
+
+  #truncateLastMessagePreview(msg) {
+    if (!msg || typeof msg !== "object") return msg ?? null;
+    if (typeof msg.body !== "string" || msg.body.length <= 512) return msg;
+    return { ...msg, body: `${msg.body.slice(0, 509)}...` };
+  }
+
   #computeDirectorySignature(dir) {
     const convSig = (dir.conversations ?? [])
-      .map((c) => `${c.entity_id}|${c.title}|${c.workspace ?? ""}|${c.online ? 1 : 0}|${c.running ? 1 : 0}`)
+      .map(
+        (c) =>
+          `${c.entity_id}|${c.title}|${c.source_kind ?? ""}|${c.alias ?? ""}|${c.group ?? ""}|${c.workspace ?? ""}|${c.online ? 1 : 0}|${c.running ? 1 : 0}`
+      )
       .join(";");
     const boardSig = (dir.boards ?? [])
       .map((b) => `${b.entity_id}|${b.title}|${b.latest_floor ?? 0}|${b.member_count ?? 0}|${b.members?.length ?? 0}`)
@@ -205,7 +237,26 @@ export class CatLinkDirectoryService {
     });
   }
 
-  async buildEnrichedDirectory({ forceRefresh = false } = {}) {
+  #selectFairRecent(conversations) {
+    const recentAll = conversations.filter((c) => c.source_kind === "recent_live");
+    const byMachine = new Map();
+    for (const c of recentAll) {
+      const m = c.machine_id || this.#pool.machineId;
+      let bucket = byMachine.get(m);
+      if (!bucket) {
+        bucket = [];
+        byMachine.set(m, bucket);
+      }
+      if (bucket.length < 20) bucket.push(c);
+    }
+    return [...byMachine.values()]
+      .flat()
+      .sort((a, b) => (b.last_activity_ms ?? 0) - (a.last_activity_ms ?? 0))
+      .slice(0, 50);
+  }
+
+  async buildEnrichedDirectory({ forceRefresh = false, directOnly = false } = {}) {
+    const buildGen = directOnly ? 0 : ++this.#dirBuildGen;
     const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
     const rawSummaries = this.#pool.listEntitySummaries({ ownerEntity });
     const summaryById = new Map(rawSummaries.map((s) => [s.entity_id, s]));
@@ -237,6 +288,28 @@ export class CatLinkDirectoryService {
         } finally {
           if (timer) clearTimeout(timer);
         }
+      }
+    }
+
+    // Aggregate peer Bridges' directories when not serving a direct_only=1 peer query
+    if (!directOnly && this.#peerSync?.refreshAllPeerDirectories && this.#peerSync.hasOnlinePeers?.()) {
+      const cachedPeerDirs = this.#peerSync.getCachedPeerDirectories();
+      const shouldWaitPeers = forceRefresh || cachedPeerDirs.length === 0;
+      if (shouldWaitPeers) {
+        let timer = null;
+        try {
+          await Promise.race([
+            this.#peerSync.refreshAllPeerDirectories({ force: forceRefresh }).catch(() => {}),
+            new Promise((r) => {
+              timer = setTimeout(r, PEER_DIR_WAIT_BUDGET_MS);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } else if (this.#peerSync.hasStaleOnlinePeerDirectories?.()) {
+        void this.#peerSync.refreshAllPeerDirectories({ force: false }).catch(() => {});
       }
     }
 
@@ -311,11 +384,12 @@ export class CatLinkDirectoryService {
         read_cursor_seq: pref?.read_cursor_seq ?? sum?.read_cursor_seq ?? 0,
         muted: pref?.muted ?? sum?.muted ?? false,
         pinned: pref?.pinned ?? sum?.pinned ?? false,
-        last_message: sum?.last_message ?? null,
+        last_message: this.#truncateLastMessagePreview(sum?.last_message ?? null),
       };
     };
 
     for (const c of coreDir.conversations) {
+      if (directOnly && c?.machine_id && c.machine_id !== this.#pool.machineId) continue;
       const enriched = enrichConv(c);
       convById.set(enriched.entity_id, enriched);
     }
@@ -333,18 +407,82 @@ export class CatLinkDirectoryService {
       }
     }
 
+    const peerDirs = !directOnly && this.#peerSync?.getCachedPeerDirectories ? this.#peerSync.getCachedPeerDirectories() : [];
+    for (const pDir of peerDirs) {
+      if (!pDir || pDir.machine_id === this.#pool.machineId) continue;
+      for (const rc of pDir.conversations ?? []) {
+        if (!rc?.entity_id) continue;
+        const remoteEnriched = enrichConv({ ...rc, machine_id: pDir.machine_id });
+        const prev = convById.get(remoteEnriched.entity_id);
+        if (!prev) {
+          convById.set(remoteEnriched.entity_id, remoteEnriched);
+          continue;
+        }
+        const prevFallback = looksLikeFriendlyFallbackTitle(prev.title, prev.conversation_id);
+        const remoteFallback = looksLikeFriendlyFallbackTitle(remoteEnriched.title, remoteEnriched.conversation_id);
+        const prevHasRealAlias = Boolean(prev.alias && !looksLikeFriendlyFallbackTitle(prev.alias, prev.conversation_id));
+        const remoteHasRealAlias = Boolean(
+          remoteEnriched.alias && !looksLikeFriendlyFallbackTitle(remoteEnriched.alias, remoteEnriched.conversation_id)
+        );
+        let bestTitle = prev.title;
+        if (prevHasRealAlias) {
+          bestTitle = prev.title;
+        } else if (remoteHasRealAlias) {
+          bestTitle = remoteEnriched.title;
+        } else if (!remoteFallback && (prevFallback || prev.source_kind === "binding" || pDir.machine_id === remoteEnriched.machine_id)) {
+          // Prefer authoritative host machine's real title over stale local caches/fallback titles
+          bestTitle = remoteEnriched.title;
+        }
+        const bestSourceKind =
+          sourceKindRank(remoteEnriched.source_kind) > sourceKindRank(prev.source_kind)
+            ? remoteEnriched.source_kind
+            : prev.source_kind;
+        const bestWs = prev.workspace || remoteEnriched.workspace || null;
+        const combinedRelated = [
+          ...(Array.isArray(prev.related_workspaces) ? prev.related_workspaces : []),
+          ...(Array.isArray(remoteEnriched.related_workspaces) ? remoteEnriched.related_workspaces : []),
+          ...(prev.workspace && remoteEnriched.workspace && prev.workspace !== remoteEnriched.workspace
+            ? [remoteEnriched.workspace]
+            : []),
+        ];
+        const relatedLabels = [...new Set(combinedRelated.filter((w) => w && w !== bestWs))];
+        const lastActivityMs =
+          Math.max(Number(prev.last_activity_ms || 0), Number(remoteEnriched.last_activity_ms || 0)) || null;
+        convById.set(remoteEnriched.entity_id, {
+          ...prev,
+          title: bestTitle,
+          surface: remoteEnriched.surface || prev.surface,
+          alias: prev.alias || remoteEnriched.alias || null,
+          note: prev.note || remoteEnriched.note || null,
+          group: prev.group || remoteEnriched.group || null,
+          workspace: bestWs,
+          workspace_label: bestWs,
+          ...(relatedLabels.length > 0 ? { related_workspaces: relatedLabels } : {}),
+          source: bestSourceKind,
+          source_kind: bestSourceKind,
+          online: remoteEnriched.online ?? prev.online,
+          running: remoteEnriched.running ?? prev.running,
+          last_active_at: lastActivityMs,
+          last_activity_ms: lastActivityMs,
+        });
+      }
+    }
+
     const conversations = [...convById.values()].sort((a, b) => {
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
       return (b.last_activity_ms ?? 0) - (a.last_activity_ms ?? 0);
     });
 
-    const boards = coreDir.boards.map((item) => {
+    const boardById = new Map();
+    for (const item of coreDir.boards) {
+      const itemMachine = item.machine_id || item.host_machine_id || this.#pool.machineId;
+      if (directOnly && itemMachine !== this.#pool.machineId) continue;
       const sum = summaryById.get(item.entity_id);
       const pref = prefById.get(item.entity_id);
       const lastActivityMs = Math.max(Number(item.last_active_at || 0), Number(sum?.last_created_at_ms || 0)) || null;
       const rawMembers = this.#coreBridge?.getCachedBoardMembers?.(item.machine_id, item.board_id) ?? null;
       const enrichedMembers = Array.isArray(rawMembers) ? this.enrichBoardMemberList(rawMembers, convById) : undefined;
-      return {
+      boardById.set(item.entity_id, {
         ...item,
         source: "board",
         source_kind: "board",
@@ -356,10 +494,64 @@ export class CatLinkDirectoryService {
         pinned: pref?.pinned ?? sum?.pinned ?? false,
         last_message: sum?.last_message ?? null,
         ...(enrichedMembers ? { members: enrichedMembers } : {}),
-      };
-    });
+      });
+    }
+    for (const pDir of peerDirs) {
+      if (!pDir || pDir.machine_id === this.#pool.machineId) continue;
+      for (const rb of pDir.boards ?? []) {
+        if (!rb?.entity_id) continue;
+        const rbMachine = rb.machine_id || rb.host_machine_id || pDir.machine_id;
+        if (rbMachine !== pDir.machine_id) continue;
+        const existing = boardById.get(rb.entity_id);
+        if (existing) {
+          const nextFloor = Math.max(Number(existing.latest_floor ?? 0), Number(rb.latest_floor ?? rb.last_seq ?? 0));
+          const nextMembersCount = Math.max(Number(existing.member_count ?? 0), Number(rb.member_count ?? 0));
+          const nextActivity =
+            Math.max(Number(existing.last_activity_ms ?? 0), Number(rb.last_activity_ms ?? rb.last_active_at ?? 0)) || null;
+          const nextTitle =
+            existing.title === existing.board_id && rb.title ? rb.title : existing.title;
+          const mergedMembers =
+            (!existing.members || existing.members.length === 0) && Array.isArray(rb.members) && rb.members.length > 0
+              ? this.enrichBoardMemberList(rb.members, convById)
+              : existing.members;
+          boardById.set(rb.entity_id, {
+            ...existing,
+            title: nextTitle,
+            latest_floor: nextFloor,
+            last_seq: nextFloor,
+            member_count: nextMembersCount,
+            last_active_at: nextActivity,
+            last_activity_ms: nextActivity,
+            ...(mergedMembers ? { members: mergedMembers } : {}),
+          });
+          continue;
+        }
+        const sum = summaryById.get(rb.entity_id);
+        const pref = prefById.get(rb.entity_id);
+        const lastActivityMs =
+          Math.max(Number(rb.last_activity_ms || rb.last_active_at || 0), Number(sum?.last_created_at_ms || 0)) || null;
+        const enrichedMembers = Array.isArray(rb.members) ? this.enrichBoardMemberList(rb.members, convById) : undefined;
+        boardById.set(rb.entity_id, {
+          ...rb,
+          source: "board",
+          source_kind: "board",
+          last_active_at: lastActivityMs,
+          last_activity_ms: lastActivityMs,
+          unread_count: Math.max(Number(rb.unread_count ?? 0), Number(sum?.unread_count ?? 0)),
+          read_cursor_seq: pref?.read_cursor_seq ?? sum?.read_cursor_seq ?? 0,
+          muted: pref?.muted ?? sum?.muted ?? false,
+          pinned: pref?.pinned ?? sum?.pinned ?? false,
+          last_message: this.#truncateLastMessagePreview(sum?.last_message ?? null),
+          ...(enrichedMembers ? { members: enrichedMembers } : {}),
+        });
+      }
+    }
+    const boards = [...boardById.values()];
 
-    const summaries = this.#sanitizeSummaries(rawSummaries, convById);
+    const summaries = this.#sanitizeSummaries(rawSummaries, convById).map((s) => ({
+      ...s,
+      last_message: this.#truncateLastMessagePreview(s.last_message),
+    }));
     const workspaceCounts = new Map();
     const bumpWs = (ws) => {
       if (!ws) return;
@@ -375,14 +567,20 @@ export class CatLinkDirectoryService {
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .map(([ws]) => ws);
 
-    const recent = conversations.filter((c) => c.source_kind === "recent_live").slice(0, 30);
+    const recent = this.#selectFairRecent(conversations);
     const built = { ownerEntity, summaries, summaryById, prefById, conversations, recent, boards, workspaces };
 
     if (!this.#closed) {
-      const nextSig = this.#computeDirectorySignature(built);
-      this.#cachedEnrichedDir = { ownerEntity, conversations, recent, boards, workspaces };
-      this.#cachedEnrichedDirAt = Date.now();
-      this.#cachedEnrichedDirSig = nextSig;
+      if (directOnly) {
+        this.#cachedDirectDir = { ownerEntity, conversations, recent, boards, workspaces };
+        this.#cachedDirectDirAt = Date.now();
+      } else if (buildGen >= this.#cachedEnrichedDirGen) {
+        const nextSig = this.#computeDirectorySignature(built);
+        this.#cachedEnrichedDir = { ownerEntity, conversations, recent, boards, workspaces };
+        this.#cachedEnrichedDirAt = Date.now();
+        this.#cachedEnrichedDirSig = nextSig;
+        this.#cachedEnrichedDirGen = buildGen;
+      }
     }
 
     return built;
@@ -409,7 +607,7 @@ export class CatLinkDirectoryService {
           read_cursor_seq: pref?.read_cursor_seq ?? sum?.read_cursor_seq ?? 0,
           muted: pref?.muted ?? sum?.muted ?? false,
           pinned: pref?.pinned ?? sum?.pinned ?? false,
-          last_message: sum?.last_message ?? c.last_message ?? null,
+          last_message: this.#truncateLastMessagePreview(sum?.last_message ?? c.last_message ?? null),
         };
         convById.set(merged.entity_id, merged);
         return merged;
@@ -438,20 +636,29 @@ export class CatLinkDirectoryService {
       };
     });
 
-    const summaries = this.#sanitizeSummaries(rawSummaries, convById);
-    const recent = conversations.filter((c) => c.source_kind === "recent_live").slice(0, 30);
+    const summaries = this.#sanitizeSummaries(rawSummaries, convById).map((s) => ({
+      ...s,
+      last_message: this.#truncateLastMessagePreview(s.last_message),
+    }));
+    const recent = this.#selectFairRecent(conversations);
     return { ownerEntity, summaries, summaryById, prefById, conversations, recent, boards, workspaces: cachedDir.workspaces };
   }
 
   refreshInBackground() {
     if (this.#closed) return Promise.resolve();
-    if (this.#bgDirRefreshPromise) return this.#bgDirRefreshPromise;
+    if (this.#bgDirRefreshPromise) {
+      this.#bgDirRefreshDirty = true;
+      return this.#bgDirRefreshPromise;
+    }
+    this.#bgDirRefreshDirty = false;
     const prevSig = this.#cachedEnrichedDirSig;
     const task = (async () => {
       try {
-        const built = await this.buildEnrichedDirectory({ forceRefresh: false });
-        if (this.#coreBridge?.queryBoardMembers && Array.isArray(built.boards) && built.boards.length > 0 && !this.#closed) {
-          const toWarm = built.boards.slice(0, 8);
+        const built = await this.buildEnrichedDirectory({ forceRefresh: false, directOnly: false });
+        const buildGen = this.#cachedEnrichedDirGen;
+        const localWarmBoards = (built.boards ?? []).filter((b) => !b.machine_id || b.machine_id === this.#pool.machineId);
+        if (this.#coreBridge?.queryBoardMembers && localWarmBoards.length > 0 && !this.#closed) {
+          const toWarm = localWarmBoards.slice(0, 8);
           await Promise.allSettled(
             toWarm.map((b) =>
               this.#coreBridge
@@ -464,13 +671,15 @@ export class CatLinkDirectoryService {
                 .catch(() => null)
             )
           );
-          if (!this.#closed && this.#cachedEnrichedDir) {
+          if (!this.#closed && this.#cachedEnrichedDir && this.#cachedEnrichedDirGen === buildGen) {
             const convById = new Map(this.#cachedEnrichedDir.conversations.map((c) => [c.entity_id, c]));
-            this.#cachedEnrichedDir.boards = this.#cachedEnrichedDir.boards.map((b) => {
+            const nextBoards = this.#cachedEnrichedDir.boards.map((b) => {
               const cachedMembers = this.#coreBridge.getCachedBoardMembers(b.machine_id, b.board_id);
               return cachedMembers ? { ...b, members: this.enrichBoardMemberList(cachedMembers, convById) } : b;
             });
-            this.#cachedEnrichedDirSig = this.#computeDirectorySignature(this.#cachedEnrichedDir);
+            const updatedCache = { ...this.#cachedEnrichedDir, boards: nextBoards };
+            this.#cachedEnrichedDir = updatedCache;
+            this.#cachedEnrichedDirSig = this.#computeDirectorySignature(updatedCache);
           }
         }
         if (!this.#closed && this.#cachedEnrichedDirSig !== prevSig && (Boolean(prevSig) || this.#directoryServedCount > 0)) {
@@ -478,9 +687,9 @@ export class CatLinkDirectoryService {
             type: "directory_updated",
             data: {
               updated_at_ms: Date.now(),
-              conversation_count: built.conversations.length,
-              board_count: built.boards.length,
-              workspaces: built.workspaces,
+              conversation_count: this.#cachedEnrichedDir?.conversations?.length ?? built.conversations.length,
+              board_count: this.#cachedEnrichedDir?.boards?.length ?? built.boards.length,
+              workspaces: this.#cachedEnrichedDir?.workspaces ?? built.workspaces,
             },
           });
         }
@@ -490,30 +699,72 @@ export class CatLinkDirectoryService {
     })();
     this.#bgDirRefreshPromise = task;
     task.finally(() => {
-      if (this.#bgDirRefreshPromise === task) this.#bgDirRefreshPromise = null;
+      if (this.#bgDirRefreshPromise === task) {
+        this.#bgDirRefreshPromise = null;
+        if (this.#bgDirRefreshDirty && !this.#closed) {
+          this.#bgDirRefreshDirty = false;
+          void this.refreshInBackground().catch(() => {});
+        }
+      }
     });
     return task;
   }
 
-  async handleGetDirectory({ forceRefresh = false } = {}) {
+  async handleGetDirectory({ forceRefresh = false, directOnly = false } = {}) {
     let dirData;
-    if (!forceRefresh && !this.#cachedEnrichedDir && this.#bgDirRefreshPromise) {
-      await this.#bgDirRefreshPromise.catch(() => {});
-    }
-    if (!forceRefresh && this.#cachedEnrichedDir) {
-      dirData = this.overlayFreshSummaries(this.#cachedEnrichedDir);
-      if (Date.now() - this.#cachedEnrichedDirAt >= this.#dirCacheFreshMs) {
-        void this.refreshInBackground().catch(() => {});
+    if (directOnly) {
+      if (!forceRefresh && this.#cachedDirectDir && Date.now() - this.#cachedDirectDirAt < this.#dirCacheFreshMs) {
+        dirData = this.overlayFreshSummaries(this.#cachedDirectDir);
+      } else {
+        dirData = await this.buildEnrichedDirectory({ forceRefresh, directOnly: true });
       }
     } else {
-      dirData = await this.buildEnrichedDirectory({ forceRefresh });
-      if (this.#coreBridge?.queryBoardMembers && dirData.boards.length > 0 && !this.#closed) {
-        void this.refreshInBackground().catch(() => {});
+      if (!forceRefresh && !this.#cachedEnrichedDir && this.#bgDirRefreshPromise) {
+        await this.#bgDirRefreshPromise.catch(() => {});
       }
+      if (!forceRefresh && this.#cachedEnrichedDir) {
+        dirData = this.overlayFreshSummaries(this.#cachedEnrichedDir);
+        const peerStale = Boolean(this.#peerSync?.hasStaleOnlinePeerDirectories?.());
+        if (Date.now() - this.#cachedEnrichedDirAt >= this.#dirCacheFreshMs || peerStale) {
+          void this.refreshInBackground().catch(() => {});
+        }
+      } else {
+        dirData = await this.buildEnrichedDirectory({ forceRefresh, directOnly: false });
+        if (this.#coreBridge?.queryBoardMembers && dirData.boards.length > 0 && !this.#closed) {
+          void this.refreshInBackground().catch(() => {});
+        }
+      }
+      this.#directoryServedCount += 1;
     }
-    this.#directoryServedCount += 1;
 
     const { ownerEntity, summaries, summaryById, prefById, conversations, recent, boards, workspaces } = dirData;
+    if (directOnly) {
+      // Lean projection for peer-to-peer directory aggregation: strips heavy duplicated last_message/ring_summaries
+      const leanConvs = conversations.map(({ last_message: _l, ...rest }) => rest);
+      const leanBoards = boards.map(({ last_message: _l, ...rest }) => rest);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            owner_peer_id: ownerEntity,
+            bridge_peer_id: this.#pool.peerId,
+            local_machine_id: this.#pool.machineId,
+            updated_at_ms: Date.now(),
+            workspaces,
+            sections: {
+              inbox: [],
+              transfer: [],
+              boards: leanBoards,
+              conversations: leanConvs,
+              recent: [],
+              devices: [],
+            },
+            ring_summaries: [],
+          },
+        },
+      };
+    }
     const inboxSum = summaryById.get("owner:inbox");
     const inboxPref = prefById.get("owner:inbox");
     const inbox = [
@@ -627,9 +878,21 @@ export class CatLinkDirectoryService {
     const searchBodyFlag = getParam("search_body") === "1" || getParam("search_body") === "true";
     const limit = Math.max(1, Math.min(100, Number(getParam("limit") ?? 30) || 30));
 
-    const dir = this.#cachedEnrichedDir
-      ? this.overlayFreshSummaries(this.#cachedEnrichedDir)
-      : await this.buildEnrichedDirectory({ forceRefresh: false });
+    const cachedPeerDirs = this.#peerSync?.getCachedPeerDirectories ? this.#peerSync.getCachedPeerDirectories() : [];
+    const needsPeerDirWarm =
+      Boolean(this.#peerSync?.hasOnlinePeers?.()) &&
+      (cachedPeerDirs.length === 0 ||
+        (Boolean(machineFilter) &&
+          machineFilter !== "all" &&
+          machineFilter !== this.#pool.machineId.toLowerCase() &&
+          Boolean(this.#peerSync?.hasOnlinePeerMachine?.(machineFilter)) &&
+          !cachedPeerDirs.some((d) => String(d.machine_id).toLowerCase() === machineFilter)));
+
+    // Single bounded wait inside buildEnrichedDirectory (no double wait!)
+    const dir =
+      this.#cachedEnrichedDir && !needsPeerDirWarm
+        ? this.overlayFreshSummaries(this.#cachedEnrichedDir)
+        : await this.buildEnrichedDirectory({ forceRefresh: false, directOnly: false });
     const candidates = new Map();
 
     const upsertCandidate = (raw, extraSnippet = null) => {
@@ -688,12 +951,20 @@ export class CatLinkDirectoryService {
     for (const s of dir.summaries ?? []) {
       if (!s?.entity_id || !s.entity_id.startsWith("conv:")) continue;
       const parts = s.entity_id.split(":");
+      const rawSenderTitle = s.last_message?.sender_display?.title;
+      const safeSummaryTitle =
+        rawSenderTitle && rawSenderTitle !== "主人" && !looksLikeFriendlyFallbackTitle(rawSenderTitle, parts.slice(3).join(":"))
+          ? rawSenderTitle
+          : null;
+      const alreadyHasGoodTitle =
+        candidates.has(s.entity_id) &&
+        !looksLikeFriendlyFallbackTitle(candidates.get(s.entity_id)?.title, parts.slice(3).join(":"));
       upsertCandidate({
         entity_id: s.entity_id,
         machine_id: parts[1] || this.#pool.machineId,
         host: parts[2] || "antigravity",
         conversation_id: parts.slice(3).join(":"),
-        title: s.last_message?.sender_display?.title || null,
+        title: alreadyHasGoodTitle ? candidates.get(s.entity_id).title : safeSummaryTitle,
         last_activity_ms: s.last_created_at_ms ?? 0,
         source: "recent_live",
         source_kind: "recent_live",
@@ -822,6 +1093,8 @@ export class CatLinkDirectoryService {
       this.#closeController.abort();
     } catch {}
     this.#cachedEnrichedDir = null;
+    this.#cachedDirectDir = null;
     this.#bgDirRefreshPromise = null;
+    this.#bgDirRefreshDirty = false;
   }
 }

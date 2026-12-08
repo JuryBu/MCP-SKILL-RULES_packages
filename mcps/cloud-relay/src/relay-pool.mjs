@@ -1819,6 +1819,10 @@ export class CloudRelayPool extends EventEmitter {
     return this.#ringStore.getOwnerProfileSync();
   }
 
+  listOwnerProfileHistory() {
+    return this.#ringStore.listOwnerProfileHistory();
+  }
+
   saveOwnerProfileSync(input) {
     return this.#ringStore.saveOwnerProfileSync(input);
   }

@@ -13,6 +13,139 @@ import { computeItemDigestBytes, computeStateDigestBytes, xorDigestInto } from "
 const DEFAULT_MAX_ENTRIES = 4096;
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
 const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000; // Prevent future-clock LWW lockouts
+const PROFILE_HISTORY_META_KEY = "catlink_owner_profile_history";
+const MAX_PROFILE_HISTORY_ENTRIES = 5;
+const MAX_PROFILE_HISTORY_TOTAL_BYTES = 1024 * 1024; // 1 MiB rolling cap
+
+const STRUCTURED_PROFILE_SCHEMA_KEYS = [
+  "owner_avatar_data_url",
+  "entity_avatars",
+  "entity_aliases",
+  "custom_stickers",
+  "my_contact_ids",
+  "pinned_entities",
+  "theme_mode",
+];
+
+const DEFAULT_SYSTEM_PINNED_ENTITIES = new Set(["owner:inbox", "owner:transfer"]);
+
+function assessProfileRichness(profile) {
+  const emptyFlags = {
+    ownerAvatar: false,
+    entityAvatars: false,
+    entityAliases: false,
+    entityNotes: false,
+    customStickers: false,
+    myContacts: false,
+    nonDefaultPinned: false,
+  };
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
+    return {
+      flags: emptyFlags,
+      coreCategories: 0,
+      totalCategories: 0,
+      totalRichItems: 0,
+      hasAvatar: false,
+      hasStructuredSchemaKeys: false,
+    };
+  }
+  let coreCategories = 0;
+  let totalRichItems = 0;
+  const ownerAv = profile.owner_avatar_data_url ?? profile.avatar_data_url;
+  const hasOwnerAvatar = typeof ownerAv === "string" && ownerAv.trim().length > 64;
+  if (hasOwnerAvatar) {
+    coreCategories += 1;
+    totalRichItems += 1;
+  }
+  const entAvCount =
+    profile.entity_avatars && typeof profile.entity_avatars === "object" && !Array.isArray(profile.entity_avatars)
+      ? Object.keys(profile.entity_avatars).length
+      : 0;
+  if (entAvCount > 0) {
+    coreCategories += 1;
+    totalRichItems += entAvCount;
+  }
+  const entAliasCount =
+    profile.entity_aliases && typeof profile.entity_aliases === "object" && !Array.isArray(profile.entity_aliases)
+      ? Object.keys(profile.entity_aliases).length
+      : 0;
+  if (entAliasCount > 0) {
+    coreCategories += 1;
+    totalRichItems += entAliasCount;
+  }
+  const entNotesCount =
+    profile.entity_notes && typeof profile.entity_notes === "object" && !Array.isArray(profile.entity_notes)
+      ? Object.keys(profile.entity_notes).length
+      : 0;
+  if (entNotesCount > 0) {
+    coreCategories += 1;
+    totalRichItems += entNotesCount;
+  }
+  const stickerCount = Array.isArray(profile.custom_stickers) ? profile.custom_stickers.length : 0;
+  if (stickerCount > 0) {
+    coreCategories += 1;
+    totalRichItems += stickerCount;
+  }
+  const contactCount = Array.isArray(profile.my_contact_ids) ? profile.my_contact_ids.length : 0;
+  if (contactCount > 0) {
+    coreCategories += 1;
+    totalRichItems += contactCount;
+  }
+  const nonDefaultPinnedCount = Array.isArray(profile.pinned_entities)
+    ? profile.pinned_entities.filter((id) => typeof id === "string" && !DEFAULT_SYSTEM_PINNED_ENTITIES.has(id)).length
+    : 0;
+
+  let schemaKeyCount = 0;
+  for (const k of STRUCTURED_PROFILE_SCHEMA_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(profile, k)) schemaKeyCount += 1;
+  }
+  const flags = {
+    ownerAvatar: hasOwnerAvatar,
+    entityAvatars: entAvCount > 0,
+    entityAliases: entAliasCount > 0,
+    entityNotes: entNotesCount > 0,
+    customStickers: stickerCount > 0,
+    myContacts: contactCount > 0,
+    nonDefaultPinned: nonDefaultPinnedCount > 0,
+  };
+  return {
+    flags,
+    coreCategories,
+    totalCategories: coreCategories + (nonDefaultPinnedCount > 0 ? 1 : 0),
+    totalRichItems,
+    hasAvatar: hasOwnerAvatar || entAvCount >= 2,
+    // Require >= 4 canonical v2 schema keys (aligned with client profileSyncGuard)
+    hasStructuredSchemaKeys: schemaKeyCount >= 4,
+  };
+}
+
+function isDestructiveProfileWipe(currentProfile, nextProfile) {
+  const cur = assessProfileRichness(currentProfile);
+  if (cur.totalCategories === 0) return false;
+  const next = assessProfileRichness(nextProfile);
+
+  const coreKeys = ["ownerAvatar", "entityAvatars", "entityAliases", "entityNotes", "customStickers", "myContacts"];
+  let wipedCoreCategories = 0;
+  for (const k of coreKeys) {
+    if (cur.flags[k] && !next.flags[k]) wipedCoreCategories += 1;
+  }
+  const wipedAny = wipedCoreCategories + (cur.flags.nonDefaultPinned && !next.flags.nonDefaultPinned ? 1 : 0);
+
+  // Case 1: Partial / skeleton payload (e.g. `{ display_name: "staging-check" }`) stripping any populated asset category
+  if (!next.hasStructuredSchemaKeys && wipedAny >= 1) {
+    return true;
+  }
+  // Case 2: Sweeping wipe of >= 2 distinct core asset categories in a single save
+  // (blocks fresh client blanking avatars/aliases/stickers even if it kept 1 contact or default pinned_entities!)
+  if (wipedCoreCategories >= 2) {
+    return true;
+  }
+  // Case 3: Single substantial asset category (owner avatar, >=2 entity avatars, or >=3 items) wiped to zero at once
+  if (cur.coreCategories === 1 && wipedCoreCategories === 1 && (cur.hasAvatar || cur.totalRichItems >= 3)) {
+    return true;
+  }
+  return false;
+}
 
 export function computeBucketId(createdAtMs) {
   return Math.floor(Number(createdAtMs) / BUCKET_MS);
@@ -730,6 +863,7 @@ export class RelayRingStore {
       where.push("origin_kind != 'system_control'");
       where.push("target_entity != 'L_catlink_rpc'");
       where.push("target_entity NOT LIKE 'L_catlink_rpc:%'");
+      where.push("target_entity != 'L_catlink_owner_sync'");
       where.push("logical_entity != 'sys:transfer_tombstone'");
     }
     if (targetEntity) {
@@ -786,6 +920,7 @@ export class RelayRingStore {
       where.push("origin_kind != 'system_control'");
       where.push("target_entity != 'L_catlink_rpc'");
       where.push("target_entity NOT LIKE 'L_catlink_rpc:%'");
+      where.push("target_entity != 'L_catlink_owner_sync'");
       where.push("logical_entity != 'sys:transfer_tombstone'");
     }
     if (targetEntity) {
@@ -1192,7 +1327,20 @@ export class RelayRingStore {
     return stored;
   }
 
-  saveOwnerProfileSync({ profile, updatedAtMs = Date.now(), forceReplace = false, validateMerged = null, nowMs = Date.now() } = {}) {
+  listOwnerProfileHistory() {
+    this.#assertOpen();
+    const list = this.getMetaJson(PROFILE_HISTORY_META_KEY, []);
+    return Array.isArray(list) ? list : [];
+  }
+
+  saveOwnerProfileSync({
+    profile,
+    updatedAtMs = Date.now(),
+    forceReplace = false,
+    allowDestructiveWipe = false,
+    validateMerged = null,
+    nowMs = Date.now(),
+  } = {}) {
     this.#assertOpen();
     if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
       throw createRelayError("PROFILE_INVALID", "profile object is required");
@@ -1217,6 +1365,31 @@ export class RelayRingStore {
       }
       if (typeof validateMerged === "function") {
         validateMerged(mergedProfile);
+      }
+      if (!allowDestructiveWipe && isDestructiveProfileWipe(current.profile, mergedProfile)) {
+        throw createRelayError(
+          "PROFILE_DESTRUCTIVE_WIPE_REJECTED",
+          "Refusing destructive profile update that wipes populated owner profile assets without confirm_wipe=true"
+        );
+      }
+      if (Number(current.version ?? 0) > 0 && current.profile && Object.keys(current.profile).length > 0) {
+        const history = this.listOwnerProfileHistory().filter((h) => Number(h?.version) !== Number(current.version));
+        const snapshot = {
+          version: Number(current.version),
+          updated_at_ms: Number(current.updated_at_ms ?? 0),
+          archived_at_ms: safeNow,
+          profile: current.profile,
+        };
+        if (Buffer.byteLength(JSON.stringify(snapshot), "utf8") <= MAX_PROFILE_HISTORY_TOTAL_BYTES) {
+          history.push(snapshot);
+          while (history.length > MAX_PROFILE_HISTORY_ENTRIES) {
+            history.shift();
+          }
+          while (history.length > 1 && Buffer.byteLength(JSON.stringify(history), "utf8") > MAX_PROFILE_HISTORY_TOTAL_BYTES) {
+            history.shift();
+          }
+          this.setMetaJson(PROFILE_HISTORY_META_KEY, history);
+        }
       }
       const next = {
         version: Number(current.version ?? 0) + 1,

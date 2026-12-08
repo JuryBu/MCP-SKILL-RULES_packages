@@ -71,6 +71,7 @@ export class CatLinkRemoteControl {
   #peerSync = null;
 
   #sessions = new Map(); // sessionId -> sessionObj
+  #proxiedRemoteSessions = new Map(); // sessionId -> { machine_id, device_id, created_at_ms }
   #tunnelProcs = new Map(); // sessionId -> { child, stdinClosed }
   #onProcessExitBound;
   #lifecycleChain = Promise.resolve();
@@ -950,6 +951,46 @@ export class CatLinkRemoteControl {
     return { status: 200, body: { ok: true, ...data, data } };
   }
 
+  #recordProxiedRemoteSession(sessionId, { machineId, deviceId }) {
+    const sid = String(sessionId ?? "").trim();
+    if (!sid || !machineId) return;
+    const nowMs = Date.now();
+    for (const [k, v] of this.#proxiedRemoteSessions.entries()) {
+      if (nowMs - Number(v?.created_at_ms ?? 0) > 24 * 60 * 60 * 1000) {
+        this.#proxiedRemoteSessions.delete(k);
+      }
+    }
+    this.#proxiedRemoteSessions.delete(sid);
+    this.#proxiedRemoteSessions.set(sid, { machine_id: machineId, device_id: deviceId || `dev_${machineId}`, created_at_ms: nowMs });
+    while (this.#proxiedRemoteSessions.size > 64) {
+      const oldest = this.#proxiedRemoteSessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.#proxiedRemoteSessions.delete(oldest);
+    }
+  }
+
+  #resolveProxiedTargetForNoDevice({ sessionId = "" } = {}) {
+    if (sessionId) {
+      if (this.#sessions.has(sessionId)) return null;
+      const hit = this.#proxiedRemoteSessions.get(sessionId);
+      if (hit) return hit;
+    }
+    if (this.#sessions.size > 0 || this.#preparingCount > 0) return null;
+    const nowMs = Date.now();
+    const recentMachines = new Map();
+    for (const [sid, rec] of this.#proxiedRemoteSessions.entries()) {
+      if (nowMs - Number(rec?.created_at_ms ?? 0) > 4 * 60 * 60 * 1000) {
+        this.#proxiedRemoteSessions.delete(sid);
+        continue;
+      }
+      recentMachines.set(rec.machine_id, rec);
+    }
+    if (recentMachines.size === 1) {
+      return [...recentMachines.values()][0];
+    }
+    return null;
+  }
+
   async handleSessionPrepare({ body }) {
     if (this.#closed) {
       return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
@@ -963,12 +1004,20 @@ export class CatLinkRemoteControl {
     if (!this.#matchesLocalDevice(targetDevice)) {
       const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
       if (remotePeer && !payload._proxied) {
-        return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+        const rpcRes = await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
           method: "POST",
           path: "/api/v1/remote/session/prepare",
           body: { ...payload, _proxied: true },
           timeoutMs: 25_000,
         });
+        const proxiedSid = rpcRes?.body?.data?.session_id;
+        if (rpcRes?.status === 200 && proxiedSid) {
+          this.#recordProxiedRemoteSession(proxiedSid, {
+            machineId: remotePeer.machine_id,
+            deviceId: remotePeer.device_id,
+          });
+        }
+        return rpcRes;
       }
       return {
         status: 404,
@@ -1192,22 +1241,51 @@ export class CatLinkRemoteControl {
     }
     const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
     const targetDevice = String(payload.device_id ?? payload.host_id ?? "").trim();
+    const sessionId = typeof payload.session_id === "string" ? payload.session_id.trim() : "";
     if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
       const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
       if (remotePeer && !payload._proxied) {
-        return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+        const rpcRes = await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
           method: "POST",
           path: "/api/v1/remote/session/stop",
           body: { ...payload, _proxied: true },
           timeoutMs: 12_000,
         });
+        if (sessionId) {
+          this.#proxiedRemoteSessions.delete(sessionId);
+        } else {
+          for (const [k, v] of this.#proxiedRemoteSessions.entries()) {
+            if (v.machine_id === remotePeer.machine_id) this.#proxiedRemoteSessions.delete(k);
+          }
+        }
+        return rpcRes;
       }
       return {
         status: 404,
         body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${targetDevice}` },
       };
     }
-    const sessionId = typeof payload.session_id === "string" ? payload.session_id.trim() : "";
+    // Backwards-compatibility fallback for mobile v0.4.5 clients omitting device_id on /session/stop:
+    // route by recorded proxied session_id (or sole active proxied remote session when local host is idle).
+    if (!targetDevice && !payload._proxied && this.#peerSync?.callPeerRpc) {
+      const inferred = this.#resolveProxiedTargetForNoDevice({ sessionId });
+      if (inferred) {
+        const rpcRes = await this.#peerSync.callPeerRpc(inferred.machine_id, {
+          method: "POST",
+          path: "/api/v1/remote/session/stop",
+          body: { ...payload, device_id: inferred.device_id, _proxied: true },
+          timeoutMs: 12_000,
+        });
+        if (sessionId) {
+          this.#proxiedRemoteSessions.delete(sessionId);
+        } else {
+          for (const [k, v] of this.#proxiedRemoteSessions.entries()) {
+            if (v.machine_id === inferred.machine_id) this.#proxiedRemoteSessions.delete(k);
+          }
+        }
+        return rpcRes;
+      }
+    }
     const immediate = payload.immediate === true;
     const idleShutdownSec = clampedFiniteInt(
       payload.idle_shutdown_sec,
@@ -1296,6 +1374,17 @@ export class CatLinkRemoteControl {
         body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${targetDevice}` },
       };
     }
+    if (!targetDevice && !directOnly && this.#peerSync?.callPeerRpc) {
+      const inferred = this.#resolveProxiedTargetForNoDevice({});
+      if (inferred) {
+        return await this.#peerSync.callPeerRpc(inferred.machine_id, {
+          method: "GET",
+          path: "/api/v1/remote/clipboard",
+          query: { device_id: inferred.device_id, direct_only: "1" },
+          timeoutMs: 8_000,
+        });
+      }
+    }
     const readGen = this.#clipboardWriteGen;
     try {
       const text = await this.#hostAdapter.readClipboardText();
@@ -1359,6 +1448,17 @@ export class CatLinkRemoteControl {
         status: 404,
         body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${targetDevice}` },
       };
+    }
+    if (!targetDevice && !payload._proxied && source !== "inbound_cloud" && this.#peerSync?.callPeerRpc) {
+      const inferred = this.#resolveProxiedTargetForNoDevice({});
+      if (inferred) {
+        return await this.#peerSync.callPeerRpc(inferred.machine_id, {
+          method: "POST",
+          path: "/api/v1/remote/clipboard",
+          body: { ...payload, device_id: inferred.device_id, _proxied: true },
+          timeoutMs: 8_000,
+        });
+      }
     }
     const bytes = Buffer.byteLength(payload.text, "utf8");
     if (bytes > MAX_REMOTE_CLIPBOARD_BYTES) {
@@ -1769,6 +1869,7 @@ export class CatLinkRemoteControl {
       this.#clipboardPollTimer = null;
     }
     this.#sessions.clear();
+    this.#proxiedRemoteSessions.clear();
     this.#stopAllTunnels();
     this.#clipboardText = "";
     this.#clipboardSha256 = sha256Hex("");

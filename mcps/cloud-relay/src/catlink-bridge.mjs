@@ -120,6 +120,14 @@ export async function startCatLinkBridge(config) {
 
   const peerId = config.peer_id || "P_dev_catlink_bridge";
   const machineId = config.machine_id || "development";
+  const stagingIdentityRe = /(?:^|[_\-.\s:])(?:staging|smoke|dry[_-]?run)\d*(?:$|[_\-.\s:])/i;
+  const isStagingIdentity = stagingIdentityRe.test(String(peerId)) || stagingIdentityRe.test(String(machineId));
+  if (isStagingIdentity && config.connect_cloud !== false && config.allow_staging_cloud_connect !== true) {
+    throw createRelayError(
+      "CATLINK_STAGING_CLOUD_FORBIDDEN",
+      `Staging/smoke bridge identity (${peerId} / ${machineId}) must set connect_cloud: false to prevent production cloud contamination`
+    );
+  }
   const ownerEntity = config.owner_entity || CATLINK_OWNER_ENTITY;
   const rpcEntity = config.rpc_entity || CATLINK_RPC_ENTITY;
   const rpcPrimary = config.rpc_primary !== false;

@@ -50,22 +50,35 @@ export async function handleMessageAndBoardRoutes({
     const machineId = safeDecodeURIComponent(boardMembersMatch[1]);
     const boardId = safeDecodeURIComponent(boardMembersMatch[2]);
     const forceRefresh = getParam("refresh") === "1" || getParam("refresh") === "true";
-    const res = await coreBridge.queryBoardMembers({ machineId, boardId, forceRefresh });
-    const members = directoryService.enrichBoardMemberList(res.members);
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        data: {
-          board_id: res.board_id,
-          host_machine_id: res.host_machine_id,
-          status: res.status ?? "active",
-          members,
-          items: members,
-          total: members.length,
+    const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true";
+    try {
+      const res = await coreBridge.queryBoardMembers({ machineId, boardId, forceRefresh });
+      const members = directoryService.enrichBoardMemberList(res.members);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            board_id: res.board_id,
+            host_machine_id: res.host_machine_id,
+            status: res.status ?? "active",
+            members,
+            items: members,
+            total: members.length,
+          },
         },
-      },
-    };
+      };
+    } catch (err) {
+      if (!directOnly && machineId !== pool.machineId && peerSync?.callPeerRpc) {
+        return await peerSync.callPeerRpc(machineId, {
+          method: "GET",
+          path: pathname,
+          query: { ...(forceRefresh ? { refresh: "1" } : {}), direct_only: "1" },
+          timeoutMs: 10_000,
+        });
+      }
+      throw err;
+    }
   }
 
   const boardPostsMatch = /^\/api\/v1\/boards\/([^/]+)\/([^/]+)\/posts$/.exec(pathname);
@@ -78,11 +91,24 @@ export async function handleMessageAndBoardRoutes({
     }
     const machineId = safeDecodeURIComponent(boardPostsMatch[1]);
     const boardId = safeDecodeURIComponent(boardPostsMatch[2]);
+    const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true" || body?._proxied === true;
     if (upperMethod === "GET") {
       const afterSeq = Number(getParam("after_seq") ?? 0);
       const limit = Number(getParam("limit") ?? 50);
-      const res = await coreBridge.readBoardPosts({ machineId, boardId, afterSeq, limit });
-      return { status: 200, body: { ok: true, data: res } };
+      try {
+        const res = await coreBridge.readBoardPosts({ machineId, boardId, afterSeq, limit });
+        return { status: 200, body: { ok: true, data: res } };
+      } catch (err) {
+        if (!directOnly && machineId !== pool.machineId && peerSync?.callPeerRpc) {
+          return await peerSync.callPeerRpc(machineId, {
+            method: "GET",
+            path: pathname,
+            query: { after_seq: String(afterSeq), limit: String(limit), direct_only: "1" },
+            timeoutMs: 10_000,
+          });
+        }
+        throw err;
+      }
     }
     if (upperMethod === "POST") {
       const payload = body ?? {};
@@ -185,12 +211,32 @@ export async function handleMessageAndBoardRoutes({
 
     const boardMatch = requestedEntity ? /^board:([^:]+):(.+)$/.exec(requestedEntity) : null;
     if (boardMatch && coreBridge) {
-      const boardRes = await coreBridge.readBoardPosts({
-        machineId: boardMatch[1],
-        boardId: boardMatch[2],
-        afterSeq: Math.max(0, sinceCursor),
-        limit,
-      });
+      const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true";
+      let boardRes;
+      try {
+        boardRes = await coreBridge.readBoardPosts({
+          machineId: boardMatch[1],
+          boardId: boardMatch[2],
+          afterSeq: Math.max(0, sinceCursor),
+          limit,
+        });
+      } catch (err) {
+        if (!directOnly && boardMatch[1] !== pool.machineId && peerSync?.callPeerRpc) {
+          return await peerSync.callPeerRpc(boardMatch[1], {
+            method: "GET",
+            path: "/api/v1/messages",
+            query: {
+              target_entity: requestedEntity,
+              since_cursor: String(sinceCursor),
+              limit: String(limit),
+              order,
+              direct_only: "1",
+            },
+            timeoutMs: 10_000,
+          });
+        }
+        throw err;
+      }
       const posts = Array.isArray(boardRes.posts) ? boardRes.posts : [];
       const converted = posts.map((p) =>
         formatCleanMessage({
@@ -251,7 +297,13 @@ export async function handleMessageAndBoardRoutes({
       latest,
     });
 
-    const formattedMessages = rows.map((r) => {
+    const visibleRows = rows.filter(
+      (r) =>
+        r?.origin_kind !== ORIGIN_KINDS.SYSTEM_CONTROL &&
+        !(typeof r?.payload?.op === "string" && r.payload.op.startsWith("catlink_"))
+    );
+
+    const formattedMessages = visibleRows.map((r) => {
       const displayTarget = isInboxQuery
         ? r.target_entity === ownerEntity
           ? "owner:inbox"
@@ -624,7 +676,10 @@ export async function handleMessageAndBoardRoutes({
             coreTarget = {
               machine_id: parts[1],
               host: parts[2],
-              surface: payload.surface ?? coreBridge.getKnownSurface(targetEntity, "desktop"),
+              surface:
+                payload.surface ??
+                coreBridge.getKnownSurface(targetEntity, null) ??
+                directoryService.getKnownSurface(targetEntity, "desktop"),
               conversation_id: parts.slice(3).join(":"),
             };
           }

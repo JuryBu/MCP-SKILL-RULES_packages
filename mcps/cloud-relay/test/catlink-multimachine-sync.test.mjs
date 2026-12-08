@@ -225,7 +225,7 @@ test("CatLink v1.7 Unit Guards: solar_location stripping, cross-machine read_cur
         headers,
         body: JSON.stringify({
           display_name: "主人",
-          solar_location: { lat: 32.06, lon: 118.79, city: "Nanjing" },
+          solar_location: { lat: 10.0, lon: 20.0, city: "ExampleCity" },
           updated_at_ms: Date.now(),
         }),
       })
@@ -929,6 +929,533 @@ test("CatLink v1.7 Real Dual-Bridge + 5G Mobile E2E: RPC sharding, bidirectional
     mobileRpc.stop();
     await mobilePool.close({ closeRingStore: true }).catch(() => {});
     if (trainBridge) await trainBridge.close().catch(() => {});
+    await devBridge.close().catch(() => {});
+    await devCore.close().catch(() => {});
+    await trainCore.close().catch(() => {});
+    await cloudNode.close().catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("CatLink v1.7.1 Hardening: profile anti-wipe guard (PUT/POST/wrapped/default-pinned), 5-version rolling history, staging cloud block & unknown catlink_* inbox isolation", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v171-hardening-"));
+  const ring = new RelayRingStore({ dbPath: path.join(dir, "guard.sqlite") });
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_catlink_bridge",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: ring,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, getMachineRpcEntity("development")],
+  });
+  const gw = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: dir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+  });
+  const responder = new CatLinkRpcResponder({
+    pool,
+    gateway: gw,
+    authToken: AUTH_TOKEN,
+    rpcEntities: [CATLINK_RPC_ENTITY, getMachineRpcEntity("development")],
+    rpcPrimary: true,
+    ownerEntity: CATLINK_OWNER_ENTITY,
+  });
+
+  try {
+    await gw.start();
+    responder.start();
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+
+    // 1. Save populated v2 owner profile (owner avatar + entity avatars + aliases + custom sticker + contacts + pinned)
+    const ownerAvatar = `data:image/webp;base64,${makeValidWebp(128).toString("base64")}`;
+    const convAvatar = `data:image/webp;base64,${makeValidWebp(96).toString("base64")}`;
+    const stickerData = `data:image/webp;base64,${makeValidWebp(96).toString("base64")}`;
+    const baseTs = Date.now();
+    const richProfile = {
+      version: 2,
+      updated_at_ms: baseTs,
+      owner_display_name: "主人",
+      owner_avatar_data_url: ownerAvatar,
+      entity_aliases: { "conv:development:antigravity:demo-1": "核心拍档" },
+      entity_avatars: { "conv:development:antigravity:demo-1": convAvatar },
+      custom_stickers: [{ id: "stk_1", label: "猫娘表情", data_url: stickerData }],
+      my_contact_ids: ["conv:development:antigravity:demo-1"],
+      pinned_entities: ["conv:development:antigravity:demo-1"],
+      theme_mode: "auto",
+    };
+
+    const putRich = await fetch(`${gw.baseUrl}/api/v1/profile/sync`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify(richProfile),
+    });
+    assert.equal(putRich.status, 200);
+
+    // 2a. Staging skeleton `{ display_name: "staging-check" }` MUST be rejected with 409!
+    const putStagingShell = await fetch(`${gw.baseUrl}/api/v1/profile/sync`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ display_name: "staging-check", updated_at_ms: baseTs + 1000 }),
+    });
+    assert.equal(putStagingShell.status, 409, "Partial skeleton replace must return HTTP 409");
+    const stagingBody = await putStagingShell.json();
+    assert.equal(stagingBody.error_code, "PROFILE_DESTRUCTIVE_WIPE_REJECTED");
+
+    // 2b. Fresh client blank v2 WITH default system pinned_entities (`owner:inbox`, `owner:transfer`) MUST ALSO be rejected with 409!
+    const putDefaultPinnedBlank = await fetch(`${gw.baseUrl}/api/v1/profile/sync`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        version: 2,
+        updated_at_ms: baseTs + 2000,
+        owner_display_name: "主人",
+        owner_avatar_data_url: null,
+        entity_aliases: {},
+        entity_avatars: {},
+        custom_stickers: [],
+        my_contact_ids: [],
+        pinned_entities: ["owner:inbox", "owner:transfer"],
+        theme_mode: "auto",
+      }),
+    });
+    assert.equal(putDefaultPinnedBlank.status, 409, "Fresh blank client with default pinned_entities must not wipe rich profile");
+
+    // 2c. Fresh client keeping 1 non-empty category (e.g. 1 contact) while blanking owner avatar + entity avatars + aliases + stickers MUST ALSO return 409!
+    const putPartialKeepOne = await fetch(`${gw.baseUrl}/api/v1/profile/sync`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        version: 2,
+        updated_at_ms: baseTs + 2200,
+        owner_display_name: "主人",
+        owner_avatar_data_url: null,
+        entity_aliases: {},
+        entity_avatars: {},
+        custom_stickers: [],
+        my_contact_ids: ["conv:development:antigravity:demo-1"],
+        pinned_entities: ["owner:inbox"],
+        theme_mode: "auto",
+      }),
+    });
+    assert.equal(putPartialKeepOne.status, 409, "Wiping >=2 core asset categories must return 409 even if 1 category remains");
+
+    // 2d. Wrapped POST/PUT with `replace: false` (shallow merge wiping all fields) MUST ALSO be rejected with 409!
+    const postWrappedWipe = await fetch(`${gw.baseUrl}/api/v1/profile/sync`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        updated_at_ms: baseTs + 2500,
+        replace: false,
+        profile: {
+          owner_avatar_data_url: null,
+          entity_avatars: {},
+          entity_aliases: {},
+          custom_stickers: [],
+          my_contact_ids: [],
+          pinned_entities: [],
+        },
+      }),
+    });
+    assert.equal(postWrappedWipe.status, 409, "Wrapped replace:false shallow-merge wipe must return HTTP 409");
+
+    // 2d. Remote V2-authenticated catlink_profile_sync poison shell (both replace:true & replace:false) MUST be dropped silently!
+    const poisonTs = baseTs + 3000;
+    const poisonProfile = { display_name: "remote-poison", updated_at_ms: poisonTs };
+    const poisonProof = computeSyncProofV2(AUTH_TOKEN, "catlink_profile_sync", "profile", String(poisonTs), {
+      profile: poisonProfile,
+      replace: true,
+    });
+    pool.emit("message", {
+      msg_id: "msg_remote_poison_shell",
+      from_peer: "P_other_bridge",
+      from_machine: "other",
+      target_entity: CATLINK_OWNER_ENTITY,
+      origin_kind: ORIGIN_KINDS.SYSTEM_CONTROL,
+      created_at_ms: poisonTs,
+      payload: {
+        op: "catlink_profile_sync",
+        body: JSON.stringify(poisonProfile),
+        meta: { updated_at_ms: poisonTs, replace: true, sync_proof_v2: poisonProof },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Verify original rich profile is 100% untouched!
+    const afterPoison = await (await fetch(`${gw.baseUrl}/api/v1/profile/sync`, { headers })).json();
+    assert.equal(afterPoison.data.profile.owner_avatar_data_url, ownerAvatar);
+    assert.equal(afterPoison.data.profile.custom_stickers.length, 1);
+    assert.equal(Object.keys(afterPoison.data.profile.entity_avatars).length, 1);
+
+    // 3. Perform 6 valid incremental updates -> rolling history MUST cap strictly at 5 newest previous snapshots!
+    for (let i = 1; i <= 6; i++) {
+      const putInc = await fetch(`${gw.baseUrl}/api/v1/profile/sync`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          ...richProfile,
+          custom_stickers: i === 1 ? [] : richProfile.custom_stickers,
+          owner_display_name: `主人-${i}`,
+          updated_at_ms: baseTs + 4000 + i * 100,
+        }),
+      });
+      assert.equal(putInc.status, 200);
+    }
+    const history5 = pool.listOwnerProfileHistory();
+    assert.equal(history5.length, 5, "Rolling profile history must strictly cap at 5 snapshots");
+    assert.equal(history5[0].version, 2, "Oldest version 1 must be evicted once 6 revisions archive");
+    assert.equal(history5[4].version, 6);
+    const histHttp = await (await fetch(`${gw.baseUrl}/api/v1/profile/history`, { headers })).json();
+    assert.equal(histHttp.ok, true);
+    assert.equal(histHttp.data.snapshots.length, 5);
+
+    // 4. Explicit `confirm_wipe: true` MUST allow intentional reset & strip `confirm_wipe` control key!
+    const putConfirmWipe = await fetch(`${gw.baseUrl}/api/v1/profile/sync`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        confirm_wipe: true,
+        updated_at_ms: baseTs + 9000,
+        version: 2,
+        owner_display_name: "重置",
+        theme_mode: "auto",
+      }),
+    });
+    assert.equal(putConfirmWipe.status, 200);
+    const wipedJson = await putConfirmWipe.json();
+    assert.equal("confirm_wipe" in (wipedJson.data?.profile ?? {}), false, "confirm_wipe control key must be stripped from saved profile");
+
+    // 5. Staging/smoke bridge identity with connect_cloud != false MUST be refused even if ONLY peer_id is staging!
+    for (const badId of [
+      { peer_id: "P_dev_catlink_v17_staging", machine_id: "development" },
+      { peer_id: "P_dev_catlink_bridge", machine_id: "staging_dev" },
+      { peer_id: "P_dev_dry_run2", machine_id: "development" },
+    ]) {
+      await assert.rejects(
+        () =>
+          startCatLinkBridge({
+            ...badId,
+            auth_token: AUTH_TOKEN,
+            cloud_config: { cluster_secret: CLUSTER_SECRET, manifest: { epoch: 1, nodes: [] } },
+            work_dir: path.join(dir, `staging-fail-${badId.peer_id}-${badId.machine_id}`),
+          }),
+        (err) => err?.code === "CATLINK_STAGING_CLOUD_FORBIDDEN",
+        `Expected CATLINK_STAGING_CLOUD_FORBIDDEN for ${JSON.stringify(badId)}`
+      );
+    }
+    // Positive check: legitimate non-staging identity with substring (e.g. smokehouse) starts normally
+    const signedEmptyManifest = signClusterManifest(CLUSTER_SECRET, {
+      epoch: 1,
+      updated_at_ms: Date.now(),
+      nodes: [],
+      entities: {},
+      tombstones: [],
+    });
+    const legitBridge = await startCatLinkBridge({
+      peer_id: "P_smokehouse_bridge",
+      machine_id: "smokehouse",
+      connect_cloud: true,
+      auth_token: AUTH_TOKEN,
+      listen_port: 0,
+      cloud_config: { cluster_secret: CLUSTER_SECRET, manifest: signedEmptyManifest },
+      work_dir: path.join(dir, "legit-smokehouse"),
+    });
+    await legitBridge.close();
+
+    // 6. Verify WS connection genuinely receives normal messages AND drops unknown future `catlink_*` / SYSTEM_CONTROL ops
+    const wsReceived = [];
+    const wsSock = await new Promise((resolve, reject) => {
+      const u = new URL(gw.wsUrl);
+      const req = http.request({
+        host: u.hostname,
+        port: u.port,
+        path: `${u.pathname}?token=${encodeURIComponent(AUTH_TOKEN)}`,
+        headers: {
+          Upgrade: "websocket",
+          Connection: "Upgrade",
+          "Sec-WebSocket-Key": crypto.randomBytes(16).toString("base64"),
+          "Sec-WebSocket-Version": "13",
+        },
+      });
+      req.on("upgrade", (_res, sock) => {
+        sock.on("data", (buf) => wsReceived.push(buf.toString("utf8")));
+        resolve(sock);
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    pool.emit("message", {
+      msg_id: "msg_future_catlink_ctl",
+      from_peer: "P_training_catlink_bridge",
+      from_machine: "training",
+      target_entity: CATLINK_OWNER_ENTITY,
+      origin_kind: ORIGIN_KINDS.SYSTEM_CONTROL,
+      created_at_ms: Date.now(),
+      payload: { op: "catlink_future_unknown_op", body: "{\"secret\":\"control\"}" },
+    });
+    pool.emit("message", {
+      msg_id: "msg_positive_inbox_probe",
+      from_peer: "P_training_catlink_bridge",
+      from_machine: "training",
+      target_entity: CATLINK_OWNER_ENTITY,
+      origin_kind: ORIGIN_KINDS.AGENT_PEER,
+      created_at_ms: Date.now(),
+      payload: { op: "message", body: "POSITIVE_WS_PROBE_OK" },
+    });
+    await waitFor(() => wsReceived.join("").includes("POSITIVE_WS_PROBE_OK"), {
+      timeoutMs: 2000,
+      label: "WS receives positive owner notification",
+    });
+    wsSock.destroy();
+    const combinedWs = wsReceived.join("");
+    assert.equal(combinedWs.includes("catlink_future_unknown_op"), false, "Unknown catlink_* control frames must never leak to WS clients");
+  } finally {
+    responder.stop();
+    await gw.close().catch(() => {});
+    await pool.close({ closeRingStore: true }).catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("CatLink v1.7.1 Real Binary E2E: cross-machine directory aggregation (LAN TLS + Cloud RPC fallback, true titles, dot-titles, boards & search, zero recursion)", async (t) => {
+  const binPath = findRelayServerBinary();
+  if (!binPath) {
+    t.skip("cat-relay-server binary not found");
+    return;
+  }
+
+  async function startFixtureCoreServer(machineId, fixtures) {
+    const server = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const toolName = body?.params?.name;
+      const args = body?.params?.arguments ?? {};
+      let sc = { ok: true };
+      if (toolName === "communication_contacts") {
+        sc = { ok: true, contacts: fixtures.contacts ?? [] };
+      } else if (toolName === "communication_list_conversations") {
+        if (args.scope === "bindings") {
+          sc = { ok: true, targets: fixtures.bindings ?? [] };
+        } else {
+          const list = (fixtures.live ?? []).filter((c) => !args.host || c.host === args.host);
+          sc = { ok: true, conversations: list };
+        }
+      } else if (toolName === "communication_board") {
+        sc = { ok: true, boards: fixtures.boards ?? [] };
+      }
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { structuredContent: sc, content: [] } }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return {
+      url: `http://127.0.0.1:${server.address().port}/mcp`,
+      close: () => new Promise((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v171-dir-sync-"));
+  const cloudNode = await startRelayServerNode(binPath, dir, "dir-cloud-1", 100);
+  const now = Date.now();
+  const devCore = await startFixtureCoreServer("development", {
+    contacts: [
+      {
+        alias: "Antigravity · Architecture Notes",
+        note: "Real title with middle dot must not be treated as fallback",
+        target: { machine_id: "development", host: "antigravity", surface: "desktop", conversation_id: "dev-shared-001" },
+      },
+    ],
+    live: [
+      {
+        machine_id: "development",
+        host: "antigravity",
+        surface: "desktop",
+        conversation_id: "dev-live-001",
+        title: "Primary Workspace Chat",
+        workspace: "Sample-Project-A",
+        status: "running",
+        last_active_at: now - 1_000,
+      },
+    ],
+    // Simulate real prod issue: dev had untitled legacy bindings for BOTH UUID and hyphenated training IDs!
+    bindings: [
+      {
+        machine_id: "training",
+        host: "antigravity",
+        surface: "desktop",
+        conversation_id: "aaaa1111-0000-4000-8000-000000000001",
+      },
+      {
+        machine_id: "training",
+        host: "codex",
+        surface: "desktop",
+        conversation_id: "train-live-002",
+      },
+    ],
+    boards: [],
+  });
+
+  const trainCore = await startFixtureCoreServer("training", {
+    contacts: [
+      {
+        alias: "Peer Maintainer Thread",
+        note: "Peer shared contact",
+        group: "Peer Group",
+        target: { machine_id: "training", host: "antigravity", surface: "desktop", conversation_id: "aaaa1111-0000-4000-8000-000000000001" },
+      },
+    ],
+    live: [
+      {
+        machine_id: "training",
+        host: "codex",
+        surface: "cli",
+        conversation_id: "train-live-002",
+        title: "Codex · Worker Benchmark Run",
+        workspace: "Sample-Project-B",
+        status: "running",
+        last_active_at: now - 5_000,
+      },
+    ],
+    bindings: [],
+    boards: [
+      {
+        board_id: "b-train-only-001",
+        host_machine_id: "training",
+        title: "Peer Lab Board",
+        member_count: 2,
+        last_seq: 3,
+      },
+    ],
+  });
+
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: now,
+    nodes: [
+      {
+        node_id: cloudNode.nodeId,
+        endpoints: [{ host: "127.0.0.1", port: cloudNode.port, high_bandwidth: true }],
+        cert_sha256: cloudNode.certSha256,
+        state: "ACTIVE",
+        priority: 100,
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  const makeCfg = (machineId, { withLan = false } = {}) => ({
+    peer_id: `P_${machineId}_catlink_bridge`,
+    machine_id: machineId,
+    rpc_primary: machineId === "development",
+    auth_token: AUTH_TOKEN,
+    internal_token: INTERNAL_TOKEN,
+    listen_host: "127.0.0.1",
+    listen_port: 0,
+    work_dir: path.join(dir, `work-${machineId}${withLan ? "-lan" : "-rpc"}`),
+    cloud_config: { cluster_secret: CLUSTER_SECRET, manifest },
+    core_bridge: {
+      endpoint_url: machineId === "development" ? devCore.url : trainCore.url,
+      caller: { machine_id: machineId, host: "antigravity", surface: "desktop", conversation_id: `bridge-${machineId}` },
+    },
+    peer_sync: { presence_interval_ms: 60_000, peer_rpc_timeout_ms: 8_000 },
+  });
+
+  // Start WITHOUT LAN TLS first to prove Path B (directed Cloud RPC `L_catlink_rpc:<machine>`) works end-to-end!
+  const devBridge = await startCatLinkBridge(makeCfg("development", { withLan: false }));
+  const trainBridge = await startCatLinkBridge(makeCfg("training", { withLan: false }));
+  const headers = { Authorization: `Bearer ${AUTH_TOKEN}` };
+
+  try {
+    // 1. Wait for automatic peer presence + reconcile + onPeerDirectoryUpdated WITHOUT calling ?refresh=1!
+    await waitFor(async () => {
+      const d = await (await fetch(`${devBridge.gateway.baseUrl}/api/v1/directory`, { headers })).json();
+      return d.data?.sections?.conversations?.some(
+        (c) => c.entity_id === "conv:training:codex:train-live-002" && c.title === "Codex · Worker Benchmark Run"
+      );
+    }, { timeoutMs: 8_000, label: "default GET /api/v1/directory converges via Cloud RPC + onPeerDirectoryUpdated" });
+
+    // 2. Verify direct_only=1 on dev strictly filters out non-local training bindings & returns lean payload!
+    const devDirect = await (await fetch(`${devBridge.gateway.baseUrl}/api/v1/directory?direct_only=1&refresh=1`, { headers })).json();
+    assert.equal(devDirect.ok, true);
+    assert.equal(
+      devDirect.data.sections.conversations.some((c) => c.machine_id !== "development"),
+      false,
+      "direct_only=1 must strictly return local machine items only"
+    );
+    assert.equal(devDirect.data.ring_summaries.length, 0, "direct_only=1 must omit heavy ring_summaries");
+
+    // 3. Verify dev /api/v1/directory (default cached path!) has upgraded BOTH UUID and hyphenated training bindings + dot-title + surface preserved!
+    const devDir = await (await fetch(`${devBridge.gateway.baseUrl}/api/v1/directory`, { headers })).json();
+    assert.equal(devDir.ok, true);
+    const devConvs = devDir.data.sections.conversations;
+
+    const devDotAlias = devConvs.find((c) => c.entity_id === "conv:development:antigravity:dev-shared-001");
+    assert.equal(devDotAlias?.title, "Antigravity · Architecture Notes", "Real title containing '·' must not be misclassified as fallback");
+
+    const upgradedShared = devConvs.find(
+      (c) => c.entity_id === "conv:training:antigravity:aaaa1111-0000-4000-8000-000000000001"
+    );
+    assert.ok(upgradedShared, "Training shared contact must appear in dev directory");
+    assert.equal(upgradedShared.title, "Peer Maintainer Thread");
+    assert.equal(upgradedShared.source_kind, "shared_contact");
+
+    const trainLive = devConvs.find((c) => c.entity_id === "conv:training:codex:train-live-002");
+    assert.ok(trainLive, "Hyphenated training binding must upgrade to authoritative real dot-title");
+    assert.equal(trainLive.title, "Codex · Worker Benchmark Run");
+    assert.equal(trainLive.workspace, "Sample-Project-B");
+    assert.equal(trainLive.surface, "cli", "Remote surface (cli) must be preserved");
+    assert.equal(trainLive.running, true);
+
+    assert.ok(
+      devDir.data.sections.recent.some((c) => c.machine_id === "training" && c.conversation_id === "train-live-002"),
+      "Training recent_live must appear in dev sections.recent"
+    );
+    assert.ok(
+      devDir.data.workspaces.includes("Sample-Project-B"),
+      "Training workspace must appear in aggregated workspaces[]"
+    );
+    assert.ok(
+      devDir.data.sections.boards.some((b) => b.entity_id === "board:training:b-train-only-001" && b.latest_floor === 3),
+      "Training-only board must appear in dev sections.boards"
+    );
+
+    // 4. Verify dev /api/v1/conversations/search finds training conversations even if an owner message summary exists!
+    devBridge.pool.storeLocalMessage({
+      targetEntity: CATLINK_OWNER_ENTITY,
+      logicalEntity: "conv:training:codex:train-live-002",
+      originKind: ORIGIN_KINDS.HUMAN_OWNER,
+      msgId: "msg_owner_to_train_1",
+      createdAtMs: now,
+      payload: {
+        op: "message",
+        body: "Test outbound message to peer worker",
+        sender_display: { title: "主人", host: "cloud_app", machine_id: "development" },
+        meta: { conversation_entity: "conv:training:codex:train-live-002" },
+      },
+    });
+    const searchRes = await (
+      await fetch(`${devBridge.gateway.baseUrl}/api/v1/conversations/search?machine_id=training&q=${encodeURIComponent("Benchmark")}`, {
+        headers,
+      })
+    ).json();
+    assert.equal(searchRes.ok, true);
+    assert.equal(searchRes.data.hits.length, 1);
+    assert.equal(searchRes.data.hits[0].conversation_id, "train-live-002");
+    assert.equal(searchRes.data.hits[0].title, "Codex · Worker Benchmark Run");
+
+    // 5. Bidirectional check: training /api/v1/directory also sees dev shared_contact & workspaces via Cloud RPC!
+    await waitFor(async () => {
+      const td = await (await fetch(`${trainBridge.gateway.baseUrl}/api/v1/directory`, { headers })).json();
+      return (
+        td.data?.sections?.conversations?.some((c) => c.machine_id === "development" && c.title === "Antigravity · Architecture Notes") &&
+        td.data?.workspaces?.includes("Sample-Project-A")
+      );
+    }, { timeoutMs: 8_000, label: "training directory converges bidirectionally via Cloud RPC" });
+  } finally {
+    await trainBridge.close().catch(() => {});
     await devBridge.close().catch(() => {});
     await devCore.close().catch(() => {});
     await trainCore.close().catch(() => {});

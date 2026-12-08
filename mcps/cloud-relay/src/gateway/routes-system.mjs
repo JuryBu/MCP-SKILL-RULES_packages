@@ -25,6 +25,7 @@ const LOCAL_ONLY_ADMIN_PATHS = new Set([
   "/api/v1/entities/pin",
   "/api/v1/subscriptions",
   "/api/v1/tombstones",
+  "/api/v1/profile/history",
 ]);
 
 /**
@@ -66,6 +67,16 @@ export async function handleSystemAndSyncRoutes({
     return { status: 200, body: { ok: true, data: pool.saveContacts(body ?? {}) } };
   }
 
+  if (upperMethod === "GET" && pathname === "/api/v1/profile/history") {
+    if (!isLocalHttp) {
+      return {
+        status: 403,
+        body: { ok: false, error_code: "LOCAL_ONLY", error_message: "Profile history is restricted to local loopback" },
+      };
+    }
+    return { status: 200, body: { ok: true, data: { snapshots: pool.listOwnerProfileHistory() } } };
+  }
+
   if (upperMethod === "GET" && pathname === "/api/v1/profile/sync") {
     const saved = pool.getOwnerProfileSync();
     const hasProfile = Number(saved?.version ?? 0) > 0 && saved?.profile && Object.keys(saved.profile).length > 0;
@@ -101,6 +112,7 @@ export async function handleSystemAndSyncRoutes({
       profile: profileObj,
       updatedAtMs,
       forceReplace,
+      allowDestructiveWipe: payload?.confirm_wipe === true,
       validateMerged: validateProfileSyncPayload,
     });
     const responseData = {

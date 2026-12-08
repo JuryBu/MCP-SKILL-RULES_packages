@@ -350,6 +350,25 @@ export function buildFriendlyFallbackTitle({ host, workspaceLabel, conversationI
   return shortId ? `${hostLabel} 会话 (${shortId})` : `${hostLabel} 会话`;
 }
 
+export function looksLikeFriendlyFallbackTitle(title, conversationId = "") {
+  const t = cleanConversationTitle(title);
+  if (!t) return true;
+  if (looksLikeRawConversationId(t, conversationId)) return true;
+  const shortId = String(conversationId ?? "").replace(/^conversation-/, "").slice(0, 8);
+  if (shortId) {
+    const escapedShort = shortId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const exactWithId = new RegExp(`^.{1,48}\\s+(?:会话|·\\s*.+?)\\s*\\(${escapedShort}\\)$`, "i");
+    if (exactWithId.test(t)) return true;
+  }
+  if (/^(?:Antigravity|Codex|Windsurf|Claude Code|DSH|会话)\s+会话(?:\s*\([a-z0-9_-]{3,12}\))?$/i.test(t)) {
+    return true;
+  }
+  if (/^(?:Antigravity|Codex|Windsurf|Claude Code|DSH|会话)\s+·\s+.+?\s*\([a-z0-9_-]{3,12}\)$/i.test(t)) {
+    return true;
+  }
+  return false;
+}
+
 function extractContentTypeFromPartHeaders(headersText) {
   const m = /content-type:\s*([^\r\n;]+)/i.exec(String(headersText ?? ""));
   return m ? m[1].trim().toLowerCase() : null;

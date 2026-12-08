@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { CATLINK_PEER_SYNC_ENTITY, TRANSFER_TOMBSTONE_ENTITY_ID, createRelayError } from "./protocol.mjs";
+import { CATLINK_PEER_SYNC_ENTITY, ORIGIN_KINDS, TRANSFER_TOMBSTONE_ENTITY_ID, createRelayError } from "./protocol.mjs";
 import {
   CATLINK_OP_DEVICE_PRESENCE,
   CATLINK_OP_PREF_SYNC,
@@ -257,6 +257,11 @@ export class LocalAppGateway {
       remoteReadyProvider: () => this.#remoteControl.isRemoteReady(),
       peerSync: this.#peerSync,
     });
+    this.#peerSync.setPeerDirectoryUpdatedCallback(() => {
+      if (!this.#closed) {
+        void this.#directoryService.refreshInBackground().catch(() => {});
+      }
+    });
 
     this.#ownerOutboundBridge = new CatLinkOwnerOutboundBridge({
       pool,
@@ -328,6 +333,8 @@ export class LocalAppGateway {
     bind("message", (record) => {
       const op = record?.payload?.op;
       if (
+        record?.origin_kind === ORIGIN_KINDS.SYSTEM_CONTROL ||
+        (typeof op === "string" && op.startsWith("catlink_")) ||
         op === "catlink_rpc" ||
         op === "catlink_rpc_reply" ||
         op === CATLINK_OP_READ_SYNC ||
@@ -633,7 +640,8 @@ export class LocalAppGateway {
     // 1. Directory & search
     if (upperMethod === "GET" && pathname === "/api/v1/directory") {
       const forceRefresh = getParam("refresh") === "1" || getParam("refresh") === "true";
-      return await this.#directoryService.handleGetDirectory({ forceRefresh });
+      const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true";
+      return await this.#directoryService.handleGetDirectory({ forceRefresh, directOnly });
     }
     if (upperMethod === "GET" && pathname === "/api/v1/conversations/search") {
       return await this.#directoryService.handleSearchConversations(getParam);

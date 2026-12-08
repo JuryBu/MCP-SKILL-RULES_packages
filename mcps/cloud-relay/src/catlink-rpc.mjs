@@ -79,7 +79,7 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   ) {
     return 404;
   }
-  if (code === "FILE_IN_USE") {
+  if (code === "FILE_IN_USE" || code === "PROFILE_DESTRUCTIVE_WIPE_REJECTED") {
     return 409;
   }
   if (code === "CONTEXT_REF_FORBIDDEN" || code === "LOOPBACK_ONLY") {
@@ -158,11 +158,14 @@ export function sanitizeProfileSyncPayload(profileObj) {
   if (!profileObj || typeof profileObj !== "object" || Array.isArray(profileObj)) {
     return profileObj;
   }
-  if (!Object.prototype.hasOwnProperty.call(profileObj, "solar_location")) {
+  const hasSolar = Object.prototype.hasOwnProperty.call(profileObj, "solar_location");
+  const hasConfirmWipe = Object.prototype.hasOwnProperty.call(profileObj, "confirm_wipe");
+  if (!hasSolar && !hasConfirmWipe) {
     return profileObj;
   }
   const clone = { ...profileObj };
   delete clone.solar_location;
+  delete clone.confirm_wipe;
   return clone;
 }
 
@@ -649,6 +652,7 @@ export class CatLinkRpcResponder {
           profile: sanitizedProfile,
           updatedAtMs,
           forceReplace: replaceFlag,
+          allowDestructiveWipe: false,
           validateMerged: validateProfileSyncPayload,
         });
       } catch {
