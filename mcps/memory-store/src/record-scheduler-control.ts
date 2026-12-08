@@ -9,6 +9,7 @@ import {
     isCancellationCleanupComplete,
     isEnvelopeBoundAdmission,
     isTerminalTaskState,
+    refreshRecordSchedulerUnitCounters as refreshUnitCounters,
     type ImmutableBlobReference,
     type RecordSchedulerLedger,
     type RepairState,
@@ -836,14 +837,6 @@ function cancelNonRunningWork(ledger: PersistedRecordSchedulerLedger, nowMs: num
         }
     }
     refreshUnitCounters(ledger);
-}
-
-function refreshUnitCounters(ledger: PersistedRecordSchedulerLedger): void {
-    ledger.task.units.materialized = ledger.units.length;
-    ledger.task.units.eligible = ledger.units.filter(unit => unit.state === "Queued").length;
-    ledger.task.units.running = ledger.units.filter(unit => unit.state === "Running").length;
-    ledger.task.units.done = ledger.units.filter(unit => ["Succeeded", "Cancelled", "Discarded", "Superseded"].includes(unit.state)).length;
-    ledger.task.units.failed = ledger.units.filter(unit => unit.state === "FailedFinal").length;
 }
 
 function hasLiveAttempt(ledger: PersistedRecordSchedulerLedger, nowMs: number): boolean {

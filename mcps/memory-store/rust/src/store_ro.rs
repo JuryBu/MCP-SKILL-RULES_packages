@@ -856,11 +856,11 @@ fn complete_utf8_prefix_len(buf: &[u8]) -> usize {
     len
 }
 
-fn utf16_len(s: &str) -> usize {
+pub(crate) fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-fn slice_utf16(s: &str, max_units: usize) -> String {
+pub(crate) fn slice_utf16(s: &str, max_units: usize) -> String {
     let mut units = 0usize;
     let mut end_byte = s.len();
     for (idx, ch) in s.char_indices() {

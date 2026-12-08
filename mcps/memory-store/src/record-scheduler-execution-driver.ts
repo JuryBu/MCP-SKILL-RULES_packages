@@ -22,6 +22,7 @@ import type { RecordSchedulerControl, RecordSchedulerTaskStatus } from "./record
 import {
     assertAttemptTransition,
     assertUnitTransition,
+    refreshRecordSchedulerUnitCounters as refreshUnitCounters,
     UNKNOWN_OUTCOME_GRACE_MS,
     type ImmutableBlobReference,
     type RecordSchedulerLedger,
@@ -1802,14 +1803,6 @@ function currentFence(work: SchedulerRecordWork) {
         fencingToken: work.currentFencingToken,
         workLeaseId: work.workLeaseId,
     };
-}
-
-function refreshUnitCounters(ledger: RecordSchedulerLedger): void {
-    ledger.task.units.materialized = ledger.units.length;
-    ledger.task.units.eligible = ledger.units.filter(unit => unit.state === "Queued").length;
-    ledger.task.units.running = ledger.units.filter(unit => unit.state === "Running").length;
-    ledger.task.units.done = ledger.units.filter(unit => ["Succeeded", "Cancelled", "Discarded", "Superseded"].includes(unit.state)).length;
-    ledger.task.units.failed = ledger.units.filter(unit => unit.state === "FailedFinal").length;
 }
 
 function stableId(prefix: string, value: unknown): string {

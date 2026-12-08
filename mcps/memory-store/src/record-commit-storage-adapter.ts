@@ -69,7 +69,7 @@ import {
     createRecordSchedulerSpool,
     type RecordSchedulerSpool,
 } from "./record-scheduler-spool.js";
-import { RECORD_SCHEDULER_SCHEMA_VERSION } from "./record-scheduler-contracts.js";
+import { RECORD_SCHEDULER_SCHEMA_VERSION, refreshRecordSchedulerUnitCounters } from "./record-scheduler-contracts.js";
 import type {
     CleanupReadBackVerification,
     CommitSnapshot,
@@ -1004,8 +1004,7 @@ export class RecordCommitStorageAdapter implements RecordCommitProtocolAdapter {
             unit.commitId = snapshot.commitId;
             unit.coveredRevision = snapshot.coveredRevision;
             ledger.task.recordItems.succeeded = ledger.units.filter(candidate => candidate.state === "Succeeded" && candidate.layer === "local-finalize").length;
-            ledger.task.units.done = ledger.units.filter(candidate => candidate.state === "Succeeded" || candidate.state === "Cancelled" || candidate.state === "Discarded" || candidate.state === "Superseded").length;
-            ledger.task.units.running = ledger.units.filter(candidate => candidate.state === "Running" || candidate.state === "Committing").length;
+            refreshRecordSchedulerUnitCounters(ledger);
         }
     }
 

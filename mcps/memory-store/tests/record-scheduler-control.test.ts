@@ -491,8 +491,14 @@ try {
         );
     });
 
-    await run("running cancel 重启可重入、迟到结果只会 Discarded", async () => {
-        const running = await seedTask({ taskId: "running-cancel", createdAt: iso(), workspaceHash: "running", running: true });
+    await run("running cancel 重启可重入、迟到结果只会 Discarded，已经失败的单元仍计入已结束", async () => {
+        const running = await seedTask({ taskId: "running-cancel", createdAt: iso(), workspaceHash: "running", running: true, unitCount: 2 });
+        const before = await currentLedger(running.taskId);
+        await schedulerStore.mutateRecordSchedulerLedger(running.taskId, before.revision, ledger => {
+            ledger.units[1]!.state = "FailedFinal";
+            ledger.units[1]!.failureClass = "Availability";
+            ledger.task.units = { materialized: 2, eligible: 0, running: 1, done: 1, failed: 1 };
+        });
         const firstCancel = await control.cancel(running.taskId);
         assert.equal(firstCancel.disposition, "cancelling");
         assert.equal(firstCancel.status.taskState, "Cancelling");
@@ -520,6 +526,8 @@ try {
         const ledger = await currentLedger(running.taskId);
         assert.equal(ledger.attempts[0]?.state, "Discarded");
         assert.equal(ledger.units[0]?.state, "Discarded");
+        assert.equal(ledger.units[1]?.state, "FailedFinal");
+        assert.deepEqual(ledger.task.units, { materialized: 2, eligible: 0, running: 0, done: 2, failed: 1 });
     });
 
     await run("共享 work 的取消只 detach 当前 task，较高 epoch 不会被补偿", async () => {

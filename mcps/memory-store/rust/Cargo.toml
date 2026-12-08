@@ -1,6 +1,6 @@
 [package]
 name = "memory-store-mcp"
-version = "1.30.0"
+version = "1.31.0"
 edition = "2021"
 description = "Lightweight native Rust resident front-end and read-only engine for Memory Store MCP"
 
@@ -23,6 +23,7 @@ sha2 = "0.10"
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }

@@ -9,6 +9,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
+use crate::codex_list_ro::{
+    is_likely_native_codex_list, try_codex_conversation_list, CodexReadOnlyCache,
+};
 use crate::node_worker::{NodeWorkerSupervisor, WorkerCallError};
 use crate::query_ro::{
     is_likely_native_ro, try_memory_query, try_memory_read, try_memory_stats, ReadOnlyOutcome,
@@ -254,6 +257,7 @@ fn env_usize(names: &[&str], fallback: usize) -> usize {
 pub struct McpApp {
     pub contract: McpContract,
     pub store: Arc<ReadOnlyStore>,
+    pub codex_cache: Arc<CodexReadOnlyCache>,
     pub worker: Arc<NodeWorkerSupervisor>,
     pub gate: ConcurrencyGate,
 }
@@ -454,8 +458,11 @@ impl McpApp {
         // RAII 总在途计数器覆盖原生只读与委派 Node 全部请求，彻底消除 probe_can_shutdown TOCTOU
         let _total_guard = self.worker.enter_total_in_flight();
 
-        let can_native_ro = !is_record_auto_update_enabled_for_host()
-            && is_likely_native_ro(name, &arguments);
+        // conversation_read_original 在 TS 入口显式 skipRecordAutoCheck=true，不触发自动 Record，全宿主均可享 M2 原生通道
+        let can_native_ro = (!is_record_auto_update_enabled_for_host()
+            && is_likely_native_ro(name, &arguments))
+            || (name == "conversation_read_original"
+                && is_likely_native_codex_list(&arguments));
 
         if can_native_ro {
             let received_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -537,6 +544,7 @@ impl McpApp {
             };
 
             let store = self.store.clone();
+            let codex_cache = self.codex_cache.clone();
             let args_clone = arguments.clone();
             let name_owned = name.to_string();
             let handler_start = Instant::now();
@@ -544,6 +552,9 @@ impl McpApp {
                 "memory_read" => try_memory_read(&store, &args_clone),
                 "memory_query" => try_memory_query(&store, &args_clone),
                 "memory_stats" => try_memory_stats(&store, &args_clone),
+                "conversation_read_original" => {
+                    try_codex_conversation_list(&codex_cache, &args_clone)
+                }
                 _ => ReadOnlyOutcome::DelegateToNode,
             })
             .await
@@ -572,6 +583,7 @@ impl McpApp {
             && arguments.get("action").and_then(|v| v.as_str()) == Some("gc")
         {
             let _ = self.store.clear_all_caches();
+            self.codex_cache.clear();
         }
 
         self.worker.call_tool(name, arguments).await

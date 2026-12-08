@@ -34,6 +34,7 @@ import {
     assertAttemptTransition,
     assertTaskTransition,
     assertUnitTransition,
+    refreshRecordSchedulerUnitCounters,
     UNKNOWN_OUTCOME_GRACE_MS,
     type ImmutableBlobReference,
     type FailureClass,
@@ -3927,11 +3928,7 @@ function assertAttemptFenceCurrent(attempt: SchedulerAttemptLedger, work: Schedu
 }
 
 function refreshUnitCounters(ledger: RecordSchedulerLedger): void {
-    ledger.task.units.materialized = ledger.units.length;
-    ledger.task.units.eligible = ledger.units.filter(unit => unit.state === "Queued").length;
-    ledger.task.units.running = ledger.units.filter(unit => unit.state === "Running" || unit.state === "Committing").length;
-    ledger.task.units.done = ledger.units.filter(unit => ["Succeeded", "FailedFinal", "Cancelled", "Discarded", "Superseded"].includes(unit.state)).length;
-    ledger.task.units.failed = ledger.units.filter(unit => unit.state === "FailedFinal").length;
+    refreshRecordSchedulerUnitCounters(ledger);
     ledger.task.recordItems.succeeded = ledger.units.filter(unit => unit.state === "Succeeded" && unit.layer === "local-finalize").length;
     ledger.task.recordItems.failed = ledger.units.filter(unit => unit.state === "FailedFinal" && unit.layer === "local-finalize").length;
 }

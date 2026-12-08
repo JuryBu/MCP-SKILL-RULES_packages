@@ -1163,6 +1163,21 @@ function isCancellationUnitSettled(state: UnitState): boolean {
         || state === "Superseded";
 }
 
+function countRecordSchedulerUnits(units: readonly SchedulerUnitLedger[]): RecordSchedulerLedger["task"]["units"] {
+    const counters = { materialized: units.length, eligible: 0, running: 0, done: 0, failed: 0 };
+    for (const { state } of units) {
+        if (state === "Queued") counters.eligible++;
+        if (state === "Running" || state === "Committing") counters.running++;
+        if (isCancellationUnitSettled(state)) counters.done++;
+        if (state === "FailedFinal") counters.failed++;
+    }
+    return counters;
+}
+
+export function refreshRecordSchedulerUnitCounters(ledger: RecordSchedulerLedger): void {
+    Object.assign(ledger.task.units, countRecordSchedulerUnits(ledger.units));
+}
+
 function isCancellationAttemptSettled(attempt: Pick<SchedulerAttemptLedger, "state" | "unknownOutcomeUntil">, nowMs: number): boolean {
     if (attempt.state === "KnownFailure" || attempt.state === "Discarded") return true;
     if (attempt.state !== "UnknownOutcome" || !attempt.unknownOutcomeUntil) return false;
@@ -2132,13 +2147,11 @@ export function isRecordSchedulerLedgerGraphConsistent(ledger: RecordSchedulerLe
         if (commit.cleanupReadBack && commit.cleanupReadBack.registryRevision > work.registryRevision) return false;
     }
 
-    const runningUnits = ledger.units.filter(unit => unit.state === "Running" || unit.state === "Committing").length;
-    const doneUnits = ledger.units.filter(unit => isCancellationUnitSettled(unit.state)).length;
-    const failedUnits = ledger.units.filter(unit => unit.state === "FailedFinal").length;
-    return ledger.task.units.materialized === ledger.units.length
-        && ledger.task.units.running === runningUnits
-        && ledger.task.units.done === doneUnits
-        && ledger.task.units.failed === failedUnits;
+    const counters = countRecordSchedulerUnits(ledger.units);
+    return ledger.task.units.materialized === counters.materialized
+        && ledger.task.units.running === counters.running
+        && ledger.task.units.done === counters.done
+        && ledger.task.units.failed === counters.failed;
 }
 
 function isCandidateSelectedForExecution(snapshot: CandidateSnapshot, candidate: CandidateSnapshotEntry): boolean {

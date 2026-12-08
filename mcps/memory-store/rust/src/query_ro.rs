@@ -23,7 +23,7 @@ pub enum ReadOnlyOutcome {
     DelegateToNode,
 }
 
-fn text_result(text: String) -> Value {
+pub(crate) fn text_result(text: String) -> Value {
     json!({
         "content": [{
             "type": "text",
@@ -32,7 +32,7 @@ fn text_result(text: String) -> Value {
     })
 }
 
-fn append_timing(mut result: Value, started_ms: i64) -> Value {
+pub(crate) fn append_timing(mut result: Value, started_ms: i64) -> Value {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let elapsed = ((now_ms - started_ms).max(0) as f64) / 1000.0;
     let timing_str = format!("\n⏱ 耗时 {elapsed:.1}s");

@@ -1,3 +1,4 @@
+mod codex_list_ro;
 mod node_worker;
 mod protocol;
 mod query_ro;
@@ -14,6 +15,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+use crate::codex_list_ro::CodexReadOnlyCache;
 use crate::node_worker::{NodeWorkerConfig, NodeWorkerSupervisor};
 use crate::protocol::{ConcurrencyGate, McpApp, McpContract};
 use crate::startup_scan::scan_startup_recovery_needs;
@@ -147,10 +149,12 @@ async fn main() {
     );
 
     let store = Arc::new(ReadOnlyStore::new(data_root.clone()));
+    let codex_cache = Arc::new(CodexReadOnlyCache::new());
     let worker = NodeWorkerSupervisor::new(worker_config);
     let app = Arc::new(McpApp {
         contract,
         store,
+        codex_cache,
         worker: worker.clone(),
         gate: ConcurrencyGate::from_env(),
     });

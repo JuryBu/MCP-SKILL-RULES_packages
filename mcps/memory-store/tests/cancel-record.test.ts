@@ -13,9 +13,18 @@ const fakeWorkspaceSingle = path.join(tempRoot, "workspace-single");
 const fakeWorkspaceBatch = path.join(tempRoot, "workspace-batch");
 const fakeCodexJs = path.join(tempRoot, "fake-codex.js");
 const fakeCodexCmd = path.join(tempRoot, "fake-codex.cmd");
-const execCountFile = path.join(tempRoot, "codex-exec-count.txt");
-const blockStartedFile = path.join(tempRoot, "codex-block-started.txt");
-const blockReleaseFile = path.join(tempRoot, "codex-block-release.txt");
+function createCallMarkers(phase: string) {
+    const callsDir = path.join(tempRoot, `codex-calls-${phase}`);
+    fs.mkdirSync(callsDir);
+    return {
+        callsDir,
+        blocked: path.join(tempRoot, `codex-block-started-${phase}.txt`),
+        release: path.join(tempRoot, `codex-block-release-${phase}.txt`),
+    };
+}
+
+const singleCalls = createCallMarkers("single");
+const batchCalls = createCallMarkers("batch");
 
 fs.mkdirSync(fakeSessionsDir, { recursive: true });
 fs.mkdirSync(fakeWorkspaceSingle, { recursive: true });
@@ -27,8 +36,9 @@ process.env.HOMEDRIVE = path.parse(fakeHome).root.replace(/\\$/, "") || "C:";
 process.env.HOMEPATH = fakeHome.slice(process.env.HOMEDRIVE.length) || "\\";
 process.env.MEMORY_STORE_DATA_ROOT = fakeDataRoot;
 process.env.MEMORY_STORE_CODEX_COMMAND = fakeCodexCmd;
-process.env.MEMORY_STORE_CODEX_RECORD_TIMEOUT = "4000";
-process.env.MEMORY_STORE_CODEX_RECORD_BACKGROUND_TIMEOUT = "4000";
+const fakeProviderTimeout = process.env.MEMORY_STORE_TEST_CANCEL_FAKE_TIMEOUT_MS || "30000";
+process.env.MEMORY_STORE_CODEX_RECORD_TIMEOUT = fakeProviderTimeout;
+process.env.MEMORY_STORE_CODEX_RECORD_BACKGROUND_TIMEOUT = fakeProviderTimeout;
 process.env.MEMORY_STORE_RECORD_PARALLEL_MODE = "off";
 process.env.MEMORY_STORE_RECORD_PARALLEL_CONCURRENCY = "1";
 process.env.MEMORY_STORE_RECORD_PARALLEL_RETRIES = "0";
@@ -40,24 +50,33 @@ process.env.MEMORY_STORE_RECORD_REDUCE_DIRECT_PATCH_LIMIT = "99";
 process.env.MEMORY_STORE_CODEX_RECORD_RETRY_DELAY = "10";
 process.env.MEMORY_STORE_RECORD_UPDATE_CONCURRENCY = "2";
 process.env.MEMORY_STORE_RECORD_BATCH_CONCURRENCY = "1";
-process.env.FAKE_CODEX_EXEC_COUNT_FILE = execCountFile;
-process.env.FAKE_CODEX_BLOCK_STARTED_FILE = blockStartedFile;
-process.env.FAKE_CODEX_BLOCK_RELEASE_FILE = blockReleaseFile;
+
+function useCallMarkers(markers: ReturnType<typeof createCallMarkers>): void {
+    process.env.FAKE_CODEX_EXEC_CALLS_DIR = markers.callsDir;
+    process.env.FAKE_CODEX_BLOCK_STARTED_FILE = markers.blocked;
+    process.env.FAKE_CODEX_BLOCK_RELEASE_FILE = markers.release;
+}
 
 fs.writeFileSync(fakeCodexJs, `
 const fs = require("node:fs");
+const path = require("node:path");
 
 if (process.argv.includes("--version")) {
   console.log("fake-codex 0.0.0");
   process.exit(0);
 }
 
-function readCount(file) {
-  return file && fs.existsSync(file) ? Number(fs.readFileSync(file, "utf-8")) : 0;
-}
-
-function writeCount(file, value) {
-  if (file) fs.writeFileSync(file, String(value), "utf-8");
+function reserveCallNumber(directory) {
+  let next = fs.readdirSync(directory).length + 1;
+  while (true) {
+    try {
+      fs.writeFileSync(path.join(directory, String(next)), "started", { flag: "wx" });
+      return next;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      next += 1;
+    }
+  }
 }
 
 function parseRoundRange(input) {
@@ -74,9 +93,7 @@ if (process.argv.includes("exec")) {
   process.stdin.setEncoding("utf-8");
   process.stdin.on("data", chunk => input += chunk);
   process.stdin.on("end", async () => {
-    const countFile = process.env.FAKE_CODEX_EXEC_COUNT_FILE;
-    const next = readCount(countFile) + 1;
-    writeCount(countFile, next);
+    const next = reserveCallNumber(process.env.FAKE_CODEX_EXEC_CALLS_DIR);
 
     const sleepCalls = String(process.env.FAKE_CODEX_SLEEP_CALLS || "")
       .split(",")
@@ -286,18 +303,15 @@ async function waitFor(check: () => boolean, timeoutMs: number, label: string): 
     assert.fail(`timeout waiting for ${label}`);
 }
 
-function resetExecCounter(): void {
-    fs.rmSync(execCountFile, { force: true });
-}
-
-function readExecCount(): number {
-    return fs.existsSync(execCountFile) ? Number(fs.readFileSync(execCountFile, "utf-8")) : 0;
+function readExecCount(markers: ReturnType<typeof createCallMarkers>): number {
+    return fs.readdirSync(markers.callsDir).length;
 }
 
 const {
     registerRecord,
 } = await import("../src/tools/record.ts");
 const { getRecordSchedulerRuntime } = await import("../src/record-scheduler-runtime.ts");
+const { UNKNOWN_OUTCOME_GRACE_MS } = await import("../src/record-scheduler-contracts.ts");
 const { recordPatchCheckpointDir } = await import("../src/record-checkpoint.ts");
 const {
     readRecord,
@@ -340,9 +354,7 @@ writeThreads([
 ]);
 
 try {
-    resetExecCounter();
-    fs.rmSync(blockStartedFile, { force: true });
-    fs.rmSync(blockReleaseFile, { force: true });
+    useCallMarkers(singleCalls);
     process.env.FAKE_CODEX_SLEEP_CALLS = "";
     process.env.FAKE_CODEX_SLEEP_MS = "0";
     process.env.FAKE_CODEX_BLOCK_CALLS = "2,3,4";
@@ -357,6 +369,7 @@ try {
     });
     const singleTaskId = extractTaskId(textOf(singleResponse));
     const singleCheckpointDir = recordPatchCheckpointDir(singleConversationId);
+    await waitFor(() => readExecCount(singleCalls) > 0, 30_000, "single update first provider call");
     await waitFor(
         () => fs.existsSync(singleCheckpointDir) && fs.readdirSync(singleCheckpointDir).filter(name => name.endsWith(".json")).length >= 1,
         15_000,
@@ -371,12 +384,13 @@ try {
     assert.equal(singleCheckpointFiles.length, 1, "cancelled single update should keep only completed checkpoint");
     const singleHash = resolveWorkspaceHashForRecord(fakeWorkspaceSingle);
     assert.equal(readRecord(singleHash, singleConversationId), null, "cancelled single update must not write final Record");
-    assert.ok(readExecCount() <= 2, "single update should stop before launching more model calls after cancellation");
+    assert.ok(readExecCount(singleCalls) <= 2, "single update should stop before launching more model calls after cancellation");
 
-    resetExecCounter();
+    useCallMarkers(batchCalls);
     process.env.FAKE_CODEX_SLEEP_CALLS = "2";
     process.env.FAKE_CODEX_SLEEP_MS = "1200";
 
+    const batchStarted = performance.now();
     const batchResponse = await recordManage!({
         action: "batch_update",
         dataChain: "codex",
@@ -386,25 +400,31 @@ try {
     });
     const batchTaskId = extractTaskId(textOf(batchResponse));
     const batchHash = resolveWorkspaceHashForRecord(fakeWorkspaceBatch);
-    await waitFor(() => fs.existsSync(blockStartedFile), 15_000, "batch update blocked provider call");
+    await waitFor(() => readExecCount(batchCalls) > 0, 30_000, "batch update first provider call");
+    const firstBatchCall = performance.now();
+    await waitFor(() => fs.existsSync(batchCalls.blocked), 15_000, "batch update blocked provider call");
+    assert.ok(readExecCount(batchCalls) >= 2, "the batch must reach a later invocation before cancellation");
+    console.log(`batch provider: first call ${Math.round(firstBatchCall - batchStarted)}ms, blocked after ${Math.round(performance.now() - firstBatchCall)}ms`);
     await waitFor(
         () => batchConversationIds.filter(id => Boolean(readRecord(batchHash, id))).length === 1,
         15_000,
         "batch update first Task-owned Record",
     );
-    const callsAtCancellation = readExecCount();
+    const callsAtCancellation = readExecCount(batchCalls);
     const cancelledBatch = textOf(await recordManage!({ action: "cancel", taskId: batchTaskId }));
     assert.match(cancelledBatch, /Record scheduler cancel: (?:cancelling|cancelled)/u);
-    fs.writeFileSync(blockReleaseFile, "release", "utf8");
-    const batchTask = await getRecordSchedulerRuntime().waitForTerminal(batchTaskId, 10);
+    fs.writeFileSync(batchCalls.release, "release", "utf8");
+    const batchTask = await getRecordSchedulerRuntime().waitForTerminal(batchTaskId, Math.ceil(UNKNOWN_OUTCOME_GRACE_MS / 1000) + 10);
     assert.equal(batchTask?.state, "Cancelled", batchTask?.reason);
 
     const writtenBatchRecords = batchConversationIds.filter(id => Boolean(readRecord(batchHash, id)));
     assert.equal(writtenBatchRecords.length, 0, "batch_update cancel should conditionally compensate Task-owned Records");
-    assert.equal(readExecCount(), callsAtCancellation, "batch_update cancel should let in-flight calls finish without starting later conversations");
+    assert.equal(readExecCount(batchCalls), callsAtCancellation, "batch_update cancel should let in-flight calls finish without starting later conversations");
 
+    console.log(`batch cancellation: state=${batchTask.state}, failed=${batchTask.units?.failed ?? 0}, invocations=${callsAtCancellation}, remainingRecords=${writtenBatchRecords.length}`);
     console.log("✅ cancel-record tests passed");
 } finally {
-    fs.writeFileSync(blockReleaseFile, "release", "utf8");
+    fs.writeFileSync(singleCalls.release, "release", "utf8");
+    fs.writeFileSync(batchCalls.release, "release", "utf8");
     fs.rmSync(tempRoot, { recursive: true, force: true });
 }
