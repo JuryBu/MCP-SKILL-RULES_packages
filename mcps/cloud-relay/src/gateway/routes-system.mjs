@@ -13,7 +13,8 @@ import {
   sanitizeProfileSyncPayload,
   validateProfileSyncPayload,
 } from "../catlink-rpc.mjs";
-import { safeDecodeURIComponent } from "./http-utils.mjs";
+import { buildProfileSyncWsData, safeDecodeURIComponent } from "./http-utils.mjs";
+import { handleProfileStickerRoutes } from "./profile-stickers.mjs";
 
 const LOCAL_ONLY_ADMIN_PATHS = new Set([
   "/api/v1/nodes/add",
@@ -35,6 +36,7 @@ const LOCAL_ONLY_ADMIN_PATHS = new Set([
 export async function handleSystemAndSyncRoutes({
   upperMethod,
   pathname,
+  getParam,
   body,
   isLocalHttp,
   pool,
@@ -44,6 +46,82 @@ export async function handleSystemAndSyncRoutes({
   bundleWorkDir,
   broadcastWs,
 }) {
+  const commitOwnerProfile = ({
+    profileObj,
+    updatedAtMs,
+    forceReplace = true,
+    allowDestructiveWipe = false,
+    allowedEmptyCategories = [],
+  }) => {
+    const cleanProfile = sanitizeProfileSyncPayload(profileObj);
+    validateProfileSyncPayload(cleanProfile);
+    const safeAllowedEmpty = Array.isArray(allowedEmptyCategories)
+      ? allowedEmptyCategories.filter((x) => x === "custom_stickers")
+      : [];
+    const saved = pool.saveOwnerProfileSync({
+      profile: cleanProfile,
+      updatedAtMs,
+      forceReplace,
+      allowDestructiveWipe,
+      allowedEmptyCategories: safeAllowedEmpty,
+      validateMerged: validateProfileSyncPayload,
+    });
+    const responseData = {
+      applied: saved.applied,
+      sync_version: Number(saved.current.version ?? 0),
+      updated_at_ms: Number(saved.current.updated_at_ms ?? 0),
+      profile: saved.current.profile,
+    };
+    if (saved.applied) {
+      broadcastWs(
+        {
+          type: "profile_sync",
+          data: buildProfileSyncWsData(responseData.profile, {
+            syncVersion: responseData.sync_version,
+            updatedAtMs: responseData.updated_at_ms,
+          }),
+        },
+        null
+      );
+      if (ownerSyncEntity && pool.getAuthenticatedNodeIds().length > 0) {
+        const proofPayload =
+          safeAllowedEmpty.length > 0
+            ? { profile: responseData.profile, replace: true, allowed_empty_categories: safeAllowedEmpty }
+            : { profile: responseData.profile, replace: true };
+        const syncProofV2 = computeSyncProofV2(
+          authToken,
+          CATLINK_OP_PROFILE_SYNC,
+          "profile",
+          String(responseData.updated_at_ms),
+          proofPayload
+        );
+        void pool
+          .sendMessage({
+            targetEntity: ownerSyncEntity,
+            originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+            dedupeKey: `profile-sync:${responseData.updated_at_ms}:${responseData.sync_version}`,
+            fanoutAllNodes: true,
+            timeoutMs: 12_000,
+            payload: {
+              op: CATLINK_OP_PROFILE_SYNC,
+              source: pool.peerId,
+              recipients: [ownerSyncEntity],
+              body: JSON.stringify(responseData.profile),
+              meta: {
+                version: responseData.sync_version,
+                updated_at_ms: responseData.updated_at_ms,
+                replace: true,
+                ...(safeAllowedEmpty.length > 0 ? { allowed_empty_categories: safeAllowedEmpty } : {}),
+                sync_proof: syncProofV2,
+                sync_proof_v2: syncProofV2,
+              },
+            },
+          })
+          .catch(() => {});
+      }
+    }
+    return responseData;
+  };
   if (upperMethod === "GET" && pathname === "/api/v1/status") {
     return { status: 200, body: { ok: true, data: pool.getPoolStatus() } };
   }
@@ -103,70 +181,29 @@ export async function handleSystemAndSyncRoutes({
       typeof payload.profile === "object" &&
       !Array.isArray(payload.profile) &&
       payload.version !== 2;
-    const profileObj = sanitizeProfileSyncPayload(isWrapped ? payload.profile : payload);
+    const rawProfileObj = isWrapped ? payload.profile : payload;
     const forceReplace = isWrapped ? Boolean(payload.replace) : true;
-    const updatedAtMs = Number(payload.updated_at_ms ?? profileObj?.updated_at_ms ?? Date.now()) || Date.now();
-    validateProfileSyncPayload(profileObj);
-
-    const saved = pool.saveOwnerProfileSync({
-      profile: profileObj,
+    const updatedAtMs = Number(payload.updated_at_ms ?? rawProfileObj?.updated_at_ms ?? Date.now()) || Date.now();
+    const responseData = commitOwnerProfile({
+      profileObj: rawProfileObj,
       updatedAtMs,
       forceReplace,
       allowDestructiveWipe: payload?.confirm_wipe === true,
-      validateMerged: validateProfileSyncPayload,
     });
-    const responseData = {
-      applied: saved.applied,
-      sync_version: Number(saved.current.version ?? 0),
-      updated_at_ms: Number(saved.current.updated_at_ms ?? 0),
-      profile: saved.current.profile,
-    };
-    if (saved.applied) {
-      broadcastWs(
-        {
-          type: "profile_sync",
-          data: {
-            ...responseData.profile,
-            sync_version: responseData.sync_version,
-            updated_at_ms: responseData.updated_at_ms,
-            profile: responseData.profile,
-          },
-        },
-        null
-      );
-      if (ownerSyncEntity && pool.getAuthenticatedNodeIds().length > 0) {
-        const syncProofV2 = computeSyncProofV2(
-          authToken,
-          CATLINK_OP_PROFILE_SYNC,
-          "profile",
-          String(responseData.updated_at_ms),
-          { profile: responseData.profile, replace: true }
-        );
-        void pool
-          .sendMessage({
-            targetEntity: ownerSyncEntity,
-            originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
-            dedupeKey: `profile-sync:${responseData.updated_at_ms}:${responseData.sync_version}`,
-            fanoutAllNodes: true,
-            payload: {
-              op: CATLINK_OP_PROFILE_SYNC,
-              source: pool.peerId,
-              recipients: [ownerSyncEntity],
-              body: JSON.stringify(responseData.profile),
-              meta: {
-                version: responseData.sync_version,
-                updated_at_ms: responseData.updated_at_ms,
-                replace: true,
-                sync_proof: syncProofV2,
-                sync_proof_v2: syncProofV2,
-              },
-            },
-          })
-          .catch(() => {});
-      }
-    }
     return { status: 200, body: { ok: true, data: responseData } };
   }
+
+  const stickerRes = await handleProfileStickerRoutes({
+    upperMethod,
+    pathname,
+    getParam,
+    body,
+    isLocalHttp,
+    pool,
+    bundleWorkDir,
+    commitOwnerProfile,
+  });
+  if (stickerRes) return stickerRes;
 
   if (upperMethod === "GET" && pathname === "/api/v1/conversations/state") {
     return { status: 200, body: { ok: true, data: { prefs: pool.listConversationPrefs() } } };

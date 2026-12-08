@@ -1169,12 +1169,18 @@ export class CloudRelayPool extends EventEmitter {
       }
     };
 
+    const cipherBytes = typeof envelope.ciphertext_b64 === "string" ? envelope.ciphertext_b64.length : 0;
+    const effectiveTimeoutMs =
+      cipherBytes > 64 * 1024
+        ? Math.max(timeoutMs, Math.min(20_000, 1_500 + Math.ceil(cipherBytes / (128 * 1024)) * 1_500))
+        : timeoutMs;
+
     const sendOne = async (candidate) => {
       signal?.throwIfAborted();
       candidate.entry.lastSelectedAtMs = Date.now();
       try {
         // Always reuse identical msg_id & dedupe_key across failover / fanout attempts.
-        const ack = await candidate.conn.sendEnvelope(envelope, { timeoutMs, signal });
+        const ack = await candidate.conn.sendEnvelope(envelope, { timeoutMs: effectiveTimeoutMs, signal });
         candidate.entry.successCount += 1;
         candidate.entry.failures = Math.max(0, candidate.entry.failures - 1);
         recordCloudStored(candidate, ack);

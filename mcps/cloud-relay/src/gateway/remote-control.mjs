@@ -7,6 +7,7 @@ import {
   CATLINK_OP_REMOTE_CLIPBOARD,
   CATLINK_OP_REMOTE_SIGNAL,
   computeSyncProofV2,
+  mapGatewayErrorToStatus,
 } from "../catlink-rpc.mjs";
 import { streamFileWithRange, truncateUtf8Bytes, writeJson } from "./http-utils.mjs";
 import {
@@ -173,6 +174,8 @@ export class CatLinkRemoteControl {
         apolloPorts: cfg.apollo_ports,
         managedStartCmd: cfg.managed_start_cmd,
         managedStopCmd: cfg.managed_stop_cmd,
+        apolloServiceName: cfg.apollo_service_name,
+        preferWindowsService: cfg.prefer_windows_service,
         startupWaitMs: cfg.startup_wait_ms,
         ffmpegPath: cfg.ffmpeg_path,
         lanIpsProvider: lanIpsProvider ?? cfg.lan_ips_provider,
@@ -711,6 +714,8 @@ export class CatLinkRemoteControl {
       apollo_installed: apollo.installed,
       apollo_running: apollo.running,
       apollo_ports: apollo.ports,
+      uac_service_installed: Boolean(caps.uac_service_installed),
+      sudovda_installed: Boolean(caps.sudovda_installed),
       gpus: caps.gpus,
       gpu_encoders: caps.gpu_encoders,
       displays: caps.displays,
@@ -1065,6 +1070,8 @@ export class CatLinkRemoteControl {
 
     this.#preparingCount += 1;
     let launchedByThisCall = false;
+    let sessionCreated = false;
+    let apolloFailedToReady = false;
     try {
       this.#warmupToken += 1;
       this.#warmupCancelled = false;
@@ -1094,12 +1101,13 @@ export class CatLinkRemoteControl {
           },
         };
       }
-      if (!apollo.running) {
+      if (!apollo.running || apollo.web_ready === false) {
+        apolloFailedToReady = true;
         return {
           status: 503,
           body: {
             ok: false,
-            error_code: "APOLLO_START_FAILED",
+            error_code: apollo.error_code || "APOLLO_START_FAILED",
             error_message: "Failed to wake Apollo within startup timeout",
             data: { apollo },
           },
@@ -1171,6 +1179,7 @@ export class CatLinkRemoteControl {
         tunnel_exited_at_ms: null,
       };
       this.#sessions.set(sessionId, sessionObj);
+      sessionCreated = true;
 
       // Seed host clipboard baseline asynchronously so PowerShell cold-start (~1.2s) never blocks /prepare
       void this.#seedClipboardBaselineAsync(nowMs);
@@ -1227,13 +1236,139 @@ export class CatLinkRemoteControl {
         null
       );
       return { status: 200, body: { ok: true, data: responseData } };
-    } catch (err) {
-      if (launchedByThisCall && this.#sessions.size === 0 && !this.#closed) {
-        this.#scheduleIdleShutdown(this.#defaultIdleShutdownSec);
-      }
-      throw err;
     } finally {
       this.#preparingCount = Math.max(0, this.#preparingCount - 1);
+      if (!sessionCreated && launchedByThisCall && this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#closed) {
+        this.#scheduleIdleShutdown(apolloFailedToReady ? 0 : this.#defaultIdleShutdownSec);
+      }
+    }
+  }
+
+  async handlePair({ body }) {
+    if (this.#closed) {
+      return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+    }
+    if (!this.#checkRateLimit("pair", 12, 10_000)) {
+      return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote pairing requests" } };
+    }
+
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    const cleanPin = String(payload.pin ?? "").trim();
+    if (!/^\d{4}$/.test(cleanPin)) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "PIN_INVALID", error_message: "Apollo pairing PIN must be exactly 4 digits" },
+      };
+    }
+    const targetDevice = String(payload.device_id ?? payload.host_id ?? "").trim() || this.#deviceId;
+    if (!this.#matchesLocalDevice(targetDevice)) {
+      const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
+      if (remotePeer && !payload._proxied) {
+        return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+          method: "POST",
+          path: "/api/v1/remote/pair",
+          body: { ...payload, pin: cleanPin, _proxied: true },
+          timeoutMs: 25_000,
+        });
+      }
+      return {
+        status: 404,
+        body: {
+          ok: false,
+          error_code: "DEVICE_NOT_FOUND",
+          error_message: `Unknown remote device: ${sanitizeShortToken(targetDevice, 64)}`,
+        },
+      };
+    }
+
+    const clientName =
+      String(payload.client_name ?? "CatLink-Desktop")
+        .replace(/[\u0000-\u001f\u007f]/g, "")
+        .trim()
+        .slice(0, 64) || "CatLink-Desktop";
+
+    this.#preparingCount += 1;
+    let launchedByThisCall = false;
+    let apolloFailedToReady = false;
+    try {
+      this.#cancelIdleShutdown();
+      const apollo = await this.#runLifecycleSerialized(async () => {
+        if (this.#closed) return { installed: false, running: false, error_code: "GATEWAY_CLOSED" };
+        this.#cancelIdleShutdown();
+        return await this.#hostAdapter.ensureApolloRunning({ displayMode: "primary" });
+      });
+      if (this.#closed || apollo.error_code === "GATEWAY_CLOSED") {
+        return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+      }
+      launchedByThisCall = Boolean(apollo.launched);
+      if (apollo.error_code === "APOLLO_NOT_INSTALLED") {
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            error_code: "APOLLO_NOT_INSTALLED",
+            error_message: "Managed portable Apollo is not installed yet on this host",
+            data: { apollo },
+          },
+        };
+      }
+      if (!apollo.running || apollo.web_ready === false) {
+        apolloFailedToReady = true;
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            error_code: apollo.error_code || "APOLLO_START_FAILED",
+            error_message: "Failed to wake Apollo within startup timeout",
+            data: { apollo },
+          },
+        };
+      }
+
+      let pairRes;
+      try {
+        pairRes = await this.#hostAdapter.pairApolloPin({ pin: cleanPin, clientName });
+      } catch (err) {
+        return {
+          status: mapGatewayErrorToStatus(err),
+          body: {
+            ok: false,
+            error_code: err?.code || "APOLLO_API_UNREACHABLE",
+            error_message: err?.message || "Failed to submit PIN to Apollo loopback API",
+          },
+        };
+      }
+
+      if (pairRes?.accepted) {
+        // Cancel an expiring short warmup timer so newly paired client gets a clean full idle window to connect
+        this.#cancelWarmupTimer();
+      }
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            device_id: this.#deviceId,
+            paired: Boolean(pairRes?.accepted),
+            auto_paired: Boolean(pairRes?.accepted),
+            status_code: pairRes?.status_code ?? 200,
+            message: pairRes?.message ?? (pairRes?.accepted ? "paired" : "rejected"),
+          },
+        },
+      };
+    } finally {
+      this.#preparingCount = Math.max(0, this.#preparingCount - 1);
+      // Never leave Apollo burning VRAM if startup failed or no streaming session follows /pair
+      if (apolloFailedToReady && launchedByThisCall && this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#warmupTimer && !this.#closed) {
+        this.#scheduleIdleShutdown(0);
+      } else if (this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#warmupTimer && !this.#closed) {
+        const shouldStop =
+          launchedByThisCall || (await this.#hostAdapter.getApolloStatus().catch(() => ({ running: false }))).running;
+        if (shouldStop && this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#warmupTimer && !this.#closed) {
+          this.#scheduleIdleShutdown(this.#defaultIdleShutdownSec);
+        }
+      }
     }
   }
 

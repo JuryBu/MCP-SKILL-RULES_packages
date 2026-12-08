@@ -228,7 +228,12 @@ export class RemoteHostAdapter {
   #apolloPorts;
   #managedStartCmd;
   #managedStopCmd;
+  #apolloServiceName;
+  #preferWindowsService;
+  #serviceController;
+  #startedViaService = false;
   #startupWaitMs;
+  #serviceStopWaitMs;
   #ffmpegPath;
   #lanIpsProvider;
 
@@ -314,7 +319,13 @@ export class RemoteHostAdapter {
       Array.isArray(options.managedStopCmd) && options.managedStopCmd.length > 0
         ? options.managedStopCmd.map(String)
         : null;
+    const rawSvcName = String(options.apolloServiceName ?? managed?.service_name ?? "ApolloService").trim();
+    this.#apolloServiceName = /^[A-Za-z0-9._-]{1,64}$/.test(rawSvcName) ? rawSvcName : "ApolloService";
+    this.#preferWindowsService = options.preferWindowsService !== false;
+    this.#serviceController =
+      options.serviceController && typeof options.serviceController === "object" ? options.serviceController : null;
     this.#startupWaitMs = clampedFiniteInt(options.startupWaitMs, 20_000, 1_000, 30_000);
+    this.#serviceStopWaitMs = clampedFiniteInt(options.serviceStopWaitMs, 22_000, 500, 30_000);
     this.#ffmpegPath = options.ffmpegPath
       ? String(options.ffmpegPath)
       : RemoteHostAdapter.#resolveDefaultFfmpegPath({ apolloDir: this.#apolloDir, workDir: this.#workDir });
@@ -366,20 +377,50 @@ export class RemoteHostAdapter {
     if (allowForce) this.#lastForceRefreshAtMs = now;
     this.#inflightCapProbe = (async () => {
       try {
-        const result =
-          process.platform === "win32"
-            ? await this.#probeWindowsHardware()
-            : {
-                ok: true,
-                caps: {
-                  hostname: os.hostname(),
-                  os: `${os.platform()} ${os.release()}`,
-                  displays: [],
-                  gpus: [],
-                  gpu_encoders: [],
-                  wallpaper_path: null,
-                },
-              };
+        let result;
+        if (this.#serviceController && typeof this.#serviceController.getCapabilities === "function") {
+          const override = await this.#serviceController.getCapabilities();
+          const base =
+            process.platform === "win32"
+              ? await this.#probeWindowsHardware()
+              : {
+                  ok: true,
+                  caps: {
+                    hostname: os.hostname(),
+                    os: `${os.platform()} ${os.release()}`,
+                    displays: [],
+                    gpus: [],
+                    gpu_encoders: [],
+                    wallpaper_path: null,
+                    uac_service_installed: false,
+                    sudovda_installed: false,
+                  },
+                };
+          result = {
+            ok: true,
+            caps: {
+              ...base.caps,
+              ...(override && typeof override === "object" ? override : {}),
+            },
+          };
+        } else {
+          result =
+            process.platform === "win32"
+              ? await this.#probeWindowsHardware()
+              : {
+                  ok: true,
+                  caps: {
+                    hostname: os.hostname(),
+                    os: `${os.platform()} ${os.release()}`,
+                    displays: [],
+                    gpus: [],
+                    gpu_encoders: [],
+                    wallpaper_path: null,
+                    uac_service_installed: false,
+                    sudovda_installed: false,
+                  },
+                };
+        }
         if (result.ok) {
           this.#capCache = result.caps;
           this.#capCacheAtMs = Date.now();
@@ -454,20 +495,64 @@ public class CatLinkDisplayProbe {
 }
 "@
 $displays = [CatLinkDisplayProbe]::ListDisplays()
-$gpus = @(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' | Where-Object { $_.DriverDesc } | ForEach-Object { [string]$_.DriverDesc })
+$gpuProps = @(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*')
+$gpus = @($gpuProps | Where-Object { $_.DriverDesc } | ForEach-Object { [string]$_.DriverDesc })
+$sudovda = [bool]($gpuProps | Where-Object { ([string]$_.DriverDesc -match 'sudovda|sudomaker') -or ([string]$_.MatchingDeviceId -match 'sudovda|sudomaker') } | Select-Object -First 1)
+$svcName = $env:CATLINK_APOLLO_SERVICE_NAME
+$apolloRoot = [string]$env:CATLINK_APOLLO_DIR
+$uacSvc = $false
+if ($svcName -and $apolloRoot) {
+  $svcKey = Get-ItemProperty -Path ("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\" + $svcName) -ErrorAction SilentlyContinue
+  if ($null -ne $svcKey -and ([int]$svcKey.Start -eq 3)) {
+    $imgClean = ([string]$svcKey.ImagePath -replace '"', '').Trim().ToLower()
+    $rootPrefix = ($apolloRoot.TrimEnd('\\') + '\\').ToLower()
+    if ($imgClean.StartsWith($rootPrefix) -and ($imgClean -match 'sunshinesvc')) {
+      $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+      $isAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+      if ($isAdmin) {
+        $uacSvc = $true
+      } else {
+        $curSid = $id.User.Value
+        $sddl = ((& sc.exe sdshow $svcName 2>$null) -join '').Trim()
+        if ($sddl.StartsWith('D:')) {
+          $sIdx = $sddl.IndexOf('S:')
+          $dPart = if ($sIdx -ge 0) { $sddl.Substring(0, $sIdx) } else { $sddl }
+          $escSid = [regex]::Escape($curSid)
+          foreach ($m in [regex]::Matches($dPart, "\\(A;[^;]*;([^;]*);;;$escSid\\)")) {
+            $rights = $m.Groups[1].Value
+            if (($rights -match 'GA|FA') -or (($rights -match 'RP') -and ($rights -match 'WP'))) {
+              $uacSvc = $true
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+}
 $wp = (Get-ItemProperty -Path 'HKCU:\\Control Panel\\Desktop' -Name WallPaper).WallPaper
 if (-not $wp -or -not (Test-Path -LiteralPath $wp)) {
   $tc = Join-Path $env:APPDATA 'Microsoft\\Windows\\Themes\\TranscodedWallpaper'
   if (Test-Path -LiteralPath $tc) { $wp = $tc } else { $wp = $null }
 }
-@{ displays = @($displays); gpus = @($gpus); wallpaper_path = $wp } | ConvertTo-Json -Depth 4 -Compress
+@{ displays = @($displays); gpus = @($gpus); wallpaper_path = $wp; uac_service_installed = $uacSvc; sudovda_installed = $sudovda } | ConvertTo-Json -Depth 4 -Compress
 `.trim();
 
     try {
       const { stdout } = await execFileAsync(
         "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
-        { encoding: "utf8", timeout: 5_000, maxBuffer: 512 * 1024, windowsHide: true }
+        {
+          encoding: "utf8",
+          timeout: 5_000,
+          maxBuffer: 512 * 1024,
+          windowsHide: true,
+          env: {
+            ...process.env,
+            CATLINK_APOLLO_SERVICE_NAME: this.#preferWindowsService ? this.#apolloServiceName : "",
+            CATLINK_APOLLO_DIR: path.resolve(this.#apolloDir),
+          },
+        }
       );
       const parsed = JSON.parse(String(stdout ?? "").replace(/^\uFEFF/, "").trim() || "{}");
       const gpus = Array.isArray(parsed.gpus) ? parsed.gpus : [];
@@ -480,6 +565,8 @@ if (-not $wp -or -not (Test-Path -LiteralPath $wp)) {
           gpus,
           gpu_encoders: inferGpuEncoders(gpus),
           wallpaper_path: typeof parsed.wallpaper_path === "string" && parsed.wallpaper_path ? parsed.wallpaper_path : null,
+          uac_service_installed: Boolean(parsed.uac_service_installed),
+          sudovda_installed: Boolean(parsed.sudovda_installed),
         },
       };
     } catch {
@@ -492,6 +579,8 @@ if (-not $wp -or -not (Test-Path -LiteralPath $wp)) {
           gpus: [],
           gpu_encoders: [],
           wallpaper_path: null,
+          uac_service_installed: false,
+          sudovda_installed: false,
         },
       };
     }
@@ -1096,12 +1185,147 @@ while ($true) {
     }
   }
 
+  async #queryWindowsServiceState() {
+    if (!this.#preferWindowsService || !this.#apolloServiceName) {
+      return { installed: false, state: "DISABLED" };
+    }
+    if (this.#serviceController && typeof this.#serviceController.queryState === "function") {
+      try {
+        const res = await this.#serviceController.queryState(this.#apolloServiceName);
+        if (typeof res === "string") {
+          const upper = res.toUpperCase();
+          return { installed: upper !== "NOT_INSTALLED" && upper !== "DISABLED", state: upper };
+        }
+        if (res && typeof res === "object") {
+          return {
+            installed: Boolean(res.installed),
+            state: String(res.state ?? (res.installed ? "UNKNOWN" : "NOT_INSTALLED")).toUpperCase(),
+          };
+        }
+      } catch {
+        return { installed: false, state: "ERROR" };
+      }
+    }
+    if (process.platform !== "win32") return { installed: false, state: "UNSUPPORTED" };
+    try {
+      const { stdout } = await execFileAsync("sc.exe", ["query", this.#apolloServiceName], {
+        encoding: "utf8",
+        timeout: 3_000,
+        windowsHide: true,
+      });
+      const text = String(stdout ?? "");
+      if (/\b4\s+RUNNING\b/i.test(text)) return { installed: true, state: "RUNNING" };
+      if (/\b2\s+START_PENDING\b/i.test(text)) return { installed: true, state: "START_PENDING" };
+      if (/\b3\s+STOP_PENDING\b/i.test(text)) return { installed: true, state: "STOP_PENDING" };
+      if (/\b1\s+STOPPED\b/i.test(text)) return { installed: true, state: "STOPPED" };
+      return { installed: true, state: "UNKNOWN" };
+    } catch (err) {
+      const out = `${err?.stdout ?? ""} ${err?.stderr ?? ""} ${err?.message ?? ""}`;
+      if (/\b1060\b/.test(out)) return { installed: false, state: "NOT_INSTALLED" };
+      return { installed: false, state: "ERROR" };
+    }
+  }
+
+  async #startWindowsService() {
+    if (this.#serviceController && typeof this.#serviceController.start === "function") {
+      try {
+        const res = await this.#serviceController.start(this.#apolloServiceName);
+        if (res && typeof res === "object") {
+          return { ok: res.ok !== false, ...res };
+        }
+        return { ok: res !== false };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    }
+    if (process.platform !== "win32") return { ok: false, error: "unsupported" };
+    try {
+      await execFileAsync("sc.exe", ["start", this.#apolloServiceName], {
+        encoding: "utf8",
+        timeout: 6_000,
+        windowsHide: true,
+      });
+      return { ok: true };
+    } catch (err) {
+      const out = `${err?.stdout ?? ""} ${err?.stderr ?? ""} ${err?.message ?? ""}`;
+      // 1056 = An instance of the service is already running (Windows SCM ALSO returns 1056 for STOP_PENDING!)
+      if (/\b1056\b/.test(out)) {
+        const cur = await this.#queryWindowsServiceState();
+        if (cur.state === "RUNNING" || cur.state === "START_PENDING") {
+          return { ok: true, alreadyRunning: true };
+        }
+        if (cur.state === "STOP_PENDING") {
+          return { ok: false, stopPending: true, error: "1056_stop_pending" };
+        }
+      }
+      return { ok: false, error: out.slice(0, 160) };
+    }
+  }
+
+  async #stopWindowsService() {
+    if (this.#serviceController && typeof this.#serviceController.stop === "function") {
+      try {
+        const res = await this.#serviceController.stop(this.#apolloServiceName);
+        if (res && typeof res === "object") {
+          return { ok: res.ok !== false, ...res };
+        }
+        return { ok: res !== false };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    }
+    if (process.platform !== "win32") return { ok: false, error: "unsupported" };
+    try {
+      await execFileAsync("sc.exe", ["stop", this.#apolloServiceName], {
+        encoding: "utf8",
+        timeout: 6_000,
+        windowsHide: true,
+      });
+      return { ok: true };
+    } catch (err) {
+      const out = `${err?.stdout ?? ""} ${err?.stderr ?? ""} ${err?.message ?? ""}`;
+      // 1062 = Service has not been started
+      if (/\b1062\b/.test(out)) return { ok: true, alreadyStopped: true };
+      // 1061 = Service cannot accept control messages (typically already in STOP_PENDING)
+      if (/\b1061\b/.test(out)) {
+        const cur = await this.#queryWindowsServiceState();
+        if (cur.state === "STOP_PENDING") return { ok: true, alreadyStopping: true };
+        if (cur.state === "STOPPED" || !cur.installed) return { ok: true, alreadyStopped: true };
+      }
+      return { ok: false, error: out.slice(0, 160) };
+    }
+  }
+
+  async #waitForApolloStopped({ checkService = false, timeoutMs = 8_000 } = {}) {
+    const deadline = Date.now() + Math.max(500, timeoutMs);
+    while (Date.now() < deadline) {
+      const [st, svc] = await Promise.all([
+        this.getApolloStatus(),
+        checkService ? this.#queryWindowsServiceState() : Promise.resolve({ installed: false, state: "STOPPED" }),
+      ]);
+      const svcDown = !checkService || !svc.installed || svc.state === "STOPPED";
+      if (!st.running && svcDown) {
+        return { stopped: true, service_state: svc.state };
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    const [finalSt, finalSvc] = await Promise.all([
+      this.getApolloStatus(),
+      checkService ? this.#queryWindowsServiceState() : Promise.resolve({ installed: false, state: "STOPPED" }),
+    ]);
+    const svcDown = !checkService || !finalSvc.installed || finalSvc.state === "STOPPED";
+    return { stopped: !finalSt.running && svcDown, service_state: finalSvc.state, timed_out: true };
+  }
+
   async ensureApolloRunning({ displayMode = "primary", width = null, height = null, fps = null } = {}) {
     if (this.#inflightApolloStart) {
       return await this.#inflightApolloStart;
     }
     this.#inflightApolloStart = (async () => {
       try {
+        if (this.#inflightApolloStop) {
+          await this.#inflightApolloStop.catch(() => {});
+        }
         const before = await this.getApolloStatus();
         if (before.http_ready && before.web_ready) {
           return { ...before, launched: false };
@@ -1131,14 +1355,51 @@ while ($true) {
             child.once("error", (err) => { spawnErr = err; });
             child.unref();
           } else {
-            const child = spawn(this.#apolloExe, this.#apolloArgs, {
-              cwd: path.dirname(this.#apolloExe),
-              detached: true,
-              stdio: "ignore",
-              windowsHide: true,
-            });
-            child.once("error", (err) => { spawnErr = err; });
-            child.unref();
+            let launchedViaService = false;
+            let serviceStillStopping = false;
+            let svcState = await this.#queryWindowsServiceState();
+            if (svcState.installed) {
+              if (svcState.state === "STOP_PENDING") {
+                const stopBudget = Math.min(this.#serviceStopWaitMs, Math.max(4_000, Math.min(12_000, this.#startupWaitMs)));
+                await this.#waitForApolloStopped({ checkService: true, timeoutMs: stopBudget });
+                svcState = await this.#queryWindowsServiceState();
+              }
+              if (svcState.state === "RUNNING" || svcState.state === "START_PENDING") {
+                launchedViaService = true;
+                this.#startedViaService = true;
+              } else if (svcState.state === "STOP_PENDING") {
+                serviceStillStopping = true;
+              } else {
+                let startRes = await this.#startWindowsService();
+                if (!startRes.ok && startRes.stopPending) {
+                  const retryBudget = Math.min(this.#serviceStopWaitMs, Math.max(4_000, Math.min(10_000, this.#startupWaitMs)));
+                  const waited = await this.#waitForApolloStopped({ checkService: true, timeoutMs: retryBudget });
+                  if (waited.stopped) {
+                    startRes = await this.#startWindowsService();
+                  } else {
+                    serviceStillStopping = true;
+                  }
+                }
+                if (startRes.ok) {
+                  launchedViaService = true;
+                  this.#startedViaService = true;
+                }
+              }
+            }
+            if (serviceStillStopping) {
+              return { ...before, running: false, launched: false, error_code: "APOLLO_STOP_PENDING" };
+            }
+            if (!launchedViaService) {
+              this.#startedViaService = false;
+              const child = spawn(this.#apolloExe, this.#apolloArgs, {
+                cwd: path.dirname(this.#apolloExe),
+                detached: true,
+                stdio: "ignore",
+                windowsHide: true,
+              });
+              child.once("error", (err) => { spawnErr = err; });
+              child.unref();
+            }
           }
         }
 
@@ -1201,6 +1462,9 @@ while ($true) {
     }
     this.#inflightApolloStop = (async () => {
       try {
+        if (this.#inflightApolloStart) {
+          await this.#inflightApolloStart.catch(() => {});
+        }
         if (this.#managedStopCmd) {
           const [cmd, ...args] = this.#managedStopCmd;
           try {
@@ -1209,16 +1473,71 @@ while ($true) {
               timeout: 8_000,
               windowsHide: true,
             });
+            const svcCheck = await this.#queryWindowsServiceState();
+            const confirm = await this.#waitForApolloStopped({
+              checkService: svcCheck.installed,
+              timeoutMs: 6_000,
+            });
             this.#apolloCookie = "";
-            return { stopped: true, via: "managed_script" };
+            this.#startedViaService = false;
+            return {
+              stopped: confirm.stopped,
+              via: "managed_script",
+              ...(confirm.timed_out ? { timed_out: true } : {}),
+            };
           } catch {
             return { stopped: false, via: "managed_script" };
+          }
+        }
+
+        const svcBefore = await this.#queryWindowsServiceState();
+        const svcActive =
+          svcBefore.installed &&
+          (svcBefore.state === "RUNNING" || svcBefore.state === "START_PENDING" || svcBefore.state === "STOP_PENDING");
+        if (svcActive || (this.#startedViaService && svcBefore.installed)) {
+          let stopDispatched = svcBefore.state === "STOP_PENDING";
+          if (!stopDispatched) {
+            const stopSvcRes = await this.#stopWindowsService();
+            stopDispatched = Boolean(stopSvcRes.ok);
+          }
+          if (stopDispatched) {
+            const confirm = await this.#waitForApolloStopped({
+              checkService: true,
+              timeoutMs: this.#serviceStopWaitMs,
+            });
+            if (confirm.stopped) {
+              this.#apolloCookie = "";
+              this.#startedViaService = false;
+              return { stopped: true, via: "windows_service", service_state: confirm.service_state };
+            }
+            if (
+              confirm.service_state === "RUNNING" ||
+              confirm.service_state === "START_PENDING" ||
+              confirm.service_state === "STOP_PENDING"
+            ) {
+              // Never fall through to unprivileged Stop-Process on a live SYSTEM service (Access Denied)
+              this.#startedViaService = true;
+              return {
+                stopped: false,
+                via: "windows_service",
+                service_state: confirm.service_state,
+                timed_out: Boolean(confirm.timed_out),
+              };
+            }
+          } else if (svcActive) {
+            // Do not falsely clear service ownership when sc stop could not be delivered to an active service
+            return {
+              stopped: false,
+              via: "windows_service",
+              service_state: svcBefore.state,
+            };
           }
         }
 
         const stBefore = await this.getApolloStatus();
         if (!stBefore.running) {
           this.#apolloCookie = "";
+          this.#startedViaService = false;
           return { stopped: false, via: "already_stopped" };
         }
 

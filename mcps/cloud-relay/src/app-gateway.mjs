@@ -721,6 +721,9 @@ export class LocalAppGateway {
     if (upperMethod === "POST" && pathname === "/api/v1/remote/session/stop") {
       return await this.#remoteControl.handleSessionStop({ body });
     }
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/pair") {
+      return await this.#remoteControl.handlePair({ body });
+    }
     if (upperMethod === "GET" && pathname === "/api/v1/remote/clipboard") {
       return await this.#remoteControl.handleGetClipboard({ getParam });
     }
@@ -756,6 +759,7 @@ export class LocalAppGateway {
     const sysRouteRes = await handleSystemAndSyncRoutes({
       upperMethod,
       pathname,
+      getParam,
       body,
       isLocalHttp,
       pool: this.#pool,
@@ -792,7 +796,7 @@ export class LocalAppGateway {
         "Access-Control-Allow-Headers",
         "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, Range"
       );
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     }
     if (method === "OPTIONS") {
       res.writeHead(204);
@@ -890,7 +894,7 @@ export class LocalAppGateway {
 
     // Standard JSON API endpoints
     const token = extractBearerToken(req, urlObj, { allowQueryToken: false });
-    const body = method === "POST" || method === "PUT" ? await readJsonBody(req) : null;
+    const body = method === "POST" || method === "PUT" || method === "PATCH" ? await readJsonBody(req) : null;
     const result = await this.dispatchInternal({
       method,
       path: pathname,

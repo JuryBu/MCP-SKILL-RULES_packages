@@ -9,8 +9,31 @@ import { normalizeMetadataHost } from "../catlink-metadata-bridge.mjs";
 export const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 export const TRANSFER_ENTITY_ID = "owner:transfer";
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
-const MAX_WS_FRAME_BYTES = 2 * 1024 * 1024;
-export const MAX_WS_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES = 4 * 1024 * 1024;
+export const MAX_WS_BACKPRESSURE_BYTES = 8 * 1024 * 1024;
+const MAX_WS_DUAL_PROFILE_BYTES = 512 * 1024;
+
+/**
+ * Builds WS `profile_sync` payload. Keeps dual flat+nested compatibility for <=512 KiB profiles,
+ * and avoids doubling frame size (>2 MiB) for large sticker-rich profiles up to 1 MiB.
+ */
+export function buildProfileSyncWsData(profile, { syncVersion = 0, updatedAtMs = 0 } = {}) {
+  const safeProfile = profile && typeof profile === "object" && !Array.isArray(profile) ? profile : {};
+  const profileBytes = Buffer.byteLength(JSON.stringify(safeProfile), "utf8");
+  if (profileBytes <= MAX_WS_DUAL_PROFILE_BYTES) {
+    return {
+      ...safeProfile,
+      sync_version: Number(syncVersion ?? 0),
+      updated_at_ms: Number(updatedAtMs ?? 0),
+      profile: safeProfile,
+    };
+  }
+  return {
+    sync_version: Number(syncVersion ?? 0),
+    updated_at_ms: Number(updatedAtMs ?? 0),
+    profile: safeProfile,
+  };
+}
 export const DEFAULT_MAX_UPLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB single file
 export const DEFAULT_UPLOAD_CACHE_BUDGET_BYTES = 512 * 1024 * 1024; // 512 MiB chat original media LRU cap
 export const DEFAULT_TRANSFER_BUDGET_BYTES = 512 * 1024 * 1024; // 512 MiB persistent File Transfer Assistant budget

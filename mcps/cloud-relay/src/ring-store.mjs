@@ -15,7 +15,7 @@ const DEFAULT_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
 const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000; // Prevent future-clock LWW lockouts
 const PROFILE_HISTORY_META_KEY = "catlink_owner_profile_history";
 const MAX_PROFILE_HISTORY_ENTRIES = 5;
-const MAX_PROFILE_HISTORY_TOTAL_BYTES = 1024 * 1024; // 1 MiB rolling cap
+const MAX_PROFILE_HISTORY_TOTAL_BYTES = 6 * 1024 * 1024; // 6 MiB rolling cap (preserves 5 full 1 MiB snapshots)
 
 const STRUCTURED_PROFILE_SCHEMA_KEYS = [
   "owner_avatar_data_url",
@@ -119,17 +119,24 @@ function assessProfileRichness(profile) {
   };
 }
 
-function isDestructiveProfileWipe(currentProfile, nextProfile) {
+function isDestructiveProfileWipe(currentProfile, nextProfile, { allowedEmptyCategories = [] } = {}) {
   const cur = assessProfileRichness(currentProfile);
   if (cur.totalCategories === 0) return false;
   const next = assessProfileRichness(nextProfile);
 
+  const allowedSet = new Set(
+    (Array.isArray(allowedEmptyCategories) ? allowedEmptyCategories : []).map((x) =>
+      String(x ?? "").trim() === "custom_stickers" ? "customStickers" : String(x ?? "").trim()
+    )
+  );
   const coreKeys = ["ownerAvatar", "entityAvatars", "entityAliases", "entityNotes", "customStickers", "myContacts"];
   let wipedCoreCategories = 0;
   for (const k of coreKeys) {
+    if (allowedSet.has(k)) continue;
     if (cur.flags[k] && !next.flags[k]) wipedCoreCategories += 1;
   }
-  const wipedAny = wipedCoreCategories + (cur.flags.nonDefaultPinned && !next.flags.nonDefaultPinned ? 1 : 0);
+  const pinnedAllowed = allowedSet.has("nonDefaultPinned");
+  const wipedAny = wipedCoreCategories + (!pinnedAllowed && cur.flags.nonDefaultPinned && !next.flags.nonDefaultPinned ? 1 : 0);
 
   // Case 1: Partial / skeleton payload (e.g. `{ display_name: "staging-check" }`) stripping any populated asset category
   if (!next.hasStructuredSchemaKeys && wipedAny >= 1) {
@@ -1338,6 +1345,7 @@ export class RelayRingStore {
     updatedAtMs = Date.now(),
     forceReplace = false,
     allowDestructiveWipe = false,
+    allowedEmptyCategories = [],
     validateMerged = null,
     nowMs = Date.now(),
   } = {}) {
@@ -1366,7 +1374,7 @@ export class RelayRingStore {
       if (typeof validateMerged === "function") {
         validateMerged(mergedProfile);
       }
-      if (!allowDestructiveWipe && isDestructiveProfileWipe(current.profile, mergedProfile)) {
+      if (!allowDestructiveWipe && isDestructiveProfileWipe(current.profile, mergedProfile, { allowedEmptyCategories })) {
         throw createRelayError(
           "PROFILE_DESTRUCTIVE_WIPE_REJECTED",
           "Refusing destructive profile update that wipes populated owner profile assets without confirm_wipe=true"
@@ -1380,13 +1388,17 @@ export class RelayRingStore {
           archived_at_ms: safeNow,
           profile: current.profile,
         };
-        if (Buffer.byteLength(JSON.stringify(snapshot), "utf8") <= MAX_PROFILE_HISTORY_TOTAL_BYTES) {
+        const snapBytes = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+        if (snapBytes <= MAX_PROFILE_HISTORY_TOTAL_BYTES) {
           history.push(snapshot);
           while (history.length > MAX_PROFILE_HISTORY_ENTRIES) {
             history.shift();
           }
-          while (history.length > 1 && Buffer.byteLength(JSON.stringify(history), "utf8") > MAX_PROFILE_HISTORY_TOTAL_BYTES) {
+          const sizes = history.map((h, i) => (i === history.length - 1 ? snapBytes : Buffer.byteLength(JSON.stringify(h), "utf8")));
+          let totalHistoryBytes = sizes.reduce((a, b) => a + b, 0) + Math.max(2, history.length + 1);
+          while (history.length > 1 && totalHistoryBytes > MAX_PROFILE_HISTORY_TOTAL_BYTES) {
             history.shift();
+            totalHistoryBytes -= sizes.shift() + 1;
           }
           this.setMetaJson(PROFILE_HISTORY_META_KEY, history);
         }

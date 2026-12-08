@@ -1771,3 +1771,331 @@ test("CatLink v1.7.2: RemoteHostAdapter Windows native System.Drawing wallpaper 
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("CatLink v1.7.3: /api/v1/profile/stickers single-source-of-truth CRUD (compress, dedupe, export, batch rename, WS, CLI) & PeerSync uac/sudovda + cross-machine /remote/pair", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v173-stickers-peer-"));
+  const ring = new RelayRingStore({ dbPath: path.join(dir, "ring.sqlite") });
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_v173_stk",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: ring,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, CATLINK_RPC_ENTITY, getMachineRpcEntity("development")],
+  });
+
+  const gw = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: path.join(dir, "gw-work"),
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    remoteConfig: { device_id: "dev_development", rate_limit_disabled: true },
+  });
+
+  try {
+    await gw.start();
+    const base = gw.baseUrl;
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+
+    // 1. Seed rich owner profile (must remain 100% intact across all sticker operations!)
+    const ownerAvatar = `data:image/webp;base64,${makeValidWebp(120).toString("base64")}`;
+    const seedRes = await fetch(`${base}/api/v1/profile/sync`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        version: 2,
+        updated_at_ms: Date.now() - 5000,
+        owner_display_name: "主人",
+        owner_avatar_data_url: ownerAvatar,
+        entity_aliases: { "conv:dev:ag:1": "云中转搭档" },
+        my_contact_ids: ["conv:dev:ag:1"],
+        theme_mode: "auto",
+        custom_stickers: [],
+      }),
+    });
+    assert.equal(seedRes.status, 200);
+    const seedJson = await seedRes.json();
+    const v0 = seedJson.data.sync_version;
+
+    // Create 2 distinct valid WebP images + 1 large 500x500 BMP (tests auto-compression <= 32 KiB!)
+    const webpA = makeValidWebp(180);
+    webpA[30] = 0x11;
+    const webpB = makeValidWebp(210);
+    webpB[30] = 0x22;
+    const imgAPath = path.join(dir, "cat_happy.webp");
+    const imgBPath = path.join(dir, "cat_sleepy.webp");
+    await fs.writeFile(imgAPath, webpA);
+    await fs.writeFile(imgBPath, webpB);
+
+    const w = 500;
+    const h = 500;
+    const bmp = Buffer.alloc(54 + w * h * 3);
+    bmp.write("BM", 0, "ascii");
+    bmp.writeUInt32LE(bmp.length, 2);
+    bmp.writeUInt32LE(54, 10);
+    bmp.writeUInt32LE(40, 14);
+    bmp.writeInt32LE(w, 18);
+    bmp.writeInt32LE(h, 22);
+    bmp.writeUInt16LE(1, 26);
+    bmp.writeUInt16LE(24, 28);
+    bmp.writeUInt32LE(w * h * 3, 34);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const off = 54 + (y * w + x) * 3;
+        bmp[off] = (x * 2) & 0xff;
+        bmp[off + 1] = (y * 2) & 0xff;
+        bmp[off + 2] = ((x + y) & 0xff);
+      }
+    }
+    const bigBmpPath = path.join(dir, "big_gradient.bmp");
+    await fs.writeFile(bigBmpPath, bmp);
+
+    // 2. Security guard: remote/non-loopback request MUST NOT read local file_path or export_dir!
+    const remoteFileRes = await gw.dispatchInternal({
+      method: "POST",
+      path: "/api/v1/profile/stickers",
+      body: { items: [{ file_path: imgAPath, label: "evil" }] },
+      authToken: AUTH_TOKEN,
+      context: { source: "lan_tls" },
+    });
+    assert.equal(remoteFileRes.status, 403);
+    assert.equal(remoteFileRes.body.error_code, "LOOPBACK_ONLY");
+
+    const remoteExportRes = await gw.dispatchInternal({
+      method: "GET",
+      path: "/api/v1/profile/stickers",
+      query: { export_dir: path.join(dir, "nope") },
+      authToken: AUTH_TOKEN,
+      context: { source: "lan_tls" },
+    });
+    assert.equal(remoteExportRes.status, 403);
+
+    // 3. Batch POST add (2 small WebPs + 1 large 750KB BMP compressed to <=32KiB!)
+    const addRes = await (
+      await fetch(`${base}/api/v1/profile/stickers`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          items: [
+            { file_path: imgAPath, label: "猫娘开心" },
+            { file_path: imgBPath, label: "猫娘犯困" },
+            { file_path: bigBmpPath, label: "自动压缩大图" },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(addRes.ok, true);
+    assert.equal(addRes.data.applied, true);
+    assert.equal(addRes.data.sync_version, v0 + 1);
+    assert.equal(addRes.data.added.length, 3);
+    assert.equal(addRes.data.skipped.length, 0);
+    assert.equal(addRes.data.total_stickers, 3);
+    for (const s of addRes.data.added) {
+      assert.ok(s.approx_bytes > 0 && s.approx_bytes <= 24 * 1024);
+    }
+
+    // 4. Duplicate POST is automatically skipped by SHA-256!
+    const dupRes = await (
+      await fetch(`${base}/api/v1/profile/stickers`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ items: [{ file_path: imgAPath, label: "重复图" }] }),
+      })
+    ).json();
+    assert.equal(dupRes.ok, true);
+    assert.equal(dupRes.data.applied, false);
+    assert.equal(dupRes.data.added.length, 0);
+    assert.equal(dupRes.data.skipped.length, 1);
+    assert.equal(dupRes.data.skipped[0].reason, "duplicate");
+
+    // 5. GET list with ?export_dir writes real files + index.json, and all other profile fields stay intact!
+    const exportDir = path.join(dir, "exported-stickers");
+    const listRes = await (
+      await fetch(`${base}/api/v1/profile/stickers?export_dir=${encodeURIComponent(exportDir)}`, { headers })
+    ).json();
+    assert.equal(listRes.ok, true);
+    assert.equal(listRes.data.count, 3);
+    assert.equal(listRes.data.max_profile_bytes, 1024 * 1024);
+    assert.ok(existsSync(path.join(exportDir, "index.json")));
+    assert.ok(existsSync(listRes.data.stickers[0].exported_path));
+
+    const profAfterAdd = await (await fetch(`${base}/api/v1/profile/sync`, { headers })).json();
+    assert.equal(profAfterAdd.data.profile.owner_display_name, "主人");
+    assert.equal(profAfterAdd.data.profile.owner_avatar_data_url, ownerAvatar);
+    assert.equal(profAfterAdd.data.profile.entity_aliases["conv:dev:ag:1"], "云中转搭档");
+
+    // 6. Single PATCH /:id + Batch PATCH /stickers rename + DELETE /:id
+    const id0 = listRes.data.stickers[0].id;
+    const id1 = listRes.data.stickers[1].id;
+    const id2 = listRes.data.stickers[2].id;
+    const patchOne = await (
+      await fetch(`${base}/api/v1/profile/stickers/${encodeURIComponent(id0)}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ label: "猫娘超级开心" }),
+      })
+    ).json();
+    assert.equal(patchOne.ok, true);
+    assert.equal(patchOne.data.sticker.label, "猫娘超级开心");
+
+    const patchBatch = await (
+      await fetch(`${base}/api/v1/profile/stickers`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          updates: [
+            { id: id1, label: "猫娘揉眼睛" },
+            { id: id2, label: "渐变测试图" },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(patchBatch.ok, true);
+    assert.equal(patchBatch.data.updated.length, 2);
+
+    const delRes = await (
+      await fetch(`${base}/api/v1/profile/stickers/${encodeURIComponent(id2)}`, { method: "DELETE", headers })
+    ).json();
+    assert.equal(delRes.ok, true);
+    assert.equal(delRes.data.total_stickers, 2);
+
+    // 7. Run real CLI script end-to-end asynchronously (never block gateway event loop!)
+    const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/catlink-stickers-cli.mjs");
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const execFileAsync = promisify(execFile);
+    const { stdout: cliOut } = await execFileAsync(process.execPath, [cliPath, "list"], {
+      encoding: "utf8",
+      timeout: 8_000,
+      env: { ...process.env, CATLINK_BRIDGE_URL: base, CATLINK_AUTH_TOKEN: AUTH_TOKEN },
+    });
+    const cliParsed = JSON.parse(cliOut);
+    assert.equal(cliParsed.count, 2);
+    assert.equal(cliParsed.stickers[0].label, "猫娘超级开心");
+
+    // 7b. Review B regressions:
+    //  (i) buildProfileSyncWsData drops duplicate flat spread above 512 KiB so WS frame stays well under 2 MiB
+    const { buildProfileSyncWsData } = await import("../src/gateway/http-utils.mjs");
+    const bigProfile = { version: 2, blob: "A".repeat(600 * 1024) };
+    const wsPayload = buildProfileSyncWsData(bigProfile, { syncVersion: 12, updatedAtMs: Date.now() });
+    assert.equal(wsPayload.sync_version, 12);
+    assert.equal(wsPayload.profile, bigProfile);
+    assert.equal("blob" in wsPayload, false, "Large >512KiB profile must not duplicate top-level fields in WS frame");
+
+    //  (ii) export_dir outside tmp/bundleWorkDir rejected 400; unrelated index.json refused
+    const badExportRes = await fetch(
+      `${base}/api/v1/profile/stickers?export_dir=${encodeURIComponent(path.parse(dir).root)}`,
+      { headers }
+    );
+    assert.equal(badExportRes.status, 400);
+    const foreignDir = path.join(dir, "foreign-dir");
+    await fs.mkdir(foreignDir, { recursive: true });
+    await fs.writeFile(path.join(foreignDir, "index.json"), JSON.stringify({ unrelated: true }), "utf8");
+    const foreignRes = await fetch(
+      `${base}/api/v1/profile/stickers?export_dir=${encodeURIComponent(foreignDir)}`,
+      { headers }
+    );
+    assert.equal(foreignRes.status, 400);
+
+    //  (iii) PATCH rejects pure-control/blank labels (400) and short-circuits no-op without bumping sync_version
+    const badLabelRes = await fetch(`${base}/api/v1/profile/stickers/${encodeURIComponent(id0)}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ label: "\u0007\u0000  \n " }),
+    });
+    assert.equal(badLabelRes.status, 400);
+    const noopPatchRes = await (
+      await fetch(`${base}/api/v1/profile/stickers/${encodeURIComponent(id0)}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ label: "猫娘超级开心" }),
+      })
+    ).json();
+    assert.equal(noopPatchRes.ok, true);
+    assert.equal(noopPatchRes.data.applied, false);
+
+    //  (iv) Mislabelled BMP disguised as data:image/png is detected by magic bytes & transcoded (never passes raw BMP)
+    const fakePngDataUrl = `data:image/png;base64,${bmp.toString("base64")}`;
+    const bmpAddRes = await (
+      await fetch(`${base}/api/v1/profile/stickers`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ items: [{ data_url: fakePngDataUrl, label: "魔数校验BMP" }] }),
+      })
+    ).json();
+    assert.equal(bmpAddRes.ok, true);
+    assert.equal(bmpAddRes.data.added.length, 1);
+    assert.notEqual(bmpAddRes.data.added[0].mime, "image/bmp");
+
+    //  (v) Deleting ALL remaining stickers works cleanly via fine-grained allowed_empty_categories without tripping anti-wipe
+    const curList = (await (await fetch(`${base}/api/v1/profile/stickers`, { headers })).json()).data.stickers;
+    for (const st of curList) {
+      const dr = await fetch(`${base}/api/v1/profile/stickers/${encodeURIComponent(st.id)}`, { method: "DELETE", headers });
+      assert.equal(dr.status, 200);
+    }
+    const afterAllDel = await (await fetch(`${base}/api/v1/profile/stickers`, { headers })).json();
+    assert.equal(afterAllDel.data.count, 0);
+    // Other profile assets remain 100% untouched!
+    const profAfterAllDel = await (await fetch(`${base}/api/v1/profile/sync`, { headers })).json();
+    assert.equal(profAfterAllDel.data.profile.owner_avatar_data_url, ownerAvatar);
+    assert.equal(profAfterAllDel.data.profile.entity_aliases["conv:dev:ag:1"], "云中转搭档");
+
+    // 8. PeerSync propagates uac_service_installed & sudovda_installed to GET /api/v1/remote/devices
+    //    and POST /api/v1/remote/pair proxies cleanly to remote peer!
+    const peerSync = gw.peerSync;
+    const nowMs = Date.now();
+    peerSync.ingestDevicePresence(
+      {
+        device_id: "dev_training",
+        machine_id: "training",
+        peer_id: "P_training_catlink_bridge",
+        hostname: "TRAINING-GPU-BOX",
+        os: "Windows 10.0.26100",
+        remote_ready: true,
+        apollo_installed: true,
+        apollo_running: false,
+        uac_service_installed: true,
+        sudovda_installed: false,
+        lan_ips: ["192.168.199.12"],
+        updated_at_ms: nowMs,
+      },
+      { fromPeer: "P_training_catlink_bridge", fromMachine: "training" }
+    );
+    const devsRes = await (await fetch(`${base}/api/v1/remote/devices`, { headers })).json();
+    const trainDev = devsRes.data.devices.find((d) => d.device_id === "dev_training");
+    assert.ok(trainDev, "Remote training device must appear in /remote/devices");
+    assert.equal(trainDev.uac_service_installed, true);
+    assert.equal(trainDev.sudovda_installed, false);
+
+    // Verify cross-machine /remote/pair routes to peerSync.callPeerRpc for dev_training!
+    let capturedRpc = null;
+    const origCallPeerRpc = peerSync.callPeerRpc.bind(peerSync);
+    peerSync.callPeerRpc = async (machineId, req) => {
+      capturedRpc = { machineId, req };
+      return { status: 200, body: { ok: true, data: { device_id: "dev_training", paired: true, auto_paired: true } } };
+    };
+    try {
+      const proxiedPair = await (
+        await fetch(`${base}/api/v1/remote/pair`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ device_id: "dev_training", pin: "2468", client_name: "CatLink-Desktop" }),
+        })
+      ).json();
+      assert.equal(proxiedPair.ok, true);
+      assert.equal(proxiedPair.data.paired, true);
+      assert.equal(proxiedPair.data.auto_paired, true);
+      assert.equal(capturedRpc.machineId, "training");
+      assert.equal(capturedRpc.req.path, "/api/v1/remote/pair");
+      assert.equal(capturedRpc.req.body.pin, "2468");
+      assert.equal(capturedRpc.req.body._proxied, true);
+    } finally {
+      peerSync.callPeerRpc = origCallPeerRpc;
+    }
+  } finally {
+    await gw.close().catch(() => {});
+    await pool.close({ closeRingStore: true }).catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});

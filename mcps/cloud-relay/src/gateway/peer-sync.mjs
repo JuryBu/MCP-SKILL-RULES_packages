@@ -31,6 +31,7 @@ import {
   MAX_CHAT_THUMB_BYTES,
   SHA256_HEX_RE,
   TRANSFER_ENTITY_ID,
+  buildProfileSyncWsData,
   normFsPath,
   normalizeUploadScope,
   sanitizeSafeFileName,
@@ -374,6 +375,8 @@ export class CatLinkPeerSync {
       apollo_installed: Boolean(baseDevice?.apollo_installed),
       apollo_running: Boolean(baseDevice?.apollo_running),
       apollo_ports: baseDevice?.apollo_ports ?? null,
+      uac_service_installed: Boolean(baseDevice?.uac_service_installed),
+      sudovda_installed: Boolean(baseDevice?.sudovda_installed),
       gpus: Array.isArray(baseDevice?.gpus) ? baseDevice.gpus : [],
       gpu_encoders: Array.isArray(baseDevice?.gpu_encoders) ? baseDevice.gpu_encoders : [],
       displays: Array.isArray(baseDevice?.displays) ? baseDevice.displays : [],
@@ -467,6 +470,8 @@ export class CatLinkPeerSync {
       apollo_installed: Boolean(presenceObj.apollo_installed),
       apollo_running: Boolean(presenceObj.apollo_running),
       apollo_ports: presenceObj.apollo_ports ?? null,
+      uac_service_installed: Boolean(presenceObj.uac_service_installed),
+      sudovda_installed: Boolean(presenceObj.sudovda_installed),
       gpus: Array.isArray(presenceObj.gpus) ? presenceObj.gpus : [],
       gpu_encoders: Array.isArray(presenceObj.gpu_encoders) ? presenceObj.gpu_encoders : [],
       displays: Array.isArray(presenceObj.displays) ? presenceObj.displays : [],
@@ -544,6 +549,8 @@ export class CatLinkPeerSync {
         apollo_installed: Boolean(peer.apollo_installed),
         apollo_running: Boolean(peer.apollo_running),
         apollo_ports: peer.apollo_ports,
+        uac_service_installed: Boolean(peer.uac_service_installed),
+        sudovda_installed: Boolean(peer.sudovda_installed),
         gpus: peer.gpus,
         gpu_encoders: peer.gpu_encoders,
         displays: peer.displays,
@@ -1755,12 +1762,10 @@ export class CatLinkPeerSync {
               this.#broadcastWs(
                 {
                   type: "profile_sync",
-                  data: {
-                    ...saved.current.profile,
-                    sync_version: saved.current.version,
-                    updated_at_ms: saved.current.updated_at_ms,
-                    profile: saved.current.profile,
-                  },
+                  data: buildProfileSyncWsData(saved.current.profile, {
+                    syncVersion: saved.current.version,
+                    updatedAtMs: saved.current.updated_at_ms,
+                  }),
                 },
                 null
               );

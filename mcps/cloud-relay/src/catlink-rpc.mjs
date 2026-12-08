@@ -9,6 +9,7 @@ import {
   sha256Hex,
 } from "./crypto.mjs";
 import { buildCbinV1GoldenVector } from "./catlink-bin-crypto.mjs";
+import { buildProfileSyncWsData } from "./gateway/http-utils.mjs";
 
 const deflateAsync = promisify(zlib.deflate);
 const inflateAsync = promisify(zlib.inflate);
@@ -40,7 +41,7 @@ const RPC_COMPRESS_THRESHOLD_BYTES = 16 * 1024; // 16 KiB
 const RPC_TIMESTAMP_WINDOW_MS = 5 * 60 * 1000; // ±5 minutes
 const RPC_REPLAY_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_SEEN_RPC_IDS = 4096;
-export const MAX_PROFILE_SYNC_BYTES = 256 * 1024; // 256 KiB total cloud-synced owner profile cap
+export const MAX_PROFILE_SYNC_BYTES = 1024 * 1024; // 1 MiB total cloud-synced owner profile cap (fits 60 WebP stickers + avatars)
 export const MAX_PROFILE_AVATAR_BYTES = 32 * 1024; // 32 KiB per avatar / sticker cap
 export const MAX_PROFILE_STICKERS = 60; // Aligned with CatLink UI custom_stickers cap
 export const MAX_PROFILE_ENTITY_AVATARS = 64;
@@ -75,7 +76,8 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "BUNDLE_NOT_FOUND" ||
     code === "SESSION_NOT_FOUND" ||
     code === "DEVICE_NOT_FOUND" ||
-    code === "WALLPAPER_UNAVAILABLE"
+    code === "WALLPAPER_UNAVAILABLE" ||
+    code === "STICKER_NOT_FOUND"
   ) {
     return 404;
   }
@@ -121,7 +123,8 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "REMOTE_INVALID" ||
     code === "REMOTE_CONFIG_INVALID" ||
     code === "PIN_INVALID" ||
-    code === "SIGNAL_INVALID"
+    code === "SIGNAL_INVALID" ||
+    code === "STICKER_INVALID"
   ) {
     return 400;
   }
@@ -321,6 +324,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/messages" ||
       pathname === "/api/v1/conversations/state" ||
       pathname === "/api/v1/profile/sync" ||
+      pathname === "/api/v1/profile/stickers" ||
       pathname === "/api/v1/storage/stats" ||
       pathname === "/api/v1/transfer/items" ||
       pathname === "/api/v1/remote/devices" ||
@@ -342,6 +346,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
     if (
       pathname === "/api/v1/messages" ||
       pathname === "/api/v1/profile/sync" ||
+      pathname === "/api/v1/profile/stickers" ||
       pathname === "/api/v1/sync" ||
       pathname === "/api/v1/storage/clear-cache" ||
       pathname === "/api/v1/files/import-bundle" ||
@@ -349,6 +354,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/remote/session/warmup" ||
       pathname === "/api/v1/remote/session/prepare" ||
       pathname === "/api/v1/remote/session/stop" ||
+      pathname === "/api/v1/remote/pair" ||
       pathname === "/api/v1/remote/clipboard" ||
       pathname === "/api/v1/remote/signal"
     ) {
@@ -361,8 +367,15 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
     return false;
   }
 
+  if (m === "PATCH") {
+    if (pathname === "/api/v1/profile/stickers") return true;
+    if (/^\/api\/v1\/profile\/stickers\/[^/]+$/.test(pathname)) return true;
+    return false;
+  }
+
   if (m === "DELETE") {
     if (/^\/api\/v1\/transfer\/files\/[a-zA-Z0-9_-]{8,64}$/.test(pathname)) return true;
+    if (/^\/api\/v1\/profile\/stickers\/[^/]+$/.test(pathname)) return true;
     return false;
   }
 
@@ -637,10 +650,14 @@ export class CatLinkRpcResponder {
         return;
       }
       const replaceFlag = Boolean(meta.replace);
-      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_PROFILE_SYNC, "profile", String(updatedAtMs), {
-        profile: profileObj,
-        replace: replaceFlag,
-      });
+      const rawAllowedEmpty = Array.isArray(meta.allowed_empty_categories)
+        ? meta.allowed_empty_categories.filter((x) => x === "custom_stickers")
+        : [];
+      const proofPayload =
+        rawAllowedEmpty.length > 0
+          ? { profile: profileObj, replace: replaceFlag, allowed_empty_categories: rawAllowedEmpty }
+          : { profile: profileObj, replace: replaceFlag };
+      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_PROFILE_SYNC, "profile", String(updatedAtMs), proofPayload);
       const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
       if (!timingSafeHexEqual(proofProvided, expectedV2)) {
         return;
@@ -653,6 +670,7 @@ export class CatLinkRpcResponder {
           updatedAtMs,
           forceReplace: replaceFlag,
           allowDestructiveWipe: false,
+          allowedEmptyCategories: rawAllowedEmpty,
           validateMerged: validateProfileSyncPayload,
         });
       } catch {
@@ -661,12 +679,10 @@ export class CatLinkRpcResponder {
       if (saved.applied) {
         this.#gateway.broadcastExternalEvent(
           "profile_sync",
-          {
-            ...saved.current.profile,
-            sync_version: saved.current.version,
-            updated_at_ms: saved.current.updated_at_ms,
-            profile: saved.current.profile,
-          },
+          buildProfileSyncWsData(saved.current.profile, {
+            syncVersion: saved.current.version,
+            updatedAtMs: saved.current.updated_at_ms,
+          }),
           null
         );
       }

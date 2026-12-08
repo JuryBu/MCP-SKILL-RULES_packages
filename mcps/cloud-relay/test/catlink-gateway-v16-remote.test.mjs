@@ -1658,3 +1658,287 @@ test("CatLink v1.6+ v0.4.3 Warmup TTL/Cancel, Non-Blocking Prepare Clipboard See
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("CatLink v1.7.3: POST /api/v1/remote/pair (validation, auto-wake + idle reclaim, 5G RPC allowlist) & Windows Service start/stop confirmation + capability flags", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v173-pair-svc-"));
+  const ringStore = new RelayRingStore({ dbPath: path.join(tmpDir, "ring.sqlite") });
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_v173",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, CATLINK_RPC_ENTITY],
+  });
+
+  // 1. Test RemoteHostAdapter with a real loopback HTTPS Apollo mock + Windows Service state machine
+  const apolloCert = generateSelfSignedCert("127.0.0.1");
+  let apolloServer = null;
+  let apolloPort = 0;
+  let receivedPins = [];
+  let svcState = "STOPPED";
+  let svcStartCalls = 0;
+  let svcStopCalls = 0;
+
+  const startMockApolloHttp = async () => {
+    if (apolloServer) return;
+    const srv = https.createServer({ key: apolloCert.keyPem, cert: apolloCert.certPem }, (req, res) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+        if (req.url === "/api/login") {
+          res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": "sid=v173cookie; HttpOnly" });
+          res.end(JSON.stringify({ status: true }));
+          return;
+        }
+        if (req.url === "/api/pin") {
+          receivedPins.push(body);
+          const ok = body.pin === "4321";
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: ok, message: ok ? "paired" : "pin_rejected" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise((resolve) => srv.listen(apolloPort, "127.0.0.1", resolve));
+    apolloPort = srv.address().port;
+    apolloServer = srv;
+  };
+
+  const stopMockApolloHttp = async () => {
+    const srv = apolloServer;
+    apolloServer = null;
+    if (!srv) return;
+    try { srv.closeAllConnections?.(); } catch {}
+    await new Promise((resolve) => {
+      try { srv.close(() => resolve()); } catch { resolve(); }
+    });
+  };
+
+  // Reserve a free port first so RemoteHostAdapter knows the exact port before service start
+  await startMockApolloHttp();
+  const reservedPort = apolloPort;
+  await stopMockApolloHttp();
+
+  const fakeExe = path.join(tmpDir, "sunshine.exe");
+  await fs.writeFile(fakeExe, "stub", "utf8");
+
+  const adapter = new RemoteHostAdapter({
+    workDir: path.join(tmpDir, "remote"),
+    apolloExe: fakeExe,
+    apolloApiUrl: `https://127.0.0.1:${reservedPort}`,
+    apolloPorts: {
+      https: reservedPort,
+      http: reservedPort,
+      web: reservedPort,
+      rtsp: 48010,
+      video_udp: 47998,
+      control_udp: 47999,
+      audio_udp: 48000,
+    },
+    apolloUsername: "catlink",
+    apolloPassword: "secret",
+    apolloServiceName: "ApolloService",
+    preferWindowsService: true,
+    loadManagedManifest: false,
+    startupWaitMs: 5_000,
+    serviceController: {
+      async getCapabilities() {
+        return { uac_service_installed: true, sudovda_installed: true };
+      },
+      async queryState() {
+        return { installed: true, state: svcState };
+      },
+      async start() {
+        svcStartCalls += 1;
+        svcState = "START_PENDING";
+        setTimeout(() => {
+          void startMockApolloHttp().then(() => {
+            svcState = "RUNNING";
+          });
+        }, 120);
+        return true;
+      },
+      async stop() {
+        svcStopCalls += 1;
+        svcState = "STOP_PENDING";
+        // Simulate real Windows service stop latency: port closes + transitions to STOPPED after 250ms
+        setTimeout(() => {
+          void stopMockApolloHttp().then(() => {
+            svcState = "STOPPED";
+          });
+        }, 250);
+        return true;
+      },
+    },
+  });
+
+  const gateway = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: path.join(tmpDir, "gw"),
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    remoteHostAdapter: adapter,
+    remoteConfig: {
+      device_id: "dev_v173_svc",
+      idle_shutdown_sec: 1,
+      rate_limit_disabled: true,
+    },
+  });
+
+  try {
+    await gateway.start();
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+
+    // A. GET /api/v1/remote/devices exposes uac_service_installed & sudovda_installed!
+    const devRes = await (await fetch(`${gateway.baseUrl}/api/v1/remote/devices?refresh=1`, { headers })).json();
+    assert.equal(devRes.ok, true);
+    const localDev = devRes.data.devices[0];
+    assert.equal(localDev.device_id, "dev_v173_svc");
+    assert.equal(localDev.uac_service_installed, true);
+    assert.equal(localDev.sudovda_installed, true);
+    assert.equal(localDev.apollo_running, false);
+
+    // B. Bad PIN rejected BEFORE waking service (0 start calls)!
+    const badPinRes = await fetch(`${gateway.baseUrl}/api/v1/remote/pair`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ device_id: "dev_v173_svc", pin: "12a", client_name: "CatLink-Desktop" }),
+    });
+    assert.equal(badPinRes.status, 400);
+    assert.equal((await badPinRes.json()).error_code, "PIN_INVALID");
+    assert.equal(svcStartCalls, 0, "Invalid PIN must not wake ApolloService");
+
+    // C. Valid PIN auto-wakes ApolloService, submits /api/pin, returns { paired: true, auto_paired: true }
+    const okPairRes = await fetch(`${gateway.baseUrl}/api/v1/remote/pair`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ device_id: "dev_v173_svc", pin: "4321", client_name: "CatLink-Desktop-Win" }),
+    });
+    assert.equal(okPairRes.status, 200);
+    const okPairJson = await okPairRes.json();
+    assert.equal(okPairJson.ok, true);
+    assert.equal(okPairJson.data.device_id, "dev_v173_svc");
+    assert.equal(okPairJson.data.paired, true);
+    assert.equal(okPairJson.data.auto_paired, true);
+    assert.equal(svcStartCalls, 1, "POST /remote/pair must wake Apollo via Windows Service");
+    assert.deepEqual(receivedPins[0], { pin: "4321", name: "CatLink-Desktop-Win" });
+
+    // D. Rejected PIN from Apollo returns ok:true with paired:false (never lies!)
+    const rejPairRes = await fetch(`${gateway.baseUrl}/api/v1/remote/pair`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ device_id: "dev_v173_svc", pin: "9999", client_name: "CatLink-Desktop-Win" }),
+    });
+    assert.equal(rejPairRes.status, 200);
+    const rejPairJson = await rejPairRes.json();
+    assert.equal(rejPairJson.ok, true);
+    assert.equal(rejPairJson.data.paired, false);
+    assert.equal(rejPairJson.data.auto_paired, false);
+
+    // E. Idle reclaim after /pair stops ApolloService & confirms STOPPED + port closed (zero idle VRAM!)
+    await waitUntil(() => svcStopCalls >= 1 && svcState === "STOPPED" && apolloServer === null, 4_000);
+    const stAfter = await adapter.getApolloStatus();
+    assert.equal(stAfter.running, false);
+
+    // F. Direct stopApollo() confirms wait until STOP_PENDING -> STOPPED
+    const wakeRes = await adapter.ensureApolloRunning();
+    assert.equal(wakeRes.running, true);
+    assert.equal(svcState, "RUNNING");
+    const stopRes = await adapter.stopApollo();
+    assert.equal(stopRes.stopped, true);
+    assert.equal(stopRes.via, "windows_service");
+    assert.equal(stopRes.service_state, "STOPPED");
+    assert.equal(svcState, "STOPPED");
+    assert.equal((await adapter.getApolloStatus()).running, false);
+
+    // G. Verify 5G RPC route allowlist includes POST /api/v1/remote/pair
+    const { isAllowedRemoteRpcRoute } = await import("../src/catlink-rpc.mjs");
+    assert.equal(isAllowedRemoteRpcRoute("POST", "/api/v1/remote/pair"), true);
+    assert.equal(isAllowedRemoteRpcRoute("GET", "/api/v1/remote/pair"), false);
+
+    // H. Review A P0 regression: STOP_PENDING during stopApollo() must NOT re-send sc stop and must wait to STOPPED
+    const wake2 = await adapter.ensureApolloRunning();
+    assert.equal(wake2.running, true);
+    const stopCallsBefore = svcStopCalls;
+    svcState = "STOP_PENDING";
+    setTimeout(() => {
+      void stopMockApolloHttp().then(() => {
+        svcState = "STOPPED";
+      });
+    }, 150);
+    const stopPendingRes = await adapter.stopApollo();
+    assert.equal(stopPendingRes.stopped, true);
+    assert.equal(stopPendingRes.via, "windows_service");
+    assert.equal(stopPendingRes.service_state, "STOPPED");
+    assert.equal(svcStopCalls, stopCallsBefore, "stopApollo() must wait directly on STOP_PENDING without redundant sc stop");
+
+    // I. Review A P0 regression: ensureApolloRunning() encountering STOP_PENDING waits cleanly before calling sc start
+    svcState = "STOP_PENDING";
+    setTimeout(() => {
+      svcState = "STOPPED";
+    }, 150);
+    const startsBefore = svcStartCalls;
+    const wakeAfterStopPending = await adapter.ensureApolloRunning();
+    assert.equal(wakeAfterStopPending.running, true);
+    assert.equal(svcStartCalls, startsBefore + 1);
+    await adapter.stopApollo();
+    assert.equal(svcState, "STOPPED");
+
+    // J. Review A P0 regression: handleSessionPrepare timeout (!apollo.running) must immediately reclaim launched ApolloService
+    let leakStopCalls = 0;
+    const leakyAdapter = {
+      apolloPorts: adapter.apolloPorts,
+      isApolloInstalled: () => true,
+      getLanIps: () => ["198.51.100.10"],
+      async getHostCapabilities() {
+        return { hostname: "LEAK-TEST", os: "Windows", displays: [], gpus: [], gpu_encoders: [], uac_service_installed: true, sudovda_installed: false };
+      },
+      async getApolloStatus() {
+        return { installed: true, running: false, http_ready: false, web_ready: false, ports: adapter.apolloPorts };
+      },
+      async ensureApolloRunning() {
+        return { installed: true, running: false, http_ready: false, web_ready: false, launched: true, error_code: "APOLLO_START_TIMEOUT" };
+      },
+      async stopApollo() {
+        leakStopCalls += 1;
+        return { stopped: true, via: "windows_service", service_state: "STOPPED" };
+      },
+      async isClientPaired() { return false; },
+      close() {},
+    };
+    const gwLeak = new LocalAppGateway({
+      pool,
+      authToken: AUTH_TOKEN,
+      host: "127.0.0.1",
+      port: 0,
+      bundleWorkDir: path.join(tmpDir, "gw-leak"),
+      ownerSyncEntity: CATLINK_OWNER_ENTITY,
+      remoteHostAdapter: leakyAdapter,
+      remoteConfig: { device_id: "dev_leak_check", idle_shutdown_sec: 120, rate_limit_disabled: true },
+    });
+    await gwLeak.start();
+    try {
+      const prepFail = await fetch(`${gwLeak.baseUrl}/api/v1/remote/session/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ device_id: "dev_leak_check", display_mode: "primary" }),
+      });
+      assert.equal(prepFail.status, 503);
+      // Must reclaim immediately (0s), NOT wait 120s!
+      await waitUntil(() => leakStopCalls >= 1, 1_500);
+    } finally {
+      await gwLeak.close().catch(() => {});
+    }
+  } finally {
+    await gateway.close().catch(() => {});
+    await stopMockApolloHttp().catch(() => {});
+    await pool.close().catch(() => {});
+    ringStore.close();
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

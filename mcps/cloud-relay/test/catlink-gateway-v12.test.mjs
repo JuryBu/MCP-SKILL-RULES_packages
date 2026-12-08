@@ -878,7 +878,7 @@ test("CatLink v1.2 Progress Rail, Failed-Before-Send, Done-No-Reply Survival, Bu
   }
 });
 
-test("CatLink v1.2 Local Profile Sync: CORS PUT, 256KiB/32KiB/wallpaper/merged-cap/prototype guards, future-clock clamp & dual WS shape", async () => {
+test("CatLink v1.2 Local Profile Sync: CORS PUT, 1MiB/32KiB/wallpaper/merged-cap/prototype guards, future-clock clamp & dual WS shape", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v12-prof-local-"));
   const ring = new RelayRingStore({ dbPath: path.join(tmpDir, "ring.sqlite") });
   const pool = new CloudRelayPool({
@@ -943,7 +943,7 @@ test("CatLink v1.2 Local Profile Sync: CORS PUT, 256KiB/32KiB/wallpaper/merged-c
         await fetch(`${base}/api/v1/profile/sync`, {
           method: "PUT",
           headers,
-          body: JSON.stringify({ version: 2, updated_at_ms: 1000, entity_aliases: { big: "X".repeat(270_000) } }),
+          body: JSON.stringify({ version: 2, updated_at_ms: 1000, entity_aliases: { big: "X".repeat(1_060_000) } }),
         })
       ).status,
       413
@@ -959,19 +959,19 @@ test("CatLink v1.2 Local Profile Sync: CORS PUT, 256KiB/32KiB/wallpaper/merged-c
       400
     );
 
-    // 4. Merged-size guard on incremental patch (`replace: false`): 180KB + 180KB = 360KB MUST fail 413 without corrupting store!
+    // 4. Merged-size guard on incremental patch (`replace: false`): 600KB + 600KB = 1.2MB MUST fail 413 without corrupting store!
     const p1 = await fetch(`${base}/api/v1/profile/sync`, {
       method: "PUT",
       headers,
-      body: JSON.stringify({ updated_at_ms: 1000, replace: false, profile: { partA: "A".repeat(180_000) } }),
+      body: JSON.stringify({ updated_at_ms: 1000, replace: false, profile: { partA: "A".repeat(600_000) } }),
     });
     assert.equal(p1.status, 200);
     const p2Overflow = await fetch(`${base}/api/v1/profile/sync`, {
       method: "PUT",
       headers,
-      body: JSON.stringify({ updated_at_ms: 1100, replace: false, profile: { partB: "B".repeat(180_000) } }),
+      body: JSON.stringify({ updated_at_ms: 1100, replace: false, profile: { partB: "B".repeat(600_000) } }),
     });
-    assert.equal(p2Overflow.status, 413, "Incremental merge exceeding 256KiB MUST reject 413");
+    assert.equal(p2Overflow.status, 413, "Incremental merge exceeding 1MiB MUST reject 413");
 
     // 5. Valid PUT emits dual-compatible WS `profile_sync` (BOTH top-level flat fields AND `data.profile`!)
     const nowTs = Date.now();
