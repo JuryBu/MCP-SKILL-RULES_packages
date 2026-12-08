@@ -691,7 +691,7 @@ export class CatLinkRpcResponder {
       return;
     }
 
-    // Inbound 5G remote clipboard / signal control frames (strictly V2-authenticated, never echoed back to cloud)
+    // Inbound 5G / peer remote clipboard control frames (strictly V2-authenticated, never echoed back to cloud)
     if (
       payload.op === CATLINK_OP_REMOTE_CLIPBOARD &&
       record.from_peer !== this.#pool.peerId &&
@@ -704,19 +704,42 @@ export class CatLinkRpcResponder {
       const seqStr = meta.seq !== undefined && meta.seq !== null ? String(meta.seq) : "";
       const updatedAtMs = Number(meta.updated_at_ms ?? 0);
       const originDeviceId = typeof meta.origin_device_id === "string" ? meta.origin_device_id : "remote_5g";
-      const bodySha = sha256Hex(Buffer.from(payload.body, "utf8"));
-      if (!deviceId || !seqStr || meta.sha256 !== bodySha) return;
-      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_REMOTE_CLIPBOARD, deviceId, seqStr, {
-        origin_device_id: originDeviceId,
-        sha256: bodySha,
-        updated_at_ms: updatedAtMs,
-      });
-      const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
-      if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
+      const clipKind = meta.kind === "image" ? "image" : "text";
+      if (!deviceId || !seqStr) return;
+
+      let proofValid = false;
+      if (clipKind === "image") {
+        const imgSha = typeof meta.sha256 === "string" ? meta.sha256.trim().toLowerCase() : "";
+        if (!/^[a-f0-9]{64}$/.test(imgSha)) return;
+        const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_REMOTE_CLIPBOARD, deviceId, seqStr, {
+          origin_device_id: originDeviceId,
+          kind: "image",
+          mime: String(meta.mime || "image/png"),
+          bytes: Number(meta.bytes ?? 0),
+          sha256: imgSha,
+          updated_at_ms: updatedAtMs,
+        });
+        const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+        proofValid = timingSafeHexEqual(proofProvided, expectedV2);
+      } else {
+        const bodySha = sha256Hex(Buffer.from(payload.body, "utf8"));
+        if (meta.sha256 !== bodySha) return;
+        const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_REMOTE_CLIPBOARD, deviceId, seqStr, {
+          origin_device_id: originDeviceId,
+          sha256: bodySha,
+          updated_at_ms: updatedAtMs,
+        });
+        const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+        proofValid = timingSafeHexEqual(proofProvided, expectedV2);
+      }
+      if (!proofValid) return;
+
       // Strictly isolate inbound cloud clipboard:
       // 1) If target_device_id is specified, it must match this host.
-      // 2) Never let a peer desktop Bridge overwrite another desktop Bridge's clipboard.
-      // 3) Only accept inbound remote clipboard while this host actually has an active remote session.
+      // 2) Never let a peer desktop Bridge automatically overwrite another desktop Bridge's OS clipboard;
+      //    instead, forward peer clipboard notifications to local WS listeners so an active desktop_remote window
+      //    controlling that peer can selectively pull & apply text/images without polluting idle desktops!
+      // 3) Only accept direct OS clipboard writes from mobile/5G while this host has an active remote session.
       const rc = this.#gateway.remoteControl;
       const targetDeviceId = typeof meta.target_device_id === "string" ? meta.target_device_id.trim() : "";
       if (targetDeviceId && rc?.matchesLocalDevice && !rc.matchesLocalDevice(targetDeviceId)) {
@@ -727,6 +750,23 @@ export class CatLinkRpcResponder {
         Boolean(this.#gateway.peerSync?.getRemotePeer?.(record.from_peer)) ||
         (deviceId.startsWith("dev_") && rc?.matchesLocalDevice && !rc.matchesLocalDevice(deviceId));
       if (isFromPeerBridge) {
+        rc?.forwardPeerClipboardToWs?.({
+          device_id: deviceId,
+          origin_device_id: originDeviceId,
+          seq: Number(meta.seq ?? 0) || 0,
+          kind: clipKind,
+          mime: clipKind === "image" ? String(meta.mime || "image/png") : "text/plain",
+          sha256: String(meta.sha256 || ""),
+          bytes: clipKind === "image" ? Number(meta.bytes ?? 0) : Buffer.byteLength(payload.body, "utf8"),
+          text: clipKind === "image" ? "" : payload.body,
+          width: meta.width ?? null,
+          height: meta.height ?? null,
+          updated_at_ms: updatedAtMs || Date.now(),
+        });
+        return;
+      }
+      if (clipKind === "image") {
+        // Mobile/5G image writes use POST /api/v1/remote/clipboard or /clipboard/image directly
         return;
       }
       if (rc && typeof rc.activeSessionCount === "number" && rc.activeSessionCount <= 0) {

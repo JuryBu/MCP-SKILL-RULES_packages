@@ -794,7 +794,7 @@ export class LocalAppGateway {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, Range"
+        "Authorization, Content-Type, X-Filename, X-File-Name, X-Mime-Type, X-CatLink-Scope, X-Clipboard-Origin, X-Clipboard-Sha256, Range"
       );
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     }
@@ -863,6 +863,26 @@ export class LocalAppGateway {
         return;
       }
       await this.#mediaRoutes.handleHttpFileGet(req, res, urlObj, fileGetMatch[1]);
+      return;
+    }
+
+    if (pathname === "/api/v1/remote/clipboard/image" && (method === "GET" || method === "POST")) {
+      const headerToken = extractBearerToken(req, urlObj, { allowQueryToken: false });
+      const token =
+        method === "GET"
+          ? headerToken || extractBearerToken(req, urlObj, { allowQueryToken: true })
+          : headerToken;
+      if (!timingSafeTokenEqual(token, this.#authToken)) {
+        writeJson(res, 401, { ok: false, error_code: "UNAUTHORIZED", error_message: "Missing or invalid Bearer token" });
+        return;
+      }
+      if (method === "GET") {
+        await this.#remoteControl.handleHttpClipboardImageGet(req, res, urlObj, {
+          usedQueryToken: !headerToken && Boolean(token),
+        });
+      } else {
+        await this.#remoteControl.handleHttpClipboardImagePost(req, res, urlObj);
+      }
       return;
     }
 

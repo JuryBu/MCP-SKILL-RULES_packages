@@ -608,8 +608,8 @@ export class CatLinkPeerSync {
                 idleTimeoutMs: Math.min(budgetMs, 1_800),
                 totalTimeoutMs: budgetMs,
               });
-              if (res.status === 200 && res.buf) {
-                const parsed = JSON.parse(res.buf.toString("utf8"));
+              if (res.status === 200 && res.bodyBuf) {
+                const parsed = JSON.parse(res.bodyBuf.toString("utf8"));
                 const list = Array.isArray(parsed?.data?.devices) ? parsed.data.devices : [];
                 devObj = list.find((d) => d && (d.machine_id === peer.machine_id || d.device_id === peer.device_id)) ?? list[0] ?? null;
                 remoteUpdatedAtMs = Number(parsed?.data?.updated_at_ms ?? 0);
@@ -960,6 +960,10 @@ export class CatLinkPeerSync {
     port,
     certSha256,
     reqPath,
+    method = "GET",
+    requestBodyBuf = null,
+    contentType = null,
+    extraHeaders = null,
     maxBytes,
     writeToPath = null,
     idleTimeoutMs = LAN_FETCH_TIMEOUT_MS,
@@ -1091,20 +1095,31 @@ export class CatLinkPeerSync {
         return undefined;
       };
 
+      const reqHeaders = {
+        Authorization: `Bearer ${this.#authToken}`,
+        Connection: "close",
+        ...(extraHeaders && typeof extraHeaders === "object" ? extraHeaders : {}),
+      };
+      if (Buffer.isBuffer(requestBodyBuf)) {
+        reqHeaders["Content-Length"] = String(requestBodyBuf.length);
+        if (contentType) reqHeaders["Content-Type"] = contentType;
+      }
+
       req = https.request(
         {
           host: ip,
           port,
           path: reqPath,
-          method: "GET",
+          method: String(method || "GET").toUpperCase(),
           agent: pinnedAgent,
-          headers: { Authorization: `Bearer ${this.#authToken}`, Connection: "close" },
+          headers: reqHeaders,
           timeout: effectiveIdleMs,
         },
         (res) => {
           const status = res.statusCode ?? 500;
-          const contentType = String(res.headers["content-type"] ?? "");
-          const etag = typeof res.headers.etag === "string" ? res.headers.etag : null;
+          const respHeaders = res.headers ?? {};
+          const resContentType = String(respHeaders["content-type"] ?? "");
+          const etag = typeof respHeaders.etag === "string" ? respHeaders.etag : null;
           if (status !== 200) {
             const errChunks = [];
             let errBytes = 0;
@@ -1116,7 +1131,7 @@ export class CatLinkPeerSync {
               if (settled) return;
               settled = true;
               cleanupReq();
-              resolve({ status, contentType, etag, bodyBuf: Buffer.concat(errChunks), bytes: errBytes, sha256: "" });
+              resolve({ status, contentType: resContentType, etag, headers: respHeaders, bodyBuf: Buffer.concat(errChunks), bytes: errBytes, sha256: "" });
             });
             res.on("aborted", () => doneErr(createRelayError("LAN_FETCH_ABORTED", "Remote LAN response aborted")));
             res.on("close", () => {
@@ -1178,13 +1193,13 @@ export class CatLinkPeerSync {
                 if (settled) return;
                 settled = true;
                 cleanupReq();
-                resolve({ status: 200, contentType, etag, bodyBuf: null, bytes: totalBytes, sha256: digest });
+                resolve({ status: 200, contentType: resContentType, etag, headers: respHeaders, bodyBuf: null, bytes: totalBytes, sha256: digest });
               });
               writeStream.end();
             } else {
               settled = true;
               cleanupReq();
-              resolve({ status: 200, contentType, etag, bodyBuf: Buffer.concat(chunks, totalBytes), bytes: totalBytes, sha256: digest });
+              resolve({ status: 200, contentType: resContentType, etag, headers: respHeaders, bodyBuf: Buffer.concat(chunks, totalBytes), bytes: totalBytes, sha256: digest });
             }
           });
         }
@@ -1203,7 +1218,171 @@ export class CatLinkPeerSync {
         req.destroy(createRelayError("LAN_FETCH_TIMEOUT", "LAN peer fetch timed out"));
       });
       req.on("error", doneErr);
-      req.end();
+      if (Buffer.isBuffer(requestBodyBuf)) {
+        req.end(requestBodyBuf);
+      } else {
+        req.end();
+      }
+    });
+  }
+
+  /**
+   * Fetches raw clipboard image bytes from an online remote peer.
+   * Prefers direct pinned LAN TLS binary transfer (supports up to 8 MiB screenshots with zero base64 bloat),
+   * falling back to directed cloud RPC (`include_image=1`) for <= 1.2 MiB screenshots over WAN.
+   */
+  async fetchRemoteClipboardImage(identifier, { timeoutMs = 8_000, maxBytes = 8 * 1024 * 1024 } = {}) {
+    const peer = this.getRemotePeer(identifier);
+    if (!peer || !this.isPeerOnline(peer)) return null;
+    const budgetMs = Math.max(1_000, Math.min(20_000, Number(timeoutMs) || 8_000));
+
+    if (peer.lan_tls_port > 0 && peer.lan_cert_sha256 && Array.isArray(peer.lan_ips) && peer.lan_ips.length > 0) {
+      for (const ip of peer.lan_ips) {
+        try {
+          const res = await this.#pinnedLanHttpsGet({
+            ip,
+            port: peer.lan_tls_port,
+            certSha256: peer.lan_cert_sha256,
+            reqPath: `/api/v1/remote/clipboard/image?device_id=${encodeURIComponent(peer.device_id)}&direct_only=1`,
+            maxBytes,
+            idleTimeoutMs: Math.min(budgetMs, 5_000),
+            totalTimeoutMs: budgetMs,
+          });
+          if (res.status === 200 && res.bodyBuf && res.bodyBuf.length > 0) {
+            return {
+              buf: res.bodyBuf,
+              mime: (res.contentType || "image/png").split(";")[0].trim() || "image/png",
+              etag: res.etag ? res.etag.replace(/^"|"$/g, "") : res.sha256,
+              sha256: String(res.headers?.["x-clipboard-sha256"] || res.sha256 || ""),
+              seq: Number(res.headers?.["x-clipboard-seq"] ?? 0) || 0,
+              origin_device_id: String(res.headers?.["x-clipboard-origin"] || peer.device_id),
+              width: Number(res.headers?.["x-clipboard-width"] ?? 0) || null,
+              height: Number(res.headers?.["x-clipboard-height"] ?? 0) || null,
+              transport: "lan_tls",
+            };
+          }
+          if (res.status === 404) return null;
+        } catch {
+          // Fall through to next LAN IP or cloud RPC
+        }
+      }
+    }
+
+    if (this.#pool.getAuthenticatedNodeIds().length > 0) {
+      try {
+        const rpcRes = await this.callPeerRpc(peer.machine_id, {
+          method: "GET",
+          path: "/api/v1/remote/clipboard",
+          query: { device_id: peer.device_id, direct_only: "1", include_image: "1" },
+          timeoutMs: budgetMs,
+        });
+        if (
+          rpcRes?.status === 200 &&
+          rpcRes.body?.data?.kind === "image" &&
+          typeof rpcRes.body.data.image_b64 === "string" &&
+          rpcRes.body.data.image_b64
+        ) {
+          const buf = Buffer.from(rpcRes.body.data.image_b64, "base64");
+          if (buf.length > 0 && buf.length <= maxBytes) {
+            return {
+              buf,
+              mime: rpcRes.body.data.mime || "image/png",
+              etag: rpcRes.body.data.sha256 || sha256Hex(buf),
+              sha256: rpcRes.body.data.sha256 || sha256Hex(buf),
+              seq: Number(rpcRes.body.data.seq ?? 0) || 0,
+              origin_device_id: rpcRes.body.data.origin_device_id || peer.device_id,
+              width: rpcRes.body.data.width ?? null,
+              height: rpcRes.body.data.height ?? null,
+              transport: "cloud_rpc",
+            };
+          }
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  /**
+   * Pushes a clipboard image (up to 8 MiB) to an online remote peer.
+   * Uses direct pinned LAN TLS binary POST first (sub-50ms for 4K PNGs), falling back to
+   * directed cloud RPC JSON base64 when image <= 1.2 MiB and LAN is unreachable.
+   */
+  async pushRemoteClipboardImage(
+    identifier,
+    { buf, mime = "image/png", originDeviceId = "remote_client", sha256 = "", timeoutMs = 10_000 } = {}
+  ) {
+    const peer = this.getRemotePeer(identifier);
+    if (!peer || !this.isPeerOnline(peer)) {
+      return {
+        status: 503,
+        body: { ok: false, error_code: "SOURCE_MACHINE_OFFLINE", error_message: `Remote peer ${identifier} is offline` },
+      };
+    }
+    const budgetMs = Math.max(1_500, Math.min(25_000, Number(timeoutMs) || 10_000));
+
+    if (peer.lan_tls_port > 0 && peer.lan_cert_sha256 && Array.isArray(peer.lan_ips) && peer.lan_ips.length > 0) {
+      const qs = new URLSearchParams({
+        device_id: peer.device_id,
+        direct_only: "1",
+        origin_device_id: String(originDeviceId || "remote_client"),
+      });
+      for (const ip of peer.lan_ips) {
+        try {
+          const res = await this.#pinnedLanHttpsGet({
+            ip,
+            port: peer.lan_tls_port,
+            certSha256: peer.lan_cert_sha256,
+            reqPath: `/api/v1/remote/clipboard/image?${qs.toString()}`,
+            method: "POST",
+            requestBodyBuf: buf,
+            contentType: mime,
+            extraHeaders: sha256 ? { "X-Clipboard-Sha256": sha256 } : null,
+            maxBytes: 256 * 1024,
+            idleTimeoutMs: Math.min(budgetMs, 6_000),
+            totalTimeoutMs: budgetMs,
+          });
+          if (res.bodyBuf && res.bodyBuf.length > 0) {
+            try {
+              const parsed = JSON.parse(res.bodyBuf.toString("utf8"));
+              return { status: res.status, body: parsed };
+            } catch {}
+          }
+          if (res.status >= 400 && res.status < 500) {
+            return {
+              status: res.status,
+              body: { ok: false, error_code: "REMOTE_CLIPBOARD_REJECTED", error_message: `Peer returned HTTP ${res.status}` },
+            };
+          }
+        } catch {
+          // Fall through to next LAN IP or cloud RPC
+        }
+      }
+    }
+
+    // Cloud RPC fallback (bounded by 1.2 MiB raw -> ~1.6 MiB base64 inside 2 MiB RPC cap)
+    if (buf.length > 1_200 * 1024) {
+      return {
+        status: 413,
+        body: {
+          ok: false,
+          error_code: "CLIPBOARD_TOO_LARGE",
+          error_message: `Remote clipboard image (${buf.length} bytes) exceeds 1.2 MiB WAN cloud fallback cap (LAN peer unreachable)`,
+        },
+      };
+    }
+    return await this.callPeerRpc(peer.machine_id, {
+      method: "POST",
+      path: "/api/v1/remote/clipboard",
+      body: {
+        device_id: peer.device_id,
+        kind: "image",
+        mime,
+        image_b64: buf.toString("base64"),
+        origin_device_id: originDeviceId,
+        ...(sha256 ? { sha256 } : {}),
+        _proxied: true,
+      },
+      timeoutMs: budgetMs,
     });
   }
 

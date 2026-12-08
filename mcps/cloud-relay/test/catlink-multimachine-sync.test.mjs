@@ -2404,7 +2404,7 @@ test("CatLink v1.7.5 Cross-machine Remote Stop timeout (>=35s), instant peer sna
       }),
       getApolloStatus: async () => ({ installed: true, running: false, http_ready: false, web_ready: false, ports: null }),
       getWallpaperThumbnail: async () => null,
-      getLanIps: () => ["192.168.2.10"],
+      getLanIps: () => ["10.200.0.10"],
       ensureApolloRunning: async () => ({ installed: true, running: true, http_ready: true, web_ready: true }),
       stopApollo: async () => ({ stopped: true }),
       readClipboardText: async () => "",
@@ -2670,6 +2670,244 @@ test("CatLink v1.7.6 RingStore covering indexes eliminate full-table scans on pr
     }
   } finally {
     ring.close();
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("CatLink v1.7.7 Active Apollo stream guard blocks warmup/cancel/idle kill, multimodal image clipboard (JSON+binary+WS+anti-echo) & @all mentions", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v177-stream-clip-"));
+  const ringStore = new RelayRingStore({ dbPath: path.join(dir, "ring.sqlite"), maxAgeDays: 7 });
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_v177",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, getMachineRpcEntity("development")],
+  });
+  pool.getAuthenticatedNodeIds = () => ["cloud-mock-1"];
+
+  // Valid minimal 1x1 PNG buffer
+  const samplePng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+    "base64"
+  );
+  let activeStream = true;
+  let stopApolloCalls = 0;
+  let writtenImageBuf = null;
+  let osClipWrites = 0;
+
+  const fakeCoreBridge = {
+    getCachedBoardMembers: () => [
+      { member_key: JSON.stringify(["development", "antigravity", "desktop", "11111111-1111-1111-1111-111111111111"]), title: "搭档A" },
+      { member_key: JSON.stringify(["training", "antigravity", "desktop", "22222222-2222-2222-2222-222222222222"]), title: "搭档B" },
+      { member_key: JSON.stringify(["development", "catlink", "bridge", "owner-catlink"]), title: "主人" },
+    ],
+    async getDirectory() { return { conversations: [], boards: [] }; },
+  };
+
+  const gw = new LocalAppGateway({
+    pool,
+    coreBridge: fakeCoreBridge,
+    authToken: AUTH_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: dir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    remoteHostAdapter: {
+      isApolloInstalled: () => true,
+      hasActiveApolloStream: async () => activeStream,
+      getHostCapabilities: async () => ({
+        hostname: "dev-pc",
+        os: "win32",
+        gpus: [],
+        gpu_encoders: [],
+        displays: [],
+        uac_service_installed: true,
+        sudovda_installed: true,
+      }),
+      getApolloStatus: async () => ({ installed: true, running: true, http_ready: true, web_ready: true, ports: null }),
+      getWallpaperThumbnail: async () => null,
+      getLanIps: () => ["10.200.0.10"],
+      ensureApolloRunning: async () => ({ installed: true, running: true, http_ready: true, web_ready: true }),
+      stopApollo: async () => {
+        stopApolloCalls += 1;
+        return { stopped: true };
+      },
+      readClipboardText: async () => "",
+      readClipboardSnapshot: async () =>
+        writtenImageBuf
+          ? {
+              kind: "image",
+              mime: "image/png",
+              text: "",
+              imageBuf: writtenImageBuf,
+              bytes: writtenImageBuf.length,
+              sha256: crypto.createHash("sha256").update(writtenImageBuf).digest("hex"),
+              width: 1,
+              height: 1,
+              seqNum: 42,
+            }
+          : { kind: "empty", mime: "text/plain", text: "", imageBuf: null, bytes: 0, sha256: crypto.createHash("sha256").update("").digest("hex"), width: null, height: null, seqNum: 1 },
+      writeClipboardText: async () => {
+        osClipWrites += 1;
+        return { seqNum: 41 };
+      },
+      writeClipboardImage: async (buf) => {
+        osClipWrites += 1;
+        writtenImageBuf = Buffer.from(buf);
+        return { seqNum: 42, width: 1, height: 1 };
+      },
+    },
+  });
+  const responder = new CatLinkRpcResponder({
+    pool,
+    gateway: gw,
+    authToken: AUTH_TOKEN,
+    rpcEntities: [getMachineRpcEntity("development")],
+    ownerEntity: CATLINK_OWNER_ENTITY,
+  });
+
+  const wsEvents = [];
+  let wsClient = null;
+  try {
+    await gw.start();
+    gw.peerSync.start();
+    responder.start();
+    const base = gw.baseUrl;
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+
+    wsClient = new WebSocket(`${gw.wsUrl}?token=${encodeURIComponent(AUTH_TOKEN)}`);
+    await new Promise((resolve, reject) => {
+      wsClient.addEventListener("open", () => resolve(), { once: true });
+      wsClient.addEventListener("error", (e) => reject(e), { once: true });
+    });
+    wsClient.addEventListener("message", (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg?.type === "remote_clipboard") wsEvents.push(msg);
+      } catch {}
+    });
+
+    // 1. Warmup(ttl=1s) + cancel while Apollo has active stream -> MUST NOT kill Apollo!
+    const warmRes = await (
+      await fetch(`${base}/api/v1/remote/session/warmup`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ttl_sec: 1 }),
+      })
+    ).json();
+    assert.equal(warmRes.ok, true);
+    await new Promise((r) => setTimeout(r, 1_150));
+    assert.equal(stopApolloCalls, 0, "Warmup expiry MUST NOT kill an active Apollo stream!");
+
+    const cancelRes = await (
+      await fetch(`${base}/api/v1/remote/session/warmup`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ cancel: true }),
+      })
+    ).json();
+    assert.equal(cancelRes.data.action, "kept_active_stream");
+    assert.equal(stopApolloCalls, 0, "Warmup cancel MUST NOT kill an active Apollo stream!");
+
+    // Explicit manual immediate stop MUST still stop Apollo immediately!
+    const manualStop = await (
+      await fetch(`${base}/api/v1/remote/session/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ immediate: true }),
+      })
+    ).json();
+    assert.equal(manualStop.ok, true);
+    assert.equal(stopApolloCalls, 1, "Explicit immediate stop MUST still stop Apollo when requested by owner");
+
+    // 2. Multimodal clipboard image: binary POST + GET binary + 304 ETag + JSON metadata + include_image=1
+    const postBinRes = await fetch(`${base}/api/v1/remote/clipboard/image?origin_device_id=dev_training`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "image/png" },
+      body: samplePng,
+    });
+    assert.equal(postBinRes.status, 200);
+    const postBinJson = await postBinRes.json();
+    assert.equal(postBinJson.data.kind, "image");
+    assert.equal(postBinJson.data.applied, true);
+    assert.equal(postBinJson.data.width, 1);
+    assert.equal(postBinJson.data.height, 1);
+    assert.ok(postBinJson.data.image_url.includes("/api/v1/remote/clipboard/image"));
+
+    const getMeta = await (await fetch(`${base}/api/v1/remote/clipboard?include_image=1`, { headers })).json();
+    assert.equal(getMeta.data.kind, "image");
+    assert.equal(getMeta.data.image_b64, samplePng.toString("base64"));
+
+    const getBin = await fetch(`${base}/api/v1/remote/clipboard/image`, {
+      headers: { Authorization: `Bearer ${AUTH_TOKEN}` },
+    });
+    assert.equal(getBin.status, 200);
+    assert.equal(getBin.headers.get("content-type"), "image/png");
+    const gotBuf = Buffer.from(await getBin.arrayBuffer());
+    assert.deepEqual(gotBuf, samplePng);
+
+    const get304 = await fetch(`${base}/api/v1/remote/clipboard/image`, {
+      headers: { Authorization: `Bearer ${AUTH_TOKEN}`, "If-None-Match": getBin.headers.get("etag") },
+    });
+    assert.equal(get304.status, 304);
+
+    // 3. Peer Bridge inbound image clipboard notification forwards to local WS WITHOUT mutating idle OS clipboard!
+    const osWritesBefore = osClipWrites;
+    wsEvents.length = 0;
+    const imgSha = crypto.createHash("sha256").update(samplePng).digest("hex");
+    const peerTs = Date.now();
+    const imgProof = computeSyncProofV2(AUTH_TOKEN, CATLINK_OP_REMOTE_CLIPBOARD, "dev_training", "9", {
+      origin_device_id: "dev_training",
+      kind: "image",
+      mime: "image/png",
+      bytes: samplePng.length,
+      sha256: imgSha,
+      updated_at_ms: peerTs,
+    });
+    pool.emit("message", {
+      msg_id: "sys_peer_clip_img_1",
+      from_peer: "P_training_catlink_bridge",
+      from_machine: "training",
+      target_entity: CATLINK_OWNER_ENTITY,
+      origin_kind: ORIGIN_KINDS.SYSTEM_CONTROL,
+      created_at_ms: peerTs,
+      payload: {
+        op: CATLINK_OP_REMOTE_CLIPBOARD,
+        body: "",
+        meta: {
+          device_id: "dev_training",
+          origin_device_id: "dev_training",
+          seq: 9,
+          kind: "image",
+          mime: "image/png",
+          bytes: samplePng.length,
+          width: 1,
+          height: 1,
+          sha256: imgSha,
+          updated_at_ms: peerTs,
+          sync_proof_v2: imgProof,
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(osClipWrites, osWritesBefore, "Peer desktop Bridge frame must NEVER auto-overwrite idle OS clipboard");
+    assert.ok(
+      wsEvents.some((e) => e.data?.device_id === "dev_training" && e.data?.kind === "image" && e.data?.sha256 === imgSha),
+      "Peer desktop Bridge image clipboard must forward lightweight metadata to local WS for active desktop_remote window"
+    );
+
+    // 4. Board @all mention normalization expands all non-owner members without duplicates
+    const { CatLinkDirectoryService } = await import("../src/gateway/directory-service.mjs");
+    const dirSvc = new CatLinkDirectoryService({ pool, coreBridge: fakeCoreBridge, ownerSyncEntity: CATLINK_OWNER_ENTITY });
+    const expanded = await dirSvc.normalizeBoardMentions({ machineId: "development", boardId: "b-1", mentions: ["@all", "全体成员"] });
+    assert.equal(expanded.length, 2, "@all must expand all active AI members once without owner-catlink");
+    dirSvc.close();
+  } finally {
+    responder.stop();
+    try { wsClient?.close(); } catch {}
+    await gw.close().catch(() => {});
+    await pool.close({ closeRingStore: true }).catch(() => {});
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });

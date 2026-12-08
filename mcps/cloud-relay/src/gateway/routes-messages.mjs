@@ -570,7 +570,7 @@ export async function handleMessageAndBoardRoutes({
       } else if (!filterEntity) {
         const cachedBoards = directoryService?.getCachedDirectory?.()?.boards ?? [];
         for (const b of cachedBoards) {
-          if (boardsToScan.length >= 6) break;
+          if (boardsToScan.length >= 32) break;
           if (b?.board_id && (!b.machine_id || b.machine_id === pool.machineId)) {
             boardsToScan.push({
               machine_id: b.machine_id || pool.machineId,

@@ -11,11 +11,14 @@ import {
 } from "../catlink-rpc.mjs";
 import { streamFileWithRange, truncateUtf8Bytes, writeJson } from "./http-utils.mjs";
 import {
+  MAX_INLINE_CLIPBOARD_IMAGE_BYTES,
   MAX_REMOTE_CLIPBOARD_BYTES,
+  MAX_REMOTE_CLIPBOARD_IMAGE_BYTES,
   MAX_WALLPAPER_THUMB_BYTES,
   RemoteHostAdapter,
   clampedFiniteInt,
 } from "./remote-host-adapter.mjs";
+import { detectImageFormat, normalizeClipboardImageMime } from "./remote-clipboard-win32.mjs";
 
 const MAX_ACTIVE_SESSIONS = 8;
 const MAX_CLIPBOARD_WRITE_QUEUE = 4;
@@ -90,10 +93,16 @@ export class CatLinkRemoteControl {
   #clipboardWriteQueued = 0;
   #clipboardWriteChain = Promise.resolve();
   #clipboardSeq = 0;
+  #clipboardKind = "empty"; // "empty" | "text" | "image"
+  #clipboardMime = "text/plain";
   #clipboardText = "";
+  #clipboardImageBuf = null;
+  #clipboardImageWidth = null;
+  #clipboardImageHeight = null;
   #clipboardSha256 = sha256Hex("");
   #clipboardOrigin = "host";
   #clipboardUpdatedAtMs = 0;
+  #lastWrittenClipSeqNum = 0;
   #rateBuckets = new Map(); // bucketKey -> { windowStartMs, count }
   #closed = false;
 
@@ -374,17 +383,33 @@ export class CatLinkRemoteControl {
     }
   }
 
+  async #hasActiveApolloStreamSafe() {
+    if (this.#closed) return false;
+    if (typeof this.#hostAdapter?.hasActiveApolloStream !== "function") return false;
+    try {
+      return Boolean(await this.#hostAdapter.hasActiveApolloStream());
+    } catch {
+      return false;
+    }
+  }
+
   #notifyPeerPresenceChanged() {
     if (this.#closed || !this.#peerSync?.broadcastLocalPresence) return;
     void this.#peerSync.broadcastLocalPresence({ forceRefresh: false, requestReply: false }).catch(() => {});
   }
 
-  #scheduleIdleShutdown(delaySec) {
+  #scheduleIdleShutdown(delaySec, { force = false } = {}) {
     this.#cancelIdleShutdown();
     if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
     const execStop = () => {
       void this.#runLifecycleSerialized(async () => {
         if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
+        if (!force && (await this.#hasActiveApolloStreamSafe())) {
+          // Never kill a live Moonlight/CatLink streaming session due to expired warmup or missing heartbeat!
+          const recheckSec = Math.max(this.#defaultIdleShutdownSec, 60);
+          this.#scheduleIdleShutdown(recheckSec, { force: false });
+          return;
+        }
         const stopRes = await this.#hostAdapter.stopApollo().catch(() => null);
         if (this.#closed) return;
         const apolloRunningAfter = stopRes?.stopped
@@ -419,21 +444,85 @@ export class CatLinkRemoteControl {
     this.#idleShutdownTimer.unref?.();
   }
 
-  #ingestHostClipboardSample(text, { fromWatcher = false } = {}) {
+  #ingestHostClipboardSample(sampleOrText, { fromWatcher = false } = {}) {
     if (this.#closed || this.#sessions.size === 0 || this.#clipboardWritingCount > 0) return;
-    const normalized = truncateUtf8Bytes(String(text ?? ""), MAX_REMOTE_CLIPBOARD_BYTES);
+    const sample =
+      typeof sampleOrText === "string"
+        ? {
+            kind: sampleOrText.length > 0 ? "text" : "empty",
+            mime: "text/plain",
+            text: sampleOrText,
+            imageBuf: null,
+            width: null,
+            height: null,
+            seqNum: 0,
+          }
+        : sampleOrText && typeof sampleOrText === "object"
+          ? sampleOrText
+          : null;
+    if (!sample) return;
+    const seqNum = Number(sample.seqNum ?? 0) || 0;
+    if (seqNum > 0 && seqNum === this.#lastWrittenClipSeqNum) {
+      // Exact Win32 GetClipboardSequenceNumber() match for our own write -> zero echo/GDI+ re-encode loop!
+      return;
+    }
+
+    if (sample.kind === "image" && Buffer.isBuffer(sample.imageBuf) && sample.imageBuf.length > 0) {
+      if (sample.imageBuf.length > MAX_REMOTE_CLIPBOARD_IMAGE_BYTES) return;
+      const digest = sample.sha256 || crypto.createHash("sha256").update(sample.imageBuf).digest("hex");
+      const mime = normalizeClipboardImageMime(sample.mime || "image/png");
+      if (!this.#clipboardBaselineReady) {
+        this.#clipboardKind = "image";
+        this.#clipboardMime = mime;
+        this.#clipboardText = "";
+        this.#clipboardImageBuf = sample.imageBuf;
+        this.#clipboardImageWidth = sample.width ?? null;
+        this.#clipboardImageHeight = sample.height ?? null;
+        this.#clipboardSha256 = digest;
+        this.#clipboardOrigin = this.#deviceId;
+        this.#clipboardUpdatedAtMs = Date.now();
+        this.#clipboardBaselineReady = true;
+        return;
+      }
+      if (this.#clipboardKind === "image" && digest === this.#clipboardSha256) return;
+      this.#clipboardKind = "image";
+      this.#clipboardMime = mime;
+      this.#clipboardText = "";
+      this.#clipboardImageBuf = sample.imageBuf;
+      this.#clipboardImageWidth = sample.width ?? null;
+      this.#clipboardImageHeight = sample.height ?? null;
+      this.#clipboardSha256 = digest;
+      this.#clipboardSeq += 1;
+      this.#clipboardOrigin = this.#deviceId;
+      this.#clipboardUpdatedAtMs = Date.now();
+      this.#fanoutClipboardEvent({ includeCloud: true, fromWatcher });
+      return;
+    }
+
+    const normalized = truncateUtf8Bytes(String(sample.text ?? ""), MAX_REMOTE_CLIPBOARD_BYTES);
     const digest = sha256Hex(normalized);
+    const nextKind = normalized.length > 0 ? "text" : "empty";
     if (!this.#clipboardBaselineReady) {
       // First observation after prepare only aligns baseline without broadcasting stale host secret
+      this.#clipboardKind = nextKind;
+      this.#clipboardMime = "text/plain";
       this.#clipboardText = normalized;
+      this.#clipboardImageBuf = null;
+      this.#clipboardImageWidth = null;
+      this.#clipboardImageHeight = null;
       this.#clipboardSha256 = digest;
       this.#clipboardOrigin = this.#deviceId;
       this.#clipboardUpdatedAtMs = Date.now();
       this.#clipboardBaselineReady = true;
       return;
     }
-    if (digest === this.#clipboardSha256) return;
+    if (this.#clipboardKind !== "image" && digest === this.#clipboardSha256) return;
+    this.#clipboardKind = nextKind;
+    this.#clipboardMime = "text/plain";
     this.#clipboardText = normalized;
+    this.#clipboardImageBuf = null;
+    this.#clipboardImageWidth = null;
+    this.#clipboardImageHeight = null;
     this.#clipboardSha256 = digest;
     this.#clipboardSeq += 1;
     this.#clipboardOrigin = this.#deviceId;
@@ -448,8 +537,8 @@ export class CatLinkRemoteControl {
     // Prefer single long-lived OS sequence watcher (zero repeated PowerShell cold-starts)
     if (!this.#clipboardWatcherStop && typeof this.#hostAdapter.startClipboardWatcher === "function") {
       const stopFn = this.#hostAdapter.startClipboardWatcher(
-        (text) => this.#ingestHostClipboardSample(text, { fromWatcher: true }),
-        { pollMs: this.#clipboardPollMs }
+        (sample) => this.#ingestHostClipboardSample(sample, { fromWatcher: true }),
+        { pollMs: this.#clipboardPollMs, multimodal: true }
       );
       if (typeof stopFn === "function") {
         this.#clipboardWatcherStop = stopFn;
@@ -648,28 +737,56 @@ export class CatLinkRemoteControl {
     }
   }
 
-  #fanoutClipboardEvent({ includeCloud = true } = {}) {
-    const eventData = {
+  #buildClipboardMetaPayload({ includeImageB64 = false } = {}) {
+    const isImage = this.#clipboardKind === "image" && Buffer.isBuffer(this.#clipboardImageBuf) && this.#clipboardImageBuf.length > 0;
+    const bytes = isImage ? this.#clipboardImageBuf.length : Buffer.byteLength(this.#clipboardText, "utf8");
+    const base = {
       device_id: this.#deviceId,
       origin_device_id: this.#clipboardOrigin,
       seq: this.#clipboardSeq,
+      kind: isImage ? "image" : this.#clipboardText.length > 0 ? "text" : "empty",
+      mime: isImage ? this.#clipboardMime || "image/png" : "text/plain",
       sha256: this.#clipboardSha256,
-      text: this.#clipboardText,
-      bytes: Buffer.byteLength(this.#clipboardText, "utf8"),
+      text: isImage ? "" : this.#clipboardText,
+      bytes,
+      width: isImage ? this.#clipboardImageWidth : null,
+      height: isImage ? this.#clipboardImageHeight : null,
+      image_url: isImage
+        ? `/api/v1/remote/clipboard/image?device_id=${encodeURIComponent(this.#deviceId)}&seq=${this.#clipboardSeq}`
+        : null,
       updated_at_ms: this.#clipboardUpdatedAtMs,
     };
+    if (includeImageB64 && isImage && this.#clipboardImageBuf.length <= MAX_INLINE_CLIPBOARD_IMAGE_BYTES) {
+      base.image_b64 = this.#clipboardImageBuf.toString("base64");
+    }
+    return base;
+  }
+
+  #fanoutClipboardEvent({ includeCloud = true } = {}) {
+    const eventData = this.#buildClipboardMetaPayload({ includeImageB64: false });
     this.#broadcastWs({ type: "remote_clipboard", data: eventData }, null);
     if (includeCloud && this.#ownerSyncEntity && this.#pool.getAuthenticatedNodeIds().length > 0) {
+      const isImage = eventData.kind === "image";
+      const proofFields = isImage
+        ? {
+            origin_device_id: this.#clipboardOrigin,
+            kind: "image",
+            mime: eventData.mime,
+            bytes: eventData.bytes,
+            sha256: this.#clipboardSha256,
+            updated_at_ms: this.#clipboardUpdatedAtMs,
+          }
+        : {
+            origin_device_id: this.#clipboardOrigin,
+            sha256: this.#clipboardSha256,
+            updated_at_ms: this.#clipboardUpdatedAtMs,
+          };
       const syncProofV2 = computeSyncProofV2(
         this.#authToken,
         CATLINK_OP_REMOTE_CLIPBOARD,
         this.#deviceId,
         String(this.#clipboardSeq),
-        {
-          origin_device_id: this.#clipboardOrigin,
-          sha256: this.#clipboardSha256,
-          updated_at_ms: this.#clipboardUpdatedAtMs,
-        }
+        proofFields
       );
       void this.#pool
         .sendMessage({
@@ -681,11 +798,16 @@ export class CatLinkRemoteControl {
             op: CATLINK_OP_REMOTE_CLIPBOARD,
             source: this.#pool.peerId,
             recipients: [this.#ownerSyncEntity],
-            body: this.#clipboardText,
+            // Never bloat cloud ringStore with multi-MB screenshot bytes; send lightweight image metadata only!
+            body: isImage ? "" : this.#clipboardText,
             meta: {
               device_id: this.#deviceId,
               origin_device_id: this.#clipboardOrigin,
               seq: this.#clipboardSeq,
+              kind: eventData.kind,
+              mime: eventData.mime,
+              bytes: eventData.bytes,
+              ...(isImage ? { width: eventData.width, height: eventData.height } : {}),
               sha256: this.#clipboardSha256,
               updated_at_ms: this.#clipboardUpdatedAtMs,
               sync_proof: syncProofV2,
@@ -695,6 +817,42 @@ export class CatLinkRemoteControl {
         })
         .catch(() => {});
     }
+  }
+
+  /**
+   * Forwards an authenticated peer desktop Bridge's `remote_clipboard` cloud notification to local
+   * WS clients WITHOUT mutating this machine's OS clipboard (active desktop_remote windows decide
+   * whether to pull & apply based on their currently focused target device_id).
+   */
+  forwardPeerClipboardToWs(peerEvent) {
+    if (this.#closed || !peerEvent || typeof peerEvent !== "object") return false;
+    const devId = sanitizeShortToken(peerEvent.device_id || "", 48);
+    if (!devId) return false;
+    const isImage = peerEvent.kind === "image";
+    const seq = Number(peerEvent.seq ?? 0) || 0;
+    this.#broadcastWs(
+      {
+        type: "remote_clipboard",
+        data: {
+          device_id: devId,
+          origin_device_id: sanitizeShortToken(peerEvent.origin_device_id || devId, 48) || devId,
+          seq,
+          kind: isImage ? "image" : peerEvent.text ? "text" : "empty",
+          mime: isImage ? normalizeClipboardImageMime(peerEvent.mime || "image/png") : "text/plain",
+          sha256: String(peerEvent.sha256 || ""),
+          text: isImage ? "" : String(peerEvent.text ?? ""),
+          bytes: Number(peerEvent.bytes ?? 0) || 0,
+          width: isImage ? (peerEvent.width ?? null) : null,
+          height: isImage ? (peerEvent.height ?? null) : null,
+          image_url: isImage
+            ? `/api/v1/remote/clipboard/image?device_id=${encodeURIComponent(devId)}&seq=${seq}`
+            : null,
+          updated_at_ms: Number(peerEvent.updated_at_ms ?? Date.now()),
+        },
+      },
+      null
+    );
+    return true;
   }
 
   async buildLocalDeviceSnapshot({ forceRefresh = false, includeWallpaperB64 = false } = {}) {
@@ -907,8 +1065,20 @@ export class CatLinkRemoteControl {
         };
         return { status: 200, body: { ok: true, ...data, data } };
       }
+      if (await this.#hasActiveApolloStreamSafe()) {
+        // Desktop/Moonlight client is actively streaming even without a registered session lease: do not kill!
+        this.#scheduleIdleShutdown(Math.max(this.#defaultIdleShutdownSec, 60), { force: false });
+        const data = {
+          warmed: false,
+          cancelled: true,
+          action: "kept_active_stream",
+          device_id: this.#deviceId,
+          active_session_count: 0,
+        };
+        return { status: 200, body: { ok: true, ...data, data } };
+      }
       this.#hostAdapter?.stopInputFocusProbe?.();
-      this.#scheduleIdleShutdown(0);
+      this.#scheduleIdleShutdown(0, { force: false });
       const data = {
         warmed: false,
         cancelled: true,
@@ -974,6 +1144,10 @@ export class CatLinkRemoteControl {
         this.#preparingCount === 0 &&
         (this.#warmupCancelled || !this.#warmupTimer)
       ) {
+        if (await this.#hasActiveApolloStreamSafe()) {
+          this.#scheduleIdleShutdown(Math.max(this.#defaultIdleShutdownSec, 60), { force: false });
+          return;
+        }
         this.#hostAdapter?.stopInputFocusProbe?.();
         await this.#hostAdapter.stopApollo().catch(() => {});
         this.#notifyPeerPresenceChanged();
@@ -1603,13 +1777,18 @@ export class CatLinkRemoteControl {
   async handleGetClipboard({ getParam } = {}) {
     const targetDevice = typeof getParam === "function" ? String(getParam("device_id") ?? getParam("host_id") ?? "").trim() : "";
     const directOnly = typeof getParam === "function" && (getParam("direct_only") === "1" || getParam("direct_only") === "true");
+    const includeImage = typeof getParam === "function" && (getParam("include_image") === "1" || getParam("include_image") === "true");
     if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
       const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
       if (remotePeer && !directOnly) {
         return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
           method: "GET",
           path: "/api/v1/remote/clipboard",
-          query: { device_id: remotePeer.device_id, direct_only: "1" },
+          query: {
+            device_id: remotePeer.device_id,
+            direct_only: "1",
+            ...(includeImage ? { include_image: "1" } : {}),
+          },
           timeoutMs: 8_000,
         });
       }
@@ -1624,22 +1803,67 @@ export class CatLinkRemoteControl {
         return await this.#peerSync.callPeerRpc(inferred.machine_id, {
           method: "GET",
           path: "/api/v1/remote/clipboard",
-          query: { device_id: inferred.device_id, direct_only: "1" },
+          query: {
+            device_id: inferred.device_id,
+            direct_only: "1",
+            ...(includeImage ? { include_image: "1" } : {}),
+          },
           timeoutMs: 8_000,
         });
       }
     }
     const readGen = this.#clipboardWriteGen;
     try {
-      const text = await this.#hostAdapter.readClipboardText();
-      if (!this.#closed && this.#clipboardWritingCount === 0 && readGen === this.#clipboardWriteGen) {
-        const digest = sha256Hex(text);
-        if (digest !== this.#clipboardSha256 || this.#clipboardUpdatedAtMs === 0) {
-          this.#clipboardText = text;
-          this.#clipboardSha256 = digest;
-          this.#clipboardSeq += 1;
-          this.#clipboardOrigin = this.#deviceId;
-          this.#clipboardUpdatedAtMs = Date.now();
+      if (typeof this.#hostAdapter?.readClipboardSnapshot === "function") {
+        const snap = await this.#hostAdapter.readClipboardSnapshot();
+        if (!this.#closed && this.#clipboardWritingCount === 0 && readGen === this.#clipboardWriteGen && snap) {
+          if (snap.kind === "image" && Buffer.isBuffer(snap.imageBuf) && snap.imageBuf.length > 0) {
+            const digest = snap.sha256 || crypto.createHash("sha256").update(snap.imageBuf).digest("hex");
+            if (this.#clipboardKind !== "image" || digest !== this.#clipboardSha256 || this.#clipboardUpdatedAtMs === 0) {
+              this.#clipboardKind = "image";
+              this.#clipboardMime = normalizeClipboardImageMime(snap.mime || "image/png");
+              this.#clipboardText = "";
+              this.#clipboardImageBuf = snap.imageBuf;
+              this.#clipboardImageWidth = snap.width ?? null;
+              this.#clipboardImageHeight = snap.height ?? null;
+              this.#clipboardSha256 = digest;
+              this.#clipboardSeq += 1;
+              this.#clipboardOrigin = this.#deviceId;
+              this.#clipboardUpdatedAtMs = Date.now();
+            }
+          } else {
+            const text = truncateUtf8Bytes(String(snap.text ?? ""), MAX_REMOTE_CLIPBOARD_BYTES);
+            const digest = sha256Hex(text);
+            if (this.#clipboardKind === "image" || digest !== this.#clipboardSha256 || this.#clipboardUpdatedAtMs === 0) {
+              this.#clipboardKind = text.length > 0 ? "text" : "empty";
+              this.#clipboardMime = "text/plain";
+              this.#clipboardText = text;
+              this.#clipboardImageBuf = null;
+              this.#clipboardImageWidth = null;
+              this.#clipboardImageHeight = null;
+              this.#clipboardSha256 = digest;
+              this.#clipboardSeq += 1;
+              this.#clipboardOrigin = this.#deviceId;
+              this.#clipboardUpdatedAtMs = Date.now();
+            }
+          }
+        }
+      } else {
+        const text = await this.#hostAdapter.readClipboardText();
+        if (!this.#closed && this.#clipboardWritingCount === 0 && readGen === this.#clipboardWriteGen) {
+          const digest = sha256Hex(text);
+          if (this.#clipboardKind === "image" || digest !== this.#clipboardSha256 || this.#clipboardUpdatedAtMs === 0) {
+            this.#clipboardKind = text.length > 0 ? "text" : "empty";
+            this.#clipboardMime = "text/plain";
+            this.#clipboardText = text;
+            this.#clipboardImageBuf = null;
+            this.#clipboardImageWidth = null;
+            this.#clipboardImageHeight = null;
+            this.#clipboardSha256 = digest;
+            this.#clipboardSeq += 1;
+            this.#clipboardOrigin = this.#deviceId;
+            this.#clipboardUpdatedAtMs = Date.now();
+          }
         }
       }
     } catch {
@@ -1650,17 +1874,235 @@ export class CatLinkRemoteControl {
       status: 200,
       body: {
         ok: true,
-        data: {
-          device_id: this.#deviceId,
-          origin_device_id: this.#clipboardOrigin,
-          seq: this.#clipboardSeq,
-          sha256: this.#clipboardSha256,
-          text: this.#clipboardText,
-          bytes: Buffer.byteLength(this.#clipboardText, "utf8"),
-          updated_at_ms: this.#clipboardUpdatedAtMs,
-        },
+        data: this.#buildClipboardMetaPayload({ includeImageB64: includeImage }),
       },
     };
+  }
+
+  async #applyLocalClipboardImage({ imageBuf, mime = "image/png", originDeviceId = "remote_client", includeCloud = true }) {
+    if (!Buffer.isBuffer(imageBuf) || imageBuf.length === 0) {
+      return { status: 400, body: { ok: false, error_code: "REMOTE_INVALID", error_message: "Clipboard image payload is empty" } };
+    }
+    if (imageBuf.length > MAX_REMOTE_CLIPBOARD_IMAGE_BYTES) {
+      return {
+        status: 413,
+        body: {
+          ok: false,
+          error_code: "CLIPBOARD_TOO_LARGE",
+          error_message: `Clipboard image (${imageBuf.length} bytes) exceeds ${MAX_REMOTE_CLIPBOARD_IMAGE_BYTES} bytes cap`,
+        },
+      };
+    }
+    const detected = detectImageFormat(imageBuf);
+    if (!detected) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "REMOTE_INVALID", error_message: "Unsupported clipboard image format (expected PNG/JPEG/BMP/WebP)" },
+      };
+    }
+    if (this.#clipboardWriteQueued >= MAX_CLIPBOARD_WRITE_QUEUE) {
+      return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Clipboard write queue is busy" } };
+    }
+    const normMime = normalizeClipboardImageMime(detected.mime || mime);
+    const digest = crypto.createHash("sha256").update(imageBuf).digest("hex");
+
+    this.#clipboardWriteQueued += 1;
+    const runWrite = async () => {
+      try {
+        if (this.#closed) {
+          return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+        }
+        for (const s of this.#sessions.values()) s.last_activity_ms = Date.now();
+        const unchanged = this.#clipboardKind === "image" && this.#clipboardUpdatedAtMs > 0 && digest === this.#clipboardSha256;
+        if (!unchanged) {
+          this.#clipboardWritingCount += 1;
+          this.#clipboardWriteGen += 1;
+          let writeMeta = null;
+          try {
+            if (typeof this.#hostAdapter?.writeClipboardImage === "function") {
+              writeMeta = await this.#hostAdapter.writeClipboardImage(imageBuf);
+              if (writeMeta?.seqNum > 0) this.#lastWrittenClipSeqNum = writeMeta.seqNum;
+            }
+          } finally {
+            this.#clipboardWriteGen += 1;
+            this.#clipboardWritingCount = Math.max(0, this.#clipboardWritingCount - 1);
+          }
+          if (this.#closed) {
+            return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+          }
+          this.#clipboardKind = "image";
+          this.#clipboardMime = normMime;
+          this.#clipboardText = "";
+          this.#clipboardImageBuf = imageBuf;
+          this.#clipboardImageWidth = writeMeta?.width ?? detected.width ?? null;
+          this.#clipboardImageHeight = writeMeta?.height ?? detected.height ?? null;
+          this.#clipboardSha256 = digest;
+          this.#clipboardSeq += 1;
+          this.#clipboardOrigin = originDeviceId;
+          this.#clipboardUpdatedAtMs = Date.now();
+          this.#clipboardBaselineReady = true;
+          this.#fanoutClipboardEvent({ includeCloud });
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              applied: !unchanged,
+              ...this.#buildClipboardMetaPayload({ includeImageB64: false }),
+            },
+          },
+        };
+      } finally {
+        this.#clipboardWriteQueued = Math.max(0, this.#clipboardWriteQueued - 1);
+      }
+    };
+    const next = this.#clipboardWriteChain.then(runWrite, runWrite);
+    this.#clipboardWriteChain = next.then(() => {}, () => {});
+    return await next;
+  }
+
+  async handleHttpClipboardImageGet(req, res, urlObj) {
+    const targetDevice = String(urlObj.searchParams.get("device_id") ?? urlObj.searchParams.get("host_id") ?? "").trim();
+    const directOnly = urlObj.searchParams.get("direct_only") === "1" || urlObj.searchParams.get("direct_only") === "true";
+    const rawInm = typeof req.headers["if-none-match"] === "string" ? req.headers["if-none-match"].trim() : "";
+    const normInm = rawInm ? rawInm.replace(/^W\//, "").replace(/^"|"$/g, "") : "";
+
+    if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
+      if (!directOnly && this.#peerSync?.fetchRemoteClipboardImage) {
+        const remoteImg = await this.#peerSync.fetchRemoteClipboardImage(targetDevice).catch(() => null);
+        if (remoteImg?.buf && remoteImg.buf.length > 0) {
+          const etag = `"${remoteImg.sha256 || remoteImg.etag}"`;
+          if (normInm && normInm === (remoteImg.sha256 || remoteImg.etag)) {
+            res.writeHead(304, { ETag: etag, "Referrer-Policy": "no-referrer" });
+            res.end();
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": remoteImg.mime || "image/png",
+            "Content-Length": String(remoteImg.buf.length),
+            ETag: etag,
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "X-Clipboard-Seq": String(remoteImg.seq ?? 0),
+            "X-Clipboard-Origin": String(remoteImg.origin_device_id || targetDevice),
+            "X-Clipboard-Sha256": String(remoteImg.sha256 || ""),
+            ...(remoteImg.width ? { "X-Clipboard-Width": String(remoteImg.width) } : {}),
+            ...(remoteImg.height ? { "X-Clipboard-Height": String(remoteImg.height) } : {}),
+          });
+          res.end(remoteImg.buf);
+          return;
+        }
+        writeJson(res, 404, { ok: false, error_code: "CLIPBOARD_IMAGE_UNAVAILABLE", error_message: "Remote clipboard currently has no image" });
+        return;
+      }
+      writeJson(res, 404, { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${sanitizeShortToken(targetDevice, 64)}` });
+      return;
+    }
+
+    if (!this.#clipboardImageBuf || this.#clipboardKind !== "image" || !this.#clipboardWatcherStop) {
+      await this.handleGetClipboard({ getParam: () => "" });
+    }
+    if (this.#clipboardKind !== "image" || !Buffer.isBuffer(this.#clipboardImageBuf) || this.#clipboardImageBuf.length === 0) {
+      writeJson(res, 404, { ok: false, error_code: "CLIPBOARD_IMAGE_UNAVAILABLE", error_message: "Local clipboard currently has no image" });
+      return;
+    }
+    const etag = `"${this.#clipboardSha256}"`;
+    if (normInm && normInm === this.#clipboardSha256) {
+      res.writeHead(304, { ETag: etag, "Referrer-Policy": "no-referrer" });
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": this.#clipboardMime || "image/png",
+      "Content-Length": String(this.#clipboardImageBuf.length),
+      ETag: etag,
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "X-Clipboard-Seq": String(this.#clipboardSeq),
+      "X-Clipboard-Origin": String(this.#clipboardOrigin || this.#deviceId),
+      "X-Clipboard-Sha256": String(this.#clipboardSha256 || ""),
+      ...(this.#clipboardImageWidth ? { "X-Clipboard-Width": String(this.#clipboardImageWidth) } : {}),
+      ...(this.#clipboardImageHeight ? { "X-Clipboard-Height": String(this.#clipboardImageHeight) } : {}),
+    });
+    res.end(this.#clipboardImageBuf);
+  }
+
+  async handleHttpClipboardImagePost(req, res, urlObj) {
+    if (this.#closed) {
+      writeJson(res, 503, { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" });
+      return;
+    }
+    if (!this.#checkRateLimit("clipboard", 24, 10_000)) {
+      writeJson(res, 429, { ok: false, error_code: "RATE_LIMITED", error_message: "Too many clipboard sync requests" });
+      return;
+    }
+    const targetDevice = String(urlObj.searchParams.get("device_id") ?? urlObj.searchParams.get("host_id") ?? "").trim();
+    const directOnly = urlObj.searchParams.get("direct_only") === "1" || urlObj.searchParams.get("direct_only") === "true";
+    const originDeviceId =
+      sanitizeShortToken(urlObj.searchParams.get("origin_device_id") || req.headers["x-clipboard-origin"] || "remote_client", 48) ||
+      "remote_client";
+    const mime = normalizeClipboardImageMime(req.headers["content-type"] || "image/png");
+
+    let imageBuf;
+    try {
+      imageBuf = await new Promise((resolve, reject) => {
+        const chunks = [];
+        let total = 0;
+        let settled = false;
+        req.on("data", (chunk) => {
+          if (settled) return;
+          total += chunk.length;
+          if (total > MAX_REMOTE_CLIPBOARD_IMAGE_BYTES) {
+            settled = true;
+            req.pause();
+            reject(createRelayError("CLIPBOARD_TOO_LARGE", `Clipboard image exceeds ${MAX_REMOTE_CLIPBOARD_IMAGE_BYTES} bytes cap`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        req.on("end", () => {
+          if (!settled) {
+            settled = true;
+            resolve(Buffer.concat(chunks, total));
+          }
+        });
+        req.on("error", (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+      });
+    } catch (err) {
+      res.setHeader("Connection", "close");
+      writeJson(res, mapGatewayErrorToStatus(err), {
+        ok: false,
+        error_code: err?.code || "REMOTE_INVALID",
+        error_message: err?.message || "Failed to read clipboard image body",
+      });
+      return;
+    }
+
+    if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
+      if (!directOnly && this.#peerSync?.pushRemoteClipboardImage) {
+        const remoteRes = await this.#peerSync.pushRemoteClipboardImage(targetDevice, {
+          buf: imageBuf,
+          mime,
+          originDeviceId,
+          sha256: crypto.createHash("sha256").update(imageBuf).digest("hex"),
+        });
+        writeJson(res, remoteRes.status, remoteRes.body);
+        return;
+      }
+      writeJson(res, 404, { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${sanitizeShortToken(targetDevice, 64)}` });
+      return;
+    }
+
+    const result = await this.#applyLocalClipboardImage({ imageBuf, mime, originDeviceId, includeCloud: true });
+    writeJson(res, result.status, result.body);
   }
 
   async handlePostClipboard({ body, source = "local_http" }) {
@@ -1671,13 +2113,55 @@ export class CatLinkRemoteControl {
       return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many clipboard sync requests" } };
     }
     const payload = body && typeof body === "object" && !Array.isArray(body) ? body : null;
-    if (!payload || typeof payload.text !== "string") {
+    if (!payload) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "REMOTE_INVALID", error_message: "Clipboard JSON object body is required" },
+      };
+    }
+
+    const isImageReq = payload.kind === "image" || (typeof payload.image_b64 === "string" && payload.image_b64.length > 0);
+    const targetDevice = String(payload.device_id ?? payload.host_id ?? "").trim();
+    const originDeviceId = sanitizeShortToken(payload.origin_device_id || "remote_client", 48) || "remote_client";
+
+    if (isImageReq) {
+      if (typeof payload.image_b64 !== "string" || !payload.image_b64.trim()) {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "REMOTE_INVALID", error_message: "Clipboard image_b64 string is required for kind='image'" },
+        };
+      }
+      const rawB64 = payload.image_b64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, "").trim();
+      const imageBuf = Buffer.from(rawB64, "base64");
+      const mime = normalizeClipboardImageMime(payload.mime || "image/png");
+      if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
+        if (!payload._proxied && this.#peerSync?.pushRemoteClipboardImage) {
+          return await this.#peerSync.pushRemoteClipboardImage(targetDevice, {
+            buf: imageBuf,
+            mime,
+            originDeviceId,
+            sha256: crypto.createHash("sha256").update(imageBuf).digest("hex"),
+          });
+        }
+        return {
+          status: 404,
+          body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${targetDevice}` },
+        };
+      }
+      return await this.#applyLocalClipboardImage({
+        imageBuf,
+        mime,
+        originDeviceId,
+        includeCloud: source !== "inbound_cloud",
+      });
+    }
+
+    if (typeof payload.text !== "string") {
       return {
         status: 400,
         body: { ok: false, error_code: "REMOTE_INVALID", error_message: "Clipboard string field 'text' is required" },
       };
     }
-    const targetDevice = String(payload.device_id ?? payload.host_id ?? "").trim();
     if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
       const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
       if (remotePeer && !payload._proxied) {
@@ -1723,7 +2207,6 @@ export class CatLinkRemoteControl {
       };
     }
 
-    const originDeviceId = sanitizeShortToken(payload.origin_device_id || "remote_client", 48) || "remote_client";
     const digest = sha256Hex(payload.text);
     const includeCloud = source !== "inbound_cloud";
 
@@ -1737,13 +2220,18 @@ export class CatLinkRemoteControl {
 
         // Only trust cached sha256 short-circuit when an active session monitor keeps cache fresh
         let unchanged = false;
-        if (this.#sessions.size > 0 && this.#clipboardUpdatedAtMs > 0 && digest === this.#clipboardSha256) {
+        if (this.#sessions.size > 0 && this.#clipboardUpdatedAtMs > 0 && this.#clipboardKind !== "image" && digest === this.#clipboardSha256) {
           unchanged = true;
         } else if (this.#sessions.size === 0) {
           try {
             const liveText = await this.#hostAdapter.readClipboardText();
             if (sha256Hex(liveText) === digest) {
+              this.#clipboardKind = liveText.length > 0 ? "text" : "empty";
+              this.#clipboardMime = "text/plain";
               this.#clipboardText = liveText;
+              this.#clipboardImageBuf = null;
+              this.#clipboardImageWidth = null;
+              this.#clipboardImageHeight = null;
               this.#clipboardSha256 = digest;
               this.#clipboardUpdatedAtMs = Date.now();
               unchanged = true;
@@ -1755,7 +2243,8 @@ export class CatLinkRemoteControl {
           this.#clipboardWritingCount += 1;
           this.#clipboardWriteGen += 1; // Invalidate reads started before write
           try {
-            await this.#hostAdapter.writeClipboardText(payload.text);
+            const writeMeta = await this.#hostAdapter.writeClipboardText(payload.text);
+            if (writeMeta?.seqNum > 0) this.#lastWrittenClipSeqNum = writeMeta.seqNum;
           } finally {
             this.#clipboardWriteGen += 1; // Invalidate any read started mid-write
             this.#clipboardWritingCount = Math.max(0, this.#clipboardWritingCount - 1);
@@ -1763,7 +2252,12 @@ export class CatLinkRemoteControl {
           if (this.#closed) {
             return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
           }
+          this.#clipboardKind = payload.text.length > 0 ? "text" : "empty";
+          this.#clipboardMime = "text/plain";
           this.#clipboardText = payload.text;
+          this.#clipboardImageBuf = null;
+          this.#clipboardImageWidth = null;
+          this.#clipboardImageHeight = null;
           this.#clipboardSha256 = digest;
           this.#clipboardSeq += 1;
           this.#clipboardOrigin = originDeviceId;
@@ -1777,12 +2271,7 @@ export class CatLinkRemoteControl {
             ok: true,
             data: {
               applied: !unchanged,
-              device_id: this.#deviceId,
-              origin_device_id: this.#clipboardOrigin,
-              seq: this.#clipboardSeq,
-              sha256: this.#clipboardSha256,
-              bytes,
-              updated_at_ms: this.#clipboardUpdatedAtMs,
+              ...this.#buildClipboardMetaPayload({ includeImageB64: false }),
             },
           },
         };
@@ -2115,9 +2604,15 @@ export class CatLinkRemoteControl {
     this.#sessions.clear();
     this.#proxiedRemoteSessions.clear();
     this.#stopAllTunnels();
+    this.#clipboardKind = "empty";
+    this.#clipboardMime = "text/plain";
     this.#clipboardText = "";
+    this.#clipboardImageBuf = null;
+    this.#clipboardImageWidth = null;
+    this.#clipboardImageHeight = null;
     this.#clipboardSha256 = sha256Hex("");
     this.#clipboardBaselineReady = false;
+    this.#lastWrittenClipSeqNum = 0;
     this.#rateBuckets.clear();
     this.#hostAdapter?.close?.();
   }

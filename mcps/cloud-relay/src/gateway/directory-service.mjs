@@ -268,24 +268,39 @@ export class CatLinkDirectoryService {
     const enrichedMembers = Array.isArray(boardMembers) ? this.enrichBoardMemberList(boardMembers) : [];
 
     const out = [];
+    const seenKeys = new Set();
+    const pushUnique = (val) => {
+      const k = typeof val === "string" ? val : JSON.stringify(val);
+      if (seenKeys.has(k)) return;
+      seenKeys.add(k);
+      out.push(val);
+    };
     for (const rawItem of mentions) {
       if (rawItem && typeof rawItem === "object" && !Array.isArray(rawItem)) {
-        out.push(rawItem);
+        pushUnique(rawItem);
         continue;
       }
       if (typeof rawItem !== "string") continue;
       const trimmed = rawItem.trim().replace(/^@+/, "").trim();
       if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      if (lower === "all" || trimmed === "全体成员" || trimmed === "所有人") {
+        for (const m of enrichedMembers) {
+          if (m?.member_key && !m.member_key.includes('"owner-catlink"')) {
+            pushUnique(m.member_key);
+          }
+        }
+        continue;
+      }
       if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-        out.push(trimmed);
+        pushUnique(trimmed);
         continue;
       }
       if (/^[^/\s]+\/[^/\s]+\/[^/\s]+(?:\/[^/\s]+)?$/.test(trimmed)) {
-        out.push(trimmed);
+        pushUnique(trimmed);
         continue;
       }
 
-      const lower = trimmed.toLowerCase();
       const matched = enrichedMembers.find(
         (m) =>
           (m.member_key && m.member_key === trimmed) ||
@@ -296,17 +311,17 @@ export class CatLinkDirectoryService {
           (m.alias && m.alias.toLowerCase() === lower)
       );
       if (matched?.member_key) {
-        out.push(matched.member_key);
+        pushUnique(matched.member_key);
         continue;
       }
       if (trimmed.startsWith("conv:")) {
         const parts = trimmed.split(":");
         if (parts.length >= 4) {
-          out.push(`${parts[1]}/${parts[2]}/${parts.slice(3).join(":")}`);
+          pushUnique(`${parts[1]}/${parts[2]}/${parts.slice(3).join(":")}`);
           continue;
         }
       }
-      out.push({ contact: trimmed });
+      pushUnique({ contact: trimmed });
     }
     return out;
   }

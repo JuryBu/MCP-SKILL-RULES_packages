@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
+import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import os from "node:os";
@@ -11,11 +12,19 @@ import { promisify } from "node:util";
 import { createRelayError } from "../protocol.mjs";
 import { truncateUtf8Bytes } from "./http-utils.mjs";
 import { WindowsInputFocusProbe } from "./remote-input-focus.mjs";
+import {
+  MAX_INLINE_CLIPBOARD_IMAGE_BYTES,
+  MAX_REMOTE_CLIPBOARD_IMAGE_BYTES,
+  readWin32ClipboardSnapshot,
+  startWin32MultimodalClipboardWatcher,
+  writeWin32ClipboardImage,
+} from "./remote-clipboard-win32.mjs";
 
 const execFileAsync = promisify(execFile);
 
 export const MAX_WALLPAPER_THUMB_BYTES = 80 * 1024; // 80 KiB strict cap
 export const MAX_REMOTE_CLIPBOARD_BYTES = 256 * 1024; // 256 KiB UTF-8 cap
+export { MAX_REMOTE_CLIPBOARD_IMAGE_BYTES, MAX_INLINE_CLIPBOARD_IMAGE_BYTES };
 // Apollo v0.4.6 full client permission bitmask (_all = inputs + operations + actions including launch=67108864)
 export const APOLLO_FULL_CLIENT_PERM = 119480064;
 const MAX_APOLLO_RESPONSE_BYTES = 65_536;
@@ -890,14 +899,36 @@ if (-not $written) { exit 2 }
 
   /**
    * Starts a single lightweight hidden PowerShell watcher for active remote sessions.
-   * Calls Win32 GetClipboardSequenceNumber() in-process (~0% CPU, zero repeated CLR cold-starts)
-   * and only reads/emits clipboard text when the OS sequence number actually changes.
+   * Calls Win32 GetClipboardSequenceNumber() in-process (~0% CPU, zero repeated CLR cold-starts).
+   * When `multimodal: true`, emits `{ kind, text, imageBuf, mime, width, height, sha256, seqNum }`.
    */
-  startClipboardWatcher(onTextChange, { pollMs = 600 } = {}) {
+  startClipboardWatcher(onTextChange, { pollMs = 600, multimodal = false } = {}) {
     if (process.platform !== "win32" || this.#closed || typeof onTextChange !== "function") {
       return null;
     }
     this.stopClipboardWatcher();
+    if (multimodal) {
+      const handle = startWin32MultimodalClipboardWatcher(
+        (sample) => {
+          if (this.#closed || this.#clipWatcherChild !== handle.child) return;
+          onTextChange(sample);
+        },
+        {
+          pollMs,
+          maxTextBytes: MAX_REMOTE_CLIPBOARD_BYTES,
+          maxImageBytes: MAX_REMOTE_CLIPBOARD_IMAGE_BYTES,
+        }
+      );
+      if (!handle) return null;
+      this.#clipWatcherChild = handle.child;
+      handle.child.once("exit", () => {
+        if (this.#clipWatcherChild === handle.child) this.#clipWatcherChild = null;
+      });
+      return () => {
+        if (this.#clipWatcherChild === handle.child) this.#clipWatcherChild = null;
+        handle.stop();
+      };
+    }
     const interval = clampedFiniteInt(pollMs, 600, 200, 5_000);
     const ps = `
 $ErrorActionPreference = 'SilentlyContinue'
@@ -995,41 +1026,64 @@ while ($true) {
     this.#focusProbe.stop();
   }
 
+  async readClipboardSnapshot() {
+    if (process.platform !== "win32") {
+      return { kind: "empty", mime: "text/plain", text: "", imageBuf: null, bytes: 0, sha256: crypto.createHash("sha256").update("").digest("hex"), width: null, height: null, seqNum: 0 };
+    }
+    return await readWin32ClipboardSnapshot({
+      maxTextBytes: MAX_REMOTE_CLIPBOARD_BYTES,
+      maxImageBytes: MAX_REMOTE_CLIPBOARD_IMAGE_BYTES,
+    });
+  }
+
+  async writeClipboardImage(imageBuf) {
+    return await writeWin32ClipboardImage(imageBuf, {
+      maxImageBytes: MAX_REMOTE_CLIPBOARD_IMAGE_BYTES,
+    });
+  }
+
   async writeClipboardText(text) {
     const str = String(text ?? "");
     const buf = Buffer.from(str, "utf8");
     if (buf.length > MAX_REMOTE_CLIPBOARD_BYTES) {
       throw createRelayError("CLIPBOARD_TOO_LARGE", `Clipboard text exceeds ${MAX_REMOTE_CLIPBOARD_BYTES} bytes limit`);
     }
-    if (process.platform !== "win32") return;
+    if (process.platform !== "win32") return { seqNum: 0 };
     const b64 = buf.toString("base64");
     const ps = [
+      "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);",
+      "Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class CatLinkClipTxtSeq { [DllImport(\"user32.dll\")] public static extern uint GetClipboardSequenceNumber(); }';",
       "$b64 = [Console]::In.ReadToEnd().Trim();",
       "if ([string]::IsNullOrEmpty($b64)) { Set-Clipboard -Value $null } else {",
       "  $txt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64));",
       "  if ($txt.Length -eq 0) { Set-Clipboard -Value $null } else { Set-Clipboard -Value $txt }",
-      "}",
+      "};",
+      "[CatLinkClipTxtSeq]::GetClipboardSequenceNumber()",
     ].join(" ");
-    await new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       let settled = false;
-      const done = (err) => {
+      const done = (err, val) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         if (err) reject(err);
-        else resolve();
+        else resolve(val);
       };
       const child = spawn(
         "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
-        { stdio: ["pipe", "ignore", "pipe"], windowsHide: true }
+        { stdio: ["pipe", "pipe", "pipe"], windowsHide: true }
       );
+      let stdoutStr = "";
       let stderrLen = 0;
       const timer = setTimeout(() => {
         try { child.kill(); } catch {}
         done(createRelayError("CLIPBOARD_WRITE_TIMEOUT", "Timed out writing system clipboard"));
       }, 4_000);
       timer.unref?.();
+      child.stdout.on("data", (d) => {
+        if (stdoutStr.length < 256) stdoutStr += d.toString("utf8");
+      });
       child.stderr.on("data", (d) => {
         stderrLen += d.length;
         if (stderrLen > 2048) child.stderr.pause();
@@ -1037,7 +1091,8 @@ while ($true) {
       child.stdin.on("error", () => {}); // Prevent unhandled EPIPE crash if PowerShell exits early
       child.once("error", () => done(createRelayError("CLIPBOARD_WRITE_FAILED", "Failed to launch clipboard writer")));
       child.once("exit", (code) => {
-        if (code === 0) done(null);
+        const seqNum = Number(String(stdoutStr).trim().split(/\r?\n/).pop() ?? 0) || 0;
+        if (code === 0) done(null, { seqNum });
         else done(createRelayError("CLIPBOARD_WRITE_FAILED", `Clipboard write failed with exit code ${code ?? -1}`));
       });
       child.stdin.end(b64, "utf8");
@@ -1068,6 +1123,57 @@ while ($true) {
       web_ready: webUp,
       ports: { ...this.#apolloPorts },
     };
+  }
+
+  /**
+   * Probes loopback Apollo `/serverinfo` (unauthenticated GameStream XML) and falls back to
+   * `/api/clients/list` `connected` flag to determine whether any Moonlight/CatLink client is
+   * actively streaming right now. Prevents automatic warmup/idle reclaimers from ever killing a live stream!
+   */
+  async hasActiveApolloStream({ timeoutMs = 1_500 } = {}) {
+    const httpPort = Number(this.#apolloPorts?.http ?? 47989);
+    if (Number.isInteger(httpPort) && httpPort >= 1 && httpPort <= 65535) {
+      const xml = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
+        };
+        const req = http.request(
+          { host: "127.0.0.1", port: httpPort, path: "/serverinfo", method: "GET", timeout: timeoutMs },
+          (res) => {
+            const chunks = [];
+            let total = 0;
+            res.on("data", (c) => {
+              total += c.length;
+              if (total <= 32_768) chunks.push(c);
+            });
+            res.on("end", () => finish(Buffer.concat(chunks).toString("utf8")));
+            res.on("error", () => finish(""));
+          }
+        );
+        req.on("timeout", () => {
+          try { req.destroy(); } catch {}
+          finish("");
+        });
+        req.on("error", () => finish(""));
+        req.end();
+      });
+      if (xml) {
+        const gameMatch = /<currentgame>\s*(\d+)\s*<\/currentgame>/i.exec(xml);
+        if (gameMatch && Number(gameMatch[1]) > 0) return true;
+        if (/<state>[^<]*_BUSY\s*<\/state>/i.test(xml)) return true;
+      }
+    }
+    try {
+      const listRes = await this.#callApolloAdminApi("/api/clients/list", { method: "GET", timeoutMs });
+      if (listRes.status >= 200 && listRes.status < 300) {
+        const certs = Array.isArray(listRes.json?.named_certs) ? listRes.json.named_certs : [];
+        if (certs.some((c) => c && c.connected === true)) return true;
+      }
+    } catch {}
+    return false;
   }
 
   async #loginApolloCookie() {
