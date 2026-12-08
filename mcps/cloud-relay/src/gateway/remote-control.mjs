@@ -80,6 +80,7 @@ export class CatLinkRemoteControl {
   #rateLimitDisabled;
   #explicitRemoteReady = null;
   #peerSync = null;
+  #extraCapabilitiesProvider = null;
 
   #sessions = new Map(); // sessionId -> sessionObj
   #proxiedRemoteSessions = new Map(); // sessionId -> { machine_id, device_id, created_at_ms }
@@ -235,6 +236,26 @@ export class CatLinkRemoteControl {
 
   setPeerSync(peerSync) {
     this.#peerSync = peerSync ?? null;
+  }
+
+  setExtraCapabilitiesProvider(provider) {
+    this.#extraCapabilitiesProvider = typeof provider === "function" ? provider : null;
+  }
+
+  get relaySni() {
+    return this.#relaySni;
+  }
+
+  signSessionTicket(claims) {
+    return this.#signSessionTicket(claims);
+  }
+
+  buildRelayEndpoints() {
+    return this.#buildRelayEndpoints();
+  }
+
+  getLanIps() {
+    return this.#hostAdapter.getLanIps();
   }
 
   isRemoteReady() {
@@ -911,9 +932,12 @@ export class CatLinkRemoteControl {
 
   async buildLocalDeviceSnapshot({ forceRefresh = false, includeWallpaperB64 = false } = {}) {
     // Refresh hardware capabilities first so wallpaper thumbnail always sees the fresh path on ?refresh=1
-    const [caps, apollo] = await Promise.all([
+    const [caps, apollo, extraCaps] = await Promise.all([
       this.#hostAdapter.getHostCapabilities({ forceRefresh }),
       this.#hostAdapter.getApolloStatus(),
+      this.#extraCapabilitiesProvider
+        ? Promise.resolve(this.#extraCapabilitiesProvider({ forceRefresh })).catch(() => ({}))
+        : Promise.resolve({}),
     ]);
     const thumb = await this.#hostAdapter.getWallpaperThumbnail({ caps });
 
@@ -963,6 +987,12 @@ export class CatLinkRemoteControl {
       privacy_warning: this.#privacyWarning,
       privacy_lost: Boolean(this.#privacyLost),
       privacy_reason: this.#privacyReason,
+      exec_supported: Boolean(extraCaps?.exec_supported),
+      terminal_supported: Boolean(extraCaps?.terminal_supported),
+      os_shell: String(extraCaps?.os_shell || (process.platform === "win32" ? "powershell" : "bash")),
+      ssh_supported: Boolean(extraCaps?.ssh_supported),
+      ssh_port: Number(extraCaps?.ssh_port ?? 22) || 22,
+      ssh_user: String(extraCaps?.ssh_user ?? ""),
       gpus: caps.gpus,
       gpu_encoders: caps.gpu_encoders,
       displays: caps.displays,

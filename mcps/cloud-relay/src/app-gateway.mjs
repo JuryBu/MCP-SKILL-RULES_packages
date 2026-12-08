@@ -54,6 +54,9 @@ import { CatLinkDeliveryTracker } from "./gateway/delivery-tracker.mjs";
 import { CatLinkDirectoryService } from "./gateway/directory-service.mjs";
 import { CatLinkOwnerOutboundBridge } from "./gateway/owner-outbound.mjs";
 import { CatLinkRemoteControl } from "./gateway/remote-control.mjs";
+import { CatLinkRemoteExec } from "./gateway/remote-exec.mjs";
+import { CatLinkRemoteSsh } from "./gateway/remote-ssh.mjs";
+import { CatLinkRemoteTerminal } from "./gateway/remote-terminal.mjs";
 import { CatLinkPeerSync } from "./gateway/peer-sync.mjs";
 import { handleMessageAndBoardRoutes } from "./gateway/routes-messages.mjs";
 import { handleSystemAndSyncRoutes } from "./gateway/routes-system.mjs";
@@ -86,6 +89,9 @@ export class LocalAppGateway {
   #directoryService;
   #ownerOutboundBridge;
   #remoteControl;
+  #remoteExec;
+  #remoteSsh;
+  #remoteTerminal;
   #peerSync;
 
   #server = null;
@@ -234,6 +240,50 @@ export class LocalAppGateway {
         lanIpsProvider,
       });
 
+    const rcCfg = remoteConfig && typeof remoteConfig === "object" ? remoteConfig : {};
+    this.#remoteExec = new CatLinkRemoteExec({
+      pool,
+      deviceId: this.#remoteControl.deviceId,
+      matchesLocalDevice: (id) => this.#remoteControl.matchesLocalDevice(id),
+      workDir: path.join(bundleWorkDir, "remote-exec"),
+      execEnabled: rcCfg.exec_enabled !== false,
+      rateLimitDisabled: rcCfg.rate_limit_disabled === true,
+    });
+
+    this.#remoteSsh = new CatLinkRemoteSsh({
+      pool,
+      deviceId: this.#remoteControl.deviceId,
+      matchesLocalDevice: (id) => this.#remoteControl.matchesLocalDevice(id),
+      signSessionTicket: (claims) => this.#remoteControl.signSessionTicket(claims),
+      buildRelayEndpoints: () => this.#remoteControl.buildRelayEndpoints(),
+      getLanIps: () => this.#remoteControl.getLanIps(),
+      relaySni: this.#remoteControl.relaySni,
+      sshPort: Number(rcCfg.ssh_port ?? 22) || 22,
+      sshUser: typeof rcCfg.ssh_user === "string" ? rcCfg.ssh_user : "",
+      sshEnabled: rcCfg.ssh_enabled !== false,
+      rateLimitDisabled: rcCfg.rate_limit_disabled === true,
+    });
+
+    this.#remoteTerminal = new CatLinkRemoteTerminal({
+      pool,
+      deviceId: this.#remoteControl.deviceId,
+      matchesLocalDevice: (id) => this.#remoteControl.matchesLocalDevice(id),
+      terminalEnabled: rcCfg.terminal_enabled !== false,
+      rateLimitDisabled: rcCfg.rate_limit_disabled === true,
+    });
+
+    this.#remoteControl.setExtraCapabilitiesProvider(async ({ forceRefresh = false } = {}) => {
+      const sshCaps = await this.#remoteSsh
+        .probeLocalSsh({ forceRefresh })
+        .catch(() => ({ ssh_supported: false, ssh_port: 22, ssh_user: "" }));
+      const termCaps = this.#remoteTerminal.getCapabilities();
+      return {
+        exec_supported: this.#remoteExec.enabled,
+        ...termCaps,
+        ...sshCaps,
+      };
+    });
+
     const psc = peerSyncConfig && typeof peerSyncConfig === "object" ? peerSyncConfig : {};
     this.#peerSync = new CatLinkPeerSync({
       pool,
@@ -250,6 +300,9 @@ export class LocalAppGateway {
     });
     this.#mediaRoutes.setPeerSync(this.#peerSync);
     this.#remoteControl.setPeerSync(this.#peerSync);
+    this.#remoteExec.setPeerSync(this.#peerSync);
+    this.#remoteSsh.setPeerSync(this.#peerSync);
+    this.#remoteTerminal.setPeerSync(this.#peerSync);
 
     this.#directoryService = new CatLinkDirectoryService({
       pool,
@@ -282,6 +335,18 @@ export class LocalAppGateway {
 
   get remoteControl() {
     return this.#remoteControl;
+  }
+
+  get remoteExec() {
+    return this.#remoteExec;
+  }
+
+  get remoteSsh() {
+    return this.#remoteSsh;
+  }
+
+  get remoteTerminal() {
+    return this.#remoteTerminal;
   }
 
   get peerSync() {
@@ -456,6 +521,9 @@ export class LocalAppGateway {
     this.#deliveryTracker.resetForStart();
     this.#directoryService.resetForStart();
     this.#remoteControl.resetForStart();
+    this.#remoteExec.resetForStart();
+    this.#remoteSsh.resetForStart();
+    this.#remoteTerminal.resetForStart();
 
     try {
       this.#pool.backfillOwnerLogicalEntities(this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY);
@@ -468,7 +536,7 @@ export class LocalAppGateway {
       });
     });
     srv.headersTimeout = 30_000;
-    srv.requestTimeout = 120_000;
+    srv.requestTimeout = 330_000;
 
     srv.on("connection", (socket) => {
       this.#httpSockets.add(socket);
@@ -513,10 +581,17 @@ export class LocalAppGateway {
 
   handleClientWsUpgrade(req, socket, head, { source = "local_http" } = {}) {
     socket.on("error", () => {});
-    if (req.headers.origin && source === "local_http" && !isAllowedLocalCorsOrigin(req.headers.origin)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-      socket.destroy();
-      return;
+    if (req.headers.origin) {
+      const originAllowed =
+        source === "local_http"
+          ? isAllowedLocalCorsOrigin(req.headers.origin)
+          : isAllowedLocalCorsOrigin(req.headers.origin) ||
+            req.headers.origin === "https://appassets.androidplatform.net";
+      if (!originAllowed) {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
     }
     let urlObj;
     try {
@@ -526,7 +601,9 @@ export class LocalAppGateway {
       socket.destroy();
       return;
     }
-    if (urlObj.pathname !== "/api/v1/ws") {
+    const isMainWs = urlObj.pathname === "/api/v1/ws";
+    const isTerminalWs = urlObj.pathname === "/ws/terminal" || urlObj.pathname === "/api/v1/terminal/ws";
+    if (!isMainWs && !isTerminalWs) {
       socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
@@ -535,6 +612,17 @@ export class LocalAppGateway {
     if (!timingSafeTokenEqual(token, this.#authToken)) {
       socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       socket.destroy();
+      return;
+    }
+    if (isTerminalWs) {
+      this.#remoteTerminal.handleWsUpgrade(req, socket, {
+        sessionId: urlObj.searchParams.get("session_id") ?? "",
+        deviceId:
+          String(urlObj.searchParams.get("device_id") ?? "").trim() ||
+          String(urlObj.searchParams.get("host_id") ?? "").trim(),
+        afterSeq: Number(urlObj.searchParams.get("after_seq") ?? 0) || 0,
+        head,
+      });
       return;
     }
     const upgrade = String(req.headers.upgrade ?? "").toLowerCase();
@@ -632,7 +720,7 @@ export class LocalAppGateway {
           ok: true,
           service: "cloud-relay-app-gateway",
           version: "1.7",
-          bridge_version: "1.8.0",
+          bridge_version: "1.9.0",
           peer_id: this.#pool.peerId,
           machine_id: this.#pool.machineId,
           epoch: this.#pool.epoch,
@@ -743,6 +831,44 @@ export class LocalAppGateway {
     }
     if (upperMethod === "POST" && pathname === "/api/v1/remote/signal") {
       return await this.#remoteControl.handleSignal({ body });
+    }
+
+    // 3c. Batch 2: Controlled cross-machine exec (+ anti-suicide network guard), tunneled OpenSSH, and zero-VRAM ConPTY terminal
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/exec") {
+      return await this.#remoteExec.handleExec({ body });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/exec/guard/confirm") {
+      return await this.#remoteExec.handleGuardConfirm({ body });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/exec/guard/rollback") {
+      return await this.#remoteExec.handleGuardRollback({ body });
+    }
+    if (upperMethod === "GET" && pathname === "/api/v1/remote/exec/guard/status") {
+      return await this.#remoteExec.handleGuardStatus({ getParam });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/ssh/prepare") {
+      return await this.#remoteSsh.handleSshPrepare({ body });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/ssh/stop") {
+      return await this.#remoteSsh.handleSshStop({ body });
+    }
+    if (upperMethod === "GET" && pathname === "/api/v1/remote/ssh/sessions") {
+      return await this.#remoteSsh.handleListSshSessions({ getParam });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/terminal/open") {
+      return await this.#remoteTerminal.handleOpen({ body });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/terminal/input") {
+      return await this.#remoteTerminal.handleInput({ body });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/terminal/resize") {
+      return await this.#remoteTerminal.handleResize({ body });
+    }
+    if (upperMethod === "GET" && pathname === "/api/v1/terminal/poll") {
+      return await this.#remoteTerminal.handlePoll({ getParam });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/terminal/close") {
+      return await this.#remoteTerminal.handleClose({ body });
     }
 
     // 4. Messages, state tracks & boards
@@ -947,6 +1073,9 @@ export class LocalAppGateway {
       this.#directoryService.close();
       this.#diagnosticsStore.close();
       this.#remoteControl.close();
+      this.#remoteExec.close();
+      this.#remoteSsh.close();
+      await this.#remoteTerminal.close().catch(() => {});
       this.#mediaStore.clearTransientState();
       this.#deliveryTracker.close();
       this.#unbindPoolEvents();

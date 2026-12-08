@@ -399,7 +399,7 @@ export async function startCatLinkBridge(config) {
       });
     });
     srv.headersTimeout = 30_000;
-    srv.requestTimeout = 120_000;
+    srv.requestTimeout = 330_000;
     srv.on("connection", (sock) => {
       lanSockets.add(sock);
       sock.once("close", () => lanSockets.delete(sock));

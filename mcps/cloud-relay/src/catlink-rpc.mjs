@@ -61,14 +61,15 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "PROFILE_TOO_LARGE" ||
     code === "CBIN_TOO_LARGE" ||
     code === "CLIPBOARD_TOO_LARGE" ||
-    code === "SIGNAL_TOO_LARGE"
+    code === "SIGNAL_TOO_LARGE" ||
+    code === "TERMINAL_INPUT_TOO_LARGE"
   ) {
     return 413;
   }
   if (code === "ORIGINAL_EVICTED") {
     return 410;
   }
-  if (code === "UPLOAD_BUSY" || code === "EXPORT_BUSY" || code === "RATE_LIMITED") {
+  if (code === "UPLOAD_BUSY" || code === "EXPORT_BUSY" || code === "RATE_LIMITED" || code === "EXEC_BUSY" || code === "TERMINAL_BUSY" || code === "SSH_BUSY") {
     return 429;
   }
   if (
@@ -78,7 +79,9 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "SESSION_NOT_FOUND" ||
     code === "DEVICE_NOT_FOUND" ||
     code === "WALLPAPER_UNAVAILABLE" ||
-    code === "STICKER_NOT_FOUND"
+    code === "STICKER_NOT_FOUND" ||
+    code === "GUARD_NOT_FOUND" ||
+    code === "TERMINAL_NOT_FOUND"
   ) {
     return 404;
   }
@@ -86,11 +89,14 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "FILE_IN_USE" ||
     code === "PROFILE_DESTRUCTIVE_WIPE_REJECTED" ||
     code === "PRIVACY_SUDOVDA_REQUIRED" ||
-    code === "PRIVACY_RECONNECT_REQUIRED"
+    code === "PRIVACY_RECONNECT_REQUIRED" ||
+    code === "GUARD_ALREADY_ROLLED_BACK" ||
+    code === "GUARD_ALREADY_CONFIRMED" ||
+    code === "SESSION_CLOSED"
   ) {
     return 409;
   }
-  if (code === "CONTEXT_REF_FORBIDDEN" || code === "LOOPBACK_ONLY") {
+  if (code === "CONTEXT_REF_FORBIDDEN" || code === "LOOPBACK_ONLY" || code === "EXEC_DISABLED" || code === "TERMINAL_DISABLED") {
     return 403;
   }
   if (
@@ -109,6 +115,16 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "PRIVACY_CURTAIN_START_FAILED" ||
     code === "PRIVACY_CURTAIN_ABORTED" ||
     code === "PRIVACY_CONFIG_FAILED" ||
+    code === "NETWORK_GUARD_ARM_FAILED" ||
+    code === "GUARD_WATCHDOG_DEAD" ||
+    code === "SSH_UNAVAILABLE" ||
+    code === "TERMINAL_START_FAILED" ||
+    code === "TERMINAL_SPAWN_FAILED" ||
+    code === "TERMINAL_START_TIMEOUT" ||
+    code === "TERMINAL_EXITED_EARLY" ||
+    code === "TERMINAL_PIPE_FAILED" ||
+    code === "TERMINAL_CONPTY_FAILED" ||
+    code === "TERMINAL_ATTR_FAILED" ||
     code === "GATEWAY_CLOSED"
   ) {
     return 503;
@@ -138,7 +154,10 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "REMOTE_CONFIG_INVALID" ||
     code === "PIN_INVALID" ||
     code === "SIGNAL_INVALID" ||
-    code === "STICKER_INVALID"
+    code === "STICKER_INVALID" ||
+    code === "EXEC_INVALID" ||
+    code === "TERMINAL_INVALID" ||
+    code === "SSH_INVALID"
   ) {
     return 400;
   }
@@ -343,7 +362,10 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/storage/stats" ||
       pathname === "/api/v1/transfer/items" ||
       pathname === "/api/v1/remote/devices" ||
-      pathname === "/api/v1/remote/clipboard"
+      pathname === "/api/v1/remote/clipboard" ||
+      pathname === "/api/v1/remote/exec/guard/status" ||
+      pathname === "/api/v1/remote/ssh/sessions" ||
+      pathname === "/api/v1/terminal/poll"
     ) {
       return true;
     }
@@ -374,7 +396,16 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/remote/privacy" ||
       pathname === "/api/v1/remote/pair" ||
       pathname === "/api/v1/remote/clipboard" ||
-      pathname === "/api/v1/remote/signal"
+      pathname === "/api/v1/remote/signal" ||
+      pathname === "/api/v1/remote/exec" ||
+      pathname === "/api/v1/remote/exec/guard/confirm" ||
+      pathname === "/api/v1/remote/exec/guard/rollback" ||
+      pathname === "/api/v1/remote/ssh/prepare" ||
+      pathname === "/api/v1/remote/ssh/stop" ||
+      pathname === "/api/v1/terminal/open" ||
+      pathname === "/api/v1/terminal/input" ||
+      pathname === "/api/v1/terminal/resize" ||
+      pathname === "/api/v1/terminal/close"
     ) {
       return true;
     }

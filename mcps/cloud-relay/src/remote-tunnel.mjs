@@ -986,25 +986,56 @@ async function readTicketFromStdinOrEnv() {
   }
   return await new Promise((resolve, reject) => {
     let buf = "";
-    const timer = setTimeout(() => reject(new Error("Timed out reading ticket from stdin")), 5_000);
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      process.stdin.off("data", onData);
+      process.stdin.off("end", onEnd);
+      process.stdin.off("close", onClose);
+      process.stdin.off("error", onError);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Timed out reading ticket from stdin"));
+    }, 5_000);
     const onData = (chunk) => {
+      if (settled) return;
       buf += chunk.toString("utf8");
       const nl = buf.indexOf("\n");
       if (nl >= 0) {
-        clearTimeout(timer);
-        process.stdin.off("data", onData);
+        settled = true;
+        cleanup();
         resolve(buf.slice(0, nl).trim());
       } else if (buf.length > 4096) {
-        clearTimeout(timer);
-        process.stdin.off("data", onData);
+        settled = true;
+        cleanup();
         reject(new Error("Ticket from stdin exceeded 4 KiB"));
       }
     };
-    process.stdin.on("data", onData);
-    process.stdin.once("end", () => {
-      clearTimeout(timer);
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve(buf.trim());
-    });
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(buf.trim());
+    };
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    process.stdin.on("data", onData);
+    process.stdin.once("end", onEnd);
+    process.stdin.once("close", onClose);
+    process.stdin.once("error", onError);
   });
 }
 
@@ -1043,8 +1074,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     });
     tunnel.on("close", () => process.exit(0));
     // Parent-death guard: closing stdin pipe immediately tears down orphan tunnel child!
-    process.stdin.once("close", () => tunnel.close());
-    process.stdin.once("end", () => tunnel.close());
+    // Keep stdin actively draining in flowing mode so Windows anonymous pipe EOF/close always fires
+    // even after readTicketFromStdinOrEnv() detaches its data listener.
+    const onParentPipeGone = () => tunnel.close();
+    if (process.stdin.destroyed || process.stdin.readableEnded) {
+      tunnel.close();
+      return;
+    }
+    process.stdin.once("close", onParentPipeGone);
+    process.stdin.once("end", onParentPipeGone);
+    process.stdin.on("error", onParentPipeGone);
+    process.stdin.on("data", () => {});
+    process.stdin.resume();
     process.on("SIGTERM", () => tunnel.close());
     process.on("SIGINT", () => tunnel.close());
 

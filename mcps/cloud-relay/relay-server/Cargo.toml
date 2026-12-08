@@ -12,6 +12,10 @@ path = "src/main.rs"
 name = "cat-remote-relay"
 path = "src/bin/cat_remote_relay.rs"
 
+[[bin]]
+name = "cat-ssh-bridge"
+path = "src/bin/cat_ssh_bridge.rs"
+
 [profile.release]
 opt-level = "s"
 lto = "thin"

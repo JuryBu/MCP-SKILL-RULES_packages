@@ -392,6 +392,12 @@ export class CatLinkPeerSync {
       privacy_warning: typeof baseDevice?.privacy_warning === "string" ? baseDevice.privacy_warning : null,
       privacy_lost: Boolean(baseDevice?.privacy_lost),
       privacy_reason: typeof baseDevice?.privacy_reason === "string" ? baseDevice.privacy_reason : null,
+      exec_supported: Boolean(baseDevice?.exec_supported),
+      terminal_supported: Boolean(baseDevice?.terminal_supported),
+      os_shell: typeof baseDevice?.os_shell === "string" ? baseDevice.os_shell : "",
+      ssh_supported: Boolean(baseDevice?.ssh_supported),
+      ssh_port: Number(baseDevice?.ssh_port ?? 22) || 22,
+      ssh_user: typeof baseDevice?.ssh_user === "string" ? baseDevice.ssh_user : "",
       gpus: Array.isArray(baseDevice?.gpus) ? baseDevice.gpus : [],
       gpu_encoders: Array.isArray(baseDevice?.gpu_encoders) ? baseDevice.gpu_encoders : [],
       displays: Array.isArray(baseDevice?.displays) ? baseDevice.displays : [],
@@ -496,6 +502,12 @@ export class CatLinkPeerSync {
       privacy_warning: typeof presenceObj.privacy_warning === "string" ? presenceObj.privacy_warning : null,
       privacy_lost: Boolean(presenceObj.privacy_lost),
       privacy_reason: typeof presenceObj.privacy_reason === "string" ? presenceObj.privacy_reason : null,
+      exec_supported: Boolean(presenceObj.exec_supported),
+      terminal_supported: Boolean(presenceObj.terminal_supported),
+      os_shell: typeof presenceObj.os_shell === "string" ? presenceObj.os_shell : "",
+      ssh_supported: Boolean(presenceObj.ssh_supported),
+      ssh_port: Number(presenceObj.ssh_port ?? 22) || 22,
+      ssh_user: typeof presenceObj.ssh_user === "string" ? presenceObj.ssh_user : "",
       gpus: Array.isArray(presenceObj.gpus) ? presenceObj.gpus : [],
       gpu_encoders: Array.isArray(presenceObj.gpu_encoders) ? presenceObj.gpu_encoders : [],
       displays: Array.isArray(presenceObj.displays) ? presenceObj.displays : [],
@@ -529,7 +541,11 @@ export class CatLinkPeerSync {
       prev.sudovda_installed !== normalized.sudovda_installed ||
       prev.privacy_active !== normalized.privacy_active ||
       prev.privacy_mode !== normalized.privacy_mode ||
-      prev.privacy_warning !== normalized.privacy_warning;
+      prev.privacy_warning !== normalized.privacy_warning ||
+      prev.exec_supported !== normalized.exec_supported ||
+      prev.terminal_supported !== normalized.terminal_supported ||
+      prev.ssh_supported !== normalized.ssh_supported ||
+      prev.ssh_port !== normalized.ssh_port;
     const privacyChanged =
       (Boolean(prev) &&
         (prev.privacy_active !== normalized.privacy_active ||
@@ -673,6 +689,12 @@ export class CatLinkPeerSync {
       ...(patch.privacy_warning !== undefined ? { privacy_warning: patch.privacy_warning } : {}),
       ...(typeof patch.privacy_lost === "boolean" ? { privacy_lost: patch.privacy_lost } : {}),
       ...(patch.privacy_reason !== undefined ? { privacy_reason: patch.privacy_reason } : {}),
+      ...(typeof patch.exec_supported === "boolean" ? { exec_supported: patch.exec_supported } : {}),
+      ...(typeof patch.terminal_supported === "boolean" ? { terminal_supported: patch.terminal_supported } : {}),
+      ...(typeof patch.os_shell === "string" ? { os_shell: patch.os_shell } : {}),
+      ...(typeof patch.ssh_supported === "boolean" ? { ssh_supported: patch.ssh_supported } : {}),
+      ...(Number.isFinite(Number(patch.ssh_port)) && Number(patch.ssh_port) > 0 ? { ssh_port: Math.floor(Number(patch.ssh_port)) } : {}),
+      ...(typeof patch.ssh_user === "string" ? { ssh_user: patch.ssh_user } : {}),
       ...(typeof patch.display_name === "string" && patch.display_name.trim() ? { display_name: patch.display_name.trim() } : {}),
       updated_at_ms: nextUpdatedAtMs,
       last_seen_at_ms: nowMs,
@@ -745,7 +767,7 @@ export class CatLinkPeerSync {
                 ip,
                 port: peer.lan_tls_port,
                 certSha256: peer.lan_cert_sha256,
-                reqPath: "/api/v1/remote/devices?direct_only=1",
+                reqPath: "/api/v1/remote/devices?direct_only=1&refresh=1",
                 maxBytes: 256 * 1024,
                 idleTimeoutMs: Math.min(budgetMs, 1_800),
                 totalTimeoutMs: budgetMs,
@@ -768,7 +790,7 @@ export class CatLinkPeerSync {
             const rpcRes = await this.callPeerRpc(peer.machine_id, {
               method: "GET",
               path: "/api/v1/remote/devices",
-              query: { direct_only: "1" },
+              query: { direct_only: "1", refresh: "1" },
               timeoutMs: budgetMs,
             });
             if (rpcRes?.status === 200) {
@@ -793,6 +815,12 @@ export class CatLinkPeerSync {
             ...(typeof devObj.privacy_active === "boolean" ? { privacy_active: devObj.privacy_active } : {}),
             ...(typeof devObj.privacy_mode === "string" ? { privacy_mode: devObj.privacy_mode } : {}),
             ...(devObj.privacy_warning !== undefined ? { privacy_warning: devObj.privacy_warning } : {}),
+            ...(typeof devObj.exec_supported === "boolean" ? { exec_supported: devObj.exec_supported } : {}),
+            ...(typeof devObj.terminal_supported === "boolean" ? { terminal_supported: devObj.terminal_supported } : {}),
+            ...(typeof devObj.os_shell === "string" ? { os_shell: devObj.os_shell } : {}),
+            ...(typeof devObj.ssh_supported === "boolean" ? { ssh_supported: devObj.ssh_supported } : {}),
+            ...(Number.isFinite(Number(devObj.ssh_port)) && Number(devObj.ssh_port) > 0 ? { ssh_port: Math.floor(Number(devObj.ssh_port)) } : {}),
+            ...(typeof devObj.ssh_user === "string" ? { ssh_user: devObj.ssh_user } : {}),
             ...(Number.isFinite(remoteUpdatedAtMs) && remoteUpdatedAtMs > 0 ? { remote_updated_at_ms: remoteUpdatedAtMs } : {}),
           });
           refreshed += 1;
@@ -845,6 +873,12 @@ export class CatLinkPeerSync {
         privacy_active: Boolean(peer.privacy_active),
         privacy_mode: String(peer.privacy_mode || "none"),
         privacy_warning: typeof peer.privacy_warning === "string" ? peer.privacy_warning : null,
+        exec_supported: Boolean(peer.exec_supported),
+        terminal_supported: Boolean(peer.terminal_supported),
+        os_shell: String(peer.os_shell || ""),
+        ssh_supported: Boolean(peer.ssh_supported),
+        ssh_port: Number(peer.ssh_port ?? 22) || 22,
+        ssh_user: String(peer.ssh_user || ""),
         gpus: peer.gpus,
         gpu_encoders: peer.gpu_encoders,
         displays: peer.displays,
