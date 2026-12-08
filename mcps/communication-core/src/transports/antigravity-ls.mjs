@@ -31,6 +31,8 @@ const PLANNER_RESPONSE_STEP_TYPES = new Set(["planner_response", "CORTEX_STEP_TY
 const RUNNING_STATUS_SET = new Set(["RUNNING", "CASCADE_RUN_STATUS_RUNNING", "running"]);
 const ERROR_STATUS_SET = new Set(["ERROR", "CORTEX_STEP_STATUS_ERROR"]);
 const DEFAULT_POST_SEND_CHECK_DELAYS_MS = Object.freeze([50, 150]);
+const DEFAULT_DISCOVERY_CACHE_TTL_MS = 300_000;
+const CONTENT_INDEX_DISCOVERY_MAX_AGE_MS = 30_000;
 const DEFAULT_MODEL_RECOVERY_COOLDOWN_MS = 30_000;
 const MODEL_RECOVERY_TIMEOUT_MS = 6_000;
 const MODEL_RECOVERY_LOOKBACK_STEPS = 256;
@@ -649,6 +651,7 @@ export class AntigravityLsTransport {
     WebSocketImpl = WebSocket,
     timeoutMs = 8000,
     maxResponseBytes = 8 * 1024 * 1024,
+    discoveryCacheTtlMs = DEFAULT_DISCOVERY_CACHE_TTL_MS,
     postSendCheckDelaysMs = DEFAULT_POST_SEND_CHECK_DELAYS_MS,
     modelRecoveryCooldownMs = DEFAULT_MODEL_RECOVERY_COOLDOWN_MS,
     now = () => Date.now(),
@@ -658,6 +661,9 @@ export class AntigravityLsTransport {
     this.WebSocketImpl = WebSocketImpl;
     this.timeoutMs = requireInteger(timeoutMs, "timeoutMs", 50, 30000);
     this.maxResponseBytes = requireInteger(maxResponseBytes, "maxResponseBytes", 1024, 16 * 1024 * 1024);
+    this.discoveryCacheTtlMs = Number.isSafeInteger(discoveryCacheTtlMs) && discoveryCacheTtlMs >= 0 && discoveryCacheTtlMs <= 600_000
+      ? discoveryCacheTtlMs
+      : DEFAULT_DISCOVERY_CACHE_TTL_MS;
     this.postSendCheckDelaysMs = Array.isArray(postSendCheckDelaysMs)
       ? postSendCheckDelaysMs.filter(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 5000).slice(0, 4)
       : [...DEFAULT_POST_SEND_CHECK_DELAYS_MS];
@@ -665,6 +671,8 @@ export class AntigravityLsTransport {
       ? modelRecoveryCooldownMs
       : DEFAULT_MODEL_RECOVERY_COOLDOWN_MS;
     this.now = typeof now === "function" ? now : () => Date.now();
+    this.discoveryCache = null;
+    this.discoveryCacheGeneration = 0;
     this.endpoints = new Map();
     this.lastKnownInvocations = new Map();
     this.lastKnownCascadeConfigs = new Map();
@@ -724,6 +732,38 @@ export class AntigravityLsTransport {
     }
   }
 
+  #invalidateDiscoveryCache(generation) {
+    if (generation === undefined || this.discoveryCache?.generation === generation) {
+      this.discoveryCache = null;
+    }
+  }
+
+  async #discoverCandidates({ signal, forceRefresh = false, maxAgeMs } = {}) {
+    if (this.closed || signal?.aborted) throw failure("ls_cancelled");
+    const ttl = maxAgeMs === undefined ? this.discoveryCacheTtlMs : Math.min(this.discoveryCacheTtlMs, maxAgeMs);
+    if (!forceRefresh && ttl > 0 && this.discoveryCache) {
+      const age = this.now() - this.discoveryCache.at;
+      if (age >= 0 && age < ttl) {
+        return {
+          candidates: structuredClone(this.discoveryCache.candidates),
+          fromCache: true,
+          generation: this.discoveryCache.generation,
+        };
+      }
+      this.discoveryCache = null;
+    }
+    const candidates = await waitForDiscovery(this.discover({ signal }), signal);
+    if (this.closed || signal?.aborted) throw failure("ls_cancelled");
+    if (Array.isArray(candidates) && candidates.length > 0 && this.discoveryCacheTtlMs > 0) {
+      this.discoveryCacheGeneration += 1;
+      const generation = this.discoveryCacheGeneration;
+      this.discoveryCache = { at: this.now(), generation, candidates: structuredClone(candidates) };
+      return { candidates, fromCache: false, generation };
+    }
+    this.discoveryCache = null;
+    return { candidates, fromCache: false, generation: this.discoveryCacheGeneration };
+  }
+
   async resolve(target, { signal } = {}) {
     const cascadeId = requireText(target?.conversation_id, "conversation_id", 256);
     return withLinkedAbortSignal({
@@ -731,77 +771,87 @@ export class AntigravityLsTransport {
       timeoutMs: this.timeoutMs,
     }, async ({ signal: operationSignal }) => {
       if (operationSignal.aborted) throw failure("ls_cancelled");
-      const candidates = await waitForDiscovery(this.discover({ signal: operationSignal }), operationSignal);
-      if (operationSignal.aborted) throw failure("ls_cancelled");
-      const matches = [];
-      for (const candidate of candidates) {
-        const knownHub = getKnownHubPorts(candidate);
-        const candidatePorts = knownHub
-          ? [knownHub.httpPort, ...candidate.ports.filter(port => port !== knownHub.httpPort && port !== knownHub.httpsPort)]
-          : candidate.ports;
-        let hubPrimaryResponded = false;
-        for (const port of candidatePorts) {
-          if (knownHub && hubPrimaryResponded) break;
-          const endpoint = { pid: candidate.pid, csrf: candidate.csrf, port, ls_ports: candidate.ports,
-            ...(candidate.host_pid ? { host_pid: candidate.host_pid, host_ports: candidate.host_ports } : {}),
-          };
-          try {
-            const body = await this.request(endpoint, "GetAllCascadeTrajectories", {}, operationSignal);
-            if (knownHub && port === knownHub.httpPort) hubPrimaryResponded = true;
-            const summary = body.trajectorySummaries?.[cascadeId];
-            let description;
-            if (summary) {
-              if (summary.trajectoryMetadata?.rootConversationId !== cascadeId) continue;
-              const updatedAt = summary.lastModifiedTime ?? summary.updatedAt ?? summary.lastModified;
-              const terminationReason = normalizeTerminationReason(summary.latestExecutorTerminationReason);
-              const lastUserStep = Number.isSafeInteger(summary.lastUserInputStepIndex) && summary.lastUserInputStepIndex >= 0
-                ? summary.lastUserInputStepIndex
-                : undefined;
-              description = {
-                cascade_id: cascadeId,
-                trajectory_id: requireText(summary.trajectoryId, "trajectory_id", 256),
-                status: requireText(summary.status, "status", 128),
-                step_count: requireInteger(summary.stepCount ?? 0, "step_count", 0),
-                title: typeof summary.summary === "string" ? summary.summary : "",
-                ...(typeof updatedAt === "string" && Number.isFinite(Date.parse(updatedAt)) ? { updated_at: updatedAt } : {}),
-                ...(terminationReason ? { latest_executor_termination_reason: terminationReason } : {}),
-                ...(lastUserStep !== undefined ? { last_user_input_step_index: lastUserStep } : {}),
-              };
-            } else {
-              const stored = await this.request(endpoint, "GetCascadeTrajectorySteps", { cascadeId, stepOffset: 0 }, operationSignal);
-              const { steps } = compactAntigravitySteps(stored);
-              if (!steps.length || steps.length >= 2000 || steps.some((step, index) => step.index !== index || step.cascade_id !== cascadeId)) continue;
-              const trajectories = new Set(steps.map(step => step.trajectory_id));
-              if (trajectories.size !== 1) continue;
-              const trajectoryId = requireText(steps[0].trajectory_id, "trajectory_id", 256);
-              let persistedLastUserStep;
-              const rawSteps = Array.isArray(stored?.steps) ? stored.steps : [];
-              const cacheKey = `${cascadeId}\0${trajectoryId}`;
-              for (let idx = 0; idx < rawSteps.length; idx += 1) {
-                const rawStep = rawSteps[idx];
-                if (!isUserInputStep(rawStep)) continue;
-                const stepIdx = Number.isSafeInteger(steps[idx]?.index) ? steps[idx].index : idx;
-                persistedLastUserStep = stepIdx;
-                const observedConfig = extractValidCascadeConfig(rawStep);
-                if (observedConfig) {
-                  this.#rememberCascadeConfig(cacheKey, stepIdx, observedConfig);
+      const probeCandidates = async candidates => {
+        const matches = [];
+        for (const candidate of candidates) {
+          const knownHub = getKnownHubPorts(candidate);
+          const candidatePorts = knownHub
+            ? [knownHub.httpPort, ...candidate.ports.filter(port => port !== knownHub.httpPort && port !== knownHub.httpsPort)]
+            : candidate.ports;
+          let hubPrimaryResponded = false;
+          for (const port of candidatePorts) {
+            if (knownHub && hubPrimaryResponded) break;
+            const endpoint = { pid: candidate.pid, csrf: candidate.csrf, port, ls_ports: candidate.ports,
+              ...(candidate.host_pid ? { host_pid: candidate.host_pid, host_ports: candidate.host_ports } : {}),
+            };
+            try {
+              const body = await this.request(endpoint, "GetAllCascadeTrajectories", {}, operationSignal);
+              if (knownHub && port === knownHub.httpPort) hubPrimaryResponded = true;
+              const summary = body.trajectorySummaries?.[cascadeId];
+              let description;
+              if (summary) {
+                if (summary.trajectoryMetadata?.rootConversationId !== cascadeId) continue;
+                const updatedAt = summary.lastModifiedTime ?? summary.updatedAt ?? summary.lastModified;
+                const terminationReason = normalizeTerminationReason(summary.latestExecutorTerminationReason);
+                const lastUserStep = Number.isSafeInteger(summary.lastUserInputStepIndex) && summary.lastUserInputStepIndex >= 0
+                  ? summary.lastUserInputStepIndex
+                  : undefined;
+                description = {
+                  cascade_id: cascadeId,
+                  trajectory_id: requireText(summary.trajectoryId, "trajectory_id", 256),
+                  status: requireText(summary.status, "status", 128),
+                  step_count: requireInteger(summary.stepCount ?? 0, "step_count", 0),
+                  title: typeof summary.summary === "string" ? summary.summary : "",
+                  ...(typeof updatedAt === "string" && Number.isFinite(Date.parse(updatedAt)) ? { updated_at: updatedAt } : {}),
+                  ...(terminationReason ? { latest_executor_termination_reason: terminationReason } : {}),
+                  ...(lastUserStep !== undefined ? { last_user_input_step_index: lastUserStep } : {}),
+                };
+              } else {
+                const stored = await this.request(endpoint, "GetCascadeTrajectorySteps", { cascadeId, stepOffset: 0 }, operationSignal);
+                const { steps } = compactAntigravitySteps(stored);
+                if (!steps.length || steps.length >= 2000 || steps.some((step, index) => step.index !== index || step.cascade_id !== cascadeId)) continue;
+                const trajectories = new Set(steps.map(step => step.trajectory_id));
+                if (trajectories.size !== 1) continue;
+                const trajectoryId = requireText(steps[0].trajectory_id, "trajectory_id", 256);
+                let persistedLastUserStep;
+                const rawSteps = Array.isArray(stored?.steps) ? stored.steps : [];
+                const cacheKey = `${cascadeId}\0${trajectoryId}`;
+                for (let idx = 0; idx < rawSteps.length; idx += 1) {
+                  const rawStep = rawSteps[idx];
+                  if (!isUserInputStep(rawStep)) continue;
+                  const stepIdx = Number.isSafeInteger(steps[idx]?.index) ? steps[idx].index : idx;
+                  persistedLastUserStep = stepIdx;
+                  const observedConfig = extractValidCascadeConfig(rawStep);
+                  if (observedConfig) {
+                    this.#rememberCascadeConfig(cacheKey, stepIdx, observedConfig);
+                  }
                 }
+                description = {
+                  cascade_id: cascadeId,
+                  trajectory_id: trajectoryId,
+                  status: "CASCADE_RUN_STATUS_NOT_LOADED",
+                  step_count: steps.length,
+                  title: "",
+                  identity_source: "persisted_trajectory_steps",
+                  ...(persistedLastUserStep !== undefined ? { last_user_input_step_index: persistedLastUserStep } : {}),
+                };
               }
-              description = {
-                cascade_id: cascadeId,
-                trajectory_id: trajectoryId,
-                status: "CASCADE_RUN_STATUS_NOT_LOADED",
-                step_count: steps.length,
-                title: "",
-                identity_source: "persisted_trajectory_steps",
-                ...(persistedLastUserStep !== undefined ? { last_user_input_step_index: persistedLastUserStep } : {}),
-              };
+              matches.push({ endpoint, description });
+            } catch {
             }
-            matches.push({ endpoint, description });
-          } catch {
+            if (operationSignal.aborted) throw failure("ls_cancelled");
           }
-          if (operationSignal.aborted) throw failure("ls_cancelled");
         }
+        return matches;
+      };
+      const first = await this.#discoverCandidates({ signal: operationSignal });
+      if (operationSignal.aborted) throw failure("ls_cancelled");
+      let matches = await probeCandidates(first.candidates);
+      if (first.fromCache && matches.length === 0 && !operationSignal.aborted) {
+        this.#invalidateDiscoveryCache(first.generation);
+        const refreshed = await this.#discoverCandidates({ signal: operationSignal, forceRefresh: true });
+        if (operationSignal.aborted) throw failure("ls_cancelled");
+        matches = await probeCandidates(refreshed.candidates);
       }
       if (matches.length !== 1) throw failure(matches.length ? "ls_target_ambiguous" : "ls_target_unavailable");
       this.endpoints.set(cascadeId, {
@@ -827,54 +877,76 @@ export class AntigravityLsTransport {
 
   async #contentIndex(signal) {
     if (this.closed || signal.aborted) throw failure("ls_cancelled");
-    const candidates = await waitForDiscovery(this.discover({ signal }), signal);
-    const entries = new Map();
-    const ambiguous = new Set();
-    const respondingEndpoints = [];
-    let partial = false;
-    for (const candidate of candidates) {
-      let accepted = false;
-      for (const port of candidate.ports) {
-        if (signal.aborted) throw failure("ls_cancelled");
-        const endpoint = { pid: candidate.pid, csrf: candidate.csrf, port, ls_ports: candidate.ports,
-          ...(candidate.host_pid ? { host_pid: candidate.host_pid, host_ports: candidate.host_ports } : {}) };
-        let body;
-        try {
-          body = await this.request(endpoint, "GetAllCascadeTrajectories", {}, signal, { maxResponseBytes: CONTENT_INDEX_BYTES });
-        } catch (error) {
-          if (error?.code === "ls_response_too_large") partial = true;
-          continue;
-        }
-        const summaries = body.trajectorySummaries;
-        if (!summaries || typeof summaries !== "object" || Array.isArray(summaries)) continue;
-        accepted = true;
-        respondingEndpoints.push(endpoint);
-        if (Object.keys(summaries).length >= 50) partial = true;
-        for (const [id, value] of Object.entries(summaries)) {
-          if (entries.size >= CONTENT_INDEX_ENTRIES) {
-            partial = true;
-            break;
-          }
-          const description = contentDescription(id, value);
-          if (!description) {
-            partial = true;
+    const scanCandidates = async candidates => {
+      const entries = new Map();
+      const ambiguous = new Set();
+      const respondingEndpoints = [];
+      let partial = false;
+      let anyUnreachable = false;
+      for (const candidate of candidates) {
+        let accepted = false;
+        const knownHub = getKnownHubPorts(candidate);
+        const candidatePorts = knownHub
+          ? [knownHub.httpPort, ...candidate.ports.filter(port => port !== knownHub.httpPort && port !== knownHub.httpsPort)]
+          : candidate.ports;
+        for (const port of candidatePorts) {
+          if (signal.aborted) throw failure("ls_cancelled");
+          const endpoint = { pid: candidate.pid, csrf: candidate.csrf, port, ls_ports: candidate.ports,
+            ...(candidate.host_pid ? { host_pid: candidate.host_pid, host_ports: candidate.host_ports } : {}) };
+          let body;
+          try {
+            body = await this.request(endpoint, "GetAllCascadeTrajectories", {}, signal, { maxResponseBytes: CONTENT_INDEX_BYTES });
+          } catch (error) {
+            if (error?.code === "ls_response_too_large") partial = true;
             continue;
           }
-          if (entries.has(id) || ambiguous.has(id)) {
-            entries.delete(id);
-            ambiguous.add(id);
-            partial = true;
-          } else {
-            entries.set(id, { endpoint, description });
+          const summaries = body.trajectorySummaries;
+          if (!summaries || typeof summaries !== "object" || Array.isArray(summaries)) continue;
+          accepted = true;
+          respondingEndpoints.push(endpoint);
+          if (Object.keys(summaries).length >= 50) partial = true;
+          for (const [id, value] of Object.entries(summaries)) {
+            if (entries.size >= CONTENT_INDEX_ENTRIES) {
+              partial = true;
+              break;
+            }
+            const description = contentDescription(id, value);
+            if (!description) {
+              partial = true;
+              continue;
+            }
+            if (entries.has(id) || ambiguous.has(id)) {
+              entries.delete(id);
+              ambiguous.add(id);
+              partial = true;
+            } else {
+              entries.set(id, { endpoint, description });
+            }
           }
+          break;
         }
-        break;
+        if (!accepted) {
+          partial = true;
+          anyUnreachable = true;
+        }
       }
-      if (!accepted) partial = true;
+      return { entries, partial, ambiguous, respondingEndpoints, anyUnreachable };
+    };
+    const first = await this.#discoverCandidates({ signal, maxAgeMs: CONTENT_INDEX_DISCOVERY_MAX_AGE_MS });
+    let scanned = await scanCandidates(first.candidates);
+    if (first.fromCache && (scanned.respondingEndpoints.length === 0 || scanned.anyUnreachable) && !signal.aborted) {
+      this.#invalidateDiscoveryCache(first.generation);
+      const refreshed = await this.#discoverCandidates({ signal, forceRefresh: true });
+      scanned = await scanCandidates(refreshed.candidates);
     }
     if (signal.aborted) throw failure("ls_cancelled");
-    if (!respondingEndpoints.length) throw failure("ls_host_unavailable");
-    return { entries, partial, ambiguous, respondingEndpoints };
+    if (!scanned.respondingEndpoints.length) throw failure("ls_host_unavailable");
+    return {
+      entries: scanned.entries,
+      partial: scanned.partial,
+      ambiguous: scanned.ambiguous,
+      respondingEndpoints: scanned.respondingEndpoints,
+    };
   }
 
   async listContentIndex({ signal } = {}) {
@@ -1130,8 +1202,7 @@ export class AntigravityLsTransport {
       controller.signal.addEventListener("abort", () => reject(failure(controller.signal.reason)), { once: true });
     });
     let instanceCount;
-    try {
-      const candidates = await Promise.race([this.discover({ signal: controller.signal }), aborted]);
+    const probeHostCandidates = async candidates => {
       if (!Array.isArray(candidates)) throw failure("ls_discovery_failed");
       instanceCount = candidates.length;
       if (!instanceCount) return { source, host_online: false, instance_count: 0, code: "ls_process_not_found" };
@@ -1158,6 +1229,27 @@ export class AntigravityLsTransport {
       const pid = await Promise.any(probes);
       if (controller.signal.aborted || this.closed) return { source, host_online: "unknown", instance_count: instanceCount, code: this.closed ? "ls_closed" : controller.signal.reason };
       return { source, host_online: true, instance_count: instanceCount, responding_pid: pid };
+    };
+    try {
+      const first = await Promise.race([this.#discoverCandidates({ signal: controller.signal }), aborted]);
+      try {
+        const result = await probeHostCandidates(first.candidates);
+        if (first.fromCache && result.host_online !== true && !controller.signal.aborted && !this.closed) {
+          this.#invalidateDiscoveryCache(first.generation);
+          instanceCount = undefined;
+          const refreshed = await Promise.race([this.#discoverCandidates({ signal: controller.signal, forceRefresh: true }), aborted]);
+          return await probeHostCandidates(refreshed.candidates);
+        }
+        return result;
+      } catch (probeError) {
+        if (first.fromCache && !controller.signal.aborted && !this.closed) {
+          this.#invalidateDiscoveryCache(first.generation);
+          instanceCount = undefined;
+          const refreshed = await Promise.race([this.#discoverCandidates({ signal: controller.signal, forceRefresh: true }), aborted]);
+          return await probeHostCandidates(refreshed.candidates);
+        }
+        throw probeError;
+      }
     } catch {
       const code = controller.signal.aborted ? controller.signal.reason : instanceCount === undefined ? "ls_discovery_failed" : "ls_host_unavailable";
       return { source, host_online: "unknown", ...(instanceCount === undefined ? {} : { instance_count: instanceCount }), code };
@@ -1583,6 +1675,7 @@ export class AntigravityLsTransport {
     if (pendingRecoveries.length) {
       await Promise.allSettled(pendingRecoveries);
     }
+    this.discoveryCache = null;
     this.endpoints.clear();
     this.lastKnownInvocations.clear();
     this.lastKnownCascadeConfigs.clear();

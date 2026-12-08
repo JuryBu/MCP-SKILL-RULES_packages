@@ -995,3 +995,182 @@ test("v17真机复现回归：无USER_INPUT裸ERROR_MESSAGE触发恢复 + genera
     }
   }
 });
+
+test("v18进程发现TTL缓存与故障即时重探：高频轮询零重复discover，重启/退出/新窗口0延迟自愈，空结果不缓存", async () => {
+  // 1. 高频 describe + readSteps + describeHost 在 TTL 内复用缓存只调 1 次 discover；TTL 到期才刷新
+  {
+    let clock = 1_000_000;
+    let discoverCalls = 0;
+    let currentCandidate = { pid: 1001, ports: [15001], csrf: "csrf-v1" };
+    const transport = new AntigravityLsTransport({
+      now: () => clock,
+      discoveryCacheTtlMs: 300_000,
+      discover: async () => {
+        discoverCalls += 1;
+        return [currentCandidate];
+      },
+      fetchImpl: async url => {
+        if (url.endsWith("GetCascadeTrajectorySteps")) {
+          return Response.json({
+            steps: [{
+              type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+              status: "CORTEX_STEP_STATUS_DONE",
+              metadata: { sourceTrajectoryStepInfo: { stepIndex: 0, cascadeId: "test-cascade", trajectoryId: "test-trajectory" } },
+              plannerResponse: { response: "ok", messageId: "m-1", stopReason: "STOP_REASON_STOP_PATTERN" },
+            }],
+          });
+        }
+        return Response.json(summary);
+      },
+    });
+    try {
+      await transport.describe(target);
+      await transport.readSteps(target, { stepOffset: 0 });
+      const host1 = await transport.describeHost();
+      await transport.describe(target);
+      assert.equal(host1.host_online, true);
+      assert.equal(host1.responding_pid, 1001);
+      assert.equal(discoverCalls, 1, "high-frequency calls within TTL must reuse cached process snapshot");
+
+      // 推进时钟跨过 300s TTL，触发一次正常刷新并拿到新 PID
+      currentCandidate = { pid: 1002, ports: [15002], csrf: "csrf-v2" };
+      clock += 300_001;
+      const host2 = await transport.describeHost();
+      assert.equal(host2.host_online, true);
+      assert.equal(host2.responding_pid, 1002);
+      assert.equal(discoverCalls, 2);
+    } finally {
+      await transport.close();
+    }
+  }
+
+  // 2. TTL 内 LS 突然重启换端口/换 CSRF：旧端口报错立即失效缓存并在同次调用无缝重探秒连新端口
+  {
+    let clock = 2_000_000;
+    let discoverCalls = 0;
+    let livePort = 16001;
+    let liveCsrf = "csrf-old";
+    let livePid = 2001;
+    const transport = new AntigravityLsTransport({
+      now: () => clock,
+      discoveryCacheTtlMs: 300_000,
+      discover: async () => {
+        discoverCalls += 1;
+        return [{ pid: livePid, ports: [livePort], csrf: liveCsrf }];
+      },
+      fetchImpl: async (url, init) => {
+        const port = Number(new URL(url).port);
+        if (port !== livePort) throw new Error("ECONNREFUSED");
+        if (init.headers["x-codeium-csrf-token"] !== liveCsrf) return new Response("unauthorized", { status: 401 });
+        return Response.json(summary);
+      },
+    });
+    try {
+      assert.equal((await transport.describe(target)).cascade_id, "test-cascade");
+      assert.equal(discoverCalls, 1);
+
+      // 仅过 5 秒（远未到 300s TTL），LS 重启换了新 PID/端口/CSRF
+      clock += 5_000;
+      livePid = 2002;
+      livePort = 16002;
+      liveCsrf = "csrf-new";
+      const desc = await transport.describe(target);
+      assert.equal(desc.cascade_id, "test-cascade");
+      assert.equal(discoverCalls, 2, "stale port failure must invalidate cache and refresh immediately");
+
+      // 再过 5 秒，LS 进程彻底退出：describeHost 绝不报假在线，立即刷新返回 ls_process_not_found
+      clock += 5_000;
+      livePort = 0;
+      transport.discover = async () => {
+        discoverCalls += 1;
+        return [];
+      };
+      const offline = await transport.describeHost();
+      assert.equal(offline.host_online, false);
+      assert.equal(offline.code, "ls_process_not_found");
+      assert.equal(discoverCalls, 3);
+
+      // 空进程列表绝不缓存：1 秒后 LS 重新拉起应 0 延迟立刻发现
+      clock += 1_000;
+      livePid = 2003;
+      livePort = 16003;
+      liveCsrf = "csrf-revived";
+      transport.discover = async () => {
+        discoverCalls += 1;
+        return [{ pid: livePid, ports: [livePort], csrf: liveCsrf }];
+      };
+      const online = await transport.describeHost();
+      assert.equal(online.host_online, true);
+      assert.equal(online.responding_pid, 2003);
+      assert.equal(discoverCalls, 4);
+    } finally {
+      await transport.close();
+    }
+  }
+
+  // 3. TTL 内新开第二个 LS 窗口：旧缓存未命中新对话目标时立即清缓存重探，0 延迟找到新对话
+  {
+    let discoverCalls = 0;
+    let candidates = [{ pid: 3001, ports: [17001], csrf: "csrf-a" }];
+    const otherTarget = { conversation_id: "second-window-cascade" };
+    const transport = new AntigravityLsTransport({
+      discoveryCacheTtlMs: 300_000,
+      discover: async () => {
+        discoverCalls += 1;
+        return candidates;
+      },
+      fetchImpl: async url => {
+        const port = Number(new URL(url).port);
+        if (port === 17001) return Response.json(summary);
+        if (port === 17002) {
+          return Response.json({
+            trajectorySummaries: {
+              "second-window-cascade": {
+                trajectoryId: "second-traj",
+                status: "CASCADE_RUN_STATUS_IDLE",
+                stepCount: 1,
+                trajectoryMetadata: { rootConversationId: "second-window-cascade" },
+              },
+            },
+          });
+        }
+        return Response.json({});
+      },
+    });
+    try {
+      await transport.describe(target);
+      assert.equal(discoverCalls, 1);
+
+      // 新开第二个窗口
+      candidates = [
+        { pid: 3001, ports: [17001], csrf: "csrf-a" },
+        { pid: 3002, ports: [17002], csrf: "csrf-b" },
+      ];
+      const found = await transport.describe(otherTarget);
+      assert.equal(found.cascade_id, "second-window-cascade");
+      assert.equal(discoverCalls, 2, "missing target on cached candidates must trigger immediate refresh");
+    } finally {
+      await transport.close();
+    }
+  }
+
+  // 4. discoveryCacheTtlMs=0 显式关闭缓存时每次均实时调用 discover
+  {
+    let discoverCalls = 0;
+    const transport = new AntigravityLsTransport({
+      discoveryCacheTtlMs: 0,
+      discover: async () => {
+        discoverCalls += 1;
+        return [candidate];
+      },
+      fetchImpl: async () => Response.json(summary),
+    });
+    try {
+      await transport.describe(target);
+      await transport.describe(target);
+      assert.equal(discoverCalls, 2);
+    } finally {
+      await transport.close();
+    }
+  }
+});
