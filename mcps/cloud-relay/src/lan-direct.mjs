@@ -35,6 +35,8 @@ const DEFAULT_MAX_CACHE_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_BUNDLE_TTL_MS = 2 * 3600 * 1000;
 const DEFAULT_ANNOUNCE_MAX_AGE_MS = 60 * 60 * 1000;
 const DEFAULT_EVICT_PROTECT_MS = 5 * 60 * 1000;
+const DEFAULT_RECONNECT_DELAY_MS = 2_000;
+const DEFAULT_RECONNECT_INTERVAL_MS = 30_000;
 const MAX_UNAUTH_SOCKETS = 16;
 const MAX_UNAUTH_FRAME_BYTES = 8 * 1024;
 const MAX_CONCURRENT_INBOUND_UPLOADS = 4;
@@ -962,6 +964,8 @@ export class LanDirectMesh extends EventEmitter {
   #bundleTtlMs;
   #announceMaxAgeMs;
   #evictProtectMs;
+  #reconnectDelayMs;
+  #reconnectIntervalMs;
   #explicitAddresses;
   #allowLoopback;
 
@@ -981,6 +985,8 @@ export class LanDirectMesh extends EventEmitter {
   #reservedBytesByKey = new Map();
   #totalReservedBytes = 0;
   #ttlSweepTimer = null;
+  #reconnectTimer = null;
+  #peerRetryTimers = new Map();
   #closeController = new AbortController();
 
   #started = false;
@@ -1015,6 +1021,8 @@ export class LanDirectMesh extends EventEmitter {
     bundleTtlMs = DEFAULT_BUNDLE_TTL_MS,
     announceMaxAgeMs = DEFAULT_ANNOUNCE_MAX_AGE_MS,
     evictProtectMs = DEFAULT_EVICT_PROTECT_MS,
+    reconnectDelayMs = DEFAULT_RECONNECT_DELAY_MS,
+    reconnectIntervalMs = DEFAULT_RECONNECT_INTERVAL_MS,
     explicitAddresses = null,
     allowLoopback = false,
   } = {}) {
@@ -1057,6 +1065,12 @@ export class LanDirectMesh extends EventEmitter {
     this.#bundleTtlMs = Math.max(5_000, Number(bundleTtlMs) || DEFAULT_BUNDLE_TTL_MS);
     this.#announceMaxAgeMs = Math.max(10_000, Number(announceMaxAgeMs) || DEFAULT_ANNOUNCE_MAX_AGE_MS);
     this.#evictProtectMs = Math.max(0, Number(evictProtectMs ?? DEFAULT_EVICT_PROTECT_MS));
+    this.#reconnectDelayMs = Number.isFinite(Number(reconnectDelayMs))
+      ? Math.max(0, Number(reconnectDelayMs))
+      : DEFAULT_RECONNECT_DELAY_MS;
+    this.#reconnectIntervalMs = Number.isFinite(Number(reconnectIntervalMs))
+      ? Math.max(0, Number(reconnectIntervalMs))
+      : DEFAULT_RECONNECT_INTERVAL_MS;
     this.#explicitAddresses = Array.isArray(explicitAddresses) ? [...explicitAddresses] : null;
     this.#allowLoopback = Boolean(allowLoopback);
   }
@@ -1159,6 +1173,13 @@ export class LanDirectMesh extends EventEmitter {
     }, Math.min(60_000, Math.max(5_000, Math.floor(this.#bundleTtlMs / 4))));
     this.#ttlSweepTimer.unref?.();
 
+    if (this.#reconnectIntervalMs > 0) {
+      this.#reconnectTimer = setInterval(() => {
+        this.reconcileDisconnectedPeers();
+      }, this.#reconnectIntervalMs);
+      this.#reconnectTimer.unref?.();
+    }
+
     return {
       ...this.getLocalAnnouncement(),
       port_fallback: this.#portFallback,
@@ -1230,6 +1251,16 @@ export class LanDirectMesh extends EventEmitter {
 
     if (changed) {
       this.#dialBackoff.delete(machineId);
+      this.#clearPeerRetryTimer(machineId);
+      // If the peer rotated its ephemeral self-signed LAN certificate (process restart),
+      // any open session still pinned to the old cert is guaranteed stale/half-open.
+      if (prev && prev.cert_sha256 !== certSha256) {
+        const staleSession = this.#sessionsByMachine.get(machineId);
+        if (staleSession?.isOpen) {
+          this.#sessionsByMachine.delete(machineId);
+          this.#retireSession(staleSession);
+        }
+      }
     }
 
     if (autoDial && this.#started && !this.#closed && !this.hasActiveSession(machineId)) {
@@ -1244,6 +1275,60 @@ export class LanDirectMesh extends EventEmitter {
   hasActiveSession(machineId) {
     const sess = this.#sessionsByMachine.get(machineId);
     return Boolean(sess?.isOpen);
+  }
+
+  #clearPeerRetryTimer(machineId) {
+    const timer = this.#peerRetryTimers.get(machineId);
+    if (timer) {
+      clearTimeout(timer);
+      this.#peerRetryTimers.delete(machineId);
+    }
+  }
+
+  #schedulePeerReconnect(machineId, delayMs = this.#reconnectDelayMs) {
+    if (
+      this.#closed ||
+      !this.#started ||
+      delayMs <= 0 ||
+      !this.#allowedPeers.has(machineId) ||
+      this.hasActiveSession(machineId) ||
+      this.#peerRetryTimers.has(machineId)
+    ) {
+      return;
+    }
+    const bo = this.#dialBackoff.get(machineId);
+    const waitMs = Math.max(delayMs, bo ? Math.max(0, bo.nextAllowedAtMs - Date.now()) : 0);
+    const timer = setTimeout(() => {
+      this.#peerRetryTimers.delete(machineId);
+      this.#reconcilePeer(machineId);
+    }, waitMs);
+    timer.unref?.();
+    this.#peerRetryTimers.set(machineId, timer);
+  }
+
+  #reconcilePeer(machineId) {
+    if (this.#closed || !this.#started || !this.#allowedPeers.has(machineId)) return;
+    if (this.hasActiveSession(machineId) || this.#dialInFlight.has(machineId)) return;
+    const ann = this.#peerAnnouncements.get(machineId);
+    if (!ann || Date.now() - ann.received_at_ms > this.#announceMaxAgeMs) {
+      this.emit("peer_reannounce_needed", {
+        machine_id: machineId,
+        reason: ann ? "announcement_expired" : "announcement_missing",
+      });
+      return;
+    }
+    const bo = this.#dialBackoff.get(machineId);
+    if (bo && Date.now() < bo.nextAllowedAtMs) return;
+    void this.#dialPeer(machineId).catch(() => {});
+  }
+
+  reconcileDisconnectedPeers() {
+    if (this.#closed || !this.#started) return;
+    for (const machineId of this.#allowedPeers.keys()) {
+      if (!this.hasActiveSession(machineId)) {
+        this.#reconcilePeer(machineId);
+      }
+    }
   }
 
   #retireSession(existing) {
@@ -1282,11 +1367,17 @@ export class LanDirectMesh extends EventEmitter {
 
     this.#sessionsByMachine.set(machineId, session);
     this.#dialBackoff.delete(machineId);
+    this.#clearPeerRetryTimer(machineId);
     session.once("close", () => {
-      if (this.#sessionsByMachine.get(machineId) === session) {
+      const wasActive = this.#sessionsByMachine.get(machineId) === session;
+      const wasRetiring = this.#retiringSessions.has(session);
+      if (wasActive) {
         this.#sessionsByMachine.delete(machineId);
       }
-      this.emit("peer_disconnected", { machine_id: machineId });
+      this.emit("peer_disconnected", { machine_id: machineId, retired: wasRetiring || !wasActive });
+      if (wasActive && !wasRetiring && !this.#closed && this.#started) {
+        this.#schedulePeerReconnect(machineId);
+      }
     });
     this.emit("peer_connected", {
       machine_id: machineId,
@@ -1712,6 +1803,7 @@ export class LanDirectMesh extends EventEmitter {
 
       sharedPromise = (async () => {
         const errors = [];
+        let authMismatchCode = null;
         for (const ip of ann.addrs) {
           if (this.#closed) break;
           const already = this.#sessionsByMachine.get(targetMachine);
@@ -1722,6 +1814,7 @@ export class LanDirectMesh extends EventEmitter {
             if (err?.code === "LAN_CLOSED") throw err;
             errors.push(`${ip}:${ann.port}:${err.code ?? err.message}`);
             if (err.code === "LAN_CERT_PIN_MISMATCH" || err.code === "LAN_SERVER_HMAC_INVALID") {
+              authMismatchCode = err.code;
               break;
             }
           }
@@ -1731,6 +1824,13 @@ export class LanDirectMesh extends EventEmitter {
           const failures = Math.min(prev.failures + 1, 6);
           const delayMs = Math.min(60_000, 2_000 * (2 ** (failures - 1)));
           this.#dialBackoff.set(targetMachine, { failures, nextAllowedAtMs: Date.now() + delayMs });
+          if (authMismatchCode) {
+            this.emit("peer_reannounce_needed", { machine_id: targetMachine, reason: authMismatchCode });
+          } else if (failures >= 2) {
+            this.emit("peer_reannounce_needed", { machine_id: targetMachine, reason: "dial_failures", failures });
+          } else if (failures === 1 && this.#reconnectDelayMs > 0 && !this.hasActiveSession(targetMachine)) {
+            this.#schedulePeerReconnect(targetMachine, delayMs);
+          }
         }
         throw createRelayError("LAN_UNREACHABLE", `Failed to reach ${targetMachine} over LAN (${errors.join(", ")})`);
       })().finally(() => {
@@ -2042,6 +2142,14 @@ export class LanDirectMesh extends EventEmitter {
         clearInterval(this.#ttlSweepTimer);
         this.#ttlSweepTimer = null;
       }
+      if (this.#reconnectTimer) {
+        clearInterval(this.#reconnectTimer);
+        this.#reconnectTimer = null;
+      }
+      for (const timer of this.#peerRetryTimers.values()) {
+        clearTimeout(timer);
+      }
+      this.#peerRetryTimers.clear();
       for (const sock of this.#rawConnSockets) {
         try { sock.destroy(); } catch {}
       }

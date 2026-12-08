@@ -60,7 +60,7 @@ async function startMockCloudNode({
   const effectiveCert = cert ?? generateSelfSignedCert(nodeId);
   const bundles = new Map();
   const clients = new Set();
-  const state = { dropPings: false };
+  const state = { dropPings: false, dropEnvelopes: false };
   let seq = 0;
 
   const server = tls.createServer({ key: effectiveCert.keyPem, cert: effectiveCert.certPem, minVersion: "TLSv1.3" }, (sock) => {
@@ -148,9 +148,11 @@ async function startMockCloudNode({
             status: "STORED",
             server_seq: seq,
           }));
-          for (const peer of clients) {
-            if (peer.subscribed.has(env.target_entity)) {
-              peer.sock.write(encodeJsonFrame(FRAME_TYPES.RELAY_ENVELOPE, env));
+          if (!state.dropEnvelopes) {
+            for (const peer of clients) {
+              if (peer.subscribed.has(env.target_entity)) {
+                peer.sock.write(encodeJsonFrame(FRAME_TYPES.RELAY_ENVELOPE, env));
+              }
             }
           }
         } else if (frame.frameType === FRAME_TYPES.BUNDLE_UPLOAD_INIT) {
@@ -210,6 +212,9 @@ async function startMockCloudNode({
     bundles,
     setDropPings(flag) {
       state.dropPings = Boolean(flag);
+    },
+    setDropEnvelopes(flag) {
+      state.dropEnvelopes = Boolean(flag);
     },
     async close() {
       for (const c of clients) {
@@ -1157,5 +1162,218 @@ test("Fallback endpoint (:80) automatically Make-Before-Break promotes back to p
     await primaryReal.close();
     await fallbackReal.close();
     await roguePrimary.close();
+  }
+});
+
+test("LanDirectMesh + CloudRelayTransport self-heal after TUN/TCP drop without cloud reconnect, and recover via cloud re-announce on peer cert rotation", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cr-lan-selfheal-"));
+  const cloudUploads = [];
+  const cloudNode = await startMockCloudNode({ nodeId: "mock-sh-1", recordUploads: cloudUploads });
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: cloudNode.nodeId,
+        endpoints: [{ host: cloudNode.host, port: cloudNode.port, high_bandwidth: true }],
+        cert_sha256: cloudNode.certSha256,
+        state: "ACTIVE",
+        priority: 120,
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  // Transparent TCP proxy simulating the LAN path (e.g. TUN/NIC hot-swap dropping active TCP while :443 stays up).
+  let proxyTargetPort = 0;
+  const proxySockets = new Set();
+  const lanProxy = net.createServer((clientSock) => {
+    const upstream = net.connect({ host: "127.0.0.1", port: proxyTargetPort });
+    proxySockets.add(clientSock);
+    proxySockets.add(upstream);
+    const cleanup = () => {
+      proxySockets.delete(clientSock);
+      proxySockets.delete(upstream);
+      clientSock.destroy();
+      upstream.destroy();
+    };
+    clientSock.on("error", cleanup);
+    upstream.on("error", cleanup);
+    clientSock.on("close", cleanup);
+    upstream.on("close", cleanup);
+    clientSock.pipe(upstream);
+    upstream.pipe(clientSock);
+  });
+  await new Promise((resolve) => lanProxy.listen(0, "127.0.0.1", resolve));
+  const proxyPort = lanProxy.address().port;
+  const dropAllProxySockets = () => {
+    for (const s of [...proxySockets]) {
+      try { s.destroy(); } catch {}
+    }
+    proxySockets.clear();
+  };
+
+  const mac = makeComputeAuthMac(CLUSTER_SECRET);
+  const devPool = new CloudRelayPool({
+    clusterSecret: CLUSTER_SECRET,
+    peerId: "M_development",
+    machineId: "development",
+    subscribedEntities: ["M_development"],
+    initialManifest: manifest,
+    autoRangeSync: false,
+  });
+  const devTransport = new CloudRelayTransport({
+    pool: devPool,
+    ownsPool: true,
+    localMachineId: "development",
+    peers: [{ machine_id: "training", peer_id: "M_training" }],
+    stagingRoot: path.join(tmpDir, "dev-stage"),
+    lanDirect: {
+      enabled: true,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      explicitAddresses: ["127.0.0.1"],
+      allowLoopback: true,
+      connectTimeoutMs: 500,
+      reconnectDelayMs: 80,
+      reconnectIntervalMs: 150,
+      reannounceMinIntervalMs: 120,
+    },
+  });
+
+  // Peer #1 standalone LanDirectMesh behind lanProxy (simulates initial remote peer before restart)
+  const trainMesh1 = new LanDirectMesh({
+    localMachineId: "training",
+    allowedPeers: ["development"],
+    computeAuthMac: mac,
+    stagingDir: path.join(tmpDir, "train1-cache"),
+    listenHost: "127.0.0.1",
+    listenPort: 0,
+    explicitAddresses: ["127.0.0.1"],
+    allowLoopback: true,
+    reconnectDelayMs: 0,
+    reconnectIntervalMs: 0,
+  });
+
+  // Peer #2 full CloudRelayTransport (simulates restarted peer with fresh self-signed ephemeral cert)
+  const trainPool2 = new CloudRelayPool({
+    clusterSecret: CLUSTER_SECRET,
+    peerId: "M_training",
+    machineId: "training",
+    subscribedEntities: ["M_training"],
+    initialManifest: manifest,
+    autoRangeSync: false,
+  });
+  const trainTransport2 = new CloudRelayTransport({
+    pool: trainPool2,
+    ownsPool: true,
+    localMachineId: "training",
+    peers: [{ machine_id: "development", peer_id: "M_development" }],
+    stagingRoot: path.join(tmpDir, "train2-stage"),
+    lanDirect: {
+      enabled: true,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      explicitAddresses: ["127.0.0.1"],
+      allowLoopback: true,
+      connectTimeoutMs: 500,
+      reconnectDelayMs: 0, // Only dev dials (also tests asymmetric firewall!)
+      reconnectIntervalMs: 0,
+    },
+  });
+
+  try {
+    let cloudReconnects = 0;
+    devPool.on("node_connected", () => { cloudReconnects += 1; });
+    const disconnects = [];
+    const reannounceNeeds = [];
+    devTransport.lanMesh.on("peer_disconnected", (ev) => disconnects.push(ev));
+    devTransport.lanMesh.on("peer_reannounce_needed", (ev) => reannounceNeeds.push(ev));
+
+    await devPool.start({ waitForAny: true, timeoutMs: 3_000 });
+    assert.equal(cloudReconnects, 1);
+    await devTransport.startLanDirect();
+    const train1Ann = await trainMesh1.start();
+    proxyTargetPort = train1Ann.port;
+
+    // Seed dev with train1's LAN announcement routed through lanProxy.
+    assert.equal(
+      devTransport.lanMesh.updatePeerAnnouncement({ ...train1Ann, port: proxyPort }, { autoDial: true }),
+      true
+    );
+    await waitFor(() => devTransport.lanMesh.hasActiveSession("training") && trainMesh1.hasActiveSession("development"));
+
+    // Part 1: Abruptly sever :19443 TCP via proxy (simulating CatCloud TUN hot-swap) while :443 stays 100% healthy!
+    const preDisconnectCount = disconnects.length;
+    dropAllProxySockets();
+    await waitFor(() => disconnects.length > preDisconnectCount, 2_000);
+    assert.equal(disconnects[disconnects.length - 1].retired, false);
+
+    // MUST self-heal automatically with ZERO cloud reconnects and ZERO re-announce traffic!
+    await waitFor(() => devTransport.lanMesh.hasActiveSession("training") && trainMesh1.hasActiveSession("development"), 3_000);
+    assert.equal(cloudReconnects, 1, "Cloud :443 must NOT have reconnected");
+    assert.equal(reannounceNeeds.length, 0, "Direct same-cert drop must self-heal locally without cloud re-announce");
+
+    // Stay healthy across >2 watchdog cycles -> verify ZERO extra re-announce traffic when session is active!
+    await new Promise((r) => setTimeout(r, 360));
+    assert.equal(reannounceNeeds.length, 0, "Healthy active session must emit zero peer_reannounce_needed events");
+
+    // Part 2: Peer restarts with a brand-new ephemeral cert & its boot announcement is lost over cloud.
+    // Drop cloud envelopes briefly while train2 boots so dev retains stale train1 cert pin.
+    cloudNode.setDropEnvelopes(true);
+    await trainPool2.start({ waitForAny: true, timeoutMs: 3_000 });
+    const train2Ann = await trainTransport2.startLanDirect();
+    assert.notEqual(train2Ann.cert_sha256, train1Ann.cert_sha256);
+    await new Promise((r) => setTimeout(r, 120));
+    cloudNode.setDropEnvelopes(false);
+
+    // Point lanProxy to restarted train2 (fresh cert!) and sever old train1 connection.
+    proxyTargetPort = train2Ann.port;
+    await trainMesh1.close();
+    dropAllProxySockets();
+
+    // Dev redials proxyPort -> hits LAN_CERT_PIN_MISMATCH -> emits peer_reannounce_needed -> exchanges fresh
+    // ephemeral LAN_ANNOUNCE_OP over healthy :443 -> auto-dials train2 directly and recovers Est=1!
+    await waitFor(
+      () => reannounceNeeds.some((ev) => ev.machine_id === "training" && ev.reason === "LAN_CERT_PIN_MISMATCH"),
+      3_000
+    );
+    await waitFor(
+      () => devTransport.lanMesh.hasActiveSession("training") && trainTransport2.lanMesh.hasActiveSession("development"),
+      4_000
+    );
+    assert.equal(cloudReconnects, 1, "Recovery must succeed without any cloud :443 reconnect");
+
+    // Prove recovered LAN session actually transfers files with ZERO cloud bundle uploads!
+    const testFile = path.join(tmpDir, "healed_payload.bin");
+    const testBuf = crypto.randomBytes(512 * 1024);
+    await fs.writeFile(testFile, testBuf);
+    const sendRes = await devTransport.sendBundle({
+      target_machine: "training",
+      dedupe_key: "dk-selfhealed-lan-1",
+      op: "message",
+      source: "antigravity/desktop/dev",
+      recipients: ["antigravity/desktop/train"],
+      payload_json: { body: "Healed LAN fastpath payload" },
+      attachments: [{ name: "healed_payload.bin", filePath: testFile }],
+    });
+    assert.equal(sendRes.ok, true);
+    assert.equal(cloudUploads.length, 0, "Healed LAN session must push bundle directly without cloud upload");
+    const received = await waitFor(async () => {
+      await trainTransport2.pollBundles();
+      const b = await trainTransport2.readBundleEvents();
+      return b.events.find((e) => e.payload_json?.body === "Healed LAN fastpath payload");
+    });
+    assert.ok((await fs.readFile(received.staged_files[0].filePath)).equals(testBuf));
+    await trainTransport2.ackBundleEvents({ event_ids: [received.event_id] });
+  } finally {
+    dropAllProxySockets();
+    await new Promise((r) => lanProxy.close(() => r()));
+    await trainMesh1.close();
+    await devTransport.close();
+    await trainTransport2.close();
+    await cloudNode.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

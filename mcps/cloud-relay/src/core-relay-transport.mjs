@@ -8,6 +8,7 @@ import { LanDirectMesh } from "./lan-direct.mjs";
 
 const LAN_ANNOUNCE_OP = "__cloud_relay_lan_announce";
 const LAN_ANNOUNCE_MIN_INTERVAL_MS = 10_000;
+const LAN_REANNOUNCE_MIN_INTERVAL_MS = 60_000;
 
 function sha256Hex(input) {
   return crypto.createHash("sha256").update(String(input ?? ""), "utf8").digest("hex");
@@ -94,11 +95,14 @@ export class CloudRelayTransport {
   #lanMesh = null;
   #lanStartPromise = null;
   #lastLanAnnounceAtMs = 0;
+  #lanReannounceMinIntervalMs = LAN_REANNOUNCE_MIN_INTERVAL_MS;
+  #lastPeerReannounceAtMs = new Map();
   #lanBundleErrors = 0;
 
   #boundOnMessage;
   #boundOnStateUpdate;
   #boundOnNodeConnected;
+  #boundOnLanReannounceNeeded = null;
 
   constructor({
     pool,
@@ -155,6 +159,9 @@ export class CloudRelayTransport {
     const lanEnabled = lanDirect === true || (lanDirect && typeof lanDirect === "object" && lanDirect.enabled !== false);
     if (lanEnabled && typeof this.#pool.computeDomainHmac === "function") {
       const lanOpts = lanDirect && typeof lanDirect === "object" ? lanDirect : {};
+      this.#lanReannounceMinIntervalMs = Number.isFinite(Number(lanOpts.reannounceMinIntervalMs))
+        ? Math.max(0, Number(lanOpts.reannounceMinIntervalMs))
+        : LAN_REANNOUNCE_MIN_INTERVAL_MS;
       this.#lanMesh = new LanDirectMesh({
         localMachineId: this.#localMachineId,
         localPeerId: this.#pool.peerId,
@@ -171,9 +178,29 @@ export class CloudRelayTransport {
         maxBundleBytes: lanOpts.maxBundleBytes,
         maxCacheBytes: lanOpts.maxCacheBytes,
         bundleTtlMs: lanOpts.bundleTtlMs,
+        reconnectDelayMs: lanOpts.reconnectDelayMs,
+        reconnectIntervalMs: lanOpts.reconnectIntervalMs,
         explicitAddresses: lanOpts.explicitAddresses,
         allowLoopback: lanOpts.allowLoopback,
       });
+      this.#boundOnLanReannounceNeeded = ({ machine_id: machineId, reason } = {}) => {
+        if (this.#closed || !machineId || !this.#lanMesh?.isStarted || !this.isCloudHealthy()) return;
+        if (this.#lanMesh.hasActiveSession(machineId)) return;
+        const now = Date.now();
+        const lastAt = this.#lastPeerReannounceAtMs.get(machineId) ?? 0;
+        const minGapMs = (reason === "LAN_CERT_PIN_MISMATCH" || reason === "LAN_SERVER_HMAC_INVALID")
+          ? Math.min(this.#lanReannounceMinIntervalMs, 10_000)
+          : this.#lanReannounceMinIntervalMs;
+        if (now - lastAt < minGapMs) return;
+        this.#lastPeerReannounceAtMs.set(machineId, now);
+        void this.announceLanCapabilities({
+          force: true,
+          targetMachine: machineId,
+          reply: false,
+          needReply: true,
+        }).catch(() => {});
+      };
+      this.#lanMesh.on("peer_reannounce_needed", this.#boundOnLanReannounceNeeded);
     }
 
     this.#boundOnMessage = (msg) => {
@@ -227,7 +254,7 @@ export class CloudRelayTransport {
     return await this.#lanStartPromise;
   }
 
-  async announceLanCapabilities({ force = false, targetMachine = null, reply = false } = {}) {
+  async announceLanCapabilities({ force = false, targetMachine = null, reply = false, needReply = false } = {}) {
     if (this.#closed || !this.#lanMesh?.isStarted || !this.isCloudHealthy()) return false;
     const now = Date.now();
     if (!force && !reply && now - this.#lastLanAnnounceAtMs < LAN_ANNOUNCE_MIN_INTERVAL_MS) return false;
@@ -256,6 +283,7 @@ export class CloudRelayTransport {
               op: LAN_ANNOUNCE_OP,
               lan: ann,
               reply: Boolean(reply),
+              ...(needReply ? { need_reply: true } : {}),
             },
           });
           anySent = true;
@@ -264,7 +292,7 @@ export class CloudRelayTransport {
         }
       })
     );
-    if (anySent && !reply) {
+    if (anySent && !reply && !targetMachine) {
       this.#lastLanAnnounceAtMs = now;
     }
     return anySent;
@@ -589,7 +617,11 @@ export class CloudRelayTransport {
     if (msg.origin_kind === ORIGIN_KINDS.SYSTEM_CONTROL && payload.op === LAN_ANNOUNCE_OP) {
       if (this.#lanMesh && payload.lan && payload.lan.machine_id === peer.machine_id) {
         this.#lanMesh.updatePeerAnnouncement(payload.lan);
-        if (!payload.reply && this.#lanMesh.isStarted && !this.#lanMesh.hasActiveSession(peer.machine_id)) {
+        if (
+          !payload.reply &&
+          this.#lanMesh.isStarted &&
+          (payload.need_reply === true || !this.#lanMesh.hasActiveSession(peer.machine_id))
+        ) {
           void this.announceLanCapabilities({ force: true, targetMachine: peer.machine_id, reply: true }).catch(() => {});
         }
       }
@@ -1366,8 +1398,12 @@ export class CloudRelayTransport {
         this.#pool.off("node_connected", this.#boundOnNodeConnected);
       }
       if (this.#lanMesh) {
+        if (this.#boundOnLanReannounceNeeded) {
+          this.#lanMesh.off("peer_reannounce_needed", this.#boundOnLanReannounceNeeded);
+        }
         await this.#lanMesh.close().catch(() => {});
       }
+      this.#lastPeerReannounceAtMs.clear();
       for (const timer of this.#deliveryWatchTimers) {
         clearTimeout(timer);
       }
