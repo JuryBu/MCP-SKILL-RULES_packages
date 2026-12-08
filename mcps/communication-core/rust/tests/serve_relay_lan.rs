@@ -674,3 +674,101 @@ async fn concurrent_pushes_share_one_bidirectional_socket_and_expire_normally() 
     left.close().await;
     right.close().await;
 }
+
+#[tokio::test]
+async fn reconnects_automatically_after_transient_drop_and_flags_reannounce_on_cert_rotation() {
+    use tokio::io::copy_bidirectional;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let work = TempRoot::new();
+    let mut left_opts = options("left", &["right"], work.path("left-heal"));
+    left_opts.reconnect_check_interval = Duration::from_millis(120);
+    let left = LanDirectMesh::start(left_opts).await.unwrap();
+
+    let mut right_opts = options("right", &["left"], work.path("right-heal"));
+    right_opts.reconnect_check_interval = Duration::from_millis(120);
+    let right = LanDirectMesh::start(right_opts).await.unwrap();
+    let right_port = right.listen_port();
+
+    // 1) Put a controllable loopback TCP relay in front of `right` so we can sever the live
+    //    socket (simulating TUN rebuild dropping :19443 while :443 stays connected and cert is unchanged).
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let drop_first = CancellationToken::new();
+    let drop_first_clone = drop_first.clone();
+    let proxy_stop = CancellationToken::new();
+    let proxy_stop_clone = proxy_stop.clone();
+    let proxy_task = tokio::spawn(async move {
+        let mut conn_idx = 0usize;
+        loop {
+            let accepted = tokio::select! {
+                _ = proxy_stop_clone.cancelled() => break,
+                res = proxy_listener.accept() => res,
+            };
+            let Ok((mut inbound, _)) = accepted else {
+                break;
+            };
+            conn_idx += 1;
+            let this_idx = conn_idx;
+            let drop_tok = drop_first_clone.clone();
+            let stop_tok = proxy_stop_clone.clone();
+            tokio::spawn(async move {
+                let Ok(mut outbound) = TcpStream::connect(("127.0.0.1", right_port)).await else {
+                    return;
+                };
+                if this_idx == 1 {
+                    tokio::select! {
+                        _ = drop_tok.cancelled() => {},
+                        _ = stop_tok.cancelled() => {},
+                        _ = copy_bidirectional(&mut inbound, &mut outbound) => {},
+                    }
+                } else {
+                    tokio::select! {
+                        _ = stop_tok.cancelled() => {},
+                        _ = copy_bidirectional(&mut inbound, &mut outbound) => {},
+                    }
+                }
+            });
+        }
+    });
+
+    let mut proxied_ann = announce(&right);
+    proxied_ann["port"] = json!(proxy_port);
+    assert!(left.update_peer_announcement("right", &proxied_ann, true));
+    wait_until(|| left.has_active_session("right") && right.has_active_session("left")).await;
+    assert!(
+        !left.peer_needs_reannounce("right"),
+        "healthy active LAN session must NEVER request cloud re-announce"
+    );
+
+    // Sever the live TCP socket without sending any new cloud announcement!
+    drop_first.cancel();
+    wait_until(|| !left.has_active_session("right")).await;
+
+    // Self-healing supervisor/post-exit reconnector MUST re-establish :19443 automatically!
+    wait_until(|| left.has_active_session("right") && right.has_active_session("left")).await;
+    assert!(!left.peer_needs_reannounce("right"));
+
+    // 2) Now simulate peer restart with a brand-new self-signed cert on the same port:
+    //    `left` must detect `LAN_CERT_PIN_MISMATCH` and raise `peer_needs_reannounce("right") == true`,
+    //    then immediately heal once the fresh announcement arrives!
+    proxy_stop.cancel();
+    let _ = proxy_task.await;
+    right.close().await;
+
+    let mut rotated_opts = options("right", &["left"], work.path("right-rotated"));
+    rotated_opts.bind_addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, proxy_port);
+    rotated_opts.strict_port = true;
+    rotated_opts.reconnect_check_interval = Duration::from_millis(120);
+    let right_rotated = LanDirectMesh::start(rotated_opts).await.unwrap();
+
+    wait_until(|| left.peer_needs_reannounce("right")).await;
+
+    assert!(left.update_peer_announcement("right", &announce(&right_rotated), true));
+    wait_until(|| left.has_active_session("right") && right_rotated.has_active_session("left"))
+        .await;
+    assert!(!left.peer_needs_reannounce("right"));
+
+    left.close().await;
+    right_rotated.close().await;
+}

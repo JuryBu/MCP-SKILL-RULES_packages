@@ -101,6 +101,10 @@ impl Session {
         self.close_if_drained();
     }
 
+    pub(super) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
     fn close_if_drained(&self) {
         if self.retired.load(Ordering::Acquire)
             && self.is_idle()

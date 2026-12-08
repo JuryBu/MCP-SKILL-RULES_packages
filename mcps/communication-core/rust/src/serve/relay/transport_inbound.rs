@@ -507,6 +507,9 @@ pub(super) async fn run_ingress(
     let mut jobs = JoinSet::new();
     let mut last_state_check = None;
     let mut last_state_cleanup = Instant::now();
+    let started_at = Instant::now();
+    let mut last_reannounce: std::collections::HashMap<String, Instant> =
+        std::collections::HashMap::new();
     let mut has_announced = false;
     let mut receiver_open = true;
     loop {
@@ -613,6 +616,7 @@ pub(super) async fn run_ingress(
         }
         if announce_node.is_some() || (!has_announced && relay.pool.healthy()) {
             has_announced = true;
+            let now_inst = Instant::now();
             for peer in &relay.options.peers {
                 if shutdown.is_cancelled() {
                     break;
@@ -620,6 +624,23 @@ pub(super) async fn run_ingress(
                 relay
                     .announce(&peer.machine_id, false, announce_node.as_deref())
                     .await;
+                last_reannounce.insert(peer.machine_id.clone(), now_inst);
+            }
+        } else if has_announced && relay.pool.healthy() && started_at.elapsed() >= Duration::from_secs(15) {
+            if let Some(mesh) = &relay.lan {
+                let now_inst = Instant::now();
+                for peer in &relay.options.peers {
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
+                    let cooled_down = last_reannounce
+                        .get(&peer.machine_id)
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(45));
+                    if cooled_down && mesh.peer_needs_reannounce(&peer.machine_id) {
+                        last_reannounce.insert(peer.machine_id.clone(), now_inst);
+                        relay.announce(&peer.machine_id, false, None).await;
+                    }
+                }
             }
         }
     }

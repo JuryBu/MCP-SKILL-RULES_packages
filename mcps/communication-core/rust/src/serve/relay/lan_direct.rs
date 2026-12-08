@@ -47,6 +47,7 @@ pub struct LanDirectOptions {
     pub bundle_ttl: Duration,
     pub announce_max_age: Duration,
     pub evict_protect: Duration,
+    pub reconnect_check_interval: Duration,
 }
 
 impl LanDirectOptions {
@@ -75,6 +76,7 @@ impl LanDirectOptions {
             bundle_ttl: Duration::from_secs(7200),
             announce_max_age: Duration::from_secs(3600),
             evict_protect: Duration::from_secs(300),
+            reconnect_check_interval: Duration::from_secs(30),
         }
     }
 
@@ -234,6 +236,8 @@ impl LanDirectMesh {
         inner.spawn(async move { supervisor.serve(listener, TlsAcceptor::from(server)).await });
         let sweeper = inner.clone();
         inner.spawn(async move { sweeper.sweep_cache().await });
+        let reconnector = inner.clone();
+        inner.spawn(async move { reconnector.supervise_peers().await });
         Ok(Self { inner })
     }
 
@@ -309,6 +313,7 @@ impl LanDirectMesh {
             if changed {
                 peer.failures = 0;
                 peer.retry_after = None;
+                peer.last_error_code = None;
             }
             peer.announcement = Some(ReceivedAnnouncement {
                 value: announcement,
@@ -337,6 +342,33 @@ impl LanDirectMesh {
 
     pub fn has_active_session(&self, machine: &str) -> bool {
         self.inner.active_session(machine).is_some()
+    }
+
+    /// Returns `true` only when no active LAN session exists for `machine` AND either:
+    /// - no fresh announcement is cached, or
+    /// - peer certificate changed (`LAN_CERT_PIN_MISMATCH`), or
+    /// - repeated reconnect dials failed (`failures >= 2`).
+    /// Healthy active sessions always return `false` (zero idle traffic).
+    pub fn peer_needs_reannounce(&self, machine: &str) -> bool {
+        if self.inner.closed.is_cancelled() {
+            return false;
+        }
+        let peers = lock(&self.inner.peers);
+        let Some(peer) = peers.get(machine) else {
+            return false;
+        };
+        if peer.session().is_some() {
+            return false;
+        }
+        let fresh = peer.announcement.as_ref().is_some_and(|announcement| {
+            announcement.received_at.elapsed() <= self.inner.options.announce_max_age
+                && now_ms().saturating_sub(announcement.value.ts_ms)
+                    <= millis(self.inner.options.announce_max_age)
+        });
+        if !fresh {
+            return true;
+        }
+        peer.last_error_code.as_deref() == Some("LAN_CERT_PIN_MISMATCH") || peer.failures >= 2
     }
 
     pub async fn push_bundle_file(
@@ -516,6 +548,7 @@ struct PeerState {
     dial_gate: Arc<AsyncMutex<()>>,
     failures: u32,
     retry_after: Option<Instant>,
+    last_error_code: Option<String>,
 }
 
 impl PeerState {
@@ -576,6 +609,68 @@ impl Inner {
                 _ = self.closed.cancelled() => return,
                 _ = ticks.tick() => self.cache.sweep().await,
             }
+        }
+    }
+
+    /// Lightweight self-healing supervisor: wakes periodically (default 30s) and dials only
+    /// peers that have a fresh cached announcement, no active session, and whose backoff elapsed.
+    /// Zero traffic / zero dials when sessions are healthy.
+    async fn supervise_peers(self: Arc<Self>) {
+        let interval = self
+            .options
+            .reconnect_check_interval
+            .clamp(Duration::from_millis(50), Duration::from_secs(300));
+        let mut ticks = time::interval_at(Instant::now() + interval, interval);
+        ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return,
+                _ = ticks.tick() => {
+                    self.trigger_due_reconnects();
+                }
+            }
+        }
+    }
+
+    fn trigger_due_reconnects(self: &Arc<Self>) {
+        if self.closed.is_cancelled() {
+            return;
+        }
+        let now = Instant::now();
+        let wall = now_ms();
+        let max_age_ms = millis(self.options.announce_max_age);
+        let due: Vec<(String, OwnedMutexGuard<()>)> = {
+            let peers = lock(&self.peers);
+            peers
+                .iter()
+                .filter_map(|(machine, peer)| {
+                    if peer.session().is_some() {
+                        return None;
+                    }
+                    if peer.retry_after.is_some_and(|deadline| now < deadline) {
+                        return None;
+                    }
+                    let fresh = peer.announcement.as_ref().is_some_and(|ann| {
+                        ann.received_at.elapsed() <= self.options.announce_max_age
+                            && wall.saturating_sub(ann.value.ts_ms) <= max_age_ms
+                    });
+                    if !fresh {
+                        return None;
+                    }
+                    peer.dial_gate
+                        .clone()
+                        .try_lock_owned()
+                        .ok()
+                        .map(|gate| (machine.clone(), gate))
+                })
+                .collect()
+        };
+        for (machine, gate) in due {
+            let worker = self.clone();
+            self.spawn(async move {
+                let _ = worker.dial_locked(&machine, gate).await;
+            });
         }
     }
 
@@ -731,9 +826,17 @@ impl Inner {
                     && current.value.addrs == announcement.addrs
             }) {
                 peer.failures = (peer.failures + 1).min(6);
-                peer.retry_after = Some(
-                    Instant::now() + Duration::from_secs((2_u64 << (peer.failures - 1)).min(60)),
-                );
+                peer.last_error_code = Some(failure.code.clone());
+                let base_ms = self
+                    .options
+                    .reconnect_check_interval
+                    .min(Duration::from_secs(2))
+                    .as_millis() as u64;
+                let backoff_ms = base_ms
+                    .max(50)
+                    .saturating_mul(1_u64 << (peer.failures - 1))
+                    .min(60_000);
+                peer.retry_after = Some(Instant::now() + Duration::from_millis(backoff_ms));
             }
         }
         Err(failure)
@@ -772,6 +875,7 @@ impl Inner {
             peer.session = Some(session.clone());
             peer.failures = 0;
             peer.retry_after = None;
+            peer.last_error_code = None;
             previous
         };
         if let Some(retired) = retired {
@@ -790,15 +894,53 @@ impl Inner {
             let _permit = permit;
             let _slot = slot;
             worker.run(&inner, reader, controls).await;
-            let mut peers = lock(&inner.peers);
-            if let Some(peer) = peers.get_mut(&machine) {
-                if peer
-                    .session
-                    .as_ref()
-                    .is_some_and(|saved| Arc::ptr_eq(saved, &worker))
-                {
-                    peer.session = None;
+            let should_reconnect = {
+                let mut peers = lock(&inner.peers);
+                if let Some(peer) = peers.get_mut(&machine) {
+                    if peer
+                        .session
+                        .as_ref()
+                        .is_some_and(|saved| Arc::ptr_eq(saved, &worker))
+                    {
+                        peer.session = None;
+                        !inner.closed.is_cancelled()
+                            && !worker.is_retired()
+                            && peer.announcement.is_some()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 }
+            };
+            if should_reconnect {
+                let delay = inner
+                    .options
+                    .reconnect_check_interval
+                    .min(Duration::from_secs(2));
+                let reconnector = inner.clone();
+                let target_machine = machine.clone();
+                inner.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = reconnector.closed.cancelled() => return,
+                        _ = time::sleep(delay) => {}
+                    }
+                    let gate = {
+                        let peers = lock(&reconnector.peers);
+                        peers
+                            .get(&target_machine)
+                            .filter(|p| {
+                                p.session().is_none()
+                                    && p.announcement.is_some()
+                                    && p.retry_after.is_none_or(|d| Instant::now() >= d)
+                            })
+                            .and_then(|p| p.dial_gate.clone().try_lock_owned().ok())
+                    };
+                    if let Some(gate) = gate {
+                        let _ = reconnector.dial_locked(&target_machine, gate).await;
+                    }
+                });
             }
         });
         Ok(session)

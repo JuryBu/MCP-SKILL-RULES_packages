@@ -1599,6 +1599,8 @@ fn ingest_delivery_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
                     });
                     if let Some(code) = err_code {
                         patch["error"] = json!({ "code": code, "message": remote_rej_msg });
+                    } else if final_st == "accepted" {
+                        patch["error"] = Value::Null;
                     }
                     let _ = store.commit_delivery_transition(
                         did,
