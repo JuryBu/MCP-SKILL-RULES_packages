@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -25,6 +26,7 @@ import {
   signClusterManifest,
   startCatLinkBridge,
 } from "../src/index.mjs";
+import { RemoteHostAdapter } from "../src/gateway/remote-host-adapter.mjs";
 
 const CLUSTER_SECRET = "catlink-v17-multimachine-cluster-secret-32b";
 const AUTH_TOKEN = "catlink-v17-shared-owner-token-0000001";
@@ -1460,6 +1462,312 @@ test("CatLink v1.7.1 Real Binary E2E: cross-machine directory aggregation (LAN T
     await devCore.close().catch(() => {});
     await trainCore.close().catch(() => {});
     await cloudNode.close().catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("CatLink v1.7.2: stalled LAN Pinned TLS server times out cleanly, never locks inflight dir fetch, never leaks Bearer on bad pin, and falls back to Cloud RPC", async (t) => {
+  const relayBin = findRelayServerBinary();
+  if (!relayBin) {
+    t.skip("cat-relay-server binary not found");
+    return;
+  }
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v172-lan-timeout-"));
+  const cloudNode = await startRelayServerNode(relayBin, dir, "cloud-lan-timeout", 100);
+  const stalledCert = generateSelfSignedCert("catlink-stalled-lan");
+  const wrongCert = generateSelfSignedCert("catlink-wrong-lan");
+  const devCert = generateSelfSignedCert("catlink-dev-lan");
+  const devKeyPath = path.join(dir, "dev-lan.key.pem");
+  const devCertPath = path.join(dir, "dev-lan.cert.pem");
+  await fs.writeFile(devKeyPath, devCert.keyPem, "utf8");
+  await fs.writeFile(devCertPath, devCert.certPem, "utf8");
+
+  const stalledSockets = new Set();
+  let stalledHits = 0;
+  const stalledSrv = https.createServer(
+    { key: stalledCert.keyPem, cert: stalledCert.certPem },
+    (_req, _res) => {
+      stalledHits += 1;
+      // Intentionally hang without ending response to prove LAN fetch timeout + single-flight recovery!
+    }
+  );
+  stalledSrv.on("connection", (s) => {
+    stalledSockets.add(s);
+    s.once("close", () => stalledSockets.delete(s));
+  });
+  await new Promise((resolve) => stalledSrv.listen(0, "127.0.0.1", resolve));
+  const stalledPort = stalledSrv.address().port;
+
+  let leakedAuthOnMismatch = false;
+  let wrongPinTcpHits = 0;
+  let wrongPinTlsHits = 0;
+  const wrongPinSrv = https.createServer(
+    { key: wrongCert.keyPem, cert: wrongCert.certPem },
+    (req, res) => {
+      if (req.headers.authorization) leakedAuthOnMismatch = true;
+      res.writeHead(200);
+      res.end("ok");
+    }
+  );
+  wrongPinSrv.on("connection", () => {
+    wrongPinTcpHits += 1;
+  });
+  wrongPinSrv.on("secureConnection", () => {
+    wrongPinTlsHits += 1;
+  });
+  await new Promise((resolve) => wrongPinSrv.listen(0, "127.0.0.1", resolve));
+  const wrongPinPort = wrongPinSrv.address().port;
+
+  const now = Date.now();
+  async function startTinyCore(machineId, contacts) {
+    const server = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const toolName = body?.params?.name;
+      let sc = { ok: true };
+      if (toolName === "communication_contacts") {
+        sc = { ok: true, contacts };
+      } else if (toolName === "communication_list_conversations") {
+        sc = { ok: true, conversations: [], targets: [] };
+      } else if (toolName === "communication_board") {
+        sc = { ok: true, boards: [] };
+      }
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { structuredContent: sc, content: [] } }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return {
+      url: `http://127.0.0.1:${server.address().port}/mcp`,
+      close: () => new Promise((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  const devCore = await startTinyCore("development", [
+    { alias: "Dev Thread", target: { machine_id: "development", host: "antigravity", surface: "desktop", conversation_id: "dev-1" } },
+  ]);
+  const trainCore = await startTinyCore("training", [
+    {
+      alias: "Training Resilient Thread",
+      note: "Peer resilient test thread",
+      target: { machine_id: "training", host: "antigravity", surface: "desktop", conversation_id: "train-resilient-001" },
+    },
+  ]);
+
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: now,
+    nodes: [
+      {
+        node_id: cloudNode.nodeId,
+        endpoints: [{ host: "127.0.0.1", port: cloudNode.port, high_bandwidth: true }],
+        cert_sha256: cloudNode.certSha256,
+        state: "ACTIVE",
+        priority: 100,
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+  const cloudCfg = { cluster_secret: CLUSTER_SECRET, manifest };
+
+  const devBridge = await startCatLinkBridge({
+    peer_id: "P_dev_lan_timeout",
+    machine_id: "development",
+    rpc_primary: true,
+    auth_token: AUTH_TOKEN,
+    internal_token: INTERNAL_TOKEN,
+    listen_port: 0,
+    cloud_config: cloudCfg,
+    work_dir: path.join(dir, "dev-work"),
+    core_bridge: { endpoint_url: devCore.url, bearer_token: "test-token" },
+    lan_tls: { enabled: true, host: "127.0.0.1", port: 0, key_pem_path: devKeyPath, cert_pem_path: devCertPath },
+    peer_sync: { presence_interval_ms: 60_000, lan_dir_idle_timeout_ms: 400, lan_dir_total_timeout_ms: 850 },
+  });
+  const trainBridge = await startCatLinkBridge({
+    peer_id: "P_train_lan_timeout",
+    machine_id: "training",
+    rpc_primary: false,
+    auth_token: AUTH_TOKEN,
+    internal_token: INTERNAL_TOKEN,
+    listen_port: 0,
+    cloud_config: cloudCfg,
+    work_dir: path.join(dir, "train-work"),
+    core_bridge: { endpoint_url: trainCore.url, bearer_token: "test-token" },
+    peer_sync: { presence_interval_ms: 60_000 },
+  });
+
+  try {
+    await waitFor(
+      () =>
+        devBridge.pool.getAuthenticatedNodeIds().length === 1 &&
+        trainBridge.pool.getAuthenticatedNodeIds().length === 1 &&
+        Boolean(devBridge.gateway.peerSync.getRemotePeer("training")) &&
+        devBridge.gateway.peerSync.getCachedPeerDirectories().some((d) => d.machine_id === "training"),
+      { timeoutMs: 8_000, label: "both bridges online & initial peer reconcile settled" }
+    );
+
+    // 1. Point training presence at wrong-pin HTTPS server -> MUST fail cert pin WITHOUT leaking Authorization header, then fall back to Cloud RPC!
+    devBridge.gateway.peerSync.ingestDevicePresence(
+      {
+        device_id: "dev_training",
+        machine_id: "training",
+        peer_id: "P_train_lan_timeout",
+        lan_ips: ["127.0.0.1"],
+        lan_tls_port: wrongPinPort,
+        lan_cert_sha256: stalledCert.certSha256,
+        updated_at_ms: Date.now() + 100,
+      },
+      { fromPeer: "P_train_lan_timeout", fromMachine: "training", fromNodeId: cloudNode.nodeId }
+    );
+    const afterWrongPin = await devBridge.gateway.peerSync.refreshPeerDirectory("training", { force: true });
+    assert.ok(wrongPinTcpHits >= 1, `Must actually connect to wrong-pin LAN server (tcp=${wrongPinTcpHits}, tls=${wrongPinTlsHits})`);
+    assert.ok(afterWrongPin?.conversations?.some((c) => c.conversation_id === "train-resilient-001"), "Must fall back to Cloud RPC after cert mismatch");
+    assert.equal(leakedAuthOnMismatch, false, "Authorization Bearer token MUST NOT be sent before TLS cert fingerprint passes");
+
+    // 2. Point training presence at matching-cert STALLED server -> MUST time out cleanly (~400-850ms), NOT hang forever, and succeed via Cloud RPC!
+    devBridge.gateway.peerSync.ingestDevicePresence(
+      {
+        device_id: "dev_training",
+        machine_id: "training",
+        peer_id: "P_train_lan_timeout",
+        lan_ips: ["127.0.0.1"],
+        lan_tls_port: stalledPort,
+        lan_cert_sha256: stalledCert.certSha256,
+        updated_at_ms: Date.now() + 200,
+      },
+      { fromPeer: "P_train_lan_timeout", fromMachine: "training", fromNodeId: cloudNode.nodeId }
+    );
+    const t0 = Date.now();
+    const res1 = await devBridge.gateway.peerSync.refreshPeerDirectory("training", { force: true });
+    const elapsed1 = Date.now() - t0;
+    assert.ok(stalledHits >= 1, "Stalled LAN server must have been hit first");
+    assert.ok(elapsed1 < 2_500, `Stalled LAN must time out fast and fall back to Cloud RPC (took ${elapsed1}ms)`);
+    assert.ok(res1?.conversations?.some((c) => c.conversation_id === "train-resilient-001"), "Cloud RPC fallback must return training directory");
+
+    // 3. Second forced refresh MUST ALSO hit LAN, time out cleanly, and succeed (proving #inflightDirFetches was never locked & sockets closed!)
+    const res2 = await devBridge.gateway.peerSync.refreshPeerDirectory("training", { force: true });
+    assert.ok(stalledHits >= 2, "Second forced refresh must attempt LAN again rather than being stuck");
+    assert.ok(res2?.conversations?.some((c) => c.conversation_id === "train-resilient-001"), "Subsequent refresh must never be stuck on zombie inflight promise");
+    await waitFor(() => stalledSockets.size === 0, { timeoutMs: 2_000, label: "stalled LAN sockets destroyed cleanly" });
+  } finally {
+    for (const s of stalledSockets) {
+      try { s.destroy(); } catch {}
+    }
+    await new Promise((r) => stalledSrv.close(() => r()));
+    await new Promise((r) => wrongPinSrv.close(() => r()));
+    await trainBridge.close().catch(() => {});
+    await devBridge.close().catch(() => {});
+    await devCore.close().catch(() => {});
+    await trainCore.close().catch(() => {});
+    await cloudNode.close().catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("CatLink v1.7.2: RemoteHostAdapter Windows native System.Drawing wallpaper fallback works without ffmpeg (including extensionless TranscodedWallpaper) and rejects corrupt files", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Windows native System.Drawing fallback test runs on win32");
+    return;
+  }
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v172-wp-fallback-"));
+  try {
+    // 800x800 high-entropy BMP without extension -> exercises scaling (800>720) & multi-tier <=80KiB size stepping!
+    const w = 800;
+    const h = 800;
+    const rowBytes = w * 3;
+    const pixelBytes = rowBytes * h;
+    const bmp = Buffer.alloc(54 + pixelBytes);
+    bmp.write("BM", 0, "ascii");
+    bmp.writeUInt32LE(bmp.length, 2);
+    bmp.writeUInt32LE(54, 10);
+    bmp.writeUInt32LE(40, 14);
+    bmp.writeInt32LE(w, 18);
+    bmp.writeInt32LE(h, 22);
+    bmp.writeUInt16LE(1, 26);
+    bmp.writeUInt16LE(24, 28);
+    bmp.writeUInt32LE(pixelBytes, 34);
+    let seed = 0x12345678;
+    for (let i = 54; i < bmp.length; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      bmp[i] = (seed >>> 24) & 0xff;
+    }
+
+    const extlessPath = path.join(dir, "TranscodedWallpaper");
+    await fs.writeFile(extlessPath, bmp);
+    const corruptPath = path.join(dir, "CorruptWallpaper");
+    await fs.writeFile(corruptPath, Buffer.from("not-an-image-at-all", "utf8"));
+
+    const adapter = new RemoteHostAdapter({
+      workDir: path.join(dir, "remote"),
+      ffmpegPath: "__nonexistent_catlink_ffmpeg_binary__",
+      loadManagedManifest: false,
+    });
+
+    const thumb = await adapter.getWallpaperThumbnail({ caps: { wallpaper_path: extlessPath } });
+    assert.ok(thumb, "Windows native fallback must scale & step down noisy 800x800 wallpaper without ffmpeg");
+    assert.equal(thumb.mime, "image/jpeg");
+    assert.ok(thumb.etag.endsWith("j"), "JPEG fallback ETag must carry format discriminator");
+    assert.ok(thumb.bytes > 0 && thumb.bytes <= 80 * 1024);
+    const raw = await fs.readFile(thumb.filePath);
+    assert.equal(raw[0], 0xff);
+    assert.equal(raw[1], 0xd8);
+    assert.equal(raw[2], 0xff);
+
+    // Verify HTTP endpoint serves true image/jpeg Content-Type (not hardcoded image/webp!)
+    const ringStore = new RelayRingStore({ dbPath: path.join(dir, "wp-ring.sqlite") });
+    const pool = new CloudRelayPool({
+      peerId: "P_wp_http_test",
+      machineId: "development",
+      clusterSecret: CLUSTER_SECRET,
+      ringStore,
+      subscribedEntities: [CATLINK_OWNER_ENTITY],
+    });
+    const fakeHostAdapter = {
+      apolloPorts: { https: 47984, http: 47989, web: 47990, rtsp: 48010, video_udp: 47998, control_udp: 47999, audio_udp: 48000 },
+      resetForStart() {},
+      close() {},
+      isApolloInstalled: () => false,
+      getLanIps: () => [],
+      getHostCapabilities: async () => ({ hostname: "test", os: "win32", displays: [], gpus: [], gpu_encoders: [], wallpaper_path: extlessPath }),
+      getWallpaperThumbnail: () => adapter.getWallpaperThumbnail({ caps: { wallpaper_path: extlessPath } }),
+    };
+    const gw = new LocalAppGateway({
+      pool,
+      authToken: AUTH_TOKEN,
+      port: 0,
+      bundleWorkDir: path.join(dir, "gw"),
+      remoteHostAdapter: fakeHostAdapter,
+      remoteConfig: { device_id: "dev_wp_test" },
+    });
+    await gw.start();
+    try {
+      const wpRes = await fetch(`${gw.baseUrl}/api/v1/remote/devices/dev_wp_test/wallpaper`, {
+        headers: { Authorization: `Bearer ${AUTH_TOKEN}` },
+      });
+      assert.equal(wpRes.status, 200);
+      assert.equal(wpRes.headers.get("content-type"), "image/jpeg");
+      assert.equal(wpRes.headers.get("etag"), `"${thumb.etag}"`);
+      const bodyBuf = Buffer.from(await wpRes.arrayBuffer());
+      assert.equal(bodyBuf.length, thumb.bytes);
+    } finally {
+      await gw.close();
+      await pool.close({ closeRingStore: true });
+    }
+
+    const adapter2 = new RemoteHostAdapter({
+      workDir: path.join(dir, "remote"),
+      ffmpegPath: "__nonexistent_catlink_ffmpeg_binary__",
+      loadManagedManifest: false,
+    });
+    const cached = await adapter2.getWallpaperThumbnail({ caps: { wallpaper_path: extlessPath } });
+    assert.equal(cached?.etag, thumb.etag);
+    assert.equal(cached?.mime, "image/jpeg");
+
+    const bad = await adapter.getWallpaperThumbnail({ caps: { wallpaper_path: corruptPath } });
+    assert.equal(bad, null, "Corrupt non-image wallpaper must fail cleanly and return null");
+  } finally {
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });

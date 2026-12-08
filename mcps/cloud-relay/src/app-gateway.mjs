@@ -243,6 +243,8 @@ export class LocalAppGateway {
       lanTlsInfoProvider,
       peerRpcTimeoutMs: psc.peer_rpc_timeout_ms,
       presenceIntervalMs: psc.presence_interval_ms,
+      lanDirIdleTimeoutMs: psc.lan_dir_idle_timeout_ms,
+      lanDirTotalTimeoutMs: psc.lan_dir_total_timeout_ms,
     });
     this.#mediaRoutes.setPeerSync(this.#peerSync);
     this.#remoteControl.setPeerSync(this.#peerSync);

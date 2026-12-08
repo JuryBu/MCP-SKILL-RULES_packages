@@ -813,7 +813,9 @@ export class CatLinkRemoteControl {
       writeJson(res, 404, { ok: false, error_code: "WALLPAPER_UNAVAILABLE", error_message: "Desktop wallpaper thumbnail unavailable" });
       return;
     }
-    await streamFileWithRange(req, res, thumb.filePath, `wallpaper_${thumb.etag}.webp`, "image/webp", {
+    const thumbMime = thumb.mime || "image/webp";
+    const thumbExt = thumbMime === "image/jpeg" ? "jpg" : thumbMime === "image/png" ? "png" : "webp";
+    await streamFileWithRange(req, res, thumb.filePath, `wallpaper_${thumb.etag}.${thumbExt}`, thumbMime, {
       etagOverride: `"${thumb.etag}"`,
       cacheControlOverride: usedQueryToken ? "private, no-store" : "private, max-age=300",
     });

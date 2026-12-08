@@ -317,14 +317,22 @@ export class RemoteHostAdapter {
     this.#startupWaitMs = clampedFiniteInt(options.startupWaitMs, 20_000, 1_000, 30_000);
     this.#ffmpegPath = options.ffmpegPath
       ? String(options.ffmpegPath)
-      : RemoteHostAdapter.#resolveDefaultFfmpegPath();
+      : RemoteHostAdapter.#resolveDefaultFfmpegPath({ apolloDir: this.#apolloDir, workDir: this.#workDir });
     this.#lanIpsProvider = typeof options.lanIpsProvider === "function" ? options.lanIpsProvider : () => [];
   }
 
-  static #resolveDefaultFfmpegPath() {
-    if (process.platform === "win32" && process.env.LOCALAPPDATA) {
-      const wingetLink = path.join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links", "ffmpeg.exe");
-      if (fsSync.existsSync(wingetLink)) return wingetLink;
+  static #resolveDefaultFfmpegPath({ apolloDir = "", workDir = "" } = {}) {
+    if (process.platform === "win32") {
+      const candidates = [
+        apolloDir ? path.join(apolloDir, "ffmpeg.exe") : "",
+        workDir ? path.join(workDir, "tools", "ffmpeg.exe") : "",
+        process.env.LOCALAPPDATA
+          ? path.join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links", "ffmpeg.exe")
+          : "",
+      ].filter(Boolean);
+      for (const candidate of candidates) {
+        if (fsSync.existsSync(candidate)) return candidate;
+      }
     }
     return "ffmpeg";
   }
@@ -503,6 +511,126 @@ if (-not $wp -or -not (Test-Path -LiteralPath $wp)) {
     }
   }
 
+  async #generateWindowsNativeWallpaperThumb(wpPath, baseHash, { allowTranscodedFallback = false } = {}) {
+    if (process.platform !== "win32") return null;
+    const etag = `${baseHash}j`;
+    const destPath = path.join(this.#cacheDir, `wallpaper_${etag}.jpg`);
+    const tmpPath = path.join(
+      this.#cacheDir,
+      `.tmp_wp_${etag}_${process.pid}_${crypto.randomBytes(3).toString("hex")}.jpg`
+    );
+    const ext = path.extname(String(wpPath || "")).toLowerCase();
+    const shouldAllowTranscoded =
+      allowTranscodedFallback || ext === ".webp" || ext === ".avif" || ext === ".heic" || ext === ".jxl";
+    const fallbackTranscoded =
+      shouldAllowTranscoded && process.env.APPDATA
+        ? path.join(process.env.APPDATA, "Microsoft", "Windows", "Themes", "TranscodedWallpaper")
+        : "";
+    // Single-process .NET System.Drawing decoder: decodes wallpaper ONCE in memory and steps through
+    // bounded (maxW, maxH, quality) tiers into a MemoryStream until <= MAX_WALLPAPER_THUMB_BYTES.
+    const psScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$srcPath = $env:CATLINK_WP_SRC
+$altPath = $env:CATLINK_WP_ALT
+$dstPath = $env:CATLINK_WP_DST
+$maxBytes = [int]$env:CATLINK_WP_MAXBYTES
+$candidates = @($srcPath)
+if ($altPath -and ($altPath -ne $srcPath) -and (Test-Path -LiteralPath $altPath)) { $candidates += $altPath }
+$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+if ($null -eq $codec) { throw 'no_jpeg_codec' }
+$tiers = @(
+  @(720, 720, 78),
+  @(560, 560, 62),
+  @(420, 420, 48),
+  @(320, 320, 36)
+)
+$written = $false
+foreach ($cand in $candidates) {
+  $ms = $null
+  $img = $null
+  try {
+    $bytes = [System.IO.File]::ReadAllBytes($cand)
+    $ms = New-Object System.IO.MemoryStream(,$bytes)
+    $img = [System.Drawing.Image]::FromStream($ms)
+    $w = $img.Width
+    $h = $img.Height
+    if ($w -le 0 -or $h -le 0) { continue }
+    foreach ($tier in $tiers) {
+      $maxW = [double]$tier[0]
+      $maxH = [double]$tier[1]
+      $qual = [long]$tier[2]
+      $scale = [Math]::Min(1.0, [Math]::Min($maxW / [double]$w, $maxH / [double]$h))
+      $newW = [Math]::Max(1, [int][Math]::Round($w * $scale))
+      $newH = [Math]::Max(1, [int][Math]::Round($h * $scale))
+      $bmp = $null
+      $gfx = $null
+      $ep = $null
+      $outMs = $null
+      try {
+        $bmp = New-Object System.Drawing.Bitmap($newW, $newH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+        $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+        $gfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $gfx.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+        $gfx.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+        $gfx.DrawImage($img, 0, 0, $newW, $newH)
+        $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+        $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, $qual)
+        $outMs = New-Object System.IO.MemoryStream
+        $bmp.Save($outMs, $codec, $ep)
+        if ($outMs.Length -gt 0 -and $outMs.Length -le $maxBytes) {
+          [System.IO.File]::WriteAllBytes($dstPath, $outMs.ToArray())
+          $written = $true
+          break
+        }
+      } finally {
+        if ($outMs) { $outMs.Dispose() }
+        if ($ep) { $ep.Dispose() }
+        if ($gfx) { $gfx.Dispose() }
+        if ($bmp) { $bmp.Dispose() }
+      }
+    }
+    if ($written) { break }
+  } catch {
+    continue
+  } finally {
+    if ($img) { $img.Dispose() }
+    if ($ms) { $ms.Dispose() }
+  }
+}
+if (-not $written) { exit 2 }
+`.trim();
+
+    try {
+      await execFileAsync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
+        {
+          timeout: 12_000,
+          windowsHide: true,
+          env: {
+            ...process.env,
+            CATLINK_WP_SRC: wpPath,
+            CATLINK_WP_ALT: fallbackTranscoded,
+            CATLINK_WP_DST: tmpPath,
+            CATLINK_WP_MAXBYTES: String(MAX_WALLPAPER_THUMB_BYTES),
+          },
+        }
+      );
+      const outStat = await fs.stat(tmpPath).catch(() => null);
+      if (outStat?.isFile() && outStat.size > 0 && outStat.size <= MAX_WALLPAPER_THUMB_BYTES) {
+        await fs.rename(tmpPath, destPath);
+        await fs.unlink(path.join(this.#cacheDir, `wallpaper_${baseHash}w.webp`)).catch(() => {});
+        await this.#pruneStaleWallpaperFiles(path.basename(destPath));
+        return { etag, filePath: destPath, bytes: outStat.size, mime: "image/jpeg" };
+      }
+      await fs.unlink(tmpPath).catch(() => {});
+    } catch {
+      await fs.unlink(tmpPath).catch(() => {});
+    }
+    return null;
+  }
+
   async getWallpaperThumbnail({ caps = null } = {}) {
     const resolvedCaps = caps ?? (await this.getHostCapabilities());
     const wpPath = resolvedCaps?.wallpaper_path;
@@ -517,9 +645,11 @@ if (-not $wp -or -not (Test-Path -LiteralPath $wp)) {
     }
 
     const cacheKey = `${wpPath}|${st.size}|${Math.floor(st.mtimeMs)}`;
-    const etag = crypto.createHash("sha256").update(cacheKey, "utf8").digest("hex").slice(0, 20);
+    const baseHash = crypto.createHash("sha256").update(cacheKey, "utf8").digest("hex").slice(0, 19);
+    const webpEtag = `${baseHash}w`;
+    const jpegEtag = `${baseHash}j`;
 
-    if (this.#thumbCache && this.#thumbCache.etag === etag) {
+    if (this.#thumbCache && (this.#thumbCache.etag === webpEtag || this.#thumbCache.etag === jpegEtag)) {
       const ok = await fs
         .stat(this.#thumbCache.filePath)
         .then((s) => s.isFile() && s.size <= MAX_WALLPAPER_THUMB_BYTES)
@@ -527,7 +657,7 @@ if (-not $wp -or -not (Test-Path -LiteralPath $wp)) {
       if (ok) return this.#thumbCache;
     }
 
-    // Failure negative cache prevents repeated ffmpeg storms on unreadable/oversized wallpaper
+    // Failure negative cache prevents repeated thumbnail storms on unreadable/oversized wallpaper
     if (
       this.#thumbFailCache &&
       this.#thumbFailCache.key === cacheKey &&
@@ -541,14 +671,20 @@ if (-not $wp -or -not (Test-Path -LiteralPath $wp)) {
     this.#inflightThumb = (async () => {
       try {
         await fs.mkdir(this.#cacheDir, { recursive: true });
-        const destPath = path.join(this.#cacheDir, `wallpaper_${etag}.webp`);
-        const existing = await fs.stat(destPath).catch(() => null);
-        if (existing?.isFile() && existing.size > 0 && existing.size <= MAX_WALLPAPER_THUMB_BYTES) {
-          this.#thumbCache = { etag, filePath: destPath, bytes: existing.size, mime: "image/webp" };
-          this.#thumbFailCache = null;
-          return this.#thumbCache;
+        for (const [etag, ext, mime] of [
+          [webpEtag, "webp", "image/webp"],
+          [jpegEtag, "jpg", "image/jpeg"],
+        ]) {
+          const cachedPath = path.join(this.#cacheDir, `wallpaper_${etag}.${ext}`);
+          const existing = await fs.stat(cachedPath).catch(() => null);
+          if (existing?.isFile() && existing.size > 0 && existing.size <= MAX_WALLPAPER_THUMB_BYTES) {
+            this.#thumbCache = { etag, filePath: cachedPath, bytes: existing.size, mime };
+            this.#thumbFailCache = null;
+            return this.#thumbCache;
+          }
         }
 
+        const destPath = path.join(this.#cacheDir, `wallpaper_${webpEtag}.webp`);
         const attempts = [
           { scale: "'min(720,iw)':-2", quality: 72 },
           { scale: "'min(560,iw)':-2", quality: 52 },
@@ -557,7 +693,7 @@ if (-not $wp -or -not (Test-Path -LiteralPath $wp)) {
         for (const step of attempts) {
           const tmpPath = path.join(
             this.#cacheDir,
-            `.tmp_wp_${etag}_${process.pid}_${crypto.randomBytes(3).toString("hex")}.webp`
+            `.tmp_wp_${webpEtag}_${process.pid}_${crypto.randomBytes(3).toString("hex")}.webp`
           );
           try {
             await execFileAsync(
@@ -586,16 +722,29 @@ if (-not $wp -or -not (Test-Path -LiteralPath $wp)) {
             const outStat = await fs.stat(tmpPath).catch(() => null);
             if (outStat?.isFile() && outStat.size > 0 && outStat.size <= MAX_WALLPAPER_THUMB_BYTES) {
               await fs.rename(tmpPath, destPath);
+              await fs.unlink(path.join(this.#cacheDir, `wallpaper_${jpegEtag}.jpg`)).catch(() => {});
               await this.#pruneStaleWallpaperFiles(path.basename(destPath));
-              this.#thumbCache = { etag, filePath: destPath, bytes: outStat.size, mime: "image/webp" };
+              this.#thumbCache = { etag: webpEtag, filePath: destPath, bytes: outStat.size, mime: "image/webp" };
               this.#thumbFailCache = null;
               return this.#thumbCache;
             }
             await fs.unlink(tmpPath).catch(() => {});
-          } catch {
+          } catch (err) {
             await fs.unlink(tmpPath).catch(() => {});
+            if (err?.code === "ENOENT") break;
           }
         }
+
+        // Zero-dependency Windows native fallback when ffmpeg is absent or cannot decode wallpaper
+        const nativeThumb = await this.#generateWindowsNativeWallpaperThumb(wpPath, baseHash, {
+          allowTranscodedFallback: caps === null,
+        });
+        if (nativeThumb) {
+          this.#thumbCache = nativeThumb;
+          this.#thumbFailCache = null;
+          return this.#thumbCache;
+        }
+
         await this.#pruneStaleWallpaperFiles("");
         this.#thumbFailCache = { key: cacheKey, failedAtMs: Date.now() };
         return null;

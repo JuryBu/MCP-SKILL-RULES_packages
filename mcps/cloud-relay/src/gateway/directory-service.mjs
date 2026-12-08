@@ -10,7 +10,7 @@ import {
   looksLikeRawConversationId,
 } from "./http-utils.mjs";
 
-const PEER_DIR_WAIT_BUDGET_MS = 1_800;
+const PEER_DIR_WAIT_BUDGET_MS = 2_500;
 
 function sourceKindRank(sk) {
   if (sk === "shared_contact") return 3;

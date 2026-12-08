@@ -42,7 +42,12 @@ const PEER_ONLINE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_PRESENCE_INTERVAL_MS = 60_000;
 const MIN_REPLY_PRESENCE_GAP_MS = 1_000;
 const MIN_RECONCILE_GAP_MS = 30_000;
-const LAN_FETCH_TIMEOUT_MS = 2_000;
+const LAN_FETCH_TIMEOUT_MS = 2_500;
+const LAN_DIR_IDLE_TIMEOUT_MS = 4_500;
+const LAN_DIR_TOTAL_TIMEOUT_MS = 6_000;
+const LAN_SMALL_IDLE_TIMEOUT_MS = 3_000;
+const LAN_SMALL_TOTAL_TIMEOUT_MS = 6_000;
+const LAN_FILE_IDLE_TIMEOUT_MS = 15_000;
 const MAX_REMOTE_CATALOG_EXTRAS = 500;
 const MAX_SYNC_THUMB_BYTES = 32 * 1024;
 const MAX_PEER_LAN_IPS = 8;
@@ -51,6 +56,7 @@ const REMOTE_CATALOG_META_KEY = "catlink_remote_transfer_catalog";
 const WALLPAPER_CACHE_TTL_MS = 30_000;
 const PEER_DIR_CACHE_TTL_MS = 30_000;
 const PEER_DIR_STALE_TTL_MS = 10 * 60 * 1000;
+const PEER_DIR_ONLINE_GRACE_TTL_MS = 60 * 60 * 1000;
 const PEER_DIR_FAIL_COOLDOWN_MS = 15_000;
 const MAX_PEER_DIR_CONVS = 250;
 const MAX_PEER_DIR_BOARDS = 50;
@@ -107,6 +113,8 @@ export class CatLinkPeerSync {
   #lanTlsInfoProvider;
   #peerRpcTimeoutMs;
   #presenceIntervalMs;
+  #lanDirIdleTimeoutMs;
+  #lanDirTotalTimeoutMs;
 
   #rpcClient = null;
   #remotePeers = new Map(); // machineId -> presence record
@@ -138,6 +146,8 @@ export class CatLinkPeerSync {
     lanTlsInfoProvider = null,
     peerRpcTimeoutMs = 15_000,
     presenceIntervalMs = DEFAULT_PRESENCE_INTERVAL_MS,
+    lanDirIdleTimeoutMs = LAN_DIR_IDLE_TIMEOUT_MS,
+    lanDirTotalTimeoutMs = LAN_DIR_TOTAL_TIMEOUT_MS,
   }) {
     this.#pool = pool;
     this.#authToken = String(authToken ?? "");
@@ -148,6 +158,11 @@ export class CatLinkPeerSync {
     this.#lanTlsInfoProvider = typeof lanTlsInfoProvider === "function" ? lanTlsInfoProvider : null;
     this.#peerRpcTimeoutMs = Math.max(1_000, Number(peerRpcTimeoutMs) || 15_000);
     this.#presenceIntervalMs = Math.max(5_000, Number(presenceIntervalMs) || DEFAULT_PRESENCE_INTERVAL_MS);
+    this.#lanDirIdleTimeoutMs = Math.max(250, Number(lanDirIdleTimeoutMs) || LAN_DIR_IDLE_TIMEOUT_MS);
+    this.#lanDirTotalTimeoutMs = Math.max(
+      this.#lanDirIdleTimeoutMs + 250,
+      Number(lanDirTotalTimeoutMs) || LAN_DIR_TOTAL_TIMEOUT_MS
+    );
   }
 
   setLanTlsInfoProvider(fn) {
@@ -794,7 +809,16 @@ export class CatLinkPeerSync {
     return true;
   }
 
-  async #pinnedLanHttpsGet({ ip, port, certSha256, reqPath, maxBytes, writeToPath = null }) {
+  async #pinnedLanHttpsGet({
+    ip,
+    port,
+    certSha256,
+    reqPath,
+    maxBytes,
+    writeToPath = null,
+    idleTimeoutMs = LAN_FETCH_TIMEOUT_MS,
+    totalTimeoutMs = 0,
+  }) {
     const localLanInfo = this.#lanTlsInfoProvider ? this.#lanTlsInfoProvider() : null;
     if (!isValidPrivateLanIpv4(ip, { allowLoopback: Boolean(localLanInfo?.is_loopback) })) {
       throw createRelayError("LAN_IP_FORBIDDEN", `Refusing non-private LAN target IP: ${ip}`);
@@ -802,17 +826,34 @@ export class CatLinkPeerSync {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw createRelayError("LAN_PORT_INVALID", `Invalid LAN TLS port: ${port}`);
     }
+    const effectiveIdleMs = Math.max(250, Number(idleTimeoutMs) || LAN_FETCH_TIMEOUT_MS);
+    const handshakeTimeoutMs = Math.max(250, Math.min(effectiveIdleMs, 3_500));
+    const effectiveTotalMs = Number(totalTimeoutMs) > 0 ? Math.max(effectiveIdleMs + 250, Number(totalTimeoutMs)) : 0;
+
     return await new Promise((resolve, reject) => {
       let settled = false;
       let writeStream = null;
       let req = null;
+      let totalTimer = null;
+      let pendingSock = null;
       const cleanupReq = () => {
+        if (totalTimer) {
+          clearTimeout(totalTimer);
+          totalTimer = null;
+        }
         if (req) this.#activeLanRequests.delete(req);
       };
       const doneErr = (err) => {
         if (settled) return;
         settled = true;
         cleanupReq();
+        if (req && !req.destroyed) {
+          try { req.destroy(); } catch {}
+        }
+        if (pendingSock && !pendingSock.destroyed) {
+          pendingSock.on("error", () => {});
+          try { pendingSock.destroy(); } catch {}
+        }
         if (writeStream && !writeStream.closed && !writeStream.destroyed) {
           let finished = false;
           const finish = () => {
@@ -833,9 +874,11 @@ export class CatLinkPeerSync {
         }
       };
 
-      // Disable global Keep-Alive pool and verify leaf cert SHA-256 BEFORE emitting HTTP headers / Bearer token
+      // Disable global Keep-Alive pool and verify leaf cert SHA-256 strictly BEFORE handing socket to https.request.
+      // CRITICAL: Do NOT return `sock` synchronously from createConnection (returning sock causes http.Agent to
+      // bind the socket immediately before secureConnect, racing cert verification and breaking req.timeout).
       const pinnedAgent = new https.Agent({ keepAlive: false });
-      pinnedAgent.createConnection = (options, cb) => {
+      pinnedAgent.createConnection = (_options, cb) => {
         const sock = tls.connect({
           host: ip,
           port,
@@ -843,38 +886,63 @@ export class CatLinkPeerSync {
           servername: "catlink-lan.internal",
           minVersion: "TLSv1.2",
         });
+        pendingSock = sock;
         this.#activeLanSockets.add(sock);
         sock.once("close", () => this.#activeLanSockets.delete(sock));
         sock.unref?.();
         let handedOff = false;
+        let hsTimer = null;
+        const clearHs = () => {
+          if (hsTimer) {
+            clearTimeout(hsTimer);
+            hsTimer = null;
+          }
+          sock.off("error", failConnect);
+          sock.off("close", onEarlyClose);
+          sock.off("end", onEarlyClose);
+        };
         const failConnect = (err) => {
           if (handedOff) return;
           handedOff = true;
+          clearHs();
+          sock.on("error", () => {});
           try { sock.destroy(); } catch {}
           cb(err);
         };
-        sock.setTimeout(LAN_FETCH_TIMEOUT_MS, () => {
+        const onEarlyClose = () => {
+          failConnect(createRelayError("LAN_TLS_CLOSED", "LAN TLS socket closed before handshake completed"));
+        };
+        hsTimer = setTimeout(() => {
           failConnect(createRelayError("LAN_FETCH_TIMEOUT", "LAN TLS handshake timed out"));
-        });
+        }, handshakeTimeoutMs);
+        hsTimer.unref?.();
         sock.once("error", failConnect);
+        sock.once("close", onEarlyClose);
+        sock.once("end", onEarlyClose);
         sock.once("secureConnect", () => {
-          sock.setTimeout(0);
-          const peerCert = sock.getPeerCertificate?.(false);
-          const actualFp = Buffer.isBuffer(peerCert?.raw) && peerCert.raw.length > 0
-            ? crypto.createHash("sha256").update(peerCert.raw).digest("hex")
-            : typeof peerCert?.fingerprint256 === "string"
-              ? peerCert.fingerprint256.replace(/:/g, "").toLowerCase()
-              : "";
+          if (handedOff) return;
+          let actualFp = "";
+          try {
+            const peerCert = sock.getPeerCertificate?.(false);
+            actualFp = Buffer.isBuffer(peerCert?.raw) && peerCert.raw.length > 0
+              ? crypto.createHash("sha256").update(peerCert.raw).digest("hex")
+              : typeof peerCert?.fingerprint256 === "string"
+                ? peerCert.fingerprint256.replace(/:/g, "").toLowerCase()
+                : "";
+          } catch (certErr) {
+            failConnect(createRelayError("LAN_CERT_PIN_MISMATCH", `Peer LAN TLS cert inspection failed: ${certErr?.message ?? certErr}`));
+            return;
+          }
           if (!actualFp || !timingSafeHexEqual(actualFp, certSha256)) {
             failConnect(createRelayError("LAN_CERT_PIN_MISMATCH", "Peer LAN TLS certificate fingerprint mismatch"));
             return;
           }
-          if (handedOff) return;
           handedOff = true;
-          sock.off("error", failConnect);
+          pendingSock = null;
+          clearHs();
           cb(null, sock);
         });
-        return sock;
+        return undefined;
       };
 
       req = https.request(
@@ -885,7 +953,7 @@ export class CatLinkPeerSync {
           method: "GET",
           agent: pinnedAgent,
           headers: { Authorization: `Bearer ${this.#authToken}`, Connection: "close" },
-          timeout: LAN_FETCH_TIMEOUT_MS,
+          timeout: effectiveIdleMs,
         },
         (res) => {
           const status = res.statusCode ?? 500;
@@ -953,14 +1021,20 @@ export class CatLinkPeerSync {
               doneErr(createRelayError("LAN_FETCH_ABORTED", "Remote LAN file stream truncated"));
               return;
             }
+            // All network bytes received; disarm totalTimer before flushing disk stream
+            if (totalTimer) {
+              clearTimeout(totalTimer);
+              totalTimer = null;
+            }
             const digest = hash.digest("hex");
             if (writeStream) {
-              writeStream.end(() => {
+              writeStream.once("close", () => {
                 if (settled) return;
                 settled = true;
                 cleanupReq();
                 resolve({ status: 200, contentType, etag, bodyBuf: null, bytes: totalBytes, sha256: digest });
               });
+              writeStream.end();
             } else {
               settled = true;
               cleanupReq();
@@ -971,6 +1045,14 @@ export class CatLinkPeerSync {
       );
 
       this.#activeLanRequests.add(req);
+      if (effectiveTotalMs > 0) {
+        totalTimer = setTimeout(() => {
+          const timeoutErr = createRelayError("LAN_FETCH_TIMEOUT", `LAN peer fetch exceeded total timeout (${effectiveTotalMs}ms)`);
+          try { req.destroy(timeoutErr); } catch {}
+          doneErr(timeoutErr);
+        }, effectiveTotalMs);
+        totalTimer.unref?.();
+      }
       req.on("timeout", () => {
         req.destroy(createRelayError("LAN_FETCH_TIMEOUT", "LAN peer fetch timed out"));
       });
@@ -1092,6 +1174,8 @@ export class CatLinkPeerSync {
               certSha256: peer.lan_cert_sha256,
               reqPath: `/api/v1/files/${encodeURIComponent(fileId)}?variant=thumb&direct_only=1`,
               maxBytes: MAX_CHAT_THUMB_BYTES,
+              idleTimeoutMs: LAN_SMALL_IDLE_TIMEOUT_MS,
+              totalTimeoutMs: LAN_SMALL_TOTAL_TIMEOUT_MS,
             });
             if (res.status === 200 && res.bodyBuf && res.bodyBuf.length > 0) {
               if (this.#pool.isTransferFileTombstoned(fileId)) return null;
@@ -1120,6 +1204,8 @@ export class CatLinkPeerSync {
             reqPath: `/api/v1/files/${encodeURIComponent(fileId)}?direct_only=1`,
             maxBytes: this.#mediaStore.maxUploadBytes,
             writeToPath: tmpPath,
+            idleTimeoutMs: LAN_FILE_IDLE_TIMEOUT_MS,
+            totalTimeoutMs: Math.min(180_000, Math.max(30_000, computeDynamicBundleTimeoutMs(Number(meta.bytes ?? 0)))),
           });
           if (res.status === 404) {
             await fs.unlink(tmpPath).catch(() => {});
@@ -1356,6 +1442,8 @@ export class CatLinkPeerSync {
             certSha256: peer.lan_cert_sha256,
             reqPath: `/api/v1/remote/devices/${encodeURIComponent(peer.device_id)}/wallpaper?direct_only=1`,
             maxBytes: 256 * 1024,
+            idleTimeoutMs: LAN_SMALL_IDLE_TIMEOUT_MS,
+            totalTimeoutMs: LAN_SMALL_TOTAL_TIMEOUT_MS,
           });
           if (res.status === 200 && res.bodyBuf && res.bodyBuf.length > 0) {
             const entry = {
@@ -1406,7 +1494,14 @@ export class CatLinkPeerSync {
     const nowMs = Date.now();
     const out = [];
     for (const [key, entry] of this.#peerDirectories.entries()) {
-      if (!entry || entry.machine_id === this.#pool.machineId || nowMs - Number(entry.fetchedAtMs ?? 0) > PEER_DIR_STALE_TTL_MS) {
+      if (!entry || entry.machine_id === this.#pool.machineId) {
+        this.#peerDirectories.delete(key);
+        continue;
+      }
+      const peer = this.#remotePeers.get(entry.machine_id);
+      // Keep last known good directory for up to 60m while peer remains online (background refresh still updates every 30s)
+      const maxAgeMs = peer && this.isPeerOnline(peer) ? PEER_DIR_ONLINE_GRACE_TTL_MS : PEER_DIR_STALE_TTL_MS;
+      if (nowMs - Number(entry.fetchedAtMs ?? 0) > maxAgeMs) {
         this.#peerDirectories.delete(key);
         continue;
       }
@@ -1531,6 +1626,8 @@ export class CatLinkPeerSync {
               certSha256: peer.lan_cert_sha256,
               reqPath: `/api/v1/directory?direct_only=1${force ? "&refresh=1" : ""}`,
               maxBytes: MAX_PEER_DIR_BYTES,
+              idleTimeoutMs: this.#lanDirIdleTimeoutMs,
+              totalTimeoutMs: this.#lanDirTotalTimeoutMs,
             });
             if (res.status === 200 && res.bodyBuf && res.bodyBuf.length > 0) {
               const parsed = JSON.parse(res.bodyBuf.toString("utf8"));
