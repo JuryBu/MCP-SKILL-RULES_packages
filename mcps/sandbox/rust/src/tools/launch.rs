@@ -15,13 +15,15 @@ use crate::win_job::{now_epoch_ms, read_job_metadata};
 use launch_process::{boot_started_at, observe, registry_start_id, start_bootstrap, Evidence};
 use launch_registry::{
     command_hash, read_json, trim_owner, write_atomic, write_json_atomic, ExitMarker, LaunchTask,
-    ProcessIdentity, Registry, TaskStatus,
+    LegacyRows, ProcessIdentity, Registry, TaskStatus,
 };
 use launch_worker::{control_path_for, Handshake, WorkerSpec};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::collections::{btree_map, BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -61,7 +63,8 @@ pub struct LaunchManager {
 
 #[derive(Default)]
 struct State {
-    tasks: BTreeMap<String, Entry>,
+    tasks: BTreeMap<String, IndexedEntry>,
+    owners: HashSet<Arc<str>>,
     recovery_done: bool,
     fault: Option<String>,
     ignored_historical: usize,
@@ -72,6 +75,93 @@ struct Entry {
     lease_id: Option<String>,
     dirty: bool,
     force_stop_sent: bool,
+}
+
+enum IndexedEntry {
+    Full(Box<Entry>),
+    Finished(FinishedEntry),
+}
+
+struct FinishedEntry {
+    owner: Arc<str>,
+    preview: Box<str>,
+    duration: Option<u64>,
+    legacy_row: Option<usize>,
+    status: TaskStatus,
+    pid: u32,
+    fingerprint: [u8; 32],
+}
+
+impl IndexedEntry {
+    fn recovered(
+        record: LaunchTask,
+        legacy_row: Option<usize>,
+        owners: &mut HashSet<Arc<str>>,
+    ) -> Self {
+        if record.status != TaskStatus::Running {
+            if let Ok(summary) = FinishedEntry::new(&record, legacy_row, owners) {
+                return Self::Finished(summary);
+            }
+        }
+        let dirty = legacy_row.is_some() && record.status == TaskStatus::Running;
+        Self::Full(Box::new(Entry {
+            record,
+            lease_id: None,
+            dirty,
+            force_stop_sent: false,
+        }))
+    }
+
+    fn owner(&self) -> &str {
+        match self {
+            Self::Full(entry) => entry.record.owner(),
+            Self::Finished(entry) => &entry.owner,
+        }
+    }
+}
+
+impl FinishedEntry {
+    fn new(
+        record: &LaunchTask,
+        legacy_row: Option<usize>,
+        owners: &mut HashSet<Arc<str>>,
+    ) -> io::Result<Self> {
+        let fingerprint = record_fingerprint(record)?;
+        let owner = owners.get(record.owner()).cloned().unwrap_or_else(|| {
+            let owner = Arc::<str>::from(record.owner());
+            owners.insert(Arc::clone(&owner));
+            owner
+        });
+        Ok(Self {
+            owner,
+            preview: command_preview(&record.command).into(),
+            duration: elapsed_seconds(record),
+            legacy_row,
+            status: record.status,
+            pid: record.pid,
+            fingerprint,
+        })
+    }
+
+    fn load(
+        &self,
+        registry: &Registry,
+        id: &str,
+        legacy_rows: &mut LegacyRows,
+    ) -> Result<LaunchTask, ToolCallOutput> {
+        let result = (|| {
+            let record = registry.load_finished(id, self.legacy_row, legacy_rows)?;
+            if record_fingerprint(&record)? != self.fingerprint {
+                return Err(io::Error::other("launch record changed since recovery"));
+            }
+            Ok(record)
+        })();
+        result.map_err(|error| failure("launch_registry_read_failed", format!("{id}: {error}")))
+    }
+}
+
+fn record_fingerprint(task: &LaunchTask) -> io::Result<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(task)?).into())
 }
 
 impl LaunchManager {
@@ -143,7 +233,7 @@ impl LaunchManager {
             running_tasks: state
                 .tasks
                 .values()
-                .filter(|entry| entry.record.status == TaskStatus::Running)
+                .filter(|entry| matches!(entry, IndexedEntry::Full(full) if full.record.status == TaskStatus::Running))
                 .count(),
             total_tasks: state.tasks.len(),
         }
@@ -168,36 +258,69 @@ impl LaunchManager {
         }
         let recovering = !state.recovery_done;
         let mut fault = None;
+        let State {
+            tasks,
+            owners,
+            ignored_historical,
+            ..
+        } = &mut *state;
         if recovering {
-            let snapshot = self.registry.scan(self.boot_started_ms);
-            state.ignored_historical = snapshot.ignored_historical;
+            let mut scanned = BTreeMap::new();
+            let snapshot = self
+                .registry
+                .scan(self.boot_started_ms, |record, legacy_row| {
+                    scanned
+                        .entry(record.id.clone())
+                        .or_insert_with(|| IndexedEntry::recovered(record, legacy_row, owners));
+                });
+            *ignored_historical = snapshot.ignored_historical;
             fault = snapshot.fault;
             if fault.is_none() {
-                state.tasks.retain(|id, entry| {
-                    let present = snapshot.tasks.contains_key(id) || entry.dirty;
-                    if !present {
-                        self.release_entry(entry);
+                tasks.retain(|id, entry| {
+                    let present = scanned.contains_key(id);
+                    match entry {
+                        IndexedEntry::Full(entry) if !present && !entry.dirty => {
+                            self.release_entry(entry);
+                            false
+                        }
+                        IndexedEntry::Full(_) => true,
+                        IndexedEntry::Finished(_) => present,
                     }
-                    present
                 });
             }
-            for (id, record) in snapshot.tasks {
-                let legacy_running = snapshot.legacy_running.contains(&id);
-                state.tasks.entry(id).or_insert(Entry {
-                    record,
-                    lease_id: None,
-                    dirty: legacy_running,
-                    force_stop_sent: false,
-                });
+            for (id, scanned_entry) in scanned {
+                match tasks.entry(id) {
+                    btree_map::Entry::Vacant(entry) => {
+                        entry.insert(scanned_entry);
+                    }
+                    btree_map::Entry::Occupied(mut entry)
+                        if matches!(entry.get(), IndexedEntry::Finished(_)) =>
+                    {
+                        entry.insert(scanned_entry);
+                    }
+                    _ => {}
+                }
             }
         }
-        for entry in state.tasks.values_mut() {
+        for indexed in tasks.values_mut() {
+            let IndexedEntry::Full(entry) = indexed else {
+                continue;
+            };
             if entry.record.status == TaskStatus::Running || entry.dirty {
                 if let Err(error) = self.refresh_entry(entry) {
                     fault.get_or_insert_with(|| format!("{}: {error}", entry.record.id));
                 }
             }
+            if entry.record.status != TaskStatus::Running
+                && !entry.dirty
+                && entry.lease_id.is_none()
+            {
+                if let Ok(summary) = FinishedEntry::new(&entry.record, None, owners) {
+                    *indexed = IndexedEntry::Finished(summary);
+                }
+            }
         }
+        owners.retain(|owner| Arc::strong_count(owner) > 1);
         if state.fault != fault {
             if let Some(reason) = &fault {
                 eprintln!("[sandbox launch] recovery/registry: {reason}");
@@ -211,7 +334,10 @@ impl LaunchManager {
         state
             .tasks
             .values()
-            .filter_map(|entry| entry.record.missing_pid_since_ms)
+            .filter_map(|entry| match entry {
+                IndexedEntry::Full(entry) => entry.record.missing_pid_since_ms,
+                IndexedEntry::Finished(_) => None,
+            })
             .map(|missing| {
                 Duration::from_millis(
                     MARKER_GRACE_MS
@@ -420,7 +546,7 @@ impl LaunchManager {
         let limit = Instant::now() + STARTUP_LIMIT;
         loop {
             let mut state = self.state.lock();
-            let Some(entry) = state.tasks.get_mut(&id) else {
+            let Some(indexed) = state.tasks.get_mut(&id) else {
                 return ToolCallOutput::business_error(
                     "launch_start_unconfirmed",
                     "长任务已登记，请沿原 taskId 检查结果，勿重复启动。",
@@ -429,12 +555,18 @@ impl LaunchManager {
                     Some(json!({"taskId": id, "commandStarted": null})),
                 );
             };
-            let started = entry
-                .record
-                .memory_metadata_path
-                .as_deref()
-                .and_then(|path| read_job_metadata(path).ok())
-                .map(|info| info.command_started);
+            let entry = match indexed {
+                IndexedEntry::Full(entry) => entry,
+                IndexedEntry::Finished(entry) => {
+                    return match entry.load(&self.registry, &id, &mut LegacyRows::default()) {
+                        Ok(record) => {
+                            launch_reply(&record, false, launched_command_started(&record))
+                        }
+                        Err(error) => error,
+                    };
+                }
+            };
+            let started = launched_command_started(&entry.record);
             let terminal_evidence = ExitMarker::read(&entry.record, now_epoch_ms()).is_some();
             if !self.closed.load(Ordering::Acquire) && terminal_evidence {
                 let _ = self.refresh_entry(entry);
@@ -444,7 +576,7 @@ impl LaunchManager {
                 || self.closed.load(Ordering::Acquire)
                 || Instant::now() >= limit
             {
-                return launch_reply(entry, started);
+                return launch_reply(&entry.record, entry.dirty, started);
             }
             drop(state);
             std::thread::sleep(SHORT_POLL);
@@ -541,12 +673,12 @@ impl LaunchManager {
         self.leases.mark_started(&lease_id);
         state.tasks.insert(
             spec.task.id.clone(),
-            Entry {
+            IndexedEntry::Full(Box::new(Entry {
                 record: spec.task.clone(),
                 lease_id: Some(lease_id),
                 dirty: false,
                 force_stop_sent: false,
-            },
+            })),
         );
         let _ = fs::remove_file(&spec.handshake_path);
         Ok(())
@@ -558,28 +690,39 @@ impl LaunchManager {
             let mut state = manager.state.lock();
             let mut text = String::new();
             let mut entries = Vec::new();
-            for entry in state
+            for (id, indexed) in state
                 .tasks
-                .values_mut()
-                .filter(|entry| entry.record.owner() == owner)
+                .iter_mut()
+                .filter(|(_, entry)| entry.owner() == owner)
             {
-                if !manager.closed.load(Ordering::Acquire) {
-                    let _ = manager.refresh_entry(entry);
-                }
-                let task = &entry.record;
-                let preview: String = task.command.chars().take(60).collect();
+                let (preview, status, duration, pid) = match indexed {
+                    IndexedEntry::Full(entry) => {
+                        if !manager.closed.load(Ordering::Acquire) {
+                            let _ = manager.refresh_entry(entry);
+                        }
+                        let task = &entry.record;
+                        (
+                            command_preview(&task.command),
+                            task.status,
+                            elapsed_seconds(task),
+                            task.pid,
+                        )
+                    }
+                    IndexedEntry::Finished(entry) => (
+                        entry.preview.as_ref(),
+                        entry.status,
+                        entry.duration,
+                        entry.pid,
+                    ),
+                };
                 text.push_str(&format!(
-                    "  {} | owner={} | {} | {} | {} | PID {}\n",
-                    task.id,
-                    task.owner(),
-                    preview,
-                    task.status.as_str(),
-                    elapsed(task),
-                    task.pid,
+                    "  {id} | owner={owner} | {preview} | {} | {} | PID {pid}\n",
+                    status.as_str(),
+                    format_elapsed(duration),
                 ));
                 entries.push(json!({
-                    "taskId": task.id, "ownerId": task.owner(), "pid": task.pid,
-                    "status": task.status.as_str(), "commandPreview": preview,
+                    "taskId": id, "ownerId": owner, "pid": pid,
+                    "status": status.as_str(), "commandPreview": preview,
                 }));
             }
             let summary = if entries.is_empty() {
@@ -603,23 +746,40 @@ impl LaunchManager {
                 .tasks
                 .iter()
                 .filter_map(|(id, entry)| {
-                    (entry.record.owner() == owner
-                        && selected.as_ref().is_none_or(|known| known == id))
-                    .then(|| id.clone())
+                    (entry.owner() == owner && selected.as_ref().is_none_or(|known| known == id))
+                        .then(|| id.clone())
                 })
                 .collect::<Vec<_>>();
             let mut cleaned = 0;
             let mut errors = Vec::new();
+            let mut legacy_rows = LegacyRows::default();
             for id in allowed {
-                let Some(entry) = state.tasks.get_mut(&id) else {
+                let Some(indexed) = state.tasks.get_mut(&id) else {
                     continue;
                 };
-                if let Err(error) = manager.refresh_entry(entry) {
-                    errors.push(format!("{id}: {error}"));
-                } else if entry.record.status != TaskStatus::Running {
-                    match manager.registry.tombstone(&entry.record, now_epoch_ms()) {
+                let task = match indexed {
+                    IndexedEntry::Full(entry) => {
+                        if let Err(error) = manager.refresh_entry(entry) {
+                            errors.push(format!("{id}: {error}"));
+                            continue;
+                        }
+                        Cow::Borrowed(&entry.record)
+                    }
+                    IndexedEntry::Finished(entry) => {
+                        match entry.load(&manager.registry, &id, &mut legacy_rows) {
+                            Ok(task) => Cow::Owned(task),
+                            Err(error) => {
+                                errors.push(error.text);
+                                continue;
+                            }
+                        }
+                    }
+                };
+                if task.status != TaskStatus::Running {
+                    match manager.registry.tombstone(&task, now_epoch_ms()) {
                         Ok(()) => {
-                            remove_task_artifacts(&entry.record);
+                            remove_task_artifacts(&task);
+                            drop(task);
                             state.tasks.remove(&id);
                             cleaned += 1;
                         }
@@ -627,10 +787,11 @@ impl LaunchManager {
                     }
                 }
             }
+            state.owners.retain(|owner| Arc::strong_count(owner) > 1);
             let remaining = state
                 .tasks
                 .values()
-                .filter(|entry| entry.record.owner() == owner)
+                .filter(|entry| entry.owner() == owner)
                 .count();
             let warning = if errors.is_empty() {
                 String::new()
@@ -683,10 +844,17 @@ impl LaunchManager {
     fn inspect(&self, id: &str, owner: &str) -> Result<(LaunchTask, bool), ToolCallOutput> {
         let mut state = self.state.lock();
         let entry = owned_entry(&mut state, id, owner)?;
-        if !self.closed.load(Ordering::Acquire) {
-            let _ = self.refresh_entry(entry);
+        match entry {
+            IndexedEntry::Full(entry) => {
+                if !self.closed.load(Ordering::Acquire) {
+                    let _ = self.refresh_entry(entry);
+                }
+                Ok((entry.record.clone(), entry.dirty))
+            }
+            IndexedEntry::Finished(entry) => entry
+                .load(&self.registry, id, &mut LegacyRows::default())
+                .map(|record| (record, false)),
         }
-        Ok((entry.record.clone(), entry.dirty))
     }
 
     async fn stop(self: &Arc<Self>, id: String, owner: String) -> ToolCallOutput {
@@ -741,13 +909,16 @@ impl LaunchManager {
         if self.closed.load(Ordering::Acquire) {
             return Err(failure("launch_shutdown", "后端正在关闭，未终止任务"));
         }
-        let entry = owned_entry(&mut state, id, owner)?;
+        let entry = match owned_entry(&mut state, id, owner)? {
+            IndexedEntry::Full(entry) => entry,
+            IndexedEntry::Finished(entry) => {
+                let task = entry.load(&self.registry, id, &mut LegacyRows::default())?;
+                return Err(already_finished(&task));
+            }
+        };
         let _ = self.refresh_entry(entry);
         if entry.record.status != TaskStatus::Running {
-            return Err(ToolCallOutput::ok(
-                format!("⚠️ 任务 {id} 已结束 ({})\n", entry.record.status.as_str()),
-                Some(launch_outcome(task_view(&entry.record), None)),
-            ));
+            return Err(already_finished(&entry.record));
         }
         if entry.record.pid == std::process::id() {
             return Err(failure(
@@ -1034,14 +1205,14 @@ fn owned_entry<'a>(
     state: &'a mut State,
     id: &str,
     owner: &str,
-) -> Result<&'a mut Entry, ToolCallOutput> {
+) -> Result<&'a mut IndexedEntry, ToolCallOutput> {
     let Some(entry) = state.tasks.get_mut(id) else {
         return Err(failure(
             "launch_task_not_found",
             format!("未找到任务 {id}，可使用 list 查看当前可见任务"),
         ));
     };
-    if entry.record.owner() != owner {
+    if entry.owner() != owner {
         return Err(failure(
             "launch_owner_mismatch",
             format!("launch 任务 {id} 不属于当前 owner，拒绝访问"),
@@ -1068,16 +1239,25 @@ fn remove_task_artifacts(task: &LaunchTask) {
     }
 }
 
-fn elapsed(task: &LaunchTask) -> String {
+fn command_preview(command: &str) -> &str {
+    command
+        .char_indices()
+        .nth(60)
+        .map_or(command, |(end, _)| &command[..end])
+}
+
+fn elapsed_seconds(task: &LaunchTask) -> Option<u64> {
     let end = if task.status == TaskStatus::Running {
         Some(now_epoch_ms())
     } else {
         task.finished_at_ms
     };
-    match end
-        .and_then(|end| end.checked_sub(task.start_time))
+    end.and_then(|end| end.checked_sub(task.start_time))
         .map(|ms| ms / 1_000)
-    {
+}
+
+fn format_elapsed(duration: Option<u64>) -> String {
+    match duration {
         Some(seconds) if seconds >= 3_600 => format!(
             "{}h {}m {}s",
             seconds / 3_600,
@@ -1133,8 +1313,21 @@ fn launch_outcome(mut output: Value, error: Option<(&str, &str)>) -> Value {
     output
 }
 
-fn launch_reply(entry: &Entry, started: Option<bool>) -> ToolCallOutput {
-    let task = &entry.record;
+fn launched_command_started(task: &LaunchTask) -> Option<bool> {
+    task.memory_metadata_path
+        .as_deref()
+        .and_then(|path| read_job_metadata(path).ok())
+        .map(|info| info.command_started)
+}
+
+fn already_finished(task: &LaunchTask) -> ToolCallOutput {
+    ToolCallOutput::ok(
+        format!("⚠️ 任务 {} 已结束 ({})\n", task.id, task.status.as_str()),
+        Some(launch_outcome(task_view(task), None)),
+    )
+}
+
+fn launch_reply(task: &LaunchTask, dirty: bool, started: Option<bool>) -> ToolCallOutput {
     let label = match (task.status, started) {
         (TaskStatus::Done, _) => "✅ 长任务已完成",
         (TaskStatus::Failed, _) => "❌ 长任务已失败",
@@ -1155,7 +1348,7 @@ fn launch_reply(entry: &Entry, started: Option<bool>) -> ToolCallOutput {
     ToolCallOutput::ok(
         format!(
             "{label}{}\n📋 taskId: {}\n👤 ownerId: {}\n📂 PID: {}\n📁 cwd: {}\n调度请求: {}MB\n内存硬上限: {}MB\n📄 stdout: {}\n📄 stderr: {}\n",
-            registry_warning(entry.dirty), task.id, task.owner(), task.pid, task.cwd.display(),
+            registry_warning(dirty), task.id, task.owner(), task.pid, task.cwd.display(),
             task.reservation(), task.max_memory_mb.unwrap_or(DEFAULT_TOOL_MEMORY_MB),
             task.stdout_log.display(), task.stderr_log.display(),
         ),
@@ -1185,7 +1378,7 @@ fn status_reply(task: &LaunchTask, dirty: bool, lines: usize) -> ToolCallOutput 
     ToolCallOutput::ok(
         format!(
             "{} {label} | owner={} | {} | PID {} | exitCode={}{}\n📄 stdout {stdout_size} bytes | stderr {stderr_size} bytes\n📋 最近 {lines} 行:\n{log_tail}\n{}",
-            task.id, task.owner(), elapsed(task), task.pid,
+            task.id, task.owner(), format_elapsed(elapsed_seconds(task)), task.pid,
             task.exit_code.map_or_else(|| "null".into(), |code| code.to_string()),
             reason, registry_warning(dirty),
         ),

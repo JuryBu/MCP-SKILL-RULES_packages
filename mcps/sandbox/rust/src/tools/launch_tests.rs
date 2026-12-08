@@ -61,22 +61,131 @@ fn per_task_file_shadows_legacy_and_tombstone_rejects_resurrection() {
     write_json_atomic(&path, &vec![legacy.clone()]).unwrap();
     manager.registry.save(&current).unwrap();
     assert!(manager.registry.save(&legacy).is_err());
-    let snapshot = manager.registry.scan(None);
+    let mut scanned = Vec::new();
+    let snapshot = manager.registry.scan(None, |task, _| scanned.push(task));
     assert!(snapshot.fault.is_none());
-    assert_eq!(snapshot.tasks["legacy-test"].owner(), "owner-current");
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].owner(), "owner-current");
     manager
         .registry
         .tombstone(&current, now_epoch_ms())
         .unwrap();
     assert!(manager.registry.save(&current).is_err());
-    assert!(manager.registry.scan(None).tasks.is_empty());
+    scanned.clear();
+    manager.registry.scan(None, |task, _| scanned.push(task));
+    assert!(scanned.is_empty());
 
     legacy.id = "corrupt-authority".into();
     write_json_atomic(&path, &vec![legacy]).unwrap();
     fs::write(manager.registry.task_path("corrupt-authority"), b"\0\0").unwrap();
-    let snapshot = manager.registry.scan(Some(now_epoch_ms()));
+    let snapshot = manager
+        .registry
+        .scan(Some(now_epoch_ms()), |task, _| scanned.push(task));
     assert!(snapshot.fault.is_some());
-    assert!(!snapshot.tasks.contains_key("corrupt-authority"));
+    assert!(scanned.is_empty());
+}
+
+#[tokio::test]
+async fn finished_index_preserves_list_status_and_owner_cleanup() {
+    let root = TestDirectory::new();
+    let manager = manager(&root.0);
+    let mut current = sample(&root.0, "current", "owner-alpha");
+    current.command = "你好👋".repeat(30);
+    current.stdout_log = root.0.join("current.stdout.log");
+    fs::write(&current.stdout_log, "真实日志\n").unwrap();
+    current.status = TaskStatus::Done;
+    current.exit_code = Some(0);
+    current.finished_at_ms = Some(current.start_time + 90_000);
+    manager.registry.save(&current).unwrap();
+
+    let mut old = current.clone();
+    old.id = "legacy-old".into();
+    old.stdout_log = root.0.join("legacy-old.stdout.log");
+    fs::write(&old.stdout_log, "旧版日志\n").unwrap();
+    let mut second = old.clone();
+    second.id = "legacy-second".into();
+    second.stdout_log = root.0.join("legacy-second.stdout.log");
+    write_json_atomic(
+        &root.0.join("registry.json"),
+        &[old.clone(), second.clone()],
+    )
+    .unwrap();
+    manager.reap();
+
+    assert!(manager
+        .state
+        .lock()
+        .tasks
+        .values()
+        .all(|entry| matches!(entry, IndexedEntry::Finished(_))));
+    assert_eq!(manager.overview_stats().total_tasks, 3);
+    assert_eq!(manager.overview_stats().running_tasks, 0);
+    assert_eq!(manager.state.lock().owners.len(), 1);
+    let reply = manager.list("owner-alpha".into()).await;
+    let listed = reply.structured.unwrap();
+    assert_eq!(listed["tasks"].as_array().unwrap().len(), 3);
+    assert_eq!(listed["tasks"][0]["taskId"], "current");
+    assert_eq!(listed["tasks"][0]["commandPreview"], "你好👋".repeat(20));
+    assert!(reply.text.contains("1m 30s"));
+
+    assert!(matches!(
+        manager.inspect(&old.id, "owner-beta"),
+        Err(out) if out.text.contains("launch_owner_mismatch")
+    ));
+    let status = manager
+        .status(old.id.clone(), "owner-alpha".into(), Duration::ZERO, 2)
+        .await;
+    assert!(status.text.contains("旧版日志"));
+    assert!(matches!(
+        manager.begin_stop(&current.id, "owner-alpha"),
+        Err(out) if out.text.contains("已结束")
+    ));
+    let denied = manager
+        .clean(Some(current.id.clone()), "owner-beta".into())
+        .await;
+    assert_eq!(denied.structured.unwrap()["cleaned"], 0);
+    assert!(current.stdout_log.is_file());
+
+    let cleaned = manager.clean(None, "owner-alpha".into()).await;
+    assert_eq!(cleaned.structured.unwrap()["cleaned"], 3);
+    assert!(!current.stdout_log.exists());
+    assert!(!old.stdout_log.exists());
+    assert!(manager.state.lock().owners.is_empty());
+    let checked = manager
+        .registry
+        .scan(None, |record, _| panic!("revived {}", record.id));
+    assert!(checked.fault.is_none());
+    assert!(root.0.join("registry.json").is_file());
+}
+
+#[tokio::test]
+async fn finished_record_replaced_on_disk_is_not_cleaned() {
+    let root = TestDirectory::new();
+    let manager = manager(&root.0);
+    let mut original = sample(&root.0, "replaced", "owner-alpha");
+    original.stdout_log = root.0.join("replaced.stdout.log");
+    original.status = TaskStatus::Done;
+    original.exit_code = Some(0);
+    fs::write(&original.stdout_log, "original").unwrap();
+    manager.registry.save(&original).unwrap();
+    manager.reap();
+
+    let mut altered = original.clone();
+    fs::create_dir(root.0.join("different")).unwrap();
+    altered.stdout_log = root.0.join("different/replaced.stdout.log");
+    fs::write(&altered.stdout_log, "unrelated").unwrap();
+    write_json_atomic(&manager.registry.task_path(&original.id), &altered).unwrap();
+    assert!(matches!(
+        manager.inspect(&original.id, "owner-alpha"),
+        Err(out) if out.text.contains("launch_registry_read_failed")
+    ));
+    let cleaned = manager
+        .clean(Some(original.id.clone()), "owner-alpha".into())
+        .await;
+    assert_eq!(cleaned.structured.unwrap()["cleaned"], 0);
+    assert!(altered.stdout_log.is_file());
+    assert!(original.stdout_log.is_file());
+    assert!(manager.registry.task_path(&original.id).is_file());
 }
 
 #[test]
@@ -183,11 +292,27 @@ fn disappeared_runner_keeps_lease_for_marker_grace() {
     assert_eq!(saved.status, TaskStatus::Running);
     assert!(saved.missing_pid_since_ms.is_some());
     std::thread::sleep(Duration::from_millis(MARKER_GRACE_MS + 30));
+    let destination = manager.registry.task_path(&task.id);
+    let backup = root.0.join("before-exit.json");
+    fs::rename(&destination, &backup).unwrap();
+    fs::create_dir(&destination).unwrap();
+    manager.reap();
+    assert_eq!(manager.admission.snapshot().active_reserved_mb, 24);
+    assert!(matches!(
+        manager.state.lock().tasks.get(&task.id),
+        Some(IndexedEntry::Full(entry)) if entry.dirty && entry.record.status == TaskStatus::Failed
+    ));
+    fs::remove_dir(&destination).unwrap();
+    fs::rename(&backup, &destination).unwrap();
     manager.reap();
     let saved: LaunchTask = read_json(&manager.registry.task_path(&task.id)).unwrap();
     assert_eq!(saved.status, TaskStatus::Failed);
     assert_eq!(saved.exit_code, None);
     assert_eq!(manager.admission.snapshot().active_reserved_mb, 0);
+    assert!(matches!(
+        manager.state.lock().tasks.get(&task.id),
+        Some(IndexedEntry::Finished(_))
+    ));
 }
 
 #[cfg(windows)]

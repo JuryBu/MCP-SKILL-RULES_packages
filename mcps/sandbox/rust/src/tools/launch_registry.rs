@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -102,6 +102,10 @@ impl LaunchTask {
             .filter(|value| *value > 0)
             .unwrap_or(256)
     }
+
+    fn is_deleted(&self) -> bool {
+        self.extra.get("deleted") == Some(&Value::Bool(true))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -152,12 +156,13 @@ pub(super) struct Registry {
 }
 
 #[derive(Default)]
-pub(super) struct RecoverySnapshot {
-    pub tasks: BTreeMap<String, LaunchTask>,
-    pub legacy_running: HashSet<String>,
+pub(super) struct RecoveryScan {
     pub ignored_historical: usize,
     pub fault: Option<String>,
 }
+
+#[derive(Default)]
+pub(super) struct LegacyRows(Option<io::Result<Vec<Value>>>);
 
 impl Registry {
     pub(super) fn new(root: PathBuf) -> Self {
@@ -172,10 +177,17 @@ impl Registry {
         self.root.join("tasks").join(task_file_name(id))
     }
 
-    pub(super) fn scan(&self, boot_started: Option<u64>) -> RecoverySnapshot {
-        let mut snapshot = RecoverySnapshot::default();
+    pub(super) fn scan(
+        &self,
+        boot_started: Option<u64>,
+        mut accept: impl FnMut(LaunchTask, Option<usize>),
+    ) -> RecoveryScan {
+        let mut snapshot = RecoveryScan::default();
         let mut authoritative = HashSet::new();
-        let mut tombstones = HashSet::new();
+        let legacy_exists = !matches!(
+            fs::metadata(self.root.join("registry.json")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        );
         match fs::read_dir(self.root.join("tasks")) {
             Ok(entries) => {
                 for entry in entries {
@@ -191,7 +203,9 @@ impl Registry {
                         continue;
                     }
                     let Ok(kind) = entry.file_type() else {
-                        authoritative.insert(file_key(&name));
+                        if legacy_exists {
+                            authoritative.insert(file_key(&name));
+                        }
                         snapshot
                             .fault
                             .get_or_insert_with(|| format!("cannot stat {name}"));
@@ -200,18 +214,15 @@ impl Registry {
                     if !kind.is_file() {
                         continue;
                     }
-                    authoritative.insert(file_key(&name));
+                    let key = file_key(&name);
+                    if legacy_exists {
+                        authoritative.insert(key.clone());
+                    }
                     match read_task_file(&entry.path(), boot_started) {
                         Ok(TaskFile::HistoricalZero) => snapshot.ignored_historical += 1,
-                        Ok(TaskFile::Tombstone(id))
-                            if file_key(&task_file_name(&id)) == file_key(&name) =>
-                        {
-                            tombstones.insert(id);
-                        }
-                        Ok(TaskFile::Task(task))
-                            if file_key(&task_file_name(&task.id)) == file_key(&name) =>
-                        {
-                            snapshot.tasks.insert(task.id.clone(), task);
+                        Ok(TaskFile::Tombstone(id)) if file_key(&task_file_name(&id)) == key => {}
+                        Ok(TaskFile::Task(task)) if file_key(&task_file_name(&task.id)) == key => {
+                            accept(task, None)
                         }
                         Ok(_) => {
                             snapshot.fault.get_or_insert_with(|| {
@@ -232,41 +243,31 @@ impl Registry {
                 return snapshot;
             }
         }
-        let legacy = self.root.join("registry.json");
-        match File::open(&legacy).and_then(|file| read_bounded(&file, MAX_LEGACY_BYTES)) {
-            Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
-                Ok(rows) => {
-                    for row in rows {
-                        if row.get("id").and_then(Value::as_str).is_some_and(|id| {
-                            tombstones.contains(id)
-                                || authoritative.contains(&file_key(&task_file_name(id)))
-                        }) {
-                            continue;
+        if !legacy_exists {
+            return snapshot;
+        }
+        match self.read_legacy() {
+            Ok(rows) => {
+                for (index, row) in rows.into_iter().enumerate() {
+                    if row
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| authoritative.contains(&file_key(&task_file_name(id))))
+                    {
+                        continue;
+                    }
+                    match serde_json::from_value::<LaunchTask>(row) {
+                        Ok(task) if !task.id.is_empty() && !task.is_deleted() => {
+                            accept(task, Some(index));
                         }
-                        match serde_json::from_value::<LaunchTask>(row) {
-                            Ok(task)
-                                if !task.id.is_empty()
-                                    && task.extra.get("deleted") != Some(&Value::Bool(true)) =>
-                            {
-                                if task.status == TaskStatus::Running {
-                                    snapshot.legacy_running.insert(task.id.clone());
-                                }
-                                snapshot.tasks.entry(task.id.clone()).or_insert(task);
-                            }
-                            _ => {
-                                snapshot.fault.get_or_insert_with(|| {
-                                    "invalid launch registry.json row".into()
-                                });
-                            }
+                        _ => {
+                            snapshot
+                                .fault
+                                .get_or_insert_with(|| "invalid launch registry.json row".into());
                         }
                     }
                 }
-                Err(error) => {
-                    snapshot
-                        .fault
-                        .get_or_insert_with(|| format!("launch registry.json: {error}"));
-                }
-            },
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 snapshot
@@ -275,6 +276,53 @@ impl Registry {
             }
         }
         snapshot
+    }
+
+    fn read_legacy(&self) -> io::Result<Vec<Value>> {
+        let bytes = read_bounded(
+            &File::open(self.root.join("registry.json"))?,
+            MAX_LEGACY_BYTES,
+        )?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub(super) fn load_finished(
+        &self,
+        id: &str,
+        legacy_row: Option<usize>,
+        legacy_rows: &mut LegacyRows,
+    ) -> io::Result<LaunchTask> {
+        let path = self.task_path(id);
+        let task = if let Some(row) = legacy_row {
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => return Err(io::Error::other("a current launch record shadows history")),
+            }
+            let rows = legacy_rows
+                .0
+                .get_or_insert_with(|| self.read_legacy())
+                .as_ref()
+                .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+            let row = rows
+                .get(row)
+                .ok_or_else(|| io::Error::other("missing launch registry.json row"))?;
+            LaunchTask::deserialize(row)?
+        } else {
+            if !fs::symlink_metadata(&path)?.is_file() {
+                return Err(io::Error::other("launch record is not a regular file"));
+            }
+            match read_task_file(&path, None)? {
+                TaskFile::Task(task) => task,
+                _ => return Err(io::Error::other("launch record is no longer available")),
+            }
+        };
+        if task.id != id || task.status == TaskStatus::Running || task.is_deleted() {
+            return Err(io::Error::other(
+                "launch record id or terminal state changed",
+            ));
+        }
+        Ok(task)
     }
 
     pub(super) fn save(&self, task: &LaunchTask) -> io::Result<()> {
@@ -322,6 +370,12 @@ enum TaskFile {
     HistoricalZero,
 }
 
+#[derive(Deserialize)]
+struct Tombstone {
+    id: String,
+    deleted: bool,
+}
+
 fn read_task_file(path: &Path, boot_started: Option<u64>) -> io::Result<TaskFile> {
     let file = File::open(path)?;
     let bytes = read_bounded(&file, MAX_RECORD_BYTES)?;
@@ -336,23 +390,20 @@ fn read_task_file(path: &Path, boot_started: Option<u64>) -> io::Result<TaskFile
             return Ok(TaskFile::HistoricalZero);
         }
     }
-    let value: Value = serde_json::from_slice(&bytes)?;
-    if value.get("deleted") == Some(&Value::Bool(true)) {
-        let id = value
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid tombstone id"))?;
-        return Ok(TaskFile::Tombstone(id.to_owned()));
-    }
-    let task: LaunchTask = serde_json::from_value(value)?;
-    if task.id.is_empty() {
-        return Err(io::Error::new(
+    match serde_json::from_slice::<LaunchTask>(&bytes) {
+        Ok(task) if task.id.is_empty() => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "missing task id",
-        ));
+        )),
+        Ok(task) if task.is_deleted() => Ok(TaskFile::Tombstone(task.id)),
+        Ok(task) => Ok(TaskFile::Task(task)),
+        Err(error) => match serde_json::from_slice::<Tombstone>(&bytes) {
+            Ok(tombstone) if tombstone.deleted && !tombstone.id.is_empty() => {
+                Ok(TaskFile::Tombstone(tombstone.id))
+            }
+            _ => Err(error.into()),
+        },
     }
-    Ok(TaskFile::Task(task))
 }
 
 fn epoch_ms(time: SystemTime) -> Option<u64> {
