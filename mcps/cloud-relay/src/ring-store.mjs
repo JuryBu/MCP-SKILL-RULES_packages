@@ -166,6 +166,8 @@ export class RelayRingStore {
   #ttlMs;
   #closed = false;
   #stmts;
+  #cachedCount = null;
+  #cachedTotalBytes = null;
 
   constructor(options = {}) {
     const dbPath = typeof options === "string" ? options : options.dbPath ?? ":memory:";
@@ -230,6 +232,8 @@ export class RelayRingStore {
         ON envelopes (from_peer, dedupe_key);
       CREATE INDEX IF NOT EXISTS idx_envelopes_cursor
         ON envelopes (local_cursor_seq);
+      CREATE INDEX IF NOT EXISTS idx_envelopes_created_cursor_size
+        ON envelopes (created_at_ms ASC, local_cursor_seq ASC, byte_size, msg_id);
 
       CREATE TABLE IF NOT EXISTS state_tracks (
         msg_id TEXT NOT NULL,
@@ -248,6 +252,8 @@ export class RelayRingStore {
 
       CREATE INDEX IF NOT EXISTS idx_state_tracks_entity
         ON state_tracks (target_entity, updated_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_state_tracks_updated
+        ON state_tracks (updated_at_ms ASC);
 
       CREATE TABLE IF NOT EXISTS tombstones (
         kind TEXT NOT NULL,
@@ -408,6 +414,9 @@ export class RelayRingStore {
         "SELECT COUNT(*) AS count, COALESCE(SUM(byte_size), 0) AS total_bytes, COALESCE(MAX(local_cursor_seq), 0) AS max_cursor FROM envelopes"
       ),
       deleteExpired: this.#db.prepare("DELETE FROM envelopes WHERE created_at_ms < ?"),
+      deleteOrphanStates: this.#db.prepare(
+        "DELETE FROM state_tracks WHERE updated_at_ms < ? AND msg_id NOT IN (SELECT msg_id FROM envelopes)"
+      ),
       selectOldestIds: this.#db.prepare(
         "SELECT msg_id, byte_size FROM envelopes ORDER BY created_at_ms ASC, local_cursor_seq ASC LIMIT ?"
       ),
@@ -657,6 +666,20 @@ export class RelayRingStore {
     };
   }
 
+  #invalidateSizeCache() {
+    this.#cachedCount = null;
+    this.#cachedTotalBytes = null;
+  }
+
+  #ensureSizeCache() {
+    if (this.#cachedCount === null || this.#cachedTotalBytes === null) {
+      const stats = this.#stmts.getStats.get();
+      this.#cachedCount = Number(stats.count);
+      this.#cachedTotalBytes = Number(stats.total_bytes);
+    }
+    return { count: this.#cachedCount, totalBytes: this.#cachedTotalBytes };
+  }
+
   #withTransaction(fn) {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
@@ -664,6 +687,7 @@ export class RelayRingStore {
       this.#db.exec("COMMIT");
       return res;
     } catch (err) {
+      this.#invalidateSizeCache();
       try {
         this.#db.exec("ROLLBACK");
       } catch {
@@ -752,6 +776,10 @@ export class RelayRingStore {
         localCursorSeq,
         nowMs
       );
+      if (this.#cachedCount !== null && this.#cachedTotalBytes !== null) {
+        this.#cachedCount += 1;
+        this.#cachedTotalBytes += byteSize;
+      }
 
       this.#pruneLocked(nowMs);
       return {
@@ -779,14 +807,14 @@ export class RelayRingStore {
     let removed = 0;
     const cutoffMs = nowMs - this.#ttlMs;
     const expRes = this.#stmts.deleteExpired.run(cutoffMs);
-    removed += Number(expRes.changes ?? 0);
-    this.#db
-      .prepare("DELETE FROM state_tracks WHERE updated_at_ms < ? AND msg_id NOT IN (SELECT msg_id FROM envelopes)")
-      .run(cutoffMs);
+    const expiredChanges = Number(expRes.changes ?? 0);
+    if (expiredChanges > 0) {
+      removed += expiredChanges;
+      this.#invalidateSizeCache();
+    }
+    this.#stmts.deleteOrphanStates.run(cutoffMs);
 
-    let stats = this.#stmts.getStats.get();
-    let count = Number(stats.count);
-    let totalBytes = Number(stats.total_bytes);
+    let { count, totalBytes } = this.#ensureSizeCache();
 
     while (count > this.#maxEntries || totalBytes > this.#maxBytes) {
       const batchLimit = Math.max(16, Math.min(256, count - this.#maxEntries + 16));
@@ -797,9 +825,11 @@ export class RelayRingStore {
         this.#stmts.deleteEnvById.run(row.msg_id);
         this.#stmts.deleteStatesByMsgId.run(row.msg_id);
         count -= 1;
-        totalBytes -= Number(row.byte_size);
+        totalBytes = Math.max(0, totalBytes - Number(row.byte_size));
         removed += 1;
       }
+      this.#cachedCount = count;
+      this.#cachedTotalBytes = totalBytes;
     }
     return { removed, count, totalBytes };
   }
@@ -821,6 +851,7 @@ export class RelayRingStore {
     return this.#withTransaction(() => {
       const changes = Number(this.#stmts.deleteEnvById.run(String(msgId ?? "")).changes ?? 0);
       this.#stmts.deleteStatesByMsgId.run(String(msgId ?? ""));
+      if (changes > 0) this.#invalidateSizeCache();
       return changes > 0;
     });
   }
@@ -1883,6 +1914,7 @@ export class RelayRingStore {
           this.#stmts.deleteStatesByEntity.run(rawT.target_id);
         }
       }
+      if (purgedEnvelopes > 0) this.#invalidateSizeCache();
       return { merged, purgedEnvelopes };
     });
   }

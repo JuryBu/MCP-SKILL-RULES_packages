@@ -2602,3 +2602,74 @@ test("CatLink v1.7.5 Cross-machine Remote Stop timeout (>=35s), instant peer sna
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("CatLink v1.7.6 RingStore covering indexes eliminate full-table scans on prune/eviction & keep O(1) size cache exact", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v176-ring-idx-"));
+  const dbPath = path.join(dir, "ring.sqlite");
+  const ring = new RelayRingStore({ dbPath, maxEntries: 50, maxBytes: 256 * 1024, ttlMs: 60_000 });
+  try {
+    const baseTs = Date.now();
+    for (let i = 0; i < 65; i += 1) {
+      ring.putEnvelope(
+        {
+          msg_id: `msg_idx_${i}`,
+          dedupe_key: `dk_idx_${i}`,
+          from_peer: "P_dev",
+          target_entity: "P_owner",
+          origin_kind: "agent_peer",
+          created_at_ms: baseTs + i * 10,
+          plain_sha256: "a".repeat(64),
+          ciphertext_b64: "B".repeat(256),
+        },
+        baseTs + i * 10
+      );
+    }
+    // Must enforce maxEntries === 50 cleanly via O(1) cache + covering index
+    const statsAfterCap = ring.getStats();
+    assert.equal(statsAfterCap.envelopes, 50);
+
+    // Delete single envelope + tombstone entity -> O(1) cache must stay exact on subsequent prune
+    assert.equal(ring.deleteEnvelope("msg_idx_64"), true);
+    ring.mergeTombstones([{ kind: "message", target_id: "msg_idx_63", deleted_at_ms: baseTs + 1000 }]);
+    const pruneRes = ring.prune(baseTs + 1000);
+    assert.equal(pruneRes.count, 48);
+    assert.equal(pruneRes.totalBytes, ring.getStats().totalBytes);
+
+    // Verify SQLite query plans use covering/range indexes (ZERO main-table scans or temp B-tree sorts!)
+    const ro = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const planExp = ro
+        .prepare("EXPLAIN QUERY PLAN DELETE FROM envelopes WHERE created_at_ms < 1")
+        .all()
+        .map((r) => r.detail)
+        .join(" | ");
+      const planOldest = ro
+        .prepare("EXPLAIN QUERY PLAN SELECT msg_id, byte_size FROM envelopes ORDER BY created_at_ms ASC, local_cursor_seq ASC LIMIT 16")
+        .all()
+        .map((r) => r.detail)
+        .join(" | ");
+      const planStats = ro
+        .prepare("EXPLAIN QUERY PLAN SELECT COUNT(*) AS count, COALESCE(SUM(byte_size), 0) AS total_bytes, COALESCE(MAX(local_cursor_seq), 0) AS max_cursor FROM envelopes")
+        .all()
+        .map((r) => r.detail)
+        .join(" | ");
+      const planOrphan = ro
+        .prepare("EXPLAIN QUERY PLAN DELETE FROM state_tracks WHERE updated_at_ms < 1 AND msg_id NOT IN (SELECT msg_id FROM envelopes)")
+        .all()
+        .map((r) => r.detail)
+        .join(" | ");
+
+      assert.match(planExp, /idx_envelopes_created_cursor_size/, `deleteExpired must use index, got: ${planExp}`);
+      assert.match(planOldest, /COVERING INDEX idx_envelopes_created_cursor_size/, `selectOldestIds must use covering index, got: ${planOldest}`);
+      assert.doesNotMatch(planOldest, /TEMP B-TREE/, `selectOldestIds must not use TEMP B-TREE, got: ${planOldest}`);
+      assert.match(planStats, /COVERING INDEX idx_envelopes_created_cursor_size/, `getStats must use covering index, got: ${planStats}`);
+      assert.match(planOrphan, /idx_state_tracks_updated/, `deleteOrphanStates must use index, got: ${planOrphan}`);
+    } finally {
+      ro.close();
+    }
+  } finally {
+    ring.close();
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
