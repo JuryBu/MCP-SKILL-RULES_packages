@@ -374,13 +374,38 @@ export class CatLinkRemoteControl {
     }
   }
 
+  #notifyPeerPresenceChanged() {
+    if (this.#closed || !this.#peerSync?.broadcastLocalPresence) return;
+    void this.#peerSync.broadcastLocalPresence({ forceRefresh: false, requestReply: false }).catch(() => {});
+  }
+
   #scheduleIdleShutdown(delaySec) {
     this.#cancelIdleShutdown();
     if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
     const execStop = () => {
       void this.#runLifecycleSerialized(async () => {
         if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
-        await this.#hostAdapter.stopApollo().catch(() => {});
+        const stopRes = await this.#hostAdapter.stopApollo().catch(() => null);
+        if (this.#closed) return;
+        const apolloRunningAfter = stopRes?.stopped
+          ? false
+          : Boolean((await this.#hostAdapter.getApolloStatus().catch(() => ({ running: false }))).running);
+        this.#broadcastWs(
+          {
+            type: "remote_session_state",
+            data: {
+              state: "stopped",
+              session_id: null,
+              device_id: this.#deviceId,
+              apollo_running: apolloRunningAfter,
+              active_session_count: this.#sessions.size,
+              apollo_stop_action: "idle_reclaimed",
+              updated_at_ms: Date.now(),
+            },
+          },
+          null
+        );
+        this.#notifyPeerPresenceChanged();
       });
     };
     if (delaySec <= 0) {
@@ -736,7 +761,12 @@ export class CatLinkRemoteControl {
     const includeWallpaperB64 = getParam("include_wallpaper_b64") === "1" || getParam("include_wallpaper_b64") === "true";
     const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true";
 
-    const localDevice = await this.buildLocalDeviceSnapshot({ forceRefresh, includeWallpaperB64 });
+    const [localDevice] = await Promise.all([
+      this.buildLocalDeviceSnapshot({ forceRefresh, includeWallpaperB64 }),
+      forceRefresh && !directOnly && this.#peerSync?.refreshRemoteDeviceSnapshots
+        ? this.#peerSync.refreshRemoteDeviceSnapshots({ timeoutMs: 2_500 }).catch(() => {})
+        : Promise.resolve(),
+    ]);
     const devices = [localDevice];
     if (!directOnly && this.#peerSync?.listRemoteDevices) {
       const remotes = this.#peerSync
@@ -839,12 +869,16 @@ export class CatLinkRemoteControl {
     if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
       const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
       if (remotePeer && !payload._proxied) {
-        return await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+        const rpcRes = await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
           method: "POST",
           path: "/api/v1/remote/session/warmup",
           body: { ...payload, _proxied: true },
-          timeoutMs: 12_000,
+          timeoutMs: 18_000,
         });
+        if (rpcRes?.status === 200 && rpcRes.body?.data?.apollo_running === true) {
+          this.#peerSync?.patchRemoteDeviceState?.(remotePeer.machine_id, { apollo_running: true });
+        }
+        return rpcRes;
       }
       return {
         status: 404,
@@ -931,6 +965,7 @@ export class CatLinkRemoteControl {
       if (this.#sessions.size > 0) return;
       this.#cancelIdleShutdown();
       await this.#hostAdapter.ensureApolloRunning({ displayMode: "primary" }).catch(() => {});
+      this.#notifyPeerPresenceChanged();
       // Re-check after cold-start completes: if user left device page or warmup expired mid-launch, reclaim immediately!
       // Note: a newer non-cancelled warmup re-arms #warmupTimer and keeps #warmupCancelled=false, so it is never disrupted.
       if (
@@ -941,6 +976,7 @@ export class CatLinkRemoteControl {
       ) {
         this.#hostAdapter?.stopInputFocusProbe?.();
         await this.#hostAdapter.stopApollo().catch(() => {});
+        this.#notifyPeerPresenceChanged();
       }
     });
 
@@ -1015,13 +1051,19 @@ export class CatLinkRemoteControl {
           method: "POST",
           path: "/api/v1/remote/session/prepare",
           body: { ...payload, _proxied: true },
-          timeoutMs: 25_000,
+          timeoutMs: 32_000,
         });
         const proxiedSid = rpcRes?.body?.data?.session_id;
-        if (rpcRes?.status === 200 && proxiedSid) {
-          this.#recordProxiedRemoteSession(proxiedSid, {
-            machineId: remotePeer.machine_id,
-            deviceId: remotePeer.device_id,
+        if (rpcRes?.status === 200) {
+          if (proxiedSid) {
+            this.#recordProxiedRemoteSession(proxiedSid, {
+              machineId: remotePeer.machine_id,
+              deviceId: remotePeer.device_id,
+            });
+          }
+          this.#peerSync?.patchRemoteDeviceState?.(remotePeer.machine_id, {
+            apollo_running: true,
+            active_session_count: Math.max(1, Number(remotePeer.active_session_count ?? 0)),
           });
         }
         return rpcRes;
@@ -1232,12 +1274,14 @@ export class CatLinkRemoteControl {
             session_id: sessionId,
             device_id: this.#deviceId,
             display_mode: displayMode,
+            apollo_running: true,
             active_session_count: this.#sessions.size,
             updated_at_ms: nowMs,
           },
         },
         null
       );
+      this.#notifyPeerPresenceChanged();
       return { status: 200, body: { ok: true, data: responseData } };
     } finally {
       this.#preparingCount = Math.max(0, this.#preparingCount - 1);
@@ -1271,7 +1315,7 @@ export class CatLinkRemoteControl {
           method: "POST",
           path: "/api/v1/remote/pair",
           body: { ...payload, pin: cleanPin, _proxied: true },
-          timeoutMs: 25_000,
+          timeoutMs: 32_000,
         });
       }
       return {
@@ -1346,6 +1390,7 @@ export class CatLinkRemoteControl {
         // Cancel an expiring short warmup timer so newly paired client gets a clean full idle window to connect
         this.#cancelWarmupTimer();
       }
+      this.#notifyPeerPresenceChanged();
 
       return {
         status: 200,
@@ -1375,6 +1420,52 @@ export class CatLinkRemoteControl {
     }
   }
 
+  #handleProxiedStopResponse(rpcRes, { machineId, deviceId, sessionId }) {
+    if (sessionId) {
+      this.#proxiedRemoteSessions.delete(sessionId);
+    } else {
+      for (const [k, v] of this.#proxiedRemoteSessions.entries()) {
+        if (v.machine_id === machineId) this.#proxiedRemoteSessions.delete(k);
+      }
+    }
+    if (rpcRes?.status !== 200) return;
+    const stopData = rpcRes.body?.data && typeof rpcRes.body.data === "object" ? rpcRes.body.data : {};
+    const action = String(stopData.apollo_stop_action ?? "");
+    const activeCount = Number.isFinite(Number(stopData.active_session_count))
+      ? Math.max(0, Math.floor(Number(stopData.active_session_count)))
+      : 0;
+    const apolloRunningAfter =
+      typeof stopData.apollo_running === "boolean"
+        ? stopData.apollo_running
+        : activeCount === 0 && (action === "stopped_immediately" || action === "stop_attempted")
+          ? false
+          : undefined;
+    const remoteUpdatedAtMs = Number(stopData.updated_at_ms);
+    this.#peerSync?.patchRemoteDeviceState?.(machineId, {
+      ...(typeof apolloRunningAfter === "boolean" ? { apollo_running: apolloRunningAfter } : {}),
+      active_session_count: activeCount,
+      ...(activeCount === 0 ? { active_sessions: [] } : {}),
+      ...(Number.isFinite(remoteUpdatedAtMs) && remoteUpdatedAtMs > 0
+        ? { remote_updated_at_ms: remoteUpdatedAtMs }
+        : {}),
+    });
+    this.#broadcastWs(
+      {
+        type: "remote_session_state",
+        data: {
+          state: "stopped",
+          session_id: sessionId || null,
+          device_id: deviceId || `dev_${machineId}`,
+          ...(typeof apolloRunningAfter === "boolean" ? { apollo_running: apolloRunningAfter } : {}),
+          active_session_count: activeCount,
+          apollo_stop_action: action || "stopped_immediately",
+          updated_at_ms: Date.now(),
+        },
+      },
+      null
+    );
+  }
+
   async handleSessionStop({ body }) {
     if (!this.#checkRateLimit("stop", 12, 10_000)) {
       return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote stop requests" } };
@@ -1389,15 +1480,13 @@ export class CatLinkRemoteControl {
           method: "POST",
           path: "/api/v1/remote/session/stop",
           body: { ...payload, _proxied: true },
-          timeoutMs: 12_000,
+          timeoutMs: 38_000,
         });
-        if (sessionId) {
-          this.#proxiedRemoteSessions.delete(sessionId);
-        } else {
-          for (const [k, v] of this.#proxiedRemoteSessions.entries()) {
-            if (v.machine_id === remotePeer.machine_id) this.#proxiedRemoteSessions.delete(k);
-          }
-        }
+        this.#handleProxiedStopResponse(rpcRes, {
+          machineId: remotePeer.machine_id,
+          deviceId: remotePeer.device_id,
+          sessionId,
+        });
         return rpcRes;
       }
       return {
@@ -1414,15 +1503,13 @@ export class CatLinkRemoteControl {
           method: "POST",
           path: "/api/v1/remote/session/stop",
           body: { ...payload, device_id: inferred.device_id, _proxied: true },
-          timeoutMs: 12_000,
+          timeoutMs: 38_000,
         });
-        if (sessionId) {
-          this.#proxiedRemoteSessions.delete(sessionId);
-        } else {
-          for (const [k, v] of this.#proxiedRemoteSessions.entries()) {
-            if (v.machine_id === inferred.machine_id) this.#proxiedRemoteSessions.delete(k);
-          }
-        }
+        this.#handleProxiedStopResponse(rpcRes, {
+          machineId: inferred.machine_id,
+          deviceId: inferred.device_id,
+          sessionId,
+        });
         return rpcRes;
       }
     }
@@ -1447,6 +1534,13 @@ export class CatLinkRemoteControl {
     this.#stopClipboardMonitorIfIdle();
 
     let apolloStopAction = "kept_running";
+    let apolloRunningAfter = null;
+    if (this.#sessions.size === 0 && (immediate || idleShutdownSec === 0)) {
+      // Explicitly cancel any armed/in-flight warmup so auto-warmup never revives Apollo after manual stop
+      this.#warmupToken += 1;
+      this.#warmupCancelled = true;
+      this.#cancelWarmupTimer();
+    }
     if (this.#sessions.size === 0 && this.#preparingCount === 0) {
       if (immediate || idleShutdownSec === 0) {
         this.#cancelIdleShutdown();
@@ -1460,12 +1554,18 @@ export class CatLinkRemoteControl {
           apolloStopAction = "kept_running";
         } else {
           apolloStopAction = stopRes?.stopped ? "stopped_immediately" : "stop_attempted";
+          if (stopRes?.stopped) apolloRunningAfter = false;
         }
       } else {
         this.#scheduleIdleShutdown(idleShutdownSec);
         apolloStopAction = `scheduled_in_${idleShutdownSec}s`;
       }
     }
+
+    if (apolloRunningAfter === null) {
+      apolloRunningAfter = Boolean((await this.#hostAdapter.getApolloStatus().catch(() => ({ running: false }))).running);
+    }
+    const stopUpdatedAtMs = Date.now();
 
     this.#broadcastWs(
       {
@@ -1474,13 +1574,15 @@ export class CatLinkRemoteControl {
           state: "stopped",
           session_id: sessionId || null,
           device_id: this.#deviceId,
+          apollo_running: apolloRunningAfter,
           active_session_count: this.#sessions.size,
           apollo_stop_action: apolloStopAction,
-          updated_at_ms: Date.now(),
+          updated_at_ms: stopUpdatedAtMs,
         },
       },
       null
     );
+    this.#notifyPeerPresenceChanged();
 
     return {
       status: 200,
@@ -1489,8 +1591,10 @@ export class CatLinkRemoteControl {
         data: {
           stopped_sessions: removedCount,
           active_session_count: this.#sessions.size,
+          apollo_running: apolloRunningAfter,
           apollo_stop_action: apolloStopAction,
           idle_shutdown_sec: immediate ? 0 : idleShutdownSec,
+          updated_at_ms: stopUpdatedAtMs,
         },
       },
     };

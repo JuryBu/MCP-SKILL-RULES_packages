@@ -2371,3 +2371,234 @@ test("CatLink v1.7.4: Boards create/invite/subscribe (local + cross-machine prox
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("CatLink v1.7.5 Cross-machine Remote Stop timeout (>=35s), instant peer snapshot patch, WS broadcast, LWW guard & ?refresh=1 active probe", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v175-stop-sync-"));
+  const ringStore = new RelayRingStore({ dbPath: path.join(dir, "ring.sqlite"), maxAgeDays: 7 });
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_catlink_bridge",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, getMachineRpcEntity("development")],
+  });
+  pool.getAuthenticatedNodeIds = () => ["cloud-mock-1"];
+
+  const gw = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: dir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    remoteHostAdapter: {
+      isApolloInstalled: () => true,
+      getHostCapabilities: async () => ({
+        hostname: "dev-pc",
+        os: "win32",
+        gpus: [],
+        gpu_encoders: [],
+        displays: [],
+        uac_service_installed: true,
+        sudovda_installed: true,
+      }),
+      getApolloStatus: async () => ({ installed: true, running: false, http_ready: false, web_ready: false, ports: null }),
+      getWallpaperThumbnail: async () => null,
+      getLanIps: () => ["192.168.2.10"],
+      ensureApolloRunning: async () => ({ installed: true, running: true, http_ready: true, web_ready: true }),
+      stopApollo: async () => ({ stopped: true }),
+      readClipboardText: async () => "",
+      writeClipboardText: async () => true,
+    },
+  });
+
+  const wsEvents = [];
+  let wsClient = null;
+  try {
+    await gw.start();
+    gw.peerSync.start();
+    const base = gw.baseUrl;
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+
+    // Connect a real WS client to observe instant remote_devices_updated & remote_session_state broadcasts
+    const wsUrl = `${gw.wsUrl}?token=${encodeURIComponent(AUTH_TOKEN)}`;
+    wsClient = new WebSocket(wsUrl);
+    await new Promise((resolve, reject) => {
+      wsClient.addEventListener("open", () => resolve(), { once: true });
+      wsClient.addEventListener("error", (e) => reject(e), { once: true });
+    });
+    wsClient.addEventListener("message", (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg?.type === "remote_devices_updated" || msg?.type === "remote_session_state") {
+          wsEvents.push(msg);
+        }
+      } catch {}
+    });
+
+    // Seed online training peer with Apollo currently running
+    const t0 = Date.now() - 10_000;
+    gw.peerSync.ingestDevicePresence(
+      {
+        device_id: "dev_training",
+        machine_id: "training",
+        peer_id: "P_training_catlink_bridge",
+        hostname: "train-pc",
+        os: "win32",
+        remote_ready: true,
+        apollo_installed: true,
+        apollo_running: true,
+        uac_service_installed: true,
+        sudovda_installed: false,
+        active_session_count: 1,
+        active_sessions: [{ session_id: "rs_train_1" }],
+        updated_at_ms: t0,
+      },
+      { fromPeer: "P_training_catlink_bridge", fromMachine: "training", fromNodeId: "cloud-mock-1" }
+    );
+
+    const recordedCalls = [];
+    const remoteStopTs = t0 + 5_000;
+    let remoteLiveRunning = false;
+    gw.peerSync.callPeerRpc = async (machineId, req) => {
+      recordedCalls.push({ machineId, req });
+      if (req.path === "/api/v1/remote/session/stop") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              stopped_sessions: 1,
+              active_session_count: 0,
+              apollo_running: false,
+              apollo_stop_action: "stopped_immediately",
+              idle_shutdown_sec: 0,
+              updated_at_ms: remoteStopTs,
+            },
+          },
+        };
+      }
+      if (req.path === "/api/v1/remote/session/warmup") {
+        return { status: 200, body: { ok: true, data: { warmed: true, apollo_running: false, launching: true } } };
+      }
+      if (req.path === "/api/v1/remote/pair") {
+        return { status: 200, body: { ok: true, data: { paired: true } } };
+      }
+      if (req.path === "/api/v1/remote/devices") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              devices: [
+                {
+                  device_id: "dev_training",
+                  machine_id: "training",
+                  apollo_running: remoteLiveRunning,
+                  active_session_count: remoteLiveRunning ? 1 : 0,
+                  active_sessions: [],
+                  uac_service_installed: true,
+                  sudovda_installed: false,
+                },
+              ],
+              updated_at_ms: remoteStopTs + 2_000,
+            },
+          },
+        };
+      }
+      return { status: 200, body: { ok: true, data: {} } };
+    };
+
+    // 1. Proxied POST /api/v1/remote/session/stop MUST use timeoutMs >= 35_000 AND instantly patch peer cache
+    wsEvents.length = 0;
+    const stopRes = await fetch(`${base}/api/v1/remote/session/stop`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ device_id: "dev_training", immediate: true }),
+    });
+    assert.equal(stopRes.status, 200);
+    const stopJson = await stopRes.json();
+    assert.equal(stopJson.data.apollo_running, false);
+
+    const stopRpc = recordedCalls.find((c) => c.req.path === "/api/v1/remote/session/stop");
+    assert.ok(stopRpc, "Must proxy stop to training peer");
+    assert.ok(stopRpc.req.timeoutMs >= 35_000, `Expected stop proxy timeout >= 35000ms, got ${stopRpc.req.timeoutMs}`);
+
+    // Immediately query GET /api/v1/remote/devices WITHOUT ?refresh=1 -> MUST already show apollo_running: false!
+    const devAfterStop = await (await fetch(`${base}/api/v1/remote/devices`, { headers })).json();
+    const trainAfterStop = devAfterStop.data.devices.find((d) => d.device_id === "dev_training");
+    assert.ok(trainAfterStop);
+    assert.equal(trainAfterStop.apollo_running, false, "Cached remote peer snapshot must flip to apollo_running=false immediately after stop");
+    assert.equal(trainAfterStop.active_session_count, 0);
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(
+      wsEvents.some((e) => e.type === "remote_devices_updated" && e.data?.device_id === "dev_training" && e.data?.apollo_running === false),
+      "Must emit WS remote_devices_updated with apollo_running=false"
+    );
+    assert.ok(
+      wsEvents.some((e) => e.type === "remote_session_state" && e.data?.device_id === "dev_training" && e.data?.apollo_running === false),
+      "Must emit WS remote_session_state with apollo_running=false"
+    );
+
+    // 2. Stale heartbeat predating remoteStopTs MUST NOT revert apollo_running back to true!
+    const staleAccepted = gw.peerSync.ingestDevicePresence(
+      {
+        device_id: "dev_training",
+        machine_id: "training",
+        apollo_running: true,
+        active_session_count: 1,
+        updated_at_ms: remoteStopTs - 1_000,
+      },
+      { fromPeer: "P_training_catlink_bridge", fromMachine: "training", fromNodeId: "cloud-mock-1" }
+    );
+    assert.equal(staleAccepted, false, "Stale presence frame older than stop timestamp must be rejected");
+    assert.equal(gw.peerSync.getRemotePeer("training").apollo_running, false);
+
+    // 3. Newer presence heartbeat on an already-online peer flipping apollo_running -> true MUST emit WS remote_devices_updated
+    wsEvents.length = 0;
+    const newerAccepted = gw.peerSync.ingestDevicePresence(
+      {
+        device_id: "dev_training",
+        machine_id: "training",
+        apollo_running: true,
+        active_session_count: 1,
+        updated_at_ms: remoteStopTs + 500,
+      },
+      { fromPeer: "P_training_catlink_bridge", fromMachine: "training", fromNodeId: "cloud-mock-1" }
+    );
+    assert.equal(newerAccepted, true);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(
+      wsEvents.some((e) => e.type === "remote_devices_updated" && e.data?.device_id === "dev_training" && e.data?.apollo_running === true),
+      "Already-online peer flipping apollo_running must emit WS remote_devices_updated"
+    );
+
+    // 4. GET /api/v1/remote/devices?refresh=1 actively probes peer and updates stale apollo_running=true -> false
+    remoteLiveRunning = false;
+    const refreshedDevs = await (await fetch(`${base}/api/v1/remote/devices?refresh=1`, { headers })).json();
+    const trainRefreshed = refreshedDevs.data.devices.find((d) => d.device_id === "dev_training");
+    assert.equal(trainRefreshed.apollo_running, false, "?refresh=1 must actively fetch real-time apollo_running from online peer");
+
+    // 5. Verify widened cross-machine warmup (>=18s) and pair (>=32s) proxy timeouts
+    await fetch(`${base}/api/v1/remote/session/warmup`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ device_id: "dev_training", ttl_sec: 45 }),
+    });
+    await fetch(`${base}/api/v1/remote/pair`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ device_id: "dev_training", pin: "1234" }),
+    });
+    const warmupRpc = recordedCalls.find((c) => c.req.path === "/api/v1/remote/session/warmup");
+    const pairRpc = recordedCalls.find((c) => c.req.path === "/api/v1/remote/pair");
+    assert.ok(warmupRpc.req.timeoutMs >= 18_000, `Expected warmup proxy timeout >= 18000ms, got ${warmupRpc.req.timeoutMs}`);
+    assert.ok(pairRpc.req.timeoutMs >= 32_000, `Expected pair proxy timeout >= 32000ms, got ${pairRpc.req.timeoutMs}`);
+  } finally {
+    try { wsClient?.close(); } catch {}
+    await gw.close().catch(() => {});
+    await pool.close({ closeRingStore: true }).catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});

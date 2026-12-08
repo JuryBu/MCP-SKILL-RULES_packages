@@ -432,6 +432,7 @@ export class CommunicationCoreBridge {
             unread_count: unreadCount,
             delivery_mode: b.delivery_mode ?? null,
             subscription_state: b.subscription_state ?? null,
+            is_member: typeof b.is_member === "boolean" ? b.is_member : b.subscription_state === "active",
             last_active_at: lastActiveAt,
             source: "board",
           });
@@ -448,6 +449,8 @@ export class CommunicationCoreBridge {
           existing.unread_count = unreadCount;
           existing.delivery_mode = b.delivery_mode ?? existing.delivery_mode;
           existing.subscription_state = b.subscription_state ?? existing.subscription_state;
+          if (typeof b.is_member === "boolean") existing.is_member = b.is_member;
+          else if (b.subscription_state !== undefined) existing.is_member = b.subscription_state === "active";
           if (lastActiveAt) existing.last_active_at = lastActiveAt;
         } else {
           if (existing.title === boardId && (b.title || b.alias)) existing.title = b.title || b.alias;

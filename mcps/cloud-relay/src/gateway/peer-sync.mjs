@@ -497,12 +497,30 @@ export class CatLinkPeerSync {
     if (prev && prev.wallpaper_etag !== normalized.wallpaper_etag) {
       this.#wallpaperCache.delete(deviceId);
     }
+    const remoteStateChanged =
+      !prev ||
+      prev.apollo_running !== normalized.apollo_running ||
+      prev.active_session_count !== normalized.active_session_count ||
+      prev.uac_service_installed !== normalized.uac_service_installed ||
+      prev.sudovda_installed !== normalized.sudovda_installed;
     this.#remotePeers.set(machineId, normalized);
 
+    if (wasOfflineOrNew || remoteStateChanged) {
+      this.#broadcastWs(
+        {
+          type: "remote_devices_updated",
+          data: {
+            machine_id: machineId,
+            device_id: deviceId,
+            online: true,
+            apollo_running: normalized.apollo_running,
+            active_session_count: normalized.active_session_count,
+          },
+        },
+        null
+      );
+    }
     if (wasOfflineOrNew || presenceObj.request_reply === true) {
-      if (wasOfflineOrNew) {
-        this.#broadcastWs({ type: "remote_devices_updated", data: { machine_id: machineId, device_id: deviceId, online: true } }, null);
-      }
       const lastReply = this.#lastReplyPresenceByPeer.get(machineId) ?? 0;
       if (nowMs - lastReply >= MIN_REPLY_PRESENCE_GAP_MS) {
         this.#lastReplyPresenceByPeer.set(machineId, nowMs);
@@ -513,6 +531,127 @@ export class CatLinkPeerSync {
       }
     }
     return true;
+  }
+
+  /**
+   * Immediately patches a cached remote peer's live remote-control snapshot (e.g. right after
+   * a proxied /remote/session/stop or /prepare returns 200 OK) so subsequent GET /remote/devices
+   * never serves a stale 30-60s presence heartbeat.
+   */
+  patchRemoteDeviceState(identifier, patch = {}) {
+    const peer = this.getRemotePeer(identifier);
+    if (!peer || !patch || typeof patch !== "object") return false;
+    const nowMs = Date.now();
+    const prevRunning = Boolean(peer.apollo_running);
+    const prevCount = Number(peer.active_session_count ?? 0);
+    const remoteUpdatedAtMs = Number(patch.remote_updated_at_ms);
+    const nextUpdatedAtMs =
+      Number.isFinite(remoteUpdatedAtMs) && remoteUpdatedAtMs > 0
+        ? Math.max(Number(peer.updated_at_ms ?? 0), remoteUpdatedAtMs)
+        : Number(peer.updated_at_ms ?? 0);
+    const nextPeer = {
+      ...peer,
+      ...(typeof patch.apollo_running === "boolean" ? { apollo_running: patch.apollo_running } : {}),
+      ...(Number.isFinite(Number(patch.active_session_count))
+        ? { active_session_count: Math.max(0, Math.floor(Number(patch.active_session_count))) }
+        : {}),
+      ...(Array.isArray(patch.active_sessions) ? { active_sessions: patch.active_sessions } : {}),
+      ...(typeof patch.uac_service_installed === "boolean" ? { uac_service_installed: patch.uac_service_installed } : {}),
+      ...(typeof patch.sudovda_installed === "boolean" ? { sudovda_installed: patch.sudovda_installed } : {}),
+      updated_at_ms: nextUpdatedAtMs,
+      last_seen_at_ms: nowMs,
+    };
+    this.#remotePeers.set(peer.machine_id, nextPeer);
+    if (prevRunning !== Boolean(nextPeer.apollo_running) || prevCount !== Number(nextPeer.active_session_count ?? 0)) {
+      this.#broadcastWs(
+        {
+          type: "remote_devices_updated",
+          data: {
+            machine_id: nextPeer.machine_id,
+            device_id: nextPeer.device_id,
+            online: true,
+            apollo_running: Boolean(nextPeer.apollo_running),
+            active_session_count: Number(nextPeer.active_session_count ?? 0),
+          },
+        },
+        null
+      );
+    }
+    return true;
+  }
+
+  /**
+   * Actively refreshes live remote device status snapshots from online peers (LAN TLS fast-path,
+   * falling back to directed RPC) under a tight timeout budget so `GET /remote/devices?refresh=1`
+   * always reflects real-time Apollo & session state.
+   */
+  async refreshRemoteDeviceSnapshots({ timeoutMs = 2_500 } = {}) {
+    const peers = [...this.#remotePeers.values()].filter((p) => this.isPeerOnline(p));
+    if (peers.length === 0) return 0;
+    const budgetMs = Math.max(500, Math.min(8_000, Number(timeoutMs) || 2_500));
+    let refreshed = 0;
+
+    await Promise.allSettled(
+      peers.map(async (peer) => {
+        let devObj = null;
+        let remoteUpdatedAtMs = 0;
+        // 1. Prefer direct pinned LAN TLS (sub-100ms on local subnet)
+        if (peer.lan_tls_port > 0 && peer.lan_cert_sha256 && Array.isArray(peer.lan_ips) && peer.lan_ips.length > 0) {
+          for (const ip of peer.lan_ips) {
+            try {
+              const res = await this.#pinnedLanHttpsGet({
+                ip,
+                port: peer.lan_tls_port,
+                certSha256: peer.lan_cert_sha256,
+                reqPath: "/api/v1/remote/devices?direct_only=1",
+                maxBytes: 256 * 1024,
+                idleTimeoutMs: Math.min(budgetMs, 1_800),
+                totalTimeoutMs: budgetMs,
+              });
+              if (res.status === 200 && res.buf) {
+                const parsed = JSON.parse(res.buf.toString("utf8"));
+                const list = Array.isArray(parsed?.data?.devices) ? parsed.data.devices : [];
+                devObj = list.find((d) => d && (d.machine_id === peer.machine_id || d.device_id === peer.device_id)) ?? list[0] ?? null;
+                remoteUpdatedAtMs = Number(parsed?.data?.updated_at_ms ?? 0);
+                if (devObj) break;
+              }
+            } catch {
+              // Fall through to next LAN IP or directed cloud RPC
+            }
+          }
+        }
+        // 2. Fallback to directed cloud RPC
+        if (!devObj && this.#pool.getAuthenticatedNodeIds().length > 0) {
+          try {
+            const rpcRes = await this.callPeerRpc(peer.machine_id, {
+              method: "GET",
+              path: "/api/v1/remote/devices",
+              query: { direct_only: "1" },
+              timeoutMs: budgetMs,
+            });
+            if (rpcRes?.status === 200) {
+              const list = Array.isArray(rpcRes.body?.data?.devices) ? rpcRes.body.data.devices : [];
+              devObj = list.find((d) => d && (d.machine_id === peer.machine_id || d.device_id === peer.device_id)) ?? list[0] ?? null;
+              remoteUpdatedAtMs = Number(rpcRes.body?.data?.updated_at_ms ?? 0);
+            }
+          } catch {
+            // Keep existing cached snapshot on transient failure
+          }
+        }
+        if (devObj && typeof devObj === "object") {
+          this.patchRemoteDeviceState(peer.machine_id, {
+            apollo_running: Boolean(devObj.apollo_running),
+            active_session_count: Number(devObj.active_session_count ?? 0),
+            active_sessions: Array.isArray(devObj.active_sessions) ? devObj.active_sessions : [],
+            uac_service_installed: Boolean(devObj.uac_service_installed),
+            sudovda_installed: Boolean(devObj.sudovda_installed),
+            ...(Number.isFinite(remoteUpdatedAtMs) && remoteUpdatedAtMs > 0 ? { remote_updated_at_ms: remoteUpdatedAtMs } : {}),
+          });
+          refreshed += 1;
+        }
+      })
+    );
+    return refreshed;
   }
 
   getRemotePeer(identifier) {
