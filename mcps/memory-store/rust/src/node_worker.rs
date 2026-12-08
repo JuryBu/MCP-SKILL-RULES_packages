@@ -974,8 +974,10 @@ impl NodeWorkerSupervisor {
 
         #[cfg(windows)]
         {
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            cmd.creation_flags(DETACHED_PROCESS);
+            // 使用 CREATE_NO_WINDOW（而非 DETACHED_PROCESS）为受管 Node 分配无窗口隐藏控制台，
+            // 避免其后代 CUI 子进程在无控制台上下文下被 Windows 强制弹出可见纯黑空窗口。
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
         let mut child = cmd.spawn().map_err(|e| {

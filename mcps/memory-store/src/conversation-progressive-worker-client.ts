@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execFile, fork, type ChildProcess } from "node:child_process";
+import { execFile, fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { holdManagedWorkerActivity, noteManagedWorkerUnverifiedCleanup } from "./managed-worker-activity.js";
 import type { BackgroundTaskContext } from "./background-tasks.js";
@@ -37,12 +37,14 @@ export async function runProgressiveWorker(payload: ProgressiveTaskPayload, cont
     const javascript = fileURLToPath(new URL("./conversation-progressive-worker.js", import.meta.url));
     const target = options.target?.file || (fs.existsSync(javascript) ? javascript : fileURLToPath(new URL("./conversation-progressive-worker.ts", import.meta.url)));
     return new Promise((resolve, reject) => {
-        const child = fork(target, [], {
+        const forkOptions: ForkOptions & { windowsHide: boolean } = {
             cwd: path.dirname(target), env: process.env,
             execArgv: options.target?.execArgv ?? (target.endsWith(".ts") ? ["--import", "tsx"] : []),
             detached: process.platform !== "win32",
+            windowsHide: true,
             stdio: ["ignore", "ignore", "pipe", "ipc"],
-        });
+        };
+        const child = fork(target, [], forkOptions);
         const releaseWorker = holdManagedWorkerActivity("activeIsolatedWorkers");
         let cancelled = false;
         let deadlineExceeded = false;

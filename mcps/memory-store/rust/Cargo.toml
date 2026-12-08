@@ -1,6 +1,6 @@
 [package]
 name = "memory-store-mcp"
-version = "1.31.0"
+version = "1.31.1"
 edition = "2021"
 description = "Lightweight native Rust resident front-end and read-only engine for Memory Store MCP"
 

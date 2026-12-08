@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.31.1] - 2026-12-09
+
+- 修复 Windows 原生入口拉起受管 Node 及其隔离工作子进程时偶发弹出空白控制台黑框的问题：将 Rust 启动受管 Node 的标志由 `DETACHED_PROCESS` 改为 `CREATE_NO_WINDOW`，并为全部分离工作进程 `fork()` 补齐 `windowsHide: true` 双重无窗防护。
+
 ## [1.31.0] - 2026-12-08
 
 - 原生入口新增 Codex 对话元数据只读列表通道，内嵌只读 SQLite 读取与 `session_index.jsonl` 变更缓存，支持全宿主零 Node/零 Python 直出并严格保持数据库与侧文件零写入；遇归档穿透、正文/Record 回退或参数校验场景无缝交回受管 Node。

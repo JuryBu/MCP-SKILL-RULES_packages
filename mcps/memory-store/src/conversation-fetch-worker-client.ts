@@ -1,4 +1,4 @@
-import { execFile, fork, type ChildProcess } from "node:child_process";
+import { execFile, fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -171,13 +171,15 @@ export async function runCodexFetchWorker(
     }
     return new Promise((resolve, reject) => {
         const target = options.target || workerTarget();
-        const child = fork(target.file, [], {
+        const forkOptions: ForkOptions & { windowsHide: boolean } = {
             cwd: path.dirname(target.file),
             env: process.env,
             execArgv: target.execArgv || [],
             detached: process.platform !== "win32",
+            windowsHide: true,
             stdio: ["ignore", "ignore", "pipe", "ipc"],
-        });
+        };
+        const child = fork(target.file, [], forkOptions);
         let settled = false;
         let cancellationRequested = false;
         let artifactPath: string | undefined;

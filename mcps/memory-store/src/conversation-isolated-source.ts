@@ -1,4 +1,4 @@
-import { execFile, fork, type ChildProcess } from "node:child_process";
+import { execFile, fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
@@ -134,12 +134,14 @@ export async function runIsolatedSource<Result>(operation: IsolatedSourceOperati
         return await new Promise<Result>((resolve, reject) => {
             const entry = options.target || target();
             const heap = Number(process.env.MEMORY_STORE_SOURCE_WORKER_HEAP_MB || 512);
-            const child = fork(entry.file, [marker], {
+            const forkOptions: ForkOptions & { windowsHide: boolean } = {
                 cwd: path.dirname(entry.file), env: process.env,
                 detached: process.platform !== "win32",
+                windowsHide: true,
                 execArgv: [...(entry.execArgv || []), `--max-old-space-size=${Number.isSafeInteger(heap) && heap >= 64 ? heap : 512}`],
                 serialization: "advanced", stdio: ["ignore", "ignore", "pipe", "ipc"],
-            });
+            };
+            const child = fork(entry.file, [marker], forkOptions);
             let failure: Error | undefined;
             let result: any;
             let checkpoint: any;
