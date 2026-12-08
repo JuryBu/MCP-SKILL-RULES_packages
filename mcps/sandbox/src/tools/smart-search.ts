@@ -17,6 +17,7 @@ import { scanDirectory, flattenSymbols, flattenFunctionBounds, type SymbolInfo, 
 import { callModelBridge, isCodexCliAvailable, type ModelChain, type ResolvedModelChain } from "../model-bridge.js";
 import { cancelBackgroundTask, startBackgroundTask, waitForBackgroundTask, formatBackgroundTask } from "../background-tasks.js";
 import { normalizeOwnerId } from "../owner.js";
+import { trackColdWorkerCall } from "../cold-worker-mode.js";
 import { acquireResourceLease, serializeResourceAdmissionError } from "../resource-admission-runtime.js";
 import { formatAdmissionDiagnostic } from "../admission-diagnostics.js";
 import { initParentLs, isLsReady } from "../ls-client.js";
@@ -2087,7 +2088,7 @@ export function registerSmartSearch(server: McpServer): void {
             ownerId: z.string().optional()
                 .describe("任务归属 ID；未传时优先使用当前 MCP session 身份"),
         },
-        async (args, extra?: { signal?: AbortSignal; sessionId?: string }) => {
+        trackColdWorkerCall(async (args, extra?: { signal?: AbortSignal; sessionId?: string }) => {
             const globalStart = Date.now();
             const ownerId = normalizeOwnerId(args.ownerId ?? extra?.sessionId);
 
@@ -2334,6 +2335,6 @@ export function registerSmartSearch(server: McpServer): void {
                     ...(modelFailure ? { structuredContent: { error: modelFailure } } : {}),
                     content: [{ type: "text" as const, text: `❌ 搜索失败: ${err.message}` }] });
             }
-        }
+        })
     );
 }

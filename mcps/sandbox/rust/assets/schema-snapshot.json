@@ -1,0 +1,1431 @@
+{
+  "serverInfo": {
+    "name": "codex-http-broker-sandbox",
+    "version": "0.1.0"
+  },
+  "capabilities": {
+    "tools": {
+      "listChanged": true
+    },
+    "resources": {
+      "listChanged": true,
+      "subscribe": false
+    }
+  },
+  "tools": [
+    {
+      "name": "sandbox_exec",
+      "description": "执行代码片段或系统命令。支持硬超时、内存限制、输出截断。\n\ncode 模式：直接传代码字符串，无需写临时文件\ncommand 模式：执行系统命令，自动用 shell 包装\n\n默认按实时物理/提交水位接纳，固定预估总额不会在安全水位下单独阻断；短请求可在黄色水位前进，危险水位、过期采样和后台恢复仍会等待。\nmaxMemoryMB限制整棵进程树，memoryRequestMB只是启动估计；小估计不能替代硬保护。\nadmission_timeout表示尚未启动，先看错误正文和admissionDecision.blockedBy；执行/通信超时先核对commandStarted、mayHaveStarted及副作用，勿并发重发或盲目低报估计。\n小输出完整返回，大输出保留完整artifact及预览。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "代码字符串。和 command 互斥，二选一，另一个请勿传（空串也视为未提供）。"
+          },
+          "command": {
+            "type": "string",
+            "description": "系统命令。和 code 互斥，二选一，另一个请勿传（空串也视为未提供）。"
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "python",
+              "node",
+              "powershell",
+              "cmd",
+              "bash"
+            ],
+            "description": "语言：python(默认)/node/powershell/cmd/bash(需 Git Bash)"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "工作目录"
+          },
+          "env": {
+            "type": "string",
+            "description": "环境：conda:名称 / venv:路径"
+          },
+          "timeout": {
+            "type": "number",
+            "minimum": 0,
+            "description": "执行超时(ms)，默认30000；0 表示 Sandbox 不主动超时"
+          },
+          "maxMemoryMB": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 4096,
+            "description": "进程树提交内存硬上限(MB)，默认256、服务端最高4096；Windows 从进程恢复运行前开始强制执行"
+          },
+          "memoryRequestMB": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 4096,
+            "description": "启动预计内存(MB)，16～maxMemoryMB；显式24MB按24MB，不提升到64MB。省略时取min(硬上限,max(64,ceil(硬上限/4)))；不等于硬上限，不应为绕过等待而低报"
+          },
+          "maxOutput": {
+            "type": "number",
+            "minimum": 100,
+            "description": "兼容参数：调用方希望的内联字符预算；最终仍受服务端响应保护线约束"
+          },
+          "outputMode": {
+            "type": "string",
+            "enum": [
+              "full",
+              "tail",
+              "head",
+              "silent"
+            ],
+            "description": "输出模式：full(默认)/tail(最后N行)/head(前N行)/silent(只返回exitCode)"
+          },
+          "deliveryMode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "inline",
+              "file",
+              "manifest"
+            ],
+            "description": "交付模式：auto 默认按100K估算token、2000行、1MiB响应线自动选择"
+          },
+          "tailLines": {
+            "type": "number",
+            "minimum": 1,
+            "description": "tail/head模式取多少行，默认20"
+          },
+          "maxLines": {
+            "type": "number",
+            "minimum": 1,
+            "description": "兼容参数：调用方希望的内联行数预算，不再硬限制为200"
+          },
+          "ownerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "稳定调用方标识，用于多对话公平调度"
+          },
+          "admissionBudgetMs": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 10000,
+            "description": "启动前接纳等待预算(ms)，不是运行时限；默认8～10秒、最多10秒。超时先看admissionDecision.blockedBy，可能是水位、采样或恢复等待，不等于电脑缺内存"
+          },
+          "retryAttempt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4,
+            "description": "调用方重试级别，用于生成随机指数退避建议"
+          },
+          "gpu": {
+            "type": "boolean",
+            "description": "允许使用GPU，默认false"
+          },
+          "maxVRAM_MB": {
+            "type": "number",
+            "description": "GPU VRAM限制(MB)，默认2048"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "sandbox_session",
+      "description": "管理持久 REPL 会话。变量状态跨调用保持，适合交互式开发和调试。\n\naction:\n- start: 创建新会话（返回 sessionId）\n- exec: 在会话中执行代码（默认，需要 sessionId + code）\n- status: 查看会话状态\n- close: 关闭会话\n- list: 列出所有活跃会话\n\n默认限制：同一MCP进程内最多5个并发会话、请求量合计1536MB、单会话硬上限256MB、空闲5分钟自动关闭，可通过SANDBOX_SESSION_*调整。\n这是持久会话局部限制，1.18实时水位模式没有移除它；会话名额/额度耗尽不等于整机内存不足。普通短命令优先sandbox_exec/batch，不必创建持久会话。\n新会话仍按实时水位接纳；admission_timeout先看admissionDecision.blockedBy，显式ownerId，不为腾额度关闭他人的会话。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "start",
+              "exec",
+              "status",
+              "close",
+              "list"
+            ],
+            "description": "操作：start/exec(默认)/status/close/list"
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "会话ID（exec/status/close时使用）"
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "python",
+              "node"
+            ],
+            "description": "语言：python(默认)/node（start时使用）"
+          },
+          "code": {
+            "type": "string",
+            "description": "要执行的代码（exec时使用）"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "工作目录（start时使用）"
+          },
+          "env": {
+            "type": "string",
+            "description": "环境（start时使用）"
+          },
+          "timeout": {
+            "type": "integer",
+            "minimum": 1000,
+            "description": "单次执行超时(ms)，默认15000"
+          },
+          "maxMemoryMB": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 4096,
+            "description": "会话内存上限(MB)，默认256、服务端最高4096"
+          },
+          "memoryRequestMB": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 4096,
+            "description": "会话启动预计内存(MB)，16～maxMemoryMB；显式24MB按24MB。省略时按硬上限约四分之一推导，下限64但不超过硬上限；仍计入Session局部额度"
+          },
+          "maxLines": {
+            "type": "number",
+            "minimum": 1,
+            "description": "兼容的内联行数预算，不再硬限制为200"
+          },
+          "maxOutput": {
+            "type": "number",
+            "minimum": 100,
+            "description": "调用方希望的内联字符预算，默认1MiB"
+          },
+          "deliveryMode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "inline",
+              "file",
+              "manifest"
+            ],
+            "description": "交付模式，默认auto"
+          },
+          "ownerId": {
+            "type": "string",
+            "description": "会话归属 ID；未传时优先使用当前 MCP session 身份"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "sandbox_batch",
+      "description": "一次调用并行执行多个代码片段或命令。适用于同时安装依赖、批量测试、多文件编译等场景。\n\n每个任务独立计时、独立超时、独立内存限制，结果互不影响。\n最多20个任务，maxParallel默认3、maxTotalMemoryMB默认768MB，这两个是本次batch局部并发限制，不是整机内存不足。\n每项分别参与实时水位接纳，显式24MB按24MB；失败先看该项commandStarted和admissionDecision.blockedBy，不把整批成功/失败替代逐项状态，不并发重发失败项绕过保护。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "description": "代码字符串。和 command 互斥，只填其一；空串或纯空白视为未提供。"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "系统命令。和 code 互斥，只填其一；空串或纯空白视为未提供。"
+                },
+                "language": {
+                  "type": "string",
+                  "enum": [
+                    "python",
+                    "node",
+                    "powershell",
+                    "cmd",
+                    "bash"
+                  ]
+                },
+                "cwd": {
+                  "type": "string"
+                },
+                "env": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "maxMemoryMB": {
+                  "type": "integer",
+                  "minimum": 16,
+                  "maximum": 4096,
+                  "description": "此子任务的进程树硬上限(MB)，与调度启动估计分开"
+                },
+                "memoryRequestMB": {
+                  "type": "integer",
+                  "minimum": 16,
+                  "maximum": 4096,
+                  "description": "此子任务启动预计内存(MB)，16～maxMemoryMB；显式24MB按24MB。省略时取min(硬上限,max(64,ceil(硬上限/4)))，不要为绕过等待而低报"
+                },
+                "maxOutput": {
+                  "type": "number",
+                  "minimum": 100
+                },
+                "outputMode": {
+                  "type": "string",
+                  "enum": [
+                    "full",
+                    "tail",
+                    "head",
+                    "silent"
+                  ]
+                },
+                "deliveryMode": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
+                    "inline",
+                    "file",
+                    "manifest"
+                  ]
+                },
+                "tailLines": {
+                  "type": "number",
+                  "minimum": 1
+                },
+                "maxLines": {
+                  "type": "number",
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 20,
+            "description": "任务列表（最多20个），每个含 code/command 等"
+          },
+          "parallel": {
+            "type": "boolean",
+            "description": "true=并行(默认) false=顺序"
+          },
+          "maxParallel": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 20,
+            "description": "最大并行数，默认3"
+          },
+          "maxTotalMemoryMB": {
+            "type": "integer",
+            "minimum": 64,
+            "description": "本次batch的局部并发请求预算(MB)，默认768；不是整机内存水位。影响子任务并发，单项请求不能超过它；每项maxMemoryMB仍独立"
+          },
+          "ownerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "稳定调用方标识，用于全局公平调度"
+          },
+          "admissionBudgetMs": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 10000,
+            "description": "每项启动前接纳等待预算(ms)，最多10秒，不是执行时限；超时看该项admissionDecision.blockedBy，不一概归因缺内存"
+          },
+          "retryAttempt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4
+          }
+        },
+        "required": [
+          "tasks"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "sandbox_status",
+      "description": "查看沙箱系统状态。包括可用环境列表、CUDA 信息、资源占用、活跃会话列表。\n\naction:\n- overview (默认): 系统资源、实时水位/兼容fixed模式、启动待观测、采样/恢复、会话与工具局部额度、输出artifact；判断阻断仍以失败调用的admissionDecision.blockedBy为准\n- envs: 可用语言环境列表（Python/Node/conda/bash）\n- gpu: GPU/CUDA/DirectML 详细信息\n- gc: 不传 gcScope 时清理过期临时文件与输出 artifact，并报告保留/无效数量；gcScope=council 时支持 dryRun/apply/restore/purge 的受控 council GC。服务启动会自动先 apply 托管 council artifact（includeLegacy=false），再按 15 天清理 task；legacy 迁移仍需显式 gc apply。task 目录只存 checkpoint 和 resume transcript 快照，不是完整 artifact 根目录；仅名称恰为 .preserve 的标记文件受保护",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "overview",
+              "envs",
+              "gpu",
+              "gc"
+            ],
+            "description": "操作：overview(默认)/envs/gpu/gc"
+          },
+          "gcScope": {
+            "type": "string",
+            "enum": [
+              "council"
+            ],
+            "description": "gc 范围：不传清理过期临时文件与输出 artifact；council 清理托管 council artifact 与受控 legacy 产物"
+          },
+          "gcMode": {
+            "type": "string",
+            "enum": [
+              "dryRun",
+              "apply",
+              "restore",
+              "purge"
+            ],
+            "description": "council gc 模式：dryRun(默认)/apply/restore/purge"
+          },
+          "quarantineId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "description": "restore 或指定 purge 的隔离组 ID"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "sandbox_codex",
+      "description": "调用 Codex CLI 执行任务。自动处理安全旗标、输出文件、exit code 检查。\n进程树由 sandbox 托管，自动清理，无孤儿残留。\n适合：代码审核、大规模重构、跨文件分析等长时间任务。\n\n参数：\n- prompt: 任务提示词（必须）\n- outputFile: 报告输出路径（可选，传给 -o 参数）\n- model: 指定模型名（可选，-m 参数），如 \"gpt-5.4\"。不传使用默认模型。⚠️ 不要拼接 reasoning effort 后缀！\n- configOverrides: 覆盖配置项（-c 参数），如 model_reasoning_effort=xhigh\n- timeout: 超时(ms)，默认0=无超时\n- cwd: 工作目录\n- maxOutput: MCP 内联字符展示预算，默认1MiB；普通小输出直接返回，超预算或中断恢复时保留完整 artifact\n\n后台模式（推荐用于长任务）：\n- background: true 启动后立刻返回 taskId，不阻塞\n- action: \"check\" + waitSeconds=45 等待最多45秒后查看状态，始终查询首次返回的同一taskId\n- action: \"wait\" 会阻塞 MCP 直到完成，⚠️ 仅短任务/调试用\n- action: \"kill\" 终止后台任务\n- waitSeconds: check前等待的秒数（1-300），Codex宿主建议30～45秒且不超过60秒\n\nv1.8 新增参数：\n- image: 图片文件路径（-i），让 Codex 看截图做 UI Review\n- json: true 输出 JSONL 格式事件流（--json）\n- outputSchema: JSON Schema 文件路径，约束 Codex 输出格式\n- enableFeatures/disableFeatures: 动态控制 feature flags\n- review: true 启用 exec review 模式（代码 Review 专用）\n  配合 uncommitted/base/commit/title 参数使用\n\n提示：指定 outputFile 时会自动在 prompt 末尾附加输出路径指令。\n\n可用模型（从 ~/.codex/models_cache.json 动态加载，Codex CLI 自动更新）:\n  - gpt-6.2-sol，支持 reasoning effort: low, medium, high, xhigh, max, ultra\n    ↳ 支持 fast speed tier（约1.5x加速）\n  - gpt-6.2-astra，支持 reasoning effort: low, medium, high, xhigh, max, ultra\n    ↳ 支持 fast speed tier（约1.5x加速）\n  - gpt-6.1-terra，支持 reasoning effort: low, medium, high, xhigh, max, ultra\n    ↳ 支持 fast speed tier（约1.5x加速）\n  - gpt-6.1-sol，支持 reasoning effort: low, medium, high, xhigh, max, ultra\n    ↳ 支持 fast speed tier（约1.5x加速）\n  - gpt-6-astra，支持 reasoning effort: low, medium, high, xhigh, max, ultra\n    ↳ 支持 fast speed tier（约1.5x加速）\n  - gpt-6-sol，支持 reasoning effort: low, medium, high, xhigh, max, ultra\n    ↳ 支持 fast speed tier（约1.5x加速）\n  - gpt-6-luna，支持 reasoning effort: low, medium, high, xhigh, max\n    ↳ 支持 fast speed tier（约1.5x加速）\n  - gpt-5.6-luna，支持 reasoning effort: low, medium, high, xhigh, max\n    ↳ 支持 fast speed tier（约1.5x加速）\n\n⚠️ model 参数只传模型名（如 \"gpt-5.4\"），reasoning effort 通过 configOverrides=\"model_reasoning_effort=xhigh\" 单独指定，二者不能拼接！",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "任务提示词，建议引用任务文档路径"
+          },
+          "outputFile": {
+            "type": "string",
+            "description": "报告输出路径（-o 参数），不传则输出到 stdout"
+          },
+          "model": {
+            "type": "string",
+            "description": "指定 Codex 模型（-m 参数）。不传使用默认模型"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "工作目录"
+          },
+          "timeout": {
+            "type": "number",
+            "minimum": 0,
+            "description": "超时(ms)，默认0=无超时"
+          },
+          "configOverrides": {
+            "type": "string",
+            "description": "额外配置覆盖（-c 参数），如 model_reasoning_effort=high"
+          },
+          "maxOutput": {
+            "type": "number",
+            "minimum": 100,
+            "description": "调用方希望的内联字符预算，默认1MiB；超预算完整内容写入artifact"
+          },
+          "deliveryMode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "inline",
+              "file",
+              "manifest"
+            ],
+            "description": "交付模式，默认auto"
+          },
+          "admissionBudgetMs": {
+            "type": "number",
+            "minimum": 0,
+            "description": "启动前接纳等待预算(ms)，服务端最多10秒，不是Codex运行时限；超时看admissionDecision.blockedBy，不一概归因缺内存"
+          },
+          "retryAttempt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4
+          },
+          "maxMemoryMB": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 4096,
+            "description": "Codex 进程树提交内存硬上限，默认1536MB、服务端最高4096MB"
+          },
+          "memoryRequestMB": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 4096,
+            "description": "Codex启动预计内存(MB)，16～maxMemoryMB；默认384MB。显式24MB不会提升到64MB，但应按真实CLI开销估计，不要盲目低报；maxMemoryMB是独立硬上限"
+          },
+          "image": {
+            "type": "string",
+            "description": "图片文件路径（-i 参数），让 Codex 看截图做 UI Review 等"
+          },
+          "json": {
+            "type": "boolean",
+            "description": "输出 JSONL 格式事件流（--json）"
+          },
+          "outputSchema": {
+            "type": "string",
+            "description": "约束 Codex 输出为指定 JSON Schema 文件路径（--output-schema）"
+          },
+          "enableFeatures": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "启用指定 feature flags（--enable）"
+          },
+          "disableFeatures": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "禁用指定 feature flags（--disable）"
+          },
+          "review": {
+            "type": "boolean",
+            "description": "启用 exec review 模式（代码 Review 专用）"
+          },
+          "uncommitted": {
+            "type": "boolean",
+            "description": "review: Review 未提交的变更（--uncommitted）"
+          },
+          "base": {
+            "type": "string",
+            "description": "review: 对比指定 base 分支（--base）"
+          },
+          "commit": {
+            "type": "string",
+            "description": "review: Review 某个特定 commit（--commit）"
+          },
+          "title": {
+            "type": "string",
+            "description": "review: 给 review 加标题（--title）"
+          },
+          "background": {
+            "type": "boolean",
+            "description": "后台模式：true=启动后立刻返回 taskId，然后用 check 定期轮询状态"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "check",
+              "wait",
+              "kill"
+            ],
+            "description": "管理后台任务：check=查看状态（推荐，配合 waitSeconds 使用），wait=同步等待（⚠️ 仅短任务/调试用），kill=终止"
+          },
+          "taskId": {
+            "type": "string",
+            "description": "后台任务 ID（action 时必须）"
+          },
+          "waitSeconds": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 300,
+            "description": "check前等待秒数（1-300）；Codex宿主建议30～45秒短轮询，保持同一taskId，不超过60秒"
+          },
+          "ownerId": {
+            "type": "string",
+            "description": "任务归属 ID；未传时优先使用当前 MCP session 身份"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "sandbox_launch",
+      "description": "长任务脱离执行。进程完全独立于 MCP，可跑数小时~数天。\n适合：模型训练、大规模数据处理、长时间编译等。\n\n启动：sandbox_launch(command=\"python train.py\", cwd=\"项目目录\")\n查看：sandbox_launch(action=\"status\", taskId=\"launch-001\", tailLines=5, waitSeconds=45)\n终止：sandbox_launch(action=\"kill\", taskId=\"launch-001\")\n列表：sandbox_launch(action=\"list\")\n清理：sandbox_launch(action=\"clean\")\n\n特性：\n- 进程脱离 MCP，关闭 IDE / 换对话不影响\n- 日志写磁盘，按需读取尾部几行\n- 注册表持久化，新对话可用 list 找回任务\n- waitSeconds主动等待后返回，Codex侧建议30～45秒短轮询\n- 启动按实时水位接纳；admission_timeout表示尚未启动，先看admissionDecision.blockedBy，不一概归因缺内存\n- 显式ownerId管理自己的任务，通信结果不确定时先按已有taskId查状态，勿重复启动或清理他人任务",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "要执行的命令（启动时必须）"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "工作目录，默认为当前目录"
+          },
+          "logDir": {
+            "type": "string",
+            "description": "日志存放目录（可选，默认 sandbox-data/launches/）"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "status",
+              "kill",
+              "list",
+              "clean"
+            ],
+            "description": "管理任务：status=查看进度，kill=终止，list=列表，clean=清理已完成任务"
+          },
+          "taskId": {
+            "type": "string",
+            "description": "任务 ID（status/kill/clean 时使用）"
+          },
+          "tailLines": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "status 时显示日志尾部行数，默认 10"
+          },
+          "waitSeconds": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 300,
+            "description": "status 前等待秒数（1-300），任务完成时提前返回"
+          },
+          "ownerId": {
+            "type": "string",
+            "description": "任务归属 ID；未传时优先使用当前 MCP session 身份"
+          },
+          "maxMemoryMB": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 4096,
+            "description": "长期任务进程树提交内存硬上限，默认256MB、服务端最高4096MB"
+          },
+          "memoryRequestMB": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 4096,
+            "description": "启动预计内存(MB)，16～maxMemoryMB；显式24MB按24MB。省略时取min(硬上限,max(64,ceil(硬上限/4)))；不代表长期实际占用，不要盲目低报"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "smart_search",
+      "description": "智能代码搜索（三模式：exact 精确 / fuzzy 模糊 / smart 语义）。⚠️ 禁止使用 grep_search，所有代码搜索必须使用本工具。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "搜索内容（符号名 / 自然语言描述）"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "exact",
+              "fuzzy",
+              "smart"
+            ],
+            "description": "搜索模式"
+          },
+          "searchPath": {
+            "type": "string",
+            "description": "搜索根目录"
+          },
+          "includes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "文件类型过滤 [\"*.ts\", \"*.py\"]"
+          },
+          "excludes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "排除目录/文件"
+          },
+          "maxResults": {
+            "type": "number",
+            "description": "最大返回条数：exact 默认 50，fuzzy/smart 自动定位默认 12"
+          },
+          "caseSensitive": {
+            "type": "boolean",
+            "description": "exact: 大小写敏感（默认 false）"
+          },
+          "isRegex": {
+            "type": "boolean",
+            "description": "exact: 正则模式（默认 false）"
+          },
+          "matchPerLine": {
+            "type": "boolean",
+            "description": "exact: true=行级结果, false=文件级（默认 true）"
+          },
+          "context": {
+            "type": "number",
+            "description": "exact: 保留参数；流式全局上限模式不预读上下文"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "range": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "additionalProperties": false
+            },
+            "description": "smart: 指定文件+范围"
+          },
+          "modelChain": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "grok",
+              "antigravity",
+              "codex",
+              "claude-code",
+              "cc"
+            ],
+            "description": "smart: 模型链路，auto=Grok→Antigravity→Codex，grok=强制 progrok API，antigravity=强制 LS，codex=强制 Codex bridge，claude-code/cc=显式 Claude Code CLI；未填回退到 chain；Windsurf/WSF 只能作为 MCP 客户端，不支持 modelChain=windsurf"
+          },
+          "chain": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "grok",
+              "antigravity",
+              "codex",
+              "claude-code",
+              "cc"
+            ],
+            "description": "兼容旧参数：smart 模型链路，modelChain 未填时使用"
+          },
+          "queries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "description": "搜索内容"
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "exact",
+                    "fuzzy",
+                    "smart"
+                  ],
+                  "description": "覆盖顶层 mode"
+                },
+                "searchPath": {
+                  "type": "string",
+                  "description": "覆盖顶层 searchPath"
+                },
+                "includes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "excludes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "maxResults": {
+                  "type": "number"
+                },
+                "caseSensitive": {
+                  "type": "boolean"
+                },
+                "isRegex": {
+                  "type": "boolean"
+                },
+                "matchPerLine": {
+                  "type": "boolean"
+                },
+                "context": {
+                  "type": "number"
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "range": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "path"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "modelChain": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
+                    "grok",
+                    "antigravity",
+                    "codex",
+                    "claude-code",
+                    "cc"
+                  ],
+                  "description": "smart: 模型链路选择，auto=Grok→Antigravity→Codex，grok=强制 progrok API；未填时回退到 chain，再默认 auto；claude-code/cc 必须显式指定，不进入 auto；Windsurf/WSF 没有 sandbox 模型链路，modelChain=windsurf 不受支持"
+                },
+                "chain": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
+                    "grok",
+                    "antigravity",
+                    "codex",
+                    "claude-code",
+                    "cc"
+                  ],
+                  "description": "兼容旧参数：smart 模型链路选择，modelChain 未填时使用"
+                }
+              },
+              "required": [
+                "query"
+              ],
+              "additionalProperties": false
+            },
+            "description": "批量查询：每项可继承或覆盖顶层参数，内部并行执行"
+          },
+          "background": {
+            "type": "boolean",
+            "description": "smart 模式默认后台；设为 false 可强制前台，true 会先返回 taskId，后续用 taskId 查询"
+          },
+          "taskId": {
+            "type": "string",
+            "description": "查询后台 smart_search 任务的 taskId"
+          },
+          "cancel": {
+            "type": "boolean",
+            "description": "与 taskId 同用，取消仍在运行的后台搜索并传播到底层进程"
+          },
+          "waitSeconds": {
+            "type": "number",
+            "description": "查询后台任务时等待秒数(1-300)，任务完成时提前返回"
+          },
+          "ownerId": {
+            "type": "string",
+            "description": "任务归属 ID；未传时优先使用当前 MCP session 身份"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "sandbox_council",
+      "description": "多模型审议工具。主持模型控制讨论节奏，参与模型独立发言，主持模型可调用有限工具（webSearch/webFetchText/simpleScript）。\n\n产物与任务：\n- 每次 run 使用稳定 council-artifacts/<runId>/ 根目录，目录内 manifest.json 记录状态、依赖、主要产物和外部引用；后台 task 目录 sandbox-data/temp/council-tasks/<taskId>/ 只保存后台状态、checkpoint 和 resume transcript 快照，核心文件包括 spec.json/progress.json/done.json，用于查询、恢复和结束状态，不是完整 artifact 根目录\n- 仅当 SANDBOX_COUNCIL_AUTO_GC 为 1/true/yes 时，服务启动才先执行托管产物的 apply GC（includeLegacy=false），再按 15 天清理过期 council task；legacy 迁移不会自动执行，仍需人工调用 sandbox_status(action=\"gc\", gcScope=\"council\", gcMode=\"apply\")\n- 显式 transcriptPath/outputDir 只登记为外部引用，不属于 council GC 删除范围\n- sandbox_status(action=\"gc\", gcScope=\"council\") 的 gcMode 支持 dryRun/apply/restore/purge；TTL 默认 14 天，最小 7 天；apply 只处理终态 run 组，每次最多 100 个\n- running、dependsOn 引用、文件名恰为 .preserve 的标记文件和损坏 manifest 受保护并报告，不盲删；legacy apply 逐文件隔离到 council-quarantine/<quarantineId>/并写 manifest，restore 可复原，purge 可清除隔离组\n\n定位：\n- 适合红蓝黑队讨论、设计审议、结果复盘、做题后审议和 Guard 式检查，参与模型不能调用工具\n- 使用 provider=\"antigravityCli\" 调本地 agy，使用 provider=\"grok\" 调本机 progrok；模型可用性取决于本机服务与凭据\n- simpleScript 仅用于受限 Node/Python 子进程的文本、JSON、CSV 和统计处理，不是通用命令入口\n\n共用API配置：provider=\"api\"配合profileId、model、params和有限budget，使用sandbox_agent同一模型目录与供应商累计费用上限，无需传Key。API模式只讨论主线准备的材料，关闭全部执行工具；图片原件、签名和完整原生响应保存在产物目录。未知受理先查原CID/run/命令回执，保留费用预留，不自动重发或换模型。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "participants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "模型配置 ID，如 red/blue/black/moderator；moderator 也必须提供 id"
+                },
+                "role": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "角色说明，如 红队、蓝队、黑队、主持人；moderator 也必须提供 role"
+                },
+                "provider": {
+                  "type": "string",
+                  "enum": [
+                    "antigravity",
+                    "codex",
+                    "openai",
+                    "anthropic",
+                    "gemini",
+                    "antigravityCli",
+                    "geminiCli",
+                    "grok",
+                    "claudeCode",
+                    "customOpenAICompatible",
+                    "api"
+                  ],
+                  "default": "api",
+                  "description": "已有provider保持兼容；api使用Agent Server已保存的profileId、模型目录、参数和供应商累计费用上限，不传Key"
+                },
+                "profileId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "共用Agent Server API配置ID，可用sandbox_agent的profiles.list及models.list/get查看配置、模型和参数；选择后仅讨论已准备材料，不启用执行工具"
+                },
+                "budget": {
+                  "type": "object",
+                  "additionalProperties": {},
+                  "description": "API讨论每次执行的有限预算：maxModelCalls、maxOutputTokens、wallMs或deadlineAt、currency；hard还需maxCostMicros。必须沿用已有供应商quotaLimitId，Council不新设或提高总上限"
+                },
+                "model": {
+                  "type": "string",
+                  "description": "模型名；antigravity 可用 M132/M20/M18/M16/M36、flash、flash-medium、pro-high、sonnet、opus 等别名，也可直接传 MODEL_* 编码；旧 M37 转 M16、M47 转 M18；antigravityCli 使用 agy 完整模型标签（如 Gemini 3.1 Pro (High)），geminiCli 是一个版本周期的弃用别名；grok 默认 grok-4.5；claudeCode 默认 sonnet；不填使用 provider 默认值"
+                },
+                "params": {
+                  "type": "object",
+                  "additionalProperties": {},
+                  "description": "供应商参数。apiKeyEnv/baseUrl/endpoint/headers/body 可选；grok 可用 baseUrl/endpoint 指向 progrok、fallbackModels 或 SANDBOX_COUNCIL_GROK_MODEL_CHAIN 做显式同 provider 降级；claudeCode 支持 maxBudgetUsd/sessionId/permissionMode/timeoutMs/allowedTools/disallowedTools；fallbackModels 可传同 provider 降级链，如 [\"gemini-3-flash\"] 或 [{\"model\":\"gemini-3.1-pro\",\"params\":{\"reasoning\":\"low\"}}]；body 只能覆盖非核心字段，不能覆盖 auth/model/input/messages/contents"
+                },
+                "supportsVision": {
+                  "type": "boolean",
+                  "description": "该模型是否支持直接接收 images"
+                }
+              },
+              "required": [
+                "id",
+                "role"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "description": "参与模型数组；启动模式必需。每项都必须是对象，包含 id/role/provider，可选 model/params/supportsVision；参与模型不能直接调用工具"
+          },
+          "moderator": {
+            "$ref": "#/properties/participants/items",
+            "description": "主持模型对象；启动模式必需。必须是 {id, role, provider, model?, params?, supportsVision?}，不能写成 \"gpt-5.4\" 字符串。例如 {\"id\":\"moderator\",\"role\":\"主持人\",\"provider\":\"codex\",\"model\":\"gpt-5.4\"}"
+          },
+          "input": {
+            "type": "string",
+            "minLength": 1,
+            "description": "本次审议的输入文本；启动模式必需"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "背景文件路径，支持绝对路径或相对当前工作目录"
+                },
+                "range": {
+                  "type": "string",
+                  "description": "可选行号范围，如 10-80 / #10-80 / first80 / last80"
+                },
+                "label": {
+                  "type": "string",
+                  "description": "文件标签"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "additionalProperties": false
+            },
+            "description": "背景文件列表。纯文本文件直接抽文本；PDF/Word/Excel/EPUB/PPTX 默认先由 Antigravity CLI (agy) 索引、再走本地结构化解析；PPTX 硬隔离，永不进入 Codex。PDF/Word/Excel/EPUB 仅在 SANDBOX_COUNCIL_STRUCTURED_CODEX_FALLBACK=1 时才允许 Codex 作为最后兜底；图片文件会自动提升到 images，视频与未知二进制可在 agy 失败后走 Codex。CLI 索引必须写入 sandbox-data/temp/council-indexes 临时文件，宿主会检查产物和标记，避免完整索引走 stdout/内存"
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "图片路径。支持视觉输入的模型会直接收到原图；若存在纯文本模型，系统会额外先生成一份 only-text 转述供它们使用"
+          },
+          "contextMode": {
+            "type": "string",
+            "enum": [
+              "none",
+              "summary",
+              "full",
+              "manual"
+            ],
+            "description": "上下文模式：none/summary/full/manual"
+          },
+          "manualContext": {
+            "type": "string",
+            "description": "手动附加上下文"
+          },
+          "largeInput": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "是否启用大输入分块索引，默认 true"
+              },
+              "thresholdChars": {
+                "type": "number",
+                "minimum": 1000,
+                "description": "超过多少真实字符后改为临时文件分块索引，默认 60000"
+              },
+              "chunkSize": {
+                "type": "number",
+                "minimum": 1000,
+                "description": "每个 chunk 的真实字符数，默认 24000"
+              },
+              "overlap": {
+                "type": "number",
+                "minimum": 0,
+                "description": "相邻 chunk 的真实字符重叠数，默认 1200，必须小于 chunkSize"
+              },
+              "maxChunks": {
+                "type": "number",
+                "minimum": 1,
+                "description": "最多生成多少 chunk；通常不建议限制，限制会在质量报告中暴露未覆盖范围"
+              },
+              "previewChars": {
+                "type": "number",
+                "minimum": 80,
+                "description": "索引里每个 chunk 的预览字符数，默认 600"
+              },
+              "contextMaxChars": {
+                "type": "number",
+                "minimum": 1000,
+                "description": "注入 council 上下文的 LargeInputIndex 摘录上限，默认 24000；完整索引仍在临时文件"
+              },
+              "includeChunkText": {
+                "type": "boolean",
+                "description": "是否把完整 chunk 正文写进 Markdown 索引；默认 false，只写预览和 checkpoint/source 临时文件"
+              }
+            },
+            "additionalProperties": false,
+            "description": "大输入处理配置。input、manualContext、超长纯文本/CSV 文件超过阈值时，会写入 sandbox-data/temp/council-large-inputs 并生成带 overlap 的索引，避免把全文塞进模型上下文"
+          },
+          "modelTimeoutMs": {
+            "type": "number",
+            "minimum": 10000,
+            "maximum": 1800000,
+            "description": "单次正式模型调用超时毫秒数；不填时普通任务默认 120000，检测到大输入/复杂文件/图片时自动使用 pressureModelTimeoutMs 或默认 600000"
+          },
+          "pressureModelTimeoutMs": {
+            "type": "number",
+            "minimum": 10000,
+            "maximum": 1800000,
+            "description": "压力输入场景的单次正式模型调用超时毫秒数，默认 600000；单个 participant/moderator 仍可用 params.timeoutMs 覆盖"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "red_blue_black",
+              "design",
+              "review",
+              "guard_check",
+              "custom"
+            ],
+            "description": "讨论模式"
+          },
+          "roles": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "角色补充说明"
+          },
+          "tools": {
+            "type": "object",
+            "properties": {
+              "webSearch": {
+                "type": "boolean"
+              },
+              "webFetchText": {
+                "type": "boolean"
+              },
+              "simpleScript": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false,
+            "description": "主持模型可调用的工具开关，默认都启用"
+          },
+          "maxRounds": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 8,
+            "description": "最大讨论轮数，默认 4，上限 8"
+          },
+          "maxToolCalls": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 10,
+            "description": "最大工具调用次数，默认 6，上限 10"
+          },
+          "transcriptPath": {
+            "type": "string",
+            "description": "Markdown 讨论副本输出路径；JSON 会写到同名 .json"
+          },
+          "outputDir": {
+            "type": "string",
+            "description": "未指定 transcriptPath 时的输出目录"
+          },
+          "transcriptionModel": {
+            "$ref": "#/properties/participants/items",
+            "description": "图片观察转述模型；未填时使用第一个 supportsVision 参与者"
+          },
+          "textProjectionModel": {
+            "$ref": "#/properties/participants/items",
+            "description": "纯文本参与者的专用转述模型；默认使用 codex/gpt-5.6-luna，reasoning=high、speed=fast 生成 only-text dossier"
+          },
+          "background": {
+            "type": "boolean",
+            "description": "后台模式：true=启动后立刻返回 taskId"
+          },
+          "taskId": {
+            "type": "string",
+            "description": "查询后台 sandbox_council 任务；若启动时传 ownerId，查询必须带同一个 ownerId"
+          },
+          "resume": {
+            "type": "boolean",
+            "description": "恢复模式：true 时从 resumeTaskId 指向的旧后台任务继续，创建新的后台 taskId"
+          },
+          "resumeTaskId": {
+            "type": "string",
+            "description": "要恢复的旧 sandbox_council 后台任务 ID；会读取旧 spec/checkpoint/transcript，不需要重新传 participants/moderator/input"
+          },
+          "waitSeconds": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 300,
+            "description": "查询后台任务前等待秒数"
+          },
+          "ownerId": {
+            "type": "string",
+            "description": "ownerId 任务归属 ID；后台启动和 taskId 查询必须保持一致；未传时优先使用当前 MCP session 身份"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "sandbox_agent",
+      "description": "外部API模型会话入口，与人工sandbox_agent CLI共用独立Agent Server。用户指定或任务确需外部模型时使用；普通辅助继续使用宿主原生子代理和工具。callerHost/callerConversationId显式标识外部主调用方，params.conversationId标识Agent会话。action为正式RPC方法，params按该方法schema填写，server.info返回实际已安装能力。创建须选temporary/ttl/archive，ttl须给时长。普通资料按当前账号权限读取，写入限批准根，危险动作交主调用方批准。内部子任务默认关闭，明确启用后最多一层，规则、模型、权限及预算由主调用方指定；内部模型禁止调用模型类MCP工具。写命令保留稳定clientCommandId；临时新建省略时由共同客户端取得服务端命令号，显式旧号沿原号查询。控制租约由共同客户端取得，接管须显式takeover。费用默认hard；只有新累计额度definition.amountMode=estimated与根budget.costMode=estimated同时显式时才按估计运行，单次实际费用可超过估计。estimated累计额度的未知费用保留原预留并阻止同额度新增预留和派发。未知结果先查原回执、执行及预算，停止自动重发。runs.cancel的acknowledgeUnknown=true仅在所属资源确认释放后结束本地等待，waitEnded=true时原结果和费用未知继续保留。命令、规则选择、保存与恢复示例见包内src/agent-cli/README.md。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "server.info",
+              "server.readBatch",
+              "server.claimControl",
+              "server.renewControl",
+              "server.releaseControl",
+              "server.getReceipt",
+              "server.readCommandResult",
+              "server.tools.list",
+              "server.tools.describe",
+              "server.shutdown",
+              "conversations.prepareTemporaryCreate",
+              "conversations.create",
+              "conversations.list",
+              "conversations.get",
+              "conversations.update",
+              "conversations.close",
+              "conversations.reopen",
+              "conversations.readHistory",
+              "conversations.export",
+              "conversations.context",
+              "conversations.countTokens",
+              "conversations.compact",
+              "conversations.cancelCompaction",
+              "conversations.restartCompaction",
+              "conversations.recoverCompaction",
+              "conversations.readArtifact",
+              "conversations.listArtifacts",
+              "runs.start",
+              "runs.startInteractive",
+              "usage.overview",
+              "runs.get",
+              "runs.observe",
+              "runs.list",
+              "runs.cancel",
+              "runs.interrupt",
+              "runs.resume",
+              "inputs.submit",
+              "inputs.list",
+              "inputs.update",
+              "inputs.remove",
+              "inputs.reorder",
+              "interactions.list",
+              "interactions.respond",
+              "events.read",
+              "events.ack",
+              "events.subscribe",
+              "events.unsubscribe",
+              "budgets.configureLimit",
+              "budgets.get",
+              "budgets.reconcileResponses",
+              "changes.list",
+              "changes.get",
+              "changes.preview",
+              "changes.commit",
+              "conversations.references.prepare",
+              "conversations.references.get",
+              "profiles.list",
+              "profiles.get",
+              "profiles.validate",
+              "profiles.put",
+              "profiles.remove",
+              "profiles.setSecret",
+              "profiles.rotateSecret",
+              "profiles.importSecret",
+              "models.list",
+              "models.get",
+              "models.refresh",
+              "models.declare",
+              "conversations.skills.list",
+              "conversations.skills.get",
+              "conversations.skills.load",
+              "conversations.skills.unload",
+              "conversations.rules.list",
+              "conversations.rules.get",
+              "conversations.rules.reload",
+              "server.settings.get",
+              "server.settings.put",
+              "conversations.search",
+              "conversations.previewRetention",
+              "conversations.setRetention",
+              "conversations.previewBranch",
+              "conversations.branch"
+            ],
+            "description": "正式Agent Server方法；与CLI使用同一协议"
+          },
+          "callerConversationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "外部主调用方的稳定宿主会话ID，与新Agent会话ID分开"
+          },
+          "callerHost": {
+            "type": "string",
+            "enum": [
+              "codex",
+              "antigravity",
+              "windsurf",
+              "claude-code",
+              "dsh",
+              "other"
+            ],
+            "description": "外部主调用方宿主"
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": {},
+            "default": {},
+            "description": "action的方法参数；写操作需要稳定clientCommandId，重试先查原回执"
+          }
+        },
+        "required": [
+          "action",
+          "callerConversationId",
+          "callerHost"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "sandbox_grok",
+      "description": "通过已有Progrok配置使用Grok，与sandbox_agent及CLI共用Agent Server、会话、工具循环、交互、取消、保存和费用账本。用户指定或任务确需外部模型时使用；普通辅助沿宿主原生工具。action/params使用正式RPC，callerHost/callerConversationId显式标识外部主调用方。仅创建、更新会话或runs.start可选profileId/modelId；未指定时优先沿用原会话，再选唯一Progrok配置及其默认模型，多配置须明确选择。runs.start须给有限budget及Grok供应商累计上限；本入口保持显式配置，不自动建预算、改estimated、重试、fallback或发模型探测。费用默认hard并要求完整计费上界；估计运行须显式新quota amountMode=estimated及根costMode=estimated，单笔实收可超过估计。max_tokens约束可见输出，estimated累计额度的未知费用按原账本停发。交互用interactions.list/respond，查询和取消沿原conversationId/runId/expectedRunEpoch，写操作保留稳定clientCommandId，未知结果先server.getReceipt。普通读取、批准根写入、危险动作批准和默认关闭的单层内部子任务沿用Agent规则。保存方式及acknowledgeUnknown结束等待的原结果、费用保留合同见包内src/agent-cli/README.md；内部Agent禁止调用模型类MCP工具。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "server.info",
+              "server.readBatch",
+              "server.claimControl",
+              "server.renewControl",
+              "server.releaseControl",
+              "server.getReceipt",
+              "server.readCommandResult",
+              "server.tools.list",
+              "server.tools.describe",
+              "server.shutdown",
+              "conversations.prepareTemporaryCreate",
+              "conversations.create",
+              "conversations.list",
+              "conversations.get",
+              "conversations.update",
+              "conversations.close",
+              "conversations.reopen",
+              "conversations.readHistory",
+              "conversations.export",
+              "conversations.context",
+              "conversations.countTokens",
+              "conversations.compact",
+              "conversations.cancelCompaction",
+              "conversations.restartCompaction",
+              "conversations.recoverCompaction",
+              "conversations.readArtifact",
+              "conversations.listArtifacts",
+              "runs.start",
+              "runs.startInteractive",
+              "usage.overview",
+              "runs.get",
+              "runs.observe",
+              "runs.list",
+              "runs.cancel",
+              "runs.interrupt",
+              "runs.resume",
+              "inputs.submit",
+              "inputs.list",
+              "inputs.update",
+              "inputs.remove",
+              "inputs.reorder",
+              "interactions.list",
+              "interactions.respond",
+              "events.read",
+              "events.ack",
+              "events.subscribe",
+              "events.unsubscribe",
+              "budgets.configureLimit",
+              "budgets.get",
+              "budgets.reconcileResponses",
+              "changes.list",
+              "changes.get",
+              "changes.preview",
+              "changes.commit",
+              "conversations.references.prepare",
+              "conversations.references.get",
+              "profiles.list",
+              "profiles.get",
+              "profiles.validate",
+              "profiles.put",
+              "profiles.remove",
+              "profiles.setSecret",
+              "profiles.rotateSecret",
+              "profiles.importSecret",
+              "models.list",
+              "models.get",
+              "models.refresh",
+              "models.declare",
+              "conversations.skills.list",
+              "conversations.skills.get",
+              "conversations.skills.load",
+              "conversations.skills.unload",
+              "conversations.rules.list",
+              "conversations.rules.get",
+              "conversations.rules.reload",
+              "server.settings.get",
+              "server.settings.put",
+              "conversations.search",
+              "conversations.previewRetention",
+              "conversations.setRetention",
+              "conversations.previewBranch",
+              "conversations.branch"
+            ],
+            "description": "正式Agent Server方法；与CLI使用同一协议"
+          },
+          "callerConversationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "外部主调用方的稳定宿主会话ID，与新Agent会话ID分开"
+          },
+          "callerHost": {
+            "type": "string",
+            "enum": [
+              "codex",
+              "antigravity",
+              "windsurf",
+              "claude-code",
+              "dsh",
+              "other"
+            ],
+            "description": "外部主调用方宿主"
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": {},
+            "default": {},
+            "description": "action的方法参数；写操作需要稳定clientCommandId，重试先查原回执"
+          },
+          "profileId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "已有protocol=progrok配置；未指定时只自动选择唯一的Progrok配置，不创建或修改全局配置"
+          },
+          "modelId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "创建、更新会话或启动任务时选模型；默认沿用原会话、配置默认模型，再用SANDBOX_PROGROK_MODEL或grok-4.5"
+          }
+        },
+        "required": [
+          "action",
+          "callerConversationId",
+          "callerHost"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    }
+  ],
+  "resources": [
+    {
+      "name": "guide",
+      "uri": "sandbox://guide",
+      "description": "MCP Sandbox 完整使用指南",
+      "mimeType": "text/plain"
+    }
+  ],
+  "guide": {
+    "contents": [
+      {
+        "uri": "sandbox://guide",
+        "mimeType": "text/plain",
+        "text": "# MCP Sandbox v2.0.0 使用指南\n\n（v2.0.0 升级为轻量原生 Rust 单二进制主核 + 按需零常驻冷桥架构，对外 10 工具协议、Schema、磁盘记录格式与 sandbox_agent CLI 100% 兼容，静态常驻内存压至 15MB 以内。）\n\n默认实时水位调度：实际物理/提交余量和Windows压力信号决定接纳，不再因1536MB预估记账或2048MB总观测线单独拒绝；显式24MB按24MB记账。已开始任务经过默认1秒启动观察窗口、被后续系统采样覆盖后退出预估扣账；新增观测增长继续保留到下一采样。小请求在黄色水位继续前进，红色水位、过期采样和恢复未完成仍暂停新执行。单进程树maxMemoryMB硬保护不变。错误正文与结构化结果同时解释有效请求、真实阻断和水位。SANDBOX_ADMISSION_MODE=fixed仅供显式选择旧额度模式。\n\n参数与判断：memoryRequestMB合法范围为16～maxMemoryMB，显式24MB不会提升；普通工具省略时取min(硬上限,max(64,ceil(硬上限/4)))，Codex使用其单独配置的默认请求。admission_timeout只证明启动前等待超时，先看admissionDecision.blockedBy：水位、过期/不完整采样、后台恢复和显式fixed额度是不同原因。按有效retryAfterMs最多重试一次，不为排队而盲目低报估计；memory/execution_timeout等已启动失败先核对副作用。\n\n局部限制：batch仍有本次maxParallel与maxTotalMemoryMB预算，Session仍有会话数和请求总额限制；它们不代表系统缺内存，实时水位模式没有移除这些可配置工具限制。短命令优先exec/batch，持久资源显式传ownerId，不清理他人会话。长任务采用后台taskId，Codex宿主按30～45秒短轮询，不超过60秒。当前会话可能缓存旧说明，实际版本以新连接的tools/list与sandbox://guide为准，不因刷新说明重启整个Codex。\n\n## 外部模型与 Sandbox Agent\n\n普通辅助工作继续使用宿主原生子代理和工具；用户指定或任务确需外部API模型时，使用sandbox_agent、sandbox_grok或Council API模式。人工CLI的npm bin名为sandbox_agent，与MCP共用独立Agent Server。此处说明源码接口，已安装能力由server.info和新连接tools/list核对。\n\nsandbox_agent显式传callerHost/callerConversationId/action/params，前两项为外部主调用方身份，params.conversationId为Agent会话。公共schema定义运行参数，action与正式RPC同名。sandbox_grok选择已有protocol=progrok配置，多配置时显式选profileId；创建、更新会话或runs.start可选modelId，查询、交互和取消沿原执行身份。\n\n普通资料按当前账号已有权限读取，写入限批准根及动作声明的路径，危险动作交主调用方批准。CLI新建默认归档，写入根默认当前工作目录，可重复--write-root。控制文件和凭据由可信核心保护，命令和共享工具遵守同一任务规则；可靠检测命中本机禁止动作时保留错误并暂停，交主调用方处理。\n\n内部子任务默认关闭，明确启用后最多一层，主调用方指定模型、推理强度、冻结规则、写入范围和预算。模型规则优先options.modelRulesRef，未提供时取API Profile的globalModelRulesRef；明确提供但无效时返回错误。内部模型禁止递归调用模型工具。\n\n先查看脱敏profile与精确model目录，模型和推理强度分别按实际参数声明选择。执行需要有限根预算及供应商跨任务累计上限；Council的provider=api选择已有profileId/model/params/budget，只讨论准备好的材料并关闭执行工具。\n\n费用默认hard，旧累计额度省略amountMode时保持原定义和回执。只有新累计额度definition.amountMode=estimated与本次根budget.costMode=estimated同时显式时才按估计运行；单次实际费用可能超过估计，完整入账并按累计阈值停止新增。在estimated累计额度下，费用未知或未结算时，原预留保留，其它根任务也停止新增预留和派发。CLI用budget configure-limit --amount-mode estimated设置新额度；已有额度ID切换模式须另建ID。Progrok的max_tokens约束可见输出，完整计费上界缺失时hard会在发送前返回具体缺项。\n\n断连或结果未知时沿原clientCommandId、conversationId、runId、expectedRunEpoch及预算查回，停止自动重发收费动作。原outcome_unknown执行的本地工作和所属资源确认释放后，主调用方可显式runs.cancel(acknowledgeUnknown=true)结束本地等待。waitEnded=true时CLI仍返回7，原结果、副作用与费用未知状态及预留继续保留；旧error回执保持，新确认使用独立稳定命令号，新任务另行明确提交。\n\n保存方式为temporary、ttl（显式时长）与archive。保存策略变更先预览再确认，普通权限更新按当前版本及空闲资源检查执行。BPC（后台渐进压缩）依次取会话压缩模型、API全局压缩模型、当前任务模型，未另配时沿用当前模型。完整原文、图片及原生响应引用在所选保存生命周期内保留，用history和artifact命令查回原件。\n\n完整命令、字段和恢复示例见[CLI使用说明](src/agent-cli/README.md)。目标终端IME、字体与实体操作链，以及各真实供应商的模型能力，按对应版本与实际环境分别验收。\n\n## 核心优势（vs run_command）\n| 功能 | run_command | sandbox |\n|------|-----------|---------|\n| 执行代码 | 需写临时文件 | 直接传 code 字符串 |\n| 超时处理 | 可能卡死 | 硬超时自动杀进程树 |\n| 内存保护 | 无 | 自动监控+超限杀 |\n| 输出管理 | 全量返回 | 截断/tail/head/silent |\n| 大输出 | 爆上下文 | 自动写临时文件 |\n| 多任务 | 逐个调用 | batch 一次并行 |\n| 有状态 | 无 | REPL 会话 |\n| 失败原因 | 不清晰 | killed + killReason |\n\n## 快速上手\n\n### 执行代码（最常用）\nsandbox_exec(code=\"print('hello')\")\nsandbox_exec(code=\"console.log(1+1)\", language=\"node\")\n\n### 执行系统命令\nsandbox_exec(command=\"pip install pandas\")\nsandbox_exec(command=\"npm run build\", cwd=\"/path/to/project\")\nsandbox_exec(command=\"dir /b *.ts\", language=\"cmd\")  # 显式指定cmd\n\n⚠️ command 模式智能 Shell 派发（v1.6）:\n- 含 && 或 || 的命令 → 自动用 cmd.exe（PS 5.1 不支持这些操作符）\n- cd/pushd path && cmd → 自动拆分为 cwd + command\n- 显式 language: cmd/bash/powershell → 用对应 shell\n- 普通命令 → PowerShell（UTF-8 兼容好）\n不再需要担心 PowerShell && 兼容问题！\n\n### 持久 REPL 会话\nsandbox_session(action=\"start\") → 得到 sessionId\nsandbox_session(sessionId=\"py-001\", code=\"x = 42\")\nsandbox_session(sessionId=\"py-001\", code=\"print(x)\")  # 输出 42\n\n### 并行执行\nsandbox_batch(tasks=[\n  {code: \"print(1+1)\"},\n  {code: \"console.log(2+2)\", language: \"node\"},\n  {command: \"echo hello\"}\n])\n\n## 工具详细参数\n\n### sandbox_exec — 执行代码/命令\n| 参数 | 默认 | 说明 |\n|------|------|------|\n| code | - | 代码字符串（和 command 二选一） |\n| command | - | 系统命令（和 code 二选一） |\n| language | python | python/node/powershell/cmd/bash(需GitBash) |\n| cwd | 当前目录 | 工作目录 |\n| env | - | conda:名称 / venv:路径 |\n| timeout | 30000 | 命令执行超时(ms)，0 表示不主动限制 |\n| maxMemoryMB | 256 | 进程树提交内存硬上限(MB)，服务端默认允许最高4096；Windows 在命令恢复运行前挂入 Job Object |\n| maxOutput | 自动 | 调用方希望的内联字符预算；元数据预留另计，不填时由 100K 估算 token、2000 行和 1MiB 响应线共同决定 |\n| outputMode | full | full/tail/head/silent |\n| tailLines | 20 | tail/head 取多少行 |\n| maxLines | - | 调用方希望的内联行数预算；超过时返回头尾预览并保留完整 artifact |\n| gpu | false | 允许GPU（设置CUDA_VISIBLE_DEVICES） |\n\n### sandbox_session — 持久 REPL\n| action | 说明 |\n|------|------|\n| start | 创建会话（返回 sessionId） |\n| exec | 执行代码（需 sessionId + code） |\n| status | 查看会话内存/运行时间 |\n| close | 关闭会话 |\n| list | 列出所有活跃会话 |\n默认最多 5 个会话、单会话 256MB、合计预留 1536MB、空闲 5 分钟自动关闭，均可通过 SANDBOX_SESSION_* 环境变量调整；支持 ownerId，未传按 global 兼容，同一 session 的并发 exec 会串行排队\n\n### sandbox_batch — 并行执行\n- tasks: 最多20个，每个含独立的 code/command/timeout/maxMemoryMB\n- parallel: true(默认)/false\n- maxParallel: 默认3\n每个任务独立计时、独立超时、独立内存限制，某任务失败不影响其他\n\n### sandbox_status — 系统状态\n- overview: CPU/RAM/VRAM + 资源调度 + 单任务内存配置 + 事件循环延迟 + 后台任务 + 活跃会话 + 临时文件 + 输出 artifact 数量与 payload\n- envs: Python/Node/conda/bash/CUDA 环境列表\n- gpu: GPU/CUDA/DirectML 详情\n- gc: 清理过期临时文件与过期输出 artifact，并报告清理、保留和无效数量\n\n## 返回值关键字段\n| 字段 | 含义 |\n|------|------|\n| exitCode | 退出码（0=成功） |\n| elapsed | 执行耗时 |\n| killed | 是否被强制杀 |\n| killReason | timeout/memory/vram/crash |\n| peakMemoryMB | 内存峰值（短进程<200ms可能为0） |\n| truncated | 输出是否被截断 |\n| tempFile | 保留 artifact 时的 manifest 路径；普通 inline 为 null |\n\n## 使用技巧\n1. **sandbox 可替代 run_command**：sandbox_exec(command=...) 可执行所有非交互式命令，自动继承 PowerShell 环境，且有超时保护、内存限制、输出截断。解决了 Antigravity 中 run_command 的输出检测不到问题\n2. 需要装包后立即用：用 sandbox_session 保持环境\n3. 同时装多个依赖：用 sandbox_batch 并行\n4. 大量输出：设 outputMode=\"tail\" + tailLines=10\n5. 只关心成功/失败：设 outputMode=\"silent\"\n6. 编码安全：自动设置 PYTHONIOENCODING=utf-8，中文/emoji 无忧\n7. 调用 Codex CLI：用 sandbox_codex，支持后台模式不阻塞\n8. **输出去重**：连续重复的 stderr/stdout 块自动折叠为 [× N 重复]，节省上下文\n9. **行数限制**：设 maxLines=30 控制输出行数，超过时保留头尾、折叠中间\n10. **外部命令（pip/git/npm 等）**：如遇 PS NativeCommandError，设 language=\"cmd\" 可避免\n11. **PowerShell 兼容性**：PS 5.x 不支持 &&（用 ; 替代），& 需转义或设 language=\"cmd\"\n\n## sandbox_codex — Codex CLI 专用调用\n\n调用 Codex CLI 执行审核/生成/重构等长时间任务。\n\n**核心优势**：\n- 后台模式（background=true）：启动后立刻返回 taskId，不阻塞\n- 自动处理 --dangerously-bypass-approvals-and-sandbox\n- 自动检查报告文件生成状态\n- stderr 智能过滤（去除 MCP 调试日志）\n- 上下文保护（有报告文件时压缩 stdout）\n- 进程树自动清理，无孤儿残留\n\n**同步模式**（短任务/向后兼容）：\nsandbox_codex(prompt=\"简单任务\", outputFile=\"报告.md\")\n\n**后台模式**（推荐，长任务不阻塞）：\nsandbox_codex(prompt=\"请阅读 任务.md 并执行\", outputFile=\"报告.md\", background=true)\n→ 返回 taskId，然后：\nsandbox_codex(action=\"check\", taskId=\"codex-001\", waitSeconds=45)  — 等待最多45秒后查看（Codex宿主短轮询）\nsandbox_codex(action=\"kill\",  taskId=\"codex-001\")  — 终止任务\n⚠️ action=\"wait\" 会阻塞MCP直到完成，仅限短任务/调试\n\n**参数说明**：\n| 参数 | 默认值 | 说明 |\n|------|--------|------|\n| prompt | (启动时必须) | 任务提示词 |\n| outputFile | 无 | 报告输出路径 |\n| background | false | 后台模式，立刻返回 taskId |\n| action | 无 | check（推荐）/wait（⚠️阻塞）/kill |\n| taskId | 无 | 后台任务 ID（action 时必须） |\n| **waitSeconds** | 无 | **check前等待秒数（1-300），Codex宿主建议30～45秒，不超过60秒** |\n| cwd | 当前目录 | 工作目录 |\n| timeout | 0(无超时) | Codex 子进程执行超时(ms)，不再限制为 30 分钟 |\n| model | 无 | 指定模型（-m 参数），不传使用默认 |\n| configOverrides | 无 | -c 配置覆盖 |\n| maxOutput | 1MiB | MCP 内联展示预算；普通小输出直接返回且不保留 artifact，超预算或中断恢复才保留完整 artifact |\n| image | 无 | 图片文件路径（-i），让 Codex 看截图 |\n| json | false | JSONL 事件流输出（--json） |\n| outputSchema | 无 | JSON Schema 文件路径，约束输出格式 |\n| enableFeatures | 无 | 启用 feature flags |\n| disableFeatures | 无 | 禁用 feature flags |\n| review | false | 启用 exec review 代码审查模式 |\n| uncommitted | false | review: 审查未提交变更 |\n| base | 无 | review: 对比 base 分支 |\n| commit | 无 | review: 审查特定 commit |\n| title | 无 | review: 审查标题 |\n\n## sandbox_launch — 长任务脱离执行\n\n适合模型训练、大规模数据处理等需要数小时~数天的任务。\n进程完全独立于 MCP，关闭 IDE、换对话、MCP 重启都不影响。\n\n**启动**：\nsandbox_launch(command=\"python train.py --epochs 100\", cwd=\"D:/Projects/MyModel\")\n→ 返回 taskId + PID + 日志路径\n\n**查看进度**（配合 waitSeconds 避免频繁轮询）：\nsandbox_launch(action=\"status\", taskId=\"launch-001\", tailLines=5, waitSeconds=45)\n→ 等 60s 后返回日志尾部（任务完成时提前返回）\n\n**其他操作**：\nsandbox_launch(action=\"kill\", taskId=\"launch-001\")  — 终止\nsandbox_launch(action=\"list\")  — 列出所有任务\nsandbox_launch(action=\"clean\")  — 清理已完成任务\n\n**参数说明**：\n| 参数 | 默认值 | 说明 |\n|------|--------|------|\n| command | (启动时必须) | 要执行的命令 |\n| cwd | 当前目录 | 工作目录 |\n| logDir | sandbox-data/launches/ | 日志存放目录 |\n| action | 无 | status/kill/list/clean |\n| taskId | 无 | 任务 ID（status/kill 时使用） |\n| tailLines | 10 | status 显示日志尾部行数 |\n| waitSeconds | 无 | status 前等待秒数（1-300） |\n\n**与 sandbox_codex 的区别**：\n| | sandbox_codex | sandbox_launch |\n|--|---------------|----------------|\n| 适用 | Codex CLI（≤30min） | 任意长任务（无限制） |\n| 进程归属 | MCP 子进程 | OS 独立进程 |\n| 注册表 | 内存态（MCP 重启丢失） | 磁盘 JSON（持久化） |\n| 输出 | 内存缓冲 | 日志文件 |\n\n## 进程生命周期（v1.5+）\n\nMCP 进程与父 LS 进程绑定（ppid），与窗口同生共死：\n- **不再有超时自杀**：只要窗口开着，sandbox 就永远不会自行退出\n- **窗口关闭时自动清理**：30s 内检测到父 LS 消失，自动 cleanup + exit\n- 双保险：stdin 管道断裂（秒级）+ ppid 轮询检测（30s 兜底）\n- launch 任务不受影响：进程独立于 MCP，窗口重启后可用 list 找回\n- Codex HTTP broker 环境下由共享 broker 管理后端生命周期，不按“同工具新实例杀旧实例”清理\n- sandbox_launch 是显式长期资源；status/kill/clean 支持 ownerId，并用 exit marker + PID 创建时间/命令特征避免 PID 复用误杀\n\n## smart_search — 智能代码搜索（v1.7+）\n\n⚠️ **禁止使用 IDE 内置的 grep_search!** 所有代码搜索必须使用 smart_search。\n\n三模式：\n- **exact**: ripgrep 精确匹配（支持正则、上下文行、文件过滤）\n- **fuzzy**: tree-sitter AST 符号 + fuse.js 模糊搜索\n- **smart**: 语义搜索（Antigravity LS / Codex 双链路）\n\n| 参数 | 默认 | 说明 |\n|------|------|------|\n| query | (必须) | 搜索内容 |\n| mode | (必须) | exact/fuzzy/smart |\n| searchPath | (必须) | 搜索根目录 |\n| includes | - | 文件类型过滤 [\"*.ts\"] |\n| excludes | - | 排除目录/文件 |\n| maxResults | 50 | 最大结果数 |\n| caseSensitive | false | exact: 大小写敏感 |\n| isRegex | false | exact: 正则模式 |\n| matchPerLine | true | exact: 行级/文件级 |\n| context | 2 | exact: 上下文行数 |\n| files | - | smart: 指定文件+范围 |\n| modelChain | auto | smart: 模型链路，auto/grok/antigravity/codex/claude-code/cc；未填回退到 chain |\n| chain | auto | 兼容旧参数：smart 模型链路，modelChain 未填时使用 |\n| background | smart默认true | smart 单查询默认后台，先返回 taskId；设 false 可强制前台 |\n| taskId | - | 查询后台 smart_search 任务 |\n| waitSeconds | 0 | 查询后台任务时等待秒数 |\n| ownerId | global | 后台任务归属 ID |\n| **queries** | - | **批量查询数组，内部并行（v1.8+）** |\n\n说明：\n- exact / fuzzy 完全不受 modelChain/chain 参数影响，行为保持不变\n- modelChain=auto：按 Grok → Antigravity → Codex 自动选择；Grok 通过本机 progrok OpenAI-compatible API（默认 http://127.0.0.1:18645）调用；不会自动调用 Claude Code CLI，避免静默消耗额度\n- modelChain=grok：强制走 progrok API；不可用时直接报错，不静默降级。SANDBOX_PROGROK_AUTOSTART=1 才会尝试自动启动 proxy；SANDBOX_PROGROK_PATCH=1 才会写入 progrok ProxyAgent patch\n- smart_search 的 Grok 三阶段默认传 reasoning_effort=low；可用 SANDBOX_PROGROK_REASONING_EFFORT / SANDBOX_SMART_GROK_REASONING_EFFORT 覆盖。progrok 超时、截断、429、5xx 时会在 Grok 桥内用 fallback 模型重试一次，默认 grok-4.20-non-reasoning，可用 SANDBOX_PROGROK_FALLBACK_MODEL / SANDBOX_SMART_GROK_FALLBACK_MODEL 覆盖；max_tokens 保持 4096\n- progrok 可用性探测默认 8s、瞬态失败重试 1 次，且响应必须包含 ok 才算可用；可用 SANDBOX_PROGROK_PROBE_TIMEOUT_MS / SANDBOX_PROGROK_PROBE_RETRIES 覆盖，避免 Clash/progrok 短暂波动时过早降级到 Codex\n- modelChain=antigravity：强制走 Antigravity LS；未发现可连接 LS 时直接报错\n- modelChain=codex：强制走 Codex CLI bridge；未发现 codex 时直接报错。短同步模型桥默认用 gpt-5.5 low + fast，并在超时、429/5xx、连接中断、空输出等可重试错误时按同 provider fallback 链降级到 gpt-5.4 low / gpt-5.4-mini low\n- modelChain=claude-code/cc：显式走本地 Claude Code CLI；未发现 claude 时直接报错。默认有小额预算保护，适合作为人工确认后的末端 fallback 或 CC 兼容验证\n- Windsurf/WSF 只是 MCP 客户端与对话数据来源，不提供 sandbox 模型链路；modelChain=windsurf 不在 schema 中，应被拒绝\n- modelChain 未填写时使用 chain，两者都未填写时使用 auto；chain 仅作为模型链路兼容参数保留，不代表数据链路，也不会引入 dataChain\n- 大目录或长文件的 smart 单查询默认 background=true；调用方会先拿 taskId，再用 smart_search(taskId=\"...\", waitSeconds=30-45) 轮询\n- smart_search 后台任务带 deadline/timedOut，默认 15 分钟超时标记 error；任务状态会写入 sandbox-data/bg-tasks，后端重启后仍可用 taskId 查询，仍在 running 的旧任务会标记为 interrupted\n- smart 自动定位默认最多分析 12 个 SearchUnit，可用 maxResults 或 SANDBOX_SMART_DEFAULT_MAX_RESULTS 覆盖；索引阶段先走模型 JSON 索引，失败后拆段 retry，再退化到本地 fuzzy；候选较多时，broad 阶段会跳过完全没有本地证据的 unit，并通过 SANDBOX_SMART_LOCAL_EVIDENCE_EXPLORATION_UNITS 保留少量探索名额；deep 阶段默认最多深挖 8 个 yes/maybe unit，可用 SANDBOX_SMART_DEEP_MAX_UNITS 覆盖\n- files[].range 支持 \"620-650\" 与 \"#620-650\" 两种写法；无法识别的 range 会回退全文传给模型\n- 批量搜索时，顶层 modelChain 可作为默认值，queries[i].modelChain 可单独覆盖；未填时按 chain 兼容规则回退\n\n**批量搜索**（解决 MCP 串行瓶颈）：\n顶层 mode/searchPath 为默认值，queries 中可单独覆盖：\nsmart_search(mode=\"exact\", searchPath=\"src/\", queries=[\n  {query: \"handleRequest\"},\n  {query: \"parseConfig\"},\n  {query: \"UserService\", mode: \"fuzzy\"},\n  {query: \"鉴权逻辑在哪里\", mode: \"smart\", modelChain: \"codex\"}\n])\nexact/fuzzy 最大并发 5，smart 限并发 2\n\n## sandbox_council — 多模型审议（v1.9+）\n\n用于红蓝黑队讨论、设计审议、做题后审议、实验结果复盘和 Guard 式检查。\n\n核心约束:\n- participants 只能发言，不能直接调用工具\n- moderator 主持模型决定继续、调用工具、点名补充或 TERMINATE\n- Antigravity provider 只走 GetModelResponse，不使用 Cascade\n- 本机服务或凭据可用时，推荐常用链路是 antigravityCli（本地 Antigravity CLI / agy，Gemini 系列）或 grok（本机 progrok，默认 grok-4.5）；这不保证外部容量、登录态或本机服务始终可用\n- 支持 background/taskId/waitSeconds/ownerId，长讨论建议后台运行；任务未完成时会返回当前讨论进度。启动时使用了 ownerId，后续 taskId 查询必须传同一个 ownerId，避免误以为任务丢失而重复启动\n- 支持 resume/resumeTaskId：interrupted 的 council 后台任务会读取 checkpoint 断点继续；上一轮未完整提交时会重试该轮，已完成轮次不会重复\n- 完整副本同时写 Markdown + JSON\n- 每个 council run 使用稳定 council-artifacts/<runId>/ 根目录和 manifest.json；显式 transcriptPath/outputDir 只登记为外部引用，不由 council GC 删除\n- sandbox-data/temp/council-tasks/<taskId>/ 只保存后台状态、checkpoint 和 resume transcript 快照，核心文件包括 spec/progress/done，用于查询、恢复和结束状态，不是完整 artifact 根目录\n- 服务启动时自动先执行托管产物的 apply GC（includeLegacy=false），再按 15 天清理过期 council task；legacy 迁移不会自动执行，仍需人工调用 sandbox_status(action=\"gc\", gcScope=\"council\", gcMode=\"apply\")\n- sandbox_status 的 council GC 支持 dryRun/apply/restore/purge；TTL 默认 14 天且最小 7 天，只处理终态 run 组，每次最多 100 个，并保护 dependsOn、running、文件名恰为 .preserve 的标记文件与损坏 manifest；legacy apply 会把旧产物逐文件隔离到 council-quarantine/<quarantineId>/，可用 restore 复原或 purge 清除\n\n常用参数:\n| 参数 | 说明 |\n|------|------|\n| participants | 参与模型数组：id/role/provider/model/params/supportsVision |\n| moderator | 主持模型配置对象，必须包含 id/role/provider；不能写成 \"gpt-5.4\" 字符串 |\n| input | 审议输入文本 |\n| files | 背景文件，可带 range；纯文本直接抽取。PDF/Word/Excel/EPUB/PPTX 默认由 Antigravity CLI (agy) 索引后再走本地结构化解析；PPTX 硬隔离，永不进入 Codex。PDF/Word/Excel/EPUB 仅在 SANDBOX_COUNCIL_STRUCTURED_CODEX_FALLBACK=1 时才允许 Codex 作为最后兜底，视频与未知二进制可在 agy 失败后由 Codex CLI 尝试。索引产物统一写入 sandbox-data/temp/council-indexes 临时目录 |\n| images | 图片路径；supportsVision=true 的模型可直接接收，纯文本模型会额外收到 only-text 转述 |\n| contextMode | none/summary/full/manual |\n| manualContext | 手动附加上下文 |\n| largeInput | 大输入分块索引配置；input/manualContext/超长纯文本或 CSV 文件超过阈值时写入临时 source/checkpoint/index 文件，按真实字符切 chunk 并保留 overlap |\n| modelTimeoutMs/pressureModelTimeoutMs | 正式模型调用超时；普通任务默认 120s，压力输入默认 600s；单模型可用 params.timeoutMs 覆盖 |\n| roles | 角色补充说明 |\n| transcriptionModel | 图片观察转述模型 |\n| textProjectionModel | 纯文本参与者的专用转述模型，默认 codex/gpt-5.6-luna（reasoning=high、speed=fast） |\n| background/taskId/waitSeconds/ownerId | 后台任务与归属查询；taskId 查询需复用启动时的 ownerId |\n| mode | red_blue_black/design/review/guard_check/custom |\n| tools | webSearch/webFetchText/simpleScript 开关 |\n| maxRounds | 最大讨论轮数，默认 4 |\n| maxToolCalls | 最大工具调用次数，默认 6 |\n| transcriptPath/outputDir | 讨论副本落盘位置 |\n\nProvider:\n- antigravity: GetModelResponse 文本链路；model 可传 M132/M20/M18/M16/M36/flash/pro-high/sonnet/opus 等别名，也可传 MODEL_* 编码\n- codex: Codex CLI bridge\n- grok: 本机 progrok OpenAI-compatible API；默认模型 grok-4.5，supportsVision=true 时支持 image_url 输入\n- claudeCode: 本地 Claude Code CLI，显式 provider；默认小额预算，transcript/JSON 会记录 sessionId、实际模型、耗时、预算消耗和临时 stdout/stderr 路径\n- Windsurf/WSF 不提供 council provider；需要在 WSF 中使用本工具时，请通过 broker 调用现有 provider，不要传 provider=\"windsurf\"\n- openai: Responses API，支持 vision 输入\n- anthropic: Messages API，支持 vision 输入\n- gemini: generateContent，支持 vision 输入\n- antigravityCli: 本地 Antigravity CLI (agy) 的主名称，支持作为 council 参与者/主持人；supportsVision=true 时直接处理图片路径，响应写入 sandbox-data/temp/council-model-calls 临时文件后由宿主校验读取。geminiCli 是一个版本周期的弃用别名，调用同一 agy 实现\n- customOpenAICompatible: OpenAI-compatible chat/completions\n  - 通过 params.baseUrl 指向 /v1；本地代理建议用 params.body.max_tokens 明确控制输出长度\n- agy 代理只注入 agy 子进程环境，不修改宿主环境、注册表、任务计划或登录态。SANDBOX_COUNCIL_ANTIGRAVITY_CLI_PROXY_MODE 支持 off/inherit/system/auto，默认 auto：off 清除子进程代理变量并直连，inherit 只继承已有环境，system 只读 Windows 固定代理，auto 按 HTTP/HTTPS 分协议依次使用专用 SANDBOX_COUNCIL_ANTIGRAVITY_CLI_HTTP_PROXY/HTTPS_PROXY、已有 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY（含小写）、无 PAC 时的 Windows 固定代理，最后直连；NO_PROXY 与 ProxyOverride 合并去重，PAC 不转换为 HTTP_PROXY，代理地址和凭据不写入日志\n- agy provider 调用与文件索引共用跨 worker 的全局租约池，默认硬上限为 2；单次 params.concurrency 不能绕过该上限，租约等待可被 AbortSignal 中止，只有确认租约过期且 PID 不存在或进程启动标识不匹配时才回收，身份无法确认时保守保留并报告\n- params.fallbackModels: 同 provider 降级链。主模型按 params.retries 重试仍失败，且错误属于超时、429、5xx、空输出、连接中断这类临时问题时，按顺序尝试备用模型；API key 缺失、参数错误、安全拦截、输出截断等不会自动降级\n- Antigravity/OpenAI/Anthropic/Gemini/custom provider 的 fallbackModels 必须显式写在对应 participant/moderator 的 params 里；不会因为 model 写了 sonnet/opus 就自动选择备用模型。Antigravity Claude/Sonnet/Opus 不稳定时可传 \"params\": {\"retries\": 1, \"fallbackModels\": [\"M132\", \"M20\", \"M18\", \"M16\", \"M36\"]}，否则只重试当前模型。复杂推理/Guard/审议类任务可显式指定 M16 或把 M16 放到自定义 fallback 前段\n- Codex provider 未显式传 fallbackModels 时默认按 gpt-5.4 high → medium → low → gpt-5.4-mini medium → low 降级，并跳过当前已使用档位；可用 SANDBOX_COUNCIL_CODEX_DEFAULT_FALLBACKS=0 关闭\n- Grok provider 默认不臆造备用模型；只有显式 params.fallbackModels 或 SANDBOX_COUNCIL_GROK_MODEL_CHAIN 才启用同 provider 降级。默认同源并发 2，可用 SANDBOX_COUNCIL_GROK_CONCURRENCY 覆盖\n- Claude Code provider 不进入 auto 或 Codex 默认 fallback；只有显式 provider=\"claudeCode\" 才会调用，可用 params.maxBudgetUsd/sessionId/permissionMode/timeoutMs/allowedTools/disallowedTools 控制\n- Antigravity CLI provider 未显式传 fallbackModels 时默认按 Gemini 3.1 Pro (High) → Gemini 3.5 Flash (High) → Gemini 3.1 Pro (Low) → Gemini 3.5 Flash (Medium) 降级；可用 SANDBOX_COUNCIL_ANTIGRAVITY_CLI_DEFAULT_FALLBACKS=0 关闭。命令默认是 agy，可用 params.command/params.cli 或 SANDBOX_COUNCIL_ANTIGRAVITY_CLI_COMMAND 覆盖。SANDBOX_COUNCIL_ANTIGRAVITY_CLI_MODEL、_MODEL_CHAIN、_DEFAULT_FALLBACKS、_COMMAND、_TEMP_DIR、_CONCURRENCY、_MAX_BYTES 和 SANDBOX_COUNCIL_ANTIGRAVITY_INDEX_MODELS 为新名称，旧 SANDBOX_COUNCIL_GEMINI_CLI_* 与 SANDBOX_COUNCIL_GEMINI_INDEX_MODELS 兼容一个版本周期且新名称优先。超时或中止会回收 PowerShell 与 agy 进程树\n- antigravityCli 的认证/命令缺失/路径拒绝等 terminal failure 会停止 agy 模型重试：PDF/Word/Excel/EPUB 进入本地 Python fallback，PPTX 也进入 Python fallback 且永远不进 Codex，视频与未知二进制可按既有链路尝试 Codex；capacity、timeout、瞬态错误和空产物只按既有同 provider/同 agy 链重试或降级，provider fallback 不跨 provider\n- moderator 调用失败时会先走 provider fallback；如果所有主持模型仍失败，会用规则兜底汇总已返回的参与者意见，并标明未经过主持模型二次综合\n- CLI 文件索引：Antigravity CLI (agy) 和 Codex CLI 都必须把完整索引写入临时 Markdown，stdout/stderr 只保留短状态；宿主校验临时文件存在、大小上限和 <<<COUNCIL_INDEX>>> 标记。agy 优先当前目录的默认模型，再按可用目录形成去重备用链，可用 SANDBOX_COUNCIL_ANTIGRAVITY_INDEX_MODELS 覆盖，旧环境变量继续兼容。PPTX 始终禁止进入 Codex；PDF/Word/Excel/EPUB 默认也不进入，仅 SANDBOX_COUNCIL_STRUCTURED_CODEX_FALLBACK=1 才允许作为最后兜底\n- 大输入处理：默认超过 60000 真实字符的 input、manualContext、纯文本文件或 CSV 文件会写入 sandbox-data/temp/council-large-inputs；source 原文、checkpoint JSON 和 LargeInputIndex Markdown 都落临时文件，注入模型的只是索引摘录和路径。默认 chunkSize=24000、overlap=1200，可用 largeInput 或 SANDBOX_COUNCIL_LARGE_INPUT_* 环境变量覆盖\n- 压力输入超时：当存在 large_input_index、agentic_index、structured_extract、promoted_image 或 images 时，正式模型调用默认从 120s 放宽到 600s；可用 pressureModelTimeoutMs / SANDBOX_COUNCIL_PRESSURE_MODEL_TIMEOUT_MS 覆盖，单模型可用 params.timeoutMs 覆盖；后台任务默认 deadline 为 45 分钟\n- 前台调用沿链路传递同一 AbortSignal；后台 worker 根据 deadline 创建本地取消控制器，先中止并写入 interrupted，等待清理宽限期后仍存活才由父进程或状态查询强制结束整个 worker 进程树。系统不检查桌面进程名，也不注册桌面自启\n\n最小示例:\n```json\n{\n  \"mode\": \"design\",\n  \"input\": \"讨论这个方案的风险和下一步\",\n  \"participants\": [\n    {\"id\":\"red\",\"role\":\"红队，找漏洞\",\"provider\":\"codex\",\"model\":\"gpt-5.4\"},\n    {\"id\":\"blue\",\"role\":\"蓝队，给建设性方案\",\"provider\":\"antigravity\",\"model\":\"default\"}\n  ],\n  \"moderator\": {\"id\":\"moderator\",\"role\":\"主持人\",\"provider\":\"codex\",\"model\":\"gpt-5.4\"},\n  \"maxRounds\": 4,\n  \"background\": true,\n  \"ownerId\": \"example-owner\"\n}\n```\n\n后台查询时请复用启动返回的 ownerId：\n```json\n{\n  \"taskId\": \"council-xxx\",\n  \"ownerId\": \"example-owner\",\n  \"waitSeconds\": 45\n}\n```\n如果 council 已经在后台运行，主线程可继续做不重叠的本地检查、读文件、构建或整理证据；不要因为查询漏带 ownerId 就重新启动同一场审议。\n\n常见错误:\n- ❌ \"moderator\": \"gpt-5.4\"\n- ✅ \"moderator\": {\"id\":\"moderator\",\"role\":\"主持人\",\"provider\":\"codex\",\"model\":\"gpt-5.4\"}\n\nAntigravity 常用别名:\n- 新版从当前 LS 目录解析 ID、标签及 MODEL_*，不固定绑定 M 编号；旧版 LS 保留原协议和旧别名\n- 空值/default/auto/fast/ag-fast -> 现代目录按 Hydrogen XHigh → Hydrogen High → Carbon High，同档版本从新到旧；无 Hydrogen/Carbon 的旧目录保留 Flash 默认及备用档\n- flash/gemini-flash -> 当前目录的 Flash High，显式模型和档位保持指定语义\n- pro/pro-high/gemini-pro/strong/reasoning -> 优先 Carbon High，其次目录中的 Pro、Argon High\n- carbon/hydrogen/argon 及 -high/-xhigh -> 对应系列和档位，显式档位缺失时返回不可用\n- sonnet/claude-sonnet/opus/claude-opus -> 当前目录中的对应 Claude 模型\n- Council 默认备用链按当前可用目录生成；显式备用链和新旧环境变量保持原优先级，未知受理时停止重发\n- 请求 model/lsModel 优先于加载时固定的 SANDBOX_LS_MODEL；自动候选仅在完整明确的拒绝后继续，认证、额度和结果未知时停止\n\n- 若存在 only-text 模型且输入里带 files/images，系统会先用 codex 链路生成纯文本专用转述；支持视觉输入的模型仍直接接收原图\n- webSearch: 默认优先走 Exa MCP；Exa 失败或无结果时降级到 360/Bing HTML fallback，并在结果中带降级说明。DuckDuckGo 默认跳过，可用 duckDuckGo=true 强制尝试\n- v1.12.1 说明防呆：schema 与文档明确 moderator 必须是对象，并给出最小 JSON 示例；传字符串会得到更明确的错误提示\n- v1.12.2 后台查询防呆：background 启动返回带 ownerId 的 taskId 查询示例；schema、README 和 Resource guide 明确查询必须复用同一个 ownerId，避免重复启动\n- v1.12.3 provider fallback：params.fallbackModels 支持同 provider 备用模型链，例如 Claude Opus → Sonnet、Gemini Pro high → Pro low / Flash；fallback 可用字符串模型名或 {model, params, supportsVision} 对象\n- v1.12.4 Codex 默认 fallback：未显式传 fallbackModels 时，Codex provider 会先降低 gpt-5.4 reasoning 档位，再切到 gpt-5.4-mini；主持模型全部失败时启用规则兜底汇总\n- v1.12.5 CLI 文件索引稳定性：复杂文件索引改为临时文件产物协议，Gemini/Codex CLI 有独立 retry/fallback 链；本地结构化兜底产物也统一落到 sandbox-data/temp/council-indexes\n- v1.12.6 Gemini CLI provider：新增 provider=geminiCli，让本地 Gemini CLI 像 Codex provider 一样参与 council；响应落到 sandbox-data/temp/council-model-calls 临时文件并保留默认 fallback 链\n- v1.12.7 大输入分块索引：input/manualContext/超长纯文本与 CSV 文件会写入 sandbox-data/temp/council-large-inputs，生成 source/checkpoint/index 临时产物，并用真实字符 overlap 保持 chunk 边界连续\n- v1.12.8 压力输入长超时：检测到大输入索引、复杂文件索引或图片时，正式模型调用自动使用 pressureModelTimeoutMs（默认 600s），后台任务默认 deadline 放宽到 45 分钟，并支持单模型 params.timeoutMs 覆盖\n- v1.12.10 council 后台 worker cwd 修复：后台完成标记不再写入 dist/council/sandbox-data 错误目录；查询旧错位任务时会自动回收 legacy done/progress，避免误报 worker 已退出\n- v1.12.11 Antigravity stdio 父进程 cwd 修复：council 后台 task 根目录固定到 mcp-sandbox/sandbox-data/temp/council-tasks，并从旧 process.cwd() 与 dist/council legacy 目录回收 spec/progress/done\n- v1.12.12 council 复杂文件索引卡住观感修复：Gemini CLI 索引临时目录改为 ASCII 安全路径，避免中文路径被 CLI 错解；检测到模型容量 429、workspace path rejected、AttachConsole failed 时提前结束当前尝试并进入 fallback，后台进度会显示正在索引的文件和 CLI 链路\n- v1.12.13 council 卡死兜底补强：geminiCli 正式参与者/主持链路复用 Gemini CLI 早退和孤儿进程清理；后台 worker 按 deadline 写入中断终态并退出，查询时发现 deadline 过期也会中断任务\n- v1.13.0 Claude Code 兼容：smart_search 支持显式 modelChain=claude-code/cc；sandbox_council 支持 provider=claudeCode，并记录 CC session/cost/model metadata。auto 仍只在 Antigravity/Codex 之间选择，不静默消耗 Claude Code 额度\n- v1.13.1 Antigravity auto 模型链更新：默认 GetModelResponse 顺序改为 M132 → M20 → M18 → M16 → M36；旧 M37/M47/2.5 flash 入口转到当前可用占位符。复杂推理任务建议显式选择 M16\n- v1.13.2 Windsurf/WSF MCP 客户端兼容：文档与 schema 说明 WSF 只通过 HTTP broker 调用 sandbox，不新增 modelChain/provider；新增 WSF 配置与验证文档\n- v1.13.3 Codex 模型桥稳定性：smart_search(modelChain=\"codex\") 默认使用低 reasoning 快速首选，并在可重试错误时按 gpt-5.5 low → gpt-5.4 low → gpt-5.4-mini low 降级；sandbox_codex 因可能有副作用，不默认自动重试\n- v1.13.4 修复 sandbox_exec code/command 互斥校验：原 === undefined 判定会把客户端传入的空串 \"\" 误算成\"已提供\"，触发\"必须二选一\"错误；现改为非空判定（length > 0），空串归一为 undefined 往下传，顺手统一 handler/executor 两层口径。新增 npm run test:exec-mutex 5 用例锁回归。详见 plans/Plan_9_fix_exec_mutex/\n- v1.13.5 修复 webFetchText redirect SSRF：direct backend 改为 redirect:\"manual\" 并对每一跳重新做公网校验，公网 URL 302 到 localhost/私网会被拒绝；显式 backend=exa / backend=webFetcher 在未证明逐跳私网校验前暂停。同步修复 Codex CLI 启动面，sandbox_codex 与 Codex model bridge 改为 spawn(..., {shell:false}) raw argv，并新增 npm run test:ssrf-redirect / npm run test:shell-injection。\n- v1.13.6 修复 batch/executor/exec 互斥一致性、Antigravity LS detailed 错误与 wall-clock 超时、launch cwd 预校验、wrapper spawn error 失败落盘，以及 command 模式 descendant tree 内存汇总。新增 npm run test:batch-mutex / test:council-antigravity / test:launch-cwd。\n- v1.13.7 清理 Plan_12 P2/P3 设计风险：smart_search ESM 下改用 shellless spawnSync 探测 rg；background 超时向 runner/model bridge/provider 传播 AbortSignal 并清理 Codex 子进程；sandbox_launch registry 改为 per-task 文件并兼容 legacy registry.json tombstone；sandbox_session 总内存改为按 maxMemoryMB 额度预留；stderr 截断时 tempFile 保留 stdout/stderr 完整原文；缺失图片文件走 unreadable stub；同步修正 guide/status 文档。新增 npm run test:smart-search-rg / test:background-abort / test:session-memory-reservation / test:exec-stderr-tempfile / test:council-missing-image。\n- v1.14.0 Plan_13 P0/P1/P2：broker 关机 best-effort 落状态；council 历史清理、启动扫描和 checkpoint resume；普通 background tasks 写入 sandbox-data/bg-tasks，后端重启后可查询 done/error/interrupted。新增 npm run test:council-maintenance / test:council-resume / test:bg-tasks-persist / test:bg-tasks-cleanup。\n- v1.14.0 Plan_13 D-11：sandbox_council 新增 provider=grok，复用 progrok API，支持 vision image_url、同源并发限制、显式同 provider fallback 和 fake server 回归测试。\n- v1.15.0 Plan_14：本地 CLI 主名称迁移为 antigravityCli（agy），geminiCli 和旧 SANDBOX_COUNCIL_GEMINI_* 环境变量保留一个版本周期兼容；新增 agy 模型链和专项回归脚本。PPTX 改为 agy → Python 的硬隔离路径，永不进入 Codex；其他结构化文件需显式 SANDBOX_COUNCIL_STRUCTURED_CODEX_FALLBACK=1 才允许 Codex 最后兜底。only-text 默认转述器升级为 codex/gpt-5.6-luna，reasoning=high、speed=fast。\n- v1.16.0 实现 backend 全局内存接纳、可配置 Session、四类超时、自适应输出、6 小时 artifact 与 Sandbox endpoint scoped reload。\n- v1.16.1 修复普通 inline 输出也持久化并展示 artifact 的回归；成功内联后删除执行期 spool，仅超预算、显式文件模式和中断恢复保留 artifact。status overview/gc 增加输出 artifact 统计。\n- v1.16.4 在 v1.16.3 的活跃 artifact 保护基础上，消除目录创建到 manifest 初始化之间的状态/GC 竞态，运行中 artifact 统一显示为未完成并受保护，不再短暂误报无效。\n- v1.17.0 将调度请求与进程树硬上限拆开，Windows 使用 Job Object 对短命令和多层子进程实施内核级限制并返回可信峰值；调度同时参考物理内存、系统提交余量与 Windows 高低内存信号，允许黄区小任务继续并行，跳过暂时放不下的队首大任务，并对老请求逐步保留额度。接纳等待最长 10 秒且定期上报进度；SDK 提供 MCP session 身份时用作默认 owner，匿名同 owner 也能绕过暂时不可接纳的队首请求。\n- v1.17.1 将 4096MB 提交余量改为重任务目标线，新增默认 1536MB 紧急底线；两者之间进入黄区，仅在扣除活动预留、待观测预留和老请求保护额度后仍守住紧急底线时放行不超过 192MB 的小请求，低内存信号或跌破紧急底线仍暂停全部新任务。\n- v1.17.2 将 exact 搜索改为流式解析并在全局 maxResults 达到后终止 ripgrep，模糊/语义索引分批让出事件循环并跳过超大文件；后台搜索支持显式取消。Windows helper 缺失不再降级为无保护执行，cwd/helper/payload 启动错误分开报告，commandStarted/mayHaveStarted/runMs 与真实启动状态一致。exec、batch、Session、launch、Codex 的进程树参数上限统一由 SANDBOX_PROCESS_TREE_MAX_MEMORY_MB 配置，默认4096MB，整机接纳线与1536MB紧急底线保持独立。\n- v1.17.3 用事故附近压力值回放验证小请求通道：新鲜完整Windows采样、无低内存信号且完整提交预算守住4096MB时，未观测预留按25%计入物理风险，新请求与提交预算不打折；未知采样和后台资源恢复期间暂停新执行，观测抵扣逐租约封顶。launch改为增量异步维护、终态不重写、单任务直读与有界日志尾读；admissionDecision返回具体阻塞条件。\n- webFetchText: http/https 页面 text/html/links/tables 非视觉抽取，默认走 sandbox direct 安全路径，手动跟随重定向并逐跳拒绝 localhost / 私有地址；显式 backend=exa/webFetcher 暂停，待补等价逐跳私网校验证明后再恢复\n- simpleScript: v1.10 仅受限 Node/Python 子进程片段，Python 走 AST/白名单导入与最小环境；默认 language=node，不是通用命令执行器\n- v1.11 稳定性：provider 层有限流和有限 retry。antigravity 默认同源并发 2，codex 默认同源并发 2，customOpenAICompatible 默认同 baseUrl/source 并发 2；支持 params.maxConcurrency、params.source/sourceKey、params.retries、params.retryBackoffMs\n- v1.11 诊断：识别常见输出截断/安全拦截信号；主持模型非 JSON 输出会在摘要中显式标记为兜底处理\n\n## 外部配套：stage_guard\n\nstage_guard 属于 memory-store / broker 提供的阶段完整性验证工具，不是本 sandbox MCP 自身注册的工具。项目有 Plan_x + Task.md 时仍建议配套使用：\n- Stage 开始前: stage_guard(action=\"start\", taskFiles=[...], planFiles=[...])\n- Stage 完成后: stage_guard(action=\"check\") — 自动比对，通过后再标记完成\n- 连续 3 次 check 未通过必须上报用户\n- 如认为检查误判，可传入 appealNote 说明理由\n- 建议 start 时传 stageId（如 \"Stage 3\"）聚焦检查范围"
+      }
+    ]
+  }
+}

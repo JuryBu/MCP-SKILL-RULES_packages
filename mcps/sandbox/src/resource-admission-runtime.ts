@@ -8,6 +8,7 @@ import {
 } from "./resource-admission.js";
 import os from "node:os";
 import { hasWindowsJobRunner, startWindowsSystemMemoryMonitor } from "./windows-job-runner.js";
+import { coldWorkerMode } from "./cold-worker-mode.js";
 
 export interface ManagedResourceLease extends ResourceLease {
     readonly queueWaitMs: number;
@@ -89,7 +90,14 @@ function startNativeMemoryMonitor(): boolean {
     return monitor !== null;
 }
 
-if (!hasWindowsJobRunner() || !startNativeMemoryMonitor()) ensureFallbackMemoryPoll();
+if (!coldWorkerMode && (!hasWindowsJobRunner() || !startNativeMemoryMonitor())) ensureFallbackMemoryPoll();
+
+let coldResourceAdmission: ((request: ResourceAdmissionRequest) => Promise<ManagedResourceLease>) | undefined;
+
+export function bindColdResourceAdmission(admit: (request: ResourceAdmissionRequest) => Promise<ManagedResourceLease>): void {
+    if (!coldWorkerMode || coldResourceAdmission) throw new Error("Invalid cold worker admission binding");
+    coldResourceAdmission = admit;
+}
 
 const observedMemoryByLease = new Map<ManagedResourceLease, number>();
 
@@ -106,6 +114,12 @@ function refreshObservedMemory(): void {
 export async function acquireResourceLease(
     request: ResourceAdmissionRequest = {},
 ): Promise<ManagedResourceLease> {
+    if (coldWorkerMode) {
+        if (!coldResourceAdmission) {
+            throw new ResourceAdmissionError("admission_aborted", "冷工作进程尚未接入资源调度，任务未启动。");
+        }
+        return coldResourceAdmission(request);
+    }
     const waitStartedAt = Date.now();
     const lease = await resourceAdmission.acquire(request);
     return manageLease(lease, Math.max(0, lease.acquiredAt - waitStartedAt));
@@ -150,6 +164,14 @@ export function getResourceAdmissionState(): ResourceAdmissionState {
     return resourceAdmission.getState();
 }
 
+type AdmissionMemoryPressure = NonNullable<ReturnType<typeof serializeResourceAdmissionError>>["memoryPressure"];
+const pressureFromParent = new WeakMap<ResourceAdmissionError, AdmissionMemoryPressure>();
+
+export function withParentPressure(error: ResourceAdmissionError, pressure?: AdmissionMemoryPressure): ResourceAdmissionError {
+    if (pressure) pressureFromParent.set(error, pressure);
+    return error;
+}
+
 export function serializeResourceAdmissionError(error: unknown): {
     type: string;
     message: string;
@@ -182,7 +204,7 @@ export function serializeResourceAdmissionError(error: unknown): {
         commandStarted: false,
         mayHaveStarted: false,
         admissionDecision: error.admissionDecision,
-        memoryPressure: {
+        memoryPressure: pressureFromParent.get(error) ?? {
             activeReservedMB: state.activeReservedMB,
             admissionLimitMB: state.limits.admissionLimitMB,
             observedMemoryMB: state.observedMemoryMB,

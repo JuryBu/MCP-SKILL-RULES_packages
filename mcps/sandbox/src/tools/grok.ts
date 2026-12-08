@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { trackColdWorkerCall } from '../cold-worker-mode.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { AgentParamsSchema, handleAgentCall, validateAgentCallParams } from './agent.js';
 import { AgentFault, failure, type RpcResult } from '../agent-server/protocol.js';
@@ -134,11 +135,11 @@ export function registerGrok(server: McpServer): void {
         + '费用默认hard并要求完整计费上界；估计运行须显式新quota amountMode=estimated及根costMode=estimated，单笔实收可超过估计。max_tokens约束可见输出，estimated累计额度的未知费用按原账本停发。'
         + '交互用interactions.list/respond，查询和取消沿原conversationId/runId/expectedRunEpoch，写操作保留稳定clientCommandId，未知结果先server.getReceipt。'
         + '普通读取、批准根写入、危险动作批准和默认关闭的单层内部子任务沿用Agent规则。保存方式及acknowledgeUnknown结束等待的原结果、费用保留合同见包内src/agent-cli/README.md；内部Agent禁止调用模型类MCP工具。';
-    const handler = async (params: unknown) => {
+    const handler = trackColdWorkerCall(async (params: unknown) => {
         touchActivity();
         const result = await handleGrokCall(params);
         return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], structuredContent: { ...result }, isError: !result.ok };
-    };
+    });
     const compatible = server as unknown as {
         registerTool?: (name: string, config: { description: string; inputSchema: typeof GrokParamsSchema;
             annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean } }, callback: typeof handler) => unknown;

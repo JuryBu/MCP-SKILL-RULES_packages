@@ -14,6 +14,14 @@ if ($HealthUri.Scheme -ne "http" -or $AllowedLoopbackHosts -notcontains $HealthU
 }
 
 $PrivateEnvPath = Join-Path $BrokerRoot "broker-private.env.json"
+if (-not (Test-Path -LiteralPath $PrivateEnvPath) -and [string]::IsNullOrWhiteSpace($env:CODEX_TOOLKIT_BROKER_ROOT)) {
+  $FallbackBrokerRoot = Join-Path $env:USERPROFILE ".codex\mcp-http-broker"
+  $FallbackPrivateEnv = Join-Path $FallbackBrokerRoot "broker-private.env.json"
+  if (Test-Path -LiteralPath $FallbackPrivateEnv) {
+    $BrokerRoot = $FallbackBrokerRoot
+    $PrivateEnvPath = $FallbackPrivateEnv
+  }
+}
 $Token = $env:CODEX_MCP_BROKER_CONTROL_TOKEN
 if ([string]::IsNullOrWhiteSpace($Token) -and (Test-Path -LiteralPath $PrivateEnvPath)) {
   $PrivateEnv = Get-Content -LiteralPath $PrivateEnvPath -Raw -Encoding UTF8 | ConvertFrom-Json

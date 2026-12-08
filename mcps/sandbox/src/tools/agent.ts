@@ -4,6 +4,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { AgentClient } from '../agent-client/client.js';
 import { AgentFault, METHOD_SPECS, failure, validateParams, type RpcResult } from '../agent-server/protocol.js';
 import { touchActivity } from '../lifecycle.js';
+import { trackColdWorkerCall } from '../cold-worker-mode.js';
 
 const actionNames = Object.keys(METHOD_SPECS) as [string, ...string[]];
 export const AgentParamsSchema = z.object({
@@ -115,11 +116,11 @@ export function registerAgent(server: McpServer): void {
         + '费用默认hard；只有新累计额度definition.amountMode=estimated与根budget.costMode=estimated同时显式时才按估计运行，单次实际费用可超过估计。estimated累计额度的未知费用保留原预留并阻止同额度新增预留和派发。'
         + '未知结果先查原回执、执行及预算，停止自动重发。runs.cancel的acknowledgeUnknown=true仅在所属资源确认释放后结束本地等待，waitEnded=true时原结果和费用未知继续保留。'
         + '命令、规则选择、保存与恢复示例见包内src/agent-cli/README.md。';
-    const handler = async (params: unknown) => {
+    const handler = trackColdWorkerCall(async (params: unknown) => {
         touchActivity();
         const result = await handleAgentCall(params);
         return presentAgentResult(result);
-    };
+    });
     const compatible = server as unknown as {
         registerTool?: (name: string, config: { description: string; inputSchema: typeof AgentParamsSchema;
             annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean } }, callback: typeof handler) => unknown;

@@ -1,0 +1,1298 @@
+#[path = "launch_process.rs"]
+mod launch_process;
+#[path = "launch_registry.rs"]
+mod launch_registry;
+#[cfg(test)]
+#[path = "launch_tests.rs"]
+mod launch_tests;
+#[path = "launch_worker.rs"]
+mod launch_worker;
+
+use crate::admission::{AdmissionController, LeaseRequest, ManagedLeaseRegistry};
+use crate::config::{SandboxConfig, DEFAULT_TOOL_MEMORY_MB, MIN_PROCESS_TREE_MEMORY_MB};
+use crate::mcp::ToolCallOutput;
+use crate::win_job::{now_epoch_ms, read_job_metadata};
+use launch_process::{boot_started_at, observe, registry_start_id, start_bootstrap, Evidence};
+use launch_registry::{
+    command_hash, read_json, trim_owner, write_atomic, write_json_atomic, ExitMarker, LaunchTask,
+    ProcessIdentity, Registry, TaskStatus,
+};
+use launch_worker::{control_path_for, Handshake, WorkerSpec};
+use parking_lot::Mutex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Notify};
+use tokio::task::JoinHandle;
+
+const REAPER_INTERVAL: Duration = Duration::from_secs(15);
+const MARKER_GRACE_MS: u64 = 2_000;
+const STARTUP_LIMIT: Duration = Duration::from_secs(3);
+const SHORT_POLL: Duration = Duration::from_millis(100);
+const STATUS_POLL: Duration = Duration::from_millis(500);
+const LAUNCH_TAG: &str = "launch";
+
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOverviewStats {
+    pub recovery_done: bool,
+    pub legacy_zero_records: usize,
+    pub running_tasks: usize,
+    pub total_tasks: usize,
+}
+
+pub struct LaunchManager {
+    config: SandboxConfig,
+    admission: Arc<AdmissionController>,
+    leases: Arc<ManagedLeaseRegistry>,
+    registry: Registry,
+    state: Mutex<State>,
+    boot_started_ms: Option<u64>,
+    reaper: Mutex<Option<JoinHandle<()>>>,
+    closed: AtomicBool,
+    first_scan: watch::Sender<bool>,
+    wake_on_shutdown: Notify,
+}
+
+#[derive(Default)]
+struct State {
+    tasks: BTreeMap<String, Entry>,
+    recovery_done: bool,
+    fault: Option<String>,
+    ignored_historical: usize,
+}
+
+struct Entry {
+    record: LaunchTask,
+    lease_id: Option<String>,
+    dirty: bool,
+    force_stop_sent: bool,
+}
+
+impl LaunchManager {
+    pub fn new(
+        config: SandboxConfig,
+        admission: Arc<AdmissionController>,
+        lease_registry: Arc<ManagedLeaseRegistry>,
+    ) -> Self {
+        let configured = std::env::var_os("SANDBOX_LAUNCH_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| config.launches_dir.clone());
+        let root = std::path::absolute(&configured).unwrap_or(configured);
+        Self::with_registry(config, admission, lease_registry, Registry::new(root))
+    }
+
+    fn with_registry(
+        config: SandboxConfig,
+        admission: Arc<AdmissionController>,
+        lease_registry: Arc<ManagedLeaseRegistry>,
+        registry: Registry,
+    ) -> Self {
+        admission.set_recovery_state(true, false);
+        Self {
+            config,
+            admission,
+            leases: lease_registry,
+            registry,
+            state: Mutex::new(State::default()),
+            boot_started_ms: boot_started_at(),
+            reaper: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            first_scan: watch::channel(false).0,
+            wake_on_shutdown: Notify::new(),
+        }
+    }
+
+    pub fn start_background_reaper(self: &Arc<Self>) {
+        let mut handle = self.reaper.lock();
+        if handle.is_some() || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let manager = Arc::clone(self);
+        *handle = Some(tokio::spawn(async move {
+            while !manager.closed.load(Ordering::Acquire) {
+                let current = Arc::clone(&manager);
+                let sleep = match tokio::task::spawn_blocking(move || current.reap()).await {
+                    Ok(sleep) => sleep,
+                    Err(error) => {
+                        manager.admission.set_recovery_state(true, true);
+                        eprintln!("[sandbox launch] reaper: {error}");
+                        REAPER_INTERVAL
+                    }
+                };
+                manager.first_scan.send_replace(true);
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep) => {}
+                    _ = manager.wake_on_shutdown.notified() => {}
+                }
+            }
+        }));
+    }
+
+    pub fn overview_stats(&self) -> LaunchOverviewStats {
+        let state = self.state.lock();
+        LaunchOverviewStats {
+            recovery_done: state.recovery_done,
+            legacy_zero_records: state.ignored_historical,
+            running_tasks: state
+                .tasks
+                .values()
+                .filter(|entry| entry.record.status == TaskStatus::Running)
+                .count(),
+            total_tasks: state.tasks.len(),
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.first_scan.send_replace(true);
+        self.wake_on_shutdown.notify_one();
+        let handle = self.reaper.lock().take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+        let _state = self.state.lock();
+        self.leases.release_all_by_tag(LAUNCH_TAG);
+    }
+
+    fn reap(&self) -> Duration {
+        let mut state = self.state.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return REAPER_INTERVAL;
+        }
+        let recovering = !state.recovery_done;
+        let mut fault = None;
+        if recovering {
+            let snapshot = self.registry.scan(self.boot_started_ms);
+            state.ignored_historical = snapshot.ignored_historical;
+            fault = snapshot.fault;
+            if fault.is_none() {
+                state.tasks.retain(|id, entry| {
+                    let present = snapshot.tasks.contains_key(id) || entry.dirty;
+                    if !present {
+                        self.release_entry(entry);
+                    }
+                    present
+                });
+            }
+            for (id, record) in snapshot.tasks {
+                let legacy_running = snapshot.legacy_running.contains(&id);
+                state.tasks.entry(id).or_insert(Entry {
+                    record,
+                    lease_id: None,
+                    dirty: legacy_running,
+                    force_stop_sent: false,
+                });
+            }
+        }
+        for entry in state.tasks.values_mut() {
+            if entry.record.status == TaskStatus::Running || entry.dirty {
+                if let Err(error) = self.refresh_entry(entry) {
+                    fault.get_or_insert_with(|| format!("{}: {error}", entry.record.id));
+                }
+            }
+        }
+        if state.fault != fault {
+            if let Some(reason) = &fault {
+                eprintln!("[sandbox launch] recovery/registry: {reason}");
+            }
+        }
+        state.recovery_done = fault.is_none();
+        state.fault = fault;
+        self.admission
+            .set_recovery_state(!state.recovery_done, !state.recovery_done);
+        let now = now_epoch_ms();
+        state
+            .tasks
+            .values()
+            .filter_map(|entry| entry.record.missing_pid_since_ms)
+            .map(|missing| {
+                Duration::from_millis(
+                    MARKER_GRACE_MS
+                        .saturating_sub(now.saturating_sub(missing))
+                        .max(25),
+                )
+            })
+            .min()
+            .unwrap_or(REAPER_INTERVAL)
+            .min(REAPER_INTERVAL)
+    }
+
+    fn refresh_entry(&self, entry: &mut Entry) -> io::Result<()> {
+        if entry.record.status == TaskStatus::Running {
+            let before = entry.record.clone();
+            refresh(&mut entry.record);
+            let stopped = entry.force_stop_sent
+                && entry.record.status != TaskStatus::Running
+                && entry.record.memory_limit_hit != Some(true)
+                && (entry.record.status == TaskStatus::Failed
+                    || entry.record.exit_marker_path.is_none());
+            if stopped {
+                entry.record.status = TaskStatus::Failed;
+                entry.record.status_reason = Some("stopped".into());
+                entry.record.exit_code = Some(-1);
+            }
+            entry.dirty |= entry.record != before;
+        }
+        let persisted = self.persist_entry(entry);
+        if entry.record.status == TaskStatus::Running {
+            if entry.lease_id.is_none() {
+                entry.lease_id = Some(self.leases.adopt_managed(
+                    LAUNCH_TAG,
+                    entry.record.reservation(),
+                    false,
+                ));
+            }
+        } else if persisted.is_ok() {
+            self.release_entry(entry);
+        }
+        persisted
+    }
+
+    fn persist_entry(&self, entry: &mut Entry) -> io::Result<()> {
+        if entry.dirty {
+            self.registry.save(&entry.record)?;
+            entry.dirty = false;
+        }
+        Ok(())
+    }
+
+    fn release_entry(&self, entry: &mut Entry) {
+        if let Some(lease_id) = entry.lease_id.take() {
+            self.leases.release(&lease_id);
+        }
+    }
+
+    pub async fn handle(self: &Arc<Self>, args: Value, caller_owner: &str) -> ToolCallOutput {
+        let args = match LaunchParams::parse(args) {
+            Ok(args) => args,
+            Err(error) => return failure("invalid_launch_arguments", error),
+        };
+        if let Err(message) = args.validate(self.config.process_tree_max_memory_mb) {
+            return failure("invalid_launch_arguments", message);
+        }
+        let owner = args
+            .owner_id
+            .as_deref()
+            .map_or(caller_owner, |owner| {
+                let normalized = trim_owner(owner);
+                if normalized.is_empty() {
+                    "global"
+                } else {
+                    normalized
+                }
+            })
+            .to_owned();
+        self.start_background_reaper();
+        let _ = self.first_scan.subscribe().wait_for(|ready| *ready).await;
+        if self.closed.load(Ordering::Acquire) {
+            return failure("launch_shutdown", "后端正在关闭，未执行 launch 操作");
+        }
+        match args.action {
+            Some(Action::List) => self.list(owner).await,
+            Some(Action::Clean) => self.clean(args.task_id, owner).await,
+            Some(Action::Status | Action::Kill) => {
+                let Some(id) = args.task_id.filter(|id| !id.is_empty()) else {
+                    return failure("launch_task_id_required", "需要 taskId 参数");
+                };
+                if matches!(args.action, Some(Action::Kill)) {
+                    self.stop(id, owner).await
+                } else {
+                    let wait = Duration::from_secs_f64(args.wait_seconds.unwrap_or(0.0));
+                    let lines = args.tail_lines.unwrap_or(10.0) as usize;
+                    self.status(id, owner, wait, lines).await
+                }
+            }
+            None => self.start(args, owner).await,
+        }
+    }
+
+    async fn start(self: &Arc<Self>, args: LaunchParams, owner: String) -> ToolCallOutput {
+        let Some(command) = args
+            .command
+            .as_deref()
+            .filter(|command| !command.is_empty())
+        else {
+            return failure("launch_command_required", "启动需要 command 参数");
+        };
+        if !cfg!(windows) {
+            return failure(
+                "windows_job_runner_missing",
+                "此平台没有原生 Windows Job，任务未启动",
+            );
+        }
+        if command.contains('\0') {
+            return failure("invalid_launch_command", "command 含 NUL，任务未启动");
+        }
+        let cwd =
+            match nonempty_path(args.cwd).map_or_else(std::env::current_dir, std::path::absolute) {
+                Ok(path) if path.is_dir() => path,
+                Ok(path) => {
+                    return failure(
+                        "working_directory_missing",
+                        format!("工作目录不存在或不是目录: {}", path.display()),
+                    )
+                }
+                Err(error) => return failure("working_directory_missing", error.to_string()),
+            };
+        let log_dir =
+            nonempty_path(args.log_dir).unwrap_or_else(|| self.registry.root().to_owned());
+        let log_dir = match std::path::absolute(log_dir) {
+            Ok(path) => path,
+            Err(error) => return failure("launch_log_directory", error.to_string()),
+        };
+        let maximum = args.max_memory_mb.unwrap_or(DEFAULT_TOOL_MEMORY_MB);
+        if maximum > self.config.process_tree_max_memory_mb {
+            return failure("invalid_launch_memory", "maxMemoryMB 大于服务端硬上限");
+        }
+        let request = args
+            .memory_request_mb
+            .unwrap_or(maximum.div_ceil(4).max(64).min(maximum));
+        if request > maximum {
+            return failure(
+                "invalid_launch_memory",
+                "memoryRequestMB 不能大于 maxMemoryMB",
+            );
+        }
+        let acquire = self
+            .leases
+            .acquire_managed(
+                LAUNCH_TAG,
+                LeaseRequest {
+                    owner_id: owner.clone(),
+                    reservation_mb: request,
+                    admission_budget_ms: 8_000,
+                    retry_attempt: 0,
+                    control: false,
+                },
+                None,
+            )
+            .await;
+        let (lease_id, reserved) = match acquire {
+            Ok(lease) => lease,
+            Err(error) => {
+                return ToolCallOutput::business_error(
+                    &error.code,
+                    format!("launch 尚未启动：{}", error.message),
+                    true,
+                    None,
+                    Some(json!({
+                        "commandStarted": false,
+                        "queueWaitMs": error.queue_wait_ms,
+                        "retryAfterMs": error.retry_after_ms,
+                        "admissionDecision": error.admission_decision,
+                    })),
+                )
+            }
+        };
+        let manager = Arc::clone(self);
+        let spec = make_spec(
+            &self.registry,
+            command,
+            cwd,
+            log_dir,
+            owner,
+            maximum,
+            reserved,
+        );
+        blocking(move || manager.start_admitted(spec, lease_id)).await
+    }
+
+    fn start_admitted(&self, mut spec: WorkerSpec, lease_id: String) -> ToolCallOutput {
+        let id = spec.task.id.clone();
+        let mut attempt = LaunchAttempt::new(&self.leases, lease_id);
+        let result = self.commit_launch(&mut spec, &mut attempt);
+        if let Err(error) = result {
+            return ToolCallOutput::business_error(
+                "launch_start_failed",
+                format!("任务未启动: {error}"),
+                false,
+                None,
+                Some(json!({"commandStarted": false})),
+            );
+        }
+        let limit = Instant::now() + STARTUP_LIMIT;
+        loop {
+            let mut state = self.state.lock();
+            let Some(entry) = state.tasks.get_mut(&id) else {
+                return ToolCallOutput::business_error(
+                    "launch_start_unconfirmed",
+                    "长任务已登记，请沿原 taskId 检查结果，勿重复启动。",
+                    false,
+                    None,
+                    Some(json!({"taskId": id, "commandStarted": null})),
+                );
+            };
+            let started = entry
+                .record
+                .memory_metadata_path
+                .as_deref()
+                .and_then(|path| read_job_metadata(path).ok())
+                .map(|info| info.command_started);
+            let terminal_evidence = ExitMarker::read(&entry.record, now_epoch_ms()).is_some();
+            if !self.closed.load(Ordering::Acquire) && terminal_evidence {
+                let _ = self.refresh_entry(entry);
+            }
+            if started == Some(true)
+                || entry.record.status != TaskStatus::Running
+                || self.closed.load(Ordering::Acquire)
+                || Instant::now() >= limit
+            {
+                return launch_reply(entry, started);
+            }
+            drop(state);
+            std::thread::sleep(SHORT_POLL);
+        }
+    }
+
+    fn commit_launch(
+        &self,
+        spec: &mut WorkerSpec,
+        attempt: &mut LaunchAttempt<'_>,
+    ) -> io::Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::Error::other("后端正在关闭"));
+        }
+        let spec_path = spec
+            .task
+            .spec_path
+            .clone()
+            .ok_or_else(|| io::Error::other("missing spec path"))?;
+        for path in [&spec.task.stdout_log, &spec.task.stderr_log] {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            attempt.files.push(path.clone());
+        }
+        write_json_atomic(&spec_path, spec)?;
+        attempt.files.push(spec_path.clone());
+        let bootstrap = start_bootstrap(&spec_path)?;
+        attempt.files.push(spec.handshake_path.clone());
+        let deadline = Instant::now() + STARTUP_LIMIT;
+        let handshake = loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(io::Error::other("后端正在关闭"));
+            }
+            let bootstrap_exit_ok = bootstrap.startup_exit_ok()?;
+            if let Ok(handshake) = read_json::<Handshake>(&spec.handshake_path) {
+                if Some(&handshake.launch_token) != spec.task.launch_token.as_ref() {
+                    return Err(io::Error::other("worker 启动凭据不匹配"));
+                }
+                if let Some(error) = handshake.error {
+                    return Err(io::Error::other(error));
+                }
+                if bootstrap_exit_ok == Some(true) {
+                    break handshake;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("worker 尚未准备好，未提交任务登记"));
+            }
+            if bootstrap_exit_ok == Some(false) {
+                return Err(io::Error::other("启动保护进程失败"));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let (pid, ticks) = handshake
+            .pid
+            .zip(
+                handshake
+                    .native_start_id
+                    .as_deref()
+                    .and_then(|id| id.parse::<u64>().ok()),
+            )
+            .filter(|(pid, ticks)| *pid > 0 && *ticks > 0)
+            .ok_or_else(|| io::Error::other("worker 未返回有效进程身份"))?;
+        spec.task.pid = pid;
+        spec.task.native_start_id = handshake.native_start_id;
+        spec.task.process_identity = Some(ProcessIdentity {
+            pid,
+            start_id: registry_start_id(ticks),
+        });
+
+        let mut state = self.state.lock();
+        if self.closed.load(Ordering::Acquire) || !state.recovery_done {
+            return Err(io::Error::other("后端已关闭或任务登记尚未恢复"));
+        }
+        if state.tasks.contains_key(&spec.task.id) || spec.registry_path.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "任务 ID 已存在",
+            ));
+        }
+        if !matches!(observe(&mut spec.task, false), Evidence::Verified(_)) {
+            return Err(io::Error::other("无法核实准备接管的 worker 身份"));
+        }
+        self.registry.save(&spec.task)?;
+        let lease_id = attempt
+            .lease_id
+            .take()
+            .expect("lease held before launch commit");
+        self.leases.mark_started(&lease_id);
+        state.tasks.insert(
+            spec.task.id.clone(),
+            Entry {
+                record: spec.task.clone(),
+                lease_id: Some(lease_id),
+                dirty: false,
+                force_stop_sent: false,
+            },
+        );
+        let _ = fs::remove_file(&spec.handshake_path);
+        Ok(())
+    }
+
+    async fn list(self: &Arc<Self>, owner: String) -> ToolCallOutput {
+        let manager = Arc::clone(self);
+        blocking(move || {
+            let mut state = manager.state.lock();
+            let mut text = String::new();
+            let mut entries = Vec::new();
+            for entry in state
+                .tasks
+                .values_mut()
+                .filter(|entry| entry.record.owner() == owner)
+            {
+                if !manager.closed.load(Ordering::Acquire) {
+                    let _ = manager.refresh_entry(entry);
+                }
+                let task = &entry.record;
+                let preview: String = task.command.chars().take(60).collect();
+                text.push_str(&format!(
+                    "  {} | owner={} | {} | {} | {} | PID {}\n",
+                    task.id,
+                    task.owner(),
+                    preview,
+                    task.status.as_str(),
+                    elapsed(task),
+                    task.pid,
+                ));
+                entries.push(json!({
+                    "taskId": task.id, "ownerId": task.owner(), "pid": task.pid,
+                    "status": task.status.as_str(), "commandPreview": preview,
+                }));
+            }
+            let summary = if entries.is_empty() {
+                "📋 无活跃任务\n".to_owned()
+            } else {
+                format!("📋 任务列表 ({}):\n{text}", entries.len())
+            };
+            ToolCallOutput::ok(summary, Some(json!({"ok": true, "tasks": entries})))
+        })
+        .await
+    }
+
+    async fn clean(self: &Arc<Self>, selected: Option<String>, owner: String) -> ToolCallOutput {
+        let manager = Arc::clone(self);
+        blocking(move || {
+            let mut state = manager.state.lock();
+            if manager.closed.load(Ordering::Acquire) {
+                return failure("launch_shutdown", "后端正在关闭，未清理任务");
+            }
+            let allowed = state
+                .tasks
+                .iter()
+                .filter_map(|(id, entry)| {
+                    (entry.record.owner() == owner
+                        && selected.as_ref().is_none_or(|known| known == id))
+                    .then(|| id.clone())
+                })
+                .collect::<Vec<_>>();
+            let mut cleaned = 0;
+            let mut errors = Vec::new();
+            for id in allowed {
+                let Some(entry) = state.tasks.get_mut(&id) else {
+                    continue;
+                };
+                if let Err(error) = manager.refresh_entry(entry) {
+                    errors.push(format!("{id}: {error}"));
+                } else if entry.record.status != TaskStatus::Running {
+                    match manager.registry.tombstone(&entry.record, now_epoch_ms()) {
+                        Ok(()) => {
+                            remove_task_artifacts(&entry.record);
+                            state.tasks.remove(&id);
+                            cleaned += 1;
+                        }
+                        Err(error) => errors.push(format!("{id}: {error}")),
+                    }
+                }
+            }
+            let remaining = state
+                .tasks
+                .values()
+                .filter(|entry| entry.record.owner() == owner)
+                .count();
+            let warning = if errors.is_empty() {
+                String::new()
+            } else {
+                format!("\n⚠️ {}", errors.join("\n"))
+            };
+            ToolCallOutput::ok(
+                format!("🧹 清理了 {cleaned} 个已完成任务（剩余 {remaining} 个）{warning}\n"),
+                Some(launch_outcome(
+                    json!({"cleaned": cleaned, "remaining": remaining}),
+                    (!errors.is_empty())
+                        .then_some(("launch_cleanup_incomplete", "部分任务未清理，请查看说明。")),
+                )),
+            )
+        })
+        .await
+    }
+
+    async fn status(
+        self: &Arc<Self>,
+        id: String,
+        owner: String,
+        wait: Duration,
+        lines: usize,
+    ) -> ToolCallOutput {
+        let deadline = Instant::now() + wait;
+        loop {
+            let manager = Arc::clone(self);
+            let task_id = id.clone();
+            let request_owner = owner.clone();
+            let snapshot =
+                tokio::task::spawn_blocking(move || manager.inspect(&task_id, &request_owner))
+                    .await;
+            let (task, dirty) = match snapshot {
+                Ok(Ok(task)) => task,
+                Ok(Err(out)) => return out,
+                Err(error) => return failure("launch_inspect_failed", error.to_string()),
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero()
+                || task.status != TaskStatus::Running
+                || self.closed.load(Ordering::Acquire)
+            {
+                return blocking(move || status_reply(&task, dirty, lines)).await;
+            }
+            tokio::time::sleep(remaining.min(STATUS_POLL)).await;
+        }
+    }
+
+    fn inspect(&self, id: &str, owner: &str) -> Result<(LaunchTask, bool), ToolCallOutput> {
+        let mut state = self.state.lock();
+        let entry = owned_entry(&mut state, id, owner)?;
+        if !self.closed.load(Ordering::Acquire) {
+            let _ = self.refresh_entry(entry);
+        }
+        Ok((entry.record.clone(), entry.dirty))
+    }
+
+    async fn stop(self: &Arc<Self>, id: String, owner: String) -> ToolCallOutput {
+        let manager = Arc::clone(self);
+        let request_id = id.clone();
+        let request_owner = owner.clone();
+        match tokio::task::spawn_blocking(move || manager.begin_stop(&request_id, &request_owner))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(out)) => return out,
+            Err(error) => return failure("launch_stop_failed", error.to_string()),
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let manager = Arc::clone(self);
+            let request_id = id.clone();
+            let request_owner = owner.clone();
+            match tokio::task::spawn_blocking(move || manager.inspect(&request_id, &request_owner))
+                .await
+            {
+                Ok(Ok((task, dirty))) if task.status != TaskStatus::Running => {
+                    let detail = if task.status_reason.as_deref() == Some("stopped") {
+                        format!("🛑 已终止任务 {id} (PID {})", task.pid)
+                    } else {
+                        format!("任务 {id} 已结束 ({})", task.status.as_str())
+                    };
+                    return ToolCallOutput::ok(
+                        format!("{detail}\n{}", registry_warning(dirty)),
+                        Some(launch_outcome(task_view(&task), None)),
+                    );
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(out)) => return out,
+                Err(error) => return failure("launch_stop_inspect_failed", error.to_string()),
+            }
+            if self.closed.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return ToolCallOutput::business_error(
+                    "launch_stop_unconfirmed",
+                    "已请求终止，尚未确认进程树退出，保留任务与资源。",
+                    false,
+                    Some("请用原 taskId 查询，不要重新提交任务。"),
+                    Some(json!({"taskId": id, "status": "running", "stopRequested": true})),
+                );
+            }
+            tokio::time::sleep(SHORT_POLL).await;
+        }
+    }
+
+    fn begin_stop(&self, id: &str, owner: &str) -> Result<(), ToolCallOutput> {
+        let mut state = self.state.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(failure("launch_shutdown", "后端正在关闭，未终止任务"));
+        }
+        let entry = owned_entry(&mut state, id, owner)?;
+        let _ = self.refresh_entry(entry);
+        if entry.record.status != TaskStatus::Running {
+            return Err(ToolCallOutput::ok(
+                format!("⚠️ 任务 {id} 已结束 ({})\n", entry.record.status.as_str()),
+                Some(launch_outcome(task_view(&entry.record), None)),
+            ));
+        }
+        if entry.record.pid == std::process::id() {
+            return Err(failure(
+                "launch_identity_unknown",
+                "登记 PID 指向当前后端，未发送终止",
+            ));
+        }
+        let Evidence::Verified(process) = observe(&mut entry.record, true) else {
+            return Err(failure(
+                "launch_identity_unknown",
+                "终止前暂无法确认 PID 身份，任务仍保留运行并将重试，未发送终止",
+            ));
+        };
+        if let Some(control) = control_path_for(&entry.record) {
+            write_atomic(control, b"cancel")
+                .map_err(|error| failure("launch_stop_failed", error.to_string()))?;
+        } else {
+            entry.force_stop_sent |= process
+                .terminate()
+                .map_err(|error| failure("launch_stop_failed", error.to_string()))?;
+            let _ = self.refresh_entry(entry);
+        }
+        Ok(())
+    }
+}
+
+pub fn run_launch_bootstrap_cli(args: &[String]) -> i32 {
+    launch_worker::run_bootstrap(args)
+}
+
+pub fn run_launch_worker_cli(args: &[String]) -> i32 {
+    launch_worker::run_worker(args)
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Status,
+    Kill,
+    List,
+    Clean,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchParams {
+    command: Option<String>,
+    cwd: Option<String>,
+    log_dir: Option<String>,
+    action: Option<Action>,
+    task_id: Option<String>,
+    tail_lines: Option<f64>,
+    wait_seconds: Option<f64>,
+    owner_id: Option<String>,
+    #[serde(rename = "maxMemoryMB")]
+    max_memory_mb: Option<u64>,
+    #[serde(rename = "memoryRequestMB")]
+    memory_request_mb: Option<u64>,
+}
+
+impl LaunchParams {
+    fn parse(args: Value) -> Result<Self, String> {
+        let fields = args
+            .as_object()
+            .ok_or_else(|| "launch 参数必须为对象".to_owned())?;
+        for name in [
+            "command",
+            "cwd",
+            "logDir",
+            "action",
+            "taskId",
+            "tailLines",
+            "waitSeconds",
+            "ownerId",
+            "maxMemoryMB",
+            "memoryRequestMB",
+        ] {
+            if fields.get(name).is_some_and(Value::is_null) {
+                return Err(format!("{name} 不能为 null；使用默认值时省略这个参数"));
+            }
+        }
+        serde_json::from_value(args).map_err(|error| error.to_string())
+    }
+
+    fn validate(&self, cap: u64) -> Result<(), String> {
+        for (value, name, maximum) in [
+            (self.tail_lines, "tailLines", 200.0),
+            (self.wait_seconds, "waitSeconds", 300.0),
+        ] {
+            if value.is_some_and(|number| !(1.0..=maximum).contains(&number)) {
+                return Err(format!("{name} 需在 1–{maximum} 之间"));
+            }
+        }
+        for (value, name) in [
+            (self.max_memory_mb, "maxMemoryMB"),
+            (self.memory_request_mb, "memoryRequestMB"),
+        ] {
+            if value.is_some_and(|number| !(MIN_PROCESS_TREE_MEMORY_MB..=cap).contains(&number)) {
+                return Err(format!(
+                    "{name} 需在 {MIN_PROCESS_TREE_MEMORY_MB}–{cap} 之间"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct LaunchAttempt<'a> {
+    leases: &'a ManagedLeaseRegistry,
+    lease_id: Option<String>,
+    files: Vec<PathBuf>,
+}
+
+impl<'a> LaunchAttempt<'a> {
+    fn new(leases: &'a ManagedLeaseRegistry, lease_id: String) -> Self {
+        Self {
+            leases,
+            lease_id: Some(lease_id),
+            files: Vec::new(),
+        }
+    }
+}
+
+impl Drop for LaunchAttempt<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.lease_id.take() {
+            self.leases.release(&id);
+            for path in &self.files {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn make_spec(
+    registry: &Registry,
+    command: &str,
+    cwd: PathBuf,
+    log_dir: PathBuf,
+    owner: String,
+    max_memory_mb: u64,
+    reservation_mb: u64,
+) -> WorkerSpec {
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = |suffix| log_dir.join(format!("{id}.{suffix}"));
+    let now = now_epoch_ms();
+    WorkerSpec {
+        registry_path: registry.task_path(&id),
+        handshake_path: path("worker.json"),
+        task: LaunchTask {
+            id: id.clone(),
+            pid: 0,
+            command: command.to_owned(),
+            command_hash: Some(command_hash(command, &cwd)),
+            cwd,
+            stdout_log: path("stdout.log"),
+            stderr_log: path("stderr.log"),
+            status: TaskStatus::Running,
+            exit_code: None,
+            start_time: now,
+            created_at_ms: Some(now),
+            owner_id: Some(owner),
+            spec_path: Some(path("spec.json")),
+            exit_marker_path: Some(path("done.json")),
+            memory_metadata_path: Some(path("memory.json")),
+            native_control_path: Some(path("cancel")),
+            launch_token: Some(uuid::Uuid::new_v4().to_string()),
+            max_memory_mb: Some(max_memory_mb),
+            reservation_mb: Some(reservation_mb),
+            native_start_id: None,
+            process_identity: None,
+            finished_at_ms: None,
+            missing_pid_since_ms: None,
+            peak_memory_mb: None,
+            memory_limit_hit: None,
+            status_reason: None,
+            extra: Default::default(),
+        },
+    }
+}
+
+fn refresh(task: &mut LaunchTask) {
+    let now = now_epoch_ms();
+    if let Some(marker) = ExitMarker::read(task, now) {
+        apply_marker(task, marker);
+        return;
+    }
+    if let Some(meta) = task
+        .memory_metadata_path
+        .as_deref()
+        .and_then(|path| read_json::<Value>(path).ok())
+    {
+        if let Some(peak) = meta.get("peakMemoryBytes").and_then(Value::as_u64) {
+            task.peak_memory_mb = Some(megabytes(peak));
+        }
+        if let Some(hit) = meta.get("memoryLimitHit").and_then(Value::as_bool) {
+            task.memory_limit_hit = Some(hit);
+        }
+    }
+    match observe(task, false) {
+        Evidence::Verified(_) => {
+            task.missing_pid_since_ms = None;
+            task.status_reason = None;
+        }
+        Evidence::Unknown => {
+            task.missing_pid_since_ms = None;
+            task.status_reason = Some("无法读取或安全迁移 PID 启动标识，保留任务以便重试".into());
+        }
+        evidence @ (Evidence::Changed | Evidence::Gone) => {
+            let changed = matches!(evidence, Evidence::Changed);
+            let reason = if changed {
+                "PID 启动标识不匹配当前任务"
+            } else {
+                "PID 已退出，未取得有效完成标记"
+            };
+            if task.exit_marker_path.is_some() {
+                let missing = *task.missing_pid_since_ms.get_or_insert(now);
+                if now.saturating_sub(missing) < MARKER_GRACE_MS {
+                    task.status_reason = Some("PID 已退出，等待完成标记落盘".into());
+                    return;
+                }
+                if let Some(marker) = ExitMarker::read(task, now_epoch_ms()) {
+                    apply_marker(task, marker);
+                } else {
+                    finish(task, TaskStatus::Failed, None, now, Some(reason));
+                }
+            } else if changed {
+                finish(task, TaskStatus::Failed, None, now, Some(reason));
+            } else {
+                finish(task, TaskStatus::Done, Some(0), now, None);
+            }
+        }
+    }
+}
+
+fn apply_marker(task: &mut LaunchTask, marker: ExitMarker) {
+    task.peak_memory_mb = marker
+        .peak_memory_bytes
+        .map(megabytes)
+        .or(task.peak_memory_mb);
+    task.memory_limit_hit = Some(marker.memory_limit_hit == Some(true));
+    let reason = if marker.memory_limit_hit == Some(true) {
+        Some("memory_limit")
+    } else {
+        marker.error.as_deref().or(marker.signal.as_deref())
+    };
+    let status = if marker.exit_code == Some(0) {
+        TaskStatus::Done
+    } else {
+        TaskStatus::Failed
+    };
+    finish(
+        task,
+        status,
+        marker.exit_code,
+        marker.finished_at_ms.unwrap_or_else(now_epoch_ms),
+        reason,
+    );
+}
+
+fn finish(
+    task: &mut LaunchTask,
+    status: TaskStatus,
+    exit: Option<i64>,
+    at: u64,
+    reason: Option<&str>,
+) {
+    task.status = status;
+    task.exit_code = exit;
+    task.finished_at_ms = Some(at);
+    task.status_reason = reason.map(str::to_owned);
+    task.missing_pid_since_ms = None;
+}
+
+fn megabytes(bytes: u64) -> u64 {
+    bytes.saturating_add(512 * 1024) / (1024 * 1024)
+}
+
+fn nonempty_path(path: Option<String>) -> Option<PathBuf> {
+    path.filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
+fn owned_entry<'a>(
+    state: &'a mut State,
+    id: &str,
+    owner: &str,
+) -> Result<&'a mut Entry, ToolCallOutput> {
+    let Some(entry) = state.tasks.get_mut(id) else {
+        return Err(failure(
+            "launch_task_not_found",
+            format!("未找到任务 {id}，可使用 list 查看当前可见任务"),
+        ));
+    };
+    if entry.record.owner() != owner {
+        return Err(failure(
+            "launch_owner_mismatch",
+            format!("launch 任务 {id} 不属于当前 owner，拒绝访问"),
+        ));
+    }
+    Ok(entry)
+}
+
+fn remove_task_artifacts(task: &LaunchTask) {
+    for (path, suffix) in [
+        (Some(task.stdout_log.as_path()), "stdout.log"),
+        (Some(task.stderr_log.as_path()), "stderr.log"),
+        (task.exit_marker_path.as_deref(), "done.json"),
+        (task.spec_path.as_deref(), "spec.json"),
+        (task.memory_metadata_path.as_deref(), "memory.json"),
+        (task.native_control_path.as_deref(), "cancel"),
+    ] {
+        if let Some(path) = path.filter(|path| {
+            path.file_name().and_then(|name| name.to_str())
+                == Some(&format!("{}.{suffix}", task.id))
+        }) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn elapsed(task: &LaunchTask) -> String {
+    let end = if task.status == TaskStatus::Running {
+        Some(now_epoch_ms())
+    } else {
+        task.finished_at_ms
+    };
+    match end
+        .and_then(|end| end.checked_sub(task.start_time))
+        .map(|ms| ms / 1_000)
+    {
+        Some(seconds) if seconds >= 3_600 => format!(
+            "{}h {}m {}s",
+            seconds / 3_600,
+            seconds / 60 % 60,
+            seconds % 60
+        ),
+        Some(seconds) if seconds >= 60 => format!("{}m {}s", seconds / 60, seconds % 60),
+        Some(seconds) => format!("{seconds}s"),
+        None => "结束时间未知".into(),
+    }
+}
+
+fn failure(code: &str, message: impl Into<String>) -> ToolCallOutput {
+    ToolCallOutput::business_error(code, message, false, None, None)
+}
+
+async fn blocking(operation: impl FnOnce() -> ToolCallOutput + Send + 'static) -> ToolCallOutput {
+    match tokio::task::spawn_blocking(operation).await {
+        Ok(output) => output,
+        Err(error) => failure("launch_operation_failed", error.to_string()),
+    }
+}
+
+fn registry_warning(dirty: bool) -> &'static str {
+    if dirty {
+        "\n⚠️ 任务状态尚未落盘，请保留当前后端并沿原 taskId 查询，勿重跑"
+    } else {
+        ""
+    }
+}
+
+fn task_view(task: &LaunchTask) -> Value {
+    json!({
+        "taskId": task.id, "ownerId": task.owner(), "pid": task.pid,
+        "status": task.status.as_str(), "exitCode": task.exit_code,
+        "statusReason": task.status_reason, "finishedAtMs": task.finished_at_ms,
+        "stdoutLog": task.stdout_log, "stderrLog": task.stderr_log,
+        "memoryLimitHit": task.memory_limit_hit, "peakMemoryMB": task.peak_memory_mb,
+        "maxMemoryMB": task.max_memory_mb, "reservationMB": task.reservation_mb,
+    })
+}
+
+const TASK_FAILED_OUTPUT: (&str, &str) = (
+    "launch_task_failed",
+    "长任务未成功完成，请按原 taskId 查看退出原因和日志。",
+);
+
+fn launch_outcome(mut output: Value, error: Option<(&str, &str)>) -> Value {
+    output["ok"] = json!(error.is_none());
+    if let Some((code, message)) = error {
+        output["error"] = json!({"code": code, "message": message, "retryable": false});
+    }
+    output
+}
+
+fn launch_reply(entry: &Entry, started: Option<bool>) -> ToolCallOutput {
+    let task = &entry.record;
+    let label = match (task.status, started) {
+        (TaskStatus::Done, _) => "✅ 长任务已完成",
+        (TaskStatus::Failed, _) => "❌ 长任务已失败",
+        (TaskStatus::Running, Some(true)) => "🚀 长任务已启动",
+        (TaskStatus::Running, _) => "⚠️ 长任务已登记，启动状态待确认，请沿原 taskId 查询，勿重跑",
+    };
+    let error = match (task.status, started) {
+        (TaskStatus::Failed, _) => Some(TASK_FAILED_OUTPUT),
+        (TaskStatus::Running, started) if started != Some(true) => Some((
+            "launch_start_unconfirmed",
+            "长任务已登记，请沿原 taskId 检查结果，勿重复启动。",
+        )),
+        _ => None,
+    };
+    let mut output = launch_outcome(task_view(task), error);
+    output["commandStarted"] =
+        json!(started.filter(|started| *started || task.status != TaskStatus::Running));
+    ToolCallOutput::ok(
+        format!(
+            "{label}{}\n📋 taskId: {}\n👤 ownerId: {}\n📂 PID: {}\n📁 cwd: {}\n调度请求: {}MB\n内存硬上限: {}MB\n📄 stdout: {}\n📄 stderr: {}\n",
+            registry_warning(entry.dirty), task.id, task.owner(), task.pid, task.cwd.display(),
+            task.reservation(), task.max_memory_mb.unwrap_or(DEFAULT_TOOL_MEMORY_MB),
+            task.stdout_log.display(), task.stderr_log.display(),
+        ),
+        Some(output),
+    )
+}
+
+fn status_reply(task: &LaunchTask, dirty: bool, lines: usize) -> ToolCallOutput {
+    let mut output = launch_outcome(
+        task_view(task),
+        (task.status == TaskStatus::Failed).then_some(TASK_FAILED_OUTPUT),
+    );
+    let stdout_size = fs::metadata(&task.stdout_log).map_or(0, |meta| meta.len());
+    let stderr_size = fs::metadata(&task.stderr_log).map_or(0, |meta| meta.len());
+    let log_tail = launch_log_tail(&task.stdout_log, lines);
+    output["stdoutBytes"] = json!(stdout_size);
+    output["stderrBytes"] = json!(stderr_size);
+    let label = match task.status {
+        TaskStatus::Running => "🔄 运行中",
+        TaskStatus::Done => "✅ 已完成",
+        TaskStatus::Failed => "❌ 已失败",
+    };
+    let reason = task
+        .status_reason
+        .as_deref()
+        .map_or(String::new(), |reason| format!("\n⚠️ 状态说明: {reason}"));
+    ToolCallOutput::ok(
+        format!(
+            "{} {label} | owner={} | {} | PID {} | exitCode={}{}\n📄 stdout {stdout_size} bytes | stderr {stderr_size} bytes\n📋 最近 {lines} 行:\n{log_tail}\n{}",
+            task.id, task.owner(), elapsed(task), task.pid,
+            task.exit_code.map_or_else(|| "null".into(), |code| code.to_string()),
+            reason, registry_warning(dirty),
+        ),
+        Some(output),
+    )
+}
+
+fn launch_log_tail(path: &Path, lines: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_TAIL: u64 = 512 * 1024;
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return "(日志文件尚未创建)".into()
+        }
+        Err(error) => return format!("(读取失败: {error})"),
+    };
+    let loaded = (|| -> io::Result<_> {
+        let size = file.metadata()?.len();
+        let mut prefix = [0u8; 3];
+        let prefix_size = file.read(&mut prefix)?;
+        let utf16 = match &prefix[..prefix_size.min(2)] {
+            [255, 254] => Some(true),
+            [254, 255] => Some(false),
+            _ => None,
+        };
+        let mut offset = size.saturating_sub(MAX_TAIL);
+        if utf16.is_some() {
+            offset += offset % 2;
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(size - offset).read_to_end(&mut bytes)?;
+        Ok((bytes, offset, utf16))
+    })();
+    let (bytes, offset, utf16) = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => return format!("(读取失败: {error})"),
+    };
+    let decoded = if let Some(little_endian) = utf16 {
+        let words = bytes
+            .chunks_exact(2)
+            .map(|pair| {
+                let pair = [pair[0], pair[1]];
+                if little_endian {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                }
+            })
+            .collect::<Vec<_>>();
+        String::from_utf16_lossy(&words)
+    } else {
+        let bytes = if offset > 0 {
+            let Some(line) = bytes.iter().position(|byte| *byte == b'\n') else {
+                return "(日志尾部窗口内没有完整行，已保留原日志)".into();
+            };
+            &bytes[line + 1..]
+        } else {
+            bytes.as_slice()
+        };
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_owned(),
+            Err(error) if error.error_len().is_none() => {
+                String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+            }
+            Err(_) if !bytes.contains(&0) => match crate::win_job::decode_gb18030(bytes) {
+                Some(text) => text,
+                None => return "(日志含未知编码或非文本字节，已保留原日志)".into(),
+            },
+            Err(_) => return "(日志含未知编码或非文本字节，已保留原日志)".into(),
+        }
+    };
+    let decoded = if utf16.is_some() && offset > 0 {
+        let Some((_, tail)) = decoded.split_once('\n') else {
+            return "(日志尾部窗口内没有完整行，已保留原日志)".into();
+        };
+        tail
+    } else {
+        decoded.trim_start_matches('\u{feff}')
+    };
+    static VT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let decoded = VT
+        .get_or_init(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("static ANSI regex"))
+        .replace_all(decoded, "");
+    if decoded
+        .chars()
+        .any(|letter| letter.is_control() && !matches!(letter, '\t' | '\r' | '\n'))
+    {
+        return "(日志含未知编码或非文本字节，已保留原日志)".into();
+    }
+    let tail = decoded
+        .trim_end()
+        .rsplitn(lines + 1, '\n')
+        .collect::<Vec<_>>();
+    if tail == [""] {
+        return "(日志为空)".into();
+    }
+    let output = tail[..tail.len().min(lines)]
+        .iter()
+        .rev()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if offset > 0 {
+        format!("(日志尾部已限于 {MAX_TAIL} bytes)\n{output}")
+    } else {
+        output
+    }
+}

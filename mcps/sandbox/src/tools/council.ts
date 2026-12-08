@@ -2,6 +2,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { touchActivity, appendTiming, ensureModelVisibleToolResult } from "../lifecycle.js";
 import { normalizeOwnerId } from "../owner.js";
+import { trackColdWorkerCall } from "../cold-worker-mode.js";
 import { acquireResourceLease, serializeResourceAdmissionError } from "../resource-admission-runtime.js";
 import { runCouncil } from "../council/engine.js";
 import { formatPersistentCouncilTask, readCouncilResumeSource, startPersistentCouncilTask, waitForPersistentCouncilTask } from "../council/background.js";
@@ -179,7 +180,7 @@ function toResumeRunParams(args: Record<string, unknown>, ownerId: string): { ru
 }
 
 export function registerCouncil(server: McpServer, dependencies: { apiClientFactory?: CouncilApiClientFactory } = {}): void {
-    const handleCouncil = async (input: Record<string, unknown>, extra?: { signal?: AbortSignal; sessionId?: string }) => {
+    const handleCouncil = trackColdWorkerCall(async (input: Record<string, unknown>, extra?: { signal?: AbortSignal; sessionId?: string }) => {
             const args = input;
             const startTime = Date.now();
             touchActivity();
@@ -304,7 +305,7 @@ export function registerCouncil(server: McpServer, dependencies: { apiClientFact
             } finally {
                 resourceLease?.release();
             }
-        };
+        });
     const compatibleServer = server as unknown as {
         registerTool?: (name: string, config: { description: string; inputSchema: typeof CouncilParamsSchema }, handler: typeof handleCouncil) => unknown;
         tool?: (name: string, description: string, shape: typeof CouncilParamsShape, handler: typeof handleCouncil) => unknown;

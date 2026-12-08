@@ -41,6 +41,8 @@ import { registerGrok } from "./tools/grok.js";
 import { cleanOldCouncilTasks, scanCouncilTasksOnStartup } from "./council/background.js";
 import { runCouncilArtifactGc } from "./council/artifact-gc.js";
 import { initParentLs } from "./ls-client.js";
+import { coldWorkerMode } from "./cold-worker-mode.js";
+import { registerColdWorkerControl } from "./cold-worker-control.js";
 
 // === 进程生命周期 ===
 // ppid 绑定：与父 LS 进程同生共死（每 30s 检测一次）
@@ -54,16 +56,21 @@ const server = new McpServer({
 });
 
 // 注册所有 10 个工具
-registerExec(server);
-registerSession(server);
-registerBatch(server);
+if (!coldWorkerMode) {
+    registerExec(server);
+    registerSession(server);
+    registerBatch(server);
+}
 registerStatus(server);
-registerCodex(server);
-registerLaunch(server);
+if (!coldWorkerMode) {
+    registerCodex(server);
+    registerLaunch(server);
+}
 registerSmartSearch(server);
 registerCouncil(server);
 registerAgent(server);
 registerGrok(server);
+if (coldWorkerMode) registerColdWorkerControl(server);
 
 // === 使用指南 Resource ===
 server.resource(
@@ -521,6 +528,10 @@ stage_guard 属于 memory-store / broker 提供的阶段完整性验证工具，
 
 // === stdin 断开检测（含诊断增强） ===
 process.stdin.on("end", async () => {
+    if (coldWorkerMode) {
+        await cleanup();
+        process.exit(0);
+    }
     const parentAlive = isParentAlive();
     logStdinEvent(`stdin END — 父 LS ${parentAlive ? "仍存活（LS 内部重置?）" : "已死亡"}`);
     // 等 3 秒做诊断：区分 LS 真死 vs LS 抖动
@@ -546,8 +557,8 @@ process.stdin.on("error", async (err) => {
 
 // === 心跳检测：父 LS 进程存活检测（连续 3 次失败容错） ===
 let heartbeatIntervalMs = 30000;
-let heartbeatTimer = setInterval(heartbeatCheck, heartbeatIntervalMs);
-heartbeatTimer.unref();
+let heartbeatTimer = coldWorkerMode ? undefined : setInterval(heartbeatCheck, heartbeatIntervalMs);
+heartbeatTimer?.unref();
 let enableDuplicateRetirement = false;
 const DUPLICATE_RETIRE_IDLE_MS = 2 * 60 * 1000;
 
@@ -591,6 +602,10 @@ async function heartbeatCheck(): Promise<void> {
 
 // === 启动 ===
 async function main(): Promise<void> {
+    if (coldWorkerMode) {
+        await server.connect(new StdioServerTransport());
+        return;
+    }
 console.error(`[sandbox] MCP Server v${serverVersion} 启动中... (ppid=${process.ppid})`);
     logStdinEvent("STARTED");
 
@@ -680,16 +695,16 @@ main().catch((error) => {
 });
 
 // === 优雅关闭 ===
-let isClosing = false;
-const cleanup = async () => {
-    if (isClosing) return;
-    isClosing = true;
-    console.error("[sandbox] 正在关闭...");
+let cleanupPromise: Promise<void> | undefined;
+const cleanup = () => cleanupPromise ??= (async () => {
+    if (!coldWorkerMode) console.error("[sandbox] 正在关闭...");
     clearInterval(heartbeatTimer);
     await cleanupAgentClients();
-    closeAllSessions(); // 关闭所有 REPL 会话和子进程
-    cleanupCodexTasks(); // 清理所有后台 Codex 任务
-};
+    if (!coldWorkerMode) {
+        closeAllSessions();
+        cleanupCodexTasks();
+    }
+})();
 
 process.on("SIGINT", async () => {
     await cleanup();

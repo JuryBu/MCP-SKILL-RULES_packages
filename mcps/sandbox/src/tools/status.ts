@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { getLaunchRecoveryState } from "./launch.js";
+import { trackColdWorkerCall } from "../cold-worker-mode.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { touchActivity, appendTiming } from "../lifecycle.js";
 import { getCachedEnvInfo, detectEnvironment } from "../env-detector.js";
@@ -43,7 +44,7 @@ action:
 - envs: 可用语言环境列表（Python/Node/conda/bash）
 - gpu: GPU/CUDA/DirectML 详细信息
 - gc: 不传 gcScope 时清理过期临时文件与输出 artifact，并报告保留/无效数量；gcScope=council 时支持 dryRun/apply/restore/purge 的受控 council GC。服务启动会自动先 apply 托管 council artifact（includeLegacy=false），再按 15 天清理 task；legacy 迁移仍需显式 gc apply。task 目录只存 checkpoint 和 resume transcript 快照，不是完整 artifact 根目录；仅名称恰为 .preserve 的标记文件受保护`;
-    const handleStatus = async (params: Record<string, unknown>) => {
+    const handleStatus = trackColdWorkerCall(async (params: Record<string, unknown>) => {
             const startTime = Date.now();
             touchActivity();
 
@@ -76,7 +77,7 @@ action:
                     content: [{ type: "text" as const, text: `❌ 异常: ${err instanceof Error ? err.message : String(err)}` }],
                 };
             }
-        };
+        });
     const compatibleServer = server as unknown as {
         registerTool?: (name: string, config: { description: string; inputSchema: typeof StatusParamsSchema }, handler: typeof handleStatus) => unknown;
         tool?: (name: string, description: string, shape: typeof StatusParamsSchema.shape, handler: typeof handleStatus) => unknown;
