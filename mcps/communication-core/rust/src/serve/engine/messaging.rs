@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::serve::config::PrincipalConfig;
+use crate::serve::engine::ag_recovery;
 use crate::serve::engine::auth::{
     principal_allows_origin_kind, safe_utf8_prefix, sha256_hex, validate_allowed_attachment_path,
     ResolvedTarget,
@@ -22,12 +23,6 @@ use crate::serve::engine::auth::{
 use crate::serve::engine::errors::{send_status_hint, EngineError};
 use crate::serve::engine::status::resolve_target_for_caller;
 use crate::serve::engine::CoreEngine;
-use crate::serve::hosts::antigravity::{
-    classify_error_step, extract_cascade_config_from_generator_metadata,
-    PLAN_MODEL_RECOVERY_SUFFIX,
-};
-
-const PLAN_MODEL_RECOVERY_TEXT: &str = "（交流核心模型配置恢复通知：已自动补回原会话模型配置并恢复投递队列，请继续处理待读入站消息，本条无需单独回复。）";
 use crate::serve::hosts::codex::CodexProxyError;
 use crate::serve::relay::{RelayAttachmentRef, RelaySendRequest};
 use crate::serve::store::{
@@ -1498,7 +1493,10 @@ async fn execute_single_delivery(
                     let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await else {
                         continue;
                     };
-                    let Some(summary) = all.pointer(&format!("/trajectorySummaries/{conversation_id}")) else {
+                    let Some(summary) = all
+                        .get("trajectorySummaries")
+                        .and_then(|v| v.get(conversation_id))
+                    else {
                         continue;
                     };
                     let st = summary.get("status").and_then(Value::as_str).unwrap_or("IDLE");
@@ -1510,25 +1508,52 @@ async fn execute_single_delivery(
                         );
                     }
                     let prev_step_count = summary.get("stepCount").and_then(Value::as_u64).unwrap_or(0);
-                    let send_payload = json!({
+                    let mut send_payload = json!({
                         "cascadeId": conversation_id,
                         "items": [{ "text": formatted }],
                         "clientMessageId": delivery_id,
                         "deliveryStrategy": delivery_strategy,
                         "blocking": false,
                     });
+                    // Feature 1: ONLY when NOT RUNNING, if target's tail shows explicit cleared/missing
+                    // model config, attach exact original planner cascadeConfig to this SAME normal send
+                    // (zero extra messages, zero model switching, zero-op once upstream fixes the bug).
+                    let attached_proactive_cfg = if !running {
+                        ag_recovery::maybe_resolve_proactive_cascade_config(
+                            &engine.ag_recovery_config,
+                            &engine.ag_recovery_state,
+                            ag,
+                            ep,
+                            conversation_id,
+                            summary,
+                            Utc::now(),
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    let had_proactive_cfg = attached_proactive_cfg.is_some();
+                    if let Some(cfg_val) = attached_proactive_cfg {
+                        send_payload["cascadeConfig"] = cfg_val;
+                    }
                     match ag.call_rpc(ep, "SendUserCascadeMessage", &send_payload).await {
                         Ok(_) => {
-                            // Plan 14 / dev-v17: spawn non-blocking async check ONLY when not already RUNNING;
-                            // cooldown is claimed inside the check ONLY after confirming an actual `plan_model_not_specified` error step.
-                            if !running {
+                            if had_proactive_cfg {
+                                engine
+                                    .ag_recovery_state
+                                    .invalidate_user_config_cache(conversation_id);
+                            }
+                            // Plan 14 / dev-v17: spawn non-blocking async check ONLY when not already RUNNING
+                            // AND we did NOT just attach proactive cascadeConfig (avoids duplicate retry if
+                            // recovered config itself was rejected).
+                            if !running && !had_proactive_cfg {
                                 let eng_clone = Arc::clone(engine);
                                 let ag_clone = Arc::clone(ag);
                                 let ep_clone = ep.clone();
                                 let cid_clone = conversation_id.to_string();
                                 let did_clone = delivery_id.to_string();
                                 tokio::spawn(async move {
-                                    async_plan_model_recovery_check(
+                                    ag_recovery::async_plan_model_recovery_check(
                                         eng_clone,
                                         ag_clone,
                                         ep_clone,
@@ -2261,229 +2286,4 @@ fn maybe_spawn_qq_offline_alert(engine: &Arc<CoreEngine>, reason: &str) {
         });
         let _ = handle_send_message(&eng, &principal, &cfg.caller, &args).await;
     });
-}
-
-#[cfg(windows)]
-enum GenMetaProbe {
-    Hit(Vec<Value>),
-    Empty,
-    TooLarge,
-    Error,
-}
-
-#[cfg(windows)]
-fn extract_config_from_gen_meta_list(entries: &[Value], prev_step_count: u64) -> Option<Value> {
-    for entry in entries.iter().rev() {
-        if let Some(indices) = entry.get("stepIndices").and_then(Value::as_array) {
-            if !indices.is_empty() {
-                let mut valid = true;
-                let mut max_idx: u64 = 0;
-                for idx in indices {
-                    match idx.as_u64() {
-                        Some(v) => {
-                            if v > max_idx {
-                                max_idx = v;
-                            }
-                        }
-                        None => {
-                            valid = false;
-                            break;
-                        }
-                    }
-                }
-                if !valid || (prev_step_count > 0 && max_idx >= prev_step_count) {
-                    continue;
-                }
-            }
-        }
-        if let Some(cfg) = extract_cascade_config_from_generator_metadata(entry) {
-            return Some(cfg);
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
-async fn probe_gen_meta_offset(
-    ag: &crate::serve::hosts::antigravity::AntigravityLsClient,
-    ep: &crate::serve::hosts::antigravity::ResolvedLsEndpoint,
-    cascade_id: &str,
-    offset: u64,
-) -> GenMetaProbe {
-    match ag
-        .call_rpc(
-            ep,
-            "GetCascadeTrajectoryGeneratorMetadata",
-            &json!({ "cascadeId": cascade_id, "generatorMetadataOffset": offset }),
-        )
-        .await
-    {
-        Ok(meta_resp) => {
-            if let Some(entries) = meta_resp.get("generatorMetadata").and_then(Value::as_array) {
-                if !entries.is_empty() {
-                    return GenMetaProbe::Hit(entries.clone());
-                }
-            }
-            GenMetaProbe::Empty
-        }
-        Err(crate::serve::hosts::antigravity::AntigravityLsError::InvalidResponse(_)) => {
-            GenMetaProbe::TooLarge
-        }
-        Err(_) => GenMetaProbe::Error,
-    }
-}
-
-/// Bounded exponential expansion + binary search backoff to locate the tail of
-/// `GetCascadeTrajectoryGeneratorMetadata` within the 4 MiB RPC cap (`antigravity-ls.mjs` parity).
-#[cfg(windows)]
-async fn probe_cascade_config_from_gen_meta(
-    ag: &crate::serve::hosts::antigravity::AntigravityLsClient,
-    ep: &crate::serve::hosts::antigravity::ResolvedLsEndpoint,
-    cascade_id: &str,
-    prev_step_count: u64,
-) -> Option<Value> {
-    const MAX_PROBES: usize = 18;
-    let mut probes: usize = 0;
-    let mut lo: u64 = 0;
-    let mut hi: Option<u64> = None;
-
-    if prev_step_count <= 32 {
-        probes += 1;
-        match probe_gen_meta_offset(ag, ep, cascade_id, 0).await {
-            GenMetaProbe::Hit(entries) => {
-                return extract_config_from_gen_meta_list(&entries, prev_step_count);
-            }
-            GenMetaProbe::TooLarge => {
-                lo = 1;
-            }
-            GenMetaProbe::Empty | GenMetaProbe::Error => {
-                return None;
-            }
-        }
-    }
-
-    let max_upper = prev_step_count.saturating_add(16).max(1_000_000);
-    let mut cursor = lo.max((prev_step_count / 4).max(1));
-    while hi.is_none() && probes < MAX_PROBES {
-        probes += 1;
-        match probe_gen_meta_offset(ag, ep, cascade_id, cursor).await {
-            GenMetaProbe::Hit(entries) => {
-                return extract_config_from_gen_meta_list(&entries, prev_step_count);
-            }
-            GenMetaProbe::Error => return None,
-            GenMetaProbe::Empty => {
-                hi = Some(cursor);
-                break;
-            }
-            GenMetaProbe::TooLarge => {
-                lo = cursor.saturating_add(1);
-                if cursor >= max_upper {
-                    break;
-                }
-                cursor = max_upper.min(lo.max(cursor.saturating_mul(2)));
-            }
-        }
-    }
-
-    if let Some(mut hi_val) = hi {
-        while lo < hi_val && probes < MAX_PROBES {
-            let mid = lo + (hi_val - lo) / 2;
-            probes += 1;
-            match probe_gen_meta_offset(ag, ep, cascade_id, mid).await {
-                GenMetaProbe::Hit(entries) => {
-                    return extract_config_from_gen_meta_list(&entries, prev_step_count);
-                }
-                GenMetaProbe::Error => return None,
-                GenMetaProbe::Empty => {
-                    hi_val = mid;
-                }
-                GenMetaProbe::TooLarge => {
-                    lo = mid.saturating_add(1);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Plan 14 / dev-v17 async recovery: check if Antigravity LS recorded a bare `plan_model_not_specified`
-/// error step at `stepOffset >= prev_step_count` and resend once with declarative `cascadeConfig`
-/// recovered via bounded `GetCascadeTrajectoryGeneratorMetadata` exponential+binary probe using
-/// `${delivery_id}:plan-model-recovery` and the short recovery notice (NEVER resending the full original message body).
-#[cfg(windows)]
-async fn async_plan_model_recovery_check(
-    engine: Arc<CoreEngine>,
-    ag: Arc<crate::serve::hosts::antigravity::AntigravityLsClient>,
-    ep: crate::serve::hosts::antigravity::ResolvedLsEndpoint,
-    cascade_id: String,
-    delivery_id: String,
-    prev_step_count: u64,
-) {
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let Ok(resp) = ag
-        .call_rpc(
-            &ep,
-            "GetCascadeTrajectorySteps",
-            &json!({
-                "cascadeId": cascade_id,
-                "stepOffset": prev_step_count,
-            }),
-        )
-        .await
-    else {
-        return;
-    };
-    let Some(steps) = resp.get("steps").and_then(Value::as_array) else {
-        return;
-    };
-    let err_idx = steps.iter().rposition(|s| {
-        classify_error_step(s).is_some_and(|c| c.code == "plan_model_not_specified")
-    });
-    let Some(err_idx) = err_idx else {
-        return;
-    };
-    // Guard against clobbering user manual model-switch (`already_progressed` parity with Plan 14)
-    let progressed_after = steps[err_idx + 1..].iter().any(|s| {
-        let ty = s.get("type").and_then(Value::as_str).unwrap_or("");
-        let st = s.get("status").and_then(Value::as_str).unwrap_or("");
-        !ty.is_empty()
-            && !ty.contains("ERROR")
-            && st != "CORTEX_STEP_STATUS_ERROR"
-            && !matches!(
-                ty,
-                "CORTEX_STEP_TYPE_CHECKPOINT"
-                    | "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE"
-                    | "CORTEX_STEP_TYPE_CONVERSATION_HISTORY"
-                    | "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"
-            )
-    });
-    if progressed_after {
-        return;
-    }
-
-    // Claim per-conversation 30s recovery cooldown ONLY after confirming an actual `plan_model_not_specified` error step
-    if !engine.try_claim_plan_model_recovery(&cascade_id) {
-        return;
-    }
-
-    let Some(cascade_config) =
-        probe_cascade_config_from_gen_meta(&ag, &ep, &cascade_id, prev_step_count).await
-    else {
-        return;
-    };
-    let recovery_id = format!("{delivery_id}{PLAN_MODEL_RECOVERY_SUFFIX}");
-    let _ = ag
-        .call_rpc(
-            &ep,
-            "SendUserCascadeMessage",
-            &json!({
-                "cascadeId": cascade_id,
-                "items": [{ "text": PLAN_MODEL_RECOVERY_TEXT }],
-                "clientMessageId": recovery_id,
-                "cascadeConfig": cascade_config,
-                "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
-                "blocking": false,
-            }),
-        )
-        .await;
 }

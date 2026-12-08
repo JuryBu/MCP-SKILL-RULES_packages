@@ -224,6 +224,63 @@ pub struct DeploymentConfig {
     pub text_relay: Option<TextRelayDeploymentConfig>,
     #[serde(default, rename = "qqOfflineAlert")]
     pub qq_offline_alert: Option<Value>,
+    #[serde(default, rename = "antigravityRecovery")]
+    pub antigravity_recovery: Option<AntigravityRecoveryConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AntigravityRecoveryConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true", rename = "proactiveConfigRefresh")]
+    pub proactive_config_refresh: bool,
+    #[serde(default = "default_true", rename = "idleGuardianEnabled")]
+    pub idle_guardian_enabled: bool,
+    #[serde(default = "default_true", rename = "transientRetryEnabled")]
+    pub transient_retry_enabled: bool,
+    #[serde(default = "default_ag_recovery_poll_ms", rename = "pollIntervalMs")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_plan_model_grace_secs", rename = "planModelGraceSecs")]
+    pub plan_model_grace_secs: u64,
+    #[serde(default = "default_transient_grace_secs", rename = "transientGraceSecs")]
+    pub transient_grace_secs: u64,
+    #[serde(default = "default_max_error_age_secs", rename = "maxErrorAgeSecs")]
+    pub max_error_age_secs: u64,
+}
+
+impl Default for AntigravityRecoveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            proactive_config_refresh: true,
+            idle_guardian_enabled: true,
+            transient_retry_enabled: true,
+            poll_interval_ms: default_ag_recovery_poll_ms(),
+            plan_model_grace_secs: default_plan_model_grace_secs(),
+            transient_grace_secs: default_transient_grace_secs(),
+            max_error_age_secs: default_max_error_age_secs(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_ag_recovery_poll_ms() -> u64 {
+    30_000
+}
+
+fn default_plan_model_grace_secs() -> u64 {
+    20
+}
+
+fn default_transient_grace_secs() -> u64 {
+    180
+}
+
+fn default_max_error_age_secs() -> u64 {
+    1_800
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

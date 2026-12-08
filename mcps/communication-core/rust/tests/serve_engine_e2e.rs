@@ -198,6 +198,7 @@ async fn exercises_full_14_tool_engine_over_http_with_graceful_errors_and_wait_w
         cloud_relay: None,
         text_relay: None,
         qq_offline_alert: None,
+        antigravity_recovery: None,
     };
 
     let store = CoreStore::open(&state_dir.join("core.sqlite")).unwrap();
@@ -865,6 +866,7 @@ async fn cron_half_hour_and_external_event_origin_envelope_match_node_contract()
         cloud_relay: None,
         text_relay: None,
         qq_offline_alert: None,
+        antigravity_recovery: None,
     };
     let store = CoreStore::open(&state_dir.join("core.sqlite")).unwrap();
     let engine = CoreEngine::build(store, cfg, state_dir, Some(deployment)).unwrap();
@@ -1434,6 +1436,7 @@ async fn super_admin_lists_all_boards_with_membership_flags_while_normal_agent_s
         cloud_relay: None,
         text_relay: None,
         qq_offline_alert: None,
+        antigravity_recovery: None,
     };
 
     let engine = CoreEngine::build(store, cfg, state_dir, Some(deployment)).unwrap();

@@ -19,7 +19,7 @@ use crate::serve::engine::auth::{
 use crate::serve::engine::contacts::resolve_contact_alias;
 use crate::serve::engine::errors::EngineError;
 use crate::serve::engine::CoreEngine;
-use crate::serve::hosts::antigravity::{evaluate_execution_failure, PLAN_MODEL_RECOVERY_SUFFIX};
+use crate::serve::hosts::antigravity::{evaluate_execution_failure, is_recovery_client_message_id};
 use crate::serve::hosts::codex::CodexProxyClient;
 use crate::serve::store::{
     identity_key, ActivityScope, ActivityWindow, ContactTarget, StoreIdentity,
@@ -617,7 +617,8 @@ async fn observe_antigravity_status(
                 if let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await {
                     host_online = true;
                     if let Some(summary) = all
-                        .pointer(&format!("/trajectorySummaries/{}", resolved.identity.conversation_id))
+                        .get("trajectorySummaries")
+                        .and_then(|v| v.get(&resolved.identity.conversation_id))
                     {
                         exists = true;
                         let st = summary.get("status").and_then(Value::as_str).unwrap_or("IDLE");
@@ -1180,7 +1181,10 @@ pub async fn handle_read_recent_snapshot(
                 }
                 for ep in &endpoints {
                     if let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await {
-                        if let Some(sum) = all.pointer(&format!("/trajectorySummaries/{}", resolved.identity.conversation_id)) {
+                        if let Some(sum) = all
+                            .get("trajectorySummaries")
+                            .and_then(|v| v.get(&resolved.identity.conversation_id))
+                        {
                             let step_count = sum.get("stepCount").and_then(Value::as_u64).unwrap_or(0);
                             let start = step_count.saturating_sub(64);
                             if let Ok(resp) = ag
@@ -1196,9 +1200,9 @@ pub async fn handle_read_recent_snapshot(
                             {
                                 if let Some(steps) = resp.get("steps").and_then(Value::as_array) {
                                     for step in steps {
-                                        // Silently skip legitimate `:plan-model-recovery` steps (Plan 14 parity)
+                                        // Silently skip legitimate recovery steps (Plan 14 / idle guardian parity)
                                         if let Some(cid) = step.pointer("/userInput/clientMessageId").and_then(Value::as_str) {
-                                            if cid.ends_with(PLAN_MODEL_RECOVERY_SUFFIX) {
+                                            if is_recovery_client_message_id(cid) {
                                                 continue;
                                             }
                                         }

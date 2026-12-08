@@ -28,6 +28,12 @@ const MAX_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CASCADE_CONFIG_BYTES: usize = 64 * 1024;
 
 pub const PLAN_MODEL_RECOVERY_SUFFIX: &str = ":plan-model-recovery";
+pub const AUTO_RECOVERY_SUFFIX: &str = ":ag-auto-recovery";
+
+pub fn is_recovery_client_message_id(client_message_id: &str) -> bool {
+    client_message_id.ends_with(PLAN_MODEL_RECOVERY_SUFFIX)
+        || client_message_id.ends_with(AUTO_RECOVERY_SUFFIX)
+}
 
 #[derive(Debug, Error)]
 pub enum AntigravityLsError {
@@ -35,6 +41,8 @@ pub enum AntigravityLsError {
     Unavailable(String),
     #[error("ls_unauthorized")]
     Unauthorized,
+    #[error("ls_response_too_large")]
+    ResponseTooLarge,
     #[error("ls_invalid_response: {0}")]
     InvalidResponse(String),
     #[error("ls_unsupported_method: {0}")]
@@ -52,21 +60,53 @@ pub struct ResolvedLsEndpoint {
     pub host_ports: Vec<u16>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorRetryability {
+    Never,
+    PlanModel,
+    TransientLimited,
+    LongBackoff,
+}
+
+impl ErrorRetryability {
+    pub fn is_auto_recoverable(self) -> bool {
+        matches!(self, Self::PlanModel | Self::TransientLimited)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClassifiedErrorStep {
+    /// Stable 4-value Plan 14 contract (`plan_model_not_specified | api_error | policy_blocked | executor_error`).
     pub code: String,
+    /// Fine-grained subcode for recovery & diagnostics (`location_not_supported`, `invalid_argument`, `not_found`, etc.).
+    pub detail_code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occurred_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub should_show_user: Option<bool>,
+    pub retryability: ErrorRetryability,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecutionFailureSummary {
+    /// Stable 4-value Plan 14 contract preserved for Node & cross-machine status parity.
     pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occurred_at: Option<String>,
     pub current: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub termination_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub should_show_user: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
 }
 
 const VALID_TERMINATION_REASONS: &[&str] = &[
@@ -120,13 +160,88 @@ fn is_error_step(step: &Value) -> bool {
         || obj.get("errorMessage").is_some_and(Value::is_object)
 }
 
-fn is_user_input_step(step: &Value) -> bool {
+pub fn is_user_input_step(step: &Value) -> bool {
     let Some(obj) = step.as_object() else {
         return false;
     };
     let t = obj.get("type").and_then(Value::as_str).unwrap_or("");
     matches!(t, "user_input" | "CORTEX_STEP_TYPE_USER_INPUT")
         || obj.get("userInput").is_some_and(Value::is_object)
+}
+
+pub fn user_input_step_has_valid_config(step: &Value) -> bool {
+    if !is_user_input_step(step) {
+        return false;
+    }
+    let status = step.get("status").and_then(Value::as_str).unwrap_or("");
+    if matches!(status, "CLEARED" | "CORTEX_STEP_STATUS_CLEARED") {
+        return false;
+    }
+    let Some(ui) = step.get("userInput").and_then(Value::as_object) else {
+        return false;
+    };
+    for key in ["userConfig", "lastUserConfig"] {
+        if let Some(model) = ui
+            .get(key)
+            .and_then(|v| v.pointer("/plannerConfig/planModel"))
+            .and_then(Value::as_str)
+        {
+            if is_valid_plan_model_id(model) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strictly distinguish top-level interactive root conversations from subagents or killed/empty trajectories.
+pub fn is_root_live_conversation_summary(cascade_id: &str, summary: &Value) -> bool {
+    let Some(obj) = summary.as_object() else {
+        return false;
+    };
+    if obj.get("killed").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let title = obj
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if title.is_empty() {
+        return false;
+    }
+    if obj.get("stepCount").and_then(Value::as_u64).unwrap_or(0) < 4 {
+        return false;
+    }
+    if obj.get("lastUserInputStepIndex").and_then(Value::as_u64).is_none() {
+        return false;
+    }
+    if let Some(meta) = obj.get("trajectoryMetadata").and_then(Value::as_object) {
+        if meta
+            .get("parentConversationId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return false;
+        }
+        if meta.get("subagentSpec").is_some_and(|v| !v.is_null()) {
+            return false;
+        }
+        if meta.get("nestingDepth").and_then(Value::as_u64).unwrap_or(0) > 0 {
+            return false;
+        }
+        if let Some(root_id) = meta
+            .get("rootConversationId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if root_id != cascade_id {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn is_planner_response_step(step: &Value) -> bool {
@@ -145,7 +260,7 @@ fn is_error_status(step: &Value) -> bool {
     )
 }
 
-fn is_real_execution_progress_step(step: &Value) -> bool {
+pub fn is_real_execution_progress_step(step: &Value) -> bool {
     if !step.is_object() || is_error_step(step) || is_error_status(step) || is_user_input_step(step)
     {
         return false;
@@ -169,32 +284,58 @@ fn is_real_execution_progress_step(step: &Value) -> bool {
     !step_type.is_empty()
 }
 
+pub fn step_absolute_index(step: &Value, fallback_abs_idx: u64) -> u64 {
+    step.pointer("/metadata/sourceTrajectoryStepInfo/stepIndex")
+        .and_then(Value::as_u64)
+        .unwrap_or(fallback_abs_idx)
+}
+
 pub fn classify_error_step(step: &Value) -> Option<ClassifiedErrorStep> {
     if !is_error_step(step) {
         return None;
     }
+    let err_obj = step.pointer("/errorMessage/error").and_then(Value::as_object);
     let mut parts = Vec::new();
-    if let Some(err_obj) = step.pointer("/errorMessage/error").and_then(Value::as_object) {
-        for key in ["shortError", "modelErrorMessage", "userErrorMessage"] {
-            if let Some(s) = err_obj.get(key).and_then(Value::as_str) {
+    let mut error_code_num: Option<i64> = None;
+    let mut error_id: Option<String> = None;
+    if let Some(obj) = err_obj {
+        error_code_num = obj.get("errorCode").and_then(Value::as_i64);
+        error_id = obj
+            .get("errorId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_string);
+        for (key, cap) in [
+            ("shortError", 1024usize),
+            ("modelErrorMessage", 1024),
+            ("details", 2048),
+            ("userErrorMessage", 512),
+            ("fullError", 2048),
+        ] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
                 if !s.is_empty() {
-                    parts.push(s.chars().take(1024).collect::<String>());
+                    parts.push(s.chars().take(cap).collect::<String>());
                 }
             }
         }
     }
-    let primary = parts.join(" ");
-    let scan = if !primary.is_empty() {
-        primary
-    } else {
-        step.pointer("/errorMessage/error/fullError")
-            .and_then(Value::as_str)
-            .map(|s| s.chars().take(1024).collect::<String>())
-            .unwrap_or_default()
-    };
+    let scan = parts.join(" ");
+    let should_show_user = step.pointer("/errorMessage/shouldShowUser").and_then(Value::as_bool);
 
     static POLICY_RE: OnceLock<Regex> = OnceLock::new();
     static PLAN_MODEL_RE: OnceLock<Regex> = OnceLock::new();
+    static CONSTRUCT_RE: OnceLock<Regex> = OnceLock::new();
+    static LOCATION_RE: OnceLock<Regex> = OnceLock::new();
+    static QUOTA_RE: OnceLock<Regex> = OnceLock::new();
+    static AUTH_RE: OnceLock<Regex> = OnceLock::new();
+    static FATAL_REQ_RE: OnceLock<Regex> = OnceLock::new();
+    static INVALID_ARG_RE: OnceLock<Regex> = OnceLock::new();
+    static NOT_FOUND_RE: OnceLock<Regex> = OnceLock::new();
+    static CAPACITY_RE: OnceLock<Regex> = OnceLock::new();
+    static NETWORK_RE: OnceLock<Regex> = OnceLock::new();
+    static EOF_NET_RE: OnceLock<Regex> = OnceLock::new();
+    static EOF_PARSE_RE: OnceLock<Regex> = OnceLock::new();
     static API_RE_CI: OnceLock<Regex> = OnceLock::new();
     static API_RE_CS: OnceLock<Regex> = OnceLock::new();
 
@@ -204,26 +345,84 @@ pub fn classify_error_step(step: &Value) -> Option<ClassifiedErrorStep> {
     let plan_model_re = PLAN_MODEL_RE.get_or_init(|| {
         Regex::new(r"(?i)plan\s+model\s+not\s+specified|you\s+must\s+specify\s+a\s+valid\s+model").unwrap()
     });
+    let construct_re = CONSTRUCT_RE.get_or_init(|| {
+        Regex::new(r"(?i)failed\s+to\s+construct\s+executor").unwrap()
+    });
+    let location_re = LOCATION_RE.get_or_init(|| {
+        Regex::new(r"(?i)user\s+location\s+is\s+not\s+supported|location\s+is\s+not\s+supported|unsupported\s+(?:region|location)|region\s+(?:is\s+)?not\s+supported").unwrap()
+    });
+    let quota_re = QUOTA_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bRESOURCE_EXHAUSTED\b|quota\s+exceeded|rate\s+limit|\b(?:code\s+429|HTTP\s+429)\b").unwrap()
+    });
+    let auth_re = AUTH_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:UNAUTHENTICATED|PERMISSION_DENIED)\b|\b(?:code\s+(?:401|403)|HTTP\s+(?:401|403))\b|api\s+key\s+not\s+valid|invalid\s+api\s+key").unwrap()
+    });
+    let fatal_req_re = FATAL_REQ_RE.get_or_init(|| {
+        Regex::new(r"(?i)exceeds?\s+the\s+maximum(?:\s+number\s+of\s+tokens)?|prompt\s+is\s+too\s+long|context\s+length\s+exceeded|payload\s+size\s+exceed|unsupported\s+mime|unable\s+to\s+process\s+input|invalid\s+json\s+payload|invalid\s+image|billing|account\s+suspended|models/[A-Za-z0-9._:/-]+\s+is\s+not\s+found").unwrap()
+    });
+    let invalid_arg_re = INVALID_ARG_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bINVALID_ARGUMENT\b|Request\s+contains\s+an\s+invalid\s+argument").unwrap()
+    });
+    let not_found_re = NOT_FOUND_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bNOT_FOUND\b|Requested\s+entity\s+was\s+not\s+found|\b(?:code\s+404|HTTP\s+404)\b").unwrap()
+    });
+    let capacity_re = CAPACITY_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bUNAVAILABLE\b|No\s+capacity\s+available|\b(?:code\s+503|HTTP\s+503)\b").unwrap()
+    });
+    let network_re = NETWORK_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:wsarecv|ECONNRESET|ECONNREFUSED|ETIMEDOUT|DEADLINE_EXCEEDED)\b|forcibly\s+closed|stream\s+idle\s+timeout|network\s+issue\s+connecting").unwrap()
+    });
+    let eof_net_re = EOF_NET_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:streamGenerateContent|https?://|read\s+tcp|tls:|http2).*\bEOF\b|\bEOF\b.*(?:streamGenerateContent|https?://|read\s+tcp|connection)").unwrap()
+    });
+    let eof_parse_re = EOF_PARSE_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:parse|json|yaml|toml|protobuf).*\bEOF\b").unwrap()
+    });
     let api_re_ci = API_RE_CI.get_or_init(|| {
-        Regex::new(r"(?i)\bapi\s+error\b|streamGenerateContent|\b(?:code\s+(?:400|401|403|404|429|500|502|503|504)|HTTP\s+(?:400|401|403|404|429|5\d\d))\b|\b(?:EOF|wsarecv|ECONNRESET|ECONNREFUSED|ETIMEDOUT|TLS|forcibly\s+closed|request\s+failed)\b").unwrap()
+        Regex::new(r"(?i)\bapi\s+error\b|streamGenerateContent|\b(?:code\s+(?:400|401|403|404|429|500|502|503|504)|HTTP\s+(?:400|401|403|404|429|5\d\d))\b|\b(?:TLS|request\s+failed)\b").unwrap()
     });
     let api_re_cs = API_RE_CS.get_or_init(|| {
-        Regex::new(r"\b(?:FAILED_PRECONDITION|RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL|NOT_FOUND)\b").unwrap()
+        Regex::new(r"\b(?:FAILED_PRECONDITION|INTERNAL)\b").unwrap()
     });
 
-    let code = if policy_re.is_match(&scan) {
-        "policy_blocked"
+    // Strip URL path `v1internal` before matching uppercase `INTERNAL`
+    let scan_no_v1internal = scan.replace("v1internal", "");
+
+    let (code, detail_code, retryability) = if policy_re.is_match(&scan) {
+        ("policy_blocked", "policy_blocked", ErrorRetryability::Never)
     } else if plan_model_re.is_match(&scan) {
-        "plan_model_not_specified"
-    } else if api_re_ci.is_match(&scan) || api_re_cs.is_match(&scan) {
-        "api_error"
+        ("plan_model_not_specified", "plan_model_not_specified", ErrorRetryability::PlanModel)
+    } else if construct_re.is_match(&scan) {
+        ("executor_error", "executor_construct_error", ErrorRetryability::Never)
+    } else if location_re.is_match(&scan) {
+        ("api_error", "location_not_supported", ErrorRetryability::Never)
+    } else if error_code_num == Some(429) || quota_re.is_match(&scan) {
+        ("api_error", "quota_exhausted", ErrorRetryability::Never)
+    } else if matches!(error_code_num, Some(401 | 403)) || auth_re.is_match(&scan) {
+        ("api_error", "auth_forbidden", ErrorRetryability::Never)
+    } else if fatal_req_re.is_match(&scan) {
+        ("api_error", "fatal_request_error", ErrorRetryability::Never)
+    } else if invalid_arg_re.is_match(&scan) {
+        ("api_error", "invalid_argument", ErrorRetryability::TransientLimited)
+    } else if error_code_num == Some(404) || not_found_re.is_match(&scan) {
+        ("api_error", "not_found", ErrorRetryability::TransientLimited)
+    } else if error_code_num == Some(503) || capacity_re.is_match(&scan) {
+        ("api_error", "capacity_unavailable", ErrorRetryability::LongBackoff)
+    } else if network_re.is_match(&scan) || (eof_net_re.is_match(&scan) && !eof_parse_re.is_match(&scan)) {
+        ("api_error", "network_transient", ErrorRetryability::TransientLimited)
+    } else if api_re_ci.is_match(&scan) || api_re_cs.is_match(&scan_no_v1internal) {
+        ("api_error", "api_error", ErrorRetryability::Never)
     } else {
-        "executor_error"
+        ("executor_error", "executor_error", ErrorRetryability::Never)
     };
 
     Some(ClassifiedErrorStep {
         code: code.to_string(),
+        detail_code: detail_code.to_string(),
         occurred_at: step_occurred_at(step),
+        error_id,
+        should_show_user,
+        retryability,
     })
 }
 
@@ -254,9 +453,13 @@ pub fn evaluate_execution_failure(
         if !progressed {
             return Some(ExecutionFailureSummary {
                 code: err.code,
+                detail_code: Some(err.detail_code),
                 occurred_at: err.occurred_at,
                 current: !running,
                 termination_reason: safe_term,
+                error_id: err.error_id,
+                should_show_user: err.should_show_user,
+                retryable: Some(err.retryability.is_auto_recoverable()),
             });
         }
         if safe_term.as_deref() == Some("EXECUTOR_TERMINATION_REASON_ERROR") {
@@ -266,17 +469,25 @@ pub fn evaluate_execution_failure(
                 let occurred = tail.filter(|s| is_error_status(s)).and_then(step_occurred_at);
                 return Some(ExecutionFailureSummary {
                     code: "executor_error".to_string(),
+                    detail_code: Some("executor_error".to_string()),
                     occurred_at: occurred,
                     current: !running,
                     termination_reason: safe_term,
+                    error_id: None,
+                    should_show_user: None,
+                    retryable: Some(false),
                 });
             }
         }
         return Some(ExecutionFailureSummary {
             code: err.code,
+            detail_code: Some(err.detail_code),
             occurred_at: err.occurred_at,
             current: false,
             termination_reason: safe_term,
+            error_id: err.error_id,
+            should_show_user: err.should_show_user,
+            retryable: Some(err.retryability.is_auto_recoverable()),
         });
     }
 
@@ -286,9 +497,13 @@ pub fn evaluate_execution_failure(
         let occurred = tail.filter(|s| is_error_status(s)).and_then(step_occurred_at);
         return Some(ExecutionFailureSummary {
             code: "executor_error".to_string(),
+            detail_code: Some("executor_error".to_string()),
             occurred_at: occurred,
             current: !running && !tail_completed,
             termination_reason: safe_term,
+            error_id: None,
+            should_show_user: None,
+            retryable: Some(false),
         });
     }
 
@@ -346,6 +561,48 @@ pub fn extract_cascade_config_from_generator_metadata(entry: &Value) -> Option<V
     }
     if let Some(decl) = raw_planner.get("declarativeMixinConfig").filter(|v| v.is_object()) {
         planner_cfg.insert("declarativeMixinConfig".to_string(), decl.clone());
+    }
+    if let Some(raw_disc) = raw_planner
+        .get("customizationDiscoveryConfig")
+        .and_then(Value::as_object)
+    {
+        let mut discovery = serde_json::Map::new();
+        if let Some(names) = raw_disc
+            .get("skills")
+            .and_then(|v| v.get("builtinSkillNames"))
+            .and_then(Value::as_array)
+        {
+            let clean: Vec<Value> = names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_string()))
+                .collect();
+            if !clean.is_empty() {
+                discovery.insert("skills".to_string(), json!({ "builtinSkillNames": clean }));
+            }
+        }
+        if let Some(names) = raw_disc
+            .get("agents")
+            .and_then(|v| v.get("builtinAgentNames"))
+            .and_then(Value::as_array)
+        {
+            let clean: Vec<Value> = names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_string()))
+                .collect();
+            if !clean.is_empty() {
+                discovery.insert("agents".to_string(), json!({ "builtinAgentNames": clean }));
+            }
+        }
+        if !discovery.is_empty() {
+            planner_cfg.insert(
+                "customizationDiscoveryConfig".to_string(),
+                Value::Object(discovery),
+            );
+        }
     }
     if let Some(policy) = entry
         .pointer("/plannerConfig/toolConfig/runCommand/autoCommandConfig/autoExecutionPolicy")
@@ -624,6 +881,10 @@ impl AntigravityLsClient {
                 self.invalidate_discovery_cache();
                 return Err(AntigravityLsError::Unauthorized);
             }
+            if status == 400 || status == 404 || status == 422 {
+                // Application-level HTTP 4xx on a live LS port MUST NOT invalidate process discovery cache
+                return Err(AntigravityLsError::InvalidResponse(format!("http status {status}")));
+            }
             if status != 200 {
                 last_err = AntigravityLsError::Unavailable(format!("http status {status}"));
                 continue;
@@ -631,30 +892,42 @@ impl AntigravityLsClient {
 
             let mut resp_body = resp.into_body();
             let mut raw = Vec::new();
-            let mut ok_read = true;
-            while let Some(frame_res) = timeout(self.timeout, resp_body.frame())
-                .await
-                .ok()
-                .flatten()
-            {
-                match frame_res {
-                    Ok(frame) => {
+            let mut too_large = false;
+            let mut body_timed_out = false;
+            let mut stream_err = false;
+            loop {
+                match timeout(self.timeout, resp_body.frame()).await {
+                    Err(_) => {
+                        body_timed_out = true;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(Ok(frame))) => {
                         if let Some(chunk) = frame.data_ref() {
                             if raw.len().saturating_add(chunk.len()) > MAX_RPC_RESPONSE_BYTES {
-                                ok_read = false;
+                                too_large = true;
                                 break;
                             }
                             raw.extend_from_slice(chunk);
                         }
                     }
-                    Err(_) => {
-                        ok_read = false;
+                    Ok(Some(Err(_))) => {
+                        stream_err = true;
                         break;
                     }
                 }
             }
-            if !ok_read {
-                last_err = AntigravityLsError::InvalidResponse("response too large or stream error".to_string());
+            if too_large {
+                // Bounded response-cap hit on a live LS port (e.g. gen_metadata binary search):
+                // never invalidate process discovery cache!
+                return Err(AntigravityLsError::ResponseTooLarge);
+            }
+            if body_timed_out {
+                last_err = AntigravityLsError::Unavailable("rpc body timeout".to_string());
+                continue;
+            }
+            if stream_err {
+                last_err = AntigravityLsError::InvalidResponse("stream error".to_string());
                 continue;
             }
             let parsed: Value = serde_json::from_slice(&raw)

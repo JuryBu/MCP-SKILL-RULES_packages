@@ -2,6 +2,7 @@
 //! SQLite `CoreStore`, native host/channel clients, pluggable M4 `RelayBridge`,
 //! lock-free event wakeup broadcasts, and background dispatch/event loops.
 
+pub mod ag_recovery;
 pub mod auth;
 pub mod board_notifier;
 pub mod boards;
@@ -31,8 +32,8 @@ use crate::serve::channels::catlink::CatLinkClient;
 use crate::serve::channels::napcat_mcp::{NapcatMcpClient, NapcatMcpConfig};
 use crate::serve::channels::onebot::OneBotClient;
 use crate::serve::config::{
-    BoardsDeploymentConfig, DeploymentConfig, EventsDeploymentConfig, PrincipalConfig,
-    ScopeConfig, ServiceConfig,
+    AntigravityRecoveryConfig, BoardsDeploymentConfig, DeploymentConfig, EventsDeploymentConfig,
+    PrincipalConfig, ScopeConfig, ServiceConfig,
 };
 use crate::serve::engine::auth::resolve_caller_identity;
 use crate::serve::engine::contacts::AddressBookState;
@@ -127,6 +128,8 @@ pub struct CoreEngine {
     pub events_config: Option<EventsDeploymentConfig>,
     pub webhook_event_caller: Option<StoreIdentity>,
     pub qq_offline_config: Option<QqOfflineRuntimeConfig>,
+    pub ag_recovery_config: AntigravityRecoveryConfig,
+    pub ag_recovery_state: Arc<ag_recovery::AgRecoveryState>,
     pub ag_client: Option<Arc<AntigravityLsClient>>,
     pub codex_clients: HashMap<String, Arc<CodexProxyClient>>,
     pub napcat_mcp_clients: HashMap<String, Arc<NapcatMcpClient>>,
@@ -338,6 +341,10 @@ impl CoreEngine {
             .as_ref()
             .and_then(|d| d.qq_offline_alert.as_ref())
             .and_then(parse_qq_offline_config);
+        let ag_recovery_config = deployment
+            .as_ref()
+            .and_then(|d| d.antigravity_recovery.clone())
+            .unwrap_or_default();
 
         let (event_tx, _) = broadcast::channel(512);
         Ok(Arc::new(Self {
@@ -350,6 +357,8 @@ impl CoreEngine {
             events_config,
             webhook_event_caller,
             qq_offline_config,
+            ag_recovery_config,
+            ag_recovery_state: Arc::new(ag_recovery::AgRecoveryState::default()),
             ag_client,
             codex_clients,
             napcat_mcp_clients,
@@ -659,6 +668,29 @@ impl CoreEngine {
                     tokio::select! {
                         _ = cl_engine.shutdown.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_secs(3)) => {},
+                    }
+                }
+            }));
+        }
+
+        // 7) Antigravity idle-stall guardian (10-lock anti-false-trigger; zero RPC when disabled)
+        if self.ag_client.is_some()
+            && self.ag_recovery_config.enabled
+            && self.ag_recovery_config.idle_guardian_enabled
+        {
+            let ag_engine = Arc::clone(self);
+            let poll_ms = self.ag_recovery_config.poll_interval_ms.clamp(10_000, 300_000);
+            handles.push(tokio::spawn(async move {
+                // Wait 10s after startup so initial LS stabilization completes before first scan
+                tokio::select! {
+                    _ = ag_engine.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {},
+                }
+                loop {
+                    ag_recovery::tick_idle_antigravity_recovery_once(&ag_engine).await;
+                    tokio::select! {
+                        _ = ag_engine.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {},
                     }
                 }
             }));
