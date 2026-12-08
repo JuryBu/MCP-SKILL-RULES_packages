@@ -2012,6 +2012,9 @@ export class CloudRelayPool extends EventEmitter {
         cert_sha256: merged.cert_sha256,
         priority: merged.priority ?? 100,
         endpoints: merged.endpoints ?? [],
+        ...(merged.remote_relay && typeof merged.remote_relay === "object"
+          ? { remote_relay: { ...merged.remote_relay } }
+          : {}),
       });
     }
     return out;

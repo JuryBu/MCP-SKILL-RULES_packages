@@ -24,6 +24,7 @@ export const CATLINK_OP_PREF_SYNC = "catlink_pref_sync";
 export const CATLINK_OP_PROFILE_SYNC = "catlink_profile_sync";
 export const CATLINK_OP_REQUEST_CLIENT_LOGS = "catlink_request_client_logs";
 export const CATLINK_OP_REMOTE_CLIPBOARD = "catlink_remote_clipboard";
+export const CATLINK_OP_REMOTE_PRIVACY_STATE = "catlink_remote_privacy_state";
 export const CATLINK_OP_REMOTE_SIGNAL = "catlink_remote_signal";
 export const CATLINK_OP_DEVICE_PRESENCE = "catlink_device_presence";
 export const CATLINK_OP_THUMB_SYNC = "catlink_thumb_sync";
@@ -81,7 +82,12 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   ) {
     return 404;
   }
-  if (code === "FILE_IN_USE" || code === "PROFILE_DESTRUCTIVE_WIPE_REJECTED") {
+  if (
+    code === "FILE_IN_USE" ||
+    code === "PROFILE_DESTRUCTIVE_WIPE_REJECTED" ||
+    code === "PRIVACY_SUDOVDA_REQUIRED" ||
+    code === "PRIVACY_RECONNECT_REQUIRED"
+  ) {
     return 409;
   }
   if (code === "CONTEXT_REF_FORBIDDEN" || code === "LOOPBACK_ONLY") {
@@ -95,6 +101,14 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "APOLLO_API_TIMEOUT" ||
     code === "APOLLO_API_UNREACHABLE" ||
     code === "CLIPBOARD_WRITE_TIMEOUT" ||
+    code === "PRIVACY_UNSUPPORTED_PLATFORM" ||
+    code === "PRIVACY_CURTAIN_UNSUPPORTED" ||
+    code === "PRIVACY_CURTAIN_FAILED" ||
+    code === "PRIVACY_CURTAIN_TIMEOUT" ||
+    code === "PRIVACY_CURTAIN_SPAWN_FAILED" ||
+    code === "PRIVACY_CURTAIN_START_FAILED" ||
+    code === "PRIVACY_CURTAIN_ABORTED" ||
+    code === "PRIVACY_CONFIG_FAILED" ||
     code === "GATEWAY_CLOSED"
   ) {
     return 503;
@@ -355,7 +369,9 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/diagnostics/client-logs" ||
       pathname === "/api/v1/remote/session/warmup" ||
       pathname === "/api/v1/remote/session/prepare" ||
+      pathname === "/api/v1/remote/prepare" ||
       pathname === "/api/v1/remote/session/stop" ||
+      pathname === "/api/v1/remote/privacy" ||
       pathname === "/api/v1/remote/pair" ||
       pathname === "/api/v1/remote/clipboard" ||
       pathname === "/api/v1/remote/signal"
@@ -565,8 +581,7 @@ export class CatLinkRpcResponder {
         isCrossMachinePeer &&
         (Boolean(this.#gateway.peerSync?.getRemotePeer?.(sourceMachine)) ||
           Boolean(this.#gateway.peerSync?.getRemotePeer?.(record.from_peer)) ||
-          sourceMachine === "training" ||
-          sourceMachine === "development")
+          String(record.from_peer ?? "").includes("_catlink_bridge"))
       ) {
         // Never accept raw local_cursor_seq from another PC Bridge without V3 anchors.
         return;
@@ -775,6 +790,45 @@ export class CatLinkRpcResponder {
       await rc?.applyInboundCloudClipboard?.({
         text: payload.body,
         originDeviceId,
+      });
+      return;
+    }
+
+    // Cross-machine / 5G real-time remote privacy state alerts (V2 authenticated via payload_sha256, never echoed back)
+    if (
+      payload.op === CATLINK_OP_REMOTE_PRIVACY_STATE &&
+      record.from_peer !== this.#pool.peerId &&
+      record.target_entity === this.#ownerEntity &&
+      typeof payload.body === "string"
+    ) {
+      if (Buffer.byteLength(payload.body, "utf8") > 8 * 1024) return;
+      const meta = payload.meta ?? {};
+      const deviceId = typeof meta.device_id === "string" ? meta.device_id.trim() : "";
+      const tsMs = Number(meta.ts ?? meta.updated_at_ms ?? 0);
+      const bodySha = sha256Hex(Buffer.from(payload.body, "utf8"));
+      if (
+        !deviceId ||
+        !Number.isFinite(tsMs) ||
+        tsMs <= 0 ||
+        Math.abs(Date.now() - tsMs) > RPC_TIMESTAMP_WINDOW_MS ||
+        meta.payload_sha256 !== bodySha
+      ) {
+        return;
+      }
+      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_REMOTE_PRIVACY_STATE, deviceId, String(tsMs), {
+        payload_sha256: bodySha,
+      });
+      const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+      if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
+      let parsedPrivacy = null;
+      try {
+        parsedPrivacy = JSON.parse(payload.body);
+      } catch {
+        return;
+      }
+      this.#gateway.peerSync?.ingestRemotePrivacyState?.(parsedPrivacy, {
+        fromPeer: record.from_peer,
+        fromMachine: record.from_machine,
       });
       return;
     }

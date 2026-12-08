@@ -19,6 +19,11 @@ import {
   startWin32MultimodalClipboardWatcher,
   writeWin32ClipboardImage,
 } from "./remote-clipboard-win32.mjs";
+import {
+  queryWin32DisplayTopology,
+  restoreWin32PhysicalDisplays,
+  startWin32PrivacyCurtain,
+} from "./remote-privacy-win32.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -236,6 +241,7 @@ export class RemoteHostAdapter {
   #apolloUsername;
   #apolloPassword;
   #apolloStateFile;
+  #apolloConfigFile;
   #apolloPorts;
   #managedStartCmd;
   #managedStopCmd;
@@ -260,6 +266,7 @@ export class RemoteHostAdapter {
   #inflightApolloStart = null;
   #inflightApolloStop = null;
   #inflightApolloLogin = null;
+  #configWriteChain = Promise.resolve();
   #clipWatcherChild = null;
   #focusProbe = new WindowsInputFocusProbe();
   #closed = false;
@@ -321,6 +328,11 @@ export class RemoteHostAdapter {
     this.#apolloStateFile = options.apolloStateFile
       ? path.resolve(options.apolloStateFile)
       : path.join(this.#apolloDir, "config", "sunshine_state.json");
+    this.#apolloConfigFile = options.apolloConfigFile
+      ? path.resolve(options.apolloConfigFile)
+      : managed?.config_file
+        ? path.resolve(String(managed.config_file))
+        : path.join(this.#apolloDir, "config", "sunshine.conf");
 
     this.#managedStartCmd =
       Array.isArray(options.managedStartCmd) && options.managedStartCmd.length > 0
@@ -1822,6 +1834,140 @@ while ($true) {
       }
     })();
     return await this.#inflightApolloStop;
+  }
+
+  #rewriteApolloDdOptionContent(rawContent, opt) {
+    const cleanRaw = String(rawContent ?? "").replace(/^\uFEFF/, "");
+    const eol = cleanRaw.includes("\r\n") ? "\r\n" : "\n";
+    const lines = cleanRaw.split(/\r?\n/);
+    let previousOption = null;
+    let ddLineCount = 0;
+    const filtered = [];
+    for (const line of lines) {
+      const m = /^\s*dd_configuration_option\s*=\s*(.+?)\s*$/.exec(line);
+      if (m) {
+        ddLineCount += 1;
+        previousOption = m[1].trim();
+        continue;
+      }
+      filtered.push(line);
+    }
+    const targetLine = `dd_configuration_option = ${opt}`;
+    if (filtered.length > 0 && filtered[filtered.length - 1] !== "") {
+      filtered.push(targetLine);
+    } else {
+      filtered.splice(Math.max(0, filtered.length - 1), 0, targetLine);
+    }
+    const changed = previousOption !== opt;
+    const needsWrite = changed || ddLineCount !== 1;
+    return { nextText: filtered.join(eol), previousOption, changed, needsWrite };
+  }
+
+  /**
+   * Atomically updates ONLY `dd_configuration_option` in managed `sunshine.conf`, preserving all
+   * other keys verbatim. NEVER POSTs partial JSON to Apollo `/api/config` (which overwrites the
+   * entire `sunshine.conf` in Apollo v0.4.6!).
+   */
+  async setApolloDisplayDeviceOption(option = "disabled") {
+    const allowed = new Set(["disabled", "verify_only", "ensure_active", "ensure_primary", "ensure_only_display"]);
+    const opt = allowed.has(String(option)) ? String(option) : "disabled";
+
+    const task = async () => {
+      if (!this.#apolloConfigFile || !fsSync.existsSync(this.#apolloConfigFile)) {
+        return { ok: false, option: opt, changed: false, updated_file: false, error_code: "APOLLO_CONFIG_MISSING" };
+      }
+      let tmpFile = null;
+      try {
+        const raw = await fs.readFile(this.#apolloConfigFile, "utf8");
+        const { nextText, previousOption, changed, needsWrite } = this.#rewriteApolloDdOptionContent(raw, opt);
+        if (!needsWrite) {
+          return { ok: true, option: opt, previous_option: previousOption, changed: false, updated_file: true };
+        }
+        tmpFile = `${this.#apolloConfigFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+        await fs.writeFile(tmpFile, nextText, "utf8");
+        let renamed = false;
+        let lastErr = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            await fs.rename(tmpFile, this.#apolloConfigFile);
+            renamed = true;
+            tmpFile = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES") {
+              await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+              continue;
+            }
+            break;
+          }
+        }
+        if (!renamed) {
+          throw lastErr || new Error("Failed to rename sunshine.conf temp file");
+        }
+        return { ok: true, option: opt, previous_option: previousOption, changed, updated_file: true };
+      } catch (err) {
+        return {
+          ok: false,
+          option: opt,
+          changed: false,
+          updated_file: false,
+          error_code: "PRIVACY_CONFIG_FAILED",
+          error_message: err?.message ?? String(err),
+        };
+      } finally {
+        if (tmpFile) {
+          try { await fs.unlink(tmpFile); } catch {}
+        }
+      }
+    };
+
+    const next = this.#configWriteChain.then(task, task);
+    this.#configWriteChain = next.then(() => {}, () => {});
+    return await next;
+  }
+
+  /**
+   * Synchronous atomic fallback used by `close()` / process exit so `dd_configuration_option = disabled`
+   * is guaranteed flushed to disk before `process.exit(0)`.
+   */
+  setApolloDisplayDeviceOptionSync(option = "disabled") {
+    const allowed = new Set(["disabled", "verify_only", "ensure_active", "ensure_primary", "ensure_only_display"]);
+    const opt = allowed.has(String(option)) ? String(option) : "disabled";
+    if (!this.#apolloConfigFile || !fsSync.existsSync(this.#apolloConfigFile)) {
+      return { ok: false, option: opt, changed: false, updated_file: false };
+    }
+    let tmpFile = null;
+    try {
+      const raw = fsSync.readFileSync(this.#apolloConfigFile, "utf8");
+      const { nextText, previousOption, changed, needsWrite } = this.#rewriteApolloDdOptionContent(raw, opt);
+      if (!needsWrite) {
+        return { ok: true, option: opt, previous_option: previousOption, changed: false, updated_file: true };
+      }
+      tmpFile = `${this.#apolloConfigFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+      fsSync.writeFileSync(tmpFile, nextText, "utf8");
+      fsSync.renameSync(tmpFile, this.#apolloConfigFile);
+      tmpFile = null;
+      return { ok: true, option: opt, previous_option: previousOption, changed, updated_file: true };
+    } catch {
+      return { ok: false, option: opt, changed: false, updated_file: false };
+    } finally {
+      if (tmpFile) {
+        try { fsSync.unlinkSync(tmpFile); } catch {}
+      }
+    }
+  }
+
+  async startPrivacyCurtain(opts = {}) {
+    return await startWin32PrivacyCurtain(opts);
+  }
+
+  async queryDisplayTopology(opts = {}) {
+    return await queryWin32DisplayTopology(opts);
+  }
+
+  async restorePhysicalDisplays(opts = {}) {
+    return await restoreWin32PhysicalDisplays(opts);
   }
 
   close() {

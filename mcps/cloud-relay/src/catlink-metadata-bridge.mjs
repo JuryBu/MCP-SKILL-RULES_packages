@@ -267,7 +267,7 @@ async function readBoundedText(resp, maxBytes) {
  * Parses the structured markdown list output produced by memory-store's
  * `conversation_read_original(action="list")` into clean normalized conversation metadata.
  */
-export function parseConversationListMarkdown(rawText, localMachineId = "development") {
+export function parseConversationListMarkdown(rawText, localMachineId = "local") {
   const entries = [];
   if (typeof rawText !== "string" || !rawText.trim()) return entries;
 
@@ -372,7 +372,7 @@ export class MemoryStoreMetadataBridge {
   constructor({
     endpointUrl,
     callerConversationId = "catlink-metadata-reader",
-    localMachineId = "development",
+    localMachineId = "local",
     dataChains = ["antigravity", "codex", "windsurf", "claude-code", "dsh"],
     cacheTtlMs = DEFAULT_CACHE_TTL_MS,
     failureCooldownMs = DEFAULT_FAILURE_COOLDOWN_MS,
@@ -385,7 +385,7 @@ export class MemoryStoreMetadataBridge {
     }
     this.#endpointUrl = assertLoopbackUrl(endpointUrl);
     this.#callerConversationId = String(callerConversationId || "catlink-metadata-reader");
-    this.#localMachineId = String(localMachineId || "development");
+    this.#localMachineId = String(localMachineId || "local");
     const filteredChains = Array.isArray(dataChains)
       ? dataChains.map((c) => normalizeMetadataHost(c)).filter((c) => SUPPORTED_HOSTS.includes(c))
       : [];

@@ -118,10 +118,20 @@ export async function startCatLinkBridge(config) {
     throw createRelayError("CATLINK_BRIDGE_CLOUD_CONFIG_INVALID", "cloud_config with cluster_secret is required");
   }
 
-  const peerId = config.peer_id || "P_dev_catlink_bridge";
-  const machineId = config.machine_id || "development";
+  const fallbackHostnameId = String(os.hostname() || "")
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 32);
+  const explicitMachineId = typeof config.machine_id === "string" ? config.machine_id.trim() : "";
+  const machineId = explicitMachineId || fallbackHostnameId || "local";
+  const peerId = config.peer_id || `P_${machineId}_catlink_bridge`;
+  const displayName =
+    String(config.display_name ?? config.remote_control?.display_name ?? "").trim() ||
+    (machineId === "development" ? "开发机" : machineId === "training" ? "训练机" : os.hostname() || machineId);
   const stagingIdentityRe = /(?:^|[_\-.\s:])(?:staging|smoke|dry[_-]?run)\d*(?:$|[_\-.\s:])/i;
-  const isStagingIdentity = stagingIdentityRe.test(String(peerId)) || stagingIdentityRe.test(String(machineId));
+  const isStagingIdentity =
+    (typeof config.peer_id === "string" && stagingIdentityRe.test(config.peer_id)) ||
+    (explicitMachineId && stagingIdentityRe.test(explicitMachineId));
   if (isStagingIdentity && config.connect_cloud !== false && config.allow_staging_cloud_connect !== true) {
     throw createRelayError(
       "CATLINK_STAGING_CLOUD_FORBIDDEN",
@@ -178,7 +188,7 @@ export async function startCatLinkBridge(config) {
       endpointFile: config.core_bridge.endpoint_file ?? null,
       endpointUrl: config.core_bridge.endpoint_url ?? null,
       bearerToken: config.core_bridge.bearer_token ?? "",
-      caller: config.core_bridge.caller ?? DEFAULT_CATLINK_CALLER,
+      caller: config.core_bridge.caller ?? { ...DEFAULT_CATLINK_CALLER, machine_id: machineId },
       localMachineId: machineId,
     });
   }
@@ -228,7 +238,7 @@ export async function startCatLinkBridge(config) {
       if (ep?.host && ep?.port) {
         endpoints.push({
           url: `tls://${ep.host}:${ep.port}`,
-          sni,
+          sni: ep.servername || sni,
           cert_sha256: node.cert_sha256 ?? "",
           label: `云节点 ${node.node_id}`,
           mode: "cloud_rpc",
@@ -330,7 +340,11 @@ export async function startCatLinkBridge(config) {
     pairingProvider,
     ownerSyncEntity: ownerEntity,
     allowedStagedRoots: Array.isArray(config.allowed_staged_roots) ? config.allowed_staged_roots : null,
-    remoteConfig: config.remote_control && typeof config.remote_control === "object" ? config.remote_control : {},
+    localDisplayName: displayName,
+    remoteConfig: {
+      ...(config.remote_control && typeof config.remote_control === "object" ? config.remote_control : {}),
+      display_name: displayName,
+    },
     lanIpsProvider: discoverPhysicalLanIpv4s,
     lanTlsInfoProvider: () => {
       if (!lanTlsInfo) return null;

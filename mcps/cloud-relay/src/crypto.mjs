@@ -93,13 +93,35 @@ export function canonicalizeJsonValue(value) {
   return sorted;
 }
 
+function sanitizeManifestNodeForCanonical(node) {
+  if (!node || typeof node !== "object") return node;
+  const out = { ...node };
+  if (out.remote_relay === null || out.remote_relay === undefined) {
+    delete out.remote_relay;
+  }
+  if (Array.isArray(out.endpoints)) {
+    out.endpoints = out.endpoints.map((ep) => {
+      if (!ep || typeof ep !== "object") return ep;
+      if (ep.servername === null || ep.servername === undefined) {
+        const epOut = { ...ep };
+        delete epOut.servername;
+        return epOut;
+      }
+      return ep;
+    });
+  }
+  return out;
+}
+
 export function canonicalManifestBody(manifest) {
   const nodes = Array.isArray(manifest?.nodes)
-    ? [...manifest.nodes].sort((a, b) => {
-        const ka = String(a?.node_id ?? "");
-        const kb = String(b?.node_id ?? "");
-        return ka < kb ? -1 : ka > kb ? 1 : 0;
-      })
+    ? manifest.nodes
+        .map((n) => sanitizeManifestNodeForCanonical(n))
+        .sort((a, b) => {
+          const ka = String(a?.node_id ?? "");
+          const kb = String(b?.node_id ?? "");
+          return ka < kb ? -1 : ka > kb ? 1 : 0;
+        })
     : [];
   const entities = manifest?.entities && typeof manifest.entities === "object" && !Array.isArray(manifest.entities)
     ? manifest.entities

@@ -5,10 +5,13 @@ import { fileURLToPath } from "node:url";
 import { ORIGIN_KINDS, createRelayError } from "../protocol.mjs";
 import {
   CATLINK_OP_REMOTE_CLIPBOARD,
+  CATLINK_OP_REMOTE_PRIVACY_STATE,
   CATLINK_OP_REMOTE_SIGNAL,
   computeSyncProofV2,
+  getMachineRpcEntity,
   mapGatewayErrorToStatus,
 } from "../catlink-rpc.mjs";
+import { formatFriendlyMachineLabel } from "./peer-sync.mjs";
 import { streamFileWithRange, truncateUtf8Bytes, writeJson } from "./http-utils.mjs";
 import {
   MAX_INLINE_CLIPBOARD_IMAGE_BYTES,
@@ -36,6 +39,9 @@ const DEFAULT_TUNNEL_ACTIVE_MAX_IDLE_MS = 4 * 60 * 60 * 1000; // Hard safety cap
 const MAX_SIGNAL_PAYLOAD_BYTES = 16 * 1024;
 const ALLOWED_DISPLAY_MODES = new Set(["primary", "virtual_20_9", "virtual_custom"]);
 const ALLOWED_TRANSPORTS = new Set(["auto", "lan", "p2p", "relay"]);
+const ALLOWED_PRIVACY_MODES = new Set(["none", "auto", "virtual_exclusive", "capture_exempt_curtain"]);
+const DEFAULT_PRIVACY_TOPO_FIRST_CHECK_MS = 3_500;
+const DEFAULT_PRIVACY_TOPO_INTERVAL_MS = 5_000;
 
 function sha256Hex(input) {
   return crypto.createHash("sha256").update(Buffer.from(String(input ?? ""), "utf8")).digest("hex");
@@ -59,6 +65,7 @@ export class CatLinkRemoteControl {
   #broadcastWs;
   #hostAdapter;
   #deviceId;
+  #displayName;
   #relaySni;
   #preferredRelayNodeId;
   #remoteRelayCerts;
@@ -103,7 +110,24 @@ export class CatLinkRemoteControl {
   #clipboardOrigin = "host";
   #clipboardUpdatedAtMs = 0;
   #lastWrittenClipSeqNum = 0;
+  #privacyMode = "none"; // "none" | "virtual_exclusive" | "capture_exempt_curtain"
+  #privacyActive = false;
+  #privacyWarning = null;
+  #privacyLost = false;
+  #privacyReason = null;
+  #privacyCurtainHandle = null;
+  #privacyEpoch = 0;
+  #privacyStartAbort = null;
+  #apolloDdOptionDirty = false;
+  #privacyStateSeq = 0;
+  #privacyTopoFirstTimer = null;
+  #privacyTopoInterval = null;
+  #privacyTopoChecking = false;
+  #privacyTopoFirstCheckMs = DEFAULT_PRIVACY_TOPO_FIRST_CHECK_MS;
+  #privacyTopoIntervalMs = DEFAULT_PRIVACY_TOPO_INTERVAL_MS;
+  #privacyTransitionChain = Promise.resolve();
   #rateBuckets = new Map(); // bucketKey -> { windowStartMs, count }
+  #closeController = new AbortController();
   #closed = false;
 
   constructor({
@@ -122,7 +146,11 @@ export class CatLinkRemoteControl {
     this.#broadcastWs = typeof broadcastWs === "function" ? broadcastWs : () => {};
     const cfg = remoteConfig && typeof remoteConfig === "object" ? remoteConfig : {};
     this.#deviceId = sanitizeShortToken(cfg.device_id || `dev_${pool.machineId || "local"}`, 48) || "dev_local";
+    this.#displayName =
+      String(cfg.display_name ?? "").trim() || formatFriendlyMachineLabel(pool.machineId || "local");
     this.#relaySni = String(cfg.remote_relay_sni || "catremote-v1.internal").trim();
+    this.#privacyTopoFirstCheckMs = clampedFiniteInt(cfg.privacy_topology_first_check_ms, DEFAULT_PRIVACY_TOPO_FIRST_CHECK_MS, 50, 15_000);
+    this.#privacyTopoIntervalMs = clampedFiniteInt(cfg.privacy_topology_interval_ms, DEFAULT_PRIVACY_TOPO_INTERVAL_MS, 100, 30_000);
     this.#preferredRelayNodeId = typeof cfg.preferred_relay_node_id === "string" ? cfg.preferred_relay_node_id.trim() : "";
     this.#remoteRelayCerts =
       cfg.remote_relay_certs && typeof cfg.remote_relay_certs === "object" ? { ...cfg.remote_relay_certs } : {};
@@ -190,7 +218,10 @@ export class CatLinkRemoteControl {
         lanIpsProvider: lanIpsProvider ?? cfg.lan_ips_provider,
       });
 
-    this.#onProcessExitBound = () => this.#stopAllTunnels();
+    this.#onProcessExitBound = () => {
+      this.#stopAllTunnels();
+      this.#stopPrivacyCurtainSync();
+    };
     process.once("exit", this.#onProcessExitBound);
   }
 
@@ -240,6 +271,7 @@ export class CatLinkRemoteControl {
 
   resetForStart() {
     this.#closed = false;
+    this.#closeController = new AbortController();
     this.#warmupCancelled = false;
     this.#hostAdapter?.resetForStart?.();
   }
@@ -305,16 +337,22 @@ export class CatLinkRemoteControl {
     const effective = this.#pool.getEffectiveCloudNodes?.() ?? [];
     const nodes = [];
     for (const node of effective) {
-      if (!node?.node_id || node.state === "DRAINING" || node.state === "IDLE") continue;
+      if (!node?.node_id || (node.state && node.state !== "ACTIVE")) continue;
       const ep = Array.isArray(node.endpoints) ? node.endpoints[0] : null;
       if (!ep?.host) continue;
-      const overrideCert = this.#remoteRelayCerts[node.node_id];
-      const overridePort = clampedFiniteInt(this.#remoteRelayPorts[node.node_id], 443, 1, 65535);
+      const manifestRelay = node.remote_relay && typeof node.remote_relay === "object" ? node.remote_relay : null;
+      const overrideCert = this.#remoteRelayCerts[node.node_id] || manifestRelay?.cert_sha256 || "";
+      const rawPort = this.#remoteRelayPorts[node.node_id] ?? manifestRelay?.port ?? 443;
+      const overridePort = clampedFiniteInt(rawPort, 443, 1, 65535);
+      const relaySni =
+        typeof manifestRelay?.sni === "string" && manifestRelay.sni.trim().length > 0
+          ? manifestRelay.sni.trim()
+          : this.#relaySni;
       nodes.push({
         node_id: node.node_id,
         host: ep.host,
         port: overridePort,
-        sni: this.#relaySni,
+        sni: relaySni,
         // Never fall back to message-relay cert_sha256; cat-remote-relay has its own pinned cert
         cert_sha256: typeof overrideCert === "string" && /^[a-f0-9]{64}$/i.test(overrideCert) ? overrideCert.toLowerCase() : "",
         priority: Number(node.priority ?? 100),
@@ -410,8 +448,11 @@ export class CatLinkRemoteControl {
           this.#scheduleIdleShutdown(recheckSec, { force: false });
           return;
         }
+        const wasVirtualOrDirty = this.#privacyMode === "virtual_exclusive" || this.#apolloDdOptionDirty;
+        await this.#deactivatePrivacyAndRecoverDisplays({ reason: "idle_reclaimed" });
         const stopRes = await this.#hostAdapter.stopApollo().catch(() => null);
         if (this.#closed) return;
+        await this.#ensurePhysicalDisplayLit({ allowDuringActiveSession: false, wasVirtualOrDirty });
         const apolloRunningAfter = stopRes?.stopped
           ? false
           : Boolean((await this.#hostAdapter.getApolloStatus().catch(() => ({ running: false }))).running);
@@ -723,6 +764,9 @@ export class CatLinkRemoteControl {
     }
     if (pruned > 0 && this.#sessions.size === 0) {
       this.#stopClipboardMonitorIfIdle();
+      if (this.#preparingCount === 0 && (this.#privacyActive || this.#privacyMode !== "none" || this.#privacyCurtainHandle || this.#apolloDdOptionDirty)) {
+        void this.#deactivatePrivacyOnIdle("session_pruned").catch(() => {});
+      }
       this.#scheduleIdleShutdown(this.#defaultIdleShutdownSec);
     }
     return pruned;
@@ -896,10 +940,13 @@ export class CatLinkRemoteControl {
       created_at_ms: s.created_at_ms,
     }));
 
+    const privacyModes = this.#computeSupportedPrivacyModes(caps);
     return {
       device_id: this.#deviceId,
       machine_id: this.#pool.machineId,
       peer_id: this.#pool.peerId,
+      display_name: this.#displayName,
+      rpc_entity: getMachineRpcEntity(this.#pool.machineId),
       hostname: caps.hostname,
       os: caps.os,
       online: true,
@@ -909,6 +956,13 @@ export class CatLinkRemoteControl {
       apollo_ports: apollo.ports,
       uac_service_installed: Boolean(caps.uac_service_installed),
       sudovda_installed: Boolean(caps.sudovda_installed),
+      privacy_supported: privacyModes.length > 0,
+      privacy_modes: privacyModes,
+      privacy_active: Boolean(this.#privacyActive),
+      privacy_mode: this.#privacyMode,
+      privacy_warning: this.#privacyWarning,
+      privacy_lost: Boolean(this.#privacyLost),
+      privacy_reason: this.#privacyReason,
       gpus: caps.gpus,
       gpu_encoders: caps.gpu_encoders,
       displays: caps.displays,
@@ -1159,7 +1213,10 @@ export class CatLinkRemoteControl {
           return;
         }
         this.#hostAdapter?.stopInputFocusProbe?.();
+        const wasVirtualOrDirty = this.#privacyMode === "virtual_exclusive" || this.#apolloDdOptionDirty;
+        await this.#deactivatePrivacyAndRecoverDisplays({ reason: "warmup_reclaimed" });
         await this.#hostAdapter.stopApollo().catch(() => {});
+        await this.#ensurePhysicalDisplayLit({ allowDuringActiveSession: false, wasVirtualOrDirty });
         this.#notifyPeerPresenceChanged();
       }
     });
@@ -1227,7 +1284,7 @@ export class CatLinkRemoteControl {
     }
 
     const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
-    const targetDevice = payload.device_id ? String(payload.device_id).trim() : this.#deviceId;
+    const targetDevice = String(payload.device_id ?? payload.host_id ?? "").trim() || this.#deviceId;
     if (!this.#matchesLocalDevice(targetDevice)) {
       const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
       if (remotePeer && !payload._proxied) {
@@ -1245,9 +1302,17 @@ export class CatLinkRemoteControl {
               deviceId: remotePeer.device_id,
             });
           }
+          const d = rpcRes?.body?.data ?? {};
+          const remoteUpdatedAtMs = Number(d.updated_at_ms);
           this.#peerSync?.patchRemoteDeviceState?.(remotePeer.machine_id, {
             apollo_running: true,
             active_session_count: Math.max(1, Number(remotePeer.active_session_count ?? 0)),
+            ...(typeof d.privacy_active === "boolean" ? { privacy_active: d.privacy_active } : {}),
+            ...(typeof d.privacy_mode === "string" ? { privacy_mode: d.privacy_mode } : {}),
+            ...(d.privacy_warning !== undefined ? { privacy_warning: d.privacy_warning } : {}),
+            ...(Number.isFinite(remoteUpdatedAtMs) && remoteUpdatedAtMs > 0
+              ? { remote_updated_at_ms: remoteUpdatedAtMs }
+              : {}),
           });
         }
         return rpcRes;
@@ -1271,6 +1336,45 @@ export class CatLinkRemoteControl {
 
     const displayMode = ALLOWED_DISPLAY_MODES.has(payload.display_mode) ? payload.display_mode : "primary";
     const transport = ALLOWED_TRANSPORTS.has(payload.transport) ? payload.transport : "auto";
+    const hasExplicitPrivacyMode =
+      payload.privacy_mode !== undefined &&
+      payload.privacy_mode !== null &&
+      String(payload.privacy_mode).trim() !== "";
+    const requestedPrivacyRaw = hasExplicitPrivacyMode ? String(payload.privacy_mode).trim() : "";
+    if (hasExplicitPrivacyMode && !ALLOWED_PRIVACY_MODES.has(requestedPrivacyRaw)) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error_code: "REMOTE_INVALID",
+          error_message: `Unsupported privacy_mode: ${sanitizeShortToken(requestedPrivacyRaw, 32)}`,
+        },
+      };
+    }
+    // Preserve any active privacy mode when privacy_mode is omitted (or during PIN pairing) so reconnects/pairing never expose the screen!
+    const preserveExistingPrivacy = !hasExplicitPrivacyMode || (hasPin && requestedPrivacyRaw === "none" && this.#privacyActive);
+    const privacyModeReq = preserveExistingPrivacy ? "none" : requestedPrivacyRaw;
+    const capsForPrivacy =
+      !preserveExistingPrivacy && privacyModeReq !== "none"
+        ? await this.#hostAdapter.getHostCapabilities().catch(() => ({ sudovda_installed: false }))
+        : null;
+    if (!preserveExistingPrivacy && privacyModeReq === "virtual_exclusive" && !capsForPrivacy?.sudovda_installed) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error_code: "PRIVACY_SUDOVDA_REQUIRED",
+          error_message: "SudoVDA virtual display driver is not installed on this host",
+        },
+      };
+    }
+    const resolvedPrivacyMode = preserveExistingPrivacy
+      ? this.#privacyMode
+      : privacyModeReq === "auto"
+        ? capsForPrivacy?.sudovda_installed
+          ? "virtual_exclusive"
+          : "capture_exempt_curtain"
+        : privacyModeReq;
     const rawW = Number(payload.width);
     const width =
       payload.width !== null && payload.width !== undefined && Number.isInteger(rawW) && rawW >= 640 && rawW <= 7680
@@ -1298,6 +1402,8 @@ export class CatLinkRemoteControl {
     let launchedByThisCall = false;
     let sessionCreated = false;
     let apolloFailedToReady = false;
+    let ddConfigFailed = false;
+    let ddConfigReconnectRequired = false;
     try {
       this.#warmupToken += 1;
       this.#warmupCancelled = false;
@@ -1308,6 +1414,35 @@ export class CatLinkRemoteControl {
       const apollo = await this.#runLifecycleSerialized(async () => {
         if (this.#closed) return { installed: false, running: false, error_code: "GATEWAY_CLOSED" };
         this.#cancelIdleShutdown();
+        if (!preserveExistingPrivacy && typeof this.#hostAdapter.setApolloDisplayDeviceOption === "function") {
+          const desiredDdOpt = resolvedPrivacyMode === "virtual_exclusive" ? "ensure_only_display" : "disabled";
+          if (desiredDdOpt === "ensure_only_display") {
+            this.#apolloDdOptionDirty = true;
+          }
+          const ddRes = await this.#hostAdapter.setApolloDisplayDeviceOption(desiredDdOpt).catch((err) => ({
+            ok: false,
+            error_code: "PRIVACY_CONFIG_FAILED",
+            error_message: err?.message ?? String(err),
+          }));
+          if (desiredDdOpt === "disabled" && ddRes?.ok !== false) {
+            this.#apolloDdOptionDirty = false;
+          }
+          if (desiredDdOpt === "ensure_only_display" && ddRes?.ok === false) {
+            ddConfigFailed = true;
+          } else if (ddRes?.changed === true) {
+            // Apollo v0.4.6 only reads `dd_configuration_option` from `sunshine.conf` at startup;
+            // if Apollo was already warmed up with no live stream, cleanly bounce it so the new setting loads!
+            const preStatus = await this.#hostAdapter.getApolloStatus().catch(() => ({ running: false }));
+            if (preStatus?.running) {
+              const liveStream = await this.#hasActiveApolloStreamSafe();
+              if (!liveStream) {
+                await this.#hostAdapter.stopApollo().catch(() => {});
+              } else if (desiredDdOpt === "ensure_only_display") {
+                ddConfigReconnectRequired = true;
+              }
+            }
+          }
+        }
         return await this.#hostAdapter.ensureApolloRunning({ displayMode, width, height, fps });
       });
 
@@ -1415,6 +1550,40 @@ export class CatLinkRemoteControl {
 
       this.#ensureClipboardMonitor();
 
+      if (!preserveExistingPrivacy) {
+        if (resolvedPrivacyMode !== "none") {
+          if (resolvedPrivacyMode === "virtual_exclusive" && ddConfigFailed) {
+            this.#privacyActive = false;
+            this.#privacyMode = "none";
+            this.#privacyWarning = "privacy_config_failed";
+            this.#broadcastPrivacyState({ privacyLost: true, reason: "privacy_config_failed" });
+          } else {
+            const privRes = await this.#applyLocalPrivacySerialized({
+              enabled: true,
+              mode: resolvedPrivacyMode,
+              reason: "session_prepare",
+              skipApolloConfig: resolvedPrivacyMode === "virtual_exclusive",
+              initialWarning: ddConfigReconnectRequired ? "reconnect_required" : null,
+            }).catch((err) => ({
+              status: 503,
+              body: { ok: false, error_code: err?.code || "privacy_apply_failed" },
+            }));
+            if (privRes && privRes.status !== 200) {
+              const failCode = String(privRes.body?.error_code || "privacy_apply_failed");
+              this.#privacyWarning = failCode;
+              this.#broadcastPrivacyState({ privacyLost: true, reason: failCode });
+            }
+          }
+        } else if (this.#privacyActive) {
+          await this.#applyLocalPrivacySerialized({
+            enabled: false,
+            mode: "none",
+            reason: "session_prepare_none",
+            skipApolloConfig: true,
+          }).catch(() => {});
+        }
+      }
+
       const lanIps = this.#hostAdapter.getLanIps();
       const ports = this.#hostAdapter.apolloPorts;
       const relayNodes = this.#buildRelayEndpoints();
@@ -1427,6 +1596,7 @@ export class CatLinkRemoteControl {
         autoSpawn: payload.auto_spawn_relay_tunnel === true,
       });
 
+      const responseUpdatedAtMs = Date.now();
       const responseData = {
         session_id: sessionId,
         device_id: this.#deviceId,
@@ -1438,6 +1608,14 @@ export class CatLinkRemoteControl {
         fps,
         bitrate_kbps: bitrateKbps,
         relay_max_bitrate_kbps: this.#defaultRelayMaxKbps,
+        privacy_active: Boolean(this.#privacyActive),
+        privacy_mode: this.#privacyMode,
+        privacy_warning: this.#privacyWarning,
+        recommended_app_name:
+          this.#privacyMode === "virtual_exclusive"
+            ? apolloApps.find((a) => a.virtual_display)?.name || "Virtual Desktop (20:9)"
+            : null,
+        updated_at_ms: responseUpdatedAtMs,
         apollo: { ...apollo, apps: apolloApps },
         pairing,
         relay_tunnel: relayTunnel,
@@ -1460,7 +1638,7 @@ export class CatLinkRemoteControl {
             display_mode: displayMode,
             apollo_running: true,
             active_session_count: this.#sessions.size,
-            updated_at_ms: nowMs,
+            updated_at_ms: responseUpdatedAtMs,
           },
         },
         null
@@ -1469,8 +1647,24 @@ export class CatLinkRemoteControl {
       return { status: 200, body: { ok: true, data: responseData } };
     } finally {
       this.#preparingCount = Math.max(0, this.#preparingCount - 1);
-      if (!sessionCreated && launchedByThisCall && this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#closed) {
-        this.#scheduleIdleShutdown(apolloFailedToReady ? 0 : this.#defaultIdleShutdownSec);
+      if (!sessionCreated && this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#closed) {
+        if (this.#apolloDdOptionDirty && this.#privacyMode !== "virtual_exclusive") {
+          void this.#runLifecycleSerialized(async () => {
+            if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
+            if (this.#apolloDdOptionDirty && this.#privacyMode !== "virtual_exclusive") {
+              if (typeof this.#hostAdapter?.setApolloDisplayDeviceOption === "function") {
+                const resetRes = await this.#hostAdapter.setApolloDisplayDeviceOption("disabled").catch(() => null);
+                if (resetRes?.ok !== false) this.#apolloDdOptionDirty = false;
+              } else {
+                this.#apolloDdOptionDirty = false;
+              }
+              await this.#ensurePhysicalDisplayLit({ allowDuringActiveSession: false, wasVirtualOrDirty: true });
+            }
+          });
+        }
+        if (launchedByThisCall) {
+          this.#scheduleIdleShutdown(apolloFailedToReady ? 0 : this.#defaultIdleShutdownSec);
+        }
       }
     }
   }
@@ -1629,6 +1823,9 @@ export class CatLinkRemoteControl {
       ...(typeof apolloRunningAfter === "boolean" ? { apollo_running: apolloRunningAfter } : {}),
       active_session_count: activeCount,
       ...(activeCount === 0 ? { active_sessions: [] } : {}),
+      ...(typeof stopData.privacy_active === "boolean" ? { privacy_active: stopData.privacy_active } : {}),
+      ...(typeof stopData.privacy_mode === "string" ? { privacy_mode: stopData.privacy_mode } : {}),
+      ...(stopData.privacy_warning !== undefined ? { privacy_warning: stopData.privacy_warning } : {}),
       ...(Number.isFinite(remoteUpdatedAtMs) && remoteUpdatedAtMs > 0
         ? { remote_updated_at_ms: remoteUpdatedAtMs }
         : {}),
@@ -1732,7 +1929,11 @@ export class CatLinkRemoteControl {
           if (this.#sessions.size > 0 || this.#preparingCount > 0) {
             return { skipped: true };
           }
-          return await this.#hostAdapter.stopApollo();
+          const wasVirtualOrDirty = this.#privacyMode === "virtual_exclusive" || this.#apolloDdOptionDirty;
+          await this.#deactivatePrivacyAndRecoverDisplays({ reason: "session_stopped" });
+          const r = await this.#hostAdapter.stopApollo();
+          await this.#ensurePhysicalDisplayLit({ allowDuringActiveSession: false, wasVirtualOrDirty });
+          return r;
         });
         if (stopRes?.skipped) {
           apolloStopAction = "kept_running";
@@ -1741,6 +1942,8 @@ export class CatLinkRemoteControl {
           if (stopRes?.stopped) apolloRunningAfter = false;
         }
       } else {
+        // Immediately lift privacy curtain / recover display when last session ends (never hold screen black for 45s~30m!)
+        await this.#deactivatePrivacyOnIdle("session_stopped");
         this.#scheduleIdleShutdown(idleShutdownSec);
         apolloStopAction = `scheduled_in_${idleShutdownSec}s`;
       }
@@ -1778,6 +1981,9 @@ export class CatLinkRemoteControl {
           apollo_running: apolloRunningAfter,
           apollo_stop_action: apolloStopAction,
           idle_shutdown_sec: immediate ? 0 : idleShutdownSec,
+          privacy_active: Boolean(this.#privacyActive),
+          privacy_mode: this.#privacyMode,
+          privacy_warning: this.#privacyWarning,
           updated_at_ms: stopUpdatedAtMs,
         },
       },
@@ -2616,8 +2822,639 @@ export class CatLinkRemoteControl {
     return { status: 200, body: { ok: true, data: { signal_id: signalId, session_id: sessionId, kind } } };
   }
 
+  #computeSupportedPrivacyModes(caps = null) {
+    const modes = [];
+    const hasCurtain =
+      typeof this.#hostAdapter?.startPrivacyCurtain === "function" &&
+      (process.platform === "win32" || Boolean(caps?.privacy_curtain_supported));
+    const hasSudovda = Boolean(caps?.sudovda_installed);
+    if (hasSudovda) modes.push("virtual_exclusive");
+    if (hasCurtain) modes.push("capture_exempt_curtain");
+    return modes;
+  }
+
+  #cancelPendingCurtainStart() {
+    this.#privacyEpoch += 1;
+    const ac = this.#privacyStartAbort;
+    this.#privacyStartAbort = null;
+    if (ac) {
+      try { ac.abort(); } catch {}
+    }
+  }
+
+  #stopPrivacyCurtainSync() {
+    this.#cancelPendingCurtainStart();
+    const handle = this.#privacyCurtainHandle;
+    this.#privacyCurtainHandle = null;
+    if (handle) {
+      try { handle.stop?.(); } catch {}
+    }
+  }
+
+  async #stopPrivacyCurtainAsync() {
+    this.#cancelPendingCurtainStart();
+    const handle = this.#privacyCurtainHandle;
+    this.#privacyCurtainHandle = null;
+    if (handle) {
+      try { await handle.stop?.(); } catch {}
+    }
+  }
+
+  #stopPrivacyTopologyMonitor() {
+    if (this.#privacyTopoFirstTimer) {
+      clearTimeout(this.#privacyTopoFirstTimer);
+      this.#privacyTopoFirstTimer = null;
+    }
+    if (this.#privacyTopoInterval) {
+      clearInterval(this.#privacyTopoInterval);
+      this.#privacyTopoInterval = null;
+    }
+    this.#privacyTopoChecking = false;
+  }
+
+  #broadcastPrivacyState({ privacyLost = false, reason = null } = {}) {
+    const ts = Date.now();
+    const cleanReason = reason ? String(reason) : null;
+    this.#privacyLost = Boolean(privacyLost);
+    this.#privacyReason = cleanReason;
+    const eventData = {
+      device_id: this.#deviceId,
+      machine_id: this.#pool.machineId,
+      privacy_active: Boolean(this.#privacyActive),
+      privacy_mode: this.#privacyMode,
+      privacy_lost: Boolean(privacyLost),
+      ...(cleanReason ? { reason: cleanReason } : {}),
+      ...(this.#privacyWarning ? { privacy_warning: this.#privacyWarning } : { privacy_warning: null }),
+      ts,
+    };
+    this.#broadcastWs(
+      {
+        type: "remote_privacy_state",
+        data: eventData,
+      },
+      null
+    );
+    // Emit V2-authenticated SYSTEM_CONTROL frame over P_owner so pure-5G mobile clients & peer desktops
+    // receive real-time privacy alerts (`physical_display_active`, `escaped_by_hotkey`, `watchdog_timeout`).
+    if (this.#ownerSyncEntity && this.#authToken && this.#pool.getAuthenticatedNodeIds().length > 0) {
+      const bodyStr = JSON.stringify(eventData);
+      const bodySha = sha256Hex(bodyStr);
+      const seq = ++this.#privacyStateSeq;
+      const syncProofV2 = computeSyncProofV2(
+        this.#authToken,
+        CATLINK_OP_REMOTE_PRIVACY_STATE,
+        this.#deviceId,
+        String(ts),
+        { payload_sha256: bodySha }
+      );
+      void this.#pool
+        .sendMessage({
+          targetEntity: this.#ownerSyncEntity,
+          originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+          dedupeKey: `remote-privacy:${this.#deviceId}:${ts}:${seq}`,
+          fanoutAllNodes: true,
+          payload: {
+            op: CATLINK_OP_REMOTE_PRIVACY_STATE,
+            source: this.#pool.peerId,
+            recipients: [this.#ownerSyncEntity],
+            body: bodyStr,
+            meta: {
+              device_id: this.#deviceId,
+              machine_id: this.#pool.machineId,
+              privacy_active: eventData.privacy_active,
+              privacy_mode: eventData.privacy_mode,
+              privacy_lost: eventData.privacy_lost,
+              reason: cleanReason,
+              privacy_warning: eventData.privacy_warning,
+              ts,
+              payload_sha256: bodySha,
+              sync_proof: syncProofV2,
+              sync_proof_v2: syncProofV2,
+            },
+          },
+        })
+        .catch(() => {});
+    }
+    this.#notifyPeerPresenceChanged();
+  }
+
+  #startPrivacyTopologyMonitor() {
+    this.#stopPrivacyTopologyMonitor();
+    if (this.#closed || this.#privacyMode !== "virtual_exclusive") return;
+    const runCheck = async () => {
+      if (this.#closed || this.#privacyMode !== "virtual_exclusive" || this.#privacyTopoChecking) return;
+      if (typeof this.#hostAdapter?.queryDisplayTopology !== "function") return;
+      this.#privacyTopoChecking = true;
+      try {
+        const topo = await this.#hostAdapter.queryDisplayTopology({ signal: this.#closeController.signal }).catch(() => null);
+        if (this.#closed || this.#privacyMode !== "virtual_exclusive" || !topo?.ok) return;
+        const physicalLit = Number(topo.physical_active_count ?? 0) > 0;
+        if (physicalLit && this.#privacyWarning !== "physical_display_active") {
+          this.#privacyWarning = "physical_display_active";
+          this.#broadcastPrivacyState({ privacyLost: true, reason: "physical_display_active" });
+        } else if (!physicalLit && this.#privacyWarning === "physical_display_active") {
+          this.#privacyWarning = null;
+          this.#broadcastPrivacyState({ privacyLost: false, reason: "physical_display_dark" });
+        }
+      } finally {
+        this.#privacyTopoChecking = false;
+      }
+    };
+    this.#privacyTopoFirstTimer = setTimeout(() => {
+      this.#privacyTopoFirstTimer = null;
+      void runCheck();
+      if (!this.#closed && this.#privacyMode === "virtual_exclusive") {
+        this.#privacyTopoInterval = setInterval(() => {
+          void runCheck();
+        }, this.#privacyTopoIntervalMs);
+        this.#privacyTopoInterval.unref?.();
+      }
+    }, this.#privacyTopoFirstCheckMs);
+    this.#privacyTopoFirstTimer.unref?.();
+  }
+
+  async #ensurePhysicalDisplayLit({ allowDuringActiveSession = false, wasVirtualOrDirty = false } = {}) {
+    if (this.#closed) return;
+    if (!allowDuringActiveSession && (this.#sessions.size > 0 || this.#preparingCount > 0)) return;
+    if (typeof this.#hostAdapter?.queryDisplayTopology !== "function") return;
+    try {
+      const topo = await this.#hostAdapter.queryDisplayTopology({ signal: this.#closeController.signal });
+      const shouldRestore =
+        topo?.ok &&
+        Number(topo.physical_active_count ?? 0) === 0 &&
+        (allowDuringActiveSession || wasVirtualOrDirty || Number(topo.virtual_active_count ?? 0) > 0);
+      if (shouldRestore && typeof this.#hostAdapter?.restorePhysicalDisplays === "function") {
+        await this.#hostAdapter.restorePhysicalDisplays({ signal: this.#closeController.signal }).catch(() => {});
+      }
+    } catch {}
+  }
+
+  async #deactivatePrivacyCore({ reason = "session_stopped" } = {}) {
+    const hadPrivacy = this.#privacyActive || this.#privacyMode !== "none" || Boolean(this.#privacyCurtainHandle);
+    const wasVirtualOrDirty = this.#privacyMode === "virtual_exclusive" || this.#apolloDdOptionDirty;
+    this.#stopPrivacyTopologyMonitor();
+    await this.#stopPrivacyCurtainAsync();
+    if (wasVirtualOrDirty && typeof this.#hostAdapter?.setApolloDisplayDeviceOption === "function") {
+      const resetRes = await this.#hostAdapter.setApolloDisplayDeviceOption("disabled").catch(() => null);
+      if (resetRes?.ok !== false) {
+        this.#apolloDdOptionDirty = false;
+      }
+    } else if (!wasVirtualOrDirty) {
+      this.#apolloDdOptionDirty = false;
+    }
+    this.#privacyActive = false;
+    this.#privacyMode = "none";
+    this.#privacyWarning = null;
+    if (hadPrivacy && !this.#closed) {
+      this.#broadcastPrivacyState({ privacyLost: false, reason });
+    }
+    return { hadPrivacy, wasVirtualOrDirty };
+  }
+
+  async #deactivatePrivacyAndRecoverDisplays({ reason = "session_stopped" } = {}) {
+    // Immediately bump epoch & abort any in-flight curtain compile, then serialize onto #privacyTransitionChain
+    // so an in-flight startPrivacyCurtain can NEVER outlive deactivation and mount an orphan black window.
+    this.#cancelPendingCurtainStart();
+    const run = async () => await this.#deactivatePrivacyCore({ reason });
+    const next = this.#privacyTransitionChain.then(run, run);
+    this.#privacyTransitionChain = next.then(() => {}, () => {});
+    return await next;
+  }
+
+  async #deactivatePrivacyOnIdle(reason = "session_stopped") {
+    if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
+    if (this.#privacyMode === "capture_exempt_curtain" || this.#privacyCurtainHandle || this.#privacyStartAbort) {
+      await this.#deactivatePrivacyAndRecoverDisplays({ reason });
+      return;
+    }
+    if (this.#privacyMode === "virtual_exclusive" || this.#apolloDdOptionDirty) {
+      const liveStream = await this.#hasActiveApolloStreamSafe();
+      if (!liveStream) {
+        const res = await this.#deactivatePrivacyAndRecoverDisplays({ reason });
+        await this.#ensurePhysicalDisplayLit({
+          allowDuringActiveSession: false,
+          wasVirtualOrDirty: Boolean(res?.wasVirtualOrDirty),
+        });
+      }
+    }
+  }
+
+  /**
+   * Startup ironclad display guard: if Bridge restarted after an unexpected crash/kill while
+   * virtual_exclusive was active, ensure Apollo config resets to disabled and restore physical displays
+   * whenever no active remote stream is running.
+   */
+  async runStartupPrivacyRecovery() {
+    if (this.#closed || !this.isRemoteReady() || this.#sessions.size > 0 || this.#preparingCount > 0) {
+      return { checked: false };
+    }
+    const signal = this.#closeController.signal;
+    try {
+      const liveStream = await this.#hasActiveApolloStreamSafe();
+      if (liveStream || this.#closed || signal.aborted || this.#sessions.size > 0) {
+        return { checked: true, active_stream: true, restored: false };
+      }
+      if (typeof this.#hostAdapter?.setApolloDisplayDeviceOption === "function") {
+        const resetRes = await this.#hostAdapter.setApolloDisplayDeviceOption("disabled").catch(() => null);
+        if (resetRes?.ok !== false) this.#apolloDdOptionDirty = false;
+      }
+      if (this.#closed || signal.aborted) return { checked: false };
+      if (typeof this.#hostAdapter?.queryDisplayTopology === "function") {
+        const topo = await this.#hostAdapter.queryDisplayTopology({ signal }).catch(() => null);
+        if (
+          !this.#closed &&
+          !signal.aborted &&
+          topo?.ok &&
+          Number(topo.physical_active_count ?? 0) === 0 &&
+          Number(topo.virtual_active_count ?? 0) > 0 &&
+          typeof this.#hostAdapter?.restorePhysicalDisplays === "function"
+        ) {
+          const restored = await this.#hostAdapter.restorePhysicalDisplays({ signal }).catch(() => null);
+          return { checked: true, active_stream: false, restored: Boolean(restored?.ok) };
+        }
+      }
+      return { checked: true, active_stream: false, restored: false };
+    } catch {
+      return { checked: false };
+    }
+  }
+
+  async #applyLocalPrivacySerialized({
+    enabled,
+    mode = "auto",
+    reason = "manual",
+    skipApolloConfig = false,
+    initialWarning = null,
+  }) {
+    const run = async () => {
+      if (this.#closed) {
+        return {
+          status: 503,
+          body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" },
+        };
+      }
+      const normMode = ALLOWED_PRIVACY_MODES.has(String(mode || "auto")) ? String(mode || "auto") : "auto";
+      if (!enabled || normMode === "none") {
+        const wasVirtual = this.#privacyMode === "virtual_exclusive" || this.#apolloDdOptionDirty;
+        await this.#deactivatePrivacyCore({ reason: reason || "disabled" });
+        if (wasVirtual) {
+          await this.#ensurePhysicalDisplayLit({ allowDuringActiveSession: true, wasVirtualOrDirty: true });
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              device_id: this.#deviceId,
+              privacy_active: false,
+              privacy_mode: "none",
+              privacy_warning: null,
+              updated_at_ms: Date.now(),
+            },
+          },
+        };
+      }
+
+      const caps = await this.#hostAdapter.getHostCapabilities().catch(() => ({ sudovda_installed: false }));
+      const targetMode =
+        normMode === "auto"
+          ? caps?.sudovda_installed
+            ? "virtual_exclusive"
+            : "capture_exempt_curtain"
+          : normMode;
+
+      if (targetMode === "virtual_exclusive") {
+        if (!caps?.sudovda_installed) {
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              error_code: "PRIVACY_SUDOVDA_REQUIRED",
+              error_message: "SudoVDA virtual display driver is not installed on this host",
+            },
+          };
+        }
+        await this.#stopPrivacyCurtainAsync();
+        let nextWarning = initialWarning ? String(initialWarning) : null;
+        if (!skipApolloConfig && typeof this.#hostAdapter?.setApolloDisplayDeviceOption === "function") {
+          this.#apolloDdOptionDirty = true;
+          const ddRes = await this.#hostAdapter.setApolloDisplayDeviceOption("ensure_only_display").catch((err) => ({
+            ok: false,
+            error_code: "PRIVACY_CONFIG_FAILED",
+            error_message: err?.message ?? String(err),
+          }));
+          if (ddRes?.ok === false) {
+            return {
+              status: 503,
+              body: {
+                ok: false,
+                error_code: ddRes.error_code || "PRIVACY_CONFIG_FAILED",
+                error_message: ddRes.error_message || "Failed to update Apollo dd_configuration_option",
+              },
+            };
+          }
+          if (ddRes?.changed === true) {
+            const st = await this.#hostAdapter.getApolloStatus().catch(() => ({ running: false }));
+            if (st?.running) {
+              const liveStream = await this.#hasActiveApolloStreamSafe();
+              if (!liveStream) {
+                await this.#runLifecycleSerialized(async () => {
+                  if (this.#closed) return;
+                  if (await this.#hasActiveApolloStreamSafe()) {
+                    nextWarning = "reconnect_required";
+                    return;
+                  }
+                  await this.#hostAdapter.stopApollo().catch(() => {});
+                  await this.#hostAdapter.ensureApolloRunning({ displayMode: "primary" }).catch(() => {});
+                });
+              } else {
+                nextWarning = "reconnect_required";
+              }
+            }
+          }
+        }
+        this.#privacyMode = "virtual_exclusive";
+        this.#privacyActive = true;
+        this.#privacyWarning = nextWarning;
+        this.#startPrivacyTopologyMonitor();
+        this.#broadcastPrivacyState({
+          privacyLost: Boolean(nextWarning),
+          reason: nextWarning || reason || "enabled_virtual_exclusive",
+        });
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              device_id: this.#deviceId,
+              privacy_active: true,
+              privacy_mode: "virtual_exclusive",
+              privacy_warning: this.#privacyWarning,
+              updated_at_ms: Date.now(),
+            },
+          },
+        };
+      }
+
+      // Mode B: capture_exempt_curtain (Win10 2004+ WDA_EXCLUDEFROMCAPTURE zero-flicker black curtain)
+      if (this.#privacyActive && this.#privacyMode === "capture_exempt_curtain" && this.#privacyCurtainHandle?.isActive?.()) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              device_id: this.#deviceId,
+              privacy_active: true,
+              privacy_mode: "capture_exempt_curtain",
+              privacy_warning: this.#privacyWarning,
+              updated_at_ms: Date.now(),
+            },
+          },
+        };
+      }
+
+      const wasVirtual = this.#privacyMode === "virtual_exclusive" || this.#apolloDdOptionDirty;
+      this.#stopPrivacyTopologyMonitor();
+      if (wasVirtual && typeof this.#hostAdapter?.setApolloDisplayDeviceOption === "function") {
+        const resetRes = await this.#hostAdapter.setApolloDisplayDeviceOption("disabled").catch(() => null);
+        if (resetRes?.ok !== false) this.#apolloDdOptionDirty = false;
+        await this.#ensurePhysicalDisplayLit({ allowDuringActiveSession: true, wasVirtualOrDirty: true });
+      }
+      await this.#stopPrivacyCurtainAsync();
+
+      if (typeof this.#hostAdapter?.startPrivacyCurtain !== "function") {
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            error_code: "PRIVACY_CURTAIN_UNSUPPORTED",
+            error_message: "Host adapter does not support capture-exempt privacy curtain",
+          },
+        };
+      }
+
+      const myEpoch = ++this.#privacyEpoch;
+      const startAbort = new AbortController();
+      this.#privacyStartAbort = startAbort;
+      let myHandle = null;
+      let earlyLostReason = null;
+      let earlyExited = false;
+      let earlyExitReason = null;
+
+      let startRes;
+      try {
+        startRes = await this.#hostAdapter.startPrivacyCurtain({
+          signal: startAbort.signal,
+          onEvent: (ev) => {
+            if (this.#closed || myEpoch !== this.#privacyEpoch) return;
+            if (ev?.event === "escaped_by_hotkey" || ev?.event === "watchdog_timeout") {
+              if (!myHandle) {
+                earlyLostReason = ev.event;
+                return;
+              }
+              if (this.#privacyCurtainHandle !== myHandle) return;
+              this.#privacyCurtainHandle = null;
+              this.#privacyActive = false;
+              this.#privacyMode = "none";
+              this.#privacyWarning = ev.event;
+              this.#broadcastPrivacyState({ privacyLost: true, reason: ev.event });
+            }
+          },
+          onExit: (info) => {
+            if (this.#closed || myEpoch !== this.#privacyEpoch) return;
+            const exitReason = info?.reason || "curtain_exited";
+            if (!myHandle) {
+              earlyExited = true;
+              earlyExitReason = exitReason;
+              return;
+            }
+            if (this.#privacyCurtainHandle !== myHandle) return;
+            this.#privacyCurtainHandle = null;
+            this.#privacyActive = false;
+            this.#privacyMode = "none";
+            this.#privacyWarning = exitReason;
+            this.#broadcastPrivacyState({ privacyLost: true, reason: exitReason });
+          },
+        });
+      } finally {
+        if (this.#privacyStartAbort === startAbort) {
+          this.#privacyStartAbort = null;
+        }
+      }
+
+      // Ironclad race guard: if close(), stop, or a newer transition occurred while curtain was compiling,
+      // immediately kill the just-started curtain and NEVER attach it as active!
+      if (this.#closed || myEpoch !== this.#privacyEpoch || startAbort.signal.aborted) {
+        if (startRes?.ok && typeof startRes.stop === "function") {
+          try { await startRes.stop(); } catch {}
+        }
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error_code: this.#closed ? "GATEWAY_CLOSED" : "PRIVACY_CURTAIN_ABORTED",
+            error_message: "Privacy curtain start was superseded or cancelled",
+          },
+        };
+      }
+
+      if (!startRes?.ok) {
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            error_code: startRes?.error_code || "PRIVACY_CURTAIN_FAILED",
+            error_message: startRes?.error_message || "Failed to start capture-exempt privacy curtain",
+          },
+        };
+      }
+
+      if (earlyLostReason || earlyExited || (typeof startRes.isActive === "function" && !startRes.isActive())) {
+        try { await startRes.stop?.(); } catch {}
+        const failReason = earlyLostReason || earlyExitReason || "curtain_exited";
+        this.#privacyCurtainHandle = null;
+        this.#privacyActive = false;
+        this.#privacyMode = "none";
+        this.#privacyWarning = failReason;
+        this.#broadcastPrivacyState({ privacyLost: true, reason: failReason });
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            error_code: "PRIVACY_CURTAIN_FAILED",
+            error_message: `Privacy curtain exited immediately: ${failReason}`,
+          },
+        };
+      }
+
+      myHandle = startRes;
+      this.#privacyCurtainHandle = myHandle;
+      this.#privacyMode = "capture_exempt_curtain";
+      this.#privacyActive = true;
+      this.#privacyWarning = null;
+      this.#broadcastPrivacyState({ privacyLost: false, reason: reason || "enabled_curtain" });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            device_id: this.#deviceId,
+            privacy_active: true,
+            privacy_mode: "capture_exempt_curtain",
+            privacy_warning: null,
+            updated_at_ms: Date.now(),
+          },
+        },
+      };
+    };
+    const next = this.#privacyTransitionChain.then(run, run);
+    this.#privacyTransitionChain = next.then(() => {}, () => {});
+    return await next;
+  }
+
+  async handlePrivacy({ body }) {
+    if (this.#closed) {
+      return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+    }
+    if (!this.#checkRateLimit("privacy", 24, 10_000)) {
+      return { status: 429, body: { ok: false, error_code: "RATE_LIMITED", error_message: "Too many remote privacy requests" } };
+    }
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : null;
+    if (!payload) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "REMOTE_INVALID", error_message: "Privacy JSON object body is required" },
+      };
+    }
+    if (typeof payload.enabled !== "boolean") {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "REMOTE_INVALID", error_message: "Boolean field 'enabled' is required" },
+      };
+    }
+    const rawModeInput = payload.mode !== undefined && payload.mode !== null ? payload.mode : payload.privacy_mode;
+    const mode = typeof rawModeInput === "string" && rawModeInput.trim() ? rawModeInput.trim() : "auto";
+    if (!ALLOWED_PRIVACY_MODES.has(mode)) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "REMOTE_INVALID", error_message: `Unsupported privacy mode: ${sanitizeShortToken(mode, 32)}` },
+      };
+    }
+
+    const sessionId = typeof payload.session_id === "string" ? payload.session_id.trim() : "";
+    const targetDevice = String(payload.device_id ?? payload.host_id ?? "").trim();
+    if (targetDevice && !this.#matchesLocalDevice(targetDevice)) {
+      const remotePeer = this.#peerSync?.getRemotePeer?.(targetDevice);
+      if (remotePeer && !payload._proxied) {
+        const rpcRes = await this.#peerSync.callPeerRpc(remotePeer.machine_id, {
+          method: "POST",
+          path: "/api/v1/remote/privacy",
+          body: { ...payload, mode, _proxied: true },
+          timeoutMs: 18_000,
+        });
+        if (rpcRes?.status === 200 && rpcRes.body?.data) {
+          const d = rpcRes.body.data;
+          const remoteUpdatedAtMs = Number(d.updated_at_ms);
+          this.#peerSync?.patchRemoteDeviceState?.(remotePeer.machine_id, {
+            privacy_active: Boolean(d.privacy_active),
+            privacy_mode: String(d.privacy_mode || "none"),
+            privacy_warning: d.privacy_warning ?? null,
+            privacy_lost: Boolean(d.privacy_warning),
+            privacy_reason: d.privacy_warning ? String(d.privacy_warning) : payload.enabled ? "manual_enable" : "manual_disable",
+            ...(Number.isFinite(remoteUpdatedAtMs) && remoteUpdatedAtMs > 0
+              ? { remote_updated_at_ms: remoteUpdatedAtMs }
+              : {}),
+            emit_privacy_event: true,
+            force_privacy_event: true,
+          });
+        }
+        return rpcRes;
+      }
+      return {
+        status: 404,
+        body: { ok: false, error_code: "DEVICE_NOT_FOUND", error_message: `Unknown remote device: ${sanitizeShortToken(targetDevice, 64)}` },
+      };
+    }
+    if (!targetDevice && !payload._proxied && this.#peerSync?.callPeerRpc) {
+      const inferred = this.#resolveProxiedTargetForNoDevice({ sessionId });
+      if (inferred) {
+        const rpcRes = await this.#peerSync.callPeerRpc(inferred.machine_id, {
+          method: "POST",
+          path: "/api/v1/remote/privacy",
+          body: { ...payload, device_id: inferred.device_id, mode, _proxied: true },
+          timeoutMs: 18_000,
+        });
+        if (rpcRes?.status === 200 && rpcRes.body?.data) {
+          const d = rpcRes.body.data;
+          const remoteUpdatedAtMs = Number(d.updated_at_ms);
+          this.#peerSync?.patchRemoteDeviceState?.(inferred.machine_id, {
+            privacy_active: Boolean(d.privacy_active),
+            privacy_mode: String(d.privacy_mode || "none"),
+            privacy_warning: d.privacy_warning ?? null,
+            privacy_lost: Boolean(d.privacy_warning),
+            privacy_reason: d.privacy_warning ? String(d.privacy_warning) : payload.enabled ? "manual_enable" : "manual_disable",
+            ...(Number.isFinite(remoteUpdatedAtMs) && remoteUpdatedAtMs > 0
+              ? { remote_updated_at_ms: remoteUpdatedAtMs }
+              : {}),
+            emit_privacy_event: true,
+            force_privacy_event: true,
+          });
+        }
+        return rpcRes;
+      }
+    }
+
+    for (const s of this.#sessions.values()) s.last_activity_ms = Date.now();
+    return await this.#applyLocalPrivacySerialized({
+      enabled: payload.enabled,
+      mode,
+      reason: payload.enabled ? "manual_enable" : "manual_disable",
+    });
+  }
+
   close() {
     this.#closed = true;
+    try { this.#closeController.abort(); } catch {}
     this.#warmupCancelled = true;
     this.#warmupToken += 1;
     process.off("exit", this.#onProcessExitBound);
@@ -2634,6 +3471,21 @@ export class CatLinkRemoteControl {
     this.#sessions.clear();
     this.#proxiedRemoteSessions.clear();
     this.#stopAllTunnels();
+    this.#stopPrivacyTopologyMonitor();
+    this.#stopPrivacyCurtainSync();
+    if (this.#privacyMode === "virtual_exclusive" || this.#apolloDdOptionDirty) {
+      if (typeof this.#hostAdapter?.setApolloDisplayDeviceOptionSync === "function") {
+        try { this.#hostAdapter.setApolloDisplayDeviceOptionSync("disabled"); } catch {}
+      } else if (typeof this.#hostAdapter?.setApolloDisplayDeviceOption === "function") {
+        void this.#hostAdapter.setApolloDisplayDeviceOption("disabled").catch(() => {});
+      }
+      this.#apolloDdOptionDirty = false;
+    }
+    this.#privacyMode = "none";
+    this.#privacyActive = false;
+    this.#privacyWarning = null;
+    this.#privacyLost = false;
+    this.#privacyReason = null;
     this.#clipboardKind = "empty";
     this.#clipboardMime = "text/plain";
     this.#clipboardText = "";

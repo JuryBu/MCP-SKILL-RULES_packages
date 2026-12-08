@@ -9,6 +9,7 @@ import {
   CATLINK_OP_PROFILE_SYNC,
   CATLINK_OP_READ_SYNC,
   CATLINK_OP_REMOTE_CLIPBOARD,
+  CATLINK_OP_REMOTE_PRIVACY_STATE,
   CATLINK_OP_REMOTE_SIGNAL,
   CATLINK_OP_REQUEST_CLIENT_LOGS,
   CATLINK_OP_THUMB_SYNC,
@@ -129,6 +130,7 @@ export class LocalAppGateway {
     lanIpsProvider = null,
     lanTlsInfoProvider = null,
     peerSyncConfig = null,
+    localDisplayName = "",
   }) {
     if (!pool) {
       throw createRelayError("GATEWAY_CONFIG_INVALID", "LocalAppGateway requires a CloudRelayPool instance");
@@ -258,6 +260,7 @@ export class LocalAppGateway {
       dirCacheFreshMs,
       remoteReadyProvider: () => this.#remoteControl.isRemoteReady(),
       peerSync: this.#peerSync,
+      localDisplayName,
     });
     this.#peerSync.setPeerDirectoryUpdatedCallback(() => {
       if (!this.#closed) {
@@ -344,6 +347,7 @@ export class LocalAppGateway {
         op === CATLINK_OP_PROFILE_SYNC ||
         op === CATLINK_OP_REQUEST_CLIENT_LOGS ||
         op === CATLINK_OP_REMOTE_CLIPBOARD ||
+        op === CATLINK_OP_REMOTE_PRIVACY_STATE ||
         op === CATLINK_OP_REMOTE_SIGNAL ||
         op === CATLINK_OP_DEVICE_PRESENCE ||
         op === CATLINK_OP_THUMB_SYNC ||
@@ -500,6 +504,9 @@ export class LocalAppGateway {
     if (this.#coreBridge) {
       void this.#deliveryTracker.recoverOnStartup().catch(() => {});
     }
+    if (this.#remoteControl?.runStartupPrivacyRecovery) {
+      void this.#remoteControl.runStartupPrivacyRecovery().catch(() => {});
+    }
 
     return this.#boundAddress;
   }
@@ -625,6 +632,7 @@ export class LocalAppGateway {
           ok: true,
           service: "cloud-relay-app-gateway",
           version: "1.7",
+          bridge_version: "1.8.0",
           peer_id: this.#pool.peerId,
           machine_id: this.#pool.machineId,
           epoch: this.#pool.epoch,
@@ -715,11 +723,14 @@ export class LocalAppGateway {
     if (upperMethod === "POST" && pathname === "/api/v1/remote/session/warmup") {
       return await this.#remoteControl.handleSessionWarmup({ body });
     }
-    if (upperMethod === "POST" && pathname === "/api/v1/remote/session/prepare") {
+    if (upperMethod === "POST" && (pathname === "/api/v1/remote/session/prepare" || pathname === "/api/v1/remote/prepare")) {
       return await this.#remoteControl.handleSessionPrepare({ body });
     }
     if (upperMethod === "POST" && pathname === "/api/v1/remote/session/stop") {
       return await this.#remoteControl.handleSessionStop({ body });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/remote/privacy") {
+      return await this.#remoteControl.handlePrivacy({ body });
     }
     if (upperMethod === "POST" && pathname === "/api/v1/remote/pair") {
       return await this.#remoteControl.handlePair({ body });

@@ -2965,3 +2965,775 @@ test("CatLink v1.7.7 Active Apollo stream guard blocks warmup/cancel/idle kill, 
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("CatLink v1.8.0 (Batch 0 + Batch 1): Manifest dynamic remote_relay, display_name/rpc_entity, dual-track privacy (A+B), topology alarm & 4-layer recovery", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v180-"));
+  const ringStore = new RelayRingStore({ dbPath: path.join(dir, "ring.sqlite") });
+  const dynamicCertHex = "d".repeat(64);
+  const signedManifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 12,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: "cloud-dynamic-3",
+        endpoints: [{ host: "10.200.0.88", port: 443, high_bandwidth: true, servername: "catrelay-v1.internal" }],
+        cert_sha256: "c".repeat(64),
+        state: "ACTIVE",
+        priority: 120,
+        remote_relay: {
+          port: 8443,
+          sni: "custom-remote.internal",
+          cert_sha256: dynamicCertHex,
+        },
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+  const pool = new CloudRelayPool({
+    peerId: "P_lab_gpu_catlink_bridge",
+    machineId: "lab-gpu-4090",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore,
+    initialManifest: signedManifest,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, getMachineRpcEntity("lab-gpu-4090")],
+  });
+  pool.getAuthenticatedNodeIds = () => ["cloud-dynamic-3"];
+
+  const ddOptions = [];
+  let curtainStarts = 0;
+  let curtainStops = 0;
+  let curtainOnEvent = null;
+  let curtainActive = false;
+  let topoPhysicalActive = 0;
+  let topoVirtualActive = 1;
+  let restoreDisplayCalls = 0;
+  let activeStream = false;
+
+  const gw = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: dir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    localDisplayName: "实验室 4090 GPU",
+    remoteConfig: {
+      display_name: "实验室 4090 GPU",
+      privacy_topology_first_check_ms: 80,
+      privacy_topology_interval_ms: 120,
+    },
+    remoteHostAdapter: {
+      isApolloInstalled: () => true,
+      hasActiveApolloStream: async () => activeStream,
+      getHostCapabilities: async () => ({
+        hostname: "lab-4090",
+        os: "Windows 11",
+        gpus: ["NVIDIA GeForce RTX 4090", "SudoMaker Virtual Display Adapter"],
+        gpu_encoders: ["nvenc"],
+        displays: [{ id: "\\\\.\\DISPLAY1", width: 2560, height: 1440, refresh_hz: 120, primary: true }],
+        uac_service_installed: true,
+        sudovda_installed: true,
+        privacy_curtain_supported: true,
+      }),
+      getApolloStatus: async () => ({ installed: true, running: true, http_ready: true, web_ready: true, ports: null }),
+      apolloPorts: { https: 47984, http: 47989, rtsp: 48010, video_udp: 47998, control_udp: 47999, audio_udp: 48000 },
+      isClientPaired: async () => true,
+      listApolloApps: async () => [
+        { name: "Desktop", uuid: "u1", virtual_display: false },
+        { name: "Virtual Desktop (20:9)", uuid: "u2", virtual_display: true },
+      ],
+      getWallpaperThumbnail: async () => null,
+      getLanIps: () => ["10.200.0.25"],
+      ensureApolloRunning: async () => ({ installed: true, running: true, http_ready: true, web_ready: true }),
+      stopApollo: async () => ({ stopped: true }),
+      setApolloDisplayDeviceOption: async (opt) => {
+        ddOptions.push(opt);
+        return { ok: true, option: opt };
+      },
+      startPrivacyCurtain: async ({ onEvent } = {}) => {
+        curtainStarts += 1;
+        curtainActive = true;
+        curtainOnEvent = onEvent;
+        return {
+          ok: true,
+          pid: 99999,
+          startedAtMs: Date.now(),
+          isActive: () => curtainActive,
+          stop: () => {
+            if (curtainActive) {
+              curtainActive = false;
+              curtainStops += 1;
+            }
+          },
+        };
+      },
+      queryDisplayTopology: async () => ({
+        ok: true,
+        total_active: topoPhysicalActive + topoVirtualActive,
+        physical_active_count: topoPhysicalActive,
+        virtual_active_count: topoVirtualActive,
+        sudovda_active: topoVirtualActive > 0,
+        displays: [],
+      }),
+      restorePhysicalDisplays: async () => {
+        restoreDisplayCalls += 1;
+        topoPhysicalActive = 1;
+        topoVirtualActive = 0;
+        return { ok: true, method: "extend", physical_active_count: 1 };
+      },
+      readClipboardText: async () => "",
+      writeClipboardText: async () => ({ seqNum: 1 }),
+    },
+  });
+
+  const privacyWsEvents = [];
+  let wsClient = null;
+  try {
+    await gw.start();
+    // Wait briefly for startup recovery guard (since physical_active_count starts at 0 & virtual=1 with no stream -> MUST auto-restore!)
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(restoreDisplayCalls >= 1, "Startup recovery ironclad guard MUST restore physical displays when orphaned virtual display left active!");
+    assert.equal(topoPhysicalActive, 1);
+
+    const base = gw.baseUrl;
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+    wsClient = new WebSocket(`${gw.wsUrl}?token=${encodeURIComponent(AUTH_TOKEN)}`);
+    await new Promise((resolve, reject) => {
+      wsClient.addEventListener("open", () => resolve(), { once: true });
+      wsClient.addEventListener("error", (e) => reject(e), { once: true });
+    });
+    wsClient.addEventListener("message", (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg?.type === "remote_privacy_state") privacyWsEvents.push(msg.data);
+      } catch {}
+    });
+
+    // 1. Batch 0: Dynamic Manifest remote_relay + display_name + rpc_entity + privacy capabilities
+    const devRes = await (await fetch(`${base}/api/v1/remote/devices`, { headers })).json();
+    assert.equal(devRes.ok, true);
+    const localDev = devRes.data.devices[0];
+    assert.equal(localDev.display_name, "实验室 4090 GPU");
+    assert.equal(localDev.rpc_entity, "L_catlink_rpc:lab-gpu-4090");
+    assert.equal(localDev.privacy_supported, true);
+    assert.deepEqual(localDev.privacy_modes, ["virtual_exclusive", "capture_exempt_curtain"]);
+    assert.equal(localDev.privacy_active, false);
+    assert.equal(localDev.privacy_mode, "none");
+    assert.equal(localDev.relay_nodes.length, 1);
+    assert.equal(localDev.relay_nodes[0].node_id, "cloud-dynamic-3");
+    assert.equal(localDev.relay_nodes[0].port, 8443);
+    assert.equal(localDev.relay_nodes[0].sni, "custom-remote.internal");
+    assert.equal(localDev.relay_nodes[0].cert_sha256, dynamicCertHex);
+
+    // 2. Batch 1 Mode A: POST /api/v1/remote/prepare alias with privacy_mode="virtual_exclusive" + physical display wake-up alarm!
+    ddOptions.length = 0;
+    privacyWsEvents.length = 0;
+    topoPhysicalActive = 0;
+    topoVirtualActive = 1;
+    const prepRes = await (
+      await fetch(`${base}/api/v1/remote/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ client_name: "CatLink-Desktop", privacy_mode: "virtual_exclusive" }),
+      })
+    ).json();
+    assert.equal(prepRes.ok, true);
+    assert.equal(prepRes.data.privacy_active, true);
+    assert.equal(prepRes.data.privacy_mode, "virtual_exclusive");
+    assert.equal(prepRes.data.recommended_app_name, "Virtual Desktop (20:9)");
+    assert.ok(ddOptions.includes("ensure_only_display"), "Mode A MUST configure Apollo ensure_only_display");
+
+    // Simulate physical display unexpectedly lighting up mid-session -> topology monitor pushes privacy_lost alarm!
+    topoPhysicalActive = 1;
+    await new Promise((r) => setTimeout(r, 260));
+    assert.ok(
+      privacyWsEvents.some((e) => e.privacy_lost === true && e.reason === "physical_display_active"),
+      "Topology monitor MUST emit remote_privacy_state privacy_lost when physical screen wakes unexpectedly"
+    );
+
+    // 3. Batch 1 Mode B: Live switch via POST /api/v1/remote/privacy + local escape hotkey
+    privacyWsEvents.length = 0;
+    const enableB = await (
+      await fetch(`${base}/api/v1/remote/privacy`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ enabled: true, mode: "capture_exempt_curtain" }),
+      })
+    ).json();
+    assert.equal(enableB.ok, true);
+    assert.equal(enableB.data.privacy_active, true);
+    assert.equal(enableB.data.privacy_mode, "capture_exempt_curtain");
+    assert.equal(curtainStarts, 1);
+
+    // Simulate owner pressing Ctrl+Alt+Shift+End local escape hotkey -> instant deactivation + WS alarm
+    curtainOnEvent?.({ event: "escaped_by_hotkey" });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(
+      privacyWsEvents.some((e) => e.privacy_active === false && e.privacy_lost === true && e.reason === "escaped_by_hotkey"),
+      "Escape hotkey MUST clear privacy_active and emit WS remote_privacy_state"
+    );
+
+    // Re-enable Mode B then verify immediate session stop cleans up curtain & restores Apollo disabled + physical screen!
+    await fetch(`${base}/api/v1/remote/privacy`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ enabled: true, mode: "capture_exempt_curtain" }),
+    });
+    assert.equal(curtainActive, true);
+    topoPhysicalActive = 0;
+    const restoresBeforeStop = restoreDisplayCalls;
+    const stopRes = await (
+      await fetch(`${base}/api/v1/remote/session/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ session_id: prepRes.data.session_id, immediate: true }),
+      })
+    ).json();
+    assert.equal(stopRes.ok, true);
+    assert.equal(curtainActive, false, "Session stop MUST terminate privacy curtain");
+    assert.ok(curtainStops >= 1);
+    assert.ok(restoreDisplayCalls > restoresBeforeStop, "Session stop MUST restore physical displays if none are active");
+    assert.equal(ddOptions[ddOptions.length - 1], "disabled", "Apollo dd_configuration_option MUST reset to disabled");
+
+    // 4. Verify 5G RPC allowlist accepts /api/v1/remote/prepare & /api/v1/remote/privacy
+    const { isAllowedRemoteRpcRoute } = await import("../src/catlink-rpc.mjs");
+    assert.equal(isAllowedRemoteRpcRoute("POST", "/api/v1/remote/prepare"), true);
+    assert.equal(isAllowedRemoteRpcRoute("POST", "/api/v1/remote/privacy"), true);
+  } finally {
+    try { wsClient?.close(); } catch {}
+    await gw.close().catch(() => {});
+    await pool.close({ closeRingStore: true }).catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v1.8.0 P0-1 regression: real RemoteHostAdapter.setApolloDisplayDeviceOption NEVER POSTs /api/config & preserves full sunshine.conf", async () => {
+  const { RemoteHostAdapter } = await import("../src/gateway/remote-host-adapter.mjs");
+  const https = await import("node:https");
+  const { execFileSync } = await import("node:child_process");
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v180-conf-"));
+  const apolloDir = path.join(dir, "apollo");
+  const cfgDir = path.join(apolloDir, "config");
+  await fs.mkdir(cfgDir, { recursive: true });
+  const confPath = path.join(cfgDir, "sunshine.conf");
+
+  // Realistic Apollo sunshine.conf with UTF-8 BOM + 10 essential keys + duplicate legacy dd_configuration_option lines
+  const initialConf = [
+    "\uFEFFdd_configuration_option = disabled",
+    "port = 47989",
+    "origin_web_ui_allowed = pc",
+    "file_state = C:/demo/sunshine_state.json",
+    "credentials_file = C:/demo/sunshine_state.json",
+    "file_apps = C:/demo/apps.json",
+    "log_path = C:/demo/sunshine.log",
+    "pkey = C:/demo/credentials/cakey.pem",
+    "cert = C:/demo/credentials/cacert.pem",
+    "upnp = disabled",
+    "min_threads = 2",
+    "dd_configuration_option = verify_only",
+    "",
+  ].join("\r\n");
+  await fs.writeFile(confPath, initialConf, "utf8");
+
+  // Spin up a real local HTTPS server pretending to be live Apollo WebUI; fail immediately if POST /api/config is EVER called!
+  const mockApiCalls = [];
+  let httpsServer = null;
+  let mockPort = 0;
+  try {
+    const certInfo = generateSelfSignedCert({ commonName: "127.0.0.1" });
+    httpsServer = https.createServer({ key: certInfo.keyPem, cert: certInfo.certPem }, (req, res) => {
+      mockApiCalls.push(`${req.method} ${req.url}`);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "true" }));
+    });
+    await new Promise((resolve) => httpsServer.listen(0, "127.0.0.1", resolve));
+    mockPort = httpsServer.address().port;
+
+    const adapter = new RemoteHostAdapter({
+      workDir: dir,
+      apolloDir,
+      apolloExe: path.join(apolloDir, "sunshine.exe"),
+      apolloApiUrl: mockPort > 0 ? `https://127.0.0.1:${mockPort}` : "https://127.0.0.1:47990",
+      apolloUsername: "demo",
+      apolloPassword: "demo-password",
+    });
+
+    // 1. Concurrent async updates must serialize cleanly, preserve all 10 keys, deduplicate dd_configuration_option & NEVER hit POST /api/config
+    const [r1, r2] = await Promise.all([
+      adapter.setApolloDisplayDeviceOption("ensure_only_display"),
+      adapter.setApolloDisplayDeviceOption("ensure_only_display"),
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.changed, true);
+    assert.equal(r2.ok, true);
+    assert.equal(r2.changed, false);
+    assert.equal(
+      mockApiCalls.filter((c) => c.startsWith("POST /api/config")).length,
+      0,
+      "MUST NEVER POST partial JSON to Apollo /api/config (would wipe sunshine.conf!)"
+    );
+
+    const afterEnable = await fs.readFile(confPath, "utf8");
+    assert.equal(afterEnable.startsWith("\uFEFF"), false, "UTF-8 BOM must be stripped cleanly");
+    for (const requiredLine of [
+      "port = 47989",
+      "origin_web_ui_allowed = pc",
+      "file_state = C:/demo/sunshine_state.json",
+      "credentials_file = C:/demo/sunshine_state.json",
+      "file_apps = C:/demo/apps.json",
+      "log_path = C:/demo/sunshine.log",
+      "pkey = C:/demo/credentials/cakey.pem",
+      "cert = C:/demo/credentials/cacert.pem",
+      "upnp = disabled",
+      "min_threads = 2",
+    ]) {
+      assert.ok(afterEnable.includes(requiredLine), `sunshine.conf MUST preserve verbatim line: ${requiredLine}`);
+    }
+    const ddMatches = afterEnable.match(/^\s*dd_configuration_option\s*=.*$/gm) ?? [];
+    assert.equal(ddMatches.length, 1, "Must keep exactly ONE dd_configuration_option line");
+    assert.equal(ddMatches[0].trim(), "dd_configuration_option = ensure_only_display");
+
+    // 2. Synchronous atomic reset (used by close()) must flush disabled cleanly with zero leftover .tmp files
+    const syncRes = adapter.setApolloDisplayDeviceOptionSync("disabled");
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.changed, true);
+    const afterSync = await fs.readFile(confPath, "utf8");
+    const ddMatchesAfter = afterSync.match(/^\s*dd_configuration_option\s*=.*$/gm) ?? [];
+    assert.equal(ddMatchesAfter.length, 1);
+    assert.equal(ddMatchesAfter[0].trim(), "dd_configuration_option = disabled");
+    assert.ok(afterSync.includes("port = 47989"));
+    assert.ok(afterSync.includes("file_apps = C:/demo/apps.json"));
+
+    const leftovers = (await fs.readdir(cfgDir)).filter((f) => f.includes(".tmp."));
+    assert.equal(leftovers.length, 0, "Zero .tmp files may remain in apollo/config");
+    adapter.close();
+  } finally {
+    if (httpsServer) await new Promise((r) => httpsServer.close(r));
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v1.8.0 adversarial P0 regressions: active-session Mode A recovery, immediate:false curtain lift, slow-start curtain abort, prepare failure rollback, PIN preserve & real-binary 5G privacy fanout", async () => {
+  const { CATLINK_PEER_SYNC_ENTITY } = await import("../src/protocol.mjs");
+  const binPath = findRelayServerBinary();
+  assert.ok(binPath, "cat-relay-server binary must exist for real-binary adversarial test");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v180-adv-"));
+  const ddLog = [];
+  let ddCurrent = "disabled";
+  let topoPhysical = 0;
+  let topoVirtual = 1;
+  let restoreCalls = 0;
+  let curtainStarts = 0;
+  let curtainStops = 0;
+  let curtainActive = false;
+  let slowCurtainDelayMs = 0;
+  let slowCurtainAborted = false;
+  let failNextCurtain = false;
+  let failNextPin = false;
+  let apolloStopCalls = 0;
+  let apolloStartCalls = 0;
+  let apolloRunning = false;
+
+  const createMockAdapter = () => ({
+    isApolloInstalled: () => true,
+    hasActiveApolloStream: async () => false,
+    getHostCapabilities: async () => ({
+      hostname: "adv-host",
+      os: "Windows 11",
+      gpus: ["RTX 5070 Ti", "SudoMaker Virtual Display Adapter"],
+      gpu_encoders: ["nvenc"],
+      displays: [{ id: "\\\\.\\DISPLAY1", width: 2560, height: 1440, refresh_hz: 240, primary: true }],
+      uac_service_installed: true,
+      sudovda_installed: true,
+      privacy_curtain_supported: true,
+    }),
+    getApolloStatus: async () => ({
+      installed: true,
+      running: apolloRunning,
+      http_ready: apolloRunning,
+      web_ready: apolloRunning,
+      ports: null,
+    }),
+    apolloPorts: { https: 47984, http: 47989, rtsp: 48010, video_udp: 47998, control_udp: 47999, audio_udp: 48000 },
+    isClientPaired: async () => true,
+    pairApolloPin: async () => {
+      if (failNextPin) {
+        failNextPin = false;
+        throw new Error("Simulated PIN failure");
+      }
+      return { accepted: true, status_code: 200, message: "ok" };
+    },
+    listApolloApps: async () => [
+      { name: "Desktop", uuid: "u1", virtual_display: false },
+      { name: "Virtual Desktop (20:9)", uuid: "u2", virtual_display: true },
+    ],
+    getWallpaperThumbnail: async () => null,
+    getLanIps: () => ["127.0.0.1"],
+    ensureApolloRunning: async () => {
+      apolloStartCalls += 1;
+      apolloRunning = true;
+      return { installed: true, running: true, http_ready: true, web_ready: true, launched: true };
+    },
+    stopApollo: async () => {
+      apolloStopCalls += 1;
+      apolloRunning = false;
+      return { stopped: true };
+    },
+    setApolloDisplayDeviceOption: async (opt) => {
+      const changed = ddCurrent !== opt;
+      ddCurrent = opt;
+      ddLog.push(opt);
+      return { ok: true, option: opt, changed, updated_file: true };
+    },
+    setApolloDisplayDeviceOptionSync: (opt) => {
+      const changed = ddCurrent !== opt;
+      ddCurrent = opt;
+      ddLog.push(`sync:${opt}`);
+      return { ok: true, option: opt, changed, updated_file: true };
+    },
+    startPrivacyCurtain: async ({ signal } = {}) => {
+      curtainStarts += 1;
+      if (failNextCurtain) {
+        failNextCurtain = false;
+        return { ok: false, error_code: "PRIVACY_CURTAIN_UNSUPPORTED", error_message: "simulated unsupported" };
+      }
+      if (slowCurtainDelayMs > 0) {
+        const delayMs = slowCurtainDelayMs;
+        slowCurtainDelayMs = 0;
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, delayMs);
+          if (signal) {
+            signal.addEventListener(
+              "abort",
+              () => {
+                slowCurtainAborted = true;
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true }
+            );
+          }
+        });
+        if (signal?.aborted) {
+          return { ok: false, error_code: "PRIVACY_CURTAIN_ABORTED", error_message: "aborted" };
+        }
+      }
+      let alive = true;
+      curtainActive = true;
+      return {
+        ok: true,
+        pid: 88000 + curtainStarts,
+        startedAtMs: Date.now(),
+        isActive: () => alive,
+        stop: async () => {
+          if (alive) {
+            alive = false;
+            curtainActive = false;
+            curtainStops += 1;
+          }
+        },
+      };
+    },
+    queryDisplayTopology: async () => ({
+      ok: true,
+      total_active: topoPhysical + topoVirtual,
+      physical_active_count: topoPhysical,
+      virtual_active_count: topoVirtual,
+      sudovda_active: topoVirtual > 0,
+      displays: [],
+    }),
+    restorePhysicalDisplays: async () => {
+      restoreCalls += 1;
+      topoPhysical = 1;
+      topoVirtual = 0;
+      return { ok: true, method: "SDC_TOPOLOGY_EXTEND", physical_active_count: 1 };
+    },
+    readClipboardText: async () => "",
+    writeClipboardText: async () => ({ seqNum: 1 }),
+  });
+
+  // Spin up real Rust cat-relay-server + dual peer Bridges (dev & train) to verify cross-machine 5G privacy fanout & LWW!
+  const srv = await startRelayServerNode(binPath, dir, "node-priv-1");
+  const storeDev = new RelayRingStore({ dbPath: path.join(dir, "dev.sqlite") });
+  const storeTrain = new RelayRingStore({ dbPath: path.join(dir, "train.sqlite") });
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: srv.nodeId,
+        endpoints: [{ host: "127.0.0.1", port: srv.port, high_bandwidth: true }],
+        cert_sha256: srv.certSha256,
+        state: "ACTIVE",
+        priority: 100,
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  const poolDev = new CloudRelayPool({
+    peerId: "P_dev_catlink_bridge",
+    machineId: "development",
+    role: "machine",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: storeDev,
+    initialManifest: manifest,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, CATLINK_PEER_SYNC_ENTITY, CATLINK_RPC_ENTITY, getMachineRpcEntity("development")],
+  });
+  const poolTrain = new CloudRelayPool({
+    peerId: "P_train_catlink_bridge",
+    machineId: "training",
+    role: "machine",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: storeTrain,
+    initialManifest: manifest,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, CATLINK_PEER_SYNC_ENTITY, getMachineRpcEntity("training")],
+  });
+
+  const gwDev = new LocalAppGateway({
+    pool: poolDev,
+    authToken: AUTH_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: path.join(dir, "gw-dev"),
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    localDisplayName: "开发机",
+  });
+  const gwTrain = new LocalAppGateway({
+    pool: poolTrain,
+    authToken: AUTH_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: path.join(dir, "gw-train"),
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    localDisplayName: "训练机",
+    remoteConfig: {
+      display_name: "训练机",
+      privacy_topology_first_check_ms: 80,
+      privacy_topology_interval_ms: 100,
+    },
+    remoteHostAdapter: createMockAdapter(),
+  });
+  const rpcDev = new CatLinkRpcResponder({
+    pool: poolDev,
+    gateway: gwDev,
+    authToken: AUTH_TOKEN,
+    ownerEntity: CATLINK_OWNER_ENTITY,
+    rpcEntities: [CATLINK_RPC_ENTITY, getMachineRpcEntity("development")],
+    rpcPrimary: true,
+  });
+  const rpcTrain = new CatLinkRpcResponder({
+    pool: poolTrain,
+    gateway: gwTrain,
+    authToken: AUTH_TOKEN,
+    ownerEntity: CATLINK_OWNER_ENTITY,
+    rpcEntities: [getMachineRpcEntity("training")],
+    rpcPrimary: false,
+  });
+
+  let wsDev = null;
+  const devPrivacyEvents = [];
+  const devOwnerInboxEvents = [];
+
+  try {
+    await poolDev.start();
+    await poolTrain.start();
+    await waitFor(
+      () => poolDev.getAuthenticatedNodeIds().length > 0 && poolTrain.getAuthenticatedNodeIds().length > 0,
+      { timeoutMs: 8_000, label: "dual pools authenticated" }
+    );
+    await gwDev.start();
+    await gwTrain.start();
+    rpcDev.start();
+    rpcTrain.start();
+    await gwDev.peerSync.start();
+    await gwTrain.peerSync.start();
+    // Wait for presence discovery
+    for (let i = 0; i < 40; i++) {
+      if (gwDev.peerSync.getRemotePeer("training")) break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(gwDev.peerSync.getRemotePeer("training"), "dev must discover training peer");
+
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+    wsDev = new WebSocket(`${gwDev.wsUrl}?token=${encodeURIComponent(AUTH_TOKEN)}`);
+    await new Promise((resolve, reject) => {
+      wsDev.addEventListener("open", () => resolve(), { once: true });
+      wsDev.addEventListener("error", (e) => reject(e), { once: true });
+    });
+    wsDev.addEventListener("message", (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg?.type === "remote_privacy_state") devPrivacyEvents.push(msg.data);
+        if (msg?.type === "owner_notification") devOwnerInboxEvents.push(msg.data);
+      } catch {}
+    });
+
+    // 1. P0-5: Invalid privacy_mode on /prepare MUST return 400 REMOTE_INVALID
+    const badPrep = await fetch(`${gwTrain.baseUrl}/api/v1/remote/prepare`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ privacy_mode: "bogus_mode" }),
+    });
+    assert.equal(badPrep.status, 400);
+
+    // 2. P0-5: Failed /prepare after writing ensure_only_display MUST rollback dd_configuration_option to disabled!
+    failNextPin = true;
+    const failedPrep = await fetch(`${gwTrain.baseUrl}/api/v1/remote/prepare`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ privacy_mode: "virtual_exclusive", pin: "1234" }),
+    });
+    assert.notEqual(failedPrep.status, 200);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(ddCurrent, "disabled", "Failed prepare MUST rollback sunshine.conf to disabled");
+
+    // 3. P0-1 (warmup reload) + P0-2 (cross-machine /prepare emits remote_privacy_state) + App P0-1 (5G frame)
+    apolloRunning = true; // Simulate warmed-up Apollo with disabled in memory
+    apolloStopCalls = 0;
+    topoPhysical = 0;
+    topoVirtual = 1;
+    devPrivacyEvents.length = 0;
+    const crossPrep = await (
+      await fetch(`${gwDev.baseUrl}/api/v1/remote/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ device_id: "dev_training", privacy_mode: "virtual_exclusive" }),
+      })
+    ).json();
+    assert.equal(crossPrep.ok, true);
+    assert.equal(crossPrep.data.privacy_active, true);
+    assert.equal(crossPrep.data.privacy_mode, "virtual_exclusive");
+    assert.ok(apolloStopCalls >= 1, "Warmed-up Apollo MUST restart when dd_configuration_option changed!");
+    assert.ok(
+      devPrivacyEvents.some((e) => e.device_id === "dev_training" && e.privacy_active === true && e.privacy_mode === "virtual_exclusive"),
+      "Cross-machine /prepare MUST emit WS remote_privacy_state on dev!"
+    );
+
+    // 4. App P0-2: Subsequent /prepare with PIN or omitted privacy_mode MUST preserve active privacy!
+    const pinPrep = await (
+      await fetch(`${gwTrain.baseUrl}/api/v1/remote/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ pin: "5678" }),
+      })
+    ).json();
+    assert.equal(pinPrep.ok, true);
+    assert.equal(pinPrep.data.privacy_active, true, "PIN pairing /prepare without privacy_mode MUST preserve active privacy");
+    assert.equal(pinPrep.data.privacy_mode, "virtual_exclusive");
+
+    // 5. App P0-1: Physical display wakes up on training -> 5G P_owner `catlink_remote_privacy_state` reaches dev WS & NEVER pollutes owner:inbox!
+    devPrivacyEvents.length = 0;
+    topoPhysical = 1;
+    for (let i = 0; i < 25; i++) {
+      if (devPrivacyEvents.some((e) => e.device_id === "dev_training" && e.privacy_lost === true && e.reason === "physical_display_active")) break;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.ok(
+      devPrivacyEvents.some((e) => e.device_id === "dev_training" && e.privacy_lost === true && e.reason === "physical_display_active"),
+      "Real-time 5G catlink_remote_privacy_state alarm MUST arrive on peer WS!"
+    );
+    assert.equal(devOwnerInboxEvents.length, 0, "catlink_remote_privacy_state MUST NEVER leak into owner:inbox!");
+
+    // 6. P0-1 / P0-2: Mid-session (sessions.size > 0!) Mode A -> Mode B MUST call restorePhysicalDisplays!
+    topoPhysical = 0;
+    topoVirtual = 1;
+    const restoresBeforeSwitch = restoreCalls;
+    const switchB = await (
+      await fetch(`${gwDev.baseUrl}/api/v1/remote/privacy`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ device_id: "dev_training", enabled: true, mode: "capture_exempt_curtain" }),
+      })
+    ).json();
+    assert.equal(switchB.ok, true);
+    assert.equal(switchB.data.privacy_mode, "capture_exempt_curtain");
+    assert.ok(restoreCalls > restoresBeforeSwitch, "Switching Mode A -> Mode B mid-session MUST restore physical display!");
+
+    // 7. P0-4 & P0-3: Non-immediate session stop (`immediate: false`) MUST IMMEDIATELY lift Mode B curtain & update peer LWW cache!
+    assert.equal(curtainActive, true);
+    const stopNonImm = await (
+      await fetch(`${gwDev.baseUrl}/api/v1/remote/session/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ device_id: "dev_training", immediate: false, idle_shutdown_sec: 45 }),
+      })
+    ).json();
+    assert.equal(stopNonImm.ok, true);
+    assert.equal(stopNonImm.data.privacy_active, false, "Stop response MUST include privacy_active=false");
+    assert.equal(curtainActive, false, "immediate:false session stop MUST lift Mode B curtain immediately without waiting 45s!");
+    const devListAfterStop = await (await fetch(`${gwDev.baseUrl}/api/v1/remote/devices`, { headers })).json();
+    const trainAfterStop = devListAfterStop.data.devices.find((d) => d.device_id === "dev_training");
+    assert.equal(trainAfterStop.privacy_active, false, "Peer cache MUST NOT stay stuck at privacy_active=true after proxied stop!");
+
+    // 8. P0-3: Slow curtain start aborted by concurrent session/stop MUST NOT mount orphan black curtain!
+    await fetch(`${gwTrain.baseUrl}/api/v1/remote/prepare`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({}),
+    });
+    slowCurtainDelayMs = 250;
+    slowCurtainAborted = false;
+    const startSlowPromise = fetch(`${gwTrain.baseUrl}/api/v1/remote/privacy`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ enabled: true, mode: "capture_exempt_curtain" }),
+    }).then((r) => r.json());
+    await new Promise((r) => setTimeout(r, 40));
+    await fetch(`${gwTrain.baseUrl}/api/v1/remote/session/stop`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ immediate: true }),
+    });
+    const slowRes = await startSlowPromise;
+    assert.equal(slowRes.ok, false, "Aborted slow curtain start must not report success");
+    assert.equal(slowCurtainAborted, true, "AbortSignal must immediately cancel slow curtain spawn");
+    assert.equal(curtainActive, false, "Zero orphan curtain allowed after concurrent stop!");
+
+    // 9. P0-5: Curtain failure during /prepare MUST surface privacy_warning (never silent 200 null)
+    failNextCurtain = true;
+    const warnPrep = await (
+      await fetch(`${gwTrain.baseUrl}/api/v1/remote/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ privacy_mode: "capture_exempt_curtain" }),
+      })
+    ).json();
+    assert.equal(warnPrep.ok, true);
+    assert.equal(warnPrep.data.privacy_active, false);
+    assert.equal(warnPrep.data.privacy_warning, "PRIVACY_CURTAIN_UNSUPPORTED");
+
+    // 10. P0-1/P0-2: Active-session disable of virtual_exclusive MUST call restorePhysicalDisplays!
+    await fetch(`${gwTrain.baseUrl}/api/v1/remote/privacy`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ enabled: true, mode: "virtual_exclusive" }),
+    });
+    topoPhysical = 0;
+    topoVirtual = 1;
+    const restoresBeforeDisable = restoreCalls;
+    const disableA = await (
+      await fetch(`${gwTrain.baseUrl}/api/v1/remote/privacy`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ enabled: false }),
+      })
+    ).json();
+    assert.equal(disableA.ok, true);
+    assert.equal(disableA.data.privacy_active, false);
+    assert.ok(restoreCalls > restoresBeforeDisable, "Disabling Mode A while session active MUST restore physical display!");
+  } finally {
+    try { wsDev?.close(); } catch {}
+    rpcDev.stop();
+    rpcTrain.stop();
+    await gwDev.close().catch(() => {});
+    await gwTrain.close().catch(() => {});
+    await poolDev.close({ closeRingStore: true }).catch(() => {});
+    await poolTrain.close({ closeRingStore: true }).catch(() => {});
+    await srv.close().catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});

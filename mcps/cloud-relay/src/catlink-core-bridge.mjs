@@ -173,6 +173,7 @@ export class CommunicationCoreBridge {
   #boardMembersCache = new Map(); // `${machineId}:${boardId}` -> { members, fetchedAtMs }
   #inflightBoardMembers = new Map(); // `${machineId}:${boardId}` -> Promise
   #activeControllers = new Set();
+  #maxRemoteMachines = 16;
   #closed = false;
   #reqSeq = 1;
 
@@ -181,7 +182,8 @@ export class CommunicationCoreBridge {
     endpointFile = null,
     bearerToken = "",
     caller = DEFAULT_CATLINK_CALLER,
-    localMachineId = "development",
+    localMachineId = "local",
+    maxRemoteMachines = 16,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     directoryCacheMs = DEFAULT_DIRECTORY_CACHE_MS,
   }) {
@@ -198,8 +200,17 @@ export class CommunicationCoreBridge {
       throw createRelayError("CORE_BRIDGE_CALLER_INVALID", "caller with host and conversation_id is required");
     }
     this.#bearerToken = bearerToken ?? "";
-    this.#caller = { ...caller };
     this.#localMachineId = localMachineId;
+    const resolvedCaller = { ...caller };
+    if (
+      caller === DEFAULT_CATLINK_CALLER ||
+      !resolvedCaller.machine_id ||
+      (resolvedCaller.machine_id === DEFAULT_CATLINK_CALLER.machine_id && localMachineId && localMachineId !== "development")
+    ) {
+      resolvedCaller.machine_id = localMachineId || "local";
+    }
+    this.#caller = resolvedCaller;
+    this.#maxRemoteMachines = Math.max(1, Math.min(64, Number(maxRemoteMachines) || 16));
     this.#timeoutMs = Math.max(1000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
     this.#directoryCacheMs = Math.max(0, Number(directoryCacheMs) || DEFAULT_DIRECTORY_CACHE_MS);
   }
@@ -530,27 +541,37 @@ export class CommunicationCoreBridge {
         }
       }
       if (remoteMachines.size > 0) {
-        const remoteTasks = [];
-        for (const rm of [...remoteMachines].slice(0, 3)) {
-          for (const h of ["antigravity", "codex", "windsurf"]) {
-            remoteTasks.push(
-              this.callTool(
+        const remoteSpecs = [];
+        const maxRemote = Math.max(1, Number(this.#maxRemoteMachines ?? 16));
+        const remoteHosts = ["antigravity", "codex", "windsurf", "claude-code", "dsh"];
+        for (const rm of [...remoteMachines].slice(0, maxRemote)) {
+          for (const h of remoteHosts) {
+            remoteSpecs.push({ rm, h });
+          }
+        }
+        const concurrency = 6;
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < remoteSpecs.length) {
+            const idx = cursor++;
+            const { rm, h } = remoteSpecs[idx];
+            try {
+              const val = await this.callTool(
                 "communication_list_conversations",
                 { scope: "host", machine_id: rm, host: h, limit: 30 },
                 { timeoutMs: 1_800 }
-              )
-            );
+              );
+              const list = Array.isArray(val?.conversations) ? val.conversations : [];
+              for (const item of list) {
+                if (!item?.conversation_id || !item?.host || item.host === "qq" || item.host === "catlink") continue;
+                mergeConv(item, "recent_live");
+              }
+            } catch {
+              // Best-effort remote host pull
+            }
           }
-        }
-        const remoteResults = await Promise.allSettled(remoteTasks);
-        for (const rr of remoteResults) {
-          if (rr.status !== "fulfilled") continue;
-          const list = Array.isArray(rr.value?.conversations) ? rr.value.conversations : [];
-          for (const item of list) {
-            if (!item?.conversation_id || !item?.host || item.host === "qq" || item.host === "catlink") continue;
-            mergeConv(item, "recent_live");
-          }
-        }
+        };
+        await Promise.all(Array.from({ length: Math.min(concurrency, remoteSpecs.length) }, () => worker()));
       }
 
       // 3. Historical bindings (`binding`)

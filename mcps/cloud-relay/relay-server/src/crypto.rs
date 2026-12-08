@@ -390,7 +390,7 @@ pub fn verify_health_auth_token(cluster_secret: &str, provided: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{EndpointDescriptor, NodeState};
+    use crate::protocol::{EndpointDescriptor, NodeState, RemoteRelayDescriptor};
 
     #[test]
     fn aead_roundtrip_all_compressions() {
@@ -479,10 +479,12 @@ mod tests {
                         host: "127.0.0.1".to_string(),
                         port: 19444,
                         high_bandwidth: false,
+                        servername: None,
                     }],
                     cert_sha256: "b".repeat(64),
                     state: NodeState::Active,
                     priority: 100,
+                    remote_relay: None,
                 },
                 NodeDescriptor {
                     node_id: "node-a".to_string(),
@@ -490,10 +492,12 @@ mod tests {
                         host: "127.0.0.1".to_string(),
                         port: 19443,
                         high_bandwidth: true,
+                        servername: None,
                     }],
                     cert_sha256: "a".repeat(64),
                     state: NodeState::Active,
                     priority: 100,
+                    remote_relay: None,
                 },
             ],
             entities,
@@ -511,6 +515,72 @@ mod tests {
             &manifest.tombstones,
         );
         assert!(canonical.starts_with(r#"{"entities":{"L_board":{"pin_verifier_hash":null}},"nodes":[{"cert_sha256":""#));
+    }
+
+    #[test]
+    fn manifest_v180_cross_language_golden_hmac_matches_node() {
+        let mut entities = BTreeMap::new();
+        entities.insert(
+            "P_owner".to_string(),
+            EntityConfig {
+                pin_verifier_hash: None,
+            },
+        );
+        let mut manifest_new = ClusterManifest {
+            epoch: 7,
+            updated_at_ms: 1_796_500_000_000,
+            nodes: vec![NodeDescriptor {
+                node_id: "node-dyn".to_string(),
+                endpoints: vec![EndpointDescriptor {
+                    host: "198.51.100.10".to_string(),
+                    port: 443,
+                    high_bandwidth: true,
+                    servername: Some("catrelay-v1.internal".to_string()),
+                }],
+                cert_sha256: "a".repeat(64),
+                state: NodeState::Active,
+                priority: 120,
+                remote_relay: Some(RemoteRelayDescriptor {
+                    port: 8443,
+                    sni: "catremote-v1.internal".to_string(),
+                    cert_sha256: "b".repeat(64),
+                }),
+            }],
+            entities,
+            tombstones: vec![],
+            signature_hmac: String::new(),
+        };
+        sign_manifest("cluster-sec-v180", &mut manifest_new);
+        assert_eq!(
+            manifest_new.signature_hmac,
+            "8603c26d4af203cf09a06f9fb73281f1e8f9341972017dc57ad42cf904700dcf"
+        );
+
+        let mut manifest_legacy = ClusterManifest {
+            epoch: 7,
+            updated_at_ms: 1_796_500_000_000,
+            nodes: vec![NodeDescriptor {
+                node_id: "node-legacy".to_string(),
+                endpoints: vec![EndpointDescriptor {
+                    host: "198.51.100.20".to_string(),
+                    port: 80,
+                    high_bandwidth: false,
+                    servername: None,
+                }],
+                cert_sha256: "c".repeat(64),
+                state: NodeState::Active,
+                priority: 100,
+                remote_relay: None,
+            }],
+            entities: BTreeMap::new(),
+            tombstones: vec![],
+            signature_hmac: String::new(),
+        };
+        sign_manifest("cluster-sec-v180", &mut manifest_legacy);
+        assert_eq!(
+            manifest_legacy.signature_hmac,
+            "f7e5248dd2157f633ba0c13e760dff1eb5bc3908bebbe794811175ea4a489ff2"
+        );
     }
 
     #[test]

@@ -110,10 +110,12 @@ impl TestNode {
                 host: self.addr.ip().to_string(),
                 port: self.addr.port(),
                 high_bandwidth: true,
+                servername: None,
             }],
             cert_sha256: self.cert_sha256.clone(),
             state: NodeState::Active,
             priority: 100,
+            remote_relay: None,
         }
     }
 
@@ -1775,10 +1777,12 @@ async fn drain_node_auto_target_write_guards_and_restart_resume() {
             host: addr_low.ip().to_string(),
             port: addr_low.port(),
             high_bandwidth: false,
+            servername: None,
         }],
         cert_sha256: cert_low.clone(),
         state: NodeState::Active,
         priority: 80,
+        remote_relay: None,
     };
     let desc_high = NodeDescriptor {
         node_id: "cloud-high".to_string(),
@@ -1786,10 +1790,12 @@ async fn drain_node_auto_target_write_guards_and_restart_resume() {
             host: addr_high.ip().to_string(),
             port: addr_high.port(),
             high_bandwidth: true,
+            servername: None,
         }],
         cert_sha256: cert_high.clone(),
         state: NodeState::Active,
         priority: 250,
+        remote_relay: None,
     };
     let add_res = cli
         .admin(
@@ -1936,10 +1942,12 @@ async fn drain_node_auto_target_write_guards_and_restart_resume() {
                         host: "127.0.0.1".to_string(),
                         port: 19499,
                         high_bandwidth: false,
+                        servername: None,
                     }],
                     cert_sha256: "c".repeat(64),
                     state: NodeState::Draining,
                     priority: 100,
+                    remote_relay: None,
                 },
                 NodeDescriptor {
                     node_id: "cloud-high".to_string(),
@@ -1947,10 +1955,12 @@ async fn drain_node_auto_target_write_guards_and_restart_resume() {
                         host: addr_high.ip().to_string(),
                         port: addr_high.port(),
                         high_bandwidth: true,
+                        servername: None,
                     }],
                     cert_sha256: cert_high.clone(),
                     state: NodeState::Active,
                     priority: 250,
+                    remote_relay: None,
                 },
             ],
             entities: BTreeMap::new(),

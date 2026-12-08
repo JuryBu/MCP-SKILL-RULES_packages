@@ -90,7 +90,8 @@ function timingSafeHexEqual(a, b) {
   return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
 }
 
-export function formatFriendlyMachineLabel(machineId) {
+export function formatFriendlyMachineLabel(machineId, displayName = "") {
+  if (typeof displayName === "string" && displayName.trim()) return displayName.trim();
   if (machineId === "development") return "开发机";
   if (machineId === "training") return "训练机";
   return String(machineId || "对端设备");
@@ -133,6 +134,8 @@ export class CatLinkPeerSync {
   #activeLanSockets = new Set(); // in-flight handshake TLS sockets for deterministic close()
   #presenceTimer = null;
   #lastBroadcastAtMs = 0;
+  #lastPresenceTsMs = 0;
+  #presenceSeq = 0;
   #poolHandlers = [];
   #started = false;
   #closed = false;
@@ -346,7 +349,6 @@ export class CatLinkPeerSync {
     if (this.#closed || !this.#ownerSyncEntity || !this.#authToken) return false;
     if (this.#pool.getAuthenticatedNodeIds().length === 0) return false;
 
-    const nowMs = Date.now();
     let baseDevice = null;
     if (this.#remoteControl?.buildLocalDeviceSnapshot) {
       try {
@@ -355,6 +357,10 @@ export class CatLinkPeerSync {
         baseDevice = null;
       }
     }
+    if (this.#closed) return false;
+    const nowMs = Math.max(Date.now(), this.#lastPresenceTsMs + 1);
+    this.#lastPresenceTsMs = nowMs;
+    const presenceSeq = ++this.#presenceSeq;
     const lanInfo = this.#lanTlsInfoProvider ? this.#lanTlsInfoProvider() : null;
     const deviceId = baseDevice?.device_id || `dev_${this.#pool.machineId}`;
     const lanIps =
@@ -368,6 +374,8 @@ export class CatLinkPeerSync {
       device_id: deviceId,
       machine_id: this.#pool.machineId,
       peer_id: this.#pool.peerId,
+      display_name: String(baseDevice?.display_name || formatFriendlyMachineLabel(this.#pool.machineId)),
+      rpc_entity: getMachineRpcEntity(this.#pool.machineId),
       hostname: baseDevice?.hostname || this.#pool.machineId,
       os: baseDevice?.os || `${process.platform}`,
       online: true,
@@ -377,6 +385,13 @@ export class CatLinkPeerSync {
       apollo_ports: baseDevice?.apollo_ports ?? null,
       uac_service_installed: Boolean(baseDevice?.uac_service_installed),
       sudovda_installed: Boolean(baseDevice?.sudovda_installed),
+      privacy_supported: Boolean(baseDevice?.privacy_supported),
+      privacy_modes: Array.isArray(baseDevice?.privacy_modes) ? baseDevice.privacy_modes : [],
+      privacy_active: Boolean(baseDevice?.privacy_active),
+      privacy_mode: String(baseDevice?.privacy_mode || "none"),
+      privacy_warning: typeof baseDevice?.privacy_warning === "string" ? baseDevice.privacy_warning : null,
+      privacy_lost: Boolean(baseDevice?.privacy_lost),
+      privacy_reason: typeof baseDevice?.privacy_reason === "string" ? baseDevice.privacy_reason : null,
       gpus: Array.isArray(baseDevice?.gpus) ? baseDevice.gpus : [],
       gpu_encoders: Array.isArray(baseDevice?.gpu_encoders) ? baseDevice.gpu_encoders : [],
       displays: Array.isArray(baseDevice?.displays) ? baseDevice.displays : [],
@@ -404,7 +419,7 @@ export class CatLinkPeerSync {
       .sendMessage({
         targetEntity: this.#ownerSyncEntity,
         originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
-        dedupeKey: `device-presence:${deviceId}:${nowMs}`,
+        dedupeKey: `device-presence:${deviceId}:${nowMs}:${presenceSeq}`,
         fanoutAllNodes: true,
         payload: {
           op: CATLINK_OP_DEVICE_PRESENCE,
@@ -462,6 +477,8 @@ export class CatLinkPeerSync {
       device_id: deviceId,
       machine_id: machineId,
       peer_id: String(presenceObj.peer_id || fromPeer || `P_${machineId}_catlink_bridge`),
+      display_name: String(presenceObj.display_name || formatFriendlyMachineLabel(machineId)),
+      rpc_entity: String(presenceObj.rpc_entity || getMachineRpcEntity(machineId)),
       hostname: String(presenceObj.hostname || machineId),
       os: String(presenceObj.os || ""),
       online: true,
@@ -472,6 +489,13 @@ export class CatLinkPeerSync {
       apollo_ports: presenceObj.apollo_ports ?? null,
       uac_service_installed: Boolean(presenceObj.uac_service_installed),
       sudovda_installed: Boolean(presenceObj.sudovda_installed),
+      privacy_supported: Boolean(presenceObj.privacy_supported),
+      privacy_modes: Array.isArray(presenceObj.privacy_modes) ? presenceObj.privacy_modes : [],
+      privacy_active: Boolean(presenceObj.privacy_active),
+      privacy_mode: String(presenceObj.privacy_mode || "none"),
+      privacy_warning: typeof presenceObj.privacy_warning === "string" ? presenceObj.privacy_warning : null,
+      privacy_lost: Boolean(presenceObj.privacy_lost),
+      privacy_reason: typeof presenceObj.privacy_reason === "string" ? presenceObj.privacy_reason : null,
       gpus: Array.isArray(presenceObj.gpus) ? presenceObj.gpus : [],
       gpu_encoders: Array.isArray(presenceObj.gpu_encoders) ? presenceObj.gpu_encoders : [],
       displays: Array.isArray(presenceObj.displays) ? presenceObj.displays : [],
@@ -502,8 +526,38 @@ export class CatLinkPeerSync {
       prev.apollo_running !== normalized.apollo_running ||
       prev.active_session_count !== normalized.active_session_count ||
       prev.uac_service_installed !== normalized.uac_service_installed ||
-      prev.sudovda_installed !== normalized.sudovda_installed;
+      prev.sudovda_installed !== normalized.sudovda_installed ||
+      prev.privacy_active !== normalized.privacy_active ||
+      prev.privacy_mode !== normalized.privacy_mode ||
+      prev.privacy_warning !== normalized.privacy_warning;
+    const privacyChanged =
+      (Boolean(prev) &&
+        (prev.privacy_active !== normalized.privacy_active ||
+          prev.privacy_mode !== normalized.privacy_mode ||
+          prev.privacy_warning !== normalized.privacy_warning ||
+          Boolean(prev.privacy_lost) !== Boolean(normalized.privacy_lost) ||
+          (prev.privacy_reason ?? null) !== (normalized.privacy_reason ?? null))) ||
+      (!prev && (Boolean(normalized.privacy_warning) || Boolean(normalized.privacy_lost)));
     this.#remotePeers.set(machineId, normalized);
+
+    if (privacyChanged) {
+      const effectiveReason = normalized.privacy_reason || normalized.privacy_warning || null;
+      this.#broadcastWs(
+        {
+          type: "remote_privacy_state",
+          data: {
+            device_id: deviceId,
+            privacy_active: normalized.privacy_active,
+            privacy_mode: normalized.privacy_mode,
+            privacy_lost: Boolean(normalized.privacy_lost || normalized.privacy_warning),
+            ...(effectiveReason ? { reason: effectiveReason } : {}),
+            ...(normalized.privacy_warning ? { privacy_warning: normalized.privacy_warning } : {}),
+            ts: nowMs,
+          },
+        },
+        null
+      );
+    }
 
     if (wasOfflineOrNew || remoteStateChanged) {
       this.#broadcastWs(
@@ -534,6 +588,60 @@ export class CatLinkPeerSync {
   }
 
   /**
+   * Consumes an authenticated cross-machine / 5G `catlink_remote_privacy_state` frame, updates
+   * cached peer privacy fields (with LWW guard), and forwards `remote_privacy_state` to local WS clients.
+   */
+  ingestRemotePrivacyState(ev, { fromMachine = "", fromPeer = "" } = {}) {
+    if (this.#closed || !ev || typeof ev !== "object") return false;
+    const deviceId = typeof ev.device_id === "string" ? ev.device_id.trim() : "";
+    const machineId = String(ev.machine_id || fromMachine || "").trim();
+    if (!deviceId) return false;
+    if (machineId && machineId === this.#pool.machineId) return false;
+    const peer = this.getRemotePeer(machineId) || this.getRemotePeer(deviceId) || this.getRemotePeer(fromPeer);
+    const tsMs = Number(ev.ts ?? Date.now()) || Date.now();
+    const privacyActive = Boolean(ev.privacy_active);
+    const privacyMode = typeof ev.privacy_mode === "string" && ev.privacy_mode.trim() ? ev.privacy_mode.trim() : "none";
+    const privacyWarning = typeof ev.privacy_warning === "string" && ev.privacy_warning.trim() ? ev.privacy_warning.trim() : null;
+    const privacyLost = Boolean(ev.privacy_lost || privacyWarning);
+    const reason = typeof ev.reason === "string" && ev.reason.trim() ? ev.reason.trim() : privacyWarning;
+
+    if (peer) {
+      if (tsMs < Number(peer.updated_at_ms ?? 0)) {
+        return false;
+      }
+      this.patchRemoteDeviceState(peer.machine_id, {
+        privacy_active: privacyActive,
+        privacy_mode: privacyMode,
+        privacy_warning: privacyWarning,
+        privacy_lost: privacyLost,
+        privacy_reason: reason,
+        remote_updated_at_ms: tsMs,
+        emit_privacy_event: true,
+        force_privacy_event: true,
+      });
+      return true;
+    }
+
+    // Peer presence hasn't arrived yet: still forward alert to local WS listeners immediately
+    this.#broadcastWs(
+      {
+        type: "remote_privacy_state",
+        data: {
+          device_id: deviceId,
+          privacy_active: privacyActive,
+          privacy_mode: privacyMode,
+          privacy_lost: privacyLost,
+          ...(reason ? { reason } : {}),
+          ...(privacyWarning ? { privacy_warning: privacyWarning } : {}),
+          ts: tsMs,
+        },
+      },
+      null
+    );
+    return true;
+  }
+
+  /**
    * Immediately patches a cached remote peer's live remote-control snapshot (e.g. right after
    * a proxied /remote/session/stop or /prepare returns 200 OK) so subsequent GET /remote/devices
    * never serves a stale 30-60s presence heartbeat.
@@ -558,11 +666,43 @@ export class CatLinkPeerSync {
       ...(Array.isArray(patch.active_sessions) ? { active_sessions: patch.active_sessions } : {}),
       ...(typeof patch.uac_service_installed === "boolean" ? { uac_service_installed: patch.uac_service_installed } : {}),
       ...(typeof patch.sudovda_installed === "boolean" ? { sudovda_installed: patch.sudovda_installed } : {}),
+      ...(typeof patch.privacy_supported === "boolean" ? { privacy_supported: patch.privacy_supported } : {}),
+      ...(Array.isArray(patch.privacy_modes) ? { privacy_modes: patch.privacy_modes } : {}),
+      ...(typeof patch.privacy_active === "boolean" ? { privacy_active: patch.privacy_active } : {}),
+      ...(typeof patch.privacy_mode === "string" ? { privacy_mode: patch.privacy_mode } : {}),
+      ...(patch.privacy_warning !== undefined ? { privacy_warning: patch.privacy_warning } : {}),
+      ...(typeof patch.privacy_lost === "boolean" ? { privacy_lost: patch.privacy_lost } : {}),
+      ...(patch.privacy_reason !== undefined ? { privacy_reason: patch.privacy_reason } : {}),
+      ...(typeof patch.display_name === "string" && patch.display_name.trim() ? { display_name: patch.display_name.trim() } : {}),
       updated_at_ms: nextUpdatedAtMs,
       last_seen_at_ms: nowMs,
     };
+    const privacyPatched =
+      Boolean(peer.privacy_active) !== Boolean(nextPeer.privacy_active) ||
+      String(peer.privacy_mode || "none") !== String(nextPeer.privacy_mode || "none") ||
+      (peer.privacy_warning ?? null) !== (nextPeer.privacy_warning ?? null) ||
+      Boolean(peer.privacy_lost) !== Boolean(nextPeer.privacy_lost) ||
+      (peer.privacy_reason ?? null) !== (nextPeer.privacy_reason ?? null);
     this.#remotePeers.set(peer.machine_id, nextPeer);
-    if (prevRunning !== Boolean(nextPeer.apollo_running) || prevCount !== Number(nextPeer.active_session_count ?? 0)) {
+    if ((privacyPatched || patch.force_privacy_event === true) && patch.emit_privacy_event !== false) {
+      const effectiveReason = nextPeer.privacy_reason || nextPeer.privacy_warning || null;
+      this.#broadcastWs(
+        {
+          type: "remote_privacy_state",
+          data: {
+            device_id: nextPeer.device_id,
+            privacy_active: Boolean(nextPeer.privacy_active),
+            privacy_mode: String(nextPeer.privacy_mode || "none"),
+            privacy_lost: Boolean(nextPeer.privacy_lost || nextPeer.privacy_warning),
+            ...(effectiveReason ? { reason: String(effectiveReason) } : {}),
+            ...(nextPeer.privacy_warning ? { privacy_warning: String(nextPeer.privacy_warning) } : {}),
+            ts: nowMs,
+          },
+        },
+        null
+      );
+    }
+    if (prevRunning !== Boolean(nextPeer.apollo_running) || prevCount !== Number(nextPeer.active_session_count ?? 0) || privacyPatched) {
       this.#broadcastWs(
         {
           type: "remote_devices_updated",
@@ -572,6 +712,8 @@ export class CatLinkPeerSync {
             online: true,
             apollo_running: Boolean(nextPeer.apollo_running),
             active_session_count: Number(nextPeer.active_session_count ?? 0),
+            privacy_active: Boolean(nextPeer.privacy_active),
+            privacy_mode: String(nextPeer.privacy_mode || "none"),
           },
         },
         null
@@ -645,6 +787,12 @@ export class CatLinkPeerSync {
             active_sessions: Array.isArray(devObj.active_sessions) ? devObj.active_sessions : [],
             uac_service_installed: Boolean(devObj.uac_service_installed),
             sudovda_installed: Boolean(devObj.sudovda_installed),
+            ...(typeof devObj.display_name === "string" ? { display_name: devObj.display_name } : {}),
+            ...(typeof devObj.privacy_supported === "boolean" ? { privacy_supported: devObj.privacy_supported } : {}),
+            ...(Array.isArray(devObj.privacy_modes) ? { privacy_modes: devObj.privacy_modes } : {}),
+            ...(typeof devObj.privacy_active === "boolean" ? { privacy_active: devObj.privacy_active } : {}),
+            ...(typeof devObj.privacy_mode === "string" ? { privacy_mode: devObj.privacy_mode } : {}),
+            ...(devObj.privacy_warning !== undefined ? { privacy_warning: devObj.privacy_warning } : {}),
             ...(Number.isFinite(remoteUpdatedAtMs) && remoteUpdatedAtMs > 0 ? { remote_updated_at_ms: remoteUpdatedAtMs } : {}),
           });
           refreshed += 1;
@@ -681,6 +829,8 @@ export class CatLinkPeerSync {
         device_id: peer.device_id,
         machine_id: peer.machine_id,
         peer_id: peer.peer_id,
+        display_name: peer.display_name || formatFriendlyMachineLabel(peer.machine_id),
+        rpc_entity: peer.rpc_entity || getMachineRpcEntity(peer.machine_id),
         hostname: peer.hostname,
         os: peer.os,
         online,
@@ -690,6 +840,11 @@ export class CatLinkPeerSync {
         apollo_ports: peer.apollo_ports,
         uac_service_installed: Boolean(peer.uac_service_installed),
         sudovda_installed: Boolean(peer.sudovda_installed),
+        privacy_supported: Boolean(peer.privacy_supported),
+        privacy_modes: Array.isArray(peer.privacy_modes) ? peer.privacy_modes : [],
+        privacy_active: Boolean(peer.privacy_active),
+        privacy_mode: String(peer.privacy_mode || "none"),
+        privacy_warning: typeof peer.privacy_warning === "string" ? peer.privacy_warning : null,
         gpus: peer.gpus,
         gpu_encoders: peer.gpu_encoders,
         displays: peer.displays,
@@ -716,14 +871,14 @@ export class CatLinkPeerSync {
     if (knownPeer && knownPeer.online === false) {
       throw createRelayError(
         "SOURCE_MACHINE_OFFLINE",
-        `来源设备（${formatFriendlyMachineLabel(mId)}）当前离线，上线后可自动拉取`,
+        `来源设备（${formatFriendlyMachineLabel(mId, knownPeer.display_name)}）当前离线，上线后可自动拉取`,
         { source_machine: mId }
       );
     }
     if (!this.#rpcClient || this.#pool.getAuthenticatedNodeIds().length === 0) {
       throw createRelayError(
         "SOURCE_MACHINE_OFFLINE",
-        `来源设备（${formatFriendlyMachineLabel(mId)}）当前离线，上线后可自动拉取`,
+        `来源设备（${formatFriendlyMachineLabel(mId, knownPeer?.display_name)}）当前离线，上线后可自动拉取`,
         { source_machine: mId }
       );
     }
@@ -747,11 +902,11 @@ export class CatLinkPeerSync {
         if (!this.isPeerOnline(peer)) {
           throw createRelayError(
             "SOURCE_MACHINE_OFFLINE",
-            `来源设备（${formatFriendlyMachineLabel(mId)}）当前离线，上线后可自动拉取`,
+            `来源设备（${formatFriendlyMachineLabel(mId, peer?.display_name || knownPeer?.display_name)}）当前离线，上线后可自动拉取`,
             { source_machine: mId }
           );
         }
-        throw createRelayError("PEER_RPC_TIMEOUT", `对端设备（${formatFriendlyMachineLabel(mId)}）响应超时`, {
+        throw createRelayError("PEER_RPC_TIMEOUT", `对端设备（${formatFriendlyMachineLabel(mId, peer?.display_name || knownPeer?.display_name)}）响应超时`, {
           source_machine: mId,
         });
       }
@@ -1599,7 +1754,7 @@ export class CatLinkPeerSync {
       if (err?.code === "SOURCE_MACHINE_OFFLINE") {
         throw createRelayError(
           "SOURCE_MACHINE_OFFLINE",
-          `来源设备（${formatFriendlyMachineLabel(sourceMachine)}）当前离线，上线后可自动拉取`,
+          `来源设备（${formatFriendlyMachineLabel(sourceMachine, this.getRemotePeer(sourceMachine)?.display_name)}）当前离线，上线后可自动拉取`,
           { source_machine: sourceMachine }
         );
       }

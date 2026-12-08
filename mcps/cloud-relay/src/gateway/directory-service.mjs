@@ -34,6 +34,7 @@ export class CatLinkDirectoryService {
   #dirCacheFreshMs;
   #remoteReadyProvider;
   #peerSync;
+  #localDisplayName;
   #closed = false;
   #closeController = new AbortController();
   #cachedEnrichedDir = null;
@@ -56,6 +57,7 @@ export class CatLinkDirectoryService {
     dirCacheFreshMs = DEFAULT_DIR_CACHE_FRESH_MS,
     remoteReadyProvider = null,
     peerSync = null,
+    localDisplayName = "",
   }) {
     this.#pool = pool;
     this.#coreBridge = coreBridge ?? null;
@@ -65,6 +67,7 @@ export class CatLinkDirectoryService {
     this.#dirCacheFreshMs = Math.max(500, Number(dirCacheFreshMs) || DEFAULT_DIR_CACHE_FRESH_MS);
     this.#remoteReadyProvider = typeof remoteReadyProvider === "function" ? remoteReadyProvider : null;
     this.#peerSync = peerSync ?? null;
+    this.#localDisplayName = typeof localDisplayName === "string" ? localDisplayName.trim() : "";
   }
 
   setPeerSync(peerSync) {
@@ -936,8 +939,12 @@ export class CatLinkDirectoryService {
     ];
 
     const poolStatus = this.#pool.getPoolStatus();
-    const friendlyTitle = (mId) =>
-      mId === "development" ? "开发机" : mId === "training" ? "训练机" : mId || "主机";
+    const friendlyTitle = (mId) => {
+      const peer = this.#peerSync?.getRemotePeer?.(mId);
+      if (peer?.display_name) return String(peer.display_name);
+      if (mId === this.#pool.machineId && this.#localDisplayName) return this.#localDisplayName;
+      return mId === "development" ? "开发机" : mId === "training" ? "训练机" : mId || "主机";
+    };
     const deviceByMachine = new Map();
     deviceByMachine.set(this.#pool.machineId, {
       device_id: this.#pool.peerId,

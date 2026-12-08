@@ -79,6 +79,25 @@ pub struct EndpointDescriptor {
     pub port: u16,
     #[serde(default)]
     pub high_bandwidth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servername: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteRelayDescriptor {
+    #[serde(default = "default_remote_relay_port")]
+    pub port: u16,
+    #[serde(default = "default_remote_relay_sni")]
+    pub sni: String,
+    pub cert_sha256: String,
+}
+
+fn default_remote_relay_port() -> u16 {
+    443
+}
+
+fn default_remote_relay_sni() -> String {
+    "catremote-v1.internal".to_string()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -90,6 +109,8 @@ pub struct NodeDescriptor {
     pub state: NodeState,
     #[serde(default = "default_priority")]
     pub priority: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_relay: Option<RemoteRelayDescriptor>,
 }
 
 fn default_active_state() -> NodeState {

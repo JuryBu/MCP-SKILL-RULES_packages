@@ -203,6 +203,7 @@ impl ServerConfig {
             host,
             port: actual_listen.port(),
             high_bandwidth: false,
+            servername: None,
         }]
     }
 
@@ -284,6 +285,7 @@ pub fn parse_public_endpoint(raw: &str) -> Result<EndpointDescriptor, String> {
         host,
         port,
         high_bandwidth,
+        servername: None,
     })
 }
 

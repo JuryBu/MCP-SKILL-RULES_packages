@@ -89,6 +89,7 @@ impl ClusterManager {
             cert_sha256: cert.cert_sha256.clone(),
             state: NodeState::Active,
             priority: config.priority,
+            remote_relay: None,
         };
 
         let manifest = match storage.load_manifest()? {
@@ -1212,6 +1213,43 @@ fn validate_node_descriptor(node: &NodeDescriptor) -> Result<(), String> {
             node.node_id
         ));
     }
+    for ep in &node.endpoints {
+        if ep.host.trim().is_empty() || ep.port == 0 {
+            return Err(format!(
+                "node '{}' endpoint host must be non-empty and port > 0",
+                node.node_id
+            ));
+        }
+        if let Some(ref sni) = ep.servername {
+            if sni.trim().is_empty() {
+                return Err(format!(
+                    "node '{}' endpoint servername cannot be empty when specified",
+                    node.node_id
+                ));
+            }
+        }
+    }
+    if let Some(ref rr) = node.remote_relay {
+        if rr.port == 0 {
+            return Err(format!(
+                "node '{}' remote_relay.port must be > 0",
+                node.node_id
+            ));
+        }
+        if rr.sni.trim().is_empty() {
+            return Err(format!(
+                "node '{}' remote_relay.sni cannot be empty",
+                node.node_id
+            ));
+        }
+        let rr_sha = rr.cert_sha256.trim();
+        if rr_sha.len() != 64 || !rr_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "node '{}' remote_relay.cert_sha256 must be 64 hex chars",
+                node.node_id
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1255,12 +1293,18 @@ impl CloudPeerClient {
             let _ = tcp.set_nodelay(true);
 
             let trimmed_host = ep.host.trim();
-            let sni_host = trimmed_host
+            let fallback_host = trimmed_host
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))
                 .unwrap_or(trimmed_host);
+            let sni_host = ep
+                .servername
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_host);
             let server_name = ServerName::try_from(sni_host.to_string())
-                .map_err(|e| format!("invalid endpoint host '{}': {e}", ep.host))?;
+                .map_err(|e| format!("invalid endpoint servername/host '{}': {e}", sni_host))?;
 
             let mut tls = match timeout(PEER_IO_TIMEOUT, connector.connect(server_name, tcp)).await {
                 Ok(Ok(s)) => s,
@@ -1513,10 +1557,12 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 19443,
                 high_bandwidth: false,
+                servername: None,
             }],
             cert_sha256: "a".repeat(64),
             state,
             priority,
+            remote_relay: None,
         };
         let nodes = vec![
             mk("n1", NodeState::Active, 100),
