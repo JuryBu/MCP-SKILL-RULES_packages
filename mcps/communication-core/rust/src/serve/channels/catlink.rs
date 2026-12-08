@@ -120,7 +120,7 @@ impl CatLinkClient {
             port: parsed.port().unwrap(),
             bearer_token: bearer_token.to_string(),
             route_key: route_key.to_string(),
-            timeout: Duration::from_millis(timeout_ms.clamp(200, 30_000)),
+            timeout: Duration::from_millis(timeout_ms.clamp(200, 60_000)),
         })
     }
 
@@ -139,7 +139,13 @@ impl CatLinkClient {
         )
     }
 
-    async fn call_bridge(&self, method: Method, pathname: &str, payload: Option<&Value>) -> Result<(u16, Option<Value>), CatLinkError> {
+    async fn call_bridge(
+        &self,
+        method: Method,
+        pathname: &str,
+        payload: Option<&Value>,
+        req_timeout: Duration,
+    ) -> Result<(u16, Option<Value>), CatLinkError> {
         let uri = format!("http://127.0.0.1:{}{}", self.port, pathname);
         let body_bytes = match payload {
             Some(v) => serde_json::to_vec(v).map_err(|e| CatLinkError::Unconfirmed(e.to_string()))?,
@@ -163,7 +169,7 @@ impl CatLinkClient {
             .retry_canceled_requests(false)
             .build_http();
 
-        let resp = timeout(self.timeout, client.request(req))
+        let resp = timeout(req_timeout, client.request(req))
             .await
             .map_err(|_| CatLinkError::Unconfirmed("timeout".to_string()))?
             .map_err(|e| CatLinkError::Unconfirmed(e.to_string()))?;
@@ -173,7 +179,7 @@ impl CatLinkClient {
         }
         let mut body = resp.into_body();
         let mut raw = Vec::new();
-        while let Some(frame_res) = timeout(self.timeout, body.frame())
+        while let Some(frame_res) = timeout(req_timeout, body.frame())
             .await
             .map_err(|_| CatLinkError::Unconfirmed("body timeout".to_string()))?
         {
@@ -196,7 +202,7 @@ impl CatLinkClient {
         payload: &Value,
     ) -> Result<VerifiedCatLinkReceipt, CatLinkError> {
         let (status, body) = self
-            .call_bridge(Method::POST, "/internal/owner-outbound", Some(payload))
+            .call_bridge(Method::POST, "/internal/owner-outbound", Some(payload), self.timeout)
             .await?;
         if matches!(status, 400 | 401 | 422) {
             return Err(CatLinkError::BridgeRejected(status));
@@ -211,12 +217,32 @@ impl CatLinkClient {
         message_id: &str,
         delivery_id: &str,
     ) -> Result<VerifiedCatLinkReceipt, CatLinkError> {
-        let path = format!("/internal/owner-outbound/{delivery_id}");
-        let (_status, body) = self.call_bridge(Method::GET, &path, None).await?;
+        let encoded_id = encode_path_segment(delivery_id);
+        let path = format!("/internal/owner-outbound/{encoded_id}");
+        let query_timeout = self.timeout.min(Duration::from_secs(5));
+        let (status, body) = self
+            .call_bridge(Method::GET, &path, None, query_timeout)
+            .await?;
+        if status != 200 {
+            return Err(CatLinkError::Unconfirmed(format!("query http={status}")));
+        }
         let parsed = body.ok_or_else(|| CatLinkError::Unconfirmed("empty body".to_string()))?;
         safe_catlink_receipt(&parsed, &self.route_key, message_id, delivery_id)
             .ok_or_else(|| CatLinkError::Unconfirmed("catlink_receipt_unconfirmed".to_string()))
     }
+}
+
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 #[cfg(test)]

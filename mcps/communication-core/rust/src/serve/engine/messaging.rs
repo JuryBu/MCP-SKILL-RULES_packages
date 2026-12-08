@@ -2,11 +2,12 @@
 //! `ack_processing`, `get_message`, `wait` (lock-free 45s long-polling), and the background
 //! delivery dispatcher with Plan 14/v17 async bare `plan_model_not_specified` recovery.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
+use futures_util::future::join_all;
 use http::Method;
 use serde_json::{json, Value};
 use tokio::time::timeout;
@@ -753,13 +754,49 @@ pub async fn handle_wait(
 }
 
 /// Process all currently `prepared` deliveries once.
+/// Different `target_key` buckets run concurrently so a slow adapter (e.g. 20s timeout on one target)
+/// never head-of-line blocks unrelated targets, while deliveries to the same `target_key` preserve FIFO order.
 pub async fn dispatch_pending_once(engine: &Arc<CoreEngine>) {
     let pending = {
         let store = engine.lock_store();
         store.list_deliveries(Some(&["prepared"]), 32, None).unwrap_or_default()
     };
+    if pending.is_empty() {
+        return;
+    }
 
+    let mut buckets: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut bucket_order: Vec<String> = Vec::new();
     for delivery in pending {
+        let key = delivery
+            .get("target_key")
+            .and_then(Value::as_str)
+            .unwrap_or("_default")
+            .to_string();
+        if !buckets.contains_key(&key) {
+            bucket_order.push(key.clone());
+        }
+        buckets.entry(key).or_default().push(delivery);
+    }
+
+    if bucket_order.len() <= 1 {
+        if let Some(first_key) = bucket_order.into_iter().next() {
+            if let Some(items) = buckets.remove(&first_key) {
+                dispatch_target_bucket(engine, items).await;
+            }
+        }
+        return;
+    }
+
+    let futs = bucket_order
+        .into_iter()
+        .filter_map(|k| buckets.remove(&k))
+        .map(|items| dispatch_target_bucket(engine, items));
+    join_all(futs).await;
+}
+
+async fn dispatch_target_bucket(engine: &Arc<CoreEngine>, bucket: Vec<Value>) {
+    for delivery in bucket {
         if engine.shutdown.is_cancelled() {
             break;
         }
@@ -934,6 +971,146 @@ pub async fn dispatch_pending_once(engine: &Arc<CoreEngine>) {
         }
         engine.notify_message_event(&message_id);
     }
+}
+
+/// Asynchronously reconcile recent `unknown` CatLink owner-outbound deliveries against
+/// `GET /internal/owner-outbound/{delivery_id}` (parity with Node `CatLinkOwnerAdapter.query`).
+/// Promotes verified persisted receipts atomically from `unknown` -> `accepted` and clears `error`.
+pub async fn reconcile_unknown_catlink_deliveries_once(engine: &Arc<CoreEngine>) -> usize {
+    if engine.catlink_clients.is_empty() || engine.shutdown.is_cancelled() {
+        return 0;
+    }
+
+    let now_utc = Utc::now();
+    let max_age = chrono::Duration::hours(48);
+    let mut after_id: Option<String> = None;
+    let mut promoted = 0usize;
+    let mut queried_this_pass = 0usize;
+
+    loop {
+        if engine.shutdown.is_cancelled() || queried_this_pass >= 64 {
+            break;
+        }
+        let page = {
+            let store = engine.lock_store();
+            store
+                .list_deliveries(Some(&["unknown"]), 64, after_id.as_deref())
+                .unwrap_or_default()
+        };
+        if page.is_empty() {
+            break;
+        }
+        let page_len = page.len();
+        after_id = page
+            .last()
+            .and_then(|d| d.get("delivery_id").and_then(Value::as_str))
+            .map(str::to_string);
+
+        for delivery in page {
+            if engine.shutdown.is_cancelled() || queried_this_pass >= 64 {
+                break;
+            }
+            let Some(adapter_id) = delivery
+                .pointer("/target_snapshot/adapter_id")
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if !adapter_id.starts_with("catlink-owner:") {
+                continue;
+            }
+            let Some(client) = engine.catlink_clients.get(adapter_id).cloned() else {
+                continue;
+            };
+            let Some(delivery_id) = delivery
+                .get("delivery_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Some(message_id) = delivery
+                .get("message_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if engine.is_catlink_query_in_backoff(&delivery_id) {
+                continue;
+            }
+            let prev_attempt = delivery
+                .get("attempt_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+
+            // Only reconcile recent (<=48h) or still-unexpired messages so ancient unrecovered rows don't poll forever
+            let within_age = delivery
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|dt| now_utc.signed_duration_since(dt.to_utc()) <= max_age);
+            let unexpired = if within_age {
+                true
+            } else {
+                let msg = {
+                    let store = engine.lock_store();
+                    store.get_message(&message_id).ok().flatten()
+                };
+                msg.as_ref()
+                    .and_then(|m| m.pointer("/envelope/expires_at").and_then(Value::as_str))
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|dt| dt.to_utc() > now_utc)
+            };
+            if !unexpired {
+                continue;
+            }
+
+            engine.record_catlink_query_backoff(&delivery_id);
+            queried_this_pass += 1;
+
+            if let Ok(receipt) = client.query_outbound(&message_id, &delivery_id).await {
+                let patch = json!({
+                    "status": "accepted",
+                    "updated_at": now_iso(),
+                    "error": Value::Null,
+                    "evidence": {
+                        "outcome": "accepted",
+                        "delivery_id": delivery_id,
+                        "evidence": {
+                            "operation": "query",
+                            "kind": "receipt",
+                            "native_receipt": receipt,
+                        }
+                    }
+                });
+                let transitioned = {
+                    let mut store = engine.lock_store();
+                    store
+                        .commit_delivery_transition(
+                            &delivery_id,
+                            "unknown",
+                            prev_attempt,
+                            &patch,
+                            Some("accepted"),
+                        )
+                        .ok()
+                        .flatten()
+                };
+                if transitioned.is_some() {
+                    engine.clear_catlink_query_backoff(&delivery_id);
+                    engine.notify_message_event(&message_id);
+                    promoted += 1;
+                }
+            }
+        }
+
+        if page_len < 64 {
+            break;
+        }
+    }
+
+    promoted
 }
 
 enum DeliveryExecOutcome {

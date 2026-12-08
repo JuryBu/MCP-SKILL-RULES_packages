@@ -1550,3 +1550,264 @@ async fn super_admin_lists_all_boards_with_membership_flags_while_normal_agent_s
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn catlink_slow_receipt_timeout_reconciles_from_unknown_to_accepted() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use comm_core::serve::config::ServiceConfig;
+    use comm_core::serve::engine::messaging::{
+        dispatch_pending_once, handle_send_message, reconcile_unknown_catlink_deliveries_once,
+    };
+    use comm_core::serve::engine::CoreEngine;
+    use comm_core::serve::store::{CoreStore, StoreIdentity};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let receipts: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let expected_token = "catlink-e2e-secret-token-0123456789abcdef";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bridge_addr = listener.local_addr().unwrap();
+    let receipts_srv = Arc::clone(&receipts);
+    let get_hits_srv = Arc::clone(&get_hits);
+
+    let mock_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let receipts_c = Arc::clone(&receipts_srv);
+            let get_hits_c = Arc::clone(&get_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                assert!(
+                    raw.contains(&format!("authorization: Bearer {expected_token}"))
+                        || raw.contains(&format!("Authorization: Bearer {expected_token}")),
+                    "missing bearer token in CatLink request: {first_line}"
+                );
+
+                if method == "POST" && path == "/internal/owner-outbound" {
+                    let body_str = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("{}");
+                    let req_json: Value = serde_json::from_str(body_str).unwrap_or_else(|_| json!({}));
+                    let msg_id = req_json["message_id"].as_str().unwrap_or("").to_string();
+                    let del_id = req_json["delivery_id"].as_str().unwrap_or("").to_string();
+                    let text = req_json["text"].as_str().unwrap_or("").to_string();
+
+                    // Simulate Bridge taking 550ms (> 250ms client timeout) so core marks delivery `unknown`
+                    tokio::time::sleep(Duration::from_millis(550)).await;
+                    if text.contains("RECONCILE_OK") {
+                        receipts_c.lock().unwrap().insert(
+                            del_id.clone(),
+                            json!({
+                                "status": "accepted",
+                                "message_id": msg_id,
+                                "delivery_id": del_id,
+                                "receipt_id": format!("rcpt_{del_id}"),
+                                "persisted_at": "2026-12-08T19:01:49.865Z",
+                            }),
+                        );
+                    } else if text.contains("TAMPERED_MSG") {
+                        receipts_c.lock().unwrap().insert(
+                            del_id.clone(),
+                            json!({
+                                "status": "accepted",
+                                "message_id": "00000000-0000-0000-0000-000000000000",
+                                "delivery_id": del_id,
+                                "receipt_id": format!("rcpt_bad_{del_id}"),
+                                "persisted_at": "2026-12-08T19:01:49.865Z",
+                            }),
+                        );
+                    }
+                    // Client already timed out; write response ignoring broken pipe
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                if method == "GET" {
+                    if let Some(del_id) = path.strip_prefix("/internal/owner-outbound/") {
+                        get_hits_c.fetch_add(1, Ordering::SeqCst);
+                        let maybe = receipts_c.lock().unwrap().get(del_id).cloned();
+                        let resp = match maybe {
+                            Some(val) => {
+                                let body = val.to_string();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            }
+                            None => "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"error\":\"missing\"}".to_string(),
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let root = temp_dir("catlink-reconcile");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let store = CoreStore::open(&state_dir.join("core.sqlite")).unwrap();
+
+    let cfg: ServiceConfig = serde_json::from_value(json!({
+        "local_machine_id": "development",
+        "delivery_timeout_ms": 250,
+        "adapters": [
+            {
+                "id": "napcat-owner-private",
+                "kind": "napcat_owner",
+                "base_url": "http://127.0.0.1:14588/napcat/mcp",
+                "route_key": "owner-private",
+                "conversation_id": "core-test"
+            }
+        ],
+        "principals": [
+            {
+                "id": "authorized-antigravity-host",
+                "token": "tok-ag-catlink-reconcile-0123456789",
+                "identity": { "machine_id": "development", "host": "antigravity", "surface": "desktop", "conversation_id": "*" },
+                "caller_scope": { "machine_id": "development", "host": "antigravity", "surface": "desktop" },
+                "allowed_targets": ["owner-private"],
+                "allowed_target_scopes": [],
+                "origin_kinds": ["agent_message"]
+            }
+        ],
+        "targets": [
+            {
+                "machine_id": "development",
+                "host": "qq",
+                "surface": "private",
+                "conversation_id": "owner-private",
+                "binding_id": "owner-private",
+                "binding_generation": 1,
+                "adapter_id": "napcat-owner-private",
+                "capabilities": { "next_model_boundary": true, "when_idle": false }
+            }
+        ],
+        "conversation_routes": [],
+        "catlink_outbound": {
+            "base_url": format!("http://127.0.0.1:{}", bridge_addr.port()),
+            "bearer_token": expected_token,
+            "timeout_ms": 250,
+            "routes": [
+                { "binding_id": "owner-private", "mode": "catlink_primary" }
+            ]
+        }
+    }))
+    .unwrap();
+
+    let engine = CoreEngine::build(store, cfg, state_dir, None).unwrap();
+    let principal = engine.config.principals[0].clone();
+    let caller = StoreIdentity {
+        machine_id: "development".to_string(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "33333333-3333-4333-8333-333333333333".to_string(),
+    };
+
+    // Enqueue 3 messages to owner-private: (1) slow-then-persisted OK, (2) genuinely missing 404, (3) tampered message_id
+    let send_one = |dedupe: &str, text: &str| {
+        let eng = Arc::clone(&engine);
+        let p = principal.clone();
+        let c = caller.clone();
+        let d = dedupe.to_string();
+        let t = text.to_string();
+        async move {
+            let res = handle_send_message(
+                &eng,
+                &p,
+                &c,
+                &json!({
+                    "target": {
+                        "machine_id": "development",
+                        "host": "qq",
+                        "surface": "private",
+                        "conversation_id": "owner-private",
+                        "binding_id": "owner-private",
+                        "binding_generation": 1
+                    },
+                    "dedupe_key": d,
+                    "text": t,
+                    "reply_required": false
+                }),
+            )
+            .await
+            .unwrap();
+            (
+                res["message"]["message_id"].as_str().unwrap().to_string(),
+                res["delivery"]["delivery_id"].as_str().unwrap().to_string(),
+            )
+        }
+    };
+
+    let (msg_ok, del_ok) = send_one("cl-reconcile-ok", "RECONCILE_OK test payload").await;
+    let (msg_404, del_404) = send_one("cl-reconcile-404", "MISSING_404 test payload").await;
+    let (msg_bad, del_bad) = send_one("cl-reconcile-bad", "TAMPERED_MSG test payload").await;
+
+    // Initial dispatch hits 250ms timeout -> all 3 MUST be marked `unknown` with `catlink_receipt_unconfirmed`
+    dispatch_pending_once(&engine).await;
+    {
+        let store = engine.lock_store();
+        for (mid, did) in [(&msg_ok, &del_ok), (&msg_404, &del_404), (&msg_bad, &del_bad)] {
+            let d = store.get_delivery(did).unwrap().unwrap();
+            let m = store.get_message(mid).unwrap().unwrap();
+            assert_eq!(d["status"], "unknown");
+            assert_eq!(m["delivery_status"], "unknown");
+            assert_eq!(d["error"]["code"], "catlink_receipt_unconfirmed");
+        }
+    }
+
+    // Wait for mock Bridge's delayed persistence (550ms total) to finish writing receipts
+    tokio::time::sleep(Duration::from_millis(650)).await;
+
+    // First reconciliation pass: ONLY `del_ok` has a valid verified receipt -> MUST promote exactly 1!
+    let promoted = reconcile_unknown_catlink_deliveries_once(&engine).await;
+    assert_eq!(promoted, 1);
+    assert_eq!(get_hits.load(Ordering::SeqCst), 3);
+
+    {
+        let store = engine.lock_store();
+        let d_ok = store.get_delivery(&del_ok).unwrap().unwrap();
+        let m_ok = store.get_message(&msg_ok).unwrap().unwrap();
+        assert_eq!(d_ok["status"], "accepted");
+        assert_eq!(m_ok["delivery_status"], "accepted");
+        assert!(d_ok["error"].is_null(), "error must be cleared on promotion: {d_ok}");
+        assert_eq!(d_ok["evidence"]["evidence"]["operation"], "query");
+        assert_eq!(
+            d_ok["evidence"]["evidence"]["native_receipt"]["receipt_id"],
+            format!("rcpt_{del_ok}")
+        );
+
+        // Negative cases MUST remain honestly `unknown`
+        let d_404 = store.get_delivery(&del_404).unwrap().unwrap();
+        assert_eq!(d_404["status"], "unknown");
+        assert_eq!(d_404["error"]["code"], "catlink_receipt_unconfirmed");
+
+        let d_bad = store.get_delivery(&del_bad).unwrap().unwrap();
+        assert_eq!(d_bad["status"], "unknown");
+        assert_eq!(d_bad["error"]["code"], "catlink_receipt_unconfirmed");
+    }
+
+    // Immediate second reconciliation pass MUST respect backoff (zero extra HTTP GETs!)
+    let promoted2 = reconcile_unknown_catlink_deliveries_once(&engine).await;
+    assert_eq!(promoted2, 0);
+    assert_eq!(get_hits.load(Ordering::SeqCst), 3, "backoff must suppress immediate re-query");
+
+    mock_server.abort();
+    let _ = fs::remove_dir_all(&root);
+}

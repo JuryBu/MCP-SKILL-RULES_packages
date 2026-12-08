@@ -137,6 +137,7 @@ pub struct CoreEngine {
     relay_peer_policies: RwLock<HashMap<String, RelayPeerInboundPolicy>>,
     channel_attachment_ledger: Mutex<HashMap<(String, String, String), ChannelAttachmentLedgerEntry>>,
     delivery_retry_after: Mutex<HashMap<String, (u32, Instant)>>,
+    catlink_query_backoff: Mutex<HashMap<String, (u32, Instant)>>,
     recovery_cooldown: Mutex<HashMap<String, Instant>>,
     qq_offline_tracker: Mutex<QqOfflineTracker>,
     event_tx: broadcast::Sender<String>,
@@ -298,11 +299,21 @@ impl CoreEngine {
                         .and_then(|a| a.extra.get("allowed_attachment_roots").and_then(Value::as_array))
                         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
                         .unwrap_or_default();
+                    // Production delivery_timeout_ms (20s) is slightly tight when CatLink Bridge waits for
+                    // multi-cloud fanoutAllNodes; give CatLink 30s by default unless an explicit timeout_ms
+                    // or short test timeout (<10s) is configured.
+                    let catlink_timeout_ms = cl.timeout_ms.unwrap_or_else(|| {
+                        if config.delivery_timeout_ms >= 10_000 {
+                            config.delivery_timeout_ms.max(30_000)
+                        } else {
+                            config.delivery_timeout_ms
+                        }
+                    });
                     if let Ok(client) = CatLinkClient::new(
                         &cl.base_url,
                         &cl.bearer_token,
                         real_route_key,
-                        config.delivery_timeout_ms,
+                        catlink_timeout_ms,
                     ) {
                         catlink_clients.insert(key.clone(), Arc::new(client));
                         catlink_attachment_roots.insert(key, att_roots);
@@ -349,6 +360,7 @@ impl CoreEngine {
             relay_peer_policies: RwLock::new(HashMap::new()),
             channel_attachment_ledger: Mutex::new(HashMap::new()),
             delivery_retry_after: Mutex::new(HashMap::new()),
+            catlink_query_backoff: Mutex::new(HashMap::new()),
             recovery_cooldown: Mutex::new(HashMap::new()),
             qq_offline_tracker: Mutex::new(QqOfflineTracker::default()),
             event_tx,
@@ -445,6 +457,36 @@ impl CoreEngine {
 
     pub fn clear_delivery_backoff(&self, delivery_id: &str) {
         if let Ok(mut map) = self.delivery_retry_after.lock() {
+            map.remove(delivery_id);
+        }
+    }
+
+    pub fn is_catlink_query_in_backoff(&self, delivery_id: &str) -> bool {
+        if let Ok(map) = self.catlink_query_backoff.lock() {
+            if let Some((_, until)) = map.get(delivery_id) {
+                return Instant::now() < *until;
+            }
+        }
+        false
+    }
+
+    pub fn record_catlink_query_backoff(&self, delivery_id: &str) -> Duration {
+        if let Ok(mut map) = self.catlink_query_backoff.lock() {
+            if map.len() > 512 {
+                let now = Instant::now();
+                map.retain(|_, (_, until)| *until > now);
+            }
+            let count = map.get(delivery_id).map(|(c, _)| c.saturating_add(1)).unwrap_or(1);
+            let secs = (1u64 << count.min(6)).min(60);
+            let delay = Duration::from_secs(secs);
+            map.insert(delivery_id.to_string(), (count, Instant::now() + delay));
+            return delay;
+        }
+        Duration::from_secs(2)
+    }
+
+    pub fn clear_catlink_query_backoff(&self, delivery_id: &str) {
+        if let Ok(mut map) = self.catlink_query_backoff.lock() {
             map.remove(delivery_id);
         }
     }
@@ -598,6 +640,25 @@ impl CoreEngine {
                         _ = tokio::time::sleep(Duration::from_secs(3)) => {
                             reply_forwarder::tick_owner_replies_once(&rf_engine).await;
                         }
+                    }
+                }
+            }));
+        }
+
+        // 6) CatLink unknown-delivery asynchronous receipt reconciler (1s initial check, then 3s tick;
+        //    zero HTTP traffic when no recent unknown catlink-owner deliveries exist).
+        if !self.catlink_clients.is_empty() {
+            let cl_engine = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                tokio::select! {
+                    _ = cl_engine.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                }
+                loop {
+                    messaging::reconcile_unknown_catlink_deliveries_once(&cl_engine).await;
+                    tokio::select! {
+                        _ = cl_engine.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {},
                     }
                 }
             }));
