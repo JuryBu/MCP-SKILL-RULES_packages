@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import { DEFAULT_RING_TTL_MS, resolveOwnerLogicalEntity, shouldAdvanceStateTrack } from "./protocol.mjs";
 import { decryptRelayPayload } from "./crypto.mjs";
 
-const FETCH_BATCH_SIZE = 200;
+// Bounded fetch batch keeps cloud-node peak serialization RAM tiny even on cold-start sync of large messages
+const FETCH_BATCH_SIZE = 32;
 const BACKFILL_CONCURRENCY = 8;
 
 function makeReqId(prefix = "rsync") {
