@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { holdManagedWorkerActivity, noteManagedWorkerUnverifiedCleanup } from "./managed-worker-activity.js";
 import { assertCodexSourceVersion, captureCodexSourceVersion, inspectCodexSourceVersionAsync, getCodexThread } from "./codex-client.js";
 import { stableJsonHash, type BackgroundTaskContext } from "./background-tasks.js";
 import type { Chain } from "./chain.js";
@@ -180,6 +181,7 @@ export async function runCodexFetchWorker(
         let settled = false;
         let cancellationRequested = false;
         let artifactPath: string | undefined;
+        const releaseWorker = holdManagedWorkerActivity("activeIsolatedWorkers");
         let result: CodexFetchWorkerResult | undefined;
         let failure: Error | undefined;
         let termination: Promise<void> | undefined;
@@ -265,9 +267,11 @@ export async function runCodexFetchWorker(
         });
         child.on("error", error => { failure ??= error; forceStop(); });
         child.on("close", async (code, signal) => {
-            if (settled) return;
+            if (settled) { releaseWorker(); return; }
             const stopped = cancellationRequested || taskContext.isCancelled() || taskContext.isSettled();
             await termination;
+            if (cleanupFailure) noteManagedWorkerUnverifiedCleanup("fetchWorkerTreeUnverified");
+            releaseWorker();
             if (cleanupFailure) {
                 finishReject(cleanupFailure);
                 return;

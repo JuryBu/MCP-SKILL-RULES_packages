@@ -1,6 +1,6 @@
 {
   "name": "memory-store-mcp-server",
-  "version": "1.29.0",
+  "version": "1.30.0",
   "description": "MCP Server - AI 主动记忆管理系统，支持多工作区、冷热分层、批量操作、五数据链路对话原文读取、Auto Summary 双轨制、黄金片段提取、进程生命周期容错",
   "type": "module",
   "main": "dist/index.js",
@@ -19,6 +19,8 @@
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
+    "export:mcp-contract": "node scripts/export-mcp-contract.mjs",
+    "test:managed-worker": "node --test tests/mcp-contract-snapshot.test.mjs tests/mcp-managed-worker.test.mjs",
     "test:local-corpus": "node --import tsx --test --test-concurrency=2 tests/conversation-corpus-*.test.ts tests/codex-corpus-exact-id.test.ts",
     "test:source-streaming": "node --import tsx --test --test-concurrency=1 tests/codex-jsonl-record-limit.test.ts tests/codex-compaction-large-record.test.ts tests/codex-prefix-digest-cache.test.ts tests/codex-source-pinned-append.test.ts tests/codex-source-capture-append.test.ts",
     "test:identity-migration": "node --import tsx --test --test-concurrency=2 tests/devin-identity-migration.test.ts tests/devin-identity-cache-bridge.test.ts",

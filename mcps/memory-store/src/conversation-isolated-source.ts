@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { noteManagedWorkerUnverifiedCleanup, registerManagedWorkerProbe } from "./managed-worker-activity.js";
 import { AsyncSemaphore, currentToolRequestControl } from "./tool-concurrency.js";
 import type { DevinConversationSummary } from "./devin-types.js";
 import { DevinReadError } from "./devin-sqlite-store.js";
@@ -31,6 +32,7 @@ let permits: AsyncSemaphore | undefined;
 const execFileAsync = promisify(execFile);
 const identityHints = new Map<string, DevinConversationSummary>();
 const activeWorkers = new Map<number, () => Promise<void>>();
+registerManagedWorkerProbe("isolated-sources", () => ({ counts: { activeIsolatedWorkers: activeWorkers.size } }));
 let closing = false;
 
 export function rememberIsolatedSourceIdentity(summary: DevinConversationSummary): void {
@@ -155,6 +157,7 @@ export async function runIsolatedSource<Result>(operation: IsolatedSourceOperati
                     else if (process.platform === "win32") await execFileAsync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 5000 });
                     else process.kill(-child.pid!, "SIGKILL");
                 })().catch(async error => {
+                    noteManagedWorkerUnverifiedCleanup("isolatedSourceTreeUnverified");
                     if (!await waitForIsolatedSourceExit(child)) {
                         const originalFailure = failure;
                         const originalCode = (originalFailure as NodeJS.ErrnoException | undefined)?.code || originalFailure?.name || "unknown";

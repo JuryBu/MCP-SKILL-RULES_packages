@@ -7,6 +7,7 @@ import path from "path";
 import os from "os";
 import { gzipSync, gunzipSync } from "zlib";
 import { touchActivity, appendTiming } from "../lifecycle.js";
+import { trackManagedWorkerWork } from "../managed-worker-activity.js";
 import {
     DATA_ROOT,
     WORKSPACES_DIR,
@@ -284,7 +285,8 @@ function handleArchive(workspace?: string) {
     // 从缓存驱逐
     indexCache.evict(hash);
     // syncGlobalIndexForWorkspace 现为 async（A1 全局锁串行化）；此低频管理路径不阻塞返回，但须兜住 rejection 防 unhandledRejection 崩进程。
-    void syncGlobalIndexForWorkspace(hash).catch(err => console.error("[memory-store] archive 全局索引同步失败:", err));
+    void trackManagedWorkerWork("activeMaintenance", () => syncGlobalIndexForWorkspace(hash))
+        .catch(err => console.error("[memory-store] archive 全局索引同步失败:", err));
 
     const ratio = ((1 - compressed.length / Buffer.byteLength(archiveData)) * 100).toFixed(1);
 
@@ -338,7 +340,8 @@ function handleUnarchive(workspace?: string) {
     }
 
     indexCache.evict(hash);
-    void syncGlobalIndexForWorkspace(hash).catch(err => console.error("[memory-store] unarchive 全局索引同步失败:", err));
+    void trackManagedWorkerWork("activeMaintenance", () => syncGlobalIndexForWorkspace(hash))
+        .catch(err => console.error("[memory-store] unarchive 全局索引同步失败:", err));
 
     return {
         content: [{
@@ -719,7 +722,8 @@ function rebuildWorkspaceIndex(hash: string): void {
     }
 
     writeWorkspaceIndex(hash, { version: 1, entries });
-    void syncGlobalIndexForWorkspace(hash).catch(err => console.error("[memory-store] rebuild 全局索引同步失败:", err));
+    void trackManagedWorkerWork("activeMaintenance", () => syncGlobalIndexForWorkspace(hash))
+        .catch(err => console.error("[memory-store] rebuild 全局索引同步失败:", err));
 }
 
 // === 辅助 ===

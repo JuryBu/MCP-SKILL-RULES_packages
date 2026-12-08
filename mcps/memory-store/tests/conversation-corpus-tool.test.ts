@@ -105,7 +105,16 @@ const missingIdentity = await handler({ action: "search_all", query: "缓存" })
 assert.match(missingIdentity.content[0].text, /调用者/u);
 assert.equal(missingIdentity.isError, true);
 const missingCache = await handler({ action: "read", conversationId: "10000000-0000-4000-8000-000000000061", source: "cache", dataChain: "codex", startRound: 1, endRound: 1 });
-assert.equal(missingCache.isError, true);
+assert.notEqual(missingCache.isError, true);
+assert.equal(missingCache.structuredContent?.ok, false);
+assert.equal(missingCache.structuredContent?.error.code, "CONVERSATION_CACHE_NOT_READY");
+assert.match(missingCache.content[0].text, /下一步.*fetch/u);
+const previousSearchCalls = calls.length;
+const invalidSearch = await handler({ action: "search_all", background: false, query: "缓存", conversationId: "caller-a", dataChain: "codex" });
+assert.notEqual(invalidSearch.isError, true);
+assert.equal(invalidSearch.structuredContent?.ok, false);
+assert.equal(invalidSearch.structuredContent?.error.code, "SEARCH_ALL_REQUIRES_BACKGROUND");
+assert.equal(calls.length, previousSearchCalls);
 
 for (const action of ["search_all", "read_hit", "read_fast"] as const) {
     const arguments_ = { action, format: "json", conversationId: "caller-a", conversationIds: ["target"], dataChain: "codex", query: "缓存",

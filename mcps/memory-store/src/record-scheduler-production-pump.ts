@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { managedByRust, registerManagedWorkerProbe } from "./managed-worker-activity.js";
 
 import { createBackgroundTaskSuspension } from "./background-task-suspension.js";
 import { getBackgroundTask, wakeBackgroundTask } from "./background-tasks.js";
@@ -262,6 +263,7 @@ export class RecordSchedulerProductionPump {
     private closed = false;
     private quiesceOperation: Promise<RecordSchedulerProductionSessionsHandoff> | undefined;
     private availabilityUnsubscribe: (() => void) | undefined;
+    private readonly workerUnknownOutcomeTaskIds = new Set<string>();
 
     public constructor(private readonly options: RecordSchedulerProductionPumpOptions) {
         if (!isNonEmptyString(options.coordinatorOwnerId)) throw new TypeError("coordinatorOwnerId 必须是非空字符串");
@@ -857,6 +859,16 @@ export class RecordSchedulerProductionPump {
             this.quiesceOperation = this.quiesceInternal(options);
         }
         return await this.quiesceOperation;
+    }
+
+    public workerActivity() {
+        const active = this.pending.size + this.leaseByAttempt.size + this.runningByAttempt.size + this.activeRoutes.size
+            + this.ownerRecoveryByTask.size + (this.drainOperation ? 1 : 0);
+        return {
+            active,
+            taskIds: active > 0 ? [...this.registrations.values()].map(registration => registration.taskId) : [],
+            unknownOutcomeTaskIds: [...this.workerUnknownOutcomeTaskIds],
+        };
     }
 
     public async close(options: RecordSchedulerProductionSessionsQuiesceOptions = {}): Promise<RecordSchedulerProductionSessionsHandoff> {
@@ -2239,6 +2251,7 @@ export class RecordSchedulerProductionPump {
             }
             refreshUnitCounters(ledger);
         });
+        if (managedByRust) this.workerUnknownOutcomeTaskIds.add(prepared.registration.taskId);
         await this.emitPhase({ phase: "unknown-outcome", taskId: prepared.registration.taskId, unitId: prepared.unitId, attemptId: prepared.attemptId, claim });
     }
 
@@ -3449,6 +3462,14 @@ export class RecordSchedulerProductionPump {
 }
 
 const sharedPumps = new Map<string, RecordSchedulerProductionPump>();
+registerManagedWorkerProbe("scheduler-sessions", () => {
+    const activities = [...sharedPumps.values()].map(pump => pump.workerActivity());
+    return {
+        counts: { activeSchedulerAttempts: activities.reduce((total, item) => total + item.active, 0) },
+        pendingTaskIds: activities.flatMap(item => item.taskIds),
+        unknownOutcomeTaskIds: activities.flatMap(item => item.unknownOutcomeTaskIds),
+    };
+});
 
 export function getRecordSchedulerProductionPump(options: RecordSchedulerProductionPumpOptions): RecordSchedulerProductionPump {
     const key = JSON.stringify([

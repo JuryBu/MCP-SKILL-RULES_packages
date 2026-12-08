@@ -3,6 +3,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { setImmediate as yieldImmediate } from "node:timers/promises";
+import { registerManagedWorkerProbe } from "./managed-worker-activity.js";
 import type { CorpusConversation, CorpusProvider, CorpusProjection, CorpusSearchRequest, CorpusSourceStatus, CorpusVerifiedIdentity } from "./conversation-corpus-types.js";
 import { corpusProjectionIdentityMatches, verifiedCorpusIdentity } from "./conversation-host-binary.js";
 import { corpusConversationKey, resolveCorpusSources, type CorpusSource } from "./conversation-corpus-sources.js";
@@ -96,6 +97,7 @@ interface CorpusRuntime {
 }
 
 const runtimes = new Map<string, CorpusRuntime>();
+registerManagedWorkerProbe("corpus", () => ({ counts: { activeCorpusTasks: runtimes.size } }));
 const isTerminal = (status: CorpusTaskState): boolean => !["running", "cancelling", "resumable"].includes(status);
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
 

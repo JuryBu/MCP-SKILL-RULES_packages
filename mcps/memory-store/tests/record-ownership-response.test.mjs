@@ -489,11 +489,19 @@ async function run() {
         assert.deepEqual(missing.selection.unmatchedIds, [fixture.missingId]);
         checkCoverage(missing, []);
         summary.checks.push('explicit recordIds override caller CID; missing matches zero');
-        for (const argumentsValue of [{ workspace: fixture.workspace }, { workspace: fixture.workspace, recordIds: [] }, { workspace: fixture.workspace, conversationId: fixture.callerId, auditAll: true, recordIds: [fixture.ids[0]] }, { workspace: fixture.workspace, auditAll: true, auditCursor: 'not-a-valid-cursor' }, { workspace: fixture.workspace, auditAll: true, limit: 0 }, { workspace: fixture.workspace, auditAll: true, limit: 201 }]) {
+        for (const argumentsValue of [{ workspace: fixture.workspace }, { workspace: fixture.workspace, recordIds: [] }, { workspace: fixture.workspace, conversationId: fixture.callerId, auditAll: true, recordIds: [fixture.ids[0]] }, { workspace: fixture.workspace, auditAll: true, auditCursor: 'not-a-valid-cursor' }]) {
+            const response = await call(argumentsValue);
+            assert.notEqual(response.isError, true, JSON.stringify({ argumentsValue, response }));
+            assert.equal(response.structuredContent?.ok, false);
+            assert.equal(response.structuredContent?.error.code, argumentsValue.auditCursor ? 'RECORD_AUDIT_INVALID_CURSOR' : 'RECORD_AUDIT_INVALID_SELECTION');
+            assert.match(response.content[0].text, /未完成.*\n\n\*\*下一步/u);
+        }
+        for (const limit of [0, 201]) {
+            const argumentsValue = { workspace: fixture.workspace, auditAll: true, limit };
             const response = await call(argumentsValue);
             assert.equal(response.isError, true, JSON.stringify({ argumentsValue, response }));
         }
-        summary.checks.push('invalid selection/cursor/limit returns isError');
+        summary.checks.push('invalid audit selection/cursor has Markdown and ok:false; schema rejects out-of-bounds limit');
         for (const limit of [50, 200]) {
             const locations = scopedLocations(fixture, 'global');
             const seenIds = new Set();

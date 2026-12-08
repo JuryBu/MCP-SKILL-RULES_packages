@@ -1,4 +1,5 @@
 import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { goldenExtractTool } from "./tool-definitions.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -19,6 +20,7 @@ import type { BackgroundTaskContext } from "../background-tasks.js";
 import { CHAIN_COMPAT_INPUT_VALUES, DATA_CHAIN_INPUT_VALUES, resolveChainSplit, formatChainSplit, decideBackground, type Chain, type ChainInput, type DataChain, type DataChainInput } from "../chain.js";
 import { DEFAULT_ANTIGRAVITY_LS_MODEL } from "../ls-model-defaults.js";
 import { formatToolError } from "../error-format.js";
+import { isToolFailure, ToolBusinessError, toolBusinessFailure } from "../tool-business-error.js";
 import { dataChainInputSchema, modelChainInputSchema } from "./schema-utils.js";
 import type { ResumePayloadValue } from "../background-recovery.js";
 import { assertConversationConsumerSourceComplete } from "../devin-source-evidence.js";
@@ -115,10 +117,16 @@ registerBackgroundTaskRecoveryHandler("golden-extract", async (task) => {
                 Date.now(),
                 taskContext,
             );
-            return result.content.map((item: { text: string }) => item.text).join("\n");
+            return goldenExtractTaskOutput(result);
         },
     };
 });
+
+function goldenExtractTaskOutput(result: CallToolResult): string {
+    const text = result.content.flatMap(item => item.type === "text" ? [item.text] : []).join("\n");
+    if (isToolFailure(result)) throw new Error(text);
+    return text;
+}
 
 export function registerGoldenExtract(server: McpServer, overrides: GoldenExtractDependencies = {}): void {
     server.tool(goldenExtractTool.name, goldenExtractTool.description, goldenExtractTool.inputSchema, createGoldenExtractToolHandler(overrides));
@@ -138,6 +146,7 @@ export function createGoldenExtractToolHandler(overrides: GoldenExtractDependenc
             }
             try { assertGoldenProgressiveSelection(args); }
             catch (error) {
+                if (error instanceof ToolBusinessError) return appendTiming(toolBusinessFailure(error), startTime);
                 return appendTiming({ isError: true, content: [{ type: "text" as const,
                     text: formatToolError("conversation_golden_extract", error, { conversationId: args.conversationId }) }] }, startTime);
             }
@@ -158,7 +167,7 @@ export function createGoldenExtractToolHandler(overrides: GoldenExtractDependenc
                         taskContext,
                         dependencies,
                     );
-                    return result.content.map((item: { text: string }) => item.text).join("\n");
+                    return goldenExtractTaskOutput(result);
                 }, {
                     resumePayload: resumePayload as unknown as ResumePayloadValue,
                 });
@@ -199,14 +208,17 @@ type GoldenExtractArgs = {
 
 function assertGoldenProgressiveSelection(args: GoldenExtractArgs): void {
     if (args.progressiveTaskId === undefined && args.rangeRefs === undefined) return;
-    if (!args.conversationId?.trim() || !args.progressiveTaskId?.trim()) {
+    if (!args.conversationId?.trim()) {
         throw new Error("已发布范围提取必须显式提供当前conversationId、progressiveTaskId和rangeRefs");
     }
+    if (!args.progressiveTaskId?.trim()) {
+        throw new ToolBusinessError("GOLDEN_PROGRESSIVE_TASK_REQUIRED", "已发布范围提取必须显式提供 progressiveTaskId。", "请从原准备任务返回中填入 progressiveTaskId，并用 rangeRefs 选择该任务已发布的范围。");
+    }
     if (!args.rangeRefs?.length || args.rangeRefs.some(ref => !ref.trim())) {
-        throw new Error("rangeRefs必须明确选择已发布的轮次引用");
+        throw new ToolBusinessError("GOLDEN_RANGE_REFS_REQUIRED", "rangeRefs必须明确选择已发布的轮次引用。", "从原 progressiveTaskId 已发布的轮次中复制至少一个固定引用。");
     }
     if (args.stepStart !== undefined || args.stepEnd !== undefined) {
-        throw new Error("rangeRefs与stepStart/stepEnd请选择一种范围输入");
+        throw new ToolBusinessError("GOLDEN_RANGE_SELECTION_CONFLICT", "rangeRefs与stepStart/stepEnd请选择一种范围输入。", "提取已发布范围时只用 rangeRefs，不传 stepStart 或 stepEnd。");
     }
 }
 
@@ -220,12 +232,13 @@ async function loadGoldenProgressiveSelection(args: GoldenExtractArgs, dependenc
     for (const ref of refs) {
         const opened = await dependencies.openProgressiveCache({ ownerId: args.conversationId!, taskId: args.progressiveTaskId! }, ref);
         const row = opened.row;
-        if (!row || row.ref !== ref) throw new Error("范围引用尚未发布或未返回对应完整轮次");
+        if (!row) throw new ToolBusinessError("GOLDEN_RANGE_NOT_READY", "范围引用尚未发布或未返回对应完整轮次", "查询原 progressiveTaskId，并使用已发布的轮次引用。", "not_ready");
+        if (row.ref !== ref) throw new Error("范围引用尚未发布或未返回对应完整轮次");
         const status = await opened.cache.status();
         const published = status.blocks.some(block => block.blockId === row.blockId && block.anchorId === row.anchorId
             && block.coverage.kind === row.kind && block.coverage.startRound <= row.round.roundIndex
             && block.coverage.endRound >= row.round.roundIndex);
-        if (!published) throw new Error("所选范围尚未完成发布，请继续查询原progressiveTaskId");
+        if (!published) throw new ToolBusinessError("GOLDEN_RANGE_NOT_READY", "所选范围尚未完成发布", "请继续查询原progressiveTaskId。", "not_ready");
         if (source && (sourceKey !== status.sourceKey || source.conversationId !== status.source.conversationId
             || source.host !== status.source.host || source.revision !== status.source.revision)) {
             throw new Error("rangeRefs必须来自同一对话的同一来源版本");
@@ -402,6 +415,7 @@ ${truncatedText}
                     content: [{ type: "text" as const, text: resultText }],
                 }, startTime);
     } catch (error) {
+        if (error instanceof ToolBusinessError) return appendTiming(toolBusinessFailure(error), startTime);
         return appendTiming({
             isError: true,
             content: [{

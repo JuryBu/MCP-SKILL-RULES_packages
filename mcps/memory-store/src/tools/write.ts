@@ -4,6 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import path from "path";
 import { touchActivity, appendTiming } from "../lifecycle.js";
+import { trackManagedWorkerWork } from "../managed-worker-activity.js";
 import {
     ensureWorkspace,
     generateMemoryId,
@@ -127,7 +128,9 @@ export function createWriteToolHandler(): ToolCallback<typeof writeTool.inputSch
                 const searchSummaryNote = actualSearchSummary ? "" : "\n🤖 autoSummary 正在后台生成...";
 
                 // v1.5: 异步生成 autoSummary（不阻塞返回）
-                triggerAutoSummary(hash, id, autoSummarySnapshot, resolveModelOnlyChainSplit({ chain, modelChain }).modelChain).catch(() => {});
+                void trackManagedWorkerWork("pendingAutoSummaries", () => triggerAutoSummary(
+                    hash, id, autoSummarySnapshot, resolveModelOnlyChainSplit({ chain, modelChain }).modelChain,
+                )).catch(() => {});
 
                 return appendTiming({
                     content: [{

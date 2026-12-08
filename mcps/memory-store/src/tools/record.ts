@@ -6,7 +6,7 @@ import path from "path";
 import crypto from "node:crypto";
 import os from "node:os";
 import { z } from "zod";
-import { touchActivity } from "../lifecycle.js";
+import { appendTiming, touchActivity } from "../lifecycle.js";
 import { restoreRecordToolMaterials } from "../record-tool-material.js";
 import { detectWorkspaceFromSteps, fetchFirstPageSteps } from "../ls-client.js";
 import { listAntigravityRecordConversations } from "../record-discovery.js";
@@ -28,6 +28,7 @@ import { saveTempFile, saveTempFileAsync } from "../temp-store.js";
 import { CHAIN_COMPAT_INPUT_VALUES, DATA_CHAIN_INPUT_VALUES, DEFAULT_CHAIN, resolveChainSplit, decideBackground, type Chain, type ChainInput, type DataChainInput, type DataChain, type ConversationLogicalChainMode } from "../chain.js";
 import type { ConcurrencyGateRequestClass } from "../concurrency-gate.js";
 import { formatToolError } from "../error-format.js";
+import { ToolBusinessError, toolBusinessFailure } from "../tool-business-error.js";
 import { dataChainInputSchema, modelChainInputSchema } from "./schema-utils.js";
 import {
     formatRecordSchedulerCancel,
@@ -1526,10 +1527,10 @@ export function createRecordToolHandler(): ToolCallback<typeof recordTool.inputS
             try {
                 const requiresWorkspaceScope = ["list", "search", "guide", "audit_ownership", "repair_ownership", "migrate_unknown_chain", "stale_check"].includes(args.action);
                 if (requiresWorkspaceScope && (args.scope ?? "workspace") === "workspace" && !args.workspace?.trim()) {
-                    return {
-                        ...rt(`❌ record_manage(${args.action}) 的 scope=workspace（默认）需要非空 workspace 路径。请传 workspace="实际工作区绝对路径"；检查通用区请显式传 scope="general"，检查全部范围请显式传 scope="global"。workspace 必须单独提供，共享 broker 不从 conversationId 或服务 cwd 推断工作区。`, startMs),
-                        isError: true,
-                    };
+                    return appendTiming(toolBusinessFailure(new ToolBusinessError(
+                        "RECORD_WORKSPACE_REQUIRED", `record_manage(${args.action}) 的 scope=workspace（默认）需要非空 workspace 路径。`,
+                        '请传 workspace="实际工作区绝对路径"；检查通用区请显式传 scope="general"，检查全部范围请显式传 scope="global"。workspace 必须单独提供，共享 broker 不从 conversationId 或服务 cwd 推断工作区。',
+                    )), startMs);
                 }
                 const hash = await resolveWorkspaceHashForRecordAsync(args.workspace);
                 const chains = resolveChainSplit({ chain: args.chain, dataChain: args.dataChain, modelChain: args.modelChain });
@@ -1612,6 +1613,7 @@ export function createRecordToolHandler(): ToolCallback<typeof recordTool.inputS
                                 format: args.format,
                             });
                         } catch (error) {
+                            if (error instanceof ToolBusinessError) return appendTiming(toolBusinessFailure(error), startMs);
                             return { ...rt(formatToolError("record_manage(audit_ownership)", error, {
                                 conversationId: args.conversationId,
                                 workspace: args.workspace,
@@ -4525,13 +4527,16 @@ export interface OwnershipAuditOptions {
 
 export async function auditRecordOwnershipPage(hash: string, scope: RecordManageScope | undefined, dataChain: DataChain, options: OwnershipAuditOptions = {}) {
     const startedAt = Date.now();
-    if (options.auditAll && options.recordIds !== undefined) throw new Error("auditAll与recordIds不能同时指定");
+    const selectionHint = "核查指定记录请提供非空 recordIds 或 conversationId；核查全部请只用 auditAll=true。";
+    if (options.auditAll && options.recordIds !== undefined) throw new ToolBusinessError("RECORD_AUDIT_INVALID_SELECTION", "auditAll与recordIds不能同时指定", selectionHint);
     const requestedIds = options.auditAll ? undefined : options.recordIds !== undefined ? options.recordIds : options.conversationId ? [options.conversationId] : undefined;
-    if (!options.auditAll && !requestedIds?.length) throw new Error("audit_ownership需要conversationId、非空recordIds或明确auditAll=true");
-    if (requestedIds?.some(identifier => !identifier.trim())) throw new Error("audit目标ID不能为空");
+    if (!options.auditAll && !requestedIds?.length) throw new ToolBusinessError("RECORD_AUDIT_INVALID_SELECTION", "audit_ownership需要conversationId、非空recordIds或明确auditAll=true", selectionHint);
+    if (requestedIds?.some(identifier => !identifier.trim())) throw new ToolBusinessError("RECORD_AUDIT_INVALID_SELECTION", "audit目标ID不能为空", selectionHint);
     const uniqueRequestedIds = requestedIds ? [...new Set(requestedIds.map(identifier => identifier.trim()))].sort() : undefined;
     const limit = options.limit ?? 50;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error("audit limit必须是1..200的整数");
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+        throw new ToolBusinessError("RECORD_AUDIT_INVALID_LIMIT", "audit limit必须是1..200的整数", "把 limit 改为 1 到 200 之间的整数，或省略以使用默认值 50。");
+    }
     const effectiveScope = scope || (hash === "general" ? "general" : "workspace");
     const includeGeneral = effectiveScope === "workspace" && options.includeGeneral === true;
     const locations = (await collectRecordLocations(hash, effectiveScope, includeGeneral))
@@ -4542,12 +4547,14 @@ export async function auditRecordOwnershipPage(hash: string, scope: RecordManage
     let offset = 0;
     if (options.auditCursor) {
         let cursor: { version?: number; fingerprint?: string; offset?: number };
+        const invalidCursor = () => new ToolBusinessError("RECORD_AUDIT_INVALID_CURSOR", "auditCursor无效，请重新开始核查", "移除 auditCursor 重读第一页，再使用工具返回的新游标。");
         try {
             if (options.auditCursor.length > 1024 || !/^[A-Za-z0-9_-]+$/u.test(options.auditCursor)) throw new Error("invalid encoding");
             cursor = JSON.parse(Buffer.from(options.auditCursor, "base64url").toString("utf8"));
         } catch {
-            throw new Error("auditCursor无效，请重新开始核查");
+            throw invalidCursor();
         }
+        if (!cursor || typeof cursor !== "object" || Array.isArray(cursor)) throw invalidCursor();
         if (cursor.version !== 1 || cursor.fingerprint !== fingerprint) throw new Error("auditCursor范围或索引已变化，请重新开始核查");
         if (!Number.isInteger(cursor.offset) || cursor.offset! < 0 || cursor.offset! > matchedIds.length) throw new Error("auditCursor位置无效");
         offset = cursor.offset!;

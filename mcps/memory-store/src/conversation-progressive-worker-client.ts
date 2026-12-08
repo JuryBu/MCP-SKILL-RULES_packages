@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile, fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { holdManagedWorkerActivity, noteManagedWorkerUnverifiedCleanup } from "./managed-worker-activity.js";
 import type { BackgroundTaskContext } from "./background-tasks.js";
 import type { ProgressiveTaskPayload } from "./conversation-progressive-task-types.js";
 import { progressiveWorkerProgress } from "./conversation-progressive-presentation.js";
@@ -42,6 +43,7 @@ export async function runProgressiveWorker(payload: ProgressiveTaskPayload, cont
             detached: process.platform !== "win32",
             stdio: ["ignore", "ignore", "pipe", "ipc"],
         });
+        const releaseWorker = holdManagedWorkerActivity("activeIsolatedWorkers");
         let cancelled = false;
         let deadlineExceeded = false;
         let result: string | undefined;
@@ -97,6 +99,8 @@ export async function runProgressiveWorker(payload: ProgressiveTaskPayload, cont
         child.on("close", async (code, signal) => {
             const stopped = cancelled || context.isCancelled() || context.isSettled();
             await termination;
+            if (cleanupFailure) noteManagedWorkerUnverifiedCleanup("progressiveWorkerTreeUnverified");
+            releaseWorker();
             if (cleanupFailure) finish(cleanupFailure);
             else if (deadlineExceeded) finish(failure);
             else if (stopped) {

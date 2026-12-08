@@ -2,6 +2,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { exec } from "child_process";
+import { registerManagedWorkerProbe, trackManagedWorkerWork } from "./managed-worker-activity.js";
 
 /**
  * MCP Memory Store 进程生命周期管理 v1.7
@@ -23,6 +24,7 @@ const RECORD_CHECK_INTERVAL_MS = 60_000;
 // 正在进行的 Record 生成 Promise（退出时等待完成）
 const pendingRecordPromises: Set<Promise<void>> = new Set();
 const pendingRecordKeys: Set<string> = new Set();
+registerManagedWorkerProbe("record-auto", () => ({ counts: { pendingRecords: pendingRecordPromises.size } }));
 
 // stdin 日志路径
 const STDIN_LOG_FILE = path.join(os.tmpdir(), "mcp-memory-stdin-log.txt");
@@ -36,7 +38,7 @@ export function touchActivity(options: { skipRecordAutoCheck?: boolean } = {}): 
     if (!isRecordAutoUpdateEnabledForHost()) return;
     if (Date.now() - lastRecordCheckMs >= RECORD_CHECK_INTERVAL_MS) {
         lastRecordCheckMs = Date.now();
-        triggerRecordAutoCheck().catch(() => { });
+        void trackManagedWorkerWork("pendingRecords", triggerRecordAutoCheck).catch(() => { });
     }
 }
 

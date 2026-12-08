@@ -23,13 +23,14 @@ import { readRecordAsync, resolveWorkspaceHashForRecord, findRecordHashAsync } f
 import {
     loadConversationData,
     getConversationRoundIndexBounds,
-    describeConversationCacheReadFailure,
+    inspectConversationCacheReadFailure,
     resolveConversationChain,
     type ConversationLoadResult,
     type ResolvedConversationChain,
 } from "../conversation-bridge.js";
 import { CHAIN_COMPAT_INPUT_VALUES, DATA_CHAIN_INPUT_VALUES, DEFAULT_CHAIN, DEFAULT_LINK_MODE, isDshAlias, resolveChainSplit } from "../chain.js";
 import { formatToolError } from "../error-format.js";
+import { ToolBusinessError, toolBusinessFailure } from "../tool-business-error.js";
 import { dataChainInputSchema, dataChainValueSchema, modelChainInputSchema } from "./schema-utils.js";
 import { listConversationsByMtime } from "../ls-client.js";
 import {
@@ -1964,19 +1965,19 @@ export function createConversationToolHandler(dependencies: {
                             ...(params.format ? { format: params.format } : {}),
                         }
                         : undefined;
-                    return appendTiming({
-                        isError: true,
-                        structuredContent: { code: "READ_LAST_ROUNDS_REQUIRES_READ_FAST", callerConversationId, targetConversationIds, ...(next ? { next } : {}) },
-                        content: [{ type: "text" as const, text: [
-                            "❌ 旧 action=read 未带 progressiveTaskId 时不支持 lastRounds，本次未加载或返回整篇原文。",
-                            "读取末 N 轮请用 action=read_fast、lastRounds 和明确的 dataChain；conversationId 保持当前调用者，conversationIds 指定一个目标。已准备范围可沿原 progressiveTaskId 使用 read+lastRounds。",
-                            "固定旧缓存版本或 LS 的 read 请移除 lastRounds，并使用 startRound/endRound；read_fast 使用 source=auto/local，不携带旧 cacheGeneration/continuationCursor。",
-                            ...(next ? [`next: ${JSON.stringify(next)}`] : []),
-                        ].join("\n") }],
-                    }, startTime);
+                    return appendTiming(toolBusinessFailure(new ToolBusinessError(
+                        "READ_LAST_ROUNDS_REQUIRES_READ_FAST",
+                        "旧 action=read 未带 progressiveTaskId 时不支持 lastRounds，本次未加载或返回整篇原文。",
+                        "读取末 N 轮请用 action=read_fast、lastRounds 和明确的 dataChain；conversationId 保持当前调用者，conversationIds 指定一个目标。已准备范围可沿原 progressiveTaskId 使用 read+lastRounds。",
+                    ), { callerConversationId, targetConversationIds, ...(next ? { next } : {}) }, [
+                        "固定旧缓存版本或 LS 的 read 请移除 lastRounds，并使用 startRound/endRound；read_fast 使用 source=auto/local，不携带旧 cacheGeneration/continuationCursor。",
+                        ...(next ? [`next: ${JSON.stringify(next)}`] : []),
+                    ]), startTime);
                 }
                 if (isCorpusAction(params.action)) {
-                    if (params.action === "search_all" && params.background === false) throw new Error("search_all使用可查询的后台任务，请省略background或设为true");
+                    if (params.action === "search_all" && params.background === false) {
+                        throw new ToolBusinessError("SEARCH_ALL_REQUIRES_BACKGROUND", "search_all使用可查询的后台任务", "请省略background或设为true。");
+                    }
                     const result = await runCorpusAction(params, dependencies.corpus);
                     if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error("全库检索未返回有效状态对象");
                     return corpusToolResult({ ...result, requestElapsedMs: Date.now() - startTime }, params);
@@ -2832,16 +2833,27 @@ export function createConversationToolHandler(dependencies: {
                     if (!loaded) throw new Error(`dataChain=auto 定位到 ${cachedRecovery.chainUsed}，原文来源读取失败；旧缓存仍可使用 source=cache, link=${link}, cacheGeneration=${cachedRecovery.cacheGeneration || "unknown"} 读取`);
                 }
                 if (!loaded) {
-                    return appendTiming({
-                        isError: true,
-                        content: [{ type: "text" as const, text: source === "cache" || publishedCacheOnly || cacheGeneration
-                            ? describeConversationCacheReadFailure(chains.dataChain, conversationId!, { link, logicalChain, cacheGeneration })
-                            : `❌ 无法通过 dataChain=${chains.dataChain} 获取对话数据` }],
-                    }, startTime);
+                    if (source === "cache" || publishedCacheOnly || cacheGeneration) {
+                        const failure = inspectConversationCacheReadFailure(chains.dataChain, conversationId!, { link, logicalChain, cacheGeneration, callerConversationId });
+                        if (failure.integrityFailure) {
+                            return appendTiming({ isError: true, content: [{ type: "text", text: failure.lines.join("\n") }] }, startTime);
+                        }
+                        return appendTiming(toolBusinessFailure(new ToolBusinessError(
+                            "CONVERSATION_CACHE_NOT_READY", failure.summary,
+                            "先用 fetch 准备缓存，或选择下方已经发布且符合需求的缓存版本。", "not_ready",
+                        ), {}, failure.lines.slice(1)), startTime);
+                    }
+                    throw new ToolBusinessError(
+                        "CONVERSATION_SOURCE_UNAVAILABLE", `无法通过 dataChain=${chains.dataChain} 获取对话数据`,
+                        "用 list 核对目标对话和来源端，再按正确的对话 ID 读取。若选了 source=ls，确认对应宿主正在运行，或改用本地来源。", "not_ready",
+                    );
                 }
                 assertConversationStrictCacheState(loaded, action, cacheRequest);
                 if (cacheGeneration && loaded.cacheGeneration !== cacheGeneration) {
-                    throw new Error(`请求固定 cacheGeneration=${cacheGeneration}，实际 generation=${loaded.cacheGeneration || "unknown"}；请使用 source=cache 固定同代，或重新 fetch 后使用新的 generation`);
+                    throw new ToolBusinessError(
+                        "CONVERSATION_CACHE_GENERATION_MISMATCH", `请求固定 cacheGeneration=${cacheGeneration}，实际 generation=${loaded.cacheGeneration || "unknown"}`,
+                        "请使用 source=cache 固定同代，或重新 fetch 后使用新的 generation。", "not_ready",
+                    );
                 }
                 const cacheReadDetail = formatConversationSearchReadCache(loaded, cacheRequest);
                 const cacheNextParams = conversationSearchReadNextParams(loaded, cacheRequest);
@@ -3328,6 +3340,12 @@ export function createConversationToolHandler(dependencies: {
                 }, startTime);
 
             } catch (error) {
+                if (error instanceof ToolBusinessError) {
+                    return appendTiming(toolBusinessFailure(error, {
+                        callerConversationId: params.conversationId,
+                        ...(params.conversationIds !== undefined ? { targetConversationIds: params.conversationIds } : {}),
+                    }), startTime);
+                }
                 return appendTiming({
                     isError: true,
                     structuredContent: {

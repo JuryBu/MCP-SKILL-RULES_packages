@@ -67,7 +67,9 @@ try {
             for (const scope of [undefined, "workspace"]) {
                 for (const missingWorkspace of [undefined, "", " \t "]) {
                     const response = await record({ action, scope, workspace: missingWorkspace, query: "needle", auditAll: true });
-                    assert.equal(response.isError, true, `${action} must reject missing workspace`);
+                    assert.notEqual(response.isError, true);
+                    assert.equal(response.structuredContent?.ok, false, `${action} must reject missing workspace`);
+                    assert.equal(response.structuredContent?.error.code, "RECORD_WORKSPACE_REQUIRED");
                     assert.match(textOf(response), /scope=workspace.*需要非空 workspace/u);
                     assert.match(textOf(response), /scope="general"/u);
                     assert.doesNotMatch(textOf(response), /unexpected directory scan/u);
@@ -108,7 +110,8 @@ try {
     assert.match(textOf(generalRepair), /general-only-1281/u);
 
     const rejected = await conversation({ action: "read", lastRounds: 2, source: "local", progressive: false });
-    assert.equal(rejected.isError, true);
+    assert.notEqual(rejected.isError, true);
+    assert.equal(rejected.structuredContent?.ok, false);
     assert.equal(legacyLoads, 0);
     assert.equal(rejected.structuredContent?.code, "READ_LAST_ROUNDS_REQUIRES_READ_FAST");
     assert.equal(rejected.structuredContent?.callerConversationId, caller);
@@ -122,7 +125,8 @@ try {
     assert.deepEqual(tail.messages.filter((message: any) => message.role === "user").map((message: any) => message.text), ["question-5", "question-6"]);
 
     const fixedCache = await conversation({ action: "read", lastRounds: 2, source: "cache", cacheGeneration: "old-generation", continuationCursor: "old-cursor" });
-    assert.equal(fixedCache.isError, true);
+    assert.notEqual(fixedCache.isError, true);
+    assert.equal(fixedCache.structuredContent?.ok, false);
     assert.match(textOf(fixedCache), /startRound\/endRound/u);
     assert.equal(fixedCache.structuredContent?.next.cacheGeneration, undefined);
     assert.equal(fixedCache.structuredContent?.next.continuationCursor, undefined);

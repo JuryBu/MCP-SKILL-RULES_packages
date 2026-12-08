@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { registerManagedWorkerProbe } from "./managed-worker-activity.js";
 import {
     createProviderAdmission,
     ProviderAdmissionFencedError,
@@ -306,6 +307,13 @@ export class ProviderTransportAdapter {
         await this.admission.quiesce?.();
     }
 
+    workerActivity() {
+        return {
+            counts: { activeProviderOperations: this.inFlight.size + this.outstandingLeases.size },
+            blockingReasons: this.settleFailureCount > 0 ? ["providerSettlementNotVerified"] : [],
+        };
+    }
+
     async close(): Promise<void> {
         if (!this.closeOperation) {
             this.closed = true;
@@ -469,6 +477,7 @@ function toAdmissionOutcome(settlement: ProviderTransportSettlementKind): Provid
 }
 
 let singleton = new ProviderTransportAdapter();
+registerManagedWorkerProbe("provider-transport", () => singleton.workerActivity());
 
 export function getProviderTransportAdapter(): ProviderTransportAdapter {
     return singleton;

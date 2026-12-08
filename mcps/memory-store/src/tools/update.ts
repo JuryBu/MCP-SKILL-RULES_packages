@@ -3,6 +3,7 @@ import { updateTool } from "./tool-definitions.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { touchActivity, appendTiming } from "../lifecycle.js";
+import { trackManagedWorkerWork } from "../managed-worker-activity.js";
 import { describeUnavailableMemory } from "../memory-availability.js";
 import {
     findMemoryById,
@@ -204,12 +205,12 @@ export function createUpdateToolHandler(): ToolCallback<typeof updateTool.inputS
                 // v1.19: 摘要输入变化，或当前仍缺摘要时重新生成，避免旧请求 stale 后无人补跑。
                 if (shouldGenerateAutoSummary) {
                     changes.push("🤖 autoSummary 正在后台重新生成...");
-                    triggerAutoSummaryUpdate(
+                    void trackManagedWorkerWork("pendingAutoSummaries", () => triggerAutoSummaryUpdate(
                         hash,
                         id,
                         autoSummarySnapshot!,
                         resolveModelOnlyChainSplit({ chain, modelChain }).modelChain,
-                    ).catch(() => {});
+                    )).catch(() => {});
                 }
 
                 return appendTiming({

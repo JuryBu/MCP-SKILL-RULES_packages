@@ -55,7 +55,11 @@ async function fixture(ready = true) {
 }
 
 function harness(taskRoot: string) {
-    let callback!: (args: Record<string, unknown>) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
+    let callback!: (args: Record<string, unknown>) => Promise<{
+        isError?: boolean;
+        content: Array<{ text: string }>;
+        structuredContent?: { ok?: boolean; error?: { code: string } };
+    }>;
     let legacyCalls = 0;
     let openCalls = 0;
     const prompts: string[] = [];
@@ -128,6 +132,9 @@ test("a task with no ready generation cannot supply an unfinished range", async 
     const fake = harness(current.taskRoot);
     const result = await fake.run({ conversationId: ownerId, progressiveTaskId: current.taskId, rangeRefs: [current.rows[0].ref] });
     assert.match(result.content[0].text, /No range is ready/u);
+    assert.notEqual(result.isError, true);
+    assert.equal(result.structuredContent?.ok, false);
+    assert.equal(result.structuredContent?.error?.code, "PROGRESSIVE_RANGE_NOT_READY");
     assert.equal(fake.prompts.length, 0);
     assert.equal(fake.counts().legacyCalls, 0);
 });
@@ -139,7 +146,8 @@ test("explicit selection requires caller and task, and preserves the legacy rout
         { conversationId: ownerId, rangeRefs: [current.rows[0].ref] },
         { conversationId: ownerId, progressiveTaskId: current.taskId, rangeRefs: [current.rows[0].ref], stepStart: 0 }]) {
         const result = await fake.run(args);
-        assert.equal(result.isError, true);
+        assert.equal(result.isError === true, !args.conversationId);
+        if (args.conversationId) assert.equal(result.structuredContent?.ok, false);
         assert.match(result.content[0].text, /必须显式提供|请选择一种范围输入/u);
     }
     assert.equal(fake.prompts.length, 0);
@@ -166,7 +174,8 @@ test("incomplete explicit range arguments reject before any source or model call
             const result = await fake.run({ conversationId: ownerId, ...selection, background });
             assert.deepEqual(fake.counts(), { legacyCalls: 0, openCalls: 0 });
             assert.equal(fake.prompts.length, 0);
-            assert.equal(result.isError, true);
+            assert.notEqual(result.isError, true);
+            assert.equal(result.structuredContent?.ok, false);
             assert.match(result.content[0].text, /rangeRefs|必须显式提供/u);
             assert.doesNotMatch(result.content[0].text, /🆔 taskId:/u);
         }
@@ -215,6 +224,20 @@ test("background extraction freezes the owner and range refs without source-wide
     assert.equal(payload.progressiveTaskId, current.taskId);
     assert.deepEqual(payload.rangeRefs, [current.rows[0].ref]);
     assert.equal(fake.prompts.length, 1);
+    assert.equal(fake.counts().legacyCalls, 0);
+});
+
+test("background extraction cannot mark a not-ready range as successfully extracted", async () => {
+    const current = await fixture(false);
+    const fake = harness(current.taskRoot);
+    const launched = await fake.run({ conversationId: ownerId, progressiveTaskId: current.taskId, rangeRefs: [current.rows[0].ref], background: true });
+    const taskId = /🆔 taskId: ([^\s]+)/u.exec(launched.content[0].text)?.[1];
+    assert.ok(taskId);
+    const task = await waitForBackgroundTask(taskId, 5);
+    assert.ok(task);
+    assert.equal(task.status, "error");
+    assert.match(task.error ?? "", /PROGRESSIVE_RANGE_NOT_READY/u);
+    assert.equal(fake.prompts.length, 0);
     assert.equal(fake.counts().legacyCalls, 0);
 });
 

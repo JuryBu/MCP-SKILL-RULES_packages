@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import type { ManagedWorkerToolGate } from "./managed-worker-control.js";
 
 export type ToolQueueClass = "light" | "mixed";
 export type ToolRequestClass = ToolQueueClass | "auto-background" | "control";
@@ -196,10 +197,13 @@ export function backgroundTaskQueueClass(kind: string): "background" | null {
     return null;
 }
 
-export function installToolConcurrency(server: { tool: (...args: any[]) => unknown }): void {
+export function installToolConcurrency(
+    server: { tool: (...args: any[]) => unknown },
+    readWorkerGate?: () => ManagedWorkerToolGate | undefined,
+): void {
     const originalTool = server.tool.bind(server);
     server.tool = (name: string, description: string, schema: unknown, handler: (args: any, extra?: unknown) => unknown) => {
-        const wrapped = async (args: Record<string, unknown> = {}, extra?: unknown) => {
+        const dispatch = async (args: Record<string, unknown> = {}, extra?: unknown) => {
             const receivedAt = new Date().toISOString();
             const started = performance.now();
             const requestId = randomUUID();
@@ -253,6 +257,17 @@ export function installToolConcurrency(server: { tool: (...args: any[]) => unkno
                 },
             };
         };
-        return originalTool(name, description, schema, wrapped);
+        const guarded = async (args: Record<string, unknown> = {}, extra?: unknown) => {
+            const gate = readWorkerGate?.();
+            if (!gate) return await dispatch(args, extra);
+            const release = gate.acquire();
+            if (!release) return gate.denied();
+            try {
+                return await dispatch(args, extra);
+            } finally {
+                release();
+            }
+        };
+        return originalTool(name, description, schema, readWorkerGate ? guarded : dispatch);
     };
 }

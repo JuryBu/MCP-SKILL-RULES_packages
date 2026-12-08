@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { holdManagedWorkerActivity, noteManagedWorkerUnverifiedCleanup } from "./managed-worker-activity.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -94,6 +95,7 @@ async function compileRunner(output: string, source: string, signal?: AbortSigna
         const compilerProcess = spawn(compiler, ["/nologo", "/target:exe", `/out:${temporary}`, source], {
             stdio: ["ignore", "pipe", "pipe"], windowsHide: true, signal: controller.signal,
         });
+        compilerProcess.once("close", holdManagedWorkerActivity("activeIsolatedWorkers"));
         let diagnostics = "";
         const collect = (chunk: Buffer) => { diagnostics = (diagnostics + chunk.toString("utf8")).slice(-2048); };
         compilerProcess.stdout?.on("data", collect);
@@ -176,6 +178,7 @@ export async function spawnWindowsJobProcess(command: string, args: string[], op
     const child = spawn(runner, [statusPath, cancelPath, cwd, String(process.pid), command, ...args], {
         cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false,
     });
+    const releaseWorker = holdManagedWorkerActivity("activeIsolatedWorkers");
     let completed = false;
     let launchFinished = false;
     let completionRead = false;
@@ -198,8 +201,10 @@ export async function spawnWindowsJobProcess(command: string, args: string[], op
         child.once("close", async () => {
             completed = true;
             if (drainTimer) clearTimeout(drainTimer);
+            let processTreeVerified = !runnerSpawned;
             try {
                 const final = await status(statusPath);
+                processTreeVerified ||= /^(?:exited|cancelled|incomplete):\d+$/u.test(final ?? "") || final?.startsWith("error:not-started:") === true;
                 completionRead = true;
                 if (launchFinished) await rm(runRoot, { recursive: true, force: true });
                 if (spawnError) reject(spawnError);
@@ -212,6 +217,10 @@ export async function spawnWindowsJobProcess(command: string, args: string[], op
                 }
                 else reject(new Error(`Windows Job cleanup unverified: ${final?.startsWith("error:") ? final : "runner closed without final status"}`));
             } catch (error) { reject(error); }
+            finally {
+                if (!processTreeVerified) noteManagedWorkerUnverifiedCleanup("windowsJobTreeUnverified");
+                releaseWorker();
+            }
         });
     });
     completion.catch(() => {});

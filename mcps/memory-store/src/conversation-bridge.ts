@@ -1359,6 +1359,14 @@ export function describeConversationCacheReadFailure(
     conversationId: string,
     options: Pick<ConversationLoadOptions, "link" | "logicalChain" | "cacheGeneration"> = {},
 ): string {
+    return inspectConversationCacheReadFailure(chain, conversationId, options).lines.join("\n");
+}
+
+export function inspectConversationCacheReadFailure(
+    chain: DataChain,
+    conversationId: string,
+    options: Pick<ConversationLoadOptions, "link" | "logicalChain" | "cacheGeneration"> & { callerConversationId?: string } = {},
+) {
     const normalized = normalizeDataChain(chain);
     const requestedLink = options.link || "summary";
     const sources: ResolvedConversationChain[] = normalized === "auto"
@@ -1367,11 +1375,13 @@ export function describeConversationCacheReadFailure(
     const available: string[] = [];
     let corrupted = false;
     let incompatible = false;
+    let ready = false;
     for (const source of sources) {
         const requestedKey = conversationSourceCacheKey(source, conversationId, options);
         const cacheStatus = getConversationSourceCacheReadStatus({ key: requestedKey, generation: options.cacheGeneration });
         corrupted ||= cacheStatus === "corrupt";
         incompatible ||= cacheStatus === "incompatible";
+        ready ||= cacheStatus === "ready";
         const links: ConversationLinkMode[] = source === "codex" || source === "claude-code"
             ? ["summary", "reference", "expand_children"]
             : [requestedLink];
@@ -1381,13 +1391,20 @@ export function describeConversationCacheReadFailure(
             if (cached) available.push(`${source}/link=${link}, generation=${cached.generation}, createdAt=${cached.createdAt}`);
         }
     }
-    return [
-        incompatible ? "❌ 请求的已发布缓存使用已退役格式，需要重新fetch建立当前格式缓存，原缓存已保留" : corrupted ? "❌ 请求的已发布缓存损坏，无法读取" : "❌ 请求的已发布缓存不存在或该 generation 已清理",
+    const summary = corrupted ? "请求的已发布缓存损坏，无法读取"
+        : ready ? "请求的已发布缓存存在，但本次未能读取"
+        : incompatible ? "请求的已发布缓存使用已退役格式，需要重新fetch建立当前格式缓存，原缓存已保留"
+        : "请求的已发布缓存不存在或该 generation 已清理";
+    const caller = options.callerConversationId ?? conversationId;
+    const targets = caller !== conversationId ? `, conversationIds=${JSON.stringify([conversationId])}` : "";
+    const lines = [
+        `❌ ${summary}`,
         `conversationId=${conversationId} | dataChain=${normalized} | link=${requestedLink}${options.logicalChain ? ` | logicalChain=${options.logicalChain}` : ""}${options.cacheGeneration ? ` | generation=${options.cacheGeneration}` : ""}`,
         available.length ? `可用缓存视图：\n${available.join("\n")}` : "当前没有可用的已发布缓存视图",
-        `恢复调用：conversation_read_original(action="fetch", conversationId=${JSON.stringify(conversationId)}, dataChain=${JSON.stringify(normalized)}, link=${JSON.stringify(requestedLink)}${options.logicalChain ? `, logicalChain=${JSON.stringify(options.logicalChain)}` : ""}, source="auto", background=true)`,
+        `恢复调用：conversation_read_original(action="fetch", conversationId=${JSON.stringify(caller)}${targets}, dataChain=${JSON.stringify(normalized)}, link=${JSON.stringify(requestedLink)}${options.logicalChain ? `, logicalChain=${JSON.stringify(options.logicalChain)}` : ""}, source="auto", background=true)`,
         "fetch 完成后使用返回的实际 link 和 generation 进行 search/read；缓存读取不会自动切换到其他视图。",
-    ].join("\n");
+    ];
+    return { summary, lines, integrityFailure: corrupted || ready };
 }
 
 function localPbToConversationResult(

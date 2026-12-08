@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { fileStamp } from "./file-stamp.js";
+import { registerManagedWorkerProbe, trackManagedWorkerWork } from "./managed-worker-activity.js";
 import {
     BACKGROUND_TASK_RESUME_VERSION,
     hasBackgroundTaskRecoveryHandler,
@@ -381,6 +382,32 @@ const backgroundTaskExecutions = new Map<string, BackgroundTaskExecution>();
 const suspensionTimers = new Map<string, BackgroundTaskSuspensionTimer>();
 const recordSchedulerRecoveryWatches = new Map<string, RecordSchedulerRecoveryWatch>();
 let recordSchedulerRecoveryRescanTail: Promise<void> = Promise.resolve();
+
+registerManagedWorkerProbe("background-queue", () => {
+    const pendingTaskIds = new Set([...recordSchedulerRecoveryWatches.keys(), ...backgroundTaskExecutions.keys()]);
+    let running = 0;
+    let suspended = 0;
+    let nextWakeAtMs: number | null = null;
+    for (const task of tasks.values()) {
+        if (task.status === "running") running++;
+        else if (task.status === "suspended") {
+            suspended++;
+            const wakeAt = Date.parse(task.wakeAt ?? "");
+            if (Number.isFinite(wakeAt)) nextWakeAtMs = Math.min(nextWakeAtMs ?? Infinity, wakeAt);
+        } else continue;
+        pendingTaskIds.add(task.id);
+    }
+    return {
+        counts: {
+            activeBackgroundTasks: Math.max(running, backgroundQueue.activeCount),
+            suspendedTasks: Math.max(suspended, suspensionTimers.size),
+            queuedBackgroundTasks: backgroundQueue.pendingCount,
+            activeRecoveryWatches: recordSchedulerRecoveryWatches.size,
+        },
+        pendingTaskIds: [...pendingTaskIds],
+        nextWakeAtMs,
+    };
+});
 
 export function getBackgroundTaskQueueStatsForTest(): { active: number; pending: number } {
     return { active: backgroundQueue.activeCount, pending: backgroundQueue.pendingCount };
@@ -1062,10 +1089,10 @@ function evictForeignRecordSchedulerProjection(taskId: string, ownerPid: number)
 }
 
 function enqueueRecordSchedulerRecoveryRescan(taskId: string, ownerPid: number): void {
-    const operation = recordSchedulerRecoveryRescanTail.then(async () => {
+    const operation = trackManagedWorkerWork("activeRecoveryWatches", () => recordSchedulerRecoveryRescanTail.then(async () => {
         evictForeignRecordSchedulerProjection(taskId, ownerPid);
         await scanRecordSchedulerTasks();
-    });
+    }));
     recordSchedulerRecoveryRescanTail = operation.then(() => undefined, () => undefined);
     void operation.catch(() => {
         const ledger = readRecordSchedulerLedgerStoreSync(taskId, { expectPublished: true });

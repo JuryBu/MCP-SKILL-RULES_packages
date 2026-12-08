@@ -3,6 +3,8 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DATA_ROOT } from "./store.js";
+import { registerManagedWorkerProbe } from "./managed-worker-activity.js";
+import { ToolBusinessError } from "./tool-business-error.js";
 import {
     cancelBackgroundTask, getBackgroundTask, registerBackgroundTaskRecoveryHandler,
     checkpointBackgroundTaskResumePayload, suspendBackgroundTask,
@@ -22,6 +24,10 @@ interface TaskRecord { version: 1; payload: ProgressiveTaskPayload; attempt: num
 export interface ProgressiveTaskIdentity { ownerId: string; taskId: string; root?: string }
 const running = new Map<string, Promise<string>>();
 const starts = new Map<string, Promise<unknown>>();
+registerManagedWorkerProbe("progressive", () => ({
+    counts: { activeProgressiveTasks: running.size + starts.size },
+    pendingTaskIds: [...running.keys()],
+}));
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "ENOENT";
 
@@ -265,12 +271,16 @@ export async function getProgressiveTaskStatus(identity: ProgressiveTaskIdentity
 
 export async function openProgressiveTaskCache(identity: ProgressiveTaskIdentity, ref?: string) {
     const record = await recordFor(identity);
+    const rangeNotReady = () => new ToolBusinessError(
+        "PROGRESSIVE_RANGE_NOT_READY", "No range is ready yet; poll prepare_status with the same taskId",
+        "请沿原 taskId 查询 prepare_status；范围就绪后再读，不重开任务。", "not_ready",
+    );
     const storedReady = await readyFor(record);
-    if (!storedReady) throw new Error("No range is ready yet; poll prepare_status with the same taskId");
+    if (!storedReady) throw rangeNotReady();
     const currentStatus = storedReady.current ? await (await openReadyGeneration(storedReady.current)).status() : undefined;
     const ready = progressiveWarningView(storedReady, currentStatus?.complete === true && storedReady.fullFetchCache?.sourcePartial !== true);
     const generations = [ready.current, ...ready.previous].filter(item => item !== undefined);
-    if (!generations.length) throw new Error("No range is ready yet; poll prepare_status with the same taskId");
+    if (!generations.length) throw rangeNotReady();
     for (const generation of generations) {
         const cache = await openReadyGeneration(generation);
         if (!ref) return { cache, ready };

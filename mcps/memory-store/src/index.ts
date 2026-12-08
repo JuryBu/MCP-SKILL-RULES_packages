@@ -42,6 +42,8 @@ import {
 import { prepareProviderControlForStartup, providerControlReadinessBarrier } from "./provider-startup-barrier.js";
 import { registerStartupTaskRecoveryHandlers } from "./startup-task-recovery.js";
 import type { RecordSchedulerProductionSessionsHandoff } from "./record-scheduler-production-pump.js";
+import { managedByRust, registerManagedWorkerProbe, trackManagedWorkerWork } from "./managed-worker-activity.js";
+import type { ManagedWorkerToolGate } from "./managed-worker-control.js";
 
 // 工具注册
 import { registerMemoryTools } from "./tools/lazy-register.js";
@@ -213,7 +215,8 @@ const server = new McpServer({
     version: VERSION,
 });
 
-installToolConcurrency(server);
+let managedWorkerGate: ManagedWorkerToolGate | undefined;
+installToolConcurrency(server, managedByRust ? () => managedWorkerGate : undefined);
 
 // 注册所有 13 个工具
 registerMemoryTools(server);
@@ -239,6 +242,10 @@ server.registerResource(
 
 // === stdin 断开检测（含诊断增强）===
 process.stdin.on("end", async () => {
+    if (managedByRust) {
+        await gracefulExit();
+        return;
+    }
     await gracefulExit(
         () => {
             const parentAlive = isParentAlive();
@@ -325,6 +332,7 @@ console.error(`[memory-store] MCP Server v${VERSION} 启动中... (ppid=${proces
     registerStartupTaskRecoveryHandlers();
     let resumeStartup!: () => void;
     const afterConnect = new Promise<void>(resolve => { resumeStartup = resolve; });
+    let providerReady = false;
     const providerStartup = providerControlReadinessBarrier.start(async () => {
         await afterConnect;
         if (isClosing) throw new Error("Provider startup cancelled by shutdown");
@@ -332,15 +340,22 @@ console.error(`[memory-store] MCP Server v${VERSION} 启动中... (ppid=${proces
             console.error("[memory-store] provider control 首次独占初始化完成");
         }
     });
-    void providerStartup.catch(error => {
-        console.error("[memory-store] provider control 启动检查未通过，模型派发保持阻塞:", error);
-    });
+    void providerStartup.then(
+        () => { providerReady = true; },
+        error => { console.error("[memory-store] provider control 启动检查未通过，模型派发保持阻塞:", error); },
+    );
 
     const startupRecovery = recordMutationReadinessBarrier.start(async () => {
         await afterConnect;
         if (isClosing) throw new Error("Record startup cancelled by shutdown");
         const { runBackgroundTaskStartupRecovery } = await import("./background-tasks.js");
         const recoverySummary = await runBackgroundTaskStartupRecovery({ cleanOld: true });
+        if (managedByRust) {
+            const unknownOutcomeTaskIds = recoverySummary.recordScheduler.results
+                .filter(result => result.outcome === "unknown_outcome")
+                .map(result => result.taskId);
+            registerManagedWorkerProbe("startup-recovery", () => ({ unknownOutcomeTaskIds }));
+        }
         console.error(
             `[memory-store] 后台任务恢复扫描完成：generic.scanned=${recoverySummary.generic.scanned}, generic.resumed=${recoverySummary.generic.resumed}, generic.restarted=${recoverySummary.generic.restarted}, generic.error=${recoverySummary.generic.errored}, scheduler.scanned=${recoverySummary.recordScheduler.scanned}, scheduler.rebuilt=${recoverySummary.recordScheduler.rebuilt}, scheduler.repair=${recoverySummary.recordScheduler.repairRequired}, scheduler.unknown=${recoverySummary.recordScheduler.unknownOutcome}; cleanup=${recoverySummary.cleanup?.deletedTaskIds.length ?? 0}`,
         );
@@ -351,17 +366,25 @@ console.error(`[memory-store] MCP Server v${VERSION} 启动中... (ppid=${proces
         console.error("[memory-store] 后台任务恢复扫描异常，Record 写入保持阻塞:", error);
     });
 
+    if (managedByRust) {
+        const { registerManagedWorkerControl } = await import("./managed-worker-control.js");
+        managedWorkerGate = registerManagedWorkerControl(server.server, () => ({
+            providerReady, recordReady: recordMutationReadinessBarrier.snapshot().state === "ready", closing: isClosing,
+        }));
+    }
     const transport = new StdioServerTransport();
     await server.connect(transport);
     setImmediate(resumeStartup);
-    setImmediate(() => {
-        if (!isClosing) void cleanOldTempFiles().catch(error => {
+    void trackManagedWorkerWork("activeMaintenance", async () => {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        if (!isClosing) await cleanOldTempFiles().catch(error => {
             console.error("[memory-store] 临时文件清理失败:", error);
         });
     });
 
     console.error(`[memory-store] MCP Server v${VERSION} 已启动，绑定父 LS PID=${process.ppid}`);
     logStdinEvent(`BOUND to parent LS PID=${process.ppid}`);
+    if (managedByRust) return;
 
     // === 非 LS 环境兜底超时 ===
     const isLS = await isAntigravityLS();
