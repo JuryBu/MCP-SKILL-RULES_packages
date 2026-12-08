@@ -2695,6 +2695,7 @@ test("CatLink v1.7.7 Active Apollo stream guard blocks warmup/cancel/idle kill, 
   let stopApolloCalls = 0;
   let writtenImageBuf = null;
   let osClipWrites = 0;
+  let osClipSeqNum = 1;
 
   const fakeCoreBridge = {
     getCachedBoardMembers: () => [
@@ -2740,22 +2741,25 @@ test("CatLink v1.7.7 Active Apollo stream guard blocks warmup/cancel/idle kill, 
               kind: "image",
               mime: "image/png",
               text: "",
-              imageBuf: writtenImageBuf,
-              bytes: writtenImageBuf.length,
-              sha256: crypto.createHash("sha256").update(writtenImageBuf).digest("hex"),
+              // Simulate Windows GDI+ PNG re-encoding changing bytes while GetClipboardSequenceNumber() stays unchanged!
+              imageBuf: Buffer.concat([writtenImageBuf, Buffer.from([0x00, 0x00, 0x00, 0x00])]),
+              bytes: writtenImageBuf.length + 4,
+              sha256: crypto.createHash("sha256").update(Buffer.concat([writtenImageBuf, Buffer.from([0x00, 0x00, 0x00, 0x00])])).digest("hex"),
               width: 1,
               height: 1,
-              seqNum: 42,
+              seqNum: osClipSeqNum,
             }
           : { kind: "empty", mime: "text/plain", text: "", imageBuf: null, bytes: 0, sha256: crypto.createHash("sha256").update("").digest("hex"), width: null, height: null, seqNum: 1 },
       writeClipboardText: async () => {
         osClipWrites += 1;
-        return { seqNum: 41 };
+        osClipSeqNum = 41;
+        return { seqNum: osClipSeqNum };
       },
       writeClipboardImage: async (buf) => {
         osClipWrites += 1;
         writtenImageBuf = Buffer.from(buf);
-        return { seqNum: 42, width: 1, height: 1 };
+        osClipSeqNum = 42;
+        return { seqNum: osClipSeqNum, width: 1, height: 1 };
       },
     },
   });
@@ -2837,6 +2841,8 @@ test("CatLink v1.7.7 Active Apollo stream guard blocks warmup/cancel/idle kill, 
 
     const getMeta = await (await fetch(`${base}/api/v1/remote/clipboard?include_image=1`, { headers })).json();
     assert.equal(getMeta.data.kind, "image");
+    assert.equal(getMeta.data.seq, postBinJson.data.seq, "GET polling with unchanged Win32 seqNum must NOT echo GDI+ re-encoded image");
+    assert.equal(getMeta.data.origin_device_id, "dev_training", "Origin must remain dev_training on GDI+ re-encode echo");
     assert.equal(getMeta.data.image_b64, samplePng.toString("base64"));
 
     const getBin = await fetch(`${base}/api/v1/remote/clipboard/image`, {
@@ -2851,6 +2857,13 @@ test("CatLink v1.7.7 Active Apollo stream guard blocks warmup/cancel/idle kill, 
       headers: { Authorization: `Bearer ${AUTH_TOKEN}`, "If-None-Match": getBin.headers.get("etag") },
     });
     assert.equal(get304.status, 304);
+
+    // Simulate genuine local user screenshot (Win32 seqNum increments to 43) -> GET immediately captures new origin!
+    osClipSeqNum = 43;
+    const getNewShot = await (await fetch(`${base}/api/v1/remote/clipboard`, { headers })).json();
+    assert.equal(getNewShot.data.kind, "image");
+    assert.equal(getNewShot.data.origin_device_id, "dev_development");
+    assert.equal(getNewShot.data.seq, postBinJson.data.seq + 1);
 
     // 3. Peer Bridge inbound image clipboard notification forwards to local WS WITHOUT mutating idle OS clipboard!
     const osWritesBefore = osClipWrites;

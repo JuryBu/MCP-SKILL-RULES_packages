@@ -1817,34 +1817,41 @@ export class CatLinkRemoteControl {
       if (typeof this.#hostAdapter?.readClipboardSnapshot === "function") {
         const snap = await this.#hostAdapter.readClipboardSnapshot();
         if (!this.#closed && this.#clipboardWritingCount === 0 && readGen === this.#clipboardWriteGen && snap) {
-          if (snap.kind === "image" && Buffer.isBuffer(snap.imageBuf) && snap.imageBuf.length > 0) {
-            const digest = snap.sha256 || crypto.createHash("sha256").update(snap.imageBuf).digest("hex");
-            if (this.#clipboardKind !== "image" || digest !== this.#clipboardSha256 || this.#clipboardUpdatedAtMs === 0) {
-              this.#clipboardKind = "image";
-              this.#clipboardMime = normalizeClipboardImageMime(snap.mime || "image/png");
-              this.#clipboardText = "";
-              this.#clipboardImageBuf = snap.imageBuf;
-              this.#clipboardImageWidth = snap.width ?? null;
-              this.#clipboardImageHeight = snap.height ?? null;
-              this.#clipboardSha256 = digest;
-              this.#clipboardSeq += 1;
-              this.#clipboardOrigin = this.#deviceId;
-              this.#clipboardUpdatedAtMs = Date.now();
-            }
-          } else {
-            const text = truncateUtf8Bytes(String(snap.text ?? ""), MAX_REMOTE_CLIPBOARD_BYTES);
-            const digest = sha256Hex(text);
-            if (this.#clipboardKind === "image" || digest !== this.#clipboardSha256 || this.#clipboardUpdatedAtMs === 0) {
-              this.#clipboardKind = text.length > 0 ? "text" : "empty";
-              this.#clipboardMime = "text/plain";
-              this.#clipboardText = text;
-              this.#clipboardImageBuf = null;
-              this.#clipboardImageWidth = null;
-              this.#clipboardImageHeight = null;
-              this.#clipboardSha256 = digest;
-              this.#clipboardSeq += 1;
-              this.#clipboardOrigin = this.#deviceId;
-              this.#clipboardUpdatedAtMs = Date.now();
+          const isOwnEcho =
+            Number(snap.seqNum) > 0 &&
+            this.#lastWrittenClipSeqNum > 0 &&
+            Number(snap.seqNum) === this.#lastWrittenClipSeqNum &&
+            this.#clipboardUpdatedAtMs > 0;
+          if (!isOwnEcho) {
+            if (snap.kind === "image" && Buffer.isBuffer(snap.imageBuf) && snap.imageBuf.length > 0) {
+              const digest = snap.sha256 || crypto.createHash("sha256").update(snap.imageBuf).digest("hex");
+              if (this.#clipboardKind !== "image" || digest !== this.#clipboardSha256 || this.#clipboardUpdatedAtMs === 0) {
+                this.#clipboardKind = "image";
+                this.#clipboardMime = normalizeClipboardImageMime(snap.mime || "image/png");
+                this.#clipboardText = "";
+                this.#clipboardImageBuf = snap.imageBuf;
+                this.#clipboardImageWidth = snap.width ?? null;
+                this.#clipboardImageHeight = snap.height ?? null;
+                this.#clipboardSha256 = digest;
+                this.#clipboardSeq += 1;
+                this.#clipboardOrigin = this.#deviceId;
+                this.#clipboardUpdatedAtMs = Date.now();
+              }
+            } else {
+              const text = truncateUtf8Bytes(String(snap.text ?? ""), MAX_REMOTE_CLIPBOARD_BYTES);
+              const digest = sha256Hex(text);
+              if (this.#clipboardKind === "image" || digest !== this.#clipboardSha256 || this.#clipboardUpdatedAtMs === 0) {
+                this.#clipboardKind = text.length > 0 ? "text" : "empty";
+                this.#clipboardMime = "text/plain";
+                this.#clipboardText = text;
+                this.#clipboardImageBuf = null;
+                this.#clipboardImageWidth = null;
+                this.#clipboardImageHeight = null;
+                this.#clipboardSha256 = digest;
+                this.#clipboardSeq += 1;
+                this.#clipboardOrigin = this.#deviceId;
+                this.#clipboardUpdatedAtMs = Date.now();
+              }
             }
           }
         }
