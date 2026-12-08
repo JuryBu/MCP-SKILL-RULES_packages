@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { setImmediate as nextTurn } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CoreError } from "../src/contracts.mjs";
@@ -1561,4 +1564,113 @@ test("P2-2: InMemoryRelayBus isolates per-route event retention and bounds group
     })),
     err => err instanceof RelayError && err.code === "relay_dedupe_conflict",
   );
+});
+
+/* ============================================================================
+ * 10. Default Stdio Single Shared Subprocess & Idle Auto-Reclaim
+ * ========================================================================== */
+
+test("Phase 0: default stdio shares one subprocess across relay/bundle lanes, auto-reclaims on idle, and seamlessly reconnects for peer fallback poll", async context => {
+  const workDir = await mkdtemp(join(tmpdir(), "napcat-relay-stdio-share-"));
+  context.after(() => rm(workDir, { recursive: true, force: true }));
+
+  const spawnLogPath = join(workDir, "spawns.log");
+  const fakeServerPath = join(workDir, "fake-napcat-mcp.mjs");
+  const fakeServerCode = [
+    'import { appendFileSync } from "node:fs";',
+    'import { createInterface } from "node:readline";',
+    'const logPath = process.env.FAKE_SPAWN_LOG;',
+    'const tag = process.env.FAKE_TAG || "default";',
+    'if (logPath) appendFileSync(logPath, `${tag}:${process.pid}\\n`, "utf8");',
+    'const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });',
+    'rl.on("line", line => {',
+    '  if (!line.trim()) return;',
+    '  let msg; try { msg = JSON.parse(line); } catch { return; }',
+    '  if (msg.method === "initialize") {',
+    '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: msg.params?.protocolVersion || "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "fake-napcat", version: "1.0.0" } } }) + "\\n");',
+    '    return;',
+    '  }',
+    '  if (msg.method === "notifications/initialized") return;',
+    '  if (msg.method === "tools/call") {',
+    '    const name = msg.params?.name;',
+    '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { structuredContent: { ok: true, tool: name, pid: process.pid, tag, ingested_count: name === "napcat_relay_poll" ? 1 : 0, events: name === "napcat_file_bundle_poll" ? [{ id: "b1" }] : [] } } }) + "\\n");',
+    '  }',
+    '});',
+  ].join("\n");
+  await writeFile(fakeServerPath, fakeServerCode, "utf8");
+
+  // Validate stdioIdleCloseMs bounds
+  for (const badIdle of [-1, 10, 49, 3_600_001, 1.5, "100", null]) {
+    assert.throws(
+      () => new NapcatRelayTransport({ stdioCommand: process.execPath, stdioArgs: [fakeServerPath], stdioIdleCloseMs: badIdle }),
+      err => err instanceof CoreError && err.code === "invalid_config",
+    );
+  }
+
+  // 1) Default stdio shares a single subprocess across machine_relay and machine_bundle lanes
+  const transport = new NapcatRelayTransport({
+    stdioCommand: process.execPath,
+    stdioArgs: [fakeServerPath],
+    stdioEnv: { FAKE_SPAWN_LOG: spawnLogPath, FAKE_TAG: "shared" },
+    stdioStderr: "ignore",
+    stdioIdleCloseMs: 180,
+  });
+  context.after(() => transport.close());
+
+  const [statusRes, bundleRes] = await Promise.all([
+    transport.status(),
+    transport.pollBundles({ cursor: null, limit: 5 }),
+  ]);
+  assert.equal(statusRes.ok, true);
+  assert.equal(bundleRes.ok, true);
+  assert.equal(statusRes.pid, bundleRes.pid, "relay and bundle lanes must share the exact same stdio subprocess");
+  assert.equal(transport.getActiveHandleCounts().connections, 1);
+
+  const firstPid = statusRes.pid;
+  const spawnsAfterFirst = (await readFile(spawnLogPath, "utf8")).trim().split(/\r?\n/u);
+  assert.equal(spawnsAfterFirst.length, 1);
+
+  // 2) Wait past stdioIdleCloseMs -> subprocess auto-reclaims cleanly
+  await delay(420);
+  const idleCounts = transport.getActiveHandleCounts();
+  assert.equal(idleCounts.connections, 0, "idle default stdio subprocess must be reclaimed");
+  assert.equal(idleCounts.timers, 0, "idle timer must clean up without leaking");
+
+  // 3) Simulate peer unilateral fallback to QQ -> poll() and pollBundles() transparently reconnect
+  const pollRes = await transport.poll();
+  assert.equal(pollRes.ok, true);
+  assert.equal(pollRes.ingested_count, 1);
+  assert.notEqual(pollRes.pid, firstPid, "post-reclaim call must spawn a fresh subprocess");
+  const bundleAfter = await transport.pollBundles({ cursor: null, limit: 5 });
+  assert.equal(bundleAfter.ok, true);
+  assert.equal(bundleAfter.pid, pollRes.pid, "reconnected relay and bundle calls still share one subprocess");
+
+  const spawnsAfterReconnect = (await readFile(spawnLogPath, "utf8")).trim().split(/\r?\n/u);
+  assert.equal(spawnsAfterReconnect.length, 2);
+
+  await transport.close();
+  assert.deepEqual(transport.getActiveHandleCounts(), { timers: 0, controllers: 0, connections: 0, closing: 0 });
+
+  // 4) Explicit bundleStdioCommand keeps two independent subprocesses, and stdioIdleCloseMs: 0 disables auto-reclaim
+  const separateLogPath = join(workDir, "separate.log");
+  const separateTransport = new NapcatRelayTransport({
+    stdioCommand: process.execPath,
+    stdioArgs: [fakeServerPath],
+    stdioEnv: { FAKE_SPAWN_LOG: separateLogPath, FAKE_TAG: "relay-only" },
+    bundleStdioCommand: process.execPath,
+    bundleStdioArgs: [fakeServerPath],
+    bundleStdioEnv: { FAKE_SPAWN_LOG: separateLogPath, FAKE_TAG: "bundle-only" },
+    stdioIdleCloseMs: 0,
+  });
+  context.after(() => separateTransport.close());
+
+  const r1 = await separateTransport.status();
+  const b1 = await separateTransport.pollBundles({ cursor: null, limit: 5 });
+  assert.equal(r1.tag, "relay-only");
+  assert.equal(b1.tag, "bundle-only");
+  assert.notEqual(r1.pid, b1.pid);
+  assert.equal(separateTransport.getActiveHandleCounts().connections, 2);
+  await delay(120);
+  assert.equal(separateTransport.getActiveHandleCounts().connections, 2, "stdioIdleCloseMs: 0 must not auto-reclaim");
+  await separateTransport.close();
 });

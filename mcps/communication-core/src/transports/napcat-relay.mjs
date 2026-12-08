@@ -8,8 +8,12 @@ import { CoreError, stableStringify } from "../contracts.mjs";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_BUNDLE_TIMEOUT_MS = 30_000;
+const DEFAULT_STDIO_IDLE_CLOSE_MS = 30_000;
+const MIN_STDIO_IDLE_CLOSE_MS = 50;
+const MAX_STDIO_IDLE_CLOSE_MS = 3_600_000;
 const MIN_TIMEOUT_MS = 100;
 const MAX_TIMEOUT_MS = 120_000;
+const SHARED_STDIO_LANE = "shared_stdio";
 const DEFAULT_MAX_FRAME_CHARS = 1800;
 const MAX_CONFIGURABLE_FRAME_CHARS = 1900;
 const DEFAULT_RATE_LIMIT_PER_MINUTE = 30;
@@ -326,6 +330,15 @@ function validateTimeoutMs(value, fallback, name) {
   return value;
 }
 
+function validateStdioIdleCloseMs(value) {
+  if (value === undefined) return DEFAULT_STDIO_IDLE_CLOSE_MS;
+  if (value === 0) return 0;
+  if (!Number.isSafeInteger(value) || value < MIN_STDIO_IDLE_CLOSE_MS || value > MAX_STDIO_IDLE_CLOSE_MS) {
+    throw invalidConfig(`stdioIdleCloseMs 必须是 0 或 ${MIN_STDIO_IDLE_CLOSE_MS}..${MAX_STDIO_IDLE_CLOSE_MS} 毫秒的安全整数`);
+  }
+  return value;
+}
+
 function brokerSessionMissing(error) {
   const prefix = "Streamable HTTP error: Error POSTing to endpoint: ";
   if (!(error instanceof StreamableHTTPError) || error.code !== 404 || !error.message.startsWith(prefix)) {
@@ -514,6 +527,7 @@ function validateLaneConfig(spec, fallbackConversationId) {
     conversationId,
     stdio,
     transportFactory: spec.transportFactory ?? null,
+    hasCustomClientFactory: hasClientFactory,
     clientFactory: spec.clientFactory ?? (lane => new Client({ name: `communication-core-${lane}`, version: "0.1.0" })),
   });
 }
@@ -540,6 +554,7 @@ const TRANSPORT_OPTION_KEYS = [
   "bundleClientFactory",
   "timeoutMs",
   "bundleTimeoutMs",
+  "stdioIdleCloseMs",
 ];
 
 export class NapcatRelayTransport {
@@ -548,6 +563,7 @@ export class NapcatRelayTransport {
   #bundleEnabled;
   #timeoutMs;
   #bundleTimeoutMs;
+  #stdioIdleCloseMs;
   #lanes = new Map();
   #closing = new Set();
   #activeTimers = new Set();
@@ -563,6 +579,7 @@ export class NapcatRelayTransport {
     this.#bundleEnabled = config.bundleEnabled !== false;
     this.#timeoutMs = validateTimeoutMs(config.timeoutMs, DEFAULT_TIMEOUT_MS, "timeoutMs");
     this.#bundleTimeoutMs = validateTimeoutMs(config.bundleTimeoutMs, DEFAULT_BUNDLE_TIMEOUT_MS, "bundleTimeoutMs");
+    this.#stdioIdleCloseMs = validateStdioIdleCloseMs(config.stdioIdleCloseMs);
 
     this.#relayConfig = validateLaneConfig({
       baseUrl: config.baseUrl,
@@ -627,6 +644,48 @@ export class NapcatRelayTransport {
     return lane === MACHINE_BUNDLE_LANE ? this.#bundleConfig : this.#relayConfig;
   }
 
+  #sharesDefaultStdioConnection() {
+    return this.#relayConfig === this.#bundleConfig
+      && this.#relayConfig.mode === "stdio"
+      && Boolean(this.#relayConfig.stdio)
+      && !this.#relayConfig.transportFactory
+      && !this.#relayConfig.hasCustomClientFactory;
+  }
+
+  #connectionKey(lane) {
+    if (this.#sharesDefaultStdioConnection()
+      && (lane === MACHINE_RELAY_LANE || lane === MACHINE_BUNDLE_LANE)) {
+      return SHARED_STDIO_LANE;
+    }
+    return lane;
+  }
+
+  #clearIdleTimer(connection) {
+    if (!connection?.idleTimer) return;
+    clearTimeout(connection.idleTimer);
+    this.#activeTimers.delete(connection.idleTimer);
+    connection.idleTimer = null;
+  }
+
+  #scheduleIdleClose(connection) {
+    if (!connection || connection.closed || this.#closed || !connection.autoIdleClose || this.#stdioIdleCloseMs <= 0) {
+      return;
+    }
+    this.#clearIdleTimer(connection);
+    const idleTimer = setTimeout(() => {
+      this.#activeTimers.delete(idleTimer);
+      if (connection.idleTimer === idleTimer) {
+        connection.idleTimer = null;
+      }
+      if (!this.#closed && !connection.closed && connection.inflightCount === 0) {
+        this.#disconnect(connection);
+      }
+    }, this.#stdioIdleCloseMs);
+    idleTimer.unref?.();
+    connection.idleTimer = idleTimer;
+    this.#activeTimers.add(idleTimer);
+  }
+
   #createWireTransport(lane, laneConfig) {
     if (laneConfig.transportFactory) {
       const custom = laneConfig.transportFactory(lane);
@@ -664,8 +723,9 @@ export class NapcatRelayTransport {
   #disconnect(connection) {
     if (!connection || connection.closed) return;
     connection.closed = true;
-    if (this.#lanes.get(connection.lane) === connection) {
-      this.#lanes.delete(connection.lane);
+    this.#clearIdleTimer(connection);
+    if (this.#lanes.get(connection.slotKey) === connection) {
+      this.#lanes.delete(connection.slotKey);
     }
     const closing = (async () => {
       if (connection.client && typeof connection.client.close === "function") {
@@ -686,15 +746,22 @@ export class NapcatRelayTransport {
     void closing.then(() => this.#closing.delete(closing));
   }
 
-  #connect(lane) {
+  #connect(slotKey, lane) {
     const laneConfig = this.#configForLane(lane);
-    const client = laneConfig.clientFactory(lane);
+    const clientLane = slotKey === SHARED_STDIO_LANE ? SHARED_STDIO_LANE : lane;
+    const client = laneConfig.clientFactory(clientLane);
     if (!client || typeof client.connect !== "function" || typeof client.callTool !== "function"
       || typeof client.close !== "function") {
       throw transportUnconfirmed(false, lane);
     }
     const transport = this.#createWireTransport(lane, laneConfig);
-    const connectTimeoutMs = lane === MACHINE_BUNDLE_LANE ? this.#bundleTimeoutMs : this.#timeoutMs;
+    const autoIdleClose = laneConfig.mode === "stdio"
+      && Boolean(laneConfig.stdio)
+      && !laneConfig.transportFactory
+      && !laneConfig.hasCustomClientFactory;
+    const connectTimeoutMs = slotKey === SHARED_STDIO_LANE
+      ? Math.max(this.#timeoutMs, this.#bundleTimeoutMs)
+      : (lane === MACHINE_BUNDLE_LANE ? this.#bundleTimeoutMs : this.#timeoutMs);
     const connectDeadline = new AbortController();
     this.#activeControllers.add(connectDeadline);
     const connectTimer = setTimeout(() => connectDeadline.abort(), connectTimeoutMs);
@@ -714,12 +781,15 @@ export class NapcatRelayTransport {
       client,
       transport,
       lane,
+      slotKey,
       mode: laneConfig.mode,
+      autoIdleClose,
+      idleTimer: null,
       closed: false,
       sessionMissing: false,
       inflightCount: 0,
     };
-    this.#lanes.set(lane, connection);
+    this.#lanes.set(slotKey, connection);
     connection.ready = Promise.resolve().then(() => {
       if (connection.closed || this.#closed || connectSignal.aborted) {
         throw transportUnconfirmed(false, lane);
@@ -798,10 +868,13 @@ export class NapcatRelayTransport {
     });
     interrupted.catch(() => {});
 
+    const slotKey = this.#connectionKey(lane);
+
     try {
       for (let attempt = 0; ; attempt += 1) {
         let structuredFailure = null;
-        const connection = this.#lanes.get(lane) ?? this.#connect(lane);
+        const connection = this.#lanes.get(slotKey) ?? this.#connect(slotKey, lane);
+        this.#clearIdleTimer(connection);
         connection.inflightCount += 1;
         activeConnection = connection;
         try {
@@ -865,6 +938,10 @@ export class NapcatRelayTransport {
           connection.inflightCount = Math.max(0, connection.inflightCount - 1);
           if (activeConnection === connection) {
             activeConnection = null;
+          }
+          if (!this.#closed && !connection.closed && connection.inflightCount === 0
+            && connection.autoIdleClose && this.#stdioIdleCloseMs > 0) {
+            this.#scheduleIdleClose(connection);
           }
         }
       }
