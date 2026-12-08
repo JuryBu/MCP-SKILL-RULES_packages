@@ -308,11 +308,25 @@ function Get-NodeEntryScript {
 function Get-BrokerProcessIdentity {
     param([int]$ProcessId)
     $Process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
-    if (-not $Process -or $Process.ProcessName -ne "node") { return $null }
+    if (-not $Process) { return $null }
     $CimProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
     if (-not $CimProcess) { return $null }
+    if ($Process.ProcessName -eq "codex-mcp-broker") {
+        $exePath = [string]$CimProcess.ExecutablePath
+        if (-not [string]::IsNullOrWhiteSpace($exePath) -and [System.IO.Path]::IsPathRooted($exePath)) {
+            return [pscustomobject]@{
+                pid = $ProcessId
+                engine = "rust"
+                entryScript = [System.IO.Path]::GetFullPath($exePath)
+                commandLine = [string]$CimProcess.CommandLine
+            }
+        }
+        return $null
+    }
+    if ($Process.ProcessName -ne "node") { return $null }
     [pscustomobject]@{
         pid = $ProcessId
+        engine = "node"
         entryScript = Get-NodeEntryScript -CommandLine ([string]$CimProcess.CommandLine)
         commandLine = [string]$CimProcess.CommandLine
     }
@@ -329,11 +343,14 @@ function Assert-BrokerHealthIdentity {
     }
     $Identity = Get-BrokerProcessIdentity -ProcessId ([int]$Health.pid)
     if (-not $Identity -or -not $Identity.entryScript) {
-        throw "$Stage broker health PID $($Health.pid) is not a readable Node broker process."
+        throw "$Stage broker health PID $($Health.pid) is not a readable Node or Rust broker process."
     }
     $ExpectedPath = [System.IO.Path]::GetFullPath($ExpectedBrokerPath)
-    if (-not $Identity.entryScript.Equals($ExpectedPath, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "$Stage broker health belongs to a different script. expected=$ExpectedPath actual=$($Identity.entryScript) pid=$($Identity.pid)"
+    $ExpectedRustExe = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $ExpectedPath) "codex-mcp-broker.exe"))
+    $matchesNode = $Identity.entryScript.Equals($ExpectedPath, [System.StringComparison]::OrdinalIgnoreCase)
+    $matchesRust = $Identity.entryScript.Equals($ExpectedRustExe, [System.StringComparison]::OrdinalIgnoreCase)
+    if (-not $matchesNode -and -not $matchesRust) {
+        throw "$Stage broker health belongs to a different broker binary/script. expected=$ExpectedPath or $ExpectedRustExe actual=$($Identity.entryScript) pid=$($Identity.pid)"
     }
     return $Identity
 }
@@ -354,7 +371,12 @@ function Wait-BrokerProcessExit {
 function Stop-TargetBrokerProcesses {
     param([string]$ExpectedBrokerPath)
     $ExpectedPath = [System.IO.Path]::GetFullPath($ExpectedBrokerPath)
-    $Targets = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object {
+    $ExpectedRustExe = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $ExpectedPath) "codex-mcp-broker.exe"))
+    $Targets = @()
+    $Targets += @(Get-CimInstance Win32_Process -Filter "Name = 'codex-mcp-broker.exe'" -ErrorAction SilentlyContinue | Where-Object {
+        $_.ExecutablePath -and ([System.IO.Path]::GetFullPath([string]$_.ExecutablePath)).Equals($ExpectedRustExe, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+    $Targets += @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object {
         $EntryScript = Get-NodeEntryScript -CommandLine ([string]$_.CommandLine)
         $EntryScript -and $EntryScript.Equals($ExpectedPath, [System.StringComparison]::OrdinalIgnoreCase)
     })
@@ -675,14 +697,19 @@ try {
     }
     $CandidateStartOutput | ForEach-Object { Write-Host $_ }
     foreach ($Line in $CandidateStartOutput) {
-        if ($Line -match 'Codex MCP broker (?:started|already running): PID (\d+)') {
+        if ($Line -match 'Codex MCP broker (?:started|already running)(?: \((?:rust|node)\))?: PID (\d+)') {
             $CandidateProcessId = [int]$Matches[1]
             break
         }
     }
     if (-not $CandidateProcessId) {
         $ExpectedCandidatePath = [System.IO.Path]::GetFullPath($InstalledBrokerPath)
-        $CandidateProcesses = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object {
+        $ExpectedCandidateRust = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $ExpectedCandidatePath) "codex-mcp-broker.exe"))
+        $CandidateProcesses = @()
+        $CandidateProcesses += @(Get-CimInstance Win32_Process -Filter "Name = 'codex-mcp-broker.exe'" -ErrorAction SilentlyContinue | Where-Object {
+            $_.ExecutablePath -and ([System.IO.Path]::GetFullPath([string]$_.ExecutablePath)).Equals($ExpectedCandidateRust, [System.StringComparison]::OrdinalIgnoreCase)
+        })
+        $CandidateProcesses += @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue | Where-Object {
             $EntryScript = Get-NodeEntryScript -CommandLine ([string]$_.CommandLine)
             $EntryScript -and $EntryScript.Equals($ExpectedCandidatePath, [System.StringComparison]::OrdinalIgnoreCase)
         })
