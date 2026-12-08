@@ -902,7 +902,7 @@ if (-not $written) { exit 2 }
    * Calls Win32 GetClipboardSequenceNumber() in-process (~0% CPU, zero repeated CLR cold-starts).
    * When `multimodal: true`, emits `{ kind, text, imageBuf, mime, width, height, sha256, seqNum }`.
    */
-  startClipboardWatcher(onTextChange, { pollMs = 600, multimodal = false } = {}) {
+  startClipboardWatcher(onTextChange, { pollMs = 600, multimodal = false, onExit = null } = {}) {
     if (process.platform !== "win32" || this.#closed || typeof onTextChange !== "function") {
       return null;
     }
@@ -922,7 +922,12 @@ if (-not $written) { exit 2 }
       if (!handle) return null;
       this.#clipWatcherChild = handle.child;
       handle.child.once("exit", () => {
-        if (this.#clipWatcherChild === handle.child) this.#clipWatcherChild = null;
+        if (this.#clipWatcherChild === handle.child) {
+          this.#clipWatcherChild = null;
+          if (typeof onExit === "function") {
+            try { onExit(); } catch {}
+          }
+        }
       });
       return () => {
         if (this.#clipWatcherChild === handle.child) this.#clipWatcherChild = null;
@@ -980,7 +985,12 @@ while ($true) {
     child.on("error", () => {});
     child.once("exit", () => {
       rl.close();
-      if (this.#clipWatcherChild === child) this.#clipWatcherChild = null;
+      if (this.#clipWatcherChild === child) {
+        this.#clipWatcherChild = null;
+        if (typeof onExit === "function") {
+          try { onExit(); } catch {}
+        }
+      }
     });
     return () => {
       rl.close();

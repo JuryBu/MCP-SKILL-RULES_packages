@@ -2696,6 +2696,8 @@ test("CatLink v1.7.7 Active Apollo stream guard blocks warmup/cancel/idle kill, 
   let writtenImageBuf = null;
   let osClipWrites = 0;
   let osClipSeqNum = 1;
+  let readSnapshotCalls = 0;
+  let watcherOnExit = null;
 
   const fakeCoreBridge = {
     getCachedBoardMembers: () => [
@@ -2727,6 +2729,8 @@ test("CatLink v1.7.7 Active Apollo stream guard blocks warmup/cancel/idle kill, 
         sudovda_installed: true,
       }),
       getApolloStatus: async () => ({ installed: true, running: true, http_ready: true, web_ready: true, ports: null }),
+      apolloPorts: { https: 47984, http: 47989, rtsp: 48010, video_udp: 47998, control_udp: 47999, audio_udp: 48000 },
+      isClientPaired: async () => true,
       getWallpaperThumbnail: async () => null,
       getLanIps: () => ["10.200.0.10"],
       ensureApolloRunning: async () => ({ installed: true, running: true, http_ready: true, web_ready: true }),
@@ -2735,8 +2739,9 @@ test("CatLink v1.7.7 Active Apollo stream guard blocks warmup/cancel/idle kill, 
         return { stopped: true };
       },
       readClipboardText: async () => "",
-      readClipboardSnapshot: async () =>
-        writtenImageBuf
+      readClipboardSnapshot: async () => {
+        readSnapshotCalls += 1;
+        return writtenImageBuf
           ? {
               kind: "image",
               mime: "image/png",
@@ -2749,7 +2754,14 @@ test("CatLink v1.7.7 Active Apollo stream guard blocks warmup/cancel/idle kill, 
               height: 1,
               seqNum: osClipSeqNum,
             }
-          : { kind: "empty", mime: "text/plain", text: "", imageBuf: null, bytes: 0, sha256: crypto.createHash("sha256").update("").digest("hex"), width: null, height: null, seqNum: 1 },
+          : { kind: "empty", mime: "text/plain", text: "", imageBuf: null, bytes: 0, sha256: crypto.createHash("sha256").update("").digest("hex"), width: null, height: null, seqNum: 1 };
+      },
+      startClipboardWatcher: (_cb, opts = {}) => {
+        watcherOnExit = typeof opts.onExit === "function" ? opts.onExit : null;
+        return () => {
+          watcherOnExit = null;
+        };
+      },
       writeClipboardText: async () => {
         osClipWrites += 1;
         osClipSeqNum = 41;
@@ -2864,6 +2876,35 @@ test("CatLink v1.7.7 Active Apollo stream guard blocks warmup/cancel/idle kill, 
     assert.equal(getNewShot.data.kind, "image");
     assert.equal(getNewShot.data.origin_device_id, "dev_development");
     assert.equal(getNewShot.data.seq, postBinJson.data.seq + 1);
+
+    // 2b. Watcher fast-path: active session with watcher + seeded baseline MUST serve GET /clipboard from memory (0 OS spawns) unless ?refresh=1 or watcher exits!
+    const prepRes = await (
+      await fetch(`${base}/api/v1/remote/session/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ client_name: "CatLink-Desktop" }),
+      })
+    ).json();
+    assert.equal(prepRes.ok, true);
+    await new Promise((r) => setTimeout(r, 40));
+    const readsBeforeFastPath = readSnapshotCalls;
+    const fastClip = await (await fetch(`${base}/api/v1/remote/clipboard`, { headers })).json();
+    assert.equal(fastClip.ok, true);
+    assert.equal(readSnapshotCalls, readsBeforeFastPath, "Active watcher GET /clipboard MUST serve memory cache with 0 PowerShell spawns!");
+    const forcedClip = await (await fetch(`${base}/api/v1/remote/clipboard?refresh=1`, { headers })).json();
+    assert.equal(forcedClip.ok, true);
+    assert.equal(readSnapshotCalls, readsBeforeFastPath + 1, "GET /clipboard?refresh=1 MUST bypass cache and read OS clipboard");
+    // Simulate unexpected watcher child exit -> automatically falls back to live OS read!
+    assert.equal(typeof watcherOnExit, "function");
+    watcherOnExit();
+    const fallbackClip = await (await fetch(`${base}/api/v1/remote/clipboard`, { headers })).json();
+    assert.equal(fallbackClip.ok, true);
+    assert.equal(readSnapshotCalls, readsBeforeFastPath + 2, "Unexpected watcher exit MUST gracefully fall back to live OS read");
+    await fetch(`${base}/api/v1/remote/session/stop`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ session_id: prepRes.data.session_id, immediate: true }),
+    });
 
     // 3. Peer Bridge inbound image clipboard notification forwards to local WS WITHOUT mutating idle OS clipboard!
     const osWritesBefore = osClipWrites;
