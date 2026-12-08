@@ -1675,6 +1675,31 @@ test("CatLink v1.7.3: POST /api/v1/remote/pair (validation, auto-wake + idle rec
   let apolloServer = null;
   let apolloPort = 0;
   let receivedPins = [];
+  let clientUpdates = [];
+  let mockClients = [
+    {
+      uuid: "11111111-1111-1111-1111-111111111111",
+      name: "CatLink-NX729J",
+      display_mode: "",
+      allow_client_commands: true,
+      enable_legacy_ordering: true,
+      always_use_virtual_display: false,
+      perm: 119480064,
+      do: [],
+      undo: [],
+    },
+    {
+      uuid: "22222222-2222-2222-2222-222222222222",
+      name: "Other-Guest-Client",
+      display_mode: "",
+      allow_client_commands: false,
+      enable_legacy_ordering: false,
+      always_use_virtual_display: false,
+      perm: 50331648,
+      do: [],
+      undo: [],
+    },
+  ];
   let svcState = "STOPPED";
   let svcStartCalls = 0;
   let svcStopCalls = 0;
@@ -1694,8 +1719,38 @@ test("CatLink v1.7.3: POST /api/v1/remote/pair (validation, auto-wake + idle rec
         if (req.url === "/api/pin") {
           receivedPins.push(body);
           const ok = body.pin === "4321";
+          if (ok && !mockClients.some((c) => c.name === body.name)) {
+            // Simulate real Apollo v0.4.6 behavior: 2nd+ paired client gets restricted _default = 50331648!
+            mockClients.push({
+              uuid: "33333333-3333-3333-3333-333333333333",
+              name: body.name,
+              display_mode: "1920x1080x60",
+              allow_client_commands: true,
+              enable_legacy_ordering: true,
+              always_use_virtual_display: false,
+              perm: 50331648,
+              do: [{ cmd: "echo hi", elevated: false }],
+              undo: [{ cmd: "echo bye", elevated: false }],
+            });
+          }
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ status: ok, message: ok ? "paired" : "pin_rejected" }));
+          return;
+        }
+        if (req.url === "/api/clients/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: true, named_certs: mockClients }));
+          return;
+        }
+        if (req.url === "/api/clients/update") {
+          clientUpdates.push(body);
+          const target = mockClients.find((c) => c.uuid === body.uuid);
+          if (target) {
+            target.perm = body.perm;
+            target.display_mode = body.display_mode;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: true }));
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -1827,6 +1882,39 @@ test("CatLink v1.7.3: POST /api/v1/remote/pair (validation, auto-wake + idle rec
     assert.equal(okPairJson.data.auto_paired, true);
     assert.equal(svcStartCalls, 1, "POST /remote/pair must wake Apollo via Windows Service");
     assert.deepEqual(receivedPins[0], { pin: "4321", name: "CatLink-Desktop-Win" });
+
+    // C2. v1.7.4 P0 regression: newly paired 2nd CatLink client MUST be promoted from 50331648 -> 119480064
+    //     while preserving all fields and NEVER touching non-CatLink clients!
+    const desktopClient = mockClients.find((c) => c.name === "CatLink-Desktop-Win");
+    const guestClient = mockClients.find((c) => c.name === "Other-Guest-Client");
+    assert.equal(desktopClient.perm, 119480064, "CatLink-Desktop-Win must be auto-promoted to full perm");
+    assert.equal(guestClient.perm, 50331648, "Non-CatLink guest client perm must remain untouched");
+    assert.equal(clientUpdates.length, 1);
+    assert.equal(clientUpdates[0].display_mode, "1920x1080x60");
+    assert.equal(clientUpdates[0].allow_client_commands, true);
+    assert.deepEqual(clientUpdates[0].do, [{ cmd: "echo hi", elevated: false }]);
+    assert.deepEqual(clientUpdates[0].undo, [{ cmd: "echo bye", elevated: false }]);
+
+    // C3. Idempotency: re-running ensureCatLinkClientsFullPerm() does NOT send redundant /api/clients/update,
+    //     and an already-paired pre-existing CatLink-Desktop with 50331648 IS upgraded during /prepare!
+    const noopPerm = await adapter.ensureCatLinkClientsFullPerm();
+    assert.equal(noopPerm.upgraded, 0);
+    assert.equal(clientUpdates.length, 1);
+    desktopClient.perm = 50331648; // simulate pre-v1.7.4 paired client on training host
+    const prepUpgradeRes = await fetch(`${gateway.baseUrl}/api/v1/remote/session/prepare`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ device_id: "dev_v173_svc", client_name: "CatLink-Desktop-Win", display_mode: "primary" }),
+    });
+    assert.equal(prepUpgradeRes.status, 200);
+    assert.equal(desktopClient.perm, 119480064, "Pre-paired CatLink client must be promoted during /prepare without re-pairing");
+    assert.equal(clientUpdates.length, 2);
+    const prepSessionId = (await prepUpgradeRes.json()).data.session_id;
+    await fetch(`${gateway.baseUrl}/api/v1/remote/session/stop`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ device_id: "dev_v173_svc", session_id: prepSessionId }),
+    });
 
     // D. Rejected PIN from Apollo returns ok:true with paired:false (never lies!)
     const rejPairRes = await fetch(`${gateway.baseUrl}/api/v1/remote/pair`, {

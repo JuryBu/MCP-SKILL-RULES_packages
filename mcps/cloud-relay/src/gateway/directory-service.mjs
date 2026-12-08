@@ -152,6 +152,110 @@ export class CatLinkDirectoryService {
     });
   }
 
+  /**
+   * Resolves raw board post `author_key` JSON tuples (e.g. `["development","antigravity","desktop","<uuid>"]`)
+   * into human-readable conversation titles / member aliases using cached board members & directory metadata.
+   */
+  async enrichBoardPosts(posts, { machineId = "", boardId = "" } = {}) {
+    if (!Array.isArray(posts) || posts.length === 0) return [];
+    const resolvedMachine = machineId || this.#pool.machineId;
+    let cachedMembers = boardId ? this.#coreBridge?.getCachedBoardMembers?.(resolvedMachine, boardId) ?? null : null;
+    if (!cachedMembers && boardId && this.#coreBridge?.queryBoardMembers && !this.#closed) {
+      const queried = await this.#coreBridge
+        .queryBoardMembers({ machineId: resolvedMachine, boardId, forceRefresh: false, signal: this.#closeController.signal })
+        .catch(() => null);
+      if (Array.isArray(queried?.members)) cachedMembers = queried.members;
+    }
+    const convById = new Map((this.#cachedEnrichedDir?.conversations ?? []).map((c) => [c.entity_id, c]));
+    const enrichedMembers = Array.isArray(cachedMembers) ? this.enrichBoardMemberList(cachedMembers, convById) : [];
+    const memberByKey = new Map();
+    const memberByEntity = new Map();
+    for (const m of enrichedMembers) {
+      if (m.member_key) memberByKey.set(m.member_key, m);
+      if (m.entity_id) memberByEntity.set(m.entity_id, m);
+    }
+
+    const parseRawKey = (rawKey, authorObj) => {
+      if (authorObj && typeof authorObj === "object" && authorObj.conversation_id) {
+        return {
+          machine_id: String(authorObj.machine_id || resolvedMachine),
+          host: String(authorObj.host || ""),
+          surface: String(authorObj.surface || "desktop"),
+          conversation_id: String(authorObj.conversation_id || ""),
+        };
+      }
+      if (typeof rawKey === "string" && rawKey.trim().startsWith("[")) {
+        try {
+          const arr = JSON.parse(rawKey);
+          if (Array.isArray(arr) && arr.length >= 4) {
+            return {
+              machine_id: String(arr[0] || resolvedMachine),
+              host: String(arr[1] || ""),
+              surface: String(arr[2] || "desktop"),
+              conversation_id: String(arr[3] || ""),
+            };
+          }
+        } catch {}
+      }
+      return null;
+    };
+
+    const looksUnresolvedAuthor = (label, rawKey, convId) => {
+      const s = String(label ?? "").trim();
+      if (!s) return true;
+      if (rawKey && s === rawKey) return true;
+      if (s.startsWith("[") && s.endsWith("]")) return true;
+      if (convId && looksLikeRawConversationId(s, convId)) return true;
+      return false;
+    };
+
+    return posts.map((p) => {
+      if (!p || typeof p !== "object") return p;
+      const rawKey = typeof p.author_key === "string" ? p.author_key : "";
+      const parsed = parseRawKey(rawKey, p.author);
+      const authorEntityId =
+        parsed?.machine_id && parsed?.host && parsed?.conversation_id
+          ? `conv:${parsed.machine_id}:${parsed.host}:${parsed.conversation_id}`
+          : "";
+      const memberHit = (rawKey && memberByKey.get(rawKey)) || (authorEntityId && memberByEntity.get(authorEntityId)) || null;
+      const convHit = authorEntityId ? convById.get(authorEntityId) ?? null : null;
+      const isLocal = !parsed?.machine_id || parsed.machine_id === this.#pool.machineId;
+      const metaHit =
+        isLocal && parsed?.host && parsed?.conversation_id
+          ? this.#metadataBridge?.lookup?.(parsed.host, parsed.conversation_id) ?? null
+          : null;
+
+      let resolvedTitle = cleanConversationTitle(p.author_title || p.author_display || "");
+      if (looksUnresolvedAuthor(resolvedTitle, rawKey, parsed?.conversation_id)) {
+        if (parsed?.conversation_id === "owner-catlink" || parsed?.host === "catlink") {
+          resolvedTitle = "主人";
+        } else if (memberHit?.title && !looksUnresolvedAuthor(memberHit.title, rawKey, parsed?.conversation_id)) {
+          resolvedTitle = memberHit.title;
+        } else if (convHit?.title && !looksUnresolvedAuthor(convHit.title, rawKey, parsed?.conversation_id)) {
+          resolvedTitle = convHit.title;
+        } else if (metaHit?.title && !looksUnresolvedAuthor(metaHit.title, rawKey, parsed?.conversation_id)) {
+          resolvedTitle = cleanConversationTitle(metaHit.title);
+        } else if (parsed?.conversation_id) {
+          resolvedTitle = buildFriendlyFallbackTitle({
+            host: parsed.host,
+            workspaceLabel: convHit?.workspace_label ?? metaHit?.workspace_label ?? null,
+            conversationId: parsed.conversation_id,
+          });
+        }
+      }
+
+      const finalTitle = resolvedTitle || p.author_title || "成员";
+      return {
+        ...p,
+        author_title: finalTitle,
+        author_display: finalTitle,
+        ...(authorEntityId ? { author_entity_id: authorEntityId } : {}),
+        ...(parsed?.host && !p.author_host ? { author_host: parsed.host } : {}),
+        ...(parsed?.machine_id && !p.author_machine ? { author_machine: parsed.machine_id } : {}),
+      };
+    });
+  }
+
   async normalizeBoardMentions({ machineId, boardId, mentions }) {
     if (!Array.isArray(mentions) || mentions.length === 0) return [];
     let boardMembers = this.#coreBridge?.getCachedBoardMembers?.(machineId, boardId) ?? null;
@@ -482,10 +586,12 @@ export class CatLinkDirectoryService {
       const lastActivityMs = Math.max(Number(item.last_active_at || 0), Number(sum?.last_created_at_ms || 0)) || null;
       const rawMembers = this.#coreBridge?.getCachedBoardMembers?.(item.machine_id, item.board_id) ?? null;
       const enrichedMembers = Array.isArray(rawMembers) ? this.enrichBoardMemberList(rawMembers, convById) : undefined;
+      const realMemberCount = Math.max(Number(item.member_count ?? 0), enrichedMembers?.length ?? 0);
       boardById.set(item.entity_id, {
         ...item,
         source: "board",
         source_kind: "board",
+        member_count: realMemberCount,
         last_active_at: lastActivityMs,
         last_activity_ms: lastActivityMs,
         unread_count: Math.max(Number(item.unread_count ?? 0), Number(sum?.unread_count ?? 0)),
@@ -505,15 +611,19 @@ export class CatLinkDirectoryService {
         const existing = boardById.get(rb.entity_id);
         if (existing) {
           const nextFloor = Math.max(Number(existing.latest_floor ?? 0), Number(rb.latest_floor ?? rb.last_seq ?? 0));
-          const nextMembersCount = Math.max(Number(existing.member_count ?? 0), Number(rb.member_count ?? 0));
-          const nextActivity =
-            Math.max(Number(existing.last_activity_ms ?? 0), Number(rb.last_activity_ms ?? rb.last_active_at ?? 0)) || null;
-          const nextTitle =
-            existing.title === existing.board_id && rb.title ? rb.title : existing.title;
           const mergedMembers =
             (!existing.members || existing.members.length === 0) && Array.isArray(rb.members) && rb.members.length > 0
               ? this.enrichBoardMemberList(rb.members, convById)
               : existing.members;
+          const nextMembersCount = Math.max(
+            Number(existing.member_count ?? 0),
+            Number(rb.member_count ?? 0),
+            mergedMembers?.length ?? 0
+          );
+          const nextActivity =
+            Math.max(Number(existing.last_activity_ms ?? 0), Number(rb.last_activity_ms ?? rb.last_active_at ?? 0)) || null;
+          const nextTitle =
+            existing.title === existing.board_id && rb.title ? rb.title : existing.title;
           boardById.set(rb.entity_id, {
             ...existing,
             title: nextTitle,
@@ -535,6 +645,7 @@ export class CatLinkDirectoryService {
           ...rb,
           source: "board",
           source_kind: "board",
+          member_count: Math.max(Number(rb.member_count ?? 0), enrichedMembers?.length ?? 0),
           last_active_at: lastActivityMs,
           last_activity_ms: lastActivityMs,
           unread_count: Math.max(Number(rb.unread_count ?? 0), Number(sum?.unread_count ?? 0)),
@@ -625,6 +736,7 @@ export class CatLinkDirectoryService {
       const lastActivityMs = Math.max(Number(b.last_activity_ms || 0), Number(sum?.last_created_at_ms || 0)) || null;
       return {
         ...b,
+        member_count: Math.max(Number(b.member_count ?? 0), Array.isArray(members) ? members.length : 0),
         last_active_at: lastActivityMs,
         last_activity_ms: lastActivityMs,
         unread_count: Math.max(Number(b.unread_count ?? 0), Number(sum?.unread_count ?? 0)),
@@ -675,7 +787,13 @@ export class CatLinkDirectoryService {
             const convById = new Map(this.#cachedEnrichedDir.conversations.map((c) => [c.entity_id, c]));
             const nextBoards = this.#cachedEnrichedDir.boards.map((b) => {
               const cachedMembers = this.#coreBridge.getCachedBoardMembers(b.machine_id, b.board_id);
-              return cachedMembers ? { ...b, members: this.enrichBoardMemberList(cachedMembers, convById) } : b;
+              if (!cachedMembers) return b;
+              const enriched = this.enrichBoardMemberList(cachedMembers, convById);
+              return {
+                ...b,
+                members: enriched,
+                member_count: Math.max(Number(b.member_count ?? 0), enriched.length),
+              };
             });
             const updatedCache = { ...this.#cachedEnrichedDir, boards: nextBoards };
             this.#cachedEnrichedDir = updatedCache;

@@ -1119,6 +1119,9 @@ export class CatLinkRemoteControl {
           ? this.#hostAdapter.listApolloApps().catch(() => [])
           : Promise.resolve([]),
         this.#hostAdapter.isClientPaired({ clientUuid, clientName }).catch(() => false),
+        typeof this.#hostAdapter.ensureCatLinkClientsFullPerm === "function"
+          ? this.#hostAdapter.ensureCatLinkClientsFullPerm({ clientUuid, clientName, retries: 0 }).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (this.#closed) {
         return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };

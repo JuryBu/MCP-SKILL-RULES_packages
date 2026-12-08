@@ -2099,3 +2099,275 @@ test("CatLink v1.7.3: /api/v1/profile/stickers single-source-of-truth CRUD (comp
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("CatLink v1.7.4: Boards create/invite/subscribe (local + cross-machine proxy + 5G allowlist), real member_count & author_title enrichment", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v174-boards-"));
+  const ring = new RelayRingStore({ dbPath: path.join(dir, "ring.sqlite") });
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_v174",
+    machineId: "development",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: ring,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, getMachineRpcEntity("development")],
+  });
+
+  const boardStore = new Map([
+    [
+      "b-demo-1",
+      {
+        board_id: "b-demo-1",
+        host_machine_id: "development",
+        title: "双机巡查协同板",
+        member_count: 0,
+        latest_floor: 2,
+      },
+    ],
+  ]);
+  const boardMembersStore = new Map([
+    [
+      "b-demo-1",
+      [
+        {
+          member_key: JSON.stringify(["development", "antigravity", "desktop", "11111111-1111-1111-1111-111111111111"]),
+          entity_id: "conv:development:antigravity:11111111-1111-1111-1111-111111111111",
+          machine_id: "development",
+          host: "antigravity",
+          surface: "desktop",
+          conversation_id: "11111111-1111-1111-1111-111111111111",
+          title: "11111111-1111-1111-1111-111111111111",
+          display_name: "11111111-1111-1111-1111-111111111111",
+        },
+        {
+          member_key: JSON.stringify(["development", "catlink", "bridge", "owner-catlink"]),
+          entity_id: "conv:development:catlink:owner-catlink",
+          machine_id: "development",
+          host: "catlink",
+          surface: "bridge",
+          conversation_id: "owner-catlink",
+          title: "主人",
+          display_name: "主人",
+        },
+      ],
+    ],
+  ]);
+  const calls = [];
+  const fakeCoreBridge = {
+    async getDirectory() {
+      return {
+        conversations: [
+          {
+            entity_id: "conv:development:antigravity:11111111-1111-1111-1111-111111111111",
+            machine_id: "development",
+            host: "antigravity",
+            surface: "desktop",
+            conversation_id: "11111111-1111-1111-1111-111111111111",
+            title: "云中转维护搭档",
+            online: true,
+          },
+        ],
+        boards: [...boardStore.values()].map((b) => ({
+          ...b,
+          entity_id: `board:${b.host_machine_id}:${b.board_id}`,
+          machine_id: b.host_machine_id,
+          kind: "board",
+        })),
+      };
+    },
+    getCachedBoardMembers(_m, boardId) {
+      return boardMembersStore.get(boardId) ?? null;
+    },
+    async queryBoardMembers({ machineId, boardId }) {
+      const list = boardMembersStore.get(boardId) ?? [];
+      return { board_id: boardId, host_machine_id: machineId, members: list };
+    },
+    async readBoardPosts({ boardId }) {
+      return {
+        board_id: boardId,
+        posts: [
+          {
+            seq: 1,
+            floor: 1,
+            post_id: "p1",
+            author_key: JSON.stringify(["development", "antigravity", "desktop", "11111111-1111-1111-1111-111111111111"]),
+            author_title: JSON.stringify(["development", "antigravity", "desktop", "11111111-1111-1111-1111-111111111111"]),
+            body: "测试发帖",
+            created_at_ms: Date.now(),
+          },
+          {
+            seq: 2,
+            floor: 2,
+            post_id: "p2",
+            author_key: JSON.stringify(["development", "catlink", "bridge", "owner-catlink"]),
+            author_title: JSON.stringify(["development", "catlink", "bridge", "owner-catlink"]),
+            body: "主人回帖",
+            created_at_ms: Date.now(),
+          },
+        ],
+      };
+    },
+    async createBoard({ title, members }) {
+      calls.push({ action: "create", title, members });
+      const b = { board_id: "b-new-99", host_machine_id: "development", title, member_count: members.length + 1, latest_floor: 0 };
+      boardStore.set(b.board_id, b);
+      boardMembersStore.set(b.board_id, []);
+      return { board: b };
+    },
+    async inviteBoardMembers({ machineId, boardId, members }) {
+      calls.push({ action: "invite", machineId, boardId, members });
+      return { board_id: boardId, invited: members };
+    },
+    async subscribeBoard({ machineId, boardId, deliveryMode, filterMode }) {
+      calls.push({ action: "subscribe", machineId, boardId, deliveryMode, filterMode });
+      return { board: boardStore.get(boardId), changed: true };
+    },
+  };
+
+  const gw = new LocalAppGateway({
+    pool,
+    coreBridge: fakeCoreBridge,
+    authToken: AUTH_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: dir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+  });
+
+  try {
+    await gw.start();
+    const base = gw.baseUrl;
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+
+    // 1. Directory computes real member_count === 2 (NOT 0!)
+    const dirRes = await (await fetch(`${base}/api/v1/directory?refresh=1`, { headers })).json();
+    assert.equal(dirRes.ok, true);
+    const demoBoard = dirRes.data.sections.boards.find((b) => b.board_id === "b-demo-1");
+    assert.ok(demoBoard);
+    assert.equal(demoBoard.member_count, 2, "member_count must reflect real members.length instead of 0");
+
+    // 2. GET /api/v1/boards/:m/:id/posts resolves raw JSON author_key into human-readable titles!
+    const postsRes = await (await fetch(`${base}/api/v1/boards/development/b-demo-1/posts`, { headers })).json();
+    assert.equal(postsRes.ok, true);
+    assert.equal(postsRes.data.posts[0].author_title, "云中转维护搭档");
+    assert.equal(postsRes.data.posts[0].author_entity_id, "conv:development:antigravity:11111111-1111-1111-1111-111111111111");
+    assert.equal(postsRes.data.posts[1].author_title, "主人");
+
+    // 3. POST /api/v1/boards creates board and translates conv: strings to 4-field member objects
+    const createRes = await (
+      await fetch(`${base}/api/v1/boards`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          title: "主人临时拉群",
+          members: ["conv:development:antigravity:11111111-1111-1111-1111-111111111111"],
+        }),
+      })
+    ).json();
+    assert.equal(createRes.ok, true);
+    assert.equal(createRes.data.board_id, "b-new-99");
+    assert.equal(createRes.data.entity_id, "board:development:b-new-99");
+    assert.deepEqual(calls[0].members, [
+      { machine_id: "development", host: "antigravity", surface: "desktop", conversation_id: "11111111-1111-1111-1111-111111111111" },
+    ]);
+
+    // 4. POST /invite and POST /subscribe work cleanly
+    const invRes = await (
+      await fetch(`${base}/api/v1/boards/development/b-demo-1/invite`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ members: ["conv:training:antigravity:22222222-2222-2222-2222-222222222222"] }),
+      })
+    ).json();
+    assert.equal(invRes.ok, true);
+    assert.equal(calls[1].action, "invite");
+    assert.equal(calls[1].members[0].machine_id, "training");
+
+    const subRes = await (
+      await fetch(`${base}/api/v1/boards/development/b-demo-1/subscribe`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ delivery_mode: "poll", filter_mode: "all" }),
+      })
+    ).json();
+    assert.equal(subRes.ok, true);
+    assert.equal(subRes.data.subscribed, true);
+
+    // 5. Cross-machine POST /api/v1/boards proxies cleanly to target machine via PeerSync
+    let proxiedCall = null;
+    gw.peerSync.callPeerRpc = async (machineId, req) => {
+      proxiedCall = { machineId, req };
+      return { status: 200, body: { ok: true, data: { board_id: "b-train-1", machine_id: "training" } } };
+    };
+    const remoteCreate = await (
+      await fetch(`${base}/api/v1/boards`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ machine_id: "training", title: "训练机专项群", members: [] }),
+      })
+    ).json();
+    assert.equal(remoteCreate.ok, true);
+    assert.equal(proxiedCall.machineId, "training");
+    assert.equal(proxiedCall.req.path, "/api/v1/boards");
+    assert.equal(proxiedCall.req.body._proxied, true);
+
+    // 6. Verify GET /api/v1/messages/search (SQLite + board posts, excludes SYSTEM_CONTROL & catlink_*, groups by entity)
+    const nowTs = Date.now();
+    pool.storeLocalMessage({
+      targetEntity: "conv:development:antigravity:11111111-1111-1111-1111-111111111111",
+      logicalEntity: "conv:development:antigravity:11111111-1111-1111-1111-111111111111",
+      originKind: ORIGIN_KINDS.HUMAN_OWNER,
+      dedupeKey: "search-msg-1",
+      msgId: "msg_search_1",
+      createdAtMs: nowTs - 2000,
+      payload: { body: "主人测试搜索猫猫连线历史消息 A", sender_display: { title: "主人" } },
+    });
+    pool.storeLocalMessage({
+      targetEntity: "conv:development:antigravity:11111111-1111-1111-1111-111111111111",
+      logicalEntity: "conv:development:antigravity:11111111-1111-1111-1111-111111111111",
+      originKind: ORIGIN_KINDS.AGENT_PEER,
+      dedupeKey: "search-msg-2",
+      msgId: "msg_search_2",
+      createdAtMs: nowTs - 1000,
+      payload: { body: "猫猫连线历史消息 B 回复确认", sender_display: { title: "云中转维护搭档" } },
+    });
+    pool.storeLocalMessage({
+      targetEntity: CATLINK_OWNER_ENTITY,
+      logicalEntity: CATLINK_OWNER_ENTITY,
+      originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+      dedupeKey: "search-sys-ignore",
+      msgId: "msg_sys_ignore",
+      createdAtMs: nowTs,
+      payload: { op: "catlink_profile_sync", body: "猫猫连线历史消息 内部控制帧绝不可搜出" },
+    });
+
+    const searchAllRes = await (
+      await fetch(`${base}/api/v1/messages/search?q=${encodeURIComponent("猫猫连线 历史消息")}&limit=50`, { headers })
+    ).json();
+    assert.equal(searchAllRes.ok, true);
+    assert.equal(searchAllRes.data.total_hits, 2, "Must match both chat messages and exclude SYSTEM_CONTROL/catlink_*");
+    assert.equal(searchAllRes.data.groups.length, 1);
+    assert.equal(searchAllRes.data.groups[0].count, 2);
+    assert.equal(searchAllRes.data.hits[0].msg_id, "msg_search_2");
+
+    const searchBoardRes = await (
+      await fetch(
+        `${base}/api/v1/messages/search?q=${encodeURIComponent("主人回帖")}&entity_id=${encodeURIComponent("board:development:b-demo-1")}`,
+        { headers }
+      )
+    ).json();
+    assert.equal(searchBoardRes.ok, true);
+    assert.equal(searchBoardRes.data.total_hits, 1);
+    assert.equal(searchBoardRes.data.hits[0].sender_title, "主人");
+    assert.equal(searchBoardRes.data.hits[0].floor_number, 2);
+
+    // 7. Verify 5G RPC allowlist permits new board & message search routes
+    const { isAllowedRemoteRpcRoute } = await import("../src/catlink-rpc.mjs");
+    assert.equal(isAllowedRemoteRpcRoute("POST", "/api/v1/boards"), true);
+    assert.equal(isAllowedRemoteRpcRoute("POST", "/api/v1/boards/development/b-demo-1/invite"), true);
+    assert.equal(isAllowedRemoteRpcRoute("POST", "/api/v1/boards/training/b-train-1/subscribe"), true);
+    assert.equal(isAllowedRemoteRpcRoute("GET", "/api/v1/messages/search"), true);
+  } finally {
+    await gw.close().catch(() => {});
+    await pool.close({ closeRingStore: true }).catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});

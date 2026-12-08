@@ -746,6 +746,55 @@ export class CommunicationCoreBridge {
     });
   }
 
+  async createBoard({ title, members = [], settings = null }) {
+    const cleanTitle = String(title ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 128);
+    if (!cleanTitle) {
+      throw createRelayError("BOARD_INVALID", "Board title is required");
+    }
+    const res = await this.callTool("communication_board", {
+      action: "create",
+      title: cleanTitle,
+      ...(Array.isArray(members) && members.length > 0 ? { members } : {}),
+      ...(settings && typeof settings === "object" && !Array.isArray(settings) ? { settings } : {}),
+    });
+    this.#cachedDirectory = null;
+    this.#cachedDirectoryAt = 0;
+    return res;
+  }
+
+  async inviteBoardMembers({ machineId = this.#localMachineId, boardId, members = [] }) {
+    if (!boardId) {
+      throw createRelayError("BOARD_ID_REQUIRED", "boardId is required");
+    }
+    const resolvedMachine = machineId || this.#localMachineId;
+    const res = await this.callTool("communication_board", {
+      action: "invite",
+      board: { machine_id: resolvedMachine, board_id: boardId },
+      members,
+    });
+    this.#boardMembersCache.delete(`${resolvedMachine}:${boardId}`);
+    this.#cachedDirectory = null;
+    this.#cachedDirectoryAt = 0;
+    return res;
+  }
+
+  async subscribeBoard({ machineId = this.#localMachineId, boardId, deliveryMode = "poll", filterMode = "all" }) {
+    if (!boardId) {
+      throw createRelayError("BOARD_ID_REQUIRED", "boardId is required");
+    }
+    const resolvedMachine = machineId || this.#localMachineId;
+    const res = await this.callTool("communication_board", {
+      action: "subscribe",
+      board: { machine_id: resolvedMachine, board_id: boardId },
+      delivery_mode: deliveryMode === "event" ? "event" : "poll",
+      filter_mode: filterMode === "mute" || filterMode === "only" ? filterMode : "all",
+    });
+    this.#boardMembersCache.delete(`${resolvedMachine}:${boardId}`);
+    this.#cachedDirectory = null;
+    this.#cachedDirectoryAt = 0;
+    return res;
+  }
+
   getCachedBoardMembers(machineId = this.#localMachineId, boardId = "") {
     if (!boardId) return null;
     const key = `${machineId || this.#localMachineId}:${boardId}`;

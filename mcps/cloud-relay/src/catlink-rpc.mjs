@@ -322,6 +322,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/directory" ||
       pathname === "/api/v1/conversations/search" ||
       pathname === "/api/v1/messages" ||
+      pathname === "/api/v1/messages/search" ||
       pathname === "/api/v1/conversations/state" ||
       pathname === "/api/v1/profile/sync" ||
       pathname === "/api/v1/profile/stickers" ||
@@ -345,6 +346,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
   if (m === "POST") {
     if (
       pathname === "/api/v1/messages" ||
+      pathname === "/api/v1/boards" ||
       pathname === "/api/v1/profile/sync" ||
       pathname === "/api/v1/profile/stickers" ||
       pathname === "/api/v1/sync" ||
@@ -363,7 +365,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
     if (/^\/api\/v1\/files\/[a-zA-Z0-9_-]{8,64}\/export-bundle$/.test(pathname)) return true;
     if (/^\/api\/v1\/messages\/[^/]+\/state$/.test(pathname)) return true;
     if (/^\/api\/v1\/conversations\/[^/]+\/(?:read|mute)$/.test(pathname)) return true;
-    if (/^\/api\/v1\/boards\/[^/]+\/[^/]+\/posts$/.test(pathname)) return true;
+    if (/^\/api\/v1\/boards\/[^/]+\/[^/]+\/(?:posts|invite|subscribe)$/.test(pathname)) return true;
     return false;
   }
 

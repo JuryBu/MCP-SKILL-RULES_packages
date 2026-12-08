@@ -16,6 +16,8 @@ const execFileAsync = promisify(execFile);
 
 export const MAX_WALLPAPER_THUMB_BYTES = 80 * 1024; // 80 KiB strict cap
 export const MAX_REMOTE_CLIPBOARD_BYTES = 256 * 1024; // 256 KiB UTF-8 cap
+// Apollo v0.4.6 full client permission bitmask (_all = inputs + operations + actions including launch=67108864)
+export const APOLLO_FULL_CLIENT_PERM = 119480064;
 const MAX_APOLLO_RESPONSE_BYTES = 65_536;
 const CAPABILITIES_CACHE_TTL_MS = 30_000;
 const CAPABILITIES_REFRESH_COOLDOWN_MS = 3_000;
@@ -1151,6 +1153,93 @@ while ($true) {
     }
   }
 
+  /**
+   * Idempotently ensures CatLink paired clients on Apollo v0.4.6+ have full streaming/input permissions
+   * (`perm = 119480064`). Apollo grants `_all` only to the 1st paired client and defaults subsequent clients
+   * to `_default = 50331648` (list+view only, missing `launch=67108864` & mouse/kbd -> Moonlight Error 403).
+   */
+  async ensureCatLinkClientsFullPerm({ clientUuid = "", clientName = "", retries = 0 } = {}) {
+    const targetUuid = String(clientUuid || "").trim().toLowerCase();
+    const targetName = String(clientName || "").trim().toLowerCase();
+    const matchesTarget = (c) => {
+      const cu = String(c?.uuid ?? "").trim().toLowerCase();
+      const cn = String(c?.name ?? "").trim();
+      if (targetUuid && cu === targetUuid) return true;
+      if (targetName && cn.toLowerCase() === targetName) return true;
+      return /^catlink(?:[-_\s]|$)/i.test(cn);
+    };
+
+    const maxAttempts = Math.max(1, Math.min(4, Number(retries || 0) + 1));
+    let checked = 0;
+    let upgraded = 0;
+    let failed = 0;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      let listRes;
+      try {
+        listRes = await this.#callApolloAdminApi("/api/clients/list", { method: "GET", timeoutMs: 3_000 });
+      } catch {
+        break;
+      }
+      if (listRes.status < 200 || listRes.status >= 300) break;
+      const certs = Array.isArray(listRes.json?.named_certs) ? listRes.json.named_certs : [];
+      checked = certs.length;
+
+      let sawTarget = false;
+      for (const c of certs) {
+        if (!c || typeof c !== "object" || !c.uuid) continue;
+        if (!matchesTarget(c)) continue;
+        if (
+          (targetUuid && String(c.uuid).trim().toLowerCase() === targetUuid) ||
+          (targetName && String(c.name ?? "").trim().toLowerCase() === targetName)
+        ) {
+          sawTarget = true;
+        }
+        // Only touch Apollo clients that expose numeric `perm` and lack full bits (legacy Sunshine omits `perm`)
+        if (c.perm === undefined || c.perm === null) continue;
+        const curPerm = parseInt(String(c.perm), 10);
+        if (!Number.isFinite(curPerm) || (curPerm & APOLLO_FULL_CLIENT_PERM) === APOLLO_FULL_CLIENT_PERM) {
+          continue;
+        }
+        const updatePayload = {
+          uuid: String(c.uuid),
+          name: String(c.name ?? ""),
+          display_mode: String(c.display_mode ?? "").trim(),
+          allow_client_commands: Boolean(c.allow_client_commands),
+          enable_legacy_ordering: Boolean(c.enable_legacy_ordering),
+          always_use_virtual_display: Boolean(c.always_use_virtual_display),
+          perm: APOLLO_FULL_CLIENT_PERM,
+          do: Array.isArray(c.do) ? c.do : [],
+          undo: Array.isArray(c.undo) ? c.undo : [],
+        };
+        try {
+          const upRes = await this.#callApolloAdminApi("/api/clients/update", {
+            method: "POST",
+            bodyObj: updatePayload,
+            timeoutMs: 3_000,
+          });
+          if (upRes.status >= 200 && upRes.status < 300 && upRes.json?.status !== false) {
+            upgraded += 1;
+          } else {
+            failed += 1;
+          }
+        } catch {
+          failed += 1;
+        }
+      }
+
+      // If caller asked to promote a specific just-paired client not yet persisted in named_certs, retry briefly
+      if (upgraded > 0 || (!targetUuid && !targetName) || sawTarget) {
+        break;
+      }
+    }
+
+    return { checked, upgraded, failed };
+  }
+
   async isClientPaired({ clientUuid = "", clientName = "" } = {}) {
     const targetUuid = String(clientUuid || "").trim().toLowerCase();
     const targetName = String(clientName || "").trim().toLowerCase();
@@ -1411,6 +1500,9 @@ while ($true) {
           if (spawnErr) break;
           const cur = await this.getApolloStatus();
           if (cur.http_ready && cur.web_ready) {
+            if (!before.running) {
+              await this.ensureCatLinkClientsFullPerm({ retries: 0 }).catch(() => null);
+            }
             return { ...cur, launched: !before.running };
           }
         }
@@ -1451,6 +1543,10 @@ while ($true) {
       res.status >= 200 &&
       res.status < 300 &&
       (statusField === true || String(statusField).toLowerCase() === "true");
+    if (accepted) {
+      // Promote newly paired CatLink client from Apollo _default (50331648) to full streaming/input perm (119480064)
+      await this.ensureCatLinkClientsFullPerm({ clientName: safeName, retries: 2 }).catch(() => null);
+    }
     return {
       accepted,
       status_code: res.status,

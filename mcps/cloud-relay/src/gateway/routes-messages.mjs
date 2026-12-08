@@ -14,9 +14,69 @@ import {
   sanitizeSafeFileName,
 } from "./http-utils.mjs";
 
+function normalizeBoardMemberInputs(rawMembers, { defaultMachineId, directoryService }) {
+  if (!Array.isArray(rawMembers)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawMembers) {
+    if (out.length >= 64) break;
+    if (typeof item === "string") {
+      const s = item.trim();
+      if (!s) continue;
+      const convMatch = /^conv:([^:]+):([^:]+):(.+)$/.exec(s);
+      if (convMatch) {
+        const surface = directoryService?.getKnownSurface?.(s, "desktop") ?? "desktop";
+        const key = `${convMatch[1]}|${convMatch[2]}|${surface}|${convMatch[3]}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          machine_id: convMatch[1],
+          host: convMatch[2],
+          surface,
+          conversation_id: convMatch[3],
+        });
+      } else {
+        const key = `contact:${s}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ contact: s });
+      }
+      continue;
+    }
+    if (item && typeof item === "object") {
+      if (typeof item.contact === "string" && item.contact.trim()) {
+        const c = item.contact.trim();
+        const key = `contact:${c}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ contact: c });
+        continue;
+      }
+      if (typeof item.host === "string" && item.host.trim() && typeof item.conversation_id === "string" && item.conversation_id.trim()) {
+        const machine_id = String(item.machine_id || defaultMachineId || "").trim();
+        const host = item.host.trim();
+        const conversation_id = item.conversation_id.trim();
+        const entityId = machine_id ? `conv:${machine_id}:${host}:${conversation_id}` : "";
+        const surface =
+          (typeof item.surface === "string" && item.surface.trim()) ||
+          (entityId ? directoryService?.getKnownSurface?.(entityId, "desktop") : null) ||
+          "desktop";
+        const key = `${machine_id}|${host}|${surface}|${conversation_id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ machine_id, host, surface, conversation_id });
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Handles message & board routes:
+ * - `POST /api/v1/boards`
  * - `GET /api/v1/boards/:machine/:boardId/members`
+ * - `POST /api/v1/boards/:machine/:boardId/invite`
+ * - `POST /api/v1/boards/:machine/:boardId/subscribe`
  * - `GET|POST /api/v1/boards/:machine/:boardId/posts`
  * - `GET|POST /api/v1/messages`
  * - `POST /api/v1/messages/:msgId/state`
@@ -39,6 +99,170 @@ export async function handleMessageAndBoardRoutes({
   ownerSyncEntity,
   catlinkBundleTtlSec,
 }) {
+  if (upperMethod === "POST" && pathname === "/api/v1/boards") {
+    if (!coreBridge) {
+      return {
+        status: 503,
+        body: { ok: false, error_code: "CORE_BRIDGE_UNAVAILABLE", error_message: "Core bridge not configured" },
+      };
+    }
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    const title = String(payload.title ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 128);
+    if (!title) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "BOARD_INVALID", error_message: "Non-empty string field 'title' is required" },
+      };
+    }
+    const targetMachine = String(payload.machine_id ?? pool.machineId).trim() || pool.machineId;
+    const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true" || payload._proxied === true;
+    if (!directOnly && targetMachine !== pool.machineId && peerSync?.callPeerRpc) {
+      const rpcRes = await peerSync.callPeerRpc(targetMachine, {
+        method: "POST",
+        path: "/api/v1/boards",
+        body: { ...payload, machine_id: targetMachine, title, _proxied: true },
+        timeoutMs: 12_000,
+      });
+      if (rpcRes?.status >= 200 && rpcRes?.status < 300) {
+        void directoryService.refreshInBackground();
+      }
+      return rpcRes;
+    }
+    const members = normalizeBoardMemberInputs(payload.members, {
+      defaultMachineId: pool.machineId,
+      directoryService,
+    });
+    const res = await coreBridge.createBoard({
+      title,
+      members,
+      settings: payload.settings ?? null,
+    });
+    const createdBoard = res?.board ?? res ?? {};
+    const hostMachine = String(createdBoard.host_machine_id || createdBoard.machine_id || pool.machineId);
+    const createdId = String(createdBoard.board_id || "");
+    const normalizedBoard = {
+      ...createdBoard,
+      board_id: createdId,
+      machine_id: hostMachine,
+      host_machine_id: hostMachine,
+      entity_id: createdId ? `board:${hostMachine}:${createdId}` : undefined,
+      title: createdBoard.title || title,
+      member_count: Math.max(Number(createdBoard.member_count ?? 0), members.length + 1),
+    };
+    void directoryService.refreshInBackground();
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          board: normalizedBoard,
+          entity_id: normalizedBoard.entity_id,
+          board_id: createdId,
+          machine_id: hostMachine,
+        },
+      },
+    };
+  }
+
+  const boardInviteMatch = /^\/api\/v1\/boards\/([^/]+)\/([^/]+)\/invite$/.exec(pathname);
+  if (upperMethod === "POST" && boardInviteMatch) {
+    if (!coreBridge) {
+      return {
+        status: 503,
+        body: { ok: false, error_code: "CORE_BRIDGE_UNAVAILABLE", error_message: "Core bridge not configured" },
+      };
+    }
+    const machineId = safeDecodeURIComponent(boardInviteMatch[1]);
+    const boardId = safeDecodeURIComponent(boardInviteMatch[2]);
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true" || payload._proxied === true;
+    const members = normalizeBoardMemberInputs(payload.members, {
+      defaultMachineId: machineId || pool.machineId,
+      directoryService,
+    });
+    if (members.length === 0) {
+      return {
+        status: 400,
+        body: { ok: false, error_code: "BOARD_INVALID", error_message: "Non-empty 'members' array is required" },
+      };
+    }
+    if (!directOnly && machineId !== pool.machineId && peerSync?.callPeerRpc) {
+      const rpcRes = await peerSync.callPeerRpc(machineId, {
+        method: "POST",
+        path: pathname,
+        body: { ...payload, members, _proxied: true },
+        timeoutMs: 12_000,
+      });
+      if (rpcRes?.status >= 200 && rpcRes?.status < 300) {
+        void directoryService.refreshInBackground();
+      }
+      return rpcRes;
+    }
+    const res = await coreBridge.inviteBoardMembers({ machineId, boardId, members });
+    const latestMembersRes = await coreBridge.queryBoardMembers({ machineId, boardId, forceRefresh: true }).catch(() => null);
+    const enrichedMembers = latestMembersRes?.members ? directoryService.enrichBoardMemberList(latestMembersRes.members) : undefined;
+    void directoryService.refreshInBackground();
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          board_id: boardId,
+          host_machine_id: machineId,
+          invited: Array.isArray(res?.invited) ? res.invited : [],
+          ...(enrichedMembers ? { members: enrichedMembers, total: enrichedMembers.length } : {}),
+        },
+      },
+    };
+  }
+
+  const boardSubscribeMatch = /^\/api\/v1\/boards\/([^/]+)\/([^/]+)\/subscribe$/.exec(pathname);
+  if (upperMethod === "POST" && boardSubscribeMatch) {
+    if (!coreBridge) {
+      return {
+        status: 503,
+        body: { ok: false, error_code: "CORE_BRIDGE_UNAVAILABLE", error_message: "Core bridge not configured" },
+      };
+    }
+    const machineId = safeDecodeURIComponent(boardSubscribeMatch[1]);
+    const boardId = safeDecodeURIComponent(boardSubscribeMatch[2]);
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true" || payload._proxied === true;
+    if (!directOnly && machineId !== pool.machineId && peerSync?.callPeerRpc) {
+      const rpcRes = await peerSync.callPeerRpc(machineId, {
+        method: "POST",
+        path: pathname,
+        body: { ...payload, _proxied: true },
+        timeoutMs: 12_000,
+      });
+      if (rpcRes?.status >= 200 && rpcRes?.status < 300) {
+        void directoryService.refreshInBackground();
+      }
+      return rpcRes;
+    }
+    const res = await coreBridge.subscribeBoard({
+      machineId,
+      boardId,
+      deliveryMode: payload.delivery_mode,
+      filterMode: payload.filter_mode,
+    });
+    void directoryService.refreshInBackground();
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          board_id: boardId,
+          host_machine_id: machineId,
+          subscribed: true,
+          changed: Boolean(res?.changed ?? true),
+          ...(res?.board ? { board: res.board } : {}),
+          ...(res?.member ? { member: res.member } : {}),
+        },
+      },
+    };
+  }
+
   const boardMembersMatch = /^\/api\/v1\/boards\/([^/]+)\/([^/]+)\/members$/.exec(pathname);
   if (upperMethod === "GET" && boardMembersMatch) {
     if (!coreBridge) {
@@ -97,7 +321,8 @@ export async function handleMessageAndBoardRoutes({
       const limit = Number(getParam("limit") ?? 50);
       try {
         const res = await coreBridge.readBoardPosts({ machineId, boardId, afterSeq, limit });
-        return { status: 200, body: { ok: true, data: res } };
+        const enrichedPosts = await directoryService.enrichBoardPosts(res.posts ?? [], { machineId, boardId });
+        return { status: 200, body: { ok: true, data: { ...res, posts: enrichedPosts } } };
       } catch (err) {
         if (!directOnly && machineId !== pool.machineId && peerSync?.callPeerRpc) {
           return await peerSync.callPeerRpc(machineId, {
@@ -172,14 +397,50 @@ export async function handleMessageAndBoardRoutes({
         const finalBody = ctxResolved.promptBlock
           ? `${rawBody}${rawBody ? "\n\n" : ""}${ctxResolved.promptBlock}${extraNotes}`
           : `${rawBody}${extraNotes}`;
-        const res = await coreBridge.postBoardMessage({
-          machineId,
-          boardId,
-          body: finalBody,
-          mentions: normalizedMentions,
-          files: stageResult.stagedFiles.map((f) => ({ path: f.filePath, name: f.name })),
-          clientPostId: payload.client_post_id ?? null,
-        });
+        let res;
+        try {
+          res = await coreBridge.postBoardMessage({
+            machineId,
+            boardId,
+            body: finalBody,
+            mentions: normalizedMentions,
+            files: stageResult.stagedFiles.map((f) => ({ path: f.filePath, name: f.name })),
+            clientPostId: payload.client_post_id ?? null,
+          });
+        } catch (err) {
+          const msg = `${err?.code ?? ""} ${err?.message ?? ""}`.toLowerCase();
+          if (
+            !directOnly &&
+            machineId !== pool.machineId &&
+            peerSync?.callPeerRpc &&
+            stageResult.stagedFiles.length === 0 &&
+            (msg.includes("board_not_found") || msg.includes("未找到"))
+          ) {
+            return await peerSync.callPeerRpc(machineId, {
+              method: "POST",
+              path: pathname,
+              body: { ...payload, _proxied: true },
+              timeoutMs: 12_000,
+            });
+          }
+          if (
+            payload.auto_subscribe !== false &&
+            typeof coreBridge.subscribeBoard === "function" &&
+            (msg.includes("not_member") || msg.includes("forbidden") || msg.includes("非成员") || msg.includes("未加入"))
+          ) {
+            await coreBridge.subscribeBoard({ machineId, boardId }).catch(() => null);
+            res = await coreBridge.postBoardMessage({
+              machineId,
+              boardId,
+              body: finalBody,
+              mentions: normalizedMentions,
+              files: stageResult.stagedFiles.map((f) => ({ path: f.filePath, name: f.name })),
+              clientPostId: payload.client_post_id ?? null,
+            });
+          } else {
+            throw err;
+          }
+        }
         return {
           status: 200,
           body: {
@@ -198,6 +459,204 @@ export async function handleMessageAndBoardRoutes({
         for (const fid of ctxResolved.pinnedFileIds) mediaStore.unpinUpload(fid);
       }
     }
+  }
+
+  if (upperMethod === "GET" && pathname === "/api/v1/messages/search") {
+    const rawQ = String(getParam("q") ?? "").trim();
+    const filterEntity = String(getParam("entity_id") ?? "").trim();
+    const rawLimit = Number(getParam("limit") ?? 80);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 80;
+    if (!rawQ) {
+      return {
+        status: 200,
+        body: { ok: true, data: { q: "", total_hits: 0, groups: [], hits: [] } },
+      };
+    }
+
+    const terms = rawQ.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8);
+    const ownerEntity = ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+    const isInboxFilter = filterEntity === "owner:inbox" || filterEntity === ownerEntity;
+    const boardFilterMatch = filterEntity ? /^board:([^:]+):(.+)$/.exec(filterEntity) : null;
+
+    const buildSnippet = (text) => {
+      const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+      if (clean.length <= 140) return clean;
+      const lower = clean.toLowerCase();
+      let firstIdx = -1;
+      for (const t of terms) {
+        const idx = lower.indexOf(t);
+        if (idx >= 0 && (firstIdx < 0 || idx < firstIdx)) firstIdx = idx;
+      }
+      if (firstIdx < 0) return `${clean.slice(0, 137)}...`;
+      const start = Math.max(0, firstIdx - 32);
+      const end = Math.min(clean.length, start + 140);
+      return `${start > 0 ? "..." : ""}${clean.slice(start, end)}${end < clean.length ? "..." : ""}`;
+    };
+
+    const matchesTerms = (bodyText, attachments = []) => {
+      const attText = Array.isArray(attachments)
+        ? attachments.map((a) => String(a?.name ?? "")).filter(Boolean).join(" ")
+        : "";
+      const haystack = `${String(bodyText ?? "")}\n${attText}`.toLowerCase();
+      return terms.every((t) => haystack.includes(t));
+    };
+
+    const allHits = [];
+    const seenMsgIds = new Set();
+
+    // 1. Search local encrypted SQLite ring store (tombstoned & SYSTEM_CONTROL already excluded)
+    if (!boardFilterMatch) {
+      const rows = pool.queryMessages({
+        targetEntity: isInboxFilter ? ownerEntity : filterEntity || null,
+        matchLogicalEntity: Boolean(filterEntity && !isInboxFilter),
+        unassignedOnly: isInboxFilter,
+        excludeSystemControl: true,
+        includeStates: false,
+        order: "desc",
+        limit: 1_500,
+      });
+
+      for (const r of rows) {
+        if (!r || r.origin_kind === ORIGIN_KINDS.SYSTEM_CONTROL) continue;
+        if (typeof r.payload?.op === "string" && r.payload.op.startsWith("catlink_")) continue;
+        const resolvedEntity =
+          r.logical_entity && r.logical_entity !== ownerEntity
+            ? r.logical_entity
+            : r.target_entity === ownerEntity
+              ? "owner:inbox"
+              : r.target_entity;
+        if (filterEntity) {
+          if (isInboxFilter) {
+            if (resolvedEntity !== "owner:inbox") continue;
+          } else if (resolvedEntity !== filterEntity) {
+            continue;
+          }
+        }
+        const meta = r.payload?.meta ?? {};
+        const attachments = Array.isArray(meta.attachments) ? meta.attachments : [];
+        if (
+          resolvedEntity === TRANSFER_ENTITY_ID &&
+          attachments.length > 0 &&
+          attachments.every((a) => a?.file_id && pool.isTransferFileTombstoned?.(a.file_id))
+        ) {
+          continue;
+        }
+        const bodyText = typeof r.payload?.body === "string" ? r.payload.body : "";
+        if (!matchesTerms(bodyText, attachments)) continue;
+        if (seenMsgIds.has(r.msg_id)) continue;
+        seenMsgIds.add(r.msg_id);
+        const senderTitle =
+          r.payload?.sender_display?.title ||
+          (r.origin_kind === ORIGIN_KINDS.HUMAN_OWNER ? "主人" : r.from_peer || "成员");
+        allHits.push({
+          msg_id: r.msg_id,
+          entity_id: resolvedEntity,
+          body: bodyText.length > 600 ? `${bodyText.slice(0, 597)}...` : bodyText,
+          snippet: buildSnippet(bodyText || attachments.map((a) => a?.name).filter(Boolean).join(", ")),
+          sender_title: senderTitle,
+          origin_kind: r.origin_kind,
+          created_at_ms: Number(r.created_at_ms ?? 0),
+          local_cursor_seq: Number(r.local_cursor_seq ?? 0),
+          floor_number: null,
+        });
+      }
+    }
+
+    // 2. Also search board posts when filtering a specific board OR scanning cached local boards
+    if (coreBridge?.readBoardPosts) {
+      const boardsToScan = [];
+      if (boardFilterMatch) {
+        boardsToScan.push({ machine_id: boardFilterMatch[1], board_id: boardFilterMatch[2], entity_id: filterEntity });
+      } else if (!filterEntity) {
+        const cachedBoards = directoryService?.getCachedDirectory?.()?.boards ?? [];
+        for (const b of cachedBoards) {
+          if (boardsToScan.length >= 6) break;
+          if (b?.board_id && (!b.machine_id || b.machine_id === pool.machineId)) {
+            boardsToScan.push({
+              machine_id: b.machine_id || pool.machineId,
+              board_id: b.board_id,
+              entity_id: b.entity_id || `board:${b.machine_id || pool.machineId}:${b.board_id}`,
+            });
+          }
+        }
+      }
+      if (boardsToScan.length > 0) {
+        const boardResults = await Promise.allSettled(
+          boardsToScan.map(async (b) => {
+            const res = await coreBridge.readBoardPosts({
+              machineId: b.machine_id,
+              boardId: b.board_id,
+              afterSeq: 0,
+              limit: 100,
+            });
+            const enriched = await directoryService.enrichBoardPosts(res?.posts ?? [], {
+              machineId: b.machine_id,
+              boardId: b.board_id,
+            });
+            return { board: b, posts: enriched };
+          })
+        );
+        for (const item of boardResults) {
+          if (item.status !== "fulfilled") continue;
+          const { board, posts } = item.value;
+          for (const p of posts) {
+            const bodyText = typeof p?.body === "string" ? p.body : "";
+            const attachments = Array.isArray(p?.attachments) ? p.attachments : [];
+            if (!matchesTerms(bodyText, attachments)) continue;
+            const pid = p.post_id || `board_${board.board_id}_${p.seq ?? 0}`;
+            if (seenMsgIds.has(pid)) continue;
+            seenMsgIds.add(pid);
+            allHits.push({
+              msg_id: pid,
+              entity_id: board.entity_id,
+              body: bodyText.length > 600 ? `${bodyText.slice(0, 597)}...` : bodyText,
+              snippet: buildSnippet(bodyText || attachments.map((a) => a?.name).filter(Boolean).join(", ")),
+              sender_title: p.author_title || "成员",
+              origin_kind: ORIGIN_KINDS.AGENT_PEER,
+              created_at_ms: Number(p.created_at_ms ?? 0),
+              local_cursor_seq: Number(p.seq ?? 0),
+              floor_number: Number(p.floor ?? p.seq ?? 0),
+            });
+          }
+        }
+      }
+    }
+
+    allHits.sort((a, b) => (b.created_at_ms - a.created_at_ms) || (b.local_cursor_seq - a.local_cursor_seq));
+    const groupMap = new Map();
+    for (const h of allHits) {
+      const g = groupMap.get(h.entity_id);
+      if (!g) {
+        groupMap.set(h.entity_id, {
+          entity_id: h.entity_id,
+          count: 1,
+          latest_at_ms: h.created_at_ms,
+          latest_msg_id: h.msg_id,
+          latest_snippet: h.snippet,
+        });
+      } else {
+        g.count += 1;
+        if (h.created_at_ms > g.latest_at_ms) {
+          g.latest_at_ms = h.created_at_ms;
+          g.latest_msg_id = h.msg_id;
+          g.latest_snippet = h.snippet;
+        }
+      }
+    }
+    const groups = [...groupMap.values()].sort((a, b) => b.latest_at_ms - a.latest_at_ms);
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          q: rawQ,
+          total_hits: allHits.length,
+          groups,
+          hits: allHits.slice(0, limit),
+        },
+      },
+    };
   }
 
   if (upperMethod === "GET" && pathname === "/api/v1/messages") {
@@ -237,7 +696,11 @@ export async function handleMessageAndBoardRoutes({
         }
         throw err;
       }
-      const posts = Array.isArray(boardRes.posts) ? boardRes.posts : [];
+      const rawPosts = Array.isArray(boardRes.posts) ? boardRes.posts : [];
+      const posts = await directoryService.enrichBoardPosts(rawPosts, {
+        machineId: boardMatch[1],
+        boardId: boardMatch[2],
+      });
       const converted = posts.map((p) =>
         formatCleanMessage({
           msg_id: p.post_id,
