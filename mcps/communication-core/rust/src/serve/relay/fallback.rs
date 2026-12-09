@@ -1120,26 +1120,32 @@ fn definite_pre_send(error: &RelayError) -> bool {
 }
 
 fn local_error(error: &RelayError) -> bool {
-    matches!(
-        error.code.as_str(),
-        "relay_route_not_found"
-            | "INVALID_ATTACHMENT"
-            | "ABORT_ERR"
-            | "AbortError"
-            | "ACCESS_PIN_INVALID"
-            | "ACCESS_PIN_REQUIRED"
-            | "ACCESS_TOKEN_INVALID"
-            | "transport_closed"
-            | "relay_frame_too_large"
-            | "relay_bundle_too_large"
-            | "relay_invalid_request"
-            | "relay_config_invalid"
-            | "relay_dedupe_conflict"
-            | "relay_route_changed"
-            | "ENVELOPE_INVALID"
-            | "TOMBSTONED"
-            | "E2E_REQUIRED"
-    ) || error.code.starts_with("E2E_")
+    (error.known_unsent()
+        && matches!(
+            error.code.as_str(),
+            "relay_transport_busy" | "relay_rate_limited"
+        ))
+        || matches!(
+            error.code.as_str(),
+            "relay_route_not_found"
+                | "INVALID_ATTACHMENT"
+                | "ABORT_ERR"
+                | "AbortError"
+                | "ACCESS_PIN_INVALID"
+                | "ACCESS_PIN_REQUIRED"
+                | "ACCESS_TOKEN_INVALID"
+                | "transport_closed"
+                | "relay_frame_too_large"
+                | "relay_bundle_too_large"
+                | "relay_invalid_request"
+                | "relay_config_invalid"
+                | "relay_dedupe_conflict"
+                | "relay_route_changed"
+                | "ENVELOPE_INVALID"
+                | "TOMBSTONED"
+                | "E2E_REQUIRED"
+        )
+        || error.code.starts_with("E2E_")
 }
 
 fn require_route(

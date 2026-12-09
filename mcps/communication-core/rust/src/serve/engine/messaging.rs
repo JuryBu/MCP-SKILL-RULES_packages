@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
-use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use http::Method;
 use serde_json::{json, Value};
 use tokio::time::timeout;
@@ -31,6 +31,11 @@ use crate::serve::store::{
 
 const DEFAULT_EXPIRES_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_WAIT_MS: u64 = 45_000;
+const DISPATCH_PAGE_SIZE: usize = 64;
+const MAX_PREPARED_SCAN: usize = 2048;
+pub(crate) const MAX_CONCURRENT_BUCKETS: usize = 32;
+const LOCAL_DELIVERY_HARD_TIMEOUT: Duration = Duration::from_secs(75);
+const RELAY_TEXT_DELIVERY_HARD_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -748,16 +753,106 @@ pub async fn handle_wait(
     }
 }
 
-/// Process all currently `prepared` deliveries once.
-/// Different `target_key` buckets run concurrently so a slow adapter (e.g. 20s timeout on one target)
-/// never head-of-line blocks unrelated targets, while deliveries to the same `target_key` preserve FIFO order.
-pub async fn dispatch_pending_once(engine: &Arc<CoreEngine>) {
-    let pending = {
-        let store = engine.lock_store();
-        store.list_deliveries(Some(&["prepared"]), 32, None).unwrap_or_default()
-    };
-    if pending.is_empty() {
-        return;
+struct ActiveTargetGuard {
+    engine: Arc<CoreEngine>,
+    target_key: String,
+    wake_on_drop: std::sync::atomic::AtomicBool,
+}
+
+impl ActiveTargetGuard {
+    fn new(engine: Arc<CoreEngine>, target_key: String, wake_on_drop: bool) -> Self {
+        Self {
+            engine,
+            target_key,
+            wake_on_drop: std::sync::atomic::AtomicBool::new(wake_on_drop),
+        }
+    }
+
+    fn suppress_wake(&self) {
+        self.wake_on_drop
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for ActiveTargetGuard {
+    fn drop(&mut self) {
+        self.engine.release_active_dispatch_target(&self.target_key);
+        if self.wake_on_drop.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.engine.shutdown.is_cancelled()
+        {
+            self.engine.wake_dispatcher();
+        }
+    }
+}
+
+fn scan_prepared_buckets(
+    engine: &CoreEngine,
+    scan_limit: usize,
+) -> (Vec<String>, HashMap<String, Vec<Value>>) {
+    let cap = scan_limit.max(1);
+    let mut pending: Vec<Value> = Vec::new();
+    let initial_cursor = engine.take_dispatch_scan_cursor();
+    let mut after_id = initial_cursor.clone();
+    let mut reached_end = false;
+
+    while pending.len() < cap && !engine.shutdown.is_cancelled() {
+        let remaining = (cap - pending.len()).min(DISPATCH_PAGE_SIZE);
+        let page = {
+            let store = engine.lock_store();
+            store
+                .list_deliveries(Some(&["prepared"]), remaining, after_id.as_deref())
+                .unwrap_or_default()
+        };
+        let page_len = page.len();
+        if page_len == 0 {
+            reached_end = true;
+            break;
+        }
+        after_id = page
+            .last()
+            .and_then(|d| d.get("delivery_id").and_then(Value::as_str))
+            .map(str::to_string);
+        pending.extend(page);
+        if page_len < remaining || after_id.is_none() {
+            reached_end = true;
+            break;
+        }
+    }
+
+    if reached_end {
+        engine.set_dispatch_scan_cursor(None);
+        if pending.is_empty() && initial_cursor.is_some() && !engine.shutdown.is_cancelled() {
+            let mut wrap_after: Option<String> = None;
+            let mut wrap_end = false;
+            while pending.len() < cap && !engine.shutdown.is_cancelled() {
+                let remaining = (cap - pending.len()).min(DISPATCH_PAGE_SIZE);
+                let page = {
+                    let store = engine.lock_store();
+                    store
+                        .list_deliveries(Some(&["prepared"]), remaining, wrap_after.as_deref())
+                        .unwrap_or_default()
+                };
+                let page_len = page.len();
+                if page_len == 0 {
+                    wrap_end = true;
+                    break;
+                }
+                wrap_after = page
+                    .last()
+                    .and_then(|d| d.get("delivery_id").and_then(Value::as_str))
+                    .map(str::to_string);
+                pending.extend(page);
+                if page_len < remaining || wrap_after.is_none() {
+                    wrap_end = true;
+                    break;
+                }
+            }
+            if !wrap_end {
+                engine.set_dispatch_scan_cursor(wrap_after);
+            }
+        }
+    } else {
+        engine.set_dispatch_scan_cursor(after_id);
     }
 
     let mut buckets: HashMap<String, Vec<Value>> = HashMap::new();
@@ -774,23 +869,214 @@ pub async fn dispatch_pending_once(engine: &Arc<CoreEngine>) {
         buckets.entry(key).or_default().push(delivery);
     }
 
-    if bucket_order.len() <= 1 {
-        if let Some(first_key) = bucket_order.into_iter().next() {
-            if let Some(items) = buckets.remove(&first_key) {
-                dispatch_target_bucket(engine, items).await;
+    for items in buckets.values_mut() {
+        if items.len() > 1 {
+            items.sort_by(|a, b| {
+                let ca = a.get("created_at").and_then(Value::as_str).unwrap_or("");
+                let cb = b.get("created_at").and_then(Value::as_str).unwrap_or("");
+                let da = a.get("delivery_id").and_then(Value::as_str).unwrap_or("");
+                let db = b.get("delivery_id").and_then(Value::as_str).unwrap_or("");
+                ca.cmp(cb).then_with(|| da.cmp(db))
+            });
+        }
+    }
+
+    (bucket_order, buckets)
+}
+
+/// Returns true if a bucket has an expired row that must be drained promptly, OR (when the target
+/// is NOT in shared target-level unavailable backoff) at least one row ready to attempt now.
+fn bucket_has_actionable_item(engine: &CoreEngine, target_key: &str, items: &[Value]) -> bool {
+    let now_utc = Utc::now();
+    let target_backed_off = engine.is_target_in_unavailable_backoff(target_key);
+    for delivery in items {
+        let Some(did) = delivery.get("delivery_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !target_backed_off && !engine.is_delivery_in_backoff(did) {
+            return true;
+        }
+        if let Some(mid) = delivery.get("message_id").and_then(Value::as_str) {
+            let expired = {
+                let store = engine.lock_store();
+                store
+                    .get_message(mid)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| {
+                        m.pointer("/envelope/expires_at")
+                            .and_then(Value::as_str)
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.to_utc() <= now_utc)
+                    })
+                    .unwrap_or(false)
+            };
+            if expired {
+                return true;
             }
         }
+    }
+    false
+}
+
+/// Non-blocking scheduler step used by the background dispatch loop:
+/// spawns at most `MAX_CONCURRENT_BUCKETS` independent per-target worker tasks tracked in `workers`
+/// (so graceful shutdown drains in-flight host receipts cleanly) without any batch barrier.
+pub fn spawn_ready_dispatch_buckets(
+    engine: &Arc<CoreEngine>,
+    workers: &mut tokio::task::JoinSet<()>,
+) -> usize {
+    spawn_ready_dispatch_buckets_with_limit(engine, workers, MAX_PREPARED_SCAN)
+}
+
+pub fn spawn_ready_dispatch_buckets_with_limit(
+    engine: &Arc<CoreEngine>,
+    workers: &mut tokio::task::JoinSet<()>,
+    scan_limit: usize,
+) -> usize {
+    if engine.shutdown.is_cancelled() {
+        return 0;
+    }
+    let prev_cursor = engine.take_dispatch_scan_cursor();
+    let (bucket_order, mut buckets) = scan_prepared_buckets(engine, scan_limit);
+    if bucket_order.is_empty() {
+        return 0;
+    }
+    let permits = engine.dispatch_bucket_permits();
+    let mut spawned = 0usize;
+    let mut slots_exhausted = false;
+    for key in bucket_order {
+        if engine.shutdown.is_cancelled() {
+            break;
+        }
+        let Some(items) = buckets.remove(&key) else {
+            continue;
+        };
+        if !bucket_has_actionable_item(engine, &key, &items) {
+            continue;
+        }
+        if !engine.try_claim_active_dispatch_target(&key) {
+            continue;
+        }
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            engine.release_active_dispatch_target(&key);
+            slots_exhausted = true;
+            break;
+        };
+        let eng = Arc::clone(engine);
+        let key_for_worker = key.clone();
+        let guard = ActiveTargetGuard::new(Arc::clone(engine), key, true);
+        workers.spawn(async move {
+            // Drop order is LIFO: `_permit` drops FIRST (freeing the concurrency slot),
+            // then `_guard` drops SECOND (releasing target lock + waking dispatcher cleanly).
+            let _guard = guard;
+            let _permit = permit;
+            let hit_target_backoff = dispatch_target_bucket(&eng, &key_for_worker, items).await;
+            if hit_target_backoff && eng.dispatch_bucket_permits().available_permits() > 0 {
+                // Target entered shared backoff and slots are not saturated: do not immediately
+                // self-wake to hammer the same offline target again.
+                _guard.suppress_wake();
+            }
+        });
+        spawned += 1;
+    }
+    if slots_exhausted {
+        // Restore cursor so unspawned buckets in the current window are picked up as soon as a slot frees
+        engine.set_dispatch_scan_cursor(prev_cursor);
+    }
+    spawned
+}
+
+/// Streaming single-pass dispatcher (used by synchronous tests and explicit drains):
+/// uses `FuturesUnordered` + `Semaphore(MAX_CONCURRENT_BUCKETS)` with NO batch barrier so a slow
+/// target in slot 1 NEVER blocks the 33rd target once any other slot frees.
+pub async fn dispatch_pending_once(engine: &Arc<CoreEngine>) {
+    dispatch_pending_once_with_limit(engine, MAX_PREPARED_SCAN).await;
+}
+
+pub async fn dispatch_pending_once_with_limit(engine: &Arc<CoreEngine>, scan_limit: usize) {
+    let (bucket_order, mut buckets) = scan_prepared_buckets(engine, scan_limit);
+    if bucket_order.is_empty() {
         return;
     }
 
-    let futs = bucket_order
-        .into_iter()
-        .filter_map(|k| buckets.remove(&k))
-        .map(|items| dispatch_target_bucket(engine, items));
-    join_all(futs).await;
+    let permits = engine.dispatch_bucket_permits();
+    let mut in_flight = FuturesUnordered::new();
+
+    for key in bucket_order {
+        if engine.shutdown.is_cancelled() {
+            break;
+        }
+        let Some(items) = buckets.remove(&key) else {
+            continue;
+        };
+        if !bucket_has_actionable_item(engine, &key, &items) {
+            continue;
+        }
+        if !engine.try_claim_active_dispatch_target(&key) {
+            continue;
+        }
+        let permit = loop {
+            match permits.clone().try_acquire_owned() {
+                Ok(p) => break Some(p),
+                Err(_) => {
+                    if in_flight.next().await.is_none() {
+                        break permits.clone().acquire_owned().await.ok();
+                    }
+                }
+            }
+        };
+        let Some(permit) = permit else {
+            engine.release_active_dispatch_target(&key);
+            break;
+        };
+        let eng = Arc::clone(engine);
+        let key_for_worker = key.clone();
+        let guard = ActiveTargetGuard::new(Arc::clone(engine), key, false);
+        in_flight.push(tokio::spawn(async move {
+            let _guard = guard;
+            let _permit = permit;
+            let _ = dispatch_target_bucket(&eng, &key_for_worker, items).await;
+        }));
+    }
+
+    while in_flight.next().await.is_some() {}
 }
 
-async fn dispatch_target_bucket(engine: &Arc<CoreEngine>, bucket: Vec<Value>) {
+/// Outer defensive timeout for a single delivery attempt.
+/// Returns `None` for cross-machine attachment transfers so M4's own inner queue wait,
+/// per-frame stall timeout, LAN gate timeout, and dynamic byte-size deadline govern the transfer
+/// without ever truncating a legitimately queued or progressing large attachment into `unknown`.
+pub fn delivery_hard_timeout(
+    engine: &CoreEngine,
+    message: &Value,
+    delivery: &Value,
+) -> Option<Duration> {
+    let snapshot = &delivery["target_snapshot"];
+    let adapter_id = snapshot["adapter_id"].as_str().unwrap_or("");
+    let machine_id = snapshot["machine_id"].as_str().unwrap_or("");
+    let is_remote = adapter_id == "core-remote-relay"
+        || (!machine_id.is_empty() && machine_id != engine.local_machine_id);
+    if is_remote {
+        if has_non_empty_attachments(message) {
+            None
+        } else {
+            Some(RELAY_TEXT_DELIVERY_HARD_TIMEOUT)
+        }
+    } else {
+        Some(LOCAL_DELIVERY_HARD_TIMEOUT)
+    }
+}
+
+/// Returns `true` when this bucket hit a target-level unavailable/capacity backoff.
+async fn dispatch_target_bucket(
+    engine: &Arc<CoreEngine>,
+    target_key: &str,
+    bucket: Vec<Value>,
+) -> bool {
+    let mut skip_when_idle = false;
+    let mut hit_target_backoff = false;
+
     for delivery in bucket {
         if engine.shutdown.is_cancelled() {
             break;
@@ -798,9 +1084,6 @@ async fn dispatch_target_bucket(engine: &Arc<CoreEngine>, bucket: Vec<Value>) {
         let Some(delivery_id) = delivery.get("delivery_id").and_then(Value::as_str).map(str::to_string) else {
             continue;
         };
-        if engine.is_delivery_in_backoff(&delivery_id) {
-            continue;
-        }
         let Some(message_id) = delivery.get("message_id").and_then(Value::as_str).map(str::to_string) else {
             continue;
         };
@@ -814,10 +1097,11 @@ async fn dispatch_target_bucket(engine: &Arc<CoreEngine>, bucket: Vec<Value>) {
             continue;
         };
 
-        // Check expiration before dispatching
+        // Always drain expired rows even when target or delivery is in backoff
         if let Some(exp_str) = message.pointer("/envelope/expires_at").and_then(Value::as_str) {
             if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(exp_str) {
                 if exp.to_utc() <= Utc::now() {
+                    engine.clear_delivery_backoff(&delivery_id);
                     let patch = json!({
                         "status": "expired",
                         "updated_at": now_iso(),
@@ -829,6 +1113,21 @@ async fn dispatch_target_bucket(engine: &Arc<CoreEngine>, bucket: Vec<Value>) {
                     continue;
                 }
             }
+        }
+
+        if hit_target_backoff
+            || engine.is_target_in_unavailable_backoff(target_key)
+            || engine.is_delivery_in_backoff(&delivery_id)
+        {
+            continue;
+        }
+
+        let delivery_policy = message
+            .pointer("/envelope/delivery_policy")
+            .and_then(Value::as_str)
+            .unwrap_or("next_model_boundary");
+        if skip_when_idle && delivery_policy == "when_idle" {
+            continue;
         }
 
         // Transition prepared -> dispatching
@@ -849,14 +1148,52 @@ async fn dispatch_target_bucket(engine: &Arc<CoreEngine>, bucket: Vec<Value>) {
             continue;
         }
 
-        let outcome = execute_single_delivery(engine, &message, &delivery).await;
+        let outcome = match delivery_hard_timeout(engine, &message, &delivery) {
+            Some(hard_timeout) => match timeout(
+                hard_timeout,
+                execute_single_delivery(engine, &message, &delivery),
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(_) => DeliveryExecOutcome::Unknown(
+                    "delivery_dispatch_timeout".to_string(),
+                    format!(
+                        "单次投递超过 {} 秒防御性超时上限，状态未知",
+                        hard_timeout.as_secs()
+                    ),
+                ),
+            },
+            None => execute_single_delivery(engine, &message, &delivery).await,
+        };
         let (final_status, outcome_label, err_val, evidence_val) = match outcome {
             DeliveryExecOutcome::Accepted(ev) => {
                 engine.clear_delivery_backoff(&delivery_id);
+                engine.clear_target_unavailable_backoff(target_key);
                 ("accepted", Some("accepted"), Value::Null, ev)
             }
             DeliveryExecOutcome::Busy(code, msg) => {
                 let delay = engine.record_delivery_busy_backoff(&delivery_id);
+                let is_target_level_failure = matches!(
+                    code.as_str(),
+                    "unavailable"
+                        | "relay_transport_busy"
+                        | "relay_rate_limited"
+                        | "NODE_BUSY"
+                        | "NODE_DRAINING"
+                        | "NO_ACTIVE_CLOUD_NODES"
+                        | "NO_FALLBACK_TRANSPORT"
+                        | "windsurf_bridge_spawn_failed"
+                );
+                if is_target_level_failure {
+                    // Target-level failure (`unavailable`, `relay_transport_busy`, etc.):
+                    // apply shared target backoff so 32 queued offline rows NEVER storm RPCs!
+                    engine.record_target_unavailable_backoff(target_key);
+                    hit_target_backoff = true;
+                } else if delivery_policy == "when_idle" {
+                    // Normal `when_idle` busy MUST NOT block urgent `next_model_boundary` sends
+                    skip_when_idle = true;
+                }
                 // Do not flood `message_events` on repeated busy ticks; pass None for outcome_label after attempt 1
                 let label = if next_attempt <= 1 { Some("busy") } else { None };
                 (
@@ -966,6 +1303,7 @@ async fn dispatch_target_bucket(engine: &Arc<CoreEngine>, bucket: Vec<Value>) {
         }
         engine.notify_message_event(&message_id);
     }
+    hit_target_backoff
 }
 
 /// Asynchronously reconcile recent `unknown` CatLink owner-outbound deliveries against
@@ -1412,28 +1750,59 @@ async fn execute_single_delivery(
                 )
             }
             Err(e) => {
-                let is_pre_send = matches!(
-                    e.code.as_str(),
-                    "relay_route_not_found"
-                        | "relay_frame_too_large"
-                        | "relay_bundle_too_large"
-                        | "relay_dedupe_conflict"
-                        | "forbidden"
-                        | "invalid_input"
-                );
-                {
+                // Trust M4's structured `known_unsent` disposition (never infer pre-send solely from
+                // error codes like `TOMBSTONED` that can occur both locally and post-send on cloud nodes!).
+                let is_transient_unsent = e.known_unsent
+                    && matches!(
+                        e.code.as_str(),
+                        "relay_transport_busy"
+                            | "relay_rate_limited"
+                            | "NODE_BUSY"
+                            | "NODE_DRAINING"
+                            | "NO_ACTIVE_CLOUD_NODES"
+                            | "NO_FALLBACK_TRANSPORT"
+                    );
+                let is_pre_send = e.known_unsent
+                    && !is_transient_unsent
+                    && matches!(
+                        e.code.as_str(),
+                        "relay_route_not_found"
+                            | "relay_route_changed"
+                            | "relay_frame_too_large"
+                            | "relay_bundle_too_large"
+                            | "relay_dedupe_conflict"
+                            | "relay_invalid_request"
+                            | "INVALID_ATTACHMENT"
+                            | "LAN_BUNDLE_INVALID"
+                            | "LAN_BUNDLE_TOO_LARGE"
+                            | "BUNDLE_TOO_LARGE"
+                            | "bundle_transport_unavailable"
+                            | "ENVELOPE_INVALID"
+                            | "TOMBSTONED"
+                            | "forbidden"
+                            | "invalid_input"
+                    );
+                if is_transient_unsent {
                     let store = engine.lock_store();
-                    let mut failed_rec = dispatch_record;
-                    failed_rec["phase"] = json!("unknown");
-                    if is_pre_send {
-                        failed_rec["failed_before_send"] = json!({ "code": e.code });
-                    }
-                    let _ = store.update_relay_dispatch(&request_id, "submitting", &failed_rec);
-                }
-                if is_pre_send {
-                    DeliveryExecOutcome::FailedBeforeSend(e.code, e.message)
+                    let mut retry_rec = dispatch_record;
+                    retry_rec["phase"] = json!("prepared");
+                    let _ = store.update_relay_dispatch(&request_id, "submitting", &retry_rec);
+                    DeliveryExecOutcome::Busy(e.code, e.message)
                 } else {
-                    DeliveryExecOutcome::Unknown("relay_provider_error".to_string(), e.message)
+                    {
+                        let store = engine.lock_store();
+                        let mut failed_rec = dispatch_record;
+                        failed_rec["phase"] = json!("unknown");
+                        if is_pre_send {
+                            failed_rec["failed_before_send"] = json!({ "code": e.code });
+                        }
+                        let _ = store.update_relay_dispatch(&request_id, "submitting", &failed_rec);
+                    }
+                    if is_pre_send {
+                        DeliveryExecOutcome::FailedBeforeSend(e.code, e.message)
+                    } else {
+                        DeliveryExecOutcome::Unknown("relay_provider_error".to_string(), e.message)
+                    }
                 }
             }
         };

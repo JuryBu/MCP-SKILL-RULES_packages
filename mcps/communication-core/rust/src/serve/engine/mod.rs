@@ -17,7 +17,7 @@ pub mod reply_forwarder;
 pub mod reply_overdue;
 pub mod status;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::serve::channels::catlink::CatLinkClient;
@@ -140,6 +140,10 @@ pub struct CoreEngine {
     relay_peer_policies: RwLock<HashMap<String, RelayPeerInboundPolicy>>,
     channel_attachment_ledger: Mutex<HashMap<(String, String, String), ChannelAttachmentLedgerEntry>>,
     delivery_retry_after: Mutex<HashMap<String, (u32, Instant)>>,
+    target_unavailable_backoff: Mutex<HashMap<String, (u32, Instant)>>,
+    dispatch_scan_cursor: Mutex<Option<String>>,
+    active_dispatch_targets: Mutex<HashSet<String>>,
+    dispatch_bucket_permits: Arc<Semaphore>,
     catlink_query_backoff: Mutex<HashMap<String, (u32, Instant)>>,
     recovery_cooldown: Mutex<HashMap<String, Instant>>,
     qq_offline_tracker: Mutex<QqOfflineTracker>,
@@ -373,6 +377,10 @@ impl CoreEngine {
             relay_peer_policies: RwLock::new(HashMap::new()),
             channel_attachment_ledger: Mutex::new(HashMap::new()),
             delivery_retry_after: Mutex::new(HashMap::new()),
+            target_unavailable_backoff: Mutex::new(HashMap::new()),
+            dispatch_scan_cursor: Mutex::new(None),
+            active_dispatch_targets: Mutex::new(HashSet::new()),
+            dispatch_bucket_permits: Arc::new(Semaphore::new(messaging::MAX_CONCURRENT_BUCKETS)),
             catlink_query_backoff: Mutex::new(HashMap::new()),
             recovery_cooldown: Mutex::new(HashMap::new()),
             qq_offline_tracker: Mutex::new(QqOfflineTracker::default()),
@@ -472,6 +480,66 @@ impl CoreEngine {
         if let Ok(mut map) = self.delivery_retry_after.lock() {
             map.remove(delivery_id);
         }
+    }
+
+    pub fn is_target_in_unavailable_backoff(&self, target_key: &str) -> bool {
+        if let Ok(map) = self.target_unavailable_backoff.lock() {
+            if let Some((_, until)) = map.get(target_key) {
+                return Instant::now() < *until;
+            }
+        }
+        false
+    }
+
+    pub fn record_target_unavailable_backoff(&self, target_key: &str) -> Duration {
+        if let Ok(mut map) = self.target_unavailable_backoff.lock() {
+            if map.len() > 2048 {
+                let now = Instant::now();
+                map.retain(|_, (_, until)| *until > now);
+            }
+            let count = map.get(target_key).map(|(c, _)| c.saturating_add(1)).unwrap_or(1);
+            let secs = (1u64 << count.min(5)).min(30);
+            let delay = Duration::from_secs(secs);
+            map.insert(target_key.to_string(), (count, Instant::now() + delay));
+            return delay;
+        }
+        Duration::from_secs(2)
+    }
+
+    pub fn clear_target_unavailable_backoff(&self, target_key: &str) {
+        if let Ok(mut map) = self.target_unavailable_backoff.lock() {
+            map.remove(target_key);
+        }
+    }
+
+    pub fn take_dispatch_scan_cursor(&self) -> Option<String> {
+        self.dispatch_scan_cursor
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn set_dispatch_scan_cursor(&self, cursor: Option<String>) {
+        if let Ok(mut g) = self.dispatch_scan_cursor.lock() {
+            *g = cursor;
+        }
+    }
+
+    pub fn try_claim_active_dispatch_target(&self, target_key: &str) -> bool {
+        if let Ok(mut g) = self.active_dispatch_targets.lock() {
+            return g.insert(target_key.to_string());
+        }
+        false
+    }
+
+    pub fn release_active_dispatch_target(&self, target_key: &str) {
+        if let Ok(mut g) = self.active_dispatch_targets.lock() {
+            g.remove(target_key);
+        }
+    }
+
+    pub fn dispatch_bucket_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.dispatch_bucket_permits)
     }
 
     pub fn is_catlink_query_in_backoff(&self, delivery_id: &str) -> bool {
@@ -580,15 +648,30 @@ impl CoreEngine {
     pub fn spawn_background_loops(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
         let mut handles = Vec::new();
 
-        // 1) Message delivery dispatch loop (instant wakeup + 250ms fallback tick)
+        // 1) Message delivery dispatch loop (non-blocking fan-out: instant wakeup + 250ms fallback tick)
+        // Tracks every spawned worker in a JoinSet so graceful shutdown stops accepting new work,
+        // drains in-flight host receipts within the bounded shutdown budget, and aborts any stubborn
+        // stalled workers cleanly before releasing the SQLite lease.
         let disp_engine = Arc::clone(self);
         handles.push(tokio::spawn(async move {
+            let mut workers: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             loop {
-                messaging::dispatch_pending_once(&disp_engine).await;
+                while workers.try_join_next().is_some() {}
+                messaging::spawn_ready_dispatch_buckets(&disp_engine, &mut workers);
                 tokio::select! {
                     _ = disp_engine.shutdown.cancelled() => break,
                     _ = disp_engine.dispatch_notify.notified() => {},
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+                }
+            }
+            if !workers.is_empty() {
+                let drained = tokio::time::timeout(Duration::from_millis(1_800), async {
+                    while workers.join_next().await.is_some() {}
+                })
+                .await;
+                if drained.is_err() {
+                    workers.abort_all();
+                    while workers.join_next().await.is_some() {}
                 }
             }
         }));

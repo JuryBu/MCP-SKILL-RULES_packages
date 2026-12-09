@@ -915,10 +915,10 @@ impl RelayBridge for M4RelayBridge {
         let transport = Arc::clone(&self.transport);
         let cancel = self.shutdown.clone();
         Box::pin(async move {
-            transport
-                .send(&req, &cancel)
-                .await
-                .map_err(|e| EngineError::new(e.code, e.message))
+            transport.send(&req, &cancel).await.map_err(|e| {
+                let unsent = e.known_unsent();
+                EngineError::new(e.code, e.message).with_known_unsent(unsent)
+            })
         })
     }
 

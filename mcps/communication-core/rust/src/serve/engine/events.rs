@@ -6,9 +6,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::serve::config::PrincipalConfig;
@@ -1261,6 +1263,132 @@ fn select_sub_id_or_alias(args: &Value) -> Result<&str, EngineError> {
         .ok_or_else(|| EngineError::invalid_input("需要提供 subscription_id 或 alias"))
 }
 
+/// Inspect the real underlying `deliveries` row for an event-triggered core message
+/// (parity with Node `src/core.mjs:1828-1858`), ensuring `event_deliveries` NEVER turns
+/// false-green `accepted` while the message is still `prepared`/`busy` in `deliveries`
+/// (which broke recurring timer per-target coalescing on offline/busy targets).
+fn inspect_event_core_delivery(
+    engine: &CoreEngine,
+    message_id: &str,
+    now_ms: i64,
+) -> (EventDeliveryOutcome, Option<i64>, Option<String>, bool) {
+    let delivery_opt = {
+        let store = engine.lock_store();
+        store.get_delivery_for_message(message_id).ok().flatten()
+    };
+    let Some(delivery) = delivery_opt else {
+        return (
+            EventDeliveryOutcome::Retry,
+            Some(now_ms.saturating_add(3_000)),
+            Some("delivery_unconfirmed".to_string()),
+            false,
+        );
+    };
+    let status = delivery
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    match status {
+        "accepted" => (EventDeliveryOutcome::Accepted, None, None, false),
+        "expired" => (
+            EventDeliveryOutcome::Expired,
+            None,
+            Some("expired".to_string()),
+            false,
+        ),
+        "failed_before_send" | "unsupported" => {
+            let code = delivery
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .unwrap_or(status)
+                .to_string();
+            (EventDeliveryOutcome::Failed, None, Some(code), true)
+        }
+        "prepared" | "dispatching" => {
+            if status == "prepared" {
+                engine.wake_dispatcher();
+            }
+            let retry_after_ms = delivery
+                .pointer("/evidence/retry_after_ms")
+                .or_else(|| delivery.pointer("/evidence/evidence/retry_after_ms"))
+                .and_then(Value::as_i64)
+                .unwrap_or(5_000)
+                .clamp(2_000, 30_000);
+            let is_busy = delivery.pointer("/evidence/outcome").and_then(Value::as_str) == Some("busy");
+            if is_busy {
+                let err_code = delivery
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("delivery_busy")
+                    .to_string();
+                (
+                    EventDeliveryOutcome::Busy,
+                    Some(now_ms.saturating_add(retry_after_ms)),
+                    Some(err_code),
+                    false,
+                )
+            } else {
+                (
+                    EventDeliveryOutcome::Retry,
+                    Some(now_ms.saturating_add(3_000)),
+                    Some("delivery_busy".to_string()),
+                    false,
+                )
+            }
+        }
+        // Fail-closed parity with Node `src/core.mjs:1852`: any `unknown` core delivery
+        // (including cross-machine `relay_provider_error`, `delivery_dispatch_timeout`, etc.)
+        // may still be promoted to `accepted` by a late delivery_ack / receipt reconciliation,
+        // so keep `event_deliveries` in read-only reconciliation (`Retry`) bound to the original
+        // `core_message_id` — NEVER mark permanently failed and let recurring timers duplicate!
+        "unknown" => (
+            EventDeliveryOutcome::Retry,
+            Some(now_ms.saturating_add(10_000)),
+            Some("delivery_unconfirmed".to_string()),
+            false,
+        ),
+        _ => (
+            EventDeliveryOutcome::Retry,
+            Some(now_ms.saturating_add(3_000)),
+            Some("delivery_unconfirmed".to_string()),
+            false,
+        ),
+    }
+}
+
+/// Wait briefly for the background dispatcher to complete the first delivery attempt
+/// for a newly staged event core message (zero added latency once accepted or busy).
+async fn wait_for_initial_event_delivery_attempt(
+    engine: &CoreEngine,
+    message_id: &str,
+    ev_rx: &mut tokio::sync::broadcast::Receiver<String>,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1_500);
+    loop {
+        let settled_or_attempted = {
+            let store = engine.lock_store();
+            match store.get_delivery_for_message(message_id).ok().flatten() {
+                Some(d) => {
+                    let st = d.get("status").and_then(Value::as_str).unwrap_or("prepared");
+                    let attempts = d.get("attempt_count").and_then(Value::as_i64).unwrap_or(0);
+                    (st != "prepared" && st != "dispatching") || (st == "prepared" && attempts >= 1)
+                }
+                None => true,
+            }
+        };
+        if settled_or_attempted || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::select! {
+            _ = engine.shutdown.cancelled() => break,
+            res = timeout(remaining.min(Duration::from_millis(100)), ev_rx.recv()) => {
+                let _ = res;
+            }
+        }
+    }
+}
+
 /// Background tick: evaluates due `timer` & `local_file` subscriptions and delivers ready event batches.
 pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
     let now_ms = Utc::now().timestamp_millis();
@@ -1501,7 +1629,10 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
         let first = &rows[0];
         let rendered = render_external_event_batch(&rows);
         let mut settled_outcome = EventDeliveryOutcome::Accepted;
-        let mut core_msg_id: Option<String> = None;
+        let mut core_msg_id: Option<String> = first.delivery.core_message_id.clone();
+        let mut next_retry_at: Option<i64> = None;
+        let mut settle_error: Option<String> = None;
+        let mut permanent = false;
 
         match &first.delivery.target {
             EventTarget::Conversation { identity } => {
@@ -1519,7 +1650,7 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                             })
                     });
                 if owner_principal_exists {
-                    // Match Node `src/core.mjs:1809-1895` verbatim:
+                    // Match Node `src/core.mjs:1809-1925` verbatim:
                     // caller = { machine_id, host: "event", surface: "system", conversation_id: subscription_id }
                     // origin = { kind: "external_event", channel: "event_hub", source_ref: "<sub_id>:<batch_key>" }
                     let event_caller = StoreIdentity {
@@ -1528,72 +1659,143 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                         surface: "system".to_string(),
                         conversation_id: first.subscription.subscription_id.clone(),
                     };
-                    let event_principal = crate::serve::config::PrincipalConfig {
-                        id: "system:event-notifier".to_string(),
-                        token: String::new(),
-                        identity: crate::serve::config::IdentityConfig {
-                            machine_id: event_caller.machine_id.clone(),
-                            host: event_caller.host.clone(),
-                            surface: event_caller.surface.clone(),
-                            conversation_id: event_caller.conversation_id.clone(),
-                        },
-                        caller_scope: None,
-                        address_book_identity_bound: false,
-                        allowed_targets: Vec::new(),
-                        allowed_target_scopes: vec![crate::serve::config::ScopeConfig {
-                            machine_id: identity.machine_id.clone(),
-                            host: identity.host.clone(),
-                            surface: identity.surface.clone(),
-                        }],
-                        origin_kinds: vec!["external_event".to_string()],
-                        allowed_channel_reads: Vec::new(),
-                        allowed_channel_downloads: Vec::new(),
-                        allowed_host_lists: Vec::new(),
-                        allowed_host_snapshots: Vec::new(),
-                        channel_component: None,
+                    let dedupe_key = safe_utf8_prefix(&first.lease.batch_key, 128).to_string();
+                    let source_key = identity_key(&event_caller).unwrap_or_default();
+
+                    // 1) Reconcile existing core message first (never re-stage duplicates!)
+                    let existing_mid: Option<String> = {
+                        let store = engine.lock_store();
+                        let by_id = first
+                            .delivery
+                            .core_message_id
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .and_then(|mid| store.get_message(mid).ok().flatten())
+                            .filter(|m| {
+                                m.get("source_key").and_then(Value::as_str) == Some(source_key.as_str())
+                                    && m.get("dedupe_key").and_then(Value::as_str) == Some(dedupe_key.as_str())
+                            })
+                            .and_then(|m| m.get("message_id").and_then(Value::as_str).map(str::to_string));
+                        by_id.or_else(|| {
+                            store
+                                .find_message_by_dedupe(&source_key, &dedupe_key)
+                                .ok()
+                                .flatten()
+                                .and_then(|m| m.get("message_id").and_then(Value::as_str).map(str::to_string))
+                        })
                     };
-                    let source_ref = format!(
-                        "{}:{}",
-                        first.subscription.subscription_id, first.lease.batch_key
-                    );
-                    let expires_at_val = match first.delivery.expires_at {
-                        Some(ms) => DateTime::from_timestamp_millis(ms)
-                            .map(|dt| json!(dt.to_rfc3339_opts(SecondsFormat::Millis, true)))
-                            .unwrap_or(Value::Null),
-                        None => Value::Null,
-                    };
-                    let send_args = json!({
-                        "caller": event_caller,
-                        "target": {
-                            "machine_id": identity.machine_id,
-                            "host": identity.host,
-                            "surface": identity.surface,
-                            "conversation_id": identity.conversation_id,
-                        },
-                        "origin": {
-                            "kind": "external_event",
-                            "channel": "event_hub",
-                            "source_ref": source_ref,
-                        },
-                        "dedupe_key": safe_utf8_prefix(&first.lease.batch_key, 128),
-                        "delivery_policy": match first.delivery.delivery_policy {
-                            EventDeliveryPolicy::WhenIdle => "when_idle",
-                            EventDeliveryPolicy::NextModelBoundary => "next_model_boundary",
-                        },
-                        "expires_at": expires_at_val,
-                        "reply_required": false,
-                        "text": rendered,
-                    });
-                    match handle_send_message(engine, &event_principal, &event_caller, &send_args).await {
-                        Ok(res) => {
-                            core_msg_id = res.pointer("/message/message_id").and_then(Value::as_str).map(str::to_string);
-                        }
-                        Err(_) => {
-                            settled_outcome = EventDeliveryOutcome::Retry;
+
+                    if let Some(mid) = existing_mid {
+                        core_msg_id = Some(mid.clone());
+                        let (out, retry_at, err, perm) =
+                            inspect_event_core_delivery(engine, &mid, Utc::now().timestamp_millis());
+                        settled_outcome = out;
+                        next_retry_at = retry_at;
+                        settle_error = err;
+                        permanent = perm;
+                    } else if first.reconcile_only(now_ms) {
+                        settled_outcome = EventDeliveryOutcome::Expired;
+                        settle_error = Some("expired".to_string());
+                    } else {
+                        let event_principal = crate::serve::config::PrincipalConfig {
+                            id: "system:event-notifier".to_string(),
+                            token: String::new(),
+                            identity: crate::serve::config::IdentityConfig {
+                                machine_id: event_caller.machine_id.clone(),
+                                host: event_caller.host.clone(),
+                                surface: event_caller.surface.clone(),
+                                conversation_id: event_caller.conversation_id.clone(),
+                            },
+                            caller_scope: None,
+                            address_book_identity_bound: false,
+                            allowed_targets: Vec::new(),
+                            allowed_target_scopes: vec![crate::serve::config::ScopeConfig {
+                                machine_id: identity.machine_id.clone(),
+                                host: identity.host.clone(),
+                                surface: identity.surface.clone(),
+                            }],
+                            origin_kinds: vec!["external_event".to_string()],
+                            allowed_channel_reads: Vec::new(),
+                            allowed_channel_downloads: Vec::new(),
+                            allowed_host_lists: Vec::new(),
+                            allowed_host_snapshots: Vec::new(),
+                            channel_component: None,
+                        };
+                        let source_ref = format!(
+                            "{}:{}",
+                            first.subscription.subscription_id, first.lease.batch_key
+                        );
+                        let expires_at_val = match first.delivery.expires_at {
+                            Some(ms) => DateTime::from_timestamp_millis(ms)
+                                .map(|dt| json!(dt.to_rfc3339_opts(SecondsFormat::Millis, true)))
+                                .unwrap_or(Value::Null),
+                            None => Value::Null,
+                        };
+                        let send_args = json!({
+                            "caller": event_caller,
+                            "target": {
+                                "machine_id": identity.machine_id,
+                                "host": identity.host,
+                                "surface": identity.surface,
+                                "conversation_id": identity.conversation_id,
+                            },
+                            "origin": {
+                                "kind": "external_event",
+                                "channel": "event_hub",
+                                "source_ref": source_ref,
+                            },
+                            "dedupe_key": dedupe_key,
+                            "delivery_policy": match first.delivery.delivery_policy {
+                                EventDeliveryPolicy::WhenIdle => "when_idle",
+                                EventDeliveryPolicy::NextModelBoundary => "next_model_boundary",
+                            },
+                            "expires_at": expires_at_val,
+                            "reply_required": false,
+                            "text": rendered,
+                        });
+                        let mut ev_rx = engine.subscribe_message_events();
+                        match handle_send_message(engine, &event_principal, &event_caller, &send_args).await {
+                            Ok(res) => {
+                                if let Some(mid) = res
+                                    .pointer("/message/message_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                {
+                                    core_msg_id = Some(mid.clone());
+                                    wait_for_initial_event_delivery_attempt(engine, &mid, &mut ev_rx).await;
+                                    let (out, retry_at, err, perm) = inspect_event_core_delivery(
+                                        engine,
+                                        &mid,
+                                        Utc::now().timestamp_millis(),
+                                    );
+                                    settled_outcome = out;
+                                    next_retry_at = retry_at;
+                                    settle_error = err;
+                                    permanent = perm;
+                                } else {
+                                    settled_outcome = EventDeliveryOutcome::Retry;
+                                    settle_error = Some("delivery_unconfirmed".to_string());
+                                }
+                            }
+                            Err(err) => {
+                                let is_perm = matches!(
+                                    err.code.as_str(),
+                                    "forbidden" | "invalid_input" | "unsupported" | "source_unverified"
+                                );
+                                settled_outcome = if is_perm {
+                                    EventDeliveryOutcome::Failed
+                                } else {
+                                    EventDeliveryOutcome::Retry
+                                };
+                                permanent = is_perm;
+                                settle_error = Some(err.code);
+                            }
                         }
                     }
                 } else {
                     settled_outcome = EventDeliveryOutcome::Failed;
+                    permanent = true;
+                    settle_error = Some("target_permission_denied".to_string());
                 }
             }
             EventTarget::Board { board } => {
@@ -1642,9 +1844,9 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                 leases,
                 outcome: settled_outcome,
                 core_message_id: core_msg_id,
-                next_retry_at: None,
-                error: None,
-                permanent: false,
+                next_retry_at,
+                error: settle_error,
+                permanent,
             },
             Utc::now().timestamp_millis(),
         );

@@ -339,8 +339,11 @@ impl CloudRelayTransport {
             let _permit = tokio::select! {
                 _ = cancel.cancelled() => return Err(RelayError::new("ABORT_ERR", "cloud relay attachment cancelled").before_send()),
                 _ = self.shutdown.cancelled() => return Err(RelayError::new("transport_closed", "cloud relay is closed").before_send()),
-                permit = self.sending_bundles.acquire() => permit.map_err(|_|
-                    RelayError::new("transport_closed", "cloud relay is closed").before_send())?,
+                acquired = tokio::time::timeout(Duration::from_secs(15), self.sending_bundles.acquire()) => match acquired {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => return Err(RelayError::new("transport_closed", "cloud relay is closed").before_send()),
+                    Err(_) => return Err(RelayError::new("relay_transport_busy", "cloud relay attachment concurrency limit reached").before_send()),
+                },
             };
             let archive = pack_attachments(
                 &self.options.staging_root,

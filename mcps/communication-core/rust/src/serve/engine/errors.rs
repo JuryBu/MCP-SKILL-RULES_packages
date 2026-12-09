@@ -13,6 +13,7 @@ pub struct EngineError {
     pub message: String,
     pub next_step: Option<String>,
     pub details: Option<Value>,
+    pub known_unsent: bool,
 }
 
 impl EngineError {
@@ -22,7 +23,13 @@ impl EngineError {
             message: message.into(),
             next_step: None,
             details: None,
+            known_unsent: false,
         }
+    }
+
+    pub fn with_known_unsent(mut self, known_unsent: bool) -> Self {
+        self.known_unsent = known_unsent;
+        self
     }
 
     pub fn with_next_step(mut self, step: impl Into<String>) -> Self {
