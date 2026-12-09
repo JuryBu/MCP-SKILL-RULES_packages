@@ -27,6 +27,7 @@ import {
   startCatLinkBridge,
 } from "../src/index.mjs";
 import { RemoteHostAdapter } from "../src/gateway/remote-host-adapter.mjs";
+import { classifyWin32Display } from "../src/gateway/remote-privacy-win32.mjs";
 
 const CLUSTER_SECRET = "catlink-v17-multimachine-cluster-secret-32b";
 const AUTH_TOKEN = "catlink-v17-shared-owner-token-0000001";
@@ -3734,6 +3735,188 @@ test("v1.8.0 adversarial P0 regressions: active-session Mode A recovery, immedia
     await poolDev.close({ closeRingStore: true }).catch(() => {});
     await poolTrain.close({ closeRingStore: true }).catch(() => {});
     await srv.close().catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v1.10.1 hybrid-GPU laptop Mode A regression: SMKD1CE classification, startup grace anti-false-alarm, automatic CCD virtual-exclusive self-heal & post-achieved non-fighting alert", async () => {
+  // 1. SudoVDA EDID (DISPLAY#SMKD1CE#...) MUST classify as virtual + sudovda even with HDMI output_technology=5 and AMD iGPU adapter_name!
+  const sudoCls = classifyWin32Display({
+    friendly_name: "CatLink-Mobile",
+    adapter_name: "AMD Radeon(TM) Graphics",
+    device_path: "\\\\?\\DISPLAY#SMKD1CE#1&15ecd195&0&UID258#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+    adapter_path: "\\\\?\\ROOT#DISPLAY#0001#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}",
+    output_technology: 5,
+  });
+  assert.equal(sudoCls.is_sudovda, true, "DISPLAY#SMKD1CE# must classify as is_sudovda=true");
+  assert.equal(sudoCls.is_virtual, true, "DISPLAY#SMKD1CE# must classify as is_virtual=true");
+
+  const physCls = classifyWin32Display({
+    friendly_name: "Generic PnP Monitor",
+    adapter_name: "AMD Radeon(TM) Graphics",
+    device_path: "\\\\?\\DISPLAY#LEN8A92#5&dc4af83&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+    adapter_path: "\\\\?\\PCI#VEN_1002&DEV_1638#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}",
+    // Simulate Windows 10 Clone mode where GDI EnumDisplayDevices("\\.\DISPLAY1", 0) returns the cloned SudoVDA monitor_id!
+    monitor_id: "MONITOR\\SMKD1CE\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0003",
+    output_technology: 0x80000000,
+  });
+  assert.equal(physCls.is_sudovda, false, "Physical eDP panel LEN8A92 must stay is_sudovda=false even if Clone GDI monitor_id says SMKD1CE");
+  assert.equal(physCls.is_virtual, false, "Physical eDP panel LEN8A92 must stay is_virtual=false even if Clone GDI monitor_id says SMKD1CE");
+
+  // 2. Startup grace window prevents premature physical_display_active while Moonlight is still handshaking,
+  //    then auto-enforces CCD virtual-only as soon as SudoVDA arrives in Clone mode (phys=1, virt=1 -> phys=0, virt=1),
+  //    and NEVER fights the user if physical display is later re-enabled externally!
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v1101-laptop-privacy-"));
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_laptop_test",
+    machineId: "development",
+    role: "machine",
+    clusterSecret: CLUSTER_SECRET,
+    ringStorePath: ":memory:",
+    subscribedEntities: [CATLINK_OWNER_ENTITY],
+  });
+
+  let topoPhysical = 1;
+  let topoVirtual = 0; // Initially 0 while Moonlight handshakes
+  let enforceCalls = 0;
+  let activeStream = true;
+  const privacyEvents = [];
+  let wsClient = null;
+
+  const gw = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: dir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    remoteConfig: {
+      privacy_topology_first_check_ms: 80,
+      privacy_topology_interval_ms: 100,
+      privacy_topology_grace_ms: 600,
+    },
+    remoteHostAdapter: {
+      isApolloInstalled: () => true,
+      hasActiveApolloStream: async () => activeStream,
+      getHostCapabilities: async () => ({
+        hostname: "dev-laptop",
+        os: "Windows 10.0.19045",
+        gpus: ["AMD Radeon(TM) Graphics", "NVIDIA GeForce RTX 3050 Laptop GPU", "SudoMaker Virtual Display Adapter"],
+        gpu_encoders: ["amf", "nvenc"],
+        displays: [{ id: "\\\\.\\DISPLAY1", width: 2560, height: 1600, refresh_hz: 120, primary: true }],
+        uac_service_installed: true,
+        sudovda_installed: true,
+        privacy_curtain_supported: true,
+      }),
+      getApolloStatus: async () => ({ installed: true, running: true, http_ready: true, web_ready: true, ports: null }),
+      apolloPorts: { https: 47984, http: 47989, rtsp: 48010, video_udp: 47998, control_udp: 47999, audio_udp: 48000 },
+      isClientPaired: async () => true,
+      listApolloApps: async () => [
+        { name: "Desktop", uuid: "u1", virtual_display: false },
+        { name: "Virtual Desktop (20:9)", uuid: "u2", virtual_display: true },
+      ],
+      getWallpaperThumbnail: async () => null,
+      getLanIps: () => ["192.0.2.10"],
+      ensureApolloRunning: async () => ({ installed: true, running: true, http_ready: true, web_ready: true }),
+      stopApollo: async () => ({ stopped: true }),
+      setApolloDisplayDeviceOption: async (opt) => ({ ok: true, option: opt, changed: false }),
+      queryDisplayTopology: async () => ({
+        ok: true,
+        total_active: topoPhysical + topoVirtual,
+        physical_active_count: topoPhysical,
+        virtual_active_count: topoVirtual,
+        sudovda_active: topoVirtual > 0,
+        displays: [],
+      }),
+      enforceVirtualExclusiveDisplay: async () => {
+        enforceCalls += 1;
+        if (topoVirtual <= 0) {
+          return { ok: false, error_code: "VIRTUAL_DISPLAY_NOT_FOUND", found_virtual: false, physical_active_count: topoPhysical, virtual_active_count: 0 };
+        }
+        topoPhysical = 0;
+        return { ok: true, found_virtual: true, return_code: 0, physical_active_count: 0, virtual_active_count: topoVirtual, sudovda_active: true, displays: [] };
+      },
+      restorePhysicalDisplays: async () => {
+        topoPhysical = 1;
+        return { ok: true, return_code: 0, method: "SDC_TOPOLOGY_EXTEND", physical_active_count: 1 };
+      },
+      readClipboardText: async () => "",
+      writeClipboardText: async () => ({ seqNum: 1 }),
+    },
+  });
+
+  try {
+    await gw.start();
+    wsClient = new WebSocket(`${gw.wsUrl}?token=${encodeURIComponent(AUTH_TOKEN)}`);
+    await new Promise((resolve, reject) => {
+      wsClient.addEventListener("open", resolve, { once: true });
+      wsClient.addEventListener("error", reject, { once: true });
+    });
+    wsClient.addEventListener("message", (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg?.type === "remote_privacy_state") privacyEvents.push(msg.data);
+      } catch {}
+    });
+
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+    const prep = await (
+      await fetch(`${gw.baseUrl}/api/v1/remote/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ privacy_mode: "virtual_exclusive" }),
+      })
+    ).json();
+    assert.equal(prep.ok, true);
+    assert.equal(prep.data.privacy_mode, "virtual_exclusive");
+
+    // Wait 200ms while SudoVDA hasn't appeared yet (inside 600ms grace window): MUST NOT emit premature physical_display_active!
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(enforceCalls, 0, "Must not call enforceVirtualExclusiveDisplay while SudoVDA has not appeared");
+    assert.equal(
+      privacyEvents.some((e) => e.reason === "physical_display_active"),
+      false,
+      "Must NOT emit premature physical_display_active alarm during Moonlight handshake grace window"
+    );
+
+    // Simulate Apollo creating SudoVDA in Windows 10 Clone mode (physical=1, virtual=1)
+    topoVirtual = 1;
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(enforceCalls, 1, "Must automatically invoke enforceVirtualExclusiveDisplay once SudoVDA arrives cloned");
+    assert.equal(topoPhysical, 0, "Physical display must be turned off by CCD self-heal");
+    assert.equal(
+      privacyEvents.some((e) => e.reason === "physical_display_active"),
+      false,
+      "Self-healed hardware blanking must stay silent and green with zero false alarm"
+    );
+
+    // Now simulate user manually pressing Win+P to re-light physical screen AFTER privacy was achieved:
+    // Must emit real-time physical_display_active alert WITHOUT fighting the user via another enforce call!
+    topoPhysical = 1;
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(enforceCalls, 1, "Must NOT fight the user by calling enforceVirtualExclusiveDisplay again after achieved");
+    assert.equal(
+      privacyEvents.some((e) => e.privacy_lost === true && e.reason === "physical_display_active"),
+      true,
+      "Must emit real-time physical_display_active alert when physical screen turns back on post-achievement"
+    );
+
+    // Clicking Retry (/api/v1/remote/privacy enabled=true mode=virtual_exclusive) MUST immediately re-enforce & clear warning!
+    const retryRes = await (
+      await fetch(`${gw.baseUrl}/api/v1/remote/privacy`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ enabled: true, mode: "virtual_exclusive" }),
+      })
+    ).json();
+    assert.equal(retryRes.ok, true);
+    assert.equal(retryRes.data.privacy_warning, null, "Explicit Retry when SudoVDA is live must self-heal and clear warning");
+    assert.equal(topoPhysical, 0);
+    assert.equal(enforceCalls, 2);
+  } finally {
+    try { wsClient?.close(); } catch {}
+    await gw.close().catch(() => {});
+    await pool.close({ closeRingStore: true }).catch(() => {});
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });

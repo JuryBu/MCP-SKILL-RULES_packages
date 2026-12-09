@@ -20,6 +20,7 @@ import {
   writeWin32ClipboardImage,
 } from "./remote-clipboard-win32.mjs";
 import {
+  enforceWin32VirtualExclusiveDisplay,
   queryWin32DisplayTopology,
   restoreWin32PhysicalDisplays,
   startWin32PrivacyCurtain,
@@ -1968,6 +1969,10 @@ while ($true) {
 
   async restorePhysicalDisplays(opts = {}) {
     return await restoreWin32PhysicalDisplays(opts);
+  }
+
+  async enforceVirtualExclusiveDisplay(opts = {}) {
+    return await enforceWin32VirtualExclusiveDisplay(opts);
   }
 
   close() {

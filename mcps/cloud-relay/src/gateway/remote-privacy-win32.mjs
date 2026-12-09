@@ -12,7 +12,7 @@ const DEFAULT_HEARTBEAT_MS = 1_500;
 const DEFAULT_WATCHDOG_TIMEOUT_MS = 5_000;
 const STOP_GRACE_MS = 400;
 
-const SUDOVDA_KEYWORDS = ["sudomaker", "sudovda"];
+const SUDOVDA_KEYWORDS = ["sudomaker", "sudovda", "smkd1ce", "display#smk"];
 const VIRTUAL_DISPLAY_KEYWORDS = [
   "virtual display",
   "iddsample",
@@ -22,10 +22,18 @@ const VIRTUAL_DISPLAY_KEYWORDS = [
   "indirect display",
 ];
 
-function delay(ms) {
+function delay(ms, signal = null) {
+  if (signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
   });
 }
 
@@ -47,7 +55,7 @@ function makeErrorResult(code, message) {
   };
 }
 
-function classifyDisplay({
+export function classifyWin32Display({
   friendly_name = "",
   adapter_name = "",
   device_path = "",
@@ -55,15 +63,25 @@ function classifyDisplay({
   monitor_id = "",
   output_technology = 0,
 }) {
-  const haystack = [friendly_name, adapter_name, device_path, adapter_path, monitor_id]
-    .map((v) => String(v ?? "").toLowerCase())
-    .join(" ");
+  // When Win32 CCD provides a target-specific device_path (e.g. \\?\DISPLAY#LEN8A92#... vs \\?\DISPLAY#SMKD1CE#...),
+  // classify strictly from target-scoped CCD fields so GDI EnumDisplayDevices(gdiName, 0) monitor_id never bleeds
+  // across cloned monitors sharing \\.\DISPLAY1 in Windows 10 Clone mode.
+  const hasCcdTargetPath = typeof device_path === "string" && device_path.trim().length > 0;
+  const hasCcdAdapterPath = typeof adapter_path === "string" && adapter_path.trim().length > 0;
+  const fields = hasCcdTargetPath
+    ? [friendly_name, device_path, adapter_path, ...(hasCcdAdapterPath ? [] : [adapter_name])]
+    : [friendly_name, adapter_name, device_path, adapter_path, monitor_id];
+  const haystack = fields.map((v) => String(v ?? "").toLowerCase()).join(" ");
   const is_sudovda = SUDOVDA_KEYWORDS.some((kw) => haystack.includes(kw));
   const is_virtual =
     is_sudovda ||
     Number(output_technology) === DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL ||
     VIRTUAL_DISPLAY_KEYWORDS.some((kw) => haystack.includes(kw));
   return { is_virtual, is_sudovda };
+}
+
+function classifyDisplay(fields) {
+  return classifyWin32Display(fields);
 }
 
 const PRIVACY_CURTAIN_CS = String.raw`
@@ -621,6 +639,8 @@ public sealed class CatLinkDisplayInfo
 public static class CatLinkDisplayTopologyProbe
 {
     private const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
+    private const uint QDC_VIRTUAL_MODE_AWARE = 0x00000010;
+    private const uint DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE = 0x00000008;
     private const int DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1;
     private const int DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
     private const int DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME = 4;
@@ -883,9 +903,15 @@ public static class CatLinkDisplayTopologyProbe
         uint modeCount = 0;
         int qRet = -1;
 
+        uint queryFlags = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE;
         for (int attempt = 0; attempt < 3; attempt++)
         {
-            qRet = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out pathCount, out modeCount);
+            qRet = GetDisplayConfigBufferSizes(queryFlags, out pathCount, out modeCount);
+            if (qRet != ERROR_SUCCESS && queryFlags != QDC_ONLY_ACTIVE_PATHS)
+            {
+                queryFlags = QDC_ONLY_ACTIVE_PATHS;
+                qRet = GetDisplayConfigBufferSizes(queryFlags, out pathCount, out modeCount);
+            }
             if (qRet != ERROR_SUCCESS)
             {
                 throw new InvalidOperationException("GetDisplayConfigBufferSizes failed with code " + qRet);
@@ -898,7 +924,7 @@ public static class CatLinkDisplayTopologyProbe
             modes = new DISPLAYCONFIG_MODE_INFO[modeCount > 0 ? modeCount : 1];
             uint actualPaths = pathCount;
             uint actualModes = modeCount;
-            qRet = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref actualPaths, paths, ref actualModes, modes, IntPtr.Zero);
+            qRet = QueryDisplayConfig(queryFlags, ref actualPaths, paths, ref actualModes, modes, IntPtr.Zero);
             if (qRet == ERROR_SUCCESS)
             {
                 pathCount = actualPaths;
@@ -957,19 +983,24 @@ public static class CatLinkDisplayTopologyProbe
                 {
                     isPrimary = true;
                 }
-                DISPLAY_DEVICE mon = new DISPLAY_DEVICE();
-                mon.cb = (uint)Marshal.SizeOf(typeof(DISPLAY_DEVICE));
-                if (EnumDisplayDevices(gdiName, 0, ref mon, 0))
+                if (string.IsNullOrEmpty(devicePath))
                 {
-                    monitorString = mon.DeviceString ?? "";
-                    monitorId = mon.DeviceID ?? "";
+                    DISPLAY_DEVICE mon = new DISPLAY_DEVICE();
+                    mon.cb = (uint)Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+                    if (EnumDisplayDevices(gdiName, 0, ref mon, 0))
+                    {
+                        monitorString = mon.DeviceString ?? "";
+                        monitorId = mon.DeviceID ?? "";
+                    }
                 }
             }
 
             int width = 0;
             int height = 0;
-            uint sIdx = p.sourceInfo.modeInfoIdx;
-            if (sIdx < modeCount && modes[sIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            uint sIdx = ((p.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0)
+                ? ((p.sourceInfo.modeInfoIdx >> 16) & 0xFFFFu)
+                : p.sourceInfo.modeInfoIdx;
+            if (sIdx != 0xFFFFu && sIdx < modeCount && modes[sIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
             {
                 width = (int)modes[sIdx].sourceWidth;
                 height = (int)modes[sIdx].sourceHeight;
@@ -1024,6 +1055,251 @@ public static class CatLinkDisplayRestoreHelper
         IntPtr modeInfoArray,
         uint flags
     );
+}
+`;
+
+const DISPLAY_ENFORCE_VIRTUAL_CS = String.raw`
+using System;
+using System.Runtime.InteropServices;
+
+public static class CatLinkVirtualExclusiveHelper
+{
+    private const uint QDC_ALL_PATHS = 0x00000001;
+    private const uint QDC_VIRTUAL_MODE_AWARE = 0x00000010;
+    private const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
+    private const uint DISPLAYCONFIG_PATH_MODE_IDX_INVALID = 0xFFFFFFFF;
+    private const uint SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x00000020;
+    private const uint SDC_APPLY = 0x00000080;
+    private const uint SDC_ALLOW_CHANGES = 0x00000400;
+    private const int DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
+    private const int DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME = 4;
+    private const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL = 17;
+    private const int ERROR_SUCCESS = 0;
+    private const int ERROR_INSUFFICIENT_BUFFER = 122;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LUID { public uint LowPart; public int HighPart; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_RATIONAL { public uint Numerator; public uint Denominator; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_PATH_SOURCE_INFO
+    {
+        public LUID adapterId;
+        public uint id;
+        public uint modeInfoIdx;
+        public uint statusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_PATH_TARGET_INFO
+    {
+        public LUID adapterId;
+        public uint id;
+        public uint modeInfoIdx;
+        public uint outputTechnology;
+        public uint rotation;
+        public uint scaling;
+        public DISPLAYCONFIG_RATIONAL refreshRate;
+        public uint scanLineOrdering;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool targetAvailable;
+        public uint statusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_PATH_INFO
+    {
+        public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo;
+        public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo;
+        public uint flags;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
+    private struct DISPLAYCONFIG_MODE_INFO
+    {
+        [FieldOffset(0)] public uint infoType;
+        [FieldOffset(4)] public uint id;
+        [FieldOffset(8)] public LUID adapterId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_DEVICE_INFO_HEADER
+    {
+        public int type;
+        public uint size;
+        public LUID adapterId;
+        public uint id;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DISPLAYCONFIG_TARGET_DEVICE_NAME
+    {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        public uint flags;
+        public uint outputTechnology;
+        public ushort edidManufactureId;
+        public ushort edidProductCodeId;
+        public uint connectorInstance;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+        public string monitorFriendlyDeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string monitorDevicePath;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DISPLAYCONFIG_ADAPTER_NAME
+    {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string adapterDevicePath;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern int GetDisplayConfigBufferSizes(uint flags, out uint pCnt, out uint mCnt);
+
+    [DllImport("user32.dll")]
+    private static extern int QueryDisplayConfig(
+        uint flags,
+        ref uint pCnt,
+        [Out] DISPLAYCONFIG_PATH_INFO[] p,
+        ref uint mCnt,
+        [Out] DISPLAYCONFIG_MODE_INFO[] m,
+        IntPtr cur
+    );
+
+    [DllImport("user32.dll")]
+    private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_TARGET_DEVICE_NAME info);
+
+    [DllImport("user32.dll")]
+    private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_ADAPTER_NAME info);
+
+    [DllImport("user32.dll")]
+    private static extern int SetDisplayConfig(
+        uint pCnt,
+        [In] DISPLAYCONFIG_PATH_INFO[] p,
+        uint mCnt,
+        IntPtr m,
+        uint flags
+    );
+
+    private static bool IsExplicitSudoVda(DISPLAYCONFIG_TARGET_DEVICE_NAME tn, DISPLAYCONFIG_ADAPTER_NAME an)
+    {
+        string combined = ((tn.monitorDevicePath ?? "") + " " + (tn.monitorFriendlyDeviceName ?? "") + " " + (an.adapterDevicePath ?? "")).ToLowerInvariant();
+        return combined.Contains("smkd1ce") ||
+            combined.Contains("display#smk") ||
+            combined.Contains("sudovda") ||
+            combined.Contains("sudomaker");
+    }
+
+    private static bool IsFallbackVirtualTarget(DISPLAYCONFIG_TARGET_DEVICE_NAME tn, DISPLAYCONFIG_ADAPTER_NAME an)
+    {
+        if (tn.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL) return false;
+        string combined = ((tn.monitorDevicePath ?? "") + " " + (tn.monitorFriendlyDeviceName ?? "") + " " + (an.adapterDevicePath ?? "")).ToLowerInvariant();
+        if (combined.Contains("gameviewer") || combined.Contains("parsec") || combined.Contains("spacedesk") ||
+            combined.Contains("oray") || combined.Contains("todesk") || combined.Contains("sunlogin"))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    public static int EnforceVirtualOnly(out bool foundVirtual, out string matchedDevicePath)
+    {
+        foundVirtual = false;
+        matchedDevicePath = "";
+
+        uint qFlags = QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE;
+        uint pc = 0;
+        uint mc = 0;
+        DISPLAYCONFIG_PATH_INFO[] paths = new DISPLAYCONFIG_PATH_INFO[0];
+        DISPLAYCONFIG_MODE_INFO[] modes = new DISPLAYCONFIG_MODE_INFO[0];
+        int rc = -1;
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            rc = GetDisplayConfigBufferSizes(qFlags, out pc, out mc);
+            if (rc != ERROR_SUCCESS && qFlags != QDC_ALL_PATHS)
+            {
+                qFlags = QDC_ALL_PATHS;
+                rc = GetDisplayConfigBufferSizes(qFlags, out pc, out mc);
+            }
+            if (rc != ERROR_SUCCESS || pc == 0) return rc == ERROR_SUCCESS ? -1 : rc;
+            paths = new DISPLAYCONFIG_PATH_INFO[pc];
+            modes = new DISPLAYCONFIG_MODE_INFO[mc > 0 ? mc : 1];
+            uint actualP = pc;
+            uint actualM = mc;
+            rc = QueryDisplayConfig(qFlags, ref actualP, paths, ref actualM, modes, IntPtr.Zero);
+            if (rc == ERROR_SUCCESS)
+            {
+                pc = actualP;
+                break;
+            }
+            if (rc != ERROR_INSUFFICIENT_BUFFER) return rc;
+        }
+        if (rc != ERROR_SUCCESS) return rc;
+
+        DISPLAYCONFIG_PATH_INFO? best = null;
+        int bestScore = int.MinValue;
+        string bestPath = "";
+
+        for (uint i = 0; i < pc; i++)
+        {
+            DISPLAYCONFIG_PATH_INFO p = paths[i];
+            if (!p.targetInfo.targetAvailable) continue;
+
+            DISPLAYCONFIG_TARGET_DEVICE_NAME tn = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
+            tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            tn.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_TARGET_DEVICE_NAME));
+            tn.header.adapterId = p.targetInfo.adapterId;
+            tn.header.id = p.targetInfo.id;
+            DisplayConfigGetDeviceInfo(ref tn);
+
+            DISPLAYCONFIG_ADAPTER_NAME an = new DISPLAYCONFIG_ADAPTER_NAME();
+            an.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+            an.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_ADAPTER_NAME));
+            an.header.adapterId = p.targetInfo.adapterId;
+            an.header.id = 0;
+            DisplayConfigGetDeviceInfo(ref an);
+
+            bool isExplicit = IsExplicitSudoVda(tn, an);
+            if (!isExplicit && !IsFallbackVirtualTarget(tn, an)) continue;
+
+            bool isActive = (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+            bool sameAdapter = p.sourceInfo.adapterId.LowPart == p.targetInfo.adapterId.LowPart &&
+                p.sourceInfo.adapterId.HighPart == p.targetInfo.adapterId.HighPart;
+
+            int score = (isExplicit ? 1000 : 0) + (isActive ? 100 : 0) + (sameAdapter ? 10 : 0);
+            if (!best.HasValue || score > bestScore || (score == bestScore && p.sourceInfo.id < best.Value.sourceInfo.id))
+            {
+                best = p;
+                bestScore = score;
+                bestPath = tn.monitorDevicePath ?? "";
+            }
+        }
+
+        if (!best.HasValue)
+        {
+            return -2;
+        }
+
+        foundVirtual = true;
+        matchedDevicePath = bestPath;
+        DISPLAYCONFIG_PATH_INFO single = best.Value;
+        single.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        single.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        single.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+
+        // Intentionally omit SDC_SAVE_TO_DATABASE so non-privacy virtual sessions keep physical screens lit.
+        return SetDisplayConfig(
+            1,
+            new DISPLAYCONFIG_PATH_INFO[] { single },
+            0,
+            IntPtr.Zero,
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+        );
+    }
 }
 `;
 
@@ -1569,7 +1845,7 @@ export async function restoreWin32PhysicalDisplays({ timeoutMs = 5_000, signal =
     };
   }
 
-  await delay(300);
+  await delay(300, signal);
 
   const elapsed = Date.now() - startedAt;
   const queryTimeoutMs = Math.max(2_000, safeTimeoutMs - elapsed);
@@ -1580,6 +1856,112 @@ export async function restoreWin32PhysicalDisplays({ timeoutMs = 5_000, signal =
     return_code,
     method,
     physical_active_count: topo.physical_active_count,
+    total_active: topo.total_active,
+    displays: topo.displays,
+  };
+}
+
+function buildEnforceVirtualExclusivePsScript() {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "Add-Type -TypeDefinition @'",
+    DISPLAY_ENFORCE_VIRTUAL_CS.trim(),
+    "'@",
+    "$found = $false",
+    "$matchedPath = ''",
+    "$rc = [CatLinkVirtualExclusiveHelper]::EnforceVirtualOnly([ref]$found, [ref]$matchedPath)",
+    "@{ return_code = $rc; found_virtual = $found; matched_device_path = $matchedPath } | ConvertTo-Json -Compress",
+  ].join("\r\n");
+}
+
+/**
+ * Enforces hardware-blanking virtual-exclusive topology via Win32 CCD SetDisplayConfig (without
+ * SDC_SAVE_TO_DATABASE) whenever an available SudoVDA virtual display exists, resolving hybrid-GPU
+ * / Windows 10 Clone-mode laptops where Apollo's GetAddedDisplayName() times out and skips blanking.
+ * Refuses to change display topology if no available SudoVDA virtual target is present.
+ */
+export async function enforceWin32VirtualExclusiveDisplay({ timeoutMs = 6_000, signal = null } = {}) {
+  if (process.platform !== "win32" || signal?.aborted) {
+    return {
+      ok: false,
+      error_code: "PRIVACY_UNSUPPORTED_PLATFORM",
+      return_code: -1,
+      found_virtual: false,
+      physical_active_count: 0,
+      virtual_active_count: 0,
+      sudovda_active: false,
+      displays: [],
+    };
+  }
+
+  const safeTimeoutMs = clampInt(timeoutMs, 6_000, 1_500, 30_000);
+  const ps = buildEnforceVirtualExclusivePsScript();
+  const startedAt = Date.now();
+
+  let return_code = -1;
+  let found_virtual = false;
+  let matched_device_path = "";
+
+  try {
+    const { stdout } = await execFileAsync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden", "-Command", ps],
+      {
+        encoding: "utf8",
+        timeout: safeTimeoutMs,
+        maxBuffer: 64 * 1024,
+        windowsHide: true,
+        ...(signal ? { signal } : {}),
+      }
+    );
+    const line = String(stdout ?? "").trim().split(/\r?\n/).filter(Boolean).pop() ?? "";
+    const parsed = line ? JSON.parse(line) : {};
+    return_code = Number.isFinite(Number(parsed?.return_code)) ? Number(parsed.return_code) : -1;
+    found_virtual = Boolean(parsed?.found_virtual);
+    matched_device_path = typeof parsed?.matched_device_path === "string" ? parsed.matched_device_path : "";
+  } catch (err) {
+    const code = err?.killed ? "DISPLAY_ENFORCE_TIMEOUT" : "DISPLAY_ENFORCE_FAILED";
+    const detail = String(err?.stderr || err?.message || err).trim().slice(0, 500);
+    return {
+      ...makeErrorResult(code, `Failed to enforce virtual-exclusive display topology: ${detail}`),
+      return_code: -1,
+      found_virtual: false,
+      physical_active_count: 0,
+      virtual_active_count: 0,
+      sudovda_active: false,
+      displays: [],
+    };
+  }
+
+  if (!found_virtual) {
+    return {
+      ok: false,
+      error_code: "VIRTUAL_DISPLAY_NOT_FOUND",
+      error_message: "No available SudoVDA virtual display target found; refusing to deactivate physical displays",
+      return_code,
+      found_virtual: false,
+      physical_active_count: 0,
+      virtual_active_count: 0,
+      sudovda_active: false,
+      displays: [],
+    };
+  }
+
+  await delay(300, signal);
+
+  const elapsed = Date.now() - startedAt;
+  const queryTimeoutMs = Math.max(2_000, safeTimeoutMs - elapsed);
+  const topo = await queryWin32DisplayTopology({ timeoutMs: queryTimeoutMs, signal });
+
+  return {
+    ok: return_code === 0 && topo.ok && topo.physical_active_count === 0 && topo.virtual_active_count >= 1,
+    return_code,
+    found_virtual,
+    matched_device_path,
+    physical_active_count: topo.physical_active_count,
+    virtual_active_count: topo.virtual_active_count,
+    sudovda_active: topo.sudovda_active,
     total_active: topo.total_active,
     displays: topo.displays,
   };

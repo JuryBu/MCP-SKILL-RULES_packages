@@ -40,8 +40,11 @@ const MAX_SIGNAL_PAYLOAD_BYTES = 16 * 1024;
 const ALLOWED_DISPLAY_MODES = new Set(["primary", "virtual_20_9", "virtual_custom"]);
 const ALLOWED_TRANSPORTS = new Set(["auto", "lan", "p2p", "relay"]);
 const ALLOWED_PRIVACY_MODES = new Set(["none", "auto", "virtual_exclusive", "capture_exempt_curtain"]);
-const DEFAULT_PRIVACY_TOPO_FIRST_CHECK_MS = 3_500;
+const DEFAULT_PRIVACY_TOPO_FIRST_CHECK_MS = 1_500;
 const DEFAULT_PRIVACY_TOPO_INTERVAL_MS = 5_000;
+const DEFAULT_PRIVACY_TOPO_WARMUP_INTERVAL_MS = 1_500;
+const DEFAULT_PRIVACY_TOPO_GRACE_MS = 10_000;
+const MAX_PRIVACY_VIRTUAL_ENFORCE_ATTEMPTS = 3;
 
 function sha256Hex(input) {
   return crypto.createHash("sha256").update(Buffer.from(String(input ?? ""), "utf8")).digest("hex");
@@ -124,8 +127,13 @@ export class CatLinkRemoteControl {
   #privacyTopoFirstTimer = null;
   #privacyTopoInterval = null;
   #privacyTopoChecking = false;
+  #privacyTopoMonitorEpoch = 0;
+  #privacyTopoStartedAtMs = 0;
+  #privacyVirtualAchieved = false;
+  #privacyVirtualEnforceAttempts = 0;
   #privacyTopoFirstCheckMs = DEFAULT_PRIVACY_TOPO_FIRST_CHECK_MS;
   #privacyTopoIntervalMs = DEFAULT_PRIVACY_TOPO_INTERVAL_MS;
+  #privacyTopoGraceMs = DEFAULT_PRIVACY_TOPO_GRACE_MS;
   #privacyTransitionChain = Promise.resolve();
   #rateBuckets = new Map(); // bucketKey -> { windowStartMs, count }
   #closeController = new AbortController();
@@ -152,6 +160,12 @@ export class CatLinkRemoteControl {
     this.#relaySni = String(cfg.remote_relay_sni || "catremote-v1.internal").trim();
     this.#privacyTopoFirstCheckMs = clampedFiniteInt(cfg.privacy_topology_first_check_ms, DEFAULT_PRIVACY_TOPO_FIRST_CHECK_MS, 50, 15_000);
     this.#privacyTopoIntervalMs = clampedFiniteInt(cfg.privacy_topology_interval_ms, DEFAULT_PRIVACY_TOPO_INTERVAL_MS, 100, 30_000);
+    this.#privacyTopoGraceMs =
+      cfg.privacy_topology_grace_ms !== undefined
+        ? clampedFiniteInt(cfg.privacy_topology_grace_ms, DEFAULT_PRIVACY_TOPO_GRACE_MS, 0, 30_000)
+        : this.#privacyTopoFirstCheckMs >= 1_000
+          ? DEFAULT_PRIVACY_TOPO_GRACE_MS
+          : 0;
     this.#preferredRelayNodeId = typeof cfg.preferred_relay_node_id === "string" ? cfg.preferred_relay_node_id.trim() : "";
     this.#remoteRelayCerts =
       cfg.remote_relay_certs && typeof cfg.remote_relay_certs === "object" ? { ...cfg.remote_relay_certs } : {};
@@ -2891,15 +2905,19 @@ export class CatLinkRemoteControl {
   }
 
   #stopPrivacyTopologyMonitor() {
+    this.#privacyTopoMonitorEpoch += 1;
     if (this.#privacyTopoFirstTimer) {
       clearTimeout(this.#privacyTopoFirstTimer);
       this.#privacyTopoFirstTimer = null;
     }
     if (this.#privacyTopoInterval) {
-      clearInterval(this.#privacyTopoInterval);
+      clearTimeout(this.#privacyTopoInterval);
       this.#privacyTopoInterval = null;
     }
     this.#privacyTopoChecking = false;
+    this.#privacyVirtualAchieved = false;
+    this.#privacyVirtualEnforceAttempts = 0;
+    this.#privacyTopoStartedAtMs = 0;
   }
 
   #broadcastPrivacyState({ privacyLost = false, reason = null } = {}) {
@@ -2968,24 +2986,105 @@ export class CatLinkRemoteControl {
     this.#notifyPeerPresenceChanged();
   }
 
-  #startPrivacyTopologyMonitor() {
+  #startPrivacyTopologyMonitor({ alreadyAchieved = false } = {}) {
     this.#stopPrivacyTopologyMonitor();
     if (this.#closed || this.#privacyMode !== "virtual_exclusive") return;
+    const monitorEpoch = this.#privacyTopoMonitorEpoch;
+    this.#privacyTopoStartedAtMs = Date.now();
+    this.#privacyVirtualAchieved = Boolean(alreadyAchieved);
+    this.#privacyVirtualEnforceAttempts = 0;
+
+    const scheduleNext = () => {
+      if (this.#closed || this.#privacyMode !== "virtual_exclusive" || monitorEpoch !== this.#privacyTopoMonitorEpoch) {
+        return;
+      }
+      const inWarmup =
+        !this.#privacyVirtualAchieved &&
+        this.#privacyTopoGraceMs > 0 &&
+        Date.now() - this.#privacyTopoStartedAtMs < this.#privacyTopoGraceMs;
+      const delayMs = inWarmup
+        ? Math.min(this.#privacyTopoIntervalMs, DEFAULT_PRIVACY_TOPO_WARMUP_INTERVAL_MS)
+        : this.#privacyTopoIntervalMs;
+      this.#privacyTopoInterval = setTimeout(() => {
+        this.#privacyTopoInterval = null;
+        void runCheck();
+      }, delayMs);
+      this.#privacyTopoInterval.unref?.();
+    };
+
     const runCheck = async () => {
-      if (this.#closed || this.#privacyMode !== "virtual_exclusive" || this.#privacyTopoChecking) return;
+      if (
+        this.#closed ||
+        this.#privacyMode !== "virtual_exclusive" ||
+        monitorEpoch !== this.#privacyTopoMonitorEpoch ||
+        this.#privacyTopoChecking
+      ) {
+        return;
+      }
       if (typeof this.#hostAdapter?.queryDisplayTopology !== "function") return;
       this.#privacyTopoChecking = true;
       try {
         const topo = await this.#hostAdapter.queryDisplayTopology({ signal: this.#closeController.signal }).catch(() => null);
-        if (this.#closed || this.#privacyMode !== "virtual_exclusive" || !topo?.ok) return;
-        const physicalLit = Number(topo.physical_active_count ?? 0) > 0;
-        if (physicalLit && this.#privacyWarning !== "physical_display_active") {
-          this.#privacyWarning = "physical_display_active";
-          this.#broadcastPrivacyState({ privacyLost: true, reason: "physical_display_active" });
-        } else if (!physicalLit && this.#privacyWarning === "physical_display_active") {
-          this.#privacyWarning = null;
-          this.#broadcastPrivacyState({ privacyLost: false, reason: "physical_display_dark" });
+        if (this.#closed || this.#privacyMode !== "virtual_exclusive" || monitorEpoch !== this.#privacyTopoMonitorEpoch) {
+          return;
         }
+        if (!topo?.ok) {
+          scheduleNext();
+          return;
+        }
+        let physicalLit = Number(topo.physical_active_count ?? 0) > 0;
+        let virtualActive = Number(topo.virtual_active_count ?? 0) > 0 || Boolean(topo.sudovda_active);
+
+        // Hybrid-GPU / Windows 10 Clone-mode self-heal:
+        // When SudoVDA virtual display is active alongside a still-lit physical display (e.g. Apollo's
+        // GetAddedDisplayName() timed out in Clone mode and skipped EnsureOnlyDisplay), enforce
+        // virtual-only via Win32 CCD SetDisplayConfig (up to 2 startup attempts; never fight user after achieved).
+        if (
+          physicalLit &&
+          virtualActive &&
+          !this.#privacyVirtualAchieved &&
+          this.#privacyVirtualEnforceAttempts < MAX_PRIVACY_VIRTUAL_ENFORCE_ATTEMPTS &&
+          typeof this.#hostAdapter?.enforceVirtualExclusiveDisplay === "function"
+        ) {
+          this.#privacyVirtualEnforceAttempts += 1;
+          const enf = await this.#hostAdapter
+            .enforceVirtualExclusiveDisplay({ signal: this.#closeController.signal })
+            .catch(() => null);
+          if (this.#closed || this.#privacyMode !== "virtual_exclusive" || monitorEpoch !== this.#privacyTopoMonitorEpoch) {
+            return;
+          }
+          if (enf?.ok && Number(enf.physical_active_count ?? 1) === 0) {
+            physicalLit = false;
+            virtualActive = Number(enf.virtual_active_count ?? 1) > 0 || Boolean(enf.sudovda_active);
+          } else if (enf && Number.isFinite(Number(enf.physical_active_count)) && enf.found_virtual) {
+            physicalLit = Number(enf.physical_active_count) > 0;
+          }
+        }
+
+        if (!physicalLit) {
+          this.#privacyVirtualAchieved = true;
+          if (this.#privacyWarning === "physical_display_active" || this.#privacyWarning === "reconnect_required") {
+            this.#privacyWarning = null;
+            this.#broadcastPrivacyState({ privacyLost: false, reason: "physical_display_dark" });
+          }
+        } else {
+          const inStartupGrace =
+            !this.#privacyVirtualAchieved &&
+            this.#privacyTopoGraceMs > 0 &&
+            Date.now() - this.#privacyTopoStartedAtMs < this.#privacyTopoGraceMs;
+          const canRetryEnforce =
+            inStartupGrace &&
+            virtualActive &&
+            this.#privacyVirtualEnforceAttempts < MAX_PRIVACY_VIRTUAL_ENFORCE_ATTEMPTS &&
+            typeof this.#hostAdapter?.enforceVirtualExclusiveDisplay === "function";
+          if (!(inStartupGrace && (!virtualActive || canRetryEnforce))) {
+            if (this.#privacyWarning !== "physical_display_active") {
+              this.#privacyWarning = "physical_display_active";
+              this.#broadcastPrivacyState({ privacyLost: true, reason: "physical_display_active" });
+            }
+          }
+        }
+        scheduleNext();
       } finally {
         this.#privacyTopoChecking = false;
       }
@@ -2993,12 +3092,6 @@ export class CatLinkRemoteControl {
     this.#privacyTopoFirstTimer = setTimeout(() => {
       this.#privacyTopoFirstTimer = null;
       void runCheck();
-      if (!this.#closed && this.#privacyMode === "virtual_exclusive") {
-        this.#privacyTopoInterval = setInterval(() => {
-          void runCheck();
-        }, this.#privacyTopoIntervalMs);
-        this.#privacyTopoInterval.unref?.();
-      }
     }, this.#privacyTopoFirstCheckMs);
     this.#privacyTopoFirstTimer.unref?.();
   }
@@ -3203,10 +3296,33 @@ export class CatLinkRemoteControl {
             }
           }
         }
+        let alreadyAchieved = false;
+        // If a SudoVDA virtual display is ALREADY live (e.g., user tapped Retry during a Virtual Desktop stream
+        // on a hybrid-GPU laptop where Apollo left the physical screen cloned), enforce virtual-only right away!
+        if (
+          typeof this.#hostAdapter?.queryDisplayTopology === "function" &&
+          typeof this.#hostAdapter?.enforceVirtualExclusiveDisplay === "function"
+        ) {
+          const curTopo = await this.#hostAdapter.queryDisplayTopology({ signal: this.#closeController.signal }).catch(() => null);
+          const curVirtual = Boolean(curTopo?.ok && (Number(curTopo.virtual_active_count ?? 0) > 0 || curTopo.sudovda_active));
+          const curPhysicalLit = Boolean(curTopo?.ok && Number(curTopo.physical_active_count ?? 0) > 0);
+          if (curVirtual && !curPhysicalLit) {
+            alreadyAchieved = true;
+            if (nextWarning === "reconnect_required") nextWarning = null;
+          } else if (curVirtual && curPhysicalLit) {
+            const enf = await this.#hostAdapter
+              .enforceVirtualExclusiveDisplay({ signal: this.#closeController.signal })
+              .catch(() => null);
+            if (enf?.ok && Number(enf.physical_active_count ?? 1) === 0) {
+              alreadyAchieved = true;
+              if (nextWarning === "reconnect_required") nextWarning = null;
+            }
+          }
+        }
         this.#privacyMode = "virtual_exclusive";
         this.#privacyActive = true;
         this.#privacyWarning = nextWarning;
-        this.#startPrivacyTopologyMonitor();
+        this.#startPrivacyTopologyMonitor({ alreadyAchieved });
         this.#broadcastPrivacyState({
           privacyLost: Boolean(nextWarning),
           reason: nextWarning || reason || "enabled_virtual_exclusive",
