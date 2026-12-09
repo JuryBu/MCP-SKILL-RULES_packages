@@ -12,6 +12,12 @@ import { computeItemDigestBytes, computeStateDigestBytes, xorDigestInto } from "
 
 const DEFAULT_MAX_ENTRIES = 4096;
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
+const DEFAULT_MAX_SYSTEM_CONTROL_ENTRIES = 512;
+const DEFAULT_MAX_SYSTEM_CONTROL_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap for any residual system_control rows
+const IGNORED_EPHEMERAL_TTL_MS = 8 * 24 * 60 * 60 * 1000; // 8 days (> 7d cloud RangeSync window)
+const IGNORED_EPHEMERAL_MAX_ROWS = 16_384;
+const EPHEMERAL_ENV_SQL_WHERE =
+  "(origin_kind = 'system_control' OR target_entity = 'L_catlink_rpc' OR target_entity LIKE 'L_catlink_rpc:%')";
 const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000; // Prevent future-clock LWW lockouts
 const PROFILE_HISTORY_META_KEY = "catlink_owner_profile_history";
 const MAX_PROFILE_HISTORY_ENTRIES = 5;
@@ -163,6 +169,8 @@ export class RelayRingStore {
   #dbPath;
   #maxEntries;
   #maxBytes;
+  #maxSystemControlEntries;
+  #maxSystemControlBytes;
   #ttlMs;
   #closed = false;
   #stmts;
@@ -174,6 +182,14 @@ export class RelayRingStore {
     this.#dbPath = dbPath;
     this.#maxEntries = Number(options.maxEntries ?? DEFAULT_MAX_ENTRIES);
     this.#maxBytes = Number(options.maxBytes ?? DEFAULT_MAX_BYTES);
+    this.#maxSystemControlEntries = Math.max(
+      0,
+      Number(options.maxSystemControlEntries ?? Math.min(DEFAULT_MAX_SYSTEM_CONTROL_ENTRIES, Math.floor(this.#maxEntries / 4)))
+    );
+    this.#maxSystemControlBytes = Math.max(
+      0,
+      Number(options.maxSystemControlBytes ?? Math.min(DEFAULT_MAX_SYSTEM_CONTROL_BYTES, Math.floor(this.#maxBytes / 8)))
+    );
     this.#ttlMs = Number(options.ttlMs ?? DEFAULT_RING_TTL_MS);
 
     if (dbPath !== ":memory:") {
@@ -358,6 +374,14 @@ export class RelayRingStore {
         ON delivery_trackers (status, updated_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_delivery_trackers_entity_status
         ON delivery_trackers (target_entity, status, created_at_ms ASC);
+
+      CREATE TABLE IF NOT EXISTS ignored_ephemeral_ids (
+        msg_id TEXT PRIMARY KEY,
+        seen_at_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ignored_ephemeral_seen
+        ON ignored_ephemeral_ids (seen_at_ms ASC);
     `);
 
     // Safe migration for pre-v1.1 SQLite databases lacking logical_entity column.
@@ -420,6 +444,38 @@ export class RelayRingStore {
       selectOldestIds: this.#db.prepare(
         "SELECT msg_id, byte_size FROM envelopes ORDER BY created_at_ms ASC, local_cursor_seq ASC LIMIT ?"
       ),
+      getSystemControlStats: this.#db.prepare(
+        `SELECT COUNT(*) AS count, COALESCE(SUM(byte_size), 0) AS total_bytes FROM envelopes WHERE ${EPHEMERAL_ENV_SQL_WHERE}`
+      ),
+      selectOldestSystemControlIds: this.#db.prepare(
+        `SELECT msg_id, byte_size FROM envelopes WHERE ${EPHEMERAL_ENV_SQL_WHERE} ORDER BY created_at_ms ASC, local_cursor_seq ASC LIMIT ?`
+      ),
+      selectOldestChatIds: this.#db.prepare(
+        `SELECT msg_id, byte_size FROM envelopes WHERE NOT ${EPHEMERAL_ENV_SQL_WHERE} ORDER BY created_at_ms ASC, local_cursor_seq ASC LIMIT ?`
+      ),
+      selectAllSystemControlMeta: this.#db.prepare(
+        `SELECT msg_id, byte_size FROM envelopes WHERE ${EPHEMERAL_ENV_SQL_WHERE}`
+      ),
+      upsertIgnoredEphemeral: this.#db.prepare(`
+        INSERT INTO ignored_ephemeral_ids (msg_id, seen_at_ms)
+        VALUES (?, ?)
+        ON CONFLICT(msg_id) DO UPDATE SET
+          seen_at_ms = MAX(ignored_ephemeral_ids.seen_at_ms, excluded.seen_at_ms)
+      `),
+      hasIgnoredEphemeral: this.#db.prepare(
+        "SELECT 1 AS hit FROM ignored_ephemeral_ids WHERE msg_id = ? LIMIT 1"
+      ),
+      deleteExpiredIgnoredEphemeral: this.#db.prepare(
+        "DELETE FROM ignored_ephemeral_ids WHERE seen_at_ms < ?"
+      ),
+      countIgnoredEphemeral: this.#db.prepare(
+        "SELECT COUNT(*) AS c FROM ignored_ephemeral_ids"
+      ),
+      pruneOldestIgnoredEphemeral: this.#db.prepare(`
+        DELETE FROM ignored_ephemeral_ids WHERE msg_id IN (
+          SELECT msg_id FROM ignored_ephemeral_ids ORDER BY seen_at_ms ASC LIMIT ?
+        )
+      `),
       deleteEnvById: this.#db.prepare("DELETE FROM envelopes WHERE msg_id = ?"),
       deleteStatesByMsgId: this.#db.prepare("DELETE FROM state_tracks WHERE msg_id = ?"),
       deleteEnvsByEntity: this.#db.prepare("DELETE FROM envelopes WHERE target_entity = ?"),
@@ -816,22 +872,146 @@ export class RelayRingStore {
 
     let { count, totalBytes } = this.#ensureSizeCache();
 
+    // Tier 1: Keep any residual system_control / L_catlink_rpc frames strictly bounded so they can NEVER
+    // accumulate or crowd out genuine human_owner / agent_peer chat history.
+    const sysStats = this.#stmts.getSystemControlStats.get();
+    let sysCount = Number(sysStats?.count ?? 0);
+    let sysBytes = Number(sysStats?.total_bytes ?? 0);
+    while (sysCount > this.#maxSystemControlEntries || sysBytes > this.#maxSystemControlBytes) {
+      const sysBatch = Math.max(16, Math.min(256, sysCount - this.#maxSystemControlEntries + 16));
+      const oldestSys = this.#stmts.selectOldestSystemControlIds.all(sysBatch);
+      if (oldestSys.length === 0) break;
+      for (const row of oldestSys) {
+        if (sysCount <= this.#maxSystemControlEntries && sysBytes <= this.#maxSystemControlBytes) break;
+        const sz = Number(row.byte_size) || 0;
+        this.#stmts.deleteEnvById.run(row.msg_id);
+        this.#stmts.deleteStatesByMsgId.run(row.msg_id);
+        sysCount = Math.max(0, sysCount - 1);
+        sysBytes = Math.max(0, sysBytes - sz);
+        count = Math.max(0, count - 1);
+        totalBytes = Math.max(0, totalBytes - sz);
+        removed += 1;
+      }
+      this.#cachedCount = count;
+      this.#cachedTotalBytes = totalBytes;
+    }
+
+    // Tier 2: Overall capacity pruning strictly evicts remaining system_control rows FIRST;
+    // genuine chat envelopes are only trimmed when zero system_control rows remain AND chat itself exceeds cap.
     while (count > this.#maxEntries || totalBytes > this.#maxBytes) {
       const batchLimit = Math.max(16, Math.min(256, count - this.#maxEntries + 16));
-      const oldest = this.#stmts.selectOldestIds.all(batchLimit);
+      let oldest = sysCount > 0 ? this.#stmts.selectOldestSystemControlIds.all(batchLimit) : [];
+      const fromSysTier = oldest.length > 0;
+      if (!fromSysTier) {
+        sysCount = 0;
+        oldest = this.#stmts.selectOldestChatIds.all(batchLimit);
+      }
       if (oldest.length === 0) break;
       for (const row of oldest) {
         if (count <= this.#maxEntries && totalBytes <= this.#maxBytes) break;
+        const sz = Number(row.byte_size) || 0;
         this.#stmts.deleteEnvById.run(row.msg_id);
         this.#stmts.deleteStatesByMsgId.run(row.msg_id);
-        count -= 1;
-        totalBytes = Math.max(0, totalBytes - Number(row.byte_size));
+        if (fromSysTier) {
+          sysCount = Math.max(0, sysCount - 1);
+        }
+        count = Math.max(0, count - 1);
+        totalBytes = Math.max(0, totalBytes - sz);
         removed += 1;
       }
       this.#cachedCount = count;
       this.#cachedTotalBytes = totalBytes;
     }
     return { removed, count, totalBytes };
+  }
+
+  markIgnoredEphemeral(msgId, nowMs = Date.now()) {
+    this.#assertOpen();
+    if (!msgId) return;
+    this.markIgnoredEphemeralBatch([msgId], nowMs);
+  }
+
+  markIgnoredEphemeralBatch(msgIds, nowMs = Date.now()) {
+    this.#assertOpen();
+    if (!Array.isArray(msgIds) || msgIds.length === 0) return 0;
+    const safeNow = Number.isFinite(Number(nowMs)) ? Math.floor(Number(nowMs)) : Date.now();
+    return this.#withTransaction(() => {
+      let inserted = 0;
+      for (const rawId of msgIds) {
+        const id = typeof rawId === "string" ? rawId.trim() : "";
+        if (!id) continue;
+        this.#stmts.upsertIgnoredEphemeral.run(id, safeNow);
+        inserted += 1;
+      }
+      this.#stmts.deleteExpiredIgnoredEphemeral.run(safeNow - IGNORED_EPHEMERAL_TTL_MS);
+      const total = Number(this.#stmts.countIgnoredEphemeral.get()?.c ?? 0);
+      if (total > IGNORED_EPHEMERAL_MAX_ROWS) {
+        this.#stmts.pruneOldestIgnoredEphemeral.run(total - IGNORED_EPHEMERAL_MAX_ROWS);
+      }
+      return inserted;
+    });
+  }
+
+  isIgnoredEphemeral(msgId) {
+    this.#assertOpen();
+    if (!msgId) return false;
+    return Boolean(this.#stmts.hasIgnoredEphemeral.get(String(msgId)));
+  }
+
+  /**
+   * Purges legacy/residual ephemeral system_control & L_catlink_rpc envelopes from the local SQLite store,
+   * records their msg_ids into `ignored_ephemeral_ids` so cloud RangeSync never re-downloads them,
+   * and optionally checkpoints WAL + runs VACUUM to reclaim disk space.
+   */
+  purgeEphemeralSystemControl({
+    recordIgnored = true,
+    vacuum = false,
+    vacuumMinRows = 1,
+    vacuumMinBytes = 0,
+    nowMs = Date.now(),
+  } = {}) {
+    this.#assertOpen();
+    const safeNow = Number.isFinite(Number(nowMs)) ? Math.floor(Number(nowMs)) : Date.now();
+    const result = this.#withTransaction(() => {
+      const rows = this.#stmts.selectAllSystemControlMeta.all();
+      let removed = 0;
+      let freedBytes = 0;
+      for (const row of rows) {
+        if (recordIgnored && row.msg_id) {
+          this.#stmts.upsertIgnoredEphemeral.run(row.msg_id, safeNow);
+        }
+        this.#stmts.deleteEnvById.run(row.msg_id);
+        this.#stmts.deleteStatesByMsgId.run(row.msg_id);
+        removed += 1;
+        freedBytes += Number(row.byte_size) || 0;
+      }
+      if (removed > 0) {
+        this.#invalidateSizeCache();
+      }
+      this.#stmts.deleteExpiredIgnoredEphemeral.run(safeNow - IGNORED_EPHEMERAL_TTL_MS);
+      const ignoredTotal = Number(this.#stmts.countIgnoredEphemeral.get()?.c ?? 0);
+      if (ignoredTotal > IGNORED_EPHEMERAL_MAX_ROWS) {
+        this.#stmts.pruneOldestIgnoredEphemeral.run(ignoredTotal - IGNORED_EPHEMERAL_MAX_ROWS);
+      }
+      return { removed, freedBytes };
+    });
+
+    let vacuumed = false;
+    const minRows = Math.max(1, Number(vacuumMinRows) || 1);
+    const minBytes = Math.max(0, Number(vacuumMinBytes) || 0);
+    const meetsThreshold =
+      result.removed > 0 && (result.removed >= minRows || (minBytes > 0 && result.freedBytes >= minBytes));
+    if (vacuum && meetsThreshold && this.#dbPath !== ":memory:") {
+      try {
+        this.#db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        this.#db.exec("VACUUM;");
+        this.#db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        vacuumed = true;
+      } catch {
+        // Best-effort compaction; data purge already succeeded safely.
+      }
+    }
+    return { ...result, vacuumed };
   }
 
   getEnvelope(msgId) {
@@ -861,7 +1041,7 @@ export class RelayRingStore {
     if (!fromPeer) return [];
     const rows = this.#db
       .prepare(
-        "SELECT DISTINCT target_entity FROM envelopes WHERE from_peer = ? AND created_at_ms >= ? ORDER BY target_entity ASC",
+        `SELECT DISTINCT target_entity FROM envelopes WHERE from_peer = ? AND created_at_ms >= ? AND NOT ${EPHEMERAL_ENV_SQL_WHERE} ORDER BY target_entity ASC`,
       )
       .all(String(fromPeer), Number(minCreatedAtMs) || 0);
     return rows.map((r) => String(r.target_entity)).filter(Boolean);
@@ -1940,7 +2120,7 @@ export class RelayRingStore {
       const stmt = this.#db.prepare(`
         SELECT msg_id, bucket_id, item_digest_blob
         FROM envelopes
-        WHERE target_entity IN (${placeholders}) AND created_at_ms >= ?
+        WHERE target_entity IN (${placeholders}) AND created_at_ms >= ? AND NOT ${EPHEMERAL_ENV_SQL_WHERE}
         ORDER BY bucket_id ASC, msg_id ASC
       `);
       rows = stmt.all(...filterEntities, minCreatedAtMs);
@@ -1948,7 +2128,7 @@ export class RelayRingStore {
       const stmt = this.#db.prepare(`
         SELECT msg_id, bucket_id, item_digest_blob
         FROM envelopes
-        WHERE created_at_ms >= ?
+        WHERE created_at_ms >= ? AND NOT ${EPHEMERAL_ENV_SQL_WHERE}
         ORDER BY bucket_id ASC, msg_id ASC
       `);
       rows = stmt.all(minCreatedAtMs);

@@ -1,10 +1,20 @@
 import crypto from "node:crypto";
-import { DEFAULT_RING_TTL_MS, resolveOwnerLogicalEntity, shouldAdvanceStateTrack } from "./protocol.mjs";
+import { DEFAULT_RING_TTL_MS, ORIGIN_KINDS, resolveOwnerLogicalEntity, shouldAdvanceStateTrack } from "./protocol.mjs";
 import { decryptRelayPayload } from "./crypto.mjs";
 
 // Bounded fetch batch keeps cloud-node peak serialization RAM tiny even on cold-start sync of large messages
 const FETCH_BATCH_SIZE = 32;
 const BACKFILL_CONCURRENCY = 8;
+
+export function isEphemeralControlEntity(entity) {
+  if (typeof entity !== "string") return false;
+  return entity === "L_catlink_rpc" || entity.startsWith("L_catlink_rpc:");
+}
+
+export function isEphemeralControlEnvelope(env) {
+  if (!env || typeof env !== "object") return false;
+  return env.origin_kind === ORIGIN_KINDS.SYSTEM_CONTROL || isEphemeralControlEntity(env.target_entity);
+}
 
 function makeReqId(prefix = "rsync") {
   return `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
@@ -26,7 +36,7 @@ export function computeBucketDiff({ localBucketIdsMap, serverDiffBuckets, ringSt
     const localIds = new Set(localBucketIdsMap.get(bucketId) ?? []);
 
     for (const id of serverIds) {
-      if (!localIds.has(id) && !ringStore.isTombstoned(id, "")) {
+      if (!localIds.has(id) && !ringStore.isTombstoned(id, "") && !ringStore.isIgnoredEphemeral?.(id)) {
         clientMissingSet.add(id);
       }
     }
@@ -98,12 +108,13 @@ export async function runRangeSync({
 }) {
   signal?.throwIfAborted();
   const minCreatedAtMs = Math.max(0, nowMs - windowMs);
-  const summary = ringStore.getRangeSummary({ entities, minCreatedAtMs });
+  const syncEntities = Array.isArray(entities) ? entities.filter((e) => !isEphemeralControlEntity(e)) : [];
+  const summary = ringStore.getRangeSummary({ entities: syncEntities, minCreatedAtMs });
 
   const summaryReq = {
     req_id: makeReqId("rsync_sum"),
     phase: "summary",
-    entities,
+    entities: syncEntities,
     tombstones: summary.tombstones,
     total_count: summary.total_count,
     total_xor_hex: summary.total_xor_hex,
@@ -126,7 +137,12 @@ export async function runRangeSync({
   let backfilledStates = 0;
 
   if (Array.isArray(summaryRes?.envelopes)) {
+    const ignoredBatch = [];
     for (const env of summaryRes.envelopes) {
+      if (isEphemeralControlEnvelope(env)) {
+        if (env.msg_id) ignoredBatch.push(env.msg_id);
+        continue;
+      }
       const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env);
       if (!inspected.ok) continue;
       const stored = ringStore.putEnvelope(env, nowMs, { logicalEntity: inspected.logicalEntity });
@@ -134,6 +150,9 @@ export async function runRangeSync({
         fetchedEnvelopes += 1;
         if (onEnvelopeFetched) await onEnvelopeFetched(env, stored);
       }
+    }
+    if (ignoredBatch.length > 0) {
+      ringStore.markIgnoredEphemeralBatch?.(ignoredBatch, nowMs);
     }
   }
 
@@ -177,7 +196,7 @@ export async function runRangeSync({
 
   if (!envelopesInSync) {
     const refreshedSummary = tombstonesMerged > 0
-      ? ringStore.getRangeSummary({ entities, minCreatedAtMs })
+      ? ringStore.getRangeSummary({ entities: syncEntities, minCreatedAtMs })
       : summary;
 
     const diff = computeBucketDiff({
@@ -201,7 +220,12 @@ export async function runRangeSync({
         { timeoutMs, signal }
       );
       if (Array.isArray(fetchRes?.envelopes)) {
+        const ignoredBatch = [];
         for (const env of fetchRes.envelopes) {
+          if (isEphemeralControlEnvelope(env)) {
+            if (env.msg_id) ignoredBatch.push(env.msg_id);
+            continue;
+          }
           const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env);
           if (!inspected.ok) continue;
           const stored = ringStore.putEnvelope(env, nowMs, { logicalEntity: inspected.logicalEntity });
@@ -209,6 +233,9 @@ export async function runRangeSync({
             fetchedEnvelopes += 1;
             if (onEnvelopeFetched) await onEnvelopeFetched(env, stored);
           }
+        }
+        if (ignoredBatch.length > 0) {
+          ringStore.markIgnoredEphemeralBatch?.(ignoredBatch, nowMs);
         }
       }
       if (Array.isArray(fetchRes?.state_updates)) {
@@ -229,7 +256,7 @@ export async function runRangeSync({
         envelopesToBackfill,
         BACKFILL_CONCURRENCY,
         async (env) => {
-          if (ringStore.isTombstoned(env.msg_id, env.target_entity)) return;
+          if (isEphemeralControlEnvelope(env) || ringStore.isTombstoned(env.msg_id, env.target_entity)) return;
           try {
             const ack = await connection.sendEnvelope(
               {
@@ -271,7 +298,7 @@ export async function runRangeSync({
     const subscribedSet = new Set(entities);
     const extraOutboundEntities = ringStore
       .listOutboundTargetEntities(selfPeerId, minCreatedAtMs)
-      .filter((ent) => ent && ent !== "*" && !subscribedSet.has(ent));
+      .filter((ent) => ent && ent !== "*" && !subscribedSet.has(ent) && !isEphemeralControlEntity(ent));
 
     if (extraOutboundEntities.length > 0) {
       const outSummary = ringStore.getRangeSummary({
@@ -320,7 +347,7 @@ export async function runRangeSync({
               candidateEnvs,
               BACKFILL_CONCURRENCY,
               async (env) => {
-                if (ringStore.isTombstoned(env.msg_id, env.target_entity)) return;
+                if (isEphemeralControlEnvelope(env) || ringStore.isTombstoned(env.msg_id, env.target_entity)) return;
                 try {
                   const ack = await connection.sendEnvelope(
                     {

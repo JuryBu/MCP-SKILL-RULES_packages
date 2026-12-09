@@ -44,9 +44,9 @@ function isAllowedLanClientAddress(remoteAddr) {
   return clean === "127.0.0.1" || clean === "::1" || isPrivateLanIpv4Internal(clean);
 }
 
-const DEFAULT_BRIDGE_RING_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days local owner history retention (cloud range-sync still bounded to 7d)
-const DEFAULT_BRIDGE_RING_MAX_ENTRIES = 32_768;
-const DEFAULT_BRIDGE_RING_MAX_BYTES = 128 * 1024 * 1024; // 128 MiB SQLite WAL envelope store
+const DEFAULT_BRIDGE_RING_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 365 days local owner history retention (cloud range-sync still bounded to 7d)
+const DEFAULT_BRIDGE_RING_MAX_ENTRIES = 65_536;
+const DEFAULT_BRIDGE_RING_MAX_BYTES = 256 * 1024 * 1024; // 256 MiB SQLite WAL envelope store (real chat strictly protected from system_control)
 const DEFAULT_BRIDGE_UPLOAD_BUDGET_BYTES = 512 * 1024 * 1024; // 512 MiB chat original media LRU cap
 const DEFAULT_BRIDGE_CHAT_THUMBS_BUDGET_BYTES = 128 * 1024 * 1024; // 128 MiB persistent light thumbnail LRU cap
 
@@ -160,6 +160,17 @@ export async function startCatLinkBridge(config) {
     maxBytes: positiveFiniteInt(config.ring_max_bytes, DEFAULT_BRIDGE_RING_MAX_BYTES, 1024 * 1024),
     ttlMs: positiveFiniteInt(config.ring_ttl_ms, DEFAULT_BRIDGE_RING_TTL_MS, 60_000),
   });
+  // Self-heal legacy SQLite stores polluted by pre-v1.10.4 RangeSync system_control frames
+  try {
+    ringStore.purgeEphemeralSystemControl({
+      recordIgnored: true,
+      vacuum: true,
+      vacuumMinRows: 256,
+      vacuumMinBytes: 4 * 1024 * 1024,
+    });
+  } catch {
+    // Non-fatal startup hygiene
+  }
 
   const subscribed = [
     ...new Set([

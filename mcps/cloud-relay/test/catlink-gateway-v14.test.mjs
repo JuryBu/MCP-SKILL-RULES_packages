@@ -556,15 +556,15 @@ test("CatLink v1.4: Virtual NIC filtering & ultra-compact catlink://p2 QR payloa
   });
 
   try {
-    // Verify bridge default ringStore retention upgraded to 90d / 32768 / 128MiB
+    // Verify bridge default ringStore retention upgraded to 365d / 65536 / 256MiB (v1.10.4)
     const stStats = await (
       await fetch(`${bridge.runtimeInfo.base_url}/api/v1/storage/stats`, {
         headers: { Authorization: `Bearer ${AUTH_TOKEN}` },
       })
     ).json();
-    assert.equal(stStats.data.ring_store.maxEntries, 32_768);
-    assert.equal(stStats.data.ring_store.maxBytes, 128 * 1024 * 1024);
-    assert.equal(stStats.data.ring_store.ttlMs, 90 * 24 * 60 * 60 * 1000);
+    assert.equal(stStats.data.ring_store.maxEntries, 65_536);
+    assert.equal(stStats.data.ring_store.maxBytes, 256 * 1024 * 1024);
+    assert.equal(stStats.data.ring_store.ttlMs, 365 * 24 * 60 * 60 * 1000);
 
     const qrRes = await (
       await fetch(`${bridge.runtimeInfo.base_url}/api/v1/pairing/qr`, {

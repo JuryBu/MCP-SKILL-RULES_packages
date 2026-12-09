@@ -4078,3 +4078,301 @@ test("v1.10.2 virtual display DPI auto-sync: normalizeWin32DpiPercent, physical 
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("v1.10.4 RingStore tiered eviction & legacy purge+VACUUM: flooding large system_control/L_catlink_rpc frames NEVER evicts genuine chat history", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v1104-ring-guard-"));
+  const dbPath = path.join(dir, "ring.sqlite");
+  const store = new RelayRingStore({
+    dbPath,
+    maxEntries: 20,
+    maxBytes: 24 * 1024,
+    maxSystemControlEntries: 4,
+    maxSystemControlBytes: 6 * 1024,
+    ttlMs: 365 * 24 * 60 * 60 * 1000,
+  });
+
+  try {
+    const baseTs = Date.now() - 10 * 24 * 60 * 60 * 1000;
+    const chatIds = [];
+    for (let i = 0; i < 10; i += 1) {
+      const msgId = `msg_real_chat_${i}`;
+      chatIds.push(msgId);
+      store.putEnvelope(
+        {
+          msg_id: msgId,
+          dedupe_key: `dedupe_${msgId}`,
+          from_peer: i % 2 === 0 ? "P_dev_catlink_bridge" : "P_agent_peer",
+          from_machine: "development",
+          target_entity: CATLINK_OWNER_ENTITY,
+          origin_kind: i % 2 === 0 ? ORIGIN_KINDS.HUMAN_OWNER : ORIGIN_KINDS.AGENT_PEER,
+          created_at_ms: baseTs + i * 1000,
+          compression: "none",
+          nonce_hex: "00".repeat(12),
+          ciphertext_b64: Buffer.from(`real chat message #${i}`).toString("base64"),
+          plain_sha256: crypto.createHash("sha256").update(`chat-${i}`).digest("hex"),
+        },
+        baseTs + i * 1000,
+        { logicalEntity: "conv:development:antigravity:test-conv-1" }
+      );
+    }
+
+    // Flood 30 oversized SYSTEM_CONTROL & L_catlink_rpc frames (each >2 KiB, total >60 KiB >> 24 KiB maxBytes)
+    const bigBlob = "X".repeat(2200);
+    for (let i = 0; i < 30; i += 1) {
+      const isRpcEntity = i % 3 === 0;
+      const msgId = `msg_ctl_flood_${i}`;
+      store.putEnvelope(
+        {
+          msg_id: msgId,
+          dedupe_key: `dedupe_${msgId}`,
+          from_peer: "P_dev_catlink_bridge",
+          from_machine: "development",
+          target_entity: isRpcEntity ? getMachineRpcEntity("development") : CATLINK_OWNER_ENTITY,
+          origin_kind: ORIGIN_KINDS.SYSTEM_CONTROL,
+          created_at_ms: baseTs + 100_000 + i * 1000,
+          compression: "none",
+          nonce_hex: "00".repeat(12),
+          ciphertext_b64: Buffer.from(bigBlob).toString("base64"),
+          plain_sha256: crypto.createHash("sha256").update(`ctl-${i}`).digest("hex"),
+        },
+        baseTs + 100_000 + i * 1000
+      );
+    }
+
+    // 1. ALL 10 genuine chat envelopes MUST survive untouched!
+    for (const id of chatIds) {
+      assert.ok(store.getEnvelope(id), `Genuine chat ${id} must NEVER be evicted by system_control flood`);
+    }
+    const visibleChat = store.listEnvelopes({
+      targetEntity: CATLINK_OWNER_ENTITY,
+      excludeSystemControl: true,
+      limit: 50,
+    });
+    assert.equal(visibleChat.length, 10);
+
+    // 2. getRangeSummary() must strictly exclude ephemeral system_control / L_catlink_rpc rows
+    const summary = store.getRangeSummary({ entities: [CATLINK_OWNER_ENTITY], minCreatedAtMs: 0 });
+    assert.equal(summary.total_count, 10, "RangeSummary must only hash genuine chat, never system_control");
+
+    // 3. purgeEphemeralSystemControl must remove remaining control frames, record ignored IDs, and VACUUM file
+    const residualStats = store.getStats();
+    assert.ok(residualStats.envelopes > 10, "Some bounded residual system_control rows should exist before purge");
+    assert.ok(residualStats.envelopes <= 14, "Tier-1 cap must keep residual system_control rows <= 4");
+
+    const purged = store.purgeEphemeralSystemControl({
+      recordIgnored: true,
+      vacuum: true,
+      vacuumMinRows: 1,
+    });
+    assert.equal(purged.removed, residualStats.envelopes - 10);
+    assert.equal(purged.vacuumed, true);
+    assert.equal(store.getStats().envelopes, 10, "Only the 10 genuine chat rows should remain after purge");
+    assert.equal(store.isIgnoredEphemeral("msg_ctl_flood_29"), true, "Purged control msg_id must be cached in ignored_ephemeral_ids");
+
+    // 4. Large-scale startup VACUUM compaction check on a bloated legacy file
+    const bigStorePath = path.join(dir, "legacy-bloated.sqlite");
+    const bigStore = new RelayRingStore({
+      dbPath: bigStorePath,
+      maxEntries: 2048,
+      maxBytes: 64 * 1024 * 1024,
+      maxSystemControlEntries: 1024,
+      maxSystemControlBytes: 32 * 1024 * 1024,
+    });
+    try {
+      const hugePayload = Buffer.alloc(16 * 1024, 0x41).toString("base64");
+      for (let i = 0; i < 60; i += 1) {
+        bigStore.putEnvelope({
+          msg_id: `msg_legacy_ctl_${i}`,
+          dedupe_key: `legacy_ctl_${i}`,
+          from_peer: "P_dev_catlink_bridge",
+          target_entity: CATLINK_OWNER_ENTITY,
+          origin_kind: ORIGIN_KINDS.SYSTEM_CONTROL,
+          created_at_ms: Date.now() - 1000 + i,
+          compression: "none",
+          nonce_hex: "00".repeat(12),
+          ciphertext_b64: hugePayload,
+          plain_sha256: crypto.createHash("sha256").update(`leg-${i}`).digest("hex"),
+        });
+      }
+      bigStore.putEnvelope(
+        {
+          msg_id: "msg_legacy_survivor_chat",
+          dedupe_key: "legacy_survivor_chat",
+          from_peer: "P_dev_catlink_bridge",
+          target_entity: CATLINK_OWNER_ENTITY,
+          origin_kind: ORIGIN_KINDS.HUMAN_OWNER,
+          created_at_ms: Date.now(),
+          compression: "none",
+          nonce_hex: "00".repeat(12),
+          ciphertext_b64: Buffer.from("keep me").toString("base64"),
+          plain_sha256: crypto.createHash("sha256").update("keep").digest("hex"),
+        },
+        Date.now(),
+        { logicalEntity: "conv:development:antigravity:survivor" }
+      );
+      const sizeBefore = (await fs.stat(bigStorePath)).size;
+      const heal = bigStore.purgeEphemeralSystemControl({
+        recordIgnored: true,
+        vacuum: true,
+        vacuumMinRows: 256,
+        vacuumMinBytes: 512 * 1024,
+      });
+      const sizeAfter = (await fs.stat(bigStorePath)).size;
+      assert.equal(heal.removed, 60);
+      assert.equal(heal.vacuumed, true, "VACUUM must trigger via vacuumMinBytes threshold in single call");
+      assert.ok(sizeAfter < sizeBefore / 2, `Expected VACUUM to shrink DB (${sizeBefore} -> ${sizeAfter})`);
+      assert.ok(bigStore.getEnvelope("msg_legacy_survivor_chat"), "Real chat survivor must remain intact after VACUUM");
+    } finally {
+      bigStore.close();
+    }
+  } finally {
+    store.close();
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v1.10.4 Real Binary E2E RangeSync isolation: cloud SYSTEM_CONTROL/catlink_rpc_reply & L_catlink_rpc never pollute ringStore and ignored_ephemeral_ids prevents redundant re-fetch", async (t) => {
+  const binPath = findRelayServerBinary();
+  if (!binPath) {
+    t.skip("cat-relay-server binary not found");
+    return;
+  }
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v1104-rsync-e2e-"));
+  const cloudNode = await startRelayServerNode(binPath, dir, "v1104-cloud-1", 100);
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: cloudNode.nodeId,
+        state: "ACTIVE",
+        priority: 100,
+        endpoints: [{ host: "127.0.0.1", port: cloudNode.port }],
+        cert_sha256: cloudNode.certSha256,
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  const peerARing = new RelayRingStore({ dbPath: path.join(dir, "peer-a.sqlite") });
+  const peerA = new CloudRelayPool({
+    peerId: "P_dev_v1104_sender",
+    machineId: "development",
+    role: "machine",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: peerARing,
+    initialManifest: manifest,
+    subscribedEntities: [CATLINK_OWNER_ENTITY, CATLINK_RPC_ENTITY, getMachineRpcEntity("development")],
+  });
+
+  const peerBRingPath = path.join(dir, "peer-b.sqlite");
+  let peerBRing = null;
+  let peerB = null;
+
+  try {
+    await peerA.start();
+    await waitFor(() => peerA.getAuthenticatedNodeIds().length === 1, { timeoutMs: 6000, label: "peerA auth" });
+
+    // 1. Seed cloud with BOTH genuine chat AND oversized SYSTEM_CONTROL frames (catlink_rpc_reply + device_presence + L_catlink_rpc)
+    const chatAck = await peerA.sendMessage({
+      targetEntity: CATLINK_OWNER_ENTITY,
+      logicalEntity: "conv:development:antigravity:precious-history",
+      originKind: ORIGIN_KINDS.AGENT_PEER,
+      dedupeKey: "v1104-real-chat-1",
+      payload: {
+        op: "owner_outbound",
+        source: "antigravity/desktop/precious-history",
+        recipients: [CATLINK_OWNER_ENTITY],
+        body: "Precious historical message that must survive RangeSync!",
+        meta: { conversation_entity: "conv:development:antigravity:precious-history" },
+      },
+    });
+    assert.ok(chatAck.msg_id);
+
+    const bigReplyAck = await peerA.sendMessage({
+      targetEntity: CATLINK_OWNER_ENTITY,
+      originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+      dedupeKey: "v1104-big-rpc-reply",
+      payload: {
+        op: "catlink_rpc_reply",
+        source: "P_dev_v1104_sender",
+        recipients: [CATLINK_OWNER_ENTITY],
+        body: JSON.stringify({ ok: true, status: 200, body: "Z".repeat(160 * 1024) }),
+        meta: { rpc_id: "rpc_huge_01" },
+      },
+    });
+    assert.ok(bigReplyAck.msg_id);
+
+    const rpcReqAck = await peerA.sendMessage({
+      targetEntity: getMachineRpcEntity("development"),
+      originKind: ORIGIN_KINDS.SYSTEM_CONTROL,
+      dedupeKey: "v1104-rpc-req",
+      payload: {
+        op: "catlink_rpc_req",
+        source: "P_mobile_client",
+        recipients: [getMachineRpcEntity("development")],
+        body: JSON.stringify({ method: "GET", path: "/api/v1/directory" }),
+      },
+    });
+    assert.ok(rpcReqAck.msg_id);
+
+    // Confirm sender's own ringStore stayed clean (only 1 genuine chat row)
+    assert.equal(peerARing.getStats().envelopes, 1, "Sender ringStore must never store SYSTEM_CONTROL frames");
+
+    // 2. Connect fresh Peer B subscribed to P_owner + L_catlink_rpc* and run RangeSync!
+    peerBRing = new RelayRingStore({ dbPath: peerBRingPath });
+    peerB = new CloudRelayPool({
+      peerId: "P_train_v1104_receiver",
+      machineId: "training",
+      role: "machine",
+      clusterSecret: CLUSTER_SECRET,
+      ringStore: peerBRing,
+      initialManifest: manifest,
+      subscribedEntities: [CATLINK_OWNER_ENTITY, CATLINK_RPC_ENTITY, getMachineRpcEntity("development")],
+    });
+    await peerB.start();
+    await waitFor(() => peerB.getAuthenticatedNodeIds().length === 1, { timeoutMs: 6000, label: "peerB auth" });
+    const sync1 = await peerB.triggerRangeSyncAll();
+    assert.equal(sync1.length, 1);
+    assert.equal(sync1[0].ok, true);
+
+    // 3. Peer B MUST have ONLY the 1 genuine chat row, ZERO system_control rows, and cached bigReplyAck.msg_id as ignored!
+    assert.equal(peerBRing.getStats().envelopes, 1, "Peer B RangeSync must store ONLY genuine chat, zero SYSTEM_CONTROL");
+    assert.ok(peerBRing.getEnvelope(chatAck.msg_id), "Peer B must have synced the genuine chat envelope");
+    assert.equal(peerBRing.getEnvelope(bigReplyAck.msg_id), null, "Oversized catlink_rpc_reply must NOT enter ringStore");
+    assert.equal(peerBRing.getEnvelope(rpcReqAck.msg_id), null, "L_catlink_rpc request must NOT enter ringStore");
+    assert.equal(
+      peerBRing.isIgnoredEphemeral(bigReplyAck.msg_id),
+      true,
+      "Dropped cloud SYSTEM_CONTROL msg_id must be cached in ignored_ephemeral_ids"
+    );
+
+    // 4. Reconnect Peer B with same SQLite store -> RangeSync must skip already-ignored ephemeral IDs (zero re-fetch)!
+    await peerB.close({ closeRingStore: true });
+    peerB = null;
+    peerBRing = new RelayRingStore({ dbPath: peerBRingPath });
+    peerB = new CloudRelayPool({
+      peerId: "P_train_v1104_receiver",
+      machineId: "training",
+      role: "machine",
+      clusterSecret: CLUSTER_SECRET,
+      ringStore: peerBRing,
+      initialManifest: manifest,
+      subscribedEntities: [CATLINK_OWNER_ENTITY, CATLINK_RPC_ENTITY, getMachineRpcEntity("development")],
+    });
+    await peerB.start();
+    await waitFor(() => peerB.getAuthenticatedNodeIds().length === 1, { timeoutMs: 6000, label: "peerB reconnect auth" });
+    const sync2 = await peerB.triggerRangeSyncAll();
+    assert.equal(sync2[0].ok, true);
+    assert.equal(sync2[0].fetchedEnvelopes, 0);
+    assert.equal(peerBRing.getStats().envelopes, 1, "Reconnect RangeSync must keep ringStore clean with 1 chat row");
+  } finally {
+    if (peerB) await peerB.close({ closeRingStore: true }).catch(() => {});
+    else if (peerBRing) peerBRing.close();
+    await peerA.close({ closeRingStore: true }).catch(() => {});
+    await cloudNode.close().catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
