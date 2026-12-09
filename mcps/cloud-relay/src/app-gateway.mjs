@@ -567,7 +567,8 @@ export class LocalAppGateway {
         this.#writeHttpError(res, err);
       });
     });
-    srv.headersTimeout = 30_000;
+    srv.keepAliveTimeout = 65_000;
+    srv.headersTimeout = 70_000;
     srv.requestTimeout = 330_000;
 
     srv.on("connection", (socket) => {
@@ -752,7 +753,7 @@ export class LocalAppGateway {
           ok: true,
           service: "cloud-relay-app-gateway",
           version: "1.7",
-          bridge_version: "1.10.4",
+          bridge_version: "1.10.5",
           peer_id: this.#pool.peerId,
           machine_id: this.#pool.machineId,
           epoch: this.#pool.epoch,

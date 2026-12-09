@@ -4376,3 +4376,80 @@ test("v1.10.4 Real Binary E2E RangeSync isolation: cloud SYSTEM_CONTROL/catlink_
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("v1.10.5 HTTP & LAN Pinned-TLS keepAliveTimeout=65s prevents premature 5s FIN stale-socket races", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v1105-keepalive-"));
+  const certPair = generateSelfSignedCert({ commonName: "catlink-lan-keepalive-test" });
+  const keyPath = path.join(dir, "lan.key.pem");
+  const certPath = path.join(dir, "lan.cert.pem");
+  await fs.writeFile(keyPath, certPair.keyPem, "utf8");
+  await fs.writeFile(certPath, certPair.certPem, "utf8");
+
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [],
+    entities: {},
+    tombstones: [],
+  });
+  const bridge = await startCatLinkBridge({
+    peer_id: "P_dev_keepalive_test",
+    machine_id: "development",
+    auth_token: AUTH_TOKEN,
+    listen_port: 0,
+    connect_cloud: false,
+    work_dir: dir,
+    cloud_config: { cluster_secret: CLUSTER_SECRET, manifest },
+    lan_tls: { enabled: true, host: "127.0.0.1", port: 0, key_pem_path: keyPath, cert_pem_path: certPath },
+  });
+
+  try {
+    // 1. Verify local HTTP server advertises Keep-Alive: timeout=65 & bridge_version 1.10.5
+    const httpProbe = await new Promise((resolve, reject) => {
+      const u = new URL(`${bridge.runtimeInfo.base_url}/api/v1/health`);
+      const req = http.request(
+        { host: u.hostname, port: u.port, path: u.pathname, method: "GET", headers: { Connection: "keep-alive" } },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (c) => (body += c));
+          res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: JSON.parse(body) }));
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(httpProbe.status, 200);
+    assert.equal(httpProbe.body.bridge_version, "1.10.5");
+    assert.match(String(httpProbe.headers["keep-alive"] || ""), /\btimeout=65\b/, "Local HTTP server must set keepAliveTimeout=65s");
+
+    // 2. Verify LAN Pinned-TLS HTTPS server advertises Keep-Alive: timeout=65
+    const lanPort = bridge.runtimeInfo.lan_tls.port;
+    const httpsProbe = await new Promise((resolve, reject) => {
+      const req = https.request(
+        {
+          host: "127.0.0.1",
+          port: lanPort,
+          path: "/api/v1/health",
+          method: "GET",
+          rejectUnauthorized: false,
+          headers: { Connection: "keep-alive" },
+        },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (c) => (body += c));
+          res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: JSON.parse(body) }));
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(httpsProbe.status, 200);
+    assert.equal(httpsProbe.body.bridge_version, "1.10.5");
+    assert.match(String(httpsProbe.headers["keep-alive"] || ""), /\btimeout=65\b/, "LAN HTTPS server must set keepAliveTimeout=65s");
+  } finally {
+    await bridge.close().catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});

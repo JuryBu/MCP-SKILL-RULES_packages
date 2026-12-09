@@ -409,7 +409,8 @@ export async function startCatLinkBridge(config) {
         }
       });
     });
-    srv.headersTimeout = 30_000;
+    srv.keepAliveTimeout = 65_000;
+    srv.headersTimeout = 70_000;
     srv.requestTimeout = 330_000;
     srv.on("connection", (sock) => {
       lanSockets.add(sock);
