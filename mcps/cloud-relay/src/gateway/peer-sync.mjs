@@ -20,6 +20,7 @@ import {
   CATLINK_OP_THUMB_SYNC,
   CATLINK_OP_TRANSFER_DELETE,
   CATLINK_OWNER_ENTITY,
+  CATLINK_RPC_ENTITY,
   CatLinkRpcClient,
   computeSyncProofV2,
   getMachineRpcEntity,
@@ -376,6 +377,9 @@ export class CatLinkPeerSync {
       peer_id: this.#pool.peerId,
       display_name: String(baseDevice?.display_name || formatFriendlyMachineLabel(this.#pool.machineId)),
       rpc_entity: getMachineRpcEntity(this.#pool.machineId),
+      rpc_primary: Array.isArray(this.#pool.subscribedEntities)
+        ? this.#pool.subscribedEntities.includes(CATLINK_RPC_ENTITY)
+        : true,
       hostname: baseDevice?.hostname || this.#pool.machineId,
       os: baseDevice?.os || `${process.platform}`,
       online: true,
@@ -485,6 +489,7 @@ export class CatLinkPeerSync {
       peer_id: String(presenceObj.peer_id || fromPeer || `P_${machineId}_catlink_bridge`),
       display_name: String(presenceObj.display_name || formatFriendlyMachineLabel(machineId)),
       rpc_entity: String(presenceObj.rpc_entity || getMachineRpcEntity(machineId)),
+      ...(presenceObj.rpc_primary !== undefined ? { rpc_primary: Boolean(presenceObj.rpc_primary) } : {}),
       hostname: String(presenceObj.hostname || machineId),
       os: String(presenceObj.os || ""),
       online: true,

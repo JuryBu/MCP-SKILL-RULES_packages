@@ -209,6 +209,10 @@ export class CloudRelayPool extends EventEmitter {
     return this.#closed;
   }
 
+  get subscribedEntities() {
+    return [...this.#subscribedEntities];
+  }
+
   /**
    * Computes a domain-separated HMAC-SHA256 keyed by the pool's cluster secret
    * without ever exposing the raw secret material outside CloudRelayPool.

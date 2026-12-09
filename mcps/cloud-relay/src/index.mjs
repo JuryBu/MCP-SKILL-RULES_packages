@@ -16,6 +16,7 @@ export * from "./remote-tunnel.mjs";
 export { CatLinkRemoteExec } from "./gateway/remote-exec.mjs";
 export { CatLinkRemoteSsh } from "./gateway/remote-ssh.mjs";
 export { CatLinkRemoteTerminal, spawnConPtySession } from "./gateway/remote-terminal.mjs";
+export { CatLinkRemoteAdb } from "./gateway/remote-adb.mjs";
 export * from "./core-relay-transport.mjs";
 export * from "./fallback-relay-transport.mjs";
 export { runCli, getHelpText } from "./cli.mjs";

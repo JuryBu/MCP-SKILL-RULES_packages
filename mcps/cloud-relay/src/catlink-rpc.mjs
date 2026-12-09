@@ -29,6 +29,9 @@ export const CATLINK_OP_REMOTE_SIGNAL = "catlink_remote_signal";
 export const CATLINK_OP_DEVICE_PRESENCE = "catlink_device_presence";
 export const CATLINK_OP_THUMB_SYNC = "catlink_thumb_sync";
 export const CATLINK_OP_TRANSFER_DELETE = "owner_transfer_delete";
+export const CATLINK_OP_PHONE_DIAG_REQUEST = "catlink_phone_diag_request";
+export const CATLINK_OP_ADB_AUTH_REQUEST = "catlink_adb_auth_request";
+export const CATLINK_OP_ADB_REVOKED = "catlink_adb_revoked";
 
 export function getMachineRpcEntity(machineId) {
   const clean = String(machineId ?? "local").trim().replace(/[^a-zA-Z0-9._-]+/g, "_");
@@ -66,10 +69,10 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   ) {
     return 413;
   }
-  if (code === "ORIGINAL_EVICTED") {
+  if (code === "ORIGINAL_EVICTED" || code === "ADB_SESSION_EXPIRED") {
     return 410;
   }
-  if (code === "UPLOAD_BUSY" || code === "EXPORT_BUSY" || code === "RATE_LIMITED" || code === "EXEC_BUSY" || code === "TERMINAL_BUSY" || code === "SSH_BUSY") {
+  if (code === "UPLOAD_BUSY" || code === "EXPORT_BUSY" || code === "RATE_LIMITED" || code === "EXEC_BUSY" || code === "TERMINAL_BUSY" || code === "SSH_BUSY" || code === "ADB_BUSY") {
     return 429;
   }
   if (
@@ -81,7 +84,8 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "WALLPAPER_UNAVAILABLE" ||
     code === "STICKER_NOT_FOUND" ||
     code === "GUARD_NOT_FOUND" ||
-    code === "TERMINAL_NOT_FOUND"
+    code === "TERMINAL_NOT_FOUND" ||
+    code === "ADB_SESSION_NOT_FOUND"
   ) {
     return 404;
   }
@@ -92,7 +96,9 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "PRIVACY_RECONNECT_REQUIRED" ||
     code === "GUARD_ALREADY_ROLLED_BACK" ||
     code === "GUARD_ALREADY_CONFIRMED" ||
-    code === "SESSION_CLOSED"
+    code === "SESSION_CLOSED" ||
+    code === "ADB_SESSION_ALREADY_DECIDED" ||
+    code === "ADB_SESSION_REVOKED"
   ) {
     return 409;
   }
@@ -125,11 +131,13 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "TERMINAL_PIPE_FAILED" ||
     code === "TERMINAL_CONPTY_FAILED" ||
     code === "TERMINAL_ATTR_FAILED" ||
+    code === "ADB_UNAVAILABLE" ||
+    code === "ADB_RELAY_UNAVAILABLE" ||
     code === "GATEWAY_CLOSED"
   ) {
     return 503;
   }
-  if (code === "REMOTE_PROXY_FAILED") {
+  if (code === "REMOTE_PROXY_FAILED" || code === "ADB_TUNNEL_FAILED") {
     return 502;
   }
   if (code === "PEER_RPC_TIMEOUT") {
@@ -157,7 +165,9 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "STICKER_INVALID" ||
     code === "EXEC_INVALID" ||
     code === "TERMINAL_INVALID" ||
-    code === "SSH_INVALID"
+    code === "SSH_INVALID" ||
+    code === "ADB_INVALID" ||
+    code === "PHONE_DIAG_INVALID"
   ) {
     return 400;
   }
@@ -365,7 +375,9 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/remote/clipboard" ||
       pathname === "/api/v1/remote/exec/guard/status" ||
       pathname === "/api/v1/remote/ssh/sessions" ||
-      pathname === "/api/v1/terminal/poll"
+      pathname === "/api/v1/terminal/poll" ||
+      pathname === "/api/v1/phone/diagnostics/latest" ||
+      pathname === "/api/v1/adb/sessions"
     ) {
       return true;
     }
@@ -405,7 +417,10 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/terminal/open" ||
       pathname === "/api/v1/terminal/input" ||
       pathname === "/api/v1/terminal/resize" ||
-      pathname === "/api/v1/terminal/close"
+      pathname === "/api/v1/terminal/close" ||
+      pathname === "/api/v1/phone/diagnostics/request" ||
+      pathname === "/api/v1/adb/respond" ||
+      pathname === "/api/v1/adb/revoke"
     ) {
       return true;
     }
@@ -992,6 +1007,122 @@ export class CatLinkRpcResponder {
       return;
     }
 
+    // Batch 3 cross-machine P_owner control frame bridging:
+    // When a peer PC bridge (e.g. training) emits phone_diag / adb_auth / adb_revoked over P_owner,
+    // the primary bridge verifies sync_proof_v2 (and sync_proof_v3 when present), records ADB routing
+    // ownership so 5G/LAN respond & revoke proxy cleanly back to that PC, and bridges to LAN-TLS phone WS
+    // (critical when phone pauses 5G while connected to primary LAN WS!).
+    if (
+      payload.op === CATLINK_OP_ADB_AUTH_REQUEST &&
+      record.from_peer !== this.#pool.peerId &&
+      record.target_entity === this.#ownerEntity
+    ) {
+      const meta = payload.meta ?? {};
+      const sessionId = typeof meta.session_id === "string" ? meta.session_id.trim() : "";
+      const requesterMachine = typeof meta.requester_machine === "string" ? meta.requester_machine.trim() : "";
+      const purpose = typeof meta.purpose === "string" ? meta.purpose : "";
+      const mode = typeof meta.mode === "string" ? meta.mode : "";
+      const durationSec = Number(meta.duration_sec ?? 0);
+      const requestedAtMs = Number(meta.requested_at_ms ?? 0);
+      if (!sessionId || !requesterMachine || !purpose || !mode || !Number.isFinite(durationSec) || !Number.isFinite(requestedAtMs)) {
+        return;
+      }
+      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_ADB_AUTH_REQUEST, "adb", sessionId, {
+        requester_machine: requesterMachine,
+        purpose,
+        mode,
+        duration_sec: durationSec,
+        requested_at_ms: requestedAtMs,
+      });
+      const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+      if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
+      if (typeof meta.sync_proof_v3 === "string" && meta.sync_proof_v3.length > 0 && typeof meta.ticket === "string") {
+        const expectedV3 = computeSyncProofV2(this.#authToken, CATLINK_OP_ADB_AUTH_REQUEST, "adb", sessionId, {
+          requester_machine: requesterMachine,
+          purpose,
+          mode,
+          duration_sec: durationSec,
+          requested_at_ms: requestedAtMs,
+          expires_at_ms: Number(meta.expires_at_ms ?? 0),
+          ticket_sha256: sha256Hex(Buffer.from(meta.ticket, "utf8")),
+          relay: meta.relay ?? null,
+        });
+        if (!timingSafeHexEqual(meta.sync_proof_v3, expectedV3)) return;
+      }
+      const ownerMachine = (typeof record.from_machine === "string" && record.from_machine.trim()) || requesterMachine;
+      this.#gateway.remoteAdb?.recordRemoteSessionRoute?.(sessionId, ownerMachine, Number(meta.expires_at_ms ?? 0) || null);
+      this.#gateway.broadcastExternalEvent(
+        "adb_auth_request",
+        {
+          session_id: sessionId,
+          requester_machine: requesterMachine,
+          purpose,
+          mode,
+          duration_sec: durationSec,
+          requested_at_ms: requestedAtMs,
+          expires_at_ms: meta.expires_at_ms,
+          ticket: meta.ticket,
+          relay: meta.relay,
+        },
+        null,
+        { onlySources: ["lan_tls"] }
+      );
+      return;
+    }
+
+    if (
+      payload.op === CATLINK_OP_ADB_REVOKED &&
+      record.from_peer !== this.#pool.peerId &&
+      record.target_entity === this.#ownerEntity
+    ) {
+      const meta = payload.meta ?? {};
+      const sessionId = typeof meta.session_id === "string" ? meta.session_id.trim() : "";
+      const reason = typeof meta.reason === "string" ? meta.reason : "";
+      const revokedAtMs = Number(meta.revoked_at_ms ?? 0);
+      if (!sessionId || !Number.isFinite(revokedAtMs) || revokedAtMs <= 0) return;
+      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_ADB_REVOKED, "adb", sessionId, {
+        reason,
+        revoked_at_ms: revokedAtMs,
+      });
+      const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+      if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
+      this.#gateway.remoteAdb?.clearRemoteSessionRoute?.(sessionId);
+      this.#gateway.broadcastExternalEvent(
+        "adb_revoked",
+        { session_id: sessionId, reason, revoked_at_ms: revokedAtMs },
+        null,
+        { onlySources: ["lan_tls"] }
+      );
+      return;
+    }
+
+    if (
+      payload.op === CATLINK_OP_PHONE_DIAG_REQUEST &&
+      record.from_peer !== this.#pool.peerId &&
+      record.target_entity === this.#ownerEntity
+    ) {
+      const meta = payload.meta ?? {};
+      const requestId = typeof meta.request_id === "string" ? meta.request_id.trim() : "";
+      const fromMachine = typeof meta.from_machine === "string" ? meta.from_machine.trim() : "";
+      const dnsHosts = Array.isArray(meta.dns_hosts) ? meta.dns_hosts : [];
+      const requestedAtMs = Number(meta.requested_at_ms ?? 0);
+      if (!requestId || !fromMachine || !Number.isFinite(requestedAtMs) || requestedAtMs <= 0) return;
+      const expectedV2 = computeSyncProofV2(this.#authToken, CATLINK_OP_PHONE_DIAG_REQUEST, "phone_diag", requestId, {
+        from_machine: fromMachine,
+        dns_hosts: dnsHosts,
+        requested_at_ms: requestedAtMs,
+      });
+      const proofProvided = typeof meta.sync_proof_v2 === "string" ? meta.sync_proof_v2 : meta.sync_proof;
+      if (!timingSafeHexEqual(proofProvided, expectedV2)) return;
+      this.#gateway.broadcastExternalEvent(
+        "phone_diag_request",
+        { request_id: requestId, from_machine: fromMachine, dns_hosts: dnsHosts, requested_at_ms: requestedAtMs },
+        null,
+        { onlySources: ["lan_tls"] }
+      );
+      return;
+    }
+
     if (payload.op !== CATLINK_OP_RPC_REQ) return;
     if (!this.#rpcEntities.has(record.target_entity)) return;
     if (record.from_peer === this.#pool.peerId) return;
@@ -1082,7 +1213,12 @@ export class CatLinkRpcResponder {
             query,
             body: reqBody,
             authToken: this.#authToken,
-            context: { source: "remote_rpc", callerPeerId: record.from_peer },
+            context: {
+              source: "remote_rpc",
+              callerPeerId: record.from_peer,
+              callerMachineId: record.from_machine ?? null,
+              targetEntity: record.target_entity,
+            },
           });
         }
       }

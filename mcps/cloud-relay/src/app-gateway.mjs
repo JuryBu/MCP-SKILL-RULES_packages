@@ -15,6 +15,8 @@ import {
   CATLINK_OP_THUMB_SYNC,
   CATLINK_OP_TRANSFER_DELETE,
   CATLINK_OWNER_ENTITY,
+  CATLINK_RPC_ENTITY,
+  getMachineRpcEntity,
   mapGatewayErrorToStatus,
 } from "./catlink-rpc.mjs";
 import {
@@ -57,6 +59,7 @@ import { CatLinkRemoteControl } from "./gateway/remote-control.mjs";
 import { CatLinkRemoteExec } from "./gateway/remote-exec.mjs";
 import { CatLinkRemoteSsh } from "./gateway/remote-ssh.mjs";
 import { CatLinkRemoteTerminal } from "./gateway/remote-terminal.mjs";
+import { CatLinkRemoteAdb } from "./gateway/remote-adb.mjs";
 import { CatLinkPeerSync } from "./gateway/peer-sync.mjs";
 import { handleMessageAndBoardRoutes } from "./gateway/routes-messages.mjs";
 import { handleSystemAndSyncRoutes } from "./gateway/routes-system.mjs";
@@ -92,6 +95,7 @@ export class LocalAppGateway {
   #remoteExec;
   #remoteSsh;
   #remoteTerminal;
+  #remoteAdb;
   #peerSync;
 
   #server = null;
@@ -188,7 +192,7 @@ export class LocalAppGateway {
       ? allowedStagedRoots.filter((r) => typeof r === "string" && r.length > 0).map((r) => path.resolve(r))
       : null;
 
-    const broadcastWs = (eventObj, targetEntity = null) => this.#broadcastWs(eventObj, targetEntity);
+    const broadcastWs = (eventObj, targetEntity = null, opts = null) => this.#broadcastWs(eventObj, targetEntity, opts);
 
     this.#mediaStore = new CatLinkMediaStore({
       pool,
@@ -212,8 +216,10 @@ export class LocalAppGateway {
       catlinkBundleTtlSec: this.#catlinkBundleTtlSec,
     });
 
+    const rcCfg = remoteConfig && typeof remoteConfig === "object" ? remoteConfig : {};
     this.#diagnosticsStore = new CatLinkDiagnosticsStore({
       diagnosticsRoot: diagnosticsRoot ? path.resolve(diagnosticsRoot) : path.join(bundleWorkDir, "catlink-diagnostics"),
+      rateLimitDisabled: rcCfg.rate_limit_disabled === true,
     });
 
     this.#deliveryTracker = new CatLinkDeliveryTracker({
@@ -240,7 +246,6 @@ export class LocalAppGateway {
         lanIpsProvider,
       });
 
-    const rcCfg = remoteConfig && typeof remoteConfig === "object" ? remoteConfig : {};
     this.#remoteExec = new CatLinkRemoteExec({
       pool,
       deviceId: this.#remoteControl.deviceId,
@@ -270,6 +275,24 @@ export class LocalAppGateway {
       matchesLocalDevice: (id) => this.#remoteControl.matchesLocalDevice(id),
       terminalEnabled: rcCfg.terminal_enabled !== false,
       rateLimitDisabled: rcCfg.rate_limit_disabled === true,
+    });
+
+    this.#remoteAdb = new CatLinkRemoteAdb({
+      pool,
+      authToken: this.#authToken,
+      ownerSyncEntity: this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY,
+      machineId: pool.machineId,
+      deviceId: this.#remoteControl.deviceId,
+      signSessionTicket: (claims) => this.#remoteControl.signSessionTicket(claims),
+      buildRelayEndpoints: () => this.#remoteControl.buildRelayEndpoints(),
+      relaySni: this.#remoteControl.relaySni,
+      broadcastWs,
+      rateLimitDisabled: rcCfg.rate_limit_disabled === true,
+      ...(typeof rcCfg.adb_approval_timeout_ms !== "boolean" &&
+      Number.isFinite(Number(rcCfg.adb_approval_timeout_ms)) &&
+      Number(rcCfg.adb_approval_timeout_ms) > 0
+        ? { approvalTimeoutMs: Number(rcCfg.adb_approval_timeout_ms) }
+        : {}),
     });
 
     this.#remoteControl.setExtraCapabilitiesProvider(async ({ forceRefresh = false } = {}) => {
@@ -303,6 +326,8 @@ export class LocalAppGateway {
     this.#remoteExec.setPeerSync(this.#peerSync);
     this.#remoteSsh.setPeerSync(this.#peerSync);
     this.#remoteTerminal.setPeerSync(this.#peerSync);
+    this.#remoteAdb.setPeerSync(this.#peerSync);
+    this.#diagnosticsStore.setPeerSync(this.#peerSync);
 
     this.#directoryService = new CatLinkDirectoryService({
       pool,
@@ -349,6 +374,10 @@ export class LocalAppGateway {
     return this.#remoteTerminal;
   }
 
+  get remoteAdb() {
+    return this.#remoteAdb;
+  }
+
   get peerSync() {
     return this.#peerSync;
   }
@@ -371,8 +400,8 @@ export class LocalAppGateway {
     return this.#deliveryTracker.whenRecovered();
   }
 
-  broadcastExternalEvent(type, data, targetEntity = null) {
-    this.#broadcastWs({ type, data }, targetEntity);
+  broadcastExternalEvent(type, data, targetEntity = null, opts = null) {
+    this.#broadcastWs({ type, data }, targetEntity, opts);
   }
 
   #writeHttpError(res, err, { internalOutbound = false } = {}) {
@@ -497,11 +526,13 @@ export class LocalAppGateway {
     });
   }
 
-  #broadcastWs(eventObj, targetEntity = null) {
+  #broadcastWs(eventObj, targetEntity = null, opts = null) {
     if (this.#wsClients.size === 0) return;
+    const onlySources = Array.isArray(opts?.onlySources) ? opts.onlySources : null;
     const frame = encodeWsFrame(0x1, JSON.stringify(eventObj));
     for (const client of this.#wsClients) {
       if (client.socket.destroyed || !client.socket.writable) continue;
+      if (onlySources && !onlySources.includes(client.source)) continue;
       if (client.socket.writableLength > MAX_WS_BACKPRESSURE_BYTES) {
         try { client.socket.destroy(); } catch {}
         this.#wsClients.delete(client);
@@ -524,6 +555,7 @@ export class LocalAppGateway {
     this.#remoteExec.resetForStart();
     this.#remoteSsh.resetForStart();
     this.#remoteTerminal.resetForStart();
+    this.#remoteAdb.resetForStart();
 
     try {
       this.#pool.backfillOwnerLogicalEntities(this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY);
@@ -646,7 +678,7 @@ export class LocalAppGateway {
       return;
     }
 
-    const client = { socket, entities: null, decoderState: { buffer: Buffer.alloc(0) } };
+    const client = { socket, source, entities: null, decoderState: { buffer: Buffer.alloc(0) } };
     this.#wsClients.add(client);
 
     const safeWrite = (buf) => {
@@ -720,7 +752,7 @@ export class LocalAppGateway {
           ok: true,
           service: "cloud-relay-app-gateway",
           version: "1.7",
-          bridge_version: "1.9.0",
+          bridge_version: "1.10.0",
           peer_id: this.#pool.peerId,
           machine_id: this.#pool.machineId,
           epoch: this.#pool.epoch,
@@ -803,6 +835,38 @@ export class LocalAppGateway {
         getWsClientCount: () => this.#wsClients.size,
       });
     }
+    if (upperMethod === "POST" && pathname === "/api/v1/phone/diagnostics/request") {
+      const isTrustedPeerBridge =
+        source === "remote_rpc" &&
+        context?.targetEntity === getMachineRpcEntity(this.#pool.machineId) &&
+        Boolean(this.#peerSync?.getRemotePeer?.(context?.callerMachineId || context?.callerPeerId));
+      const isRpcPrimary = this.#isRpcPrimary();
+      return await this.#diagnosticsStore.handlePhoneDiagRequest({
+        body,
+        isLocalHttp,
+        isTrustedPeerBridge,
+        rpcPrimary: isRpcPrimary,
+        pool: this.#pool,
+        authToken: this.#authToken,
+        ownerSyncEntity: this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY,
+        machineId: this.#pool.machineId,
+        broadcastWs: (ev, tgt, opts) => this.#broadcastWs(ev, tgt, opts),
+        getWsClientCount: () => this.#wsClients.size,
+      });
+    }
+    if (upperMethod === "GET" && pathname === "/api/v1/phone/diagnostics/latest") {
+      const isTrustedPeerBridge =
+        source === "remote_rpc" &&
+        context?.targetEntity === getMachineRpcEntity(this.#pool.machineId) &&
+        Boolean(this.#peerSync?.getRemotePeer?.(context?.callerMachineId || context?.callerPeerId));
+      const isRpcPrimary = this.#isRpcPrimary();
+      return await this.#diagnosticsStore.handlePhoneDiagLatest({
+        getParam,
+        isLocalHttp,
+        isTrustedPeerBridge,
+        rpcPrimary: isRpcPrimary,
+      });
+    }
 
     // 3b. Phase 2 Remote Control plane & bidirectional clipboard (zero video data through Bridge)
     if (upperMethod === "GET" && pathname === "/api/v1/remote/devices") {
@@ -871,6 +935,20 @@ export class LocalAppGateway {
       return await this.#remoteTerminal.handleClose({ body });
     }
 
+    // 3d. Batch 3: Cross-cloud :443 popup-authorized wireless ADB rescue
+    if (upperMethod === "POST" && pathname === "/api/v1/adb/request") {
+      return await this.#remoteAdb.handleRequest({ body, isLocalHttp });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/adb/respond") {
+      return await this.#remoteAdb.handleRespond({ body });
+    }
+    if (upperMethod === "POST" && pathname === "/api/v1/adb/revoke") {
+      return await this.#remoteAdb.handleRevoke({ body });
+    }
+    if (upperMethod === "GET" && pathname === "/api/v1/adb/sessions") {
+      return await this.#remoteAdb.handleListSessions({ getParam });
+    }
+
     // 4. Messages, state tracks & boards
     const msgRouteRes = await handleMessageAndBoardRoutes({
       upperMethod,
@@ -912,6 +990,15 @@ export class LocalAppGateway {
       status: 404,
       body: { ok: false, error_code: "NOT_FOUND", error_message: `No route for ${upperMethod} ${pathname}` },
     };
+  }
+
+  #isRpcPrimary() {
+    const subs = this.#pool?.subscribedEntities;
+    if (subs instanceof Set) return subs.has(CATLINK_RPC_ENTITY);
+    if (Array.isArray(subs)) return subs.includes(CATLINK_RPC_ENTITY);
+    const statusSubs = this.#pool?.getStatus?.()?.subscribed_entities;
+    if (Array.isArray(statusSubs)) return statusSubs.includes(CATLINK_RPC_ENTITY);
+    return true;
   }
 
   async handleClientHttpRequest(req, res, { source = "local_http" } = {}) {
@@ -1075,6 +1162,7 @@ export class LocalAppGateway {
       this.#remoteControl.close();
       this.#remoteExec.close();
       this.#remoteSsh.close();
+      this.#remoteAdb.close();
       await this.#remoteTerminal.close().catch(() => {});
       this.#mediaStore.clearTransientState();
       this.#deliveryTracker.close();

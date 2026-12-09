@@ -284,6 +284,7 @@ export async function connectRemoteRelay({
   ticket,
   connectTimeoutMs = 8_000,
   pairTimeoutMs = 30_000,
+  signal = null,
 }) {
   const expectedPin = String(certSha256 ?? "").trim().toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(expectedPin)) {
@@ -296,6 +297,9 @@ export async function connectRemoteRelay({
   if (role !== "host" && role !== "client") {
     throw createRelayError("ROLE_INVALID", "role must be 'host' or 'client'");
   }
+  if (signal?.aborted) {
+    throw createRelayError("RELAY_ABORTED", "Remote relay connection aborted");
+  }
 
   return await new Promise((resolve, reject) => {
     let settled = false;
@@ -304,15 +308,26 @@ export async function connectRemoteRelay({
     let handshakeBuf = Buffer.alloc(0);
     let activeTimer = null;
 
+    let socket = null;
+    const onAbort = () => {
+      fail(createRelayError("RELAY_ABORTED", "Remote relay connection aborted"), socket);
+    };
+    const detachAbort = () => {
+      if (signal && typeof signal.removeEventListener === "function") {
+        try { signal.removeEventListener("abort", onAbort); } catch {}
+      }
+    };
+
     const fail = (err, sock) => {
       if (settled) return;
       settled = true;
       clearTimeout(activeTimer);
+      detachAbort();
       try { sock?.destroy(); } catch {}
       reject(err);
     };
 
-    const socket = tls.connect({
+    socket = tls.connect({
       host,
       port: Number(port),
       servername: cleanSni,
@@ -326,6 +341,14 @@ export async function connectRemoteRelay({
       connectTimeoutMs
     );
     activeTimer.unref?.();
+
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+    }
 
     const onHandshakeData = (chunk) => {
       if (!pinVerified || paired || settled) return;
@@ -360,6 +383,7 @@ export async function connectRemoteRelay({
       paired = true;
       settled = true;
       clearTimeout(activeTimer);
+      detachAbort();
       socket.off("data", onHandshakeData);
       resolve({ socket, reply, trailing });
     };
@@ -424,6 +448,7 @@ export class RemoteTunnelHost extends EventEmitter {
   #udpSockets = new Map(); // `${targetPort}:${streamId}` -> { sock, targetPort, streamId, lastActiveMs }
   #udpSweepTimer = null;
   #keepaliveTimer = null;
+  #abortController = new AbortController();
   #closed = false;
 
   constructor({
@@ -453,47 +478,67 @@ export class RemoteTunnelHost extends EventEmitter {
     return this.#sender?.droppedVideoCount ?? 0;
   }
 
+  get isClosed() {
+    return this.#closed;
+  }
+
   async start() {
-    const { socket, reply, trailing } = await connectRemoteRelay(this.#relayOpts);
-    if (this.#closed || socket.destroyed) {
-      try { socket.destroy(); } catch {}
-      throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelHost closed during startup");
-    }
-    this.#socket = socket;
-    this.#sender = new DualPrioritySender(socket, {
-      onBackpressureChange: (paused) => {
-        for (const s of this.#tcpStreams.values()) {
-          if (!s.destroyed) {
-            if (paused) s.pause();
-            else s.resume();
+    try {
+      if (this.#closed) {
+        throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelHost is already closed");
+      }
+      const { socket, reply, trailing } = await connectRemoteRelay({
+        ...this.#relayOpts,
+        signal: this.#abortController.signal,
+      });
+      if (this.#closed || socket.destroyed) {
+        try { socket.destroy(); } catch {}
+        throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelHost closed during startup");
+      }
+      this.#socket = socket;
+      this.#sender = new DualPrioritySender(socket, {
+        onBackpressureChange: (paused) => {
+          for (const s of this.#tcpStreams.values()) {
+            if (!s.destroyed) {
+              if (paused) s.pause();
+              else s.resume();
+            }
+          }
+        },
+      });
+      socket.on("data", (chunk) => this.#onRelayData(chunk));
+      socket.once("close", () => this.close());
+      socket.once("error", () => this.close());
+
+      this.#udpSweepTimer = setInterval(() => {
+        const now = Date.now();
+        for (const [k, entry] of this.#udpSockets.entries()) {
+          if (now - entry.lastActiveMs > UDP_IDLE_REAP_MS) {
+            this.#udpSockets.delete(k);
+            try { entry.sock.close(); } catch {}
           }
         }
-      },
-    });
-    socket.on("data", (chunk) => this.#onRelayData(chunk));
-    socket.once("close", () => this.close());
-    socket.once("error", () => this.close());
+      }, 60_000);
+      this.#udpSweepTimer.unref?.();
 
-    this.#udpSweepTimer = setInterval(() => {
-      const now = Date.now();
-      for (const [k, entry] of this.#udpSockets.entries()) {
-        if (now - entry.lastActiveMs > UDP_IDLE_REAP_MS) {
-          this.#udpSockets.delete(k);
-          try { entry.sock.close(); } catch {}
+      this.#keepaliveTimer = setInterval(() => {
+        if (!this.#closed) {
+          this.#sender?.enqueue(FLAG_PING, encodeRelayFrame(FLAG_PING, Buffer.from("ka")));
         }
-      }
-    }, 60_000);
-    this.#udpSweepTimer.unref?.();
+      }, KEEPALIVE_PING_MS);
+      this.#keepaliveTimer.unref?.();
 
-    this.#keepaliveTimer = setInterval(() => {
-      if (!this.#closed) {
-        this.#sender?.enqueue(FLAG_PING, encodeRelayFrame(FLAG_PING, Buffer.from("ka")));
+      if (trailing.length > 0) this.#onRelayData(trailing);
+      if (this.#closed) {
+        this.#disposeResources();
+        throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelHost closed while processing trailing frames");
       }
-    }, KEEPALIVE_PING_MS);
-    this.#keepaliveTimer.unref?.();
-
-    if (trailing.length > 0) this.#onRelayData(trailing);
-    return reply;
+      return reply;
+    } catch (err) {
+      this.#disposeResources();
+      this.close();
+      throw err;
+    }
   }
 
   #sendMux(flags, op, targetPort, streamId, body = null) {
@@ -627,9 +672,7 @@ export class RemoteTunnelHost extends EventEmitter {
     } catch {}
   }
 
-  close() {
-    if (this.#closed) return;
-    this.#closed = true;
+  #disposeResources() {
     if (this.#udpSweepTimer) {
       clearInterval(this.#udpSweepTimer);
       this.#udpSweepTimer = null;
@@ -654,7 +697,16 @@ export class RemoteTunnelHost extends EventEmitter {
     this.#udpSockets.clear();
     try { this.#socket?.destroy(); } catch {}
     this.#socket = null;
-    this.emit("close");
+  }
+
+  close() {
+    const firstClose = !this.#closed;
+    this.#closed = true;
+    try { this.#abortController.abort(); } catch {}
+    this.#disposeResources();
+    if (firstClose) {
+      this.emit("close");
+    }
   }
 }
 
@@ -678,6 +730,7 @@ export class RemoteTunnelClient extends EventEmitter {
   #udpListeners = new Map(); // targetPort -> { sock, peerToStream: Map, streamToPeer: Map }
   #pendingPings = new Map(); // nonce -> { resolve, reject, timer }
   #keepaliveTimer = null;
+  #abortController = new AbortController();
   #closed = false;
 
   constructor({
@@ -705,9 +758,19 @@ export class RemoteTunnelClient extends EventEmitter {
     return this.#sender?.droppedVideoCount ?? 0;
   }
 
+  get isClosed() {
+    return this.#closed;
+  }
+
   async start() {
     try {
-      const { socket, reply, trailing } = await connectRemoteRelay(this.#relayOpts);
+      if (this.#closed) {
+        throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient is already closed");
+      }
+      const { socket, reply, trailing } = await connectRemoteRelay({
+        ...this.#relayOpts,
+        signal: this.#abortController.signal,
+      });
       if (this.#closed || socket.destroyed) {
         try { socket.destroy(); } catch {}
         throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed during startup");
@@ -729,6 +792,10 @@ export class RemoteTunnelClient extends EventEmitter {
 
       const boundTcp = {};
       for (const m of this.#tcpMappings) {
+        if (this.#closed) {
+          this.#disposeResources();
+          throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed during TCP bind");
+        }
         const server = net.createServer((clientSock) => {
           if (this.#closed || this.#tcpStreams.size >= this.#maxTcpStreams) {
             try { clientSock.destroy(); } catch {}
@@ -753,21 +820,48 @@ export class RemoteTunnelClient extends EventEmitter {
           clientSock.once("close", cleanup);
           clientSock.once("error", cleanup);
         });
-        await new Promise((resolve, reject) => {
-          const onErr = (err) => reject(err);
-          server.once("error", onErr);
-          server.listen(m.localPort ?? 0, "127.0.0.1", () => {
-            server.off("error", onErr);
-            server.on("error", () => {});
-            resolve();
-          });
-        });
         this.#tcpServers.push(server);
-        boundTcp[m.targetPort] = server.address().port;
+        await new Promise((resolve, reject) => {
+          let done = false;
+          const finish = (err = null) => {
+            if (done) return;
+            done = true;
+            server.off("error", onErr);
+            server.off("close", onClose);
+            if (err) {
+              reject(err);
+            } else {
+              server.on("error", () => {});
+              resolve();
+            }
+          };
+          const onErr = (err) => finish(err);
+          const onClose = () =>
+            finish(createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed during TCP bind"));
+          server.once("error", onErr);
+          server.once("close", onClose);
+          server.listen(m.localPort ?? 0, "127.0.0.1", () => finish(null));
+        });
+        if (this.#closed) {
+          try { server.close(); } catch {}
+          this.#disposeResources();
+          throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed during TCP bind");
+        }
+        const tcpAddr = server.address();
+        if (!tcpAddr || typeof tcpAddr !== "object") {
+          try { server.close(); } catch {}
+          this.#disposeResources();
+          throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient TCP server closed before address ready");
+        }
+        boundTcp[m.targetPort] = tcpAddr.port;
       }
 
       const boundUdp = {};
       for (const m of this.#udpMappings) {
+        if (this.#closed) {
+          this.#disposeResources();
+          throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed during UDP bind");
+        }
         const sock = dgram.createSocket("udp4");
         const entry = {
           sock,
@@ -776,6 +870,11 @@ export class RemoteTunnelClient extends EventEmitter {
           streamToPeer: new Map(), // streamId -> { key, address, port }
           nextUdpStreamId: 1,
         };
+        const prevUdp = this.#udpListeners.get(m.targetPort);
+        if (prevUdp && prevUdp.sock !== sock) {
+          try { prevUdp.sock.close(); } catch {}
+        }
+        this.#udpListeners.set(m.targetPort, entry);
         const outFlags = m.targetPort === this.#videoUdpPort ? FLAG_VIDEO_DROPPABLE : FLAG_HIGH_PRIO;
         sock.on("message", (msg, rinfo) => {
           if (msg.length === 0 || msg.length > MAX_UDP_PAYLOAD_BYTES) return;
@@ -807,20 +906,36 @@ export class RemoteTunnelClient extends EventEmitter {
           this.#sendMux(outFlags, MUX_OP_UDP_DGRAM, m.targetPort, mapping.streamId, msg);
         });
         await new Promise((resolve, reject) => {
-          const onErr = (err) => reject(err);
-          sock.once("error", onErr);
-          sock.bind(m.localPort ?? 0, "127.0.0.1", () => {
+          let done = false;
+          const finish = (err = null) => {
+            if (done) return;
+            done = true;
             sock.off("error", onErr);
-            sock.on("error", () => {}); // Permanent error guard prevents Windows WSAECONNRESET crashes
-            resolve();
-          });
+            sock.off("close", onClose);
+            if (err) {
+              reject(err);
+            } else {
+              sock.on("error", () => {}); // Permanent error guard prevents Windows WSAECONNRESET crashes
+              resolve();
+            }
+          };
+          const onErr = (err) => finish(err);
+          const onClose = () =>
+            finish(createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed during UDP bind"));
+          sock.once("error", onErr);
+          sock.once("close", onClose);
+          sock.bind(m.localPort ?? 0, "127.0.0.1", () => finish(null));
         });
-        this.#udpListeners.set(m.targetPort, entry);
+        if (this.#closed) {
+          try { sock.close(); } catch {}
+          this.#disposeResources();
+          throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed during UDP bind");
+        }
         boundUdp[m.targetPort] = sock.address().port;
       }
 
       if (this.#closed) {
-        this.close();
+        this.#disposeResources();
         throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed during bind");
       }
 
@@ -832,8 +947,13 @@ export class RemoteTunnelClient extends EventEmitter {
       this.#keepaliveTimer.unref?.();
 
       if (trailing.length > 0) this.#onRelayData(trailing);
+      if (this.#closed) {
+        this.#disposeResources();
+        throw createRelayError("RELAY_CLOSED_PREMATURELY", "RemoteTunnelClient closed while processing trailing frames");
+      }
       return { reply, boundTcp, boundUdp };
     } catch (err) {
+      this.#disposeResources();
       this.close();
       throw err;
     }
@@ -930,9 +1050,7 @@ export class RemoteTunnelClient extends EventEmitter {
     }
   }
 
-  close() {
-    if (this.#closed) return;
-    this.#closed = true;
+  #disposeResources() {
     if (this.#keepaliveTimer) {
       clearInterval(this.#keepaliveTimer);
       this.#keepaliveTimer = null;
@@ -961,7 +1079,16 @@ export class RemoteTunnelClient extends EventEmitter {
     this.#udpListeners.clear();
     try { this.#socket?.destroy(); } catch {}
     this.#socket = null;
-    this.emit("close");
+  }
+
+  close() {
+    const firstClose = !this.#closed;
+    this.#closed = true;
+    try { this.#abortController.abort(); } catch {}
+    this.#disposeResources();
+    if (firstClose) {
+      this.emit("close");
+    }
   }
 }
 

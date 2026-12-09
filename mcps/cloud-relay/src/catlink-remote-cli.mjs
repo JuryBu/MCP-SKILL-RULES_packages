@@ -12,6 +12,10 @@
  *   ssh-proxy --device <id> [--transport auto|lan|relay] [--relay-node <nodeId>] [--bridge-bin <path>]
  *   ssh-sessions [--device <id>] [--json]
  *   ssh-stop [--device <id>] [--session-id <sid>] [--json]
+ *   phone-diag [--dns <h1,h2>] [--wait <ms>] [--json]
+ *   adb-request --purpose <text> [--mode connect|pair] [--duration <sec>] [--relay-node <nodeId>] [--wait <ms>] [--json]
+ *   adb-sessions [--session-id <sid>] [--json]
+ *   adb-revoke [--session-id <sid>] [--reason <text>] [--json]
  *
  * Global connection options (may appear before or after the subcommand):
  *   --url <baseUrl>       Overrides CATLINK_BRIDGE_URL and config
@@ -31,6 +35,9 @@ const DEFAULT_HTTP_TIMEOUT_MS = 60_000;
 const STOP_TUNNEL_TIMEOUT_MS = 3_000;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const ALLOWED_TRANSPORTS = new Set(["auto", "lan", "relay"]);
+const ALLOWED_ADB_MODES = new Set(["connect", "pair"]);
+const ADB_PENDING_STATUSES = new Set(["pending_approval", "approved_connecting"]);
+const ADB_FAILURE_STATUSES = new Set(["denied", "expired", "failed", "revoked", "closed"]);
 const BRIDGE_CHILD_ENV_ALLOWLIST = new Set([
   "PATH",
   "SYSTEMROOT",
@@ -760,9 +767,25 @@ function printUsage(stream = process.stdout) {
       "  ssh-proxy --device <id> [--transport auto|lan|relay] [--relay-node <nodeId>] [--bridge-bin <path>]",
       "  ssh-sessions [--device <id>] [--json]",
       "  ssh-stop [--device <id>] [--session-id <sid>] [--json]",
+      "  phone-diag [--dns <h1,h2>] [--wait <ms>] [--json]",
+      "  adb-request --purpose <text> [--mode connect|pair] [--duration <sec>] [--relay-node <nodeId>] [--wait <ms>] [--json]",
+      "  adb-sessions [--session-id <sid>] [--json]",
+      "  adb-revoke [--session-id <sid>] [--reason <text>] [--json]",
       "",
     ].join("\n")
   );
+}
+
+function parseStrictNonNegInt(raw, flag) {
+  const s = String(raw ?? "").trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error(`${flag} must be a non-negative integer`);
+  }
+  const n = Number(s);
+  if (!Number.isSafeInteger(n)) {
+    throw new Error(`${flag} must be a safe non-negative integer`);
+  }
+  return n;
 }
 
 function requireNextValue(tokens, idx, flagName) {
@@ -1135,6 +1158,234 @@ export async function main(
     stdout.write(
       `${asJson ? JSON.stringify(data, null, 2) : `stopped_sessions=${data?.stopped_sessions ?? 0}  active_session_count=${data?.active_session_count ?? 0}`}\n`
     );
+    return 0;
+  }
+
+  if (cmd === "phone-diag") {
+    const dnsHosts = [];
+    let waitMs = 15_000;
+    let asJson = false;
+    for (let i = 0; i < cmdArgs.length; i += 1) {
+      const a = cmdArgs[i];
+      if (a === "--dns") {
+        const val = requireNextValue(cmdArgs, i, "--dns");
+        for (const part of val.split(",")) {
+          const h = part.trim();
+          if (h) dnsHosts.push(h);
+        }
+        i += 1;
+      } else if (a === "--wait") {
+        const parsed = parseStrictNonNegInt(requireNextValue(cmdArgs, i, "--wait"), "--wait");
+        waitMs = Math.min(30_000, parsed);
+        i += 1;
+      } else if (a === "--json") {
+        asJson = true;
+      } else {
+        throw new Error(`Unknown option for 'phone-diag': ${a}`);
+      }
+    }
+    const data = await apiRequest(conn, "POST", "/api/v1/phone/diagnostics/request", {
+      body: { dns_hosts: dnsHosts, wait_timeout_ms: waitMs },
+      timeoutMs: Math.max(DEFAULT_HTTP_TIMEOUT_MS, waitMs + 10_000),
+      fetchImpl,
+    });
+    const hasReports = Array.isArray(data?.reports) && data.reports.length > 0;
+    if (asJson) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+    } else {
+      const count = hasReports ? data.reports.length : 0;
+      stdout.write(
+        `request_id=${data?.request_id || "-"}  reports=${count}  timed_out=${Boolean(data?.timed_out)}  clouds=${(data?.cloud_nodes_notified || []).join(",") || "none"}\n`
+      );
+      if (count > 0 && data.reports[0]?.probe) {
+        stdout.write(`${JSON.stringify(data.reports[0].probe, null, 2)}\n`);
+      }
+    }
+    if (waitMs > 0 && data?.timed_out && !hasReports) {
+      return 124;
+    }
+    return 0;
+  }
+
+  if (cmd === "adb-request") {
+    let purpose = "";
+    let mode = "connect";
+    let durationSec = 900;
+    let relayNodeId = "";
+    let waitMs = 0;
+    let asJson = false;
+    for (let i = 0; i < cmdArgs.length; i += 1) {
+      const a = cmdArgs[i];
+      if (a === "--purpose") {
+        purpose = requireNextValue(cmdArgs, i, "--purpose");
+        i += 1;
+      } else if (a === "--mode") {
+        mode = requireNextValue(cmdArgs, i, "--mode").trim().toLowerCase();
+        if (!ALLOWED_ADB_MODES.has(mode)) {
+          throw new Error(`Invalid --mode '${mode}' (expected connect or pair)`);
+        }
+        i += 1;
+      } else if (a === "--duration") {
+        const parsed = parseStrictNonNegInt(requireNextValue(cmdArgs, i, "--duration"), "--duration");
+        if (parsed < 60 || parsed > 3600) {
+          throw new Error("--duration must be an integer between 60 and 3600 (seconds)");
+        }
+        durationSec = parsed;
+        i += 1;
+      } else if (a === "--relay-node") {
+        relayNodeId = requireNextValue(cmdArgs, i, "--relay-node");
+        i += 1;
+      } else if (a === "--wait") {
+        const parsed = parseStrictNonNegInt(requireNextValue(cmdArgs, i, "--wait"), "--wait");
+        waitMs = Math.min(200_000, parsed);
+        i += 1;
+      } else if (a === "--json") {
+        asJson = true;
+      } else {
+        throw new Error(`Unknown option for 'adb-request': ${a}`);
+      }
+    }
+    if (!purpose.trim()) {
+      throw new Error("adb-request requires --purpose <text>");
+    }
+    let session = await apiRequest(conn, "POST", "/api/v1/adb/request", {
+      body: {
+        purpose: purpose.trim(),
+        mode,
+        duration_sec: durationSec,
+        ...(relayNodeId ? { relay_node_id: relayNodeId } : {}),
+      },
+      fetchImpl,
+    });
+    if (waitMs > 0 && session?.session_id) {
+      const createdSessionId = session.session_id;
+      const deadline = Date.now() + waitMs;
+      let consecutiveErrors = 0;
+      while (Date.now() < deadline && ADB_PENDING_STATUSES.has(session?.status)) {
+        const sleepMs = Math.min(800, Math.max(0, deadline - Date.now()));
+        if (sleepMs > 0) {
+          await new Promise((r) => setTimeout(r, sleepMs));
+        }
+        try {
+          const pollTimeoutMs = Math.max(
+            1_000,
+            Math.min(DEFAULT_HTTP_TIMEOUT_MS, Math.max(5_000, deadline - Date.now() + 2_000))
+          );
+          const polled = await apiRequest(
+            conn,
+            "GET",
+            `/api/v1/adb/sessions?session_id=${encodeURIComponent(createdSessionId)}`,
+            { timeoutMs: pollTimeoutMs, fetchImpl }
+          );
+          if (polled && typeof polled === "object") {
+            session = polled;
+          }
+          consecutiveErrors = 0;
+        } catch (err) {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 3) {
+            const wrapped = new Error(
+              `ADB session poll failed after ${consecutiveErrors} consecutive attempts (session_id=${createdSessionId}): ${err?.message ?? err}`
+            );
+            wrapped.code = err?.code || "ADB_POLL_FAILED";
+            wrapped.session_id = createdSessionId;
+            wrapped.cause = err;
+            throw wrapped;
+          }
+        }
+      }
+    }
+    if (asJson) {
+      stdout.write(`${JSON.stringify(session, null, 2)}\n`);
+    } else {
+      stdout.write(
+        `session_id=${session?.session_id || "-"}  status=${session?.status || "-"}  mode=${session?.mode || mode}\n`
+      );
+      if (session?.adb_pair_cmd) stdout.write(`  pair:    ${session.adb_pair_cmd}\n`);
+      if (session?.adb_connect_cmd) stdout.write(`  connect: ${session.adb_connect_cmd}\n`);
+      const displayReason = session?.reason || session?.revoke_reason;
+      if (displayReason) stdout.write(`  reason:  ${displayReason}\n`);
+      if (session?.error_message) stdout.write(`  error:   ${session.error_message}\n`);
+    }
+    const finalStatus = String(session?.status || "");
+    if (waitMs > 0) {
+      if (finalStatus === "active") return 0;
+      if (ADB_PENDING_STATUSES.has(finalStatus)) return 124;
+      if (ADB_FAILURE_STATUSES.has(finalStatus)) return 1;
+      return 1;
+    }
+    return ADB_FAILURE_STATUSES.has(finalStatus) ? 1 : 0;
+  }
+
+  if (cmd === "adb-sessions") {
+    let sessionId = "";
+    let asJson = false;
+    for (let i = 0; i < cmdArgs.length; i += 1) {
+      const a = cmdArgs[i];
+      if (a === "--session-id") {
+        sessionId = requireNextValue(cmdArgs, i, "--session-id");
+        i += 1;
+      } else if (a === "--json") {
+        asJson = true;
+      } else {
+        throw new Error(`Unknown option for 'adb-sessions': ${a}`);
+      }
+    }
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    const data = await apiRequest(conn, "GET", `/api/v1/adb/sessions${qs}`, { fetchImpl });
+    if (asJson) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+    } else if (sessionId) {
+      stdout.write(
+        `${data?.session_id}  status=${data?.status}  mode=${data?.mode}  local_port=${data?.local_port || "-"}  pair_local_port=${data?.pair_local_port || "-"}  relay=${data?.relay_node_id || "-"}\n`
+      );
+    } else {
+      const list = Array.isArray(data?.sessions) ? data.sessions : [];
+      if (list.length === 0) {
+        stdout.write("No ADB sessions.\n");
+      } else {
+        for (const s of list) {
+          stdout.write(
+            `${s.session_id}  status=${s.status}  mode=${s.mode}  local_port=${s.local_port || "-"}  pair_local_port=${s.pair_local_port || "-"}  relay=${s.relay_node_id || "-"}\n`
+          );
+        }
+      }
+    }
+    return 0;
+  }
+
+  if (cmd === "adb-revoke") {
+    let sessionId = "";
+    let hasSessionIdFlag = false;
+    let reason = "";
+    let asJson = false;
+    for (let i = 0; i < cmdArgs.length; i += 1) {
+      const a = cmdArgs[i];
+      if (a === "--session-id") {
+        hasSessionIdFlag = true;
+        const rawSid = requireNextValue(cmdArgs, i, "--session-id");
+        if (!rawSid.trim()) {
+          throw new Error("--session-id requires a non-empty session id (omit --session-id to revoke all sessions)");
+        }
+        sessionId = rawSid.trim();
+        i += 1;
+      } else if (a === "--reason") {
+        reason = requireNextValue(cmdArgs, i, "--reason");
+        i += 1;
+      } else if (a === "--json") {
+        asJson = true;
+      } else {
+        throw new Error(`Unknown option for 'adb-revoke': ${a}`);
+      }
+    }
+    if (hasSessionIdFlag && !sessionId) {
+      throw new Error("--session-id requires a non-empty session id (omit --session-id to revoke all sessions)");
+    }
+    const body = {};
+    if (sessionId) body.session_id = sessionId;
+    if (reason.trim()) body.reason = reason.trim();
+    const data = await apiRequest(conn, "POST", "/api/v1/adb/revoke", { body, fetchImpl });
+    stdout.write(`${asJson ? JSON.stringify(data, null, 2) : `revoked_count=${data?.revoked_count ?? 0}`}\n`);
     return 0;
   }
 
