@@ -185,6 +185,8 @@ public static class CatLinkInputFocusProbe {
   [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(CatLinkPoint pt);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
   [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr hProcess, uint flags, StringBuilder exeName, ref uint size);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
@@ -197,6 +199,7 @@ public static class CatLinkInputFocusProbe {
 
   const int PID_BoundingRectangle = 30001;
   const int PID_ControlType = 30003;
+  const int PID_HasKeyboardFocus = 30008;
   const int PID_IsKeyboardFocusable = 30009;
   const int PID_IsEnabled = 30010;
   const int PID_ClassName = 30012;
@@ -209,12 +212,16 @@ public static class CatLinkInputFocusProbe {
   const int PID_AriaRole = 30101;
   const int PID_IsTextEditPatternAvailable = 30149;
 
+  const uint GA_ROOT = 2;
+  const uint GA_ROOTOWNER = 3;
+
   struct UiaSnapshot {
     public bool ok;
     public int ct;
     public bool en;
     public bool pw;
     public bool kb;
+    public bool hasKbFocus;
     public bool hasVal;
     public bool valRo;
     public bool hasTxt;
@@ -237,7 +244,7 @@ public static class CatLinkInputFocusProbe {
       _uia = (ICatLinkUia)(new CatLinkCUIAutomation8());
       _req = _uia.CreateCacheRequest();
       int[] pids = new int[] {
-        PID_BoundingRectangle, PID_ControlType, PID_IsKeyboardFocusable, PID_IsEnabled, PID_ClassName,
+        PID_BoundingRectangle, PID_ControlType, PID_HasKeyboardFocus, PID_IsKeyboardFocusable, PID_IsEnabled, PID_ClassName,
         PID_IsPassword, PID_FrameworkId, PID_IsTextPatternAvailable, PID_IsValuePatternAvailable,
         PID_ValueIsReadOnly, PID_LegacyState, PID_AriaRole, PID_IsTextEditPatternAvailable
       };
@@ -304,6 +311,7 @@ public static class CatLinkInputFocusProbe {
     snap.en = ReadBool(el, PID_IsEnabled, true);
     snap.pw = ReadBool(el, PID_IsPassword, false);
     snap.kb = ReadBool(el, PID_IsKeyboardFocusable, false);
+    snap.hasKbFocus = ReadBool(el, PID_HasKeyboardFocus, false);
     snap.uiaClass = ReadStr(el, PID_ClassName);
     snap.fw = ReadStr(el, PID_FrameworkId);
     snap.hasVal = ReadBool(el, PID_IsValuePatternAvailable, false);
@@ -392,11 +400,37 @@ public static class CatLinkInputFocusProbe {
     int focusStyle = (hasGti && gti.hwndFocus != IntPtr.Zero) ? GetWindowLong(gti.hwndFocus, -16) : 0;
 
     string fgProc = "";
-    IntPtr fg = (hasGti && gti.hwndActive != IntPtr.Zero) ? gti.hwndActive : GetForegroundWindow();
+    IntPtr fgRaw = GetForegroundWindow();
+    IntPtr fg = (hasGti && gti.hwndActive != IntPtr.Zero) ? gti.hwndActive : fgRaw;
     if (fg != IntPtr.Zero) {
       uint pid;
       GetWindowThreadProcessId(fg, out pid);
       fgProc = GetProcBaseName(pid);
+    }
+
+    bool pointInForeground = false;
+    if (hasCi && (fg != IntPtr.Zero || fgRaw != IntPtr.Zero)) {
+      IntPtr ptHwnd = WindowFromPoint(ci.ptScreenPos);
+      if (ptHwnd != IntPtr.Zero) {
+        IntPtr ptRoot = GetAncestor(ptHwnd, GA_ROOT);
+        IntPtr ptOwner = GetAncestor(ptHwnd, GA_ROOTOWNER);
+        if (ptRoot == IntPtr.Zero) ptRoot = ptHwnd;
+        if (ptOwner == IntPtr.Zero) ptOwner = ptRoot;
+
+        IntPtr fgRoot = fg != IntPtr.Zero ? GetAncestor(fg, GA_ROOT) : IntPtr.Zero;
+        IntPtr fgOwner = fg != IntPtr.Zero ? GetAncestor(fg, GA_ROOTOWNER) : IntPtr.Zero;
+        if (fgRoot == IntPtr.Zero) fgRoot = fg;
+        if (fgOwner == IntPtr.Zero) fgOwner = fgRoot;
+
+        IntPtr fgRawRoot = fgRaw != IntPtr.Zero ? GetAncestor(fgRaw, GA_ROOT) : IntPtr.Zero;
+        IntPtr fgRawOwner = fgRaw != IntPtr.Zero ? GetAncestor(fgRaw, GA_ROOTOWNER) : IntPtr.Zero;
+        if (fgRawRoot == IntPtr.Zero) fgRawRoot = fgRaw;
+        if (fgRawOwner == IntPtr.Zero) fgRawOwner = fgRawRoot;
+
+        pointInForeground =
+          (fg != IntPtr.Zero && (ptHwnd == fg || ptRoot == fgRoot || ptOwner == fgOwner || ptRoot == fgOwner)) ||
+          (fgRaw != IntPtr.Zero && (ptHwnd == fgRaw || ptRoot == fgRawRoot || ptOwner == fgRawOwner || ptRoot == fgRawOwner));
+      }
     }
 
     var focusSnap = new UiaSnapshot();
@@ -447,6 +481,7 @@ public static class CatLinkInputFocusProbe {
       + "\"is_enabled\":" + (focusSnap.en ? "true" : "false") + ","
       + "\"is_password\":" + (focusSnap.pw ? "true" : "false") + ","
       + "\"is_kb_focusable\":" + (focusSnap.kb ? "true" : "false") + ","
+      + "\"has_kb_focus\":" + (focusSnap.hasKbFocus ? "true" : "false") + ","
       + "\"has_value_pattern\":" + (focusSnap.hasVal ? "true" : "false") + ","
       + "\"value_read_only\":" + (focusSnap.valRo ? "true" : "false") + ","
       + "\"has_text_pattern\":" + (focusSnap.hasTxt ? "true" : "false") + ","
@@ -456,10 +491,13 @@ public static class CatLinkInputFocusProbe {
       + "\"framework_id\":\"" + Esc(focusSnap.fw) + "\","
       + "\"aria_role\":\"" + Esc(focusSnap.aria) + "\","
       + "\"focus_rect\":" + FormatRect(focusSnap.rect) + ","
+      + "\"point_in_foreground\":" + (pointInForeground ? "true" : "false") + ","
       + "\"point_uia_ok\":" + (pointSnap.ok ? "true" : "false") + ","
       + "\"point_control_type_id\":" + pointSnap.ct + ","
       + "\"point_is_enabled\":" + (pointSnap.en ? "true" : "false") + ","
       + "\"point_is_password\":" + (pointSnap.pw ? "true" : "false") + ","
+      + "\"point_is_kb_focusable\":" + (pointSnap.kb ? "true" : "false") + ","
+      + "\"point_has_kb_focus\":" + (pointSnap.hasKbFocus ? "true" : "false") + ","
       + "\"point_has_value_pattern\":" + (pointSnap.hasVal ? "true" : "false") + ","
       + "\"point_value_read_only\":" + (pointSnap.valRo ? "true" : "false") + ","
       + "\"point_has_text_pattern\":" + (pointSnap.hasTxt ? "true" : "false") + ","
@@ -520,6 +558,9 @@ function classifyUiaElement({
   controlType,
   isEnabled,
   isPassword,
+  isKeyboardFocusable = true,
+  hasKeyboardFocus = false,
+  uiaClass = "",
   hasValuePattern,
   valueReadOnly,
   hasTextPattern,
@@ -537,7 +578,16 @@ function classifyUiaElement({
   if (hasValuePattern && valueReadOnly) return { editable: false, reason: "uia_value_readonly" };
   if (NON_EDITABLE_CONTROL_TYPES.has(controlType)) return { editable: false, reason: "uia_non_editable_control" };
   if (isPassword) return { editable: true, reason: "uia_password" };
+  const lowerUiaClass = String(uiaClass ?? "").trim().toLowerCase();
   if (controlType === "Edit") {
+    // Windows Explorer DirectUI list-view filename/property cells expose ControlType=Edit + ClassName="UIProperty"
+    // with ValuePattern.IsReadOnly=false even outside F2 rename mode (IsKeyboardFocusable=false, HasKeyboardFocus=false).
+    if (lowerUiaClass === "uiproperty" && !hasKeyboardFocus) {
+      return { editable: false, reason: "uia_explorer_property_cell" };
+    }
+    if (isKeyboardFocusable === false && !hasKeyboardFocus) {
+      return { editable: false, reason: "uia_edit_not_focusable" };
+    }
     if (legacyReadOnly && !hasTextEditPattern && !(hasValuePattern && !valueReadOnly)) {
       return { editable: false, reason: "uia_edit_readonly" };
     }
@@ -571,6 +621,7 @@ function classifyUiaElement({
     hasValuePattern &&
     !valueReadOnly &&
     !legacyReadOnly &&
+    (isKeyboardFocusable !== false || hasKeyboardFocus) &&
     (hasTextPattern || (allowCaretSignals && hasCaret) || cursorKind === "ibeam")
   ) {
     return { editable: true, reason: "uia_writable_custom" };
@@ -606,6 +657,8 @@ export function evaluateInputFocus(raw, { requirePointerHit = false, pointerTole
       : UIA_CONTROL_TYPE_NAMES[controlTypeId] ?? "Unknown";
   const isEnabled = uiaOk ? s.is_enabled !== false : true;
   const isPassword = Boolean(s.is_password);
+  const isKeyboardFocusable = typeof s.is_kb_focusable === "boolean" ? s.is_kb_focusable : true;
+  const hasKeyboardFocus = typeof s.has_kb_focus === "boolean" ? s.has_kb_focus : null;
   const hasValuePattern = Boolean(s.has_value_pattern);
   const valueReadOnly = s.value_read_only !== false;
   const hasTextPattern = Boolean(s.has_text_pattern);
@@ -623,7 +676,10 @@ export function evaluateInputFocus(raw, { requirePointerHit = false, pointerTole
     TERMINAL_CLASS_RE.test(uiaClass);
 
   // Evaluate element directly under pointer (when available)
+  const pointInForeground = typeof s.point_in_foreground === "boolean" ? s.point_in_foreground : null;
   const pointUiaOk = Boolean(s.point_uia_ok);
+  const pointIsKeyboardFocusable = typeof s.point_is_kb_focusable === "boolean" ? s.point_is_kb_focusable : true;
+  const pointHasKeyboardFocus = typeof s.point_has_kb_focus === "boolean" ? s.point_has_kb_focus : null;
   const pointControlTypeId = Number(s.point_control_type_id ?? 0) || 0;
   const pointControlType =
     typeof s.point_control_type === "string" && s.point_control_type.trim()
@@ -640,6 +696,9 @@ export function evaluateInputFocus(raw, { requirePointerHit = false, pointerTole
       controlType: pointControlType || "Unknown",
       isEnabled: s.point_is_enabled !== false,
       isPassword: Boolean(s.point_is_password),
+      isKeyboardFocusable: pointIsKeyboardFocusable,
+      hasKeyboardFocus: pointHasKeyboardFocus === true,
+      uiaClass: pUiaClass,
       hasValuePattern: Boolean(s.point_has_value_pattern),
       valueReadOnly: s.point_value_read_only !== false,
       hasTextPattern: Boolean(s.point_has_text_pattern),
@@ -680,6 +739,7 @@ export function evaluateInputFocus(raw, { requirePointerHit = false, pointerTole
     caret_blinking: caretBlinking,
     pointer_in_focus_rect: pointerInFocusRect,
     point_editable: pointEditable,
+    ...(pointInForeground !== null ? { point_in_foreground: pointInForeground } : {}),
     focus_rect: focusRect,
     ...(pointerPos ? { pointer_pos: pointerPos } : {}),
     ...(pointControlType ? { point_control_type: pointControlType } : {}),
@@ -696,6 +756,9 @@ export function evaluateInputFocus(raw, { requirePointerHit = false, pointerTole
       controlType,
       isEnabled,
       isPassword,
+      isKeyboardFocusable,
+      hasKeyboardFocus: hasKeyboardFocus === true,
+      uiaClass,
       hasValuePattern,
       valueReadOnly,
       hasTextPattern,
@@ -723,16 +786,28 @@ export function evaluateInputFocus(raw, { requirePointerHit = false, pointerTole
   if (requirePointerHit) {
     if (baseEditable) {
       if (pointerInFocusRect === false) {
-        if (pointEditable === true) {
+        if (pointEditable === true && pointInForeground !== false) {
           return buildOut(true, "point_editable_hit");
         }
-        return buildOut(false, "pointer_outside_focus_rect");
+        return buildOut(false, pointInForeground === false ? "pointer_not_in_foreground" : "pointer_outside_focus_rect");
       }
       // Even with a degenerate hidden proxy rect (e.g. 1x1 Monaco textarea), block explicit clicks on non-editable chrome
       if (pointerInFocusRect === null && pointEditable === false && pointControlType && NON_EDITABLE_CONTROL_TYPES.has(pointControlType)) {
         return buildOut(false, "pointer_on_non_editable");
       }
     } else if (pointEditable === true && pointReason !== "uia_not_editable") {
+      // Never pop keyboard for an editable control in a background (non-foreground) window
+      if (pointInForeground === false) {
+        return buildOut(false, "pointer_not_in_foreground");
+      }
+      // In Windows Explorer (native Win32/DirectUI synchronous focus) or when keyboard focus is explicitly settled
+      // on a concrete non-editable control (e.g. ListItem/TreeItem/Button after opening a folder), do NOT override
+      // baseEditable=false via an unfocused element that merely happened to appear under the pointer (e.g. SearchEditBox).
+      const focusSettledOnNonEditable =
+        uiaOk && NON_EDITABLE_CONTROL_TYPES.has(controlType) && hasKeyboardFocus === true;
+      if (pointHasKeyboardFocus === false && (fgProc === "explorer" || focusSettledOnNonEditable)) {
+        return buildOut(false, "pointer_unfocused_in_non_editable");
+      }
       // User clicked directly onto an editable input whose focus transition is still settling
       return buildOut(true, "point_editable_hit");
     }

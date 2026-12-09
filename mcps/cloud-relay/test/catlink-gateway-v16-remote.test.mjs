@@ -1398,6 +1398,164 @@ test("CatLink v1.6+ Input Focus Classifier: accurate editable vs read-only matri
   );
   assert.equal(monacoTabTap.editable, false);
   assert.equal(monacoTabTap.reason, "pointer_on_non_editable");
+
+  // 17. v1.10.3 Windows Explorer false-keyboard-popup regressions:
+  // (a) Explorer DirectUI filename cell (ControlType=Edit, ClassName=UIProperty, valRo=false, kb=false, hasFocus=false)
+  //     under pointer while focus is on ListItem (UIItem) -> MUST be FALSE (no spurious mobile IME when opening a folder!)
+  const explorerFilenameCell = evaluateInputFocus(
+    {
+      cursor_kind: "arrow",
+      fg_proc: "explorer",
+      uia_ok: true,
+      control_type_id: 50007, // ListItem
+      uia_class: "UIItem",
+      is_enabled: true,
+      is_kb_focusable: true,
+      has_kb_focus: true,
+      point_in_foreground: true,
+      point_uia_ok: true,
+      point_control_type_id: 50004, // Edit (pseudo-edit filename cell!)
+      point_uia_class: "UIProperty",
+      point_is_enabled: true,
+      point_is_kb_focusable: false,
+      point_has_kb_focus: false,
+      point_has_value_pattern: true,
+      point_value_read_only: false,
+    },
+    { requirePointerHit: true }
+  );
+  assert.equal(explorerFilenameCell.editable, false);
+  assert.equal(explorerFilenameCell.point_editable, false);
+
+  // (b) New Explorer window opens with unfocused SearchEditBox under pointer while focus is on ListItem -> MUST be FALSE!
+  const explorerUnfocusedSearch = evaluateInputFocus(
+    {
+      cursor_kind: "arrow",
+      fg_proc: "explorer",
+      uia_ok: true,
+      control_type_id: 50007, // ListItem
+      uia_class: "UIItem",
+      is_enabled: true,
+      is_kb_focusable: true,
+      has_kb_focus: true,
+      point_in_foreground: true,
+      point_uia_ok: true,
+      point_control_type_id: 50004, // Edit (SearchEditBox)
+      point_uia_class: "SearchEditBox",
+      point_is_enabled: true,
+      point_is_kb_focusable: true,
+      point_has_kb_focus: false,
+      point_has_value_pattern: true,
+      point_value_read_only: false,
+    },
+    { requirePointerHit: true }
+  );
+  assert.equal(explorerUnfocusedSearch.editable, false);
+  assert.equal(explorerUnfocusedSearch.reason, "pointer_unfocused_in_non_editable");
+
+  // (c) Pointer lands on a background (non-foreground) window's Edit box -> MUST be FALSE!
+  const backgroundEditHover = evaluateInputFocus(
+    {
+      cursor_kind: "arrow",
+      fg_proc: "explorer",
+      uia_ok: true,
+      control_type_id: 50008, // List
+      is_enabled: true,
+      is_kb_focusable: true,
+      has_kb_focus: true,
+      point_in_foreground: false,
+      point_uia_ok: true,
+      point_control_type_id: 50004, // Edit in background editor
+      point_uia_class: "Edit",
+      point_is_enabled: true,
+      point_is_kb_focusable: true,
+      point_has_kb_focus: false,
+      point_has_value_pattern: true,
+      point_value_read_only: false,
+    },
+    { requirePointerHit: true }
+  );
+  assert.equal(backgroundEditHover.editable, false);
+  assert.equal(backgroundEditHover.reason, "pointer_not_in_foreground");
+
+  // (d) Generic non-focusable pseudo-Edit (kb=false, hasFocus=false) -> MUST be FALSE!
+  const nonFocusableEdit = evaluateInputFocus(
+    {
+      cursor_kind: "arrow",
+      fg_proc: "someapp",
+      uia_ok: true,
+      control_type_id: 50033, // Pane
+      is_enabled: true,
+      point_in_foreground: true,
+      point_uia_ok: true,
+      point_control_type_id: 50004,
+      point_is_enabled: true,
+      point_is_kb_focusable: false,
+      point_has_kb_focus: false,
+      point_has_value_pattern: true,
+      point_value_read_only: false,
+    },
+    { requirePointerHit: true }
+  );
+  assert.equal(nonFocusableEdit.editable, false);
+  assert.equal(nonFocusableEdit.point_editable, false);
+
+  // (e) Positive checks: actually clicking Explorer SearchEditBox / F2 rename Edit (focused!) -> STILL TRUE!
+  const explorerRealSearchFocus = evaluateInputFocus(
+    {
+      cursor_kind: "ibeam",
+      fg_proc: "explorer",
+      pointer_pos: { x: 2150, y: 340 },
+      focus_rect: { left: 2120, top: 332, width: 145, height: 24 },
+      has_caret: true,
+      caret_blinking: true,
+      uia_ok: true,
+      control_type_id: 50004,
+      uia_class: "SearchEditBox",
+      is_enabled: true,
+      is_kb_focusable: true,
+      has_kb_focus: true,
+      has_value_pattern: true,
+      value_read_only: false,
+      point_in_foreground: true,
+      point_uia_ok: true,
+      point_control_type_id: 50004,
+      point_uia_class: "SearchEditBox",
+      point_is_enabled: true,
+      point_is_kb_focusable: true,
+      point_has_kb_focus: true,
+      point_has_value_pattern: true,
+      point_value_read_only: false,
+    },
+    { requirePointerHit: true }
+  );
+  assert.equal(explorerRealSearchFocus.editable, true);
+  assert.equal(explorerRealSearchFocus.reason, "uia_edit");
+
+  // (f) Positive check: clicking a real Chrome/Electron input while focus is still settling from Document/Pane -> STILL TRUE!
+  const chromeSettlingInput = evaluateInputFocus(
+    {
+      cursor_kind: "ibeam",
+      fg_proc: "chrome",
+      uia_ok: true,
+      control_type_id: 50030, // Document (not in NON_EDITABLE_CONTROL_TYPES)
+      is_enabled: true,
+      is_kb_focusable: true,
+      has_kb_focus: true,
+      point_in_foreground: true,
+      point_uia_ok: true,
+      point_control_type_id: 50004, // Edit
+      is_password: false,
+      point_is_enabled: true,
+      point_is_kb_focusable: true,
+      point_has_kb_focus: false,
+      point_has_value_pattern: true,
+      point_value_read_only: false,
+    },
+    { requirePointerHit: true }
+  );
+  assert.equal(chromeSettlingInput.editable, true);
+  assert.equal(chromeSettlingInput.reason, "point_editable_hit");
 });
 
 test("CatLink v1.6+ POST /api/v1/remote/signal query_input_focus: HTTP contract, warmup/stop lifecycle, zero WS spam & live Windows probe", async () => {
