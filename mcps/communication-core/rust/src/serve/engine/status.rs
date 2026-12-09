@@ -2,9 +2,14 @@
 //! `communication_get_status`, `communication_resolve_target`,
 //! `communication_list_conversations`, and `communication_read_recent_snapshot`.
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
 use http::Method;
 use serde_json::{json, Value};
@@ -19,7 +24,14 @@ use crate::serve::engine::auth::{
 use crate::serve::engine::contacts::resolve_contact_alias;
 use crate::serve::engine::errors::EngineError;
 use crate::serve::engine::CoreEngine;
-use crate::serve::hosts::antigravity::{evaluate_execution_failure, is_recovery_client_message_id};
+use crate::serve::hosts::antigravity::{
+    evaluate_execution_failure, is_recovery_client_message_id, AntigravityLsError,
+    ResolvedLsEndpoint,
+};
+use crate::serve::hosts::antigravity_catalog::{
+    extract_workspace_labels_from_ls_summary, is_root_live_summary_for_listing,
+    normalize_antigravity_timestamp, CatalogLookupResult,
+};
 use crate::serve::hosts::codex::CodexProxyClient;
 use crate::serve::store::{
     identity_key, ActivityScope, ActivityWindow, ContactTarget, StoreIdentity,
@@ -531,24 +543,21 @@ async fn probe_local_host_online(engine: &CoreEngine, host: &str) -> Value {
     match host {
         "antigravity" => {
             if let Some(ref ag) = engine.ag_client {
-                #[cfg(windows)]
-                {
-                    for force_refresh in [false, true] {
-                        let Ok(eps) = ag.discover(force_refresh) else {
-                            continue;
-                        };
-                        for ep in &eps {
-                            if ag
-                                .call_rpc(ep, "GetAllCascadeTrajectories", &json!({}))
-                                .await
-                                .is_ok()
-                            {
-                                return Value::Bool(true);
-                            }
+                for force_refresh in [false, true] {
+                    let Ok(eps) = ag.discover(force_refresh) else {
+                        continue;
+                    };
+                    for ep in &eps {
+                        if ag
+                            .call_rpc(ep, "GetAllCascadeTrajectories", &json!({}))
+                            .await
+                            .is_ok()
+                        {
+                            return Value::Bool(true);
                         }
                     }
-                    return Value::Bool(false);
                 }
+                return Value::Bool(false);
             }
             Value::Null
         }
@@ -603,9 +612,9 @@ async fn observe_antigravity_status(
         "current_selection": { "model": "unknown", "source": "antigravity_ls" },
         "last_invocation": { "model": "unknown", "source": "antigravity_ls" }
     });
+    let mut first_live_ep: Option<ResolvedLsEndpoint> = None;
 
     if let Some(ref ag) = engine.ag_client {
-        #[cfg(windows)]
         'discover: for force_refresh in [false, true] {
             let Ok(endpoints) = ag.discover(force_refresh) else {
                 continue;
@@ -616,10 +625,22 @@ async fn observe_antigravity_status(
             for ep in &endpoints {
                 if let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await {
                     host_online = true;
+                    if first_live_ep.is_none() {
+                        first_live_ep = Some(ep.clone());
+                    }
                     if let Some(summary) = all
                         .get("trajectorySummaries")
                         .and_then(|v| v.get(&resolved.identity.conversation_id))
                     {
+                        if summary
+                            .pointer("/trajectoryMetadata/rootConversationId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|root_id| root_id != resolved.identity.conversation_id)
+                        {
+                            continue;
+                        }
                         exists = true;
                         let st = summary.get("status").and_then(Value::as_str).unwrap_or("IDLE");
                         raw_status = st.to_string();
@@ -646,7 +667,6 @@ async fn observe_antigravity_status(
                                 {
                                     execution_failure = serde_json::to_value(fail).ok();
                                 }
-                                // Extract latest model usage if available
                                 for step in steps.iter().rev() {
                                     if let Some(m) = step.pointer("/metadata/modelUsage/model").and_then(Value::as_str) {
                                         model_obs["last_invocation"] = json!({
@@ -667,6 +687,60 @@ async fn observe_antigravity_status(
                             execution_failure = serde_json::to_value(fail).ok();
                         }
                         break 'discover;
+                    }
+                }
+            }
+            // Live LS responded cleanly; no need to force-refresh process discovery for a cold/unloaded target
+            if host_online {
+                break 'discover;
+            }
+        }
+
+        // Cold/unloaded persisted conversation fallback (`CASCADE_RUN_STATUS_NOT_LOADED`):
+        // Read `conversation_summaries.db` read-only (~1.5ms) without loading large trajectories into LS RAM!
+        if !exists {
+            let ag_bg = Arc::clone(ag);
+            let cid_bg = resolved.identity.conversation_id.clone();
+            let (lookup, has_disk_file) = tokio::task::spawn_blocking(move || {
+                let res = ag_bg.lookup_catalog_conversation(&cid_bg);
+                let has_file = matches!(res, CatalogLookupResult::NotFoundInCatalog)
+                    && ag_bg.has_persisted_conversation_file(&cid_bg);
+                (res, has_file)
+            })
+            .await
+            .unwrap_or((CatalogLookupResult::CatalogUnavailable, false));
+
+            match lookup {
+                CatalogLookupResult::Found(_cat) => {
+                    exists = true;
+                    running = false;
+                    raw_status = "CASCADE_RUN_STATUS_NOT_LOADED".to_string();
+                    model_obs["last_invocation"] = json!({
+                        "model": "unknown",
+                        "source": "antigravity_catalog_not_loaded"
+                    });
+                }
+                CatalogLookupResult::ExcludedOrDeleted => {}
+                CatalogLookupResult::NotFoundInCatalog => {
+                    // Only probe LS if a brand-new physical `.db`/`.pb` exists on disk not yet flushed to summaries
+                    if has_disk_file {
+                        if let Some(ref ep) = first_live_ep {
+                            if probe_ls_persisted_steps_exist(ag, ep, &resolved.identity.conversation_id).await {
+                                exists = true;
+                                running = false;
+                                raw_status = "CASCADE_RUN_STATUS_NOT_LOADED".to_string();
+                            }
+                        }
+                    }
+                }
+                CatalogLookupResult::CatalogUnavailable => {
+                    // Graceful fallback when `conversation_summaries.db` is absent (e.g. isolated Mock LS tests)
+                    if let Some(ref ep) = first_live_ep {
+                        if probe_ls_persisted_steps_exist(ag, ep, &resolved.identity.conversation_id).await {
+                            exists = true;
+                            running = false;
+                            raw_status = "CASCADE_RUN_STATUS_NOT_LOADED".to_string();
+                        }
                     }
                 }
             }
@@ -696,6 +770,37 @@ async fn observe_antigravity_status(
         payload["latest_delivery_issue"] = issue;
     }
     Ok(payload)
+}
+
+async fn probe_ls_persisted_steps_exist(
+    ag: &crate::serve::hosts::antigravity::AntigravityLsClient,
+    ep: &ResolvedLsEndpoint,
+    cid: &str,
+) -> bool {
+    match ag
+        .call_rpc(
+            ep,
+            "GetCascadeTrajectorySteps",
+            &json!({ "cascadeId": cid, "stepOffset": 0 }),
+        )
+        .await
+    {
+        Ok(resp) => {
+            let Some(steps) = resp.get("steps").and_then(Value::as_array) else {
+                return false;
+            };
+            if steps.is_empty() {
+                return false;
+            }
+            steps.iter().all(|step| {
+                step.pointer("/metadata/sourceTrajectoryStepInfo/cascadeId")
+                    .and_then(Value::as_str)
+                    .map_or(true, |s| s == cid)
+            })
+        }
+        Err(AntigravityLsError::ResponseTooLarge) => true,
+        Err(_) => false,
+    }
 }
 
 async fn probe_codex_thread(
@@ -1003,10 +1108,43 @@ pub async fn handle_list_conversations(
 
     let mut items: Vec<Value> = Vec::new();
     let mut next_cursor: Value = Value::Null;
+    let mut partial_opt: Option<bool> = None;
+    let mut coverage_source_opt: Option<&'static str> = None;
     match host {
         "antigravity" => {
+            let decoded_cursor = match cursor {
+                Some(raw) => Some(decode_ag_list_cursor(raw)?),
+                None => None,
+            };
+
+            let mut merged: HashMap<String, AgListItem> = HashMap::new();
+            let mut has_catalog = false;
+
             if let Some(ref ag) = engine.ag_client {
-                #[cfg(windows)]
+                let ag_bg = Arc::clone(ag);
+                let catalog_res = tokio::task::spawn_blocking(move || ag_bg.list_catalog_conversations())
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(cat_rows) = catalog_res {
+                    has_catalog = true;
+                    for row in cat_rows {
+                        merged.insert(
+                            row.conversation_id.clone(),
+                            AgListItem {
+                                conversation_id: row.conversation_id,
+                                title: row.title,
+                                workspace: row.workspace,
+                                status: "unknown".to_string(),
+                                raw_status: "CASCADE_RUN_STATUS_NOT_LOADED".to_string(),
+                                step_count: row.step_count,
+                                updated_at: row.updated_at,
+                            },
+                        );
+                    }
+                }
+
+                // Overlay real-time in-memory LS root trajectories
                 for force_refresh in [false, true] {
                     let Ok(endpoints) = ag.discover(force_refresh) else {
                         continue;
@@ -1015,28 +1153,69 @@ pub async fn handle_list_conversations(
                         continue;
                     }
                     let mut responded = false;
-                    items.clear();
                     for ep in &endpoints {
                         if let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await {
                             responded = true;
                             if let Some(map) = all.get("trajectorySummaries").and_then(Value::as_object) {
                                 for (cid, sum) in map {
-                                    let title = sum.get("summary").and_then(Value::as_str).unwrap_or("");
-                                    if let Some(ref q) = query {
-                                        if !cid.to_lowercase().contains(q) && !title.to_lowercase().contains(q) {
-                                            continue;
-                                        }
+                                    if !is_root_live_summary_for_listing(cid, sum) {
+                                        continue;
                                     }
-                                    items.push(json!({
-                                        "machine_id": machine_id,
-                                        "host": "antigravity",
-                                        "surface": surface,
-                                        "conversation_id": cid,
-                                        "title": title,
-                                        "status": sum.get("status").and_then(Value::as_str).unwrap_or("unknown"),
-                                        "step_count": sum.get("stepCount").and_then(Value::as_u64).unwrap_or(0),
-                                        "updated_at": sum.get("lastModifiedTime").cloned().unwrap_or(Value::Null),
-                                    }));
+                                    let live_raw_status = sum
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("CASCADE_RUN_STATUS_IDLE")
+                                        .to_string();
+                                    let live_status = normalize_ag_list_status(&live_raw_status).to_string();
+                                    let live_title = sum
+                                        .get("summary")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let live_steps = sum.get("stepCount").and_then(Value::as_u64).unwrap_or(0);
+                                    let live_updated = sum
+                                        .get("lastModifiedTime")
+                                        .or_else(|| sum.get("updatedAt"))
+                                        .or_else(|| sum.get("lastModified"))
+                                        .and_then(Value::as_str)
+                                        .and_then(normalize_antigravity_timestamp);
+                                    let live_workspace = extract_workspace_labels_from_ls_summary(sum);
+
+                                    if let Some(existing) = merged.get_mut(cid) {
+                                        // Preserve "running" if another LS window reports RUNNING
+                                        if existing.status != "running" || live_status == "running" {
+                                            existing.status = live_status;
+                                            existing.raw_status = live_raw_status;
+                                        }
+                                        if live_steps > existing.step_count {
+                                            existing.step_count = live_steps;
+                                        }
+                                        if !live_title.is_empty() {
+                                            existing.title = live_title;
+                                        }
+                                        if live_workspace.is_some() {
+                                            existing.workspace = live_workspace;
+                                        }
+                                        if let Some(ref lts) = live_updated {
+                                            if existing.updated_at.as_deref().map_or(true, |old| lts.as_str() > old) {
+                                                existing.updated_at = Some(lts.clone());
+                                            }
+                                        }
+                                    } else {
+                                        merged.insert(
+                                            cid.clone(),
+                                            AgListItem {
+                                                conversation_id: cid.clone(),
+                                                title: live_title,
+                                                workspace: live_workspace,
+                                                status: live_status,
+                                                raw_status: live_raw_status,
+                                                step_count: live_steps,
+                                                updated_at: live_updated,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1046,6 +1225,75 @@ pub async fn handle_list_conversations(
                     }
                 }
             }
+
+            let mut ordered: Vec<AgListItem> = merged
+                .into_values()
+                .filter(|item| {
+                    if let Some(ref q) = query {
+                        let id_hit = item.conversation_id.to_lowercase().contains(q);
+                        let title_hit = item.title.to_lowercase().contains(q);
+                        let ws_hit = item
+                            .workspace
+                            .as_deref()
+                            .is_some_and(|w| w.to_lowercase().contains(q));
+                        if !id_hit && !title_hit && !ws_hit {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+
+            ordered.sort_by(|a, b| {
+                cmp_ag_list_key(
+                    a.updated_at.as_deref(),
+                    &a.conversation_id,
+                    b.updated_at.as_deref(),
+                    &b.conversation_id,
+                )
+            });
+
+            if let Some((ref cur_ts, ref cur_cid)) = decoded_cursor {
+                ordered.retain(|item| {
+                    cmp_ag_list_key(
+                        item.updated_at.as_deref(),
+                        &item.conversation_id,
+                        cur_ts.as_deref(),
+                        cur_cid,
+                    ) == Ordering::Greater
+                });
+            }
+
+            let has_more = ordered.len() > limit;
+            let page: Vec<AgListItem> = ordered.into_iter().take(limit).collect();
+            if has_more {
+                if let Some(last) = page.last() {
+                    next_cursor = Value::String(encode_ag_list_cursor(
+                        last.updated_at.as_deref(),
+                        &last.conversation_id,
+                    ));
+                }
+            }
+            for item in page {
+                items.push(json!({
+                    "machine_id": machine_id,
+                    "host": "antigravity",
+                    "surface": surface,
+                    "conversation_id": item.conversation_id,
+                    "title": item.title,
+                    "workspace": item.workspace,
+                    "status": item.status,
+                    "raw_status": item.raw_status,
+                    "step_count": item.step_count,
+                    "updated_at": item.updated_at,
+                }));
+            }
+            partial_opt = Some(!has_catalog);
+            coverage_source_opt = Some(if has_catalog {
+                "desktop_catalog"
+            } else {
+                "resident_index"
+            });
         }
         "codex" => {
             let mut req_body = json!({ "limit": limit });
@@ -1108,7 +1356,7 @@ pub async fn handle_list_conversations(
     }
 
     items.truncate(limit);
-    Ok(json!({
+    let mut out = json!({
         "scope": "host",
         "machine_id": machine_id,
         "host": host,
@@ -1117,7 +1365,94 @@ pub async fn handle_list_conversations(
         "conversations": items,
         "total_returned": items.len(),
         "next_cursor": next_cursor,
-    }))
+        "has_more": !next_cursor.is_null(),
+    });
+    if let Some(p) = partial_opt {
+        out["partial"] = Value::Bool(p);
+    }
+    if let Some(cs) = coverage_source_opt {
+        out["coverage_source"] = Value::String(cs.to_string());
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+struct AgListItem {
+    conversation_id: String,
+    title: String,
+    workspace: Option<String>,
+    status: String,
+    raw_status: String,
+    step_count: u64,
+    updated_at: Option<String>,
+}
+
+fn normalize_ag_list_status(raw: &str) -> &'static str {
+    match raw {
+        "RUNNING" | "CASCADE_RUN_STATUS_RUNNING" | "running" => "running",
+        "IDLE" | "CASCADE_RUN_STATUS_IDLE" | "idle" => "idle",
+        _ => "unknown",
+    }
+}
+
+/// Descending by `updated_at` (Some before None, newer timestamps first), tie-broken ascending by `conversation_id`.
+fn cmp_ag_list_key(
+    a_ts: Option<&str>,
+    a_id: &str,
+    b_ts: Option<&str>,
+    b_id: &str,
+) -> Ordering {
+    match (a_ts, b_ts) {
+        (Some(ta), Some(tb)) => tb.cmp(ta).then_with(|| a_id.cmp(b_id)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a_id.cmp(b_id),
+    }
+}
+
+fn encode_ag_list_cursor(updated_at: Option<&str>, cid: &str) -> String {
+    let payload = json!({
+        "ts": updated_at,
+        "id": cid,
+    });
+    let raw = serde_json::to_vec(&payload).unwrap_or_default();
+    format!("agv1:{}", URL_SAFE_NO_PAD.encode(raw))
+}
+
+fn decode_ag_list_cursor(raw: &str) -> Result<(Option<String>, String), EngineError> {
+    let Some(b64) = raw.strip_prefix("agv1:") else {
+        return Err(EngineError::new(
+            "invalid_cursor",
+            "无效的反重力列表分页游标，请从第一页重新查询",
+        ));
+    };
+    let bytes = URL_SAFE_NO_PAD.decode(b64).map_err(|_| {
+        EngineError::new("invalid_cursor", "无效的反重力列表分页游标，请从第一页重新查询")
+    })?;
+    let val: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        EngineError::new("invalid_cursor", "无效的反重力列表分页游标，请从第一页重新查询")
+    })?;
+    let Some(id) = val
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+    else {
+        return Err(EngineError::new(
+            "invalid_cursor",
+            "无效的反重力列表分页游标，请从第一页重新查询",
+        ));
+    };
+    let ts = match val.get("ts") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.len() <= 64 => Some(s.clone()),
+        _ => {
+            return Err(EngineError::new(
+                "invalid_cursor",
+                "无效的反重力列表分页游标，请从第一页重新查询",
+            ));
+        }
+    };
+    Ok((ts, id.to_string()))
 }
 
 pub async fn handle_read_recent_snapshot(
@@ -1171,7 +1506,8 @@ pub async fn handle_read_recent_snapshot(
     let mut messages = Vec::new();
     if resolved.identity.host == "antigravity" {
         if let Some(ref ag) = engine.ag_client {
-            #[cfg(windows)]
+            let mut found_in_live = false;
+            let mut first_live_ep: Option<ResolvedLsEndpoint> = None;
             'discover: for force_refresh in [false, true] {
                 let Ok(endpoints) = ag.discover(force_refresh) else {
                     continue;
@@ -1181,10 +1517,14 @@ pub async fn handle_read_recent_snapshot(
                 }
                 for ep in &endpoints {
                     if let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await {
+                        if first_live_ep.is_none() {
+                            first_live_ep = Some(ep.clone());
+                        }
                         if let Some(sum) = all
                             .get("trajectorySummaries")
                             .and_then(|v| v.get(&resolved.identity.conversation_id))
                         {
+                            found_in_live = true;
                             let step_count = sum.get("stepCount").and_then(Value::as_u64).unwrap_or(0);
                             let start = step_count.saturating_sub(64);
                             if let Ok(resp) = ag
@@ -1198,42 +1538,41 @@ pub async fn handle_read_recent_snapshot(
                                 )
                                 .await
                             {
-                                if let Some(steps) = resp.get("steps").and_then(Value::as_array) {
-                                    for step in steps {
-                                        // Silently skip legitimate recovery steps (Plan 14 / idle guardian parity)
-                                        if let Some(cid) = step.pointer("/userInput/clientMessageId").and_then(Value::as_str) {
-                                            if is_recovery_client_message_id(cid) {
-                                                continue;
-                                            }
-                                        }
-                                        let user_txt = step
-                                            .pointer("/userInput/userResponse")
-                                            .and_then(Value::as_str)
-                                            .map(str::to_string)
-                                            .or_else(|| {
-                                                step.pointer("/userInput/items")
-                                                    .and_then(Value::as_array)
-                                                    .map(|arr| {
-                                                        arr.iter()
-                                                            .filter_map(|i| i.get("text").and_then(Value::as_str))
-                                                            .collect::<Vec<_>>()
-                                                            .join("\n")
-                                                    })
-                                            });
-                                        if let Some(txt) = user_txt.filter(|t| !t.trim().is_empty()) {
-                                            messages.push(json!({ "role": "user", "text": txt.chars().take(1200).collect::<String>() }));
-                                        } else if let Some(txt) = step.pointer("/plannerResponse/modifiedResponse")
-                                            .or_else(|| step.pointer("/plannerResponse/response"))
-                                            .and_then(Value::as_str)
-                                        {
-                                            if !txt.trim().is_empty() {
-                                                messages.push(json!({ "role": "assistant", "text": txt.chars().take(1200).collect::<String>() }));
-                                            }
-                                        }
-                                    }
-                                }
+                                extract_snapshot_messages_from_steps(&resp, &mut messages);
                             }
                             break 'discover;
+                        }
+                    }
+                }
+                if first_live_ep.is_some() {
+                    break 'discover;
+                }
+            }
+
+            // Cold/unloaded snapshot fallback via verified catalog `step_count`
+            if !found_in_live {
+                if let Some(ref ep) = first_live_ep {
+                    let ag_bg = Arc::clone(ag);
+                    let cid_bg = resolved.identity.conversation_id.clone();
+                    let lookup = tokio::task::spawn_blocking(move || {
+                        ag_bg.lookup_catalog_conversation(&cid_bg)
+                    })
+                    .await
+                    .unwrap_or(CatalogLookupResult::CatalogUnavailable);
+                    if let CatalogLookupResult::Found(cat) = lookup {
+                        let start = cat.step_count.saturating_sub(64);
+                        if let Ok(resp) = ag
+                            .call_rpc(
+                                ep,
+                                "GetCascadeTrajectorySteps",
+                                &json!({
+                                    "cascadeId": resolved.identity.conversation_id,
+                                    "stepOffset": start,
+                                }),
+                            )
+                            .await
+                        {
+                            extract_snapshot_messages_from_steps(&resp, &mut messages);
                         }
                     }
                 }
@@ -1277,6 +1616,50 @@ pub async fn handle_read_recent_snapshot(
         "last_rounds": last_rounds,
         "messages": messages,
     }))
+}
+
+fn extract_snapshot_messages_from_steps(resp: &Value, messages: &mut Vec<Value>) {
+    if let Some(steps) = resp.get("steps").and_then(Value::as_array) {
+        for step in steps {
+            // Silently skip legitimate recovery steps (Plan 14 / idle guardian parity)
+            if let Some(cid) = step.pointer("/userInput/clientMessageId").and_then(Value::as_str) {
+                if is_recovery_client_message_id(cid) {
+                    continue;
+                }
+            }
+            let user_txt = step
+                .pointer("/userInput/userResponse")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    step.pointer("/userInput/items")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|i| i.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                });
+            if let Some(txt) = user_txt.filter(|t| !t.trim().is_empty()) {
+                messages.push(json!({
+                    "role": "user",
+                    "text": txt.chars().take(1200).collect::<String>()
+                }));
+            } else if let Some(txt) = step
+                .pointer("/plannerResponse/modifiedResponse")
+                .or_else(|| step.pointer("/plannerResponse/response"))
+                .and_then(Value::as_str)
+            {
+                if !txt.trim().is_empty() {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "text": txt.chars().take(1200).collect::<String>()
+                    }));
+                }
+            }
+        }
+    }
 }
 
 fn build_activity_json(

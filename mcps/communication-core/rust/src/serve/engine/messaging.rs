@@ -1448,7 +1448,7 @@ async fn execute_single_delivery(
         }));
     }
 
-    // 3) Antigravity LS native delivery + Plan 14/v17 async recovery
+    // 3) Antigravity LS native delivery + cold NOT_LOADED warm-load + Plan 14/v17 recovery
     if host == "antigravity" {
         if has_non_empty_attachments(message) {
             return DeliveryExecOutcome::FailedBeforeSend(
@@ -1459,132 +1459,150 @@ async fn execute_single_delivery(
         let Some(ref ag) = engine.ag_client else {
             return DeliveryExecOutcome::Busy("unavailable".to_string(), "Antigravity LS 客户端未初始化".to_string());
         };
-        #[cfg(windows)]
-        {
-            let principal_id = message
-                .get("principal_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let in_reply_to = message
-                .pointer("/envelope/in_reply_to")
-                .and_then(Value::as_str);
-            let formatted = format_host_delivery_text(
-                message_id,
-                delivery_id,
-                principal_id,
-                &caller,
-                &message["envelope"]["origin"],
-                in_reply_to,
-                text,
-                None,
-            );
-            let delivery_strategy = if delivery_policy == "when_idle" {
-                "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE"
-            } else {
-                "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION"
+        let principal_id = message
+            .get("principal_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let in_reply_to = message
+            .pointer("/envelope/in_reply_to")
+            .and_then(Value::as_str);
+        let formatted = format_host_delivery_text(
+            message_id,
+            delivery_id,
+            principal_id,
+            &caller,
+            &message["envelope"]["origin"],
+            in_reply_to,
+            text,
+            None,
+        );
+        let delivery_strategy = if delivery_policy == "when_idle" {
+            "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE"
+        } else {
+            "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION"
+        };
+
+        let mut first_live_ep: Option<crate::serve::hosts::antigravity::ResolvedLsEndpoint> = None;
+        // Try cached discovery first; if no LS responds, force-refresh once (`dev-v18` parity)
+        for force_refresh in [false, true] {
+            let endpoints = match ag.discover(force_refresh) {
+                Ok(eps) if !eps.is_empty() => eps,
+                _ => continue,
             };
-            // Try cached discovery first; if target not found or RPC failed, force-refresh once (`dev-v18` parity)
-            for force_refresh in [false, true] {
-                let endpoints = match ag.discover(force_refresh) {
-                    Ok(eps) if !eps.is_empty() => eps,
-                    _ => continue,
+            for ep in &endpoints {
+                let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await else {
+                    continue;
                 };
-                for ep in &endpoints {
-                    let Ok(all) = ag.call_rpc(ep, "GetAllCascadeTrajectories", &json!({})).await else {
+                if first_live_ep.is_none() {
+                    first_live_ep = Some(ep.clone());
+                }
+                if let Some(summary) = all
+                    .get("trajectorySummaries")
+                    .and_then(|v| v.get(conversation_id))
+                {
+                    if summary
+                        .pointer("/trajectoryMetadata/rootConversationId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|root_id| root_id != conversation_id)
+                    {
                         continue;
-                    };
-                    let Some(summary) = all
-                        .get("trajectorySummaries")
-                        .and_then(|v| v.get(conversation_id))
-                    else {
-                        continue;
-                    };
-                    let st = summary.get("status").and_then(Value::as_str).unwrap_or("IDLE");
-                    let running = matches!(st, "RUNNING" | "CASCADE_RUN_STATUS_RUNNING" | "running");
-                    if delivery_policy == "when_idle" && running {
-                        return DeliveryExecOutcome::Busy(
-                            "busy".to_string(),
-                            "目标反重力对话正在运行，按 when_idle 策略等待空闲".to_string(),
-                        );
                     }
-                    let prev_step_count = summary.get("stepCount").and_then(Value::as_u64).unwrap_or(0);
-                    let mut send_payload = json!({
-                        "cascadeId": conversation_id,
-                        "items": [{ "text": formatted }],
-                        "clientMessageId": delivery_id,
-                        "deliveryStrategy": delivery_strategy,
-                        "blocking": false,
+                    return deliver_to_antigravity_summary(
+                        engine,
+                        ag,
+                        ep,
+                        conversation_id,
+                        delivery_id,
+                        delivery_policy,
+                        delivery_strategy,
+                        &formatted,
+                        summary,
+                    )
+                    .await;
+                }
+            }
+            if first_live_ep.is_some() {
+                break;
+            }
+        }
+
+        // Cold/unloaded persisted conversation warm-load path (`NOT_LOADED` recovery after reboot):
+        // Triggered ONLY on actual delivery (never during read-only `get_status` / `list`).
+        if let Some(ref live_ep) = first_live_ep {
+            let ag_bg = Arc::clone(ag);
+            let cid_bg = conversation_id.to_string();
+            let (lookup, has_disk_file) = tokio::task::spawn_blocking(move || {
+                let res = ag_bg.lookup_catalog_conversation(&cid_bg);
+                let has_file = matches!(
+                    res,
+                    crate::serve::hosts::antigravity_catalog::CatalogLookupResult::NotFoundInCatalog
+                ) && ag_bg.has_persisted_conversation_file(&cid_bg);
+                (res, has_file)
+            })
+            .await
+            .unwrap_or((
+                crate::serve::hosts::antigravity_catalog::CatalogLookupResult::CatalogUnavailable,
+                false,
+            ));
+
+            let (can_try_warm_load, known_steps, fallback_summary) = match lookup {
+                crate::serve::hosts::antigravity_catalog::CatalogLookupResult::Found(cat) => {
+                    let mut synth = json!({
+                        "status": "CASCADE_RUN_STATUS_NOT_LOADED",
+                        "stepCount": cat.step_count,
                     });
-                    // Feature 1: ONLY when NOT RUNNING, if target's tail shows explicit cleared/missing
-                    // model config, attach exact original planner cascadeConfig to this SAME normal send
-                    // (zero extra messages, zero model switching, zero-op once upstream fixes the bug).
-                    let attached_proactive_cfg = if !running {
-                        ag_recovery::maybe_resolve_proactive_cascade_config(
-                            &engine.ag_recovery_config,
-                            &engine.ag_recovery_state,
-                            ag,
-                            ep,
-                            conversation_id,
-                            summary,
-                            Utc::now(),
-                        )
-                        .await
-                    } else {
-                        None
-                    };
-                    let had_proactive_cfg = attached_proactive_cfg.is_some();
-                    if let Some(cfg_val) = attached_proactive_cfg {
-                        send_payload["cascadeConfig"] = cfg_val;
+                    if let Some(idx) = cat.last_user_input_step_index {
+                        synth["lastUserInputStepIndex"] = json!(idx);
                     }
-                    match ag.call_rpc(ep, "SendUserCascadeMessage", &send_payload).await {
-                        Ok(_) => {
-                            if had_proactive_cfg {
-                                engine
-                                    .ag_recovery_state
-                                    .invalidate_user_config_cache(conversation_id);
-                            }
-                            // Plan 14 / dev-v17: spawn non-blocking async check ONLY when not already RUNNING
-                            // AND we did NOT just attach proactive cascadeConfig (avoids duplicate retry if
-                            // recovered config itself was rejected).
-                            if !running && !had_proactive_cfg {
-                                let eng_clone = Arc::clone(engine);
-                                let ag_clone = Arc::clone(ag);
-                                let ep_clone = ep.clone();
-                                let cid_clone = conversation_id.to_string();
-                                let did_clone = delivery_id.to_string();
-                                tokio::spawn(async move {
-                                    ag_recovery::async_plan_model_recovery_check(
-                                        eng_clone,
-                                        ag_clone,
-                                        ep_clone,
-                                        cid_clone,
-                                        did_clone,
-                                        prev_step_count,
-                                    )
-                                    .await;
-                                });
-                            }
-                            return DeliveryExecOutcome::Accepted(json!({
-                                "outcome": "accepted",
-                                "delivery_id": delivery_id,
-                                "evidence": { "operation": "deliver", "kind": "transport" }
-                            }));
+                    (true, Some(cat.step_count), Some(synth))
+                }
+                crate::serve::hosts::antigravity_catalog::CatalogLookupResult::ExcludedOrDeleted => {
+                    (false, None, None)
+                }
+                crate::serve::hosts::antigravity_catalog::CatalogLookupResult::NotFoundInCatalog => {
+                    (has_disk_file, None, None)
+                }
+                crate::serve::hosts::antigravity_catalog::CatalogLookupResult::CatalogUnavailable => {
+                    (true, None, None)
+                }
+            };
+
+            if can_try_warm_load {
+                if let Ok(warm) = ag
+                    .warm_load_cold_trajectory(live_ep, conversation_id, known_steps)
+                    .await
+                {
+                    let summary_opt = match warm {
+                        crate::serve::hosts::antigravity::ColdWarmLoadResult::Loaded(s) => Some(s),
+                        crate::serve::hosts::antigravity::ColdWarmLoadResult::AcceptedWithoutSummary => {
+                            fallback_summary
                         }
-                        Err(err) => {
-                            return DeliveryExecOutcome::Unknown("adapter_error".to_string(), err.to_string());
-                        }
+                        crate::serve::hosts::antigravity::ColdWarmLoadResult::NotFound => None,
+                    };
+                    if let Some(summary) = summary_opt {
+                        return deliver_to_antigravity_summary(
+                            engine,
+                            ag,
+                            live_ep,
+                            conversation_id,
+                            delivery_id,
+                            delivery_policy,
+                            delivery_strategy,
+                            &formatted,
+                            &summary,
+                        )
+                        .await;
                     }
                 }
             }
-            return DeliveryExecOutcome::Busy(
-                "unavailable".to_string(),
-                "本机 Antigravity LS 尚未发现或尚未加载目标对话".to_string(),
-            );
         }
-        #[cfg(not(windows))]
-        {
-            return DeliveryExecOutcome::FailedBeforeSend("unsupported".to_string(), "非 Windows 宿主不支持本地 LS 发现".to_string());
-        }
+
+        return DeliveryExecOutcome::Busy(
+            "unavailable".to_string(),
+            "本机 Antigravity LS 尚未发现或尚未加载目标对话".to_string(),
+        );
     }
 
     // 4) Codex Local Control Proxy native delivery (exact `src/transports/codex-proxy.mjs` contract!)
@@ -2286,4 +2304,91 @@ fn maybe_spawn_qq_offline_alert(engine: &Arc<CoreEngine>, reason: &str) {
         });
         let _ = handle_send_message(&eng, &principal, &cfg.caller, &args).await;
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_to_antigravity_summary(
+    engine: &Arc<CoreEngine>,
+    ag: &Arc<crate::serve::hosts::antigravity::AntigravityLsClient>,
+    ep: &crate::serve::hosts::antigravity::ResolvedLsEndpoint,
+    conversation_id: &str,
+    delivery_id: &str,
+    delivery_policy: &str,
+    delivery_strategy: &str,
+    formatted: &str,
+    summary: &Value,
+) -> DeliveryExecOutcome {
+    let st = summary.get("status").and_then(Value::as_str).unwrap_or("IDLE");
+    let running = matches!(st, "RUNNING" | "CASCADE_RUN_STATUS_RUNNING" | "running");
+    if delivery_policy == "when_idle" && running {
+        return DeliveryExecOutcome::Busy(
+            "busy".to_string(),
+            "目标反重力对话正在运行，按 when_idle 策略等待空闲".to_string(),
+        );
+    }
+    let prev_step_count = summary.get("stepCount").and_then(Value::as_u64).unwrap_or(0);
+    let mut send_payload = json!({
+        "cascadeId": conversation_id,
+        "items": [{ "text": formatted }],
+        "clientMessageId": delivery_id,
+        "deliveryStrategy": delivery_strategy,
+        "blocking": false,
+    });
+    // Feature 1: ONLY when NOT RUNNING, if target's tail shows explicit cleared/missing
+    // model config, attach exact original planner cascadeConfig to this SAME normal send
+    // (zero extra messages, zero model switching, zero-op once upstream fixes the bug).
+    let attached_proactive_cfg = if !running {
+        ag_recovery::maybe_resolve_proactive_cascade_config(
+            &engine.ag_recovery_config,
+            &engine.ag_recovery_state,
+            ag,
+            ep,
+            conversation_id,
+            summary,
+            Utc::now(),
+        )
+        .await
+    } else {
+        None
+    };
+    let had_proactive_cfg = attached_proactive_cfg.is_some();
+    if let Some(cfg_val) = attached_proactive_cfg {
+        send_payload["cascadeConfig"] = cfg_val;
+    }
+    match ag.call_rpc(ep, "SendUserCascadeMessage", &send_payload).await {
+        Ok(_) => {
+            if had_proactive_cfg {
+                engine
+                    .ag_recovery_state
+                    .invalidate_user_config_cache(conversation_id);
+            }
+            // Plan 14 / dev-v17: spawn non-blocking async check ONLY when not already RUNNING
+            // AND we did NOT just attach proactive cascadeConfig (avoids duplicate retry if
+            // recovered config itself was rejected).
+            if !running && !had_proactive_cfg {
+                let eng_clone = Arc::clone(engine);
+                let ag_clone = Arc::clone(ag);
+                let ep_clone = ep.clone();
+                let cid_clone = conversation_id.to_string();
+                let did_clone = delivery_id.to_string();
+                tokio::spawn(async move {
+                    ag_recovery::async_plan_model_recovery_check(
+                        eng_clone,
+                        ag_clone,
+                        ep_clone,
+                        cid_clone,
+                        did_clone,
+                        prev_step_count,
+                    )
+                    .await;
+                });
+            }
+            DeliveryExecOutcome::Accepted(json!({
+                "outcome": "accepted",
+                "delivery_id": delivery_id,
+                "evidence": { "operation": "deliver", "kind": "transport" }
+            }))
+        }
+        Err(err) => DeliveryExecOutcome::Unknown("adapter_error".to_string(), err.to_string()),
+    }
 }

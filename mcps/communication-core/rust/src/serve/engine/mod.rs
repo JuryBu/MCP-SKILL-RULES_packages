@@ -180,11 +180,15 @@ impl CoreEngine {
                         .and_then(Value::as_str)
                         .map(PathBuf::from)
                         .unwrap_or(default_exe);
-                    ag_client = Some(Arc::new(AntigravityLsClient::new(
+                    let mut client = AntigravityLsClient::new(
                         exe,
                         daemon,
                         config.delivery_timeout_ms,
-                    )));
+                    );
+                    if let Some(dir) = adapter.extra.get("data_dir").and_then(Value::as_str) {
+                        client = client.with_data_dir(Some(PathBuf::from(dir)));
+                    }
+                    ag_client = Some(Arc::new(client));
                 }
                 "codex_proxy" => {
                     if let Some(conn_file) = adapter.extra.get("connection_file").and_then(Value::as_str) {

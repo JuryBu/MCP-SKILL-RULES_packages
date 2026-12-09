@@ -712,22 +712,83 @@ struct CachedDiscovery {
 pub struct AntigravityLsClient {
     executable_path: PathBuf,
     daemon_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    static_endpoints: Option<Vec<ResolvedLsEndpoint>>,
     discovery_ttl: Duration,
     timeout: Duration,
     cache: Mutex<Option<CachedDiscovery>>,
     known_ports: Mutex<HashMap<u32, (u16, Option<u16>)>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColdWarmLoadResult {
+    /// LS loaded the trajectory into `GetAllCascadeTrajectories` and verified root identity.
+    Loaded(Value),
+    /// LS accepted the read probe (HTTP 200) without populating `GetAllCascadeTrajectories`.
+    AcceptedWithoutSummary,
+    /// LS explicitly reported trajectory not found (HTTP 404) or non-root subagent mismatch.
+    NotFound,
+}
+
 impl AntigravityLsClient {
     pub fn new(executable_path: PathBuf, daemon_dir: Option<PathBuf>, timeout_ms: u64) -> Self {
+        let data_dir = daemon_dir
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
         Self {
             executable_path,
             daemon_dir,
+            data_dir,
+            static_endpoints: None,
             discovery_ttl: Duration::from_millis(DEFAULT_DISCOVERY_CACHE_TTL_MS),
             timeout: Duration::from_millis(timeout_ms.clamp(200, 30_000)),
             cache: Mutex::new(None),
             known_ports: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {
+        self.data_dir = data_dir;
+        self
+    }
+
+    pub fn with_static_endpoints(mut self, endpoints: Vec<ResolvedLsEndpoint>) -> Self {
+        self.static_endpoints = Some(endpoints);
+        self
+    }
+
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
+    pub fn lookup_catalog_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> crate::serve::hosts::antigravity_catalog::CatalogLookupResult {
+        match self.data_dir.as_deref() {
+            Some(dir) => crate::serve::hosts::antigravity_catalog::lookup_catalog_conversation(
+                dir,
+                conversation_id,
+            ),
+            None => crate::serve::hosts::antigravity_catalog::CatalogLookupResult::CatalogUnavailable,
+        }
+    }
+
+    pub fn list_catalog_conversations(
+        &self,
+    ) -> Option<Vec<crate::serve::hosts::antigravity_catalog::CatalogConversation>> {
+        let dir = self.data_dir.as_deref()?;
+        crate::serve::hosts::antigravity_catalog::list_catalog_root_conversations(dir)
+    }
+
+    pub fn has_persisted_conversation_file(&self, conversation_id: &str) -> bool {
+        self.data_dir.as_deref().is_some_and(|dir| {
+            crate::serve::hosts::antigravity_catalog::has_persisted_conversation_file(
+                dir,
+                conversation_id,
+            )
+        })
     }
 
     pub fn invalidate_discovery_cache(&self) {
@@ -736,76 +797,141 @@ impl AntigravityLsClient {
         }
     }
 
-    #[cfg(windows)]
     pub fn discover(&self, force_refresh: bool) -> Result<Vec<ResolvedLsEndpoint>, AntigravityLsError> {
-        if !force_refresh {
-            if let Ok(guard) = self.cache.lock() {
-                if let Some(ref cached) = *guard {
-                    if cached.fetched_at.elapsed() < self.discovery_ttl && !cached.endpoints.is_empty() {
-                        return Ok(cached.endpoints.clone());
+        if let Some(ref static_eps) = self.static_endpoints {
+            return Ok(static_eps.clone());
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = force_refresh;
+            return Ok(Vec::new());
+        }
+        #[cfg(windows)]
+        {
+            if !force_refresh {
+                if let Ok(guard) = self.cache.lock() {
+                    if let Some(ref cached) = *guard {
+                        if cached.fetched_at.elapsed() < self.discovery_ttl && !cached.endpoints.is_empty() {
+                            return Ok(cached.endpoints.clone());
+                        }
                     }
                 }
             }
-        }
 
-        let raw = crate::win32_discover::win32::discover_matching_processes(&self.executable_path)
-            .map_err(AntigravityLsError::Unavailable)?;
+            let raw = crate::win32_discover::win32::discover_matching_processes(&self.executable_path)
+                .map_err(AntigravityLsError::Unavailable)?;
 
-        let mut out = Vec::new();
-        for item in raw {
-            let mut ports = item.ports.clone();
-            let mut known_http_port = None;
-            let mut known_https_port = None;
+            let mut out = Vec::new();
+            for item in raw {
+                let mut ports = item.ports.clone();
+                let mut known_http_port = None;
+                let mut known_https_port = None;
 
-            let csrf = if let Some(ref c) = item.csrf {
-                match valid_csrf_text(c) {
-                    Some(v) => v,
-                    None => continue,
-                }
-            } else {
-                let Some(ref ddir) = self.daemon_dir else {
-                    continue;
-                };
-                let Some((c, http_port, https_port)) =
-                    resolve_hub_record(ddir, item.pid, &item.ports, item.created_ms)
-                else {
-                    continue;
-                };
-                known_http_port = Some(http_port);
-                known_https_port = https_port;
-                let mut ordered = vec![http_port];
-                for &p in &item.ports {
-                    if p != http_port && ordered.len() < 8 {
-                        ordered.push(p);
+                let csrf = if let Some(ref c) = item.csrf {
+                    match valid_csrf_text(c) {
+                        Some(v) => v,
+                        None => continue,
                     }
-                }
-                ports = ordered;
-                if let Ok(mut kp) = self.known_ports.lock() {
-                    kp.insert(item.pid, (http_port, https_port));
-                }
-                c
-            };
+                } else {
+                    let Some(ref ddir) = self.daemon_dir else {
+                        continue;
+                    };
+                    let Some((c, http_port, https_port)) =
+                        resolve_hub_record(ddir, item.pid, &item.ports, item.created_ms)
+                    else {
+                        continue;
+                    };
+                    known_http_port = Some(http_port);
+                    known_https_port = https_port;
+                    let mut ordered = vec![http_port];
+                    for &p in &item.ports {
+                        if p != http_port && ordered.len() < 8 {
+                            ordered.push(p);
+                        }
+                    }
+                    ports = ordered;
+                    if let Ok(mut kp) = self.known_ports.lock() {
+                        kp.insert(item.pid, (http_port, https_port));
+                    }
+                    c
+                };
 
-            out.push(ResolvedLsEndpoint {
-                pid: item.pid,
-                csrf,
-                ports,
-                known_http_port,
-                known_https_port,
-                host_pid: item.host_pid,
-                host_ports: item.host_ports,
-            });
-        }
-
-        if !out.is_empty() {
-            if let Ok(mut guard) = self.cache.lock() {
-                *guard = Some(CachedDiscovery {
-                    fetched_at: Instant::now(),
-                    endpoints: out.clone(),
+                out.push(ResolvedLsEndpoint {
+                    pid: item.pid,
+                    csrf,
+                    ports,
+                    known_http_port,
+                    known_https_port,
+                    host_pid: item.host_pid,
+                    host_ports: item.host_ports,
                 });
             }
+
+            if !out.is_empty() {
+                if let Ok(mut guard) = self.cache.lock() {
+                    *guard = Some(CachedDiscovery {
+                        fetched_at: Instant::now(),
+                        endpoints: out.clone(),
+                    });
+                }
+            }
+            Ok(out)
         }
-        Ok(out)
+    }
+
+    /// Trigger an ultra-lightweight 2-byte on-demand trajectory load in Antigravity LS for a
+    /// persisted `NOT_LOADED` conversation (NEVER call from read-only `get_status` / `list`!).
+    /// Returns `Ok(Some(summary))` when loaded into `GetAllCascadeTrajectories` and verified as a
+    /// root conversation, or `Ok(None)` if not found / excluded.
+    pub async fn warm_load_cold_trajectory(
+        &self,
+        endpoint: &ResolvedLsEndpoint,
+        cascade_id: &str,
+        known_step_count: Option<u64>,
+    ) -> Result<ColdWarmLoadResult, AntigravityLsError> {
+        let probe_offset = known_step_count
+            .map(|s| s.saturating_add(1_000_000))
+            .unwrap_or(100_000_000)
+            .clamp(99_999_999, 1_500_000_000);
+        match self
+            .call_rpc(
+                endpoint,
+                "GetCascadeTrajectorySteps",
+                &json!({
+                    "cascadeId": cascade_id,
+                    "stepOffset": probe_offset,
+                }),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(AntigravityLsError::InvalidResponse(ref msg)) if msg.contains("404") => {
+                return Ok(ColdWarmLoadResult::NotFound);
+            }
+            Err(err) => return Err(err),
+        }
+
+        let refreshed = self
+            .call_rpc(endpoint, "GetAllCascadeTrajectories", &json!({}))
+            .await?;
+        let Some(summary) = refreshed
+            .get("trajectorySummaries")
+            .and_then(|v| v.get(cascade_id))
+            .cloned()
+        else {
+            return Ok(ColdWarmLoadResult::AcceptedWithoutSummary);
+        };
+        if let Some(root_id) = summary
+            .pointer("/trajectoryMetadata/rootConversationId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if root_id != cascade_id {
+                return Ok(ColdWarmLoadResult::NotFound);
+            }
+        }
+        Ok(ColdWarmLoadResult::Loaded(summary))
     }
 
     pub async fn call_rpc(
