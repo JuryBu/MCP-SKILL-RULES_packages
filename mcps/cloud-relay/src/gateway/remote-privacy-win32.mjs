@@ -13,6 +13,7 @@ const DEFAULT_WATCHDOG_TIMEOUT_MS = 5_000;
 const STOP_GRACE_MS = 400;
 
 const SUDOVDA_KEYWORDS = ["sudomaker", "sudovda", "smkd1ce", "display#smk"];
+const WINDOWS_DPI_SCALE_STEPS = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
 const VIRTUAL_DISPLAY_KEYWORDS = [
   "virtual display",
   "iddsample",
@@ -82,6 +83,25 @@ export function classifyWin32Display({
 
 function classifyDisplay(fields) {
   return classifyWin32Display(fields);
+}
+
+/**
+ * Normalizes a Windows DPI scale percentage (100..500) to the nearest standard Windows step.
+ * Returns 0 for invalid or out-of-range values.
+ */
+export function normalizeWin32DpiPercent(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 100 || n > 500) return 0;
+  let best = WINDOWS_DPI_SCALE_STEPS[0];
+  let bestDiff = Math.abs(n - best);
+  for (const step of WINDOWS_DPI_SCALE_STEPS) {
+    const diff = Math.abs(n - step);
+    if (diff < bestDiff) {
+      best = step;
+      bestDiff = diff;
+    }
+  }
+  return best;
 }
 
 const PRIVACY_CURTAIN_CS = String.raw`
@@ -634,6 +654,7 @@ public sealed class CatLinkDisplayInfo
     public bool primary;
     public int width;
     public int height;
+    public int dpi_scale_percent;
 }
 
 public static class CatLinkDisplayTopologyProbe
@@ -644,6 +665,8 @@ public static class CatLinkDisplayTopologyProbe
     private const int DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1;
     private const int DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
     private const int DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME = 4;
+    private const int DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE = -3;
+    private static readonly int[] DPI_SCALE_VALS = new int[] { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
     private const uint DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE = 1;
     private const uint DISPLAY_DEVICE_PRIMARY_DEVICE = 0x00000004;
     private const int ERROR_SUCCESS = 0;
@@ -749,6 +772,15 @@ public static class CatLinkDisplayTopologyProbe
         public string adapterDevicePath;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_SOURCE_DPI_SCALE_GET
+    {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        public int minScaleRel;
+        public int curScaleRel;
+        public int maxScaleRel;
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct DISPLAY_DEVICE
     {
@@ -795,6 +827,9 @@ public static class CatLinkDisplayTopologyProbe
 
     [DllImport("user32.dll")]
     private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_ADAPTER_NAME requestPacket);
+
+    [DllImport("user32.dll")]
+    private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_SOURCE_DPI_SCALE_GET requestPacket);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern bool EnumDisplayDevices(
@@ -861,6 +896,19 @@ public static class CatLinkDisplayTopologyProbe
         req.header.id = 0;
         int ret = DisplayConfigGetDeviceInfo(ref req);
         return ret == ERROR_SUCCESS ? (req.adapterDevicePath ?? "") : "";
+    }
+
+    private static int GetSourceDpiPercent(LUID adapterId, uint sourceId)
+    {
+        DISPLAYCONFIG_SOURCE_DPI_SCALE_GET req = new DISPLAYCONFIG_SOURCE_DPI_SCALE_GET();
+        req.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE;
+        req.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_SOURCE_DPI_SCALE_GET));
+        req.header.adapterId = adapterId;
+        req.header.id = sourceId;
+        int ret = DisplayConfigGetDeviceInfo(ref req);
+        if (ret != ERROR_SUCCESS) return 0;
+        int idx = Math.Abs(req.minScaleRel) + req.curScaleRel;
+        return (idx >= 0 && idx < DPI_SCALE_VALS.Length) ? DPI_SCALE_VALS[idx] : 0;
     }
 
     public static CatLinkDisplayInfo[] QueryActiveDisplays()
@@ -1029,6 +1077,7 @@ public static class CatLinkDisplayTopologyProbe
             info.primary = isPrimary;
             info.width = width;
             info.height = height;
+            info.dpi_scale_percent = GetSourceDpiPercent(p.sourceInfo.adapterId, p.sourceInfo.id);
             list.Add(info);
         }
 
@@ -1065,6 +1114,7 @@ using System.Runtime.InteropServices;
 public static class CatLinkVirtualExclusiveHelper
 {
     private const uint QDC_ALL_PATHS = 0x00000001;
+    private const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
     private const uint QDC_VIRTUAL_MODE_AWARE = 0x00000010;
     private const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
     private const uint DISPLAYCONFIG_PATH_MODE_IDX_INVALID = 0xFFFFFFFF;
@@ -1073,9 +1123,12 @@ public static class CatLinkVirtualExclusiveHelper
     private const uint SDC_ALLOW_CHANGES = 0x00000400;
     private const int DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
     private const int DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME = 4;
+    private const int DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE = -3;
+    private const int DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE = -4;
     private const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL = 17;
     private const int ERROR_SUCCESS = 0;
     private const int ERROR_INSUFFICIENT_BUFFER = 122;
+    private static readonly int[] DPI_SCALE_VALS = new int[] { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
 
     [StructLayout(LayoutKind.Sequential)]
     private struct LUID { public uint LowPart; public int HighPart; }
@@ -1156,6 +1209,22 @@ public static class CatLinkVirtualExclusiveHelper
         public string adapterDevicePath;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_SOURCE_DPI_SCALE_GET
+    {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        public int minScaleRel;
+        public int curScaleRel;
+        public int maxScaleRel;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_SOURCE_DPI_SCALE_SET
+    {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        public int scaleRel;
+    }
+
     [DllImport("user32.dll")]
     private static extern int GetDisplayConfigBufferSizes(uint flags, out uint pCnt, out uint mCnt);
 
@@ -1176,6 +1245,12 @@ public static class CatLinkVirtualExclusiveHelper
     private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_ADAPTER_NAME info);
 
     [DllImport("user32.dll")]
+    private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_SOURCE_DPI_SCALE_GET info);
+
+    [DllImport("user32.dll")]
+    private static extern int DisplayConfigSetDeviceInfo(ref DISPLAYCONFIG_SOURCE_DPI_SCALE_SET info);
+
+    [DllImport("user32.dll")]
     private static extern int SetDisplayConfig(
         uint pCnt,
         [In] DISPLAYCONFIG_PATH_INFO[] p,
@@ -1183,6 +1258,104 @@ public static class CatLinkVirtualExclusiveHelper
         IntPtr m,
         uint flags
     );
+
+    private static int FindNearestDpiIndex(int targetPercent)
+    {
+        int bestIdx = 0;
+        int bestDiff = Math.Abs(targetPercent - DPI_SCALE_VALS[0]);
+        for (int i = 1; i < DPI_SCALE_VALS.Length; i++)
+        {
+            int diff = Math.Abs(targetPercent - DPI_SCALE_VALS[i]);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    private static int ReadSourceDpi(LUID adapterId, uint sourceId, out DISPLAYCONFIG_SOURCE_DPI_SCALE_GET raw)
+    {
+        raw = new DISPLAYCONFIG_SOURCE_DPI_SCALE_GET();
+        raw.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE;
+        raw.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_SOURCE_DPI_SCALE_GET));
+        raw.header.adapterId = adapterId;
+        raw.header.id = sourceId;
+        int rc = DisplayConfigGetDeviceInfo(ref raw);
+        if (rc != ERROR_SUCCESS) return 0;
+        int idx = Math.Abs(raw.minScaleRel) + raw.curScaleRel;
+        return (idx >= 0 && idx < DPI_SCALE_VALS.Length) ? DPI_SCALE_VALS[idx] : 0;
+    }
+
+    private static int ApplySourceDpi(LUID adapterId, uint sourceId, int targetPercent, out int beforePercent, out int afterPercent, out bool changed)
+    {
+        beforePercent = 0;
+        afterPercent = 0;
+        changed = false;
+        if (targetPercent < 100 || targetPercent > 500) return -3;
+
+        DISPLAYCONFIG_SOURCE_DPI_SCALE_GET cur;
+        beforePercent = ReadSourceDpi(adapterId, sourceId, out cur);
+        if (beforePercent <= 0) return -4;
+
+        int targetIdx = FindNearestDpiIndex(targetPercent);
+        int minAbs = Math.Abs(cur.minScaleRel);
+        int desiredRel = targetIdx - minAbs;
+        if (desiredRel < cur.minScaleRel) desiredRel = cur.minScaleRel;
+        if (desiredRel > cur.maxScaleRel) desiredRel = cur.maxScaleRel;
+
+        int clampedIdx = minAbs + desiredRel;
+        int clampedPct = (clampedIdx >= 0 && clampedIdx < DPI_SCALE_VALS.Length) ? DPI_SCALE_VALS[clampedIdx] : targetPercent;
+        if (beforePercent == clampedPct)
+        {
+            afterPercent = beforePercent;
+            return ERROR_SUCCESS;
+        }
+
+        DISPLAYCONFIG_SOURCE_DPI_SCALE_SET setReq = new DISPLAYCONFIG_SOURCE_DPI_SCALE_SET();
+        setReq.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE;
+        setReq.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_SOURCE_DPI_SCALE_SET));
+        setReq.header.adapterId = adapterId;
+        setReq.header.id = sourceId;
+        setReq.scaleRel = desiredRel;
+        int setRc = DisplayConfigSetDeviceInfo(ref setReq);
+        changed = setRc == ERROR_SUCCESS;
+        DISPLAYCONFIG_SOURCE_DPI_SCALE_GET post;
+        afterPercent = ReadSourceDpi(adapterId, sourceId, out post);
+        return setRc;
+    }
+
+    private static int QueryPaths(uint baseFlags, out DISPLAYCONFIG_PATH_INFO[] paths, out uint pc)
+    {
+        paths = new DISPLAYCONFIG_PATH_INFO[0];
+        pc = 0;
+        uint qFlags = baseFlags | QDC_VIRTUAL_MODE_AWARE;
+        int rc = -1;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            uint mc = 0;
+            rc = GetDisplayConfigBufferSizes(qFlags, out pc, out mc);
+            if (rc != ERROR_SUCCESS && qFlags != baseFlags)
+            {
+                qFlags = baseFlags;
+                rc = GetDisplayConfigBufferSizes(qFlags, out pc, out mc);
+            }
+            if (rc != ERROR_SUCCESS || pc == 0) return rc == ERROR_SUCCESS ? -1 : rc;
+            paths = new DISPLAYCONFIG_PATH_INFO[pc];
+            DISPLAYCONFIG_MODE_INFO[] modes = new DISPLAYCONFIG_MODE_INFO[mc > 0 ? mc : 1];
+            uint actualP = pc;
+            uint actualM = mc;
+            rc = QueryDisplayConfig(qFlags, ref actualP, paths, ref actualM, modes, IntPtr.Zero);
+            if (rc == ERROR_SUCCESS)
+            {
+                pc = actualP;
+                return ERROR_SUCCESS;
+            }
+            if (rc != ERROR_INSUFFICIENT_BUFFER) return rc;
+        }
+        return rc;
+    }
 
     private static bool IsExplicitSudoVda(DISPLAYCONFIG_TARGET_DEVICE_NAME tn, DISPLAYCONFIG_ADAPTER_NAME an)
     {
@@ -1205,39 +1378,24 @@ public static class CatLinkVirtualExclusiveHelper
         return true;
     }
 
-    public static int EnforceVirtualOnly(out bool foundVirtual, out string matchedDevicePath)
+    public static int EnforceVirtualOnly(
+        int preferredDpiPercent,
+        out bool foundVirtual,
+        out string matchedDevicePath,
+        out int detectedPhysicalDpi,
+        out int appliedDpiPercent,
+        out int dpiSetRc
+    )
     {
         foundVirtual = false;
         matchedDevicePath = "";
+        detectedPhysicalDpi = 0;
+        appliedDpiPercent = 0;
+        dpiSetRc = -1;
 
-        uint qFlags = QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE;
-        uint pc = 0;
-        uint mc = 0;
-        DISPLAYCONFIG_PATH_INFO[] paths = new DISPLAYCONFIG_PATH_INFO[0];
-        DISPLAYCONFIG_MODE_INFO[] modes = new DISPLAYCONFIG_MODE_INFO[0];
-        int rc = -1;
-
-        for (int attempt = 0; attempt < 3; attempt++)
-        {
-            rc = GetDisplayConfigBufferSizes(qFlags, out pc, out mc);
-            if (rc != ERROR_SUCCESS && qFlags != QDC_ALL_PATHS)
-            {
-                qFlags = QDC_ALL_PATHS;
-                rc = GetDisplayConfigBufferSizes(qFlags, out pc, out mc);
-            }
-            if (rc != ERROR_SUCCESS || pc == 0) return rc == ERROR_SUCCESS ? -1 : rc;
-            paths = new DISPLAYCONFIG_PATH_INFO[pc];
-            modes = new DISPLAYCONFIG_MODE_INFO[mc > 0 ? mc : 1];
-            uint actualP = pc;
-            uint actualM = mc;
-            rc = QueryDisplayConfig(qFlags, ref actualP, paths, ref actualM, modes, IntPtr.Zero);
-            if (rc == ERROR_SUCCESS)
-            {
-                pc = actualP;
-                break;
-            }
-            if (rc != ERROR_INSUFFICIENT_BUFFER) return rc;
-        }
+        DISPLAYCONFIG_PATH_INFO[] paths;
+        uint pc;
+        int rc = QueryPaths(QDC_ALL_PATHS, out paths, out pc);
         if (rc != ERROR_SUCCESS) return rc;
 
         DISPLAYCONFIG_PATH_INFO? best = null;
@@ -1264,9 +1422,20 @@ public static class CatLinkVirtualExclusiveHelper
             DisplayConfigGetDeviceInfo(ref an);
 
             bool isExplicit = IsExplicitSudoVda(tn, an);
-            if (!isExplicit && !IsFallbackVirtualTarget(tn, an)) continue;
-
+            bool isFallbackVirt = !isExplicit && IsFallbackVirtualTarget(tn, an);
             bool isActive = (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+
+            if (!isExplicit && !isFallbackVirt)
+            {
+                if (isActive && detectedPhysicalDpi == 0)
+                {
+                    DISPLAYCONFIG_SOURCE_DPI_SCALE_GET physRaw;
+                    int pDpi = ReadSourceDpi(p.sourceInfo.adapterId, p.sourceInfo.id, out physRaw);
+                    if (pDpi >= 100) detectedPhysicalDpi = pDpi;
+                }
+                continue;
+            }
+
             bool sameAdapter = p.sourceInfo.adapterId.LowPart == p.targetInfo.adapterId.LowPart &&
                 p.sourceInfo.adapterId.HighPart == p.targetInfo.adapterId.HighPart;
 
@@ -1292,13 +1461,83 @@ public static class CatLinkVirtualExclusiveHelper
         single.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
 
         // Intentionally omit SDC_SAVE_TO_DATABASE so non-privacy virtual sessions keep physical screens lit.
-        return SetDisplayConfig(
+        int setRc = SetDisplayConfig(
             1,
             new DISPLAYCONFIG_PATH_INFO[] { single },
             0,
             IntPtr.Zero,
             SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
         );
+
+        int effectiveDpi = preferredDpiPercent >= 100 ? preferredDpiPercent : detectedPhysicalDpi;
+        if (setRc == ERROR_SUCCESS && effectiveDpi >= 100)
+        {
+            System.Threading.Thread.Sleep(250);
+            int beforePct;
+            int afterPct;
+            bool changed;
+            string syncPath;
+            dpiSetRc = SyncActiveVirtualDpi(effectiveDpi, out beforePct, out afterPct, out changed, out syncPath);
+            appliedDpiPercent = afterPct;
+        }
+        return setRc;
+    }
+
+    public static int SyncActiveVirtualDpi(
+        int targetDpiPercent,
+        out int beforePercent,
+        out int afterPercent,
+        out bool changed,
+        out string matchedDevicePath
+    )
+    {
+        beforePercent = 0;
+        afterPercent = 0;
+        changed = false;
+        matchedDevicePath = "";
+        if (targetDpiPercent < 100 || targetDpiPercent > 500) return -3;
+
+        DISPLAYCONFIG_PATH_INFO[] paths;
+        uint pc;
+        int rc = QueryPaths(QDC_ONLY_ACTIVE_PATHS, out paths, out pc);
+        if (rc != ERROR_SUCCESS) return rc;
+
+        DISPLAYCONFIG_PATH_INFO? best = null;
+        int bestScore = int.MinValue;
+        string bestPath = "";
+
+        for (uint i = 0; i < pc; i++)
+        {
+            DISPLAYCONFIG_PATH_INFO p = paths[i];
+            DISPLAYCONFIG_TARGET_DEVICE_NAME tn = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
+            tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            tn.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_TARGET_DEVICE_NAME));
+            tn.header.adapterId = p.targetInfo.adapterId;
+            tn.header.id = p.targetInfo.id;
+            DisplayConfigGetDeviceInfo(ref tn);
+
+            DISPLAYCONFIG_ADAPTER_NAME an = new DISPLAYCONFIG_ADAPTER_NAME();
+            an.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+            an.header.size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_ADAPTER_NAME));
+            an.header.adapterId = p.targetInfo.adapterId;
+            an.header.id = 0;
+            DisplayConfigGetDeviceInfo(ref an);
+
+            bool isExplicit = IsExplicitSudoVda(tn, an);
+            if (!isExplicit && !IsFallbackVirtualTarget(tn, an)) continue;
+
+            int score = isExplicit ? 1000 : 100;
+            if (!best.HasValue || score > bestScore)
+            {
+                best = p;
+                bestScore = score;
+                bestPath = tn.monitorDevicePath ?? "";
+            }
+        }
+
+        if (!best.HasValue) return -2;
+        matchedDevicePath = bestPath;
+        return ApplySourceDpi(best.Value.sourceInfo.adapterId, best.Value.sourceInfo.id, targetDpiPercent, out beforePercent, out afterPercent, out changed);
     }
 }
 `;
@@ -1360,6 +1599,7 @@ function buildDisplayTopologyPsScript() {
     "    primary = [bool]$it.primary",
     "    width = [int]$it.width",
     "    height = [int]$it.height",
+    "    dpi_scale_percent = [int]$it.dpi_scale_percent",
     "  }",
     "}",
     "@{ ok = $true; displays = $out } | ConvertTo-Json -Depth 5 -Compress",
@@ -1765,6 +2005,7 @@ export async function queryWin32DisplayTopology({ timeoutMs = 6_000, signal = nu
         primary: Boolean(item?.primary),
         width: Number(item?.width) || 0,
         height: Number(item?.height) || 0,
+        dpi_scale_percent: normalizeWin32DpiPercent(item?.dpi_scale_percent),
       };
     });
 
@@ -1772,6 +2013,14 @@ export async function queryWin32DisplayTopology({ timeoutMs = 6_000, signal = nu
     const virtual_active_count = displays.filter((d) => d.is_virtual).length;
     const physical_active_count = total_active - virtual_active_count;
     const sudovda_active = displays.some((d) => d.is_sudovda);
+    const primaryPhysical =
+      displays.find((d) => !d.is_virtual && d.primary && d.dpi_scale_percent >= 100) ||
+      displays.find((d) => !d.is_virtual && d.dpi_scale_percent >= 100) ||
+      null;
+    const activeVirtual =
+      displays.find((d) => d.is_sudovda && d.dpi_scale_percent >= 100) ||
+      displays.find((d) => d.is_virtual && d.dpi_scale_percent >= 100) ||
+      null;
 
     return {
       ok: true,
@@ -1779,6 +2028,8 @@ export async function queryWin32DisplayTopology({ timeoutMs = 6_000, signal = nu
       physical_active_count,
       virtual_active_count,
       sudovda_active,
+      physical_primary_dpi_percent: primaryPhysical ? primaryPhysical.dpi_scale_percent : 0,
+      virtual_dpi_percent: activeVirtual ? activeVirtual.dpi_scale_percent : 0,
       displays,
     };
   } catch (err) {
@@ -1861,7 +2112,8 @@ export async function restoreWin32PhysicalDisplays({ timeoutMs = 5_000, signal =
   };
 }
 
-function buildEnforceVirtualExclusivePsScript() {
+function buildEnforceVirtualExclusivePsScript(targetDpiPercent = 0) {
+  const safeDpi = normalizeWin32DpiPercent(targetDpiPercent);
   return [
     "$ErrorActionPreference = 'Stop'",
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
@@ -1870,8 +2122,28 @@ function buildEnforceVirtualExclusivePsScript() {
     "'@",
     "$found = $false",
     "$matchedPath = ''",
-    "$rc = [CatLinkVirtualExclusiveHelper]::EnforceVirtualOnly([ref]$found, [ref]$matchedPath)",
-    "@{ return_code = $rc; found_virtual = $found; matched_device_path = $matchedPath } | ConvertTo-Json -Compress",
+    "$detectedDpi = 0",
+    "$appliedDpi = 0",
+    "$dpiRc = -1",
+    `$rc = [CatLinkVirtualExclusiveHelper]::EnforceVirtualOnly(${safeDpi}, [ref]$found, [ref]$matchedPath, [ref]$detectedDpi, [ref]$appliedDpi, [ref]$dpiRc)`,
+    "@{ return_code = $rc; found_virtual = $found; matched_device_path = $matchedPath; detected_physical_dpi_percent = $detectedDpi; applied_dpi_percent = $appliedDpi; dpi_set_rc = $dpiRc } | ConvertTo-Json -Compress",
+  ].join("\r\n");
+}
+
+function buildSyncVirtualDpiPsScript(targetDpiPercent) {
+  const safeDpi = normalizeWin32DpiPercent(targetDpiPercent);
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "Add-Type -TypeDefinition @'",
+    DISPLAY_ENFORCE_VIRTUAL_CS.trim(),
+    "'@",
+    "$beforePct = 0",
+    "$afterPct = 0",
+    "$changed = $false",
+    "$matchedPath = ''",
+    `$rc = [CatLinkVirtualExclusiveHelper]::SyncActiveVirtualDpi(${safeDpi}, [ref]$beforePct, [ref]$afterPct, [ref]$changed, [ref]$matchedPath)`,
+    "@{ return_code = $rc; before_dpi_percent = $beforePct; after_dpi_percent = $afterPct; changed = $changed; matched_device_path = $matchedPath } | ConvertTo-Json -Compress",
   ].join("\r\n");
 }
 
@@ -1879,9 +2151,10 @@ function buildEnforceVirtualExclusivePsScript() {
  * Enforces hardware-blanking virtual-exclusive topology via Win32 CCD SetDisplayConfig (without
  * SDC_SAVE_TO_DATABASE) whenever an available SudoVDA virtual display exists, resolving hybrid-GPU
  * / Windows 10 Clone-mode laptops where Apollo's GetAddedDisplayName() times out and skips blanking.
+ * Also reads the physical primary display's DPI scale beforehand and syncs it to SudoVDA immediately.
  * Refuses to change display topology if no available SudoVDA virtual target is present.
  */
-export async function enforceWin32VirtualExclusiveDisplay({ timeoutMs = 6_000, signal = null } = {}) {
+export async function enforceWin32VirtualExclusiveDisplay({ targetDpiPercent = 0, timeoutMs = 6_000, signal = null } = {}) {
   if (process.platform !== "win32" || signal?.aborted) {
     return {
       ok: false,
@@ -1891,17 +2164,22 @@ export async function enforceWin32VirtualExclusiveDisplay({ timeoutMs = 6_000, s
       physical_active_count: 0,
       virtual_active_count: 0,
       sudovda_active: false,
+      detected_physical_dpi_percent: 0,
+      applied_dpi_percent: 0,
       displays: [],
     };
   }
 
   const safeTimeoutMs = clampInt(timeoutMs, 6_000, 1_500, 30_000);
-  const ps = buildEnforceVirtualExclusivePsScript();
+  const ps = buildEnforceVirtualExclusivePsScript(targetDpiPercent);
   const startedAt = Date.now();
 
   let return_code = -1;
   let found_virtual = false;
   let matched_device_path = "";
+  let detected_physical_dpi_percent = 0;
+  let applied_dpi_percent = 0;
+  let dpi_set_rc = -1;
 
   try {
     const { stdout } = await execFileAsync(
@@ -1920,6 +2198,9 @@ export async function enforceWin32VirtualExclusiveDisplay({ timeoutMs = 6_000, s
     return_code = Number.isFinite(Number(parsed?.return_code)) ? Number(parsed.return_code) : -1;
     found_virtual = Boolean(parsed?.found_virtual);
     matched_device_path = typeof parsed?.matched_device_path === "string" ? parsed.matched_device_path : "";
+    detected_physical_dpi_percent = normalizeWin32DpiPercent(parsed?.detected_physical_dpi_percent);
+    applied_dpi_percent = normalizeWin32DpiPercent(parsed?.applied_dpi_percent);
+    dpi_set_rc = Number.isFinite(Number(parsed?.dpi_set_rc)) ? Number(parsed.dpi_set_rc) : -1;
   } catch (err) {
     const code = err?.killed ? "DISPLAY_ENFORCE_TIMEOUT" : "DISPLAY_ENFORCE_FAILED";
     const detail = String(err?.stderr || err?.message || err).trim().slice(0, 500);
@@ -1930,6 +2211,8 @@ export async function enforceWin32VirtualExclusiveDisplay({ timeoutMs = 6_000, s
       physical_active_count: 0,
       virtual_active_count: 0,
       sudovda_active: false,
+      detected_physical_dpi_percent: 0,
+      applied_dpi_percent: 0,
       displays: [],
     };
   }
@@ -1944,6 +2227,8 @@ export async function enforceWin32VirtualExclusiveDisplay({ timeoutMs = 6_000, s
       physical_active_count: 0,
       virtual_active_count: 0,
       sudovda_active: false,
+      detected_physical_dpi_percent,
+      applied_dpi_percent: 0,
       displays: [],
     };
   }
@@ -1959,10 +2244,100 @@ export async function enforceWin32VirtualExclusiveDisplay({ timeoutMs = 6_000, s
     return_code,
     found_virtual,
     matched_device_path,
+    detected_physical_dpi_percent,
+    applied_dpi_percent: applied_dpi_percent || topo.virtual_dpi_percent || 0,
+    dpi_set_rc,
     physical_active_count: topo.physical_active_count,
     virtual_active_count: topo.virtual_active_count,
     sudovda_active: topo.sudovda_active,
+    virtual_dpi_percent: topo.virtual_dpi_percent,
     total_active: topo.total_active,
     displays: topo.displays,
   };
+}
+
+/**
+ * Synchronizes the active SudoVDA virtual display's Windows DPI scale percentage (e.g. 150%)
+ * to match the host's physical primary display. Strictly refuses to touch physical displays.
+ */
+export async function syncWin32VirtualDisplayDpi({ targetDpiPercent = 0, timeoutMs = 5_000, signal = null } = {}) {
+  const safeTarget = normalizeWin32DpiPercent(targetDpiPercent);
+  if (safeTarget < 100) {
+    return {
+      ok: false,
+      error_code: "INVALID_DPI_TARGET",
+      error_message: "targetDpiPercent must be between 100 and 500",
+      target_dpi_percent: 0,
+      before_dpi_percent: 0,
+      after_dpi_percent: 0,
+      changed: false,
+    };
+  }
+  if (process.platform !== "win32" || signal?.aborted) {
+    return {
+      ok: false,
+      error_code: "PRIVACY_UNSUPPORTED_PLATFORM",
+      target_dpi_percent: safeTarget,
+      before_dpi_percent: 0,
+      after_dpi_percent: 0,
+      changed: false,
+    };
+  }
+
+  const safeTimeoutMs = clampInt(timeoutMs, 5_000, 1_500, 30_000);
+  const ps = buildSyncVirtualDpiPsScript(safeTarget);
+
+  try {
+    const { stdout } = await execFileAsync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden", "-Command", ps],
+      {
+        encoding: "utf8",
+        timeout: safeTimeoutMs,
+        maxBuffer: 64 * 1024,
+        windowsHide: true,
+        ...(signal ? { signal } : {}),
+      }
+    );
+    const line = String(stdout ?? "").trim().split(/\r?\n/).filter(Boolean).pop() ?? "";
+    const parsed = line ? JSON.parse(line) : {};
+    const return_code = Number.isFinite(Number(parsed?.return_code)) ? Number(parsed.return_code) : -1;
+    const before_dpi_percent = normalizeWin32DpiPercent(parsed?.before_dpi_percent);
+    const after_dpi_percent = normalizeWin32DpiPercent(parsed?.after_dpi_percent);
+    const changed = Boolean(parsed?.changed);
+    const matched_device_path = typeof parsed?.matched_device_path === "string" ? parsed.matched_device_path : "";
+    if (return_code === -2) {
+      return {
+        ok: false,
+        error_code: "VIRTUAL_DISPLAY_NOT_FOUND",
+        error_message: "No active SudoVDA virtual display found for DPI synchronization",
+        return_code,
+        target_dpi_percent: safeTarget,
+        before_dpi_percent: 0,
+        after_dpi_percent: 0,
+        changed: false,
+        matched_device_path: "",
+      };
+    }
+    return {
+      ok: return_code === 0 && after_dpi_percent === safeTarget,
+      return_code,
+      target_dpi_percent: safeTarget,
+      before_dpi_percent,
+      after_dpi_percent,
+      changed,
+      matched_device_path,
+    };
+  } catch (err) {
+    const code = err?.killed ? "DISPLAY_DPI_SYNC_TIMEOUT" : "DISPLAY_DPI_SYNC_FAILED";
+    const detail = String(err?.stderr || err?.message || err).trim().slice(0, 500);
+    return {
+      ...makeErrorResult(code, `Failed to synchronize Win32 virtual display DPI: ${detail}`),
+      return_code: -1,
+      target_dpi_percent: safeTarget,
+      before_dpi_percent: 0,
+      after_dpi_percent: 0,
+      changed: false,
+    };
+  }
 }

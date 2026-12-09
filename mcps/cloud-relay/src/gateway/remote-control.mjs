@@ -131,6 +131,8 @@ export class CatLinkRemoteControl {
   #privacyTopoStartedAtMs = 0;
   #privacyVirtualAchieved = false;
   #privacyVirtualEnforceAttempts = 0;
+  #privacyDpiSynced = false;
+  #lastPhysicalDpiPercent = 0;
   #privacyTopoFirstCheckMs = DEFAULT_PRIVACY_TOPO_FIRST_CHECK_MS;
   #privacyTopoIntervalMs = DEFAULT_PRIVACY_TOPO_INTERVAL_MS;
   #privacyTopoGraceMs = DEFAULT_PRIVACY_TOPO_GRACE_MS;
@@ -2917,7 +2919,47 @@ export class CatLinkRemoteControl {
     this.#privacyTopoChecking = false;
     this.#privacyVirtualAchieved = false;
     this.#privacyVirtualEnforceAttempts = 0;
+    this.#privacyDpiSynced = false;
     this.#privacyTopoStartedAtMs = 0;
+  }
+
+  #rememberPhysicalDpiFromTopology(topo) {
+    const dpi = Number(topo?.physical_primary_dpi_percent ?? 0);
+    if (Number.isFinite(dpi) && dpi >= 100 && dpi <= 500) {
+      this.#lastPhysicalDpiPercent = Math.round(dpi);
+      return;
+    }
+    const list = Array.isArray(topo?.displays) ? topo.displays : [];
+    const phys =
+      list.find((d) => !d?.is_virtual && d?.primary && Number(d?.dpi_scale_percent) >= 100) ||
+      list.find((d) => !d?.is_virtual && Number(d?.dpi_scale_percent) >= 100) ||
+      null;
+    if (phys) {
+      const pDpi = Number(phys.dpi_scale_percent);
+      if (Number.isFinite(pDpi) && pDpi >= 100 && pDpi <= 500) {
+        this.#lastPhysicalDpiPercent = Math.round(pDpi);
+      }
+    }
+  }
+
+  async #maybeSyncVirtualDisplayDpi(topo, { monitorEpoch = null } = {}) {
+    if (this.#privacyDpiSynced || this.#lastPhysicalDpiPercent < 100) return;
+    if (typeof this.#hostAdapter?.syncVirtualDisplayDpi !== "function") return;
+    const curVirtDpi = Number(topo?.virtual_dpi_percent ?? 0);
+    if (curVirtDpi === this.#lastPhysicalDpiPercent) {
+      this.#privacyDpiSynced = true;
+      return;
+    }
+    const res = await this.#hostAdapter
+      .syncVirtualDisplayDpi({
+        targetDpiPercent: this.#lastPhysicalDpiPercent,
+        signal: this.#closeController.signal,
+      })
+      .catch(() => null);
+    if (monitorEpoch !== null && monitorEpoch !== this.#privacyTopoMonitorEpoch) return;
+    if (res?.ok) {
+      this.#privacyDpiSynced = true;
+    }
   }
 
   #broadcastPrivacyState({ privacyLost = false, reason = null } = {}) {
@@ -2986,13 +3028,14 @@ export class CatLinkRemoteControl {
     this.#notifyPeerPresenceChanged();
   }
 
-  #startPrivacyTopologyMonitor({ alreadyAchieved = false } = {}) {
+  #startPrivacyTopologyMonitor({ alreadyAchieved = false, alreadyDpiSynced = false } = {}) {
     this.#stopPrivacyTopologyMonitor();
     if (this.#closed || this.#privacyMode !== "virtual_exclusive") return;
     const monitorEpoch = this.#privacyTopoMonitorEpoch;
     this.#privacyTopoStartedAtMs = Date.now();
     this.#privacyVirtualAchieved = Boolean(alreadyAchieved);
     this.#privacyVirtualEnforceAttempts = 0;
+    this.#privacyDpiSynced = Boolean(alreadyDpiSynced);
 
     const scheduleNext = () => {
       if (this.#closed || this.#privacyMode !== "virtual_exclusive" || monitorEpoch !== this.#privacyTopoMonitorEpoch) {
@@ -3032,13 +3075,15 @@ export class CatLinkRemoteControl {
           scheduleNext();
           return;
         }
+        this.#rememberPhysicalDpiFromTopology(topo);
         let physicalLit = Number(topo.physical_active_count ?? 0) > 0;
         let virtualActive = Number(topo.virtual_active_count ?? 0) > 0 || Boolean(topo.sudovda_active);
+        let latestTopo = topo;
 
         // Hybrid-GPU / Windows 10 Clone-mode self-heal:
         // When SudoVDA virtual display is active alongside a still-lit physical display (e.g. Apollo's
         // GetAddedDisplayName() timed out in Clone mode and skipped EnsureOnlyDisplay), enforce
-        // virtual-only via Win32 CCD SetDisplayConfig (up to 2 startup attempts; never fight user after achieved).
+        // virtual-only via Win32 CCD SetDisplayConfig (up to 3 startup attempts; never fight user after achieved).
         if (
           physicalLit &&
           virtualActive &&
@@ -3048,14 +3093,27 @@ export class CatLinkRemoteControl {
         ) {
           this.#privacyVirtualEnforceAttempts += 1;
           const enf = await this.#hostAdapter
-            .enforceVirtualExclusiveDisplay({ signal: this.#closeController.signal })
+            .enforceVirtualExclusiveDisplay({
+              targetDpiPercent: this.#lastPhysicalDpiPercent || undefined,
+              signal: this.#closeController.signal,
+            })
             .catch(() => null);
           if (this.#closed || this.#privacyMode !== "virtual_exclusive" || monitorEpoch !== this.#privacyTopoMonitorEpoch) {
             return;
           }
+          if (Number(enf?.detected_physical_dpi_percent) >= 100) {
+            this.#lastPhysicalDpiPercent = Math.round(Number(enf.detected_physical_dpi_percent));
+          }
           if (enf?.ok && Number(enf.physical_active_count ?? 1) === 0) {
             physicalLit = false;
             virtualActive = Number(enf.virtual_active_count ?? 1) > 0 || Boolean(enf.sudovda_active);
+            latestTopo = enf;
+            if (
+              this.#lastPhysicalDpiPercent >= 100 &&
+              Number(enf.applied_dpi_percent || enf.virtual_dpi_percent) === this.#lastPhysicalDpiPercent
+            ) {
+              this.#privacyDpiSynced = true;
+            }
           } else if (enf && Number.isFinite(Number(enf.physical_active_count)) && enf.found_virtual) {
             physicalLit = Number(enf.physical_active_count) > 0;
           }
@@ -3063,6 +3121,12 @@ export class CatLinkRemoteControl {
 
         if (!physicalLit) {
           this.#privacyVirtualAchieved = true;
+          if (virtualActive) {
+            await this.#maybeSyncVirtualDisplayDpi(latestTopo, { monitorEpoch });
+            if (this.#closed || this.#privacyMode !== "virtual_exclusive" || monitorEpoch !== this.#privacyTopoMonitorEpoch) {
+              return;
+            }
+          }
           if (this.#privacyWarning === "physical_display_active" || this.#privacyWarning === "reconnect_required") {
             this.#privacyWarning = null;
             this.#broadcastPrivacyState({ privacyLost: false, reason: "physical_display_dark" });
@@ -3297,32 +3361,58 @@ export class CatLinkRemoteControl {
           }
         }
         let alreadyAchieved = false;
-        // If a SudoVDA virtual display is ALREADY live (e.g., user tapped Retry during a Virtual Desktop stream
-        // on a hybrid-GPU laptop where Apollo left the physical screen cloned), enforce virtual-only right away!
-        if (
-          typeof this.#hostAdapter?.queryDisplayTopology === "function" &&
-          typeof this.#hostAdapter?.enforceVirtualExclusiveDisplay === "function"
-        ) {
+        let alreadyDpiSynced = false;
+        // Sample active display topology before/during virtual_exclusive:
+        // 1) Cache physical primary display DPI scale (e.g. 150%) while physical display is still lit.
+        // 2) If a SudoVDA virtual display is ALREADY live (e.g. Retry during a Virtual Desktop stream),
+        //    immediately enforce virtual-only and/or sync DPI so desktop icons never shrink to 100%.
+        if (typeof this.#hostAdapter?.queryDisplayTopology === "function") {
           const curTopo = await this.#hostAdapter.queryDisplayTopology({ signal: this.#closeController.signal }).catch(() => null);
+          this.#rememberPhysicalDpiFromTopology(curTopo);
           const curVirtual = Boolean(curTopo?.ok && (Number(curTopo.virtual_active_count ?? 0) > 0 || curTopo.sudovda_active));
           const curPhysicalLit = Boolean(curTopo?.ok && Number(curTopo.physical_active_count ?? 0) > 0);
           if (curVirtual && !curPhysicalLit) {
             alreadyAchieved = true;
             if (nextWarning === "reconnect_required") nextWarning = null;
-          } else if (curVirtual && curPhysicalLit) {
+            if (this.#lastPhysicalDpiPercent >= 100 && typeof this.#hostAdapter?.syncVirtualDisplayDpi === "function") {
+              if (Number(curTopo?.virtual_dpi_percent ?? 0) === this.#lastPhysicalDpiPercent) {
+                alreadyDpiSynced = true;
+              } else {
+                const syncRes = await this.#hostAdapter
+                  .syncVirtualDisplayDpi({
+                    targetDpiPercent: this.#lastPhysicalDpiPercent,
+                    signal: this.#closeController.signal,
+                  })
+                  .catch(() => null);
+                if (syncRes?.ok) alreadyDpiSynced = true;
+              }
+            }
+          } else if (curVirtual && curPhysicalLit && typeof this.#hostAdapter?.enforceVirtualExclusiveDisplay === "function") {
             const enf = await this.#hostAdapter
-              .enforceVirtualExclusiveDisplay({ signal: this.#closeController.signal })
+              .enforceVirtualExclusiveDisplay({
+                targetDpiPercent: this.#lastPhysicalDpiPercent || undefined,
+                signal: this.#closeController.signal,
+              })
               .catch(() => null);
+            if (Number(enf?.detected_physical_dpi_percent) >= 100) {
+              this.#lastPhysicalDpiPercent = Math.round(Number(enf.detected_physical_dpi_percent));
+            }
             if (enf?.ok && Number(enf.physical_active_count ?? 1) === 0) {
               alreadyAchieved = true;
               if (nextWarning === "reconnect_required") nextWarning = null;
+              if (
+                this.#lastPhysicalDpiPercent >= 100 &&
+                Number(enf.applied_dpi_percent || enf.virtual_dpi_percent) === this.#lastPhysicalDpiPercent
+              ) {
+                alreadyDpiSynced = true;
+              }
             }
           }
         }
         this.#privacyMode = "virtual_exclusive";
         this.#privacyActive = true;
         this.#privacyWarning = nextWarning;
-        this.#startPrivacyTopologyMonitor({ alreadyAchieved });
+        this.#startPrivacyTopologyMonitor({ alreadyAchieved, alreadyDpiSynced });
         this.#broadcastPrivacyState({
           privacyLost: Boolean(nextWarning),
           reason: nextWarning || reason || "enabled_virtual_exclusive",

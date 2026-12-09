@@ -24,6 +24,7 @@ import {
   queryWin32DisplayTopology,
   restoreWin32PhysicalDisplays,
   startWin32PrivacyCurtain,
+  syncWin32VirtualDisplayDpi,
 } from "./remote-privacy-win32.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -1973,6 +1974,10 @@ while ($true) {
 
   async enforceVirtualExclusiveDisplay(opts = {}) {
     return await enforceWin32VirtualExclusiveDisplay(opts);
+  }
+
+  async syncVirtualDisplayDpi(opts = {}) {
+    return await syncWin32VirtualDisplayDpi(opts);
   }
 
   close() {

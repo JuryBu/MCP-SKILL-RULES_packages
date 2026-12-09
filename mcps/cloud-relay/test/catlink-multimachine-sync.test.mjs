@@ -27,7 +27,7 @@ import {
   startCatLinkBridge,
 } from "../src/index.mjs";
 import { RemoteHostAdapter } from "../src/gateway/remote-host-adapter.mjs";
-import { classifyWin32Display } from "../src/gateway/remote-privacy-win32.mjs";
+import { classifyWin32Display, normalizeWin32DpiPercent } from "../src/gateway/remote-privacy-win32.mjs";
 
 const CLUSTER_SECRET = "catlink-v17-multimachine-cluster-secret-32b";
 const AUTH_TOKEN = "catlink-v17-shared-owner-token-0000001";
@@ -3915,6 +3915,164 @@ test("v1.10.1 hybrid-GPU laptop Mode A regression: SMKD1CE classification, start
     assert.equal(enforceCalls, 2);
   } finally {
     try { wsClient?.close(); } catch {}
+    await gw.close().catch(() => {});
+    await pool.close({ closeRingStore: true }).catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v1.10.2 virtual display DPI auto-sync: normalizeWin32DpiPercent, physical DPI caching, enforceVirtualExclusiveDisplay targetDpiPercent passthrough & Apollo-managed syncVirtualDisplayDpi idempotency", async () => {
+  assert.equal(normalizeWin32DpiPercent(150), 150);
+  assert.equal(normalizeWin32DpiPercent(148), 150);
+  assert.equal(normalizeWin32DpiPercent(125), 125);
+  assert.equal(normalizeWin32DpiPercent(100), 100);
+  assert.equal(normalizeWin32DpiPercent(0), 0);
+  assert.equal(normalizeWin32DpiPercent(99), 0);
+  assert.equal(normalizeWin32DpiPercent(600), 0);
+  assert.equal(normalizeWin32DpiPercent(NaN), 0);
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v1102-dpi-sync-"));
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_dpi_test",
+    machineId: "development",
+    role: "machine",
+    clusterSecret: CLUSTER_SECRET,
+    ringStorePath: ":memory:",
+    subscribedEntities: [CATLINK_OWNER_ENTITY],
+  });
+
+  // Scenario A: Apollo itself blanks physical display (Extend/Win11 or remembered layout),
+  // leaving virtual display at 100% DPI while physical display was 150% DPI before blanking.
+  let topoPhysical = 1;
+  let topoVirtual = 0;
+  let virtualDpi = 100;
+  const syncCalls = [];
+  const enforceCalls = [];
+
+  const gw = new LocalAppGateway({
+    pool,
+    authToken: AUTH_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: dir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    remoteConfig: {
+      privacy_topology_first_check_ms: 60,
+      privacy_topology_interval_ms: 80,
+      privacy_topology_grace_ms: 500,
+    },
+    remoteHostAdapter: {
+      isApolloInstalled: () => true,
+      hasActiveApolloStream: async () => true,
+      getHostCapabilities: async () => ({
+        hostname: "dpi-host",
+        os: "Windows 10.0.19045",
+        gpus: ["AMD Radeon(TM) Graphics", "SudoMaker Virtual Display Adapter"],
+        gpu_encoders: ["amf"],
+        displays: [{ id: "\\\\.\\DISPLAY1", width: 2560, height: 1600, refresh_hz: 120, primary: true }],
+        uac_service_installed: true,
+        sudovda_installed: true,
+        privacy_curtain_supported: true,
+      }),
+      getApolloStatus: async () => ({ installed: true, running: true, http_ready: true, web_ready: true, ports: null }),
+      apolloPorts: { https: 47984, http: 47989, rtsp: 48010, video_udp: 47998, control_udp: 47999, audio_udp: 48000 },
+      isClientPaired: async () => true,
+      listApolloApps: async () => [{ name: "Virtual Desktop (20:9)", uuid: "u2", virtual_display: true }],
+      getWallpaperThumbnail: async () => null,
+      getLanIps: () => ["192.0.2.10"],
+      ensureApolloRunning: async () => ({ installed: true, running: true, http_ready: true, web_ready: true }),
+      stopApollo: async () => ({ stopped: true }),
+      setApolloDisplayDeviceOption: async (opt) => ({ ok: true, option: opt, changed: false }),
+      queryDisplayTopology: async () => ({
+        ok: true,
+        total_active: topoPhysical + topoVirtual,
+        physical_active_count: topoPhysical,
+        virtual_active_count: topoVirtual,
+        sudovda_active: topoVirtual > 0,
+        physical_primary_dpi_percent: topoPhysical > 0 ? 150 : 0,
+        virtual_dpi_percent: topoVirtual > 0 ? virtualDpi : 0,
+        displays: [],
+      }),
+      enforceVirtualExclusiveDisplay: async (opts = {}) => {
+        enforceCalls.push(opts);
+        topoPhysical = 0;
+        if (opts.targetDpiPercent) virtualDpi = opts.targetDpiPercent;
+        return {
+          ok: true,
+          found_virtual: true,
+          return_code: 0,
+          detected_physical_dpi_percent: 150,
+          applied_dpi_percent: virtualDpi,
+          virtual_dpi_percent: virtualDpi,
+          physical_active_count: 0,
+          virtual_active_count: topoVirtual,
+          sudovda_active: true,
+          displays: [],
+        };
+      },
+      syncVirtualDisplayDpi: async (opts = {}) => {
+        syncCalls.push(opts);
+        const before = virtualDpi;
+        virtualDpi = opts.targetDpiPercent;
+        return {
+          ok: true,
+          return_code: 0,
+          target_dpi_percent: opts.targetDpiPercent,
+          before_dpi_percent: before,
+          after_dpi_percent: virtualDpi,
+          changed: before !== virtualDpi,
+        };
+      },
+      restorePhysicalDisplays: async () => {
+        topoPhysical = 1;
+        return { ok: true, return_code: 0, method: "SDC_TOPOLOGY_EXTEND", physical_active_count: 1 };
+      },
+      readClipboardText: async () => "",
+      writeClipboardText: async () => ({ seqNum: 1 }),
+    },
+  });
+
+  try {
+    await gw.start();
+    const headers = { Authorization: `Bearer ${AUTH_TOKEN}`, "Content-Type": "application/json" };
+    // Start virtual_exclusive while physical screen (150% DPI) is still lit -> caches physical DPI = 150
+    const prep = await (
+      await fetch(`${gw.baseUrl}/api/v1/remote/prepare`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ privacy_mode: "virtual_exclusive" }),
+      })
+    ).json();
+    assert.equal(prep.ok, true);
+
+    // Simulate Apollo itself switching directly to virtual-only (physical=0, virtual=1, virtualDpi=100)
+    topoPhysical = 0;
+    topoVirtual = 1;
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(syncCalls.length, 1, "Must call syncVirtualDisplayDpi once when Apollo blanks physical screen with virtual DPI=100%");
+    assert.equal(syncCalls[0].targetDpiPercent, 150, "Must pass cached physical primary DPI 150% to syncVirtualDisplayDpi");
+    assert.equal(virtualDpi, 150);
+
+    // Subsequent topology ticks must stay idempotent and NOT call syncVirtualDisplayDpi repeatedly
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(syncCalls.length, 1, "Must NOT repeatedly call syncVirtualDisplayDpi after already synced");
+
+    // Scenario B: Clone mode retry -> enforceVirtualExclusiveDisplay receives cached targetDpiPercent=150
+    topoPhysical = 1;
+    virtualDpi = 100;
+    const retryRes = await (
+      await fetch(`${gw.baseUrl}/api/v1/remote/privacy`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ enabled: true, mode: "virtual_exclusive" }),
+      })
+    ).json();
+    assert.equal(retryRes.ok, true);
+    assert.equal(enforceCalls.length, 1);
+    assert.equal(enforceCalls[0].targetDpiPercent, 150, "enforceVirtualExclusiveDisplay must receive targetDpiPercent=150");
+    assert.equal(virtualDpi, 150);
+    assert.equal(syncCalls.length, 1, "Should skip redundant syncVirtualDisplayDpi when enforce already applied 150%");
+  } finally {
     await gw.close().catch(() => {});
     await pool.close({ closeRingStore: true }).catch(() => {});
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
