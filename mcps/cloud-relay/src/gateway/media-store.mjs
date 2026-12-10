@@ -1,8 +1,143 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { createRelayError } from "../protocol.mjs";
+
+const execFileAsync = promisify(execFile);
+const AUTO_THUMB_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/bmp"]);
+const AUTO_THUMB_DIRECT_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const AUTO_THUMB_DIRECT_MAX_BYTES = 64 * 1024; // <= 64 KiB valid images store directly without spawning encoder
+const AUTO_THUMB_MAX_SOURCE_BYTES = 25 * 1024 * 1024; // 25 MiB safety cap for server-side thumbnailing
+
+function resolveThumbFfmpeg(bundleWorkDir = "") {
+  const candidates = [];
+  if (process.env.CATLINK_FFMPEG_PATH) candidates.push(process.env.CATLINK_FFMPEG_PATH);
+  if (bundleWorkDir) {
+    candidates.push(path.join(bundleWorkDir, "tools", "ffmpeg", "ffmpeg.exe"));
+    candidates.push(path.join(bundleWorkDir, "tools", "ffmpeg.exe"));
+    candidates.push(path.join(bundleWorkDir, "remote", "apollo", "ffmpeg.exe"));
+    candidates.push(path.join(bundleWorkDir, "remote", "tools", "ffmpeg.exe"));
+  }
+  if (process.env.LOCALAPPDATA) {
+    candidates.push(path.join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links", "ffmpeg.exe"));
+  }
+  for (const c of candidates) {
+    if (c && fsSync.existsSync(c)) return c;
+  }
+  return null;
+}
+
+async function renderChatThumbWithFfmpeg(srcPath, ffmpegBin, tmpDir, timeoutMs = 6000) {
+  const tiers = [
+    { dim: 480, q: 4 },
+    { dim: 360, q: 6 },
+  ];
+  for (const tier of tiers) {
+    const outPath = path.join(tmpDir, `cth_${tier.dim}_${crypto.randomBytes(4).toString("hex")}.jpg`);
+    try {
+      await execFileAsync(
+        ffmpegBin,
+        [
+          "-y",
+          "-v", "error",
+          "-i", srcPath,
+          "-frames:v", "1",
+          "-vf", `scale='min(${tier.dim},iw)':'min(${tier.dim},ih)':force_original_aspect_ratio=decrease`,
+          "-q:v", String(tier.q),
+          outPath,
+        ],
+        { timeout: timeoutMs, windowsHide: true }
+      );
+      const buf = await fs.readFile(outPath);
+      await fs.unlink(outPath).catch(() => {});
+      if (buf.length > 0 && buf.length <= MAX_CHAT_THUMB_BYTES) {
+        return { buf, mime: "image/jpeg" };
+      }
+    } catch {
+      await fs.unlink(outPath).catch(() => {});
+    }
+  }
+  return null;
+}
+
+async function renderChatThumbWithWindowsDotNet(srcPath, tmpDir, timeoutMs = 8000) {
+  if (process.platform !== "win32") return null;
+  const outPath = path.join(tmpDir, `cth_win_${crypto.randomBytes(4).toString("hex")}.jpg`);
+  const psScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$srcPath = $env:CATLINK_TH_SRC
+$dstPath = $env:CATLINK_TH_DST
+$maxBytes = [int]$env:CATLINK_TH_MAX
+$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+if ($null -eq $codec) { throw 'no_jpeg_codec' }
+$bytes = [System.IO.File]::ReadAllBytes($srcPath)
+$ms = New-Object System.IO.MemoryStream(,$bytes)
+$img = [System.Drawing.Image]::FromStream($ms)
+$saved = $false
+try {
+  $w = $img.Width; $h = $img.Height
+  if ($w -le 0 -or $h -le 0) { throw 'bad_dim' }
+  $tiers = @(@(480, 80), @(400, 72), @(320, 62), @(256, 52))
+  foreach ($tier in $tiers) {
+    $dim = [double]$tier[0]; $qual = [long]$tier[1]
+    $scale = [Math]::Min(1.0, [Math]::Min($dim / [double]$w, $dim / [double]$h))
+    $nw = [Math]::Max(1, [int][Math]::Round($w * $scale))
+    $nh = [Math]::Max(1, [int][Math]::Round($h * $scale))
+    $bmp = New-Object System.Drawing.Bitmap($nw, $nh, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+    $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+    $outMs = New-Object System.IO.MemoryStream
+    try {
+      $gfx.Clear([System.Drawing.Color]::White)
+      $gfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+      $gfx.DrawImage($img, 0, 0, $nw, $nh)
+      $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, $qual)
+      $bmp.Save($outMs, $codec, $ep)
+      if ($outMs.Length -gt 0 -and $outMs.Length -le $maxBytes) {
+        [System.IO.File]::WriteAllBytes($dstPath, $outMs.ToArray())
+        $saved = $true
+        break
+      }
+    } finally {
+      $outMs.Dispose(); $ep.Dispose(); $gfx.Dispose(); $bmp.Dispose()
+    }
+  }
+} finally {
+  $img.Dispose(); $ms.Dispose()
+}
+if (-not $saved) { exit 2 }
+`.trim();
+  try {
+    await execFileAsync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          CATLINK_TH_SRC: srcPath,
+          CATLINK_TH_DST: outPath,
+          CATLINK_TH_MAX: String(MAX_CHAT_THUMB_BYTES),
+        },
+      }
+    );
+    const buf = await fs.readFile(outPath);
+    if (buf.length > 0 && buf.length <= MAX_CHAT_THUMB_BYTES) {
+      return { buf, mime: "image/jpeg" };
+    }
+  } catch {
+    return null;
+  } finally {
+    await fs.unlink(outPath).catch(() => {});
+  }
+  return null;
+}
 import { extractPureDataBundle } from "../pure-data-bundle.mjs";
 import {
   CORE_REMOTE_MAX_ATTACHMENTS,
@@ -512,6 +647,47 @@ export class CatLinkMediaStore {
     });
     this.#thumbWriteQueues.set(fileId, cleanup);
     return await runTask;
+  }
+
+  /**
+   * Best-effort server-side thumbnail generator for AI/owner-outbound images so 5G/mobile clients
+   * can load light `chat-thumbs` (`?variant=thumb`) immediately without fetching multi-MB originals.
+   */
+  async generateChatThumbFromFile(fileId, filePath, rawMime) {
+    const cleanMime = String(rawMime ?? "").split(";")[0].trim().toLowerCase();
+    const normMime = cleanMime === "image/jpg" ? "image/jpeg" : cleanMime;
+    if (!AUTO_THUMB_IMAGE_MIMES.has(normMime)) return null;
+    if (!filePath || !fsSync.existsSync(filePath)) return null;
+
+    let stat;
+    try {
+      stat = await fs.stat(filePath);
+    } catch {
+      return null;
+    }
+    if (!stat.isFile() || stat.size <= 0 || stat.size > AUTO_THUMB_MAX_SOURCE_BYTES) return null;
+
+    // Small already-valid JPEG/PNG/WebP images can be stored directly without spawning an external encoder
+    if (stat.size <= AUTO_THUMB_DIRECT_MAX_BYTES && AUTO_THUMB_DIRECT_MIMES.has(normMime)) {
+      try {
+        const rawBuf = await fs.readFile(filePath);
+        return await this.storeChatThumb(fileId, rawBuf, normMime);
+      } catch {
+        // Fall through to re-encode if magic header/mime mismatched
+      }
+    }
+
+    const tmpDir = os.tmpdir();
+    const ffmpegBin = resolveThumbFfmpeg(this.#bundleWorkDir);
+    let rendered = null;
+    if (ffmpegBin) {
+      rendered = await renderChatThumbWithFfmpeg(filePath, ffmpegBin, tmpDir).catch(() => null);
+    }
+    if (!rendered && process.platform === "win32") {
+      rendered = await renderChatThumbWithWindowsDotNet(filePath, tmpDir).catch(() => null);
+    }
+    if (!rendered) return null;
+    return await this.storeChatThumb(fileId, rendered.buf, rendered.mime);
   }
 
   async commitStoredFile({

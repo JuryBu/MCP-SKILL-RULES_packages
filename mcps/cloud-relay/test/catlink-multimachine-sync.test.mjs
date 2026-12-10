@@ -4420,7 +4420,7 @@ test("v1.10.5 HTTP & LAN Pinned-TLS keepAliveTimeout=65s prevents premature 5s F
       req.end();
     });
     assert.equal(httpProbe.status, 200);
-    assert.equal(httpProbe.body.bridge_version, "1.10.5");
+    assert.equal(httpProbe.body.bridge_version, "1.10.6");
     assert.match(String(httpProbe.headers["keep-alive"] || ""), /\btimeout=65\b/, "Local HTTP server must set keepAliveTimeout=65s");
 
     // 2. Verify LAN Pinned-TLS HTTPS server advertises Keep-Alive: timeout=65
@@ -4446,10 +4446,178 @@ test("v1.10.5 HTTP & LAN Pinned-TLS keepAliveTimeout=65s prevents premature 5s F
       req.end();
     });
     assert.equal(httpsProbe.status, 200);
-    assert.equal(httpsProbe.body.bridge_version, "1.10.5");
+    assert.equal(httpsProbe.body.bridge_version, "1.10.6");
     assert.match(String(httpsProbe.headers["keep-alive"] || ""), /\btimeout=65\b/, "LAN HTTPS server must set keepAliveTimeout=65s");
   } finally {
     await bridge.close().catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v1.10.6 RangeSync backfill skips bogus stage-2 MACHINE_RECEIVED & owner-outbound auto-generates chat-thumbs with has_thumb=true", async (t) => {
+  const binPath = findRelayServerBinary();
+  if (!binPath) {
+    t.skip("cat-relay-server binary not found");
+    return;
+  }
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v1106-thumb-stage2-"));
+  const cloudNode = await startRelayServerNode(binPath, dir, "v1106-cloud-1", 100);
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: cloudNode.nodeId,
+        state: "ACTIVE",
+        priority: 100,
+        endpoints: [{ host: "127.0.0.1", port: cloudNode.port }],
+        cert_sha256: cloudNode.certSha256,
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  const devRing = new RelayRingStore({ dbPath: path.join(dir, "dev.sqlite") });
+  const devPool = new CloudRelayPool({
+    peerId: "P_dev_v1106",
+    machineId: "development",
+    role: "machine",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: devRing,
+    initialManifest: manifest,
+    subscribedEntities: [CATLINK_OWNER_ENTITY],
+  });
+  const stagedDir = path.join(dir, "staged");
+  await fs.mkdir(stagedDir, { recursive: true });
+  const gw = new LocalAppGateway({
+    pool: devPool,
+    authToken: AUTH_TOKEN,
+    internalToken: INTERNAL_TOKEN,
+    host: "127.0.0.1",
+    port: 0,
+    bundleWorkDir: dir,
+    ownerSyncEntity: CATLINK_OWNER_ENTITY,
+    allowedStagedRoots: [stagedDir],
+  });
+
+  const trainRing = new RelayRingStore({ dbPath: path.join(dir, "train.sqlite") });
+  const trainPool = new CloudRelayPool({
+    peerId: "P_train_v1106",
+    machineId: "training",
+    role: "machine",
+    clusterSecret: CLUSTER_SECRET,
+    ringStore: trainRing,
+    initialManifest: manifest,
+    subscribedEntities: [CATLINK_OWNER_ENTITY],
+  });
+
+  try {
+    await devPool.start();
+    await waitFor(() => devPool.getAuthenticatedNodeIds().length === 1, { timeoutMs: 6000, label: "devPool auth" });
+    await gw.start();
+
+    // 1. Seed a backfilled historical owner message (created 2 days ago, msg_in_bf_ prefix) AND a fresh live message
+    const oldTs = Date.now() - 48 * 60 * 60 * 1000;
+    const backfillStored = devPool.storeLocalMessage({
+      targetEntity: CATLINK_OWNER_ENTITY,
+      logicalEntity: "conv:development:antigravity:hist-conv-1",
+      originKind: ORIGIN_KINDS.HUMAN_OWNER,
+      msgId: "msg_in_bf_deadbeef00112233445566778899",
+      dedupeKey: "hist-bf-1",
+      createdAtMs: oldTs,
+      payload: {
+        op: "message",
+        source: "P_dev_v1106",
+        recipients: ["conv:development:antigravity:hist-conv-1"],
+        body: "Historical message from 48 hours ago",
+        meta: { conversation_entity: "conv:development:antigravity:hist-conv-1" },
+      },
+    });
+    assert.equal(backfillStored.inserted, true);
+
+    // Push backfilled message up to cloud via RangeSync
+    await devPool.triggerRangeSyncAll();
+
+    // Also push a fresh real-time owner message (created just now)
+    const freshAck = await devPool.sendMessage({
+      targetEntity: CATLINK_OWNER_ENTITY,
+      logicalEntity: "conv:development:antigravity:hist-conv-1",
+      originKind: ORIGIN_KINDS.AGENT_PEER,
+      dedupeKey: "fresh-live-1",
+      payload: {
+        op: "owner_outbound",
+        source: "antigravity/desktop/hist-conv-1",
+        recipients: [CATLINK_OWNER_ENTITY],
+        body: "Fresh real-time reply",
+        meta: { conversation_entity: "conv:development:antigravity:hist-conv-1" },
+      },
+    });
+
+    // Bring training peer online -> RangeSync pulls both messages
+    await trainPool.start();
+    await waitFor(() => trainPool.getAuthenticatedNodeIds().length === 1, { timeoutMs: 6000, label: "trainPool auth" });
+    await trainPool.triggerRangeSyncAll();
+    await waitFor(() => Boolean(trainRing.getEnvelope(backfillStored.msg_id) && trainRing.getEnvelope(freshAck.msg_id)), {
+      timeoutMs: 5000,
+      label: "training peer synced both messages",
+    });
+
+    // Assert: backfilled historical msg MUST have ZERO stage-2 state_tracks from training peer,
+    // while fresh live message DOES receive stage-2 MACHINE_RECEIVED!
+    const bfStates = trainRing.getStatesForMessage(backfillStored.msg_id);
+    assert.equal(bfStates.length, 0, "Backfilled/historical P_owner message must NOT trigger bogus stage-2 state track");
+    const freshStates = trainRing.getStatesForMessage(freshAck.msg_id);
+    assert.ok(
+      freshStates.some((s) => s.stage === 2 && s.reporter_peer === "P_train_v1106"),
+      "Fresh real-time message should still emit stage-2 MACHINE_RECEIVED"
+    );
+
+    // 2. Test /internal/owner-outbound with a real small PNG image -> must auto-create chat-thumb & set has_thumb=true!
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64"
+    );
+    const pngPath = path.join(stagedDir, "ai-sample.png");
+    await fs.writeFile(pngPath, tinyPng);
+    const pngSha = crypto.createHash("sha256").update(tinyPng).digest("hex");
+
+    const outRes = await fetch(`${gw.baseUrl}/internal/owner-outbound`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${INTERNAL_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message_id: "core-msg-thumb-1",
+        delivery_id: "core-del-thumb-1",
+        text: "AI generated illustration attached",
+        target_surface: "private",
+        source: { machine_id: "development", host: "antigravity", surface: "desktop", conversation_id: "conv-thumb-1" },
+        attachments: [{ staged_path: pngPath, name: "ai-sample.png", mime_type: "image/png", bytes: tinyPng.length, sha256: pngSha }],
+      }),
+    });
+    assert.equal(outRes.status, 200);
+
+    const msgsRes = await (
+      await fetch(`${gw.baseUrl}/api/v1/messages?target_entity=conv:development:antigravity:conv-thumb-1&latest=1&limit=10`, {
+        headers: { Authorization: `Bearer ${AUTH_TOKEN}` },
+      })
+    ).json();
+    assert.equal(msgsRes.ok, true);
+    assert.equal(msgsRes.data.messages.length, 1);
+    const att = msgsRes.data.messages[0].meta.attachments[0];
+    assert.equal(att.has_thumb, true, "AI owner-outbound image must carry has_thumb=true");
+
+    const thumbHttp = await fetch(`${gw.baseUrl}/api/v1/files/${att.file_id}?variant=thumb`, {
+      headers: { Authorization: `Bearer ${AUTH_TOKEN}` },
+    });
+    assert.equal(thumbHttp.status, 200, "Auto-generated chat-thumb must be immediately downloadable via ?variant=thumb");
+    const thumbBytes = Buffer.from(await thumbHttp.arrayBuffer());
+    assert.ok(thumbBytes.length > 0 && thumbBytes.length <= 128 * 1024);
+  } finally {
+    await gw.close().catch(() => {});
+    await trainPool.close({ closeRingStore: true }).catch(() => {});
+    await devPool.close({ closeRingStore: true }).catch(() => {});
+    await cloudNode.close().catch(() => {});
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });

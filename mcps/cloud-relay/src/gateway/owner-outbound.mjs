@@ -141,6 +141,13 @@ export class CatLinkOwnerOutboundBridge {
           this.#mediaStore.pinUpload(stored.file_id);
           const storedRecord = this.#mediaStore.getUploadedFile(stored.file_id);
           stagedFilesForBundle.push({ name: stored.name, filePath: storedRecord.filePath });
+          let hasThumb = Boolean(this.#mediaStore.getChatThumb(stored.file_id));
+          if (!hasThumb && typeof this.#mediaStore.generateChatThumbFromFile === "function") {
+            const generated = await this.#mediaStore
+              .generateChatThumbFromFile(stored.file_id, storedRecord.filePath, stored.mime_type)
+              .catch(() => null);
+            if (generated) hasThumb = true;
+          }
           safeAttachmentsMeta.push({
             file_id: stored.file_id,
             name: stored.name,
@@ -151,6 +158,7 @@ export class CatLinkOwnerOutboundBridge {
             source_machine: this.#pool.machineId,
             source_peer: this.#pool.peerId,
             created_at_ms: stored.created_at_ms ?? receivedAtMs,
+            ...(hasThumb ? { has_thumb: true } : {}),
           });
         }
       }

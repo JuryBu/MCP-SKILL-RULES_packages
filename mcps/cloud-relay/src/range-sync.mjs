@@ -148,7 +148,7 @@ export async function runRangeSync({
       const stored = ringStore.putEnvelope(env, nowMs, { logicalEntity: inspected.logicalEntity });
       if (stored.inserted) {
         fetchedEnvelopes += 1;
-        if (onEnvelopeFetched) await onEnvelopeFetched(env, stored);
+        if (onEnvelopeFetched) await onEnvelopeFetched(env, { ...stored, fromRangeSync: true });
       }
     }
     if (ignoredBatch.length > 0) {
@@ -231,7 +231,7 @@ export async function runRangeSync({
           const stored = ringStore.putEnvelope(env, nowMs, { logicalEntity: inspected.logicalEntity });
           if (stored.inserted) {
             fetchedEnvelopes += 1;
-            if (onEnvelopeFetched) await onEnvelopeFetched(env, stored);
+            if (onEnvelopeFetched) await onEnvelopeFetched(env, { ...stored, fromRangeSync: true });
           }
         }
         if (ignoredBatch.length > 0) {

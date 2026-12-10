@@ -941,12 +941,20 @@ export class CloudRelayPool extends EventEmitter {
     }
 
     // Automatically emit stage 2 MACHINE_RECEIVED state track for envelopes from other peers
-    // (skip internal peer-sync / transfer-tombstone control channels to avoid ghost state noise).
+    // (skip internal peer-sync / transfer-tombstone control channels, explicit backfill envelopes,
+    // and historical P_owner messages fetched via RangeSync >5min after creation to avoid bogus multi-hour stage-2 deltas).
+    const isBackfillOrLegacyOwnerHistory =
+      Boolean(envelope.backfill) ||
+      /^(?:msg_in_bf_|msg_out_bf_|msg_tr_bf_)/.test(String(envelope.msg_id ?? "")) ||
+      (Boolean(preStored?.fromRangeSync) &&
+        envelope.target_entity === "P_owner" &&
+        Date.now() - Number(envelope.created_at_ms ?? 0) > 5 * 60 * 1000);
     if (
       envelope.from_peer !== this.#peerId &&
       conn.isAuthenticated &&
       logicalEntity !== TRANSFER_TOMBSTONE_ENTITY_ID &&
-      envelope.target_entity !== CATLINK_PEER_SYNC_ENTITY
+      envelope.target_entity !== CATLINK_PEER_SYNC_ENTITY &&
+      !isBackfillOrLegacyOwnerHistory
     ) {
       const receivedState = {
         msg_id: envelope.msg_id,
