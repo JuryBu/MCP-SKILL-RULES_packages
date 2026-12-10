@@ -37,7 +37,7 @@ description: >-
 | 维度 | 原生 `invoke_subagent` | 原生 `swarm` |
 |---|---|---|
 | **模型与思考档** | 枚举 `inherit/flash_lite/flash/pro`；传 `Model="inherit"` 继承主线高思考档 | Worker 可指定 `gemini-4-carbon-high` / `gemini-4-neon-xhigh` / `gemini-4-hydrogen-xhigh`（`action="models", all=true` 查配额）；注：主对话 `action="model"` 跨轮不持久，保留桌面手选不来回切模 |
-| **可用工具箱** | `self` 继承读写+MCP（`call_mcp_tool`）；`research` 只读+MCP；`browser` 专职内置可视化交互（须给精确终止条件） | Worker **默认无 MCP**，仅内置 `read_file`/`write_file`/`edit_file`/`run_command` 与看板 `read_board`/`post_message`/`swarm_wait` |
+| **可用工具箱** | `self` 继承读写+MCP（`call_mcp_tool`）；`research` 只读+MCP；`browser` 专职内置可视化交互（须给精确终止条件） | Worker **默认无 MCP**，仅内置 `read_file`/`write_file`/`edit_file`/`run_command` 与看板 `read_board`/`post_message`/`swarm_wait`（**Windows 下每次 `run_command` 泄漏 `+2` DWM 句柄，派无 MCP 蜂群务必要求优先 `read_file`、多命令合并单脚本；高频密集命令批改派带 MCP 的 `invoke_subagent(TypeName="self"\|"research")` 走 `sandbox_exec`**） |
 | **巡检与回收** | `manage_subagents(Action="list")` + 查 `brain/<subId>/.system_generated/logs/transcript.jsonl`；用完 `kill` | 同上 + `read_board(since=...)`；核验完 `swarm(action="kill", name=...)` |
 
 - **生图子代理（Nano Banana）**：`invoke_subagent(TypeName="image-generator", Role=..., Prompt=...)`，精确文字加引号、参考图写本地路径，原尺寸直存 `brain/<id>/`。
@@ -55,7 +55,7 @@ description: >-
 
 | 状态 / 错误 | 真实含义与处置 |
 |---|---|
-| `admission_timeout` | 命令未启动，内存/并发排队超时；查 `blockedBy` 按 `retryAfterMs` 最多重试 1 次，仍受阻则拆小或改后台，不绕 `run_command` 跑重命令 |
+| `admission_timeout` | 命令未启动，内存/并发排队超时；查 `blockedBy` 按 `retryAfterMs` 最多重试 1 次，仍受阻则拆小或改后台，不绕 `run_command` 跑重命令（仅内存极度稀缺防卡死重要进度时作受控 fallback） |
 | `execution_timeout` / `caller_deadline_exceeded` / `broker_backend_timeout` | 命令可能已执行；先核副作用、产物与进程清理，再调高 `timeout`、拆小或改 `sandbox_launch`，不盲重发 |
 | 宿主 `timed out after 3m0s` | 反重力 `call_mcp_tool` 默认 **`180s`** 同步 RPC 硬上限（传 `timeout=0` 仍会被掐断）；查清无残留后改用 `sandbox_launch` |
 | `commandStarted=false` | 路径或参数越界等调用侧问题，修正后重试，不绕 Sandbox |
@@ -64,6 +64,7 @@ description: >-
 - **内存与数值库**：`sandbox_exec` 的 `code` 与 `command` 互斥、`language="node"` 为 ESM；默认 `maxMemoryMB=256`，编译/浏览器/科学计算/`git fetch`/`push` 调至 `1024～4096`；Windows Job Object 跑 `numpy/scipy/sklearn/torch` 设 `OPENBLAS_NUM_THREADS=1`、`OMP_NUM_THREADS=1` 防虚拟地址提交触发 `💀 memory`。
 - **`smart_search`**：必传 `searchPath`；`exact`（`<0.5s` 首选）｜`fuzzy`｜`smart`（语义，`background=true`）。
 - **`sandbox_codex` / `sandbox_council` / `sandbox_agent`**：`sandbox_codex` 仅主代理可调（`background=true` + `action="check"` + `waitSeconds=45`）；`sandbox_council` 只议不改，托管产物清前先 `gcMode="dryRun"`；`sandbox_agent` 必传 `callerHost="antigravity"` + `callerConversationId`。
+- **Windows `run_command` 泄漏 DWM 句柄护栏（`antigravity-cli#1188` 实证）**：Windows 下 Antigravity 2.0 每次调内置 `run_command`（含 Turbo 模式）均经 `CreateDesktopW` 新建一次性临时桌面 `WinSta0\exebox-*`，导致 `dwm.exe` 永久泄漏 `+2` 个 `Composition` 句柄直至重启 DWM（本机实测 `4,969` 次精准泄漏 `+9,938` 句柄、拖窗口发粘；`sandbox_exec` 实测 `0` 泄漏）。**明确红线：`run_command` 仅在必须 fallback 或本机内存极度稀缺、防止被 `sandbox` 阻塞死重要进度时才用**；主代理与带 MCP 子代理默认严走 `sandbox`；派发无 MCP `swarm`/`Hydrogen` 时在简报中提醒优先用 `read_file` 等非 shell 工具、多步命令合并为单条脚本一次执行，高频密集命令批直接交带 MCP 的 `self`/`research` 子代理。排障备忘：跑完超大波蜂群后若遇拖窗口发粘且 `dwm.exe` 句柄飙升，重启 `dwm.exe` 即可清零，免误查显卡驱动。
 
 ---
 
