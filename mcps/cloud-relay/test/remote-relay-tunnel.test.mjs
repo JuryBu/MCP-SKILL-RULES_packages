@@ -9,6 +9,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import {
   CATLINK_OWNER_ENTITY,
@@ -18,7 +19,9 @@ import {
   RemoteTunnelClient,
   RemoteTunnelHost,
   connectRemoteRelay,
+  generateSelfSignedCert,
 } from "../src/index.mjs";
+import { FLAG_PING, FLAG_PONG, encodeRelayFrame } from "../src/remote-tunnel.mjs";
 import { signClusterManifest } from "../src/crypto.mjs";
 
 const TICKET_SECRET = "stage4-remote-relay-demo-secret-32-bytes-0001";
@@ -485,5 +488,331 @@ test("Stage 4 Control-Plane Integration: CatLinkRemoteControl spawns isolated re
     await new Promise((r) => customApolloTcp.close(r));
     await relay.close();
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v1.10.7 Backpressure destroy deadlock regression on BOTH RemoteTunnelClient & RemoteTunnelHost (real cat-remote-relay)", async (t) => {
+  const binPath = findRemoteRelayBinary();
+  if (!binPath) {
+    t.skip("cat-remote-relay binary not built yet");
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catlink-v1107-bp-"));
+  const relay = await spawnRemoteRelay(binPath, { workDir: path.join(tmpDir, "relay"), secret: TICKET_SECRET });
+
+  // Target server A (tests Client-side backpressure: floods downstream toward RemoteTunnelClient)
+  const floodChunk = Buffer.alloc(32 * 1024, 0x41);
+  let stopClientFlood = false;
+  const clientFloodServer = net.createServer((sock) => {
+    sock.on("error", () => {});
+    let buf = "";
+    let flooding = false;
+    let sent = 0;
+    const pump = () => {
+      let burst = 0;
+      while (flooding && !stopClientFlood && !sock.destroyed && sent < 240 && burst < 8) {
+        sent += 1;
+        burst += 1;
+        if (!sock.write(floodChunk)) {
+          sock.once("drain", pump);
+          return;
+        }
+      }
+      if (flooding && !stopClientFlood && !sock.destroyed && sent < 240) {
+        setImmediate(pump);
+      }
+    };
+    sock.on("data", (d) => {
+      buf += d.toString("utf8");
+      if (!flooding && buf.includes("FLOOD")) {
+        flooding = true;
+        pump();
+      } else if (buf.includes("PROBE")) {
+        sock.end("CLIENT_RECOVERED_OK");
+      }
+    });
+    sock.once("close", () => { flooding = false; });
+  });
+
+  // Target server B (tests Host-side backpressure: pauses first accepted socket so RemoteTunnelHost stalls writing to it)
+  let hostConnCount = 0;
+  let stalledHostTargetSock = null;
+  const hostFloodServer = net.createServer((sock) => {
+    sock.on("error", () => {});
+    hostConnCount += 1;
+    if (hostConnCount === 1) {
+      sock.pause(); // Refuse to read so OS recv window fills -> RemoteTunnelHost localSock.write() returns false!
+      stalledHostTargetSock = sock;
+      return;
+    }
+    sock.on("data", (d) => {
+      if (d.toString("utf8").includes("PROBE")) {
+        sock.end("HOST_RECOVERED_OK");
+      }
+    });
+  });
+
+  await new Promise((r) => clientFloodServer.listen(0, "127.0.0.1", r));
+  await new Promise((r) => hostFloodServer.listen(0, "127.0.0.1", r));
+  const clientFloodPort = clientFloodServer.address().port;
+  const hostFloodPort = hostFloodServer.address().port;
+
+  let hostTunnel = null;
+  let clientTunnel = null;
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const sid = "rsess_v1107_bp_deadlock_01";
+    const hostTicket = signTicket(TICKET_SECRET, { sid, role: "host", iat: nowSec - 2, exp: nowSec + 60, cap_kbps: 200_000 });
+    const clientTicket = signTicket(TICKET_SECRET, { sid, role: "client", iat: nowSec - 2, exp: nowSec + 60, cap_kbps: 200_000 });
+
+    hostTunnel = new RemoteTunnelHost({
+      host: "127.0.0.1",
+      port: relay.port,
+      sni: "catremote-v1.internal",
+      certSha256: relay.certSha256,
+      ticket: hostTicket,
+      allowedTcpPorts: [clientFloodPort, hostFloodPort],
+      allowedUdpPorts: [],
+    });
+    clientTunnel = new RemoteTunnelClient({
+      host: "127.0.0.1",
+      port: relay.port,
+      sni: "catremote-v1.internal",
+      certSha256: relay.certSha256,
+      ticket: clientTicket,
+      tcpMappings: [
+        { localPort: 0, targetPort: clientFloodPort },
+        { localPort: 0, targetPort: hostFloodPort },
+      ],
+      udpMappings: [],
+    });
+
+    const [, clientStart] = await Promise.all([hostTunnel.start(), clientTunnel.start()]);
+
+    const waitFor = async (cond, timeoutMs, label) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (cond()) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error(`Timed out waiting for: ${label}`);
+    };
+
+    // --- Direction A: Client-side backpressure + destroy WITHOUT drain (exact RedMagic ADB logcat/dumpsys repro) ---
+    const c1 = net.connect({ host: "127.0.0.1", port: clientStart.boundTcp[clientFloodPort] });
+    c1.on("error", () => {});
+    await new Promise((r) => c1.once("connect", r));
+    c1.pause(); // Stop consuming so RemoteTunnelClient's local sock.write() hits backpressure!
+    c1.write("FLOOD\n");
+
+    await waitFor(
+      () => clientTunnel.pausedStreamCount >= 1 && clientTunnel.isRelayPaused === true,
+      5_000,
+      "RemoteTunnelClient to enter backpressure pause"
+    );
+    stopClientFlood = true;
+
+    // Abruptly destroy local ADB socket WITHOUT ever calling c1.resume() -> drain NEVER fires!
+    c1.destroy();
+
+    await waitFor(
+      () => clientTunnel.pausedStreamCount === 0 && clientTunnel.isRelayPaused === false,
+      2_000,
+      "RemoteTunnelClient to auto-resume relay socket after paused stream destroyed"
+    );
+
+    // Brand-new TCP connection (like fresh `adb connect`) over the SAME tunnel MUST succeed immediately!
+    const clientProbe = await new Promise((resolve, reject) => {
+      const s = net.connect({ host: "127.0.0.1", port: clientStart.boundTcp[clientFloodPort] }, () => s.write("PROBE"));
+      const timer = setTimeout(() => { s.destroy(); reject(new Error("Client post-destroy probe deadlocked!")); }, 5_000);
+      let out = "";
+      s.on("data", (d) => { out += d.toString("utf8"); });
+      s.once("end", () => { clearTimeout(timer); resolve(out); });
+      s.once("error", (e) => { clearTimeout(timer); reject(e); });
+    });
+    assert.equal(clientProbe, "CLIENT_RECOVERED_OK");
+    const rttAfterClientBp = await clientTunnel.ping(2_000);
+    assert.ok(Number.isFinite(rttAfterClientBp) && rttAfterClientBp < 1_000);
+
+    // --- Direction B: Host-side symmetric backpressure + destroy WITHOUT drain ---
+    const h1 = net.connect({ host: "127.0.0.1", port: clientStart.boundTcp[hostFloodPort] });
+    h1.on("error", () => {});
+    await new Promise((r) => h1.once("connect", r));
+    let pumpingHost = true;
+    let hostSent = 0;
+    const pumpHost = () => {
+      let burst = 0;
+      while (pumpingHost && !h1.destroyed && hostTunnel.pausedStreamCount === 0 && hostSent < 240 && burst < 8) {
+        hostSent += 1;
+        burst += 1;
+        if (!h1.write(floodChunk)) {
+          h1.once("drain", pumpHost);
+          return;
+        }
+      }
+      if (pumpingHost && !h1.destroyed && hostTunnel.pausedStreamCount === 0 && hostSent < 240) {
+        setImmediate(pumpHost);
+      }
+    };
+    pumpHost();
+
+    await waitFor(
+      () => hostTunnel.pausedStreamCount >= 1 && hostTunnel.isRelayPaused === true,
+      5_000,
+      "RemoteTunnelHost to enter backpressure pause"
+    );
+    pumpingHost = false;
+
+    // Destroy paused target server socket WITHOUT draining, then close client side
+    stalledHostTargetSock?.destroy();
+    h1.destroy();
+
+    await waitFor(
+      () => hostTunnel.pausedStreamCount === 0 && hostTunnel.isRelayPaused === false,
+      2_000,
+      "RemoteTunnelHost to auto-resume relay socket after paused target socket destroyed"
+    );
+
+    const hostProbe = await new Promise((resolve, reject) => {
+      const s = net.connect({ host: "127.0.0.1", port: clientStart.boundTcp[hostFloodPort] }, () => s.write("PROBE"));
+      const timer = setTimeout(() => { s.destroy(); reject(new Error("Host post-destroy probe deadlocked!")); }, 5_000);
+      let out = "";
+      s.on("data", (d) => { out += d.toString("utf8"); });
+      s.once("end", () => { clearTimeout(timer); resolve(out); });
+      s.once("error", (e) => { clearTimeout(timer); reject(e); });
+    });
+    assert.equal(hostProbe, "HOST_RECOVERED_OK");
+  } finally {
+    stalledHostTargetSock?.destroy();
+    clientTunnel?.close();
+    hostTunnel?.close();
+    await new Promise((r) => clientFloodServer.close(r));
+    await new Promise((r) => hostFloodServer.close(r));
+    await relay.close();
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v1.10.7 Inbound watchdog closes silently stalled relay instead of lingering as zombie active, while staying alive on healthy PONG", async () => {
+  const certPair = generateSelfSignedCert({ commonName: "catremote-v1.internal" });
+  const certSha256 = crypto
+    .createHash("sha256")
+    .update(new crypto.X509Certificate(certPair.certPem).raw)
+    .digest("hex");
+
+  const startMockRelay = async ({ echoPong }) => {
+    const sockets = new Set();
+    const srv = tls.createServer({ key: certPair.keyPem, cert: certPair.certPem, minVersion: "TLSv1.3" }, (sock) => {
+      sockets.add(sock);
+      sock.once("close", () => sockets.delete(sock));
+      sock.on("error", () => {});
+      let hsBuf = Buffer.alloc(0);
+      let handshaked = false;
+      let frameBuf = Buffer.alloc(0);
+      sock.on("data", (chunk) => {
+        if (!handshaked) {
+          hsBuf = Buffer.concat([hsBuf, chunk]);
+          if (hsBuf.length < 10) return;
+          const bodyLen = hsBuf.readUInt32BE(6);
+          if (hsBuf.length < 10 + bodyLen) return;
+          handshaked = true;
+          const reply = Buffer.from(JSON.stringify({ ok: true, paired: true, session_id: "wd_mock" }), "utf8");
+          const lenBuf = Buffer.allocUnsafe(4);
+          lenBuf.writeUInt32BE(reply.length, 0);
+          sock.write(Buffer.concat([lenBuf, reply]));
+          const rem = hsBuf.subarray(10 + bodyLen);
+          if (rem.length > 0) frameBuf = Buffer.concat([frameBuf, rem]);
+        } else if (echoPong) {
+          frameBuf = Buffer.concat([frameBuf, chunk]);
+        }
+        if (handshaked && echoPong) {
+          while (frameBuf.length >= 5) {
+            const flags = frameBuf[0];
+            const len = frameBuf.readUInt32BE(1);
+            if (frameBuf.length < 5 + len) break;
+            const payload = frameBuf.subarray(5, 5 + len);
+            frameBuf = frameBuf.subarray(5 + len);
+            if (flags === FLAG_PING) {
+              sock.write(encodeRelayFrame(FLAG_PONG, payload));
+            }
+          }
+        }
+      });
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    return {
+      port: srv.address().port,
+      close: async () => {
+        for (const s of sockets) { try { s.destroy(); } catch {} }
+        await new Promise((r) => srv.close(r));
+      },
+    };
+  };
+
+  const silentRelay = await startMockRelay({ echoPong: false });
+  const healthyRelay = await startMockRelay({ echoPong: true });
+  let silentClient = null;
+  let silentHost = null;
+  let healthyClient = null;
+  try {
+    // 1. Silent relay -> BOTH Client and Host must fire inbound_timeout and close cleanly (< 2s)
+    silentClient = new RemoteTunnelClient({
+      host: "127.0.0.1",
+      port: silentRelay.port,
+      sni: "catremote-v1.internal",
+      certSha256,
+      ticket: "mock_ticket_client",
+      keepalivePingMs: 120,
+      inboundTimeoutMs: 420,
+    });
+    silentHost = new RemoteTunnelHost({
+      host: "127.0.0.1",
+      port: silentRelay.port,
+      sni: "catremote-v1.internal",
+      certSha256,
+      ticket: "mock_ticket_host",
+      keepalivePingMs: 120,
+      inboundTimeoutMs: 420,
+    });
+
+    const clientTimeoutEvt = new Promise((resolve) => silentClient.once("inbound_timeout", resolve));
+    const clientCloseEvt = new Promise((resolve) => silentClient.once("close", resolve));
+    const hostTimeoutEvt = new Promise((resolve) => silentHost.once("inbound_timeout", resolve));
+    const hostCloseEvt = new Promise((resolve) => silentHost.once("close", resolve));
+
+    await Promise.all([silentClient.start(), silentHost.start()]);
+
+    const [cInfo, , hInfo] = await Promise.race([
+      Promise.all([clientTimeoutEvt, clientCloseEvt, hostTimeoutEvt, hostCloseEvt]),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Inbound watchdog failed to close silent tunnel")), 2_500)),
+    ]);
+    assert.ok(cInfo.idleMs >= 400 && cInfo.timeoutMs === 420);
+    assert.ok(hInfo.idleMs >= 400 && hInfo.timeoutMs === 420);
+    assert.equal(silentClient.isClosed, true);
+    assert.equal(silentHost.isClosed, true);
+
+    // 2. Healthy relay echoing PONG -> Client stays alive across > 2.3x inboundTimeoutMs with 0 timeouts!
+    healthyClient = new RemoteTunnelClient({
+      host: "127.0.0.1",
+      port: healthyRelay.port,
+      sni: "catremote-v1.internal",
+      certSha256,
+      ticket: "mock_ticket_healthy",
+      keepalivePingMs: 120,
+      inboundTimeoutMs: 420,
+    });
+    let falseTimeouts = 0;
+    healthyClient.on("inbound_timeout", () => { falseTimeouts += 1; });
+    await healthyClient.start();
+    await new Promise((r) => setTimeout(r, 980));
+    assert.equal(falseTimeouts, 0);
+    assert.equal(healthyClient.isClosed, false);
+  } finally {
+    silentClient?.close();
+    silentHost?.close();
+    healthyClient?.close();
+    await silentRelay.close();
+    await healthyRelay.close();
   }
 });

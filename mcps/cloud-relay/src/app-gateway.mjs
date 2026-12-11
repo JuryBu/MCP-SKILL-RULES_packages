@@ -753,7 +753,7 @@ export class LocalAppGateway {
           ok: true,
           service: "cloud-relay-app-gateway",
           version: "1.7",
-          bridge_version: "1.10.6",
+          bridge_version: "1.10.7",
           peer_id: this.#pool.peerId,
           machine_id: this.#pool.machineId,
           epoch: this.#pool.epoch,

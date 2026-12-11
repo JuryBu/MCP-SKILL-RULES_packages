@@ -33,6 +33,7 @@ const SENDER_MAX_VIDEO_FRAMES = 64;
 const SENDER_MAX_VIDEO_BYTES = 256 * 1024;
 const SENDER_MAX_HIGH_FRAMES = 256;
 const KEEPALIVE_PING_MS = 25_000;
+const DEFAULT_INBOUND_TIMEOUT_MS = 60_000;
 const UDP_IDLE_REAP_MS = 15 * 60 * 1000; // 15m (never kills silent audio streams during pauses)
 
 function filterValidPorts(ports) {
@@ -194,13 +195,17 @@ class DualPrioritySender {
     return this.#droppedVideoCount;
   }
 
+  get isBackpressured() {
+    return this.#backpressured;
+  }
+
   #setBackpressure(active) {
     if (this.#backpressured === active) return;
     this.#backpressured = active;
     try { this.#onBackpressureChange?.(active); } catch {}
   }
 
-  enqueue(flags, encodedFrameBuf) {
+  enqueue(flags, encodedFrameBuf, dropStreamId = null) {
     if (this.#closed || !this.#socket || this.#socket.destroyed) return false;
     if (flags === FLAG_VIDEO_DROPPABLE) {
       // If socket write buffer is already saturated and video queue is backing up, evict oldest stale video frame
@@ -216,13 +221,33 @@ class DualPrioritySender {
       this.#videoQueue.push(encodedFrameBuf);
       this.#videoBytes += len;
     } else {
-      this.#highQueue.push(encodedFrameBuf);
+      this.#highQueue.push({ buf: encodedFrameBuf, dropStreamId });
       if (this.#highQueue.length >= SENDER_MAX_HIGH_FRAMES) {
         this.#setBackpressure(true);
       }
     }
     this.#flush();
     return true;
+  }
+
+  dropStreamData(streamId) {
+    if (this.#closed || streamId == null || this.#highQueue.length === 0) return 0;
+    let dropped = 0;
+    let writeIdx = 0;
+    for (let i = 0; i < this.#highQueue.length; i += 1) {
+      const item = this.#highQueue[i];
+      if (item.dropStreamId === streamId) {
+        dropped += 1;
+      } else {
+        this.#highQueue[writeIdx] = item;
+        writeIdx += 1;
+      }
+    }
+    this.#highQueue.length = writeIdx;
+    if (this.#backpressured && this.#highQueue.length < Math.floor(SENDER_MAX_HIGH_FRAMES / 4)) {
+      this.#setBackpressure(false);
+    }
+    return dropped;
   }
 
   #flush() {
@@ -237,7 +262,7 @@ class DualPrioritySender {
       }
       let nextBuf;
       if (this.#highQueue.length > 0) {
-        nextBuf = this.#highQueue.shift();
+        nextBuf = this.#highQueue.shift().buf;
       } else {
         nextBuf = this.#videoQueue.shift();
         this.#videoBytes = Math.max(0, this.#videoBytes - nextBuf.length);
@@ -444,10 +469,15 @@ export class RemoteTunnelHost extends EventEmitter {
   #sender = null;
   #decoder = new RelayFrameDecoder();
   #tcpStreams = new Map(); // streamId -> net.Socket
+  #pausedStreams = new Map(); // streamId -> { sock, onDrain } (ref-counted backpressure on #socket)
   #closingTcp = new Set(); // half-closed sockets tracked until full close
   #udpSockets = new Map(); // `${targetPort}:${streamId}` -> { sock, targetPort, streamId, lastActiveMs }
   #udpSweepTimer = null;
   #keepaliveTimer = null;
+  #watchdogTimer = null;
+  #keepalivePingMs;
+  #inboundTimeoutMs;
+  #lastInboundAtMs = 0;
   #abortController = new AbortController();
   #closed = false;
 
@@ -464,6 +494,8 @@ export class RemoteTunnelHost extends EventEmitter {
     maxUdpSockets = 32,
     connectTimeoutMs = 8_000,
     pairTimeoutMs = 30_000,
+    keepalivePingMs = KEEPALIVE_PING_MS,
+    inboundTimeoutMs = DEFAULT_INBOUND_TIMEOUT_MS,
   }) {
     super();
     this.#relayOpts = { host, port, sni, certSha256, role: "host", ticket, connectTimeoutMs, pairTimeoutMs };
@@ -472,6 +504,8 @@ export class RemoteTunnelHost extends EventEmitter {
     this.#videoUdpPort = Number(videoUdpPort);
     this.#maxTcpStreams = Math.max(4, Math.min(128, Number(maxTcpStreams) || 32));
     this.#maxUdpSockets = Math.max(4, Math.min(128, Number(maxUdpSockets) || 32));
+    this.#keepalivePingMs = Math.max(100, Number(keepalivePingMs) || KEEPALIVE_PING_MS);
+    this.#inboundTimeoutMs = Number(inboundTimeoutMs) === 0 ? 0 : Math.max(200, Number(inboundTimeoutMs) || DEFAULT_INBOUND_TIMEOUT_MS);
   }
 
   get droppedVideoCount() {
@@ -480,6 +514,38 @@ export class RemoteTunnelHost extends EventEmitter {
 
   get isClosed() {
     return this.#closed;
+  }
+
+  get pausedStreamCount() {
+    return this.#pausedStreams.size;
+  }
+
+  get isRelayPaused() {
+    return Boolean(this.#socket?.isPaused?.());
+  }
+
+  #pauseRelayForStream(streamId, sock) {
+    if (this.#closed || !this.#socket || this.#socket.destroyed) return;
+    if (!sock || sock.destroyed || sock.writableEnded || sock.writableFinished || sock.errored) return;
+    if (this.#tcpStreams.get(streamId) !== sock) return;
+    if (this.#pausedStreams.has(streamId)) return;
+    const onDrain = () => this.#releaseRelayPause(streamId, sock);
+    this.#pausedStreams.set(streamId, { sock, onDrain });
+    sock.once("drain", onDrain);
+    if (this.#pausedStreams.size === 1) {
+      this.#socket.pause();
+    }
+  }
+
+  #releaseRelayPause(streamId, expectedSock = null) {
+    const paused = this.#pausedStreams.get(streamId);
+    if (!paused) return;
+    if (expectedSock && paused.sock !== expectedSock) return;
+    this.#pausedStreams.delete(streamId);
+    try { paused.sock?.off?.("drain", paused.onDrain); } catch {}
+    if (this.#pausedStreams.size === 0 && !this.#closed && this.#socket && !this.#socket.destroyed) {
+      this.#socket.resume();
+    }
   }
 
   async start() {
@@ -525,8 +591,22 @@ export class RemoteTunnelHost extends EventEmitter {
         if (!this.#closed) {
           this.#sender?.enqueue(FLAG_PING, encodeRelayFrame(FLAG_PING, Buffer.from("ka")));
         }
-      }, KEEPALIVE_PING_MS);
+      }, this.#keepalivePingMs);
       this.#keepaliveTimer.unref?.();
+
+      this.#lastInboundAtMs = Date.now();
+      if (this.#inboundTimeoutMs > 0) {
+        const checkMs = Math.max(50, Math.min(10_000, Math.floor(this.#inboundTimeoutMs / 3)));
+        this.#watchdogTimer = setInterval(() => {
+          if (this.#closed) return;
+          const idleMs = Date.now() - this.#lastInboundAtMs;
+          if (idleMs > this.#inboundTimeoutMs) {
+            this.emit("inbound_timeout", { idleMs, timeoutMs: this.#inboundTimeoutMs });
+            this.close();
+          }
+        }, checkMs);
+        this.#watchdogTimer.unref?.();
+      }
 
       if (trailing.length > 0) this.#onRelayData(trailing);
       if (this.#closed) {
@@ -543,11 +623,13 @@ export class RemoteTunnelHost extends EventEmitter {
 
   #sendMux(flags, op, targetPort, streamId, body = null) {
     if (this.#closed || !this.#sender) return false;
-    return this.#sender.enqueue(flags, encodeMuxRelayFrame(flags, op, targetPort, streamId, body));
+    const dropId = op === MUX_OP_TCP_DATA ? streamId : null;
+    return this.#sender.enqueue(flags, encodeMuxRelayFrame(flags, op, targetPort, streamId, body), dropId);
   }
 
   #onRelayData(chunk) {
     if (this.#closed) return;
+    this.#lastInboundAtMs = Date.now();
     let frames;
     try {
       frames = this.#decoder.push(chunk);
@@ -569,14 +651,13 @@ export class RemoteTunnelHost extends EventEmitter {
         const s = this.#tcpStreams.get(mux.streamId);
         if (s && !s.destroyed && mux.body.length > 0) {
           const ok = s.write(mux.body);
-          if (!ok && this.#socket && !this.#socket.destroyed) {
-            this.#socket.pause();
-            s.once("drain", () => {
-              if (!this.#closed && this.#socket && !this.#socket.destroyed) this.#socket.resume();
-            });
+          if (!ok) {
+            this.#pauseRelayForStream(mux.streamId, s);
           }
         }
       } else if (mux.op === MUX_OP_TCP_CLOSE) {
+        this.#releaseRelayPause(mux.streamId);
+        this.#sender?.dropStreamData(mux.streamId);
         const s = this.#tcpStreams.get(mux.streamId);
         if (s) {
           this.#tcpStreams.delete(mux.streamId);
@@ -603,6 +684,8 @@ export class RemoteTunnelHost extends EventEmitter {
     }
     const existing = this.#tcpStreams.get(streamId);
     if (existing) {
+      this.#releaseRelayPause(streamId);
+      this.#sender?.dropStreamData(streamId);
       this.#tcpStreams.delete(streamId);
       try { existing.destroy(); } catch {}
     }
@@ -617,7 +700,9 @@ export class RemoteTunnelHost extends EventEmitter {
         this.#sendMux(FLAG_HIGH_PRIO, MUX_OP_TCP_DATA, targetPort, streamId, slice);
       }
     });
+    if (this.#sender?.isBackpressured) localSock.pause();
     const cleanup = () => {
+      this.#releaseRelayPause(streamId, localSock);
       if (this.#tcpStreams.get(streamId) === localSock) {
         this.#tcpStreams.delete(streamId);
         this.#sendMux(FLAG_HIGH_PRIO, MUX_OP_TCP_CLOSE, targetPort, streamId);
@@ -681,6 +766,14 @@ export class RemoteTunnelHost extends EventEmitter {
       clearInterval(this.#keepaliveTimer);
       this.#keepaliveTimer = null;
     }
+    if (this.#watchdogTimer) {
+      clearInterval(this.#watchdogTimer);
+      this.#watchdogTimer = null;
+    }
+    for (const paused of this.#pausedStreams.values()) {
+      try { paused.sock?.off?.("drain", paused.onDrain); } catch {}
+    }
+    this.#pausedStreams.clear();
     this.#sender?.close();
     this.#sender = null;
     for (const s of this.#tcpStreams.values()) {
@@ -725,11 +818,16 @@ export class RemoteTunnelClient extends EventEmitter {
   #decoder = new RelayFrameDecoder();
   #tcpServers = [];
   #tcpStreams = new Map(); // streamId -> { sock, targetPort }
+  #pausedStreams = new Map(); // streamId -> { sock, onDrain } (ref-counted backpressure on #socket)
   #closingTcp = new Set();
   #nextStreamId = 1;
   #udpListeners = new Map(); // targetPort -> { sock, peerToStream: Map, streamToPeer: Map }
   #pendingPings = new Map(); // nonce -> { resolve, reject, timer }
   #keepaliveTimer = null;
+  #watchdogTimer = null;
+  #keepalivePingMs;
+  #inboundTimeoutMs;
+  #lastInboundAtMs = 0;
   #abortController = new AbortController();
   #closed = false;
 
@@ -745,6 +843,8 @@ export class RemoteTunnelClient extends EventEmitter {
     maxTcpStreams = 32,
     connectTimeoutMs = 8_000,
     pairTimeoutMs = 30_000,
+    keepalivePingMs = KEEPALIVE_PING_MS,
+    inboundTimeoutMs = DEFAULT_INBOUND_TIMEOUT_MS,
   }) {
     super();
     this.#relayOpts = { host, port, sni, certSha256, role: "client", ticket, connectTimeoutMs, pairTimeoutMs };
@@ -752,6 +852,8 @@ export class RemoteTunnelClient extends EventEmitter {
     this.#udpMappings = udpMappings;
     this.#videoUdpPort = Number(videoUdpPort);
     this.#maxTcpStreams = Math.max(4, Math.min(128, Number(maxTcpStreams) || 32));
+    this.#keepalivePingMs = Math.max(100, Number(keepalivePingMs) || KEEPALIVE_PING_MS);
+    this.#inboundTimeoutMs = Number(inboundTimeoutMs) === 0 ? 0 : Math.max(200, Number(inboundTimeoutMs) || DEFAULT_INBOUND_TIMEOUT_MS);
   }
 
   get droppedVideoCount() {
@@ -760,6 +862,38 @@ export class RemoteTunnelClient extends EventEmitter {
 
   get isClosed() {
     return this.#closed;
+  }
+
+  get pausedStreamCount() {
+    return this.#pausedStreams.size;
+  }
+
+  get isRelayPaused() {
+    return Boolean(this.#socket?.isPaused?.());
+  }
+
+  #pauseRelayForStream(streamId, sock) {
+    if (this.#closed || !this.#socket || this.#socket.destroyed) return;
+    if (!sock || sock.destroyed || sock.writableEnded || sock.writableFinished || sock.errored) return;
+    if (this.#tcpStreams.get(streamId)?.sock !== sock) return;
+    if (this.#pausedStreams.has(streamId)) return;
+    const onDrain = () => this.#releaseRelayPause(streamId, sock);
+    this.#pausedStreams.set(streamId, { sock, onDrain });
+    sock.once("drain", onDrain);
+    if (this.#pausedStreams.size === 1) {
+      this.#socket.pause();
+    }
+  }
+
+  #releaseRelayPause(streamId, expectedSock = null) {
+    const paused = this.#pausedStreams.get(streamId);
+    if (!paused) return;
+    if (expectedSock && paused.sock !== expectedSock) return;
+    this.#pausedStreams.delete(streamId);
+    try { paused.sock?.off?.("drain", paused.onDrain); } catch {}
+    if (this.#pausedStreams.size === 0 && !this.#closed && this.#socket && !this.#socket.destroyed) {
+      this.#socket.resume();
+    }
   }
 
   async start() {
@@ -811,8 +945,10 @@ export class RemoteTunnelClient extends EventEmitter {
               this.#sendMux(FLAG_HIGH_PRIO, MUX_OP_TCP_DATA, m.targetPort, streamId, slice);
             }
           });
+          if (this.#sender?.isBackpressured) clientSock.pause();
           const cleanup = () => {
-            if (this.#tcpStreams.has(streamId)) {
+            this.#releaseRelayPause(streamId, clientSock);
+            if (this.#tcpStreams.get(streamId)?.sock === clientSock) {
               this.#tcpStreams.delete(streamId);
               this.#sendMux(FLAG_HIGH_PRIO, MUX_OP_TCP_CLOSE, m.targetPort, streamId);
             }
@@ -943,8 +1079,22 @@ export class RemoteTunnelClient extends EventEmitter {
         if (!this.#closed) {
           this.#sender?.enqueue(FLAG_PING, encodeRelayFrame(FLAG_PING, Buffer.from("ka")));
         }
-      }, KEEPALIVE_PING_MS);
+      }, this.#keepalivePingMs);
       this.#keepaliveTimer.unref?.();
+
+      this.#lastInboundAtMs = Date.now();
+      if (this.#inboundTimeoutMs > 0) {
+        const checkMs = Math.max(50, Math.min(10_000, Math.floor(this.#inboundTimeoutMs / 3)));
+        this.#watchdogTimer = setInterval(() => {
+          if (this.#closed) return;
+          const idleMs = Date.now() - this.#lastInboundAtMs;
+          if (idleMs > this.#inboundTimeoutMs) {
+            this.emit("inbound_timeout", { idleMs, timeoutMs: this.#inboundTimeoutMs });
+            this.close();
+          }
+        }, checkMs);
+        this.#watchdogTimer.unref?.();
+      }
 
       if (trailing.length > 0) this.#onRelayData(trailing);
       if (this.#closed) {
@@ -988,11 +1138,13 @@ export class RemoteTunnelClient extends EventEmitter {
 
   #sendMux(flags, op, targetPort, streamId, body = null) {
     if (this.#closed || !this.#sender) return false;
-    return this.#sender.enqueue(flags, encodeMuxRelayFrame(flags, op, targetPort, streamId, body));
+    const dropId = op === MUX_OP_TCP_DATA ? streamId : null;
+    return this.#sender.enqueue(flags, encodeMuxRelayFrame(flags, op, targetPort, streamId, body), dropId);
   }
 
   #onRelayData(chunk) {
     if (this.#closed) return;
+    this.#lastInboundAtMs = Date.now();
     let frames;
     try {
       frames = this.#decoder.push(chunk);
@@ -1017,14 +1169,13 @@ export class RemoteTunnelClient extends EventEmitter {
         const entry = this.#tcpStreams.get(mux.streamId);
         if (entry && !entry.sock.destroyed && mux.body.length > 0) {
           const ok = entry.sock.write(mux.body);
-          if (!ok && this.#socket && !this.#socket.destroyed) {
-            this.#socket.pause();
-            entry.sock.once("drain", () => {
-              if (!this.#closed && this.#socket && !this.#socket.destroyed) this.#socket.resume();
-            });
+          if (!ok) {
+            this.#pauseRelayForStream(mux.streamId, entry.sock);
           }
         }
       } else if (mux.op === MUX_OP_TCP_CLOSE) {
+        this.#releaseRelayPause(mux.streamId);
+        this.#sender?.dropStreamData(mux.streamId);
         const entry = this.#tcpStreams.get(mux.streamId);
         if (entry) {
           this.#tcpStreams.delete(mux.streamId);
@@ -1055,6 +1206,14 @@ export class RemoteTunnelClient extends EventEmitter {
       clearInterval(this.#keepaliveTimer);
       this.#keepaliveTimer = null;
     }
+    if (this.#watchdogTimer) {
+      clearInterval(this.#watchdogTimer);
+      this.#watchdogTimer = null;
+    }
+    for (const paused of this.#pausedStreams.values()) {
+      try { paused.sock?.off?.("drain", paused.onDrain); } catch {}
+    }
+    this.#pausedStreams.clear();
     this.#sender?.close();
     this.#sender = null;
     for (const pending of this.#pendingPings.values()) {

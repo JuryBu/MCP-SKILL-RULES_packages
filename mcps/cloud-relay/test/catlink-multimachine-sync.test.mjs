@@ -4420,7 +4420,7 @@ test("v1.10.5 HTTP & LAN Pinned-TLS keepAliveTimeout=65s prevents premature 5s F
       req.end();
     });
     assert.equal(httpProbe.status, 200);
-    assert.equal(httpProbe.body.bridge_version, "1.10.6");
+    assert.equal(httpProbe.body.bridge_version, "1.10.7");
     assert.match(String(httpProbe.headers["keep-alive"] || ""), /\btimeout=65\b/, "Local HTTP server must set keepAliveTimeout=65s");
 
     // 2. Verify LAN Pinned-TLS HTTPS server advertises Keep-Alive: timeout=65
@@ -4446,7 +4446,7 @@ test("v1.10.5 HTTP & LAN Pinned-TLS keepAliveTimeout=65s prevents premature 5s F
       req.end();
     });
     assert.equal(httpsProbe.status, 200);
-    assert.equal(httpsProbe.body.bridge_version, "1.10.6");
+    assert.equal(httpsProbe.body.bridge_version, "1.10.7");
     assert.match(String(httpsProbe.headers["keep-alive"] || ""), /\btimeout=65\b/, "LAN HTTPS server must set keepAliveTimeout=65s");
   } finally {
     await bridge.close().catch(() => {});
