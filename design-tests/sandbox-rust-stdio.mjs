@@ -131,10 +131,24 @@ function resultText(result) {
     return (result?.content ?? []).filter(block => block.type === "text").map(block => block.text).join("\n");
 }
 
+function modelVisibleText(result) {
+    return result?.structuredContent !== undefined
+        ? JSON.stringify(result.structuredContent)
+        : resultText(result);
+}
+
 function success(result) {
     assert.notEqual(result?.isError, true, resultText(result));
     assert.notEqual(result?.structuredContent?.ok, false, resultText(result));
     return resultText(result);
+}
+
+function assertVisibleSuccess(result, pattern) {
+    const text = success(result);
+    assert.match(text, pattern, text);
+    const visible = modelVisibleText(result);
+    assert.match(visible, pattern, `structured-only view lost text: ${visible}`);
+    return text;
 }
 
 async function probeColdEntry(entry, dataRoot) {
@@ -294,15 +308,15 @@ async function probeLegacyCatalog(entry, dataRoot) {
 }
 
 async function probeHotTools(api, workspace) {
-    assert.match(success(await api.call("sandbox_exec", {
+    assertVisibleSuccess(await api.call("sandbox_exec", {
         command: "echo SANDBOX_RUST_STDIO_OK", language: "cmd", cwd: workspace, ownerId: probeOwner,
-    })), /SANDBOX_RUST_STDIO_OK/u);
+    }), /SANDBOX_RUST_STDIO_OK/u);
     const batch = await api.call("sandbox_batch", {
         ownerId: probeOwner,
         tasks: ["ALPHA", "BETA"].map(label => ({ language: "cmd", command: `echo SANDBOX_${label}`, cwd: workspace })),
     });
-    assert.match(success(batch), /SANDBOX_ALPHA/u);
-    assert.match(success(batch), /SANDBOX_BETA/u);
+    assertVisibleSuccess(batch, /SANDBOX_ALPHA/u);
+    assertVisibleSuccess(batch, /SANDBOX_BETA/u);
     const session = await api.call("sandbox_session", { action: "start", language: "node", cwd: workspace, ownerId: probeOwner });
     const sessionText = success(session);
     const sessionId = session.structuredContent?.sessionId ?? sessionText.match(/sessionId[：:]\s*([\w-]+)/u)?.[1];
@@ -310,17 +324,17 @@ async function probeHotTools(api, workspace) {
     try {
         const entry = { action: "exec", sessionId, ownerId: probeOwner };
         await api.call("sandbox_session", { ...entry, code: "let sandboxProbe = 'SANDBOX_REAL_SESSION';" });
-        assert.match(success(await api.call("sandbox_session", { ...entry, code: "console.log(sandboxProbe)" })), /SANDBOX_REAL_SESSION/u);
+        assertVisibleSuccess(await api.call("sandbox_session", { ...entry, code: "console.log(sandboxProbe)" }), /SANDBOX_REAL_SESSION/u);
     } finally {
         success(await api.call("sandbox_session", { action: "close", sessionId, ownerId: probeOwner }));
     }
     await fs.writeFile(path.join(workspace, "source.txt"), "SANDBOX_NATIVE_EXACT\n");
     const search = { mode: "exact", query: "SANDBOX_NATIVE_EXACT", searchPath: workspace, ownerId: probeOwner };
-    assert.match(success(await api.call("smart_search", search)), /source\.txt/u);
+    assertVisibleSuccess(await api.call("smart_search", search), /source\.txt/u);
     const saved = await api.call("sandbox_exec", {
         command: "echo SANDBOX_RUST_FILE", language: "cmd", cwd: workspace, ownerId: probeOwner, deliveryMode: "file",
     });
-    const fileText = success(saved);
+    const fileText = assertVisibleSuccess(saved, /SANDBOX_RUST_FILE/u);
     const stdoutPath = saved.structuredContent?.artifact?.stdoutPath;
     assert.ok(stdoutPath, fileText);
     const artifactRoot = await fs.realpath(path.join(workspace, "..", "output-artifacts"));

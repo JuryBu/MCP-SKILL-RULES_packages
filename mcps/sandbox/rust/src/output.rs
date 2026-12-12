@@ -286,6 +286,18 @@ fn preview_head_tail(bytes: &[u8], limit: usize) -> String {
     format!("{head}\n... [省略 {omitted} 字节，完整内容见 artifact] ...\n{tail}")
 }
 
+fn estimate_json_encoded_bytes(bytes: &[u8]) -> usize {
+    let mut total = 0usize;
+    for &b in bytes {
+        total += match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    total
+}
+
 /// 按 `deliveryMode` 与响应保护预算交付 stdout/stderr，必要时落盘完整 artifact + manifest v1。
 pub fn deliver_output(
     cfg: &SandboxConfig,
@@ -303,6 +315,8 @@ pub fn deliver_output(
     let stdout_stats = compute_channel_stats(stdout_bytes);
     let stderr_stats = compute_channel_stats(stderr_bytes);
     let combined_raw_bytes = stdout_stats.raw_bytes + stderr_stats.raw_bytes;
+    let combined_encoded_bytes =
+        estimate_json_encoded_bytes(stdout_bytes) + estimate_json_encoded_bytes(stderr_bytes);
     let combined_lines = stdout_stats.lines + stderr_stats.lines;
     let combined_estimated_tokens =
         stdout_stats.estimated_tokens + stderr_stats.estimated_tokens;
@@ -322,7 +336,7 @@ pub fn deliver_output(
     if combined_lines > DEFAULT_INLINE_COMBINED_LINE_LIMIT {
         reasons.push("combined_lines_exceeded".to_string());
     }
-    if combined_raw_bytes > inline_byte_budget {
+    if combined_raw_bytes > inline_byte_budget || combined_encoded_bytes > inline_byte_budget {
         reasons.push("response_byte_limit_exceeded".to_string());
     }
     if let Some(ml) = max_lines {
@@ -343,6 +357,7 @@ pub fn deliver_output(
         DeliveryMode::Inline => {
             interrupted
                 || combined_raw_bytes > inline_byte_budget
+                || combined_encoded_bytes > inline_byte_budget
                 || reasons.iter().any(|r| r == "max_lines_truncated" || r == "max_output_truncated")
         }
         DeliveryMode::Auto => !reasons.is_empty(),
@@ -352,7 +367,7 @@ pub fn deliver_output(
         DeliveryMode::Manifest => DeliveryMode::Manifest,
         DeliveryMode::File => DeliveryMode::File,
         DeliveryMode::Inline => {
-            if combined_raw_bytes > inline_byte_budget {
+            if combined_raw_bytes > inline_byte_budget || combined_encoded_bytes > inline_byte_budget {
                 DeliveryMode::File
             } else {
                 DeliveryMode::Inline

@@ -287,7 +287,10 @@ async fn run_mcp_server() {
                     if let Some(h) = progress_handle {
                         let _ = tokio::time::timeout(std::time::Duration::from_millis(500), h).await;
                     }
-                    ok_response(req_id, out.into_mcp_result())
+                    ok_response(
+                        req_id,
+                        out.into_mcp_result_with_limit(ctx_c.config.hard_response_bytes),
+                    )
                 }
                 other => err_response(req_id, -32601, format!("Method not found: {other}")),
             };

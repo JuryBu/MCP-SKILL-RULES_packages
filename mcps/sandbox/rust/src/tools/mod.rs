@@ -55,6 +55,15 @@ pub async fn call_cold_bridge(
         .collect::<Vec<_>>()
         .join("\n\n");
     let mut structured = result.get("structuredContent").cloned();
+    let is_native_rpc_result = result["isError"] != true
+        && structured
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|m| {
+                m.get("ok").and_then(Value::as_bool) == Some(true)
+                    || m.contains_key("data")
+                    || m.contains_key("presentation")
+            });
     let looks_like_error_text = display.trim_start().starts_with('❌');
     if result["isError"] == true || (structured.is_none() && looks_like_error_text) {
         let mut fields = structured
@@ -70,7 +79,14 @@ pub async fn call_cold_bridge(
         });
         structured = Some(Value::Object(fields));
     }
-    ToolCallOutput::ok(display, structured)
+    let out = ToolCallOutput::ok(display, structured);
+    // sandbox_agent / sandbox_grok 原生 RPC 响应的 structuredContent 本身即完整业务结果对象，
+    // 避免再把 JSON 字符串重复镜像塞进 structuredContent.text；冷桥启动/崩溃故障仍照常镜像
+    if is_native_rpc_result && matches!(tool_name, "sandbox_agent" | "sandbox_grok") {
+        out.without_structured_text_mirror()
+    } else {
+        out
+    }
 }
 
 pub async fn dispatch_tool_call(
