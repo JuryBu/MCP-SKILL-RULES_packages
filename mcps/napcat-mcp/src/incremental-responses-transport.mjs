@@ -469,6 +469,8 @@ export function createIncrementalResponsesTransport(options = {}) {
       ...(record.connectionRotation ? { connectionRotation: { ...record.connectionRotation } } : {}),
       ...(record.interruptState ? { interruptState: record.interruptState } : {}),
       ...(record.interruptDiagnostics ? { interruptDiagnostics: { ...record.interruptDiagnostics } } : {}),
+      ...(record.timeoutTiming && ["WS_PREWARM_TIMEOUT", "WS_TERMINAL_TIMEOUT"].includes(record.reasonCode)
+        ? { timeoutTiming: { ...record.timeoutTiming } } : {}),
       ...(record.nativePreviousResponseMismatch ? { nativePreviousResponseMismatch: { ...record.nativePreviousResponseMismatch } } : {}),
       ...(record.retryableWithoutDelivery ? { retryableWithoutDelivery: true } : {}),
       direction: record.direction,
@@ -1110,16 +1112,29 @@ export function createIncrementalResponsesTransport(options = {}) {
     job.request.emit("response", response);
   }
 
-  function refreshPacketTimeout(session, job, packet, uploadAllowanceMs = 0) {
+  function recordTimeout(job, kind, armedBy, timerArmedAt, armedTick, delay) {
+    const timeoutMs = Math.trunc(delay);
+    job.record.timeoutTiming = {
+      kind, armedBy, timerArmedAt, timeoutMs, deadlineAt: timerArmedAt + timeoutMs, firedAt: now(),
+      timerLagMs: Math.max(0, Math.trunc(performance.now() - armedTick - timeoutMs)),
+      lastProgressAt: job.packet?.lastProgressAt ?? null, lastFrameAt: job.packet?.lastFrameAt ?? null,
+    };
+  }
+
+  function refreshPacketTimeout(session, job, packet, uploadAllowanceMs = 0, armedBy = "send") {
     if (job.compactionDeadline !== undefined && !packet.warm) return;
     clearTimeout(job.timer);
     const socket = session.socket;
+    const timerArmedAt = now();
+    const armedTick = performance.now();
+    const delay = Math.min(2_147_483_647, uploadAllowanceMs + (packet.warm ? prewarmTimeoutMs : responseTimeoutMs),
+      packet.warm ? Math.max(0, packet.hardDeadline - armedTick) : Infinity);
     job.timer = setTimeout(() => {
       if (!job.settled && session.active === job && job.packet === packet && session.socket === socket) {
+        recordTimeout(job, packet.warm ? "prewarm" : "generation", armedBy, timerArmedAt, armedTick, delay);
         failConnection(session, packet.warm ? "WS_PREWARM_TIMEOUT" : "WS_TERMINAL_TIMEOUT");
       }
-    }, Math.min(2_147_483_647, uploadAllowanceMs + (packet.warm ? prewarmTimeoutMs : responseTimeoutMs),
-      packet.warm ? Math.max(0, packet.hardDeadline - performance.now()) : Infinity));
+    }, delay);
     job.timer.unref?.();
   }
 
@@ -1127,11 +1142,15 @@ export function createIncrementalResponsesTransport(options = {}) {
     if (job.compactionDeadline !== undefined) return;
     job.compactionDeadline = startedAt + compactionAttemptTimeoutMs;
     clearTimeout(job.timer);
+    const timerArmedAt = now();
+    const armedTick = performance.now();
+    const delay = Math.max(0, job.compactionDeadline - armedTick);
     job.compactionTimer = setTimeout(() => {
       if (job.settled) return;
+      recordTimeout(job, "compaction", "deadline", timerArmedAt, armedTick, delay);
       if (job.session?.active === job) failConnection(job.session, "WS_TERMINAL_TIMEOUT");
       else settle(job, "WS_TERMINAL_TIMEOUT");
-    }, Math.max(0, job.compactionDeadline - performance.now()));
+    }, delay);
     job.compactionTimer.unref?.();
   }
 
@@ -1299,7 +1318,7 @@ export function createIncrementalResponsesTransport(options = {}) {
         }
         if (!current()) return;
         refreshAcknowledgementTimeout();
-        refreshPacketTimeout(session, job, pendingPacket, remainingAllowanceMs);
+        refreshPacketTimeout(session, job, pendingPacket, remainingAllowanceMs, "upload");
         scheduleSend();
       };
       const checkpoint = () => {
@@ -1437,6 +1456,7 @@ export function createIncrementalResponsesTransport(options = {}) {
       establishedResponseId: packet.establishedResponseId ?? packet.responseId });
     if (effect.hostedExecution) job.record.hostedExecutionObserved = true;
     if (effect.invalidFrame) return failConnection(session, "WS_UNKNOWN_RESPONSE_EVENT");
+    packet.lastFrameAt = now();
     if (effect.opaqueControl) return;
     if (responseId) packet.responseId = responseId;
     if (!packet.warm && job.compactionRequest) {
@@ -1491,7 +1511,10 @@ export function createIncrementalResponsesTransport(options = {}) {
       job.record.interruptDiagnostics.lastProgressAt = new Date().toISOString();
       job.record.interruptDiagnostics.progressFrames += 1;
     }
-    if (!packet.warm && (isBusinessProgress(event) || completedReasoningProgress || isReadOnlyModelToolProgress(event))) refreshPacketTimeout(session, job, packet);
+    if (!packet.warm && (isBusinessProgress(event) || completedReasoningProgress || isReadOnlyModelToolProgress(event))) {
+      packet.lastProgressAt = packet.lastFrameAt;
+      refreshPacketTimeout(session, job, packet, 0, "progress");
+    }
     let sse;
     if (!packet.internalPrewarm && !job.draining) {
       const eventLine = /^[\w.:-]+$/.test(event.type) ? `event: ${event.type}\n` : "";

@@ -14,7 +14,7 @@ import { PRESENTED_SAFETY_REPLAY } from "./model-operation-ledger.mjs";
 import { evaluateStopOrReconciliationBoundary, isClientExecutableModelToolItem, isDirtyModelConnectionFault,
   modelResponseEffect, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 import { createStreamRecovery, waitForRecoveryAction } from "./codex-stream-recovery.mjs";
-import { INTERNAL_MEMORY_CONNECTION_HEADER, takeInternalMemoryConnectionHeader } from "./internal-memory-request-authority.mjs";
+import { INTERNAL_MEMORY_CONNECTION_HEADER, internalMemoryClaimRejectionDiagnostics, internalMemoryPayloadSha256FromDocument, takeInternalMemoryConnectionHeader } from "./internal-memory-request-authority.mjs";
 import { hasRequestCompactionTrigger, isCompactionProgressEvent, nativeEventCommitsOutput } from "./incremental-responses-transport.mjs";
 import { createNativeReasoningProgressForwarder, isNativeReasoningProgressEvent } from "./reasoning-progress.mjs";
 
@@ -23,6 +23,7 @@ const webSocketOpen = 1;
 const nativeConnectionIds = new WeakMap();
 const nativeConnectionCloseReasons = new WeakMap();
 const responsePaths = new Set(["/v1/responses", "/backend-api/codex/responses"]);
+const INTERNAL_MEMORY_TOOL_TYPES = new Set(["function_call", "custom_tool_call", "local_shell_call", "computer_call", "mcp_call", "tool_search_call"]);
 const ignoredHeaders = new Set(["connection", "upgrade", "host", "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol"]);
 const noop = () => {};
 const NativeBodyWebSocket = createNativeBodySourceWebSocketClass();
@@ -285,6 +286,7 @@ function nativeWsFailureDiagnostics(job, error, operation) {
     message: error?.upstreamFailureSignals ?? error?.upstreamError ?? error,
     progressObserved: job.progressObserved, toolDelivered: job.deliveredExecutableToolDone,
     cancelled: error?.cancelled });
+  const internalMemoryDiagnostics = internalMemoryClaimRejectionDiagnostics(error?.diagnostics);
   return { rawCode: code(error?.code), rawType: code(envelope?.type), rawTopLevelCode: code(envelope?.code),
     rawStatus: nativeWsHttpStatus(envelope) ?? null, rawResponseStatus: code(envelope?.response?.status),
     rawStatusFields: nativeWsStatusFields(envelope), rawUpstreamStatusFields: nativeWsStatusFields(upstreamError),
@@ -309,6 +311,8 @@ function nativeWsFailureDiagnostics(job, error, operation) {
     requiresReconciliation: typeof operation?.requiresReconciliation === "boolean" ? operation.requiresReconciliation : null,
     retryableWithoutDelivery: operation?.retryableWithoutDelivery === true,
     ...(operation?.nativePreviousResponseMismatch ? { nativePreviousResponseMismatch: { ...operation.nativePreviousResponseMismatch } } : {}),
+    ...(operation?.timeoutTiming ? { timeoutTiming: { ...operation.timeoutTiming } } : {}),
+    ...(internalMemoryDiagnostics ? { internalMemoryDiagnostics } : {}),
     ...(error?.responseIdentityConflict ? { responseIdentityConflict: { ...error.responseIdentityConflict } } : {}),
     rawWsErrorCode: code(error?.wsErrorCode),
     closeCode: Number.isInteger(error?.closeCode) && error.closeCode >= 1000 && error.closeCode <= 4999 ? error.closeCode : null,
@@ -1090,10 +1094,19 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           }
           const retryNumber = ++job.networkRetryNumber;
           const delayMs = Math.min(60000, managedRetryBaseMs * 2 ** Math.min(6, retryNumber - 1));
+          const zeroDeliveryNetworkRetry = job.ordinaryTurn && !job.httpFallback && !internalJob(job)
+            && retryNumber === 1 && retryable === true
+            && !job.progressObserved && !job.deliveredExecutableToolDone
+            && !failureDiagnostics.deliveredText && !failureDiagnostics.partialToolItems
+            && !failureDiagnostics.toolParameterBytes && !failureDiagnostics.requiresReconciliation
+            && failureDiagnostics.httpStatus === null && !job.requestMayRunExternalEffects
+            && delayMs <= 5000
+            && ["WS_CONNECTION_ERROR", "WS_CONNECTION_CLOSED", "WS_SEND_ERROR"].includes(error?.code);
           const recoveryCycle = { willRetry: retryable, retryNumber, recoveryCycleId: crypto.randomUUID(),
             acceptance: operation.acceptance === false ? "rejected" : operation.acceptance === true ? "accepted" : "unknown",
             httpStatusCode: Number.isInteger(error?.httpStatus) ? error.httpStatus : null, startedAt: Date.now(),
-            category: recoveryPolicy.category, retryAction: job.httpFallback ? "retry" : "reconnect", attemptStarted: false };
+            category: recoveryPolicy.category, retryAction: job.httpFallback ? "retry" : "reconnect", attemptStarted: false,
+            ...(zeroDeliveryNetworkRetry ? { zeroDeliveryNetworkRetry: true } : {}) };
           recoveryState(job, "waiting", !job.httpFallback && error?.code === "WS_CONNECTION_ERROR"
             ? { ...recoveryCycle, retryAfterMs: delayMs } : recoveryCycle);
           waitForRecoveryAction(delayMs, job, { onKeepalive: () => {
@@ -1378,6 +1391,9 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             || metadata.thread_source === "memory_consolidation" || metadata.turn_trigger === "memory_consolidation"
             || payload.client_metadata?.["x-openai-subagent"] === "memory_consolidation";
           if (sourceDocument && !rootSourcePayload(payload)) await registerRootSourcePayload(payload, sourceDocument);
+          const rawIncomingPayload = payload;
+          const rawIncomingPrepared = prepared;
+          const rawIncomingSourceDocument = sourceDocument;
           const localAnchor = anchor?.local === true && anchor.id === payload.previous_response_id;
           job.localAnchorUsed = localAnchor;
           const sourceAnchor = Boolean(anchor && typeof payload.previous_response_id === "string"
@@ -1388,6 +1404,10 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             if (!sourceDocument) {
               job.admissionLease?.release(); job.admissionLease = null;
               const source = await collectBodySource(Readable.from([data]), { signal: job.abort.signal });
+              if (rawIncomingPrepared && prepared === rawIncomingPrepared) {
+                await disposeNativePrepared(rawIncomingPrepared);
+                prepared = null; job.prepared = null;
+              }
               try { prepared = await prepareBodySource({ source, request: handshake, signal: job.abort.signal, forceSourceInspection: true }); }
               finally { await source.release(); }
               job.prepared = prepared; ownedPreparations.add(prepared);
@@ -1400,7 +1420,11 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             if (!combined) throw sourcePathError("ROOT_SOURCE_HISTORY_REQUIRES_HTTP");
             const expanded = await composeRootSourceBody(projectRootSourcePayload(payload, combined), { signal: job.abort.signal });
             try {
+              if (job.internalRequest && rawIncomingSourceDocument) {
+                await internalMemoryPayloadSha256FromDocument(rawIncomingSourceDocument, { signal: job.abort.signal });
+              }
               await disposeNativePrepared(prepared);
+              prepared = null; job.prepared = null;
               prepared = await prepareBodySource({ source: expanded, request: handshake, signal: job.abort.signal, forceSourceInspection: true });
             } finally { await expanded.release(); }
             job.prepared = prepared; ownedPreparations.add(prepared);
@@ -1412,9 +1436,11 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             })();
             await job.bodyPreparation;
           }
-          const sourcePreviousPresent = payload.previous_response_id !== undefined && payload.previous_response_id !== null;
+          const sourcePreviousNode = sourceDocument?.getNode(["previous_response_id"]) ?? null;
+          const sourcePreviousPresent = Boolean(sourcePreviousNode ? sourcePreviousNode.type !== "null"
+            : payload.previous_response_id !== undefined && payload.previous_response_id !== null);
           if (job.httpFallback && (!executeHttpAttempt || !job.generating
-            || job.compacting && metadata.request_kind !== "compaction" || job.internalRequest || sourcePreviousPresent)) {
+            || job.compacting && metadata.request_kind !== "compaction" || sourcePreviousPresent)) {
             if (job.internalRequest) throw sourcePathError("INTERNAL_MEMORY_DESCRIPTOR_INVALID");
             const error = sourcePathError(sourcePreviousPresent ? "WS_NATIVE_PREVIOUS_RESPONSE_MISMATCH" : "payload_too_large");
             error.httpStatus = sourcePreviousPresent ? 400 : 413;
@@ -1440,9 +1466,16 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           if (replayPayload) delete replayPayload.previous_response_id;
           const replayNoticeScope = job.ordinaryTurn && !prepared?.sourceBased && Buffer.isBuffer(data)
             ? `${connectionId}:${crypto.createHash("sha256").update(data).digest("hex")}` : undefined;
+          const requestPath = String(handshake.url ?? "").split("?")[0];
+          const startPayload = job.internalRequest ? rawIncomingPayload : localAnchor && replayPayload ? replayPayload : payload;
+          const internalMemorySourceDocument = job.internalRequest ? rawIncomingSourceDocument : null;
+          const internalMemoryPayloadSourceMode = job.internalRequest
+            ? (rawIncomingSourceDocument ? "source_document" : rawIncomingPrepared ? "materialized_source" : "inline")
+            : undefined;
           job.admissionAttempt = admitRequest(job, () => onRequestStart({ sessionKey, operationId: job.operationId, metadata,
-              payload: localAnchor && replayPayload ? replayPayload : payload, headers, bytes: data.byteLength,
-               connectionToken, connectionId, requestPath: handshake.url, admissionLease: job.admissionLease, prepared, replayNoticeScope }));
+              payload: startPayload, headers, bytes: data.byteLength,
+               connectionToken, connectionId, requestPath, admissionLease: job.admissionLease, prepared,
+               internalMemorySourceDocument, internalMemoryPayloadSourceMode, signal: job.abort.signal, replayNoticeScope }));
           job.context = await job.admissionAttempt;
           job.started = true;
           const authorizedExtract = job.context?.internalMemory?.kind === "extract";
@@ -1526,7 +1559,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
               job.readHttpTransmissionState = null;
               job.httpAttemptNumber = (job.httpAttemptNumber ?? 0) + 1;
               job.httpAttempt = Promise.resolve().then(() => executeHttpAttempt({ context: job.context, operationId: job.operationId,
-                metadata, payload: replayPayload, prepared: job.prepared, headers, requestPath: handshake.url, signal: job.abort.signal,
+                metadata, payload: replayPayload, prepared: job.prepared, headers, requestPath, signal: job.abort.signal,
                 downstream: response, isTerminal: () => job.released && job.outcome?.kind === "completed", attemptNumber: job.httpAttemptNumber,
                 observeDirectHttpTransmission: read => {
                   if (!job.released && job.request === request) job.readHttpTransmissionState = read;
@@ -1610,8 +1643,10 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                     && (event.response.output === undefined || Array.isArray(event.response.output) && event.response.output.length === 0);
                 event = mapClientResponse(job, event, !droppedControlFrame);
                 const executableDone = event.type === "response.output_item.done" && isClientExecutableModelToolItem(event.item);
+                const internalMemoryToolDone = Boolean(job.context?.internalMemory)
+                  && event.type === "response.output_item.done" && INTERNAL_MEMORY_TOOL_TYPES.has(event.item?.type);
                 const toolFingerprint = executableDone ? recordedNativeToolFingerprint(event.item) : null;
-                if (executableDone && !toolFingerprint && event.item.type !== "local_shell_call") {
+                if (executableDone && !toolFingerprint && event.item.type !== "local_shell_call" && !job.context?.internalMemory) {
                   job.unrecordedExecutableTool = true;
                   job.pendingLocalToolItems.delete(event.output_index ?? "unindexed");
                   continue;
@@ -1660,6 +1695,10 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                   catch (error) { return fail(job, error); }
                   job.deliveredExecutableToolDone = true;
                   job.pendingLocalToolItems.delete(event.output_index ?? "unindexed");
+                } else if (internalMemoryToolDone) {
+                  try { onToolDone({ context: job.context, item: event.item }); }
+                  catch (error) { return fail(job, error); }
+                  job.deliveredExecutableToolDone = true;
                 }
                 if (terminalEvent(event)) {
                   if (observedFailed) job.nativeFailedTerminal = event;

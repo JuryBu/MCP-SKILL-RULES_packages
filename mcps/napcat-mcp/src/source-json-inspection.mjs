@@ -526,6 +526,37 @@ export class JsonDocument {
     for (const chunk of decodedStringChunks(this.source, node)) if (chunk.length) return true;
     return false;
   }
+  async readStringUtf8Bounded(target, maxBytes, { signal = this.signal } = {}) {
+    const node = this.getNode(target);
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Bounded string limit must be a nonnegative safe integer");
+    if (node?.type !== "string") throw Object.assign(new TypeError("JSON node is not a string"), { code: "JSON_NODE_NOT_STRING" });
+    let result = "";
+    let totalBytes = 0;
+    let yieldedBytes = 0;
+    for (const chunk of decodedStringChunks(this.source, node)) {
+      this.assertOpen();
+      abort(signal);
+      const chunkBytes = Buffer.byteLength(chunk, "utf8");
+      totalBytes += chunkBytes;
+      if (totalBytes > maxBytes) throw Object.assign(new RangeError("JSON string exceeds byte limit"), { code: "JSON_STRING_TOO_LARGE", maxBytes });
+      result += chunk;
+      if ((yieldedBytes += chunkBytes) >= WINDOW) { yieldedBytes = 0; await yieldTurn(); }
+    }
+    return result;
+  }
+  async *canonicalKeyChunks(target, { signal = this.signal } = {}) {
+    const node = this.getNode(target);
+    if (!node || !["key", "string"].includes(node.type)) throw new TypeError("JSON key node is required");
+    let stringBytes = 0;
+    yield '"';
+    for (const chunk of decodedStringChunks(this.source, node)) {
+      this.assertOpen();
+      abort(signal);
+      yield JSON.stringify(chunk).slice(1, -1);
+      if ((stringBytes += Buffer.byteLength(chunk)) >= WINDOW) { stringBytes = 0; await yieldTurn(); }
+    }
+    yield '":';
+  }
   readRange(start, endExclusive) {
     this.assertOpen();
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(endExclusive) || endExclusive < start || start < 0 || endExclusive > this.source.bytes || endExclusive - start > WINDOW) throw new RangeError("JSON range reads are limited to 32KiB");
@@ -537,23 +568,25 @@ export class JsonDocument {
     return Readable.from(rangeChunks(this.source, node.start, node.end, signal));
   }
   span(target) { const node = this.getNode(target); return node ? { start: node.start, end: node.end, endExclusive: node.end, bytes: node.end - node.start } : null; }
-  async compareMembers(left, right) {
+  async compareMembers(left, right, signal = this.signal) {
+    abort(signal);
     if (left.integer_key !== null || right.integer_key !== null) {
       if (left.integer_key === null) return 1;
       if (right.integer_key === null) return -1;
       if (left.integer_key !== right.integer_key) return left.integer_key - right.integer_key;
     }
     const prefix = Buffer.compare(left.prefix, right.prefix);
-    return prefix || await compareDecoded(this.source, this.node(left.key_id), this.node(right.key_id), this.signal);
+    return prefix || await compareDecoded(this.source, this.node(left.key_id), this.node(right.key_id), signal);
   }
-  async sortBatch(members) {
+  async sortBatch(members, signal = this.signal) {
     for (let width = 1; width < members.length; width *= 2) {
       const output = [];
       for (let start = 0; start < members.length; start += width * 2) {
+        abort(signal);
         let left = start, right = Math.min(start + width, members.length);
         const leftEnd = right, rightEnd = Math.min(start + width * 2, members.length);
         while (left < leftEnd || right < rightEnd) {
-          const comparison = left < leftEnd && right < rightEnd ? await this.compareMembers(members[left], members[right]) : left < leftEnd ? -1 : 1;
+          const comparison = left < leftEnd && right < rightEnd ? await this.compareMembers(members[left], members[right], signal) : left < leftEnd ? -1 : 1;
           if (comparison < 0 || comparison === 0 && members[left].id < members[right].id) output.push(members[left++]);
           else output.push(members[right++]);
         }
@@ -565,98 +598,120 @@ export class JsonDocument {
   member(id) {
     return this.singleMember.get(id);
   }
-  async *rawChildren(parent, start = 0, end = Number.MAX_SAFE_INTEGER) {
+  async *rawChildren(parent, start = 0, end = Number.MAX_SAFE_INTEGER, signal = this.signal) {
     let after = start - 1;
     while (true) {
-      this.assertOpen();
+      this.assertOpen(); abort(signal);
       const children = this.childPage.all(parent, after, end);
       if (!children.length) return;
-      for (const child of children) { this.assertOpen(); after = child.ordinal; yield child; }
+      for (const child of children) { this.assertOpen(); abort(signal); after = child.ordinal; yield child; }
       await yieldTurn();
     }
   }
-  async *memberRows(parent) {
+  async *memberRows(parent, signal = this.signal) {
     let after = -1;
     while (true) {
-      this.assertOpen();
+      this.assertOpen(); abort(signal);
       const members = this.memberPage.all(parent, after);
       if (!members.length) return;
-      for (const member of members) { this.assertOpen(); after = member.ordinal; yield member; }
+      for (const member of members) { this.assertOpen(); abort(signal); after = member.ordinal; yield member; }
       await yieldTurn();
     }
   }
-  async sortedMembers(node) {
+  async sortedMembers(node, signal = this.signal) {
     const filename = path.join(this.directory, `sort-${node.id}.idx`);
     if (fs.existsSync(filename)) return filename;
     let runCount = 0, batch = [];
     const runName = (pass, index) => path.join(this.directory, `sort-${node.id}-${pass}-${index}.idx`);
-    const flush = async () => {
-      batch = await this.sortBatch(batch);
-      const buffer = Buffer.allocUnsafe(batch.length * 8);
-      let count = 0;
-      for (let index = 0; index < batch.length; index++) {
-        if (index + 1 < batch.length && await this.compareMembers(batch[index], batch[index + 1]) === 0) continue;
-        buffer.writeDoubleLE(batch[index].id, count++ * 8);
+    const tempRuns = new Set();
+    try {
+      const flush = async () => {
+        abort(signal);
+        batch = await this.sortBatch(batch, signal);
+        const buffer = Buffer.allocUnsafe(batch.length * 8);
+        let count = 0;
+        for (let index = 0; index < batch.length; index++) {
+          if (index + 1 < batch.length && await this.compareMembers(batch[index], batch[index + 1], signal) === 0) continue;
+          buffer.writeDoubleLE(batch[index].id, count++ * 8);
+        }
+        const runPath = runName(0, runCount++);
+        tempRuns.add(runPath);
+        fs.writeFileSync(runPath, buffer.subarray(0, count * 8), { flag: "wx", mode: 0o600 });
+        batch = [];
+      };
+      for await (const member of this.memberRows(node.id, signal)) {
+        this.assertOpen(); abort(signal); batch.push(member);
+        if (batch.length === RUN_ITEMS) { await flush(); await yieldTurn(); }
       }
-      fs.writeFileSync(runName(0, runCount++), buffer.subarray(0, count * 8), { flag: "wx", mode: 0o600 });
-      batch = [];
-    };
-    for await (const member of this.memberRows(node.id)) {
-      this.assertOpen(); batch.push(member);
-      if (batch.length === RUN_ITEMS) { await flush(); await yieldTurn(); }
-    }
-    if (batch.length || !runCount) await flush();
-    let pass = 0;
-    while (runCount > 1) {
-      let nextCount = 0;
-      for (let index = 0; index < runCount; index += 2) {
-        this.assertOpen();
-        const outputName = runName(pass + 1, nextCount++);
-        if (index + 1 === runCount) { fs.renameSync(runName(pass, index), outputName); continue; }
-        const leftName = runName(pass, index), rightName = runName(pass, index + 1);
-        const left = fs.openSync(leftName, "r"), right = fs.openSync(rightName, "r"), output = fs.openSync(outputName, "wx", 0o600);
-        const word = Buffer.allocUnsafe(8);
-        const next = descriptor => fs.readSync(descriptor, word, 0, 8, null) ? this.member(word.readDoubleLE()) : null;
-        try {
-          let leftValue = next(left), rightValue = next(right), emitted = 0;
-          while (leftValue || rightValue) {
-            const comparison = leftValue && rightValue ? await this.compareMembers(leftValue, rightValue) : leftValue ? -1 : 1;
-            const selected = comparison === 0 ? leftValue.id > rightValue.id ? leftValue : rightValue : comparison < 0 ? leftValue : rightValue;
-            word.writeDoubleLE(selected.id); fs.writeSync(output, word);
-            if (comparison <= 0) leftValue = next(left);
-            if (comparison >= 0) rightValue = next(right);
-            if (++emitted % RUN_ITEMS === 0) { this.assertOpen(); await yieldTurn(); }
+      if (batch.length || !runCount) await flush();
+      let pass = 0;
+      while (runCount > 1) {
+        let nextCount = 0;
+        for (let index = 0; index < runCount; index += 2) {
+          this.assertOpen(); abort(signal);
+          const outputName = runName(pass + 1, nextCount++);
+          if (index + 1 === runCount) {
+            const singleName = runName(pass, index);
+            fs.renameSync(singleName, outputName);
+            tempRuns.delete(singleName);
+            tempRuns.add(outputName);
+            continue;
           }
-        } finally { fs.closeSync(left); fs.closeSync(right); fs.closeSync(output); }
-        fs.unlinkSync(leftName); fs.unlinkSync(rightName);
+          const leftName = runName(pass, index), rightName = runName(pass, index + 1);
+          const left = fs.openSync(leftName, "r"), right = fs.openSync(rightName, "r");
+          tempRuns.add(outputName);
+          const output = fs.openSync(outputName, "wx", 0o600);
+          const word = Buffer.allocUnsafe(8);
+          const next = descriptor => fs.readSync(descriptor, word, 0, 8, null) ? this.member(word.readDoubleLE()) : null;
+          try {
+            let leftValue = next(left), rightValue = next(right), emitted = 0;
+            while (leftValue || rightValue) {
+              const comparison = leftValue && rightValue ? await this.compareMembers(leftValue, rightValue, signal) : leftValue ? -1 : 1;
+              const selected = comparison === 0 ? leftValue.id > rightValue.id ? leftValue : rightValue : comparison < 0 ? leftValue : rightValue;
+              word.writeDoubleLE(selected.id); fs.writeSync(output, word);
+              if (comparison <= 0) leftValue = next(left);
+              if (comparison >= 0) rightValue = next(right);
+              if (++emitted % RUN_ITEMS === 0) { this.assertOpen(); abort(signal); await yieldTurn(); }
+            }
+          } finally { fs.closeSync(left); fs.closeSync(right); fs.closeSync(output); }
+          fs.unlinkSync(leftName); tempRuns.delete(leftName);
+          fs.unlinkSync(rightName); tempRuns.delete(rightName);
+        }
+        runCount = nextCount; pass++;
       }
-      runCount = nextCount; pass++;
+      const finalRun = runName(pass, 0);
+      fs.renameSync(finalRun, filename);
+      tempRuns.delete(finalRun);
+      return filename;
+    } catch (error) {
+      for (const tempFile of tempRuns) {
+        try { fs.rmSync(tempFile, { force: true }); } catch {}
+      }
+      throw error;
     }
-    fs.renameSync(runName(pass, 0), filename);
-    return filename;
   }
-  async *children(target) {
+  async *children(target, signal = this.signal) {
     const node = this.getNode(target);
     if (!node || !["array", "object"].includes(node.type)) return;
     if (node.type === "array") {
-      yield* this.rawChildren(node.id);
+      yield* this.rawChildren(node.id, 0, Number.MAX_SAFE_INTEGER, signal);
       return;
     }
     if (node.count <= RUN_ITEMS) {
-      const members = await this.sortBatch(this.memberPage.all(node.id, -1));
+      const members = await this.sortBatch(this.memberPage.all(node.id, -1), signal);
       for (let index = 0; index < members.length; index++) {
-        if (index + 1 < members.length && await this.compareMembers(members[index], members[index + 1]) === 0) continue;
+        if (index + 1 < members.length && await this.compareMembers(members[index], members[index + 1], signal) === 0) continue;
         yield members[index];
       }
       return;
     }
-    const filename = await this.sortedMembers(node);
+    const filename = await this.sortedMembers(node, signal);
     const descriptor = fs.openSync(filename, "r");
     const buffer = Buffer.allocUnsafe(WINDOW);
     try {
       let count;
       while ((count = fs.readSync(descriptor, buffer, 0, buffer.length, null))) {
-        for (let offset = 0; offset < count; offset += 8) { this.assertOpen(); yield this.node(buffer.readDoubleLE(offset)); }
+        for (let offset = 0; offset < count; offset += 8) { this.assertOpen(); abort(signal); yield this.node(buffer.readDoubleLE(offset)); }
         await yieldTurn();
       }
     } finally { fs.closeSync(descriptor); }
@@ -695,7 +750,7 @@ export class JsonDocument {
     this.clearCanonicalChildren.run(node.id);
     let sequence = 0;
     try {
-      for await (const child of this.children(node)) {
+      for await (const child of this.children(node, signal)) {
         this.assertOpen(); abort(signal);
         this.addCanonicalChild.run(node.id, sequence++, child.id);
         if (sequence % RUN_ITEMS === 0) await yieldTurn();
@@ -707,6 +762,7 @@ export class JsonDocument {
     }
   }
   nextOrderedChild(node, after = -1) {
+    this.assertOpen();
     return (node.type === "array" ? this.nextArrayChild : this.nextObjectChild).get(node.id, after) ?? null;
   }
   async canonicalChild(node, child, mode, version, signal) {

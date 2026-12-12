@@ -1,9 +1,17 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import { renameReplaceSync } from "./atomic-file.mjs";
+import { RequestInspectionError } from "./request-body-inspector.mjs";
+import { rootSourcePayload } from "./source-root-admission.mjs";
 
 export const INTERNAL_MEMORY_CONNECTION_HEADER = "x-codex-internal-memory-connection";
+const verifiedSourceDocumentDigests = new WeakMap();
+const YIELD_STEP_INTERVAL = 256;
+const assertNotAborted = signal => {
+  if (signal?.aborted) throw new RequestInspectionError("inspection_aborted", { cause: signal.reason });
+};
 const metadataHeader = "x-codex-turn-metadata";
 const digestPattern = /^[a-f0-9]{64}$/u;
 const requestPaths = new Set(["/v1/responses", "/backend-api/codex/responses"]);
@@ -20,6 +28,25 @@ const diagnosticFields = new Set(["grant", "operationId", "nativeGeneration", "n
 const diagnosticTypes = new Set(["undefined", "null", "array", "object", "string", "number", "boolean", "bigint", "symbol", "function"]);
 const diagnosticReasons = new Set(["object", "text", "positive_safe_integer", "digest", "kind", "nullable_text", "safe_integer",
   "expired", "ttl_exceeded", "nullable_digest", "validation_refused"]);
+const claimDiagnosticFields = new Set(["descriptor", "generate", "kind", "requestPath", "nativeThreadId", "nativeTurnId",
+  "metadata", "payloadSha256", "connectionToken", "socketId", "permit", "operationId"]);
+const claimDiagnosticReasons = new Set(["descriptor_missing", "prewarm_not_generation", "kind_mismatch", "path_mismatch",
+  "thread_mismatch", "turn_mismatch", "metadata_mismatch", "payload_mismatch", "authorization_required",
+  "connection_mismatch", "operation_unresolved", "completed_payload_replay", "claim_invalid"]);
+const claimPayloadSourceModes = new Set(["inline", "materialized_source", "source_document", "http_inline"]);
+
+export function internalMemoryClaimRejectionDiagnostics(value) {
+  if (!object(value) || value.schemaVersion !== 1) return undefined;
+  const result = { schemaVersion: 1 };
+  if (claimDiagnosticFields.has(value.failedField)) result.failedField = value.failedField;
+  if (claimDiagnosticReasons.has(value.reason)) result.reason = value.reason;
+  if (claimPayloadSourceModes.has(value.payloadSourceMode)) result.payloadSourceMode = value.payloadSourceMode;
+  if (Number.isSafeInteger(value.sequence) && value.sequence >= 1) result.sequence = value.sequence;
+  for (const key of ["operationHash", "connectionHash"]) {
+    if (typeof value[key] === "string" && /^[a-f0-9]{16}$/u.test(value[key])) result[key] = value[key];
+  }
+  return Object.keys(result).length > 1 ? result : undefined;
+}
 
 export function internalMemoryRejectionDiagnostics(value) {
   if (!object(value) || value.schemaVersion !== 1) return undefined;
@@ -88,6 +115,91 @@ export function internalMemoryPayloadSha256(payload) {
   return sha256(canonical(normalized));
 }
 
+export async function internalMemoryPayloadSha256FromDocument(document, { signal } = {}) {
+  assertNotAborted(signal);
+  if (!document || document.root?.type !== "object") reject("INTERNAL_MEMORY_PAYLOAD_INVALID");
+  const cached = verifiedSourceDocumentDigests.get(document);
+  if (cached) return cached;
+  const streamNode = document.getNode(["stream"]);
+  if (streamNode && !["true", "false"].includes(streamNode.type)) reject("INTERNAL_MEMORY_PAYLOAD_INVALID");
+  const hash = crypto.createHash("sha256");
+  let steps = 0;
+  const tick = async () => {
+    assertNotAborted(signal);
+    if (++steps % YIELD_STEP_INTERVAL === 0) {
+      await yieldTurn();
+      assertNotAborted(signal);
+    }
+  };
+  const updateChunks = async iterable => {
+    for await (const chunk of iterable) hash.update(chunk);
+  };
+  await document.ensureCanonicalOrder(document.root, signal);
+  hash.update("{");
+  let firstRoot = true;
+  for (let child = document.nextOrderedChild(document.root); child; child = document.nextOrderedChild(document.root, child.walk_sequence)) {
+    await tick();
+    const key = document.node(child.key_id);
+    if (document.isString(key, "stream")) {
+      if (!["true", "false"].includes(child.type)) reject("INTERNAL_MEMORY_PAYLOAD_INVALID");
+      continue;
+    }
+    if (document.isString(key, "type") && child.type === "string" && document.isString(child, "response.create")) {
+      continue;
+    }
+    if (!firstRoot) hash.update(",");
+    firstRoot = false;
+    await updateChunks(document.canonicalKeyChunks(key, { signal }));
+    if (document.isString(key, "client_metadata") && child.type === "object") {
+      await document.ensureCanonicalOrder(child, signal);
+      hash.update("{");
+      let firstMeta = true;
+      for (let sub = document.nextOrderedChild(child); sub; sub = document.nextOrderedChild(child, sub.walk_sequence)) {
+        await tick();
+        const subKey = document.node(sub.key_id);
+        if (!firstMeta) hash.update(",");
+        firstMeta = false;
+        await updateChunks(document.canonicalKeyChunks(subKey, { signal }));
+        if (document.isString(subKey, metadataHeader)) {
+          if (sub.type === "string") {
+            let raw;
+            try { raw = await document.readStringUtf8Bounded(sub, 65536, { signal }); }
+            catch (error) {
+              if (error?.code === "JSON_STRING_TOO_LARGE") reject("INTERNAL_MEMORY_METADATA_INVALID");
+              throw error;
+            }
+            hash.update(canonical(metadataObject(raw)));
+          } else if (sub.type === "object") {
+            await updateChunks(document.canonicalChunks(sub, { signal }));
+          } else {
+            reject("INTERNAL_MEMORY_METADATA_INVALID");
+          }
+        } else {
+          await updateChunks(document.canonicalChunks(sub, { signal }));
+        }
+      }
+      hash.update("}");
+    } else {
+      await updateChunks(document.canonicalChunks(child, { signal }));
+    }
+  }
+  hash.update("}");
+  const digest = hash.digest("hex");
+  verifiedSourceDocumentDigests.set(document, digest);
+  return digest;
+}
+
+function resolveClaimPayloadSha256(payload, sourceDocument) {
+  if (!object(payload)) reject("INTERNAL_MEMORY_PAYLOAD_INVALID");
+  if (sourceDocument == null) return internalMemoryPayloadSha256(payload);
+  const verified = verifiedSourceDocumentDigests.get(sourceDocument);
+  const registered = rootSourcePayload(payload);
+  if (!verified || registered?.document !== sourceDocument || registered.expanded === true) {
+    reject("INTERNAL_MEMORY_PAYLOAD_INVALID");
+  }
+  return verified;
+}
+
 export function classifyInternalMemoryRequest(payload, headers = {}) {
   const bodyMetadata = payload == null ? null : metadataObject(payload?.client_metadata?.[metadataHeader]);
   const compatibilityMetadata = metadataObject(header(headers, metadataHeader));
@@ -125,8 +237,11 @@ export function classifyInternalMemoryRequest(payload, headers = {}) {
   return { kind, metadata, nativeThreadId: metadata.thread_id ?? null, nativeTurnId: metadata.turn_id, headerOnly: payload == null };
 }
 
-export function classifyInternalMemoryPrewarmRequest(payload) {
-  if (!object(payload) || payload.generate !== false || !Array.isArray(payload.input) || payload.input.length !== 0
+export function classifyInternalMemoryPrewarmRequest(payload, { sourceDocument } = {}) {
+  const emptyInput = sourceDocument
+    ? sourceDocument.getNode(["input"])?.type === "array" && sourceDocument.getNode(["input"]).count === 0
+    : Array.isArray(payload?.input) && payload.input.length === 0;
+  if (!object(payload) || payload.generate !== false || !emptyInput
     || payload.client_metadata?.["x-openai-subagent"] !== "memory_consolidation") return null;
   const metadata = metadataObject(payload.client_metadata[metadataHeader]);
   if (!metadata || metadata.request_kind !== "prewarm" || metadata.thread_source !== "memory_consolidation"
@@ -267,14 +382,16 @@ export function createInternalMemoryRequestAuthority(options = {}) {
       }
       return { prepared: true };
     },
-    claimPrewarm({ connectionToken, socketId, requestPath, payload } = {}) {
+    claimPrewarm({ connectionToken, socketId, requestPath, payload, sourceDocument } = {}) {
       checkReady();
       if (!digestPattern.test(connectionToken) || !text(socketId)) reject("INTERNAL_MEMORY_AUTHORIZATION_REQUIRED");
       const connection = connections.get(sha256(connectionToken));
       if (!connection || connection.revoked || !connection.prepared) reject("INTERNAL_MEMORY_AUTHORIZATION_REQUIRED");
       if (connection.socketId !== null && connection.socketId !== socketId) reject("INTERNAL_MEMORY_CONNECTION_MISMATCH");
-      if (!classifyInternalMemoryPrewarmRequest(payload) || requestPath !== connection.prewarmPath
-        || internalMemoryPayloadSha256(payload) !== connection.prewarmPayloadSha256) reject("INTERNAL_MEMORY_PREWARM_MISMATCH");
+      const normalizedPath = typeof requestPath === "string" ? requestPath.split("?")[0] : requestPath;
+      const resolvedPayloadSha256 = resolveClaimPayloadSha256(payload, sourceDocument);
+      if (!classifyInternalMemoryPrewarmRequest(payload, { sourceDocument }) || normalizedPath !== connection.prewarmPath
+        || resolvedPayloadSha256 !== connection.prewarmPayloadSha256) reject("INTERNAL_MEMORY_PREWARM_MISMATCH");
       if (connection.prewarmClaimed || connection.generationConsumed) reject("INTERNAL_MEMORY_PREWARM_REPLAY");
       connection.socketId = socketId;
       connection.prewarmClaimed = true;
@@ -365,25 +482,49 @@ export function createInternalMemoryRequestAuthority(options = {}) {
       persist();
       return { authorized: true, operationId: input.operationId, sequence: input.sequence, expiresAt: input.expiresAt };
     },
-    claim({ connectionToken, socketId, requestPath, payload, headers }) {
+    claim({ connectionToken, socketId, requestPath, payload, headers, sourceDocument, payloadSourceMode } = {}) {
       checkReady();
       prune();
-      if (!digestPattern.test(connectionToken) || !text(socketId)) reject("INTERNAL_MEMORY_AUTHORIZATION_REQUIRED");
+      const summary = value => typeof value === "string" && value.length <= 256 ? sha256(value).slice(0, 16) : undefined;
+      const connectionHash = summary(connectionToken);
+      const refuseClaim = (code, failedField, reason, permit, status = 403) => {
+        const error = failure(code, status);
+        error.diagnostics = internalMemoryClaimRejectionDiagnostics({ schemaVersion: 1, failedField, reason,
+          connectionHash, operationHash: summary(permit?.operationId), sequence: permit?.sequence, payloadSourceMode });
+        throw error;
+      };
+      if (!digestPattern.test(connectionToken) || !text(socketId)) {
+        refuseClaim("INTERNAL_MEMORY_AUTHORIZATION_REQUIRED", !digestPattern.test(connectionToken) ? "connectionToken" : "socketId", "authorization_required");
+      }
       const connection = connections.get(sha256(connectionToken));
-      if (!connection || connection.revoked || !connection.permits.length) reject("INTERNAL_MEMORY_AUTHORIZATION_REQUIRED");
-      if (connection.socketId !== null && connection.socketId !== socketId) reject("INTERNAL_MEMORY_CONNECTION_MISMATCH");
+      if (!connection || connection.revoked || !connection.permits.length) {
+        refuseClaim("INTERNAL_MEMORY_AUTHORIZATION_REQUIRED", "permit", "authorization_required");
+      }
+      if (connection.socketId !== null && connection.socketId !== socketId) {
+        refuseClaim("INTERNAL_MEMORY_CONNECTION_MISMATCH", "socketId", "connection_mismatch", connection.permits[0]);
+      }
+      if (!object(payload)) reject("INTERNAL_MEMORY_PAYLOAD_INVALID");
       const descriptor = classifyInternalMemoryRequest(payload, headers);
       const permit = connection.permits[0];
-      const payloadSha256 = internalMemoryPayloadSha256(payload);
+      const normalizedPath = typeof requestPath === "string" ? requestPath.split("?")[0] : requestPath;
+      const payloadSha256 = resolveClaimPayloadSha256(payload, sourceDocument);
       const projected = descriptor && { ...descriptor.metadata };
       if (projected) delete projected.tool_namespaces_info;
-      if (!descriptor || payload.generate === false || descriptor.kind !== permit.kind || requestPath !== permit.requestPath
-        || descriptor.nativeThreadId !== permit.nativeThreadId || descriptor.nativeTurnId !== permit.nativeTurnId
-        || metadataHash(descriptor.metadata) !== permit.metadataSha256
-          && !(permit.payloadSha256 === null && metadataHash(projected) === permit.metadataSha256)
-        || permit.payloadSha256 !== null && payloadSha256 !== permit.payloadSha256) reject("INTERNAL_MEMORY_REQUEST_MISMATCH");
+      if (!descriptor) refuseClaim("INTERNAL_MEMORY_REQUEST_MISMATCH", "descriptor", "descriptor_missing", permit);
+      if (payload.generate === false) refuseClaim("INTERNAL_MEMORY_REQUEST_MISMATCH", "generate", "prewarm_not_generation", permit);
+      if (descriptor.kind !== permit.kind) refuseClaim("INTERNAL_MEMORY_REQUEST_MISMATCH", "kind", "kind_mismatch", permit);
+      if (normalizedPath !== permit.requestPath) refuseClaim("INTERNAL_MEMORY_REQUEST_MISMATCH", "requestPath", "path_mismatch", permit);
+      if (descriptor.nativeThreadId !== permit.nativeThreadId) refuseClaim("INTERNAL_MEMORY_REQUEST_MISMATCH", "nativeThreadId", "thread_mismatch", permit);
+      if (descriptor.nativeTurnId !== permit.nativeTurnId) refuseClaim("INTERNAL_MEMORY_REQUEST_MISMATCH", "nativeTurnId", "turn_mismatch", permit);
+      if (metadataHash(descriptor.metadata) !== permit.metadataSha256
+        && !(permit.payloadSha256 === null && metadataHash(projected) === permit.metadataSha256)) {
+        refuseClaim("INTERNAL_MEMORY_REQUEST_MISMATCH", "metadata", "metadata_mismatch", permit);
+      }
+      if (permit.payloadSha256 !== null && payloadSha256 !== permit.payloadSha256) {
+        refuseClaim("INTERNAL_MEMORY_REQUEST_MISMATCH", "payloadSha256", "payload_mismatch", permit);
+      }
       const operation = operations.get(permit.operationId);
-      if (unresolved(operation)) reject("INTERNAL_MEMORY_OPERATION_UNRESOLVED", 409);
+      if (unresolved(operation)) refuseClaim("INTERNAL_MEMORY_OPERATION_UNRESOLVED", "operationId", "operation_unresolved", permit, 409);
       if (operation.steps.some(step => step.payloadSha256 === payloadSha256 && step.state === "COMPLETED")) {
         connection.permits.shift();
         const rejected = operation.steps.find(step => step.step === permit.step);
@@ -393,12 +534,12 @@ export function createInternalMemoryRequestAuthority(options = {}) {
           rejected.reason = "completed_payload_replay";
           persist();
         }
-        reject("INTERNAL_MEMORY_REPLAY", 409);
+        refuseClaim("INTERNAL_MEMORY_REPLAY", "payloadSha256", "completed_payload_replay", permit, 409);
       }
       connection.socketId = socketId;
       connection.permits.shift();
       const step = operation.steps.find(step => step.step === permit.step);
-      if (!step || step.state !== "AUTHORIZED") reject("INTERNAL_MEMORY_CLAIM_INVALID");
+      if (!step || step.state !== "AUTHORIZED") refuseClaim("INTERNAL_MEMORY_CLAIM_INVALID", "permit", "claim_invalid", permit);
       step.payloadSha256 = payloadSha256;
       step.state = "SENDING";
       connection.generationConsumed = true;

@@ -10,6 +10,18 @@ const safeToken = value => typeof value === "string" && /^[a-zA-Z][a-zA-Z0-9_]{0
 const nonnegative = value => Number.isSafeInteger(value) && value >= 0;
 const httpStatus = value => Number.isInteger(value) && value >= 100 && value <= 599;
 const userInterrupted = event => event.userRequested === true && event.reason === "user_interrupt";
+const firstReconnectGraceMs = 10000;
+const briefNetworkFaults = new Set(["WS_CONNECTION_ERROR", "WS_CONNECTION_CLOSED", "WS_SEND_ERROR"]);
+
+function briefReconnect(event, details, cycle) {
+  return event.zeroDeliveryNetworkRetry === true && cycle?.kind === "ws_reconnect"
+    && details.operationId === details.requestId && details.requestKind === "turn"
+    && details.transport === "ws" && details.retryAction === "reconnect" && !details.waitContext
+    && details.retryNumber === 1 && textId(details.recoveryCycleId) && nonnegative(details.startedAt)
+    && briefNetworkFaults.has(details.reason) && ["temporary", "acceptance_unknown"].includes(details.category)
+    && !details.httpStatusCode && (details.retryAfterMs === undefined || details.retryAfterMs <= 5000)
+    && !details.failureDiagnostics?.progressObserved;
+}
 
 function safeFailureDiagnostics(input) {
   if (!input || typeof input !== "object") return undefined;
@@ -193,6 +205,26 @@ export function createRecoveryNotificationRouter({ ownerId, nativeSourceId, bind
   const pending = new WeakMap();
   const subscriptions = new Map();
   const records = new Map();
+  const deferred = new Map();
+  const recentReconnects = [];
+  const discard = key => {
+    const notice = deferred.get(key);
+    if (notice) {
+      clearTimeout(notice.timer);
+      deferred.delete(key);
+    }
+    return notice;
+  };
+  const discardSubscription = subscription => {
+    for (const [key, notice] of deferred) if (notice.subscription === subscription) discard(key);
+  };
+  const clustered = now => {
+    recentReconnects.push(now);
+    if (recentReconnects.length > 3) recentReconnects.shift();
+    if (recentReconnects.length < 3 || now - recentReconnects[0] >= firstReconnectGraceMs) return false;
+    for (const notice of [...deferred.values()]) notice.flush();
+    return true;
+  };
   const trim = map => { while (map.size > limit) map.delete(map.keys().next().value); };
   return {
     expectTurn(client, threadId, requestId = Symbol(), connectionGeneration = client.metadataUpstreamGeneration) {
@@ -219,12 +251,17 @@ export function createRecoveryNotificationRouter({ ownerId, nativeSourceId, bind
         requests.delete(expected[0]);
         const previous = subscriptions.get(threadId);
         if (previous && previous.turnId === turnId && previous.client !== client) return false;
+        if (previous) discardSubscription(previous);
         subscriptions.set(threadId, { client, turnId, connectionGeneration, active: true });
+        if (subscriptions.size > limit) discardSubscription(subscriptions.values().next().value);
         trim(subscriptions);
         return true;
       }
       const subscription = subscriptions.get(threadId);
-      if (message.method === "turn/completed" && subscription?.turnId === turnId) subscription.active = false;
+      if (message.method === "turn/completed" && subscription?.turnId === turnId) {
+        subscription.active = false;
+        discardSubscription(subscription);
+      }
       return subscription?.active === true && subscription.client === client && subscription.turnId === turnId;
     },
     accept(envelope) {
@@ -246,7 +283,10 @@ export function createRecoveryNotificationRouter({ ownerId, nativeSourceId, bind
       if (!previous && records.size >= limit) {
         for (const [recordKey, record] of records) {
           const active = subscriptions.get(record.threadId);
-          if (!active?.active || active.turnId !== record.turnId) records.delete(recordKey);
+          if (!active?.active || active.turnId !== record.turnId) {
+            discard(recordKey);
+            records.delete(recordKey);
+          }
         }
         if (records.size >= limit) return { accepted: false };
       }
@@ -259,6 +299,7 @@ export function createRecoveryNotificationRouter({ ownerId, nativeSourceId, bind
           ? details.acceptance === "unknown" ? "verify_request_state" : "cancel_or_verify" : "none",
         terminal: terminal.has(event.phase), noticeKeys: event.phase === "resumed" ? {} : { ...previous?.noticeKeys } };
       records.set(key, record);
+      const priorNotice = discard(key);
       const cycle = automaticRecoveryCycle(details, recoveryCycle);
       const mergedCycle = cycle ? JSON.stringify([producer, cycle]) : null;
       if (mergedCycle !== record.noticeKeys.automaticRecoveryCycle) delete record.noticeKeys.automaticRecoveryCycle;
@@ -273,23 +314,57 @@ export function createRecoveryNotificationRouter({ ownerId, nativeSourceId, bind
         details.retryAction, details.willRetry, details.canContinueHttp, mergedCycle, details.reason, details.originalReason,
         details.category, details.code, details.acceptance, details.httpStatusCode, details.failureDiagnostics]);
       if (record.noticeKeys[record.progressState] === noticeKey) return { accepted: true, notified: false };
-      const status = details.httpStatusCode >= 400 ? details.httpStatusCode : null;
-      const notification = { method: "error", params: { threadId: event.threadId, turnId: event.turnId,
-        willRetry: details.willRetry, error: { message: recoveryMessage(details),
-          additionalDetails: JSON.stringify({ modelRecovery: { version: 1, ...details, progressState: record.progressState } }),
-          ...(status ? { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: status } } } : {}) } } };
-      const sent = sendNotification(subscription.client, notification, { connectionGeneration: subscription.connectionGeneration });
-      if (sent === true) {
-        record.noticeKeys[record.progressState] = noticeKey;
-        if (mergedCycle && (event.phase === "waiting" || recoveryCycle.kind === "http_retry")) {
-          record.noticeKeys.automaticRecoveryCycle = mergedCycle;
+      const publish = delayed => {
+        const status = details.httpStatusCode >= 400 ? details.httpStatusCode : null;
+        const message = delayed
+          ? `模型连接仍在恢复，${details.phase === "waiting" ? "正在等待" : "正在进行"}第1次 WebSocket 重连，可取消当前回合`
+          : recoveryMessage(details);
+        const notification = { method: "error", params: { threadId: details.threadId, turnId: details.turnId,
+          willRetry: details.willRetry, error: { message,
+            additionalDetails: JSON.stringify({ modelRecovery: { version: 1, ...details, progressState: record.progressState } }),
+            ...(status ? { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: status } } } : {}) } } };
+        const sent = sendNotification(subscription.client, notification, { connectionGeneration: subscription.connectionGeneration });
+        if (sent === true) {
+          record.noticeKeys[record.progressState] = noticeKey;
+          if (mergedCycle && (delayed || details.phase === "waiting" || recoveryCycle.kind === "http_retry")) {
+            record.noticeKeys.automaticRecoveryCycle = mergedCycle;
+          }
+        }
+        return sent === true;
+      };
+      if (mergedCycle && briefReconnect(event, details, recoveryCycle)
+        && (!previous && details.phase === "waiting" && details.sequence === 1 || priorNotice?.cycle === mergedCycle)) {
+        const now = Date.now();
+        const remaining = Math.min(details.startedAt, now) + firstReconnectGraceMs - now;
+        if (remaining > 0 && (priorNotice || !clustered(now))) {
+          const flush = () => {
+            if (deferred.get(key)?.flush !== flush) return;
+            discard(key);
+            if (records.get(key) !== record || subscriptions.get(details.threadId) !== subscription
+              || !subscription.active || subscription.client.closed
+              || subscription.client.metadataUpstreamGeneration !== subscription.connectionGeneration) return;
+            try {
+              const binding = bindingFor(details.threadId, details.turnId, details.requestId);
+              if (recoveryIdentityMatches(envelope, binding) && JSON.stringify(binding.current) === JSON.stringify(envelope)) publish(true);
+            } catch {}
+          };
+          const timer = setTimeout(flush, remaining);
+          timer.unref?.();
+          deferred.set(key, { timer, subscription, cycle: mergedCycle, flush });
+          return { accepted: true, notified: false };
+        }
+        if (remaining <= 0 || details.phase === "waiting" && details.retryAfterMs > 0 && now >= details.startedAt + details.retryAfterMs) {
+          return { accepted: true, notified: publish(true) };
         }
       }
-      return { accepted: true, notified: sent === true };
+      return { accepted: true, notified: publish(false) };
     },
     closeClient(client) {
       pending.delete(client);
-      for (const subscription of subscriptions.values()) if (subscription.client === client) subscription.active = false;
+      for (const subscription of subscriptions.values()) if (subscription.client === client) {
+        subscription.active = false;
+        discardSubscription(subscription);
+      }
     },
     status() { return [...records.values()].map(({ noticeKeys, terminal: finished, ...record }) => structuredClone(record)); },
   };

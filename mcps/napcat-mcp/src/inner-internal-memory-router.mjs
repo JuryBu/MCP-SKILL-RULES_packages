@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import { createNativeProcessConnectionVerifier } from "./native-process-connection-identity.mjs";
-import { classifyInternalMemoryRequest, classifyInternalMemoryPrewarmRequest, internalMemoryPayloadSha256, internalMemoryRejectionDiagnostics, INTERNAL_MEMORY_CONNECTION_HEADER } from "./internal-memory-request-authority.mjs";
+import { classifyInternalMemoryRequest, classifyInternalMemoryPrewarmRequest, internalMemoryPayloadSha256, internalMemoryPayloadSha256FromDocument, internalMemoryRejectionDiagnostics, INTERNAL_MEMORY_CONNECTION_HEADER } from "./internal-memory-request-authority.mjs";
 import { nativeResponseMetadataHeader } from "./native-responses-ws-bridge.mjs";
+import { rootSourcePayload } from "./source-root-admission.mjs";
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const sameIdentity = (first, second) => first && second && ["pid", "parentPid", "creationTime", "executablePath", "generation"]
@@ -106,8 +107,9 @@ export function createInnerInternalMemoryRouter(options) {
     }
   }
 
-  async function prepareConnection({ payload, request }) {
-    if (!classifyInternalMemoryPrewarmRequest(payload)) return null;
+  async function prepareConnection({ payload, request, sourceDocument }) {
+    const document = sourceDocument ?? rootSourcePayload(payload)?.document ?? null;
+    if (!classifyInternalMemoryPrewarmRequest(payload, { sourceDocument: document })) return null;
     const requestPath = String(request.url ?? "").split("?")[0];
     if (!["/v1/responses", "/backend-api/codex/responses"].includes(requestPath)) fail("INTERNAL_MEMORY_REQUEST_PATH_INVALID");
     requireOpen(request);
@@ -127,9 +129,13 @@ export function createInnerInternalMemoryRouter(options) {
     const task = binding.pending.then(async () => {
       try {
         validate();
+        const payloadSha256 = document
+          ? await internalMemoryPayloadSha256FromDocument(document, { signal: binding.abort.signal })
+          : internalMemoryPayloadSha256(payload);
+        validate();
         const result = await options.control(worker, "prepareInternalMemoryConnection", { connection: {
           connectionToken: binding.token, nativeGeneration: verified.identity.generation, nativePid: verified.identity.pid,
-          requestPath, payloadSha256: internalMemoryPayloadSha256(payload),
+          requestPath, payloadSha256,
         } });
         if (result?.prepared !== true) fail("INTERNAL_MEMORY_PREWARM_REGISTRATION_UNKNOWN");
         const latest = await options.getExpectedIdentity({ signal: binding.abort.signal });
@@ -149,7 +155,8 @@ export function createInnerInternalMemoryRouter(options) {
     return task;
   }
 
-  async function acquire({ payload = null, request }) {
+  async function acquire({ payload = null, request, sourceDocument }) {
+    const document = payload === null ? null : (sourceDocument ?? rootSourcePayload(payload)?.document ?? null);
     const descriptor = classifyInternalMemoryRequest(payload, request.headers);
     if (!descriptor) return null;
     const requestPath = String(request.url ?? "").split("?")[0];
@@ -197,11 +204,18 @@ export function createInnerInternalMemoryRouter(options) {
         requireOpen(request);
         if (binding.closed || !sameIdentity(identity, latest)) fail("INTERNAL_MEMORY_IDENTITY_CHANGED");
         if (!workerMatches(operation.worker, operation.workerPin)) fail("COORDINATOR_WORKER_UNAVAILABLE");
+        const payloadSha256 = payload === null ? null
+          : document ? await internalMemoryPayloadSha256FromDocument(document, { signal: binding.abort.signal })
+            : internalMemoryPayloadSha256(payload);
+        if (document) {
+          requireOpen(request);
+          if (binding.closed || binding.quarantined || !workerMatches(operation.worker, operation.workerPin)) fail("INTERNAL_MEMORY_CONNECTION_CHANGED");
+        }
         let constructedAt;
         const grant = { operationId: operation.operationId, nativeGeneration: identity.generation, nativePid: identity.pid,
           connectionToken: binding.token, sequence: ++binding.sequence, kind: descriptor.kind,
           nativeThreadId: descriptor.nativeThreadId, nativeTurnId: descriptor.nativeTurnId, requestPath,
-          metadata: descriptor.metadata, payloadSha256: payload === null ? null : internalMemoryPayloadSha256(payload),
+          metadata: descriptor.metadata, payloadSha256,
           expiresAt: (constructedAt = now()) + 120000, diagnostics: { ...bindingDiagnostics(binding), constructedAt } };
         operation.revision += 1;
         changed();

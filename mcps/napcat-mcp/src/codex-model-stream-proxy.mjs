@@ -30,8 +30,8 @@ import { createModelOperationLedger } from "./model-operation-ledger.mjs";
 import { normalizeInputItemMetadataForComparison } from "./model-input-comparison.mjs";
 import { attachNativeResponsesBridge } from "./native-responses-ws-bridge.mjs";
 import { hasRequestCompactionTrigger, isCompactionProgressEvent } from "./incremental-responses-transport.mjs";
-import { createInternalMemoryRequestAuthority, classifyInternalMemoryRequest, takeInternalMemoryConnectionHeader,
-  INTERNAL_MEMORY_CONNECTION_HEADER } from "./internal-memory-request-authority.mjs";
+import { createInternalMemoryRequestAuthority, classifyInternalMemoryPrewarmRequest, classifyInternalMemoryRequest, takeInternalMemoryConnectionHeader,
+  INTERNAL_MEMORY_CONNECTION_HEADER, internalMemoryClaimRejectionDiagnostics, internalMemoryPayloadSha256FromDocument } from "./internal-memory-request-authority.mjs";
 export { classifyInternalMemoryRequest, internalMemoryPayloadSha256 } from "./internal-memory-request-authority.mjs";
 
 const DEFAULT_FIRST_PROGRESS_TIMEOUT_MS = 40_000;
@@ -1764,7 +1764,7 @@ export function createCodexModelStreamProxy(options = {}) {
       state.currentAbort?.();
     });
     try {
-      const pathname = String(request.url ?? "");
+      const pathname = String(request.url ?? "").split("?")[0];
       if (request.method !== "POST" || !/^\/(?:v1|backend-api\/codex)\/responses(?:\/compact)?$/u.test(pathname)) {
         throw Object.assign(new Error(), { code: "INTERNAL_MEMORY_PATH_MISMATCH", statusCode: 403 });
       }
@@ -1778,7 +1778,7 @@ export function createCodexModelStreamProxy(options = {}) {
       if (!lease.reserve(inspected.decodedBytes)) throw Object.assign(new Error(), { code: "INTERNAL_MEMORY_CAPACITY", statusCode: 503 });
       if (state.cancelled) return;
       context = internalMemory.claim({ connectionToken, socketId: `http:${crypto.createHash("sha256").update(connectionToken).digest("hex")}`, requestPath: pathname,
-        payload: inspected.payload, headers: request.headers });
+        payload: inspected.payload, headers: request.headers, payloadSourceMode: "http_inline" });
       state.threadId = context.bindingKey;
       state.turnId = context.nativeTurnId;
       const targetUrl = new URL(pathname, upstreamOrigin);
@@ -1820,6 +1820,11 @@ export function createCodexModelStreamProxy(options = {}) {
       else counters.failed += 1;
     } catch (error) {
       try { settle({ kind: "failed" }); } catch {}
+      const diagnostics = internalMemoryClaimRejectionDiagnostics(error?.diagnostics);
+      if (diagnostics || typeof error?.code === "string" && error.code.startsWith("INTERNAL_MEMORY_")) {
+        onEvent({ type: "internal_memory_http_rejected", requestId, code: error?.code ?? "INTERNAL_MEMORY_REQUEST_FAILED",
+          statusCode: error?.statusCode ?? 503, ...(diagnostics ? { diagnostics } : {}) });
+      }
       request.resume();
       internalFailure(response, error);
     } finally {
@@ -3094,22 +3099,44 @@ export function createCodexModelStreamProxy(options = {}) {
       },
       async executeHttpAttempt({ context, operationId, metadata, requestPath, payload, prepared, headers, signal, downstream, isTerminal,
         attemptNumber, observeDirectHttpTransmission }) {
-        const identity = classifyCodexModelRequest({ method: "POST", url: requestPath, headers });
+        const isInternalMemoryHttp = Boolean(context?.internalMemory);
         const pathname = String(requestPath ?? "").split("?")[0];
-        const compactionRequest = identity.requestKind === "compaction";
         const reject = code => Object.assign(new Error(code), { code, localRequestFailure: true,
           requestAccepted: false, requestTransmissionState: "not_sent" });
-        if (!context?.key || context.operationId !== operationId || context.key !== attemptKey(identity)
-          || identity.threadId !== metadata.thread_id || identity.turnId !== metadata.turn_id
-          || !["turn", "compaction"].includes(identity.requestKind) || payload.generate === false
-          || compactionRequest && metadata.request_kind !== "compaction"
-          || !["/v1/responses", "/backend-api/codex/responses"].includes(pathname)) throw reject("NATIVE_HTTP_IDENTITY_REQUIRED");
+        let compactionRequest = false;
+        let stateThreadId;
+        let stateTurnId;
+        let stateRequestKind;
+        if (isInternalMemoryHttp) {
+          if (!prepared?.sourceBased || context.key || context.operationId !== operationId
+            || payload.generate === false || !["extract", "consolidate", "compaction"].includes(context.internalMemory.kind)
+            || context.internalMemory.kind === "compaction" && metadata.request_kind !== "compaction"
+            || !["/v1/responses", "/backend-api/codex/responses"].includes(pathname)) {
+            throw reject("INTERNAL_MEMORY_DESCRIPTOR_INVALID");
+          }
+          compactionRequest = context.internalMemory.kind === "compaction";
+          stateThreadId = context.internalMemory.bindingKey;
+          stateTurnId = context.internalMemory.nativeTurnId;
+          stateRequestKind = context.internalMemory.kind;
+        } else {
+          const identity = classifyCodexModelRequest({ method: "POST", url: requestPath, headers });
+          compactionRequest = identity.requestKind === "compaction";
+          if (!context?.key || context.operationId !== operationId || context.key !== attemptKey(identity)
+            || identity.threadId !== metadata.thread_id || identity.turnId !== metadata.turn_id
+            || !["turn", "compaction"].includes(identity.requestKind) || payload.generate === false
+            || compactionRequest && metadata.request_kind !== "compaction"
+            || !["/v1/responses", "/backend-api/codex/responses"].includes(pathname)) throw reject("NATIVE_HTTP_IDENTITY_REQUIRED");
+          stateThreadId = identity.threadId;
+          stateTurnId = identity.turnId;
+          stateRequestKind = identity.requestKind;
+        }
         const lease = requestBufferBudget.lease();
         if (!lease.reserve(JSON_REQUEST_WORKSPACE_BYTES)) { lease.release(); throw reject("NATIVE_HTTP_BUFFER_CAPACITY"); }
         let requestBody;
         try {
           if (prepared?.sourceBased) {
-            const source = await createSourceHttpRequestBody(prepared.inspected.sourceDocument, { signal });
+            const source = await createSourceHttpRequestBody(prepared.inspected.sourceDocument, { signal,
+              normalizeLocalNotices: !isInternalMemoryHttp });
             requestBody = createSourceRequestBodyOwner(source, { retainUntilReleased: true, onRelease: () => lease.release() });
             await source.release();
           } else {
@@ -3122,7 +3149,8 @@ export function createCodexModelStreamProxy(options = {}) {
           }
         } catch (error) { lease.release(); throw error; }
         const bytes = requestBody.bytes;
-        const state = { requestId: operationId, threadId: identity.threadId, turnId: identity.turnId, requestKind: identity.requestKind,
+        const state = { requestId: operationId, threadId: stateThreadId, turnId: stateTurnId, requestKind: stateRequestKind,
+          ...(isInternalMemoryHttp ? { internalMemory: true } : {}),
           cancelled: false, currentAbort: null, downstreamFrames: 0, recovery: createStreamRecovery(operationId) };
         const cancel = () => {
           if (isTerminal()) return;
@@ -3135,6 +3163,7 @@ export function createCodexModelStreamProxy(options = {}) {
 
           const httpHeaders = { ...headers, accept: "text/event-stream", "content-type": "application/json" };
           delete httpHeaders["content-encoding"];
+          delete httpHeaders[INTERNAL_MEMORY_CONNECTION_HEADER];
           if (compactionRequest) {
             const sourceDocument = prepared?.sourceBased ? prepared.inspected.sourceDocument : null;
             const responsesLite = sourceDocument?.getNode(["client_metadata", "ws_request_header_x_openai_internal_codex_responses_lite"]);
@@ -3148,7 +3177,8 @@ export function createCodexModelStreamProxy(options = {}) {
           if (httpBeta) httpHeaders["openai-beta"] = httpBeta;
           else delete httpHeaders["openai-beta"];
           signal.addEventListener("abort", cancel, { once: true });
-          nativeEvent({ type: "native_http_attempt_started", operationId, attemptNumber, bytes });
+          nativeEvent({ type: "native_http_attempt_started", operationId, attemptNumber, bytes,
+            ...(isInternalMemoryHttp ? { internalMemory: true } : {}) });
           if (attemptNumber > 1) counters.retrySignals += 1;
           const outcome = await executeTurnAttempt({ requestBody, downstream, headers: httpHeaders, method: "POST",
             requestEffectsPossible: requestMayRunExternalEffects(payload, {
@@ -3160,19 +3190,24 @@ export function createCodexModelStreamProxy(options = {}) {
             compactionAttemptTimeoutMs, compactionRequest, preserveUpstreamFailure: compactionRequest,
             toolPreparationGraceMs, bufferedToolIdentityHashes, bufferedToolPreparationGraceMs,
             adaptiveRegistry, adaptiveKey: null, adaptiveWaitLimitMs, consecutiveWaitLimitMs,
-            priorWaitState: compactionRequest ? undefined : context.nativeHttpWaitState,
+            priorWaitState: compactionRequest || isInternalMemoryHttp ? undefined : context.nativeHttpWaitState,
             uploadAllowanceMs: compactionRequest ? 0 : requestUploadAllowanceMs(bytes, uploadAllowanceMsPerMiB, maxUploadAllowanceMs),
             uploadAllowanceMsPerMiB, maxUploadAllowanceMs, upstreamIdleTimeoutMs, adaptiveStreamMinSpanMs,
+            ...(isInternalMemoryHttp ? { finalAttempt: true } : {}),
             maxBufferedResponseBytes, requestState: state, nativeAttempt: attemptNumber,
-            onEvent: event => nativeEvent({ ...event, operationId, transport: "http", attemptNumber }) });
-          if (!compactionRequest) context.nativeHttpWaitState = mergeRequestWaitState(context.nativeHttpWaitState, outcome);
+            onEvent: event => nativeEvent({ ...event, operationId, transport: "http", attemptNumber,
+              ...(isInternalMemoryHttp ? { internalMemory: true } : {}) }) });
+          if (!compactionRequest && !isInternalMemoryHttp) context.nativeHttpWaitState = mergeRequestWaitState(context.nativeHttpWaitState, outcome);
           nativeEvent({ type: "native_http_attempt_finished", operationId, attemptNumber, kind: outcome.kind,
-            reason: outcome.reason, acceptance: outcome.policy?.acceptance, requestTransmissionState: outcome.requestTransmissionState });
-          if (compactionRequest && outcome.upstreamFailureEvent) {
-            const upstreamError = outcome.upstreamFailureEvent.response?.error ?? outcome.upstreamFailureEvent.error;
-            if (upstreamError && typeof upstreamError === "object" && !Array.isArray(upstreamError)) return { ...outcome, upstreamError };
+            reason: outcome.reason, acceptance: outcome.policy?.acceptance, requestTransmissionState: outcome.requestTransmissionState,
+            ...(isInternalMemoryHttp ? { internalMemory: true } : {}) });
+          const enrichedOutcome = isInternalMemoryHttp && state.internalMemoryToolOutput
+            ? { ...outcome, deliveredExecutableToolDone: true } : outcome;
+          if (compactionRequest && enrichedOutcome.upstreamFailureEvent) {
+            const upstreamError = enrichedOutcome.upstreamFailureEvent.response?.error ?? enrichedOutcome.upstreamFailureEvent.error;
+            if (upstreamError && typeof upstreamError === "object" && !Array.isArray(upstreamError)) return { ...enrichedOutcome, upstreamError };
           }
-          return outcome;
+          return enrichedOutcome;
         } finally {
           signal.removeEventListener("abort", cancel);
           await requestBody.releaseUnused();
@@ -3211,7 +3246,7 @@ export function createCodexModelStreamProxy(options = {}) {
       onUploadProgress: progress => nativeEvent({ type: "native_ws_upload_progress", ...progress }),
       onConnectionClosed: ({ connectionToken }) => internalMemory.revoke({ connectionToken }),
       onRequestStart: async ({ metadata, payload, prepared, headers, bytes, operationId, connectionToken, connectionId, requestPath, admissionLease,
-        replayNoticeScope }) => {
+        internalMemorySourceDocument, internalMemoryPayloadSourceMode, signal, replayNoticeScope }) => {
         const lease = prepared?.lease ?? admissionLease ?? requestBufferBudget.lease();
         if (!prepared?.lease && !admissionLease && !lease.reserve(bytes * 2)) {
           lease.release();
@@ -3219,16 +3254,21 @@ export function createCodexModelStreamProxy(options = {}) {
         }
         let nativeRequestValidation = null;
         try {
-        if (connectionToken !== undefined && payload.generate === false && Array.isArray(payload.input) && payload.input.length === 0
-          && metadata.request_kind === "prewarm" && !metadata.turn_id && metadata.thread_source === "memory_consolidation"
-          && payload.client_metadata?.["x-openai-subagent"] === "memory_consolidation") {
+        if (connectionToken !== undefined && classifyInternalMemoryPrewarmRequest(payload)) {
           internalMemory.claimPrewarm({ connectionToken, socketId: connectionId, requestPath, payload });
           nativeActive.set(operationId, { threadId: metadata.thread_id, turnId: metadata.turn_id });
           return { key: null, lease, operationId, internalMemoryPrewarm: true };
         }
         const descriptor = classifyInternalMemoryRequest(payload, headers);
         if (connectionToken !== undefined || descriptor) {
-          const context = internalMemory.claim({ connectionToken, socketId: connectionId, requestPath, payload, headers });
+          const sourceDocument = internalMemorySourceDocument !== undefined
+            ? internalMemorySourceDocument
+            : (prepared?.sourceBased ? prepared.inspected.sourceDocument : null);
+          if (sourceDocument) await internalMemoryPayloadSha256FromDocument(sourceDocument, { signal });
+          const payloadSourceMode = internalMemoryPayloadSourceMode
+            ?? (sourceDocument ? "source_document" : prepared ? "materialized_source" : "inline");
+          const context = internalMemory.claim({ connectionToken, socketId: connectionId, requestPath, payload, headers,
+            sourceDocument, payloadSourceMode });
           nativeActive.set(operationId, { threadId: context.bindingKey, turnId: context.nativeTurnId, internalMemory: true });
           return { key: null, lease, operationId, internalMemory: context };
         }
@@ -3285,8 +3325,14 @@ export function createCodexModelStreamProxy(options = {}) {
           ...(context.internalMemory ? { requestAccepted: error?.requestAccepted } : {}),
           progressObserved, toolDelivered: deliveredExecutableToolDone, wsCloseCode: error?.closeCode,
         });
-        if (context.internalMemory) internalMemory.settle(context.internalMemory, { kind, policy, progressObserved,
-          requestStarted, deliveredExecutableToolDone, event, responseId: event?.response?.id });
+        if (context.internalMemory) internalMemory.settle(context.internalMemory, { kind, policy,
+          progressObserved: Boolean(progressObserved || httpOutcome?.progressObserved),
+          requestStarted,
+          deliveredExecutableToolDone: Boolean(deliveredExecutableToolDone || httpOutcome?.deliveredExecutableToolDone),
+          toolItemTypes: httpOutcome?.toolItemTypes,
+          sawReplayUnsafeContent: httpOutcome?.sawReplayUnsafeContent,
+          sawSubstantiveWork: httpOutcome?.sawSubstantiveWork,
+          event, responseId: event?.response?.id });
         else {
            const retainUnresolved = evaluateStopOrReconciliationBoundary({ completed: kind === "completed",
              existingProtection: kind !== "completed" && requiresReconciliation === true

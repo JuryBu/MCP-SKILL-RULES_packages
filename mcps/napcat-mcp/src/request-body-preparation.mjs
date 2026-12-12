@@ -205,13 +205,13 @@ export async function prepareRequestBodySource(request, { lease, inspector, cont
   }
 }
 
-export async function createSourceHttpRequestBody(document, { signal, directory } = {}) {
+export async function createSourceHttpRequestBody(document, { signal, directory, normalizeLocalNotices = true } = {}) {
   async function* chunks() {
     yield Buffer.from('{"stream":true');
     let pending;
     let first = true;
     for await (const chunk of document.originalChunks({ omitRootFields: ["type", "generate", "previous_response_id", "stream"],
-      normalizeLocalNotices: true, signal })) {
+      normalizeLocalNotices, signal })) {
       if (first) { first = false; continue; }
       if (pending) yield pending;
       else if (chunk.toString() !== "}") yield Buffer.from(",");
