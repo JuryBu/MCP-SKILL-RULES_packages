@@ -50,7 +50,105 @@ pub struct ServeArgs {
     pub recover_terminated: bool,
 }
 
+#[cfg(windows)]
+pub(crate) fn normalize_windows_process_priority() {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetPriorityClass, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+        IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    };
+
+    unsafe {
+        let proc_handle = GetCurrentProcess();
+        let cur_class = GetPriorityClass(proc_handle);
+        if cur_class == BELOW_NORMAL_PRIORITY_CLASS || cur_class == IDLE_PRIORITY_CLASS {
+            let _ = SetPriorityClass(proc_handle, NORMAL_PRIORITY_CLASS);
+        }
+
+        // Windows Task Scheduler defaults to `<Priority>7</Priority>`, which also lowers
+        // ProcessIoPriority (33 -> Low=1) and ProcessPagePriority (39 -> Low=2), starving
+        // SQLite WAL checkpoints under concurrent disk copies. Restore to standard Normal
+        // (IoPriority=2, PagePriority=5) only when below normal; never elevate above Normal.
+        type NtQueryInfoProc = unsafe extern "system" fn(
+            HANDLE,
+            u32,
+            *mut core::ffi::c_void,
+            u32,
+            *mut u32,
+        ) -> i32;
+        type NtSetInfoProc = unsafe extern "system" fn(
+            HANDLE,
+            u32,
+            *const core::ffi::c_void,
+            u32,
+        ) -> i32;
+
+        let ntdll_w: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(ntdll_w.as_ptr());
+        if hmod.is_null() {
+            return;
+        }
+        let q_ptr = GetProcAddress(hmod, b"NtQueryInformationProcess\0".as_ptr());
+        let s_ptr = GetProcAddress(hmod, b"NtSetInformationProcess\0".as_ptr());
+        if let (Some(q_fn), Some(s_fn)) = (q_ptr, s_ptr) {
+            let nt_query: NtQueryInfoProc = core::mem::transmute(q_fn);
+            let nt_set: NtSetInfoProc = core::mem::transmute(s_fn);
+
+            const PROCESS_IO_PRIORITY: u32 = 33;
+            const IO_PRIORITY_NORMAL: u32 = 2;
+            let mut io_prio: u32 = 0;
+            let mut ret_len: u32 = 0;
+            if nt_query(
+                proc_handle,
+                PROCESS_IO_PRIORITY,
+                (&mut io_prio as *mut u32).cast(),
+                core::mem::size_of::<u32>() as u32,
+                &mut ret_len,
+            ) == 0
+                && ret_len == core::mem::size_of::<u32>() as u32
+                && io_prio < IO_PRIORITY_NORMAL
+            {
+                let normal = IO_PRIORITY_NORMAL;
+                let _ = nt_set(
+                    proc_handle,
+                    PROCESS_IO_PRIORITY,
+                    (&normal as *const u32).cast(),
+                    core::mem::size_of::<u32>() as u32,
+                );
+            }
+
+            const PROCESS_PAGE_PRIORITY: u32 = 39;
+            const MEMORY_PRIORITY_NORMAL: u32 = 5;
+            let mut page_prio: u32 = 0;
+            ret_len = 0;
+            if nt_query(
+                proc_handle,
+                PROCESS_PAGE_PRIORITY,
+                (&mut page_prio as *mut u32).cast(),
+                core::mem::size_of::<u32>() as u32,
+                &mut ret_len,
+            ) == 0
+                && ret_len == core::mem::size_of::<u32>() as u32
+                && page_prio < MEMORY_PRIORITY_NORMAL
+            {
+                let normal = MEMORY_PRIORITY_NORMAL;
+                let _ = nt_set(
+                    proc_handle,
+                    PROCESS_PAGE_PRIORITY,
+                    (&normal as *const u32).cast(),
+                    core::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn normalize_windows_process_priority() {}
+
 pub async fn run(args: ServeArgs) -> i32 {
+    normalize_windows_process_priority();
     match run_inner(args).await {
         Ok(()) => 0,
         Err(err) => {
@@ -252,6 +350,9 @@ async fn run_inner(args: ServeArgs) -> Result<(), String> {
         }
     }
     drop(bg_handles);
+    // Wait briefly for any in-flight `with_store` / serialized blocking SQLite write task
+    // to finish and release the store gate before closing the runtime lease.
+    engine.wait_store_idle(Duration::from_millis(800)).await;
     drop(engine);
     let _ = lease.close();
     drop(lease);

@@ -1115,6 +1115,9 @@ fn read_stderr_tail(stderr_tail: &Arc<Mutex<String>>) -> String {
 
 pub async fn run(args: LaunchArgs) -> i32 {
     let is_start = args.start;
+    if is_start {
+        crate::serve::normalize_windows_process_priority();
+    }
     let mode = if is_start { "--start" } else { "--check" };
 
     let spec_raw = match fs::read_to_string(&args.spec) {

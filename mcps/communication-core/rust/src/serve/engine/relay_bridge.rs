@@ -419,13 +419,14 @@ impl M4RelayBridge {
         let engine_brd = Arc::clone(&engine);
         handles.push(tokio::spawn(async move {
             // Recover any interrupted `sending` file sync / `dispatching` outbox rows from previous boot
-            {
-                let mut store = engine_brd.lock_store();
-                let _ = store.recover_interrupted_board_sync(
-                    Utc::now().timestamp_millis(),
-                    BOARD_FILE_SENDING_LEASE_MS,
-                );
-            }
+            engine_brd
+                .with_store(move |store| {
+                    let _ = store.recover_interrupted_board_sync(
+                        Utc::now().timestamp_millis(),
+                        BOARD_FILE_SENDING_LEASE_MS,
+                    );
+                })
+                .await;
             loop {
                 tokio::select! {
                     _ = bridge_brd.shutdown.cancelled() => break,
@@ -546,18 +547,17 @@ impl M4RelayBridge {
 
     async fn drain_relay_outbox_once(&self, engine: &CoreEngine) {
         let now_ms = Utc::now().timestamp_millis();
-        let ready = {
-            let store = engine.lock_store();
-            store.ready_relay_acks(now_ms, 16).unwrap_or_default()
-        };
+        let ready = engine
+            .with_store(move |store| store.ready_relay_acks(now_ms, 16).unwrap_or_default())
+            .await;
         for item in ready {
             let Some(event_id) = item.get("event_id").and_then(Value::as_str) else {
                 continue;
             };
-            let claimed = {
-                let store = engine.lock_store();
-                store.claim_relay_ack(event_id, now_ms).ok().flatten()
-            };
+            let eid_claim = event_id.to_string();
+            let claimed = engine
+                .with_store(move |store| store.claim_relay_ack(&eid_claim, now_ms).ok().flatten())
+                .await;
             let Some(rec) = claimed else {
                 continue;
             };
@@ -644,8 +644,13 @@ impl M4RelayBridge {
                 Err(e) if e.known_unsent() => RelayAckOutcome::FailedBeforeSend,
                 Err(_) => RelayAckOutcome::Unknown,
             };
-            let store = engine.lock_store();
-            let _ = store.settle_relay_ack(event_id, attempt, outcome, Utc::now().timestamp_millis());
+            let eid_settle = event_id.to_string();
+            let settle_ts = Utc::now().timestamp_millis();
+            engine
+                .with_store(move |store| {
+                    let _ = store.settle_relay_ack(&eid_settle, attempt, outcome, settle_ts);
+                })
+                .await;
         }
     }
 
@@ -856,32 +861,41 @@ fn pack_board_files_within_budget(
     (packed, remaining)
 }
 
-fn mark_board_files_sending(
+async fn mark_board_files_sending(
     engine: &CoreEngine,
     files: &[PreparedBoardFileSend],
     peer_mid: &str,
     now_ms: i64,
     now_iso: &str,
 ) {
-    let mut store = engine.lock_store();
-    for f in files {
-        let _ = store.patch_board_file_sync_status(
-            &f.board_id,
-            &f.file_id,
-            peer_mid,
-            BoardFileSyncPatch {
-                expected_status: f.queue_status,
-                status: BoardFileSyncStatus::Sending,
-                retry_count: None,
-                next_retry_at: Some(now_ms + BOARD_FILE_SENDING_LEASE_MS),
-                last_error: None,
-                now_iso,
-            },
-        );
-    }
+    let items: Vec<(String, String, BoardFileSyncStatus)> = files
+        .iter()
+        .map(|f| (f.board_id.clone(), f.file_id.clone(), f.queue_status))
+        .collect();
+    let peer = peer_mid.to_string();
+    let ts = now_iso.to_string();
+    engine
+        .with_store(move |store| {
+            for (board_id, file_id, queue_status) in items {
+                let _ = store.patch_board_file_sync_status(
+                    &board_id,
+                    &file_id,
+                    &peer,
+                    BoardFileSyncPatch {
+                        expected_status: queue_status,
+                        status: BoardFileSyncStatus::Sending,
+                        retry_count: None,
+                        next_retry_at: Some(now_ms + BOARD_FILE_SENDING_LEASE_MS),
+                        last_error: None,
+                        now_iso: &ts,
+                    },
+                );
+            }
+        })
+        .await;
 }
 
-fn mark_board_files_backoff_after_send_error(
+async fn mark_board_files_backoff_after_send_error(
     engine: &CoreEngine,
     files: &[PreparedBoardFileSend],
     peer_mid: &str,
@@ -889,33 +903,43 @@ fn mark_board_files_backoff_after_send_error(
     now_ms: i64,
     now_iso: &str,
 ) {
-    let mut store = engine.lock_store();
-    for f in files {
-        let next_retry = f.queue_retry_count.saturating_add(1);
-        let permanent =
-            is_permanent_board_file_error(err_code) || next_retry > BOARD_FILE_MAX_RETRIES;
-        let (target_status, next_at) = if permanent {
-            (BoardFileSyncStatus::Failed, 0)
-        } else {
-            (
-                BoardFileSyncStatus::Pending,
-                now_ms + compute_file_retry_backoff_ms(next_retry),
-            )
-        };
-        let _ = store.patch_board_file_sync_status(
-            &f.board_id,
-            &f.file_id,
-            peer_mid,
-            BoardFileSyncPatch {
-                expected_status: BoardFileSyncStatus::Sending,
-                status: target_status,
-                retry_count: Some(next_retry),
-                next_retry_at: Some(next_at),
-                last_error: Some(Some(err_code)),
-                now_iso,
-            },
-        );
-    }
+    let items: Vec<(String, String, i64)> = files
+        .iter()
+        .map(|f| (f.board_id.clone(), f.file_id.clone(), f.queue_retry_count))
+        .collect();
+    let peer = peer_mid.to_string();
+    let code = err_code.to_string();
+    let ts = now_iso.to_string();
+    engine
+        .with_store(move |store| {
+            for (board_id, file_id, queue_retry_count) in items {
+                let next_retry = queue_retry_count.saturating_add(1);
+                let permanent =
+                    is_permanent_board_file_error(&code) || next_retry > BOARD_FILE_MAX_RETRIES;
+                let (target_status, next_at) = if permanent {
+                    (BoardFileSyncStatus::Failed, 0)
+                } else {
+                    (
+                        BoardFileSyncStatus::Pending,
+                        now_ms + compute_file_retry_backoff_ms(next_retry),
+                    )
+                };
+                let _ = store.patch_board_file_sync_status(
+                    &board_id,
+                    &file_id,
+                    &peer,
+                    BoardFileSyncPatch {
+                        expected_status: BoardFileSyncStatus::Sending,
+                        status: target_status,
+                        retry_count: Some(next_retry),
+                        next_retry_at: Some(next_at),
+                        last_error: Some(Some(&code)),
+                        now_iso: &ts,
+                    },
+                );
+            }
+        })
+        .await;
 }
 
 /// Shared board sync pass used by both production `M4RelayBridge` and cross-machine E2E tests:
@@ -943,34 +967,37 @@ pub async fn run_board_sync_pass(
     }
 
     // 1) Drain board_remote_outbox items per remote host machine (including client-submitted attachments!)
-    let mut due_outbox = Vec::new();
-    {
-        let store = engine.lock_store();
-        for peer_mid in &peer_list {
-            if peer_mid == local_machine_id {
-                continue;
+    let peers_outbox = peer_list.clone();
+    let local_mid_outbox = local_machine_id.clone();
+    let due_outbox = engine
+        .with_store(move |store| {
+            let mut out = Vec::new();
+            for peer_mid in &peers_outbox {
+                if peer_mid == &local_mid_outbox {
+                    continue;
+                }
+                if let Ok(mut items) = store.list_due_board_remote_outbox(peer_mid, now_ms, 8) {
+                    out.append(&mut items);
+                }
             }
-            if let Ok(mut items) = store.list_due_board_remote_outbox(peer_mid, now_ms, 8) {
-                due_outbox.append(&mut items);
-            }
-        }
-    }
+            out
+        })
+        .await;
     for item in due_outbox {
         if item.host_machine_id == *local_machine_id {
             continue;
         }
-        let claimed = {
-            let mut store = engine.lock_store();
-            store
-                .claim_board_remote_outbox(
-                    &item.local_post_id,
-                    &item.host_machine_id,
-                    now_ms,
-                    &now_iso,
-                )
-                .ok()
-                .flatten()
-        };
+        let lp_id = item.local_post_id.clone();
+        let hm_id = item.host_machine_id.clone();
+        let now_iso_claim = now_iso.clone();
+        let claimed = engine
+            .with_store(move |store| {
+                store
+                    .claim_board_remote_outbox(&lp_id, &hm_id, now_ms, &now_iso_claim)
+                    .ok()
+                    .flatten()
+            })
+            .await;
         let Some(rec) = claimed else {
             continue;
         };
@@ -997,21 +1024,26 @@ pub async fn run_board_sync_pass(
                 format!("{}/{}/{}", a.host, surf, a.conversation_id)
             });
         let Some(actor_source) = verified_actor_source else {
-            {
-                let mut store = engine.lock_store();
-                let _ = store.patch_board_outbox_status(
-                    &rec.local_post_id,
-                    BoardOutboxPatch {
-                        expected_status: BoardOutboxStatus::Dispatching,
-                        expected_updated_at: &rec.updated_at,
-                        status: BoardOutboxStatus::DeadLetter,
-                        retry_count: Some(rec.retry_count + 1),
-                        next_retry_at: Some(0),
-                        last_error_code: Some(Some("invalid_source_identity")),
-                        now_iso: &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                    },
-                );
-            }
+            let lp_id = rec.local_post_id.clone();
+            let exp_upd = rec.updated_at.clone();
+            let retry_next = rec.retry_count + 1;
+            let ts_now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            engine
+                .with_store(move |store| {
+                    let _ = store.patch_board_outbox_status(
+                        &lp_id,
+                        BoardOutboxPatch {
+                            expected_status: BoardOutboxStatus::Dispatching,
+                            expected_updated_at: &exp_upd,
+                            status: BoardOutboxStatus::DeadLetter,
+                            retry_count: Some(retry_next),
+                            next_retry_at: Some(0),
+                            last_error_code: Some(Some("invalid_source_identity")),
+                            now_iso: &ts_now,
+                        },
+                    );
+                })
+                .await;
             cleanup_board_outbox_dir(&engine.state_dir, &rec.local_post_id);
             continue;
         };
@@ -1078,21 +1110,26 @@ pub async fn run_board_sync_pass(
             }
         }
         if let Some(err_code) = outbox_att_error {
-            {
-                let mut store = engine.lock_store();
-                let _ = store.patch_board_outbox_status(
-                    &rec.local_post_id,
-                    BoardOutboxPatch {
-                        expected_status: BoardOutboxStatus::Dispatching,
-                        expected_updated_at: &rec.updated_at,
-                        status: BoardOutboxStatus::DeadLetter,
-                        retry_count: Some(rec.retry_count + 1),
-                        next_retry_at: Some(0),
-                        last_error_code: Some(Some(err_code)),
-                        now_iso: &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                    },
-                );
-            }
+            let lp_id = rec.local_post_id.clone();
+            let exp_upd = rec.updated_at.clone();
+            let retry_next = rec.retry_count + 1;
+            let ts_now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            engine
+                .with_store(move |store| {
+                    let _ = store.patch_board_outbox_status(
+                        &lp_id,
+                        BoardOutboxPatch {
+                            expected_status: BoardOutboxStatus::Dispatching,
+                            expected_updated_at: &exp_upd,
+                            status: BoardOutboxStatus::DeadLetter,
+                            retry_count: Some(retry_next),
+                            next_retry_at: Some(0),
+                            last_error_code: Some(Some(err_code)),
+                            now_iso: &ts_now,
+                        },
+                    );
+                })
+                .await;
             cleanup_board_outbox_dir(&engine.state_dir, &rec.local_post_id);
             continue;
         }
@@ -1128,19 +1165,26 @@ pub async fn run_board_sync_pass(
             Err(e) => (BoardOutboxStatus::Unknown, Some(now_ms + 30_000), Some(e.code), false),
         };
         {
-            let mut store = engine.lock_store();
-            let _ = store.patch_board_outbox_status(
-                &rec.local_post_id,
-                BoardOutboxPatch {
-                    expected_status: BoardOutboxStatus::Dispatching,
-                    expected_updated_at: &rec.updated_at,
-                    status: new_status,
-                    retry_count: Some(rec.retry_count + 1),
-                    next_retry_at: next_retry,
-                    last_error_code: err_code_opt.as_deref().map(Some),
-                    now_iso: &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                },
-            );
+            let lp_id = rec.local_post_id.clone();
+            let exp_upd = rec.updated_at.clone();
+            let retry_next = rec.retry_count + 1;
+            let ts_now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            engine
+                .with_store(move |store| {
+                    let _ = store.patch_board_outbox_status(
+                        &lp_id,
+                        BoardOutboxPatch {
+                            expected_status: BoardOutboxStatus::Dispatching,
+                            expected_updated_at: &exp_upd,
+                            status: new_status,
+                            retry_count: Some(retry_next),
+                            next_retry_at: next_retry,
+                            last_error_code: err_code_opt.as_deref().map(Some),
+                            now_iso: &ts_now,
+                        },
+                    );
+                })
+                .await;
         }
         if dead_cleanup {
             cleanup_board_outbox_dir(&engine.state_dir, &rec.local_post_id);
@@ -1148,18 +1192,23 @@ pub async fn run_board_sync_pass(
     }
 
     // 2) Drain board_tombstone_sync items per peer machine
-    let mut due_tombs = Vec::new();
-    {
-        let store = engine.lock_store();
-        for peer_mid in &peer_list {
-            if peer_mid == local_machine_id {
-                continue;
+    let peers_tomb = peer_list.clone();
+    let local_mid_tomb = local_machine_id.clone();
+    let due_tombs = engine
+        .with_store(move |store| {
+            let mut out = Vec::new();
+            for peer_mid in &peers_tomb {
+                if peer_mid == &local_mid_tomb {
+                    continue;
+                }
+                if let Ok(mut items) = store.list_pending_board_tombstone_syncs(peer_mid, now_ms, 8)
+                {
+                    out.append(&mut items);
+                }
             }
-            if let Ok(mut items) = store.list_pending_board_tombstone_syncs(peer_mid, now_ms, 8) {
-                due_tombs.append(&mut items);
-            }
-        }
-    }
+            out
+        })
+        .await;
     for tomb in due_tombs {
         if tomb.peer_machine_id == *local_machine_id {
             continue;
@@ -1196,12 +1245,13 @@ pub async fn run_board_sync_pass(
             attachments: Vec::new(),
         };
         let _ = bridge.send_frame(req).await;
-        let mut store = engine.lock_store();
-        let _ = store.backoff_board_tombstone_sync(
-            &tomb.board_id,
-            &tomb.peer_machine_id,
-            now_ms + 30_000,
-        );
+        let bid_t = tomb.board_id.clone();
+        let peer_t = tomb.peer_machine_id.clone();
+        engine
+            .with_store(move |store| {
+                let _ = store.backoff_board_tombstone_sync(&bid_t, &peer_t, now_ms + 30_000);
+            })
+            .await;
     }
 
     // 3) Host-side active board delta & dissolved push to peers (attaching due files within budget;
@@ -1217,13 +1267,25 @@ pub async fn run_board_sync_pass(
     }
 
     let mut sent_file_keys: HashSet<(String, String, String)> = HashSet::new();
-    let host_pushes: Vec<HostPushPlan> = {
-        let mut store = engine.lock_store();
+    let cooldown_snapshot: BoardPushCooldownMap = last_board_push_at
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    let peers_push = peer_list.clone();
+    let local_mid_push = local_machine_id.clone();
+    let state_dir_push = engine.state_dir.clone();
+    let now_iso_push = now_iso.clone();
+    let host_pushes: Vec<HostPushPlan> = engine
+        .with_store(move |store| {
+        let local_machine_id = &local_mid_push;
+        let peer_list = &peers_push;
+        let state_dir = &state_dir_push;
+        let now_iso = &now_iso_push;
         let mut out = Vec::new();
         // Pre-fetch due board file sync items once per peer and bucket by board_id (avoids O(boards*peers) queries & single-board starvation!)
         let mut due_by_peer_board: HashMap<String, HashMap<String, Vec<crate::serve::store::BoardFileSyncItem>>> =
             HashMap::new();
-        for peer_mid in &peer_list {
+        for peer_mid in peer_list {
             if peer_mid == local_machine_id {
                 continue;
             }
@@ -1244,7 +1306,7 @@ pub async fn run_board_sync_pass(
             }
             let archived = board.status == BoardStatus::Archived;
             let members = store.list_board_members(&board.board_id, true).unwrap_or_default();
-            for peer_mid in &peer_list {
+            for peer_mid in peer_list {
                 if peer_mid == local_machine_id {
                     continue;
                 }
@@ -1270,10 +1332,9 @@ pub async fn run_board_sync_pass(
 
                 // Respect 30s cooldown ONLY when re-sending the exact same (max_seq, state_ver, meta_ver)
                 let key = (board.board_id.clone(), peer_mid.clone());
-                let in_cooldown = last_board_push_at
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&key).copied())
+                let in_cooldown = cooldown_snapshot
+                    .get(&key)
+                    .copied()
                     .is_some_and(|(prev_seq, prev_st, prev_mv, t)| {
                         prev_seq == max_seq
                             && prev_st == board.state_version
@@ -1317,13 +1378,13 @@ pub async fn run_board_sync_pass(
                                 retry_count: Some(qitem.retry_count + 1),
                                 next_retry_at: Some(0),
                                 last_error: Some(Some("source_file_missing")),
-                                now_iso: &now_iso,
+                                now_iso,
                             },
                         );
                         continue;
                     };
                     let Some(disk_path) =
-                        resolve_board_file_disk_path(&engine.state_dir, &board.board_id, &bf, archived)
+                        resolve_board_file_disk_path(state_dir, &board.board_id, &bf, archived)
                     else {
                         let _ = store.patch_board_file_sync_status(
                             &qitem.board_id,
@@ -1335,7 +1396,7 @@ pub async fn run_board_sync_pass(
                                 retry_count: Some(qitem.retry_count + 1),
                                 next_retry_at: Some(0),
                                 last_error: Some(Some("source_file_missing")),
-                                now_iso: &now_iso,
+                                now_iso,
                             },
                         );
                         continue;
@@ -1351,7 +1412,7 @@ pub async fn run_board_sync_pass(
                                 retry_count: Some(qitem.retry_count + 1),
                                 next_retry_at: Some(0),
                                 last_error: Some(Some("source_file_missing")),
-                                now_iso: &now_iso,
+                                now_iso,
                             },
                         );
                         continue;
@@ -1368,7 +1429,7 @@ pub async fn run_board_sync_pass(
                                 retry_count: Some(qitem.retry_count + 1),
                                 next_retry_at: Some(0),
                                 last_error: Some(Some("board_file_too_large")),
-                                now_iso: &now_iso,
+                                now_iso,
                             },
                         );
                         continue;
@@ -1405,7 +1466,7 @@ pub async fn run_board_sync_pass(
                             continue;
                         }
                         if let Some(disk_path) =
-                            resolve_board_file_disk_path(&engine.state_dir, &board.board_id, bf, archived)
+                            resolve_board_file_disk_path(state_dir, &board.board_id, bf, archived)
                         {
                             let Ok(disk_meta) = fs::symlink_metadata(&disk_path) else {
                                 continue;
@@ -1483,7 +1544,8 @@ pub async fn run_board_sync_pass(
             }
         }
         out
-    };
+    })
+    .await;
 
     for plan in host_pushes {
         let mut payload_val = plan.base_payload.clone();
@@ -1518,7 +1580,7 @@ pub async fn run_board_sync_pass(
                     original_name: f.attachment_name.clone(),
                 });
             }
-            mark_board_files_sending(engine, &plan.attached_files, &plan.peer_mid, now_ms, &now_iso);
+            mark_board_files_sending(engine, &plan.attached_files, &plan.peer_mid, now_ms, &now_iso).await;
         }
 
         let body = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
@@ -1568,7 +1630,8 @@ pub async fn run_board_sync_pass(
                         &err.code,
                         now_ms,
                         &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                    );
+                    )
+                    .await;
                     // Decouple & degrade immediately to text-only so posts are never blocked by attachment transport failure!
                     let text_body = serde_json::to_string(&plan.base_payload).unwrap_or_else(|_| "{}".to_string());
                     let text_req = RelaySendRequest {
@@ -1604,14 +1667,23 @@ pub async fn run_board_sync_pass(
         if peer_mid == local_machine_id {
             continue;
         }
-        let prepared_files: Vec<PreparedBoardFileSend> = {
-            let mut store = engine.lock_store();
+        let peer_q = peer_mid.clone();
+        let local_mid_q = local_machine_id.clone();
+        let state_dir_q = engine.state_dir.clone();
+        let now_iso_q = now_iso.clone();
+        let sent_snapshot = sent_file_keys.clone();
+        let prepared_files: Vec<PreparedBoardFileSend> = engine
+            .with_store(move |store| {
+            let peer_mid = &peer_q;
+            let local_machine_id = &local_mid_q;
+            let state_dir = &state_dir_q;
+            let now_iso = &now_iso_q;
             let due_items = store
                 .list_due_board_file_sync_items(peer_mid, now_ms, 32)
                 .unwrap_or_default();
             let mut out = Vec::new();
             for qitem in due_items {
-                if sent_file_keys.contains(&(qitem.board_id.clone(), qitem.file_id.clone(), peer_mid.clone())) {
+                if sent_snapshot.contains(&(qitem.board_id.clone(), qitem.file_id.clone(), peer_mid.clone())) {
                     continue;
                 }
                 let board_opt = store.get_board(&qitem.board_id).ok().flatten();
@@ -1682,7 +1754,7 @@ pub async fn run_board_sync_pass(
                     continue;
                 };
                 let Some(disk_path) =
-                    resolve_board_file_disk_path(&engine.state_dir, &qitem.board_id, &bf, archived)
+                    resolve_board_file_disk_path(state_dir, &qitem.board_id, &bf, archived)
                 else {
                     let _ = store.patch_board_file_sync_status(
                         &qitem.board_id,
@@ -1746,7 +1818,8 @@ pub async fn run_board_sync_pass(
                 });
             }
             out
-        };
+        })
+        .await;
 
         let mut remaining = prepared_files;
         while !remaining.is_empty() {
@@ -1816,7 +1889,7 @@ pub async fn run_board_sync_pass(
                 attachments,
             };
 
-            mark_board_files_sending(engine, &packed, peer_mid, now_ms, &now_iso);
+            mark_board_files_sending(engine, &packed, peer_mid, now_ms, &now_iso).await;
             if let Err(err) = bridge.send_frame(req).await {
                 mark_board_files_backoff_after_send_error(
                     engine,
@@ -1825,7 +1898,8 @@ pub async fn run_board_sync_pass(
                     &err.code,
                     now_ms,
                     &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                );
+                )
+                .await;
                 // Avoid hammering the peer in a single tick when transport is busy/unavailable
                 break;
             }

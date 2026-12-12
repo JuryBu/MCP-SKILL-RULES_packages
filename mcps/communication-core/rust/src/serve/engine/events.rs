@@ -1429,15 +1429,15 @@ fn select_sub_id_or_alias(args: &Value) -> Result<&str, EngineError> {
 /// (parity with Node `src/core.mjs:1828-1858`), ensuring `event_deliveries` NEVER turns
 /// false-green `accepted` while the message is still `prepared`/`busy` in `deliveries`
 /// (which broke recurring timer per-target coalescing on offline/busy targets).
-fn inspect_event_core_delivery(
+async fn inspect_event_core_delivery(
     engine: &CoreEngine,
     message_id: &str,
     now_ms: i64,
 ) -> (EventDeliveryOutcome, Option<i64>, Option<String>, bool) {
-    let delivery_opt = {
-        let store = engine.lock_store();
-        store.get_delivery_for_message(message_id).ok().flatten()
-    };
+    let mid_owned = message_id.to_string();
+    let delivery_opt = engine
+        .with_store(move |store| store.get_delivery_for_message(&mid_owned).ok().flatten())
+        .await;
     let Some(delivery) = delivery_opt else {
         return (
             EventDeliveryOutcome::Retry,
@@ -1527,17 +1527,17 @@ async fn wait_for_initial_event_delivery_attempt(
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(1_500);
     loop {
-        let settled_or_attempted = {
-            let store = engine.lock_store();
-            match store.get_delivery_for_message(message_id).ok().flatten() {
+        let mid_poll = message_id.to_string();
+        let settled_or_attempted = engine
+            .with_store(move |store| match store.get_delivery_for_message(&mid_poll).ok().flatten() {
                 Some(d) => {
                     let st = d.get("status").and_then(Value::as_str).unwrap_or("prepared");
                     let attempts = d.get("attempt_count").and_then(Value::as_i64).unwrap_or(0);
                     (st != "prepared" && st != "dispatching") || (st == "prepared" && attempts >= 1)
                 }
                 None => true,
-            }
-        };
+            })
+            .await;
         if settled_or_attempted || tokio::time::Instant::now() >= deadline {
             break;
         }
@@ -1554,15 +1554,16 @@ async fn wait_for_initial_event_delivery_attempt(
 /// Background tick: evaluates due `timer` & `local_file` subscriptions and delivers ready event batches.
 pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
     let now_ms = Utc::now().timestamp_millis();
-    let due_subs: Vec<EventSubscription> = {
-        let store = engine.lock_store();
-        store
-            .list_active_event_subscriptions()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.next_poll_at > 0 && s.next_poll_at <= now_ms)
-            .collect()
-    };
+    let due_subs: Vec<EventSubscription> = engine
+        .with_store(move |store| {
+            store
+                .list_active_event_subscriptions()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.next_poll_at > 0 && s.next_poll_at <= now_ms)
+                .collect()
+        })
+        .await;
 
     for sub in due_subs {
         match sub.provider {
@@ -1741,30 +1742,44 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                     }
                 }
 
-                let mut store = engine.lock_store();
-                let _ = store.record_matched_events_and_advance_cursor(
-                    EventRecordBatch {
-                        subscription_id: sub.subscription_id.clone(),
-                        expected_revision: sub.revision,
-                        events: events_to_record,
-                        next_cursor: Some(next_cursor),
-                        next_poll_at: Some(next_poll_ms),
-                        ..Default::default()
-                    },
-                    now_ms,
-                );
+                let batch = EventRecordBatch {
+                    subscription_id: sub.subscription_id.clone(),
+                    expected_revision: sub.revision,
+                    events: events_to_record,
+                    next_cursor: Some(next_cursor),
+                    next_poll_at: Some(next_poll_ms),
+                    ..Default::default()
+                };
+                engine
+                    .with_store(move |store| {
+                        let _ = store.record_matched_events_and_advance_cursor(batch, now_ms);
+                    })
+                    .await;
             }
             EventProvider::LocalFile => {
-                if let Err(err) = poll_local_file_subscription(engine, &sub, now_ms) {
+                let eng_bg = Arc::clone(engine);
+                let sub_bg = sub.clone();
+                let poll_res = engine
+                    .run_blocking_serialized(move || {
+                        poll_local_file_subscription(&eng_bg, &sub_bg, now_ms)
+                    })
+                    .await;
+                if let Err(err) = poll_res {
                     let next_poll = now_ms + sub.poll_interval_ms.max(5_000);
-                    let mut store = engine.lock_store();
-                    let _ = store.mark_event_poll_failure(
-                        &sub.subscription_id,
-                        sub.revision,
-                        Some(next_poll),
-                        Some(&err.code),
-                        now_ms,
-                    );
+                    let sub_id = sub.subscription_id.clone();
+                    let sub_rev = sub.revision;
+                    let err_code = err.code.clone();
+                    engine
+                        .with_store(move |store| {
+                            let _ = store.mark_event_poll_failure(
+                                &sub_id,
+                                sub_rev,
+                                Some(next_poll),
+                                Some(&err_code),
+                                now_ms,
+                            );
+                        })
+                        .await;
                 }
             }
             _ => {}
@@ -1772,10 +1787,9 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
     }
 
     // Claim & deliver ready event batches
-    let claims: Vec<EventDeliveryClaim> = {
-        let mut store = engine.lock_store();
-        store.claim_ready_event_deliveries(now_ms, 16).unwrap_or_default()
-    };
+    let claims: Vec<EventDeliveryClaim> = engine
+        .with_store(move |store| store.claim_ready_event_deliveries(now_ms, 16).unwrap_or_default())
+        .await;
     if claims.is_empty() {
         return;
     }
@@ -1825,32 +1839,46 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                     let source_key = identity_key(&event_caller).unwrap_or_default();
 
                     // 1) Reconcile existing core message first (never re-stage duplicates!)
-                    let existing_mid: Option<String> = {
-                        let store = engine.lock_store();
-                        let by_id = first
-                            .delivery
-                            .core_message_id
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .and_then(|mid| store.get_message(mid).ok().flatten())
-                            .filter(|m| {
-                                m.get("source_key").and_then(Value::as_str) == Some(source_key.as_str())
-                                    && m.get("dedupe_key").and_then(Value::as_str) == Some(dedupe_key.as_str())
+                    let existing_cid = first.delivery.core_message_id.clone();
+                    let sk_q = source_key.clone();
+                    let dk_q = dedupe_key.clone();
+                    let existing_mid: Option<String> = engine
+                        .with_store(move |store| {
+                            let by_id = existing_cid
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .and_then(|mid| store.get_message(mid).ok().flatten())
+                                .filter(|m| {
+                                    m.get("source_key").and_then(Value::as_str)
+                                        == Some(sk_q.as_str())
+                                        && m.get("dedupe_key").and_then(Value::as_str)
+                                            == Some(dk_q.as_str())
+                                })
+                                .and_then(|m| {
+                                    m.get("message_id").and_then(Value::as_str).map(str::to_string)
+                                });
+                            by_id.or_else(|| {
+                                store
+                                    .find_message_by_dedupe(&sk_q, &dk_q)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|m| {
+                                        m.get("message_id")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_string)
+                                    })
                             })
-                            .and_then(|m| m.get("message_id").and_then(Value::as_str).map(str::to_string));
-                        by_id.or_else(|| {
-                            store
-                                .find_message_by_dedupe(&source_key, &dedupe_key)
-                                .ok()
-                                .flatten()
-                                .and_then(|m| m.get("message_id").and_then(Value::as_str).map(str::to_string))
                         })
-                    };
+                        .await;
 
                     if let Some(mid) = existing_mid {
                         core_msg_id = Some(mid.clone());
-                        let (out, retry_at, err, perm) =
-                            inspect_event_core_delivery(engine, &mid, Utc::now().timestamp_millis());
+                        let (out, retry_at, err, perm) = inspect_event_core_delivery(
+                            engine,
+                            &mid,
+                            Utc::now().timestamp_millis(),
+                        )
+                        .await;
                         settled_outcome = out;
                         next_retry_at = retry_at;
                         settle_error = err;
@@ -1929,7 +1957,8 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                                         engine,
                                         &mid,
                                         Utc::now().timestamp_millis(),
-                                    );
+                                    )
+                                    .await;
                                     settled_outcome = out;
                                     next_retry_at = retry_at;
                                     settle_error = err;
@@ -1967,51 +1996,65 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                     surface: first.subscription.owner.surface.clone(),
                     conversation_id: first.subscription.owner.conversation_id.clone(),
                 };
-                let mut store = engine.lock_store();
-                let board_opt = store.get_board(&board.board_id).ok().flatten();
-                let res = store.append_board_post(crate::serve::store::BoardPostAppend {
-                    board_id: &board.board_id,
-                    host_machine_id: &board.machine_id,
-                    post: crate::serve::store::BoardPostDraft {
-                        author: &actor,
-                        body: &rendered,
-                        mentions: &[],
-                        files: &[],
-                        created_at: &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                        origin_client_post_id: &first.lease.batch_key,
-                    },
-                });
-                match res {
-                    Ok(appended) if !appended.deduplicated => {
-                        if let Some(b) = board_opt {
-                            crate::serve::engine::board_notifier::enqueue_post_notifications(
-                                &mut store,
-                                &b,
-                                &appended.post,
-                                &engine.local_machine_id,
-                            );
+                let board_id = board.board_id.clone();
+                let host_mid = board.machine_id.clone();
+                let body_cl = rendered.clone();
+                let batch_k = first.lease.batch_key.clone();
+                let local_mid = engine.local_machine_id.clone();
+                let ok_appended = engine
+                    .with_store(move |store| {
+                        let board_opt = store.get_board(&board_id).ok().flatten();
+                        let res = store.append_board_post(crate::serve::store::BoardPostAppend {
+                            board_id: &board_id,
+                            host_machine_id: &host_mid,
+                            post: crate::serve::store::BoardPostDraft {
+                                author: &actor,
+                                body: &body_cl,
+                                mentions: &[],
+                                files: &[],
+                                created_at: &Utc::now()
+                                    .to_rfc3339_opts(SecondsFormat::Millis, true),
+                                origin_client_post_id: &batch_k,
+                            },
+                        });
+                        match res {
+                            Ok(appended) => {
+                                if !appended.deduplicated {
+                                    if let Some(b) = board_opt {
+                                        crate::serve::engine::board_notifier::enqueue_post_notifications(
+                                            store,
+                                            &b,
+                                            &appended.post,
+                                            &local_mid,
+                                        );
+                                    }
+                                }
+                                true
+                            }
+                            Err(_) => false,
                         }
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        settled_outcome = EventDeliveryOutcome::Retry;
-                    }
+                    })
+                    .await;
+                if !ok_appended {
+                    settled_outcome = EventDeliveryOutcome::Retry;
                 }
             }
         }
 
-        let mut store = engine.lock_store();
-        let _ = store.mark_event_delivery_results(
-            EventDeliverySettlement {
-                leases,
-                outcome: settled_outcome,
-                core_message_id: core_msg_id,
-                next_retry_at,
-                error: settle_error,
-                permanent,
-            },
-            Utc::now().timestamp_millis(),
-        );
+        let settlement = EventDeliverySettlement {
+            leases,
+            outcome: settled_outcome,
+            core_message_id: core_msg_id,
+            next_retry_at,
+            error: settle_error,
+            permanent,
+        };
+        let settle_now = Utc::now().timestamp_millis();
+        engine
+            .with_store(move |store| {
+                let _ = store.mark_event_delivery_results(settlement, settle_now);
+            })
+            .await;
     }
 }
 

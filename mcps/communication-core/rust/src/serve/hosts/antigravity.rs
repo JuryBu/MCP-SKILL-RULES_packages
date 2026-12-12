@@ -797,6 +797,29 @@ impl AntigravityLsClient {
         }
     }
 
+    pub async fn discover_async(
+        self: &std::sync::Arc<Self>,
+        force_refresh: bool,
+    ) -> Result<Vec<ResolvedLsEndpoint>, AntigravityLsError> {
+        if let Some(ref static_eps) = self.static_endpoints {
+            return Ok(static_eps.clone());
+        }
+        if !force_refresh {
+            if let Ok(guard) = self.cache.lock() {
+                if let Some(ref cached) = *guard {
+                    if cached.fetched_at.elapsed() < self.discovery_ttl && !cached.endpoints.is_empty()
+                    {
+                        return Ok(cached.endpoints.clone());
+                    }
+                }
+            }
+        }
+        let client = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || client.discover(force_refresh))
+            .await
+            .map_err(|e| AntigravityLsError::Unavailable(format!("discover task failed: {e}")))?
+    }
+
     pub fn discover(&self, force_refresh: bool) -> Result<Vec<ResolvedLsEndpoint>, AntigravityLsError> {
         if let Some(ref static_eps) = self.static_endpoints {
             return Ok(static_eps.clone());

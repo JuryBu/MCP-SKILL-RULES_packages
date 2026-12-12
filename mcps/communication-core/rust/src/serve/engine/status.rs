@@ -319,6 +319,279 @@ fn resolve_concrete_identity_inner(
     })
 }
 
+pub async fn resolve_target_for_caller_async(
+    engine: &CoreEngine,
+    principal: &PrincipalConfig,
+    caller: &StoreIdentity,
+    raw_target: &Value,
+) -> Result<ResolvedTarget, EngineError> {
+    resolve_target_inner_async(engine, principal, caller, raw_target, None).await
+}
+
+pub async fn resolve_concrete_identity_async(
+    engine: &CoreEngine,
+    principal: &PrincipalConfig,
+    id: &StoreIdentity,
+    explicit_binding_id: Option<&str>,
+    explicit_generation: Option<i64>,
+) -> Result<ResolvedTarget, EngineError> {
+    resolve_concrete_identity_inner_async(
+        engine,
+        principal,
+        id,
+        explicit_binding_id,
+        explicit_generation,
+        None,
+    )
+    .await
+}
+
+async fn resolve_target_inner_async(
+    engine: &CoreEngine,
+    principal: &PrincipalConfig,
+    caller: &StoreIdentity,
+    raw_target: &Value,
+    snapshot_grant_caller: Option<&StoreIdentity>,
+) -> Result<ResolvedTarget, EngineError> {
+    let obj = raw_target
+        .as_object()
+        .ok_or_else(|| EngineError::invalid_input("target 必须是对象"))?;
+
+    if let Some(contact) = obj.get("contact").and_then(Value::as_str) {
+        let Some(ref ab) = engine.address_book else {
+            return Err(EngineError::new("contacts_unavailable", "本机通讯录尚未启用"));
+        };
+        let ab_cl = Arc::clone(ab);
+        let caller_cl = caller.clone();
+        let contact_cl = contact.to_string();
+        let entry = engine
+            .with_store(move |store| resolve_contact_alias(store, &ab_cl, &caller_cl, &contact_cl))
+            .await?;
+        match entry.target {
+            ContactTarget::Board(_) => {
+                return Err(EngineError::new(
+                    "board_not_direct_target",
+                    "交流板需要使用交流板入口，不能作为对话收件人",
+                ));
+            }
+            ContactTarget::Conversation(addr) => {
+                return resolve_concrete_identity_inner_async(
+                    engine,
+                    principal,
+                    &addr,
+                    None,
+                    None,
+                    snapshot_grant_caller,
+                )
+                .await;
+            }
+        }
+    }
+
+    let explicit_binding_id = obj.get("binding_id").and_then(Value::as_str);
+    let explicit_generation = obj.get("binding_generation").and_then(Value::as_i64);
+
+    if let Some(bid) = explicit_binding_id {
+        if obj.get("host").is_none() || obj.get("conversation_id").is_none() {
+            if let Some(static_t) = find_static_target_by_binding(&engine.config, bid) {
+                let id = StoreIdentity {
+                    machine_id: static_t.machine_id.clone(),
+                    host: static_t.host.clone(),
+                    surface: static_t.surface.clone(),
+                    conversation_id: static_t.conversation_id.clone(),
+                };
+                return resolve_concrete_identity_inner_async(
+                    engine,
+                    principal,
+                    &id,
+                    Some(bid),
+                    explicit_generation,
+                    snapshot_grant_caller,
+                )
+                .await;
+            }
+            let bid_cl = bid.to_string();
+            let stored = engine
+                .with_store(move |store| store.get_binding(&bid_cl))
+                .await
+                .map_err(EngineError::from_store)?;
+            if let Some(rec) = stored {
+                let id = parse_identity(&rec, &engine.local_machine_id)?;
+                return resolve_concrete_identity_inner_async(
+                    engine,
+                    principal,
+                    &id,
+                    Some(bid),
+                    explicit_generation,
+                    snapshot_grant_caller,
+                )
+                .await;
+            }
+            return Err(EngineError::new("target_not_found", "未找到对应的目标绑定"));
+        }
+    }
+
+    let addr = parse_identity(raw_target, &engine.local_machine_id)?;
+    resolve_concrete_identity_inner_async(
+        engine,
+        principal,
+        &addr,
+        explicit_binding_id,
+        explicit_generation,
+        snapshot_grant_caller,
+    )
+    .await
+}
+
+async fn resolve_concrete_identity_inner_async(
+    engine: &CoreEngine,
+    principal: &PrincipalConfig,
+    id: &StoreIdentity,
+    explicit_binding_id: Option<&str>,
+    explicit_generation: Option<i64>,
+    snapshot_grant_caller: Option<&StoreIdentity>,
+) -> Result<ResolvedTarget, EngineError> {
+    validate_conversation_id_for_host(&id.host, &id.conversation_id)?;
+    let target_key = identity_key(id).map_err(EngineError::from_store)?;
+
+    if let Some(static_t) = find_static_target_by_identity(&engine.config, id) {
+        if let Some(bid) = explicit_binding_id {
+            if bid != static_t.binding_id {
+                return Err(EngineError::new("binding_changed", "目标绑定标识已变更"));
+            }
+        }
+        if let Some(gen) = explicit_generation {
+            if gen != static_t.binding_generation {
+                return Err(EngineError::new("binding_changed", "目标绑定代次已变更"));
+            }
+        }
+        if !target_authorized(principal, Some(&static_t.binding_id), id, snapshot_grant_caller) {
+            return Err(EngineError::forbidden("当前连接无权访问该目标"));
+        }
+        let mut adapter_id = static_t.adapter_id.clone();
+        if let Some(ref cl) = engine.config.catlink_outbound {
+            if cl.routes.iter().any(|r| r.binding_id == static_t.binding_id && r.mode == "catlink_primary") {
+                adapter_id = format!("catlink-owner:{}", static_t.binding_id);
+            }
+        }
+        return Ok(ResolvedTarget {
+            identity: id.clone(),
+            target_key,
+            binding_id: static_t.binding_id.clone(),
+            binding_generation: static_t.binding_generation,
+            adapter_id,
+            capabilities: static_t.capabilities.clone(),
+            evidence: static_t
+                .evidence
+                .clone()
+                .unwrap_or_else(|| "configured_static_target".to_string()),
+            is_remote: id.machine_id != engine.local_machine_id,
+        });
+    }
+
+    if id.machine_id != engine.local_machine_id {
+        if !target_authorized(principal, explicit_binding_id, id, snapshot_grant_caller) {
+            return Err(EngineError::forbidden("当前连接无权访问该跨机目标"));
+        }
+        let binding_id = explicit_binding_id
+            .map(str::to_string)
+            .unwrap_or_else(|| dynamic_binding_id(id));
+        let binding_generation = explicit_generation.unwrap_or(1);
+        return Ok(ResolvedTarget {
+            identity: id.clone(),
+            target_key,
+            binding_id,
+            binding_generation,
+            adapter_id: "core-remote-relay".to_string(),
+            capabilities: crate::serve::config::TargetCapabilities {
+                next_model_boundary: true,
+                when_idle: true,
+            },
+            evidence: "remote_machine_relay_route".to_string(),
+            is_remote: true,
+        });
+    }
+
+    let route = engine
+        .config
+        .conversation_routes
+        .iter()
+        .find(|r| r.machine_id == id.machine_id && r.host == id.host && r.surface == id.surface)
+        .ok_or_else(|| {
+            EngineError::new(
+                "target_not_found",
+                "未找到匹配的目标对话或地址需要明确 surface，请核对 host 与 conversation_id",
+            )
+        })?
+        .clone();
+
+    if !target_authorized(principal, explicit_binding_id, id, snapshot_grant_caller) {
+        return Err(EngineError::forbidden("当前连接无权向该对话投递消息"));
+    }
+
+    let tk_lookup = target_key.clone();
+    let existing = engine
+        .with_store(move |store| store.find_binding_by_identity(&tk_lookup))
+        .await
+        .map_err(EngineError::from_store)?;
+    let (binding_id, binding_generation) = if let Some(rec) = existing {
+        let bid = rec
+            .get("binding_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let gen = rec.get("binding_generation").and_then(Value::as_i64).unwrap_or(1);
+        if let Some(req_bid) = explicit_binding_id {
+            if req_bid != bid {
+                return Err(EngineError::new("binding_changed", "目标绑定标识已变更"));
+            }
+        }
+        if let Some(req_gen) = explicit_generation {
+            if req_gen != gen {
+                return Err(EngineError::new("binding_changed", "目标绑定代次已变更"));
+            }
+        }
+        (bid, gen)
+    } else {
+        let bid = dynamic_binding_id(id);
+        let gen = 1i64;
+        let rec = json!({
+            "binding_id": bid,
+            "binding_generation": gen,
+            "identity_key": target_key,
+            "machine_id": id.machine_id,
+            "host": id.host,
+            "surface": id.surface,
+            "conversation_id": id.conversation_id,
+            "adapter_id": route.adapter_id,
+            "capabilities": {
+                "next_model_boundary": route.capabilities.next_model_boundary,
+                "when_idle": route.capabilities.when_idle,
+            },
+            "evidence": "dynamic_route_binding",
+        });
+        let saved = engine
+            .with_store(move |store| store.put_binding(&rec, 0))
+            .await
+            .map_err(EngineError::from_store)?;
+        (
+            saved["binding_id"].as_str().unwrap_or(&bid).to_string(),
+            saved["binding_generation"].as_i64().unwrap_or(1),
+        )
+    };
+
+    Ok(ResolvedTarget {
+        identity: id.clone(),
+        target_key,
+        binding_id,
+        binding_generation,
+        adapter_id: route.adapter_id,
+        capabilities: route.capabilities,
+        evidence: "dynamic_route_binding".to_string(),
+        is_remote: false,
+    })
+}
+
 pub async fn handle_resolve_target(
     engine: &CoreEngine,
     principal: &PrincipalConfig,
@@ -336,7 +609,7 @@ pub async fn handle_resolve_target(
         }
         Value::Object(m)
     };
-    let resolved = resolve_target_for_caller(engine, principal, caller, &raw_target)?;
+    let resolved = resolve_target_for_caller_async(engine, principal, caller, &raw_target).await?;
     Ok(json!({
         "target": resolved.to_snapshot_json(),
         "resolved_at": now_iso(),
@@ -367,7 +640,7 @@ pub async fn handle_get_status(
             .get("surface")
             .and_then(Value::as_str)
             .unwrap_or_else(|| default_surface_for_host(host));
-        if !principal_allows_host_status(engine, principal, machine_id, host, surface) {
+        if !principal_allows_host_status_async(engine, principal, machine_id, host, surface).await {
             return Err(EngineError::forbidden("当前连接无权查看该宿主状态"));
         }
         if machine_id != engine.local_machine_id {
@@ -384,19 +657,23 @@ pub async fn handle_get_status(
             return Ok(remote_resp);
         }
         let now_ms = Utc::now().timestamp_millis();
-        let activity = {
-            let store = engine.lock_store();
-            store
-                .summarize_consumption_activity(
-                    ActivityScope::Host {
-                        machine_id,
-                        host,
-                        surface,
-                    },
-                    ActivityWindow::at(now_ms),
-                )
-                .unwrap_or_default()
-        };
+        let mid_act = machine_id.to_string();
+        let host_act = host.to_string();
+        let surf_act = surface.to_string();
+        let activity = engine
+            .with_store(move |store| {
+                store
+                    .summarize_consumption_activity(
+                        ActivityScope::Host {
+                            machine_id: &mid_act,
+                            host: &host_act,
+                            surface: &surf_act,
+                        },
+                        ActivityWindow::at(now_ms),
+                    )
+                    .unwrap_or_default()
+            })
+            .await;
         let host_online = probe_local_host_online(engine, host).await;
         return Ok(json!({
             "machine_id": machine_id,
@@ -415,7 +692,7 @@ pub async fn handle_get_status(
             target_map.insert(k.to_string(), v.clone());
         }
     }
-    let resolved = resolve_target_for_caller(engine, principal, caller, &Value::Object(target_map))?;
+    let resolved = resolve_target_for_caller_async(engine, principal, caller, &Value::Object(target_map)).await?;
 
     if resolved.is_remote {
         let Some(bridge) = engine.get_relay_bridge() else {
@@ -428,20 +705,22 @@ pub async fn handle_get_status(
     }
 
     let now_ms = Utc::now().timestamp_millis();
-    let (activity, latest_issue) = {
-        let store = engine.lock_store();
-        let act = store
-            .summarize_consumption_activity(
-                ActivityScope::Conversation(&resolved.target_key),
-                ActivityWindow::at(now_ms),
-            )
-            .unwrap_or_default();
-        let issue = store
-            .latest_delivery_issue_for_target(&resolved.target_key)
-            .ok()
-            .flatten();
-        (act, issue)
-    };
+    let tk_act = resolved.target_key.clone();
+    let (activity, latest_issue) = engine
+        .with_store(move |store| {
+            let act = store
+                .summarize_consumption_activity(
+                    ActivityScope::Conversation(&tk_act),
+                    ActivityWindow::at(now_ms),
+                )
+                .unwrap_or_default();
+            let issue = store
+                .latest_delivery_issue_for_target(&tk_act)
+                .ok()
+                .flatten();
+            (act, issue)
+        })
+        .await;
 
     match resolved.identity.host.as_str() {
         "antigravity" => {
@@ -463,7 +742,7 @@ pub async fn handle_get_status(
     }
 }
 
-fn principal_allows_host_status(
+async fn principal_allows_host_status_async(
     engine: &CoreEngine,
     principal: &PrincipalConfig,
     machine_id: &str,
@@ -500,17 +779,25 @@ fn principal_allows_host_status(
                 }
             }
         }
-        let store = engine.lock_store();
-        for bid in &principal.allowed_targets {
-            if let Ok(Some(rec)) = store.get_binding(bid) {
-                if rec.get("machine_id").and_then(Value::as_str) == Some(machine_id)
-                    && rec.get("host").and_then(Value::as_str) == Some(host)
-                    && rec.get("surface").and_then(Value::as_str) == Some(surface)
-                {
-                    return true;
+        let bids = principal.allowed_targets.clone();
+        let mid_c = machine_id.to_string();
+        let host_c = host.to_string();
+        let surf_c = surface.to_string();
+        return engine
+            .with_store(move |store| {
+                for bid in &bids {
+                    if let Ok(Some(rec)) = store.get_binding(bid) {
+                        if rec.get("machine_id").and_then(Value::as_str) == Some(mid_c.as_str())
+                            && rec.get("host").and_then(Value::as_str) == Some(host_c.as_str())
+                            && rec.get("surface").and_then(Value::as_str) == Some(surf_c.as_str())
+                        {
+                            return true;
+                        }
+                    }
                 }
-            }
-        }
+                false
+            })
+            .await;
     }
     false
 }
@@ -520,7 +807,7 @@ async fn probe_local_host_online(engine: &CoreEngine, host: &str) -> Value {
         "antigravity" => {
             if let Some(ref ag) = engine.ag_client {
                 for force_refresh in [false, true] {
-                    let Ok(eps) = ag.discover(force_refresh) else {
+                    let Ok(eps) = ag.discover_async(force_refresh).await else {
                         continue;
                     };
                     for ep in &eps {
@@ -593,7 +880,7 @@ async fn observe_antigravity_status(
 
     if let Some(ref ag) = engine.ag_client {
         'discover: for force_refresh in [false, true] {
-            let Ok(endpoints) = ag.discover(force_refresh) else {
+            let Ok(endpoints) = ag.discover_async(force_refresh).await else {
                 continue;
             };
             if endpoints.is_empty() {
@@ -1126,7 +1413,7 @@ pub async fn handle_list_conversations(
 
                 // Overlay real-time in-memory LS root trajectories
                 for force_refresh in [false, true] {
-                    let Ok(endpoints) = ag.discover(force_refresh) else {
+                    let Ok(endpoints) = ag.discover_async(force_refresh).await else {
                         continue;
                     };
                     if endpoints.is_empty() {
@@ -1454,7 +1741,7 @@ pub async fn handle_read_recent_snapshot(
             }
             Value::Object(m)
         });
-    let resolved = resolve_target_inner(engine, principal, caller, &raw_target, Some(caller))?;
+    let resolved = resolve_target_inner_async(engine, principal, caller, &raw_target, Some(caller)).await?;
     if !principal_allows_host_snapshot(principal, caller, &resolved.identity) {
         return Err(EngineError::forbidden("当前连接未获读取该对话近期快照的授权"));
     }
@@ -1490,7 +1777,7 @@ pub async fn handle_read_recent_snapshot(
             let mut found_in_live = false;
             let mut first_live_ep: Option<ResolvedLsEndpoint> = None;
             'discover: for force_refresh in [false, true] {
-                let Ok(endpoints) = ag.discover(force_refresh) else {
+                let Ok(endpoints) = ag.discover_async(force_refresh).await else {
                     continue;
                 };
                 if endpoints.is_empty() {

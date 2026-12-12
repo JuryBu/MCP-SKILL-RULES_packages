@@ -560,16 +560,25 @@ async fn recurring_timer_coalesces_per_target_while_offline_and_accepts_on_recov
     }
 
     ctrl.toggle_online.store(true, Ordering::SeqCst);
-    engine.clear_delivery_backoff(&first_delivery_id);
-    engine.clear_target_unavailable_backoff(&target_key);
-    dispatch_pending_once(&engine).await;
-
-    {
-        let store = engine.lock_store();
-        let d = store.get_delivery(&first_delivery_id).unwrap().unwrap();
-        let m = store.get_message(&first_message_id).unwrap().unwrap();
-        assert_eq!(d["status"], "accepted");
-        assert_eq!(m["delivery_status"], "accepted");
+    let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        engine.clear_delivery_backoff(&first_delivery_id);
+        engine.clear_target_unavailable_backoff(&target_key);
+        dispatch_pending_once(&engine).await;
+        let settled = {
+            let store = engine.lock_store();
+            let d = store.get_delivery(&first_delivery_id).unwrap().unwrap();
+            let m = store.get_message(&first_message_id).unwrap().unwrap();
+            d["status"] == "accepted" && m["delivery_status"] == "accepted"
+        };
+        if settled {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < recovery_deadline,
+            "timed out waiting for offline coalesced delivery to settle to accepted"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     tokio::time::sleep(Duration::from_millis(2_200)).await;

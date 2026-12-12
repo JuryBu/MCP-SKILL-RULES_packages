@@ -1238,7 +1238,7 @@ pub async fn tick_idle_antigravity_recovery_once(engine: &Arc<CoreEngine>) -> us
     };
     #[cfg(windows)]
     {
-        let Ok(endpoints) = ag.discover(false) else {
+        let Ok(endpoints) = ag.discover_async(false).await else {
             return 0;
         };
         return tick_idle_antigravity_recovery_across_endpoints(

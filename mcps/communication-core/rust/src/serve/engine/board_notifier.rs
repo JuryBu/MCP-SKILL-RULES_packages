@@ -94,12 +94,13 @@ pub async fn tick_board_notifications_once(engine: &Arc<CoreEngine>) {
         return;
     }
     let now_ms = Utc::now().timestamp_millis();
-    let due = {
-        let store = engine.lock_store();
-        store
-            .list_due_board_notifications(now_ms, 32)
-            .unwrap_or_default()
-    };
+    let due = engine
+        .with_store(move |store| {
+            store
+                .list_due_board_notifications(now_ms, 32)
+                .unwrap_or_default()
+        })
+        .await;
 
     for item in due {
         if engine.shutdown.is_cancelled() {
@@ -191,44 +192,55 @@ pub async fn tick_board_notifications_once(engine: &Arc<CoreEngine>) {
         let now = now_iso();
         match handle_send_message(engine, &board_principal, &board_caller, &send_args).await {
             Ok(_) => {
-                let mut store = engine.lock_store();
-                let _ = store.patch_board_notification_status(
-                    &item.dedupe_key,
-                    BoardNotificationPatch {
-                        expected_status: BoardNotificationStatus::Pending,
-                        status: BoardNotificationStatus::Sent,
-                        retry_count: None,
-                        next_retry_at: None,
-                        now_iso: &now,
-                    },
-                );
-                if let Some(seq) = item.payload.get("seq").and_then(Value::as_i64) {
-                    let _ = store.advance_board_member_cursor(
-                        &item.board_id,
-                        &item.member,
-                        BoardCursor::Notified,
-                        seq,
-                    );
-                }
+                let dedupe_k = item.dedupe_key.clone();
+                let board_id = item.board_id.clone();
+                let member = item.member.clone();
+                let seq_opt = item.payload.get("seq").and_then(Value::as_i64);
+                engine
+                    .with_store(move |store| {
+                        let _ = store.patch_board_notification_status(
+                            &dedupe_k,
+                            BoardNotificationPatch {
+                                expected_status: BoardNotificationStatus::Pending,
+                                status: BoardNotificationStatus::Sent,
+                                retry_count: None,
+                                next_retry_at: None,
+                                now_iso: &now,
+                            },
+                        );
+                        if let Some(seq) = seq_opt {
+                            let _ = store.advance_board_member_cursor(
+                                &board_id,
+                                &member,
+                                BoardCursor::Notified,
+                                seq,
+                            );
+                        }
+                    })
+                    .await;
             }
             Err(_) => {
                 let next_retry = item.retry_count + 1;
                 let backoff_ms = (15_000_i64 << next_retry.min(6)).min(1_800_000);
-                let mut store = engine.lock_store();
-                let _ = store.patch_board_notification_status(
-                    &item.dedupe_key,
-                    BoardNotificationPatch {
-                        expected_status: BoardNotificationStatus::Pending,
-                        status: if next_retry >= 10 {
-                            BoardNotificationStatus::Failed
-                        } else {
-                            BoardNotificationStatus::Pending
-                        },
-                        retry_count: Some(next_retry),
-                        next_retry_at: Some(now_ms + backoff_ms),
-                        now_iso: &now,
-                    },
-                );
+                let dedupe_k = item.dedupe_key.clone();
+                engine
+                    .with_store(move |store| {
+                        let _ = store.patch_board_notification_status(
+                            &dedupe_k,
+                            BoardNotificationPatch {
+                                expected_status: BoardNotificationStatus::Pending,
+                                status: if next_retry >= 10 {
+                                    BoardNotificationStatus::Failed
+                                } else {
+                                    BoardNotificationStatus::Pending
+                                },
+                                retry_count: Some(next_retry),
+                                next_retry_at: Some(now_ms + backoff_ms),
+                                now_iso: &now,
+                            },
+                        );
+                    })
+                    .await;
             }
         }
     }

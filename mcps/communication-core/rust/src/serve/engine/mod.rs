@@ -7,6 +7,7 @@ pub mod auth;
 pub mod board_notifier;
 pub mod boards;
 pub mod channels;
+pub mod codex_delivery;
 pub mod contacts;
 pub mod errors;
 pub mod events;
@@ -120,6 +121,7 @@ struct QqOfflineTracker {
 
 pub struct CoreEngine {
     pub store: Arc<Mutex<CoreStore>>,
+    store_async_mutex: Arc<tokio::sync::Mutex<()>>,
     pub config: Arc<ServiceConfig>,
     pub state_dir: PathBuf,
     pub local_machine_id: String,
@@ -141,10 +143,14 @@ pub struct CoreEngine {
     channel_attachment_ledger: Mutex<HashMap<(String, String, String), ChannelAttachmentLedgerEntry>>,
     delivery_retry_after: Mutex<HashMap<String, (u32, Instant)>>,
     target_unavailable_backoff: Mutex<HashMap<String, (u32, Instant)>>,
+    target_when_idle_backoff: Mutex<HashMap<String, (u32, Instant)>>,
     dispatch_scan_cursor: Mutex<Option<String>>,
     active_dispatch_targets: Mutex<HashSet<String>>,
     dispatch_bucket_permits: Arc<Semaphore>,
     catlink_query_backoff: Mutex<HashMap<String, (u32, Instant)>>,
+    codex_query_backoff: Mutex<HashMap<String, (u32, Instant)>>,
+    codex_query_scan_cursor: Mutex<Option<String>>,
+    codex_query_skip_expired: Mutex<HashSet<String>>,
     recovery_cooldown: Mutex<HashMap<String, Instant>>,
     qq_offline_tracker: Mutex<QqOfflineTracker>,
     event_tx: broadcast::Sender<String>,
@@ -197,7 +203,9 @@ impl CoreEngine {
                 }
                 "codex_proxy" => {
                     if let Some(conn_file) = adapter.extra.get("connection_file").and_then(Value::as_str) {
-                        if let Ok(client) = load_codex_client_from_file(Path::new(conn_file), config.delivery_timeout_ms) {
+                        let codex_timeout_ms =
+                            resolve_codex_timeout_ms(config.delivery_timeout_ms, &adapter.extra);
+                        if let Ok(client) = load_codex_client_from_file(Path::new(conn_file), codex_timeout_ms) {
                             codex_clients.insert(adapter.id.clone(), Arc::new(client));
                         }
                     }
@@ -376,6 +384,7 @@ impl CoreEngine {
         let (event_tx, _) = broadcast::channel(512);
         Ok(Arc::new(Self {
             store: Arc::new(Mutex::new(store)),
+            store_async_mutex: Arc::new(tokio::sync::Mutex::new(())),
             config: Arc::new(config),
             state_dir,
             local_machine_id,
@@ -397,10 +406,14 @@ impl CoreEngine {
             channel_attachment_ledger: Mutex::new(HashMap::new()),
             delivery_retry_after: Mutex::new(HashMap::new()),
             target_unavailable_backoff: Mutex::new(HashMap::new()),
+            target_when_idle_backoff: Mutex::new(HashMap::new()),
             dispatch_scan_cursor: Mutex::new(None),
             active_dispatch_targets: Mutex::new(HashSet::new()),
             dispatch_bucket_permits: Arc::new(Semaphore::new(messaging::MAX_CONCURRENT_BUCKETS)),
             catlink_query_backoff: Mutex::new(HashMap::new()),
+            codex_query_backoff: Mutex::new(HashMap::new()),
+            codex_query_scan_cursor: Mutex::new(None),
+            codex_query_skip_expired: Mutex::new(HashSet::new()),
             recovery_cooldown: Mutex::new(HashMap::new()),
             qq_offline_tracker: Mutex::new(QqOfflineTracker::default()),
             event_tx,
@@ -480,9 +493,9 @@ impl CoreEngine {
             .extra
             .get("connection_file")
             .and_then(Value::as_str)?;
-        let fresh =
-            load_codex_client_from_file(Path::new(conn_file), self.config.delivery_timeout_ms)
-                .ok()?;
+        let codex_timeout_ms =
+            resolve_codex_timeout_ms(self.config.delivery_timeout_ms, &adapter.extra);
+        let fresh = load_codex_client_from_file(Path::new(conn_file), codex_timeout_ms).ok()?;
 
         // 2) Stale-read guard: if disk still equals `previous`, NEVER overwrite the cache; only
         //    re-check whether a concurrent thread already advanced the cache past `previous`.
@@ -624,6 +637,36 @@ impl CoreEngine {
         }
     }
 
+    pub fn is_target_in_when_idle_backoff(&self, target_key: &str) -> bool {
+        if let Ok(map) = self.target_when_idle_backoff.lock() {
+            if let Some((_, until)) = map.get(target_key) {
+                return Instant::now() < *until;
+            }
+        }
+        false
+    }
+
+    pub fn record_target_when_idle_backoff(&self, target_key: &str) -> Duration {
+        if let Ok(mut map) = self.target_when_idle_backoff.lock() {
+            if map.len() > 2048 {
+                let now = Instant::now();
+                map.retain(|_, (_, until)| *until > now);
+            }
+            let count = map.get(target_key).map(|(c, _)| c.saturating_add(1)).unwrap_or(1);
+            let secs = (1u64 << count.min(5)).min(30);
+            let delay = Duration::from_secs(secs);
+            map.insert(target_key.to_string(), (count, Instant::now() + delay));
+            return delay;
+        }
+        Duration::from_secs(2)
+    }
+
+    pub fn clear_target_when_idle_backoff(&self, target_key: &str) {
+        if let Ok(mut map) = self.target_when_idle_backoff.lock() {
+            map.remove(target_key);
+        }
+    }
+
     pub fn take_dispatch_scan_cursor(&self) -> Option<String> {
         self.dispatch_scan_cursor
             .lock()
@@ -681,6 +724,78 @@ impl CoreEngine {
     pub fn clear_catlink_query_backoff(&self, delivery_id: &str) {
         if let Ok(mut map) = self.catlink_query_backoff.lock() {
             map.remove(delivery_id);
+        }
+    }
+
+    pub fn is_codex_query_in_backoff(&self, delivery_id: &str) -> bool {
+        if let Ok(map) = self.codex_query_backoff.lock() {
+            if let Some((_, until)) = map.get(delivery_id) {
+                return Instant::now() < *until;
+            }
+        }
+        false
+    }
+
+    pub fn record_codex_query_backoff(&self, delivery_id: &str) -> Duration {
+        if let Ok(mut map) = self.codex_query_backoff.lock() {
+            if map.len() > 512 {
+                let now = Instant::now();
+                map.retain(|_, (_, until)| *until > now);
+            }
+            let count = map.get(delivery_id).map(|(c, _)| c.saturating_add(1)).unwrap_or(1);
+            let secs = (1u64 << count.min(6)).min(60);
+            let delay = Duration::from_secs(secs);
+            map.insert(delivery_id.to_string(), (count, Instant::now() + delay));
+            return delay;
+        }
+        Duration::from_secs(2)
+    }
+
+    pub fn record_codex_query_not_found_backoff(&self, delivery_id: &str) -> Duration {
+        let delay = Duration::from_secs(300);
+        if let Ok(mut map) = self.codex_query_backoff.lock() {
+            if map.len() > 512 {
+                let now = Instant::now();
+                map.retain(|_, (_, until)| *until > now);
+            }
+            let count = map.get(delivery_id).map(|(c, _)| c.saturating_add(1)).unwrap_or(1);
+            map.insert(delivery_id.to_string(), (count, Instant::now() + delay));
+        }
+        delay
+    }
+
+    pub fn clear_codex_query_backoff(&self, delivery_id: &str) {
+        if let Ok(mut map) = self.codex_query_backoff.lock() {
+            map.remove(delivery_id);
+        }
+    }
+
+    pub fn take_codex_query_scan_cursor(&self) -> Option<String> {
+        self.codex_query_scan_cursor
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn set_codex_query_scan_cursor(&self, cursor: Option<String>) {
+        if let Ok(mut g) = self.codex_query_scan_cursor.lock() {
+            *g = cursor;
+        }
+    }
+
+    pub fn is_codex_query_skipped_expired(&self, delivery_id: &str) -> bool {
+        self.codex_query_skip_expired
+            .lock()
+            .ok()
+            .is_some_and(|s| s.contains(delivery_id))
+    }
+
+    pub fn mark_codex_query_skipped_expired(&self, delivery_id: &str) {
+        if let Ok(mut s) = self.codex_query_skip_expired.lock() {
+            if s.len() >= 4096 {
+                s.clear();
+            }
+            s.insert(delivery_id.to_string());
         }
     }
 
@@ -744,6 +859,49 @@ impl CoreEngine {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Execute a synchronous `CoreStore` operation off the Tokio async worker threads.
+    /// Acquires an owned async mutex guard and moves it into `spawn_blocking` so that even if
+    /// the caller's Future is cancelled/timed out, the gate remains held until the blocking thread
+    /// actually drops the `CoreStore` mutex, guaranteeing at most one blocking thread on SQLite
+    /// and ensuring disk/WAL stalls NEVER starve the Tokio IOCP/timer reactor.
+    pub async fn with_store<T, F>(&self, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut CoreStore) -> T + Send + 'static,
+    {
+        let gate = Arc::clone(&self.store_async_mutex).lock_owned().await;
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut guard)
+        })
+        .await
+        .expect("CoreStore blocking task panicked")
+    }
+
+    /// Run a synchronous closure that internally calls `engine.lock_store()` off the Tokio async
+    /// workers while honoring the same single-thread fair `store_async_mutex` gate.
+    pub async fn run_blocking_serialized<T, F>(&self, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let gate = Arc::clone(&self.store_async_mutex).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            f()
+        })
+        .await
+        .expect("CoreEngine blocking task panicked")
+    }
+
+    /// Wait up to `budget` for any active blocking `CoreStore` operation to release the gate
+    /// before closing the SQLite lease during graceful shutdown.
+    pub async fn wait_store_idle(&self, budget: Duration) {
+        let _ = tokio::time::timeout(budget, self.store_async_mutex.lock()).await;
+    }
+
     pub fn notify_message_event(&self, message_id: &str) {
         let _ = self.event_tx.send(message_id.to_string());
     }
@@ -769,7 +927,7 @@ impl CoreEngine {
             let mut workers: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             loop {
                 while workers.try_join_next().is_some() {}
-                messaging::spawn_ready_dispatch_buckets(&disp_engine, &mut workers);
+                messaging::spawn_ready_dispatch_buckets(&disp_engine, &mut workers).await;
                 tokio::select! {
                     _ = disp_engine.shutdown.cancelled() => break,
                     _ = disp_engine.dispatch_notify.notified() => {},
@@ -895,6 +1053,25 @@ impl CoreEngine {
             }));
         }
 
+        // 8) Codex unknown-delivery asynchronous receipt reconciler (1s initial check, then 5s tick;
+        //    zero HTTP traffic when no recent unknown codex deliveries exist).
+        if self.has_codex_adapter() {
+            let cx_engine = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                tokio::select! {
+                    _ = cx_engine.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                }
+                loop {
+                    codex_delivery::reconcile_unknown_codex_deliveries_once(&cx_engine).await;
+                    tokio::select! {
+                        _ = cx_engine.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+                    }
+                }
+            }));
+        }
+
         handles
     }
 
@@ -987,38 +1164,60 @@ async fn dispatch_tool(
             Ok(ok_output(res))
         }
         "communication_manage_channel_binding" => {
-            let res = channels::handle_manage_channel_binding(engine, &caller, &arguments)?;
+            let eng = Arc::clone(engine);
+            let res = engine
+                .run_blocking_serialized(move || {
+                    channels::handle_manage_channel_binding(&eng, &caller, &arguments)
+                })
+                .await?;
             Ok(ok_output(res))
         }
         "communication_contacts" => {
-            let mut store = engine.lock_store();
-            let res = contacts::handle_contacts_tool(
-                &mut store,
-                engine.address_book.as_deref(),
-                &principal,
-                &caller,
-                &arguments,
-            )?;
+            let ab = engine.address_book.clone();
+            let caller_out = caller.clone();
+            let res = engine
+                .with_store(move |store| {
+                    contacts::handle_contacts_tool(
+                        store,
+                        ab.as_deref(),
+                        &principal,
+                        &caller,
+                        &arguments,
+                    )
+                })
+                .await?;
             let mut wrapped = res;
             if let Some(obj) = wrapped.as_object_mut() {
                 obj.entry("caller".to_string())
-                    .or_insert_with(|| json!(caller));
+                    .or_insert_with(|| json!(caller_out));
             }
             Ok(ok_output(wrapped))
         }
         "communication_board" => {
-            let mut res = boards::handle_board_tool(engine, &principal, &caller, &arguments)?;
+            let eng = Arc::clone(engine);
+            let caller_out = caller.clone();
+            let mut res = engine
+                .run_blocking_serialized(move || {
+                    boards::handle_board_tool(&eng, &principal, &caller, &arguments)
+                })
+                .await?;
             if let Some(obj) = res.as_object_mut() {
                 obj.entry("caller".to_string())
-                    .or_insert_with(|| json!(caller));
+                    .or_insert_with(|| json!(caller_out));
             }
             Ok(ok_output(res))
         }
         "communication_events" => {
-            let mut res = events::handle_events_tool(engine, &principal, &caller, &arguments)?;
+            let eng = Arc::clone(engine);
+            let caller_out = caller.clone();
+            let mut res = engine
+                .run_blocking_serialized(move || {
+                    events::handle_events_tool(&eng, &principal, &caller, &arguments)
+                })
+                .await?;
             if let Some(obj) = res.as_object_mut() {
                 obj.entry("caller".to_string())
-                    .or_insert_with(|| json!(caller));
+                    .or_insert_with(|| json!(caller_out));
             }
             Ok(ok_output(res))
         }
@@ -1089,6 +1288,23 @@ fn parse_qq_offline_config(val: &Value) -> Option<QqOfflineRuntimeConfig> {
         caller,
         target,
     })
+}
+
+/// Production `delivery_timeout_ms` (20s) is tight when Codex `:18631` encounters heavy
+/// ledger flush + `thread/resume` (~22s observed). Default to 30s in production unless
+/// an explicit per-adapter `timeout_ms` or short test timeout (<10s) is configured.
+pub fn resolve_codex_timeout_ms(
+    delivery_timeout_ms: u64,
+    adapter_extra: &serde_json::Map<String, Value>,
+) -> u64 {
+    if let Some(explicit) = adapter_extra.get("timeout_ms").and_then(Value::as_u64) {
+        return explicit.clamp(50, 60_000);
+    }
+    if delivery_timeout_ms >= 10_000 {
+        delivery_timeout_ms.max(30_000)
+    } else {
+        delivery_timeout_ms
+    }
 }
 
 fn load_codex_client_from_file(path: &Path, timeout_ms: u64) -> Result<CodexProxyClient, String> {

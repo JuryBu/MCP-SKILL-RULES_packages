@@ -106,13 +106,17 @@ pub async fn tick_owner_replies_once(engine: &Arc<CoreEngine>) {
     let cutoff_ms = cutoff_dt.timestamp_millis();
     let cutoff_iso = cutoff_dt.to_rfc3339_opts(SecondsFormat::Millis, true);
 
-    let candidates: Vec<ForwardingCandidate> = {
+    let eng_scan = Arc::clone(engine);
+    let cutoff_iso_scan = cutoff_iso.clone();
+    let candidates: Vec<ForwardingCandidate> = engine
+        .run_blocking_serialized(move || {
+        let engine = &eng_scan;
         let store = engine.lock_store();
         let key_refs: Vec<&str> = qq_target_keys.iter().map(String::as_str).collect();
         let all_deliveries = match store.list_recent_deliveries_for_targets_since(
             &key_refs,
             Some(&["accepted", "unknown"]),
-            &cutoff_iso,
+            &cutoff_iso_scan,
             32,
         ) {
             Ok(rows) => rows,
@@ -124,7 +128,7 @@ pub async fn tick_owner_replies_once(engine: &Arc<CoreEngine>) {
                         "error": err.to_string(),
                     })
                 );
-                return;
+                return Vec::new();
             }
         };
 
@@ -266,7 +270,8 @@ pub async fn tick_owner_replies_once(engine: &Arc<CoreEngine>) {
         list.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
         list.truncate(MAX_CANDIDATES_PER_TICK);
         list
-    };
+    })
+    .await;
 
     for cand in candidates {
         if engine.shutdown.is_cancelled() {

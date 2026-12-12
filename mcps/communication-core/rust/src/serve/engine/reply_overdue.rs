@@ -27,19 +27,24 @@ pub async fn tick_reply_overdue_once(engine: &Arc<CoreEngine>) {
     let done_before = (now - Duration::milliseconds(DONE_GRACE_MS))
         .to_rfc3339_opts(SecondsFormat::Millis, true);
 
-    let candidates = {
-        let store = engine.lock_store();
-        let overdue = store.open_reply_overdue_store();
-        let Ok(since) = overdue.ensure_enabled_since_at(&now_str) else {
-            return;
-        };
-        let mut q = ReplyRequiredQuery::since(&since);
-        q.local_machine_id = Some(&engine.local_machine_id);
-        q.accepted_before = Some(&accepted_before);
-        q.done_before = Some(&done_before);
-        q.page_size = 32;
-        store.list_reply_required_candidates(q).unwrap_or_default()
-    };
+    let local_mid = engine.local_machine_id.clone();
+    let now_str_q = now_str.clone();
+    let accepted_before_q = accepted_before.clone();
+    let done_before_q = done_before.clone();
+    let candidates = engine
+        .with_store(move |store| {
+            let overdue = store.open_reply_overdue_store();
+            let Ok(since) = overdue.ensure_enabled_since_at(&now_str_q) else {
+                return Vec::new();
+            };
+            let mut q = ReplyRequiredQuery::since(&since);
+            q.local_machine_id = Some(&local_mid);
+            q.accepted_before = Some(&accepted_before_q);
+            q.done_before = Some(&done_before_q);
+            q.page_size = 32;
+            store.list_reply_required_candidates(q).unwrap_or_default()
+        })
+        .await;
 
     for cand in candidates {
         if engine.shutdown.is_cancelled() {
@@ -50,13 +55,16 @@ pub async fn tick_reply_overdue_once(engine: &Arc<CoreEngine>) {
         } else {
             "unanswered_timeout"
         };
-        let already = {
-            let store = engine.lock_store();
-            store
-                .open_reply_overdue_store()
-                .has_alerted(&cand.message_id, alert_kind)
-                .unwrap_or(true)
-        };
+        let mid_check = cand.message_id.clone();
+        let kind_check = alert_kind.to_string();
+        let already = engine
+            .with_store(move |store| {
+                store
+                    .open_reply_overdue_store()
+                    .has_alerted(&mid_check, &kind_check)
+                    .unwrap_or(true)
+            })
+            .await;
         if already {
             continue;
         }
@@ -123,15 +131,22 @@ pub async fn tick_reply_overdue_once(engine: &Arc<CoreEngine>) {
             if let Some(alert_msg_id) = resp
                 .pointer("/message/message_id")
                 .and_then(|v| v.as_str())
+                .map(str::to_string)
             {
-                let store = engine.lock_store();
-                let _ = store.open_reply_overdue_store().record_alert(
-                    &cand.message_id,
-                    alert_kind,
-                    &now_iso(),
-                    alert_msg_id,
-                    alert_kind,
-                );
+                let mid_rec = cand.message_id.clone();
+                let kind_rec = alert_kind.to_string();
+                let ts_rec = now_iso();
+                engine
+                    .with_store(move |store| {
+                        let _ = store.open_reply_overdue_store().record_alert(
+                            &mid_rec,
+                            &kind_rec,
+                            &ts_rec,
+                            &alert_msg_id,
+                            &kind_rec,
+                        );
+                    })
+                    .await;
             }
         }
     }

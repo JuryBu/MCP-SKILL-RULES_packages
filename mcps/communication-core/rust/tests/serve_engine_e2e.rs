@@ -639,6 +639,10 @@ async fn codex_proxy_busy_and_pre_send_rejection_never_become_accepted() {
             let did = req_json["delivery_id"].as_str().unwrap_or("");
             let mid = req_json["message_id"].as_str().unwrap_or("");
             let tid = req_json["target"]["conversation_id"].as_str().unwrap_or("");
+            let gen = req_json["binding_generation"].as_i64().unwrap_or(1);
+            let req_target = req_json["target"].clone();
+            let req_origin = req_json["origin"].clone();
+            let req_vis = req_json["message_visibility"].as_str().unwrap_or("hidden");
 
             let body = match idx {
                 // 1) ok=true, outcome=busy, request_sent=false -> MUST stay busy/prepared (NOT accepted)
@@ -647,6 +651,10 @@ async fn codex_proxy_busy_and_pre_send_rejection_never_become_accepted() {
                     "delivery": {
                         "delivery_id": did,
                         "message_id": mid,
+                        "binding_generation": gen,
+                        "target": req_target,
+                        "origin": req_origin,
+                        "message_visibility": req_vis,
                         "thread_id": tid,
                         "outcome": "busy",
                         "request_sent": false,
@@ -660,6 +668,10 @@ async fn codex_proxy_busy_and_pre_send_rejection_never_become_accepted() {
                     "delivery": {
                         "delivery_id": did,
                         "message_id": mid,
+                        "binding_generation": gen,
+                        "target": req_target,
+                        "origin": req_origin,
+                        "message_visibility": req_vis,
                         "thread_id": tid,
                         "outcome": "failed_before_send",
                         "request_sent": false,
@@ -2405,7 +2417,6 @@ async fn codex_proxy_restart_connect_refused_retries_and_hot_reloads_on_recovery
                     }
                 };
                 let did = req_json["delivery_id"].as_str().unwrap_or("").to_string();
-                let mid = req_json["message_id"].as_str().unwrap_or("").to_string();
                 let tid = req_json["target"]["conversation_id"].as_str().unwrap_or("").to_string();
                 recv_c.lock().unwrap().push(did.clone());
 
@@ -2415,17 +2426,18 @@ async fn codex_proxy_restart_connect_refused_retries_and_hot_reloads_on_recovery
                     return;
                 }
 
+                let mut delivery_rec = req_json.clone();
+                if let Some(obj) = delivery_rec.as_object_mut() {
+                    obj.remove("retry_failed_before_send");
+                    obj.insert("thread_id".to_string(), json!(tid));
+                    obj.insert("outcome".to_string(), json!("accepted"));
+                    obj.insert("request_sent".to_string(), json!(true));
+                    obj.insert("turn_id".to_string(), json!(format!("turn_{did}")));
+                    obj.insert("injection_method".to_string(), json!("turn/start"));
+                }
                 let resp_body = json!({
                     "ok": true,
-                    "delivery": {
-                        "delivery_id": did,
-                        "message_id": mid,
-                        "thread_id": tid,
-                        "outcome": "accepted",
-                        "request_sent": true,
-                        "turn_id": format!("turn_{did}"),
-                        "injection_method": "codex_proxy_mock"
-                    }
+                    "delivery": delivery_rec
                 })
                 .to_string();
                 let resp = format!(
@@ -2626,19 +2638,20 @@ async fn codex_proxy_restart_connect_refused_retries_and_hot_reloads_on_recovery
                     errs_c.lock().unwrap().push(format!("missing ids in v2 payload: {req_json}"));
                     return;
                 }
-                payloads_c.lock().unwrap().push(req_json);
+                payloads_c.lock().unwrap().push(req_json.clone());
                 hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut delivery_rec = req_json;
+                if let Some(obj) = delivery_rec.as_object_mut() {
+                    obj.remove("retry_failed_before_send");
+                    obj.insert("thread_id".to_string(), json!(tid));
+                    obj.insert("outcome".to_string(), json!("accepted"));
+                    obj.insert("request_sent".to_string(), json!(true));
+                    obj.insert("turn_id".to_string(), json!(format!("turn_v2_{did}")));
+                    obj.insert("injection_method".to_string(), json!("turn/start"));
+                }
                 let resp_body = json!({
                     "ok": true,
-                    "delivery": {
-                        "delivery_id": did,
-                        "message_id": mid,
-                        "thread_id": tid,
-                        "outcome": "accepted",
-                        "request_sent": true,
-                        "turn_id": format!("turn_v2_{did}"),
-                        "injection_method": "codex_proxy_v2"
-                    }
+                    "delivery": delivery_rec
                 })
                 .to_string();
                 let resp = format!(

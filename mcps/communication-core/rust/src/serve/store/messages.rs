@@ -285,6 +285,25 @@ impl CoreStore {
         patch: &Value,
         outcome: Option<&str>,
     ) -> StoreResult<Option<Value>> {
+        self.commit_delivery_transition_with_event(
+            delivery_id,
+            previous_status,
+            previous_attempt,
+            patch,
+            outcome,
+            true,
+        )
+    }
+
+    pub fn commit_delivery_transition_with_event(
+        &mut self,
+        delivery_id: &str,
+        previous_status: &str,
+        previous_attempt: i64,
+        patch: &Value,
+        outcome: Option<&str>,
+        record_event: bool,
+    ) -> StoreResult<Option<Value>> {
         let next_status = text_field(patch, "status", MAX_TEXT)?;
         let updated_at = text_field(patch, "updated_at", MAX_TEXT)?;
         self.transaction(|store| {
@@ -309,14 +328,16 @@ impl CoreStore {
             let updated = store.update_delivery(delivery_id, patch)?.ok_or(StoreError::Conflict("delivery_mismatch"))?;
             store.update_message(message_id, &json!({"delivery_status":next_status}))?
                 .ok_or(StoreError::Conflict("message_not_found"))?;
-            let mut event = json!({"delivery_id":delivery_id,"status":next_status,"attempt_count":updated["attempt_count"]});
-            if let Some(error) = patch.get("error").filter(|value| !value.is_null()) {
-                event["error"] = error.clone();
+            if record_event {
+                let mut event = json!({"delivery_id":delivery_id,"status":next_status,"attempt_count":updated["attempt_count"]});
+                if let Some(error) = patch.get("error").filter(|value| !value.is_null()) {
+                    event["error"] = error.clone();
+                }
+                if let Some(outcome) = outcome {
+                    event["outcome"] = outcome.into();
+                }
+                store.append_event_at(message_id, "delivery", &event, updated_at)?;
             }
-            if let Some(outcome) = outcome {
-                event["outcome"] = outcome.into();
-            }
-            store.append_event_at(message_id, "delivery", &event, updated_at)?;
             Ok(Some(updated))
         })
     }

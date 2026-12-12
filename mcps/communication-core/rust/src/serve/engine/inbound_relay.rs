@@ -22,7 +22,7 @@ use crate::serve::engine::boards::{
 };
 use crate::serve::engine::status::{
     handle_get_status, handle_list_conversations, handle_read_recent_snapshot,
-    resolve_concrete_identity,
+    resolve_concrete_identity_async,
 };
 use crate::serve::engine::CoreEngine;
 use crate::serve::relay::{RelayInboundAttachment, RelayInboundEvent, RelaySendRequest};
@@ -157,11 +157,17 @@ pub async fn ingest_relay_inbound_event(engine: &Arc<CoreEngine>, event: RelayIn
     match event.op.as_str() {
         "message" => ingest_remote_message(engine, event).await,
         "delivery_ack" => {
-            ingest_delivery_ack(engine, &event);
+            let eng = Arc::clone(engine);
+            engine
+                .run_blocking_serialized(move || ingest_delivery_ack(&eng, &event))
+                .await;
             true
         }
         "processing_ack" => {
-            ingest_processing_ack(engine, &event);
+            let eng = Arc::clone(engine);
+            engine
+                .run_blocking_serialized(move || ingest_processing_ack(&eng, &event))
+                .await;
             true
         }
         "status_query" => {
@@ -179,11 +185,17 @@ pub async fn ingest_relay_inbound_event(engine: &Arc<CoreEngine>, event: RelayIn
         "board_delta" | "board_state_sync" => ingest_board_sync_frame(engine, &event).await,
         "board_dissolved" => ingest_board_dissolved(engine, &event).await,
         "board_ack" => {
-            ingest_board_ack(engine, &event);
+            let eng = Arc::clone(engine);
+            engine
+                .run_blocking_serialized(move || ingest_board_ack(&eng, &event))
+                .await;
             true
         }
         "external_event" | "webhook" => {
-            ingest_cloud_webhook(engine, &event);
+            let eng = Arc::clone(engine);
+            engine
+                .run_blocking_serialized(move || ingest_cloud_webhook(&eng, &event))
+                .await;
             true
         }
         other => {
@@ -793,8 +805,102 @@ fn apply_single_wire_post(
 }
 
 async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) -> bool {
+    let eng_bg = Arc::clone(engine);
+    let ev_bg = event.clone();
+    let acks = match engine
+        .run_blocking_serialized(move || ingest_board_sync_frame_sync(&eng_bg, &ev_bg))
+        .await
+    {
+        Ok(acks) => acks,
+        Err(early_ret) => return early_ret,
+    };
+
+    if !acks.is_empty() {
+        let mut boards_ack: Vec<Value> = Vec::new();
+        let mut tombs_ack: Vec<Value> = Vec::new();
+        let mut control_replies: Vec<Value> = Vec::new();
+        for a in &acks {
+            if a.get("tombstone_version").is_some() {
+                tombs_ack.push(json!({
+                    "ok": true,
+                    "board_id": a["board_id"],
+                    "final_state_version": a["tombstone_version"],
+                }));
+            } else {
+                let ok_flag = a.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                let lpid = a.get("local_post_id").and_then(Value::as_str);
+                let mut b_entry = json!({
+                    "ok": ok_flag,
+                    "board_id": a["board_id"],
+                    "local_post_id": a.get("local_post_id").cloned().unwrap_or(Value::Null),
+                });
+                if let Some(seq) = a.get("acked_seq") {
+                    b_entry["acked_seq"] = seq.clone();
+                }
+                if let Some(st_ver) = a.get("acked_state_version") {
+                    b_entry["state_version"] = st_ver.clone();
+                    b_entry["acked_state_version"] = st_ver.clone();
+                }
+                if let Some(mv) = a.get("acked_meta_version") {
+                    b_entry["acked_meta_version"] = mv.clone();
+                }
+                if let Some(fa) = a.get("files_acked") {
+                    b_entry["files_acked"] = fa.clone();
+                }
+                if let Some(ff) = a.get("files_failed") {
+                    b_entry["files_failed"] = ff.clone();
+                }
+                boards_ack.push(b_entry);
+                if let Some(lp) = lpid {
+                    let st_ver = a.get("acked_state_version").cloned().unwrap_or(json!(0));
+                    let seq = a.get("acked_seq").cloned().unwrap_or(json!(0));
+                    let mut cr = json!({
+                        "ok": ok_flag,
+                        "status": a.get("status").and_then(Value::as_str).unwrap_or(if ok_flag { "acked" } else { "rejected" }),
+                        "board_id": a["board_id"],
+                        "local_post_id": lp,
+                        "seq": seq,
+                        "state_version": st_ver,
+                    });
+                    if let Some(ec) = a.get("error_code").and_then(Value::as_str) {
+                        cr["error_code"] = json!(ec);
+                    }
+                    control_replies.push(cr);
+                }
+            }
+        }
+        let mut ack_payload = json!({
+            "kind": "board_ack",
+            "acks": acks,
+            "boards": boards_ack,
+            "tombstones": tombs_ack,
+        });
+        if !control_replies.is_empty() {
+            ack_payload["control_replies"] = Value::Array(control_replies.clone());
+            if control_replies.len() == 1 {
+                ack_payload["control_reply"] = control_replies[0].clone();
+            }
+        }
+        let body = serde_json::to_string(&ack_payload).unwrap_or_else(|_| "{}".to_string());
+        send_reply_frame(
+            engine,
+            event,
+            "board_ack",
+            "board_ack",
+            json!({ "kind": "board_ack" }),
+            body,
+        )
+        .await;
+    }
+    true
+}
+
+fn ingest_board_sync_frame_sync(
+    engine: &CoreEngine,
+    event: &RelayInboundEvent,
+) -> Result<Vec<Value>, bool> {
     let Some(payload) = extract_board_sync_payload(event) else {
-        return true;
+        return Err(true);
     };
     let kind = payload
         .get("kind")
@@ -814,7 +920,7 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
             "host_deleted_tombstone" => {
                 // ONLY `board_state_sync` + `kind == "host_deleted_tombstone"` permanently tombstones a board!
                 if event.op != "board_state_sync" {
-                    return true;
+                    return Err(true);
                 }
                 if let Some(tombs) = payload.get("tombstones").and_then(Value::as_array) {
                     let now = now_iso();
@@ -932,7 +1038,7 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
                         };
                         let applied = match apply_snapshot_from_wire(&mut store, &event.from_machine, b, false) {
                             Ok(v) => v,
-                            Err(StoreError::Sqlite(_)) => return false,
+                            Err(StoreError::Sqlite(_)) => return Err(false),
                             Err(_) => None,
                         };
                         let Some((bid, st_ver, acked_meta_opt, _arch_ver)) = applied else {
@@ -1084,7 +1190,7 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
                             }
                             Err(("storage_temp_error", _)) => {
                                 // Retain relay bundle so M4 retries after transient disk error!
-                                return false;
+                                return Err(false);
                             }
                             Err((code, _)) => {
                                 let _ = store.patch_board_post_file(
@@ -1129,7 +1235,7 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
                 // BEFORE staging any client files! Never early-return without sending rejection ACK when `local_post_id` is known.
                 let local_post_id = payload.get("local_post_id").cloned();
                 let Some(bid) = payload.get("board_id").and_then(Value::as_str) else {
-                    return true;
+                    return Err(true);
                 };
                 let parsed_author = payload
                     .get("actor")
@@ -1340,7 +1446,7 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
                                                     for p in &created_disk_paths {
                                                         let _ = fs::remove_file(p);
                                                     }
-                                                    return false;
+                                                    return Err(false);
                                                 }
                                                 Err((code, _)) => {
                                                     stage_err = Some(code);
@@ -1439,7 +1545,7 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
                                                     for p in &created_disk_paths {
                                                         let _ = fs::remove_file(p);
                                                     }
-                                                    return false;
+                                                    return Err(false);
                                                 }
                                                 Err(err) => {
                                                     for p in &created_disk_paths {
@@ -1506,85 +1612,7 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
             }
         }
     }
-
-    if !acks.is_empty() {
-        let mut boards_ack: Vec<Value> = Vec::new();
-        let mut tombs_ack: Vec<Value> = Vec::new();
-        let mut control_replies: Vec<Value> = Vec::new();
-        for a in &acks {
-            if a.get("tombstone_version").is_some() {
-                tombs_ack.push(json!({
-                    "ok": true,
-                    "board_id": a["board_id"],
-                    "final_state_version": a["tombstone_version"],
-                }));
-            } else {
-                let ok_flag = a.get("ok").and_then(Value::as_bool).unwrap_or(true);
-                let lpid = a.get("local_post_id").and_then(Value::as_str);
-                let mut b_entry = json!({
-                    "ok": ok_flag,
-                    "board_id": a["board_id"],
-                    "local_post_id": a.get("local_post_id").cloned().unwrap_or(Value::Null),
-                });
-                if let Some(seq) = a.get("acked_seq") {
-                    b_entry["acked_seq"] = seq.clone();
-                }
-                if let Some(st_ver) = a.get("acked_state_version") {
-                    b_entry["state_version"] = st_ver.clone();
-                    b_entry["acked_state_version"] = st_ver.clone();
-                }
-                if let Some(mv) = a.get("acked_meta_version") {
-                    b_entry["acked_meta_version"] = mv.clone();
-                }
-                if let Some(fa) = a.get("files_acked") {
-                    b_entry["files_acked"] = fa.clone();
-                }
-                if let Some(ff) = a.get("files_failed") {
-                    b_entry["files_failed"] = ff.clone();
-                }
-                boards_ack.push(b_entry);
-                if let Some(lp) = lpid {
-                    let st_ver = a.get("acked_state_version").cloned().unwrap_or(json!(0));
-                    let seq = a.get("acked_seq").cloned().unwrap_or(json!(0));
-                    let mut cr = json!({
-                        "ok": ok_flag,
-                        "status": a.get("status").and_then(Value::as_str).unwrap_or(if ok_flag { "acked" } else { "rejected" }),
-                        "board_id": a["board_id"],
-                        "local_post_id": lp,
-                        "seq": seq,
-                        "state_version": st_ver,
-                    });
-                    if let Some(ec) = a.get("error_code").and_then(Value::as_str) {
-                        cr["error_code"] = json!(ec);
-                    }
-                    control_replies.push(cr);
-                }
-            }
-        }
-        let mut ack_payload = json!({
-            "kind": "board_ack",
-            "acks": acks,
-            "boards": boards_ack,
-            "tombstones": tombs_ack,
-        });
-        if !control_replies.is_empty() {
-            ack_payload["control_replies"] = Value::Array(control_replies.clone());
-            if control_replies.len() == 1 {
-                ack_payload["control_reply"] = control_replies[0].clone();
-            }
-        }
-        let body = serde_json::to_string(&ack_payload).unwrap_or_else(|_| "{}".to_string());
-        send_reply_frame(
-            engine,
-            event,
-            "board_ack",
-            "board_ack",
-            json!({ "kind": "board_ack" }),
-            body,
-        )
-        .await;
-    }
-    true
+    Ok(acks)
 }
 
 /// CRITICAL (B/P0-6): In Node `board-sync.mjs:1340-1435`, `op: "board_dissolved"` is a
@@ -1594,13 +1622,14 @@ async fn ingest_board_dissolved(engine: &Arc<CoreEngine>, event: &RelayInboundEv
     let Some(payload) = extract_board_sync_payload(event) else {
         return true;
     };
-    let applied = {
-        let mut store = engine.lock_store();
-        match apply_snapshot_from_wire(&mut store, &event.from_machine, &payload, true) {
-            Ok(v) => v,
-            Err(StoreError::Sqlite(_)) => return false,
-            Err(_) => None,
-        }
+    let from_mid = event.from_machine.clone();
+    let applied_res = engine
+        .with_store(move |store| apply_snapshot_from_wire(store, &from_mid, &payload, true))
+        .await;
+    let applied = match applied_res {
+        Ok(v) => v,
+        Err(StoreError::Sqlite(_)) => return false,
+        Err(_) => None,
     };
     if let Some((bid, st_ver, acked_meta_opt, arch_ver)) = applied {
         let dissolve_ver = arch_ver.max(st_ver);
@@ -2040,8 +2069,8 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
         .and_then(Value::as_str)
         .unwrap_or(&event.relay_id)
         .to_string();
-    // Map `endpoint -> origin_message_id` from Node's `meta.origin_members` (fixes B/P0-5!)
-    let mut origin_members_map: std::collections::HashMap<String, String> =
+    // Map `endpoint -> (origin_message_id, optional visibility)` from `meta.origin_members`
+    let mut origin_members_map: std::collections::HashMap<String, (String, Option<String>)> =
         std::collections::HashMap::new();
     if let Some(arr) = meta.get("origin_members").and_then(Value::as_array) {
         for m in arr {
@@ -2049,7 +2078,12 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
                 m.get("endpoint").and_then(Value::as_str),
                 m.get("message_id").and_then(Value::as_str),
             ) {
-                origin_members_map.insert(ep.to_string(), mid.to_string());
+                let vis = m
+                    .get("visibility")
+                    .and_then(Value::as_str)
+                    .filter(|v| matches!(*v, "hidden" | "visible"))
+                    .map(str::to_string);
+                origin_members_map.insert(ep.to_string(), (mid.to_string(), vis));
             }
         }
     }
@@ -2096,28 +2130,35 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
             .await;
             return true;
         };
-        let lookup = {
-            let store = engine.lock_store();
-            store.get_message(orig_mid).ok().flatten().and_then(|orig| {
-                if orig["target_key"].as_str() != Some(source_key.as_str()) {
-                    return None;
-                }
-                if let Some(req_id) = orig.get("relay_request_id").and_then(Value::as_str) {
-                    if let Ok(Some(disp)) = store.read_relay_dispatch(req_id) {
-                        if disp.get("to_machine").and_then(Value::as_str) != Some(event.from_machine.as_str()) {
-                            return None;
-                        }
-                        if let Some(saved_rid) = disp.get("relay_id").and_then(Value::as_str) {
-                            if saved_rid != ref_relay_id {
+        let orig_mid_q = orig_mid.to_string();
+        let source_key_q = source_key.clone();
+        let from_mid_q = event.from_machine.clone();
+        let ref_rid_q = ref_relay_id.to_string();
+        let lookup = engine
+            .with_store(move |store| {
+                store.get_message(&orig_mid_q).ok().flatten().and_then(|orig| {
+                    if orig["target_key"].as_str() != Some(source_key_q.as_str()) {
+                        return None;
+                    }
+                    if let Some(req_id) = orig.get("relay_request_id").and_then(Value::as_str) {
+                        if let Ok(Some(disp)) = store.read_relay_dispatch(req_id) {
+                            if disp.get("to_machine").and_then(Value::as_str)
+                                != Some(from_mid_q.as_str())
+                            {
                                 return None;
+                            }
+                            if let Some(saved_rid) = disp.get("relay_id").and_then(Value::as_str) {
+                                if saved_rid != ref_rid_q {
+                                    return None;
+                                }
                             }
                         }
                     }
-                }
-                let orig_src = orig["source_key"].as_str()?.to_string();
-                Some((orig_mid.to_string(), orig_src))
+                    let orig_src = orig["source_key"].as_str()?.to_string();
+                    Some((orig_mid_q, orig_src))
+                })
             })
-        };
+            .await;
         let Some(pair) = lookup else {
             send_reply_frame(
                 engine,
@@ -2169,10 +2210,12 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
         if target_id.machine_id != engine.local_machine_id || target_id.conversation_id.is_empty() {
             continue;
         }
-        let resolved = match resolve_concrete_identity(engine, &principal, &target_id, None, None) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
+        let resolved =
+            match resolve_concrete_identity_async(engine, &principal, &target_id, None, None).await
+            {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
         any_resolved = true;
         let mapped_in_reply_to: Option<&str> = verified_reply_ref
             .as_ref()
@@ -2182,10 +2225,10 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
             "{}/{}/{}",
             target_id.host, target_id.surface, target_id.conversation_id
         );
-        let origin_msg_id = origin_members_map
+        let (origin_msg_id, member_visibility) = origin_members_map
             .get(&ep_str)
             .cloned()
-            .unwrap_or_else(|| relay_request_id.clone());
+            .unwrap_or_else(|| (relay_request_id.clone(), None));
 
         let local_message_id = Uuid::new_v4().to_string();
         let local_delivery_id = Uuid::new_v4().to_string();
@@ -2201,6 +2244,26 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
                 .as_bytes(),
         );
 
+        let mut env_obj = json!({
+            "caller": remote_caller,
+            "origin": {
+                "kind": "agent_message",
+                "channel": "remote_relay",
+                "source_ref": event.relay_id,
+            },
+            "target": resolved.to_target_json(),
+            "dedupe_key": dedupe_key,
+            "text": full_body,
+            "attachment_refs": [],
+            "delivery_policy": delivery_policy,
+            "reply_required": reply_required,
+            "expires_at": (Utc::now() + chrono::Duration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true),
+            "in_reply_to": mapped_in_reply_to,
+            "origin_receipt_binding": Value::Null,
+        });
+        if let Some(vis) = member_visibility {
+            env_obj["message_visibility"] = json!(vis);
+        }
         let message_rec = json!({
             "message_id": local_message_id,
             "source_key": source_key,
@@ -2208,25 +2271,10 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
             "dedupe_key": dedupe_key,
             "payload_hash": payload_hash,
             "principal_id": principal.id,
+            "source_identity_version": 2,
             "relay_inbound": true,
             "relay_request_id": relay_request_id,
-            "envelope": {
-                "caller": remote_caller,
-                "origin": {
-                    "kind": "agent_message",
-                    "channel": "remote_relay",
-                    "source_ref": event.relay_id,
-                },
-                "target": resolved.to_target_json(),
-                "dedupe_key": dedupe_key,
-                "text": full_body,
-                "attachment_refs": [],
-                "delivery_policy": delivery_policy,
-                "reply_required": reply_required,
-                "expires_at": (Utc::now() + chrono::Duration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true),
-                "in_reply_to": mapped_in_reply_to,
-                "origin_receipt_binding": Value::Null,
-            },
+            "envelope": env_obj,
             "created_at": created_at,
             "delivery_status": "prepared",
         });
@@ -2242,69 +2290,75 @@ async fn ingest_remote_message(engine: &Arc<CoreEngine>, event: RelayInboundEven
             "updated_at": created_at,
         });
 
-        let staged_id = {
-            let mut store = engine.lock_store();
-            match store.stage_message(&message_rec, &delivery_rec) {
+        let (r_key, r_group, r_gen) = match verified_route {
+            Some(ref r) => (r.relay_key.clone(), r.group_id.clone(), r.route_generation),
+            None => (
+                format!("cloud-{}", event.from_machine),
+                format!("M_{}", event.from_machine),
+                1,
+            ),
+        };
+        let ev_relay_id = event.relay_id.clone();
+        let ev_from_machine = event.from_machine.clone();
+        let origin_mid_w = origin_msg_id.clone();
+        let resolved_tk_w = resolved.target_key.clone();
+        let local_mid_w = local_message_id.clone();
+        let (staged_id, persisted_ok, receipt_opt) = engine
+            .with_store(move |store| match store.stage_message(&message_rec, &delivery_rec) {
                 Ok(staged) if !staged.duplicate => {
                     let mid = staged.message["message_id"]
                         .as_str()
-                        .unwrap_or(&local_message_id)
+                        .unwrap_or(&local_mid_w)
                         .to_string();
-                    let (r_key, r_group, r_gen) = match verified_route {
-                        Some(ref r) => (r.relay_key.clone(), r.group_id.clone(), r.route_generation),
-                        None => (
-                            format!("cloud-{}", event.from_machine),
-                            format!("M_{}", event.from_machine),
-                            1,
-                        ),
-                    };
                     if store
                         .bind_relay_inbound(&RelayAckRoute {
                             local_message_id: mid.clone(),
-                            origin_relay_id: event.relay_id.clone(),
-                            origin_message_id: origin_msg_id.clone(),
-                            from_machine: event.from_machine.clone(),
+                            origin_relay_id: ev_relay_id,
+                            origin_message_id: origin_mid_w.clone(),
+                            from_machine: ev_from_machine,
                             reply_relay_key: r_key,
                             reply_group_id: r_group,
                             reply_route_generation: r_gen,
-                            target_key: resolved.target_key.clone(),
+                            target_key: resolved_tk_w.clone(),
                         })
                         .is_err()
                     {
-                        all_persisted = false;
-                        None
+                        (None, false, None)
                     } else {
                         // Honest delivery_ack: only staged locally ("prepared"), NOT false-green "accepted"!
-                        delivered_receipts.push(json!({
+                        let rcpt = json!({
                             "local_message_id": mid,
-                            "origin_message_id": origin_msg_id,
-                            "target_key": resolved.target_key,
+                            "origin_message_id": origin_mid_w,
+                            "target_key": resolved_tk_w,
                             "delivery_status": "prepared",
-                        }));
-                        Some(mid)
+                        });
+                        (Some(mid), true, Some(rcpt))
                     }
                 }
                 Ok(staged) => {
-                    if let Some(mid) = staged.message["message_id"].as_str() {
+                    let rcpt = staged.message["message_id"].as_str().map(|mid| {
                         let cur_st = staged.message["delivery_status"]
                             .as_str()
                             .unwrap_or("prepared");
                         let ack_st = if cur_st == "accepted" { "accepted" } else { "prepared" };
-                        delivered_receipts.push(json!({
+                        json!({
                             "local_message_id": mid,
-                            "origin_message_id": origin_msg_id,
-                            "target_key": resolved.target_key,
+                            "origin_message_id": origin_mid_w,
+                            "target_key": resolved_tk_w,
                             "delivery_status": ack_st,
-                        }));
-                    }
-                    None
+                        })
+                    });
+                    (None, true, rcpt)
                 }
-                Err(_) => {
-                    all_persisted = false;
-                    None
-                }
-            }
-        };
+                Err(_) => (None, false, None),
+            })
+            .await;
+        if !persisted_ok {
+            all_persisted = false;
+        }
+        if let Some(rcpt) = receipt_opt {
+            delivered_receipts.push(rcpt);
+        }
 
         if let Some(mid) = staged_id {
             engine.notify_message_event(&mid);

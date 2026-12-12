@@ -143,8 +143,12 @@ impl CodexProxyClient {
             token: token.to_string(),
             content_read_token: read_tok,
             relay: None,
-            timeout: Duration::from_millis(timeout_ms.clamp(50, 30_000)),
+            timeout: Duration::from_millis(timeout_ms.clamp(50, 60_000)),
         })
+    }
+
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout.as_millis() as u64
     }
 
     pub fn with_relay(mut self, relay: Option<Value>) -> Self {
@@ -165,6 +169,7 @@ impl CodexProxyClient {
             && self.token == other.token
             && self.content_read_token == other.content_read_token
             && self.relay == other.relay
+            && self.timeout == other.timeout
     }
 
     pub async fn request_json(
