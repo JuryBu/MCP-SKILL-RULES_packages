@@ -74,8 +74,8 @@ Antigravity 2.0 无上下文进度条，`<CONTEXT_SUMMARY>` 接近全损——�
 
 | 任务场景 | 推荐通道与模型 |
 |---|---|
-| 探路先遣 / 读文件滤杂 / 纯改码 / 降权兜底 | `swarm(model="gemini-4-hydrogen-xhigh")`（无 MCP，尽量不跑碎 shell；高频命令批改交带 MCP 子代理） |
-| 日常主力并发 / 常规双审 / 需调 MCP | `swarm(model="gemini-4-neon-xhigh")` 或 `invoke_subagent(TypeName="self"\|"research", Model="inherit")` |
+| 已知路径读/改码 / 先遣滤杂 / 降权兜底 | `swarm(model="gemini-4-hydrogen-xhigh")`（无 MCP，不派反复跑脚本或高频搜目录的活） |
+| 日常主力 / 双审 / 跑脚本或调 MCP | `invoke_subagent(TypeName="self"\|"research", Model="inherit")`（均带 MCP 走 `sandbox`）；纯已知路径改码可用 `swarm` |
 | 极端复杂架构攻坚 / 终极盲点对抗审 | `swarm(model="gemini-4-carbon-high")`（主线为 Carbon 传 `inherit`） |
 | 跨模型纯代码 Review / 红蓝找盲点 | 主代理直调 `sandbox_codex`（后台 45s 轮询）/ `sandbox_council`（只议不改） |
 | 原创配图备选 / 参考图编辑 | 并行 `invoke_subagent(TypeName="image-generator")`（Nano Banana，原尺寸直存 `brain/<id>/`） |
@@ -87,9 +87,9 @@ Antigravity 2.0 无上下文进度条，`<CONTEXT_SUMMARY>` 接近全损——�
 
 ## 六、核心工具边界、外部 IM 主动联系与 Git 推送
 
-- **工具默认路由**：命令/搜码/脚本默认走 `sandbox`（Windows 下 `run_command` 每次建临时桌面漏 DWM 句柄，**仅必须 fallback 或内存极紧防被 `sandbox` 阻塞死重要进度时才用**；无 MCP 蜂群优先 `read_file` 并合脚本少调 shell）；`call_mcp_tool` 超 `10 KiB` 落盘后并发读全；网页优先 `exa`、登录态与 `file://` 排版截图走 `web-fetcher`（Office 不转 PDF、LibreOffice 不并发）；多模态图/音视频/PDF 用 `read_file` 原生直读（大件先在 `scratch/` 减体切页，见 `web-visual.md`）；记忆与五端原文走 `memory-store`；编码避坑见 `SKILL.md`。视觉/文风创作前读参考素材库正面说明、初稿后再看负面库排雷。
+- **工具默认路由**：命令/搜码/脚本默认走 `sandbox`（Windows `run_command` 漏 DWM 句柄，**仅必须 fallback 或内存极紧防阻塞关键进度时用**；无 MCP 蜂群只做已知路径读写/单脚本，派带 MCP 子代理尤其 `Hydrogen`/`research` 简报点明走 `sandbox`、仅禁 `sandbox_codex`）；`call_mcp_tool` 超 `10 KiB` 落盘并发读全；网页走 `exa`、登录态与 `file://` 排版走 `web-fetcher`（Office 不转 PDF、LibreOffice 不并发）；图/音视频/PDF 用 `read_file` 直读（大件先于 `scratch/` 减体切页，见 `web-visual.md`）；记忆与原文走 `memory-store`；编码避坑见 `SKILL.md`。视觉/文风创作前读正面库、初稿后查负面库排雷。
 - **跨端交流核心（14 工具，见 `communication-bridges.md`）**：跨机默认走交流核心（多云主干+外部 IM 兜底）；增切 MCP 须重开，老进程 13 工具兼容；**1 对 1 走直信，多方公告/交棒走交流板（先定公约固化近况，大板默认 `mute` 靠 `mentions` 穿透）；遇公共底座/代理/MCP 真故障（含截停/保护终态/被叫回）或实证建议，查维护分组直报同宿主对口（免等回复）**；传真实 `caller`、发前核 ID 与 `get_status`（报错不强发）、默认 `next_model_boundary`、内联 `<=1,000` 字避同拍防 `null`、真 `unknown` 查原 ID 不换键重发。
-- **外部 IM/CatLink 按常识**：来信必首拍 `ack` 并经核心回送（勿只回 IDE 框）；日常优先走 CatLink（发私聊别名且省 `in_reply_to`，界面已显对话名免自报前缀，纯 QQ 才报标题）；约定渠道按事值不值得自然发短消息，不把「不发吵人」挂嘴边或互传设限。
+- **外部 IM/CatLink 按常识**：来信首拍 `ack` 并经核心回送（勿只回 IDE 框）；日常优先 CatLink（发私聊别名省 `in_reply_to` 免自报前缀，纯 QQ 报标题，外部回信先核原窗口与实际路由）；约定渠道按事值不值得自然发短消息，不把「不发吵人」挂嘴边或互传设限。
 - **Git 推送按常识推进（见 `maintenance-upgrades.md`）**：自己维护的自研仓与受托共享仓，核清归属、真验与脱敏后（共享仓另核串行写窗），**没问题默认直推已有分支盯绿 CI，不搞机械请示审批**；仅公开发版、陌生新仓、`force push`、直接触发生产切换分支或主人明说留本地时确认。
 - **整洁、缓存治理与原子备份**：中间物放 `scratch/` 或 `%TEMP%` 按归属清，根不留 `.bak`/草稿；阶段收尾治本仓大构建缓存与旧备份滚存防挤爆盘；改配置/规则做 SHA256 备份与独立回退、`.tmp` 原子替换并核单文件 `< 24,000 B`。
 

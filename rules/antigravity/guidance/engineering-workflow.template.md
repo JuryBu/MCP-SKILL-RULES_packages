@@ -37,7 +37,7 @@
 
 ### 1. 真·完全并行与单端主攻
 - **破除「派完即挂 `wait`」**：派子代理同拍推无冲突自留活（隔离夹具、回退脚本、独立模块、核态），**先完先检、已落盘子件先检**；自留活做空且仍等子代理时，挂 `schedule(DurationSeconds=120～180, TimerCondition="any")` 查 `transcript.jsonl` 防假死（`swarm_wait` 仅 worker 用）。
-- **无配对或对端停机转单端主攻**：停离线 `*/30` 转单干 `*/8` 防断，建本端 `plans/`（或 `plans_agy/`）跑满并发——`Hydrogen XHigh` 摸底 → `>=2` 独立模块首选同区独立文件边界拆多路 `Neon XHigh`（纯编码 `swarm`，需 MCP `invoke_subagent(TypeName="self", Model="inherit")`；共享仓不用 `workspace:"share"`，非共享仓 `share` 合回主区验完再 `kill`；极难核心升 `Carbon High`）→ 滚动双审 → 真入口验收。
+- **无配对或对端停机转单端主攻**：停离线 `*/30` 转单干 `*/8` 防断，建本端 `plans/`（或 `plans_agy/`）跑满并发——`Hydrogen XHigh` 摸底 → `>=2` 独立模块首选同区独立文件边界拆多路 `Neon XHigh`（纯已知路径改码可用 `swarm`，凡需跑脚本调试、列目录搜码或调 MCP 一律 `invoke_subagent(TypeName="self"|"research", Model="inherit")` 走 `sandbox`；共享仓不用 `workspace:"share"`，非共享仓 `share` 合回主区验完再 `kill`；极难核心升 `Carbon High`）→ 滚动双审 → 真入口验收。
 
 ### 2. 「排期与节奏」+「路线、进度与标准有效性」两项独立对抗审查
 - **三档有数触发（既防漏审也防反向滥派，始终锚定原总目标防归零）**：
@@ -47,7 +47,7 @@
 - **默认预设存在具体问题，独立直读原话与原件（远离「夸夸人」）**：
   - 每次委托**明确预设「假定 XX 已经存在 YY 具体问题」**——**哪怕主线自认顺利，也主动构造具体可证伪的「假定已出错/当时未根修」前提，不发泛问，也不在说明里写死收尾结论带偏审查员**；
   - 两项审查直读用户无封套原话、批注、近况第 1+2 层与一手原件（源码/基准图/日志/真产物），把主线写进 `Plan`/`Task` 的范围、验收项与等待借口也纳入质疑，**直查原件发现的同级重大真问题一并带回（不受设题束缚）**；带回路径/行号、命令输出、正反证据及「未检查范围」，确无问题如实报范围与依据（**高质量证伪放行与揪出真错同等有价值**），不为对抗硬编错。
-- **反重力通道与模型特化**：两路默认各派独立 `gemini-4-neon-xhigh`（`swarm` 无 MCP 仅读本地文件；**凡需查跨端原文/记忆或只读校验的一路，A/B 均直走 `invoke_subagent(TypeName="research", Model="inherit")`，需完整只读校验工具箱可用 `self` 并明令只读不改文件**），极难核心或关键定稿升 `gemini-4-carbon-high`；跨模型找盲点主代理直调 `sandbox_codex`（`background=true` + 45s 轮询）或 `sandbox_council`。
+- **反重力通道与模型特化**：两路默认各派独立 `gemini-4-neon-xhigh`（`swarm` 无 MCP 仅适合已知路径直读；**凡需列目录/搜码/跑校验脚本、查跨端原文或记忆的一路，A/B 均直走 `invoke_subagent(TypeName="research", Model="inherit")`（实测同样直通 `sandbox`/`memory-store` MCP，简报顺手点明走 `sandbox` 且仅禁 `sandbox_codex`），需完整校验工具箱可用 `self` 并明令只读不改文件**），极难核心或关键定稿升 `gemini-4-carbon-high`；跨模型找盲点主代理直调 `sandbox_codex`（`background=true` + 45s 轮询）或 `sandbox_council`。
 
 | 审查角色 | 默认预设对抗假设维度与反重力查证重点 |
 |---|---|
