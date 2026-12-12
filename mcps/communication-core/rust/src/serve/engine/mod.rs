@@ -154,13 +154,14 @@ pub struct CoreEngine {
 
 impl CoreEngine {
     pub fn build(
-        store: CoreStore,
+        mut store: CoreStore,
         config: ServiceConfig,
         state_dir: PathBuf,
         deployment: Option<DeploymentConfig>,
     ) -> Result<Arc<Self>, String> {
         let ab_file = config.load_address_book()?;
         let local_machine_id = config.resolved_local_machine_id(ab_file.as_ref());
+        let _ = store.heal_legacy_max1_board_state(&local_machine_id);
         let address_book = match ab_file {
             Some(ref f) => Some(Arc::new(AddressBookState::from_file(f)?)),
             None => None,

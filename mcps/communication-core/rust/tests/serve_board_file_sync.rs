@@ -2001,3 +2001,237 @@ async fn adversarial_r2_authority_poison_memberless_board_post_pending_and_outbo
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn legacy_max1_polluted_active_replica_self_heals_and_preserves_real_archive_guards() {
+    let (root, dev_uploads, dev, train, dev_wire, _train_wire, dev_caller, train_caller) =
+        setup_pair("legacy-max1-heal");
+    let dev_p = dev.config.principals[0].clone();
+    let train_p = train.config.principals[0].clone();
+
+    // 1) Host creates board (`Active, state_version=0, archive_version=0`), invites training, posts #1 & #2, syncs cleanly.
+    let created = handle_board_tool(
+        &dev,
+        &dev_p,
+        &dev_caller,
+        &json!({ "action": "create", "title": "Legacy Max1 Board", "members": [train_caller] }),
+    )
+    .unwrap();
+    let board_id = created["board"]["board_id"].as_str().unwrap().to_string();
+    handle_board_tool(
+        &dev,
+        &dev_p,
+        &dev_caller,
+        &json!({ "action": "post", "board": { "board_id": board_id }, "client_post_id": "p1", "body": "post 1" }),
+    )
+    .unwrap();
+    handle_board_tool(
+        &dev,
+        &dev_p,
+        &dev_caller,
+        &json!({ "action": "post", "board": { "board_id": board_id }, "client_post_id": "p2", "body": "post 2" }),
+    )
+    .unwrap();
+    let dev_cool: Mutex<BoardPushCooldownMap> = Mutex::new(HashMap::new());
+    run_board_sync_pass(&dev, dev_wire.as_ref(), &["training".to_string()], &dev_cool).await;
+    assert_eq!(train.lock_store().get_contiguous_board_seq(&board_id).unwrap(), 2);
+
+    // 2) Reproduce exact production pollution from pre-e3f1e4d `.max(1)`:
+    //    - Training replica has `(status='active', state_version=1, archive_version=0)`
+    //    - Dev host `board_sync_state` has `last_acked_state_version=1` while host board is `(active, st=0, arch=0)`
+    {
+        let conn = rusqlite::Connection::open(train.state_dir.join("core.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE boards SET state_version = 1 WHERE board_id = ?1",
+            rusqlite::params![board_id],
+        )
+        .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(dev.state_dir.join("core.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE board_sync_state SET last_acked_state_version = 1 WHERE board_id = ?1 AND peer_machine_id = 'training'",
+            rusqlite::params![board_id],
+        )
+        .unwrap();
+    }
+    assert_eq!(train.lock_store().get_board(&board_id).unwrap().unwrap().state_version, 1);
+    assert_eq!(
+        dev.lock_store()
+            .get_board_sync_state(&board_id, "training")
+            .unwrap()
+            .unwrap()
+            .last_acked_state_version,
+        1
+    );
+
+    // 3) Host posts #3 (plain text) & #4 (with attachment). Runtime sync MUST self-heal both sides without manual DB edits!
+    let att_src = dev_uploads.join("healed-report.txt");
+    fs::write(&att_src, b"attachment after legacy max1 heal").unwrap();
+    handle_board_tool(
+        &dev,
+        &dev_p,
+        &dev_caller,
+        &json!({ "action": "post", "board": { "board_id": board_id }, "client_post_id": "p3", "body": "post 3 plain" }),
+    )
+    .unwrap();
+    handle_board_tool(
+        &dev,
+        &dev_p,
+        &dev_caller,
+        &json!({
+            "action": "post",
+            "board": { "board_id": board_id },
+            "client_post_id": "p4",
+            "body": "post 4 with file",
+            "files": [{ "path": att_src.to_string_lossy().to_string() }]
+        }),
+    )
+    .unwrap();
+
+    run_board_sync_pass(&dev, dev_wire.as_ref(), &["training".to_string()], &dev_cool).await;
+
+    let train_board = train.lock_store().get_board(&board_id).unwrap().unwrap();
+    assert_eq!(train_board.state_version, 0, "polluted active replica state_version must self-heal to 0");
+    assert_eq!(train.lock_store().get_contiguous_board_seq(&board_id).unwrap(), 4);
+    let read_train = handle_board_tool(
+        &train,
+        &train_p,
+        &train_caller,
+        &json!({ "action": "read", "board": { "board_id": board_id }, "after_seq": 2 }),
+    )
+    .unwrap();
+    assert_eq!(read_train["posts"].as_array().unwrap().len(), 2);
+    assert_eq!(read_train["posts"][1]["files"][0]["local_status"], "ready");
+    assert!(read_train["posts"][1]["files"][0]["local_path"].as_str().is_some());
+
+    let dev_sync = dev
+        .lock_store()
+        .get_board_sync_state(&board_id, "training")
+        .unwrap()
+        .unwrap();
+    assert_eq!(dev_sync.last_acked_seq, 4);
+    assert_eq!(
+        dev_sync.last_acked_state_version, 0,
+        "host board_sync_state.last_acked_state_version must self-heal from 1 to 0"
+    );
+
+    // 4) Host performs first real archive (`state_version: 0 -> 1, archive_version: 0 -> 1`):
+    //    MUST propagate to training (would have been skipped if `last_acked_state_version` stayed 1!).
+    handle_board_tool(
+        &dev,
+        &dev_p,
+        &dev_caller,
+        &json!({ "action": "dissolve", "board": { "board_id": board_id } }),
+    )
+    .unwrap();
+    run_board_sync_pass(&dev, dev_wire.as_ref(), &["training".to_string()], &dev_cool).await;
+
+    let archived_train = train.lock_store().get_board(&board_id).unwrap().unwrap();
+    assert_eq!(archived_train.status, comm_core::serve::store::BoardStatus::Archived);
+    assert_eq!(archived_train.state_version, 1);
+    assert_eq!(archived_train.archive_version, 1);
+
+    // 5) NEGATIVE GUARD: replaying a stale `(Active, state_version=0, archive_version=0)` push onto
+    //    the legitimately archived `(Archived, state_version=1, archive_version=1)` replica MUST STILL BE REJECTED!
+    let stale_ev = RelayInboundEvent {
+        seq: 401,
+        relay_id: "crly_stale_after_real_archive".to_string(),
+        from_machine: "development".to_string(),
+        transport_mode: "cloud".to_string(),
+        op: "board_delta".to_string(),
+        frame: json!({
+            "source": "core/system/development",
+            "recipients": ["core/system/dispatcher"],
+            "body": json!({
+                "kind": "host_push_batch",
+                "boards": [{
+                    "board_id": board_id,
+                    "host_machine_id": "development",
+                    "title": "Legacy Max1 Board",
+                    "status": "active",
+                    "state_version": 0,
+                    "meta_version": 99,
+                    "archive_version": 0,
+                    "members_included": true,
+                    "members": [
+                        { "identity": dev_caller, "subscription_state": "active" },
+                        { "identity": train_caller, "subscription_state": "active" }
+                    ],
+                    "posts": [{
+                        "seq": 5,
+                        "author": dev_caller,
+                        "body": "stale post after archive",
+                        "mentions": [],
+                        "files": [],
+                        "created_at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                        "origin_client_post_id": "stale-p5"
+                    }]
+                }]
+            }).to_string(),
+            "meta": { "kind": "host_push_batch", "board_id": board_id }
+        }),
+        attachments: Vec::new(),
+        received_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+    };
+    assert!(ingest_relay_inbound_event(&train, stale_ev).await);
+    let still_archived = train.lock_store().get_board(&board_id).unwrap().unwrap();
+    assert_eq!(still_archived.status, comm_core::serve::store::BoardStatus::Archived);
+    assert_eq!(still_archived.state_version, 1);
+    assert_eq!(train.lock_store().get_contiguous_board_seq(&board_id).unwrap(), 4);
+
+    // 6) Restore board (`Active, state_version=2, archive_version=1`) and verify:
+    //    `heal_legacy_max1_board_state` NEVER touches restored `(Active, st=2, arch=1)` boards,
+    //    while cleanly healing genuinely polluted `(Active, st=1, arch=0)` replicas and host `last_acked_state_version=1` rows!
+    handle_board_tool(
+        &dev,
+        &dev_p,
+        &dev_caller,
+        &json!({ "action": "restore", "board": { "board_id": board_id } }),
+    )
+    .unwrap();
+    run_board_sync_pass(&dev, dev_wire.as_ref(), &["training".to_string()], &dev_cool).await;
+    let restored_train = train.lock_store().get_board(&board_id).unwrap().unwrap();
+    assert_eq!(restored_train.status, comm_core::serve::store::BoardStatus::Active);
+    assert_eq!(restored_train.state_version, 2);
+    assert_eq!(restored_train.archive_version, 1);
+
+    // Create a second active board and pollute both sides, then run startup `heal_legacy_max1_board_state`
+    let b2 = handle_board_tool(
+        &dev,
+        &dev_p,
+        &dev_caller,
+        &json!({ "action": "create", "title": "Startup Heal Board", "members": [train_caller] }),
+    )
+    .unwrap()["board"]["board_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run_board_sync_pass(&dev, dev_wire.as_ref(), &["training".to_string()], &dev_cool).await;
+    {
+        let conn = rusqlite::Connection::open(train.state_dir.join("core.sqlite")).unwrap();
+        conn.execute("UPDATE boards SET state_version = 1 WHERE board_id = ?1", rusqlite::params![b2]).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(dev.state_dir.join("core.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE board_sync_state SET last_acked_state_version = 1 WHERE board_id = ?1 AND peer_machine_id = 'training'",
+            rusqlite::params![b2],
+        )
+        .unwrap();
+    }
+    let (train_healed_rep, train_healed_sync) =
+        train.lock_store().heal_legacy_max1_board_state("training").unwrap();
+    let (dev_healed_rep, dev_healed_sync) =
+        dev.lock_store().heal_legacy_max1_board_state("development").unwrap();
+    assert_eq!((train_healed_rep, train_healed_sync), (1, 0));
+    assert_eq!((dev_healed_rep, dev_healed_sync), (0, 1));
+    assert_eq!(train.lock_store().get_board(&b2).unwrap().unwrap().state_version, 0);
+    assert_eq!(
+        dev.lock_store().get_board_sync_state(&b2, "training").unwrap().unwrap().last_acked_state_version,
+        0
+    );
+    assert_eq!(train.lock_store().get_board(&board_id).unwrap().unwrap().state_version, 2);
+
+    let _ = fs::remove_dir_all(&root);
+}

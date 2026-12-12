@@ -399,7 +399,27 @@ impl CoreStore {
                 });
             };
             check_host(&current.host_machine_id, source_machine_id)?;
-            if input.state_version < current.state_version { return Ok(snapshot_skipped("stale_state_version")); }
+            // Self-heal legacy pre-e3f1e4d `.max(1)` state_version pollution on active unarchived replicas:
+            // In the board lifecycle state machine, `state_version == 1` is only reachable via the first
+            // archive (`status = Archived, archive_version = 1`), and any subsequent restore advances
+            // `state_version >= 2` with `archive_version >= 1`. Thus `(Active, state_version=1,
+            // archive_version=0)` receiving host `(Active, state_version=0, archive_version=0)` is
+            // uniquely identifiable as legacy `.max(1)` pollution and never a legitimate regression.
+            let healed_legacy_max1 = current.status == BoardStatus::Active
+                && current.state_version == 1
+                && current.archive_version == 0
+                && input.status == BoardStatus::Active
+                && input.state_version == 0
+                && input.archive_version == 0;
+            if input.state_version < current.state_version && !healed_legacy_max1 {
+                return Ok(snapshot_skipped("stale_state_version"));
+            }
+            if healed_legacy_max1 {
+                conn.execute(
+                    "UPDATE boards SET state_version = 0 WHERE board_id = ?1",
+                    params![input.board_id],
+                )?;
+            }
             let state_changed = input.state_version > current.state_version;
             let mut file_op_id = None;
             if state_changed {
@@ -427,8 +447,13 @@ impl CoreStore {
             conn.execute("UPDATE boards SET last_active_at = ?2 WHERE board_id = ?1 AND last_active_at < ?2",
                 params![input.board_id, input.last_active_at])?;
             Ok(BoardRemoteSnapshotResult {
-                applied: state_changed || meta_changed, created: false, state_changed, meta_changed,
-                newly_added_members, file_op_id, code: None,
+                applied: state_changed || meta_changed || healed_legacy_max1,
+                created: false,
+                state_changed,
+                meta_changed,
+                newly_added_members,
+                file_op_id,
+                code: None,
             })
         })
     }

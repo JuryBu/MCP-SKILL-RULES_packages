@@ -1,6 +1,7 @@
 use super::{
     number, require_board, rows, safe_id, validate_board_id, validate_machine, validate_text,
-    validate_timestamp, BoardPost, CoreStore, StoreError, StoreResult, MAX_SAFE_INTEGER,
+    validate_timestamp, BoardPost, BoardStatus, CoreStore, StoreError, StoreResult,
+    MAX_SAFE_INTEGER,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -124,8 +125,26 @@ impl CoreStore {
             validate_timestamp(time)?;
         }
         self.transaction(|store| {
-            require_board(&store.conn, board_id)?;
-            Ok(store.conn.query_row(
+            let board = require_board(&store.conn, board_id)?;
+            let heal_polluted_state = board.status == BoardStatus::Active
+                && board.state_version == 0
+                && board.archive_version == 0
+                && patch.acked_state_version == 0;
+            let sql = if heal_polluted_state {
+                "INSERT INTO board_sync_state (board_id, peer_machine_id, last_acked_seq, last_acked_state_version,
+                    last_acked_meta_version, last_notified_dissolve_version, last_synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (board_id, peer_machine_id) DO UPDATE SET
+                    last_acked_seq = MAX(last_acked_seq, excluded.last_acked_seq),
+                    last_acked_state_version = CASE
+                        WHEN last_acked_state_version = 1 THEN 0
+                        ELSE MAX(last_acked_state_version, excluded.last_acked_state_version)
+                    END,
+                    last_acked_meta_version = MAX(last_acked_meta_version, excluded.last_acked_meta_version),
+                    last_notified_dissolve_version = MAX(last_notified_dissolve_version, excluded.last_notified_dissolve_version),
+                    last_synced_at = COALESCE(excluded.last_synced_at, last_synced_at)
+                 RETURNING *"
+            } else {
                 "INSERT INTO board_sync_state (board_id, peer_machine_id, last_acked_seq, last_acked_state_version,
                     last_acked_meta_version, last_notified_dissolve_version, last_synced_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -135,10 +154,51 @@ impl CoreStore {
                     last_acked_meta_version = MAX(last_acked_meta_version, excluded.last_acked_meta_version),
                     last_notified_dissolve_version = MAX(last_notified_dissolve_version, excluded.last_notified_dissolve_version),
                     last_synced_at = COALESCE(excluded.last_synced_at, last_synced_at)
-                 RETURNING *",
+                 RETURNING *"
+            };
+            Ok(store.conn.query_row(
+                sql,
                 params![board_id, peer_machine_id, patch.acked_seq, patch.acked_state_version,
                     patch.acked_meta_version, patch.notified_dissolve_version, patch.synced_at], decode_sync,
             )?)
+        })
+    }
+
+    /// Idempotent startup self-heal for legacy pre-e3f1e4d `.max(1)` board state_version pollution:
+    /// 1) Remote replicas of active unarchived boards wrongly stored with `(status='active',
+    ///    state_version=1, archive_version=0)` are reset back to `state_version=0`.
+    /// 2) Host `board_sync_state` rows with `last_acked_state_version=1` for locally active
+    ///    unarchived host boards (`state_version=0, archive_version=0`) are reset back to `0`
+    ///    so future first-archive transitions (`0 -> 1`) are never skipped.
+    pub fn heal_legacy_max1_board_state(
+        &mut self,
+        local_machine_id: &str,
+    ) -> StoreResult<(usize, usize)> {
+        validate_machine(local_machine_id)?;
+        self.transaction(|store| {
+            let healed_replicas = store.conn.execute(
+                "UPDATE boards
+                 SET state_version = 0
+                 WHERE host_machine_id != ?1
+                   AND status = 'active'
+                   AND state_version = 1
+                   AND archive_version = 0",
+                params![local_machine_id],
+            )?;
+            let healed_sync_rows = store.conn.execute(
+                "UPDATE board_sync_state
+                 SET last_acked_state_version = 0
+                 WHERE last_acked_state_version = 1
+                   AND board_id IN (
+                       SELECT board_id FROM boards
+                       WHERE host_machine_id = ?1
+                         AND status = 'active'
+                         AND state_version = 0
+                         AND archive_version = 0
+                   )",
+                params![local_machine_id],
+            )?;
+            Ok((healed_replicas, healed_sync_rows))
         })
     }
 
