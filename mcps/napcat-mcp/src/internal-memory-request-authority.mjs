@@ -420,7 +420,7 @@ export function createInternalMemoryRequestAuthority(options = {}) {
       if (!Number.isSafeInteger(input.expiresAt)) invalid("expiresAt", "safe_integer");
       validatedAt = now();
       if (input.expiresAt <= validatedAt) invalid("expiresAt", "expired");
-      ttlCheckedAt = now();
+      ttlCheckedAt = validatedAt;
       if (input.expiresAt - ttlCheckedAt > maxTtlMs) invalid("expiresAt", "ttl_exceeded");
       if (!(input.payloadSha256 === null || digestPattern.test(input.payloadSha256))) invalid("payloadSha256", "nullable_digest");
       if (!(input.kind === "compaction" ? compactPaths.has(input.requestPath) || requestPaths.has(input.requestPath)

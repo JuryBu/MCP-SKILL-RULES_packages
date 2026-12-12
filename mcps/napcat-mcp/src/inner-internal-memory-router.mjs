@@ -5,6 +5,8 @@ import { nativeResponseMetadataHeader } from "./native-responses-ws-bridge.mjs";
 import { rootSourcePayload } from "./source-root-admission.mjs";
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
+const DEFAULT_GRANT_TTL_MS = 115000;
+const MAX_GRANT_TTL_MS = 120000;
 const sameIdentity = (first, second) => first && second && ["pid", "parentPid", "creationTime", "executablePath", "generation"]
   .every(key => first[key] === second[key]);
 
@@ -14,6 +16,9 @@ export function createInnerInternalMemoryRouter(options) {
   const sockets = new WeakMap();
   const socketHashes = new WeakMap();
   const now = options.now ?? Date.now;
+  const grantTtlMs = options.grantTtlMs === undefined ? DEFAULT_GRANT_TTL_MS
+    : Number.isSafeInteger(options.grantTtlMs) && options.grantTtlMs >= 1 && options.grantTtlMs <= MAX_GRANT_TTL_MS
+      ? options.grantTtlMs : fail("INTERNAL_MEMORY_GRANT_TTL_INVALID");
   const verifier = options.verifier ?? createNativeProcessConnectionVerifier({ getExpectedIdentity: options.getExpectedIdentity });
   const secret = crypto.randomBytes(32);
   const summary = value => typeof value === "string" || Buffer.isBuffer(value)
@@ -216,7 +221,7 @@ export function createInnerInternalMemoryRouter(options) {
           connectionToken: binding.token, sequence: ++binding.sequence, kind: descriptor.kind,
           nativeThreadId: descriptor.nativeThreadId, nativeTurnId: descriptor.nativeTurnId, requestPath,
           metadata: descriptor.metadata, payloadSha256,
-          expiresAt: (constructedAt = now()) + 120000, diagnostics: { ...bindingDiagnostics(binding), constructedAt } };
+          expiresAt: (constructedAt = now()) + grantTtlMs, diagnostics: { ...bindingDiagnostics(binding), constructedAt } };
         operation.revision += 1;
         changed();
         operation.reclaimable = false;
