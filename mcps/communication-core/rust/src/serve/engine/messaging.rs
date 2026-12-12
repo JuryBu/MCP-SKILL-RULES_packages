@@ -1178,6 +1178,7 @@ async fn dispatch_target_bucket(
                     code.as_str(),
                     "unavailable"
                         | "catlink_bridge_unavailable"
+                        | "codex_proxy_unavailable"
                         | "relay_transport_busy"
                         | "relay_rate_limited"
                         | "NODE_BUSY"
@@ -2049,8 +2050,14 @@ async fn execute_single_delivery(
                 "该目标暂不支持发送附件".to_string(),
             );
         }
-        let Some(client) = engine.codex_clients.get(adapter_id) else {
-            return DeliveryExecOutcome::Busy("unavailable".to_string(), "未找到 Codex 代理客户端".to_string());
+        let Some(mut client) = engine
+            .get_codex_client(adapter_id)
+            .or_else(|| engine.reload_codex_client_if_changed(Some(adapter_id), None))
+        else {
+            return DeliveryExecOutcome::Busy(
+                "codex_proxy_unavailable".to_string(),
+                "未找到 Codex 代理客户端或连接文件尚未就绪".to_string(),
+            );
         };
         let principal_id = message
             .get("principal_id")
@@ -2195,10 +2202,41 @@ async fn execute_single_delivery(
                 "conversation_id": orig_cid,
             });
         }
-        return match client
+        let mut resp_res = client
             .request_json(Method::POST, "/v1/communication/deliveries", Some(&payload), false)
-            .await
-        {
+            .await;
+
+        // If ZERO HTTP bytes were sent (`ProxyUnavailable`) OR the proxy rejected our bearer token
+        // before delivery (`401 unauthorized`), check whether `connection_file` rotated port/token
+        // during a proxy upgrade restart and retry once against the newly loaded endpoint.
+        let should_try_reload = match &resp_res {
+            Err(CodexProxyError::ProxyUnavailable(_)) => true,
+            Err(CodexProxyError::PreSendRejection { control_code, .. })
+                if control_code == "unauthorized" =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if should_try_reload {
+            if let Some(fresh_client) =
+                engine.reload_codex_client_if_changed(Some(adapter_id), Some(client.as_ref()))
+            {
+                if matches!(orig_kind_raw, "human_message" | "human_reply") {
+                    if let Some(relay_obj) = fresh_client.relay() {
+                        payload["relay"] = relay_obj.clone();
+                    } else if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("relay");
+                    }
+                }
+                client = fresh_client;
+                resp_res = client
+                    .request_json(Method::POST, "/v1/communication/deliveries", Some(&payload), false)
+                    .await;
+            }
+        }
+
+        return match resp_res {
             Ok(resp) => {
                 // Strictly validate `{ ok: true, delivery: { outcome, request_sent } }` (zero false-green!)
                 if resp.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -2246,6 +2284,14 @@ async fn execute_single_delivery(
                     ),
                 }
             }
+            Err(CodexProxyError::ProxyUnavailable(detail)) => DeliveryExecOutcome::Busy(
+                "codex_proxy_unavailable".to_string(),
+                format!("Codex 本地控制代理暂不可达（重启空窗或未监听），将自动退避重投: {detail}"),
+            ),
+            Err(CodexProxyError::InvalidConfig(detail)) => DeliveryExecOutcome::FailedBeforeSend(
+                "codex_config_invalid".to_string(),
+                detail,
+            ),
             Err(CodexProxyError::PreSendRejection { control_code, .. }) => {
                 let mapped = match control_code.as_str() {
                     "origin_not_allowed" => "codex_control_origin_not_allowed",

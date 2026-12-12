@@ -131,7 +131,7 @@ pub struct CoreEngine {
     pub ag_recovery_config: AntigravityRecoveryConfig,
     pub ag_recovery_state: Arc<ag_recovery::AgRecoveryState>,
     pub ag_client: Option<Arc<AntigravityLsClient>>,
-    pub codex_clients: HashMap<String, Arc<CodexProxyClient>>,
+    codex_clients: RwLock<HashMap<String, Arc<CodexProxyClient>>>,
     pub napcat_mcp_clients: HashMap<String, Arc<NapcatMcpClient>>,
     pub onebot_clients: HashMap<String, Arc<OneBotClient>>,
     pub catlink_clients: HashMap<String, Arc<CatLinkClient>>,
@@ -386,7 +386,7 @@ impl CoreEngine {
             ag_recovery_config,
             ag_recovery_state: Arc::new(ag_recovery::AgRecoveryState::default()),
             ag_client,
-            codex_clients,
+            codex_clients: RwLock::new(codex_clients),
             napcat_mcp_clients,
             onebot_clients,
             catlink_clients,
@@ -419,6 +419,99 @@ impl CoreEngine {
             .read()
             .ok()
             .and_then(|g| g.get(machine_id).cloned())
+    }
+
+    pub fn get_codex_client(&self, adapter_id: &str) -> Option<Arc<CodexProxyClient>> {
+        self.codex_clients
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(adapter_id)
+            .cloned()
+    }
+
+    pub fn first_codex_client(&self) -> Option<Arc<CodexProxyClient>> {
+        let guard = self
+            .codex_clients
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(first_cfg) = self.config.adapters.iter().find(|a| a.kind == "codex_proxy") {
+            if let Some(client) = guard.get(&first_cfg.id) {
+                return Some(Arc::clone(client));
+            }
+        }
+        guard.values().next().cloned()
+    }
+
+    pub fn has_codex_adapter(&self) -> bool {
+        self.config.adapters.iter().any(|a| a.kind == "codex_proxy")
+            || !self
+                .codex_clients
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+    }
+
+    /// Reload a `codex_proxy` adapter from its configured `connection_file` (preserving `relay`,
+    /// `token`, and `content_read_token`) and update the in-memory cache when endpoint/credentials
+    /// changed or were not yet cached.
+    ///
+    /// Concurrency invariants:
+    /// - Returns `Some(client)` whenever a cached or freshly-loaded client distinct from `previous`
+    ///   (or any client when `previous` is `None`) is available.
+    /// - A stale disk read matching `previous` NEVER acquires the write lock or rolls back a
+    ///   newer config committed concurrently by another worker.
+    pub fn reload_codex_client_if_changed(
+        &self,
+        adapter_id: Option<&str>,
+        previous: Option<&CodexProxyClient>,
+    ) -> Option<Arc<CodexProxyClient>> {
+        let adapter = self.config.adapters.iter().find(|a| {
+            a.kind == "codex_proxy" && adapter_id.map_or(true, |id| a.id == id)
+        })?;
+        // 1) Fast path: cache already has a client distinct from `previous` (or populated during
+        //    concurrent cold startup when `previous` is `None`).
+        if let Some(cached) = self.get_codex_client(&adapter.id) {
+            if previous.map_or(true, |prev| !cached.config_matches(prev)) {
+                return Some(cached);
+            }
+        }
+        let conn_file = adapter
+            .extra
+            .get("connection_file")
+            .and_then(Value::as_str)?;
+        let fresh =
+            load_codex_client_from_file(Path::new(conn_file), self.config.delivery_timeout_ms)
+                .ok()?;
+
+        // 2) Stale-read guard: if disk still equals `previous`, NEVER overwrite the cache; only
+        //    re-check whether a concurrent thread already advanced the cache past `previous`.
+        if let Some(prev) = previous {
+            if fresh.config_matches(prev) {
+                return self
+                    .get_codex_client(&adapter.id)
+                    .filter(|cached| !cached.config_matches(prev));
+            }
+        }
+
+        // 3) Commit under write lock without regressing a newer concurrent update.
+        let mut guard = self
+            .codex_clients
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard.get(&adapter.id) {
+            if existing.config_matches(&fresh)
+                || previous.is_some_and(|prev| !existing.config_matches(prev))
+            {
+                return match previous {
+                    None => Some(Arc::clone(existing)),
+                    Some(prev) if !existing.config_matches(prev) => Some(Arc::clone(existing)),
+                    _ => None,
+                };
+            }
+        }
+        let arc = Arc::new(fresh);
+        guard.insert(adapter.id.clone(), Arc::clone(&arc));
+        Some(arc)
     }
 
     pub fn register_channel_attachment_ref(

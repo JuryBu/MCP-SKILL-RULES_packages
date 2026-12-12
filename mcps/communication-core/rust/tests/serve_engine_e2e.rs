@@ -732,7 +732,7 @@ async fn codex_proxy_busy_and_pre_send_rejection_never_become_accepted() {
     });
     let cfg: ServiceConfig = serde_json::from_value(cfg_json).unwrap();
     let store = CoreStore::open(&state_dir.join("core.sqlite")).unwrap();
-    let engine = CoreEngine::build(store, cfg, state_dir, None).unwrap();
+    let engine = CoreEngine::build(store, cfg, state_dir.clone(), None).unwrap();
 
     let principal = engine.config.principals[0].clone();
     let caller = comm_core::serve::store::StoreIdentity {
@@ -2167,5 +2167,654 @@ async fn catlink_bridge_restart_connect_refused_retries_and_delivers_after_recov
         let _ = h.await;
     }
     mock_server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn codex_proxy_restart_connect_refused_retries_and_hot_reloads_on_recovery() {
+    use std::sync::{Arc, Mutex};
+
+    use comm_core::serve::config::ServiceConfig;
+    use comm_core::serve::engine::messaging::{dispatch_pending_once, handle_send_message};
+    use comm_core::serve::engine::CoreEngine;
+    use comm_core::serve::store::{CoreStore, StoreIdentity};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_full_http_request(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Result<(String, Vec<u8>), String> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = sock
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("read headers failed: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF before complete HTTP headers".to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 65_536 {
+                return Err("HTTP headers exceeded 64 KiB".to_string());
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_len = header_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("read body failed: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF before complete HTTP body".to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok((header_str, buf[header_end..header_end + content_len].to_vec()))
+    }
+
+    // 1) Reserve an unused loopback port and drop it to simulate local control proxy restart outage window.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port_v1 = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let token_v1 = "mock-codex-restart-token-v1-0123456789";
+    let root = temp_dir("codex-restart-retry");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let conn_file = root.join("codex-conn.json");
+    fs::write(
+        &conn_file,
+        json!({
+            "base_url": format!("http://127.0.0.1:{proxy_port_v1}"),
+            "token": token_v1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let codex_thread_id = "019a0000-0000-7000-8000-000000000077";
+    let cfg: ServiceConfig = serde_json::from_value(json!({
+        "local_machine_id": "development",
+        "host": "127.0.0.1",
+        "port": 0,
+        "delivery_timeout_ms": 500,
+        "adapters": [
+            {
+                "id": "codex-local",
+                "kind": "codex_proxy",
+                "connection_file": conn_file.to_string_lossy(),
+            }
+        ],
+        "principals": [
+            {
+                "id": "p-ag",
+                "token": "tok-codex-restart-e2e-1234567890",
+                "identity": { "machine_id": "development", "host": "antigravity", "surface": "desktop", "conversation_id": "*" },
+                "caller_scope": { "machine_id": "development", "host": "antigravity", "surface": "desktop" },
+                "allowed_targets": ["t-codex"],
+                "origin_kinds": ["agent_message"]
+            }
+        ],
+        "targets": [
+            {
+                "machine_id": "development",
+                "host": "codex",
+                "surface": "desktop",
+                "conversation_id": codex_thread_id,
+                "binding_id": "t-codex",
+                "binding_generation": 1,
+                "adapter_id": "codex-local",
+                "capabilities": { "next_model_boundary": true, "when_idle": true }
+            }
+        ]
+    }))
+    .unwrap();
+
+    let store = CoreStore::open(&state_dir.join("core.sqlite")).unwrap();
+    let engine = CoreEngine::build(store, cfg, state_dir.clone(), None).unwrap();
+    let principal = engine.config.principals[0].clone();
+    let caller = StoreIdentity {
+        machine_id: "development".to_string(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "55555555-5555-4555-8555-555555555555".to_string(),
+    };
+    let target = json!({
+        "machine_id": "development",
+        "host": "codex",
+        "surface": "desktop",
+        "conversation_id": codex_thread_id
+    });
+
+    let send_one = |dedupe: &str, text: &str, policy: &str| {
+        let eng = Arc::clone(&engine);
+        let p = principal.clone();
+        let c = caller.clone();
+        let tgt = target.clone();
+        let d = dedupe.to_string();
+        let t = text.to_string();
+        let pol = policy.to_string();
+        async move {
+            let res = handle_send_message(
+                &eng,
+                &p,
+                &c,
+                &json!({
+                    "target": tgt,
+                    "dedupe_key": d,
+                    "text": t,
+                    "delivery_policy": pol,
+                    "reply_required": false
+                }),
+            )
+            .await
+            .unwrap();
+            (
+                res["message"]["message_id"].as_str().unwrap().to_string(),
+                res["delivery"]["delivery_id"].as_str().unwrap().to_string(),
+            )
+        }
+    };
+
+    // Enqueue 2 `when_idle` messages mirroring a local control proxy restart window regression
+    let (msg1, del1) = send_one("codex-restart-1", "queued when_idle #1", "when_idle").await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let (msg2, del2) = send_one("codex-restart-2", "queued when_idle #2", "when_idle").await;
+
+    // 2) Dispatch while local control proxy is down: MUST stay `prepared` with `codex_proxy_unavailable`
+    //    and apply shared target-level backoff so msg2 is NOT hammered in the same pass!
+    dispatch_pending_once(&engine).await;
+    {
+        let store = engine.lock_store();
+        let d1 = store.get_delivery(&del1).unwrap().unwrap();
+        let m1 = store.get_message(&msg1).unwrap().unwrap();
+        assert_eq!(d1["status"], "prepared", "connect refused must NOT become terminal unknown: {d1}");
+        assert_eq!(m1["delivery_status"], "prepared");
+        assert_eq!(d1["attempt_count"], 1);
+        assert_eq!(d1["error"]["code"], "codex_proxy_unavailable");
+        assert_eq!(d1["evidence"]["evidence"]["request_sent"], false);
+        assert!(d1["evidence"]["retry_after_ms"].as_u64().unwrap_or(0) >= 2_000);
+
+        let d2 = store.get_delivery(&del2).unwrap().unwrap();
+        assert_eq!(d2["status"], "prepared");
+        assert_eq!(d2["attempt_count"], 0, "shared target backoff must protect queued msg2 from storming");
+    }
+
+    // Immediate second pass while in shared backoff MUST NOT increase attempts
+    dispatch_pending_once(&engine).await;
+    {
+        let store = engine.lock_store();
+        assert_eq!(store.get_delivery(&del1).unwrap().unwrap()["attempt_count"], 1);
+        assert_eq!(store.get_delivery(&del2).unwrap().unwrap()["attempt_count"], 0);
+    }
+
+    // 3) Bring mock Codex proxy v1 back up on the exact same port!
+    let received_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let drop_next_after_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let listener_v1 = TcpListener::bind(("127.0.0.1", proxy_port_v1)).await.unwrap();
+    let recv_srv = Arc::clone(&received_ids);
+    let errs_srv = Arc::clone(&server_errors);
+    let drop_flag = Arc::clone(&drop_next_after_read);
+    let tok_v1_srv = token_v1.to_string();
+
+    let mock_v1 = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener_v1.accept().await else {
+                break;
+            };
+            let recv_c = Arc::clone(&recv_srv);
+            let errs_c = Arc::clone(&errs_srv);
+            let drop_c = Arc::clone(&drop_flag);
+            let tok_c = tok_v1_srv.clone();
+            tokio::spawn(async move {
+                let (headers, body) = match read_full_http_request(&mut sock).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        errs_c.lock().unwrap().push(e);
+                        return;
+                    }
+                };
+                let hdr_low = headers.to_ascii_lowercase();
+                if !headers.starts_with("POST /v1/communication/deliveries HTTP/1.1\r\n") {
+                    errs_c.lock().unwrap().push(format!("unexpected request line: {headers}"));
+                }
+                if !hdr_low.contains(&format!("authorization: bearer {}\r\n", tok_c.to_ascii_lowercase())) {
+                    errs_c.lock().unwrap().push("wrong bearer token on v1".to_string());
+                }
+                let req_json: Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        errs_c.lock().unwrap().push(format!("invalid JSON: {e}"));
+                        return;
+                    }
+                };
+                let did = req_json["delivery_id"].as_str().unwrap_or("").to_string();
+                let mid = req_json["message_id"].as_str().unwrap_or("").to_string();
+                let tid = req_json["target"]["conversation_id"].as_str().unwrap_or("").to_string();
+                recv_c.lock().unwrap().push(did.clone());
+
+                if drop_c.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    // Simulate proxy crash AFTER receiving the complete POST request
+                    drop(sock);
+                    return;
+                }
+
+                let resp_body = json!({
+                    "ok": true,
+                    "delivery": {
+                        "delivery_id": did,
+                        "message_id": mid,
+                        "thread_id": tid,
+                        "outcome": "accepted",
+                        "request_sent": true,
+                        "turn_id": format!("turn_{did}"),
+                        "injection_method": "codex_proxy_mock"
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 4) Run REAL background dispatcher loop and verify both queued `when_idle` messages recover in FIFO order!
+    let bg_handles = engine.spawn_background_loops();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let both_accepted = {
+            let store = engine.lock_store();
+            let s1 = store.get_delivery(&del1).unwrap().unwrap()["status"].as_str().unwrap_or("").to_string();
+            let s2 = store.get_delivery(&del2).unwrap().unwrap()["status"].as_str().unwrap_or("").to_string();
+            s1 == "accepted" && s2 == "accepted"
+        };
+        if both_accepted {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for background dispatcher to redeliver queued Codex messages; server_errors={:?}",
+            *server_errors.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert!(server_errors.lock().unwrap().is_empty(), "v1 server errors: {:?}", *server_errors.lock().unwrap());
+    assert_eq!(*received_ids.lock().unwrap(), vec![del1.clone(), del2.clone()]);
+    {
+        let store = engine.lock_store();
+        for (mid, did) in [(&msg1, &del1), (&msg2, &del2)] {
+            let d = store.get_delivery(did).unwrap().unwrap();
+            let m = store.get_message(mid).unwrap().unwrap();
+            assert_eq!(d["status"], "accepted");
+            assert_eq!(m["delivery_status"], "accepted");
+            assert!(d["error"].is_null(), "error must be cleared after recovery: {d}");
+        }
+    }
+
+    // Stop background loop before deterministic Phase 2 & hot-reload assertions
+    engine.shutdown.cancel();
+    for h in bg_handles {
+        let _ = h.await;
+    }
+
+    // 5) Fail-closed negative check: post-send disconnect MUST become `unknown` and NEVER retry!
+    // Rebuild fresh engine token-free shutdown? No, `dispatch_pending_once` checks `engine.shutdown.is_cancelled()`,
+    // so run Steps 5-7 against a fresh engine bound to the same `conn_file` or test directly before shutdown!
+    // Wait: re-open engine on the same `state_dir` and `conn_file` to verify clean persistence too!
+    let store2 = CoreStore::open(&state_dir.join("core.sqlite")).unwrap();
+    let engine2 = CoreEngine::build(store2, (*engine.config).clone(), state_dir.clone(), None).unwrap();
+
+    drop_next_after_read.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (msg3, del3) = {
+        let res = handle_send_message(
+            &engine2,
+            &principal,
+            &caller,
+            &json!({
+                "target": target,
+                "dedupe_key": "codex-post-send-drop",
+                "text": "must fail closed on post-send reset",
+                "delivery_policy": "when_idle",
+                "reply_required": false
+            }),
+        )
+        .await
+        .unwrap();
+        (
+            res["message"]["message_id"].as_str().unwrap().to_string(),
+            res["delivery"]["delivery_id"].as_str().unwrap().to_string(),
+        )
+    };
+    dispatch_pending_once(&engine2).await;
+    {
+        let store = engine2.lock_store();
+        let d3 = store.get_delivery(&del3).unwrap().unwrap();
+        let m3 = store.get_message(&msg3).unwrap().unwrap();
+        assert_eq!(d3["status"], "unknown", "post-send reset MUST remain fail-closed unknown: {d3}");
+        assert_eq!(m3["delivery_status"], "unknown");
+        assert_eq!(d3["error"]["code"], "adapter_error");
+        assert_eq!(d3["attempt_count"], 1);
+    }
+    // Verify mock_v1 received `del3` EXACTLY ONCE (no silent internal retry on post-send Unconfirmed!)
+    assert_eq!(
+        *received_ids.lock().unwrap(),
+        vec![del1.clone(), del2.clone(), del3.clone()],
+        "post-send disconnect must never cause an internal retry"
+    );
+
+    // 6) Port + Token + Relay rotation hot-reload: stop v1 proxy, spin up v2 on a NEW port & token,
+    //    and update `connection_file` (with a new `relay` object & `content_read_token`).
+    mock_v1.abort();
+    let _ = mock_v1.await;
+
+    let listener_v2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port_v2 = listener_v2.local_addr().unwrap().port();
+    let active_v2_token = Arc::new(Mutex::new("mock-codex-token-v2-9876543210".to_string()));
+    let active_v2_read_token = Arc::new(Mutex::new("mock-codex-read-v2-9876543210".to_string()));
+    let v2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let v2_unauth_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let v2_server_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let v2_received_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let tok_v2_ref = Arc::clone(&active_v2_token);
+    let rtok_v2_ref = Arc::clone(&active_v2_read_token);
+    let v2_hits_srv = Arc::clone(&v2_hits);
+    let v2_unauth_srv = Arc::clone(&v2_unauth_hits);
+    let v2_errs_srv = Arc::clone(&v2_server_errors);
+    let v2_payloads_srv = Arc::clone(&v2_received_payloads);
+    let tid_srv = codex_thread_id.to_string();
+
+    let mock_v2 = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener_v2.accept().await else {
+                break;
+            };
+            let tok_ref = Arc::clone(&tok_v2_ref);
+            let rtok_ref = Arc::clone(&rtok_v2_ref);
+            let hits_c = Arc::clone(&v2_hits_srv);
+            let unauth_c = Arc::clone(&v2_unauth_srv);
+            let errs_c = Arc::clone(&v2_errs_srv);
+            let payloads_c = Arc::clone(&v2_payloads_srv);
+            let tid_c = tid_srv.clone();
+            tokio::spawn(async move {
+                let (headers, body) = match read_full_http_request(&mut sock).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        errs_c.lock().unwrap().push(e);
+                        return;
+                    }
+                };
+                let hdr_low = headers.to_ascii_lowercase();
+                if !hdr_low.contains(&format!("host: 127.0.0.1:{proxy_port_v2}\r\n")) {
+                    errs_c.lock().unwrap().push(format!("wrong Host header on v2: {headers}"));
+                }
+
+                // Support read-only `/v1/threads/list` for `status.rs` hot-reload verification
+                if headers.starts_with("POST /v1/threads/list HTTP/1.1\r\n") {
+                    let expected_rtok = rtok_ref.lock().unwrap().clone();
+                    if !hdr_low.contains(&format!("authorization: bearer {}\r\n", expected_rtok.to_ascii_lowercase())) {
+                        let err_body = json!({ "ok": false, "error": { "code": "unauthorized" } }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err_body.len(),
+                            err_body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let list_body = json!({
+                        "threads": [{ "thread_id": tid_c, "status": "idle", "title": "v2 thread" }],
+                        "next_cursor": null
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        list_body.len(),
+                        list_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                if !headers.starts_with("POST /v1/communication/deliveries HTTP/1.1\r\n") {
+                    errs_c.lock().unwrap().push(format!("unexpected v2 request line: {headers}"));
+                    return;
+                }
+                let expected_tok = tok_ref.lock().unwrap().clone();
+                if !hdr_low.contains(&format!("authorization: bearer {}\r\n", expected_tok.to_ascii_lowercase())) {
+                    unauth_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let err_body = json!({ "ok": false, "error": { "code": "unauthorized" } }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let req_json: Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        errs_c.lock().unwrap().push(format!("invalid v2 JSON body: {e}"));
+                        return;
+                    }
+                };
+                let did = req_json["delivery_id"].as_str().unwrap_or("").to_string();
+                let mid = req_json["message_id"].as_str().unwrap_or("").to_string();
+                let tid = req_json["target"]["conversation_id"].as_str().unwrap_or("").to_string();
+                if did.is_empty() || mid.is_empty() || tid.is_empty() {
+                    errs_c.lock().unwrap().push(format!("missing ids in v2 payload: {req_json}"));
+                    return;
+                }
+                payloads_c.lock().unwrap().push(req_json);
+                hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resp_body = json!({
+                    "ok": true,
+                    "delivery": {
+                        "delivery_id": did,
+                        "message_id": mid,
+                        "thread_id": tid,
+                        "outcome": "accepted",
+                        "request_sent": true,
+                        "turn_id": format!("turn_v2_{did}"),
+                        "injection_method": "codex_proxy_v2"
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                if let Err(e) = sock.write_all(resp.as_bytes()).await {
+                    errs_c.lock().unwrap().push(format!("v2 write response failed: {e}"));
+                }
+            });
+        }
+    });
+
+    // Update connection_file to v2 port + v2 token + new relay metadata while engine2 still caches v1!
+    let cached_v1 = engine2.get_codex_client("codex-local").expect("v1 cached");
+    fs::write(
+        &conn_file,
+        json!({
+            "base_url": format!("http://127.0.0.1:{proxy_port_v2}"),
+            "token": "mock-codex-token-v2-9876543210",
+            "content_read_token": "mock-codex-read-v2-9876543210",
+            "relay": { "route": "v2-relay", "rev": 2 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Send a `human_message` so we ALSO prove `payload["relay"]` updates atomically on hot-reload!
+    let mut human_principal = principal.clone();
+    human_principal.origin_kinds = vec!["human_message".to_string()];
+    let (msg4, del4) = {
+        let res = handle_send_message(
+            &engine2,
+            &human_principal,
+            &caller,
+            &json!({
+                "target": target,
+                "dedupe_key": "codex-hot-reload-port",
+                "text": "hot reload across port rotation with relay update",
+                "origin": { "kind": "human_message", "channel": "catlink", "source_ref": "owner-catlink" },
+                "delivery_policy": "when_idle",
+                "reply_required": false
+            }),
+        )
+        .await
+        .unwrap();
+        (
+            res["message"]["message_id"].as_str().unwrap().to_string(),
+            res["delivery"]["delivery_id"].as_str().unwrap().to_string(),
+        )
+    };
+    dispatch_pending_once(&engine2).await;
+    {
+        let store = engine2.lock_store();
+        let d4 = store.get_delivery(&del4).unwrap().unwrap();
+        let m4 = store.get_message(&msg4).unwrap().unwrap();
+        assert_eq!(d4["status"], "accepted", "port rotation must hot-reload & accept seamlessly: {d4}");
+        assert_eq!(m4["delivery_status"], "accepted");
+    }
+    assert_eq!(
+        v2_received_payloads.lock().unwrap()[0]["relay"],
+        json!({ "route": "v2-relay", "rev": 2 }),
+        "hot-reload must propagate updated relay object into human_message payload"
+    );
+
+    // Concurrency regression (P1-1): a stale caller passing `cached_v1` MUST receive v2 and NEVER roll back the cache!
+    let stale_reload = engine2
+        .reload_codex_client_if_changed(Some("codex-local"), Some(cached_v1.as_ref()))
+        .expect("stale caller must receive already-advanced v2 client");
+    assert_eq!(stale_reload.base_origin(), format!("http://127.0.0.1:{proxy_port_v2}"));
+    assert_eq!(
+        engine2.get_codex_client("codex-local").unwrap().base_origin(),
+        format!("http://127.0.0.1:{proxy_port_v2}")
+    );
+
+    // 7) Same-port token rotation: proxy v2 rotates token to v3 and rejects old v2 token with 401 unauthorized
+    *active_v2_token.lock().unwrap() = "mock-codex-token-v3-abcdef0123".to_string();
+    fs::write(
+        &conn_file,
+        json!({
+            "base_url": format!("http://127.0.0.1:{proxy_port_v2}"),
+            "token": "mock-codex-token-v3-abcdef0123",
+            "content_read_token": "mock-codex-read-v2-9876543210"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (msg5, del5) = {
+        let res = handle_send_message(
+            &engine2,
+            &principal,
+            &caller,
+            &json!({
+                "target": target,
+                "dedupe_key": "codex-hot-reload-token",
+                "text": "hot reload across same-port token rotation",
+                "delivery_policy": "when_idle",
+                "reply_required": false
+            }),
+        )
+        .await
+        .unwrap();
+        (
+            res["message"]["message_id"].as_str().unwrap().to_string(),
+            res["delivery"]["delivery_id"].as_str().unwrap().to_string(),
+        )
+    };
+    dispatch_pending_once(&engine2).await;
+    {
+        let store = engine2.lock_store();
+        let d5 = store.get_delivery(&del5).unwrap().unwrap();
+        let m5 = store.get_message(&msg5).unwrap().unwrap();
+        assert_eq!(d5["status"], "accepted", "same-port 401 token rotation must hot-reload & accept: {d5}");
+        assert_eq!(m5["delivery_status"], "accepted");
+    }
+    assert_eq!(v2_unauth_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "expected exactly 1 stale-token 401 before hot-reload");
+    assert_eq!(v2_hits.load(std::sync::atomic::Ordering::SeqCst), 2, "expected both v2 and v3 deliveries to succeed");
+
+    // 8) Cold-start missing `connection_file` + concurrent cold reload (`previous = None`) + `status.rs` live probe
+    let cold_conn = root.join("cold-codex-conn.json");
+    let cold_state = root.join("cold-state");
+    fs::create_dir_all(&cold_state).unwrap();
+    let mut cold_cfg = (*engine2.config).clone();
+    cold_cfg.adapters[0]
+        .extra
+        .insert("connection_file".to_string(), json!(cold_conn.to_string_lossy()));
+    let cold_store = CoreStore::open(&cold_state.join("core.sqlite")).unwrap();
+    let cold_engine = CoreEngine::build(cold_store, cold_cfg, cold_state, None).unwrap();
+    assert!(cold_engine.get_codex_client("codex-local").is_none());
+
+    // While file is absent, `get_status` for codex host reports `host_online: false` (configured but unavailable)
+    let st_down = comm_core::serve::engine::status::handle_get_status(
+        &cold_engine,
+        &principal,
+        &caller,
+        &json!({ "machine_id": "development", "host": "codex", "surface": "desktop" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_down["host_online"], false);
+
+    // Now materialize `cold_conn` and fire 2 concurrent cold reloads (`previous = None`): BOTH must get `Some(client)`!
+    fs::write(
+        &cold_conn,
+        json!({
+            "base_url": format!("http://127.0.0.1:{proxy_port_v2}"),
+            "token": "mock-codex-token-v3-abcdef0123",
+            "content_read_token": "mock-codex-read-v2-9876543210"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (r_a, r_b) = tokio::join!(
+        async { cold_engine.reload_codex_client_if_changed(Some("codex-local"), None) },
+        async { cold_engine.reload_codex_client_if_changed(Some("codex-local"), None) },
+    );
+    assert!(r_a.is_some() && r_b.is_some(), "both concurrent cold reloads must succeed");
+
+    let st_up = comm_core::serve::engine::status::handle_get_status(
+        &cold_engine,
+        &principal,
+        &caller,
+        &json!({ "machine_id": "development", "host": "codex", "surface": "desktop" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_up["host_online"], true, "codex host must flip online after cold connection_file appears: {st_up}");
+
+    assert!(
+        v2_server_errors.lock().unwrap().is_empty(),
+        "v2 mock server reported protocol/parse errors: {:?}",
+        *v2_server_errors.lock().unwrap()
+    );
+
+    mock_v2.abort();
     let _ = fs::remove_dir_all(&root);
 }

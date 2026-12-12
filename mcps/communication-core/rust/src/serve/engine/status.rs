@@ -4,8 +4,6 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -517,28 +515,6 @@ fn principal_allows_host_status(
     false
 }
 
-fn reload_codex_client(engine: &CoreEngine, adapter_id: Option<&str>) -> Option<CodexProxyClient> {
-    let adapter = engine.config.adapters.iter().find(|a| {
-        a.kind == "codex_proxy" && adapter_id.map_or(true, |id| a.id == id)
-    })?;
-    let conn_file = adapter
-        .extra
-        .get("connection_file")
-        .and_then(Value::as_str)?;
-    let raw = fs::read_to_string(Path::new(conn_file)).ok()?;
-    let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
-    let base_url = val
-        .get("base_url")
-        .or_else(|| val.get("url"))
-        .and_then(Value::as_str)?;
-    let token = val
-        .get("token")
-        .or_else(|| val.get("bearer_token"))
-        .and_then(Value::as_str)?;
-    let read_tok = val.get("content_read_token").and_then(Value::as_str);
-    CodexProxyClient::new(base_url, token, read_tok, engine.config.delivery_timeout_ms).ok()
-}
-
 async fn probe_local_host_online(engine: &CoreEngine, host: &str) -> Value {
     match host {
         "antigravity" => {
@@ -562,7 +538,8 @@ async fn probe_local_host_online(engine: &CoreEngine, host: &str) -> Value {
             Value::Null
         }
         "codex" => {
-            if let Some(client) = engine.codex_clients.values().next() {
+            let cached = engine.first_codex_client();
+            if let Some(ref client) = cached {
                 if client
                     .request_json(Method::POST, "/v1/threads/list", Some(&json!({ "limit": 1 })), true)
                     .await
@@ -571,17 +548,17 @@ async fn probe_local_host_online(engine: &CoreEngine, host: &str) -> Value {
                     return Value::Bool(true);
                 }
             }
-            if let Some(fresh) = reload_codex_client(engine, None) {
+            if let Some(fresh) = engine.reload_codex_client_if_changed(None, cached.as_deref()) {
                 let ok = fresh
                     .request_json(Method::POST, "/v1/threads/list", Some(&json!({ "limit": 1 })), true)
                     .await
                     .is_ok();
                 return Value::Bool(ok);
             }
-            if engine.codex_clients.is_empty() {
-                Value::Null
-            } else {
+            if engine.has_codex_adapter() {
                 Value::Bool(false)
+            } else {
+                Value::Null
             }
         }
         "qq" => {
@@ -921,8 +898,9 @@ async fn observe_codex_status(
 ) -> Result<Value, EngineError> {
     let model_obs = Value::Null;
 
+    let cached = engine.get_codex_client(&resolved.adapter_id);
     let (mut host_online, mut exists, mut running, mut raw_status) =
-        if let Some(client) = engine.codex_clients.get(&resolved.adapter_id) {
+        if let Some(ref client) = cached {
             probe_codex_thread(client, &resolved.identity.conversation_id).await
         } else {
             (
@@ -933,7 +911,9 @@ async fn observe_codex_status(
             )
         };
     if !host_online {
-        if let Some(fresh_client) = reload_codex_client(engine, Some(&resolved.adapter_id)) {
+        if let Some(fresh_client) =
+            engine.reload_codex_client_if_changed(Some(&resolved.adapter_id), cached.as_deref())
+        {
             (host_online, exists, running, raw_status) =
                 probe_codex_thread(&fresh_client, &resolved.identity.conversation_id).await;
         }
@@ -1301,7 +1281,8 @@ pub async fn handle_list_conversations(
                 req_body["cursor"] = json!(cur);
             }
             let mut resp_opt: Option<Value> = None;
-            if let Some(client) = engine.codex_clients.values().next() {
+            let cached = engine.first_codex_client();
+            if let Some(ref client) = cached {
                 if let Ok(resp) = client
                     .request_json(Method::POST, "/v1/threads/list", Some(&req_body), true)
                     .await
@@ -1310,7 +1291,7 @@ pub async fn handle_list_conversations(
                 }
             }
             if resp_opt.is_none() {
-                if let Some(fresh) = reload_codex_client(engine, None) {
+                if let Some(fresh) = engine.reload_codex_client_if_changed(None, cached.as_deref()) {
                     if let Ok(resp) = fresh
                         .request_json(Method::POST, "/v1/threads/list", Some(&req_body), true)
                         .await
@@ -1583,7 +1564,8 @@ pub async fn handle_read_recent_snapshot(
             "thread_id": resolved.identity.conversation_id,
             "last_rounds": last_rounds,
         });
-        if let Some(client) = engine.codex_clients.get(&resolved.adapter_id) {
+        let cached = engine.get_codex_client(&resolved.adapter_id);
+        if let Some(ref client) = cached {
             if let Ok(resp) = client
                 .request_json(Method::POST, "/v1/threads/snapshot", Some(&body), true)
                 .await
@@ -1591,7 +1573,9 @@ pub async fn handle_read_recent_snapshot(
                 return Ok(resp);
             }
         }
-        if let Some(fresh) = reload_codex_client(engine, Some(&resolved.adapter_id)) {
+        if let Some(fresh) =
+            engine.reload_codex_client_if_changed(Some(&resolved.adapter_id), cached.as_deref())
+        {
             if let Ok(resp) = fresh
                 .request_json(Method::POST, "/v1/threads/snapshot", Some(&body), true)
                 .await
