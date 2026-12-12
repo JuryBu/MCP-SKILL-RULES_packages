@@ -1,24 +1,37 @@
 //! Native OneBot v11 HTTP client (`http://127.0.0.1:3010` loopback direct)
 //! Permanently replaces the external 80 MB Node `napcat-runtime` subprocess in Phase 2 `comm-core serve`.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::{header, Method, Request};
 use http_body_util::{BodyExt, Full};
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use thiserror::Error;
-use tokio::time::timeout;
+use tokio::net::TcpStream;
+use tokio::time::{timeout, Instant};
 use url::Url;
 
 const MAX_ONEBOT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const CONNECT_TIMEOUT_CAP: Duration = Duration::from_secs(5);
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum OneBotError {
     #[error("invalid_config: {0}")]
     InvalidConfig(String),
+    /// Physically guaranteed ZERO HTTP bytes were sent (TCP connect/HTTP1 handshake failed or timed out).
+    #[error("onebot_unavailable: {0}")]
+    Unavailable(String),
     #[error("transport_failed: {0}")]
     Transport(String),
     #[error("api_error (retcode={retcode}): {message}")]
@@ -29,9 +42,42 @@ pub enum OneBotError {
 
 #[derive(Debug, Clone)]
 pub struct OneBotClient {
-    base_origin: String,
+    host: String,
+    port: u16,
     access_token: String,
     timeout: Duration,
+}
+
+async fn connect_loopback(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    if host == "127.0.0.1" {
+        return TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await;
+    }
+    let v4 = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)));
+    let v6 = TcpStream::connect(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)));
+    tokio::pin!(v4);
+    tokio::pin!(v6);
+    tokio::select! {
+        r4 = &mut v4 => match r4 {
+            Ok(s) => Ok(s),
+            Err(e4) => match v6.await {
+                Ok(s) => Ok(s),
+                Err(e6) => Err(std::io::Error::new(
+                    e4.kind(),
+                    format!("ipv4={e4}; ipv6={e6}"),
+                )),
+            },
+        },
+        r6 = &mut v6 => match r6 {
+            Ok(s) => Ok(s),
+            Err(e6) => match v4.await {
+                Ok(s) => Ok(s),
+                Err(e4) => Err(std::io::Error::new(
+                    e4.kind(),
+                    format!("ipv4={e4}; ipv6={e6}"),
+                )),
+            },
+        },
+    }
 }
 
 impl OneBotClient {
@@ -51,9 +97,9 @@ impl OneBotClient {
                 "OneBot base_url must be loopback http://<127.0.0.1|localhost>:<port>".to_string(),
             ));
         }
-        let origin = format!("http://{}:{}", host, parsed.port().unwrap());
         Ok(Self {
-            base_origin: origin,
+            host: host.to_string(),
+            port: parsed.port().unwrap(),
             access_token: access_token.to_string(),
             timeout: Duration::from_millis(timeout_ms.clamp(200, 60_000)),
         })
@@ -67,13 +113,15 @@ impl OneBotClient {
         {
             return Err(OneBotError::InvalidConfig("invalid OneBot action name".to_string()));
         }
-        let uri = format!("{}/{}", self.base_origin, action);
+        let path = format!("/{action}");
+        let host_header = format!("{}:{}", self.host, self.port);
         let body_bytes = serde_json::to_vec(&params)
             .map_err(|e| OneBotError::InvalidConfig(e.to_string()))?;
 
         let mut builder = Request::builder()
             .method(Method::POST)
-            .uri(&uri)
+            .uri(&path)
+            .header(header::HOST, &host_header)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json")
             .header(header::CONNECTION, "close");
@@ -87,14 +135,46 @@ impl OneBotClient {
 
         let req = builder
             .body(Full::new(Bytes::from(body_bytes)))
-            .map_err(|e| OneBotError::Transport(e.to_string()))?;
+            .map_err(|e| OneBotError::InvalidConfig(e.to_string()))?;
 
-        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new())
-            .pool_max_idle_per_host(0)
-            .retry_canceled_requests(false)
-            .build_http();
+        // Phase 1: TCP connect + HTTP/1.1 client state initialization (ZERO HTTP bytes sent yet).
+        // Any failure or timeout here proves the OneBot action never left the process, so callers
+        // with zero prior side effects may safely classify as `Unavailable` and retry with backoff.
+        let deadline = Instant::now() + self.timeout;
+        let connect_budget = self.timeout.min(CONNECT_TIMEOUT_CAP);
+        let stream = timeout(connect_budget, connect_loopback(&self.host, self.port))
+            .await
+            .map_err(|_| OneBotError::Unavailable("OneBot connect timeout".to_string()))?
+            .map_err(|e| OneBotError::Unavailable(format!("OneBot connect failed: {e}")))?;
+        let _ = stream.set_nodelay(true);
 
-        let resp = timeout(self.timeout, client.request(req))
+        let remaining_after_connect = deadline.saturating_duration_since(Instant::now());
+        if remaining_after_connect.is_zero() {
+            return Err(OneBotError::Unavailable(
+                "OneBot connect deadline exhausted".to_string(),
+            ));
+        }
+
+        let (mut sender, conn) = timeout(
+            remaining_after_connect,
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+        )
+        .await
+        .map_err(|_| OneBotError::Unavailable("OneBot handshake timeout".to_string()))?
+        .map_err(|e| OneBotError::Unavailable(format!("OneBot handshake failed: {e}")))?;
+
+        let _conn_guard = AbortOnDrop(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+
+        // Phase 2: Send HTTP request and read response under shared total `deadline` (fail-closed!).
+        let send_budget = deadline.saturating_duration_since(Instant::now());
+        if send_budget.is_zero() {
+            return Err(OneBotError::Unavailable(
+                "OneBot deadline exhausted before send".to_string(),
+            ));
+        }
+        let resp = timeout(send_budget, sender.send_request(req))
             .await
             .map_err(|_| OneBotError::Transport("OneBot request timed out".to_string()))?
             .map_err(|e| OneBotError::Transport(e.to_string()))?;
@@ -108,10 +188,17 @@ impl OneBotClient {
 
         let mut body = resp.into_body();
         let mut raw = Vec::new();
-        while let Some(frame_res) = timeout(self.timeout, body.frame())
-            .await
-            .map_err(|_| OneBotError::Transport("OneBot body timed out".to_string()))?
-        {
+        loop {
+            let body_budget = deadline.saturating_duration_since(Instant::now());
+            if body_budget.is_zero() {
+                return Err(OneBotError::Transport("OneBot body timed out".to_string()));
+            }
+            let Some(frame_res) = timeout(body_budget, body.frame())
+                .await
+                .map_err(|_| OneBotError::Transport("OneBot body timed out".to_string()))?
+            else {
+                break;
+            };
             let frame = frame_res.map_err(|e| OneBotError::Transport(e.to_string()))?;
             if let Some(chunk) = frame.data_ref() {
                 if raw.len().saturating_add(chunk.len()) > MAX_ONEBOT_RESPONSE_BYTES {
@@ -237,5 +324,70 @@ mod tests {
         assert_eq!(data["message_id"], 98765);
         assert_eq!(data["action"], "/send_group_msg");
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn connect_refused_returns_unavailable_while_post_send_disconnect_stays_transport() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) Closed loopback port -> Unavailable (both under short timeout and OS ECONNREFUSED)
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let short_client =
+            OneBotClient::new(&format!("http://127.0.0.1:{closed_port}"), "tok", 300).unwrap();
+        let short_err = short_client.send_private_msg("10001", "hi").await.unwrap_err();
+        assert!(
+            matches!(short_err, OneBotError::Unavailable(_)),
+            "short connect timeout must be Unavailable, got: {short_err:?}"
+        );
+
+        let normal_client =
+            OneBotClient::new(&format!("http://127.0.0.1:{closed_port}"), "tok", 4_000).unwrap();
+        let refused_err = normal_client.send_group_msg("10001", "hi").await.unwrap_err();
+        assert!(
+            matches!(refused_err, OneBotError::Unavailable(_)),
+            "OS ECONNREFUSED must be Unavailable, got: {refused_err:?}"
+        );
+
+        // 2) Post-send disconnect & partial body timeout MUST remain fail-closed Transport!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            // Connection 1: read full POST request then abruptly drop
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s1.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            drop(s1);
+
+            // Connection 2: send 200 OK headers then stall body past shared deadline
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await.unwrap();
+            let _ = s2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{\"retcode\":")
+                .await;
+            let _ = release_rx.await;
+            drop(s2);
+        });
+
+        let live_client =
+            OneBotClient::new(&format!("http://127.0.0.1:{live_port}"), "tok", 300).unwrap();
+        let drop_err = live_client.send_group_msg("10001", "post-drop").await.unwrap_err();
+        assert!(
+            matches!(drop_err, OneBotError::Transport(_)),
+            "post-send disconnect must remain Transport, got: {drop_err:?}"
+        );
+
+        let stall_err = live_client.send_group_msg("10001", "body-stall").await.unwrap_err();
+        let _ = release_tx.send(());
+        assert!(
+            matches!(stall_err, OneBotError::Transport(ref m) if m.contains("timed out")),
+            "stalled body must remain Transport timeout, got: {stall_err:?}"
+        );
+
+        srv.await.expect("mock OneBot server task must not panic");
     }
 }

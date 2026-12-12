@@ -14,11 +14,13 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::serve::channels::napcat_mcp::NapcatMcpError;
+use crate::serve::channels::onebot::OneBotError;
 use crate::serve::config::PrincipalConfig;
 use crate::serve::engine::ag_recovery;
 use crate::serve::engine::auth::{
-    principal_allows_origin_kind, safe_utf8_prefix, sha256_hex, validate_allowed_attachment_path,
-    ResolvedTarget,
+    find_static_target_by_binding, find_static_target_by_identity, principal_allows_origin_kind,
+    safe_utf8_prefix, sha256_hex, validate_allowed_attachment_path, ResolvedTarget,
 };
 use crate::serve::engine::errors::{send_status_hint, EngineError};
 use crate::serve::engine::status::resolve_target_for_caller;
@@ -559,11 +561,28 @@ fn stage_single_message(
         message_rec["source_identity_verified"] = json!(true);
     }
 
+    // Align with Node `src/core.mjs:1245`:
+    // `catlink_primary` overrides new owner-private sends (`in_reply_to == None`), while a reply
+    // to an existing QQ message (`in_reply_to == Some(...)`) MUST preserve the original static QQ
+    // adapter so it returns via the original QQ window. `store.stage_message` validates the
+    // referenced message existence and strict sender/recipient match inside the transaction.
+    let mut outgoing_resolved = resolved.clone();
+    if in_reply_to.is_some_and(|s| !s.trim().is_empty())
+        && outgoing_resolved.adapter_id.starts_with("catlink-owner:")
+    {
+        if let Some(static_t) =
+            find_static_target_by_binding(&engine.config, &outgoing_resolved.binding_id)
+                .or_else(|| find_static_target_by_identity(&engine.config, &outgoing_resolved.identity))
+        {
+            outgoing_resolved.adapter_id = static_t.adapter_id.clone();
+        }
+    }
+
     let delivery_rec = json!({
         "delivery_id": delivery_id,
         "message_id": message_id,
         "target_key": resolved.target_key,
-        "target_snapshot": resolved.to_snapshot_json(),
+        "target_snapshot": outgoing_resolved.to_snapshot_json(),
         "status": "prepared",
         "attempt_count": 0,
         "created_at": created_at,
@@ -785,6 +804,31 @@ impl Drop for ActiveTargetGuard {
     }
 }
 
+/// Compute the scheduler bucket & target-level backoff key for a delivery.
+/// For QQ targets where proactive sends (`catlink-owner:*`) and original-QQ replies
+/// (`napcat-owner-*`) share the same DB `target_key` but use distinct outbound transports,
+/// isolate scheduling & backoff by `(target_key, frozen adapter_id)` without altering any
+/// database identity or deduplication key.
+fn dispatch_route_key(delivery: &Value) -> String {
+    let target_key = delivery
+        .get("target_key")
+        .and_then(Value::as_str)
+        .unwrap_or("_default");
+    let host = delivery
+        .pointer("/target_snapshot/host")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let adapter_id = delivery
+        .pointer("/target_snapshot/adapter_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if (host == "qq" || adapter_id.starts_with("catlink-owner:")) && !adapter_id.is_empty() {
+        format!("{target_key}#adapter:{adapter_id}")
+    } else {
+        target_key.to_string()
+    }
+}
+
 fn scan_prepared_buckets(
     engine: &CoreEngine,
     scan_limit: usize,
@@ -858,11 +902,7 @@ fn scan_prepared_buckets(
     let mut buckets: HashMap<String, Vec<Value>> = HashMap::new();
     let mut bucket_order: Vec<String> = Vec::new();
     for delivery in pending {
-        let key = delivery
-            .get("target_key")
-            .and_then(Value::as_str)
-            .unwrap_or("_default")
-            .to_string();
+        let key = dispatch_route_key(&delivery);
         if !buckets.contains_key(&key) {
             bucket_order.push(key.clone());
         }
@@ -1179,6 +1219,8 @@ async fn dispatch_target_bucket(
                     "unavailable"
                         | "catlink_bridge_unavailable"
                         | "codex_proxy_unavailable"
+                        | "qq_gateway_unavailable"
+                        | "qq_onebot_unavailable"
                         | "relay_transport_busy"
                         | "relay_rate_limited"
                         | "NODE_BUSY"
@@ -1824,6 +1866,7 @@ async fn execute_single_delivery(
                         e.code.as_str(),
                         "relay_transport_busy"
                             | "relay_rate_limited"
+                            | "qq_onebot_unavailable"
                             | "NODE_BUSY"
                             | "NODE_DRAINING"
                             | "NO_ACTIVE_CLOUD_NODES"
@@ -2469,10 +2512,25 @@ async fn execute_single_delivery(
                     engine.record_qq_outbound_success();
                     r
                 }
-                Err(e) => {
-                    maybe_spawn_qq_offline_alert(engine, &e);
+                Err(NapcatMcpError::GatewayUnavailable(detail)) => {
+                    maybe_spawn_qq_offline_alert(engine, &detail);
+                    // Physically guaranteed ZERO bytes of `napcat_owner_alert` were sent (and no
+                    // attachments have been sent yet): safe to keep `prepared` with target backoff.
+                    return DeliveryExecOutcome::Busy(
+                        "qq_gateway_unavailable".to_string(),
+                        format!("NapCat MCP 网关暂不可达（重启空窗或未监听），将自动退避重投: {detail}"),
+                    );
+                }
+                Err(NapcatMcpError::InvalidConfig(detail)) => {
+                    return DeliveryExecOutcome::FailedBeforeSend(
+                        "qq_config_invalid".to_string(),
+                        detail,
+                    );
+                }
+                Err(NapcatMcpError::Unconfirmed(detail)) => {
+                    maybe_spawn_qq_offline_alert(engine, &detail);
                     // Fail-closed: network timeout/error after potential send MUST be Unknown, NEVER Busy!
-                    return DeliveryExecOutcome::Unknown("napcat_mcp_unconfirmed".to_string(), e);
+                    return DeliveryExecOutcome::Unknown("napcat_mcp_unconfirmed".to_string(), detail);
                 }
             };
             let target_key_ok = raw_receipt
@@ -2558,12 +2616,16 @@ async fn execute_single_delivery(
                         attachment_receipts.push(parsed_att);
                     }
                     Err(e) => {
-                        maybe_spawn_qq_offline_alert(engine, &e);
+                        let err_msg = e.to_string();
+                        maybe_spawn_qq_offline_alert(engine, &err_msg);
                         let mut partial_receipt = normalized_receipt.clone();
                         partial_receipt["attachments"] = json!(attachment_receipts);
+                        // Text has ALREADY been delivered to QQ: even if the attachment connect
+                        // fails (`GatewayUnavailable`), NEVER retry the whole delivery! Preserve
+                        // partial receipt evidence under `UnknownWithEvidence`.
                         return DeliveryExecOutcome::UnknownWithEvidence(
                             "owner_attachment_receipt_unconfirmed".to_string(),
-                            format!("QQ 文本已提交但附件发送未确认: {e}"),
+                            format!("QQ 文本已提交但附件发送未确认: {err_msg}"),
                             json!({
                                 "outcome": "unknown",
                                 "delivery_id": delivery_id,
@@ -2636,7 +2698,17 @@ async fn execute_single_delivery(
                     }
                 }))
             }
-            // Fail-closed: non-idempotent OneBot POST failure MUST be Unknown (never Busy resend loop!)
+            Err(OneBotError::Unavailable(detail)) => {
+                maybe_spawn_qq_offline_alert(engine, &detail);
+                DeliveryExecOutcome::Busy(
+                    "qq_gateway_unavailable".to_string(),
+                    format!("OneBot 本地入口暂不可达（重启空窗或未监听），将自动退避重投: {detail}"),
+                )
+            }
+            Err(OneBotError::InvalidConfig(detail)) => {
+                DeliveryExecOutcome::FailedBeforeSend("qq_config_invalid".to_string(), detail)
+            }
+            // Fail-closed: non-idempotent OneBot POST failure after send starts MUST be Unknown!
             Err(e) => {
                 let msg = e.to_string();
                 maybe_spawn_qq_offline_alert(engine, &msg);

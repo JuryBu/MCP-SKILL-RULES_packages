@@ -15,8 +15,9 @@ use uuid::Uuid;
 
 use crate::serve::config::PrincipalConfig;
 use crate::serve::engine::auth::{
-    default_surface_for_host, has_control_chars, is_local_shared_host_principal, is_sensitive_path,
-    safe_utf8_prefix, sha256_hex,
+    default_surface_for_host, find_static_target_by_identity, has_control_chars,
+    is_local_shared_host_principal, is_sensitive_path, principal_allows_target, safe_utf8_prefix,
+    sha256_hex, validate_conversation_id_for_host,
 };
 use crate::serve::engine::contacts::resolve_contact_alias;
 use crate::serve::engine::errors::EngineError;
@@ -53,41 +54,72 @@ fn parse_event_provider(raw: &str) -> Result<EventProvider, EngineError> {
 
 fn parse_event_targets(
     engine: &CoreEngine,
+    principal: &PrincipalConfig,
     caller: &StoreIdentity,
     raw: &Value,
 ) -> Result<Vec<EventTarget>, EngineError> {
     let default_machine = &engine.local_machine_id;
+    let caller_key = identity_key(caller).map_err(EngineError::from_store)?;
     let arr = raw
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= 16)
         .ok_or_else(|| EngineError::invalid_input("targets 必须包含 1 至 16 个目标"))?;
     let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        if let Some(contact_str) = item.as_str() {
-            let Some(ref ab) = engine.address_book else {
-                return Err(EngineError::new("contacts_unavailable", "本机通讯录尚未启用"));
-            };
-            let entry = {
-                let mut store = engine.lock_store();
-                resolve_contact_alias(&mut store, ab, caller, contact_str)?
-            };
-            match entry.target {
-                ContactTarget::Board(b) => out.push(EventTarget::Board {
-                    board: EventBoardTarget {
-                        machine_id: b.machine_id,
-                        board_id: b.board_id,
-                    },
-                }),
-                ContactTarget::Conversation(c) => out.push(EventTarget::Conversation {
-                    identity: to_event_identity(&c),
-                }),
-            }
-            continue;
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    let verify_board_target = |board_id: &str| -> Result<(), EngineError> {
+        if board_id.trim().is_empty()
+            || board_id.len() > 128
+            || board_id.trim() != board_id
+            || has_control_chars(board_id)
+            || board_id.contains(['/', '\\'])
+            || board_id.contains("..")
+        {
+            return Err(EngineError::invalid_input("board_id 格式无效"));
         }
-        let obj = item
-            .as_object()
-            .ok_or_else(|| EngineError::invalid_input("target 必须是对象"))?;
-        if let Some(contact_str) = obj.get("contact").and_then(Value::as_str) {
+        let boards_allowed = engine.boards_config.as_ref().is_some_and(|b| {
+            b.enabled
+                && (b.principal_ids.is_empty()
+                    || b.principal_ids.iter().any(|p| p == &principal.id)
+                    || is_local_shared_host_principal(principal, &engine.local_machine_id))
+        });
+        if !boards_allowed {
+            return Err(EngineError::forbidden("当前连接未获向交流板投递事件的授权"));
+        }
+        Ok(())
+    };
+
+    let verify_conv_target = |dest: &StoreIdentity| -> Result<(), EngineError> {
+        if !matches!(dest.host.as_str(), "antigravity" | "codex" | "windsurf") {
+            return Err(EngineError::invalid_input(
+                "事件订阅目标目前支持模型对话或交流板，暂不支持直接发往外部人类聊天窗口",
+            ));
+        }
+        if dest.machine_id != engine.local_machine_id {
+            return Err(EngineError::invalid_input(
+                "事件订阅对话目标当前仅支持本机对话；跨机提醒请指向跨机交流板或在目标机器上订阅",
+            ));
+        }
+        validate_conversation_id_for_host(&dest.host, &dest.conversation_id)?;
+        let dest_key = identity_key(dest).map_err(EngineError::from_store)?;
+        // Explicit self-reminder exception (matches Node `live-runtime.mjs:1031`):
+        // an authenticated local model conversation that is authorized to use `communication_events`
+        // may always target itself (including when `targets` is omitted) without requiring an
+        // explicit self-entry in `allowed_targets`; cross-conversation targets still require
+        // `principal_allows_target`. (Post-creation revocation re-check at trigger time is tracked
+        // separately from this subscription-creation validation.)
+        if dest_key != caller_key {
+            let static_bid = find_static_target_by_identity(&engine.config, dest)
+                .map(|t| t.binding_id.as_str());
+            if !principal_allows_target(principal, static_bid, dest) {
+                return Err(EngineError::forbidden("当前对话不能向所选目标投递事件"));
+            }
+        }
+        Ok(())
+    };
+
+    for item in arr {
+        let target = if let Some(contact_str) = item.as_str() {
             let Some(ref ab) = engine.address_book else {
                 return Err(EngineError::new("contacts_unavailable", "本机通讯录尚未启用"));
             };
@@ -96,80 +128,135 @@ fn parse_event_targets(
                 resolve_contact_alias(&mut store, ab, caller, contact_str)?
             };
             match entry.target {
-                ContactTarget::Board(b) => out.push(EventTarget::Board {
-                    board: EventBoardTarget {
-                        machine_id: b.machine_id,
-                        board_id: b.board_id,
-                    },
-                }),
-                ContactTarget::Conversation(c) => out.push(EventTarget::Conversation {
-                    identity: to_event_identity(&c),
-                }),
+                ContactTarget::Board(b) => {
+                    verify_board_target(&b.board_id)?;
+                    EventTarget::Board {
+                        board: EventBoardTarget {
+                            machine_id: b.machine_id,
+                            board_id: b.board_id,
+                        },
+                    }
+                }
+                ContactTarget::Conversation(c) => {
+                    verify_conv_target(&c)?;
+                    EventTarget::Conversation {
+                        identity: to_event_identity(&c),
+                    }
+                }
             }
-        } else if let Some(board_id) = obj.get("board_id").and_then(Value::as_str) {
-            let machine_id = obj
-                .get("machine_id")
-                .and_then(Value::as_str)
-                .unwrap_or(default_machine)
-                .to_string();
-            out.push(EventTarget::Board {
-                board: EventBoardTarget {
-                    machine_id,
-                    board_id: board_id.to_string(),
-                },
-            });
-        } else if obj.get("kind").and_then(Value::as_str) == Some("board") {
-            let b = obj
-                .get("board")
-                .and_then(Value::as_object)
-                .ok_or_else(|| EngineError::invalid_input("board target 格式无效"))?;
-            out.push(EventTarget::Board {
-                board: EventBoardTarget {
-                    machine_id: b
-                        .get("machine_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(default_machine)
-                        .to_string(),
-                    board_id: b
-                        .get("board_id")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| EngineError::invalid_input("缺少 board_id"))?
-                        .to_string(),
-                },
-            });
         } else {
-            let src = obj.get("identity").unwrap_or(item);
-            let id_obj = src
+            let obj = item
                 .as_object()
-                .ok_or_else(|| EngineError::invalid_input("conversation target 格式无效"))?;
-            let host = id_obj
-                .get("host")
-                .and_then(Value::as_str)
-                .ok_or_else(|| EngineError::invalid_input("target 缺少 host"))?
-                .to_string();
-            let conversation_id = id_obj
-                .get("conversation_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| EngineError::invalid_input("target 缺少 conversation_id"))?
-                .to_string();
-            let machine_id = id_obj
-                .get("machine_id")
-                .and_then(Value::as_str)
-                .unwrap_or(default_machine)
-                .to_string();
-            let surface = id_obj
-                .get("surface")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| default_surface_for_host(&host))
-                .to_string();
-            out.push(EventTarget::Conversation {
-                identity: EventIdentity {
-                    machine_id,
-                    host,
-                    surface,
-                    conversation_id,
-                },
-            });
+                .ok_or_else(|| EngineError::invalid_input("target 必须是对象"))?;
+            if let Some(contact_str) = obj.get("contact").and_then(Value::as_str) {
+                let Some(ref ab) = engine.address_book else {
+                    return Err(EngineError::new("contacts_unavailable", "本机通讯录尚未启用"));
+                };
+                let entry = {
+                    let mut store = engine.lock_store();
+                    resolve_contact_alias(&mut store, ab, caller, contact_str)?
+                };
+                match entry.target {
+                    ContactTarget::Board(b) => {
+                        verify_board_target(&b.board_id)?;
+                        EventTarget::Board {
+                            board: EventBoardTarget {
+                                machine_id: b.machine_id,
+                                board_id: b.board_id,
+                            },
+                        }
+                    }
+                    ContactTarget::Conversation(c) => {
+                        verify_conv_target(&c)?;
+                        EventTarget::Conversation {
+                            identity: to_event_identity(&c),
+                        }
+                    }
+                }
+            } else if let Some(board_id) = obj.get("board_id").and_then(Value::as_str) {
+                verify_board_target(board_id)?;
+                let machine_id = obj
+                    .get("machine_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(default_machine)
+                    .to_string();
+                EventTarget::Board {
+                    board: EventBoardTarget {
+                        machine_id,
+                        board_id: board_id.to_string(),
+                    },
+                }
+            } else if obj.get("kind").and_then(Value::as_str) == Some("board") {
+                let b = obj
+                    .get("board")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| EngineError::invalid_input("board target 格式无效"))?;
+                let board_id = b
+                    .get("board_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| EngineError::invalid_input("缺少 board_id"))?;
+                verify_board_target(board_id)?;
+                EventTarget::Board {
+                    board: EventBoardTarget {
+                        machine_id: b
+                            .get("machine_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(default_machine)
+                            .to_string(),
+                        board_id: board_id.to_string(),
+                    },
+                }
+            } else {
+                let src = obj.get("identity").unwrap_or(item);
+                let id_obj = src
+                    .as_object()
+                    .ok_or_else(|| EngineError::invalid_input("conversation target 格式无效"))?;
+                let host = id_obj
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| EngineError::invalid_input("target 缺少 host"))?
+                    .to_string();
+                let conversation_id = id_obj
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| EngineError::invalid_input("target 缺少 conversation_id"))?
+                    .to_string();
+                let machine_id = id_obj
+                    .get("machine_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(default_machine)
+                    .to_string();
+                let surface = id_obj
+                    .get("surface")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| default_surface_for_host(&host))
+                    .to_string();
+                let dest = StoreIdentity {
+                    machine_id: machine_id.clone(),
+                    host: host.clone(),
+                    surface: surface.clone(),
+                    conversation_id: conversation_id.clone(),
+                };
+                verify_conv_target(&dest)?;
+                EventTarget::Conversation {
+                    identity: EventIdentity {
+                        machine_id,
+                        host,
+                        surface,
+                        conversation_id,
+                    },
+                }
+            }
+        };
+        let dedupe_tag = match &target {
+            EventTarget::Board { board } => format!("board:{}:{}", board.machine_id, board.board_id),
+            EventTarget::Conversation { identity } => format!(
+                "conv:{}:{}:{}:{}",
+                identity.machine_id, identity.host, identity.surface, identity.conversation_id
+            ),
+        };
+        if seen_keys.insert(dedupe_tag) {
+            out.push(target);
         }
     }
     Ok(out)
@@ -370,7 +457,7 @@ fn parse_timezone_offset_minutes(tz: Option<&Value>) -> Result<i32, EngineError>
         _ => {}
     }
     let bytes = raw.as_bytes();
-    if bytes.len() != 5 && bytes.len() != 6 {
+    if !raw.is_ascii() || (bytes.len() != 5 && bytes.len() != 6) {
         return Err(EngineError::invalid_input(format!("不支持的 timezone 格式: {raw}")));
     }
     let sign = match bytes[0] {
@@ -378,16 +465,25 @@ fn parse_timezone_offset_minutes(tz: Option<&Value>) -> Result<i32, EngineError>
         b'-' => -1,
         _ => return Err(EngineError::invalid_input(format!("不支持的 timezone 格式: {raw}"))),
     };
-    let rest = &raw[1..];
-    let (hh_s, mm_s) = if rest.len() == 5 && rest.as_bytes()[2] == b':' {
+    let rest = &bytes[1..];
+    let (hh_bytes, mm_bytes) = if rest.len() == 5 && rest[2] == b':' {
         (&rest[0..2], &rest[3..5])
     } else if rest.len() == 4 {
         (&rest[0..2], &rest[2..4])
     } else {
         return Err(EngineError::invalid_input(format!("不支持的 timezone 格式: {raw}")));
     };
-    let hh: i32 = hh_s.parse().map_err(|_| EngineError::invalid_input("timezone 小时无效"))?;
-    let mm: i32 = mm_s.parse().map_err(|_| EngineError::invalid_input("timezone 分钟无效"))?;
+    if !hh_bytes.iter().all(u8::is_ascii_digit) || !mm_bytes.iter().all(u8::is_ascii_digit) {
+        return Err(EngineError::invalid_input(format!("不支持的 timezone 格式: {raw}")));
+    }
+    let hh: i32 = std::str::from_utf8(hh_bytes)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| EngineError::invalid_input("timezone 小时无效"))?;
+    let mm: i32 = std::str::from_utf8(mm_bytes)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| EngineError::invalid_input("timezone 分钟无效"))?;
     if hh > 14 || mm > 59 {
         return Err(EngineError::invalid_input("timezone 偏移超出范围"));
     }
@@ -609,41 +705,101 @@ fn parse_ms_value(v: Option<&Value>) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
+fn assert_allowed_timer_keys(
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    kind: &str,
+) -> Result<(), EngineError> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            if kind == "cron" && key == "cron" {
+                return Err(EngineError::invalid_input(
+                    "timer cron 订阅请使用 source.expr 指定表达式，不支持 source.cron",
+                ));
+            }
+            return Err(EngineError::invalid_input(format!(
+                "timer.{kind} source 包含不支持的字段: {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn compute_initial_timer_due_ms(source: &Value, now_ms: i64) -> Result<(i64, i64), EngineError> {
-    let kind = source.get("kind").and_then(Value::as_str).unwrap_or("interval");
+    let Some(obj) = source.as_object() else {
+        return Err(EngineError::invalid_input("timer source 必须是 JSON 对象"));
+    };
+    let Some(kind) = obj.get("kind").and_then(Value::as_str) else {
+        return Err(EngineError::invalid_input(
+            "timer source 缺少必填字段 kind（once / cron / interval），请勿直接传 source.cron",
+        ));
+    };
     match kind {
         "once" => {
-            if let Some(at_str) = source.get("at").and_then(Value::as_str) {
+            assert_allowed_timer_keys(
+                obj,
+                &["kind", "at", "delay_sec", "timezone", "title", "summary", "payload"],
+                "once",
+            )?;
+            if let Some(tz) = obj.get("timezone") {
+                let _ = parse_timezone_offset_minutes(Some(tz))?;
+            }
+            if let Some(at_val) = obj.get("at") {
+                let at_str = at_val
+                    .as_str()
+                    .ok_or_else(|| EngineError::invalid_input("timer source.at 须为有效 RFC3339 时间"))?;
                 let dt = DateTime::parse_from_rfc3339(at_str)
                     .map_err(|_| EngineError::invalid_input("timer source.at 须为有效 RFC3339 时间"))?;
                 Ok((dt.timestamp_millis(), 60_000))
-            } else if let Some(delay_sec) = source.get("delay_sec").and_then(Value::as_i64) {
-                let delay_ms = delay_sec.clamp(1, 31_536_000).saturating_mul(1000);
+            } else if let Some(delay_val) = obj.get("delay_sec") {
+                let delay_sec = delay_val
+                    .as_i64()
+                    .filter(|&s| (1..=31_536_000).contains(&s))
+                    .ok_or_else(|| {
+                        EngineError::invalid_input("timer source.delay_sec 须为 1..=31536000 的整数秒")
+                    })?;
+                let delay_ms = delay_sec.saturating_mul(1000);
                 Ok((now_ms + delay_ms, 60_000))
             } else {
                 Err(EngineError::invalid_input("once 定时须提供 at 或 delay_sec"))
             }
         }
         "cron" => {
-            let expr = source
+            assert_allowed_timer_keys(
+                obj,
+                &["kind", "expr", "timezone", "title", "summary", "payload"],
+                "cron",
+            )?;
+            let expr = obj
                 .get("expr")
                 .and_then(Value::as_str)
-                .ok_or_else(|| EngineError::invalid_input("cron 定时须提供 source.expr"))?;
-            let offset = parse_timezone_offset_minutes(source.get("timezone"))?;
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| EngineError::invalid_input("cron 定时须提供有效的 source.expr"))?;
+            let offset = parse_timezone_offset_minutes(obj.get("timezone"))?;
             let next_ms = compute_next_cron_time_ms(expr, now_ms, offset)?;
             Ok((next_ms, 60_000))
         }
         "interval" => {
-            let sec = source
-                .get("interval_sec")
-                .or_else(|| source.get("every_sec"))
+            assert_allowed_timer_keys(
+                obj,
+                &["kind", "interval_sec", "every_sec", "title", "summary", "payload"],
+                "interval",
+            )?;
+            let raw_sec = obj.get("interval_sec").or_else(|| obj.get("every_sec"));
+            let sec = raw_sec
                 .and_then(Value::as_i64)
-                .unwrap_or(60)
-                .clamp(5, 86_400);
+                .filter(|&s| (5..=86_400).contains(&s))
+                .ok_or_else(|| {
+                    EngineError::invalid_input(
+                        "interval 定时须显式提供 5..=86400 范围内的整数 interval_sec 或 every_sec",
+                    )
+                })?;
             let ms = sec.saturating_mul(1000);
             Ok((now_ms + ms, ms))
         }
-        _ => Err(EngineError::invalid_input(format!("不支持的 timer.kind: {kind}"))),
+        _ => Err(EngineError::invalid_input(format!(
+            "不支持的 timer.kind: {kind}（须为 once / cron / interval）"
+        ))),
     }
 }
 
@@ -732,13 +888,19 @@ pub fn handle_events_tool(
                 .and_then(Value::as_str)
                 .ok_or_else(|| EngineError::invalid_input("subscribe 需要 provider"))?;
             let provider = parse_event_provider(provider_str)?;
-            let source = args.get("source").cloned().unwrap_or_else(|| json!({}));
-            let targets = parse_event_targets(
-                engine,
-                caller,
-                args.get("targets")
-                    .ok_or_else(|| EngineError::invalid_input("subscribe 需要 targets"))?,
-            )?;
+            let source = match args.get("source") {
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => return Err(EngineError::invalid_input("subscribe 的 source 必须是 JSON 对象")),
+                None => {
+                    if provider == EventProvider::Timer {
+                        return Err(EngineError::invalid_input("timer 订阅须提供 source 对象"));
+                    }
+                    json!({})
+                }
+            };
+            let default_targets_val = json!([caller]);
+            let raw_targets = args.get("targets").unwrap_or(&default_targets_val);
+            let targets = parse_event_targets(engine, principal, caller, raw_targets)?;
             let mut options = parse_options(args)?;
             let mut next_poll_at = Some(now_ms + 60_000);
 
@@ -851,7 +1013,7 @@ pub fn handle_events_tool(
             }
             let targets = args
                 .get("targets")
-                .map(|v| parse_event_targets(engine, caller, v))
+                .map(|v| parse_event_targets(engine, principal, caller, v))
                 .transpose()?;
             let patch = EventSubscriptionPatch {
                 alias: args.get("new_alias").and_then(Value::as_str).map(str::to_string),

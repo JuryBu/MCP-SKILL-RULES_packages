@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::serve::channels::onebot::OneBotClient;
+use crate::serve::channels::onebot::{OneBotClient, OneBotError};
 use crate::serve::channels::relay_envelope::{
     decode_relay_frame, encode_relay_frame, EncodeRelayInput, RelayEndpoint,
 };
@@ -182,7 +182,12 @@ impl RelayBackend for OneBotRelayBackend {
             self.client
                 .send_group_msg(&peer.group_id, &encoded.frame_text)
                 .await
-                .map_err(|e| RelayError::new("qq_onebot_send_failed", e.to_string()).unknown())?;
+                .map_err(|e| match e {
+                    OneBotError::Unavailable(detail) => {
+                        RelayError::new("qq_onebot_unavailable", detail).before_send()
+                    }
+                    other => RelayError::new("qq_onebot_send_failed", other.to_string()).unknown(),
+                })?;
             Ok(RelaySendResult {
                 relay_id,
                 transport_mode: "qq_fallback".to_string(),

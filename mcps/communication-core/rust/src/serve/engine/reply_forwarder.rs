@@ -295,7 +295,7 @@ pub async fn tick_owner_replies_once(engine: &Arc<CoreEngine>) {
                             "event": "owner_reply_read_failed",
                             "message_id": cand.message_id,
                             "orig_qq_msg_id": cand.orig_qq_msg_id,
-                            "error": err,
+                            "error": err.to_string(),
                         })
                     );
                     break;

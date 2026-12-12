@@ -82,7 +82,7 @@ pub async fn handle_read_channel_messages(
         let data = mcp_client
             .read_configured_recent(&target.conversation_id, count, cursor)
             .await
-            .map_err(|e| EngineError::new("channel_content_unavailable", e))?;
+            .map_err(|e| EngineError::new("channel_content_unavailable", e.to_string()))?;
         let messages = data.get("messages").cloned().unwrap_or(data);
         // Register issued attachment_refs into short-lived in-memory ledger scoped to principal+caller
         if let Some(arr) = messages.as_array() {
@@ -235,7 +235,7 @@ pub async fn handle_download_attachment(
                 name,
             )
             .await
-            .map_err(|e| EngineError::new("invalid_attachment_ref", e))?;
+            .map_err(|e| EngineError::new("invalid_attachment_ref", e.to_string()))?;
         return Ok(json!({
             "binding_id": binding_id,
             "attachment_ref": attachment_ref,
