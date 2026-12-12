@@ -55,6 +55,7 @@ static ESM_HINT_RE: Lazy<Regex> = Lazy::new(|| {
 /// 单次受控执行的已校验参数（`exec` 与 `batch` 共用）。
 #[derive(Debug, Clone)]
 pub struct ExecParams {
+    pub media: bool,
     pub code: Option<String>,
     pub command: Option<String>,
     pub language: Option<String>,
@@ -78,6 +79,7 @@ pub struct ExecParams {
 /// 单次受控执行结果（同时承载正常输出、非零退出、超时/OOM/取消、接纳拒绝与启动前错误）。
 #[derive(Debug, Clone)]
 pub struct ExecOutcome {
+    pub media: crate::media::Media,
     pub ok: bool,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
@@ -116,6 +118,7 @@ impl ExecOutcome {
         queue_wait_ms: u64,
     ) -> Self {
         Self {
+            media: Default::default(),
             ok: false,
             exit_code: None,
             timed_out: false,
@@ -140,6 +143,7 @@ impl ExecOutcome {
 
     pub fn cancelled_before_start(queue_wait_ms: u64) -> Self {
         Self {
+            media: Default::default(),
             ok: false,
             exit_code: None,
             timed_out: false,
@@ -165,6 +169,7 @@ impl ExecOutcome {
     pub fn from_admission_error(admission: &AdmissionController, err: &AdmissionError) -> Self {
         let (diag, structured) = format_admission_error(admission, err);
         Self {
+            media: Default::default(),
             ok: false,
             exit_code: None,
             timed_out: false,
@@ -350,7 +355,7 @@ impl ExecOutcome {
         }
 
         let sc = self.to_structured_json();
-        ToolCallOutput::ok(parts.join("\n"), Some(sc))
+        ToolCallOutput::ok(parts.join("\n"), Some(sc)).with_media(self.media)
     }
 }
 
@@ -722,7 +727,13 @@ pub fn parse_exec_params(
         .get("maxVRAM_MB")
         .and_then(parse_non_negative_u64);
 
+    let media = match args.get("media") {
+        Some(Value::Bool(enabled)) => *enabled,
+        None => crate::media::requested(code_raw.as_deref(), command_raw.as_deref()),
+        _ => return Err(invalid("media 必须是布尔值".into(), None)),
+    };
     Ok(ExecParams {
+        media,
         code: code_raw,
         command: command_raw,
         language,
@@ -907,7 +918,7 @@ pub async fn execute_single(
         }
     }
 
-    let (payload, _script_guard) = match build_launch_payload(
+    let (mut payload, _script_guard) = match build_launch_payload(
         &ctx.config,
         params.code.as_deref(),
         effective_command.as_deref(),
@@ -934,6 +945,27 @@ pub async fn execute_single(
         }
     };
 
+    let capture = if params.media {
+        let capture = match crate::media::Capture::create(
+            &ctx.config.temp_dir, &cwd_path, &self_exe, &mut env_map,
+        ) {
+            Ok(capture) => capture,
+            Err(err) => {
+                lease.release();
+                return ExecOutcome::pre_start_error(
+                    "media_setup_failed", format!("无法准备媒体输出：{err}"), queue_wait_ms,
+                );
+            }
+        };
+        if params.language.as_deref() == Some("node") && params.code.is_some() {
+            if let LaunchPayload::Direct(_, args) = &mut payload {
+                args.splice(0..0, ["--require".into(), capture.node_module().to_string_lossy().into_owned()]);
+            }
+        }
+        Some(capture)
+    } else {
+        None
+    };
     let (meta_path, ctrl_path) = output::make_temp_job_paths(&ctx.config, "exec");
     let _job_files_guard = JobFilesGuard {
         meta: meta_path.clone(),
@@ -1128,6 +1160,8 @@ pub async fn execute_single(
         }
     });
 
+    let media = capture.map(crate::media::Capture::finish).unwrap_or_default();
+    let text_budget = media.text_budget(params.response_byte_budget.unwrap_or(ctx.config.hard_response_bytes));
     let delivered = output::deliver_output(
         &ctx.config,
         &stdout_bytes,
@@ -1138,7 +1172,7 @@ pub async fn execute_single(
         params.max_lines,
         params.tail_lines,
         params.max_output,
-        params.response_byte_budget,
+        Some(text_budget),
         error_note.as_deref(),
     );
 
@@ -1166,6 +1200,7 @@ pub async fn execute_single(
     };
 
     ExecOutcome {
+        media,
         ok,
         exit_code,
         timed_out,

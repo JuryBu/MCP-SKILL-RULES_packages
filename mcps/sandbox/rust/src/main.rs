@@ -5,6 +5,7 @@ mod config;
 mod env;
 mod lifecycle;
 mod mcp;
+mod media;
 mod output;
 mod startup_scan;
 mod tools;
@@ -32,6 +33,7 @@ fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = raw_args.first().map(|s| s.as_str()) {
         match first {
+            "--emit-media" => std::process::exit(media::run(&raw_args[1..])),
             "--job-runner" => {
                 let code = win_job::run_job_runner_cli(&raw_args[1..]);
                 std::process::exit(code);

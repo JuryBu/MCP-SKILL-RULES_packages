@@ -25,7 +25,7 @@ pub struct StaticCatalog {
 pub static CATALOG: Lazy<StaticCatalog> = Lazy::new(|| {
     let parsed: Value = serde_json::from_str(SCHEMA_SNAPSHOT_RAW)
         .expect("embedded schema-snapshot.json must be valid JSON");
-    let tools = parsed
+    let mut tools = parsed
         .get("tools")
         .and_then(|v| v.as_array())
         .cloned()
@@ -35,10 +35,11 @@ pub static CATALOG: Lazy<StaticCatalog> = Lazy::new(|| {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let guide_contents = parsed
+    let mut guide_contents = parsed
         .get("guide")
         .cloned()
         .unwrap_or_else(|| json!({ "contents": [] }));
+    crate::media::extend_catalog(&mut tools, &mut guide_contents);
     StaticCatalog {
         tools,
         resources,
@@ -86,6 +87,7 @@ pub struct ToolCallOutput {
     pub text: String,
     pub structured: Option<Value>,
     pub mirror_text_to_structured: bool,
+    pub media: crate::media::Media,
 }
 
 impl ToolCallOutput {
@@ -94,7 +96,13 @@ impl ToolCallOutput {
             text: text.into(),
             structured,
             mirror_text_to_structured: true,
+            media: Default::default(),
         }
+    }
+
+    pub fn with_media(mut self, media: crate::media::Media) -> Self {
+        self.media = media;
+        self
     }
 
     pub fn without_structured_text_mirror(mut self) -> Self {
@@ -139,6 +147,7 @@ impl ToolCallOutput {
             text: md,
             structured: Some(sc),
             mirror_text_to_structured: true,
+            media: Default::default(),
         }
     }
 
@@ -215,7 +224,7 @@ impl ToolCallOutput {
         if let Some(sc) = structured {
             obj["structuredContent"] = sc;
         }
-        obj
+        crate::media::attach(obj, self.media, hard_response_bytes)
     }
 }
 

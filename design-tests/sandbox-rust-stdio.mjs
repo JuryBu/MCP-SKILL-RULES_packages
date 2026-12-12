@@ -110,6 +110,7 @@ async function startEndpoint(executable, args, dataRoot, replyToServer = undefin
     let closing;
     return {
         pid: child.pid,
+        version: initialized.serverInfo.version,
         stderr: () => recentError,
         request,
         beginRequest,
@@ -474,7 +475,17 @@ async function probePublicEndpoints(legacyEntry, nativeBinary, coldEntry, dataRo
         const before = await launchProbe(api, dataRoot, "legacy-before-cutover", markers);
         await api.close();
         api = await native();
-        assert.deepEqual(await readCatalog(api), baseline);
+        const nativeCatalog = await readCatalog(api);
+        if (/^2\.1\./u.test(api.version)) {
+            const execProperties = nativeCatalog.find(tool => tool.name === "sandbox_exec").inputSchema.properties;
+            const taskProperties = nativeCatalog.find(tool => tool.name === "sandbox_batch").inputSchema.properties.tasks.items.properties;
+            assert.equal(execProperties.media?.type, "boolean");
+            assert.match(execProperties.media.description, /emit_audio/u);
+            assert.deepEqual(taskProperties.media, execProperties.media);
+            delete execProperties.media;
+            delete taskProperties.media;
+        }
+        assert.deepEqual(nativeCatalog, baseline);
         await probeHotTools(api, path.join(dataRoot, "workspace"));
         assert.equal((await manage("status", before.id)).structuredContent?.ok, true);
         assert.deepEqual(identity(await readLaunch(dataRoot, before.id)), identity(before));
@@ -499,7 +510,7 @@ async function probePublicEndpoints(legacyEntry, nativeBinary, coldEntry, dataRo
         assert.deepEqual(identity(await readLaunch(dataRoot, after.id)), identity(after));
         await manage("kill", after.id);
         await assertStopped(after);
-        console.log("Public stdio: tool schemas match, Node→Rust→Node preserved owned tasks, reaper wrote without polling.");
+        console.log("Public stdio: legacy schemas preserved, Node→Rust→Node preserved owned tasks, reaper wrote without polling.");
     } catch (error) {
         testFailure = error;
         throw error;

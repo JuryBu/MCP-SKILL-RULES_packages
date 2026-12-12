@@ -505,5 +505,9 @@ pub async fn handle(
         });
     }
 
-    ToolCallOutput::ok(parts.join("\n").trim_end().to_string(), Some(sc))
+    let mut media = crate::media::Media::default();
+    for (index, result) in results {
+        media.extend_task(result.media, index);
+    }
+    ToolCallOutput::ok(parts.join("\n").trim_end().to_string(), Some(sc)).with_media(media)
 }
