@@ -17,11 +17,512 @@ use crate::serve::engine::contacts::resolve_contact_alias;
 use crate::serve::engine::errors::EngineError;
 use crate::serve::engine::CoreEngine;
 use crate::serve::store::{
-    BoardArchive, BoardArchiveReason, BoardCreate, BoardDelete, BoardDeliveryMode,
-    BoardFilterMode, BoardIdentity, BoardMemberPreferencesPatch, BoardMemberUpsert,
-    BoardPostAppend, BoardPostDraft, BoardPostFile, BoardSettings, BoardSettingsPatch,
-    BoardStatus, BoardSubscriptionState, ContactTarget, StoreIdentity,
+    Board, BoardArchive, BoardArchiveReason, BoardCreate, BoardDelete, BoardDeliveryMode,
+    BoardFileLocalStatus, BoardFileSyncTarget, BoardFilterMode, BoardIdentity, BoardMember,
+    BoardMemberPreferencesPatch, BoardMemberUpsert, BoardPost, BoardPostAppend, BoardPostDraft,
+    BoardPostFile, BoardPostFileWork, BoardSettings, BoardSettingsPatch, BoardStatus,
+    BoardSubscriptionState, ContactTarget, StoreIdentity,
 };
+
+pub(crate) const MAX_BOARD_FILE_BYTES: usize = 15 * 1024 * 1024;
+
+pub(crate) fn sanitize_board_file_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(
+                c,
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                    | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            ) || c.is_control()
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    let safe_prefix = crate::serve::engine::auth::safe_utf8_prefix(trimmed, 100)
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    let stem = safe_prefix
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_lowercase();
+    let windows_device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || stem
+            .strip_prefix("com")
+            .or_else(|| stem.strip_prefix("lpt"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
+    if safe_prefix.is_empty() || safe_prefix == "." || safe_prefix == ".." || windows_device {
+        "file.bin".to_string()
+    } else {
+        safe_prefix.to_string()
+    }
+}
+
+pub(crate) fn board_file_rel_path(
+    board_id: &str,
+    file_id: &str,
+    safe_name: &str,
+    archived: bool,
+) -> String {
+    let clean = sanitize_board_file_name(safe_name);
+    if archived {
+        format!("boards/.archived/{board_id}/files/{file_id}_{clean}")
+    } else {
+        format!("boards/{board_id}/files/{file_id}_{clean}")
+    }
+}
+
+pub(crate) fn make_board_attachment_name(board_id: &str, file_id: &str) -> String {
+    format!("{board_id}__{file_id}")
+}
+
+pub(crate) fn parse_board_attachment_name(name: &str) -> Option<(String, String)> {
+    let (board_id, file_id) = name.split_once("__")?;
+    if board_id.is_empty()
+        || file_id.is_empty()
+        || validate_board_id_format(board_id).is_err()
+        || !is_safe_board_file_id(file_id)
+    {
+        return None;
+    }
+    Some((board_id.to_string(), file_id.to_string()))
+}
+
+pub(crate) fn is_safe_board_file_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !matches!(value, "." | "..")
+        && !value.contains("..")
+}
+
+pub(crate) fn is_machine_targeted_for_file(sync_machines: &[String], machine_id: &str) -> bool {
+    sync_machines
+        .iter()
+        .any(|m| m == "*" || m == machine_id)
+}
+
+fn is_safe_relative_posix_path(rel_path: &str) -> bool {
+    if rel_path.is_empty() || rel_path.len() > 512 || rel_path.contains('\\') {
+        return false;
+    }
+    if matches!(rel_path.as_bytes(), [first, b':', ..] if first.is_ascii_alphabetic()) {
+        return false;
+    }
+    !rel_path
+        .split('/')
+        .any(|seg| matches!(seg, "" | "." | ".."))
+}
+
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_regular_file_within_root(candidate: &Path, allowed_root: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(candidate).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return None;
+    }
+    let root_meta = fs::symlink_metadata(allowed_root).ok()?;
+    if is_symlink_or_reparse(&root_meta) || !root_meta.file_type().is_dir() {
+        return None;
+    }
+    let canon_root = fs::canonicalize(allowed_root).ok()?;
+    let canon_cand = fs::canonicalize(candidate).ok()?;
+    if canon_cand.starts_with(&canon_root) && canon_cand != canon_root {
+        Some(canon_cand)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn clean_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+}
+
+pub(crate) fn board_outbox_dir(state_dir: &Path, local_post_id: &str) -> Option<PathBuf> {
+    if !is_safe_board_file_id(local_post_id) {
+        return None;
+    }
+    Some(state_dir.join("boards").join(".outbox").join(local_post_id))
+}
+
+pub(crate) fn cleanup_board_outbox_dir(state_dir: &Path, local_post_id: &str) {
+    if let Some(dir) = board_outbox_dir(state_dir, local_post_id) {
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            if !is_symlink_or_reparse(&meta) && meta.file_type().is_dir() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+fn allowed_board_file_dirs(state_dir: &Path, board_id: &str, archived: bool) -> [PathBuf; 3] {
+    let active_dir = state_dir.join("boards").join(board_id).join("files");
+    let rust_arch_dir = state_dir
+        .join("boards")
+        .join(".archived")
+        .join(board_id)
+        .join("files");
+    let node_arch_dir = state_dir
+        .join("boards-archive")
+        .join(board_id)
+        .join("files");
+    if archived {
+        [rust_arch_dir, node_arch_dir, active_dir]
+    } else {
+        [active_dir, rust_arch_dir, node_arch_dir]
+    }
+}
+
+/// Resolve an existing board file strictly within THIS `board_id`'s own `files/` directory
+/// (never crossing into another board's files or `.outbox`), supporting:
+/// - canonical Node/Rust `boards/<board_id>/files/<file_id>_<safe_name>`
+/// - Node archive `boards-archive/<board_id>/files/<file_id>_<safe_name>` and Rust `.archived`
+/// - legacy early-Rust `files/<file_id>_<safe_name>`
+pub(crate) fn resolve_board_file_disk_path(
+    state_dir: &Path,
+    board_id: &str,
+    file: &BoardPostFile,
+    archived: bool,
+) -> Option<PathBuf> {
+    if validate_board_id_format(board_id).is_err() || !is_safe_board_file_id(&file.file_id) {
+        return None;
+    }
+    let allowed_dirs = allowed_board_file_dirs(state_dir, board_id, archived);
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
+    if is_safe_relative_posix_path(&file.rel_path) {
+        let boards_prefix = format!("boards/{board_id}/files/");
+        let rust_arch_prefix = format!("boards/.archived/{board_id}/files/");
+        let node_arch_prefix = format!("boards-archive/{board_id}/files/");
+        if file.rel_path.starts_with(&boards_prefix)
+            || file.rel_path.starts_with(&rust_arch_prefix)
+            || file.rel_path.starts_with(&node_arch_prefix)
+        {
+            let mut p = state_dir.to_path_buf();
+            for seg in file.rel_path.split('/') {
+                p.push(seg);
+            }
+            candidates.push(p);
+        } else if file.rel_path.starts_with("files/") {
+            let mut p = state_dir.join("boards").join(board_id);
+            for seg in file.rel_path.split('/') {
+                p.push(seg);
+            }
+            candidates.push(p);
+        }
+    }
+    let stored_name = format!("{}_{}", file.file_id, sanitize_board_file_name(&file.safe_name));
+    for dir in &allowed_dirs {
+        candidates.push(dir.join(&stored_name));
+    }
+    for cand in candidates {
+        for allowed_dir in &allowed_dirs {
+            if let Some(verified) = verify_regular_file_within_root(&cand, allowed_dir) {
+                return Some(verified);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a locally staged board file strictly from `(board_id, file_id, safe_name)` —
+/// IGNORING any untrusted wire `rel_path` (prevents cross-board file probing via forged `rel_path`).
+pub(crate) fn resolve_board_file_local_by_id(
+    state_dir: &Path,
+    board_id: &str,
+    file_id: &str,
+    safe_name: &str,
+    archived: bool,
+) -> Option<PathBuf> {
+    if validate_board_id_format(board_id).is_err() || !is_safe_board_file_id(file_id) {
+        return None;
+    }
+    let stored_name = format!("{file_id}_{}", sanitize_board_file_name(safe_name));
+    let allowed_dirs = allowed_board_file_dirs(state_dir, board_id, archived);
+    for allowed_dir in &allowed_dirs {
+        let cand = allowed_dir.join(&stored_name);
+        if let Some(verified) = verify_regular_file_within_root(&cand, allowed_dir) {
+            return Some(verified);
+        }
+    }
+    None
+}
+
+pub(crate) struct StagedBoardFileOutcome {
+    pub local_path: PathBuf,
+    pub rel_path: String,
+    pub safe_name: String,
+    pub bytes: i64,
+    pub sha256: String,
+    pub existed_before: bool,
+}
+
+/// Verify size + SHA-256 of an inbound relay attachment and atomically stage it into
+/// `<state_dir>/boards/<board_id>/files/<file_id>_<safe_name>` (or `.archived/...`).
+pub(crate) fn stage_remote_board_file_verified(
+    state_dir: &Path,
+    board_id: &str,
+    file_id: &str,
+    safe_name: &str,
+    source_path: &Path,
+    expected_sha256: &str,
+    expected_bytes: Option<i64>,
+    archived: bool,
+) -> Result<StagedBoardFileOutcome, (&'static str, String)> {
+    if validate_board_id_format(board_id).is_err() || !is_safe_board_file_id(file_id) {
+        return Err(("invalid_input", "board_id 或 file_id 格式无效".to_string()));
+    }
+    let clean_expected_sha = expected_sha256.trim().to_ascii_lowercase();
+    if clean_expected_sha.len() != 64
+        || !clean_expected_sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(("invalid_input", "期望附件 SHA-256 格式无效".to_string()));
+    }
+    let meta = fs::symlink_metadata(source_path)
+        .map_err(|e| ("staged_file_missing", format!("读取暂存附件元数据失败: {e}")))?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return Err(("invalid_input", "暂存附件必须是常规非符号链接文件".to_string()));
+    }
+    if meta.len() as usize > MAX_BOARD_FILE_BYTES {
+        return Err(("board_file_too_large", "远端交流板附件超过 15 MiB 限制".to_string()));
+    }
+    let data = fs::read(source_path)
+        .map_err(|e| ("staged_file_missing", format!("读取暂存附件失败: {e}")))?;
+    if data.len() > MAX_BOARD_FILE_BYTES {
+        return Err(("board_file_too_large", "远端交流板附件超过 15 MiB 限制".to_string()));
+    }
+    let actual_bytes = data.len() as i64;
+    if let Some(exp) = expected_bytes {
+        if exp >= 0 && actual_bytes != exp {
+            return Err((
+                "board_file_hash_conflict",
+                format!("附件字节数不匹配: expected={exp} actual={actual_bytes}"),
+            ));
+        }
+    }
+    let actual_sha = sha256_hex(&data);
+    if actual_sha != clean_expected_sha {
+        return Err((
+            "board_file_hash_conflict",
+            "远端交流板附件 SHA-256 校验不匹配".to_string(),
+        ));
+    }
+
+    let clean_name = sanitize_board_file_name(safe_name);
+    let stored_name = format!("{file_id}_{clean_name}");
+    let boards_root = state_dir.join("boards");
+    let dest_dir = if archived {
+        boards_root.join(".archived").join(board_id).join("files")
+    } else {
+        boards_root.join(board_id).join("files")
+    };
+    fs::create_dir_all(&dest_dir)
+        .map_err(|e| ("storage_temp_error", format!("创建交流板文件目录失败: {e}")))?;
+    let dest_dir_meta = fs::symlink_metadata(&dest_dir)
+        .map_err(|e| ("storage_temp_error", format!("校验目标目录元数据失败: {e}")))?;
+    if is_symlink_or_reparse(&dest_dir_meta) || !dest_dir_meta.file_type().is_dir() {
+        return Err(("invalid_input", "目标交流板目录不能是符号链接或重解析点".to_string()));
+    }
+    let canon_boards_root = fs::canonicalize(&boards_root)
+        .map_err(|e| ("storage_temp_error", format!("规范化交流板根目录失败: {e}")))?;
+    let canon_dest_dir = fs::canonicalize(&dest_dir)
+        .map_err(|e| ("storage_temp_error", format!("规范化目标目录失败: {e}")))?;
+    if !canon_dest_dir.starts_with(&canon_boards_root) || canon_dest_dir == canon_boards_root {
+        return Err(("invalid_input", "目标交流板目录越界".to_string()));
+    }
+    let dest_path = canon_dest_dir.join(&stored_name);
+    let rel_path = board_file_rel_path(board_id, file_id, &clean_name, archived);
+
+    if let Ok(existing_meta) = fs::symlink_metadata(&dest_path) {
+        if is_symlink_or_reparse(&existing_meta) || !existing_meta.file_type().is_file() {
+            return Err(("board_file_hash_conflict", "目标路径已存在非正规文件".to_string()));
+        }
+        let existing_bytes = fs::read(&dest_path)
+            .map_err(|e| ("storage_temp_error", format!("校验已落盘附件失败: {e}")))?;
+        if existing_bytes.len() == data.len() && sha256_hex(&existing_bytes) == actual_sha {
+            return Ok(StagedBoardFileOutcome {
+                local_path: dest_path,
+                rel_path,
+                safe_name: clean_name,
+                bytes: actual_bytes,
+                sha256: actual_sha,
+                existed_before: true,
+            });
+        }
+        return Err((
+            "board_file_hash_conflict",
+            "同 file_id 已存在不同内容的本地文件，拒绝覆写".to_string(),
+        ));
+    }
+
+    let tmp_path = dest_dir.join(format!(".tmp_{}_{}", file_id, Uuid::new_v4().simple()));
+    if let Err(e) = fs::write(&tmp_path, &data) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(("storage_temp_error", format!("写入临时交流板附件失败: {e}")));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(("storage_temp_error", format!("原子落盘交流板附件失败: {e}")));
+    }
+
+    Ok(StagedBoardFileOutcome {
+        local_path: dest_path,
+        rel_path,
+        safe_name: clean_name,
+        bytes: actual_bytes,
+        sha256: actual_sha,
+        existed_before: false,
+    })
+}
+
+/// Normalize requested `sync_machines` (falling back to board default) and resolve concrete
+/// remote peer machines that should receive file sync queue entries.
+pub(crate) fn compute_board_file_sync_targets(
+    board: &Board,
+    requested_sync_machines: Option<&Value>,
+    local_machine_id: &str,
+    members: &[BoardMember],
+) -> Result<(Vec<String>, Vec<String>), EngineError> {
+    let raw_list: Vec<String> = match requested_sync_machines {
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty() && v.len() <= 128)
+                    .ok_or_else(|| EngineError::invalid_input("sync_machines 必须是非空字符串数组"))?;
+                if !out.iter().any(|existing| existing == s) {
+                    out.push(s.to_string());
+                }
+            }
+            if out.len() > 1 && out.iter().any(|s| s == "*") {
+                return Err(EngineError::invalid_input("sync_machines 使用通配符 * 时不能混用具体机器标识"));
+            }
+            out
+        }
+        Some(Value::Null) | None => {
+            if board.settings.default_file_sync_machines.is_empty() {
+                vec!["*".to_string()]
+            } else {
+                board.settings.default_file_sync_machines.clone()
+            }
+        }
+        Some(_) => return Err(EngineError::invalid_input("sync_machines 必须是字符串数组")),
+    };
+
+    let mut concrete_peers: Vec<String> = Vec::new();
+    let wildcard = raw_list.iter().any(|m| m == "*");
+    for member in members {
+        if member.subscription_state != BoardSubscriptionState::Active {
+            continue;
+        }
+        let mid = member.identity.machine_id.as_str();
+        if mid.is_empty() || mid == local_machine_id {
+            continue;
+        }
+        if (wildcard || raw_list.iter().any(|m| m == mid))
+            && !concrete_peers.iter().any(|existing| existing == mid)
+        {
+            concrete_peers.push(mid.to_string());
+        }
+    }
+    Ok((raw_list, concrete_peers))
+}
+
+/// Project a `BoardPost` for tool responses (`read` / `post`), attaching verified absolute
+/// `local_path` when `local_status == ready` and the file physically exists on disk.
+/// Never emits a fake `local_path` or false `ready` when the file is absent on local disk.
+pub(crate) fn project_board_post_for_api(
+    state_dir: &Path,
+    board_id: &str,
+    local_machine_id: &str,
+    is_host_machine: bool,
+    archived: bool,
+    post: &BoardPost,
+) -> Value {
+    let files_json: Vec<Value> = post
+        .files
+        .iter()
+        .map(|file| {
+            let disk_path = if file.local_status == BoardFileLocalStatus::Ready {
+                resolve_board_file_disk_path(state_dir, board_id, file, archived)
+            } else {
+                None
+            };
+            let effective_status = if file.local_status == BoardFileLocalStatus::Ready && disk_path.is_none() {
+                if is_host_machine {
+                    BoardFileLocalStatus::Failed
+                } else if is_machine_targeted_for_file(&file.sync_machines, local_machine_id) {
+                    BoardFileLocalStatus::PendingSync
+                } else {
+                    BoardFileLocalStatus::NotTargeted
+                }
+            } else {
+                file.local_status
+            };
+            let mut obj = json!({
+                "file_id": file.file_id,
+                "safe_name": file.safe_name,
+                "bytes": file.bytes,
+                "sha256": file.sha256,
+                "rel_path": file.rel_path,
+                "local_status": effective_status,
+                "sync_machines": file.sync_machines,
+                "uploaded_at": file.uploaded_at,
+            });
+            if let Some(ref lp) = disk_path {
+                obj["local_path"] = json!(clean_display_path(lp));
+            }
+            if let Some(ref bid) = file.bundle_id {
+                obj["bundle_id"] = json!(bid);
+            }
+            if let Some(ref bl) = file.bundle_label {
+                obj["bundle_label"] = json!(bl);
+            }
+            obj
+        })
+        .collect();
+
+    json!({
+        "board_id": post.board_id,
+        "seq": post.seq,
+        "author_key": post.author_key,
+        "author": post.author,
+        "body": post.body,
+        "mentions": post.mentions,
+        "files": files_json,
+        "created_at": post.created_at,
+        "origin_client_post_id": post.origin_client_post_id,
+    })
+}
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -70,7 +571,12 @@ fn parse_board_identity(val: &Value, default_machine: &str) -> Result<BoardIdent
     })
 }
 
-fn is_path_within_roots(candidate: &Path, roots: &[PathBuf]) -> Result<PathBuf, EngineError> {
+pub(crate) fn is_path_within_roots(candidate: &Path, roots: &[PathBuf]) -> Result<PathBuf, EngineError> {
+    let meta = fs::symlink_metadata(candidate)
+        .map_err(|_| EngineError::invalid_input("上传文件不存在或无法读取元数据"))?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return Err(EngineError::forbidden("上传文件必须是常规非符号链接文件"));
+    }
     let canon_cand = fs::canonicalize(candidate)
         .map_err(|_| EngineError::invalid_input("上传文件不存在或无法解析真实路径"))?;
     let cand_str = canon_cand.to_string_lossy().to_lowercase();
@@ -78,6 +584,11 @@ fn is_path_within_roots(candidate: &Path, roots: &[PathBuf]) -> Result<PathBuf, 
         return Err(EngineError::forbidden("不允许上传网络共享路径文件"));
     }
     for root in roots {
+        if let Ok(root_meta) = fs::symlink_metadata(root) {
+            if is_symlink_or_reparse(&root_meta) || !root_meta.file_type().is_dir() {
+                continue;
+            }
+        }
         if let Ok(canon_root) = fs::canonicalize(root) {
             if canon_cand.starts_with(&canon_root) && canon_cand != canon_root {
                 return Ok(canon_cand);
@@ -315,28 +826,82 @@ pub fn handle_board_tool(
                 .map(str::to_string)
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-            // CRITICAL: Validate board existence & actor membership BEFORE touching disk!
-            {
+            // CRITICAL: Validate board existence, active status, membership & sync_machines BEFORE touching disk!
+            let (is_host_board, board_host_machine_id, sync_machines, concrete_peer_targets) = {
                 let store = engine.lock_store();
                 let board = store
                     .get_board(&board_id)
                     .map_err(EngineError::from_store)?
                     .ok_or_else(|| EngineError::new("board_not_found", "未找到对应交流板"))?;
                 ensure_board_member(&store, &board, &actor_key, is_super_admin)?;
-            }
+                if board.status != BoardStatus::Active {
+                    return Err(EngineError::new("board_archived", "该交流板已归档，无法发帖"));
+                }
+                let members = store.list_board_members(&board_id, true).unwrap_or_default();
+                let (sm, peers) = compute_board_file_sync_targets(
+                    &board,
+                    args.get("sync_machines"),
+                    &engine.local_machine_id,
+                    &members,
+                )?;
+                (
+                    board.host_machine_id == engine.local_machine_id,
+                    board.host_machine_id.clone(),
+                    sm,
+                    peers,
+                )
+            };
 
-            // Stage & copy allowed upload files into `<state_dir>/boards/<board_id>/files/`
+            // Deterministic IDs derived from `(board_id, actor_key, origin_client_post_id)` so retries
+            // with the same `client_post_id` stay 100% idempotent on both host and client outbox!
+            let deterministic_local_post_id = format!(
+                "lp-{}",
+                &sha256_hex(format!("{board_id}:{actor_key}:{origin_client_post_id}").as_bytes())[..24]
+            );
+            let client_outbox_dir = engine
+                .state_dir
+                .join("boards")
+                .join(".outbox")
+                .join(&deterministic_local_post_id);
+
+            // Stage & copy allowed upload files into host `boards/<id>/files/` or client `boards/.outbox/<lp>/`
             let mut post_files: Vec<BoardPostFile> = Vec::new();
-            let mut written_paths: Vec<PathBuf> = Vec::new();
+            let mut staged_disk_paths: Vec<PathBuf> = Vec::new();
+            let mut newly_written_paths: Vec<PathBuf> = Vec::new();
             if let Some(raw_files) = args.get("files").and_then(Value::as_array) {
                 if raw_files.len() > 16 {
                     return Err(EngineError::invalid_input("单帖最多上传 16 个附件"));
                 }
-                let dest_dir = engine.state_dir.join("boards").join(&board_id).join("files");
+                let dest_dir = if is_host_board {
+                    engine.state_dir.join("boards").join(&board_id).join("files")
+                } else {
+                    client_outbox_dir.clone()
+                };
+                let boards_root = engine.state_dir.join("boards");
                 fs::create_dir_all(&dest_dir)
                     .map_err(|e| EngineError::new("internal_error", format!("创建板文件目录失败: {e}")))?;
+                let boards_root_meta = fs::symlink_metadata(&boards_root)
+                    .map_err(|e| EngineError::new("internal_error", format!("读取板根目录元数据失败: {e}")))?;
+                let dest_dir_meta = fs::symlink_metadata(&dest_dir)
+                    .map_err(|e| EngineError::new("internal_error", format!("读取板目标目录元数据失败: {e}")))?;
+                if is_symlink_or_reparse(&boards_root_meta)
+                    || !boards_root_meta.file_type().is_dir()
+                    || is_symlink_or_reparse(&dest_dir_meta)
+                    || !dest_dir_meta.file_type().is_dir()
+                {
+                    return Err(EngineError::forbidden("交流板存储目录不能是符号链接或重解析点"));
+                }
+                let canon_boards_root = fs::canonicalize(&boards_root)
+                    .map_err(|e| EngineError::new("internal_error", format!("规范化板根目录失败: {e}")))?;
+                let canon_dest_dir = fs::canonicalize(&dest_dir)
+                    .map_err(|e| EngineError::new("internal_error", format!("规范化板目标目录失败: {e}")))?;
+                if !canon_dest_dir.starts_with(&canon_boards_root) || canon_dest_dir == canon_boards_root {
+                    return Err(EngineError::forbidden("交流板目标目录越界"));
+                }
+                let mut total_staged_bytes: u64 = 0;
+                const MAX_CLIENT_OUTBOX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 - 256 * 1024;
                 let stage_result: Result<(), EngineError> = (|| {
-                    for item in raw_files {
+                    for (idx, item) in raw_files.iter().enumerate() {
                         let src_str = item
                             .get("path")
                             .and_then(Value::as_str)
@@ -345,57 +910,92 @@ pub fn handle_board_tool(
                         if crate::serve::engine::auth::is_sensitive_path(&canon) {
                             return Err(EngineError::forbidden("上传文件命中敏感凭据保护规则"));
                         }
-                        let bytes_vec = fs::read(&canon)
-                            .map_err(|e| EngineError::invalid_input(format!("读取上传文件失败: {e}")))?;
-                        if bytes_vec.len() > 15 * 1024 * 1024 {
+                        // Check file size BEFORE reading full bytes into memory (prevents OOM DoS!)
+                        let src_meta = fs::symlink_metadata(&canon)
+                            .map_err(|e| EngineError::invalid_input(format!("读取上传文件元数据失败: {e}")))?;
+                        if is_symlink_or_reparse(&src_meta) || !src_meta.file_type().is_file() {
+                            return Err(EngineError::forbidden("上传文件必须是常规非符号链接文件"));
+                        }
+                        if src_meta.len() as usize > MAX_BOARD_FILE_BYTES {
                             return Err(EngineError::new("board_file_too_large", "附件超过 15 MiB 限制"));
                         }
+                        if !is_host_board
+                            && total_staged_bytes.saturating_add(src_meta.len()) > MAX_CLIENT_OUTBOX_TOTAL_BYTES
+                        {
+                            return Err(EngineError::new(
+                                "relay_bundle_too_large",
+                                "客机单帖附件总大小超过 15.75 MiB 跨机传输上限",
+                            ));
+                        }
+                        let bytes_vec = fs::read(&canon)
+                            .map_err(|e| EngineError::invalid_input(format!("读取上传文件失败: {e}")))?;
+                        if bytes_vec.len() > MAX_BOARD_FILE_BYTES {
+                            return Err(EngineError::new("board_file_too_large", "附件超过 15 MiB 限制"));
+                        }
+                        // Re-check total size AFTER reading bytes to eliminate TOCTOU file growth!
+                        if !is_host_board
+                            && total_staged_bytes.saturating_add(bytes_vec.len() as u64) > MAX_CLIENT_OUTBOX_TOTAL_BYTES
+                        {
+                            return Err(EngineError::new(
+                                "relay_bundle_too_large",
+                                "客机单帖附件总大小超过 15.75 MiB 跨机传输上限",
+                            ));
+                        }
+                        total_staged_bytes = total_staged_bytes.saturating_add(bytes_vec.len() as u64);
                         let hash = sha256_hex(&bytes_vec);
-                        let file_id = format!("f-{}", &sha256_hex(Uuid::new_v4().as_bytes())[..20]);
+                        let file_id = format!(
+                            "f-{}",
+                            &sha256_hex(
+                                format!("{board_id}:{actor_key}:{origin_client_post_id}:{idx}").as_bytes()
+                            )[..20]
+                        );
                         let base_name = item
                             .get("name")
                             .and_then(Value::as_str)
                             .map(str::to_string)
                             .or_else(|| canon.file_name().map(|n| n.to_string_lossy().to_string()))
                             .unwrap_or_else(|| "file.bin".to_string());
-                        let cleaned: String = base_name
-                            .chars()
-                            .map(|c| {
-                                if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
-                                    '_'
-                                } else {
-                                    c
-                                }
-                            })
-                            .collect();
-                        let trimmed = cleaned.trim().trim_end_matches('.');
-                        let safe_prefix = crate::serve::engine::auth::safe_utf8_prefix(trimmed, 100);
-                        let safe_name = if safe_prefix.is_empty()
-                            || safe_prefix == "."
-                            || safe_prefix == ".."
-                            || matches!(
-                                safe_prefix.to_ascii_uppercase().as_str(),
-                                "CON" | "PRN" | "AUX" | "NUL"
-                                    | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-                                    | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-                            ) {
-                            "file.bin".to_string()
-                        } else {
-                            safe_prefix.to_string()
-                        };
+                        let safe_name = sanitize_board_file_name(&base_name);
                         let stored_name = format!("{file_id}_{safe_name}");
-                        let dest_path = dest_dir.join(&stored_name);
-                        fs::write(&dest_path, &bytes_vec)
-                            .map_err(|e| EngineError::new("internal_error", format!("写入板附件失败: {e}")))?;
-                        written_paths.push(dest_path);
+                        let dest_path = canon_dest_dir.join(&stored_name);
+                        let existed_same = if let Ok(ex_meta) = fs::symlink_metadata(&dest_path) {
+                            if is_symlink_or_reparse(&ex_meta) || !ex_meta.file_type().is_file() {
+                                return Err(EngineError::new("board_file_hash_conflict", "目标路径存在非正规文件"));
+                            }
+                            let ex_bytes = fs::read(&dest_path)
+                                .map_err(|e| EngineError::new("internal_error", format!("核对已存附件失败: {e}")))?;
+                            if ex_bytes.len() == bytes_vec.len() && sha256_hex(&ex_bytes) == hash {
+                                true
+                            } else {
+                                return Err(EngineError::new("board_post_conflict", "同 client_post_id 存在不同附件内容"));
+                            }
+                        } else {
+                            false
+                        };
+                        if !existed_same {
+                            let tmp_path = canon_dest_dir.join(format!(".tmp_{}_{}", file_id, Uuid::new_v4().simple()));
+                            fs::write(&tmp_path, &bytes_vec)
+                                .map_err(|e| EngineError::new("internal_error", format!("写入临时板附件失败: {e}")))?;
+                            if let Err(e) = fs::rename(&tmp_path, &dest_path) {
+                                let _ = fs::remove_file(&tmp_path);
+                                return Err(EngineError::new("internal_error", format!("原子落盘板附件失败: {e}")));
+                            }
+                            newly_written_paths.push(dest_path.clone());
+                        }
+                        staged_disk_paths.push(dest_path);
+                        let rel_path = if is_host_board {
+                            board_file_rel_path(&board_id, &file_id, &safe_name, false)
+                        } else {
+                            format!("boards/.outbox/{deterministic_local_post_id}/{stored_name}")
+                        };
                         post_files.push(BoardPostFile {
                             file_id,
-                            safe_name: safe_name.clone(),
+                            safe_name,
                             bytes: bytes_vec.len() as i64,
                             sha256: hash,
-                            rel_path: format!("files/{stored_name}"),
-                            local_status: crate::serve::store::BoardFileLocalStatus::Ready,
-                            sync_machines: vec!["*".to_string()],
+                            rel_path,
+                            local_status: BoardFileLocalStatus::Ready,
+                            sync_machines: sync_machines.clone(),
                             uploaded_at: now.clone(),
                             bundle_id: item.get("bundle_id").and_then(Value::as_str).map(str::to_string),
                             bundle_label: item.get("bundle_label").and_then(Value::as_str).map(str::to_string),
@@ -404,8 +1004,11 @@ pub fn handle_board_tool(
                     Ok(())
                 })();
                 if let Err(err) = stage_result {
-                    for p in &written_paths {
+                    for p in &newly_written_paths {
                         let _ = fs::remove_file(p);
+                    }
+                    if !is_host_board {
+                        let _ = fs::remove_dir(&client_outbox_dir);
                     }
                     return Err(err);
                 }
@@ -416,29 +1019,50 @@ pub fn handle_board_tool(
                 .get_board(&board_id)
                 .map_err(EngineError::from_store)?
                 .ok_or_else(|| EngineError::new("board_not_found", "未找到对应交流板"))?;
-            if board.host_machine_id != engine.local_machine_id {
-                // Non-host mirror board: stage into board_remote_outbox for reliable cross-machine submission
-                let local_post_id = format!("lp-{}", Uuid::new_v4());
+            if !is_host_board || board.host_machine_id != engine.local_machine_id {
+                // Non-host mirror board: stage into board_remote_outbox with deterministic idempotent payload
                 let dedupe_key = format!("cps:{}:{}", board_id, origin_client_post_id);
+                let outbox_files: Vec<Value> = post_files
+                    .iter()
+                    .zip(staged_disk_paths.iter())
+                    .map(|(f, lp)| {
+                        let mut val = json!({
+                            "file_id": f.file_id,
+                            "safe_name": f.safe_name,
+                            "bytes": f.bytes,
+                            "sha256": f.sha256,
+                            "rel_path": f.rel_path,
+                            "outbox_path": clean_display_path(lp),
+                            "sync_machines": f.sync_machines,
+                        });
+                        if let Some(ref bid) = f.bundle_id {
+                            val["bundle_id"] = json!(bid);
+                        }
+                        if let Some(ref bl) = f.bundle_label {
+                            val["bundle_label"] = json!(bl);
+                        }
+                        val
+                    })
+                    .collect();
                 let payload_val = json!({
                     "kind": "client_post_submit",
                     "board_id": board_id,
-                    "local_post_id": local_post_id,
+                    "local_post_id": deterministic_local_post_id,
                     "origin_client_post_id": origin_client_post_id,
                     "actor": actor,
                     "author": actor,
                     "body": body,
                     "mentions": mentions,
-                    "files": post_files,
-                    "created_at": now,
+                    "files": outbox_files,
+                    "sync_machines": sync_machines,
                 });
                 let payload_json = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
                 let outbox_item = match store.enqueue_board_remote_outbox(
                     crate::serve::store::BoardOutboxEnqueue {
-                        local_post_id: &local_post_id,
+                        local_post_id: &deterministic_local_post_id,
                         dedupe_key: &dedupe_key,
                         board_id: &board_id,
-                        host_machine_id: &board.host_machine_id,
+                        host_machine_id: &board_host_machine_id,
                         author: &actor,
                         op_kind: crate::serve::store::BoardOutboxKind::ClientPostSubmit,
                         payload_json: &payload_json,
@@ -447,12 +1071,26 @@ pub fn handle_board_tool(
                 ) {
                     Ok(item) => item,
                     Err(e) => {
-                        for p in &written_paths {
+                        for p in &newly_written_paths {
                             let _ = fs::remove_file(p);
                         }
+                        let _ = fs::remove_dir(&client_outbox_dir);
                         return Err(EngineError::from_store(e));
                     }
                 };
+                let outbox_already_terminal = matches!(
+                    outbox_item.status,
+                    crate::serve::store::BoardOutboxStatus::Acked
+                        | crate::serve::store::BoardOutboxStatus::RejectedArchived
+                        | crate::serve::store::BoardOutboxStatus::RejectedDeleted
+                        | crate::serve::store::BoardOutboxStatus::DeadLetter
+                );
+                if outbox_item.local_post_id != deterministic_local_post_id || outbox_already_terminal {
+                    for p in &newly_written_paths {
+                        let _ = fs::remove_file(p);
+                    }
+                    let _ = fs::remove_dir(&client_outbox_dir);
+                }
                 return Ok(json!({
                     "queued_remote_outbox": true,
                     "local_post_id": outbox_item.local_post_id,
@@ -461,27 +1099,47 @@ pub fn handle_board_tool(
                     "status": outbox_item.status,
                 }));
             }
-            let result = match store.append_board_post(BoardPostAppend {
-                board_id: &board_id,
-                host_machine_id: &board.host_machine_id,
-                post: BoardPostDraft {
-                    author: &actor,
-                    body,
-                    mentions: &mentions,
-                    files: &post_files,
-                    created_at: &now,
-                    origin_client_post_id: &origin_client_post_id,
+            let sync_targets: Vec<BoardFileSyncTarget<'_>> = if post_files.is_empty() {
+                Vec::new()
+            } else {
+                concrete_peer_targets
+                    .iter()
+                    .map(|peer_mid| BoardFileSyncTarget::AllFiles {
+                        peer_machine_id: peer_mid.as_str(),
+                    })
+                    .collect()
+            };
+            let result = match store.append_board_post_with_files(
+                BoardPostAppend {
+                    board_id: &board_id,
+                    host_machine_id: &board.host_machine_id,
+                    post: BoardPostDraft {
+                        author: &actor,
+                        body,
+                        mentions: &mentions,
+                        files: &post_files,
+                        created_at: &now,
+                        origin_client_post_id: &origin_client_post_id,
+                    },
                 },
-            }) {
+                BoardPostFileWork {
+                    staged_ops: &[],
+                    sync_targets: &sync_targets,
+                },
+            ) {
                 Ok(r) => r,
                 Err(e) => {
-                    for p in &written_paths {
+                    for p in &newly_written_paths {
                         let _ = fs::remove_file(p);
                     }
                     return Err(EngineError::from_store(e));
                 }
             };
-            if !result.deduplicated {
+            if result.deduplicated {
+                for p in &newly_written_paths {
+                    let _ = fs::remove_file(p);
+                }
+            } else {
                 crate::serve::engine::board_notifier::enqueue_post_notifications(
                     &mut store,
                     &board,
@@ -489,8 +1147,16 @@ pub fn handle_board_tool(
                     &engine.local_machine_id,
                 );
             }
+            let archived = board.status == BoardStatus::Archived;
             Ok(json!({
-                "post": result.post,
+                "post": project_board_post_for_api(
+                    &engine.state_dir,
+                    &board_id,
+                    &engine.local_machine_id,
+                    true,
+                    archived,
+                    &result.post,
+                ),
                 "deduplicated": result.deduplicated,
             }))
         }
@@ -521,9 +1187,24 @@ pub fn handle_board_tool(
                     );
                 }
             }
+            let archived = board.status == BoardStatus::Archived;
+            let is_host = board.host_machine_id == engine.local_machine_id;
+            let projected_posts: Vec<Value> = posts
+                .iter()
+                .map(|p| {
+                    project_board_post_for_api(
+                        &engine.state_dir,
+                        &board_id,
+                        &engine.local_machine_id,
+                        is_host,
+                        archived,
+                        p,
+                    )
+                })
+                .collect();
             Ok(json!({
                 "board": board,
-                "posts": posts,
+                "posts": projected_posts,
                 "board_seq": board.board_seq,
             }))
         }

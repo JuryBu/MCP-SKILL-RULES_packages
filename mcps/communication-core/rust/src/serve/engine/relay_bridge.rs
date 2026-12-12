@@ -9,10 +9,10 @@
 //! - Uses `OneBotClient` directly as the optional QQ fallback backend (zero external `napcat-runtime`),
 //!   advancing `last_seq` ONLY upon `acknowledge()`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +30,11 @@ use crate::serve::channels::relay_envelope::{
 };
 use crate::serve::config::{CloudRelayDeploymentConfig, DeploymentConfig, ScopeConfig};
 use crate::serve::engine::auth::{default_surface_for_host, sha256_hex};
+use crate::serve::engine::boards::{
+    board_outbox_dir, cleanup_board_outbox_dir, is_machine_targeted_for_file,
+    is_safe_board_file_id, is_symlink_or_reparse, make_board_attachment_name,
+    resolve_board_file_disk_path, sanitize_board_file_name, MAX_BOARD_FILE_BYTES,
+};
 use crate::serve::engine::errors::EngineError;
 use crate::serve::engine::inbound_relay::ingest_relay_inbound_event;
 use crate::serve::engine::{CoreEngine, RelayBridge, RelayPeerInboundPolicy};
@@ -39,14 +44,23 @@ use crate::serve::relay::pool::CloudRelayPoolConfig;
 use crate::serve::relay::ring_store::RelayRingStore;
 use crate::serve::relay::{
     CloudRelayTransport, CloudRelayTransportOptions, FallbackPolicy, FallbackRelayTransport,
-    RelayBackend, RelayError, RelayFuture, RelayInboundAttachment, RelayInboundEvent,
-    RelayPeerConfig, RelayPollKind, RelayRouteIdentity, RelaySendRequest, RelaySendResult,
+    RelayAttachmentRef, RelayBackend, RelayError, RelayFuture, RelayInboundAttachment,
+    RelayInboundEvent, RelayPeerConfig, RelayPollKind, RelayRouteIdentity, RelaySendRequest,
+    RelaySendResult,
 };
 use crate::serve::store::{
-    BoardOutboxPatch, BoardOutboxStatus, RelayAckOutcome, StoreIdentity,
+    BoardFileSyncPatch, BoardFileSyncStatus, BoardIdentity, BoardOutboxPatch, BoardOutboxStatus,
+    BoardPostFile, BoardStatus, RelayAckOutcome, StoreIdentity,
 };
 
 const MAX_INBOUND_MATERIALIZE_BYTES: u64 = 64 * 1024 * 1024;
+const BOARD_FILE_BUNDLE_MAX_BYTES: u64 = 16 * 1024 * 1024 - 256 * 1024;
+const BOARD_FILE_BUNDLE_MAX_COUNT: usize = 16;
+const BOARD_FILE_SENDING_LEASE_MS: i64 = 60_000;
+const BOARD_FILE_MAX_RETRIES: i64 = 8;
+
+pub type BoardPushCooldownMap =
+    HashMap<(String, String), (i64, i64, i64, std::time::Instant)>;
 
 fn endpoint_from_target_key(target_key: &str, fallback_machine: &str) -> String {
     if let Ok(parts) = serde_json::from_str::<Vec<String>>(target_key) {
@@ -299,8 +313,9 @@ pub struct M4RelayBridge {
     transport: Arc<FallbackRelayTransport>,
     local_machine_id: String,
     peer_machines: Vec<String>,
+    board_storage_roots: Vec<PathBuf>,
     pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, EngineError>>>>>,
-    last_board_push_at: Arc<Mutex<HashMap<(String, String), std::time::Instant>>>,
+    last_board_push_at: Arc<Mutex<BoardPushCooldownMap>>,
     shutdown: CancellationToken,
 }
 
@@ -311,10 +326,27 @@ impl M4RelayBridge {
         peer_machines: Vec<String>,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
+        Self::new_with_board_storage_roots(
+            transport,
+            local_machine_id,
+            peer_machines,
+            Vec::new(),
+            shutdown,
+        )
+    }
+
+    pub fn new_with_board_storage_roots(
+        transport: Arc<FallbackRelayTransport>,
+        local_machine_id: String,
+        peer_machines: Vec<String>,
+        board_storage_roots: Vec<PathBuf>,
+        shutdown: CancellationToken,
+    ) -> Arc<Self> {
         Arc::new(Self {
             transport,
             local_machine_id,
             peer_machines,
+            board_storage_roots,
             pending_rpc: Arc::new(Mutex::new(HashMap::new())),
             last_board_push_at: Arc::new(Mutex::new(HashMap::new())),
             shutdown,
@@ -377,10 +409,18 @@ impl M4RelayBridge {
             }
         }));
 
-        // 3) Outbound cross-machine board sync & tombstone pump (3s tick)
+        // 3) Outbound cross-machine board sync, file sync & tombstone pump (3s tick)
         let bridge_brd = Arc::clone(self);
         let engine_brd = Arc::clone(&engine);
         handles.push(tokio::spawn(async move {
+            // Recover any interrupted `sending` file sync / `dispatching` outbox rows from previous boot
+            {
+                let mut store = engine_brd.lock_store();
+                let _ = store.recover_interrupted_board_sync(
+                    Utc::now().timestamp_millis(),
+                    BOARD_FILE_SENDING_LEASE_MS,
+                );
+            }
             loop {
                 tokio::select! {
                     _ = bridge_brd.shutdown.cancelled() => break,
@@ -464,10 +504,12 @@ impl M4RelayBridge {
         }
 
         // 2) Copy inbound temp attachments into M5-owned persistent directory BEFORE ack!
+        let mut materialized_dir: Option<PathBuf> = None;
         if !event.attachments.is_empty() {
             match materialize_inbound_attachments(&engine.state_dir, &event.relay_id, &event.attachments) {
-                Ok(persisted) => {
+                Ok((persisted, dir_path)) => {
                     event.attachments = persisted;
+                    materialized_dir = Some(dir_path);
                 }
                 Err(_) => {
                     // Leave unacknowledged so M4 can retry safely!
@@ -477,11 +519,23 @@ impl M4RelayBridge {
         }
 
         // 3) Persist into CoreStore / answer inbound queries / sync boards / emit webhooks
+        let op_is_board = event.op == "board_delta" || event.op == "board_state_sync";
         let persisted = ingest_relay_inbound_event(engine, event.clone()).await;
 
         // 4) Acknowledge ONLY AFTER durable persistence succeeded
         if persisted {
             let _ = self.transport.acknowledge(&event).await;
+            // Board attachments have already been verified & staged into `<state_dir>/boards/.../files/`;
+            // clean up the transient relay-inbound copy so we do not duplicate 15 MiB files on disk.
+            if op_is_board {
+                if let Some(dir) = materialized_dir {
+                    if let Ok(meta) = fs::symlink_metadata(&dir) {
+                        if !is_symlink_or_reparse(&meta) && meta.file_type().is_dir() {
+                            let _ = fs::remove_dir_all(&dir);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -591,275 +645,7 @@ impl M4RelayBridge {
     }
 
     async fn drain_board_sync_once(&self, engine: &CoreEngine) {
-        let now_ms = Utc::now().timestamp_millis();
-        let now_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-
-        let mut peer_list = self.peer_machines.clone();
-        if let Some(ref bcfg) = engine.boards_config {
-            for peer in &bcfg.peer_machine_ids {
-                if !peer_list.contains(peer) {
-                    peer_list.push(peer.clone());
-                }
-            }
-        }
-
-        // 1) Drain board_remote_outbox items per remote host machine
-        let mut due_outbox = Vec::new();
-        {
-            let store = engine.lock_store();
-            for peer_mid in &peer_list {
-                if peer_mid == &self.local_machine_id {
-                    continue;
-                }
-                if let Ok(mut items) = store.list_due_board_remote_outbox(peer_mid, now_ms, 8) {
-                    due_outbox.append(&mut items);
-                }
-            }
-        }
-        for item in due_outbox {
-            if item.host_machine_id == self.local_machine_id {
-                continue;
-            }
-            let claimed = {
-                let mut store = engine.lock_store();
-                store
-                    .claim_board_remote_outbox(
-                        &item.local_post_id,
-                        &item.host_machine_id,
-                        now_ms,
-                        &now_iso,
-                    )
-                    .ok()
-                    .flatten()
-            };
-            let Some(rec) = claimed else {
-                continue;
-            };
-            // Align with Node `board-sync.mjs:2171-2185` (#verifyClientSourcePrincipal):
-            // `source` MUST be `<host>/<surface>/<conversation_id>` of the post actor (NEVER `core/system/*`!),
-            // and `meta.kind` MUST be `"client_post_submit"`.
-            let actor_source = serde_json::from_str::<Value>(&rec.payload_json)
-                .ok()
-                .and_then(|v| {
-                    let a = v.get("actor").or_else(|| v.get("author"))?;
-                    let host = a.get("host")?.as_str()?;
-                    let surface = a
-                        .get("surface")
-                        .and_then(Value::as_str)
-                        .unwrap_or_else(|| default_surface_for_host(host));
-                    let cid = a.get("conversation_id")?.as_str()?;
-                    if host.is_empty() || cid.is_empty() {
-                        return None;
-                    }
-                    Some(format!("{host}/{surface}/{cid}"))
-                })
-                .unwrap_or_else(|| format!("core/system/{}", self.local_machine_id));
-            let retry_bucket = now_ms / 30_000;
-            let req = RelaySendRequest {
-                target_machine: rec.host_machine_id.clone(),
-                op: "board_delta".to_string(),
-                dedupe_key: format!("brd-out:{}:{}", rec.local_post_id, retry_bucket),
-                source: actor_source,
-                recipients: vec![json!("core/system/dispatcher")],
-                in_reply_to: None,
-                body: rec.payload_json.clone(),
-                meta: json!({
-                    "kind": "client_post_submit",
-                    "board_id": rec.board_id,
-                    "op_kind": rec.op_kind,
-                    "local_post_id": rec.local_post_id,
-                }),
-                attachments: Vec::new(),
-            };
-            // Keep in `Unknown` with 30s retry until peer `board_ack` confirms `Acked` (or permanent rejection),
-            // because `list_due_board_remote_outbox` scans `('pending', 'unknown')`.
-            let (new_status, next_retry) = match self.transport.send(&req, &self.shutdown).await {
-                Ok(_) => (BoardOutboxStatus::Unknown, Some(now_ms + 30_000)),
-                Err(e) if e.known_unsent() => (BoardOutboxStatus::Pending, Some(now_ms + 15_000)),
-                Err(_) => (BoardOutboxStatus::Unknown, Some(now_ms + 30_000)),
-            };
-            let mut store = engine.lock_store();
-            let _ = store.patch_board_outbox_status(
-                &rec.local_post_id,
-                BoardOutboxPatch {
-                    expected_status: BoardOutboxStatus::Dispatching,
-                    expected_updated_at: &rec.updated_at,
-                    status: new_status,
-                    retry_count: Some(rec.retry_count + 1),
-                    next_retry_at: next_retry,
-                    last_error_code: None,
-                    now_iso: &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                },
-            );
-        }
-
-        // 2) Drain board_tombstone_sync items per peer machine (Node wire format: op="board_state_sync", kind="host_deleted_tombstone")
-        let mut due_tombs = Vec::new();
-        {
-            let store = engine.lock_store();
-            for peer_mid in &peer_list {
-                if peer_mid == &self.local_machine_id {
-                    continue;
-                }
-                if let Ok(mut items) = store.list_pending_board_tombstone_syncs(peer_mid, now_ms, 8) {
-                    due_tombs.append(&mut items);
-                }
-            }
-        }
-        for tomb in due_tombs {
-            if tomb.peer_machine_id == self.local_machine_id {
-                continue;
-            }
-            let payload_val = json!({
-                "kind": "host_deleted_tombstone",
-                "tombstones": [{
-                    "board_id": tomb.board_id,
-                    "host_machine_id": tomb.host_machine_id,
-                    "final_state_version": tomb.final_state_version,
-                    "deleted_by_key": tomb.deleted_by_key,
-                    "deleted_at": tomb.deleted_at,
-                }]
-            });
-            let body = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
-            let req = RelaySendRequest {
-                target_machine: tomb.peer_machine_id.clone(),
-                op: "board_state_sync".to_string(),
-                dedupe_key: format!(
-                    "btomb:{}:{}:{}:{}",
-                    tomb.board_id,
-                    tomb.peer_machine_id,
-                    tomb.final_state_version,
-                    now_ms / 30_000
-                ),
-                source: format!("core/system/{}", self.local_machine_id),
-                recipients: vec![json!("core/system/dispatcher")],
-                in_reply_to: None,
-                body,
-                meta: json!({
-                    "kind": "host_deleted_tombstone",
-                    "board_id": tomb.board_id,
-                    "relay_data": payload_val,
-                }),
-                attachments: Vec::new(),
-            };
-            // Never falsely ACK tombstones on send! Back off 30s and wait for peer `board_ack`
-            // (processed in `inbound_relay::ingest_board_ack`) to durably mark tombstone acked.
-            let _ = self.transport.send(&req, &self.shutdown).await;
-            let mut store = engine.lock_store();
-            let _ = store.backoff_board_tombstone_sync(
-                &tomb.board_id,
-                &tomb.peer_machine_id,
-                now_ms + 30_000,
-            );
-        }
-
-        // 3) Host-side active board delta & dissolved push to peers (aligned with Node board-sync.mjs)
-        let host_pushes: Vec<(String, RelaySendRequest, String, i64, i64, i64)> = {
-            let store = engine.lock_store();
-            let mut out = Vec::new();
-            let all_boards = store
-                .list_host_boards(&self.local_machine_id, 64)
-                .unwrap_or_default();
-            for board in all_boards {
-                if board.host_machine_id != self.local_machine_id {
-                    continue;
-                }
-                let members = store.list_board_members(&board.board_id, true).unwrap_or_default();
-                for peer_mid in &peer_list {
-                    if peer_mid == &self.local_machine_id {
-                        continue;
-                    }
-                    let has_peer_member = members.iter().any(|m| m.identity.machine_id == *peer_mid);
-                    if !has_peer_member {
-                        continue;
-                    }
-                    let sync_state = store
-                        .get_board_sync_state(&board.board_id, peer_mid)
-                        .ok()
-                        .flatten();
-                    let acked_seq = sync_state.as_ref().map(|s| s.last_acked_seq).unwrap_or(0);
-                    let acked_state = sync_state.as_ref().map(|s| s.last_acked_state_version).unwrap_or(0);
-                    let acked_meta = sync_state.as_ref().map(|s| s.last_acked_meta_version).unwrap_or(0);
-                    let new_posts = store
-                        .read_board_posts(&board.board_id, acked_seq, 20, None)
-                        .unwrap_or_default();
-                    let need_state = board.state_version > acked_state || board.meta_version > acked_meta;
-                    if new_posts.is_empty() && !need_state {
-                        continue;
-                    }
-                    let max_seq = new_posts.last().map(|p| p.seq).unwrap_or(acked_seq);
-                    let board_summary = json!({
-                        "board_id": board.board_id,
-                        "host_machine_id": board.host_machine_id,
-                        "title": board.title,
-                        "status": board.status,
-                        "state_version": board.state_version,
-                        "meta_version": board.meta_version,
-                        "archive_version": board.archive_version,
-                        "archive_reason": board.archive_reason,
-                        "settings": board.settings,
-                        "creator_key": board.creator_key,
-                        "created_at": board.created_at,
-                        "last_active_at": board.last_active_at,
-                        "archived_at": board.archived_at,
-                        "dissolved_by_key": board.dissolved_by_key,
-                        "members": members,
-                        "posts": new_posts,
-                    });
-                    let payload_val = json!({
-                        "kind": "host_push_batch",
-                        "boards": [board_summary],
-                    });
-                    let body = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
-                    let req = RelaySendRequest {
-                        target_machine: peer_mid.clone(),
-                        op: "board_delta".to_string(),
-                        dedupe_key: format!(
-                            "bpush:{}:{}:{}:{}:{}:{}",
-                            board.board_id,
-                            peer_mid,
-                            max_seq,
-                            board.state_version,
-                            board.meta_version,
-                            now_ms / 30_000
-                        ),
-                        source: format!("core/system/{}", self.local_machine_id),
-                        recipients: vec![json!("core/system/dispatcher")],
-                        in_reply_to: None,
-                        body,
-                        meta: json!({
-                            "kind": "host_push_batch",
-                            "board_id": board.board_id,
-                            "relay_data": payload_val,
-                        }),
-                        attachments: Vec::new(),
-                    };
-                    out.push((peer_mid.clone(), req, board.board_id.clone(), max_seq, board.state_version, board.meta_version));
-                    if out.len() >= 8 {
-                        break;
-                    }
-                }
-            }
-            out
-        };
-        for (peer_mid, req, board_id, _max_seq, _st_ver, _meta_ver) in host_pushes {
-            let key = (board_id.clone(), peer_mid.clone());
-            let in_cooldown = self
-                .last_board_push_at
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&key).copied())
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(30));
-            if in_cooldown {
-                continue;
-            }
-            // Do NOT advance board_sync_state prematurely on send; wait for remote `board_ack`!
-            if self.transport.send(&req, &self.shutdown).await.is_ok() {
-                if let Ok(mut m) = self.last_board_push_at.lock() {
-                    m.insert(key, std::time::Instant::now());
-                }
-            }
-        }
+        run_board_sync_pass(engine, self, &self.peer_machines, &self.last_board_push_at).await;
     }
 
     async fn rpc_query(
@@ -907,14 +693,1162 @@ impl M4RelayBridge {
     }
 }
 
+fn compute_file_retry_backoff_ms(retry_count: i64) -> i64 {
+    let shift = retry_count.saturating_sub(1).clamp(0, 4) as u32;
+    15_000i64.saturating_mul(1i64 << shift).min(300_000)
+}
+
+fn is_permanent_board_file_error(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_lowercase().as_str(),
+        "board_file_hash_conflict"
+            | "board_file_too_large"
+            | "board_quota_exceeded"
+            | "invalid_input"
+            | "invalid_attachment"
+            | "source_file_missing"
+            | "host_authority_mismatch"
+            | "relay_bundle_too_large"
+            | "relay_bundle_entry_too_large"
+            | "relay_file_route_denied"
+            | "relay_attachment_path_not_allowed"
+    )
+}
+
+fn is_path_inside_roots(candidate: &Path, roots: &[PathBuf]) -> bool {
+    let canon_cand = fs::canonicalize(candidate).ok();
+    let cand_norm = candidate.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    for root in roots {
+        if let (Some(ref cc), Ok(cr)) = (&canon_cand, fs::canonicalize(root)) {
+            if cc.starts_with(&cr) {
+                return true;
+            }
+        }
+        let root_norm = root.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let root_trim = root_norm.trim_end_matches('\\');
+        if candidate.starts_with(root)
+            || cand_norm == root_trim
+            || cand_norm.starts_with(&format!("{root_trim}\\"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Filter & canonicalize attachment roots so both `CloudRelayTransport` and `FallbackRelayTransport`
+/// receive identical, strictly verified non-symlink/non-reparse existing absolute directories (P0-C).
+fn sanitize_existing_attachment_roots(raw: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in raw {
+        if !p.is_absolute() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(p) else {
+            continue;
+        };
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+struct PreparedBoardFileSend {
+    board_id: String,
+    seq: i64,
+    file_id: String,
+    safe_name: String,
+    bytes: i64,
+    sha256: String,
+    attachment_name: String,
+    file_path: PathBuf,
+    queue_status: BoardFileSyncStatus,
+    queue_retry_count: i64,
+}
+
+fn resolve_outbox_attachment_path(
+    state_dir: &Path,
+    board_id: &str,
+    local_post_id: &str,
+    file_val: &Value,
+) -> Option<PathBuf> {
+    if let Some(outbox_dir) = board_outbox_dir(state_dir, local_post_id) {
+        if let (Ok(dir_meta), Ok(canon_outbox)) = (
+            fs::symlink_metadata(&outbox_dir),
+            fs::canonicalize(&outbox_dir),
+        ) {
+            if !is_symlink_or_reparse(&dir_meta) && dir_meta.file_type().is_dir() {
+                for key in ["outbox_path", "local_path"] {
+                    if let Some(raw) = file_val.get(key).and_then(Value::as_str) {
+                        let cand = PathBuf::from(raw);
+                        if let (Ok(meta), Ok(canon_cand)) =
+                            (fs::symlink_metadata(&cand), fs::canonicalize(&cand))
+                        {
+                            if !is_symlink_or_reparse(&meta)
+                                && meta.file_type().is_file()
+                                && canon_cand.starts_with(&canon_outbox)
+                                && canon_cand != canon_outbox
+                            {
+                                return Some(canon_cand);
+                            }
+                        }
+                    }
+                }
+                if let (Some(fid), Some(sname)) = (
+                    file_val
+                        .get("file_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| is_safe_board_file_id(s)),
+                    file_val.get("safe_name").and_then(Value::as_str),
+                ) {
+                    let stored = format!("{fid}_{}", sanitize_board_file_name(sname));
+                    let cand = outbox_dir.join(stored);
+                    if let (Ok(meta), Ok(canon_cand)) =
+                        (fs::symlink_metadata(&cand), fs::canonicalize(&cand))
+                    {
+                        if !is_symlink_or_reparse(&meta)
+                            && meta.file_type().is_file()
+                            && canon_cand.starts_with(&canon_outbox)
+                            && canon_cand != canon_outbox
+                        {
+                            return Some(canon_cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(bf) = serde_json::from_value::<BoardPostFile>(file_val.clone()) {
+        return resolve_board_file_disk_path(state_dir, board_id, &bf, false);
+    }
+    None
+}
+
+fn pack_board_files_within_budget(
+    items: Vec<PreparedBoardFileSend>,
+) -> (Vec<PreparedBoardFileSend>, Vec<PreparedBoardFileSend>) {
+    let mut packed = Vec::new();
+    let mut remaining = Vec::new();
+    let mut total_bytes = 0u64;
+    for item in items {
+        let sz = item.bytes.max(0) as u64;
+        if packed.len() < BOARD_FILE_BUNDLE_MAX_COUNT
+            && (packed.is_empty() || total_bytes.saturating_add(sz) <= BOARD_FILE_BUNDLE_MAX_BYTES)
+        {
+            total_bytes = total_bytes.saturating_add(sz);
+            packed.push(item);
+        } else {
+            remaining.push(item);
+        }
+    }
+    (packed, remaining)
+}
+
+fn mark_board_files_sending(
+    engine: &CoreEngine,
+    files: &[PreparedBoardFileSend],
+    peer_mid: &str,
+    now_ms: i64,
+    now_iso: &str,
+) {
+    let mut store = engine.lock_store();
+    for f in files {
+        let _ = store.patch_board_file_sync_status(
+            &f.board_id,
+            &f.file_id,
+            peer_mid,
+            BoardFileSyncPatch {
+                expected_status: f.queue_status,
+                status: BoardFileSyncStatus::Sending,
+                retry_count: None,
+                next_retry_at: Some(now_ms + BOARD_FILE_SENDING_LEASE_MS),
+                last_error: None,
+                now_iso,
+            },
+        );
+    }
+}
+
+fn mark_board_files_backoff_after_send_error(
+    engine: &CoreEngine,
+    files: &[PreparedBoardFileSend],
+    peer_mid: &str,
+    err_code: &str,
+    now_ms: i64,
+    now_iso: &str,
+) {
+    let mut store = engine.lock_store();
+    for f in files {
+        let next_retry = f.queue_retry_count.saturating_add(1);
+        let permanent =
+            is_permanent_board_file_error(err_code) || next_retry > BOARD_FILE_MAX_RETRIES;
+        let (target_status, next_at) = if permanent {
+            (BoardFileSyncStatus::Failed, 0)
+        } else {
+            (
+                BoardFileSyncStatus::Pending,
+                now_ms + compute_file_retry_backoff_ms(next_retry),
+            )
+        };
+        let _ = store.patch_board_file_sync_status(
+            &f.board_id,
+            &f.file_id,
+            peer_mid,
+            BoardFileSyncPatch {
+                expected_status: BoardFileSyncStatus::Sending,
+                status: target_status,
+                retry_count: Some(next_retry),
+                next_retry_at: Some(next_at),
+                last_error: Some(Some(err_code)),
+                now_iso,
+            },
+        );
+    }
+}
+
+/// Shared board sync pass used by both production `M4RelayBridge` and cross-machine E2E tests:
+/// 1) Client remote outbox (`client_post_submit`, WITH real staged attachments)
+/// 2) Host deleted tombstones (`host_deleted_tombstone`)
+/// 3) Host active board delta push (`host_push_batch`, attaching due files with instant text-only degrade on bundle error)
+/// 4) Standalone `board_file_sync_queue` drain (`host_push_batch` + `file_sync_only: true`)
+pub async fn run_board_sync_pass(
+    engine: &CoreEngine,
+    bridge: &dyn RelayBridge,
+    peer_machines: &[String],
+    last_board_push_at: &Mutex<BoardPushCooldownMap>,
+) {
+    let now_ms = Utc::now().timestamp_millis();
+    let now_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let local_machine_id = &engine.local_machine_id;
+
+    let mut peer_list = peer_machines.to_vec();
+    if let Some(ref bcfg) = engine.boards_config {
+        for peer in &bcfg.peer_machine_ids {
+            if !peer_list.contains(peer) {
+                peer_list.push(peer.clone());
+            }
+        }
+    }
+
+    // 1) Drain board_remote_outbox items per remote host machine (including client-submitted attachments!)
+    let mut due_outbox = Vec::new();
+    {
+        let store = engine.lock_store();
+        for peer_mid in &peer_list {
+            if peer_mid == local_machine_id {
+                continue;
+            }
+            if let Ok(mut items) = store.list_due_board_remote_outbox(peer_mid, now_ms, 8) {
+                due_outbox.append(&mut items);
+            }
+        }
+    }
+    for item in due_outbox {
+        if item.host_machine_id == *local_machine_id {
+            continue;
+        }
+        let claimed = {
+            let mut store = engine.lock_store();
+            store
+                .claim_board_remote_outbox(
+                    &item.local_post_id,
+                    &item.host_machine_id,
+                    now_ms,
+                    &now_iso,
+                )
+                .ok()
+                .flatten()
+        };
+        let Some(rec) = claimed else {
+            continue;
+        };
+
+        let mut parsed_payload = serde_json::from_str::<Value>(&rec.payload_json).ok();
+        // Align with Node `board-sync.mjs:1886-1895, 2171-2185`:
+        // Verify local actor matches `local_machine_id` and `rec.author_key` BEFORE claiming `source_identity_verified: true`!
+        let verified_actor_source = parsed_payload
+            .as_ref()
+            .and_then(|v| v.get("actor").or_else(|| v.get("author")))
+            .and_then(|v| serde_json::from_value::<BoardIdentity>(v.clone()).ok())
+            .filter(|a| {
+                a.machine_id == *local_machine_id
+                    && !a.host.is_empty()
+                    && !a.conversation_id.is_empty()
+                    && a.key().ok().as_deref() == Some(rec.author_key.as_str())
+            })
+            .map(|a| {
+                let surf = if a.surface.is_empty() {
+                    default_surface_for_host(&a.host).to_string()
+                } else {
+                    a.surface
+                };
+                format!("{}/{}/{}", a.host, surf, a.conversation_id)
+            });
+        let Some(actor_source) = verified_actor_source else {
+            {
+                let mut store = engine.lock_store();
+                let _ = store.patch_board_outbox_status(
+                    &rec.local_post_id,
+                    BoardOutboxPatch {
+                        expected_status: BoardOutboxStatus::Dispatching,
+                        expected_updated_at: &rec.updated_at,
+                        status: BoardOutboxStatus::DeadLetter,
+                        retry_count: Some(rec.retry_count + 1),
+                        next_retry_at: Some(0),
+                        last_error_code: Some(Some("invalid_source_identity")),
+                        now_iso: &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                    },
+                );
+            }
+            cleanup_board_outbox_dir(&engine.state_dir, &rec.local_post_id);
+            continue;
+        };
+
+        // Prepare real attachments for `client_post_submit` and strip host-local absolute paths from wire JSON
+        let mut outbox_attachments: Vec<RelayAttachmentRef> = Vec::new();
+        let mut outbox_att_error: Option<&'static str> = None;
+        if let Some(ref mut payload_val) = parsed_payload {
+            if let Some(obj) = payload_val.as_object_mut() {
+                if !obj.contains_key("created_at") {
+                    obj.insert("created_at".to_string(), json!(rec.created_at));
+                }
+            }
+            if let Some(files_arr) = payload_val.get_mut("files").and_then(Value::as_array_mut) {
+                if files_arr.len() > BOARD_FILE_BUNDLE_MAX_COUNT {
+                    outbox_att_error = Some("relay_bundle_too_large");
+                } else {
+                    let mut total_bytes = 0u64;
+                    for f in files_arr.iter_mut() {
+                        let Some(fid) = f
+                            .get("file_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| is_safe_board_file_id(s))
+                            .map(str::to_string)
+                        else {
+                            outbox_att_error = Some("invalid_input");
+                            break;
+                        };
+                        let Some(disk_path) = resolve_outbox_attachment_path(
+                            &engine.state_dir,
+                            &rec.board_id,
+                            &rec.local_post_id,
+                            f,
+                        ) else {
+                            outbox_att_error = Some("source_file_missing");
+                            break;
+                        };
+                        let Ok(meta) = fs::symlink_metadata(&disk_path) else {
+                            outbox_att_error = Some("source_file_missing");
+                            break;
+                        };
+                        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                            outbox_att_error = Some("invalid_input");
+                            break;
+                        }
+                        let sz = meta.len();
+                        if sz as usize > MAX_BOARD_FILE_BYTES
+                            || total_bytes.saturating_add(sz) > BOARD_FILE_BUNDLE_MAX_BYTES
+                        {
+                            outbox_att_error = Some("relay_bundle_too_large");
+                            break;
+                        }
+                        total_bytes = total_bytes.saturating_add(sz);
+                        outbox_attachments.push(RelayAttachmentRef {
+                            file_path: disk_path,
+                            original_name: make_board_attachment_name(&rec.board_id, &fid),
+                        });
+                        if let Some(obj) = f.as_object_mut() {
+                            obj.remove("local_path");
+                            obj.remove("outbox_path");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err_code) = outbox_att_error {
+            {
+                let mut store = engine.lock_store();
+                let _ = store.patch_board_outbox_status(
+                    &rec.local_post_id,
+                    BoardOutboxPatch {
+                        expected_status: BoardOutboxStatus::Dispatching,
+                        expected_updated_at: &rec.updated_at,
+                        status: BoardOutboxStatus::DeadLetter,
+                        retry_count: Some(rec.retry_count + 1),
+                        next_retry_at: Some(0),
+                        last_error_code: Some(Some(err_code)),
+                        now_iso: &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                    },
+                );
+            }
+            cleanup_board_outbox_dir(&engine.state_dir, &rec.local_post_id);
+            continue;
+        }
+
+        let wire_body = parsed_payload
+            .as_ref()
+            .and_then(|v| serde_json::to_string(v).ok())
+            .unwrap_or_else(|| rec.payload_json.clone());
+        let retry_bucket = now_ms / 15_000;
+        let req = RelaySendRequest {
+            target_machine: rec.host_machine_id.clone(),
+            op: "board_delta".to_string(),
+            dedupe_key: format!("brd-out:{}:r{}:{}", rec.local_post_id, rec.retry_count, retry_bucket),
+            source: actor_source,
+            recipients: vec![json!("core/system/dispatcher")],
+            in_reply_to: None,
+            body: wire_body,
+            meta: json!({
+                "kind": "client_post_submit",
+                "board_id": rec.board_id,
+                "op_kind": rec.op_kind,
+                "local_post_id": rec.local_post_id,
+                "source_identity_verified": true,
+            }),
+            attachments: outbox_attachments,
+        };
+        let (new_status, next_retry, err_code_opt, dead_cleanup) = match bridge.send_frame(req).await {
+            Ok(_) => (BoardOutboxStatus::Unknown, Some(now_ms + 30_000), None, false),
+            Err(e) if e.known_unsent && is_permanent_board_file_error(&e.code) => {
+                (BoardOutboxStatus::DeadLetter, Some(0), Some(e.code), true)
+            }
+            Err(e) if e.known_unsent => (BoardOutboxStatus::Pending, Some(now_ms + 15_000), Some(e.code), false),
+            Err(e) => (BoardOutboxStatus::Unknown, Some(now_ms + 30_000), Some(e.code), false),
+        };
+        {
+            let mut store = engine.lock_store();
+            let _ = store.patch_board_outbox_status(
+                &rec.local_post_id,
+                BoardOutboxPatch {
+                    expected_status: BoardOutboxStatus::Dispatching,
+                    expected_updated_at: &rec.updated_at,
+                    status: new_status,
+                    retry_count: Some(rec.retry_count + 1),
+                    next_retry_at: next_retry,
+                    last_error_code: err_code_opt.as_deref().map(Some),
+                    now_iso: &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                },
+            );
+        }
+        if dead_cleanup {
+            cleanup_board_outbox_dir(&engine.state_dir, &rec.local_post_id);
+        }
+    }
+
+    // 2) Drain board_tombstone_sync items per peer machine
+    let mut due_tombs = Vec::new();
+    {
+        let store = engine.lock_store();
+        for peer_mid in &peer_list {
+            if peer_mid == local_machine_id {
+                continue;
+            }
+            if let Ok(mut items) = store.list_pending_board_tombstone_syncs(peer_mid, now_ms, 8) {
+                due_tombs.append(&mut items);
+            }
+        }
+    }
+    for tomb in due_tombs {
+        if tomb.peer_machine_id == *local_machine_id {
+            continue;
+        }
+        let payload_val = json!({
+            "kind": "host_deleted_tombstone",
+            "tombstones": [{
+                "board_id": tomb.board_id,
+                "host_machine_id": tomb.host_machine_id,
+                "final_state_version": tomb.final_state_version,
+                "deleted_by_key": tomb.deleted_by_key,
+                "deleted_at": tomb.deleted_at,
+            }]
+        });
+        let body = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
+        let req = RelaySendRequest {
+            target_machine: tomb.peer_machine_id.clone(),
+            op: "board_state_sync".to_string(),
+            dedupe_key: format!(
+                "btomb:{}:{}:{}:{}",
+                tomb.board_id,
+                tomb.peer_machine_id,
+                tomb.final_state_version,
+                now_ms / 30_000
+            ),
+            source: format!("core/system/{local_machine_id}"),
+            recipients: vec![json!("core/system/dispatcher")],
+            in_reply_to: None,
+            body,
+            meta: json!({
+                "kind": "host_deleted_tombstone",
+                "board_id": tomb.board_id,
+            }),
+            attachments: Vec::new(),
+        };
+        let _ = bridge.send_frame(req).await;
+        let mut store = engine.lock_store();
+        let _ = store.backoff_board_tombstone_sync(
+            &tomb.board_id,
+            &tomb.peer_machine_id,
+            now_ms + 30_000,
+        );
+    }
+
+    // 3) Host-side active board delta & dissolved push to peers (attaching due files within budget;
+    //    on bundle error, degrade immediately to text-only so posts never stall behind file failures!)
+    struct HostPushPlan {
+        peer_mid: String,
+        board_id: String,
+        max_seq: i64,
+        state_version: i64,
+        meta_version: i64,
+        base_payload: Value,
+        attached_files: Vec<PreparedBoardFileSend>,
+    }
+
+    let mut sent_file_keys: HashSet<(String, String, String)> = HashSet::new();
+    let host_pushes: Vec<HostPushPlan> = {
+        let mut store = engine.lock_store();
+        let mut out = Vec::new();
+        // Pre-fetch due board file sync items once per peer and bucket by board_id (avoids O(boards*peers) queries & single-board starvation!)
+        let mut due_by_peer_board: HashMap<String, HashMap<String, Vec<crate::serve::store::BoardFileSyncItem>>> =
+            HashMap::new();
+        for peer_mid in &peer_list {
+            if peer_mid == local_machine_id {
+                continue;
+            }
+            let due_items = store
+                .list_due_board_file_sync_items(peer_mid, now_ms, 128)
+                .unwrap_or_default();
+            let by_board = due_by_peer_board.entry(peer_mid.clone()).or_default();
+            for item in due_items {
+                by_board.entry(item.board_id.clone()).or_default().push(item);
+            }
+        }
+        let all_boards = store
+            .list_host_boards(local_machine_id, 64)
+            .unwrap_or_default();
+        'boards_loop: for board in all_boards {
+            if board.host_machine_id != *local_machine_id {
+                continue;
+            }
+            let archived = board.status == BoardStatus::Archived;
+            let members = store.list_board_members(&board.board_id, true).unwrap_or_default();
+            for peer_mid in &peer_list {
+                if peer_mid == local_machine_id {
+                    continue;
+                }
+                let has_peer_member = members.iter().any(|m| m.identity.machine_id == *peer_mid);
+                if !has_peer_member {
+                    continue;
+                }
+                let sync_state = store
+                    .get_board_sync_state(&board.board_id, peer_mid)
+                    .ok()
+                    .flatten();
+                let acked_seq = sync_state.as_ref().map(|s| s.last_acked_seq).unwrap_or(0);
+                let acked_state = sync_state.as_ref().map(|s| s.last_acked_state_version).unwrap_or(0);
+                let acked_meta = sync_state.as_ref().map(|s| s.last_acked_meta_version).unwrap_or(0);
+                let new_posts = store
+                    .read_board_posts(&board.board_id, acked_seq, 20, None)
+                    .unwrap_or_default();
+                let need_state = board.state_version > acked_state || board.meta_version > acked_meta;
+                if new_posts.is_empty() && !need_state {
+                    continue;
+                }
+                let max_seq = new_posts.last().map(|p| p.seq).unwrap_or(acked_seq);
+
+                // Respect 30s cooldown ONLY when re-sending the exact same (max_seq, state_ver, meta_ver)
+                let key = (board.board_id.clone(), peer_mid.clone());
+                let in_cooldown = last_board_push_at
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&key).copied())
+                    .is_some_and(|(prev_seq, prev_st, prev_mv, t)| {
+                        prev_seq == max_seq
+                            && prev_st == board.state_version
+                            && prev_mv == board.meta_version
+                            && t.elapsed() < Duration::from_secs(30)
+                    });
+                if in_cooldown {
+                    continue;
+                }
+
+                // Collect files for this board/peer that are due in `board_file_sync_queue`
+                // OR belong to `new_posts` and target `peer_mid` (persistently enqueued for post-before-invite!).
+                let mut candidates: Vec<PreparedBoardFileSend> = Vec::new();
+                let mut seen_fids: HashSet<String> = HashSet::new();
+
+                let due_for_board = due_by_peer_board
+                    .get(peer_mid)
+                    .and_then(|m| m.get(&board.board_id))
+                    .cloned()
+                    .unwrap_or_default();
+                for qitem in due_for_board {
+                    if !seen_fids.insert(qitem.file_id.clone()) {
+                        continue;
+                    }
+                    let post_opt = store
+                        .get_board_post(&qitem.board_id, qitem.seq)
+                        .ok()
+                        .flatten()
+                        .or_else(|| store.get_board_post_by_file_id(&qitem.board_id, &qitem.file_id).ok().flatten());
+                    let file_opt = post_opt
+                        .as_ref()
+                        .and_then(|p| p.files.iter().find(|f| f.file_id == qitem.file_id).cloned());
+                    let Some(bf) = file_opt else {
+                        let _ = store.patch_board_file_sync_status(
+                            &qitem.board_id,
+                            &qitem.file_id,
+                            peer_mid,
+                            BoardFileSyncPatch {
+                                expected_status: qitem.status,
+                                status: BoardFileSyncStatus::Failed,
+                                retry_count: Some(qitem.retry_count + 1),
+                                next_retry_at: Some(0),
+                                last_error: Some(Some("source_file_missing")),
+                                now_iso: &now_iso,
+                            },
+                        );
+                        continue;
+                    };
+                    let Some(disk_path) =
+                        resolve_board_file_disk_path(&engine.state_dir, &board.board_id, &bf, archived)
+                    else {
+                        let _ = store.patch_board_file_sync_status(
+                            &qitem.board_id,
+                            &qitem.file_id,
+                            peer_mid,
+                            BoardFileSyncPatch {
+                                expected_status: qitem.status,
+                                status: BoardFileSyncStatus::Failed,
+                                retry_count: Some(qitem.retry_count + 1),
+                                next_retry_at: Some(0),
+                                last_error: Some(Some("source_file_missing")),
+                                now_iso: &now_iso,
+                            },
+                        );
+                        continue;
+                    };
+                    let Ok(disk_meta) = fs::symlink_metadata(&disk_path) else {
+                        let _ = store.patch_board_file_sync_status(
+                            &qitem.board_id,
+                            &qitem.file_id,
+                            peer_mid,
+                            BoardFileSyncPatch {
+                                expected_status: qitem.status,
+                                status: BoardFileSyncStatus::Failed,
+                                retry_count: Some(qitem.retry_count + 1),
+                                next_retry_at: Some(0),
+                                last_error: Some(Some("source_file_missing")),
+                                now_iso: &now_iso,
+                            },
+                        );
+                        continue;
+                    };
+                    let disk_bytes = disk_meta.len();
+                    if disk_bytes as usize > MAX_BOARD_FILE_BYTES {
+                        let _ = store.patch_board_file_sync_status(
+                            &qitem.board_id,
+                            &qitem.file_id,
+                            peer_mid,
+                            BoardFileSyncPatch {
+                                expected_status: qitem.status,
+                                status: BoardFileSyncStatus::Failed,
+                                retry_count: Some(qitem.retry_count + 1),
+                                next_retry_at: Some(0),
+                                last_error: Some(Some("board_file_too_large")),
+                                now_iso: &now_iso,
+                            },
+                        );
+                        continue;
+                    }
+                    candidates.push(PreparedBoardFileSend {
+                        board_id: board.board_id.clone(),
+                        seq: post_opt.as_ref().map(|p| p.seq).unwrap_or(qitem.seq),
+                        file_id: bf.file_id.clone(),
+                        safe_name: bf.safe_name.clone(),
+                        bytes: disk_bytes as i64,
+                        sha256: bf.sha256.clone(),
+                        attachment_name: make_board_attachment_name(&board.board_id, &bf.file_id),
+                        file_path: disk_path,
+                        queue_status: qitem.status,
+                        queue_retry_count: qitem.retry_count,
+                    });
+                }
+
+                for post in &new_posts {
+                    for bf in &post.files {
+                        if !is_machine_targeted_for_file(&bf.sync_machines, peer_mid) {
+                            continue;
+                        }
+                        if !seen_fids.insert(bf.file_id.clone()) {
+                            continue;
+                        }
+                        // Skip if already tracked in queue (e.g. Acked, Failed, or currently backed off)
+                        if store
+                            .get_board_file_sync_item(&board.board_id, &bf.file_id, peer_mid)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            continue;
+                        }
+                        if let Some(disk_path) =
+                            resolve_board_file_disk_path(&engine.state_dir, &board.board_id, bf, archived)
+                        {
+                            let Ok(disk_meta) = fs::symlink_metadata(&disk_path) else {
+                                continue;
+                            };
+                            let disk_bytes = disk_meta.len();
+                            if disk_bytes as usize > MAX_BOARD_FILE_BYTES {
+                                continue;
+                            }
+                            // Durably enqueue post-before-invite file so degrade/backoff/file_sync_only always tracks it!
+                            if store
+                                .enqueue_board_file_sync_item(
+                                    &board.board_id,
+                                    &bf.file_id,
+                                    peer_mid,
+                                    post.seq,
+                                    &now_iso,
+                                )
+                                .is_ok()
+                            {
+                                candidates.push(PreparedBoardFileSend {
+                                    board_id: board.board_id.clone(),
+                                    seq: post.seq,
+                                    file_id: bf.file_id.clone(),
+                                    safe_name: bf.safe_name.clone(),
+                                    bytes: disk_bytes as i64,
+                                    sha256: bf.sha256.clone(),
+                                    attachment_name: make_board_attachment_name(&board.board_id, &bf.file_id),
+                                    file_path: disk_path,
+                                    queue_status: BoardFileSyncStatus::Pending,
+                                    queue_retry_count: 0,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                let (attached_files, _overflow) = pack_board_files_within_budget(candidates);
+
+                let board_summary = json!({
+                    "board_id": board.board_id,
+                    "host_machine_id": board.host_machine_id,
+                    "title": board.title,
+                    "status": board.status,
+                    "state_version": board.state_version,
+                    "meta_version": board.meta_version,
+                    "archive_version": board.archive_version,
+                    "archive_reason": board.archive_reason,
+                    "settings": board.settings,
+                    "creator_key": board.creator_key,
+                    "created_at": board.created_at,
+                    "last_active_at": board.last_active_at,
+                    "archived_at": board.archived_at,
+                    "dissolved_by_key": board.dissolved_by_key,
+                    "members_included": true,
+                    "members": members,
+                    "posts": new_posts,
+                });
+                let base_payload = json!({
+                    "kind": "host_push_batch",
+                    "boards": [board_summary],
+                });
+
+                out.push(HostPushPlan {
+                    peer_mid: peer_mid.clone(),
+                    board_id: board.board_id.clone(),
+                    max_seq,
+                    state_version: board.state_version,
+                    meta_version: board.meta_version,
+                    base_payload,
+                    attached_files,
+                });
+                if out.len() >= 8 {
+                    break 'boards_loop;
+                }
+            }
+        }
+        out
+    };
+
+    for plan in host_pushes {
+        let mut payload_val = plan.base_payload.clone();
+        let mut attachments = Vec::with_capacity(plan.attached_files.len());
+        let mut file_dedupe_tag = String::new();
+        if !plan.attached_files.is_empty() {
+            let mut seed = String::new();
+            let manifest: Vec<Value> = plan
+                .attached_files
+                .iter()
+                .map(|f| {
+                    seed.push_str(&f.file_id);
+                    seed.push(':');
+                    seed.push_str(&f.queue_retry_count.to_string());
+                    seed.push(';');
+                    json!({
+                        "board_id": f.board_id,
+                        "seq": f.seq,
+                        "file_id": f.file_id,
+                        "safe_name": f.safe_name,
+                        "bytes": f.bytes,
+                        "sha256": f.sha256,
+                        "attachment_name": f.attachment_name,
+                    })
+                })
+                .collect();
+            file_dedupe_tag = format!(":f{}", &sha256_hex(seed.as_bytes())[..12]);
+            payload_val["file_manifest"] = Value::Array(manifest);
+            for f in &plan.attached_files {
+                attachments.push(RelayAttachmentRef {
+                    file_path: f.file_path.clone(),
+                    original_name: f.attachment_name.clone(),
+                });
+            }
+            mark_board_files_sending(engine, &plan.attached_files, &plan.peer_mid, now_ms, &now_iso);
+        }
+
+        let body = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
+        let dedupe_base = format!(
+            "bpush:{}:{}:{}:{}:{}:{}{}",
+            plan.board_id,
+            plan.peer_mid,
+            plan.max_seq,
+            plan.state_version,
+            plan.meta_version,
+            now_ms / 15_000,
+            file_dedupe_tag
+        );
+        let req = RelaySendRequest {
+            target_machine: plan.peer_mid.clone(),
+            op: "board_delta".to_string(),
+            dedupe_key: dedupe_base.clone(),
+            source: format!("core/system/{local_machine_id}"),
+            recipients: vec![json!("core/system/dispatcher")],
+            in_reply_to: None,
+            body,
+            meta: json!({
+                "kind": "host_push_batch",
+                "board_id": plan.board_id,
+            }),
+            attachments,
+        };
+
+        match bridge.send_frame(req).await {
+            Ok(_) => {
+                for f in &plan.attached_files {
+                    sent_file_keys.insert((f.board_id.clone(), f.file_id.clone(), plan.peer_mid.clone()));
+                }
+                if let Ok(mut m) = last_board_push_at.lock() {
+                    m.insert(
+                        (plan.board_id.clone(), plan.peer_mid.clone()),
+                        (plan.max_seq, plan.state_version, plan.meta_version, std::time::Instant::now()),
+                    );
+                }
+            }
+            Err(err) => {
+                if !plan.attached_files.is_empty() {
+                    mark_board_files_backoff_after_send_error(
+                        engine,
+                        &plan.attached_files,
+                        &plan.peer_mid,
+                        &err.code,
+                        now_ms,
+                        &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                    );
+                    // Decouple & degrade immediately to text-only so posts are never blocked by attachment transport failure!
+                    let text_body = serde_json::to_string(&plan.base_payload).unwrap_or_else(|_| "{}".to_string());
+                    let text_req = RelaySendRequest {
+                        target_machine: plan.peer_mid.clone(),
+                        op: "board_delta".to_string(),
+                        dedupe_key: format!("{dedupe_base}:txt"),
+                        source: format!("core/system/{local_machine_id}"),
+                        recipients: vec![json!("core/system/dispatcher")],
+                        in_reply_to: None,
+                        body: text_body,
+                        meta: json!({
+                            "kind": "host_push_batch",
+                            "board_id": plan.board_id,
+                            "degraded_text_only": true,
+                        }),
+                        attachments: Vec::new(),
+                    };
+                    if bridge.send_frame(text_req).await.is_ok() {
+                        if let Ok(mut m) = last_board_push_at.lock() {
+                            m.insert(
+                                (plan.board_id.clone(), plan.peer_mid.clone()),
+                                (plan.max_seq, plan.state_version, plan.meta_version, std::time::Instant::now()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4) Drain remaining due `board_file_sync_queue` items via standalone `file_sync_only` frames
+    for peer_mid in &peer_list {
+        if peer_mid == local_machine_id {
+            continue;
+        }
+        let prepared_files: Vec<PreparedBoardFileSend> = {
+            let mut store = engine.lock_store();
+            let due_items = store
+                .list_due_board_file_sync_items(peer_mid, now_ms, 32)
+                .unwrap_or_default();
+            let mut out = Vec::new();
+            for qitem in due_items {
+                if sent_file_keys.contains(&(qitem.board_id.clone(), qitem.file_id.clone(), peer_mid.clone())) {
+                    continue;
+                }
+                let board_opt = store.get_board(&qitem.board_id).ok().flatten();
+                let Some(board) = board_opt else {
+                    let _ = store.patch_board_file_sync_status(
+                        &qitem.board_id,
+                        &qitem.file_id,
+                        peer_mid,
+                        BoardFileSyncPatch {
+                            expected_status: qitem.status,
+                            status: BoardFileSyncStatus::Failed,
+                            retry_count: Some(qitem.retry_count + 1),
+                            next_retry_at: Some(0),
+                            last_error: Some(Some("board_not_found")),
+                            now_iso: &now_iso,
+                        },
+                    );
+                    continue;
+                };
+                if board.host_machine_id != *local_machine_id {
+                    continue;
+                }
+                // Check peer still has at least one active member on this board (avoids retrying for unsubscribed peers!)
+                let peer_still_member = store
+                    .list_board_members(&qitem.board_id, true)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|m| m.identity.machine_id == *peer_mid);
+                if !peer_still_member {
+                    let _ = store.patch_board_file_sync_status(
+                        &qitem.board_id,
+                        &qitem.file_id,
+                        peer_mid,
+                        BoardFileSyncPatch {
+                            expected_status: qitem.status,
+                            status: BoardFileSyncStatus::NotApplicable,
+                            retry_count: None,
+                            next_retry_at: Some(0),
+                            last_error: Some(None),
+                            now_iso: &now_iso,
+                        },
+                    );
+                    continue;
+                }
+                let archived = board.status == BoardStatus::Archived;
+                let post_opt = store
+                    .get_board_post(&qitem.board_id, qitem.seq)
+                    .ok()
+                    .flatten()
+                    .or_else(|| store.get_board_post_by_file_id(&qitem.board_id, &qitem.file_id).ok().flatten());
+                let file_opt = post_opt
+                    .as_ref()
+                    .and_then(|p| p.files.iter().find(|f| f.file_id == qitem.file_id).cloned());
+                let Some(bf) = file_opt else {
+                    let _ = store.patch_board_file_sync_status(
+                        &qitem.board_id,
+                        &qitem.file_id,
+                        peer_mid,
+                        BoardFileSyncPatch {
+                            expected_status: qitem.status,
+                            status: BoardFileSyncStatus::Failed,
+                            retry_count: Some(qitem.retry_count + 1),
+                            next_retry_at: Some(0),
+                            last_error: Some(Some("source_file_missing")),
+                            now_iso: &now_iso,
+                        },
+                    );
+                    continue;
+                };
+                let Some(disk_path) =
+                    resolve_board_file_disk_path(&engine.state_dir, &qitem.board_id, &bf, archived)
+                else {
+                    let _ = store.patch_board_file_sync_status(
+                        &qitem.board_id,
+                        &qitem.file_id,
+                        peer_mid,
+                        BoardFileSyncPatch {
+                            expected_status: qitem.status,
+                            status: BoardFileSyncStatus::Failed,
+                            retry_count: Some(qitem.retry_count + 1),
+                            next_retry_at: Some(0),
+                            last_error: Some(Some("source_file_missing")),
+                            now_iso: &now_iso,
+                        },
+                    );
+                    continue;
+                };
+                let Ok(disk_meta) = fs::symlink_metadata(&disk_path) else {
+                    let _ = store.patch_board_file_sync_status(
+                        &qitem.board_id,
+                        &qitem.file_id,
+                        peer_mid,
+                        BoardFileSyncPatch {
+                            expected_status: qitem.status,
+                            status: BoardFileSyncStatus::Failed,
+                            retry_count: Some(qitem.retry_count + 1),
+                            next_retry_at: Some(0),
+                            last_error: Some(Some("source_file_missing")),
+                            now_iso: &now_iso,
+                        },
+                    );
+                    continue;
+                };
+                let disk_bytes = disk_meta.len();
+                if disk_bytes as usize > MAX_BOARD_FILE_BYTES {
+                    let _ = store.patch_board_file_sync_status(
+                        &qitem.board_id,
+                        &qitem.file_id,
+                        peer_mid,
+                        BoardFileSyncPatch {
+                            expected_status: qitem.status,
+                            status: BoardFileSyncStatus::Failed,
+                            retry_count: Some(qitem.retry_count + 1),
+                            next_retry_at: Some(0),
+                            last_error: Some(Some("board_file_too_large")),
+                            now_iso: &now_iso,
+                        },
+                    );
+                    continue;
+                }
+                out.push(PreparedBoardFileSend {
+                    board_id: qitem.board_id,
+                    seq: post_opt.as_ref().map(|p| p.seq).unwrap_or(qitem.seq),
+                    file_id: bf.file_id,
+                    safe_name: bf.safe_name,
+                    bytes: disk_bytes as i64,
+                    sha256: bf.sha256,
+                    attachment_name: make_board_attachment_name(&board.board_id, &qitem.file_id),
+                    file_path: disk_path,
+                    queue_status: qitem.status,
+                    queue_retry_count: qitem.retry_count,
+                });
+            }
+            out
+        };
+
+        let mut remaining = prepared_files;
+        while !remaining.is_empty() {
+            let (packed, rest) = pack_board_files_within_budget(remaining);
+            remaining = rest;
+            if packed.is_empty() {
+                break;
+            }
+            let mut board_ids_seen: HashSet<String> = HashSet::new();
+            let mut boards_arr: Vec<Value> = Vec::new();
+            let mut manifest: Vec<Value> = Vec::with_capacity(packed.len());
+            let mut attachments: Vec<RelayAttachmentRef> = Vec::with_capacity(packed.len());
+            let mut dedupe_seed = String::new();
+            for f in &packed {
+                if board_ids_seen.insert(f.board_id.clone()) {
+                    boards_arr.push(json!({
+                        "board_id": f.board_id,
+                        "host_machine_id": local_machine_id,
+                        "members_included": false,
+                        "posts": [],
+                    }));
+                }
+                manifest.push(json!({
+                    "board_id": f.board_id,
+                    "seq": f.seq,
+                    "file_id": f.file_id,
+                    "safe_name": f.safe_name,
+                    "bytes": f.bytes,
+                    "sha256": f.sha256,
+                    "attachment_name": f.attachment_name,
+                }));
+                attachments.push(RelayAttachmentRef {
+                    file_path: f.file_path.clone(),
+                    original_name: f.attachment_name.clone(),
+                });
+                dedupe_seed.push_str(&f.board_id);
+                dedupe_seed.push(':');
+                dedupe_seed.push_str(&f.file_id);
+                dedupe_seed.push_str(":r");
+                dedupe_seed.push_str(&f.queue_retry_count.to_string());
+                dedupe_seed.push(';');
+            }
+            let first_board_id = packed[0].board_id.clone();
+            let payload_val = json!({
+                "kind": "host_push_batch",
+                "file_sync_only": true,
+                "boards": boards_arr,
+                "file_manifest": manifest,
+            });
+            let body = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
+            let dedupe_hash = &sha256_hex(
+                format!("{peer_mid}:{dedupe_seed}:{}", now_ms / 15_000).as_bytes(),
+            )[..24];
+            let req = RelaySendRequest {
+                target_machine: peer_mid.clone(),
+                op: "board_delta".to_string(),
+                dedupe_key: format!("bfile:{dedupe_hash}"),
+                source: format!("core/system/{local_machine_id}"),
+                recipients: vec![json!("core/system/dispatcher")],
+                in_reply_to: None,
+                body,
+                meta: json!({
+                    "kind": "host_push_batch",
+                    "file_sync_only": true,
+                    "board_id": first_board_id,
+                }),
+                attachments,
+            };
+
+            mark_board_files_sending(engine, &packed, peer_mid, now_ms, &now_iso);
+            if let Err(err) = bridge.send_frame(req).await {
+                mark_board_files_backoff_after_send_error(
+                    engine,
+                    &packed,
+                    peer_mid,
+                    &err.code,
+                    now_ms,
+                    &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                );
+                // Avoid hammering the peer in a single tick when transport is busy/unavailable
+                break;
+            }
+        }
+    }
+}
+
 impl RelayBridge for M4RelayBridge {
     fn send_frame(
         &self,
         req: RelaySendRequest,
     ) -> BoxFuture<'static, Result<RelaySendResult, EngineError>> {
         let transport = Arc::clone(&self.transport);
+        let board_roots = self.board_storage_roots.clone();
         let cancel = self.shutdown.clone();
         Box::pin(async move {
+            // Defense-in-depth (P0-1): board storage roots are whitelisted at transport layer ONLY for `board_delta`!
+            if req.op != "board_delta" && !board_roots.is_empty() {
+                for att in &req.attachments {
+                    if is_path_inside_roots(&att.file_path, &board_roots) {
+                        return Err(EngineError::new(
+                            "relay_attachment_path_not_allowed",
+                            "非交流板跨机请求禁止读取交流板内部存储目录文件",
+                        )
+                        .with_known_unsent(true));
+                    }
+                }
+            }
             transport.send(&req, &cancel).await.map_err(|e| {
                 let unsent = e.known_unsent();
                 EngineError::new(e.code, e.message).with_known_unsent(unsent)
@@ -952,6 +1886,7 @@ impl RelayBridge for M4RelayBridge {
                 transport,
                 local_machine_id: local_machine,
                 peer_machines: Vec::new(),
+                board_storage_roots: Vec::new(),
                 pending_rpc,
                 last_board_push_at: Arc::new(Mutex::new(HashMap::new())),
                 shutdown,
@@ -983,6 +1918,7 @@ impl RelayBridge for M4RelayBridge {
                 transport,
                 local_machine_id: local_machine,
                 peer_machines: Vec::new(),
+                board_storage_roots: Vec::new(),
                 pending_rpc,
                 last_board_push_at: Arc::new(Mutex::new(HashMap::new())),
                 shutdown,
@@ -1014,6 +1950,7 @@ impl RelayBridge for M4RelayBridge {
                 transport,
                 local_machine_id: local_machine,
                 peer_machines: Vec::new(),
+                board_storage_roots: Vec::new(),
                 pending_rpc,
                 last_board_push_at: Arc::new(Mutex::new(HashMap::new())),
                 shutdown,
@@ -1040,7 +1977,7 @@ fn sanitize_inbound_filename(raw: &str, idx: usize) -> String {
                 c
             }
         })
-        .take(120)
+        .take(180)
         .collect();
     let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
     let upper = trimmed.to_ascii_uppercase();
@@ -1058,26 +1995,61 @@ fn sanitize_inbound_filename(raw: &str, idx: usize) -> String {
     }
 }
 
+fn sanitize_inbound_logical_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\\' | '/'
+                        | '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(256)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn materialize_inbound_attachments(
     state_dir: &Path,
     relay_id: &str,
     items: &[RelayInboundAttachment],
-) -> Result<Vec<RelayInboundAttachment>, String> {
+) -> Result<(Vec<RelayInboundAttachment>, PathBuf), String> {
     // Use SHA-256 derived directory token so `relay_id=".."` can NEVER traverse outside state_dir!
     let dir_token = format!("r_{}", &sha256_hex(relay_id.as_bytes())[..24]);
-    let dest_dir = state_dir.join("relay-inbound-attachments").join(dir_token);
+    let base_inbound_root = state_dir.join("relay-inbound-attachments");
+    let dest_dir = base_inbound_root.join(dir_token);
     fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+    let base_meta = fs::symlink_metadata(&base_inbound_root).map_err(|e| e.to_string())?;
+    let dest_meta = fs::symlink_metadata(&dest_dir).map_err(|e| e.to_string())?;
+    if is_symlink_or_reparse(&base_meta)
+        || !base_meta.file_type().is_dir()
+        || is_symlink_or_reparse(&dest_meta)
+        || !dest_meta.file_type().is_dir()
+    {
+        return Err("inbound attachment destination directory cannot be a symlink or reparse point".to_string());
+    }
     let mut persisted = Vec::with_capacity(items.len());
     let mut created_files = Vec::new();
     for (idx, item) in items.iter().enumerate() {
         let meta = fs::symlink_metadata(&item.local_path).map_err(|e| e.to_string())?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
             for p in &created_files {
                 let _ = fs::remove_file(p);
             }
             return Err("inbound attachment must be a regular non-symlink file".to_string());
         }
-        if meta.len() == 0 || meta.len() > MAX_INBOUND_MATERIALIZE_BYTES {
+        if meta.len() > MAX_INBOUND_MATERIALIZE_BYTES {
             for p in &created_files {
                 let _ = fs::remove_file(p);
             }
@@ -1092,6 +2064,7 @@ fn materialize_inbound_attachments(
             return Err("inbound attachment sha256 mismatch".to_string());
         }
         let safe_name = sanitize_inbound_filename(&item.original_name, idx);
+        let logical_name = sanitize_inbound_logical_name(&item.original_name, &safe_name);
         let final_path = dest_dir.join(format!("{:02}_{safe_name}", idx + 1));
         let tmp_path = dest_dir.join(format!(".tmp_{}_{:02}", Uuid::new_v4().simple(), idx + 1));
         if let Err(e) = fs::write(&tmp_path, &data) {
@@ -1110,13 +2083,13 @@ fn materialize_inbound_attachments(
         }
         created_files.push(final_path.clone());
         persisted.push(RelayInboundAttachment {
-            original_name: safe_name,
+            original_name: logical_name,
             local_path: final_path,
             bytes: data.len() as u64,
             sha256: actual_sha,
         });
     }
-    Ok(persisted)
+    Ok((persisted, dest_dir))
 }
 
 /// Bootstrap full native Rust CloudRelay + LAN 19443 + OneBot fallback from `DeploymentConfig`.
@@ -1190,8 +2163,30 @@ pub async fn bootstrap_cloud_relay(
         opts.limits.max_extracted_bytes = max_total.clamp(opts.limits.max_file_bytes, 1536 * 1024 * 1024);
         opts.limits.max_bundle_bytes = opts.limits.max_extracted_bytes.saturating_add(4 * 1024 * 1024);
     }
+    let mut board_storage_roots: Vec<PathBuf> = Vec::new();
+    let mut sanitized_attachment_roots: Vec<PathBuf> = Vec::new();
     if let Some(ref b) = deployment.boards {
-        opts.allowed_attachment_roots = b.allowed_upload_roots.clone();
+        let mut raw_roots = b.allowed_upload_roots.clone();
+        if b.enabled {
+            for br in [
+                engine.state_dir.join("boards"),
+                engine.state_dir.join("boards-archive"),
+            ] {
+                let _ = fs::create_dir_all(&br);
+                if let Ok(meta) = fs::symlink_metadata(&br) {
+                    if !is_symlink_or_reparse(&meta) && meta.file_type().is_dir() {
+                        if let Ok(canon) = fs::canonicalize(&br) {
+                            if !board_storage_roots.contains(&canon) {
+                                board_storage_roots.push(canon.clone());
+                            }
+                            raw_roots.push(canon);
+                        }
+                    }
+                }
+            }
+        }
+        sanitized_attachment_roots = sanitize_existing_attachment_roots(&raw_roots);
+        opts.allowed_attachment_roots = sanitized_attachment_roots.clone();
     }
     let cloud_transport = CloudRelayTransport::start(pool_cfg, ring, opts, lan_mesh)
         .await
@@ -1221,13 +2216,8 @@ pub async fn bootstrap_cloud_relay(
     if let Some(ms) = cr_cfg.fallback_idle_poll_interval_ms {
         policy.idle_frames = Duration::from_millis(ms.clamp(5_000, 3_600_000));
     }
-    if let Some(ref b) = deployment.boards {
-        policy.allowed_attachment_roots = b
-            .allowed_upload_roots
-            .iter()
-            .filter(|p| p.is_dir())
-            .cloned()
-            .collect();
+    if deployment.boards.is_some() {
+        policy.allowed_attachment_roots = sanitized_attachment_roots;
     }
 
     let fallback_transport = Arc::new(
@@ -1236,10 +2226,11 @@ pub async fn bootstrap_cloud_relay(
     );
 
     let peer_machines: Vec<String> = peers.iter().map(|p| p.machine_id.clone()).collect();
-    let bridge = M4RelayBridge::new(
+    let bridge = M4RelayBridge::new_with_board_storage_roots(
         fallback_transport,
         local_machine,
         peer_machines,
+        board_storage_roots,
         engine.shutdown.clone(),
     );
     engine.attach_relay_bridge(Arc::clone(&bridge) as Arc<dyn RelayBridge>);

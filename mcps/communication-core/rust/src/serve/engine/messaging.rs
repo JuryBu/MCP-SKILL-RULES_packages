@@ -1585,26 +1585,79 @@ async fn execute_single_delivery(
                 "跨机中继模块尚未挂载就绪".to_string(),
             );
         };
-        let attachments: Vec<RelayAttachmentRef> = message
+        let raw_att_strs: Vec<String> = message
             .pointer("/envelope/attachment_refs")
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
                     .filter_map(Value::as_str)
-                    .map(|p| {
-                        let pb = std::path::PathBuf::from(p);
-                        let name = pb
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "attachment.bin".to_string());
-                        RelayAttachmentRef {
-                            file_path: pb,
-                            original_name: name,
-                        }
-                    })
+                    .map(str::to_string)
                     .collect()
             })
             .unwrap_or_default();
+        let board_private_roots = [
+            engine.state_dir.join("boards"),
+            engine.state_dir.join("boards-archive"),
+        ];
+        let mut attachments: Vec<RelayAttachmentRef> = Vec::with_capacity(raw_att_strs.len());
+        for raw_p in &raw_att_strs {
+            let pb = std::path::PathBuf::from(raw_p);
+            let pb_norm_lower = raw_p.replace('/', "\\").to_ascii_lowercase();
+            // Defense-in-depth (P0-1): direct messages MUST NEVER read private board storage roots,
+            // even though the transport layer authorizes board storage roots for internal `board_delta` frames.
+            for priv_root in &board_private_roots {
+                let root_norm_lower = priv_root.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+                let root_prefix = format!("{}\\", root_norm_lower.trim_end_matches('\\'));
+                let lexical_hit = pb.starts_with(priv_root)
+                    || pb_norm_lower == root_norm_lower.trim_end_matches('\\')
+                    || pb_norm_lower.starts_with(&root_prefix);
+                let canon_hit = std::fs::canonicalize(&pb)
+                    .ok()
+                    .zip(std::fs::canonicalize(priv_root).ok())
+                    .is_some_and(|(c, r)| c.starts_with(&r));
+                if lexical_hit || canon_hit {
+                    return DeliveryExecOutcome::FailedBeforeSend(
+                        "relay_attachment_path_not_allowed".to_string(),
+                        "私聊消息不允许直接引用交流板私有目录内的文件".to_string(),
+                    );
+                }
+            }
+            let final_path = if let Some(ref bcfg) = engine.boards_config {
+                if !bcfg.allowed_upload_roots.is_empty() {
+                    let canon = match crate::serve::engine::boards::is_path_within_roots(
+                        &pb,
+                        &bcfg.allowed_upload_roots,
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            return DeliveryExecOutcome::FailedBeforeSend(
+                                "relay_attachment_path_not_allowed".to_string(),
+                                err.message,
+                            );
+                        }
+                    };
+                    if crate::serve::engine::auth::is_sensitive_path(&canon) {
+                        return DeliveryExecOutcome::FailedBeforeSend(
+                            "relay_attachment_path_not_allowed".to_string(),
+                            "私聊附件命中敏感凭据保护规则".to_string(),
+                        );
+                    }
+                    canon
+                } else {
+                    pb.clone()
+                }
+            } else {
+                pb.clone()
+            };
+            let name = final_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "attachment.bin".to_string());
+            attachments.push(RelayAttachmentRef {
+                file_path: final_path,
+                original_name: name,
+            });
+        }
 
         // Use globally unique persistent delivery_id as cross-machine relay dedupe key
         // (avoids collisions when two independent conversations reuse the same caller dedupe_key).
@@ -1783,6 +1836,7 @@ async fn execute_single_delivery(
                             | "relay_route_changed"
                             | "relay_frame_too_large"
                             | "relay_bundle_too_large"
+                            | "relay_attachment_path_not_allowed"
                             | "relay_dedupe_conflict"
                             | "relay_invalid_request"
                             | "INVALID_ATTACHMENT"

@@ -4,6 +4,9 @@
 //! persists messages / ACKs / board deltas / external webhooks into `CoreStore`,
 //! wakes local host delivery, and answers inbound `status_query`/`list_query`/`snapshot_query`.
 
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{SecondsFormat, Utc};
@@ -12,17 +15,23 @@ use uuid::Uuid;
 
 use crate::serve::config::{IdentityConfig, PrincipalConfig};
 use crate::serve::engine::auth::{default_surface_for_host, safe_utf8_prefix, sha256_hex};
+use crate::serve::engine::boards::{
+    board_file_rel_path, cleanup_board_outbox_dir, compute_board_file_sync_targets,
+    is_machine_targeted_for_file, make_board_attachment_name, parse_board_attachment_name,
+    resolve_board_file_local_by_id, stage_remote_board_file_verified,
+};
 use crate::serve::engine::status::{
     handle_get_status, handle_list_conversations, handle_read_recent_snapshot,
     resolve_concrete_identity,
 };
 use crate::serve::engine::CoreEngine;
-use crate::serve::relay::{RelayInboundEvent, RelaySendRequest};
+use crate::serve::relay::{RelayInboundAttachment, RelayInboundEvent, RelaySendRequest};
 use crate::serve::store::{
-    identity_key, BoardArchiveReason, BoardDeliveryMode, BoardFilterMode, BoardIdentity,
-    BoardPostAppend, BoardPostDraft, BoardPostFile, BoardPostReplay, BoardRemoteMember,
-    BoardRemoteSnapshot, BoardRemoteTombstone, BoardSettings, BoardStatus, BoardSubscriptionState,
-    BoardSyncAdvance, RelayAckRoute, StoreIdentity,
+    identity_key, BoardArchiveReason, BoardDeliveryMode, BoardFileLocalStatus, BoardFileSyncPatch,
+    BoardFileSyncStatus, BoardFileSyncTarget, BoardFilterMode, BoardIdentity, BoardPostAppend,
+    BoardPostDraft, BoardPostFile, BoardPostFilePatch, BoardPostFileWork, BoardPostReplay,
+    BoardRemoteMember, BoardRemoteSnapshot, BoardRemoteTombstone, BoardSettings, BoardStatus,
+    BoardSubscriptionState, BoardSyncAdvance, RelayAckRoute, StoreError, StoreIdentity,
 };
 
 fn now_iso() -> String {
@@ -167,14 +176,8 @@ pub async fn ingest_relay_inbound_event(engine: &Arc<CoreEngine>, event: RelayIn
             answer_snapshot_query(engine, &event).await;
             true
         }
-        "board_delta" | "board_state_sync" => {
-            ingest_board_sync_frame(engine, &event).await;
-            true
-        }
-        "board_dissolved" => {
-            ingest_board_dissolved(engine, &event).await;
-            true
-        }
+        "board_delta" | "board_state_sync" => ingest_board_sync_frame(engine, &event).await,
+        "board_dissolved" => ingest_board_dissolved(engine, &event).await,
         "board_ack" => {
             ingest_board_ack(engine, &event);
             true
@@ -504,33 +507,94 @@ fn apply_snapshot_from_wire(
     from_machine: &str,
     b: &Value,
     force_manual_dissolve: bool,
-) -> Option<(String, i64, i64, i64)> {
-    let board_id = b.get("board_id").and_then(Value::as_str)?;
+) -> Result<Option<(String, i64, Option<i64>, i64)>, StoreError> {
+    let Some(board_id) = b.get("board_id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
     let host_machine_id = b
         .get("host_machine_id")
         .and_then(Value::as_str)
         .unwrap_or(from_machine);
+    let existing = store.get_board(board_id)?;
     let now = now_iso();
-    let title = b.get("title").and_then(Value::as_str).unwrap_or(board_id);
     let status = if force_manual_dissolve {
         BoardStatus::Archived
     } else {
         parse_wire_board_status(b.get("status").and_then(Value::as_str))
     };
-    let state_version = b.get("state_version").and_then(Value::as_i64).unwrap_or(1).max(1);
-    let meta_version = b.get("meta_version").and_then(Value::as_i64).unwrap_or(1).max(1);
-    let archive_version = b.get("archive_version").and_then(Value::as_i64).unwrap_or(0).max(0);
+    // Preserve `state_version == 0` for newly created boards so the first archive (`state_version == 1`) is never dropped!
+    let state_version = b
+        .get("state_version")
+        .and_then(Value::as_i64)
+        .map(|v| v.max(0))
+        .unwrap_or_else(|| existing.as_ref().map(|e| e.state_version).unwrap_or(0));
+    let members_included = b
+        .get("members_included")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| b.get("members").and_then(Value::as_array).is_some());
+    // P0-B: NEVER create a memberless board with high `meta_version` or ACK `meta_version` when `!members_included`!
+    if !members_included && existing.is_none() && !force_manual_dissolve {
+        return Ok(None);
+    }
+    let (title, settings, meta_version, parsed_members, acked_meta) = if !members_included {
+        if let Some(ex) = existing.as_ref() {
+            (
+                ex.title.clone(),
+                ex.settings.clone(),
+                ex.meta_version,
+                Vec::new(),
+                None,
+            )
+        } else {
+            let t = b
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| board_id.to_string());
+            let st: BoardSettings = b
+                .get("settings")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            (t, st, 1, Vec::new(), None)
+        }
+    } else {
+        let mv = b
+            .get("meta_version")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1);
+        let t = b
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().map(|e| e.title.clone()))
+            .unwrap_or_else(|| board_id.to_string());
+        let st: BoardSettings = b
+            .get("settings")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .or_else(|| existing.as_ref().map(|e| e.settings.clone()))
+            .unwrap_or_default();
+        (t, st, mv, parse_wire_members(b.get("members")), Some(mv))
+    };
+    let archive_version = b
+        .get("archive_version")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
     let archive_reason = if force_manual_dissolve {
         Some(BoardArchiveReason::ManualDissolve)
     } else {
         parse_wire_archive_reason(b.get("archive_reason").and_then(Value::as_str))
     };
-    let settings: BoardSettings = b
-        .get("settings")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let created_at = b.get("created_at").and_then(Value::as_str).unwrap_or(&now);
-    let last_active_at = b.get("last_active_at").and_then(Value::as_str).unwrap_or(created_at);
+    let created_at = b
+        .get("created_at")
+        .and_then(Value::as_str)
+        .or_else(|| existing.as_ref().map(|e| e.created_at.as_str()))
+        .unwrap_or(&now);
+    let last_active_at = b
+        .get("last_active_at")
+        .and_then(Value::as_str)
+        .unwrap_or(created_at);
     let archived_at = if force_manual_dissolve {
         Some(b.get("archived_at").and_then(Value::as_str).unwrap_or(&now))
     } else {
@@ -538,7 +602,6 @@ fn apply_snapshot_from_wire(
     };
     let creator_key = b.get("creator_key").and_then(Value::as_str);
     let dissolved_by_key = b.get("dissolved_by_key").and_then(Value::as_str);
-    let parsed_members = parse_wire_members(b.get("members"));
     let remote_members: Vec<BoardRemoteMember<'_>> = parsed_members
         .iter()
         .map(|(ident, sub, del, flt, targets, joined)| BoardRemoteMember {
@@ -550,12 +613,14 @@ fn apply_snapshot_from_wire(
             joined_at: joined.as_deref(),
         })
         .collect();
-    let _ = store.apply_remote_board_snapshot(
+    // P0-A: Inspect `apply_remote_board_snapshot` result strictly — never swallow host mismatch,
+    // tombstone/stale skips, or transient SQLite errors!
+    match store.apply_remote_board_snapshot(
         from_machine,
         BoardRemoteSnapshot {
             board_id,
             host_machine_id,
-            title,
+            title: &title,
             status,
             state_version,
             meta_version,
@@ -570,8 +635,52 @@ fn apply_snapshot_from_wire(
             members: &remote_members,
             now_iso: &now,
         },
-    );
-    Some((board_id.to_string(), state_version, meta_version, archive_version))
+    ) {
+        Ok(res) => {
+            if matches!(
+                res.code,
+                Some("board_deleted_tombstone" | "stale_state_version")
+            ) {
+                return Ok(None);
+            }
+            Ok(Some((
+                board_id.to_string(),
+                state_version,
+                acked_meta,
+                archive_version,
+            )))
+        }
+        Err(e @ StoreError::Sqlite(_)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+struct InboundBoardFileTask {
+    seq: Option<i64>,
+    file_id: String,
+    attachment_name: String,
+}
+
+fn local_board_file_matches_hash(
+    engine: &CoreEngine,
+    board_id: &str,
+    file: &BoardPostFile,
+    archived: bool,
+) -> Option<String> {
+    // Ignore untrusted wire `file.rel_path` completely; probe strictly within THIS board's own directory by file_id!
+    let disk_path = resolve_board_file_local_by_id(
+        &engine.state_dir,
+        board_id,
+        &file.file_id,
+        &file.safe_name,
+        archived,
+    )?;
+    let data = fs::read(&disk_path).ok()?;
+    if data.len() as i64 == file.bytes && sha256_hex(&data).eq_ignore_ascii_case(&file.sha256) {
+        Some(board_file_rel_path(board_id, &file.file_id, &file.safe_name, archived))
+    } else {
+        None
+    }
 }
 
 fn apply_single_wire_post(
@@ -579,9 +688,13 @@ fn apply_single_wire_post(
     store: &mut crate::serve::store::CoreStore,
     from_machine: &str,
     board_id: &str,
+    archived: bool,
     state_ver: i64,
     post_val: &Value,
     fallback_origin_id: &str,
+    staged_by_name: &HashMap<String, &RelayInboundAttachment>,
+    pending_file_tasks: &mut HashMap<String, InboundBoardFileTask>,
+    already_ready_file_ids: &mut Vec<String>,
 ) -> Option<i64> {
     let author: BoardIdentity = serde_json::from_value(post_val.get("author")?.clone()).ok()?;
     let seq = post_val.get("seq").and_then(Value::as_i64).unwrap_or(0);
@@ -594,15 +707,48 @@ fn apply_single_wire_post(
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
-    let files: Vec<BoardPostFile> = post_val
-        .get("files")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
     let created_at = post_val
         .get("created_at")
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(now_iso);
+    let raw_files: Vec<BoardPostFile> = post_val
+        .get("files")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    // NEVER blindly mirror sender's `local_status: "ready"`!
+    // Mark `ready` ONLY when verified on local disk already; otherwise `pending_sync` or `not_targeted`.
+    let mut normalized_files: Vec<BoardPostFile> = Vec::with_capacity(raw_files.len());
+    let mut post_staged_tasks: Vec<InboundBoardFileTask> = Vec::new();
+    let mut post_pre_ready: Vec<String> = Vec::new();
+    for mut f in raw_files {
+        if f.uploaded_at.trim().is_empty() {
+            f.uploaded_at = created_at.clone();
+        }
+        let att_name = make_board_attachment_name(board_id, &f.file_id);
+        let has_staged = staged_by_name.contains_key(&att_name);
+        let targeted = is_machine_targeted_for_file(&f.sync_machines, &engine.local_machine_id);
+        if let Some(canonical_rel) = local_board_file_matches_hash(engine, board_id, &f, archived) {
+            f.local_status = BoardFileLocalStatus::Ready;
+            f.rel_path = canonical_rel;
+            post_pre_ready.push(f.file_id.clone());
+        } else {
+            f.local_status = if targeted || has_staged {
+                BoardFileLocalStatus::PendingSync
+            } else {
+                BoardFileLocalStatus::NotTargeted
+            };
+            f.rel_path = board_file_rel_path(board_id, &f.file_id, &f.safe_name, archived);
+            if has_staged {
+                post_staged_tasks.push(InboundBoardFileTask {
+                    seq: Some(seq),
+                    file_id: f.file_id.clone(),
+                    attachment_name: att_name,
+                });
+            }
+        }
+        normalized_files.push(f);
+    }
     let origin_post_id = post_val
         .get("origin_client_post_id")
         .and_then(Value::as_str)
@@ -616,7 +762,7 @@ fn apply_single_wire_post(
             author: &author,
             body,
             mentions: &mentions,
-            files: &files,
+            files: &normalized_files,
             created_at: &created_at,
             origin_client_post_id: origin_post_id,
         },
@@ -631,20 +777,35 @@ fn apply_single_wire_post(
                 );
             }
         }
-        return Some(seq);
+        if res.applied || res.deduplicated {
+            for fid in post_pre_ready {
+                if !already_ready_file_ids.contains(&fid) {
+                    already_ready_file_ids.push(fid);
+                }
+            }
+            for task in post_staged_tasks {
+                pending_file_tasks.entry(task.file_id.clone()).or_insert(task);
+            }
+            return Some(seq);
+        }
     }
     None
 }
 
-async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) {
+async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) -> bool {
     let Some(payload) = extract_board_sync_payload(event) else {
-        return;
+        return true;
     };
     let kind = payload
         .get("kind")
         .or_else(|| event.frame.pointer("/meta/kind"))
         .and_then(Value::as_str)
         .unwrap_or("");
+
+    let mut staged_by_name: HashMap<String, &RelayInboundAttachment> = HashMap::new();
+    for att in &event.attachments {
+        staged_by_name.insert(att.original_name.clone(), att);
+    }
 
     let mut acks: Vec<Value> = Vec::new();
     {
@@ -653,7 +814,7 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
             "host_deleted_tombstone" => {
                 // ONLY `board_state_sync` + `kind == "host_deleted_tombstone"` permanently tombstones a board!
                 if event.op != "board_state_sync" {
-                    return;
+                    return true;
                 }
                 if let Some(tombs) = payload.get("tombstones").and_then(Value::as_array) {
                     let now = now_iso();
@@ -680,96 +841,627 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
                 }
             }
             "host_state_push" | "host_push_batch" => {
+                let is_file_sync_only = payload
+                    .get("file_sync_only")
+                    .or_else(|| event.frame.pointer("/meta/file_sync_only"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+
+                // Index optional top-level `file_manifest` by `board_id`
+                let mut manifest_by_board: HashMap<String, Vec<&Value>> = HashMap::new();
+                if let Some(mf_arr) = payload.get("file_manifest").and_then(Value::as_array) {
+                    for entry in mf_arr {
+                        if let Some(bid) = entry.get("board_id").and_then(Value::as_str) {
+                            manifest_by_board.entry(bid.to_string()).or_default().push(entry);
+                        }
+                    }
+                }
+
+                // Collect boards from `payload.boards` (and any board mentioned only in `file_manifest` for file_sync_only)
+                let mut board_entries: Vec<(String, Option<&Value>)> = Vec::new();
+                let mut seen_boards: HashSet<String> = HashSet::new();
                 if let Some(boards) = payload.get("boards").and_then(Value::as_array) {
                     for b in boards {
-                        let Some((bid, st_ver, meta_ver, _arch_ver)) =
-                            apply_snapshot_from_wire(&mut store, &event.from_machine, b, false)
-                        else {
+                        if let Some(bid) = b.get("board_id").and_then(Value::as_str) {
+                            if seen_boards.insert(bid.to_string()) {
+                                board_entries.push((bid.to_string(), Some(b)));
+                            }
+                        }
+                    }
+                }
+                for bid in manifest_by_board.keys() {
+                    if seen_boards.insert(bid.clone()) {
+                        board_entries.push((bid.clone(), None));
+                    }
+                }
+
+                for (bid_hint, maybe_wire_board) in board_entries {
+                    let wire_posts_empty = maybe_wire_board
+                        .and_then(|b| b.get("posts").and_then(Value::as_array))
+                        .map(|a| a.is_empty())
+                        .unwrap_or(true);
+                    let treat_as_file_only = is_file_sync_only && wire_posts_empty;
+
+                    let (bid, st_ver, acked_meta_opt, archived) = if treat_as_file_only {
+                        // NEVER overwrite board metadata/members with a sparse `file_sync_only` stub!
+                        let existing_opt = store.get_board(&bid_hint).ok().flatten();
+                        let Some(existing) = existing_opt else {
+                            // Snapshot has not arrived yet: reply with retryable `board_snapshot_pending`
+                            // so host backs off 15s instead of waiting out the full 60s sending lease!
+                            let mut pending_fids: Vec<String> = Vec::new();
+                            if let Some(mf_items) = manifest_by_board.get(&bid_hint) {
+                                for mf in mf_items {
+                                    if let Some(fid) = mf.get("file_id").and_then(Value::as_str) {
+                                        if !pending_fids.iter().any(|x| x == fid) {
+                                            pending_fids.push(fid.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            for att_name in staged_by_name.keys() {
+                                if let Some((att_bid, att_fid)) = parse_board_attachment_name(att_name) {
+                                    if att_bid == bid_hint && !pending_fids.contains(&att_fid) {
+                                        pending_fids.push(att_fid);
+                                    }
+                                }
+                            }
+                            if !pending_fids.is_empty() {
+                                let fails: Vec<Value> = pending_fids
+                                    .into_iter()
+                                    .map(|fid| json!({ "file_id": fid, "code": "board_snapshot_pending" }))
+                                    .collect();
+                                acks.push(json!({
+                                    "board_id": bid_hint,
+                                    "files_failed": fails,
+                                }));
+                            }
                             continue;
                         };
-                        let mut max_seq = 0i64;
-                        if let Some(posts) = b.get("posts").and_then(Value::as_array) {
+                        if existing.host_machine_id != event.from_machine {
+                            continue;
+                        }
+                        (
+                            existing.board_id,
+                            existing.state_version,
+                            None,
+                            existing.status == BoardStatus::Archived,
+                        )
+                    } else {
+                        let Some(b) = maybe_wire_board else {
+                            continue;
+                        };
+                        let applied = match apply_snapshot_from_wire(&mut store, &event.from_machine, b, false) {
+                            Ok(v) => v,
+                            Err(StoreError::Sqlite(_)) => return false,
+                            Err(_) => None,
+                        };
+                        let Some((bid, st_ver, acked_meta_opt, _arch_ver)) = applied else {
+                            continue;
+                        };
+                        // Re-verify board ownership after snapshot apply (P0-A defense-in-depth!)
+                        let Ok(Some(board_row)) = store.get_board(&bid) else {
+                            continue;
+                        };
+                        if board_row.host_machine_id != event.from_machine {
+                            continue;
+                        }
+                        let archived = board_row.status == BoardStatus::Archived;
+                        (bid, st_ver, acked_meta_opt, archived)
+                    };
+
+                    let mut file_tasks: HashMap<String, InboundBoardFileTask> = HashMap::new();
+                    let mut files_acked: Vec<String> = Vec::new();
+                    let mut files_failed: Vec<Value> = Vec::new();
+
+                    if !treat_as_file_only {
+                        if let Some(posts) = maybe_wire_board.and_then(|b| b.get("posts").and_then(Value::as_array)) {
                             for p in posts {
-                                if let Some(s) = apply_single_wire_post(
+                                let _ = apply_single_wire_post(
                                     engine,
                                     &mut store,
                                     &event.from_machine,
                                     &bid,
+                                    archived,
                                     st_ver,
                                     p,
                                     &event.relay_id,
-                                ) {
-                                    max_seq = max_seq.max(s);
-                                }
+                                    &staged_by_name,
+                                    &mut file_tasks,
+                                    &mut files_acked,
+                                );
                             }
                         }
-                        acks.push(json!({
-                            "board_id": bid,
-                            "acked_seq": max_seq,
-                            "acked_state_version": st_ver,
-                            "acked_meta_version": meta_ver,
-                        }));
                     }
+                    // Always report true contiguous seq from SQLite so out-of-order posts never advance past gaps!
+                    let contiguous_seq = store.get_contiguous_board_seq(&bid).unwrap_or(0);
+
+                    // Merge top-level `file_manifest` entries for this board
+                    if let Some(mf_items) = manifest_by_board.get(&bid) {
+                        for mf in mf_items {
+                            let Some(fid) = mf.get("file_id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            if files_acked.iter().any(|x| x == fid) {
+                                continue;
+                            }
+                            let att_name = mf
+                                .get("attachment_name")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| make_board_attachment_name(&bid, fid));
+                            file_tasks.entry(fid.to_string()).or_insert_with(|| InboundBoardFileTask {
+                                seq: mf.get("seq").and_then(Value::as_i64),
+                                file_id: fid.to_string(),
+                                attachment_name: att_name,
+                            });
+                        }
+                    }
+
+                    // Also pick up any staged attachment named `<board_id>__<file_id>` matching a known post
+                    for att_name in staged_by_name.keys() {
+                        let Some((att_bid, att_fid)) = parse_board_attachment_name(att_name) else {
+                            continue;
+                        };
+                        if att_bid != bid || file_tasks.contains_key(&att_fid) || files_acked.contains(&att_fid) {
+                            continue;
+                        }
+                        if let Ok(Some(known_post)) = store.get_board_post_by_file_id(&bid, &att_fid) {
+                            if known_post.files.iter().any(|f| f.file_id == att_fid) {
+                                file_tasks.insert(
+                                    att_fid.clone(),
+                                    InboundBoardFileTask {
+                                        seq: Some(known_post.seq),
+                                        file_id: att_fid,
+                                        attachment_name: att_name.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    // Verify SHA-256 + bytes and atomically stage each inbound attachment into `<state_dir>/boards/.../files/`
+                    // Double-check board host authority before touching disk (P0-A) and require authoritative local post
+                    // metadata (`known_file`) before staging/acking (P1-#4: prevent orphan file_sync_only before post arrival).
+                    let board_host_verified = store
+                        .get_board(&bid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|b| b.host_machine_id == event.from_machine);
+                    if !board_host_verified {
+                        continue;
+                    }
+                    for task in file_tasks.into_values() {
+                        let Some(staged_att) = staged_by_name.get(&task.attachment_name) else {
+                            files_failed.push(json!({
+                                "file_id": task.file_id,
+                                "code": "staged_file_missing",
+                            }));
+                            continue;
+                        };
+                        // Authoritative post metadata in local store is REQUIRED before staging (P1-#4)
+                        let known_post = task
+                            .seq
+                            .and_then(|s| store.get_board_post(&bid, s).ok().flatten())
+                            .or_else(|| store.get_board_post_by_file_id(&bid, &task.file_id).ok().flatten());
+                        let known_file = known_post
+                            .as_ref()
+                            .and_then(|p| p.files.iter().find(|f| f.file_id == task.file_id));
+                        let (Some(kp), Some(kf)) = (known_post.as_ref(), known_file) else {
+                            files_failed.push(json!({
+                                "file_id": task.file_id,
+                                "code": "board_post_pending",
+                            }));
+                            continue;
+                        };
+                        let auth_seq = kp.seq;
+                        let auth_safe_name = kf.safe_name.as_str();
+                        let auth_sha = kf.sha256.as_str();
+                        let auth_bytes = Some(kf.bytes);
+
+                        match stage_remote_board_file_verified(
+                            &engine.state_dir,
+                            &bid,
+                            &task.file_id,
+                            auth_safe_name,
+                            &staged_att.local_path,
+                            auth_sha,
+                            auth_bytes,
+                            archived,
+                        ) {
+                            Ok(outcome) => {
+                                let _ = store.patch_board_post_file(
+                                    &bid,
+                                    auth_seq,
+                                    &task.file_id,
+                                    BoardPostFilePatch {
+                                        local_status: Some(BoardFileLocalStatus::Ready),
+                                        rel_path: Some(outcome.rel_path),
+                                    },
+                                );
+                                if !files_acked.contains(&task.file_id) {
+                                    files_acked.push(task.file_id);
+                                }
+                            }
+                            Err(("storage_temp_error", _)) => {
+                                // Retain relay bundle so M4 retries after transient disk error!
+                                return false;
+                            }
+                            Err((code, _)) => {
+                                let _ = store.patch_board_post_file(
+                                    &bid,
+                                    auth_seq,
+                                    &task.file_id,
+                                    BoardPostFilePatch {
+                                        local_status: Some(BoardFileLocalStatus::Failed),
+                                        rel_path: None,
+                                    },
+                                );
+                                files_failed.push(json!({
+                                    "file_id": task.file_id,
+                                    "code": code,
+                                }));
+                            }
+                        }
+                    }
+
+                    let mut ack_obj = json!({
+                        "board_id": bid,
+                    });
+                    if !treat_as_file_only {
+                        ack_obj["acked_seq"] = json!(contiguous_seq);
+                        ack_obj["acked_state_version"] = json!(st_ver);
+                        if let Some(mv) = acked_meta_opt {
+                            ack_obj["acked_meta_version"] = json!(mv);
+                        }
+                    }
+                    if !files_acked.is_empty() {
+                        ack_obj["files_acked"] = json!(files_acked);
+                    }
+                    if !files_failed.is_empty() {
+                        ack_obj["files_failed"] = json!(files_failed);
+                    }
+                    acks.push(ack_obj);
                 }
             }
             "client_post_submit" => {
-                // Remote participant submitted a post to a board hosted on THIS machine
-                // Support both Node `actor` and Rust `author` fields + preserve `files`!
-                if let (Some(bid), Some(author_val)) = (
-                    payload.get("board_id").and_then(Value::as_str),
-                    payload.get("actor").or_else(|| payload.get("author")),
-                ) {
-                    if let (Ok(author), Ok(Some(board))) = (
-                        serde_json::from_value::<BoardIdentity>(author_val.clone()),
-                        store.get_board(bid),
-                    ) {
-                        if board.host_machine_id == engine.local_machine_id
-                            && author.machine_id == event.from_machine
-                        {
-                            let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
-                            let mentions: Vec<String> = payload
-                                .get("mentions")
-                                .and_then(Value::as_array)
-                                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                                .unwrap_or_default();
-                            let files: Vec<BoardPostFile> = payload
-                                .get("files")
-                                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                .unwrap_or_default();
-                            let origin_id = payload
-                                .get("origin_client_post_id")
-                                .or_else(|| payload.get("local_post_id"))
-                                .and_then(Value::as_str)
-                                .unwrap_or(&event.relay_id);
-                            let now = now_iso();
-                            let created_at = payload.get("created_at").and_then(Value::as_str).unwrap_or(&now);
-                            if let Ok(res) = store.append_board_post(BoardPostAppend {
-                                board_id: bid,
-                                host_machine_id: &engine.local_machine_id,
-                                post: BoardPostDraft {
-                                    author: &author,
-                                    body,
-                                    mentions: &mentions,
-                                    files: &files,
-                                    created_at,
-                                    origin_client_post_id: origin_id,
-                                },
-                            }) {
-                                if !res.deduplicated {
-                                    crate::serve::engine::board_notifier::enqueue_post_notifications(
-                                        &mut store,
-                                        &board,
-                                        &res.post,
-                                        &engine.local_machine_id,
-                                    );
-                                }
+                // Remote participant submitted a post (optionally WITH attachments) to a board hosted on THIS machine.
+                // CRITICAL: Verify verified source principal, board authority, active membership, and active status
+                // BEFORE staging any client files! Never early-return without sending rejection ACK when `local_post_id` is known.
+                let local_post_id = payload.get("local_post_id").cloned();
+                let Some(bid) = payload.get("board_id").and_then(Value::as_str) else {
+                    return true;
+                };
+                let parsed_author = payload
+                    .get("actor")
+                    .or_else(|| payload.get("author"))
+                    .and_then(|v| serde_json::from_value::<BoardIdentity>(v.clone()).ok());
+                if parsed_author.is_none() {
+                    if let Some(lp) = local_post_id {
+                        acks.push(json!({
+                            "ok": false,
+                            "board_id": bid,
+                            "local_post_id": lp,
+                            "status": "rejected",
+                            "error_code": "invalid_input",
+                        }));
+                    }
+                } else if let Some(author) = parsed_author {
+                    let expected_source = format!(
+                        "{}/{}/{}",
+                        author.host, author.surface, author.conversation_id
+                    );
+                    let frame_source = event
+                        .frame
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let source_verified = event
+                        .frame
+                        .pointer("/meta/source_identity_verified")
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    if author.machine_id != event.from_machine
+                        || frame_source.starts_with("core/system/")
+                        || frame_source != expected_source
+                        || !source_verified
+                    {
+                        acks.push(json!({
+                            "ok": false,
+                            "board_id": bid,
+                            "local_post_id": local_post_id,
+                            "status": "rejected",
+                            "error_code": "source_identity_unverified",
+                        }));
+                    } else {
+                        let board_opt = store.get_board(bid).ok().flatten();
+                        match board_opt {
+                            None => {
                                 acks.push(json!({
+                                    "ok": false,
                                     "board_id": bid,
-                                    "local_post_id": payload.get("local_post_id"),
-                                    "acked_seq": res.post.seq,
-                                    "acked_state_version": board.state_version,
-                                    "acked_meta_version": board.meta_version,
+                                    "local_post_id": local_post_id,
+                                    "status": "rejected_deleted",
+                                    "error_code": "board_not_found",
                                 }));
+                            }
+                            Some(board) if board.host_machine_id != engine.local_machine_id => {
+                                acks.push(json!({
+                                    "ok": false,
+                                    "board_id": bid,
+                                    "local_post_id": local_post_id,
+                                    "status": "rejected",
+                                    "error_code": "host_authority_mismatch",
+                                }));
+                            }
+                            Some(board) => {
+                                // Check active membership (exact parity with `append_board_post_with_files`!)
+                                // BEFORE archived status AND BEFORE touching disk!
+                                let author_key = author.key().unwrap_or_default();
+                                let member_active = store
+                                    .get_board_member(bid, &author_key)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|m| {
+                                        m.subscription_state == BoardSubscriptionState::Active
+                                            && m.identity == author
+                                    });
+                                if !member_active {
+                                    acks.push(json!({
+                                        "ok": false,
+                                        "board_id": bid,
+                                        "local_post_id": local_post_id,
+                                        "status": "rejected",
+                                        "error_code": "forbidden",
+                                    }));
+                                } else if board.status != BoardStatus::Active {
+                                    acks.push(json!({
+                                        "ok": false,
+                                        "board_id": bid,
+                                        "local_post_id": local_post_id,
+                                        "status": "rejected_archived",
+                                        "error_code": "board_archived",
+                                    }));
+                                } else {
+                                    let members = store.list_board_members(bid, true).unwrap_or_default();
+                                    let sync_targets_res = compute_board_file_sync_targets(
+                                        &board,
+                                        payload.get("sync_machines"),
+                                        &engine.local_machine_id,
+                                        &members,
+                                    );
+                                    let incoming_files: Vec<Value> = payload
+                                        .get("files")
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if sync_targets_res.is_err() {
+                                        acks.push(json!({
+                                            "ok": false,
+                                            "board_id": bid,
+                                            "local_post_id": local_post_id,
+                                            "status": "rejected",
+                                            "error_code": "invalid_input",
+                                        }));
+                                    } else if incoming_files.len() > 16 {
+                                        acks.push(json!({
+                                            "ok": false,
+                                            "board_id": bid,
+                                            "local_post_id": local_post_id,
+                                            "status": "rejected",
+                                            "error_code": "relay_bundle_too_large",
+                                        }));
+                                    } else {
+                                        let (sync_machines, concrete_peers) = sync_targets_res.unwrap();
+                                        let now = now_iso();
+                                        let created_at = payload
+                                            .get("created_at")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or(&now);
+
+                                        let mut staged_files: Vec<BoardPostFile> =
+                                            Vec::with_capacity(incoming_files.len());
+                                        let mut created_disk_paths: Vec<PathBuf> = Vec::new();
+                                        let mut stage_err: Option<&'static str> = None;
+
+                                        let mut seen_incoming_fids: HashSet<String> = HashSet::new();
+                                        for raw_f in &incoming_files {
+                                            let Some(fid) = raw_f.get("file_id").and_then(Value::as_str) else {
+                                                stage_err = Some("invalid_input");
+                                                break;
+                                            };
+                                            if !seen_incoming_fids.insert(fid.to_string()) {
+                                                stage_err = Some("invalid_input");
+                                                break;
+                                            }
+                                            let safe_name = raw_f
+                                                .get("safe_name")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("file.bin");
+                                            let expected_sha = raw_f
+                                                .get("sha256")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
+                                            let expected_bytes = raw_f.get("bytes").and_then(Value::as_i64);
+                                            // Reject cross-post `file_id` reuse with differing hash/size even if `safe_name` changed!
+                                            if let Ok(Some(prev_post)) = store.get_board_post_by_file_id(bid, fid) {
+                                                if let Some(prev_f) = prev_post.files.iter().find(|f| f.file_id == fid) {
+                                                    if !prev_f.sha256.eq_ignore_ascii_case(expected_sha)
+                                                        || expected_bytes.is_some_and(|b| b != prev_f.bytes)
+                                                    {
+                                                        stage_err = Some("board_file_hash_conflict");
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            let att_name = make_board_attachment_name(bid, fid);
+                                            let Some(staged_att) = staged_by_name.get(&att_name) else {
+                                                stage_err = Some("staged_file_missing");
+                                                break;
+                                            };
+                                            match stage_remote_board_file_verified(
+                                                &engine.state_dir,
+                                                bid,
+                                                fid,
+                                                safe_name,
+                                                &staged_att.local_path,
+                                                expected_sha,
+                                                expected_bytes,
+                                                false,
+                                            ) {
+                                                Ok(outcome) => {
+                                                    if !outcome.existed_before {
+                                                        created_disk_paths.push(outcome.local_path);
+                                                    }
+                                                    let uploaded_at = raw_f
+                                                        .get("uploaded_at")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or(created_at)
+                                                        .to_string();
+                                                    staged_files.push(BoardPostFile {
+                                                        file_id: fid.to_string(),
+                                                        safe_name: outcome.safe_name,
+                                                        bytes: outcome.bytes,
+                                                        sha256: outcome.sha256,
+                                                        rel_path: outcome.rel_path,
+                                                        local_status: BoardFileLocalStatus::Ready,
+                                                        sync_machines: sync_machines.clone(),
+                                                        uploaded_at,
+                                                        bundle_id: raw_f
+                                                            .get("bundle_id")
+                                                            .and_then(Value::as_str)
+                                                            .map(str::to_string),
+                                                        bundle_label: raw_f
+                                                            .get("bundle_label")
+                                                            .and_then(Value::as_str)
+                                                            .map(str::to_string),
+                                                    });
+                                                }
+                                                Err(("storage_temp_error", _)) => {
+                                                    for p in &created_disk_paths {
+                                                        let _ = fs::remove_file(p);
+                                                    }
+                                                    return false;
+                                                }
+                                                Err((code, _)) => {
+                                                    stage_err = Some(code);
+                                                    break;
+                                                }
+                                            }
+                                        }
+
+                                        if let Some(err_code) = stage_err {
+                                            for p in &created_disk_paths {
+                                                let _ = fs::remove_file(p);
+                                            }
+                                            acks.push(json!({
+                                                "ok": false,
+                                                "board_id": bid,
+                                                "local_post_id": local_post_id,
+                                                "status": "rejected",
+                                                "error_code": err_code,
+                                            }));
+                                        } else {
+                                            let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
+                                            let mentions: Vec<String> = payload
+                                                .get("mentions")
+                                                .and_then(Value::as_array)
+                                                .map(|a| {
+                                                    a.iter()
+                                                        .filter_map(Value::as_str)
+                                                        .map(str::to_string)
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            let origin_id = payload
+                                                .get("origin_client_post_id")
+                                                .or_else(|| payload.get("local_post_id"))
+                                                .and_then(Value::as_str)
+                                                .unwrap_or(&event.relay_id);
+
+                                            // Enqueue file sync as Pending for ALL targeted remote peers including `event.from_machine`,
+                                            // because the client cleans its transient `.outbox/` upon ACK and relies on host sync
+                                            // to materialize verified files into `boards/<board_id>/files/` (Node parity, P0-8).
+                                            let mut sync_targets: Vec<BoardFileSyncTarget<'_>> = Vec::new();
+                                            if !staged_files.is_empty() {
+                                                for peer_mid in &concrete_peers {
+                                                    for f in &staged_files {
+                                                        sync_targets.push(BoardFileSyncTarget::File {
+                                                            file_id: f.file_id.as_str(),
+                                                            peer_machine_id: peer_mid.as_str(),
+                                                            status: BoardFileSyncStatus::Pending,
+                                                        });
+                                                    }
+                                                }
+                                            }
+
+                                            match store.append_board_post_with_files(
+                                                BoardPostAppend {
+                                                    board_id: bid,
+                                                    host_machine_id: &engine.local_machine_id,
+                                                    post: BoardPostDraft {
+                                                        author: &author,
+                                                        body,
+                                                        mentions: &mentions,
+                                                        files: &staged_files,
+                                                        created_at,
+                                                        origin_client_post_id: origin_id,
+                                                    },
+                                                },
+                                                BoardPostFileWork {
+                                                    staged_ops: &[],
+                                                    sync_targets: &sync_targets,
+                                                },
+                                            ) {
+                                                Ok(res) => {
+                                                    if res.deduplicated {
+                                                        for p in &created_disk_paths {
+                                                            let _ = fs::remove_file(p);
+                                                        }
+                                                    } else {
+                                                        crate::serve::engine::board_notifier::enqueue_post_notifications(
+                                                            &mut store,
+                                                            &board,
+                                                            &res.post,
+                                                            &engine.local_machine_id,
+                                                        );
+                                                    }
+                                                    acks.push(json!({
+                                                        "ok": true,
+                                                        "board_id": bid,
+                                                        "local_post_id": local_post_id,
+                                                        "acked_seq": res.post.seq,
+                                                        "acked_state_version": board.state_version,
+                                                        "acked_meta_version": board.meta_version,
+                                                    }));
+                                                }
+                                                Err(StoreError::Sqlite(_)) => {
+                                                    // Transient SQLite busy/IO error: clean up newly staged files and retain M4 event for retry!
+                                                    for p in &created_disk_paths {
+                                                        let _ = fs::remove_file(p);
+                                                    }
+                                                    return false;
+                                                }
+                                                Err(err) => {
+                                                    for p in &created_disk_paths {
+                                                        let _ = fs::remove_file(p);
+                                                    }
+                                                    let err_code = match err {
+                                                        StoreError::Conflict(c) => c,
+                                                        StoreError::Invalid(c) => c,
+                                                        _ => "board_post_conflict",
+                                                    };
+                                                    acks.push(json!({
+                                                        "ok": false,
+                                                        "board_id": bid,
+                                                        "local_post_id": local_post_id,
+                                                        "status": "rejected",
+                                                        "error_code": err_code,
+                                                    }));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -785,16 +1477,30 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
                     payload.get("post"),
                 ) {
                     let st_ver = payload.get("state_version").and_then(Value::as_i64).unwrap_or(0);
-                    if let Some(seq) = apply_single_wire_post(
+                    let archived = store
+                        .get_board(bid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|br| br.status == BoardStatus::Archived);
+                    let mut dummy_tasks = HashMap::new();
+                    let mut dummy_ready = Vec::new();
+                    if apply_single_wire_post(
                         engine,
                         &mut store,
                         &event.from_machine,
                         bid,
+                        archived,
                         st_ver,
                         post_val,
                         &event.relay_id,
-                    ) {
-                        acks.push(json!({ "board_id": bid, "acked_seq": seq }));
+                        &staged_by_name,
+                        &mut dummy_tasks,
+                        &mut dummy_ready,
+                    )
+                    .is_some()
+                    {
+                        let contiguous_seq = store.get_contiguous_board_seq(bid).unwrap_or(0);
+                        acks.push(json!({ "board_id": bid, "acked_seq": contiguous_seq }));
                     }
                 }
             }
@@ -813,27 +1519,45 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
                     "final_state_version": a["tombstone_version"],
                 }));
             } else {
-                let st_ver = a.get("acked_state_version").cloned().unwrap_or(json!(0));
-                let seq = a.get("acked_seq").cloned().unwrap_or(json!(0));
+                let ok_flag = a.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 let lpid = a.get("local_post_id").and_then(Value::as_str);
-                boards_ack.push(json!({
-                    "ok": true,
+                let mut b_entry = json!({
+                    "ok": ok_flag,
                     "board_id": a["board_id"],
                     "local_post_id": a.get("local_post_id").cloned().unwrap_or(Value::Null),
-                    "acked_seq": seq,
-                    "state_version": st_ver,
-                    "acked_state_version": st_ver,
-                    "acked_meta_version": a.get("acked_meta_version").cloned().unwrap_or(json!(0)),
-                }));
+                });
+                if let Some(seq) = a.get("acked_seq") {
+                    b_entry["acked_seq"] = seq.clone();
+                }
+                if let Some(st_ver) = a.get("acked_state_version") {
+                    b_entry["state_version"] = st_ver.clone();
+                    b_entry["acked_state_version"] = st_ver.clone();
+                }
+                if let Some(mv) = a.get("acked_meta_version") {
+                    b_entry["acked_meta_version"] = mv.clone();
+                }
+                if let Some(fa) = a.get("files_acked") {
+                    b_entry["files_acked"] = fa.clone();
+                }
+                if let Some(ff) = a.get("files_failed") {
+                    b_entry["files_failed"] = ff.clone();
+                }
+                boards_ack.push(b_entry);
                 if let Some(lp) = lpid {
-                    control_replies.push(json!({
-                        "ok": true,
-                        "status": "acked",
+                    let st_ver = a.get("acked_state_version").cloned().unwrap_or(json!(0));
+                    let seq = a.get("acked_seq").cloned().unwrap_or(json!(0));
+                    let mut cr = json!({
+                        "ok": ok_flag,
+                        "status": a.get("status").and_then(Value::as_str).unwrap_or(if ok_flag { "acked" } else { "rejected" }),
                         "board_id": a["board_id"],
                         "local_post_id": lp,
                         "seq": seq,
                         "state_version": st_ver,
-                    }));
+                    });
+                    if let Some(ec) = a.get("error_code").and_then(Value::as_str) {
+                        cr["error_code"] = json!(ec);
+                    }
+                    control_replies.push(cr);
                 }
             }
         }
@@ -855,35 +1579,42 @@ async fn ingest_board_sync_frame(engine: &Arc<CoreEngine>, event: &RelayInboundE
             event,
             "board_ack",
             "board_ack",
-            json!({ "kind": "board_ack", "relay_data": ack_payload }),
+            json!({ "kind": "board_ack" }),
             body,
         )
         .await;
     }
+    true
 }
 
 /// CRITICAL (B/P0-6): In Node `board-sync.mjs:1340-1435`, `op: "board_dissolved"` is a
 /// RECOVERABLE manual-dissolve archive (`status: "archived", archive_reason: "manual_dissolve"`),
 /// NEVER an irreversible permanent deletion tombstone! Send `board_ack` back so host stops retrying.
-async fn ingest_board_dissolved(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) {
+async fn ingest_board_dissolved(engine: &Arc<CoreEngine>, event: &RelayInboundEvent) -> bool {
     let Some(payload) = extract_board_sync_payload(event) else {
-        return;
+        return true;
     };
     let applied = {
         let mut store = engine.lock_store();
-        apply_snapshot_from_wire(&mut store, &event.from_machine, &payload, true)
+        match apply_snapshot_from_wire(&mut store, &event.from_machine, &payload, true) {
+            Ok(v) => v,
+            Err(StoreError::Sqlite(_)) => return false,
+            Err(_) => None,
+        }
     };
-    if let Some((bid, st_ver, meta_ver, arch_ver)) = applied {
+    if let Some((bid, st_ver, acked_meta_opt, arch_ver)) = applied {
         let dissolve_ver = arch_ver.max(st_ver);
-        let ack_entry = json!({
+        let mut ack_entry = json!({
             "ok": true,
             "board_id": bid,
             "acked_seq": 0,
             "state_version": st_ver,
             "acked_state_version": st_ver,
-            "acked_meta_version": meta_ver,
             "notified_dissolve_version": dissolve_ver,
         });
+        if let Some(mv) = acked_meta_opt {
+            ack_entry["acked_meta_version"] = json!(mv);
+        }
         let ack_payload = json!({
             "kind": "board_ack",
             "acks": [ack_entry.clone()],
@@ -896,11 +1627,12 @@ async fn ingest_board_dissolved(engine: &Arc<CoreEngine>, event: &RelayInboundEv
             event,
             "board_ack",
             "board_dissolved_ack",
-            json!({ "kind": "board_ack", "relay_data": ack_payload }),
+            json!({ "kind": "board_ack" }),
             body,
         )
         .await;
     }
+    true
 }
 
 fn ingest_board_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
@@ -908,11 +1640,116 @@ fn ingest_board_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
         return;
     };
     let now = now_iso();
+    let now_ms = Utc::now().timestamp_millis();
     let mut store = engine.lock_store();
+
+    // Track settled `(board_id, file_id)` pairs so dual `acks[]` + `boards[]` wire arrays never double-increment retries!
+    let mut settled_file_acks: HashSet<(String, String)> = HashSet::new();
+    let mut settled_file_fails: HashSet<(String, String)> = HashSet::new();
+
+    let settle_board_file_acks = |store: &mut crate::serve::store::CoreStore,
+                                  settled_acks: &mut HashSet<(String, String)>,
+                                  settled_fails: &mut HashSet<(String, String)>,
+                                  board_id: &str,
+                                  entry: &Value| {
+        let host_ok = store
+            .get_board(board_id)
+            .ok()
+            .flatten()
+            .is_some_and(|b| b.host_machine_id == engine.local_machine_id);
+        if !host_ok {
+            return;
+        }
+        if let Some(arr) = entry.get("files_acked").and_then(Value::as_array) {
+            for fid_val in arr {
+                let Some(fid) = fid_val.as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if !settled_acks.insert((board_id.to_string(), fid.to_string())) {
+                    continue;
+                }
+                if let Ok(Some(cur)) = store.get_board_file_sync_item(board_id, fid, &event.from_machine) {
+                    if cur.status != BoardFileSyncStatus::Acked {
+                        let _ = store.patch_board_file_sync_status(
+                            board_id,
+                            fid,
+                            &event.from_machine,
+                            BoardFileSyncPatch {
+                                expected_status: cur.status,
+                                status: BoardFileSyncStatus::Acked,
+                                retry_count: Some(0),
+                                next_retry_at: Some(0),
+                                last_error: Some(None),
+                                now_iso: &now,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(arr) = entry.get("files_failed").and_then(Value::as_array) {
+            for fail in arr {
+                let Some(fid) = fail.get("file_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if !settled_fails.insert((board_id.to_string(), fid.to_string())) {
+                    continue;
+                }
+                let code = fail
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("file_sync_failed");
+                if let Ok(Some(cur)) = store.get_board_file_sync_item(board_id, fid, &event.from_machine) {
+                    if cur.status == BoardFileSyncStatus::Acked {
+                        continue;
+                    }
+                    let next_retry = cur.retry_count.saturating_add(1);
+                    let permanent = matches!(
+                        code.trim().to_ascii_lowercase().as_str(),
+                        "board_file_hash_conflict"
+                            | "board_file_too_large"
+                            | "board_quota_exceeded"
+                            | "invalid_input"
+                            | "invalid_attachment"
+                            | "source_file_missing"
+                            | "host_authority_mismatch"
+                            | "relay_bundle_too_large"
+                            | "relay_bundle_entry_too_large"
+                            | "relay_file_route_denied"
+                            | "relay_attachment_path_not_allowed"
+                    ) || next_retry > 8;
+                    let (target_status, next_at) = if permanent {
+                        (BoardFileSyncStatus::Failed, 0)
+                    } else {
+                        let shift = next_retry.saturating_sub(1).clamp(0, 4) as u32;
+                        let backoff = 15_000i64.saturating_mul(1i64 << shift).min(300_000);
+                        (BoardFileSyncStatus::Pending, now_ms + backoff)
+                    };
+                    let _ = store.patch_board_file_sync_status(
+                        board_id,
+                        fid,
+                        &event.from_machine,
+                        BoardFileSyncPatch {
+                            expected_status: cur.status,
+                            status: target_status,
+                            retry_count: Some(next_retry),
+                            next_retry_at: Some(next_at),
+                            last_error: Some(Some(code)),
+                            now_iso: &now,
+                        },
+                    );
+                }
+            }
+        }
+    };
 
     // Only transition outbox when `event.from_machine` owns `item.host_machine_id`,
     // and map rejections honestly to RejectedArchived/RejectedDeleted/DeadLetter (NEVER false Acked!).
+    // Must accept `Dispatching` as well so fast LAN/loopback ACKs arriving before sender finishes patch never get dropped!
+    let mut outbox_dirs_to_cleanup: Vec<String> = Vec::new();
     let settle_outbox = |store: &mut crate::serve::store::CoreStore,
+                         cleanup_dirs: &mut Vec<String>,
                          local_post_id: &str,
                          ok_flag: bool,
                          status_hint: Option<&str>,
@@ -923,24 +1760,37 @@ fn ingest_board_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
             }
             if matches!(
                 item.status,
-                crate::serve::store::BoardOutboxStatus::Sent
+                crate::serve::store::BoardOutboxStatus::Pending
+                    | crate::serve::store::BoardOutboxStatus::Dispatching
+                    | crate::serve::store::BoardOutboxStatus::Sent
                     | crate::serve::store::BoardOutboxStatus::Unknown
-                    | crate::serve::store::BoardOutboxStatus::Pending
             ) {
                 let target_status = if ok_flag {
                     crate::serve::store::BoardOutboxStatus::Acked
                 } else {
-                    match status_hint.or(err_code) {
-                        Some("rejected_archived" | "board_archived") => {
-                            crate::serve::store::BoardOutboxStatus::RejectedArchived
-                        }
-                        Some("rejected_deleted" | "board_deleted_tombstone" | "board_not_found") => {
-                            crate::serve::store::BoardOutboxStatus::RejectedDeleted
-                        }
-                        _ => crate::serve::store::BoardOutboxStatus::DeadLetter,
+                    let is_archived = matches!(
+                        status_hint,
+                        Some("rejected_archived" | "board_archived")
+                    ) || matches!(
+                        err_code,
+                        Some("rejected_archived" | "board_archived")
+                    );
+                    let is_deleted = matches!(
+                        status_hint,
+                        Some("rejected_deleted" | "board_deleted_tombstone" | "board_not_found")
+                    ) || matches!(
+                        err_code,
+                        Some("rejected_deleted" | "board_deleted_tombstone" | "board_not_found")
+                    );
+                    if is_archived {
+                        crate::serve::store::BoardOutboxStatus::RejectedArchived
+                    } else if is_deleted {
+                        crate::serve::store::BoardOutboxStatus::RejectedDeleted
+                    } else {
+                        crate::serve::store::BoardOutboxStatus::DeadLetter
                     }
                 };
-                let _ = store.patch_board_outbox_status(
+                if let Ok(Some(_)) = store.patch_board_outbox_status(
                     local_post_id,
                     crate::serve::store::BoardOutboxPatch {
                         expected_status: item.status,
@@ -951,9 +1801,49 @@ fn ingest_board_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
                         last_error_code: if ok_flag { None } else { Some(err_code.or(status_hint)) },
                         now_iso: &now,
                     },
-                );
+                ) {
+                    cleanup_dirs.push(local_post_id.to_string());
+                }
             }
         }
+    };
+
+    let advance_host_sync = |store: &mut crate::serve::store::CoreStore,
+                             board_id: &str,
+                             entry: &Value| {
+        // Only the board's host machine maintains `board_sync_state` for peers (P2-2)!
+        let is_host = store
+            .get_board(board_id)
+            .ok()
+            .flatten()
+            .is_some_and(|b| b.host_machine_id == engine.local_machine_id);
+        if !is_host {
+            return;
+        }
+        let seq_opt = entry.get("acked_seq").and_then(Value::as_i64);
+        let st_opt = entry
+            .get("acked_state_version")
+            .or_else(|| entry.get("state_version"))
+            .and_then(Value::as_i64);
+        let mv_opt = entry
+            .get("acked_meta_version")
+            .or_else(|| entry.get("meta_version"))
+            .and_then(Value::as_i64);
+        let dv_opt = entry.get("notified_dissolve_version").and_then(Value::as_i64);
+        if seq_opt.is_none() && st_opt.is_none() && mv_opt.is_none() && dv_opt.is_none() {
+            return;
+        }
+        let _ = store.advance_board_sync_state(
+            board_id,
+            &event.from_machine,
+            BoardSyncAdvance {
+                acked_seq: seq_opt.unwrap_or(0).max(0),
+                acked_state_version: st_opt.unwrap_or(0).max(0),
+                acked_meta_version: mv_opt.unwrap_or(0).max(0),
+                notified_dissolve_version: dv_opt.unwrap_or(0).max(0),
+                synced_at: Some(&now),
+            },
+        );
     };
 
     if let Some(acks) = payload.get("acks").and_then(Value::as_array) {
@@ -962,16 +1852,22 @@ fn ingest_board_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
                 if let Some(lpid) = ack.get("local_post_id").and_then(Value::as_str) {
                     settle_outbox(
                         &mut store,
+                        &mut outbox_dirs_to_cleanup,
                         lpid,
                         false,
                         ack.get("status").and_then(Value::as_str),
-                        ack.pointer("/error/code").and_then(Value::as_str),
+                        ack.pointer("/error/code")
+                            .or_else(|| ack.get("error_code"))
+                            .and_then(Value::as_str),
                     );
+                }
+                if let Some(bid) = ack.get("board_id").and_then(Value::as_str) {
+                    settle_board_file_acks(&mut store, &mut settled_file_acks, &mut settled_file_fails, bid, ack);
                 }
                 continue;
             }
             if let Some(lpid) = ack.get("local_post_id").and_then(Value::as_str) {
-                settle_outbox(&mut store, lpid, true, None, None);
+                settle_outbox(&mut store, &mut outbox_dirs_to_cleanup, lpid, true, None, None);
             }
             let Some(bid) = ack.get("board_id").and_then(Value::as_str) else {
                 continue;
@@ -984,64 +1880,25 @@ fn ingest_board_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
                 let _ = store.ack_board_tombstone_sync(bid, &event.from_machine, tver);
                 continue;
             }
-            let seq = ack.get("acked_seq").and_then(Value::as_i64).unwrap_or(0);
-            let st = ack
-                .get("acked_state_version")
-                .or_else(|| ack.get("state_version"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let mv = ack
-                .get("acked_meta_version")
-                .or_else(|| ack.get("meta_version"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let dv = ack.get("notified_dissolve_version").and_then(Value::as_i64).unwrap_or(0);
-            let _ = store.advance_board_sync_state(
-                bid,
-                &event.from_machine,
-                BoardSyncAdvance {
-                    acked_seq: seq,
-                    acked_state_version: st,
-                    acked_meta_version: mv,
-                    notified_dissolve_version: dv,
-                    synced_at: Some(&now),
-                },
-            );
+            advance_host_sync(&mut store, bid, ack);
+            settle_board_file_acks(&mut store, &mut settled_file_acks, &mut settled_file_fails, bid, ack);
         }
     }
 
     if let Some(boards) = payload.get("boards").and_then(Value::as_array) {
         for b in boards {
             if b.get("ok").and_then(Value::as_bool) == Some(false) {
+                if let Some(bid) = b.get("board_id").and_then(Value::as_str) {
+                    settle_board_file_acks(&mut store, &mut settled_file_acks, &mut settled_file_fails, bid, b);
+                }
                 continue;
             }
             if let Some(lpid) = b.get("local_post_id").and_then(Value::as_str) {
-                settle_outbox(&mut store, lpid, true, None, None);
+                settle_outbox(&mut store, &mut outbox_dirs_to_cleanup, lpid, true, None, None);
             }
             if let Some(bid) = b.get("board_id").and_then(Value::as_str) {
-                let seq = b.get("acked_seq").and_then(Value::as_i64).unwrap_or(0);
-                let st = b
-                    .get("acked_state_version")
-                    .or_else(|| b.get("state_version"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let mv = b
-                    .get("acked_meta_version")
-                    .or_else(|| b.get("meta_version"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let dv = b.get("notified_dissolve_version").and_then(Value::as_i64).unwrap_or(0);
-                let _ = store.advance_board_sync_state(
-                    bid,
-                    &event.from_machine,
-                    BoardSyncAdvance {
-                        acked_seq: seq,
-                        acked_state_version: st,
-                        acked_meta_version: mv,
-                        notified_dissolve_version: dv,
-                        synced_at: Some(&now),
-                    },
-                );
+                advance_host_sync(&mut store, bid, b);
+                settle_board_file_acks(&mut store, &mut settled_file_acks, &mut settled_file_fails, bid, b);
             }
         }
     }
@@ -1079,8 +1936,12 @@ fn ingest_board_ack(engine: &CoreEngine, event: &RelayInboundEvent) {
                 .pointer("/error/code")
                 .or_else(|| cr.get("error_code"))
                 .and_then(Value::as_str);
-            settle_outbox(&mut store, lpid, ok_flag, st_hint, err_code);
+            settle_outbox(&mut store, &mut outbox_dirs_to_cleanup, lpid, ok_flag, st_hint, err_code);
         }
+    }
+    drop(store);
+    for lpid in outbox_dirs_to_cleanup {
+        cleanup_board_outbox_dir(&engine.state_dir, &lpid);
     }
 }
 

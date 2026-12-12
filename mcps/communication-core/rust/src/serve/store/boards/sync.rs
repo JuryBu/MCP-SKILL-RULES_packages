@@ -152,6 +152,25 @@ impl CoreStore {
         select_file_sync(&self.conn, board_id, file_id, peer_machine_id)
     }
 
+    pub fn enqueue_board_file_sync_item(
+        &mut self,
+        board_id: &str,
+        file_id: &str,
+        peer_machine_id: &str,
+        seq: i64,
+        now_iso: &str,
+    ) -> StoreResult<bool> {
+        check_file_sync_key(board_id, file_id, peer_machine_id)?;
+        number(seq, 1, MAX_SAFE_INTEGER, "board_seq")?;
+        validate_timestamp(now_iso)?;
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO board_file_sync_queue (board_id, file_id, peer_machine_id, seq, status, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+            params![board_id, file_id, peer_machine_id, seq, now_iso],
+        )?;
+        Ok(inserted == 1)
+    }
+
     pub fn list_due_board_file_sync_items(
         &self,
         peer_machine_id: &str,

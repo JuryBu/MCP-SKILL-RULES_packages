@@ -29,11 +29,13 @@ pub struct BoardPostFile {
     pub safe_name: String,
     pub bytes: i64,
     pub sha256: String,
+    #[serde(default)]
     pub rel_path: String,
     #[serde(default)]
     pub local_status: BoardFileLocalStatus,
     #[serde(default)]
     pub sync_machines: Vec<String>,
+    #[serde(default)]
     pub uploaded_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_id: Option<String>,
