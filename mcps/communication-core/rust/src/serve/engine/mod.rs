@@ -306,10 +306,28 @@ impl CoreEngine {
                     let real_route_key = legacy_adapter
                         .and_then(|a| a.extra.get("route_key").and_then(Value::as_str))
                         .unwrap_or(&route.binding_id);
-                    let att_roots: Vec<String> = legacy_adapter
+                    let mut att_roots: Vec<String> = Vec::new();
+                    let mut seen_root_keys: HashSet<String> = HashSet::new();
+                    let mut push_root = |raw: &str| {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return;
+                        }
+                        let norm_key = normalize_attachment_root_dedupe_key(trimmed);
+                        if seen_root_keys.insert(norm_key) {
+                            att_roots.push(trimmed.to_string());
+                        }
+                    };
+                    if let Some(arr) = legacy_adapter
                         .and_then(|a| a.extra.get("allowed_attachment_roots").and_then(Value::as_array))
-                        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                        .unwrap_or_default();
+                    {
+                        for item in arr.iter().filter_map(Value::as_str) {
+                            push_root(item);
+                        }
+                    }
+                    for extra_root in &cl.allowed_attachment_roots {
+                        push_root(extra_root);
+                    }
                     // Production delivery_timeout_ms (20s) is slightly tight when CatLink Bridge waits for
                     // multi-cloud fanoutAllNodes; give CatLink 30s by default unless an explicit timeout_ms
                     // or short test timeout (<10s) is configured.
@@ -997,4 +1015,23 @@ fn load_codex_client_from_file(path: &Path, timeout_ms: u64) -> Result<CodexProx
     CodexProxyClient::new(base_url, token, read_tok, timeout_ms)
         .map(|c| c.with_relay(relay))
         .map_err(|e| e.to_string())
+}
+
+fn normalize_attachment_root_dedupe_key(raw: &str) -> String {
+    let base = fs::canonicalize(raw)
+        .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string())
+        .unwrap_or_else(|_| raw.trim().to_string());
+    if cfg!(windows) {
+        let mut s = base.replace('/', "\\");
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        s.to_ascii_lowercase()
+    } else {
+        let mut s = base;
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    }
 }

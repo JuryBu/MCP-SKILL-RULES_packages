@@ -164,6 +164,8 @@ pub struct CatLinkOutboundConfig {
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
+    pub allowed_attachment_roots: Vec<String>,
+    #[serde(default)]
     pub routes: Vec<CatLinkRouteConfig>,
 }
 

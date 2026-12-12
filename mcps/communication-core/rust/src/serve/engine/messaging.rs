@@ -1173,10 +1173,11 @@ async fn dispatch_target_bucket(
                 ("accepted", Some("accepted"), Value::Null, ev)
             }
             DeliveryExecOutcome::Busy(code, msg) => {
-                let delay = engine.record_delivery_busy_backoff(&delivery_id);
+                let mut delay = engine.record_delivery_busy_backoff(&delivery_id);
                 let is_target_level_failure = matches!(
                     code.as_str(),
                     "unavailable"
+                        | "catlink_bridge_unavailable"
                         | "relay_transport_busy"
                         | "relay_rate_limited"
                         | "NODE_BUSY"
@@ -1186,9 +1187,9 @@ async fn dispatch_target_bucket(
                         | "windsurf_bridge_spawn_failed"
                 );
                 if is_target_level_failure {
-                    // Target-level failure (`unavailable`, `relay_transport_busy`, etc.):
+                    // Target-level failure (`unavailable`, `catlink_bridge_unavailable`, etc.):
                     // apply shared target backoff so 32 queued offline rows NEVER storm RPCs!
-                    engine.record_target_unavailable_backoff(target_key);
+                    delay = delay.max(engine.record_target_unavailable_backoff(target_key));
                     hit_target_backoff = true;
                 } else if delivery_policy == "when_idle" {
                     // Normal `when_idle` busy MUST NOT block urgent `next_model_boundary` sends
@@ -1319,6 +1320,7 @@ pub async fn reconcile_unknown_catlink_deliveries_once(engine: &Arc<CoreEngine>)
     let mut after_id: Option<String> = None;
     let mut promoted = 0usize;
     let mut queried_this_pass = 0usize;
+    let mut unavailable_adapters: HashSet<String> = HashSet::new();
 
     loop {
         if engine.shutdown.is_cancelled() || queried_this_pass >= 64 {
@@ -1350,6 +1352,9 @@ pub async fn reconcile_unknown_catlink_deliveries_once(engine: &Arc<CoreEngine>)
                 continue;
             };
             if !adapter_id.starts_with("catlink-owner:") {
+                continue;
+            }
+            if unavailable_adapters.contains(adapter_id) {
                 continue;
             }
             let Some(client) = engine.catlink_clients.get(adapter_id).cloned() else {
@@ -1402,39 +1407,47 @@ pub async fn reconcile_unknown_catlink_deliveries_once(engine: &Arc<CoreEngine>)
             engine.record_catlink_query_backoff(&delivery_id);
             queried_this_pass += 1;
 
-            if let Ok(receipt) = client.query_outbound(&message_id, &delivery_id).await {
-                let patch = json!({
-                    "status": "accepted",
-                    "updated_at": now_iso(),
-                    "error": Value::Null,
-                    "evidence": {
-                        "outcome": "accepted",
-                        "delivery_id": delivery_id,
+            match client.query_outbound(&message_id, &delivery_id).await {
+                Ok(receipt) => {
+                    let patch = json!({
+                        "status": "accepted",
+                        "updated_at": now_iso(),
+                        "error": Value::Null,
                         "evidence": {
-                            "operation": "query",
-                            "kind": "receipt",
-                            "native_receipt": receipt,
+                            "outcome": "accepted",
+                            "delivery_id": delivery_id,
+                            "evidence": {
+                                "operation": "query",
+                                "kind": "receipt",
+                                "native_receipt": receipt,
+                            }
                         }
+                    });
+                    let transitioned = {
+                        let mut store = engine.lock_store();
+                        store
+                            .commit_delivery_transition(
+                                &delivery_id,
+                                "unknown",
+                                prev_attempt,
+                                &patch,
+                                Some("accepted"),
+                            )
+                            .ok()
+                            .flatten()
+                    };
+                    if transitioned.is_some() {
+                        engine.clear_catlink_query_backoff(&delivery_id);
+                        engine.notify_message_event(&message_id);
+                        promoted += 1;
                     }
-                });
-                let transitioned = {
-                    let mut store = engine.lock_store();
-                    store
-                        .commit_delivery_transition(
-                            &delivery_id,
-                            "unknown",
-                            prev_attempt,
-                            &patch,
-                            Some("accepted"),
-                        )
-                        .ok()
-                        .flatten()
-                };
-                if transitioned.is_some() {
-                    engine.clear_catlink_query_backoff(&delivery_id);
-                    engine.notify_message_event(&message_id);
-                    promoted += 1;
                 }
+                Err(crate::serve::channels::catlink::CatLinkError::BridgeUnavailable(_)) => {
+                    // Short-circuit remaining rows on the same unreachable CatLink bridge this pass
+                    // so we avoid serial N * ~2s WSAECONNREFUSED stalls and premature backoff escalation.
+                    unavailable_adapters.insert(adapter_id.to_string());
+                }
+                Err(_) => {}
             }
         }
 
@@ -2277,6 +2290,18 @@ async fn execute_single_delivery(
                     "native_receipt": receipt,
                 }
             })),
+            Err(crate::serve::channels::catlink::CatLinkError::InvalidConfig(detail)) => {
+                DeliveryExecOutcome::FailedBeforeSend(
+                    "catlink_config_invalid".to_string(),
+                    format!("猫猫连线配置或请求构造无效: {detail}"),
+                )
+            }
+            Err(crate::serve::channels::catlink::CatLinkError::BridgeUnavailable(detail)) => {
+                DeliveryExecOutcome::Busy(
+                    "catlink_bridge_unavailable".to_string(),
+                    format!("猫猫连线网关暂不可达（建连未成，等待自动重投）: {detail}"),
+                )
+            }
             Err(crate::serve::channels::catlink::CatLinkError::BridgeRejected(_)) => {
                 DeliveryExecOutcome::FailedBeforeSend(
                     "catlink_bridge_rejected".to_string(),

@@ -1814,3 +1814,358 @@ async fn catlink_slow_receipt_timeout_reconciles_from_unknown_to_accepted() {
     mock_server.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn catlink_bridge_restart_connect_refused_retries_and_delivers_after_recovery() {
+    use std::sync::{Arc, Mutex};
+
+    use comm_core::serve::config::ServiceConfig;
+    use comm_core::serve::engine::messaging::{dispatch_pending_once, handle_send_message};
+    use comm_core::serve::engine::CoreEngine;
+    use comm_core::serve::store::{CoreStore, StoreIdentity};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_full_http_request(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Result<(String, Vec<u8>), String> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = sock
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("read headers failed: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF before complete HTTP headers".to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 65_536 {
+                return Err("HTTP headers exceeded 64 KiB".to_string());
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_len = header_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("read body failed: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF before complete HTTP body".to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok((header_str, buf[header_end..header_end + content_len].to_vec()))
+    }
+
+    // 1) Reserve an unused loopback port and drop it to simulate CatLink Bridge being down during upgrade restart.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bridge_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let expected_token = "catlink-restart-e2e-token-0123456789abcdef";
+    let root = temp_dir("catlink-restart-retry");
+    let state_dir = root.join("state");
+    let legacy_att_dir = root.join("qq-outgoing");
+    let shared_att_dir = root.join("owner-outgoing");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&legacy_att_dir).unwrap();
+    fs::create_dir_all(&shared_att_dir).unwrap();
+    let shared_att_file = shared_att_dir.join("probe-shared.txt");
+    fs::write(&shared_att_file, b"catlink-shared-root-payload").unwrap();
+
+    // Test path-variant deduplication (forward slashes + trailing slash + whitespace)
+    let legacy_variant_slash = format!("{}/", legacy_att_dir.to_string_lossy().replace('\\', "/"));
+
+    let store = CoreStore::open(&state_dir.join("core.sqlite")).unwrap();
+    let cfg: ServiceConfig = serde_json::from_value(json!({
+        "local_machine_id": "development",
+        "delivery_timeout_ms": 500,
+        "adapters": [
+            {
+                "id": "napcat-owner-private",
+                "kind": "napcat_owner",
+                "base_url": "http://127.0.0.1:14588/napcat/mcp",
+                "route_key": "owner-private",
+                "conversation_id": "core-test",
+                "allowed_attachment_roots": [format!("  {}  ", legacy_att_dir.to_string_lossy())]
+            }
+        ],
+        "principals": [
+            {
+                "id": "authorized-antigravity-host",
+                "token": "tok-ag-catlink-restart-0123456789",
+                "identity": { "machine_id": "development", "host": "antigravity", "surface": "desktop", "conversation_id": "*" },
+                "caller_scope": { "machine_id": "development", "host": "antigravity", "surface": "desktop" },
+                "allowed_targets": ["owner-private"],
+                "allowed_target_scopes": [],
+                "origin_kinds": ["agent_message"]
+            }
+        ],
+        "targets": [
+            {
+                "machine_id": "development",
+                "host": "qq",
+                "surface": "private",
+                "conversation_id": "owner-private",
+                "binding_id": "owner-private",
+                "binding_generation": 1,
+                "adapter_id": "napcat-owner-private",
+                "capabilities": { "next_model_boundary": true, "when_idle": false }
+            }
+        ],
+        "conversation_routes": [],
+        "catlink_outbound": {
+            "base_url": format!("http://127.0.0.1:{bridge_port}"),
+            "bearer_token": expected_token,
+            "timeout_ms": 500,
+            "allowed_attachment_roots": [
+                legacy_variant_slash,
+                shared_att_dir.to_string_lossy().to_string(),
+                ""
+            ],
+            "routes": [
+                { "binding_id": "owner-private", "mode": "catlink_primary" }
+            ]
+        }
+    }))
+    .unwrap();
+
+    let engine = CoreEngine::build(store, cfg, state_dir, None).unwrap();
+
+    // Verify optional `catlink_outbound.allowed_attachment_roots` merged & deduplicated across slash variants
+    let merged_roots = engine
+        .catlink_attachment_roots
+        .get("catlink-owner:owner-private")
+        .expect("catlink attachment roots present");
+    assert_eq!(
+        merged_roots.len(),
+        2,
+        "must preserve trimmed legacy root and deduplicate slash/trailing variants: {merged_roots:?}"
+    );
+
+    let principal = engine.config.principals[0].clone();
+    let caller = StoreIdentity {
+        machine_id: "development".to_string(),
+        host: "antigravity".to_string(),
+        surface: "desktop".to_string(),
+        conversation_id: "44444444-4444-4444-8444-444444444444".to_string(),
+    };
+
+    let send_one = |dedupe: &str, text: &str, atts: Vec<String>| {
+        let eng = Arc::clone(&engine);
+        let p = principal.clone();
+        let c = caller.clone();
+        let d = dedupe.to_string();
+        let t = text.to_string();
+        async move {
+            let res = handle_send_message(
+                &eng,
+                &p,
+                &c,
+                &json!({
+                    "target": {
+                        "machine_id": "development",
+                        "host": "qq",
+                        "surface": "private",
+                        "conversation_id": "owner-private",
+                        "binding_id": "owner-private",
+                        "binding_generation": 1
+                    },
+                    "dedupe_key": d,
+                    "text": t,
+                    "attachment_refs": atts,
+                    "reply_required": false
+                }),
+            )
+            .await
+            .unwrap();
+            (
+                res["message"]["message_id"].as_str().unwrap().to_string(),
+                res["delivery"]["delivery_id"].as_str().unwrap().to_string(),
+            )
+        }
+    };
+
+    let (msg1, del1) = send_one("cl-restart-1", "first message during bridge restart", vec![]).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let (msg2, del2) = send_one(
+        "cl-restart-2",
+        "second message with shared-root attachment",
+        vec![shared_att_file.to_string_lossy().to_string()],
+    )
+    .await;
+
+    // 2) Dispatch while bridge port is down: MUST stay `prepared` (NOT `unknown`!), record `catlink_bridge_unavailable`,
+    //    and apply shared target-level backoff so msg2 is NOT hammered in the same pass!
+    dispatch_pending_once(&engine).await;
+    {
+        let store = engine.lock_store();
+        let d1 = store.get_delivery(&del1).unwrap().unwrap();
+        let m1 = store.get_message(&msg1).unwrap().unwrap();
+        assert_eq!(d1["status"], "prepared", "connect refused must NOT become terminal unknown: {d1}");
+        assert_eq!(m1["delivery_status"], "prepared");
+        assert_eq!(d1["attempt_count"], 1);
+        assert_eq!(d1["error"]["code"], "catlink_bridge_unavailable");
+        assert_eq!(d1["evidence"]["evidence"]["request_sent"], false);
+        assert!(d1["evidence"]["retry_after_ms"].as_u64().unwrap_or(0) >= 2_000);
+
+        let d2 = store.get_delivery(&del2).unwrap().unwrap();
+        assert_eq!(d2["status"], "prepared");
+        assert_eq!(d2["attempt_count"], 0, "shared target backoff must protect queued msg2 from storming");
+    }
+
+    // Immediate second pass while in backoff MUST NOT increase attempts
+    dispatch_pending_once(&engine).await;
+    {
+        let store = engine.lock_store();
+        assert_eq!(store.get_delivery(&del1).unwrap().unwrap()["attempt_count"], 1);
+        assert_eq!(store.get_delivery(&del2).unwrap().unwrap()["attempt_count"], 0);
+    }
+
+    // 3) Bring mock CatLink Bridge back up on the exact same port!
+    let received_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind(("127.0.0.1", bridge_port)).await.unwrap();
+    let recv_srv = Arc::clone(&received_payloads);
+    let errs_srv = Arc::clone(&server_errors);
+    let token_srv = expected_token.to_string();
+
+    let mock_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let recv_c = Arc::clone(&recv_srv);
+            let errs_c = Arc::clone(&errs_srv);
+            let tok_c = token_srv.clone();
+            tokio::spawn(async move {
+                let (headers, body) = match read_full_http_request(&mut sock).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        errs_c.lock().unwrap().push(e);
+                        return;
+                    }
+                };
+                let hdr_low = headers.to_ascii_lowercase();
+                if !headers.starts_with("POST /internal/owner-outbound HTTP/1.1\r\n") {
+                    errs_c.lock().unwrap().push(format!("unexpected request line: {headers}"));
+                }
+                if !hdr_low.contains(&format!("authorization: bearer {}\r\n", tok_c.to_ascii_lowercase())) {
+                    errs_c.lock().unwrap().push("missing or wrong bearer token".to_string());
+                }
+                let req_json: Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        errs_c.lock().unwrap().push(format!("invalid POST JSON body: {e}"));
+                        return;
+                    }
+                };
+                let mid = req_json["message_id"].as_str().unwrap_or("").to_string();
+                let did = req_json["delivery_id"].as_str().unwrap_or("").to_string();
+                if mid.is_empty() || did.is_empty() {
+                    errs_c.lock().unwrap().push(format!("missing message_id/delivery_id in body: {req_json}"));
+                    return;
+                }
+                recv_c.lock().unwrap().push(req_json);
+
+                let resp_body = json!({
+                    "status": "accepted",
+                    "message_id": mid,
+                    "delivery_id": did,
+                    "receipt_id": format!("rcpt_recovered_{did}"),
+                    "persisted_at": "2026-12-12T00:12:00.000Z"
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                if let Err(e) = sock.write_all(resp.as_bytes()).await {
+                    errs_c.lock().unwrap().push(format!("write response failed: {e}"));
+                }
+            });
+        }
+    });
+
+    // 4) Run the REAL background dispatcher loop and verify automatic backoff-expiry redelivery of BOTH messages in order!
+    let bg_handles = engine.spawn_background_loops();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let both_accepted = {
+            let store = engine.lock_store();
+            let s1 = store.get_delivery(&del1).unwrap().unwrap()["status"].as_str().unwrap_or("").to_string();
+            let s2 = store.get_delivery(&del2).unwrap().unwrap()["status"].as_str().unwrap_or("").to_string();
+            s1 == "accepted" && s2 == "accepted"
+        };
+        if both_accepted {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for background dispatcher to redeliver queued CatLink messages after bridge recovery; server_errors={:?}",
+            *server_errors.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert!(
+        server_errors.lock().unwrap().is_empty(),
+        "mock bridge reported protocol/parse errors: {:?}",
+        *server_errors.lock().unwrap()
+    );
+
+    {
+        let store = engine.lock_store();
+        for (mid, did) in [(&msg1, &del1), (&msg2, &del2)] {
+            let d = store.get_delivery(did).unwrap().unwrap();
+            let m = store.get_message(mid).unwrap().unwrap();
+            assert_eq!(d["status"], "accepted");
+            assert_eq!(m["delivery_status"], "accepted");
+            assert!(d["error"].is_null(), "error must be cleared after recovery: {d}");
+            assert_eq!(
+                d["evidence"]["evidence"]["native_receipt"]["receipt_id"],
+                format!("rcpt_recovered_{did}")
+            );
+        }
+    }
+
+    let payloads = received_payloads.lock().unwrap();
+    let received_order: Vec<String> = payloads
+        .iter()
+        .filter_map(|p| p["delivery_id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        received_order,
+        vec![del1.clone(), del2.clone()],
+        "recovered bridge MUST receive both messages exactly once in original FIFO order"
+    );
+    let msg2_atts = payloads[1]["attachments"].as_array().expect("msg2 attachments array");
+    assert_eq!(msg2_atts.len(), 1, "shared-root attachment must be staged and sent on recovery");
+    assert_eq!(msg2_atts[0]["name"], "probe-shared.txt");
+    assert_eq!(msg2_atts[0]["bytes"], 27);
+    assert!(msg2_atts[0]["sha256"].as_str().map(|s| s.len() == 64).unwrap_or(false));
+    drop(payloads);
+
+    engine.shutdown.cancel();
+    for h in bg_handles {
+        let _ = h.await;
+    }
+    mock_server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
