@@ -423,19 +423,11 @@ pub async fn handle(
         } else if r.memory_limit_hit {
             "内存超限".to_string()
         } else if r.timed_out {
-            "execution_timeout（命令已启动后运行超时）".to_string()
+            format!("execution_timeout（{}）", r.start_note())
         } else if r.cancelled {
-            if r.command_started {
-                "已取消（命令已启动）".to_string()
-            } else {
-                "已取消（命令未启动）".to_string()
-            }
+            format!("已取消（{}）", r.start_note())
         } else if let Some(ref et) = r.error_type {
-            if r.command_started {
-                format!("{et}（命令已启动）")
-            } else {
-                format!("{et}（命令未启动）")
-            }
+            format!("{et}（{}）", r.start_note())
         } else if let Some(code) = r.exit_code {
             format!("失败 (exit {code})")
         } else {

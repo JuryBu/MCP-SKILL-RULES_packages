@@ -653,14 +653,12 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn make_temp_job_paths(cfg: &SandboxConfig, prefix: &str) -> (PathBuf, PathBuf) {
-    let base = std::env::temp_dir().join(format!(
-        "sandbox-job-{}-{}-{}",
+    let root = std::path::absolute(&cfg.temp_dir).unwrap_or_else(|_| cfg.temp_dir.clone());
+    let name = format!(
+        "sandbox-job-{}-{}-{}.json",
         std::process::id(),
         prefix,
         uuid::Uuid::new_v4()
-    ));
-    let meta = PathBuf::from(format!("{}.json", base.display()));
-    let ctrl = PathBuf::from(format!("{}.json.control", base.display()));
-    let _ = &cfg.temp_dir;
-    (meta, ctrl)
+    );
+    (root.join(&name), root.join(format!("{name}.control")))
 }

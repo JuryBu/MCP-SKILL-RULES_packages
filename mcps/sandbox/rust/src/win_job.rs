@@ -43,6 +43,27 @@ pub struct JobRunnerMetadata {
     pub cleanup_error_code: Option<i32>,
 }
 
+impl JobRunnerMetadata {
+    pub fn is_final_record(&self) -> bool {
+        self.child_exit_code.is_some() || self.start_error_type.is_some() || self.terminal_confirmed
+    }
+}
+
+fn final_record_path(path: &Path) -> Option<PathBuf> {
+    path.file_name()?
+        .to_str()?
+        .starts_with("sandbox-job-")
+        .then(|| path.with_added_extension("final"))
+}
+
+pub fn cleanup_temp_job(meta_path: &Path, ctrl_path: &Path) {
+    let _ = std::fs::remove_file(meta_path);
+    let _ = std::fs::remove_file(ctrl_path);
+    if let Some(staged) = final_record_path(meta_path) {
+        let _ = std::fs::remove_file(staged);
+    }
+}
+
 /// 构造调用本二进制 `--job-runner` 模式的命令行参数（供 `exec`、`session`、`launch`、`codex` 复用）。
 pub fn build_job_runner_args(
     memory_mb: u64,
@@ -394,9 +415,16 @@ mod imp {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let tmp = PathBuf::from(format!("{}.tmp-{}", path.display(), std::process::id()));
+        let staged = final_record_path(path).filter(|_| meta.is_final_record());
+        let tmp = staged.clone().unwrap_or_else(|| {
+            path.with_added_extension(format!("tmp-{}", std::process::id()))
+        });
         if let Ok(json) = serde_json::to_string(meta) {
-            if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+            if let Err(error) = std::fs::write(&tmp, json.as_bytes()) {
+                if meta.is_final_record() {
+                    eprintln!("WINDOWS_JOB_RUNNER_ERROR: final metadata write failed ({error})");
+                }
+            } else {
                 // Windows 下 std::fs::rename 底层调用 MoveFileExW(MOVEFILE_REPLACE_EXISTING)；
                 // 遇并发读共享冲突时短退避重试 5 次，绝不退回非原子 fs::copy 导致半截 JSON。
                 let mut replaced = false;
@@ -409,11 +437,51 @@ mod imp {
                         break;
                     }
                 }
-                if !replaced {
+                if !replaced && staged.is_none() {
                     let _ = std::fs::remove_file(&tmp);
                 }
             }
         }
+    }
+
+    #[test]
+    fn locked_sample_does_not_hide_final_record() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut config = crate::config::SandboxConfig::from_env();
+        config.temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (path, control) = crate::output::make_temp_job_paths(&config, "exec");
+        assert_eq!(path.parent(), Some(config.temp_dir.as_path()));
+        assert_eq!(path.parent(), control.parent());
+        let mut record = JobRunnerMetadata {
+            peak_memory_bytes: 1024,
+            memory_limit_hit: false,
+            child_exit_code: None,
+            command_started: true,
+            start_error_type: None,
+            start_error_code: None,
+            terminal_confirmed: false,
+            active_processes_at_release: None,
+            cleanup_state: "unconfirmed".into(),
+            cancel_requested: false,
+            cleanup_error_code: None,
+        };
+        write_metadata_atomic(&path, &record);
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        let staged = final_record_path(&path).unwrap();
+        std::fs::write(&staged, b"{").unwrap();
+        assert!(!read_job_metadata(&path).unwrap().is_final_record());
+        record.terminal_confirmed = true;
+        record.child_exit_code = Some(7);
+        record.active_processes_at_release = Some(0);
+        record.cleanup_state = "released".into();
+        write_metadata_atomic(&path, &record);
+        assert!(staged.is_file());
+        assert_eq!(read_job_metadata(&path).unwrap().child_exit_code, Some(7));
+        drop(lock);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_job_metadata(&path).unwrap().child_exit_code, Some(7));
+        cleanup_temp_job(&path, &control);
+        std::fs::remove_dir(&config.temp_dir).unwrap();
     }
 
     fn is_cancel_requested(control_file: Option<&Path>) -> bool {
@@ -1040,8 +1108,22 @@ pub fn decode_gb18030(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(bytes).to_string())
 }
 
-pub fn read_job_metadata(path: &Path) -> Result<JobRunnerMetadata> {
+fn parse_job_metadata(path: &Path) -> Result<JobRunnerMetadata> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed reading job metadata {}", path.display()))?;
     serde_json::from_str(&raw).context("failed parsing job metadata json")
+}
+
+pub fn read_job_metadata(path: &Path) -> Result<JobRunnerMetadata> {
+    let primary = parse_job_metadata(path);
+    if !primary.as_ref().is_ok_and(JobRunnerMetadata::is_final_record) {
+        if let Some(staged) = final_record_path(path) {
+            if let Ok(record) = parse_job_metadata(&staged) {
+                if record.is_final_record() {
+                    return Ok(record);
+                }
+            }
+        }
+    }
+    primary
 }

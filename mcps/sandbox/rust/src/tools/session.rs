@@ -1980,8 +1980,7 @@ async fn terminate_session(session: &Arc<Session>) -> Option<JobRunnerMetadata> 
 }
 
 fn cleanup_job_files(meta_path: &Path, ctrl_path: &Path) {
-    let _ = std::fs::remove_file(meta_path);
-    let _ = std::fs::remove_file(ctrl_path);
+    crate::win_job::cleanup_temp_job(meta_path, ctrl_path);
 }
 
 fn resolve_repl_command(

@@ -100,6 +100,16 @@ pub struct ExecOutcome {
 }
 
 impl ExecOutcome {
+    pub(crate) fn start_note(&self) -> &'static str {
+        if self.command_started {
+            "命令已启动"
+        } else if self.may_have_started {
+            "命令可能已启动，请核实结果，勿自动重试"
+        } else {
+            "命令未启动"
+        }
+    }
+
     pub fn pre_start_error(
         code: impl Into<String>,
         message: impl Into<String>,
@@ -234,7 +244,7 @@ impl ExecOutcome {
             let code = self
                 .error_type
                 .as_deref()
-                .unwrap_or(if self.exit_code.is_some() {
+                .unwrap_or(if self.exit_code.is_some_and(|code| code != 0) {
                     "non_zero_exit"
                 } else {
                     "execution_failed"
@@ -344,6 +354,72 @@ impl ExecOutcome {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct JobCompletion {
+    command_started: bool,
+    may_have_started: bool,
+    exit_code: Option<i32>,
+    error_type: Option<String>,
+}
+
+fn job_completion(
+    record: Option<&win_job::JobRunnerMetadata>,
+    observed_start: bool,
+    has_stdout: bool,
+    interrupted: bool,
+) -> JobCompletion {
+    let start_error = record.and_then(|meta| meta.start_error_type.clone());
+    let command_started = observed_start
+        || record.is_some_and(|meta| meta.command_started)
+        || (start_error.is_none() && has_stdout);
+    let may_have_started = command_started || start_error.is_none();
+    let exit_code = record.and_then(|meta| meta.child_exit_code).map(|code| code as i32);
+    let error_type = if interrupted {
+        None
+    } else if start_error.is_some() {
+        start_error
+    } else if exit_code.is_none() || !command_started {
+        Some("job_runner_metadata_missing".into())
+    } else if !record.is_some_and(|meta| meta.terminal_confirmed) {
+        Some("job_runner_cleanup_unconfirmed".into())
+    } else {
+        None
+    };
+    JobCompletion { command_started, may_have_started, exit_code, error_type }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    #[test]
+    fn missing_record_never_means_not_started_or_nonzero_exit() {
+        for (observed, output) in [(false, false), (false, true), (true, false)] {
+            let result = job_completion(None, observed, output, false);
+            assert!(result.may_have_started);
+            assert_eq!(result.command_started, observed || output);
+            assert_eq!(result.exit_code, None);
+            assert_eq!(result.error_type.as_deref(), Some("job_runner_metadata_missing"));
+            let mut outcome = ExecOutcome::pre_start_error("job_runner_metadata_missing", "未知", 0);
+            outcome.command_started = result.command_started;
+            outcome.may_have_started = result.may_have_started;
+            let value = outcome.to_structured_json();
+            assert_eq!(value["error"]["retryable"], false);
+            assert_eq!(value["mayHaveStarted"], true);
+            assert_eq!(value["error"]["code"], "job_runner_metadata_missing");
+            assert!(!format_status_headline(&outcome).contains("未启动"));
+            outcome.timed_out = true;
+            assert!(!format_status_headline(&outcome).contains("未启动"));
+            outcome.timed_out = false;
+            outcome.cancelled = true;
+            assert!(!format_status_headline(&outcome).contains("未启动"));
+        }
+        assert!(job_completion(None, false, false, true).error_type.is_none());
+        let failed = ExecOutcome::pre_start_error("working_directory_missing", "目录不存在", 0);
+        assert_eq!(failed.start_note(), "命令未启动");
+    }
+}
+
 fn format_status_headline(outcome: &ExecOutcome) -> String {
     if outcome.ok {
         return "✅ 成功".to_string();
@@ -352,26 +428,13 @@ fn format_status_headline(outcome: &ExecOutcome) -> String {
         return "💀 内存超限".to_string();
     }
     if outcome.timed_out {
-        return if outcome.command_started {
-            "⏱️ 超时 (execution_timeout，命令已启动)".to_string()
-        } else {
-            "⏱️ 超时 (execution_timeout，命令未启动)".to_string()
-        };
+        return format!("⏱️ 超时 (execution_timeout，{})", outcome.start_note());
     }
     if outcome.cancelled {
-        return if outcome.command_started {
-            "⏹️ 已取消 (命令已启动)".to_string()
-        } else {
-            "⏹️ 已取消 (命令未启动)".to_string()
-        };
+        return format!("⏹️ 已取消 ({})", outcome.start_note());
     }
     if let Some(ref err_type) = outcome.error_type {
-        let start_note = if outcome.command_started {
-            "命令已启动"
-        } else {
-            "命令未启动"
-        };
-        return format!("❌ 失败 ({err_type}，{start_note})");
+        return format!("❌ 失败 ({err_type}，{})", outcome.start_note());
     }
     if outcome.killed {
         let reason = outcome.kill_reason.as_deref().unwrap_or("killed");
@@ -940,7 +1003,6 @@ pub async fn execute_single(
     let mut kill_reason: Option<String> = None;
     let mut peak_memory_mb: Option<f64> = None;
     let mut command_started = false;
-    let mut start_error_type: Option<String> = None;
 
     let deadline = if params.timeout_ms > 0 {
         Some(tokio::time::Instant::now() + Duration::from_millis(params.timeout_ms))
@@ -950,7 +1012,7 @@ pub async fn execute_single(
     let mut poll_ticker = tokio::time::interval(Duration::from_millis(100));
     poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let exit_status = loop {
+    let runner_status = loop {
         tokio::select! {
             biased;
             res = child.wait() => {
@@ -1017,9 +1079,8 @@ pub async fn execute_single(
     };
 
     // 结束后读取最终 JobRunnerMetadata
-    let mut exit_code: Option<i32> = None;
-    let may_have_started;
-    if let Ok(meta) = win_job::read_job_metadata(&meta_path) {
+    let final_record = win_job::read_job_metadata(&meta_path).ok();
+    if let Some(meta) = &final_record {
         let mb = meta.peak_memory_bytes as f64 / (1024.0 * 1024.0);
         if meta.command_started || meta.peak_memory_bytes > 0 {
             peak_memory_mb = Some(peak_memory_mb.map_or(mb, |prev| prev.max(mb)));
@@ -1029,25 +1090,10 @@ pub async fn execute_single(
             killed = true;
             kill_reason = Some("memory".to_string());
         }
-        command_started = meta.command_started;
-        may_have_started = meta.command_started;
-        if let Some(et) = meta.start_error_type {
-            start_error_type = Some(et);
-        }
-        if command_started {
-            exit_code = meta
-                .child_exit_code
-                .map(|c| c as i32)
-                .or_else(|| exit_status.and_then(|s| s.code()));
-        }
-    } else {
-        // 未能读到 metadata：子进程已 spawn，保守记 may_have_started = true
-        may_have_started = true;
-        exit_code = exit_status.and_then(|s| s.code());
-        if !killed && exit_code != Some(0) {
-            start_error_type = Some("job_runner_metadata_missing".to_string());
-        }
     }
+    let interrupted = killed || timed_out || memory_limit_hit || cancelled;
+    let JobCompletion { command_started, may_have_started, exit_code, error_type: completion_error } =
+        job_completion(final_record.as_ref(), command_started, !stdout_bytes.is_empty(), interrupted);
 
     // 释放资源租约（Drop 也会保证释放）
     lease.release();
@@ -1057,11 +1103,11 @@ pub async fn execute_single(
         && !timed_out
         && !memory_limit_hit
         && !cancelled
-        && start_error_type.is_none()
+        && completion_error.is_none()
         && exit_code == Some(0);
 
-    let error_type = if let Some(ref et) = start_error_type {
-        Some(et.clone())
+    let error_type = if completion_error.is_some() {
+        completion_error
     } else if memory_limit_hit {
         Some("memory_limit_exceeded".to_string())
     } else if timed_out {
@@ -1074,7 +1120,6 @@ pub async fn execute_single(
         None
     };
 
-    let interrupted = killed || timed_out || memory_limit_hit || cancelled;
     let error_note = error_type.clone().or_else(|| {
         if !ok {
             exit_code.map(|c| format!("exitCode={c}"))
@@ -1097,7 +1142,10 @@ pub async fn execute_single(
         error_note.as_deref(),
     );
 
-    let error_message = if memory_limit_hit {
+    let cleanup_confirmed = final_record.as_ref().is_some_and(|meta| meta.terminal_confirmed);
+    let error_message = if interrupted && !cleanup_confirmed {
+        Some("已请求停止，尚未确认进程树清理完成。请核对原任务和实际改动，勿自动重试。".to_string())
+    } else if memory_limit_hit {
         Some(format!(
             "进程树提交内存超过硬上限 {}MB，已被 Windows Job Object 终止",
             params.max_memory_mb
@@ -1106,6 +1154,13 @@ pub async fn execute_single(
         Some(format!("命令执行超过 {}ms 超时上限并已终止", params.timeout_ms))
     } else if cancelled {
         Some("执行已取消并终止进程树".to_string())
+    } else if error_type.as_deref() == Some("job_runner_metadata_missing") {
+        let runner_note = runner_status.and_then(|status| status.code())
+            .map(|code| format!("仅取得执行器退出码 {code}，"))
+            .unwrap_or_default();
+        Some(format!("未取得最终执行记录，{runner_note}无法确认命令结果。请先核对已有输出和实际改动，勿自动重试。"))
+    } else if error_type.as_deref() == Some("job_runner_cleanup_unconfirmed") {
+        Some("命令已退出，尚未确认进程树清理完成。请核对原任务，勿自动重试。".to_string())
     } else {
         None
     };
@@ -1116,7 +1171,7 @@ pub async fn execute_single(
         timed_out,
         memory_limit_hit,
         cancelled,
-        killed,
+        killed: killed && cleanup_confirmed,
         kill_reason,
         peak_memory_mb,
         command_started,
@@ -1520,8 +1575,7 @@ pub(crate) fn write_cancel_control_file(path: &Path) {
 }
 
 pub(crate) fn cleanup_job_files(meta_path: &Path, ctrl_path: &Path) {
-    let _ = std::fs::remove_file(meta_path);
-    let _ = std::fs::remove_file(ctrl_path);
+    win_job::cleanup_temp_job(meta_path, ctrl_path);
 }
 
 pub(crate) fn format_elapsed_ms(ms: u64) -> String {
