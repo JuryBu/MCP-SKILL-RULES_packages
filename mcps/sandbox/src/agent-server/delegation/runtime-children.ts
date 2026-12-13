@@ -11,6 +11,7 @@ import type { DispatchJournalPort, PreparedDispatch } from '../providers/dispatc
 import { isWithin, pathIdentity } from '../security/policy.js';
 import type { ChildLimits, ChildReceipt, ChildSelection, InternalDelegationPort, PreparedChild } from './contracts.js';
 import { selectChildTools } from './tool-policy.js';
+import { bindChildBudget, verifyChildAccount } from './budget-binding.js';
 import type { ChildToolSelectionPolicy } from './tool-policy.js';
 
 export interface ChildLink { childRunId: string; childConversationId: string; callKey: string; requestHash: string; inputHash: string;
@@ -159,20 +160,7 @@ export class InternalChildren implements InternalDelegationPort {
             }
             const ledger = await this.hooks.readBudget(parent.run.value.rootRunId);
             const root = ledger.budget;
-            if (!plan.currency || !plan.quotaScopeId) throw new AgentFault('MODEL_RULE_UNSUPPORTED',
-                '子任务目录须提供所选配置的实际币种和quotaScopeId');
-            if (plan.currency !== root.currency || (ledger.quotaLimit && ledger.quotaLimit.currency !== plan.currency)) {
-                throw new AgentFault('CHILD_CURRENCY_UNSUPPORTED', '当前子任务仅支持原根相同币种，跨币种需要明确汇率及双账本金额合同',
-                    { rootCurrency: root.currency, childCurrency: plan.currency });
-            }
-            const effectiveQuotaLimitId = plan.quotaLimitId ?? root.quotaLimitId ?? null;
-            if (!effectiveQuotaLimitId || effectiveQuotaLimitId !== root.quotaLimitId || ledger.quotaLimit?.quotaLimitId !== effectiveQuotaLimitId
-                || !ledger.quotaLimit.quotaScopeIds.includes(plan.quotaScopeId)) {
-                throw new AgentFault('CHILD_QUOTA_UNSUPPORTED', '当前子任务仅支持同一供应商全局quota；跨quota须在原根和目标quota间原子预留',
-                    { rootQuotaLimitId: root.quotaLimitId ?? null, childQuotaLimitId: plan.quotaLimitId, childQuotaScopeId: plan.quotaScopeId });
-            }
-            const fixedPlan: PreparedChild = { ...plan, quotaLimitId: effectiveQuotaLimitId,
-                quotaBindingSource: plan.quotaLimitId ? 'profile' : 'trusted_root' };
+            const fixedPlan = bindChildBudget(ledger, plan, parent.options.profileId, limits.maxCostMicros);
             if (root.rootBudgetId !== parent.run.value.rootRunId || root.blockedReason || root.overdrawn
                 || ledger.quotaLimit?.blockedReason || ledger.quotaLimit?.overdrawn) throw new AgentFault('CHILD_BUDGET_REQUIRED', '原根账本或供应商总账已停止接纳');
             const available = rootAvailability(ledger);
@@ -384,10 +372,15 @@ export class InternalChildren implements InternalDelegationPort {
             const contextSnapshot = attempt.snapshot as unknown as Record<string, unknown>;
             const compression = typeof contextSnapshot.compressionCandidateId === 'string'
                 && typeof contextSnapshot.effectiveCompressionModelFingerprint === 'string';
+            const parameters = attempt.snapshot.effectiveParameters;
+            const generation = parameters.generationConfig as Record<string, unknown> | undefined;
+            const outputLimits = [parameters.maxOutputTokens, parameters.max_tokens, parameters.max_completion_tokens,
+                parameters.max_output_tokens, generation?.maxOutputTokens].filter(limit => limit !== undefined);
             if (!plan || (!compression && (attempt.snapshot.profile.profileId !== plan.profileId
                 || attempt.snapshot.profileRevision !== plan.profileRevision || attempt.snapshot.modelId !== plan.modelId))
                 || Date.parse(attempt.snapshot.deadlineAt) > Date.parse(record.value.deadlineAt)
-                || Number(attempt.snapshot.effectiveParameters.maxOutputTokens) > Number(record.value.budget.maxOutputTokens)) {
+                || !outputLimits.length || outputLimits.some(limit => !Number.isSafeInteger(limit) || Number(limit) < 1
+                    || Number(limit) > Number(record.value.budget.maxOutputTokens))) {
                 throw new AgentFault('CHILD_IDENTITY_MISMATCH', '子请求与冻结的模型、配置或期限不一致');
             }
             if (compression && Buffer.byteLength(attempt.snapshot.body, 'utf8') > allocation.maxContextTokens) {
@@ -408,12 +401,7 @@ export class InternalChildren implements InternalDelegationPort {
             if (upperBound.currency !== ledger.budget.currency || upperBound.currency !== plan.currency) {
                 throw new AgentFault('CHILD_CURRENCY_UNSUPPORTED', '实际子请求币种与已冻结的原根/子分配不同');
             }
-            if ((attempt.snapshot.profile.quotaLimitId && attempt.snapshot.profile.quotaLimitId !== ledger.budget.quotaLimitId)
-                || plan.quotaLimitId !== ledger.budget.quotaLimitId
-                || !ledger.quotaLimit?.quotaScopeIds.includes(attempt.snapshot.profile.quotaScopeId)
-                || (!compression && attempt.snapshot.profile.quotaScopeId !== plan.quotaScopeId)) {
-                throw new AgentFault('CHILD_QUOTA_UNSUPPORTED', '实际子请求未绑定已冻结且明确覆盖当前账户范围的同一全局quota');
-            }
+            verifyChildAccount(ledger, plan, attempt.snapshot.profile, compression);
             const available = rootAvailability(ledger);
             const reserved = await this.unusedAllocations(parent.value, ledger, record.value.runId);
             if (available.calls - reserved.calls < 1 || (available.micros !== null && (upperBound.amountMicros === null

@@ -1,4 +1,5 @@
 import type { JsonObject } from '../protocol.js';
+import { SUMMARY_END, SUMMARY_LENGTH } from './display-summary.js';
 import { assembleResponse, freezeOwned, immutableJson, objectValue, stringValue } from './assemble.js';
 import { decodeResponse, responseUsage, safeTransportCause } from './http.js';
 import { ProviderStreamAssembly } from './stream-assembly.js';
@@ -58,18 +59,30 @@ export async function requestProviderResponse(attempt: ProviderAttempt, context:
         { purpose: 'generation', conversationId: attempt.snapshot.conversationId }) };
     if (!attempt.snapshot.streaming) return decodeResponse(await context.transport.request(request, signal), protocol, request.url);
     const state = new ProviderStreamAssembly(protocol);
+    let displayThought = '';
+    let displayTruncated = false;
     let seq = 0;
     let streamed = false;
     let status = 200;
     let headers: Record<string, string> = {};
     const emit = async (type: string, native: JsonObject | null): Promise<void> => {
-        const textDelta = state.accept(type, native);
+        const display = state.accept(type, native);
+        if (display.thoughtDelta && !displayTruncated && protocol !== 'gemini') {
+            const remaining = SUMMARY_LENGTH - displayThought.length;
+            if (display.thoughtDelta.length <= remaining) displayThought += display.thoughtDelta;
+            else {
+                const prefix = display.thoughtDelta.slice(0, remaining);
+                displayThought += prefix.replace(/[\uD800-\uDBFF]$/, '') + SUMMARY_END;
+                displayTruncated = true;
+            }
+        }
         await context.onPartial?.({ attemptId: attempt.attemptId, seq: ++seq, receivedAt: new Date().toISOString(), kind: 'event',
-            eventType: type, native: native ? immutableJson(native) : null, providerResponseId: state.responseId, ...(textDelta ? { textDelta } : {}) });
+            eventType: type, native: native ? immutableJson(native) : null, providerResponseId: state.responseId, ...display });
     };
     const decoder = new EventStreamDecoder(emit);
     const raw = (complete: boolean, body = decoder.body): RawProviderResponse => ({ httpStatus: status, headers, body,
-        json: state.data, stream: { protocol, complete, eventCount: state.eventCount } });
+        json: state.data, stream: { protocol, complete, eventCount: state.eventCount,
+            ...(displayThought ? { displayThought } : {}) } });
     try {
         const response = await context.transport.request({ ...request, onChunk: async (chunk, metadata) => {
             status = metadata.status;

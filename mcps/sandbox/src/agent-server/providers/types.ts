@@ -157,10 +157,15 @@ export interface RawProviderResponse {
     body: string;
     json: JsonObject;
     parseError?: 'invalid_json_or_non_object';
-    stream?: { protocol: ProviderProtocol; complete: boolean; eventCount: number };
+    stream?: { protocol: ProviderProtocol; complete: boolean; eventCount: number; displayThought?: string };
 }
 
-export interface ProviderPartial {
+export interface ProviderDisplayDelta {
+    textDelta?: string;
+    thoughtDelta?: string;
+}
+
+export interface ProviderPartial extends ProviderDisplayDelta {
     attemptId: string;
     seq: number;
     receivedAt: string;
@@ -168,11 +173,11 @@ export interface ProviderPartial {
     eventType: string;
     native: JsonObject | null;
     providerResponseId: string | null;
-    textDelta?: string;
     receivedBytes?: number;
 }
 
 export interface NormalizedResponse {
+    displayThought?: string;
     attemptId: string;
     providerRequestId: string | null;
     providerResponseId: string | null;

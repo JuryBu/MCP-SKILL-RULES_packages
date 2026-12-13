@@ -31,11 +31,25 @@ export function runFailureLines(run: Record<string, unknown>): string[] {
     const acceptance = String(failure.acceptance ?? 'unknown');
     const details = record(error.details);
     const busy = error.code === 'E_PROVIDER_TEMPORARY' && details.httpStatus === 503 && details.nativeCode === 'UNAVAILABLE';
-    if ((busy || error.code === 'E_RETRY_DEADLINE') && acceptance === 'rejected') {
+    const quotaLimited = error.code === 'E_QUOTA' && acceptance === 'rejected';
+    if ((busy || error.code === 'E_RETRY_DEADLINE' || quotaLimited) && acceptance === 'rejected') {
         const performed = record(details.executionProgress).confirmedToolEffects;
         const next = Array.isArray(performed) && performed.length
             ? '前面已有操作完成。用 /status --json 查看记录，再从未完成的地方继续。'
-            : '刚才的话和前文还在。稍后再试，或按 Alt+M 换模型继续。';
+            : quotaLimited
+                ? '刚才的话和前文还在。可等配额恢复后再试，或按 Alt+M 切换其他服务商/模型继续。'
+                : '刚才的话和前文还在。稍后再试，或按 Alt+M 换模型继续。';
+        if (quotaLimited) {
+            const retryAfterMs = typeof details.retryAfterMs === 'number' && Number.isFinite(details.retryAfterMs) && details.retryAfterMs > 0
+                ? details.retryAfterMs : undefined;
+            const retryHint = retryAfterMs !== undefined
+                ? `预计约 ${Math.max(1, Math.ceil(retryAfterMs / 60_000))} 分钟后恢复`
+                : '';
+            const headline = details.nativeCode === 'GoUsageLimitError'
+                ? `OpenCode Go 当前时段配额已用满${retryHint ? '（' + retryHint + '）' : ''}，本次未扣费、未自动重发`
+                : message + (retryHint ? `（${retryHint}）` : '');
+            return [headline, inspect || next, ...resultReferenceLines(run)];
+        }
         return [busy ? 'Gemini 仍然很忙，已停止自动重试' : message, inspect || next, ...resultReferenceLines(run)];
     }
     const transmission = acceptance === 'not_sent' ? '明确未发送到供应商'

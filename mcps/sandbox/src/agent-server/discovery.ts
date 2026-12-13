@@ -5,6 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
 import { connect } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { AgentFault, PROTOCOL_VERSION, type ServerDescriptor } from './protocol.js';
 
 export interface RuntimeAuthority {
@@ -107,6 +108,32 @@ export async function readServerDescriptor(dataDir = defaultDataDir()): Promise<
     }
 }
 
+const descriptorRetryDelays = [30, 70, 150, 250, 350, 500, 750, 1000];
+export const DESCRIPTOR_BUSY_EXIT = 78;
+
+async function updateDescriptor(operation: () => Promise<void>): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+        try { return await operation(); }
+        catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '')) throw error;
+            if (attempt === descriptorRetryDelays.length) {
+                throw new AgentFault('SERVER_DESCRIPTOR_BUSY', '核心连接文件仍被占用或不可写，已保留原入口', { code });
+            }
+            await delay(descriptorRetryDelays[attempt]);
+        }
+    }
+}
+
+export async function retireDescriptor(authority: RuntimeAuthority, descriptor: ServerDescriptor): Promise<void> {
+    await updateDescriptor(async () => {
+        const current = await readServerDescriptor(authority.dataDir);
+        if (current?.serverInstanceId !== descriptor.serverInstanceId || current.pid !== descriptor.pid) return;
+        try { await fs.unlink(join(authority.runtimeDir, 'server.json')); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    });
+}
+
 export async function publishDescriptor(authority: RuntimeAuthority, descriptor: ServerDescriptor): Promise<void> {
     const pending = join(authority.runtimeDir, `server.${descriptor.serverInstanceId}.pending`);
     const handle = await fs.open(pending, 'wx', 0o600);
@@ -116,7 +143,13 @@ export async function publishDescriptor(authority: RuntimeAuthority, descriptor:
     } finally {
         await handle.close();
     }
-    await fs.rename(pending, join(authority.runtimeDir, 'server.json'));
+    await updateDescriptor(async () => {
+        const current = await readServerDescriptor(authority.dataDir);
+        if (current && current.serverInstanceId !== descriptor.serverInstanceId && processAlive(current.pid)) {
+            throw new AgentFault('SERVER_ALREADY_RUNNING', '已有核心发布了连接信息，保留原实例');
+        }
+        await fs.rename(pending, join(authority.runtimeDir, 'server.json'));
+    });
 }
 
 export function processAlive(pid: number): boolean {
@@ -157,13 +190,20 @@ export async function ensureAgentServer(options: EnsureServerOptions = {}): Prom
     const args = ['--max-semi-space-size=8', serverEntry, '--data-dir', dataDir];
     if (options.deadlineAt) args.push('--deadline-at', options.deadlineAt);
     const child = spawn(process.execPath, args, { detached: true, windowsHide: true, stdio: 'ignore', cwd: dirname(serverEntry) });
-    const startupState: { error?: Error } = {};
+    const startupState: { error?: Error; exitedAt?: number } = {};
     child.once('error', error => { startupState.error = error; });
+    child.once('exit', () => { startupState.exitedAt = Date.now(); });
     child.unref();
     while (Date.now() < deadline) {
         if (startupState.error) throw new AgentFault('SERVER_START_FAILED', '无法启动本包核心进程', { cause: startupState.error.message });
         descriptor = await readServerDescriptor(dataDir);
         if (descriptor && descriptor.serverInstanceId !== previousInstanceId && await descriptorReady(dataDir, descriptor)) return descriptor;
+        if (startupState.exitedAt && Date.now() - startupState.exitedAt >= 500) {
+            const busy = child.exitCode === DESCRIPTOR_BUSY_EXIT;
+            throw new AgentFault(busy ? 'SERVER_DESCRIPTOR_BUSY' : 'SERVER_START_FAILED',
+                busy ? '连接文件仍被占用或不可写，新核心已退出，原入口保留' : '新核心在建立连接前已退出，请检查启动记录',
+                { pid: child.pid ?? null, exitCode: child.exitCode, signal: child.signalCode }, false, true);
+        }
         await new Promise(resolveWait => setTimeout(resolveWait, 50));
     }
     throw new AgentFault('SERVER_START_TIMEOUT', '核心启动尚未确认，保留原PID后查询，未重复启动', { pid: child.pid ?? null }, true, true);

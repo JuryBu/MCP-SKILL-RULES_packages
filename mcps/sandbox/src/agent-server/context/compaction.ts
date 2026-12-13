@@ -310,12 +310,14 @@ export function factsOnlyCompressionResult<Result extends CompressionResult>(res
 }
 
 export function validateCompressionResult(request: CompressionRequest, result: CompressionResult): void {
-    if ((result.attemptId !== request.attemptId && result.requestAttemptId !== request.attemptId) || result.inputBodyHash !== request.chunk.inputBodyHash
+    const usage = result.usage && typeof result.usage === 'object' && !Array.isArray(result.usage) ? result.usage : null;
+    if ((result.requestAttemptId ?? result.attemptId) !== request.attemptId || result.inputBodyHash !== request.chunk.inputBodyHash
+        || usage?.providerCommitted === false || usage?.requestAttemptId !== undefined && usage.requestAttemptId !== request.attemptId
+        || usage?.providerAttemptId !== undefined && usage.providerAttemptId !== result.attemptId
         || result.modelFingerprint !== request.snapshot.effectiveModelFingerprint) throw new ContextFault('USAGE_MISMATCH', '压缩结果与冻结请求身份不一致', { attemptId: request.attemptId }, true);
     if (!result.complete || !result.digest || typeof result.digest.body !== 'string' || !result.digest.body.trim()
         || typeof result.digest.skeleton !== 'string' || typeof result.digest.title !== 'string'
         || !Array.isArray(result.digest.unresolved) || !Array.isArray(result.coverage)) {
-        const usage = result.usage && typeof result.usage === 'object' && !Array.isArray(result.usage) ? result.usage : null;
         const boundTerminal = !result.complete && result.requestAttemptId === request.attemptId
             && usage?.requestAttemptId === request.attemptId && usage.providerAttemptId === result.attemptId
             && usage.providerComplete === true;

@@ -382,12 +382,16 @@ export class ContextService {
                 if (!matchesReference) {
                     throw new ContextFault('HISTORY_STALE', '原生尾部正文与不可变历史引用不一致', { itemId: item.itemId });
                 }
-                if (hasInlineHistoryMedia(value)) validateMediaHistoryExpansion(value);
-                else {
-                    ordinarySourceBytes += item.objectRef.rawBytes;
+                const inlineMedia = hasInlineHistoryMedia(value);
+                if (inlineMedia) validateMediaHistoryExpansion(value);
+                const materialBytes = nativeHistoryMaterialBytes(value, maxViewBytes);
+                if (!inlineMedia) {
+                    const model = item.kind === 'model_step' && item.role === 'assistant' ? objectValue(value) : null;
+                    const sourceProtocol = typeof model?.protocol === 'string' ? model.protocol : item.providerProtocol;
+                    const nativeReplay = model?.kind === 'model' && sourceProtocol === input.adapter.protocol;
+                    ordinarySourceBytes += nativeReplay ? materialBytes : item.objectRef.rawBytes;
                     if (ordinarySourceBytes > MAX_ORDINARY_HISTORY_BYTES) throw new ContextFault('INPUT_BUDGET', '普通历史累计正文超过32MiB材料预算');
                 }
-                const materialBytes = nativeHistoryMaterialBytes(value, maxViewBytes);
                 if (bytes + materialBytes > maxViewBytes) throw new ContextFault('INPUT_BUDGET', '实际原生重放材料超过发送视图预算',
                     { maxViewBytes, loadedBytes: bytes, nextItemId: item.itemId });
                 values.set(item.contentId, value);

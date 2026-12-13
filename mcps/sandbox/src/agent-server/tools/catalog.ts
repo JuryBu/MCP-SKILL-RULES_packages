@@ -5,7 +5,7 @@ import { assertReadablePath } from '../workspace/versions.js';
 import { createBrokerMcpClient, validateBrokerConfiguration } from './broker-client.js';
 import type { BrokerClientFactory, BrokerMcpClient, SharedServiceConfiguration } from './broker-client.js';
 import { ToolSchemaCache, validateToolArguments } from './schema-cache.js';
-import { sandboxToolSpecs } from './adapters/sandbox.js';
+import { isSandboxStatusRead, sandboxStatusModelSchema, sandboxStatusToolId, sandboxStatusShortName, sandboxToolSpecs } from './adapters/sandbox.js';
 import { memoryToolSpecs } from './adapters/memory.js';
 import { assertWebToolArgumentSchema, disabledWebToolSpecs, oneShotWebScreenshotSpec,
     webToolAllowedArguments, webToolNoModelArgumentFact, webToolSpecs } from './adapters/web.js';
@@ -143,7 +143,7 @@ export class SharedMcpCatalog {
                 const webFact = spec?.serviceId === 'web-fetcher' ? this.resourceToolIds.has(entry.toolId)
                     ? { scope: 'all_allowed_arguments' as const, modelEffect: 'none' as const, allowedArguments: this.resourceTools!.allowedArguments(spec.name) }
                     : webToolNoModelArgumentFact(spec.name) : undefined;
-                const classified = sequential || entry.serviceId === 'exa' || entry.toolId === 'sandbox.sandbox_status'
+                const classified = sequential || entry.serviceId === 'exa' || entry.toolId === sandboxStatusToolId
                     || entry.toolId === 'sandbox.smart_search' && Boolean(native && Object.hasOwn(native, 'mode'))
                     || Boolean(webFact);
                 const availability = entry.availability === 'schema_pending' ? 'unknown' : entry.availability;
@@ -232,7 +232,8 @@ export class SharedMcpCatalog {
                 cursor = page.nextCursor;
             }
             if (!found) throw new AgentFault('TOOL_SERVICE_UNAVAILABLE', '已配置服务尚未提供该白名单工具', { toolId: this.toolId(spec.serviceId, spec.name) });
-            const schema = structuredClone(found);
+            const schema = this.toolId(spec.serviceId, spec.name) === sandboxStatusToolId
+                ? sandboxStatusModelSchema(found) : structuredClone(found);
             const properties = (schema.properties ?? {}) as Record<string, unknown>;
             const webFields = ownedResource ? this.resourceTools!.allowedArguments(spec.name)
                 : spec.serviceId === 'web-fetcher' ? webToolAllowedArguments(spec.name) : undefined;
@@ -306,9 +307,8 @@ export class SharedMcpCatalog {
     }
 
     isIndependentRead(name: string, args: Record<string, unknown>): boolean {
-        if (['sandbox.sandbox_status', 'mcp_sandbox__sandbox_status'].includes(name)) {
-            return (args.action === undefined || ['overview', 'envs'].includes(String(args.action)))
-                && !['gcMode', 'gcScope', 'quarantineId'].some(key => key in args);
+        if (name === sandboxStatusToolId || name === this.modelName('sandbox', sandboxStatusShortName)) {
+            return isSandboxStatusRead(args);
         }
         if (['sandbox.smart_search', 'mcp_sandbox__smart_search'].includes(name)) {
             const searches = Array.isArray(args.queries) ? args.queries : [args];

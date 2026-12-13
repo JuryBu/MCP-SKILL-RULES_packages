@@ -5,6 +5,7 @@ import { arrayObjects, assembleResponse, checkToolResults, freezeOwned, gateDecl
 import { attemptTimeout, bearerHeaders, decodeResponse, endpointUrl } from './http.js';
 import { CompatibleChatAdapter } from './compatible-chat.js';
 import { requestProviderResponse } from './streaming.js';
+import { publicSummary } from './display-summary.js';
 import { providerRequestHeaders } from './request-identity.js';
 import type { LookupResult, ProviderLookupHandle } from './types.js';
 import type { DiscoveryPage, NativeBlock, NativeSendView, NormalizedResponse, ProviderAdapter, ProviderAttempt, ProviderProfile, RawProviderResponse, RequestSnapshot, SendContext, StopKind, ToolCall, ToolResult } from './types.js';
@@ -55,7 +56,7 @@ export function normalizeResponsesResponse(attemptId: string, raw: RawProviderRe
     if (problems.length && stop === 'completed') stop = 'unknown';
     if (stop === 'completed' && toolCalls.length) stop = 'tool_calls';
     return freezeOwned({ attemptId, providerRequestId: raw.headers['x-request-id'] ?? null, providerResponseId: stringValue(data.id),
-        modelId: stringValue(data.model), routeId: stringValue(data.provider), blocks, toolCalls, stop: { kind: stop, native: { status: data.status ?? null,
+        ...publicSummary(raw, 'openai_responses'), modelId: stringValue(data.model), routeId: stringValue(data.provider), blocks, toolCalls, stop: { kind: stop, native: { status: data.status ?? null,
             incomplete_details: data.incomplete_details ?? null, error: data.error ?? null } }, usage: normalizeUsage('openai_responses', data.usage), raw, complete,
         canExecuteTools: complete && !problems.length && stop === 'tool_calls', replayMessages: output, problems });
 }

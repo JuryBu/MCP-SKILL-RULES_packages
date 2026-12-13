@@ -58,6 +58,7 @@ internal static class AgentGraphics
         string signature, lastText = "";
         readonly Dictionary<string, int> widths = new Dictionary<string, int>();
         readonly Queue<string> order = new Queue<string>();
+        readonly HashSet<string> ignored = new HashSet<string>();
         int cachedCharacters;
         public TextMeasurer(IntPtr output) { console = output; }
         public Dictionary<string, int> Widths { get { return new Dictionary<string, int>(widths); } }
@@ -66,22 +67,32 @@ internal static class AgentGraphics
             if (text != null) lastText = text.Length > 16384 ? text.Substring(0, 16384) : text;
             FontInfo font = new FontInfo { Size = (uint)Marshal.SizeOf(typeof(FontInfo)) }; BufferInfo buffer;
             if (!GetCurrentConsoleFontEx(console, false, ref font) || !GetConsoleScreenBufferInfo(console, out buffer)) return false;
-            string next = font.Face + ":" + font.FontSize.X + ":" + font.FontSize.Y + ":" + font.Family + ":" + font.Weight + ":" + GetConsoleOutputCP() + ":" + buffer.Size.X + ":" + (buffer.Window.Right - buffer.Window.Left) + ":" + (buffer.Window.Bottom - buffer.Window.Top);
+            // Character cell widths depend on font & codepage, never on window resize dimensions.
+            string next = font.Face + ":" + font.FontSize.X + ":" + font.FontSize.Y + ":" + font.Family + ":" + font.Weight + ":" + GetConsoleOutputCP();
             bool changed = next != signature;
-            if (changed) { Dispose(); signature = next; widths.Clear(); order.Clear(); cachedCharacters = 0; }
-            var elements = StringInfo.GetTextElementEnumerator(lastText);
+            string sourceText = lastText;
+            if (changed) {
+                if (order.Count > 0) {
+                    var sb = new StringBuilder(cachedCharacters + lastText.Length);
+                    foreach (string prevChar in order) sb.Append(prevChar);
+                    sb.Append(lastText);
+                    sourceText = sb.ToString();
+                }
+                Dispose(); signature = next; widths.Clear(); order.Clear(); ignored.Clear(); cachedCharacters = 0;
+            }
+            var elements = StringInfo.GetTextElementEnumerator(sourceText);
             int measured = 0;
             while (elements.MoveNext()) {
                 string character = elements.GetTextElement();
-                if (character.Length > 64 || character.Length == 1 && character[0] < 128 || char.IsControl(character, 0) || widths.ContainsKey(character)) continue;
+                if (character.Length > 64 || character.Length == 1 && character[0] < 128 || char.IsControl(character, 0) || widths.ContainsKey(character) || ignored.Contains(character)) continue;
                 if (measured++ >= 2048) break;
                 if (probe == new IntPtr(-1)) probe = CreateConsoleScreenBuffer(0xC0000000, 3, IntPtr.Zero, 1, IntPtr.Zero);
                 if (probe == new IntPtr(-1)) return changed;
                 uint written; BufferInfo after;
                 if (!SetConsoleCursorPosition(probe, new Coord()) || !WriteConsoleW(probe, character, (uint)character.Length, out written, IntPtr.Zero) || written != character.Length || !GetConsoleScreenBufferInfo(probe, out after)) continue;
                 int width = after.Cursor.X;
-                if (width != 1 && width != 2) continue;
-                while (widths.Count >= 2048 || cachedCharacters + character.Length > 8192) { string expired = order.Dequeue(); widths.Remove(expired); cachedCharacters -= expired.Length; }
+                if (width != 1 && width != 2) { if (ignored.Count < 4096) ignored.Add(character); continue; }
+                while (widths.Count >= 4096 || cachedCharacters + character.Length > 16384) { string expired = order.Dequeue(); widths.Remove(expired); cachedCharacters -= expired.Length; }
                 widths[character] = width; order.Enqueue(character); cachedCharacters += character.Length; changed = true;
             }
             return changed;
@@ -132,7 +143,7 @@ internal static class AgentGraphics
             surface = new Surface(host); surface.CreateControl(); IntPtr surfaceHandle = surface.Handle;
             EnableWindow(surfaceHandle, false);
             int column = 0, row = 0, columns = 0, rows = 0, anchorTop = -1, anchorLeft = -1;
-            string previousGeometry = null, previousViewport = null, hiddenReason = null;
+            string previousGeometry = null, previousViewport = null, previousViewportSize = null, hiddenReason = null;
             bool closed = false, visible = false, paintDirty = false, textPainting = false, requestedHidden = false;
             Stopwatch paintClock = new Stopwatch();
             Action<string> hide = reason => {
@@ -147,13 +158,24 @@ internal static class AgentGraphics
                 if (textMeasurer.Update(null)) Emit(new { type = "text-metrics", characterWidths = textMeasurer.Widths });
                 int viewportColumns = buffer.Window.Right - buffer.Window.Left + 1, viewportRows = buffer.Window.Bottom - buffer.Window.Top + 1;
                 string viewport = buffer.Window.Top + "," + buffer.Window.Left + "," + viewportColumns + "," + viewportRows + "," + buffer.Size.X + "," + buffer.Size.Y;
+                string viewportSize = viewportColumns + "," + viewportRows;
+                bool viewportSizeChanged = previousViewportSize != null && viewportSize != previousViewportSize;
                 if (viewport != previousViewport) {
                     previousViewport = viewport;
+                    previousViewportSize = viewportSize;
                     Emit(new { type = "viewport", viewport = new { top = buffer.Window.Top, left = buffer.Window.Left, columns = viewportColumns, rows = viewportRows, bufferColumns = buffer.Size.X, bufferRows = buffer.Size.Y } });
                 }
                 if (surface.Frame == null || columns < 1 || rows < 1) { hide(requestedHidden ? "requested" : "no-frame"); return; }
                 if (GetConsoleSelectionInfo(out selection) && selection.Flags != 0) { hide("selection"); return; }
-                if (buffer.Window.Top != anchorTop || buffer.Window.Left != anchorLeft) { hide("viewport-scrolled"); return; }
+                if (buffer.Window.Top != anchorTop || buffer.Window.Left != anchorLeft) {
+                    if (viewportSizeChanged) {
+                        anchorTop = buffer.Window.Top;
+                        anchorLeft = buffer.Window.Left;
+                        paintDirty = true;
+                    } else {
+                        hide("viewport-scrolled"); return;
+                    }
+                }
                 int cellWidth = viewportColumns > 0 ? (int)Math.Round((double)client.Right / viewportColumns) : 0;
                 int cellHeight = viewportRows > 0 ? client.Bottom / viewportRows : 0;
                 int left = column * cellWidth, top = row * cellHeight, width = columns * cellWidth, height = rows * cellHeight;
@@ -177,6 +199,17 @@ internal static class AgentGraphics
                     if (type == "close") { closed = true; Application.ExitThread(); return; }
                     if (type == "paint-begin") { textPainting = true; paintClock.Restart(); return; }
                     if (type == "paint-end") { textPainting = false; paintDirty = surface.Frame != null; refresh(); return; }
+                    if (type == "reanchor") {
+                        BufferInfo reanchorBuffer;
+                        if (GetConsoleScreenBufferInfo(console, out reanchorBuffer)) {
+                            anchorTop = reanchorBuffer.Window.Top;
+                            anchorLeft = reanchorBuffer.Window.Left;
+                            requestedHidden = false;
+                            paintDirty = surface.Frame != null;
+                            refresh();
+                        }
+                        return;
+                    }
                     if (type == "hide") { columns = 0; requestedHidden = true; hide("requested"); return; }
                     if (type != "frame") throw new ArgumentException("Unknown graphics message");
                     int width = Number(command, "width"), height = Number(command, "height");

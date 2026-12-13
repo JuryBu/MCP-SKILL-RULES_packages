@@ -5,8 +5,36 @@ import { characterCellWidth, type TerminalTextMetrics, type TerminalTextWidth } 
 import { sampleRaster } from './graphics/raster-sampling.js';
 import type { NativeConsoleViewport, NativeImageRectangle } from './graphics/native-console.js';
 import type { RasterFrame } from './graphics/sixel-raster.js';
+import type { StyledLine, StyledTone } from './markdown-render.js';
 
-export const theme = { background: '#191816', foreground: '#e8dccb', accent: '#dda76f', muted: '#a39889', border: '#5a4b3d', green: '#b9c89d', input: '#211e1a' };
+export const theme = {
+    background: '#191816',
+    foreground: '#e8dccb',
+    accent: '#dda76f',
+    heading: '#f3c584',
+    muted: '#a39889',
+    thought: '#8e867c',
+    code: '#e2cba5',
+    border: '#5a4b3d',
+    green: '#b9c89d',
+    input: '#211e1a',
+    codeBg: '#23201b',
+};
+
+function toneColor(tone: StyledTone): string {
+    switch (tone) {
+        case 'accent': return theme.accent;
+        case 'heading': return theme.heading;
+        case 'tableHeader': return theme.heading;
+        case 'muted': return theme.muted;
+        case 'thought': return theme.thought;
+        case 'code': return theme.code;
+        case 'speakerUser': return theme.green;
+        case 'speakerAssistant': return theme.accent;
+        case 'border': return theme.border;
+        default: return theme.foreground;
+    }
+}
 const segmenter = new Intl.Segmenter('zh-CN', { granularity: 'grapheme' });
 export function graphemes(text: string): string[] { return Array.from(segmenter.segment(text), entry => entry.segment); }
 export function terminalSafeText(text: unknown): string {
@@ -81,6 +109,7 @@ export interface TerminalView {
     status: string;
     connection: string;
     details: string[];
+    styledDetails?: StyledLine[];
     logs: string[];
     metrics?: string[];
     draft: DraftBuffer;
@@ -102,7 +131,7 @@ export interface TerminalRendererOptions {
     cellSize?: { width: number; height: number };
 }
 
-export interface TerminalGeometry { compact: boolean; bodyRows: number; canDraw: boolean; graphicColumns: number }
+export interface TerminalGeometry { compact: boolean; spriteRows: number; bodyRows: number; canDraw: boolean; graphicColumns: number }
 
 export class TerminalRenderer {
     lastRenderChanged = false;
@@ -113,6 +142,7 @@ export class TerminalRenderer {
     private previousImage = '';
     private previousGeometry = '';
     private viewportKey = '';
+    private viewportSizeKey = '';
     private viewportChanged = false;
     private measuredCharacterWidths: Readonly<Record<string, number>> = {};
     readonly assets: CharacterAssets;
@@ -128,9 +158,20 @@ export class TerminalRenderer {
     get textMetrics(): TerminalTextMetrics { return { ambiguousWidth: this.options.ambiguousWidth, characterWidths: this.measuredCharacterWidths }; }
 
     setCharacterWidths(widths: Readonly<Record<string, number>>): boolean {
-        const next = Object.fromEntries(Object.entries(widths).filter(([character, width]) => graphemes(character).length === 1 && (width === 1 || width === 2)));
-        if (JSON.stringify(next) === JSON.stringify(this.measuredCharacterWidths)) return false;
+        const next: Record<string, number> = {};
+        for (const [character, width] of Object.entries(widths)) {
+            if (graphemes(character).length === 1 && (width === 1 || width === 2)) next[character] = width;
+        }
+        const prevMetrics = this.textMetrics;
+        let effectiveChanged = false;
+        const allKeys = new Set([...Object.keys(this.measuredCharacterWidths), ...Object.keys(next)]);
+        for (const key of allKeys) {
+            const before = characterWidth(key, prevMetrics);
+            const after = next[key] ?? characterWidth(key, this.options.ambiguousWidth ?? 'narrow');
+            if (before !== after) { effectiveChanged = true; break; }
+        }
         this.measuredCharacterWidths = Object.freeze(next);
+        if (!effectiveChanged) return false;
         this.reset();
         return true;
     }
@@ -138,9 +179,14 @@ export class TerminalRenderer {
     setViewport(viewport: NativeConsoleViewport): boolean {
         const key = JSON.stringify(viewport);
         if (key === this.viewportKey) return false;
+        const sizeKey = `${viewport.columns}x${viewport.rows}`;
+        const resized = sizeKey !== this.viewportSizeKey;
         this.viewportKey = key;
-        this.viewportChanged = true;
-        this.reset();
+        this.viewportSizeKey = sizeKey;
+        if (resized) {
+            this.viewportChanged = true;
+            this.reset();
+        }
         return true;
     }
 
@@ -164,7 +210,7 @@ export class TerminalRenderer {
         return cell && Number.isFinite(cell.width) && Number.isFinite(cell.height) && cell.width > 0 && cell.height > 0 ? cell : { width: 10, height: 20 };
     }
 
-    frameHeight(height: number, _inline = false): number { return Math.max(10, Math.min(100, Math.floor(height))); }
+    frameHeight(height: number, _inline = false): number { return Math.max(10, Math.min(200, Math.floor(height))); }
 
     clearFrame(): string {
         if (!this.frameRows) return '';
@@ -190,10 +236,16 @@ export class TerminalRenderer {
         const columns = Math.max(20, Math.min(300, Math.floor(width)));
         const rows = this.frameHeight(height, inline);
         const measure = (compact: boolean): TerminalGeometry => {
-            const bodyRows = compact ? 9 : 17;
+            const spriteRows = compact ? 9 : 17;
             const graphicColumns = this.graphicColumns(compact);
-            const reservedRows = ['sixel', 'kitty', 'native'].includes(this.options.graphics) && this.options.color ? 12 : 13;
-            return { compact, bodyRows, graphicColumns, canDraw: rows >= bodyRows + reservedRows && columns >= graphicColumns + 40 };
+            const nativeImageMode = this.options.graphics === 'native' && this.options.color && Boolean(this.assets.sprites);
+            const noNoticeWhenDrawn = this.options.graphics === 'none' || nativeImageMode;
+            const reservedWhenDrawn = noNoticeWhenDrawn ? 12 : 13;
+            const canDraw = rows >= spriteRows + reservedWhenDrawn && columns >= graphicColumns + 40;
+            const drawsNotice = this.options.graphics !== 'none' && !(canDraw && nativeImageMode);
+            const reserved = drawsNotice && rows >= 14 ? 13 : 12;
+            const bodyRows = canDraw ? Math.max(spriteRows, rows - reserved) : Math.max(0, rows - reserved);
+            return { compact, spriteRows, bodyRows, graphicColumns, canDraw };
         };
         const regular = measure(columns < 90 || rows < 29);
         return regular.canDraw || regular.compact ? regular : measure(true);
@@ -206,7 +258,7 @@ export class TerminalRenderer {
         const rows = this.frameHeight(height, view.inline);
         const origin = view.inline ? Math.max(0, height - rows) : 0;
         const key = this.frameKey(view, false);
-        return { key, frame: this.assets.raster(key), rectangle: { column: 3, row: origin + 3, columns: geometry.graphicColumns, rows: geometry.bodyRows } };
+        return { key, frame: this.assets.raster(key), rectangle: { column: 3, row: origin + 3, columns: geometry.graphicColumns, rows: geometry.spriteRows } };
     }
 
     render(view: TerminalView, width: number, height: number): string {
@@ -214,14 +266,14 @@ export class TerminalRenderer {
         const rows = this.frameHeight(height, view.inline);
         const origin = view.inline ? Math.max(0, height - rows) : 0;
         const moved = this.frameRows > 0 && origin !== this.frameTop;
-        const clearViewport = this.viewportChanged || !this.previousGeometry ? this.background() + '\x1b[H\x1b[0J' : '';
+        const clearViewport = this.viewportChanged || !this.previousGeometry ? this.background() + '\x1b[2J\x1b[H' : '';
         this.viewportChanged = false;
         const clearPrevious = moved ? this.background() + `\x1b[${Math.min(origin, this.frameTop) + 1};1H\x1b[J` : '';
         this.frameTop = origin; this.frameRows = rows;
-        const { compact, bodyRows, canDraw, graphicColumns } = this.geometry(columns, rows);
+        const { compact, spriteRows, bodyRows, canDraw, graphicColumns } = this.geometry(columns, rows);
         const image = canDraw && this.options.color && ['sixel', 'kitty', 'native'].includes(this.options.graphics) && Boolean(this.assets.sprites);
         const asciiDecorations = !image;
-        const geometry = JSON.stringify([columns, rows, origin, compact, bodyRows, graphicColumns, this.options.graphics, this.options.color, this.cellSize()]);
+        const geometry = JSON.stringify([columns, rows, origin, compact, spriteRows, bodyRows, graphicColumns, this.options.graphics, this.options.color, this.cellSize()]);
         if (geometry !== this.previousGeometry) { this.previous = []; this.previousImage = ''; this.previousGeometry = geometry; }
         const elapsed = Math.max(0, Date.now() - view.stateStartedAt);
         const frameKey = this.frameKey(view, compact);
@@ -238,6 +290,23 @@ export class TerminalRenderer {
                 position += size;
             }
         };
+        const putStyled = (column: number, row: number, styled: StyledLine, limit = columns - column - 1) => {
+            if (row < 0 || row >= rows || column < 0 || column >= columns) return;
+            let position = column;
+            const maxColumn = Math.min(columns - 1, column + Math.max(0, limit));
+            for (const segment of styled.segments) {
+                const fg = toneColor(segment.tone);
+                const bg = segment.codeBg ? theme.codeBg : theme.background;
+                const bold = Boolean(segment.bold);
+                for (const text of graphemes(cleanText(segment.text))) {
+                    const size = characterWidth(text, textMetrics);
+                    if (!size || position + size > maxColumn) return;
+                    cells[row][position] = { text, foreground: fg, background: bg, bold };
+                    for (let extra = 1; extra < size; extra += 1) cells[row][position + extra] = { text: '', foreground: fg, background: bg, continuation: true };
+                    position += size;
+                }
+            }
+        };
         put(2, 0, 'sandbox_agent' + (view.heading ? ' · ' + view.heading : ''), theme.accent, theme.background, true);
         put(2, 1, view.logs.at(-1) || view.connection, theme.muted);
         put(2, 2, (asciiDecorations ? '-' : '─').repeat(Math.floor((columns - 4) / characterWidth(asciiDecorations ? '-' : '─', textMetrics))), theme.border);
@@ -247,8 +316,8 @@ export class TerminalRenderer {
             if (!image) {
                 const frame = this.assets.raster(frameKey);
                 const cell = this.cellSize();
-                const pixelRows = Math.max(1, Math.min(bodyRows, Math.round(frame.height * spriteWidth * cell.width / (frame.width * cell.height))));
-                const topRow = 3 + Math.floor((bodyRows - pixelRows) / 2);
+                const pixelRows = Math.max(1, Math.min(spriteRows, Math.round(frame.height * spriteWidth * cell.width / (frame.width * cell.height))));
+                const topRow = 3 + Math.floor((spriteRows - pixelRows) / 2);
                 const background = Number.parseInt(theme.background.slice(1), 16);
                 const sampled = sampleRaster(frame, spriteWidth, pixelRows);
                 for (let row = 0; row < pixelRows; row += 1) for (let column = 0; column < spriteWidth; column += 1) {
@@ -267,9 +336,14 @@ export class TerminalRenderer {
         const motion = this.options.reducedMotion ? '' : ['·  ', '·· ', '···'][Math.floor(elapsed / 350) % 3];
         const graphicsNotice = !canDraw ? `${action} ${motion} · 窗口空间不足，角色暂时隐藏` : !image
             ? `${action} ${motion} · ` + (this.options.color ? '字格兼容画面' : '文字兼容画面') + (measuredCell ? '' : ' · 字格按10x20估计') : `${action} ${motion}`;
-        if (this.options.graphics !== 'none' && !(image && this.options.graphics === 'native')) put(2, rows - 10, this.assets.reason ?? graphicsNotice, theme.muted);
+        if (this.options.graphics !== 'none' && !(image && this.options.graphics === 'native') && rows >= 14) put(2, rows - 10, this.assets.reason ?? graphicsNotice, theme.muted);
         const detailColumn = spriteWidth ? 3 + spriteWidth + 4 : 2;
-        view.details.slice(0, canDraw ? bodyRows : Math.max(1, rows - (this.options.graphics === 'none' ? 12 : 13))).forEach((line, index) => put(detailColumn, 3 + index, line, index === 0 ? theme.accent : theme.foreground, theme.background, index === 0, columns - detailColumn - 2));
+        const maxDetailRows = bodyRows;
+        if (view.styledDetails && view.styledDetails.length) {
+            view.styledDetails.slice(0, maxDetailRows).forEach((line, index) => putStyled(detailColumn, 3 + index, line, columns - detailColumn - 2));
+        } else {
+            view.details.slice(0, maxDetailRows).forEach((line, index) => put(detailColumn, 3 + index, line, index === 0 ? theme.accent : theme.foreground, theme.background, index === 0, columns - detailColumn - 2));
+        }
         put(2, rows - 9, view.status, theme.accent);
         const metrics = view.metrics ?? view.logs.slice(-2);
         metrics.slice(0, 3).forEach((line, index) => put(2, rows - 8 + index, line, theme.muted));
@@ -282,7 +356,7 @@ export class TerminalRenderer {
         const draftLayout = layoutDraftInput(input, view.draft.cursorGrapheme, columns - 8, asciiDecorations ? '|' : '▏', textMetrics);
         draftLayout.lines.forEach((line, index) => put(4, rows - 4 + index, line || ' ', theme.foreground, theme.input, false, columns - 8));
         put(2, rows - 2, corners[2] + border + corners[3], theme.border);
-        put(2, rows - 1, view.inputLabel ? `${view.inputLabel}${asciiDecorations ? ' | ' : ' · '}${view.hint}` : view.hint, theme.muted);
+        put(2, rows - 1, view.inputLabel ? `${view.inputLabel}${asciiDecorations ? ' | ' : ' · '}${view.hint}` : view.hint, theme.muted, theme.background, false, Math.max(0, columns - 4));
         const output = cells.map(line => {
             let previousStyle = '';
             let result = '';
@@ -301,12 +375,12 @@ export class TerminalRenderer {
         this.previous = output;
         if (image && this.options.graphics !== 'native') {
             const key = frameKey;
-            if (key !== this.previousImage || dirty.slice(3, 3 + bodyRows).some(Boolean)) {
-                const clear = Array.from({ length: bodyRows }, (_, row) => `\x1b[${origin + row + 4};4H${style(theme.foreground, theme.background)}${' '.repeat(spriteWidth)}`).join('');
+            if (key !== this.previousImage || dirty.slice(3, 3 + spriteRows).some(Boolean)) {
+                const clear = Array.from({ length: spriteRows }, (_, row) => `\x1b[${origin + row + 4};4H${style(theme.foreground, theme.background)}${' '.repeat(spriteWidth)}`).join('');
                 const cell = this.cellSize();
                 const pixelWidth = Math.max(1, Math.round(spriteWidth * cell.width));
-                const pixelHeight = Math.max(1, Math.round(bodyRows * cell.height));
-                const graphic = this.options.graphics === 'kitty' ? this.assets.kitty(key, pixelWidth, pixelHeight, spriteWidth, bodyRows, this.imageId) : this.assets.scaledSixel(key, pixelWidth, pixelHeight);
+                const pixelHeight = Math.max(1, Math.round(spriteRows * cell.height));
+                const graphic = this.options.graphics === 'kitty' ? this.assets.kitty(key, pixelWidth, pixelHeight, spriteWidth, spriteRows, this.imageId) : this.assets.scaledSixel(key, pixelWidth, pixelHeight);
                 result += `\x1b7${clear}\x1b[${origin + 4};4H${graphic}\x1b8`;
                 this.previousImage = key;
             }

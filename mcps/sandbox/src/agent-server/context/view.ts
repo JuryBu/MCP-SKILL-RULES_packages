@@ -12,7 +12,7 @@ export function hasNativeSignature(value: unknown): boolean {
     if (Array.isArray(value)) return value.some(hasNativeSignature);
     if (value === null || typeof value !== 'object') return false;
     return Object.entries(value).some(([key, child]) =>
-        (['signature', 'thoughtSignature', 'thought_signature'].includes(key) && typeof child === 'string' && child.length > 0) || hasNativeSignature(child));
+        (['signature', 'thoughtSignature', 'thought_signature', 'encrypted_content'].includes(key) && typeof child === 'string' && child.length > 0) || hasNativeSignature(child));
 }
 
 export function mergeRequirements(groups: RequirementAnchor[][]): RequirementAnchor[] {

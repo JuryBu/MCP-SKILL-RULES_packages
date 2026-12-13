@@ -4,6 +4,7 @@ import { normalizeUsage } from '../accounting/usage.js';
 import { arrayObjects, assembleResponse, checkToolResults, freezeOwned, gateDeclaredTools, immutableJson, mediaBlock, objectValue, requireRoute, stringValue, validateTools, verifySnapshot } from './assemble.js';
 import { attemptTimeout, decodeResponse, endpointUrl } from './http.js';
 import { requestProviderResponse } from './streaming.js';
+import { publicSummary } from './display-summary.js';
 import { providerRequestHeaders } from './request-identity.js';
 import type { DiscoveryPage, NativeBlock, NativeSendView, NormalizedResponse, ProviderAdapter, ProviderAttempt, ProviderProfile, RawProviderResponse, RequestSnapshot, SendContext, StopKind, ToolCall, ToolResult } from './types.js';
 
@@ -46,7 +47,7 @@ export function normalizeAnthropicResponse(attemptId: string, raw: RawProviderRe
     if (new Set(toolCalls.map(call => call.callId)).size !== toolCalls.length) problems.push('E_TOOL_PAIRING');
     if (problems.length && stop !== 'refused' && stop !== 'truncated') stop = 'unknown';
     return freezeOwned({ attemptId, providerRequestId: raw.headers['request-id'] ?? null, providerResponseId: stringValue(data.id),
-        modelId: stringValue(data.model), routeId: null, blocks, toolCalls, stop: { kind: stop, native: reason }, usage: normalizeUsage('anthropic', data.usage),
+        ...publicSummary(raw, 'anthropic'), modelId: stringValue(data.model), routeId: null, blocks, toolCalls, stop: { kind: stop, native: reason }, usage: normalizeUsage('anthropic', data.usage),
         raw, complete, canExecuteTools: complete && !problems.length && stop === 'tool_calls', replayMessages: [{ role: 'assistant', content: data.content ?? [] }], problems });
 }
 

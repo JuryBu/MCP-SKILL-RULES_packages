@@ -33,7 +33,7 @@ export interface PreparedChild {
     quotaLimitId: string | null;
     quotaScopeId: string | null;
     currency: string | null;
-    quotaBindingSource?: 'profile' | 'trusted_root';
+    quotaBindingSource?: 'profile' | 'trusted_root' | 'metered_parent';
     policyRevision: number;
     runEpoch: number;
     depth: 1;

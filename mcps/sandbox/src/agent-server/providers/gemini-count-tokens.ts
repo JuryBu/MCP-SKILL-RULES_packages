@@ -48,7 +48,7 @@ export function createGeminiTokenCounter(options: GeminiTokenCounterOptions) {
     let closed = false;
 
     const countTokens = (profileId: string, modelId: string, view: NativeSendView, signal: AbortSignal | undefined,
-        deadlineAt: string, parameters?: JsonObject, identity?: { conversationId: string }): Promise<GeminiTokenCountResult> => {
+        deadlineAt: string, parameters?: JsonObject, identity?: { conversationId: string; profileRevision?: number; credentialGeneration?: number }): Promise<GeminiTokenCountResult> => {
         if (closed) return Promise.reject(new AgentFault('E_COUNT_TOKENS_CLOSED', '计数端口已经关闭'));
         const executionDeadline = Date.parse(deadlineAt);
         if (!Number.isFinite(executionDeadline) || executionDeadline <= now()) return Promise.reject(new AgentFault('E_COUNT_TOKENS_DEADLINE', '原生计数期限已经到期或无效'));
@@ -79,6 +79,10 @@ export function createGeminiTokenCounter(options: GeminiTokenCounterOptions) {
             const profile = await options.profiles.get(profileId);
             check();
             if (!profile) throw new AgentFault('E_PROFILE_NOT_FOUND', 'API配置不存在或已停用');
+            if ((identity?.profileRevision !== undefined && identity.profileRevision !== profile.revision)
+                || (identity?.credentialGeneration !== undefined && identity.credentialGeneration !== profile.credentialGeneration)) {
+                throw new AgentFault('MODEL_STALE', '本次请求准备后 API 配置或凭据已变化，未发送计数请求');
+            }
             if (profile.protocol !== 'gemini' || profile.routePolicy.kind !== 'direct') throw new AgentFault('E_COUNT_TOKENS_UNAVAILABLE', '该计数端口需要已确认的Gemini协议直接路由');
             const bareModel = modelId.replace(/^models\//, '');
             if (!profile.routePolicy.allowedModels.includes(modelId) && !profile.routePolicy.allowedModels.includes(bareModel)) {

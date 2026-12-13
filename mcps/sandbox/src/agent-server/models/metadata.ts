@@ -148,6 +148,16 @@ export function normalizeDocumentedMetadata(profile: ProviderProfile, entry: Mod
     try { endpoint = new URL(profile.baseUrl); } catch { return explicit; }
     if (endpoint.protocol !== 'https:' || endpoint.port && endpoint.port !== '443' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) return explicit;
     if (profile.protocol === 'compatible_chat' && endpoint.hostname === 'api.deepseek.com') return enrichDeepSeekCatalogEntry(profile, explicit);
+    if (profile.protocol === 'compatible_chat' && endpoint.hostname === 'opencode.ai'
+        && endpoint.pathname.replace(/\/+$/, '') === '/inference/go/openai/v1' && explicit.streaming.status === 'unknown') {
+        const streaming = objectValue(explicit.rawMetadata.capabilities)?.streaming;
+        if (streaming != null || explicit.rawMetadata.streaming != null) return explicit;
+        const expiry = currentMetadataExpiry(profile, explicit, now);
+        if (!expiry) return explicit;
+        return { ...explicit, streaming: { ...evidenceWithValue(explicit.contextWindow, true),
+            source: 'official_doc', sourceRef: 'https://opencode.ai/docs/console/api/inference/',
+            confidence: 'contract_checked', expiresAt: expiry, version: 'opencode-go-chat-stream-2026-12-13' } };
+    }
     const anthropic = normalizeAnthropicMetadata(profile, explicit, endpoint, now);
     if (profile.protocol === 'anthropic') return anthropic;
     const observed = Date.parse(entry.contextWindow.observedAt);

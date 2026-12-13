@@ -387,6 +387,17 @@ export function resolveParameters(entry: ModelEntry, profile: ProviderProfile, o
     return immutableJson(output);
 }
 
+export function defaultOutputBudget(entry: ModelEntry, interactive: boolean, policy: unknown): number {
+    const limit = entry.maxOutputTokens.value ?? 4096;
+    if (interactive && entry.protocol === 'gemini' && entry.modelId === 'gemini-nano-banana-3'
+        && entry.parameters.maxOutputTokens?.status === 'unsupported' && entry.outputModalities.value?.includes('image')) return limit;
+    const bound = entry.parameters.maxOutputTokens?.value?.max;
+    const local = (policy as { localContextWindowTokens?: unknown } | null)?.localContextWindowTokens;
+    const window = Math.min(entry.contextWindow.value ?? 32768, typeof local === 'number' && Number.isSafeInteger(local) && local > 0 ? local : Infinity);
+    const desired = interactive ? Math.min(32768, Math.max(4096, Math.floor(window / 8))) : 4096;
+    return Math.min(desired, limit, typeof bound === 'number' && bound >= 1 ? Math.floor(bound) : Infinity);
+}
+
 export function resolveRuntimeOutputBudget(entry: ModelEntry, profile: ProviderProfile, requested: number, now = Date.now()): number {
     if (!Number.isSafeInteger(requested) || requested < 1) throw new AgentFault('E_CONTEXT_LIMIT', '运行输出预算须为正安全整数');
     const scope = modelScope(profile, entry.modelId, entry.routeId);

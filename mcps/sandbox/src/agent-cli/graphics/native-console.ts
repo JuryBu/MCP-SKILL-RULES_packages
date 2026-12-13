@@ -7,6 +7,8 @@ export interface NativeImageRectangle { column: number; row: number; columns: nu
 export interface NativeConsoleViewport { top: number; left: number; columns: number; rows: number; bufferColumns: number; bufferRows: number }
 export interface NativeGraphicsEvent { type: string; viewport?: NativeConsoleViewport; [key: string]: unknown }
 
+const graphemeSegmenter = new Intl.Segmenter('zh-CN', { granularity: 'grapheme' });
+
 export function validNativeViewport(value: unknown): value is NativeConsoleViewport {
     if (!value || typeof value !== 'object') return false;
     const viewport = value as NativeConsoleViewport;
@@ -31,7 +33,8 @@ export class NativeConsoleGraphics {
     private frameBoundaries = false;
     private textMetricsReady = false;
     private pendingText?: string;
-    private measuredText = '';
+    private readonly requestedChars = new Set<string>();
+    private measuredChars = new Set<string>();
     private measurementId = 0;
     private measurementPending = false;
     private measurementTimer?: NodeJS.Timeout;
@@ -62,6 +65,15 @@ export class NativeConsoleGraphics {
                 try { const event = JSON.parse(line) as NativeGraphicsEvent;
                     if (event.type === 'ready') { this.ready = true; this.frameBoundaries = Array.isArray(event.capabilities) && event.capabilities.includes('text-frame'); this.textMetricsReady = Array.isArray(event.capabilities) && event.capabilities.includes('text-metrics'); if (this.pendingText !== undefined) { const text = this.pendingText; this.pendingText = undefined; this.measureText(text); } if (this.pending) { const pending = this.pending; this.pending = undefined; this.write(pending); } }
                     if (event.type === 'text-metrics' && (!event.characterWidths || typeof event.characterWidths !== 'object' || Array.isArray(event.characterWidths) || Object.keys(event.characterWidths).length > 4096 || Object.values(event.characterWidths).some(width => width !== 1 && width !== 2))) throw new Error('Invalid native character widths');
+                    if (event.type === 'text-metrics' && event.characterWidths && typeof event.characterWidths === 'object') {
+                        const returned = event.characterWidths as Record<string, number>;
+                        const nextMeasured = new Set(Object.keys(returned));
+                        for (const prev of this.measuredChars) {
+                            if (!nextMeasured.has(prev)) this.requestedChars.delete(prev);
+                        }
+                        for (const key of nextMeasured) this.requestedChars.add(key);
+                        this.measuredChars = nextMeasured;
+                    }
                     if (event.type === 'text-metrics' && event.requestId === this.measurementId) { this.measurementPending = false; if (this.measurementTimer) clearTimeout(this.measurementTimer); this.measurementTimer = undefined; event.measurementCompleted = true; }
                     if (event.viewport !== undefined && !validNativeViewport(event.viewport)) throw new Error('Invalid native console viewport');
                     if (event.viewport) {
@@ -95,27 +107,51 @@ export class NativeConsoleGraphics {
 
     hide(): void { this.pending = undefined; if (this.ready) this.write('{"type":"hide"}\n'); }
 
+    reanchor(): boolean { return this.ready && !this.closing && this.write('{"type":"reanchor"}\n'); }
+
     measureText(text: string): boolean {
-        if (this.closing) return false;
-        const value = text.slice(0, 16384);
-        if (!this.ready) { this.pendingText = value; return false; }
+        if (this.closing) return true;
+        // Extract only unmeasured non-ASCII graphemes without slicing across UTF-16 surrogate pairs
+        let missing = '';
+        let scanned = 0;
+        for (const entry of graphemeSegmenter.segment(text)) {
+            const character = entry.segment;
+            scanned += character.length;
+            if (scanned > 16384) break;
+            if (!character || (character.length === 1 && character.charCodeAt(0) < 128) || this.requestedChars.has(character)) continue;
+            if (this.requestedChars.size >= 4096) break;
+            this.requestedChars.add(character);
+            if (missing.length + character.length > 256) break;
+            missing += character;
+        }
+        if (!missing) return true;
+        if (!this.ready) {
+            const combined = (this.pendingText ?? '') + missing;
+            if (combined.length <= 2048) this.pendingText = combined;
+            else {
+                let bounded = '';
+                for (const entry of graphemeSegmenter.segment(combined)) {
+                    if (bounded.length + entry.segment.length > 2048) break;
+                    bounded += entry.segment;
+                }
+                this.pendingText = bounded;
+            }
+            return true;
+        }
         if (!this.textMetricsReady) return true;
-        if (value === this.measuredText) return !this.measurementPending;
         const requestId = this.measurementId + 1;
-        if (!this.write(JSON.stringify({ type: 'measure-text', text: value, requestId }) + '\n')) return false;
-        this.measurementId = requestId; this.measurementPending = true;
+        if (!this.write(JSON.stringify({ type: 'measure-text', text: missing, requestId }) + '\n')) return true;
+        this.measurementId = requestId;
+        this.measurementPending = true;
         if (!this.measurementTimer) {
             this.measurementTimer = setTimeout(() => {
                 this.measurementTimer = undefined;
                 if (!this.measurementPending || this.closing) return;
                 this.measurementPending = false;
-                this.onEvent({ type: 'unavailable', message: '原生字格测量回执超时，恢复字符画面' });
-                this.close();
             }, 1500);
             this.measurementTimer.unref();
         }
-        this.measuredText = value;
-        return false;
+        return true;
     }
 
     beginFrame(): boolean { return this.ready && this.frameBoundaries && this.write('{"type":"paint-begin"}\n'); }

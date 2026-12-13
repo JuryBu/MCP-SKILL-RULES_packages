@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { AgentFault, PROTOCOL_VERSION, SERVER_VERSION, type ServerDescriptor } from './protocol.js';
-import { defaultDataDir, initializeRuntime, processAlive, publishDescriptor, readServerDescriptor } from './discovery.js';
+import { defaultDataDir, DESCRIPTOR_BUSY_EXIT, initializeRuntime, processAlive, publishDescriptor, readServerDescriptor, retireDescriptor } from './discovery.js';
 import { listenAgentTransport, type AgentTransport } from './transport.js';
 import { createAgentRuntime } from './runtime.js';
 import { openAgentStore } from './storage/index.js';
@@ -70,10 +70,12 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
             process.removeListener('SIGTERM', handleSignal);
             await services?.close();
             await runtime.close();
-            await transport?.close();
-            const published = await readServerDescriptor(dataDir);
-            if (published?.serverInstanceId === descriptor.serverInstanceId) await fs.unlink(join(authority.runtimeDir, 'server.json'));
-            authority.secret.fill(0);
+            try {
+                if (transport) await retireDescriptor(authority, descriptor);
+            } finally {
+                try { await transport?.close(); }
+                finally { authority.secret.fill(0); }
+            }
         })();
         return closing;
     };
@@ -159,6 +161,6 @@ if (entry === import.meta.url) {
     }).catch(error => {
         const result = error instanceof AgentFault ? error.toJSON() : { code: 'SERVER_START_FAILED', message: '核心启动失败，原配置与数据已保留' };
         process.stderr.write(JSON.stringify({ type: 'agent-server-error', error: result }) + '\n');
-        process.exitCode = 1;
+        process.exitCode = error instanceof AgentFault && error.code === 'SERVER_DESCRIPTOR_BUSY' ? DESCRIPTOR_BUSY_EXIT : 1;
     });
 }

@@ -7,11 +7,12 @@ import type { ResourceRegistry } from '../resources/registry.js';
 import type { ResourceReceipt } from '../resources/registry.js';
 import { createCommandResourceAdapter } from '../resources/command-resource-adapter.js';
 import { assertNotProtected, isWithin, pathIdentity, requirePolicy } from '../security/policy.js';
-import { AgentNativeClient, helperEnvironment } from './native.js';
+import { AgentNativeClient } from './native.js';
 import type { BoundToolContext } from './types.js';
 import { withDeclaredCommandWrites } from '../workspace/command-writes.js';
 import type { DeclaredCommandWorkspace } from '../workspace/command-writes.js';
 import { createWindowsJobLaunch, hasWindowsJobRunner, readWindowsJobMetadata, WindowsJobLaunchError } from '../../windows-job-runner.js';
+import { ordinaryCommandEnvironment } from './command-env.js';
 import { decodeCommandOutput } from './command-output.js';
 import type { CommandOutputEncoding } from './command-output.js';
 
@@ -176,6 +177,7 @@ export class RestrictedCommandRunner {
         let receipt: RestrictedCommandReceipt;
         let launchInvoked = false;
         try {
+            const environment = await ordinaryCommandEnvironment(args.cwd, context);
             await context.assertCurrent?.();
             if (context.signal.aborted || deadline <= Date.now()) throw new AgentFault('TOOL_CANCELLED', '命令登记后已停止',
                 { commandStarted: false, terminalConfirmed: true, cleanupState: 'released' });
@@ -196,7 +198,7 @@ export class RestrictedCommandRunner {
                     policyRevision: context.policyRevision, commandStartedKnown: false,
                     recoveryMetadataPath: launch.metadataPath, recoveryState: 'original_receipt_pending' } }, context);
             launchInvoked = true;
-            receipt = await this.launch(args, context, resourceId, hash, deadline, launch, controlPath);
+            receipt = await this.launch(args, context, resourceId, hash, deadline, launch, controlPath, environment);
         } catch (error) {
             const fault = error instanceof WindowsJobLaunchError ? new AgentFault('COMMAND_START_FAILED', error.message,
                 { commandStarted: false, terminalConfirmed: true, cleanupState: 'released', startErrorType: error.errorType })
@@ -230,9 +232,8 @@ export class RestrictedCommandRunner {
     }
 
     private async launch(args: RestrictedCommandArguments, context: BoundToolContext, resourceId: string, hash: string,
-        deadline: number, launch: NonNullable<ReturnType<typeof createWindowsJobLaunch>>, controlPath: string): Promise<RestrictedCommandReceipt> {
-        const environment = helperEnvironment();
-        environment.PATH = [path.dirname(args.application), environment.PATH].filter(Boolean).join(path.delimiter);
+        deadline: number, launch: NonNullable<ReturnType<typeof createWindowsJobLaunch>>, controlPath: string,
+        environment: NodeJS.ProcessEnv): Promise<RestrictedCommandReceipt> {
         const child = spawn(launch.command, launch.args, { cwd: launch.spawnCwd, env: environment,
             stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, shell: false });
         let cancel = () => {};

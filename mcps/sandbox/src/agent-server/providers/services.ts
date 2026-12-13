@@ -4,7 +4,7 @@ import { BudgetLedger } from '../accounting/budget-ledger.js';
 import type { AccountingPort, UpperBound } from '../accounting/budget-ledger.js';
 import { estimateUpperBound } from '../accounting/usage.js';
 import { ModelCatalog, modelScope, resolveParameters, validateCapabilities } from '../models/catalog.js';
-import type { CatalogPort } from '../models/catalog.js';
+import type { CatalogPort, ModelEntry } from '../models/catalog.js';
 import { requireEvidence } from '../models/evidence.js';
 import { enrichGoogleCatalogEntry } from '../models/google.js';
 import { ProfileStore } from '../profiles/profile-store.js';
@@ -35,6 +35,7 @@ export interface ProviderServiceOptions {
 
 export interface PrepareProviderRequest {
     rootBudgetId: string;
+    compressionDigest?: boolean;
     profileId: string;
     modelId: string;
     routeId?: string | null;
@@ -48,6 +49,35 @@ export interface PrepareProviderRequest {
     maxOutputTokens: number;
     timeoutMs?: number;
     deadlineAt?: string;
+}
+
+function requestParameters(entry: ModelEntry, profile: Parameters<typeof resolveParameters>[1], values: JsonObject, now: number,
+    mode: 'metered' | 'bounded' | 'count') {
+    const limit = entry.parameters.maxOutputTokens;
+    const nativeImage = mode !== 'bounded' && profile.protocol === 'gemini' && profile.routePolicy.kind === 'direct'
+        && profile.baseUrl.replace(/\/+$/, '') === 'https://generativelanguage.googleapis.com/v1beta'
+        && entry.protocol === 'gemini' && entry.routeId === null && entry.modelId === 'gemini-nano-banana-3'
+        && limit?.status === 'unsupported';
+    if (!nativeImage) return { parameters: resolveParameters(entry, profile, values, now), nativeImage: false };
+    const scope = modelScope(profile, entry.modelId, null);
+    try { requireEvidence(limit, scope, now); }
+    catch (error) {
+        if (!(error instanceof AgentFault) || error.code !== 'E_PARAMETER_UNSUPPORTED') throw error;
+    }
+    const modalities = requireEvidence(entry.outputModalities, scope, now);
+    const maximum = requireEvidence(entry.maxOutputTokens, scope, now);
+    const overrides = { ...profile.parameterDefaults, ...values };
+    if (mode === 'metered' && overrides.maxOutputTokens !== undefined && overrides.maxOutputTokens !== maximum) {
+        throw new AgentFault('E_PARAMETER_UNSUPPORTED', `这款 Gemini 图片模型不能设置输出长度。请使用模型默认上限 ${maximum}，实际费用按回执记录。`);
+    }
+    delete overrides.maxOutputTokens;
+    const parameters = resolveParameters(entry, { ...profile, parameterDefaults: {} }, overrides, now);
+    const generation = parameters.generationConfig as JsonObject | undefined;
+    if (!modalities.includes('image') || !Array.isArray(generation?.responseModalities)
+        || !generation.responseModalities.includes('IMAGE') || generation.maxOutputTokens !== undefined) {
+        throw new AgentFault('E_PARAMETER_UNSUPPORTED', '只有明确请求图片输出的 Gemini 生图请求可省略输出长度参数');
+    }
+    return { parameters, nativeImage: true };
 }
 
 export function createProviderServices(options: ProviderServiceOptions) {
@@ -95,16 +125,23 @@ export function createProviderServices(options: ProviderServiceOptions) {
         validateCapabilities(entry, profile, { inputModalities: input.inputModalities, outputModalities: input.outputModalities,
             usesTools: Boolean(input.view.tools?.length), inputTokenUpperBound: input.inputTokenUpperBound,
             maxOutputTokens: input.maxOutputTokens, now: now() });
-        const parameters = resolveParameters(entry, profile, input.parameters, now());
+        const { parameters: configured, nativeImage } = requestParameters(entry, profile, input.parameters, now(), metered ? 'metered' : 'bounded');
+        const nativeDigest = input.compressionDigest && metered && profile.protocol === 'compatible_chat' && profile.routePolicy.kind === 'direct'
+            && ['https://api.deepseek.com', 'https://api.deepseek.com/v1'].includes(profile.baseUrl.replace(/\/+$/, ''))
+            && entry.routeId === null && ['deepseek-flash', 'deepseek-v4-pro'].includes(entry.modelId)
+            && !input.view.tools?.length && !Object.hasOwn(configured, 'response_format');
+        const parameters: JsonObject = nativeDigest ? { ...configured, response_format: { type: 'json_object' } } : configured;
         if (['mcp_servers', 'container', 'skills', 'web_search_options', 'cachedContent'].some(name => Object.hasOwn(parameters, name))) {
             throw new AgentFault('BUDGET_UNBOUNDED', '首版硬预算尚未接入这些远端工具或存储费用');
         }
         const nativeMaximum = profile.protocol === 'gemini'
             ? (parameters.generationConfig as JsonObject | undefined)?.maxOutputTokens
             : parameters.max_tokens ?? parameters.max_completion_tokens ?? parameters.max_output_tokens;
-        if (nativeMaximum !== input.maxOutputTokens) throw new AgentFault('E_BUDGET_UNBOUNDED', '实际请求必须包含与预算一致的最大输出限制');
+        if (nativeImage ? input.maxOutputTokens !== entry.maxOutputTokens.value : nativeMaximum !== input.maxOutputTokens) {
+            throw new AgentFault('E_BUDGET_UNBOUNDED', '实际请求必须包含与预算一致的最大输出限制');
+        }
         let billableOutputMaximum = input.maxOutputTokens;
-        let billableOutputReliable = true;
+        let billableOutputReliable = !nativeImage;
         const outputSpecification = entry.parameters.maxOutputTokens?.value;
         const visibleOutputOnly = outputSpecification?.outputLimitKind === 'visible_tokens'
             || profile.protocol === 'progrok' && outputSpecification?.wirePath === 'max_tokens' && outputSpecification.outputLimitKind !== 'all_output_tokens';
@@ -130,7 +167,7 @@ export function createProviderServices(options: ProviderServiceOptions) {
         }
         const estimate = price ? estimateUpperBound({ price, maxInputTokens: input.inputTokenUpperBound, maxOutputTokens: billableOutputMaximum,
             maxCacheWriteTokens: input.inputTokenUpperBound,
-            includesMedia: input.inputModalities.concat(input.outputModalities).some(modality => modality !== 'text'), now: now() }) : null;
+            includesMedia: nativeImage || input.inputModalities.concat(input.outputModalities).some(modality => modality !== 'text'), now: now() }) : null;
         if (price && price.currency !== account.budget.currency) throw new AgentFault('E_CURRENCY_MISMATCH', '模型价格与根预算币种不同');
         const reliable = Boolean(input.inputUpperBoundReliable && billableOutputReliable && estimate?.amountMicros !== null && estimate?.amountMicros !== undefined);
         if (!metered && !estimatedAmountMode && !reliable) throw new AgentFault('BUDGET_UNBOUNDED', '本次请求缺少可靠输入或费用上界');
@@ -157,7 +194,7 @@ export function createProviderServices(options: ProviderServiceOptions) {
             readProfileForDispatch: profileId => profiles.get(profileId), readProfileSpend: options.readProfileSpend, ...overrides });
 
     const countRequestTokens = async (profileId: string, modelId: string, view: NativeSendView,
-        signal: AbortSignal | undefined, deadlineAt: string, parameters: JsonObject, identity?: { conversationId: string }) => {
+        signal: AbortSignal | undefined, deadlineAt: string, parameters: JsonObject, identity?: { conversationId: string; profileRevision?: number; credentialGeneration?: number }) => {
         const profile = await profiles.get(profileId);
         if (!profile) throw new AgentFault('E_PROFILE_NOT_FOUND', 'API配置不存在或已停用');
         const { catalog, entry } = await models.get(profileId, modelId);
@@ -165,7 +202,7 @@ export function createProviderServices(options: ProviderServiceOptions) {
             throw new AgentFault('E_CAPABILITY_UNKNOWN', '计数目录与当前API配置版本不同或已过期');
         }
         return tokenCounter.countTokens(profileId, modelId, view, signal, deadlineAt,
-            resolveParameters(entry, profile, parameters, now()), identity);
+            requestParameters(entry, profile, parameters, now(), 'count').parameters, identity);
     };
 
     let closing: Promise<void> | undefined;

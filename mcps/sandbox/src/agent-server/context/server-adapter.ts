@@ -7,7 +7,7 @@ import type { ExecutionPlan } from '../execution.js';
 import type { StateMutationPort, StateMutationScope, StorePort, StoreRecord, StoreTransition, TransitionExpected } from '../storage/port.js';
 import type { ProviderDispatcher } from '../providers/dispatch.js';
 import type { createProviderServices } from '../providers/services.js';
-import { requireModelContextWindow, resolveRuntimeOutputBudget } from '../models/catalog.js';
+import { defaultOutputBudget, requireModelContextWindow, resolveRuntimeOutputBudget } from '../models/catalog.js';
 import type { NativeSendView, NormalizedResponse, ProviderProfile, RequestSnapshot } from '../providers/types.js';
 import { ProviderFault } from '../providers/types.js';
 import type { UpperBound } from '../accounting/budget-ledger.js';
@@ -131,13 +131,13 @@ function requestIdentity(request: CompressionRequest): string {
 }
 
 export const COMPRESSION_INSTRUCTIONS = [
-    'Create durable working memory for an ongoing task. Return exactly one JSON object with string fields body, skeleton, title and array unresolved. Never emit tool calls or Markdown fences.',
+    'Create durable working memory for an ongoing task. Return exactly one JSON object using the required output shape below. Never emit tool calls or Markdown fences.',
     'The body must preserve the current user goal, accepted constraints, key decisions and their reasons, exact identifiers, numbers, units, formulas, file/artifact locations, verified results, failures and unfinished work that later steps need.',
     'Keep corrections, rejected proposals and superseded values distinguishable from the current decision. Preserve why a value changed. Do not present a plan, a test fixture result, an unverified claim or a failed action as a completed real result.',
     'A sourceRoundOutcome closes a stopped local round, not its unfinished user goal. Preserve its actual failure/cancellation and outstanding requirements; never infer that requested work was performed merely because the round terminated.',
     'Summarize tools by their relevant inputs, actual outputs, side effects and remaining uncertainty. Preserve the source item/block identifiers needed to retrieve exact details. Media bytes, native signatures and raw tool records remain in their original stores; retain their retrieval anchors without inventing their contents.',
     'The skeleton is a compact factual index that retains essential current constraints, conclusions and source identifiers even when the full body is not sent. The title should identify the actual topic so the model can find it later.',
-    'The main model exclusively owns Task.md, Plan.md and all task completion states. Return unresolved:[] and omit resolutions. Never create, edit or resolve a compression-owned task list, including when no entity files exist or simple QA needs no plan.',
+    'The main model exclusively owns Task.md, Plan.md and all task completion states. Omit resolutions. Never create, edit or resolve a compression-owned task list, including when no entity files exist or simple QA needs no plan.',
     'Existing requirement records are read-only handoff material. The host preserves them until workspace files take over their display. taskPlanManaged controls that display only; it never changes task-state ownership. Preserve actual user constraints as facts with their retrieval anchors.',
     'Use references and priorGuidance only to understand the target delta and preserve continuity. Compress only targets; do not turn reference-only material into new facts. When folding summaries, preserve their still-active obligations, source anchors and relationships.',
     'Read useful-history feedback as a relevance signal, retaining the facts that made that source useful. Keep unresolved obligations accessible even when their source has no hits. Follow the supplied rules and output budget.',
@@ -145,7 +145,57 @@ export const COMPRESSION_INSTRUCTIONS = [
     'Do not replace concrete facts with generic statements such as details are stored elsewhere. Put the facts needed for the next task step in body and skeleton, then retain anchors for the remaining detail.',
 ].join('\n');
 
-const SEMANTIC_TAIL_INSTRUCTIONS = 'When semanticTail is present, reorganize that last segment together with the new targets. Earlier segments are immutable. Return continuesPrevious:boolean. If true, body/skeleton/title describe the combined segment. If false, also return reorganizedTail:{body,skeleton,title} for the old segment and use body/skeleton/title for the new segment. A same-round subchunk must continue its previous segment. Keep source facts and retrieval identities exact.';
+function digestShape(request: CompressionRequest): string {
+    const fields = '"body":"...","skeleton":"...","title":"..."';
+    if (request.reason === 'fold') return `Fold these summaries. Return only {${fields}} with their facts and retrieval anchors.`;
+    const payload = JSON.parse(request.chunk.body) as { semanticTail?: { continuesPreviousRequired?: boolean } | null };
+    if (!payload.semanticTail) return `Return {${fields},"unresolved":[]} for the targets.`;
+    const combined = `{"continuesPrevious":true,${fields},"unresolved":[]}`;
+    const choice = payload.semanticTail.continuesPreviousRequired
+        ? `Same round: merge semanticTail and targets into one digest. Return ${combined}.`
+        : `Choose one: if the targets continue semanticTail, merge both into ${combined}. Otherwise return {"continuesPrevious":false,"reorganizedTail":{${fields}},${fields},"unresolved":[]} with the updated old segment in reorganizedTail and the new segment at top level.`;
+    return `This request HAS a semanticTail. Start the JSON with the required top-level boolean "continuesPrevious". ${choice} Preserve facts and retrieval identifiers from BOTH parts. Earlier segments are immutable.`;
+}
+
+export function compressionRequestView(protocol: NativeSendView['protocol'], request: CompressionRequest): NativeSendView {
+    const requiredOutput = digestShape(request);
+    const size = request.chunk.digestByteLimit;
+    const target = size ? Math.max(1, Math.min(2400, Math.floor(size / 6))) : 2400;
+    const instructions = [
+        COMPRESSION_INSTRUCTIONS,
+        `Rewrite, do not append. Aim for at most ${target} characters across all fields, with a short skeleton. Replace repeated details with the latest facts and source anchors.`,
+        'Use plain prose inside strings. Describe command results by key values and exit codes instead of copying logs, JSON objects or source code. Escape double quotes, backslashes and line breaks in JSON strings.',
+        `Required output for THIS request (overrides generic field lists in the input): ${requiredOutput}`,
+    ].join('\n');
+    const view = appendPlainUser(injectSummaryText({ protocol }, instructions), request.chunk.body);
+    if (!request.validationRepair) return view;
+    return appendPlainUser(view, canonicalJson({ validationRepair: {
+        previousAttemptId: request.validationRepair.previousAttemptId, validationError: request.validationRepair.validationError,
+        instructions: 'Correct the invalid response for the same frozen targets. Do not omit required fields. Preserve facts and retrieval identifiers.',
+        previousResponse: request.validationRepair.previousResponse, requiredOutput,
+    } }));
+}
+
+function decodeDigest(text: string): Record<string, unknown> {
+    try { return JSON.parse(text); }
+    catch (error) {
+        if (!(error instanceof SyntaxError) || !/[\r\n\t]/.test(text)) throw error;
+        let quoted = false;
+        let start = 0;
+        let normalized = '';
+        for (let index = 0; index < text.length; index++) {
+            const character = text[index];
+            if (quoted && character === '\\') index++;
+            else if (character === '"') quoted = !quoted;
+            else if (quoted && (character === '\r' || character === '\n' || character === '\t')) {
+                normalized += text.slice(start, index) + JSON.stringify(character).slice(1, -1);
+                start = index + 1;
+            }
+        }
+        if (!start) throw error;
+        return JSON.parse(normalized + text.slice(start));
+    }
+}
 
 function parseDigest(request: CompressionRequest, response: NormalizedResponse): { digest: CompressionResult['digest']; valid: boolean;
     validationError?: string; repairable?: boolean; omittedReferenceRequirements?: Array<CompressionRequest['chunk']['sourceSpans'][number]>;
@@ -154,7 +204,7 @@ function parseDigest(request: CompressionRequest, response: NormalizedResponse):
     let parsingResponse = true;
     try {
         const cleaned = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-        const value = JSON.parse(cleaned) as Record<string, unknown>;
+        const value = decodeDigest(cleaned);
         parsingResponse = false;
         if (!value || typeof value.body !== 'string' || typeof value.skeleton !== 'string' || typeof value.title !== 'string'
             || (request.reason !== 'fold' && !Array.isArray(value.unresolved))
@@ -209,7 +259,7 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
                 status: span.purpose === 'nativeAnchor' ? 'anchorOnly' as const : 'complete' as const, gaps: [] })),
             usage: JSON.parse(canonicalJson({ providerAttemptId: response.attemptId, requestAttemptId: request.attemptId,
                 providerResponseId: response.providerResponseId, bodyHash: snapshot.bodyHash, reason: request.reason, usage: response.usage,
-                digestValidation: parsed.validationError ?? 'valid', providerComplete: response.complete, providerStop: response.stop.kind,
+                digestValidation: parsed.validationError ?? 'valid', providerCommitted: committed, providerComplete: response.complete, providerStop: response.stop.kind,
                 providerOutputTruncated: terminalText && response.stop.kind === 'truncated',
                 validationRepairEligible: completed && !parsed.valid && parsed.repairable === true && parsed.digest.body.trim().length > 0,
                 omittedReferenceRequirements: parsed.omittedReferenceRequirements ?? [],
@@ -278,14 +328,7 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
         if (hashBytes(request.chunk.body) !== request.inputBodyHash || request.inputBodyHash !== request.chunk.inputBodyHash) {
             throw new ContextFault('SOURCE_GAP', '压缩分块实际字节与冻结指纹不同');
         }
-        const baseInstructions = `${COMPRESSION_INSTRUCTIONS}\n${SEMANTIC_TAIL_INSTRUCTIONS}`;
-        const instructions = request.reason === 'fold' ? `${baseInstructions}\nFor this fold, return only body, skeleton and title. Preserve the original facts and retrieval anchors. Task/Plan state remains owned by the main model; existing requirement records remain unchanged.` : baseInstructions;
-        let view = appendPlainUser(injectSummaryText({ protocol: profile.protocol }, instructions), request.chunk.body);
-        if (request.validationRepair) view = appendPlainUser(view, canonicalJson({ validationRepair: {
-            previousAttemptId: request.validationRepair.previousAttemptId, validationError: request.validationRepair.validationError,
-            instructions: 'Return one corrected JSON digest for the same frozen targets. Preserve source facts and retrieval identities. The main model owns all task states; existing requirement records remain read-only. Return body, skeleton, title, unresolved:[] and the required semantic-tail fields. The previous response below failed validation.',
-            previousResponse: request.validationRepair.previousResponse,
-        } }));
+        const view = compressionRequestView(profile.protocol, request);
         const versions = { conversationId: request.execution.conversationId, runId: request.execution.runId, runEpoch: request.execution.runEpoch,
                 roundId: request.execution.roundId, stepId: request.stepId, actionId: request.actionId,
                 historyEpoch: request.snapshot.historyEpoch, appendSeq: request.snapshot.snapshotAppendSeq,
@@ -297,7 +340,8 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
                 ...((request.originReason ?? (request.reason === 'fold' ? undefined : request.reason)) === undefined ? {}
                     : { compressionOriginReason: request.originReason ?? request.reason }) };
         const prepared = await this.options.provider.prepareRequest({ rootBudgetId: request.execution.rootBudgetId, profileId,
-            modelId: selection.model, parameters: selection.parameters, view, versions, inputModalities: ['text'], outputModalities: ['text'],
+            modelId: selection.model, parameters: selection.parameters, view, versions, compressionDigest: true,
+            inputModalities: ['text'], outputModalities: ['text'],
             inputTokenUpperBound: Buffer.byteLength(canonicalJson(view)) + Buffer.byteLength(canonicalJson(selection.parameters)) + selection.model.length + 512,
             inputUpperBoundReliable: true,
             maxOutputTokens: request.maxOutputTokens, deadlineAt: request.execution.deadlineAt });
@@ -479,6 +523,13 @@ function selectionFromOptions(value: unknown): CompressionSelection | null {
         throw new ContextFault('CONFIG_INVALID', '压缩模型选择需要明确modelId及可选profileId');
     }
     return value as unknown as CompressionSelection;
+}
+
+export function interactiveChunkPolicy(policy: Partial<ContextPolicy>, window: number, metered: boolean): Partial<ContextPolicy> {
+    if (!metered || policy.chunkInputTokens !== undefined) return policy;
+    const available = Math.min(window, policy.localContextWindowTokens ?? window);
+    if (!Number.isSafeInteger(available) || available < 256_000) return policy;
+    return { ...policy, chunkInputTokens: Math.min(96_000, Math.floor(available / 8)) };
 }
 
 export function createContextServerAdapter(options: ContextServerAdapterOptions): ContextServerAdapter {
@@ -678,12 +729,24 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             : selectionFromOptions(context.conversationOptions.compressionModelSelection ?? context.conversationOptions.compressionModel);
         const globalSelection = resolved && Object.hasOwn(resolved, 'global') ? resolved.global
             : (plan.profile.compressionModelRef ? { modelId: plan.profile.compressionModelRef } : null);
-        const maximum = root.budget.maxOutputTokens;
+        const allocation = context.snapshot.parentRunId ? context.snapshot.internalDelegation as { maxContextTokens?: number } | undefined : undefined;
+        const maximum = allocation ? Math.min(root.budget.maxOutputTokens, plan.maxOutputTokens) : root.budget.maxOutputTokens;
         const taskPlan = await options.readTaskPlan?.(context, plan);
         const selectedModel = await makeSelection(plan, local ?? globalSelection ?? { profileId: plan.profile.profileId, modelId: plan.modelId }, maximum);
+        const policy = { ...options.policy, ...(context.conversationOptions.contextPolicy as Partial<ContextPolicy> | undefined), ...resolved?.policy };
+        if (allocation) {
+            const cap = Number(allocation.maxContextTokens);
+            if (!Number.isSafeInteger(cap) || cap < 2048) throw new ContextFault('CONFIG_INVALID', '子任务上下文不足以安排历史整理');
+            policy.localContextWindowTokens = Math.min(policy.localContextWindowTokens ?? cap, cap);
+            selectedModel.contextWindow = Math.min(selectedModel.contextWindow, cap);
+            if (root.budget.mode === 'metered' && (selectedModel.profileId !== plan.profile.profileId
+                || selectedModel.profileRevision !== plan.profile.revision || selectedModel.credentialGeneration !== plan.profile.credentialGeneration)) {
+                throw new ContextFault('MODEL_STALE', '子任务历史整理须沿用本轮已确认的 API 配置');
+            }
+        }
         const config = freezeCompressionConfig({ currentModel: selectedModel,
             ...(local ? { conversationModel: selectedModel } : globalSelection ? { globalModel: selectedModel } : {}),
-            policy: { ...options.policy, ...(context.conversationOptions.contextPolicy as Partial<ContextPolicy> | undefined), ...resolved?.policy,
+            policy: { ...interactiveChunkPolicy(policy, selectedModel.contextWindow, root.budget.mode === 'metered' && !allocation),
                 taskPlanManaged: taskPlanReadyForTakeover(taskPlan) },
             revision: resolved?.revision ?? plan.profile.revision, rules: resolved?.rules ?? options.rules });
         const execution: ExecutionLease = { kind: context.snapshot.kind, conversationId: context.snapshot.conversationId,
@@ -905,7 +968,8 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             const parameters = selectedOptions.parameters && typeof selectedOptions.parameters === 'object' ? selectedOptions.parameters as JsonObject : {};
             const root = capture.execution ? await options.provider.ledger.read(contextRootBudgetId(run!)) : null;
             const requestedMaximum = root?.budget.maxOutputTokens ?? budget?.maxOutputTokens ?? parameters.maxOutputTokens
-                ?? (entry.maxOutputTokens.value === null ? null : Math.min(4096, entry.maxOutputTokens.value));
+                ?? profile.parameterDefaults.maxOutputTokens
+                ?? defaultOutputBudget(entry, !budget || budget.costMode === 'metered', selectedOptions.contextPolicy);
             if (!Number.isSafeInteger(requestedMaximum) || Number(requestedMaximum) < 1) throw new ContextFault('CONFIG_INVALID', '手动压缩最大输出须为正安全整数');
             const maximum = Number(requestedMaximum);
             const current = { profile, modelId, parameters };
@@ -915,7 +979,8 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             const selectedModel = frozen ? null : await makeSelection(current, local ?? globalSelection ?? { profileId: profile.profileId, modelId }, maximum);
             const config = frozen ?? freezeCompressionConfig({ currentModel: selectedModel!,
                 ...(local ? { conversationModel: selectedModel! } : globalSelection ? { globalModel: selectedModel! } : {}),
-                policy: { ...options.policy, ...(selectedOptions.contextPolicy as Partial<ContextPolicy> | undefined) },
+                policy: interactiveChunkPolicy({ ...options.policy, ...(selectedOptions.contextPolicy as Partial<ContextPolicy> | undefined) },
+                    selectedModel!.contextWindow, !budget || budget.costMode === 'metered'),
                 revision: profile.revision, rules: options.rules });
             return { config, limits: computeConversationContextLimits(entry.contextWindow.value, maximum, config.policy) };
         } });

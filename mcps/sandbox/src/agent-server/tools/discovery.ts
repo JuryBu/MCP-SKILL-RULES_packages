@@ -3,6 +3,7 @@ import { ToolCatalogService } from './service.js';
 import type { ToolRouter } from './router.js';
 import type { BoundToolContext, ToolCatalogEntry } from './types.js';
 import { searchToolCatalog } from './catalog-search.js';
+import { sandboxStatusShortName, sandboxStatusToolId } from './adapters/sandbox.js';
 
 export class ModelToolDiscovery {
     private readonly catalog: ToolCatalogService;
@@ -45,15 +46,18 @@ export class ModelToolDiscovery {
         const entries = this.entries(context);
         if (name === 'tool_catalog') {
             const page = searchToolCatalog(entries, args);
-            return { ...page, entries: page.entries.map(entry => ({ ...entry,
-                publication: { allowed: this.publicationReason(entry, context) === null, reason: this.publicationReason(entry, context) } })) };
+            return { ...page, entries: page.entries.map(entry => {
+                const reason = this.publicationReason(entry, context);
+                return { ...entry, publication: { allowed: reason === null, reason } };
+            }) };
         }
         const names = name === 'tool_describe' ? [String(args.name)] : args.names as string[];
-        const selected = [...new Set(names)].map(selectedName => {
-            const entry = entries.find(candidate => candidate.toolId === selectedName || candidate.name === selectedName);
+        const selected = [...new Map(names.map(selectedName => {
+            const entry = entries.find(candidate => candidate.toolId === selectedName || candidate.name === selectedName)
+                ?? (selectedName === sandboxStatusShortName ? entries.find(candidate => candidate.toolId === sandboxStatusToolId) : undefined);
             if (!entry) throw new AgentFault('TOOL_NOT_ALLOWED', '该工具未在当前可信任务的目录中启用', { name: selectedName });
-            return entry;
-        });
+            return [entry.toolId, entry] as const;
+        })).values()];
         if (name === 'tool_describe') {
             const description = await this.catalog.describe({ name: selected[0].toolId }, context.signal);
             await context.assertCurrent?.();
@@ -62,16 +66,19 @@ export class ModelToolDiscovery {
                 reason: this.publicationReason(selected[0], context) } };
         }
         const eligible = selected.filter(entry => this.publicationReason(entry, context) === null);
-        const prepared = await this.catalog.prepareForModel({ names: eligible.map(entry => entry.toolId) }, context.signal);
+        const localNames = eligible.filter(entry => entry.serviceId === 'local').map(entry => entry.toolId);
+        const prepared = await this.catalog.prepareForModel({ names: localNames }, context.signal);
         const sharedNames = eligible.filter(entry => entry.serviceId !== 'local').map(entry => entry.toolId);
-        if (sharedNames.length) await this.router.shared!.load(sharedNames, context);
+        const shared = sharedNames.length ? await this.router.shared!.load(sharedNames, context) : [];
         await context.assertCurrent?.();
         if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '工具加载已取消');
-        return { loaded: prepared.functions.map(schema => ({ name: schema.name, schemaHash: prepared.schemaHashes[schema.name] })),
-            unavailable: selected.filter(entry => this.publicationReason(entry, context) !== null
-                || !prepared.functions.some(schema => schema.name === entry.name))
+        const hashes = new Map(Object.entries(prepared.schemaHashes));
+        for (const entry of shared) hashes.set(entry.function.name, entry.schemaHash);
+        const loaded = eligible.filter(entry => hashes.has(entry.name)).map(entry => ({ name: entry.name, schemaHash: hashes.get(entry.name)! }));
+        return { loaded,
+            unavailable: selected.filter(entry => !hashes.has(entry.name))
                 .map(entry => ({ toolId: entry.toolId, reason: this.publicationReason(entry, context)
                     ?? this.router.list().find(candidate => candidate.toolId === entry.toolId)?.reason ?? entry.reason })),
-            effectiveFrom: prepared.functions.length ? 'next_model_request' : null };
+            effectiveFrom: loaded.length ? 'next_model_request' : null };
     }
 }

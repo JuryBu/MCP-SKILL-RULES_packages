@@ -291,13 +291,19 @@ export function decodeResponse(response: HttpResponse, protocol?: ProviderProtoc
     const executionEvidence = json.usage != null || json.usageMetadata != null
         || (Array.isArray(json.output) && json.output.length > 0) || (Array.isArray(json.candidates) && json.candidates.length > 0)
         || (Array.isArray(json.choices) && json.choices.length > 0);
-    const rejected = !executionEvidence && ([400, 401, 402, 403, 404, 405, 410, 413, 422, 451].includes(httpStatus) || temporary) && native !== null;
-    const summary = capacity ? 'Gemini 现在请求太多，暂时接不了这条消息'
+    const metadata = objectValue(json.metadata);
+    const goLimit = !executionEvidence && protocol === 'compatible_chat' && httpStatus === 429
+        && endpoint === 'https://opencode.ai/inference/go/openai/v1/chat/completions'
+        && json.type === 'error' && native?.type === 'GoUsageLimitError' && metadata?.product === 'go'
+        && retryAfterMs !== undefined && retryAfterMs > 0 && !json.id && !json.response && !json.content;
+    const rejected = !executionEvidence && ([400, 401, 402, 403, 404, 405, 410, 413, 422, 451].includes(httpStatus) || temporary || goLimit) && native !== null;
+    const summary = goLimit ? `OpenCode Go 的${metadata.limitName === '5 hour' ? '五小时' : ''}用量已达上限，这次请求未受理。可在约 ${Math.ceil(retryAfterMs / 60000)} 分钟后继续，或换模型服务商`
+        : capacity ? 'Gemini 现在请求太多，暂时接不了这条消息'
         : policyReason ? '供应商限制了当前账号或地区的访问，请在服务商控制台核对地区与账号条件'
         : nativeReason === 'model_unavailable_for_new_users' ? '供应商当前未向新用户提供所选模型，请核对账户可用性与目录'
         : nativeReason === 'model_account_access_unavailable' ? '当前账户或项目无权使用所选模型，请核对账户可用性'
         : nativeReason ? '供应商未找到所选模型或不支持该模型操作，请核对最新目录与账户可用性' : '供应商请求未成功';
-    throw new ProviderFault(code, `${summary}（HTTP ${httpStatus}），原始响应已保留`,
+    throw new ProviderFault(goLimit ? 'E_QUOTA' : code, `${summary}（HTTP ${httpStatus}），原始响应已保留`,
         { acceptance: executionEvidence ? 'accepted' : rejected ? 'rejected' : 'unknown', phase: executionEvidence ? 'accepted' : rejected ? 'rejected' : 'unknown',
             httpStatus, nativeCode, ...(nativeReason ? { nativeReason } : {}),
             retryAfterMs, rawResponse: raw, retryable: temporary && rejected,

@@ -73,14 +73,14 @@ export const MODEL_FUNCTION_SCHEMAS: readonly ModelFunctionSchema[] = [
         parameters: { type: 'object', additionalProperties: false, required: ['path'], properties: {
             path: stringPath, limit: { type: 'integer', minimum: 1, maximum: 200 }, cursor: { type: 'string' },
         } } },
-    { type: 'function', name: 'run_command', description: '执行普通程序及明确参数，工作目录和声明写集合须在获准工作区；遵守当前任务规则，不得读取控制凭据或修改控制文件。危险动作先交主调用方批准。Windows Job限制整树内存、超时和输出，取消或结束回收派生进程；命中本机禁止操作时暂停并停止自动重试。输出保留原始Base64及解码来源，候选编码按outputDecoding核对。PATH查询覆盖当前进程PATH，查询已安装环境可用tool_catalog(query=environment)发现sandbox_status。',
+    { type: 'function', name: 'run_command', description: '执行普通程序及明确参数，工作目录和声明写集合须在获准工作区；遵守当前任务规则，不得读取控制凭据或修改控制文件。危险动作先交主调用方批准。Windows Job限制整树内存、超时和输出，取消或结束回收派生进程；命中本机禁止操作时暂停并停止自动重试。输出保留原始Base64及解码来源，候选编码按outputDecoding核对。application 须传程序的绝对路径。子进程可查找系统和开发工具，PATH 已排除工作区、受保护目录和无效路径，查询已安装环境可用tool_catalog搜索sandbox.sandbox_status，再用目录toolId加载。',
         parameters: { type: 'object', additionalProperties: false, required: ['application', 'cwd'], properties: {
             application: stringPath, args: { type: 'array', items: { type: 'string' }, maxItems: 256 }, cwd: stringPath,
             stdin: { type: 'string' }, timeoutMs: { type: 'integer', minimum: 100, maximum: 3600000 },
             maxMemoryMB: { type: 'integer', minimum: 16, maximum: 4096 }, maxOutputBytes: { type: 'integer', minimum: 1024, maximum: 1048576 },
             writeSet: { type: 'array', items: stringPath, maxItems: 200, description: '已知会修改的文件，未覆盖效果在回执中单列' },
             outputEncoding: { type: 'string', enum: ['auto', 'utf8', 'gb18030', 'utf16le'],
-                description: 'auto先严格UTF-8，Windows旧编码作为候选并标明来源；已知程序编码时明确选择，原始Base64保留' },
+                description: '默认 auto。Windows PowerShell 读取 UTF-8 文件时，进程输出仍可能是本地编码。优先用 auto，已确认程序输出编码才指定；保留原始 Base64，编码不符时按候选预览复核，不重复执行命令' },
         } } },
     { type: 'function', name: 'tool_catalog', description: '分页查找本任务可见的本地及共享MCP工具短目录；query按名称、服务、用途和中英别名匹配，无匹配时自动回退完整可见目录的有界页，沿nextCursor继续。不加载参数定义，也不调用外部模型。schema_pending表示已配置待核，按需tool_describe或tool_load核对，实际可发布选择见publication。',
         parameters: { type: 'object', additionalProperties: false, properties: {
@@ -91,7 +91,7 @@ export const MODEL_FUNCTION_SCHEMAS: readonly ModelFunctionSchema[] = [
         parameters: { type: 'object', additionalProperties: false, required: ['name'], properties: {
             name: { type: 'string', minLength: 1, maxLength: 256 },
         } } },
-    { type: 'function', name: 'tool_load', description: '按名称选择加载至多32个目录工具，新增定义从下一次模型请求生效，返回名称和固定hash。只加载任务需要的工具；身份、权限、版本与资源归属继续由可信核心绑定。',
+    { type: 'function', name: 'tool_load', description: '用tool_catalog返回的toolId或name选择至多32个工具。新增定义从下一次模型请求生效，仅用loaded里的name调用；unavailable解释未加载原因。身份、权限、版本与资源归属由可信核心绑定。',
         parameters: { type: 'object', additionalProperties: false, required: ['names'], properties: {
             names: { type: 'array', minItems: 1, maxItems: 32, items: { type: 'string', minLength: 1, maxLength: 256 } },
         } } },

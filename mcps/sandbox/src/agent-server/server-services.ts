@@ -21,6 +21,7 @@ import { createProviderServices } from './providers/services.js';
 import { readProviderBalance } from './providers/balance.js';
 import type { ProviderBalance } from './providers/balance.js';
 import type { CatalogPort } from './models/catalog.js';
+import { defaultOutputBudget } from './models/catalog.js';
 import { selectRequestedTools } from './models/tool-selection.js';
 import type { NormalizedResponse, ProviderProfile } from './providers/types.js';
 import type { QuotaLimitDefinition } from './accounting/budget-ledger.js';
@@ -41,6 +42,7 @@ import { MediaService } from './media/service.js';
 import { createSqliteMediaPort } from './storage/media-port.js';
 import type { MediaRpcStore } from './storage/media-port.js';
 import { createConfigurationService, createConfigurationRequestBridge } from './configuration/index.js';
+import { renderRuntimeIdentity } from './runtime-identity.js';
 import { GlobalCommands } from './global-commands.js';
 import { SharedMcpCatalog } from './tools/catalog.js';
 import { ResourceRegistry } from './resources/registry.js';
@@ -60,7 +62,7 @@ import { InputAttachmentService } from './media/input-attachments.js';
 import type { AttachmentModelSelection } from './media/input-types.js';
 import { convertMcpToolResult, hasMcpToolImages, renderMcpToolResults } from './media/tool-results.js';
 import { INPUT_ATTACHMENT_RPC_METHOD_SPECS, dispatchInputAttachment } from './media/input-rpc.js';
-import { DelegationTools } from './tools/delegation.js';
+import { DELEGATION_FUNCTION_SCHEMAS, DelegationTools } from './tools/delegation.js';
 import { withInternalChildBudgets } from './delegation/journal.js';
 import { childRootBudget, assertChildModel, assertChildContextBudget } from './delegation/execution-plan.js';
 import { pinDelegationRules, readPinnedDelegationRules } from './delegation/rule-snapshot.js';
@@ -238,7 +240,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 catalogVersion: catalog.catalogVersion, capabilityVersion: 'catalog-validated-at-send', priceVersion: entry.pricing.value?.priceVersion ?? null };
             const trusted = await toolContext(context);
             const definitions = tools.modelFunctionSchemasFor(trusted).filter(schema => selected.toolNames === null || selected.toolNames.includes(schema.name))
-                .filter(schema => !['agent_spawn', 'agent_wait', 'agent_close'].includes(schema.name) || conversationOptions.allowInternalAgents === true || conversationOptions.allowSubagents === true)
+                .filter(schema => !DELEGATION_FUNCTION_SCHEMAS.some(tool => tool.name === schema.name) || conversationOptions.allowInternalAgents === true || conversationOptions.allowSubagents === true)
                 .map(schema => ({ name: schema.name, description: schema.description, parameters: schema.parameters as JsonObject }));
             return { context, plan: selected, tools: definitions };
         },
@@ -298,7 +300,8 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 let entry = tokenCounts.get(key);
                 if (!entry || Date.now() - entry.createdAt > 60_000) {
                     const value = provider.countRequestTokens(plan.profile.profileId, plan.modelId, view, context.signal, plan.deadlineAt, plan.parameters,
-                        { conversationId: context.snapshot.conversationId }).then(async counted => {
+                        { conversationId: context.snapshot.conversationId, profileRevision: plan.profile.revision,
+                            credentialGeneration: plan.profile.credentialGeneration }).then(async counted => {
                         await options.store.commitTransition({ expected: [], contents: [{ conversationId: context.snapshot.conversationId,
                             contentId: `context-count:${randomUUID()}`, kind: 'context_token_count', indexHistory: false,
                             value: { inputTokens: counted.inputTokens, raw: counted.raw, source: counted.source, viewHash } as unknown as JsonValue }] });
@@ -346,15 +349,15 @@ export async function createAgentServices(options: ServerServiceOptions) {
             if (!Array.isArray(roots) || roots.some(root => typeof root !== 'string')) throw new AgentFault('WORKSPACE_REQUIRED', '写入根须由主调用方明确配置');
             const workspaceInstructions = ['Trusted workspace configuration:',
                 `Approved writable roots: ${canonicalJson(roots)}.`,
-                roots.length ? `Default working directory: ${roots[0]}. Use absolute file paths and pass this directory explicitly to run_command unless the task requires another approved root.`
+                roots.length ? `Default working directory: ${canonicalJson(roots[0])}. Use absolute file paths and pass this directory explicitly to run_command unless the task requires another approved root.`
                     : 'No writable workspace has been approved. Ask the caller to select one before writing or executing workspace commands.',
                 'Do not guess a workspace directory or request access to a whole drive to locate the selected workspace.'];
             const suppliedInstructions = context.conversationOptions.instructions;
             const baseView = await configurationBridge.resolveBaseView({ ownerId: conversation.value.principalId,
                 conversationId: context.snapshot.conversationId, protocol: plan.adapter.protocol,
-                additionalInstructions: [...workspaceInstructions,
-                    ...(suppliedInstructions === undefined ? [] : [typeof suppliedInstructions === 'string' ? suppliedInstructions : canonicalJson(suppliedInstructions)])].join('\n') });
+                additionalInstructions: suppliedInstructions === undefined ? '' : typeof suppliedInstructions === 'string' ? suppliedInstructions : canonicalJson(suppliedInstructions) });
             return { baseView: fact ? injectSummaryText(baseView, `Workspace restore fact: ${canonicalJson(fact)}`) : baseView,
+                dynamicContext: [renderRuntimeIdentity(plan.profile, plan.modelId, Boolean(context.snapshot.parentRunId)), ...workspaceInstructions].join('\n'),
                 appendUser: context.conversationOptions.discussionOnly === true ? appendCouncilUser
                     : async (view: import('./providers/types.js').NativeSendView, content: JsonValue) => inputAttachments.appendUser(
                         context.snapshot.conversationId, view, content, inputSelections.get(plan)
@@ -607,7 +610,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
         const parameters = context.conversationOptions.parameters && typeof context.conversationOptions.parameters === 'object'
             ? context.conversationOptions.parameters as JsonObject : {};
         const maxOutputTokens = count(budget.maxOutputTokens ?? parameters.maxOutputTokens ?? profile.parameterDefaults.maxOutputTokens,
-            Math.min(4096, entry.maxOutputTokens.value ?? 4096), '最大输出token');
+            defaultOutputBudget(entry, budget.costMode === 'metered' && !childPlan, context.conversationOptions.contextPolicy), '最大输出token');
         const maxModelCalls = count(budget.maxModelCalls, 128, '模型调用次数');
         const deadlineAt = typeof budget.deadlineAt === 'string' ? budget.deadlineAt : String(context.snapshot.deadlineAt ?? '');
         const rootBudgetId = String(context.snapshot.rootRunId ?? context.snapshot.runId);

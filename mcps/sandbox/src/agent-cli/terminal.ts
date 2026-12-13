@@ -130,7 +130,7 @@ export class TerminalSession extends EventEmitter {
             if (this.buffer.startsWith('\x1b[200~')) { this.buffer = this.buffer.slice(6); this.pasting = true; this.pasteRejected = false; continue; }
             if (this.buffer.startsWith('\x1b')) {
                 if (this.buffer.startsWith('\x1b\r')) { this.buffer = this.buffer.slice(2); this.emit('key', { name: 'alt-enter' }); continue; }
-                if (/^\x1b[mwsnrMWSNR]/.test(this.buffer)) { const name = 'alt-' + this.buffer[1].toLowerCase(); this.buffer = this.buffer.slice(2); this.emit('key', { name }); continue; }
+                if (/^\x1b[mwsnrtMWSNRT]/.test(this.buffer)) { const name = 'alt-' + this.buffer[1].toLowerCase(); this.buffer = this.buffer.slice(2); this.emit('key', { name }); continue; }
                 const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(this.buffer);
                 if (mouse) {
                     this.buffer = this.buffer.slice(mouse[0].length);

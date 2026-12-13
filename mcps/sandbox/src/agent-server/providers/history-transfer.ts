@@ -1,6 +1,6 @@
 import { AgentFault } from '../protocol.js';
 import type { JsonObject } from '../protocol.js';
-import { checkToolResults, immutableJson } from './assemble.js';
+import { checkToolResults, immutableJson, objectValue } from './assemble.js';
 import type { NativeSendView, NormalizedResponse, ProviderAdapter, ProviderProtocol, ToolResult } from './types.js';
 
 export interface HistoryExchange {
@@ -70,8 +70,55 @@ function compatibleHistoryEndpoints(exchange: HistoryExchange, target: HistoryTr
     return source !== null && source === destination;
 }
 
+const chatThoughtFields = new Set(['reasoning_content', 'reasoning', 'reasoning_details', 'reasoning_summary',
+    'thinking', 'thought', 'redacted', 'redacted_thinking', 'redacted_reasoning', 'signature', 'thoughtSignature', 'thought_signature', 'encrypted_content']);
+
+function replayForDifferentModel(message: JsonObject, protocol: ProviderProtocol): JsonObject | null {
+    if (protocol === 'openai_responses') return message.type === 'reasoning' ? null : message;
+    if (protocol === 'gemini' && Array.isArray(message.parts)) {
+        const parts = message.parts.filter(part => objectValue(part)?.thought !== true);
+        return parts.length === message.parts.length ? message : parts.length ? { ...message, parts } : null;
+    }
+    if (protocol === 'anthropic' && Array.isArray(message.content)) {
+        const content = message.content.filter(part => !['thinking', 'redacted_thinking'].includes(String(objectValue(part)?.type)));
+        return content.length === message.content.length ? message : content.length ? { ...message, content } : null;
+    }
+    if ((protocol === 'compatible_chat' || protocol === 'progrok') && message.role === 'assistant'
+        && Object.keys(message).some(name => chatThoughtFields.has(name))) {
+        return Object.fromEntries(Object.entries(message).filter(([name]) => !chatThoughtFields.has(name)));
+    }
+    return message;
+}
+
+function truncatedChatView(exchange: HistoryExchange): NormalizedResponse | null {
+    const { response, results, sourceProtocol } = exchange;
+    if (sourceProtocol !== 'compatible_chat' || !response.complete || response.stop?.kind !== 'truncated'
+        || response.canExecuteTools || response.toolCalls.length || results.length || response.raw.stream?.complete === false
+        || response.raw.httpStatus !== 200 || response.raw.parseError || !Array.isArray(response.replayMessages)
+        || response.replayMessages.length !== 1 || response.problems.some(code => code !== 'E_TOOL_ARGUMENTS')
+        || !Array.isArray(response.stop.native) || response.stop.native.length !== 1 || response.stop.native[0] !== 'length'
+        || hasHistorySignature([response.replayMessages, response.blocks])
+        || response.blocks.some(block => block.type !== 'text' || block.thought || block.candidateIndex !== 0)) return null;
+    const message = response.replayMessages[0];
+    if (message.role !== 'assistant' || message.redacted || message.signature || message.refusal
+        || message.content != null && typeof message.content !== 'string') return null;
+    const partialCall = message.function_call != null || Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
+    if (!partialCall && (response.problems.length || message.content)) return null;
+    const note = partialCall ? '本次回复达到长度上限，未生成完整的工具指令，这些指令没有执行。'
+        : '本次回复达到长度上限，尚未生成正文。';
+    const content = [message.content, note].filter(Boolean).join('\n');
+    return { ...response, problems: [], replayMessages: [{ role: 'assistant', content }],
+        blocks: [{ index: 0, candidateIndex: 0, type: 'text', text: content, nativeRef: 'choices/0/finish_reason', native: content }] };
+}
+
 export function convertHistoryExchange(exchange: HistoryExchange, target: HistoryTransferTarget): HistoryTransfer {
-    const { response, results } = exchange;
+    const { results } = exchange;
+    const recovered = truncatedChatView(exchange);
+    const response = recovered ?? exchange.response;
+    if (!recovered && exchange.sourceProtocol === 'compatible_chat' && response.stop?.kind === 'truncated'
+        && response.replayMessages?.some(message => message.function_call != null || message.tool_calls != null)) {
+        transferFault(exchange, 'E_HISTORY_INCOMPLETE', '截断的工具响应尚不能安全续接，请先核对原调用记录');
+    }
     if (!response.complete || response.problems.length || !Array.isArray(response.replayMessages)) {
         transferFault(exchange, 'E_HISTORY_INCOMPLETE', '该历史响应尚未完整确认，需要沿原尝试核实');
     }
@@ -81,15 +128,23 @@ export function convertHistoryExchange(exchange: HistoryExchange, target: Histor
     }
     const nativeRefs = [...response.blocks.map(block => block.nativeRef), ...response.toolCalls.map(call => call.nativeRef)];
     const sameProtocol = exchange.sourceProtocol === target.protocol;
+    const sameModelRoute = sameProtocol && exchange.sourceModelId === target.modelId && compatibleHistoryEndpoints(exchange, target);
     const signed = hasHistorySignature([response.replayMessages, response.blocks, response.toolCalls, results]);
-    if (signed && (!sameProtocol || exchange.sourceModelId !== target.modelId
-        || !compatibleHistoryEndpoints(exchange, target))) {
+    if (signed && !sameModelRoute) {
         transferFault(exchange, 'E_HISTORY_SIGNATURE_INCOMPATIBLE', '该历史含原生签名，当前目标协议或模型尚无已核实的签名复用证据');
     }
     const provenance = { itemId: exchange.itemId, attemptId: response.attemptId, sourceProtocol: exchange.sourceProtocol,
         targetProtocol: target.protocol, nativeRefs, callIds: response.toolCalls.map(call => call.callId),
-        operation: sameProtocol ? 'native_replay' as const : 'target_protocol_view' as const };
-    if (sameProtocol) return immutableJson({ response, results, provenance });
+        operation: sameProtocol && !recovered ? 'native_replay' as const : 'target_protocol_view' as const };
+    if (sameModelRoute) return immutableJson({ response, results, provenance });
+    if (sameProtocol) {
+        const replayMessages = response.replayMessages.map(message => replayForDifferentModel(message, target.protocol))
+            .filter((message): message is JsonObject => message !== null);
+        const changed = replayMessages.length !== response.replayMessages.length
+            || replayMessages.some((message, index) => message !== response.replayMessages[index]);
+        return changed ? immutableJson({ response: { ...response, replayMessages }, results,
+            provenance: { ...provenance, operation: 'target_protocol_view' as const } }) : immutableJson({ response, results, provenance });
+    }
     const plainChatReasoning = exchange.sourceProtocol === 'compatible_chat' || exchange.sourceProtocol === 'progrok';
     const opaqueReasoning = response.replayMessages.some(message => message.type === 'reasoning'
         || message.reasoning_content !== undefined && (!plainChatReasoning

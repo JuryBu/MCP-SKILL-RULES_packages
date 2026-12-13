@@ -38,6 +38,6 @@ export function searchToolCatalog(entries: ToolCatalogEntry[], input: { query?: 
     return { entries: selected.slice(start, start + limit),
         nextCursor: start + limit < selected.length ? `${fallback ? 'all:' : ''}${start + limit}` : null,
         query: query || null, queryMatched: !fallback, fallback: fallback ? 'bounded_catalog' : null,
-        nextStep: fallback ? '关键词没有匹配，已从完整可见目录分页回退；沿nextCursor继续，使用返回的toolId描述或加载工具。'
-            : '使用toolId读取说明或加载工具；schema_pending表示已配置待核，下一请求可发布性以tool_load回执为准。' };
+        nextStep: (fallback ? '关键词没有匹配，已从完整可见目录分页回退；沿nextCursor继续。' : '')
+            + 'publication.allowed表示当前任务允许申请加载，schema_pending表示参数待核。用目录toolId加载，下一次模型请求用loaded中返回的name调用。' };
 }

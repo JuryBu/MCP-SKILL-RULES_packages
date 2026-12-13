@@ -12,14 +12,16 @@ import { decodeArtifactJson } from '../agent-client/artifacts.js';
 import type { CliStreams } from './main.js';
 import type { MascotState } from './graphics/assets.js';
 import { editDraftText } from './editor.js';
-import { artifactMetadata, formatExecutionText, humanJson, markdownDisplayLines } from './presentation.js';
+import { artifactMetadata, formatExecutionText, humanJson } from './presentation.js';
+import { renderStyledMarkdownLines, type StyledLine } from './markdown-render.js';
+import { buildModelPickerCatalog } from './model-picker.js';
 import { conversationSummary, graphicsSummary, interactiveResultLines, profileCatalogRefreshLines, workspaceUpdateLines } from './ui-results.js';
 import { prepareCliInputReferences } from './references.js';
 import { readConfigurationCliPreferences, refreshSavedProfileCatalog } from './configuration-commands.js';
 import type { AmbiguousWidth } from './configuration-width.js';
 import { directoryPage, filePreview } from './selection.js';
 import type { UsageOverview } from './usage-view.js';
-import { appendTranscriptLines, historyMessage, modelHistoryText, TRANSCRIPT_HISTORY_LIMITS } from './history-view.js';
+import { appendTranscriptLines, historyMessage, modelAnswerText, modelHistoryText, TRANSCRIPT_HISTORY_LIMITS } from './history-view.js';
 import { FolderPickerError, pickDirectory } from './folder-picker.js';
 import { PartialAnswerBuffer, type PartialAnswerState } from './partial-answer.js';
 import { pausedWithUnknownResult, runFailureLines } from './run-view.js';
@@ -27,7 +29,7 @@ import { NativeConsoleGraphics, type NativeGraphicsEvent } from './graphics/nati
 import { chatUsageLines, declaredParameterFields, detailedUsageLines, groupProviderProfiles, idleAppearance, localTime, modelParameterEmptyMessage, modelToolSupport, optionalDateTime, projectFromOptions, protocolLabel, readParameterValues, type CliPreparation, type CliProject, type CliProviderGroup } from './ui-workflow.js';
 
 type MenuItem = { label: string; detail?: string; action: () => void | Promise<void>; disabled?: string };
-type Menu = { title: string; items: MenuItem[]; index: number; startup?: boolean; query?: string; commandMenu?: boolean; sourceItems?: MenuItem[]; context?: string[]; contextOffset?: number; back?: () => void | Promise<void> };
+type Menu = { title: string; items: MenuItem[]; index: number; startup?: boolean; query?: string; commandMenu?: boolean; sourceItems?: MenuItem[]; context?: string[]; contextOffset?: number; countNote?: string; back?: () => void | Promise<void> };
 type Field = { key: string; label: string; defaultValue?: string; choices?: string[]; hidden?: boolean; sensitive?: boolean; required?: boolean; preserveWhitespace?: boolean;
     validate?: (text: string, values: Readonly<Record<string, string>>) => string | undefined };
 type Form = { title: string; fields: Field[]; index: number; values: Record<string, string>; draft: DraftBuffer; complete: (values: Record<string, string>) => Promise<void>; back?: () => void | Promise<void>; error?: string };
@@ -80,7 +82,8 @@ export class InteractiveCli {
     private transcript: string[] = [];
     private transcriptFollow = true;
     private detailsOffset = 0;
-    private detailCache?: { source: string[]; width: number; ambiguousWidth?: AmbiguousWidth; emojiFallback?: boolean; lines: string[] };
+    private showThoughtHistory = false;
+    private detailCache?: { detailsRef: string[]; transcriptRef: string[]; partialSig: string; width: number; ambiguousWidth?: AmbiguousWidth; emojiFallback?: boolean; ascii?: boolean; collapseThought?: boolean; lines: string[]; styledLines: StyledLine[] };
     private state: MascotState = 'idle';
     private stateStartedAt = Date.now();
     private status = '空闲 · 草稿可直接输入';
@@ -165,6 +168,8 @@ export class InteractiveCli {
     private nativePaintRevision = -1;
     private nativeFrameKey = '';
     private nativeRectangle = '';
+    private lastNativeReanchorAt = 0;
+    private nativeReanchorTimer?: NodeJS.Timeout;
     private terminalGraphicsMode: 'blocks' | 'sixel' | 'kitty' = 'blocks';
     private readonly createNativeGraphics = (onEvent: (event: NativeGraphicsEvent) => void) => new NativeConsoleGraphics(onEvent);
     private editing = false;
@@ -316,6 +321,9 @@ export class InteractiveCli {
             else if (key.name === 'alt-s') this.settingsMenu();
             else if (key.name === 'alt-n') this.conversationModeMenu();
             else if (key.name === 'alt-r') await this.listConversations();
+            else if (key.name === 'alt-t') {
+                this.toggleThoughtHistory();
+            }
             else return;
             this.scheduleRender(); return;
         }
@@ -336,8 +344,10 @@ export class InteractiveCli {
                 const offset = (this.menu.contextOffset ?? 0) + (key.name === 'pageup' ? -3 : 3);
                 this.menu.contextOffset = Math.max(0, Math.min(Math.max(0, this.menuContextLines().length - 3), offset));
             } else if (key.name === 'up' || key.name === 'down') {
-                const offset = key.name === 'up' ? -1 : 1;
-                this.menu.index = (this.menu.index + offset + this.menu.items.length) % Math.max(1, this.menu.items.length);
+                if (this.menu.items.length > 0) {
+                    const offset = key.name === 'up' ? -1 : 1;
+                    this.menu.index = (this.menu.index + offset + this.menu.items.length) % this.menu.items.length;
+                }
             } else if (key.name === 'enter') {
                 const item = this.menu.items[this.menu.index];
                 if (item?.disabled) this.log(item.disabled);
@@ -1116,11 +1126,23 @@ export class InteractiveCli {
 
     private async listModels(profileId = this.selectedProfile, cursor?: string): Promise<void> {
         if (!profileId) { await this.listProfiles(); return; }
-        const result = await this.client.request('models.list', { profileId, limit: 20, ...(cursor ? { cursor } : {}) });
-        if (!result.ok) { this.showError(result); return; }
-        const page = valueObject(result.data);
-        const catalog = valueObject(page.catalog);
-        const freshness = String(catalog.freshness ?? page.freshness ?? (!page.catalogVersion && !rows(page).length ? 'missing' : 'unknown'));
+        const allModels: Record<string, unknown>[] = [];
+        let pageCursor = cursor;
+        let lastPage: Record<string, unknown> = {};
+        let catalog: Record<string, unknown> = {};
+        const seenCursors = new Set<string>();
+        for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
+            const result = await this.client.request('models.list', { profileId, limit: 200, ...(pageCursor ? { cursor: pageCursor } : {}) });
+            if (!result.ok) { this.showError(result); return; }
+            lastPage = valueObject(result.data);
+            if (pageIndex === 0) catalog = valueObject(lastPage.catalog);
+            allModels.push(...rows(lastPage));
+            const next = typeof lastPage.nextCursor === 'string' && lastPage.nextCursor ? lastPage.nextCursor : undefined;
+            if (!next || seenCursors.has(next)) { pageCursor = undefined; break; }
+            seenCursors.add(next);
+            pageCursor = next;
+        }
+        const freshness = String(catalog.freshness ?? lastPage.freshness ?? (!lastPage.catalogVersion && !allModels.length ? 'missing' : 'unknown'));
         const refreshKey = profileId;
         if (!cursor && ['missing', 'expired', 'future'].includes(freshness) && !this.catalogAutoRefreshes.has(refreshKey)) {
             this.catalogAutoRefreshes.add(refreshKey);
@@ -1128,22 +1150,42 @@ export class InteractiveCli {
             const refreshed = await this.perform(['model', 'refresh', '--profile', profileId]);
             if (refreshed?.result.ok) { await this.listModels(profileId); return; }
         }
-        const items: MenuItem[] = rows(page).filter(model => model.retired !== true).map(model => ({ label: String(model.displayName ?? model.modelId), detail: `${model.modelId} · ${modelToolSupport(model).label}`,
-            action: () => this.selectModel(profileId, String(model.modelId), this.creation ? undefined : modelToolSupport(model).label) }));
-        if (page.nextCursor) items.push({ label: '下一页模型', action: () => this.listModels(profileId, String(page.nextCursor)) });
-        items.push({ label: '联网读取/刷新模型目录', detail: '使用已保存Key查询列表，不发送模型任务', action: async () => { const result = await this.perform(['model', 'refresh', '--profile', profileId]); if (result?.result.ok) await this.listModels(profileId); } });
+        const profileRead = await this.client.request<Record<string, unknown>>('profiles.get', { profileId }).catch(() => undefined);
+        const profileObj = profileRead?.ok ? valueObject(profileRead.data?.profile ?? profileRead.data) : {};
+        const defaultModelId = typeof profileObj.defaultModel === 'string' && profileObj.defaultModel ? profileObj.defaultModel
+            : typeof profileObj.defaultModelId === 'string' && profileObj.defaultModelId ? profileObj.defaultModelId : undefined;
+        const activeModelId = this.modelSetting === 'compression'
+            ? (typeof profileObj.compressionModelRef === 'string' ? profileObj.compressionModelRef : undefined)
+            : this.creation && this.newSelection.profileId === profileId ? this.newSelection.modelId
+            : this.selectedProfile === profileId ? this.selectedModel : undefined;
+        const picker = buildModelPickerCatalog(allModels, {
+            freshness,
+            observedAt: catalog.observedAt,
+            currentModelId: activeModelId,
+            defaultModelId,
+        });
+        const items: MenuItem[] = picker.items.map(entry => ({
+            label: entry.label,
+            detail: entry.detail,
+            action: () => this.selectModel(profileId, entry.modelId, this.creation ? undefined : entry.toolLabel),
+        }));
+        if (pageCursor) items.push({ label: '下一页模型', action: () => this.listModels(profileId, pageCursor) });
+        items.push({ label: '联网读取/刷新模型目录', detail: '使用已保存Key查询最新列表，不发送模型任务', action: async () => { const refreshed = await this.perform(['model', 'refresh', '--profile', profileId]); if (refreshed?.result.ok) await this.listModels(profileId); } });
         items.push({ label: '目录时间与模型能力来源', action: () => {
             this.details = [`目录状态：${({ current: '当前有效', expired: '已过期', future: '记录时间超前', missing: '尚无目录', unknown: '时间信息不完整' } as Record<string, string>)[freshness] ?? freshness}`,
+                `模型总数：${picker.total} 个可用`,
                 `获取时间：${localTime(catalog.observedAt)}`, `有效期：${localTime(catalog.expiresAt)}`,
-                ...rows(page).flatMap(model => [String(model.displayName ?? model.modelId) + (model.retired ? '（已退役）' : ''),
+                ...allModels.flatMap(model => [String(model.displayName ?? model.modelId) + (model.retired ? '（已退役）' : '') + ` (${model.modelId})`,
                     ...['contextWindow', 'maxOutputTokens', 'pricing', 'tools', 'streaming'].flatMap(name => { const evidence = valueObject(model[name]); return Object.keys(evidence).length ? [`${name}：${evidence.status ?? '未知'} · ${evidence.source ?? '来源未记录'} · ${evidence.sourceRef ?? ''} · ${localTime(evidence.observedAt)}`] : []; })])];
             this.detailsOffset = 0; this.detailCache = undefined;
         } });
         items.push({ label: '手工输入精确模型ID', action: () => this.openForm('选择模型', [{ key: 'model', label: '精确模型ID', required: true }], async values => {
             await this.selectModel(profileId, values.model);
         }) });
+        const actionCount = items.length - picker.items.length;
         this.menu = { title: this.modelSetting === 'compression' ? '选择压缩模型' : '选择主模型', index: 0,
-            context: [({ current: '目录当前有效', expired: '目录已过期，可刷新后继续', future: '目录时间超前，请核对', missing: '正在准备模型目录', unknown: '目录时间可在详情查看' } as Record<string, string>)[freshness] ?? freshness],
+            context: [picker.headerLine],
+            countNote: actionCount > 0 ? `含${picker.total}模型+${actionCount}项操作` : undefined,
             items, back: () => this.creation && this.newSelection.modelId ? this.creationMenu() : this.providerGroup ? this.listProviderKeys(this.providerGroup) : this.listProfiles() };
     }
 
@@ -1760,7 +1802,8 @@ export class InteractiveCli {
             const previousAttempt = buffer.current?.attemptId;
             if (buffer.append(event.payload)) {
                 this.partialAnswer = buffer;
-                if (fresh || previousAttempt !== buffer.current?.attemptId) { this.partialVisible = true; this.partialFollow = true; }
+                if (fresh) { this.partialVisible = true; this.partialFollow = true; }
+                else if (previousAttempt !== buffer.current?.attemptId) { this.partialVisible = true; }
                 this.detailCache = undefined;
                 this.scheduleRender(fresh);
             }
@@ -1803,7 +1846,8 @@ export class InteractiveCli {
             const visible = this.partialVisible;
             if (buffer?.runId === runId && !newerPartial) { this.partialAnswer = undefined; this.partialVisible = false; this.partialFollow = true; }
             const text = modelHistoryText(value);
-            if (text) { await this.printTranscript('助手：' + text); this.lastFormalAnswer = { runId, text }; }
+            const answerOnly = modelAnswerText(value);
+            if (text) { await this.printTranscript('助手：' + text); this.lastFormalAnswer = { runId, text: answerOnly ?? text }; }
             if (newerPartial && this.partialAnswer === buffer) this.partialVisible = visible;
         } catch {
             this.modelContentReads.delete(contentId);
@@ -2140,7 +2184,7 @@ export class InteractiveCli {
         this.nativeGraphics = this.createNativeGraphics(event => {
             if (this.disposed) return;
             if (event.type === 'text-metrics' && event.characterWidths && typeof event.characterWidths === 'object') {
-                if (this.renderer.setCharacterWidths(event.characterWidths as Record<string, number>) || event.measurementCompleted === true) {
+                if (this.renderer.setCharacterWidths(event.characterWidths as Record<string, number>)) {
                     this.detailCache = undefined; this.nativePaintRevision = -1; this.scheduleRender(true);
                 }
             }
@@ -2162,6 +2206,25 @@ export class InteractiveCli {
                     this.renderer.options.graphics = 'native'; this.renderer.reset(); this.detailCache = undefined;
                     this.nativePaintRevision = -1; this.scheduleRender(true);
                 }
+            } else if (event.type === 'hidden' && event.reason === 'viewport-scrolled' && this.nativeGraphicsReady && !this.terminal.linear && !this.editing) {
+                const triggerReanchor = () => {
+                    if (this.disposed || !this.nativeGraphicsReady || this.terminal.linear || this.editing) return;
+                    this.lastNativeReanchorAt = Date.now();
+                    this.nativePaintRevision = -1;
+                    this.nativeGraphics?.reanchor();
+                    this.scheduleRender(true);
+                };
+                const elapsed = Date.now() - this.lastNativeReanchorAt;
+                if (elapsed >= 300) {
+                    if (this.nativeReanchorTimer) { clearTimeout(this.nativeReanchorTimer); this.nativeReanchorTimer = undefined; }
+                    triggerReanchor();
+                } else if (!this.nativeReanchorTimer) {
+                    this.nativeReanchorTimer = setTimeout(() => {
+                        this.nativeReanchorTimer = undefined;
+                        triggerReanchor();
+                    }, 300 - elapsed);
+                    this.nativeReanchorTimer.unref();
+                }
             } else if (event.type === 'unavailable' || event.type === 'exit') {
                 this.nativeGraphicsReady = false;
                 if (this.renderer.setCharacterWidths({})) this.detailCache = undefined;
@@ -2174,6 +2237,7 @@ export class InteractiveCli {
     }
 
     private hideNativeGraphics(): void {
+        if (this.nativeReanchorTimer) { clearTimeout(this.nativeReanchorTimer); this.nativeReanchorTimer = undefined; }
         this.nativeGraphics?.hide(); this.nativeFrameKey = ''; this.nativeRectangle = ''; this.nativePaintRevision = -1;
     }
 
@@ -2324,15 +2388,29 @@ export class InteractiveCli {
     private async printTranscript(text: string, replace = false): Promise<void> {
         if (this.editing) return;
         const transcript = terminalSafeText(text);
-        this.transcript = appendTranscriptLines(this.transcript, transcript, replace);
+        this.transcript = appendTranscriptLines(this.transcript ?? [], transcript, replace);
         if (replace) this.transcriptFollow = true;
         this.partialVisible = false;
-        this.printingTranscript = true;
-        this.hideNativeGraphics();
-        try {
-            if (this.terminal.linear) await new Promise<void>((resolveWrite, rejectWrite) => this.streams.stdout.write(transcript + '\n', error => error ? rejectWrite(error) : resolveWrite()));
-            this.details = []; if (this.transcriptFollow) this.detailsOffset = 0; this.detailCache = undefined;
-        } finally { this.printingTranscript = false; this.renderer.reset(); this.scheduleRender(true); }
+        if (this.terminal.linear) {
+            this.printingTranscript = true;
+            this.hideNativeGraphics();
+            try {
+                const plainText = renderStyledMarkdownLines(transcript, {
+                    width: Math.max(40, this.terminal.width - 4),
+                    textMetrics: this.renderer.textMetrics,
+                    ascii: true,
+                    collapseThought: !this.showThoughtHistory,
+                }).map(entry => entry.text).join('\n');
+                await new Promise<void>((resolveWrite, rejectWrite) => this.streams.stdout.write(plainText + '\n', error => error ? rejectWrite(error) : resolveWrite()));
+                this.details = []; if (this.transcriptFollow) this.detailsOffset = 0; this.detailCache = undefined;
+            } finally { this.printingTranscript = false; this.renderer.reset(); this.scheduleRender(true); }
+            return;
+        }
+        // In full-screen interactive mode, keep native sprite anchored and update via line-diff without full-screen clear flicker
+        this.details = [];
+        if (this.transcriptFollow) this.detailsOffset = 0;
+        this.detailCache = undefined;
+        this.scheduleRender(true);
     }
 
     private showResult(execution: CommandExecution, options: { raw?: boolean; titleHint?: string } = {}): void {
@@ -2364,46 +2442,84 @@ export class InteractiveCli {
     private log(message: string): void { if (this.logs.at(-1) !== message) this.logs.push(message); this.logs = this.logs.slice(-50); }
 
     private view(): TerminalView {
-        const { lines, maxOffset } = this.detailPage();
+        const { lines, styledLines, maxOffset } = this.detailPage();
         const followTranscript = !this.terminal.linear && !this.showingPartial && !this.details.length && this.transcript.length > 0 && this.transcriptFollow;
         this.detailsOffset = this.showingPartial && this.partialFollow || followTranscript ? maxOffset : Math.max(0, Math.min(maxOffset, this.detailsOffset));
         let details = lines.slice(this.detailsOffset);
-        if (this.showingPartial && this.terminal.linear && this.partialAnswer?.current?.state === 'receiving') details = [this.partialAnswer.caption, '完成后显示正式全文；已接片段在本轮临时区保留'];
+        let styledDetails: StyledLine[] | undefined = styledLines.slice(this.detailsOffset);
+        if (this.showingPartial && this.terminal.linear && this.partialAnswer?.current?.state === 'receiving') {
+            details = [this.partialAnswer.caption, '完成后显示正式全文；已接片段在本轮临时区保留'];
+            styledDetails = undefined;
+        }
         if (this.showingPartial && this.partialAnswer?.runId === this.run?.runId && this.failureDetails.length) {
             const pageRows = this.detailPage().pageRows;
             details = [...this.failureDetails.slice(0, 2), ...details.slice(0, Math.max(1, pageRows - 2))];
+            styledDetails = undefined;
         }
         if (this.menu) {
             const available = this.detailPage().pageRows;
             const context = this.menuContextLines();
             const shownContext = context.slice(this.menu.contextOffset ?? 0, (this.menu.contextOffset ?? 0) + Math.min(3, Math.max(0, available - 4)));
-            const pageSize = Math.max(1, available - shownContext.length - 3);
+            const geometry = this.renderer.geometry(this.terminal.width, this.terminal.height, true);
+            const sprite = geometry.canDraw && this.renderer.options.graphics !== 'none' && this.renderer.assets.sprites ? geometry.graphicColumns : 0;
+            const menuWidth = Math.max(8, this.terminal.width - (sprite ? sprite + 9 : 4));
+            const selected = this.menu.items[this.menu.index];
+            const selectedDetailText = selected?.disabled ?? selected?.detail ?? '';
+            const maxDetailWrap = available >= 7 ? 2 : 1;
+            const detailLines = selectedDetailText ? wrapText(selectedDetailText, menuWidth, this.renderer.textMetrics).slice(0, maxDetailWrap) : [''];
+            const pageSize = Math.max(1, available - shownContext.length - 2 - detailLines.length);
             const start = Math.floor(this.menu.index / pageSize) * pageSize;
             this.menuPage = start;
-            const selected = this.menu.items[this.menu.index];
-            details = [this.menu.title + (!this.menu.commandMenu && this.menu.query ? ' · 筛选：' + this.menu.query : ''), ...shownContext, ...this.menu.items.slice(start, start + pageSize).map((item, index) => `${start + index === this.menu!.index ? '>' : ' '} ${item.label}${item.disabled ? ' [不可用]' : ''}`), selected?.disabled ?? selected?.detail ?? '', `${this.menu.index + 1}/${this.menu.items.length} · ↑↓选择 · Enter确认${context.length > shownContext.length ? ' · PgUp/PgDn详情' : ''}`];
+            const countSuffix = !this.menu.query && this.menu.countNote ? `（${this.menu.countNote}）` : '';
+            details = [this.menu.title + (!this.menu.commandMenu && this.menu.query ? ' · 筛选：' + this.menu.query : ''), ...shownContext, ...this.menu.items.slice(start, start + pageSize).map((item, index) => `${start + index === this.menu!.index ? '>' : ' '} ${item.label}${item.disabled ? ' [不可用]' : ''}`), ...detailLines, `${this.menu.items.length ? this.menu.index + 1 : 0}/${this.menu.items.length}${countSuffix} · ↑↓选择 · Enter确认${context.length > shownContext.length ? ' · PgUp/PgDn详情' : ''}`];
+            styledDetails = undefined;
         } else if (this.form) {
             const field = this.form.fields[this.form.index];
             const geometry = this.renderer.geometry(this.terminal.width, this.terminal.height, true);
             const width = Math.max(8, this.terminal.width - (geometry.canDraw ? geometry.graphicColumns + 9 : 4));
             details = [this.form.title, ...(this.form.error ? [this.form.error] : []), `${this.form.index + 1}/${this.form.fields.length} · ${field.label}`, ...(field.choices ? ['可选：' + field.choices.join(' / '), '↑↓切换选项'] : []), 'Enter下一项 · Shift+Tab上一项 · Esc保留原稿并返回'].flatMap(line => wrapText(line, width, this.renderer.textMetrics));
+            styledDetails = undefined;
         } else if (!details.length) {
             const retention = valueObject(this.conversation?.retention);
             details = ['准备工作', `对话：${valueObject(this.conversation?.options).title || '未命名对话'}`, `保存：${({ archive: '归档保存', temporary: '临时保存', ttl: '限时保存' } as Record<string, string>)[String(retention.mode ?? 'archive')]}`, `模型：${this.selectedModel ?? '待选择'}`, `工作目录：${this.workspacePath()}`, 'Enter发送/排队 · Alt+Enter补充当前轮', '/approvals批准 · Ctrl+C打断', '/settings设置 · @材料 · /quit退出'];
+            styledDetails = undefined;
         }
-        const normalHint = `Esc返回项目 · AltM模型 · AltW工作区 · AltS设置 · Enter${this.enterBehavior === 'newline' ? '换行' : this.run && !terminalRun(this.run) ? '排队' : '发送'} · AltEnter补充 · @材料 · /命令`;
-        const expandedHint = normalHint + ' · AltN新对话 · AltR恢复';
-        const chatHint = visibleWidth(expandedHint, this.renderer.textMetrics) <= this.terminal.width - 4 ? expandedHint : normalHint;
+        const inputLabel = this.form?.fields[this.form.index].label ?? (this.draft.references.length ? `草稿已选 ${this.draft.references.length} 份材料` : undefined);
+        const enterLabel = `Enter${this.enterBehavior === 'newline' ? '换行' : this.run && !terminalRun(this.run) ? '排队' : '发送'}`;
+        const clampedColumns = Math.max(20, Math.min(300, Math.floor(this.terminal.width)));
+        const hintSep = ' · ';
+        const inputPrefixWidth = inputLabel ? visibleWidth(inputLabel + hintSep, this.renderer.textMetrics) : 0;
+        const hintBudget = Math.max(8, clampedColumns - 4 - inputPrefixWidth);
+        const fixedTail = '/命令';
+        const orderedHead = ['Esc返回项目', 'AltM模型', 'AltW工作区', 'AltS设置', 'AltT思考', enterLabel, 'AltEnter补充', '@材料'];
+        const orderedExtra = ['AltN新对话', 'AltR恢复'];
+        const chosenHints: string[] = [];
+        for (const item of orderedHead) {
+            if (visibleWidth([...chosenHints, item, fixedTail].join(hintSep), this.renderer.textMetrics) <= hintBudget) chosenHints.push(item);
+            else break;
+        }
+        if (chosenHints.length === orderedHead.length) {
+            chosenHints.push(fixedTail);
+            for (const item of orderedExtra) {
+                if (visibleWidth([...chosenHints, item].join(hintSep), this.renderer.textMetrics) <= hintBudget) chosenHints.push(item);
+                else break;
+            }
+        } else if (chosenHints.length > 0) {
+            chosenHints.push(fixedTail);
+        } else {
+            chosenHints.push(orderedHead[0]);
+        }
+        const chatHint = chosenHints.join(hintSep);
         const pageRows = this.detailPage().pageRows;
-        const readingHint = !this.menu && !this.form && maxOffset > 0 ? `PgUp/PgDn回看 ${this.detailsOffset + 1}-${Math.min(lines.length, this.detailsOffset + pageRows)}/${lines.length} · ${this.draft.text ? 'Esc返回项目' : 'End回最新'}` : chatHint;
+        const readingHint = !this.menu && !this.form && maxOffset > 0 ? `PgUp/PgDn回看 ${this.detailsOffset + 1}-${Math.min(lines.length, this.detailsOffset + pageRows)}/${lines.length} · AltT思考 · ${this.draft.text ? 'Esc返回项目' : 'End回最新'}` : chatHint;
         const model = this.creation ? this.newSelection.modelId : this.selectedModel;
         const options = valueObject(this.conversation?.options);
         const compression = this.creation?.compression === null ? model : this.creation?.compression?.modelId ?? valueObject(options.compressionModelSelection).modelId ?? valueObject(options.compressionModel).modelId ?? (typeof options.compressionModel === 'string' ? options.compressionModel : undefined);
-        return { inline: true, state: this.state, ...idleAppearance(this.lastUserActivityAt, this.lastReplyFinishedAt, Date.now(), Boolean(this.run && !terminalRun(this.run))), status: (this.showingPartial ? this.partialAnswer!.caption + ' · ' : '') + this.status, heading: model ? `主模型 ${model} · 压缩 ${compression ?? '沿API设置'} · ${basename(this.workspacePath()) || this.workspacePath()}` : `待选择模型 · ${this.project.name}`,
-            connection: `${this.client.connected === false ? '正在连接' : this.conversation ? this.observing ? '只读观察' : '已就绪' : this.creation ? '准备新对话' : '待配置对话'} | ${graphicsSummary(this.renderer.options.graphics, this.renderer.options.color)}`, details, logs: [],
+        return { inline: true, state: this.state, ...idleAppearance(this.lastUserActivityAt, this.lastReplyFinishedAt, Date.now(), Boolean(this.run && !terminalRun(this.run))), status: (this.showingPartial ? this.partialAnswer!.caption + ' · ' : '') + this.status, heading: model ? `主模型 ${model} · 压缩 ${compression ?? '沿API设置'} · ${basename(this.workspacePath()) || this.workspacePath()}` : `待选择模型 · ${this.project?.name ?? '当前项目'}`,
+            connection: `${this.client.connected === false ? '正在连接' : this.conversation ? this.observing ? '只读观察' : '已就绪' : this.creation ? '准备新对话' : '待配置对话'} | ${graphicsSummary(this.renderer.options.graphics, this.renderer.options.color)}`, details, styledDetails, logs: [],
             metrics: this.conversation ? chatUsageLines(this.usageOverview).slice(0, 3) : [],
             draft: this.form?.draft ?? this.commandDraft ?? this.draft, hidden: this.form?.fields[this.form.index].hidden,
-            inputLabel: this.form?.fields[this.form.index].label ?? (this.draft.references.length ? `草稿已选 ${this.draft.references.length} 份材料` : undefined),
+            inputLabel,
             hint: this.form ? '表单输入 · Enter下一项 · Esc返回' : this.pendingDraft ? '原发送状态待确认，再次发送只查原回执' : this.run?.kind === 'maintenance' && !terminalRun(this.run) ? '维护中，草稿保留；结束后再次发送' : readingHint, stateStartedAt: this.stateStartedAt };
     }
 
@@ -2415,34 +2531,135 @@ export class InteractiveCli {
     }
 
     private detailLines(): string[] {
+        return this.styledDetailLines().lines;
+    }
+
+    private styledDetailLines(): { lines: string[]; styledLines: StyledLine[] } {
         const geometry = this.renderer.geometry(this.terminal.width, this.terminal.height, true);
         const sprite = geometry.canDraw && this.renderer.options.graphics !== 'none' && this.renderer.assets.sprites ? geometry.graphicColumns : 0;
         const columns = Math.max(20, Math.min(300, Math.floor(this.terminal.width)));
         const width = Math.max(8, columns - (sprite ? sprite + 9 : 4));
         const ambiguousWidth = this.renderer.options.ambiguousWidth;
-        const source = this.showingPartial ? this.partialAnswer!.lines() : this.details.length || this.terminal.linear ? this.details : this.transcript;
+        const image = geometry.canDraw && this.renderer.options.color && ['sixel', 'kitty', 'native'].includes(this.renderer.options.graphics) && Boolean(this.renderer.assets.sprites);
+        const ascii = !image;
+        const transcript = this.transcript ?? [];
+        const details = this.details ?? [];
+        const partialLines = this.showingPartial ? this.partialAnswer!.lines() : undefined;
+        // Keep conversation context visible while streaming: append partial answer below existing transcript
+        const source = partialLines
+            ? (this.terminal.linear ? partialLines : [...transcript, ...(transcript.length ? [''] : []), ...partialLines])
+            : details.length || this.terminal.linear ? details : transcript;
         const emojiFallback = process.platform === 'win32' && !terminalGraphicsHost().queries;
-        if (this.detailCache?.source === source && this.detailCache.width === width && this.detailCache.ambiguousWidth === ambiguousWidth && this.detailCache.emojiFallback === emojiFallback) return this.detailCache.lines;
-        const lines = markdownDisplayLines(source, { emojiFallback }).flatMap(line => wrapText(line, width, this.renderer.textMetrics));
-        this.detailCache = { source, width, ambiguousWidth, emojiFallback, lines };
-        return lines;
+        const collapseThought = !this.showThoughtHistory;
+        const partialSig = this.showingPartial ? `${this.partialAnswer?.runId ?? ''}:${this.partialAnswer?.current?.ordinal ?? 0}:${this.partialAnswer?.current?.actionId ?? ''}:${this.partialAnswer?.current?.attemptId ?? ''}:${this.partialAnswer?.current?.seq ?? 0}:${this.partialAnswer?.retainedBytes ?? 0}:${this.partialAnswer?.current?.state ?? ''}` : '';
+        if (this.detailCache?.detailsRef === details && this.detailCache.transcriptRef === transcript && this.detailCache.partialSig === partialSig && this.detailCache.width === width && this.detailCache.ambiguousWidth === ambiguousWidth && this.detailCache.emojiFallback === emojiFallback && this.detailCache.ascii === ascii && this.detailCache.collapseThought === collapseThought) {
+            return { lines: this.detailCache.lines, styledLines: this.detailCache.styledLines };
+        }
+        const styledLines = renderStyledMarkdownLines(source, { width, textMetrics: this.renderer.textMetrics, emojiFallback, ascii, collapseThought });
+        const lines = styledLines.map(entry => entry.text);
+        this.detailCache = { detailsRef: details, transcriptRef: transcript, partialSig, width, ambiguousWidth, emojiFallback, ascii, collapseThought, lines, styledLines };
+        return { lines, styledLines };
+    }
+
+    private toggleThoughtHistory(): void {
+        const following = this.showingPartial && this.partialFollow
+            || (!this.terminal.linear && !this.showingPartial && !this.details.length && this.transcript.length > 0 && this.transcriptFollow);
+        let nonThoughtAnchor: { ordinal: number; relativeRow: number } | undefined;
+        let thoughtBlockAnchor: { blockOrdinal: number } | undefined;
+
+        if (!this.menu && !this.form && !following) {
+            const before = this.detailPage();
+            if (before.lines.length > 0) {
+                const topIdx = Math.max(0, Math.min(before.maxOffset, this.detailsOffset));
+                const endIdx = Math.min(before.lines.length, topIdx + before.pageRows);
+                let anchorIdx = -1;
+                const isSubstantiveBody = (index: number) => before.styledLines[index]?.kind !== 'thought' && before.lines[index].trim().length > 0 && !/^(你：|助手：)$/.test(before.lines[index].trim());
+                for (let i = topIdx; i < endIdx; i += 1) {
+                    if (isSubstantiveBody(i)) { anchorIdx = i; break; }
+                }
+                if (anchorIdx < 0) {
+                    for (let i = topIdx; i < endIdx; i += 1) {
+                        if (before.styledLines[i]?.kind !== 'thought' && before.lines[i].trim().length > 0) { anchorIdx = i; break; }
+                    }
+                }
+                if (anchorIdx < 0) {
+                    for (let i = topIdx; i < endIdx; i += 1) {
+                        if (before.styledLines[i]?.kind !== 'thought') { anchorIdx = i; break; }
+                    }
+                }
+                if (anchorIdx >= 0) {
+                    let ordinal = 0;
+                    for (let i = 0; i < anchorIdx; i += 1) {
+                        if (before.styledLines[i]?.kind !== 'thought') ordinal += 1;
+                    }
+                    nonThoughtAnchor = { ordinal, relativeRow: anchorIdx - topIdx };
+                } else {
+                    let blockOrdinal = 0;
+                    let inThoughtRun = false;
+                    for (let i = 0; i <= topIdx; i += 1) {
+                        const isThought = before.styledLines[i]?.kind === 'thought';
+                        if (isThought && !inThoughtRun) { blockOrdinal += 1; inThoughtRun = true; }
+                        else if (!isThought) inThoughtRun = false;
+                    }
+                    if (blockOrdinal > 0) thoughtBlockAnchor = { blockOrdinal };
+                }
+            }
+        }
+
+        this.showThoughtHistory = !this.showThoughtHistory;
+        this.detailCache = undefined;
+
+        if (nonThoughtAnchor) {
+            const after = this.detailPage();
+            let seen = 0;
+            for (let i = 0; i < after.styledLines.length; i += 1) {
+                if (after.styledLines[i]?.kind === 'thought') continue;
+                if (seen === nonThoughtAnchor.ordinal) {
+                    this.detailsOffset = Math.max(0, Math.min(after.maxOffset, i - nonThoughtAnchor.relativeRow));
+                    break;
+                }
+                seen += 1;
+            }
+        } else if (thoughtBlockAnchor) {
+            const after = this.detailPage();
+            let seenBlocks = 0;
+            let inThoughtRun = false;
+            for (let i = 0; i < after.styledLines.length; i += 1) {
+                const isThought = after.styledLines[i]?.kind === 'thought';
+                if (isThought && !inThoughtRun) {
+                    seenBlocks += 1;
+                    inThoughtRun = true;
+                    if (seenBlocks === thoughtBlockAnchor.blockOrdinal) {
+                        this.detailsOffset = Math.max(0, Math.min(after.maxOffset, i));
+                        break;
+                    }
+                } else if (!isThought) {
+                    inThoughtRun = false;
+                }
+            }
+        }
+
+        this.log(this.showThoughtHistory ? '已展开历史思考过程（再按 Alt+T 收起）' : '已收起历史思考过程（按 Alt+T 可随时展开）');
     }
 
     private scrollDetails(delta: number): void {
         const { maxOffset } = this.detailPage();
         this.detailsOffset = Math.max(0, Math.min(maxOffset, Math.min(maxOffset, this.detailsOffset) + delta));
-        if (this.partialVisible) this.partialFollow = delta > 0 && this.detailsOffset === maxOffset;
-        else if (!this.details.length && this.transcript.length) this.transcriptFollow = delta > 0 && this.detailsOffset === maxOffset;
+        if (this.showingPartial) {
+            this.partialFollow = delta > 0 && this.detailsOffset === maxOffset;
+            this.transcriptFollow = this.partialFollow;
+        } else if (!(this.details ?? []).length && (this.transcript ?? []).length) {
+            this.transcriptFollow = delta > 0 && this.detailsOffset === maxOffset;
+        }
     }
 
-    private detailPage(): { lines: string[]; pageRows: number; maxOffset: number } {
-        const lines = this.detailLines();
+    private detailPage(): { lines: string[]; styledLines: StyledLine[]; pageRows: number; maxOffset: number } {
+        const { lines, styledLines } = this.styledDetailLines();
         const geometry = this.renderer.geometry(this.terminal.width, this.terminal.height, true);
-        const rows = this.renderer.frameHeight(this.terminal.height, true);
-        const pageRows = geometry.canDraw ? geometry.bodyRows : Math.max(1, rows - (this.renderer.options.graphics === 'none' ? 12 : 13));
+        const pageRows = Math.max(1, geometry.bodyRows);
         let end = lines.length;
         while (end > 0 && !lines[end - 1].trim()) end -= 1;
-        return { lines, pageRows, maxOffset: Math.max(0, end - pageRows) };
+        return { lines, styledLines, pageRows, maxOffset: Math.max(0, end - pageRows) };
     }
 
     private get pendingDraft(): PendingDraft | undefined { return this.conversation ? this.pendingDrafts.get(String(this.conversation.conversationId)) : undefined; }
@@ -2468,7 +2685,8 @@ export class InteractiveCli {
                         const nativeGeometry = this.renderer.geometry(geometry.width, geometry.height, view.inline);
                         const visibleRows = nativeGeometry.canDraw ? nativeGeometry.bodyRows : Math.max(1, this.renderer.frameHeight(geometry.height, view.inline) - 13);
                         const draftLines = layoutDraftInput(view.hidden ? '' : view.draft.text, view.draft.cursorGrapheme, geometry.width - 8, '▏', this.renderer.textMetrics).lines;
-                        if (this.nativeGraphics?.measureText?.(terminalSafeText(['─╭╮╰╯▏•·', 'sandbox_agent · ' + (view.heading ?? ''), view.connection, ...view.logs.slice(-2), view.status, ...(view.metrics ?? []), view.hint, view.inputLabel ?? '', ...view.details.slice(0, visibleRows), ...draftLines].join('\n'))) === false) return;
+                        // Async incremental width measurement: never drop or delay the current interactive frame
+                        this.nativeGraphics?.measureText?.(terminalSafeText(['─╭╮╰╯▏•·┌┬┐├┼┤└┴┘│▸', 'sandbox_agent · ' + (view.heading ?? ''), view.connection, ...view.logs.slice(-2), view.status, ...(view.metrics ?? []), view.hint, view.inputLabel ?? '', ...view.details.slice(0, visibleRows), ...draftLines].join('\n')));
                     }
                     const layoutRevision = this.nativeLayoutRevision;
                     const nativeImage = this.nativeGraphicsReady ? this.renderer.nativeImage(view, geometry.width, geometry.height) : undefined;

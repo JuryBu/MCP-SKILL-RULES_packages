@@ -6,7 +6,7 @@ export function createExecutionProgress(context: Pick<ExecutorContext, 'checkpoi
     identity: { stepId: string; actionId: string }) {
     let attemptId: string | undefined;
     let sequence = -1;
-    let pending: { seq: number; textDelta: string; receivedAt: string } | undefined;
+    let pending: { seq: number; textDelta: string; thoughtDelta?: string; receivedAt: string } | undefined;
     let writtenAt = -Infinity;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let queue: Promise<void> = Promise.resolve();
@@ -26,13 +26,15 @@ export function createExecutionProgress(context: Pick<ExecutorContext, 'checkpoi
         queue = result.catch(error => { stateFailure = error; });
         return result;
     };
-    const remaining = (): number => Math.max(0, writtenAt + (pending?.textDelta ? 100 : 1000) - performance.now());
+    const hasDisplayDelta = (): boolean => Boolean(pending?.textDelta || pending?.thoughtDelta);
+    const remaining = (): number => Math.max(0, writtenAt + (hasDisplayDelta() ? 100 : 1000) - performance.now());
     const flushPending = async (): Promise<void> => {
         clearTimer();
         if (!pending || disabled || closed) return;
         const delay = remaining();
         if (delay > 0) await new Promise<void>(resolve => setTimeout(resolve, Math.ceil(delay)));
         if (context.signal.aborted) throw new AgentFault('INVALID_STATE', '流式进度所属执行已经停止');
+        if (!pending || closed) return;
         const partial = pending;
         pending = undefined;
         writtenAt = performance.now();
@@ -49,9 +51,9 @@ export function createExecutionProgress(context: Pick<ExecutorContext, 'checkpoi
             disabled = true;
         }
     };
-    const flushText = async (): Promise<void> => {
+    const flushDisplay = async (): Promise<void> => {
         clearTimer();
-        if (pending && !pending.textDelta) pending = undefined;
+        if (!hasDisplayDelta()) pending = undefined;
         await flushPending();
     };
     const schedule = (): void => {
@@ -72,7 +74,7 @@ export function createExecutionProgress(context: Pick<ExecutorContext, 'checkpoi
                     || !Number.isSafeInteger(partial.seq) || partial.seq < 0 || !Number.isFinite(Date.parse(partial.receivedAt))) return;
                 if (attempt.attemptId !== attemptId) {
                     if (seenAttempts.has(attempt.attemptId)) return;
-                    await flushText();
+                    await flushDisplay();
                     attemptId = attempt.attemptId;
                     seenAttempts.add(attemptId);
                     sequence = -1;
@@ -81,13 +83,15 @@ export function createExecutionProgress(context: Pick<ExecutorContext, 'checkpoi
                 if (partial.seq <= sequence) return;
                 sequence = partial.seq;
                 if (disabled) return;
+                const thoughtDelta = (pending?.thoughtDelta ?? '') + (typeof partial.thoughtDelta === 'string' ? partial.thoughtDelta : '');
                 pending = { seq: sequence, receivedAt: partial.receivedAt,
-                    textDelta: (pending?.textDelta ?? '') + (typeof partial.textDelta === 'string' ? partial.textDelta : '') };
+                    textDelta: (pending?.textDelta ?? '') + (typeof partial.textDelta === 'string' ? partial.textDelta : ''),
+                    ...(thoughtDelta ? { thoughtDelta } : {}) };
                 if (remaining() === 0) await flushPending();
                 else schedule();
             });
         },
-        flush(): Promise<void> { return serial(flushText); },
+        flush(): Promise<void> { return serial(flushDisplay); },
         close(): void {
             closed = true;
             clearTimer();

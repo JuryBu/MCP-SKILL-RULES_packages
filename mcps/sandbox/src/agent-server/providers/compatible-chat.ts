@@ -6,6 +6,7 @@ import type { Evidence } from '../models/evidence.js';
 import { arrayObjects, assembleResponse, checkToolResults, freezeOwned, gateDeclaredTools, immutableJson, mediaBlock, objectValue, parseArguments, requireRoute, stringValue, validateTools, verifySnapshot } from './assemble.js';
 import { attemptTimeout, bearerHeaders, decodeResponse, endpointUrl } from './http.js';
 import { requestProviderResponse } from './streaming.js';
+import { publicSummary } from './display-summary.js';
 import { providerRequestHeaders } from './request-identity.js';
 import type { DiscoveryPage, NativeBlock, NativeSendView, NormalizedResponse, ProviderAdapter, ProviderAttempt, ProviderProfile, RawProviderResponse, RequestSnapshot, SendContext, StopKind, ToolCall, ToolResult } from './types.js';
 
@@ -129,7 +130,7 @@ function normalizeChatResponse(attemptId: string, raw: RawProviderResponse): Nor
     if (complete && !blocks.length && !toolCalls.length && stop === 'completed') { stop = 'unknown'; problems.push('E_RESPONSE_EMPTY'); }
     return freezeOwned({ attemptId, providerRequestId: raw.headers['x-request-id'] ?? raw.headers['request-id'] ?? null,
         providerResponseId: stringValue(data.id), modelId: stringValue(data.model), routeId: stringValue(data.provider),
-        blocks, toolCalls, stop: { kind: stop, native: reasons }, usage: normalizeUsage('compatible_chat', data.usage),
+        ...publicSummary(raw, 'compatible_chat'), blocks, toolCalls, stop: { kind: stop, native: reasons }, usage: normalizeUsage('compatible_chat', data.usage),
         raw, complete, canExecuteTools: complete && !problems.length && stop === 'tool_calls', replayMessages, problems });
 }
 

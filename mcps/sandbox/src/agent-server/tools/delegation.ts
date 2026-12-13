@@ -36,7 +36,7 @@ export interface DelegationToolOptions {
     runtime: InternalDelegationPort;
     catalog: DelegationCatalogPort;
     globalModelRulesRef(profileId: string): Promise<string | null>;
-    frozenRules?(context: BoundToolContext): Promise<FrozenDelegationRules>;
+    frozenRules?(context: BoundToolContext): Promise<FrozenDelegationRules & { pin?: { profileId: string; profileRevision: number } }>;
     selectContext?(refs: readonly string[], context: BoundToolContext): Promise<ChildSelection>;
 }
 
@@ -63,8 +63,10 @@ export class DelegationTools {
             const policy = await this.options.runtime.policy(context);
             let taskModelRules: ModelRuleDocument | undefined;
             let apiGlobalModelRules: ModelRuleDocument | undefined;
+            let parentPin: { profileId: string; profileRevision: number } | undefined;
             if (this.options.frozenRules) {
                 const frozen = await this.options.frozenRules(context);
+                parentPin = frozen.pin;
                 if (frozen.source === 'task') taskModelRules = frozen.document;
                 else if (frozen.source === 'api_global') apiGlobalModelRules = frozen.document;
                 else throw new AgentFault('MODEL_RULES_PIN_INVALID', '固定模型规则的来源无效');
@@ -84,6 +86,10 @@ export class DelegationTools {
             const contextTokens = Buffer.byteLength(input.task, 'utf8') + Math.max(selection.contextTokens, Buffer.byteLength(canonicalJson(selection.content), 'utf8'));
             const plan = await this.planner.prepare({ ...input, contextTokens }, { allowInternalAgents: true, depth: 0,
                 maxContextTokens: Math.min(policy.maxContextTokens, input.limits.maxContextTokens), taskModelRules, apiGlobalModelRules }, context);
+            if (parentPin && (parentPin.profileId !== policy.options.profileId
+                || plan.profileId === parentPin.profileId && plan.profileRevision !== parentPin.profileRevision)) {
+                throw new AgentFault('MODEL_STALE', '父任务开始后 API 配置已变化，请在原任务核对配置后再派发');
+            }
             return { ok: true, data: await this.options.runtime.start(plan, input.limits, { ...selection, contextTokens }, context) };
         } catch (error) {
             const result = failure(error);
