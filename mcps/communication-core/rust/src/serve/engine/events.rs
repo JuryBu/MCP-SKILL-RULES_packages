@@ -21,12 +21,13 @@ use crate::serve::engine::auth::{
 };
 use crate::serve::engine::contacts::resolve_contact_alias;
 use crate::serve::engine::errors::EngineError;
-use crate::serve::engine::messaging::handle_send_message;
+use crate::serve::engine::messaging::handle_send_message_with_guard;
 use crate::serve::engine::CoreEngine;
 use crate::serve::store::{
-    identity_key, ContactTarget, EventBoardTarget, EventDeliveryClaim, EventDeliveryOutcome,
-    EventDeliveryPolicy, EventDeliverySettlement, EventIdentity, EventInput, EventMisfirePolicy,
-    EventNotifyMode, EventProvider, EventRecordBatch, EventSubscription, EventSubscriptionCreate,
+    identity_key, source_cancels_pending_on_unsubscribe, ContactTarget, EventBoardTarget,
+    EventDeliveryClaim, EventDeliveryOutcome, EventDeliveryPolicy, EventDeliverySettlement,
+    EventIdentity, EventInput, EventMisfirePolicy, EventNotifyMode, EventProvider,
+    EventRecordBatch, EventSubscription, EventSubscriptionCreate, EventSubscriptionGuard,
     EventSubscriptionOptions, EventSubscriptionPatch, EventSubscriptionStatus, EventTarget,
     EventTime, StoreIdentity,
 };
@@ -734,11 +735,27 @@ fn compute_initial_timer_due_ms(source: &Value, now_ms: i64) -> Result<(i64, i64
             "timer source 缺少必填字段 kind（once / cron / interval），请勿直接传 source.cron",
         ));
     };
+    if let Some(v) = obj.get("cancel_pending_on_unsubscribe") {
+        if !v.is_boolean() {
+            return Err(EngineError::invalid_input(
+                "timer source.cancel_pending_on_unsubscribe 须为布尔值",
+            ));
+        }
+    }
     match kind {
         "once" => {
             assert_allowed_timer_keys(
                 obj,
-                &["kind", "at", "delay_sec", "timezone", "title", "summary", "payload"],
+                &[
+                    "kind",
+                    "at",
+                    "delay_sec",
+                    "timezone",
+                    "title",
+                    "summary",
+                    "payload",
+                    "cancel_pending_on_unsubscribe",
+                ],
                 "once",
             )?;
             if let Some(tz) = obj.get("timezone") {
@@ -767,7 +784,15 @@ fn compute_initial_timer_due_ms(source: &Value, now_ms: i64) -> Result<(i64, i64
         "cron" => {
             assert_allowed_timer_keys(
                 obj,
-                &["kind", "expr", "timezone", "title", "summary", "payload"],
+                &[
+                    "kind",
+                    "expr",
+                    "timezone",
+                    "title",
+                    "summary",
+                    "payload",
+                    "cancel_pending_on_unsubscribe",
+                ],
                 "cron",
             )?;
             let expr = obj
@@ -782,7 +807,15 @@ fn compute_initial_timer_due_ms(source: &Value, now_ms: i64) -> Result<(i64, i64
         "interval" => {
             assert_allowed_timer_keys(
                 obj,
-                &["kind", "interval_sec", "every_sec", "title", "summary", "payload"],
+                &[
+                    "kind",
+                    "interval_sec",
+                    "every_sec",
+                    "title",
+                    "summary",
+                    "payload",
+                    "cancel_pending_on_unsubscribe",
+                ],
                 "interval",
             )?;
             let raw_sec = obj.get("interval_sec").or_else(|| obj.get("every_sec"));
@@ -901,6 +934,26 @@ pub fn handle_events_tool(
             let default_targets_val = json!([caller]);
             let raw_targets = args.get("targets").unwrap_or(&default_targets_val);
             let targets = parse_event_targets(engine, principal, caller, raw_targets)?;
+            if provider != EventProvider::Timer
+                && source.get("cancel_pending_on_unsubscribe").is_some()
+            {
+                return Err(EngineError::invalid_input(
+                    "cancel_pending_on_unsubscribe 仅支持 timer 自提醒订阅",
+                ));
+            }
+            if source_cancels_pending_on_unsubscribe(provider, &source) {
+                let strict_self = targets.len() == 1
+                    && matches!(
+                        &targets[0],
+                        EventTarget::Conversation { identity }
+                            if identity.key().ok().as_deref() == Some(owner_key.as_str())
+                    );
+                if !strict_self {
+                    return Err(EngineError::invalid_input(
+                        "cancel_pending_on_unsubscribe 仅限目标为当前对话本人的 timer 自提醒",
+                    ));
+                }
+            }
             let mut options = parse_options(args)?;
             let mut next_poll_at = Some(now_ms + 60_000);
 
@@ -1025,20 +1078,39 @@ pub fn handle_events_tool(
             let mut store = engine.lock_store();
             let updated = store
                 .update_event_subscription(&owner_key, selector, patch, now_ms)
-                .map_err(EngineError::from_store)?
+                .map_err(|err| match err {
+                    crate::serve::store::StoreError::Invalid(
+                        "cancel_pending_on_unsubscribe_self_only",
+                    ) => EngineError::invalid_input(
+                        "cancel_pending_on_unsubscribe 仅限目标为当前对话本人的 timer 自提醒",
+                    ),
+                    other => EngineError::from_store(other),
+                })?
                 .ok_or_else(|| EngineError::new("event_subscription_not_found", "未找到本对话的事件订阅"))?;
             Ok(json!({ "caller": caller, "subscription": updated }))
         }
         "unsubscribe" => {
             let selector = select_sub_id_or_alias(args)?;
-            let mut store = engine.lock_store();
-            let removed = store
-                .delete_event_subscription(&owner_key, selector)
-                .map_err(EngineError::from_store)?;
-            if !removed {
+            let removed = {
+                let mut store = engine.lock_store();
+                store
+                    .delete_event_subscription_with_cancel(&owner_key, selector, now_ms)
+                    .map_err(EngineError::from_store)?
+            };
+            let Some(unsub) = removed else {
                 return Err(EngineError::new("event_subscription_not_found", "未找到本对话的事件订阅"));
+            };
+            let cancelled_count = unsub.cancelled_deliveries.len();
+            for (did, mid) in &unsub.cancelled_deliveries {
+                engine.clear_delivery_backoff(did);
+                engine.notify_message_event(mid);
             }
-            Ok(json!({ "caller": caller, "removed": true }))
+            Ok(json!({
+                "caller": caller,
+                "removed": true,
+                "subscription_id": unsub.subscription_id,
+                "cancelled_pending_deliveries": cancelled_count,
+            }))
         }
         "emit" => {
             let topic = args
@@ -1943,8 +2015,28 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                             "reply_required": false,
                             "text": rendered,
                         });
+                        let subscription_guard = if source_cancels_pending_on_unsubscribe(
+                            first.subscription.provider,
+                            &first.subscription.source,
+                        ) {
+                            Some(EventSubscriptionGuard {
+                                subscription_id: first.subscription.subscription_id.clone(),
+                                owner_key: first.subscription.owner_key.clone(),
+                                cancel_pending_on_unsubscribe: true,
+                            })
+                        } else {
+                            None
+                        };
                         let mut ev_rx = engine.subscribe_message_events();
-                        match handle_send_message(engine, &event_principal, &event_caller, &send_args).await {
+                        match handle_send_message_with_guard(
+                            engine,
+                            &event_principal,
+                            &event_caller,
+                            &send_args,
+                            subscription_guard.as_ref(),
+                        )
+                        .await
+                        {
                             Ok(res) => {
                                 if let Some(mid) = res
                                     .pointer("/message/message_id")
@@ -1971,7 +2063,11 @@ pub async fn tick_events_once(engine: &Arc<CoreEngine>) {
                             Err(err) => {
                                 let is_perm = matches!(
                                     err.code.as_str(),
-                                    "forbidden" | "invalid_input" | "unsupported" | "source_unverified"
+                                    "forbidden"
+                                        | "invalid_input"
+                                        | "unsupported"
+                                        | "source_unverified"
+                                        | "subscription_unsubscribed"
                                 );
                                 settled_outcome = if is_perm {
                                     EventDeliveryOutcome::Failed

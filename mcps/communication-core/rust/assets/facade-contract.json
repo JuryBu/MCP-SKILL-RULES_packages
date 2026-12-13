@@ -2227,7 +2227,7 @@
             "source": {
               "type": "object",
               "additionalProperties": true,
-              "description": "事件源配置对象（按 provider 填写）：timer={kind:\"cron\",expr:\"*/12 * * * *\",timezone?,title?,summary?,payload?} 或 {kind:\"once\",at:\"ISO8601\",timezone?,title?,summary?,payload?}；github={repo:\"owner/name\",events?,state?,per_page?,auth_profile?}；local_file={path,format?:\"jsonl\"|\"json\"|\"text_lines\"|\"dir_new_files\",encoding?,topic?}；local_event={topic_pattern,allowed_emitters?}"
+              "description": "事件源配置对象（按 provider 填写）：timer={kind:\"cron\",expr:\"*/12 * * * *\",timezone?,title?,summary?,payload?,cancel_pending_on_unsubscribe?} 或 {kind:\"once\",at:\"ISO8601\",timezone?,title?,summary?,payload?,cancel_pending_on_unsubscribe?}（本对话任务续接防断自提醒可显式设 cancel_pending_on_unsubscribe:true，退订后自动取消尚未发出的待投递）；github={repo:\"owner/name\",events?,state?,per_page?,auth_profile?}；local_file={path,format?:\"jsonl\"|\"json\"|\"text_lines\"|\"dir_new_files\",encoding?,topic?}；local_event={topic_pattern,allowed_emitters?}"
             },
             "match": {
               "type": "object",

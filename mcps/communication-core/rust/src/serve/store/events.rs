@@ -339,6 +339,31 @@ impl ResolvedOptions {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventUnsubscribeResult {
+    pub subscription_id: String,
+    pub cancelled_deliveries: Vec<(String, String)>,
+}
+
+/// Returns true iff `provider == Timer` and `source.cancel_pending_on_unsubscribe === true`.
+pub fn source_cancels_pending_on_unsubscribe(provider: EventProvider, source: &Value) -> bool {
+    provider == EventProvider::Timer
+        && source
+            .get("cancel_pending_on_unsubscribe")
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+fn targets_are_strict_self(targets: &[EventTarget], owner_key: &str) -> StoreResult<bool> {
+    if targets.len() != 1 {
+        return Ok(false);
+    }
+    match &targets[0] {
+        EventTarget::Conversation { identity } => Ok(identity.key()? == owner_key),
+        EventTarget::Board { .. } => Ok(false),
+    }
+}
+
 impl CoreStore {
     pub fn create_event_subscription(
         &mut self,
@@ -358,7 +383,17 @@ impl CoreStore {
             .transpose()?;
         self.transaction(|store| {
             let conn = &store.conn;
+            let requested_cancel =
+                source_cancels_pending_on_unsubscribe(input.provider, &input.source);
+            if requested_cancel && !targets_are_strict_self(&input.targets, &owner_key)? {
+                return Err(StoreError::Invalid("cancel_pending_on_unsubscribe_self_only"));
+            }
             if let Some(existing) = store.get_event_subscription_by_dedupe_key(&owner_key, dedupe)? {
+                let existing_cancel =
+                    source_cancels_pending_on_unsubscribe(existing.provider, &existing.source);
+                if existing_cancel != requested_cancel {
+                    return Err(StoreError::Conflict("dedupe_conflict"));
+                }
                 return Ok(EventSubscriptionCreateResult { subscription: existing, duplicate: true });
             }
             let options = ResolvedOptions::resolve(&input.options, None, input.provider)?;
@@ -500,6 +535,13 @@ impl CoreStore {
                     alias
                 }
             };
+            if source_cancels_pending_on_unsubscribe(current.provider, &current.source) {
+                if let Some(new_targets) = patch.targets.as_deref() {
+                    if !targets_are_strict_self(new_targets, owner_key)? {
+                        return Err(StoreError::Invalid("cancel_pending_on_unsubscribe_self_only"));
+                    }
+                }
+            }
             let targets = patch.targets.as_deref().map(event_targets_json).transpose()?;
             let next_poll_at = if current.status == EventSubscriptionStatus::Paused
                 && configuration.status == EventSubscriptionStatus::Active {
@@ -527,21 +569,54 @@ impl CoreStore {
         owner_key: &str,
         id_or_alias: &str,
     ) -> StoreResult<bool> {
+        Ok(self
+            .delete_event_subscription_with_cancel(
+                owner_key,
+                id_or_alias,
+                Utc::now().timestamp_millis(),
+            )?
+            .is_some())
+    }
+
+    /// Atomically delete an owned event subscription and, when explicitly configured with
+    /// `cancel_pending_on_unsubscribe == true`, cancel all currently `prepared` core deliveries
+    /// bound to this exact `subscription_id` instance in the same SQLite transaction.
+    /// Never touches `dispatching`, `accepted`, `unknown`, `expired`, or unguarded deliveries.
+    pub fn delete_event_subscription_with_cancel(
+        &mut self,
+        owner_key: &str,
+        id_or_alias: &str,
+        now_ms: i64,
+    ) -> StoreResult<Option<EventUnsubscribeResult>> {
+        let updated_at = iso_time(now_ms)?;
         self.transaction(|store| {
-            let conn = &store.conn;
-            let Some(current) = select_owned_event_subscription(conn, owner_key, id_or_alias)?
+            let Some(current) = select_owned_event_subscription(&store.conn, owner_key, id_or_alias)?
             else {
-                return Ok(false);
+                return Ok(None);
             };
+            let cancel_enabled =
+                source_cancels_pending_on_unsubscribe(current.provider, &current.source);
             require_one(
-                conn.execute(
+                store.conn.execute(
                     "DELETE FROM event_subscriptions WHERE subscription_id=? AND owner_key=?",
                     params![current.subscription_id, owner_key],
                 )?,
                 "event_subscription_stale",
             )?;
-            delete_unused_poll_state(conn, &current.source_key)?;
-            Ok(true)
+            delete_unused_poll_state(&store.conn, &current.source_key)?;
+            let cancelled_deliveries = if cancel_enabled {
+                store.cancel_prepared_deliveries_for_unsubscribed(
+                    &current.subscription_id,
+                    owner_key,
+                    &updated_at,
+                )?
+            } else {
+                Vec::new()
+            };
+            Ok(Some(EventUnsubscribeResult {
+                subscription_id: current.subscription_id,
+                cancelled_deliveries,
+            }))
         })
     }
 

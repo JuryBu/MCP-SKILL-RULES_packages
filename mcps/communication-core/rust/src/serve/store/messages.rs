@@ -63,6 +63,20 @@ pub struct StoredDelivery {
     pub duplicate: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventSubscriptionGuard {
+    pub subscription_id: String,
+    pub owner_key: String,
+    pub cancel_pending_on_unsubscribe: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClaimDeliveryOutcome {
+    Claimed(Value),
+    CancelledBeforeSend(Value),
+    NotReady,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessingAck<'input> {
     pub message_id: &'input str,
@@ -244,6 +258,11 @@ impl CoreStore {
                     duplicate: true,
                 });
             }
+            if let Some((sub_id, owner_key)) = extract_active_unsubscribe_guard(message) {
+                if !subscription_instance_exists(&store.conn, &sub_id, &owner_key)? {
+                    return Err(StoreError::Conflict("subscription_unsubscribed"));
+                }
+            }
             let message = store.insert_message(message)?;
             let delivery = store.insert_delivery(delivery)?;
             store.append_event(
@@ -340,6 +359,260 @@ impl CoreStore {
             }
             Ok(Some(updated))
         })
+    }
+
+    /// Atomically claim a `prepared` delivery for dispatch (`prepared -> dispatching`), or
+    /// cancel it in-place (`prepared -> failed_before_send`) if it is explicitly bound to a
+    /// task-resume self-reminder subscription (`cancel_pending_on_unsubscribe == true`) whose
+    /// exact `subscription_id` instance has already been unsubscribed (deleted).
+    /// Note: paused subscriptions remain present in `event_subscriptions` and are NEVER cancelled.
+    pub fn claim_prepared_delivery_for_dispatch(
+        &mut self,
+        delivery_id: &str,
+        previous_attempt: i64,
+        dispatch_patch: &Value,
+        record_dispatch_event: bool,
+    ) -> StoreResult<ClaimDeliveryOutcome> {
+        let updated_at = text_field(dispatch_patch, "updated_at", MAX_TEXT)?;
+        self.transaction(|store| {
+            let Some(current) = store.get_delivery(delivery_id)? else {
+                return Ok(ClaimDeliveryOutcome::NotReady);
+            };
+            if current["status"] != "prepared"
+                || current["attempt_count"].as_i64() != Some(previous_attempt)
+            {
+                return Ok(ClaimDeliveryOutcome::NotReady);
+            }
+            let message_id = text_field(&current, "message_id", MAX_TEXT)?;
+            if let Some(message) = store.get_message(message_id)? {
+                if let Some((sub_id, owner_key)) = extract_active_unsubscribe_guard(&message) {
+                    if !subscription_instance_exists(&store.conn, &sub_id, &owner_key)? {
+                        let cancel_patch = unsubscribed_cancel_patch(
+                            updated_at,
+                            "unsubscribe_cancel",
+                            current.get("evidence"),
+                        );
+                        return match store.commit_delivery_transition_with_event(
+                            delivery_id,
+                            "prepared",
+                            previous_attempt,
+                            &cancel_patch,
+                            Some("failed_before_send"),
+                            true,
+                        )? {
+                            Some(cancelled) => Ok(ClaimDeliveryOutcome::CancelledBeforeSend(cancelled)),
+                            None => Ok(ClaimDeliveryOutcome::NotReady),
+                        };
+                    }
+                }
+            }
+            match store.commit_delivery_transition_with_event(
+                delivery_id,
+                "prepared",
+                previous_attempt,
+                dispatch_patch,
+                None,
+                record_dispatch_event,
+            )? {
+                Some(claimed) => Ok(ClaimDeliveryOutcome::Claimed(claimed)),
+                None => Ok(ClaimDeliveryOutcome::NotReady),
+            }
+        })
+    }
+
+    /// Atomically commit a `dispatching` delivery outcome; when an in-flight delivery proves
+    /// unsent (`next_status == "prepared"` and `evidence.evidence.request_sent == false`) and
+    /// its explicit `cancel_pending_on_unsubscribe` subscription instance has already been
+    /// unsubscribed, settle directly into terminal `failed_before_send` instead of re-queueing.
+    pub fn commit_dispatch_outcome_with_guard(
+        &mut self,
+        delivery_id: &str,
+        previous_attempt: i64,
+        patch: &Value,
+        outcome: Option<&str>,
+        record_event: bool,
+    ) -> StoreResult<Option<Value>> {
+        let next_status = text_field(patch, "status", MAX_TEXT)?;
+        let updated_at = text_field(patch, "updated_at", MAX_TEXT)?;
+        let proven_unsent_requeue = next_status == "prepared"
+            && patch
+                .pointer("/evidence/evidence/request_sent")
+                .and_then(Value::as_bool)
+                == Some(false);
+        self.transaction(|store| {
+            if proven_unsent_requeue {
+                if let Some(current) = store.get_delivery(delivery_id)? {
+                    if current["status"] == "dispatching"
+                        && current["attempt_count"].as_i64() == Some(previous_attempt)
+                    {
+                        let message_id = text_field(&current, "message_id", MAX_TEXT)?;
+                        if let Some(message) = store.get_message(message_id)? {
+                            if let Some((sub_id, owner_key)) =
+                                extract_active_unsubscribe_guard(&message)
+                            {
+                                if !subscription_instance_exists(&store.conn, &sub_id, &owner_key)?
+                                {
+                                    let cancel_patch = unsubscribed_cancel_patch(
+                                        updated_at,
+                                        "deliver",
+                                        patch.get("evidence"),
+                                    );
+                                    return store.commit_delivery_transition_with_event(
+                                        delivery_id,
+                                        "dispatching",
+                                        previous_attempt,
+                                        &cancel_patch,
+                                        Some("failed_before_send"),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            store.commit_delivery_transition_with_event(
+                delivery_id,
+                "dispatching",
+                previous_attempt,
+                patch,
+                outcome,
+                record_event,
+            )
+        })
+    }
+
+    /// Atomically settle a Codex `unknown` delivery after `GET /v1/communication/deliveries/{id}`
+    /// confirms `outcome == "busy"` and `request_sent == false`.
+    /// Returns `Ok(Some((updated_delivery, cancelled_on_unsubscribe)))`:
+    /// - When the explicitly guarded subscription instance has been unsubscribed, settles directly
+    ///   to `failed_before_send` (`cancelled_on_unsubscribe = true`) without re-queueing.
+    /// - Otherwise restores to `prepared` (`cancelled_on_unsubscribe = false`) for normal retry.
+    pub fn reconcile_codex_unknown_busy_with_guard(
+        &mut self,
+        delivery_id: &str,
+        previous_attempt: i64,
+        busy_patch: &Value,
+    ) -> StoreResult<Option<(Value, bool)>> {
+        let updated_at = text_field(busy_patch, "updated_at", MAX_TEXT)?;
+        self.transaction(|store| {
+            let Some(current) = store.get_delivery(delivery_id)? else {
+                return Ok(None);
+            };
+            if current["status"] != "unknown"
+                || current["attempt_count"].as_i64() != Some(previous_attempt)
+            {
+                return Ok(None);
+            }
+            let snapshot = &current["target_snapshot"];
+            let observed = &busy_patch["evidence"]["evidence"];
+            let originates_from_queryable_adapter =
+                matches!(snapshot["host"].as_str(), Some("codex" | "windsurf"))
+                    || snapshot["adapter_id"] == "core-remote-relay";
+            if !originates_from_queryable_adapter
+                || observed["kind"] != "receipt"
+                || observed["operation"] != "query"
+                || observed["request_sent"].as_bool() != Some(false)
+            {
+                return Err(StoreError::Conflict("delivery_may_have_sent"));
+            }
+            let message_id = text_field(&current, "message_id", MAX_TEXT)?;
+            if let Some(message) = store.get_message(message_id)? {
+                if let Some((sub_id, owner_key)) = extract_active_unsubscribe_guard(&message) {
+                    if !subscription_instance_exists(&store.conn, &sub_id, &owner_key)? {
+                        let cancel_patch = unsubscribed_cancel_patch(
+                            updated_at,
+                            "query",
+                            busy_patch.get("evidence"),
+                        );
+                        return Ok(store
+                            .commit_delivery_transition_with_event(
+                                delivery_id,
+                                "unknown",
+                                previous_attempt,
+                                &cancel_patch,
+                                Some("failed_before_send"),
+                                true,
+                            )?
+                            .map(|updated| (updated, true)));
+                    }
+                }
+            }
+            Ok(store
+                .commit_delivery_transition_with_event(
+                    delivery_id,
+                    "unknown",
+                    previous_attempt,
+                    busy_patch,
+                    Some("busy"),
+                    true,
+                )?
+                .map(|updated| (updated, false)))
+        })
+    }
+
+    /// Cancel all currently `prepared` deliveries explicitly bound to an unsubscribed
+    /// `cancel_pending_on_unsubscribe` subscription instance inside the caller's transaction.
+    /// Never touches `dispatching`, `accepted`, `unknown`, `expired`, or unguarded messages.
+    pub(super) fn cancel_prepared_deliveries_for_unsubscribed(
+        &mut self,
+        subscription_id: &str,
+        owner_key: &str,
+        updated_at: &str,
+    ) -> StoreResult<Vec<(String, String)>> {
+        let mut candidates: Vec<(String, String, i64, Option<Value>)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT d.delivery_id, d.message_id, d.record_json, m.record_json
+                 FROM deliveries d
+                 JOIN messages m ON d.message_id = m.message_id
+                 WHERE d.status = 'prepared'
+                   AND json_extract(m.record_json, '$.event_subscription_guard.subscription_id') = ?",
+            )?;
+            let mut rows = stmt.query(params![subscription_id])?;
+            while let Some(row) = rows.next()? {
+                let did: String = row.get(0)?;
+                let mid: String = row.get(1)?;
+                let d_raw: String = row.get(2)?;
+                let m_raw: String = row.get(3)?;
+                let Ok(msg) = serde_json::from_str::<Value>(&m_raw) else {
+                    continue;
+                };
+                let Some((guard_sub, guard_owner)) = extract_active_unsubscribe_guard(&msg) else {
+                    continue;
+                };
+                if guard_sub != subscription_id || guard_owner != owner_key {
+                    continue;
+                }
+                let Ok(del) = serde_json::from_str::<Value>(&d_raw) else {
+                    continue;
+                };
+                let prev_attempt = del.get("attempt_count").and_then(Value::as_i64).unwrap_or(0);
+                candidates.push((did, mid, prev_attempt, del.get("evidence").cloned()));
+            }
+        }
+        let mut cancelled = Vec::new();
+        for (did, mid, prev_attempt, prev_ev) in candidates {
+            let cancel_patch = unsubscribed_cancel_patch(
+                updated_at,
+                "unsubscribe_cancel",
+                prev_ev.as_ref(),
+            );
+            if self
+                .commit_delivery_transition_with_event(
+                    &did,
+                    "prepared",
+                    prev_attempt,
+                    &cancel_patch,
+                    Some("failed_before_send"),
+                    true,
+                )?
+                .is_some()
+            {
+                cancelled.push((did, mid));
+            }
+        }
+        Ok(cancelled)
     }
 
     pub fn recover_interrupted_deliveries(
@@ -828,7 +1101,96 @@ fn validate_message(record: &Value) -> StoreResult<()> {
     if record.get("remote_processing_sequence").is_some() {
         integer_field(record, "remote_processing_sequence", 1)?;
     }
+    if let Some(guard) = record.get("event_subscription_guard") {
+        let obj = object(guard, "event_subscription_guard")?;
+        text_field(guard, "subscription_id", 128)?;
+        text_field(guard, "owner_key", MAX_DIRECTORY_KEY)?;
+        if !obj
+            .get("cancel_pending_on_unsubscribe")
+            .is_some_and(Value::is_boolean)
+        {
+            return Err(StoreError::Invalid("event_subscription_guard"));
+        }
+    }
     Ok(())
+}
+
+fn extract_active_unsubscribe_guard(message: &Value) -> Option<(String, String)> {
+    let guard = message.get("event_subscription_guard")?.as_object()?;
+    if guard
+        .get("cancel_pending_on_unsubscribe")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return None;
+    }
+    let sub_id = guard
+        .get("subscription_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let owner_key = guard
+        .get("owner_key")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    Some((sub_id.to_string(), owner_key.to_string()))
+}
+
+fn subscription_instance_exists(
+    conn: &rusqlite::Connection,
+    subscription_id: &str,
+    owner_key: &str,
+) -> StoreResult<bool> {
+    // Only checks exact subscription instance existence (independent of active/paused status),
+    // so `pause` / `resume` NEVER permanently cancels pending deliveries and same-alias
+    // recreation (new subscription_id) NEVER resurrects an unsubscribed instance's deliveries.
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM event_subscriptions WHERE subscription_id = ? AND owner_key = ?)",
+        params![subscription_id, owner_key],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
+fn unsubscribed_cancel_patch(
+    updated_at: &str,
+    default_operation: &str,
+    preserved_evidence: Option<&Value>,
+) -> Value {
+    let inner = preserved_evidence
+        .and_then(|ev| ev.get("evidence"))
+        .and_then(Value::as_object)
+        .filter(|obj| obj.get("request_sent").and_then(Value::as_bool) == Some(false))
+        .cloned()
+        .map(Value::Object)
+        .unwrap_or_else(|| {
+            json!({
+                "operation": default_operation,
+                "kind": "lifecycle",
+                "request_sent": false
+            })
+        });
+    let mut ev_obj = json!({
+        "outcome": "failed_before_send",
+        "reason": "subscription_unsubscribed",
+        "evidence": inner,
+    });
+    if let Some(prev) = preserved_evidence.and_then(Value::as_object) {
+        if let Some(did) = prev.get("delivery_id") {
+            ev_obj["delivery_id"] = did.clone();
+        }
+        if let Some(tk) = prev.get("target_key") {
+            ev_obj["target_key"] = tk.clone();
+        }
+    }
+    json!({
+        "status": "failed_before_send",
+        "updated_at": updated_at,
+        "error": {
+            "code": "subscription_unsubscribed",
+            "message": "所属任务续接自提醒订阅已退订，取消待发送投递"
+        },
+        "evidence": ev_obj
+    })
 }
 
 fn validate_delivery(record: &Value) -> StoreResult<()> {

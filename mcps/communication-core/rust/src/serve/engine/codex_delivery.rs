@@ -1307,22 +1307,22 @@ pub async fn reconcile_unknown_codex_deliveries_once(engine: &Arc<CoreEngine>) -
                         let transitioned = engine
                             .with_store(move |store| {
                                 store
-                                    .commit_delivery_transition(
+                                    .reconcile_codex_unknown_busy_with_guard(
                                         &did_w,
-                                        "unknown",
                                         prev_attempt,
                                         &patch,
-                                        Some("busy"),
                                     )
                                     .ok()
                                     .flatten()
                             })
                             .await;
-                        if transitioned.is_some() {
+                        if let Some((_, cancelled_on_unsub)) = transitioned {
                             engine.clear_codex_query_backoff(&delivery_id);
                             engine.clear_delivery_backoff(&delivery_id);
                             engine.notify_message_event(&message_id);
-                            engine.wake_dispatcher();
+                            if !cancelled_on_unsub {
+                                engine.wake_dispatcher();
+                            }
                             resolved_count += 1;
                         }
                     }

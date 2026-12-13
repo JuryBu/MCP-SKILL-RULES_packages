@@ -135,6 +135,7 @@ fn map_store_code(raw: &str) -> &str {
         "event_subscription_not_found" => "event_subscription_not_found",
         "event_subscription_limit" => "event_subscription_limit",
         "event_alias_conflict" => "event_alias_conflict",
+        "subscription_unsubscribed" => "subscription_unsubscribed",
         "relay_outbox_full" => "relay_outbox_full",
         "forbidden" | "invalid_input" | "unsupported_op" | "target_not_found" => raw,
         _ => "invalid_input",

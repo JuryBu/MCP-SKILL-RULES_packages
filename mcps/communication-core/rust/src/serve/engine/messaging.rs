@@ -27,7 +27,8 @@ use crate::serve::engine::status::resolve_target_for_caller_async;
 use crate::serve::engine::CoreEngine;
 use crate::serve::relay::{RelayAttachmentRef, RelaySendRequest};
 use crate::serve::store::{
-    encode_message_cursor, identity_key, ProcessingAck, RelayAckRoute, StoreIdentity, WaitFor,
+    encode_message_cursor, identity_key, ClaimDeliveryOutcome, EventSubscriptionGuard,
+    ProcessingAck, RelayAckRoute, StoreIdentity, WaitFor,
 };
 
 const DEFAULT_EXPIRES_MS: i64 = 24 * 60 * 60 * 1000;
@@ -251,6 +252,16 @@ pub async fn handle_send_message(
     caller: &StoreIdentity,
     args: &Value,
 ) -> Result<Value, EngineError> {
+    handle_send_message_with_guard(engine, principal, caller, args, None).await
+}
+
+pub(crate) async fn handle_send_message_with_guard(
+    engine: &Arc<CoreEngine>,
+    principal: &PrincipalConfig,
+    caller: &StoreIdentity,
+    args: &Value,
+    subscription_guard: Option<&EventSubscriptionGuard>,
+) -> Result<Value, EngineError> {
     let text = args
         .get("text")
         .and_then(Value::as_str)
@@ -408,6 +419,7 @@ pub async fn handle_send_message(
                 &expires_at,
                 in_reply_to.as_deref(),
                 &origin_receipt_binding,
+                None,
             )
             .await?;
             per_recipient.push(json!({
@@ -468,6 +480,7 @@ pub async fn handle_send_message(
         &expires_at,
         in_reply_to.as_deref(),
         &origin_receipt_binding,
+        subscription_guard,
     )
     .await?;
 
@@ -513,6 +526,7 @@ async fn stage_single_message(
     expires_at: &Value,
     in_reply_to: Option<&str>,
     origin_receipt_binding: &Value,
+    subscription_guard: Option<&EventSubscriptionGuard>,
 ) -> Result<crate::serve::store::StoredDelivery, EngineError> {
     let message_id = Uuid::new_v4().to_string();
     let delivery_id = Uuid::new_v4().to_string();
@@ -558,6 +572,11 @@ async fn stage_single_message(
     });
     if principal.caller_scope.is_none() && principal.identity.conversation_id != "*" {
         message_rec["source_identity_verified"] = json!(true);
+    }
+    if principal.id == "system:event-notifier" {
+        if let Some(guard) = subscription_guard {
+            message_rec["event_subscription_guard"] = json!(guard);
+        }
     }
 
     // Align with Node `src/core.mjs:1245`:
@@ -1272,7 +1291,8 @@ async fn dispatch_target_bucket(
             continue;
         }
 
-        // Transition prepared -> dispatching.
+        // Transition prepared -> dispatching atomically (or cancel in-place if the explicitly
+        // guarded task-resume self-reminder subscription has already been unsubscribed).
         // Suppress redundant `dispatching` rows in `message_events` on repeated retry ticks
         // (`next_attempt > 1`) while keeping `deliveries`/`messages` state atomic for crash recovery.
         let next_attempt = prev_attempt + 1;
@@ -1283,23 +1303,26 @@ async fn dispatch_target_bucket(
         });
         let did_claim = delivery_id.clone();
         let record_dispatch_event = next_attempt <= 1;
-        let claimed = engine
+        let claim_outcome = engine
             .with_store(move |store| {
                 store
-                    .commit_delivery_transition_with_event(
+                    .claim_prepared_delivery_for_dispatch(
                         &did_claim,
-                        "prepared",
                         prev_attempt,
                         &dispatch_patch,
-                        None,
                         record_dispatch_event,
                     )
-                    .ok()
-                    .flatten()
+                    .unwrap_or(ClaimDeliveryOutcome::NotReady)
             })
             .await;
-        let Some(claimed_delivery) = claimed else {
-            continue;
+        let claimed_delivery = match claim_outcome {
+            ClaimDeliveryOutcome::Claimed(d) => d,
+            ClaimDeliveryOutcome::CancelledBeforeSend(_) => {
+                engine.clear_delivery_backoff(&delivery_id);
+                engine.notify_message_event(&message_id);
+                continue;
+            }
+            ClaimDeliveryOutcome::NotReady => continue,
         };
         let prev_error_code = claimed_delivery
             .pointer("/error/code")
@@ -1449,27 +1472,39 @@ async fn dispatch_target_bucket(
         let did_finish = delivery_id.clone();
         let mid_finish = message_id.clone();
         let outcome_label_owned = outcome_label.map(str::to_string);
-        let relay_ack_route = engine
+        let (committed_status, relay_ack_route) = engine
             .with_store(move |store| {
-                let _ = store.commit_delivery_transition_with_event(
-                    &did_finish,
-                    "dispatching",
-                    next_attempt,
-                    &finish_patch,
-                    outcome_label_owned.as_deref(),
-                    record_finish_event,
-                );
-                if is_relay_inbound_terminal {
+                let committed = store
+                    .commit_dispatch_outcome_with_guard(
+                        &did_finish,
+                        next_attempt,
+                        &finish_patch,
+                        outcome_label_owned.as_deref(),
+                        record_finish_event,
+                    )
+                    .ok()
+                    .flatten();
+                let st = committed
+                    .as_ref()
+                    .and_then(|d| d.get("status").and_then(Value::as_str))
+                    .map(str::to_string);
+                let route = if is_relay_inbound_terminal {
                     store.relay_inbound_route(&mid_finish).ok().flatten()
                 } else {
                     None
-                }
+                };
+                (st, route)
             })
             .await;
+        let cancelled_on_unsub =
+            final_status == "prepared" && committed_status.as_deref() == Some("failed_before_send");
+        if cancelled_on_unsub {
+            engine.clear_delivery_backoff(&delivery_id);
+        }
         if let Some(route) = relay_ack_route {
             spawn_relay_inbound_terminal_ack(engine, &message, &message_id, route, final_status);
         }
-        if record_finish_event || next_attempt <= 1 {
+        if record_finish_event || next_attempt <= 1 || cancelled_on_unsub {
             engine.notify_message_event(&message_id);
         }
     }
