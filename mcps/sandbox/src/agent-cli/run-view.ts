@@ -16,7 +16,7 @@ export function runFailureLines(run: Record<string, unknown>): string[] {
         : Number(run.recordedToolCount) > 0 ? '这轮已有工具返回结果。' : '';
     const inspect = previous ? previous + '用 /status --json 核对记录，别重复执行。' : '';
     if (run.state === 'paused' && run.stopReason === 'PROVIDER_TRUNCATED') {
-        return ['模型已达到本次输出上限。', inspect || '原输入已保留。请在 /settings 调高输出上限，或分几步完成。'];
+        return ['模型已达到本次输出上限。', inspect || '原输入已保留。可在 /settings 调高输出上限（对下一条新任务生效；继续原任务仍沿用原冻结上限），或分几步完成。'];
     }
     if (pausedWithUnknownResult(run)) {
         return ['已暂停，刚才的请求可能已经执行。', '用 /queue 核对原请求或仅结束本地等待。前文和费用记录都会保留。',

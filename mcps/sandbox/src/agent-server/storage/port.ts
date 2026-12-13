@@ -284,6 +284,7 @@ export interface StorePort {
     readModelStepPairings?(query: ModelStepPairingQuery): Promise<ModelStepPairing[]>;
     listRecords<Value = Record<string, unknown>>(query: StoreRecordQuery): Promise<StorePage<StoreRecord<Value>>>;
     getReceipt(key: ReceiptKey): Promise<StoredReceipt | undefined>;
+    findReceiptConversations?(query: { principalId: string; clientId: string; clientCommandId: string; limit?: number }): Promise<string[]>;
     readContent(conversationId: string, contentId: string): Promise<JsonValue | undefined>;
     readContextMediaContent?(conversationId: string, contentId: string): Promise<JsonValue | undefined>;
     readEvents(query: StoreEventQuery): Promise<StorePage<AgentEvent>>;

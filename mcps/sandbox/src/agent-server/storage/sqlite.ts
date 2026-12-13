@@ -190,6 +190,7 @@ export class SqliteStore implements StorePort {
                 }
             }
             if (method === 'diagnostics') return { schemaVersion: 0, unopened: true } as Result;
+            if (method === 'findReceiptConversations') return [] as Result;
             return undefined as Result;
         }
         this.assertOpen(accepted);
@@ -223,6 +224,10 @@ export class SqliteStore implements StorePort {
 
     getReceipt(key: ReceiptKey): Promise<StoredReceipt | undefined> {
         return this.request('getReceipt', key);
+    }
+
+    findReceiptConversations(query: { principalId: string; clientId: string; clientCommandId: string; limit?: number }): Promise<string[]> {
+        return this.request('findReceiptConversations', query);
     }
 
     readContent(conversationId: string, contentId: string): Promise<JsonValue | undefined> {

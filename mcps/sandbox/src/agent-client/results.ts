@@ -31,13 +31,13 @@ export function getCatalogVersion(source: unknown): string | null | undefined {
 
 export function resultReferenceLines(source: unknown): string[] {
     const labels: Record<string, string> = { code: '原错误码', sourceCode: '原传输码', conversationId: '对话', runId: '执行', runEpoch: '执行代次',
-        attemptId: '请求尝试', actionId: '动作', clientCommandId: '原命令', requestId: '原请求', receiptId: '回执',
+        attemptId: '请求尝试', actionId: '动作', clientCommandId: '原命令', targetClientCommandId: '目标命令', recoveryMethod: '恢复查询', requestId: '原请求', receiptId: '回执',
         quotaLimitId: '总限额ID', profileId: '配置ID',
         artifactId: '原件', responseArtifactId: '供应商原件', resultContentId: '结果原件', rawResponseArtifactId: '响应原件',
         rawResponseRef: '响应原件', rawBodyRef: '供应商原件', eventCursor: '事件游标', nextCursor: '下一页游标', snapshotCursor: '快照游标',
         textThroughCursor: '正文水位', operationPhase: '阶段', attempt: '本次连接尝试', maxAttempts: '最多连接尝试', elapsedMs: '已等待毫秒', retryAfterMs: '建议等待毫秒' };
     const numeric = new Set(['runEpoch', 'attempt', 'maxAttempts', 'elapsedMs', 'retryAfterMs']);
-    const nested = ['data', 'run', 'failure', 'error', 'details', 'result', 'artifact', 'artifacts', 'rawResponse', 'rawResponseRef', 'rawBodyRef', 'responseRef', 'artifactRefs', 'rawError', 'resultRef', 'failureArtifact'];
+    const nested = ['data', 'run', 'failure', 'error', 'details', 'result', 'recoveryParams', 'artifact', 'artifacts', 'rawResponse', 'rawResponseRef', 'rawBodyRef', 'responseRef', 'artifactRefs', 'rawError', 'resultRef', 'failureArtifact'];
     const lines = new Set<string>();
     const pending: { value: unknown; depth: number }[] = [{ value: source, depth: 0 }];
     const seen = new Set<object>();
@@ -102,6 +102,15 @@ export function errorExplanationLines(source: unknown): string[] {
         ].filter(Boolean);
         if (extra.length) lines.push(`配置停发条件详情：${extra.join(' · ')}`);
         lines.push('说明：当前 API 配置的本地停发策略（dispatchPolicy）已触发。请在 /providers 菜单的「停止新请求的条件」或 profiles.put 中调整/清空到期时间与累计费用停止额后再试。');
+    } else if (code === 'RECEIPT_UNKNOWN') {
+        if (details.inFlight === true) lines.push('当前状态：原写命令仍在服务端处理中，请稍后复查原回执，切勿更换命令ID重发');
+        if (typeof details.reason === 'string' && details.reason.trim()) lines.push(`补充原因：${safeText(details.reason)}`);
+        const recovery = record(details.recoveryParams);
+        if (typeof recovery.targetClientCommandId === 'string' && recovery.targetClientCommandId) {
+            lines.push(typeof recovery.conversationId === 'string' && recovery.conversationId
+                ? `恢复建议：请携带原 conversationId 与 targetClientCommandId 查询 server.getReceipt，并核对 conversations.get`
+                : '恢复建议：请按原 targetClientCommandId 查询 server.getReceipt');
+        }
     } else if (code === 'MODEL_RULES_INVALID' || code === 'MODEL_RULES_REQUIRED') {
         if (typeof details.resolvedPath === 'string') lines.push(`解析路径：${safeText(details.resolvedPath)}`);
         if (Array.isArray(details.availableTaskKinds) && details.availableTaskKinds.length) {
@@ -163,6 +172,18 @@ function resultMarkdown(method: string, result: RpcResult, depth: number): strin
         const rendered = renderHistoryExport(page, { conversationId: String(data.conversationId ?? first.conversationId ?? ''),
             snapshotCursor: result.eventCursor ?? '', observedAt: typeof data.observedAt === 'string' ? data.observedAt : '', truncatedContentIds: [] });
         return ['历史读取已完成', rendered.markdown, ...resultReferenceLines(result)].filter(Boolean).join('\n\n');
+    }
+    if (method === 'server.getReceipt') {
+        const lines = [data.found === true ? '原命令回执已查到' : '原命令回执暂未查到'];
+        if (data.inFlight === true || data.state === 'executing') lines.push('执行进度：原命令仍在服务端处理中，请稍后按原命令ID复查，切勿换号重发');
+        if (data.scopeMismatch === true) {
+            const matched = Array.isArray(data.matchedConversationIds) ? data.matchedConversationIds.map(v => safeText(v)).filter(Boolean) : [];
+            const inFlightCids = Array.isArray(data.inFlightConversationIds) ? data.inFlightConversationIds.map(v => safeText(v)).filter(Boolean) : [];
+            lines.push(`作用域提示：该命令属于会话级回执，查询时需补充 conversationId${matched.length ? `（命中会话：${matched.join('、')}）` : ''}${inFlightCids.length ? `（进行中会话：${inFlightCids.join('、')}）` : ''}`);
+        }
+        if (typeof data.hint === 'string' && data.hint.trim()) lines.push(`建议：${safeText(data.hint)}`);
+        lines.push(...resultReferenceLines(result));
+        return lines.join('\n\n');
     }
     const failure = record(run.failure);
     const failedRun = ['failed', 'outcome_unknown', 'cancelled'].includes(String(run.state));

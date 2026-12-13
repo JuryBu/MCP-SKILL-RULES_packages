@@ -145,6 +145,16 @@ function getReceipt(key: ReceiptKey): StoredReceipt | undefined {
     return receipt;
 }
 
+function findReceiptConversations(query: { principalId: string; clientId: string; clientCommandId: string; limit?: number }): string[] {
+    if (!query || typeof query.principalId !== 'string' || !query.principalId
+        || typeof query.clientId !== 'string' || !query.clientId
+        || typeof query.clientCommandId !== 'string' || !query.clientCommandId) return [];
+    const limit = Math.max(1, Math.min(20, Number.isSafeInteger(query.limit) ? Number(query.limit) : 10));
+    const rows = database!.prepare('SELECT DISTINCT cid FROM receipts WHERE principal_id = ? AND client_id = ? AND command_id = ? ORDER BY cid LIMIT ?')
+        .all(query.principalId, query.clientId, query.clientCommandId, limit);
+    return rows.map(row => String(row.cid)).filter(Boolean);
+}
+
 function readEvents(query: StoreEventQuery): StorePage<AgentEvent> {
     if (!Number.isInteger(query.limit) || query.limit < 1 || query.limit > 200
         || !Number.isInteger(query.maxBytes) || query.maxBytes < 1 || query.maxBytes > 512 * 1024
@@ -410,6 +420,7 @@ function dispatch(request: WorkerRequest): unknown {
         }
         case 'listRecords': return listRecords(request.params as StoreRecordQuery);
         case 'getReceipt': return getReceipt(request.params as ReceiptKey);
+        case 'findReceiptConversations': return findReceiptConversations(request.params as { principalId: string; clientId: string; clientCommandId: string; limit?: number });
         case 'readContent': {
             const params = request.params as { conversationId: string; contentId: string };
             const row = database!.prepare('SELECT object_hash FROM content_items WHERE cid = ? AND content_id = ?').get(params.conversationId, params.contentId);

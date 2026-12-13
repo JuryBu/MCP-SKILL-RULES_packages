@@ -207,7 +207,7 @@ export const METHOD_SPECS: Record<string, MethodSpec> = {
     'server.claimControl': spec({ ...commandFields, scope: z.enum(['server', 'conversation']), conversationId: identifier.optional(), takeover: z.boolean().optional() }, true, 'none', '取得或明确接管控制租约'),
     'server.renewControl': spec({ ...commandFields, ...controlFields, scope: z.enum(['server', 'conversation']), conversationId: identifier.optional() }, true, 'none', '续原控制租约'),
     'server.releaseControl': spec({ ...commandFields, ...controlFields, scope: z.enum(['server', 'conversation']), conversationId: identifier.optional() }, true, 'none', '释放原控制租约'),
-    'server.getReceipt': spec({ conversationId: identifier.optional(), targetClientCommandId: identifier }, false, 'none', '按原命令ID查询回执'),
+    'server.getReceipt': spec({ conversationId: identifier.optional(), targetClientCommandId: identifier }, false, 'none', '按原命令ID查询回执；查会话级写命令务必同时传 conversationId，漏传时若命中同客户端会话将返回 scopeMismatch 防双花提示'),
     'server.readCommandResult': spec({ targetClientCommandId: identifier, offset: z.number().int().min(0).optional(), maxBytes: z.number().int().min(1).max(32768).optional() }, false, 'none', '按原命令ID分片读取完整大结果'),
     'server.tools.list': spec({ cursor: z.string().max(128).optional(), limit: z.number().int().min(1).max(100).optional() }, false, 'none', '分页查看基础工具与本机五个MCP白名单摘要'),
     'server.tools.describe': spec({ toolId: identifier }, false, 'none', '按需加载一个工具的完整参数定义'),
@@ -320,6 +320,10 @@ const METHOD_USAGE_EXAMPLES: Record<string, Record<string, unknown>> = {
     'models.get': {
         note: '返回模型完整能力与溯源；生图模型含 imageGeneration（maxReferenceImages/recommendedReferenceImages/referenceLimits/imageSizes/aspectRatios/sourceRef）。',
         example: { profileId: '<profileId>', modelId: 'gemini-nano-banana-3' },
+    },
+    'server.getReceipt': {
+        note: '查询会话级写命令（如 runs.startInteractive / conversations.references.prepare / conversations.update）回执时务必同时传入 conversationId；若命令仍在处理中会返回 inFlight=true；若漏传 conversationId 且命中同客户端会话级回执/在途命令，会返回 scopeMismatch=true 与 matchedConversationIds/inFlightConversationIds，切勿换号重发。',
+        example: { conversationId: '<cid>', targetClientCommandId: '<original-client-command-id>' },
     },
     'budgets.listLimits': {
         note: '只读查询全部或指定 quotaLimitId 的已用/冻结/上限状态，不修改账本。',

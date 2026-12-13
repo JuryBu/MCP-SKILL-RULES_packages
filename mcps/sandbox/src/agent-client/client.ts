@@ -16,6 +16,9 @@ import type { ConversationContextSnapshot, ConversationExportOptions, Conversati
     RunObservation, RunObservationOptions } from './observations.js';
 
 const MAX_TRACKED_COMMANDS = 1024;
+const DEFAULT_WRITE_TIMEOUT_MS = 15_000;
+const DEFAULT_RECOVERY_READ_TIMEOUT_MS = 10_000;
+const IN_FLIGHT_RECOVERY_DELAYS_MS = [250, 600, 1200] as const;
 
 export interface AgentClientOptions {
     dataDir?: string;
@@ -98,6 +101,7 @@ export class AgentClient extends EventEmitter {
     private eventOpening: Promise<RpcConnection> | null = null;
     private disposed = false;
     private closing = false;
+    private readonly closeAbort = new AbortController();
     private closingPromise: Promise<void> | null = null;
     private closedReport: ClientCloseReport | null = null;
     private renewalTimer: NodeJS.Timeout | null = null;
@@ -173,7 +177,10 @@ export class AgentClient extends EventEmitter {
                         ? Math.min(125_000, Math.max(this.options.requestTimeoutMs ?? 3_000,
                             (typeof parsed.data.timeoutMs === 'number' ? parsed.data.timeoutMs : 120_000) + 5_000))
                         : method === 'events.read' && typeof parsed.data.waitMs === 'number'
-                            ? Math.max(this.options.requestTimeoutMs ?? 3_000, parsed.data.waitMs + 3_000) : this.options.requestTimeoutMs ?? 3_000;
+                            ? Math.max(this.options.requestTimeoutMs ?? 3_000, parsed.data.waitMs + 3_000)
+                            : method === 'server.getReceipt' || method === 'conversations.prepareTemporaryCreate'
+                                ? this.options.requestTimeoutMs ?? DEFAULT_RECOVERY_READ_TIMEOUT_MS
+                                : this.options.requestTimeoutMs ?? 3_000;
                     const timeoutMs = this.remainingTimeout(options.timeoutMs ?? defaultTimeoutMs);
                     return await connection!.request<Data>(method, parsed.data as Record<string, unknown>, { timeoutMs, id: requestId });
                 } catch (error) {
@@ -374,6 +381,7 @@ export class AgentClient extends EventEmitter {
 
     private async closeOwnedConnections(): Promise<void> {
         this.closing = true;
+        this.closeAbort.abort();
         if (this.renewalTimer) clearInterval(this.renewalTimer);
         this.renewalTimer = null;
         const report: ClientCloseReport = { clientId: this.clientId, ...(this.server?.serverInstanceId ? { serverInstanceId: this.server.serverInstanceId } : {}),
@@ -581,7 +589,7 @@ export class AgentClient extends EventEmitter {
                 outgoing.controlEpoch = lease.controlEpoch;
             }
             if (this.disposed || this.closing) return clientFailure(new AgentFault('IPC_UNAVAILABLE', '客户端收尾中，业务命令尚未提交', { clientCommandId: record.clientCommandId }));
-            const timeoutMs = this.remainingTimeout(options.timeoutMs ?? this.options.requestTimeoutMs ?? 3_000);
+            const timeoutMs = this.remainingTimeout(options.timeoutMs ?? this.options.requestTimeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS);
             sent = true;
             record.submitted = true;
             record.serverInstanceId = this.server?.serverInstanceId;
@@ -609,27 +617,44 @@ export class AgentClient extends EventEmitter {
     }
 
     private async recoverCommand(record: CommandRecord): Promise<RpcResult> {
-        if (this.disposed || this.closing) return this.unknownReceipt(record, '客户端正在关闭或已经关闭');
-        const result = await this.getReceipt(record.clientCommandId, record.conversationId);
-        if (!result.ok) return this.unknownReceipt(record, result.error?.message ?? '原回执暂不可取');
-        const data = result.data;
-        if (data && typeof data === 'object' && !Array.isArray(data)) {
-            const receipt = data as Record<string, unknown>;
-            const original = receipt.result;
-            if (original && typeof original === 'object' && typeof (original as RpcResult).ok === 'boolean') {
-                record.uncertain = false;
-                record.result = original as RpcResult;
-                if (record.result.ok) this.captureRecoveredLease(record);
-                return original as RpcResult;
+        let observedInFlight = false;
+        for (let attempt = 0; ; attempt += 1) {
+            if (this.disposed || this.closing) return this.unknownReceipt(record, '客户端正在关闭或已经关闭', undefined, observedInFlight);
+            const result = await this.getReceipt(record.clientCommandId, record.conversationId);
+            if (!result.ok) return this.unknownReceipt(record, result.error?.message ?? '原回执暂不可取', result.error?.code, observedInFlight);
+            const data = result.data;
+            if (data && typeof data === 'object' && !Array.isArray(data)) {
+                const receipt = data as Record<string, unknown>;
+                const original = receipt.result;
+                if (original && typeof original === 'object' && typeof (original as RpcResult).ok === 'boolean') {
+                    record.uncertain = false;
+                    record.result = original as RpcResult;
+                    if (record.result.ok) this.captureRecoveredLease(record);
+                    return original as RpcResult;
+                }
+                if (typeof receipt.ok === 'boolean') {
+                    record.uncertain = false;
+                    record.result = receipt as unknown as RpcResult;
+                    if (record.result.ok) this.captureRecoveredLease(record);
+                    return record.result;
+                }
+                if (receipt.inFlight === true || receipt.state === 'executing') {
+                    observedInFlight = true;
+                    if (attempt < IN_FLIGHT_RECOVERY_DELAYS_MS.length) {
+                        try {
+                            await delay(this.remainingTimeout(IN_FLIGHT_RECOVERY_DELAYS_MS[attempt]), undefined, { signal: this.closeAbort.signal });
+                        } catch {
+                            return this.unknownReceipt(record,
+                                this.disposed || this.closing ? '客户端正在关闭或已经关闭' : '原写命令仍在服务端处理中，请稍后按原命令ID查询回执，切勿更换命令ID重发',
+                                undefined, true);
+                        }
+                        continue;
+                    }
+                    return this.unknownReceipt(record, '原写命令仍在服务端处理中，请稍后按原命令ID查询回执，切勿更换命令ID重发', undefined, true);
+                }
             }
-            if (typeof receipt.ok === 'boolean') {
-                record.uncertain = false;
-                record.result = receipt as unknown as RpcResult;
-                if (record.result.ok) this.captureRecoveredLease(record);
-                return record.result;
-            }
+            return this.unknownReceipt(record, '服务端尚无可确认的原命令回执', undefined, observedInFlight);
         }
-        return this.unknownReceipt(record, '服务端尚无可确认的原命令回执');
     }
 
     private captureLease(data: unknown, params: Record<string, unknown>, method: string): void {
@@ -690,12 +715,20 @@ export class AgentClient extends EventEmitter {
         }));
     }
 
-    private unknownReceipt(record: CommandRecord, reason: string, sourceCode?: string): RpcResult {
-        return clientFailure(new AgentFault('RECEIPT_UNKNOWN', '原写命令的回执待确认，请查询原命令，避免重复提交', {
+    private unknownReceipt(record: CommandRecord, reason: string, sourceCode?: string, inFlight = false): RpcResult {
+        const message = record.conversationId
+            ? '原写命令的回执待确认，请携带原 conversationId 与 targetClientCommandId 查询 server.getReceipt 并核对 conversations.get，避免更换命令ID重复提交'
+            : '原写命令的回执待确认，请按原 targetClientCommandId 查询 server.getReceipt，避免更换命令ID重复提交';
+        return clientFailure(new AgentFault('RECEIPT_UNKNOWN', message, {
             clientCommandId: record.clientCommandId, requestId: record.requestId, method: record.method,
             ...(record.conversationId ? { conversationId: record.conversationId } : {}), reason,
             ...(sourceCode ? { sourceCode } : {}),
+            ...(inFlight ? { inFlight: true } : {}),
             recoveryMethod: 'server.getReceipt',
+            recoveryParams: {
+                targetClientCommandId: record.clientCommandId,
+                ...(record.conversationId ? { conversationId: record.conversationId } : {}),
+            },
         }, true, true));
     }
 

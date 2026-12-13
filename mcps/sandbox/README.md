@@ -1,4 +1,4 @@
-# MCP Sandbox v1.20.0
+# MCP Sandbox v1.20.11
 
 任务列表读取大量小登记文件时，每批64份使用原生直接读取，批间继续让出事件循环；避免逐文件异步调度带来的冷查询延迟，不新建缓存或索引。
 
@@ -68,7 +68,7 @@ Progrok 刷新合并实际模型目录与可选的语言模型详情，保留价
 
 ### 未知结果、保存与恢复
 
-超时或断连后，沿原客户端、命令号、会话、执行和预算查回，停止自动重发收费动作。原执行为 `outcome_unknown` 且本地工作及所属资源确认释放后，主调用方可显式 `runs.cancel(acknowledgeUnknown=true)` 结束本地等待。返回 `waitEnded=true` 时，CLI 仍为退出码 **7**，原结果、副作用和费用未知状态及预留继续保留。旧 `error` 回执保持原内容，本次确认使用独立的稳定命令号；新任务另行明确提交。
+超时或断连后，沿原客户端、命令号、会话、执行和预算查回（查询会话级写命令 `server.getReceipt` 务必同时传 `conversationId`；漏传且命中同客户端会话时会返回 `scopeMismatch=true` 与 `matchedConversationIds` 提醒，服务端在途写命令返回 `inFlight=true`），停止自动重发收费动作。原执行为 `outcome_unknown` 且本地工作及所属资源确认释放后，主调用方可显式 `runs.cancel(acknowledgeUnknown=true)` 结束本地等待。返回 `waitEnded=true` 时，CLI 仍为退出码 **7**，原结果、副作用和费用未知状态及预留继续保留。旧 `error` 回执保持原内容，本次确认使用独立的稳定命令号；新任务另行明确提交。
 
 | 保存方式 | CLI 选择 | 生命周期 |
 |---|---|---|

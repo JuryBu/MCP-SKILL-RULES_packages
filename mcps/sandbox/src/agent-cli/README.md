@@ -44,7 +44,7 @@ sandbox_agent tools show <toolId> --json
 
 ## 未知结果与显式结束本地等待
 
-连接中断、超时或 `outcome_unknown` 出现后，保留原 `dataDir/clientId/clientCommandId`，沿原会话、执行、动作与预算查回。`receipt` 查询原命令，`runs get` 查询原执行，费用预留继续保留，自动重发收费动作停止。
+连接中断、超时或 `outcome_unknown` 出现后，保留原 `dataDir/clientId/clientCommandId`，沿原会话、执行、动作与预算查回。`receipt` 查询原命令（查会话级写命令务必同时提供 `--conversation <id>` / `params.conversationId`；若写命令仍在服务端处理中会返回 `inFlight=true` 供自动短退避复查；若漏传 `conversationId` 且命中同客户端会话级回执/在途命令，会返回 `scopeMismatch=true` 与 `matchedConversationIds`，切勿换号重发），`runs get` 查询原执行，费用预留继续保留，自动重发收费动作停止。
 
 原执行处于 `outcome_unknown`，且本地工作、内部子任务、工具交互及所属资源均确认收尾后，主调用方可显式结束本地等待。以下 PowerShell 操作使用原身份，并为本次确认选择一个新的稳定命令号：
 
@@ -90,7 +90,9 @@ sandbox_agent rpc server.describeMethod --params '{"method":"runs.startInteracti
 
 ## 异步终态事件唤醒
 
-Agent Server 在运行进入 `succeeded` / `failed` / `cancelled` / `paused` / `outcome_unknown` / `waiting` 时，始终向 `<dataDir>/runtime/run-terminal-events.jsonl` 追加一条脱敏元数据记录（2 MiB 自动轮转，不包含会话正文、提示词、用户本地绝对路径或凭据）。
+Agent Server 在运行进入 `succeeded` / `failed` / `cancelled` / `paused` / `outcome_unknown` / `waiting` 时，在当次原子提交中直接将精确 `stopReason`（如 `PROVIDER_TRUNCATED` / `RESTART_RESUME_REQUIRED`）写入事件载荷并向 `<dataDir>/runtime/run-terminal-events.jsonl` 追加一条脱敏元数据记录（2 MiB 自动轮转，不包含会话正文、提示词、用户本地绝对路径或凭据）。
+
+关于输出上限与继续执行边界：通过 `/settings` 或 `conversations.update` 调高输出上限时，新上限对**下一条新任务**生效；对已暂停的旧任务调用 `runs.resume` 会沿用该任务原冻结根预算上限（支持在原上限内收紧或切换更小上限模型，不触发 `E_BUDGET_CONFLICT`，且绝不突破原冻结预算）。
 
 若在私有配置 `<dataDir>/event-hooks.json`（亦兼容 `<dataDir>/runtime/event-hooks.json`）或环境变量 `SANDBOX_AGENT_EVENT_HOOK_CONFIG` / `SANDBOX_AGENT_EVENT_EMIT_SCRIPT` 中配置了本机事件发射器（HTTP 仅允许 loopback 地址，命令以 `shell: false` 裁剪环境变量异步执行），可在 `runs.start` / `runs.startInteractive` 中传入可选 `onTerminalEvent: { enabled: true, topic?: "sandbox.run.<custom>", events?: [...] }`（MCP 调用方提供 `callerConversationId` 且未显式关闭时亦可自动发射）。外部推送完全异步隔离，失败绝不改变执行状态或费用账本。
 

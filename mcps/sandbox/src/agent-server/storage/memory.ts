@@ -272,6 +272,25 @@ export class MemoryStore implements StorePort {
         return receipt ? this.readCopy(receipt, key.conversationId ?? SERVER_MEMORY_ID) : undefined;
     }
 
+    async findReceiptConversations(query: { principalId: string; clientId: string; clientCommandId: string; limit?: number }): Promise<string[]> {
+        this.assertOpen();
+        if (!query || typeof query !== 'object'
+            || typeof query.principalId !== 'string' || !query.principalId
+            || typeof query.clientId !== 'string' || !query.clientId
+            || typeof query.clientCommandId !== 'string' || !query.clientCommandId) return [];
+        const rawLimit = Number.isSafeInteger(query.limit) ? Number(query.limit) : 10;
+        const limit = Math.max(1, Math.min(20, rawLimit));
+        const matched = new Set<string>();
+        for (const receipt of this.receipts.values()) {
+            const key = receipt.key;
+            if (!key.conversationId) continue;
+            if (key.principalId === query.principalId && key.clientId === query.clientId && key.clientCommandId === query.clientCommandId) {
+                matched.add(key.conversationId);
+            }
+        }
+        return [...matched].sort().slice(0, limit);
+    }
+
     async readContent(conversationId: string, contentId: string): Promise<JsonValue | undefined> {
         this.assertOpen();
         const value = this.contents.get(JSON.stringify([conversationId, contentId]));

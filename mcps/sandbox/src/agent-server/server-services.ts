@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
-import { AgentFault, canonicalJson, describeMethodSpec, failure, operationHash, validateParams } from './protocol.js';
+import { AgentFault, METHOD_SPECS, canonicalJson, describeMethodSpec, failure, operationHash, validateParams } from './protocol.js';
 import type { RunTerminalMeta, RunTerminalNotifyConfig, TerminalEventNotifier } from './terminal-notify.js';
 import { parseModelRules } from './delegation/rules.js';
 import { reconcileRunFailureView } from './run-failure-view.js';
@@ -28,7 +28,7 @@ import { standardImageRates } from './models/google-image-rate.js';
 import { directGoogle } from './models/image-generation.js';
 import { selectRequestedTools } from './models/tool-selection.js';
 import type { NormalizedResponse, ProviderProfile } from './providers/types.js';
-import type { QuotaLimitDefinition } from './accounting/budget-ledger.js';
+import type { BudgetRecord, QuotaLimitDefinition } from './accounting/budget-ledger.js';
 import type { createAgentRuntime, ExecutorContext } from './runtime.js';
 import { ExecutorFailure } from './runtime.js';
 import { createProviderExecutor } from './execution.js';
@@ -488,6 +488,41 @@ export async function createAgentServices(options: ServerServiceOptions) {
     options.runtime.internalChildren.setToolSelectionPolicy(input => selectChildTools(input, shared?.childToolFacts() ?? []));
     let closed = false;
     let executorActivated = false;
+    const GLOBAL_COMMAND_WRITE_METHODS = new Set(['budgets.configureLimit', 'budgets.reconcileResponses']);
+    const inFlightWrites = new Map<string, {
+        principalId: string;
+        clientId: string;
+        conversationId?: string;
+        clientCommandId: string;
+        method: string;
+        count: number;
+    }>();
+    const inFlightWriteKey = (principalId: string, clientId: string, conversationId: string | undefined, clientCommandId: string): string =>
+        JSON.stringify([principalId, clientId, conversationId ?? 'server', clientCommandId]);
+    const trackInFlightWrite = async <T>(method: string, params: Record<string, unknown>, client: ClientIdentity, work: () => Promise<T>): Promise<T> => {
+        const spec = METHOD_SPECS[method];
+        if (!spec?.writes || !params || typeof params !== 'object' || !client || typeof client !== 'object'
+            || typeof client.principalId !== 'string' || !client.principalId || typeof client.clientId !== 'string' || !client.clientId) {
+            return work();
+        }
+        const clientCommandId = typeof params.clientCommandId === 'string' && params.clientCommandId.length > 0 ? params.clientCommandId : undefined;
+        if (!clientCommandId || Object.hasOwn(PROVIDER_RPC_SIGNATURES, method) || GLOBAL_COMMAND_WRITE_METHODS.has(method)) return work();
+        if (method === 'conversations.compact' && params.mode === 'preview') return work();
+        const conversationId = typeof params.conversationId === 'string' && params.conversationId.length > 0 ? params.conversationId : undefined;
+        const key = inFlightWriteKey(client.principalId, client.clientId, conversationId, clientCommandId);
+        const existing = inFlightWrites.get(key);
+        if (existing) existing.count += 1;
+        else inFlightWrites.set(key, { principalId: client.principalId, clientId: client.clientId,
+            ...(conversationId ? { conversationId } : {}), clientCommandId, method, count: 1 });
+        try { return await work(); }
+        finally {
+            const current = inFlightWrites.get(key);
+            if (current) {
+                current.count -= 1;
+                if (current.count <= 0) inFlightWrites.delete(key);
+            }
+        }
+    };
     const resolveTerminalMeta = async (conversationId: string, runId: string): Promise<RunTerminalMeta | null> => {
         const [conversation, run] = await Promise.all([
             options.store.getRecord<{ options?: Record<string, unknown>; callerHost?: string | null; callerConversationId?: string | null }>({
@@ -673,11 +708,23 @@ export async function createAgentServices(options: ServerServiceOptions) {
         const budget = context.snapshot.budget;
         const parameters = context.conversationOptions.parameters && typeof context.conversationOptions.parameters === 'object'
             ? context.conversationOptions.parameters as JsonObject : {};
-        const maxOutputTokens = count(budget.maxOutputTokens ?? parameters.maxOutputTokens ?? profile.parameterDefaults.maxOutputTokens,
+        const rootBudgetId = String(context.snapshot.rootRunId ?? context.snapshot.runId);
+        const inheritedBudget = await childRootBudget(context, accountingPort);
+        let existingRootBudget: BudgetRecord | undefined;
+        if (!inheritedBudget) {
+            try { existingRootBudget = (await accountingPort.read(rootBudgetId)).budget; }
+            catch (error) {
+                if (!(error instanceof AgentFault && error.code === 'BUDGET_REQUIRED')) throw error;
+            }
+        }
+        const requestedMaxOutputTokens = count(budget.maxOutputTokens ?? parameters.maxOutputTokens ?? profile.parameterDefaults.maxOutputTokens,
             defaultOutputBudget(entry, budget.costMode === 'metered' && !childPlan, context.conversationOptions.contextPolicy), '最大输出token');
+        const budgetMaxOutputTokens = existingRootBudget && budget.maxOutputTokens === undefined
+            ? existingRootBudget.maxOutputTokens : requestedMaxOutputTokens;
+        const requestMaxOutputTokens = existingRootBudget && budget.maxOutputTokens === undefined
+            ? Math.min(existingRootBudget.maxOutputTokens, requestedMaxOutputTokens) : budgetMaxOutputTokens;
         const maxModelCalls = count(budget.maxModelCalls, 128, '模型调用次数');
         const deadlineAt = typeof budget.deadlineAt === 'string' ? budget.deadlineAt : String(context.snapshot.deadlineAt ?? '');
-        const rootBudgetId = String(context.snapshot.rootRunId ?? context.snapshot.runId);
         const metered = budget.costMode === 'metered';
         const quotaLimitId = metered ? undefined : typeof budget.quotaLimitId === 'string' ? budget.quotaLimitId
             : (profile as ProviderProfile & { quotaLimitId?: string | null }).quotaLimitId;
@@ -687,16 +734,17 @@ export async function createAgentServices(options: ServerServiceOptions) {
             ? standardImageRates(entry.modelId, Date.now()) : undefined;
         const currency = typeof budget.currency === 'string'
             ? budget.currency
-            : entry.pricing.value?.currency ?? (standardRate ? standardRate.currency : metered ? 'XXX' : undefined);
+            : existingRootBudget && metered
+                ? existingRootBudget.currency
+                : entry.pricing.value?.currency ?? (standardRate ? standardRate.currency : metered ? 'XXX' : undefined);
         if (!currency) throw new AgentFault('E_CURRENCY_UNKNOWN', '根预算需要明确币种');
-        const inheritedBudget = await childRootBudget(context, accountingPort);
         if (inheritedBudget) {
             if (inheritedBudget.currency !== currency || inheritedBudget.quotaLimitId !== quotaLimitId) {
                 throw new AgentFault('CHILD_BUDGET_REQUIRED', '子任务须沿用原根预算的币种与供应商总额度');
             }
         } else await accountingPort.execute({ type: 'create_budget', definition: { rootBudgetId, mode: metered ? 'metered' : budget.costMode === 'estimated' ? 'estimated' : 'hard',
             currency, maxCostMicros: typeof budget.maxCostMicros === 'number' ? budget.maxCostMicros : null,
-            maxModelCalls, maxOutputTokens, deadlineAt, sourceRef: `run:${rootBudgetId}`, quotaLimitId: quotaLimitId ?? undefined } });
+            maxModelCalls, maxOutputTokens: budgetMaxOutputTokens, deadlineAt, sourceRef: `run:${rootBudgetId}`, quotaLimitId: quotaLimitId ?? undefined } });
         if (shared && toolNames) {
             const preload: string[] = [];
             for (const name of toolNames) {
@@ -714,7 +762,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
             }
         }
         const selected: ExecutionPlan = { profile, adapter: provider.adapterFor(profile.protocol), modelId, rootBudgetId, deadlineAt,
-            parameters: { ...parameters, maxOutputTokens }, maxOutputTokens, maxModelCalls, toolNames,
+            parameters: { ...parameters, maxOutputTokens: requestMaxOutputTokens }, maxOutputTokens: requestMaxOutputTokens, maxModelCalls, toolNames,
             catalogVersion: catalog.catalogVersion, capabilityVersion: 'catalog-validated-at-send', priceVersion: entry.pricing.value?.priceVersion ?? null };
         inputSelections.set(selected, { profile, entry, selectionSource: selectedInputSource(context) });
         return selected;
@@ -799,6 +847,17 @@ export async function createAgentServices(options: ServerServiceOptions) {
     const dispatch = async (method: string, params: Record<string, unknown>, client: ClientIdentity): Promise<RpcResult> => {
         try {
             if (closed) throw new AgentFault('INVALID_STATE', '核心正在关闭');
+            return await trackInFlightWrite(method, params, client, () => dispatchInner(method, params, client));
+        } catch (error) { return failure(error); }
+    };
+
+    const dispatchInner = async (method: string, params: Record<string, unknown>, client: ClientIdentity): Promise<RpcResult> => {
+        try {
+            if (closed) throw new AgentFault('INVALID_STATE', '核心正在关闭');
+            if (params === undefined) params = {};
+            if (params === null || typeof params !== 'object' || Array.isArray(params)) {
+                throw new AgentFault('INVALID_PARAMS', '请求参数必须为对象');
+            }
             if (method === 'server.readBatch') return await readBatch(params, client, (target, query) => dispatch(target, query, client));
             if (method === 'server.describeMethod') {
                 const validated = validateParams(method, params);
@@ -940,13 +999,78 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 try { return await promise; }
                 finally { if (contextWriteCommands.get(commandKey)?.promise === promise) contextWriteCommands.delete(commandKey); }
             }
-            if (method === 'server.getReceipt' && typeof params.conversationId === 'string') {
-                const lost = await lifecycle.readColdLossReceipt(params.conversationId, String(params.targetClientCommandId), client);
-                if (lost) return lost;
-            }
-            if (method === 'server.getReceipt' && !params.conversationId) {
-                const status = await globalCommands.inspect(client, String(params.targetClientCommandId));
+            if (method === 'server.getReceipt') {
+                if (!client || typeof client !== 'object' || typeof client.principalId !== 'string' || !client.principalId
+                    || typeof client.clientId !== 'string' || !client.clientId) {
+                    throw new AgentFault('AUTH_FAILED', '缺少有效的客户端身份');
+                }
+                const validated = validateParams(method, params);
+                const targetClientCommandId = String(validated.targetClientCommandId);
+                const conversationId = typeof validated.conversationId === 'string' && validated.conversationId.length > 0 ? validated.conversationId : undefined;
+                if (conversationId) {
+                    const lost = await lifecycle.readColdLossReceipt(conversationId, targetClientCommandId, client);
+                    if (lost) return lost;
+                    const convRecord = await options.store.getRecord<{ principalId?: string }>({
+                        conversationId, kind: 'conversation', id: conversationId,
+                    });
+                    if (convRecord) {
+                        if (convRecord.value.principalId !== client.principalId) {
+                            throw new AgentFault('FORBIDDEN', '无权访问该会话');
+                        }
+                        const persisted = await options.store.getReceipt({
+                            principalId: client.principalId, clientId: client.clientId, conversationId, clientCommandId: targetClientCommandId,
+                        });
+                        if (persisted) return { ok: true, data: { found: true, result: persisted.result } };
+                        const active = inFlightWrites.get(inFlightWriteKey(client.principalId, client.clientId, conversationId, targetClientCommandId));
+                        if (active) {
+                            return { ok: true, data: {
+                                found: false, missing: true, inFlight: true, pending: true, method: active.method, conversationId,
+                                hint: '原写命令仍在服务端处理中，请稍后按原命令ID查询回执，切勿更换 clientCommandId 重发',
+                            } };
+                        }
+                        return { ok: true, data: { found: false, missing: true } };
+                    }
+                    const active = inFlightWrites.get(inFlightWriteKey(client.principalId, client.clientId, conversationId, targetClientCommandId));
+                    if (active) {
+                        return { ok: true, data: {
+                            found: false, missing: true, inFlight: true, pending: true, method: active.method, conversationId,
+                            hint: '原写命令仍在服务端处理中，请稍后按原命令ID查询回执，切勿更换 clientCommandId 重发',
+                        } };
+                    }
+                    return options.runtime.dispatch(method, validated, client);
+                }
+                const status = await globalCommands.inspect(client, targetClientCommandId);
                 if (status) return { ok: true, data: status };
+                const activeServer = inFlightWrites.get(inFlightWriteKey(client.principalId, client.clientId, undefined, targetClientCommandId));
+                if (activeServer) {
+                    return { ok: true, data: {
+                        found: false, missing: true, inFlight: true, pending: true, method: activeServer.method,
+                        hint: '原写命令仍在服务端处理中，请稍后按原命令ID查询回执，切勿更换 clientCommandId 重发',
+                    } };
+                }
+                const persistedConversationIds = options.store.findReceiptConversations
+                    ? await options.store.findReceiptConversations({
+                        principalId: client.principalId, clientId: client.clientId, clientCommandId: targetClientCommandId, limit: 10,
+                    }) : [];
+                const inFlightConversationIds = [...new Set([...inFlightWrites.values()]
+                    .filter(entry => entry.conversationId && entry.principalId === client.principalId
+                        && entry.clientId === client.clientId && entry.clientCommandId === targetClientCommandId)
+                    .map(entry => entry.conversationId!))].sort();
+                const matchedConversationIds = [...new Set([...persistedConversationIds, ...inFlightConversationIds])].sort().slice(0, 10);
+                if (matchedConversationIds.length > 0) {
+                    return { ok: true, data: {
+                        found: false, missing: true, scopeMismatch: true, expectedScope: 'conversation',
+                        matchedConversationIds,
+                        ...(inFlightConversationIds.length > 0 ? {
+                            inFlightConversationIds: inFlightConversationIds.slice(0, 10),
+                            inFlight: true, pending: true,
+                        } : {}),
+                        hint: inFlightConversationIds.length > 0
+                            ? '该 targetClientCommandId 存在进行中或已落盘的会话级写命令，请在 server.getReceipt 中补充 conversationId 重新查询，切勿更换 clientCommandId 重发'
+                            : '该 targetClientCommandId 存在会话级回执，请在 server.getReceipt 中补充 conversationId 重新查询，切勿更换 clientCommandId 重发',
+                    } };
+                }
+                return { ok: true, data: { found: false, missing: true } };
             }
             if (method === 'server.readCommandResult') return { ok: true,
                 data: await globalCommands.readResult(client, String(params.targetClientCommandId), params.offset as number | undefined,

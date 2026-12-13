@@ -27,6 +27,11 @@ import { finalContextSnapshot, observationBytes, readBatch, runObservation } fro
 import type { FinalContextSnapshot } from './rpc-observation.js';
 import { readCompressionExport, renderHistoryExport } from './rpc-history-export.js';
 
+const TERMINAL_STOP_REASON_EVENTS = new Set([
+    'run.succeeded', 'run.failed', 'run.cancelled', 'run.paused', 'run.outcome_unknown', 'run.waiting',
+    'interaction.expired', 'run.unknownWaitEnded', 'run.recovered',
+]);
+
 export interface ConversationData extends Record<string, unknown> {
     conversationId: string;
     principalId: string;
@@ -446,7 +451,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         command?: CommandContext, contents: ContentWrite[] = [], extras: Partial<StoreTransition> = {}): Promise<RpcResult> {
         const value = structuredClone(conversation.value);
         value.updatedAt = timestamp(now());
-        const events = specs.map(spec => makeEvent(value, spec.type, spec.payload, now(), spec.run ?? null));
+        const events = specs.map(spec => {
+            const payload = spec.run && TERMINAL_STOP_REASON_EVENTS.has(spec.type) && !Object.hasOwn(spec.payload, 'stopReason')
+                ? { ...spec.payload, stopReason: spec.run.stopReason ?? null } : spec.payload;
+            return makeEvent(value, spec.type, payload, now(), spec.run ?? null);
+        });
         const cursor = eventCursor(value);
         const updated: StoreRecord<ConversationData> = { key: conversation.key, revision: conversation.revision + 1, value };
         for (const record of records) if (record.key.kind === 'run') (record.value as RunData).eventCursor = cursor;
@@ -777,7 +786,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                 : target === 'cancelled' ? 'cancelled' : record.value.resultStatus, phase: null, updatedAt: timestamp(now()) });
         if (target === 'cancelled') endRun(conversation.value, run);
         await commit(conversation, [{ ...record, revision: record.revision + 1, value: run }],
-            [{ type: `run.${target}`, payload: { cleanupState }, run }], { ...run });
+            [{ type: `run.${target}`, payload: { cleanupState, stopReason: run.stopReason ?? null }, run }], { ...run });
         await internalChildren.syncRetention(conversation.value);
         await reconcileInternalParent(run);
         if (conversation.value.state === 'closing' && target === 'cancelled' && cleanupState === 'released') await finishClose(conversationId);
@@ -1528,7 +1537,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                 await commit(conversation, [{ ...record, revision: record.revision + 1, value: run }, ...interactionRecords, ...staleSteering.map(input => ({ ...input,
                     revision: input.revision + 1, value: { ...input.value, state: 'withdrawn' as const } }))],
                     [{ type: pending && outcome.status === 'succeeded' ? 'round.completed' : `run.${run.state}`,
-                        payload: { resultContentId: run.resultContentId, cleanupState: run.cleanupState, failure: run.failure,
+                        payload: { resultContentId: run.resultContentId, cleanupState: run.cleanupState, stopReason: run.stopReason ?? null, failure: run.failure,
                             unconsumedSteeringIds: staleSteering.map(input => input.value.inputId) }, run }], { ...run }, undefined, contents);
                 await reconcileInternalParent(run);
                 await internalChildren.syncRetention(conversation.value);
@@ -1733,11 +1742,25 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         }
         if (method === 'server.getReceipt') {
             if (params.conversationId) await getConversation(String(params.conversationId), client, true);
+            const targetClientCommandId = String(params.targetClientCommandId);
             const key: ReceiptKey = { principalId: client.principalId, clientId: client.clientId,
                 ...(params.conversationId ? { conversationId: String(params.conversationId) } : { serverScope: 'server' }),
-                clientCommandId: String(params.targetClientCommandId) };
+                clientCommandId: targetClientCommandId };
             const receipt = await store.getReceipt(key);
-            return { ok: true, data: receipt ? { found: true, result: receipt.result } : { found: false, missing: true } };
+            if (receipt) return { ok: true, data: { found: true, result: receipt.result } };
+            if (!params.conversationId && store.findReceiptConversations) {
+                const matchedConversationIds = await store.findReceiptConversations({
+                    principalId: client.principalId, clientId: client.clientId, clientCommandId: targetClientCommandId, limit: 10,
+                });
+                if (matchedConversationIds.length > 0) {
+                    return { ok: true, data: {
+                        found: false, missing: true, scopeMismatch: true, expectedScope: 'conversation',
+                        matchedConversationIds,
+                        hint: '该 targetClientCommandId 存在会话级回执，请在 server.getReceipt 中补充 conversationId 重新查询，切勿更换 clientCommandId 重发',
+                    } };
+                }
+            }
+            return { ok: true, data: { found: false, missing: true } };
         }
         const conversation = await getConversation(String(params.conversationId), client);
         const value = conversation.value;

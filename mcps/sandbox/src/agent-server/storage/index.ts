@@ -166,6 +166,16 @@ export class AgentStore implements StorePort {
         return memory ?? this.persistent.getReceipt(key);
     }
 
+    async findReceiptConversations(query: { principalId: string; clientId: string; clientCommandId: string; limit?: number }): Promise<string[]> {
+        this.assertOpen();
+        const limit = Math.max(1, Math.min(20, Number.isSafeInteger(query.limit) ? Number(query.limit) : 10));
+        const [memory, persistent] = await Promise.all([
+            this.temporary.findReceiptConversations ? this.temporary.findReceiptConversations({ ...query, limit }) : Promise.resolve([]),
+            this.persistent.findReceiptConversations ? this.persistent.findReceiptConversations({ ...query, limit }) : Promise.resolve([]),
+        ]);
+        return [...new Set([...memory, ...persistent])].sort().slice(0, limit);
+    }
+
     async readContent(conversationId: string, contentId: string): Promise<JsonValue | undefined> {
         this.assertOpen();
         return (await this.conversationStore(conversationId)).readContent(conversationId, contentId);

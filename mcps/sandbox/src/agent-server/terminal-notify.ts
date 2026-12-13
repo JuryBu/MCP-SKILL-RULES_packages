@@ -350,7 +350,7 @@ export class TerminalEventNotifier {
         const errorRec = (failureRec?.error && typeof failureRec.error === 'object' && !Array.isArray(failureRec.error))
             ? failureRec.error as Record<string, unknown> : undefined;
 
-        const stopReason = sanitizeShortToken(payloadRec.reason ?? payloadRec.stopReason, 128);
+        const stopReason = sanitizeShortToken(payloadRec.stopReason, 128) ?? sanitizeShortToken(payloadRec.reason, 128);
         const errorCode = sanitizeShortToken(errorRec?.code ?? payloadRec.errorCode, 128);
         const modelId = sanitizeShortToken(meta?.modelId, 128);
         const profileId = sanitizeShortToken(meta?.profileId, 128);

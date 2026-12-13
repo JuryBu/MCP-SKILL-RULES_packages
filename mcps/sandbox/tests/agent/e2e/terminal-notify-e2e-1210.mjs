@@ -148,7 +148,7 @@ test('compiled e2e isolates per-run onTerminalEvent, rejects unauthorized CONTRO
             });
             assert.equal(run1.ok, true, JSON.stringify(run1));
             const run1Id = run1.data.runId;
-            await waitForRunTerminal(ownerClient, conversationId, run1Id);
+            const run1Terminal = await waitForRunTerminal(ownerClient, conversationId, run1Id);
             const hookDeadline = Date.now() + 4000;
             while (receivedHooks.length < 1 && Date.now() < hookDeadline) {
                 await new Promise(r => setTimeout(r, 50));
@@ -159,6 +159,21 @@ test('compiled e2e isolates per-run onTerminalEvent, rejects unauthorized CONTRO
             assert.equal(receivedHooks[0].payload.runId, run1Id);
             assert.equal(receivedHooks[0].payload.callerHost, 'antigravity');
             assert.equal(receivedHooks[0].payload.callerConversationId, 'conv-e2e-owner');
+            assert.equal(receivedHooks[0].payload.stopReason, run1Terminal.stopReason);
+            assert.ok(typeof receivedHooks[0].payload.stopReason === 'string' && receivedHooks[0].payload.stopReason.length > 0,
+                `Expected non-empty stopReason in hook envelope, got ${JSON.stringify(receivedHooks[0].payload)}`);
+
+            // Omitting conversationId on server.getReceipt over real IPC must flag scopeMismatch for owner, and stay silent for intruder
+            const ownerScopeMiss = await ownerClient.request('server.getReceipt', { targetClientCommandId: 'owner-run-1' });
+            assert.equal(ownerScopeMiss.ok, true, JSON.stringify(ownerScopeMiss));
+            assert.equal(ownerScopeMiss.data.found, false);
+            assert.equal(ownerScopeMiss.data.scopeMismatch, true);
+            assert.deepEqual(ownerScopeMiss.data.matchedConversationIds, [conversationId]);
+            const intruderScopeMiss = await intruderClient.request('server.getReceipt', { targetClientCommandId: 'owner-run-1' });
+            assert.equal(intruderScopeMiss.ok, true, JSON.stringify(intruderScopeMiss));
+            assert.equal(intruderScopeMiss.data.found, false);
+            assert.equal(intruderScopeMiss.data.scopeMismatch, undefined);
+            assert.equal(intruderScopeMiss.data.matchedConversationIds, undefined);
 
             // Run 2 on same conversation disables hook: must NOT inherit run1 topic or fire hook
             const run2 = await ownerClient.request('runs.startInteractive', {

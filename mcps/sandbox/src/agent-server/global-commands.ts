@@ -34,8 +34,9 @@ export class GlobalCommands {
         const recordKey = globalCommandKey(key);
         const record = await this.store.getRecord<GlobalCommand>(recordKey);
         if (!record) return undefined;
+        const executing = this.active.has(recordKey.id);
         return { found: false, missing: false, accepted: true,
-            state: this.active.has(recordKey.id) ? 'executing' : 'outcome_unknown', method: record.value.method,
+            state: executing ? 'executing' : 'outcome_unknown', ...(executing ? { inFlight: true } : {}), method: record.value.method,
             startedAt: record.value.startedAt, clientCommandId, mayHaveStarted: true, retryable: false };
     }
 
