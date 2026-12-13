@@ -483,7 +483,10 @@ async function runExecutionRoleRegression(): Promise<void> {
     for (const item of [{ stageId: "role-recovered-reference", role: "reference" }, { stageId: "role-legacy-required", role: undefined }] as const) {
         await startCase(item.stageId);
         const state = readGuardState(conversationId, item.stageId, identity.childScopeId)!;
-        const payload = { ...referencePayload, stageId: item.stageId, guardId: state.guardId, guardStartedAt: state.startedAt, appealNote: "把对话执行记录当参考" };
+        const payload = { ...referencePayload, stageId: item.stageId, guardId: state.guardId, guardStartedAt: state.startedAt,
+            taskFiles: state.taskFiles, planFiles: state.planFiles, appealNote: "把对话执行记录当参考" };
+        payload.evidenceRevision = stableJsonHash(guard.guardEvidenceRevision(payload, state));
+        assert.notEqual(payload.evidenceRevision, referencePayload.evidenceRevision);
         if (item.role) payload.executionEvidenceRole = item.role;
         else delete payload.executionEvidenceRole;
         const taskId = `stage-guard-check-role-recovery-${crypto.randomUUID()}`;
@@ -571,9 +574,11 @@ try {
 
     await startCase("required-total-budget");
     const tailAsset = path.join(fixtureDirectory, "unread-tail-evidence.txt");
+    const secondLargeAsset = path.join(fixtureDirectory, "second-large-evidence.txt");
+    fs.copyFileSync(largeAsset, secondLargeAsset);
     fs.writeFileSync(tailAsset, "SHORT_REQUIRED_SENTINEL\n", "utf8");
     const totalLimited = inspectPreflightResult("required-total-budget", await checkCase("required-total-budget", [
-        { path: largeAsset, maxChars: 9000 }, { path: largeAsset, maxChars: 9000 }, { path: tailAsset },
+        { path: largeAsset, maxChars: 9000 }, { path: secondLargeAsset, maxChars: 9000 }, { path: tailAsset },
     ]));
     assert.equal(totalLimited.result.evidenceInsufficientReason, "REQUIRED_EVIDENCE_INCOMPLETE");
     assert.equal(totalLimited.evidenceManifest.coverage.requestedAssets, 3);

@@ -6,6 +6,7 @@ import { spawn, execFile } from "child_process";
 import { promisify } from "util";
 import { TEMP_DIR, ensureTempDir } from "./temp-store.js";
 import { StringDecoder } from "string_decoder";
+import { readGuardVisualReview } from "./guard-visual-review.js";
 
 export const GUARD_EVIDENCE_INDEX_START = "<<<GUARD_EVIDENCE_INDEX>>>";
 export const GUARD_EVIDENCE_INDEX_END = "<<<END_GUARD_EVIDENCE_INDEX>>>";
@@ -22,6 +23,7 @@ export type GuardEvidenceKind = "text" | "csv" | "image" | "pdf" | "doc" | "shee
 export type GuardEvidenceIngestMode =
     | "direct_text"
     | "image_metadata"
+    | "visual_review"
     | "agentic_index"
     | "structured_extract"
     | "unreadable_stub";
@@ -41,6 +43,7 @@ export interface GuardEvidenceCoverage {
 
 export interface GuardEvidenceAssetInput {
     path: string;
+    visualReview?: string;
     label?: string;
     type?: string;
     role?: string;
@@ -69,6 +72,8 @@ export interface GuardEvidenceIndexItem {
     cachePath?: string;
     sizeBytes?: number;
     sourceSha256?: string;
+    prefixSha256?: string;
+    reviewSha256?: string;
     mtimeMs?: number;
     text: string;
     warnings: string[];
@@ -94,6 +99,7 @@ export interface GuardEvidenceIndexResult {
 }
 
 interface BuildGuardEvidenceIndexOptions {
+    preview?: boolean;
     indexMode?: GuardEvidenceIndexMode;
     maxTotalChars?: number;
     maxFileChars?: number;
@@ -146,10 +152,10 @@ const execFileAsync = promisify(execFile);
 
 const TEXT_EXTENSIONS = new Set([
     ".txt", ".md", ".markdown", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
-    ".xml", ".html", ".htm", ".log", ".sql", ".py", ".js", ".jsx", ".ts", ".tsx", ".c", ".cc", ".cpp",
+    ".xml", ".html", ".htm", ".log", ".sql", ".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".c", ".cc", ".cpp",
     ".h", ".hpp", ".java", ".go", ".rs", ".sh", ".ps1", ".bat", ".cmd",
 ]);
-const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".svg"]);
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".svg"]);
 const PDF_EXTENSIONS = new Set([".pdf"]);
 const DOC_EXTENSIONS = new Set([".docx", ".doc"]);
 const SHEET_EXTENSIONS = new Set([".xlsx", ".xls", ".ods"]);
@@ -188,9 +194,10 @@ function nowStamp(): string {
     return `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}${String(now.getSeconds()).padStart(2, "0")}${String(now.getMilliseconds()).padStart(3, "0")}-${process.pid}-${random}`;
 }
 
-export function guardEvidenceIndexDir(): string {
-    ensureTempDir();
+export function guardEvidenceIndexDir(preview = false): string {
     const directory = path.join(TEMP_DIR, "stage-guard-evidence-indexes");
+    if (preview) return directory;
+    ensureTempDir();
     fs.mkdirSync(directory, { recursive: true });
     return directory;
 }
@@ -239,7 +246,7 @@ function parseRange(range: string | undefined, lines: string[], prefixTruncated:
     throw new Error(`不支持的文本范围: ${range}`);
 }
 
-function readUtf8Prefix(filePath: string, maxBytes: number): { text: string; truncated: boolean; sha256?: string } {
+function readUtf8Prefix(filePath: string, maxBytes: number): { text: string; truncated: boolean; sha256?: string; prefixSha256?: string } {
     const stat = fs.statSync(filePath);
     const byteCount = Math.min(stat.size, maxBytes);
     const descriptor = fs.openSync(filePath, "r");
@@ -249,14 +256,16 @@ function readUtf8Prefix(filePath: string, maxBytes: number): { text: string; tru
         const truncated = bytesRead < stat.size;
         const decoder = new StringDecoder("utf8");
         const bytes = buffer.subarray(0, bytesRead);
-        return { text: decoder.write(bytes) + (truncated ? "" : decoder.end()), truncated, sha256: truncated ? undefined : crypto.createHash("sha256").update(bytes).digest("hex") };
+        const digest = crypto.createHash("sha256").update(bytes).digest("hex");
+        return { text: decoder.write(bytes) + (truncated ? "" : decoder.end()), truncated,
+            ...(truncated ? { prefixSha256: digest } : { sha256: digest }) };
     } finally {
         fs.closeSync(descriptor);
     }
 }
 
-function buildArtifactPath(filePath: string, suffix: string): string {
-    return path.join(guardEvidenceIndexDir(), `${safeName(path.basename(filePath))}_${safeName(suffix)}_${nowStamp()}.md`);
+function buildArtifactPath(filePath: string, suffix: string, preview = false): string {
+    return path.join(guardEvidenceIndexDir(preview), `${safeName(path.basename(filePath))}_${safeName(suffix)}_${nowStamp()}.md`);
 }
 
 function wrapIndexMarkdown(markdown: string): string {
@@ -310,8 +319,8 @@ function cacheKey(input: GuardEvidenceAssetInput, resolvedPath: string, kind: Gu
     }));
 }
 
-function cachePathFor(key: string): string {
-    return path.join(guardEvidenceIndexDir(), `${key}.json`);
+function cachePathFor(key: string, preview = false): string {
+    return path.join(guardEvidenceIndexDir(preview), `${key}.json`);
 }
 
 function readCachedIndex(cachePath: string): GuardEvidenceSourceItem | null {
@@ -332,12 +341,19 @@ function readCachedIndex(cachePath: string): GuardEvidenceSourceItem | null {
 }
 
 function writeCachedIndex(cachePath: string, item: GuardEvidenceSourceItem): void {
-    fs.writeFileSync(cachePath, JSON.stringify({ version: GUARD_EVIDENCE_INDEX_VERSION, ...item, text: undefined }, null, 2), "utf-8");
+    const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify({ version: GUARD_EVIDENCE_INDEX_VERSION, ...item, text: undefined }, null, 2), "utf-8");
+    try {
+        fs.renameSync(tmpPath, cachePath);
+    } catch (error) {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        throw error;
+    }
 }
 
-function writeIndexArtifact(filePath: string, suffix: string, markdown: string): string {
-    const artifactPath = buildArtifactPath(filePath, suffix);
-    fs.writeFileSync(artifactPath, wrapIndexMarkdown(markdown), "utf-8");
+function writeIndexArtifact(filePath: string, suffix: string, markdown: string, preview = false): string {
+    const artifactPath = buildArtifactPath(filePath, suffix, preview);
+    if (!preview) fs.writeFileSync(artifactPath, wrapIndexMarkdown(markdown), "utf-8");
     return artifactPath;
 }
 
@@ -356,7 +372,7 @@ function formatBaseHeader(input: GuardEvidenceAssetInput, resolvedPath: string, 
     ].filter((line): line is string => Boolean(line));
 }
 
-function buildUnreadableItem(input: GuardEvidenceAssetInput, resolvedPath: string, kind: GuardEvidenceKind, reason: string): GuardEvidenceSourceItem {
+function buildUnreadableItem(input: GuardEvidenceAssetInput, resolvedPath: string, kind: GuardEvidenceKind, reason: string, preview = false): GuardEvidenceSourceItem {
     const markdown = [
         ...formatBaseHeader(input, resolvedPath, kind),
         "## 读取状态",
@@ -366,7 +382,7 @@ function buildUnreadableItem(input: GuardEvidenceAssetInput, resolvedPath: strin
         "## Guard 使用提示",
         "- 该证据文件不能作为已验证事实，只能作为缺失证据或需人工补证的提示。",
     ].join("\n");
-    const artifactPath = writeIndexArtifact(resolvedPath, "unreadable", markdown);
+    const artifactPath = writeIndexArtifact(resolvedPath, "unreadable", markdown, preview);
     return {
         path: resolvedPath,
         label: input.label,
@@ -386,7 +402,7 @@ function buildUnreadableItem(input: GuardEvidenceAssetInput, resolvedPath: strin
     };
 }
 
-function indexTextFile(input: GuardEvidenceAssetInput, resolvedPath: string, kind: GuardEvidenceKind): GuardEvidenceSourceItem {
+function indexTextFile(input: GuardEvidenceAssetInput, resolvedPath: string, kind: GuardEvidenceKind, preview = false): GuardEvidenceSourceItem {
     const prefix = readUtf8Prefix(resolvedPath, DIRECT_TEXT_MAX_BYTES);
     const jsonSelection = input.range?.startsWith("json:");
     const scoped = jsonSelection
@@ -406,7 +422,7 @@ function indexTextFile(input: GuardEvidenceAssetInput, resolvedPath: string, kin
         "## 不确定性与盲点",
         scoped.complete ? "- 已读取请求范围内文本。" : "- 请求范围未全量读取；剩余源文本字符数未知。",
     ].join("\n");
-    const artifactPath = writeIndexArtifact(resolvedPath, "text", markdown);
+    const artifactPath = writeIndexArtifact(resolvedPath, "text", markdown, preview);
     return {
         path: resolvedPath,
         label: input.label,
@@ -415,6 +431,7 @@ function indexTextFile(input: GuardEvidenceAssetInput, resolvedPath: string, kin
         ingestMode: "direct_text",
         parser: jsonSelection ? "json-pointer-fields" : kind === "csv" ? "csv/text-prefix" : "utf8-prefix",
         sourceSha256: prefix.sha256,
+        prefixSha256: prefix.prefixSha256,
         ok: true,
         artifactPath,
         text: markdown,
@@ -451,7 +468,7 @@ export function selectGuardJsonFields(text: string, selection: string, prefixTru
     return { text: JSON.stringify({ fields }, null, 2), complete: gaps.length === 0, gaps };
 }
 
-function indexImageMetadata(input: GuardEvidenceAssetInput, resolvedPath: string): GuardEvidenceSourceItem {
+function indexImageMetadata(input: GuardEvidenceAssetInput, resolvedPath: string, preview = false): GuardEvidenceSourceItem {
     const markdown = [
         ...formatBaseHeader(input, resolvedPath, "image"),
         "## 类型与读取方式",
@@ -459,12 +476,12 @@ function indexImageMetadata(input: GuardEvidenceAssetInput, resolvedPath: string
         "",
         "## Guard 使用提示",
         "- 可用于证明图片文件存在、路径可访问、作为待视觉审查证据。",
-        "- 若任务验收依赖图片内容，请补充 OCR/视觉描述，或启用复杂证据 CLI 索引链路。",
+        "- 需要判断画面时，可用 visualReview 附上与原图逐张对应的独立读图记录。",
         "",
         "## 不确定性与盲点",
         "- 未做 OCR、布局识别或视觉理解。",
     ].join("\n");
-    const artifactPath = writeIndexArtifact(resolvedPath, "image", markdown);
+    const artifactPath = writeIndexArtifact(resolvedPath, "image", markdown, preview);
     return {
         path: resolvedPath,
         label: input.label,
@@ -887,35 +904,84 @@ output_path.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
     return { text, parser: payload.method, warnings: payload.warnings, artifactPath };
 }
 
-async function buildOneIndex(input: GuardEvidenceAssetInput, options: Required<BuildGuardEvidenceIndexOptions>): Promise<GuardEvidenceSourceItem> {
+function imageDigest(filePath: string): string | undefined {
+    try {
+        const info = fs.lstatSync(filePath);
+        if (!info.isFile() || info.size > 64 * 1024 * 1024) return undefined;
+        const descriptor = fs.openSync(filePath, "r");
+        try {
+            const digest = crypto.createHash("sha256");
+            const buffer = Buffer.alloc(64 * 1024);
+            let offset = 0;
+            while (offset < info.size) {
+                const count = fs.readSync(descriptor, buffer, 0, Math.min(info.size - offset, buffer.length), offset);
+                if (!count) return undefined;
+                digest.update(buffer.subarray(0, count));
+                offset += count;
+            }
+            const after = fs.fstatSync(descriptor);
+            return after.size === info.size && after.ino === info.ino && after.ctimeMs === info.ctimeMs ? digest.digest("hex") : undefined;
+        } finally {
+            fs.closeSync(descriptor);
+        }
+    } catch {
+        return undefined;
+    }
+}
+
+async function buildOneIndex(input: GuardEvidenceAssetInput, options: Required<BuildGuardEvidenceIndexOptions>, deferExtraction = false): Promise<GuardEvidenceSourceItem> {
     const resolvedPath = path.resolve(input.path);
     const kind = classifyEvidencePath(resolvedPath, input.type);
+    const unavailable = (reason: string) => buildUnreadableItem(input, resolvedPath, kind, reason, options.preview);
     if (options.indexMode === "off") {
-        return buildUnreadableItem(input, resolvedPath, kind, "evidenceIndexMode=off，未读取外部证据文件");
+        return unavailable("evidenceIndexMode=off，未读取外部证据文件");
+    }
+    if (input.visualReview !== undefined) {
+        if (kind !== "image" || input.range) return unavailable("visualReview 仅适用于整张图片，不能与文本范围合用");
+        try {
+            const report = readGuardVisualReview(resolvedPath, input.visualReview);
+            return {
+                ...report, path: resolvedPath, label: input.label, role: input.role, kind, ok: true,
+                ingestMode: "visual_review", parser: "bound-visual-report-v1", artifactPath: input.visualReview,
+                sourceReadStatus: "complete", readStatus: "complete", truncated: false, warnings: [], coverageGaps: [],
+            };
+        } catch (error) {
+            return unavailable(`visual_review_invalid: ${error instanceof Error ? error.message : String(error)}`);
+        }
     }
     if (!fs.existsSync(resolvedPath)) {
-        return buildUnreadableItem(input, resolvedPath, kind, "文件不存在");
+        return unavailable("文件不存在");
     }
     const metadata = metadataFor(resolvedPath);
-    const cachePath = cachePathFor(cacheKey(input, resolvedPath, kind));
+    if (!fs.statSync(resolvedPath).isFile()) return unavailable("需要常规文件");
+    const cachePath = cachePathFor(cacheKey(input, resolvedPath, kind), options.preview);
+    const imageHash = kind === "image" ? imageDigest(resolvedPath) : undefined;
     if (options.indexMode === "reuse" || options.indexMode === "auto") {
         const cached = readCachedIndex(cachePath);
-        if (cached) {
+        if (cached && kind === "image") {
+            if (imageHash && imageHash === cached.sourceSha256 && cached.kind === kind && cached.ingestMode !== "visual_review") return { ...cached, cachePath };
+            if (options.indexMode === "reuse") return unavailable("原图摘要变化或无法复核，不能复用旧图片索引");
+        } else if (cached) {
             if (kind !== "text" && kind !== "csv") return { ...cached, cachePath };
             const current = readUtf8Prefix(resolvedPath, DIRECT_TEXT_MAX_BYTES);
             if (current.sha256 && current.sha256 === cached.sourceSha256) return { ...cached, cachePath };
-            if (options.indexMode === "reuse") return buildUnreadableItem(input, resolvedPath, kind, "原件SHA已变化或来源不完整，旧索引未复用；使用auto重新读取原件");
+            if (current.prefixSha256 && current.prefixSha256 === cached.prefixSha256 && (!cached.sourceSha256 || cached.sourceReadStatus !== "complete")) return { ...cached, cachePath };
+            if (options.indexMode === "reuse") return unavailable("原件SHA已变化或来源不完整，旧索引未复用；使用auto重新读取原件");
         }
         if (options.indexMode === "reuse") {
-            return buildUnreadableItem(input, resolvedPath, kind, `未找到可复用索引缓存: ${cachePath}`);
+            return unavailable("未找到可复用索引缓存，请改用 auto 读取原件");
         }
     }
     let item: GuardEvidenceSourceItem;
     try {
         if (kind === "text" || kind === "csv") {
-            item = indexTextFile(input, resolvedPath, kind);
+            item = indexTextFile(input, resolvedPath, kind, options.preview);
         } else if (kind === "image" && !shouldTryCli(kind)) {
-            item = indexImageMetadata(input, resolvedPath);
+            item = indexImageMetadata(input, resolvedPath, options.preview);
+        } else if (options.preview) {
+            return unavailable("preview_only: 此项需要额外索引，预检不启动模型或子进程，实际用量待定");
+        } else if (deferExtraction) {
+            return unavailable("deferred_extraction: 另有必需材料确定缺失，本次未启动额外索引");
         } else {
             try {
                 if (!shouldTryCli(kind)) throw new Error(`当前类型 ${kind} 未启用 CLI agentic 索引`);
@@ -974,17 +1040,30 @@ async function buildOneIndex(input: GuardEvidenceAssetInput, options: Required<B
             }
         }
     } catch (error) {
-        item = buildUnreadableItem(input, resolvedPath, kind, error instanceof Error ? error.message : String(error));
+        item = unavailable(error instanceof Error ? error.message : String(error));
     }
 
     item.cachePath = cachePath;
-    if (item.ok && item.artifactPath) writeCachedIndex(cachePath, item);
+    const stableImageHash = kind === "image" && imageHash && imageDigest(resolvedPath) === imageHash ? imageHash : undefined;
+    if (stableImageHash) item.sourceSha256 = stableImageHash;
+    if (!options.preview && item.ok && item.artifactPath && (kind !== "image" || Boolean(stableImageHash))) {
+        try { writeCachedIndex(cachePath, item); } catch {}
+    }
     return item;
 }
 
 const ITEM_SEPARATOR = "\n\n---\n\n";
 
-function serializeItem(item: GuardEvidenceSourceItem, index: number): string {
+function serializeItem(item: GuardEvidenceSourceItem, index: number, compact = false): string {
+    if (compact && item.ok && item.sourceReadStatus === "complete"
+        && (item.ingestMode === "direct_text" || item.ingestMode === "visual_review")) {
+        const visual = item.ingestMode === "visual_review";
+        return [
+            `### 证据 #${index + 1} · ${item.role || "required"} · ${item.readStatus}`,
+            visual ? `${item.label || path.basename(item.path)} · visual_review · SHA256 ${item.sourceSha256}` : undefined,
+            ...item.warnings, ...item.coverageGaps, item.text,
+        ].filter(line => line !== undefined).join("\n");
+    }
     return [
         `### 证据文件 ${index + 1}: ${item.label || path.basename(item.path)}`,
         `- path: ${item.path}`,
@@ -1005,8 +1084,8 @@ function serializeItem(item: GuardEvidenceSourceItem, index: number): string {
     ].filter((line): line is string => line !== undefined).join("\n");
 }
 
-function fitItem(source: GuardEvidenceSourceItem, index: number, maxChars: number, fileLimited: boolean): { item: GuardEvidenceIndexItem; block: string } {
-    const sourceChars = serializeItem(source, index).length;
+function fitItem(source: GuardEvidenceSourceItem, index: number, maxChars: number, fileLimited: boolean, compact: boolean): { item: GuardEvidenceIndexItem; block: string } {
+    const sourceChars = serializeItem(source, index, compact).length;
     const item: GuardEvidenceIndexItem = {
         ...source,
         warnings: [...source.warnings],
@@ -1023,7 +1102,7 @@ function fitItem(source: GuardEvidenceSourceItem, index: number, maxChars: numbe
         },
     };
     if (sourceChars <= maxChars) {
-        const block = serializeItem(item, index);
+        const block = serializeItem(item, index, compact);
         item.includedChars = block.length;
         return { item, block };
     }
@@ -1033,10 +1112,10 @@ function fitItem(source: GuardEvidenceSourceItem, index: number, maxChars: numbe
     item.warnings.push(gap);
     item.readStatus = source.sourceReadStatus === "unread" ? "unread" : "partial";
     item.text = "";
-    const overhead = serializeItem(item, index).length;
+    const overhead = serializeItem(item, index, compact).length;
     item.text = clip(source.text, Math.max(0, maxChars - overhead));
     if (!item.text) item.readStatus = "unread";
-    const block = serializeItem(item, index);
+    const block = serializeItem(item, index, compact);
     if (block.length > maxChars) {
         item.readStatus = "unread";
         item.text = "";
@@ -1059,23 +1138,38 @@ function coveragePreamble(coverage: GuardEvidenceCoverage, manifestPath: string)
     ].join("\n");
 }
 
+export function guardIndexLimits() {
+    return { total: normalizeBudget(undefined, DEFAULT_TOTAL_CHARS), file: normalizeBudget(undefined, DEFAULT_PER_FILE_CHARS) };
+}
+
 export async function buildGuardEvidenceIndexes(
     inputs: GuardEvidenceAssetInput[] | undefined,
     options: BuildGuardEvidenceIndexOptions = {},
 ): Promise<GuardEvidenceIndexResult> {
     const normalizedOptions: Required<BuildGuardEvidenceIndexOptions> = {
+        preview: options.preview === true,
         indexMode: options.indexMode || "auto",
         maxTotalChars: normalizeBudget(options.maxTotalChars, DEFAULT_TOTAL_CHARS),
         maxFileChars: normalizeBudget(options.maxFileChars, DEFAULT_PER_FILE_CHARS),
     };
     const requestedInputs: GuardEvidenceAssetInput[] = Array.isArray(inputs) ? inputs : inputs == null ? [] : [{ path: "" }];
-    const manifestPath = path.join(guardEvidenceIndexDir(), `guard_evidence_manifest_${nowStamp()}.json`);
+    let deferExtraction = false;
+    if (!normalizedOptions.preview && requestedInputs.length > 1
+        && ["auto", "rebuild"].includes(normalizedOptions.indexMode)
+        && requestedInputs.some(input => typeof input?.path === "string" && shouldTryCli(classifyEvidencePath(input.path, input.type)) && !input.visualReview)) {
+        const local = await buildGuardEvidenceIndexes(requestedInputs, { ...options, preview: true });
+        deferExtraction = local.items.some(item => !["reference", "context", "optional"].includes((item.role || "").trim().toLowerCase())
+            && item.readStatus !== "complete" && !item.coverageGaps.some(gap => gap.startsWith("preview_only:"))
+            && (!item.ok || item.sourceReadStatus !== "complete" || item.coverageGaps.some(gap => gap.startsWith("per_file_budget_"))));
+    }
+    const manifestPath = path.join(guardEvidenceIndexDir(normalizedOptions.preview), `guard_evidence_manifest_${nowStamp()}.json`);
     const coverage: GuardEvidenceCoverage = {
         requestedAssets: requestedInputs.length, completeAssets: 0, partialAssets: 0, unreadAssets: 0,
         sourceChars: 0, includedChars: 0, truncated: false, coverageGaps: [],
     };
     const items: GuardEvidenceIndexItem[] = new Array(requestedInputs.length);
     const blocks: string[] = [];
+    const compact = requestedInputs.some(input => Boolean(input?.visualReview));
     const preambleChars = requestedInputs.length ? coveragePreamble(coverage, manifestPath).length : 0;
     let usedChars = preambleChars;
     const prioritizedInputs = requestedInputs.map((rawInput, index) => {
@@ -1085,12 +1179,15 @@ export async function buildGuardEvidenceIndexes(
             role: typeof rawInput?.role === "string" ? rawInput.role : undefined,
             type: typeof rawInput?.type === "string" ? rawInput.type : undefined,
             range: typeof rawInput?.range === "string" ? rawInput.range : undefined,
+            visualReview: rawInput?.visualReview,
             maxChars: rawInput?.maxChars,
         };
         let estimatedChars = Number.MAX_SAFE_INTEGER;
         if (input.path.trim() && !input.path.includes("\0")) {
             try {
-                estimatedChars = fs.statSync(path.resolve(input.path)).size + input.path.length + (input.label?.length || 0);
+                const estimatedBody = classifyEvidencePath(input.path, input.type) === "image"
+                    ? 900 : fs.statSync(path.resolve(input.path)).size;
+                estimatedChars = estimatedBody + input.path.length + (input.label?.length || 0);
             } catch {
                 estimatedChars = Number.MAX_SAFE_INTEGER;
             }
@@ -1098,6 +1195,7 @@ export async function buildGuardEvidenceIndexes(
         const reference = ["reference", "context", "optional"].includes((input.role || "").trim().toLowerCase());
         return { index, input, estimatedChars, reference };
     }).sort((left, right) => Number(left.reference) - Number(right.reference)
+        || (left.reference && right.reference ? Number(Boolean(right.input.visualReview)) - Number(Boolean(left.input.visualReview)) : 0)
         || left.estimatedChars - right.estimatedChars
         || left.index - right.index);
     for (const { index, input } of prioritizedInputs) {
@@ -1112,18 +1210,19 @@ export async function buildGuardEvidenceIndexes(
         }, index).length;
         let source: GuardEvidenceSourceItem;
         if (!validPath) {
-            source = buildUnreadableItem(input, resolvedPath, kind, "invalid_path: 证据路径无效，未读取源文件");
+            source = buildUnreadableItem(input, resolvedPath, kind, "invalid_path: 证据路径无效，未读取源文件", normalizedOptions.preview);
         } else if (normalizedOptions.indexMode === "off") {
             source = await buildOneIndex(input, normalizedOptions);
-        } else if (Math.min(remainingChars, fileChars) < minimumHeaderChars) {
+        } else if (!normalizedOptions.preview && Math.min(remainingChars, fileChars) < (compact && (input.visualReview || kind === "text" || kind === "csv")
+            ? `### 证据 #${index + 1} · ${input.role || "required"} · complete\n`.length : minimumHeaderChars)) {
             source = buildUnreadableItem(input, resolvedPath, kind, fileChars <= remainingChars
                 ? "per_file_budget_skipped: 单文件预算无法容纳元数据，未读取源文件"
                 : "total_budget_skipped: 总预算无法容纳元数据，未读取源文件");
             source.truncated = true;
         } else {
-            source = await buildOneIndex(input, normalizedOptions);
+            source = await buildOneIndex(input, normalizedOptions, deferExtraction);
         }
-        const { item, block } = fitItem(source, index, Math.min(fileChars, remainingChars), fileChars <= remainingChars);
+        const { item, block } = fitItem(source, index, Math.min(fileChars, remainingChars), fileChars <= remainingChars, compact);
         items[index] = item;
         if (block) {
             item.includedStart = usedChars + (blocks.length ? ITEM_SEPARATOR.length : 0);
@@ -1152,7 +1251,7 @@ export async function buildGuardEvidenceIndexes(
     }
     coverage.includedChars = text.length;
 
-    fs.writeFileSync(manifestPath, JSON.stringify({
+    if (!normalizedOptions.preview) fs.writeFileSync(manifestPath, JSON.stringify({
         version: GUARD_EVIDENCE_INDEX_VERSION,
         createdAt: new Date().toISOString(),
         indexMode: normalizedOptions.indexMode,

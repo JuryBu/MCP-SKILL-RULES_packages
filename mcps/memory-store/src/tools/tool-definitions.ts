@@ -470,8 +470,12 @@ action:
 };
 
 export const StageGuardSchema = z.object({
-    action: z.enum(["start", "check", "status", "cancel"])
-        .describe("操作类型：start=注册守卫, check=执行检查, status=查看状态, cancel=取消。⚠️ 项目有 Plan_x + Task.md 时，Stage 开始前必须 start，完成后必须 check 通过才能标记完成并通知用户"),
+    action: z.enum(["start", "preflight", "check", "status", "cancel"])
+        .describe("start=注册守卫，preflight=可选本地预检附件和送审容量，不计次不调模型；check=正式审核，status=查看，cancel=取消。阶段开始前 start，完成后必须 check 通过才能标记完成。"),
+    reuseTaskId: z.string().min(1).optional()
+        .describe("preflight/check：沿本守卫的可补交任务复用材料清单，只传变化项；重读原件，不复用结论。查询进度请用 taskId。"),
+    visualReview: z.string().trim().min(1).optional()
+        .describe("preflight/check：本地独立读图记录 JSON，适用于本次明确列出的整组图片，单件同名字段优先。不会读取只在报告里提及的图片。"),
     taskFiles: z.array(z.string()).optional()
         .describe("start 时必填：至少一个可读Task.md完整绝对路径；check若提供必须与注册一致"),
     planFiles: z.array(z.string()).optional()
@@ -487,7 +491,7 @@ export const StageGuardSchema = z.object({
     listAll: z.boolean().optional()
         .describe("status 时可选：直接列出全部活跃 Guard，不读取对话"),
     conversationId: z.string().optional()
-        .describe("可选：显式指定要守卫的对话 ID，跨宿主场景建议传入"),
+        .describe("显式指定要守卫的对话 ID；preflight 必填，跨宿主场景建议传入"),
     chain: z.enum(CHAIN_COMPAT_INPUT_VALUES).default(DEFAULT_CHAIN)
         .describe("兼容旧参数：chain=\"windsurf\" 只作为数据链路；chain=\"grok\"/\"agy\" 只作为模型链路"),
     dataChain: dataChainInputSchema("dataChain", "可选：Guard 读取执行记录的链路，支持 antigravity/codex/claude-code/windsurf；agy 与 Grok 只支持 modelChain，未填默认 auto"),
@@ -495,25 +499,26 @@ export const StageGuardSchema = z.object({
     startRound: z.number().optional()
         .describe("start 时可选：起始轮次（默认当前轮次）。可手动设为更早的轮次以覆盖已完成的工作"),
     appealNote: z.string().optional()
-        .describe("check 时可选：AI 申诉说明（附加给 Flash 参考）"),
+        .describe("preflight/check 时可选：AI 申诉说明（附加给审核模型参考）"),
     evidence: z.union([z.string(), z.array(z.string())]).optional()
         .transform(value => Array.isArray(value) ? value.join("\n") : value)
-        .describe("check 时可选：补录证据，支持字符串或字符串数组；数组按换行合并，后台恢复保持相同文本（格式：文件名:行号 内容描述）"),
+        .describe("preflight/check 时可选：补录证据，支持字符串或字符串数组；数组按换行合并，后台恢复保持相同文本（格式：文件名:行号 内容描述）"),
     evidenceFiles: z.array(z.string()).optional()
-        .describe("check 时可选：外部证据文件路径列表。PDF/Word/Excel/EPUB/图片/视频会先生成纯文本证据索引，再进入 Guard 审查"),
+        .describe("preflight/check 时可选：外部证据文件路径列表。PDF/Word/Excel/EPUB/图片/视频会先生成纯文本证据索引，再进入 Guard 审查"),
     evidenceAssets: z.array(z.object({
         path: z.string().describe("外部证据文件绝对路径或相对路径"),
+        visualReview: z.string().trim().min(1).optional().describe("图片可附独立读图报告 JSON 路径，多图可共用。preflight 可生成含图片摘要的填写样例；默认不发送图片。"),
         label: z.string().optional().describe("证据标签，便于 Guard 报告显示"),
         type: z.string().optional().describe("可选类型提示：text/csv/image/pdf/doc/sheet/epub/video/binary；manifest读取version=1的显式证据清单"),
         role: z.string().optional().describe("reference/context/optional为参考，其它角色及省略值均为必需；如report/screenshot/spec/output"),
         range: z.string().optional().describe("可选范围：1-80、first200、last120；JSON原件可用json:/field或json:[\"/request\",\"/result/status\"]精确取原字段，缺字段在本地报告"),
         maxChars: z.number().optional().describe("单项完整序列化字符硬限，包含正文、路径、标签和诊断；不足时报告完整所需及差额"),
     })).optional()
-        .describe("check时可选：结构化外部原件；也会自动加载Task内匹配当前stageId/childScopeId的guard-evidence代码块声明，避免重复拼送材料"),
+        .describe("preflight/check 时可选：结构化外部原件；也会自动加载Task内匹配当前stageId/childScopeId的guard-evidence代码块声明，避免重复拼送材料"),
     evidenceIndexMode: z.enum(["auto", "reuse", "rebuild", "off"]).optional()
         .describe("外部证据索引策略：auto=复用新鲜索引或重建，reuse=只复用缓存，rebuild=强制重建，off=只记录未读取提示"),
     executionEvidenceRole: z.enum(["required", "reference"]).optional()
-        .describe("check 时可选，默认 required；仅有显式必需外部证据时可把对话执行记录设为参考，覆盖缺口仍显示"),
+        .describe("preflight/check 时可选，默认 required；仅有显式必需外部证据时可把对话执行记录设为参考，覆盖缺口仍显示"),
         background: z.boolean().optional()
             .describe("true立即返回taskId；false或未填先同步等待最多45秒，未结束返回同一持久taskId继续查，始终以明确通过结果解除锁"),
     taskId: z.string().optional()
@@ -524,7 +529,7 @@ export const StageGuardSchema = z.object({
 
 export const stageGuardTool = {
     name: "stage_guard",
-    description: "任务完整性自动验证：start 注册守卫 → check 按模型链路独立检查 → status 查看状态 → cancel 取消。" +
+    description: "任务完整性自动验证：start 注册，check 独立检查。材料多可先 preflight 本地核对缺件和预算，补交用 reuseTaskId。status 查看，cancel 取消。" +
         "配合 RULES 强制调用，每个 Stage 完成前必须 check 通过后才能标记完成。",
     inputSchema: StageGuardSchema.shape,
 };

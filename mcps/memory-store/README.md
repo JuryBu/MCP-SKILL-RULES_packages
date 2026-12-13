@@ -1,4 +1,4 @@
-# MCP Memory Store v1.31.1
+# MCP Memory Store v1.32.0
 
 原文各入口统一使用`conversationId`记录调用者、`conversationIds`选择目标。单条`fetch/search/read/recall/export`接受一个目标，旧调用省略目标数组时仍按`conversationId`读取；批量导出显式使用`exportBatch=true`。历史范围先准备所需内容，再把完整构建沿原任务排入后台，已发布引用继续可读。
 
@@ -370,11 +370,13 @@ Antigravity LS 模型默认值：`MEMORY_STORE_LS_MODEL` 未设置时使用 `MOD
 | `conversation_read_original` | 读取和导出对话原文（list/fetch/search/read/export + deep_locate 后台深搜） |
 | `conversation_golden_extract` | 黄金片段提取（对话关键信息 + 记忆去重对比） |
 | `record_manage` | 对话记录管理（update/list/read/search/guide/edit/delete/batch_update/bulk_update/batch_delete/task_status/cancel/recover/audit_ownership/repair_ownership/stale_check） |
-| `stage_guard` | 任务完整性验证（start/check/status/cancel，分段取证 + 四层防御网） |
+| `stage_guard` | 任务完整性验证（start/preflight/check/status/cancel，分段取证 + 四层防御网） |
 | `background_task_status` | 查询任意 task-backed 后台任务状态与进度 |
 | `background_task_cancel` | 取消任意 task-backed 后台任务并传播持久取消状态 |
 
 ### Stage Guard 调用约束
+
+日常直接用 `check`。截图或日志较多时，`preflight` 可在发送前核对附件和容量。出现可补交提示时，只需带 `reuseTaskId` 和变化项，不必重列整包；`taskId` 仍只查进度。图片支持关联独立的逐图观察，见[预检、看图与补交](docs/stage-guard.md#预检看图与补交)。
 
 有Plan/Task的工程在 `start` 时同时传入 `planFiles`、`taskFiles` 的完整绝对路径和具体 `stageId`。工具先核文件可读性和阶段范围，再建立或替换Guard；检查时回显绑定路径，显式传入的目标须与原注册一致。单文件小任务可只传 `taskFiles`，旧注册的身份和恢复记录继续保留。完整示例及预算字段见[单轮Guard审查](docs/stage-guard.md)。
 
@@ -420,9 +422,9 @@ Stage Guard 按绑定的当前阶段及明确适用的全局要求提取Plan/Tas
 Stage Guard 从 v1.13.7 起支持外部证据文件索引：
 
 - `evidenceFiles: string[]`：快速传入证据文件路径。
-- `evidenceAssets: [{ path, label?, type?, role?, range?, maxChars? }]`：带标签、类型、角色、范围和预算的结构化证据输入。
+- `evidenceAssets: [{ path, label?, type?, role?, range?, maxChars?, visualReview? }]`：带标签、类型、角色、范围、预算与独立读图报告路径的结构化证据输入。
 - `evidenceIndexMode="auto|reuse|rebuild|off"`：控制复用、重建或关闭索引。
-- 纯文本/代码/Markdown/日志按字节预算读取，图片默认只生成元信息并明确“未做 OCR/视觉理解”。
+- 纯文本/代码/Markdown/日志按字节预算读取；图片默认不上传且仅生成元信息并明确“未做视觉理解”，传入 `visualReview` 时本地逐图核对原图大小与全文件 SHA-256 后注入独立观察记录。
 - PDF/视频默认优先尝试 Gemini CLI agentic 索引，再尝试 Codex CLI；Word/Excel/EPUB/PDF 可降级到 Python 结构化提取；失败时生成 unreadable stub 而不是让 Guard 崩溃。
 - 所有复杂索引落在 `memory-store/temp/stage-guard-evidence-indexes/`，必须包含 `<<<GUARD_EVIDENCE_INDEX>>>` / `<<<END_GUARD_EVIDENCE_INDEX>>>` 标记；宿主只读取标记区和短诊断，避免大文件或完整 stdout 进入内存。
 

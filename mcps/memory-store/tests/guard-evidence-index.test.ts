@@ -46,7 +46,7 @@ function sourceBlock(item: GuardEvidenceIndexItem, index: number): string {
 
 function assertManifest(result: GuardEvidenceIndexResult, requestedAssets: number, budget: number): void {
     const manifest = JSON.parse(fs.readFileSync(result.manifestPath, "utf-8"));
-    assert.equal(manifest.version, 2);
+    assert.equal(manifest.version, 4);
     assert.deepEqual(manifest.coverage, result.coverage);
     assert.equal(manifest.items.length, requestedAssets);
     assert.equal(result.items.length, requestedAssets);
@@ -69,6 +69,14 @@ function assertManifest(result: GuardEvidenceIndexResult, requestedAssets: numbe
 }
 
 async function main() {
+    for (const extension of ["mjs", "cjs", "mts", "cts"]) {
+        const script = path.join(tmp, "只读脚本." + extension);
+        fs.writeFileSync(script, "throw new Error('script must not execute');\n", "utf8");
+        const moduleResult = await buildGuardEvidenceIndexes([{ path: script }]);
+        assert.equal(moduleResult.items[0].ingestMode, "direct_text");
+        assert.equal(moduleResult.items[0].readStatus, "complete");
+        assert.ok(moduleResult.text.includes("script must not execute"));
+    }
     const largeTextPath = path.join(tmp, "large-report.md");
     const repeated = Array.from({ length: 3000 }, (_, index) => `L${index + 1} npm run test:guard evidence artifact ${index}`).join("\n") + "\nEND_MUST_READ_LARGE";
     fs.writeFileSync(largeTextPath, repeated, "utf-8");

@@ -95,8 +95,12 @@ try {
         }
         $manifest = [IO.File]::ReadAllText((Get-RegularPath (Join-Path $releasePath 'release-manifest.json') $false)) | ConvertFrom-Json
         if ($manifest.nativeSha256 -ne (Get-Digest $exe)) { throw 'Executable differs from the release manifest' }
-        if ([string](& $runtime --version) -ne 'v24.22.3' -or $LASTEXITCODE -ne 0) {
-            throw 'The managed worker must use the validated Node runtime v24.22.3'
+        $runtimeVersion = [string](& $runtime --version)
+        $runtimeOk = ($LASTEXITCODE -eq 0) -and ($runtimeVersion -match '^v(\d+)\.(\d+)\.(\d+)$') -and (
+            ([int]$Matches[1] -eq 24) -and (([int]$Matches[2] -gt 22) -or (([int]$Matches[2] -eq 22) -and ([int]$Matches[3] -ge 3)))
+        )
+        if (-not $runtimeOk) {
+            throw "The managed worker must use a validated Node 24 runtime >= v24.22.3 (got: $runtimeVersion)"
         }
         if ($Action -eq 'Upgrade' -and $before.cwd -eq $releasePath -and $before.command -eq $exe -and $before.nodeCommand -eq $runtime) {
             throw 'Target release and runtime already match the active entry; no file was replaced'

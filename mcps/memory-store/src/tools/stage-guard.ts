@@ -9,6 +9,7 @@ import { touchActivity } from "../lifecycle.js";
 import { findDeclaredGuardPlanFiles, isGuardEvidenceInsufficient, isGuardInfrastructureError, runGuardCheck, validateGuardTargetScope } from "../guard-engine.js";
 import {
     readGuardState, writeGuardState, clearGuardState,
+    taskBodyForGuardRevision,
     insertLockMark, removeLockMark, addCheckResult,
     getGuardLocks, createGuardId, isCurrentGuard, listGuardStates, normalizeChildScopeId,
     type GuardState,
@@ -23,6 +24,7 @@ import {
     cancelBackgroundTask,
     formatBackgroundTask,
     getBackgroundTask,
+    peekGuardCheckTask,
     findActiveBackgroundTaskByPrefix,
     registerBackgroundTaskRecoveryHandler,
     startBackgroundTask,
@@ -37,6 +39,10 @@ import { dataChainInputSchema, modelChainInputSchema } from "./schema-utils.js";
 import type { ResumePayloadValue } from "../background-recovery.js";
 import { DATA_ROOT, writeJsonAtomic } from "../store.js";
 import { resolveGuardEvidenceDeclarations } from "../guard-evidence-declarations.js";
+import { previewGuardEvidence } from "../guard-preflight.js";
+import { guardIndexLimits } from "../guard-evidence-index.js";
+import { readGuardVisualReview } from "../guard-visual-review.js";
+import { guardEvidenceReuseMarker, mergeGuardEvidenceReuse } from "../guard-evidence-reuse.js";
 
 /**
  * Stage Guard — 任务完整性自动验证工具
@@ -88,12 +94,13 @@ async function resolveActiveGuard(params: z.infer<typeof StageGuardSchema>): Pro
 > {
     let conversationId = params.conversationId?.trim() || "";
     let dataChain = resolveDataChain(params);
+    if (params.action === "preflight" && !conversationId) return { error: "预检请填写 conversationId，以便只查本地已注册的守卫。" };
     if (!conversationId) {
         const resolved = await resolveGuardConversationId(params);
         conversationId = resolved.conversationId;
         dataChain = resolved.dataChain;
     } else {
-        conversationId = await resolveGuardIdentity(conversationId, dataChain, params.action === "status" || params.action === "cancel");
+        conversationId = await resolveGuardIdentity(conversationId, dataChain, params.action !== "check");
     }
     if (!conversationId) return { error: "❌ 无法通过当前宿主链路确定要守卫的对话" };
 
@@ -110,7 +117,7 @@ async function resolveActiveGuard(params: z.infer<typeof StageGuardSchema>): Pro
     }
 
     const candidate = candidates[0];
-    const state = readGuardState(candidate.conversationId, candidate.stageId, candidate.childScopeId) || candidate;
+    const state = params.action === "preflight" ? candidate : readGuardState(candidate.conversationId, candidate.stageId, candidate.childScopeId) || candidate;
     return { state, conversationId: state.conversationId, dataChain };
 }
 
@@ -378,6 +385,7 @@ interface StageGuardCheckResumePayloadV1 {
     evidence?: string;
     evidenceFiles?: string[];
     evidenceAssets?: z.infer<typeof StageGuardSchema>["evidenceAssets"];
+    visualReview?: string;
     evidenceIndexMode?: z.infer<typeof StageGuardSchema>["evidenceIndexMode"];
     executionEvidenceRole?: z.infer<typeof StageGuardSchema>["executionEvidenceRole"];
     evidenceRevision?: string;
@@ -386,6 +394,8 @@ interface StageGuardCheckResumePayloadV1 {
 interface StageGuardCheckResumePayloadV2 extends Omit<StageGuardCheckResumePayloadV1, "version"> {
     version: 2;
     guardId: string;
+    taskFiles?: string[];
+    planFiles?: string[];
     childScopeId: string;
     scopeSelectors: string[];
 }
@@ -508,6 +518,8 @@ function buildStageGuardCheckResumePayload(
         stageId: state.stageId || "",
         guardStartedAt: state.startedAt,
         guardId: state.guardId,
+        taskFiles: [...state.taskFiles],
+        planFiles: [...state.planFiles],
         childScopeId: state.childScopeId,
         scopeSelectors: [...state.scopeSelectors],
         chain: params.chain,
@@ -517,6 +529,7 @@ function buildStageGuardCheckResumePayload(
         evidence: params.evidence,
         evidenceFiles: params.evidenceFiles ? [...params.evidenceFiles] : undefined,
         evidenceAssets: params.evidenceAssets ? params.evidenceAssets.map(asset => ({ ...asset })) : undefined,
+        visualReview: params.visualReview,
         evidenceIndexMode: params.evidenceIndexMode,
         executionEvidenceRole: params.executionEvidenceRole || "required",
         evidenceRevision,
@@ -548,6 +561,7 @@ function normalizeEvidenceAssets(
     for (const asset of assets || []) {
         const normalized = {
             path: path.resolve(asset.path.trim()),
+            ...(asset.visualReview ? { visualReview: path.resolve(asset.visualReview) } : {}),
             label: normalizeOptionalText(asset.label),
             type: normalizeOptionalText(asset.type),
             role: normalizeOptionalText(asset.role),
@@ -583,6 +597,7 @@ function makeStageGuardCheckTaskId(
         evidence: normalizeOptionalText(params.evidence),
         evidenceFiles: normalizeEvidenceFiles(params.evidenceFiles),
         evidenceAssets: normalizeEvidenceAssets(params.evidenceAssets),
+        ...(params.visualReview ? { visualReview: path.resolve(params.visualReview) } : {}),
         evidenceIndexMode: params.evidenceIndexMode || "auto",
         executionEvidenceRole: params.executionEvidenceRole || "required",
         evidenceRevision: evidenceRevision || stableJsonHash(guardEvidenceRevision(params, state)),
@@ -591,12 +606,30 @@ function makeStageGuardCheckTaskId(
     return `stage-guard-check-${guardKey}-${stableJsonHash(normalizedInput)}`;
 }
 
-function guardEvidenceRevision(params: z.infer<typeof StageGuardSchema>, state: GuardState): unknown {
-    const declared = resolveGuardEvidenceDeclarations({ taskFiles: state.taskFiles, stageId: state.stageId, childScopeId: state.childScopeId, assets: [
+export function guardEvidenceRevision(params: z.infer<typeof StageGuardSchema>, state: GuardState): unknown {
+    const declared = resolveGuardEvidenceDeclarations({ taskFiles: state.taskFiles, stageId: state.stageId, childScopeId: state.childScopeId, visualReview: params.visualReview, assets: [
         ...(params.evidenceFiles || []).map(filePath => ({ path: filePath })), ...(params.evidenceAssets || []),
     ] });
-    const paths = [...new Set([...state.taskFiles, ...state.planFiles, ...declared.assets.map(asset => asset.path)])].sort();
-    return { declarations: declared.declarations, gaps: declared.gaps, files: paths.map(filePath => {
+    const paths = [...new Set([...state.taskFiles, ...state.planFiles, ...declared.assets.filter(asset => !asset.visualReview).map(asset => asset.path)])].sort();
+    const reviews = declared.assets.flatMap<Record<string, unknown>>(asset => {
+        if (!asset.visualReview) return [];
+        const pair = { image: asset.path, report: asset.visualReview };
+        try {
+            const { sourceSha256, reviewSha256 } = readGuardVisualReview(asset.path, asset.visualReview);
+            return [{ ...pair, sourceSha256, reviewSha256 }];
+        } catch (error) {
+            const statFingerprint = (target: string) => {
+                try {
+                    const st = fs.lstatSync(target);
+                    return { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino };
+                } catch (statErr) {
+                    return { error: (statErr as NodeJS.ErrnoException).code || "unreadable" };
+                }
+            };
+            return [{ ...pair, sourceSha256: null, reviewSha256: null, imageStat: statFingerprint(asset.path), reportStat: statFingerprint(asset.visualReview), error: String(error) }];
+        }
+    });
+    return { declarations: declared.declarations, gaps: declared.gaps, ...(reviews.length ? { reviews } : {}), files: paths.map(filePath => {
         try {
             const stat = fs.statSync(filePath);
             let sha256: string | undefined;
@@ -606,6 +639,10 @@ function guardEvidenceRevision(params: z.infer<typeof StageGuardSchema>, state: 
                     const buffer = Buffer.alloc(stat.size + 1);
                     const count = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
                     if (count !== stat.size) throw new Error("input_revision_changed: file size changed while hashing");
+                    if (state.taskFiles.includes(filePath)) {
+                        const body = taskBodyForGuardRevision(buffer.subarray(0, count).toString("utf8"), filePath, state.guardId);
+                        return { path: filePath, sha256: crypto.createHash("sha256").update(body).digest("hex") };
+                    }
                     sha256 = crypto.createHash("sha256").update(buffer.subarray(0, count)).digest("hex");
                 } finally { fs.closeSync(descriptor); }
             }
@@ -643,6 +680,7 @@ function buildStageGuardCheckParamsFromPayload(payload: StageGuardCheckResumePay
         evidence: payload.evidence,
         evidenceFiles: payload.evidenceFiles ? [...payload.evidenceFiles] : undefined,
         evidenceAssets: payload.evidenceAssets ? payload.evidenceAssets.map(asset => ({ ...asset })) : undefined,
+        visualReview: payload.visualReview,
         evidenceIndexMode: payload.evidenceIndexMode,
         executionEvidenceRole: payload.executionEvidenceRole || "required",
         background: false,
@@ -770,6 +808,9 @@ async function handleCheck(
     taskContext?: Pick<BackgroundTaskContext, "taskId" | "isCancelled" | "isSettled" | "updateProgress">,
     expectedGuard?: GuardState,
 ): Promise<ReturnType<typeof text>> {
+    if (params.taskId && (params.action === "preflight" || params.reuseTaskId)) {
+        return text("taskId 只用来查询原任务。要补材料或预检，请只用 reuseTaskId，不要同时传 taskId。");
+    }
     if (params.taskId) {
         const task = await waitForBackgroundTask(params.taskId, params.waitSeconds || 0);
         return text(formatBackgroundTask(task));
@@ -785,14 +826,44 @@ async function handleCheck(
     if (bindingErrors.length) return text(`❌ 检查目标与原注册冲突，原Guard未变:\n${bindingErrors.map(error => `  - ${error}`).join("\n")}`);
     const targetErrors = validateTargetFiles([...state.taskFiles, ...state.planFiles], false);
     if (targetErrors.length === 0) targetErrors.push(...validateGuardTargetScope(state.taskFiles, state.planFiles, state.stageId, state.scopeSelectors));
-    if (targetErrors.length) return text(`🛡 审查目标不可用，尚未调用模型，原Guard保持:\n${targetErrors.map(error => `  - ${error}`).join("\n")}`);
+    if (targetErrors.length && params.action !== "preflight") return text(`🛡 审查目标不可用，尚未调用模型，原Guard保持:\n${targetErrors.map(error => `  - ${error}`).join("\n")}`);
     if (isBackgroundTaskAborted(taskContext)) {
         return formatAbortedGuardCheckText(taskContext);
     }
-    const checkEvidence = resolveGuardEvidenceDeclarations({ taskFiles: state.taskFiles, stageId: state.stageId, childScopeId: state.childScopeId, assets: [
+    let reuseNotice = "";
+    if (params.reuseTaskId && !taskContext) {
+        const previous = peekGuardCheckTask(params.reuseTaskId);
+        const merged = mergeGuardEvidenceReuse({
+            guard: state, reuseTaskId: params.reuseTaskId, previousTask: previous, updates: params,
+            defaultMaxChars: guardIndexLimits().file,
+            hasPassReceipt: Boolean(previous && fs.existsSync(guardPassReceiptPath(previous.id))),
+        });
+        if (!merged.ok) return text(`未沿用上次材料：${merged.message}（${merged.code}）未发起新审核。`);
+        if (!isStageGuardCheckResumePayload(previous?.resumePayload)) return text("原检查没有完整的材料清单，请用普通 check。");
+        const base = buildStageGuardCheckParamsFromPayload(previous.resumePayload);
+        const sourceChanged = stableJsonHash(guardEvidenceRevision(base, state)) !== merged.previousEvidenceRevision;
+        params = {
+            ...params, reuseTaskId: undefined,
+            evidenceFiles: merged.evidenceFiles, evidenceAssets: merged.evidenceAssets, evidence: merged.evidence,
+            evidenceIndexMode: merged.evidenceIndexMode, executionEvidenceRole: merged.executionEvidenceRole,
+            visualReview: params.visualReview || base.visualReview,
+            modelChain: params.modelChain || base.modelChain,
+        };
+        const changedCount = merged.changes.length + Number(params.visualReview !== base.visualReview);
+        reuseNotice = `沿用上次材料清单，补交 ${changedCount} 项。${sourceChanged
+            ? "原文件已有变化，以本次重新读取的内容为准，不沿用旧结论。" : "仍按原必读范围核实。"}`;
+    }
+    const checkEvidence = resolveGuardEvidenceDeclarations({ taskFiles: state.taskFiles, stageId: state.stageId, childScopeId: state.childScopeId, visualReview: params.visualReview, assets: [
         ...(params.evidenceFiles || []).map(filePath => ({ path: filePath })), ...(params.evidenceAssets || []),
     ] });
-    if (checkEvidence.gaps.length) return text(`🛡 原件声明不完整，尚未调用模型：\n${checkEvidence.gaps.join("\n")}`);
+    if (params.action === "preflight" || checkEvidence.gaps.length) {
+        return text([reuseNotice, await previewGuardEvidence(state, {
+            assets: checkEvidence.assets, gaps: [...targetErrors, ...checkEvidence.gaps.map(gap => "原件声明不完整：" + gap)],
+            model: params.modelChain ? resolveModelChain(params) : state.modelChain || resolveModelChain(params),
+            evidence: params.evidence, appealNote: params.appealNote, evidenceIndexMode: params.evidenceIndexMode,
+            executionEvidenceRole: params.executionEvidenceRole,
+        })].filter(Boolean).join("\n"));
+    }
     const activeCheck = findActiveBackgroundTaskByPrefix(`stage-guard-check-${stableJsonHash({ guardId: state.guardId }).slice(0, 24)}-`);
     if (activeCheck && activeCheck.id !== taskContext?.taskId) {
         const owner = activeCheck.resumePayload as Partial<StageGuardCheckResumePayloadV2> | undefined;
@@ -832,11 +903,12 @@ async function handleCheck(
         });
         if (!decision.useBackground) {
             const settled = await waitForBackgroundTask(task.id, 45);
-            if (settled?.status === "done") return text(settled.result || "🛡 检查已结束，请用原taskId读取完整结果");
-            return text(["🛡 本次检查已保存为同一持久任务，尚未返回通过结论。", `🆔 taskId: ${task.id}`, formatBackgroundTask(settled || task), "继续查询原taskId，不重新创建检查。"].join("\n"));
+            if (settled?.status === "done") return text([reuseNotice, existingTask ? "输入未变，显示同一任务结果，未重复送审。" : "", settled.result || "🛡 检查已结束，请用原taskId读取完整结果"].filter(Boolean).join("\n"));
+            return text([reuseNotice, "🛡 本次检查已保存为同一持久任务，尚未返回通过结论。", `🆔 taskId: ${task.id}`, formatBackgroundTask(settled || task), "继续查询原taskId，不重新创建检查。"].filter(Boolean).join("\n"));
         }
         return text([
             "🚀 Stage Guard 检查已转入后台任务",
+            reuseNotice,
             existingTask ? "♻️ 已复用相同 Guard 与规范化输入的已有后台任务" : "",
             decision.auto ? "（未显式指定 background，已自动转后台；如需同步请传 background=false）" : "",
             `🆔 taskId: ${task.id}`,
@@ -877,6 +949,7 @@ async function handleCheck(
         backgroundTaskId: taskContext?.taskId,
         onCodexDiagnostics: retainDiagnostic,
         evidenceAssets,
+        visualReview: params.visualReview,
         evidenceIndexMode: params.evidenceIndexMode,
         executionEvidenceRole: params.executionEvidenceRole || "required",
         hasInputRevisionChanged: () => stableJsonHash(guardEvidenceRevision(params, state)) !== expectedEvidenceRevision,
@@ -896,6 +969,9 @@ async function handleCheck(
     }
     if (!isCurrentGuard(state)) return text([responseText(staleGuardCheckText()), diagnosticNotice].filter(Boolean).join("\n"));
 
+    if (result.passed && stableJsonHash(guardEvidenceRevision(params, state)) !== expectedEvidenceRevision) {
+        return text("🛡 送审时文件发生变化，这份结论不能用于新版本。尚未解锁，未计失败；请核清变化后再检查。");
+    }
     if (isGuardInfrastructureError(result)) {
         const checkCount = state.checkHistory.length;
         return text([
@@ -912,10 +988,15 @@ async function handleCheck(
 
     if (isGuardEvidenceInsufficient(result)) {
         const checkCount = state.checkHistory.length;
+        const canReuse = !result.safetyStopped && !result.cancelled && !result.infrastructureError && !result.codexDiagnostics?.rejectedCommandCount;
         return text([
             `🛡 Stage Guard 检查: ⚠️ 未完成（证据不足或截断风险，未计入未通过次数）`,
             ``,
             `📊 ${result.summary}`,
+            ...result.missingItems.map((item, index) => `${index + 1}. ${item}`),
+            result.attachmentAdvice,
+            result.coverage?.executionEvidence?.coverageGaps?.some(gap => gap.startsWith("executionRecord:")) && params.executionEvidenceRole !== "reference"
+                ? "若执行聊天只是参考，可提供覆盖必检项的原始回执（role=required），再用 executionEvidenceRole=reference；必须核聊天时请先补齐原文。" : "",
             result.evidenceInsufficientReason ? `📌 类型: ${result.evidenceInsufficientReason}` : "",
             result.reportPath ? `📄 详细报告: ${result.reportPath}` : "",
             result.evidenceIndexManifestPath ? `🧾 外部证据索引: ${result.evidenceIndexManifestPath}` : "",
@@ -924,7 +1005,8 @@ async function handleCheck(
             `🔍 当前已记录的审查未通过次数仍为 ${checkCount} 次。`,
             result.safetyStopped
                 ? `💡 原补读或被拒动作继续停止，保留本次诊断并核对拒绝依据与有效安全边界。`
-                : `💡 根据报告补全本次必需证据范围，保留原检查记录后再核验。`,
+                : "可先用 preflight 看缺件和容量，补齐后直接 check，不用重新 start。",
+            canReuse ? guardEvidenceReuseMarker(taskContext.taskId) : "",
         ].filter(Boolean).join("\n"));
     }
 
@@ -1008,6 +1090,7 @@ async function handleCheck(
     if (result.evidenceIndexManifestPath) {
         lines.push(`🧾 外部证据索引: ${result.evidenceIndexManifestPath}`);
     }
+    if (result.attachmentAdvice) lines.push(result.attachmentAdvice);
     if (diagnosticNotice) lines.push(diagnosticNotice);
 
     if (checkCount >= maxChecks) {
@@ -1139,13 +1222,16 @@ async function handleCancel(params: z.infer<typeof StageGuardSchema>) {
  * 协议层导致服务崩溃。这里补一层兜底，把异常转成结构化错误文本返回，绝不让它冒泡。
  */
 export async function runStageGuard(input: Omit<z.infer<typeof StageGuardSchema>, "evidence"> & { evidence?: z.input<typeof StageGuardSchema>["evidence"] }): Promise<ReturnType<typeof text>> {
-    touchActivity();
+
     try {
+        touchActivity({ skipRecordAutoCheck: input.action === "preflight" });
         const params = { ...input, evidence: StageGuardSchema.shape.evidence.parse(input.evidence),
-            executionEvidenceRole: StageGuardSchema.shape.executionEvidenceRole.parse(input.executionEvidenceRole) || "required" };
+            executionEvidenceRole: StageGuardSchema.shape.executionEvidenceRole.parse(input.executionEvidenceRole)
+                || (input.reuseTaskId ? undefined : "required" as const) };
         switch (params.action) {
             case "start":
                 return await handleStart(params);
+            case "preflight":
             case "check":
                 return await handleCheck(params);
             case "status":

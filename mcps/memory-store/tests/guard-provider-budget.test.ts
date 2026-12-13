@@ -59,6 +59,15 @@ const mixedPriority = renderGuardPromptForProvider({
 }, "codex");
 assert.ok(mixedPriority.prompt.includes(requiredSmall));
 assert.deepEqual(mixedPriority.budget.requiredGaps, []);
+const smallReview = "BOUND_VISUAL_FINDINGS".repeat(50);
+const extraLog = "LARGE_REFERENCE_LOG".repeat(7000);
+const retained = renderGuardPromptForProvider({
+    ...priorityInput, evidenceIndexText: [requiredSmall, smallReview, extraLog].join("\n\n---\n\n"),
+    requiredExternalBlocks: [requiredSmall], referenceExternalBlocks: [smallReview, extraLog],
+}, "codex");
+assert.ok(retained.prompt.includes(requiredSmall) && retained.prompt.includes(smallReview));
+assert.ok(!retained.prompt.includes(extraLog));
+assert.deepEqual(retained.budget.requiredGaps, []);
 
 const previousAgyBudget = process.env.MEMORY_STORE_GUARD_AGY_PROMPT_BUDGET;
 const previousGrokBudget = process.env.MEMORY_STORE_GUARD_GROK_PROMPT_BUDGET;

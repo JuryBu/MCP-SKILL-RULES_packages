@@ -4,7 +4,7 @@ import { GUIDE_TEXT } from "../src/guide-text.ts";
 
 const section = GUIDE_TEXT.split("### stage_guard")[1]?.split("\n### ")[0] || "";
 assert.ok(section, "the actual guide resource includes the Guard section");
-for (const term of ["完整绝对路径", "stageId", "scopeSelectors", "maxChars", "budget", "executionEvidenceRole", "reference/context/optional", "必需原件", "includedStart/includedEnd"]) {
+for (const term of ["完整绝对路径", "stageId", "scopeSelectors", "maxChars", "budget", "executionEvidenceRole", "reference/context/optional", "必需原件", "includedStart/includedEnd", "preflight", "visualReview", "reuseTaskId"]) {
     assert.ok(section.includes(term), `Guard guide explains ${term}`);
 }
 assert.ok(!section.includes("执行记录是 ground truth"), "reference execution is not forced to prove required originals");

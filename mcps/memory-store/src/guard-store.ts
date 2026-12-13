@@ -344,6 +344,18 @@ function buildLockBlock(state: GuardState, taskFile: string): string {
     return `${LOCK_BEGIN_PREFIX}${safeLockJson(state, taskFile)} -->\n<!-- ${label} -->\n${LOCK_END}`;
 }
 
+export function taskBodyForGuardRevision(content: string, file: string, currentGuardId: string): string {
+    return content.replace(LOCK_BLOCK_PATTERN, (block: string, raw: string) => {
+        try {
+            const lock = JSON.parse(raw) as GuardState & { taskFile?: string };
+            if (!lock.guardId || lock.guardId === currentGuardId || lock.taskFile !== file) return block;
+            return block.trimEnd() === buildLockBlock(lock, file) ? "" : block;
+        } catch {
+            return block;
+        }
+    }).replace(/^\s*\n/u, "").replace(/(<!-- STAGE_GUARD_LOCK_END -->)(?:\r?\n){2,}/gu, "$1\n\n");
+}
+
 function parseGuardLocks(content: string): GuardFileLock[] {
     const locks: GuardFileLock[] = [];
     LOCK_BLOCK_PATTERN.lastIndex = 0;

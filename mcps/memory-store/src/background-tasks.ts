@@ -1806,6 +1806,12 @@ function quarantineRecordSchedulerProjection(taskId: string): string | undefined
     return quarantinedPath;
 }
 
+export function peekGuardCheckTask(taskId: string): BackgroundTask | null {
+    if (!isValidBackgroundTaskId(taskId) || !taskId.startsWith("stage-guard-check-")) return null;
+    const task = readPersistedTaskUnchecked(taskId);
+    return task?.kind === "stage-guard-check" && validateRecoverableTask(task).ok ? task : null;
+}
+
 export function getBackgroundTask(taskId: string): BackgroundTask | null {
     if (!isValidBackgroundTaskId(taskId)) return null;
     cleanupExpiredTasksFromMemory();
