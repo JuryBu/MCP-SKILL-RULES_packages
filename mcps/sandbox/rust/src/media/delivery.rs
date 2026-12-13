@@ -51,6 +51,13 @@ impl Preview {
         let kind = if self.kind == "audio" { "音频" } else { "画面" };
         let time = if self.start == self.end {
             format!("{:.3}s", self.start)
+        } else if self.kind == "audio" {
+            let dur = self.end - self.start;
+            if dur < 0.01 {
+                format!("{:.3}–{:.3}s（共 {:.3}s）", self.start, self.end, dur)
+            } else {
+                format!("{:.3}–{:.3}s（共 {:.2}s）", self.start, self.end, dur)
+            }
         } else {
             format!("{:.3}–{:.3}s", self.start, self.end)
         };
@@ -116,6 +123,56 @@ impl Media {
         let payload = self.groups.iter().flatten().map(|item| item.data.len() + 1024).sum::<usize>();
         limit.saturating_sub(payload.min(limit * 3 / 4))
     }
+
+    pub fn has_attachment(&self) -> bool {
+        !self.groups.is_empty() || !self.warnings.is_empty()
+    }
+
+    /// 精确计算 `attach()` 在最坏情况下追加的最小必备开销（warnings/omitted 摘要两份 + 元数据键 + 护栏），
+    /// 确保无论媒体块是否被省略，附加提示都绝不冲破 `hard_limit - 512` 触发 `compact()` 抹毁正文。
+    pub fn min_attach_overhead_bytes(&self) -> usize {
+        if !self.has_attachment() {
+            return 0;
+        }
+        let mut labels: Vec<String> = self.warnings.iter().take(3).cloned().collect();
+        if !self.groups.is_empty() {
+            labels.push("受响应字节或数量限制，未返回 12 个媒体块。请缩短时间、减少帧数或分开读取。".into());
+        }
+        let note = format!("\n\n媒体：{}", labels.join("\n"));
+        let note_encoded = serde_json::to_string(&note).map(|s| s.len()).unwrap_or(note.len());
+        // note 追加到 content[0].text 与 structuredContent.text 共 2 份 + media/mediaComplete 键 + 768B 护栏（覆盖 512B compact 阈值）
+        note_encoded.saturating_mul(2).saturating_add(960)
+    }
+
+    /// 精确计算 `attach()` 保留全部媒体组与提示所需的总预算（与 `attach()` 内 `size` 同口径，含 2048B 留白），
+    /// 供 `mcp.rs` 决定是否主动降单份转移以保住完整正文与全部媒体块。
+    pub fn estimated_wire_bytes(&self) -> usize {
+        if !self.has_attachment() {
+            return 0;
+        }
+        let mut total = self.min_attach_overhead_bytes();
+        let mut content_idx = 1usize;
+        for group in &self.groups {
+            for item in group {
+                let mut info = json!(item);
+                if item.end > item.start {
+                    let dur = ((item.end - item.start) * 1000.0).round() / 1000.0;
+                    info["durationSeconds"] = json!(dur);
+                }
+                info["contentIndex"] = json!(content_idx);
+                content_idx += 1;
+                let line = item.summary();
+                let block = json!({"type": item.kind, "mimeType": item.mime_type, "data": item.data});
+                let item_cost = cost(&info)
+                    .saturating_add(cost(&block))
+                    .saturating_add(cost(&json!(&line)).saturating_mul(2))
+                    .saturating_add(24);
+                total = total.saturating_add(item_cost);
+            }
+        }
+        // 与 attach() 中 remaining = hard_limit.saturating_sub(cost(&base) + 2048) 对齐留足 2048B
+        total.saturating_add(2048)
+    }
 }
 
 fn cost(value: &Value) -> usize {
@@ -140,6 +197,10 @@ pub fn attach(mut base: Value, media: Media, hard_limit: usize) -> Value {
         let mut size = 0usize;
         for item in group {
             let mut info = json!(&item);
+            if item.end > item.start {
+                let dur = ((item.end - item.start) * 1000.0).round() / 1000.0;
+                info["durationSeconds"] = json!(dur);
+            }
             info["contentIndex"] = json!(content.len() + blocks.len());
             let line = item.summary();
             let block = json!({"type":item.kind,"mimeType":item.mime_type,"data":item.data});
@@ -201,11 +262,15 @@ fn compact(mut base: Value, limit: usize) -> Value {
     }
     if cost(&base) > limit.saturating_sub(512) {
         let status = &base["structuredContent"];
+        let may_have_started = status
+            .get("mayHaveStarted")
+            .cloned()
+            .unwrap_or_else(|| status["commandStarted"].clone());
         return json!({
             "content": [{"type":"text","text":message}],
             "structuredContent": {
                 "ok":status["ok"], "exitCode":status["exitCode"],
-                "mayHaveStarted":status["mayHaveStarted"], "commandStarted":status["commandStarted"],
+                "mayHaveStarted":may_have_started, "commandStarted":status["commandStarted"],
                 "tasks":status["tasks"], "media":[], "mediaComplete":false, "textTruncated":true,
                 "text":message, "artifactId":status["artifact"]["artifactId"],
                 "errorType":status["errorType"], "error": {"code":"response_too_large","message":message,"retryable":false}
@@ -232,5 +297,59 @@ pub fn extend_catalog(tools: &mut [Value], guide: &mut Value) {
         let updated = text.replacen("v2.0.0", &version, 1);
         let (title, section) = updated.split_once('\n').unwrap_or((&updated, ""));
         guide["contents"][0]["text"] = json!(format!("{title}\n{}\n{section}", include_str!("guide.md")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_wav_b64() -> String {
+        let mut wav = Vec::with_capacity(48);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 4]);
+        base64::engine::general_purpose::STANDARD.encode(&wav)
+    }
+
+    #[test]
+    fn short_audio_summary_and_structured_media_expose_exact_duration() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let line = serde_json::to_vec(&vec![json!({
+            "type": "audio",
+            "mimeType": "audio/wav",
+            "data": minimal_wav_b64(),
+            "origin": root.join("clip.wav"),
+            "start": 0.65,
+            "end": 1.35,
+            "truncated": false,
+            "source": "clip.wav"
+        })])
+        .unwrap();
+        let media = Media::parse(&line, root);
+        let base = json!({
+            "content": [{ "type": "text", "text": "✅ 成功 | 执行 12ms" }],
+            "structuredContent": { "ok": true, "exitCode": 0, "text": "✅ 成功 | 执行 12ms" }
+        });
+        let res = attach(base, media, 1024 * 1024);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("0.650–1.350s（共 0.70s）"),
+            "missing duration in text: {text}"
+        );
+        let sc_text = res["structuredContent"]["text"].as_str().unwrap();
+        assert!(sc_text.contains("0.650–1.350s（共 0.70s）"));
+        assert_eq!(res["structuredContent"]["media"][0]["durationSeconds"], json!(0.7));
+        assert_eq!(res["structuredContent"]["mediaComplete"], json!(true));
     }
 }

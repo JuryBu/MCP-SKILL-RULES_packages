@@ -485,25 +485,34 @@ pub async fn handle(
         structured_tasks.push(task_json);
     }
 
-    let mut sc = json!({
-        "ok": all_ok,
-        "total": results.len(),
-        "succeeded": succeeded,
-        "failed": failed,
-        "durationMs": total_duration_ms,
-        "parallel": parallel,
-        "maxParallel": effective_max_parallel,
-        "maxTotalMemoryMB": max_total_memory_mb,
-        "perTaskInlineBudgetBytes": per_task_inline_budget,
-        "tasks": structured_tasks,
-    });
-    if !all_ok {
-        sc["error"] = json!({
-            "code": "batch_partial_or_all_failed",
-            "message": format!("批量任务有 {failed}/{} 项未成功，请核对逐项状态", results.len()),
-            "retryable": false,
-        });
-    }
+    let sc = if all_ok {
+        json!({
+            "ok": true,
+            "total": results.len(),
+            "succeeded": succeeded,
+            "failed": failed,
+            "durationMs": total_duration_ms,
+            "tasks": structured_tasks,
+        })
+    } else {
+        json!({
+            "ok": false,
+            "total": results.len(),
+            "succeeded": succeeded,
+            "failed": failed,
+            "durationMs": total_duration_ms,
+            "parallel": parallel,
+            "maxParallel": effective_max_parallel,
+            "maxTotalMemoryMB": max_total_memory_mb,
+            "perTaskInlineBudgetBytes": per_task_inline_budget,
+            "tasks": structured_tasks,
+            "error": {
+                "code": "batch_partial_or_all_failed",
+                "message": format!("批量任务有 {failed}/{} 项未成功，请核对逐项状态", results.len()),
+                "retryable": false,
+            },
+        })
+    };
 
     let mut media = crate::media::Media::default();
     for (index, result) in results {

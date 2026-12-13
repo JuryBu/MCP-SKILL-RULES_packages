@@ -1,6 +1,6 @@
 [package]
 name = "sandbox-mcp"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 description = "Lightweight native Rust MCP Sandbox server with Win32 Job Object control and on-demand cold AI bridge"
 

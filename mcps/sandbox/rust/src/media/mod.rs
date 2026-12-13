@@ -2,7 +2,7 @@ mod capture;
 mod delivery;
 mod render;
 
-pub use capture::Capture;
+pub use capture::{is_active_media_dir, Capture};
 pub use delivery::{Media, attach, extend_catalog};
 
 use std::fs::OpenOptions;
@@ -19,10 +19,29 @@ pub fn requested(code: Option<&str>, command: Option<&str>) -> bool {
     matches!(head, "# sandbox:media" | "// sandbox:media" | "rem sandbox:media")
 }
 
+pub(super) fn is_forbidden_windows_path(input: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    if let Some(rest) = input.strip_prefix(r"\\?\") {
+        // 仅放行标准本地盘符扩展长路径 \\?\C:\...（禁止 \\?\UNC\、\\?\Volume{...}、\\?\GLOBALROOT 等）
+        let bytes = rest.as_bytes();
+        let valid_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+            && !rest.contains('/');
+        return !valid_drive;
+    }
+    input.starts_with(['\\', '/'])
+}
+
 fn source_path(root: &Path, input: &str) -> Result<PathBuf, String> {
     let path = Path::new(input);
-    if input.is_empty() || input.starts_with(['\\', '/']) && cfg!(windows)
-        || input.contains("://") || input.chars().any(char::is_control)
+    if input.is_empty()
+        || is_forbidden_windows_path(input)
+        || input.contains("://")
+        || input.chars().any(char::is_control)
         || path.components().any(|component| matches!(component, Component::Normal(name) if name.to_string_lossy().contains(':')))
     {
         return Err("请指定工作目录内的本地普通媒体文件，不支持网址、网络共享或设备。".into());
@@ -123,5 +142,32 @@ mod tests {
         assert!(source_path(root, r"\\server\example\test.wav").is_err());
         assert!(source_path(root, "Cargo.toml:stream").is_err());
         assert!(source_path(root, &root.join("..").join("README.md").to_string_lossy()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn allows_local_extended_drive_path_and_blocks_unc_or_device() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let canonical_cargo = root.join("Cargo.toml").canonicalize().unwrap();
+        let extended = canonical_cargo.to_string_lossy().into_owned();
+        assert!(extended.starts_with(r"\\?\"));
+        assert!(!is_forbidden_windows_path(&extended));
+        assert_eq!(source_path(root, &extended).unwrap(), canonical_cargo);
+
+        for forbidden in [
+            r"\\server\share\a.wav",
+            r"\\?\UNC\server\share\a.wav",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a.wav",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\a.wav",
+            r"\\.\pipe\test",
+            r"\\?\C:relative.wav",
+            r"\\?\C:/mixed.wav",
+            r"\root-relative.wav",
+        ] {
+            assert!(is_forbidden_windows_path(forbidden), "should reject {forbidden}");
+            assert!(source_path(root, forbidden).is_err(), "source_path should reject {forbidden}");
+        }
+        let ads_extended = format!("{extended}:hidden");
+        assert!(source_path(root, &ads_extended).is_err());
     }
 }

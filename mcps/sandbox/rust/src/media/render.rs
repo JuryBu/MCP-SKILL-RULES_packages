@@ -339,29 +339,58 @@ aformat=sample_fmts=s16:channel_layouts=mono,asetnsamples=n=1024:p=0",
     }
     let pts = first_pts(&capture.log, AUDIO_TIME_BASE, AUDIO_RATE as f64)
         .ok_or("无法确认声音片段的时间")?;
-    let skip = (((window.start - pts) * AUDIO_RATE as f64 - 1e-6).ceil() as usize)
-        .min(capture.bytes.len() / 2);
-    let start = pts + skip as f64 * SAMPLE_SECONDS;
-    let count = ((window.end - start) * AUDIO_RATE as f64 + 1e-6).floor() as usize;
-    let count = count
-        .min(AUDIO_RATE * 10)
-        .min(capture.bytes.len() / 2 - skip);
-    if count == 0 {
+    let Some(slice) = compute_audio_slice(pts, window, capture.bytes.len() / 2) else {
         return Ok(None);
+    };
+    let wav = pcm_wav(&capture.bytes[slice.skip * 2..(slice.skip + slice.count) * 2]);
+    Ok(Some(part(
+        "audio",
+        "audio/wav",
+        &wav,
+        slice.start,
+        slice.end,
+        slice.truncated,
+    )))
+}
+
+#[derive(Debug, PartialEq)]
+struct AudioSlice {
+    skip: usize,
+    count: usize,
+    start: f64,
+    end: f64,
+    truncated: bool,
+}
+
+fn compute_audio_slice(pts: f64, window: Window, total_samples: usize) -> Option<AudioSlice> {
+    if !pts.is_finite() || total_samples == 0 {
+        return None;
+    }
+    let target_start = window.start.max(0.0);
+    let raw_skip = ((target_start - pts) * AUDIO_RATE as f64 - 1e-6).max(0.0).ceil() as usize;
+    let skip = raw_skip.min(total_samples);
+    let start = (pts + skip as f64 * SAMPLE_SECONDS).max(0.0);
+    if start >= window.end {
+        return None;
+    }
+    let count = ((window.end - start) * AUDIO_RATE as f64 + 1e-6)
+        .max(0.0)
+        .floor() as usize;
+    let count = count.min(AUDIO_RATE * 10).min(total_samples - skip);
+    if count == 0 {
+        return None;
     }
     let end = start + count as f64 * SAMPLE_SECONDS;
     let truncated = window.truncated
         || start - window.start > SAMPLE_SECONDS
         || window.end - end > SAMPLE_SECONDS;
-    let wav = pcm_wav(&capture.bytes[skip * 2..(skip + count) * 2]);
-    Ok(Some(part(
-        "audio",
-        "audio/wav",
-        &wav,
+    Some(AudioSlice {
+        skip,
+        count,
         start,
         end,
         truncated,
-    )))
+    })
 }
 
 fn pcm_wav(pcm: &[u8]) -> Vec<u8> {
@@ -517,5 +546,26 @@ mod tests {
             ),
             Some(0.523193)
         );
+    }
+
+    #[test]
+    fn audio_slice_clamps_slightly_negative_pts_safely() {
+        let win = Window::new(0.0, Some(0.5), Some(2.0)).unwrap();
+        // 微负浮点首帧 PTS：原逻辑会产出 start=-1e-11 导致 Preview::valid() 拒绝整段音频
+        let tiny_neg = compute_audio_slice(-1e-11, win, AUDIO_RATE).unwrap();
+        assert!(tiny_neg.start >= 0.0);
+        assert_eq!(tiny_neg.skip, 0);
+        assert_eq!(tiny_neg.count, AUDIO_RATE / 2);
+        assert!(!tiny_neg.truncated);
+
+        // AAC/MP3 编码前导延迟（-0.023s）：应精确跳过负区间并从 >=0.0 开始
+        let preroll = compute_audio_slice(-0.023, win, AUDIO_RATE).unwrap();
+        assert!(preroll.start >= 0.0 && preroll.start <= SAMPLE_SECONDS);
+        assert_eq!(preroll.skip, 368);
+        assert_eq!(preroll.count, AUDIO_RATE / 2);
+        assert!(!preroll.truncated);
+
+        // PTS 晚于窗口终点时返回 None
+        assert!(compute_audio_slice(0.6, win, AUDIO_RATE).is_none());
     }
 }

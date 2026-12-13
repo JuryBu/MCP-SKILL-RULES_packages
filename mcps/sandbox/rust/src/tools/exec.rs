@@ -198,9 +198,43 @@ impl ExecOutcome {
             .map(|v| v.round() as u64)
     }
 
+    fn is_clean_inline_success(&self) -> bool {
+        self.ok
+            && self.exit_code == Some(0)
+            && !self.timed_out
+            && !self.memory_limit_hit
+            && !self.cancelled
+            && !self.killed
+            && self.kill_reason.is_none()
+            && self.command_started
+            && self.error_type.is_none()
+            && self.admission_decision.is_none()
+            && self.retry_after_ms.is_none()
+            && self.delivery.as_ref().is_some_and(|d| {
+                d.mode == DeliveryMode::Inline
+                    && d.complete
+                    && d.artifact.is_none()
+                    && d.reasons.is_empty()
+            })
+    }
+
     pub fn to_structured_json(&self) -> Value {
         if let Some(ref sc) = self.admission_structured {
             return sc.clone();
+        }
+        if self.is_clean_inline_success() {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".to_string(), json!(true));
+            obj.insert("exitCode".to_string(), json!(0));
+            obj.insert("commandStarted".to_string(), json!(true));
+            obj.insert("durationMs".to_string(), json!(self.duration_ms));
+            if let Some(mb) = self.peak_memory_rounded() {
+                obj.insert("peakMemoryMB".to_string(), json!(mb));
+            }
+            if self.queue_wait_ms > 0 {
+                obj.insert("queueWaitMs".to_string(), json!(self.queue_wait_ms));
+            }
+            return Value::Object(obj);
         }
         let delivery_json = self.delivery.as_ref().map(|d| {
             json!({
@@ -1790,4 +1824,114 @@ pub(crate) fn format_admission_error(
     });
 
     (lines.join("\n"), structured)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::{ChannelStats, DeliveredOutput, DeliveryMode};
+
+    fn dummy_stats(raw: usize) -> ChannelStats {
+        ChannelStats {
+            raw_bytes: raw,
+            lines: if raw > 0 { 1 } else { 0 },
+            estimated_tokens: if raw > 0 { 1 } else { 0 },
+            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        }
+    }
+
+    fn base_delivery(mode: DeliveryMode, complete: bool) -> DeliveredOutput {
+        DeliveredOutput {
+            requested_mode: DeliveryMode::Auto,
+            mode,
+            complete,
+            stdout_text: "OK".to_string(),
+            stderr_text: String::new(),
+            stdout_stats: dummy_stats(2),
+            stderr_stats: dummy_stats(0),
+            combined_raw_bytes: 2,
+            combined_lines: 1,
+            combined_estimated_tokens: 1,
+            reasons: Vec::new(),
+            artifact: None,
+        }
+    }
+
+    #[test]
+    fn clean_inline_success_emits_compact_structured_content() {
+        let outcome = ExecOutcome {
+            media: Default::default(),
+            ok: true,
+            exit_code: Some(0),
+            timed_out: false,
+            memory_limit_hit: false,
+            cancelled: false,
+            killed: false,
+            kill_reason: None,
+            peak_memory_mb: Some(27.4),
+            command_started: true,
+            may_have_started: true,
+            duration_ms: 142,
+            queue_wait_ms: 0,
+            error_type: None,
+            error_message: None,
+            retry_after_ms: None,
+            admission_decision: None,
+            admission_diagnostic: None,
+            admission_structured: None,
+            delivery: Some(base_delivery(DeliveryMode::Inline, true)),
+        };
+        let sc = outcome.to_structured_json();
+        assert_eq!(sc["ok"], json!(true));
+        assert_eq!(sc["exitCode"], json!(0));
+        assert_eq!(sc["commandStarted"], json!(true));
+        assert_eq!(sc["durationMs"], json!(142));
+        assert_eq!(sc["peakMemoryMB"], json!(27));
+        assert!(sc.get("delivery").is_none());
+        assert!(sc.get("artifact").is_none());
+        assert!(sc.get("timedOut").is_none());
+        assert!(sc.get("errorType").is_none());
+        assert!(sc.get("queueWaitMs").is_none());
+    }
+
+    #[test]
+    fn failed_or_non_inline_outcome_preserves_full_diagnostic_fields() {
+        let failed = ExecOutcome {
+            media: Default::default(),
+            ok: false,
+            exit_code: Some(7),
+            timed_out: false,
+            memory_limit_hit: false,
+            cancelled: false,
+            killed: false,
+            kill_reason: None,
+            peak_memory_mb: Some(15.0),
+            command_started: true,
+            may_have_started: true,
+            duration_ms: 88,
+            queue_wait_ms: 0,
+            error_type: None,
+            error_message: None,
+            retry_after_ms: None,
+            admission_decision: None,
+            admission_diagnostic: None,
+            admission_structured: None,
+            delivery: Some(base_delivery(DeliveryMode::Inline, true)),
+        };
+        let sc_fail = failed.to_structured_json();
+        assert_eq!(sc_fail["ok"], json!(false));
+        assert_eq!(sc_fail["exitCode"], json!(7));
+        assert!(sc_fail.get("delivery").is_some());
+        assert_eq!(sc_fail["error"]["code"], json!("non_zero_exit"));
+
+        let file_delivered = ExecOutcome {
+            ok: true,
+            exit_code: Some(0),
+            delivery: Some(base_delivery(DeliveryMode::File, true)),
+            ..failed
+        };
+        let sc_file = file_delivered.to_structured_json();
+        assert_eq!(sc_file["ok"], json!(true));
+        assert_eq!(sc_file["delivery"]["mode"], json!("file"));
+    }
 }

@@ -157,6 +157,10 @@ impl ToolCallOutput {
     }
 
     pub fn into_mcp_result_with_limit(self, hard_response_bytes: usize) -> Value {
+        let hard_limit = hard_response_bytes.max(64 * 1024);
+        let has_media_attach = self.media.has_attachment();
+        let media_wire_bytes = self.media.estimated_wire_bytes();
+        let media_min_overhead = self.media.min_attach_overhead_bytes();
         let mut content_text = self.text;
         let structured = match self.structured {
             Some(Value::Object(mut map))
@@ -173,7 +177,6 @@ impl ToolCallOutput {
                         .is_some_and(|s| !s.is_empty());
 
                 if !has_existing_text && !has_existing_preview {
-                    let hard_limit = hard_response_bytes.max(64 * 1024);
                     let serialized_text_bytes = serde_json::to_string(&content_text)
                         .map(|s| s.len())
                         .unwrap_or(content_text.len());
@@ -191,18 +194,32 @@ impl ToolCallOutput {
                         .saturating_add(transfer_notice_bytes)
                         .saturating_add(serialized_metadata_bytes)
                         .saturating_add(JSON_RPC_ENVELOPE_OVERHEAD_BYTES);
+                    // 携带媒体或媒体警告时按 attach() 同口径预留预算：
+                    // 1. 双份正文会挤占全部媒体块或警告空间时，主动降单份转移；
+                    // 2. 单份转移亦须扣除最小附带警告开销与 compact 护栏，避免 attach() 触发 compact() 抹毁完整正文。
+                    let mirror_limit = if has_media_attach {
+                        hard_limit.saturating_sub(media_wire_bytes)
+                    } else {
+                        hard_limit
+                    };
+                    let single_copy_limit = if has_media_attach {
+                        hard_limit.saturating_sub(media_min_overhead)
+                    } else {
+                        hard_limit
+                    };
 
                     if serialized_text_bytes <= STRUCTURED_TEXT_MIRROR_BYTE_LIMIT
-                        && mirrored_response_bytes <= hard_limit
+                        && mirrored_response_bytes <= mirror_limit
                     {
                         map.insert("text".to_string(), Value::String(content_text.clone()));
-                    } else if single_copy_response_bytes <= hard_limit {
+                    } else if single_copy_response_bytes <= single_copy_limit {
                         map.insert("text".to_string(), Value::String(content_text));
                         content_text = STRUCTURED_TEXT_TRANSFER_NOTICE.to_string();
                     } else {
                         let base_bytes = serialized_text_bytes
                             .saturating_add(serialized_metadata_bytes)
-                            .saturating_add(JSON_RPC_ENVELOPE_OVERHEAD_BYTES);
+                            .saturating_add(JSON_RPC_ENVELOPE_OVERHEAD_BYTES)
+                            .saturating_add(media_min_overhead);
                         let preview_byte_budget = hard_limit
                             .saturating_sub(base_bytes)
                             .min(PREVIEW_EDGE_CHARS * 2 + 256);
@@ -224,7 +241,7 @@ impl ToolCallOutput {
         if let Some(sc) = structured {
             obj["structuredContent"] = sc;
         }
-        crate::media::attach(obj, self.media, hard_response_bytes)
+        crate::media::attach(obj, self.media, hard_limit)
     }
 }
 
@@ -508,5 +525,98 @@ mod tests {
         let sc_text = err["structuredContent"]["text"].as_str().unwrap_or("");
         assert!(sc_text.contains("缺少命令参数"));
         assert!(sc_text.contains("请提供 code 或 command"));
+    }
+
+    #[test]
+    fn media_with_long_text_transfers_single_copy_to_preserve_media_budget() {
+        use base64::Engine;
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(vec![0u8; 18_000]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let origin = root.join("sample.png");
+        let line = serde_json::to_vec(&vec![json!({
+            "type": "image",
+            "mimeType": "image/png",
+            "data": b64,
+            "origin": origin,
+            "start": 0.0,
+            "end": 0.0,
+            "truncated": false,
+            "source": "sample.png"
+        })])
+        .unwrap();
+        let media = crate::media::Media::parse(&line, root);
+        // 正文 24 KiB + 图片 base64 ~24 KiB，在 64 KiB 硬限下：
+        // 若双份镜像正文将占 ~48 KiB 挤掉图片；单份转移后正文 ~24 KiB + 图片 ~24 KiB 可全部保全
+        let text = "X".repeat(24 * 1024);
+        let out = ToolCallOutput::ok(text.clone(), Some(json!({ "ok": true, "exitCode": 0 })))
+            .with_media(media);
+        let res = out.into_mcp_result_with_limit(64 * 1024);
+        assert_eq!(res["structuredContent"]["mediaComplete"], json!(true));
+        assert_eq!(res["content"].as_array().unwrap().len(), 2);
+        assert_eq!(res["content"][1]["type"], json!("image"));
+        let content0 = res["content"][0]["text"].as_str().unwrap();
+        assert!(content0.starts_with(STRUCTURED_TEXT_TRANSFER_NOTICE));
+        let sc_text = res["structuredContent"]["text"].as_str().unwrap();
+        assert!(sc_text.starts_with(&text));
+        assert!(sc_text.contains("媒体：画面 sample.png"));
+    }
+
+    #[test]
+    fn media_warnings_with_critical_text_never_trigger_compact_wiping_output() {
+        let media = crate::media::Media::rejected(
+            "本次启用了媒体，但没有收到片段。请检查 emit 调用与命令结果。",
+        );
+        let text = format!("HEAD_KEEP_{}_TAIL_KEEP", "W".repeat(32_300));
+        let out = ToolCallOutput::ok(text.clone(), Some(json!({ "ok": true, "exitCode": 0 })))
+            .with_media(media);
+        let res = out.into_mcp_result_with_limit(65_536);
+        let sc_text = res["structuredContent"]["text"].as_str().unwrap();
+        assert!(sc_text.contains("HEAD_KEEP_") && sc_text.contains("_TAIL_KEEP"));
+        assert!(sc_text.contains("没有收到片段"));
+        assert!(res["structuredContent"].get("textTruncated").is_none());
+        assert!(serde_json::to_vec(&res).unwrap().len() <= 65_536);
+    }
+
+    #[test]
+    fn four_long_cjk_images_with_critical_text_preserve_all_four_blocks() {
+        use base64::Engine;
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(vec![0u8; 4_200]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let long_name = format!("{}.png", "中文长文件名样本".repeat(12));
+        let origin = root.join(&long_name);
+        let mut raw = Vec::new();
+        for _ in 0..4 {
+            let line = serde_json::to_vec(&vec![json!({
+                "type": "image",
+                "mimeType": "image/png",
+                "data": b64,
+                "origin": origin,
+                "start": 0.0,
+                "end": 0.0,
+                "truncated": false,
+                "source": long_name
+            })])
+            .unwrap();
+            raw.extend_from_slice(&line);
+            raw.push(b'\n');
+        }
+        let media = crate::media::Media::parse(&raw, root);
+        let text = "C".repeat(18_300);
+        let out = ToolCallOutput::ok(text.clone(), Some(json!({ "ok": true, "exitCode": 0 })))
+            .with_media(media);
+        let res = out.into_mcp_result_with_limit(65_536);
+        assert_eq!(res["structuredContent"]["mediaComplete"], json!(true));
+        let imgs = res["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "image")
+            .count();
+        assert_eq!(imgs, 4, "all 4 long-CJK images must be preserved");
+        assert!(serde_json::to_vec(&res).unwrap().len() <= 65_536);
     }
 }
