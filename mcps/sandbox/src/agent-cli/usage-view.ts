@@ -19,7 +19,9 @@ export interface UsageOverview {
         balances: { currency: string; available: string | number; totalUsed?: string | number; granted?: string | number; toppedUp?: string | number }[]; message?: string };
     conversation: { inputTokens: number; outputTokens: number; cachedInputTokens: number | null; cacheStatus?: UsageCompleteness;
         tokensStatus?: UsageCompleteness; inputTokensStatus?: UsageCompleteness; totalTokens: number; metrics?: UsageMetrics;
-        costs: { currency: string; amountMicros: number }[]; amountStatus: UsageCompleteness };
+        costs: { currency: string; amountMicros: number }[];
+        estimatedCosts?: { currency: string; amountMicros: number }[];
+        amountStatus: UsageCompleteness };
     providerUsage: { scope: 'local_tool'; quotaScopeId?: string; profileId?: string;
         costs: { currency: string; amountMicros: number }[]; amountStatus: UsageCompleteness };
 }
@@ -28,9 +30,14 @@ function tokenCount(value: unknown): value is number {
     return Number.isSafeInteger(value) && Number(value) >= 0;
 }
 
-function costsLabel(costs: { currency: string; amountMicros: number }[], status: UsageCompleteness): string {
-    const amount = costs.filter(cost => typeof cost.currency === 'string' && Number.isSafeInteger(cost.amountMicros) && cost.amountMicros >= 0)
+function formatCostItems(costs?: { currency: string; amountMicros: number }[]): string {
+    if (!Array.isArray(costs)) return '';
+    return costs.filter(cost => typeof cost.currency === 'string' && Number.isSafeInteger(cost.amountMicros) && cost.amountMicros >= 0)
         .map(cost => `${cost.currency} ${(cost.amountMicros / 1_000_000).toFixed(6).replace(/\.?0+$/, '') || '0'}`).join(' / ');
+}
+
+function costsLabel(costs: { currency: string; amountMicros: number }[], status: UsageCompleteness): string {
+    const amount = formatCostItems(costs);
     if (status === 'unknown') return '金额未知';
     if (status === 'partial') return `${amount ? '已知小计 ' + amount + ' · ' : ''}部分金额待提供`;
     return amount || '暂无计费记录';
@@ -62,11 +69,18 @@ export function usageOverviewLines(overview?: UsageOverview, state = '用量正�
     const balances = account.status === 'reported' ? account.balances.map(balance => `${balance.currency} ${balance.available}`).join(' / ') : '';
     const totalUsed = account.status === 'reported' ? account.balances.filter(balance => balance.totalUsed !== undefined)
         .map(balance => `${balance.currency} ${balance.totalUsed}`).join(' / ') : '';
+    const estimatedText = formatCostItems(usage.estimatedCosts);
     if (!options.details) {
         const lines: string[] = [];
         const usageLine = [tokens, cacheRate ? `缓存率 ${cacheRate}（本对话输入）` : cacheCount && cacheCount + ' token'].filter(Boolean).join(' · ');
         if (usageLine) lines.push(usageLine);
-        if (usage.amountStatus !== 'unknown' && usage.costs.length) lines.push(`对话费用 ${costsLabel(usage.costs, usage.amountStatus)}`);
+        if (usage.amountStatus === 'unknown') {
+            lines.push(`对话费用 金额未知${estimatedText ? `（金额未知部分按最高单价估算 ${estimatedText}，非已扣）` : ''}`);
+        } else if (usage.amountStatus === 'partial') {
+            lines.push(`对话费用 ${costsLabel(usage.costs, usage.amountStatus)}${estimatedText ? `（金额未知部分按最高单价估算 ${estimatedText}，非已扣）` : ''}`);
+        } else if (usage.costs.length) {
+            lines.push(`对话费用 ${costsLabel(usage.costs, usage.amountStatus)}`);
+        }
         const accountLine = [balances ? `账号余额 ${balances}` : undefined, totalUsed ? `额度已消耗 ${totalUsed}` : undefined].filter(Boolean).join(' · ');
         if (accountLine) lines.push(accountLine + (account.isAvailable === false ? ' · ' + (account.message ?? '服务商报告当前账号不可用') : ''));
         return lines;
@@ -85,6 +99,7 @@ export function usageOverviewLines(overview?: UsageOverview, state = '用量正�
         ...(totalMetric ? [`总数报告：${totalMetric.reportedRequests} 次已报告，${totalMetric.missingRequests} 次缺失`] : []),
         ...(cacheMetric ? [`缓存覆盖：${cacheMetric.reportedRequests} 次已报告，${cacheMetric.missingRequests} 次缺失`] : []),
         `对话费用 ${costsLabel(usage.costs, usage.amountStatus)}`,
+        ...(estimatedText ? [`金额未知部分按最高单价估算（非已扣）：${estimatedText}`] : []),
         `本工具历史账本（${providerScope}）${costsLabel(overview.providerUsage.costs, overview.providerUsage.amountStatus)}`,
         ...(balanceDetails.length ? balanceDetails : [`账号余额 ${account.status === 'unsupported' ? '当前服务商未提供此接口' : '暂不可用'}`]),
         ...(account.scope ? ['余额范围：服务商账号'] : []),

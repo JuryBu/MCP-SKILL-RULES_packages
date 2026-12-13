@@ -189,8 +189,19 @@ function spec(shape: z.ZodRawShape, writes: boolean, scope: MethodSpec['scope'],
     return { schema: z.object(shape).strict(), writes, scope, description };
 }
 
+const terminalEventStateSchema = z.enum(['succeeded', 'failed', 'cancelled', 'paused', 'outcome_unknown', 'waiting']);
+export const onTerminalEventSchema = z.object({
+    enabled: z.boolean().optional(),
+    sink: identifier.optional(),
+    topic: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/).optional(),
+    events: z.array(terminalEventStateSchema).min(1).max(8).optional(),
+    traceId: z.string().min(1).max(128).optional(),
+    metadata: z.record(z.union([z.string().max(256), z.number().finite(), z.boolean()])).optional(),
+}).strict();
+
 export const METHOD_SPECS: Record<string, MethodSpec> = {
     'server.info': spec({}, false, 'none', '查看核心版本、能力及运行情况'),
+    'server.describeMethod': spec({ method: identifier }, false, 'none', '只读查看指定RPC方法的参数字段定义与常用多参考图/通知示例'),
     'server.readBatch': spec({ requests: z.array(z.unknown()).min(1).max(MAX_READ_BATCH_REQUESTS),
         maxBytes: z.number().int().min(16 * 1024).max(MAX_OBSERVATION_BYTES).optional() }, false, 'none', '有界批量查询明确只读方法，每项独立校验并保留原错误'),
     'server.claimControl': spec({ ...commandFields, scope: z.enum(['server', 'conversation']), conversationId: identifier.optional(), takeover: z.boolean().optional() }, true, 'none', '取得或明确接管控制租约'),
@@ -233,8 +244,8 @@ export const METHOD_SPECS: Record<string, MethodSpec> = {
         maxBytes: z.number().int().min(1).max(512 * 1024).default(256 * 1024) }, false, 'conversation', '按原内容引用有界读取JSON或媒体分片及校验信息'),
     'conversations.listArtifacts': spec({ ...conversationFields, ...pageFields,
         maxBytes: z.number().int().min(1).max(256 * 1024).optional() }, false, 'conversation', '分页查看所属会话的媒体原件和待获取状态'),
-    'runs.start': spec({ ...conversationFields, ...commandFields, ...controlFields, input: content, budget: z.record(z.unknown()), options: z.record(z.unknown()).optional() }, true, 'conversation', '启动一个有独立预算的执行'),
-    'runs.startInteractive': spec({ ...conversationFields, ...commandFields, ...controlFields, input: content, options: z.record(z.unknown()).optional() }, true, 'conversation', '人工CLI开始对话，记录用量和费用，无强制金额上限'),
+    'runs.start': spec({ ...conversationFields, ...commandFields, ...controlFields, input: content, budget: z.record(z.unknown()), options: z.record(z.unknown()).optional(), onTerminalEvent: onTerminalEventSchema.optional(), callerHost: identifier.optional(), callerConversationId: identifier.nullable().optional() }, true, 'conversation', '启动一个有独立预算的执行；支持可选 onTerminalEvent 终态事件唤醒'),
+    'runs.startInteractive': spec({ ...conversationFields, ...commandFields, ...controlFields, input: content, options: z.record(z.unknown()).optional(), onTerminalEvent: onTerminalEventSchema.optional(), callerHost: identifier.optional(), callerConversationId: identifier.nullable().optional() }, true, 'conversation', '启动实记用量对话，无强制金额上限；支持多参考图 input.references 与可选 onTerminalEvent 终态事件唤醒'),
     'usage.overview': spec({ conversationId: identifier.optional(), profileId: identifier.optional() }, false, 'none', '查询当前对话实际用量与供应商可取得的余额'),
     'runs.get': spec({ ...conversationFields, runId: identifier }, false, 'conversation', '查询原执行状态'),
     'runs.observe': spec({ ...conversationFields, runId: identifier, afterCursor: z.string().max(2048).optional(),
@@ -265,6 +276,7 @@ export const METHOD_SPECS: Record<string, MethodSpec> = {
         quotaScopeIds: z.array(z.string().min(1).max(512)).min(1).max(128), sourceRef: z.string().min(1).max(8192),
     }).strict() }, true, 'server', '配置跨全部根任务共享且不可静默提高的供应商费用上限'),
     'budgets.get': spec({ rootBudgetId: identifier }, false, 'none', '读取原根预算、费用预留及关联总上限'),
+    'budgets.listLimits': spec({ quotaLimitId: identifier.optional() }, false, 'none', '只读查询供应商总限额及当前已用、冻结与剩余余额'),
     'budgets.reconcileResponses': spec({ ...commandFields, ...controlFields, attemptIds: z.array(identifier).min(1).max(32) }, true, 'server', '按原完整响应和冻结价格复核未知预留，不重发模型或工具'),
 };
 
@@ -289,4 +301,92 @@ export function validateParams(method: string, params: unknown): Record<string, 
     if (!parsed.success) throw new AgentFault('INVALID_PARAMS', '请求参数不符合方法定义', {
         method, fields: parsed.error.issues.map(issue => ({ path: issue.path.join('.'), message: issue.message })) });
     return parsed.data as Record<string, unknown>;
+}
+
+const METHOD_USAGE_EXAMPLES: Record<string, Record<string, unknown>> = {
+    'conversations.references.prepare': {
+        note: 'kind 仅接受 "file" | "attachment" | "conversation"；本地多张参考图请多次调用（或串行调用）并将返回的 reference 放进 runs.start* 的 input.references 数组。',
+        example: { conversationId: '<cid>', clientCommandId: '<unique-cmd-id>', kind: 'file', source: 'C:/path/to/ref.png', label: '参考图1' },
+    },
+    'runs.startInteractive': {
+        note: 'input 支持纯字符串或 { text, references: [...] } 多参考图数组；可传 onTerminalEvent: { enabled: true, topic?: "sandbox.run.custom" } 在进入终态或等待批准时向已配置事件发射器推送脱敏事件，配合 communication_events(provider="local_event", source={topic_pattern:"sandbox.run.*"}, match={conditions:[{field:"callerConversationId",op:"eq",value:"<当前对话ID>"}]}) 实现定向唤醒。',
+        example: {
+            conversationId: '<cid>',
+            clientCommandId: '<unique-cmd-id>',
+            input: { text: '请结合这些参考图生成2K图', references: [{ referenceId: 'attachment:<64-hex>' }] },
+            onTerminalEvent: { enabled: true, topic: 'sandbox.run.custom' },
+        },
+    },
+    'models.get': {
+        note: '返回模型完整能力与溯源；生图模型含 imageGeneration（maxReferenceImages/recommendedReferenceImages/referenceLimits/imageSizes/aspectRatios/sourceRef）。',
+        example: { profileId: '<profileId>', modelId: 'gemini-nano-banana-3' },
+    },
+    'budgets.listLimits': {
+        note: '只读查询全部或指定 quotaLimitId 的已用/冻结/上限状态，不修改账本。',
+        example: {},
+    },
+};
+
+function unwrapZodType(schema: z.ZodTypeAny): { type: string; required: boolean; enumValues?: unknown[]; description?: string } {
+    let current: z.ZodTypeAny = schema;
+    let required = true;
+    const description = current.description;
+    for (let depth = 0; depth < 6; depth += 1) {
+        const def = (current as unknown as { _def?: Record<string, unknown> })._def;
+        const typeName = String(def?.typeName ?? '');
+        if (typeName === 'ZodOptional' || typeName === 'ZodDefault') {
+            required = false;
+            if (def?.innerType) { current = def.innerType as z.ZodTypeAny; continue; }
+        }
+        if (typeName === 'ZodNullable' && def?.innerType) {
+            current = def.innerType as z.ZodTypeAny;
+            continue;
+        }
+        if (typeName === 'ZodEffects' && def?.schema) {
+            current = def.schema as z.ZodTypeAny;
+            continue;
+        }
+        if (typeName === 'ZodEnum' && Array.isArray(def?.values)) {
+            return { type: 'enum', required, enumValues: def.values, ...(description ? { description } : {}) };
+        }
+        if (typeName === 'ZodLiteral') {
+            return { type: 'literal', required, enumValues: [def?.value], ...(description ? { description } : {}) };
+        }
+        const short = typeName.startsWith('Zod') ? typeName.slice(3).toLowerCase() : 'unknown';
+        return { type: short, required, ...(description ? { description } : {}) };
+    }
+    return { type: 'unknown', required, ...(description ? { description } : {}) };
+}
+
+export function describeMethodSpec(method: string): Record<string, unknown> {
+    const methodSpec = METHOD_SPECS[method];
+    if (!methodSpec) {
+        throw new AgentFault('METHOD_NOT_AVAILABLE', '该方法尚未安装或不可用', {
+            method,
+            availableMethods: Object.keys(METHOD_SPECS),
+        });
+    }
+    const fields: Record<string, unknown> = {};
+    let current: z.ZodTypeAny = methodSpec.schema;
+    for (let i = 0; i < 4; i += 1) {
+        const def = (current as unknown as { _def?: Record<string, unknown> })._def;
+        if (def?.typeName === 'ZodEffects' && def.schema) { current = def.schema as z.ZodTypeAny; continue; }
+        break;
+    }
+    const shapeGetter = (current as unknown as { shape?: Record<string, z.ZodTypeAny> | (() => Record<string, z.ZodTypeAny>) }).shape;
+    const shape = typeof shapeGetter === 'function' ? shapeGetter() : shapeGetter;
+    if (shape && typeof shape === 'object') {
+        for (const [key, fieldSchema] of Object.entries(shape)) {
+            fields[key] = unwrapZodType(fieldSchema);
+        }
+    }
+    const extra = METHOD_USAGE_EXAMPLES[method];
+    return {
+        method,
+        writes: methodSpec.writes,
+        scope: methodSpec.scope,
+        description: methodSpec.description,
+        fields,
+        ...(extra ? { usage: extra } : {}),
+    };
 }

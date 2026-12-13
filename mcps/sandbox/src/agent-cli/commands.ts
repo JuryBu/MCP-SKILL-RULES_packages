@@ -89,7 +89,7 @@ export const COMMAND_SPECS: CommandSpec[] = installLifecycleCommandSpecs([
     command('profile get', 'profiles.get', '查看脱敏服务商配置', ['profileId'], ['params']),
     command('profile add', 'profiles.put', '创建服务商配置，保存过程不调用模型', [], [...MUTATION_OPTIONS, 'label', 'protocol', 'base-url', 'model', 'revision', 'quota-limit-id']),
     command('profile put', 'profiles.put', '按版本保存完整脱敏配置', [], [...MUTATION_OPTIONS, 'revision']),
-    command('profile edit', 'profiles.put', '读当前配置后按版本修改显式字段', ['profileId'], [...MUTATION_OPTIONS, 'revision', 'label', 'protocol', 'base-url', 'model', 'quota-limit-id']),
+    command('profile edit', 'profiles.put', '读当前配置后按版本修改显式字段，--clear-quota-limit 可解除旧总限额绑定并保留原账本', ['profileId'], [...MUTATION_OPTIONS, 'revision', 'label', 'protocol', 'base-url', 'model', 'quota-limit-id', 'clear-quota-limit']),
     command('profile validate', 'profiles.validate', '本地校验服务商配置', ['profileId'], ['params']),
     command('profile remove', 'profiles.remove', '停用指定服务商配置', ['profileId'], [...MUTATION_OPTIONS, 'revision']),
     command('profile catalog', 'models.list', '分页查看指定配置的本地模型目录', ['profileId'], [...PAGE_OPTIONS, 'params']),
@@ -100,6 +100,8 @@ export const COMMAND_SPECS: CommandSpec[] = installLifecycleCommandSpecs([
     command('model declare', 'models.declare', '提交带来源依据的精确模型条目，参数使用--params', [], [...MUTATION_OPTIONS, 'profile']),
     command('model set', 'conversations.update', '切换当前会话下一次请求的模型', [], [...MUTATION_OPTIONS, 'profile', 'model', 'revision']),
     command('budget configure-limit', 'budgets.configureLimit', '配置供应商跨根任务总金额上限', [], [...MUTATION_OPTIONS, 'quota-limit-id', 'currency', 'max-cost-micros', 'quota-scope-ids', 'source-ref', 'amount-mode']),
+    command('budget limits', 'budgets.listLimits', '只读查看供应商总限额、已用、冻结与剩余余额', ['quotaLimitId'], ['params'], [], ['quotaLimitId']),
+    command('budget reconcile', 'budgets.reconcileResponses', '按原完整响应和冻结价格复核未知预留，不重发模型或工具', [], [...MUTATION_OPTIONS, 'attempt-ids']),
     command('budget get', 'budgets.get', '读取原根预算与总限额账本', ['rootBudgetId'], ['params']),
     command('approvals', 'interactions.list', '查看真实待批或提问', [], [...PAGE_OPTIONS, 'run-id', 'params']),
     command('approve', 'interactions.respond', '答复待批动作，默认仅本次', ['interactionId'], [...MUTATION_OPTIONS, 'decision', 'answer', 'scope-hash', 'action-hash', 'policy-revision', 'revision']),
@@ -408,7 +410,9 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
     if (spec.group === 'profile' || spec.name === 'key set') {
         if (positionals[0]) params.profileId = positionals[0];
         if (spec.name === 'profile edit') {
-            if (!['label', 'protocol', 'base-url', 'model', 'quota-limit-id'].some(name => stringOption(name) !== undefined)) throw usage('profile edit需要至少一个明确修改字段');
+            const clearQuota = options['clear-quota-limit'] === true;
+            if (clearQuota && stringOption('quota-limit-id') !== undefined) throw usage('--clear-quota-limit 与 --quota-limit-id 不能同时指定');
+            if (!clearQuota && !['label', 'protocol', 'base-url', 'model', 'quota-limit-id'].some(name => stringOption(name) !== undefined)) throw usage('profile edit需要至少一个明确修改字段');
             const current = await context.client.request('profiles.get', { profileId: params.profileId });
             if (!current.ok) return { method: 'profiles.get', result: current };
             const value = current.data as Record<string, unknown>;
@@ -416,6 +420,7 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
             for (const [option, field] of Object.entries({ label: 'label', protocol: 'protocol', 'base-url': 'baseUrl', model: 'defaultModel', 'quota-limit-id': 'quotaLimitId' })) {
                 if (stringOption(option) !== undefined) profile[field] = stringOption(option);
             }
+            if (clearQuota) profile.quotaLimitId = null;
             params.profile = profile; params.expectedRevision ??= profile.revision;
             delete params.profileId;
         }
@@ -469,6 +474,19 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
         }
     }
     if (spec.name === 'budget get') params.rootBudgetId = positionals[0] ?? params.rootBudgetId;
+    if (spec.name === 'budget limits' && positionals[0]) params.quotaLimitId = positionals[0];
+    if (spec.name === 'budget reconcile') {
+        const rawIds = stringOption('attempt-ids');
+        if (rawIds !== undefined && !params.attemptIds) {
+            const trimmed = rawIds.trim();
+            if (trimmed.startsWith('[')) {
+                try { params.attemptIds = JSON.parse(trimmed); } catch { throw usage('--attempt-ids 须为有效 JSON 字符串数组或逗号分隔的 attemptId'); }
+            } else {
+                params.attemptIds = trimmed.split(',').map(item => item.trim()).filter(Boolean);
+            }
+        }
+        if (!Array.isArray(params.attemptIds) || params.attemptIds.length === 0) throw usage('budget reconcile 需要 --attempt-ids 指定至少一个原 attemptId');
+    }
     if (spec.name === 'usage') {
         params.rootBudgetId = stringOption('root-budget-id') ?? params.rootBudgetId;
         if (!params.rootBudgetId && stringOption('run-id') && conversationId) {

@@ -84,6 +84,7 @@ export interface UsageSummary {
     cachedInputTokens: number;
     totalTokens: number;
     costs: { currency: string; amountMicros: number }[];
+    estimatedCosts?: { currency: string; amountMicros: number }[];
     amountStatus: 'known' | 'partial' | 'unknown';
     tokensStatus: 'known' | 'partial' | 'unknown';
     cacheStatus: 'known' | 'partial' | 'unknown';
@@ -113,6 +114,21 @@ export function readUsageSummary(database: SqlDatabase, query: UsageQuery): Usag
         GROUP BY json_extract(record_json,'$.currency')`).all(...values);
     const unknownCharges = database.prepare(`SELECT COUNT(*) AS count FROM charges
         WHERE ${where} AND amount_micros IS NULL`).get(...values);
+    const estimatedCosts = Number(unknownCharges?.count) ? database.prepare(`WITH latest AS (
+        SELECT amount_micros, json_extract(record_json,'$.currency') AS currency,
+            COALESCE(json_extract(usage_json,'$.settlement.conservativeEstimate'), json_extract(usage_json,'$.conservativeEstimate'),
+                CASE WHEN json_extract(usage_json,'$.basis') = 'incomplete' AND json_type(usage_json,'$.conservativeEstimateMicros') = 'integer'
+                    THEN json_object('kind','conservative_estimate','currency',json_extract(record_json,'$.currency'),
+                        'amountMicros',json_extract(usage_json,'$.conservativeEstimateMicros')) END) AS estimate,
+            ROW_NUMBER() OVER (PARTITION BY quota_scope_id,execution_key ORDER BY usage_revision DESC) AS position
+        FROM charges WHERE ${where} AND component = 'model_usage'
+    ) SELECT currency, TOTAL(json_extract(estimate,'$.amountMicros')) AS amount FROM latest
+        WHERE position = 1 AND amount_micros IS NULL AND json_valid(estimate)
+            AND json_extract(estimate,'$.kind') = 'conservative_estimate'
+            AND json_extract(estimate,'$.currency') = currency AND currency GLOB '[A-Z][A-Z][A-Z]' AND currency <> 'XXX'
+            AND json_type(estimate,'$.amountMicros') = 'integer' AND json_extract(estimate,'$.amountMicros') >= 0
+        GROUP BY currency`).all(...values).map(row => ({ currency: String(row.currency), amountMicros: Number(row.amount) }))
+        .filter(item => Number.isSafeInteger(item.amountMicros)) : [];
     const pending = database.prepare(`SELECT COUNT(*) AS count FROM reservations
         WHERE ${where} AND state IN ('reserved','dispatched','unknown','unsettled')`).get(...values);
     const tokens = database.prepare(`WITH normalized AS (
@@ -140,7 +156,7 @@ export function readUsageSummary(database: SqlDatabase, query: UsageQuery): Usag
     const metrics = readMetrics(database, where, values);
     const tokenStatuses = [metrics.input.status, metrics.output.status, metrics.total.status];
     return { inputTokens, outputTokens, cachedInputTokens: Number(tokens?.cached_tokens ?? 0), totalTokens: inputTokens + outputTokens + Number(tokens?.additional_reasoning_tokens ?? 0),
-        costs, amountStatus: unknown ? costs.length ? 'partial' : 'unknown' : 'known',
+        costs, ...(estimatedCosts.length ? { estimatedCosts } : {}), amountStatus: unknown ? costs.length ? 'partial' : 'unknown' : 'known',
         tokensStatus: tokenStatuses.every(status => status === 'known') ? 'known' : tokenStatuses.every(status => status === 'unknown') ? 'unknown' : 'partial',
         cacheStatus: metrics.cacheRead.status, metrics };
 }

@@ -117,7 +117,7 @@ export interface ProviderAttempt {
 export interface NativeBlock {
     index: number;
     candidateIndex: number;
-    type: 'text' | 'image' | 'audio' | 'video' | 'file' | 'refusal' | 'native_unknown';
+    type: 'text' | 'image' | 'audio' | 'video' | 'file' | 'refusal' | 'native_unknown' | 'server_tool';
     text?: string;
     mime?: string;
     dataBase64?: string;

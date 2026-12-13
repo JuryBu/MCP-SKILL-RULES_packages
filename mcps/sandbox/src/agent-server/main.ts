@@ -13,6 +13,7 @@ import { createSqliteConfigurationPorts } from './storage/configuration.js';
 import { createAgentServices, type RetentionCacheSnapshot } from './server-services.js';
 import type { BrokerClientFactory, SharedServiceConfiguration } from './tools/broker-client.js';
 import { createRetentionMaintenance } from './retention-maintenance.js';
+import { createTerminalEventNotifier } from './terminal-notify.js';
 import type { RetentionSweepResult } from './storage/port.js';
 
 export interface StartServerOptions {
@@ -51,6 +52,12 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
     const runtime = createAgentRuntime({ store, onConversationClosed: async conversation => services?.onConversationClosed(conversation),
         reconcileRunCleanup: input => services?.reconcileRunCleanup(input) ?? Promise.resolve('unconfirmed'),
         ...(typeof store.persistent.sweepRetention === 'function' ? { internalChildRetentionOwnership: 'parent-cascade-v1' as const } : {}) });
+    const terminalNotifier = createTerminalEventNotifier({
+        dataDir,
+        resolveMeta: (conversationId, runId) => services?.resolveTerminalMeta(conversationId, runId) ?? null,
+        onError: (ctx, error) => console.error(`[sandbox-agent] terminal-notify (${ctx}) failed:`, error instanceof Error ? error.message : String(error)),
+    });
+    const unsubscribeTerminal = runtime.subscribe(event => terminalNotifier.observe(event));
     let transport: AgentTransport | undefined;
     let idleTimer: NodeJS.Timeout | undefined;
     let deadlineTimer: NodeJS.Timeout | undefined;
@@ -68,8 +75,10 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
             await retentionMaintenance?.stop();
             process.removeListener('SIGINT', handleSignal);
             process.removeListener('SIGTERM', handleSignal);
-            await services?.close();
             await runtime.close();
+            unsubscribeTerminal();
+            await terminalNotifier.close();
+            await services?.close();
             try {
                 if (transport) await retireDescriptor(authority, descriptor);
             } finally {
@@ -85,7 +94,7 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
         const { catalogPort } = createSqliteConfigurationPorts(store.persistent);
         services = await createAgentServices({ authority, store, runtime, catalogPort, configurationSourceRoots: options.configurationSourceRoots,
             sharedServices: options.sharedServices, sharedClientFactory: options.sharedClientFactory,
-            temporaryWebResources: options.temporaryWebResources });
+            temporaryWebResources: options.temporaryWebResources, terminalNotifier });
         transport = await listenAgentTransport({ authority, descriptor,
             runtime: { dispatch: async (method, params, client) => {
                 activeRequests++;

@@ -3,6 +3,7 @@ import type { ProviderProfile } from '../providers/types.js';
 import type { ModelEntry, ParameterSpec } from './catalog.js';
 import { requireEvidence } from './evidence.js';
 import type { Evidence } from './evidence.js';
+import { enrichGoogleImage } from './image-generation.js';
 
 const pricingSource = 'https://ai.google.dev/gemini-api/docs/pricing';
 const functionSource = 'https://ai.google.dev/gemini-api/docs/generate-content/function-calling';
@@ -43,6 +44,8 @@ const reviewedDocuments: Partial<Record<string, GoogleDocument>> = {
 };
 
 export function enrichGoogleCatalogEntry(profile: ProviderProfile, entry: ModelEntry, now = Date.now()): ModelEntry {
+    const nativeImage = enrichGoogleImage(profile, entry, now);
+    if (nativeImage) return nativeImage;
     const flash = entry.modelId === 'gemini-2.5-flash';
     const flash38 = entry.modelId === 'gemini-3.8-flash';
     const image = entry.modelId === 'gemini-nano-banana-2.1';

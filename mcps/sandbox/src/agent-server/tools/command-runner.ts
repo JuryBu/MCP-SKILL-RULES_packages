@@ -77,11 +77,15 @@ export function commandResourceReceipt(receipt: RestrictedCommandReceipt): Resou
 export function validateOrdinaryCommand(args: RestrictedCommandArguments, context: BoundToolContext): void {
     pathIdentity(args.application);
     pathIdentity(args.cwd);
+    if (Buffer.byteLength(args.stdin ?? '', 'utf8') > 262144) {
+        throw new AgentFault('INVALID_PARAMS', 'stdin 超过 256 KiB（262144 字节）上限', { commandStarted: false, maxStdinBytes: 262144 });
+    }
     if (!Array.isArray(args.args) || args.args.length > 256 || args.args.some(value => typeof value !== 'string' || value.includes('\0'))
         || !Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 1 || args.timeoutMs > 3600000
         || !Number.isSafeInteger(args.maxMemoryMB) || args.maxMemoryMB < 16 || args.maxMemoryMB > 4096
-        || !Number.isSafeInteger(args.maxOutputBytes) || args.maxOutputBytes < 1 || args.maxOutputBytes > 1048576
-        || Buffer.byteLength(args.stdin ?? '') > 16384) throw new AgentFault('INVALID_PARAMS', '命令参数或预算超出支持范围', { commandStarted: false });
+        || !Number.isSafeInteger(args.maxOutputBytes) || args.maxOutputBytes < 1 || args.maxOutputBytes > 1048576) {
+        throw new AgentFault('INVALID_PARAMS', '命令参数或预算超出支持范围', { commandStarted: false });
+    }
     if (args.outputEncoding !== undefined && !['auto', 'utf8', 'gb18030', 'utf16le'].includes(args.outputEncoding)) {
         throw new AgentFault('INVALID_PARAMS', '输出编码需要auto、utf8、gb18030或utf16le', { commandStarted: false });
     }
@@ -177,7 +181,8 @@ export class RestrictedCommandRunner {
         let receipt: RestrictedCommandReceipt;
         let launchInvoked = false;
         try {
-            const environment = await ordinaryCommandEnvironment(args.cwd, context);
+            const baseEnvironment = await ordinaryCommandEnvironment(args.cwd, context);
+            const environment: NodeJS.ProcessEnv = { ...baseEnvironment, PYTHONIOENCODING: 'utf-8' };
             await context.assertCurrent?.();
             if (context.signal.aborted || deadline <= Date.now()) throw new AgentFault('TOOL_CANCELLED', '命令登记后已停止',
                 { commandStarted: false, terminalConfirmed: true, cleanupState: 'released' });

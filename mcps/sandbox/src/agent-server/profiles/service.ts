@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { AgentFault, canonicalJson } from '../protocol.js';
 import type { ClientIdentity } from '../protocol.js';
 import type { CatalogSnapshot, ModelCatalog, ModelEntry } from '../models/catalog.js';
+import { describeEntry, storedEntry } from '../models/presentation.js';
 import { ProfileStore } from './profile-store.js';
 import type { ProfilePort } from './profile-store.js';
 import type { SecretVault } from './secret-vault.js';
@@ -61,10 +62,19 @@ export function createProfileModelService(options: ProfileModelServiceOptions) {
         if (method === 'profiles.get') return { profile: await profiles.get(String(params.profileId), params.revision as number | undefined) };
         if (method === 'profiles.put') return profiles.put(profiles.validate(params.profile), Number(params.expectedRevision), context.client, String(params.clientCommandId));
         if (method === 'profiles.remove') return profiles.remove(String(params.profileId), Number(params.expectedRevision), context.client, String(params.clientCommandId));
-        if (method === 'models.list') return options.catalog.list(String(params.profileId), params.cursor as string | null | undefined, params.limit as number | undefined);
+        if (method === 'models.list') {
+            const page = await options.catalog.list(String(params.profileId), params.cursor as string | null | undefined, params.limit as number | undefined);
+            const profile = page.catalog.freshness === 'current' ? await profiles.get(String(params.profileId)) : null;
+            const now = Date.now();
+            return { ...page, entries: page.entries.map(item => describeEntry(item, profile, page.catalog.profileRevision, now)) };
+        }
         if (method === 'models.get') {
             const { catalog, entry } = await options.catalog.get(String(params.profileId), String(params.modelId), params.routeId as string | null | undefined);
-            return { catalogVersion: catalog.catalogVersion, catalog: catalogMetadata(catalog), entry };
+            const now = Date.now();
+            const profile = Date.parse(catalog.expiresAt) > now && Date.parse(catalog.observedAt) <= now
+                ? await profiles.get(String(params.profileId)) : null;
+            return { catalogVersion: catalog.catalogVersion, catalog: catalogMetadata(catalog),
+                entry: describeEntry(entry, profile, catalog.profileRevision, now) };
         }
         if (method === 'models.refresh') {
             const catalog = await options.refreshModels(String(params.profileId));
@@ -73,7 +83,7 @@ export function createProfileModelService(options: ProfileModelServiceOptions) {
         if (method === 'models.declare') {
             const profile = await profiles.get(String(params.profileId));
             if (!profile) throw new AgentFault('E_PROFILE_NOT_FOUND', 'API配置不存在或已停用');
-            const catalog = await options.catalog.declare(profile, params.entry as ModelEntry, params.expectedCatalogVersion as string | null);
+            const catalog = await options.catalog.declare(profile, storedEntry(params.entry), params.expectedCatalogVersion as string | null);
             return { catalogVersion: catalog.catalogVersion, entry: catalog.entries.find(item => item.modelId === (params.entry as ModelEntry).modelId
                 && item.routeId === (params.entry as ModelEntry).routeId) };
         }

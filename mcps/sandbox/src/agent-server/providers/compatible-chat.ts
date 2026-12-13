@@ -18,6 +18,7 @@ export function normalizeCompatibleChatMetadata(entry: ModelEntry): ModelEntry {
     const topProvider = objectValue(metadata.top_provider);
     const limit = objectValue(metadata.limit);
     const capabilities = objectValue(metadata.capabilities);
+    const modelInfo = objectValue(metadata.model_info);
     const modalities = objectValue(metadata.modalities);
     const positiveCount = (value: unknown): number | null => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
     const strings = (value: unknown): string[] | null => Array.isArray(value) && value.length > 0
@@ -26,6 +27,7 @@ export function normalizeCompatibleChatMetadata(entry: ModelEntry): ModelEntry {
         ...template, value, status: value === null ? 'unknown' : 'supported',
     });
     const maximum = positiveCount(Object.hasOwn(metadata, 'max_output_tokens') ? metadata.max_output_tokens : limit?.output ?? topProvider?.max_completion_tokens);
+    const features = new Set(strings(metadata.capabilities) ?? []);
     const parameters = { ...entry.parameters };
     const { source, sourceRef, observedAt, expiresAt, scope, version, confidence } = entry.contextWindow;
     const parameter = (value: ParameterSpec): Evidence<ParameterSpec> => ({ source, sourceRef, observedAt, expiresAt,
@@ -34,20 +36,26 @@ export function normalizeCompatibleChatMetadata(entry: ModelEntry): ModelEntry {
     const effort = objectValue(metadata.effort);
     const reasoning = objectValue(capabilities?.reasoning);
     const declaredTools = objectValue(metadata.tools) ?? objectValue(capabilities?.tools);
-    const levels = strings(effort?.supported_levels ?? reasoning?.effort);
+    const levels = strings(effort?.supported_levels ?? reasoning?.effort ?? modelInfo?.supported_reasoning_efforts);
     if (levels) {
         const defaultLevel = typeof effort?.default_level === 'string' && levels.includes(effort.default_level) ? effort.default_level : null;
         parameters.reasoningEffort = parameter({ type: 'string', enum: levels, wirePath: 'reasoning_effort',
             ...(defaultLevel !== null ? { default: defaultLevel } : {}) });
     }
-    return { ...entry, displayName: stringValue(metadata.displayName) ?? stringValue(metadata.name) ?? entry.modelId,
-        contextWindow: declared(entry.contextWindow, positiveCount(Object.hasOwn(metadata, 'context_window') ? metadata.context_window : limit?.context ?? metadata.context_length)),
+    const inputs = modalities?.input ?? architecture?.input_modalities ?? modelInfo?.input_modalities
+        ?? (features.has('vision') && features.has('completion') ? ['text', 'image'] : undefined);
+    const outputs = modalities?.output ?? architecture?.output_modalities ?? modelInfo?.output_modalities
+        ?? (features.has('completion') ? ['text'] : undefined);
+    return { ...entry, displayName: stringValue(metadata.displayName) ?? stringValue(metadata.display_name) ?? stringValue(metadata.name) ?? entry.modelId,
+        contextWindow: declared(entry.contextWindow, positiveCount(Object.hasOwn(metadata, 'context_window') ? metadata.context_window : limit?.context ?? metadata.context_length ?? modelInfo?.context_length)),
         maxOutputTokens: declared(entry.maxOutputTokens, maximum),
         ...(positiveCount(limit?.input) !== null ? { maxInputTokens: declared(entry.contextWindow, positiveCount(limit?.input)) } : {}),
-        inputModalities: declared(entry.inputModalities, normalizeCatalogModalities(strings(Object.hasOwn(metadata, 'input_modalities') ? metadata.input_modalities : modalities?.input ?? architecture?.input_modalities))),
-        outputModalities: declared(entry.outputModalities, normalizeCatalogModalities(strings(Object.hasOwn(metadata, 'output_modalities') ? metadata.output_modalities : modalities?.output ?? architecture?.output_modalities))),
-        ...(typeof declaredTools?.supported === 'boolean' ? { tools: declared(entry.tools, declaredTools.supported) } : {}),
-        ...(typeof reasoning?.supported === 'boolean' ? { thinking: declared(entry.tools, reasoning.supported) } : {}),
+        inputModalities: declared(entry.inputModalities, normalizeCatalogModalities(strings(Object.hasOwn(metadata, 'input_modalities') ? metadata.input_modalities : inputs))),
+        outputModalities: declared(entry.outputModalities, normalizeCatalogModalities(strings(Object.hasOwn(metadata, 'output_modalities') ? metadata.output_modalities : outputs))),
+        ...(typeof declaredTools?.supported === 'boolean' ? { tools: declared(entry.tools, declaredTools.supported) }
+            : features.has('tools') && metadata.tools !== false ? { tools: declared(entry.tools, true) } : {}),
+        ...(typeof reasoning?.supported === 'boolean' ? { thinking: declared(entry.tools, reasoning.supported) }
+            : features.has('thinking') ? { thinking: declared(entry.tools, true) } : {}),
         parameters };
 }
 

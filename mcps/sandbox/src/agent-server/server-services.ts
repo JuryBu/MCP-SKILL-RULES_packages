@@ -2,7 +2,9 @@ import { promises as fs } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
-import { AgentFault, canonicalJson, failure, operationHash, validateParams } from './protocol.js';
+import { AgentFault, canonicalJson, describeMethodSpec, failure, operationHash, validateParams } from './protocol.js';
+import type { RunTerminalMeta, RunTerminalNotifyConfig, TerminalEventNotifier } from './terminal-notify.js';
+import { parseModelRules } from './delegation/rules.js';
 import { reconcileRunFailureView } from './run-failure-view.js';
 import { observationBytes, readBatch } from './rpc-observation.js';
 import { readAttemptArtifact, readableRunResult } from './rpc-failure-artifact.js';
@@ -22,6 +24,8 @@ import { readProviderBalance } from './providers/balance.js';
 import type { ProviderBalance } from './providers/balance.js';
 import type { CatalogPort } from './models/catalog.js';
 import { defaultOutputBudget } from './models/catalog.js';
+import { standardImageRates } from './models/google-image-rate.js';
+import { directGoogle } from './models/image-generation.js';
 import { selectRequestedTools } from './models/tool-selection.js';
 import type { NormalizedResponse, ProviderProfile } from './providers/types.js';
 import type { QuotaLimitDefinition } from './accounting/budget-ledger.js';
@@ -96,6 +100,7 @@ export interface ServerServiceOptions {
     sharedClientFactory?: BrokerClientFactory;
     temporaryWebResources?: boolean;
     configurationSourceRoots?: readonly string[];
+    terminalNotifier?: TerminalEventNotifier;
 }
 
 export const DEFAULT_SHARED_SERVICES: readonly SharedServiceConfiguration[] = Object.freeze([
@@ -353,11 +358,29 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     : 'No writable workspace has been approved. Ask the caller to select one before writing or executing workspace commands.',
                 'Do not guess a workspace directory or request access to a whole drive to locate the selected workspace.'];
             const suppliedInstructions = context.conversationOptions.instructions;
+            let delegationHint = '';
+            if (!context.snapshot.parentRunId && (context.conversationOptions.allowInternalAgents === true || context.conversationOptions.allowSubagents === true)) {
+                try {
+                    const frozen = await readPinnedDelegationRules(options.store, {
+                        conversationId: context.snapshot.conversationId,
+                        runId: context.snapshot.runId,
+                        principalId: conversation.value.principalId,
+                        runEpoch: context.snapshot.runEpoch,
+                    });
+                    const parsedRules = parseModelRules(frozen.document, frozen.source);
+                    const kinds = parsedRules.entries.map(rule => rule.taskKind);
+                    if (kinds.length) {
+                        delegationHint = `Delegation rules pinned (${frozen.source}): available child_spawn taskKinds = ${canonicalJson(kinds)}.`;
+                    }
+                } catch {
+                    // Unpinned or invalid rules will report full structured guidance when child_spawn is invoked.
+                }
+            }
             const baseView = await configurationBridge.resolveBaseView({ ownerId: conversation.value.principalId,
                 conversationId: context.snapshot.conversationId, protocol: plan.adapter.protocol,
                 additionalInstructions: suppliedInstructions === undefined ? '' : typeof suppliedInstructions === 'string' ? suppliedInstructions : canonicalJson(suppliedInstructions) });
             return { baseView: fact ? injectSummaryText(baseView, `Workspace restore fact: ${canonicalJson(fact)}`) : baseView,
-                dynamicContext: [renderRuntimeIdentity(plan.profile, plan.modelId, Boolean(context.snapshot.parentRunId)), ...workspaceInstructions].join('\n'),
+                dynamicContext: [renderRuntimeIdentity(plan.profile, plan.modelId, Boolean(context.snapshot.parentRunId)), ...workspaceInstructions, ...(delegationHint ? [delegationHint] : [])].join('\n'),
                 appendUser: context.conversationOptions.discussionOnly === true ? appendCouncilUser
                     : async (view: import('./providers/types.js').NativeSendView, content: JsonValue) => inputAttachments.appendUser(
                         context.snapshot.conversationId, view, content, inputSelections.get(plan)
@@ -465,6 +488,46 @@ export async function createAgentServices(options: ServerServiceOptions) {
     options.runtime.internalChildren.setToolSelectionPolicy(input => selectChildTools(input, shared?.childToolFacts() ?? []));
     let closed = false;
     let executorActivated = false;
+    const resolveTerminalMeta = async (conversationId: string, runId: string): Promise<RunTerminalMeta | null> => {
+        const [conversation, run] = await Promise.all([
+            options.store.getRecord<{ options?: Record<string, unknown>; callerHost?: string | null; callerConversationId?: string | null }>({
+                conversationId, kind: 'conversation', id: conversationId }),
+            options.store.getRecord<{ options?: Record<string, unknown>; onTerminalEvent?: RunTerminalNotifyConfig; callerHost?: string | null; callerConversationId?: string | null }>({
+                conversationId, kind: 'run', id: runId }),
+        ]);
+        const convOpts = conversation?.value.options ?? {};
+        const runVal = run?.value;
+        const runOpts = runVal?.options ?? {};
+        const profileId = typeof runOpts.profileId === 'string' ? runOpts.profileId
+            : typeof convOpts.profileId === 'string' ? convOpts.profileId : null;
+        const modelId = typeof runOpts.modelId === 'string' ? runOpts.modelId
+            : typeof convOpts.modelId === 'string' ? convOpts.modelId : null;
+        const callerHost = typeof runVal?.callerHost === 'string' ? runVal.callerHost
+            : typeof conversation?.value.callerHost === 'string' ? conversation.value.callerHost : null;
+        const callerConversationId = typeof runVal?.callerConversationId === 'string' ? runVal.callerConversationId
+            : typeof conversation?.value.callerConversationId === 'string' ? conversation.value.callerConversationId : null;
+        const notify = runVal?.onTerminalEvent && typeof runVal.onTerminalEvent === 'object' && !Array.isArray(runVal.onTerminalEvent)
+            ? runVal.onTerminalEvent : undefined;
+        let artifactCount: number | null = null;
+        try {
+            const listed = await media.list({ conversationId, limit: 100 });
+            const rawItems = (listed as unknown as { items?: unknown[] })?.items;
+            const items = Array.isArray(rawItems) ? rawItems as Array<Record<string, unknown>> : [];
+            artifactCount = items.filter(item => item.runId === runId || (item.owner && typeof item.owner === 'object' && (item.owner as Record<string, unknown>).runId === runId)).length;
+        } catch {
+            artifactCount = null;
+        }
+        return {
+            conversationId,
+            runId,
+            callerHost,
+            callerConversationId,
+            modelId,
+            profileId,
+            artifactCount,
+            ...(notify ? { notify } : {}),
+        };
+    };
 
     const toolContext = async (context: Pick<ExecutorContext, 'snapshot' | 'conversationOptions' | 'signal'>
         & Partial<Pick<ExecutorContext, 'checkpoint' | 'assertCurrent'>>, identity?: { stepId: string; actionId: string; attemptId: string }): Promise<TrustedToolContext> => {
@@ -602,7 +665,8 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 throw new AgentFault('MODEL_RULES_PIN_REQUIRED', '固定模型规则需要所属主体和运行代次');
             }
             await pinDelegationRules(options.store, { ...ruleContext, principalId: ruleContext.principalId, runEpoch: ruleContext.runEpoch }, { profile,
-                taskModelRulesRef: context.conversationOptions.modelRulesRef, globalModelRulesRef: profile.globalModelRulesRef ?? null });
+                taskModelRulesRef: context.conversationOptions.modelRulesRef, globalModelRulesRef: profile.globalModelRulesRef ?? null,
+                resolveBaseDir: ruleContext.roots[0] });
         }
         const { catalog, entry } = await provider.models.get(profileId, modelId);
         const toolNames = selectRequestedTools(context.conversationOptions, profile, entry);
@@ -618,7 +682,12 @@ export async function createAgentServices(options: ServerServiceOptions) {
         const quotaLimitId = metered ? undefined : typeof budget.quotaLimitId === 'string' ? budget.quotaLimitId
             : (profile as ProviderProfile & { quotaLimitId?: string | null }).quotaLimitId;
         if (!metered && !quotaLimitId) throw new AgentFault('E_GLOBAL_BUDGET_REQUIRED', '先配置并选择跨全部任务的供应商费用总上限');
-        const currency = typeof budget.currency === 'string' ? budget.currency : entry.pricing.value?.currency ?? (metered ? 'XXX' : undefined);
+        const standardRate = metered && typeof budget.currency !== 'string' && !entry.pricing.value
+            && directGoogle(profile) && entry.routeId === null && !entry.retired && entry.pricing.status === 'unknown'
+            ? standardImageRates(entry.modelId, Date.now()) : undefined;
+        const currency = typeof budget.currency === 'string'
+            ? budget.currency
+            : entry.pricing.value?.currency ?? (standardRate ? standardRate.currency : metered ? 'XXX' : undefined);
         if (!currency) throw new AgentFault('E_CURRENCY_UNKNOWN', '根预算需要明确币种');
         const inheritedBudget = await childRootBudget(context, accountingPort);
         if (inheritedBudget) {
@@ -731,14 +800,26 @@ export async function createAgentServices(options: ServerServiceOptions) {
         try {
             if (closed) throw new AgentFault('INVALID_STATE', '核心正在关闭');
             if (method === 'server.readBatch') return await readBatch(params, client, (target, query) => dispatch(target, query, client));
+            if (method === 'server.describeMethod') {
+                const validated = validateParams(method, params);
+                return { ok: true, data: describeMethodSpec(String(validated.method)) as unknown as JsonValue };
+            }
             if (method === 'server.info') {
                 const result = await options.runtime.dispatch(method, params, client);
                 if (!result.ok) return result;
                 const info = result.data as JsonObject;
                 const capabilities = info.capabilities as JsonObject;
-                return { ...result, data: { ...info, capabilities: { ...capabilities,
-                    automaticModelExecution: true,
-                    executorActivation: capabilities.executor ? 'active' : 'on_profile_run' } } };
+                return { ...result, data: { ...info,
+                    terminalEvents: options.terminalNotifier ? options.terminalNotifier.getStats() as unknown as JsonValue : null,
+                    runtimeInputLimits: {
+                        runCommandStdinMaxBytes: 262144,
+                        writeFileExpectedVersionOptionalForCreate: true,
+                        defaultOutputBudgetRange: [4096, 32768],
+                    },
+                    capabilities: { ...capabilities,
+                        automaticModelExecution: true,
+                        terminalEventNotify: Boolean(options.terminalNotifier),
+                        executorActivation: capabilities.executor ? 'active' : 'on_profile_run' } } };
             }
             if (method === 'runs.get') {
                 const result = await options.runtime.dispatch(method, params, client);
@@ -943,6 +1024,19 @@ export async function createAgentServices(options: ServerServiceOptions) {
                         amountStatus: providerUsage.status } } };
             }
             if (method === 'budgets.get') return { ok: true, data: await accountingPort.read(String(params.rootBudgetId)) };
+            if (method === 'budgets.listLimits') {
+                const validated = validateParams(method, params);
+                const quotaLimitId = typeof validated.quotaLimitId === 'string' ? validated.quotaLimitId : undefined;
+                const res = await accountingPort.execute({ type: 'get_quota_limit', ...(quotaLimitId ? { quotaLimitId } : {}) });
+                const rawLimits = res.quotaLimits ?? (res.quotaLimit ? [res.quotaLimit] : []);
+                const allProfiles = await provider.profiles.list();
+                const items = rawLimits.map(limit => ({
+                    ...limit,
+                    remainingMicros: Math.max(0, limit.maxCostMicros - limit.spentMicros - limit.heldMicros),
+                    boundProfileIds: allProfiles.filter(p => p.quotaLimitId === limit.quotaLimitId).map(p => p.profileId),
+                }));
+                return { ok: true, data: { items, total: items.length, observedAt: new Date().toISOString() } as unknown as JsonValue };
+            }
             if (method === 'budgets.reconcileResponses') {
                 await options.runtime.authorizeGlobalWrite(client, params);
                 return await globalCommands.execute(method, params, client, async () => {
@@ -1081,7 +1175,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
             if (method === 'runs.start' || method === 'runs.startInteractive' || method === 'runs.resume') {
                 const allowed = await options.runtime.dispatch('conversations.get', { conversationId: params.conversationId }, client);
                 if (!allowed.ok) return allowed;
-                const conversation = await options.store.getRecord<{ options: Record<string, unknown> }>({ conversationId: String(params.conversationId),
+                const conversation = await options.store.getRecord<{ options: Record<string, unknown>; callerHost?: string | null; callerConversationId?: string | null }>({ conversationId: String(params.conversationId),
                     kind: 'conversation', id: String(params.conversationId) });
                 const run = method === 'runs.resume' ? await options.store.getRecord<{ options?: Record<string, unknown> }>({
                     conversationId: String(params.conversationId), kind: 'run', id: String(params.runId) }) : undefined;
@@ -1097,7 +1191,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
 
     options.runtime.setFinalContextReader(async conversationId => await contextService.status({ conversationId }) as unknown as Record<string, unknown>);
 
-    return { executor, dispatch, provider, profiles, tools, journal, accountingPort, media, inputAttachments, contextService, workspaceService, resolveWorkspaceContext, quiesceWorkspace, lifecycle,
+    return { executor, dispatch, provider, profiles, tools, journal, accountingPort, media, inputAttachments, contextService, workspaceService, resolveWorkspaceContext, quiesceWorkspace, lifecycle, resolveTerminalMeta,
         hasMetadataWrites: () => contextWriteCommands.size > 0 || restoreRuns.size > 0 || lifecycle.hasActiveWork(),
         applyRetentionSweep: async (result: RetentionSweepResult): Promise<RetentionCacheSnapshot> => {
             for (const group of result.conversations) if (group.state === 'deleted'

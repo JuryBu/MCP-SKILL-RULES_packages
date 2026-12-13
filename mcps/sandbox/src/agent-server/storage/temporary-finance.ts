@@ -30,6 +30,7 @@ export interface TemporaryRunFence {
 }
 
 export interface TemporaryFeeUsage {
+    conservativeEstimateMicros?: number;
     basis: 'frozen_price_reported_usage' | 'provider_reported_cost' | 'incomplete';
     priceFingerprint: string | null;
     sourceFingerprint: string | null;
@@ -159,7 +160,13 @@ export function validateTemporarySettlement(settlement: TemporaryFeeSettlement):
             throw new AgentFault('TEMPORARY_FINANCE_INVALID', '临时费用组件无效');
         }
         const usage = charge.usage;
-        exactFields(usage, ['basis', 'priceFingerprint', 'sourceFingerprint', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens']);
+        const estimated = usage != null && Object.hasOwn(usage, 'conservativeEstimateMicros');
+        exactFields(usage, ['basis', 'priceFingerprint', 'sourceFingerprint', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens',
+            ...(estimated ? ['conservativeEstimateMicros'] : [])]);
+        if (estimated && (charge.amountMicros !== null || settlement.complete || usage.basis !== 'incomplete'
+            || charge.currency === 'XXX' || !Number.isSafeInteger(usage.conservativeEstimateMicros))) {
+            throw new AgentFault('TEMPORARY_FINANCE_INVALID', '临时估算只用于同币种且尚未确定的金额');
+        }
         if (!['frozen_price_reported_usage', 'provider_reported_cost', 'incomplete'].includes(usage.basis)) {
             throw new AgentFault('TEMPORARY_FINANCE_INVALID', '临时费用计算依据无效');
         }

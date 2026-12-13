@@ -400,7 +400,7 @@ export class ToolRouter {
         throw new AgentFault('APPROVAL_REQUIRED', permission.reason ?? '该文件动作按本次可信策略等待批准', { paths: permission.paths ?? [...(effects.writePaths ?? [])] });
     }
 
-    private async write(args: { path: string; content: string; expectedVersion: string; encoding: 'utf8' | 'base64' }, context: BoundToolContext, approvalArgsHash: string) {
+    private async write(args: { path: string; content: string; expectedVersion?: string; encoding: 'utf8' | 'base64' }, context: BoundToolContext, approvalArgsHash: string) {
         const filePath = path.resolve(args.path);
         await this.authorize({ kinds: ['write'], writePaths: [filePath] }, context, approvalArgsHash);
         if (!this.journal.supportedRetentions.includes(context.retention.mode)
@@ -424,7 +424,13 @@ export class ToolRouter {
             }
             await this.current(context);
             const version = await this.files.inspect(filePath, context.roots);
-            if (version.versionToken !== args.expectedVersion) throw new AgentFault('VERSION_CONFLICT', '文件版本已经变化，请重新读取', { currentVersion: version });
+            if (args.expectedVersion === undefined) {
+                if (version.exists) {
+                    throw new AgentFault('VERSION_CONFLICT', '目标路径已存在；修改已有文件须先使用 read_file 取得 expectedVersion 后再写入', { currentVersion: version });
+                }
+            } else if (version.versionToken !== args.expectedVersion) {
+                throw new AgentFault('VERSION_CONFLICT', '文件版本已经变化，请重新读取', { currentVersion: version });
+            }
             const before = await captureFile(filePath, version, this.maxCaptureBytes);
             const revision = await this.journal.revision(context.conversationId);
             await this.journal.prepare(changeIdentity(context, filePath, argsHash, version, before, content, revision));

@@ -5,6 +5,8 @@ import type { AccountingCommand, PostResponseUpperBound } from './budget-ledger.
 import { estimateReportedUsageUpperBound, priceUsage, tokenCount } from './usage.js';
 import type { UsagePricingContext } from './usage.js';
 import type { RequestSnapshot } from '../providers/types.js';
+import { imagePriceVersion } from '../models/google-image-rate.js';
+import { imageCharge } from './google-image-usage.js';
 
 export function postResponseUpperBoundForResponse(input: {
     attempt: ProviderAttempt; response: NormalizedResponse; usageRevision: number;
@@ -58,9 +60,13 @@ export function settlementForResponse(input: {
     const currency = input.currency === 'XXX' ? nativeCurrency ?? price?.currency ?? input.currency : input.currency;
     const settlementKnown = response.complete && response.problems.length === 0;
     const context = pricingContextForSnapshot(attempt.snapshot);
-    const estimate = price && settlementKnown ? priceUsage(response.usage, price, Date.parse(attempt.snapshot.frozenAt), context) : null;
-    const conservativeEstimate = price && settlementKnown && estimate?.amountMicros === null
-        ? priceUsage(response.usage, price, Date.parse(attempt.snapshot.frozenAt), { ...context, inputCachePolicy: 'conservative_upper_bound' }) : null;
+    const standardImage = price?.priceVersion === imagePriceVersion;
+    const calculation = price && settlementKnown ? (standardImage ? imageCharge(attempt.snapshot, response, price)
+        : priceUsage(response.usage, price, Date.parse(attempt.snapshot.frozenAt), context)) : null;
+    const estimate = calculation?.kind === 'conservative_estimate' ? null : calculation;
+    const conservativeEstimate = calculation?.kind === 'conservative_estimate' ? calculation
+        : !standardImage && price && settlementKnown && estimate?.amountMicros === null
+            ? priceUsage(response.usage, price, Date.parse(attempt.snapshot.frozenAt), { ...context, inputCachePolicy: 'conservative_upper_bound' }) : null;
     const nativeCost = nativeCurrency === currency ? reportedCost : null;
     const amountMicros = settlementKnown ? nativeCost ?? estimate?.amountMicros ?? null : null;
     const postResponseUpperBound = amountMicros === null && input.currency !== 'XXX'

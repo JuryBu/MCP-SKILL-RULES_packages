@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { open, realpath } from 'node:fs/promises';
+import path from 'node:path';
 import { z } from 'zod';
 import { AgentFault } from '../protocol.js';
 
@@ -9,13 +10,46 @@ export interface ModelRuleDocument {
     text: string;
 }
 
-export async function readModelRuleDocument(file: string): Promise<ModelRuleDocument> {
+const EXPECTED_RULE_SCHEMA_HINT = {
+    rulesVersion: 'sandbox-agent-model-rules/v1',
+    entries: [{
+        taskKind: 'review',
+        profileId: '<profileId>',
+        modelId: '<modelId>',
+        reasoningEffort: 'medium',
+        requiredCapabilities: ['tools'],
+        maxOutputTokens: 4096,
+    }],
+};
+
+export async function readModelRuleDocument(file: string, baseDir?: string): Promise<ModelRuleDocument> {
+    const candidatePath = !path.isAbsolute(file) && baseDir ? path.resolve(baseDir, file) : file;
     let handle;
+    let resolvedPath: string;
     try {
-        const sourceId = await realpath(file);
-        handle = await open(sourceId, 'r');
+        resolvedPath = await realpath(candidatePath);
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT') {
+            throw new AgentFault('MODEL_RULES_INVALID',
+                `模型规则文件不存在：${candidatePath}（请确认 options.modelRulesRef 或 profile.globalModelRulesRef 指向可读文件）`,
+                { sourceId: file, resolvedPath: candidatePath, reason: 'file_not_found' });
+        }
+        throw new AgentFault('MODEL_RULES_INVALID',
+            `无法访问模型规则文件：${candidatePath}${code ? `（${code}）` : ''}`,
+            { sourceId: file, resolvedPath: candidatePath, reason: 'file_unreadable', fsCode: code ?? null });
+    }
+    try {
+        handle = await open(resolvedPath, 'r');
         const before = await handle.stat();
-        if (!before.isFile() || before.size > 262144) throw new Error('size');
+        if (!before.isFile()) {
+            throw new AgentFault('MODEL_RULES_INVALID', `模型规则路径不是普通文件：${resolvedPath}`,
+                { sourceId: file, resolvedPath, reason: 'not_a_file' });
+        }
+        if (before.size > 262144) {
+            throw new AgentFault('MODEL_RULES_INVALID', `模型规则文件超出 256 KiB 上限（实际 ${before.size} 字节）：${resolvedPath}`,
+                { sourceId: file, resolvedPath, reason: 'size_exceeded', bytes: before.size, maxBytes: 262144 });
+        }
         const bytes = Buffer.alloc(262145);
         let length = 0;
         while (length < bytes.length) {
@@ -24,13 +58,24 @@ export async function readModelRuleDocument(file: string): Promise<ModelRuleDocu
             length += next.bytesRead;
         }
         const after = await handle.stat();
-        if (length > 262144 || before.size !== after.size || before.mtimeMs !== after.mtimeMs || length !== after.size) throw new Error('changed');
-        const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length));
-        const document = { sourceId, revision: createHash('sha256').update(text).digest('hex'), text };
+        if (length > 262144 || before.size !== after.size || before.mtimeMs !== after.mtimeMs || length !== after.size) {
+            throw new AgentFault('MODEL_RULES_INVALID', `模型规则文件在读取期间发生变化或超出 256 KiB：${resolvedPath}`,
+                { sourceId: file, resolvedPath, reason: 'file_changed_during_read' });
+        }
+        let text: string;
+        try {
+            text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length));
+        } catch {
+            throw new AgentFault('MODEL_RULES_INVALID', `模型规则文件不是合法 UTF-8 编码：${resolvedPath}`,
+                { sourceId: file, resolvedPath, reason: 'invalid_utf8' });
+        }
+        const document = { sourceId: resolvedPath, revision: createHash('sha256').update(text).digest('hex'), text };
         parseModelRules(document, 'task');
         return document;
-    } catch {
-        throw new AgentFault('MODEL_RULES_INVALID', '模型规则文件缺失、变化、超出256KiB或格式无效', { sourceId: file });
+    } catch (error) {
+        if (error instanceof AgentFault) throw error;
+        throw new AgentFault('MODEL_RULES_INVALID', `读取模型规则文件失败：${resolvedPath}`,
+            { sourceId: file, resolvedPath, reason: 'read_failed' });
     } finally { await handle?.close(); }
 }
 
@@ -50,26 +95,63 @@ export interface FixedModelRules {
 }
 
 export function parseModelRules(document: ModelRuleDocument, source: FixedModelRules['source']): FixedModelRules {
-    try {
-        if (!document.sourceId || !document.revision || Buffer.byteLength(document.text) > 262144) throw new Error('document');
-        const text = document.text.trim();
-        let candidate: unknown;
-        if (text.startsWith('{')) candidate = JSON.parse(text);
-        else {
-            const blocks = [...text.matchAll(/```(?:sandbox-agent-model-rules\/v1|json)\s*\n([\s\S]*?)\n```/g)]
-                .map(match => { try { return JSON.parse(match[1]); } catch { throw new Error('json-block'); } })
-                .filter(block => block.rulesVersion === 'sandbox-agent-model-rules/v1' || block.rulesVersion === 1);
-            if (blocks.length !== 1) throw new Error('unique-block');
-            candidate = blocks[0];
-        }
-        const parsed = rulesSchema.parse(candidate);
-        const kinds = parsed.entries.map(entry => entry.taskKind);
-        if (new Set(kinds).size !== kinds.length) throw new Error('ambiguous-kind');
-        return { sourceId: document.sourceId, revision: document.revision, hash: createHash('sha256').update(document.text).digest('hex'),
-            source, entries: structuredClone(parsed.entries) };
-    } catch {
-        throw new AgentFault('MODEL_RULES_INVALID', '模型规则文档无效或任务类别匹配有歧义', { sourceId: document.sourceId, revision: document.revision });
+    if (!document.sourceId || !document.revision || Buffer.byteLength(document.text) > 262144) {
+        throw new AgentFault('MODEL_RULES_INVALID', '模型规则文档缺少标识、修订或超出 256 KiB',
+            { sourceId: document.sourceId, revision: document.revision, reason: 'invalid_document_envelope' });
     }
+    const text = document.text.trim();
+    let candidate: unknown;
+    if (text.startsWith('{')) {
+        try {
+            candidate = JSON.parse(text);
+        } catch (error) {
+            throw new AgentFault('MODEL_RULES_INVALID',
+                `模型规则 JSON 语法无效：${error instanceof Error ? error.message : '解析失败'}`,
+                { sourceId: document.sourceId, revision: document.revision, reason: 'json_syntax_error', expectedSchema: EXPECTED_RULE_SCHEMA_HINT });
+        }
+    } else {
+        const blocks: unknown[] = [];
+        for (const match of text.matchAll(/```(?:sandbox-agent-model-rules\/v1|json)\s*\n([\s\S]*?)\n```/g)) {
+            let block: unknown;
+            try { block = JSON.parse(match[1]); }
+            catch (error) {
+                throw new AgentFault('MODEL_RULES_INVALID',
+                    `模型规则 Markdown 代码块 JSON 语法无效：${error instanceof Error ? error.message : '解析失败'}`,
+                    { sourceId: document.sourceId, revision: document.revision, reason: 'markdown_block_json_error', expectedSchema: EXPECTED_RULE_SCHEMA_HINT });
+            }
+            if (block && typeof block === 'object' && !Array.isArray(block)) {
+                const version = (block as Record<string, unknown>).rulesVersion;
+                if (version === 'sandbox-agent-model-rules/v1' || version === 1) blocks.push(block);
+            }
+        }
+        if (blocks.length !== 1) {
+            throw new AgentFault('MODEL_RULES_INVALID',
+                `模型规则 Markdown 须包含且仅包含 1 个 rulesVersion 为 "sandbox-agent-model-rules/v1"（或 1）的 JSON 代码块（当前找到 ${blocks.length} 个）`,
+                { sourceId: document.sourceId, revision: document.revision, reason: 'markdown_block_count_invalid', foundBlocks: blocks.length, expectedSchema: EXPECTED_RULE_SCHEMA_HINT });
+        }
+        candidate = blocks[0];
+    }
+    const result = rulesSchema.safeParse(candidate);
+    if (!result.success) {
+        const issues = result.error.issues.slice(0, 8).map(issue => ({
+            path: issue.path.join('.') || '(root)',
+            code: issue.code,
+            message: issue.message,
+        }));
+        const summary = issues.map(item => `${item.path}: ${item.message}`).join('; ');
+        throw new AgentFault('MODEL_RULES_INVALID',
+            `模型规则字段校验失败（${summary}）；顶层仅允许 rulesVersion 与 entries，每条 entry 必填 taskKind/profileId/modelId/reasoningEffort/requiredCapabilities/maxOutputTokens 且不得含额外字段`,
+            { sourceId: document.sourceId, revision: document.revision, reason: 'schema_validation_failed', issues, expectedSchema: EXPECTED_RULE_SCHEMA_HINT });
+    }
+    const kinds = result.data.entries.map(entry => entry.taskKind);
+    const seen = new Set<string>();
+    const duplicates = [...new Set(kinds.filter(kind => seen.has(kind) ? true : (seen.add(kind), false)))];
+    if (duplicates.length > 0) {
+        throw new AgentFault('MODEL_RULES_INVALID', `模型规则存在重复 taskKind：${duplicates.join(', ')}`,
+            { sourceId: document.sourceId, revision: document.revision, reason: 'duplicate_task_kind', duplicates });
+    }
+    return { sourceId: document.sourceId, revision: document.revision, hash: createHash('sha256').update(document.text).digest('hex'),
+        source, entries: structuredClone(result.data.entries) };
 }
 
 export function selectModelRules(taskDocument?: ModelRuleDocument | null, apiGlobalDocument?: ModelRuleDocument | null): FixedModelRules {
@@ -80,6 +162,11 @@ export function selectModelRules(taskDocument?: ModelRuleDocument | null, apiGlo
 
 export function ruleForTask(rules: FixedModelRules, taskKind: string): DelegationModelRule {
     const matching = rules.entries.filter(entry => entry.taskKind === taskKind);
-    if (matching.length !== 1) throw new AgentFault('MODEL_RULES_INVALID', '任务类别缺少唯一模型规则', { taskKind, sourceId: rules.sourceId });
+    if (matching.length !== 1) {
+        const availableTaskKinds = rules.entries.map(entry => entry.taskKind);
+        throw new AgentFault('MODEL_RULES_INVALID',
+            `任务类别 "${taskKind}" 未在已固定模型规则中定义（当前可用 taskKind：${availableTaskKinds.join(', ') || '无'}）`,
+            { taskKind, availableTaskKinds, sourceId: rules.sourceId });
+    }
     return structuredClone(matching[0]);
 }

@@ -192,6 +192,11 @@ function quotaLimitFor(state: AccountingState, quotaLimitId: string): QuotaLimit
     return limit;
 }
 
+function quotaLimitDetails(limit: QuotaLimitRecord) {
+    const { quotaLimitId, currency, maxCostMicros, spentMicros, heldMicros, unsettledCalls, sourceRef } = limit;
+    return { quotaLimitId, currency, maxCostMicros, spentMicros, heldMicros, unsettledCalls: unsettledCalls ?? null, sourceRef };
+}
+
 function budgetFor(state: AccountingState, rootBudgetId: string): BudgetRecord {
     const budget = state.budgets[key(rootBudgetId)];
     if (!budget) throw new AgentFault('BUDGET_REQUIRED', '必须先创建明确的根预算');
@@ -362,7 +367,9 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
             if (globalLimit.currency !== definition.currency) throw new AgentFault('E_CURRENCY_MISMATCH', '根预算与供应商总限额币种不同');
             if (globalLimit.amountMode === 'estimated' && definition.mode === 'estimated'
                 && (definition.maxCostMicros === null || definition.maxCostMicros < 1)) throw new AgentFault('BUDGET_REQUIRED', '估计金额累计模式需要根预算的有限正金额');
-            if (globalLimit.blockedReason || globalLimit.overdrawn) throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额已停止新增请求');
+            if (globalLimit.blockedReason || globalLimit.overdrawn) {
+                throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额已停止新增请求', quotaLimitDetails(globalLimit));
+            }
         }
         const existing = state.budgets[key(definition.rootBudgetId)];
         if (existing && existing.definitionHash !== hash(definition)) throw new AgentFault('E_BUDGET_CONFLICT', '同一根预算不能被重新创建为其他额度');
@@ -390,10 +397,11 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
             if (existing.intentHash !== hash(command)) throw new AgentFault('E_ATTEMPT_CONFLICT', '同一尝试的预算或请求内容发生冲突');
             return { state, result: structuredClone({ budget, reservation: existing, replayed: true }) };
         }
-        const rejectBudget = (code: string, message: string): never => {
+        const rejectBudget = (code: string, message: string, quotaLimit?: QuotaLimitRecord): never => {
             throw new AgentFault(command.foregroundCallFloor === 1 ? 'E_BACKGROUND_BUDGET_DEFERRED' : code, message,
                 { budgetReservationRejected: true, acceptance: 'not_sent', phase: 'reserve', originalCode: code,
-                    rootBudgetId: command.rootBudgetId, attemptId: command.attemptId });
+                    rootBudgetId: command.rootBudgetId, attemptId: command.attemptId,
+                    ...(quotaLimit ? quotaLimitDetails(quotaLimit) : {}) });
         };
         if (financialIdentity && Object.values(state.reservations).some(entry => entry.financialIntentId === command.financialIntentId)) {
             throw new AgentFault('E_ATTEMPT_CONFLICT', '临时费用身份已用于其他尝试');
@@ -403,10 +411,10 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
         const estimatedAmountMode = budget.mode === 'estimated' && globalLimit?.amountMode === 'estimated';
         if (!globalLimit && budget.mode !== 'metered' && upper.source !== 'fixture') throw new AgentFault('E_GLOBAL_BUDGET_REQUIRED', '真实模型请求必须关联跨全部根任务的供应商总限额');
         if (globalLimit && (!globalLimit.quotaScopeIds.includes(command.quotaScopeId) || globalLimit.blockedReason || globalLimit.overdrawn)) {
-            throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额不可用于该账户或已经停止新增请求');
+            throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额不可用于该账户或已经停止新增请求', quotaLimitDetails(globalLimit));
         }
         if (globalLimit?.amountMode === 'estimated' && (globalLimit.unsettledCalls ?? 0) > 0) {
-            throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商估计金额账本仍有未知收费，先核对原请求');
+            throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商估计金额账本仍有未知收费，先核对原请求', quotaLimitDetails(globalLimit));
         }
         if (upper.currency !== budget.currency) throw new AgentFault('E_CURRENCY_MISMATCH', '请求计价币种与根预算不同');
         if (upper.amountMicros !== null && !exactAmount(upper.amountMicros)) throw new AgentFault('E_PRICE_UNKNOWN', '预留金额必须为非负整数微金额');
@@ -417,7 +425,7 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
             throw new AgentFault('BUDGET_UNBOUNDED', '该动作缺少可靠费用上界，硬预算阻止付费');
         }
         if (globalLimit && !estimatedAmountMode && (upper.amountMicros === null || !upper.reliable || upper.source === 'estimated')) {
-            throw new AgentFault('BUDGET_UNBOUNDED', '供应商总限额为硬上限，根任务的estimated模式不能绕过可靠上界');
+            throw new AgentFault('BUDGET_UNBOUNDED', '供应商总限额为硬上限，根任务的estimated模式不能绕过可靠上界', quotaLimitDetails(globalLimit));
         }
         if (estimatedAmountMode && (upper.amountMicros === null || upper.amountMicros < 1
             || (!upper.reliable && upper.source !== 'estimated'))) {
@@ -426,7 +434,7 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
         if (Date.parse(budget.deadlineAt) <= now) throw new AgentFault('E_BUDGET_DEADLINE', '根预算已经到期');
         if (budget.blockedReason) throw new AgentFault('E_BUDGET_HALTED', '该根预算已停止新增模型请求', { reason: budget.blockedReason });
         if (globalLimit && globalLimit.spentMicros + globalLimit.heldMicros + (upper.amountMicros ?? 0) > globalLimit.maxCostMicros) {
-            rejectBudget('E_GLOBAL_BUDGET_EXCEEDED', '跨全部根任务的供应商总限额不足');
+            rejectBudget('E_GLOBAL_BUDGET_EXCEEDED', '跨全部根任务的供应商总限额不足', globalLimit);
         }
         if (budget.overdrawn || budget.spentCalls + budget.heldCalls >= budget.maxModelCalls
             || (budget.maxCostMicros !== null && budget.spentMicros + budget.heldMicros + (upper.amountMicros ?? 0) > budget.maxCostMicros)) {
@@ -458,9 +466,11 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
                 if (reservation.expiresAt && Date.parse(reservation.expiresAt) <= now) throw new AgentFault('E_PRICE_UNKNOWN', '实际发送前费用上界已过期');
                 if (budget.quotaLimitId) {
                     const limit = quotaLimitFor(state, budget.quotaLimitId);
-                    if (limit.blockedReason || limit.overdrawn) throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额已停止新增请求');
+                    if (limit.blockedReason || limit.overdrawn) {
+                        throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额已停止新增请求', quotaLimitDetails(limit));
+                    }
                     if (limit.amountMode === 'estimated' && (limit.unsettledCalls ?? 0) > 0) {
-                        throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商估计金额账本仍有未知收费，尚未发送的请求继续保留预留');
+                        throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商估计金额账本仍有未知收费，尚未发送的请求继续保留预留', quotaLimitDetails(limit));
                     }
                 }
                 reservation.dispatched = true;

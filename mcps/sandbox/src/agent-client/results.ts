@@ -32,6 +32,7 @@ export function getCatalogVersion(source: unknown): string | null | undefined {
 export function resultReferenceLines(source: unknown): string[] {
     const labels: Record<string, string> = { code: '原错误码', sourceCode: '原传输码', conversationId: '对话', runId: '执行', runEpoch: '执行代次',
         attemptId: '请求尝试', actionId: '动作', clientCommandId: '原命令', requestId: '原请求', receiptId: '回执',
+        quotaLimitId: '总限额ID', profileId: '配置ID',
         artifactId: '原件', responseArtifactId: '供应商原件', resultContentId: '结果原件', rawResponseArtifactId: '响应原件',
         rawResponseRef: '响应原件', rawBodyRef: '供应商原件', eventCursor: '事件游标', nextCursor: '下一页游标', snapshotCursor: '快照游标',
         textThroughCursor: '正文水位', operationPhase: '阶段', attempt: '本次连接尝试', maxAttempts: '最多连接尝试', elapsedMs: '已等待毫秒', retryAfterMs: '建议等待毫秒' };
@@ -58,17 +59,55 @@ export function resultReferenceLines(source: unknown): string[] {
     return [...lines];
 }
 
+function formatMicrosAmount(micros: unknown, currency: unknown): string | null {
+    if (typeof micros !== 'number' || !Number.isFinite(micros)) return null;
+    const unit = typeof currency === 'string' && currency.trim() ? `${currency.trim()} ` : '';
+    return `${unit}${(micros / 1_000_000).toFixed(4).replace(/\.?0+$/, '')}`;
+}
+
 export function errorExplanationLines(source: unknown): string[] {
     const error = record(source), details = record(error.details);
     const message = safeText(error.message || '失败原因尚未提供');
     const lines = [message];
-    const codes = `${error.code ?? ''} ${details.providerCode ?? ''} ${details.rpcCode ?? ''} ${message}`;
+    const code = String(error.code ?? '');
+    const codes = `${code} ${details.providerCode ?? ''} ${details.rpcCode ?? ''} ${message}`;
     if (/unsupported.{0,30}(?:country|region)|(?:country|region).{0,30}(?:restrict|not supported)|地区|区域限制/i.test(codes)) {
         lines.push('服务商限制了当前地区或账号，请检查服务商的地区准入与账号条件');
-    } else if (['AUTH_FAILED', 'E_CREDENTIALS_INVALID', 'E_AUTHENTICATION_FAILED'].includes(String(error.code))) {
+    } else if (['AUTH_FAILED', 'E_CREDENTIALS_INVALID', 'E_AUTHENTICATION_FAILED'].includes(code)) {
         lines.push('请检查当前配置的账号与凭据状态，再沿原请求核对结果');
-    } else if (String(error.code) === 'VERSION_CONFLICT') {
-        lines.push('先重新读取当前版本，再确认要应用的修改');
+    } else if (code === 'VERSION_CONFLICT') {
+        lines.push('先重新读取当前版本，再确认要应用的修改（新建不存在的文件可省略 expectedVersion，已有文件仍须先读再改）');
+    } else if (code === 'E_GLOBAL_BUDGET_EXCEEDED' || code === 'E_GLOBAL_BUDGET_HALTED') {
+        const currency = details.currency;
+        const summaryParts = [
+            typeof details.quotaLimitId === 'string' ? `总限额 ${safeText(details.quotaLimitId)}` : '',
+            formatMicrosAmount(details.maxCostMicros, currency) ? `上限 ${formatMicrosAmount(details.maxCostMicros, currency)}` : '',
+            formatMicrosAmount(details.spentMicros, currency) ? `已用 ${formatMicrosAmount(details.spentMicros, currency)}` : '',
+            formatMicrosAmount(details.heldMicros, currency) ? `冻结 ${formatMicrosAmount(details.heldMicros, currency)}` : '',
+        ].filter(Boolean);
+        if (summaryParts.length) lines.push(`当前总限额账本：${summaryParts.join(' · ')}`);
+        lines.push('说明：该配置关联的本地历史总限额已满或被历史预留占满。可用 budgets.listLimits（CLI：budget limits）查看明细；如需解绑旧限额，可用 profile edit <profileId> --clear-quota-limit（或 /providers 菜单解除绑定），原费用账本会完整保留；或按新 limitId 新建总限额。');
+    } else if (['E_PROFILE_EXPIRED', 'E_PROFILE_DISABLED', 'E_PROFILE_COST_LIMIT', 'E_PROFILE_COST_UNRESOLVED'].includes(code)) {
+        const maxCumulativeCost = record(details.maxCumulativeCost);
+        const spend = record(details.spend);
+        const limitMicros = typeof maxCumulativeCost.amountMicros === 'number' ? maxCumulativeCost.amountMicros : details.limitMicros;
+        const limitCurrency = typeof maxCumulativeCost.currency === 'string' ? maxCumulativeCost.currency : details.currency;
+        const spentMicros = typeof spend.amountMicros === 'number' ? spend.amountMicros : details.spentMicros;
+        const spentCurrency = typeof spend.currency === 'string' ? spend.currency : limitCurrency;
+        const extra = [
+            typeof details.expiresAt === 'string' ? `到期时间 ${formatLocalTimestamp(details.expiresAt)}` : '',
+            typeof limitMicros === 'number' ? `停止额 ${formatMicrosAmount(limitMicros, limitCurrency) ?? limitMicros}` : '',
+            typeof spentMicros === 'number' ? `已累计 ${formatMicrosAmount(spentMicros, spentCurrency) ?? spentMicros}` : '',
+            typeof spend.status === 'string' && spend.status !== 'known' ? `费用核实状态 ${safeText(spend.status)}` : '',
+        ].filter(Boolean);
+        if (extra.length) lines.push(`配置停发条件详情：${extra.join(' · ')}`);
+        lines.push('说明：当前 API 配置的本地停发策略（dispatchPolicy）已触发。请在 /providers 菜单的「停止新请求的条件」或 profiles.put 中调整/清空到期时间与累计费用停止额后再试。');
+    } else if (code === 'MODEL_RULES_INVALID' || code === 'MODEL_RULES_REQUIRED') {
+        if (typeof details.resolvedPath === 'string') lines.push(`解析路径：${safeText(details.resolvedPath)}`);
+        if (Array.isArray(details.availableTaskKinds) && details.availableTaskKinds.length) {
+            lines.push(`当前已配置可用的 taskKind：${details.availableTaskKinds.map(v => safeText(v)).join('、')}`);
+        }
+        if (typeof details.hint === 'string' && details.hint.trim()) lines.push(`修复指引：${safeText(details.hint)}`);
     }
     return lines;
 }

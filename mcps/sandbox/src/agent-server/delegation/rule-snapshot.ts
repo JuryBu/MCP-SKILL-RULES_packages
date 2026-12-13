@@ -22,7 +22,8 @@ const readySchema = z.object({ ...pinBase, state: z.literal('ready'), source: ru
     contentId: z.string().min(1).max(1024) }).strict();
 const unavailableSchema = z.object({ ...pinBase, state: z.literal('unavailable'),
     source: rulesSource.nullable(), code: z.enum(['MODEL_RULES_REQUIRED', 'MODEL_RULES_INVALID']),
-    message: z.string().min(1).max(512) }).strict();
+    message: z.string().min(1).max(2048),
+    details: z.record(z.unknown()).optional() }).strict();
 const pinSchema = z.discriminatedUnion('state', [readySchema, unavailableSchema]);
 
 export type DelegationRulesPin = z.infer<typeof pinSchema>;
@@ -41,6 +42,7 @@ export interface RuleSnapshotSelection {
     profile: Pick<ProviderProfile, 'profileId' | 'revision'>;
     taskModelRulesRef?: unknown;
     globalModelRulesRef: string | null;
+    resolveBaseDir?: string;
 }
 
 export interface FrozenDelegationRules {
@@ -100,7 +102,14 @@ export async function readPinnedDelegationRules(store: StorePort, context: RuleS
     const record = await store.getRecord(pinKey(context));
     if (!record) throw new AgentFault('MODEL_RULES_PIN_REQUIRED', '本次运行开始前尚未固定模型规则，内部派发未启动');
     const pin = decodePin(record.value, context);
-    if (pin.state === 'unavailable') throw new AgentFault(pin.code, pin.message, { runId: pin.runId, pinnedAt: pin.pinnedAt });
+    if (pin.state === 'unavailable') {
+        throw new AgentFault(pin.code, `${pin.message}（模型规则已在本次运行首请求前固定，修正配置或规则文件后请启动新运行生效）`, {
+            ...(pin.details ?? {}),
+            runId: pin.runId,
+            pinnedAt: pin.pinnedAt,
+            source: pin.source,
+        });
+    }
     const frozen = await readReady(store, pin);
     await boundRecords(store, context);
     return { ...frozen, pin };
@@ -149,7 +158,7 @@ export async function pinDelegationRules(store: StorePort, context: RuleSnapshot
                 if (typeof ref !== 'string' || !ref || Buffer.byteLength(ref, 'utf8') > 32768) {
                     throw new AgentFault('MODEL_RULES_INVALID', '模型规则引用须为明确且有界的文件');
                 }
-                const document = await readModelRuleDocument(ref);
+                const document = await readModelRuleDocument(ref, selection.resolveBaseDir);
                 const rules = parseModelRules(document, source);
                 const hash = rules.hash;
                 const pin = readySchema.parse({ ...base, state: 'ready', source, rulesVersion: 'sandbox-agent-model-rules/v1',
@@ -158,7 +167,12 @@ export async function pinDelegationRules(store: StorePort, context: RuleSnapshot
                 prepared = { pin, text: document.text };
             } catch (error) {
                 if (!(error instanceof AgentFault) || !['MODEL_RULES_REQUIRED', 'MODEL_RULES_INVALID'].includes(error.code)) throw error;
-                prepared = { pin: unavailableSchema.parse({ ...base, state: 'unavailable', source, code: error.code, message: error.message }) };
+                const safeMessage = error.message.length > 2048 ? error.message.slice(0, 2045) + '...' : error.message;
+                const safeDetails = error.details && typeof error.details === 'object' && !Array.isArray(error.details)
+                    ? JSON.parse(JSON.stringify(error.details)) as Record<string, unknown>
+                    : undefined;
+                prepared = { pin: unavailableSchema.parse({ ...base, state: 'unavailable', source, code: error.code, message: safeMessage,
+                    ...(safeDetails && Buffer.byteLength(JSON.stringify(safeDetails), 'utf8') <= 8192 ? { details: safeDetails } : {}) }) };
             }
         }
         context.signal?.throwIfAborted();

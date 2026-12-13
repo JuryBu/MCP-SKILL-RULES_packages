@@ -7,6 +7,8 @@ import { ModelCatalog, modelScope, resolveParameters, validateCapabilities } fro
 import type { CatalogPort, ModelEntry } from '../models/catalog.js';
 import { requireEvidence } from '../models/evidence.js';
 import { enrichGoogleCatalogEntry } from '../models/google.js';
+import { checkImageCount } from '../models/image-generation.js';
+import { imagePriceVersion, imageRequestRate } from '../models/google-image-rate.js';
 import { ProfileStore } from '../profiles/profile-store.js';
 import type { ProfilePort } from '../profiles/profile-store.js';
 import { freezeRequest, sha256 } from './assemble.js';
@@ -117,6 +119,7 @@ export function createProviderServices(options: ProviderServiceOptions) {
         if (catalog.profileRevision !== profile.revision || Date.parse(catalog.expiresAt) <= now()) {
             throw new AgentFault('E_CAPABILITY_UNKNOWN', '目录与当前API配置版本不同或已过期');
         }
+        checkImageCount(profile, entry, input.view, now());
         const account = await ledger.read(input.rootBudgetId);
         const metered = account.budget.mode === 'metered';
         if (!metered && (!account.budget.quotaLimitId || !account.quotaLimit)) throw new AgentFault('E_GLOBAL_BUDGET_REQUIRED', '正式Provider必须关联跨全部根任务的供应商总限额');
@@ -161,6 +164,9 @@ export function createProviderServices(options: ProviderServiceOptions) {
         let price = null;
         try { price = requireEvidence(entry.pricing, scope, now()); }
         catch (error) { if (account.budget.mode === 'hard') throw new AgentFault('BUDGET_UNBOUNDED', '当前模型缺少可靠价格，硬预算阻止付费'); }
+        if (metered && nativeImage && !input.view.tools?.length && (!price || price.coversAllParameters === undefined && price.parameterHash === undefined)) {
+            price = imageRequestRate(profile, entry, parameters, price, now());
+        }
         if (price && price.coversAllParameters !== true && price.parameterHash !== sha256(canonicalJson(parameters))) {
             if (metered) price = null;
             else throw new AgentFault('E_PRICE_SCOPE', '冻结价格没有覆盖本次实际参数或明确的最坏情况');
@@ -168,7 +174,9 @@ export function createProviderServices(options: ProviderServiceOptions) {
         const estimate = price ? estimateUpperBound({ price, maxInputTokens: input.inputTokenUpperBound, maxOutputTokens: billableOutputMaximum,
             maxCacheWriteTokens: input.inputTokenUpperBound,
             includesMedia: nativeImage || input.inputModalities.concat(input.outputModalities).some(modality => modality !== 'text'), now: now() }) : null;
-        if (price && price.currency !== account.budget.currency) throw new AgentFault('E_CURRENCY_MISMATCH', '模型价格与根预算币种不同');
+        const unpricedRoot = metered && nativeImage && account.budget.currency === 'XXX'
+            && price?.priceVersion === imagePriceVersion && price.currency === 'USD';
+        if (price && price.currency !== account.budget.currency && !unpricedRoot) throw new AgentFault('E_CURRENCY_MISMATCH', '模型价格与根预算币种不同');
         const reliable = Boolean(input.inputUpperBoundReliable && billableOutputReliable && estimate?.amountMicros !== null && estimate?.amountMicros !== undefined);
         if (!metered && !estimatedAmountMode && !reliable) throw new AgentFault('BUDGET_UNBOUNDED', '本次请求缺少可靠输入或费用上界');
         if (estimatedAmountMode && (estimate?.amountMicros === null || estimate?.amountMicros === undefined || estimate.amountMicros < 1)) {
@@ -181,7 +189,7 @@ export function createProviderServices(options: ProviderServiceOptions) {
             view: input.view, stream: streaming, parameters, rootBudgetId: input.rootBudgetId, pricingSnapshot: price ?? undefined,
             requirePricingSnapshot: account.budget.mode === 'hard' || Boolean(account.quotaLimit), frozenAt: new Date(now()).toISOString(),
             timeoutMs: input.timeoutMs, deadlineAt: new Date(deadline).toISOString() });
-        return { adapter, snapshot, upperBound: { currency: account.budget.currency, amountMicros: estimate?.amountMicros ?? null,
+        return { adapter, snapshot, upperBound: { currency: account.budget.currency, amountMicros: unpricedRoot ? null : estimate?.amountMicros ?? null,
             reliable, source: reliable ? 'price_table' : 'estimated', sourceRef: price?.sourceRef ?? 'explicit-estimated-root-budget',
             ...(!reliable ? { estimateBasis: { inputTokens: input.inputTokenUpperBound, outputTokens: billableOutputMaximum,
                 outputLimitKind: visibleOutputOnly ? 'visible_tokens' : entry.parameters.maxOutputTokens?.value?.outputLimitKind ?? 'all_output_tokens',
@@ -201,6 +209,7 @@ export function createProviderServices(options: ProviderServiceOptions) {
         if (catalog.profileRevision !== profile.revision || Date.parse(catalog.expiresAt) <= now()) {
             throw new AgentFault('E_CAPABILITY_UNKNOWN', '计数目录与当前API配置版本不同或已过期');
         }
+        checkImageCount(profile, entry, view, now());
         return tokenCounter.countTokens(profileId, modelId, view, signal, deadlineAt,
             requestParameters(entry, profile, parameters, now(), 'count').parameters, identity);
     };

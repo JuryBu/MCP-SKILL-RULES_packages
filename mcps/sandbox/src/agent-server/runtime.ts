@@ -77,6 +77,9 @@ export interface RunData extends RunSnapshot {
     lastCommand?: { actionId: string; contentId: string; exitCode: number | null };
     lastSuccessfulActionId?: string | null;
     lastSuccessfulAttemptId?: string | null;
+    onTerminalEvent?: JsonValue;
+    callerHost?: string | null;
+    callerConversationId?: string | null;
 }
 
 export type CleanupEvidence = 'no_resources_created' | 'resources_released' | 'unconfirmed';
@@ -577,6 +580,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             activeInputId: null, stopTarget: null, executorAvailable: Boolean(executor), resultContentId: null, failure: null,
             initiator: structuredClone(command.client), continuationInteractionId: null, resumeRequired: false };
         run.options = structuredClone(command.params.options ?? {});
+        if (command.params.onTerminalEvent !== undefined) run.onTerminalEvent = structuredClone(command.params.onTerminalEvent as JsonValue);
+        if (typeof command.params.callerHost === 'string') run.callerHost = command.params.callerHost;
+        if (typeof command.params.callerConversationId === 'string') run.callerConversationId = command.params.callerConversationId;
         const input = createInput(run.conversationId, runId, 'queue', command.params.input, 1, command.params);
         conversation.value.activeRunId = runId;
         conversation.value.runEpoch = run.runEpoch;

@@ -45,7 +45,9 @@ test('native layout reserves a full-resolution image beside details and above st
         assert.ok(image.rectangle.row + image.rectangle.rows <= 29 - 9);
         const rendered = renderer.render(page, 91, 29);
         assert.doesNotMatch(rendered, /\x1b_G|\x1bP/);
-        assert.equal(renderer.render(page, 91, 29), '');
+        const secondFrame = renderer.render(page, 91, 29);
+        assert.match(secondFrame, /^(?:\x1b\[\d+;\d+H\x1b\[\?25h)?$/);
+        assert.doesNotMatch(secondFrame, /\x1b\[2J|正文保持在图像右侧/);
         assert.equal(graphicsSummary('native', true), '高清动画（原生CMD）');
         assert.equal(renderer.nativeImage(page, 40, 15), undefined);
     } finally { renderer.dispose(); }
@@ -66,16 +68,17 @@ test('queued native start does not advertise readiness; ready presents after ter
     assert.deepEqual(events.slice(-3), ['hide', 'close', 'terminal']);
 });
 
-test('resize and transcript scrolling hide native surface before repaint and reanchor only the new layout', async () => {
+test('transcript scrolling preserves native surface without hiding; resize hides native surface before repaint and reanchors new layout', async () => {
     const { ui, output, events, frames, receive } = fixture();
     try {
         ui.startNativeGraphics(); receive({ type: 'ready' }); await flush(ui);
         events.length = 0; await ui.printTranscript('只有一份正文');
-        assert.equal(events[0], 'hide'); assert.equal(events[1], 'terminal'); await flush(ui);
-        assert.equal(frames.at(-1).reanchor, true);
+        await flush(ui);
+        assert.equal(events.includes('hide'), false);
+        assert.equal(events.includes('terminal'), true);
         events.length = 0; output.columns = 110; output.rows = 35; await ui.resizeTerminal(); await flush(ui);
         assert.equal(events[0], 'hide'); assert.equal(frames.at(-1).reanchor, true);
-        assert.equal(frames.at(-1).rectangle.row, 8);
+        assert.equal(frames.at(-1).rectangle.row, 3);
     } finally { await ui.finish(0); }
 });
 

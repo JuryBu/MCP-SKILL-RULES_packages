@@ -80,6 +80,71 @@ function modelPriorityScore(entry: Record<string, unknown>, currentModelId?: str
     return score;
 }
 
+export function extractImageGenerationSpec(entry: Record<string, unknown>): Record<string, unknown> | null {
+    const raw = entry.imageGeneration;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if (obj.status === 'supported' && obj.value && typeof obj.value === 'object' && !Array.isArray(obj.value)) {
+        return { ...(obj.value as Record<string, unknown>), sourceRef: (obj.value as Record<string, unknown>).sourceRef ?? obj.sourceRef, observedAt: (obj.value as Record<string, unknown>).observedAt ?? obj.observedAt };
+    }
+    if (obj.status === 'unsupported' || obj.status === 'unknown') return null;
+    return obj;
+}
+
+export function formatImageGenerationSummary(entry: Record<string, unknown>): string {
+    const spec = extractImageGenerationSpec(entry);
+    if (!spec) return '';
+    const parts: string[] = [];
+    const maxRefs = typeof spec.maxReferenceImages === 'number' ? spec.maxReferenceImages : null;
+    const recRefs = typeof spec.recommendedReferenceImages === 'number' ? spec.recommendedReferenceImages : null;
+    if (maxRefs !== null) parts.push(`最多${maxRefs}参考图`);
+    else if (recRefs !== null) parts.push(`建议${recRefs}参考图`);
+    const sizes = Array.isArray(spec.imageSizes) ? spec.imageSizes.filter(s => typeof s === 'string') : [];
+    if (sizes.length) parts.push(sizes.join('/'));
+    return parts.length ? ` · 生图(${parts.join('·')})` : ' · 支持生图';
+}
+
+export function formatImageGenerationLines(entry: Record<string, unknown>): string[] {
+    const spec = extractImageGenerationSpec(entry);
+    if (!spec) return [];
+    const lines: string[] = [];
+    const limits = spec.referenceLimits && typeof spec.referenceLimits === 'object' && !Array.isArray(spec.referenceLimits)
+        ? spec.referenceLimits as Record<string, unknown> : undefined;
+    const subParts: string[] = [];
+    if (limits) {
+        if (typeof limits.characters === 'number') subParts.push(`角色最多 ${limits.characters} 张`);
+        if (typeof limits.objects === 'number') subParts.push(`物品最多 ${limits.objects} 张`);
+        if (typeof limits.style === 'number') subParts.push(`风格最多 ${limits.style} 张`);
+    }
+    const refParts: string[] = [];
+    if (typeof spec.maxReferenceImages === 'number') {
+        refParts.push(`最多 ${spec.maxReferenceImages} 张${subParts.length ? `（其中${subParts.join('、')}）` : ''}`);
+    } else if (subParts.length) {
+        refParts.push(subParts.join('、'));
+    }
+    if (typeof spec.recommendedReferenceImages === 'number' && spec.recommendedReferenceImages !== spec.maxReferenceImages) {
+        refParts.push(`建议不超过 ${spec.recommendedReferenceImages} 张`);
+    }
+    if (refParts.length) lines.push(`参考图：${refParts.join(' · ')}`);
+    const sizes = Array.isArray(spec.imageSizes) ? spec.imageSizes.filter(s => typeof s === 'string') : [];
+    const ratios = Array.isArray(spec.aspectRatios) ? spec.aspectRatios.filter(s => typeof s === 'string') : [];
+    if (sizes.length) lines.push(`支持分辨率：${sizes.join(' / ')}`);
+    if (ratios.length) lines.push(`支持宽高比（${ratios.length} 种${spec.aspectRatiosPartial === true ? '，官方仅列出部分比例' : ''}）：${ratios.join(', ')}`);
+    if (typeof spec.defaultAttachmentBytes === 'number' && Number.isFinite(spec.defaultAttachmentBytes)) {
+        lines.push(`本次材料合计默认上限 ${(spec.defaultAttachmentBytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MiB（含编码和文字）`);
+    }
+    if (spec.refreshRequired === true) {
+        lines.push('当前目录缺少部分参数，请先刷新模型列表');
+    }
+    const src = [
+        typeof spec.sourceRef === 'string' && spec.sourceRef ? `来源 ${spec.sourceRef}` : '',
+        typeof spec.observedAt === 'string' && spec.observedAt ? `核验 ${localTime(spec.observedAt)}` : '',
+        typeof spec.expiresAt === 'string' && spec.expiresAt ? `有效至 ${localTime(spec.expiresAt)}` : '',
+    ].filter(Boolean);
+    if (src.length) lines.push(`规格依据：${src.join(' · ')}`);
+    return lines;
+}
+
 export function buildModelPickerCatalog(
     rawEntries: Record<string, unknown>[],
     options: {
@@ -154,6 +219,7 @@ export function buildModelPickerCatalog(
                 ? ` · 按模型ID默认路由（可见路由：${[routeId, ...alternateRoutes].join('/')}）`
                 : ` · 仅用默认路由（另见备用：${alternateRoutes.join('/')}）`)
             : routeId ? ` · 路由 ${routeId}` : '';
+        const imageHint = formatImageGenerationSummary(entry);
         return {
             modelId,
             routeId,
@@ -161,7 +227,7 @@ export function buildModelPickerCatalog(
             hasDistinctRoutes,
             displayName,
             label,
-            detail: `${currentTag}${modelId} · ${tools.label}${routeHint}`,
+            detail: `${currentTag}${modelId} · ${tools.label}${imageHint}${routeHint}`,
             toolSupported: tools.supported,
             toolLabel: tools.label,
             raw: entry,

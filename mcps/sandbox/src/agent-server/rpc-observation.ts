@@ -5,11 +5,11 @@ import { isTerminal } from './state-machine.js';
 import { failureArtifactReference } from './rpc-failure-artifact.js';
 
 const batchReadMethods = new Set([
-    'server.info', 'server.getReceipt', 'server.readCommandResult',
+    'server.info', 'server.describeMethod', 'server.getReceipt', 'server.readCommandResult',
     'conversations.get', 'conversations.list', 'conversations.readHistory', 'conversations.readArtifact',
     'conversations.listArtifacts', 'conversations.context', 'conversations.export',
     'runs.get', 'runs.list', 'runs.observe', 'inputs.list', 'events.read',
-    'profiles.list', 'profiles.get', 'models.list', 'models.get', 'budgets.get',
+    'profiles.list', 'profiles.get', 'models.list', 'models.get', 'budgets.get', 'budgets.listLimits',
 ]);
 
 function bytes(value: unknown): number { return Buffer.byteLength(canonicalJson(value)); }

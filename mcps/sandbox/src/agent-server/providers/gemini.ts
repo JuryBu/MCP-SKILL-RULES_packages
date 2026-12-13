@@ -1,6 +1,7 @@
 import { AgentFault } from '../protocol.js';
 import type { JsonObject, JsonValue } from '../protocol.js';
 import { normalizeUsage } from '../accounting/usage.js';
+import { pairedMediaRecords } from './gemini-media.js';
 import { arrayObjects, assembleResponse, checkToolResults, freezeOwned, gateDeclaredTools, immutableJson, mediaBlock, objectValue, parseArguments, requireRoute, stringValue, validateTools, verifySnapshot } from './assemble.js';
 import { attemptTimeout, decodeResponse, endpointUrl } from './http.js';
 import { requestProviderResponse } from './streaming.js';
@@ -65,12 +66,16 @@ function normalizeGeminiResponse(attemptId: string, raw: RawProviderResponse): N
         const parts = content?.parts;
         if (parts !== undefined && !Array.isArray(parts)) problems.push('E_RESPONSE_SCHEMA');
         if (!Array.isArray(parts)) return;
+        const mediaRecords = pairedMediaRecords(parts.map(part => ({ candidate: candidateIndex, part })));
         parts.forEach((value, index) => {
             const part = objectValue(value);
             const nativeRef = `candidates/${position}/content/parts/${index}`;
             if (!part) { problems.push('E_NATIVE_BLOCK_UNSUPPORTED'); return; }
             const signature = stringValue(part.thoughtSignature ?? part.thought_signature);
-            if (typeof part.text === 'string') {
+            if (mediaRecords.has(index)) {
+                blocks.push({ index, candidateIndex, type: 'server_tool', nativeRef, native: part,
+                    ...(signature ? { thoughtSignature: signature } : {}) });
+            } else if (typeof part.text === 'string') {
                 const block: NativeBlock = { index, candidateIndex, type: 'text', text: part.text, nativeRef, native: part,
                     ...(signature ? { thoughtSignature: signature } : {}), ...(part.thought === true ? { thought: true } : {}) };
                 const previous = blocks.at(-1);
@@ -114,7 +119,10 @@ function normalizeGeminiResponse(attemptId: string, raw: RawProviderResponse): N
     if (!complete) { stop = 'unknown'; problems.push('E_RESPONSE_INCOMPLETE'); }
     if (problems.length && !['truncated', 'refused'].includes(stop)) stop = 'unknown';
     if (complete && !problems.length && stop === 'completed' && toolCalls.length) stop = 'tool_calls';
-    if (complete && !blocks.length && !toolCalls.length && stop === 'completed') { stop = 'unknown'; problems.push('E_RESPONSE_EMPTY'); }
+    if (complete && !blocks.some(block => block.type !== 'server_tool') && !toolCalls.length && stop === 'completed') {
+        stop = 'unknown';
+        problems.push('E_RESPONSE_EMPTY');
+    }
     return freezeOwned({ attemptId, providerRequestId: raw.headers['x-request-id'] ?? raw.headers['x-goog-request-id'] ?? null,
         providerResponseId: stringValue(data.responseId), modelId: stringValue(data.modelVersion), routeId: null,
         blocks, toolCalls, stop: { kind: stop, native: blocked ?? reasons }, usage: normalizeUsage('gemini', data.usageMetadata),

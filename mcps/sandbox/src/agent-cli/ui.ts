@@ -14,7 +14,7 @@ import type { MascotState } from './graphics/assets.js';
 import { editDraftText } from './editor.js';
 import { artifactMetadata, formatExecutionText, humanJson } from './presentation.js';
 import { renderStyledMarkdownLines, type StyledLine } from './markdown-render.js';
-import { buildModelPickerCatalog } from './model-picker.js';
+import { buildModelPickerCatalog, formatImageGenerationLines } from './model-picker.js';
 import { conversationSummary, graphicsSummary, interactiveResultLines, profileCatalogRefreshLines, workspaceUpdateLines } from './ui-results.js';
 import { prepareCliInputReferences } from './references.js';
 import { readConfigurationCliPreferences, refreshSavedProfileCatalog } from './configuration-commands.js';
@@ -979,11 +979,18 @@ export class InteractiveCli {
 
     private profileMenu(profile: Record<string, unknown>): void {
         const profileId = String(profile.profileId);
+        const dispatchPolicy = valueObject(profile.dispatchPolicy);
+        const expiresAtText = typeof dispatchPolicy.expiresAt === 'string' && dispatchPolicy.expiresAt ? dispatchPolicy.expiresAt : '';
+        const expired = Boolean(expiresAtText && Number.isFinite(Date.parse(expiresAtText)) && Date.parse(expiresAtText) <= Date.now());
+        const dispatchDetail = dispatchPolicy.enabled === false ? '当前已停发新请求'
+            : expired ? `已过期停发（${localTime(expiresAtText)}），可在此调整或留空`
+            : expiresAtText ? `有效至 ${localTime(expiresAtText)}` : '日期与累计费用均可留空';
+        const boundLimitId = typeof profile.quotaLimitId === 'string' && profile.quotaLimitId.trim() ? profile.quotaLimitId.trim() : null;
         this.menu = { title: String(profile.label ?? profileId), index: 0, items: [
             { label: '为当前对话选择模型', action: () => this.chooseProfile(profile) },
             { label: '编辑名称与API地址', action: () => this.profileForm({ label: String(profile.label), protocol: String(profile.protocol), url: String(profile.baseUrl) }, profile) },
             { label: '来源、用途与备注（可选）', detail: String(valueObject(profile.information).purpose ?? '保存这份Key配置的说明'), action: () => this.profileInformationForm(profile) },
-            { label: '停止新请求的条件（可选）', detail: valueObject(profile.dispatchPolicy).enabled === false ? '当前已停发新请求' : '日期与累计费用均可留空', action: () => this.profileDispatchPolicyForm(profile) },
+            { label: '停止新请求的条件（可选）', detail: dispatchDetail, action: () => this.profileDispatchPolicyForm(profile) },
             { label: profile.credentialRef ? '更新/轮换Key · 全程遮挡' : '填写Key · 全程遮挡', action: () => this.keyForm(profile) },
             { label: '从私有文件导入API Key（仅服务端读取）', disabled: supportsServerSecretImport() ? undefined : '服务端文件导入隐藏通道尚未安装', action: () => {
                 this.openForm('服务端隐藏Key导入', [
@@ -998,7 +1005,44 @@ export class InteractiveCli {
                 });
             } },
             { label: '校验配置（无模型请求）', action: async () => { await this.perform(['profile', 'validate', profileId]); } },
-            { label: '配置供应商总限额并关联此Profile', detail: String(profile.quotaLimitId ?? '尚未关联总限额'), action: () => this.quotaLimitForm(profile) },
+            { label: '配置新的供应商总限额并关联此Profile', detail: boundLimitId ? `当前已绑定 ${boundLimitId}` : '尚未关联总限额', action: () => this.quotaLimitForm(profile) },
+            ...(boundLimitId ? [
+                { label: '查看已关联总限额余额与冻结明细', detail: boundLimitId, action: async () => {
+                    const res = await this.client.request<Record<string, unknown>>('budgets.listLimits', { quotaLimitId: boundLimitId });
+                    if (!res.ok) { this.showError(res); return; }
+                    const limits = Array.isArray(res.data?.items) ? res.data.items as Record<string, unknown>[] : [];
+                    if (!limits.length) {
+                        this.details = [`未在本地账本找到总限额 ${boundLimitId}，可选择「解除此 Profile 的总限额绑定」`];
+                    } else {
+                        const fmt = (micros: unknown, cur: unknown) => typeof micros === 'number' ? `${cur ?? ''} ${(micros / 1_000_000).toFixed(4).replace(/\.?0+$/, '')}`.trim() : '未知';
+                        this.details = limits.flatMap(lim => {
+                            const statusNotes = [
+                                lim.overdrawn === true ? '状态：已超支' : '',
+                                typeof lim.unsettledCalls === 'number' && lim.unsettledCalls > 0 ? `未结清预留：${lim.unsettledCalls} 笔` : '',
+                                lim.blockedReason ? `停用原因：${lim.blockedReason}` : '',
+                            ].filter(Boolean);
+                            return [
+                                `总限额ID：${lim.quotaLimitId}（模式：${lim.amountMode ?? 'hard'}）`,
+                                `上限：${fmt(lim.maxCostMicros, lim.currency)} · 已用：${fmt(lim.spentMicros, lim.currency)} · 冻结：${fmt(lim.heldMicros, lim.currency)} · 剩余：${fmt(lim.remainingMicros, lim.currency)}`,
+                                `来源：${lim.sourceRef ?? '未提供'}${statusNotes.length ? ` · ${statusNotes.join(' · ')}` : ''}`,
+                            ];
+                        });
+                    }
+                    this.detailsOffset = 0; this.detailCache = undefined;
+                } },
+                { label: '解除此 Profile 的总限额绑定（保留原账本）', detail: `取消关联 ${boundLimitId}，改为无默认总限额锁，历史账本原样保留`, action: () => {
+                    this.menu = {
+                        title: `确认解除总限额绑定 · ${boundLimitId}`,
+                        index: 0,
+                        context: ['解除后本 Profile 默认不再受该旧历史总限额锁限制；原有账本记录保持不变。'],
+                        items: [
+                            { label: '确认解除绑定', detail: '解除后不再绑定该旧总限额，原有历史费用账本完整保留', action: () => this.saveProfileDetails(profile, { quotaLimitId: null }) },
+                            { label: '取消并返回', action: () => this.profileMenu(profile) },
+                        ],
+                        back: () => this.profileMenu(profile),
+                    };
+                } },
+            ] : []),
             ...(this.profileCatalogRefreshes.has(profileId) ? [{ label: '查看上次保存后的模型目录刷新详情', action: async () => {
                 const refresh = this.profileCatalogRefreshes.get(profileId)!;
                 const result = valueObject(refresh.result);
@@ -1175,8 +1219,22 @@ export class InteractiveCli {
             this.details = [`目录状态：${({ current: '当前有效', expired: '已过期', future: '记录时间超前', missing: '尚无目录', unknown: '时间信息不完整' } as Record<string, string>)[freshness] ?? freshness}`,
                 `模型总数：${picker.total} 个可用`,
                 `获取时间：${localTime(catalog.observedAt)}`, `有效期：${localTime(catalog.expiresAt)}`,
-                ...allModels.flatMap(model => [String(model.displayName ?? model.modelId) + (model.retired ? '（已退役）' : '') + ` (${model.modelId})`,
-                    ...['contextWindow', 'maxOutputTokens', 'pricing', 'tools', 'streaming'].flatMap(name => { const evidence = valueObject(model[name]); return Object.keys(evidence).length ? [`${name}：${evidence.status ?? '未知'} · ${evidence.source ?? '来源未记录'} · ${evidence.sourceRef ?? ''} · ${localTime(evidence.observedAt)}`] : []; })])];
+                ...allModels.flatMap(model => {
+                    const labels: Record<string, string> = { contextWindow: '上下文窗口', maxOutputTokens: '最大输出', pricing: '计费单价', tools: '工具能力', streaming: '流式输出' };
+                    const rates = valueObject(valueObject(model.advertised).textRates);
+                    const fmtRate = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? String(v) : '未提供';
+                    const hasAnyRate = [rates.input, rates.cacheRead, rates.output].some(v => typeof v === 'number' && Number.isFinite(v));
+                    const rateParts = hasAnyRate ? [
+                        `输入 ${fmtRate(rates.input)}`,
+                        `缓存读 ${fmtRate(rates.cacheRead)}`,
+                        `输出 ${fmtRate(rates.output)}`,
+                        ...(typeof rates.currency === 'string' && rates.currency ? [`（${rates.currency}）`] : []),
+                    ] : [];
+                    return [String(model.displayName ?? model.modelId) + (model.retired ? '（已退役）' : '') + ` (${model.modelId})`,
+                        ...['contextWindow', 'maxOutputTokens', 'pricing', 'tools', 'streaming'].flatMap(name => { const evidence = valueObject(model[name]); return Object.keys(evidence).length ? [`${labels[name] ?? name}：${evidence.status ?? '未知'} · ${evidence.source ?? '来源未记录'} · ${evidence.sourceRef ?? ''} · ${localTime(evidence.observedAt)}`] : []; }),
+                        ...formatImageGenerationLines(model),
+                        ...(rateParts.length ? [`厂商展示单价（参考，订阅实扣以实际回执为准）：${rateParts.join(' · ')}`] : [])];
+                })];
             this.detailsOffset = 0; this.detailCache = undefined;
         } });
         items.push({ label: '手工输入精确模型ID', action: () => this.openForm('选择模型', [{ key: 'model', label: '精确模型ID', required: true }], async values => {
@@ -1521,8 +1579,9 @@ export class InteractiveCli {
 
     private quotaLimitForm(profile?: Record<string, unknown>): void {
         if (!METHOD_SPECS['budgets.configureLimit']) { this.log('供应商总限额能力尚未安装'); return; }
-        const quotaLimitId = String(profile?.quotaLimitId ?? 'limit-' + randomUUID());
-        this.openForm('供应商总限额（所有关联根任务共同使用）', [
+        // Always default to a fresh limit ID so users don't accidentally collide with an immutable historical quotaLimitId.
+        const quotaLimitId = 'limit-' + randomUUID();
+        this.openForm('供应商总限额（所有关联根任务共同使用；已有总限额不可变，新设请用新ID）', [
             { key: 'amountMode', label: '金额约束（estimated允许单次实际费超估算）', choices: ['hard', 'estimated'], defaultValue: 'hard', required: true },
             { key: 'id', label: '总限额ID', defaultValue: quotaLimitId, required: true },
             { key: 'currency', label: '三字母币种', defaultValue: 'USD', required: true },

@@ -75,13 +75,19 @@ function asProviderFault(error: unknown): ProviderFault {
 }
 
 function identifyFailure(fault: ProviderFault, attempt: ProviderAttempt): ProviderFault {
-    return new ProviderFault(fault.code, fault.message, { acceptance: fault.acceptance, phase: fault.phase,
+    const identified = new ProviderFault(fault.code, fault.message, { acceptance: fault.acceptance, phase: fault.phase,
         httpStatus: fault.httpStatus, nativeCode: fault.nativeCode, nativeReason: fault.nativeReason,
         transportCause: fault.transportCause, transportPhase: fault.transportPhase, retryAfterMs: fault.retryAfterMs,
         retryable: fault.retryable, rawResponse: fault.rawResponse,
         partialResponse: fault.partialResponse ? { ...fault.partialResponse, usage: normalizeScopedProviderUsage(fault.partialResponse.usage, attempt.snapshot.endpoint) } : undefined,
         usage: fault.usage ? normalizeScopedProviderUsage(fault.usage, attempt.snapshot.endpoint) : undefined,
         attemptId: attempt.attemptId, actionId: attempt.snapshot.actionId });
+    if (fault.acceptance === 'not_sent' && fault.code.startsWith('E_PROFILE_') && fault.details && identified.details) {
+        for (const key of ['profileId', 'expiresAt', 'maxCumulativeCost', 'spend']) {
+            if (Object.hasOwn(fault.details, key)) identified.details[key] = fault.details[key];
+        }
+    }
+    return identified;
 }
 
 function routeChecked(snapshot: RequestSnapshot, response: NormalizedResponse): NormalizedResponse {

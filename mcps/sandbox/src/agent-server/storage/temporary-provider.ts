@@ -4,6 +4,7 @@ import type { DispatchJournalPort, PreparedDispatch, RecordedFailure } from '../
 import type { NormalizedResponse, ProviderAttempt } from '../providers/types.js';
 import type { UpperBound } from '../accounting/budget-ledger.js';
 import { settlementForResponse } from '../accounting/settlement.js';
+import { objectValue } from '../providers/assemble.js';
 import { failureHasExecutionEvidence, failureUsageResponse, financialInputTokens, nextProviderUsageRevision, preserveKnownProviderCharges, settlementForFailure } from '../providers/failure-accounting.js';
 import type { StorePort, StoreTransition } from './port.js';
 import type { SqliteStore } from './sqlite.js';
@@ -199,13 +200,21 @@ export class AgentDispatchJournalPort implements DispatchJournalPort {
                 ...(calculated.postResponseUpperBound ? { postResponseUpperBound: { ...calculated.postResponseUpperBound,
                     sourceRef: `sha256:${sha256(calculated.postResponseUpperBound.sourceRef)}`,
                     priceVersion: `sha256:${sha256(calculated.postResponseUpperBound.priceVersion)}` } } : {}),
-                charges: calculated.charges.map(charge => ({ ...charge, usage: {
-                    basis: charge.amountMicros === null ? 'incomplete' : charge.kind === 'calculated' ? 'frozen_price_reported_usage' : 'provider_reported_cost',
-                    priceFingerprint: price ? this.hashCanonical(entry.intent.conversationId, price) : null,
-                    sourceFingerprint: price ? sha256(price.sourceRef) : null,
-                    inputTokens: financialInputTokens(response.usage), outputTokens: response.usage.outputTokens,
-                    cacheReadTokens: response.usage.cacheReadTokens, cacheWriteTokens: response.usage.cacheWriteTokens,
-                    reasoningTokens: response.usage.reasoningTokens } })) };
+                charges: calculated.charges.map(charge => {
+                    const estimate = objectValue(objectValue(charge.usage)?.conservativeEstimate);
+                    const amount = estimate?.amountMicros;
+                    const estimated = !calculated.complete && charge.amountMicros === null && charge.currency !== 'XXX'
+                        && estimate?.kind === 'conservative_estimate' && estimate.currency === charge.currency
+                        && typeof amount === 'number' && Number.isSafeInteger(amount) && amount >= 0;
+                    return { ...charge, usage: {
+                        ...(estimated ? { conservativeEstimateMicros: amount } : {}),
+                        basis: charge.amountMicros === null ? 'incomplete' : charge.kind === 'calculated' ? 'frozen_price_reported_usage' : 'provider_reported_cost',
+                        priceFingerprint: price ? this.hashCanonical(entry.intent.conversationId, price) : null,
+                        sourceFingerprint: price ? sha256(price.sourceRef) : null,
+                        inputTokens: financialInputTokens(response.usage), outputTokens: response.usage.outputTokens,
+                        cacheReadTokens: response.usage.cacheReadTokens, cacheWriteTokens: response.usage.cacheWriteTokens,
+                        reasoningTokens: response.usage.reasoningTokens } };
+                }) };
             const memoryBytes = maySave ? this.measure(response) : 0;
             let saved = Boolean(entry.response);
             if (!saved && maySave) {

@@ -79,7 +79,13 @@ export async function handleAgentCall(input: unknown): Promise<RpcResult> {
     try {
         const call = AgentParamsSchema.parse(input);
         const params = validateAgentCallParams(call.action, call.params);
-        if (call.action === 'conversations.create') {
+        if (call.action === 'conversations.create' || call.action === 'runs.start' || call.action === 'runs.startInteractive') {
+            if (params.callerHost !== undefined && params.callerHost !== call.callerHost) {
+                throw new AgentFault('INVALID_PARAMS', 'params.callerHost 与外层 callerHost 不一致，请保持同一调用方身份');
+            }
+            if (params.callerConversationId !== undefined && params.callerConversationId !== call.callerConversationId) {
+                throw new AgentFault('INVALID_PARAMS', 'params.callerConversationId 与外层 callerConversationId 不一致，请保持同一调用方身份');
+            }
             params.callerHost = call.callerHost;
             params.callerConversationId = call.callerConversationId;
         }
@@ -110,7 +116,9 @@ export function presentAgentResult(result: RpcResult) {
 export function registerAgent(server: McpServer): void {
     const description = '外部API模型会话入口，与人工sandbox_agent CLI共用独立Agent Server。'
         + '用户指定或任务确需外部模型时使用；普通辅助继续使用宿主原生子代理和工具。callerHost/callerConversationId显式标识外部主调用方，params.conversationId标识Agent会话。'
-        + 'action为正式RPC方法，params按该方法schema填写，server.info返回实际已安装能力。创建须选temporary/ttl/archive，ttl须给时长。'
+        + 'action为正式RPC方法，params按该方法schema填写，server.info返回实际已安装能力与异步终态事件配置，server.describeMethod可查任意方法参数与示例。创建须选temporary/ttl/archive，ttl须给时长。'
+        + '调用models.get可查看模型完整能力与溯源（生图模型含imageGeneration多参考图上限、支持分辨率与宽高比）；传递多张本地参考图先调conversations.references.prepare(kind="file",source=本地路径)，再放进runs.start/startInteractive的input.references数组。'
+        + '异步执行支持可选onTerminalEvent在终态/等待批准时向已配置的本机事件发射器发出脱敏事件（同步写入runtime/run-terminal-events.jsonl）；调用方配合communication_events(provider="local_event",source={topic_pattern:"sandbox.run.*"},match={conditions:[{field:"callerHost",op:"eq",value:"<宿主>"},{field:"callerConversationId",op:"eq",value:"<当前对话ID>"}]})即可自动单方定向唤醒，避免盲挂固定定时器等待。'
         + '普通资料按当前账号权限读取，写入限批准根，危险动作交主调用方批准。内部子任务默认关闭，明确启用后最多一层，规则、模型、权限及预算由主调用方指定；内部模型禁止调用模型类MCP工具。'
         + '写命令保留稳定clientCommandId；临时新建省略时由共同客户端取得服务端命令号，显式旧号沿原号查询。控制租约由共同客户端取得，接管须显式takeover。'
         + '费用默认hard；只有新累计额度definition.amountMode=estimated与根budget.costMode=estimated同时显式时才按估计运行，单次实际费用可超过估计。estimated累计额度的未知费用保留原预留并阻止同额度新增预留和派发。'

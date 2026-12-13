@@ -205,7 +205,7 @@ export interface CostEstimate {
 export interface UsagePricingContext {
     reasoningZero?: { source: 'frozen_request'; snapshotHash: string;
         parameter: 'generationConfig.thinkingConfig.thinkingBudget'; value: 0 };
-    inputCachePolicy?: 'hold' | 'conservative_upper_bound';
+    inputCachePolicy?: 'hold' | 'conservative_upper_bound' | 'uniform_input';
 }
 
 export interface ReportedUsageUpperBound {
@@ -259,9 +259,11 @@ export function priceUsage(usage: NormalizedUsage, price: PriceEntry, now = Date
     }
     let input = usage.inputUncachedTokens;
     let cached = usage.cacheReadTokens;
-    if (usage.inputIncludesCache && price.inputUncached === price.inputCacheRead && usage.inputTokens !== null) {
+    if (usage.inputIncludesCache && usage.inputTokens !== null
+        && (price.inputUncached === price.inputCacheRead || context.inputCachePolicy === 'uniform_input')) {
         input = usage.inputTokens;
         cached = 0;
+        if (context.inputCachePolicy === 'uniform_input') assumptions.push('published_single_input_rate');
     }
     let output = usage.outputTokens;
     let amount = 0n;

@@ -16,7 +16,7 @@ const waitSchema = z.object({ childRunId: z.string().uuid(), waitMs: z.number().
 const cancelSchema = z.object({ childRunId: z.string().uuid() }).strict();
 
 export const DELEGATION_FUNCTION_SCHEMAS: readonly ModelFunctionSchema[] = [
-    { type: 'function', name: 'child_spawn', description: '在可信调用方已开启时，按固定模型规则启动一层独立子任务，共用原根预算。',
+    { type: 'function', name: 'child_spawn', description: '在可信调用方已开启时，按固定模型规则启动一层独立子任务，共用原根预算。规则文件由会话 options.modelRulesRef 或 API 配置 globalModelRulesRef 在本次运行首请求前固定，taskKind 须命中已固定规则中的条目。',
         parameters: { ...zodObjectSchema(), required: ['taskKind', 'task', 'limits'], properties: {
             taskKind: { type: 'string' }, task: { type: 'string' }, contextRefs: { type: 'array', items: { type: 'string' }, maxItems: 64 },
             writeRoots: { type: 'array', items: { type: 'string' }, maxItems: 32 }, limits: { ...zodObjectSchema(),

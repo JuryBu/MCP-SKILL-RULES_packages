@@ -39,5 +39,13 @@ export function assertProfileCanSend(profile: ProviderProfile, spend?: ProfileSp
     if (decision.allowed) return;
     const descriptions = { disabled: '此API配置已在本地停止新请求', expired: '此API配置已达到所设到期时间',
         cost_limit: '此API配置已达到所设累计费用', cost_unresolved: '此API配置设置了累计费用停止条件，现有费用仍待核实' };
-    throw new ProviderFault(`E_PROFILE_${decision.reason.toUpperCase()}`, descriptions[decision.reason as keyof typeof descriptions], { acceptance: 'not_sent' });
+    const limit = profile.dispatchPolicy?.maxCumulativeCost;
+    const error = new ProviderFault(`E_PROFILE_${decision.reason.toUpperCase()}`, descriptions[decision.reason as keyof typeof descriptions], { acceptance: 'not_sent' });
+    Object.assign(error.details!, {
+        profileId: profile.profileId, expiresAt: decision.expiresAt,
+        maxCumulativeCost: limit ? { currency: limit.currency, amountMicros: limit.amountMicros } : null,
+        spend: spend ? { amountMicros: spend.amountMicros, currency: spend.currency, status: spend.status,
+            sourceRef: spend.sourceRef, observedAt: spend.observedAt } : null,
+    });
+    throw error;
 }

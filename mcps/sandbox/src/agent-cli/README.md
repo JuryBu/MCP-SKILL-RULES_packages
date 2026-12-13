@@ -2,7 +2,11 @@
 
 构建后的入口为 `dist/agent-cli/main.js`，npm bin 名为 `sandbox_agent`。人工 CLI 与 MCP `sandbox_agent/sandbox_grok` 共用独立的 Agent Server，由核心管理执行、存储、权限和模型调用。本页说明源码接口，实际安装的命令与能力以 `--help` 和 `info` 为准。
 
-普通辅助工作继续使用宿主原生子代理和工具，用户指定外部模型或任务确需该模型时，再选择本入口。部署须包含完整 `dist/`、`assets/agent/`、锁定依赖及支持 `node:sqlite` 的 Node 运行时；各供应商和目标终端按实际版本分别验收。
+普通辅助工作继续使用宿主原生子代理和工具，用户指定外部模型或任务确需该模型时，再选择本入口：
+- **生图与多参考图 Fallback**：当宿主内置生图额度不足，或需要精确控制分辨率（`1K`/`2K`/`4K`/`8K`）、宽高比与多张本地参考图（如 Gemini 生图系列最多支持 14 张参考图，具体上限、细分限制、分辨率与宽高比以 `models.get` 返回的 `imageGeneration` 目录证据为准）时，每张本地参考图先调用 `conversations.references.prepare(kind="file", source="<本地路径>")` 一次，按原顺序放入 `runs.startInteractive` / `runs.start` 的 `input.references: [{ referenceId: 返回的 reference.referenceId }, ...]`，不要手抄引用 ID。
+- **普通模型 Fallback 与可控外部会话**：当宿主主力模型配额紧张、需要跨厂商模型并行对照，或需要显式预算上限、工作区写根审批隔离与长上下文自动压缩时，经 `sandbox_agent` 调用已配置的外部模型。涉及外部付费 API 时遵循既定预算与授权边界，遇结果未知先沿原回执查清，不因宿主额度不足擅自静默切走付费通道。
+
+部署须包含完整 `dist/`、`assets/agent/`、锁定依赖及支持 `node:sqlite` 的 Node 运行时；各供应商和目标终端按实际版本分别验收。
 
 ## 脚本与人工入口
 
@@ -30,7 +34,7 @@ sandbox_agent tools list --json
 sandbox_agent tools show <toolId> --json
 ```
 
-工具按需发现，模型内部先使用 `tool_catalog/tool_describe/tool_load`。`read_file` 返回的 `expectedVersion` 用于后续 `write_file`；`run_command` 提供明确的 `application/args/cwd`、实际 `writeSet`、期限、进程树内存和输出上限。命令及共享 MCP 遵守当前任务规则，可靠检测命中本机禁止动作时保留错误和已确认效果，暂停执行并交主调用方处理。
+工具按需发现，模型内部先使用 `tool_catalog/tool_describe/tool_load`。修改已有文件前先用 `read_file` 取得 `expectedVersion` 再 `write_file`；新建尚不存在的文件时 `write_file` 可省略 `expectedVersion`（底层仍以不覆盖原子新建校验，若目标已存在会安全返回 `VERSION_CONFLICT`）。`run_command` 提供明确的 `application/args/cwd`、实际 `writeSet`、期限、进程树内存和输出上限；`stdin` 上限为 `256 KiB`（Windows 下建议直接调用解释器并经 `stdin` 传脚本，如 `node.exe ["-"]`、`python.exe ["-"]`、`powershell.exe ["-NoProfile","-Command","-"]`，子进程已默认设置 `PYTHONIOENCODING=utf-8`，读写文件仍请显式指定 `encoding="utf-8"`）。命令及共享 MCP 遵守当前任务规则，可靠检测命中本机禁止动作时保留错误和已确认效果，暂停执行并交主调用方处理。
 
 内部子任务默认关闭。主调用方明确启用后最多一层，并指定模型、推理强度、写入范围、工具范围和父子预算。CLI `conversation create --allow-subagents` 只开启会话开关，其余配置仍须按正式方法提供。模型名称与推理强度分别设置，按精确模型目录支持的字段选择。
 
@@ -76,7 +80,21 @@ sandbox_agent profile validate <profileId> --json
 sandbox_agent key set <profileId> --secret-file <私有文件> --secret-format env --secret-field <变量名> --revision <配置版本> --json
 sandbox_agent model list --profile <profileId> --json
 sandbox_agent model get <modelId> --profile <profileId> --json
+sandbox_agent budget limits --json
+sandbox_agent profile edit <profileId> --clear-quota-limit --json
+sandbox_agent budget reconcile --attempt-ids <attemptId1,attemptId2> --json
+sandbox_agent rpc server.describeMethod --params '{"method":"runs.startInteractive"}' --json
 ```
+
+`budget limits`（RPC：`budgets.listLimits`）只读查看供应商总限额的上限、已用、冻结与剩余余额；`profile edit --clear-quota-limit` 可解除 Profile 对旧历史总限额的绑定（将引用清空，原有费用账本完整保留）；`server.describeMethod` 只读返回任意已注册 RPC 方法的字段定义与常用示例。
+
+## 异步终态事件唤醒
+
+Agent Server 在运行进入 `succeeded` / `failed` / `cancelled` / `paused` / `outcome_unknown` / `waiting` 时，始终向 `<dataDir>/runtime/run-terminal-events.jsonl` 追加一条脱敏元数据记录（2 MiB 自动轮转，不包含会话正文、提示词、用户本地绝对路径或凭据）。
+
+若在私有配置 `<dataDir>/event-hooks.json`（亦兼容 `<dataDir>/runtime/event-hooks.json`）或环境变量 `SANDBOX_AGENT_EVENT_HOOK_CONFIG` / `SANDBOX_AGENT_EVENT_EMIT_SCRIPT` 中配置了本机事件发射器（HTTP 仅允许 loopback 地址，命令以 `shell: false` 裁剪环境变量异步执行），可在 `runs.start` / `runs.startInteractive` 中传入可选 `onTerminalEvent: { enabled: true, topic?: "sandbox.run.<custom>", events?: [...] }`（MCP 调用方提供 `callerConversationId` 且未显式关闭时亦可自动发射）。外部推送完全异步隔离，失败绝不改变执行状态或费用账本。
+
+对接本机事件总线时，调用方应先创建定向订阅并按自身 `callerHost` 与 `callerConversationId` 双条件过滤（例如 `provider="local_event"`、`source={ topic_pattern: "sandbox.run.*" }`、`match={ conditions: [{ field: "callerHost", op: "eq", value: "<宿主>" }, { field: "callerConversationId", op: "eq", value: "<当前对话ID>" }] }`），确保仅发起任务的对话收到唤醒提醒，并在任务结束后及时退订。
 
 Key 导入只提交 `sourcePath/format/field`，CLI 不读取导入文件。格式为 `plain/env/json`，后两种要求明确字段。配置保存和本地校验不发送模型请求，目录联网刷新使用单独的 `model refresh`。不接受 `--api-key`，通用 `rpc` 入口拒绝凭据与握手方法。
 
@@ -163,7 +181,7 @@ sandbox_agent --conversation <id> artifact save <artifactId> <目标路径> --js
 | 字素编辑、撤销与重做 | 左右/Home/End/Delete/Backspace、Ctrl+Z/Ctrl+Y |
 | 清当前行、返回、取消 | Ctrl+U、Esc、Ctrl+C |
 
-Alt+M 打开模型选择，Alt+W 打开工作区与写入目录，Alt+S 打开设置；对应命令为 `/model`、`/workspace`、`/settings`。
+Alt+M 打开模型选择，Alt+W 打开工作区与写入目录，Alt+S 打开设置；对应命令为 `/model`、`/workspace`、`/settings`，`/usage` 可随时查看本对话与供应商用量及费用估算。
 
 粘贴始终作为一次草稿编辑，多行也不自动发送。草稿上限 1 MiB；收到对应修订的回执后才清理该修订，迟到回执保留后续修改。命令与正文使用不同草稿，`//` 和 `@@` 可发送字面前缀。
 
