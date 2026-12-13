@@ -51,7 +51,7 @@ description: >-
 
 ---
 
-## 三、MCP `sandbox`（v1.20.7+）：`3m0s` 分界、`sandbox_launch` 与 `smart_search`
+## 三、MCP `sandbox`（v2.1.1 / Agent 1.20.10+）：`3m0s` 分界、`sandbox_launch`、`smart_search` 与 `sandbox_agent`
 
 | 状态 / 错误 | 真实含义与处置 |
 |---|---|
@@ -63,7 +63,13 @@ description: >-
 - **`sandbox_exec` vs `sandbox_launch`**：`sandbox_exec` 无 `background`，默认 `30s`，同步传 `timeout <= 120000`（不传 `0` 或 `>=180000`）；预估 `>90～120s` 的长任务直接用 **`sandbox_launch`**（仅传 `command`，启动/`status`/`kill`/`clean` 全程带同一 `ownerId`，`status` 的 `waitSeconds` 守 `30～45` 绝不填 `>=60`）。
 - **内存与数值库**：`sandbox_exec` 的 `code` 与 `command` 互斥、`language="node"` 为 ESM；默认 `maxMemoryMB=256`，编译/浏览器/科学计算/`git fetch`/`push` 调至 `1024～4096`；Windows Job Object 跑 `numpy/scipy/sklearn/torch` 设 `OPENBLAS_NUM_THREADS=1`、`OMP_NUM_THREADS=1` 防虚拟地址提交触发 `💀 memory`。
 - **`smart_search`**：必传 `searchPath`；`exact`（`<0.5s` 首选）｜`fuzzy`｜`smart`（语义，`background=true`）。
-- **`sandbox_codex` / `sandbox_council` / `sandbox_agent`**：`sandbox_codex` 仅主代理可调（`background=true` + `action="check"` + `waitSeconds=45`）；`sandbox_council` 只议不改，托管产物清前先 `gcMode="dryRun"`；`sandbox_agent` 必传 `callerHost="antigravity"` + `callerConversationId`。
+- **`sandbox_codex` / `sandbox_council` / `sandbox_agent`**：`sandbox_codex` 仅主代理可调（`background=true` + `action="check"` + `waitSeconds=45`）；`sandbox_council` 只议不改，托管产物清前先 `gcMode="dryRun"`；`sandbox_agent` 必传真实外层 `callerHost` + `callerConversationId`（`params` 内同时传不一致值会被拒防跨对话串台）。
+- **`sandbox_agent`（1.20.10+）适用场景、三层实查、预算边界与异步事件唤醒**：
+  - **何时使用与授权/预算红线**：日常辅助继续用宿主原生子代理和工具；当宿主生图额度受限或需多张本地参考图/特定分辨率比例（生图 fallback），或宿主主力模型配额紧张/需跨厂商并行对照与预算隔离（普通模型 fallback）时，评估使用 `sandbox_agent`。**额度不足只触发评估、不等于自动新增付费或外传授权**——动用前核清素材可外发范围、允许供应商、根预算与累计限额；遇结果或扣费未明先沿原回执、执行与预算查清，绝不静默切走付费通道或换供应商重投。
+  - **三层能力实查（不写死上限、不跨机假定）**：① 调 `server.info` 查本机服务端版本、已装方法与 `terminalEvents` 配置（各机未升级前不假定具备 `1.20.10+` 能力）；② 核当前调用端实际可用方法/字段（可用 `server.describeMethod` 查任意方法字段与示例）；③ 按具体 `profileId + modelId`（必要时 `routeId`）调 `models.get` 核实真实 `imageGeneration`（多参考图硬上限、分项限制、比例/分辨率支持组合与来源，**以实返为准不写死张数，也不擅自把必需多参考图硬减成单图**）；查历史总限额用 `budgets.listLimits`（CLI：`budget limits` / `profile edit <id> --clear-quota-limit` 保留原账本解绑旧锁）。
+  - **多参考图精确传参**：每张本地图分别调 `conversations.references.prepare(kind="file", source="<本地绝对路径>")`，按原顺序写入 `runs.startInteractive` / `runs.start` 的 `input.references: [{ referenceId: 返回的 reference.referenceId }, ...]`，不手抄引用 ID。
+  - **异步 run 终态定向事件唤醒（免盲挂定时器）**：`emitterConfigured=true` 仅说明服务端已配发射器，须同时确认本机事件能力、交流核心事件入口可用且定向过滤已核才依赖通知——先调 `communication_events(action="subscribe", alias="<短别名>", provider="local_event", source={topic_pattern:"sandbox.run.<批号>", allowed_emitters:["antigravity:sandbox-agent-core"]}, match={conditions:[{field:"callerHost",op:"eq",value:"<宿主>"},{field:"callerConversationId",op:"eq",value:"<当前对话ID>"}]})`（Rust 核心 `field` 以 `payload` 为根勿加 `payload.` 前缀），发 run 时 `params` 附 `onTerminalEvent: { enabled: true, topic: "sandbox.run.<批号>" }`；事件仅为脱敏提醒，**实际结果与费用仍查原回执，等待批准不当作完成**，收齐后及时 `unsubscribe`（私有发射器配置留仓外 `<SANDBOX_AGENT_HOME>/event-hooks.json`）。
+  - **内部工具提效**：`write_file` 新建尚不存在的文件可省 `expectedVersion`（已有文件仍先读再改，撞已有文件报 `VERSION_CONFLICT`）；`run_command` 支持 `<= 256 KiB` `stdin` 传脚本且子进程默认设 `PYTHONIOENCODING=utf-8`（保持 `PYTHONUTF8=0` 避 Python 3.9 `.pth` 崩溃）。
 - **Windows `run_command` 泄漏 DWM 句柄护栏（`antigravity-cli#1188` 实证）**：Windows 下 Antigravity 2.0 每次调内置 `run_command`（含 Turbo 模式）均经 `CreateDesktopW` 新建一次性临时桌面 `WinSta0\exebox-*`，导致 `dwm.exe` 永久泄漏 `+2` 个 `Composition` 句柄直至重启 DWM（本机实测 `4,969` 次精准泄漏 `+9,938` 句柄、拖窗口发粘；`sandbox_exec` 实测 `0` 泄漏）。**明确红线：`run_command` 仅在必须 fallback 或本机内存极度稀缺、防止被 `sandbox` 阻塞死重要进度时才用**；主代理与带 MCP 子代理（`self` 与 `research` 均实测直通 `sandbox` MCP）默认严走 `sandbox`；**因 2.0 内置无 `list_dir`/`grep`，无 MCP 的 `swarm`/`Hydrogen` 仅派已知路径读写/改码或单脚本收尾，勿派反复跑脚本调试或高频查目录的活**；派带 MCP 子代理（尤其 `Hydrogen` 主线或 `research`）时简报顺手点明「查目录/搜码/跑脚本走 `sandbox` MCP 勿调 `run_command`，仅禁 `sandbox_codex` 不禁 `sandbox_exec`」，防 `Hydrogen` 抄近路或把「禁 `sandbox_codex`」误读成禁止 `sandbox`。排障备忘：跑完超大波蜂群后若遇拖窗口发粘且 `dwm.exe` 句柄飙升，重启 `dwm.exe` 即可清零，免误查显卡驱动。
 
 ---
