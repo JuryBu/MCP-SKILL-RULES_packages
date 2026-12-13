@@ -52,14 +52,19 @@ export function usageOverviewLines(overview?: UsageOverview, state = '用量正�
         && typeof cacheMetric.value === 'number' && Number.isFinite(cacheMetric.value) && cacheMetric.value >= 0 && cacheMetric.value <= 1;
     const cacheRate = cacheMetric ? validMetric ? `${(cacheMetric.value! * 100).toFixed(1)}%` : undefined
         : validCache && usage.inputTokens > 0 ? `${(usage.cachedInputTokens! / usage.inputTokens * 100).toFixed(1)}%` : undefined;
+    const fieldLabel = (label: string, metric?: UsageMetric) => metric?.status === 'known' && metric.missingRequests === 0
+        && tokenCount(metric.value) ? label + ' ' + metric.value : undefined;
+    const split = [fieldLabel('输入', usage.metrics?.inputTokens), fieldLabel('输出', usage.metrics?.outputTokens)].filter(Boolean);
+    const cacheCount = fieldLabel('缓存命中', usage.metrics?.cacheReadTokens);
     const tokens = completeTokens ? `本对话 ${totalTokens} token`
-        : partialTokens ? `本对话 已记录 ${totalTokens} token（部分用量）` : undefined;
+        : partialTokens ? `本对话 已记录 ${totalTokens} token（部分用量）`
+        : split.length ? '本对话 ' + split.join(' · ') + ' token' : undefined;
     const balances = account.status === 'reported' ? account.balances.map(balance => `${balance.currency} ${balance.available}`).join(' / ') : '';
     const totalUsed = account.status === 'reported' ? account.balances.filter(balance => balance.totalUsed !== undefined)
         .map(balance => `${balance.currency} ${balance.totalUsed}`).join(' / ') : '';
     if (!options.details) {
         const lines: string[] = [];
-        const usageLine = [tokens, cacheRate ? `缓存率 ${cacheRate}（本对话输入）` : undefined].filter(Boolean).join(' · ');
+        const usageLine = [tokens, cacheRate ? `缓存率 ${cacheRate}（本对话输入）` : cacheCount && cacheCount + ' token'].filter(Boolean).join(' · ');
         if (usageLine) lines.push(usageLine);
         if (usage.amountStatus !== 'unknown' && usage.costs.length) lines.push(`对话费用 ${costsLabel(usage.costs, usage.amountStatus)}`);
         const accountLine = [balances ? `账号余额 ${balances}` : undefined, totalUsed ? `额度已消耗 ${totalUsed}` : undefined].filter(Boolean).join(' · ');
@@ -76,7 +81,8 @@ export function usageOverviewLines(overview?: UsageOverview, state = '用量正�
     const balanceDetails = account.status === 'reported' ? account.balances.map(balance => `${balance.currency} 余额 ${balance.available}`
         + (balance.toppedUp !== undefined ? ` · 充值 ${balance.toppedUp}` : '') + (balance.granted !== undefined ? ` · 赠送 ${balance.granted}` : '')) : [];
     return [tokens ?? '本对话 token：未知，供应商尚未提供完整用量', `缓存率 ${cacheState}（分母为本对话输入）`,
-        ...(totalMetric ? [`用量覆盖：${totalMetric.reportedRequests} 次已报告，${totalMetric.missingRequests} 次缺失`] : []),
+        ...(!cacheRate && cacheCount ? [cacheCount + ' token'] : []),
+        ...(totalMetric ? [`总数报告：${totalMetric.reportedRequests} 次已报告，${totalMetric.missingRequests} 次缺失`] : []),
         ...(cacheMetric ? [`缓存覆盖：${cacheMetric.reportedRequests} 次已报告，${cacheMetric.missingRequests} 次缺失`] : []),
         `对话费用 ${costsLabel(usage.costs, usage.amountStatus)}`,
         `本工具历史账本（${providerScope}）${costsLabel(overview.providerUsage.costs, overview.providerUsage.amountStatus)}`,

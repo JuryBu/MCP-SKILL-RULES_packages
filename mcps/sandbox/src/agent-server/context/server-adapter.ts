@@ -7,7 +7,7 @@ import type { ExecutionPlan } from '../execution.js';
 import type { StateMutationPort, StateMutationScope, StorePort, StoreRecord, StoreTransition, TransitionExpected } from '../storage/port.js';
 import type { ProviderDispatcher } from '../providers/dispatch.js';
 import type { createProviderServices } from '../providers/services.js';
-import { resolveRuntimeOutputBudget } from '../models/catalog.js';
+import { requireModelContextWindow, resolveRuntimeOutputBudget } from '../models/catalog.js';
 import type { NativeSendView, NormalizedResponse, ProviderProfile, RequestSnapshot } from '../providers/types.js';
 import { ProviderFault } from '../providers/types.js';
 import type { UpperBound } from '../accounting/budget-ledger.js';
@@ -639,12 +639,20 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             return { historyEpoch, appendSeq, viewRevision };
         } });
 
+    const windowFor = (entry: Parameters<typeof requireModelContextWindow>[0], profile: ProviderProfile, role: string): number => {
+        try { return requireModelContextWindow(entry, profile, now()); }
+        catch (error) {
+            if (!(error instanceof AgentFault) || error.code !== 'E_CAPABILITY_UNKNOWN') throw error;
+            throw new ContextFault('CONFIG_INVALID', role + ' ' + entry.modelId + '：' + error.message, error.details);
+        }
+    };
+
     const makeSelection = async (plan: Pick<ExecutionPlan, 'profile' | 'modelId' | 'parameters'>, selected: CompressionSelection, rootMaximum: number): Promise<CompressionModelSelection> => {
         const profileId = selected.profileId ?? plan.profile.profileId;
         const profile = await options.provider.profiles.get(profileId);
         if (!profile) throw new ContextFault('MODEL_STALE', '压缩API配置不可用');
         const { entry } = await options.provider.models.get(profileId, selected.modelId, selected.routeId ?? null);
-        if (entry.contextWindow.value === null) throw new ContextFault('CONFIG_INVALID', '压缩模型需要可核实的窗口');
+        const contextWindow = windowFor(entry, profile, '压缩模型');
         const maxOutputTokens = resolveRuntimeOutputBudget(entry, profile, Math.min(selected.maxOutputTokens ?? rootMaximum, rootMaximum), now());
         const parameters: JsonObject = { ...(profileId === plan.profile.profileId && selected.modelId === plan.modelId ? plan.parameters : {}),
             ...selected.parameters, maxOutputTokens };
@@ -654,7 +662,7 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             protocol: profile.protocol, adapterVersion: adapter.version, capabilityVersion: hashContext(entry), profileRevision: profile.revision,
             routing: profile.routePolicy as unknown as JsonObject, parameters, accountFingerprint: hashContext({ quotaScopeId: profile.quotaScopeId,
                 credentialRef: profile.credentialRef, credentialGeneration: profile.credentialGeneration }), credentialRef: profile.credentialRef,
-            credentialGeneration: profile.credentialGeneration, contextWindow: entry.contextWindow.value, maxOutputTokens };
+            credentialGeneration: profile.credentialGeneration, contextWindow, maxOutputTokens };
     };
 
     const bind = async (context: ExecutorContext, plan: ExecutionPlan) => {
@@ -683,8 +691,7 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             roundId: context.snapshot.activeRoundId, stepId: context.snapshot.activeStepId ?? context.snapshot.runId, deadlineAt: plan.deadlineAt };
         await compactionPort.bindExecution(execution, config);
         const { entry } = await options.provider.models.get(plan.profile.profileId, plan.modelId);
-        if (entry.contextWindow.value === null) throw new ContextFault('CONFIG_INVALID', '前台模型缺少窗口上界');
-        const limits = computeConversationContextLimits(entry.contextWindow.value, plan.maxOutputTokens, config.policy);
+        const limits = computeConversationContextLimits(windowFor(entry, plan.profile, '主模型'), plan.maxOutputTokens, config.policy);
         const capture = await compactionPort.inspect(context.snapshot.conversationId);
         return { config, execution, limits, stepSeq: capture.stepSeq };
     };

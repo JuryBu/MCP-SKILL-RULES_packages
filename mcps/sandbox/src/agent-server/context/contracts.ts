@@ -69,6 +69,7 @@ export interface UnknownContextCleanupInput {
     runId: string;
     runEpoch: number;
     rootBudgetId: string;
+    verifiedAttempt?: { attemptId: string; runEpoch: number };
 }
 
 export interface RoundBoundary {

@@ -11,7 +11,7 @@ import { sharedQuotaScheduler } from './quota.js';
 import { failureHasExecutionEvidence } from './failure-accounting.js';
 import { assertProfileCanSend } from '../profiles/dispatch-policy.js';
 import type { ProfileSpend } from '../profiles/dispatch-policy.js';
-import type { ProviderProfile } from './types.js';
+import type { ProviderProfile, ProviderProtocol } from './types.js';
 import type { QuotaScheduler } from './quota.js';
 import type { Acceptance, HttpTransport, LookupResult, NormalizedResponse, ProviderAdapter, ProviderAttempt, ProviderPartial, RawProviderResponse, RequestSnapshot } from './types.js';
 
@@ -35,6 +35,13 @@ export interface DispatchJournalPort {
 
 export interface CredentialAccess {
     withCredential<Value>(credentialRef: string, generation: number, use: (credential: string) => Promise<Value>): Promise<Value>;
+}
+
+interface AttemptOptions {
+    signal?: AbortSignal;
+    attemptId?: string;
+    onPartial?: (attempt: ProviderAttempt, partial: ProviderPartial) => void | Promise<void>;
+    onRetry?: (waiting: boolean, details: { provider: ProviderProtocol; retryAfterMs: number; retryNumber: number; maxRetries: number }) => Promise<void>;
 }
 
 export interface DispatchOptions {
@@ -137,8 +144,7 @@ export class ProviderDispatcher {
     }
 
     async execute(adapter: ProviderAdapter, snapshot: RequestSnapshot, rootBudgetId: string, upperBound: UpperBound,
-        options: { signal?: AbortSignal; attemptId?: string;
-            onPartial?: (attempt: ProviderAttempt, partial: ProviderPartial) => void | Promise<void> } = {}): Promise<NormalizedResponse> {
+        options: AttemptOptions = {}): Promise<NormalizedResponse> {
         adapter.validate(snapshot);
         return (this.options.quotaScheduler ?? sharedQuotaScheduler).run(snapshot.profile.quotaScopeId,
             () => this.executeWithinQuota(adapter, snapshot, rootBudgetId, upperBound, options),
@@ -146,8 +152,7 @@ export class ProviderDispatcher {
     }
 
     private async executeWithinQuota(adapter: ProviderAdapter, snapshot: RequestSnapshot, rootBudgetId: string, upperBound: UpperBound,
-        options: { signal?: AbortSignal; attemptId?: string;
-            onPartial?: (attempt: ProviderAttempt, partial: ProviderPartial) => void | Promise<void> }): Promise<NormalizedResponse> {
+        options: AttemptOptions): Promise<NormalizedResponse> {
         adapter.validate(snapshot);
         for (let index = 0; index < this.maxAttempts; index++) {
             await this.checkProfile(snapshot);
@@ -198,11 +203,18 @@ export class ProviderDispatcher {
                 if (!retryable) throw fault;
                 const random = this.options.random?.() ?? Math.random();
                 const jitter = Math.floor(Math.max(0, Math.min(1, random)) * Math.min(30_000, 1000 * 2 ** index));
-                const wait = Math.max(jitter, fault.retryAfterMs ?? 0);
+                const provider = snapshot.profile.protocol;
+                const backoff = provider === 'gemini' && fault.acceptance === 'rejected' ? 2000 * 2 ** index : 0;
+                const wait = Math.max(backoff + jitter, fault.retryAfterMs ?? 0);
                 if (this.now() + wait >= Date.parse(snapshot.deadlineAt)) {
-                    throw new ProviderFault('E_RETRY_DEADLINE', '退避等待超过原请求期限，停止新增尝试', { acceptance: 'not_sent' });
+                    throw new ProviderFault('E_RETRY_DEADLINE', '服务商要求等待的时间超过了本次时限，已停止重试', {
+                        acceptance: fault.acceptance, retryAfterMs: wait, httpStatus: fault.httpStatus,
+                        attemptId: attempt.attemptId, actionId: snapshot.actionId, nativeCode: fault.nativeCode });
                 }
+                const details = { provider, retryAfterMs: wait, retryNumber: index + 1, maxRetries: this.maxAttempts - 1 };
+                await options.onRetry?.(true, details);
                 await this.sleep(wait, options.signal);
+                await options.onRetry?.(false, details);
                 continue;
             }
             response = routeChecked(snapshot, response);

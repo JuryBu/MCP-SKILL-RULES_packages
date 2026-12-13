@@ -219,6 +219,29 @@ export function responseUsage(protocol: ProviderProtocol, json: JsonObject): imp
         : normalizeUsage(protocol, protocol === 'gemini' ? json.usageMetadata : json.usage);
 }
 
+function geminiCapacityFailure(endpoint: string | undefined, response: JsonObject, error: JsonObject | null): boolean {
+    if (!endpoint || error?.status !== 'UNAVAILABLE' || error.code !== 503 || Object.keys(response).some(key => key !== 'error')) return false;
+    let url: URL;
+    try { url = new URL(endpoint); } catch { return false; }
+    if (url.origin !== 'https://generativelanguage.googleapis.com' || url.username || url.password
+        || !/^\/v1(?:beta|alpha)?\/models\/[^/]+:(?:streamGenerateContent|generateContent)$/.test(url.pathname)) return false;
+    const message = stringValue(error.message)?.slice(0, 4096) ?? '';
+    return /\b(?:at capacity|overloaded|experiencing (?:very )?high demand|capacity exhausted)\b/i.test(message)
+        && !/\b(?:quota|billing|payment|balance|already processed)\b/i.test(message);
+}
+
+function geminiRetryDelay(error: JsonObject | null): number | undefined {
+    if (!Array.isArray(error?.details)) return undefined;
+    let delay: number | undefined;
+    for (const value of error.details) {
+        const detail = objectValue(value);
+        if (detail?.['@type'] !== 'type.googleapis.com/google.rpc.RetryInfo') continue;
+        const match = /^(\d+(?:\.\d{1,9})?)s$/.exec(stringValue(detail.retryDelay) ?? '');
+        if (match) delay = Math.max(delay ?? 0, Math.ceil(Number(match[1]) * 1000));
+    }
+    return delay;
+}
+
 function knownTemporaryRejection(protocol: ProviderProtocol | undefined, endpoint: string | undefined, status: number,
     nativeCode: string | undefined, native: JsonObject | null, retryAfterMs: number | undefined): boolean {
     if (!endpoint || !protocol) return false;
@@ -256,8 +279,11 @@ export function decodeResponse(response: HttpResponse, protocol?: ProviderProtoc
     const nativeCode = nativeValue && /^[A-Za-z0-9_.-]{1,80}$/.test(nativeValue) ? nativeValue : undefined;
     const httpStatus = response.status;
     const quota = httpStatus === 402 || /insufficient_quota|insufficient_balance|billing_hard_limit|quota_exceeded|credit_balance_exhausted|(?:organization|project)_(?:spend|usage)_limit_exceeded/i.test(nativeCode ?? '');
-    const retryAfterMs = parseRetryAfter(response.headers['retry-after']);
-    const temporary = !quota && knownTemporaryRejection(protocol, endpoint, httpStatus, nativeCode, native, retryAfterMs);
+    const capacity = protocol === 'gemini' && httpStatus === 503 && geminiCapacityFailure(endpoint, json, native);
+    const headerDelay = parseRetryAfter(response.headers['retry-after']);
+    const nativeDelay = protocol === 'gemini' ? geminiRetryDelay(native) : undefined;
+    const retryAfterMs = nativeDelay === undefined ? headerDelay : Math.max(headerDelay ?? 0, nativeDelay);
+    const temporary = !quota && (capacity || knownTemporaryRejection(protocol, endpoint, httpStatus, nativeCode, native, retryAfterMs));
     const policyReason = providerPolicyReason(httpStatus, native);
     const nativeReason = policyReason ?? modelUnavailableReason(httpStatus, native);
     const code = quota ? 'E_QUOTA' : policyReason ? 'E_PROVIDER_POLICY' : nativeReason ? 'E_MODEL_UNAVAILABLE' : [401, 403].includes(httpStatus) ? 'E_AUTH' : httpStatus === 429 ? 'E_RATE_LIMIT' : temporary ? 'E_PROVIDER_TEMPORARY'
@@ -266,7 +292,8 @@ export function decodeResponse(response: HttpResponse, protocol?: ProviderProtoc
         || (Array.isArray(json.output) && json.output.length > 0) || (Array.isArray(json.candidates) && json.candidates.length > 0)
         || (Array.isArray(json.choices) && json.choices.length > 0);
     const rejected = !executionEvidence && ([400, 401, 402, 403, 404, 405, 410, 413, 422, 451].includes(httpStatus) || temporary) && native !== null;
-    const summary = policyReason ? '供应商限制了当前账号或地区的访问，请在服务商控制台核对地区与账号条件'
+    const summary = capacity ? 'Gemini 现在请求太多，暂时接不了这条消息'
+        : policyReason ? '供应商限制了当前账号或地区的访问，请在服务商控制台核对地区与账号条件'
         : nativeReason === 'model_unavailable_for_new_users' ? '供应商当前未向新用户提供所选模型，请核对账户可用性与目录'
         : nativeReason === 'model_account_access_unavailable' ? '当前账户或项目无权使用所选模型，请核对账户可用性'
         : nativeReason ? '供应商未找到所选模型或不支持该模型操作，请核对最新目录与账户可用性' : '供应商请求未成功';

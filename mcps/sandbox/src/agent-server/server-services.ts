@@ -1116,7 +1116,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
             releaseTools: async cleanup => cleanup.preserveUnknownOutcome === true
                 ? tools.confirmReleased(await toolContext({ ...cleanup, signal: AbortSignal.abort('unknown wait ended') }))
                 : tools.release(await toolContext({ ...cleanup, signal: AbortSignal.abort('cleanup reconciliation') })),
-            releaseContext: async cleanup => {
+            releaseContext: async (cleanup, verifiedAttempt) => {
                 if (cleanup.preserveUnknownOutcome !== true) return contextService.reconcileCleanup({
                     conversationId: cleanup.snapshot.conversationId, runId: cleanup.snapshot.runId });
                 const rootBudgetId = String(cleanup.snapshot.rootRunId ?? cleanup.snapshot.runId);
@@ -1137,7 +1137,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     }
                 }
                 return contextService.confirmUnknownCleanup({ conversationId: cleanup.snapshot.conversationId, runId: cleanup.snapshot.runId,
-                    runEpoch: cleanup.snapshot.runEpoch, rootBudgetId });
+                    runEpoch: cleanup.snapshot.runEpoch, rootBudgetId, verifiedAttempt });
             },
         }),
         onConversationClosed: async (conversation: { conversationId: string; retention: import('./protocol.js').RetainPolicy }) => {

@@ -126,7 +126,7 @@ function normalizeChatResponse(attemptId: string, raw: RawProviderResponse): Nor
     if (!complete) { stop = 'unknown'; problems.push('E_RESPONSE_INCOMPLETE'); }
     if (problems.length && !['truncated', 'refused'].includes(stop)) stop = 'unknown';
     if (complete && !problems.length && stop === 'completed' && toolCalls.length) stop = 'tool_calls';
-    if (complete && !blocks.length && !toolCalls.length) { stop = 'unknown'; problems.push('E_RESPONSE_EMPTY'); }
+    if (complete && !blocks.length && !toolCalls.length && stop === 'completed') { stop = 'unknown'; problems.push('E_RESPONSE_EMPTY'); }
     return freezeOwned({ attemptId, providerRequestId: raw.headers['x-request-id'] ?? raw.headers['request-id'] ?? null,
         providerResponseId: stringValue(data.id), modelId: stringValue(data.model), routeId: stringValue(data.provider),
         blocks, toolCalls, stop: { kind: stop, native: reasons }, usage: normalizeUsage('compatible_chat', data.usage),

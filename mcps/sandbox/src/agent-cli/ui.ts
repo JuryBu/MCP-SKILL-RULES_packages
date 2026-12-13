@@ -22,9 +22,9 @@ import type { UsageOverview } from './usage-view.js';
 import { appendTranscriptLines, historyMessage, modelHistoryText, TRANSCRIPT_HISTORY_LIMITS } from './history-view.js';
 import { FolderPickerError, pickDirectory } from './folder-picker.js';
 import { PartialAnswerBuffer, type PartialAnswerState } from './partial-answer.js';
-import { runFailureLines } from './run-view.js';
+import { pausedWithUnknownResult, runFailureLines } from './run-view.js';
 import { NativeConsoleGraphics, type NativeGraphicsEvent } from './graphics/native-console.js';
-import { chatUsageLines, declaredParameterFields, detailedUsageLines, groupProviderProfiles, idleAppearance, localTime, modelToolSupport, optionalDateTime, projectFromOptions, protocolLabel, readParameterValues, type CliPreparation, type CliProject, type CliProviderGroup } from './ui-workflow.js';
+import { chatUsageLines, declaredParameterFields, detailedUsageLines, groupProviderProfiles, idleAppearance, localTime, modelParameterEmptyMessage, modelToolSupport, optionalDateTime, projectFromOptions, protocolLabel, readParameterValues, type CliPreparation, type CliProject, type CliProviderGroup } from './ui-workflow.js';
 
 type MenuItem = { label: string; detail?: string; action: () => void | Promise<void>; disabled?: string };
 type Menu = { title: string; items: MenuItem[]; index: number; startup?: boolean; query?: string; commandMenu?: boolean; sourceItems?: MenuItem[]; context?: string[]; contextOffset?: number; back?: () => void | Promise<void> };
@@ -44,6 +44,13 @@ function rows(data: unknown): Record<string, unknown>[] {
 }
 function valueObject(value: unknown): Record<string, unknown> { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function terminalRun(run: Record<string, unknown>): boolean { return ['succeeded', 'failed', 'cancelled'].includes(String(run.state)); }
+
+function keyReadiness(profile: Record<string, unknown>): string {
+    const dispatch = valueObject(profile.dispatchPolicy);
+    if (dispatch.enabled === false || (typeof dispatch.expiresAt === 'string' && Date.parse(dispatch.expiresAt) <= Date.now())) return '已停发新请求';
+    if (profile.protocol === 'progrok') return '使用本机代理，无需填写Key';
+    return profile.credentialRef ? 'Key已保存' : '需要填写Key';
+}
 function amountMicros(text: string): number {
     if (!/^\d+(?:\.\d{1,6})?$/.test(text)) throw usage('金额需为非负数，最多六位小数');
     const [whole, fraction = ''] = text.split('.');
@@ -122,6 +129,7 @@ export class InteractiveCli {
     private selectingModel = false;
     private conversationCompression = false;
     private pendingCreationArguments?: string[];
+    private pendingTemporaryArchive?: { conversationId: string; args: string[] };
     private readonly pendingSessionCloses = new Map<string, { commandId: string; result?: RpcResult }>();
     private lastOperationReceipt?: CommandExecution;
     private lastFailure?: RpcResult;
@@ -129,7 +137,7 @@ export class InteractiveCli {
     private newSelection: { profileId?: string; modelId?: string } = {};
     private selectionTarget: 'conversation' | 'new' = 'conversation';
     private setupContinuation?: () => Promise<void>;
-    private creation?: CliPreparation;
+    private creation?: CliPreparation & { quick?: boolean };
     private project: CliProject;
     private providerGroup?: CliProviderGroup;
     private projectConversationsOnly = false;
@@ -411,11 +419,12 @@ export class InteractiveCli {
         if (this.conversation) { this.sessionNavigationMenu(); return; }
         if (this.terminal.linear) {
             this.menu = undefined;
-            this.details = [`项目：${this.project.name}`, `工作目录：${this.project.roots[0]}`, '/new：选择保存方式、API Key和模型后开聊', '/back：返回项目 · /close：关闭当前对话 · /quit：退出应用', '/providers：管理API与Key · /sessions：查看已有对话'];
+            this.details = [`项目：${this.project.name}`, `工作目录：${this.project.roots[0]}`, '/quick：临时开聊 · /new：选择保存方式后开聊', '/back：返回项目 · /close：关闭当前对话 · /quit：退出应用', '/providers：管理API与Key · /sessions：查看已有对话'];
             return;
         }
         this.menu = { title: '项目与对话 · ' + this.project.name, index: 0, startup: true, context: [`工作目录：${this.project.roots[0]}`, '选择目录后，新对话仅在确认的目录范围内工作'], items: [
             { label: '新建对话', detail: '选择临时或归档，再选API Key与模型', action: () => this.conversationModeMenu() },
+            { label: '临时开聊', detail: '直接选服务商、Key和模型；关闭后清除对话与草稿', action: () => this.newConversation('temporary', true) },
             { label: '这个项目的对话', action: async () => { this.projectConversationsOnly = true; await this.listConversations(); } },
             { label: '选择另一个项目目录', action: () => this.selectProjectDirectory() },
             { label: '项目名称', detail: this.project.name, action: () => this.openForm('项目名称', [{ key: 'name', label: '项目名称', defaultValue: this.project.name, required: true }], async values => { this.project.name = values.name; this.showStartup(); }, () => this.showStartup()) },
@@ -454,6 +463,7 @@ export class InteractiveCli {
         if (this.terminal.linear) { this.menu = undefined; this.details = renderHelp(query || undefined).split('\n'); this.detailsOffset = 0; return; }
         const shortcuts: MenuItem[] = [
             { label: '/new', detail: '在当前项目新建临时或归档对话', action: () => this.conversationModeMenu() },
+            { label: '/quick', detail: '在当前项目临时开聊，直达服务商与模型选择', action: () => this.newConversation('temporary', true) },
             { label: '/sessions', detail: '查看、打开已有对话', action: () => this.listConversations() },
             { label: '/models', detail: '选择当前主模型与本对话压缩模型', action: () => this.modelMenu() },
             { label: '/connect', detail: '独立管理服务商、API和Key', action: () => this.executeLine('/connect') },
@@ -581,9 +591,9 @@ export class InteractiveCli {
         for (const field of form.fields) if (field.sensitive) { delete form.values[field.key]; if (form.fields[form.index]?.key === field.key || form.draft.sensitive) form.draft.replace(''); }
     }
 
-    private async newConversation(mode: string): Promise<void> {
-        if (this.conversation) { this.sessionNavigationMenu(() => this.newConversation(mode)); return; }
-        this.creation = { mode, title: String(this.initial.options.title ?? ''), roots: [...this.project.roots], projectName: this.project.name, parameters: {} };
+    private async newConversation(mode: string, quick = false): Promise<void> {
+        if (this.conversation) { this.sessionNavigationMenu(() => this.newConversation(mode, quick)); return; }
+        this.creation = { mode, quick, title: String(this.initial.options.title ?? ''), roots: [...this.project.roots], projectName: this.project.name, parameters: {} };
         this.newSelection = { profileId: typeof this.initial.options.profile === 'string' ? this.initial.options.profile : undefined,
             modelId: typeof this.initial.options.model === 'string' ? this.initial.options.model : undefined };
         this.selectionTarget = 'new'; this.modelSetting = undefined;
@@ -604,15 +614,16 @@ export class InteractiveCli {
         ]);
         if (this.creation !== creation) return;
         const profile = read.ok ? valueObject(read.data?.profile ?? read.data) : {};
+        const provider = read.ok ? groupProviderProfiles([profile])[0]?.label : undefined;
         const tools = modelToolSupport(modelRead.ok ? valueObject(modelRead.data?.entry ?? modelRead.data) : undefined);
         const compression = creation.compression?.modelId ?? (creation.compression === null ? selected.modelId : profile.compressionModelRef ?? selected.modelId);
         const mode = ({ archive: '归档对话', temporary: '临时对话 · 关闭后清除', ttl: '限时保存' } as Record<string, string>)[creation.mode];
         this.menu = { title: creation.toolsEnabled === false ? '确认后开始普通聊天' : tools.supported ? '确认后开始聊天' : tools.label, index: 0, back: () => this.listProfiles(), context: [
             `${creation.projectName} · ${mode}`,
-            `Key：${profile.label ?? selected.profileId} · ${creation.toolsEnabled === false ? '普通聊天 · 工具已关闭' : tools.label}`,
+            `${provider ? provider + ' · ' : ''}Key：${profile.label ?? selected.profileId} · ${read.ok ? keyReadiness(profile) : '配置状态待核对'}`,
             `主模型：${selected.modelId} · 压缩模型：${compression}`,
         ], items: [
-            { label: '开始聊天', detail: '工作目录：' + creation.roots[0], disabled: creation.toolsEnabled !== false && !tools.supported ? tools.reason : undefined, action: () => this.createSelectedConversation() },
+            { label: '开始聊天', detail: '工作目录：' + creation.roots[0] + (creation.quick ? ' · 发送消息时才请求模型' : ''), disabled: creation.toolsEnabled !== false && !tools.supported ? tools.reason : undefined, action: () => this.createSelectedConversation() },
             ...(!tools.supported ? [{ label: '刷新模型能力', detail: '重新读取模型目录，不发送聊天请求', action: async () => { const refreshed = await this.perform(['model', 'refresh', '--profile', selected.profileId!]); if (refreshed?.result.ok) await this.creationMenu(); } }] : []),
             ...(!tools.supported && creation.toolsEnabled !== false ? [{ label: '仅普通聊天（关闭工具）', detail: '需要明确确认，文件任务继续保留在草稿', action: () => this.confirmPlainChat() }] : []),
             { label: '主模型', detail: selected.modelId, action: async () => { this.modelSetting = undefined; await this.listModels(selected.profileId); } },
@@ -703,7 +714,7 @@ export class InteractiveCli {
         }
     }
 
-    private async listConversations(cursor?: string): Promise<void> {
+    private async listConversations(cursor?: string, skippedPages = 0): Promise<void> {
         const result = await this.client.request('conversations.list', { limit: 20, ...(cursor ? { cursor } : {}) });
         if (!result.ok) { this.showError(result); return; }
         const page = valueObject(result.data);
@@ -722,7 +733,16 @@ export class InteractiveCli {
             }
         }));
         const selectedProjectRoot = resolve(this.project.roots[0]).toLowerCase();
-        const shown = this.projectConversationsOnly ? conversations.filter(conversation => conversation.metadataUnavailable || resolve(projectFromOptions(conversation.options, this.streams.cwd ?? process.cwd()).roots[0]).toLowerCase() === selectedProjectRoot) : conversations;
+        const shown = this.projectConversationsOnly ? conversations.filter(conversation => {
+            const options = valueObject(conversation.options);
+            const roots = options.writeRoots ?? options.workspaceRoots;
+            const root = Array.isArray(roots) && roots.length ? roots[0] : options.workingDirectory;
+            return typeof root === 'string' && root.trim() && resolve(this.streams.cwd ?? process.cwd(), root).toLowerCase() === selectedProjectRoot;
+        }) : conversations;
+        if (this.projectConversationsOnly && !shown.length && page.nextCursor && page.nextCursor !== cursor && skippedPages < 4) {
+            return this.listConversations(String(page.nextCursor), skippedPages + 1);
+        }
+        if (this.projectConversationsOnly) shown.sort((left, right) => String(right.updatedAt ?? '').localeCompare(String(left.updatedAt ?? '')));
         const items: MenuItem[] = shown.map(conversation => {
             const options = valueObject(conversation.options);
             const roots = Array.isArray(options.writeRoots) ? options.writeRoots.map(String) : [];
@@ -734,7 +754,9 @@ export class InteractiveCli {
         if (page.nextCursor) items.push({ label: '下一页', action: () => this.listConversations(String(page.nextCursor)) });
         if (this.projectConversationsOnly) items.push({ label: '查看所有项目的对话', action: async () => { this.projectConversationsOnly = false; await this.listConversations(); } });
         items.push({ label: this.conversation ? '返回当前对话' : '返回项目', action: () => { if (this.conversation) this.menu = undefined; else this.showStartup(); } });
-        this.menu = { title: this.projectConversationsOnly ? this.project.name + ' · 对话' : '所有项目的对话', index: 0, items, back: () => { if (!this.conversation) this.showStartup(); } };
+        this.menu = { title: this.projectConversationsOnly ? this.project.name + ' · 对话' : '所有项目的对话', index: 0, items,
+            context: this.projectConversationsOnly && !shown.length ? [page.nextCursor ? '这几页没有本项目的对话，可继续查看下一页。' : '没有找到这个目录的对话，未指定目录的旧记录可以在所有项目中查找。'] : undefined,
+            back: () => { if (!this.conversation) this.showStartup(); } };
     }
 
     private async openConversation(conversationId: string, observe = this.initial.options.observe === true, preserveDetails = false): Promise<void> {
@@ -891,7 +913,10 @@ export class InteractiveCli {
         if (!result.ok) { this.showError(result); return; }
         const choosing = this.selectionTarget === 'new' || this.modelSetting !== undefined || this.selectingModel;
         const profiles = rows(result.data).map(value => valueObject(value.profile ?? value));
-        const items: MenuItem[] = groupProviderProfiles(profiles).map(group => ({ label: group.label, detail: `${protocolLabel(group.protocol)} · ${group.profiles.length}个Key配置`, action: () => this.listProviderKeys(group) }));
+        const items: MenuItem[] = groupProviderProfiles(profiles).map(group => {
+            const readyCount = group.profiles.filter(profile => !['需要填写Key', '已停发新请求'].includes(keyReadiness(profile))).length;
+            return { label: group.label, detail: `${protocolLabel(group.protocol)} · ${readyCount}/${group.profiles.length}个Key配置就绪`, action: () => this.listProviderKeys(group) };
+        });
         items.push({ label: '添加服务商/API', action: () => this.addProfile() });
         const page = valueObject(result.data);
         if (page.nextCursor) items.push({ label: '下一页服务商', action: () => this.listProfiles(String(page.nextCursor)) });
@@ -899,13 +924,13 @@ export class InteractiveCli {
             if (this.creation) { this.creation = undefined; this.setupContinuation = undefined; this.selectionTarget = 'conversation'; this.modelSetting = undefined; }
             if (!this.conversation) this.showStartup();
         } });
-        this.menu = { title: choosing ? '选择API服务商' : 'API与Key管理', index: 0, items, back: () => this.creation ? this.conversationModeMenu() : this.conversation ? this.settingsMenu() : this.showStartup() };
+        this.menu = { title: choosing ? '选择API服务商' : 'API与Key管理', index: 0, items, back: () => this.creation?.quick ? this.cancelCreation() : this.creation ? this.conversationModeMenu() : this.conversation ? this.settingsMenu() : this.showStartup() };
     }
 
     private async listProviderKeys(group: CliProviderGroup): Promise<void> {
         this.providerGroup = group;
         const choosing = this.selectionTarget === 'new' || this.modelSetting !== undefined || this.selectingModel;
-        const items: MenuItem[] = group.profiles.map(profile => ({ label: String(profile.label ?? '未命名Key'), detail: profile.credentialRef ? 'Key已保存 · ********' : '需要填写Key', action: () => {
+        const items: MenuItem[] = group.profiles.map(profile => ({ label: String(profile.label ?? '未命名Key'), detail: keyReadiness(profile) + (profile.credentialRef ? ' · ********' : ''), action: () => {
             if (choosing) return this.chooseProfile(profile);
             this.profileMenu(profile);
         } }));
@@ -1103,13 +1128,8 @@ export class InteractiveCli {
             const refreshed = await this.perform(['model', 'refresh', '--profile', profileId]);
             if (refreshed?.result.ok) { await this.listModels(profileId); return; }
         }
-        const items: MenuItem[] = rows(page).filter(model => model.retired !== true).map(model => ({ label: String(model.displayName ?? model.modelId), detail: `${model.modelId} · ${modelToolSupport(model).label}`, action: () => {
-            if (this.creation) return this.selectModel(profileId, String(model.modelId));
-            this.menu = { title: '确认模型选择', index: 0, context: [String(model.displayName ?? model.modelId), modelToolSupport(model).label, this.modelSetting === 'compression' ? '用于整理上下文，主模型保持原样' : this.selectionTarget === 'new' ? '用于待创建的新对话' : '仅改变当前对话后续请求'], items: [
-                { label: '确认使用', action: () => this.selectModel(profileId, String(model.modelId)) },
-                { label: '返回列表', action: () => this.listModels(profileId) },
-            ] };
-        } }));
+        const items: MenuItem[] = rows(page).filter(model => model.retired !== true).map(model => ({ label: String(model.displayName ?? model.modelId), detail: `${model.modelId} · ${modelToolSupport(model).label}`,
+            action: () => this.selectModel(profileId, String(model.modelId), this.creation ? undefined : modelToolSupport(model).label) }));
         if (page.nextCursor) items.push({ label: '下一页模型', action: () => this.listModels(profileId, String(page.nextCursor)) });
         items.push({ label: '联网读取/刷新模型目录', detail: '使用已保存Key查询列表，不发送模型任务', action: async () => { const result = await this.perform(['model', 'refresh', '--profile', profileId]); if (result?.result.ok) await this.listModels(profileId); } });
         items.push({ label: '目录时间与模型能力来源', action: () => {
@@ -1127,19 +1147,56 @@ export class InteractiveCli {
             items, back: () => this.creation && this.newSelection.modelId ? this.creationMenu() : this.providerGroup ? this.listProviderKeys(this.providerGroup) : this.listProfiles() };
     }
 
-    private async selectModel(profileId: string, modelId: string): Promise<void> {
+    private async selectModel(profileId: string, modelId: string, modelCapability?: string): Promise<void> {
         const read = await this.client.request<Record<string, unknown>>('profiles.get', { profileId });
         if (!read.ok || !read.data) { this.showError(read); return; }
         const profile = valueObject(read.data.profile ?? read.data);
         const policy = valueObject(profile.routePolicy);
         const allowed = Array.isArray(policy.allowedModels) ? policy.allowedModels as string[] : [];
+        const needsPermission = !allowed.includes(modelId);
+        const currentOptions = valueObject(this.conversation?.options);
+        const resetParameters = this.conversation && !this.creation && !this.modelSetting
+            && (this.selectedProfile !== profileId || this.selectedModel !== modelId)
+            && Object.keys(valueObject(currentOptions.parameters)).length > 0;
         const patch: Record<string, unknown> = this.creation || this.conversationCompression && this.modelSetting === 'compression' ? {} : this.modelSetting === 'compression' ? { compressionModelRef: modelId }
-            : this.modelSetting === 'default' || !profile.defaultModel ? { defaultModel: modelId } : {};
-        if (!allowed.includes(modelId)) patch.routePolicy = { ...policy, allowedModels: [...allowed, modelId], version: randomUUID() };
-        if (Object.keys(patch).length) {
-            const applied = await this.perform(['profile', 'put', '--params', JSON.stringify({ profile: { ...profile, ...patch }, expectedRevision: profile.revision })]);
-            if (!applied?.result.ok) return;
+            : this.modelSetting === 'default' ? { defaultModel: modelId } : {};
+        if (needsPermission) patch.routePolicy = { ...policy, allowedModels: [...allowed, modelId], version: randomUUID() };
+        const args = Object.keys(patch).length ? ['profile', 'put', '--params', JSON.stringify({ profile: { ...profile, ...patch }, expectedRevision: profile.revision })] : undefined;
+        const confirm = async () => {
+            if (args) {
+                const applied = await this.perform(args);
+                if (!applied?.result.ok) {
+                    if (applied?.result.error?.mayHaveStarted && confirmation) {
+                        confirmation.items[0].label = '查询原保存回执';
+                        confirmation.context = ['原配置保存结果待确认，不会重新提交。'];
+                        this.menu = confirmation;
+                    }
+                    return;
+                }
+            }
+            await this.applyModelSelection(profileId, modelId, profile);
+        };
+        let confirmation: Menu | undefined;
+        if (needsPermission || modelCapability || resetParameters) {
+            const effect = this.modelSetting === 'compression' ? '用于整理上下文，主模型保持原样'
+                : this.modelSetting === 'default' ? '修改这个Key的默认主模型，不切换当前对话'
+                : this.selectionTarget === 'new' ? '用于待创建的新对话'
+                : this.conversation ? '同一对话，下一条用 ' + modelId : '选择主模型';
+            const back = () => this.listModels(profileId);
+            confirmation = { title: needsPermission ? '确认允许这个Key使用该模型' : '确认模型选择', index: needsPermission ? 1 : 0, back, context: [
+                effect, ...(needsPermission ? [`${profile.label ?? '这个Key'}尚未允许 ${modelId}；确认后会把它加入这份Key配置的允许列表。`] : modelCapability ? [modelCapability] : []),
+                ...(resetParameters ? ['保留对话和草稿，改用新模型的默认参数。需要调整时，在「模型与参数」里设置。'] : []),
+            ], items: [
+                { label: needsPermission ? '确认加入允许列表并选择' : '确认使用', action: confirm },
+                { label: '返回列表', action: back },
+            ] };
+            this.menu = confirmation;
+            return;
         }
+        await confirm();
+    }
+
+    private async applyModelSelection(profileId: string, modelId: string, profile: Record<string, unknown>): Promise<void> {
         if (this.creation && this.modelSetting === 'compression') {
             this.creation.compression = { profileId, modelId }; this.modelSetting = undefined;
             await this.creationMenu(); return;
@@ -1156,7 +1213,10 @@ export class InteractiveCli {
             return;
         }
         if (this.conversation) {
-            const applied = await this.perform(['model', 'set', '--profile', profileId, '--model', modelId, '--revision', String(this.conversation.revision), '--params', JSON.stringify({ options: valueObject(this.conversation.options) })]);
+            const current = valueObject(this.conversation.options);
+            const options = this.selectedProfile === profileId && this.selectedModel === modelId
+                ? current : { ...current, parameters: {}, modelSelection: { profileId, modelId } };
+            const applied = await this.perform(['model', 'set', '--profile', profileId, '--model', modelId, '--revision', String(this.conversation.revision), '--params', JSON.stringify({ options })]);
             if (!applied?.result.ok) return;
             const snapshot = await this.client.request<Record<string, unknown>>('conversations.get', { conversationId: this.conversation.conversationId });
             if (snapshot.ok && snapshot.data) this.conversation = snapshot.data;
@@ -1164,7 +1224,9 @@ export class InteractiveCli {
         this.selectedProfile = profileId; this.selectedModel = modelId; this.selectingModel = false;
         this.selectedProfileLabel = String(profile.label ?? '服务商');
         this.usageOverview = undefined; this.usageLoadedAt = 0; void this.refreshUsage(true);
-        this.log('已选择模型 ' + modelId); this.menu = undefined;
+        this.status = this.conversation ? '同一对话，下一条用 ' + modelId : '已选择模型 ' + modelId;
+        this.log(this.status); this.menu = undefined;
+        if (this.conversation && this.transcript.length) await this.printTranscript('── ' + this.status + ' ──');
     }
 
     private modelMenu(): void {
@@ -1182,7 +1244,7 @@ export class InteractiveCli {
     private settingsMenu(): void {
         if (this.creation) { void this.creationMenu(); return; }
         this.selectionTarget = 'conversation'; this.modelSetting = undefined; this.selectingModel = false; this.conversationCompression = false;
-        const menu: Menu = { title: '设置 · 主模型与压缩模型', index: 0, context: [`当前对话主模型：${this.selectedModel ?? '尚未选择'}`, '压缩模型按服务商设置保存；留空沿核心已定选择规则'], items: [
+        const menu: Menu = { title: '设置 · 主模型与压缩模型', index: 0, context: [`当前对话主模型：${this.selectedModel ?? '尚未选择'}`, '不单独选压缩模型时，沿用这个Key的压缩设置或当前主模型'], items: [
             { label: '切换当前对话主模型', action: async () => { this.selectingModel = true; await this.listProfiles(); } },
             { label: '服务商默认主模型', action: async () => { this.modelSetting = 'default'; await this.listProfiles(); } },
             { label: '本对话压缩模型', detail: '只修改当前对话，服务商默认值保持原样', action: async () => { this.modelSetting = 'compression'; this.conversationCompression = true; await this.listModels(this.selectedProfile); } },
@@ -1230,7 +1292,18 @@ export class InteractiveCli {
         }
         const fields: Field[] = declaredParameterFields(entry, current);
         if (target === 'compression') { const output = fields.find(field => field.key === 'maxOutputTokens'); if (output) output.label = output.label.replace(/留空[^）]+/, '留空沿核心默认上限'); }
-        if (!fields.length) { this.log('当前模型没有可编辑的有效参数声明，沿用默认设置'); if (creation) await this.creationMenu(); return; }
+        if (!fields.length) {
+            const message = modelParameterEmptyMessage(entry);
+            this.log(message);
+            if (creation) {
+                await this.creationMenu();
+                this.status = message.split('。', 1)[0] + '。';
+            } else {
+                this.details = [message]; this.detailsOffset = 0; this.detailCache = undefined;
+            }
+            this.scheduleRender();
+            return;
+        }
         this.openForm(target === 'compression' ? '本对话压缩模型参数' : '当前主模型参数', fields, async values => {
             const parameters = readParameterValues(entry, values, current);
             const compressionModelSelection = { profileId: profileId!, modelId: modelId!, parameters,
@@ -1455,7 +1528,9 @@ export class InteractiveCli {
         if (!this.draft.text.trim() && !this.draft.references.length) return;
         if (!this.conversation) { this.log('草稿已保留，选择对话与模型后即可发送'); if (this.creation) await this.creationMenu(); else this.conversationModeMenu(); return; }
         if (this.run?.kind === 'maintenance' && !terminalRun(this.run)) { this.log('维护中，草稿已保留，维护结束后再次发送'); return; }
-        if (this.run?.state === 'outcome_unknown') { this.log('原执行结果仍待核实，草稿已保留，请先查询原动作'); return; }
+        if (this.run && (this.run.state === 'outcome_unknown' || pausedWithUnknownResult(this.run))) {
+            this.log('原请求的结果还没确认。草稿已保留，用 /queue 查看或结束等待。'); return;
+        }
         const current = this.run && !terminalRun(this.run);
         if (!current && valueObject(this.conversation.options).toolsEnabled !== false && this.selectedProfile && this.selectedModel
             && !await this.requireModelTools(this.selectedProfile, this.selectedModel)) return;
@@ -1512,6 +1587,7 @@ export class InteractiveCli {
         const words = parsed.words.map((word, index) => index === 0 ? word.replace(/^\//, '') : word);
         const name = words.join(' ');
         const hasOptions = Object.keys(parsed.options).length > 0;
+        if (!hasOptions && name === 'quick') { this.commandDraft = undefined; await this.newConversation('temporary', true); return; }
         if (!hasOptions && ['new', 'session new', 'conversation create'].includes(name)) { this.commandDraft = undefined; this.conversationModeMenu(); return; }
         if (!hasOptions && ['back', 'project', 'close', 'connect', 'models'].includes(name)) {
             this.commandDraft = undefined;
@@ -1693,7 +1769,8 @@ export class InteractiveCli {
         if (text) { this.outputText = (this.outputText + text).slice(-1024 * 1024); this.log(cleanText(text)); }
         if (event.type === 'run.progress') {
             const { partial: _partial, ...progress } = event.payload;
-            if (this.run && event.runId === this.run.runId) this.run = { ...this.run, ...progress };
+            if (this.run && event.runId === this.run.runId) this.run = { ...this.run, ...progress,
+                ...(progress.phase === 'retry_backoff' ? { retryProvider: progress.provider, retryAfterMs: progress.retryAfterMs, retryNumber: progress.retryNumber, maxRetries: progress.maxRetries } : {}) };
         }
         if (event.type === 'executor.stepRecorded' && event.payload.kind === 'model' && typeof event.payload.contentId === 'string' && event.runId) await this.showFormalModel(event.payload.contentId, event.runId, viewEpoch);
         if (event.runId && /^(?:run\.(?:succeeded|failed|cancelled|paused|outcome_unknown|stopping|cleanup)|round.completed)$/.test(event.type)) {
@@ -1801,12 +1878,21 @@ export class InteractiveCli {
             this.animate();
         }
         const states: Record<string, string> = { running: '工作中', succeeded: '已完成', failed: '执行失败', cancelled: '已取消', waiting: '等待答复', stopping: '正在停止', paused: '已暂停', outcome_unknown: '原结果待核实', queued: '排队中' };
-        const phases: Record<string, string> = { executing_tools: '正在执行工具', generating: '正在生成', model_request: '正在请求模型', preparing: '准备中' };
+        const phases: Record<string, string> = { executing_tools: '正在执行工具', generating: '正在生成', streaming: '正在生成', model_request: '正在请求模型', awaiting_response: '正在请求模型', preparing: '准备中' };
         const cleanup: Record<string, string> = { released: '资源已释放', not_needed: '无需清理', running: '资源收尾中', pending: '等待收尾', unconfirmed: '资源收尾待核实' };
-        this.status = this.run ? [this.run.state === 'succeeded' ? '回复完成' : states[String(this.run.state)] ?? '工作中',
-            phases[String(this.run.phase)] ?? (this.state === 'thinking' ? '正在思考' : this.state === 'searching' ? '正在查阅' : this.state === 'typing' ? '正在写入' : ''),
-            ['released', 'not_needed'].includes(String(this.run.cleanupState)) ? '' : cleanup[String(this.run.cleanupState)] ?? '资源状态待更新',
-            this.observing ? '只读观察' : ''].filter(Boolean).join(' · ') : '空闲 · ' + (this.observing ? '只读观察' : '输入已可用');
+        if (run?.state === 'running' && run.phase === 'retry_backoff') {
+            const { retryAfterMs, retryNumber, maxRetries } = run;
+            const wait = typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? `等 ${Math.ceil(retryAfterMs / 1000)} 秒再试` : '等待重试';
+            const count = typeof retryNumber === 'number' && typeof maxRetries === 'number' && Number.isSafeInteger(retryNumber) && Number.isSafeInteger(maxRetries)
+                && retryNumber > 0 && retryNumber <= maxRetries ? `（${retryNumber}/${maxRetries}）` : '';
+            this.status = `${run.retryProvider === 'gemini' ? 'Gemini 正忙' : '服务暂忙'} · ${wait}${count} · ${this.observing ? '只读观察' : 'Ctrl+C 取消'}`;
+        } else {
+            const cleanupVisible = run && (terminalRun(run) || run.state === 'stopping' || run.state === 'outcome_unknown' || run.cleanupState === 'running' || run.cleanupState === 'unconfirmed');
+            this.status = run ? [run.state === 'succeeded' ? '回复完成' : states[String(run.state)] ?? '工作中',
+                phases[String(run.phase)] ?? (this.state === 'thinking' ? '正在思考' : this.state === 'searching' ? '正在查阅' : this.state === 'typing' ? '正在写入' : ''),
+                !cleanupVisible || ['released', 'not_needed'].includes(String(run.cleanupState)) ? '' : cleanup[String(run.cleanupState)] ?? '资源状态待更新',
+                this.observing ? '只读观察' : ''].filter(Boolean).join(' · ') : '空闲 · ' + (this.observing ? '只读观察' : '输入已可用');
+        }
         this.scheduleRender();
     }
 
@@ -1897,7 +1983,26 @@ export class InteractiveCli {
                 } },
             ] };
         } }));
-        if (run.state === 'paused') items.push({ label: '明确继续原执行', action: async () => {
+        const unresolved = run.state === 'outcome_unknown' || pausedWithUnknownResult(run);
+        if (unresolved) items.unshift({ label: '核对原请求或结束等待', action: () => {
+            this.menu = { title: '原请求结果还没确认', index: 0, back: () => this.queueMenu(), context: [
+                '结束等待会撤回排队中的输入，保留原文、已发生的操作和费用记录。',
+                '不会再发一次。等本地操作都停下后，才能开始下一条。',
+            ], items: [
+                { label: '查看原请求', action: () => { this.details = humanJson(run).split('\n'); this.detailsOffset = 0; this.detailCache = undefined; } },
+                { label: '仅结束本地等待', action: async () => {
+                    if (this.conversation?.conversationId !== conversationId || this.run?.runId !== runId) return;
+                    const stopped = await this.perform(['cancel', runId, '--conversation', conversationId,
+                        '--run-epoch', String(run.runEpoch), '--acknowledge-unknown']);
+                    if (!stopped?.result.ok || this.conversation?.conversationId !== conversationId || this.run?.runId !== runId) return;
+                    this.run = valueObject(stopped.result.data);
+                    this.details = ['已结束本地等待，原结果与费用记录保留。可以输入下一条。'];
+                    this.detailsOffset = 0; this.detailCache = undefined; this.updateState();
+                } },
+                { label: '返回对话', action: () => { this.menu = undefined; } },
+            ] };
+        } });
+        else if (run.state === 'paused') items.push({ label: '明确继续原执行', action: async () => {
             const response = await this.client.request('runs.resume', { conversationId, runId, expectedRunEpoch: run.runEpoch, expectedHistoryEpoch: this.conversation!.historyEpoch });
             this.showResult({ result: response });
         } });
@@ -2077,12 +2182,58 @@ export class InteractiveCli {
         const temporary = valueObject(this.conversation.retention).mode === 'temporary';
         const active = Boolean(this.run && !terminalRun(this.run));
         const action = closing || temporary && !this.observing ? 'close' : 'return';
+        const clearing = temporary && action === 'close' && !this.observing;
+        const archivePending = this.pendingTemporaryArchive?.conversationId === this.conversation.conversationId;
+        const protectDraft = clearing && (archivePending || active || Boolean(this.draft.text) || this.draft.references.length > 0);
+        const back = () => this.sessionNavigationMenu(after, closing);
         const items: MenuItem[] = [{ label: action === 'close' ? temporary ? '关闭临时对话并清除正文，返回项目' : '关闭当前对话，返回项目' : '返回项目，保留对话与草稿',
             detail: active ? '先停止当前回复并确认资源收尾' : '应用继续运行', action: async () => { if (await this.leaveCurrentConversation(action, true) && after) await after(); } }];
         if (active && !temporary && !closing) items.push({ label: '返回项目，让后台按原预算继续', detail: '释放当前前台控制，保留可恢复的对话', action: async () => { if (await this.leaveCurrentConversation('return', false) && after) await after(); } });
+        if (clearing && !active && METHOD_SPECS['conversations.previewRetention'] && METHOD_SPECS['conversations.setRetention']) {
+            items.push({ label: archivePending ? '查询原归档回执' : '预览转为长期归档',
+                detail: '未发送的草稿只留在当前窗口', action: () => this.previewTemporaryArchive(back) });
+        }
         items.push({ label: '继续当前对话', action: () => { this.menu = undefined; } });
-        this.menu = { title: closing ? '关闭当前对话' : '返回项目', index: 0, items, back: () => { this.menu = undefined; } };
+        this.menu = { title: closing ? '关闭当前对话' : '返回项目', index: protectDraft ? items.length - 1 : 0, items,
+            context: clearing ? ['关闭也会清除未发送的草稿和材料引用，不会删除工作区文件。'] : undefined, back: () => { this.menu = undefined; } };
         this.scheduleRender();
+    }
+
+    private async previewTemporaryArchive(back: () => void): Promise<void> {
+        const conversation = this.conversation;
+        if (!conversation || this.observing || this.busy || this.run && !terminalRun(this.run)) { back(); return; }
+        const conversationId = String(conversation.conversationId);
+        const pending = this.pendingTemporaryArchive?.conversationId === conversationId ? this.pendingTemporaryArchive : undefined;
+        let args = pending?.args;
+        if (!args) {
+            const params = { conversationId, mode: 'archive', expectedPolicyRevision: conversation.policyRevision };
+            const preview = await this.client.request<Record<string, unknown>>('conversations.previewRetention', params);
+            if (!preview.ok) { this.showError(preview); return; }
+            const token = preview.data?.previewToken;
+            if (this.conversation !== conversation || typeof token !== 'string' || !token) return;
+            args = ['rpc', 'conversations.setRetention', '--params', JSON.stringify({ ...params, previewToken: token })];
+        }
+        const archiveArgs = args;
+        const apply = async () => {
+            if (this.conversation?.conversationId !== conversationId) return;
+            const applied = await this.perform(archiveArgs);
+            if (!applied) return;
+            if (!applied.result.ok) {
+                this.pendingTemporaryArchive = applied.result.error?.mayHaveStarted ? { conversationId, args: archiveArgs } : undefined;
+                if (this.pendingTemporaryArchive) back();
+                return;
+            }
+            this.pendingTemporaryArchive = undefined;
+            const archived = valueObject(applied.result.data);
+            this.conversation = { ...this.conversation, retention: archived.retention, policyRevision: archived.policyRevision };
+            this.status = '已转为长期归档 · 未发送的草稿仍在当前窗口';
+            this.details = []; this.detailsOffset = 0;
+        };
+        if (pending) { await apply(); return; }
+        this.menu = { title: '确认转为长期归档', index: 0, back, context: ['已发送的正文和原件将长期保存，工作区文件不变。', '未发送的草稿仍只留在当前窗口。'], items: [
+            { label: '保持临时对话', action: back },
+            { label: '确认转为长期归档', action: apply },
+        ] };
     }
 
     private async leaveCurrentConversation(action: 'return' | 'close', stopRun: boolean): Promise<boolean> {
@@ -2090,6 +2241,10 @@ export class InteractiveCli {
         if (this.busy || this.switching || this.pendingDrafts.has(String(this.conversation.conversationId))) { this.log('原命令或发送回执仍待确认，核对后再离开当前对话'); return false; }
         const conversation = this.conversation;
         const conversationId = String(conversation.conversationId);
+        if (this.pendingTemporaryArchive?.conversationId === conversationId) {
+            this.status = '归档结果待确认，请先查询原回执';
+            this.sessionNavigationMenu(); return false;
+        }
         const temporary = valueObject(conversation.retention).mode === 'temporary';
         if (temporary && !this.observing && action === 'return') { this.sessionNavigationMenu(); return false; }
         if (this.observing && action === 'close') { this.log('当前为只读观察，可返回项目或先取得控制再关闭'); return false; }
@@ -2148,7 +2303,9 @@ export class InteractiveCli {
         if (this.conversation) items.push({ label: '只返回项目，保留应用', action: () => this.sessionNavigationMenu() });
         if (this.conversation && !temporary) items.push({ label: '明确脱离前台，后台按原预算继续', action: () => this.quit(true) });
         items.push({ label: '返回，继续编辑', action: () => { this.menu = undefined; } });
-        this.menu = { title: '退出前确认', items, index: 0 };
+        const clearing = temporary && !this.observing;
+        this.menu = { title: '退出前确认', items, context: clearing ? ['退出将关闭临时对话，也会清除未发送的草稿和材料引用。'] : undefined,
+            index: clearing && (this.draft.text || this.draft.references.length || this.run && !terminalRun(this.run)) ? items.length - 1 : 0 };
     }
 
     private async quit(detach: boolean): Promise<void> {

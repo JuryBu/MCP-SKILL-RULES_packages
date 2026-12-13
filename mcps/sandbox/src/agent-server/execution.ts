@@ -532,7 +532,10 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                 let response: NormalizedResponse;
                 try {
                     response = await services.dispatcher.execute(preparedRequest.adapter, preparedRequest.snapshot, plan.rootBudgetId,
-                        preparedRequest.upperBound, { signal: context.signal, onPartial: async (attempt, partial) => {
+                        preparedRequest.upperBound, { signal: context.signal,
+                            onRetry: (waiting, details) => context.checkpoint(waiting ? 'retry_backoff' : 'awaiting_response',
+                                { stepId, actionId, ...details }),
+                            onPartial: async (attempt, partial) => {
                             try { await progress.onPartial(attempt, partial); }
                             finally { confirmedAttemptId = progress.attemptId ?? confirmedAttemptId; }
                         } });

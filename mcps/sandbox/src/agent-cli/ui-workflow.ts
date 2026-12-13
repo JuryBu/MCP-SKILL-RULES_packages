@@ -38,19 +38,36 @@ function object(value: unknown): Record<string, unknown> {
     return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+const capabilityRecovery = '先在模型列表选「联网读取/刷新模型目录」。如果刷新后仍缺，请换用已有有效声明的模型，或依据该端点的资料提交模型声明。';
+
+function evidenceTimeIssue(evidence: Record<string, unknown>, now: number): 'invalid' | 'future' | 'expired' | undefined {
+    const observed = typeof evidence.observedAt === 'string' ? Date.parse(evidence.observedAt) : undefined;
+    const expires = typeof evidence.expiresAt === 'string' ? Date.parse(evidence.expiresAt) : undefined;
+    if (observed !== undefined && !Number.isFinite(observed) || expires !== undefined && !Number.isFinite(expires)
+        || observed !== undefined && expires !== undefined && expires <= observed) return 'invalid';
+    if (observed !== undefined && observed > now) return 'future';
+    if (expires !== undefined && expires <= now) return 'expired';
+}
+
 export function protocolLabel(protocol: unknown): string {
     return ({ compatible_chat: '兼容聊天 API', openai_responses: 'OpenAI Responses 接口', anthropic: 'Anthropic 消息接口', gemini: 'Gemini API', progrok: '本地 Grok 服务' } as Record<string, string>)[String(protocol)] ?? '自定义 API 接口';
 }
 
 export function modelToolSupport(entry: unknown, now = Date.now()): { supported: boolean; label: string; reason: string } {
-    const evidence = object(object(entry).tools);
-    const observed = typeof evidence.observedAt === 'string' ? Date.parse(evidence.observedAt) : NaN;
-    const expires = typeof evidence.expiresAt === 'string' ? Date.parse(evidence.expiresAt) : NaN;
-    if (Number.isFinite(expires) && expires <= now) return { supported: false, label: '工具能力信息已过期', reason: '工具能力信息已过期，文件读写等任务需要先刷新并核实模型能力' };
-    if (Number.isFinite(observed) && observed > now) return { supported: false, label: '工具能力记录时间超前', reason: '工具能力记录时间超前，核实后再开始需要工具的任务' };
-    if (evidence.status === 'unsupported' || evidence.status === 'supported' && evidence.value === false) return { supported: false, label: '当前模型未支持工具', reason: '当前模型的能力声明未支持工具，请选择支持工具的模型完成文件读写等任务' };
-    if (evidence.status === 'supported' && evidence.value === true && Number.isFinite(observed) && Number.isFinite(expires)) return { supported: true, label: '工具能力已确认', reason: '可使用当前允许的工具完成任务' };
-    return { supported: false, label: '工具能力尚未确认', reason: '模型目录尚无有效的工具能力证据，文件读写等任务需要先核实' };
+    const model = object(entry);
+    const evidence = object(model.tools);
+    const timeIssue = evidenceTimeIssue(evidence, now);
+    const hasDeclaration = evidence.status === 'supported' || evidence.status === 'unsupported';
+    if (hasDeclaration && timeIssue === 'expired') return { supported: false, label: '工具能力信息已过期', reason: '工具声明已过期，暂不能开始文件读写等任务。' + capabilityRecovery };
+    if (hasDeclaration && timeIssue === 'future') return { supported: false, label: '工具能力记录时间超前', reason: '工具声明的记录时间晚于当前时间，请核对本机时间或刷新目录。' };
+    if (!timeIssue && (evidence.status === 'unsupported' || evidence.status === 'supported' && evidence.value === false)) return { supported: false, label: '当前模型未支持工具', reason: '当前模型的能力声明未支持工具，请选择支持工具的模型完成文件读写等任务' };
+    if (!timeIssue && evidence.status === 'supported' && evidence.value === true && typeof evidence.observedAt === 'string' && typeof evidence.expiresAt === 'string') {
+        return { supported: true, label: '工具能力已确认', reason: '可使用当前允许的工具完成任务' };
+    }
+    const missingChatEvidence = model.protocol === 'compatible_chat' && ['contextWindow', 'inputModalities', 'outputModalities']
+        .some(key => object(model[key]).status === 'unknown');
+    const chatHint = missingChatEvidence ? '普通聊天所需的基本能力也未确认，关闭工具不会补齐。' : '';
+    return { supported: false, label: '工具能力尚未确认', reason: '目录未提供有效的工具能力声明，能选到模型不代表能执行文件任务。' + chatHint + capabilityRecovery };
 }
 
 export function projectFromOptions(options: unknown, cwd: string): CliProject {
@@ -87,12 +104,12 @@ export function declaredParameterFields(entry: unknown, current: Record<string, 
     return Object.entries(object(object(entry).parameters)).flatMap(([key, raw]) => {
         const evidence = object(raw);
         const definition = object(evidence.value);
-        if (evidence.status !== 'supported' || !Object.keys(definition).length || typeof evidence.expiresAt === 'string' && Date.parse(evidence.expiresAt) <= now || typeof evidence.observedAt === 'string' && Date.parse(evidence.observedAt) > now) return [];
+        if (evidence.status !== 'supported' || !Object.keys(definition).length || evidenceTimeIssue(evidence, now)) return [];
         const enumeration = Array.isArray(definition.enum) ? definition.enum : definition.type === 'boolean' ? [true, false] : undefined;
         if (!enumeration && !['integer', 'number', 'string'].includes(String(definition.type))) return [];
         const choices = enumeration ? ['', ...enumeration.map(String)] : undefined;
         const bounds = [definition.min === undefined ? '' : '最小' + definition.min, definition.max === undefined ? '' : '最大' + definition.max].filter(Boolean).join('，');
-        const fallback = definition.default === undefined ? '留空沿有效默认值' : `留空使用默认${definition.default}`;
+        const fallback = definition.default === undefined ? '留空不单独设置' : `留空使用默认${definition.default}`;
         return [{ key, label: `${labels[key] ?? key}（${bounds ? bounds + '，' : ''}${fallback}）`, defaultValue: current[key] === undefined ? '' : String(current[key]), choices,
             validate: (text: string) => {
                 if (!text || choices) return undefined;
@@ -103,6 +120,17 @@ export function declaredParameterFields(entry: unknown, current: Record<string, 
                 return undefined;
             } }];
     });
+}
+
+export function modelParameterEmptyMessage(entry: unknown, now = Date.now()): string {
+    const declarations = Object.values(object(object(entry).parameters)).map(object)
+        .filter(evidence => evidence.status === 'supported' && Object.keys(object(evidence.value)).length > 0);
+    const issues = declarations.map(evidence => evidenceTimeIssue(evidence, now));
+    const reason = issues.includes('expired') ? '模型参数声明已过期' : issues.includes('future') ? '模型参数声明的记录时间晚于当前时间'
+        : issues.includes('invalid') ? '模型参数声明的有效期不完整' : '目录没有当前可编辑的参数声明';
+    if (issues.includes(undefined)) return '当前界面没有可编辑的参数，本次没有更改设置。';
+    return reason + '，本次没有更改设置。' + capabilityRecovery
+        + '有可靠来源时，先用 sandbox_agent model get <模型ID> --profile <配置ID> --json 查 catalogVersion，再用 sandbox_agent model declare --profile <配置ID> --params <JSON> 提交。JSON 的 expectedCatalogVersion 填查到的版本，entry 填同端点、模型和路由的完整有效声明。';
 }
 
 export function readParameterValues(entry: unknown, values: Record<string, string>, current: Record<string, unknown>): Record<string, unknown> {

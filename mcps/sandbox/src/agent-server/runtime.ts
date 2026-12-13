@@ -73,6 +73,8 @@ export interface RunData extends RunSnapshot {
     continuationInteractionId?: string | null;
     resumeRequired?: boolean;
     hasCommittedEffects?: boolean;
+    recordedToolCount?: number;
+    lastCommand?: { actionId: string; contentId: string; exitCode: number | null };
     lastSuccessfulActionId?: string | null;
     lastSuccessfulAttemptId?: string | null;
 }
@@ -1236,6 +1238,15 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             const run: RunData = { ...runRecord.value, ...(step.kind !== 'summary' ? { activeStepId: step.stepId,
                 hasCommittedEffects: true, effectState: runRecord.value.effectState === 'unknown' ? 'unknown' : 'confirmed',
                 ...(effective ? { lastSuccessfulActionId: step.actionId, lastSuccessfulAttemptId: attemptId } : {}) } : {}), updatedAt: timestamp(now()) };
+            if (step.kind === 'tool') {
+                run.recordedToolCount = (run.recordedToolCount ?? 0) + 1;
+                const reply = step.result.result;
+                const data = reply && typeof reply === 'object' && !Array.isArray(reply) && reply.ok === true ? reply.data : null;
+                if (step.result.name === 'run_command' && data && typeof data === 'object' && !Array.isArray(data)
+                    && data.commandStarted === true && data.terminalConfirmed === true && data.cleanupState === 'released') {
+                    run.lastCommand = { actionId: step.actionId, contentId, exitCode: typeof data.childExitCode === 'number' ? data.childExitCode : null };
+                }
+            }
             rememberChildChange(run, step);
             if (step.kind === 'tool' && binding.continuation?.interaction.stepId === step.stepId) {
                 const interaction = await store.getRecord<InteractionData>(interactionKey(binding.conversationId, binding.continuation.interaction.interactionId));
@@ -1886,7 +1897,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             const ended = run.unknownWaitEnd as Record<string, unknown> | null | undefined;
             return !(options.allowEndedUnknownWait && run.state === 'cancelled' && run.waitEnded === true
                 && run.stopReason === 'CALLER_ENDED_UNKNOWN_WAIT' && run.cleanupState === 'released'
-                && ['outcome_unknown', 'cancelled'].includes(String(ended?.originalState)) && Number.isSafeInteger(ended?.originalRunEpoch)
+                && ['outcome_unknown', 'cancelled', 'paused'].includes(String(ended?.originalState)) && Number.isSafeInteger(ended?.originalRunEpoch)
                 && Number(ended?.originalRunEpoch) + 1 === run.runEpoch);
         };
         const hasResources = (conversationId: string): boolean => {
@@ -1981,6 +1992,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         requireRunEpoch(record.value, command.params.expectedRunEpoch);
         if (method === 'runs.cancel' || method === 'runs.interrupt') return stopRun(conversation, record, method === 'runs.cancel' ? 'cancelled' : 'paused', String(command.params.reason ?? method), command);
         if (method === 'runs.resume') {
+            if (record.value.state === 'paused' && (record.value.effectState === 'unknown' || record.value.resultStatus === 'unknown')) {
+                throw new AgentFault('OUTCOME_UNKNOWN', '刚才的请求结果还没确认。请先查看原记录；要停止等待可在 /queue 中选择仅结束本地等待。');
+            }
             if (record.value.state !== 'paused' || record.value.cleanupState === 'unconfirmed') throw new AgentFault('INVALID_STATE', '执行须处于已完成清理的暂停状态');
             if (command.params.expectedHistoryEpoch !== conversation.value.historyEpoch) throw new AgentFault('REVISION_CONFLICT', '历史版本已经变化');
             if (deadlineReached(record.value)) throw new AgentFault('BUDGET_EXCEEDED', '原执行预算期限已经到达');

@@ -319,6 +319,37 @@ function matchesParameterSchema(value: JsonValue, schema: JsonObject, depth = 0)
 
 const protectedRoots = new Set(['model', 'messages', 'contents', 'input', 'tools', 'stream', 'provider', 'headers', 'systemInstruction', 'cachedContent']);
 
+const capabilityLabels = {
+    inputModalities: '输入类型', outputModalities: '输出类型', tools: '工具调用', contextWindow: '上下文窗口',
+    maxInputTokens: '最大输入量', maxOutputTokens: '最大输出量', parameters: '请求参数',
+} as const;
+
+type Capability = keyof typeof capabilityLabels;
+type CapabilityIssue = 'missing' | 'expired' | 'future' | 'scope_mismatch';
+
+function capabilityUnavailable(capability: Capability, issue: CapabilityIssue): AgentFault {
+    const reason = { missing: '缺少有效声明', expired: '声明已过期', future: '声明记录时间晚于当前时间',
+        scope_mismatch: '声明不适用于当前端点或路由' }[issue];
+    return new AgentFault('E_CAPABILITY_UNKNOWN', `${capabilityLabels[capability]}${reason}。请刷新模型目录；若仍缺，请选择已有有效声明的模型，或依据该端点的资料用 sandbox_agent model declare 补充声明。`,
+        { capability, evidenceState: issue });
+}
+
+function requireModelCapability<Value>(evidence: Evidence<Value>, scope: EvidenceScope, now: number, capability: Capability): Value {
+    try {
+        return requireEvidence(evidence, scope, now);
+    } catch (error) {
+        if (!(error instanceof AgentFault) || error.code !== 'E_CAPABILITY_UNKNOWN') throw error;
+        const issue = canonicalJson(evidence.scope) !== canonicalJson(scope) ? 'scope_mismatch'
+            : Date.parse(evidence.observedAt) > now ? 'future'
+            : evidence.status !== 'unknown' && Date.parse(evidence.expiresAt) <= now ? 'expired' : 'missing';
+        throw capabilityUnavailable(capability, issue);
+    }
+}
+
+export function requireModelContextWindow(entry: ModelEntry, profile: ProviderProfile, now = Date.now()): number {
+    return requireModelCapability(entry.contextWindow, modelScope(profile, entry.modelId, entry.routeId), now, 'contextWindow');
+}
+
 export function resolveParameters(entry: ModelEntry, profile: ProviderProfile, overrides: JsonObject, now = Date.now()): JsonObject {
     const scope = modelScope(profile, entry.modelId, entry.routeId);
     const values: JsonObject = {};
@@ -330,7 +361,7 @@ export function resolveParameters(entry: ModelEntry, profile: ProviderProfile, o
     for (const [name, value] of Object.entries(values)) {
         const evidence = entry.parameters[name];
         if (!evidence) throw new AgentFault('E_PARAMETER_UNSUPPORTED', `模型目录没有参数${name}的定义`);
-        const specification = requireEvidence(evidence, scope, now);
+        const specification = requireModelCapability(evidence, scope, now, name === 'maxOutputTokens' ? 'maxOutputTokens' : 'parameters');
         if (!['number', 'integer', 'string', 'boolean', 'object', 'array'].includes(specification.type)
             || (['object', 'array'].includes(specification.type) && !specification.schema)) {
             throw new AgentFault('E_PARAMETER_SCHEMA', `参数${name}缺少可核对的完整类型约束`);
@@ -359,12 +390,15 @@ export function resolveParameters(entry: ModelEntry, profile: ProviderProfile, o
 export function resolveRuntimeOutputBudget(entry: ModelEntry, profile: ProviderProfile, requested: number, now = Date.now()): number {
     if (!Number.isSafeInteger(requested) || requested < 1) throw new AgentFault('E_CONTEXT_LIMIT', '运行输出预算须为正安全整数');
     const scope = modelScope(profile, entry.modelId, entry.routeId);
-    if (entry.maxOutputTokens.status !== 'unknown') return Math.min(requested, requireEvidence(entry.maxOutputTokens, scope, now));
+    if (entry.maxOutputTokens.status !== 'unknown') return Math.min(requested, requireModelCapability(entry.maxOutputTokens, scope, now, 'maxOutputTokens'));
     const evidence = entry.parameters.maxOutputTokens;
-    if (!evidence) throw new AgentFault('E_CAPABILITY_UNKNOWN', '未知模型输出上限需要有效的运行输出参数声明');
-    const specification = requireEvidence(evidence, scope, now);
-    if (!specification.outputLimitKind || specification.type !== 'integer' || !parameterMatches(requested, specification)) {
-        throw new AgentFault('E_CAPABILITY_UNKNOWN', '运行输出参数缺少明确的限制语义或合法整数范围');
+    if (!evidence) throw capabilityUnavailable('maxOutputTokens', 'missing');
+    const specification = requireModelCapability(evidence, scope, now, 'maxOutputTokens');
+    if (!specification.outputLimitKind || specification.type !== 'integer') {
+        throw new AgentFault('E_CAPABILITY_UNKNOWN', '最大输出参数缺少明确的整数限制或限制类型，请依据该端点的资料补充声明。');
+    }
+    if (!parameterMatches(requested, specification)) {
+        throw new AgentFault('E_CAPABILITY_UNKNOWN', '请求的最大输出量不在该模型已声明的范围内，请按已核实的范围填写。');
     }
     return requested;
 }
@@ -377,14 +411,14 @@ export function validateCapabilities(entry: ModelEntry, profile: ProviderProfile
     if (entry.retired) throw new AgentFault('E_MODEL_RETIRED', '该模型已从当前目录退出，需要重新核实');
     const scope = modelScope(profile, entry.modelId, entry.routeId);
     const now = input.now ?? Date.now();
-    const allowedInput = requireEvidence(entry.inputModalities, scope, now);
-    const allowedOutput = requireEvidence(entry.outputModalities, scope, now);
+    const allowedInput = requireModelCapability(entry.inputModalities, scope, now, 'inputModalities');
+    const allowedOutput = requireModelCapability(entry.outputModalities, scope, now, 'outputModalities');
     if (input.inputModalities.some(type => !allowedInput.includes(type)) || input.outputModalities.some(type => !allowedOutput.includes(type))) {
         throw new AgentFault('E_MODALITY_UNSUPPORTED', '当前模型没有所需输入或输出模态的有效支持');
     }
-    if (input.usesTools && !requireEvidence(entry.tools, scope, now)) throw new AgentFault('E_PARAMETER_UNSUPPORTED', '模型未支持工具调用');
-    const context = requireEvidence(entry.contextWindow, scope, now);
-    const inputMaximum = entry.maxInputTokens ? requireEvidence(entry.maxInputTokens, scope, now) : context;
+    if (input.usesTools && !requireModelCapability(entry.tools, scope, now, 'tools')) throw new AgentFault('E_PARAMETER_UNSUPPORTED', '模型未支持工具调用');
+    const context = requireModelContextWindow(entry, profile, now);
+    const inputMaximum = entry.maxInputTokens ? requireModelCapability(entry.maxInputTokens, scope, now, 'maxInputTokens') : context;
     const maximum = resolveRuntimeOutputBudget(entry, profile, input.maxOutputTokens, now);
     if (![input.inputTokenUpperBound, input.maxOutputTokens, context, maximum].every(value => Number.isSafeInteger(value) && value >= 0)
         || input.maxOutputTokens < 1 || input.maxOutputTokens > maximum || input.inputTokenUpperBound > inputMaximum

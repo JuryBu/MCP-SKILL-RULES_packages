@@ -29,13 +29,15 @@ async function fixture({ candidateState = 'published', sourceEpoch = 1, restart 
     const record = (kind, id, value) => ({ key: { conversationId, kind, id }, revision: 1, value });
     const candidateContentId = randomUUID();
     const records = [record('conversation', conversationId, { conversationId, state: 'open', activeRunId: runId,
-        historyEpoch: 1, viewRevision: 1, appendSeq: 44 }), record('run', runId, recovered),
+        historyEpoch: 1, viewRevision: 1, appendSeq: 0 }), record('run', runId, recovered),
     { key: contextStateKey(conversationId), revision: 1, value: { ...initialContextState(), execution: lease, candidateId,
         compressionGeneration: generation, viewContentId: 'original-published-view', configContentId: 'original-config' } },
     { key: contextCandidateKey(conversationId, candidateId), revision: 1,
         value: { kind: 'context_candidate', candidateId, state: candidateState, contentId: candidateContentId, contentHash: hashContext(candidate) } }];
     await store.commitTransition({ expected: records.map(entry => ({ key: entry.key, revision: null })), records,
-        contents: [contextContent(conversationId, candidateContentId, 'context_candidate', candidate)] });
+        contents: [contextContent(conversationId, candidateContentId, 'context_candidate', candidate),
+            contextContent(conversationId, 'original-published-view', 'context_view',
+                { revision: 1, historyEpoch: 1, coveredEndSeq: 0, nodes: [] })] });
     const accounting = { budget: { rootBudgetId: runId, heldMicros: 432028, spentMicros: 0, amountUnknown: true },
         reservations: [{ attemptId: request.attemptId, rootBudgetId: runId, state: 'dispatched', heldMicros: 432028 }], charges: [] };
     const attempt = { state: 'dispatching', attempt: { attemptId: request.attemptId, rootBudgetId: runId,
@@ -68,6 +70,7 @@ for (const candidateState of ['published', 'unknown']) {
             assert.equal(state.value.execution, null);
             assert.equal(state.value.candidateId, null);
             assert.equal(state.value.lastUnknownWaitEnd.runEpoch, 2);
+            assert.equal(state.value.viewContentId, 'original-published-view');
             assert.deepEqual(await owned.preserved(), before);
             assert.equal(owned.modelCalls(), 0);
         } finally { await owned.close(); }

@@ -195,10 +195,24 @@ export class StoreCompactionPort implements CompactionPort {
                 && run.value.cleanupState === 'unconfirmed' && run.value.effectState === 'unknown' && run.value.resultStatus === 'unknown';
             if (restartReason && !restarted) return false;
             let sourceRunEpoch = input.runEpoch - (stopped || restarted ? 1 : 0);
+            if (released && state.value.candidateId === null && execution && execution.runEpoch !== sourceRunEpoch) {
+                const original = input.verifiedAttempt;
+                const failure = run.value.failure as { attemptId?: string } | undefined;
+                if (!original?.attemptId || original.attemptId !== failure?.attemptId || !Number.isSafeInteger(original.runEpoch)
+                    || original.runEpoch < 1 || original.runEpoch >= input.runEpoch) return false;
+                sourceRunEpoch = original.runEpoch;
+            }
             const ownedExecution = execution !== null && execution.conversationId === input.conversationId && execution.runId === input.runId
                 && execution.runEpoch === sourceRunEpoch && execution.rootBudgetId === input.rootBudgetId
                 && execution.kind === run.value.kind;
-            if (state.value.candidateId === null) return execution === null || ownedExecution;
+            if (state.value.candidateId === null) {
+                if (execution === null) return true;
+                if (!ownedExecution) return false;
+                const next = nextContextRecord(contextStateKey(input.conversationId), state.record, { ...state.value, execution: null });
+                await this.transactions.commit({ expected: [{ key: conversation.key, revision: conversation.revision },
+                    { key: run.key, revision: run.revision }, { key: next.key, revision: state.record?.revision ?? null }], records: [next] }, port);
+                return true;
+            }
             if (!ownedExecution && !released) return false;
             const candidateRecord = await port.getRecord<ContextCandidateData>(contextCandidateKey(input.conversationId, state.value.candidateId));
             if (!candidateRecord || !['unknown', 'failed', 'cancelled', 'discarded', 'published'].includes(candidateRecord.value.state)) return false;
