@@ -260,7 +260,7 @@ export function purgeExpiredConversation(database: SqlDatabase, conversationId: 
             }
             database.prepare("DELETE FROM refs WHERE cid = ? AND owner_kind <> 'retentionRecovery'").run(member);
             database.prepare("DELETE FROM manifests WHERE cid = ? AND NOT EXISTS (SELECT 1 FROM refs WHERE target_kind = 'manifest' AND target_id = manifests.manifest_id) AND NOT EXISTS (SELECT 1 FROM candidates WHERE manifest_id = manifests.manifest_id)").run(member);
-            database.prepare("DELETE FROM server_state WHERE kind NOT IN ('retentionRecovery','retentionOwner') AND json_extract(value_json,'$.conversationId') = ?").run(member);
+            database.prepare("DELETE FROM server_state WHERE kind NOT IN ('retentionRecovery','retentionOwner','retentionGcObject','retentionGcSegment') AND json_extract(value_json,'$.conversationId') = ?").run(member);
             database.prepare('DELETE FROM leases WHERE target_id = ? OR target_id IN (SELECT run_id FROM runs WHERE cid = ?)').run(member, member);
             database.prepare(`UPDATE runs SET active_round_id = NULL,active_step_id = NULL,snapshot_json = json_object('conversationId',cid,'runId',run_id,'rootRunId',root_run_id,'parentRunId',parent_run_id,'runEpoch',run_epoch,'kind',kind,'state',state,'effectState',effect_state,'cleanupState',cleanup_state,'retentionExpired',json('true')) WHERE cid = ?`).run(member);
             database.prepare("UPDATE conversations SET state = 'deleted',active_runs = 0,history_root = NULL,view_root = NULL,version = version + 1 WHERE cid = ?").run(member);
@@ -273,19 +273,83 @@ export function purgeExpiredConversation(database: SqlDatabase, conversationId: 
     return { ...result, conversationIds: members, ...(complete ? {} : { state: 'deferred' as const, reason: 'family_page_pending' }) };
 }
 
-const unreferencedObject = `NOT EXISTS (SELECT 1 FROM refs WHERE target_kind = 'object' AND target_id = objects.hash)
-    AND NOT EXISTS (SELECT 1 FROM server_refs WHERE target_id = objects.hash)
-    AND NOT EXISTS (SELECT 1 FROM object_dependencies WHERE payload_hash = objects.hash)
-    AND NOT EXISTS (SELECT 1 FROM content_items WHERE object_hash = objects.hash)
-    AND NOT EXISTS (SELECT 1 FROM items WHERE object_hash = objects.hash)
-    AND NOT EXISTS (SELECT 1 FROM manifests WHERE object_hash = objects.hash)
-    AND NOT EXISTS (SELECT 1 FROM receipts WHERE result_hash = objects.hash)
-    AND NOT EXISTS (SELECT 1 FROM events WHERE payload_hash = objects.hash)
-    AND NOT EXISTS (SELECT 1 FROM workspace_changes WHERE content_hash = objects.hash)
-    AND NOT EXISTS (SELECT 1 FROM restore_plans WHERE content_hash = objects.hash)
-    AND NOT EXISTS (SELECT 1 FROM provider_attempt_journal WHERE objects.hash IN (attempt_object_hash,snapshot_object_hash,response_object_hash,raw_object_hash,failure_object_hash))
-    AND NOT EXISTS (SELECT 1 FROM provider_tool_intents WHERE object_hash = objects.hash)
-    AND NOT EXISTS (SELECT 1 FROM provider_tool_batches WHERE object_hash = objects.hash)`;
+function rowsOf(database: SqlDatabase, sql: string): Iterable<Record<string, unknown>> {
+    const stmt = database.prepare(sql);
+    return typeof stmt.iterate === 'function' ? stmt.iterate() : stmt.all();
+}
+
+function collectDirectReferencedObjectHashes(database: SqlDatabase): Set<string> {
+    const referenced = new Set<string>();
+    const collect = (sql: string): void => {
+        for (const row of rowsOf(database, sql)) {
+            for (const value of Object.values(row)) {
+                if (typeof value === 'string') referenced.add(value);
+            }
+        }
+    };
+    collect("SELECT target_id FROM refs WHERE target_kind = 'object'");
+    collect('SELECT target_id FROM server_refs');
+    collect('SELECT object_hash FROM content_items');
+    collect('SELECT object_hash FROM items');
+    collect('SELECT object_hash FROM manifests');
+    collect('SELECT result_hash FROM receipts WHERE result_hash IS NOT NULL');
+    collect('SELECT payload_hash FROM events WHERE payload_hash IS NOT NULL');
+    collect('SELECT content_hash FROM workspace_changes WHERE content_hash IS NOT NULL');
+    collect('SELECT content_hash FROM restore_plans WHERE content_hash IS NOT NULL');
+    collect('SELECT attempt_object_hash,snapshot_object_hash,response_object_hash,raw_object_hash,failure_object_hash FROM provider_attempt_journal');
+    collect('SELECT object_hash FROM provider_tool_intents WHERE object_hash IS NOT NULL');
+    collect('SELECT object_hash FROM provider_tool_batches WHERE object_hash IS NOT NULL');
+    return referenced;
+}
+
+function collectObjectDependencies(database: SqlDatabase): {
+    sourcesByPayload: Map<string, Set<string>>;
+    payloadsBySource: Map<string, string[]>;
+} {
+    const sourcesByPayload = new Map<string, Set<string>>();
+    const payloadsBySource = new Map<string, string[]>();
+    for (const row of rowsOf(database, 'SELECT source_hash,payload_hash FROM object_dependencies')) {
+        if (typeof row.source_hash !== 'string' || typeof row.payload_hash !== 'string') continue;
+        let sources = sourcesByPayload.get(row.payload_hash);
+        if (!sources) { sources = new Set(); sourcesByPayload.set(row.payload_hash, sources); }
+        sources.add(row.source_hash);
+        let payloads = payloadsBySource.get(row.source_hash);
+        if (!payloads) { payloads = []; payloadsBySource.set(row.source_hash, payloads); }
+        payloads.push(row.payload_hash);
+    }
+    return { sourcesByPayload, payloadsBySource };
+}
+
+function collectReferencedSegmentIds(database: SqlDatabase): Set<string> {
+    const referenced = new Set<string>();
+    for (const row of rowsOf(database, 'SELECT DISTINCT segment_id FROM items WHERE segment_id IS NOT NULL')) {
+        if (typeof row.segment_id === 'string') referenced.add(row.segment_id);
+    }
+    for (const row of rowsOf(database, "SELECT target_id FROM refs WHERE target_kind = 'segment'")) {
+        if (typeof row.target_id === 'string') referenced.add(row.target_id);
+    }
+    return referenced;
+}
+
+function parseRetryAfter(valueJson: unknown): string {
+    if (typeof valueJson !== 'string' || !valueJson.includes('retryAfter')) return '';
+    try {
+        const parsed = JSON.parse(valueJson) as { retryAfter?: unknown };
+        return typeof parsed.retryAfter === 'string' ? parsed.retryAfter : '';
+    } catch {
+        return '';
+    }
+}
+
+interface PendingGcCandidate {
+    kind: 'retentionGcObject' | 'retentionGcSegment';
+    table: 'objects' | 'segments';
+    key: 'hash' | 'segment_id';
+    id: string;
+    path: string;
+    bytes: number;
+    valid: boolean;
+}
 
 function releaseResolvedRecovery(database: SqlDatabase): void {
     const rows = database.prepare(`SELECT DISTINCT attempts.cid FROM attempts JOIN provider_attempt_journal journal USING(attempt_id)
@@ -327,45 +391,219 @@ function releaseResolvedWebRecovery(database: SqlDatabase): void {
     }
 }
 
+const GC_MICRO_BATCH_SIZE = 16;
+const GC_RETRY_BACKOFF_MS = 60_000;
+
 export function collectRetentionGarbage(database: SqlDatabase, dataDir: string, maxFiles: number): RetentionGarbageResult {
     releaseResolvedRecovery(database);
     releaseResolvedWebRecovery(database);
     const result: RetentionGarbageResult = { objectsRemoved: 0, segmentsRemoved: 0, bytesRemoved: 0, pending: 0, retained: 0, failures: [] };
-    for (let index = 0; index < maxFiles; index++) {
-        const now = new Date().toISOString();
-        const object = database.prepare(`SELECT objects.hash AS id,objects.path,objects.stored_bytes AS bytes FROM objects JOIN server_state ON server_state.kind = 'retentionGcObject' AND server_state.id = objects.hash WHERE ${unreferencedObject} AND COALESCE(json_extract(server_state.value_json,'$.retryAfter'),'') <= ? LIMIT 1`).get(now);
-        const segment = object ? undefined : database.prepare(`SELECT segment_id AS id,path,stored_bytes AS bytes FROM segments JOIN server_state ON server_state.kind = 'retentionGcSegment' AND server_state.id = segments.segment_id WHERE NOT EXISTS (SELECT 1 FROM items WHERE items.segment_id = segments.segment_id) AND NOT EXISTS (SELECT 1 FROM refs WHERE target_kind = 'segment' AND target_id = segments.segment_id) AND COALESCE(json_extract(server_state.value_json,'$.retryAfter'),'') <= ? LIMIT 1`).get(now);
-        const row = object ?? segment;
-        if (!row) break;
-        const kind = object ? 'retentionGcObject' : 'retentionGcSegment';
-        const table = object ? 'objects' : 'segments'; const key = object ? 'hash' : 'segment_id';
-        const storedPath = String(row.path).replaceAll('\\', '/');
-        const valid = object ? /^objects\/[a-f0-9]{2}\/[a-f0-9]{64}(?:\.media-json)?$/.test(storedPath)
-            : /^segments\/[a-f0-9]{64}\/[a-f0-9-]+\.sah$/.test(storedPath);
-        try {
-            if (!valid) throw new AgentFault('STORAGE_SEGMENT_CORRUPT', '回收待办路径不属于托管对象或历史段');
-            database.prepare(`UPDATE ${table} SET state = 'gcPending' WHERE ${key} = ?`).run(row.id);
-            try { unlinkSync(storagePath(dataDir, String(row.path))); }
-            catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-            database.exec('BEGIN IMMEDIATE');
-            try {
-                database.prepare(`DELETE FROM ${table} WHERE ${key} = ?`).run(row.id);
-                database.prepare('DELETE FROM server_state WHERE kind = ? AND id = ?').run(kind, row.id);
-                database.exec('COMMIT');
-            } catch (error) { database.exec('ROLLBACK'); throw error; }
-            if (object) result.objectsRemoved++; else result.segmentsRemoved++;
-            result.bytesRemoved += Number(row.bytes);
-        } catch (error) {
-            result.failures.push({ kind, id: String(row.id), code: error instanceof AgentFault ? error.code : (error as NodeJS.ErrnoException).code ?? 'STORAGE_DURABILITY_FAILED' });
-            database.prepare("UPDATE server_state SET value_json = json_set(value_json,'$.retryAfter',?) WHERE kind = ? AND id = ?")
-                .run(new Date(Date.now() + 30000).toISOString(), kind, row.id);
+    const gcObjectIds: string[] = [];
+    for (const row of rowsOf(database, "SELECT id FROM server_state WHERE kind = 'retentionGcObject'")) {
+        gcObjectIds.push(String(row.id));
+    }
+    const gcSegmentIds: string[] = [];
+    for (const row of rowsOf(database, "SELECT id FROM server_state WHERE kind = 'retentionGcSegment'")) {
+        gcSegmentIds.push(String(row.id));
+    }
+
+    const orphanObjectIds: string[] = [];
+    const activeGcObjectIds = new Set<string>();
+    const unreferencedObjectSet = new Set<string>();
+    const unreferencedObjectQueue: string[] = [];
+    let directReferencedObjects = new Set<string>();
+    let depSourcesByPayload = new Map<string, Set<string>>();
+    let depPayloadsBySource = new Map<string, string[]>();
+
+    if (gcObjectIds.length > 0) {
+        const existingObjects = new Set<string>();
+        for (const row of rowsOf(database, 'SELECT hash FROM objects')) existingObjects.add(String(row.hash));
+        directReferencedObjects = collectDirectReferencedObjectHashes(database);
+        const deps = collectObjectDependencies(database);
+        depSourcesByPayload = deps.sourcesByPayload;
+        depPayloadsBySource = deps.payloadsBySource;
+        for (const id of gcObjectIds) {
+            if (!existingObjects.has(id)) {
+                orphanObjectIds.push(id);
+            } else {
+                activeGcObjectIds.add(id);
+                if (!directReferencedObjects.has(id) && (depSourcesByPayload.get(id)?.size ?? 0) === 0) {
+                    unreferencedObjectSet.add(id);
+                    unreferencedObjectQueue.push(id);
+                }
+            }
         }
     }
-    database.prepare("DELETE FROM server_state WHERE kind = 'retentionGcObject' AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = server_state.id)").run();
-    database.prepare("DELETE FROM server_state WHERE kind = 'retentionGcSegment' AND NOT EXISTS (SELECT 1 FROM segments WHERE segment_id = server_state.id)").run();
-    result.pending = Number(database.prepare("SELECT COUNT(*) AS total FROM server_state WHERE kind IN ('retentionGcObject','retentionGcSegment')").get()?.total ?? 0);
-    const readyObjects = Number(database.prepare(`SELECT COUNT(*) AS total FROM objects JOIN server_state ON server_state.kind = 'retentionGcObject' AND server_state.id = objects.hash WHERE ${unreferencedObject}`).get()?.total ?? 0);
-    const readySegments = Number(database.prepare("SELECT COUNT(*) AS total FROM segments JOIN server_state ON server_state.kind = 'retentionGcSegment' AND server_state.id = segments.segment_id WHERE NOT EXISTS (SELECT 1 FROM items WHERE items.segment_id = segments.segment_id) AND NOT EXISTS (SELECT 1 FROM refs WHERE target_kind = 'segment' AND target_id = segments.segment_id)").get()?.total ?? 0);
+
+    const orphanSegmentIds: string[] = [];
+    const unreferencedSegmentQueue: string[] = [];
+    if (gcSegmentIds.length > 0) {
+        const existingSegments = new Set<string>();
+        for (const row of rowsOf(database, 'SELECT segment_id FROM segments')) existingSegments.add(String(row.segment_id));
+        const referencedSegments = collectReferencedSegmentIds(database);
+        for (const id of gcSegmentIds) {
+            if (!existingSegments.has(id)) orphanSegmentIds.push(id);
+            else if (!referencedSegments.has(id)) unreferencedSegmentQueue.push(id);
+        }
+    }
+
+    if (orphanObjectIds.length > 0 || orphanSegmentIds.length > 0) {
+        database.exec('BEGIN IMMEDIATE');
+        try {
+            const deleteState = database.prepare('DELETE FROM server_state WHERE kind = ? AND id = ?');
+            for (const id of orphanObjectIds) deleteState.run('retentionGcObject', id);
+            for (const id of orphanSegmentIds) deleteState.run('retentionGcSegment', id);
+            database.exec('COMMIT');
+        } catch (error) { database.exec('ROLLBACK'); throw error; }
+    }
+
+    const budget = Number.isFinite(maxFiles) && maxFiles > 0 ? Math.floor(maxFiles) : 0;
+    let remainingBudget = budget;
+    let objectCursor = 0;
+    let segmentCursor = 0;
+
+    const getState = database.prepare('SELECT value_json FROM server_state WHERE kind = ? AND id = ?');
+    const getObject = database.prepare('SELECT hash AS id,path,stored_bytes AS bytes FROM objects WHERE hash = ?');
+    const getSegment = database.prepare('SELECT segment_id AS id,path,stored_bytes AS bytes FROM segments WHERE segment_id = ?');
+    const markObject = database.prepare("UPDATE objects SET state = 'gcPending' WHERE hash = ?");
+    const markSegment = database.prepare("UPDATE segments SET state = 'gcPending' WHERE segment_id = ?");
+    const deleteObject = database.prepare('DELETE FROM objects WHERE hash = ?');
+    const deleteSegment = database.prepare('DELETE FROM segments WHERE segment_id = ?');
+    const deleteState = database.prepare('DELETE FROM server_state WHERE kind = ? AND id = ?');
+    const markRetry = database.prepare("UPDATE server_state SET value_json = json_set(value_json,'$.retryAfter',?) WHERE kind = ? AND id = ?");
+
+    const releaseCascadeDependencies = (removedObjectId: string): void => {
+        const payloads = depPayloadsBySource.get(removedObjectId);
+        if (!payloads) return;
+        depPayloadsBySource.delete(removedObjectId);
+        for (const payloadHash of payloads) {
+            const sources = depSourcesByPayload.get(payloadHash);
+            if (!sources) continue;
+            sources.delete(removedObjectId);
+            if (sources.size === 0) {
+                depSourcesByPayload.delete(payloadHash);
+                if (activeGcObjectIds.has(payloadHash) && !directReferencedObjects.has(payloadHash) && !unreferencedObjectSet.has(payloadHash)) {
+                    unreferencedObjectSet.add(payloadHash);
+                    unreferencedObjectQueue.push(payloadHash);
+                }
+            }
+        }
+    };
+
+    while (remainingBudget > 0) {
+        const nowIso = new Date().toISOString();
+        const batchLimit = Math.min(GC_MICRO_BATCH_SIZE, remainingBudget);
+        const batch: PendingGcCandidate[] = [];
+
+        while (batch.length < batchLimit && objectCursor < unreferencedObjectQueue.length) {
+            const id = unreferencedObjectQueue[objectCursor++];
+            const stateRow = getState.get('retentionGcObject', id);
+            if (!stateRow || parseRetryAfter(stateRow.value_json) > nowIso) continue;
+            const row = getObject.get(id);
+            if (!row) continue;
+            const storedPath = String(row.path).replaceAll('\\', '/');
+            batch.push({
+                kind: 'retentionGcObject', table: 'objects', key: 'hash',
+                id: String(row.id), path: String(row.path), bytes: Number(row.bytes),
+                valid: /^objects\/[a-f0-9]{2}\/[a-f0-9]{64}(?:\.media-json)?$/.test(storedPath),
+            });
+        }
+
+        while (batch.length < batchLimit && segmentCursor < unreferencedSegmentQueue.length) {
+            const id = unreferencedSegmentQueue[segmentCursor++];
+            const stateRow = getState.get('retentionGcSegment', id);
+            if (!stateRow || parseRetryAfter(stateRow.value_json) > nowIso) continue;
+            const row = getSegment.get(id);
+            if (!row) continue;
+            const storedPath = String(row.path).replaceAll('\\', '/');
+            batch.push({
+                kind: 'retentionGcSegment', table: 'segments', key: 'segment_id',
+                id: String(row.id), path: String(row.path), bytes: Number(row.bytes),
+                valid: /^segments\/[a-f0-9]{64}\/[a-f0-9-]+\.sah$/.test(storedPath),
+            });
+        }
+
+        if (batch.length === 0) break;
+        remainingBudget -= batch.length;
+
+        const validBatch = batch.filter(item => item.valid);
+        if (validBatch.length > 0) {
+            database.exec('BEGIN IMMEDIATE');
+            try {
+                for (const item of validBatch) {
+                    if (item.table === 'objects') markObject.run(item.id);
+                    else markSegment.run(item.id);
+                }
+                database.exec('COMMIT');
+            } catch (error) { database.exec('ROLLBACK'); throw error; }
+        }
+
+        const unlinked: PendingGcCandidate[] = [];
+        const failed: { item: PendingGcCandidate; code: string }[] = [];
+        for (const item of batch) {
+            if (!item.valid) {
+                failed.push({ item, code: 'STORAGE_SEGMENT_CORRUPT' });
+                continue;
+            }
+            try {
+                try { unlinkSync(storagePath(dataDir, item.path)); }
+                catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+                unlinked.push(item);
+            } catch (error) {
+                const code = error instanceof AgentFault ? error.code : (error as NodeJS.ErrnoException).code ?? 'STORAGE_DURABILITY_FAILED';
+                failed.push({ item, code });
+            }
+        }
+
+        const retryAfter = new Date(Date.now() + GC_RETRY_BACKOFF_MS).toISOString();
+        const committedRemoved: PendingGcCandidate[] = [];
+        const commitFailed: { item: PendingGcCandidate; code: string }[] = [...failed];
+
+        if (unlinked.length > 0 || failed.length > 0) {
+            database.exec('BEGIN IMMEDIATE');
+            try {
+                for (const item of unlinked) {
+                    database.exec('SAVEPOINT gc_del');
+                    try {
+                        if (item.table === 'objects') deleteObject.run(item.id);
+                        else deleteSegment.run(item.id);
+                        deleteState.run(item.kind, item.id);
+                        database.exec('RELEASE SAVEPOINT gc_del');
+                        committedRemoved.push(item);
+                    } catch (error) {
+                        database.exec('ROLLBACK TO SAVEPOINT gc_del');
+                        database.exec('RELEASE SAVEPOINT gc_del');
+                        const code = error instanceof AgentFault ? error.code : (error as NodeJS.ErrnoException).code ?? 'STORAGE_DURABILITY_FAILED';
+                        commitFailed.push({ item, code });
+                    }
+                }
+                for (const entry of commitFailed) {
+                    markRetry.run(retryAfter, entry.item.kind, entry.item.id);
+                }
+                database.exec('COMMIT');
+            } catch (error) { database.exec('ROLLBACK'); throw error; }
+        }
+
+        for (const item of committedRemoved) {
+            if (item.kind === 'retentionGcObject') {
+                result.objectsRemoved++;
+                activeGcObjectIds.delete(item.id);
+                releaseCascadeDependencies(item.id);
+            } else {
+                result.segmentsRemoved++;
+            }
+            result.bytesRemoved += item.bytes;
+        }
+        for (const entry of commitFailed) {
+            result.failures.push({ kind: entry.item.kind, id: entry.item.id, code: entry.code });
+        }
+    }
+
+    const remainingObjects = gcObjectIds.length - orphanObjectIds.length - result.objectsRemoved;
+    const remainingSegments = gcSegmentIds.length - orphanSegmentIds.length - result.segmentsRemoved;
+    result.pending = Math.max(0, remainingObjects + remainingSegments);
+    const readyObjects = Math.max(0, unreferencedObjectQueue.length - result.objectsRemoved);
+    const readySegments = Math.max(0, unreferencedSegmentQueue.length - result.segmentsRemoved);
     result.retained = Math.max(0, result.pending - readyObjects - readySegments);
     return result;
 }

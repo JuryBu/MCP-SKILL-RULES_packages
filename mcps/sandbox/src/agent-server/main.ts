@@ -104,7 +104,7 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
         await publishDescriptor(authority, descriptor);
         lastActiveAt = performance.now();
         retentionMaintenance = createRetentionMaintenance({
-            sweep: () => store.persistent.sweepRetention({ limit: 10, maxFiles: 100 }),
+            sweep: () => store.persistent.sweepRetention({ limit: 10, maxFiles: 32 }),
             afterSweep: async result => {
                 const cache = await services!.applyRetentionSweep(result);
                 try { options.onRetentionSweep?.({ sweep: structuredClone(result), cache: structuredClone(cache) }); }
