@@ -104,9 +104,13 @@ export async function handleAgentCall(input: unknown): Promise<RpcResult> {
 
 export function presentAgentResult(result: RpcResult) {
     const data = result.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined;
+    const nestedRun = data?.run && typeof data.run === 'object' && !Array.isArray(data.run) ? data.run as Record<string, unknown> : undefined;
+    const stopReason = typeof data?.stopReason === 'string' && data.stopReason ? data.stopReason
+        : typeof nestedRun?.stopReason === 'string' && nestedRun.stopReason ? nestedRun.stopReason : undefined;
     const presentation = result.presentation?.text ?? (!result.ok ? `### 调用未完成\n\n${result.error?.message ?? '请查看原始错误。'}` : undefined);
     const fields = { queryOk: result.ok, ...(data?.state !== undefined ? { executionState: data.state } : {}),
         ...(data?.resultStatus !== undefined ? { resultStatus: data.resultStatus } : {}),
+        ...(stopReason !== undefined ? { stopReason } : {}),
         ...(data?.runId !== undefined ? { runId: data.runId } : {}),
         ...(!result.ok && result.error ? { error: result.error } : {}) };
     const text = presentation ? `${presentation}\n\n\`\`\`json\n${JSON.stringify(fields)}\n\`\`\`` : JSON.stringify(result);

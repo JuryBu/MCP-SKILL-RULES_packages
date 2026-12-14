@@ -41,7 +41,7 @@ export class ProviderTransactions {
 
     readAccounting(rootBudgetId: string): BudgetView { return this.accounting.read(rootBudgetId); }
 
-    readUsage(query: UsageQuery): UsageSummary { return readUsageSummary(this.database, query); }
+    readUsage(query: UsageQuery): UsageSummary { return readUsageSummary(this.database, query, this.files); }
 
     readProfileSpend(profileId: string, currency?: string) { return readProfileSpend(this.database, this.files, profileId, currency); }
 

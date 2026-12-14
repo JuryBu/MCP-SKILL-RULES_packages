@@ -250,7 +250,9 @@ export const METHOD_SPECS: Record<string, MethodSpec> = {
     'runs.get': spec({ ...conversationFields, runId: identifier }, false, 'conversation', '查询原执行状态'),
     'runs.observe': spec({ ...conversationFields, runId: identifier, afterCursor: z.string().max(2048).optional(),
         limit: z.number().int().min(1).max(MAX_PAGE_SIZE).optional(),
-        maxBytes: z.number().int().min(4096).max(MAX_OBSERVATION_BYTES).optional() }, false, 'conversation', '在同一事件水位读取原执行、可见正文和有界事件页'),
+        maxBytes: z.number().int().min(4096).max(MAX_OBSERVATION_BYTES).optional(),
+        view: z.enum(['full', 'tail', 'summary']).optional(),
+        maxPreviewChars: z.number().int().min(64).max(65536).optional() }, false, 'conversation', '在同一事件水位读取原执行、可见正文和有界事件页；支持 view=summary/tail/full 与 maxPreviewChars'),
     'runs.list': spec({ ...conversationFields, ...pageFields }, false, 'conversation', '分页查询执行记录'),
     'runs.cancel': spec({ ...runFields, ...commandFields, ...controlFields, reason: z.string().max(2048).optional(), acknowledgeUnknown: z.literal(true).optional() }, true, 'conversation', '取消原执行；显式acknowledgeUnknown只结束已清理的本地等待，原结果及费用未知继续保留'),
     'runs.interrupt': spec({ ...runFields, ...commandFields, ...controlFields, reason: z.string().max(2048).optional() }, true, 'conversation', '中断至可恢复安全位置'),
@@ -308,13 +310,40 @@ const METHOD_USAGE_EXAMPLES: Record<string, Record<string, unknown>> = {
         note: 'kind 仅接受 "file" | "attachment" | "conversation"；本地多张参考图请多次调用（或串行调用）并将返回的 reference 放进 runs.start* 的 input.references 数组。',
         example: { conversationId: '<cid>', clientCommandId: '<unique-cmd-id>', kind: 'file', source: 'C:/path/to/ref.png', label: '参考图1' },
     },
+    'conversations.update': {
+        note: '更新会话下一请求生效的配置。调高输出上限可传入 options: { parameters: { ...原有parameters, maxOutputTokens: <目标值> } }（实际值请不超过 models.get 公布的该模型 maxOutputTokens 上限，例如支持 128K+ 的长思考模型可设为 131072）；注意 options 为顶层浅合并，修改 parameters 时必须保留原有 reasoningEffort 等字段以免被覆盖。新上限对下一条新任务（runs.startInteractive / runs.start）生效，runs.resume 仍沿用原冻结上限。',
+        example: {
+            conversationId: '<cid>',
+            expectedRevision: 1,
+            clientCommandId: '<unique-cmd-id>',
+            options: { parameters: { reasoningEffort: 'high', maxOutputTokens: 131072 } },
+        },
+    },
+    'runs.start': {
+        note: '启动有界预算执行，仅接受绑定全局限额 quotaLimitId 的 costMode="hard" 或 "estimated" 有界预算，拒收 costMode="metered"；按量交互请改用 runs.startInteractive。',
+        example: {
+            conversationId: '<cid>',
+            clientCommandId: '<unique-cmd-id>',
+            input: { text: '有界预算任务' },
+            budget: { wallMs: 300000, maxModelCalls: 8, currency: 'USD', maxCostMicros: 500000, quotaLimitId: '<quotaLimitId>', costMode: 'hard' },
+        },
+    },
     'runs.startInteractive': {
-        note: 'input 支持纯字符串或 { text, references: [...] } 多参考图数组；可传 onTerminalEvent: { enabled: true, topic?: "sandbox.run.custom" } 在进入终态或等待批准时向已配置事件发射器推送脱敏事件，配合 communication_events(provider="local_event", source={topic_pattern:"sandbox.run.*"}, match={conditions:[{field:"callerConversationId",op:"eq",value:"<当前对话ID>"}]}) 实现定向唤醒。',
+        note: '按量交互启动，无需且不可传 budget；如需调高输出上限请通过 conversations.update(options.parameters.maxOutputTokens) 调整（实际值请不超过 models.get 公布的该模型 maxOutputTokens 上限）。input 支持纯字符串或 { text, references: [...] } 多参考图数组；可传 onTerminalEvent: { enabled: true, topic?: "sandbox.run.custom" } 在进入终态或等待批准时向已配置事件发射器推送脱敏事件，配合 communication_events(provider="local_event", source={topic_pattern:"sandbox.run.*"}, match={conditions:[{field:"callerConversationId",op:"eq",value:"<当前对话ID>"}]}) 实现定向唤醒。',
         example: {
             conversationId: '<cid>',
             clientCommandId: '<unique-cmd-id>',
             input: { text: '请结合这些参考图生成2K图', references: [{ referenceId: 'attachment:<64-hex>' }] },
             onTerminalEvent: { enabled: true, topic: 'sandbox.run.custom' },
+        },
+    },
+    'runs.observe': {
+        note: 'view="summary" 为终态快读推荐模式（不返回冗长 events，直接点查终态结果预览与产物摘要 resultArtifacts，避免超 10 KiB 落盘）；view="tail" 返回最近末尾事件与终态结果；maxPreviewChars 控制预览字符上限（64～65536）；view="full" 为完整增量事件模式。',
+        example: {
+            conversationId: '<cid>',
+            runId: '<runId>',
+            view: 'summary',
+            maxPreviewChars: 4000,
         },
     },
     'models.get': {

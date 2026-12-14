@@ -7,30 +7,93 @@ import { ProviderFault } from './types.js';
 import { providerRequestHeaders } from './request-identity.js';
 import type { HttpRequest, NormalizedResponse, ProviderAttempt, RawProviderResponse, SendContext } from './types.js';
 
+interface ChunkClassification {
+    keepAliveOnly: boolean;
+    commentLines: number;
+    coalesceWithEvent: boolean;
+}
+
+interface ChunkPushSummary extends ChunkClassification {
+    eventCount: number;
+}
+
 class EventStreamDecoder {
     private readonly decoder = new TextDecoder('utf-8', { fatal: true });
     private buffer = '';
     private data: string[] = [];
     private eventType = 'message';
+    private inCommentLine = false;
     private readonly wire: string[] = [];
 
     constructor(private readonly accept: (type: string, data: JsonObject | null) => Promise<void>) {}
 
     get body(): string { return this.wire.join(''); }
 
-    async push(chunk: Uint8Array, final = false): Promise<void> {
+    classifyDecodedText(text: string, final = false, rawByteLength = text.length): ChunkClassification {
+        let preview = this.buffer + text;
+        let pendingData = this.data.length;
+        const hadPendingData = pendingData > 0;
+        let inComment = this.inCommentLine;
+        let commentLines = 0;
+        let blankLines = 0;
+        let hasNonComment = false;
+        let emittedEvents = 0;
+        while (true) {
+            const newline = preview.search(/[\r\n]/);
+            if (newline < 0 || (!final && preview[newline] === '\r' && newline === preview.length - 1)) break;
+            const line = preview.slice(0, newline);
+            const skip = preview[newline] === '\r' && preview[newline + 1] === '\n' ? 2 : 1;
+            preview = preview.slice(newline + skip);
+            if (!line) {
+                inComment = false;
+                blankLines++;
+                if (pendingData > 0) {
+                    emittedEvents++;
+                    pendingData = 0;
+                }
+            } else if (line.startsWith(':')) {
+                commentLines++;
+                inComment = false;
+            } else {
+                inComment = false;
+                hasNonComment = true;
+                const separator = line.indexOf(':');
+                const name = separator < 0 ? line : line.slice(0, separator);
+                if (name === 'data') pendingData++;
+            }
+        }
+        const trailingComment = preview.startsWith(':');
+        const trailingBlankCr = preview === '\r';
+        const trailingNonComment = preview.length > 0 && !trailingComment && !trailingBlankCr;
+        if (trailingComment && (text.length > 0 || (inComment && rawByteLength > 0))) {
+            commentLines++;
+        }
+        const hasKeepAliveSignal = commentLines > 0 || blankLines > 0 || trailingBlankCr;
+        const keepAliveOnly = hasKeepAliveSignal && !hasNonComment && emittedEvents === 0
+            && !hadPendingData && pendingData === 0 && !trailingNonComment;
+        const coalesceWithEvent = emittedEvents > 0;
+        return { keepAliveOnly, commentLines, coalesceWithEvent };
+    }
+
+    async push(chunk: Uint8Array, final = false,
+        beforeEvents?: (info: ChunkClassification) => Promise<void> | void): Promise<ChunkPushSummary> {
         const text = this.decoder.decode(chunk, { stream: !final });
+        const classification = this.classifyDecodedText(text, final, chunk.byteLength);
         this.wire.push(text);
+        if (beforeEvents) await beforeEvents(classification);
         this.buffer += text;
+        let eventCount = 0;
         while (true) {
             const newline = this.buffer.search(/[\r\n]/);
-            if (newline < 0 || !final && this.buffer[newline] === '\r' && newline === this.buffer.length - 1) break;
+            if (newline < 0 || (!final && this.buffer[newline] === '\r' && newline === this.buffer.length - 1)) break;
             const line = this.buffer.slice(0, newline);
             const skip = this.buffer[newline] === '\r' && this.buffer[newline + 1] === '\n' ? 2 : 1;
             this.buffer = this.buffer.slice(newline + skip);
             if (!line) {
+                this.inCommentLine = false;
                 if (this.data.length) {
                     const payload = this.data.join('\n');
+                    eventCount++;
                     if (payload === '[DONE]') await this.accept('[DONE]', null);
                     else {
                         const event = objectValue(JSON.parse(payload));
@@ -40,7 +103,10 @@ class EventStreamDecoder {
                 }
                 this.data = [];
                 this.eventType = 'message';
-            } else if (!line.startsWith(':')) {
+            } else if (line.startsWith(':')) {
+                this.inCommentLine = false;
+            } else {
+                this.inCommentLine = false;
                 const separator = line.indexOf(':');
                 const name = separator < 0 ? line : line.slice(0, separator);
                 const value = separator < 0 ? '' : line.slice(separator + 1).replace(/^ /, '');
@@ -48,7 +114,14 @@ class EventStreamDecoder {
                 else if (name === 'event') this.eventType = value;
             }
         }
+        this.inCommentLine = this.buffer.startsWith(':');
         if (final && (this.buffer.trim() || this.data.length)) throw new Error('Incomplete stream frame');
+        return {
+            keepAliveOnly: classification.keepAliveOnly,
+            commentLines: classification.commentLines,
+            coalesceWithEvent: classification.coalesceWithEvent,
+            eventCount,
+        };
     }
 }
 
@@ -89,9 +162,13 @@ export async function requestProviderResponse(attempt: ProviderAttempt, context:
             headers = metadata.headers;
             if (status < 200 || status >= 300 || !/text\/event-stream/i.test(headers['content-type'] ?? '')) return;
             streamed = true;
-            await context.onPartial?.({ attemptId: attempt.attemptId, seq: ++seq, receivedAt: new Date().toISOString(), kind: 'transport',
-                eventType: 'transport.chunk', native: null, providerResponseId: state.responseId, receivedBytes: chunk.byteLength });
-            await decoder.push(chunk);
+            await decoder.push(chunk, false, async ({ keepAliveOnly, commentLines, coalesceWithEvent }) => {
+                await context.onPartial?.({ attemptId: attempt.attemptId, seq: ++seq, receivedAt: new Date().toISOString(), kind: 'transport',
+                    eventType: 'transport.chunk', native: null, providerResponseId: state.responseId, receivedBytes: chunk.byteLength,
+                    ...(keepAliveOnly ? { keepAliveOnly: true } : {}),
+                    ...(commentLines > 0 ? { commentLines } : {}),
+                    ...(coalesceWithEvent ? { coalesceWithEvent: true } : {}) });
+            });
         } }, signal);
         status = response.status;
         headers = response.headers;

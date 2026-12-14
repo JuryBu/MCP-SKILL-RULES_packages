@@ -12,6 +12,8 @@ const batchReadMethods = new Set([
     'profiles.list', 'profiles.get', 'models.list', 'models.get', 'budgets.get', 'budgets.listLimits',
 ]);
 
+const BATCH_ITEM_OVERHEAD_BYTES = 128;
+
 function bytes(value: unknown): number { return Buffer.byteLength(canonicalJson(value)); }
 
 export async function readBatch(params: Record<string, unknown>, client: ClientIdentity,
@@ -42,10 +44,10 @@ export async function readBatch(params: Record<string, unknown>, client: ClientI
             if (available < 1) throw new AgentFault('READ_BATCH_BUDGET_EXHAUSTED', '本次批量返回预算已用尽，请单独读取该项目');
             if (['events.read', 'conversations.readHistory', 'conversations.readArtifact',
                 'conversations.listArtifacts', 'runs.observe', 'conversations.export'].includes(method)) {
-                if ((method === 'runs.observe' || method === 'conversations.export') && available < 4096) {
+                if ((method === 'runs.observe' || method === 'conversations.export') && available < 4096 + BATCH_ITEM_OVERHEAD_BYTES) {
                     throw new AgentFault('READ_BATCH_BUDGET_EXHAUSTED', '剩余预算不足以读取该项目，请单独读取');
                 }
-                query.maxBytes = Math.min(Number(query.maxBytes ?? 64 * 1024), available);
+                query.maxBytes = Math.min(Number(query.maxBytes ?? 64 * 1024), Math.max(1, available - BATCH_ITEM_OVERHEAD_BYTES));
             }
             canonicalJson(query);
             result = await dispatch(method, query);
@@ -58,6 +60,16 @@ export async function readBatch(params: Record<string, unknown>, client: ClientI
     if (bytes(result) > maxBytes) throw new AgentFault('FRAME_TOO_LARGE', '批量项目错误信息超过返回预算，请减少项目数');
     return result;
 }
+
+export type ObservedResultArtifact = {
+    artifactId: string;
+    type?: string;
+    mime?: string;
+    byteLength?: number;
+    path?: string;
+    absolutePath?: string;
+    uri?: string;
+};
 
 export interface RunObservation {
     run: RunData & { revision: number };
@@ -76,11 +88,19 @@ export interface RunObservation {
     updatedAt: string;
     resultRef: { method: 'conversations.readArtifact'; conversationId: string; artifactId: string } | null;
     failureArtifact: ReturnType<typeof failureArtifactReference> | null;
+    view?: 'full' | 'tail' | 'summary';
+    resultPreviewTruncated?: boolean;
+    resultTotalChars?: number;
+    resultArtifacts?: ObservedResultArtifact[];
 }
 
 export function runObservation(input: {
     run: RunObservation['run']; events: AgentEvent[]; snapshotCursor: string; nextCursor: string;
     hasMore: boolean; observedAt: string; resultText?: string; resultPartial?: boolean;
+    view?: 'full' | 'tail' | 'summary';
+    resultPreviewTruncated?: boolean;
+    resultTotalChars?: number;
+    resultArtifacts?: ObservedResultArtifact[];
 }): RunObservation {
     const { run, events, snapshotCursor, nextCursor, hasMore, observedAt } = input;
     const final = isTerminal(run) && run.effectState !== 'unknown' && run.resultStatus !== 'unknown';
@@ -94,7 +114,11 @@ export function runObservation(input: {
         partial: !final || hasMore || Boolean(input.resultPartial), final, source: 'runtime_event_log', observedAt,
         updatedAt: run.updatedAt, resultRef: run.resultContentId ? { method: 'conversations.readArtifact',
             conversationId: run.conversationId, artifactId: run.resultContentId } : null,
-        failureArtifact: run.failure?.attemptId ? failureArtifactReference(run.conversationId, run.failure.attemptId) : null };
+        failureArtifact: run.failure?.attemptId ? failureArtifactReference(run.conversationId, run.failure.attemptId) : null,
+        ...(input.view !== undefined ? { view: input.view } : {}),
+        ...(input.resultPreviewTruncated !== undefined ? { resultPreviewTruncated: input.resultPreviewTruncated } : {}),
+        ...(input.resultTotalChars !== undefined ? { resultTotalChars: input.resultTotalChars } : {}),
+        ...(input.resultArtifacts !== undefined ? { resultArtifacts: input.resultArtifacts } : {}) };
 }
 
 export function observationBytes(value: unknown): number { return bytes(value); }

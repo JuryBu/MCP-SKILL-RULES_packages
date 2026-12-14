@@ -3,6 +3,7 @@ import { objectValue } from '../providers/assemble.js';
 import type { ModelEntry } from './catalog.js';
 import { imageGeneration } from './image-generation.js';
 import { evidenceFreshness } from './catalog-state.js';
+import { getOfficialReferencePricing } from './official-pricing-reference.js';
 
 export function storedEntry(value: unknown): ModelEntry {
     if (!value || Array.isArray(value) || typeof value !== 'object') return value as ModelEntry;
@@ -18,6 +19,23 @@ export function describeEntry(value: ModelEntry, profile: ProviderProfile | null
         || evidenceFreshness(entry.contextWindow, now) !== 'current') return entry;
     const image = imageGeneration(profile, entry, now);
     if (image) return { ...entry, imageGeneration: image };
+    const officialRef = getOfficialReferencePricing(profile, entry.modelId, now);
+    if (officialRef) {
+        return {
+            ...entry,
+            advertised: {
+                sourceRef: officialRef.sourceRefs.CNY,
+                observedAt: officialRef.reviewedAt,
+                expiresAt: officialRef.expiresAt,
+                referenceRates: {
+                    unitTokens: officialRef.unitTokens,
+                    peakWindow: officialRef.peakWindow,
+                    currencies: officialRef.currencies,
+                    forBilling: false as const,
+                },
+            },
+        };
+    }
     if (entry.protocol !== 'compatible_chat' || entry.rawMetadata.id !== entry.modelId
         || !/^https:\/\/opencode\.ai\/inference\/go\/openai\/v1\/?$/.test(profile.baseUrl)) return entry;
     const capabilities = objectValue(entry.rawMetadata.capabilities);

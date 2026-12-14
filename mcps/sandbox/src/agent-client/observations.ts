@@ -1,14 +1,16 @@
 import type { RpcResult } from '../agent-server/protocol.js';
-import type { RunObservation } from '../agent-server/rpc-observation.js';
+import type { ObservedResultArtifact, RunObservation } from '../agent-server/rpc-observation.js';
 import type { renderHistoryExport } from '../agent-server/rpc-history-export.js';
 
-export type { RunObservation };
+export type { ObservedResultArtifact, RunObservation };
 export type ConversationExportPage = ReturnType<typeof renderHistoryExport>;
 
 export interface RunObservationOptions {
     afterCursor?: string;
     limit?: number;
     maxBytes?: number;
+    view?: 'full' | 'tail' | 'summary';
+    maxPreviewChars?: number;
 }
 
 export interface ConversationExportOptions {

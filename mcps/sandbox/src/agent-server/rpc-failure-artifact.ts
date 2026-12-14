@@ -41,6 +41,37 @@ export function readableRunResult(result: RpcResult): RpcResult {
     if (!result.ok || !result.data || typeof result.data !== 'object') return result;
     const run = result.data as Record<string, unknown>;
     const original = run.failure as { error?: { code?: string; message?: string }; acceptance?: string; attemptId?: string } | null | undefined;
+    if (!original && run.resultStatus !== 'unknown' && run.state === 'paused' && run.stopReason === 'PROVIDER_TRUNCATED') {
+        const budget = run.budget && typeof run.budget === 'object' && !Array.isArray(run.budget)
+            ? run.budget as Record<string, unknown> : undefined;
+        const maxOutputTokens = typeof budget?.maxOutputTokens === 'number' && Number.isSafeInteger(budget.maxOutputTokens) && budget.maxOutputTokens > 0
+            ? budget.maxOutputTokens : undefined;
+        const resultContentId = typeof run.resultContentId === 'string' && run.resultContentId ? run.resultContentId : undefined;
+        const lastCommand = run.lastCommand && typeof run.lastCommand === 'object' && !Array.isArray(run.lastCommand)
+            ? run.lastCommand as Record<string, unknown> : undefined;
+        const hasLastCommand = Boolean(lastCommand && Object.keys(lastCommand).length > 0);
+        const hasRecordedTools = typeof run.recordedToolCount === 'number' && run.recordedToolCount > 0;
+        const lines = [
+            '### 模型达到输出上限（已暂停）',
+            `${maxOutputTokens !== undefined ? `当前输出上限为 ${maxOutputTokens} tokens，` : ''}原输入与上下文已保留。`,
+        ];
+        if (hasLastCommand || hasRecordedTools) {
+            const exitDetail = hasLastCommand && lastCommand!.exitCode !== null && lastCommand!.exitCode !== undefined
+                ? `（退出码 ${String(lastCommand!.exitCode)}）`
+                : !hasLastCommand && hasRecordedTools
+                    ? `（已记录 ${run.recordedToolCount} 次工具结果）`
+                    : '';
+            lines.push(`注意：此前的命令或工具调用已经执行${exitDetail}，请先核对记录，不要重复执行。`);
+        }
+        lines.push(
+            '如需提高输出上限，请调用 `conversations.update` 传入 `{ conversationId, expectedRevision, clientCommandId, options: { parameters: { ...原有parameters, maxOutputTokens: <目标值> } } }`（具体数值请不超过 `models.get` 公布的该模型 `maxOutputTokens` 上限，例如支持 128K+ 的长思考模型可设为 `131072`；注意 `options` 为浅合并，修改 `parameters` 时须保留 `reasoningEffort` 等已有参数）。',
+            '新上限对下一条新任务 `runs.startInteractive` 生效；`runs.resume` 仍沿用原冻结上限。另 `runs.start` 仅接受绑定 `quotaLimitId` 的有界预算，不接受 `costMode=metered`。',
+        );
+        if (resultContentId) {
+            lines.push(`已生成的截断前内容原件为 \`${resultContentId}\`，可通过 \`runs.observe(view="summary")\` 或 \`conversations.readArtifact\` 读取。`);
+        }
+        return { ...result, presentation: { format: 'markdown', text: lines.join('\n\n') } };
+    }
     if (!original && !['failed', 'outcome_unknown'].includes(String(run.state)) && run.resultStatus !== 'unknown') return result;
     const state = run.resultStatus === 'unknown' || run.state === 'outcome_unknown' ? '原执行结果待核实'
         : run.state === 'failed' ? '原执行失败' : `原执行状态：${String(run.state)}`;

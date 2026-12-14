@@ -23,6 +23,10 @@ export interface ProfileSpendSummary extends ProfileSpend {
 export function indexProfileAttempt(database: SqlDatabase, attempt: ProviderAttempt, currency: string | null): void {
     database.prepare('INSERT INTO server_state (kind,id,revision,value_json) VALUES (?,?,1,?)').run(OWNER_KIND,
         attempt.attemptId, canonicalJson({ profileId: attempt.snapshot.profile.profileId,
+            modelId: attempt.snapshot.modelId,
+            baseUrl: attempt.snapshot.profile.baseUrl,
+            protocol: attempt.snapshot.profile.protocol,
+            routePolicyKind: attempt.snapshot.profile.routePolicy?.kind ?? null,
             snapshotHash: attempt.snapshot.snapshotHash, quotaScopeId: attempt.snapshot.profile.quotaScopeId,
             currency, observedAt: attempt.createdAt }));
 }

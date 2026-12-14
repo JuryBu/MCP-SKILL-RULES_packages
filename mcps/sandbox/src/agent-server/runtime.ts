@@ -25,6 +25,8 @@ import { permissionConfiguration } from './security/configuration-policy.js';
 import { TemporaryCreateCommands, TEMPORARY_CLOSE_RECOVERY_MS, TEMPORARY_METADATA_SWEEP_MS } from './temporary-create-command.js';
 import { finalContextSnapshot, observationBytes, readBatch, runObservation } from './rpc-observation.js';
 import type { FinalContextSnapshot } from './rpc-observation.js';
+import type { ObservedResultArtifact } from './rpc-observation.js';
+import type { RunStreamProgress } from './execution-progress.js';
 import { readCompressionExport, renderHistoryExport } from './rpc-history-export.js';
 
 const TERMINAL_STOP_REASON_EVENTS = new Set([
@@ -85,6 +87,7 @@ export interface RunData extends RunSnapshot {
     onTerminalEvent?: JsonValue;
     callerHost?: string | null;
     callerConversationId?: string | null;
+    streamProgress?: RunStreamProgress;
 }
 
 export type CleanupEvidence = 'no_resources_created' | 'resources_released' | 'unconfirmed';
@@ -784,7 +787,10 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         const run = transitionRun(record.value, target, { cleanupState, internalOwnCleanupState: ownCleanupState,
             resultStatus: record.value.effectState === 'unknown' || record.value.resultStatus === 'unknown' ? 'unknown'
                 : target === 'cancelled' ? 'cancelled' : record.value.resultStatus, phase: null, updatedAt: timestamp(now()) });
-        if (target === 'cancelled') endRun(conversation.value, run);
+        if (target === 'cancelled') {
+            delete run.streamProgress;
+            endRun(conversation.value, run);
+        }
         await commit(conversation, [{ ...record, revision: record.revision + 1, value: run }],
             [{ type: `run.${target}`, payload: { cleanupState, stopReason: run.stopReason ?? null }, run }], { ...run });
         await internalChildren.syncRetention(conversation.value);
@@ -1380,9 +1386,18 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                         if (Object.hasOwn(payload, 'actionId')) binding.actionId = typeof payload.actionId === 'string' && payload.actionId ? payload.actionId : null;
                         if (Object.hasOwn(payload, 'attemptId')) binding.attemptId = typeof payload.attemptId === 'string' && payload.attemptId ? payload.attemptId : null;
                         const conversation = await getConversation(conversationId);
-                        const run = { ...record.value, phase, updatedAt: timestamp(now()) };
-                        await commit(conversation, [{ ...record, revision: record.revision + 1, value: run }],
-                            [{ type: 'run.progress', payload: { ...payload, phase }, run }], null);
+                        const streamProgress = payload.streamProgress && typeof payload.streamProgress === 'object' && !Array.isArray(payload.streamProgress)
+                            ? payload.streamProgress as RunStreamProgress : undefined;
+                        const clearStreamProgress = !streamProgress && phase !== 'streaming' && phase !== 'awaiting_response';
+                        const nextRun: RunData = {
+                            ...record.value,
+                            phase,
+                            updatedAt: timestamp(now()),
+                            ...(streamProgress ? { streamProgress } : {}),
+                        };
+                        if (clearStreamProgress) delete nextRun.streamProgress;
+                        await commit(conversation, [{ ...record, revision: record.revision + 1, value: nextRun }],
+                            [{ type: 'run.progress', payload: { ...payload, phase }, run: nextRun }], null);
                     })),
                     takeSteering: () => retryStoredRevision(() => serial.run(async () => {
                         const record = await getRun(conversationId, runId);
@@ -1521,6 +1536,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                     failure: outcome.failure ?? record.value.failure,
                     activeRoundId: outcome.status === 'succeeded' ? null : record.value.activeRoundId,
                     updatedAt: timestamp(now()) });
+                if (nextState !== 'outcome_unknown') delete run.streamProgress;
                 if (interactionState === 'queued' && interaction) {
                     run.runEpoch++;
                     conversation.value.runEpoch = Math.max(conversation.value.runEpoch, run.runEpoch);
@@ -1779,32 +1795,240 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             const record = await getRun(value.conversationId, String(params.runId));
             const run = { ...await displayedRun(record.value), revision: record.revision };
             const snapshotCursor = eventCursor(value);
-            const afterSeq = parseEventCursor(params.afterCursor as string | undefined, value);
+            const view = (params.view === 'summary' || params.view === 'tail' ? params.view : 'full') as 'full' | 'tail' | 'summary';
+            const hasExplicitAfterCursor = typeof params.afterCursor === 'string' && params.afterCursor.length > 0;
+            const parsedAfterSeq = parseEventCursor(params.afterCursor as string | undefined, value);
+            const maxPreviewChars = typeof params.maxPreviewChars === 'number' && Number.isSafeInteger(params.maxPreviewChars)
+                ? params.maxPreviewChars : (view === 'full' ? undefined : 4000);
             const maxBytes = Number(params.maxBytes ?? 256 * 1024);
             const observedAt = timestamp(now());
-            const base = runObservation({ run, events: [], snapshotCursor, nextCursor: eventCursor(value, afterSeq), hasMore: false, observedAt });
+            const base = runObservation({ run, events: [], snapshotCursor, nextCursor: snapshotCursor, hasMore: false, observedAt,
+                ...(view !== 'full' ? { view } : {}) });
             const remaining = maxBytes - observationBytes({ ok: true, data: base, eventCursor: snapshotCursor }) - 512;
             if (remaining < 2) throw new AgentFault('FRAME_TOO_LARGE', '执行元数据超过观察预算，请增大maxBytes');
-            const page = await store.readEvents({ conversationId: value.conversationId, afterSeq,
-                limit: Number(params.limit ?? 100), maxBytes: Math.floor(remaining / 2) });
-            const events = page.items.filter(event => BigInt(event.eventSeq) <= BigInt(value.eventSeq));
-            const nextSeq = events.at(-1)?.eventSeq ?? afterSeq;
-            const hasMore = BigInt(nextSeq) < BigInt(value.eventSeq);
+
+            const readObservedResult = async (readBudgetBytes: number, previewLimit?: number): Promise<{
+                resultText?: string; resultPartial: boolean; resultPreviewTruncated?: boolean;
+                resultTotalChars?: number; resultArtifacts?: ObservedResultArtifact[];
+            }> => {
+                if (!run.resultContentId) return { resultPartial: false };
+                try {
+                    const maxTotalRead = previewLimit !== undefined ? Math.max(readBudgetBytes, 4 * 1024 * 1024) : Math.max(1, readBudgetBytes);
+                    const buffers: Buffer[] = [];
+                    let offset = 0;
+                    let complete = false;
+                    let totalBytes = 0;
+                    while (offset < maxTotalRead) {
+                        const chunkSize = Math.min(512 * 1024, maxTotalRead - offset);
+                        const chunk = await store.readArtifact({ conversationId: value.conversationId, artifactId: run.resultContentId,
+                            offset, maxBytes: Math.max(1, chunkSize) });
+                        const buf = Buffer.from(chunk.dataBase64, 'base64');
+                        if (buf.length > 0) buffers.push(buf);
+                        totalBytes = chunk.totalBytes;
+                        complete = chunk.complete;
+                        if (complete || chunk.nextOffset === null || chunk.nextOffset <= offset) break;
+                        offset = chunk.nextOffset;
+                    }
+                    if (!complete) {
+                        return { resultPartial: true, resultPreviewTruncated: true, ...(totalBytes > 0 ? { resultTotalChars: totalBytes } : {}) };
+                    }
+                    const original = JSON.parse(Buffer.concat(buffers).toString('utf8')) as unknown;
+                    const rawText = typeof original === 'string' ? original
+                        : original && typeof original === 'object' && typeof (original as { text?: unknown }).text === 'string'
+                            ? (original as { text: string }).text : undefined;
+                    let resultArtifacts: ObservedResultArtifact[] | undefined;
+                    if (original && typeof original === 'object' && Array.isArray((original as { artifacts?: unknown }).artifacts)) {
+                        const list = ((original as { artifacts: unknown[] }).artifacts)
+                            .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && typeof (item as { artifactId?: unknown }).artifactId === 'string')
+                            .slice(0, 32)
+                            .map(item => ({
+                                artifactId: String(item.artifactId),
+                                ...(typeof item.type === 'string' ? { type: item.type } : {}),
+                                ...(typeof item.mime === 'string' ? { mime: item.mime } : {}),
+                                ...(typeof item.byteLength === 'number' && Number.isFinite(item.byteLength) ? { byteLength: item.byteLength } : {}),
+                                ...(typeof item.path === 'string' ? { path: item.path } : {}),
+                                ...(typeof item.absolutePath === 'string' ? { absolutePath: item.absolutePath } : {}),
+                                ...(typeof item.uri === 'string' ? { uri: item.uri } : {}),
+                            }));
+                        if (list.length) resultArtifacts = list;
+                    }
+                    if (rawText === undefined) return { resultPartial: false, ...(resultArtifacts ? { resultArtifacts } : {}) };
+                    const totalChars = rawText.length;
+                    if (previewLimit !== undefined && totalChars > previewLimit) {
+                        const clipped = rawText.slice(0, previewLimit).replace(/[\uD800-\uDBFF]$/, '');
+                        return { resultText: clipped, resultPartial: true, resultPreviewTruncated: true, resultTotalChars: totalChars,
+                            ...(resultArtifacts ? { resultArtifacts } : {}) };
+                    }
+                    return { resultText: rawText, resultPartial: false,
+                        ...(previewLimit !== undefined ? { resultPreviewTruncated: false, resultTotalChars: totalChars } : {}),
+                        ...(resultArtifacts ? { resultArtifacts } : {}) };
+                } catch {
+                    return { resultPartial: true, resultPreviewTruncated: true };
+                }
+            };
+
+            let events: AgentEvent[] = [];
+            let nextSeq = parsedAfterSeq;
+            let hasMore = BigInt(nextSeq) < BigInt(value.eventSeq);
             let resultText: string | undefined;
             let resultPartial = false;
-            if (run.resultContentId && isTerminal(run) && !hasMore) {
-                const chunk = await store.readArtifact({ conversationId: value.conversationId, artifactId: run.resultContentId,
-                    offset: 0, maxBytes: Math.max(1, Math.floor(remaining / 2)) });
-                resultPartial = !chunk.complete;
-                if (chunk.complete) {
-                    const original = JSON.parse(Buffer.from(chunk.dataBase64, 'base64').toString('utf8'));
-                    if (typeof original === 'string') resultText = original;
-                    else if (original && typeof original.text === 'string') resultText = original.text;
+            let resultPreviewTruncated: boolean | undefined;
+            let resultTotalChars: number | undefined;
+            let resultArtifacts: ObservedResultArtifact[] | undefined;
+
+            if (view === 'summary') {
+                if (run.resultContentId && (isTerminal(run) || run.state === 'paused')) {
+                    const parsed = await readObservedResult(Math.min(512 * 1024, Math.max(remaining, 64 * 1024)), maxPreviewChars);
+                    resultText = parsed.resultText;
+                    resultPartial = parsed.resultPartial;
+                    resultPreviewTruncated = parsed.resultPreviewTruncated;
+                    resultTotalChars = parsed.resultTotalChars;
+                    resultArtifacts = parsed.resultArtifacts;
+                }
+                if (isTerminal(run)) {
+                    nextSeq = value.eventSeq;
+                    hasMore = false;
+                } else {
+                    nextSeq = parsedAfterSeq;
+                    hasMore = BigInt(nextSeq) < BigInt(value.eventSeq);
+                }
+            } else if (view === 'tail') {
+                const tailLimit = Number(params.limit ?? 20);
+                const headSeq = BigInt(value.eventSeq);
+                const tailEventBudget = Math.max(256, Math.floor(remaining / 2));
+                let scanAfter = hasExplicitAfterCursor ? parsedAfterSeq : '0';
+                const collected: AgentEvent[] = [];
+                let pages = 0;
+                let reachedHead = BigInt(scanAfter) >= headSeq;
+                while (BigInt(scanAfter) < headSeq && pages < 64) {
+                    pages++;
+                    const page = await store.readEvents({ conversationId: value.conversationId, afterSeq: scanAfter,
+                        limit: 200, maxBytes: 256 * 1024 });
+                    const within = page.items.filter(event => BigInt(event.eventSeq) <= headSeq);
+                    if (!within.length) {
+                        reachedHead = true;
+                        break;
+                    }
+                    for (const ev of within) {
+                        if (ev.runId === run.runId) {
+                            collected.push(ev);
+                            if (collected.length > tailLimit) collected.shift();
+                        }
+                    }
+                    const lastSeq = within.at(-1)!.eventSeq;
+                    if (BigInt(lastSeq) <= BigInt(scanAfter)) {
+                        reachedHead = true;
+                        break;
+                    }
+                    scanAfter = lastSeq;
+                    if (!page.hasMore || BigInt(scanAfter) >= headSeq) {
+                        reachedHead = true;
+                        break;
+                    }
+                }
+                const kept: AgentEvent[] = [];
+                let keptBytes = 2;
+                for (let idx = collected.length - 1; idx >= 0; idx--) {
+                    const ev = collected[idx];
+                    const evBytes = observationBytes(ev) + 1;
+                    if (kept.length > 0 && keptBytes + evBytes > tailEventBudget) break;
+                    if (kept.length === 0 && evBytes > tailEventBudget) break;
+                    kept.push(ev);
+                    keptBytes += evBytes;
+                }
+                kept.reverse();
+                events = kept;
+                nextSeq = reachedHead ? value.eventSeq : scanAfter;
+                hasMore = !reachedHead;
+                if (run.resultContentId && (isTerminal(run) || run.state === 'paused')) {
+                    const parsed = await readObservedResult(Math.min(512 * 1024, Math.max(Math.floor(remaining / 2), 64 * 1024)), maxPreviewChars);
+                    resultText = parsed.resultText;
+                    resultPartial = parsed.resultPartial;
+                    resultPreviewTruncated = parsed.resultPreviewTruncated;
+                    resultTotalChars = parsed.resultTotalChars;
+                    resultArtifacts = parsed.resultArtifacts;
+                }
+            } else {
+                const page = await store.readEvents({ conversationId: value.conversationId, afterSeq: parsedAfterSeq,
+                    limit: Number(params.limit ?? 100), maxBytes: Math.floor(remaining / 2) });
+                events = page.items.filter(event => BigInt(event.eventSeq) <= BigInt(value.eventSeq));
+                nextSeq = events.at(-1)?.eventSeq ?? parsedAfterSeq;
+                hasMore = BigInt(nextSeq) < BigInt(value.eventSeq);
+                if (run.resultContentId && (isTerminal(run) || run.state === 'paused') && (!hasMore || !hasExplicitAfterCursor)) {
+                    const previewCap = hasMore ? (maxPreviewChars ?? 4000) : maxPreviewChars;
+                    const readCap = hasMore ? Math.min(512 * 1024, Math.max(Math.floor(remaining / 2), 64 * 1024)) : Math.max(1, Math.floor(remaining / 2));
+                    const parsed = await readObservedResult(readCap, previewCap);
+                    resultText = parsed.resultText;
+                    resultPartial = parsed.resultPartial;
+                    resultPreviewTruncated = parsed.resultPreviewTruncated;
+                    resultTotalChars = parsed.resultTotalChars;
+                    resultArtifacts = parsed.resultArtifacts;
                 }
             }
+
             const nextCursor = eventCursor(value, nextSeq);
-            const result = { ok: true, data: runObservation({ run, events, snapshotCursor, nextCursor,
-                hasMore, observedAt, resultText, resultPartial }), eventCursor: snapshotCursor };
+            const buildObserved = (
+                text: string | undefined,
+                partialFlag: boolean,
+                truncatedFlag: boolean | undefined,
+                artifactsList: ObservedResultArtifact[] | undefined,
+            ) => ({
+                ok: true as const,
+                data: runObservation({
+                    run, events, snapshotCursor, nextCursor, hasMore, observedAt,
+                    resultText: text, resultPartial: partialFlag,
+                    ...(view !== 'full' ? { view } : {}),
+                    ...(truncatedFlag !== undefined ? { resultPreviewTruncated: truncatedFlag } : {}),
+                    ...(resultTotalChars !== undefined ? { resultTotalChars } : {}),
+                    ...(artifactsList && artifactsList.length ? { resultArtifacts: artifactsList } : {}),
+                }),
+                eventCursor: snapshotCursor,
+            });
+            let curText = resultText;
+            let curPartial = resultPartial;
+            let curTruncated = resultPreviewTruncated;
+            let curArtifacts = resultArtifacts;
+            let result = buildObserved(curText, curPartial, curTruncated, curArtifacts);
+            if (observationBytes(result) > maxBytes && curArtifacts && curArtifacts.length > 0) {
+                let lo = 0;
+                let hi = curArtifacts.length;
+                let bestLen = 0;
+                while (lo <= hi) {
+                    const mid = Math.floor((lo + hi) / 2);
+                    const candidate = buildObserved(curText, true, curTruncated ?? true, curArtifacts.slice(0, mid));
+                    if (observationBytes(candidate) <= maxBytes) {
+                        bestLen = mid;
+                        lo = mid + 1;
+                    } else hi = mid - 1;
+                }
+                if (bestLen < curArtifacts.length) {
+                    curArtifacts = curArtifacts.slice(0, bestLen);
+                    curPartial = true;
+                    result = buildObserved(curText, curPartial, curTruncated, curArtifacts);
+                }
+            }
+            if (observationBytes(result) > maxBytes && typeof curText === 'string' && curText.length > 0) {
+                let lo = 0;
+                let hi = curText.length;
+                let best = '';
+                while (lo <= hi) {
+                    const mid = Math.floor((lo + hi) / 2);
+                    const candidateText = curText.slice(0, mid).replace(/[\uD800-\uDBFF]$/, '');
+                    if (observationBytes(buildObserved(candidateText, true, true, curArtifacts)) <= maxBytes) {
+                        best = candidateText;
+                        lo = mid + 1;
+                    } else hi = mid - 1;
+                }
+                curText = best;
+                curPartial = true;
+                curTruncated = true;
+                result = buildObserved(curText, curPartial, curTruncated, curArtifacts);
+            }
+            if (observationBytes(result) > maxBytes && curArtifacts && curArtifacts.length > 0) {
+                curArtifacts = [];
+                curPartial = true;
+                result = buildObserved(curText, curPartial, curTruncated, curArtifacts);
+            }
             if (observationBytes(result) > maxBytes) throw new AgentFault('FRAME_TOO_LARGE', '观察页超过返回预算，请减少limit');
             return result;
         }

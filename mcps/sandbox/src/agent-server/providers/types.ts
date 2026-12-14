@@ -174,6 +174,10 @@ export interface ProviderPartial extends ProviderDisplayDelta {
     native: JsonObject | null;
     providerResponseId: string | null;
     receivedBytes?: number;
+    semantic?: boolean;
+    keepAliveOnly?: boolean;
+    commentLines?: number;
+    coalesceWithEvent?: boolean;
 }
 
 export interface NormalizedResponse {

@@ -24,6 +24,7 @@ import { readProviderBalance } from './providers/balance.js';
 import type { ProviderBalance } from './providers/balance.js';
 import type { CatalogPort } from './models/catalog.js';
 import { defaultOutputBudget } from './models/catalog.js';
+import { estimateUnknownChargesWithOfficialReference } from './models/official-pricing-reference.js';
 import { standardImageRates } from './models/google-image-rate.js';
 import { directGoogle } from './models/image-generation.js';
 import { selectRequestedTools } from './models/tool-selection.js';
@@ -874,6 +875,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
                         runCommandStdinMaxBytes: 262144,
                         writeFileExpectedVersionOptionalForCreate: true,
                         defaultOutputBudgetRange: [4096, 32768],
+                        defaultLongThinkingOutputBudgetMax: 131072,
                     },
                     capabilities: { ...capabilities,
                         automaticModelExecution: true,
@@ -1134,16 +1136,74 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     while (balanceCache.size > 64) balanceCache.delete(balanceCache.keys().next().value!);
                 }
                 const [conversationUsage, providerUsage, account] = await Promise.all([
-                    options.store.persistent.readUsage({ rootBudgetIds: [...rootBudgetIds] }),
+                    options.store.persistent.readUsage({ rootBudgetIds: [...rootBudgetIds], includeUnknownModelCharges: true }),
                     profile ? options.store.persistent.readProfileSpend(profile.profileId)
                         : Promise.resolve({ costs: [], status: 'unknown' as const }),
                     balance?.value ?? Promise.resolve({ status: 'unsupported', source: '未选择服务商', balances: [] }),
                 ]);
+                const { unknownModelCharges, ...publicConversationUsage } = conversationUsage;
+                const positiveBalanceCurrencies = new Set(account.balances
+                    .filter(item => Number.isFinite(Number(item.available)) && Number(item.available) > 0)
+                    .map(item => item.currency));
+                const allBalanceCurrencies = new Set(account.balances.map(item => item.currency));
+                const preferredCurrency: 'CNY' | 'USD' = positiveBalanceCurrencies.has('CNY') ? 'CNY'
+                    : positiveBalanceCurrencies.has('USD') ? 'USD'
+                    : allBalanceCurrencies.has('CNY') ? 'CNY'
+                    : allBalanceCurrencies.has('USD') ? 'USD' : 'CNY';
+                const enrichedUnknownCharges = unknownModelCharges?.length
+                    ? await Promise.all(unknownModelCharges.map(async charge => {
+                        if (charge.modelId && charge.baseUrl && charge.protocol && charge.routePolicyKind) return charge;
+                        try {
+                            const attemptRecord = await journal.readAttempt(charge.attemptId);
+                            const snap = attemptRecord?.attempt?.snapshot;
+                            if (!snap) return charge;
+                            return {
+                                ...charge,
+                                modelId: charge.modelId ?? snap.modelId ?? null,
+                                baseUrl: charge.baseUrl ?? snap.profile?.baseUrl ?? null,
+                                protocol: charge.protocol ?? snap.profile?.protocol ?? null,
+                                routePolicyKind: charge.routePolicyKind ?? snap.profile?.routePolicy?.kind ?? null,
+                            };
+                        } catch { return charge; }
+                    }))
+                    : [];
+                const officialEstimate = enrichedUnknownCharges.length
+                    ? estimateUnknownChargesWithOfficialReference({ profile, preferredCurrency, charges: enrichedUnknownCharges })
+                    : null;
+                const conservativeEstimatedCosts = publicConversationUsage.estimatedCosts?.length
+                    ? publicConversationUsage.estimatedCosts : [];
+                const estimatedCostMap = new Map<string, number>();
+                for (const item of conservativeEstimatedCosts) {
+                    const next = (estimatedCostMap.get(item.currency) ?? 0) + item.amountMicros;
+                    if (Number.isSafeInteger(next)) estimatedCostMap.set(item.currency, next);
+                }
+                if (officialEstimate) {
+                    const next = (estimatedCostMap.get(officialEstimate.currency) ?? 0) + officialEstimate.amountMicros;
+                    if (Number.isSafeInteger(next)) estimatedCostMap.set(officialEstimate.currency, next);
+                }
+                const mergedEstimatedCosts = [...estimatedCostMap.entries()].map(([currency, amountMicros]) => ({ currency, amountMicros }));
                 return { ok: true, data: { asOf: new Date().toISOString(), ...(profileId ? { profileId } : {}),
                     account,
-                    conversation: { ...conversationUsage, metrics: { inputTokens: conversationUsage.metrics.input,
-                        outputTokens: conversationUsage.metrics.output, totalTokens: conversationUsage.metrics.total,
-                        cacheReadTokens: conversationUsage.metrics.cacheRead, cacheRate: conversationUsage.metrics.cacheRate } },
+                    conversation: {
+                        ...publicConversationUsage,
+                        ...(mergedEstimatedCosts.length ? { estimatedCosts: mergedEstimatedCosts } : {}),
+                        ...(conservativeEstimatedCosts.length && officialEstimate ? { conservativeEstimatedCosts } : {}),
+                        ...(officialEstimate ? { estimateDetails: {
+                            source: officialEstimate.source,
+                            sourceRef: officialEstimate.sourceRef,
+                            currency: officialEstimate.currency,
+                            amountMicros: officialEstimate.amountMicros,
+                            coveredRequests: officialEstimate.coveredRequests,
+                            skippedRequests: officialEstimate.skippedRequests,
+                            peakRequests: officialEstimate.peakRequests,
+                            offPeakRequests: officialEstimate.offPeakRequests,
+                            models: officialEstimate.models,
+                            note: officialEstimate.note,
+                        } } : {}),
+                        metrics: { inputTokens: publicConversationUsage.metrics.input,
+                            outputTokens: publicConversationUsage.metrics.output, totalTokens: publicConversationUsage.metrics.total,
+                            cacheReadTokens: publicConversationUsage.metrics.cacheRead, cacheRate: publicConversationUsage.metrics.cacheRate },
+                    },
                     providerUsage: { scope: 'local_tool', ...(profileId ? { profileId } : {}), costs: providerUsage.costs,
                         amountStatus: providerUsage.status } } };
             }

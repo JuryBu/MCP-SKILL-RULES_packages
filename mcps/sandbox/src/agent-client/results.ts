@@ -30,7 +30,7 @@ export function getCatalogVersion(source: unknown): string | null | undefined {
 }
 
 export function resultReferenceLines(source: unknown): string[] {
-    const labels: Record<string, string> = { code: '原错误码', sourceCode: '原传输码', conversationId: '对话', runId: '执行', runEpoch: '执行代次',
+    const labels: Record<string, string> = { code: '原错误码', sourceCode: '原传输码', stopReason: '停止原因', conversationId: '对话', runId: '执行', runEpoch: '执行代次',
         attemptId: '请求尝试', actionId: '动作', clientCommandId: '原命令', targetClientCommandId: '目标命令', recoveryMethod: '恢复查询', requestId: '原请求', receiptId: '回执',
         quotaLimitId: '总限额ID', profileId: '配置ID',
         artifactId: '原件', responseArtifactId: '供应商原件', resultContentId: '结果原件', rawResponseArtifactId: '响应原件',
@@ -141,6 +141,36 @@ export function agentResultMarkdown(method: string, result: RpcResult): string {
     return resultMarkdown(method, result, 0);
 }
 
+function providerTruncatedGuidanceLines(target: Record<string, unknown>): string[] {
+    const budget = record(target.budget);
+    const maxOutputTokens = typeof budget.maxOutputTokens === 'number' && Number.isSafeInteger(budget.maxOutputTokens) && budget.maxOutputTokens > 0
+        ? budget.maxOutputTokens : undefined;
+    const resultContentId = typeof target.resultContentId === 'string' && target.resultContentId ? safeText(target.resultContentId) : undefined;
+    const lastCommand = record(target.lastCommand);
+    const hasLastCommand = Object.keys(lastCommand).length > 0;
+    const hasRecordedTools = typeof target.recordedToolCount === 'number' && target.recordedToolCount > 0;
+    const lines = [
+        '### 模型达到输出上限（已暂停）',
+        `${maxOutputTokens !== undefined ? `当前输出上限为 ${maxOutputTokens} tokens，` : ''}原输入与上下文已保留。`,
+    ];
+    if (hasLastCommand || hasRecordedTools) {
+        const exitDetail = hasLastCommand && lastCommand.exitCode !== null && lastCommand.exitCode !== undefined
+            ? `（退出码 ${safeText(lastCommand.exitCode)}）`
+            : !hasLastCommand && hasRecordedTools
+                ? `（已记录 ${target.recordedToolCount} 次工具结果）`
+                : '';
+        lines.push(`注意：此前的命令或工具调用已经执行${exitDetail}，请先核对记录，不要重复执行。`);
+    }
+    lines.push(
+        '如需提高输出上限，请调用 `conversations.update` 传入 `{ conversationId, expectedRevision, clientCommandId, options: { parameters: { ...原有parameters, maxOutputTokens: <目标值> } } }`（实际值请不超过 `models.get` 公布的该模型 `maxOutputTokens` 上限，例如支持 128K+ 的长思考模型可设为 `131072`；注意 `options` 为浅合并，修改 `parameters` 时须保留 `reasoningEffort` 等已有参数）。',
+        '新上限对下一条新任务 `runs.startInteractive` 生效；`runs.resume` 仍沿用原冻结上限。另 `runs.start` 仅接受绑定 `quotaLimitId` 的有界预算，不接受 `costMode=metered`。',
+    );
+    if (resultContentId) {
+        lines.push(`已生成的截断前内容原件为 \`${resultContentId}\`，可通过 \`runs.observe(view="summary")\` 或 \`conversations.readArtifact\` 读取。`);
+    }
+    return lines;
+}
+
 function resultMarkdown(method: string, result: RpcResult, depth: number): string {
     if (!result.ok) return rpcFailureLines(result).join('\n\n');
     const data = record(result.data), run = record(data.run ?? data);
@@ -187,9 +217,15 @@ function resultMarkdown(method: string, result: RpcResult, depth: number): strin
     }
     const failure = record(run.failure);
     const failedRun = ['failed', 'outcome_unknown', 'cancelled'].includes(String(run.state));
+    const truncatedTarget = data.state === 'paused' && data.stopReason === 'PROVIDER_TRUNCATED'
+        ? data
+        : method === 'runs.observe' && record(data.run).state === 'paused' && record(data.run).stopReason === 'PROVIDER_TRUNCATED'
+            ? record(data.run)
+            : undefined;
     const lines = [failedRun ? `查询已完成，目标执行状态：${safeText(run.state)}` : `请求已完成：${safeText(method)}`];
     if (Object.keys(failure).length) lines.push(...errorExplanationLines(failure.error));
     if (typeof run.state === 'string' && !failedRun) lines.push(`执行状态：${safeText(run.state)}`);
+    if (truncatedTarget) lines.push(...providerTruncatedGuidanceLines(truncatedTarget));
     if (typeof data.final === 'boolean') lines.push(data.final ? '执行水位：最终状态' : '执行水位：当前片段');
     if (typeof data.updatedAt === 'string') lines.push(`执行更新时间：${formatLocalTimestamp(data.updatedAt)}`);
     if (typeof data.observedAt === 'string') lines.push(`读取时间：${formatLocalTimestamp(data.observedAt)}`);

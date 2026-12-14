@@ -698,13 +698,15 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         }
     };
 
-    const makeSelection = async (plan: Pick<ExecutionPlan, 'profile' | 'modelId' | 'parameters'>, selected: CompressionSelection, rootMaximum: number): Promise<CompressionModelSelection> => {
+    const makeSelection = async (plan: Pick<ExecutionPlan, 'profile' | 'modelId' | 'parameters'>, selected: CompressionSelection, rootMaximum: number, localWindowCap?: number): Promise<CompressionModelSelection> => {
         const profileId = selected.profileId ?? plan.profile.profileId;
         const profile = await options.provider.profiles.get(profileId);
         if (!profile) throw new ContextFault('MODEL_STALE', '压缩API配置不可用');
         const { entry } = await options.provider.models.get(profileId, selected.modelId, selected.routeId ?? null);
         const contextWindow = windowFor(entry, profile, '压缩模型');
-        const maxOutputTokens = resolveRuntimeOutputBudget(entry, profile, Math.min(selected.maxOutputTokens ?? rootMaximum, rootMaximum), now());
+        const effectiveWindow = localWindowCap !== undefined ? Math.min(contextWindow, localWindowCap) : contextWindow;
+        const compressionCap = Math.max(1, Math.floor(effectiveWindow / 2));
+        const maxOutputTokens = resolveRuntimeOutputBudget(entry, profile, Math.min(selected.maxOutputTokens ?? rootMaximum, rootMaximum, compressionCap), now());
         const parameters: JsonObject = { ...(profileId === plan.profile.profileId && selected.modelId === plan.modelId ? plan.parameters : {}),
             ...selected.parameters, maxOutputTokens };
         if (Array.isArray(parameters.responseModalities)) parameters.responseModalities = ['TEXT'];
@@ -732,12 +734,18 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         const allocation = context.snapshot.parentRunId ? context.snapshot.internalDelegation as { maxContextTokens?: number } | undefined : undefined;
         const maximum = allocation ? Math.min(root.budget.maxOutputTokens, plan.maxOutputTokens) : root.budget.maxOutputTokens;
         const taskPlan = await options.readTaskPlan?.(context, plan);
-        const selectedModel = await makeSelection(plan, local ?? globalSelection ?? { profileId: plan.profile.profileId, modelId: plan.modelId }, maximum);
         const policy = { ...options.policy, ...(context.conversationOptions.contextPolicy as Partial<ContextPolicy> | undefined), ...resolved?.policy };
         if (allocation) {
             const cap = Number(allocation.maxContextTokens);
             if (!Number.isSafeInteger(cap) || cap < 2048) throw new ContextFault('CONFIG_INVALID', '子任务上下文不足以安排历史整理');
             policy.localContextWindowTokens = Math.min(policy.localContextWindowTokens ?? cap, cap);
+        }
+        const localWindowCap = typeof policy.localContextWindowTokens === 'number'
+            && Number.isSafeInteger(policy.localContextWindowTokens) && policy.localContextWindowTokens > 0
+            ? policy.localContextWindowTokens : undefined;
+        const selectedModel = await makeSelection(plan, local ?? globalSelection ?? { profileId: plan.profile.profileId, modelId: plan.modelId }, maximum, localWindowCap);
+        if (allocation) {
+            const cap = Number(allocation.maxContextTokens);
             selectedModel.contextWindow = Math.min(selectedModel.contextWindow, cap);
             if (root.budget.mode === 'metered' && (selectedModel.profileId !== plan.profile.profileId
                 || selectedModel.profileRevision !== plan.profile.revision || selectedModel.credentialGeneration !== plan.profile.credentialGeneration)) {
@@ -976,11 +984,14 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             const local = selectionFromOptions(selectedOptions.compressionModelSelection ?? selectedOptions.compressionModel);
             const frozen = capture.execution ? await compactionPort.readConfig(conversationId) : null;
             const globalSelection = profile.compressionModelRef ? { modelId: profile.compressionModelRef } : null;
-            const selectedModel = frozen ? null : await makeSelection(current, local ?? globalSelection ?? { profileId: profile.profileId, modelId }, maximum);
+            const policy = { ...options.policy, ...(selectedOptions.contextPolicy as Partial<ContextPolicy> | undefined) };
+            const localWindowCap = typeof policy.localContextWindowTokens === 'number'
+                && Number.isSafeInteger(policy.localContextWindowTokens) && policy.localContextWindowTokens > 0
+                ? policy.localContextWindowTokens : undefined;
+            const selectedModel = frozen ? null : await makeSelection(current, local ?? globalSelection ?? { profileId: profile.profileId, modelId }, maximum, localWindowCap);
             const config = frozen ?? freezeCompressionConfig({ currentModel: selectedModel!,
                 ...(local ? { conversationModel: selectedModel! } : globalSelection ? { globalModel: selectedModel! } : {}),
-                policy: interactiveChunkPolicy({ ...options.policy, ...(selectedOptions.contextPolicy as Partial<ContextPolicy> | undefined) },
-                    selectedModel!.contextWindow, !budget || budget.costMode === 'metered'),
+                policy: interactiveChunkPolicy(policy, selectedModel!.contextWindow, !budget || budget.costMode === 'metered'),
                 revision: profile.revision, rules: options.rules });
             return { config, limits: computeConversationContextLimits(entry.contextWindow.value, maximum, config.policy) };
         } });

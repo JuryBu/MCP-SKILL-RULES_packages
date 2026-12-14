@@ -11,6 +11,19 @@ export interface UsageMetrics {
     cacheRate?: ReturnType<typeof summarizeCacheRate>;
 }
 
+export interface UsageEstimateDetails {
+    source: string;
+    sourceRef: string;
+    currency: string;
+    amountMicros: number;
+    coveredRequests: number;
+    skippedRequests: number;
+    peakRequests: number;
+    offPeakRequests: number;
+    models: string[];
+    note: string;
+}
+
 export interface UsageOverview {
     asOf: string;
     profileId?: string;
@@ -21,6 +34,8 @@ export interface UsageOverview {
         tokensStatus?: UsageCompleteness; inputTokensStatus?: UsageCompleteness; totalTokens: number; metrics?: UsageMetrics;
         costs: { currency: string; amountMicros: number }[];
         estimatedCosts?: { currency: string; amountMicros: number }[];
+        conservativeEstimatedCosts?: { currency: string; amountMicros: number }[];
+        estimateDetails?: UsageEstimateDetails;
         amountStatus: UsageCompleteness };
     providerUsage: { scope: 'local_tool'; quotaScopeId?: string; profileId?: string;
         costs: { currency: string; amountMicros: number }[]; amountStatus: UsageCompleteness };
@@ -70,14 +85,35 @@ export function usageOverviewLines(overview?: UsageOverview, state = '用量正�
     const totalUsed = account.status === 'reported' ? account.balances.filter(balance => balance.totalUsed !== undefined)
         .map(balance => `${balance.currency} ${balance.totalUsed}`).join(' / ') : '';
     const estimatedText = formatCostItems(usage.estimatedCosts);
+    const officialEstimate = usage.estimateDetails?.source === 'official_pricing_reference' ? usage.estimateDetails : undefined;
+    const officialText = officialEstimate
+        ? formatCostItems([{ currency: officialEstimate.currency, amountMicros: officialEstimate.amountMicros }])
+        : '';
+    const conservativeText = officialEstimate
+        ? formatCostItems(usage.conservativeEstimatedCosts)
+        : estimatedText;
+    const mixedEstimates = Boolean(officialEstimate && officialText && conservativeText);
     if (!options.details) {
         const lines: string[] = [];
         const usageLine = [tokens, cacheRate ? `缓存率 ${cacheRate}（本对话输入）` : cacheCount && cacheCount + ' token'].filter(Boolean).join(' · ');
         if (usageLine) lines.push(usageLine);
-        if (usage.amountStatus === 'unknown') {
-            lines.push(`对话费用 金额未知${estimatedText ? `（金额未知部分按最高单价估算 ${estimatedText}，非已扣）` : ''}`);
-        } else if (usage.amountStatus === 'partial') {
-            lines.push(`对话费用 ${costsLabel(usage.costs, usage.amountStatus)}${estimatedText ? `（金额未知部分按最高单价估算 ${estimatedText}，非已扣）` : ''}`);
+        if (usage.amountStatus === 'unknown' || usage.amountStatus === 'partial') {
+            const baseLabel = usage.amountStatus === 'unknown'
+                ? '对话费用 金额未知'
+                : `对话费用 ${costsLabel(usage.costs, usage.amountStatus)}`;
+            if (mixedEstimates) {
+                lines.push(baseLabel);
+                lines.push(`按最高单价估算（非已扣）：${conservativeText}`);
+                lines.push(`官方参考价估算（非已扣）：${officialText}`);
+                if (officialEstimate?.note) lines.push(officialEstimate.note);
+            } else if (officialEstimate && officialText) {
+                lines.push(`${baseLabel}（官方参考价估算（非已扣） ${officialText}）`);
+                if (officialEstimate.note) lines.push(officialEstimate.note);
+            } else if (conservativeText) {
+                lines.push(`${baseLabel}（金额未知部分按最高单价估算 ${conservativeText}，非已扣）`);
+            } else {
+                lines.push(baseLabel);
+            }
         } else if (usage.costs.length) {
             lines.push(`对话费用 ${costsLabel(usage.costs, usage.amountStatus)}`);
         }
@@ -99,7 +135,18 @@ export function usageOverviewLines(overview?: UsageOverview, state = '用量正�
         ...(totalMetric ? [`总数报告：${totalMetric.reportedRequests} 次已报告，${totalMetric.missingRequests} 次缺失`] : []),
         ...(cacheMetric ? [`缓存覆盖：${cacheMetric.reportedRequests} 次已报告，${cacheMetric.missingRequests} 次缺失`] : []),
         `对话费用 ${costsLabel(usage.costs, usage.amountStatus)}`,
-        ...(estimatedText ? [`金额未知部分按最高单价估算（非已扣）：${estimatedText}`] : []),
+        ...(mixedEstimates
+            ? [`按最高单价估算（非已扣）：${conservativeText}`,
+                `官方参考价估算（非已扣）：${officialText}`,
+                ...(officialEstimate?.note ? [officialEstimate.note] : []),
+                ...(officialEstimate?.sourceRef ? [`官方参考价来源 ${officialEstimate.sourceRef}`] : [])]
+            : officialEstimate && officialText
+                ? [`官方参考价估算（非已扣）：${officialText}`,
+                    ...(officialEstimate.note ? [officialEstimate.note] : []),
+                    ...(officialEstimate.sourceRef ? [`官方参考价来源 ${officialEstimate.sourceRef}`] : [])]
+                : conservativeText
+                    ? [`金额未知部分按最高单价估算（非已扣）：${conservativeText}`]
+                    : []),
         `本工具历史账本（${providerScope}）${costsLabel(overview.providerUsage.costs, overview.providerUsage.amountStatus)}`,
         ...(balanceDetails.length ? balanceDetails : [`账号余额 ${account.status === 'unsupported' ? '当前服务商未提供此接口' : '暂不可用'}`]),
         ...(account.scope ? ['余额范围：服务商账号'] : []),
