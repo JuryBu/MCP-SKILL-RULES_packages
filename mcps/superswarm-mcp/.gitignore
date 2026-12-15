@@ -1,0 +1,56 @@
+# Build artifacts & dependencies
+/target/
+/core/target/
+node_modules/
+/runner-node/node_modules/
+dist/
+build/
+__pycache__/
+*.pyc
+
+# Private runtime data, secrets, credentials & tokens (NEVER commit)
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.dpapi
+credentials*.json
+*secret*.json
+*token*.json
+cloudflared*.yml
+cloudflared*.yaml
+!scripts/cloudflared-config.example.yml
+tunnel*.json
+config.toml
+runner-ledger.json
+
+# Databases, state, profiles, event queues, telemetry & task workspaces
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.redb
+*.jsonl
+data/
+var/
+state/
+secrets/
+profiles/
+events/
+telemetry/
+workspaces/
+outbox/
+inbox/
+logs/
+*.log
+
+# Local private plans & scratch
+plans/
+plans_agy/
+.scratch/
+*.bak
+*.tmp

@@ -1,0 +1,28 @@
+# SuperSwarm MCP Cloudflare 命名隧道配置模板（示例，严禁在仓库内填写真实域名与隧道 ID）
+# 实际运行时请复制至 $SUPERSWARM_DATA_ROOT/cloudflared-config.yml 并替换占位符。
+#
+# 安全红线：
+# 1. 精确放行 /mcp、/mcp/{token}、OAuth 2.1、/.well-known/* 与 /runner/v1/*（含附件流式下载与 OPTIONS 预检）；
+# 2. 本地管理面板 (/v1/*, /ui/*) 严禁暴露公网，未匹配路径一律由末尾兜底返回 HTTP 404。
+
+tunnel: <YOUR_TUNNEL_UUID>
+credentials-file: <SUPERSWARM_DATA_ROOT>/secrets/cloudflared-tunnel.json
+
+ingress:
+  # 远程 MCP 2.0 端点（精确匹配无尾斜杠 /mcp 以及按需开启的 /mcp/{token}，含 OPTIONS）
+  - hostname: <YOUR_LOGICAL_HOSTNAME>
+    path: ^/mcp(/.*)?$
+    service: http://127.0.0.1:18790
+
+  # 持久化 OAuth 2.1 + PKCE + DCR 与元信息发现路径（含 /.well-known/oauth-protected-resource/mcp）
+  - hostname: <YOUR_LOGICAL_HOSTNAME>
+    path: ^/(oauth|\.well-known)/.*$
+    service: http://127.0.0.1:18790
+
+  # 跨机与本机后备 Runner 主动出站认证 HTTPS 长轮询与附件流式下载接口
+  - hostname: <YOUR_LOGICAL_HOSTNAME>
+    path: ^/runner/v1/.*$
+    service: http://127.0.0.1:18790
+
+  # 默认安全兜底：其余全部路径（含本机 /v1/* 与 /ui/* 管理接口）公网严格返 404
+  - service: http_status:404
