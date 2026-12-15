@@ -2,6 +2,7 @@ import type { CommandExecution } from './commands.js';
 import { humanJson } from './presentation.js';
 import { terminalSafeText } from './renderer.js';
 import { runFailureLines, runProgressDetailLines } from './run-view.js';
+import { formatConflictDiagnosticLines, formatServerInfoLines, formatUsageOverviewLines } from './results.js';
 import { agentResultMarkdown, resultPresentationText, rpcFailureLines } from '../agent-client/results.js';
 
 export function graphicsSummary(graphics: 'none' | 'blocks' | 'sixel' | 'kitty' | 'native', color: boolean): string {
@@ -48,8 +49,21 @@ export function workspaceUpdateLines(source: unknown): string[] {
 
 export function interactiveResultLines(execution: CommandExecution, options: { raw?: boolean; titleHint?: string } = {}): string[] {
     if (options.raw) return humanJson(execution.result).split('\n');
-    if (!execution.result.ok) return rpcFailureLines(execution.result);
+    if (!execution.result.ok) {
+        const failureLines = rpcFailureLines(execution.result);
+        const diagnostics = formatConflictDiagnosticLines(execution.result.error);
+        if (!diagnostics.length) return failureLines;
+        return [failureLines[0], ...diagnostics, ...failureLines.slice(1)];
+    }
     const data = record(execution.result.data);
+    if (execution.method === 'server.info' && !('product' in data && 'modelRequestPerformed' in data)) {
+        const infoLines = formatServerInfoLines(data);
+        if (infoLines?.length) return infoLines;
+    }
+    if (execution.method === 'usage.overview') {
+        const usageLines = formatUsageOverviewLines(data);
+        if (usageLines?.length) return usageLines;
+    }
     if (execution.method === 'runs.get') {
         const failure = runFailureLines(data);
         const progress = runProgressDetailLines(data);

@@ -24,8 +24,13 @@ export function transitionRun<Value extends RunSnapshot>(run: Value, state: RunS
 }
 
 export function requireRunEpoch(run: RunSnapshot, expected: unknown): void {
-    if (!Number.isSafeInteger(expected) || expected !== run.runEpoch) throw new AgentFault('STALE_RUN_EPOCH', '执行代次已经变化，请查询原执行',
-        { currentRunEpoch: run.runEpoch });
+    if (!Number.isSafeInteger(expected) || expected !== run.runEpoch) {
+        const missing = expected === undefined || expected === null;
+        throw new AgentFault('STALE_RUN_EPOCH', missing
+            ? '还没指定要操作哪一轮。请用 runs.get 查看原任务，确认后把 runEpoch 作为 expectedRunEpoch 传入。'
+            : '任务已换到另一轮，本次操作没有执行。请用 runs.get 确认要操作的是哪一轮。',
+            { currentRunEpoch: run.runEpoch, reason: missing ? 'missing' : 'mismatch' });
+    }
 }
 
 export function validateBudget(value: Record<string, unknown>, now: number, allowMetered = false): Record<string, unknown> {

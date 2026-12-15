@@ -200,7 +200,7 @@ export const onTerminalEventSchema = z.object({
 }).strict();
 
 export const METHOD_SPECS: Record<string, MethodSpec> = {
-    'server.info': spec({}, false, 'none', '查看核心版本、能力及运行情况'),
+    'server.info': spec({}, false, 'none', '查看核心版本、实例号(serverInstanceId/pid/startedAt)、能力及分栏运行计数(activeRunCount/pendingApprovalCount/unknownRunCount/pausedRunCount/trackedRunCount)'),
     'server.describeMethod': spec({ method: identifier }, false, 'none', '只读查看指定RPC方法的参数字段定义与常用多参考图/通知示例'),
     'server.readBatch': spec({ requests: z.array(z.unknown()).min(1).max(MAX_READ_BATCH_REQUESTS),
         maxBytes: z.number().int().min(16 * 1024).max(MAX_OBSERVATION_BYTES).optional() }, false, 'none', '有界批量查询明确只读方法，每项独立校验并保留原错误'),
@@ -213,10 +213,34 @@ export const METHOD_SPECS: Record<string, MethodSpec> = {
     'server.tools.describe': spec({ toolId: identifier }, false, 'none', '按需加载一个工具的完整参数定义'),
     'server.shutdown': spec({ ...commandFields, ...controlFields, mode: z.enum(['drain', 'cancel']).default('drain'), graceMs: z.number().int().min(0).max(30_000).optional() }, true, 'server', '停止本核心并核资源清理'),
     'conversations.prepareTemporaryCreate': spec({}, false, 'none', '为一次明确的临时新建签发五分钟有效的原命令号；未知结果只查原号'),
-    'conversations.create': spec({ ...commandFields, retention: retainPolicySchema, options: z.record(z.unknown()).optional(), callerHost: identifier.optional(), callerConversationId: identifier.nullable().optional() }, true, 'none', '创建临时、限时或归档会话；temporary须使用服务端签发的原命令号。options常用：profileId + modelId（主模型；也兼容modelSelection）、compressionModelSelection（可选独立压缩模型；省略时自动降思考档防慢烧）、contextPolicy.localContextWindowTokens（单对话压缩窗口）'),
+    'conversations.create': {
+        schema: z.object({
+            ...commandFields,
+            retention: retainPolicySchema,
+            title: z.string().max(256).optional(),
+            options: z.record(z.unknown()).optional(),
+            callerHost: identifier.optional(),
+            callerConversationId: identifier.nullable().optional(),
+        }).strict().superRefine((data, ctx) => {
+            if (data.title !== undefined && data.options && data.options.title !== undefined && data.options.title !== data.title) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ['title'],
+                    message: '顶层 title 与 options.title 不一致，请只填写一处或保持相同',
+                });
+            }
+        }).transform((data) => {
+            if (data.title === undefined) return data;
+            const { title, ...rest } = data;
+            return { ...rest, options: { ...(rest.options ?? {}), title } };
+        }),
+        writes: true,
+        scope: 'none',
+        description: '创建临时、限时或归档会话（支持顶层 title 或 options.title）；temporary 省略 clientCommandId 时由共同客户端自动领号。options 常用：profileId + modelId、compressionModelSelection（省略时自动降思考档）、contextPolicy.localContextWindowTokens',
+    },
     'conversations.list': spec({ ...pageFields, state: identifier.optional(), mode: z.enum(['temporary', 'ttl', 'archive']).optional() }, false, 'none', '分页查看会话摘要'),
     'conversations.get': spec(conversationFields, false, 'conversation', '查看会话及当前执行'),
-    'conversations.update': spec({ ...conversationFields, ...commandFields, ...controlFields, expectedRevision: revision, options: z.record(z.unknown()) }, true, 'conversation', '更新下一请求使用的配置（options顶层浅合并，可设parameters.maxOutputTokens、compressionModelSelection独立压缩模型与contextPolicy.localContextWindowTokens单对话压缩窗口）'),
+    'conversations.update': spec({ ...conversationFields, ...commandFields, ...controlFields, expectedRevision: revision, options: z.record(z.unknown()) }, true, 'conversation', '更新下一请求使用的配置（自动保留 options.parameters 与 options.contextPolicy 已有同级项，显式传 null 可清除单个子项）'),
     'conversations.close': spec({ ...conversationFields, ...commandFields, ...controlFields, reason: z.string().max(2048).optional() }, true, 'conversation', '关闭会话并回收派生资源'),
     'conversations.reopen': spec({ ...conversationFields, ...commandFields, ...controlFields }, true, 'conversation', '重开未过期持久会话'),
     'conversations.readHistory': spec({ ...conversationFields, ...pageFields, startRound: revision.optional(), endRound: revision.optional(), direction: z.enum(['forward', 'backward']).optional(), maxBytes: z.number().int().min(1).max(512 * 1024).optional() }, false, 'conversation', '有界读取原始历史，可从最近记录向前读取'),
@@ -314,12 +338,12 @@ export function validateParams(method: string, params: unknown): Record<string, 
 
 const METHOD_USAGE_EXAMPLES: Record<string, Record<string, unknown>> = {
     'conversations.create': {
-        note: '创建会话时必须选 retention.mode（temporary / ttl / archive；ttl 必须给 ttlDurationMs），并在 options 顶层指定 profileId 与 modelId（也兼容 modelSelection:{profileId,modelId}）。开箱即用：不配 compressionModelSelection 时服务端也会自动为上下文整理降思考档并收窄摘要输出上限，避免压缩慢烧；若要给单对话设定独立压缩触发窗口，可传 options.contextPolicy.localContextWindowTokens（含默认完整工具清单时建议 >= 48000～65536，免首轮即撞预算上限）。',
+        note: '创建会话时必须选 retention.mode（temporary / ttl / archive；ttl 必须给 ttlDurationMs），支持顶层 title 或 options.title，并在 options 指定 profileId 与 modelId（也兼容 modelSelection:{profileId,modelId}）。执行期如目录过期且配置开启 discovery，服务端会自动按需单飞刷新。不配 compressionModelSelection 时服务端也会自动为上下文整理降思考档并收窄摘要输出上限；单对话压缩窗口可传 options.contextPolicy.localContextWindowTokens（含默认完整工具清单时建议 >= 48000～65536）。',
         example: {
             clientCommandId: '<unique-cmd-id>',
+            title: '示例会话',
             retention: { mode: 'ttl', ttlDurationMs: 7_200_000 },
             options: {
-                title: '示例会话',
                 profileId: '<profileId>',
                 modelId: '<modelId>',
                 compressionModelSelection: { profileId: '<profileId>', modelId: '<fast-or-balanced-model>', parameters: { reasoningEffort: 'low' } },
@@ -332,7 +356,7 @@ const METHOD_USAGE_EXAMPLES: Record<string, Record<string, unknown>> = {
         example: { conversationId: '<cid>', clientCommandId: '<unique-cmd-id>', kind: 'file', source: 'C:/path/to/ref.png' },
     },
     'conversations.update': {
-        note: '更新会话下一请求生效的配置。1) 调高输出上限可传 options.parameters.maxOutputTokens（实际值请不超过 models.get 公布的该模型 maxOutputTokens 上限，如长思考模型可设 131072；注意 options 为顶层浅合并，改 parameters 须保留 reasoningEffort 等已有字段）。2) 单独指定压缩模型与低思考档传 options.compressionModelSelection（不配时默认自动降思考档）。3) 单对话独立压缩窗口传 options.contextPolicy.localContextWindowTokens。新配置对下一条新任务（runs.startInteractive / runs.start）生效，runs.resume 仍沿用原冻结配置。',
+        note: '更新会话下一请求生效的配置。1) 调高输出上限可直接传 options.parameters.maxOutputTokens（服务端自动保留 reasoningEffort 等已有同级 parameters，传 null 显式清除单键；值勿超过 models.get 公布的上限，长思考模型可设 131072）。2) 单独指定压缩模型传 options.compressionModelSelection。3) 单对话独立压缩窗口传 options.contextPolicy.localContextWindowTokens（同样保留已有同级 contextPolicy 字段）。新配置对下一条新任务生效，runs.resume 仍沿用原冻结配置。',
         example: {
             conversationId: '<cid>',
             expectedRevision: 1,
@@ -404,7 +428,7 @@ const METHOD_USAGE_EXAMPLES: Record<string, Record<string, unknown>> = {
         },
     },
     'runs.observe': {
-        note: '查终态或实时进度首选 view="summary" 或 view="tail"：view="summary" 不返回冗长事件流，直读结果预览、产物摘要(resultArtifacts)、全过程统计(run.metrics)与压缩进度(run.compaction)，稳控 10 KiB 内不落盘；view="tail" 返回紧凑合并后的最近关键事件与结果预览；maxPreviewChars 控制预览字符上限（64～65536）；view="full" 仅在需要逐条增量回放时使用。',
+        note: '查终态或实时进度首选 view="summary" 或 view="tail"（MCP sandbox_agent 省略 view 时默认走 view="tail" 防撞 10 KiB 落盘）：view="summary" 直读结果预览、产物摘要、全过程统计与压缩进度；view="tail" 返回紧凑合并后的最近关键事件与结果预览；显式传 view="full" 保留逐条完整增量回放。',
         example: {
             conversationId: '<cid>',
             runId: '<runId>',

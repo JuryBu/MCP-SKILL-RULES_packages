@@ -726,7 +726,8 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         try { return requireModelContextWindow(entry, profile, now()); }
         catch (error) {
             if (!(error instanceof AgentFault) || error.code !== 'E_CAPABILITY_UNKNOWN') throw error;
-            throw new ContextFault('CONFIG_INVALID', role + ' ' + entry.modelId + '：' + error.message, error.details);
+            throw new ContextFault('CONFIG_INVALID', role + ' ' + entry.modelId + '：' + error.message,
+                { ...error.details, profileId: profile.profileId, modelId: entry.modelId, routeId: entry.routeId });
         }
     };
 
@@ -745,10 +746,18 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         const { entry } = await modelFor(profile, selected.modelId, selected.routeId ?? null, lookup);
         const contextWindow = windowFor(entry, profile, '压缩模型');
         const effectiveWindow = localWindowCap !== undefined ? Math.min(contextWindow, localWindowCap) : contextWindow;
-        const { parameters, maxOutputTokens } = compressionDefaults(entry, profile, {
-            inherited: profileId === plan.profile.profileId && selected.modelId === plan.modelId ? plan.parameters : {},
-            explicit: selected.parameters, selectedMax: selected.maxOutputTokens, rootMaximum, window: effectiveWindow, now: now(),
-        });
+        let defaults: ReturnType<typeof compressionDefaults>;
+        try {
+            defaults = compressionDefaults(entry, profile, {
+                inherited: profileId === plan.profile.profileId && selected.modelId === plan.modelId ? plan.parameters : {},
+                explicit: selected.parameters, selectedMax: selected.maxOutputTokens, rootMaximum, window: effectiveWindow, now: now(),
+            });
+        } catch (error) {
+            if (!(error instanceof AgentFault) || error.code !== 'E_CAPABILITY_UNKNOWN') throw error;
+            throw new AgentFault(error.code, '压缩模型 ' + entry.modelId + '：' + error.message,
+                { ...error.details, profileId, modelId: entry.modelId, routeId: entry.routeId }, error.mayHaveStarted, error.retryable);
+        }
+        const { parameters, maxOutputTokens } = defaults;
         const adapter = options.provider.adapterFor(profile.protocol);
         return { profileId, provider: profileId, endpoint: adapter.endpoint(profile, selected.modelId), model: selected.modelId,
             protocol: profile.protocol, adapterVersion: adapter.version, capabilityVersion: hashContext(entry), profileRevision: profile.revision,

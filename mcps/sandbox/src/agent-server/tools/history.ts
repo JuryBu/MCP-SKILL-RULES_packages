@@ -7,6 +7,7 @@ import type { ContextSummaryReadInput } from '../storage/context-transactions.js
 import { MAX_CONTEXT_SUMMARY_NODE_BYTES } from '../storage/context-transactions.js';
 import { measureCanonicalJsonBytes } from '../media/temporary-budget.js';
 import type { ToolExecutionContext } from './types.js';
+import { artifactHistoryWindowBytes, fitHistoryFragment, isUtf8Continuation, summaryHistoryWindow } from './history-fragment.js';
 import { searchHistory } from './history-search.js';
 
 export interface HistoryUsefulHit {
@@ -92,23 +93,6 @@ export async function readHistoryRoundNumbers(port: Pick<HistoryRecallPort, 'rea
 
 function summaryName(value: string): string { return value.startsWith('summary:') ? value.slice(8) : value; }
 
-function textFragment(bytes: Buffer, start: number, maxBytes: number): { text: string; end: number } {
-    let end = Math.min(bytes.length, start + maxBytes);
-    while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
-    if (end <= start && start < bytes.length) throw new AgentFault('INVALID_PARAMS', '正文预算不足以容纳一个UTF-8字符');
-    return { text: bytes.subarray(start, end).toString('utf8'), end };
-}
-
-function completeUtf8End(bytes: Buffer): number {
-    if (!bytes.length) return 0;
-    let lead = bytes.length - 1;
-    while (lead >= 0 && (bytes[lead] & 0xc0) === 0x80) lead--;
-    if (lead < 0) return 0;
-    const first = bytes[lead];
-    const width = first < 0x80 ? 1 : (first & 0xe0) === 0xc0 ? 2 : (first & 0xf0) === 0xe0 ? 3 : 4;
-    return lead + width <= bytes.length ? bytes.length : lead;
-}
-
 export class HistoryRecallTools {
     constructor(private readonly port: HistoryRecallPort) {}
 
@@ -148,20 +132,24 @@ export class HistoryRecallTools {
 
     private async readArtifact(args: HistoryReadArguments, context: ToolExecutionContext): Promise<unknown> {
         const chunk = await this.port.readArtifact({ conversationId: context.conversationId, artifactId: args.artifactId!,
-            offset: args.offset ?? 0, maxBytes: Math.floor((args.maxBytes - 2048) / 8) });
+            offset: args.offset ?? 0, maxBytes: artifactHistoryWindowBytes(args.maxBytes) });
         await assertHistoryCurrent(context);
-        const bytes = Buffer.from(chunk.dataBase64, 'base64');
-        const end = chunk.complete ? bytes.length : completeUtf8End(bytes);
+        const { dataBase64, nextOffset: _nextOffset, complete: endOfSource, ...metadata } = chunk;
+        const bytes = Buffer.from(dataBase64, 'base64');
         let textStart = 0;
-        while (textStart < end && (bytes[textStart] & 0xc0) === 0x80) textStart++;
-        const nextOffset = chunk.offset + end < chunk.totalBytes ? chunk.offset + end : null;
-        return { sourceHost: 'agent-server', representation: 'canonical_json_fragment', ...chunk,
-            dataBase64: bytes.subarray(0, end).toString('base64'), nextOffset, complete: nextOffset === null,
-            text: bytes.subarray(textStart, end).toString('utf8'), textStartByte: chunk.offset + textStart,
-            textSkippedLeadingBytes: textStart,
-            coverage: { startByte: chunk.offset, endByte: chunk.offset + end, complete: chunk.offset === 0 && nextOffset === null },
-            nextRead: nextOffset === null ? null : { tool: 'history_read', arguments: { artifactId: args.artifactId,
-                offset: nextOffset, maxBytes: args.maxBytes } } };
+        while (textStart < bytes.length && isUtf8Continuation(bytes[textStart])) textStart++;
+        return fitHistoryFragment(bytes, endOfSource, args.maxBytes, {
+            sourceHost: 'agent-server', representation: 'canonical_json_fragment', ...metadata,
+            textStartByte: chunk.offset + textStart, textSkippedLeadingBytes: textStart,
+        }, (end, replyBudget) => {
+            const endByte = chunk.offset + end;
+            const nextOffset = endByte < chunk.totalBytes ? endByte : null;
+            return { dataBase64: bytes.subarray(0, end).toString('base64'), nextOffset, complete: nextOffset === null,
+                text: bytes.subarray(textStart, end).toString('utf8'),
+                coverage: { startByte: chunk.offset, endByte, complete: chunk.offset === 0 && nextOffset === null },
+                nextRead: nextOffset === null ? null : { tool: 'history_read', arguments: { artifactId: args.artifactId,
+                    offset: nextOffset, maxBytes: replyBudget } } };
+        });
     }
 
     private async resolveSummary(capture: ContextCapture, id: string, context: ToolExecutionContext, hash?: string): Promise<SummaryNode> {
@@ -205,20 +193,14 @@ export class HistoryRecallTools {
             } catch { throw new AgentFault('STORAGE_CURSOR_STALE', '摘要游标与会话、历史代次或摘要版本不一致'); }
         }
         const node = await this.resolveSummary(capture, args.summaryId!, context, cursor?.version === 2 ? String(cursor.nodeHash) : undefined);
-        const bytes = Buffer.from(canonicalJson(node));
-        const payloadHash = createHash('sha256').update(bytes).digest('hex');
+        const offset = cursor ? Number(cursor.offset) : 0;
+        const { bytes, totalBytes, payloadHash } = summaryHistoryWindow(node, offset, args.maxBytes);
         const fingerprint = createHash('sha256').update(canonicalJson([context.conversationId, capture.historyEpoch,
             capture.viewRevision, node.nodeId, node.hash, payloadHash])).digest('hex');
-        const offset = cursor ? Number(cursor.offset) : 0;
         if (cursor && (cursor.version === 1 && cursor.fingerprint !== fingerprint || cursor.version === 2 && cursor.payloadHash !== payloadHash
-            || offset > bytes.length || offset < bytes.length && (bytes[offset] & 0xc0) === 0x80)) {
+            || offset > totalBytes || offset < totalBytes && isUtf8Continuation(bytes[0]))) {
             throw new AgentFault('STORAGE_CURSOR_STALE', '摘要游标与固定摘要正文或字节范围不一致');
         }
-        const fragment = textFragment(bytes, offset, Math.floor((args.maxBytes - 2048) / 6));
-        const complete = fragment.end === bytes.length;
-        const nextCursor = complete ? null : Buffer.from(JSON.stringify(this.port.readSummary ? { kind: 'summary', version: 2,
-            conversationId: context.conversationId, historyEpoch: capture.historyEpoch, nodeId: node.nodeId, nodeHash: node.hash,
-            payloadHash, offset: fragment.end } : { kind: 'summary', version: 1, fingerprint, offset: fragment.end })).toString('base64url');
         const sourceRounds = new Set(node.roundIds);
         let startRound: number | undefined;
         let endRound: number | undefined;
@@ -230,15 +212,23 @@ export class HistoryRecallTools {
             startRound = Math.min(startRound ?? number, number);
             endRound = Math.max(endRound ?? number, number);
         }
-        return { sourceHost: 'agent-server', representation: 'summary_canonical_json', summaryId: node.nodeId, kind: node.kind,
+        return fitHistoryFragment(bytes, offset + bytes.length === totalBytes, args.maxBytes, {
+            sourceHost: 'agent-server', representation: 'summary_canonical_json', summaryId: node.nodeId, kind: node.kind,
             hash: node.hash, payloadHash, historyEpoch: capture.historyEpoch, viewRevision: capture.viewRevision,
             source: capture.view.nodes.some(entry => entry.nodeId === node.nodeId && entry.hash === node.hash) ? 'current_view' : 'summary_archive',
-            sourceRoundIds: node.roundIds,
-            firstSeq: node.firstSeq, lastSeq: node.lastSeq, offset, totalBytes: bytes.length, text: fragment.text,
-            hasMore: !complete, nextCursor, coverage: { startByte: offset, endByte: fragment.end,
-                complete: offset === 0 && complete, sourceFirstSeq: node.firstSeq, sourceLastSeq: node.lastSeq },
-            originalRead: startRound === undefined ? null : { tool: 'history_read', arguments: { startRound, endRound, maxBytes: args.maxBytes } },
-            usefulHit: { tool: 'mark_history_hit', arguments: { summaryId: node.nodeId } } };
+            sourceRoundIds: node.roundIds, firstSeq: node.firstSeq, lastSeq: node.lastSeq, offset, totalBytes,
+            usefulHit: { tool: 'mark_history_hit', arguments: { summaryId: node.nodeId } },
+        }, (end, replyBudget) => {
+            const endByte = offset + end;
+            const complete = endByte === totalBytes;
+            const nextCursor = complete ? null : Buffer.from(JSON.stringify(this.port.readSummary ? { kind: 'summary', version: 2,
+                conversationId: context.conversationId, historyEpoch: capture.historyEpoch, nodeId: node.nodeId, nodeHash: node.hash,
+                payloadHash, offset: endByte } : { kind: 'summary', version: 1, fingerprint, offset: endByte })).toString('base64url');
+            return { text: bytes.subarray(0, end).toString('utf8'), hasMore: !complete, nextCursor,
+                originalRead: startRound === undefined ? null : { tool: 'history_read', arguments: { startRound, endRound, maxBytes: replyBudget } },
+                coverage: { startByte: offset, endByte, complete: offset === 0 && complete,
+                    sourceFirstSeq: node.firstSeq, sourceLastSeq: node.lastSeq } };
+        });
     }
 
     private async markHit(args: HistoryHitArguments, context: ToolExecutionContext): Promise<unknown> {

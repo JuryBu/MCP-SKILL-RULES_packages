@@ -970,6 +970,7 @@ impl CodexManager {
         let mut cmd = Command::new(&self_exe);
         cmd.args(&job_args)
             .current_dir(&cwd_path)
+            .env("SANDBOX_EPHEMERAL_JOB", "1")
             // 关闭 stdin 防止 Codex CLI 0.124+ 等待 stdin EOF 挂起
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

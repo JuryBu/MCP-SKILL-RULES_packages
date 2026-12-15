@@ -213,7 +213,7 @@ pub fn format_display_text(
     let lines: Vec<&str> = collapsed.lines().collect();
     let mut selected = match output_mode {
         "tail" => {
-            let take = tail_lines.max(1);
+            let take = max_lines.map_or(tail_lines, |ml| tail_lines.min(ml)).max(1);
             if lines.len() > take {
                 let omitted = lines.len() - take;
                 format!(
@@ -225,7 +225,7 @@ pub fn format_display_text(
             }
         }
         "head" => {
-            let take = tail_lines.max(1);
+            let take = max_lines.map_or(tail_lines, |ml| tail_lines.min(ml)).max(1);
             if lines.len() > take {
                 let omitted = lines.len() - take;
                 format!(
@@ -238,16 +238,21 @@ pub fn format_display_text(
         }
         _ => {
             if let Some(ml) = max_lines {
-                let limit = ml.max(4);
+                let limit = ml.max(1);
                 if lines.len() > limit {
-                    let head_n = limit / 2;
-                    let tail_n = limit - head_n;
-                    let omitted = lines.len() - head_n - tail_n;
-                    format!(
-                        "{}\n... [中间省略 {omitted} 行] ...\n{}",
-                        lines[..head_n].join("\n"),
-                        lines[lines.len() - tail_n..].join("\n")
-                    )
+                    if limit == 1 {
+                        let omitted = lines.len() - 1;
+                        format!("{}\n... [后 {omitted} 行已省略] ...", lines[0])
+                    } else {
+                        let head_n = limit / 2;
+                        let tail_n = limit - head_n;
+                        let omitted = lines.len() - head_n - tail_n;
+                        format!(
+                            "{}\n... [中间省略 {omitted} 行] ...\n{}",
+                            lines[..head_n].join("\n"),
+                            lines[lines.len() - tail_n..].join("\n")
+                        )
+                    }
                 } else {
                     collapsed
                 }
@@ -273,17 +278,149 @@ pub fn format_display_text(
     selected
 }
 
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, min_bytes: usize) -> usize {
+    if min_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = min_bytes;
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn truncate_tail_bytes_utf8(text: &str, max_bytes: usize) -> String {
+    if text.is_empty() || text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let start = ceil_char_boundary(text, text.len().saturating_sub(max_bytes));
+    if start == 0 {
+        return text.to_string();
+    }
+    format!(
+        "... [前 {start} 字节已省略，完整内容见 artifact] ...\n{}",
+        &text[start..]
+    )
+}
+
+fn truncate_head_bytes_utf8(text: &str, max_bytes: usize) -> String {
+    if text.is_empty() || text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let end = floor_char_boundary(text, max_bytes);
+    let omitted = text.len().saturating_sub(end);
+    if omitted == 0 {
+        return text.to_string();
+    }
+    format!(
+        "{}\n... [后 {omitted} 字节已省略，完整内容见 artifact] ...",
+        &text[..end]
+    )
+}
+
 fn preview_head_tail(bytes: &[u8], limit: usize) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    if bytes.len() <= limit * 2 {
-        return String::from_utf8_lossy(bytes).to_string();
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= limit.saturating_mul(2) {
+        return text.into_owned();
     }
-    let head = String::from_utf8_lossy(&bytes[..limit]);
-    let tail = String::from_utf8_lossy(&bytes[bytes.len() - limit..]);
-    let omitted = bytes.len() - limit * 2;
+    let head_end = floor_char_boundary(&text, limit);
+    let tail_start = ceil_char_boundary(&text, text.len().saturating_sub(limit)).max(head_end);
+    let omitted = tail_start.saturating_sub(head_end);
+    if omitted == 0 {
+        return text.into_owned();
+    }
+    let head = &text[..head_end];
+    let tail = &text[tail_start..];
     format!("{head}\n... [省略 {omitted} 字节，完整内容见 artifact] ...\n{tail}")
+}
+
+fn clamp_json_encoded_bytes(text: &str, max_encoded_bytes: usize) -> String {
+    if max_encoded_bytes == 0 || text.is_empty() {
+        return String::new();
+    }
+    if estimate_json_encoded_bytes(text.as_bytes()) <= max_encoded_bytes {
+        return text.to_string();
+    }
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let mut buf = [0u8; 4];
+        let encoded_len = estimate_json_encoded_bytes(ch.encode_utf8(&mut buf).as_bytes());
+        if used.saturating_add(encoded_len) > max_encoded_bytes {
+            break;
+        }
+        used += encoded_len;
+        end = idx + ch.len_utf8();
+    }
+    text[..end].to_string()
+}
+
+fn format_file_preview(
+    bytes: &[u8],
+    output_mode: &str,
+    max_lines: Option<usize>,
+    tail_lines: usize,
+    max_output_chars: Option<usize>,
+    edge_byte_limit: usize,
+) -> String {
+    if output_mode == "silent" || bytes.is_empty() || edge_byte_limit == 0 {
+        return String::new();
+    }
+    let max_preview_bytes = edge_byte_limit.saturating_mul(2);
+    let preview = match output_mode {
+        "tail" => {
+            let text = String::from_utf8_lossy(bytes);
+            let formatted = format_display_text(
+                &text,
+                "tail",
+                max_lines,
+                tail_lines,
+                max_output_chars,
+            );
+            truncate_tail_bytes_utf8(&formatted, max_preview_bytes)
+        }
+        "head" => {
+            let text = String::from_utf8_lossy(bytes);
+            let formatted = format_display_text(
+                &text,
+                "head",
+                max_lines,
+                tail_lines,
+                max_output_chars,
+            );
+            truncate_head_bytes_utf8(&formatted, max_preview_bytes)
+        }
+        _ => {
+            if max_lines.is_some() || max_output_chars.is_some() {
+                let text = String::from_utf8_lossy(bytes);
+                let formatted = format_display_text(
+                    &text,
+                    "full",
+                    max_lines,
+                    tail_lines,
+                    max_output_chars,
+                );
+                preview_head_tail(formatted.as_bytes(), edge_byte_limit)
+            } else {
+                preview_head_tail(bytes, edge_byte_limit)
+            }
+        }
+    };
+    clamp_json_encoded_bytes(&preview, max_preview_bytes)
 }
 
 fn estimate_json_encoded_bytes(bytes: &[u8]) -> usize {
@@ -326,48 +463,66 @@ pub fn deliver_output(
         .min(cfg.hard_response_bytes);
     let inline_byte_budget = hard_limit.saturating_sub(DEFAULT_METADATA_RESERVE_BYTES);
 
+    let is_silent = output_mode == "silent";
     let mut reasons = Vec::new();
     if interrupted {
         reasons.push("interrupted_preserve_partial".to_string());
     }
-    if combined_estimated_tokens > DEFAULT_INLINE_ESTIMATED_TOKEN_LIMIT {
-        reasons.push("estimated_tokens_exceeded".to_string());
-    }
-    if combined_lines > DEFAULT_INLINE_COMBINED_LINE_LIMIT {
-        reasons.push("combined_lines_exceeded".to_string());
-    }
-    if combined_raw_bytes > inline_byte_budget || combined_encoded_bytes > inline_byte_budget {
-        reasons.push("response_byte_limit_exceeded".to_string());
-    }
-    if let Some(ml) = max_lines {
-        if combined_lines > ml {
-            reasons.push("max_lines_truncated".to_string());
+    if !is_silent {
+        if combined_estimated_tokens > DEFAULT_INLINE_ESTIMATED_TOKEN_LIMIT {
+            reasons.push("estimated_tokens_exceeded".to_string());
         }
-    }
-    if let Some(mc) = max_output_chars {
-        let total_chars = String::from_utf8_lossy(stdout_bytes).chars().count()
-            + String::from_utf8_lossy(stderr_bytes).chars().count();
-        if total_chars > mc {
-            reasons.push("max_output_truncated".to_string());
+        if combined_lines > DEFAULT_INLINE_COMBINED_LINE_LIMIT {
+            reasons.push("combined_lines_exceeded".to_string());
+        }
+        if combined_raw_bytes > inline_byte_budget || combined_encoded_bytes > inline_byte_budget {
+            reasons.push("response_byte_limit_exceeded".to_string());
+        }
+        if let Some(ml) = max_lines {
+            if combined_lines > ml {
+                reasons.push("max_lines_truncated".to_string());
+            }
+        }
+        if let Some(mc) = max_output_chars {
+            let total_chars = String::from_utf8_lossy(stdout_bytes).chars().count()
+                + String::from_utf8_lossy(stderr_bytes).chars().count();
+            if total_chars > mc {
+                reasons.push("max_output_truncated".to_string());
+            }
         }
     }
 
     let need_artifact = match requested_mode {
         DeliveryMode::File | DeliveryMode::Manifest => true,
         DeliveryMode::Inline => {
-            interrupted
-                || combined_raw_bytes > inline_byte_budget
-                || combined_encoded_bytes > inline_byte_budget
-                || reasons.iter().any(|r| r == "max_lines_truncated" || r == "max_output_truncated")
+            if is_silent {
+                interrupted
+            } else {
+                interrupted
+                    || combined_raw_bytes > inline_byte_budget
+                    || combined_encoded_bytes > inline_byte_budget
+                    || reasons
+                        .iter()
+                        .any(|r| r == "max_lines_truncated" || r == "max_output_truncated")
+            }
         }
-        DeliveryMode::Auto => !reasons.is_empty(),
+        DeliveryMode::Auto => {
+            if is_silent {
+                interrupted
+            } else {
+                !reasons.is_empty()
+            }
+        }
     };
 
     let delivered_mode = match requested_mode {
         DeliveryMode::Manifest => DeliveryMode::Manifest,
         DeliveryMode::File => DeliveryMode::File,
         DeliveryMode::Inline => {
-            if combined_raw_bytes > inline_byte_budget || combined_encoded_bytes > inline_byte_budget {
+            if !is_silent
+                && (combined_raw_bytes > inline_byte_budget
+                    || combined_encoded_bytes > inline_byte_budget)
+            {
                 DeliveryMode::File
             } else {
                 DeliveryMode::Inline
@@ -398,28 +553,50 @@ pub fn deliver_output(
         None
     };
 
-    let (stdout_text, stderr_text) = match delivered_mode {
-        DeliveryMode::Manifest => (String::new(), String::new()),
-        DeliveryMode::File => (
-            preview_head_tail(stdout_bytes, 4096),
-            preview_head_tail(stderr_bytes, 2048),
-        ),
-        DeliveryMode::Inline | DeliveryMode::Auto => (
-            format_display_text(
-                &String::from_utf8_lossy(stdout_bytes),
-                output_mode,
-                max_lines,
-                tail_lines,
-                max_output_chars,
+    let (stdout_text, stderr_text) = if is_silent {
+        (String::new(), String::new())
+    } else {
+        match delivered_mode {
+            DeliveryMode::Manifest => (String::new(), String::new()),
+            DeliveryMode::File => {
+                let stdout_edge = (inline_byte_budget / 6).min(4096);
+                let stderr_edge = (inline_byte_budget / 12).min(2048);
+                (
+                    format_file_preview(
+                        stdout_bytes,
+                        output_mode,
+                        max_lines,
+                        tail_lines,
+                        max_output_chars,
+                        stdout_edge,
+                    ),
+                    format_file_preview(
+                        stderr_bytes,
+                        output_mode,
+                        max_lines,
+                        tail_lines,
+                        max_output_chars,
+                        stderr_edge,
+                    ),
+                )
+            }
+            DeliveryMode::Inline | DeliveryMode::Auto => (
+                format_display_text(
+                    &String::from_utf8_lossy(stdout_bytes),
+                    output_mode,
+                    max_lines,
+                    tail_lines,
+                    max_output_chars,
+                ),
+                format_display_text(
+                    &String::from_utf8_lossy(stderr_bytes),
+                    output_mode,
+                    max_lines,
+                    tail_lines,
+                    max_output_chars,
+                ),
             ),
-            format_display_text(
-                &String::from_utf8_lossy(stderr_bytes),
-                output_mode,
-                max_lines,
-                tail_lines,
-                max_output_chars,
-            ),
-        ),
+        }
     };
 
     DeliveredOutput {
@@ -661,4 +838,224 @@ pub fn make_temp_job_paths(cfg: &SandboxConfig, prefix: &str) -> (PathBuf, PathB
         uuid::Uuid::new_v4()
     );
     (root.join(&name), root.join(format!("{name}.control")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestArtifactEnv {
+        root: PathBuf,
+        cfg: SandboxConfig,
+    }
+
+    impl TestArtifactEnv {
+        fn new() -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("sandbox-output-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let mut cfg = SandboxConfig::from_env();
+            cfg.output_artifact_root = root.join("artifacts");
+            cfg.temp_dir = root.join("temp");
+            Self { root, cfg }
+        }
+    }
+
+    impl Drop for TestArtifactEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn silent_mode_auto_skips_artifact_and_emits_no_inline_body() {
+        let env = TestArtifactEnv::new();
+        let big_stdout = (1..=2500)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let delivered = deliver_output(
+            &env.cfg,
+            big_stdout.as_bytes(),
+            b"some stderr warning\n",
+            DeliveryMode::Auto,
+            false,
+            "silent",
+            Some(10),
+            20,
+            Some(100),
+            None,
+            None,
+        );
+        assert_eq!(delivered.mode, DeliveryMode::Inline);
+        assert!(delivered.artifact.is_none());
+        assert!(delivered.reasons.is_empty());
+        assert!(delivered.stdout_text.is_empty());
+        assert!(delivered.stderr_text.is_empty());
+        assert_eq!(delivered.stdout_stats.lines, 2500);
+        assert_eq!(delivered.stderr_stats.lines, 1);
+    }
+
+    #[test]
+    fn silent_mode_preserves_artifact_when_explicit_file_or_interrupted_without_preview() {
+        let env = TestArtifactEnv::new();
+        let payload = "secret line\n".repeat(100);
+
+        let explicit_file = deliver_output(
+            &env.cfg,
+            payload.as_bytes(),
+            b"err detail\n",
+            DeliveryMode::File,
+            false,
+            "silent",
+            None,
+            20,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(explicit_file.mode, DeliveryMode::File);
+        assert!(explicit_file.artifact.is_some());
+        assert!(explicit_file.stdout_text.is_empty());
+        assert!(explicit_file.stderr_text.is_empty());
+
+        let interrupted = deliver_output(
+            &env.cfg,
+            payload.as_bytes(),
+            b"err detail\n",
+            DeliveryMode::Auto,
+            true,
+            "silent",
+            None,
+            20,
+            None,
+            None,
+            Some("timeout"),
+        );
+        assert_eq!(interrupted.mode, DeliveryMode::File);
+        assert!(!interrupted.complete);
+        assert!(interrupted.artifact.is_some());
+        assert!(interrupted.stdout_text.is_empty());
+        assert!(interrupted.stderr_text.is_empty());
+        assert!(interrupted
+            .reasons
+            .iter()
+            .any(|r| r == "interrupted_preserve_partial"));
+    }
+
+    #[test]
+    fn file_delivery_respects_max_lines_and_tail_head_modes() {
+        let env = TestArtifactEnv::new();
+        let sixty_lines = (1..=60)
+            .map(|i| format!("row-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // maxLines: 50 with 60 lines triggers File artifact while still enforcing 50-line folding
+        let limited = deliver_output(
+            &env.cfg,
+            sixty_lines.as_bytes(),
+            b"",
+            DeliveryMode::Auto,
+            false,
+            "full",
+            Some(50),
+            20,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(limited.mode, DeliveryMode::File);
+        assert!(limited.artifact.is_some());
+        assert!(limited.stdout_text.contains("中间省略 10 行"));
+        assert!(limited.stdout_text.contains("row-01"));
+        assert!(limited.stdout_text.contains("row-60"));
+        assert!(!limited.stdout_text.contains("row-30"));
+
+        // outputMode: tail under File delivery shows the trailing tailLines instead of head+tail
+        let tailed = deliver_output(
+            &env.cfg,
+            sixty_lines.as_bytes(),
+            b"",
+            DeliveryMode::File,
+            false,
+            "tail",
+            None,
+            5,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(tailed.mode, DeliveryMode::File);
+        assert!(tailed.artifact.is_some());
+        assert!(tailed.stdout_text.contains("前 55 行已省略"));
+        assert!(tailed.stdout_text.contains("row-56"));
+        assert!(tailed.stdout_text.contains("row-60"));
+        assert!(!tailed.stdout_text.contains("row-01"));
+
+        // outputMode: head under File delivery shows the leading tailLines
+        let headed = deliver_output(
+            &env.cfg,
+            sixty_lines.as_bytes(),
+            b"",
+            DeliveryMode::File,
+            false,
+            "head",
+            None,
+            4,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(headed.mode, DeliveryMode::File);
+        assert!(headed.stdout_text.contains("后 56 行已省略"));
+        assert!(headed.stdout_text.contains("row-01"));
+        assert!(headed.stdout_text.contains("row-04"));
+        assert!(!headed.stdout_text.contains("row-60"));
+
+        // maxOutput under Auto->File delivery still enforces character cap on inline preview
+        let long_single_line = "a".repeat(500);
+        let char_capped = deliver_output(
+            &env.cfg,
+            long_single_line.as_bytes(),
+            b"",
+            DeliveryMode::Auto,
+            false,
+            "full",
+            None,
+            20,
+            Some(120),
+            None,
+            None,
+        );
+        assert_eq!(char_capped.mode, DeliveryMode::File);
+        assert!(char_capped.artifact.is_some());
+        assert!(char_capped.stdout_text.contains("省略 380 字符"));
+        assert!(char_capped.stdout_text.chars().count() < 200);
+    }
+
+    #[test]
+    fn preview_head_tail_slices_multibyte_utf8_on_char_boundaries() {
+        // 3-byte Chinese characters + 4-byte emoji; 4096 is not divisible by 3
+        let chinese = "中文测试样本".repeat(1200);
+        let preview = preview_head_tail(chinese.as_bytes(), 4096);
+        assert!(!preview.contains('\u{FFFD}'));
+        assert!(preview.contains("完整内容见 artifact"));
+        assert!(preview.starts_with("中文测试样本"));
+        assert!(preview.ends_with("中文测试样本"));
+
+        // 12 bytes lands mid-character inside a 4-byte emoji (10 + 2)
+        let emoji_stream = "🚀汉字".repeat(200);
+        let small = preview_head_tail(emoji_stream.as_bytes(), 12);
+        assert!(!small.contains('\u{FFFD}'));
+        assert!(small.contains("完整内容见 artifact"));
+
+        let tail_cut = truncate_tail_bytes_utf8(&chinese, 10);
+        assert!(!tail_cut.contains('\u{FFFD}'));
+        assert!(tail_cut.contains("完整内容见 artifact"));
+
+        let head_cut = truncate_head_bytes_utf8(&chinese, 10);
+        assert!(!head_cut.contains('\u{FFFD}'));
+        assert!(head_cut.contains("完整内容见 artifact"));
+    }
 }

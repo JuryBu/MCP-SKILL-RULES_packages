@@ -25,8 +25,15 @@ export function claimControl(previous: StoreRecord<ControlLease> | undefined, co
     const current = previous?.value;
     const active = current && !current.released && Date.parse(current.expiresAt) > now;
     const sameOwner = current?.principalId === client.principalId && current?.clientId === client.clientId;
-    if (active && !sameOwner && !takeover) throw new AgentFault('CONTROL_CONFLICT', '当前控制租约由另一个客户端持有',
-        { controlEpoch: current.controlEpoch, expiresAt: current.expiresAt });
+    if (active && !sameOwner && (!takeover || current.principalId !== client.principalId)) {
+        const remainingSeconds = Math.ceil((Date.parse(current.expiresAt) - now) / 1000);
+        const samePrincipal = current.principalId === client.principalId;
+        const hint = samePrincipal ? '可以让原窗口释放控制权，确认它不再操作后也可显式接管。' : '请联系原持有人释放控制权。';
+        throw new AgentFault('CONTROL_CONFLICT',
+            `另一个窗口正在控制${conversationId ? '这段对话' : '服务配置'}。若不再续期，约 ${remainingSeconds} 秒后可接手。${hint}`,
+            { controlEpoch: current.controlEpoch, expiresAt: current.expiresAt, remainingSeconds, canTakeover: samePrincipal,
+                ...(samePrincipal ? { holderClientId: current.clientId } : {}), hint });
+    }
     return { key: controlKey(conversationId), revision: (previous?.revision ?? 0) + 1,
         value: { scope: conversationId ? 'conversation' : 'server', conversationId,
             principalId: client.principalId, clientId: client.clientId,

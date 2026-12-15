@@ -1,10 +1,17 @@
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { AgentFault } from '../protocol.js';
 import { isWithin } from '../security/policy.js';
 import { helperEnvironment } from './native.js';
 import type { TrustedToolContext } from './types.js';
 
 const WINDOWS_PATHEXT = '.COM;.EXE;.BAT;.CMD';
+
+export function isBareWindowsCommand(application: unknown): boolean {
+    return process.platform === 'win32' && typeof application === 'string' && application === application.trim()
+        && /^[a-z0-9_][a-z0-9_-]{0,250}(?:\.exe)?$/i.test(application)
+        && !/^(?:con|prn|aux|nul|(?:com|lpt)[0-9])(?:\.exe)?$/i.test(application);
+}
 
 function normalizeSearchDirectory(value: string): string | undefined {
     const entry = value.trim().replace(/^"([^"]*)"$/, '$1');
@@ -41,4 +48,21 @@ export async function ordinaryCommandEnvironment(cwd: string, context: Pick<Trus
     }).join(';');
     environment.PATHEXT = WINDOWS_PATHEXT;
     return environment;
+}
+
+export async function prepareOrdinaryCommand(application: string, cwd: string, context: Pick<TrustedToolContext, 'roots' | 'protectedPaths'>):
+    Promise<{ application: string; environment: NodeJS.ProcessEnv }> {
+    const environment = await ordinaryCommandEnvironment(cwd, context);
+    if (!isBareWindowsCommand(application)) return { application, environment };
+    const filename = application.toLowerCase().endsWith('.exe') ? application : application + '.exe';
+    for (const directory of (environment.PATH ?? '').split(';')) {
+        if (!directory) continue;
+        const candidate = await canonicalPath(path.join(directory, filename));
+        if (!candidate || !isWithin(candidate, directory) || path.extname(candidate).toLowerCase() !== '.exe') continue;
+        try {
+            if ((await stat(candidate)).isFile()) return { application: candidate, environment };
+        } catch {}
+    }
+    throw new AgentFault('COMMAND_START_FAILED', '未在可信 PATH 找到可直接启动的 .exe，请检查安装位置或指定程序的完整绝对路径',
+        { application, startErrorType: 'application_not_found' });
 }

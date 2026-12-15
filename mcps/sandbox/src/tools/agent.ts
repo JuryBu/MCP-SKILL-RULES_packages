@@ -81,6 +81,9 @@ export async function handleAgentCall(input: unknown): Promise<RpcResult> {
     try {
         const call = AgentParamsSchema.parse(input);
         const params = validateAgentCallParams(call.action, call.params);
+        if (call.action === 'runs.observe' && params.view === undefined) {
+            params.view = 'tail';
+        }
         if (call.action === 'conversations.create' || call.action === 'runs.start' || call.action === 'runs.startInteractive') {
             if (params.callerHost !== undefined && params.callerHost !== call.callerHost) {
                 throw new AgentFault('INVALID_PARAMS', 'params.callerHost 与外层 callerHost 不一致，请保持同一调用方身份');
@@ -352,7 +355,7 @@ export function registerAgent(server: McpServer): void {
         + 'action为正式RPC方法，params按该方法schema填写，server.info返回实际已安装能力与异步终态事件配置，server.describeMethod可查任意方法参数与开箱示例。创建须选temporary/ttl/archive，ttl须给时长。'
         + '开箱默认与最佳实践：1) 压缩模型不手配时服务端也会自动降思考档防慢烧；如需独立更快/更省的压缩模型或单对话压缩窗口，可在conversations.create/update的options中设compressionModelSelection与contextPolicy.localContextWindowTokens，并用conversations.context查看生效参数与调优提示；'
         + '2) 服务端已配event-hooks.json时，MCP发起的runs.start/runs.startInteractive默认自动发射6态终态/等待事件sandbox.run.<state>（succeeded/failed/cancelled/paused/outcome_unknown/waiting），无需每次手开；关闭传onTerminalEvent:{enabled:false}，定向分组传onTerminalEvent:{enabled:true,topic:"sandbox.run.<自定义>"}；订阅communication_events(provider="local_event",source={topic_pattern:"sandbox.run.*"})时匹配条件直接写顶层callerHost与callerConversationId（切勿加payload.前缀）；'
-        + '3) 查结果或进度首选runs.observe(view="summary"或"tail")（自动合并碎progress并含run.metrics与run.compaction，稳控10KiB内不落盘），查近期对话首选conversations.export(format="markdown",lastRounds=5)（默认omit省略思考保持清爽、fold首尾折叠工具输出，需看思考传thoughtMode="fold"或"full"）。'
+        + '3) 查结果或进度首选runs.observe（MCP入口省略view时默认走view="tail"防超10KiB落盘，显式传view="full"保留完整回放；view="summary"或"tail"自动合并碎progress并含run.metrics与run.compaction），查近期对话首选conversations.export(format="markdown",lastRounds=5)（默认omit省略思考、fold首尾折叠工具输出，需看思考传thoughtMode="fold"或"full"）；conversations.create支持顶层title或options.title，conversations.update自动保留options.parameters/contextPolicy同级字段，执行期目录过期且开启discovery时自动按需单飞刷新。'
         + '调用models.get可查看模型完整能力、上下文窗口与maxOutputTokens上限（生图模型含imageGeneration多参考图上限、分辨率与宽高比）；传递多张本地参考图先调conversations.references.prepare(kind="file",source=本地路径)，再放进runs.start/startInteractive的input.references数组。'
         + '普通资料按当前账号权限读取，写入限批准根，危险动作交主调用方批准。内部子任务默认关闭，明确启用后最多一层，规则、模型、权限及预算由主调用方指定；内部模型禁止调用模型类MCP工具。'
         + '写命令保留稳定clientCommandId；临时新建省略时由共同客户端取得服务端命令号，显式旧号沿原号查询。控制租约由共同客户端取得，接管须显式takeover。'

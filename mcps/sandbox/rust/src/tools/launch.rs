@@ -435,7 +435,7 @@ impl LaunchManager {
                     self.status(id, owner, wait, lines).await
                 }
             }
-            None => self.start(args, owner).await,
+            None | Some(Action::Launch) => self.start(args, owner).await,
         }
     }
 
@@ -953,9 +953,11 @@ pub fn run_launch_worker_cli(args: &[String]) -> i32 {
     launch_worker::run_worker(args)
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Action {
+    #[serde(alias = "start")]
+    Launch,
     Status,
     Kill,
     List,
@@ -980,37 +982,33 @@ struct LaunchParams {
 }
 
 impl LaunchParams {
-    fn parse(args: Value) -> Result<Self, String> {
+    fn parse(mut args: Value) -> Result<Self, String> {
         let fields = args
-            .as_object()
+            .as_object_mut()
             .ok_or_else(|| "launch 参数必须为对象".to_owned())?;
-        for name in [
-            "command",
-            "cwd",
-            "logDir",
-            "action",
-            "taskId",
-            "tailLines",
-            "waitSeconds",
-            "ownerId",
-            "maxMemoryMB",
-            "memoryRequestMB",
-        ] {
-            if fields.get(name).is_some_and(Value::is_null) {
-                return Err(format!("{name} 不能为 null；使用默认值时省略这个参数"));
+        if let Some(Value::String(action)) = fields.get_mut("action") {
+            let normalized = action.trim().to_lowercase();
+            if normalized.is_empty() {
+                fields.remove("action");
+            } else {
+                *action = normalized;
             }
         }
         serde_json::from_value(args).map_err(|error| error.to_string())
     }
 
     fn validate(&self, cap: u64) -> Result<(), String> {
-        for (value, name, maximum) in [
-            (self.tail_lines, "tailLines", 200.0),
-            (self.wait_seconds, "waitSeconds", 300.0),
-        ] {
-            if value.is_some_and(|number| !(1.0..=maximum).contains(&number)) {
-                return Err(format!("{name} 需在 1–{maximum} 之间"));
-            }
+        if self
+            .tail_lines
+            .is_some_and(|number| !(1.0..=200.0).contains(&number))
+        {
+            return Err("tailLines 需在 1–200 之间".to_owned());
+        }
+        if self
+            .wait_seconds
+            .is_some_and(|number| !(0.0..=300.0).contains(&number))
+        {
+            return Err("waitSeconds 需在 0–300 之间".to_owned());
         }
         for (value, name) in [
             (self.max_memory_mb, "maxMemoryMB"),
@@ -1487,5 +1485,123 @@ fn launch_log_tail(path: &Path, lines: usize) -> String {
         format!("(日志尾部已限于 {MAX_TAIL} bytes)\n{output}")
     } else {
         output
+    }
+}
+
+#[cfg(test)]
+mod param_compat_tests {
+    use super::*;
+
+    #[test]
+    fn null_optional_fields_are_treated_as_omitted() {
+        let parsed = LaunchParams::parse(json!({
+            "command": "echo hi",
+            "cwd": null,
+            "logDir": null,
+            "action": null,
+            "taskId": null,
+            "tailLines": null,
+            "waitSeconds": null,
+            "ownerId": null,
+            "maxMemoryMB": null,
+            "memoryRequestMB": null,
+        }))
+        .expect("null optional fields should parse as omitted");
+        assert_eq!(parsed.command.as_deref(), Some("echo hi"));
+        assert!(parsed.cwd.is_none());
+        assert!(parsed.log_dir.is_none());
+        assert!(parsed.action.is_none());
+        assert!(parsed.task_id.is_none());
+        assert!(parsed.tail_lines.is_none());
+        assert!(parsed.wait_seconds.is_none());
+        assert!(parsed.owner_id.is_none());
+        assert!(parsed.max_memory_mb.is_none());
+        assert!(parsed.memory_request_mb.is_none());
+        assert!(parsed.validate(4096).is_ok());
+    }
+
+    #[test]
+    fn wait_seconds_zero_is_allowed_while_out_of_range_rejected() {
+        let ok = LaunchParams::parse(json!({
+            "action": "status",
+            "taskId": "task-1",
+            "waitSeconds": 0,
+        }))
+        .expect("waitSeconds=0 should parse");
+        assert_eq!(ok.wait_seconds, Some(0.0));
+        assert!(ok.validate(4096).is_ok());
+
+        let neg = LaunchParams::parse(json!({
+            "action": "status",
+            "taskId": "task-1",
+            "waitSeconds": -1,
+        }))
+        .unwrap();
+        assert!(neg.validate(4096).is_err());
+
+        let too_big = LaunchParams::parse(json!({
+            "action": "status",
+            "taskId": "task-1",
+            "waitSeconds": 301,
+        }))
+        .unwrap();
+        assert!(too_big.validate(4096).is_err());
+
+        let bad_tail = LaunchParams::parse(json!({
+            "action": "status",
+            "taskId": "task-1",
+            "tailLines": 0,
+        }))
+        .unwrap();
+        assert!(bad_tail.validate(4096).is_err());
+    }
+
+    #[test]
+    fn action_start_and_launch_aliases_preserve_existing_actions() {
+        let start = LaunchParams::parse(json!({
+            "action": "start",
+            "command": "echo hi",
+        }))
+        .expect("action=start alias should parse");
+        assert_eq!(start.action, Some(Action::Launch));
+
+        let launch = LaunchParams::parse(json!({
+            "action": "launch",
+            "command": "echo hi",
+        }))
+        .expect("action=launch should parse");
+        assert_eq!(launch.action, Some(Action::Launch));
+
+        let upper_start = LaunchParams::parse(json!({
+            "action": " START ",
+            "command": "echo hi",
+        }))
+        .expect("case-insensitive start alias should parse");
+        assert_eq!(upper_start.action, Some(Action::Launch));
+
+        let blank_action = LaunchParams::parse(json!({
+            "action": "   ",
+            "command": "echo hi",
+        }))
+        .expect("blank action string should be treated as omitted");
+        assert!(blank_action.action.is_none());
+
+        assert_eq!(
+            LaunchParams::parse(json!({"action": "status"})).unwrap().action,
+            Some(Action::Status)
+        );
+        assert_eq!(
+            LaunchParams::parse(json!({"action": "kill"})).unwrap().action,
+            Some(Action::Kill)
+        );
+        assert_eq!(
+            LaunchParams::parse(json!({"action": "list"})).unwrap().action,
+            Some(Action::List)
+        );
+        assert_eq!(
+            LaunchParams::parse(json!({"action": "clean"})).unwrap().action,
+            Some(Action::Clean)
+        );
+        assert!(LaunchParams::parse(json!({"action": "stop"})).is_err());
     }
 }

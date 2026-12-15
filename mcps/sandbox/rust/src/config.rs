@@ -11,6 +11,9 @@ pub const DEFAULT_HARD_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_INLINE_ESTIMATED_TOKEN_LIMIT: u64 = 100_000;
 pub const DEFAULT_INLINE_COMBINED_LINE_LIMIT: usize = 2_000;
 pub const DEFAULT_METADATA_RESERVE_BYTES: usize = 16 * 1024;
+pub const DEFAULT_COLD_WORKER_STARTUP_TIMEOUT_MS: u64 = 20_000;
+pub const MIN_COLD_WORKER_STARTUP_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_COLD_WORKER_STARTUP_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
@@ -27,6 +30,7 @@ pub struct SandboxConfig {
     pub output_artifact_ttl_ms: u64,
     pub hard_response_bytes: usize,
     pub cold_worker_idle_secs: u64,
+    pub cold_worker_startup_timeout_ms: u64,
     pub cold_worker_node_cmd: String,
     pub cold_worker_entry: PathBuf,
     #[allow(dead_code)]
@@ -79,6 +83,13 @@ impl SandboxConfig {
 
         let cold_worker_idle_secs = read_env_u64("SANDBOX_COLD_WORKER_IDLE_SECS", 180, 15, 3600);
 
+        let cold_worker_startup_timeout_ms = read_env_u64(
+            "SANDBOX_COLD_WORKER_STARTUP_TIMEOUT_MS",
+            DEFAULT_COLD_WORKER_STARTUP_TIMEOUT_MS,
+            MIN_COLD_WORKER_STARTUP_TIMEOUT_MS,
+            MAX_COLD_WORKER_STARTUP_TIMEOUT_MS,
+        );
+
         let cold_worker_node_cmd = std::env::var("SANDBOX_COLD_NODE_CMD")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -110,6 +121,7 @@ impl SandboxConfig {
             output_artifact_ttl_ms,
             hard_response_bytes,
             cold_worker_idle_secs,
+            cold_worker_startup_timeout_ms,
             cold_worker_node_cmd,
             cold_worker_entry,
             enable_duplicate_retirement,
@@ -189,4 +201,94 @@ fn resolve_cold_worker_entry(sandbox_root: &PathBuf) -> PathBuf {
         }
     }
     sandbox_root.join("dist").join("cold-worker-entry.js")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var_os(key);
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn cold_worker_startup_timeout_reads_env_and_clamps() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const KEY: &str = "SANDBOX_COLD_WORKER_STARTUP_TIMEOUT_MS";
+
+        {
+            let _g = EnvVarGuard::set(KEY, None);
+            assert_eq!(
+                SandboxConfig::from_env().cold_worker_startup_timeout_ms,
+                DEFAULT_COLD_WORKER_STARTUP_TIMEOUT_MS
+            );
+        }
+        {
+            let _g = EnvVarGuard::set(KEY, Some("1000"));
+            assert_eq!(
+                SandboxConfig::from_env().cold_worker_startup_timeout_ms,
+                MIN_COLD_WORKER_STARTUP_TIMEOUT_MS
+            );
+        }
+        {
+            let _g = EnvVarGuard::set(KEY, Some("0"));
+            assert_eq!(
+                SandboxConfig::from_env().cold_worker_startup_timeout_ms,
+                MIN_COLD_WORKER_STARTUP_TIMEOUT_MS
+            );
+        }
+        {
+            let _g = EnvVarGuard::set(KEY, Some("120000"));
+            assert_eq!(
+                SandboxConfig::from_env().cold_worker_startup_timeout_ms,
+                MAX_COLD_WORKER_STARTUP_TIMEOUT_MS
+            );
+        }
+        {
+            let _g = EnvVarGuard::set(KEY, Some(" 32500 "));
+            assert_eq!(
+                SandboxConfig::from_env().cold_worker_startup_timeout_ms,
+                32_500
+            );
+        }
+        {
+            let _g = EnvVarGuard::set(KEY, Some("not-a-number"));
+            assert_eq!(
+                SandboxConfig::from_env().cold_worker_startup_timeout_ms,
+                DEFAULT_COLD_WORKER_STARTUP_TIMEOUT_MS
+            );
+        }
+        {
+            let _g = EnvVarGuard::set(KEY, Some(""));
+            assert_eq!(
+                SandboxConfig::from_env().cold_worker_startup_timeout_ms,
+                DEFAULT_COLD_WORKER_STARTUP_TIMEOUT_MS
+            );
+        }
+    }
 }

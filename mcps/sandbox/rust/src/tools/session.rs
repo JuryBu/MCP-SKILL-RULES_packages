@@ -38,7 +38,7 @@ const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
 const MIN_EXEC_TIMEOUT_MS: u64 = 100;
 const MAX_EXEC_TIMEOUT_MS: u64 = 3_600_000;
 const MAX_STREAM_BUFFER_BYTES: usize = 16 * 1024 * 1024;
-const JOB_READY_TIMEOUT_MS: u64 = 3_000;
+const JOB_READY_TIMEOUT_MS: u64 = 10_000;
 const TERMINATE_GRACE_MS: u64 = 4_800;
 
 const PYTHON_REPL_RUNNER: &str = r#"import sys, base64, traceback
@@ -1003,28 +1003,12 @@ impl SessionManager {
             None,
             Some((interp_exe.as_str(), &interp_args)),
         );
-        let mut cmd = Command::new(&current_exe);
-        cmd.args(&jr_args)
-            .current_dir(&cwd_path)
-            .env("PYTHONIOENCODING", "utf-8")
-            .env_remove("PYTHONUTF8")
-            .env("CUDA_VISIBLE_DEVICES", "-1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(dir) = extra_bin_dir.as_deref() {
-            let cur_path = std::env::var("PATH").unwrap_or_default();
-            let new_path = format!(
-                "{};{};{}",
-                dir.display(),
-                dir.join("Scripts").display(),
-                cur_path
-            );
-            cmd.env("PATH", new_path);
-        }
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
+        let mut cmd = build_session_job_command(
+            &current_exe,
+            &jr_args,
+            &cwd_path,
+            extra_bin_dir.as_deref(),
+        );
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -1404,7 +1388,12 @@ impl SessionManager {
                 format!("会话 {session_id} 已死亡（进程已退出）"),
                 false,
                 Some("请重新创建会话"),
-                Some(json!({ "sessionId": session_id, "killed": true, "killReason": "crash" })),
+                Some(json!({
+                    "sessionId": session_id,
+                    "sessionAlive": false,
+                    "killed": true,
+                    "killReason": "crash",
+                })),
             );
         }
 
@@ -1453,7 +1442,12 @@ impl SessionManager {
                     format!("向会话 {session_id} 写入代码失败: {e}"),
                     false,
                     Some("会话进程已异常退出，请重新创建会话"),
-                    Some(json!({ "sessionId": session_id, "killed": true, "killReason": "crash" })),
+                    Some(json!({
+                        "sessionId": session_id,
+                        "sessionAlive": false,
+                        "killed": true,
+                        "killReason": "crash",
+                    })),
                 );
             }
         }
@@ -1601,7 +1595,6 @@ impl SessionManager {
         };
 
         let elapsed_ms = started_at.elapsed().as_millis() as u64;
-        let elapsed_str = format_elapsed(elapsed_ms);
 
         match outcome {
             ExecOutcome::Completed {
@@ -1609,6 +1602,7 @@ impl SessionManager {
                 stderr_bytes,
                 exit_code,
             } => {
+                let elapsed_str = format_elapsed(elapsed_ms);
                 let delivered = deliver_output(
                     &self.config,
                     &stdout_bytes,
@@ -1648,6 +1642,7 @@ impl SessionManager {
                 let mut sc = json!({
                     "ok": exit_code == 0,
                     "sessionId": session.id,
+                    "sessionAlive": true,
                     "language": session.language,
                     "exitCode": exit_code,
                     "killed": false,
@@ -1687,57 +1682,15 @@ impl SessionManager {
                     None,
                     Some(reason),
                 );
-                let error_type = match reason {
-                    "timeout" => Some("execution_timeout"),
-                    "memory" => Some("memory_limit_exceeded"),
-                    "cancelled" => Some("cancelled"),
-                    "closed" => Some("session_closed"),
-                    _ => Some("session_crashed"),
-                };
-                let headline = match reason {
-                    "timeout" => format!(
-                        "💀 execution_timeout（单次执行超过 {}ms，已终止会话进程树） | {elapsed_str}",
-                        timeout_ms
-                    ),
-                    "memory" => format!(
-                        "💀 memory_limit_exceeded（触发进程树硬内存上限 {}MB） | {elapsed_str}",
-                        session.max_memory_mb
-                    ),
-                    "cancelled" => format!("⏹️ 执行已取消并终止会话进程树 | {elapsed_str}"),
-                    "closed" => format!("🛑 会话在执行期间被关闭 | {elapsed_str}"),
-                    _ => format!("💀 会话进程意外退出 (crash) | {elapsed_str}"),
-                };
-                let mut parts = vec![headline];
-                if !delivered.stdout_text.is_empty() {
-                    parts.push(String::new());
-                    parts.push(delivered.stdout_text.clone());
-                }
-                if !delivered.stderr_text.is_empty() {
-                    parts.push(String::new());
-                    parts.push(format!("⚠️ {}", delivered.stderr_text));
-                }
-                append_artifact_summary(&mut parts, &delivered);
-
-                ToolCallOutput::ok(
-                    parts.join("\n"),
-                    Some(json!({
-                        "ok": false,
-                        "error": {
-                            "code": error_type.unwrap_or("session_killed"),
-                            "message": format!("会话执行中断 ({reason})"),
-                            "retryable": reason == "timeout",
-                        },
-                        "errorType": error_type,
-                        "sessionId": session.id,
-                        "language": session.language,
-                        "commandStarted": true,
-                        "totalMs": elapsed_ms,
-                        "cancelled": reason == "cancelled",
-                        "killed": true,
-                        "killReason": reason,
-                        "peakMemoryMB": peak_memory_mb.map(|m| (m * 10.0).round() / 10.0),
-                        "artifact": delivered.artifact,
-                    })),
+                render_killed_exec_output(
+                    &session.id,
+                    &session.language,
+                    session.max_memory_mb,
+                    timeout_ms,
+                    elapsed_ms,
+                    reason,
+                    peak_memory_mb,
+                    &delivered,
                 )
             }
         }
@@ -2232,5 +2185,222 @@ pub fn format_elapsed(ms: u64) -> String {
         format!("{}m{}s", ms / 60_000, (ms % 60_000) / 1000)
     } else {
         format!("{}h{}m", ms / 3_600_000, (ms % 3_600_000) / 60_000)
+    }
+}
+
+fn build_session_job_command(
+    current_exe: &Path,
+    jr_args: &[String],
+    cwd_path: &Path,
+    extra_bin_dir: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new(current_exe);
+    cmd.args(jr_args)
+        .current_dir(cwd_path)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env_remove("PYTHONUTF8")
+        .env("CUDA_VISIBLE_DEVICES", "-1")
+        .env("SANDBOX_EPHEMERAL_JOB", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = extra_bin_dir {
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!(
+            "{};{};{}",
+            dir.display(),
+            dir.join("Scripts").display(),
+            cur_path
+        );
+        cmd.env("PATH", new_path);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_killed_exec_output(
+    session_id: &str,
+    language: &str,
+    max_memory_mb: u64,
+    timeout_ms: u64,
+    elapsed_ms: u64,
+    reason: &'static str,
+    peak_memory_mb: Option<f64>,
+    delivered: &crate::output::DeliveredOutput,
+) -> ToolCallOutput {
+    let elapsed_str = format_elapsed(elapsed_ms);
+    let error_type = match reason {
+        "timeout" => Some("execution_timeout"),
+        "memory" => Some("memory_limit_exceeded"),
+        "cancelled" => Some("cancelled"),
+        "closed" => Some("session_closed"),
+        _ => Some("session_crashed"),
+    };
+    let (headline, error_message) = match reason {
+        "timeout" => (
+            format!(
+                "💀 execution_timeout（单次执行超过 {}ms；持久会话已因超时被终止清理，原内存变量已释放，请重新 create 会话后再试） | {elapsed_str}",
+                timeout_ms
+            ),
+            "持久会话已因超时被终止清理，原内存变量已释放，请重新 create 会话后再试".to_string(),
+        ),
+        "memory" => (
+            format!(
+                "💀 memory_limit_exceeded（触发进程树硬内存上限 {}MB；持久会话已终止清理，原内存变量已释放，请重新 create 会话后再试） | {elapsed_str}",
+                max_memory_mb
+            ),
+            "持久会话已因内存超限被终止清理，原内存变量已释放，请重新 create 会话后再试".to_string(),
+        ),
+        "cancelled" => (
+            format!(
+                "⏹️ 执行已取消；持久会话已终止清理，原内存变量已释放，请重新 create 会话后再试 | {elapsed_str}"
+            ),
+            "持久会话已因取消被终止清理，原内存变量已释放，请重新 create 会话后再试".to_string(),
+        ),
+        "closed" => (
+            format!("🛑 会话在执行期间被关闭，原内存变量已释放 | {elapsed_str}"),
+            "会话在执行期间已关闭，原内存变量已释放".to_string(),
+        ),
+        _ => (
+            format!(
+                "💀 会话进程意外退出 (crash)；持久会话已终止清理，原内存变量已释放，请重新 create 会话后再试 | {elapsed_str}"
+            ),
+            "会话进程意外退出并已终止清理，原内存变量已释放，请重新 create 会话后再试".to_string(),
+        ),
+    };
+    let mut parts = vec![headline];
+    if !delivered.stdout_text.is_empty() {
+        parts.push(String::new());
+        parts.push(delivered.stdout_text.clone());
+    }
+    if !delivered.stderr_text.is_empty() {
+        parts.push(String::new());
+        parts.push(format!("⚠️ {}", delivered.stderr_text));
+    }
+    append_artifact_summary(&mut parts, delivered);
+
+    ToolCallOutput::ok(
+        parts.join("\n"),
+        Some(json!({
+            "ok": false,
+            "error": {
+                "code": error_type.unwrap_or("session_killed"),
+                "message": error_message,
+                "retryable": false,
+            },
+            "errorType": error_type,
+            "sessionId": session_id,
+            "sessionAlive": false,
+            "language": language,
+            "commandStarted": true,
+            "totalMs": elapsed_ms,
+            "cancelled": reason == "cancelled",
+            "killed": true,
+            "killReason": reason,
+            "peakMemoryMB": peak_memory_mb.map(|m| (m * 10.0).round() / 10.0),
+            "artifact": delivered.artifact,
+        })),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::{ChannelStats, DeliveredOutput};
+    use std::ffi::OsStr;
+
+    fn empty_delivered() -> DeliveredOutput {
+        let zero = ChannelStats {
+            raw_bytes: 0,
+            lines: 0,
+            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+            estimated_tokens: 0,
+        };
+        DeliveredOutput {
+            requested_mode: DeliveryMode::Auto,
+            mode: DeliveryMode::File,
+            complete: false,
+            stdout_text: String::new(),
+            stderr_text: String::new(),
+            stdout_stats: zero.clone(),
+            stderr_stats: zero,
+            combined_raw_bytes: 0,
+            combined_lines: 0,
+            combined_estimated_tokens: 0,
+            artifact: None,
+            reasons: vec!["interrupted_preserve_partial".to_string()],
+        }
+    }
+
+    #[test]
+    fn job_ready_timeout_is_relaxed_to_ten_seconds() {
+        assert_eq!(JOB_READY_TIMEOUT_MS, 10_000);
+    }
+
+    #[test]
+    fn timeout_killed_session_reports_not_retryable_and_not_alive() {
+        let delivered = empty_delivered();
+        let out = render_killed_exec_output(
+            "sess-1",
+            "python",
+            256,
+            5_000,
+            5_012,
+            "timeout",
+            Some(32.4),
+            &delivered,
+        );
+        let sc = out.structured.expect("structured output required");
+        assert_eq!(sc["ok"], json!(false));
+        assert_eq!(sc["error"]["code"], json!("execution_timeout"));
+        assert_eq!(sc["error"]["retryable"], json!(false));
+        assert_eq!(sc["sessionAlive"], json!(false));
+        assert_eq!(sc["killed"], json!(true));
+        assert_eq!(sc["killReason"], json!("timeout"));
+        assert!(out
+            .text
+            .contains("持久会话已因超时被终止清理，原内存变量已释放，请重新 create 会话后再试"));
+        assert_eq!(
+            sc["error"]["message"],
+            json!("持久会话已因超时被终止清理，原内存变量已释放，请重新 create 会话后再试")
+        );
+    }
+
+    #[test]
+    fn killed_session_all_reasons_mark_non_retryable_and_dead() {
+        let delivered = empty_delivered();
+        for reason in ["timeout", "memory", "cancelled", "closed", "crash"] {
+            let out = render_killed_exec_output(
+                "sess-2",
+                "node",
+                256,
+                1_000,
+                1_005,
+                reason,
+                None,
+                &delivered,
+            );
+            let sc = out.structured.expect("structured output required");
+            assert_eq!(sc["error"]["retryable"], json!(false), "reason={reason}");
+            assert_eq!(sc["sessionAlive"], json!(false), "reason={reason}");
+            assert_eq!(sc["killed"], json!(true), "reason={reason}");
+        }
+    }
+
+    #[test]
+    fn session_job_command_injects_ephemeral_job_marker() {
+        let cmd = build_session_job_command(
+            Path::new("sandbox-mcp.exe"),
+            &["--job-runner".to_string()],
+            Path::new("."),
+            None,
+        );
+        let has_marker = cmd.as_std().get_envs().any(|(k, v)| {
+            k == OsStr::new("SANDBOX_EPHEMERAL_JOB") && v == Some(OsStr::new("1"))
+        });
+        assert!(has_marker, "session command must inject SANDBOX_EPHEMERAL_JOB=1");
     }
 }

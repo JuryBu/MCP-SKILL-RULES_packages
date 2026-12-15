@@ -14,7 +14,7 @@ export const conversationId = 'fixture-conversation';
 
 export const makeNode = ordinal => sealSummaryNode({ kind: 'batch', nodeId: `archive-summary-${ordinal}`, firstSeq: ordinal * 2 - 1,
     lastSeq: ordinal * 2, roundIds: [`round-${ordinal}`], sourceSpans: [], chunkIds: [], parentBatchIds: [],
-    modelFingerprint: 'archive-local-fixture', anchors: [], unresolved: [], body: `旧摘要完整正文_${ordinal}，中文与🍁来源必须保留。`.repeat(90),
+    modelFingerprint: 'archive-local-fixture', anchors: [], unresolved: [], body: `旧摘要完整正文_${ordinal}，中文与🍁来源必须保留。`.repeat(ordinal === 2 ? 160 : 90),
     skeleton: `摘要骨架_${ordinal}`, title: `旧摘要_${ordinal}` });
 
 export async function seeded(store = new MemoryStore(), policy = {}) {

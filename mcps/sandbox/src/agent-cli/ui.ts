@@ -1822,7 +1822,13 @@ export class InteractiveCli {
                 this.pendingCommands.delete(key);
                 if (pending.method === 'profiles.put' || pending.method === 'profiles.importSecret') execution.result = await refreshSavedProfileCatalog(this.client, execution.result);
             } else {
-                if (snapshot && ['conversation update', 'model set'].includes(command.spec.name) && parsed.options.revision === undefined) parsed.options.revision = Number(snapshot.revision);
+                const hasParamsExpectedRevision = typeof parsed.options.params === 'string'
+                    && Object.hasOwn(parseJsonObject(parsed.options.params, '--params'), 'expectedRevision');
+                if (snapshot && ['conversation update', 'model set'].includes(command.spec.name)
+                    && parsed.options.revision === undefined && parsed.options['expected-revision'] === undefined
+                    && !hasParamsExpectedRevision) {
+                    parsed.options.revision = Number(snapshot.revision);
+                }
                 execution = await executeCommand(command, { client: this.client, cwd: this.streams.cwd ?? process.cwd(), conversationId: snapshot ? String(snapshot.conversationId) : undefined, interactive: true,
                     readInput: () => { if (parsed.options.stdin) throw usage('交互前台使用草稿或输入文件'); return readCommandInput(parsed, this.streams.stdin); } });
             }
@@ -1843,7 +1849,7 @@ export class InteractiveCli {
             const data = valueObject(execution.result.data);
             if (execution.result.ok && command.spec.name === 'attach') await this.openConversation(String(command.positionals[0] ?? parsed.options.conversation), parsed.options.observe === true, rawDetails);
             else if (execution.result.ok && command.spec.name === 'conversation create' && typeof data.conversationId === 'string') await this.openConversation(data.conversationId, this.initial.options.observe === true, rawDetails);
-            else if (execution.result.ok && command.spec.name === 'runs start') { this.run = data; this.outputText = ''; this.updateState(); }
+            else if (execution.result.ok && (command.spec.name === 'runs start' || command.spec.name === 'runs start-interactive')) { this.run = data; this.outputText = ''; this.updateState(); }
             return execution;
         } catch (error) { this.showError(clientFailure(error)); }
         finally { this.busy = false; this.scheduleRender(); }
@@ -2006,12 +2012,43 @@ export class InteractiveCli {
     private async cancelRun(interrupt = false): Promise<void> {
         if (!this.run || !this.conversation || terminalRun(this.run)) { this.log('当前没有活动执行'); return; }
         const conversationId = String(this.conversation.conversationId);
-        const runId = String(this.run.runId);
+        const seenRunId = String(this.run.runId);
+        const seenRunEpoch = typeof this.run.runEpoch === 'number' && Number.isSafeInteger(this.run.runEpoch) && this.run.runEpoch >= 1
+            ? this.run.runEpoch : undefined;
         const viewEpoch = this.viewEpoch;
-        const fresh = await this.client.request<Record<string, unknown>>('runs.get', { conversationId, runId });
+        if (seenRunEpoch === undefined) {
+            this.log('STALE_RUN_EPOCH：前台尚未确认当前执行代次，请先核对最新状态后再取消或中断');
+            this.updateState();
+            return;
+        }
+        if (interrupt && this.run.phase === 'executing_tools') {
+            this.log('E_TOOL_ACTIVE：工具仍在执行，请使用/cancel取消整次执行');
+            return;
+        }
+        const fresh = await this.client.request<Record<string, unknown>>('runs.get', { conversationId, runId: seenRunId });
+        if (viewEpoch !== this.viewEpoch || String(this.conversation?.conversationId ?? '') !== conversationId) {
+            this.log(`当前显示会话已切换，已停止对原会话 ${conversationId} 发送取消/中断`);
+            return;
+        }
         if (!fresh.ok || !fresh.data) { this.showError(fresh); return; }
-        if (interrupt && fresh.data.phase === 'executing_tools') { this.log('E_TOOL_ACTIVE：工具仍在执行，请使用/cancel取消整次执行'); return; }
-        const result = await this.client.request(interrupt ? 'runs.interrupt' : 'runs.cancel', { conversationId, runId: fresh.data.runId, expectedRunEpoch: fresh.data.runEpoch, reason: '人工前台请求' });
+        if (String(fresh.data.runId ?? '') !== seenRunId || fresh.data.runEpoch !== seenRunEpoch) {
+            this.run = fresh.data;
+            this.log(`STALE_RUN_EPOCH：当前执行已变更为第 ${String(fresh.data.runEpoch ?? '未知')} 代（原显示第 ${seenRunEpoch} 代），已停止自动提交，请确认最新状态后再操作`);
+            this.updateState();
+            return;
+        }
+        if (interrupt && fresh.data.phase === 'executing_tools') {
+            this.run = fresh.data;
+            this.log('E_TOOL_ACTIVE：工具仍在执行，请使用/cancel取消整次执行');
+            this.updateState();
+            return;
+        }
+        const result = await this.client.request(interrupt ? 'runs.interrupt' : 'runs.cancel', {
+            conversationId,
+            runId: seenRunId,
+            expectedRunEpoch: seenRunEpoch,
+            reason: '人工前台请求',
+        });
         if (viewEpoch !== this.viewEpoch) {
             this.log(`原会话${conversationId}取消回执：${result.ok ? '已确认' : result.error?.code}`);
             if (this.client.getControlLease('conversation', conversationId)) await this.client.releaseControl('conversation', conversationId);
@@ -2378,7 +2415,10 @@ export class InteractiveCli {
         this.switching = true; this.busy = true;
         try {
             if (!this.observing && this.run && !terminalRun(this.run) && (stopRun || action === 'close')) {
-                const stopped = await cancelExecution(this.client, conversationId, String(this.run.runId));
+                const seenRunId = String(this.run.runId);
+                const seenRunEpoch = typeof this.run.runEpoch === 'number' && Number.isSafeInteger(this.run.runEpoch) && this.run.runEpoch >= 1
+                    ? this.run.runEpoch : undefined;
+                const stopped = await cancelExecution(this.client, conversationId, seenRunId, 30_000, { expectedRunEpoch: seenRunEpoch });
                 if (!stopped.ok) { this.showError(stopped); return false; }
                 const run = valueObject(stopped.data);
                 if (!terminalRun(run) || !['released', 'not_needed'].includes(String(run.cleanupState))) { this.log('当前回复或资源收尾仍待确认，原对话继续保留'); return false; }

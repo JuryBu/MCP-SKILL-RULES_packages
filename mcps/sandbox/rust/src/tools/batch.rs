@@ -69,8 +69,10 @@ impl LocalMemoryBudget {
             if cancelled.load(Ordering::Acquire) {
                 return None;
             }
-            // 先注册通知再检查条件，避免丢失释放信号
+            // 先注册并 enable 通知再检查条件，避免 notify_waiters 丢失唤醒导致永久挂起
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut used = self.used_mb.lock();
                 if used.saturating_add(amount_mb) <= self.limit_mb {
@@ -84,7 +86,7 @@ impl LocalMemoryBudget {
             tokio::select! {
                 biased;
                 _ = wait_for_atomic_true(cancelled) => return None,
-                _ = notified => {}
+                _ = notified.as_mut() => {}
             }
         }
     }
@@ -100,6 +102,24 @@ enum PreparedTask {
         index: usize,
         outcome: ExecOutcome,
     },
+}
+
+/// 按实际并发度（而非总任务数）均分默认单任务内存硬上限，避免大批串行/低并发任务被误压到 64MB。
+fn compute_per_task_mem_default(
+    max_total_memory_mb: u64,
+    parallel: bool,
+    effective_max_parallel: usize,
+    process_tree_max_memory_mb: u64,
+) -> u64 {
+    let concurrency = if parallel {
+        effective_max_parallel.max(1)
+    } else {
+        1
+    };
+    let upper = process_tree_max_memory_mb.max(MIN_PROCESS_TREE_MEMORY_MB);
+    (max_total_memory_mb / concurrency as u64)
+        .clamp(64, 256)
+        .clamp(MIN_PROCESS_TREE_MEMORY_MB, upper)
 }
 
 /// `sandbox_batch` 工具统一入口。
@@ -211,9 +231,12 @@ pub async fn handle(
     };
 
     let task_count = tasks_raw.len();
-    let per_task_mem_default = (max_total_memory_mb / task_count as u64)
-        .clamp(64, 256)
-        .clamp(MIN_PROCESS_TREE_MEMORY_MB, ctx.config.process_tree_max_memory_mb);
+    let per_task_mem_default = compute_per_task_mem_default(
+        max_total_memory_mb,
+        parallel,
+        effective_max_parallel,
+        ctx.config.process_tree_max_memory_mb,
+    );
 
     // 按任务数平分共享响应字节预算（扣除顶层元数据与安全裕量，并补偿 deliver_output 内部减去的 DEFAULT_METADATA_RESERVE_BYTES）
     let shared_inline_pool = ctx
@@ -519,4 +542,44 @@ pub async fn handle(
         media.extend_task(result.media, index);
     }
     ToolCallOutput::ok(parts.join("\n").trim_end().to_string(), Some(sc)).with_media(media)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SandboxConfig;
+
+    #[test]
+    fn serial_twelve_tasks_keep_256mb_default_memory() {
+        let per_task = compute_per_task_mem_default(DEFAULT_MAX_TOTAL_MEMORY_MB, false, 1, 4096);
+        assert_eq!(per_task, 256);
+
+        let mut cfg = SandboxConfig::from_env();
+        cfg.process_tree_max_memory_mb = 4096;
+        let params = exec::parse_exec_params(
+            &json!({ "command": "echo ok" }),
+            &cfg,
+            Some(per_task),
+        )
+        .expect("batch child params should parse");
+        assert_eq!(params.max_memory_mb, 256);
+    }
+
+    #[test]
+    fn parallel_three_concurrency_at_768mb_keeps_256mb_default_memory() {
+        let per_task = compute_per_task_mem_default(768, true, 3, 4096);
+        assert_eq!(per_task, 256);
+    }
+
+    #[test]
+    fn high_concurrency_and_low_cap_respect_clamp_bounds() {
+        // 8 并发共享 768MB -> 每任务默认 96MB
+        assert_eq!(compute_per_task_mem_default(768, true, 8, 4096), 96);
+        // 8 并发共享 256MB -> 均分 32MB，受下限 64MB 保护
+        assert_eq!(compute_per_task_mem_default(256, true, 8, 4096), 64);
+        // 服务端硬上限低于 256MB 时受服务端硬上限约束
+        assert_eq!(compute_per_task_mem_default(768, true, 3, 128), 128);
+        // 即使 parallel=true 且传入 0 并发度，也安全按 1 处理不除零
+        assert_eq!(compute_per_task_mem_default(768, true, 0, 4096), 256);
+    }
 }

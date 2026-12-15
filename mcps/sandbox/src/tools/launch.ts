@@ -1150,25 +1150,25 @@ export function getLaunchTaskCount(): { running: number; total: number } {
 // ── 注册 MCP 工具 ──
 
 const LaunchParamsShape = {
-    command: z.string().optional()
+    command: z.string().nullish()
         .describe("要执行的命令（启动时必须）"),
-    cwd: z.string().optional()
+    cwd: z.string().nullish()
         .describe("工作目录，默认为当前目录"),
-    logDir: z.string().optional()
+    logDir: z.string().nullish()
         .describe("日志存放目录（可选，默认 sandbox-data/launches/）"),
-    action: z.enum(["status", "kill", "list", "clean"]).optional()
-        .describe("管理任务：status=查看进度，kill=终止，list=列表，clean=清理已完成任务"),
-    taskId: z.string().optional()
+    action: z.enum(["start", "launch", "status", "kill", "list", "clean"]).nullish()
+        .describe("操作：省略或 start/launch=启动新任务，status=查看进度，kill=终止，list=列表，clean=清理已完成任务"),
+    taskId: z.string().nullish()
         .describe("任务 ID（status/kill/clean 时使用）"),
-    tailLines: z.number().min(1).max(200).optional()
+    tailLines: z.number().min(1).max(200).nullish()
         .describe("status 时显示日志尾部行数，默认 10"),
-    waitSeconds: z.number().min(1).max(300).optional()
-        .describe("status 前等待秒数（1-300），任务完成时提前返回"),
-    ownerId: z.string().optional()
+    waitSeconds: z.number().min(0).max(300).nullish()
+        .describe("status 前等待秒数（0-300；0=立即返回），任务完成时提前返回"),
+    ownerId: z.string().nullish()
         .describe("任务归属 ID；未传时优先使用当前 MCP session 身份"),
-    maxMemoryMB: z.number().int().min(16).max(PROCESS_TREE_MAX_MEMORY_MB).optional()
+    maxMemoryMB: z.number().int().min(16).max(PROCESS_TREE_MAX_MEMORY_MB).nullish()
         .describe(`长期任务进程树提交内存硬上限，默认256MB、服务端最高${PROCESS_TREE_MAX_MEMORY_MB}MB`),
-    memoryRequestMB: z.number().int().min(16).max(PROCESS_TREE_MAX_MEMORY_MB).optional()
+    memoryRequestMB: z.number().int().min(16).max(PROCESS_TREE_MAX_MEMORY_MB).nullish()
         .describe("启动预计内存(MB)，16～maxMemoryMB；显式24MB按24MB。省略时取min(硬上限,max(64,ceil(硬上限/4)))；不代表长期实际占用，不要盲目低报"),
 };
 

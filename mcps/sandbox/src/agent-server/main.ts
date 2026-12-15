@@ -49,7 +49,9 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
         principalId: authority.principalId, dataDir };
     const store = await openAgentStore({ dataDir: join(dataDir, 'store') });
     let services: Awaited<ReturnType<typeof createAgentServices>> | undefined;
-    const runtime = createAgentRuntime({ store, onConversationClosed: async conversation => services?.onConversationClosed(conversation),
+    const runtime = createAgentRuntime({ store,
+        serverIdentity: { serverInstanceId: descriptor.serverInstanceId, pid: descriptor.pid, startedAt: descriptor.processStartedAt },
+        onConversationClosed: async conversation => services?.onConversationClosed(conversation),
         reconcileRunCleanup: input => services?.reconcileRunCleanup(input) ?? Promise.resolve('unconfirmed'),
         ...(typeof store.persistent.sweepRetention === 'function' ? { internalChildRetentionOwnership: 'parent-cascade-v1' as const } : {}) });
     const terminalNotifier = createTerminalEventNotifier({
@@ -96,6 +98,7 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
             sharedServices: options.sharedServices, sharedClientFactory: options.sharedClientFactory,
             temporaryWebResources: options.temporaryWebResources, terminalNotifier });
         transport = await listenAgentTransport({ authority, descriptor,
+            hasOpenTemporary: (conversationId, principalId) => store.temporary.hasOpenTemporary(conversationId, principalId),
             runtime: { dispatch: async (method, params, client) => {
                 activeRequests++;
                 try { return await services!.dispatch(method, params, client); }
@@ -121,7 +124,7 @@ export async function startAgentServer(options: StartServerOptions = {}): Promis
             void Promise.resolve(runtime.hasActiveWork()).then(active => {
                 if (closing) return;
                 lastActiveAt = Math.max(lastActiveAt, transport?.lastActivityAt() ?? 0);
-                if (active || activeRequests > 0) lastActiveAt = performance.now();
+                if (active || activeRequests > 0 || transport?.hasOpenTemporaryClient()) lastActiveAt = performance.now();
                 else if (performance.now() - lastActiveAt >= idleTimeoutMs) handleSignal();
             }).catch(() => { process.exitCode = 1; }).finally(() => { idleCheckPending = false; });
         }, Math.min(5000, Math.max(100, idleTimeoutMs)));

@@ -12,7 +12,7 @@ import type { BoundToolContext } from './types.js';
 import { withDeclaredCommandWrites } from '../workspace/command-writes.js';
 import type { DeclaredCommandWorkspace } from '../workspace/command-writes.js';
 import { createWindowsJobLaunch, hasWindowsJobRunner, readWindowsJobMetadata, WindowsJobLaunchError } from '../../windows-job-runner.js';
-import { ordinaryCommandEnvironment } from './command-env.js';
+import { isBareWindowsCommand, prepareOrdinaryCommand } from './command-env.js';
 import { decodeCommandOutput } from './command-output.js';
 import type { CommandOutputEncoding } from './command-output.js';
 
@@ -75,7 +75,17 @@ export function commandResourceReceipt(receipt: RestrictedCommandReceipt): Resou
 }
 
 export function validateOrdinaryCommand(args: RestrictedCommandArguments, context: BoundToolContext): void {
-    pathIdentity(args.application);
+    validateCommandInput(args, context, false);
+}
+
+function validateCommandInput(args: RestrictedCommandArguments, context: BoundToolContext, allowBareApplication: boolean): void {
+    const lookup = allowBareApplication && isBareWindowsCommand(args.application);
+    if (!lookup) {
+        pathIdentity(args.application);
+        if (process.platform === 'win32' && /^[\\/](?![\\/])/.test(args.application)) {
+            throw new AgentFault('INVALID_PARAMS', '文件路径须为完整绝对路径', { commandStarted: false });
+        }
+    }
     pathIdentity(args.cwd);
     if (Buffer.byteLength(args.stdin ?? '', 'utf8') > 262144) {
         throw new AgentFault('INVALID_PARAMS', 'stdin 超过 256 KiB（262144 字节）上限', { commandStarted: false, maxStdinBytes: 262144 });
@@ -90,7 +100,7 @@ export function validateOrdinaryCommand(args: RestrictedCommandArguments, contex
         throw new AgentFault('INVALID_PARAMS', '输出编码需要auto、utf8、gb18030或utf16le', { commandStarted: false });
     }
     try {
-        assertNotProtected(args.application, context);
+        if (!lookup) assertNotProtected(args.application, context);
         requirePolicy({ kinds: ['process', 'network'], writePaths: [args.cwd, ...(args.writeSet ?? [])] }, context);
         for (const candidate of args.writeSet ?? []) {
             if ((context.protectedPaths ?? []).some(root => isWithin(root, candidate))) {
@@ -151,7 +161,7 @@ export class RestrictedCommandRunner {
 
     async execute(args: RestrictedCommandArguments, context: BoundToolContext, resources?: ResourceRegistry): Promise<CommandResult> {
         if (resources) this.attachResources(resources);
-        validateOrdinaryCommand(args, context);
+        validateCommandInput(args, context, true);
         await context.assertCurrent?.();
         const key = JSON.stringify([context.principalId, context.conversationId, context.runId, context.actionId]);
         const hash = createHash('sha256').update(canonicalJson({ args, roots: context.roots,
@@ -181,12 +191,13 @@ export class RestrictedCommandRunner {
         let receipt: RestrictedCommandReceipt;
         let launchInvoked = false;
         try {
-            const baseEnvironment = await ordinaryCommandEnvironment(args.cwd, context);
+            const { application, environment: baseEnvironment } = await prepareOrdinaryCommand(args.application, args.cwd, context);
+            if (application !== args.application) validateOrdinaryCommand({ ...args, application }, context);
             const environment: NodeJS.ProcessEnv = { ...baseEnvironment, PYTHONIOENCODING: 'utf-8' };
             await context.assertCurrent?.();
             if (context.signal.aborted || deadline <= Date.now()) throw new AgentFault('TOOL_CANCELLED', '命令登记后已停止',
                 { commandStarted: false, terminalConfirmed: true, cleanupState: 'released' });
-            const launch = createWindowsJobLaunch(args.application, args.args, args.cwd, args.maxMemoryMB);
+            const launch = createWindowsJobLaunch(application, args.args, args.cwd, args.maxMemoryMB);
             if (!launch) throw new AgentFault('COMMAND_CAPABILITY_UNAVAILABLE', '仅支持Windows Job启动',
                 { commandStarted: false, terminalConfirmed: true, cleanupState: 'released' });
             if (this.options.receiptDirectory) {

@@ -6,13 +6,14 @@ import type { PriceEntry } from '../accounting/usage.js';
 import { immutableJson, objectValue, stringValue } from '../providers/assemble.js';
 import { normalizeCompatibleChatMetadata } from '../providers/compatible-chat.js';
 import { normalizeProgrokMetadata } from './progrok.js';
-import type { ProviderAdapter, ProviderProfile, ProviderProtocol, SendContext } from '../providers/types.js';
+import type { DiscoveryPage, ProviderAdapter, ProviderProfile, ProviderProtocol, SendContext } from '../providers/types.js';
 import { requireEvidence, validateEvidence } from './evidence.js';
 import type { Evidence, EvidenceScope } from './evidence.js';
 import { catalogLayers, composeCatalogEntries, effectiveCatalog } from './catalog-layers.js';
 import type { CatalogSourceScope } from './catalog-layers.js';
 import { normalizeDocumentedMetadata } from './metadata.js';
 import { catalogState } from './catalog-state.js';
+import { catalogDeclarationGuidance, catalogDiscoveryDisabled, catalogRefreshAfterRecovery, catalogRefreshCommand, formatCatalogLocalTime } from './catalog-guidance.js';
 
 export interface ParameterSpec {
     type: 'number' | 'integer' | 'string' | 'boolean' | 'object' | 'array';
@@ -253,7 +254,11 @@ export class ModelCatalog {
     }
 
     private async performRefresh(profile: ProviderProfile, adapter: ProviderAdapter, context: SendContext, options: RefreshOptions): Promise<CatalogSnapshot> {
-        if (!profile.discovery.enabled || adapter.protocol !== profile.protocol) throw new AgentFault('E_DISCOVERY_DISABLED', '此配置未启用对应协议的目录发现');
+        if (!profile.discovery.enabled || adapter.protocol !== profile.protocol) {
+            const reason = profile.discovery.enabled ? '此 API 配置没有匹配的协议目录入口。' : catalogDiscoveryDisabled;
+            throw new AgentFault('E_DISCOVERY_DISABLED', reason + catalogDeclarationGuidance(profile.profileId),
+                { profileId: profile.profileId });
+        }
         const previous = await this.port.read(profile.profileId);
         const layers = catalogLayers(previous);
         const sourceScope = { endpoint: profile.baseUrl.replace(/\/+$/, ''), protocol: profile.protocol };
@@ -264,7 +269,14 @@ export class ModelCatalog {
         let cursor: string | null = null;
         for (let pageIndex = 0; pageIndex < 100; pageIndex++) {
             if (options.signal?.aborted) throw new AgentFault('E_CANCELLED', '目录刷新已取消，旧目录保持有效');
-            const page = await adapter.discover(profile, cursor, context, options.signal);
+            const page: DiscoveryPage = await adapter.discover(profile, cursor, context, options.signal).catch((error: unknown) => {
+                if (!options.automatic && error instanceof AgentFault && error.details?.httpStatus === 503
+                    && ['E_RESULT_UNKNOWN', 'E_RESPONSE_INCOMPLETE', 'E_PROVIDER_TEMPORARY'].includes(error.code)) {
+                    error.message = '模型目录请求失败（HTTP 503），未发布新目录。' + catalogRefreshAfterRecovery(profile.profileId)
+                        + catalogDeclarationGuidance(profile.profileId);
+                }
+                throw error;
+            });
             for (const metadata of page.models) {
                 const entry = entryFromMetadata(profile, metadata, observedAt, expiresAt);
                 const enriched = options.enrich ? options.enrich(entry) : entry;
@@ -365,14 +377,27 @@ const capabilityLabels = {
 type Capability = keyof typeof capabilityLabels;
 type CapabilityIssue = 'missing' | 'expired' | 'future' | 'scope_mismatch';
 
-function capabilityUnavailable(capability: Capability, issue: CapabilityIssue): AgentFault {
-    const reason = { missing: '缺少有效声明', expired: '声明已过期', future: '声明记录时间晚于当前时间',
-        scope_mismatch: '声明不适用于当前端点或路由' }[issue];
-    return new AgentFault('E_CAPABILITY_UNKNOWN', `${capabilityLabels[capability]}${reason}。请刷新模型目录；若仍缺，请选择已有有效声明的模型，或依据该端点的资料用 sandbox_agent model declare 补充声明。`,
-        { capability, evidenceState: issue });
+function catalogOnlyIdentifiesModel(entry: ModelEntry): boolean {
+    return entry.contextWindow.source === 'api' && [entry.contextWindow, entry.maxInputTokens, entry.maxOutputTokens, entry.inputModalities,
+        entry.outputModalities, entry.tools, entry.streaming, entry.thinking, entry.pricing, ...Object.values(entry.parameters)]
+        .every(item => !item || (item.status === 'unknown' && !item.conflicts?.length));
 }
 
-function requireModelCapability<Value>(evidence: Evidence<Value>, scope: EvidenceScope, now: number, capability: Capability): Value {
+function capabilityUnavailable(entry: ModelEntry, profile: ProviderProfile, capability: Capability, issue: CapabilityIssue,
+    evidence?: Evidence<unknown>): AgentFault {
+    const expires = issue === 'expired' ? formatCatalogLocalTime(evidence?.expiresAt) : null;
+    const reason = { missing: '缺少有效声明', expired: expires ? `声明已于 ${expires} 过期` : '声明已过期',
+        future: '声明记录时间晚于当前时间', scope_mismatch: '声明不适用于当前端点或路由' }[issue];
+    const namesOnly = issue === 'missing' && catalogOnlyIdentifiesModel(entry) ? '目录只确认了模型名称或 ID，' : '';
+    const discovery = !profile.discovery.enabled ? catalogDiscoveryDisabled
+        : issue === 'expired' ? '若该 API 的目录有新版声明，可用 ' + catalogRefreshCommand(profile.profileId) + '（models.refresh）更新后核对。' : '';
+    return new AgentFault('E_CAPABILITY_UNKNOWN', `${namesOnly}${capabilityLabels[capability]}${reason}。` + discovery
+        + catalogDeclarationGuidance(profile.profileId),
+        { capability, evidenceState: issue, ...(issue === 'expired' && evidence ? { evidenceExpiresAt: evidence.expiresAt } : {}) });
+}
+
+function requireModelCapability<Value>(entry: ModelEntry, profile: ProviderProfile, evidence: Evidence<Value>, scope: EvidenceScope,
+    now: number, capability: Capability): Value {
     try {
         return requireEvidence(evidence, scope, now);
     } catch (error) {
@@ -380,12 +405,12 @@ function requireModelCapability<Value>(evidence: Evidence<Value>, scope: Evidenc
         const issue = canonicalJson(evidence.scope) !== canonicalJson(scope) ? 'scope_mismatch'
             : Date.parse(evidence.observedAt) > now ? 'future'
             : evidence.status !== 'unknown' && Date.parse(evidence.expiresAt) <= now ? 'expired' : 'missing';
-        throw capabilityUnavailable(capability, issue);
+        throw capabilityUnavailable(entry, profile, capability, issue, evidence);
     }
 }
 
 export function requireModelContextWindow(entry: ModelEntry, profile: ProviderProfile, now = Date.now()): number {
-    return requireModelCapability(entry.contextWindow, modelScope(profile, entry.modelId, entry.routeId), now, 'contextWindow');
+    return requireModelCapability(entry, profile, entry.contextWindow, modelScope(profile, entry.modelId, entry.routeId), now, 'contextWindow');
 }
 
 export function resolveParameters(entry: ModelEntry, profile: ProviderProfile, overrides: JsonObject, now = Date.now(),
@@ -416,7 +441,7 @@ export function resolveParameters(entry: ModelEntry, profile: ProviderProfile, o
     for (const [name, value] of Object.entries(values)) {
         const evidence = entry.parameters[name];
         if (!evidence) throw new AgentFault('E_PARAMETER_UNSUPPORTED', `模型目录没有参数${name}的定义`);
-        const specification = requireModelCapability(evidence, scope, now, name === 'maxOutputTokens' ? 'maxOutputTokens' : 'parameters');
+        const specification = requireModelCapability(entry, profile, evidence, scope, now, name === 'maxOutputTokens' ? 'maxOutputTokens' : 'parameters');
         if (!['number', 'integer', 'string', 'boolean', 'object', 'array'].includes(specification.type)
             || (['object', 'array'].includes(specification.type) && !specification.schema)) {
             throw new AgentFault('E_PARAMETER_SCHEMA', `参数${name}缺少可核对的完整类型约束`);
@@ -462,10 +487,10 @@ export function defaultOutputBudget(entry: ModelEntry, interactive: boolean, pol
 export function resolveRuntimeOutputBudget(entry: ModelEntry, profile: ProviderProfile, requested: number, now = Date.now()): number {
     if (!Number.isSafeInteger(requested) || requested < 1) throw new AgentFault('E_CONTEXT_LIMIT', '运行输出预算须为正安全整数');
     const scope = modelScope(profile, entry.modelId, entry.routeId);
-    if (entry.maxOutputTokens.status !== 'unknown') return Math.min(requested, requireModelCapability(entry.maxOutputTokens, scope, now, 'maxOutputTokens'));
+    if (entry.maxOutputTokens.status !== 'unknown') return Math.min(requested, requireModelCapability(entry, profile, entry.maxOutputTokens, scope, now, 'maxOutputTokens'));
     const evidence = entry.parameters.maxOutputTokens;
-    if (!evidence) throw capabilityUnavailable('maxOutputTokens', 'missing');
-    const specification = requireModelCapability(evidence, scope, now, 'maxOutputTokens');
+    if (!evidence) throw capabilityUnavailable(entry, profile, 'maxOutputTokens', 'missing');
+    const specification = requireModelCapability(entry, profile, evidence, scope, now, 'maxOutputTokens');
     if (!specification.outputLimitKind || specification.type !== 'integer') {
         throw new AgentFault('E_CAPABILITY_UNKNOWN', '最大输出参数缺少明确的整数限制或限制类型，请依据该端点的资料补充声明。');
     }
@@ -483,14 +508,14 @@ export function validateCapabilities(entry: ModelEntry, profile: ProviderProfile
     if (entry.retired) throw new AgentFault('E_MODEL_RETIRED', '该模型已从当前目录退出，需要重新核实');
     const scope = modelScope(profile, entry.modelId, entry.routeId);
     const now = input.now ?? Date.now();
-    const allowedInput = requireModelCapability(entry.inputModalities, scope, now, 'inputModalities');
-    const allowedOutput = requireModelCapability(entry.outputModalities, scope, now, 'outputModalities');
+    const allowedInput = requireModelCapability(entry, profile, entry.inputModalities, scope, now, 'inputModalities');
+    const allowedOutput = requireModelCapability(entry, profile, entry.outputModalities, scope, now, 'outputModalities');
     if (input.inputModalities.some(type => !allowedInput.includes(type)) || input.outputModalities.some(type => !allowedOutput.includes(type))) {
         throw new AgentFault('E_MODALITY_UNSUPPORTED', '当前模型没有所需输入或输出模态的有效支持');
     }
-    if (input.usesTools && !requireModelCapability(entry.tools, scope, now, 'tools')) throw new AgentFault('E_PARAMETER_UNSUPPORTED', '模型未支持工具调用');
+    if (input.usesTools && !requireModelCapability(entry, profile, entry.tools, scope, now, 'tools')) throw new AgentFault('E_PARAMETER_UNSUPPORTED', '模型未支持工具调用');
     const context = requireModelContextWindow(entry, profile, now);
-    const inputMaximum = entry.maxInputTokens ? requireModelCapability(entry.maxInputTokens, scope, now, 'maxInputTokens') : context;
+    const inputMaximum = entry.maxInputTokens ? requireModelCapability(entry, profile, entry.maxInputTokens, scope, now, 'maxInputTokens') : context;
     const maximum = resolveRuntimeOutputBudget(entry, profile, input.maxOutputTokens, now);
     if (![input.inputTokenUpperBound, input.maxOutputTokens, context, maximum].every(value => Number.isSafeInteger(value) && value >= 0)
         || input.maxOutputTokens < 1 || input.maxOutputTokens > maximum || input.inputTokenUpperBound > inputMaximum

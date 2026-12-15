@@ -1257,6 +1257,78 @@ pub async fn execute_single(
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wrap_powershell_command(cmd_str: &str) -> String {
+    format!(
+        "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n{cmd_str}\n$__sb_ok = $?; $__sb_ec = if (Test-Path Variable:LASTEXITCODE) {{ $LASTEXITCODE }} else {{ $null }}; if (-not $__sb_ok) {{ if ($null -ne $__sb_ec -and $__sb_ec -ne 0) {{ exit $__sb_ec }} else {{ exit 1 }} }}"
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn has_unquoted_shell_chain(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < len {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < len && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            // PowerShell 双引号转义为 `"` / `` 与 ""，不把 Windows 路径末尾的反斜杠 \" 当作转义
+            if b == b'`' && i + 1 < len && matches!(bytes[i + 1], b'"' | b'`') {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                if i + 1 < len && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'&' if i + 1 < len && bytes[i + 1] == b'&' => return true,
+            b'|' if i + 1 < len && bytes[i + 1] == b'|' => return true,
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_use_cmd_shell(cmd_str: &str) -> bool {
+    has_unquoted_shell_chain(cmd_str)
+}
+
 fn build_launch_payload(
     cfg: &SandboxConfig,
     code: Option<&str>,
@@ -1304,7 +1376,7 @@ fn build_launch_payload(
                     .map_err(|e| format!("写入 PowerShell 临时脚本失败: {e}"))?;
                 let escaped = script.to_string_lossy().replace('\'', "''");
                 let wrapped = format!(
-                    "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & '{escaped}'; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }} elseif ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}"
+                    "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & '{escaped}'; $__sb_ok = $?; $__sb_ec = if (Test-Path Variable:LASTEXITCODE) {{ $LASTEXITCODE }} else {{ $null }}; if (-not $__sb_ok) {{ if ($null -ne $__sb_ec -and $__sb_ec -ne 0) {{ exit $__sb_ec }} else {{ exit 1 }} }} elseif ($null -ne $__sb_ec) {{ exit $__sb_ec }}"
                 );
                 Ok((
                     LaunchPayload::Direct(
@@ -1373,9 +1445,7 @@ fn build_launch_payload(
                     ))
                 }
                 Some("powershell") => {
-                    let wrapped = format!(
-                        "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {cmd_str}"
-                    );
+                    let wrapped = wrap_powershell_command(cmd_str);
                     Ok((
                         LaunchPayload::Direct(
                             "powershell".to_string(),
@@ -1441,16 +1511,14 @@ fn build_launch_payload(
                     }
                 }
                 _ => {
-                    // 未显式指定语言：含 && / || 自动走 cmd（PS 5.1 不支持），否则走 PowerShell UTF-8 包装
-                    if cmd_str.contains("&&") || cmd_str.contains("||") {
+                    // 未显式指定语言：仅含引号外 && / || 时自动走 cmd（PS 5.1 不支持），否则走 PowerShell UTF-8 包装并传播退出码
+                    if should_use_cmd_shell(cmd_str) {
                         Ok((
                             LaunchPayload::Shell(format!("chcp 65001 >nul & {cmd_str}")),
                             TempFileGuard(None),
                         ))
                     } else {
-                        let wrapped = format!(
-                            "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {cmd_str}"
-                        );
+                        let wrapped = wrap_powershell_command(cmd_str);
                         Ok((
                             LaunchPayload::Direct(
                                 "powershell".to_string(),
@@ -1508,12 +1576,15 @@ fn build_launch_payload(
     }
 }
 
-/// 规范化 Windows 大小写不敏感环境变量（去重 `Path`/`PATH` 并彻底清除任意大小写 `PYTHONUTF8`）。
+/// 规范化 Windows 大小写不敏感环境变量（去重 `Path`/`PATH`、清除任意大小写 `PYTHONUTF8` 并注入受管短任务标记 `SANDBOX_EPHEMERAL_JOB=1`）。
 fn normalize_windows_exec_env(
     mut env_map: std::collections::HashMap<String, String>,
     extra_bin_dir: Option<&Path>,
 ) -> std::collections::HashMap<String, String> {
-    env_map.retain(|k, _| !k.eq_ignore_ascii_case("PYTHONUTF8"));
+    env_map.retain(|k, _| {
+        !k.eq_ignore_ascii_case("PYTHONUTF8") && !k.eq_ignore_ascii_case("SANDBOX_EPHEMERAL_JOB")
+    });
+    env_map.insert("SANDBOX_EPHEMERAL_JOB".to_string(), "1".to_string());
     if let Some(dir) = extra_bin_dir {
         let mut path_keys: Vec<String> = env_map
             .keys()
@@ -1933,5 +2004,109 @@ mod tests {
         let sc_file = file_delivered.to_structured_json();
         assert_eq!(sc_file["ok"], json!(true));
         assert_eq!(sc_file["delivery"]["mode"], json!("file"));
+    }
+
+    #[test]
+    fn unquoted_shell_chain_ignores_quoted_literals_and_detects_real_chains() {
+        assert!(!has_unquoted_shell_chain("Select-String -Pattern 'a && b' file.txt"));
+        assert!(!has_unquoted_shell_chain("python -c \"print('a || b')\""));
+        assert!(!has_unquoted_shell_chain("Write-Host \"a `\"&&`\" b\""));
+        assert!(!has_unquoted_shell_chain("Write-Host 'it''s a && b'"));
+        assert!(!has_unquoted_shell_chain("Get-ChildItem | Select-Object Name"));
+        assert!(!has_unquoted_shell_chain("Write-Host '中文 && 测试'"));
+        assert!(!has_unquoted_shell_chain("Select-String -Path \"C:\\Users\\Demo\\\" -Pattern \"a && b\""));
+        assert!(!has_unquoted_shell_chain("Get-ChildItem # check a && b"));
+
+        assert!(has_unquoted_shell_chain("git status && git diff"));
+        assert!(has_unquoted_shell_chain("test -f a || echo missing"));
+        assert!(has_unquoted_shell_chain("echo \"a && b\" && echo ok"));
+        assert!(has_unquoted_shell_chain("echo 'a || b' || echo fallback"));
+        assert!(has_unquoted_shell_chain("dir \"C:\\temp\\\" && echo ok"));
+        assert!(has_unquoted_shell_chain("echo 'C:\\dir\\' && echo ok"));
+    }
+
+    #[test]
+    fn powershell_cmdlet_prefix_stays_on_powershell_without_unquoted_chain() {
+        for cmd in [
+            "Get-ChildItem",
+            "  set-location C:\\temp",
+            "Select-String -Pattern 'a && b' Cargo.toml",
+            "Select-String -Path \"C:\\temp\\\" -Pattern \"a && b\"",
+            "Test-Path Cargo.toml",
+            "New-Item -ItemType Directory demo",
+            "Remove-Item demo",
+            "Where-Object { $_.Name -like 'a||b' }",
+            "ForEach-Object { $_ }",
+            "Get-ChildItem # comment with a && b",
+        ] {
+            assert!(!should_use_cmd_shell(cmd), "expected PowerShell route: {cmd}");
+        }
+        assert!(should_use_cmd_shell("echo a && echo b"));
+        assert!(should_use_cmd_shell("dir \"C:\\temp\\\" && echo ok"));
+    }
+
+    #[test]
+    fn wrap_powershell_command_propagates_exit_code_and_handles_trailing_comments() {
+        let wrapped = wrap_powershell_command("cmd /c exit 7 # trailing comment");
+        assert!(wrapped.contains("[System.Text.UTF8Encoding]::new($false)"));
+        assert!(wrapped.contains("\ncmd /c exit 7 # trailing comment\n"));
+        assert!(wrapped.contains("Test-Path Variable:LASTEXITCODE"));
+        let ok_idx = wrapped
+            .find("if (-not $__sb_ok)")
+            .expect("must gate exit override on $? so recovered pipelines stay exit 0");
+        let ec_idx = wrapped
+            .find("if ($null -ne $__sb_ec -and $__sb_ec -ne 0) { exit $__sb_ec }")
+            .expect("must propagate native LASTEXITCODE when $? is false");
+        assert!(ok_idx < ec_idx, "$? gate must wrap LASTEXITCODE check");
+    }
+
+    #[test]
+    fn normalize_windows_exec_env_injects_ephemeral_job_marker() {
+        let mut raw = std::collections::HashMap::new();
+        raw.insert("PYTHONUTF8".to_string(), "1".to_string());
+        raw.insert("sandbox_ephemeral_job".to_string(), "0".to_string());
+        let normalized = normalize_windows_exec_env(raw, None);
+        assert_eq!(
+            normalized.get("SANDBOX_EPHEMERAL_JOB").map(String::as_str),
+            Some("1")
+        );
+        assert!(normalized.get("sandbox_ephemeral_job").is_none());
+        assert!(normalized.get("PYTHONUTF8").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_command_payload_routes_quoted_ops_to_powershell_and_chains_to_cmd() {
+        let cfg = SandboxConfig::from_env();
+        let (ps_payload, _g1) = build_launch_payload(
+            &cfg,
+            None,
+            Some("Select-String -Pattern 'a && b' Cargo.toml"),
+            None,
+            "python",
+        )
+        .expect("quoted && command should build");
+        match ps_payload {
+            LaunchPayload::Direct(exe, args) => {
+                assert_eq!(exe, "powershell");
+                assert!(args
+                    .last()
+                    .is_some_and(|s| s.contains("$__sb_ok = $?; $__sb_ec = if (Test-Path Variable:LASTEXITCODE)")));
+            }
+            LaunchPayload::Shell(s) => panic!("expected PowerShell, got cmd shell: {s}"),
+        }
+
+        let (cmd_payload, _g2) = build_launch_payload(
+            &cfg,
+            None,
+            Some("echo first && echo second"),
+            None,
+            "python",
+        )
+        .expect("unquoted && command should build");
+        match cmd_payload {
+            LaunchPayload::Shell(s) => assert!(s.contains("echo first && echo second")),
+            LaunchPayload::Direct(exe, _) => panic!("expected cmd shell, got direct {exe}"),
+        }
     }
 }

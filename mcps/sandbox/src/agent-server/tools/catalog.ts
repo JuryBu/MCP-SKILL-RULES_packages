@@ -11,6 +11,8 @@ import { assertWebToolArgumentSchema, disabledWebToolSpecs, oneShotWebScreenshot
     webToolAllowedArguments, webToolNoModelArgumentFact, webToolSpecs } from './adapters/web.js';
 import { exaToolSpecs } from './adapters/exa.js';
 import { LocalSequentialThinking } from './adapters/sequential.js';
+import { inspectMcpOutcome, isStatelessMcpRead, readTimeoutFailure } from './remote-outcome.js';
+import type { McpToolIdentity } from './remote-outcome.js';
 import type { SharedServiceId, SharedToolSpec } from './adapters/types.js';
 import type { BoundToolContext, ModelFunctionSchema, ToolCatalogEntry } from './types.js';
 import type { ChildToolCatalogFact } from '../delegation/tool-policy.js';
@@ -29,7 +31,7 @@ const localSequentialSchema: Record<string, unknown> = { type: 'object', additio
 interface LoadedModelTool { toolId: string; schemaHash: string; function: ModelFunctionSchema }
 
 export interface ClassifiedMcpToolFailure {
-    readonly code: 'TOOL_REMOTE_ERROR';
+    readonly code: 'TOOL_REMOTE_ERROR' | ReturnType<typeof readTimeoutFailure>['code'];
     readonly message: string;
     readonly mayHaveStarted: boolean;
     readonly retryable: boolean;
@@ -162,12 +164,12 @@ function extractMcpErrorSummary(content: unknown[] | undefined, structured: Reco
 
 export function classifyMcpToolFailure(
     result: unknown,
-    meta: { serviceId: string; toolName: string; toolId: string; effects?: readonly string[] },
+    meta: McpToolIdentity,
+    boundReadArgs?: Record<string, unknown>,
 ): ClassifiedMcpToolFailure | null {
     const envelope = plainRecord(result);
     if (!envelope) return null;
     const structured = plainRecord(envelope.structuredContent);
-    const content = sanitizeMcpErrorContent(envelope.content);
     const structuredError = plainRecord(structured?.error);
     const envelopeError = plainRecord(envelope.error);
     const explicitNotStarted = recordDeclaresExplicitNotStarted([envelope, structured, structuredError, envelopeError]);
@@ -175,14 +177,24 @@ export function classifyMcpToolFailure(
         : typeof structured?.code === 'string' ? structured.code
             : typeof structured?.errorType === 'string' ? structured.errorType : undefined;
     const remoteErrorCode = rawRemoteCode && /^[A-Za-z0-9_.-]{1,80}$/.test(rawRemoteCode) ? rawRemoteCode : undefined;
-    let unknownMarked = hasRemoteUnknownOutcome(envelope, structured, content);
-    const isTopLevelError = envelope.isError === true;
-    const hasStructuredError = structured?.ok === false || Boolean(structured?.error);
-    if (!isTopLevelError && !hasStructuredError && !(unknownMarked && envelope.mayHaveStarted === true)) {
+    const firstContent = Array.isArray(envelope.content) ? plainRecord(envelope.content[0]) : undefined;
+    const legacyStatusError = meta.toolId === sandboxStatusToolId && firstContent?.type === 'text'
+        && typeof firstContent.text === 'string' && firstContent.text.startsWith('❌ 异常:');
+    const isTopLevelError = envelope.isError === true || legacyStatusError;
+    const hasStructuredError = structured?.ok === false || Boolean(structured?.error) || Boolean(envelopeError);
+    const declared = inspectMcpOutcome([envelope, structured], { traverse: false });
+    if (!isTopLevelError && !hasStructuredError && !declared.unknown && !declared.timeout && envelope.mayHaveStarted !== true) {
         return null;
     }
+    const evidence = inspectMcpOutcome(envelope, { readErrorText: true });
+    if (boundReadArgs && isStatelessMcpRead(meta, boundReadArgs) && evidence.timeout && !evidence.unknown && !evidence.pending) {
+        return readTimeoutFailure(meta);
+    }
+    const content = sanitizeMcpErrorContent(envelope.content);
+    let unknownMarked = evidence.unknown || evidence.timeout && (evidence.pending || !explicitNotStarted)
+        || hasRemoteUnknownOutcome(envelope, structured, content);
     const hasSideEffects = Array.isArray(meta.effects) && meta.effects.some(effect =>
-        effect === 'write' || effect === 'process' || effect === 'external' || effect === 'network_write' || effect === 'destructive');
+        ['write', 'process', 'external', 'delete', 'configuration', 'network_write', 'destructive'].includes(effect));
     if (!unknownMarked && hasSideEffects && !explicitNotStarted) {
         const isPreExecRejection = Boolean(remoteErrorCode && DETERMINISTIC_PRE_EXEC_CODES.has(remoteErrorCode.toUpperCase()));
         if (!isPreExecRejection) {
@@ -213,8 +225,8 @@ export function classifyMcpToolFailure(
     };
 }
 
-function requireSuccessfulMcpResult(result: unknown, meta: { serviceId: string; toolName: string; toolId: string; effects?: readonly string[] }): unknown {
-    const failure = classifyMcpToolFailure(result, meta);
+function requireSuccessfulMcpResult(result: unknown, meta: McpToolIdentity, boundReadArgs?: Record<string, unknown>): unknown {
+    const failure = classifyMcpToolFailure(result, meta, boundReadArgs);
     if (failure) {
         throw new AgentFault(failure.code, failure.message, failure.details, failure.mayHaveStarted, failure.retryable);
     }
@@ -535,14 +547,20 @@ export class SharedMcpCatalog {
         validateToolArguments(bound, nativeSchema);
         await context.assertCurrent?.();
         if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '共享工具开始前已取消');
+        const meta = { serviceId: spec.serviceId, toolName: spec.name, toolId: descriptor.toolId, effects: spec.effects };
         try {
-            return requireSuccessfulMcpResult(
-                await (await this.client(configuration)).invoke(spec.name, bound, context.signal),
-                { serviceId: spec.serviceId, toolName: spec.name, toolId: descriptor.toolId, effects: spec.effects },
-            );
+            const result = await (await this.client(configuration)).invoke(spec.name, bound, context.signal);
+            return requireSuccessfulMcpResult(result, meta, context.signal.aborted ? undefined : bound);
         }
         catch (error) {
             if (error instanceof AgentFault) throw error;
+            if (!context.signal.aborted && isStatelessMcpRead(meta, bound)) {
+                const evidence = inspectMcpOutcome(error);
+                if (evidence.timeout && !evidence.unknown && !evidence.pending) {
+                    const failure = readTimeoutFailure(meta);
+                    throw new AgentFault(failure.code, failure.message, failure.details, failure.mayHaveStarted, failure.retryable);
+                }
+            }
             throw new AgentFault('TOOL_RESULT_UNKNOWN', '共享工具调用未获得可确认结果，保留原动作并先核状态', { toolId: descriptor.toolId }, true);
         }
     }

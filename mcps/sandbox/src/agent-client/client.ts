@@ -16,9 +16,62 @@ import type { ConversationContextSnapshot, ConversationExportOptions, Conversati
     RunObservation, RunObservationOptions } from './observations.js';
 
 const MAX_TRACKED_COMMANDS = 1024;
+const MAX_OBSERVED_RUN_EPOCHS = 512;
+const DEFAULT_READ_TIMEOUT_MS = 10_000;
+const DEFAULT_SLOW_READ_TIMEOUT_MS = 20_000;
 const DEFAULT_WRITE_TIMEOUT_MS = 15_000;
+const DEFAULT_SLOW_WRITE_TIMEOUT_MS = 60_000;
 const DEFAULT_RECOVERY_READ_TIMEOUT_MS = 10_000;
 const IN_FLIGHT_RECOVERY_DELAYS_MS = [250, 600, 1200] as const;
+
+const SLOW_READ_METHODS = new Set([
+    'usage.overview',
+    'server.readBatch',
+    'conversations.export',
+    'conversations.search',
+    'conversations.readHistory',
+    'conversations.readArtifact',
+    'conversations.listArtifacts',
+    'conversations.context',
+    'models.list',
+    'models.get',
+]);
+
+const SLOW_WRITE_METHODS = new Set([
+    'models.refresh',
+    'conversations.references.prepare',
+    'conversations.compact',
+    'conversations.recoverCompaction',
+    'profiles.validate',
+]);
+
+export function defaultReadTimeoutMs(method: string, params: Record<string, unknown>, configuredTimeoutMs?: number): number {
+    const base = configuredTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
+    if (method === 'conversations.countTokens') {
+        if (configuredTimeoutMs !== undefined && typeof params.timeoutMs !== 'number') return configuredTimeoutMs;
+        return Math.min(125_000, Math.max(base, (typeof params.timeoutMs === 'number' ? params.timeoutMs : 120_000) + 5_000));
+    }
+    if (method === 'events.read' && typeof params.waitMs === 'number') {
+        return Math.max(base, params.waitMs + 5_000);
+    }
+    if (configuredTimeoutMs !== undefined) return configuredTimeoutMs;
+    if (method === 'server.getReceipt' || method === 'conversations.prepareTemporaryCreate') {
+        return DEFAULT_RECOVERY_READ_TIMEOUT_MS;
+    }
+    if (SLOW_READ_METHODS.has(method)) return DEFAULT_SLOW_READ_TIMEOUT_MS;
+    return DEFAULT_READ_TIMEOUT_MS;
+}
+
+export function defaultWriteTimeoutMs(method: string, params: Record<string, unknown>, configuredTimeoutMs?: number): number {
+    if (configuredTimeoutMs !== undefined) return configuredTimeoutMs;
+    if (method === 'server.shutdown') {
+        const graceMs = typeof params.graceMs === 'number' && Number.isFinite(params.graceMs) && params.graceMs >= 0
+            ? params.graceMs : 10_000;
+        return Math.max(DEFAULT_WRITE_TIMEOUT_MS, graceMs + 10_000);
+    }
+    if (SLOW_WRITE_METHODS.has(method)) return DEFAULT_SLOW_WRITE_TIMEOUT_MS;
+    return DEFAULT_WRITE_TIMEOUT_MS;
+}
 
 export interface AgentClientOptions {
     dataDir?: string;
@@ -70,6 +123,8 @@ interface CommandRecord {
     hash: string;
     method: string;
     conversationId?: string;
+    runId?: string;
+    effectiveExpectedRunEpoch?: number;
     controlScope?: 'server' | 'conversation';
     clientCommandId: string;
     requestId?: string;
@@ -109,6 +164,7 @@ export class AgentClient extends EventEmitter {
     private readonly leases = new Map<string, ControlLease>();
     private readonly commands = new Map<string, CommandRecord>();
     private readonly connections = new Set<RpcConnection>();
+    private readonly observedRunEpochs = new Map<string, number>();
 
     constructor(readonly options: AgentClientOptions = {}) {
         super();
@@ -155,6 +211,7 @@ export class AgentClient extends EventEmitter {
         this.control = null;
         this.eventConnection?.close();
         this.eventConnection = null;
+        this.observedRunEpochs.clear();
         return this.connect();
     }
 
@@ -173,16 +230,14 @@ export class AgentClient extends EventEmitter {
                     this.remainingTimeout(this.options.connectionTimeoutMs ?? 10_000);
                     await this.connect();
                     connection = this.control;
-                    const defaultTimeoutMs = method === 'conversations.countTokens'
-                        ? Math.min(125_000, Math.max(this.options.requestTimeoutMs ?? 3_000,
-                            (typeof parsed.data.timeoutMs === 'number' ? parsed.data.timeoutMs : 120_000) + 5_000))
-                        : method === 'events.read' && typeof parsed.data.waitMs === 'number'
-                            ? Math.max(this.options.requestTimeoutMs ?? 3_000, parsed.data.waitMs + 3_000)
-                            : method === 'server.getReceipt' || method === 'conversations.prepareTemporaryCreate'
-                                ? this.options.requestTimeoutMs ?? DEFAULT_RECOVERY_READ_TIMEOUT_MS
-                                : this.options.requestTimeoutMs ?? 3_000;
+                    const defaultTimeoutMs = defaultReadTimeoutMs(method, parsed.data as Record<string, unknown>, this.options.requestTimeoutMs);
                     const timeoutMs = this.remainingTimeout(options.timeoutMs ?? defaultTimeoutMs);
-                    return await connection!.request<Data>(method, parsed.data as Record<string, unknown>, { timeoutMs, id: requestId });
+                    const result = await connection!.request<Data>(method, parsed.data as Record<string, unknown>, { timeoutMs, id: requestId });
+                    if (result.ok) {
+                        const convId = typeof parsed.data.conversationId === 'string' ? parsed.data.conversationId : undefined;
+                        this.recordObservedRunEpochs(result.data, convId);
+                    }
+                    return result;
                 } catch (error) {
                     const fault = !connection && error instanceof AgentFault
                         ? new AgentFault(error.code, error.message, { ...error.details, method, requestId }, error.mayHaveStarted, error.retryable)
@@ -213,7 +268,30 @@ export class AgentClient extends EventEmitter {
         if (typeof params.clientCommandId === 'string' && params.clientCommandId !== clientCommandId) {
             return clientFailure(new AgentFault('COMMAND_CONFLICT', '命令参数和选项中的命令ID不同')) as RpcResult<Data>;
         }
-        const preliminary = methodSpec.schema.safeParse({ ...params, clientCommandId });
+        const conversationId = typeof params.conversationId === 'string' ? params.conversationId : undefined;
+        const commandKey = `${conversationId ?? 'server'}\0${clientCommandId}`;
+        const previous = this.commands.get(commandKey);
+        let effectiveParams = params;
+        let effectiveExpectedRunEpoch: number | undefined;
+        if ((method === 'runs.cancel' || method === 'runs.interrupt')
+            && typeof effectiveParams.conversationId === 'string'
+            && typeof effectiveParams.runId === 'string') {
+            if (effectiveParams.expectedRunEpoch === undefined) {
+                const samePrevious = previous
+                    && previous.method === method
+                    && previous.runId === effectiveParams.runId;
+                const resolvedEpoch = samePrevious
+                    ? previous.effectiveExpectedRunEpoch
+                    : this.getObservedRunEpoch(effectiveParams.conversationId, effectiveParams.runId);
+                if (resolvedEpoch !== undefined) {
+                    effectiveParams = { ...effectiveParams, expectedRunEpoch: resolvedEpoch };
+                    effectiveExpectedRunEpoch = resolvedEpoch;
+                }
+            } else if (typeof effectiveParams.expectedRunEpoch === 'number' && Number.isSafeInteger(effectiveParams.expectedRunEpoch)) {
+                effectiveExpectedRunEpoch = effectiveParams.expectedRunEpoch;
+            }
+        }
+        const preliminary = methodSpec.schema.safeParse({ ...effectiveParams, clientCommandId });
         if (!preliminary.success) return this.invalidParams(method, preliminary.error.issues) as RpcResult<Data>;
         const businessParams = preliminary.data as Record<string, unknown>;
         let hash: string;
@@ -222,9 +300,6 @@ export class AgentClient extends EventEmitter {
         } catch (error) {
             return clientFailure(error) as RpcResult<Data>;
         }
-        const conversationId = typeof params.conversationId === 'string' ? params.conversationId : undefined;
-        const commandKey = `${conversationId ?? 'server'}\0${clientCommandId}`;
-        const previous = this.commands.get(commandKey);
         if (previous) {
             if (previous.hash !== hash) return clientFailure(new AgentFault('COMMAND_CONFLICT', '同一命令ID已用于不同的方法或参数', { clientCommandId })) as RpcResult<Data>;
             if (previous.promise) return previous.promise as Promise<RpcResult<Data>>;
@@ -238,13 +313,20 @@ export class AgentClient extends EventEmitter {
         if (this.commands.size >= MAX_TRACKED_COMMANDS) return clientFailure(new AgentFault('BACKPRESSURE', '未确认命令达到客户端保留上限，请先查询原回执', {
             maxTrackedCommands: MAX_TRACKED_COMMANDS,
         }, false, true)) as RpcResult<Data>;
-        const record: CommandRecord = { hash, method, conversationId, clientCommandId, requestId: randomUUID(), uncertain: false, submitted: false,
-            ...(businessParams.scope === 'server' || businessParams.scope === 'conversation' ? { controlScope: businessParams.scope } : {}) };
+        const runId = typeof businessParams.runId === 'string' ? businessParams.runId : undefined;
+        const record: CommandRecord = {
+            hash, method, conversationId,
+            ...(runId !== undefined ? { runId } : {}),
+            ...(effectiveExpectedRunEpoch !== undefined ? { effectiveExpectedRunEpoch } : {}),
+            clientCommandId, requestId: randomUUID(), uncertain: false, submitted: false,
+            ...(businessParams.scope === 'server' || businessParams.scope === 'conversation' ? { controlScope: businessParams.scope } : {}),
+        };
         this.commands.set(commandKey, record);
         record.promise = this.sendCommand(record, businessParams, options).then(result => {
             record.promise = undefined;
             record.result = result;
             record.uncertain = result.error?.mayHaveStarted === true && !result.receiptId;
+            if (result.ok) this.recordObservedRunEpochs(result.data, conversationId);
             if (!record.submitted) this.commands.delete(commandKey);
             this.trimCommandCache();
             return result;
@@ -307,9 +389,12 @@ export class AgentClient extends EventEmitter {
 
     async readEvents(conversationId: string, options: { afterCursor?: string; limit?: number; maxBytes?: number; waitMs?: number } = {}): Promise<RpcResult<EventPage>> {
         const afterCursor = options.afterCursor ?? this.eventCursor.get(conversationId);
+        const requestOptions = options.waitMs !== undefined
+            ? { timeoutMs: Math.max(this.options.requestTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS, options.waitMs + 5_000) }
+            : {};
         return this.request<EventPage>('events.read', {
             conversationId, ...options, ...(afterCursor !== undefined ? { afterCursor } : {}),
-        }, { timeoutMs: Math.max(this.options.requestTimeoutMs ?? 3_000, (options.waitMs ?? 0) + 3_000) });
+        }, requestOptions);
     }
 
     async observeRun(conversationId: string, runId: string, options: RunObservationOptions = {}, requestOptions: AgentRequestOptions = {}): Promise<RpcResult<RunObservation>> {
@@ -358,7 +443,7 @@ export class AgentClient extends EventEmitter {
             const cursor = afterCursor ?? this.eventCursor.get(conversationId);
             return await this.eventConnection.request('events.subscribe', {
                 conversationId, ...(cursor !== undefined ? { afterCursor: cursor } : {}),
-            }, { timeoutMs: this.remainingTimeout(this.options.requestTimeoutMs ?? 3_000) });
+            }, { timeoutMs: this.remainingTimeout(this.options.requestTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS) });
         } catch (error) {
             return clientFailure(error);
         }
@@ -368,7 +453,7 @@ export class AgentClient extends EventEmitter {
         if (!this.eventConnection?.connected) return clientFailure(new AgentFault('IPC_UNAVAILABLE', '事件连接已断开'));
         try {
             return await this.eventConnection.request('events.unsubscribe', { subscriptionId },
-                { timeoutMs: this.remainingTimeout(this.options.requestTimeoutMs ?? 3_000) });
+                { timeoutMs: this.remainingTimeout(this.options.requestTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS) });
         } catch (error) {
             return clientFailure(error);
         }
@@ -424,6 +509,7 @@ export class AgentClient extends EventEmitter {
         this.control = null;
         this.eventConnection = null;
         this.leases.clear();
+        this.observedRunEpochs.clear();
         for (const [key, command] of this.commands) {
             if (command.submitted && (command.uncertain || command.promise)) report.pendingCommands.push({ method: command.method,
                 clientCommandId: command.clientCommandId, ...(command.requestId ? { requestId: command.requestId } : {}),
@@ -481,6 +567,7 @@ export class AgentClient extends EventEmitter {
         if (previousInstanceId && previousInstanceId !== descriptor.serverInstanceId) {
             this.eventConnection?.close();
             this.eventConnection = null;
+            this.observedRunEpochs.clear();
             for (const lease of [...this.leases.values()]) this.invalidateLease(lease.scope, lease.conversationId, 'SERVER_RESTARTED', lease);
             this.emit('eventsDisconnected', new AgentFault('IPC_UNAVAILABLE', '核心实例已重启，保留原任务与事件游标'));
         }
@@ -494,7 +581,7 @@ export class AgentClient extends EventEmitter {
 
     private async openAuthenticated(channel: 'control' | 'events'): Promise<RpcConnection> {
         const descriptor = this.server!;
-        const connection = new RpcConnection(descriptor.endpoint, this.options.requestTimeoutMs ?? 3_000);
+        const connection = new RpcConnection(descriptor.endpoint, this.options.requestTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS);
         this.connections.add(connection);
         connection.on('disconnected', error => {
             this.connections.delete(connection);
@@ -504,7 +591,9 @@ export class AgentClient extends EventEmitter {
             this.emit(channel === 'events' ? 'eventsDisconnected' : 'disconnected', error);
         });
         connection.on('notification', (notification: RpcNotification) => {
-            if (this.server?.serverInstanceId === descriptor.serverInstanceId) this.emit('notification', notification);
+            if (this.server?.serverInstanceId === descriptor.serverInstanceId) {
+                this.emit('notification', notification);
+            }
         });
         try {
             await connection.open(this.remainingTimeout(this.options.connectionTimeoutMs ?? 10_000));
@@ -512,7 +601,7 @@ export class AgentClient extends EventEmitter {
             const hello = await connection.request<Record<string, unknown>>('server.hello', {
                 protocolVersion: PROTOCOL_VERSION, clientId: this.clientId, clientVersion: this.options.clientVersion ?? SERVER_VERSION,
                 capabilities: [], channel, credentialRef: descriptor.credentialRef, clientNonce,
-            }, { timeoutMs: this.remainingTimeout(this.options.requestTimeoutMs ?? 3_000) });
+            }, { timeoutMs: this.remainingTimeout(this.options.requestTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS) });
             if (!hello.ok) throw this.resultFault(hello);
             if (typeof hello.data?.serverNonce !== 'string' || hello.data.serverNonce.length === 0) throw new AgentFault('PROTOCOL_MISMATCH', '握手响应缺少服务端挑战');
             if (hello.data.protocolVersion !== undefined && hello.data.protocolVersion !== PROTOCOL_VERSION) throw new AgentFault('PROTOCOL_MISMATCH', '握手主协议版本不兼容');
@@ -526,7 +615,7 @@ export class AgentClient extends EventEmitter {
                 secret.fill(0);
             }
             const authenticated = await connection.request<Record<string, unknown>>('server.authenticate', { clientId: this.clientId, authProof },
-                { timeoutMs: this.remainingTimeout(this.options.requestTimeoutMs ?? 3_000) });
+                { timeoutMs: this.remainingTimeout(this.options.requestTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS) });
             if (!authenticated.ok) throw this.resultFault(authenticated);
             if (authenticated.data?.authenticated !== true || authenticated.data.clientId !== this.clientId
                 || authenticated.data.principalId !== descriptor.principalId) throw new AgentFault('AUTH_FAILED', '认证回执未确认当前客户端和主体');
@@ -589,7 +678,7 @@ export class AgentClient extends EventEmitter {
                 outgoing.controlEpoch = lease.controlEpoch;
             }
             if (this.disposed || this.closing) return clientFailure(new AgentFault('IPC_UNAVAILABLE', '客户端收尾中，业务命令尚未提交', { clientCommandId: record.clientCommandId }));
-            const timeoutMs = this.remainingTimeout(options.timeoutMs ?? this.options.requestTimeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS);
+            const timeoutMs = this.remainingTimeout(options.timeoutMs ?? defaultWriteTimeoutMs(record.method, outgoing, this.options.requestTimeoutMs));
             sent = true;
             record.submitted = true;
             record.serverInstanceId = this.server?.serverInstanceId;
@@ -764,6 +853,50 @@ export class AgentClient extends EventEmitter {
         for (const [key, record] of this.commands) {
             if (!record.promise && !record.uncertain) this.commands.delete(key);
             if (this.commands.size <= targetSize) return;
+        }
+    }
+
+    getObservedRunEpoch(conversationId: string, runId: string): number | undefined {
+        return this.observedRunEpochs.get(`${conversationId}\0${runId}`);
+    }
+
+    private setObservedRunEpoch(conversationId: string, runId: string, runEpoch: number): void {
+        if (!conversationId || !runId || !Number.isSafeInteger(runEpoch) || runEpoch < 0) return;
+        const key = `${conversationId}\0${runId}`;
+        const prev = this.observedRunEpochs.get(key);
+        const next = prev !== undefined ? Math.max(prev, runEpoch) : runEpoch;
+        this.observedRunEpochs.delete(key);
+        this.observedRunEpochs.set(key, next);
+        while (this.observedRunEpochs.size > MAX_OBSERVED_RUN_EPOCHS) {
+            const oldest = this.observedRunEpochs.keys().next().value;
+            if (oldest === undefined) break;
+            this.observedRunEpochs.delete(oldest);
+        }
+    }
+
+    private recordObservedRunEpochs(payload: unknown, fallbackConversationId?: string): void {
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+        const obj = payload as Record<string, unknown>;
+        const convId = typeof obj.conversationId === 'string' && obj.conversationId
+            ? obj.conversationId : fallbackConversationId;
+        const inspectRunObj = (candidate: unknown, defaultCid?: string): void => {
+            if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return;
+            const r = candidate as Record<string, unknown>;
+            const cid = typeof r.conversationId === 'string' && r.conversationId ? r.conversationId : defaultCid;
+            if (cid && typeof r.runId === 'string' && typeof r.runEpoch === 'number' && Number.isSafeInteger(r.runEpoch) && r.runEpoch >= 0) {
+                this.setObservedRunEpoch(cid, r.runId, r.runEpoch);
+            }
+        };
+        inspectRunObj(obj, convId);
+        inspectRunObj(obj.run, convId);
+        inspectRunObj(obj.activeRun, convId);
+        inspectRunObj(obj.currentRun, convId);
+        inspectRunObj(obj.event, convId);
+        for (const listKey of ['items', 'runs', 'events'] as const) {
+            const list = obj[listKey];
+            if (Array.isArray(list)) {
+                for (const item of list) inspectRunObj(item, convId);
+            }
         }
     }
 }

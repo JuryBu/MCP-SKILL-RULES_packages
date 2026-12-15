@@ -15,6 +15,7 @@ interface ConnectionState {
     identity: ClientIdentity | null;
     challenge: { clientId: string; clientNonce: string; serverNonce: string; expiresAt: number } | null;
     subscriptions: Map<string, string>;
+    temporaryIds: Set<string>;
     pending: number;
     queuedBytes: number;
 }
@@ -22,6 +23,7 @@ interface ConnectionState {
 export interface AgentTransport {
     server: Server;
     connectionCount(): number;
+    hasOpenTemporaryClient(): boolean;
     lastActivityAt(): number;
     close(): Promise<void>;
 }
@@ -36,6 +38,7 @@ export async function listenAgentTransport(options: {
     authority: RuntimeAuthority;
     descriptor: ServerDescriptor;
     runtime: RuntimeDispatcher;
+    hasOpenTemporary?: (conversationId: string, principalId: string) => boolean;
     onShutdown: () => void;
 }): Promise<AgentTransport> {
     const connections = new Map<Socket, ConnectionState>();
@@ -67,7 +70,7 @@ export async function listenAgentTransport(options: {
     const server = createServer(socket => {
         if (closing || connections.size >= 128) { socket.destroy(); return; }
         socket.setEncoding('utf8');
-        const state: ConnectionState = { identity: null, challenge: null, subscriptions: new Map(), pending: 0, queuedBytes: 0 };
+        const state: ConnectionState = { identity: null, challenge: null, subscriptions: new Map(), temporaryIds: new Set(), pending: 0, queuedBytes: 0 };
         connections.set(socket, state);
         const authenticationTimeout = setTimeout(() => { if (!state.identity) socket.destroy(); }, 60_000);
         authenticationTimeout.unref();
@@ -141,6 +144,18 @@ export async function listenAgentTransport(options: {
                                 ? { callerConversationId: params.callerConversationId } : {}) } : state.identity;
                         result = await options.runtime.dispatch(request.method, params, caller);
                     }
+                    if (result.ok && options.hasOpenTemporary) {
+                        const id = request.method === 'conversations.create'
+                            ? (result.data as { conversationId?: unknown } | undefined)?.conversationId : params.conversationId;
+                        if (typeof id === 'string') {
+                            if (request.method === 'conversations.close' && !options.hasOpenTemporary(id, state.identity.principalId)) {
+                                for (const peer of connections.values()) peer.temporaryIds.delete(id);
+                            } else if (request.method !== 'server.releaseControl' && request.method !== 'events.unsubscribe'
+                                && options.hasOpenTemporary(id, state.identity.principalId)) {
+                                state.temporaryIds.add(id);
+                            }
+                        }
+                    }
                 }
             } catch (error) {
                 result = error instanceof z.ZodError ? failure(new AgentFault('INVALID_PARAMS', '握手参数不符合协议')) : failure(error);
@@ -187,6 +202,16 @@ export async function listenAgentTransport(options: {
     return {
         server,
         connectionCount: () => connections.size,
+        hasOpenTemporaryClient: () => {
+            for (const [socket, state] of connections) {
+                if (!state.identity || socket.destroyed) continue;
+                for (const id of state.temporaryIds) {
+                    if (options.hasOpenTemporary?.(id, state.identity.principalId)) return true;
+                    state.temporaryIds.delete(id);
+                }
+            }
+            return false;
+        },
         lastActivityAt: () => lastActivityAt,
         close: async () => {
             if (closing) return;

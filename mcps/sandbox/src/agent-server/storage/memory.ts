@@ -264,12 +264,26 @@ export class MemoryStore implements StorePort {
         return query.stepIds.map(stepId => modelStepPairing(this.records.get(storeKey({ conversationId: query.conversationId, kind: 'step', id: stepId }))?.value));
     }
 
+    hasOpenTemporary(conversationId: string, principalId: string): boolean {
+        const key = storeKey({ conversationId, kind: 'conversation', id: conversationId });
+        const data = this.records.get(key)?.value;
+        return data?.principalId === principalId && data.state === 'open'
+            && (data.retention as { mode?: string } | undefined)?.mode === 'temporary';
+    }
+
     async listRecords<Value = Record<string, unknown>>(query: StoreRecordQuery): Promise<StorePage<StoreRecord<Value>>> {
         this.assertOpen();
         const limit = query.limit ?? 50;
         if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new AgentFault('INVALID_PARAMS', '分页大小须为1至200');
-        const matching = [...this.records.values()].filter(record => record.key.kind === query.kind
-            && (query.conversationId === undefined || record.key.conversationId === query.conversationId))
+        const filter = query.conversationFilter;
+        const matching = [...this.records.values()].filter(record => {
+            if (record.key.kind !== query.kind || query.conversationId !== undefined && record.key.conversationId !== query.conversationId) return false;
+            if (!filter) return true;
+            const mode = (record.value.retention as { mode?: string } | undefined)?.mode;
+            return record.key.kind === 'conversation' && record.value.principalId === filter.principalId
+                && !(mode === 'temporary' && record.value.state === 'closed') && (!filter.mode || mode === filter.mode)
+                && (!filter.state || record.value.state === filter.state);
+        })
             .sort((left, right) => storeKey(left.key).localeCompare(storeKey(right.key)))
             .filter(record => !query.cursor || storeKey(record.key).localeCompare(query.cursor) > 0);
         const items = matching.slice(0, limit);

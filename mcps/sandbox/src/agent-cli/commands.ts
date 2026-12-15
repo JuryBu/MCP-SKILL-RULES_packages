@@ -5,6 +5,7 @@ import { AgentFault, METHOD_SPECS, SERVER_VERSION, type MethodSpec, type RpcResu
 import { GLOBAL_OPTIONS, OPTION_TYPES, parseDuration, parseJsonObject, usage, type ParsedArguments } from './arguments.js';
 import type { ProviderProtocol } from '../agent-server/providers/types.js';
 import { decodeArtifactJson } from '../agent-client/artifacts.js';
+import { getCatalogVersion } from '../agent-client/results.js';
 import { resolveContentPage, resolveRunResult } from './watch.js';
 import { saveVerifiedArtifact } from './output.js';
 import { validateBudget } from '../agent-server/state-machine.js';
@@ -18,7 +19,11 @@ const MUTATION_OPTIONS = ['command-id', 'lease-id', 'control-epoch', 'params'];
 const PAGE_OPTIONS = ['cursor', 'limit'];
 const INPUT_OPTIONS = ['text', 'input-file', 'stdin', 'attachment', 'reference'];
 const RUN_OPTIONS = ['run-id', 'run-epoch'];
-const BUDGET_OPTIONS = ['budget', 'wall-ms', 'max-model-calls', 'max-cost-micros', 'currency', 'cost-mode', 'max-output-tokens'];
+const BUDGET_OPTIONS = ['budget', 'wall-ms', 'max-model-calls', 'max-cost-micros', 'max-usd', 'max-cny', 'currency', 'cost-mode', 'max-output-tokens', 'quota-limit-id'];
+const MODEL_DECLARE_SIMPLE_OPTIONS = [
+    'model', 'route-id', 'display-name', 'context-window', 'max-output', 'max-output-tokens', 'max-input',
+    'tools', 'streaming', 'thinking', 'input-modalities', 'output-modalities', 'ttl-days', 'source-ref',
+];
 
 export interface CommandSpec {
     name: string;
@@ -51,14 +56,14 @@ export const COMMAND_SPECS: CommandSpec[] = installLifecycleCommandSpecs([
     command('help', undefined, '显示实际已接入的命令和参数', [], [], ['h']),
     command('info', 'server.info', '查看Agent Server版本、能力和状态'),
     command('doctor', 'server.info', '只检查本产品连接和进程版本，不发送模型请求', [], ['terminal']),
-    command('exec', 'runs.start', '提交正文并等待真实结果，--detach仅返回执行身份', [], [...MUTATION_OPTIONS, ...INPUT_OPTIONS, ...BUDGET_OPTIONS, 'mode', 'ttl', 'profile', 'model', 'write-root', 'detach', 'format']),
+    command('exec', 'runs.start', '提交正文并等待真实结果（未传预算默认按量交互，传预算走有界上限），--detach仅返回执行身份', [], [...MUTATION_OPTIONS, ...INPUT_OPTIONS, ...BUDGET_OPTIONS, 'interactive', 'mode', 'ttl', 'profile', 'model', 'write-root', 'detach', 'format']),
     command('conversation create', 'conversations.create', '新建会话，默认归档保存', [], [...MUTATION_OPTIONS, 'mode', 'ttl', 'profile', 'model', 'write-root', 'title', 'allow-subagents'], ['session new', 'new']),
     command('conversation list', 'conversations.list', '分页查看会话', [], [...PAGE_OPTIONS, 'mode', 'state', 'params'], ['sessions', 'session list', 'session']),
     command('conversation get', 'conversations.get', '查看会话元数据和执行快照', ['conversationId'], ['params'], ['session show']),
     command('conversation close', 'conversations.close', '关闭会话并回收所属资源', ['conversationId'], [...MUTATION_OPTIONS, 'reason'], ['session close']),
     command('conversation reopen', 'conversations.reopen', '重开尚可恢复的会话', ['conversationId'], MUTATION_OPTIONS),
-    command('conversation update', 'conversations.update', '提交下一请求使用的选项', ['conversationId'], [...MUTATION_OPTIONS, 'revision']),
-    command('session rename', 'conversations.update', '按当前版本修改会话名称', ['title'], [...MUTATION_OPTIONS, 'revision']),
+    command('conversation update', 'conversations.update', '提交下一请求使用的选项', ['conversationId'], [...MUTATION_OPTIONS, 'revision', 'expected-revision']),
+    command('session rename', 'conversations.update', '按当前版本修改会话名称', ['title'], [...MUTATION_OPTIONS, 'revision', 'expected-revision']),
     command('session mode', 'conversations.setRetention', '先预览保存方式变更，提供原preview-token后才提交', ['mode'], [...MUTATION_OPTIONS, 'ttl', 'policy-revision', 'preview-token']),
     command('attach', 'conversations.get', '查看会话，并在非观察模式申请控制', ['conversationId'], ['takeover'], ['session open', 'resume']),
     command('control claim', 'server.claimControl', '申请控制权，接管须显式加--takeover', [], [...MUTATION_OPTIONS, 'scope', 'takeover']),
@@ -69,7 +74,8 @@ export const COMMAND_SPECS: CommandSpec[] = installLifecycleCommandSpecs([
     command('events ack', 'events.ack', '确认已经展示或处理的事件游标', ['conversationId'], ['applied-cursor', 'subscription-id', 'params']),
     command('runs list', 'runs.list', '分页查看执行记录', ['conversationId'], [...PAGE_OPTIONS, 'params'], ['run list']),
     command('runs get', 'runs.get', '查看一个执行的真实状态、过程统计与实时压缩进度', ['runId'], ['run-id', 'params'], ['run show', 'status']),
-    command('runs start', 'runs.start', '用明确预算提交一轮输入', ['conversationId'], [...MUTATION_OPTIONS, ...INPUT_OPTIONS, ...BUDGET_OPTIONS, 'profile', 'model'], ['run start']),
+    command('runs start', 'runs.start', '提交一轮输入（传预算走有界上限，未传预算默认按量交互）', ['conversationId'], [...MUTATION_OPTIONS, ...INPUT_OPTIONS, ...BUDGET_OPTIONS, 'interactive', 'profile', 'model'], ['run start']),
+    command('runs start-interactive', 'runs.startInteractive', '以按量交互模式提交一轮输入（免传硬预算）', ['conversationId'], [...MUTATION_OPTIONS, ...INPUT_OPTIONS, 'profile', 'model'], ['run start-interactive', 'ask'], ['conversationId']),
     command('runs resume', 'runs.resume', '核对历史和执行代次后继续原执行', ['runId'], [...MUTATION_OPTIONS, ...RUN_OPTIONS, 'history-epoch', 'budget'], ['run resume']),
     command('cancel', 'runs.cancel', '取消原执行；--acknowledge-unknown结束已清理的本地等待，原结果及费用未知保留', ['runId'], [...MUTATION_OPTIONS, ...RUN_OPTIONS, 'reason', 'acknowledge-unknown'], ['runs cancel', 'stop']),
     command('interrupt', 'runs.interrupt', '中断至可继续的安全边界', ['runId'], [...MUTATION_OPTIONS, ...RUN_OPTIONS, 'reason'], ['runs interrupt']),
@@ -98,8 +104,8 @@ export const COMMAND_SPECS: CommandSpec[] = installLifecycleCommandSpecs([
     command('model list', 'models.list', '分页查看服务商模型目录', [], [...PAGE_OPTIONS, 'profile', 'params']),
     command('model get', 'models.get', '查看精确模型及路由能力', ['modelId'], ['profile', 'route-id', 'params']),
     command('model refresh', 'models.refresh', '显式联网刷新模型目录，不发送模型任务', [], [...MUTATION_OPTIONS, 'profile']),
-    command('model declare', 'models.declare', '提交带来源依据的精确模型条目，参数使用--params', [], [...MUTATION_OPTIONS, 'profile']),
-    command('model set', 'conversations.update', '切换当前会话下一次请求的模型', [], [...MUTATION_OPTIONS, 'profile', 'model', 'revision']),
+    command('model declare', 'models.declare', '提交人工模型声明，支持--entry/--params完整模式或--model/--context-window/--max-output极简模式', [], [...MUTATION_OPTIONS, 'profile', 'entry', 'expected-catalog-version', ...MODEL_DECLARE_SIMPLE_OPTIONS]),
+    command('model set', 'conversations.update', '切换当前会话下一次请求的模型（未传版本时自动读取最新revision）', [], [...MUTATION_OPTIONS, 'profile', 'model', 'revision', 'expected-revision']),
     command('budget configure-limit', 'budgets.configureLimit', '配置供应商跨根任务总金额上限', [], [...MUTATION_OPTIONS, 'quota-limit-id', 'currency', 'max-cost-micros', 'quota-scope-ids', 'source-ref', 'amount-mode']),
     command('budget limits', 'budgets.listLimits', '只读查看供应商总限额、已用、冻结与剩余余额', ['quotaLimitId'], ['params'], [], ['quotaLimitId']),
     command('budget reconcile', 'budgets.reconcileResponses', '按原完整响应和冻结价格复核未知预留，不重发模型或工具', [], [...MUTATION_OPTIONS, 'attempt-ids']),
@@ -130,7 +136,7 @@ export const COMMAND_SPECS: CommandSpec[] = installLifecycleCommandSpecs([
     command('changes commit', 'changes.commit', '核原restorePlanId和版本后明确提交恢复', ['restorePlanId'], MUTATION_OPTIONS),
     command('settings show', 'server.settings.get', '查看有效配置及来源', [], ['scope', 'global', 'params'], ['settings', 'config']),
     command('settings set', 'server.settings.put', '按版本更新已安装的设置', ['key', 'value'], [...MUTATION_OPTIONS, 'scope', 'global', 'revision']),
-    command('usage', 'budgets.get', '查看原根预算账本，实际usage与未知状态保持原样', [], ['root-budget-id', 'run-id', 'params'], ['cost']),
+    command('usage', 'usage.overview', '查看当前用量与供应商余额；传--root-budget-id或--run-id时读取原根预算账本', [], ['root-budget-id', 'run-id', 'profile', 'profile-id', 'params'], ['cost']),
     command('send', undefined, '发送当前草稿，忙时排到下一轮'),
     command('input current', undefined, '将草稿补充到当前人工轮'),
     command('input next', undefined, '将草稿排到下一轮'),
@@ -179,10 +185,21 @@ export function supportsServerSecretImport(): boolean {
         clientCommandId: 'schema-check', sourcePath: 'server-owned-file-reference', format: 'plain' }).success);
 }
 
+export function hasExplicitBudget(parsed: ParsedArguments, params: Record<string, unknown> = {}): boolean {
+    return params.budget !== undefined || BUDGET_OPTIONS.some(option => parsed.options[option] !== undefined);
+}
+
 export function commandEffect(command: ParsedCommand): { method?: string; writes: boolean; label: string } {
     const params = typeof command.parsed.options.params === 'string' ? parseJsonObject(command.parsed.options.params, '--params') : {};
     let method = command.spec.name === 'rpc' ? command.positionals[0] : command.spec.method;
     if (command.spec.name === 'session mode' && (command.parsed.options['preview-token'] !== undefined || params.previewToken !== undefined)) method = 'conversations.setRetention';
+    if ((command.spec.name === 'exec' || command.spec.name === 'runs start')
+        && !hasExplicitBudget(command.parsed, params)
+        && command.parsed.options.interactive !== false) method = 'runs.startInteractive';
+    if (command.spec.name === 'usage') {
+        method = command.parsed.options['root-budget-id'] !== undefined || command.parsed.options['run-id'] !== undefined || params.rootBudgetId !== undefined
+            ? 'budgets.get' : 'usage.overview';
+    }
     const writes = method ? METHOD_SPECS[method]?.writes ?? command.spec.mutates : command.spec.mutates;
     return { method, writes, label: writes ? '修改状态' : '只读/本地' };
 }
@@ -199,6 +216,12 @@ export function parseCommand(parsed: ParsedArguments): ParsedCommand {
     if (!selected) throw usage(words.length === 0 ? '非交互模式需要一个命令或明确的正文输入' : `未知命令：${words.slice(0, 2).join(' ')}`);
     const allowed = new Set([...GLOBAL_OPTIONS, ...Object.keys(selected.spec.argsSchema.options)]);
     for (const option of Object.keys(parsed.options)) if (!allowed.has(option)) throw usage(`${selected.spec.name}不接受--${option}`);
+    if (parsed.options.format !== undefined) {
+        const allowedFormats = selected.spec.name === 'export' ? ['markdown', 'jsonl'] : ['text', 'jsonl'];
+        if (!allowedFormats.includes(String(parsed.options.format))) {
+            throw usage(`${selected.spec.name} 的 --format 可选：${allowedFormats.join('|')}`);
+        }
+    }
     const positionals = words.slice(selected.length);
     if (selected.spec.name !== 'help' && positionals.length > selected.spec.argsSchema.positionals.length) throw usage(`${selected.spec.name}的位置参数过多`);
     return { spec: selected.spec, parsed, positionals };
@@ -228,7 +251,7 @@ export function renderHelp(target?: string, diagnostics = false): string {
         ...selected.map(spec => `  ${spec.name}${spec.argsSchema.positionals.map(name => spec.argsSchema.optionalPositionals?.includes(name) ? ` [${name}]` : ` <${name}>`).join(' ')}  ${spec.summary}${spec.availability().available ? '' : ' [不可用：' + spec.availability().reason + ']'}${target ? '\n    参数：' + Object.keys(spec.argsSchema.options).map(name => `--${name}`).join(' ') : ''}`),
         '',
         '正文：--text <文字>、--input-file <UTF-8文件>、--stdin三选一',
-        '预算：--budget <JSON对象>，或--wall-ms/--max-model-calls/--max-cost-micros/--currency',
+        '预算：省略预算时 exec / runs start 默认走按量交互（或用 runs start-interactive）；传 --budget / --max-cost-micros / --max-usd / --max-cny / --quota-limit-id 等严格走有界预算',
         '会话：可用--conversation <id>代替会话位置参数；临时模式使用--mode temporary；限时需--mode ttl --ttl 2h',
         '单命令JSON输出不含ANSI；诊断和交互提示写入stderr；帮助不会连接服务',
         '全局参数：' + GLOBAL_OPTIONS.filter(name => !['renderer', 'image-cache'].includes(name)).map(name => '--' + name).join(' '),
@@ -247,6 +270,20 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
         if (!method || !METHOD_SPECS[method]) throw usage('rpc仅接受当前注册表中的正式控制方法');
         if (/Secret|authenticate|hello/.test(method)) throw usage('该方法须使用专用隐藏输入通道');
     }
+    if (spec.name === 'exec' || spec.name === 'runs start') {
+        const explicitBudget = hasExplicitBudget(parsed, rawParams);
+        if (options.interactive === true && explicitBudget) {
+            throw usage('--interactive 不能与预算/金额上限参数同时使用；如需有界预算请省略 --interactive');
+        }
+        method = explicitBudget || options.interactive === false ? 'runs.start' : 'runs.startInteractive';
+    }
+    if (spec.name === 'runs start-interactive' && hasExplicitBudget(parsed, rawParams)) {
+        throw usage('runs start-interactive 不接受预算参数；如需有界预算请改用 runs start');
+    }
+    if (spec.name === 'usage') {
+        const wantsBudgetLedger = options['root-budget-id'] !== undefined || options['run-id'] !== undefined || rawParams.rootBudgetId !== undefined;
+        method = wantsBudgetLedger ? 'budgets.get' : 'usage.overview';
+    }
     if (!method) throw usage('该命令没有远程操作');
     const methodSpec = METHOD_SPECS[method];
     if (!methodSpec) return { method, result: clientFailure(new AgentFault('METHOD_NOT_AVAILABLE', '当前核心尚未安装此能力', { method })) };
@@ -254,9 +291,10 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
     const params: Record<string, unknown> = { ...rawParams };
     let pendingReferenceSources: CliReferenceSource[] = [];
     const stringOption = (name: string): string | undefined => typeof options[name] === 'string' ? options[name] as string : undefined;
-    if (['runs start', 'exec', 'input submit', 'input update'].includes(spec.name)) {
+    const isRunStartCommand = spec.name === 'runs start' || spec.name === 'runs start-interactive' || spec.name === 'exec';
+    if (isRunStartCommand || spec.name === 'input submit' || spec.name === 'input update') {
         const text = await context.readInput();
-        const field = spec.name === 'runs start' || spec.name === 'exec' ? 'input' : 'content';
+        const field = isRunStartCommand ? 'input' : 'content';
         if (text !== undefined) params[field] = { ...(params[field] as Record<string, unknown> | undefined), text };
         const content = params[field] as Record<string, unknown> | undefined;
         const references = parseCliInputReferences(String(content?.text ?? ''), { cwd: context.cwd,
@@ -271,11 +309,16 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
     if (positionalConversation && explicitConversation && positionalConversation !== explicitConversation) throw usage('会话位置参数与--conversation不同');
     let conversationId = explicitConversation ?? positionalConversation ?? context.conversationId ?? (typeof params.conversationId === 'string' ? params.conversationId : undefined);
     if (spec.name === 'exec' && !conversationId) {
-        const budget = parseBudget(parsed, params.budget);
         const explicitRootCommandId = stringOption('command-id') ?? (typeof params.clientCommandId === 'string' ? params.clientCommandId : undefined);
         let rootCommandId = explicitRootCommandId ?? randomUUID();
-        const preflight = methodSpec.schema.safeParse({ ...params, budget, conversationId: 'cli-pending-conversation', clientCommandId: rootCommandId });
-        if (!preflight.success) throw usage('exec参数不符合正式runs.start定义：' + preflight.error.issues.map(issue => issue.path.join('.') + ' ' + issue.message).join('；'));
+        const preflightPayload: Record<string, unknown> = { ...params, conversationId: 'cli-pending-conversation', clientCommandId: rootCommandId };
+        if (method === 'runs.start') {
+            preflightPayload.budget = parseBudget(parsed, params.budget);
+        } else {
+            delete preflightPayload.budget;
+        }
+        const preflight = methodSpec.schema.safeParse(preflightPayload);
+        if (!preflight.success) throw usage(`exec参数不符合正式${method}定义：` + preflight.error.issues.map(issue => issue.path.join('.') + ' ' + issue.message).join('；'));
         if (context.signal?.aborted) throw new AgentFault('FRONTEND_CANCELLED', '前台已取消，尚未创建会话或提交执行');
         if (options.detach === true && options.mode === 'temporary') throw usage('临时会话关闭即清，exec不支持--detach；请选择archive或ttl');
         const createParams = conversationCreateParams(parsed, context);
@@ -316,7 +359,7 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
         if (!conversationId) throw usage('session rename需要当前会话或--conversation');
         if (!positionals[0]) throw usage('session rename需要新的会话名称');
         params.options = { title: positionals[0] };
-        if (params.expectedRevision === undefined && options.revision === undefined) {
+        if (params.expectedRevision === undefined && options.revision === undefined && options['expected-revision'] === undefined) {
             const snapshot = await context.client.request<Record<string, unknown>>('conversations.get', { conversationId });
             if (!snapshot.ok) return { method: 'conversations.get', result: snapshot };
             params.expectedRevision = snapshot.data?.revision;
@@ -327,15 +370,21 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
     const copyOptions: Record<string, string> = {
         cursor: 'cursor', limit: 'limit', state: 'state', reason: 'reason', 'run-id': 'runId', 'run-epoch': 'expectedRunEpoch',
         'acknowledge-unknown': 'acknowledgeUnknown',
-        'history-epoch': 'expectedHistoryEpoch', revision: 'expectedRevision', after: 'afterCursor', wait: 'waitMs', 'max-bytes': 'maxBytes',
+        'history-epoch': 'expectedHistoryEpoch', after: 'afterCursor', wait: 'waitMs', 'max-bytes': 'maxBytes',
         'applied-cursor': 'appliedCursor', 'subscription-id': 'subscriptionId', 'draft-id': 'draftId', 'draft-revision': 'draftRevision',
         'target-round': 'targetRoundId', 'grace-ms': 'graceMs', 'start-round': 'startRound', 'end-round': 'endRound',
-        'last-rounds': 'lastRounds', direction: 'direction', format: 'format',
+        'last-rounds': 'lastRounds', direction: 'direction',
         'thought-mode': 'thoughtMode', 'tool-output-mode': 'toolOutputMode', 'tool-preview-chars': 'toolPreviewChars', 'thought-preview-chars': 'thoughtPreviewChars',
         'lease-id': 'controlLeaseId', 'control-epoch': 'controlEpoch',
         'workspace-revision': 'expectedWorkspaceRevision',
     };
     for (const [option, field] of Object.entries(copyOptions)) if (options[option] !== undefined) params[field] = options[option];
+    if (options.revision !== undefined && options['expected-revision'] !== undefined && options.revision !== options['expected-revision']) {
+        throw usage('--revision 与 --expected-revision 不一致');
+    }
+    const explicitRevision = options['expected-revision'] ?? options.revision;
+    if (explicitRevision !== undefined) params.expectedRevision = explicitRevision;
+    if (spec.name === 'export' && stringOption('format')) params.format = stringOption('format');
     if (spec.name === 'runs resume') {
         if (!conversationId || typeof params.runId !== 'string') throw usage('runs resume需要原runId和当前会话');
         const needRun = params.expectedRunEpoch === undefined;
@@ -393,8 +442,11 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
             params.controlEpoch = lease.controlEpoch;
         }
     }
-    if (spec.name === 'runs start' || spec.name === 'exec') {
-        params.budget = parseBudget(parsed, params.budget);
+    if (isRunStartCommand) {
+        if (spec.name === 'runs start-interactive' && !conversationId) {
+            throw usage('runs start-interactive 需要 <conversationId> 或 --conversation <id>（如需自动创建新会话请使用 exec）');
+        }
+        if (method === 'runs.start') params.budget = parseBudget(parsed, params.budget);
         const selection = { ...(stringOption('profile') ? { profileId: stringOption('profile') } : {}), ...(stringOption('model') ? { modelId: stringOption('model') } : {}) };
         const previous = params.options as Record<string, unknown> | undefined;
         if (Object.keys(selection).length) params.options = { ...previous, modelSelection: { ...(previous?.modelSelection as Record<string, unknown> | undefined), ...selection }, ...selection };
@@ -457,14 +509,27 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
             params.modelId = positionals[0] ?? stringOption('model');
             if (stringOption('route-id')) params.routeId = stringOption('route-id');
         }
+        if (spec.name === 'model declare') {
+            const early = await prepareModelDeclareParams(parsed, params, context);
+            if (early) return early;
+        }
         if (spec.name === 'model set') {
             delete params.profileId;
+            if (!conversationId) throw usage('model set需要当前会话或--conversation');
             const previous = params.options as Record<string, unknown> | undefined;
             const previousSelection = previous?.modelSelection as Record<string, unknown> | undefined;
             const selected = { profileId: stringOption('profile') ?? previousSelection?.profileId ?? previous?.profileId,
                 modelId: stringOption('model') ?? previousSelection?.modelId ?? previous?.modelId };
             if (typeof selected.profileId !== 'string' || !selected.profileId || typeof selected.modelId !== 'string' || !selected.modelId) throw usage('model set需要明确--profile和--model');
             params.options = { ...previous, ...selected, modelSelection: { ...previousSelection, ...selected } };
+            if (params.expectedRevision === undefined) {
+                const snapshot = await context.client.request<Record<string, unknown>>('conversations.get', { conversationId });
+                if (!snapshot.ok) return { method: 'conversations.get', result: snapshot };
+                if (!Number.isSafeInteger(snapshot.data?.revision) || Number(snapshot.data?.revision) < 0) {
+                    return { method: 'conversations.get', result: clientFailure(new AgentFault('PROTOCOL_MISMATCH', '当前会话快照缺少有效revision')) };
+                }
+                params.expectedRevision = snapshot.data!.revision;
+            }
         }
     }
     if (spec.name === 'budget configure-limit') {
@@ -491,13 +556,26 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
         if (!Array.isArray(params.attemptIds) || params.attemptIds.length === 0) throw usage('budget reconcile 需要 --attempt-ids 指定至少一个原 attemptId');
     }
     if (spec.name === 'usage') {
-        params.rootBudgetId = stringOption('root-budget-id') ?? params.rootBudgetId;
-        if (!params.rootBudgetId && stringOption('run-id') && conversationId) {
-            const run = await context.client.request<Record<string, unknown>>('runs.get', { conversationId, runId: stringOption('run-id') });
-            if (!run.ok) return { method: 'runs.get', result: run };
-            params.rootBudgetId = run.data?.rootRunId ?? run.data?.runId;
+        if (method === 'budgets.get') {
+            params.rootBudgetId = stringOption('root-budget-id') ?? params.rootBudgetId;
+            if (!params.rootBudgetId && stringOption('run-id') && conversationId) {
+                const run = await context.client.request<Record<string, unknown>>('runs.get', { conversationId, runId: stringOption('run-id') });
+                if (!run.ok) return { method: 'runs.get', result: run };
+                params.rootBudgetId = run.data?.rootRunId ?? run.data?.runId;
+            }
+            delete params.runId;
+            delete params.conversationId;
+            delete params.profileId;
+        } else {
+            const optProfile = stringOption('profile');
+            const optProfileId = stringOption('profile-id');
+            if (optProfile && optProfileId && optProfile !== optProfileId) throw usage('--profile 与 --profile-id 不一致');
+            const profileId = optProfileId ?? optProfile ?? (typeof params.profileId === 'string' ? params.profileId : undefined);
+            if (conversationId) params.conversationId = conversationId;
+            if (profileId) params.profileId = profileId;
+            delete params.runId;
+            delete params.rootBudgetId;
         }
-        delete params.runId;
     }
     if (spec.name === 'artifact show' || spec.name === 'artifact save') {
         const artifactId = positionals[0] ?? params.artifactId;
@@ -557,11 +635,11 @@ export async function executeCommand(command: ParsedCommand, context: ExecuteCon
         clientCommandId = prepared.data.clientCommandId;
     }
     if (clientCommandId) params.clientCommandId = clientCommandId;
-    const inputField = spec.name === 'runs start' || spec.name === 'exec' ? 'input' : 'content';
+    const inputField = isRunStartCommand ? 'input' : 'content';
     const existingInput = params[inputField] as { text?: string; references?: unknown[] } | undefined;
-    if (['runs start', 'exec', 'input submit', 'input update'].includes(spec.name) && (pendingReferenceSources.length || existingInput?.references?.length)) {
+    if ((isRunStartCommand || spec.name === 'input submit' || spec.name === 'input update') && (pendingReferenceSources.length || existingInput?.references?.length)) {
         if (!conversationId || !clientCommandId) throw usage('附件输入需要明确会话和原提交命令ID');
-        const field = spec.name === 'runs start' || spec.name === 'exec' ? 'input' : 'content';
+        const field = isRunStartCommand ? 'input' : 'content';
         const content = params[field] as { text: string; references?: unknown[] };
         params[field] = await prepareCliInputReferences(context.client, { conversationId, commandId: clientCommandId,
             cwd: context.cwd, text: content.text, existing: content.references, sources: pendingReferenceSources, signal: context.signal });
@@ -598,20 +676,191 @@ export function conversationCreateParams(parsed: ParsedArguments, context: Pick<
     return { ...base, retention, options: conversationOptions, callerHost: 'standalone-cli', callerConversationId: null };
 }
 
+function parseDecimalToMicros(raw: string, optionName: string): number {
+    const trimmed = raw.trim();
+    if (!/^(?:0|[1-9]\d*)(?:\.\d{1,6})?$/.test(trimmed)) {
+        throw usage(`${optionName} 须为非负十进制金额（最多 6 位小数）`);
+    }
+    const [whole, fraction = ''] = trimmed.split('.');
+    const micros = BigInt(whole) * 1_000_000n + BigInt(fraction.padEnd(6, '0'));
+    if (micros > BigInt(Number.MAX_SAFE_INTEGER)) throw usage(`${optionName} 超出安全整数上限`);
+    return Number(micros);
+}
+
+function parseModalitiesOption(raw: string | undefined, optionName: string): string[] {
+    if (raw === undefined) return ['text'];
+    const items = [...new Set(raw.split(',').map(item => item.trim().toLowerCase()).filter(Boolean))];
+    if (!items.length || items.some(item => !/^[a-z0-9._/-]+$/.test(item))) {
+        throw usage(`${optionName} 须为逗号分隔的非空模态名称，例如 text,image`);
+    }
+    return items;
+}
+
+function maxOutputParameterSpec(protocol: string, maxOutputTokens: number): Record<string, unknown> {
+    if (protocol === 'gemini') {
+        return { type: 'integer', min: 1, max: maxOutputTokens, wirePath: 'generationConfig.maxOutputTokens' };
+    }
+    if (protocol === 'openai_responses') {
+        return { type: 'integer', min: 1, max: maxOutputTokens, wirePath: 'max_output_tokens' };
+    }
+    if (protocol === 'anthropic') {
+        return { type: 'integer', min: 1, max: maxOutputTokens, wirePath: 'max_tokens', required: true };
+    }
+    return { type: 'integer', min: 1, max: maxOutputTokens, wirePath: 'max_tokens' };
+}
+
+async function prepareModelDeclareParams(
+    parsed: ParsedArguments,
+    params: Record<string, unknown>,
+    context: ExecuteContext,
+): Promise<CommandExecution | undefined> {
+    const options = parsed.options;
+    const stringOption = (name: string): string | undefined => typeof options[name] === 'string' ? options[name] as string : undefined;
+    const profileId = stringOption('profile') ?? (typeof params.profileId === 'string' ? params.profileId : undefined);
+    if (!profileId) throw usage('model declare 需要 --profile <配置ID>');
+    params.profileId = profileId;
+
+    const rawEntryOption = stringOption('entry');
+    if (rawEntryOption !== undefined) {
+        if (params.entry !== undefined) throw usage('model declare 不能同时使用 --entry 和 --params.entry');
+        params.entry = parseJsonObject(rawEntryOption, '--entry');
+    }
+
+    const rawExpectedCatalogVersion = stringOption('expected-catalog-version');
+    if (rawExpectedCatalogVersion !== undefined) {
+        const expectedVersion = rawExpectedCatalogVersion === '' || rawExpectedCatalogVersion === 'null' ? null : rawExpectedCatalogVersion;
+        if (params.expectedCatalogVersion !== undefined && params.expectedCatalogVersion !== expectedVersion) {
+            throw usage('--expected-catalog-version 与 --params 中的 expectedCatalogVersion 不一致');
+        }
+        params.expectedCatalogVersion = expectedVersion;
+    }
+
+    const hasSimpleFlags = MODEL_DECLARE_SIMPLE_OPTIONS.some(option => options[option] !== undefined);
+    if (params.entry !== undefined) {
+        if (hasSimpleFlags) {
+            throw usage('model declare 完整模式（--entry/--params.entry）不能与简化标志（如 --context-window/--max-output）混用');
+        }
+        if (params.expectedCatalogVersion === undefined) {
+            const listed = await context.client.request<Record<string, unknown>>('models.list', { profileId, limit: 1 });
+            if (!listed.ok) return { method: 'models.list', result: listed };
+            params.expectedCatalogVersion = getCatalogVersion(listed) ?? null;
+        }
+        return undefined;
+    }
+
+    const modelId = stringOption('model')?.trim();
+    if (!modelId) throw usage('model declare 简化模式需要 --model <模型ID>（或使用 --entry / --params 提交完整条目）');
+    const contextWindow = options['context-window'];
+    if (typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow < 1) {
+        throw usage('model declare 简化模式需要明确 --context-window <正整数>（CLI 不会假造未知上下文窗口）');
+    }
+    if (options['max-output'] !== undefined && options['max-output-tokens'] !== undefined && options['max-output'] !== options['max-output-tokens']) {
+        throw usage('--max-output 与 --max-output-tokens 不一致');
+    }
+    const maxOutput = options['max-output'] ?? options['max-output-tokens'];
+    if (typeof maxOutput !== 'number' || !Number.isSafeInteger(maxOutput) || maxOutput < 1) {
+        throw usage('model declare 简化模式需要明确 --max-output <正整数>（CLI 不会假造未知输出上限）');
+    }
+    const maxInput = options['max-input'];
+    if (maxInput !== undefined && (typeof maxInput !== 'number' || !Number.isSafeInteger(maxInput) || maxInput < 1)) {
+        throw usage('--max-input 须为正安全整数');
+    }
+    const ttlDays = options['ttl-days'] ?? 90;
+    if (typeof ttlDays !== 'number' || !Number.isSafeInteger(ttlDays) || ttlDays < 1 || ttlDays > 3650) {
+        throw usage('--ttl-days 须为 1 至 3650 之间的正整数');
+    }
+    const inputModalities = parseModalitiesOption(stringOption('input-modalities'), '--input-modalities');
+    const outputModalities = parseModalitiesOption(stringOption('output-modalities'), '--output-modalities');
+
+    const needCatalogVersion = params.expectedCatalogVersion === undefined;
+    const [profileResult, catalogResult] = await Promise.all([
+        context.client.request<Record<string, unknown>>('profiles.get', { profileId }),
+        needCatalogVersion ? context.client.request<Record<string, unknown>>('models.list', { profileId, limit: 1 }) : undefined,
+    ]);
+    if (!profileResult.ok) return { method: 'profiles.get', result: profileResult };
+    if (catalogResult && !catalogResult.ok) return { method: 'models.list', result: catalogResult };
+    const profileValue = profileResult.data as Record<string, unknown> | undefined;
+    const profile = (profileValue?.profile ?? profileValue) as Record<string, unknown> | undefined;
+    const protocol = typeof profile?.protocol === 'string' && profile.protocol ? profile.protocol : undefined;
+    const baseUrl = typeof profile?.baseUrl === 'string' && profile.baseUrl ? profile.baseUrl : undefined;
+    if (!protocol || !baseUrl) {
+        return { method: 'profiles.get', result: clientFailure(new AgentFault('PROTOCOL_MISMATCH', '服务商配置缺少有效 protocol 或 baseUrl，无法展开模型声明')) };
+    }
+    if (needCatalogVersion) params.expectedCatalogVersion = getCatalogVersion(catalogResult) ?? null;
+
+    const endpoint = baseUrl.replace(/\/+$/, '');
+    const routeId = stringOption('route-id') ?? null;
+    const nowMs = Date.now();
+    const observedAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlDays * 86_400_000).toISOString();
+    const sourceRef = stringOption('source-ref') ?? 'cli:model-declare';
+    const scope = { endpoint, modelId, routeId };
+    const baseEvidence = {
+        source: 'manual' as const,
+        sourceRef,
+        observedAt,
+        expiresAt,
+        scope,
+        version: `manual-cli-${observedAt}`,
+        confidence: 'declared' as const,
+    };
+    const supported = <Value>(value: Value) => ({ ...baseEvidence, status: 'supported' as const, value });
+    const unknown = () => ({ ...baseEvidence, status: 'unknown' as const, value: null });
+
+    params.entry = {
+        modelId,
+        displayName: stringOption('display-name') ?? modelId,
+        protocol,
+        routeId,
+        contextWindow: supported(contextWindow),
+        ...(maxInput !== undefined ? { maxInputTokens: supported(maxInput) } : {}),
+        ...(options.thinking !== undefined ? { thinking: supported(options.thinking === true) } : {}),
+        maxOutputTokens: supported(maxOutput),
+        inputModalities: supported(inputModalities),
+        outputModalities: supported(outputModalities),
+        tools: options.tools !== undefined ? supported(options.tools === true) : unknown(),
+        streaming: options.streaming !== undefined ? supported(options.streaming === true) : unknown(),
+        parameters: {
+            maxOutputTokens: supported(maxOutputParameterSpec(protocol, maxOutput)),
+        },
+        pricing: unknown(),
+        rawMetadata: { declaredBy: 'sandbox_agent_cli' },
+        retired: false,
+        contextLimitMode: protocol === 'gemini' || protocol === 'anthropic' ? 'separate' : 'combined',
+    };
+    return undefined;
+}
+
 export function parseBudget(parsed: ParsedArguments, fallback?: unknown): Record<string, unknown> {
     const options = parsed.options;
     const budget = typeof options.budget === 'string' ? parseJsonObject(options.budget, '--budget') : fallback && typeof fallback === 'object' && !Array.isArray(fallback) ? { ...fallback as Record<string, unknown> } : {};
     const fields: Record<string, string> = {
         'wall-ms': 'wallMs', 'max-model-calls': 'maxModelCalls', 'max-cost-micros': 'maxCostMicros', currency: 'currency',
-        'cost-mode': 'costMode', 'max-output-tokens': 'maxOutputTokens',
+        'cost-mode': 'costMode', 'max-output-tokens': 'maxOutputTokens', 'quota-limit-id': 'quotaLimitId',
     };
     for (const [option, field] of Object.entries(fields)) if (options[option] !== undefined) budget[field] = options[option];
-    if (Object.keys(budget).length === 0) throw new AgentFault('BUDGET_REQUIRED', '提交执行需要明确预算，尚未发送模型请求', { recovery: 'sandbox_agent help runs start' });
+    const maxUsd = typeof options['max-usd'] === 'string' ? options['max-usd'] : undefined;
+    const maxCny = typeof options['max-cny'] === 'string' ? options['max-cny'] : undefined;
+    if (maxUsd !== undefined && maxCny !== undefined) throw usage('--max-usd 与 --max-cny 不能同时指定');
+    if (maxUsd !== undefined || maxCny !== undefined) {
+        if (options['max-cost-micros'] !== undefined || budget.maxCostMicros !== undefined) {
+            throw usage('--max-usd/--max-cny 不能与 --max-cost-micros 或 --budget.maxCostMicros 同时指定');
+        }
+        const targetCurrency = maxUsd !== undefined ? 'USD' : 'CNY';
+        const optionName = maxUsd !== undefined ? '--max-usd' : '--max-cny';
+        if (typeof budget.currency === 'string' && budget.currency !== targetCurrency) {
+            throw usage(`${optionName} 与已指定的币种 ${budget.currency} 冲突`);
+        }
+        budget.currency = targetCurrency;
+        budget.maxCostMicros = parseDecimalToMicros((maxUsd ?? maxCny)!, optionName);
+    }
+    if (Object.keys(budget).length === 0) {
+        throw new AgentFault('BUDGET_REQUIRED', '提交有界预算执行需要明确预算，尚未发送模型请求；如需按量交互请省略预算参数或使用 runs start-interactive', { recovery: 'sandbox_agent help runs start' });
+    }
     budget.wallMs ??= 3_600_000;
     budget.maxModelCalls ??= 128;
-    budget.maxOutputTokens ??= 4096;
     budget.costMode ??= 'hard';
     validateBudget(budget, Date.now());
-    if (!Number.isSafeInteger(budget.maxOutputTokens) || Number(budget.maxOutputTokens) < 1) throw usage('maxOutputTokens须为有限正整数');
+    if (budget.maxOutputTokens !== undefined && (!Number.isSafeInteger(budget.maxOutputTokens) || Number(budget.maxOutputTokens) < 1)) throw usage('maxOutputTokens须为有限正整数');
     return budget;
 }

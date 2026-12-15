@@ -104,7 +104,17 @@ function listRecords(query: StoreRecordQuery): StorePage<StoreRecord> {
     const limit = query.limit ?? 50;
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new AgentFault('INVALID_PARAMS', '分页大小须为1至200');
     const scoped = query.conversationId !== undefined;
-    const rows = scoped
+    const filter = query.conversationFilter;
+    const rows = filter
+        ? database!.prepare(`SELECT record_key,revision,value_json FROM store_records
+            WHERE kind = 'conversation' AND kind = ? AND record_key > ?
+            AND (? IS NULL OR scope_id = ?) AND json_extract(value_json,'$.principalId') = ?
+            AND NOT (json_extract(value_json,'$.retention.mode') = 'temporary' AND json_extract(value_json,'$.state') = 'closed')
+            AND (? IS NULL OR json_extract(value_json,'$.retention.mode') = ?)
+            AND (? IS NULL OR json_extract(value_json,'$.state') = ?)
+            ORDER BY record_key LIMIT ?`).all(query.kind, query.cursor ?? '', scoped ? query.conversationId ?? '' : null,
+                query.conversationId ?? '', filter.principalId, filter.mode ?? null, filter.mode ?? null, filter.state ?? null, filter.state ?? null, limit + 1)
+        : scoped
         ? database!.prepare('SELECT record_key,revision,value_json FROM store_records WHERE kind = ? AND scope_id = ? AND record_key > ? ORDER BY record_key LIMIT ?')
             .all(query.kind, query.conversationId ?? '', query.cursor ?? '', limit + 1)
         : database!.prepare('SELECT record_key,revision,value_json FROM store_records WHERE kind = ? AND record_key > ? ORDER BY record_key LIMIT ?')

@@ -9,6 +9,7 @@ import { MemoryStore } from './storage/memory.js';
 import type { ContentWrite, InteractionData, ReceiptKey, RetentionSweepResult, StoreKey, StorePort, StoreRecord, StoredReceipt, StoreTransition } from './storage/port.js';
 import { ExecutionRegistry, SerialScheduler } from './scheduler.js';
 import { isTerminal, requireRunEpoch, transitionRun, validateBudget } from './state-machine.js';
+import { mergeConversationOptions, runCounts } from './runtime-ux.js';
 import { recoverRun } from './recovery.js';
 import { isReleasedUnknownWait, isStoppedUnknownWait } from './cleanup-reconciliation.js';
 import { ProviderFault } from './providers/types.js';
@@ -221,6 +222,7 @@ export interface AgentExecutor {
 }
 
 export interface AgentRuntimeOptions {
+    serverIdentity?: { serverInstanceId: string; pid: number; startedAt: string };
     store?: StorePort;
     now?: () => number;
     executor?: AgentExecutor;
@@ -1771,10 +1773,13 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         if (method === 'conversations.prepareTemporaryCreate') return { ok: true, data: temporaryCreateCommands.issue(client, now()) };
         if (method === 'server.info') return { ok: true, data: { protocolVersion: PROTOCOL_VERSION, serverVersion: SERVER_VERSION,
             capabilities: { ...store.capabilities, executor: Boolean(executor), automaticModelExecution: false }, accepting,
-            activeRunCount: liveRuns.size, methods: Object.keys(METHOD_SPECS), controlLeaseMs: CONTROL_LEASE_MS,
+            ...options.serverIdentity, ...runCounts(liveRuns, liveInteractions),
+            methods: Object.keys(METHOD_SPECS), controlLeaseMs: CONTROL_LEASE_MS,
             temporaryClosedMetadata: store.temporaryMetadataUsage?.() ?? null } };
         if (method === 'conversations.list') {
-            const page = await store.listRecords<ConversationData>({ kind: 'conversation', limit: Number(params.limit ?? 50), cursor: params.cursor as string | undefined });
+            const page = await store.listRecords<ConversationData>({ kind: 'conversation', limit: Number(params.limit ?? 50),
+                cursor: params.cursor as string | undefined, conversationFilter: { principalId: client.principalId,
+                    mode: params.mode as string | undefined, state: params.state as string | undefined } });
             const items = page.items.filter(record => record.value.principalId === client.principalId
                 && !(record.value.state === 'closed' && record.value.retention.mode === 'temporary')
                 && (!params.state || record.value.state === params.state) && (!params.mode || record.value.retention.mode === params.mode))
@@ -2522,8 +2527,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                 if (!isTerminal(run) && run.state !== 'outcome_unknown') await stopRun(await getConversation(run.conversationId, undefined, true),
                     await getRun(run.conversationId, run.runId), 'cancelled', 'SERVER_SHUTDOWN');
             }
+            const counts = runCounts(liveRuns, liveInteractions);
             return standaloneCommit([], [], { shutdown: true, mode: command.params.mode, graceMs: command.params.graceMs ?? 30_000,
-                activeRuns: liveRuns.size }, command);
+                activeRuns: counts.activeRunCount, ...counts }, command);
         }
         const conversation = await getConversation(String(command.params.conversationId), command.client);
         await requireConversationControl(conversation, command);
@@ -2535,7 +2541,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             if (command.params.expectedRevision !== revision) throw new AgentFault('REVISION_CONFLICT', '会话配置版本已变化', { currentRevision: revision });
             const updates = command.params.options as Record<string, unknown>;
             if ('retention' in updates || 'mode' in updates || 'ttlDurationMs' in updates) throw new AgentFault('INVALID_PARAMS', '保存方式转换须通过conversations.setRetention预览');
-            const nextOptions = { ...conversation.value.options, ...updates };
+            const nextOptions = mergeConversationOptions(conversation.value.options, updates);
             const policyChanged = permissionConfiguration(conversation.value.options) !== permissionConfiguration(nextOptions);
             if (policyChanged) await requireIdleResources(conversation.value, { allowEndedUnknownWait: true });
             conversation.value.options = nextOptions;

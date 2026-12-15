@@ -154,6 +154,7 @@ export class ConversationMonitor {
 
 export async function waitForExecution(client: AgentClient, conversationId: string, runId: string, options: {
     event?: (event: AgentEvent) => void | Promise<void>;
+    onRunObserved?: (run: Record<string, unknown>) => void;
     signal?: AbortSignal;
     nonInteractive?: boolean;
     afterCursor?: string;
@@ -168,6 +169,7 @@ export async function waitForExecution(client: AgentClient, conversationId: stri
             const result = await client.request<Record<string, unknown>>('runs.get', { conversationId, runId });
             if (!result.ok || !result.data) return result;
             const run = result.data;
+            if (!options.signal?.aborted) options.onRunObserved?.(run);
             if (run.state === 'outcome_unknown' || run.cleanupState === 'unconfirmed') return resolveRunResult(client, conversationId, result);
             if (['succeeded', 'failed', 'cancelled', 'paused'].includes(String(run.state))) {
                 if (['released', 'not_needed'].includes(String(run.cleanupState))) return resolveRunResult(client, conversationId,
@@ -184,19 +186,54 @@ export async function waitForExecution(client: AgentClient, conversationId: stri
     } finally { await monitor.stop(); }
 }
 
-export async function cancelExecution(client: AgentClient, conversationId: string, runId: string, timeoutMs = 30_000): Promise<RpcResult> {
-    let snapshot = await client.request<Record<string, unknown>>('runs.get', { conversationId, runId });
-    if (!snapshot.ok || !snapshot.data) return snapshot;
-    if (!['succeeded', 'failed', 'cancelled', 'outcome_unknown'].includes(String(snapshot.data.state))) {
-        const cancelled = await client.request('runs.cancel', { conversationId, runId, expectedRunEpoch: snapshot.data.runEpoch, reason: '人工前台请求取消' });
-        if (!cancelled.ok) return cancelled;
+export interface CancelExecutionOptions {
+    expectedRunEpoch?: number;
+    reason?: string;
+}
+
+export async function cancelExecution(
+    client: AgentClient,
+    conversationId: string,
+    runId: string,
+    timeoutMs = 30_000,
+    options: CancelExecutionOptions = {},
+): Promise<RpcResult> {
+    const fixedEpoch = typeof options.expectedRunEpoch === 'number'
+        && Number.isSafeInteger(options.expectedRunEpoch)
+        && options.expectedRunEpoch >= 1
+        ? options.expectedRunEpoch
+        : undefined;
+    if (fixedEpoch === undefined) {
+        return clientFailure(new AgentFault(
+            'STALE_RUN_EPOCH',
+            '前台尚未确认当前执行代次，本次未自动读取最新代次并取消；请先查询 runs.get 确认最新状态后再重试取消',
+            { conversationId, runId },
+        ));
+    }
+    const cancelled = await client.request<Record<string, unknown>>('runs.cancel', {
+        conversationId,
+        runId,
+        expectedRunEpoch: fixedEpoch,
+        reason: options.reason ?? '人工前台请求取消',
+    });
+    if (!cancelled.ok) return cancelled;
+    if (cancelled.data && typeof cancelled.data === 'object') {
+        const data = cancelled.data;
+        if (data.state === 'outcome_unknown') return cancelled;
+        if (['succeeded', 'failed', 'cancelled'].includes(String(data.state))
+            && ['released', 'not_needed'].includes(String(data.cleanupState))) {
+            return resolveRunResult(client, conversationId, cancelled);
+        }
     }
     const deadline = Date.now() + timeoutMs;
     while (true) {
-        snapshot = await client.request<Record<string, unknown>>('runs.get', { conversationId, runId });
+        const snapshot = await client.request<Record<string, unknown>>('runs.get', { conversationId, runId });
         if (!snapshot.ok || !snapshot.data) return snapshot;
         if (snapshot.data.state === 'outcome_unknown') return snapshot;
-        if (['succeeded', 'failed', 'cancelled'].includes(String(snapshot.data.state)) && ['released', 'not_needed'].includes(String(snapshot.data.cleanupState))) return resolveRunResult(client, conversationId, snapshot);
+        if (['succeeded', 'failed', 'cancelled'].includes(String(snapshot.data.state))
+            && ['released', 'not_needed'].includes(String(snapshot.data.cleanupState))) {
+            return resolveRunResult(client, conversationId, snapshot);
+        }
         if (Date.now() >= deadline) return clientFailure(new AgentFault('CLEANUP_UNCONFIRMED', '取消已请求，资源收尾仍待确认，请查询原执行', { conversationId, runId }, true));
         await new Promise<void>(resolveWait => setTimeout(resolveWait, 100));
     }

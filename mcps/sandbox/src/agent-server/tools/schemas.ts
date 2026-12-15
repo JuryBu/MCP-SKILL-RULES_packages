@@ -77,9 +77,10 @@ export const MODEL_FUNCTION_SCHEMAS: readonly ModelFunctionSchema[] = [
         parameters: { type: 'object', additionalProperties: false, required: ['path'], properties: {
             path: stringPath, limit: { type: 'integer', minimum: 1, maximum: 200 }, cursor: { type: 'string' },
         } } },
-    { type: 'function', name: 'run_command', description: '执行普通程序及明确参数，工作目录和声明写集合须在获准工作区；遵守当前任务规则，不得读取控制凭据或修改控制文件。危险动作先交主调用方批准。Windows Job限制整树内存、超时和输出，取消或结束回收派生进程；命中本机禁止操作时暂停并停止自动重试。输出保留原始Base64及解码来源，候选编码按outputDecoding核对。application 须传程序的绝对路径。Windows 下执行内联脚本优先直接调用解释器并经 stdin 传入代码（如 node.exe 传 ["-"]、python.exe 传 ["-"]、powershell.exe 传 ["-NoProfile","-Command","-"]），避免 cmd.exe /c 双引号转义破坏。子进程可查找系统和开发工具，PATH 已排除工作区、受保护目录和无效路径，查询已安装环境可用tool_catalog搜索sandbox.sandbox_status，再用目录toolId加载。',
+    { type: 'function', name: 'run_command', description: '执行普通程序及明确参数，工作目录和声明写集合须在获准工作区；遵守当前任务规则，不得读取控制凭据或修改控制文件。危险动作先交主调用方批准。Windows Job限制整树内存、超时和输出，取消或结束回收派生进程；命中本机禁止操作时停止该动作，不得绕过。输出保留原始Base64及解码来源，候选编码按outputDecoding核对。application 可用完整绝对路径；Windows 也可用可信 PATH 中的程序名，如 git、python、node（只查 .exe，不查当前目录）。Windows 下执行内联脚本优先直接调用解释器并经 stdin 传入代码（如 node.exe 传 ["-"]、python.exe 传 ["-"]、powershell.exe 传 ["-NoProfile","-Command","-"]），避免 cmd.exe /c 双引号转义破坏。子进程可查找系统和开发工具，PATH 已排除工作区、受保护目录和无效路径，查询已安装环境可用tool_catalog搜索sandbox.sandbox_status，再用目录toolId加载。',
         parameters: { type: 'object', additionalProperties: false, required: ['application', 'cwd'], properties: {
-            application: stringPath, args: { type: 'array', items: { type: 'string' }, maxItems: 256 }, cwd: stringPath,
+            application: { type: 'string', description: '完整绝对路径，或 Windows 可信 PATH 中的程序名（如 git、python、node，限 .exe）' },
+            args: { type: 'array', items: { type: 'string' }, maxItems: 256 }, cwd: stringPath,
             stdin: { type: 'string', maxLength: 262144, description: '可选UTF-8标准输入，上限256KiB，写入后自动EOF；Windows下推荐经此直接向node/python/powershell投递内联脚本' }, timeoutMs: { type: 'integer', minimum: 100, maximum: 3600000 },
             maxMemoryMB: { type: 'integer', minimum: 16, maximum: 4096 }, maxOutputBytes: { type: 'integer', minimum: 1024, maximum: 1048576 },
             writeSet: { type: 'array', items: stringPath, maxItems: 200, description: '已知会修改的文件，未覆盖效果在回执中单列' },

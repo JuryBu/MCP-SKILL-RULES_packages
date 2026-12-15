@@ -231,6 +231,7 @@ export interface StorePage<Value> {
 export interface StoreRecordQuery {
     kind: StoreKind;
     conversationId?: string | null;
+    conversationFilter?: { principalId: string; mode?: string; state?: string };
     cursor?: string;
     limit?: number;
 }

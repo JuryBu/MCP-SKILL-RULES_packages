@@ -12,6 +12,7 @@ import type { ProviderDispatcher } from './providers/dispatch.js';
 import type { UpperBound } from './accounting/budget-ledger.js';
 import type { ToolRouter } from './tools/router.js';
 import type { BoundToolContext, ToolExecutionResult, TrustedToolContext } from './tools/types.js';
+import { inspectMcpOutcome, requiresToolOutcomeReconciliation } from './tools/remote-outcome.js';
 import { assertChildExecutionBounds, canUseInternalDelegation } from './delegation/execution-plan.js';
 import { DELEGATION_FUNCTION_SCHEMAS } from './tools/delegation.js';
 import { hasMcpToolImageReferences } from './media/tool-results.js';
@@ -221,6 +222,7 @@ export interface ProviderApprovalContinuationState {
     pendingToolId: string;
     published: JsonValue[];
     confirmedToolEffects?: ConfirmedToolEffect[];
+    protectedPathRefused?: boolean;
 }
 
 export interface ConfirmedToolEffect {
@@ -242,6 +244,26 @@ function localPolicyError(result: ToolResult): JsonObject | undefined {
     const details = objectValue(error?.details);
     return reply?.ok === false && error?.code !== 'APPROVAL_REQUIRED'
         && details?.localPolicyViolation === true && details.source === 'local' ? error : undefined;
+}
+
+function isProtectedPathPolicyError(error: JsonObject): boolean {
+    return error.code === 'TOOL_NOT_ALLOWED' && objectValue(error.details)?.policy === 'protected_path';
+}
+
+function redactProtectedPathRefusal(result: ToolResult): ToolResult {
+    const error = localPolicyError(result);
+    if (!error || !isProtectedPathPolicyError(error)) return result;
+    const evidence = inspectMcpOutcome(error);
+    const notStarted = error.mayHaveStarted === false && !evidence.unknown && !evidence.pending;
+    const reviewRequired = !notStarted || objectValue(error.details)?.pauseConversation === true;
+    return { ...result, result: { ok: false, error: {
+        code: 'TOOL_NOT_ALLOWED', mayHaveStarted: !notStarted, retryable: false,
+        message: reviewRequired ? '本机策略拒绝访问受保护路径，请交主调用方核对。'
+            : '本机策略拒绝访问受保护路径，原动作未执行。请改用获准的资料或放弃这一步，不要重试或绕过策略。',
+        ...(typeof error.actionId === 'string' ? { actionId: error.actionId } : {}),
+        ...(typeof error.attemptId === 'string' ? { attemptId: error.attemptId } : {}),
+        details: { localPolicyViolation: true, source: 'local', policy: 'protected_path', reviewRequired },
+    } } };
 }
 
 function localPolicyFailure(error: unknown, context: BoundToolContext): ToolExecutionResult {
@@ -294,6 +316,7 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
         let confirmedAttemptId: string | undefined;
         const published: JsonValue[] = [];
         const confirmedToolEffects: ConfirmedToolEffect[] = [];
+        let protectedPathRefused = false;
         const existingMetrics = (context.snapshot as unknown as { metrics?: import('./run-metrics.js').RunProcessMetrics | null }).metrics ?? null;
         const metrics = new RunMetricsCollector(
             { runId: context.snapshot.runId, runEpoch: context.snapshot.runEpoch },
@@ -401,30 +424,46 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                     actionId: context.snapshot.runId, attemptId: confirmedAttemptId ?? context.snapshot.runId });
                 return services.tools.suspendForApproval(trusted);
             };
-            const pauseForLocalPolicy = async (state: ProviderApprovalContinuationState, refused: ToolResult,
-                refusedIndex = state.nextToolCallIndex): Promise<ExecutorOutcome> => {
-                const error = localPolicyError(refused)!;
-                const actionId = state.toolActionIds![refusedIndex];
+            const policyDisposition = (result: ToolResult): 'replan' | 'pause' | undefined => {
+                const error = localPolicyError(result);
+                if (!error) return undefined;
+                if (!isProtectedPathPolicyError(error) || error.mayHaveStarted !== false
+                    || objectValue(error.details)?.reviewRequired !== false || protectedPathRefused) return 'pause';
+                protectedPathRefused = true;
+                return 'replan';
+            };
+            const skipFollowingTools = async (state: ProviderApprovalContinuationState, refused: ToolResult,
+                stopReason: 'LOCAL_POLICY_REVIEW_REQUIRED' | 'LOCAL_POLICY_ALTERNATIVE_REQUIRED'): Promise<string[]> => {
                 const skippedToolCalls: string[] = [];
                 for (let index = state.nextToolCallIndex + 1; index < state.response.toolCalls.length; index++) {
                     const call = state.response.toolCalls[index];
                     const skipped: ToolResult = { callId: call.callId, name: call.name, isError: true,
                         result: { ok: false, disposition: 'not_executed', error: { code: 'TOOL_NOT_EXECUTED',
-                            message: '本机策略拒绝已暂停当前执行，该工具尚未执行', retryable: false, mayHaveStarted: false,
+                            message: stopReason === 'LOCAL_POLICY_REVIEW_REQUIRED' ? '本机策略拒绝已暂停当前执行，该工具尚未执行'
+                                : '前一步被本机策略拒绝，该工具未执行，请重新选择获准的做法。',
+                            retryable: false, mayHaveStarted: false,
                             actionId: state.toolActionIds![index], attemptId: state.response.attemptId,
-                            details: { source: 'local', blockedByCallId: refused.callId, stopReason: 'LOCAL_POLICY_REVIEW_REQUIRED' } } } };
+                            details: { source: 'local', blockedByCallId: refused.callId, stopReason } } } };
                     await context.recordStep({ kind: 'tool', operationId: state.toolOperationIds[index], stepId: state.stepId,
                         originStepId: state.stepId, actionId: state.toolActionIds![index], protocol: state.protocol, result: skipped });
                     state.results.push(skipped);
                     skippedToolCalls.push(call.callId);
                 }
+                return skippedToolCalls;
+            };
+            const pauseForLocalPolicy = async (state: ProviderApprovalContinuationState, refused: ToolResult,
+                refusedIndex = state.nextToolCallIndex): Promise<ExecutorOutcome> => {
+                const error = localPolicyError(refused)!;
+                const actionId = state.toolActionIds![refusedIndex];
+                const skippedToolCalls = await skipFollowingTools(state, refused, 'LOCAL_POLICY_REVIEW_REQUIRED');
                 try { cleanupState = await suspend(); } catch { cleanupState = 'unconfirmed'; }
                 originalTurnOpen = false;
                 return { status: 'paused', stopReason: 'LOCAL_POLICY_REVIEW_REQUIRED',
                     effectState: error.mayHaveStarted === true ? 'unknown' : 'confirmed', cleanupState,
                     metrics: metrics.snapshot(),
                     result: { source: 'local', localPolicyViolation: true, automaticRetry: false,
-                        reason: typeof error.message === 'string' ? error.message : '本机策略禁止该动作，请交主调用方核对',
+                        reason: isProtectedPathPolicyError(error) ? '受保护路径访问被拒绝，请交主调用方核对后再继续。'
+                            : typeof error.message === 'string' ? error.message : '本机策略禁止该动作，请交主调用方核对',
                         action: { toolName: refused.name, callId: refused.callId, actionId, stepId: state.stepId, attemptId: state.response.attemptId },
                         error: jsonCopy(error), toolResult: jsonCopy(refused) as unknown as JsonValue, skippedToolCalls,
                         confirmedToolEffects: jsonCopy(confirmedToolEffects) as unknown as JsonValue, artifacts: [...published] } };
@@ -467,15 +506,23 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                     const resumedToolEnd = performance.now();
                     metrics.recordToolExecution(resumedToolEnd - resumedToolStart, 1, resumedToolStart, resumedToolEnd);
                     sampleCompaction();
-                    const resumedResult = localPolicyError(originalResult) ? originalResult : await transformToolResult(services, context, plan, originalResult, {
+                    const resumedResult = localPolicyError(originalResult) ? redactProtectedPathRefusal(originalResult) : await transformToolResult(services, context, plan, originalResult, {
                         stepId: state.stepId, actionId: activeToolContext.actionId, attemptId: state.response.attemptId, toolContext: activeToolContext,
                     });
                     rememberEffect(resumedResult, state.stepId, state.response.attemptId, activeToolContext.actionId);
                     await context.recordStep({ kind: 'tool', operationId: state.toolOperationIds[state.nextToolCallIndex], stepId: state.stepId,
                         originStepId: state.stepId, actionId: activeToolContext.actionId, protocol: state.protocol, result: resumedResult });
                     state.results.push(resumedResult);
-                    if (localPolicyError(resumedResult)) return pauseForLocalPolicy(state, resumedResult);
-                    state.nextToolCallIndex++;
+                    const resumedError = localPolicyError(resumedResult) ?? objectValue(objectValue(originalResult.result)?.error);
+                    if (requiresToolOutcomeReconciliation(resumedError)) return { status: 'outcome_unknown',
+                        stopReason: typeof resumedError?.code === 'string' ? resumedError.code : 'APPROVED_ACTION_RESULT_UNCONFIRMED',
+                        effectState: 'unknown', cleanupState: await suspend(), metrics: metrics.snapshot() };
+                    const disposition = policyDisposition(resumedResult);
+                    if (disposition === 'pause') return pauseForLocalPolicy(state, resumedResult);
+                    if (disposition === 'replan') {
+                        await skipFollowingTools(state, resumedResult, 'LOCAL_POLICY_ALTERNATIVE_REQUIRED');
+                        state.nextToolCallIndex = state.response.toolCalls.length;
+                    } else state.nextToolCallIndex++;
                 }
                 for (; state.nextToolCallIndex < state.response.toolCalls.length; state.nextToolCallIndex++) {
                     if (context.signal.aborted) throw new ProviderFault('E_CANCELLED', '工具执行前已取消', { acceptance: 'not_sent' });
@@ -506,7 +553,8 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                     metrics.recordToolExecution(batchToolEnd - batchToolStart, batch.length, batchToolStart, batchToolEnd);
                     sampleCompaction();
                     let refused: { result: ToolResult; index: number } | undefined;
-                    let unknown: ToolExecutionResult['error'];
+                    let replanAfter: ToolResult | undefined;
+                    let unknownCode: string | undefined;
                     for (let position = 0; position < batch.length; position++) {
                         const { call, trusted, index } = batch[position];
                         state.nextToolCallIndex = index;
@@ -519,6 +567,7 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                             state.toolOperationIds[state.nextToolCallIndex] = `pending-tool-completion:${state.pendingToolId}`;
                             state.published = [...published];
                             state.confirmedToolEffects = jsonCopy(confirmedToolEffects);
+                            state.protectedPathRefused = protectedPathRefused;
                             const { signal: discardedSignal, assertCurrent: discardedCurrent, ...identity } = activeToolContext;
                             const interaction = await context.requestApproval({ operationId: `approval:${state.pendingToolId}`, approval: result.approval,
                                 stepId: state.stepId, callId: call.callId, toolContext: jsonCopy(identity) as ApprovalToolIdentity,
@@ -531,18 +580,27 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                         const originalResult: ToolResult = {
                             callId: call.callId, name: call.name, result: jsonCopy(result) as unknown as JsonValue, isError: !result.ok,
                         };
-                        const normalized = localPolicyError(originalResult) ? originalResult : await transformToolResult(services, context, plan, originalResult,
+                        const normalized = localPolicyError(originalResult) ? redactProtectedPathRefusal(originalResult) : await transformToolResult(services, context, plan, originalResult,
                             { stepId: state.stepId, actionId: activeToolContext.actionId, attemptId: state.response.attemptId, toolContext: activeToolContext });
                         rememberEffect(normalized, state.stepId, state.response.attemptId, activeToolContext.actionId);
                         await context.recordStep({ kind: 'tool', operationId: state.toolOperationIds[state.nextToolCallIndex], stepId: state.stepId,
                             originStepId: state.stepId, actionId: activeToolContext.actionId, protocol: state.protocol, result: normalized });
                         state.results.push(normalized);
-                        if (localPolicyError(normalized)) refused ??= { result: normalized, index };
-                        if (result.error?.mayHaveStarted) unknown ??= result.error;
+                        const disposition = policyDisposition(normalized);
+                        if (disposition === 'pause') refused ??= { result: normalized, index };
+                        if (disposition === 'replan') replanAfter ??= normalized;
+                        const outcomeError = localPolicyError(normalized) ?? result.error;
+                        if (requiresToolOutcomeReconciliation(outcomeError)) {
+                            unknownCode ??= typeof outcomeError?.code === 'string' ? outcomeError.code : 'TOOL_RESULT_UNKNOWN';
+                        }
                     }
-                    if (refused) return pauseForLocalPolicy(state, refused.result, refused.index);
-                    if (unknown) return { status: 'outcome_unknown', stopReason: unknown.code,
+                    if (unknownCode) return { status: 'outcome_unknown', stopReason: unknownCode,
                         effectState: 'unknown', cleanupState: await suspend(), metrics: metrics.snapshot() };
+                    if (refused) return pauseForLocalPolicy(state, refused.result, refused.index);
+                    if (replanAfter) {
+                        await skipFollowingTools(state, replanAfter, 'LOCAL_POLICY_ALTERNATIVE_REQUIRED');
+                        break;
+                    }
                 }
                 originalTurnOpen = false;
                 if (state.protocol !== plan.adapter.protocol || state.modelId !== plan.modelId || state.profileId !== plan.profile.profileId
@@ -562,6 +620,7 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
             };
             const restored = continuationState(context);
             if (restored) {
+                protectedPathRefused = restored.protectedPathRefused === true;
                 tools = jsonCopy(restored.view.tools ?? []);
                 confirmedToolEffects.push(...jsonCopy(restored.confirmedToolEffects ?? []));
                 restored.results.forEach((result, index) => rememberEffect(result, restored.stepId, restored.response.attemptId, restored.toolActionIds![index]));

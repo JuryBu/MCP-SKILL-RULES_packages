@@ -8,6 +8,8 @@
 
 use regex::Regex;
 use serde_json::{json, Value};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +26,67 @@ use crate::startup_scan::{
 use crate::tools::session::format_elapsed;
 use crate::tools::{call_cold_bridge, ToolCallContext};
 use crate::win_job::query_system_memory_once;
+
+const AGENT_SERVER_DESCRIPTOR_MAX_BYTES: u64 = 8192;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentServerProbe {
+    state: &'static str,
+    descriptor_present: bool,
+    pid: Option<u32>,
+    pid_alive: Option<bool>,
+    server_instance_id: Option<String>,
+    server_instance_short_id: Option<String>,
+    server_version: Option<String>,
+    process_started_at: Option<String>,
+    detail: Option<String>,
+}
+
+impl AgentServerProbe {
+    fn offline() -> Self {
+        Self {
+            state: "offline",
+            descriptor_present: false,
+            pid: None,
+            pid_alive: None,
+            server_instance_id: None,
+            server_instance_short_id: None,
+            server_version: None,
+            process_started_at: None,
+            detail: None,
+        }
+    }
+
+    fn invalid(reason: impl Into<String>) -> Self {
+        Self {
+            state: "descriptor_invalid",
+            descriptor_present: true,
+            pid: None,
+            pid_alive: None,
+            server_instance_id: None,
+            server_instance_short_id: None,
+            server_version: None,
+            process_started_at: None,
+            detail: Some(reason.into()),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "source": "descriptor_probe",
+            "liveRpcVerified": false,
+            "state": self.state,
+            "descriptorPresent": self.descriptor_present,
+            "pid": self.pid,
+            "pidAlive": self.pid_alive,
+            "serverInstanceId": self.server_instance_id,
+            "serverInstanceShortId": self.server_instance_short_id,
+            "serverVersion": self.server_version,
+            "processStartedAt": self.process_started_at,
+            "detail": self.detail,
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 struct GpuDeviceInfo {
@@ -98,6 +161,8 @@ async fn handle_overview(ctx: &Arc<AppContext>) -> ToolCallOutput {
             == Some("cold-worker-entry.js")
             && cfg.cold_worker_entry.is_file();
         let fallback_mem = query_system_memory_once().ok();
+        let agent_home = resolve_agent_home();
+        let agent_server = probe_agent_server_descriptor(&agent_home);
         (
             env_info,
             bg_summary,
@@ -105,11 +170,20 @@ async fn handle_overview(ctx: &Arc<AppContext>) -> ToolCallOutput {
             artifacts,
             cold_entry_ready,
             fallback_mem,
+            agent_server,
         )
     })
     .await;
 
-    let (env_info, bg_summary, (temp_count, temp_bytes), artifacts, cold_entry_ready, fallback_mem) =
+    let (
+        env_info,
+        bg_summary,
+        (temp_count, temp_bytes),
+        artifacts,
+        cold_entry_ready,
+        fallback_mem,
+        agent_server,
+    ) =
         match probe {
             Ok(v) => v,
             Err(e) => {
@@ -333,6 +407,10 @@ async fn handle_overview(ctx: &Arc<AppContext>) -> ToolCallOutput {
 
     lines.push(String::new());
     lines.push(format!("按需冷桥: {cold_status_line}"));
+    lines.push(format!(
+        "Agent Server: {}",
+        format_agent_server_line(&agent_server)
+    ));
 
     lines.push(String::new());
     lines.push(format!("活跃会话: {active_sessions}/{max_sessions}"));
@@ -487,7 +565,9 @@ async fn handle_overview(ctx: &Arc<AppContext>) -> ToolCallOutput {
             "heldLeases": cold.held_leases,
             "entryReady": cold_entry_ready,
             "idleTimeoutSecs": ctx.config.cold_worker_idle_secs,
+            "startupTimeoutMs": ctx.config.cold_worker_startup_timeout_ms,
         },
+        "agentServer": agent_server.to_json(),
         "tempFiles": {
             "count": temp_count,
             "totalBytes": temp_bytes,
@@ -893,4 +973,295 @@ fn run_hidden_command(exe: &str, args: &[&str]) -> Option<String> {
 
 fn format_mb_as_gb(mb: u64) -> String {
     format!("{:.1} GB", mb as f64 / 1024.0)
+}
+
+fn resolve_agent_home() -> PathBuf {
+    if let Some(raw) = std::env::var_os("SANDBOX_AGENT_HOME") {
+        if !raw.to_string_lossy().trim().is_empty() {
+            return PathBuf::from(raw);
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local").join("share").join("sandbox-agent")
+}
+
+fn is_agent_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        crate::win_job::is_process_alive(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        pid == std::process::id() || Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
+fn probe_agent_server_descriptor(agent_home: &Path) -> AgentServerProbe {
+    let descriptor_path = agent_home.join("runtime").join("server.json");
+    let meta = match std::fs::metadata(&descriptor_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return AgentServerProbe::offline();
+        }
+        Err(_) => {
+            return AgentServerProbe::invalid("无法读取描述符元数据");
+        }
+    };
+    if !meta.is_file() {
+        return AgentServerProbe::invalid("描述符路径不是常规文件");
+    }
+    if meta.len() > AGENT_SERVER_DESCRIPTOR_MAX_BYTES {
+        return AgentServerProbe::invalid("描述符文件超过 8192 字节限制");
+    }
+    let Ok(file) = std::fs::File::open(&descriptor_path) else {
+        return AgentServerProbe::invalid("无法打开描述符文件");
+    };
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(AGENT_SERVER_DESCRIPTOR_MAX_BYTES as usize));
+    if file
+        .take(AGENT_SERVER_DESCRIPTOR_MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return AgentServerProbe::invalid("读取描述符文件失败");
+    }
+    if buf.len() as u64 > AGENT_SERVER_DESCRIPTOR_MAX_BYTES {
+        return AgentServerProbe::invalid("描述符文件超过 8192 字节限制");
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(&buf) else {
+        return AgentServerProbe::invalid("描述符 JSON 解析失败");
+    };
+    let Some(obj) = val.as_object() else {
+        return AgentServerProbe::invalid("描述符顶层不是 JSON 对象");
+    };
+    let Some(pid) = obj
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|&p| p > 0 && p <= u32::MAX as u64)
+        .map(|p| p as u32)
+    else {
+        return AgentServerProbe::invalid("描述符缺少有效正整数 pid");
+    };
+    let Some(server_instance_id) = obj
+        .get("serverInstanceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return AgentServerProbe::invalid("描述符缺少有效 serverInstanceId");
+    };
+    let server_instance_short_id = Some(server_instance_id.chars().take(8).collect::<String>());
+    let server_version = obj
+        .get("serverVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let process_started_at = obj
+        .get("processStartedAt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let alive = is_agent_pid_alive(pid);
+    AgentServerProbe {
+        state: if alive {
+            "running"
+        } else {
+            "stale_descriptor"
+        },
+        descriptor_present: true,
+        pid: Some(pid),
+        pid_alive: Some(alive),
+        server_instance_id: Some(server_instance_id),
+        server_instance_short_id,
+        server_version,
+        process_started_at,
+        detail: if alive {
+            None
+        } else {
+            Some("描述符记录的 PID 已退出，描述符残留，下次正常连接会自动恢复".to_string())
+        },
+    }
+}
+
+fn format_agent_server_line(probe: &AgentServerProbe) -> String {
+    match probe.state {
+        "running" => {
+            let pid_text = probe
+                .pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let short_id = probe.server_instance_short_id.as_deref().unwrap_or("-");
+            let version = probe.server_version.as_deref().unwrap_or("-");
+            let started = probe.process_started_at.as_deref().unwrap_or("-");
+            format!(
+                "运行中 | PID {pid_text} | 实例 {short_id} | 版本 {version} | 启动于 {started}（描述符探测，零冷桥唤醒，非实时 RPC server.info）"
+            )
+        }
+        "stale_descriptor" => {
+            let pid_text = probe
+                .pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let short_id = probe.server_instance_short_id.as_deref().unwrap_or("-");
+            format!(
+                "残留描述符（PID {pid_text} 已退出，实例 {short_id}；描述符探测，零冷桥唤醒，非实时 RPC server.info，下次正常连接会自动恢复）"
+            )
+        }
+        "descriptor_invalid" => {
+            let reason = probe.detail.as_deref().unwrap_or("描述符不可解析");
+            format!(
+                "描述符无效（{reason}；描述符探测，零冷桥唤醒，非实时 RPC server.info）"
+            )
+        }
+        _ => "未运行（无运行描述符；描述符探测，零冷桥唤醒，非实时 RPC server.info）".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempAgentHome(PathBuf);
+
+    impl TempAgentHome {
+        fn new() -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("sandbox-status-agent-probe-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write_descriptor(&self, content: &[u8]) -> PathBuf {
+            let runtime = self.0.join("runtime");
+            std::fs::create_dir_all(&runtime).unwrap();
+            let path = runtime.join("server.json");
+            std::fs::write(&path, content).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempAgentHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn probe_agent_server_descriptor_offline_on_empty_dir() {
+        let home = TempAgentHome::new();
+        let probe = probe_agent_server_descriptor(&home.0);
+        assert_eq!(probe.state, "offline");
+        assert!(!probe.descriptor_present);
+        assert_eq!(probe.pid, None);
+        assert_eq!(probe.pid_alive, None);
+        assert!(!home.0.join("runtime").exists());
+
+        let js = probe.to_json();
+        assert_eq!(js["source"], json!("descriptor_probe"));
+        assert_eq!(js["liveRpcVerified"], json!(false));
+        assert_eq!(js["state"], json!("offline"));
+        assert_eq!(js["descriptorPresent"], json!(false));
+    }
+
+    #[test]
+    fn probe_agent_server_descriptor_invalid_on_corrupt_or_oversized_json() {
+        let home = TempAgentHome::new();
+        home.write_descriptor(b"{corrupt json");
+        let corrupt = probe_agent_server_descriptor(&home.0);
+        assert_eq!(corrupt.state, "descriptor_invalid");
+        assert!(corrupt.descriptor_present);
+        assert_eq!(corrupt.to_json()["source"], json!("descriptor_probe"));
+
+        home.write_descriptor(br#"{"pid":0,"serverInstanceId":"110b7ef0-0325-40da-ba2b"}"#);
+        let zero_pid = probe_agent_server_descriptor(&home.0);
+        assert_eq!(zero_pid.state, "descriptor_invalid");
+        assert!(zero_pid.descriptor_present);
+
+        let oversized = vec![b' '; (AGENT_SERVER_DESCRIPTOR_MAX_BYTES + 16) as usize];
+        home.write_descriptor(&oversized);
+        let too_big = probe_agent_server_descriptor(&home.0);
+        assert_eq!(too_big.state, "descriptor_invalid");
+        assert!(too_big.descriptor_present);
+    }
+
+    #[test]
+    fn probe_agent_server_descriptor_stale_on_dead_pid() {
+        let home = TempAgentHome::new();
+        let dead_pid = 999_999_997u32;
+        let payload = json!({
+            "schemaVersion": 1,
+            "serverInstanceId": "110b7ef0-0325-40da-ba2b-fb6a371f66a6",
+            "pid": dead_pid,
+            "processStartedAt": "2026-12-15T20:21:14.532Z",
+            "serverVersion": "1.21.1"
+        });
+        let path = home.write_descriptor(serde_json::to_string(&payload).unwrap().as_bytes());
+        let probe = probe_agent_server_descriptor(&home.0);
+        assert_eq!(probe.state, "stale_descriptor");
+        assert!(probe.descriptor_present);
+        assert_eq!(probe.pid, Some(dead_pid));
+        assert_eq!(probe.pid_alive, Some(false));
+        assert_eq!(
+            probe.server_instance_id.as_deref(),
+            Some("110b7ef0-0325-40da-ba2b-fb6a371f66a6")
+        );
+        assert_eq!(probe.server_instance_short_id.as_deref(), Some("110b7ef0"));
+        assert_eq!(probe.server_version.as_deref(), Some("1.21.1"));
+        assert_eq!(
+            probe.process_started_at.as_deref(),
+            Some("2026-12-15T20:21:14.532Z")
+        );
+        assert!(path.is_file());
+
+        let line = format_agent_server_line(&probe);
+        assert!(line.contains("已退出"));
+        assert!(line.contains("描述符探测"));
+        assert!(line.contains("自动恢复"));
+    }
+
+    #[test]
+    fn probe_agent_server_descriptor_running_on_current_pid() {
+        let home = TempAgentHome::new();
+        let current_pid = std::process::id();
+        let payload = json!({
+            "schemaVersion": 1,
+            "serverInstanceId": "abcdef12-3456-7890-abcd-ef1234567890",
+            "pid": current_pid,
+            "processStartedAt": "2026-12-15T20:30:00.000Z",
+            "serverVersion": "1.21.1",
+            "credentialRef": "C:\\secret\\control.key"
+        });
+        home.write_descriptor(serde_json::to_string(&payload).unwrap().as_bytes());
+        let probe = probe_agent_server_descriptor(&home.0);
+        assert_eq!(probe.state, "running");
+        assert!(probe.descriptor_present);
+        assert_eq!(probe.pid, Some(current_pid));
+        assert_eq!(probe.pid_alive, Some(true));
+        assert_eq!(probe.server_instance_short_id.as_deref(), Some("abcdef12"));
+        assert_eq!(probe.server_version.as_deref(), Some("1.21.1"));
+        assert_eq!(
+            probe.process_started_at.as_deref(),
+            Some("2026-12-15T20:30:00.000Z")
+        );
+
+        let js = probe.to_json();
+        assert_eq!(js["source"], json!("descriptor_probe"));
+        assert_eq!(js["liveRpcVerified"], json!(false));
+        assert_eq!(js["state"], json!("running"));
+        assert!(js.get("credentialRef").is_none());
+
+        let line = format_agent_server_line(&probe);
+        assert!(line.contains("运行中"));
+        assert!(line.contains("描述符探测"));
+        assert!(line.contains("非实时 RPC server.info"));
+    }
 }

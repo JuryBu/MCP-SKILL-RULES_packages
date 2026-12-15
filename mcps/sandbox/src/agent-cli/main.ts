@@ -11,6 +11,7 @@ import { readCommandInput } from './input.js';
 import { cancelExecution, waitForExecution } from './watch.js';
 import { terminalSafeText } from './renderer.js';
 import { formatExecutionText, humanJson } from './presentation.js';
+import { formatCliResultText, formatConflictDiagnosticLines } from './results.js';
 
 export interface CliStreams {
     stdin: Readable & { isTTY?: boolean };
@@ -55,14 +56,47 @@ export async function emitResult(streams: CliStreams, execution: CommandExecutio
             ...(clientId ? { clientId } : {}), ...(execution.clientCommandId ? { clientCommandId: execution.clientCommandId } : {}), exitCode,
         }) + '\n');
     } else if (execution.result.ok) {
-        await write(streams.stdout, typeof execution.result.data === 'string' ? terminalSafeText(execution.result.data) + '\n' : humanJson(execution.result.data ?? {}) + '\n');
+        const formatted = formatCliResultText(execution);
+        await write(streams.stdout, formatted !== undefined
+            ? terminalSafeText(formatted) + '\n'
+            : typeof execution.result.data === 'string'
+                ? terminalSafeText(execution.result.data) + '\n'
+                : humanJson(execution.result.data ?? {}) + '\n');
         if (execution.clientCommandId) await write(streams.stderr, `命令ID：${execution.clientCommandId}\n`);
         if (execution.result.receiptId) await write(streams.stderr, `回执ID：${execution.result.receiptId}\n`);
     } else {
         await write(streams.stderr, terminalSafeText(`${execution.result.error?.code ?? 'ERROR'}：${execution.result.error?.message ?? '操作失败'}`) + '\n');
+        for (const line of formatConflictDiagnosticLines(execution.result.error)) {
+            await write(streams.stderr, terminalSafeText(line) + '\n');
+        }
         if (execution.result.error?.details) await write(streams.stderr, humanJson(execution.result.error.details) + '\n');
     }
     return exitCode;
+}
+
+export function isCleanKnownCancellation(data: Record<string, unknown> | undefined): boolean {
+    if (!data) return false;
+    return data.state === 'cancelled'
+        && ['released', 'not_needed'].includes(String(data.cleanupState))
+        && data.resultStatus !== 'unknown';
+}
+
+export function resolveExecExitCode(
+    result: RpcResult,
+    options: { isExec: boolean; cancelRequested: boolean; forcedFrontendExit: boolean; signalExitCode?: number },
+): number {
+    const finalData = result.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined;
+    let effectiveSignal = options.signalExitCode;
+    if (options.isExec && result.ok && isCleanKnownCancellation(finalData) && effectiveSignal === undefined) {
+        effectiveSignal = 130;
+    }
+    if (options.cancelRequested && !options.forcedFrontendExit && effectiveSignal !== 143) {
+        effectiveSignal = result.error?.code === 'FRONTEND_CANCELLED'
+            || (result.ok && isCleanKnownCancellation(finalData))
+            ? 130
+            : exitCodeForResult(result);
+    }
+    return effectiveSignal ?? exitCodeForResult(result);
 }
 
 export async function main(argv = process.argv.slice(2), streams: CliStreams = {
@@ -75,17 +109,26 @@ export async function main(argv = process.argv.slice(2), streams: CliStreams = {
     let cancelRequested = false;
     let forcedFrontendExit = false;
     let readingStdin = false;
+    let latestObservedRunEpoch: number | undefined;
+    let frozenCancelEpoch: number | undefined;
     const abort = new AbortController();
+    const recordVisibleEpoch = (epoch: unknown): void => {
+        if (cancelRequested || abort.signal.aborted) return;
+        if (typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 1) {
+            latestObservedRunEpoch = epoch;
+        }
+    };
     const onSigterm = () => { signalExitCode = 143; abort.abort(); if (readingStdin) streams.stdin.destroy(); void client?.close(); };
     const onSigint = () => {
         if (cancelRequested) { forcedFrontendExit = true; signalExitCode = 7; void client?.close(); return; }
+        frozenCancelEpoch = latestObservedRunEpoch;
         cancelRequested = true; signalExitCode = 130; abort.abort();
         if (readingStdin) streams.stdin.destroy();
     };
     const isProcessIo = streams.stdin === process.stdin && streams.stdout === process.stdout;
     try {
         const parsed = parseArguments(argv);
-        for (const [name, allowed] of Object.entries({ color: ['auto', 'always', 'never'], graphics: ['auto', 'blocks', 'sixel', 'kitty', 'none'], renderer: ['full', 'diff'], 'image-cache': ['on', 'off'], format: ['text', 'jsonl'], 'secret-format': ['plain', 'env', 'json'] })) {
+        for (const [name, allowed] of Object.entries({ color: ['auto', 'always', 'never'], graphics: ['auto', 'blocks', 'sixel', 'kitty', 'none'], renderer: ['full', 'diff'], 'image-cache': ['on', 'off'], 'secret-format': ['plain', 'env', 'json'] })) {
             if (parsed.options[name] !== undefined && !allowed.includes(String(parsed.options[name]))) throw usage(`--${name}可选：${allowed.join('|')}`);
         }
         if ((parsed.options.renderer !== undefined || parsed.options['image-cache'] !== undefined) && parsed.options.diagnostics !== true) throw usage('--renderer和--image-cache须同时带--diagnostics');
@@ -138,25 +181,31 @@ export async function main(argv = process.argv.slice(2), streams: CliStreams = {
             const handle = execution.result.data as Record<string, unknown>;
             const conversationId = typeof handle.conversationId === 'string' ? handle.conversationId : String(parsed.options.conversation ?? '');
             const runId = String(handle.runId);
+            recordVisibleEpoch(handle.runEpoch);
             const final = handle.executorAvailable === false ? { ...execution.result, data: { ...handle, waitingForExecutor: true } } : await waitForExecution(client, conversationId, runId, {
                 nonInteractive: true, signal: abort.signal, afterCursor: execution.result.eventCursor,
+                onRunObserved: run => recordVisibleEpoch(run.runEpoch),
                 event: parsed.options.format === 'jsonl' ? event => write(streams.stdout, JSON.stringify(event) + '\n') : undefined,
             });
-            execution = { ...execution, result: cancelRequested && !forcedFrontendExit ? await cancelExecution(client, conversationId, runId) : final };
+            execution = {
+                ...execution,
+                result: cancelRequested && !forcedFrontendExit
+                    ? await cancelExecution(client, conversationId, runId, 30_000, { expectedRunEpoch: frozenCancelEpoch })
+                    : final,
+            };
         }
-        const finalData = execution.result.data as Record<string, unknown> | undefined;
-        if (command!.spec.name === 'exec' && execution.result.ok && finalData?.state === 'cancelled'
-            && ['released', 'not_needed'].includes(String(finalData.cleanupState)) && signalExitCode === undefined) signalExitCode = 130;
-        if (cancelRequested && !forcedFrontendExit && signalExitCode !== 143) {
-            signalExitCode = execution.result.error?.code === 'FRONTEND_CANCELLED' || execution.result.ok && finalData?.state === 'cancelled' && ['released', 'not_needed'].includes(String(finalData.cleanupState)) ? 130 : exitCodeForResult(execution.result);
-        }
+        const resolvedExitCode = resolveExecExitCode(execution.result, {
+            isExec: command!.spec.name === 'exec',
+            cancelRequested,
+            forcedFrontendExit,
+            signalExitCode,
+        });
         if (command!.spec.name === 'exec' && parsed.options.format === 'jsonl') {
-            const exitCode = signalExitCode ?? exitCodeForResult(execution.result);
             const data = execution.result.data as Record<string, unknown> | undefined;
-            await write(streams.stdout, JSON.stringify({ type: 'cli.result', ...execution.result, exitCode,
+            await write(streams.stdout, JSON.stringify({ type: 'cli.result', ...execution.result, exitCode: resolvedExitCode,
                 resultStatus: data?.resultStatus ?? null, stopReason: data?.stopReason ?? null, cleanupState: data?.cleanupState ?? null,
                 artifacts: (data?.result as Record<string, unknown> | undefined)?.artifacts ?? null }) + '\n');
-            return exitCode;
+            return resolvedExitCode;
         }
         if (command!.spec.name === 'exec' && !json && execution.result.ok) {
             const data = execution.result.data as Record<string, unknown> | undefined;
@@ -164,14 +213,14 @@ export async function main(argv = process.argv.slice(2), streams: CliStreams = {
             if (text !== undefined) {
                 await write(streams.stdout, text + '\n');
                 await write(streams.stderr, `会话：${data?.conversationId ?? ''} · 执行：${data?.runId ?? ''} · ${data?.state ?? ''} · 清理 ${data?.cleanupState ?? ''}\n`);
-                return signalExitCode ?? exitCodeForResult(execution.result);
+                return resolvedExitCode;
             }
         }
         if (parsed.options.diagnostics === true) await write(streams.stderr, JSON.stringify({
             type: 'cli.diagnostics', elapsedMs: performance.now() - started, rssBytes: process.memoryUsage().rss,
             clientVersion: SERVER_VERSION, method: execution.method,
         }) + '\n');
-        return await emitResult(streams, execution, json, client.clientId || undefined, signalExitCode);
+        return await emitResult(streams, execution, json, client.clientId || undefined, resolvedExitCode);
     } catch (error) {
         return await emitResult(streams, { result: clientFailure(error) }, json, client?.clientId || undefined, signalExitCode);
     } finally {

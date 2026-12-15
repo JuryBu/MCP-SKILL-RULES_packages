@@ -53,6 +53,7 @@ pub(super) fn run_bootstrap(args: &[String]) -> i32 {
         worker
             .arg("--launch-worker")
             .arg(path)
+            .env_remove("SANDBOX_EPHEMERAL_JOB")
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))

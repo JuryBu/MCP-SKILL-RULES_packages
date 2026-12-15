@@ -238,10 +238,12 @@ fn memory_fields_use_the_existing_node_wire_spelling() {
 }
 
 #[test]
-fn explicit_null_action_cannot_fall_through_to_launch() {
-    assert!(LaunchParams::parse(json!({"action": null, "command": "echo never"})).is_err());
+fn null_action_treated_as_omitted_and_invalid_actions_rejected() {
+    let parsed = LaunchParams::parse(json!({"action": null, "command": "echo ok"})).unwrap();
+    assert!(parsed.action.is_none());
     assert!(LaunchParams::parse(json!(["status"])).is_err());
     assert!(LaunchParams::parse(json!({"action": "stop"})).is_err());
+    assert!(LaunchParams::parse(json!({"action": 123})).is_err());
     assert!(LaunchParams::parse(json!({"command": "echo ok"})).is_ok());
 }
 

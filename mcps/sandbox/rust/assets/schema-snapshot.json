@@ -355,7 +355,7 @@
     },
     {
       "name": "sandbox_status",
-      "description": "查看沙箱系统状态。包括可用环境列表、CUDA 信息、资源占用、活跃会话列表。\n\naction:\n- overview (默认): 系统资源、实时水位/兼容fixed模式、启动待观测、采样/恢复、会话与工具局部额度、输出artifact；判断阻断仍以失败调用的admissionDecision.blockedBy为准\n- envs: 可用语言环境列表（Python/Node/conda/bash）\n- gpu: GPU/CUDA/DirectML 详细信息\n- gc: 不传 gcScope 时清理过期临时文件与输出 artifact，并报告保留/无效数量；gcScope=council 时支持 dryRun/apply/restore/purge 的受控 council GC。服务启动会自动先 apply 托管 council artifact（includeLegacy=false），再按 15 天清理 task；legacy 迁移仍需显式 gc apply。task 目录只存 checkpoint 和 resume transcript 快照，不是完整 artifact 根目录；仅名称恰为 .preserve 的标记文件受保护",
+      "description": "查看沙箱系统状态。包括可用环境列表、CUDA 信息、资源占用、活跃会话列表与零冷桥 Agent Server 描述符探活。\n\naction:\n- overview (默认): 系统资源、实时水位/兼容fixed模式、启动待观测、采样/恢复、会话与工具局部额度、输出artifact与只读 Agent Server 描述符探活（零冷桥唤醒，非实时 RPC）；判断阻断仍以失败调用的admissionDecision.blockedBy为准\n- envs: 可用语言环境列表（Python/Node/conda/bash）\n- gpu: GPU/CUDA/DirectML 详细信息\n- gc: 不传 gcScope 时清理过期临时文件与输出 artifact，并报告保留/无效数量；gcScope=council 时支持 dryRun/apply/restore/purge 的受控 council GC。服务启动会自动先 apply 托管 council artifact（includeLegacy=false），再按 15 天清理 task；legacy 迁移仍需显式 gc apply。task 目录只存 checkpoint 和 resume transcript 快照，不是完整 artifact 根目录；仅名称恰为 .preserve 的标记文件受保护",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -556,55 +556,88 @@
         "type": "object",
         "properties": {
           "command": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "要执行的命令（启动时必须）"
           },
           "cwd": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "工作目录，默认为当前目录"
           },
           "logDir": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "日志存放目录（可选，默认 sandbox-data/launches/）"
           },
           "action": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "enum": [
+              "start",
+              "launch",
               "status",
               "kill",
               "list",
-              "clean"
+              "clean",
+              null
             ],
-            "description": "管理任务：status=查看进度，kill=终止，list=列表，clean=清理已完成任务"
+            "description": "操作：省略或 start/launch=启动新任务，status=查看进度，kill=终止，list=列表，clean=清理已完成任务"
           },
           "taskId": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "任务 ID（status/kill/clean 时使用）"
           },
           "tailLines": {
-            "type": "number",
+            "type": [
+              "number",
+              "null"
+            ],
             "minimum": 1,
             "maximum": 200,
             "description": "status 时显示日志尾部行数，默认 10"
           },
           "waitSeconds": {
-            "type": "number",
-            "minimum": 1,
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
             "maximum": 300,
-            "description": "status 前等待秒数（1-300），任务完成时提前返回"
+            "description": "status 前等待秒数（0-300；0=立即返回），任务完成时提前返回"
           },
           "ownerId": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "任务归属 ID；未传时优先使用当前 MCP session 身份"
           },
           "maxMemoryMB": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 16,
             "maximum": 4096,
             "description": "长期任务进程树提交内存硬上限，默认256MB、服务端最高4096MB"
           },
           "memoryRequestMB": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 16,
             "maximum": 4096,
             "description": "启动预计内存(MB)，16～maxMemoryMB；显式24MB按24MB。省略时取min(硬上限,max(64,ceil(硬上限/4)))；不代表长期实际占用，不要盲目低报"
@@ -1126,7 +1159,7 @@
     },
     {
       "name": "sandbox_agent",
-      "description": "外部API模型会话入口，与人工sandbox_agent CLI共用独立Agent Server。用户指定或任务确需外部模型时使用；普通辅助继续使用宿主原生子代理和工具。callerHost/callerConversationId显式标识外部主调用方，params.conversationId标识Agent会话。action为正式RPC方法，params按该方法schema填写，server.info返回实际已安装能力与异步终态事件配置，server.describeMethod可查任意方法参数与开箱示例。创建须选temporary/ttl/archive，ttl须给时长。开箱默认与最佳实践：1) 压缩模型不手配时服务端也会自动降思考档防慢烧；如需独立更快/更省的压缩模型或单对话压缩窗口，可在conversations.create/update的options中设compressionModelSelection与contextPolicy.localContextWindowTokens，并用conversations.context查看生效参数与调优提示；2) 服务端已配event-hooks.json时，MCP发起的runs.start/runs.startInteractive默认自动发射6态终态/等待事件sandbox.run.<state>（succeeded/failed/cancelled/paused/outcome_unknown/waiting），无需每次手开；关闭传onTerminalEvent:{enabled:false}，定向分组传onTerminalEvent:{enabled:true,topic:\"sandbox.run.<自定义>\"}；订阅communication_events(provider=\"local_event\",source={topic_pattern:\"sandbox.run.*\"})时匹配条件直接写顶层callerHost与callerConversationId（切勿加payload.前缀）；3) 查结果或进度首选runs.observe(view=\"summary\"或\"tail\")（自动合并碎progress并含run.metrics与run.compaction，稳控10KiB内不落盘），查近期对话首选conversations.export(format=\"markdown\",lastRounds=5)（默认omit省略思考保持清爽、fold首尾折叠工具输出，需看思考传thoughtMode=\"fold\"或\"full\"）。调用models.get可查看模型完整能力、上下文窗口与maxOutputTokens上限（生图模型含imageGeneration多参考图上限、分辨率与宽高比）；传递多张本地参考图先调conversations.references.prepare(kind=\"file\",source=本地路径)，再放进runs.start/startInteractive的input.references数组。普通资料按当前账号权限读取，写入限批准根，危险动作交主调用方批准。内部子任务默认关闭，明确启用后最多一层，规则、模型、权限及预算由主调用方指定；内部模型禁止调用模型类MCP工具。写命令保留稳定clientCommandId；临时新建省略时由共同客户端取得服务端命令号，显式旧号沿原号查询。控制租约由共同客户端取得，接管须显式takeover。费用默认hard；只有新累计额度definition.amountMode=estimated与根budget.costMode=estimated同时显式时才按估计运行，单次实际费用可超过估计。estimated累计额度的未知费用保留原预留并阻止同额度新增预留和派发。未知结果先查原回执、执行及预算，停止自动重发。runs.cancel的acknowledgeUnknown=true仅在所属资源确认释放后结束本地等待，waitEnded=true时原结果和费用未知继续保留。命令、规则选择、保存与恢复示例见包内src/agent-cli/README.md。",
+      "description": "外部API模型会话入口，与人工sandbox_agent CLI共用独立Agent Server。用户指定或任务确需外部模型时使用；普通辅助继续使用宿主原生子代理和工具。callerHost/callerConversationId显式标识外部主调用方，params.conversationId标识Agent会话。action为正式RPC方法，params按该方法schema填写，server.info返回实际已安装能力与异步终态事件配置，server.describeMethod可查任意方法参数与开箱示例。创建须选temporary/ttl/archive，ttl须给时长。开箱默认与最佳实践：1) 压缩模型不手配时服务端也会自动降思考档防慢烧；如需独立更快/更省的压缩模型或单对话压缩窗口，可在conversations.create/update的options中设compressionModelSelection与contextPolicy.localContextWindowTokens，并用conversations.context查看生效参数与调优提示；2) 服务端已配event-hooks.json时，MCP发起的runs.start/runs.startInteractive默认自动发射6态终态/等待事件sandbox.run.<state>（succeeded/failed/cancelled/paused/outcome_unknown/waiting），无需每次手开；关闭传onTerminalEvent:{enabled:false}，定向分组传onTerminalEvent:{enabled:true,topic:\"sandbox.run.<自定义>\"}；订阅communication_events(provider=\"local_event\",source={topic_pattern:\"sandbox.run.*\"})时匹配条件直接写顶层callerHost与callerConversationId（切勿加payload.前缀）；3) 查结果或进度首选runs.observe（MCP入口省略view时默认走view=\"tail\"防超10KiB落盘，显式传view=\"full\"保留完整回放；view=\"summary\"或\"tail\"自动合并碎progress并含run.metrics与run.compaction），查近期对话首选conversations.export(format=\"markdown\",lastRounds=5)（默认omit省略思考、fold首尾折叠工具输出，需看思考传thoughtMode=\"fold\"或\"full\"）；conversations.create支持顶层title或options.title，conversations.update自动保留options.parameters/contextPolicy同级字段，执行期目录过期且开启discovery时自动按需单飞刷新。调用models.get可查看模型完整能力、上下文窗口与maxOutputTokens上限（生图模型含imageGeneration多参考图上限、分辨率与宽高比）；传递多张本地参考图先调conversations.references.prepare(kind=\"file\",source=本地路径)，再放进runs.start/startInteractive的input.references数组。普通资料按当前账号权限读取，写入限批准根，危险动作交主调用方批准。内部子任务默认关闭，明确启用后最多一层，规则、模型、权限及预算由主调用方指定；内部模型禁止调用模型类MCP工具。写命令保留稳定clientCommandId；临时新建省略时由共同客户端取得服务端命令号，显式旧号沿原号查询。控制租约由共同客户端取得，接管须显式takeover。费用默认hard；只有新累计额度definition.amountMode=estimated与根budget.costMode=estimated同时显式时才按估计运行，单次实际费用可超过估计。estimated累计额度的未知费用保留原预留并阻止同额度新增预留和派发。未知结果先查原回执、执行及预算，停止自动重发。runs.cancel的acknowledgeUnknown=true仅在所属资源确认释放后结束本地等待，waitEnded=true时原结果和费用未知继续保留。命令、规则选择、保存与恢复示例见包内src/agent-cli/README.md。",
       "inputSchema": {
         "type": "object",
         "properties": {

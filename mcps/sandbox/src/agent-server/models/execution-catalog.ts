@@ -1,6 +1,7 @@
 import { AgentFault } from '../protocol.js';
 import type { ProviderProfile } from '../providers/types.js';
 import type { CatalogSnapshot, ModelCatalog, ModelEntry } from './catalog.js';
+import { catalogDeclarationGuidance, catalogRefreshAfterRecovery, catalogRefreshCommand, formatCatalogLocalTime } from './catalog-guidance.js';
 
 export interface ExecutionLookup {
     routeId?: string | null;
@@ -48,6 +49,14 @@ function expiredLimit(entry: ModelEntry | undefined, now: number) {
     if (!entry || entry.retired) return undefined;
     return [entry.contextWindow, entry.maxOutputTokens, entry.parameters.maxOutputTokens]
         .find(item => item && item.status !== 'unknown' && Date.parse(item.expiresAt) <= now);
+}
+
+function refreshRecovery(profileId: string, failure: Failure): string {
+    if (failure.code === 'E_CAPABILITY_UNKNOWN') return '';
+    if (failure.httpStatus === 503) return catalogRefreshAfterRecovery(profileId);
+    const prerequisite = failure.httpStatus === 401 || failure.httpStatus === 403 ? '确认该 API 配置的凭据和目录访问权限后'
+        : failure.httpStatus === 429 ? '等服务商解除目录请求限流后' : '排除上述目录问题后';
+    return prerequisite + '，可用 ' + catalogRefreshCommand(profileId) + '（models.refresh）单独刷新目录。';
 }
 
 export function createExecutionCatalog(models: ModelCatalog, refresh: (profile: ProviderProfile, signal: AbortSignal, readOnly: boolean) => Promise<CatalogSnapshot>,
@@ -109,14 +118,18 @@ export function createExecutionCatalog(models: ModelCatalog, refresh: (profile: 
         const key = JSON.stringify([profile.profileId, profile.revision, profile.credentialGeneration, readOnly]);
         const version = catalog?.catalogVersion ?? null;
         const previous = failures.get(key);
-        const failed = (failure: Failure) => {
+        const failed = (failure: Failure, snapshot = catalog, limit = staleLimit) => {
             const role = options.role;
-            const expiresAt = catalog?.expiresAt ?? null;
-            const reason = !catalog ? '本地还没有模型目录' : catalog.profileRevision !== profile.revision ? 'API 配置已变更'
-                : '模型资料已于 ' + (staleLimit?.expiresAt ?? expiresAt) + ' 到期';
+            const expiresAt = snapshot?.expiresAt ?? null;
+            const evidenceExpiresAt = limit?.expiresAt ?? null;
+            const displayExpiry = formatCatalogLocalTime(evidenceExpiresAt ?? expiresAt);
+            const reason = !snapshot ? '本地还没有模型目录' : snapshot.profileRevision !== profile.revision ? 'API 配置已变更'
+                : displayExpiry ? '模型资料已于 ' + displayExpiry + ' 到期' : '模型资料已到期';
+            const failureText = failure.code === 'E_CAPABILITY_UNKNOWN' ? failure.reason : '自动刷新失败：' + failure.reason;
             return new AgentFault(role === '主模型' || role === '压缩模型' ? 'CONTEXT_CONFIG_INVALID' : 'E_CAPABILITY_UNKNOWN',
-                (role ?? '模型') + ' ' + modelId + '：' + reason + '。自动刷新失败：' + failure.reason + '。可稍后再试或手动刷新目录。',
-                { profileId: profile.profileId, modelId, expiresAt, evidenceExpiresAt: staleLimit?.expiresAt ?? null, autoRefreshError: failure });
+                (role ?? '模型') + ' ' + modelId + '：' + reason + '。' + failureText + '。'
+                    + refreshRecovery(profile.profileId, failure) + catalogDeclarationGuidance(profile.profileId),
+                { profileId: profile.profileId, modelId, expiresAt, evidenceExpiresAt, autoRefreshError: failure });
         };
         if (previous && previous.version === version && previous.until > now()) throw failed(previous.failure);
         const remaining = options.deadlineAt ? Date.parse(options.deadlineAt) - now() : Infinity;
@@ -143,10 +156,11 @@ export function createExecutionCatalog(models: ModelCatalog, refresh: (profile: 
             throw failed({ code: 'E_CATALOG_CONFLICT', reason: '新目录与当前配置不符或已过期' });
         }
         if (!fresh.entry) throw new AgentFault('E_MODEL_NOT_FOUND', '刷新后的目录没有该模型及路由');
-        if (expiredLimit(fresh.entry, now())) {
-            const failure = { code: 'E_CAPABILITY_UNKNOWN', reason: '新目录仍缺少有效的模型声明，请核对服务商资料或手动声明' };
+        const refreshedLimit = expiredLimit(fresh.entry, now());
+        if (refreshedLimit) {
+            const failure = { code: 'E_CAPABILITY_UNKNOWN', reason: '刷新后仍没有有效的模型声明' };
             failures.set(key, { version: fresh.catalog.catalogVersion, until: now() + cooldownMs, failure });
-            throw failed(failure);
+            throw failed(failure, fresh.catalog, refreshedLimit);
         }
         return { catalog: fresh.catalog, entry: fresh.entry };
     };

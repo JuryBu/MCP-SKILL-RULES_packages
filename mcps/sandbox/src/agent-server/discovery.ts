@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { join, resolve, dirname } from 'node:path';
+import { join, resolve, dirname, isAbsolute, relative, sep } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
@@ -174,6 +174,46 @@ async function descriptorReady(dataDir: string, descriptor: ServerDescriptor): P
         && published.pid === descriptor.pid && processAlive(published.pid);
 }
 
+function withinDirectory(root: string, target: string): boolean {
+    const local = relative(root, target);
+    return !isAbsolute(local) && local !== '..' && !local.startsWith('..' + sep);
+}
+
+async function resolvedDestination(directory: string): Promise<string> {
+    let existing = directory;
+    for (;;) {
+        try {
+            await fs.lstat(existing);
+            break;
+        } catch (error) {
+            const parent = dirname(existing);
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === existing) throw error;
+            existing = parent;
+        }
+    }
+    return resolve(await fs.realpath(existing), relative(existing, directory));
+}
+
+async function allowsEphemeralTest(dataDir: string): Promise<boolean> {
+    if (process.env.SANDBOX_ALLOW_EPHEMERAL_AGENT_SERVER !== '1') return false;
+    try {
+        const temp = await fs.realpath(tmpdir());
+        const target = await resolvedDestination(dataDir);
+        if (!withinDirectory(temp, target) || !relative(temp, target)) return false;
+        for (const root of new Set([join(homedir(), '.local', 'share', 'sandbox-agent'), defaultDataDir()])) {
+            const protectedRoot = await resolvedDestination(root);
+            if (withinDirectory(root, dataDir) || withinDirectory(protectedRoot, target)
+                || withinDirectory(target, protectedRoot)) return false;
+        }
+        for (const child of ['runtime', 'store']) {
+            if (relative(join(target, child), await resolvedDestination(join(dataDir, child)))) return false;
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 export async function ensureAgentServer(options: EnsureServerOptions = {}): Promise<ServerDescriptor> {
     const dataDir = resolve(options.dataDir ?? defaultDataDir());
     const deadline = Date.now() + (options.startupTimeoutMs ?? 10_000);
@@ -182,6 +222,11 @@ export async function ensureAgentServer(options: EnsureServerOptions = {}): Prom
     if (descriptor && await descriptorReady(dataDir, descriptor)) return descriptor;
     if (descriptor && processAlive(descriptor.pid)) {
         throw new AgentFault('SERVER_UNAVAILABLE', '原核心进程仍在，保留它并核对连接状态', { pid: descriptor.pid }, false, true);
+    }
+    if (process.env.SANDBOX_EPHEMERAL_JOB === '1' && !await allowsEphemeralTest(dataDir)) {
+        throw new AgentFault('AGENT_SERVER_REQUIRES_PERSISTENT_HOST',
+            '这条临时命令结束时会关闭它启动的后台。请先在普通终端用相同数据目录运行 sandbox_agent info，再从这里连接；默认目录也可以直接使用 sandbox_agent 工具。',
+            { reason: 'ephemeral_job', commandStarted: false, existingDescriptor: Boolean(descriptor) });
     }
     const serverEntry = resolve(options.serverEntry ?? fileURLToPath(new URL('./main.js', import.meta.url)));
     try { await fs.access(serverEntry); }
