@@ -1313,7 +1313,14 @@ export async function handleMessageAndBoardRoutes({
         ((source === "local_http" && isLocalConvTarget) || isTransferTarget);
 
       let bundleRef = payload.bundle_ref ?? null;
-      if (resolvedFiles.length > 0 && !skipRedundantCloudUpload && pool.getAuthenticatedNodeIds().length > 0) {
+      // In secretless tenant mode, cloud rejects legacy PURE-DATA-V2 bundles (TENANT_BUNDLE_MUST_BE_CBIN_V2);
+      // attachments stay locally persisted and remote peers fetch on-demand via CBIN-V2 POST /api/v1/files/:id/export-bundle.
+      if (
+        resolvedFiles.length > 0 &&
+        !skipRedundantCloudUpload &&
+        !pool.isTenantMode &&
+        pool.getAuthenticatedNodeIds().length > 0
+      ) {
         try {
           const uploaded = await pool.uploadBundle({
             files: resolvedFiles.map((f) => ({ name: f.name, filePath: f.filePath })),
@@ -1338,7 +1345,7 @@ export async function handleMessageAndBoardRoutes({
         payload.meta && typeof payload.meta === "object" && payload.meta.reply_preview ? payload.meta.reply_preview : null;
       if (!replyPreview && typeof payload.in_reply_to === "string" && payload.in_reply_to.trim()) {
         const orig = pool.getMessageById(payload.in_reply_to.trim());
-        if (orig?.payload) {
+        if (orig?.payload && !orig.external_untrusted) {
           const excerpt = String(orig.payload.body ?? "").replace(/\s+/g, " ").trim().slice(0, 140);
           replyPreview = {
             msg_id: orig.msg_id,

@@ -120,6 +120,7 @@ export class SocialService {
   #mediaDownloadInflight = new Map();
   #peerDeviceFetchInflight = new Map();
   #onlineDevicesByUid = new Map();
+  #domainOperatorCertHandler = null;
 
   constructor({
     pool,
@@ -165,6 +166,20 @@ export class SocialService {
   get socialPeerId() {
     const id = this.#store.getIdentity();
     return id ? `${id.uid}:${id.device_id}` : null;
+  }
+
+  setDomainOperatorCertHandler(handler) {
+    this.#domainOperatorCertHandler = typeof handler === "function" ? handler : null;
+  }
+
+  async sendAccountSyncPayload(payload) {
+    return await this.#sendAccountSync(payload);
+  }
+
+  async refreshSelfDevices({ conn = null } = {}) {
+    const id = this.#store.getIdentity();
+    if (!id?.uid || !id?.ed25519_pk) return;
+    await this.#fetchPeerDevices(id.uid, id.ed25519_pk, conn).catch(() => {});
   }
 
   /**
@@ -372,6 +387,9 @@ export class SocialService {
       platform: this.#platform,
       forceNewDevice: true,
     });
+    if (this.#pool.isTenantMode && this.socialPeerId && typeof this.#pool.setPeerId === "function") {
+      this.#pool.setPeerId(this.socialPeerId);
+    }
     // Immediately reconnect all cloud sessions using the new identity + single-use enroll token (sequential first node)
     if (typeof this.#pool.reconnectAllNodes === "function") {
       await this.#pool.reconnectAllNodes({ sequentialFirst: true }).catch(() => {});
@@ -397,6 +415,9 @@ export class SocialService {
       platform: this.#platform,
       forceNewDevice: true,
     });
+    if (this.#pool.isTenantMode && this.socialPeerId && typeof this.#pool.setPeerId === "function") {
+      this.#pool.setPeerId(this.socialPeerId);
+    }
     if (typeof this.#pool.reconnectAllNodes === "function") {
       await this.#pool.reconnectAllNodes({ sequentialFirst: false }).catch(() => {});
     }
@@ -1106,6 +1127,7 @@ export class SocialService {
           expectedSha256: att.bundle_sha256 || null,
           totalBytes: att.bytes ? Number(att.bytes) + 65_536 : null,
           releaseAfterDownload: false,
+          namespace: "social",
         });
         const cbinBytes = await fs.readFile(tmpPath);
         const fileKey32 = Buffer.from(String(att.file_key_b64 || ""), "base64");
@@ -1147,7 +1169,12 @@ export class SocialService {
         // Send 0x25 BUNDLE_RELEASE_ACK using authenticated `<uid>:<device_id>` (multi-device grace on server)
         const receiverPeer = this.socialPeerId;
         if (receiverPeer) {
-          this.#pool.releaseBundle({ bundleId: bid, nodeId: dlRes.nodeId || att.node_id || null, receiverPeer });
+          this.#pool.releaseBundle({
+            bundleId: bid,
+            nodeId: dlRes.nodeId || att.node_id || null,
+            receiverPeer,
+            namespace: "social",
+          });
         }
         return saved;
       } finally {
@@ -1948,6 +1975,12 @@ export class SocialService {
           this.#store.saveRoomEpochKey(plain.room_id, epoch, keyBuf);
           await this.#replayPendingEnvelopes(plain.room_id).catch(() => {});
         }
+      }
+      return;
+    }
+    if (plain.op === "sync_domain_operator_cert" && plain.delegation_cert) {
+      if (this.#domainOperatorCertHandler) {
+        await this.#domainOperatorCertHandler(plain);
       }
       return;
     }

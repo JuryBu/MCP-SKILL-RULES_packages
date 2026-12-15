@@ -91,6 +91,10 @@ export class CloudRelayPool extends EventEmitter {
   #allowUnsignedBootstrap;
   #defaultCompression;
   #socialAuthProvider = null;
+  #envelopeCryptoProvider = null;
+  #lanAuthKeyProvider = null;
+  #tenantMode = false;
+  #domainTopology = null;
   #endpointOverrides = new Map(); // nodeId -> { certSha256, endpoints }
 
   #manifest = null;
@@ -102,10 +106,20 @@ export class CloudRelayPool extends EventEmitter {
 
   constructor(options) {
     super();
-    if (!options || !options.clusterSecret) {
-      throw createRelayError("POOL_CONFIG_INVALID", "CloudRelayPool requires clusterSecret");
+    const hasSecret = Boolean(options?.clusterSecret);
+    const hasSocialAuth = typeof options?.socialAuthProvider === "function";
+    const hasCryptoProvider = Boolean(options?.envelopeCryptoProvider);
+    const explicitTenant = Boolean(options?.tenantMode);
+    if (!options || (!hasSecret && !hasSocialAuth && !hasCryptoProvider && !explicitTenant)) {
+      throw createRelayError(
+        "POOL_CONFIG_INVALID",
+        "CloudRelayPool requires clusterSecret or secretless tenantMode/socialAuthProvider"
+      );
     }
-    this.#clusterSecret = String(options.clusterSecret);
+    this.#clusterSecret = hasSecret ? String(options.clusterSecret) : "";
+    this.#tenantMode = explicitTenant || !hasSecret;
+    this.#envelopeCryptoProvider = options.envelopeCryptoProvider ?? null;
+    this.#lanAuthKeyProvider = typeof options.lanAuthKeyProvider === "function" ? options.lanAuthKeyProvider : null;
     this.#peerId = String(options.peerId ?? `M_${options.machineId ?? "local"}`);
     this.#machineId = String(options.machineId ?? "local");
     this.#role = String(options.role ?? "machine");
@@ -216,17 +230,55 @@ export class CloudRelayPool extends EventEmitter {
     return [...this.#subscribedEntities];
   }
 
+  get isTenantMode() {
+    return this.#tenantMode;
+  }
+
+  get hasClusterSecret() {
+    return Boolean(this.#clusterSecret);
+  }
+
+  get domainTopology() {
+    return this.#domainTopology;
+  }
+
+  get envelopeCryptoProvider() {
+    return this.#envelopeCryptoProvider;
+  }
+
   setSocialAuthProvider(provider) {
     this.#socialAuthProvider = typeof provider === "function" ? provider : null;
   }
 
+  setEnvelopeCryptoProvider(provider) {
+    this.#envelopeCryptoProvider = provider ?? null;
+  }
+
+  setLanAuthKeyProvider(provider) {
+    this.#lanAuthKeyProvider = typeof provider === "function" ? provider : null;
+  }
+
+  setTenantMode(enabled) {
+    this.#tenantMode = Boolean(enabled);
+  }
+
+  setPeerId(peerId) {
+    if (typeof peerId === "string" && peerId.trim()) {
+      this.#peerId = peerId.trim();
+    }
+  }
+
   /**
    * Computes a domain-separated HMAC-SHA256 keyed by the pool's cluster secret
-   * without ever exposing the raw secret material outside CloudRelayPool.
+   * (or v3 tenant lan_auth_key when running secretless) without ever exposing raw keys.
    */
   computeDomainHmac(domain, message) {
+    const key = this.#clusterSecret || (typeof this.#lanAuthKeyProvider === "function" ? this.#lanAuthKeyProvider() : null);
+    if (!key) {
+      throw createRelayError("LAN_AUTH_KEY_MISSING", "No clusterSecret or tenant lan_auth_key available for HMAC");
+    }
     return crypto
-      .createHmac("sha256", this.#clusterSecret)
+      .createHmac("sha256", key)
       .update(`${String(domain)}|${String(message)}`, "utf8")
       .digest("hex");
   }
@@ -235,12 +287,57 @@ export class CloudRelayPool extends EventEmitter {
    * Derives the 32-byte ChaCha20-Poly1305 entity key without exposing raw clusterSecret.
    */
   deriveEntityKey(entityId = "P_owner") {
+    if (!this.#clusterSecret) {
+      throw createRelayError("CLUSTER_SECRET_MISSING", "deriveEntityKey requires clusterSecret (use CBIN-V2 in tenant mode)");
+    }
     return deriveEntityAeadKey(this.#clusterSecret, entityId);
+  }
+
+  #encryptPayloadHelper(params) {
+    if (this.#envelopeCryptoProvider && typeof this.#envelopeCryptoProvider.encryptPayload === "function") {
+      return this.#envelopeCryptoProvider.encryptPayload(params);
+    }
+    if (!this.#clusterSecret) {
+      throw createRelayError("CLUSTER_SECRET_MISSING", "Envelope encryption requires clusterSecret or envelopeCryptoProvider");
+    }
+    return encryptRelayPayload({
+      clusterSecret: this.#clusterSecret,
+      ...params,
+    });
+  }
+
+  #decryptEnvelopeHelper(envelope, { parseJson = true, maxPlainBytes = 16 * 1024 * 1024 } = {}) {
+    if (this.#envelopeCryptoProvider && typeof this.#envelopeCryptoProvider.decryptEnvelope === "function") {
+      return this.#envelopeCryptoProvider.decryptEnvelope({ envelope, parseJson, maxPlainBytes });
+    }
+    if (!this.#clusterSecret) {
+      throw createRelayError("CLUSTER_SECRET_MISSING", "Envelope decryption requires clusterSecret or envelopeCryptoProvider");
+    }
+    const res = decryptRelayPayload({ clusterSecret: this.#clusterSecret, envelope, parseJson, maxPlainBytes });
+    return {
+      ...res,
+      encScheme: envelope?.enc_scheme || "v1",
+      historicalReadOnly: false,
+      externalUntrusted: envelope?.origin_kind === ORIGIN_KINDS.EXTERNAL_EVENT,
+      senderDeviceRevoked: false,
+    };
   }
 
   #bootstrapManifest(initialManifest) {
     const persisted = this.#ringStore.loadManifest();
     let chosen = null;
+
+    if (!this.#clusterSecret) {
+      if (initialManifest && Array.isArray(initialManifest.nodes)) {
+        chosen = initialManifest;
+      } else if (persisted && Array.isArray(persisted.nodes)) {
+        chosen = persisted;
+      }
+      if (chosen) {
+        this.#manifest = chosen;
+      }
+      return;
+    }
 
     if (persisted && (verifyClusterManifest(this.#clusterSecret, persisted) || this.#allowUnsignedBootstrap)) {
       chosen = persisted;
@@ -292,8 +389,29 @@ export class CloudRelayPool extends EventEmitter {
     return this.#entries.get(nodeId)?.conn ?? null;
   }
 
+  #preRangeSyncHook = null;
+
+  setPreRangeSyncHook(hook) {
+    this.#preRangeSyncHook = typeof hook === "function" ? hook : null;
+  }
+
+  acceptVerifiedDomainTopology(nodeId, topology) {
+    if (!topology || typeof topology !== "object") return;
+    if (nodeId) {
+      const entry = this.#entries.get(nodeId);
+      entry?.conn?.applyVerifiedDomainTopology?.(topology);
+      return;
+    }
+    for (const entry of this.#entries.values()) {
+      entry.conn?.applyVerifiedDomainTopology?.(topology);
+    }
+  }
+
   async applyManifest(manifest, { allowUnsigned = false } = {}) {
     if (this.#closed) return { applied: false, reason: "POOL_CLOSED" };
+    if (!this.#clusterSecret || this.#tenantMode) {
+      return { applied: false, reason: "TENANT_MODE_V1_MANIFEST_FORBIDDEN" };
+    }
     if (!manifest || typeof manifest !== "object") {
       return { applied: false, reason: "MANIFEST_INVALID" };
     }
@@ -332,7 +450,119 @@ export class CloudRelayPool extends EventEmitter {
     return { applied: true, epoch: nextEpoch };
   }
 
-  async #reconcileEntriesFromManifest({ awaitFirst = false, awaitAll = false, timeoutMs = this.#connectTimeoutMs } = {}) {
+  /**
+   * Applies a cryptographically verified DomainTopology (from DomainService / 0x62 / AuthOkV2).
+   * In secretless tenant mode, reconciles active cloud connections directly from `topology.nodes[]`
+   * so adding/replacing/draining clouds seamlessly migrates all tenants with zero manual config.
+   */
+  async applyDomainTopology(topology, { awaitFirst = false, awaitAll = false, timeoutMs = this.#connectTimeoutMs } = {}) {
+    if (this.#closed) return { applied: false, reason: "POOL_CLOSED" };
+    if (!topology || typeof topology !== "object" || !Array.isArray(topology.nodes)) {
+      return { applied: false, reason: "TOPOLOGY_INVALID" };
+    }
+    this.#domainTopology = topology;
+    if (!this.#clusterSecret || this.#tenantMode) {
+      const syntheticManifest = {
+        epoch: Number(topology.epoch ?? 1),
+        updated_at_ms: Number(topology.updated_at_ms ?? Date.now()),
+        nodes: topology.nodes.map((n) => ({
+          node_id: n.node_id,
+          endpoints: Array.isArray(n.endpoints) ? n.endpoints : [],
+          cert_sha256: n.cert_sha256,
+          state: n.state || NODE_STATES.ACTIVE,
+          priority: Number(n.priority ?? 100),
+          ...(n.remote_relay ? { remote_relay: n.remote_relay } : {}),
+        })),
+        entities: {},
+        tombstones: [],
+        signature_hmac: "",
+      };
+      this.#manifest = syntheticManifest;
+      if (this.#started) {
+        await this.#reconcileEntriesFromManifest({ awaitFirst, awaitAll, timeoutMs });
+      }
+    }
+    this.emit("domain_topology_applied", topology);
+    return { applied: true, epoch: Number(topology.epoch ?? 0), domain_id: topology.domain_id ?? null };
+  }
+
+  /**
+   * Replaces bootstrap relay descriptors in secretless tenant mode (e.g., before initial a1# join)
+   * and connects to them without requiring a signed v1 ClusterManifest.
+   */
+  async setBootstrapRelays(
+    relays,
+    { awaitFirst = true, awaitAll = false, sequentialFirst = false, timeoutMs = this.#connectTimeoutMs } = {}
+  ) {
+    if (this.#closed) return { connectedNodes: [] };
+    const nodes = (Array.isArray(relays) ? relays : [])
+      .filter((r) => r && r.node_id && r.host && r.port && r.cert_sha256)
+      .map((r, idx) => ({
+        node_id: r.node_id,
+        endpoints: [
+          {
+            host: r.host,
+            port: Number(r.port),
+            servername: r.sni || r.servername || "catrelay-v1.internal",
+            high_bandwidth: true,
+          },
+        ],
+        cert_sha256: String(r.cert_sha256).toLowerCase(),
+        state: NODE_STATES.ACTIVE,
+        priority: 100 + idx * 10,
+      }));
+    this.#manifest = {
+      epoch: Number(this.#manifest?.epoch ?? 0),
+      updated_at_ms: Date.now(),
+      nodes,
+      entities: {},
+      tombstones: [],
+      signature_hmac: "",
+    };
+    if (this.#started) {
+      await this.#reconcileEntriesFromManifest({ awaitFirst, awaitAll, sequentialFirst, timeoutMs });
+    }
+    return { connectedNodes: this.getAuthenticatedNodeIds() };
+  }
+
+  /**
+   * Cleanly disconnects all cloud sockets and cancels reconnect timers while preserving local ringStore history.
+   */
+  async disconnectAllNodes({ clearManifest = false } = {}) {
+    const closePromises = [];
+    for (const [nodeId, entry] of [...this.#entries.entries()]) {
+      this.#clearReconnectTimer(entry);
+      entry.connectAttemptId += 1;
+      entry.connecting = false;
+      this.#entries.delete(nodeId);
+      if (entry.probingConn) {
+        const p = entry.probingConn;
+        entry.probingConn = null;
+        p.removeAllListeners?.();
+        closePromises.push(p.close().catch(() => {}));
+      }
+      if (entry.conn) {
+        const c = entry.conn;
+        entry.conn = null;
+        c.removeAllListeners?.();
+        closePromises.push(c.close().catch(() => {}));
+      }
+    }
+    if (closePromises.length > 0) {
+      await Promise.allSettled(closePromises);
+    }
+    if (clearManifest) {
+      this.#manifest = null;
+      this.#domainTopology = null;
+    }
+  }
+
+  async #reconcileEntriesFromManifest({
+    awaitFirst = false,
+    awaitAll = false,
+    sequentialFirst = false,
+    timeoutMs = this.#connectTimeoutMs,
+  } = {}) {
     const nodes = Array.isArray(this.#manifest?.nodes) ? this.#manifest.nodes : [];
     const desiredActiveMap = new Map();
 
@@ -382,7 +612,7 @@ export class CloudRelayPool extends EventEmitter {
     }
 
     // Connect newly added ACTIVE/DRAINING nodes.
-    const connectPromises = [];
+    const addedEntries = [];
     for (const [nodeId, nodeDesc] of desiredActiveMap.entries()) {
       if (this.#entries.has(nodeId)) continue;
       const ep = selectPrimaryEndpoint(nodeDesc);
@@ -410,7 +640,36 @@ export class CloudRelayPool extends EventEmitter {
         nextPrimaryProbeAtMs: 0,
       };
       this.#entries.set(nodeId, entry);
-      connectPromises.push(this.#connectEntry(nodeId, entry));
+      addedEntries.push([nodeId, entry]);
+    }
+
+    addedEntries.sort((a, b) => Number(a[1].desc?.priority ?? 100) - Number(b[1].desc?.priority ?? 100));
+
+    const connectPromises = [];
+    let firstConnectedIdx = -1;
+    if (sequentialFirst && addedEntries.length > 0) {
+      for (let i = 0; i < addedEntries.length; i += 1) {
+        const [nid, ent] = addedEntries[i];
+        try {
+          await this.#connectEntry(nid, ent);
+          if (ent.conn?.isAuthenticated) {
+            firstConnectedIdx = i;
+            break;
+          }
+        } catch {
+          // Try next bootstrap node sequentially
+        }
+      }
+      if (firstConnectedIdx >= 0) {
+        for (let i = firstConnectedIdx + 1; i < addedEntries.length; i += 1) {
+          const [nid, ent] = addedEntries[i];
+          connectPromises.push(this.#connectEntry(nid, ent));
+        }
+      }
+    } else {
+      for (const [nodeId, entry] of addedEntries) {
+        connectPromises.push(this.#connectEntry(nodeId, entry));
+      }
     }
 
     if (awaitAll && connectPromises.length > 0) {
@@ -418,15 +677,17 @@ export class CloudRelayPool extends EventEmitter {
       const allSettled = Promise.allSettled(connectPromises);
       const timeout = new Promise((resolve) => {
         timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
       });
       await Promise.race([allSettled, timeout]);
       if (timer) clearTimeout(timer);
       for (const p of connectPromises) p.catch(() => {});
-    } else if (awaitFirst && connectPromises.length > 0) {
+    } else if (awaitFirst && firstConnectedIdx < 0 && connectPromises.length > 0) {
       let timer = null;
       const anySuccess = Promise.any(connectPromises).catch(() => null);
       const timeout = new Promise((resolve) => {
         timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
       });
       await Promise.race([anySuccess, timeout]);
       if (timer) clearTimeout(timer);
@@ -586,6 +847,7 @@ export class CloudRelayPool extends EventEmitter {
           pingIntervalMs: this.#pingIntervalMs,
           ...(this.#pingTimeoutMs !== undefined ? { pingTimeoutMs: this.#pingTimeoutMs } : {}),
           ...(this.#socialAuthProvider ? { socialAuthProvider: this.#socialAuthProvider } : {}),
+          ...(this.#envelopeCryptoProvider ? { envelopeCryptoProvider: this.#envelopeCryptoProvider } : {}),
         });
 
         try {
@@ -617,7 +879,7 @@ export class CloudRelayPool extends EventEmitter {
             this.#scheduleReconnect(nodeId, entry);
             return null;
           }
-          if (authOk?.manifest) {
+          if (authOk?.manifest && this.#clusterSecret) {
             const remoteEpoch = Number(authOk.manifest.epoch ?? 0);
             if (this.#manifest && this.epoch > remoteEpoch && verifyClusterManifest(this.#clusterSecret, this.#manifest)) {
               // Heal wiped or lagging cloud node with our higher-epoch signed ClusterManifest before RangeSync!
@@ -626,8 +888,31 @@ export class CloudRelayPool extends EventEmitter {
               await this.applyManifest(authOk.manifest);
             }
           }
-          if (this.#autoRangeSync && isStillCurrentAttempt() && entry.conn === conn) {
-            conn.startBackgroundRangeSync();
+          if (authOk?.domain_context?.domain_topology) {
+            this.emit("domain_topology_update", {
+              nodeId,
+              topology: authOk.domain_context.domain_topology,
+              fromAuthOk: true,
+              domainContext: authOk.domain_context,
+            });
+          }
+          if (this.#autoRangeSync && isStillCurrentAttempt() && entry.conn === conn && (this.#clusterSecret || conn.isTenantV3)) {
+            if (this.#preRangeSyncHook && (this.#tenantMode || this.#envelopeCryptoProvider)) {
+              const hookTimer = { id: null };
+              await Promise.race([
+                Promise.resolve()
+                  .then(() => this.#preRangeSyncHook({ nodeId, conn, authOk }))
+                  .catch(() => {}),
+                new Promise((resolve) => {
+                  hookTimer.id = setTimeout(resolve, 2_000);
+                  hookTimer.id.unref?.();
+                }),
+              ]);
+              if (hookTimer.id) clearTimeout(hookTimer.id);
+            }
+            if (isStillCurrentAttempt() && entry.conn === conn && conn.isAuthenticated) {
+              conn.startBackgroundRangeSync();
+            }
           }
           this.emit("node_connected", { nodeId, authOk, endpoint: { host: ep.host, port: ep.port, servername: ep.servername ?? null } });
           return authOk;
@@ -739,6 +1024,7 @@ export class CloudRelayPool extends EventEmitter {
           pingIntervalMs: this.#pingIntervalMs,
           ...(this.#pingTimeoutMs !== undefined ? { pingTimeoutMs: this.#pingTimeoutMs } : {}),
           ...(this.#socialAuthProvider ? { socialAuthProvider: this.#socialAuthProvider } : {}),
+          ...(this.#envelopeCryptoProvider ? { envelopeCryptoProvider: this.#envelopeCryptoProvider } : {}),
         });
         entry.probingConn = probeConn;
 
@@ -784,7 +1070,7 @@ export class CloudRelayPool extends EventEmitter {
             void baseConn.close().catch(() => {});
           }
 
-          if (authOk?.manifest) {
+          if (authOk?.manifest && this.#clusterSecret) {
             const remoteEpoch = Number(authOk.manifest.epoch ?? 0);
             if (this.#manifest && this.epoch > remoteEpoch && verifyClusterManifest(this.#clusterSecret, this.#manifest)) {
               await probeConn.sendAdminControl("sync_manifest", { manifest: this.#manifest }, { timeoutMs: 5_000 }).catch(() => {});
@@ -792,7 +1078,15 @@ export class CloudRelayPool extends EventEmitter {
               await this.applyManifest(authOk.manifest);
             }
           }
-          if (this.#autoRangeSync && !this.#closed && this.#entries.get(nodeId) === entry && entry.conn === probeConn) {
+          if (authOk?.domain_context?.domain_topology) {
+            this.emit("domain_topology_update", {
+              nodeId,
+              topology: authOk.domain_context.domain_topology,
+              fromAuthOk: true,
+              domainContext: authOk.domain_context,
+            });
+          }
+          if (this.#autoRangeSync && !this.#closed && this.#entries.get(nodeId) === entry && entry.conn === probeConn && (this.#clusterSecret || probeConn.isTenantV3)) {
             probeConn.startBackgroundRangeSync();
           }
 
@@ -853,6 +1147,7 @@ export class CloudRelayPool extends EventEmitter {
   #bindConnectionEvents(nodeId, entry, conn) {
     conn.on("topology_update", (manifest) => {
       if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
+      if (!this.#clusterSecret || this.#tenantMode) return;
       this.applyManifest(manifest).catch((err) => this.emit("error", err));
     });
 
@@ -898,6 +1193,16 @@ export class CloudRelayPool extends EventEmitter {
       this.emit("public_topology_update", { nodeId, topology: topo });
     });
 
+    conn.on("domain_topology_update", (topo) => {
+      if (this.#closed || entry.conn !== conn) return;
+      this.emit("domain_topology_update", { nodeId, topology: topo, fromAuthOk: false });
+    });
+
+    conn.on("domain_event", (ev) => {
+      if (this.#closed || entry.conn !== conn) return;
+      this.emit("domain_event", { nodeId, ...ev });
+    });
+
     conn.on("disconnected", () => {
       if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       entry.failures += 1;
@@ -921,17 +1226,20 @@ export class CloudRelayPool extends EventEmitter {
 
     let decrypted;
     try {
-      decrypted = decryptRelayPayload({
-        clusterSecret: this.#clusterSecret,
-        envelope,
-        parseJson: true,
-      });
+      decrypted = this.#decryptEnvelopeHelper(envelope, { parseJson: true });
     } catch (err) {
       this.emit("decrypt_error", { nodeId, msgId: envelope.msg_id, error: err, envelope });
       return;
     }
 
+    const isHistoricalReadOnly = Boolean(decrypted.historicalReadOnly);
+    const isExternalUntrusted = Boolean(decrypted.externalUntrusted);
+
     if (isSystemControl) {
+      // Never allow external untrusted or revoked-device envelopes to act as system_control!
+      if (isHistoricalReadOnly || isExternalUntrusted) {
+        return;
+      }
       // Ephemeral system_control envelopes (e.g., LAN endpoint announcements) never pollute ringStore
       // or generate stage-2 MACHINE_RECEIVED state tracks.
       this.emit("message", {
@@ -947,11 +1255,24 @@ export class CloudRelayPool extends EventEmitter {
         node_id: nodeId,
         payload: decrypted.payload,
         plain_sha256: envelope.plain_sha256,
+        enc_scheme: decrypted.encScheme ?? "v1",
+        historical_read_only: false,
+        external_untrusted: false,
       });
       return;
     }
 
-    const logicalEntity = resolveOwnerLogicalEntity(decrypted.payload);
+    // Hard anti-injection quarantine for external_untrusted (v3_webhook_sealed) & historical_read_only:
+    // - external_untrusted NEVER routes to conv:*/board:*/owner:transfer/sys:transfer_tombstone (always owner:inbox).
+    // - historical_read_only NEVER writes to sys:transfer_tombstone.
+    let logicalEntity = isExternalUntrusted ? "owner:inbox" : resolveOwnerLogicalEntity(decrypted.payload);
+    if (isHistoricalReadOnly && logicalEntity === TRANSFER_TOMBSTONE_ENTITY_ID) {
+      logicalEntity = "owner:inbox";
+    }
+    const safeOriginKind = isExternalUntrusted ? ORIGIN_KINDS.EXTERNAL_EVENT : envelope.origin_kind;
+    const safePayload = isExternalUntrusted && decrypted.payload && typeof decrypted.payload === "object"
+      ? { ...decrypted.payload, op: "external_event", meta: { ...(decrypted.payload.meta && typeof decrypted.payload.meta === "object" ? decrypted.payload.meta : {}), conversation_entity: "owner:inbox" } }
+      : decrypted.payload;
 
     let putRes;
     try {
@@ -1017,14 +1338,17 @@ export class CloudRelayPool extends EventEmitter {
       from_peer: envelope.from_peer,
       from_machine: envelope.from_machine,
       target_entity: envelope.target_entity,
-      origin_kind: envelope.origin_kind,
+      origin_kind: safeOriginKind,
       external_event_id: envelope.external_event_id ?? null,
       created_at_ms: envelope.created_at_ms,
       local_cursor_seq: putRes.localCursorSeq,
       plain_sha256: decrypted.plainSha256,
-      payload: decrypted.payload,
+      payload: safePayload,
       envelope,
       received_from_node: nodeId,
+      enc_scheme: decrypted.encScheme ?? "v1",
+      historical_read_only: isHistoricalReadOnly,
+      external_untrusted: isExternalUntrusted,
     });
   }
 
@@ -1133,8 +1457,7 @@ export class CloudRelayPool extends EventEmitter {
       throw createRelayError("TARGET_ENTITY_REQUIRED", "targetEntity is required");
     }
 
-    const encrypted = encryptRelayPayload({
-      clusterSecret: this.#clusterSecret,
+    const encrypted = this.#encryptPayloadHelper({
       msg_id: msgId,
       from_peer: this.#peerId,
       target_entity: targetEntity,
@@ -1149,7 +1472,7 @@ export class CloudRelayPool extends EventEmitter {
     const envelope = {
       msg_id: msgId,
       dedupe_key: dedupeKey,
-      from_peer: this.#peerId,
+      from_peer: encrypted.from_peer || this.#peerId,
       from_machine: this.#machineId,
       target_entity: targetEntity,
       origin_kind: originKind,
@@ -1162,6 +1485,11 @@ export class CloudRelayPool extends EventEmitter {
       plain_sha256: encrypted.plain_sha256,
       backfill: false,
       drain_handoff: false,
+      ...(encrypted.enc_scheme ? { enc_scheme: encrypted.enc_scheme } : {}),
+      ...(encrypted.msg_salt_hex ? { msg_salt_hex: encrypted.msg_salt_hex } : {}),
+      ...(encrypted.from_uid ? { from_uid: encrypted.from_uid } : {}),
+      ...(encrypted.sender_device_cert ? { sender_device_cert: encrypted.sender_device_cert } : {}),
+      ...(encrypted.sender_sig_hex ? { sender_sig_hex: encrypted.sender_sig_hex } : {}),
       ...(resolvedAccessToken ? { access_token: resolvedAccessToken } : {}),
     };
 
@@ -1386,6 +1714,7 @@ export class CloudRelayPool extends EventEmitter {
     expectedReceivers = [],
     preferredNodeId = null,
     accessToken = undefined,
+    namespace = null,
     ttlSec = 172_800,
     timeoutMs = undefined,
     idleTimeoutMs = 45_000,
@@ -1453,6 +1782,7 @@ export class CloudRelayPool extends EventEmitter {
       }
 
       const resolvedAccessToken = accessToken ?? this.#accessTokens[targetEntity];
+      const resolvedNamespace = namespace ?? (this.#tenantMode && !isSocialEntity(targetEntity) ? "tenant" : null);
       const errors = [];
       for (const candidate of ranked) {
         signal?.throwIfAborted();
@@ -1465,6 +1795,7 @@ export class CloudRelayPool extends EventEmitter {
             targetEntity,
             expectedReceivers,
             accessToken: resolvedAccessToken,
+            namespace: resolvedNamespace,
             ttlSec,
             timeoutMs: effectiveTimeoutMs,
             idleTimeoutMs,
@@ -1513,6 +1844,7 @@ export class CloudRelayPool extends EventEmitter {
     expectedSha256 = null,
     totalBytes = null,
     releaseAfterDownload = true,
+    namespace = null,
     timeoutMs = undefined,
     signal,
   }) {
@@ -1533,6 +1865,7 @@ export class CloudRelayPool extends EventEmitter {
       ? Number(timeoutMs)
       : Math.max(45_000, Math.min(180_000, computeDynamicBundleTimeoutMs(totalBytes ?? 0)));
 
+    const resolvedNamespace = namespace ?? (this.#tenantMode ? "tenant" : null);
     const errors = [];
     for (const item of order) {
       signal?.throwIfAborted();
@@ -1541,12 +1874,13 @@ export class CloudRelayPool extends EventEmitter {
           bundleId,
           outFilePath,
           expectedSha256,
+          namespace: resolvedNamespace,
           timeoutMs: effectiveTimeoutMs,
           signal,
         });
         if (releaseAfterDownload) {
           try {
-            item.conn.sendBundleReleaseAck({ bundleId, receiverPeer: this.#peerId });
+            item.conn.sendBundleReleaseAck({ bundleId, receiverPeer: this.#peerId, namespace: resolvedNamespace });
           } catch {
             // Best effort release ack.
           }
@@ -1584,13 +1918,14 @@ export class CloudRelayPool extends EventEmitter {
    * Sends 0x25 BUNDLE_RELEASE_ACK to a specific cloud node (or all connected nodes if omitted)
    * so the cloud immediately deletes the bundle once all expected_receivers have ACKed.
    */
-  releaseBundle({ bundleId, nodeId = null, receiverPeer = this.#peerId }) {
+  releaseBundle({ bundleId, nodeId = null, receiverPeer = this.#peerId, namespace = null }) {
     if (!bundleId) return false;
+    const resolvedNamespace = namespace ?? (this.#tenantMode ? "tenant" : null);
     if (nodeId) {
       const conn = this.#entries.get(nodeId)?.conn;
       if (conn?.isAuthenticated) {
         try {
-          conn.sendBundleReleaseAck({ bundleId, receiverPeer });
+          conn.sendBundleReleaseAck({ bundleId, receiverPeer, namespace: resolvedNamespace });
           return true;
         } catch {
           return false;
@@ -1602,7 +1937,7 @@ export class CloudRelayPool extends EventEmitter {
     for (const entry of this.#entries.values()) {
       if (entry.conn?.isAuthenticated) {
         try {
-          entry.conn.sendBundleReleaseAck({ bundleId, receiverPeer });
+          entry.conn.sendBundleReleaseAck({ bundleId, receiverPeer, namespace: resolvedNamespace });
           anySent = true;
         } catch {}
       }
@@ -1684,7 +2019,12 @@ export class CloudRelayPool extends EventEmitter {
         await oldProbe.close().catch(() => {});
       }
     }
-    if (pairs.length === 0) return;
+    if (pairs.length === 0) {
+      if (this.#manifest) {
+        await this.#reconcileEntriesFromManifest({ awaitFirst: true, timeoutMs: this.#connectTimeoutMs });
+      }
+      return;
+    }
     if (sequentialFirst) {
       const [firstId, firstEntry] = pairs[0];
       await this.#connectEntry(firstId, firstEntry).catch(() => {});
@@ -1727,6 +2067,60 @@ export class CloudRelayPool extends EventEmitter {
       }
     }
     throw lastErr;
+  }
+
+  async sendDomainControl(action, params = {}, { targetNodeId = null, timeoutMs = 15_000, signal } = {}) {
+    const list = this.getV2AuthenticatedConnections();
+    if (targetNodeId) {
+      const hit = list.find((c) => c.nodeId === targetNodeId);
+      if (!hit) {
+        throw createRelayError("NODE_NOT_CONNECTED", `V2 node ${targetNodeId} is not connected`);
+      }
+      return await hit.conn.sendDomainControl(action, params, { timeoutMs, signal });
+    }
+    if (list.length === 0) {
+      throw createRelayError("NO_ACTIVE_V2_CLOUD_NODES", "No authenticated v2 cloud nodes available");
+    }
+    let lastErr = null;
+    for (const item of list) {
+      try {
+        return await item.conn.sendDomainControl(action, params, { timeoutMs, signal });
+      } catch (err) {
+        lastErr = err;
+        if (
+          err?.code &&
+          !["CONNECTION_CLOSED", "REQUEST_TIMEOUT", "NOT_AUTHENTICATED", "DOMAIN_CAS_AUTHORITY_UNAVAILABLE"].includes(err.code)
+        ) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr;
+  }
+
+  getNodeHelloMetadata() {
+    const out = [];
+    for (const [nodeId, entry] of this.#entries.entries()) {
+      const c = entry.conn;
+      out.push({
+        node_id: nodeId,
+        state: c?.nodeState ?? entry.desc?.state ?? NODE_STATES.ACTIVE,
+        priority: Number(entry.desc?.priority ?? 100),
+        endpoints: Array.isArray(entry.desc?.endpoints) ? entry.desc.endpoints : [],
+        cert_sha256: c?.expectedCertSha256 ?? entry.desc?.cert_sha256 ?? null,
+        connected: Boolean(c?.isConnected),
+        authenticated: Boolean(c?.isAuthenticated),
+        is_v2: Boolean(c?.isV2),
+        auth_mode: c?.negotiatedAuthMode ?? null,
+        node_ed25519_pk: c?.nodeEd25519Pk ?? null,
+        domain_id: c?.domainId ?? null,
+        domain_root_pk: c?.domainRootPk ?? null,
+        domain_epoch: c?.domainEpoch ?? null,
+        capabilities: c?.capabilities ?? [],
+        domain_context: c?.lastDomainContext ?? null,
+      });
+    }
+    return out;
   }
 
   async updateSocialSubscriptionsAll({ add = [], remove = [] } = {}, { timeoutMs = 10_000 } = {}) {
@@ -1943,8 +2337,7 @@ export class CloudRelayPool extends EventEmitter {
   }) {
     const resolvedMsgId = msgId || `msg_${createdAtMs}_${crypto.randomBytes(6).toString("hex")}`;
     const resolvedDedupeKey = dedupeKey || `dedupe_${resolvedMsgId}`;
-    const encrypted = encryptRelayPayload({
-      clusterSecret: this.#clusterSecret,
+    const encrypted = this.#encryptPayloadHelper({
       msg_id: resolvedMsgId,
       from_peer: this.#peerId,
       target_entity: targetEntity,
@@ -1955,7 +2348,7 @@ export class CloudRelayPool extends EventEmitter {
     const envelope = {
       msg_id: resolvedMsgId,
       dedupe_key: resolvedDedupeKey,
-      from_peer: this.#peerId,
+      from_peer: encrypted.from_peer || this.#peerId,
       from_machine: fromMachine || this.#machineId,
       target_entity: targetEntity,
       origin_kind: originKind,
@@ -1964,6 +2357,11 @@ export class CloudRelayPool extends EventEmitter {
       nonce_hex: encrypted.nonce_hex,
       ciphertext_b64: encrypted.ciphertext_b64,
       plain_sha256: encrypted.plain_sha256,
+      ...(encrypted.enc_scheme ? { enc_scheme: encrypted.enc_scheme } : {}),
+      ...(encrypted.msg_salt_hex ? { msg_salt_hex: encrypted.msg_salt_hex } : {}),
+      ...(encrypted.from_uid ? { from_uid: encrypted.from_uid } : {}),
+      ...(encrypted.sender_device_cert ? { sender_device_cert: encrypted.sender_device_cert } : {}),
+      ...(encrypted.sender_sig_hex ? { sender_sig_hex: encrypted.sender_sig_hex } : {}),
     };
     const resolvedLogicalEntity =
       typeof logicalEntity === "string" && logicalEntity.trim()
@@ -2011,12 +2409,13 @@ export class CloudRelayPool extends EventEmitter {
       const env = row.envelope;
       let payload = null;
       let decryptError = null;
+      let historicalReadOnly = false;
+      let externalUntrusted = env.origin_kind === ORIGIN_KINDS.EXTERNAL_EVENT;
       try {
-        payload = decryptRelayPayload({
-          clusterSecret: this.#clusterSecret,
-          envelope: env,
-          parseJson: true,
-        }).payload;
+        const dec = this.#decryptEnvelopeHelper(env, { parseJson: true });
+        payload = dec.payload;
+        historicalReadOnly = Boolean(dec.historicalReadOnly);
+        externalUntrusted = Boolean(dec.externalUntrusted);
       } catch (err) {
         decryptError = err.code ?? "DECRYPT_ERROR";
       }
@@ -2033,6 +2432,9 @@ export class CloudRelayPool extends EventEmitter {
         created_at_ms: env.created_at_ms,
         local_cursor_seq: row.localCursorSeq,
         plain_sha256: env.plain_sha256,
+        enc_scheme: env.enc_scheme ?? "v1",
+        historical_read_only: historicalReadOnly,
+        external_untrusted: externalUntrusted,
         payload,
         decrypt_error: decryptError,
         states,
@@ -2075,12 +2477,15 @@ export class CloudRelayPool extends EventEmitter {
     if (!row?.envelope) return null;
     const env = row.envelope;
     let payload = null;
+    let encScheme = env.enc_scheme ?? "v1";
+    let historicalReadOnly = false;
+    let externalUntrusted = false;
     try {
-      payload = decryptRelayPayload({
-        clusterSecret: this.#clusterSecret,
-        envelope: env,
-        parseJson: true,
-      }).payload;
+      const dec = this.#decryptEnvelopeHelper(env, { parseJson: true });
+      payload = dec.payload;
+      encScheme = dec.encScheme ?? encScheme;
+      historicalReadOnly = Boolean(dec.historicalReadOnly);
+      externalUntrusted = Boolean(dec.externalUntrusted);
     } catch {
       payload = null;
     }
@@ -2089,11 +2494,14 @@ export class CloudRelayPool extends EventEmitter {
       from_peer: env.from_peer,
       from_machine: env.from_machine,
       target_entity: env.target_entity,
-      logical_entity: row.logicalEntity || resolveOwnerLogicalEntity(payload) || env.target_entity,
-      origin_kind: env.origin_kind,
+      logical_entity: externalUntrusted ? "owner:inbox" : row.logicalEntity || resolveOwnerLogicalEntity(payload) || env.target_entity,
+      origin_kind: externalUntrusted ? ORIGIN_KINDS.EXTERNAL_EVENT : env.origin_kind,
       created_at_ms: env.created_at_ms,
       local_cursor_seq: row.localCursorSeq,
       payload,
+      enc_scheme: encScheme,
+      historical_read_only: historicalReadOnly,
+      external_untrusted: externalUntrusted,
     };
   }
 
@@ -2102,11 +2510,7 @@ export class CloudRelayPool extends EventEmitter {
     let updated = 0;
     for (const row of rows) {
       try {
-        const dec = decryptRelayPayload({
-          clusterSecret: this.#clusterSecret,
-          envelope: row.envelope,
-          parseJson: true,
-        });
+        const dec = this.#decryptEnvelopeHelper(row.envelope, { parseJson: true });
         const convEntity = resolveOwnerLogicalEntity(dec.payload) ?? "owner:inbox";
         this.#ringStore.setLogicalEntity(row.msg_id, convEntity);
         updated += 1;
@@ -2197,11 +2601,7 @@ export class CloudRelayPool extends EventEmitter {
         const env = item.last_envelope;
         let payload = null;
         try {
-          payload = decryptRelayPayload({
-            clusterSecret: this.#clusterSecret,
-            envelope: env,
-            parseJson: true,
-          }).payload;
+          payload = this.#decryptEnvelopeHelper(env, { parseJson: true }).payload;
         } catch {
           payload = null;
         }

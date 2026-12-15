@@ -164,7 +164,7 @@ export class CatLinkOwnerOutboundBridge {
       }
 
       let bundleRef = null;
-      if (stagedFilesForBundle.length > 0 && this.#pool.getAuthenticatedNodeIds().length > 0) {
+      if (stagedFilesForBundle.length > 0 && !this.#pool.isTenantMode && this.#pool.getAuthenticatedNodeIds().length > 0) {
         try {
           const uploaded = await this.#pool.uploadBundle({
             files: stagedFilesForBundle,

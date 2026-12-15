@@ -68,9 +68,18 @@ async function runWithConcurrency(items, limit, worker, signal) {
   return results;
 }
 
-function inspectInboundEnvelopeBeforeStore(clusterSecret, env) {
+function inspectInboundEnvelopeBeforeStore(clusterSecret, env, envelopeCryptoProvider = null) {
   if (!env || typeof env !== "object" || !env.msg_id) return { ok: false, logicalEntity: null };
-  if (!clusterSecret) return { ok: true, logicalEntity: null };
+  if (envelopeCryptoProvider && typeof envelopeCryptoProvider.decryptEnvelope === "function") {
+    try {
+      const dec = envelopeCryptoProvider.decryptEnvelope({ envelope: env, parseJson: true });
+      const logicalEntity = resolveOwnerLogicalEntity(dec.payload);
+      return { ok: true, logicalEntity };
+    } catch {
+      return { ok: false, logicalEntity: null };
+    }
+  }
+  if (!clusterSecret) return { ok: false, logicalEntity: null };
   try {
     const dec = decryptRelayPayload({
       clusterSecret,
@@ -98,6 +107,8 @@ export async function runRangeSync({
   entities = [],
   selfPeerId = null,
   clusterSecret = null,
+  envelopeCryptoProvider = null,
+  namespace = null,
   includeOutboundBackfill = true,
   windowMs = DEFAULT_RING_TTL_MS,
   nowMs = Date.now(),
@@ -114,6 +125,7 @@ export async function runRangeSync({
   const summaryReq = {
     req_id: makeReqId("rsync_sum"),
     phase: "summary",
+    ...(namespace ? { namespace } : {}),
     entities: syncEntities,
     tombstones: summary.tombstones,
     total_count: summary.total_count,
@@ -143,7 +155,7 @@ export async function runRangeSync({
         if (env.msg_id) ignoredBatch.push(env.msg_id);
         continue;
       }
-      const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env);
+      const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env, envelopeCryptoProvider);
       if (!inspected.ok) continue;
       const stored = ringStore.putEnvelope(env, nowMs, { logicalEntity: inspected.logicalEntity });
       if (stored.inserted) {
@@ -214,6 +226,7 @@ export async function runRangeSync({
         {
           req_id: makeReqId("rsync_fetch"),
           phase: "fetch",
+          ...(namespace ? { namespace } : {}),
           want_msg_ids: batch,
           want_states_for: batch,
         },
@@ -226,7 +239,7 @@ export async function runRangeSync({
             if (env.msg_id) ignoredBatch.push(env.msg_id);
             continue;
           }
-          const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env);
+          const inspected = inspectInboundEnvelopeBeforeStore(clusterSecret, env, envelopeCryptoProvider);
           if (!inspected.ok) continue;
           const stored = ringStore.putEnvelope(env, nowMs, { logicalEntity: inspected.logicalEntity });
           if (stored.inserted) {
@@ -310,6 +323,7 @@ export async function runRangeSync({
           {
             req_id: makeReqId("rsync_out"),
             phase: "summary",
+            ...(namespace ? { namespace } : {}),
             entities: extraOutboundEntities,
             tombstones: outSummary.tombstones,
             total_count: outSummary.total_count,

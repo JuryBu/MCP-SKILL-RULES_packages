@@ -70,6 +70,7 @@ import {
   handleInternalSocialContextGet,
   handleSocialMediaGet,
 } from "./gateway/routes-social.mjs";
+import { handleArrayAndDomainAdminRoutes } from "./gateway/routes-array-admin.mjs";
 
 export { decodeWsFrames, encodeWsFrame, formatCleanMessage };
 
@@ -85,6 +86,7 @@ export class LocalAppGateway {
   #internalToken;
   #socialReadToken;
   #socialService;
+  #domainService;
   #host;
   #port;
   #bundleWorkDir;
@@ -121,6 +123,7 @@ export class LocalAppGateway {
     internalToken = null,
     socialReadToken = null,
     socialService = null,
+    domainService = null,
     host = "127.0.0.1",
     port = 0,
     bundleWorkDir = os.tmpdir(),
@@ -211,6 +214,7 @@ export class LocalAppGateway {
       this.#socialReadToken = null;
     }
     this.#socialService = socialService ?? null;
+    this.#domainService = domainService ?? null;
 
     this.#pool = pool;
     this.#authToken = authToken;
@@ -493,15 +497,20 @@ export class LocalAppGateway {
       ) {
         return;
       }
+      const isExternalUntrusted = Boolean(record.external_untrusted);
+      const isHistoricalReadOnly = Boolean(record.historical_read_only);
       const states = this.#pool.ringStore.getStatesForMessage(record.msg_id);
       const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
       const metaLogical =
-        typeof record?.payload?.meta?.conversation_entity === "string" && record.payload.meta.conversation_entity.trim()
+        !isExternalUntrusted &&
+        typeof record?.payload?.meta?.conversation_entity === "string" &&
+        record.payload.meta.conversation_entity.trim()
           ? record.payload.meta.conversation_entity.trim()
           : "";
-      let logicalTarget =
-        ((op === "owner_outbound" || op === "owner_transfer" || op === "owner_sent" || op === "message") && metaLogical) ||
-        metaLogical === TRANSFER_ENTITY_ID
+      let logicalTarget = isExternalUntrusted
+        ? "owner:inbox"
+        : ((op === "owner_outbound" || op === "owner_transfer" || op === "owner_sent" || op === "message") && metaLogical) ||
+            metaLogical === TRANSFER_ENTITY_ID
           ? metaLogical
           : record.target_entity;
       if (logicalTarget === ownerEntity) logicalTarget = "owner:inbox";
@@ -511,7 +520,8 @@ export class LocalAppGateway {
       } else {
         this.#broadcastWs({ type: "message", data: clean }, clean.target_entity);
         // Complete any local delivery trackers on peer Bridges when an assistant reply arrives over P_owner
-        if (op === "owner_outbound" && logicalTarget.startsWith("conv:")) {
+        // (NEVER allow external_untrusted or historical_read_only envelopes to trigger state transitions!)
+        if (!isExternalUntrusted && !isHistoricalReadOnly && op === "owner_outbound" && logicalTarget.startsWith("conv:")) {
           this.#deliveryTracker.completeForEntity(logicalTarget, {
             replyCreatedAtMs: Math.max(Number(record.created_at_ms ?? 0), Date.now()),
             note: "对方已回复",
@@ -605,8 +615,17 @@ export class LocalAppGateway {
     } catch {}
     await this.#mediaStore.reconcileOnStartup();
 
+    const resolveHttpSource = (remoteAddr) => {
+      const s = String(remoteAddr || "").trim().toLowerCase();
+      if (s === "127.0.0.1" || s === "::1" || s === "::ffff:127.0.0.1" || s.startsWith("127.")) {
+        return "local_http";
+      }
+      return "remote_http";
+    };
+
     const srv = http.createServer((req, res) => {
-      this.handleClientHttpRequest(req, res, { source: "local_http" }).catch((err) => {
+      const src = resolveHttpSource(req.socket?.remoteAddress);
+      this.handleClientHttpRequest(req, res, { source: src }).catch((err) => {
         this.#writeHttpError(res, err);
       });
     });
@@ -619,7 +638,8 @@ export class LocalAppGateway {
       socket.once("close", () => this.#httpSockets.delete(socket));
     });
     srv.on("upgrade", (req, socket, head) => {
-      this.handleClientWsUpgrade(req, socket, head, { source: "local_http" });
+      const src = resolveHttpSource(req.socket?.remoteAddress);
+      this.handleClientWsUpgrade(req, socket, head, { source: src });
     });
 
     this.#bindPoolEvents();
@@ -820,12 +840,23 @@ export class LocalAppGateway {
       isLocalHttp,
       pool: this.#pool,
       socialService: this.#socialService,
+      domainService: this.#domainService,
       coreBridge: this.#coreBridge,
       remoteControl: this.#remoteControl,
       remoteTerminal: this.#remoteTerminal,
       remoteAdb: this.#remoteAdb,
     });
     if (socialRouteRes) return socialRouteRes;
+
+    // 0b. Logical Array v3 tenant & loopback-only domain admin routes
+    const arrayAdminRes = await handleArrayAndDomainAdminRoutes({
+      upperMethod,
+      pathname,
+      body,
+      isLocalHttp,
+      domainService: this.#domainService,
+    });
+    if (arrayAdminRes) return arrayAdminRes;
 
     // 1. Directory & search
     if (upperMethod === "GET" && pathname === "/api/v1/directory") {
@@ -1044,6 +1075,7 @@ export class LocalAppGateway {
       pairingProvider: this.#pairingProvider,
       bundleWorkDir: this.#bundleWorkDir,
       socialService: this.#socialService,
+      domainService: this.#domainService,
       broadcastWs: (ev, tgt) => this.#broadcastWs(ev, tgt),
     });
     if (sysRouteRes) return sysRouteRes;

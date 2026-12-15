@@ -4,7 +4,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
 import { createRelayError } from "../protocol.mjs";
-import { decryptCbinV1ToFile, encryptFileToCbinV1 } from "../catlink-bin-crypto.mjs";
+import { decryptCbinV1ToFile, decryptCbinV2ToFile, encryptFileToCbinV1, encryptFileToCbinV2 } from "../catlink-bin-crypto.mjs";
 import { CATLINK_OWNER_ENTITY } from "../catlink-rpc.mjs";
 import {
   ALREADY_COMPRESSED_EXTS,
@@ -255,6 +255,50 @@ export class CatLinkMediaRoutes {
     const preferredNodeId = typeof payload.node_id === "string" && payload.node_id.trim() ? payload.node_id.trim() : null;
     const declaredTotalBytes = Number(payload.total_bytes);
     const ownerEntity = this.#ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
+    const explicitNs = typeof payload.namespace === "string" && payload.namespace.trim() ? payload.namespace.trim() : null;
+    if (explicitNs && explicitNs !== "tenant" && explicitNs !== "owner") {
+      this.#mediaStore.releaseUploadSlot();
+      return {
+        status: 403,
+        body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: `Disallowed bundle namespace: ${explicitNs}` },
+      };
+    }
+    if (explicitNs === "tenant" && !this.#pool.isTenantMode) {
+      this.#mediaStore.releaseUploadSlot();
+      return {
+        status: 403,
+        body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: "Owner host cannot access tenant bundle namespace" },
+      };
+    }
+    const useCbinV2 = Number(payload.cbin_version) === 2 || explicitNs === "tenant" || this.#pool.isTenantMode;
+    const bundleNamespace = this.#pool.isTenantMode ? "tenant" : null;
+    let fileKeyHex = null;
+    if (useCbinV2) {
+      let rawKeyHex = "";
+      if (typeof payload.file_key_hex === "string" && payload.file_key_hex.trim()) {
+        rawKeyHex = payload.file_key_hex.trim().toLowerCase();
+      } else if (typeof payload.file_key_b64 === "string" && payload.file_key_b64.trim()) {
+        const b64 = payload.file_key_b64.trim();
+        if (/^[A-Za-z0-9+/]{43}=$/.test(b64)) {
+          const decodedKey = Buffer.from(b64, "base64");
+          if (decodedKey.length === 32) {
+            rawKeyHex = decodedKey.toString("hex");
+          }
+        }
+      }
+      if (!/^[a-f0-9]{64}$/.test(rawKeyHex)) {
+        this.#mediaStore.releaseUploadSlot();
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error_code: "IMPORT_BUNDLE_INVALID",
+            error_message: "file_key_hex (64 lowercase hex) is required for CBIN-V2 tenant bundle import",
+          },
+        };
+      }
+      fileKeyHex = rawKeyHex;
+    }
 
     const fileId = `f_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`;
     const tmpCbinPath = path.join(this.#mediaStore.bundleWorkDir, `imp_${fileId}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.cbin`);
@@ -275,17 +319,30 @@ export class CatLinkMediaRoutes {
         expectedSha256: rawBundleSha,
         totalBytes: Number.isFinite(declaredTotalBytes) && declaredTotalBytes > 0 ? declaredTotalBytes : null,
         releaseAfterDownload: false,
+        namespace: bundleNamespace,
       });
 
-      const key32 = this.#pool.deriveEntityKey(ownerEntity);
-      const decRes = await decryptCbinV1ToFile({
-        inputPath: tmpCbinPath,
-        outputPath: tmpPlainPath,
-        key32,
-        bundleId,
-        expectedPlainSha256: plainSha,
-        maxPlainBytes: this.#mediaStore.maxUploadBytes,
-      });
+      let decRes;
+      if (useCbinV2) {
+        decRes = await decryptCbinV2ToFile({
+          inputPath: tmpCbinPath,
+          outputPath: tmpPlainPath,
+          fileKeyHex,
+          bundleId,
+          expectedPlainSha256: plainSha,
+          maxPlainBytes: this.#mediaStore.maxUploadBytes,
+        });
+      } else {
+        const key32 = this.#pool.deriveEntityKey(ownerEntity);
+        decRes = await decryptCbinV1ToFile({
+          inputPath: tmpCbinPath,
+          outputPath: tmpPlainPath,
+          key32,
+          bundleId,
+          expectedPlainSha256: plainSha,
+          maxPlainBytes: this.#mediaStore.maxUploadBytes,
+        });
+      }
 
       const stored = await this.#mediaStore.commitStoredFile({
         fileId,
@@ -297,7 +354,7 @@ export class CatLinkMediaRoutes {
         scope,
       });
 
-      const released = this.#pool.releaseBundle({ bundleId, nodeId: dlRes.nodeId });
+      const released = this.#pool.releaseBundle({ bundleId, nodeId: dlRes.nodeId, namespace: bundleNamespace });
       return {
         status: 200,
         body: { ok: true, data: { ...stored, bundle_released: released, source_node_id: dlRes.nodeId } },
@@ -513,14 +570,39 @@ export class CatLinkMediaRoutes {
       this.#mediaStore.addActiveTempPath(normTmpCbin);
       try {
         await fs.mkdir(this.#mediaStore.bundleWorkDir, { recursive: true });
-        const key32 = this.#pool.deriveEntityKey(ownerEntity);
-        const enc = await encryptFileToCbinV1({
-          inputPath: meta.filePath,
-          outputPath: tmpCbinPath,
-          key32,
-          bundleId,
-          maxPlainBytes: this.#mediaStore.maxUploadBytes,
-        });
+        const explicitNs = typeof payload.namespace === "string" && payload.namespace.trim() ? payload.namespace.trim() : null;
+        if (explicitNs && explicitNs !== "tenant" && explicitNs !== "owner") {
+          return {
+            status: 403,
+            body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: `Disallowed bundle namespace: ${explicitNs}` },
+          };
+        }
+        if (explicitNs === "tenant" && !this.#pool.isTenantMode) {
+          return {
+            status: 403,
+            body: { ok: false, error_code: "NAMESPACE_FORBIDDEN", error_message: "Owner host cannot export to tenant bundle namespace" },
+          };
+        }
+        const useCbinV2 = this.#pool.isTenantMode || Number(payload.cbin_version) === 2 || explicitNs === "tenant";
+        const bundleNamespace = this.#pool.isTenantMode ? "tenant" : null;
+        let enc;
+        if (useCbinV2) {
+          enc = await encryptFileToCbinV2({
+            inputPath: meta.filePath,
+            outputPath: tmpCbinPath,
+            bundleId,
+            maxPlainBytes: Math.min(this.#mediaStore.maxUploadBytes, 32 * 1024 * 1024),
+          });
+        } else {
+          const key32 = this.#pool.deriveEntityKey(ownerEntity);
+          enc = await encryptFileToCbinV1({
+            inputPath: meta.filePath,
+            outputPath: tmpCbinPath,
+            key32,
+            bundleId,
+            maxPlainBytes: this.#mediaStore.maxUploadBytes,
+          });
+        }
         const uploaded = await this.#pool.uploadBundle({
           bundlePath: tmpCbinPath,
           bundleSha256: enc.bundleSha256,
@@ -529,6 +611,7 @@ export class CatLinkMediaRoutes {
           targetEntity: ownerEntity,
           expectedReceivers: [receiverPeer],
           preferredNodeId,
+          namespace: bundleNamespace,
           ttlSec: this.#catlinkBundleTtlSec,
         });
         return {
@@ -538,7 +621,14 @@ export class CatLinkMediaRoutes {
             data: {
               mode: "bundle",
               ...(variant === "thumb" ? { variant: "original-fallback" } : {}),
-              format: "cbin-v1",
+              format: useCbinV2 ? "cbin-v2" : "cbin-v1",
+              ...(useCbinV2
+                ? {
+                    cbin_version: 2,
+                    file_key_hex: enc.fileKeyHex,
+                    ...(bundleNamespace ? { namespace: bundleNamespace } : {}),
+                  }
+                : {}),
               bundle_id: uploaded.bundle_id,
               node_id: uploaded.node_id,
               total_bytes: uploaded.total_bytes,

@@ -19,6 +19,20 @@ import {
   encodeJsonFrame,
 } from "./protocol.mjs";
 import { sha256Hex, timingSafeEqualHex } from "./crypto.mjs";
+import { deriveLanAuthKeyV3 } from "./domain/domain-crypto.mjs";
+
+/**
+ * Creates a `computeAuthMac(domain, msg)` callback for secretless tenant v3 LAN Direct Mesh
+ * using HKDF-derived `lan_auth_key = HKDF(tenant_root_key, "CAT-LAN-SALT-V3", "CAT-LAN-AUTH-V3|" + uid)`.
+ */
+export function createTenantLanAuthMac(accountMasterSeed32, uid) {
+  const key32 = deriveLanAuthKeyV3(accountMasterSeed32, uid);
+  return (domain, message) =>
+    crypto
+      .createHmac("sha256", key32)
+      .update(`${String(domain)}|${String(message)}`, "utf8")
+      .digest("hex");
+}
 
 const SAFE_BUNDLE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/u;
 const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/iu;

@@ -7,11 +7,11 @@ import {
   writeJson,
 } from "./http-utils.mjs";
 
-export const CATLINK_BRIDGE_VERSION = "2.0.0";
-export const CATLINK_PROTOCOL_VERSION = "2.0";
+export const CATLINK_BRIDGE_VERSION = "3.0.0";
+export const CATLINK_PROTOCOL_VERSION = "3.0";
 
 /**
- * Handles `GET /api/v1/bootstrap` (17-key capabilities negotiation) and `/api/v1/social/*` JSON API routes.
+ * Handles `GET /api/v1/bootstrap` (22-key capabilities negotiation + array_summary) and `/api/v1/social/*` JSON API routes.
  */
 export async function handleBootstrapAndSocialRoutes({
   upperMethod,
@@ -21,6 +21,7 @@ export async function handleBootstrapAndSocialRoutes({
   isLocalHttp,
   pool,
   socialService,
+  domainService = null,
   coreBridge = null,
   remoteControl = null,
   remoteTerminal = null,
@@ -28,6 +29,7 @@ export async function handleBootstrapAndSocialRoutes({
 }) {
   if (upperMethod === "GET" && pathname === "/api/v1/bootstrap") {
     const account = socialService ? socialService.getIdentitySummary() : null;
+    const arraySummary = domainService ? domainService.getBootstrapArraySummary() : null;
     return {
       status: 200,
       body: {
@@ -48,6 +50,7 @@ export async function handleBootstrapAndSocialRoutes({
                 },
               }
             : {}),
+          ...(arraySummary ? { array_summary: arraySummary } : {}),
           capabilities: {
             streaming_delta: false,
             structured_blocks: false,
@@ -66,6 +69,11 @@ export async function handleBootstrapAndSocialRoutes({
             direct_relay_v2: Boolean(socialService),
             mixed_rooms_reserved: Boolean(socialService),
             friend_context_refs: Boolean(socialService),
+            logical_array_v3: Boolean(domainService),
+            tenant_isolation_v3: Boolean(domainService),
+            domain_admin_console: Boolean(domainService),
+            array_access_pass_v3: Boolean(domainService),
+            remote_relay_tenant_tickets: false,
           },
         },
       },

@@ -31,10 +31,10 @@ pub const SOCIAL_MAX_FETCH_IDS: usize = 64;
 pub const SOCIAL_MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
 pub const SOCIAL_MAX_DEVICES_PER_USER: usize = 16;
 pub const SOCIAL_MAX_CONNS_TOTAL: usize = 64;
-pub const SOCIAL_MAX_CONNS_PER_UID: usize = 8;
+pub const SOCIAL_MAX_CONNS_PER_UID: usize = 6;
 pub const SOCIAL_PRE_AUTH_CONNS: usize = 24;
 pub const SOCIAL_DOWNLOAD_CONCURRENCY: usize = 4;
-pub const SOCIAL_OUTBOUND_POOL_BYTES: usize = 32 * 1024 * 1024;
+pub const SOCIAL_OUTBOUND_POOL_BYTES: usize = 24 * 1024 * 1024;
 pub const SOCIAL_SINGLE_CONN_OUTBOUND_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const SOCIAL_ACTIVE_DEVICE_WINDOW_MS: i64 = 14 * 24 * 3600 * 1000;
 
@@ -77,6 +77,14 @@ pub struct ServerHelloV2 {
     pub challenge: String,
     pub capabilities: Vec<String>,
     pub limits: ServerLimitsV2,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_ed25519_pk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_root_pk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_epoch: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -135,6 +143,16 @@ pub struct ClientAuthV2 {
     pub access_tokens: BTreeMap<String, String>,
     #[serde(default)]
     pub known_epoch: u64,
+    #[serde(default)]
+    pub auth_sig_version: Option<u8>,
+    #[serde(default)]
+    pub domain_id: Option<String>,
+    #[serde(default)]
+    pub access_pass_a1: Option<String>,
+    #[serde(default)]
+    pub tenant_grant_cert: Option<crate::domain_protocol::TenantGrantCert>,
+    #[serde(default)]
+    pub operator_delegation_cert: Option<crate::domain_crypto::AdminDelegationCert>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -243,6 +261,8 @@ pub struct AuthOkV2 {
     pub public_topology: Option<PublicTopology>,
     pub social_context: SocialContextSummary,
     pub limits: ServerLimitsV2,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_context: Option<crate::domain_protocol::DomainContextSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

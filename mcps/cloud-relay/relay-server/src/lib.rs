@@ -1,6 +1,9 @@
 pub mod cluster;
 pub mod config;
 pub mod crypto;
+pub mod domain_crypto;
+pub mod domain_protocol;
+pub mod domain_service;
 pub mod protocol;
 pub mod remote_relay;
 pub mod server;
@@ -10,5 +13,6 @@ pub mod social_protocol;
 pub mod social_service;
 pub mod social_storage;
 pub mod storage;
+pub mod tenant_storage;
 pub mod tls_cert;
 pub mod webhook;

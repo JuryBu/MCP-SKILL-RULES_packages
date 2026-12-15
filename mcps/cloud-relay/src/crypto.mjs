@@ -157,6 +157,7 @@ export function signClusterManifest(clusterSecret, manifest) {
 }
 
 export function verifyClusterManifest(clusterSecret, manifest) {
+  if (typeof clusterSecret !== "string" || clusterSecret.trim().length === 0) return false;
   if (!manifest || typeof manifest !== "object") return false;
   if (!Number.isSafeInteger(manifest.epoch) || manifest.epoch < 0) return false;
   if (typeof manifest.signature_hmac !== "string" || !HEX_64_RE.test(manifest.signature_hmac)) {

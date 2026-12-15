@@ -16,6 +16,8 @@ use tokio_rustls::TlsAcceptor;
 use crate::cluster::ClusterManager;
 use crate::config::ServerConfig;
 use crate::crypto::{random_hex, verify_auth_hmac};
+use crate::domain_crypto::ensure_node_ed25519_key;
+use crate::domain_service::DomainService;
 use crate::protocol::{
     decode_hybrid_payload, encode_hybrid_frame, encode_json_frame, now_ms, read_frame,
     read_frame_with_limit, AdminControl, AdminResult, AuthOk, BundleChunkHeader, BundleComplete,
@@ -33,6 +35,7 @@ use crate::social_protocol::{is_social_entity, MAGIC_PREAMBLE_V2};
 use crate::social_service::SocialService;
 use crate::social_storage::SocialStorage;
 use crate::storage::{BundleInitOutcome, BundleReleaseOutcome, RelayStorage, StoreEnvelopeOutcome};
+use crate::tenant_storage::TenantStorage;
 use crate::tls_cert::{build_tls_server_config, ensure_certificate, LoadedCert};
 use crate::webhook::handle_http_connection;
 
@@ -53,6 +56,7 @@ pub struct ServerState {
     pub storage: Arc<RelayStorage>,
     pub cluster: Arc<ClusterManager>,
     pub social: Arc<SocialService>,
+    pub domain: Arc<DomainService>,
     pub global_pre_auth_sem: Arc<tokio::sync::Semaphore>,
 }
 
@@ -90,6 +94,8 @@ impl RelayServer {
             config.social_max_disk_mb.saturating_mul(1024 * 1024),
             config.owner_ed25519_pk.as_deref(),
         )?);
+        let compact_mutex = Arc::new(std::sync::Mutex::new(()));
+        social_storage.set_compact_mutex(Arc::clone(&compact_mutex));
         cluster.set_social_storage(Arc::clone(&social_storage));
         let social = SocialService::new(
             social_storage,
@@ -97,6 +103,26 @@ impl RelayServer {
             config.cluster_secret.clone(),
             config.ttl_days,
             config.mixed_rooms_enabled,
+        );
+        let node_key = ensure_node_ed25519_key(&config.data_dir)?;
+        let tenant_storage = Arc::new(TenantStorage::open(
+            &config.data_dir,
+            &config.node_id,
+            config.social_retention_days,
+            config.tenant_default_quota_mb.saturating_mul(1024 * 1024),
+            config.guest_pool_quota_mb.saturating_mul(1024 * 1024),
+            config.domain_root_pk.as_deref(),
+            compact_mutex,
+        )?);
+        cluster.set_tenant_storage(Arc::clone(&tenant_storage));
+        let domain = DomainService::new(
+            tenant_storage,
+            Arc::clone(&social),
+            Arc::clone(&cluster),
+            node_key,
+            config.cluster_secret.clone(),
+            cert.cert_sha256.clone(),
+            config.disable_v1_admin_write,
         );
 
         let state = Arc::new(ServerState {
@@ -106,6 +132,7 @@ impl RelayServer {
             storage,
             cluster,
             social,
+            domain,
             global_pre_auth_sem: Arc::new(tokio::sync::Semaphore::new(GLOBAL_PRE_AUTH_CONNS)),
         });
 
@@ -135,6 +162,7 @@ impl RelayServer {
         // Task 1: Periodic GC (offloaded to spawn_blocking so Tokio workers never stall)
         let gc_storage = Arc::clone(&self.state.storage);
         let gc_social_storage = Arc::clone(&self.state.social.storage);
+        let gc_tenant_storage = Arc::clone(&self.state.domain.storage);
         let gc_interval = Duration::from_secs(self.state.config.gc_interval_secs);
         let mut gc_stop = bg_stop_rx.clone();
         let gc_handle = tokio::spawn(async move {
@@ -147,6 +175,8 @@ impl RelayServer {
                         let _ = tokio::task::spawn_blocking(move || st.run_gc(now_ms())).await;
                         let ss = Arc::clone(&gc_social_storage);
                         let _ = tokio::task::spawn_blocking(move || ss.run_gc_blocking(now_ms())).await;
+                        let ts = Arc::clone(&gc_tenant_storage);
+                        let _ = tokio::task::spawn_blocking(move || ts.run_gc_blocking(now_ms())).await;
                     }
                     _ = gc_stop.changed() => {
                         break;
@@ -155,8 +185,9 @@ impl RelayServer {
             }
         });
 
-        // Task 2: Dedicated bidirectional social anti-entropy loop (initial 2s + 30s interval, decoupled from GC)
+        // Task 2: Dedicated bidirectional social + domain anti-entropy loop (initial 2s + 30s interval)
         let ae_social = Arc::clone(&self.state.social);
+        let ae_domain = Arc::clone(&self.state.domain);
         let mut ae_stop = bg_stop_rx.clone();
         let ae_handle = tokio::spawn(async move {
             tokio::select! {
@@ -164,12 +195,14 @@ impl RelayServer {
                 _ = ae_stop.changed() => return,
             }
             ae_social.run_anti_entropy_tick().await;
+            ae_domain.run_domain_anti_entropy_tick().await;
             let mut ticker = tokio::time::interval(Duration::from_secs(30));
             ticker.tick().await;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
                         ae_social.run_anti_entropy_tick().await;
+                        ae_domain.run_domain_anti_entropy_tick().await;
                     }
                     _ = ae_stop.changed() => {
                         break;
@@ -597,6 +630,16 @@ async fn dispatch_frame(
                     .await;
                 return;
             }
+            if state.domain.disable_v1_admin_write && session.role != "cloud_peer" {
+                session
+                    .send_error(
+                        None,
+                        "ADMIN_SIGNATURE_REQUIRED",
+                        "legacy v1 TOPOLOGY_UPDATE is disabled; use signed 0x60 push_domain_topology",
+                    )
+                    .await;
+                return;
+            }
             let Ok(manifest) = serde_json::from_slice::<ClusterManifest>(&payload) else {
                 session
                     .send_error(None, "BAD_FRAME", "invalid TOPOLOGY_UPDATE payload")
@@ -764,6 +807,26 @@ async fn dispatch_frame(
                 session.send_json(FRAME_ADMIN_RESULT, &res).await;
                 return;
             }
+            // Strict cloud_peer-only gate for all internal inter-cloud replication & CAS actions
+            if ctrl.action.starts_with("domain_") {
+                if session.role != "cloud_peer" {
+                    let res = AdminResult::err(
+                        ctrl.req_id,
+                        ctrl.action,
+                        "FORBIDDEN",
+                        "internal domain replication/CAS actions strictly require cloud_peer role",
+                    );
+                    session.send_json(FRAME_ADMIN_RESULT, &res).await;
+                    return;
+                }
+                let params = ctrl.merged_params();
+                let res = match state.domain.handle_domain_peer_admin(&ctrl.action, &params).await {
+                    Ok(data) => AdminResult::ok(ctrl.req_id, ctrl.action, Some(data), None),
+                    Err((code, msg)) => AdminResult::err(ctrl.req_id, ctrl.action, code, msg),
+                };
+                session.send_json(FRAME_ADMIN_RESULT, &res).await;
+                return;
+            }
             if ctrl.action.starts_with("social_") {
                 let is_internal_peer_op = matches!(
                     ctrl.action.as_str(),
@@ -773,31 +836,63 @@ async fn dispatch_frame(
                         | "social_cas_enroll"
                         | "social_cas_rekey"
                 );
-                if is_internal_peer_op && !session.is_privileged_role() {
-                    let res = AdminResult::err(
-                        ctrl.req_id,
-                        ctrl.action,
-                        "FORBIDDEN",
-                        "internal social replication/CAS actions require cloud_peer or admin role",
-                    );
-                    session.send_json(FRAME_ADMIN_RESULT, &res).await;
-                    return;
-                }
-                if session.role == "guest" {
-                    let res = AdminResult::err(
-                        ctrl.req_id,
-                        ctrl.action,
-                        "FORBIDDEN",
-                        "guest role cannot invoke social admin actions",
-                    );
-                    session.send_json(FRAME_ADMIN_RESULT, &res).await;
-                    return;
+                if is_internal_peer_op {
+                    if session.role != "cloud_peer" {
+                        let res = AdminResult::err(
+                            ctrl.req_id,
+                            ctrl.action,
+                            "FORBIDDEN",
+                            "internal social replication/CAS actions strictly require cloud_peer role",
+                        );
+                        session.send_json(FRAME_ADMIN_RESULT, &res).await;
+                        return;
+                    }
+                } else {
+                    if session.role == "guest" {
+                        let res = AdminResult::err(
+                            ctrl.req_id,
+                            ctrl.action,
+                            "FORBIDDEN",
+                            "guest role cannot invoke social admin actions",
+                        );
+                        session.send_json(FRAME_ADMIN_RESULT, &res).await;
+                        return;
+                    }
+                    let is_readonly_social = ctrl.action.starts_with("social_admin_list_")
+                        || ctrl.action.starts_with("social_admin_get_")
+                        || ctrl.action == "social_admin_stats";
+                    if state.domain.disable_v1_admin_write
+                        && session.role != "cloud_peer"
+                        && !is_readonly_social
+                    {
+                        let res = AdminResult::err(
+                            ctrl.req_id,
+                            ctrl.action,
+                            "ADMIN_SIGNATURE_REQUIRED",
+                            "legacy v1 social admin writes are disabled; use signed 0x60 DOMAIN_CONTROL",
+                        );
+                        session.send_json(FRAME_ADMIN_RESULT, &res).await;
+                        return;
+                    }
                 }
                 let params = ctrl.merged_params();
                 let res = match state.social.handle_social_admin(&ctrl.action, &params).await {
                     Ok(data) => AdminResult::ok(ctrl.req_id, ctrl.action, Some(data), None),
                     Err((code, msg)) => AdminResult::err(ctrl.req_id, ctrl.action, code, msg),
                 };
+                session.send_json(FRAME_ADMIN_RESULT, &res).await;
+                return;
+            }
+            if state.domain.disable_v1_admin_write
+                && session.role != "cloud_peer"
+                && ctrl.action != "inspect_status"
+            {
+                let res = AdminResult::err(
+                    ctrl.req_id,
+                    ctrl.action,
+                    "ADMIN_SIGNATURE_REQUIRED",
+                    "legacy v1 ADMIN_CONTROL writes are disabled; use signed 0x60 DOMAIN_CONTROL",
+                );
                 session.send_json(FRAME_ADMIN_RESULT, &res).await;
                 return;
             }

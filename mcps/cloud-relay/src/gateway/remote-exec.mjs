@@ -42,8 +42,9 @@ function sanitizeShortToken(raw, maxLen = 64) {
 function redactPreview(text) {
   return String(text ?? "")
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1[REDACTED]")
+    .replace(/(catlink:\/\/(?:p2|p3|pair|f1|d1|a1)#)[^\s"'`]+/gi, "$1[REDACTED]")
     .replace(/(--?(?:token|auth[-_]?token|password|passwd|secret|api[-_]?key|private[-_]?key|ticket)\s*(?:=|\s)\s*)(?:"[^"]*"|'[^']*'|\S+)/gi, "$1[REDACTED]")
-    .replace(/\b((?:auth_?token|access_?token|refresh_?token|password|passwd|secret|api_?key|cluster_?secret|private_?key)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s;,&|]+)/gi, "$1[REDACTED]")
+    .replace(/\b((?:auth_?token|access_?token|refresh_?token|password|passwd|secret|api_?key|cluster_?secret|private_?key|domain_root_sk|file_key_hex|file_key_b64|recovery_code|device_enroll_token|hook_token|social_read_token|internal_token)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s;,&|]+)/gi, "$1[REDACTED]")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 160);

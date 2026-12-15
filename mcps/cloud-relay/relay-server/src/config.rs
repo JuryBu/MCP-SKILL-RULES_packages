@@ -23,6 +23,10 @@ pub struct ServerConfig {
     pub social_retention_days: u64,
     pub social_max_disk_mb: u64,
     pub mixed_rooms_enabled: bool,
+    pub domain_root_pk: Option<String>,
+    pub disable_v1_admin_write: bool,
+    pub tenant_default_quota_mb: u64,
+    pub guest_pool_quota_mb: u64,
 }
 
 impl Default for ServerConfig {
@@ -43,6 +47,10 @@ impl Default for ServerConfig {
             social_retention_days: 14,
             social_max_disk_mb: 512,
             mixed_rooms_enabled: false,
+            domain_root_pk: None,
+            disable_v1_admin_write: false,
+            tenant_default_quota_mb: 256,
+            guest_pool_quota_mb: 512,
         }
     }
 }
@@ -182,6 +190,36 @@ impl ServerConfig {
                 "--mixed-rooms-enabled" => {
                     cfg.mixed_rooms_enabled = true;
                 }
+                "--domain-root-pk" => {
+                    i += 1;
+                    let val = raw.get(i).ok_or("--domain-root-pk requires a value")?;
+                    let norm = val.trim().to_ascii_lowercase();
+                    if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!(
+                            "invalid --domain-root-pk '{val}': must be 64 hex characters (32-byte Ed25519 pubkey)"
+                        ));
+                    }
+                    cfg.domain_root_pk = Some(norm);
+                }
+                "--disable-v1-admin-write" => {
+                    cfg.disable_v1_admin_write = true;
+                }
+                "--tenant-default-quota-mb" => {
+                    i += 1;
+                    let val = raw.get(i).ok_or("--tenant-default-quota-mb requires a value")?;
+                    cfg.tenant_default_quota_mb = val
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --tenant-default-quota-mb '{val}': {e}"))?
+                        .clamp(32, 8192);
+                }
+                "--guest-pool-quota-mb" => {
+                    i += 1;
+                    let val = raw.get(i).ok_or("--guest-pool-quota-mb requires a value")?;
+                    cfg.guest_pool_quota_mb = val
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --guest-pool-quota-mb '{val}': {e}"))?
+                        .max(64);
+                }
                 other => {
                     return Err(format!("unknown argument '{other}'\n{}", Self::usage()));
                 }
@@ -227,7 +265,11 @@ impl ServerConfig {
             "  --social-retention-days <days>         Social encrypted envelope retention days (default: 14)",
             "  --social-max-disk-mb <mb>              Global social disk quota in MiB (default: 512)",
             "  --mixed-rooms-enabled                  Enable Phase 2 mixed human+Agent rooms (default: off)",
-            "  --print-fingerprint                    Ensure cert, print JSON fingerprint, and exit",
+            "  --domain-root-pk <hex64>               Pre-anchor logical array domain_root_pk for v3",
+            "  --disable-v1-admin-write               Disable legacy v1 ADMIN_CONTROL writes (exempts cloud_peer)",
+            "  --tenant-default-quota-mb <mb>         Default per-tenant disk quota in MiB (default: 256)",
+            "  --guest-pool-quota-mb <mb>             Total guest pool disk quota in MiB (default: 512)",
+            "  --print-fingerprint                    Ensure cert & node key, print JSON fingerprint, and exit",
         ]
         .join("\n")
     }

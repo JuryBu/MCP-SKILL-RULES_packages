@@ -294,6 +294,8 @@ pub struct RelayEnvelope {
     pub sender_device_cert: Option<crate::social_crypto::DeviceCert>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_sig_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eph_x25519_pk: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -398,12 +400,16 @@ pub struct BundleUploadInit {
     pub ttl_sec: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BundleChunkHeader {
     pub bundle_id: String,
     pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -423,6 +429,8 @@ pub struct BundleComplete {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -434,6 +442,8 @@ pub struct BundleDownloadReq {
     pub offset: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -451,6 +461,8 @@ pub struct BundleReleaseAck {
     pub req_id: Option<String>,
     pub bundle_id: String,
     pub receiver_peer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -710,6 +722,7 @@ mod tests {
         let chunk_hdr = BundleChunkHeader {
             bundle_id: "b-1".to_string(),
             offset: 65536,
+            namespace: None,
         };
         let hybrid = encode_hybrid_frame(FRAME_BUNDLE_CHUNK, &chunk_hdr, b"hello-binary").unwrap();
 

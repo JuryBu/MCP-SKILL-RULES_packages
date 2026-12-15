@@ -84,6 +84,10 @@ impl TestNode {
             social_retention_days: 14,
             social_max_disk_mb: 512,
             mixed_rooms_enabled: false,
+            domain_root_pk: None,
+            disable_v1_admin_write: false,
+            tenant_default_quota_mb: 256,
+            guest_pool_quota_mb: 512,
         };
         let srv = RelayServer::bind(cfg).await.unwrap();
         let addr = srv.local_addr();
@@ -329,6 +333,7 @@ fn make_encrypted_envelope(
         msg_salt_hex: None,
         sender_device_cert: None,
         sender_sig_hex: None,
+        eph_x25519_pk: None,
     }
 }
 
@@ -839,6 +844,7 @@ async fn bundle_streaming_resume_and_auto_release() {
             expected_receivers: vec!["M_a".to_string(), "M_b".to_string()],
             ttl_sec: 172_800,
             access_token: None,
+            namespace: None,
         },
     )
     .await;
@@ -853,6 +859,7 @@ async fn bundle_streaming_resume_and_auto_release() {
             &BundleChunkHeader {
                 bundle_id: "bnd_stream_01".to_string(),
                 offset: offset as u64,
+                namespace: None,
             },
             &payload[offset..end],
         )
@@ -884,6 +891,7 @@ async fn bundle_streaming_resume_and_auto_release() {
             bundle_id: "bnd_stream_01".to_string(),
             offset: resume_offset as u64,
             access_token: None,
+            namespace: None,
         },
     )
     .await;
@@ -908,6 +916,7 @@ async fn bundle_streaming_resume_and_auto_release() {
             req_id: Some("rel_spoof_a".to_string()),
             bundle_id: "bnd_stream_01".to_string(),
             receiver_peer: "M_a".to_string(),
+            namespace: None,
         },
     )
     .await;
@@ -944,6 +953,7 @@ async fn bundle_streaming_resume_and_auto_release() {
                 req_id: Some("rel_1".to_string()),
                 bundle_id: "bnd_stream_01".to_string(),
                 receiver_peer: "M_wrong_ignored".to_string(),
+                namespace: None,
             },
         )
         .await;
@@ -958,6 +968,7 @@ async fn bundle_streaming_resume_and_auto_release() {
                 req_id: Some("rel_2".to_string()),
                 bundle_id: "bnd_stream_01".to_string(),
                 receiver_peer: "M_b".to_string(),
+                namespace: None,
             },
         )
         .await;
@@ -973,6 +984,7 @@ async fn bundle_streaming_resume_and_auto_release() {
             bundle_id: "bnd_stream_01".to_string(),
             offset: 0,
             access_token: None,
+            namespace: None,
         },
     )
     .await;
@@ -1101,6 +1113,7 @@ async fn two_node_real_tls_replace_node_drain_handoff_to_idle() {
             expected_receivers: vec!["M_offline".to_string()],
             ttl_sec: 172_800,
             access_token: None,
+            namespace: None,
         },
     )
     .await;
@@ -1119,6 +1132,7 @@ async fn two_node_real_tls_replace_node_drain_handoff_to_idle() {
             &BundleChunkHeader {
                 bundle_id: "bundle_drain_1".to_string(),
                 offset: off as u64,
+                namespace: None,
             },
             &bundle_bytes[off..end],
         )
@@ -1300,6 +1314,7 @@ async fn two_node_real_tls_replace_node_drain_handoff_to_idle() {
                 bundle_id: "bundle_drain_1".to_string(),
                 offset: 0,
                 access_token: None,
+                namespace: None,
             },
         )
         .await;
@@ -1625,6 +1640,7 @@ async fn state_xor_mismatch_returns_states_and_pin_wildcard_tombstone_guest_hard
                 expected_receivers: vec!["M_authed".to_string()],
                 ttl_sec: 3600,
                 access_token: None,
+                namespace: None,
             },
         )
         .await;
@@ -1752,6 +1768,10 @@ async fn drain_node_auto_target_write_guards_and_restart_resume() {
             social_retention_days: 14,
             social_max_disk_mb: 512,
             mixed_rooms_enabled: false,
+            domain_root_pk: None,
+            disable_v1_admin_write: false,
+            tenant_default_quota_mb: 256,
+            guest_pool_quota_mb: 512,
         };
         let srv = RelayServer::bind(cfg).await.unwrap();
         let addr = srv.local_addr();

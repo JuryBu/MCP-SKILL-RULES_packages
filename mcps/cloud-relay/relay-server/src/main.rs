@@ -1,6 +1,7 @@
 use std::process;
 
 use cat_relay_server::config::ServerConfig;
+use cat_relay_server::domain_crypto::ensure_node_ed25519_key;
 use cat_relay_server::server::RelayServer;
 use cat_relay_server::tls_cert::ensure_certificate;
 
@@ -19,17 +20,22 @@ fn main() {
 
     if config.print_fingerprint {
         let san_hosts = config.san_hosts();
-        match ensure_certificate(&config.data_dir, &config.node_id, &san_hosts) {
-            Ok(cert) => {
+        match (
+            ensure_certificate(&config.data_dir, &config.node_id, &san_hosts),
+            ensure_node_ed25519_key(&config.data_dir),
+        ) {
+            (Ok(cert), Ok(node_key)) => {
                 let out = serde_json::json!({
                     "node_id": config.node_id,
                     "cert_sha256": cert.cert_sha256,
                     "cert_path": cert.cert_path.to_string_lossy(),
+                    "node_ed25519_pk": node_key.pk_hex,
+                    "node_key_path": node_key.key_path.to_string_lossy(),
                 });
                 println!("{out}");
                 process::exit(0);
             }
-            Err(e) => {
+            (Err(e), _) | (_, Err(e)) => {
                 eprintln!("error: {e}");
                 process::exit(1);
             }

@@ -45,6 +45,7 @@ export async function handleSystemAndSyncRoutes({
   pairingProvider,
   bundleWorkDir,
   socialService = null,
+  domainService = null,
   broadcastWs,
 }) {
   const commitOwnerProfile = ({
@@ -411,6 +412,19 @@ export async function handleSystemAndSyncRoutes({
 
   if (upperMethod === "POST" && pathname === "/api/v1/webhooks") {
     const payload = body ?? {};
+    if (pool.isTenantMode && domainService) {
+      if (!payload.target_entity) {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "WEBHOOK_PARAMS_INVALID", error_message: "target_entity is required" },
+        };
+      }
+      const result = await domainService.registerTenantWebhook({
+        targetEntity: payload.target_entity,
+        githubSecret: payload.github_secret ?? null,
+      });
+      return { status: 200, body: { ok: true, data: result } };
+    }
     if (!payload.hook_token || !payload.target_entity) {
       return {
         status: 400,

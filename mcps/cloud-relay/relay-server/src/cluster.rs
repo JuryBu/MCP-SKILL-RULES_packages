@@ -69,6 +69,7 @@ pub struct ClusterManager {
     cluster_secret: String,
     storage: Arc<RelayStorage>,
     social_storage: std::sync::OnceLock<Arc<crate::social_storage::SocialStorage>>,
+    tenant_storage: std::sync::OnceLock<Arc<crate::tenant_storage::TenantStorage>>,
     manifest: RwLock<ClusterManifest>,
     peers: RwLock<BTreeMap<u64, ConnectedPeer>>,
     next_conn_id: AtomicU64,
@@ -148,6 +149,7 @@ impl ClusterManager {
             cluster_secret: config.cluster_secret.clone(),
             storage,
             social_storage: std::sync::OnceLock::new(),
+            tenant_storage: std::sync::OnceLock::new(),
             manifest: RwLock::new(manifest),
             peers: RwLock::new(BTreeMap::new()),
             next_conn_id: AtomicU64::new(1),
@@ -160,6 +162,10 @@ impl ClusterManager {
 
     pub fn set_social_storage(&self, s: Arc<crate::social_storage::SocialStorage>) {
         let _ = self.social_storage.set(s);
+    }
+
+    pub fn set_tenant_storage(&self, t: Arc<crate::tenant_storage::TenantStorage>) {
+        let _ = self.tenant_storage.set(t);
     }
 
     pub fn node_id(&self) -> &str {
@@ -1177,6 +1183,71 @@ impl ClusterManager {
             }
         }
 
+        // 2.6. Flush local domain_meta_oplog to target_node before flipping IDLE (tolerates v2 peer UNKNOWN_ACTION)
+        if let Some(tenant_st) = self.tenant_storage.get() {
+            let mut after_seq = 0u64;
+            let mut target_supports_v3 = true;
+            loop {
+                match tenant_st.pull_domain_meta_ops(after_seq, 256 * 1024)? {
+                    crate::tenant_storage::PullDomainMetaOutcome::Ops { ops, has_more, .. } => {
+                        if ops.is_empty() {
+                            break;
+                        }
+                        for op in ops {
+                            after_seq = after_seq.max(op.seq);
+                            let ar = client
+                                .call_admin("domain_apply_meta_op", serde_json::json!({ "op": op }))
+                                .await?;
+                            if !ar.ok {
+                                if ar.error_code.as_deref() == Some("UNKNOWN_ACTION") {
+                                    target_supports_v3 = false;
+                                    break;
+                                }
+                                return Err(format!(
+                                    "domain meta drain handoff failed: {:?} {:?}",
+                                    ar.error_code, ar.error_message
+                                ));
+                            }
+                        }
+                        if !target_supports_v3 || !has_more {
+                            break;
+                        }
+                    }
+                    crate::tenant_storage::PullDomainMetaOutcome::SnapshotRequired {
+                        latest_seq,
+                        chunks,
+                        ..
+                    } => {
+                        for chunk in chunks {
+                            let ar = client
+                                .call_admin(
+                                    "domain_apply_snapshot_chunk",
+                                    serde_json::json!({ "chunk": chunk }),
+                                )
+                                .await?;
+                            if !ar.ok {
+                                if ar.error_code.as_deref() == Some("UNKNOWN_ACTION") {
+                                    target_supports_v3 = false;
+                                    break;
+                                }
+                                return Err(format!(
+                                    "domain snapshot drain handoff failed: {:?} {:?}",
+                                    ar.error_code, ar.error_message
+                                ));
+                            }
+                        }
+                        if target_supports_v3 {
+                            after_seq = latest_seq;
+                        }
+                        break;
+                    }
+                }
+            }
+            if target_supports_v3 && after_seq > 0 {
+                let _ = tenant_st.clear_pending_repl(&target_node.node_id, after_seq);
+            }
+        }
+
         // 3. 100% verified: build signed IDLE manifest at epoch + 1, push to target_node and all
         //    active peer clouds FIRST, and only flip local state to IDLE once peer sync completes.
         //    When acquiring the write lock, if a concurrent manifest update bumped `guard.epoch`
@@ -1499,6 +1570,7 @@ impl CloudPeerClient {
             expected_receivers: meta.expected_receivers.clone(),
             ttl_sec: meta.ttl_sec,
             access_token: None,
+            namespace: None,
         };
         self.write_json(FRAME_BUNDLE_UPLOAD_INIT, &init).await?;
         let init_res: BundleComplete = self.read_expected_json(FRAME_BUNDLE_COMPLETE).await?;
@@ -1522,6 +1594,7 @@ impl CloudPeerClient {
                     let hdr = BundleChunkHeader {
                         bundle_id: meta.bundle_id.clone(),
                         offset,
+                        namespace: None,
                     };
                     let frame = encode_hybrid_frame(FRAME_BUNDLE_CHUNK, &hdr, &buf[..n])?;
                     self.write_raw(&frame).await?;
@@ -1556,6 +1629,7 @@ impl CloudPeerClient {
                 req_id: None,
                 bundle_id: meta.bundle_id.clone(),
                 receiver_peer: acked.clone(),
+                namespace: None,
             };
             self.write_json(FRAME_BUNDLE_RELEASE_ACK, &rel).await?;
         }

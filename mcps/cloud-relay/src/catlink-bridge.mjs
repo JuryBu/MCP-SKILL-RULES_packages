@@ -20,6 +20,10 @@ import { CloudRelayPool } from "./relay-pool.mjs";
 import { RelayRingStore } from "./ring-store.mjs";
 import { SocialStore } from "./social/social-store.mjs";
 import { SocialService } from "./social/social-service.mjs";
+import { DomainStore } from "./domain/domain-store.mjs";
+import { DomainService } from "./domain/domain-service.mjs";
+import { createEnvelopeCryptoProvider } from "./domain/envelope-crypto-provider.mjs";
+import { deriveLanAuthKeyV3, encodePairingQrV3 } from "./domain/domain-crypto.mjs";
 
 function normalizeIpv4Address(raw) {
   if (typeof raw !== "string") return "";
@@ -124,8 +128,15 @@ export async function startCatLinkBridge(config) {
     const raw = await fs.readFile(cloudCfgPath, "utf8");
     cloudCfg = JSON.parse(raw.replace(/^\uFEFF/, ""));
   }
-  if (!cloudCfg?.cluster_secret) {
+  const isSecretlessTenant =
+    config.domain_mode === "tenant" ||
+    cloudCfg?.domain_mode === "tenant" ||
+    (!cloudCfg?.cluster_secret && config.allow_secretless_tenant === true);
+  if (!cloudCfg?.cluster_secret && !isSecretlessTenant) {
     throw createRelayError("CATLINK_BRIDGE_CLOUD_CONFIG_INVALID", "cloud_config with cluster_secret is required");
+  }
+  if (!cloudCfg) {
+    cloudCfg = {};
   }
 
   const fallbackHostnameId = String(os.hostname() || "")
@@ -195,7 +206,8 @@ export async function startCatLinkBridge(config) {
     peerId,
     machineId,
     role: config.role || "machine",
-    clusterSecret: cloudCfg.cluster_secret,
+    clusterSecret: cloudCfg.cluster_secret || "",
+    tenantMode: isSecretlessTenant,
     ringStore,
     initialManifest: cloudCfg.manifest ?? null,
     endpointOverrides: cloudCfg.endpoint_overrides ?? null,
@@ -203,11 +215,14 @@ export async function startCatLinkBridge(config) {
     connectTimeoutMs: Number(config.connect_timeout_ms ?? 5000),
   });
 
-  // CatLink v2.0.0 Social Domain (physically isolated social.sqlite + owner_dual_v2 auth + dedicated social_read_token)
-  const socialEnabled = config.social_enabled !== false;
+  // CatLink v2.0.0 Social Domain (physically isolated social.sqlite + owner_dual_v2 / tenant_ed25519_v3 auth + dedicated social_read_token)
+  const socialEnabled = isSecretlessTenant ? true : config.social_enabled !== false;
+  const domainEnabled = config.domain_enabled !== false && socialEnabled;
   let socialStore = null;
   let socialService = null;
   let socialReadToken = null;
+  let domainStore = null;
+  let domainService = null;
   let wsBroadcaster = null;
   if (socialEnabled) {
     const socialDbPath = config.social_store_path
@@ -268,6 +283,60 @@ export async function startCatLinkBridge(config) {
       }
     }
     pool.setSocialAuthProvider(socialService.getSocialAuthProvider());
+
+    // CatLink v3.0.0 Logical Array & Zero-Trust Multi-Tenant Coordinator (`domain.sqlite`)
+    if (domainEnabled) {
+      const domainDbPath = config.domain_store_path
+        ? path.resolve(config.domain_store_path)
+        : path.join(workDir, "domain.sqlite");
+      domainStore = new DomainStore({
+        dbPath: domainDbPath,
+        localWrapSalt: `${machineId}|${peerId}`,
+      });
+      domainService = new DomainService({
+        pool,
+        store: domainStore,
+        socialService,
+        broadcastWs: (ev, tgt, opts) => {
+          if (wsBroadcaster && ev?.type) {
+            wsBroadcaster(ev.type, ev.data, tgt, opts);
+          }
+        },
+      });
+      const envelopeCryptoProvider = createEnvelopeCryptoProvider({
+        getClusterSecret: () => cloudCfg.cluster_secret || null,
+        getDomainId: () => domainService?.getActiveDomainId?.() || null,
+        getFallbackDomainIds: () => (domainStore?.listTopologies?.() ?? []).map((t) => t.domain_id).filter(Boolean),
+        getAccountIdentity: () => {
+          const id = socialStore?.getIdentity?.({ includeSecrets: true });
+          if (!id) return null;
+          return {
+            uid: id.uid,
+            deviceId: id.device_id,
+            accountMasterSeed: id.master_seed,
+            accountEd25519Pk: id.ed25519_pk,
+            accountX25519SkRaw: id.derived.x25519Sk,
+            deviceEd25519Seed: id.device_sk_raw,
+            deviceCert: id.device_cert,
+          };
+        },
+        getWriteScheme: () => (cloudCfg.cluster_secret ? "v1" : "v3_tenant_aead"),
+        getDeviceRevocation: (devId) => {
+          const uid = socialStore?.getIdentity?.()?.uid;
+          return uid ? socialStore.getPeerDevice(uid, devId) : null;
+        },
+      });
+      pool.setEnvelopeCryptoProvider(envelopeCryptoProvider);
+      pool.setPreRangeSyncHook(({ conn }) => socialService.refreshSelfDevices({ conn }));
+      pool.setSocialAuthProvider(domainService.getCombinedAuthProvider());
+      pool.setLanAuthKeyProvider(() => {
+        const id = socialStore?.getIdentity?.({ includeSecrets: true });
+        return id?.master_seed && id?.uid ? deriveLanAuthKeyV3(id.master_seed, id.uid) : null;
+      });
+      if (isSecretlessTenant && socialService.socialPeerId) {
+        pool.setPeerId(socialService.socialPeerId);
+      }
+    }
 
     // Dedicated minimal-privilege social_read_token (strictly separate from auth_token & internal_token)
     const socialTokenFile = config.social_read_token_file
@@ -360,6 +429,78 @@ export async function startCatLinkBridge(config) {
       }
     }
 
+    if (!pool.hasClusterSecret) {
+      const domainId = domainService?.getActiveDomainId?.() || "";
+      const uid = socialService?.uid || "";
+      const lanEndpoints =
+        lanPort > 0 && lanCertSha256 ? lanIps.map((host) => ({ host, port: lanPort, cert_sha256: lanCertSha256 })) : [];
+      const cloudNodeEntries = [];
+      for (const node of activeCloudNodes) {
+        const eps = Array.isArray(node.endpoints) ? node.endpoints.filter((e) => e?.host && e?.port) : [];
+        const ep = eps.find((e) => Boolean(e.high_bandwidth)) ?? eps[0] ?? null;
+        if (ep?.host && ep?.port) {
+          cloudNodeEntries.push({
+            node_id: node.node_id,
+            host: ep.host,
+            port: Number(ep.port),
+            cert_sha256: node.cert_sha256 ?? "",
+          });
+        }
+      }
+      const compactUri = encodePairingQrV3({
+        domainId,
+        uid,
+        authToken,
+        ownerEntity,
+        sni,
+        lanEndpoints,
+        cloudNodes: cloudNodeEntries,
+        bridgePeerId: pool.peerId,
+      });
+      const v3Payload = {
+        v: 3,
+        domain_id: domainId,
+        uid,
+        machine_id: machineId,
+        bridge_peer_id: pool.peerId,
+        owner_entity: ownerEntity,
+        rpc_entity: rpcEntity,
+        sni,
+        lan_endpoints: lanEndpoints,
+        cloud_nodes: activeCloudNodes,
+        auth_token: authToken,
+        issued_at_ms: Date.now(),
+      };
+      const importableJson = JSON.stringify(
+        {
+          version: 3,
+          domain_id: domainId,
+          uid,
+          endpoints,
+          auth_token: authToken,
+          owner_peer_id: ownerEntity,
+          bridge_peer_id: pool.peerId,
+          rpc_entity: rpcEntity,
+          sni,
+        },
+        null,
+        2
+      );
+      return {
+        version: 3,
+        domain_id: domainId,
+        uid,
+        endpoints,
+        auth_token: authToken,
+        owner_peer_id: ownerEntity,
+        bridge_peer_id: pool.peerId,
+        qr_text: importableJson,
+        uri: compactUri,
+        compact_uri: compactUri,
+        payload: v3Payload,
+      };
+    }
+
     const payload = {
       v: 1,
       cluster_id: cloudCfg.manifest?.cluster_id || "catlink-cluster",
@@ -436,6 +577,7 @@ export async function startCatLinkBridge(config) {
     internalToken,
     socialReadToken,
     socialService,
+    domainService,
     host: config.listen_host || "127.0.0.1",
     port: Number(config.listen_port ?? 19800),
     bundleWorkDir: workDir,
@@ -553,6 +695,7 @@ export async function startCatLinkBridge(config) {
 
   rpcResponder.start();
   socialService?.start?.();
+  domainService?.start?.();
   gateway.peerSync?.start?.();
   metadataBridge?.start();
 
@@ -579,15 +722,35 @@ export async function startCatLinkBridge(config) {
   }
 
   // Connect cloud pool best-effort after all listeners are bound (never block loopback startup)
-  if (config.connect_cloud !== false && cloudCfg.manifest?.nodes?.length > 0) {
-    await pool.start({ waitForAny: true, timeoutMs: Number(config.startup_cloud_wait_ms ?? 3500) }).catch(() => {});
+  if (config.connect_cloud !== false) {
+    if (cloudCfg.manifest?.nodes?.length > 0) {
+      await pool.start({ waitForAny: true, timeoutMs: Number(config.startup_cloud_wait_ms ?? 3500) }).catch(() => {});
+    } else if (isSecretlessTenant) {
+      const activeMembership = domainStore?.getActiveTenantMembership?.() ?? null;
+      const savedTopo =
+        activeMembership?.status === "active"
+          ? domainStore?.getTopology?.(activeMembership.domain_id)?.topology ?? null
+          : null;
+      if (activeMembership?.status === "active" && savedTopo?.nodes?.length > 0) {
+        await pool.applyDomainTopology(savedTopo, { awaitFirst: false });
+        await pool.start({ waitForAny: true, timeoutMs: Number(config.startup_cloud_wait_ms ?? 3500) }).catch(() => {});
+      } else if (activeMembership?.status === "active" && activeMembership?.bootstrap_relays?.length > 0) {
+        await pool.setBootstrapRelays(activeMembership.bootstrap_relays, { awaitFirst: false });
+        await pool.start({ waitForAny: true, timeoutMs: Number(config.startup_cloud_wait_ms ?? 3500) }).catch(() => {});
+      } else if (!activeMembership && Array.isArray(cloudCfg.bootstrap_nodes) && cloudCfg.bootstrap_nodes.length > 0) {
+        await pool.setBootstrapRelays(cloudCfg.bootstrap_nodes, { awaitFirst: false });
+        await pool.start({ waitForAny: true, timeoutMs: Number(config.startup_cloud_wait_ms ?? 3500) }).catch(() => {});
+      } else {
+        await pool.start({ waitForAny: false }).catch(() => {});
+      }
+    }
   }
 
   const runtimeInfo = {
     version: 1,
     state: "listening",
     pid: process.pid,
-    peer_id: peerId,
+    peer_id: pool.peerId,
     machine_id: machineId,
     rpc_primary: rpcPrimary,
     rpc_entities: activeRpcEntities,
@@ -629,6 +792,7 @@ export async function startCatLinkBridge(config) {
     coreBridge?.close?.();
     metadataBridge?.close();
     rpcResponder.stop();
+    domainService?.close?.();
     socialService?.close?.();
     if (lanServer) {
       for (const s of [...lanSockets]) {
@@ -643,6 +807,7 @@ export async function startCatLinkBridge(config) {
     }
     await gateway.close().catch(() => {});
     await pool.close().catch(() => {});
+    domainStore?.close?.();
     socialStore?.close?.();
     ringStore.close();
     if (runtimeFile) {
@@ -660,6 +825,8 @@ export async function startCatLinkBridge(config) {
     socialService,
     socialStore,
     socialReadToken,
+    domainService,
+    domainStore,
     coreBridge,
     metadataBridge,
     runtimeInfo,

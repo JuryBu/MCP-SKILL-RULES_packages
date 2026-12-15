@@ -638,6 +638,9 @@ export function formatCleanMessage(record) {
       machine_id: record.from_machine ?? "",
     },
     states: Array.isArray(record.states) ? record.states.map(formatStateEntry) : [],
+    ...(record.enc_scheme ? { enc_scheme: record.enc_scheme } : {}),
+    ...(record.historical_read_only ? { historical_read_only: true } : {}),
+    ...(record.external_untrusted ? { external_untrusted: true } : {}),
   };
 }
 

@@ -128,6 +128,7 @@ pub struct SocialStorage {
     node_id: String,
     retention_days: u64,
     last_compact_ms: AtomicI64,
+    compact_mutex: std::sync::OnceLock<Arc<std::sync::Mutex<()>>>,
 }
 
 fn redb_err<E: std::fmt::Display>(e: E) -> String {
@@ -319,7 +320,12 @@ impl SocialStorage {
             node_id: node_id.to_string(),
             retention_days: retention_days.max(1),
             last_compact_ms: AtomicI64::new(0),
+            compact_mutex: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn set_compact_mutex(&self, mutex: Arc<std::sync::Mutex<()>>) {
+        let _ = self.compact_mutex.set(mutex);
     }
 
     pub fn retention_ms(&self) -> i64 {
@@ -1527,7 +1533,14 @@ impl SocialStorage {
             all_bucket_ids.insert(cid);
         }
         let mut diff_buckets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut emitted_ids = 0usize;
+        let mut emitted_bytes = 0usize;
         for bid in all_bucket_ids {
+            if emitted_ids >= crate::domain_protocol::GUEST_RANGE_SYNC_MAX_SUMMARY_IDS
+                || emitted_bytes >= crate::domain_protocol::GUEST_RANGE_SYNC_MAX_SUMMARY_BYTES
+            {
+                break;
+            }
             match bucket_digests.get(&bid) {
                 Some((xor_bytes, cnt, ids)) => {
                     let srv_xor = hex::encode(xor_bytes);
@@ -1536,7 +1549,19 @@ impl SocialStorage {
                         .map(|(cc, cx)| *cc == *cnt && *cx == srv_xor)
                         .unwrap_or(false);
                     if !matches {
-                        diff_buckets.insert(bid.to_string(), ids.clone());
+                        let mut take_ids = Vec::new();
+                        for mid in ids {
+                            if emitted_ids >= crate::domain_protocol::GUEST_RANGE_SYNC_MAX_SUMMARY_IDS
+                                || emitted_bytes.saturating_add(mid.len() + 4)
+                                    > crate::domain_protocol::GUEST_RANGE_SYNC_MAX_SUMMARY_BYTES
+                            {
+                                break;
+                            }
+                            emitted_ids += 1;
+                            emitted_bytes = emitted_bytes.saturating_add(mid.len() + 4);
+                            take_ids.push(mid.clone());
+                        }
+                        diff_buckets.insert(bid.to_string(), take_ids);
                     }
                 }
                 None => {
@@ -1866,6 +1891,12 @@ impl SocialStorage {
             .write(true)
             .open(&part)
             .map_err(|e| format!("open part: {e}"))?;
+        let cur_len = f.metadata().map_err(|e| format!("stat part: {e}"))?.len();
+        if offset > cur_len {
+            return Err(format!(
+                "OUT_OF_ORDER_CHUNK: sparse write offset {offset} > current len {cur_len}"
+            ));
+        }
         f.seek(SeekFrom::Start(offset))
             .map_err(|e| format!("seek part: {e}"))?;
         f.write_all(data).map_err(|e| format!("write part: {e}"))?;
@@ -2556,6 +2587,13 @@ impl SocialStorage {
             && st.db_file_bytes > st.logical_total_bytes.saturating_mul(2)
             && now_ms.saturating_sub(last_c) >= COMPACT_MIN_INTERVAL_MS;
         if should_compact {
+            let _compact_guard = match self.compact_mutex.get() {
+                Some(m) => match m.try_lock() {
+                    Ok(g) => Some(g),
+                    Err(_) => return Ok(report),
+                },
+                None => None,
+            };
             if let Ok(mut w_db) = self.db.try_write() {
                 if let Ok(did) = w_db.compact() {
                     report.compacted = did;
@@ -2564,6 +2602,139 @@ impl SocialStorage {
             }
         }
         Ok(report)
+    }
+
+    /// Updates a social user's status and/or quota ceiling if the record exists (used by v3 DomainService kick/rejoin/quota sync).
+    pub fn set_user_status_and_quota(
+        &self,
+        uid: &str,
+        status: Option<&str>,
+        max_disk_bytes: Option<u64>,
+        now_ms: i64,
+    ) -> Result<Option<UserAccountRecord>, String> {
+        let guard = self.db.read().map_err(lock_err)?;
+        let w = guard.begin_write().map_err(redb_err)?;
+        let updated = {
+            let mut tbl = w.open_table(SOCIAL_USERS_TABLE).map_err(redb_err)?;
+            let Some(cur_g) = tbl.get(uid).map_err(redb_err)? else {
+                return Ok(None);
+            };
+            let mut rec: UserAccountRecord =
+                serde_json::from_slice(cur_g.value()).map_err(|e| format!("{e}"))?;
+            drop(cur_g);
+            if let Some(st) = status {
+                rec.status = st.to_string();
+            }
+            if let Some(qb) = max_disk_bytes {
+                rec.quota_policy.max_disk_bytes = qb;
+            }
+            rec.updated_at_ms = rec.updated_at_ms.max(now_ms);
+            let bytes = serde_json::to_vec(&rec).map_err(|e| format!("{e}"))?;
+            tbl.insert(uid, bytes.as_slice()).map_err(redb_err)?;
+            Some(rec)
+        };
+        w.commit().map_err(redb_err)?;
+        Ok(updated)
+    }
+
+    /// Purges a kicked tenant's personal `u:<uid>` mailbox envelopes, states, and bundles from social.redb.
+    pub fn purge_user_personal_mailbox(&self, uid: &str) -> Result<u64, String> {
+        let room_id = format!("u:{uid}");
+        let prefix = format!("{room_id}\0");
+        let mut files_to_delete: Vec<(String, String)> = Vec::new();
+        let freed = {
+            let guard = self.db.read().map_err(lock_err)?;
+            let w = guard.begin_write().map_err(redb_err)?;
+            let mut total_freed = 0u64;
+            {
+                let mut env_tbl = w.open_table(SOCIAL_ENV_BY_ROOM_TABLE).map_err(redb_err)?;
+                let mut idx_tbl = w.open_table(SOCIAL_MSG_ID_INDEX_TABLE).map_err(redb_err)?;
+                let mut state_tbl = w.open_table(SOCIAL_STATES_TABLE).map_err(redb_err)?;
+                let mut b_tbl = w.open_table(SOCIAL_BUNDLES_META_TABLE).map_err(redb_err)?;
+                let mut bidx_tbl = w.open_table(SOCIAL_BUNDLE_ID_INDEX_TABLE).map_err(redb_err)?;
+                let mut q_tbl = w.open_table(SOCIAL_QUOTA_LEDGER_TABLE).map_err(redb_err)?;
+
+                let mut env_keys = Vec::new();
+                for it in env_tbl.range(prefix.as_str()..).map_err(redb_err)? {
+                    let (kg, vg) = it.map_err(redb_err)?;
+                    if !kg.value().starts_with(&prefix) {
+                        break;
+                    }
+                    env_keys.push((kg.value().to_string(), vg.value().len() as u64));
+                }
+                let mut msg_freed_count = 0u64;
+                let mut msg_freed_bytes = 0u64;
+                for (ek, sz) in env_keys {
+                    if env_tbl.remove(ek.as_str()).map_err(redb_err)?.is_some() {
+                        msg_freed_count += 1;
+                        msg_freed_bytes = msg_freed_bytes.saturating_add(sz);
+                        total_freed = total_freed.saturating_add(sz);
+                    }
+                }
+                let mut idx_keys = Vec::new();
+                for it in idx_tbl.range(prefix.as_str()..).map_err(redb_err)? {
+                    let (kg, _) = it.map_err(redb_err)?;
+                    if !kg.value().starts_with(&prefix) {
+                        break;
+                    }
+                    idx_keys.push(kg.value().to_string());
+                }
+                for ik in idx_keys {
+                    let _ = idx_tbl.remove(ik.as_str());
+                }
+                let mut st_keys = Vec::new();
+                for it in state_tbl.range(prefix.as_str()..).map_err(redb_err)? {
+                    let (kg, _) = it.map_err(redb_err)?;
+                    if !kg.value().starts_with(&prefix) {
+                        break;
+                    }
+                    st_keys.push(kg.value().to_string());
+                }
+                for sk in st_keys {
+                    let _ = state_tbl.remove(sk.as_str());
+                }
+                let mut b_keys = Vec::new();
+                for it in b_tbl.range(prefix.as_str()..).map_err(redb_err)? {
+                    let (kg, vg) = it.map_err(redb_err)?;
+                    if !kg.value().starts_with(&prefix) {
+                        break;
+                    }
+                    if let Ok(bm) = serde_json::from_slice::<SocialBundleMeta>(vg.value()) {
+                        b_keys.push((kg.value().to_string(), bm.bundle_id, bm.total_bytes));
+                    }
+                }
+                let mut bnd_freed_count = 0u64;
+                let mut bnd_freed_bytes = 0u64;
+                for (bk, bid, sz) in b_keys {
+                    if b_tbl.remove(bk.as_str()).map_err(redb_err)?.is_some() {
+                        let _ = bidx_tbl.remove(bid.as_str());
+                        bnd_freed_count += 1;
+                        bnd_freed_bytes = bnd_freed_bytes.saturating_add(sz);
+                        total_freed = total_freed.saturating_add(sz);
+                        files_to_delete.push((room_id.clone(), bid));
+                    }
+                }
+                if msg_freed_count > 0 || bnd_freed_count > 0 {
+                    let mut uq = q_tbl
+                        .get(uid)
+                        .map_err(redb_err)?
+                        .and_then(|g| serde_json::from_slice::<QuotaUsageRecord>(g.value()).ok())
+                        .unwrap_or_default();
+                    uq.msg_count = uq.msg_count.saturating_sub(msg_freed_count);
+                    uq.msg_bytes = uq.msg_bytes.saturating_sub(msg_freed_bytes);
+                    uq.bundle_count = uq.bundle_count.saturating_sub(bnd_freed_count);
+                    uq.bundle_bytes = uq.bundle_bytes.saturating_sub(bnd_freed_bytes);
+                    let qb = serde_json::to_vec(&uq).map_err(|e| format!("{e}"))?;
+                    q_tbl.insert(uid, qb.as_slice()).map_err(redb_err)?;
+                }
+            }
+            w.commit().map_err(redb_err)?;
+            total_freed
+        };
+        for (rid, bid) in files_to_delete {
+            self.delete_bundle_files(&rid, &bid);
+        }
+        Ok(freed)
     }
 }
 

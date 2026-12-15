@@ -93,6 +93,10 @@ impl TestNode {
             social_retention_days: 14,
             social_max_disk_mb: 512,
             mixed_rooms_enabled: false,
+            domain_root_pk: None,
+            disable_v1_admin_write: false,
+            tenant_default_quota_mb: 256,
+            guest_pool_quota_mb: 512,
         };
         let srv = RelayServer::bind(cfg).await.unwrap();
         let addr = srv.local_addr();
@@ -425,6 +429,7 @@ impl TestAccount {
                 None
             },
             sender_sig_hex: Some(sender_sig_hex),
+            eph_x25519_pk: None,
         }
     }
 }
@@ -544,6 +549,11 @@ impl WireClient {
                 recovery_enroll: false,
                 recovery_sig_hex: None,
                 auto_subscribe_authorized: true,
+                auth_sig_version: None,
+                domain_id: None,
+                access_pass_a1: None,
+                tenant_grant_cert: None,
+                operator_delegation_cert: None,
             }
         })
         .await
@@ -584,6 +594,11 @@ impl WireClient {
                     None
                 },
                 auto_subscribe_authorized: true,
+                auth_sig_version: None,
+                domain_id: None,
+                access_pass_a1: None,
+                tenant_grant_cert: None,
+                operator_delegation_cert: None,
             }
         })
         .await
@@ -888,6 +903,7 @@ async fn e2ee_dm_bundle_multidevice_grace_rangesync_and_rekey_cas() {
                 expected_receivers: vec![],
                 ttl_sec: 3600,
                 access_token: None,
+                namespace: None,
             },
         )
         .await;
@@ -901,6 +917,7 @@ async fn e2ee_dm_bundle_multidevice_grace_rangesync_and_rekey_cas() {
             &BundleChunkHeader {
                 bundle_id: bundle_id.clone(),
                 offset: 0,
+                namespace: None,
             },
             &blob,
         )
@@ -938,6 +955,7 @@ async fn e2ee_dm_bundle_multidevice_grace_rangesync_and_rekey_cas() {
                 bundle_id: bundle_id.clone(),
                 offset: 0,
                 access_token: None,
+                namespace: None,
             },
         )
         .await;
@@ -954,6 +972,7 @@ async fn e2ee_dm_bundle_multidevice_grace_rangesync_and_rekey_cas() {
                 req_id: Some("rel_1".to_string()),
                 bundle_id: bundle_id.clone(),
                 receiver_peer: format!("{}:{}", owner_d1.id.uid, owner_d1.device_id),
+                namespace: None,
             },
         )
         .await;
@@ -974,6 +993,7 @@ async fn e2ee_dm_bundle_multidevice_grace_rangesync_and_rekey_cas() {
                 bundle_id: bundle_id.clone(),
                 offset: 0,
                 access_token: None,
+                namespace: None,
             },
         )
         .await;
@@ -988,6 +1008,7 @@ async fn e2ee_dm_bundle_multidevice_grace_rangesync_and_rekey_cas() {
                 req_id: Some("rel_2".to_string()),
                 bundle_id: bundle_id.clone(),
                 receiver_peer: format!("{}:{}", owner_d2.id.uid, owner_d2.device_id),
+                namespace: None,
             },
         )
         .await;
@@ -1363,6 +1384,7 @@ async fn antitheft_enroll_recovery_revoke_block_and_redteam_guards() {
                 expected_receivers: vec![],
                 ttl_sec: 3600,
                 access_token: None,
+                namespace: None,
             },
         )
         .await;
@@ -1375,6 +1397,7 @@ async fn antitheft_enroll_recovery_revoke_block_and_redteam_guards() {
             &BundleChunkHeader {
                 bundle_id: bnd_id.clone(),
                 offset: 0,
+                namespace: None,
             },
             &secret_blob,
         )
@@ -1406,6 +1429,7 @@ async fn antitheft_enroll_recovery_revoke_block_and_redteam_guards() {
             &BundleChunkHeader {
                 bundle_id: bnd_id.clone(),
                 offset: 0,
+                namespace: None,
             },
             &secret_blob,
         )
@@ -1433,6 +1457,7 @@ async fn antitheft_enroll_recovery_revoke_block_and_redteam_guards() {
                 bundle_id: bnd_id,
                 offset: 0,
                 access_token: None,
+                namespace: None,
             },
         )
         .await;
@@ -1780,6 +1805,7 @@ async fn r2_redteam_owner_dual_identity_dm_grant_rekey_bundle_state_and_webhook_
                 expected_receivers: vec!["M_dev_secret_host".to_string()],
                 ttl_sec: 3600,
                 access_token: None,
+                namespace: None,
             },
         )
         .await;
@@ -1787,7 +1813,9 @@ async fn r2_redteam_owner_dual_identity_dm_grant_rekey_bundle_state_and_webhook_
     owner_c
         .send_hybrid(
             FRAME_BUNDLE_CHUNK,
-            &BundleChunkHeader { bundle_id: shared_bid.clone(), offset: 0 },
+            &BundleChunkHeader { bundle_id: shared_bid.clone(), offset: 0,
+    namespace: None,
+},
             &owner_blob,
         )
         .await;
@@ -1815,6 +1843,7 @@ async fn r2_redteam_owner_dual_identity_dm_grant_rekey_bundle_state_and_webhook_
                 expected_receivers: vec![],
                 ttl_sec: 3600,
                 access_token: None,
+                namespace: None,
             },
         )
         .await;
@@ -1822,7 +1851,9 @@ async fn r2_redteam_owner_dual_identity_dm_grant_rekey_bundle_state_and_webhook_
     alice_c
         .send_hybrid(
             FRAME_BUNDLE_CHUNK,
-            &BundleChunkHeader { bundle_id: shared_bid.clone(), offset: 0 },
+            &BundleChunkHeader { bundle_id: shared_bid.clone(), offset: 0,
+    namespace: None,
+},
             &alice_blob,
         )
         .await;
@@ -1847,6 +1878,7 @@ async fn r2_redteam_owner_dual_identity_dm_grant_rekey_bundle_state_and_webhook_
                 expected_receivers: vec![],
                 ttl_sec: 3600,
                 access_token: None,
+                namespace: None,
             },
         )
         .await;
@@ -1862,6 +1894,7 @@ async fn r2_redteam_owner_dual_identity_dm_grant_rekey_bundle_state_and_webhook_
                 bundle_id: shared_bid.clone(),
                 offset: 0,
                 access_token: None,
+                namespace: None,
             },
         )
         .await;

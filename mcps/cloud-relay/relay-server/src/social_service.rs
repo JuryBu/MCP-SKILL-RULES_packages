@@ -930,6 +930,41 @@ impl SocialService {
         }
     }
 
+    pub async fn count_guest_connections(&self, uid: &str) -> (usize, usize) {
+        let guard = self.conns.read().await;
+        let total = guard.values().filter(|c| !c.is_owner_dual).count();
+        let per_uid = guard.values().filter(|c| c.uid == uid).count();
+        (total, per_uid)
+    }
+
+    pub async fn send_bounded_to_guest(
+        &self,
+        conn_id: u64,
+        tx: &mpsc::Sender<Vec<u8>>,
+        conn_qb: &AtomicUsize,
+        frame: Vec<u8>,
+    ) -> bool {
+        let len = frame.len();
+        match self.try_reserve_social_outbound(conn_qb, len) {
+            SendBoundedOutcome::Sent => {}
+            SendBoundedOutcome::ConnOverLimit => {
+                self.kick_conn_id(conn_id).await;
+                return false;
+            }
+            SendBoundedOutcome::GlobalPoolFull | SendBoundedOutcome::ChannelClosed => {
+                return false;
+            }
+        }
+        match tx.try_send(frame) {
+            Ok(()) => true,
+            Err(_) => {
+                self.release_social_outbound(conn_qb, len);
+                self.kick_conn_id(conn_id).await;
+                false
+            }
+        }
+    }
+
     pub fn try_reserve_social_outbound(&self, conn_qb: &AtomicUsize, len: usize) -> SendBoundedOutcome {
         if conn_qb
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -1464,12 +1499,14 @@ impl SocialService {
                         .map(|d| {
                             json!({
                                 "device_id": d.device_id,
+                                "device_ed25519_pk": d.cert.device_ed25519_pk,
                                 "label": d.cert.label,
                                 "platform": d.cert.platform,
                                 "issued_at_ms": d.cert.issued_at_ms,
                                 "last_seen_ms": d.last_seen_ms,
                                 "online": online_ids.contains(&d.device_id),
                                 "revoked": d.revoked,
+                                "cert": d.cert,
                             })
                         })
                         .collect();
@@ -2136,7 +2173,7 @@ impl SocialService {
         }
     }
 
-    async fn cas_consume_enroll_token(
+    pub async fn cas_consume_enroll_token(
         self: &Arc<Self>,
         uid: &str,
         token: &str,
@@ -2403,7 +2440,7 @@ impl SocialService {
         self.replicate_op_to_peers(&op).await;
     }
 
-    fn record_and_spawn_replicate_op(
+    pub fn record_and_spawn_replicate_op(
         self: &Arc<Self>,
         op_kind: &str,
         payload: serde_json::Value,

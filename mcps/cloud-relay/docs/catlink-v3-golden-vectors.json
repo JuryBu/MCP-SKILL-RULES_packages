@@ -1,0 +1,401 @@
+{
+  "version": "3.0.0-phase1",
+  "generated_at": "2026-12-15T11:00:00Z",
+  "seeds": {
+    "domain_root_seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "domain_root_pk_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+    "operator_device_seed_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+    "operator_device_pk_hex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+    "node_ed25519_seed_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+    "node_ed25519_pk_hex": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+    "tenant_master_seed_hex": "4444444444444444444444444444444444444444444444444444444444444444",
+    "tenant_uid": "u_d387d82e37c076211137",
+    "tenant_account_ed25519_pk_hex": "cec2f30e033a865434f0d572c13cce55a76f9ae9acf630dfe0ad235a3d1a0159",
+    "tenant_account_x25519_sk_hex": "a073d1bae13bf7278615482f7d2689125e29897398bf5196b43dcb9a73599449",
+    "tenant_account_x25519_pk_hex": "6b95831769bf8d7a733ec37e56bc747fbf852379d1484460fdfc4679cf9e3d7b",
+    "tenant_device_seed_hex": "5555555555555555555555555555555555555555555555555555555555555555",
+    "tenant_device_pk_hex": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242",
+    "webhook_eph_x25519_sk_hex": "6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "jcs_lite": {
+    "input": {
+      "2": "two",
+      "10": "ten",
+      "z": 1,
+      "a": [
+        true,
+        null,
+        -42,
+        9007199254740991
+      ],
+      "nested": {
+        "1": 1,
+        "b": 0
+      }
+    },
+    "canonical_utf8": "{\"10\":\"ten\",\"2\":\"two\",\"a\":[true,null,-42,9007199254740991],\"nested\":{\"1\":1,\"b\":0},\"z\":1}"
+  },
+  "domain_identity": {
+    "domain_id": "dom_10ba682c8ad13513",
+    "domain_safety_code": "1A22-C17F-9260"
+  },
+  "delegation_cert": {
+    "cert": {
+      "v": 1,
+      "delegation_id": "dlg_0102030405060708",
+      "domain_id": "dom_10ba682c8ad13513",
+      "delegator_root_pk": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "delegatee_pk": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "kind": "domain_operator",
+      "label": "Test Phone Operator",
+      "scope_nodes": [
+        "*"
+      ],
+      "perm_mask": 15,
+      "permissions": [
+        "issue_pass",
+        "kick_tenant",
+        "revoke_pass",
+        "set_quota"
+      ],
+      "issued_at_sec": 1797336000,
+      "exp_sec": 1828872000,
+      "root_sig_hex": "b4223d120f9f935b74894d67bb95e387eb8e277a18d9e17311ef94dc15a06b627b63e79c416c6e9e3d6f42573c893acbc44832f310ed2cbed07de14254fa9004"
+    },
+    "compact_116_hex": "01010102030405060708a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0000f6b212bc06d025f40b4223d120f9f935b74894d67bb95e387eb8e277a18d9e17311ef94dc15a06b627b63e79c416c6e9e3d6f42573c893acbc44832f310ed2cbed07de14254fa9004"
+  },
+  "relays_bin_v3": {
+    "relays": [
+      {
+        "node_id": "node-sh-1",
+        "host": "198.51.100.10",
+        "port": 443,
+        "cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sni": "catrelay-v1.internal"
+      },
+      {
+        "node_id": "node-v6-2",
+        "host": "2001:db8::1",
+        "port": 443,
+        "cert_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sni": "custom.internal"
+      },
+      {
+        "node_id": "node-dns-3",
+        "host": "relay.example.internal",
+        "port": 8443,
+        "cert_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "sni": "catrelay-v1.internal"
+      }
+    ],
+    "encoded_hex": "03096e6f64652d73682d3104c633640a01bbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00096e6f64652d76362d320620010db800000000000000000000000101bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0f637573746f6d2e696e7465726e616c0a6e6f64652d646e732d33011672656c61792e6578616d706c652e696e7465726e616c20fbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc00"
+  },
+  "array_access_pass_a1": {
+    "root_signed_bound": {
+      "uri": "catlink://a1#ASvQSrIydCu0qzoTaL1GFeTm0CJKtxoBa6-FIKMyyXeHN6Gio6SlpqeosbKztLW2t7hrISvAayJ9QAABAAABABZ1X2QzODdkODJlMzdjMDc2MjExMTM3BUFsaWNlEkRlbW8gTG9naWNhbCBBcnJheQIJbm9kZS1zaC0xBMYzZAoBu6qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqAAlub2RlLXY2LTIGIAENuAAAAAAAAAAAAAAAAQG7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7sPY3VzdG9tLmludGVybmFsxB_CY76Ff4W1uGRpNpmLkj2u4IhKNliCol_YaCfqqV5aH44YQK94dd0R9a48OZAV6jQDhxi_vdJYE_ylqVrTAw",
+      "pass_id": "ap_a1a2a3a4a5a6a7a8b1b2b3b4b5b6b7b8",
+      "byte_length": 304,
+      "char_length": 419,
+      "expected": {
+        "v": 1,
+        "flags": 43,
+        "domain_id": "dom_10ba682c8ad13513",
+        "domain_root_pk": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "domain_safety_code": "1A22-C17F-9260",
+        "pass_id": "ap_a1a2a3a4a5a6a7a8b1b2b3b4b5b6b7b8",
+        "issued_at_sec": 1797336000,
+        "exp_sec": 1797422400,
+        "max_uses": 1,
+        "quota_mb": 256,
+        "scope": "full_tenant",
+        "allow_full_tenant": true,
+        "allow_remote_relay": false,
+        "bound_uid": "u_d387d82e37c076211137",
+        "label": "Alice",
+        "domain_name": "Demo Logical Array",
+        "signed_by_operator": false,
+        "operator_cert": null,
+        "bootstrap_nodes": [
+          {
+            "node_id": "node-sh-1",
+            "host": "198.51.100.10",
+            "port": 443,
+            "cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sni": "catrelay-v1.internal"
+          },
+          {
+            "node_id": "node-v6-2",
+            "host": "2001:db8::1",
+            "port": 443,
+            "cert_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "sni": "custom.internal"
+          }
+        ],
+        "pass_sig_hex": "c41fc263be857f85b5b8646936998b923daee0884a365882a25fd86827eaa95e5a1f8e1840af7875dd11f5ae3c399015ea34038718bfbdd25813fca5a95ad303"
+      }
+    },
+    "operator_signed_open": {
+      "uri": "catlink://a1#ATjQSrIydCu0qzoTaL1GFeTm0CJKtxoBa6-FIKMyyXeHN8HCw8TFxsfI0dLT1NXW19hrISwkayE6NAADAAAAAAtPcGVuIEludml0ZRJEZW1vIExvZ2ljYWwgQXJyYXkBAQECAwQFBgcIoJql9HpnWYAv-VX43C0qFKXJnSO-l_hkEn_5ODRVpPAAD2shK8BtAl9AtCI9Eg-fk1t0iU1nu5Xjh-uOJ3oY2eFzEe-U3BWga2J7Y-ecQWxunj1vQlc8iTrLxEgy8xDtLL7QfeFCVPqQBAEJbm9kZS1zaC0xBMYzZAoBu6qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqAClAE_aUUl00mhAz7AhZZv7Wkn48DkY8MTUPSZ9GG-iycwmWODx8hCVLtNDI64ApDDwXzbuSEyjoHBjdQOTEjwY",
+      "pass_id": "ap_c1c2c3c4c5c6c7c8d1d2d3d4d5d6d7d8",
+      "byte_length": 326,
+      "char_length": 448,
+      "expected": {
+        "v": 1,
+        "flags": 56,
+        "domain_id": "dom_10ba682c8ad13513",
+        "domain_root_pk": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "domain_safety_code": "1A22-C17F-9260",
+        "pass_id": "ap_c1c2c3c4c5c6c7c8d1d2d3d4d5d6d7d8",
+        "issued_at_sec": 1797336100,
+        "exp_sec": 1797339700,
+        "max_uses": 3,
+        "quota_mb": 0,
+        "scope": "chat_only",
+        "allow_full_tenant": false,
+        "allow_remote_relay": false,
+        "bound_uid": null,
+        "label": "Open Invite",
+        "domain_name": "Demo Logical Array",
+        "signed_by_operator": true,
+        "operator_cert": {
+          "v": 1,
+          "delegation_id": "dlg_0102030405060708",
+          "domain_id": "dom_10ba682c8ad13513",
+          "delegator_root_pk": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "delegatee_pk": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+          "kind": "domain_operator",
+          "label": "",
+          "scope_nodes": [
+            "*"
+          ],
+          "perm_mask": 15,
+          "permissions": [
+            "issue_pass",
+            "kick_tenant",
+            "revoke_pass",
+            "set_quota"
+          ],
+          "issued_at_sec": 1797336000,
+          "exp_sec": 1828872000,
+          "root_sig_hex": "b4223d120f9f935b74894d67bb95e387eb8e277a18d9e17311ef94dc15a06b627b63e79c416c6e9e3d6f42573c893acbc44832f310ed2cbed07de14254fa9004"
+        },
+        "bootstrap_nodes": [
+          {
+            "node_id": "node-sh-1",
+            "host": "198.51.100.10",
+            "port": 443,
+            "cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sni": "catrelay-v1.internal"
+          }
+        ],
+        "pass_sig_hex": "294013f694525d349a1033ec085966fed6927e3c0e463c31350f499f461be8b2730996383c7c84254bb4d0c8eb80290c3c17cdbb921328e81c18dd40e4c48f06"
+      }
+    }
+  },
+  "domain_topology": {
+    "display_name": "Demo Logical Array",
+    "epoch": 1,
+    "updated_at_ms": 1797336000000,
+    "expires_at_ms": 1799928000000,
+    "default_routing_policy": "home_first_failover",
+    "default_tenant_quota_bytes": 268435456,
+    "guest_pool_quota_bytes": 536870912,
+    "nodes": [
+      {
+        "node_id": "node-sh-1",
+        "endpoints": [
+          {
+            "host": "198.51.100.10",
+            "port": 443,
+            "servername": "catrelay-v1.internal",
+            "high_bandwidth": true
+          }
+        ],
+        "cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_ed25519_pk": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+        "prev_node_ed25519_pk": null,
+        "state": "ACTIVE",
+        "priority": 120
+      }
+    ],
+    "compromised_node_pks": [],
+    "revoked_passes": [],
+    "revoked_tenants": [],
+    "revoked_delegations": [],
+    "local_blocked_uids": [],
+    "federation_links": [],
+    "v": 1,
+    "domain_root_pk": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+    "domain_id": "dom_10ba682c8ad13513",
+    "root_sig_hex": "0a98fc2af6f32de7c333e6456cebeb0609f6769bc121ea7c09e045f88dd668ff60a00f76ca879b81d463d5f0d4c7e5212eab522a7e87b0a1b2bf67b887c56706"
+  },
+  "tenant_grant_cert": {
+    "grant_id": "tg_0102030405060708090a0b0c",
+    "domain_id": "dom_10ba682c8ad13513",
+    "domain_root_pk": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+    "uid": "u_d387d82e37c076211137",
+    "pass_id": "ap_a1a2a3a4a5a6a7a8b1b2b3b4b5b6b7b8",
+    "scope": "full_tenant",
+    "allow_remote_relay": false,
+    "quota_bytes": 268435456,
+    "rejoin_epoch": 0,
+    "issued_at_ms": 1797336050000,
+    "exp_ms": 1797940850000,
+    "issuer_node_id": "node-sh-1",
+    "v": 1,
+    "issuer_node_pk": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+    "issuer_sig_hex": "6ee88e36cac59f3d5799215970dacfb50912bc5c13587af9531c0eae4626b6f49df3348f4c09bd4d307ed765a96ae0968b0149bd57b2c01868e6b3685bd67d02"
+  },
+  "tenant_kick_notice": {
+    "domain_id": "dom_10ba682c8ad13513",
+    "target_uid": "u_d387d82e37c076211137",
+    "rejoin_epoch": 1,
+    "kicked_at_ms": 1797337000000,
+    "purge_cloud_data": true,
+    "delegation_cert": {
+      "v": 1,
+      "delegation_id": "dlg_0102030405060708",
+      "domain_id": "dom_10ba682c8ad13513",
+      "delegator_root_pk": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "delegatee_pk": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "kind": "domain_operator",
+      "label": "Test Phone Operator",
+      "scope_nodes": [
+        "*"
+      ],
+      "perm_mask": 15,
+      "permissions": [
+        "issue_pass",
+        "kick_tenant",
+        "revoke_pass",
+        "set_quota"
+      ],
+      "issued_at_sec": 1797336000,
+      "exp_sec": 1828872000,
+      "root_sig_hex": "b4223d120f9f935b74894d67bb95e387eb8e277a18d9e17311ef94dc15a06b627b63e79c416c6e9e3d6f42573c893acbc44832f310ed2cbed07de14254fa9004"
+    },
+    "v": 1,
+    "signer_pk": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+    "sig_hex": "0ef136883f762efd37fef49c691db73ee8f4fa4ed44fadaa3da750c80e70c89efc5248eb6196aa38df6d79a55038a0603aa3248dbfb2ca4b53096577ae00920c"
+  },
+  "tenant_e2ee_v3": {
+    "tenant_root_key_hex": "440cec1fbaa784cc4dcd19ae6ca9007a99910f41485818f91a43529dec84d24c",
+    "lan_auth_key_v3_hex": "4ff4b0f48b10973dff7d7dd763d83f6eb455266def2c6c056727ad3f1b3f78b3",
+    "domain_id": "dom_10ba682c8ad13513",
+    "tenant_uid": "u_d387d82e37c076211137",
+    "target_entity": "P_owner",
+    "msg_id": "msg_v3_0001",
+    "from_peer": "u_d387d82e37c076211137:d_0102030405060708",
+    "origin_kind": "human_owner",
+    "compression": "none",
+    "created_at_ms": 1797336200000,
+    "plaintext_utf8": "{\"op\":\"message\",\"body\":\"Hello zero-knowledge v3 tenant!\"}",
+    "encrypted": {
+      "enc_scheme": "v3_tenant_aead",
+      "msg_salt_hex": "77777777777777777777777777777777",
+      "nonce_hex": "888888888888888888888888",
+      "ciphertext_b64": "+BI+eUlk7EaLi1jQSnl/Or/RXbsszXeDVLC/ADROHFAGi/F/20E5pWj3ZNKOPZrHedRYdYRzi/TtSMaUMCOTyK565uzfQLZ//A==",
+      "plain_sha256": "a3b827737c1196ea1247705aa8729e692ee5abb477231a45e9a16a160b172da9",
+      "sender_sig_hex": "a8000efed23fb2619248adc60d9e26c7f01669cb754a824b111eb73da50ba4ec2a3bb37be646cffdbb8466238f22fead27765c3bf6d9c4292bcafb1513d7600e"
+    }
+  },
+  "webhook_sealed_v3": {
+    "domain_id": "dom_10ba682c8ad13513",
+    "tenant_uid": "u_d387d82e37c076211137",
+    "target_entity": "P_owner",
+    "msg_id": "msg_wh_0001",
+    "created_at_ms": 1797336300000,
+    "plaintext_utf8": "{\"event\":\"push\",\"repo\":\"demo\"}",
+    "sealed": {
+      "enc_scheme": "v3_webhook_sealed",
+      "eph_x25519_pk": "219e4d800da968d2a5fcb009c784f4746c7138edb9ee4844b739e830b05cf424",
+      "msg_salt_hex": "99999999999999999999999999999999",
+      "nonce_hex": "abababababababababababab",
+      "ciphertext_b64": "K5p/vlCwworwUJX+2IjUvt3El6Cy9qzrDWyuA2GQWoY79UKZUxupyBRmeTU3Uw==",
+      "plain_sha256": "abda79f1ea8bee11b3d4d5f9e2b74677b36d9b2cef52e597fd285ef4aa10508a"
+    }
+  },
+  "auth_v3": {
+    "params": {
+      "challenge": "chal_0123456789abcdef",
+      "nodeId": "node-sh-1",
+      "certSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "domainId": "dom_10ba682c8ad13513",
+      "uid": "u_d387d82e37c076211137",
+      "deviceId": "d_0102030405060708",
+      "authMode": "tenant_ed25519_v3",
+      "passOrGrantId": "tg_0102030405060708090a0b0c",
+      "enrollTokenSha256": "",
+      "timestampMs": 1797336400000
+    },
+    "sign_payload_utf8": "CAT-AUTH-V3|chal_0123456789abcdef|node-sh-1|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|dom_10ba682c8ad13513|u_d387d82e37c076211137|d_0102030405060708|tenant_ed25519_v3|tg_0102030405060708090a0b0c||1797336400000",
+    "device_sig_hex": "06a3985fbe71a35731edd477556810ef59b855b18353a7ba944741ea2e99d8ec7e3a7fdf4f0b07cc3157ade89bf70a031a33914c2fc218b18cce0f1c3a6e2106"
+  },
+  "domain_control_v3": {
+    "domain_id": "dom_10ba682c8ad13513",
+    "target_node_id": "node-sh-1",
+    "action": "update_tenant_policy",
+    "sign_payload_utf8": "CAT-DOMAIN-CTL-V3|dom_10ba682c8ad13513|node-sh-1|update_tenant_policy|fefefefefefefefefefefefefefefefe|1797336500000|{\"allow_remote_relay\":false,\"quota_bytes\":536870912,\"target_uid\":\"u_d387d82e37c076211137\"}",
+    "signed_params": {
+      "target_uid": "u_d387d82e37c076211137",
+      "quota_bytes": 536870912,
+      "allow_remote_relay": false,
+      "auth_sig": {
+        "signer_pk": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+        "delegation_cert": {
+          "v": 1,
+          "delegation_id": "dlg_0102030405060708",
+          "domain_id": "dom_10ba682c8ad13513",
+          "delegator_root_pk": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "delegatee_pk": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+          "kind": "domain_operator",
+          "label": "Test Phone Operator",
+          "scope_nodes": [
+            "*"
+          ],
+          "perm_mask": 15,
+          "permissions": [
+            "issue_pass",
+            "kick_tenant",
+            "revoke_pass",
+            "set_quota"
+          ],
+          "issued_at_sec": 1797336000,
+          "exp_sec": 1828872000,
+          "root_sig_hex": "b4223d120f9f935b74894d67bb95e387eb8e277a18d9e17311ef94dc15a06b627b63e79c416c6e9e3d6f42573c893acbc44832f310ed2cbed07de14254fa9004"
+        },
+        "target_node_id": "node-sh-1",
+        "nonce_hex": "fefefefefefefefefefefefefefefefe",
+        "timestamp_ms": 1797336500000,
+        "sig_hex": "49a1c5a9d25cd2ad27a4049e3d7744e31aad259e35318c766c4b6d5a533968f06358c00ffad5b1bae99c24f5a613e0cd2c583a6a266a36686507d96546478a02"
+      }
+    }
+  },
+  "pairing_qr_v3": {
+    "uri": "catlink://p2#eyJiIjoiUF9hbGljZV9jYXRsaW5rX2JyaWRnZSIsImMiOltbIm5vZGUtc2gtMSIsIjE5OC41MS4xMDAuMTAiLDQ0MywiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSJdXSwiZCI6ImRvbV8xMGJhNjgyYzhhZDEzNTEzIiwibCI6W1siMTkyLjE2OC4xMC4yMCIsMTk4NDMsImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGQiXV0sIm4iOiJjYXRyZWxheS12MS5pbnRlcm5hbCIsIm8iOiJQX293bmVyIiwidCI6ImVmZWZlZmVmZWZlZmVmZWZlZmVmZWZlZmVmZWZlZmVmZWZlZmVmZWZlZmVmZWZlZiIsInUiOiJ1X2QzODdkODJlMzdjMDc2MjExMTM3IiwidiI6M30",
+    "decoded": {
+      "b": "P_alice_catlink_bridge",
+      "c": [
+        [
+          "node-sh-1",
+          "198.51.100.10",
+          443,
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      ],
+      "d": "dom_10ba682c8ad13513",
+      "l": [
+        [
+          "192.168.10.20",
+          19843,
+          "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        ]
+      ],
+      "n": "catrelay-v1.internal",
+      "o": "P_owner",
+      "t": "efefefefefefefefefefefefefefefefefefefefefefefef",
+      "u": "u_d387d82e37c076211137",
+      "v": 3
+    }
+  }
+}

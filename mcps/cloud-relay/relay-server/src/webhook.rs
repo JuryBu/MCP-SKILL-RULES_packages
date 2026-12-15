@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rand_core::{OsRng, RngCore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
@@ -10,9 +11,13 @@ use crate::config::read_rss_kb;
 use crate::crypto::{
     encrypt_relay_payload, random_hex, verify_github_signature, verify_health_auth_token,
 };
+use crate::domain_crypto::seal_webhook_envelope_v3;
+use crate::domain_protocol::GUEST_WEBHOOK_MAX_BODY_BYTES;
 use crate::protocol::{now_ms, PlainPayload, RelayEnvelope, SenderDisplay};
 use crate::server::ServerState;
+use crate::social_crypto::hex_to_array;
 use crate::storage::StoreEnvelopeOutcome;
+use crate::tenant_storage::TenantStoreEnvelopeOutcome;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
@@ -109,6 +114,12 @@ async fn handle_webhook_post<S: AsyncRead + AsyncWrite + Unpin>(
     hook_token: &str,
     head: HttpHead,
 ) {
+    // Tenant isolated webhook path: `thk_<32_hex>` (sealed to tenant account_x25519_pk, bounded Semaphore(8) & <=192 KiB)
+    if hook_token.starts_with("thk_") {
+        handle_tenant_webhook_post(state, stream, is_loopback, hook_token, head).await;
+        return;
+    }
+
     // Authenticate webhook token BEFORE allocating or reading any request body (prevents unauth OOM)
     let hook = match state.storage.get_webhook(hook_token) {
         Ok(Some(h)) => h,
@@ -139,10 +150,15 @@ async fn handle_webhook_post<S: AsyncRead + AsyncWrite + Unpin>(
     let body = match read_http_body(stream, &head.headers, head.initial_body).await {
         Ok(b) => b,
         Err(e) => {
+            let (status, reason) = if e.contains("exceeds") {
+                (413, "Payload Too Large")
+            } else {
+                (400, "Bad Request")
+            };
             let _ = write_json_response(
                 stream,
-                400,
-                "Bad Request",
+                status,
+                reason,
                 &serde_json::json!({ "ok": false, "error": e }),
             )
             .await;
@@ -291,6 +307,7 @@ async fn handle_webhook_post<S: AsyncRead + AsyncWrite + Unpin>(
         msg_salt_hex: None,
         sender_device_cert: None,
         sender_sig_hex: None,
+        eph_x25519_pk: None,
     };
 
     match state.storage.store_envelope(envelope) {
@@ -331,6 +348,350 @@ async fn handle_webhook_post<S: AsyncRead + AsyncWrite + Unpin>(
                 410,
                 "Gone",
                 &serde_json::json!({ "ok": false, "error": "TOMBSTONED" }),
+            )
+            .await;
+        }
+        Err(e) => {
+            let _ = write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &serde_json::json!({ "ok": false, "error": e }),
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_tenant_webhook_post<S: AsyncRead + AsyncWrite + Unpin>(
+    state: &Arc<ServerState>,
+    stream: &mut S,
+    is_loopback: bool,
+    hook_token: &str,
+    head: HttpHead,
+) {
+    let hook = match state.domain.storage.get_tenant_webhook(hook_token) {
+        Ok(Some(h)) => h,
+        Ok(None) => {
+            if is_loopback {
+                let _ = write_json_response(
+                    stream,
+                    404,
+                    "Not Found",
+                    &serde_json::json!({ "ok": false, "error": "UNKNOWN_HOOK" }),
+                )
+                .await;
+            }
+            return;
+        }
+        Err(e) => {
+            let _ = write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &serde_json::json!({ "ok": false, "error": e }),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let Some(tenant) = state.domain.storage.get_tenant(&hook.tenant_uid).ok().flatten() else {
+        let _ = write_json_response(
+            stream,
+            403,
+            "Forbidden",
+            &serde_json::json!({ "ok": false, "error": "TENANT_KICKED" }),
+        )
+        .await;
+        return;
+    };
+    if tenant.status != "active" || tenant.scope != "full_tenant" {
+        let _ = write_json_response(
+            stream,
+            403,
+            "Forbidden",
+            &serde_json::json!({ "ok": false, "error": "NAMESPACE_FORBIDDEN" }),
+        )
+        .await;
+        return;
+    }
+    if let Ok(Some(topo)) = state.domain.storage.get_domain_topology() {
+        if topo.revoked_tenants.iter().any(|u| u == &hook.tenant_uid)
+            || topo.local_blocked_uids.iter().any(|u| u == &hook.tenant_uid)
+        {
+            let _ = write_json_response(
+                stream,
+                403,
+                "Forbidden",
+                &serde_json::json!({ "ok": false, "error": "TENANT_KICKED" }),
+            )
+            .await;
+            return;
+        }
+    }
+
+    let Ok(_permit) = state.domain.webhook_sem.clone().try_acquire_owned() else {
+        let _ = write_json_response(
+            stream,
+            429,
+            "Too Many Requests",
+            &serde_json::json!({ "ok": false, "error": "WEBHOOK_CONCURRENCY_BUSY" }),
+        )
+        .await;
+        return;
+    };
+
+    let body = match read_http_body_with_limit(
+        stream,
+        &head.headers,
+        head.initial_body,
+        GUEST_WEBHOOK_MAX_BODY_BYTES,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            let (status, reason) = if e.contains("exceeds") {
+                (413, "Payload Too Large")
+            } else {
+                (400, "Bad Request")
+            };
+            let _ = write_json_response(
+                stream,
+                status,
+                reason,
+                &serde_json::json!({ "ok": false, "error": e }),
+            )
+            .await;
+            return;
+        }
+    };
+
+    if let Some(gh_secret) = hook.github_secret.as_deref() {
+        let sig_ok = head
+            .headers
+            .get("x-hub-signature-256")
+            .map(|sig| verify_github_signature(gh_secret, &body, sig))
+            .unwrap_or(false);
+        if !sig_ok {
+            let _ = write_json_response(
+                stream,
+                401,
+                "Unauthorized",
+                &serde_json::json!({ "ok": false, "error": "INVALID_SIGNATURE" }),
+            )
+            .await;
+            return;
+        }
+    }
+
+    let node_state = state.cluster.current_state().await;
+    if node_state.rejects_new_writes() {
+        let _ = write_json_response(
+            stream,
+            503,
+            "Service Unavailable",
+            &serde_json::json!({ "ok": false, "error": "NODE_DRAINING" }),
+        )
+        .await;
+        return;
+    }
+
+    let now = now_ms();
+    let external_event_id = head
+        .headers
+        .get("x-github-delivery")
+        .or_else(|| head.headers.get("x-event-id"))
+        .or_else(|| head.headers.get("x-request-id"))
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("ext_{}", random_hex(12)));
+    let msg_id = format!("msg_twh_{}", random_hex(12));
+    let from_peer = format!("webhook:{}", state.config.node_id);
+    let dedupe_key = format!("thook:{}:{}", hook.target_entity, external_event_id);
+    let event_type = head
+        .headers
+        .get("x-github-event")
+        .or_else(|| head.headers.get("x-event-type"))
+        .cloned();
+    let content_type = head.headers.get("content-type").cloned();
+
+    let plain = PlainPayload {
+        op: "external_event".to_string(),
+        source: format!("webhook/{}", state.config.node_id),
+        recipients: vec![hook.target_entity.clone()],
+        in_reply_to: None,
+        body: String::from_utf8_lossy(&body).into_owned(),
+        meta: serde_json::json!({
+            "external_event_id": external_event_id,
+            "event_type": event_type,
+            "content_type": content_type,
+            "received_at_ms": now,
+            "sealed_v3": true,
+        }),
+        bundle_ref: None,
+        sender_display: SenderDisplay {
+            title: event_type
+                .map(|t| format!("Webhook ({t})"))
+                .unwrap_or_else(|| "Webhook Event".to_string()),
+            host: "webhook".to_string(),
+            machine_id: state.config.node_id.clone(),
+        },
+    };
+    let plain_bytes = match serde_json::to_vec(&plain) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &serde_json::json!({ "ok": false, "error": format!("encode error: {e}") }),
+            )
+            .await;
+            return;
+        }
+    };
+    // Prevent JSON-escape + Base64 expansion from exceeding 256 KiB guest envelope cap (poison-pill DoS defense)
+    if plain_bytes.len() > 180 * 1024 {
+        let _ = write_json_response(
+            stream,
+            413,
+            "Payload Too Large",
+            &serde_json::json!({ "ok": false, "error": "encoded webhook payload exceeds 180 KiB sealed limit" }),
+        )
+        .await;
+        return;
+    }
+
+    let Ok(acct_x25519_pk) = hex_to_array::<32>(&hook.account_x25519_pk, "account_x25519_pk") else {
+        let _ = write_json_response(
+            stream,
+            500,
+            "Internal Server Error",
+            &serde_json::json!({ "ok": false, "error": "INVALID_ACCOUNT_X25519_PK" }),
+        )
+        .await;
+        return;
+    };
+    let mut eph_sk = [0u8; 32];
+    let mut msg_salt = [0u8; 16];
+    let mut nonce12 = [0u8; 12];
+    OsRng.fill_bytes(&mut eph_sk);
+    OsRng.fill_bytes(&mut msg_salt);
+    OsRng.fill_bytes(&mut nonce12);
+
+    let sealed = match seal_webhook_envelope_v3(
+        &acct_x25519_pk,
+        &hook.domain_id,
+        &hook.tenant_uid,
+        &hook.target_entity,
+        &msg_id,
+        now,
+        &plain_bytes,
+        eph_sk,
+        &msg_salt,
+        &nonce12,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &serde_json::json!({ "ok": false, "error": e }),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let envelope = RelayEnvelope {
+        req_id: format!("thook_{}", random_hex(8)),
+        msg_id: msg_id.clone(),
+        dedupe_key,
+        from_peer,
+        from_machine: state.config.node_id.clone(),
+        target_entity: hook.target_entity.clone(),
+        origin_kind: "external_event".to_string(),
+        external_event_id: Some(external_event_id),
+        created_at_ms: now,
+        ttl_sec: state.config.social_retention_days.saturating_mul(86_400),
+        compression: "none".to_string(),
+        nonce_hex: sealed.nonce_hex,
+        ciphertext_b64: sealed.ciphertext_b64,
+        plain_sha256: sealed.plain_sha256,
+        backfill: false,
+        drain_handoff: false,
+        node_id: Some(state.config.node_id.clone()),
+        node_seq: 0,
+        access_token: None,
+        from_uid: None,
+        enc_scheme: Some("v3_webhook_sealed".to_string()),
+        key_epoch: None,
+        key_id: None,
+        msg_salt_hex: Some(sealed.msg_salt_hex),
+        sender_device_cert: None,
+        sender_sig_hex: None,
+        eph_x25519_pk: Some(sealed.eph_x25519_pk),
+    };
+    let final_env_len = serde_json::to_vec(&envelope).map(|v| v.len()).unwrap_or(usize::MAX);
+    if final_env_len > crate::social_protocol::SOCIAL_MAX_ENVELOPE_BYTES {
+        let _ = write_json_response(
+            stream,
+            413,
+            "Payload Too Large",
+            &serde_json::json!({ "ok": false, "error": "sealed webhook envelope exceeds 256 KiB frame cap" }),
+        )
+        .await;
+        return;
+    }
+
+    let ts = Arc::clone(&state.domain.storage);
+    let t_uid = hook.tenant_uid.clone();
+    let quota_lim = tenant.quota_bytes;
+    let res = tokio::task::spawn_blocking(move || ts.store_tenant_envelope(envelope, &t_uid, quota_lim, now))
+        .await
+        .unwrap_or_else(|e| Err(format!("join error: {e}")));
+
+    match res {
+        Ok(TenantStoreEnvelopeOutcome::Stored(stored)) => {
+            state
+                .domain
+                .fanout_tenant_envelope(&hook.tenant_uid, &stored, None)
+                .await;
+            let _ = write_json_response(
+                stream,
+                202,
+                "Accepted",
+                &serde_json::json!({ "ok": true, "msg_id": stored.msg_id, "node_seq": stored.node_seq }),
+            )
+            .await;
+        }
+        Ok(TenantStoreEnvelopeOutcome::Duplicate { msg_id: existing, node_seq }) => {
+            let _ = write_json_response(
+                stream,
+                202,
+                "Accepted",
+                &serde_json::json!({ "ok": true, "duplicate": true, "msg_id": existing, "node_seq": node_seq }),
+            )
+            .await;
+        }
+        Ok(TenantStoreEnvelopeOutcome::QuotaExceeded { .. } | TenantStoreEnvelopeOutcome::GuestPoolQuotaExceeded { .. }) => {
+            let _ = write_json_response(
+                stream,
+                507,
+                "Insufficient Storage",
+                &serde_json::json!({ "ok": false, "error": "QUOTA_EXCEEDED" }),
+            )
+            .await;
+        }
+        Ok(_) => {
+            let _ = write_json_response(
+                stream,
+                410,
+                "Gone",
+                &serde_json::json!({ "ok": false, "error": "REJECTED" }),
             )
             .await;
         }
@@ -410,7 +771,16 @@ async fn read_http_head<R: AsyncRead + Unpin>(
 async fn read_http_body<R: AsyncRead + Unpin>(
     stream: &mut R,
     headers: &BTreeMap<String, String>,
+    body: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    read_http_body_with_limit(stream, headers, body, MAX_BODY_BYTES).await
+}
+
+async fn read_http_body_with_limit<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    headers: &BTreeMap<String, String>,
     mut body: Vec<u8>,
+    max_body_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let is_chunked = headers
         .get("transfer-encoding")
@@ -418,7 +788,7 @@ async fn read_http_body<R: AsyncRead + Unpin>(
         .unwrap_or(false);
 
     if is_chunked {
-        let decoded = timeout(HTTP_BODY_TIMEOUT, read_chunked_body(stream, body))
+        let decoded = timeout(HTTP_BODY_TIMEOUT, read_chunked_body(stream, body, max_body_bytes))
             .await
             .map_err(|_| "chunked body timeout".to_string())??;
         body = decoded;
@@ -426,8 +796,8 @@ async fn read_http_body<R: AsyncRead + Unpin>(
         let content_len = cl_str
             .parse::<usize>()
             .map_err(|_| "invalid content-length".to_string())?;
-        if content_len > MAX_BODY_BYTES {
-            return Err("HTTP body exceeds 1 MiB limit".to_string());
+        if content_len > max_body_bytes {
+            return Err(format!("HTTP body exceeds {max_body_bytes} byte limit"));
         }
         if body.len() > content_len {
             body.truncate(content_len);
@@ -450,8 +820,8 @@ async fn read_http_body<R: AsyncRead + Unpin>(
         })
         .await
         .map_err(|_| "HTTP body timeout".to_string())??;
-    } else if body.len() > MAX_BODY_BYTES {
-        return Err("HTTP body exceeds 1 MiB limit".to_string());
+    } else if body.len() > max_body_bytes {
+        return Err(format!("HTTP body exceeds {max_body_bytes} byte limit"));
     }
 
     Ok(body)
@@ -460,6 +830,7 @@ async fn read_http_body<R: AsyncRead + Unpin>(
 async fn read_chunked_body<R: AsyncRead + Unpin>(
     stream: &mut R,
     mut raw: Vec<u8>,
+    max_body_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let mut decoded = Vec::new();
     let mut cursor = 0usize;
@@ -471,7 +842,7 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
             if let Some(rel) = find_crlf(&raw[cursor..]) {
                 break cursor + rel;
             }
-            if raw.len() > MAX_BODY_BYTES + 4096 {
+            if raw.len() > max_body_bytes + 4096 {
                 return Err("chunked stream exceeds limit".to_string());
             }
             let n = stream
@@ -494,8 +865,8 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
         if chunk_size == 0 {
             break;
         }
-        if decoded.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
-            return Err("chunked body exceeds 1 MiB limit".to_string());
+        if decoded.len().saturating_add(chunk_size) > max_body_bytes {
+            return Err(format!("chunked body exceeds {max_body_bytes} byte limit"));
         }
 
         let needed = cursor + chunk_size + 2;
@@ -510,8 +881,12 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
             raw.extend_from_slice(&tmp[..n]);
         }
 
+        if &raw[cursor + chunk_size..cursor + chunk_size + 2] != b"\r\n" {
+            return Err("invalid chunk terminator (expected CRLF)".to_string());
+        }
         decoded.extend_from_slice(&raw[cursor..cursor + chunk_size]);
-        cursor = needed;
+        raw.drain(..needed);
+        cursor = 0;
     }
 
     Ok(decoded)

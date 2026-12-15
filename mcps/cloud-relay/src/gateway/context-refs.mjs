@@ -103,7 +103,7 @@ export async function resolveContextRefs({
 
         for (const mid of explicitMsgIds) {
           const msg = pool.getMessageById(String(mid));
-          if (!msg) continue;
+          if (!msg || msg.external_untrusted) continue;
           const isTransferMsg =
             msg.logical_entity === TRANSFER_ENTITY_ID ||
             msg.target_entity === TRANSFER_ENTITY_ID ||

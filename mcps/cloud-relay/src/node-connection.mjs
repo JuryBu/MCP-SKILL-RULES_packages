@@ -94,6 +94,7 @@ export class CloudNodeConnection extends EventEmitter {
   #servername;
   #alpnProtocols;
   #socialAuthProvider;
+  #envelopeCryptoProvider;
   #allowV1Fallback;
 
   #rawSocket = null;
@@ -117,10 +118,17 @@ export class CloudNodeConnection extends EventEmitter {
   #nodeState = NODE_STATES.ACTIVE;
   #epoch = 0;
   #negotiatedProtocol = PROTOCOL_VERSION;
+  #negotiatedAuthMode = null;
   #topologyEd25519Pk = null;
+  #nodeEd25519Pk = null;
+  #domainId = null;
+  #domainRootPk = null;
+  #domainEpoch = null;
+  #capabilities = [];
   #lastManifest = null;
   #lastPublicTopology = null;
   #lastSocialContext = null;
+  #lastDomainContext = null;
   #lastLimits = null;
   #ewmaRttMs = null;
   #lastRttMs = null;
@@ -147,6 +155,7 @@ export class CloudNodeConnection extends EventEmitter {
     this.#expectedCertSha256 = String(options.expectedCertSha256).toLowerCase();
     this.#clusterSecret = options.clusterSecret ? String(options.clusterSecret) : "";
     this.#socialAuthProvider = hasSocialAuth ? options.socialAuthProvider : null;
+    this.#envelopeCryptoProvider = options.envelopeCryptoProvider ?? null;
     this.#allowV1Fallback = options.allowV1Fallback !== false;
     this.#peerId = String(options.peerId ?? "M_local");
     this.#machineId = String(options.machineId ?? "local");
@@ -264,10 +273,52 @@ export class CloudNodeConnection extends EventEmitter {
     return this.#lastLimits;
   }
 
+  get nodeEd25519Pk() {
+    return this.#nodeEd25519Pk;
+  }
+
+  get domainId() {
+    return this.#domainId;
+  }
+
+  get domainRootPk() {
+    return this.#domainRootPk;
+  }
+
+  get domainEpoch() {
+    return this.#domainEpoch;
+  }
+
+  get capabilities() {
+    return [...this.#capabilities];
+  }
+
+  get lastDomainContext() {
+    return this.#lastDomainContext;
+  }
+
+  get negotiatedAuthMode() {
+    return this.#negotiatedAuthMode;
+  }
+
+  get isTenantV3() {
+    return this.#negotiatedAuthMode === "tenant_ed25519_v3";
+  }
+
   setNodeMetadata({ state, priority, highBandwidth } = {}) {
     if (state) this.#nodeState = state;
     if (priority !== undefined) this.#priority = Number(priority);
     if (highBandwidth !== undefined) this.#highBandwidth = Boolean(highBandwidth);
+  }
+
+  applyVerifiedDomainTopology(topology) {
+    if (!topology || typeof topology !== "object") return;
+    if (topology.domain_id) this.#domainId = String(topology.domain_id);
+    if (topology.domain_root_pk) this.#domainRootPk = String(topology.domain_root_pk);
+    if (Number.isSafeInteger(topology.epoch)) this.#domainEpoch = topology.epoch;
+    if (this.#lastDomainContext && typeof this.#lastDomainContext === "object") {
+      this.#lastDomainContext = { ...this.#lastDomainContext, domain_topology: topology };
+    }
   }
 
   getMetrics() {
@@ -280,6 +331,7 @@ export class CloudNodeConnection extends EventEmitter {
       connected: this.#connected,
       authenticated: this.#authenticated,
       protocol: this.#negotiatedProtocol,
+      auth_mode: this.#negotiatedAuthMode,
       high_bandwidth: this.#highBandwidth,
       priority: this.#priority,
       ewma_rtt_ms: this.#ewmaRttMs === null ? null : Math.round(this.#ewmaRttMs * 100) / 100,
@@ -289,6 +341,11 @@ export class CloudNodeConnection extends EventEmitter {
       last_pong_at_ms: this.#lastPongAtMs || null,
       connected_at_ms: this.#connectedAtMs || null,
       cert_sha256: this.#peerCertSha256,
+      node_ed25519_pk: this.#nodeEd25519Pk,
+      domain_id: this.#domainId,
+      domain_root_pk: this.#domainRootPk,
+      domain_epoch: this.#domainEpoch,
+      capabilities: [...this.#capabilities],
     };
   }
 
@@ -308,7 +365,10 @@ export class CloudNodeConnection extends EventEmitter {
     }
 
     const socialAuth = this.#socialAuthProvider ? await this.#socialAuthProvider({ nodeId: this.#nodeId }) : null;
-    const tryV2 = Boolean(socialAuth?.device_cert && typeof socialAuth?.signUserAuth === "function");
+    const tryV2 = Boolean(
+      socialAuth?.device_cert &&
+        (typeof socialAuth?.signUserAuth === "function" || typeof socialAuth?.signTenantAuthV3 === "function")
+    );
 
     if (tryV2) {
       const handshakeState = { receivedV2ServerHello: false };
@@ -390,19 +450,55 @@ export class CloudNodeConnection extends EventEmitter {
     if (hello.node_state) this.#nodeState = hello.node_state;
     if (Number.isSafeInteger(hello.epoch)) this.#epoch = hello.epoch;
     if (useV2 && hello.topology_ed25519_pk) this.#topologyEd25519Pk = String(hello.topology_ed25519_pk);
+    if (useV2 && hello.node_ed25519_pk) this.#nodeEd25519Pk = String(hello.node_ed25519_pk);
+    if (useV2 && hello.domain_id) this.#domainId = String(hello.domain_id);
+    if (useV2 && hello.domain_root_pk) this.#domainRootPk = String(hello.domain_root_pk);
+    if (useV2 && Number.isSafeInteger(hello.domain_epoch)) this.#domainEpoch = hello.domain_epoch;
+    if (useV2 && Array.isArray(hello.capabilities)) this.#capabilities = hello.capabilities.map((c) => String(c));
     if (useV2 && hello.limits) this.#lastLimits = hello.limits;
 
     const timestampMs = Date.now();
     let authPayload;
+    let resolvedAuthMode = "cluster_v1";
     if (useV2) {
       const isOwnerDual = Boolean(this.#clusterSecret);
-      const authMode = isOwnerDual ? "owner_dual_v2" : "user_ed25519_v2";
-      const deviceSigHex = await socialAuth.signUserAuth({
-        challenge: hello.challenge,
-        uid: socialAuth.uid,
-        device_id: socialAuth.device_id,
-        timestamp_ms: timestampMs,
-      });
+      const isTenantV3 = !isOwnerDual && socialAuth.auth_mode === "tenant_ed25519_v3";
+      const authMode = isOwnerDual ? "owner_dual_v2" : isTenantV3 ? "tenant_ed25519_v3" : "user_ed25519_v2";
+      resolvedAuthMode = authMode;
+
+      let deviceSigHex;
+      let effectiveDomainId = socialAuth.domain_id || hello.domain_id || null;
+      if (isTenantV3) {
+        if (typeof socialAuth.signTenantAuthV3 !== "function") {
+          throw createRelayError("AUTH_CONFIG_MISSING", "tenant_ed25519_v3 requires socialAuth.signTenantAuthV3");
+        }
+        if (!effectiveDomainId) {
+          throw createRelayError("DOMAIN_NOT_INITIALIZED", `Node ${this.#nodeId} has no initialized domain_id`);
+        }
+        const enrollSha = socialAuth.device_enroll_token
+          ? sha256Hex(Buffer.from(String(socialAuth.device_enroll_token), "utf8"))
+          : "";
+        deviceSigHex = await socialAuth.signTenantAuthV3({
+          challenge: hello.challenge,
+          nodeId: this.#nodeId,
+          certSha256: this.#peerCertSha256,
+          domainId: effectiveDomainId,
+          uid: socialAuth.uid,
+          deviceId: socialAuth.device_id,
+          authMode,
+          passOrGrantId: socialAuth.pass_or_grant_id || "",
+          enrollTokenSha256: enrollSha,
+          timestampMs,
+        });
+      } else {
+        deviceSigHex = await socialAuth.signUserAuth({
+          challenge: hello.challenge,
+          uid: socialAuth.uid,
+          device_id: socialAuth.device_id,
+          timestamp_ms: timestampMs,
+        });
+      }
+
       let recoverySigHex = socialAuth.recovery_sig_hex || null;
       if (socialAuth.recovery_enroll && !recoverySigHex && typeof socialAuth.signRecoveryEnroll === "function") {
         recoverySigHex = await socialAuth.signRecoveryEnroll({
@@ -415,6 +511,7 @@ export class CloudNodeConnection extends EventEmitter {
       authPayload = {
         protocol: PROTOCOL_VERSION_V2,
         auth_mode: authMode,
+        ...(isTenantV3 ? { auth_sig_version: 3, domain_id: effectiveDomainId } : {}),
         ...(isOwnerDual
           ? {
               peer_id: this.#peerId,
@@ -430,15 +527,23 @@ export class CloudNodeConnection extends EventEmitter {
               subscribed_entities: this.#subscribedEntities,
               access_tokens: this.#accessTokens,
             }
-          : {
-              subscribed_entities: [],
-              access_tokens: {},
-            }),
+          : isTenantV3
+            ? {
+                subscribed_entities: this.#subscribedEntities,
+                access_tokens: {},
+              }
+            : {
+                subscribed_entities: [],
+                access_tokens: {},
+              }),
         timestamp_ms: timestampMs,
         device_cert: socialAuth.device_cert,
         device_sig_hex: deviceSigHex,
         ...(socialAuth.admission_card_b64 ? { admission_card_b64: socialAuth.admission_card_b64 } : {}),
         ...(socialAuth.account_cert ? { account_cert: socialAuth.account_cert } : {}),
+        ...(socialAuth.access_pass_a1 ? { access_pass_a1: socialAuth.access_pass_a1 } : {}),
+        ...(socialAuth.tenant_grant_cert ? { tenant_grant_cert: socialAuth.tenant_grant_cert } : {}),
+        ...(socialAuth.operator_delegation_cert ? { operator_delegation_cert: socialAuth.operator_delegation_cert } : {}),
         ...(socialAuth.device_enroll_token ? { device_enroll_token: socialAuth.device_enroll_token } : {}),
         ...(socialAuth.recovery_enroll ? { recovery_enroll: true } : {}),
         ...(recoverySigHex ? { recovery_sig_hex: recoverySigHex } : {}),
@@ -476,6 +581,7 @@ export class CloudNodeConnection extends EventEmitter {
     }
 
     this.#negotiatedProtocol = useV2 ? PROTOCOL_VERSION_V2 : PROTOCOL_VERSION;
+    this.#negotiatedAuthMode = resolvedAuthMode;
     this.#authenticated = true;
     this.#connectedAtMs = Date.now();
     if (authOk.node_id) this.#nodeId = authOk.node_id;
@@ -487,6 +593,13 @@ export class CloudNodeConnection extends EventEmitter {
     }
     if (authOk.public_topology) this.#lastPublicTopology = authOk.public_topology;
     if (authOk.social_context) this.#lastSocialContext = authOk.social_context;
+    if (authOk.domain_context) {
+      this.#lastDomainContext = authOk.domain_context;
+      const topo = authOk.domain_context.domain_topology;
+      if (topo?.domain_id) this.#domainId = String(topo.domain_id);
+      if (topo?.domain_root_pk) this.#domainRootPk = String(topo.domain_root_pk);
+      if (Number.isSafeInteger(topo?.epoch)) this.#domainEpoch = topo.epoch;
+    }
     if (authOk.limits) this.#lastLimits = authOk.limits;
 
     this.#startHeartbeat();
@@ -494,7 +607,7 @@ export class CloudNodeConnection extends EventEmitter {
     this.ping().catch(() => {});
     this.emit("authenticated", authOk);
 
-    if (!deferAutoRangeSync && this.#autoRangeSync && this.#ringStore && this.#clusterSecret) {
+    if (!deferAutoRangeSync && this.#autoRangeSync && this.#ringStore && (this.#clusterSecret || this.isTenantV3)) {
       this.startBackgroundRangeSync();
     }
 
@@ -743,12 +856,22 @@ export class CloudNodeConnection extends EventEmitter {
       case FRAME_TYPES.BUNDLE_COMPLETE:
       case FRAME_TYPES.ADMIN_RESULT:
       case FRAME_TYPES.SOCIAL_RESULT:
-      case FRAME_TYPES.SUBSCRIPTIONS_ACK: {
+      case FRAME_TYPES.SUBSCRIPTIONS_ACK:
+      case FRAME_TYPES.DOMAIN_RESULT: {
         if (msg.req_id && this.#pendingRequests.has(msg.req_id)) {
           this.#resolvePending(msg.req_id, msg);
         } else {
           this.emit("unsolicited_response", { frameType, msg });
         }
+        break;
+      }
+      case FRAME_TYPES.DOMAIN_TOPOLOGY_UPDATE: {
+        // NEVER overwrite local domain metadata before DomainService verifies the signature & anchored root_pk!
+        this.emit("domain_topology_update", msg);
+        break;
+      }
+      case FRAME_TYPES.DOMAIN_EVENT: {
+        this.emit("domain_event", msg);
         break;
       }
       case FRAME_TYPES.PUBLIC_TOPOLOGY_UPDATE: {
@@ -1030,7 +1153,13 @@ export class CloudNodeConnection extends EventEmitter {
     return await this.#sendJsonRequest(reqId, FRAME_TYPES.RANGE_SYNC_REQ, wireReq, timeoutMs, signal);
   }
 
-  async runRangeSync({ entities = this.#subscribedEntities, includeOutboundBackfill = true, timeoutMs = 15_000, signal } = {}) {
+  async runRangeSync({
+    entities = this.#subscribedEntities,
+    includeOutboundBackfill = true,
+    namespace = null,
+    timeoutMs = 15_000,
+    signal,
+  } = {}) {
     if (!this.#ringStore) {
       throw createRelayError("RING_STORE_REQUIRED", "Range sync requires a ringStore instance");
     }
@@ -1038,12 +1167,15 @@ export class CloudNodeConnection extends EventEmitter {
       ? AbortSignal.any([this.#closeController.signal, signal])
       : this.#closeController.signal;
 
+    const effectiveNamespace = namespace ?? (this.isTenantV3 ? "tenant" : null);
     const result = await runRangeSync({
       connection: this,
       ringStore: this.#ringStore,
       entities,
       selfPeerId: this.#peerId,
       clusterSecret: this.#clusterSecret,
+      envelopeCryptoProvider: this.#envelopeCryptoProvider,
+      namespace: effectiveNamespace,
       includeOutboundBackfill,
       timeoutMs,
       signal: combinedSignal,
@@ -1109,6 +1241,31 @@ export class CloudNodeConnection extends EventEmitter {
     return { ...res, node_id: this.#nodeId, data: res.data ?? null };
   }
 
+  async sendDomainControl(action, params = {}, { timeoutMs = 15_000, signal } = {}) {
+    if (!this.#authenticated) {
+      throw createRelayError("NOT_AUTHENTICATED", `Node ${this.#nodeId} is not authenticated`);
+    }
+    if (!this.isV2) {
+      throw createRelayError("DOMAIN_V3_UNSUPPORTED", `Node ${this.#nodeId} is connected on ${this.#negotiatedProtocol}`);
+    }
+    const reqId = makeReqId("dctl");
+    const res = await this.#sendJsonRequest(
+      reqId,
+      FRAME_TYPES.DOMAIN_CONTROL,
+      { req_id: reqId, action, params },
+      timeoutMs,
+      signal
+    );
+    if (!res?.ok) {
+      throw createRelayError(
+        res?.error_code ?? "DOMAIN_CONTROL_FAILED",
+        res?.error_message ?? `Domain control ${action} failed on ${this.#nodeId}`,
+        { nodeId: this.#nodeId, response: res, data: res?.data ?? null }
+      );
+    }
+    return { ...res, node_id: this.#nodeId, data: res.data ?? null };
+  }
+
   async updateSocialSubscriptions({ add = [], remove = [] } = {}, { timeoutMs = 10_000, signal } = {}) {
     if (!this.#authenticated) {
       throw createRelayError("NOT_AUTHENTICATED", `Node ${this.#nodeId} is not authenticated`);
@@ -1134,6 +1291,7 @@ export class CloudNodeConnection extends EventEmitter {
     targetEntity,
     expectedReceivers = [],
     accessToken = undefined,
+    namespace = null,
     ttlSec = 172_800,
     timeoutMs = undefined,
     idleTimeoutMs = 45_000,
@@ -1209,6 +1367,7 @@ export class CloudNodeConnection extends EventEmitter {
           expected_receivers: expectedReceivers,
           ttl_sec: ttlSec,
           ...(accessToken ? { access_token: accessToken } : {}),
+          ...(namespace ? { namespace } : {}),
         },
         initTimeoutMs,
         combinedSignal,
@@ -1240,7 +1399,7 @@ export class CloudNodeConnection extends EventEmitter {
           }
           const frame = encodeHybridFrame(
             FRAME_TYPES.BUNDLE_CHUNK,
-            { bundle_id: bundleId, offset },
+            { bundle_id: bundleId, offset, ...(namespace ? { namespace } : {}) },
             chunkBuf.subarray(0, bytesRead)
           );
           await writeChunkWithBackpressure(this.#tlsSocket, frame, combinedSignal);
@@ -1260,6 +1419,7 @@ export class CloudNodeConnection extends EventEmitter {
           req_id: finishReqId,
           bundle_id: bundleId,
           finish: true,
+          ...(namespace ? { namespace } : {}),
         },
         finishTimeoutMs,
         combinedSignal,
@@ -1309,6 +1469,7 @@ export class CloudNodeConnection extends EventEmitter {
     outFilePath,
     offset = 0,
     expectedSha256 = null,
+    namespace = null,
     timeoutMs = 30_000,
     signal,
   }) {
@@ -1467,6 +1628,7 @@ export class CloudNodeConnection extends EventEmitter {
           req_id: reqId,
           bundle_id: bundleId,
           offset,
+          ...(namespace ? { namespace } : {}),
         });
       } catch (err) {
         fail(err);
@@ -1480,13 +1642,14 @@ export class CloudNodeConnection extends EventEmitter {
     dl.onChunk(header, data);
   }
 
-  sendBundleReleaseAck({ bundleId, receiverPeer = this.#peerId }) {
+  sendBundleReleaseAck({ bundleId, receiverPeer = this.#peerId, namespace = null }) {
     if (!this.#authenticated) {
       throw createRelayError("NOT_AUTHENTICATED", `Node ${this.#nodeId} is not authenticated`);
     }
     this.#writeFrameSafe(FRAME_TYPES.BUNDLE_RELEASE_ACK, {
       bundle_id: bundleId,
       receiver_peer: receiverPeer,
+      ...(namespace ? { namespace } : {}),
     });
   }
 

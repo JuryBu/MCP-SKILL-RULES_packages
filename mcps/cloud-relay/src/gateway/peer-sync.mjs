@@ -14,7 +14,7 @@ import {
   computeDynamicBundleTimeoutMs,
   createRelayError,
 } from "../protocol.mjs";
-import { decryptCbinV1ToFile } from "../catlink-bin-crypto.mjs";
+import { decryptCbinV1ToFile, decryptCbinV2ToFile } from "../catlink-bin-crypto.mjs";
 import {
   CATLINK_OP_DEVICE_PRESENCE,
   CATLINK_OP_THUMB_SYNC,
@@ -327,6 +327,7 @@ export class CatLinkPeerSync {
     for (const row of rows) {
       try {
         const msg = this.#pool.getMessageById(row.envelope?.msg_id);
+        if (msg?.historical_read_only || msg?.external_untrusted) continue;
         const payload = msg?.payload;
         if (payload?.op !== CATLINK_OP_TRANSFER_DELETE) continue;
         const meta = payload.meta ?? {};
@@ -1882,6 +1883,10 @@ export class CatLinkPeerSync {
         this.#mediaStore.addActiveTempPath(normTmpCbin);
         try {
           await fs.mkdir(this.#mediaStore.bundleWorkDir, { recursive: true });
+          const useCbinV2 = Number(data.cbin_version) === 2 || data.format === "cbin-v2" || this.#pool.isTenantMode;
+          const bundleNamespace =
+            (typeof data.namespace === "string" && data.namespace.trim() ? data.namespace.trim() : null) ||
+            (this.#pool.isTenantMode ? "tenant" : null);
           const dlRes = await this.#pool.downloadBundle({
             bundleId: data.bundle_id,
             outFilePath: tmpCbinPath,
@@ -1889,18 +1894,38 @@ export class CatLinkPeerSync {
             expectedSha256: data.bundle_sha256 || data.sha256 || null,
             totalBytes: Number(data.total_bytes) || null,
             releaseAfterDownload: false,
+            namespace: bundleNamespace,
           });
-          const key32 = this.#pool.deriveEntityKey(this.#ownerSyncEntity);
           const wantPlainSha = expectedSha || (typeof data.plain_sha256 === "string" ? data.plain_sha256.toLowerCase() : "");
-          const decRes = await decryptCbinV1ToFile({
-            inputPath: tmpCbinPath,
-            outputPath: tmpPlainPath,
-            key32,
-            bundleId: data.bundle_id,
-            expectedPlainSha256: wantPlainSha,
-            maxPlainBytes: this.#mediaStore.maxUploadBytes,
-          });
-          this.#pool.releaseBundle({ bundleId: data.bundle_id, nodeId: dlRes.nodeId });
+          let decRes;
+          if (useCbinV2) {
+            const rawKeyHex =
+              typeof data.file_key_hex === "string" && /^[a-f0-9]{64}$/i.test(data.file_key_hex.trim())
+                ? data.file_key_hex.trim().toLowerCase()
+                : "";
+            if (!rawKeyHex) {
+              throw createRelayError("IMPORT_BUNDLE_INVALID", "Peer CBIN-V2 bundle missing valid file_key_hex");
+            }
+            decRes = await decryptCbinV2ToFile({
+              inputPath: tmpCbinPath,
+              outputPath: tmpPlainPath,
+              fileKeyHex: rawKeyHex,
+              bundleId: data.bundle_id,
+              expectedPlainSha256: wantPlainSha,
+              maxPlainBytes: this.#mediaStore.maxUploadBytes,
+            });
+          } else {
+            const key32 = this.#pool.deriveEntityKey(this.#ownerSyncEntity);
+            decRes = await decryptCbinV1ToFile({
+              inputPath: tmpCbinPath,
+              outputPath: tmpPlainPath,
+              key32,
+              bundleId: data.bundle_id,
+              expectedPlainSha256: wantPlainSha,
+              maxPlainBytes: this.#mediaStore.maxUploadBytes,
+            });
+          }
+          this.#pool.releaseBundle({ bundleId: data.bundle_id, nodeId: dlRes.nodeId, namespace: bundleNamespace });
           if (targetScope === "transfer" && this.#pool.isTransferFileTombstoned(fileId)) {
             await fs.unlink(tmpPlainPath).catch(() => {});
             return null;

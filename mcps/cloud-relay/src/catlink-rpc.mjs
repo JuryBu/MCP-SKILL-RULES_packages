@@ -70,7 +70,13 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
   ) {
     return 413;
   }
-  if (code === "ORIGINAL_EVICTED" || code === "ADB_SESSION_EXPIRED") {
+  if (
+    code === "ORIGINAL_EVICTED" ||
+    code === "ADB_SESSION_EXPIRED" ||
+    code === "PASS_EXPIRED" ||
+    code === "PASS_REVOKED" ||
+    code === "GRANT_EXPIRED"
+  ) {
     return 410;
   }
   if (
@@ -114,7 +120,9 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "SESSION_CLOSED" ||
     code === "ADB_SESSION_ALREADY_DECIDED" ||
     code === "ADB_SESSION_REVOKED" ||
-    code === "EPOCH_CONFLICT"
+    code === "EPOCH_CONFLICT" ||
+    code === "DOMAIN_ALREADY_INITIALIZED" ||
+    code === "PASS_EXHAUSTED"
   ) {
     return 409;
   }
@@ -133,7 +141,24 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "FORBIDDEN" ||
     code === "DIRECT_ADD_DISABLED" ||
     code === "CARD_VERSION_REVOKED" ||
-    code === "CARD_ALREADY_USED"
+    code === "CARD_ALREADY_USED" ||
+    code === "ADMIN_SIGNATURE_REQUIRED" ||
+    code === "DELEGATION_REVOKED" ||
+    code === "DELEGATION_PERMISSION_DENIED" ||
+    code === "TENANT_KICKED" ||
+    code === "TENANT_PASS_PREDATES_KICK" ||
+    code === "PASS_BOUND_UID_MISMATCH" ||
+    code === "OWNER_MODE_CANNOT_JOIN_AS_TENANT" ||
+    code === "DEVICE_ENROLL_REQUIRED" ||
+    code === "RECOVERY_SIG_REQUIRED" ||
+    code === "INVALID_RECOVERY_SIG" ||
+    code === "RECOVERY_SIG_INVALID" ||
+    code === "ACCOUNT_REVOKED" ||
+    code === "DEVICE_REVOKED" ||
+    code === "ACCOUNT_KEY_MISMATCH" ||
+    code === "DEVICE_KEY_MISMATCH" ||
+    code === "DEVICE_CERT_VERIFICATION_FAILED" ||
+    code === "TENANT_GRANT_INVALID"
   ) {
     return 403;
   }
@@ -144,7 +169,12 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "NO_ACTIVE_CLOUD_NODES" ||
     code === "NO_ACTIVE_V2_CLOUD_NODES" ||
     code === "SOCIAL_SERVICE_UNAVAILABLE" ||
+    code === "DOMAIN_SERVICE_UNAVAILABLE" ||
     code === "SOCIAL_V2_UNSUPPORTED" ||
+    code === "DOMAIN_V3_UNSUPPORTED" ||
+    code === "DOMAIN_NOT_INITIALIZED" ||
+    code === "DOMAIN_INIT_INCOMPLETE_NODES" ||
+    code === "DOMAIN_CAS_AUTHORITY_UNAVAILABLE" ||
     code === "ADMISSION_AUTHORITY_UNAVAILABLE" ||
     code === "SOURCE_MACHINE_OFFLINE" ||
     code === "APOLLO_NOT_INSTALLED" ||
@@ -242,7 +272,13 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "TOO_MANY_ATTACHMENTS" ||
     code === "STICKER_TOO_LARGE" ||
     code === "SOCIAL_PAYLOAD_TOO_LARGE" ||
-    code === "DEVICE_ID_REQUIRED"
+    code === "DEVICE_ID_REQUIRED" ||
+    code === "UNSUPPORTED_A1_FLAGS" ||
+    code === "A1_INVALID" ||
+    code === "DOMAIN_FIELD_INVALID" ||
+    code === "TENANT_BUNDLE_MUST_BE_CBIN_V2" ||
+    code === "INVALID_PERMISSION_MASK" ||
+    code === "PAIRING_QR_INVALID"
   ) {
     return 400;
   }
@@ -457,7 +493,8 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/social/identity" ||
       pathname === "/api/v1/social/friends" ||
       pathname === "/api/v1/social/devices" ||
-      pathname === "/api/v1/social/quota"
+      pathname === "/api/v1/social/quota" ||
+      pathname === "/api/v1/array/status"
     ) {
       return true;
     }
@@ -504,7 +541,8 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/social/identity/card" ||
       pathname === "/api/v1/social/friends/add" ||
       pathname === "/api/v1/social/messages/recall" ||
-      pathname === "/api/v1/social/rekey"
+      pathname === "/api/v1/social/rekey" ||
+      pathname === "/api/v1/array/pass/inspect"
     ) {
       return true;
     }
@@ -614,6 +652,9 @@ export class CatLinkRpcResponder {
 
   async #handleInboundRecord(record) {
     if (!this.#started || !record || typeof record !== "object") return;
+    // Security invariant (Plan_v11 §2.7): revoked-device historical envelopes & external sealed webhooks
+    // are strictly read-only/untrusted and MUST NEVER trigger RPC dispatch or control synchronization!
+    if (record.historical_read_only || record.external_untrusted) return;
     const payload = record.payload;
     if (!payload || typeof payload !== "object") return;
 

@@ -11,6 +11,12 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_rustls::server::TlsStream;
 
+use crate::domain_crypto::parse_jcs_lite_strict;
+use crate::domain_protocol::{
+    is_valid_tenant_private_entity, DomainContextSummary, DomainControlReq, TenantBundleMeta,
+    FRAME_DOMAIN_CONTROL, FRAME_DOMAIN_RESULT,
+};
+use crate::domain_service::TenantConnHandle;
 use crate::protocol::{
     decode_hybrid_payload, encode_hybrid_frame, encode_json_frame, now_ms, read_frame_with_limit,
     AdminControl, AdminResult, BundleChunkHeader, BundleComplete, BundleDownloadReq,
@@ -36,6 +42,7 @@ use crate::social_protocol::{
 };
 use crate::social_service::{SendBoundedOutcome, SocialService};
 use crate::social_storage::{SocialBundleReleaseOutcome, SocialStoreEnvelopeOutcome};
+use crate::tenant_storage::{TenantBundleReleaseOutcome, TenantStoreEnvelopeOutcome};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -52,9 +59,11 @@ struct V2Session {
     social_conn_id: u64,
     uid: String,
     device_id: String,
+    device_ed25519_pk: String,
     social_peer_id: String,
     social_platform: String,
     is_owner_dual: bool,
+    is_tenant_v3: bool,
     owner_ctx: Option<SessionContext>,
     tx: mpsc::Sender<Vec<u8>>,
     queued_bytes: Arc<AtomicUsize>,
@@ -148,6 +157,25 @@ pub async fn handle_v2_session(
     let node_state = manifest.node_state(state.cluster.node_id());
     let limits = state.social.limits();
 
+    let domain_initialized = state.domain.is_domain_initialized();
+    let (domain_id_opt, domain_root_pk_opt, domain_epoch_opt) = if domain_initialized {
+        state.domain.current_domain_hello_fields()
+    } else {
+        (None, None, None)
+    };
+    let mut caps = vec![
+        "social_v2".to_string(),
+        "owner_dual_v2".to_string(),
+        "rooms_v2_reserved".to_string(),
+        "quota_ledger_v2".to_string(),
+        "sub_hot_update".to_string(),
+    ];
+    if domain_initialized {
+        caps.push("logical_array_v3".to_string());
+    } else {
+        caps.push("domain_init_ready_v3".to_string());
+    }
+
     let hello = ServerHelloV2 {
         protocol: PROTOCOL_VERSION_V2.to_string(),
         node_id: state.cluster.node_id().to_string(),
@@ -157,14 +185,12 @@ pub async fn handle_v2_session(
         epoch: manifest.epoch,
         server_time_ms: now_ms(),
         challenge: challenge.clone(),
-        capabilities: vec![
-            "social_v2".to_string(),
-            "owner_dual_v2".to_string(),
-            "rooms_v2_reserved".to_string(),
-            "quota_ledger_v2".to_string(),
-            "sub_hot_update".to_string(),
-        ],
+        capabilities: caps,
         limits: limits.clone(),
+        node_ed25519_pk: Some(state.domain.node_ed25519_pk_hex().to_string()),
+        domain_id: domain_id_opt,
+        domain_root_pk: domain_root_pk_opt,
+        domain_epoch: domain_epoch_opt,
     };
     let Ok(hello_frame) = encode_json_frame(FRAME_SERVER_HELLO, &hello) else {
         let _ = timeout(SHUTDOWN_TIMEOUT, stream.shutdown()).await;
@@ -183,54 +209,189 @@ pub async fn handle_v2_session(
     }
 
     // Strict 16 KiB pre-auth frame cap (prevents pre-auth 16 MiB OOM amplification)
-    let auth: ClientAuthV2 =
+    let (auth, raw_auth_val): (ClientAuthV2, serde_json::Value) =
         match timeout(AUTH_TIMEOUT, read_frame_with_limit(&mut stream, PRE_AUTH_MAX_FRAME_BYTES)).await {
-            Ok(Ok(Some((FRAME_CLIENT_AUTH, payload)))) => match serde_json::from_slice(&payload) {
-                Ok(a) => a,
-                Err(_) => {
-                    send_v1_shutdown_error(&mut stream, "BAD_FRAME", "invalid CLIENT_AUTH v2").await;
-                    return;
+            Ok(Ok(Some((FRAME_CLIENT_AUTH, payload)))) => {
+                let raw_val: serde_json::Value = match serde_json::from_slice(&payload) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        send_v1_shutdown_error(&mut stream, "BAD_FRAME", "invalid CLIENT_AUTH v2").await;
+                        return;
+                    }
+                };
+                if raw_val.get("auth_mode").and_then(|v| v.as_str()) == Some("tenant_ed25519_v3") {
+                    let Ok(s) = std::str::from_utf8(&payload) else {
+                        send_v1_shutdown_error(&mut stream, "BAD_FRAME", "non-UTF8 CLIENT_AUTH v3").await;
+                        return;
+                    };
+                    if let Err(e) = parse_jcs_lite_strict(s) {
+                        send_v1_shutdown_error(&mut stream, "BAD_FRAME", &format!("non-strict CLIENT_AUTH v3: {e}")).await;
+                        return;
+                    }
                 }
-            },
+                match serde_json::from_value(raw_val.clone()) {
+                    Ok(a) => (a, raw_val),
+                    Err(_) => {
+                        send_v1_shutdown_error(&mut stream, "BAD_FRAME", "invalid CLIENT_AUTH v2").await;
+                        return;
+                    }
+                }
+            }
             _ => {
                 let _ = timeout(SHUTDOWN_TIMEOUT, stream.shutdown()).await;
                 return;
             }
         };
 
-    let authed = match state.social.authenticate_v2(&challenge, &auth).await {
-        Ok(ok) => ok,
-        Err((code, msg)) => {
-            send_v1_shutdown_error(&mut stream, &code, &msg).await;
-            return;
+    let (
+        authed_is_owner_dual,
+        authed_is_tenant_v3,
+        authed_uid,
+        authed_device_id,
+        authed_device_pk,
+        authed_owner_peer_id,
+        authed_owner_machine_id,
+        authed_owner_role,
+        authed_social_peer_id,
+        authed_social_platform,
+        authed_account_cert,
+        authed_authorized_entities,
+        authed_authorized_rooms,
+        authed_user_record,
+        authed_quota_usage,
+        authed_domain_ctx,
+        authed_tenant_scope,
+        authed_tenant_allow_remote,
+        authed_admin_role,
+        authed_admin_perms,
+    ) = if auth.auth_mode == "tenant_ed25519_v3" {
+        let raw_grant_val = raw_auth_val.get("tenant_grant_cert");
+        match state.domain.authenticate_tenant_v3(&challenge, &auth, raw_grant_val).await {
+            Ok(ok) => {
+                let dctx = Some(DomainContextSummary {
+                    domain_topology: ok.domain_topology_raw,
+                    tenant_grant_cert: Some(ok.grant_cert),
+                    admin_role: ok.admin_role.clone(),
+                    admin_permissions: ok.admin_permissions.clone(),
+                    quota_usage: ok.quota_usage.clone(),
+                });
+                let q_rec = state
+                    .social
+                    .storage
+                    .get_quota_usage(&ok.uid)
+                    .unwrap_or_default();
+                (
+                    false,
+                    true,
+                    ok.uid,
+                    ok.device_id,
+                    ok.device_ed25519_pk,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    ok.social_peer_id,
+                    ok.social_platform,
+                    ok.account_cert,
+                    ok.authorized_entities,
+                    ok.authorized_rooms,
+                    ok.user_record,
+                    q_rec,
+                    dctx,
+                    ok.tenant_record.scope,
+                    ok.tenant_record.allow_remote_relay,
+                    ok.admin_role,
+                    ok.admin_permissions,
+                )
+            }
+            Err((code, msg)) => {
+                send_v1_shutdown_error(&mut stream, &code, &msg).await;
+                return;
+            }
+        }
+    } else {
+        match state.social.authenticate_v2(&challenge, &auth).await {
+            Ok(ok) => {
+                if !ok.is_owner_dual {
+                    if let Err((code, msg)) = state.domain.check_user_allowed_in_domain(&ok.uid) {
+                        send_v1_shutdown_error(&mut stream, &code, &msg).await;
+                        return;
+                    }
+                }
+                let dctx = state.domain.build_domain_context_for_owner_or_guest(
+                    &ok.uid,
+                    ok.is_owner_dual,
+                    &auth.device_cert.device_ed25519_pk,
+                    auth.operator_delegation_cert.as_ref(),
+                );
+                let (arole, aperms) = dctx
+                    .as_ref()
+                    .map(|c| (c.admin_role.clone(), c.admin_permissions.clone()))
+                    .unwrap_or_else(|| ("none".to_string(), Vec::new()));
+                (
+                    ok.is_owner_dual,
+                    false,
+                    ok.uid,
+                    ok.device_id,
+                    auth.device_cert.device_ed25519_pk.clone(),
+                    ok.owner_peer_id,
+                    ok.owner_machine_id,
+                    ok.owner_role,
+                    ok.social_peer_id,
+                    ok.social_platform,
+                    ok.account_cert,
+                    ok.authorized_entities,
+                    ok.authorized_rooms,
+                    ok.user_record,
+                    ok.quota_usage,
+                    dctx,
+                    "chat_only".to_string(),
+                    false,
+                    arole,
+                    aperms,
+                )
+            }
+            Err((code, msg)) => {
+                send_v1_shutdown_error(&mut stream, &code, &msg).await;
+                return;
+            }
         }
     };
     drop(social_pre_auth_permit);
     drop(global_pre_auth_permit);
 
-    // Build initial social subscriptions
+    // Build initial social & tenant private subscriptions
     let mut social_subs: BTreeSet<String> = BTreeSet::new();
-    social_subs.insert(normalize_user_mailbox(&authed.uid));
-    if auth.auto_subscribe_authorized || !authed.is_owner_dual {
-        for ent in &authed.authorized_entities {
+    let mut tenant_subs: BTreeSet<String> = BTreeSet::new();
+    social_subs.insert(normalize_user_mailbox(&authed_uid));
+    if auth.auto_subscribe_authorized || !authed_is_owner_dual {
+        for ent in &authed_authorized_entities {
             social_subs.insert(ent.clone());
         }
     }
     for ent in &auth.subscribed_entities {
-        if is_social_entity(ent)
-            && state
+        if is_social_entity(ent) {
+            if state
                 .social
-                .can_read_social_entity(&authed.uid, ent)
+                .can_read_social_entity(&authed_uid, ent)
                 .unwrap_or(false)
+            {
+                social_subs.insert(ent.clone());
+            }
+        } else if authed_is_tenant_v3
+            && authed_tenant_scope == "full_tenant"
+            && is_valid_tenant_private_entity(ent)
         {
-            social_subs.insert(ent.clone());
+            tenant_subs.insert(ent.clone());
         }
+    }
+    if authed_is_tenant_v3 && authed_tenant_scope == "full_tenant" && tenant_subs.is_empty() {
+        tenant_subs.insert("P_owner".to_string());
     }
 
     let queued_bytes = Arc::new(AtomicUsize::new(0));
     let (kick_tx, mut kick_rx) = oneshot::channel::<()>();
 
-    let (tx, mut out_rx, owner_ctx) = if authed.is_owner_dual {
+    let (tx, mut out_rx, owner_ctx) = if authed_is_owner_dual {
         // OwnerDual: single TLS connection serves BOTH owner cluster & social namespace
         let owner_subs: Vec<String> = auth
             .subscribed_entities
@@ -239,7 +400,7 @@ pub async fn handle_v2_session(
             .cloned()
             .collect();
         for ent in &owner_subs {
-            if authed.owner_role != "cloud_peer" {
+            if authed_owner_role != "cloud_peer" {
                 let tok = auth.access_tokens.get(ent).map(|s| s.as_str());
                 if !state.cluster.check_entity_pin(ent, tok).await {
                     send_v1_shutdown_error(&mut stream, "ACCESS_PIN_REQUIRED", "owner entity pin required").await;
@@ -250,17 +411,17 @@ pub async fn handle_v2_session(
         let (owner_conn_id, tx, rx) = state
             .cluster
             .register_peer(
-                authed.owner_peer_id.clone(),
-                authed.owner_machine_id.clone(),
-                authed.owner_role.clone(),
+                authed_owner_peer_id.clone(),
+                authed_owner_machine_id.clone(),
+                authed_owner_role.clone(),
                 owner_subs,
             )
             .await;
         let ctx = SessionContext {
             conn_id: owner_conn_id,
-            peer_id: authed.owner_peer_id.clone(),
-            machine_id: authed.owner_machine_id.clone(),
-            role: authed.owner_role.clone(),
+            peer_id: authed_owner_peer_id.clone(),
+            machine_id: authed_owner_machine_id.clone(),
+            role: authed_owner_role.clone(),
             access_tokens: auth.access_tokens.clone(),
             tx: tx.clone(),
         };
@@ -273,10 +434,10 @@ pub async fn handle_v2_session(
     let social_conn_id = match state
         .social
         .register_social_conn(
-            authed.uid.clone(),
-            authed.device_id.clone(),
-            authed.social_peer_id.clone(),
-            authed.is_owner_dual,
+            authed_uid.clone(),
+            authed_device_id.clone(),
+            authed_social_peer_id.clone(),
+            authed_is_owner_dual,
             social_subs.clone(),
             tx.clone(),
             Arc::clone(&queued_bytes),
@@ -294,18 +455,54 @@ pub async fn handle_v2_session(
         }
     };
 
-    let global_outbound_bytes = if authed.is_owner_dual {
+    let (session_admin_delegation_id, session_admin_delegation_exp_sec) =
+        if !authed_is_owner_dual && authed_admin_role != "none" {
+            (
+                auth.operator_delegation_cert
+                    .as_ref()
+                    .map(|c| c.delegation_id.clone()),
+                auth.operator_delegation_cert.as_ref().map(|c| c.exp_sec),
+            )
+        } else {
+            (None, None)
+        };
+
+    state
+        .domain
+        .register_tenant_conn(TenantConnHandle {
+            conn_id: social_conn_id,
+            uid: authed_uid.clone(),
+            device_id: authed_device_id.clone(),
+            peer_id: authed_social_peer_id.clone(),
+            is_owner_dual: authed_is_owner_dual,
+            is_tenant_v3: authed_is_tenant_v3,
+            scope: authed_tenant_scope,
+            allow_remote_relay: authed_tenant_allow_remote,
+            subscribed_tenant_entities: tenant_subs,
+            tx: tx.clone(),
+            queued_bytes: Arc::clone(&queued_bytes),
+            admin_role: authed_admin_role,
+            admin_permissions: authed_admin_perms,
+            admin_delegation_id: session_admin_delegation_id,
+            admin_delegation_exp_sec: session_admin_delegation_exp_sec,
+            device_ed25519_pk: authed_device_pk.clone(),
+        })
+        .await;
+
+    let global_outbound_bytes = if authed_is_owner_dual {
         None
     } else {
         Some(Arc::clone(&state.social.social_outbound_bytes))
     };
     let session = Arc::new(V2Session {
         social_conn_id,
-        uid: authed.uid.clone(),
-        device_id: authed.device_id.clone(),
-        social_peer_id: authed.social_peer_id.clone(),
-        social_platform: authed.social_platform.clone(),
-        is_owner_dual: authed.is_owner_dual,
+        uid: authed_uid.clone(),
+        device_id: authed_device_id.clone(),
+        device_ed25519_pk: authed_device_pk,
+        social_peer_id: authed_social_peer_id.clone(),
+        social_platform: authed_social_platform.clone(),
+        is_owner_dual: authed_is_owner_dual,
+        is_tenant_v3: authed_is_tenant_v3,
         owner_ctx,
         tx,
         queued_bytes: Arc::clone(&queued_bytes),
@@ -389,16 +586,17 @@ pub async fn handle_v2_session(
                 manifest: manifest_opt,
                 public_topology: pub_topo_opt,
                 social_context: SocialContextSummary {
-                    uid: authed.uid.clone(),
-                    device_id: authed.device_id.clone(),
-                    role: authed.user_record.role.clone(),
-                    account_cert: authed.account_cert,
-                    authorized_entities: authed.authorized_entities,
-                    authorized_rooms: authed.authorized_rooms,
-                    quota_policy: authed.user_record.quota_policy,
-                    quota_usage: authed.quota_usage,
+                    uid: authed_uid.clone(),
+                    device_id: authed_device_id.clone(),
+                    role: authed_user_record.role.clone(),
+                    account_cert: authed_account_cert,
+                    authorized_entities: authed_authorized_entities,
+                    authorized_rooms: authed_authorized_rooms,
+                    quota_policy: authed_user_record.quota_policy,
+                    quota_usage: authed_quota_usage,
                 },
                 limits,
+                domain_context: authed_domain_ctx,
             },
         )
         .await;
@@ -407,6 +605,12 @@ pub async fn handle_v2_session(
         state
             .cluster
             .broadcast_presence(&octx.peer_id, &octx.machine_id, true)
+            .await;
+    }
+    if session.is_tenant_v3 {
+        state
+            .domain
+            .broadcast_tenant_presence(&session.uid, &session.social_peer_id, &session.social_platform, true)
             .await;
     }
     state
@@ -439,12 +643,24 @@ pub async fn handle_v2_session(
         }
     }
 
+    state.domain.unregister_tenant_conn(session.social_conn_id).await;
     state.social.unregister_social_conn(session.social_conn_id).await;
     if let Some(ref octx) = session.owner_ctx {
         let _ = state.cluster.unregister_peer(octx.conn_id).await;
         state
             .cluster
             .broadcast_presence(&octx.peer_id, &octx.machine_id, false)
+            .await;
+    }
+    if session.is_tenant_v3 {
+        state
+            .domain
+            .broadcast_tenant_presence(
+                &session.uid,
+                &session.social_peer_id,
+                &session.social_platform,
+                false,
+            )
             .await;
     }
     state
@@ -486,6 +702,32 @@ async fn dispatch_v2_frame(
             let node_state = state.cluster.current_state().await;
             let free_bytes = if session.is_owner_dual {
                 state.storage.stats().map(|s| s.free_bytes).unwrap_or(0)
+            } else if session.is_tenant_v3 {
+                let tu = state
+                    .domain
+                    .storage
+                    .get_tenant_quota_usage(&session.uid)
+                    .unwrap_or_default();
+                let t_limit = state
+                    .domain
+                    .storage
+                    .get_tenant(&session.uid)
+                    .ok()
+                    .flatten()
+                    .map(|t| t.quota_bytes)
+                    .unwrap_or_else(|| state.domain.storage.get_default_tenant_quota_bytes());
+                let t_rem = t_limit.saturating_sub(tu.total_bytes);
+                let pool_used = state
+                    .domain
+                    .storage
+                    .get_guest_pool_used_bytes()
+                    .unwrap_or(0);
+                let pool_rem = state
+                    .domain
+                    .storage
+                    .get_guest_pool_quota_bytes()
+                    .saturating_sub(pool_used);
+                t_rem.min(pool_rem)
             } else {
                 let u = state.social.storage.get_quota_usage(&session.uid).unwrap_or_default();
                 let limit = state.social.get_user_quota_limit(&session.uid);
@@ -505,6 +747,38 @@ async fn dispatch_v2_frame(
                 .await;
         }
 
+        FRAME_DOMAIN_CONTROL => {
+            let Ok(raw_str) = std::str::from_utf8(&payload) else {
+                session.send_error(None, "BAD_FRAME", "non-UTF8 DOMAIN_CONTROL").await;
+                return;
+            };
+            let strict_val = match parse_jcs_lite_strict(raw_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    session
+                        .send_error(None, "BAD_FRAME", format!("invalid strict DOMAIN_CONTROL JSON: {e}"))
+                        .await;
+                    return;
+                }
+            };
+            let Ok(req) = serde_json::from_value::<DomainControlReq>(strict_val) else {
+                session.send_error(None, "BAD_FRAME", "invalid DOMAIN_CONTROL").await;
+                return;
+            };
+            let res = state
+                .domain
+                .handle_domain_control(
+                    session.social_conn_id,
+                    &session.uid,
+                    &session.device_id,
+                    &session.device_ed25519_pk,
+                    session.is_owner_dual,
+                    req,
+                )
+                .await;
+            let _ = session.send_json(FRAME_DOMAIN_RESULT, &res).await;
+        }
+
         FRAME_SOCIAL_CONTROL => {
             let Ok(req) = serde_json::from_slice::<SocialControlReq>(&payload) else {
                 session.send_error(None, "BAD_FRAME", "invalid SOCIAL_CONTROL").await;
@@ -522,11 +796,42 @@ async fn dispatch_v2_frame(
                 session.send_error(None, "BAD_FRAME", "invalid SUBSCRIPTIONS_UPDATE").await;
                 return;
             };
-            let ack = state
-                .social
-                .update_subscriptions(session.social_conn_id, &session.uid, req)
-                .await;
-            let _ = session.send_json(FRAME_SUBSCRIPTIONS_ACK, &ack).await;
+            if session.is_tenant_v3 {
+                let (soc_add, ten_add): (Vec<String>, Vec<String>) =
+                    req.add.into_iter().partition(|e| is_social_entity(e));
+                let (soc_rem, ten_rem): (Vec<String>, Vec<String>) =
+                    req.remove.into_iter().partition(|e| is_social_entity(e));
+                let mut ack = state
+                    .social
+                    .update_subscriptions(
+                        session.social_conn_id,
+                        &session.uid,
+                        SubscriptionsUpdateReq {
+                            req_id: req.req_id,
+                            add: soc_add,
+                            remove: soc_rem,
+                        },
+                    )
+                    .await;
+                let (ten_subs, ten_rej) = state
+                    .domain
+                    .update_tenant_subscriptions(
+                        session.social_conn_id,
+                        &session.uid,
+                        &ten_add,
+                        &ten_rem,
+                    )
+                    .await;
+                ack.subscribed_entities.extend(ten_subs);
+                ack.rejected.extend(ten_rej);
+                let _ = session.send_json(FRAME_SUBSCRIPTIONS_ACK, &ack).await;
+            } else {
+                let ack = state
+                    .social
+                    .update_subscriptions(session.social_conn_id, &session.uid, req)
+                    .await;
+                let _ = session.send_json(FRAME_SUBSCRIPTIONS_ACK, &ack).await;
+            }
         }
 
         FRAME_RELAY_ENVELOPE => {
@@ -538,6 +843,8 @@ async fn dispatch_v2_frame(
                 handle_social_envelope(state, session, env, payload.len()).await;
             } else if let Some(ref octx) = session.owner_ctx {
                 dispatch_owner_frame_from_dual(state, octx, frame_type, payload).await;
+            } else if session.is_tenant_v3 {
+                handle_tenant_envelope(state, session, env, payload.len()).await;
             } else {
                 let _ = session
                     .send_json(
@@ -590,6 +897,40 @@ async fn dispatch_v2_frame(
                 }
             } else if let Some(ref octx) = session.owner_ctx {
                 dispatch_owner_frame_from_dual(state, octx, frame_type, payload).await;
+            } else if session.is_tenant_v3 {
+                if !state.domain.is_conn_full_tenant(session.social_conn_id, &session.uid).await
+                    || !is_valid_tenant_private_entity(&st.target_entity)
+                {
+                    session.send_error(None, "NAMESPACE_FORBIDDEN", "tenant state track forbidden").await;
+                    return;
+                }
+                let Some(tenant_rec) = state.domain.storage.get_tenant(&session.uid).ok().flatten() else {
+                    session.send_error(None, "TENANT_KICKED", "tenant record missing").await;
+                    return;
+                };
+                if tenant_rec.status != "active" {
+                    session.send_error(None, "TENANT_KICKED", "tenant is not active").await;
+                    return;
+                }
+                if !(1..=5).contains(&st.stage) || st.msg_id.is_empty() {
+                    session.send_error(None, "INVALID_STATE", "invalid state track").await;
+                    return;
+                }
+                st.reporter_peer = session.social_peer_id.clone();
+                match state
+                    .domain
+                    .storage
+                    .upsert_tenant_state_track(&session.uid, tenant_rec.quota_bytes, &st)
+                {
+                    Ok(true) => {
+                        state
+                            .domain
+                            .fanout_tenant_state_update(&session.uid, &st, Some(session.social_conn_id))
+                            .await;
+                    }
+                    Ok(false) => {}
+                    Err(e) => session.send_error(None, "STATE_REJECTED", e).await,
+                }
             } else {
                 session.send_error(None, "NAMESPACE_FORBIDDEN", "forbidden").await;
             }
@@ -601,26 +942,44 @@ async fn dispatch_v2_frame(
                 return;
             };
             let any_social = req.entities.iter().any(|e| is_social_entity(e));
-            let any_owner = req.entities.iter().any(|e| !is_social_entity(e));
+            let any_non_social = req.entities.iter().any(|e| !is_social_entity(e));
             let explicit_social_ns = req.namespace.as_deref() == Some("social");
             let explicit_owner_ns = req.namespace.as_deref() == Some("owner");
-            if (any_social && any_owner)
-                || (explicit_social_ns && any_owner)
-                || (explicit_owner_ns && any_social)
+            let explicit_tenant_ns = req.namespace.as_deref() == Some("tenant");
+            if (any_social && any_non_social)
+                || (explicit_social_ns && any_non_social)
+                || ((explicit_owner_ns || explicit_tenant_ns) && any_social)
             {
                 session
                     .send_error(
                         Some(req.req_id),
                         "MIXED_NAMESPACE_FORBIDDEN",
-                        "owner and social RANGE_SYNC_REQ must be sent separately",
+                        "owner, tenant, and social RANGE_SYNC_REQ must be sent separately",
                     )
                     .await;
                 return;
             }
+            if !session.is_owner_dual && explicit_owner_ns {
+                session
+                    .send_error(Some(req.req_id), "NAMESPACE_FORBIDDEN", "cannot range-sync owner entities")
+                    .await;
+                return;
+            }
+            if !session.is_tenant_v3 && explicit_tenant_ns {
+                session
+                    .send_error(Some(req.req_id), "NAMESPACE_FORBIDDEN", "tenant namespace requires tenant_ed25519_v3")
+                    .await;
+                return;
+            }
+            let route_tenant = session.is_tenant_v3 && (explicit_tenant_ns || any_non_social);
+            if route_tenant {
+                handle_tenant_range_sync(state, session, req).await;
+                return;
+            }
             let route_social = if !session.is_owner_dual {
-                if any_owner || explicit_owner_ns {
+                if any_non_social {
                     session
-                        .send_error(Some(req.req_id), "NAMESPACE_FORBIDDEN", "cannot range-sync owner entities")
+                        .send_error(Some(req.req_id), "NAMESPACE_FORBIDDEN", "cannot range-sync non-social entities")
                         .await;
                     return;
                 }
@@ -630,6 +989,19 @@ async fn dispatch_v2_frame(
                 any_social || explicit_social_ns
             };
             if route_social {
+                let _rs_permit = if session.is_owner_dual {
+                    None
+                } else {
+                    match state.domain.range_sync_sem.clone().try_acquire_owned() {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            session
+                                .send_error(Some(req.req_id), "RATE_LIMITED", "global guest range_sync concurrency busy")
+                                .await;
+                            return;
+                        }
+                    }
+                };
                 handle_social_range_sync(state, session, req).await;
             } else if let Some(ref octx) = session.owner_ctx {
                 dispatch_owner_frame_from_dual(state, octx, frame_type, payload).await;
@@ -645,6 +1017,8 @@ async fn dispatch_v2_frame(
                 handle_social_bundle_init(state, session, init).await;
             } else if let Some(ref octx) = session.owner_ctx {
                 dispatch_owner_frame_from_dual(state, octx, frame_type, payload).await;
+            } else if session.is_tenant_v3 {
+                handle_tenant_bundle_init(state, session, init).await;
             } else {
                 let _ = session
                     .send_json(
@@ -669,7 +1043,40 @@ async fn dispatch_v2_frame(
             }
             match decode_hybrid_payload::<BundleChunkHeader>(&payload) {
                 Ok((hdr, chunk_bytes)) => {
-                    let route_social = if !session.is_owner_dual {
+                    if !session.is_tenant_v3 && hdr.namespace.as_deref() == Some("tenant") {
+                        session.send_error(None, "NAMESPACE_FORBIDDEN", "tenant bundle namespace requires tenant_ed25519_v3").await;
+                        return;
+                    }
+                    let route_tenant = session.is_tenant_v3
+                        && (hdr.namespace.as_deref() == Some("tenant")
+                            || (hdr.namespace.as_deref() != Some("social")
+                                && state
+                                    .domain
+                                    .storage
+                                    .has_tenant_bundle(&session.uid, &hdr.bundle_id)
+                                    .unwrap_or(false)));
+                    if route_tenant {
+                        if !state.domain.is_conn_full_tenant(session.social_conn_id, &session.uid).await {
+                            session.send_error(None, "NAMESPACE_FORBIDDEN", "chat_only tenant cannot upload private bundles").await;
+                            return;
+                        }
+                        let ts = Arc::clone(&state.domain.storage);
+                        let tuid = session.uid.clone();
+                        let bid = hdr.bundle_id.clone();
+                        let upeer = session.social_peer_id.clone();
+                        let off = hdr.offset;
+                        let bytes_owned = chunk_bytes.to_vec();
+                        let res = tokio::task::spawn_blocking(move || {
+                            ts.write_tenant_bundle_chunk(&tuid, &bid, &upeer, off, &bytes_owned)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("join error: {e}")));
+                        if let Err(e) = res {
+                            session.send_error(None, "BUNDLE_CHUNK_ERROR", e).await;
+                        }
+                        return;
+                    }
+                    let route_social = if !session.is_owner_dual || hdr.namespace.as_deref() == Some("social") {
                         true
                     } else if state.storage.get_bundle_meta(&hdr.bundle_id).ok().flatten().is_some() {
                         false
@@ -710,7 +1117,79 @@ async fn dispatch_v2_frame(
                 session.send_error(None, "BAD_FRAME", "invalid BUNDLE_COMPLETE").await;
                 return;
             };
-            let route_social = if !session.is_owner_dual {
+            if !session.is_tenant_v3 && req.namespace.as_deref() == Some("tenant") {
+                session.send_error(Some(req.req_id), "NAMESPACE_FORBIDDEN", "tenant bundle namespace requires tenant_ed25519_v3").await;
+                return;
+            }
+            let route_tenant = session.is_tenant_v3
+                && (req.namespace.as_deref() == Some("tenant")
+                    || (req.namespace.as_deref() != Some("social")
+                        && state
+                            .domain
+                            .storage
+                            .has_tenant_bundle(&session.uid, &req.bundle_id)
+                            .unwrap_or(false)));
+            if route_tenant {
+                if !state.domain.is_conn_full_tenant(session.social_conn_id, &session.uid).await {
+                    session.send_error(Some(req.req_id), "NAMESPACE_FORBIDDEN", "chat_only tenant cannot finalize private bundles").await;
+                    return;
+                }
+                let ts = Arc::clone(&state.domain.storage);
+                let tuid = session.uid.clone();
+                let bid = req.bundle_id.clone();
+                let upeer = session.social_peer_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    ts.finalize_tenant_bundle_upload(&tuid, &bid, &upeer)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("join error: {e}")));
+                match res {
+                    Ok(meta) => {
+                        let _ = session
+                            .send_json(
+                                FRAME_BUNDLE_COMPLETE,
+                                &BundleComplete {
+                                    req_id: req.req_id,
+                                    bundle_id: meta.bundle_id,
+                                    status: Some("STORED".to_string()),
+                                    bundle_sha256: Some(meta.bundle_sha256),
+                                    total_bytes: Some(meta.total_bytes),
+                                    namespace: Some("tenant".to_string()),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                    }
+                    Err(msg) => {
+                        let code = if msg.starts_with("TENANT_BUNDLE_MUST_BE_CBIN_V2") {
+                            "TENANT_BUNDLE_MUST_BE_CBIN_V2"
+                        } else if msg.starts_with("BUNDLE_HASH_MISMATCH") {
+                            "BUNDLE_HASH_MISMATCH"
+                        } else if msg.starts_with("BUNDLE_SIZE_MISMATCH") {
+                            "BUNDLE_SIZE_MISMATCH"
+                        } else if msg.starts_with("FORBIDDEN") {
+                            "FORBIDDEN_NOT_UPLOADER"
+                        } else {
+                            "BUNDLE_FINALIZE_FAILED"
+                        };
+                        let _ = session
+                            .send_json(
+                                FRAME_BUNDLE_COMPLETE,
+                                &BundleComplete {
+                                    req_id: req.req_id,
+                                    bundle_id: req.bundle_id,
+                                    status: Some("ERROR".to_string()),
+                                    error_code: Some(code.to_string()),
+                                    error_message: Some(msg),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                    }
+                }
+                return;
+            }
+            let route_social = if !session.is_owner_dual || req.namespace.as_deref() == Some("social") {
                 true
             } else if state.storage.get_bundle_meta(&req.bundle_id).ok().flatten().is_some() {
                 false
@@ -782,7 +1261,27 @@ async fn dispatch_v2_frame(
                 session.send_error(None, "BAD_FRAME", "invalid BUNDLE_DOWNLOAD_REQ").await;
                 return;
             };
-            let route_social = if !session.is_owner_dual {
+            if !session.is_tenant_v3 && req.namespace.as_deref() == Some("tenant") {
+                session.send_error(Some(req.req_id), "NAMESPACE_FORBIDDEN", "tenant bundle namespace requires tenant_ed25519_v3").await;
+                return;
+            }
+            let route_tenant = session.is_tenant_v3
+                && (req.namespace.as_deref() == Some("tenant")
+                    || (req.namespace.as_deref() != Some("social")
+                        && state
+                            .domain
+                            .storage
+                            .has_tenant_bundle(&session.uid, &req.bundle_id)
+                            .unwrap_or(false)));
+            if route_tenant {
+                if !state.domain.is_conn_full_tenant(session.social_conn_id, &session.uid).await {
+                    session.send_error(Some(req.req_id), "NAMESPACE_FORBIDDEN", "chat_only tenant cannot download private bundles").await;
+                    return;
+                }
+                handle_tenant_bundle_download(state, session, active_dl_flag, req).await;
+                return;
+            }
+            let route_social = if !session.is_owner_dual || req.namespace.as_deref() == Some("social") {
                 true
             } else if state.storage.get_bundle_meta(&req.bundle_id).ok().flatten().is_some() {
                 false
@@ -813,7 +1312,65 @@ async fn dispatch_v2_frame(
                 session.send_error(None, "BAD_FRAME", "invalid BUNDLE_RELEASE_ACK").await;
                 return;
             };
-            let route_social = if !session.is_owner_dual {
+            if !session.is_tenant_v3 && ack.namespace.as_deref() == Some("tenant") {
+                session.send_error(ack.req_id, "NAMESPACE_FORBIDDEN", "tenant bundle namespace requires tenant_ed25519_v3").await;
+                return;
+            }
+            let route_tenant = session.is_tenant_v3
+                && (ack.namespace.as_deref() == Some("tenant")
+                    || (ack.namespace.as_deref() != Some("social")
+                        && state
+                            .domain
+                            .storage
+                            .has_tenant_bundle(&session.uid, &ack.bundle_id)
+                            .unwrap_or(false)));
+            if route_tenant {
+                if !state.domain.is_conn_full_tenant(session.social_conn_id, &session.uid).await {
+                    session.send_error(ack.req_id, "NAMESPACE_FORBIDDEN", "chat_only tenant cannot release private bundles").await;
+                    return;
+                }
+                let now = now_ms();
+                let active_devs: Vec<String> = state
+                    .social
+                    .storage
+                    .list_user_devices(&session.uid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|d| !d.revoked && now.saturating_sub(d.last_seen_ms) <= crate::social_protocol::SOCIAL_ACTIVE_DEVICE_WINDOW_MS)
+                    .map(|d| d.device_id)
+                    .collect();
+                match state.domain.storage.ack_tenant_bundle_release(
+                    &session.uid,
+                    &ack.bundle_id,
+                    &session.device_id,
+                    &active_devs,
+                ) {
+                    Ok(outcome) => {
+                        if let Some(req_id) = ack.req_id {
+                            let status = match outcome {
+                                TenantBundleReleaseOutcome::Released => "RELEASED",
+                                TenantBundleReleaseOutcome::Acked { .. } => "ACKED",
+                                TenantBundleReleaseOutcome::NotFound => "NOT_FOUND",
+                            };
+                            let _ = session
+                                .send_json(
+                                    FRAME_BUNDLE_COMPLETE,
+                                    &BundleComplete {
+                                        req_id,
+                                        bundle_id: ack.bundle_id,
+                                        status: Some(status.to_string()),
+                                        namespace: Some("tenant".to_string()),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                    Err(e) => session.send_error(ack.req_id, "BUNDLE_RELEASE_ERROR", e).await,
+                }
+                return;
+            }
+            let route_social = if !session.is_owner_dual || ack.namespace.as_deref() == Some("social") {
                 true
             } else if state.storage.get_bundle_meta(&ack.bundle_id).ok().flatten().is_some() {
                 false
@@ -974,9 +1531,10 @@ async fn handle_social_envelope(
         return;
     }
 
-    // Validate optional embedded sender_device_cert matches authenticated session
+    // Validate optional embedded sender_device_cert matches authenticated session (including device_ed25519_pk!)
     if let Some(ref cert) = env.sender_device_cert {
         if !random_or_verify_device_cert_match(cert, &session.uid, &session.device_id)
+            || !cert.device_ed25519_pk.eq_ignore_ascii_case(&session.device_ed25519_pk)
             || !verify_device_cert(cert)
         {
             send_env_reject(
@@ -1456,6 +2014,636 @@ async fn handle_social_bundle_download(
                     if !sess.is_owner_dual {
                         sess.social.kick_conn_id(sess.social_conn_id).await;
                     }
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let n = match file.read(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    sess.send_error(Some(req.req_id), "BUNDLE_IO_ERROR", format!("{e}")).await;
+                    break;
+                }
+            };
+            if n == 0 {
+                let hdr = BundleDownloadResHeader {
+                    req_id: req.req_id,
+                    bundle_id: req.bundle_id,
+                    offset,
+                    total_bytes: total,
+                    eof: true,
+                };
+                if let Ok(frame) = encode_hybrid_frame(FRAME_BUNDLE_DOWNLOAD_RES, &hdr, &[]) {
+                    let _ = sess.send_raw(frame).await;
+                }
+                break;
+            }
+            let next_offset = offset + n as u64;
+            let eof = next_offset >= total;
+            let hdr = BundleDownloadResHeader {
+                req_id: req.req_id.clone(),
+                bundle_id: req.bundle_id.clone(),
+                offset,
+                total_bytes: total,
+                eof,
+            };
+            if let Ok(frame) = encode_hybrid_frame(FRAME_BUNDLE_DOWNLOAD_RES, &hdr, &buf[..n]) {
+                if !sess.send_raw(frame).await {
+                    break;
+                }
+            }
+            offset = next_offset;
+            if eof {
+                break;
+            }
+        }
+    });
+}
+
+async fn handle_tenant_envelope(
+    state: &Arc<ServerState>,
+    session: &Arc<V2Session>,
+    mut env: RelayEnvelope,
+    raw_len: usize,
+) {
+    let node_id = state.cluster.node_id().to_string();
+    let req_id = env.req_id.clone();
+    let msg_id = env.msg_id.clone();
+    let dedupe_key = env.dedupe_key.clone();
+
+    if !state.domain.is_conn_full_tenant(session.social_conn_id, &session.uid).await {
+        send_env_reject(
+            session,
+            req_id,
+            msg_id,
+            dedupe_key,
+            node_id,
+            "NAMESPACE_FORBIDDEN",
+            "chat_only tenant cannot write to private workspace entities",
+        )
+        .await;
+        return;
+    }
+    if !is_valid_tenant_private_entity(&env.target_entity) {
+        send_env_reject(
+            session,
+            req_id,
+            msg_id,
+            dedupe_key,
+            node_id,
+            "DOMAIN_FIELD_INVALID",
+            "invalid tenant private entity name",
+        )
+        .await;
+        return;
+    }
+    if raw_len > SOCIAL_MAX_ENVELOPE_BYTES {
+        send_env_reject(
+            session,
+            req_id,
+            msg_id,
+            dedupe_key,
+            node_id,
+            "ENVELOPE_TOO_LARGE",
+            "tenant envelope exceeds 256 KiB",
+        )
+        .await;
+        return;
+    }
+    let Some(tenant_rec) = state.domain.storage.get_tenant(&session.uid).ok().flatten() else {
+        send_env_reject(session, req_id, msg_id, dedupe_key, node_id, "TENANT_KICKED", "tenant record missing").await;
+        return;
+    };
+    if tenant_rec.status != "active" {
+        send_env_reject(session, req_id, msg_id, dedupe_key, node_id, "TENANT_KICKED", "tenant is not active").await;
+        return;
+    }
+    if env.msg_id.trim().is_empty()
+        || env.msg_id.contains('\0')
+        || env.msg_id.contains('|')
+        || env.dedupe_key.contains('\0')
+        || env.dedupe_key.contains('|')
+        || env.origin_kind.contains('\0')
+        || env.origin_kind.contains('|')
+        || env.compression.contains('\0')
+        || env.compression.contains('|')
+        || env.nonce_hex.len() != 24
+        || env.ciphertext_b64.is_empty()
+        || env.plain_sha256.len() != 64
+    {
+        send_env_reject(session, req_id, msg_id, dedupe_key, node_id, "INVALID_ENVELOPE", "malformed envelope").await;
+        return;
+    }
+
+    // Tenant private envelopes MUST use zero-knowledge v3_tenant_aead + inline sender_device_cert + 128-hex sender_sig_hex
+    let sig_valid_fmt = env
+        .sender_sig_hex
+        .as_deref()
+        .map(|s| s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or(false);
+    let salt_valid_fmt = env
+        .msg_salt_hex
+        .as_deref()
+        .map(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or(false);
+    if env.enc_scheme.as_deref() != Some("v3_tenant_aead") || !sig_valid_fmt || !salt_valid_fmt {
+        send_env_reject(
+            session,
+            req_id,
+            msg_id,
+            dedupe_key,
+            node_id,
+            "INVALID_ENVELOPE_CRYPTO_META",
+            "tenant private envelopes must use enc_scheme='v3_tenant_aead', 32-hex msg_salt_hex, and 128-hex sender_sig_hex",
+        )
+        .await;
+        return;
+    }
+    let Some(ref cert) = env.sender_device_cert else {
+        send_env_reject(
+            session,
+            req_id,
+            msg_id,
+            dedupe_key,
+            node_id,
+            "INVALID_SENDER_DEVICE_CERT",
+            "v3_tenant_aead requires inline sender_device_cert",
+        )
+        .await;
+        return;
+    };
+    if !random_or_verify_device_cert_match(cert, &session.uid, &session.device_id)
+        || !cert.device_ed25519_pk.eq_ignore_ascii_case(&session.device_ed25519_pk)
+        || !verify_device_cert(cert)
+    {
+        send_env_reject(
+            session,
+            req_id,
+            msg_id,
+            dedupe_key,
+            node_id,
+            "INVALID_SENDER_DEVICE_CERT",
+            "sender_device_cert mismatch or invalid signature",
+        )
+        .await;
+        return;
+    }
+
+    let node_state = state.cluster.current_state().await;
+    if node_state.rejects_new_writes() {
+        send_env_reject(session, req_id, msg_id, dedupe_key, node_id, "NODE_DRAINING", "node is draining").await;
+        return;
+    }
+
+    // Bind sender strictly to authenticated tenant uid:device_id
+    env.from_uid = Some(session.uid.clone());
+    env.from_peer = session.social_peer_id.clone();
+    env.drain_handoff = false;
+
+    let quota_limit = tenant_rec.quota_bytes;
+    let ts = Arc::clone(&state.domain.storage);
+    let uid_owned = session.uid.clone();
+    let now = now_ms();
+    let store_res = tokio::task::spawn_blocking(move || {
+        ts.store_tenant_envelope(env, &uid_owned, quota_limit, now)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("join error: {e}")));
+
+    match store_res {
+        Ok(TenantStoreEnvelopeOutcome::Stored(stored)) => {
+            let seq = stored.node_seq;
+            let _ = session
+                .send_json(
+                    FRAME_ENVELOPE_ACK,
+                    &EnvelopeAck {
+                        req_id,
+                        msg_id: stored.msg_id.clone(),
+                        dedupe_key,
+                        status: "CLOUD_STORED".to_string(),
+                        node_id,
+                        node_seq: Some(seq),
+                        stored_at_ms: now_ms(),
+                        error_code: None,
+                        error_message: None,
+                    },
+                )
+                .await;
+            state
+                .domain
+                .fanout_tenant_envelope(&session.uid, &stored, Some(session.social_conn_id))
+                .await;
+        }
+        Ok(TenantStoreEnvelopeOutcome::Duplicate {
+            msg_id: existing,
+            node_seq,
+        }) => {
+            let _ = session
+                .send_json(
+                    FRAME_ENVELOPE_ACK,
+                    &EnvelopeAck {
+                        req_id,
+                        msg_id: existing,
+                        dedupe_key,
+                        status: "DUPLICATE".to_string(),
+                        node_id,
+                        node_seq: Some(node_seq),
+                        stored_at_ms: now_ms(),
+                        error_code: None,
+                        error_message: None,
+                    },
+                )
+                .await;
+        }
+        Ok(TenantStoreEnvelopeOutcome::Tombstoned) => {
+            send_env_reject(session, req_id, msg_id, dedupe_key, node_id, "TOMBSTONED", "message tombstoned").await;
+        }
+        Ok(TenantStoreEnvelopeOutcome::Expired) => {
+            send_env_reject(session, req_id, msg_id, dedupe_key, node_id, "EXPIRED", "envelope past retention ttl").await;
+        }
+        Ok(TenantStoreEnvelopeOutcome::InvalidTimestamp) => {
+            send_env_reject(session, req_id, msg_id, dedupe_key, node_id, "INVALID_TIMESTAMP", "created_at_ms too far in future").await;
+        }
+        Ok(TenantStoreEnvelopeOutcome::QuotaExceeded { used, limit }) => {
+            send_env_reject(
+                session,
+                req_id,
+                msg_id,
+                dedupe_key,
+                node_id,
+                "QUOTA_EXCEEDED",
+                &format!("tenant quota exceeded ({used}/{limit} bytes)"),
+            )
+            .await;
+        }
+        Ok(TenantStoreEnvelopeOutcome::GuestPoolQuotaExceeded { used, limit }) => {
+            send_env_reject(
+                session,
+                req_id,
+                msg_id,
+                dedupe_key,
+                node_id,
+                "QUOTA_EXCEEDED",
+                &format!("guest pool quota exceeded ({used}/{limit} bytes)"),
+            )
+            .await;
+        }
+        Err(e) => {
+            send_env_reject(session, req_id, msg_id, dedupe_key, node_id, "STORAGE_ERROR", &e).await;
+        }
+    }
+}
+
+async fn handle_tenant_range_sync(
+    state: &Arc<ServerState>,
+    session: &Arc<V2Session>,
+    req: RangeSyncReq,
+) {
+    if !state.domain.is_conn_full_tenant(session.social_conn_id, &session.uid).await {
+        session
+            .send_error(Some(req.req_id), "NAMESPACE_FORBIDDEN", "chat_only tenant cannot range-sync private workspace")
+            .await;
+        return;
+    }
+    let Some(tenant_rec) = state.domain.storage.get_tenant(&session.uid).ok().flatten() else {
+        session
+            .send_error(Some(req.req_id), "TENANT_KICKED", "tenant record missing")
+            .await;
+        return;
+    };
+    if tenant_rec.status != "active" {
+        session
+            .send_error(Some(req.req_id), "TENANT_KICKED", "tenant is not active")
+            .await;
+        return;
+    }
+    if req.entities.len() > 64 {
+        session
+            .send_error(Some(req.req_id), "DOMAIN_FIELD_INVALID", "range_sync entities exceeds 64 cap")
+            .await;
+        return;
+    }
+    if !state
+        .social
+        .check_range_sync_rate_limit(session.social_conn_id)
+        .await
+    {
+        session
+            .send_error(Some(req.req_id), "RATE_LIMITED", "range_sync rate limit exceeded")
+            .await;
+        return;
+    }
+    let Ok(_rs_permit) = state.domain.range_sync_sem.clone().try_acquire_owned() else {
+        session
+            .send_error(Some(req.req_id), "RATE_LIMITED", "global guest range_sync concurrency busy")
+            .await;
+        return;
+    };
+
+    let mut dedup = BTreeSet::new();
+    for e in &req.entities {
+        if is_valid_tenant_private_entity(e) {
+            dedup.insert(e.clone());
+        }
+    }
+    if req.entities.is_empty() && req.phase == "summary" {
+        for sub in state
+            .domain
+            .get_tenant_subscribed_entities(session.social_conn_id, &session.uid)
+            .await
+        {
+            dedup.insert(sub);
+        }
+        if dedup.is_empty() {
+            dedup.insert("P_owner".to_string());
+        }
+    }
+    let requested: Vec<String> = dedup.into_iter().collect();
+
+    let ts = Arc::clone(&state.domain.storage);
+    let uid_owned = session.uid.clone();
+    match req.phase.as_str() {
+        "summary" => {
+            let req_id_err = req.req_id.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let now = now_ms();
+                for tomb in req.tombstones.iter().take(64) {
+                    if tomb.kind == "message" || tomb.kind == "msg" {
+                        for ent in &requested {
+                            let _ = ts.recall_tenant_message(&uid_owned, ent, &tomb.target_id, now);
+                        }
+                    }
+                }
+                ts.reconcile_tenant_summary(&uid_owned, &req, &requested, now)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("join error: {e}")));
+            match res {
+                Ok(r) => {
+                    let _ = session.send_json(FRAME_RANGE_SYNC_RES, &r).await;
+                }
+                Err(e) => session.send_error(Some(req_id_err), "RANGE_SYNC_ERROR", e).await,
+            }
+        }
+        "fetch" => {
+            let req_id_err = req.req_id.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                ts.fetch_tenant_items(&uid_owned, &req, &requested)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("join error: {e}")));
+            match res {
+                Ok(r) => {
+                    let _ = session.send_json(FRAME_RANGE_SYNC_RES, &r).await;
+                }
+                Err(e) => session.send_error(Some(req_id_err), "RANGE_SYNC_ERROR", e).await,
+            }
+        }
+        other => {
+            session
+                .send_error(Some(req.req_id), "INVALID_RANGE_PHASE", format!("unsupported phase '{other}'"))
+                .await;
+        }
+    }
+}
+
+async fn handle_tenant_bundle_init(
+    state: &Arc<ServerState>,
+    session: &Arc<V2Session>,
+    init: BundleUploadInit,
+) {
+    if !state.domain.is_conn_full_tenant(session.social_conn_id, &session.uid).await
+        || !is_valid_tenant_private_entity(&init.target_entity)
+    {
+        let _ = session
+            .send_json(
+                FRAME_BUNDLE_COMPLETE,
+                &BundleComplete {
+                    req_id: init.req_id,
+                    bundle_id: init.bundle_id,
+                    status: Some("ERROR".to_string()),
+                    error_code: Some("NAMESPACE_FORBIDDEN".to_string()),
+                    error_message: Some("tenant bundle upload forbidden".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        return;
+    }
+    let node_state = state.cluster.current_state().await;
+    if node_state.rejects_new_writes() {
+        let _ = session
+            .send_json(
+                FRAME_BUNDLE_COMPLETE,
+                &BundleComplete {
+                    req_id: init.req_id,
+                    bundle_id: init.bundle_id,
+                    status: Some("ERROR".to_string()),
+                    error_code: Some("NODE_DRAINING".to_string()),
+                    error_message: Some("node is draining".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        return;
+    }
+    let ttl_sec = if init.ttl_sec == 0 {
+        SOCIAL_DEFAULT_BUNDLE_TTL_SEC
+    } else {
+        init.ttl_sec.min(14 * 86_400)
+    };
+    let meta = TenantBundleMeta {
+        tenant_uid: session.uid.clone(),
+        target_entity: init.target_entity,
+        bundle_id: init.bundle_id.clone(),
+        bundle_sha256: init.bundle_sha256.trim().to_ascii_lowercase(),
+        total_bytes: init.total_bytes,
+        written_bytes: 0,
+        uploader_peer: session.social_peer_id.clone(),
+        acked_devices: vec![session.device_id.clone()],
+        created_at_ms: now_ms(),
+        ttl_sec,
+        completed: false,
+    };
+    let Some(tenant_rec) = state.domain.storage.get_tenant(&session.uid).ok().flatten() else {
+        let _ = session
+            .send_json(
+                FRAME_BUNDLE_COMPLETE,
+                &BundleComplete {
+                    req_id: init.req_id,
+                    bundle_id: init.bundle_id,
+                    status: Some("ERROR".to_string()),
+                    error_code: Some("TENANT_KICKED".to_string()),
+                    error_message: Some("tenant record missing".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        return;
+    };
+    if tenant_rec.status != "active" {
+        let _ = session
+            .send_json(
+                FRAME_BUNDLE_COMPLETE,
+                &BundleComplete {
+                    req_id: init.req_id,
+                    bundle_id: init.bundle_id,
+                    status: Some("ERROR".to_string()),
+                    error_code: Some("TENANT_KICKED".to_string()),
+                    error_message: Some("tenant is not active".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        return;
+    }
+    let quota_limit = tenant_rec.quota_bytes;
+    let ts = Arc::clone(&state.domain.storage);
+    let init_res = tokio::task::spawn_blocking(move || ts.init_tenant_bundle_upload(meta, quota_limit))
+        .await
+        .unwrap_or_else(|e| Err(format!("join error: {e}")));
+    match init_res {
+        Ok(true) => {
+            let _ = session
+                .send_json(
+                    FRAME_BUNDLE_COMPLETE,
+                    &BundleComplete {
+                        req_id: init.req_id,
+                        bundle_id: init.bundle_id,
+                        status: Some("ALREADY_EXISTS".to_string()),
+                        namespace: Some("tenant".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+        Ok(false) => {
+            let _ = session
+                .send_json(
+                    FRAME_BUNDLE_COMPLETE,
+                    &BundleComplete {
+                        req_id: init.req_id,
+                        bundle_id: init.bundle_id,
+                        status: Some("READY_TO_STREAM".to_string()),
+                        namespace: Some("tenant".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+        Err(e) => {
+            let code = if e.starts_with("QUOTA_EXCEEDED") {
+                "QUOTA_EXCEEDED"
+            } else if e.starts_with("BUNDLE_TOO_LARGE") {
+                "BUNDLE_TOO_LARGE"
+            } else if e.starts_with("BUNDLE_CONFLICT") {
+                "BUNDLE_CONFLICT"
+            } else {
+                "BUNDLE_INIT_FAILED"
+            };
+            let _ = session
+                .send_json(
+                    FRAME_BUNDLE_COMPLETE,
+                    &BundleComplete {
+                        req_id: init.req_id,
+                        bundle_id: init.bundle_id,
+                        status: Some("ERROR".to_string()),
+                        error_code: Some(code.to_string()),
+                        error_message: Some(e),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+    }
+}
+
+async fn handle_tenant_bundle_download(
+    state: &Arc<ServerState>,
+    session: &Arc<V2Session>,
+    active_dl_flag: &Arc<std::sync::atomic::AtomicBool>,
+    req: BundleDownloadReq,
+) {
+    let (meta, bin_path) = match state
+        .domain
+        .storage
+        .get_tenant_completed_bundle(&session.uid, &req.bundle_id)
+    {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            session
+                .send_error(Some(req.req_id), "BUNDLE_NOT_FOUND", "tenant bundle not found")
+                .await;
+            return;
+        }
+        Err(e) => {
+            session.send_error(Some(req.req_id), "STORAGE_ERROR", e).await;
+            return;
+        }
+    };
+    if req.offset > meta.total_bytes {
+        session
+            .send_error(Some(req.req_id), "INVALID_OFFSET", "offset exceeds bundle size")
+            .await;
+        return;
+    }
+    if active_dl_flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        session
+            .send_error(Some(req.req_id), "DOWNLOAD_BUSY", "only 1 concurrent bundle download per connection")
+            .await;
+        return;
+    }
+    let dl_guard = ActiveDlGuard(Arc::clone(active_dl_flag));
+    let dl_permit = match state.social.download_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            drop(dl_guard);
+            session
+                .send_error(Some(req.req_id), "SERVER_DOWNLOAD_BUSY", "server guest download concurrency busy")
+                .await;
+            return;
+        }
+    };
+
+    let sess = Arc::clone(session);
+    tokio::spawn(async move {
+        let _guard = dl_guard;
+        let _permit = dl_permit;
+        let mut file = match File::open(&bin_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                sess.send_error(Some(req.req_id), "BUNDLE_IO_ERROR", format!("{e}")).await;
+                return;
+            }
+        };
+        if req.offset > 0 && file.seek(SeekFrom::Start(req.offset)).await.is_err() {
+            sess.send_error(Some(req.req_id), "BUNDLE_IO_ERROR", "seek failed").await;
+            return;
+        }
+        let mut offset = req.offset;
+        let total = meta.total_bytes;
+        if offset == total {
+            let hdr = BundleDownloadResHeader {
+                req_id: req.req_id,
+                bundle_id: req.bundle_id,
+                offset,
+                total_bytes: total,
+                eof: true,
+            };
+            if let Ok(frame) = encode_hybrid_frame(FRAME_BUNDLE_DOWNLOAD_RES, &hdr, &[]) {
+                let _ = sess.send_raw(frame).await;
+            }
+            return;
+        }
+        let mut buf = vec![0u8; BUNDLE_CHUNK_BYTES];
+        loop {
+            let wait_start = std::time::Instant::now();
+            while sess.queued_bytes.load(Ordering::Relaxed) > 256 * 1024 {
+                if sess.tx.is_closed() || wait_start.elapsed() > Duration::from_secs(30) {
+                    sess.social.kick_conn_id(sess.social_conn_id).await;
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

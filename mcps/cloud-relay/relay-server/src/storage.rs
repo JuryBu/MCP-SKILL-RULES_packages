@@ -1530,6 +1530,7 @@ mod tests {
             msg_salt_hex: None,
             sender_device_cert: None,
             sender_sig_hex: None,
+            eph_x25519_pk: None,
         }
     }
 
