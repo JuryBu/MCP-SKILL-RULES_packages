@@ -1,0 +1,666 @@
+/**
+ * SuperSwarm MCP Runner 可控系统 Chrome 多槽位浏览器池管理模块。
+ * 职责：
+ * 1. 按槽位隔离 UserDataDir 与固定 CDP 端口（19230..19249），严禁混用其他浏览器工具目录或禁止端口；
+ * 2. 始终以非无头模式启动可控系统 Chrome，便于人工补登与随时经 CDP 附着巡检；
+ * 3. 统一维护槽位生命周期（就绪/忙碌/重验暂停/风控暂停/冷却）、闲置非保活浏览器回收与有序关停；
+ * 4. 严格区分远程上报脱敏快照与本机回环管理状态，杜绝 profileDir 等本机私密信息外泄。
+ */
+
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import {
+  DEFAULTS,
+  PORT_RANGES,
+  PROVIDERS,
+  SLOT_STATES,
+} from '../constants.mjs';
+
+const FORBIDDEN_PROFILE_MARKER = 'web-fetcher-profiles';
+
+const ALLOWED_PAUSE_STATES = new Set([
+  SLOT_STATES.REAUTH_PAUSED,
+  SLOT_STATES.CHALLENGE_PAUSED,
+  SLOT_STATES.COOLDOWN,
+]);
+
+/**
+ * 构造系统 Chrome 启动参数（纯函数，便于单测校验）。
+ * 严禁加入 --headless，保证可控桌面窗口与人工补登友好。
+ */
+export function buildChromeLaunchArgs({
+  profileDir,
+  cdpPort,
+  proxyUrl = null,
+  startUrl = null,
+  forManualLogin = false,
+  allowCustomPorts = false,
+} = {}) {
+  const normalizedProfileDir = String(profileDir ?? '').trim();
+  if (!normalizedProfileDir) {
+    throw new Error('缺少有效的浏览器配置目录 profileDir');
+  }
+  if (normalizedProfileDir.toLowerCase().includes(FORBIDDEN_PROFILE_MARKER)) {
+    throw new Error(`禁止复用隔离范围外的浏览器配置目录：${normalizedProfileDir}`);
+  }
+
+  const port = Number(cdpPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`CDP 端口号非法：${cdpPort}`);
+  }
+  if (PORT_RANGES.FORBIDDEN_PORTS.includes(port)) {
+    throw new Error(`CDP 端口 ${port} 命中系统禁止避让端口表`);
+  }
+  if (!allowCustomPorts && (port < PORT_RANGES.CDP_MIN || port > PORT_RANGES.CDP_MAX)) {
+    throw new Error(`CDP 端口 ${port} 超出契约允许区间 [${PORT_RANGES.CDP_MIN}, ${PORT_RANGES.CDP_MAX}]`);
+  }
+
+  const args = [
+    `--user-data-dir=${normalizedProfileDir}`,
+    `--remote-debugging-port=${port}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-networking',
+    '--disable-popup-blocking',
+  ];
+
+  const trimmedProxy = proxyUrl ? String(proxyUrl).trim() : '';
+  if (trimmedProxy) {
+    args.push(`--proxy-server=${trimmedProxy}`);
+  }
+
+  // 人工补登模式保留完整桌面交互窗口，不附加任何静默或无头标志
+  void forManualLogin;
+
+  const trimmedStartUrl = startUrl ? String(startUrl).trim() : '';
+  args.push(trimmedStartUrl || 'about:blank');
+
+  return args;
+}
+
+function delay(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+  });
+}
+
+export class ChromePool {
+  constructor({ config, jobLauncher, eventLogger = null, fetchImpl = fetch } = {}) {
+    if (!config || typeof config !== 'object') {
+      throw new Error('初始化 ChromePool 必须提供有效配置对象 config');
+    }
+    this.config = config;
+    this.jobLauncher = jobLauncher;
+    this.eventLogger = eventLogger;
+    this.fetchImpl = fetchImpl;
+    this.slots = new Map();
+    this._launching = new Map();
+
+    const configuredSlots = Array.isArray(config.slots) ? config.slots : [];
+    for (const slot of configuredSlots) {
+      this.slots.set(slot.slotId, {
+        slotId: slot.slotId,
+        provider: slot.provider || PROVIDERS.GEMINI_WEB,
+        cdpPort: slot.cdpPort,
+        profileDir: slot.profileDir,
+        keepWarm: Boolean(slot.keepWarm),
+        proxyUrl: slot.proxyUrl ?? config.proxyUrl ?? null,
+        state: slot.initialState || SLOT_STATES.READY,
+        activeTaskId: null,
+        lastActiveAt: 0,
+        handle: null,
+        ownedProcess: false,
+        browserRunning: false,
+        pauseReason: null,
+        pausedAt: null,
+        cooldownUntil: null,
+        manualLoginActive: false,
+        readonlyRefCount: 0,
+      });
+    }
+  }
+
+  _emitEvent(eventName, payload) {
+    if (!this.eventLogger) return;
+    try {
+      if (typeof this.eventLogger.emit === 'function') {
+        this.eventLogger.emit(eventName, payload);
+      }
+    } catch {
+      // 审计日志写入异常不得中断浏览器池主控流程
+    }
+  }
+
+  _requireSlot(slotId) {
+    const slot = this.slots.get(slotId);
+    if (!slot) {
+      const err = new Error(`未知槽位标识：${slotId}`);
+      err.code = 'SLOT_NOT_FOUND';
+      err.statusCode = 404;
+      throw err;
+    }
+    return slot;
+  }
+
+  /**
+   * 探测指定本机回环 CDP 端口是否已就绪并返回 /json/version JSON。
+   */
+  async probeCdpVersion(cdpPort, timeoutMs = 1200) {
+    const port = Number(cdpPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return null;
+    }
+
+    const controller = new AbortController();
+    const effectiveTimeout = Math.max(50, Number(timeoutMs) || 1200);
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, effectiveTimeout);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+
+    try {
+      const response = await this.fetchImpl(`http://127.0.0.1:${port}/json/version`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (!response || !response.ok) {
+        return null;
+      }
+      const data = await response.json();
+      if (!data || typeof data !== 'object') {
+        return null;
+      }
+      return data;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  _refreshCooldowns(nowMs = Date.now()) {
+    for (const slot of this.slots.values()) {
+      if (
+        slot.state === SLOT_STATES.COOLDOWN &&
+        slot.cooldownUntil !== null &&
+        Number.isFinite(slot.cooldownUntil) &&
+        nowMs >= slot.cooldownUntil
+      ) {
+        slot.state = slot.activeTaskId ? SLOT_STATES.BUSY : SLOT_STATES.READY;
+        slot.cooldownUntil = null;
+        slot.pauseReason = null;
+        slot.pausedAt = null;
+        this._emitEvent('slot_cooldown_expired', { slot_id: slot.slotId, state: slot.state });
+      }
+    }
+  }
+
+  acquireReadonly(slotId) {
+    const slot = this._requireSlot(slotId);
+    slot.readonlyRefCount += 1;
+    slot.lastActiveAt = Date.now();
+  }
+
+  releaseReadonly(slotId) {
+    const slot = this.slots.get(slotId);
+    if (!slot) return;
+    slot.readonlyRefCount = Math.max(0, slot.readonlyRefCount - 1);
+    slot.lastActiveAt = Date.now();
+  }
+
+  /**
+   * 轮询本机 CDP 端口直至获取到 webSocketDebuggerUrl；若托管进程提前退出或报错立即快速失败。
+   */
+  async waitForCdp(cdpPort, maxWaitMs = 20000, handle = null) {
+    const budgetMs = Math.max(100, Number(maxWaitMs) || 20000);
+    const deadline = Date.now() + budgetMs;
+
+    while (Date.now() <= deadline) {
+      if (handle && typeof handle.getSpawnError === 'function') {
+        const spawnErr = handle.getSpawnError();
+        if (spawnErr) {
+          throw new Error(`系统 Chrome 启动失败：${spawnErr.message}`);
+        }
+      }
+      if (handle && typeof handle.isAlive === 'function' && !handle.isAlive()) {
+        // 进程可能因快速拉起单实例转交已有进程而退出，最后探测一次 CDP 再判定失败
+        const probeOnce = await this.probeCdpVersion(cdpPort, 600);
+        if (probeOnce && typeof probeOnce.webSocketDebuggerUrl === 'string' && probeOnce.webSocketDebuggerUrl.trim()) {
+          return probeOnce.webSocketDebuggerUrl.trim();
+        }
+        throw new Error(`系统 Chrome 进程在 CDP 端口 ${cdpPort} 就绪前提前退出`);
+      }
+      const remaining = Math.max(100, deadline - Date.now());
+      const version = await this.probeCdpVersion(cdpPort, Math.min(1200, remaining));
+      if (version && typeof version.webSocketDebuggerUrl === 'string' && version.webSocketDebuggerUrl.trim()) {
+        return version.webSocketDebuggerUrl.trim();
+      }
+      const sleepMs = Math.min(200, Math.max(0, deadline - Date.now()));
+      if (sleepMs <= 0) {
+        break;
+      }
+      await delay(sleepMs);
+    }
+
+    throw new Error(`等待槽位 CDP 端口 ${cdpPort} 就绪超时（>${budgetMs}ms）`);
+  }
+
+  /**
+   * 确保指定槽位的系统 Chrome 在线可用；若已有实例运行则直接复用，避免撞 Profile 锁。
+   */
+  async ensureSlotBrowser(slotId, { forManualLogin = false, startUrl = null, detached = false } = {}) {
+    const slot = this._requireSlot(slotId);
+
+    if (this._launching.has(slotId)) {
+      return this._launching.get(slotId);
+    }
+
+    const launchPromise = this._ensureSlotBrowserInternal(slot, { forManualLogin, startUrl, detached });
+    this._launching.set(slotId, launchPromise);
+    try {
+      return await launchPromise;
+    } finally {
+      if (this._launching.get(slotId) === launchPromise) {
+        this._launching.delete(slotId);
+      }
+    }
+  }
+
+  async _openUrlInExistingCdp(cdpPort, url) {
+    if (!url || url === 'about:blank') return;
+    try {
+      await this.fetchImpl(`http://127.0.0.1:${cdpPort}/json/new?${encodeURIComponent(url)}`, {
+        method: 'PUT',
+      });
+    } catch {
+      // 忽略旧版 CDP 不支持 PUT /json/new 时的非致命异常
+    }
+  }
+
+  async _ensureSlotBrowserInternal(slot, { forManualLogin = false, startUrl = null, detached = false } = {}) {
+    fs.mkdirSync(slot.profileDir, { recursive: true });
+
+    const existing = await this.probeCdpVersion(slot.cdpPort);
+    if (existing && typeof existing.webSocketDebuggerUrl === 'string' && existing.webSocketDebuggerUrl.trim()) {
+      slot.browserRunning = true;
+      slot.lastActiveAt = Date.now();
+      if (forManualLogin) {
+        slot.manualLoginActive = true;
+        if (startUrl) {
+          await this._openUrlInExistingCdp(slot.cdpPort, startUrl);
+        }
+      }
+      return {
+        slotId: slot.slotId,
+        cdpPort: slot.cdpPort,
+        wsEndpoint: existing.webSocketDebuggerUrl.trim(),
+        reused: true,
+      };
+    }
+
+    if (!this.config.chromePath || !String(this.config.chromePath).trim()) {
+      throw new Error('未配置可用的系统 Chrome 可执行文件路径 chromePath');
+    }
+
+    const args = buildChromeLaunchArgs({
+      profileDir: slot.profileDir,
+      cdpPort: slot.cdpPort,
+      proxyUrl: slot.proxyUrl,
+      startUrl,
+      forManualLogin,
+      allowCustomPorts: Boolean(this.config.allowCustomPorts),
+    });
+
+    // 短命 CLI 人工登录命令须独立 detached 启动，避免退出 CLI 时经 Job Object 误杀登录窗口
+    if (detached) {
+      let detachedSpawnError = null;
+      const child = spawn(this.config.chromePath, args, {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.once('error', (err) => {
+        detachedSpawnError = err;
+      });
+      child.unref();
+      slot.ownedProcess = false;
+      slot.browserRunning = true;
+      slot.manualLoginActive = Boolean(forManualLogin);
+      slot.lastActiveAt = Date.now();
+      const wsEndpoint = await this.waitForCdp(slot.cdpPort, 20000, {
+        getSpawnError: () => detachedSpawnError,
+        isAlive: () => !detachedSpawnError,
+      });
+      this._emitEvent('browser_started', {
+        slot_id: slot.slotId,
+        cdp_port: slot.cdpPort,
+        for_manual_login: Boolean(forManualLogin),
+        detached: true,
+      });
+      return {
+        slotId: slot.slotId,
+        cdpPort: slot.cdpPort,
+        wsEndpoint,
+        reused: false,
+      };
+    }
+
+    if (!this.jobLauncher || typeof this.jobLauncher.spawnManaged !== 'function') {
+      throw new Error('缺少有效的 jobLauncher.spawnManaged，无法托管拉起系统 Chrome');
+    }
+
+    const handle = await this.jobLauncher.spawnManaged(this.config.chromePath, args, {
+      windowsHide: false,
+      stdio: 'ignore',
+    });
+    slot.handle = handle;
+    slot.ownedProcess = true;
+    slot.browserRunning = true;
+    if (forManualLogin) {
+      slot.manualLoginActive = true;
+    }
+    slot.lastActiveAt = Date.now();
+
+    if (handle?.child && typeof handle.child.once === 'function') {
+      handle.child.once('exit', () => {
+        if (slot.handle === handle) {
+          slot.handle = null;
+          slot.ownedProcess = false;
+          slot.browserRunning = false;
+          slot.manualLoginActive = false;
+        }
+      });
+    }
+
+    try {
+      const wsEndpoint = await this.waitForCdp(slot.cdpPort, 20000, handle);
+      slot.lastActiveAt = Date.now();
+      this._emitEvent('browser_started', {
+        slot_id: slot.slotId,
+        cdp_port: slot.cdpPort,
+        for_manual_login: Boolean(forManualLogin),
+      });
+      return {
+        slotId: slot.slotId,
+        cdpPort: slot.cdpPort,
+        wsEndpoint,
+        reused: false,
+      };
+    } catch (err) {
+      try {
+        if (handle && typeof handle.killTree === 'function') {
+          await handle.killTree();
+        }
+      } catch {
+        // 清理拉起失败进程时的次生错误忽略，保留原始启动失败原因
+      }
+      if (slot.handle === handle) {
+        slot.handle = null;
+        slot.ownedProcess = false;
+        slot.browserRunning = false;
+        slot.manualLoginActive = false;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * 面向人工补登拉起指定槽位 Chrome，并打开配置的 Gemini 基地址。
+   */
+  async openForManualLogin(slotId, { detached = false } = {}) {
+    const startUrl = this.config.geminiBaseUrl || DEFAULTS.GEMINI_BASE_URL;
+    const launched = await this.ensureSlotBrowser(slotId, {
+      forManualLogin: true,
+      startUrl,
+      detached,
+    });
+    this._emitEvent('slot_manual_login_opened', {
+      slot_id: launched.slotId,
+      cdp_port: launched.cdpPort,
+      reused: launched.reused,
+    });
+    return {
+      slot_id: launched.slotId,
+      slotId: launched.slotId,
+      cdp_port: launched.cdpPort,
+      cdpPort: launched.cdpPort,
+      wsEndpoint: launched.wsEndpoint,
+      reused: launched.reused,
+    };
+  }
+
+  markSlotBusy(slotId, taskId, { allowRecover = false } = {}) {
+    this._refreshCooldowns();
+    const slot = this._requireSlot(slotId);
+    if (!allowRecover) {
+      if (slot.state !== SLOT_STATES.READY && !(slot.state === SLOT_STATES.BUSY && slot.activeTaskId === taskId)) {
+        const err = new Error(`槽位 ${slotId} 当前处于 ${slot.state}，拒绝覆写为忙碌态`);
+        err.code = 'SLOT_NOT_AVAILABLE';
+        throw err;
+      }
+      if (slot.activeTaskId && slot.activeTaskId !== taskId) {
+        const err = new Error(`槽位 ${slotId} 已被任务 ${slot.activeTaskId} 占用，拒绝任务 ${taskId} 并发抢占`);
+        err.code = 'SLOT_BUSY';
+        throw err;
+      }
+    }
+    slot.state = SLOT_STATES.BUSY;
+    slot.activeTaskId = taskId ?? null;
+    slot.manualLoginActive = false;
+    slot.lastActiveAt = Date.now();
+    return slot;
+  }
+
+  markSlotIdle(slotId, taskId = null) {
+    const slot = this._requireSlot(slotId);
+    if (taskId !== null && taskId !== undefined && slot.activeTaskId && slot.activeTaskId !== taskId) {
+      return slot;
+    }
+    slot.activeTaskId = null;
+    slot.lastActiveAt = Date.now();
+    if (slot.state === SLOT_STATES.BUSY) {
+      slot.state = SLOT_STATES.READY;
+    }
+    return slot;
+  }
+
+  pauseSlot(slotId, pauseState, reason, options = {}) {
+    if (!ALLOWED_PAUSE_STATES.has(pauseState)) {
+      throw new Error(`非法的槽位暂停状态：${pauseState}`);
+    }
+    const slot = this._requireSlot(slotId);
+    const now = Date.now();
+    slot.state = pauseState;
+    slot.pauseReason = reason ? String(reason) : pauseState;
+    slot.pausedAt = now;
+    slot.lastActiveAt = now;
+    if (pauseState === SLOT_STATES.COOLDOWN) {
+      if (options.cooldownUntil !== undefined && options.cooldownUntil !== null) {
+        slot.cooldownUntil = Number(options.cooldownUntil);
+      } else if (Number.isFinite(options.cooldownMs) && options.cooldownMs > 0) {
+        slot.cooldownUntil = now + Number(options.cooldownMs);
+      }
+    } else {
+      slot.cooldownUntil = null;
+    }
+
+    this._emitEvent('slot_paused', {
+      slot_id: slot.slotId,
+      pause_state: pauseState,
+      reason: slot.pauseReason,
+      paused_at: slot.pausedAt,
+      cooldown_until: slot.cooldownUntil,
+    });
+    return {
+      slot_id: slot.slotId,
+      state: slot.state,
+      pause_reason: slot.pauseReason,
+      cooldown_until: slot.cooldownUntil,
+    };
+  }
+
+  /**
+   * 人工恢复暂停槽位；若仍挂有活跃任务则恢复为 BUSY 而非 READY，仅返回可安全 JSON 序列化的脱敏摘要。
+   */
+  resumeSlot(slotId) {
+    const slot = this._requireSlot(slotId);
+    slot.state = slot.activeTaskId ? SLOT_STATES.BUSY : SLOT_STATES.READY;
+    slot.pauseReason = null;
+    slot.pausedAt = null;
+    slot.cooldownUntil = null;
+    slot.manualLoginActive = false;
+    slot.lastActiveAt = Date.now();
+    this._emitEvent('slot_resumed', {
+      slot_id: slot.slotId,
+      state: slot.state,
+    });
+    return {
+      slot_id: slot.slotId,
+      cdp_port: slot.cdpPort,
+      state: slot.state,
+      active_task_id: slot.activeTaskId,
+    };
+  }
+
+  getSlot(slotId) {
+    this._refreshCooldowns();
+    return this.slots.get(slotId) || null;
+  }
+
+  isSlotAvailable(slotId) {
+    this._refreshCooldowns();
+    const slot = this.slots.get(slotId);
+    if (!slot) return false;
+    return slot.state === SLOT_STATES.READY && !slot.activeTaskId && !slot.manualLoginActive;
+  }
+
+  /**
+   * 回收闲置超时且非保活的托管 Chrome 进程，绝不误杀正在启动、人工补登或只读复查的窗口。
+   */
+  async reapIdleBrowsers(nowMs = Date.now()) {
+    this._refreshCooldowns(nowMs);
+    const idleSec = Number(this.config.idleBrowserCloseSec ?? DEFAULTS.IDLE_BROWSER_CLOSE_SEC);
+    const thresholdMs = Math.max(0, idleSec * 1000);
+    const closedSlotIds = [];
+
+    for (const slot of this.slots.values()) {
+      if (
+        !slot.ownedProcess ||
+        !slot.handle ||
+        slot.activeTaskId ||
+        slot.keepWarm ||
+        slot.manualLoginActive ||
+        slot.readonlyRefCount > 0 ||
+        this._launching.has(slot.slotId)
+      ) {
+        continue;
+      }
+      const idleDuration = nowMs - slot.lastActiveAt;
+      if (idleDuration < thresholdMs) {
+        continue;
+      }
+
+      const handle = slot.handle;
+      slot.handle = null;
+      slot.ownedProcess = false;
+      slot.browserRunning = false;
+
+      try {
+        if (typeof handle.killTree === 'function') {
+          await handle.killTree();
+        }
+      } catch {
+        // 进程可能已提前退出，继续完成其余槽位回收
+      }
+
+      closedSlotIds.push(slot.slotId);
+      this._emitEvent('idle_browser_reaped', {
+        slot_id: slot.slotId,
+        cdp_port: slot.cdpPort,
+        idle_ms: idleDuration,
+      });
+    }
+
+    return closedSlotIds;
+  }
+
+  /**
+   * 严格脱敏的远程上报槽位快照：仅保留匿名 slot_id、provider、cdp_port 与 state。
+   */
+  getSlotSnapshots() {
+    this._refreshCooldowns();
+    const snapshots = [];
+    for (const slot of this.slots.values()) {
+      snapshots.push({
+        slot_id: slot.slotId,
+        provider: slot.provider,
+        cdp_port: slot.cdpPort,
+        state: slot.state,
+      });
+    }
+    return snapshots;
+  }
+
+  /**
+   * 供本机回环管理桥展示的详细运行态列表（仅限 127.0.0.1 本地访问，不含 profileDir/proxyUrl/handle）。
+   */
+  getDetailedLocalStatus() {
+    this._refreshCooldowns();
+    const items = [];
+    for (const slot of this.slots.values()) {
+      const aliveOwned = Boolean(slot.ownedProcess && slot.handle && typeof slot.handle.isAlive === 'function' && slot.handle.isAlive());
+      if (slot.ownedProcess && !aliveOwned) {
+        slot.browserRunning = false;
+      }
+      items.push({
+        slot_id: slot.slotId,
+        provider: slot.provider,
+        cdp_port: slot.cdpPort,
+        state: slot.state,
+        keep_warm: slot.keepWarm,
+        active_task_id: slot.activeTaskId,
+        manual_login_active: slot.manualLoginActive,
+        browser_running: Boolean(aliveOwned || (!slot.ownedProcess && slot.browserRunning)),
+        pause_reason: slot.pauseReason,
+        paused_at: slot.pausedAt,
+        cooldown_until: slot.cooldownUntil,
+        last_active_at: slot.lastActiveAt,
+      });
+    }
+    return items;
+  }
+
+  /**
+   * 有序关闭全部由本进程托管启动的 Chrome 实例。
+   */
+  async shutdownAll() {
+    let closedCount = 0;
+    for (const slot of this.slots.values()) {
+      if (slot.ownedProcess && slot.handle) {
+        const handle = slot.handle;
+        slot.handle = null;
+        slot.ownedProcess = false;
+        slot.browserRunning = false;
+        try {
+          if (typeof handle.killTree === 'function') {
+            await handle.killTree();
+          }
+          closedCount += 1;
+        } catch {
+          // 单个进程关闭失败不阻塞其余托管进程回收
+        }
+      } else {
+        slot.browserRunning = false;
+      }
+    }
+    this._emitEvent('browser_pool_shutdown', {
+      closed_count: closedCount,
+    });
+    return closedCount;
+  }
+}

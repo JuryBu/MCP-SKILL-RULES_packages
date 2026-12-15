@@ -1,0 +1,25 @@
+{
+  "name": "superswarm-runner-node",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "SuperSwarm MCP 隔离浏览器多号池执行器（Node v24 + playwright-core）",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "superswarm-runner": "./src/cli.mjs"
+  },
+  "scripts": {
+    "start": "node ./src/cli.mjs run",
+    "status": "node ./src/cli.mjs status",
+    "self-check": "node ./src/cli.mjs self-check",
+    "probe-memory": "node ./src/cli.mjs probe-memory",
+    "test": "node --test ./test/unit-ledger-and-protocol.test.mjs ./test/three-breakpoints.test.mjs ./test/memory-and-job-real.test.mjs",
+    "test:chrome": "node --test ./test/chrome-cdp-smoke.test.mjs",
+    "test:all": "node --test ./test/unit-ledger-and-protocol.test.mjs ./test/three-breakpoints.test.mjs ./test/memory-and-job-real.test.mjs ./test/chrome-cdp-smoke.test.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.49.0"
+  }
+}
