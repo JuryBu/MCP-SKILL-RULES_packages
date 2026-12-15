@@ -97,6 +97,7 @@ impl TestNode {
             disable_v1_admin_write: false,
             tenant_default_quota_mb: 256,
             guest_pool_quota_mb: 512,
+            v2_idle_timeout_ms: 180_000,
         };
         let srv = RelayServer::bind(cfg).await.unwrap();
         let addr = srv.local_addr();

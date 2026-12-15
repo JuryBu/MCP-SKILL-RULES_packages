@@ -30,9 +30,9 @@ use crate::social_protocol::{
     RoomRecord, RoomSummary, ServerLimitsV2, SocialControlReq,
     SocialControlRes, SocialEventFrame, SubscriptionsUpdateAck, SubscriptionsUpdateReq,
     UserAccountRecord, UserQuotaPolicy, FRAME_PUBLIC_TOPOLOGY_UPDATE, FRAME_SOCIAL_EVENT,
-    PROTOCOL_VERSION_V2, SOCIAL_DOWNLOAD_CONCURRENCY, SOCIAL_MAX_CONNS_PER_UID,
-    SOCIAL_MAX_CONNS_TOTAL, SOCIAL_MAX_ENVELOPE_BYTES, SOCIAL_OUTBOUND_POOL_BYTES,
-    SOCIAL_PRE_AUTH_CONNS, SOCIAL_SINGLE_CONN_OUTBOUND_BYTES,
+    PROTOCOL_VERSION_V2, OWNER_MAX_CONNS_PER_UID, SOCIAL_DOWNLOAD_CONCURRENCY,
+    SOCIAL_MAX_CONNS_PER_UID, SOCIAL_MAX_CONNS_TOTAL, SOCIAL_MAX_ENVELOPE_BYTES,
+    SOCIAL_OUTBOUND_POOL_BYTES, SOCIAL_PRE_AUTH_CONNS, SOCIAL_SINGLE_CONN_OUTBOUND_BYTES,
 };
 use crate::social_storage::SocialStorage;
 
@@ -311,19 +311,8 @@ impl SocialService {
         let uid = auth.device_cert.uid.clone();
         let device_id = auth.device_cert.device_id.clone();
 
-        // Check connection limits before accepting
-        {
-            let guard = self.conns.read().await;
-            let total_social = guard.values().filter(|c| !c.is_owner_dual).count();
-            let uid_conns = guard.values().filter(|c| c.uid == uid).count();
-            if auth.auth_mode != "owner_dual_v2" && total_social >= SOCIAL_MAX_CONNS_TOTAL {
-                return Err(("SOCIAL_CONN_LIMIT".into(), "server social connection limit reached".into()));
-            }
-            if uid_conns >= SOCIAL_MAX_CONNS_PER_UID {
-                return Err(("UID_CONN_LIMIT".into(), "per-user connection limit reached".into()));
-            }
-        }
-
+        // Verify auth_mode credentials BEFORE exempting owner_dual_v2 from guest connection limits,
+        // and enforce limits BEFORE mutating storage.
         let is_owner_dual = match auth.auth_mode.as_str() {
             "owner_dual_v2" => {
                 if !matches!(auth.role.as_str(), "machine" | "owner_app" | "admin" | "cloud_peer") {
@@ -346,29 +335,6 @@ impl SocialService {
                 ) {
                     return Err(("INVALID_CLUSTER_HMAC".into(), "cluster_hmac verification failed".into()));
                 }
-                // Atomically bind owner_ed25519_pk on first owner_dual_v2 login
-                let was_unset = self.storage.get_owner_ed25519_pk().ok().flatten().is_none();
-                let bound = self
-                    .storage
-                    .bind_owner_identity_if_unset(&uid, &auth.device_cert.account_ed25519_pk)
-                    .map_err(|e| ("STORAGE_ERROR".into(), e))?;
-                if !bound {
-                    return Err((
-                        "OWNER_KEY_MISMATCH".into(),
-                        "owner_dual_v2 account key does not match bound owner_ed25519_pk".into(),
-                    ));
-                }
-                if was_unset {
-                    self.record_and_replicate_op(
-                        "bind_owner_pk",
-                        json!({
-                            "owner_uid": uid,
-                            "owner_ed25519_pk": auth.device_cert.account_ed25519_pk,
-                        }),
-                        now,
-                    )
-                    .await;
-                }
                 true
             }
             "user_ed25519_v2" => false,
@@ -379,6 +345,61 @@ impl SocialService {
                 ));
             }
         };
+
+        // Check connection limits symmetrically with register_social_conn:
+        // - owner_dual_v2 is exempt from guest SOCIAL_MAX_CONNS_TOTAL/SOCIAL_MAX_CONNS_PER_UID
+        //   (capped separately at OWNER_MAX_CONNS_PER_UID so multi-PC + Make-Before-Break never hits 6);
+        // - guest/user_ed25519_v2 counts only non-owner connections against guest pool caps.
+        {
+            let guard = self.conns.read().await;
+            if is_owner_dual {
+                let owner_uid_conns = guard
+                    .values()
+                    .filter(|c| c.is_owner_dual && c.uid == uid)
+                    .count();
+                if owner_uid_conns >= OWNER_MAX_CONNS_PER_UID {
+                    return Err(("UID_CONN_LIMIT".into(), "owner per-user connection limit reached".into()));
+                }
+            } else {
+                let total_social = guard.values().filter(|c| !c.is_owner_dual).count();
+                let guest_uid_conns = guard
+                    .values()
+                    .filter(|c| !c.is_owner_dual && c.uid == uid)
+                    .count();
+                if total_social >= SOCIAL_MAX_CONNS_TOTAL {
+                    return Err(("SOCIAL_CONN_LIMIT".into(), "server social connection limit reached".into()));
+                }
+                if guest_uid_conns >= SOCIAL_MAX_CONNS_PER_UID {
+                    return Err(("UID_CONN_LIMIT".into(), "per-user connection limit reached".into()));
+                }
+            }
+        }
+
+        if is_owner_dual {
+            // Atomically bind owner_ed25519_pk on first owner_dual_v2 login
+            let was_unset = self.storage.get_owner_ed25519_pk().ok().flatten().is_none();
+            let bound = self
+                .storage
+                .bind_owner_identity_if_unset(&uid, &auth.device_cert.account_ed25519_pk)
+                .map_err(|e| ("STORAGE_ERROR".into(), e))?;
+            if !bound {
+                return Err((
+                    "OWNER_KEY_MISMATCH".into(),
+                    "owner_dual_v2 account key does not match bound owner_ed25519_pk".into(),
+                ));
+            }
+            if was_unset {
+                self.record_and_replicate_op(
+                    "bind_owner_pk",
+                    json!({
+                        "owner_uid": uid,
+                        "owner_ed25519_pk": auth.device_cert.account_ed25519_pk,
+                    }),
+                    now,
+                )
+                .await;
+            }
+        }
 
         // Resolve or register user account
         let mut rebuilt_via_account_cert_for_device: Option<String> = None;
@@ -661,7 +682,18 @@ impl SocialService {
         kick_tx: Option<oneshot::Sender<()>>,
     ) -> Result<u64, (String, String)> {
         let mut guard = self.conns.write().await;
-        if !is_owner_dual {
+        if is_owner_dual {
+            let owner_uid_conns = guard
+                .values()
+                .filter(|c| c.is_owner_dual && c.uid == uid)
+                .count();
+            if owner_uid_conns >= OWNER_MAX_CONNS_PER_UID {
+                return Err((
+                    "UID_CONN_LIMIT".into(),
+                    "owner per-user connection limit reached".into(),
+                ));
+            }
+        } else {
             let total_social = guard.values().filter(|c| !c.is_owner_dual).count();
             if total_social >= SOCIAL_MAX_CONNS_TOTAL {
                 return Err((
@@ -669,7 +701,10 @@ impl SocialService {
                     "server social connection limit reached".into(),
                 ));
             }
-            let uid_conns = guard.values().filter(|c| c.uid == uid).count();
+            let uid_conns = guard
+                .values()
+                .filter(|c| !c.is_owner_dual && c.uid == uid)
+                .count();
             if uid_conns >= SOCIAL_MAX_CONNS_PER_UID {
                 return Err((
                     "UID_CONN_LIMIT".into(),
@@ -933,7 +968,10 @@ impl SocialService {
     pub async fn count_guest_connections(&self, uid: &str) -> (usize, usize) {
         let guard = self.conns.read().await;
         let total = guard.values().filter(|c| !c.is_owner_dual).count();
-        let per_uid = guard.values().filter(|c| c.uid == uid).count();
+        let per_uid = guard
+            .values()
+            .filter(|c| !c.is_owner_dual && c.uid == uid)
+            .count();
         (total, per_uid)
     }
 

@@ -1114,9 +1114,11 @@ test("Fallback endpoint (:80) automatically Make-Before-Break promotes back to p
     const promotedEvents = [];
     const disconnectedEvents = [];
     const warnings = [];
+    const probeErrors = [];
     pool.on("node_endpoint_promoted", (ev) => promotedEvents.push(ev));
     pool.on("node_disconnected", (ev) => disconnectedEvents.push(ev));
     pool.on("security_warning", (w) => warnings.push(w));
+    pool.on("primary_probe_error", (ev) => probeErrors.push(ev));
 
     // 1. Starts during WAN flap: primary fails CERT_PIN_MISMATCH -> immediately connects to fallback (:80)!
     await pool.start({ waitForAll: true, timeoutMs: 3_000 });
@@ -1135,6 +1137,10 @@ test("Fallback endpoint (:80) automatically Make-Before-Break promotes back to p
     assert.equal(stillHealthy.port, fallbackReal.port);
     assert.equal(stillHealthy.failures, 0, "Failed primary promotion probe must never penalize healthy fallback connection");
     assert.equal(disconnectedEvents.length, 0);
+    assert.ok(probeErrors.length >= 1, "primary_probe_error event must fire on failed primary probe");
+    assert.equal(stillHealthy.last_primary_probe_error_code, "CERT_PIN_MISMATCH");
+    assert.ok(stillHealthy.last_primary_probe_at_ms > 0);
+    assert.ok(stillHealthy.primary_probe_failures >= 1);
 
     // 3. WAN recovers: primary returns real pinned cert -> pool automatically Make-Before-Break promotes back to primary!
     primaryHijacked = false;
@@ -1147,6 +1153,9 @@ test("Fallback endpoint (:80) automatically Make-Before-Break promotes back to p
     assert.equal(promotedStatus.port, primaryPort);
     assert.equal(promotedStatus.on_fallback_endpoint, false);
     assert.equal(promotedStatus.next_primary_probe_at_ms, null);
+    assert.equal(promotedStatus.primary_probe_failures, 0);
+    assert.equal(promotedStatus.last_primary_probe_error_code, null);
+    assert.equal(promotedStatus.last_primary_probe_error_message, null);
     assert.equal(promotedEvents.length, 1);
     assert.equal(promotedEvents[0].fromEndpoint.port, fallbackReal.port);
     assert.equal(promotedEvents[0].toEndpoint.port, primaryPort);
@@ -1162,6 +1171,75 @@ test("Fallback endpoint (:80) automatically Make-Before-Break promotes back to p
     await primaryReal.close();
     await fallbackReal.close();
     await roguePrimary.close();
+  }
+});
+
+test("CloudRelayPool records non-CERT_PIN primary promotion probe errors in status & primary_probe_error event without warning spam", async () => {
+  const fallbackReal = await startMockCloudNode({ nodeId: "node-promote-err", clusterSecret: CLUSTER_SECRET });
+  // Reserve an unreachable TCP port so primary probe fails with a non-CERT_PIN connection error (ECONNREFUSED)
+  const deadSrv = net.createServer();
+  await new Promise((resolve) => deadSrv.listen(0, "127.0.0.1", resolve));
+  const deadPort = deadSrv.address().port;
+  await new Promise((resolve) => deadSrv.close(resolve));
+
+  const manifest = signClusterManifest(CLUSTER_SECRET, {
+    epoch: 1,
+    updated_at_ms: Date.now(),
+    nodes: [
+      {
+        node_id: "node-promote-err",
+        cert_sha256: fallbackReal.certSha256,
+        state: "ACTIVE",
+        priority: 100,
+        endpoints: [
+          { host: "127.0.0.1", port: deadPort, servername: "catrelay-v1.internal", high_bandwidth: true },
+          { host: "127.0.0.1", port: fallbackReal.port, high_bandwidth: false },
+        ],
+      },
+    ],
+    entities: {},
+    tombstones: [],
+  });
+
+  const pool = new CloudRelayPool({
+    peerId: "P_dev_probe_err",
+    machineId: "dev",
+    role: "machine",
+    clusterSecret: CLUSTER_SECRET,
+    subscribedEntities: ["P_dev_probe_err"],
+    initialManifest: manifest,
+    autoRangeSync: false,
+    connectTimeoutMs: 600,
+    watchdogIntervalMs: 40,
+    primaryPromoteBaseMs: 80,
+    primaryPromoteMaxMs: 160,
+  });
+
+  try {
+    const probeErrors = [];
+    const warnings = [];
+    pool.on("primary_probe_error", (ev) => probeErrors.push(ev));
+    pool.on("security_warning", (w) => warnings.push(w));
+
+    await pool.start({ waitForAll: true, timeoutMs: 3_000 });
+    const fb = pool.getPoolStatus().nodes.find((n) => n.node_id === "node-promote-err");
+    assert.equal(fb.authenticated, true);
+    assert.equal(fb.port, fallbackReal.port);
+    assert.equal(fb.on_fallback_endpoint, true);
+
+    await waitFor(() => probeErrors.length >= 1, 2_500);
+    const st = pool.getPoolStatus().nodes.find((n) => n.node_id === "node-promote-err");
+    assert.equal(st.authenticated, true);
+    assert.equal(st.failures, 0);
+    assert.equal(st.last_error_code, null, "Primary probe failure must not clobber healthy fallback last_error_code");
+    assert.ok(st.primary_probe_failures >= 1);
+    assert.ok(st.last_primary_probe_at_ms > 0);
+    assert.ok(typeof st.last_primary_probe_error_code === "string" && st.last_primary_probe_error_code.length > 0);
+    assert.ok(typeof st.last_primary_probe_error_message === "string" && st.last_primary_probe_error_message.length > 0);
+    assert.equal(warnings.length, 0, "Non-CERT_PIN probe error must not emit security_warning");
+  } finally {
+    await pool.close();
+    await fallbackReal.close();
   }
 });
 

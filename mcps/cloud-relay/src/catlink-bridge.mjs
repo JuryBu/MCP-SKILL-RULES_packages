@@ -885,6 +885,24 @@ async function runMainFromCli() {
       })
     );
   });
+  bridge.pool.on("primary_probe_error", ({ nodeId, endpoint, code, message, failures }) => {
+    const errCode = code ?? "PRIMARY_PROBE_FAILED";
+    const key = `probe:${nodeId}:${errCode}`;
+    const now = Date.now();
+    if (now - (lastErrLogAt.get(key) ?? 0) < 60_000) return;
+    lastErrLogAt.set(key, now);
+    console.error(
+      JSON.stringify({
+        event: "cloud_primary_probe_error",
+        ts: new Date().toISOString(),
+        node_id: nodeId,
+        port: endpoint?.port ?? null,
+        code: errCode,
+        failures: Number(failures ?? 0),
+        message: String(message ?? "").slice(0, 200),
+      })
+    );
+  });
   bridge.pool.on("security_warning", (warn) => {
     console.error(
       JSON.stringify({

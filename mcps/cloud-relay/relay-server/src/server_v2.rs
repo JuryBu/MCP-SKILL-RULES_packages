@@ -304,6 +304,14 @@ pub async fn handle_v2_session(
                 )
             }
             Err((code, msg)) => {
+                eprintln!(
+                    "[cat-relay-server] v2_auth_rejected node={} auth_mode=tenant_ed25519_v3 uid={} device_id={} code={} msg={}",
+                    state.cluster.node_id(),
+                    auth.device_cert.uid,
+                    auth.device_cert.device_id,
+                    code,
+                    msg
+                );
                 send_v1_shutdown_error(&mut stream, &code, &msg).await;
                 return;
             }
@@ -313,6 +321,15 @@ pub async fn handle_v2_session(
             Ok(ok) => {
                 if !ok.is_owner_dual {
                     if let Err((code, msg)) = state.domain.check_user_allowed_in_domain(&ok.uid) {
+                        eprintln!(
+                            "[cat-relay-server] v2_auth_rejected node={} auth_mode={} uid={} device_id={} code={} msg={}",
+                            state.cluster.node_id(),
+                            auth.auth_mode,
+                            ok.uid,
+                            ok.device_id,
+                            code,
+                            msg
+                        );
                         send_v1_shutdown_error(&mut stream, &code, &msg).await;
                         return;
                     }
@@ -351,6 +368,15 @@ pub async fn handle_v2_session(
                 )
             }
             Err((code, msg)) => {
+                eprintln!(
+                    "[cat-relay-server] v2_auth_rejected node={} auth_mode={} uid={} device_id={} code={} msg={}",
+                    state.cluster.node_id(),
+                    auth.auth_mode,
+                    auth.device_cert.uid,
+                    auth.device_cert.device_id,
+                    code,
+                    msg
+                );
                 send_v1_shutdown_error(&mut stream, &code, &msg).await;
                 return;
             }
@@ -447,6 +473,15 @@ pub async fn handle_v2_session(
     {
         Ok(id) => id,
         Err((code, msg)) => {
+            eprintln!(
+                "[cat-relay-server] v2_register_rejected node={} auth_mode={} uid={} device_id={} code={} msg={}",
+                state.cluster.node_id(),
+                auth.auth_mode,
+                authed_uid,
+                authed_device_id,
+                code,
+                msg
+            );
             if let Some(ref octx) = owner_ctx {
                 let _ = state.cluster.unregister_peer(octx.conn_id).await;
             }
@@ -511,6 +546,7 @@ pub async fn handle_v2_session(
 
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (writer_abort_tx, mut writer_abort_rx) = oneshot::channel::<()>();
+    let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
     let qb_writer = Arc::clone(&queued_bytes);
     let gq_writer = global_outbound_bytes;
     let writer_task = tokio::spawn(async move {
@@ -561,6 +597,7 @@ pub async fn handle_v2_session(
             }
         }
         let _ = timeout(SHUTDOWN_TIMEOUT, writer.shutdown()).await;
+        let _ = writer_done_tx.send(());
     });
 
     // Send 0x03 AUTH_OK v2
@@ -625,21 +662,66 @@ pub async fn handle_v2_session(
     };
     let active_dl_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    let idle_timeout = Duration::from_millis(state.config.v2_idle_timeout_ms.max(100));
     let mut was_kicked = false;
+    let mut writer_exited = false;
+    let mut idle_timed_out = false;
     loop {
         tokio::select! {
+            biased;
             _ = &mut kick_rx => {
                 was_kicked = true;
                 break;
             }
-            frame_res = read_frame_with_limit(&mut reader, frame_cap) => {
-                match frame_res {
-                    Ok(Some((ft, payload))) => {
+            _ = &mut writer_done_rx => {
+                writer_exited = true;
+                break;
+            }
+            read_outer = timeout(idle_timeout, read_frame_with_limit(&mut reader, frame_cap)) => {
+                match read_outer {
+                    Ok(Ok(Some((ft, payload)))) => {
                         dispatch_v2_frame(&state, &session, &active_dl_flag, ft, payload).await;
                     }
-                    Ok(None) | Err(_) => break,
+                    Ok(Ok(None)) | Ok(Err(_)) => break,
+                    Err(_) => {
+                        // Do not falsely sever a legitimate slow bundle download; WRITER_FRAME_TIMEOUT guards stalled writers.
+                        if active_dl_flag.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        idle_timed_out = true;
+                        break;
+                    }
                 }
             }
+        }
+    }
+    if idle_timed_out || writer_exited {
+        let mode_label = if session.is_owner_dual {
+            "owner_dual_v2"
+        } else if session.is_tenant_v3 {
+            "tenant_ed25519_v3"
+        } else {
+            "user_ed25519_v2"
+        };
+        if idle_timed_out {
+            eprintln!(
+                "[cat-relay-server] v2_session_idle_timeout node={} auth_mode={} uid={} device_id={} conn_id={} idle_ms={}",
+                state.cluster.node_id(),
+                mode_label,
+                session.uid,
+                session.device_id,
+                session.social_conn_id,
+                idle_timeout.as_millis(),
+            );
+        } else {
+            eprintln!(
+                "[cat-relay-server] v2_session_writer_closed node={} auth_mode={} uid={} device_id={} conn_id={}",
+                state.cluster.node_id(),
+                mode_label,
+                session.uid,
+                session.device_id,
+                session.social_conn_id,
+            );
         }
     }
 
@@ -674,9 +756,9 @@ pub async fn handle_v2_session(
         .await;
     drop(session);
 
-    if was_kicked {
+    if was_kicked || writer_exited || idle_timed_out {
         let _ = writer_abort_tx.send(());
-        let _ = writer_task.await;
+        let _ = timeout(SHUTDOWN_TIMEOUT, writer_task).await;
     } else {
         let mut wt = writer_task;
         if timeout(SHUTDOWN_TIMEOUT, &mut wt).await.is_err() {

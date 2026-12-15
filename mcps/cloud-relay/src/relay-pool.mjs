@@ -638,6 +638,9 @@ export class CloudRelayPool extends EventEmitter {
         probingConn: null,
         primaryProbeFailures: 0,
         nextPrimaryProbeAtMs: 0,
+        lastPrimaryProbeAtMs: 0,
+        lastPrimaryProbeErrorCode: null,
+        lastPrimaryProbeErrorMessage: null,
       };
       this.#entries.set(nodeId, entry);
       addedEntries.push([nodeId, entry]);
@@ -861,6 +864,9 @@ export class CloudRelayPool extends EventEmitter {
           entry.activeEndpoint = { host: ep.host, port: ep.port, servername: ep.servername ?? null };
           entry.activeEndpointIndex = epIndex;
           entry.primaryProbeFailures = 0;
+          entry.lastPrimaryProbeAtMs = 0;
+          entry.lastPrimaryProbeErrorCode = null;
+          entry.lastPrimaryProbeErrorMessage = null;
           entry.nextPrimaryProbeAtMs =
             epIndex > 0 && this.#primaryPromoteBaseMs > 0
               ? Date.now() + this.#computePrimaryProbeDelayMs(0)
@@ -987,6 +993,7 @@ export class CloudRelayPool extends EventEmitter {
     const attemptId = entry.connectAttemptId;
     const fromEndpoint = entry.activeEndpoint ? { ...entry.activeEndpoint } : null;
     entry.probingPrimary = true;
+    entry.lastPrimaryProbeAtMs = Date.now();
     let sawCertPinErr = false;
 
     try {
@@ -1052,6 +1059,8 @@ export class CloudRelayPool extends EventEmitter {
           entry.activeEndpoint = toEndpoint;
           entry.activeEndpointIndex = idx;
           entry.primaryProbeFailures = 0;
+          entry.lastPrimaryProbeErrorCode = null;
+          entry.lastPrimaryProbeErrorMessage = null;
           entry.nextPrimaryProbeAtMs =
             idx > 0 && this.#primaryPromoteBaseMs > 0
               ? Date.now() + this.#computePrimaryProbeDelayMs(0)
@@ -1107,12 +1116,26 @@ export class CloudRelayPool extends EventEmitter {
           if (entry.probingConn === probeConn) entry.probingConn = null;
           probeConn.removeAllListeners?.();
           await probeConn.close().catch(() => {});
+          const probeErrCode = err?.code ?? "PRIMARY_PROBE_FAILED";
+          const probeErrMsg = err?.message ? String(err.message).slice(0, 240) : null;
+          entry.lastPrimaryProbeAtMs = Date.now();
+          entry.lastPrimaryProbeErrorCode = probeErrCode;
+          entry.lastPrimaryProbeErrorMessage = probeErrMsg;
+          const probeEndpoint = { host: ep.host, port: ep.port, servername: ep.servername ?? null };
+          this.emit("primary_probe_error", {
+            nodeId,
+            endpoint: probeEndpoint,
+            code: probeErrCode,
+            message: probeErrMsg,
+            failures: entry.primaryProbeFailures + 1,
+            error: err,
+          });
           if (err?.code === "CERT_PIN_MISMATCH" || err?.code === "CERT_PIN_MISSING") {
             sawCertPinErr = true;
             this.emit("security_warning", {
               code: err.code,
               nodeId,
-              endpoint: { host: ep.host, port: ep.port, servername: ep.servername ?? null },
+              endpoint: probeEndpoint,
               message: err.message,
             });
           }
@@ -2691,7 +2714,11 @@ export class CloudRelayPool extends EventEmitter {
         last_error_message: entry.lastErrorMessage ?? null,
         on_fallback_endpoint: entry.activeEndpointIndex > 0,
         probing_primary: Boolean(entry.probingPrimary),
+        primary_probe_failures: entry.primaryProbeFailures ?? 0,
         next_primary_probe_at_ms: entry.nextPrimaryProbeAtMs || null,
+        last_primary_probe_at_ms: entry.lastPrimaryProbeAtMs || null,
+        last_primary_probe_error_code: entry.lastPrimaryProbeErrorCode ?? null,
+        last_primary_probe_error_message: entry.lastPrimaryProbeErrorMessage ?? null,
       });
     }
     const ringStats = this.#ringStore.getStats();

@@ -27,6 +27,7 @@ pub struct ServerConfig {
     pub disable_v1_admin_write: bool,
     pub tenant_default_quota_mb: u64,
     pub guest_pool_quota_mb: u64,
+    pub v2_idle_timeout_ms: u64,
 }
 
 impl Default for ServerConfig {
@@ -51,6 +52,7 @@ impl Default for ServerConfig {
             disable_v1_admin_write: false,
             tenant_default_quota_mb: 256,
             guest_pool_quota_mb: 512,
+            v2_idle_timeout_ms: 180_000,
         }
     }
 }
@@ -220,6 +222,17 @@ impl ServerConfig {
                         .map_err(|e| format!("invalid --guest-pool-quota-mb '{val}': {e}"))?
                         .max(64);
                 }
+                "--v2-idle-timeout-secs" => {
+                    i += 1;
+                    let val = raw.get(i).ok_or("--v2-idle-timeout-secs requires a value")?;
+                    let secs = val
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --v2-idle-timeout-secs '{val}': {e}"))?;
+                    if secs < 5 {
+                        return Err("--v2-idle-timeout-secs must be >= 5".to_string());
+                    }
+                    cfg.v2_idle_timeout_ms = secs.saturating_mul(1000);
+                }
                 other => {
                     return Err(format!("unknown argument '{other}'\n{}", Self::usage()));
                 }
@@ -269,6 +282,7 @@ impl ServerConfig {
             "  --disable-v1-admin-write               Disable legacy v1 ADMIN_CONTROL writes (exempts cloud_peer)",
             "  --tenant-default-quota-mb <mb>         Default per-tenant disk quota in MiB (default: 256)",
             "  --guest-pool-quota-mb <mb>             Total guest pool disk quota in MiB (default: 512)",
+            "  --v2-idle-timeout-secs <secs>          V2/V3 session read idle timeout in seconds (default: 180)",
             "  --print-fingerprint                    Ensure cert & node key, print JSON fingerprint, and exit",
         ]
         .join("\n")

@@ -32,6 +32,7 @@ pub const SOCIAL_MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
 pub const SOCIAL_MAX_DEVICES_PER_USER: usize = 16;
 pub const SOCIAL_MAX_CONNS_TOTAL: usize = 64;
 pub const SOCIAL_MAX_CONNS_PER_UID: usize = 6;
+pub const OWNER_MAX_CONNS_PER_UID: usize = 32;
 pub const SOCIAL_PRE_AUTH_CONNS: usize = 24;
 pub const SOCIAL_DOWNLOAD_CONCURRENCY: usize = 4;
 pub const SOCIAL_OUTBOUND_POOL_BYTES: usize = 24 * 1024 * 1024;

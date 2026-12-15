@@ -83,6 +83,14 @@ struct TestNode {
 
 impl TestNode {
     async fn start(node_id: &str, disable_v1_admin_write: bool) -> Self {
+        Self::start_with_idle_timeout(node_id, disable_v1_admin_write, 180_000).await
+    }
+
+    async fn start_with_idle_timeout(
+        node_id: &str,
+        disable_v1_admin_write: bool,
+        v2_idle_timeout_ms: u64,
+    ) -> Self {
         let dir = TempDirGuard::new(node_id);
         let cfg = ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -104,6 +112,7 @@ impl TestNode {
             disable_v1_admin_write,
             tenant_default_quota_mb: 64,
             guest_pool_quota_mb: 128,
+            v2_idle_timeout_ms,
         };
         let srv = RelayServer::bind(cfg).await.unwrap();
         let addr = srv.local_addr();
@@ -2152,6 +2161,7 @@ async fn v3_mixed_rolling_window_sh_v3_hz_v2_pending_repl_catchup() {
         disable_v1_admin_write: false,
         tenant_default_quota_mb: 64,
         guest_pool_quota_mb: 128,
+        v2_idle_timeout_ms: 180_000,
     };
     let hz_srv = RelayServer::bind(hz_cfg).await.unwrap();
     let hz_state = hz_srv.state();
@@ -2382,5 +2392,218 @@ async fn v3_three_db_64_concurrent_guests_cap_and_stability() {
 
     drop(c65_retry);
     drop(conns);
+    node_a.stop().await;
+}
+
+/// Test 9 (v3.0.1 regression):
+/// 1) `owner_dual_v2` is exempt from guest 6/uid `UID_CONN_LIMIT` (multi-PC + Make-Before-Break + WAN flap),
+///    and never eats into the owner's own non-owner `user_ed25519_v2` mobile device cap.
+/// 2) Half-open silent v2/v3 connections (e.g. behind a `:443` SNI proxy) are deterministically reaped by
+///    `v2_idle_timeout_ms`, freeing `social.conns` slots without waiting for 2h OS TCP keepalive.
+/// 3) Active connections sending periodic `FRAME_PING` survive indefinitely beyond `v2_idle_timeout_ms`.
+#[tokio::test]
+async fn v3_owner_dual_exempt_from_6_limit_and_idle_timeout_reclaims_half_open() {
+    let node_a = TestNode::start_with_idle_timeout("node-idle-reap", false, 550).await;
+    let root = DomainRoot::new(0xF9);
+    let topo = root.sign_topology(1, &[&node_a], vec![], vec![], vec![]);
+    let owner_seed = [0x91u8; 32];
+    let owner_pc = TestAccount::from_seed(owner_seed, "ownerpc1", "DevPC", "windows");
+    let owner_phone = TestAccount::from_seed(owner_seed, "ownerph1", "Phone", "android");
+
+    // 1. Open 7 simultaneous owner_dual_v2 connections (exceeds guest SOCIAL_MAX_CONNS_PER_UID=6!)
+    //    All 7 MUST succeed cleanly without UID_CONN_LIMIT.
+    let mut owner_conns = Vec::new();
+    for i in 0..7 {
+        let mut c = V2Client::connect(&node_a).await;
+        c.auth_owner_dual(&owner_pc, &format!("machine:dev-{i}")).await;
+        owner_conns.push(c);
+    }
+
+    // Initialize domain and enroll owner_phone via recovery/owner_dual so we can also test user_ed25519_v2
+    let init_p = sign_domain_ctl_params(
+        &root.domain_id,
+        &node_a.node_id,
+        "init_domain",
+        &root.seed,
+        None,
+        json!({ "domain_topology": topo }),
+    );
+    assert!(owner_conns[0].domain_ctl("init_domain", init_p).await.ok);
+    {
+        let mut reg_ph = V2Client::connect(&node_a).await;
+        reg_ph.auth_owner_dual(&owner_phone, "phone:owner-reg").await;
+        drop(reg_ph);
+    }
+
+    // Owner's non-owner user_ed25519_v2 connection MUST still succeed even while 7 owner_dual_v2 conns are open!
+    let mut owner_mobile = V2Client::connect(&node_a).await;
+    let ts_m = now_ms();
+    let mobile_auth = ClientAuthV2 {
+        protocol: PROTOCOL_VERSION_V2.to_string(),
+        auth_mode: "user_ed25519_v2".to_string(),
+        timestamp_ms: ts_m,
+        device_cert: owner_phone.device_cert.clone(),
+        device_sig_hex: owner_phone.sign_user_auth(&owner_mobile.hello.challenge, ts_m),
+        admission_card_b64: None,
+        account_cert: None,
+        device_enroll_token: None,
+        recovery_enroll: false,
+        recovery_sig_hex: None,
+        subscribed_entities: vec![],
+        auto_subscribe_authorized: true,
+        peer_id: String::new(),
+        machine_id: String::new(),
+        role: String::new(),
+        cluster_hmac: None,
+        known_epoch: 0,
+        access_tokens: Default::default(),
+        auth_sig_version: None,
+        domain_id: None,
+        access_pass_a1: None,
+        tenant_grant_cert: None,
+        operator_delegation_cert: None,
+    };
+    owner_mobile.send_json(FRAME_CLIENT_AUTH, &mobile_auth).await;
+    let (mft, mpayload) = owner_mobile.recv_frame().await.unwrap();
+    assert_eq!(
+        mft,
+        FRAME_AUTH_OK,
+        "owner user_ed25519_v2 must not be crowded out by owner_dual_v2 conns: {}",
+        String::from_utf8_lossy(&mpayload)
+    );
+
+    // 2. Active connection with periodic PING survives > 900ms (> 550ms idle timeout)
+    for seq in 1..=5u64 {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        owner_mobile
+            .send_json(
+                FRAME_PING,
+                &PingFrame {
+                    seq,
+                    client_ts_ms: now_ms(),
+                },
+            )
+            .await;
+        loop {
+            let (ft, p) = owner_mobile
+                .recv_frame()
+                .await
+                .expect("active pinging connection must stay alive past idle timeout");
+            if ft == FRAME_PONG {
+                let pong: PongFrame = serde_json::from_slice(&p).unwrap();
+                assert_eq!(pong.seq, seq);
+                break;
+            }
+        }
+    }
+    drop(owner_conns);
+
+    // 3. Guest half-open silent connections fill 6/uid -> 7th gets UID_CONN_LIMIT -> after idle timeout
+    //    (without client ever sending FIN!), server automatically reaps all 6 half-open sockets and 7th succeeds!
+    let now_sec = (now_ms() / 1000) as u32;
+    let guest_seed = [0x92u8; 32];
+    let guest = TestAccount::from_seed(guest_seed, "guest01", "GuestPhone", "android");
+    let pid = "92929292929292929292929292929292";
+    let a1 = root.encode_a1_pass(
+        &root.seed,
+        None,
+        pid,
+        now_sec,
+        now_sec + 3600,
+        1,
+        64,
+        false,
+        Some(&guest.id.uid),
+        "IdleReapGuest",
+        "S",
+        &[&node_a],
+    );
+
+    let mut half_open_conns = Vec::new();
+    let mut g0 = V2Client::connect(&node_a).await;
+    let ok0 = g0
+        .try_auth_tenant_v3(
+            &node_a,
+            &guest,
+            &root.domain_id,
+            Some(a1),
+            &format!("ap_{pid}"),
+            None,
+            None,
+            false,
+            None,
+            vec![],
+        )
+        .await
+        .unwrap();
+    let grant = ok0.domain_context.unwrap().tenant_grant_cert.unwrap();
+    half_open_conns.push(g0);
+    for _ in 1..6 {
+        let mut gc = V2Client::connect(&node_a).await;
+        gc.try_auth_tenant_v3(
+            &node_a,
+            &guest,
+            &root.domain_id,
+            None,
+            &grant.grant_id,
+            Some(grant.clone()),
+            None,
+            false,
+            None,
+            vec![],
+        )
+        .await
+        .unwrap();
+        half_open_conns.push(gc);
+    }
+
+    // Immediate 7th connection hits UID_CONN_LIMIT
+    let mut g7_blocked = V2Client::connect(&node_a).await;
+    let err7 = g7_blocked
+        .try_auth_tenant_v3(
+            &node_a,
+            &guest,
+            &root.domain_id,
+            None,
+            &grant.grant_id,
+            Some(grant.clone()),
+            None,
+            false,
+            None,
+            vec![],
+        )
+        .await
+        .expect_err("7th guest conn must hit UID_CONN_LIMIT while 6 are open");
+    assert_eq!(err7.code, "UID_CONN_LIMIT");
+
+    // Keep all 6 half-open client sockets held open WITHOUT closing or sending PING, wait past 550ms idle timeout
+    tokio::time::sleep(Duration::from_millis(850)).await;
+
+    // Now server MUST have reaped all 6 silent half-open connections; 7th connects immediately!
+    let mut g7_ok = V2Client::connect(&node_a).await;
+    let grant_id_ok = grant.grant_id.clone();
+    assert!(
+        g7_ok
+            .try_auth_tenant_v3(
+                &node_a,
+                &guest,
+                &root.domain_id,
+                None,
+                &grant_id_ok,
+                Some(grant),
+                None,
+                false,
+                None,
+                vec![],
+            )
+            .await
+            .is_ok(),
+        "7th guest conn MUST succeed after v2_idle_timeout_ms reaps silent half-open conns"
+    );
+
+    // Ensure half_open_conns stay in scope until after g7_ok succeeded (proving server reaped them, not client Drop)
+    drop(half_open_conns);
+    drop(g7_ok);
+    drop(owner_mobile);
     node_a.stop().await;
 }
