@@ -39,6 +39,7 @@ export interface CredentialAccess {
 
 interface AttemptOptions {
     signal?: AbortSignal;
+    stopNewRequests?: AbortSignal;
     attemptId?: string;
     onPartial?: (attempt: ProviderAttempt, partial: ProviderPartial) => void | Promise<void>;
     onRetry?: (waiting: boolean, details: { provider: ProviderProtocol; retryAfterMs: number; retryNumber: number; maxRetries: number }) => Promise<void>;
@@ -91,7 +92,12 @@ function identifyFailure(fault: ProviderFault, attempt: ProviderAttempt): Provid
 }
 
 function routeChecked(snapshot: RequestSnapshot, response: NormalizedResponse): NormalizedResponse {
-    response = freezeOwned({ ...response, usage: normalizeScopedProviderUsage(response.usage, snapshot.endpoint) });
+    response = freezeOwned({
+        ...response,
+        requestModelId: response.requestModelId ?? snapshot.modelId,
+        requestEndpoint: response.requestEndpoint ?? snapshot.endpoint,
+        usage: normalizeScopedProviderUsage(response.usage, snapshot.endpoint),
+    });
     const policy = snapshot.profile.routePolicy;
     const wrongModel = response.modelId !== null && !policy.allowedModels.includes(response.modelId);
     const wrongRoute = response.routeId !== null && policy.allowedRoutes.length > 0 && !policy.allowedRoutes.includes(response.routeId);
@@ -131,11 +137,16 @@ export class ProviderDispatcher {
             if (['MEDIA_CODEC_LIMIT', 'STORAGE_CONTENT_LIMIT', 'STORAGE_DECOMPRESS_LIMIT'].includes(persistenceCode)
                 && (failure.rawResponse || failure.partialResponse)) {
                 const raw = failure.rawResponse ?? failure.partialResponse?.raw;
+                const rawBody = typeof raw?.body === 'string' ? raw.body : undefined;
+                const rawStats = rawBody !== undefined
+                    ? { bodyBytes: Buffer.byteLength(rawBody), bodySha256: createHash('sha256').update(rawBody).digest('hex') }
+                    : raw?.rawRef
+                        ? { bodyBytes: raw.rawRef.bodyBytes, bodySha256: raw.rawRef.bodySha256 }
+                        : {};
                 const compact: RecordedFailure = { acceptance: failure.acceptance,
                     error: { ...failure.error, details: { ...failure.error.details,
                         responsePersistence: { code: persistenceCode, completeResponseSaved: false,
-                            ...(raw ? { httpStatus: raw.httpStatus, bodyBytes: Buffer.byteLength(raw.body),
-                                bodySha256: createHash('sha256').update(raw.body).digest('hex') } : {}) } } },
+                            ...(raw ? { httpStatus: raw.httpStatus, ...rawStats } : {}) } } },
                     ...(failure.usage ? { usage: failure.usage } : {}) };
                 try {
                     await this.options.journal.recordFailure(attempt, compact);
@@ -152,9 +163,15 @@ export class ProviderDispatcher {
     async execute(adapter: ProviderAdapter, snapshot: RequestSnapshot, rootBudgetId: string, upperBound: UpperBound,
         options: AttemptOptions = {}): Promise<NormalizedResponse> {
         adapter.validate(snapshot);
+        if (options.stopNewRequests?.aborted) {
+            throw new ProviderFault('E_CANCELLED', '已停止发起新请求，在途请求继续收尾', { acceptance: 'not_sent' });
+        }
+        const queueSignal = options.signal && options.stopNewRequests
+            ? AbortSignal.any([options.signal, options.stopNewRequests])
+            : (options.signal ?? options.stopNewRequests);
         return (this.options.quotaScheduler ?? sharedQuotaScheduler).run(snapshot.profile.quotaScopeId,
             () => this.executeWithinQuota(adapter, snapshot, rootBudgetId, upperBound, options),
-            { signal: options.signal, deadlineAt: snapshot.deadlineAt });
+            { signal: queueSignal, deadlineAt: snapshot.deadlineAt });
     }
 
     private async executeWithinQuota(adapter: ProviderAdapter, snapshot: RequestSnapshot, rootBudgetId: string, upperBound: UpperBound,
@@ -164,6 +181,7 @@ export class ProviderDispatcher {
             await this.checkProfile(snapshot);
             const attempt = prepareAttempt(snapshot, rootBudgetId, index === 0 ? options.attemptId : undefined);
             if (options.signal?.aborted) throw new ProviderFault('E_CANCELLED', '请求发送前已取消', { acceptance: 'not_sent' });
+            if (options.stopNewRequests?.aborted) throw new ProviderFault('E_CANCELLED', '已停止发起新请求，在途请求继续收尾', { acceptance: 'not_sent' });
             attemptTimeout(attempt, this.now());
             const prepared = await this.options.journal.prepareAttempt(attempt, upperBound);
             if (prepared.status === 'committed') return freezeOwned({ ...prepared.response, canExecuteTools: false });
@@ -180,6 +198,7 @@ export class ProviderDispatcher {
             try {
                 const send = async (credential?: string): Promise<NormalizedResponse> => {
                     if (options.signal?.aborted) throw new ProviderFault('E_CANCELLED', '请求发送前已取消', { acceptance: 'not_sent' });
+                    if (options.stopNewRequests?.aborted) throw new ProviderFault('E_CANCELLED', '已停止发起新请求，在途请求继续收尾', { acceptance: 'not_sent' });
                     attemptTimeout(attempt, this.now());
                     const expiry = upperBound.expiresAt ?? snapshot.pricingSnapshot?.expiresAt ?? snapshot.price?.expiresAt;
                     if (expiry && Date.parse(expiry) <= this.now()) throw new ProviderFault('E_PRICE_UNKNOWN', '实际发送前费用上界已过期', { acceptance: 'not_sent' });
@@ -205,22 +224,48 @@ export class ProviderDispatcher {
                     acceptance: fault.acceptance, ...(fault.rawResponse ? { rawResponse: fault.rawResponse } : {}),
                     ...(fault.partialResponse ? { partialResponse: fault.partialResponse } : {}), ...(fault.usage ? { usage: fault.usage } : {}) });
                 const retryable = ['not_sent', 'rejected'].includes(fault.acceptance) && fault.retryable && !failureHasExecutionEvidence(fault)
-                    && ['E_RATE_LIMIT', 'E_PROVIDER_TEMPORARY', 'E_TRANSPORT_UNSENT'].includes(fault.code) && index + 1 < this.maxAttempts;
-                if (!retryable) throw fault;
-                const random = this.options.random?.() ?? Math.random();
-                const jitter = Math.floor(Math.max(0, Math.min(1, random)) * Math.min(30_000, 1000 * 2 ** index));
+                    && (fault.code === 'E_TRANSPORT_UNSENT'
+                        ? fault.acceptance === 'not_sent'
+                        : ['E_RATE_LIMIT', 'E_PROVIDER_TEMPORARY'].includes(fault.code))
+                    && index + 1 < this.maxAttempts;
+                if (!retryable || options.stopNewRequests?.aborted) throw fault;
+                const random = Math.max(0, Math.min(1, this.options.random?.() ?? Math.random()));
                 const provider = snapshot.profile.protocol;
-                const backoff = provider === 'gemini' && fault.acceptance === 'rejected' ? 2000 * 2 ** index : 0;
-                const wait = Math.max(backoff + jitter, fault.retryAfterMs ?? 0);
+                let wait: number;
+                if (fault.code === 'E_TRANSPORT_UNSENT' && fault.acceptance === 'not_sent') {
+                    const baseDelay = index === 0 ? 400 : 1000 * 2 ** (index - 1);
+                    const jitterSpan = index === 0 ? 300 : 600 * 2 ** (index - 1);
+                    wait = Math.max(baseDelay + Math.floor(random * jitterSpan), fault.retryAfterMs ?? 0);
+                } else {
+                    const jitter = Math.floor(random * Math.min(30_000, 1000 * 2 ** index));
+                    const backoff = provider === 'gemini' && fault.acceptance === 'rejected' ? 2000 * 2 ** index : 0;
+                    wait = Math.max(backoff + jitter, fault.retryAfterMs ?? 0);
+                }
                 if (this.now() + wait >= Date.parse(snapshot.deadlineAt)) {
                     throw new ProviderFault('E_RETRY_DEADLINE', '服务商要求等待的时间超过了本次时限，已停止重试', {
                         acceptance: fault.acceptance, retryAfterMs: wait, httpStatus: fault.httpStatus,
-                        attemptId: attempt.attemptId, actionId: snapshot.actionId, nativeCode: fault.nativeCode });
+                        attemptId: attempt.attemptId, actionId: snapshot.actionId, nativeCode: fault.nativeCode,
+                        transportPhase: fault.transportPhase, transportCause: fault.transportCause });
                 }
                 const details = { provider, retryAfterMs: wait, retryNumber: index + 1, maxRetries: this.maxAttempts - 1 };
                 await options.onRetry?.(true, details);
-                await this.sleep(wait, options.signal);
-                await options.onRetry?.(false, details);
+                const retrySignal = options.signal && options.stopNewRequests
+                    ? AbortSignal.any([options.signal, options.stopNewRequests])
+                    : (options.signal ?? options.stopNewRequests);
+                let retryEndedNotified = false;
+                try {
+                    await this.sleep(wait, retrySignal);
+                } catch (sleepError) {
+                    retryEndedNotified = true;
+                    try { await options.onRetry?.(false, details); } catch {}
+                    if (options.stopNewRequests?.aborted && !options.signal?.aborted) throw fault;
+                    throw sleepError;
+                } finally {
+                    if (!retryEndedNotified) {
+                        await options.onRetry?.(false, details);
+                    }
+                }
+                if (options.stopNewRequests?.aborted) throw fault;
                 continue;
             }
             response = routeChecked(snapshot, response);

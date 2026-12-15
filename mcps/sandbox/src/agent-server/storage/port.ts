@@ -1,5 +1,5 @@
 import type { AgentEvent, JsonValue, RetainPolicy, RpcResult } from '../protocol.js';
-import { AgentFault } from '../protocol.js';
+import { AgentFault, canonicalJson } from '../protocol.js';
 
 export type StoreKind = 'conversation' | 'run' | 'input' | 'step' | 'interaction' | 'control' | 'eventAck';
 
@@ -238,8 +238,74 @@ export interface StoreRecordQuery {
 export interface StoreEventQuery {
     conversationId: string;
     afterSeq: string;
+    beforeSeq?: string;
+    direction?: 'forward' | 'backward';
     limit: number;
     maxBytes: number;
+}
+
+export const EMPTY_JSON_ARRAY_BYTES = 2;
+const HISTORY_VALUE_FIELD_BYTES = ',"value":'.length;
+const MAX_INLINE_HISTORY_VALUE_BYTES = 64 * 1024;
+const MAX_EVENT_SEQ = 9223372036854775807n;
+
+export function jsonArrayEntryBytes(value: unknown, entryCount: number): number {
+    return Buffer.byteLength(canonicalJson(value)) + (entryCount ? 1 : 0);
+}
+
+export function inlineHistoryValue(item: HistoryItem, referenceBytes: number, remainingBytes: number, readValue: () => JsonValue): number {
+    const { rawBytes } = item.objectRef;
+    if (rawBytes > MAX_INLINE_HISTORY_VALUE_BYTES || referenceBytes + HISTORY_VALUE_FIELD_BYTES + rawBytes > remainingBytes) return referenceBytes;
+    const value = readValue();
+    const inlineBytes = referenceBytes + HISTORY_VALUE_FIELD_BYTES + Buffer.byteLength(canonicalJson(value));
+    if (inlineBytes > remainingBytes) return referenceBytes;
+    item.value = value;
+    return inlineBytes;
+}
+
+export function eventPageBounds(query: StoreEventQuery): {
+    afterSeq: bigint;
+    beforeSeq: bigint | undefined;
+    backward: boolean;
+} {
+    const parseSeq = (value: unknown) => typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value) ? BigInt(value) : undefined;
+    const afterSeq = parseSeq(query.afterSeq);
+    const beforeSeq = parseSeq(query.beforeSeq);
+    if (!Number.isInteger(query.limit) || query.limit < 1 || query.limit > 200
+        || !Number.isInteger(query.maxBytes) || query.maxBytes < 1 || query.maxBytes > 512 * 1024
+        || afterSeq === undefined || afterSeq > MAX_EVENT_SEQ
+        || (query.beforeSeq !== undefined && (beforeSeq === undefined || beforeSeq > MAX_EVENT_SEQ))
+        || (query.direction !== undefined && query.direction !== 'forward' && query.direction !== 'backward')) {
+        throw new AgentFault('INVALID_PARAMS', '事件分页参数无效');
+    }
+    return { afterSeq, beforeSeq, backward: query.direction === 'backward' };
+}
+
+export function collectEventPage(query: StoreEventQuery, count: number, readEvent: (index: number) => AgentEvent,
+    byteLimit = query.maxBytes): StorePage<AgentEvent> {
+    const items: AgentEvent[] = [];
+    let bytes = EMPTY_JSON_ARRAY_BYTES;
+    for (let index = 0; index < Math.min(query.limit, count); index++) {
+        const event = readEvent(index);
+        const requiredBytes = bytes + jsonArrayEntryBytes(event, items.length);
+        if (requiredBytes > byteLimit) {
+            if (!items.length) throw new AgentFault('FRAME_TOO_LARGE', '首个事件超过当前maxBytes，请增大读取预算', { requiredBytes });
+            break;
+        }
+        items.push(event);
+        bytes = requiredBytes;
+    }
+    if (bytes > byteLimit) throw new AgentFault('FRAME_TOO_LARGE', '空事件数组超过当前maxBytes', { requiredBytes: bytes });
+    const anchor = query.direction === 'backward' ? query.beforeSeq ?? null : query.afterSeq;
+    return { items, nextCursor: items.at(-1)?.eventSeq ?? anchor, hasMore: items.length < count };
+}
+
+export interface StoreAttemptIdentity {
+    attemptId: string;
+    modelId: string;
+    endpoint: string;
+    toolsAuthorized: boolean;
+    state: string;
 }
 
 export interface StoreCapabilities {
@@ -282,6 +348,7 @@ export interface StorePort {
     readonly capabilities: StoreCapabilities;
     getRecord<Value = Record<string, unknown>>(key: StoreKey): Promise<StoreRecord<Value> | undefined>;
     readModelStepPairings?(query: ModelStepPairingQuery): Promise<ModelStepPairing[]>;
+    readAttemptIdentities?(conversationId: string, attemptIds: string[]): Promise<StoreAttemptIdentity[]>;
     listRecords<Value = Record<string, unknown>>(query: StoreRecordQuery): Promise<StorePage<StoreRecord<Value>>>;
     getReceipt(key: ReceiptKey): Promise<StoredReceipt | undefined>;
     findReceiptConversations?(query: { principalId: string; clientId: string; clientCommandId: string; limit?: number }): Promise<string[]>;

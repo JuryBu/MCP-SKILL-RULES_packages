@@ -15,7 +15,8 @@ import { checkAbort, ContextFault } from './errors.js';
 import { hasNativeSignature, renderSummaryView } from './view.js';
 import { estimateNativeTextView, validateContextEstimateForView } from './input-estimate.js';
 import { freezeNativeHistoryView } from './native-view-build.js';
-import { appendTransferredHistory, preflightHistoryTransfer, validateHistoryTransferBoundary } from '../providers/history-transfer.js';
+import { appendHistoryForBuild, needsMalformedChatHistoryRaw, validateHistoryTransferBoundary } from '../providers/history-transfer.js';
+import type { ReplayIdentity, ReplayReadCache } from './replay-read.js';
 import type { HistoryExchange, HistoryTransfer } from '../providers/history-transfer.js';
 import { historicalToolGroup } from './history-tool-outcomes.js';
 import type { HistoricalToolResultResolver } from './history-tool-outcomes.js';
@@ -67,11 +68,18 @@ export interface ContextBuildViewInput {
     readItem?: (item: HistoryItem, bounds: { maxReadBytes: number; signal: AbortSignal }) => Promise<JsonValue>;
     nativeCompatible?: (source: { protocol: string; model: string | null; signed: boolean }, target: { protocol: string; model: string }) => boolean;
     targetEndpoint?: string;
-    resolveHistoryIdentity?: (item: HistoryItem, response: NormalizedResponse) => Promise<{ modelId: string | null; endpoint?: string }>;
+    resolveHistoryIdentity?: ((item: HistoryItem, response: NormalizedResponse) => Promise<ReplayIdentity>) & {
+        prefetch?: (ids: string[]) => Promise<void>;
+        originalRaw?: (response: NormalizedResponse) => Promise<NormalizedResponse['raw'] | undefined>;
+    };
+    replayCache?: ReplayReadCache;
     estimateView?: ContextViewEstimator;
+    projectionRoute?: string;
+    calibrateBackground?: (history: ContextVersionState, view: NativeSendView, estimate: ContextEstimate) => ContextEstimate;
     compression?: Omit<ContextStepInput, 'conversationId' | 'estimate'>;
     readTailReuse?: 'offer' | 'consume';
     dynamicContext?: string | (() => Promise<string>);
+    readonly transientUserFeedback?: string;
 }
 
 interface CachedReadTail {
@@ -115,7 +123,10 @@ export interface ContextCompactResult {
     handle: CompactionHandle | null;
 }
 
-export interface ContextExecutionViewInput { tools?: FunctionTool[] }
+export interface ContextExecutionViewInput {
+    tools?: FunctionTool[];
+    readonly transientUserFeedback?: string;
+}
 export type ContextPrepareView = (context: ExecutorContext, plan: ExecutionPlan, input?: ContextExecutionViewInput) => Promise<PreparedExecutionView>;
 export type ContextExecutionViewOverrides = Partial<Omit<ContextBuildViewInput, 'conversationId' | 'context' | 'adapter' | 'modelId'>>;
 export type ContextExecutionViewResolver = (context: ExecutorContext, plan: ExecutionPlan, input?: ContextExecutionViewInput) => ContextExecutionViewOverrides | Promise<ContextExecutionViewOverrides>;
@@ -340,6 +351,7 @@ export class ContextService {
         let replayIndex = 0;
         let pages = 0;
         let reachedCovered = false;
+        const referencesOnly = input.replayCache?.hasCoverage(input.conversationId);
         const readValue = (item: HistoryItem): JsonValue | Promise<JsonValue> => {
             if (input.readItem) return input.readItem(item, { maxReadBytes: this.maxReadBytes, signal: input.context.signal });
             if (item.objectRef.rawBytes > this.maxReadBytes) throw new ContextFault('SOURCE_GAP', '大原生内容需要有界readItem回调', { itemId: item.itemId, requiredCallback: 'readItem' });
@@ -348,7 +360,8 @@ export class ContextService {
         do {
             checkAbort(input.context.signal);
             const page = replayPages ? replayPages[replayIndex++]
-                : await input.context.readHistory({ cursor, direction: 'backward', limit: this.pageSize, maxBytes: this.maxReadBytes });
+                : await input.context.readHistory({ cursor, direction: 'backward', limit: this.pageSize, maxBytes: this.maxReadBytes,
+                    ...(referencesOnly ? { includeValues: false } : {}) });
             if (!page) throw new ContextFault('SOURCE_GAP', '复用历史页未覆盖原完整尾部');
             pages++;
             if (!metadata) metadata = { historyEpoch: page.historyEpoch, appendSeq: page.appendSeq, viewRevision: page.viewRevision };
@@ -372,15 +385,18 @@ export class ContextService {
                 if (item.objectRef.rawBytes > MAX_ORDINARY_HISTORY_BYTES && (item.kind !== 'model_step' || item.role !== 'assistant' || !input.readItem)) {
                     throw new ContextFault('INPUT_BUDGET', '普通历史正文超过32MiB材料预算', { itemId: item.itemId });
                 }
-                const cachedValue = replayPages ? offered?.values.get(item.contentId) : undefined;
-                let value = cachedValue !== undefined ? cachedValue : await readValue(item);
-                let matchesReference = historyMatchesReference(item, value);
-                if (cachedValue !== undefined && !matchesReference) {
-                    value = await readValue(item);
-                    matchesReference = historyMatchesReference(item, value);
-                }
-                if (!matchesReference) {
-                    throw new ContextFault('HISTORY_STALE', '原生尾部正文与不可变历史引用不一致', { itemId: item.itemId });
+                let value: JsonValue;
+                if (input.replayCache) {
+                    value = await input.replayCache.read(input.conversationId, page.historyEpoch, item, this.maxReadBytes, input.context.signal);
+                } else {
+                    const cachedValue = replayPages ? offered?.values.get(item.contentId) : undefined;
+                    if (cachedValue !== undefined && historyMatchesReference(item, cachedValue)) value = cachedValue;
+                    else {
+                        value = await readValue(item);
+                        if (!historyMatchesReference(item, value)) {
+                            throw new ContextFault('HISTORY_STALE', '原生尾部正文与不可变历史引用不一致', { itemId: item.itemId });
+                        }
+                    }
                 }
                 const inlineMedia = hasInlineHistoryMedia(value);
                 if (inlineMedia) validateMediaHistoryExpansion(value);
@@ -389,7 +405,8 @@ export class ContextService {
                     const model = item.kind === 'model_step' && item.role === 'assistant' ? objectValue(value) : null;
                     const sourceProtocol = typeof model?.protocol === 'string' ? model.protocol : item.providerProtocol;
                     const nativeReplay = model?.kind === 'model' && sourceProtocol === input.adapter.protocol;
-                    ordinarySourceBytes += nativeReplay ? materialBytes : item.objectRef.rawBytes;
+                    ordinarySourceBytes += nativeReplay || (input.replayCache && model?.kind === 'model')
+                        ? materialBytes : item.objectRef.rawBytes;
                     if (ordinarySourceBytes > MAX_ORDINARY_HISTORY_BYTES) throw new ContextFault('INPUT_BUDGET', '普通历史累计正文超过32MiB材料预算');
                 }
                 if (bytes + materialBytes > maxViewBytes) throw new ContextFault('INPUT_BUDGET', '实际原生重放材料超过发送视图预算',
@@ -407,6 +424,16 @@ export class ContextService {
         if (coveredEndSeq > metadata.appendSeq) throw new ContextFault('PARENT_STALE', '摘要覆盖位置超过当前历史');
         const historyVersion = metadata;
         const rawTail = selected.reverse();
+        input.replayCache?.cover(input.conversationId, historyVersion.historyEpoch, rawTail);
+        if (input.resolveHistoryIdentity?.prefetch) {
+            const attemptIds = rawTail.flatMap(item => {
+                if (item.kind !== 'model_step') return [];
+                const response = objectValue(objectValue(values.get(item.contentId))?.response);
+                return typeof response?.attemptId === 'string' ? [response.attemptId] : [];
+            });
+            await input.resolveHistoryIdentity.prefetch(attemptIds);
+            checkAbort(input.context.signal);
+        }
         const attachmentManifest: { itemId: string; objectHash: string; references?: JsonValue; nativeMedia?: JsonValue }[] = [];
         let view = await (input.injectSummary ?? injectSummaryText)(structuredClone(input.baseView), rendered.text);
         const historyTransferProvenance: HistoryTransfer['provenance'][] = [];
@@ -444,7 +471,7 @@ export class ContextService {
             else {
                 if (results.length) throw new ContextFault('NATIVE_PAIRING', '无工具调用的原生响应带了工具结果');
             }
-            const identity = input.resolveHistoryIdentity ? await input.resolveHistoryIdentity(item, response)
+            const identity: ReplayIdentity = input.resolveHistoryIdentity ? await input.resolveHistoryIdentity(item, response)
                 : { modelId: typeof content.requestModelId === 'string' ? content.requestModelId : response.modelId,
                     ...(typeof content.requestEndpoint === 'string' ? { endpoint: content.requestEndpoint } : {}) };
             const sourceProtocol = typeof content.protocol === 'string' ? content.protocol : item.providerProtocol ?? '';
@@ -452,19 +479,29 @@ export class ContextService {
                 throw new ContextFault('PROTOCOL_INCOMPATIBLE', '历史原生协议缺少可核实的发送适配', { itemId: item.itemId, sourceProtocol });
             }
             const exchange: HistoryExchange = { itemId: item.itemId, sourceProtocol: sourceProtocol as HistoryExchange['sourceProtocol'],
+                ...(identity.sourceAttempt ? { sourceAttempt: identity.sourceAttempt } : {}),
                 sourceModelId: identity.modelId, ...(identity.endpoint ? { sourceEndpoint: identity.endpoint } : {}), response, results: nativeResults };
-            const target = { protocol: input.adapter.protocol, modelId: input.modelId, ...(input.targetEndpoint ? { endpoint: input.targetEndpoint } : {}) };
-            const preflight = preflightHistoryTransfer([exchange], target);
-            if (!preflight.allowed) throw new AgentFault(preflight.issues[0].code, preflight.issues[0].reason,
-                { target: preflight.target, issues: preflight.issues, checkedItems: preflight.checkedItems });
             if (input.nativeCompatible && !input.nativeCompatible({ protocol: sourceProtocol, model: identity.modelId,
                 signed: hasNativeSignature(response.replayMessages) || response.blocks.some(block => typeof block.thoughtSignature === 'string') },
             { protocol: input.adapter.protocol, model: input.modelId })) {
                 throw new ContextFault('PROTOCOL_INCOMPATIBLE', '调用方的历史兼容检查尚未通过', { itemId: item.itemId });
             }
-            const transferred = appendTransferredHistory(input.adapter, view, exchange, input.modelId, input.targetEndpoint);
-            view = transferred.view;
-            historyTransferProvenance.push(transferred.provenance);
+            try {
+                if (needsMalformedChatHistoryRaw(exchange)) {
+                    const raw = await input.resolveHistoryIdentity?.originalRaw?.(response);
+                    checkAbort(input.context.signal);
+                    if (raw) exchange.response = { ...response, raw };
+                }
+                const transferred = appendHistoryForBuild(input.adapter, view, exchange, input.modelId, input.targetEndpoint);
+                view = transferred.view;
+                historyTransferProvenance.push(transferred.provenance);
+            } catch (error) {
+                if (!(error instanceof AgentFault) || (!error.code.startsWith('E_HISTORY_') && error.code !== 'E_TOOL_PAIRING')) throw error;
+                const target = { protocol: input.adapter.protocol, modelId: input.modelId, ...(input.targetEndpoint ? { endpoint: input.targetEndpoint } : {}) };
+                const nativeRefs = [...response.blocks.map(block => block.nativeRef), ...response.toolCalls.map(call => call.nativeRef)];
+                throw new AgentFault(error.code, error.message, { target, checkedItems: 1,
+                    issues: [{ itemId: item.itemId, code: error.code, reason: error.message, nativeRefs }] }, error.mayHaveStarted);
+            }
             pending = null;
         };
         for (const item of rawTail) {
@@ -495,10 +532,12 @@ export class ContextService {
         validateHistoryTransferBoundary(view, historyTransferProvenance);
         const dynamic = typeof input.dynamicContext === 'function' ? await input.dynamicContext() : input.dynamicContext;
         if (dynamic) view = appendDynamicContext(view, dynamic);
+        if (input.transientUserFeedback) view = appendPlainUser(view, input.transientUserFeedback);
         if (Buffer.byteLength(canonicalJson(view)) > maxViewBytes) throw new ContextFault('INPUT_BUDGET', '完整原生发送视图超过明确内存预算', { maxViewBytes });
         view = freezeNativeHistoryView(view);
-        const estimate = input.estimateView ? await input.estimateView(view, { baseView: input.baseView, summaryTokens: rendered.tokens })
+        const measured = input.estimateView ? await input.estimateView(view, { baseView: input.baseView, summaryTokens: rendered.tokens })
             : estimateNativeTextView(view, { baseView: input.baseView, summaryTokens: rendered.tokens }, this.countTokens);
+        const estimate = !renderedSummary && input.calibrateBackground ? input.calibrateBackground(metadata, view, measured) : measured;
         checkAbort(input.context.signal);
         validateContextEstimateForView(estimate, view, { modelId: input.modelId, adapterVersion: input.adapter.version });
         if (input.readTailReuse === 'offer') this.offerReadTail(input.conversationId, { context: input.context, coveredEndSeq,
@@ -530,14 +569,15 @@ export class ContextService {
     }
 
     createPrepareView(resolve?: ContextExecutionViewResolver, onBuilt?: (result: ContextBuildViewResult,
-        details: { conversationId: string; modelId: string; configFingerprint: string | null; estimateBasis: ContextEstimateBasis }) => void): ContextPrepareView {
+        details: { conversationId: string; modelId: string; configFingerprint: string | null; estimateBasis: ContextEstimateBasis; projectionRoute?: string }) => void): ContextPrepareView {
         return async (context, plan, input): Promise<PreparedExecutionView> => {
             const overrides = await resolve?.(context, plan, input) ?? {};
             const baseView = { ...(overrides.baseView ?? { protocol: plan.adapter.protocol }), ...(input?.tools ? { tools: input.tools } : {}) };
             const result = await this.buildView({ ...overrides, conversationId: context.snapshot.conversationId,
                 context, adapter: plan.adapter, modelId: plan.modelId,
-                parameters: plan.parameters, baseView });
+                parameters: plan.parameters, baseView, transientUserFeedback: input?.transientUserFeedback });
             onBuilt?.(result, { conversationId: context.snapshot.conversationId, modelId: plan.modelId, configFingerprint: overrides.compression?.config.configFingerprint ?? null,
+                projectionRoute: overrides.projectionRoute,
                 estimateBasis: result.estimate.tokenCountEvidence ? 'provider_native_count_tokens'
                     : overrides.estimateView || this.countTokens !== conservativeTextTokens ? 'injected_estimator' : 'native_view_utf8_upper_bound' });
             return { view: result.view, history: { historyEpoch: result.history.historyEpoch,

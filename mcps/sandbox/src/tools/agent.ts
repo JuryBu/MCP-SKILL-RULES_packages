@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { AgentClient } from '../agent-client/client.js';
-import { AgentFault, METHOD_SPECS, failure, validateParams, type RpcResult } from '../agent-server/protocol.js';
+import { AgentFault, METHOD_SPECS, failure, validateParams, type AgentEvent, type JsonValue, type RpcResult } from '../agent-server/protocol.js';
+import { compactTailEvents } from '../agent-server/rpc-observation.js';
+import { formatRunCompactionLines, formatRunMetricsLines, readableRunResult } from '../agent-server/rpc-failure-artifact.js';
 import { touchActivity } from '../lifecycle.js';
 import { trackColdWorkerCall } from '../cold-worker-mode.js';
 
@@ -102,12 +104,239 @@ export async function handleAgentCall(input: unknown): Promise<RpcResult> {
     }
 }
 
-export function presentAgentResult(result: RpcResult) {
+export interface PresentAgentResultContext {
+    action?: string;
+    params?: Record<string, unknown>;
+}
+
+const COMPACT_MCP_TARGET_BYTES = 8800;
+
+function rec(value: unknown): Record<string, unknown> {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function isAlertState(data: Record<string, unknown> | undefined, nestedRun: Record<string, unknown> | undefined): boolean {
+    const check = (target: Record<string, unknown> | undefined): boolean => {
+        if (!target) return false;
+        return target.state === 'failed'
+            || target.state === 'outcome_unknown'
+            || target.resultStatus === 'unknown'
+            || (target.state === 'paused' && target.stopReason === 'PROVIDER_TRUNCATED')
+            || Boolean(target.failure);
+    };
+    return check(data) || check(nestedRun);
+}
+
+function summarizeTailEventLine(event: AgentEvent): string {
+    const payload = rec(event.payload);
+    const seqTag = event.eventSeq ? `#${event.eventSeq}` : '';
+    if (event.type === 'run.progress') {
+        const partial = rec(payload.partial);
+        const phase = typeof payload.phase === 'string' ? payload.phase : '';
+        const coalesced = typeof payload.coalescedCount === 'number' && payload.coalescedCount > 1
+            ? `×${payload.coalescedCount}` : '';
+        const textPreview = typeof partial.textDelta === 'string' && partial.textDelta.trim()
+            ? partial.textDelta.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+        const thoughtPreview = typeof partial.thoughtDelta === 'string' && partial.thoughtDelta.trim()
+            ? `思考:${partial.thoughtDelta.replace(/\s+/g, ' ').trim().slice(0, 50)}` : '';
+        const stallMsg = typeof rec(payload.streamStallWarning).message === 'string'
+            ? `告警:${String(rec(payload.streamStallWarning).message).slice(0, 80)}` : '';
+        const detail = [phase, coalesced, stallMsg, textPreview, thoughtPreview].filter(Boolean).join(' · ');
+        return `- [${seqTag}] ${event.type}${detail ? ` (${detail})` : ''}`;
+    }
+    const reason = typeof payload.stopReason === 'string' ? payload.stopReason
+        : typeof payload.phase === 'string' ? payload.phase
+            : typeof payload.stepId === 'string' ? `step=${payload.stepId}` : '';
+    return `- [${seqTag}] ${event.type}${reason ? ` · ${reason}` : ''}`;
+}
+
+function presentCompactObserveResult(result: RpcResult, data: Record<string, unknown>, nestedRun: Record<string, unknown>) {
+    const view = data.view === 'tail' ? 'tail' : 'summary';
+    const rawEvents = Array.isArray(data.events) ? data.events as AgentEvent[] : [];
+    const compactedEvents = view === 'tail'
+        ? compactTailEvents(rawEvents, { maxEvents: 10, maxBytes: 2200, maxDeltaChars: 240 })
+        : [];
+    const visibleRaw = typeof data.visibleText === 'string' ? data.visibleText : '';
+    const artifacts = Array.isArray(data.resultArtifacts) ? data.resultArtifacts.map(rec) : [];
+    const resultRef = rec(data.resultRef);
+    const failureArtifact = rec(data.failureArtifact);
+
+    const buildText = (maxVisibleChars: number, maxEventLines: number): string => {
+        const state = typeof nestedRun.state === 'string' ? nestedRun.state : 'unknown';
+        const phase = typeof nestedRun.phase === 'string' && nestedRun.phase ? nestedRun.phase : '';
+        const stopReason = typeof nestedRun.stopReason === 'string' && nestedRun.stopReason ? nestedRun.stopReason : '';
+        const runId = typeof nestedRun.runId === 'string' ? nestedRun.runId : '';
+        const lines: string[] = [
+            `### 执行观察（${view}）· ${state}${phase ? ` · ${phase}` : ''}${stopReason ? ` · ${stopReason}` : ''}`,
+            [
+                runId ? `runId=${runId}` : null,
+                `final=${Boolean(data.final)}`,
+                `partial=${Boolean(data.partial)}`,
+                `hasMore=${Boolean(data.hasMore)}`,
+                nestedRun.resultStatus !== undefined && nestedRun.resultStatus !== null ? `resultStatus=${String(nestedRun.resultStatus)}` : null,
+            ].filter(Boolean).join(' · '),
+        ];
+
+        const compactionLines = formatRunCompactionLines(nestedRun.compaction);
+        const metricsLines = formatRunMetricsLines(nestedRun.metrics);
+        if (compactionLines.length) lines.push(...compactionLines);
+        if (metricsLines.length) lines.push(...metricsLines);
+
+        if (isAlertState(data, nestedRun)) {
+            const rawPresText = result.presentation?.text
+                ?? readableRunResult({ ok: true, data: nestedRun as unknown as JsonValue }).presentation?.text
+                ?? '';
+            if (rawPresText) {
+                const alertText = rawPresText
+                    .split('\n\n')
+                    .filter((block: string) => !block.startsWith('执行统计：') && !block.startsWith('耗时分布：')
+                        && !block.startsWith('Token 与缓存：') && !block.startsWith('压缩进度：'))
+                    .join('\n\n')
+                    .trim();
+                if (alertText) lines.push(alertText);
+            }
+        }
+
+        if (visibleRaw) {
+            const clipped = visibleRaw.length > maxVisibleChars;
+            const snippet = clipped
+                ? `${visibleRaw.slice(0, maxVisibleChars)}\n...（可见正文已裁剪至 ${maxVisibleChars}/${visibleRaw.length} 字符${typeof resultRef.artifactId === 'string' ? `，完整原件见 ${resultRef.artifactId}` : ''}）`
+                : visibleRaw;
+            lines.push(`#### 可见正文\n${snippet}`);
+        } else if (data.resultPreviewTruncated === true && typeof resultRef.artifactId === 'string') {
+            lines.push(`可见正文未内联展开，完整原件见 \`${resultRef.artifactId}\`。`);
+        }
+
+        if (artifacts.length) {
+            const artLines = artifacts.slice(0, 8).map(art =>
+                `- \`${String(art.artifactId ?? '')}\`${art.mime ? ` (${String(art.mime)})` : ''}${art.absolutePath ? ` · ${String(art.absolutePath)}` : ''}`);
+            lines.push(`#### 产物摘要（${artifacts.length} 项）\n${artLines.join('\n')}`);
+        }
+
+        if (view === 'tail' && compactedEvents.length && maxEventLines > 0) {
+            const shown = compactedEvents.slice(-maxEventLines);
+            lines.push(`#### 最近事件（${shown.length} 条，已紧凑合并）\n${shown.map(summarizeTailEventLine).join('\n')}`);
+        }
+
+        const refs = [
+            typeof data.snapshotCursor === 'string' ? `snapshotCursor=${data.snapshotCursor}` : null,
+            typeof data.nextCursor === 'string' ? `nextCursor=${data.nextCursor}` : null,
+            typeof resultRef.artifactId === 'string' ? `resultRef=${resultRef.artifactId}` : null,
+            typeof failureArtifact.artifactId === 'string' ? `failureArtifact=${failureArtifact.artifactId}` : null,
+        ].filter(Boolean);
+        if (refs.length) lines.push(refs.join(' · '));
+        return lines.join('\n\n');
+    };
+
+    const compactRunForStructured = (stripStepSamples: boolean): Record<string, unknown> => {
+        const metrics = rec(nestedRun.metrics);
+        if (!stripStepSamples || Object.keys(metrics).length === 0 || !Array.isArray(metrics.stepSamples)) {
+            return nestedRun;
+        }
+        const { stepSamples: _samples, ...compactMetrics } = metrics;
+        return { ...nestedRun, metrics: compactMetrics };
+    };
+
+    const buildStructured = (opts: { omitVisibleText: boolean; maxEvents: number; stripStepSamples: boolean }) => {
+        const { presentation: _ignoredPresentation, ...restResult } = result;
+        const { visibleText: _vt, events: _ev, run: _run, ...restData } = data;
+        const eventsForStruct = view === 'tail' ? compactedEvents.slice(-opts.maxEvents) : [];
+        return {
+            ...restResult,
+            data: {
+                ...restData,
+                run: compactRunForStructured(opts.stripStepSamples),
+                events: eventsForStruct,
+                ...(opts.omitVisibleText
+                    ? { visibleTextInContent: true, visibleTextChars: visibleRaw.length }
+                    : { visibleText: visibleRaw }),
+            },
+        };
+    };
+
+    const attempts: Array<{ maxVisible: number; maxEventLines: number; omitVisibleText: boolean; structEvents: number; stripSamples: boolean }> = [
+        { maxVisible: 3200, maxEventLines: 10, omitVisibleText: false, structEvents: 10, stripSamples: false },
+        { maxVisible: 3200, maxEventLines: 10, omitVisibleText: true, structEvents: 10, stripSamples: true },
+        { maxVisible: 2400, maxEventLines: 8, omitVisibleText: true, structEvents: 6, stripSamples: true },
+        { maxVisible: 1600, maxEventLines: 5, omitVisibleText: true, structEvents: 3, stripSamples: true },
+        { maxVisible: 900, maxEventLines: 3, omitVisibleText: true, structEvents: 1, stripSamples: true },
+    ];
+
+    for (const plan of attempts) {
+        const text = buildText(plan.maxVisible, plan.maxEventLines);
+        const structuredContent = buildStructured({
+            omitVisibleText: plan.omitVisibleText,
+            maxEvents: plan.structEvents,
+            stripStepSamples: plan.stripSamples,
+        });
+        const envelope = { content: [{ type: 'text' as const, text }], structuredContent, isError: false };
+        if (Buffer.byteLength(JSON.stringify(envelope), 'utf8') <= COMPACT_MCP_TARGET_BYTES) {
+            return envelope;
+        }
+    }
+
+    const fallbackText = buildText(600, 2);
+    const fallbackStructured = buildStructured({ omitVisibleText: true, maxEvents: 0, stripStepSamples: true });
+    return { content: [{ type: 'text' as const, text: fallbackText }], structuredContent: fallbackStructured, isError: false };
+}
+
+function presentExportResult(result: RpcResult, data: Record<string, unknown>) {
+    const format = data.format === 'jsonl' ? 'jsonl' : 'markdown';
+    const bodyText = format === 'jsonl'
+        ? (typeof data.jsonl === 'string' ? data.jsonl : '')
+        : (typeof data.markdown === 'string' ? data.markdown : '');
+    const truncatedIds = Array.isArray(data.truncatedContentIds) ? data.truncatedContentIds.map(String) : [];
+    const metaParts = [
+        `format=${format}`,
+        typeof data.conversationId === 'string' ? `conversationId=${data.conversationId}` : null,
+        data.historyEpoch !== undefined ? `historyEpoch=${String(data.historyEpoch)}` : null,
+        data.appendSeq !== undefined ? `appendSeq=${String(data.appendSeq)}` : null,
+        data.viewRevision !== undefined ? `viewRevision=${String(data.viewRevision)}` : null,
+        `hasMore=${Boolean(data.hasMore)}`,
+        typeof data.nextCursor === 'string' && data.nextCursor ? `nextCursor=${data.nextCursor}` : null,
+        `partial=${Boolean(data.partial)}`,
+        truncatedIds.length ? `truncatedContentIds=${truncatedIds.join(',')}` : null,
+    ].filter(Boolean);
+    const footer = `导出元信息：${metaParts.join(' · ')}`;
+    const text = format === 'jsonl'
+        ? bodyText
+        : (bodyText ? `${bodyText}\n\n---\n${footer}` : footer);
+
+    const { presentation: _ignoredPresentation, ...restResult } = result;
+    const { markdown: _md, jsonl: _jl, ...restData } = data;
+    const structuredContent = {
+        ...restResult,
+        data: {
+            ...restData,
+            ...(format === 'jsonl'
+                ? { jsonlInContent: true, jsonlChars: bodyText.length }
+                : { markdownInContent: true, markdownChars: bodyText.length }),
+        },
+    };
+    return { content: [{ type: 'text' as const, text }], structuredContent, isError: false };
+}
+
+export function presentAgentResult(result: RpcResult, context?: PresentAgentResultContext) {
     const data = result.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined;
     const nestedRun = data?.run && typeof data.run === 'object' && !Array.isArray(data.run) ? data.run as Record<string, unknown> : undefined;
+
+    if (result.ok && data) {
+        const isExport = context?.action === 'conversations.export'
+            || (data.source === 'original_history' && (data.format === 'markdown' || data.format === 'jsonl') && typeof data.conversationId === 'string');
+        if (isExport) return presentExportResult(result, data);
+
+        const isCompactObserve = (context?.action === 'runs.observe' || data.source === 'runtime_event_log')
+            && nestedRun !== undefined
+            && (data.view === 'summary' || data.view === 'tail');
+        if (isCompactObserve) return presentCompactObserveResult(result, data, nestedRun);
+    }
+
     const stopReason = typeof data?.stopReason === 'string' && data.stopReason ? data.stopReason
         : typeof nestedRun?.stopReason === 'string' && nestedRun.stopReason ? nestedRun.stopReason : undefined;
-    const presentation = result.presentation?.text ?? (!result.ok ? `### 调用未完成\n\n${result.error?.message ?? '请查看原始错误。'}` : undefined);
+    const useMarkdownPresentation = !result.ok || (Boolean(result.presentation?.text) && isAlertState(data, nestedRun));
+    const presentation = useMarkdownPresentation
+        ? (result.presentation?.text ?? (!result.ok ? `### 调用未完成\n\n${result.error?.message ?? '请查看原始错误。'}` : undefined))
+        : undefined;
     const fields = { queryOk: result.ok, ...(data?.state !== undefined ? { executionState: data.state } : {}),
         ...(data?.resultStatus !== undefined ? { resultStatus: data.resultStatus } : {}),
         ...(stopReason !== undefined ? { stopReason } : {}),
@@ -120,9 +349,11 @@ export function presentAgentResult(result: RpcResult) {
 export function registerAgent(server: McpServer): void {
     const description = '外部API模型会话入口，与人工sandbox_agent CLI共用独立Agent Server。'
         + '用户指定或任务确需外部模型时使用；普通辅助继续使用宿主原生子代理和工具。callerHost/callerConversationId显式标识外部主调用方，params.conversationId标识Agent会话。'
-        + 'action为正式RPC方法，params按该方法schema填写，server.info返回实际已安装能力与异步终态事件配置，server.describeMethod可查任意方法参数与示例。创建须选temporary/ttl/archive，ttl须给时长。'
-        + '调用models.get可查看模型完整能力与溯源（生图模型含imageGeneration多参考图上限、支持分辨率与宽高比）；传递多张本地参考图先调conversations.references.prepare(kind="file",source=本地路径)，再放进runs.start/startInteractive的input.references数组。'
-        + '异步执行支持可选onTerminalEvent在终态/等待批准时向已配置的本机事件发射器发出脱敏事件（同步写入runtime/run-terminal-events.jsonl）；调用方配合communication_events(provider="local_event",source={topic_pattern:"sandbox.run.*"},match={conditions:[{field:"callerHost",op:"eq",value:"<宿主>"},{field:"callerConversationId",op:"eq",value:"<当前对话ID>"}]})即可自动单方定向唤醒，避免盲挂固定定时器等待。'
+        + 'action为正式RPC方法，params按该方法schema填写，server.info返回实际已安装能力与异步终态事件配置，server.describeMethod可查任意方法参数与开箱示例。创建须选temporary/ttl/archive，ttl须给时长。'
+        + '开箱默认与最佳实践：1) 压缩模型不手配时服务端也会自动降思考档防慢烧；如需独立更快/更省的压缩模型或单对话压缩窗口，可在conversations.create/update的options中设compressionModelSelection与contextPolicy.localContextWindowTokens，并用conversations.context查看生效参数与调优提示；'
+        + '2) 服务端已配event-hooks.json时，MCP发起的runs.start/runs.startInteractive默认自动发射6态终态/等待事件sandbox.run.<state>（succeeded/failed/cancelled/paused/outcome_unknown/waiting），无需每次手开；关闭传onTerminalEvent:{enabled:false}，定向分组传onTerminalEvent:{enabled:true,topic:"sandbox.run.<自定义>"}；订阅communication_events(provider="local_event",source={topic_pattern:"sandbox.run.*"})时匹配条件直接写顶层callerHost与callerConversationId（切勿加payload.前缀）；'
+        + '3) 查结果或进度首选runs.observe(view="summary"或"tail")（自动合并碎progress并含run.metrics与run.compaction，稳控10KiB内不落盘），查近期对话首选conversations.export(format="markdown",lastRounds=5)（默认omit省略思考保持清爽、fold首尾折叠工具输出，需看思考传thoughtMode="fold"或"full"）。'
+        + '调用models.get可查看模型完整能力、上下文窗口与maxOutputTokens上限（生图模型含imageGeneration多参考图上限、分辨率与宽高比）；传递多张本地参考图先调conversations.references.prepare(kind="file",source=本地路径)，再放进runs.start/startInteractive的input.references数组。'
         + '普通资料按当前账号权限读取，写入限批准根，危险动作交主调用方批准。内部子任务默认关闭，明确启用后最多一层，规则、模型、权限及预算由主调用方指定；内部模型禁止调用模型类MCP工具。'
         + '写命令保留稳定clientCommandId；临时新建省略时由共同客户端取得服务端命令号，显式旧号沿原号查询。控制租约由共同客户端取得，接管须显式takeover。'
         + '费用默认hard；只有新累计额度definition.amountMode=estimated与根budget.costMode=estimated同时显式时才按估计运行，单次实际费用可超过估计。estimated累计额度的未知费用保留原预留并阻止同额度新增预留和派发。'
@@ -130,8 +361,12 @@ export function registerAgent(server: McpServer): void {
         + '命令、规则选择、保存与恢复示例见包内src/agent-cli/README.md。';
     const handler = trackColdWorkerCall(async (params: unknown) => {
         touchActivity();
+        const rawObj = rec(params);
+        const action = typeof rawObj.action === 'string' ? rawObj.action : undefined;
+        const callParams = rawObj.params && typeof rawObj.params === 'object' && !Array.isArray(rawObj.params)
+            ? rawObj.params as Record<string, unknown> : undefined;
         const result = await handleAgentCall(params);
-        return presentAgentResult(result);
+        return presentAgentResult(result, { action, params: callParams });
     });
     const compatible = server as unknown as {
         registerTool?: (name: string, config: { description: string; inputSchema: typeof AgentParamsSchema;

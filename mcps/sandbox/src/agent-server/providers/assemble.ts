@@ -4,8 +4,11 @@ import type { JsonObject, JsonValue } from '../protocol.js';
 import type { PriceEntry } from '../accounting/usage.js';
 import { validatePrice } from '../accounting/usage.js';
 import { ProviderFault } from './types.js';
-import type { NormalizedResponse, RawProviderResponse } from './types.js';
+import type { NormalizedResponse, ProviderProtocol, RawProviderResponse } from './types.js';
 import type { ProviderAdapter, ProviderAttempt, ProviderProfile, RequestSnapshot, RequestVersions, NativeSendView, NativeBlock, ToolCall, ToolResult } from './types.js';
+
+const DISPLAY_THOUGHT_MAX_LENGTH = 32 * 1024;
+const DISPLAY_THOUGHT_SUFFIX = '…（其余公开摘要已省略）';
 
 const ownedRequestSnapshots = new WeakSet<RequestSnapshot>();
 
@@ -195,4 +198,74 @@ export function gateDeclaredTools(response: import('./types.js').NormalizedRespo
     if (response.toolCalls.every(call => names.includes(call.name))) return response;
     return freezeOwned({ ...response, canExecuteTools: false, stop: { ...response.stop, kind: 'unknown' },
         problems: [...response.problems, 'E_TOOL_UNDECLARED'] });
+}
+
+export function withRequestMetadata(response: NormalizedResponse, snapshot: Pick<RequestSnapshot, 'modelId' | 'endpoint'>): NormalizedResponse {
+    if (response.requestModelId !== undefined && response.requestEndpoint !== undefined) return response;
+    return freezeOwned({
+        ...response,
+        requestModelId: response.requestModelId ?? snapshot.modelId,
+        requestEndpoint: response.requestEndpoint ?? snapshot.endpoint,
+    });
+}
+
+function boundDisplayThoughtText(value: string): string | undefined {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    return trimmed.length <= DISPLAY_THOUGHT_MAX_LENGTH
+        ? trimmed
+        : trimmed.slice(0, DISPLAY_THOUGHT_MAX_LENGTH).replace(/[\uD800-\uDBFF]$/, '') + DISPLAY_THOUGHT_SUFFIX;
+}
+
+export function extractDisplayThought(raw: RawProviderResponse, protocol: ProviderProtocol,
+    blocks?: readonly NativeBlock[]): { displayThought?: string } {
+    if (typeof raw.stream?.displayThought === 'string' && raw.stream.displayThought.trim().length > 0) {
+        const streamed = raw.stream.displayThought;
+        return {
+            displayThought: streamed.length <= DISPLAY_THOUGHT_MAX_LENGTH + DISPLAY_THOUGHT_SUFFIX.length
+                ? streamed
+                : streamed.slice(0, DISPLAY_THOUGHT_MAX_LENGTH).replace(/[\uD800-\uDBFF]$/, '') + DISPLAY_THOUGHT_SUFFIX,
+        };
+    }
+    if (raw.httpStatus < 200 || raw.httpStatus >= 300 || raw.parseError) return {};
+    const data = raw.json;
+    const parts: string[] = [];
+    if (protocol === 'compatible_chat' || protocol === 'progrok') {
+        const choices = arrayObjects(data?.choices);
+        const message = choices.length === 1 ? objectValue(choices[0].message) : null;
+        if (message?.role === 'assistant' && message.redacted !== true
+            && message.type !== 'redacted_thinking' && message.type !== 'redacted_reasoning') {
+            const thought = stringValue(message.reasoning_content);
+            if (thought) parts.push(thought);
+        }
+    } else if (protocol === 'anthropic') {
+        for (const block of arrayObjects(data?.content)) {
+            if (block.type === 'thinking' && block.redacted !== true && typeof block.thinking === 'string') parts.push(block.thinking);
+        }
+    } else if (protocol === 'openai_responses') {
+        for (const item of arrayObjects(data?.output)) {
+            if (item.type !== 'reasoning' || item.redacted === true) continue;
+            for (const summary of arrayObjects(item.summary)) {
+                if (summary.type === 'summary_text' && summary.redacted !== true && typeof summary.text === 'string') parts.push(summary.text);
+            }
+        }
+    } else if (protocol === 'gemini') {
+        if (blocks) {
+            for (const block of blocks) {
+                if (block.type === 'text' && block.thought === true && typeof block.text === 'string' && block.text.length > 0) {
+                    parts.push(block.text);
+                }
+            }
+        } else {
+            for (const candidate of arrayObjects(data?.candidates)) {
+                const content = objectValue(candidate.content);
+                for (const part of arrayObjects(content?.parts)) {
+                    if (part.thought === true && typeof part.text === 'string' && part.text.length > 0) parts.push(part.text);
+                }
+            }
+        }
+    }
+    const joined = protocol === 'gemini' && raw.stream?.protocol === 'gemini' ? parts.join('') : parts.join('\n');
+    const displayThought = boundDisplayThoughtText(joined);
+    return displayThought ? { displayThought } : {};
 }

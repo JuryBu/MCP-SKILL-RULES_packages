@@ -221,7 +221,9 @@ test('background known invalid stops after the single repair, preserves old view
     await assert.rejects(value.compactor.beforeRequest({ ...input, estimate: async () => estimate(limits.inputBudget) }),
         { code: 'CONTEXT_SUMMARY_BUDGET' });
     const calls = value.model.calls.length;
-    await assert.rejects(value.compactor.beforeRequest(input), { code: 'CONTEXT_SUMMARY_BUDGET' });
+    await assert.rejects(value.compactor.beforeRequest({ ...input, estimate: async () => estimate(limits.inputBudget) }),
+        { code: 'CONTEXT_SUMMARY_BUDGET' });
+    assert.equal((await value.compactor.beforeRequest(input)).inputTokens, 100);
     assert.equal(value.model.calls.length, calls);
 });
 

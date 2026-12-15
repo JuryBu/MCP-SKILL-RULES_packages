@@ -54,13 +54,13 @@ export interface PrepareProviderRequest {
 }
 
 function requestParameters(entry: ModelEntry, profile: Parameters<typeof resolveParameters>[1], values: JsonObject, now: number,
-    mode: 'metered' | 'bounded' | 'count') {
+    mode: 'metered' | 'bounded' | 'count', compressionDigest = false) {
     const limit = entry.parameters.maxOutputTokens;
     const nativeImage = mode !== 'bounded' && profile.protocol === 'gemini' && profile.routePolicy.kind === 'direct'
         && profile.baseUrl.replace(/\/+$/, '') === 'https://generativelanguage.googleapis.com/v1beta'
         && entry.protocol === 'gemini' && entry.routeId === null && entry.modelId === 'gemini-nano-banana-3'
         && limit?.status === 'unsupported';
-    if (!nativeImage) return { parameters: resolveParameters(entry, profile, values, now), nativeImage: false };
+    if (!nativeImage) return { parameters: resolveParameters(entry, profile, values, now, compressionDigest ? 'compression' : 'chat'), nativeImage: false };
     const scope = modelScope(profile, entry.modelId, null);
     try { requireEvidence(limit, scope, now); }
     catch (error) {
@@ -128,7 +128,7 @@ export function createProviderServices(options: ProviderServiceOptions) {
         validateCapabilities(entry, profile, { inputModalities: input.inputModalities, outputModalities: input.outputModalities,
             usesTools: Boolean(input.view.tools?.length), inputTokenUpperBound: input.inputTokenUpperBound,
             maxOutputTokens: input.maxOutputTokens, now: now() });
-        const { parameters: configured, nativeImage } = requestParameters(entry, profile, input.parameters, now(), metered ? 'metered' : 'bounded');
+        const { parameters: configured, nativeImage } = requestParameters(entry, profile, input.parameters, now(), metered ? 'metered' : 'bounded', input.compressionDigest);
         const nativeDigest = input.compressionDigest && metered && profile.protocol === 'compatible_chat' && profile.routePolicy.kind === 'direct'
             && ['https://api.deepseek.com', 'https://api.deepseek.com/v1'].includes(profile.baseUrl.replace(/\/+$/, ''))
             && entry.routeId === null && ['deepseek-flash', 'deepseek-v4-pro'].includes(entry.modelId)

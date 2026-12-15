@@ -6,6 +6,7 @@ import type { BrokerMcpClient, BrokerToolDefinition } from '../tools/broker-clie
 import type { BoundToolContext } from '../tools/types.js';
 import type { SharedToolSpec } from '../tools/adapters/types.js';
 import { assertOwnedWebArguments, assertNativeWebTableArguments, verifiedPersistentWebToolSpecs } from '../tools/adapters/web.js';
+import { classifyMcpToolFailure } from '../tools/catalog.js';
 import { validateToolArguments } from '../tools/schema-cache.js';
 import type { OwnedResource, ResourceAdapter, ResourceReceipt, ResourceRegistry, ResourceStorePort } from './registry.js';
 import { NativeWebSessionPort, inspectNativeWebSessionContract, type NativeWebReference } from './web-native-sessions.js';
@@ -312,6 +313,47 @@ export class NativeWebResourceAdapter implements ResourceAdapter {
             ...(call.toolName === 'web_pipeline' ? { keepSession: true } : {}),
             ...(call.reference.kind === 'borrowed' ? { sessionId: call.reference.externalId } : {}) };
         const output = await this.invoke(call.toolName, args, signal);
+        const classifiedFailure = classifyMcpToolFailure(output, {
+            serviceId: 'web-fetcher',
+            toolName: call.toolName,
+            toolId: `web-fetcher.${call.toolName}`,
+            effects: ['external'],
+        });
+        if (classifiedFailure) {
+            if (!classifiedFailure.mayHaveStarted) {
+                let hasActiveRemoteSession = false;
+                if (this.normalSessions) {
+                    try {
+                        const existing = await this.normalReceipt(resource);
+                        hasActiveRemoteSession = Boolean(existing && !existing.released);
+                    } catch {
+                        hasActiveRemoteSession = true;
+                    }
+                } else {
+                    const structured = object(object(output)?.structuredContent);
+                    const entries = Array.isArray(structured?.requests) ? structured.requests : [];
+                    const matches = entries.filter(entry => entry?.ownerId === ownerId && entry?.requestId === resource.requestId) as NativeReceipt[];
+                    hasActiveRemoteSession = matches.some(entry => !entry.released);
+                }
+                if (!hasActiveRemoteSession) {
+                    this.clearExpiry(resource.resourceId);
+                    const releasedReceipt: ResourceReceipt = {
+                        started: false,
+                        terminalConfirmed: true,
+                        released: true,
+                        evidence: {
+                            ...resource.receipt?.evidence,
+                            operation: 'native-business-error-released',
+                            requestId: resource.requestId,
+                            backendOwnerId: ownerId,
+                        },
+                    };
+                    await this.options.resourceStore.put({ ...resource, state: 'released', cleanupState: 'released', receipt: releasedReceipt });
+                    throw new AgentFault('TOOL_REMOTE_ERROR', classifiedFailure.message, classifiedFailure.details, false, classifiedFailure.retryable);
+                }
+            }
+            throw new AgentFault('RESOURCE_UNRESOLVED', classifiedFailure.message, { ...classifiedFailure.details, requestId: resource.requestId }, true);
+        }
         const receipt = this.normalSessions ? await this.normalReceipt(resource) : this.parse(resource, output, ownerId, call.hardLeaseUntil);
         if (!receipt) throw new AgentFault('RESOURCE_UNRESOLVED', '原网页创建尚无原request回执', { requestId: resource.requestId }, true);
         receipt.evidence.referenceKind = call.reference.kind;

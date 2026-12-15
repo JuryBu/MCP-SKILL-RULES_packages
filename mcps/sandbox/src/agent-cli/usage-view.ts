@@ -1,4 +1,6 @@
 import type { summarizeCacheRate, UsageMetric } from '../agent-server/accounting/usage-summary.js';
+import type { RunCompactionProgress, RunProcessMetrics } from '../agent-server/rpc-observation.js';
+import { formatRunCompactionLines, formatRunMetricsLines } from '../agent-server/rpc-failure-artifact.js';
 import { formatLocalTimestamp } from '../agent-client/results.js';
 
 export type UsageCompleteness = 'known' | 'partial' | 'unknown';
@@ -153,4 +155,19 @@ export function usageOverviewLines(overview?: UsageOverview, state = '用量正�
         ...(account.isAvailable !== undefined ? [`余额可用状态：${account.isAvailable ? '可用' : '暂不可用'}`] : []),
         ...(totalUsed ? [`额度已消耗 ${totalUsed}`] : []), ...(account.message ? [account.message] : []),
         `余额来源 ${account.source || '未提供'} · 采样时间 ${formatLocalTimestamp(account.observedAt ?? account.asOf)}`, `统计查询时间 ${formatLocalTimestamp(overview.asOf)}`];
+}
+
+export function runProcessMetricsLines(
+    metrics?: Partial<RunProcessMetrics> | null,
+    compaction?: Partial<RunCompactionProgress> | null,
+    options: { compact?: boolean } = {},
+): string[] {
+    const lines: string[] = [];
+    if (compaction) {
+        lines.push(...formatRunCompactionLines(compaction).map(line => line.replace(/`/g, '')));
+    }
+    if (metrics) {
+        lines.push(...formatRunMetricsLines(metrics, { compact: options.compact }));
+    }
+    return lines;
 }

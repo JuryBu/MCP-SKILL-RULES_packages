@@ -7,6 +7,11 @@ import type { ContextEstimate, ContextViewEstimator, TokenCounter } from './cont
 import { conservativeTextTokens, totalContextTokens } from './budget.js';
 import { hashContext } from './config.js';
 import { checkAbort, ContextFault } from './errors.js';
+import { measureNativeImagePayloads, nativeViewHasMedia, withoutNativeMediaPayloads } from './multimodal-estimate.js';
+
+export { nativeViewHasMedia } from './multimodal-estimate.js';
+
+type EstimateDetails = { baseView: NativeSendView; summaryTokens: number };
 
 export interface ContextNativeTokenCountPort {
     countTokens(profileId: string, modelId: string, view: NativeSendView, signal: AbortSignal | undefined,
@@ -24,24 +29,30 @@ export interface GeminiContextEstimatorOptions {
     countText?: boolean;
 }
 
-export function nativeViewHasMedia(value: unknown): boolean {
-    if (Array.isArray(value)) return value.some(nativeViewHasMedia);
-    if (!value || typeof value !== 'object') return false;
-    const object = value as Record<string, unknown>;
-    if (typeof object.type === 'string' && (/^(?:input_|output_)?(?:image|audio|video|file)(?:_url|_data)?$/.test(object.type) || object.type === 'document')) return true;
-    return Object.entries(object).some(([key, child]) => ['inlineData', 'inline_data', 'fileData', 'file_data', 'image_url', 'audio_url', 'dataBase64', 'input_audio'].includes(key)
-        || nativeViewHasMedia(child));
+function unknownEstimate(summary: number): ContextEstimate {
+    return { rules: null, schema: null, native: null, summary, retained: null, media: null, protocol: null, confidence: 'unknown' };
 }
 
-export function estimateNativeTextView(view: NativeSendView, details: { baseView: NativeSendView; summaryTokens: number },
-    countTokens: TokenCounter = conservativeTextTokens): ContextEstimate {
-    if (nativeViewHasMedia(view)) return { rules: null, schema: null, native: null, summary: details.summaryTokens,
-        retained: null, media: null, protocol: null, confidence: 'unknown' };
-    const baseTokens = countTokens(canonicalJson(details.baseView));
-    const schemaTokens = countTokens(canonicalJson(details.baseView.tools ?? []));
+function estimateText(view: NativeSendView, details: EstimateDetails, countTokens: TokenCounter): ContextEstimate {
+    const baseView = withoutNativeMediaPayloads(details.baseView);
+    const baseTokens = countTokens(canonicalJson(baseView));
+    const schemaTokens = countTokens(canonicalJson(baseView.tools ?? []));
     return { rules: Math.max(0, baseTokens - schemaTokens), schema: schemaTokens,
         native: Math.max(0, countTokens(canonicalJson(view)) - baseTokens - details.summaryTokens), summary: details.summaryTokens,
         retained: 0, media: 0, protocol: 0, confidence: 'conservative' };
+}
+
+export function estimateNativeTextView(view: NativeSendView, details: EstimateDetails,
+    countTokens: TokenCounter = conservativeTextTokens): ContextEstimate {
+    return nativeViewHasMedia(view) ? unknownEstimate(details.summaryTokens) : estimateText(view, details, countTokens);
+}
+
+export function estimateNativeMultimodalView(view: NativeSendView, details: EstimateDetails,
+    countTokens: TokenCounter = conservativeTextTokens): ContextEstimate {
+    const measured = measureNativeImagePayloads(view);
+    if (!measured) return { ...unknownEstimate(details.summaryTokens), inputUpperBoundReliable: false };
+    const estimate = estimateText(measured.textView, details, countTokens);
+    return measured.media ? { ...estimate, media: measured.media, confidence: 'estimated', inputUpperBoundReliable: false } : estimate;
 }
 
 function canonicalModel(protocol: ProviderProtocol, modelId: string): string {

@@ -4,14 +4,15 @@ import { tokenCount } from '../accounting/usage.js';
 import { freezeOwned, sha256 } from './assemble.js';
 import { GeminiAdapter, encodeGeminiCountTokensRequest } from './gemini.js';
 import { decodeResponse, safeTransportCause } from './http.js';
+import type { FullRawProviderResponse } from './http.js';
 import { ProviderFault } from './types.js';
 import { geminiCredentialHeaders, providerRequestHeaders } from './request-identity.js';
 import type { CredentialAccess } from './dispatch.js';
-import type { HttpTransport, NativeSendView, ProviderProfile, RawProviderResponse } from './types.js';
+import type { HttpTransport, NativeSendView, ProviderProfile } from './types.js';
 
 export interface GeminiTokenCountResult {
     inputTokens: number;
-    raw: RawProviderResponse;
+    raw: FullRawProviderResponse;
     source: {
         kind: 'gemini_count_tokens';
         endpoint: string;
@@ -127,7 +128,7 @@ export function createGeminiTokenCounter(options: GeminiTokenCounterOptions) {
                         if (requestTimeline.length < 16) requestTimeline.push({ attempt, phase, elapsedMs: now() - startedAt, ...detail });
                     } }, controller.signal), 'gemini', endpoint.href);
             };
-            let raw: RawProviderResponse | undefined;
+            let raw: FullRawProviderResponse | undefined;
             let requestAttempts = 0;
             let attemptCycles = 0;
             while (!raw) {

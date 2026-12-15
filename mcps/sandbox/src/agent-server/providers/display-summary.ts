@@ -11,7 +11,7 @@ export function compatibleThought(value: JsonObject | null): string | null {
 }
 
 export function publicSummary(raw: RawProviderResponse, protocol: 'compatible_chat' | 'anthropic' | 'openai_responses'): { displayThought?: string } {
-    if (raw.stream || raw.httpStatus < 200 || raw.httpStatus >= 300 || raw.parseError) return {};
+    if (raw.stream || raw.httpStatus < 200 || raw.httpStatus >= 300 || raw.parseError || !raw.json) return {};
     const text: string[] = [];
     if (protocol === 'compatible_chat') {
         const choices = arrayObjects(raw.json.choices);

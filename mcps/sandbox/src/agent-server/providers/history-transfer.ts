@@ -1,7 +1,15 @@
 import { AgentFault } from '../protocol.js';
 import type { JsonObject } from '../protocol.js';
+import { AnthropicAdapter } from './anthropic.js';
 import { checkToolResults, immutableJson, objectValue } from './assemble.js';
+import { CompatibleChatAdapter } from './compatible-chat.js';
+import { GeminiAdapter } from './gemini.js';
+import { hasHistorySignature, malformedChatView, truncatedChatView } from './history-recovery.js';
+import { OpenAIResponsesAdapter } from './openai-responses.js';
+import { ProgrokAdapter } from './progrok.js';
 import type { NativeSendView, NormalizedResponse, ProviderAdapter, ProviderProtocol, ToolResult } from './types.js';
+
+export { hasHistorySignature, needsMalformedChatHistoryRaw } from './history-recovery.js';
 
 export interface HistoryExchange {
     itemId: string;
@@ -10,6 +18,7 @@ export interface HistoryExchange {
     sourceEndpoint?: string;
     response: NormalizedResponse;
     results: ToolResult[];
+    sourceAttempt?: { state: string; toolsAuthorized: boolean };
 }
 
 export interface HistoryTransferTarget { protocol: ProviderProtocol; modelId: string; endpoint?: string }
@@ -19,24 +28,6 @@ export interface HistoryTransfer {
     results: ToolResult[];
     provenance: { itemId: string; attemptId: string; sourceProtocol: ProviderProtocol; targetProtocol: ProviderProtocol;
         nativeRefs: string[]; callIds: string[]; operation: 'native_replay' | 'target_protocol_view' };
-}
-
-export function hasHistorySignature(value: unknown): boolean {
-    const pending: unknown[] = [value];
-    const seen = new WeakSet<object>();
-    while (pending.length) {
-        const current = pending.pop();
-        if (!current || typeof current !== 'object') continue;
-        if (seen.has(current)) continue;
-        seen.add(current);
-        for (const [name, entry] of Object.entries(current)) {
-            if (/^(?:thought_?signature|encrypted_content)$/i.test(name) && typeof entry === 'string' && entry.length) return true;
-            if (name === 'signature' && ['thinking', 'redacted_thinking', 'reasoning'].includes(String((current as Record<string, unknown>).type))
-                && typeof entry === 'string' && entry.length) return true;
-            if (entry && typeof entry === 'object' && !['arguments', 'args', 'input', 'response', 'result'].includes(name)) pending.push(entry);
-        }
-    }
-    return false;
 }
 
 function transferFault(exchange: HistoryExchange, code: string, reason: string): never {
@@ -90,34 +81,18 @@ function replayForDifferentModel(message: JsonObject, protocol: ProviderProtocol
     return message;
 }
 
-function truncatedChatView(exchange: HistoryExchange): NormalizedResponse | null {
-    const { response, results, sourceProtocol } = exchange;
-    if (sourceProtocol !== 'compatible_chat' || !response.complete || response.stop?.kind !== 'truncated'
-        || response.canExecuteTools || response.toolCalls.length || results.length || response.raw.stream?.complete === false
-        || response.raw.httpStatus !== 200 || response.raw.parseError || !Array.isArray(response.replayMessages)
-        || response.replayMessages.length !== 1 || response.problems.some(code => code !== 'E_TOOL_ARGUMENTS')
-        || !Array.isArray(response.stop.native) || response.stop.native.length !== 1 || response.stop.native[0] !== 'length'
-        || hasHistorySignature([response.replayMessages, response.blocks])
-        || response.blocks.some(block => block.type !== 'text' || block.thought || block.candidateIndex !== 0)) return null;
-    const message = response.replayMessages[0];
-    if (message.role !== 'assistant' || message.redacted || message.signature || message.refusal
-        || message.content != null && typeof message.content !== 'string') return null;
-    const partialCall = message.function_call != null || Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
-    if (!partialCall && (response.problems.length || message.content)) return null;
-    const note = partialCall ? '本次回复达到长度上限，未生成完整的工具指令，这些指令没有执行。'
-        : '本次回复达到长度上限，尚未生成正文。';
-    const content = [message.content, note].filter(Boolean).join('\n');
-    return { ...response, problems: [], replayMessages: [{ role: 'assistant', content }],
-        blocks: [{ index: 0, candidateIndex: 0, type: 'text', text: content, nativeRef: 'choices/0/finish_reason', native: content }] };
-}
-
-export function convertHistoryExchange(exchange: HistoryExchange, target: HistoryTransferTarget): HistoryTransfer {
+function prepareHistoryTransfer(exchange: HistoryExchange, target: HistoryTransferTarget): HistoryTransfer {
     const { results } = exchange;
-    const recovered = truncatedChatView(exchange);
+    const malformed = malformedChatView(exchange);
+    const recovered = malformed?.response ?? truncatedChatView(exchange);
     const response = recovered ?? exchange.response;
     if (!recovered && exchange.sourceProtocol === 'compatible_chat' && response.stop?.kind === 'truncated'
         && response.replayMessages?.some(message => message.function_call != null || message.tool_calls != null)) {
         transferFault(exchange, 'E_HISTORY_INCOMPLETE', '截断的工具响应尚不能安全续接，请先核对原调用记录');
+    }
+    if (!recovered && exchange.sourceProtocol === 'compatible_chat' && !response.toolCalls.length
+        && Array.isArray(response.stop?.native) && response.stop.native.includes('tool_calls')) {
+        transferFault(exchange, 'E_HISTORY_INCOMPLETE', '工具响应缺少可执行的完整调用，需要沿原尝试核实');
     }
     if (!response.complete || response.problems.length || !Array.isArray(response.replayMessages)) {
         transferFault(exchange, 'E_HISTORY_INCOMPLETE', '该历史响应尚未完整确认，需要沿原尝试核实');
@@ -126,7 +101,7 @@ export function convertHistoryExchange(exchange: HistoryExchange, target: Histor
     if (response.toolCalls.length && !response.canExecuteTools) {
         transferFault(exchange, 'E_HISTORY_INCOMPLETE', '该历史工具响应尚未通过原执行的有效性检查');
     }
-    const nativeRefs = [...response.blocks.map(block => block.nativeRef), ...response.toolCalls.map(call => call.nativeRef)];
+    const nativeRefs = malformed?.nativeRefs ?? [...response.blocks.map(block => block.nativeRef), ...response.toolCalls.map(call => call.nativeRef)];
     const sameProtocol = exchange.sourceProtocol === target.protocol;
     const sameModelRoute = sameProtocol && exchange.sourceModelId === target.modelId && compatibleHistoryEndpoints(exchange, target);
     const signed = hasHistorySignature([response.replayMessages, response.blocks, response.toolCalls, results]);
@@ -136,14 +111,14 @@ export function convertHistoryExchange(exchange: HistoryExchange, target: Histor
     const provenance = { itemId: exchange.itemId, attemptId: response.attemptId, sourceProtocol: exchange.sourceProtocol,
         targetProtocol: target.protocol, nativeRefs, callIds: response.toolCalls.map(call => call.callId),
         operation: sameProtocol && !recovered ? 'native_replay' as const : 'target_protocol_view' as const };
-    if (sameModelRoute) return immutableJson({ response, results, provenance });
+    if (sameModelRoute) return { response, results, provenance };
     if (sameProtocol) {
         const replayMessages = response.replayMessages.map(message => replayForDifferentModel(message, target.protocol))
             .filter((message): message is JsonObject => message !== null);
         const changed = replayMessages.length !== response.replayMessages.length
             || replayMessages.some((message, index) => message !== response.replayMessages[index]);
-        return changed ? immutableJson({ response: { ...response, replayMessages }, results,
-            provenance: { ...provenance, operation: 'target_protocol_view' as const } }) : immutableJson({ response, results, provenance });
+        return changed ? { response: { ...response, replayMessages }, results,
+            provenance: { ...provenance, operation: 'target_protocol_view' } } : { response, results, provenance };
     }
     const plainChatReasoning = exchange.sourceProtocol === 'compatible_chat' || exchange.sourceProtocol === 'progrok';
     const opaqueReasoning = response.replayMessages.some(message => message.type === 'reasoning'
@@ -186,7 +161,11 @@ export function convertHistoryExchange(exchange: HistoryExchange, target: Histor
             arguments: JSON.stringify(atom.call.arguments) } : { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: atom.text! }] });
     }
     if (!atoms.length) transferFault(exchange, 'E_HISTORY_CONTENT_UNSUPPORTED', '该历史没有可转换的文本或工具调用');
-    return immutableJson({ response: { ...response, toolCalls, replayMessages }, results: orderedResults, provenance });
+    return { response: { ...response, toolCalls, replayMessages }, results: orderedResults, provenance };
+}
+
+export function convertHistoryExchange(exchange: HistoryExchange, target: HistoryTransferTarget): HistoryTransfer {
+    return immutableJson(prepareHistoryTransfer(exchange, target));
 }
 
 export function preflightHistoryTransfer(exchanges: HistoryExchange[], target: HistoryTransferTarget): {
@@ -204,19 +183,58 @@ export function preflightHistoryTransfer(exchanges: HistoryExchange[], target: H
     return { allowed: issues.length === 0, target: { ...target }, checkedItems: exchanges.length, issues };
 }
 
-export function appendTransferredHistory(adapter: Pick<ProviderAdapter, 'protocol' | 'continueView'> & {
+type HistoryAdapter = Pick<ProviderAdapter, 'protocol' | 'continueView'> & {
     continueHistoryView?: ProviderAdapter['continueView'];
-}, view: NativeSendView, exchange: HistoryExchange, modelId: string, endpoint?: string): { view: NativeSendView; provenance: HistoryTransfer['provenance'] } {
+};
+type AppendedHistory = { view: NativeSendView; provenance: HistoryTransfer['provenance'] };
+
+function historyField(protocol: ProviderProtocol): 'contents' | 'input' | 'messages' {
+    return protocol === 'gemini' ? 'contents' : protocol === 'openai_responses' ? 'input' : 'messages';
+}
+
+function historyTarget(adapter: HistoryAdapter, view: NativeSendView, modelId: string, endpoint?: string): HistoryTransferTarget {
     if (view.protocol !== adapter.protocol) throw new AgentFault('E_PROTOCOL_MISMATCH', '目标历史视图与目标适配器协议不同');
-    const converted = convertHistoryExchange(exchange, { protocol: adapter.protocol, modelId, ...(endpoint ? { endpoint } : {}) });
-    let next: NativeSendView;
-    if (converted.response.toolCalls.length) {
-        const append = adapter.continueHistoryView?.bind(adapter) ?? adapter.continueView.bind(adapter);
-        next = append(view, converted.response, converted.results);
-    } else if (view.protocol === 'gemini') next = { ...view, contents: [...(view.contents ?? []), ...converted.response.replayMessages] };
-    else if (view.protocol === 'openai_responses') next = { ...view, input: [...(view.input ?? []), ...converted.response.replayMessages] };
-    else next = { ...view, messages: [...(view.messages ?? []), ...converted.response.replayMessages] };
+    return { protocol: adapter.protocol, modelId, ...(endpoint ? { endpoint } : {}) };
+}
+
+export function appendTransferredHistory(adapter: HistoryAdapter, view: NativeSendView, exchange: HistoryExchange,
+    modelId: string, endpoint?: string): AppendedHistory {
+    const converted = convertHistoryExchange(exchange, historyTarget(adapter, view, modelId, endpoint));
+    const field = historyField(view.protocol);
+    const append = adapter.continueHistoryView ?? adapter.continueView;
+    const next = converted.response.toolCalls.length ? append.call(adapter, view, converted.response, converted.results)
+        : { ...view, [field]: [...(view[field] ?? []), ...converted.response.replayMessages] };
     return { view: immutableJson(next), provenance: converted.provenance };
+}
+
+const prefixIndependentContinuations = new Set<ProviderAdapter['continueView']>([
+    CompatibleChatAdapter.prototype.continueHistoryView,
+    ProgrokAdapter.prototype.continueView,
+    GeminiAdapter.prototype.continueView,
+    AnthropicAdapter.prototype.continueView,
+    OpenAIResponsesAdapter.prototype.continueView,
+]);
+
+export function appendHistoryForBuild(adapter: HistoryAdapter, view: NativeSendView, exchange: HistoryExchange,
+    modelId: string, endpoint?: string): AppendedHistory {
+    const converted = prepareHistoryTransfer(exchange, historyTarget(adapter, view, modelId, endpoint));
+    const field = historyField(view.protocol);
+    const append = adapter.continueHistoryView ?? adapter.continueView;
+    let messages = converted.response.replayMessages;
+    if (converted.response.toolCalls.length) {
+        if (!prefixIndependentContinuations.has(append)) {
+            const owned = immutableJson(converted);
+            const next = immutableJson(append.call(adapter, view, owned.response, owned.results));
+            return { view: { ...next, [field]: [...(next[field] ?? [])] }, provenance: owned.provenance };
+        }
+        const suffix = append.call(adapter, { protocol: view.protocol }, converted.response, immutableJson(converted.results));
+        messages = suffix[field] ?? [];
+    }
+    const owned = immutableJson({ messages, provenance: converted.provenance });
+    const prefix = view[field];
+    const writable = prefix && !Object.isFrozen(view) && Object.isExtensible(prefix) ? prefix : [...(prefix ?? [])];
+    for (const message of owned.messages) writable.push(message);
+    return { view: writable === prefix ? view : { ...view, [field]: writable }, provenance: owned.provenance };
 }
 
 export function validateHistoryTransferBoundary(view: NativeSendView, transfers: HistoryTransfer['provenance'][]): void {

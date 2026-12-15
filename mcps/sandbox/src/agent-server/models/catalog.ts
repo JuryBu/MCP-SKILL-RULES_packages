@@ -350,13 +350,30 @@ export function requireModelContextWindow(entry: ModelEntry, profile: ProviderPr
     return requireModelCapability(entry.contextWindow, modelScope(profile, entry.modelId, entry.routeId), now, 'contextWindow');
 }
 
-export function resolveParameters(entry: ModelEntry, profile: ProviderProfile, overrides: JsonObject, now = Date.now()): JsonObject {
+export function resolveParameters(entry: ModelEntry, profile: ProviderProfile, overrides: JsonObject, now = Date.now(),
+    purpose: 'chat' | 'compression' = 'chat'): JsonObject {
     const scope = modelScope(profile, entry.modelId, entry.routeId);
     const values: JsonObject = {};
     for (const [name, evidence] of Object.entries(entry.parameters)) {
         if (evidence.status === 'supported' && evidence.value?.default !== undefined) values[name] = evidence.value.default;
     }
-    Object.assign(values, profile.parameterDefaults, overrides);
+    Object.assign(values, profile.parameterDefaults);
+    if (purpose === 'compression') {
+        for (const name of ['thinking', 'thinkingBudget', 'thinkingLevel', 'reasoningEffort']) {
+            const spec = entry.parameters[name]?.value;
+            if (spec?.required && spec.default !== undefined) values[name] = spec.default;
+            else delete values[name];
+        }
+    }
+    Object.assign(values, overrides);
+    if (purpose === 'compression' && typeof values.maxOutputTokens === 'number') {
+        const thinking = objectValue(values.thinking);
+        const maximum = values.maxOutputTokens;
+        if ([values.thinkingBudget, thinking?.budget_tokens, thinking?.budgetTokens].some(
+            budget => typeof budget === 'number' && budget >= maximum)) {
+            throw new AgentFault('E_PARAMETER_INVALID', '整理模型的思考预算必须小于输出上限，请检查整理参数和必填默认值');
+        }
+    }
     const output: JsonObject = {};
     for (const [name, value] of Object.entries(values)) {
         const evidence = entry.parameters[name];

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { AgentFault, canonicalJson } from '../protocol.js';
 import type { AgentEvent } from '../protocol.js';
+import { MEDIA_PAYLOAD_CODEC } from '../media/payload-codec.js';
 import type { AccountingCommand, AccountingResult, BudgetView, UpperBound } from '../accounting/budget-ledger.js';
 import type { PreparedDispatch, RecordedFailure } from '../providers/dispatch.js';
-import type { NormalizedResponse, ProviderAttempt, RequestSnapshot } from '../providers/types.js';
+import type { NormalizedResponse, ProviderAttempt, RawProviderResponse, RequestSnapshot } from '../providers/types.js';
 import type { SqlDatabase, SqlRow } from './internal.js';
 import { AccountingTransactions } from './accounting.js';
 import { ObjectFiles, sha256 } from './objects.js';
@@ -17,6 +18,11 @@ import { failureHasExecutionEvidence, failureUsageResponse, nextProviderUsageRev
 import { readUsageSummary } from './usage.js';
 import type { UsageQuery, UsageSummary } from './usage.js';
 import { indexProfileAttempt, readProfileSpend } from './profile-spend.js';
+import { ProviderAttemptIdentities } from './provider-attempt-identities.js';
+import type { ProviderAttemptIdentity } from './provider-attempt-identities.js';
+import { hotProviderResponse, hotProviderResponseFromObject, providerJsonIdentity, providerRawArtifactId } from './raw-projection.js';
+
+export type { ProviderAttemptIdentity } from './provider-attempt-identities.js';
 
 interface JournalEvent {
     event: AgentEvent;
@@ -30,8 +36,10 @@ interface JournalEvent {
 
 export class ProviderTransactions {
     private readonly accounting: AccountingTransactions;
+    private readonly identities: ProviderAttemptIdentities;
     constructor(private readonly database: SqlDatabase, private readonly files: ObjectFiles) {
         this.accounting = new AccountingTransactions(database);
+        this.identities = new ProviderAttemptIdentities(database, files);
     }
 
     executeAccounting(command: AccountingCommand): AccountingResult {
@@ -45,16 +53,18 @@ export class ProviderTransactions {
 
     readProfileSpend(profileId: string, currency?: string) { return readProfileSpend(this.database, this.files, profileId, currency); }
 
+    readAttemptIdentities(conversationId: string, attemptIds: string[]): ProviderAttemptIdentity[] {
+        return this.identities.read(conversationId, attemptIds);
+    }
+
     readAttempt(attemptId: string): PersistedProviderAttempt | undefined {
         const row = this.row(attemptId);
         if (!row) return undefined;
-        const rawArtifact = row.raw_object_hash ? this.database.prepare(
-            'SELECT content_items.content_id,objects.hash,objects.raw_bytes FROM content_items JOIN objects ON objects.hash = content_items.object_hash WHERE content_items.cid = ? AND content_items.content_id = ? AND objects.hash = ?')
-            .get(this.attemptConversationId(row), `provider-raw:${attemptId}`, String(row.raw_object_hash)) : undefined;
+        const rawArtifact = row.raw_object_hash ? this.rawArtifact(row, this.attemptConversationId(row)) : undefined;
         return { state: row.state as PersistedProviderAttempt['state'],
             attempt: this.files.read(this.database, String(row.attempt_object_hash)) as ProviderAttempt,
             upperBound: JSON.parse(String(row.upper_bound_json)) as UpperBound,
-            ...(row.response_object_hash ? { response: { ...this.files.readProviderResponse(this.database, String(row.response_object_hash)) as NormalizedResponse, canExecuteTools: false } } : {}),
+            ...(row.response_object_hash ? { response: this.readCommittedResponse(row, rawArtifact) } : {}),
             ...(rawArtifact ? { rawResponseArtifact: { artifactId: String(rawArtifact.content_id),
                 sha256: String(rawArtifact.hash), totalBytes: Number(rawArtifact.raw_bytes) } } : {}),
             ...(row.failure_object_hash ? { failure: this.files.readProviderFailure(this.database, String(row.failure_object_hash)) as RecordedFailure } : {}),
@@ -67,15 +77,15 @@ export class ProviderTransactions {
         const previous = this.row(attempt.attemptId);
         if (previous) {
             if (previous.intent_hash !== intentHash) throw new AgentFault('E_ATTEMPT_CONFLICT', '同一尝试的冻结请求或费用上界已经变化');
-            if (previous.state === 'committed') return { status: 'committed', response: {
-                ...this.files.readProviderResponse(this.database, String(previous.response_object_hash)) as NormalizedResponse, canExecuteTools: false } };
+            if (previous.state === 'committed') return { status: 'committed',
+                response: this.readCommittedResponse(previous, this.rawArtifact(previous, attempt.snapshot.conversationId)) };
             return { status: previous.state === 'dispatching' ? 'already_dispatching' : previous.state as 'unknown' | 'rejected' };
         }
         this.requireLiveRun(attempt.snapshot, true);
         const snapshot = this.files.prepare(attempt.snapshot, 'provider_snapshot');
         const savedAttempt = this.files.prepare(attempt, 'provider_attempt');
         const event = this.prepareEvent(attempt, 'provider.attempt_prepared', { attemptId: attempt.attemptId, rootBudgetId: attempt.rootBudgetId }, intentHash);
-        return this.atomic([snapshot, savedAttempt, event.eventObject, event.receiptObject], () => {
+        const prepared = this.atomic([snapshot, savedAttempt, event.eventObject, event.receiptObject], () => {
             const run = this.requireLiveRun(attempt.snapshot, true)!;
             const existingReservation = this.database.prepare('SELECT state FROM reservations WHERE attempt_id = ?').get(attempt.attemptId);
             if (existingReservation && existingReservation.state !== 'reserved') {
@@ -100,16 +110,22 @@ export class ProviderTransactions {
             this.commitEvent(event);
             return { status: 'send' as const };
         });
+        this.identities.remember(attempt.attemptId, snapshot.hash, attempt.snapshot);
+        return prepared;
     }
 
     commitResponse(attempt: ProviderAttempt, response: NormalizedResponse): { canExecuteTools: boolean } {
         const row = this.requireAttempt(attempt);
         if (response.attemptId !== attempt.attemptId) throw new AgentFault('E_RESPONSE_IDENTITY', '响应与原尝试身份不一致');
         if (row.state === 'committed') {
-            if (row.response_object_hash !== sha256(canonicalJson(response))) throw new AgentFault('E_RESPONSE_CONFLICT', '该尝试已经提交不同原生响应');
+            this.requireSameResponse(row, response);
             return { canExecuteTools: false };
         }
+        if (response.raw.rawRef && response.raw.body === undefined && response.raw.json === undefined) {
+            throw new AgentFault('E_RESPONSE_IDENTITY', '不能用响应引用替代未提交的供应商原件');
+        }
         const raw = this.files.prepare(response.raw, 'provider_raw_response');
+        const artifactId = providerRawArtifactId(attempt.attemptId);
         this.atomic([raw], () => {
             const current = this.requireAttempt(attempt);
             if (current.raw_object_hash && current.raw_object_hash !== raw.hash) {
@@ -118,10 +134,17 @@ export class ProviderTransactions {
             this.database.prepare('UPDATE provider_attempt_journal SET raw_object_hash = ?,updated_at = ? WHERE attempt_id = ?')
                 .run(raw.hash, new Date().toISOString(), attempt.attemptId);
             this.database.prepare('INSERT INTO content_items (cid,content_id,kind,object_hash) VALUES (?,?,?,?) ON CONFLICT(cid,content_id) DO NOTHING')
-                .run(attempt.snapshot.conversationId, `provider-raw:${attempt.attemptId}`, 'provider_raw_response', raw.hash);
+                .run(attempt.snapshot.conversationId, artifactId, 'provider_raw_response', raw.hash);
+            const bound = this.database.prepare('SELECT kind,object_hash FROM content_items WHERE cid = ? AND content_id = ?')
+                .get(attempt.snapshot.conversationId, artifactId);
+            if (bound?.object_hash !== raw.hash || bound.kind !== 'provider_raw_response') {
+                throw new AgentFault('E_RESPONSE_CONFLICT', '原生响应引用已绑定其它内容');
+            }
             this.reference(attempt, 'raw', raw.hash);
         });
-        const normalized = this.files.prepare(response, 'provider_response');
+        const hot = raw.codec !== MEDIA_PAYLOAD_CODEC || typeof this.files.readProviderRawResponse === 'function'
+            ? hotProviderResponseFromObject(response, raw) : response;
+        const normalized = this.files.prepare(hot, 'provider_response');
         const usage = this.files.prepare(response.usage, 'provider_usage');
         const tools = this.files.prepare(response.toolCalls, 'provider_tool_intents');
         const toolObjects = response.toolCalls.length <= 128 ? response.toolCalls.map(call => this.files.prepare(call, 'provider_tool_intent')) : [];
@@ -132,7 +155,10 @@ export class ProviderTransactions {
             canExecuteTools, lateResponse: !live, toolCallCount: response.toolCalls.length }, normalized.hash);
         return this.atomic([normalized, raw, usage, tools, ...toolObjects, event.eventObject, event.receiptObject], () => {
             const current = this.requireAttempt(attempt);
-            if (current.state === 'committed') return { canExecuteTools: false };
+            if (current.state === 'committed') {
+                this.requireSameResponse(current, response, hot);
+                return { canExecuteTools: false };
+            }
             const actualLive = this.requireLiveRun(attempt.snapshot, false);
             const authorized = canExecuteTools && Boolean(actualLive);
             const finance = this.accounting.read(attempt.rootBudgetId);
@@ -203,6 +229,35 @@ export class ProviderTransactions {
 
     private row(attemptId: string): SqlRow | undefined {
         return this.database.prepare('SELECT * FROM provider_attempt_journal WHERE attempt_id = ?').get(attemptId);
+    }
+
+    private rawArtifact(row: SqlRow, conversationId: string): SqlRow | undefined {
+        if (!row.raw_object_hash) return undefined;
+        return this.database.prepare(`SELECT content_items.content_id,objects.hash,objects.raw_bytes,objects.codec
+            FROM content_items JOIN objects ON objects.hash = content_items.object_hash
+            WHERE content_items.cid = ? AND content_items.content_id = ? AND content_items.kind = 'provider_raw_response' AND objects.hash = ?`)
+            .get(conversationId, providerRawArtifactId(String(row.attempt_id)), String(row.raw_object_hash));
+    }
+
+    private readCommittedResponse(row: SqlRow, artifact: SqlRow | undefined): NormalizedResponse {
+        const response = this.files.readProviderResponse(this.database, String(row.response_object_hash)) as NormalizedResponse;
+        const reference = response.raw?.rawRef;
+        if (!reference || response.raw.body !== undefined || response.raw.json !== undefined) return { ...response, canExecuteTools: false };
+        const attemptId = String(row.attempt_id);
+        if (response.attemptId !== attemptId || !artifact || artifact.content_id !== reference.artifactId || artifact.hash !== reference.objectHash
+            || Number(artifact.raw_bytes) !== reference.totalRawBytes) {
+            throw new AgentFault('STORAGE_SEGMENT_CORRUPT', '供应商响应的原件引用与持久索引不一致', { attemptId });
+        }
+        const raw = (artifact.codec === MEDIA_PAYLOAD_CODEC && typeof this.files.readProviderRawResponse === 'function'
+            ? this.files.readProviderRawResponse(this.database, reference.objectHash)
+            : this.files.read(this.database, reference.objectHash)) as RawProviderResponse;
+        return { ...response, raw, canExecuteTools: false };
+    }
+
+    private requireSameResponse(row: SqlRow, response: NormalizedResponse, hot = hotProviderResponse(response)): void {
+        if (row.response_object_hash === providerJsonIdentity(hot).hash
+            || hot !== response && row.response_object_hash === providerJsonIdentity(response).hash) return;
+        throw new AgentFault('E_RESPONSE_CONFLICT', '该尝试已经提交不同原生响应');
     }
 
     private attemptConversationId(row: SqlRow): string {

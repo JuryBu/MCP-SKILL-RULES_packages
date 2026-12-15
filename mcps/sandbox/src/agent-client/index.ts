@@ -9,5 +9,21 @@ export { readArtifactBytes, decodeArtifactJson } from './artifacts.js';
 export type { ArtifactData, ArtifactReader, ArtifactReadOptions } from './artifacts.js';
 export { agentResultMarkdown, errorExplanationLines, formatLocalTimestamp, getCatalogVersion, resultPresentationText, resultReferenceLines, rpcFailureLines } from './results.js';
 export { readCatalogVersion } from '../agent-server/models/catalog-state.js';
-export type { ConversationContextSnapshot, ConversationExportOptions, ConversationExportPage, ReadBatchRequest, ReadBatchResult,
-    RunObservation, RunObservationOptions } from './observations.js';
+export type {
+    CompactTailEventsOptions,
+    ConversationContextConfiguration,
+    ConversationContextSnapshot,
+    ConversationExportOptions,
+    ConversationExportPage,
+    ExportFormat,
+    ExportThoughtMode,
+    ExportToolOutputMode,
+    ObservedResultArtifact,
+    ReadBatchRequest,
+    ReadBatchResult,
+    RunCompactionProgress,
+    RunObservation,
+    RunObservationOptions,
+    RunProcessMetrics,
+    RunStepMetricSample,
+} from './observations.js';

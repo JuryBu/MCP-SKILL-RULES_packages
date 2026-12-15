@@ -145,6 +145,7 @@ test('1c. ContextServerAdapter clamps 131072 root output ceiling to floor(effect
     }, nowIso, expIso);
 
     const store = new MemoryStore();
+    let explicitCompressionMax = undefined;
     const adapter = createContextServerAdapter({
         store,
         provider: {
@@ -160,7 +161,11 @@ test('1c. ContextServerAdapter clamps 131072 root output ceiling to floor(effect
         dispatcher: { async execute() { throw new Error('unused'); }, async lookup() { return { status: 'not_found' }; } },
         journal: { async readAttempt() { return undefined; } },
         resolveSelection: async (_ctx, plan) => ({
-            conversation: { profileId: dsProfile.profileId, modelId: 'small-comp-128k' },
+            conversation: {
+                profileId: dsProfile.profileId,
+                modelId: 'small-comp-128k',
+                ...(explicitCompressionMax !== undefined ? { maxOutputTokens: explicitCompressionMax } : {}),
+            },
             policy: plan.contextPolicy,
         }),
     });
@@ -214,7 +219,13 @@ test('1c. ContextServerAdapter clamps 131072 root output ceiling to floor(effect
         };
     };
 
-    // 1M main (131072 default) paired with 128K independent compression model -> clamped to 65536 (no CONTEXT_CONFIG_INVALID!)
+    // 1.21.0 default: automatic compression output ceiling moderates to 16384 without CONTEXT_CONFIG_INVALID
+    const { context: ctxDefault, plan: planDefault } = await makeExec('conv-comp-default', undefined);
+    const boundDefault = await adapter.bind(ctxDefault, planDefault);
+    assert.equal(boundDefault.config.model.maxOutputTokens, 16_384);
+
+    // Explicit large compression ceiling still clamps to floor(effectiveWindow / 2)
+    explicitCompressionMax = 131_072;
     const { context: ctx1, plan: plan1 } = await makeExec('conv-comp-1', undefined);
     const bound1 = await adapter.bind(ctx1, plan1);
     assert.equal(bound1.config.model.maxOutputTokens, 65_536);

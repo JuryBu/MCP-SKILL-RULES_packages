@@ -2,7 +2,7 @@ import { AgentFault } from '../protocol.js';
 import type { JsonObject, JsonValue } from '../protocol.js';
 import { normalizeUsage } from '../accounting/usage.js';
 import { pairedMediaRecords } from './gemini-media.js';
-import { arrayObjects, assembleResponse, checkToolResults, freezeOwned, gateDeclaredTools, immutableJson, mediaBlock, objectValue, parseArguments, requireRoute, stringValue, validateTools, verifySnapshot } from './assemble.js';
+import { arrayObjects, assembleResponse, checkToolResults, extractDisplayThought, freezeOwned, gateDeclaredTools, immutableJson, mediaBlock, objectValue, parseArguments, requireRoute, stringValue, validateTools, verifySnapshot, withRequestMetadata } from './assemble.js';
 import { attemptTimeout, decodeResponse, endpointUrl } from './http.js';
 import { requestProviderResponse } from './streaming.js';
 import { geminiCredentialHeaders, providerRequestHeaders } from './request-identity.js';
@@ -37,7 +37,8 @@ export function encodeGeminiCountTokensRequest(view: NativeSendView, modelId: st
 }
 
 function normalizeGeminiResponse(attemptId: string, raw: RawProviderResponse): NormalizedResponse {
-    const data = raw.json;
+    const data = raw.json ?? {};
+    const headers = raw.headers ?? {};
     const candidates = arrayObjects(data.candidates);
     const blocks: NativeBlock[] = [];
     const toolCalls: ToolCall[] = [];
@@ -123,8 +124,9 @@ function normalizeGeminiResponse(attemptId: string, raw: RawProviderResponse): N
         stop = 'unknown';
         problems.push('E_RESPONSE_EMPTY');
     }
-    return freezeOwned({ attemptId, providerRequestId: raw.headers['x-request-id'] ?? raw.headers['x-goog-request-id'] ?? null,
+    return freezeOwned({ attemptId, providerRequestId: headers['x-request-id'] ?? headers['x-goog-request-id'] ?? null,
         providerResponseId: stringValue(data.responseId), modelId: stringValue(data.modelVersion), routeId: null,
+        ...extractDisplayThought(raw, 'gemini', blocks),
         blocks, toolCalls, stop: { kind: stop, native: blocked ?? reasons }, usage: normalizeUsage('gemini', data.usageMetadata),
         raw, complete, canExecuteTools: complete && !problems.length && stop === 'tool_calls', replayMessages, problems });
 }
@@ -199,7 +201,7 @@ export class GeminiAdapter implements ProviderAdapter {
             body: attempt.snapshot.body, timeoutMs: attemptTimeout(attempt) }, normalizeGeminiResponse, signal);
         const definitions = arrayObjects((JSON.parse(attempt.snapshot.body) as JsonObject).tools)
             .flatMap(tool => arrayObjects(tool.functionDeclarations));
-        const normalized = gateDeclaredTools(assembleResponse(attempt.attemptId, raw, normalizeGeminiResponse), definitions.map(tool => stringValue(tool.name) ?? ''));
+        const normalized = withRequestMetadata(gateDeclaredTools(assembleResponse(attempt.attemptId, raw, normalizeGeminiResponse), definitions.map(tool => stringValue(tool.name) ?? '')), attempt.snapshot);
         if (attempt.snapshot.modelId.replace(/^models\//, '') === 'gemini-3.8-flash' && normalized.toolCalls.some(call => !call.providerCallId)) {
             return freezeOwned({ ...normalized, canExecuteTools: false, stop: { ...normalized.stop, kind: 'unknown' as const }, problems: [...normalized.problems, 'E_TOOL_PAIRING'] });
         }
@@ -214,11 +216,12 @@ export class GeminiAdapter implements ProviderAdapter {
         const raw = decodeResponse(await context.transport.request({ method: 'GET', url: url.href,
             headers: providerRequestHeaders(profile, geminiCredentialHeaders(profile, context.credential),
                 { purpose: 'catalog', conversationId: context.conversationId }), timeoutMs: 10_000, maxResponseBytes: 4 * 1024 * 1024 }, signal));
-        if (!Array.isArray(raw.json.models) || raw.json.models.some(model => !objectValue(model))) {
+        const data = raw.json ?? {};
+        if (!Array.isArray(data.models) || data.models.some(model => !objectValue(model))) {
             throw new AgentFault('E_CATALOG_INCOMPLETE', 'Gemini目录页缺少完整models数组');
         }
-        const nextCursor = stringValue(raw.json.nextPageToken);
-        return { models: raw.json.models as JsonObject[], nextCursor, complete: !nextCursor };
+        const nextCursor = stringValue(data.nextPageToken);
+        return { models: data.models as JsonObject[], nextCursor, complete: !nextCursor };
     }
 
     continueView(view: NativeSendView, response: NormalizedResponse, results: ToolResult[]): NativeSendView {

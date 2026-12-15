@@ -185,7 +185,10 @@ export async function requestProviderResponse(attempt: ProviderAttempt, context:
         let partialResponse: NormalizedResponse | undefined;
         try {
             const normalized = assembleResponse(attempt.attemptId, original, normalize);
-            partialResponse = freezeOwned({ ...normalized, complete: false, canExecuteTools: false,
+            partialResponse = freezeOwned({ ...normalized,
+                requestModelId: normalized.requestModelId ?? attempt.snapshot.modelId,
+                requestEndpoint: normalized.requestEndpoint ?? attempt.snapshot.endpoint,
+                complete: false, canExecuteTools: false,
                 usage: { ...normalized.usage, issues: [...normalized.usage.issues, 'partial_stream_usage'] },
                 stop: { ...normalized.stop, kind: 'unknown' as const }, problems: [...normalized.problems, 'E_RESPONSE_INCOMPLETE'] });
         } catch {}

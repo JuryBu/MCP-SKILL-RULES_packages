@@ -9,7 +9,7 @@ import type { ReceiptKey, StoredReceipt, StoreCapabilities, StoreCommitResult, S
     ArtifactQuery, ArtifactChunk, StateMutationPort, StateMutationScope, HistoryMetadataQuery, HistoryMetadataResult } from './port.js';
 import { DEFAULT_ARTIFACT_BYTES, MAX_ARTIFACT_BYTES, normalizeHistoryMetadataQuery } from './port.js';
 import type { RetentionSweepOptions, RetentionSweepResult } from './port.js';
-import type { ModelStepPairing, ModelStepPairingQuery } from './port.js';
+import type { ModelStepPairing, ModelStepPairingQuery, StoreAttemptIdentity } from './port.js';
 import { validateModelStepPairingQuery } from './model-step-pairing.js';
 import { DEFAULT_MAX_OBJECT_BYTES, MAX_METADATA_BYTES } from './internal.js';
 import type { StorageOptions, WorkerResponse } from './internal.js';
@@ -339,6 +339,10 @@ export class SqliteStore implements StorePort {
 
     readProviderAttempt(attemptId: string): Promise<PersistedProviderAttempt | undefined> {
         return this.request('provider.readAttempt', { attemptId });
+    }
+
+    readAttemptIdentities(conversationId: string, attemptIds: string[]): Promise<StoreAttemptIdentity[]> {
+        return this.request('provider.readAttemptIdentities', { conversationId, attemptIds });
     }
 
     executeProfile(command: ProfileCommand): Promise<ProfileResult> {

@@ -1,8 +1,11 @@
 import { AgentFault, METHOD_SPECS, canonicalJson, failure, readBatchItemSchema, validateParams } from './protocol.js';
 import type { AgentEvent, ClientIdentity, RpcResult } from './protocol.js';
 import type { RunData } from './runtime.js';
+import type { RunCompactionProgress, RunProcessMetrics, RunStepMetricSample } from './run-metrics.js';
 import { isTerminal } from './state-machine.js';
 import { failureArtifactReference } from './rpc-failure-artifact.js';
+
+export type { RunCompactionProgress, RunProcessMetrics, RunStepMetricSample };
 
 const batchReadMethods = new Set([
     'server.info', 'server.describeMethod', 'server.getReceipt', 'server.readCommandResult',
@@ -13,8 +16,190 @@ const batchReadMethods = new Set([
 ]);
 
 const BATCH_ITEM_OVERHEAD_BYTES = 128;
+const DEFAULT_TAIL_MAX_EVENTS = 20;
+const DEFAULT_TAIL_MAX_BYTES = 4096;
+const DEFAULT_TAIL_MAX_DELTA_CHARS = 400;
 
 function bytes(value: unknown): number { return Buffer.byteLength(canonicalJson(value)); }
+
+function object(value: unknown): Record<string, unknown> {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function clampTailPreview(text: string, maxChars: number): { text: string; truncated: boolean } {
+    if (text.length <= maxChars) return { text, truncated: false };
+    if (maxChars <= 1) return { text: text.slice(-1), truncated: true };
+    return { text: `…${text.slice(-(maxChars - 1))}`, truncated: true };
+}
+
+function progressMergeKey(event: AgentEvent): string {
+    const payload = object(event.payload);
+    const stepId = typeof payload.stepId === 'string' ? payload.stepId : '';
+    const attemptId = typeof payload.attemptId === 'string' ? payload.attemptId : '';
+    const actionId = typeof payload.actionId === 'string' ? payload.actionId : '';
+    return JSON.stringify([event.conversationId, event.runId ?? '', event.runEpoch ?? '', stepId, attemptId, actionId]);
+}
+
+function coalesceProgressGroup(group: AgentEvent[], maxDeltaChars: number): AgentEvent {
+    const first = group[0];
+    const last = group[group.length - 1];
+    let textDelta = '';
+    let thoughtDelta = '';
+    let latestStallWarning: unknown = undefined;
+    let latestStreamProgress: unknown = undefined;
+    let latestPhase: unknown = undefined;
+    let latestPartialSeq: unknown = undefined;
+    let latestReceivedAt: unknown = undefined;
+    let hasPartial = false;
+
+    for (const item of group) {
+        const payload = object(item.payload);
+        if (payload.phase !== undefined) latestPhase = payload.phase;
+        if (payload.streamProgress !== undefined) latestStreamProgress = payload.streamProgress;
+        if (payload.streamStallWarning !== undefined) latestStallWarning = payload.streamStallWarning;
+        const partial = object(payload.partial);
+        if (Object.keys(partial).length > 0) {
+            hasPartial = true;
+            if (typeof partial.textDelta === 'string') textDelta += partial.textDelta;
+            if (typeof partial.thoughtDelta === 'string') thoughtDelta += partial.thoughtDelta;
+            if (partial.seq !== undefined) latestPartialSeq = partial.seq;
+            if (typeof partial.receivedAt === 'string') latestReceivedAt = partial.receivedAt;
+        }
+    }
+
+    const lastPayload = object(last.payload);
+    const nextPayload: Record<string, unknown> = { ...lastPayload };
+    if (latestPhase !== undefined) nextPayload.phase = latestPhase;
+    if (latestStreamProgress !== undefined) nextPayload.streamProgress = latestStreamProgress;
+    if (latestStallWarning !== undefined && !(object(latestStreamProgress).stalled === false && lastPayload.streamStallWarning === undefined)) {
+        nextPayload.streamStallWarning = latestStallWarning;
+    }
+
+    if (hasPartial) {
+        const clampedText = clampTailPreview(textDelta, maxDeltaChars);
+        const clampedThought = clampTailPreview(thoughtDelta, maxDeltaChars);
+        const nextPartial: Record<string, unknown> = {
+            ...(latestPartialSeq !== undefined ? { seq: latestPartialSeq } : {}),
+            ...(typeof latestReceivedAt === 'string' ? { receivedAt: latestReceivedAt } : {}),
+            textDelta: clampedText.text,
+            ...(thoughtDelta ? { thoughtDelta: clampedThought.text } : {}),
+        };
+        if (clampedText.truncated) nextPartial.textTruncated = true;
+        if (clampedThought.truncated) nextPartial.thoughtTruncated = true;
+        nextPayload.partial = nextPartial;
+    }
+
+    if (group.length > 1) {
+        nextPayload.coalescedCount = group.length;
+        nextPayload.firstOccurredAt = first.occurredAt;
+        nextPayload.lastOccurredAt = last.occurredAt;
+    }
+
+    return {
+        ...last,
+        occurredAt: first.occurredAt,
+        payload: nextPayload,
+    };
+}
+
+function shrinkSingleEvent(event: AgentEvent, maxBytes: number): AgentEvent {
+    if (bytes([event]) <= maxBytes) return event;
+    if (event.type === 'run.progress') {
+        for (const limit of [160, 80, 32, 0]) {
+            const payload = object(event.payload);
+            const partial = object(payload.partial);
+            const nextPartial: Record<string, unknown> = { ...partial };
+            if (typeof partial.textDelta === 'string') {
+                nextPartial.textDelta = limit === 0 ? '' : clampTailPreview(partial.textDelta, limit).text;
+                if (partial.textDelta.length > limit) nextPartial.textTruncated = true;
+            }
+            if (typeof partial.thoughtDelta === 'string') {
+                nextPartial.thoughtDelta = limit === 0 ? '' : clampTailPreview(partial.thoughtDelta, limit).text;
+                if (partial.thoughtDelta.length > limit) nextPartial.thoughtTruncated = true;
+            }
+            const candidate: AgentEvent = { ...event, payload: { ...payload, partial: nextPartial } };
+            if (bytes([candidate]) <= maxBytes) return candidate;
+        }
+        const payload = object(event.payload);
+        return {
+            ...event,
+            payload: {
+                ...(typeof payload.phase === 'string' ? { phase: payload.phase } : {}),
+                ...(typeof payload.stepId === 'string' ? { stepId: payload.stepId } : {}),
+                ...(typeof payload.attemptId === 'string' ? { attemptId: payload.attemptId } : {}),
+                ...(typeof payload.coalescedCount === 'number' ? { coalescedCount: payload.coalescedCount } : {}),
+                compactedForBudget: true,
+            },
+        };
+    }
+    return event;
+}
+
+export interface CompactTailEventsOptions {
+    maxEvents?: number;
+    maxBytes?: number;
+    maxDeltaChars?: number;
+}
+
+export function compactTailEvents(events: AgentEvent[], options: CompactTailEventsOptions = {}): AgentEvent[] {
+    if (!Array.isArray(events) || events.length === 0) return [];
+    const maxEvents = typeof options.maxEvents === 'number' && Number.isSafeInteger(options.maxEvents) && options.maxEvents >= 1
+        ? options.maxEvents : DEFAULT_TAIL_MAX_EVENTS;
+    const maxBytes = typeof options.maxBytes === 'number' && Number.isSafeInteger(options.maxBytes) && options.maxBytes >= 128
+        ? options.maxBytes : DEFAULT_TAIL_MAX_BYTES;
+    const maxDeltaChars = typeof options.maxDeltaChars === 'number' && Number.isSafeInteger(options.maxDeltaChars) && options.maxDeltaChars >= 16
+        ? options.maxDeltaChars : DEFAULT_TAIL_MAX_DELTA_CHARS;
+
+    const merged: AgentEvent[] = [];
+    let pendingGroup: AgentEvent[] = [];
+    let pendingKey: string | null = null;
+
+    const flushGroup = () => {
+        if (pendingGroup.length > 0) {
+            merged.push(coalesceProgressGroup(pendingGroup, maxDeltaChars));
+            pendingGroup = [];
+            pendingKey = null;
+        }
+    };
+
+    for (const event of events) {
+        if (event.type === 'run.progress') {
+            const key = progressMergeKey(event);
+            if (pendingGroup.length > 0 && key === pendingKey) {
+                pendingGroup.push(event);
+            } else {
+                flushGroup();
+                pendingGroup = [event];
+                pendingKey = key;
+            }
+        } else {
+            flushGroup();
+            merged.push(event);
+        }
+    }
+    flushGroup();
+
+    const windowed = merged.length > maxEvents ? merged.slice(merged.length - maxEvents) : merged;
+    if (bytes(windowed) <= maxBytes) return windowed;
+
+    const keptReversed: AgentEvent[] = [];
+    let usedBytes = 2; // '[]'
+    for (let index = windowed.length - 1; index >= 0; index -= 1) {
+        let candidate = windowed[index];
+        let itemBytes = bytes(candidate) + (keptReversed.length > 0 ? 1 : 0);
+        if (usedBytes + itemBytes > maxBytes && keptReversed.length === 0) {
+            candidate = shrinkSingleEvent(candidate, maxBytes);
+            itemBytes = bytes(candidate);
+        }
+        if (usedBytes + itemBytes > maxBytes) {
+            if (keptReversed.length > 0) break;
+            break;
+        }
+        keptReversed.push(candidate);
+        usedBytes += itemBytes;
+    }
+    return keptReversed.reverse();
+}
 
 export async function readBatch(params: Record<string, unknown>, client: ClientIdentity,
     dispatch: (method: string, params: Record<string, unknown>) => Promise<RpcResult>): Promise<RpcResult> {
@@ -72,7 +257,7 @@ export type ObservedResultArtifact = {
 };
 
 export interface RunObservation {
-    run: RunData & { revision: number };
+    run: RunData & { revision: number; metrics?: RunProcessMetrics; compaction?: RunCompactionProgress | null };
     visibleText: string;
     textMode: 'delta' | 'result';
     textSource: 'run.progress' | 'executor_result' | 'none';

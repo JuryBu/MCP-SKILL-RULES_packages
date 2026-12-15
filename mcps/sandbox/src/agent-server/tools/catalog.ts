@@ -28,12 +28,195 @@ const localSequentialSchema: Record<string, unknown> = { type: 'object', additio
 
 interface LoadedModelTool { toolId: string; schemaHash: string; function: ModelFunctionSchema }
 
-function requireSuccessfulMcpResult(result: unknown, toolId: string): unknown {
-    if (result && typeof result === 'object') {
-        const envelope = result as Record<string, unknown>;
-        if (envelope.isError === true) {
-            throw new AgentFault('TOOL_REMOTE_ERROR', '共享MCP返回工具错误', { toolId, rawResult: result }, true);
+export interface ClassifiedMcpToolFailure {
+    readonly code: 'TOOL_REMOTE_ERROR';
+    readonly message: string;
+    readonly mayHaveStarted: boolean;
+    readonly retryable: boolean;
+    readonly details: Record<string, unknown>;
+}
+
+const UNKNOWN_MCP_OUTCOME_CODES = new Set([
+    'TOOL_RESULT_UNKNOWN', 'RESOURCE_UNRESOLVED', 'OUTCOME_UNKNOWN',
+    'EXECUTION_TIMEOUT', 'COMMUNICATION_TIMEOUT', 'E_RESULT_UNKNOWN',
+    'CHANGE_COMMIT_UNKNOWN', 'APPROVED_ACTION_RESULT_UNCONFIRMED',
+    'TIMEOUT', 'ETIMEDOUT', 'REQUEST_TIMEOUT', 'DEADLINE_EXCEEDED',
+    'GATEWAY_TIMEOUT', 'ABORTED', 'ECONNRESET', 'EPIPE', 'SOCKET_HANG_UP',
+]);
+const DETERMINISTIC_PRE_EXEC_CODES = new Set([
+    'INVALID_PARAMS', 'INVALID_ARGUMENT', 'VALIDATION_ERROR', 'BAD_REQUEST',
+    'PERMISSION_DENIED', 'FORBIDDEN', 'UNAUTHORIZED', 'NOT_FOUND',
+    'HTTP_400', 'HTTP_401', 'HTTP_403', 'HTTP_404', 'HTTP_422',
+    'PATH_OUTSIDE_ROOT', 'UNSUPPORTED', 'ADMISSION_TIMEOUT',
+]);
+const UNKNOWN_TEXT_PATTERN = /(?:\b(?:timed?\s*out|timeout|ETIMEDOUT|ECONNRESET|EPIPE|socket\s+hang\s+up|execution_timeout|communication_timeout|cleanup\s+unconfirmed|outcome_unknown)\b|超时|连接已断开|连接中断|远端断开|状态未确认|清理未确认|结果未确认)/i;
+const MAX_MCP_ERROR_CONTENT_CHARS = 32 * 1024;
+const MAX_MCP_ERROR_SUMMARY_CHARS = 500;
+
+function plainRecord(value: unknown): Record<string, unknown> | undefined {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function recordDeclaresUnknownOutcome(record: Record<string, unknown> | undefined): boolean {
+    if (!record) return false;
+    if (record.mayHaveStarted === true) return true;
+    if (record.timedOut === true || record.timeout === true) return true;
+    const outcome = typeof record.outcome === 'string' ? record.outcome.toLowerCase() : '';
+    if (outcome === 'unknown' || outcome === 'outcome_unknown') return true;
+    if (typeof record.resultStatus === 'string' && record.resultStatus.toLowerCase() === 'unknown') return true;
+    if (typeof record.cleanupState === 'string' && record.cleanupState.toLowerCase() === 'unconfirmed') return true;
+    if (typeof record.effectState === 'string' && record.effectState.toLowerCase() === 'unknown') return true;
+    if (typeof record.executionState === 'string' && record.executionState.toLowerCase() === 'unknown') return true;
+    const state = typeof record.state === 'string' ? record.state.toLowerCase() : '';
+    if (state === 'outcome_unknown' || state === 'unresolved') return true;
+    const status = typeof record.status === 'string' ? record.status.toLowerCase() : '';
+    if (status === 'timeout' || status === 'interrupted' || status === 'unknown') return true;
+    const rawCodes = [record.code, record.errorCode, record.errorType]
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+    for (const rawCode of rawCodes) {
+        const upper = rawCode.toUpperCase();
+        if (UNKNOWN_MCP_OUTCOME_CODES.has(upper)) return true;
+        if (/timeout|timed_out|unknown|unconfirmed|interrupted|hang_up/i.test(rawCode)) return true;
+    }
+    return false;
+}
+
+function recordDeclaresExplicitNotStarted(candidates: ReadonlyArray<Record<string, unknown> | undefined>): boolean {
+    return candidates.some(rec => rec?.mayHaveStarted === false);
+}
+
+function hasRemoteUnknownOutcome(
+    envelope: Record<string, unknown>,
+    structured?: Record<string, unknown>,
+    content?: unknown[],
+): boolean {
+    const structuredError = plainRecord(structured?.error);
+    const envelopeError = plainRecord(envelope.error);
+    const candidates = [
+        envelope,
+        structured,
+        structuredError,
+        plainRecord(structuredError?.details),
+        plainRecord(structured?.ownedResource),
+        envelopeError,
+        plainRecord(envelopeError?.details),
+    ];
+    if (candidates.some(recordDeclaresUnknownOutcome)) return true;
+    if (!recordDeclaresExplicitNotStarted(candidates)) {
+        const summaryText = extractMcpErrorSummary(content, structured);
+        if (summaryText && UNKNOWN_TEXT_PATTERN.test(summaryText)) return true;
+    }
+    return false;
+}
+
+function sanitizeMcpErrorContent(rawContent: unknown): unknown[] | undefined {
+    if (!Array.isArray(rawContent)) return undefined;
+    const sanitized: unknown[] = [];
+    let budget = MAX_MCP_ERROR_CONTENT_CHARS;
+    for (const entry of rawContent.slice(0, 32)) {
+        const part = plainRecord(entry);
+        if (!part) continue;
+        const type = typeof part.type === 'string' ? part.type : 'unknown';
+        if (type === 'text' && typeof part.text === 'string') {
+            if (budget <= 0) {
+                sanitized.push({ type: 'text', text: '…（其余错误正文已截断）' });
+                break;
+            }
+            const text = part.text.length <= budget ? part.text : `${part.text.slice(0, budget)}…（其余错误正文已截断）`;
+            budget -= Math.min(part.text.length, budget);
+            sanitized.push({ type: 'text', text });
+        } else if (typeof part.data === 'string' && part.data.length > 512) {
+            sanitized.push({
+                type,
+                ...(typeof part.mimeType === 'string' ? { mimeType: part.mimeType } : {}),
+                omittedBytes: Buffer.byteLength(part.data, 'utf8'),
+            });
+        } else {
+            sanitized.push(structuredClone(part));
         }
+    }
+    return sanitized;
+}
+
+function extractMcpErrorSummary(content: unknown[] | undefined, structured: Record<string, unknown> | undefined): string {
+    const structuredError = plainRecord(structured?.error);
+    const candidates = [
+        structuredError?.message,
+        structured?.message,
+        ...(content ?? []).map(part => {
+            const record = plainRecord(part);
+            return record?.type === 'text' ? record.text : undefined;
+        }),
+    ];
+    for (const candidate of candidates) {
+        if (typeof candidate !== 'string') continue;
+        const normalized = candidate.replace(/\s+/g, ' ').trim();
+        if (normalized) {
+            return normalized.length <= MAX_MCP_ERROR_SUMMARY_CHARS
+                ? normalized
+                : `${normalized.slice(0, MAX_MCP_ERROR_SUMMARY_CHARS)}…`;
+        }
+    }
+    return '';
+}
+
+export function classifyMcpToolFailure(
+    result: unknown,
+    meta: { serviceId: string; toolName: string; toolId: string; effects?: readonly string[] },
+): ClassifiedMcpToolFailure | null {
+    const envelope = plainRecord(result);
+    if (!envelope) return null;
+    const structured = plainRecord(envelope.structuredContent);
+    const content = sanitizeMcpErrorContent(envelope.content);
+    const structuredError = plainRecord(structured?.error);
+    const envelopeError = plainRecord(envelope.error);
+    const explicitNotStarted = recordDeclaresExplicitNotStarted([envelope, structured, structuredError, envelopeError]);
+    const rawRemoteCode = typeof structuredError?.code === 'string' ? structuredError.code
+        : typeof structured?.code === 'string' ? structured.code
+            : typeof structured?.errorType === 'string' ? structured.errorType : undefined;
+    const remoteErrorCode = rawRemoteCode && /^[A-Za-z0-9_.-]{1,80}$/.test(rawRemoteCode) ? rawRemoteCode : undefined;
+    let unknownMarked = hasRemoteUnknownOutcome(envelope, structured, content);
+    const isTopLevelError = envelope.isError === true;
+    const hasStructuredError = structured?.ok === false || Boolean(structured?.error);
+    if (!isTopLevelError && !hasStructuredError && !(unknownMarked && envelope.mayHaveStarted === true)) {
+        return null;
+    }
+    const hasSideEffects = Array.isArray(meta.effects) && meta.effects.some(effect =>
+        effect === 'write' || effect === 'process' || effect === 'external' || effect === 'network_write' || effect === 'destructive');
+    if (!unknownMarked && hasSideEffects && !explicitNotStarted) {
+        const isPreExecRejection = Boolean(remoteErrorCode && DETERMINISTIC_PRE_EXEC_CODES.has(remoteErrorCode.toUpperCase()));
+        if (!isPreExecRejection) {
+            unknownMarked = true;
+        }
+    }
+    const retryable = !unknownMarked && (structuredError?.retryable === true || structured?.retryable === true);
+    const summary = extractMcpErrorSummary(content, structured);
+    const message = unknownMarked
+        ? (summary ? `共享MCP返回未确认执行态的远端错误，保留原动作先核状态：${summary}` : '共享MCP返回未确认执行态的远端错误，保留原动作先核状态')
+        : (summary ? `共享MCP返回工具错误：${summary}` : '共享MCP返回工具错误');
+    const details: Record<string, unknown> = {
+        source: 'mcp_tool_error',
+        serviceId: meta.serviceId,
+        toolName: meta.toolName,
+        toolId: meta.toolId,
+        ...(remoteErrorCode ? { remoteErrorCode } : {}),
+        ...(unknownMarked ? { remoteOutcomeUnknown: true } : {}),
+        ...(content !== undefined ? { content } : {}),
+        ...(structured !== undefined ? { structuredContent: structuredClone(structured) } : {}),
+    };
+    return {
+        code: 'TOOL_REMOTE_ERROR',
+        message,
+        mayHaveStarted: unknownMarked,
+        retryable,
+        details,
+    };
+}
+
+function requireSuccessfulMcpResult(result: unknown, meta: { serviceId: string; toolName: string; toolId: string; effects?: readonly string[] }): unknown {
+    const failure = classifyMcpToolFailure(result, meta);
+    if (failure) {
+        throw new AgentFault(failure.code, failure.message, failure.details, failure.mayHaveStarted, failure.retryable);
     }
     return result;
 }
@@ -333,7 +516,12 @@ export class SharedMcpCatalog {
         if (this.resourceToolIds.has(descriptor.toolId)) {
             await context.assertCurrent?.();
             if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '网页资源开始前已取消');
-            try { return requireSuccessfulMcpResult(await this.resourceTools!.execute(spec.name, raw, context, await this.client(configuration)), descriptor.toolId); }
+            try {
+                return requireSuccessfulMcpResult(
+                    await this.resourceTools!.execute(spec.name, raw, context, await this.client(configuration)),
+                    { serviceId: spec.serviceId, toolName: spec.name, toolId: descriptor.toolId, effects: spec.effects },
+                );
+            }
             catch (error) {
                 if (error instanceof AgentFault) throw error;
                 throw new AgentFault('TOOL_RESULT_UNKNOWN', '网页资源调用未获得可确认结果，保留原请求并先核状态', { toolId: descriptor.toolId }, true);
@@ -348,7 +536,10 @@ export class SharedMcpCatalog {
         await context.assertCurrent?.();
         if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '共享工具开始前已取消');
         try {
-            return requireSuccessfulMcpResult(await (await this.client(configuration)).invoke(spec.name, bound, context.signal), descriptor.toolId);
+            return requireSuccessfulMcpResult(
+                await (await this.client(configuration)).invoke(spec.name, bound, context.signal),
+                { serviceId: spec.serviceId, toolName: spec.name, toolId: descriptor.toolId, effects: spec.effects },
+            );
         }
         catch (error) {
             if (error instanceof AgentFault) throw error;

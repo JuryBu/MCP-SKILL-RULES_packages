@@ -27,6 +27,22 @@ export function computeConversationContextLimits(providerContextWindow: number, 
         windowSource: localContextWindowTokens !== null && localContextWindowTokens < providerContextWindow ? 'local' : 'provider' };
 }
 
+export function minimumLocalWindowTokens(inputTokens: number, limits: ContextLimits, policy: ContextPolicy): number | null {
+    if (!('providerContextWindow' in limits) || typeof limits.providerContextWindow !== 'number'
+        || !Number.isSafeInteger(limits.providerContextWindow) || policy.localContextWindowTokens === null) return null;
+    let lower = limits.contextWindow;
+    let upper = Math.min(limits.providerContextWindow, limits.delegatedWindowCap ?? Infinity);
+    if (upper <= lower || !Number.isSafeInteger(upper)) return null;
+    const fits = (window: number) => inputTokens < computeContextLimits(window, limits.outputReserve, policy).inputBudget;
+    if (!fits(upper)) return null;
+    while (upper - lower > 1) {
+        const middle = lower + Math.floor((upper - lower) / 2);
+        if (fits(middle)) upper = middle;
+        else lower = middle;
+    }
+    return upper;
+}
+
 export function totalContextTokens(estimate: ContextEstimate): number {
     if (estimate.confidence === 'unknown') {
         throw new ContextFault('CONFIG_INVALID', '最终请求包含未知窗口占用，需要能力数据或明确保守上界', { estimateConfidence: 'unknown' });
@@ -65,6 +81,13 @@ export function checkContextGate(estimate: ContextEstimate, limits: ContextLimit
 export function backgroundTriggerTokens(limits: ContextLimits, policy: ContextPolicy): number {
     return Math.max(1, Math.min(limits.inputBudget - 1, Math.floor(policy.bpcThreshold * limits.contextWindow),
         Math.floor(limits.inputBudget * policy.bpcThreshold / policy.hardThreshold)));
+}
+
+export function backgroundInputTokens(estimate: ContextEstimate): number {
+    const upper = totalContextTokens(estimate);
+    const calibrated = estimate.backgroundInputTokens;
+    return estimate.confidence === 'conservative' && calibrated !== undefined && Number.isSafeInteger(calibrated)
+        && calibrated > 0 ? Math.min(upper, calibrated) : upper;
 }
 
 export interface UsageIdentity {

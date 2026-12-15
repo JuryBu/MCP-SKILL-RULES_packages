@@ -24,7 +24,7 @@ import type { UsageOverview } from './usage-view.js';
 import { appendTranscriptLines, historyMessage, modelAnswerText, modelHistoryText, TRANSCRIPT_HISTORY_LIMITS } from './history-view.js';
 import { FolderPickerError, pickDirectory } from './folder-picker.js';
 import { PartialAnswerBuffer, type PartialAnswerState } from './partial-answer.js';
-import { pausedWithUnknownResult, runFailureLines } from './run-view.js';
+import { pausedWithUnknownResult, runCompactionStatusBadge, runFailureLines, runProgressDetailLines } from './run-view.js';
 import { NativeConsoleGraphics, type NativeGraphicsEvent } from './graphics/native-console.js';
 import { chatUsageLines, declaredParameterFields, detailedUsageLines, groupProviderProfiles, idleAppearance, localTime, modelParameterEmptyMessage, modelToolSupport, optionalDateTime, projectFromOptions, protocolLabel, readParameterValues, type CliPreparation, type CliProject, type CliProviderGroup } from './ui-workflow.js';
 
@@ -1991,8 +1991,12 @@ export class InteractiveCli {
             this.status = `${run.retryProvider === 'gemini' ? 'Gemini 正忙' : '服务暂忙'} · ${wait}${count} · ${this.observing ? '只读观察' : 'Ctrl+C 取消'}`;
         } else {
             const cleanupVisible = run && (terminalRun(run) || run.state === 'stopping' || run.state === 'outcome_unknown' || run.cleanupState === 'running' || run.cleanupState === 'unconfirmed');
+            const compactionBadge = run ? runCompactionStatusBadge(run.compaction) : undefined;
+            const stalledHint = run && valueObject(run.streamProgress).stalled === true ? '等待模型新输出（仅保活心跳）' : '';
             this.status = run ? [run.state === 'succeeded' ? '回复完成' : states[String(run.state)] ?? '工作中',
                 phases[String(run.phase)] ?? (this.state === 'thinking' ? '正在思考' : this.state === 'searching' ? '正在查阅' : this.state === 'typing' ? '正在写入' : ''),
+                compactionBadge ?? '',
+                stalledHint,
                 !cleanupVisible || ['released', 'not_needed'].includes(String(run.cleanupState)) ? '' : cleanup[String(run.cleanupState)] ?? '资源状态待更新',
                 this.observing ? '只读观察' : ''].filter(Boolean).join(' · ') : '空闲 · ' + (this.observing ? '只读观察' : '输入已可用');
         }
@@ -2574,9 +2578,14 @@ export class InteractiveCli {
         const model = this.creation ? this.newSelection.modelId : this.selectedModel;
         const options = valueObject(this.conversation?.options);
         const compression = this.creation?.compression === null ? model : this.creation?.compression?.modelId ?? valueObject(options.compressionModelSelection).modelId ?? valueObject(options.compressionModel).modelId ?? (typeof options.compressionModel === 'string' ? options.compressionModel : undefined);
-        return { inline: true, state: this.state, ...idleAppearance(this.lastUserActivityAt, this.lastReplyFinishedAt, Date.now(), Boolean(this.run && !terminalRun(this.run))), status: (this.showingPartial ? this.partialAnswer!.caption + ' · ' : '') + this.status, heading: model ? `主模型 ${model} · 压缩 ${compression ?? '沿API设置'} · ${basename(this.workspacePath()) || this.workspacePath()}` : `待选择模型 · ${this.project?.name ?? '当前项目'}`,
+        const runDetailLines = this.run ? runProgressDetailLines(this.run, { compact: true }) : [];
+        const usageLines = this.conversation ? chatUsageLines(this.usageOverview) : [];
+        const footerMetrics = this.conversation
+            ? (runDetailLines.length ? [...usageLines.slice(0, 2), ...runDetailLines.slice(0, 1)] : usageLines.slice(0, 3))
+            : [];
+        return { inline: true, state: this.state, ...idleAppearance(this.lastUserActivityAt, this.lastReplyFinishedAt, Date.now(), Boolean(this.run && !terminalRun(this.run))), status: (this.showingPartial ? this.partialAnswer!.caption + ' · ' : '') + this.status, heading: model ? `主模型 ${model} · 压缩 ${compression ?? '自动降档'} · ${basename(this.workspacePath()) || this.workspacePath()}` : `待选择模型 · ${this.project?.name ?? '当前项目'}`,
             connection: `${this.client.connected === false ? '正在连接' : this.conversation ? this.observing ? '只读观察' : '已就绪' : this.creation ? '准备新对话' : '待配置对话'} | ${graphicsSummary(this.renderer.options.graphics, this.renderer.options.color)}`, details, styledDetails, logs: [],
-            metrics: this.conversation ? chatUsageLines(this.usageOverview).slice(0, 3) : [],
+            metrics: footerMetrics,
             draft: this.form?.draft ?? this.commandDraft ?? this.draft, hidden: this.form?.fields[this.form.index].hidden,
             inputLabel,
             hint: this.form ? '表单输入 · Enter下一项 · Esc返回' : this.pendingDraft ? '原发送状态待确认，再次发送只查原回执' : this.run?.kind === 'maintenance' && !terminalRun(this.run) ? '维护中，草稿保留；结束后再次发送' : readingHint, stateStartedAt: this.stateStartedAt };

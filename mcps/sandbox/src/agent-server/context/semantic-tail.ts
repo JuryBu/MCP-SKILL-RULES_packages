@@ -3,10 +3,32 @@ import { derivedContextId, hashContext } from './config.js';
 import { sealSummaryNode } from './view.js';
 import { ContextFault } from './errors.js';
 import { feedbackSourceNodeIds } from './feedback.js';
+import { canonicalJson } from '../protocol.js';
 
 export function semanticDigestText(digest: Pick<DigestText, 'body' | 'skeleton' | 'title' | 'reorganizedTail'>) {
     return { body: digest.body, skeleton: digest.skeleton, title: digest.title,
         ...(digest.reorganizedTail ? { reorganizedTail: digest.reorganizedTail } : {}) };
+}
+
+export function createSegmentBoundary(snapshot: CompactionSnapshot) {
+    const toolRounds = new Set(snapshot.manifest.blocks.filter(block => block.blockId === 'result').map(block => block.roundId));
+    const addressed = new Set(snapshot.historyFeedback?.entries.map(entry => entry.target.kind + ':' + entry.target.id));
+    const frozen = new WeakMap<SummaryNode, boolean>();
+    return (tail: SummaryNode | undefined, roundId: string) => {
+        if (!tail || tail.roundIds.includes(roundId)) return false;
+        if (!frozen.has(tail)) {
+            const hasFeedback = tail.historyFeedback || tail.roundIds.some(id => addressed.has('round:' + id))
+                || feedbackSourceNodeIds(tail).some(id => addressed.has('node:' + id));
+            frozen.set(tail, tail.kind === 'fold' || Boolean(hasFeedback)
+                || Buffer.byteLength(canonicalJson(semanticDigestText(tail))) >= 4096);
+        }
+        return frozen.get(tail) || toolRounds.has(roundId) && tail.sourceSpans.some(span => span.blockId === 'result');
+    };
+}
+
+export function sealedPredecessor(tail: SummaryNode) {
+    return { nodeId: tail.nodeId, hash: tail.hash, firstSeq: tail.firstSeq, lastSeq: tail.lastSeq,
+        title: Array.from(tail.title).slice(0, 120).join('') };
 }
 
 export function replaySemanticChunks(nodes: SummaryNode[], chunks: ChunkDigest[], snapshot: CompactionSnapshot,

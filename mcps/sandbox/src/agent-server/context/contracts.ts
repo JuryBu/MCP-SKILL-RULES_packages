@@ -170,6 +170,7 @@ export interface PublishedHistoryFeedback {
 
 export interface CompactionSnapshot {
     candidateId: string;
+    foldLayout?: 'packed-v1';
     semanticCandidateId?: string;
     retryOf?: { candidateId: string; runId: string; runEpoch: number; rootBudgetId: string; sourceManifestHash: string; sourcePrefixHash: string };
     conversationId: string;
@@ -311,7 +312,7 @@ export interface ChunkDigest extends CompressionResult {
 }
 
 export interface CompressionModelPort {
-    generate(request: CompressionRequest, signal: AbortSignal): Promise<CompressionResult>;
+    generate(request: CompressionRequest, signal: AbortSignal, stopNewRequests?: AbortSignal): Promise<CompressionResult>;
     lookup(request: CompressionRequest): Promise<
         { status: 'found'; result: CompressionResult }
         | { status: 'notAccepted' | 'pending' | 'unknown' }
@@ -436,6 +437,7 @@ export interface SchedulerCheckpoint {
     state: SchedulerState;
     cooldownUntil: number | null;
     lastPublishStep: number | null;
+    lastPublishRunId?: string;
     immediateRetriggers: number;
     lastFailure: ContextFailure | null;
     lastPublishRevision: number | null;
@@ -466,6 +468,7 @@ export interface CompactionPort extends ContextHistoryPort {
     revokeCandidatePublication?(candidate: CompactionCandidate): Promise<void>;
     loadScheduler(conversationId: string): Promise<SchedulerCheckpoint | null>;
     saveScheduler(conversationId: string, checkpoint: SchedulerCheckpoint): Promise<void>;
+    resumeAfterPublishedLimit?(capture: ContextCapture, previous: SchedulerCheckpoint, next: SchedulerCheckpoint): Promise<void>;
 }
 
 export interface MaintenanceCallbacks {
@@ -495,6 +498,8 @@ export interface ContextTokenCountEvidence {
 }
 
 export interface ContextEstimate {
+    inputUpperBoundReliable?: boolean;
+    backgroundInputTokens?: number;
     rules: number | null;
     schema: number | null;
     native: number | null;
@@ -512,6 +517,7 @@ export type ContextEstimateBasis = 'native_view_utf8_upper_bound' | 'injected_es
 
 export interface ContextLimits {
     contextWindow: number;
+    delegatedWindowCap?: number;
     outputReserve: number;
     margin: number;
     inputBudget: number;

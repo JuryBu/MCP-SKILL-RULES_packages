@@ -15,6 +15,10 @@ export interface ContextServerConfiguration {
 }
 
 export interface ContextPreparedMeasurement {
+    inputUpperBoundReliable?: boolean;
+    route?: string;
+    textOnly?: boolean;
+    backgroundInputTokens?: number;
     historyEpoch: number;
     appendSeq: number;
     viewRevision: number;
@@ -37,6 +41,7 @@ export interface ContextServerStatus {
         pendingAttemptId: string | null; targetReplaceStep: number; publishedViewRevision: number | null; error: ContextFailure | null;
         historyEpoch: number; runId: string; runEpoch: number; compressionGeneration: string; configRevision: number; configFingerprint: string } | null;
     configuration: { modelSource: FrozenCompressionConfig['modelSource']; profileId: string; modelId: string;
+        reasoningEffort: string | null; maxOutputTokens: number; adjustmentHint: string;
         modelFingerprint: string; configFingerprint: string; policy: FrozenCompressionConfig['policy']; limits: ConversationContextLimits } | null;
     estimate: ContextPreparedMeasurement | null;
     estimateConfidence: ContextEstimate['confidence'];
@@ -131,6 +136,10 @@ export function createContextServerControls(options: {
                 runId: candidate.snapshot.runId, runEpoch: candidate.snapshot.runEpoch, compressionGeneration: candidate.snapshot.compressionGeneration,
                 configRevision: candidate.snapshot.config.revision, configFingerprint: candidate.snapshot.config.configFingerprint } : null,
             configuration: config && configuration ? { modelSource: config.modelSource, profileId: config.model.profileId ?? config.model.provider,
+                reasoningEffort: typeof config.model.parameters.reasoningEffort === 'string' ? config.model.parameters.reasoningEffort
+                    : typeof config.model.parameters.thinkingLevel === 'string' ? config.model.parameters.thinkingLevel : null,
+                maxOutputTokens: config.model.maxOutputTokens,
+                adjustmentHint: '想让整理更快，可单独选整理模型和思考档，不用调低聊天模型。用 conversations.update 的 options.compressionModelSelection 设置，工作窗口在 options.contextPolicy.localContextWindowTokens。',
                 modelId: config.model.model, modelFingerprint: config.modelFingerprint, configFingerprint: config.configFingerprint,
                 policy: config.policy, limits: configuration.limits } : null,
             estimate: estimate ? structuredClone(estimate) : null, estimateConfidence: estimate?.confidence ?? 'unknown',

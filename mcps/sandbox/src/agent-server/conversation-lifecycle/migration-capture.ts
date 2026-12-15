@@ -7,6 +7,7 @@ import type { HistoryItem, StoreRecord, StoredReceipt } from '../storage/port.js
 import { storeKey } from '../storage/port.js';
 import { ObjectFiles, sha256, storagePath } from '../storage/objects.js';
 import { readHistory } from '../storage/history.js';
+import { providerRawArtifactId } from '../storage/raw-projection.js';
 import { BinaryObjectFiles } from '../media/binary-files.js';
 import { MediaTransactions } from '../storage/media-transactions.js';
 import { WorkspaceTransactions } from '../storage/workspace-transactions.js';
@@ -63,7 +64,9 @@ export function captureDurableLifecycle(database: SqlDatabase, files: ObjectFile
         contentIds.add(contentId); represented.add(checksum); contents.push({ contentId, kind, value, sha256: checksum, rawBytes });
     };
     for (const row of database.prepare('SELECT content_items.*,objects.raw_bytes FROM content_items JOIN objects ON hash=object_hash WHERE cid=? ORDER BY content_id').all(conversationId)) {
-        addContent(String(row.content_id), String(row.kind), files.read(database, String(row.object_hash)) as JsonValue, String(row.object_hash), Number(row.raw_bytes));
+        const objectHash = String(row.object_hash);
+        const value = row.kind === 'provider_raw_response' ? files.readProviderRawResponse(database, objectHash) : files.read(database, objectHash);
+        addContent(String(row.content_id), String(row.kind), value as JsonValue, objectHash, Number(row.raw_bytes));
     }
     const history: HistoryItem[] = [];
     let cursor: string | undefined;
@@ -84,9 +87,21 @@ export function captureDurableLifecycle(database: SqlDatabase, files: ObjectFile
     const journals = database.prepare('SELECT journal.* FROM provider_attempt_journal journal JOIN attempts USING(attempt_id) WHERE cid=? ORDER BY attempt_id').all(conversationId);
     const toolIntents = database.prepare('SELECT tools.* FROM provider_tool_intents tools JOIN attempts USING(attempt_id) WHERE cid=? ORDER BY attempt_id,tool_index').all(conversationId);
     const toolBatches = database.prepare('SELECT tools.* FROM provider_tool_batches tools JOIN attempts USING(attempt_id) WHERE cid=? ORDER BY attempt_id').all(conversationId);
+    const rawById = new Map(contents.filter(content => content.kind === 'provider_raw_response').map(content => [content.contentId, content]));
+    const recoverResponse = (row: SqlRow) => {
+        const response = files.readProviderResponse(database, String(row.response_object_hash)) as NonNullable<PersistedProviderAttempt['response']>;
+        const reference = response.raw?.rawRef;
+        if (!reference || response.raw.body !== undefined || response.raw.json !== undefined) return response;
+        const original = rawById.get(providerRawArtifactId(response.attemptId));
+        if (response.attemptId !== row.attempt_id || !original || reference.artifactId !== original.contentId
+            || reference.objectHash !== original.sha256 || reference.totalRawBytes !== original.rawBytes || original.sha256 !== row.raw_object_hash) {
+            throw new AgentFault('STORAGE_SEGMENT_CORRUPT', '迁移快照缺少模型响应对应的原件');
+        }
+        return { ...response, raw: original.value as unknown as typeof response.raw };
+    };
     const durableAttempts: PersistedProviderAttempt[] = journals.map(row => ({ state: String(row.state) as PersistedProviderAttempt['state'],
         attempt: files.read(database, String(row.attempt_object_hash)) as PersistedProviderAttempt['attempt'], upperBound: JSON.parse(String(row.upper_bound_json)),
-        ...(row.response_object_hash ? { response: files.read(database, String(row.response_object_hash)) as PersistedProviderAttempt['response'] } : {}),
+        ...(row.response_object_hash ? { response: recoverResponse(row) } : {}),
         ...(row.failure_object_hash ? { failure: files.read(database, String(row.failure_object_hash)) as PersistedProviderAttempt['failure'] } : {}),
         toolsAuthorized: row.tools_authorized === 1, lateResponse: row.late_response === 1 }));
     const workspace = new WorkspaceTransactions(database, files);

@@ -10,6 +10,7 @@ import type { AttachmentModelSelection, InputAttachmentReference } from '../medi
 import type { NativeSendView } from '../providers/types.js';
 import { isWithin } from '../security/policy.js';
 import type { BrokerMcpClient, BrokerToolDefinition } from '../tools/broker-client.js';
+import { classifyMcpToolFailure } from '../tools/catalog.js';
 import type { BoundToolContext } from '../tools/types.js';
 import { webToolSpecs } from '../tools/adapters/web.js';
 import type { OwnedResource, ResourceAdapter, ResourceReceipt, ResourceRegistry, ResourceStorePort } from './registry.js';
@@ -288,7 +289,48 @@ export class WebTableArtifactPort {
         try {
             if (staging) await (await open(staging, 'wx')).close();
             const output = await this.options.client.invoke(toolName, bound, context.signal);
-            if ((output as { isError?: boolean })?.isError) throw new AgentFault('RESOURCE_UNRESOLVED', '原表格或下载返回业务错误，保留原请求', { requestId: resource.requestId }, true);
+            const remoteFailure = classifyMcpToolFailure(output, {
+                serviceId: 'web-fetcher',
+                toolName,
+                toolId: `web-fetcher.${toolName}`,
+            });
+            if (remoteFailure) {
+                if (remoteFailure.mayHaveStarted) {
+                    throw new AgentFault('RESOURCE_UNRESOLVED', '原表格或下载返回未确认执行态的远端错误，保留原请求', {
+                        ...remoteFailure.details,
+                        requestId: resource.requestId,
+                    }, true);
+                }
+                let stagingCleaned = true;
+                if (staging) {
+                    try { await unlink(staging); }
+                    catch (unlinkError) {
+                        if ((unlinkError as NodeJS.ErrnoException)?.code !== 'ENOENT') stagingCleaned = false;
+                    }
+                }
+                if (!stagingCleaned) {
+                    throw new AgentFault('RESOURCE_UNRESOLVED', '原表格或下载返回业务错误且暂存文件清理未确认，保留原请求', {
+                        ...remoteFailure.details,
+                        requestId: resource.requestId,
+                    }, true);
+                }
+                resource = {
+                    ...resource,
+                    state: 'released',
+                    cleanupState: 'released',
+                    receipt: {
+                        started: true,
+                        terminalConfirmed: true,
+                        released: true,
+                        evidence: { toolName, operation: 'business-error', requestId: resource.requestId, outputRefs: [] },
+                    },
+                };
+                await this.options.resources.put(resource);
+                throw new AgentFault('TOOL_REMOTE_ERROR', remoteFailure.message, {
+                    ...remoteFailure.details,
+                    requestId: resource.requestId,
+                }, false, remoteFailure.retryable);
+            }
             const content = (output as { content?: { type?: string; text?: string }[] }).content ?? [];
             const body = content.filter(part => part.type === 'text').map(part => part.text ?? '').join('\n');
             const match = /^完整数据:\s*(.+)$/m.exec(body);

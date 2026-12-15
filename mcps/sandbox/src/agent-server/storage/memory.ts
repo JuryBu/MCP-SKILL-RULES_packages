@@ -2,6 +2,7 @@ import { AgentFault, canonicalJson } from '../protocol.js';
 import { randomUUID } from 'node:crypto';
 import type { AgentEvent, JsonValue } from '../protocol.js';
 import { DEFAULT_ARTIFACT_BYTES, MAX_ARTIFACT_BYTES, receiptKey, storeKey, normalizeHistoryMetadataQuery, projectHistoryMetadata } from './port.js';
+import { EMPTY_JSON_ARRAY_BYTES, collectEventPage, eventPageBounds, inlineHistoryValue, jsonArrayEntryBytes } from './port.js';
 import type { ReceiptKey, StoredReceipt, StoreCapabilities, StoreCommitResult, StoreEventQuery,
     StoreKey, StorePage, StorePort, StoreRecord, StoreRecordQuery, StoreTransition, HistoryItem, HistoryPage, HistoryQuery,
     ArtifactChunk, ArtifactQuery, HistoryMetadataQuery, HistoryMetadataResult } from './port.js';
@@ -21,6 +22,17 @@ import { TEMPORARY_METADATA_SWEEP_MS } from '../temporary-create-command.js';
 
 function copy<Value>(value: Value): Value {
     return structuredClone(value);
+}
+
+function eventLowerBound(events: readonly AgentEvent[], sequence: bigint): number {
+    let start = 0;
+    let end = events.length;
+    while (start < end) {
+        const middle = Math.floor((start + end) / 2);
+        if (BigInt(events[middle].eventSeq) < sequence) start = middle + 1;
+        else end = middle;
+    }
+    return start;
 }
 
 interface MemoryContent extends TemporaryJsonBuffer { kind: string }
@@ -316,20 +328,12 @@ export class MemoryStore implements StorePort {
 
     async readEvents(query: StoreEventQuery): Promise<StorePage<AgentEvent>> {
         this.assertOpen();
-        const matching = (this.events.get(query.conversationId) ?? []).filter(event => BigInt(event.eventSeq) > BigInt(query.afterSeq));
-        const items: AgentEvent[] = [];
-        let bytes = 0;
-        for (const event of matching) {
-            const size = Buffer.byteLength(canonicalJson(event));
-            if (items.length >= query.limit || bytes + size > query.maxBytes) break;
-            items.push(event);
-            bytes += size;
-        }
-        if (!items.length && matching.length) {
-            throw new AgentFault('FRAME_TOO_LARGE', '首个事件超过当前maxBytes，请增大读取预算',
-                { requiredBytes: Buffer.byteLength(canonicalJson(matching[0])) });
-        }
-        return { items: this.readCopy(items, query.conversationId), nextCursor: items.at(-1)?.eventSeq ?? query.afterSeq, hasMore: items.length < matching.length };
+        const { afterSeq, beforeSeq, backward } = eventPageBounds(query);
+        const events = this.events.get(query.conversationId) ?? [];
+        const start = eventLowerBound(events, afterSeq + 1n);
+        const end = beforeSeq === undefined ? events.length : eventLowerBound(events, beforeSeq);
+        const page = collectEventPage(query, Math.max(0, end - start), index => events[backward ? end - 1 - index : start + index]);
+        return { ...page, items: this.readCopy(page.items, query.conversationId) };
     }
 
     async readHistoryMetadata(input: HistoryMetadataQuery): Promise<HistoryMetadataResult> {
@@ -393,31 +397,26 @@ export class MemoryStore implements StorePort {
             && (query.endRound === undefined || (item.roundId && rounds.indexOf(item.roundId) + 1 <= query.endRound)));
         if (direction === 'backward') matching.reverse();
         const items: HistoryItem[] = [];
-        let bytes = 0;
+        let bytes = EMPTY_JSON_ARRAY_BYTES;
         for (const item of matching) {
             if (items.length === limit) break;
-            let reference = item;
-            if (query.includeValues === false) {
-                const { value: _value, ...metadata } = item;
-                reference = metadata;
+            const { value: _value, ...reference } = item;
+            let size = jsonArrayEntryBytes(reference, items.length);
+            if (size + bytes > maxBytes) {
+                if (!items.length) throw new AgentFault('FRAME_TOO_LARGE', '历史引用超过当前分页预算', { requiredBytes: bytes + size });
+                break;
             }
             const result = this.readCopy(reference, query.conversationId);
             if (query.includeValues !== false) {
                 const content = this.contents.get(JSON.stringify([query.conversationId, item.contentId]));
                 if (content === undefined) throw new AgentFault('STORAGE_SEGMENT_CORRUPT', '历史正文对象缺失', { contentId: item.contentId });
-                if (item.objectRef.rawBytes <= 64 * 1024) result.value = this.decodeContent(content, query.conversationId);
+                size = inlineHistoryValue(result, size, maxBytes - bytes, () => this.decodeContent(content, query.conversationId));
             }
-            let size = Buffer.byteLength(canonicalJson(result));
-            if (size + bytes > maxBytes && result.value !== undefined) {
-                delete result.value;
-                size = Buffer.byteLength(canonicalJson(result));
-            }
-            if (size + bytes > maxBytes) break;
             items.push(result);
             bytes += size;
             lastSeq = item.seq;
         }
-        if (matching.length && !items.length) throw new AgentFault('FRAME_TOO_LARGE', '历史引用超过当前分页预算');
+        if (bytes > maxBytes) throw new AgentFault('FRAME_TOO_LARGE', '空历史数组超过当前分页预算', { requiredBytes: bytes });
         const hasMore = items.length < matching.length;
         const cursor = { version: 1, conversationId: query.conversationId, historyEpoch, lastSeq, throughSeq, direction, view, effectiveOnly,
             startRound: query.startRound ?? null, endRound: query.endRound ?? null };

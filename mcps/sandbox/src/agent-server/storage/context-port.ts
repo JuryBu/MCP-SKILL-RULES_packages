@@ -7,6 +7,7 @@ import type { CompactionCandidate, CompactionPort, ContextCapture, ExecutionLeas
 import { hashBytes, hashContext } from '../context/config.js';
 import { ContextFault } from '../context/errors.js';
 import { validateCoverage } from '../context/compaction.js';
+import { replaySemanticChunks } from '../context/semantic-tail.js';
 import { sealPublishedSummaryView, validatePublication, validateSummaryNodes } from '../context/view.js';
 import { applyPublishedHistoryFeedback, readHistoryFeedbackSnapshot } from '../context/feedback.js';
 import { ContextTransactions, contextCandidateKey, contextContent, contextConversationKey, contextRunKey, contextStateKey,
@@ -23,6 +24,26 @@ import type { CommunicationWindow } from '../context/communication-window.js';
 import { createArtifactHistorySourcePort } from '../context/artifact-source.js';
 
 interface HistoryIndex { historyEpoch: number; appendSeq: number; coveredEndSeq: number; stepSeq: number; items: HistoryItem[] }
+
+function unpublishedFoldChildren(candidate: CompactionCandidate, previous: SummaryView): SummaryNode[] {
+    if (!candidate.folds.length) return [];
+    const archived = new Set(previous.nodes.map(node => node.hash));
+    if (candidate.batch) archived.add(candidate.batch.hash);
+    const missing = candidate.folds.flatMap(fold => fold.children).filter(child => !archived.has(child.hash));
+    if (!missing.length) return [];
+    const accepted = new Set(candidate.coverage?.completeRoundIds);
+    const chunks = candidate.chunks.filter(chunk => accepted.has(chunk.roundId));
+    const replay = replaySemanticChunks(previous.nodes, chunks, candidate.snapshot,
+        candidate.semanticTailReorganizations ?? candidate.semanticTailReorganization, candidate.chunks);
+    const byHash = new Map(replay.map(node => [node.hash, node]));
+    return missing.map(child => {
+        const node = byHash.get(child.hash);
+        if (!node || node.nodeId !== child.nodeId || node.firstSeq !== child.firstSeq || node.lastSeq !== child.lastSeq) {
+            throw new ContextFault('SOURCE_GAP', '折叠子摘要无法按原始版本和范围还原，保留旧视图');
+        }
+        return node;
+    });
+}
 
 export interface StoreCompactionPortOptions {
     now?: () => number;
@@ -759,7 +780,7 @@ export class StoreCompactionPort implements CompactionPort {
                 folds: candidate.folds.map(node => publishedNodes.get(node.nodeId) ?? node),
                 state: 'published' as const, publishedViewRevision: nextView.revision };
             const archive = await this.archiveSummaryNodes(candidate.conversationId, capture.historyEpoch,
-                [...capture.view.nodes, candidate.batch, ...candidate.folds, ...candidate.nextView.nodes,
+                [...capture.view.nodes, ...unpublishedFoldChildren(candidate, capture.view), candidate.batch, ...candidate.folds, ...candidate.nextView.nodes,
                     published.batch, ...published.folds, ...nextView.nodes]);
             const candidateContentId = randomUUID();
             const viewContentId = randomUUID();
@@ -815,6 +836,39 @@ export class StoreCompactionPort implements CompactionPort {
         const state = (await this.transactions.readState(conversationId)).value;
         return state.checkpointContentId ? this.transactions.readObject(conversationId, state.checkpointContentId) : state.checkpoint;
     }
+
+    async resumeAfterPublishedLimit(capture: ContextCapture, previous: SchedulerCheckpoint, next: SchedulerCheckpoint): Promise<void> {
+        const { conversationId, candidateId, execution } = capture;
+        const stale = () => new ContextFault('HISTORY_STALE', '输入已重新计算，但原运行或整理进度已变化，请按当前状态复核');
+        if (!execution || !candidateId) throw stale();
+        const state = await this.transactions.readState(conversationId);
+        const conversation = await this.conversation(conversationId);
+        const run = await this.store.getRecord(contextRunKey(conversationId, execution.runId));
+        requireContextExecution(conversation, run, execution, this.now());
+        const published = await this.store.getRecord<ContextCandidateData>(contextCandidateKey(conversationId, candidateId));
+        if (!run || !state.record || published?.value.state !== 'published' || published.value.pendingAttemptId
+            || published.value.publishedViewRevision !== capture.viewRevision || state.value.candidateId !== candidateId
+            || state.value.compressionGeneration !== capture.compressionGeneration
+            || state.value.effectiveModelFingerprint !== capture.effectiveModelFingerprint
+            || hashContext(state.value.execution) !== hashContext(execution)
+            || conversation.value.historyEpoch !== capture.historyEpoch || conversation.value.appendSeq !== capture.appendSeq
+            || conversation.value.viewRevision !== capture.viewRevision || conversation.value.workspaceRevision !== capture.workspaceRevision
+            || hashContext(await this.loadScheduler(conversationId)) !== hashContext(previous)) throw stale();
+        let cursor: string | undefined;
+        do {
+            const page = await this.store.listRecords<ContextCandidateData>({ kind: 'step', conversationId, cursor, limit: 100 });
+            if (page.items.some(record => record.value.kind === 'context_candidate' && record.value.pendingAttemptId)) {
+                throw new ContextFault('ATTEMPT_UNKNOWN', '仍有未核实的整理请求，请先核对原请求结果', undefined, true);
+            }
+            if (page.hasMore && (!page.nextCursor || page.nextCursor === cursor)) throw stale();
+            cursor = page.hasMore ? page.nextCursor! : undefined;
+        } while (cursor);
+        const contentId = randomUUID();
+        const updated = nextContextRecord(state.record.key, state.record, { ...state.value, checkpoint: null, checkpointContentId: contentId });
+        await this.transactions.commit({ expected: [state.record, conversation, run, published].map(record => ({
+            key: record.key, revision: record.revision })), records: [updated], contents: [contextContent(conversationId, contentId, 'context_checkpoint', next)] });
+    }
+
     saveScheduler(conversationId: string, checkpoint: SchedulerCheckpoint): Promise<void> { return this.transactions.checkpoint(conversationId, checkpoint); }
 }
 

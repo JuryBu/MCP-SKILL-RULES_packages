@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 import { AgentFault, canonicalJson } from '../protocol.js';
 import type { AgentEvent, JsonValue } from '../protocol.js';
-import { receiptKey, storeKey } from './port.js';
+import { collectEventPage, eventPageBounds, receiptKey, storeKey } from './port.js';
 import type { ModelStepPairingQuery } from './port.js';
 import { modelStepPairing, validateModelStepPairingQuery } from './model-step-pairing.js';
 import type { ReceiptKey, StoredReceipt, StoreCommitResult, StoreEventQuery, StoreKey,
@@ -156,25 +156,13 @@ function findReceiptConversations(query: { principalId: string; clientId: string
 }
 
 function readEvents(query: StoreEventQuery): StorePage<AgentEvent> {
-    if (!Number.isInteger(query.limit) || query.limit < 1 || query.limit > 200
-        || !Number.isInteger(query.maxBytes) || query.maxBytes < 1 || query.maxBytes > 512 * 1024
-        || !/^(0|[1-9]\d*)$/.test(query.afterSeq) || BigInt(query.afterSeq) > 9223372036854775807n) {
-        throw new AgentFault('INVALID_PARAMS', '事件分页参数无效');
-    }
-    const rows = database!.prepare('SELECT payload_hash FROM events WHERE cid = ? AND event_seq > ? ORDER BY event_seq LIMIT ?')
-        .all(query.conversationId, BigInt(query.afterSeq), query.limit + 1);
-    const items: AgentEvent[] = [];
-    let bytes = 0;
-    const byteLimit = Math.min(query.maxBytes, MAX_PAGE_BYTES);
-    for (const row of rows) {
-        const event = files.read(database!, String(row.payload_hash)) as AgentEvent;
-        const size = Buffer.byteLength(canonicalJson(event));
-        if (!items.length && size > byteLimit) throw new AgentFault('FRAME_TOO_LARGE', '首个事件超过当前maxBytes', { requiredBytes: size });
-        if (items.length >= query.limit || bytes + size > byteLimit) break;
-        items.push(event);
-        bytes += size;
-    }
-    return { items, nextCursor: items.at(-1)?.eventSeq ?? query.afterSeq, hasMore: items.length < rows.length };
+    const { afterSeq, beforeSeq, backward } = eventPageBounds(query);
+    const upperBound = beforeSeq === undefined ? '' : ' AND event_seq < ?';
+    const order = backward ? 'DESC' : 'ASC';
+    const rows = database!.prepare(`SELECT payload_hash FROM events WHERE cid = ? AND event_seq > ?${upperBound} ORDER BY event_seq ${order} LIMIT ?`)
+        .all(query.conversationId, afterSeq, ...(beforeSeq === undefined ? [] : [beforeSeq]), query.limit + 1);
+    return collectEventPage(query, rows.length, index => files.read(database!, String(rows[index].payload_hash)) as AgentEvent,
+        Math.min(query.maxBytes, MAX_PAGE_BYTES));
 }
 
 function projectConversation(record: StoreRecord): void {
@@ -465,6 +453,10 @@ function dispatch(request: WorkerRequest): unknown {
             return providerTransactions.recordFailure(params.attempt, params.failure);
         }
         case 'provider.readAttempt': return providerTransactions.readAttempt((request.params as { attemptId: string }).attemptId);
+        case 'provider.readAttemptIdentities': {
+            const params = request.params as { conversationId: string; attemptIds: string[] };
+            return providerTransactions.readAttemptIdentities(params.conversationId, params.attemptIds);
+        }
         case 'profile.execute': return configurationTransactions.executeProfile(request.params as ProfileCommand);
         case 'profile.get': {
             const params = request.params as { profileId: string; revision?: number };

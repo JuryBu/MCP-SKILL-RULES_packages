@@ -23,15 +23,27 @@ export interface StreamStallWarning {
     message: string;
 }
 
+export interface StreamStepTelemetry {
+    ttftFirstEventMs: number | null;
+    ttftFirstVisibleContentMs: number | null;
+    keepAliveCount: number;
+}
+
 export function createExecutionProgress(
     context: Pick<ExecutorContext, 'checkpoint' | 'assertCurrent' | 'signal'>,
     identity: { stepId: string; actionId: string },
-    options?: { stallThresholdMs?: number },
+    options?: { stallThresholdMs?: number; requestStartedMonoMs?: number },
 ) {
     const stallThresholdMs = typeof options?.stallThresholdMs === 'number'
         && Number.isFinite(options.stallThresholdMs) && options.stallThresholdMs > 0
         ? Math.floor(options.stallThresholdMs)
         : DEFAULT_STREAM_STALL_THRESHOLD_MS;
+    let requestStartedMonoMs = typeof options?.requestStartedMonoMs === 'number' && Number.isFinite(options.requestStartedMonoMs)
+        ? options.requestStartedMonoMs
+        : performance.now();
+    let firstEventMonoMs: number | null = null;
+    let firstVisibleContentMonoMs: number | null = null;
+    let totalKeepAliveCount = 0;
     let attemptId: string | undefined;
     let sequence = -1;
     let pending: { seq: number; textDelta: string; thoughtDelta?: string; receivedAt: string } | undefined;
@@ -168,6 +180,8 @@ export function createExecutionProgress(
     return {
         get attemptId(): string | undefined { return attemptId; },
         onPartial(attempt: ProviderAttempt, partial: ProviderPartial): Promise<void> {
+            // Capture monotonic arrival timestamp immediately at callback entry before entering the serialized queue
+            const observedMono = performance.now();
             return serial(async () => {
                 if (closed || partial.attemptId !== attempt.attemptId || attempt.snapshot.actionId !== identity.actionId
                     || !Number.isSafeInteger(partial.seq) || partial.seq < 0 || !Number.isFinite(Date.parse(partial.receivedAt))) return;
@@ -191,6 +205,16 @@ export function createExecutionProgress(
                 }
                 if (partial.seq <= sequence) return;
                 sequence = partial.seq;
+                const hasVisibleText = typeof partial.textDelta === 'string' && partial.textDelta.length > 0;
+                const isKeepAlive = partial.keepAliveOnly === true;
+                if (isKeepAlive) totalKeepAliveCount += 1;
+                if (firstEventMonoMs === null && !isKeepAlive && partial.kind === 'event') {
+                    firstEventMonoMs = observedMono;
+                }
+                if (firstVisibleContentMonoMs === null && hasVisibleText) {
+                    firstVisibleContentMonoMs = observedMono;
+                    if (firstEventMonoMs === null) firstEventMonoMs = observedMono;
+                }
                 if (disabled) return;
                 if (streamStartedAt === undefined) streamStartedAt = partial.receivedAt;
                 lastTransportAt = partial.receivedAt;
@@ -240,6 +264,19 @@ export function createExecutionProgress(
             });
         },
         flush(): Promise<void> { return serial(flushDisplay); },
+        markRequestStarted(monoMs = performance.now()): void {
+            requestStartedMonoMs = monoMs;
+            firstEventMonoMs = null;
+            firstVisibleContentMonoMs = null;
+            totalKeepAliveCount = 0;
+        },
+        telemetry(): StreamStepTelemetry {
+            return {
+                ttftFirstEventMs: firstEventMonoMs !== null ? Math.max(0, Math.round(firstEventMonoMs - requestStartedMonoMs)) : null,
+                ttftFirstVisibleContentMs: firstVisibleContentMonoMs !== null ? Math.max(0, Math.round(firstVisibleContentMonoMs - requestStartedMonoMs)) : null,
+                keepAliveCount: totalKeepAliveCount,
+            };
+        },
         close(): void {
             closed = true;
             clearTimer();

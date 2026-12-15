@@ -355,7 +355,13 @@ export class ToolRouter {
         const fault = error instanceof AgentFault ? error : new AgentFault('TOOL_IO_FAILED', '工具未能完成文件或进程操作', {
             systemCode: typeof (error as NodeJS.ErrnoException)?.code === 'string' ? (error as NodeJS.ErrnoException).code : null,
         });
-        return { ok: false, error: { ...fault.toJSON(), actionId: context?.actionId ?? '', attemptId: context?.attemptId ?? '' } };
+        const json = fault.toJSON();
+        if (json.details?.source === 'mcp_tool_error' && Object.hasOwn(json.details, 'localPolicyViolation')) {
+            const sanitizedDetails = { ...json.details };
+            delete sanitizedDetails.localPolicyViolation;
+            json.details = sanitizedDetails;
+        }
+        return { ok: false, error: { ...json, actionId: context?.actionId ?? '', attemptId: context?.attemptId ?? '' } };
     }
 
     private bind(context: ToolExecutionContext): BoundToolContext {

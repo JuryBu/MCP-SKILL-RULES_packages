@@ -1,8 +1,44 @@
 import { terminalSafeText } from './renderer.js';
 import { errorExplanationLines, resultReferenceLines } from '../agent-client/results.js';
+import { formatRunCompactionLines, formatRunMetricsLines } from '../agent-server/rpc-failure-artifact.js';
 
 function record(value: unknown): Record<string, unknown> {
     return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+export function runCompactionStatusBadge(compaction: unknown): string | undefined {
+    const rec = record(compaction);
+    if (typeof rec.candidateId !== 'string' || !rec.candidateId) return undefined;
+    const state = typeof rec.state === 'string' ? rec.state : '';
+    const completed = typeof rec.completedChunks === 'number' && Number.isFinite(rec.completedChunks) ? Math.round(rec.completedChunks) : null;
+    const inFlightNum = typeof rec.inFlight === 'number' && Number.isFinite(rec.inFlight) ? Math.round(rec.inFlight) : null;
+    const hasInFlight = (inFlightNum !== null && inFlightNum > 0) || rec.inFlight === true;
+    const active = ['pending', 'running', 'summarizing', 'draining'].includes(state) || hasInFlight;
+    if (!active && !['ready', 'published'].includes(state)) return undefined;
+    const parts = [
+        completed !== null ? `已完${completed}块` : null,
+        inFlightNum !== null && inFlightNum > 0 ? `在途${inFlightNum}块` : rec.inFlight === true ? '分块在途' : null,
+    ].filter(Boolean);
+    const label = state === 'ready' ? '压缩已就绪' : state === 'published' ? '压缩已生效' : '后台压缩中';
+    return terminalSafeText(`${label}${parts.length ? `（${parts.join('/')}）` : ''}`);
+}
+
+export function runProgressDetailLines(run: Record<string, unknown>, options: { compact?: boolean } = {}): string[] {
+    const lines: string[] = [];
+    const compactionLines = formatRunCompactionLines(run.compaction).map(line => terminalSafeText(line.replace(/`/g, '')));
+    const metricsLines = formatRunMetricsLines(run.metrics, { compact: options.compact }).map(terminalSafeText);
+    lines.push(...compactionLines, ...metricsLines);
+    const streamProgress = record(run.streamProgress);
+    if (streamProgress.stalled === true) {
+        const keepAliveCount = typeof streamProgress.keepAliveCount === 'number' && Number.isFinite(streamProgress.keepAliveCount)
+            ? Math.round(streamProgress.keepAliveCount) : null;
+        const keepAliveOnlyMs = typeof streamProgress.keepAliveOnlyMs === 'number' && Number.isFinite(streamProgress.keepAliveOnlyMs)
+            ? Math.max(1, Math.round(streamProgress.keepAliveOnlyMs / 1000)) : null;
+        lines.push(terminalSafeText(
+            `流式等待提示：已等待 ${keepAliveOnlyMs !== null ? `${keepAliveOnlyMs} 秒` : '较长时间'}（仅收到${keepAliveCount !== null ? ` ${keepAliveCount} 次` : ''}保活心跳，尚无新内容）`,
+        ));
+    }
+    return lines;
 }
 
 export function pausedWithUnknownResult(run: Record<string, unknown>): boolean {

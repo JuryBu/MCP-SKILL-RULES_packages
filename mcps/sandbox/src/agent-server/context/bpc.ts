@@ -4,22 +4,37 @@ import { AgentFault } from '../protocol.js';
 import type { JsonObject } from '../protocol.js';
 import type { CompactionCandidate, CompactionPort, CompactionReason, CompactionViewEstimator, ContextCapture, ContextEstimate, ContextLimits, ContextSourcePort,
     ExecutionLease, FrozenCompressionConfig, MaintenanceCallbacks, Publication, SchedulerCheckpoint, TokenCounter, CompressionModelPort, SummaryView } from './contracts.js';
-import { backgroundTriggerTokens, checkContextGate, totalContextTokens } from './budget.js';
+import { backgroundInputTokens, backgroundTriggerTokens, checkContextGate, minimumLocalWindowTokens, totalContextTokens } from './budget.js';
 import { freezeValue, hashContext } from './config.js';
-import { contextFailure, ContextFault } from './errors.js';
+import { checkAbort, contextFailure, ContextFault } from './errors.js';
 import { factsOnlyCompressionResult, generateCompaction, prepareCompaction, previewCompaction, fitCompactionSummary, validateCompressionResult, verifyManifestSources } from './compaction.js';
 import type { CompactionPreview } from './compaction.js';
 import { createSourceManifest, readSelectedHistory } from './rounds.js';
 import { sealPublishedSummaryView, validatePublication } from './view.js';
 import { applyPublishedHistoryFeedback } from './feedback.js';
 import { captureCompletedFragments } from './completed-fragments.js';
+import { CompactionGeneration, revokeDrainedCompaction, sameExecution, waitForCompactionWork } from './compaction-drain.js';
+import { recheckPublishedLimit } from './published-limit.js';
+import { CompactionTimings } from './compaction-timing.js';
 
 interface ActiveCompaction {
     candidate: CompactionCandidate;
     abort: AbortController;
+    generation: CompactionGeneration;
     completion: Promise<CompactionCandidate>;
     settled: boolean;
     estimateCompaction?: CompactionViewEstimator;
+    drain?: Promise<ContextExecutionCleanup>;
+}
+
+interface StartingCompaction {
+    abort: AbortController;
+    config: FrozenCompressionConfig;
+    execution: ExecutionLease;
+    candidateId: string;
+    reason: CompactionReason;
+    startedAt: string;
+    settled: Promise<void>;
 }
 
 export interface CompactionHandle {
@@ -33,17 +48,31 @@ export interface ContextExecutionCleanup {
     candidateId: string | null;
 }
 
+export interface CompactionProgress {
+    candidateId: string;
+    runId: string;
+    runEpoch: number;
+    reason: string;
+    state: string;
+    startedAt: string;
+    completedChunks: number;
+    inFlight: boolean;
+    stopNewChunks: boolean;
+}
+
 const emptyCheckpoint = (): SchedulerCheckpoint => ({ state: 'idle', cooldownUntil: null, lastPublishStep: null,
     immediateRetriggers: 0, lastFailure: null, lastPublishRevision: null, lastRetriggeredRevision: null });
 
 export class ContextCompactor {
     private readonly active = new Map<string, ActiveCompaction>();
-    private readonly starting = new Map<string, { abort: AbortController; config: FrozenCompressionConfig; execution: ExecutionLease; settled: Promise<void> }>();
+    private readonly starting = new Map<string, StartingCompaction>();
     private readonly recovering = new Set<string>();
     private readonly checkpoints = new Map<string, SchedulerCheckpoint>();
     private readonly finishedMaintenance = new Map<string, { conversationId: string; result: 'published' | 'cancelled' | 'failed' | 'unknown' }>();
+    private readonly stoppedBackground = new Set<string>();
     private readonly now: () => number;
     private readonly maxCachedConversations: number;
+    private readonly timings: CompactionTimings;
 
     constructor(private readonly options: {
         port: CompactionPort;
@@ -57,6 +86,7 @@ export class ContextCompactor {
     }) {
         this.now = options.now ?? Date.now;
         this.maxCachedConversations = options.maxCachedConversations ?? 16;
+        this.timings = new CompactionTimings(this.maxCachedConversations * 4);
         if (!Number.isSafeInteger(this.maxCachedConversations) || this.maxCachedConversations < 1) throw new ContextFault('CONFIG_INVALID', 'Context调度缓存上限须为正安全整数');
     }
 
@@ -74,6 +104,7 @@ export class ContextCompactor {
         if (!this.canReleaseCachedConversation(conversationId, options)) return false;
         this.active.delete(conversationId);
         this.checkpoints.delete(conversationId);
+        this.timings.release(conversationId);
         for (const [runId, owner] of this.finishedMaintenance) if (owner.conversationId === conversationId) this.finishedMaintenance.delete(runId);
         return true;
     }
@@ -81,6 +112,25 @@ export class ContextCompactor {
     hasLocalCompaction(conversationId: string, options: { runningOnly?: boolean } = {}): boolean {
         const active = this.active.get(conversationId);
         return Boolean(active && (!options.runningOnly || !active.settled)) || this.starting.has(conversationId) || this.recovering.has(conversationId);
+    }
+
+    takeCompactionIntervals(conversationId: string, runId: string, runEpoch: number) {
+        return this.timings.take(conversationId, runId, runEpoch);
+    }
+
+    getCompactionProgress(conversationId: string): CompactionProgress | null {
+        const active = this.active.get(conversationId);
+        if (active) {
+            const { candidate, generation, abort } = active;
+            return { candidateId: candidate.candidateId, runId: candidate.snapshot.runId, runEpoch: candidate.snapshot.runEpoch,
+                reason: candidate.reason, state: candidate.state, startedAt: candidate.snapshot.createdAt,
+                completedChunks: candidate.chunks.length, inFlight: generation.inFlight,
+                stopNewChunks: generation.stopNewChunks || abort.signal.aborted };
+        }
+        const starting = this.starting.get(conversationId);
+        return starting ? { candidateId: starting.candidateId, runId: starting.execution.runId, runEpoch: starting.execution.runEpoch,
+            reason: starting.reason, state: 'snapshotting', startedAt: starting.startedAt, completedChunks: 0, inFlight: false,
+            stopNewChunks: starting.abort.signal.aborted } : null;
     }
 
     private trimIdleCheckpoints(): void {
@@ -111,6 +161,19 @@ export class ContextCompactor {
         this.trimIdleCheckpoints();
     }
 
+    private executionKey(execution: ExecutionLease): string {
+        return JSON.stringify([execution.conversationId, execution.runId, execution.runEpoch, execution.rootBudgetId]);
+    }
+
+    private stopBackground(execution: ExecutionLease): void {
+        const key = this.executionKey(execution);
+        this.stoppedBackground.delete(key);
+        this.stoppedBackground.add(key);
+        while (this.stoppedBackground.size > this.maxCachedConversations * 4) {
+            this.stoppedBackground.delete(this.stoppedBackground.values().next().value!);
+        }
+    }
+
     private receipt(candidate: CompactionCandidate): ReceiptKey {
         return candidate.publicationReceiptKey ?? { principalId: 'sandbox-agent-runtime', clientId: 'context-compactor',
             conversationId: candidate.conversationId, clientCommandId: `publish:${candidate.candidateId}` };
@@ -134,16 +197,24 @@ export class ContextCompactor {
 
     async start(input: { conversationId: string; config: FrozenCompressionConfig; execution: ExecutionLease; reason: CompactionReason;
         limits?: ContextLimits; estimateCompaction?: CompactionViewEstimator }): Promise<CompactionHandle> {
+        if (input.reason === 'background' && this.stoppedBackground.has(this.executionKey(input.execution))) {
+            throw new ContextFault('CANCELLED', '本次执行的后台压缩已停止新增');
+        }
         if (this.active.has(input.conversationId) || this.starting.has(input.conversationId) || this.recovering.has(input.conversationId)) throw new ContextFault('COMPACTION_BUSY', '会话已有压缩所有者');
         const abort = new AbortController();
+        const startedAt = this.now();
+        const candidateId = randomUUID();
         let finishStarting: () => void = () => {};
         const settled = new Promise<void>(resolve => { finishStarting = resolve; });
-        this.starting.set(input.conversationId, { abort, config: input.config, execution: input.execution, settled });
+        this.starting.set(input.conversationId, { abort, config: input.config, execution: input.execution, settled, candidateId,
+            reason: input.reason, startedAt: new Date(startedAt).toISOString() });
         try {
             const checkpoint = await this.checkpoint(input.conversationId);
+            checkAbort(abort.signal);
             if (checkpoint.state === 'hardPaused') throw new ContextFault('ATTEMPT_UNKNOWN', '压缩状态需要可信恢复后才能新增请求', { failure: checkpoint.lastFailure });
             if (input.reason === 'background' && checkpoint.state !== 'idle') throw new ContextFault('COMPACTION_PAUSED', '后台压缩处于冷却或熔断状态');
             await this.options.port.ensureCommunicationWindow?.({ conversationId: input.conversationId, policy: input.config.policy, signal: abort.signal });
+            checkAbort(abort.signal);
             const current = await this.options.port.inspect(input.conversationId);
             if (current.candidateId) {
                 const candidate = await this.options.port.getCandidate(input.conversationId, current.candidateId);
@@ -151,11 +222,12 @@ export class ContextCompactor {
                     throw new ContextFault('COMPACTION_BUSY', '持久状态已有待处理压缩候选', { candidateId: candidate.candidateId });
                 }
             }
+            checkAbort(abort.signal);
             const capture = await this.options.port.claim({ conversationId: input.conversationId, expectedHistoryEpoch: current.historyEpoch,
                 expectedViewRevision: current.viewRevision, expectedGeneration: current.compressionGeneration,
                 compressionGeneration: randomUUID(), execution: input.execution });
             let candidate = await prepareCompaction({ port: this.options.port, sources: this.options.sources, capture,
-                config: input.config, execution: input.execution, reason: input.reason, signal: abort.signal, now: this.now() });
+                config: input.config, execution: input.execution, reason: input.reason, signal: abort.signal, candidateId, now: startedAt });
             if (input.estimateCompaction && input.limits) {
                 const fixed = await input.estimateCompaction(candidate.snapshot, { coveredEndSeq: candidate.snapshot.coveredEndSeq, text: '', tokens: 0 }, abort.signal);
                 const fixedInputTokens = totalContextTokens(fixed.estimate);
@@ -175,6 +247,9 @@ export class ContextCompactor {
                 throw new ContextFault('CANCELLED', '压缩快照已取消');
             }
             return this.run(candidate, capture, abort, input.estimateCompaction);
+        } catch (error) {
+            this.timings.record(input.execution, candidateId, startedAt, this.now());
+            throw error;
         } finally { this.starting.delete(input.conversationId); finishStarting(); }
     }
 
@@ -184,16 +259,21 @@ export class ContextCompactor {
     }
 
     private startBackgroundGeneration(candidate: CompactionCandidate, capture: ContextCapture, abort: AbortController, estimateCompaction?: CompactionViewEstimator): CompactionHandle {
+        const current = this.starting.get(candidate.conversationId);
+        const startedAt = current?.candidateId === candidate.candidateId ? Date.parse(current.startedAt) : this.now();
         let settled = false;
+        const generation = new CompactionGeneration();
         const completion = generateCompaction({ candidate, priorView: capture.view, port: this.options.port, sources: this.options.sources,
-            model: this.options.model, signal: abort.signal, countTokens: this.options.countTokens, now: this.now, estimateCompaction }).then(async result => {
-            if (abort.signal.aborted || candidate.publicationRevoked || this.active.get(candidate.conversationId)?.candidate !== candidate) return candidate;
+            model: this.options.model, signal: abort.signal, countTokens: this.options.countTokens, now: this.now, estimateCompaction, generation }).then(async result => {
+            if (abort.signal.aborted || generation.stopNewChunks || candidate.publicationRevoked
+                || this.active.get(candidate.conversationId)?.candidate !== candidate) return candidate;
             if (result.snapshot.execution.kind === 'maintenance') {
                 await this.publish(candidate.conversationId, capture.stepSeq);
                 await this.finishMaintenance(candidate, 'published');
             }
             return result;
         }).catch(async error => {
+            if (generation.stopNewChunks) return candidate;
             let failure = error;
             if (!abort.signal.aborted && candidate.reason === 'background' && !candidate.pendingRequest
                 && candidate.snapshot.execution.kind !== 'maintenance' && error instanceof ContextFault
@@ -234,6 +314,7 @@ export class ContextCompactor {
             }
             if (!abort.signal.aborted) {
                 const checkpoint = await this.checkpoint(candidate.conversationId);
+                if (generation.stopNewChunks) return candidate;
                 checkpoint.lastFailure = contextFailure(failure);
                 checkpoint.state = 'hardPaused';
                 await this.persist(candidate.conversationId, checkpoint);
@@ -241,8 +322,11 @@ export class ContextCompactor {
                     candidate.state === 'unknown' ? 'unknown' : 'failed');
             }
             throw failure;
-        }).finally(() => { settled = true; });
-        this.active.set(candidate.conversationId, { candidate, abort, completion, estimateCompaction, get settled() { return settled; } });
+        }).finally(() => {
+            settled = true;
+            this.timings.record(candidate.snapshot.execution, candidate.candidateId, startedAt, this.now());
+        });
+        this.active.set(candidate.conversationId, { candidate, abort, generation, completion, estimateCompaction, get settled() { return settled; } });
         void completion.catch(() => {});
         return { candidateId: candidate.candidateId, execution: candidate.snapshot.execution, completion };
     }
@@ -294,9 +378,20 @@ export class ContextCompactor {
         const candidate = active?.candidate ?? (capture.candidateId ? await this.options.port.getCandidate(conversationId, capture.candidateId) : null);
         if (!candidate) return null;
         if (candidate.state === 'published') return this.options.port.getPublication(this.receipt(candidate));
-        if (candidate.publicationRevoked) return null;
+        if (candidate.publicationRevoked || active?.generation.stopNewChunks) return null;
         if (candidate.state !== 'ready') return null;
         if (receiptKey && receiptKey.conversationId !== conversationId) throw new ContextFault('CONFIG_INVALID', '发布回执必须属于当前会话');
+        const startedAt = this.now();
+        try {
+            return await this.publishReady(candidate, capture, active, stepSeq, receiptKey, estimateCompaction);
+        } finally {
+            this.timings.record(candidate.snapshot.execution, candidate.candidateId, startedAt, this.now());
+        }
+    }
+
+    private async publishReady(candidate: CompactionCandidate, capture: ContextCapture, active: ActiveCompaction | undefined,
+        stepSeq: number, receiptKey?: ReceiptKey, estimateCompaction?: CompactionViewEstimator): Promise<Publication | null> {
+        const { conversationId } = candidate;
         await verifyManifestSources(candidate.snapshot.manifest, this.options.sources, candidate.snapshot.config.policy.readFrameBytes, active?.abort.signal);
         validatePublication(candidate, capture, candidate.snapshot.manifest.prefixHash);
         if (!candidate.coverage?.completeRoundIds.length || !candidate.nextView || !candidate.batch
@@ -316,10 +411,12 @@ export class ContextCompactor {
         }
         const feedback = await this.options.port.readHistoryFeedback?.({ conversationId, historyEpoch: candidate.snapshot.historyEpoch,
             nodes: candidate.nextView.nodes });
+        if (active?.generation.stopNewChunks) return null;
         candidate.nextView = sealPublishedSummaryView(feedback ? applyPublishedHistoryFeedback(candidate.nextView, feedback, stepSeq) : candidate.nextView,
             candidate.snapshot.config.policy, candidate.nextView.summaryBudget, this.options.countTokens);
         candidate.publicationReceiptKey = receiptKey ?? this.receipt(candidate);
         await this.options.port.saveCandidate(structuredClone(candidate));
+        if (active?.generation.stopNewChunks) return null;
         const ready = structuredClone(candidate);
         candidate.state = 'publishing';
         let publication: Publication;
@@ -358,6 +455,10 @@ export class ContextCompactor {
         candidate.state = 'published';
         candidate.publishedViewRevision = publication.viewRevision;
         const checkpoint = await this.checkpoint(conversationId);
+        if (checkpoint.state === 'idle' && checkpoint.lastPublishRunId !== candidate.snapshot.runId) {
+            checkpoint.immediateRetriggers = 0;
+        }
+        checkpoint.lastPublishRunId = candidate.snapshot.runId;
         checkpoint.lastPublishStep = stepSeq;
         checkpoint.lastPublishRevision = publication.viewRevision;
         if (checkpoint.state === 'hardPaused' && ['CONTEXT_ATTEMPT_UNKNOWN', 'CONTEXT_COMMIT_UNKNOWN'].includes(checkpoint.lastFailure?.code ?? '')) {
@@ -483,6 +584,13 @@ export class ContextCompactor {
         if (checkpoint.state === 'hardPaused') {
             const failure = checkpoint.lastFailure;
             if (failure?.code === 'CONTEXT_SUMMARY_BUDGET' && !failure.mayHaveStarted) {
+                const result = await recheckPublishedLimit(input, this.options.port, checkpoint, () =>
+                    this.checkpoints.get(input.conversationId) === checkpoint && checkpoint.lastFailure === failure
+                    && !this.hasLocalCompaction(input.conversationId));
+                if (result) {
+                    this.checkpoints.set(input.conversationId, result.checkpoint);
+                    return { estimate: result.estimate, inputTokens: result.inputTokens, backgroundCandidateId: null };
+                }
                 throw new ContextFault('SUMMARY_BUDGET', failure.message, failure.details);
             }
             if (failure?.details?.budgetReservationRejected === true && !failure.mayHaveStarted
@@ -510,12 +618,20 @@ export class ContextCompactor {
             }
             const capture = await this.options.port.inspect(input.conversationId);
             const preview = previewCompaction(await captureCompletedFragments(this.options.port, capture, input.config.policy), input.config);
-            if (!preview.roundIds.length) throw new ContextFault('ACTIVE_ROUND_TOO_LARGE', '完整保留轮及活动轮已超过有效输入预算，当前没有可压缩的旧轮',
-                { activeRoundId: capture.activeRoundId, retainedRoundIds: preview.retainedRoundIds, keepCompleteRounds: input.config.policy.keepCompleteRounds,
-                    inputTokens: gate.inputTokens, inputBudget: input.limits.inputBudget, target: input.limits.target, limits: input.limits,
-                    estimate, estimateConfidence: estimate.confidence, localContextWindowTokens: input.config.policy.localContextWindowTokens,
-                    recovery: [input.config.policy.localContextWindowTokens === null ? 'select_model_with_larger_verified_window' : 'clear_or_raise_explicit_local_window_limit',
-                        'reduce_or_split_unconsumed_input', 'keep_completed_tool_results_and_artifacts'] });
+            if (!preview.roundIds.length) {
+                const minimum = minimumLocalWindowTokens(gate.inputTokens, input.limits, input.config.policy);
+                const hint = minimum === null
+                    ? '请分批发送剩余内容，或选择可用窗口更大的模型。'
+                    : `按本次输入和输出预留，单对话窗口至少需 ${minimum} token。请调大或取消本地窗口限制，留出后续空间。`;
+                throw new ContextFault('ACTIVE_ROUND_TOO_LARGE',
+                    `当前输入按 ${gate.inputTokens} token 计算，需小于 ${input.limits.inputBudget}，没有可整理的旧轮。${hint}已完成的工具结果保留，无需重做。`,
+                    { activeRoundId: capture.activeRoundId, retainedRoundIds: preview.retainedRoundIds, keepCompleteRounds: input.config.policy.keepCompleteRounds,
+                        inputTokens: gate.inputTokens, inputBudget: input.limits.inputBudget, target: input.limits.target, limits: input.limits,
+                        estimate, estimateConfidence: estimate.confidence, localContextWindowTokens: input.config.policy.localContextWindowTokens,
+                        minimumLocalContextWindowTokens: minimum,
+                        recovery: [minimum === null ? 'select_model_with_larger_verified_window' : 'clear_or_raise_explicit_local_window_limit',
+                            'reduce_or_split_unconsumed_input', 'keep_completed_tool_results_and_artifacts'] });
+            }
             const handle = await this.start({ conversationId: input.conversationId, config: input.config, execution: input.execution, reason: 'hard',
                 limits: input.limits, estimateCompaction: input.estimateCompaction });
             await handle.completion;
@@ -537,15 +653,28 @@ export class ContextCompactor {
 
     async postStep(input: { conversationId: string; execution: ExecutionLease; config: FrozenCompressionConfig;
         stepSeq: number; limits: ContextLimits; estimate: ContextEstimate; estimateCompaction?: CompactionViewEstimator }): Promise<{ backgroundCandidateId: string | null }> {
+        const executionKey = this.executionKey(input.execution);
+        if (this.stoppedBackground.has(executionKey)) return { backgroundCandidateId: null };
         const checkpoint = await this.checkpoint(input.conversationId);
+        if (this.stoppedBackground.has(executionKey)) return { backgroundCandidateId: null };
         if (checkpoint.lastFailure?.code === 'E_BACKGROUND_BUDGET_DEFERRED'
             && checkpoint.lastFailure.details?.rootBudgetId === input.execution.rootBudgetId) {
             return { backgroundCandidateId: this.active.get(input.conversationId)?.candidate.candidateId ?? null };
         }
-        if (checkContextGate(input.estimate, input.limits).allowed
-            && totalContextTokens(input.estimate) >= backgroundTriggerTokens(input.limits, input.config.policy)
+        const gate = checkContextGate(input.estimate, input.limits);
+        const trigger = backgroundTriggerTokens(input.limits, input.config.policy);
+        const reserveReached = gate.inputTokens >= trigger && gate.remaining <= input.limits.margin;
+        if (gate.allowed && (reserveReached || backgroundInputTokens(input.estimate) >= trigger)
             && checkpoint.state === 'idle' && !this.active.has(input.conversationId) && !this.starting.has(input.conversationId) && !this.recovering.has(input.conversationId)) {
-            if (checkpoint.lastPublishStep !== null && input.stepSeq >= checkpoint.lastPublishStep
+            const preview = await this.preview(input.conversationId, input.config);
+            if (!preview.roundIds.length || this.stoppedBackground.has(executionKey) || this.checkpoints.get(input.conversationId) !== checkpoint
+                || checkpoint.state !== 'idle' || this.active.has(input.conversationId) || this.starting.has(input.conversationId)
+                || this.recovering.has(input.conversationId)) {
+                return { backgroundCandidateId: this.active.get(input.conversationId)?.candidate.candidateId ?? null };
+            }
+            if (checkpoint.lastPublishRunId && checkpoint.lastPublishRunId !== input.execution.runId) {
+                checkpoint.immediateRetriggers = 0;
+            } else if (checkpoint.lastPublishStep !== null && input.stepSeq >= checkpoint.lastPublishStep
                 && input.stepSeq - checkpoint.lastPublishStep <= input.config.policy.immediateRetriggerSteps
                 && checkpoint.lastRetriggeredRevision !== checkpoint.lastPublishRevision) {
                 checkpoint.immediateRetriggers++;
@@ -553,18 +682,15 @@ export class ContextCompactor {
             } else if (checkpoint.lastPublishStep !== null && input.stepSeq - checkpoint.lastPublishStep > input.config.policy.immediateRetriggerSteps) checkpoint.immediateRetriggers = 0;
             if (checkpoint.immediateRetriggers >= input.config.policy.immediateRetriggerLimit) checkpoint.state = 'circuitBroken';
             await this.persist(input.conversationId, checkpoint);
-            if (checkpoint.state === 'idle') {
-                const preview = await this.preview(input.conversationId, input.config);
-                if (preview.roundIds.length) {
-                    try {
-                        await this.start({ conversationId: input.conversationId, config: input.config, execution: input.execution, reason: 'background',
-                            limits: input.limits, estimateCompaction: input.estimateCompaction });
-                    } catch (error) {
-                        if (!(error instanceof ContextFault) || error.code !== 'CONTEXT_SUMMARY_BUDGET'
-                            || typeof error.details?.fixedInputTokens !== 'number') throw error;
-                        checkpoint.lastFailure = contextFailure(error);
-                        await this.persist(input.conversationId, checkpoint);
-                    }
+            if (checkpoint.state === 'idle' && !this.stoppedBackground.has(executionKey)) {
+                try {
+                    await this.start({ conversationId: input.conversationId, config: input.config, execution: input.execution, reason: 'background',
+                        limits: input.limits, estimateCompaction: input.estimateCompaction });
+                } catch (error) {
+                    if (!(error instanceof ContextFault) || error.code !== 'CONTEXT_SUMMARY_BUDGET'
+                        || typeof error.details?.fixedInputTokens !== 'number') throw error;
+                    checkpoint.lastFailure = contextFailure(error);
+                    await this.persist(input.conversationId, checkpoint);
                 }
             }
         }
@@ -572,37 +698,82 @@ export class ContextCompactor {
     }
 
     private async settleOwnedCompaction(conversationId: string, execution: ExecutionLease, signal?: AbortSignal): Promise<boolean> {
-        const owns = (lease: ExecutionLease): boolean => lease.runId === execution.runId && lease.runEpoch === execution.runEpoch
-            && lease.rootBudgetId === execution.rootBudgetId;
         while (true) {
             const starting = this.starting.get(conversationId);
             const active = this.active.get(conversationId);
-            const snapshot = starting && owns(starting.execution) ? starting : undefined;
-            const generation = active && owns(active.candidate.snapshot.execution) ? active : undefined;
+            const snapshot = starting && sameExecution(starting.execution, execution) ? starting : undefined;
+            const generation = active && sameExecution(active.candidate.snapshot.execution, execution) ? active : undefined;
             const pending = snapshot?.settled ?? generation?.completion;
             if (!pending) return true;
             const remaining = Date.parse(execution.deadlineAt) - this.now();
-            if (signal?.aborted || !Number.isFinite(remaining) || remaining <= 0) return false;
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            let interrupted: () => void = () => {};
-            const stop = new Promise<boolean>(resolve => {
-                interrupted = () => resolve(false);
-                timer = setTimeout(interrupted, Math.min(remaining, 2_147_483_647));
-                signal?.addEventListener('abort', interrupted, { once: true });
-                if (signal?.aborted) interrupted();
-            });
-            try {
-                if (!await Promise.race([pending.then(() => true, () => true), stop])) return false;
-            } finally {
-                if (timer) clearTimeout(timer);
-                signal?.removeEventListener('abort', interrupted);
-            }
+            if (!await waitForCompactionWork(pending, remaining, signal)) return false;
             if (!snapshot) return !signal?.aborted && Date.parse(execution.deadlineAt) > this.now();
         }
     }
 
+    private async finishFailedBackground(conversationId: string, execution: ExecutionLease, signal?: AbortSignal): Promise<ContextExecutionCleanup | null> {
+        if (conversationId !== execution.conversationId) return { state: 'not_needed', candidateId: null };
+        this.stopBackground(execution);
+        const active = this.active.get(conversationId);
+        if (active) {
+            if (active.candidate.reason !== 'background' || !sameExecution(active.candidate.snapshot.execution, execution)) return null;
+            active.generation.requestStop();
+            active.drain ??= this.drainBackgroundCandidate(execution, active.candidate.candidateId, active, signal);
+            return active.drain;
+        }
+        const starting = this.starting.get(conversationId);
+        if (starting) {
+            if (starting.reason !== 'background' || !sameExecution(starting.execution, execution)) return null;
+            starting.abort.abort();
+            if (!await waitForCompactionWork(starting.settled, Date.parse(execution.deadlineAt) - this.now(), signal)) {
+                return { state: 'unconfirmed', candidateId: starting.candidateId };
+            }
+            const stored = await this.options.port.getCandidate(conversationId, starting.candidateId);
+            return stored ? this.drainBackgroundCandidate(execution, starting.candidateId, undefined, signal, stored)
+                : { state: 'released', candidateId: null };
+        }
+        const capture = await this.options.port.inspect(conversationId);
+        if (this.active.has(conversationId) || this.starting.has(conversationId)) return this.finishFailedBackground(conversationId, execution, signal);
+        if (!capture.candidateId) return { state: 'not_needed', candidateId: null };
+        const stored = await this.options.port.getCandidate(conversationId, capture.candidateId);
+        if (this.active.has(conversationId) || this.starting.has(conversationId)) return this.finishFailedBackground(conversationId, execution, signal);
+        return stored?.reason === 'background' ? this.drainBackgroundCandidate(execution, stored.candidateId, undefined, signal, stored) : null;
+    }
+
+    private async drainBackgroundCandidate(execution: ExecutionLease, candidateId: string, active?: ActiveCompaction, signal?: AbortSignal,
+        stored?: CompactionCandidate): Promise<ContextExecutionCleanup> {
+        const conversationId = execution.conversationId;
+        const settled = !active || active.settled
+            || await waitForCompactionWork(active.completion, Date.parse(execution.deadlineAt) - this.now(), signal);
+        const candidate = stored ?? await this.options.port.getCandidate(conversationId, candidateId);
+        if (!candidate) return { state: 'unconfirmed', candidateId };
+        if (candidate.reason !== 'background' || !sameExecution(candidate.snapshot.execution, execution)) return { state: 'not_needed', candidateId: null };
+        if (active?.candidate.state === 'publishing' || candidate.state === 'publishing'
+            || candidate.state === 'unknown' && !candidate.pendingRequest) return { state: 'unconfirmed', candidateId };
+        if (candidate.state === 'published' || ['cancelled', 'discarded'].includes(candidate.state) && !candidate.pendingRequest) {
+            return { state: 'released', candidateId };
+        }
+        if ((!settled || candidate.publicationRevoked) && !this.options.port.revokeCandidatePublication) {
+            return { state: 'unconfirmed', candidateId };
+        }
+        const revoked = await revokeDrainedCompaction({ candidate, port: this.options.port, model: this.options.model,
+            generation: active?.generation, settled, now: this.now() });
+        if (active && this.active.get(conversationId) === active) {
+            if (settled) Object.assign(active.candidate, revoked);
+            if (this.options.port.revokeCandidatePublication || !revoked.pendingRequest) {
+                this.active.delete(conversationId);
+                active.generation.releaseSources(() => this.options.sources.releaseCached?.([...candidate.snapshot.manifest.blocks, ...candidate.snapshot.referenceBlocks]));
+            }
+        }
+        return { state: revoked.pendingRequest || !['discarded', 'cancelled', 'published'].includes(revoked.state) ? 'unconfirmed' : 'released', candidateId };
+    }
+
     async finishExecution(conversationId: string, execution: ExecutionLease, stepSeq: number,
-        options: { publishReady?: boolean; signal?: AbortSignal } = {}): Promise<ContextExecutionCleanup> {
+        options: { publishReady?: boolean; signal?: AbortSignal; drainMode?: 'normal' | 'fail_fast_soft_drain' } = {}): Promise<ContextExecutionCleanup> {
+        if (options.drainMode === 'fail_fast_soft_drain') {
+            const drained = await this.finishFailedBackground(conversationId, execution, options.signal);
+            if (drained) return drained;
+        }
         const publishReady = options.publishReady !== false && !options.signal?.aborted
             && await this.settleOwnedCompaction(conversationId, execution, options.signal);
         const starting = this.starting.get(conversationId);
@@ -877,7 +1048,7 @@ export class ContextCompactor {
         checkpoint.lastFailure = null;
         await this.persist(conversationId, checkpoint);
         if (candidate.state === 'ready') {
-            this.active.set(conversationId, { candidate, abort, completion: Promise.resolve(candidate), settled: true, estimateCompaction });
+            this.active.set(conversationId, { candidate, abort, generation: new CompactionGeneration(), completion: Promise.resolve(candidate), settled: true, estimateCompaction });
             if (candidate.snapshot.execution.kind === 'maintenance') {
                 await this.publish(conversationId, capture.stepSeq);
                 await this.finishMaintenance(candidate, 'published');

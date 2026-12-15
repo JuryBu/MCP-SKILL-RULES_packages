@@ -218,6 +218,12 @@ export class ResourceRegistry {
             if (context.signal.aborted || this.isClosed(context)) return this.close(resource.resourceId, context);
             return structuredClone(resource);
         } catch (error) {
+            const latest = await this.store.get(resource.resourceId);
+            if (error instanceof AgentFault && error.code === 'TOOL_REMOTE_ERROR' && !error.mayHaveStarted
+                && latest?.state === 'released' && latest.cleanupState === 'released'
+                && latest.receipt?.released === true && latest.receipt?.terminalConfirmed === true) {
+                throw error;
+            }
             resource.state = 'unresolved';
             resource.cleanupState = 'unconfirmed';
             await this.store.put(resource);

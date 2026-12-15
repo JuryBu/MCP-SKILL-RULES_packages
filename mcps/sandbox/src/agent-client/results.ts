@@ -1,5 +1,6 @@
 import { AgentFault, type RpcResult } from '../agent-server/protocol.js';
 import { renderHistoryExport } from '../agent-server/rpc-history-export.js';
+import { formatContextConfigurationLines, formatRunCompactionLines, formatRunMetricsLines } from '../agent-server/rpc-failure-artifact.js';
 import type { HistoryPage } from '../agent-server/storage/port.js';
 import { readCatalogVersion } from '../agent-server/models/catalog-state.js';
 
@@ -37,7 +38,7 @@ export function resultReferenceLines(source: unknown): string[] {
         rawResponseRef: '响应原件', rawBodyRef: '供应商原件', eventCursor: '事件游标', nextCursor: '下一页游标', snapshotCursor: '快照游标',
         textThroughCursor: '正文水位', operationPhase: '阶段', attempt: '本次连接尝试', maxAttempts: '最多连接尝试', elapsedMs: '已等待毫秒', retryAfterMs: '建议等待毫秒' };
     const numeric = new Set(['runEpoch', 'attempt', 'maxAttempts', 'elapsedMs', 'retryAfterMs']);
-    const nested = ['data', 'run', 'failure', 'error', 'details', 'result', 'recoveryParams', 'artifact', 'artifacts', 'rawResponse', 'rawResponseRef', 'rawBodyRef', 'responseRef', 'artifactRefs', 'rawError', 'resultRef', 'failureArtifact'];
+    const nested = ['data', 'run', 'failure', 'error', 'details', 'result', 'response', 'raw', 'recoveryParams', 'artifact', 'artifacts', 'rawResponse', 'rawResponseRef', 'rawBodyRef', 'rawRef', 'responseRef', 'artifactRefs', 'rawError', 'resultRef', 'failureArtifact'];
     const lines = new Set<string>();
     const pending: { value: unknown; depth: number }[] = [{ value: source, depth: 0 }];
     const seen = new Set<object>();
@@ -179,8 +180,38 @@ function resultMarkdown(method: string, result: RpcResult, depth: number): strin
         const lines = [['runs.get', 'runs.observe'].includes(method) ? '查询已完成' : `请求已完成：${safeText(method)}`, presentation];
         lines.push(...errorExplanationLines(record(run.failure).error).slice(1));
         if (typeof run.state === 'string') lines.push(`目标执行状态：${safeText(run.state)}`);
+        if (!presentation.includes('压缩进度：')) lines.push(...formatRunCompactionLines(run.compaction));
+        if (!presentation.includes('执行统计：')) lines.push(...formatRunMetricsLines(run.metrics));
         if (run.resultStatus === 'partial' || data.partial === true) lines.push('结果范围：部分内容');
         if (typeof data.visibleText === 'string' && data.visibleText) lines.push(safeText(data.visibleText));
+        lines.push(...resultReferenceLines(result));
+        return lines.join('\n\n');
+    }
+    if (method === 'conversations.context') {
+        const lines = ['上下文与整理配置已读取'];
+        const history = record(data.history);
+        if (Number.isSafeInteger(history.historyEpoch) || Number.isSafeInteger(history.appendSeq)) {
+            lines.push(`历史水位：代次 ${String(history.historyEpoch ?? '未知')} · 序号 ${String(history.appendSeq ?? '未知')}${Number.isSafeInteger(history.viewRevision) ? ` · 摘要版本 ${String(history.viewRevision)}` : ''}`);
+        }
+        const estimate = record(data.estimate);
+        if (typeof estimate.totalTokens === 'number' && Number.isFinite(estimate.totalTokens)) {
+            lines.push(`估算占用：${Math.round(estimate.totalTokens)} tokens（置信度：${safeText(data.estimateConfidence ?? '未知')}）`);
+        }
+        lines.push(...formatContextConfigurationLines(data.configuration));
+        const candidate = record(data.candidate);
+        if (typeof candidate.candidateId === 'string' && candidate.candidateId) {
+            lines.push(...formatRunCompactionLines({
+                candidateId: candidate.candidateId,
+                state: candidate.state,
+                reason: candidate.reason,
+                completedChunks: candidate.completedChunks,
+                inFlight: candidate.pendingAttemptId ? 1 : 0,
+            }));
+        }
+        const unavailable = record(data.unavailable);
+        if (typeof unavailable.message === 'string' && unavailable.message) {
+            lines.push(`说明：${safeText(unavailable.message)}`);
+        }
         lines.push(...resultReferenceLines(result));
         return lines.join('\n\n');
     }
@@ -200,7 +231,7 @@ function resultMarkdown(method: string, result: RpcResult, depth: number): strin
         const page = data as unknown as HistoryPage;
         const first = record(page.items[0]);
         const rendered = renderHistoryExport(page, { conversationId: String(data.conversationId ?? first.conversationId ?? ''),
-            snapshotCursor: result.eventCursor ?? '', observedAt: typeof data.observedAt === 'string' ? data.observedAt : '', truncatedContentIds: [] });
+            snapshotCursor: result.eventCursor ?? '', observedAt: typeof data.observedAt === 'string' ? data.observedAt : '', truncatedContentIds: [], thoughtMode: 'omit' });
         return ['历史读取已完成', rendered.markdown, ...resultReferenceLines(result)].filter(Boolean).join('\n\n');
     }
     if (method === 'server.getReceipt') {
@@ -226,12 +257,15 @@ function resultMarkdown(method: string, result: RpcResult, depth: number): strin
     if (Object.keys(failure).length) lines.push(...errorExplanationLines(failure.error));
     if (typeof run.state === 'string' && !failedRun) lines.push(`执行状态：${safeText(run.state)}`);
     if (truncatedTarget) lines.push(...providerTruncatedGuidanceLines(truncatedTarget));
+    lines.push(...formatRunCompactionLines(run.compaction));
+    lines.push(...formatRunMetricsLines(run.metrics));
     if (typeof data.final === 'boolean') lines.push(data.final ? '执行水位：最终状态' : '执行水位：当前片段');
     if (typeof data.updatedAt === 'string') lines.push(`执行更新时间：${formatLocalTimestamp(data.updatedAt)}`);
     if (typeof data.observedAt === 'string') lines.push(`读取时间：${formatLocalTimestamp(data.observedAt)}`);
     if (typeof data.text === 'string' && data.text) lines.push(safeText(data.text));
     if (typeof data.visibleText === 'string' && data.visibleText) lines.push(safeText(data.visibleText));
     if (typeof data.markdown === 'string' && data.markdown) lines.push(safeText(data.markdown));
+    if (typeof data.jsonl === 'string' && data.jsonl) lines.push(safeText(data.jsonl));
     const items = Array.isArray(data.items) ? data.items : Array.isArray(data.entries) ? data.entries : undefined;
     if (items && method !== 'conversations.export') {
         lines.push(`本页 ${items.length} 项`);

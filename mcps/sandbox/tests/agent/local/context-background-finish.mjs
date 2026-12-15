@@ -43,7 +43,8 @@ test('seven ordinary read/write rounds settle actual background HTTP before norm
                     outgoing.once('close', () => { if (!outgoing.writableEnded) heldClosed = true; });
                     await new Promise(resolveHeld => { releaseHeld = resolveHeld; });
                 }
-                message = { role: 'assistant', content: JSON.stringify({ body: 'Ordinary numbered file edits are preserved in original history and the current file.',
+                message = { role: 'assistant', content: JSON.stringify({ ...(compression.semanticTail ? { continuesPrevious: true } : {}),
+                    body: 'Ordinary numbered file edits are preserved in original history and the current file.',
                     skeleton: 'File edits with stable source identities.', title: 'Ordinary file timeline', unresolved: [] }) };
             } else {
                 const userIndex = body.messages.findLastIndex(message => message.role === 'user' && text(message.content).includes('FORMAL_INPUT='));

@@ -1,7 +1,7 @@
 import type { CommandExecution } from './commands.js';
 import { humanJson } from './presentation.js';
 import { terminalSafeText } from './renderer.js';
-import { runFailureLines } from './run-view.js';
+import { runFailureLines, runProgressDetailLines } from './run-view.js';
 import { agentResultMarkdown, resultPresentationText, rpcFailureLines } from '../agent-client/results.js';
 
 export function graphicsSummary(graphics: 'none' | 'blocks' | 'sixel' | 'kitty' | 'native', color: boolean): string {
@@ -50,13 +50,19 @@ export function interactiveResultLines(execution: CommandExecution, options: { r
     if (options.raw) return humanJson(execution.result).split('\n');
     if (!execution.result.ok) return rpcFailureLines(execution.result);
     const data = record(execution.result.data);
-    if (execution.method === 'runs.get' && data.state === 'paused' && data.stopReason === 'PROVIDER_TRUNCATED') {
-        return ['查询已完成，目标执行未完成', ...runFailureLines(data)];
+    if (execution.method === 'runs.get') {
+        const failure = runFailureLines(data);
+        const progress = runProgressDetailLines(data);
+        if (failure.length) return ['查询已完成，目标执行未完成', ...failure, ...progress];
+        if (progress.length) {
+            const state = typeof data.state === 'string' ? terminalSafeText(data.state) : '未知';
+            return [`执行状态：${state}`, ...progress];
+        }
     }
     const observedRun = execution.method === 'runs.observe' ? record(data.run) : undefined;
     if (observedRun?.state === 'paused' && observedRun.stopReason === 'PROVIDER_TRUNCATED') {
         const visibleText = typeof data.visibleText === 'string' ? terminalSafeText(data.visibleText) : '';
-        return [...(visibleText ? visibleText.split('\n') : []), ...runFailureLines(observedRun)];
+        return [...(visibleText ? visibleText.split('\n') : []), ...runFailureLines(observedRun), ...runProgressDetailLines(observedRun)];
     }
     if (resultPresentationText(execution.result)) return agentResultMarkdown(execution.method ?? '', execution.result).split('\n');
     const readable = new Set(['conversations.create', 'conversations.get', 'conversations.close', 'conversations.reopen', 'conversations.update']);
@@ -64,13 +70,9 @@ export function interactiveResultLines(execution: CommandExecution, options: { r
         const summary = conversationSummary(execution.result.data, options.titleHint);
         if (summary) return summary;
     }
-    if (!options.raw && (['runs.observe', 'server.readBatch', 'conversations.export', 'conversations.readHistory', 'events.read'].includes(execution.method ?? '')
+    if (!options.raw && (['runs.observe', 'server.readBatch', 'conversations.export', 'conversations.readHistory', 'conversations.context', 'events.read'].includes(execution.method ?? '')
         || execution.method?.endsWith('.list'))) {
         return agentResultMarkdown(execution.method ?? '', execution.result).split('\n');
-    }
-    if (!options.raw && execution.method === 'runs.get') {
-        const failure = runFailureLines(data);
-        if (failure.length) return ['查询已完成，目标执行未完成', ...failure];
     }
     if (!options.raw && execution.method?.startsWith('profiles.')) {
         const profile = record(data.profile ?? data);

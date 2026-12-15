@@ -23,10 +23,13 @@ import type { ContextFailure, ExecutionLease, FrozenCompressionConfig } from './
 import { InternalChildren, childAllocation, childLinks, rememberChildChange } from './delegation/runtime-children.js';
 import { permissionConfiguration } from './security/configuration-policy.js';
 import { TemporaryCreateCommands, TEMPORARY_CLOSE_RECOVERY_MS, TEMPORARY_METADATA_SWEEP_MS } from './temporary-create-command.js';
-import { finalContextSnapshot, observationBytes, readBatch, runObservation } from './rpc-observation.js';
+import { compactTailEvents, finalContextSnapshot, observationBytes, readBatch, runObservation } from './rpc-observation.js';
 import type { FinalContextSnapshot } from './rpc-observation.js';
 import type { ObservedResultArtifact } from './rpc-observation.js';
 import type { RunStreamProgress } from './execution-progress.js';
+import type { RunCompactionProgress, RunProcessMetrics } from './run-metrics.js';
+import { isReplayableModelResponse } from './replay-guard.js';
+import { hotProviderResponse } from './storage/raw-projection.js';
 import { readCompressionExport, renderHistoryExport } from './rpc-history-export.js';
 
 const TERMINAL_STOP_REASON_EVENTS = new Set([
@@ -88,6 +91,8 @@ export interface RunData extends RunSnapshot {
     callerHost?: string | null;
     callerConversationId?: string | null;
     streamProgress?: RunStreamProgress;
+    metrics?: RunProcessMetrics;
+    compaction?: RunCompactionProgress | null;
 }
 
 export type CleanupEvidence = 'no_resources_created' | 'resources_released' | 'unconfirmed';
@@ -97,6 +102,7 @@ export interface ExecutorFailureFacts {
     cleanupEvidence: CleanupEvidence;
     actionId?: string | null;
     attemptId?: string | null;
+    metrics?: RunProcessMetrics;
 }
 
 export interface ExecutorFailureDetails {
@@ -143,6 +149,7 @@ export interface ExecutorOutcome {
     effectState?: RunSnapshot['effectState'];
     cleanupState: 'released' | 'not_needed' | 'unconfirmed';
     failure?: ExecutorFailureDetails;
+    metrics?: RunProcessMetrics;
 }
 
 export interface ExecutorContext {
@@ -186,7 +193,7 @@ interface StoredToolContinuation {
     state: JsonValue;
 }
 
-export type ExecutorHistoryQuery = Pick<HistoryQuery, 'cursor' | 'limit' | 'maxBytes' | 'direction' | 'startRound' | 'endRound'>;
+export type ExecutorHistoryQuery = Pick<HistoryQuery, 'cursor' | 'limit' | 'maxBytes' | 'direction' | 'startRound' | 'endRound' | 'includeValues'>;
 
 interface ExecutorStepIdentity {
     operationId: string;
@@ -1161,8 +1168,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             ? binding.continuation.interaction.sourceRunEpoch : binding.runEpoch;
         const data = { contentId, stepId: step.stepId, appendSeq: conversation.value.appendSeq,
             disposition: 'late', staleError: stale.toJSON() };
+        const persistedStep: ExecutorStepWrite = step.kind === 'model' && store.capabilities.persistent && conversation.value.retention.mode !== 'temporary'
+            ? { ...step, response: hotProviderResponse(step.response) }
+            : step;
         const value = JSON.parse(canonicalJson({ schemaVersion: 1, conversationId: binding.conversationId, runId: binding.runId,
-            runEpoch: sourceEpoch, historyEpoch: binding.historyEpoch, roundId: binding.roundId, ...step })) as JsonValue;
+            runEpoch: sourceEpoch, historyEpoch: binding.historyEpoch, roundId: binding.roundId, ...persistedStep })) as JsonValue;
         const record: StoreRecord = { key: lateKey, revision: 1, value: { kind: step.kind, runId: binding.runId,
             runEpoch: sourceEpoch, roundId: binding.roundId, stepId: step.stepId, actionId: step.actionId,
             attemptId: step.kind === 'model' ? step.response.attemptId : binding.attemptId, contentId,
@@ -1180,18 +1190,28 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             if (typeof identifier !== 'string' || identifier.length < 1 || identifier.length > 256) throw new AgentFault('INVALID_PARAMS', '步骤身份须为1至256字符');
         }
         if (!['model', 'tool', 'summary'].includes(step.kind)) throw new AgentFault('INVALID_PARAMS', '步骤类型无效');
-        if (step.kind === 'model' && (!step.response?.raw || typeof step.response.raw.body !== 'string'
+        if (step.kind === 'model' && (!step.response?.raw
+            || (typeof step.response.raw.body !== 'string' && !step.response.raw.rawRef)
             || !Array.isArray(step.response.blocks) || !Array.isArray(step.response.toolCalls) || typeof step.response.complete !== 'boolean'
             || (step.response.canExecuteTools && !step.response.complete))) throw new AgentFault('INVALID_PARAMS', '模型步骤需要完整原生响应结构，部分响应不能执行工具');
         const operationId = createHash('sha256').update(canonicalJson([binding.runId, binding.runEpoch, step.operationId])).digest('hex');
-        const hash = operationHash('executor.recordStep', step as unknown as Record<string, unknown>);
-        step = structuredClone(step);
         const contentId = randomUUID();
         return retryStoredRevision(() => serial.run(async () => {
+            const ownerConversation = await store.getRecord<ConversationData>(conversationKey(binding.conversationId));
+            const shouldHotProject = step.kind === 'model' && store.capabilities.persistent
+                && ownerConversation?.value.retention.mode !== 'temporary';
+            const normalizedStep: ExecutorStepWrite = shouldHotProject && step.kind === 'model'
+                ? { ...step, response: hotProviderResponse(step.response) }
+                : structuredClone(step);
+            const hash = operationHash('executor.recordStep', normalizedStep as unknown as Record<string, unknown>);
             const key: ReceiptKey = { principalId: 'sandbox-agent-runtime', clientId: 'executor', conversationId: binding.conversationId, clientCommandId: operationId };
             const existing = await store.getReceipt(key);
             if (existing) {
-                if (existing.operationHash !== hash) throw new AgentFault('COMMAND_CONFLICT', '同一步骤操作ID已用于不同原生内容');
+                const legacyMatches = existing.operationHash !== hash && shouldHotProject
+                    && existing.operationHash === operationHash('executor.recordStep', step as unknown as Record<string, unknown>);
+                if (existing.operationHash !== hash && !legacyMatches) {
+                    throw new AgentFault('COMMAND_CONFLICT', '同一步骤操作ID已用于不同原生内容');
+                }
                 if ((existing.result.data as Record<string, unknown>)?.disposition === 'late') throw staleStepError(existing.result.data as Record<string, unknown>);
                 try { await executorState(binding); }
                 catch (error) {
@@ -1204,96 +1224,97 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             try { current = await executorState(binding); }
             catch (error) {
                 if (error instanceof AgentFault && ['STALE_RUN_EPOCH', 'INVALID_STATE', 'CONTEXT_HISTORY_STALE', 'NOT_FOUND'].includes(error.code)) {
-                    return preserveLateStep(binding, step, contentId, key, hash, error);
+                    return preserveLateStep(binding, normalizedStep, contentId, key, hash, error);
                 }
                 throw error;
             }
+            const activeStep = normalizedStep;
             const { conversation, run: runRecord } = current;
-            if (step.kind === 'model' && runRecord.value.continuationInteractionId) {
+            if (activeStep.kind === 'model' && runRecord.value.continuationInteractionId) {
                 throw new AgentFault('CONTINUATION_REQUIRED', '先保存已批准原call的实际结果，再派发下一模型步骤');
             }
-            binding.actionId = step.actionId;
-            if (step.kind === 'model') binding.attemptId = step.response.attemptId;
-            if (step.kind === 'tool') binding.resourceActivity = true;
+            binding.actionId = activeStep.actionId;
+            if (activeStep.kind === 'model') binding.attemptId = activeStep.response.attemptId;
+            if (activeStep.kind === 'tool') binding.resourceActivity = true;
             const records: StoreRecord[] = [];
-            const stepKey: StoreKey = { conversationId: binding.conversationId, kind: 'step', id: step.stepId };
+            const stepKey: StoreKey = { conversationId: binding.conversationId, kind: 'step', id: activeStep.stepId };
             const previous = await store.getRecord<StepData>(stepKey);
             let attemptId: string | null = null;
             let effective = false;
             let pairedResponse: StepData | undefined;
-            if (step.kind === 'model') {
+            if (activeStep.kind === 'model') {
                 if (previous && (previous.value.runId !== binding.runId || previous.value.runEpoch !== binding.runEpoch || previous.value.complete)) {
                     throw new AgentFault('REVISION_CONFLICT', '模型步骤已完成或属于其他执行');
                 }
-                attemptId = step.response.attemptId;
-                effective = step.response.complete;
+                attemptId = activeStep.response.attemptId;
+                effective = isReplayableModelResponse(activeStep.response);
                 records.push({ key: stepKey, revision: (previous?.revision ?? 0) + 1, value: { kind: 'model', runId: binding.runId,
-                    runEpoch: binding.runEpoch, roundId: binding.roundId, stepId: step.stepId, actionId: step.actionId, attemptId,
-                    contentId, complete: step.response.complete, canExecuteTools: step.response.canExecuteTools,
-                    toolCalls: step.response.toolCalls.map(call => ({ callId: call.callId, name: call.name })), resolvedCallIds: [] } });
-            } else if (step.kind === 'tool') {
-                if (step.stepId !== step.originStepId) throw new AgentFault('CONTEXT_NATIVE_PAIRING', '工具结果沿用原模型stepId');
+                    runEpoch: binding.runEpoch, roundId: binding.roundId, stepId: activeStep.stepId, actionId: activeStep.actionId, attemptId,
+                    contentId, complete: activeStep.response.complete, canExecuteTools: activeStep.response.canExecuteTools,
+                    toolCalls: activeStep.response.toolCalls.map(call => ({ callId: call.callId, name: call.name })), resolvedCallIds: [] } });
+            } else if (activeStep.kind === 'tool') {
+                if (activeStep.stepId !== activeStep.originStepId) throw new AgentFault('CONTEXT_NATIVE_PAIRING', '工具结果沿用原模型stepId');
                 const origin = previous?.value;
                 const resumed = binding.continuation?.interaction;
-                const originalEpoch = resumed?.stepId === step.stepId ? resumed.sourceRunEpoch : binding.runEpoch;
+                const originalEpoch = resumed?.stepId === activeStep.stepId ? resumed.sourceRunEpoch : binding.runEpoch;
                 if (!origin || origin.kind !== 'model' || origin.runId !== binding.runId || origin.runEpoch !== originalEpoch
                     || origin.roundId !== binding.roundId || !origin.complete || !origin.canExecuteTools
-                    || !origin.toolCalls.some(call => call.callId === step.result.callId && call.name === step.result.name)) {
+                    || !origin.toolCalls.some(call => call.callId === activeStep.result.callId && call.name === activeStep.result.name)) {
                     throw new AgentFault('CONTEXT_NATIVE_PAIRING', '工具结果缺少已完整提交的原调用');
                 }
-                if (origin.resolvedCallIds.includes(step.result.callId)) throw new AgentFault('COMMAND_CONFLICT', '该工具调用已经保存结果');
+                if (origin.resolvedCallIds.includes(activeStep.result.callId)) throw new AgentFault('COMMAND_CONFLICT', '该工具调用已经保存结果');
                 attemptId = origin.attemptId;
                 effective = true;
-                pairedResponse = { ...origin, resolvedCallIds: [...origin.resolvedCallIds, step.result.callId] };
+                pairedResponse = { ...origin, resolvedCallIds: [...origin.resolvedCallIds, activeStep.result.callId] };
                 records.push({ ...previous!, revision: previous!.revision + 1, value: pairedResponse });
             } else {
-                if (step.source.historyEpoch !== binding.historyEpoch || !Number.isSafeInteger(step.source.firstSeq) || step.source.firstSeq < 1
-                    || !Number.isSafeInteger(step.source.lastSeq) || step.source.lastSeq < step.source.firstSeq
-                    || step.source.lastSeq > conversation.value.appendSeq) throw new AgentFault('CONTEXT_SOURCE_GAP', '摘要来源范围无效');
+                if (activeStep.source.historyEpoch !== binding.historyEpoch || !Number.isSafeInteger(activeStep.source.firstSeq) || activeStep.source.firstSeq < 1
+                    || !Number.isSafeInteger(activeStep.source.lastSeq) || activeStep.source.lastSeq < activeStep.source.firstSeq
+                    || activeStep.source.lastSeq > conversation.value.appendSeq) throw new AgentFault('CONTEXT_SOURCE_GAP', '摘要来源范围无效');
                 if (previous) throw new AgentFault('REVISION_CONFLICT', '摘要步骤已经存在');
                 records.push({ key: stepKey, revision: 1, value: { kind: 'summary', runId: binding.runId, runEpoch: binding.runEpoch,
-                    roundId: binding.roundId, stepId: step.stepId, actionId: step.actionId, attemptId: null, contentId,
+                    roundId: binding.roundId, stepId: activeStep.stepId, actionId: activeStep.actionId, attemptId: null, contentId,
                     complete: true, canExecuteTools: false, toolCalls: [], resolvedCallIds: [] } });
             }
             conversation.value.appendSeq++;
-            const run: RunData = { ...runRecord.value, ...(step.kind !== 'summary' ? { activeStepId: step.stepId,
+            const run: RunData = { ...runRecord.value, ...(activeStep.kind !== 'summary' ? { activeStepId: activeStep.stepId,
                 hasCommittedEffects: true, effectState: runRecord.value.effectState === 'unknown' ? 'unknown' : 'confirmed',
-                ...(effective ? { lastSuccessfulActionId: step.actionId, lastSuccessfulAttemptId: attemptId } : {}) } : {}), updatedAt: timestamp(now()) };
-            if (step.kind === 'tool') {
+                ...(effective ? { lastSuccessfulActionId: activeStep.actionId, lastSuccessfulAttemptId: attemptId } : {}) } : {}), updatedAt: timestamp(now()) };
+            if (activeStep.kind === 'tool') {
                 run.recordedToolCount = (run.recordedToolCount ?? 0) + 1;
-                const reply = step.result.result;
+                const reply = activeStep.result.result;
                 const data = reply && typeof reply === 'object' && !Array.isArray(reply) && reply.ok === true ? reply.data : null;
-                if (step.result.name === 'run_command' && data && typeof data === 'object' && !Array.isArray(data)
+                if (activeStep.result.name === 'run_command' && data && typeof data === 'object' && !Array.isArray(data)
                     && data.commandStarted === true && data.terminalConfirmed === true && data.cleanupState === 'released') {
-                    run.lastCommand = { actionId: step.actionId, contentId, exitCode: typeof data.childExitCode === 'number' ? data.childExitCode : null };
+                    run.lastCommand = { actionId: activeStep.actionId, contentId, exitCode: typeof data.childExitCode === 'number' ? data.childExitCode : null };
                 }
             }
-            rememberChildChange(run, step);
-            if (step.kind === 'tool' && binding.continuation?.interaction.stepId === step.stepId) {
+            rememberChildChange(run, activeStep);
+            if (activeStep.kind === 'tool' && binding.continuation?.interaction.stepId === activeStep.stepId) {
                 const interaction = await store.getRecord<InteractionData>(interactionKey(binding.conversationId, binding.continuation.interaction.interactionId));
                 if (!interaction || !['executing', 'completed'].includes(interaction.value.state) || interaction.value.runEpoch !== binding.runEpoch
-                    || (interaction.value.callId === step.result.callId && step.actionId !== interaction.value.actionId)) {
+                    || (interaction.value.callId === activeStep.result.callId && activeStep.actionId !== interaction.value.actionId)) {
                     throw new AgentFault('INTERACTION_STALE', '原批准调用的执行身份已变化');
                 }
-                if (interaction.value.callId === step.result.callId && interaction.value.state === 'executing') {
+                if (interaction.value.callId === activeStep.result.callId && interaction.value.state === 'executing') {
                     records.push({ ...interaction, revision: interaction.revision + 1, value: { ...interaction.value, state: 'completed', resolvedAt: timestamp(now()) } });
                     run.pendingInteractionIds = run.pendingInteractionIds.filter(id => id !== interaction.value.interactionId);
                 }
                 if (pairedResponse?.toolCalls.every(call => pairedResponse!.resolvedCallIds.includes(call.callId))) run.continuationInteractionId = null;
             }
             records.push({ ...runRecord, revision: runRecord.revision + 1, value: run });
-            const historyRunEpoch = step.kind === 'tool' && binding.continuation?.interaction.stepId === step.stepId
+            const historyRunEpoch = activeStep.kind === 'tool' && binding.continuation?.interaction.stepId === activeStep.stepId
                 ? binding.continuation.interaction.sourceRunEpoch : binding.runEpoch;
             const value = JSON.parse(canonicalJson({ schemaVersion: 1, conversationId: binding.conversationId, runId: binding.runId,
-                runEpoch: historyRunEpoch, roundId: binding.roundId, ...step })) as JsonValue;
-            const content: ContentWrite = { conversationId: binding.conversationId, contentId, kind: step.kind === 'summary' ? 'summary' : `${step.kind}_step`, value,
-                indexHistory: true, history: { view: step.kind === 'summary' ? 'summary' : 'raw', effective,
-                    role: step.kind === 'model' ? 'assistant' : step.kind === 'tool' ? 'tool' : 'system', roundId: binding.roundId,
-                    stepId: step.stepId, runId: binding.runId, runEpoch: historyRunEpoch, actionId: step.actionId, attemptId,
-                    ...(step.kind !== 'summary' ? { providerProtocol: step.protocol } : {}), ...(step.kind === 'tool' ? { callId: step.result.callId } : {}) } };
+                runEpoch: historyRunEpoch, roundId: binding.roundId, ...activeStep })) as JsonValue;
+            const content: ContentWrite = { conversationId: binding.conversationId, contentId, kind: activeStep.kind === 'summary' ? 'summary' : `${activeStep.kind}_step`, value,
+                indexHistory: true, history: { view: activeStep.kind === 'summary' ? 'summary' : 'raw', effective,
+                    role: activeStep.kind === 'model' ? 'assistant' : activeStep.kind === 'tool' ? 'tool' : 'system', roundId: binding.roundId,
+                    stepId: activeStep.stepId, runId: binding.runId, runEpoch: historyRunEpoch, actionId: activeStep.actionId, attemptId,
+                    ...(activeStep.kind !== 'summary' ? { providerProtocol: activeStep.protocol } : {}), ...(activeStep.kind === 'tool' ? { callId: activeStep.result.callId } : {}) } };
             const command: CommandContext = { key, hash, client: { principalId: key.principalId, clientId: key.clientId }, params: {} };
-            const result = await commit(conversation, records, [{ type: 'executor.stepRecorded', payload: { kind: step.kind, contentId, stepId: step.stepId, effective }, run }],
-                { contentId, stepId: step.stepId, appendSeq: conversation.value.appendSeq }, command, [content]);
+            const result = await commit(conversation, records, [{ type: 'executor.stepRecorded', payload: { kind: activeStep.kind, contentId, stepId: activeStep.stepId, effective }, run }],
+                { contentId, stepId: activeStep.stepId, appendSeq: conversation.value.appendSeq }, command, [content]);
             return { ...result.data as Omit<ExecutorStepReceipt, 'eventCursor'>, eventCursor: result.eventCursor! };
         }));
     }
@@ -1388,16 +1409,20 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                         const conversation = await getConversation(conversationId);
                         const streamProgress = payload.streamProgress && typeof payload.streamProgress === 'object' && !Array.isArray(payload.streamProgress)
                             ? payload.streamProgress as RunStreamProgress : undefined;
+                        const runMetrics = payload.runMetrics && typeof payload.runMetrics === 'object' && !Array.isArray(payload.runMetrics)
+                            ? payload.runMetrics as RunProcessMetrics : undefined;
+                        const { runMetrics: _omittedMetrics, ...eventPayload } = payload;
                         const clearStreamProgress = !streamProgress && phase !== 'streaming' && phase !== 'awaiting_response';
                         const nextRun: RunData = {
                             ...record.value,
                             phase,
                             updatedAt: timestamp(now()),
                             ...(streamProgress ? { streamProgress } : {}),
+                            ...(runMetrics ? { metrics: { ...runMetrics, stepSamples: record.value.metrics?.stepSamples ?? [] } } : {}),
                         };
                         if (clearStreamProgress) delete nextRun.streamProgress;
                         await commit(conversation, [{ ...record, revision: record.revision + 1, value: nextRun }],
-                            [{ type: 'run.progress', payload: { ...payload, phase }, run: nextRun }], null);
+                            [{ type: 'run.progress', payload: { ...eventPayload, phase }, run: nextRun }], null);
                     })),
                     takeSteering: () => retryStoredRevision(() => serial.run(async () => {
                         const record = await getRun(conversationId, runId);
@@ -1457,7 +1482,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                     acceptance, cleanupEvidence, actionId, attemptId };
                 outcome = { status: definitelyUnsent && cleaned ? 'failed' : signal.aborted ? 'paused' : 'outcome_unknown', stopReason: errorData.code,
                     ...(definitelyUnsent ? {} : { effectState: 'unknown' as const }),
-                    cleanupState: cleaned ? (cleanupEvidence === 'no_resources_created' ? 'not_needed' : 'released') : 'unconfirmed', failure: detail };
+                    cleanupState: cleaned ? (cleanupEvidence === 'no_resources_created' ? 'not_needed' : 'released') : 'unconfirmed', failure: detail,
+                    ...(wrapped?.facts.metrics ? { metrics: wrapped.facts.metrics } : {}) };
             }
             const reportedOutcome = outcome;
             const resultContentId = randomUUID();
@@ -1534,8 +1560,13 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                         : record.value.effectState === 'confirmed' || outcome.effectState === 'confirmed' ? 'confirmed' : 'none',
                     cleanupState: outcome.cleanupState ?? 'unconfirmed', activeInputId: outcome.status === 'succeeded' ? null : record.value.activeInputId,
                     failure: outcome.failure ?? record.value.failure,
+                    ...(outcome.metrics !== undefined ? { metrics: outcome.metrics } : record.value.metrics !== undefined ? { metrics: record.value.metrics } : {}),
                     activeRoundId: outcome.status === 'succeeded' ? null : record.value.activeRoundId,
                     updatedAt: timestamp(now()) });
+                // Guard against 64 KiB store_records hard limit on ultra-long runs
+                if (run.metrics && Buffer.byteLength(JSON.stringify(run), 'utf8') > 48 * 1024 && Array.isArray(run.metrics.stepSamples) && run.metrics.stepSamples.length > 0) {
+                    run.metrics = { ...run.metrics, stepSamples: [] };
+                }
                 if (nextState !== 'outcome_unknown') delete run.streamProgress;
                 if (interactionState === 'queued' && interaction) {
                     run.runEpoch++;
@@ -1793,18 +1824,25 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         }
         if (method === 'runs.observe') {
             const record = await getRun(value.conversationId, String(params.runId));
-            const run = { ...await displayedRun(record.value), revision: record.revision };
+            const rawRun = { ...await displayedRun(record.value), revision: record.revision };
             const snapshotCursor = eventCursor(value);
             const view = (params.view === 'summary' || params.view === 'tail' ? params.view : 'full') as 'full' | 'tail' | 'summary';
+            const run = view !== 'full' && rawRun.metrics
+                ? { ...rawRun, metrics: { ...rawRun.metrics, stepSamples: [] } }
+                : rawRun;
             const hasExplicitAfterCursor = typeof params.afterCursor === 'string' && params.afterCursor.length > 0;
+            const hasExplicitMaxBytes = params.maxBytes !== undefined;
             const parsedAfterSeq = parseEventCursor(params.afterCursor as string | undefined, value);
             const maxPreviewChars = typeof params.maxPreviewChars === 'number' && Number.isSafeInteger(params.maxPreviewChars)
-                ? params.maxPreviewChars : (view === 'full' ? undefined : 4000);
-            const maxBytes = Number(params.maxBytes ?? 256 * 1024);
+                ? params.maxPreviewChars : (view === 'full' ? undefined : view === 'tail' ? 2000 : 2500);
             const observedAt = timestamp(now());
             const base = runObservation({ run, events: [], snapshotCursor, nextCursor: snapshotCursor, hasMore: false, observedAt,
                 ...(view !== 'full' ? { view } : {}) });
-            const remaining = maxBytes - observationBytes({ ok: true, data: base, eventCursor: snapshotCursor }) - 512;
+            const baseBytes = observationBytes({ ok: true, data: base, eventCursor: snapshotCursor });
+            const maxBytes = hasExplicitMaxBytes
+                ? Number(params.maxBytes)
+                : (view === 'full' ? 256 * 1024 : Math.max(9216, baseBytes + 2048));
+            const remaining = maxBytes - baseBytes - 512;
             if (remaining < 2) throw new AgentFault('FRAME_TOO_LARGE', '执行元数据超过观察预算，请增大maxBytes');
 
             const readObservedResult = async (readBudgetBytes: number, previewLimit?: number): Promise<{
@@ -1893,53 +1931,41 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                     hasMore = BigInt(nextSeq) < BigInt(value.eventSeq);
                 }
             } else if (view === 'tail') {
-                const tailLimit = Number(params.limit ?? 20);
+                const tailLimit = Number(params.limit ?? 8);
                 const headSeq = BigInt(value.eventSeq);
+                const lowerBoundSeq = hasExplicitAfterCursor ? BigInt(parsedAfterSeq) : 0n;
                 const tailEventBudget = Math.max(256, Math.floor(remaining / 2));
-                let scanAfter = hasExplicitAfterCursor ? parsedAfterSeq : '0';
                 const collected: AgentEvent[] = [];
+                let cursorBefore = String(headSeq + 1n);
                 let pages = 0;
-                let reachedHead = BigInt(scanAfter) >= headSeq;
-                while (BigInt(scanAfter) < headSeq && pages < 64) {
+                const targetRawEvents = Math.max(tailLimit * 4, 24);
+                while (pages < 12 && collected.length < targetRawEvents) {
                     pages++;
-                    const page = await store.readEvents({ conversationId: value.conversationId, afterSeq: scanAfter,
-                        limit: 200, maxBytes: 256 * 1024 });
-                    const within = page.items.filter(event => BigInt(event.eventSeq) <= headSeq);
-                    if (!within.length) {
-                        reachedHead = true;
-                        break;
-                    }
+                    const page = await store.readEvents({
+                        conversationId: value.conversationId,
+                        afterSeq: String(lowerBoundSeq),
+                        beforeSeq: cursorBefore,
+                        direction: 'backward',
+                        limit: Math.min(100, Math.max(tailLimit * 4, 32)),
+                        maxBytes: Math.min(128 * 1024, Math.max(4096, tailEventBudget * 4)),
+                    });
+                    const within = page.items.filter(event => {
+                        const seq = BigInt(event.eventSeq);
+                        return seq <= headSeq && seq > lowerBoundSeq;
+                    });
+                    if (!within.length) break;
                     for (const ev of within) {
-                        if (ev.runId === run.runId) {
-                            collected.push(ev);
-                            if (collected.length > tailLimit) collected.shift();
-                        }
+                        if (ev.runId === run.runId) collected.push(ev);
                     }
-                    const lastSeq = within.at(-1)!.eventSeq;
-                    if (BigInt(lastSeq) <= BigInt(scanAfter)) {
-                        reachedHead = true;
-                        break;
-                    }
-                    scanAfter = lastSeq;
-                    if (!page.hasMore || BigInt(scanAfter) >= headSeq) {
-                        reachedHead = true;
-                        break;
-                    }
+                    const oldestSeq = within.at(-1)!.eventSeq;
+                    if (!page.hasMore || !page.nextCursor || BigInt(oldestSeq) <= lowerBoundSeq + 1n) break;
+                    if (BigInt(page.nextCursor) >= BigInt(cursorBefore)) break;
+                    cursorBefore = page.nextCursor;
                 }
-                const kept: AgentEvent[] = [];
-                let keptBytes = 2;
-                for (let idx = collected.length - 1; idx >= 0; idx--) {
-                    const ev = collected[idx];
-                    const evBytes = observationBytes(ev) + 1;
-                    if (kept.length > 0 && keptBytes + evBytes > tailEventBudget) break;
-                    if (kept.length === 0 && evBytes > tailEventBudget) break;
-                    kept.push(ev);
-                    keptBytes += evBytes;
-                }
-                kept.reverse();
-                events = kept;
-                nextSeq = reachedHead ? value.eventSeq : scanAfter;
-                hasMore = !reachedHead;
+                collected.reverse();
+                events = compactTailEvents(collected, { maxEvents: tailLimit, maxBytes: tailEventBudget, maxDeltaChars: 400 });
+                nextSeq = value.eventSeq;
+                hasMore = false;
                 if (run.resultContentId && (isTerminal(run) || run.state === 'paused')) {
                     const parsed = await readObservedResult(Math.min(512 * 1024, Math.max(Math.floor(remaining / 2), 64 * 1024)), maxPreviewChars);
                     resultText = parsed.resultText;
@@ -2053,28 +2079,333 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         }
         if (method === 'conversations.export') {
             const maxBytes = Number(params.maxBytes ?? 256 * 1024);
-            const page = await historyReader.readHistory({ conversationId: value.conversationId, cursor: params.cursor as string | undefined,
-                limit: Number(params.limit ?? 50), maxBytes: Math.max(1, Math.floor((maxBytes - 2048) / 3)), includeValues: false,
-                ...(params.startRound !== undefined ? { startRound: Number(params.startRound) } : {}),
-                ...(params.endRound !== undefined ? { endRound: Number(params.endRound) } : {}), view: 'all', effectiveOnly: false });
+            const direction = params.direction === 'backward' ? 'backward' : 'forward';
+            const lastRounds = typeof params.lastRounds === 'number' && Number.isSafeInteger(params.lastRounds) && params.lastRounds >= 1
+                ? params.lastRounds : undefined;
+            const startRoundParam = params.startRound !== undefined ? Number(params.startRound) : null;
+            const endRoundParam = params.endRound !== undefined ? Number(params.endRound) : null;
+            const encodeExportHistoryCursor = (input: {
+                historyEpoch: number; throughSeq: number; lastSeq: number; cursorDirection: 'forward' | 'backward';
+                startRound: number | null; endRound: number | null; exportMode?: 'last_rounds'; minSeq?: number; displayDirection?: 'forward' | 'backward';
+            }): string => Buffer.from(JSON.stringify({
+                version: 1,
+                conversationId: value.conversationId,
+                historyEpoch: input.historyEpoch,
+                throughSeq: input.throughSeq,
+                lastSeq: input.lastSeq,
+                direction: input.cursorDirection,
+                view: 'all',
+                effectiveOnly: false,
+                startRound: input.startRound,
+                endRound: input.endRound,
+                ...(input.exportMode ? { exportMode: input.exportMode, minSeq: input.minSeq, displayDirection: input.displayDirection } : {}),
+            })).toString('base64url');
+            let parsedLastRoundsCursor: {
+                historyEpoch: number; throughSeq: number; lastSeq: number; minSeq: number; displayDirection: 'forward' | 'backward';
+            } | null = null;
+            if (typeof params.cursor === 'string' && params.cursor) {
+                try {
+                    const decoded = JSON.parse(Buffer.from(params.cursor, 'base64url').toString('utf8')) as Record<string, unknown>;
+                    if (decoded.exportMode === 'last_rounds') {
+                        if (decoded.version !== 1 || decoded.conversationId !== value.conversationId
+                            || decoded.historyEpoch !== value.historyEpoch
+                            || !Number.isSafeInteger(decoded.throughSeq) || !Number.isSafeInteger(decoded.lastSeq)
+                            || !Number.isSafeInteger(decoded.minSeq)
+                            || Number(decoded.throughSeq) < 0 || Number(decoded.throughSeq) > value.appendSeq) {
+                            throw new AgentFault('STORAGE_CURSOR_STALE', '导出历史游标版本或范围已经变化');
+                        }
+                        parsedLastRoundsCursor = {
+                            historyEpoch: Number(decoded.historyEpoch),
+                            throughSeq: Number(decoded.throughSeq),
+                            lastSeq: Number(decoded.lastSeq),
+                            minSeq: Number(decoded.minSeq),
+                            displayDirection: decoded.displayDirection === 'backward' ? 'backward' : 'forward',
+                        };
+                    }
+                } catch (err) {
+                    if (err instanceof AgentFault) throw err;
+                }
+            }
+            let page: HistoryPage;
+            let lastRoundsMeta: { minSeq: number; throughSeq: number; displayDirection: 'forward' | 'backward' } | null = null;
+            if (parsedLastRoundsCursor) {
+                const limit = Number(params.limit ?? 200);
+                const collected: HistoryPage['items'] = [];
+                let scanCursor: string | undefined = encodeExportHistoryCursor({
+                    historyEpoch: parsedLastRoundsCursor.historyEpoch,
+                    throughSeq: parsedLastRoundsCursor.throughSeq,
+                    lastSeq: parsedLastRoundsCursor.lastSeq,
+                    cursorDirection: 'backward',
+                    startRound: null,
+                    endRound: null,
+                });
+                let latestMeta: Pick<HistoryPage, 'historyEpoch' | 'appendSeq' | 'viewRevision'> | undefined;
+                let moreBefore = false;
+                for (let scanPage = 0; scanPage < 32; scanPage++) {
+                    const chunk = await historyReader.readHistory({
+                        conversationId: value.conversationId,
+                        cursor: scanCursor,
+                        limit: Math.min(200, Math.max(limit, 50)),
+                        maxBytes: 256 * 1024,
+                        direction: 'backward',
+                        includeValues: false,
+                        view: 'all',
+                        effectiveOnly: false,
+                        throughSeq: parsedLastRoundsCursor.throughSeq,
+                    });
+                    latestMeta ??= { historyEpoch: chunk.historyEpoch, appendSeq: chunk.appendSeq, viewRevision: chunk.viewRevision };
+                    let stopped = false;
+                    for (const item of chunk.items) {
+                        if (item.seq < parsedLastRoundsCursor.minSeq) {
+                            stopped = true;
+                            moreBefore = false;
+                            break;
+                        }
+                        collected.push(item);
+                        if (collected.length >= limit) {
+                            stopped = true;
+                            moreBefore = item.seq > parsedLastRoundsCursor.minSeq;
+                            break;
+                        }
+                    }
+                    if (stopped || !chunk.hasMore || !chunk.nextCursor) {
+                        if (!stopped && chunk.hasMore && collected.length > 0 && collected[collected.length - 1].seq > parsedLastRoundsCursor.minSeq) {
+                            moreBefore = true;
+                        }
+                        break;
+                    }
+                    scanCursor = chunk.nextCursor;
+                }
+                const displayDir = parsedLastRoundsCursor.displayDirection;
+                const oldestSeq = collected.length ? collected[collected.length - 1].seq : parsedLastRoundsCursor.minSeq;
+                if (displayDir === 'forward') collected.reverse();
+                lastRoundsMeta = { minSeq: parsedLastRoundsCursor.minSeq, throughSeq: parsedLastRoundsCursor.throughSeq, displayDirection: displayDir };
+                page = {
+                    items: collected,
+                    nextCursor: moreBefore && collected.length
+                        ? encodeExportHistoryCursor({
+                            historyEpoch: latestMeta?.historyEpoch ?? value.historyEpoch,
+                            throughSeq: parsedLastRoundsCursor.throughSeq,
+                            lastSeq: oldestSeq,
+                            cursorDirection: 'backward',
+                            startRound: null,
+                            endRound: null,
+                            exportMode: 'last_rounds',
+                            minSeq: parsedLastRoundsCursor.minSeq,
+                            displayDirection: displayDir,
+                        })
+                        : null,
+                    hasMore: moreBefore,
+                    historyEpoch: latestMeta?.historyEpoch ?? value.historyEpoch,
+                    appendSeq: parsedLastRoundsCursor.throughSeq,
+                    viewRevision: latestMeta?.viewRevision ?? value.viewRevision,
+                };
+            } else if (lastRounds !== undefined && params.cursor === undefined && params.startRound === undefined && params.endRound === undefined) {
+                const limit = Number(params.limit ?? 200);
+                const collected: HistoryPage['items'] = [];
+                const seenRounds = new Set<string>();
+                let scanCursor: string | undefined;
+                let latestMeta: Pick<HistoryPage, 'historyEpoch' | 'appendSeq' | 'viewRevision'> | undefined;
+                let oldestInLastRoundsSeq = 0;
+                let hasMoreInLastRounds = false;
+                let hitScanCap = false;
+                for (let scanPage = 0; scanPage < 32; scanPage++) {
+                    const chunk = await historyReader.readHistory({
+                        conversationId: value.conversationId,
+                        cursor: scanCursor,
+                        limit: Math.min(200, Math.max(limit, 50)),
+                        maxBytes: 256 * 1024,
+                        direction: 'backward',
+                        includeValues: false,
+                        view: 'all',
+                        effectiveOnly: false,
+                    });
+                    latestMeta ??= { historyEpoch: chunk.historyEpoch, appendSeq: chunk.appendSeq, viewRevision: chunk.viewRevision };
+                    let stoppedByRounds = false;
+                    for (const item of chunk.items) {
+                        const rKey = item.roundId ?? `__seq:${item.seq}`;
+                        if (!seenRounds.has(rKey)) {
+                            if (seenRounds.size >= lastRounds) {
+                                stoppedByRounds = true;
+                                break;
+                            }
+                            seenRounds.add(rKey);
+                        }
+                        oldestInLastRoundsSeq = item.seq;
+                        if (collected.length < limit) {
+                            collected.push(item);
+                        } else {
+                            hasMoreInLastRounds = true;
+                        }
+                    }
+                    if (stoppedByRounds || !chunk.hasMore || !chunk.nextCursor) {
+                        if (!stoppedByRounds && chunk.hasMore) {
+                            hasMoreInLastRounds = true;
+                            hitScanCap = true;
+                        }
+                        break;
+                    }
+                    if (scanPage === 31) {
+                        hasMoreInLastRounds = true;
+                        hitScanCap = true;
+                        break;
+                    }
+                    scanCursor = chunk.nextCursor;
+                }
+                const frozenThroughSeq = latestMeta?.appendSeq ?? value.appendSeq;
+                const oldestCollectedSeq = collected.length ? collected[collected.length - 1].seq : 0;
+                const minSeq = hitScanCap ? 1 : (oldestInLastRoundsSeq || oldestCollectedSeq);
+                const moreBefore = hasMoreInLastRounds && oldestCollectedSeq > minSeq;
+                if (direction === 'forward') collected.reverse();
+                lastRoundsMeta = { minSeq, throughSeq: frozenThroughSeq, displayDirection: direction };
+                page = {
+                    items: collected,
+                    nextCursor: moreBefore && collected.length
+                        ? encodeExportHistoryCursor({
+                            historyEpoch: latestMeta?.historyEpoch ?? value.historyEpoch,
+                            throughSeq: frozenThroughSeq,
+                            lastSeq: oldestCollectedSeq,
+                            cursorDirection: 'backward',
+                            startRound: null,
+                            endRound: null,
+                            exportMode: 'last_rounds',
+                            minSeq,
+                            displayDirection: direction,
+                        })
+                        : null,
+                    hasMore: moreBefore,
+                    historyEpoch: latestMeta?.historyEpoch ?? value.historyEpoch,
+                    appendSeq: frozenThroughSeq,
+                    viewRevision: latestMeta?.viewRevision ?? value.viewRevision,
+                };
+            } else {
+                page = await historyReader.readHistory({ conversationId: value.conversationId, cursor: params.cursor as string | undefined,
+                    limit: Number(params.limit ?? 50), maxBytes: Math.max(1, Math.floor((maxBytes - 2048) / 3)),
+                    direction, includeValues: false,
+                    ...(params.startRound !== undefined ? { startRound: Number(params.startRound) } : {}),
+                    ...(params.endRound !== undefined ? { endRound: Number(params.endRound) } : {}), view: 'all', effectiveOnly: false });
+            }
             const truncatedContentIds: string[] = [];
-            let remaining = Math.floor(maxBytes / 3);
+            const MAX_EXPORT_ITEM_READ_BYTES = 16 * 1024 * 1024;
             for (const item of page.items) {
-                if (remaining < 1) { truncatedContentIds.push(item.contentId); continue; }
-                const chunk = await store.readArtifact({ conversationId: value.conversationId, artifactId: item.contentId,
-                    offset: 0, maxBytes: Math.min(remaining, 64 * 1024) });
-                remaining -= Math.min(chunk.totalBytes, Math.min(remaining, 64 * 1024));
-                if (!chunk.complete) { truncatedContentIds.push(item.contentId); continue; }
-                item.value = JSON.parse(Buffer.from(chunk.dataBase64, 'base64').toString('utf8')) as JsonValue;
+                try {
+                    const buffers: Buffer[] = [];
+                    let offset = 0;
+                    let complete = false;
+                    while (offset < MAX_EXPORT_ITEM_READ_BYTES) {
+                        const chunkSize = Math.min(512 * 1024, MAX_EXPORT_ITEM_READ_BYTES - offset);
+                        const chunk = await store.readArtifact({ conversationId: value.conversationId, artifactId: item.contentId,
+                            offset, maxBytes: Math.max(1, chunkSize) });
+                        const buf = Buffer.from(chunk.dataBase64, 'base64');
+                        if (buf.length > 0) buffers.push(buf);
+                        complete = chunk.complete;
+                        if (complete || chunk.nextOffset === null || chunk.nextOffset <= offset) break;
+                        offset = chunk.nextOffset;
+                    }
+                    if (!complete) {
+                        truncatedContentIds.push(item.contentId);
+                        continue;
+                    }
+                    const parsed = JSON.parse(Buffer.concat(buffers).toString('utf8')) as JsonValue;
+                    // Strip legacy inline raw.body / raw.json immediately so memory stays tiny during export
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                        const resp = (parsed as Record<string, unknown>).response;
+                        if (resp && typeof resp === 'object' && !Array.isArray(resp)) {
+                            const raw = (resp as Record<string, unknown>).raw;
+                            if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                                delete (raw as Record<string, unknown>).body;
+                                delete (raw as Record<string, unknown>).json;
+                            }
+                        }
+                    }
+                    item.value = parsed;
+                } catch {
+                    truncatedContentIds.push(item.contentId);
+                }
             }
             const snapshotCursor = eventCursor(value);
-            const data = renderHistoryExport(page, { conversationId: value.conversationId,
-                snapshotCursor, observedAt: timestamp(now()), truncatedContentIds });
-            const compression = !params.cursor ? await readCompressionExport(store, { conversationId: value.conversationId,
+            const isForwardLastRounds = Boolean(lastRoundsMeta && lastRoundsMeta.displayDirection === 'forward');
+            const exportOptionsBase: Record<string, unknown> = {
+                conversationId: value.conversationId,
+                snapshotCursor,
+                observedAt: timestamp(now()),
+                truncatedContentIds,
+                ...(params.format !== undefined ? { format: params.format } : {}),
+                ...(params.thoughtMode !== undefined ? { thoughtMode: params.thoughtMode } : {}),
+                ...(params.toolOutputMode !== undefined ? { toolOutputMode: params.toolOutputMode } : {}),
+                ...(params.toolPreviewChars !== undefined ? { toolPreviewChars: Number(params.toolPreviewChars) } : {}),
+                ...(params.thoughtPreviewChars !== undefined ? { thoughtPreviewChars: Number(params.thoughtPreviewChars) } : {}),
+            };
+            const compression = !params.cursor && params.format !== 'jsonl' ? await readCompressionExport(store, { conversationId: value.conversationId,
                 viewRevision: value.viewRevision, maxBytes: Math.max(1, Math.floor(maxBytes / 6)) }) : null;
-            const result = { ok: true, data: { ...data, compression,
-                markdown: [compression?.markdown, data.markdown].filter(Boolean).join('\n\n'),
-                partial: data.partial || compression?.partial === true }, eventCursor: snapshotCursor };
+            const buildExportResult = (candidatePage: HistoryPage, budgetClipped: boolean) => {
+                const keptIds = new Set(candidatePage.items.map(item => item.contentId));
+                const filteredTruncated = truncatedContentIds.filter(id => keptIds.has(id));
+                const data = renderHistoryExport(candidatePage, {
+                    ...exportOptionsBase,
+                    truncatedContentIds: filteredTruncated,
+                } as Parameters<typeof renderHistoryExport>[1]);
+                return {
+                    ok: true as const,
+                    data: {
+                        ...data,
+                        compression,
+                        markdown: [compression?.markdown, data.markdown].filter(Boolean).join('\n\n'),
+                        partial: data.partial || compression?.partial === true || budgetClipped || candidatePage.hasMore,
+                        hasMore: candidatePage.hasMore || budgetClipped,
+                    },
+                    eventCursor: snapshotCursor,
+                };
+            };
+            let result = buildExportResult(page, false);
+            if (observationBytes(result) > maxBytes && page.items.length > 1) {
+                let lo = 1;
+                let hi = page.items.length - 1;
+                let bestResult: ReturnType<typeof buildExportResult> | null = null;
+                while (lo <= hi) {
+                    const mid = Math.floor((lo + hi) / 2);
+                    // For lastRounds with forward display, items are ASC so newest items are at the end;
+                    // for regular forward OR backward (already DESC with newest at start), keep prefix [0..mid).
+                    const sliced = isForwardLastRounds ? page.items.slice(page.items.length - mid) : page.items.slice(0, mid);
+                    const boundarySeq = isForwardLastRounds ? sliced[0]?.seq : sliced[sliced.length - 1]?.seq;
+                    const nextCur = boundarySeq !== undefined
+                        ? (lastRoundsMeta
+                            ? encodeExportHistoryCursor({
+                                historyEpoch: page.historyEpoch,
+                                throughSeq: lastRoundsMeta.throughSeq,
+                                lastSeq: boundarySeq,
+                                cursorDirection: 'backward',
+                                startRound: null,
+                                endRound: null,
+                                exportMode: 'last_rounds',
+                                minSeq: lastRoundsMeta.minSeq,
+                                displayDirection: lastRoundsMeta.displayDirection,
+                            })
+                            : encodeExportHistoryCursor({
+                                historyEpoch: page.historyEpoch,
+                                throughSeq: page.appendSeq,
+                                lastSeq: boundarySeq,
+                                cursorDirection: direction,
+                                startRound: startRoundParam,
+                                endRound: endRoundParam,
+                            }))
+                        : page.nextCursor;
+                    const candidatePage: HistoryPage = {
+                        ...page,
+                        items: sliced,
+                        hasMore: true,
+                        nextCursor: nextCur,
+                    };
+                    const candidate = buildExportResult(candidatePage, true);
+                    if (observationBytes(candidate) <= maxBytes) {
+                        bestResult = candidate;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if (bestResult) result = bestResult;
+            }
             if (observationBytes(result) > maxBytes) throw new AgentFault('FRAME_TOO_LARGE', '可读历史页超过返回预算，请减少limit');
             return result;
         }

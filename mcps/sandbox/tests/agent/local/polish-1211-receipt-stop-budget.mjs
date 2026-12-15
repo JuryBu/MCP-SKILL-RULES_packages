@@ -514,7 +514,8 @@ test('runs.resume preserves frozen root budget maxOutputTokens after conversatio
                 options: { parameters: { maxOutputTokens: 24576 } },
             }, ownerClient));
 
-            // 3. runs.resume on the paused run MUST NOT hit E_BUDGET_CONFLICT and must preserve original frozen 4000
+            // 3. runs.resume on the paused run MUST NOT hit E_BUDGET_CONFLICT and must stay capped by the frozen root budget ceiling
+            //    (implicit metered root reserves 16384 via automaticRootOutputCeiling for compaction while first chat request stayed at 4000)
             must(await services.dispatch('runs.resume', {
                 ...owner,
                 runId: run1.runId,
@@ -526,11 +527,11 @@ test('runs.resume preserves frozen root budget maxOutputTokens after conversatio
                 r => r.state === 'succeeded' || r.state === 'failed');
             assert.equal(done1.state, 'succeeded', JSON.stringify(done1));
             assert.equal(sentBodies.length, 2);
-            assert.equal(sentBodies[1].max_tokens, 4000);
+            assert.equal(sentBodies[1].max_tokens, 16384);
 
-            // Verify frozen root budget stayed intact at 4000 and conflicting create_budget STILL fails E_BUDGET_CONFLICT
+            // Verify frozen root budget stayed intact at 16384 and conflicting create_budget(24576) STILL fails E_BUDGET_CONFLICT
             const frozenView = await services.accountingPort.read(run1.runId);
-            assert.equal(frozenView.budget.maxOutputTokens, 4000);
+            assert.equal(frozenView.budget.maxOutputTokens, 16384);
             await assert.rejects(
                 () => services.accountingPort.execute({
                     type: 'create_budget',

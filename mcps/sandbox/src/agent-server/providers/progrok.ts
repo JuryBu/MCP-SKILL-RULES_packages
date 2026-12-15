@@ -1,7 +1,7 @@
 import { AgentFault } from '../protocol.js';
 import type { JsonObject } from '../protocol.js';
 import { normalizeProgrokUsage } from '../accounting/usage.js';
-import { arrayObjects, assembleResponse, freezeOwned, gateDeclaredTools, objectValue, requireRoute, stringValue, verifySnapshot } from './assemble.js';
+import { arrayObjects, assembleResponse, freezeOwned, gateDeclaredTools, objectValue, requireRoute, stringValue, verifySnapshot, withRequestMetadata } from './assemble.js';
 import { CompatibleChatAdapter, normalizeChatResponse } from './compatible-chat.js';
 import { attemptTimeout, decodeResponse, endpointUrl } from './http.js';
 import { requestProviderResponse } from './streaming.js';
@@ -63,7 +63,7 @@ export class ProgrokAdapter implements ProviderAdapter {
         const raw = await callProgrokConversation(attempt, context, signal);
         const names = arrayObjects((JSON.parse(attempt.snapshot.body) as JsonObject).tools).map(tool => stringValue(objectValue(tool.function)?.name) ?? '');
         const normalized = assembleResponse(attempt.attemptId, raw, normalizeChatResponse);
-        return gateDeclaredTools(freezeOwned({ ...normalized, usage: normalizeProgrokUsage(raw.json.usage) }), names);
+        return withRequestMetadata(gateDeclaredTools(freezeOwned({ ...normalized, usage: normalizeProgrokUsage(raw.json?.usage) }), names), attempt.snapshot);
     }
 
     async discover(profile: ProviderProfile, cursor: string | null, context: SendContext, signal?: AbortSignal): Promise<DiscoveryPage> {
@@ -77,7 +77,7 @@ export class ProgrokAdapter implements ProviderAdapter {
                 maxResponseBytes: 4 * 1024 * 1024 }, signal),
         ]);
         if ([404, 405].includes(languageResponse.status)) return page;
-        const languageCatalog = decodeResponse(languageResponse).json;
+        const languageCatalog = decodeResponse(languageResponse).json ?? {};
         if (!Array.isArray(languageCatalog.models) || languageCatalog.models.some(model => !objectValue(model) || !stringValue(objectValue(model)?.id))
             || languageCatalog.has_more === true || stringValue(languageCatalog.next_cursor)) {
             throw new AgentFault('E_CATALOG_INCOMPLETE', 'Progrok语言模型目录缺少完整models数组');

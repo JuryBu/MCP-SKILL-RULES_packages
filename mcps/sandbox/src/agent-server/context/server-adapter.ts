@@ -33,6 +33,13 @@ import { factsOnlyCompressionResult, validateCompressionResult } from './compact
 import type { ContextPreparedMeasurement, ContextServerCompactInput, ContextServerCompactResult, ContextServerControlInput, ContextServerControlResult, ContextServerStatus, ContextServerStatusInput } from './server-controls.js';
 import { createContextMaintenanceCallbacks } from './maintenance-budget.js';
 import { createHistoricalToolResultResolver } from './history-tool-outcomes.js';
+import { automaticRootOutputCeiling, checkCompressionThinking, compressionDefaults } from './compression-defaults.js';
+import { resolveLayeredModelSelection } from './model-selection.js';
+import type { CompactionInterval } from './compaction-timing.js';
+import { ObservedInput } from './observed-input.js';
+import { replayIdentities, ReplayReadCache } from './replay-read.js';
+import type { CommittedInput } from './observed-input.js';
+import type { ContextExecutionViewOverrides } from './service.js';
 import type { ContextMaintenanceBudgetOptions } from './maintenance-budget.js';
 
 export type ContextProviderServices = ReturnType<typeof createProviderServices>;
@@ -103,7 +110,10 @@ export interface ContextServerAdapter {
     prepareView: ContextPrepareView;
     bind(context: ExecutorContext, plan: ExecutionPlan): Promise<ContextServerBinding>;
     postStep(context: ExecutorContext, plan: ExecutionPlan, input?: ContextExecutionViewInput): ReturnType<ContextService['postStep']>;
-    finishExecution(context: ExecutorContext): Promise<ContextExecutionCleanup>;
+    finishExecution(context: ExecutorContext, drainMode?: 'normal' | 'fail_fast_soft_drain'): Promise<ContextExecutionCleanup>;
+    takeCompactionIntervals(conversationId: string, runId: string, runEpoch: number): CompactionInterval[];
+    getCompactionProgress(conversationId: string): { candidateId: string; runId: string; runEpoch: number; reason: string;
+        state: string; startedAt: string; completedChunks: number; inFlight: boolean; stopNewChunks: boolean } | null;
     reconcileCleanup(input: { conversationId: string; runId: string }): Promise<boolean>;
     confirmUnknownCleanup(input: UnknownContextCleanupInput): Promise<boolean>;
     status(input: ContextServerStatusInput): Promise<ContextServerStatus>;
@@ -112,6 +122,7 @@ export interface ContextServerAdapter {
     restartCompaction(input: ContextServerControlInput): Promise<ContextServerControlResult>;
     recoverCompaction(input: ContextServerControlInput & { candidateId: string }): Promise<ContextServerControlResult>;
     readPreparedEstimate(input: { conversationId: string; view: NativeSendView; modelId: string }): ContextPreparedMeasurement | null;
+    recordCommittedInput(input: CommittedInput): void;
     releaseConversation(conversationId: string): boolean;
     cacheSnapshot(): { sourcePorts: number; sourceBytes: number; indexConversations: number; indexItems: number };
     compactionPort: StoreCompactionPort;
@@ -136,7 +147,8 @@ export const COMPRESSION_INSTRUCTIONS = [
     'Keep corrections, rejected proposals and superseded values distinguishable from the current decision. Preserve why a value changed. Do not present a plan, a test fixture result, an unverified claim or a failed action as a completed real result.',
     'A sourceRoundOutcome closes a stopped local round, not its unfinished user goal. Preserve its actual failure/cancellation and outstanding requirements; never infer that requested work was performed merely because the round terminated.',
     'Summarize tools by their relevant inputs, actual outputs, side effects and remaining uncertainty. Preserve the source item/block identifiers needed to retrieve exact details. Media bytes, native signatures and raw tool records remain in their original stores; retain their retrieval anchors without inventing their contents.',
-    'The skeleton is a compact factual index that retains essential current constraints, conclusions and source identifiers even when the full body is not sent. The title should identify the actual topic so the model can find it later.',
+    'The title and skeleton must each be accurate on their own. Name the observed status, never infer it from a requested URL, a test goal or a filename. Keep essential current constraints, conclusions and source identifiers in the skeleton.',
+    'Keep conditions and scope: partial reads leave unseen behavior unverified. Distinguish earlier evidence, current receipts and hypotheses. Preserve exact lists and omit derived counts unless confirmed by the source. A stale file value does not undo a later correction.',
     'The main model exclusively owns Task.md, Plan.md and all task completion states. Omit resolutions. Never create, edit or resolve a compression-owned task list, including when no entity files exist or simple QA needs no plan.',
     'Existing requirement records are read-only handoff material. The host preserves them until workspace files take over their display. taskPlanManaged controls that display only; it never changes task-state ownership. Preserve actual user constraints as facts with their retrieval anchors.',
     'Use references and priorGuidance only to understand the target delta and preserve continuity. Compress only targets; do not turn reference-only material into new facts. When folding summaries, preserve their still-active obligations, source anchors and relationships.',
@@ -145,10 +157,9 @@ export const COMPRESSION_INSTRUCTIONS = [
     'Do not replace concrete facts with generic statements such as details are stored elsewhere. Put the facts needed for the next task step in body and skeleton, then retain anchors for the remaining detail.',
 ].join('\n');
 
-function digestShape(request: CompressionRequest): string {
+function digestShape(payload: { semanticTail?: { continuesPreviousRequired?: boolean } | null } | null): string {
     const fields = '"body":"...","skeleton":"...","title":"..."';
-    if (request.reason === 'fold') return `Fold these summaries. Return only {${fields}} with their facts and retrieval anchors.`;
-    const payload = JSON.parse(request.chunk.body) as { semanticTail?: { continuesPreviousRequired?: boolean } | null };
+    if (!payload) return `Fold these summaries. Return only {${fields}} with their facts and retrieval anchors.`;
     if (!payload.semanticTail) return `Return {${fields},"unresolved":[]} for the targets.`;
     const combined = `{"continuesPrevious":true,${fields},"unresolved":[]}`;
     const choice = payload.semanticTail.continuesPreviousRequired
@@ -158,11 +169,15 @@ function digestShape(request: CompressionRequest): string {
 }
 
 export function compressionRequestView(protocol: NativeSendView['protocol'], request: CompressionRequest): NativeSendView {
-    const requiredOutput = digestShape(request);
-    const size = request.chunk.digestByteLimit;
-    const target = size ? Math.max(1, Math.min(2400, Math.floor(size / 6))) : 2400;
+    const payload = request.reason === 'fold' ? null : JSON.parse(request.chunk.body);
+    const requiredOutput = digestShape(payload);
+    const size = request.chunk.digestByteLimit ?? payload?.digestBudget?.maxUtf8Bytes;
+    const target = typeof size === 'number' && Number.isSafeInteger(size) && size > 0
+        ? Math.max(1, Math.min(2400, Math.floor(size / 6))) : 2400;
     const instructions = [
         COMPRESSION_INSTRUCTIONS,
+        'Bind each restriction to the specific source turn that stated it. Never infer a prohibition from the absence of an action. Separate the current decision from earlier values.',
+        ...(payload?.sealedPredecessor ? ['The preceding segment is already stored verbatim. Use sealedPredecessor only for orientation. Summarize the current targets independently, including any corrections. Do not repeat or rewrite the prior segment.'] : []),
         `Rewrite, do not append. Aim for at most ${target} characters across all fields, with a short skeleton. Replace repeated details with the latest facts and source anchors.`,
         'Use plain prose inside strings. Describe command results by key values and exit codes instead of copying logs, JSON objects or source code. Escape double quotes, backslashes and line breaks in JSON strings.',
         `Required output for THIS request (overrides generic field lists in the input): ${requiredOutput}`,
@@ -278,7 +293,7 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
         return record;
     }
 
-    async generate(request: CompressionRequest, signal: AbortSignal): Promise<CompressionResult> {
+    async generate(request: CompressionRequest, signal: AbortSignal, stopNewRequests?: AbortSignal): Promise<CompressionResult> {
         checkAbort(signal);
         if (await this.link(request)) {
             const known = await this.lookup(request);
@@ -288,7 +303,7 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
         const abort = new AbortController();
         const onAbort = () => abort.abort(signal.reason);
         signal.addEventListener('abort', onAbort, { once: true });
-        const completion = this.dispatch(request, abort.signal).finally(() => {
+        const completion = this.dispatch(request, abort.signal, stopNewRequests).finally(() => {
             signal.removeEventListener('abort', onAbort);
             this.active.delete(request.attemptId);
         });
@@ -296,7 +311,8 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
         return completion;
     }
 
-    private async dispatch(request: CompressionRequest, signal: AbortSignal): Promise<CompressionResult> {
+    private async dispatch(request: CompressionRequest, signal: AbortSignal, stopNewRequests?: AbortSignal): Promise<CompressionResult> {
+        checkAbort(stopNewRequests);
         const selection = request.model;
         const profileId = selection.profileId ?? selection.provider;
         const profile = await this.options.provider.profiles.get(profileId);
@@ -329,6 +345,7 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
             throw new ContextFault('SOURCE_GAP', '压缩分块实际字节与冻结指纹不同');
         }
         const view = compressionRequestView(profile.protocol, request);
+        checkCompressionThinking(selection.parameters, request.maxOutputTokens);
         const versions = { conversationId: request.execution.conversationId, runId: request.execution.runId, runEpoch: request.execution.runEpoch,
                 roundId: request.execution.roundId, stepId: request.stepId, actionId: request.actionId,
                 historyEpoch: request.snapshot.historyEpoch, appendSeq: request.snapshot.snapshotAppendSeq,
@@ -350,6 +367,7 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
             || compatibility && prepared.snapshot.priceVersion !== compatibility.value.priceVersion) {
             throw new ContextFault('MODEL_STALE', '压缩模型能力目录或配置在发送前已改变');
         }
+        checkAbort(stopNewRequests);
         const contentId = randomUUID();
         let link = nextContextRecord<DispatchLink>(dispatchKey(request), undefined, { kind: 'context_dispatch', requestHash: requestIdentity(request),
             contentId, attemptId: request.attemptId, providerAttemptId: request.attemptId, state: 'prepared' });
@@ -360,8 +378,9 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
             const state = await new ContextTransactions(this.options.store).readState(request.execution.conversationId);
             const candidate = await this.options.store.getRecord<ContextCandidateData>(contextCandidateKey(request.execution.conversationId, request.snapshot.candidateId));
             assertContextDispatchFence(state.value, candidate?.value, prepared.snapshot);
+            checkAbort(stopNewRequests);
             const response = await this.options.dispatcher.execute(prepared.adapter, prepared.snapshot, request.execution.rootBudgetId,
-                prepared.upperBound, { signal, attemptId: request.attemptId });
+                prepared.upperBound, { signal, attemptId: request.attemptId, stopNewRequests });
             const persisted = await this.options.journal.readAttempt(response.attemptId);
             if (!persisted || persisted.state !== 'committed' || !persisted.response || persisted.attempt.rootBudgetId !== request.execution.rootBudgetId
                 || persisted.attempt.snapshot.actionId !== request.actionId || persisted.attempt.snapshot.bodyHash !== prepared.snapshot.bodyHash) {
@@ -528,8 +547,9 @@ function selectionFromOptions(value: unknown): CompressionSelection | null {
 export function interactiveChunkPolicy(policy: Partial<ContextPolicy>, window: number, metered: boolean): Partial<ContextPolicy> {
     if (!metered || policy.chunkInputTokens !== undefined) return policy;
     const available = Math.min(window, policy.localContextWindowTokens ?? window);
-    if (!Number.isSafeInteger(available) || available < 256_000) return policy;
-    return { ...policy, chunkInputTokens: Math.min(96_000, Math.floor(available / 8)) };
+    if (!Number.isSafeInteger(available) || !Number.isSafeInteger(window)) return policy;
+    const chunkInputTokens = Math.floor(Math.min(96_000, window / 8, available / 4) / 1000) * 1000;
+    return chunkInputTokens > 16_000 ? { ...policy, chunkInputTokens } : policy;
 }
 
 export function createContextServerAdapter(options: ContextServerAdapterOptions): ContextServerAdapter {
@@ -620,6 +640,14 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
     const sourcePorts = new Map<string, ContextSourcePort>();
     const projectionCache = new ArtifactProjectionCache(options.maxSourceCacheBytes);
     const measurements = new Map<string, ContextPreparedMeasurement>();
+    const observed = new ObservedInput(maximumConversations);
+    const projection = (context: ExecutorContext, plan: ExecutionPlan) => {
+        const route = hashContext([plan.profile.profileId, plan.profile.revision ?? null, plan.profile.credentialGeneration ?? null, plan.modelId,
+            plan.adapter.protocol, plan.adapter.version ?? null, plan.parameters ?? null]);
+        const calibrateBackground: NonNullable<ContextExecutionViewOverrides['calibrateBackground']> = (history, view, estimate) =>
+            observed.calibrate(context.snapshot.conversationId, { ...history, route }, view, estimate);
+        return { projectionRoute: route, calibrateBackground };
+    };
     const rememberMeasurement = (conversationId: string, measurement: ContextPreparedMeasurement) => {
         measurements.delete(conversationId);
         measurements.set(conversationId, measurement);
@@ -666,6 +694,7 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             const root = await options.provider.ledger.read(input.execution.rootBudgetId);
             if (root.budget.mode !== 'metered' && (!root.budget.quotaLimitId || !root.quotaLimit)) throw new ContextFault('CONFIG_INVALID', '维护压缩根任务需要全局费用上限');
             const maxOutputTokens = Math.min(selected.model.maxOutputTokens, root.budget.maxOutputTokens);
+            checkCompressionThinking(selected.model.parameters, maxOutputTokens);
             const model = { ...selected.model, maxOutputTokens, parameters: { ...selected.model.parameters, maxOutputTokens } };
             const config = freezeCompressionConfig({ currentModel: model,
                 ...(selected.modelSource === 'global' ? { globalModel: model } : selected.modelSource === 'conversation' ? { conversationModel: model } : {}),
@@ -676,7 +705,9 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         finishRun: input => maintenanceOwner.finishRun(input),
     } : undefined;
     const toolDeliveries = createToolDeliveryStore(options.store);
-    const service = new ContextService({ preserveToolResult: toolDeliveries.preserve, readToolDelivery: toolDeliveries.read,
+    const replayCache = new ReplayReadCache(options.store);
+    const service = new ContextService({ preserveToolResult: toolDeliveries.preserve,
+        readToolDelivery: identity => replayCache.delivery(identity, toolDeliveries.read),
         compaction: { port: compactionPort, sources, model: compressionModel, maintenance, now,
         runBackground: operation => controlWrites.exit(operation),
         maxCachedConversations: maximumConversations }, policy: options.policy, readVersionState: async conversationId => {
@@ -705,11 +736,10 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         const { entry } = await options.provider.models.get(profileId, selected.modelId, selected.routeId ?? null);
         const contextWindow = windowFor(entry, profile, '压缩模型');
         const effectiveWindow = localWindowCap !== undefined ? Math.min(contextWindow, localWindowCap) : contextWindow;
-        const compressionCap = Math.max(1, Math.floor(effectiveWindow / 2));
-        const maxOutputTokens = resolveRuntimeOutputBudget(entry, profile, Math.min(selected.maxOutputTokens ?? rootMaximum, rootMaximum, compressionCap), now());
-        const parameters: JsonObject = { ...(profileId === plan.profile.profileId && selected.modelId === plan.modelId ? plan.parameters : {}),
-            ...selected.parameters, maxOutputTokens };
-        if (Array.isArray(parameters.responseModalities)) parameters.responseModalities = ['TEXT'];
+        const { parameters, maxOutputTokens } = compressionDefaults(entry, profile, {
+            inherited: profileId === plan.profile.profileId && selected.modelId === plan.modelId ? plan.parameters : {},
+            explicit: selected.parameters, selectedMax: selected.maxOutputTokens, rootMaximum, window: effectiveWindow, now: now(),
+        });
         const adapter = options.provider.adapterFor(profile.protocol);
         return { profileId, provider: profileId, endpoint: adapter.endpoint(profile, selected.modelId), model: selected.modelId,
             protocol: profile.protocol, adapterVersion: adapter.version, capabilityVersion: hashContext(entry), profileRevision: profile.revision,
@@ -763,6 +793,7 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         await compactionPort.bindExecution(execution, config);
         const { entry } = await options.provider.models.get(plan.profile.profileId, plan.modelId);
         const limits = computeConversationContextLimits(windowFor(entry, plan.profile, '主模型'), plan.maxOutputTokens, config.policy);
+        if (allocation) limits.delegatedWindowCap = Number(allocation.maxContextTokens);
         const capture = await compactionPort.inspect(context.snapshot.conversationId);
         return { config, execution, limits, stepSeq: capture.stepSeq };
     };
@@ -772,20 +803,15 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             const taskPlan = await options.readTaskPlan?.(context, plan);
             return [existing, taskPlan ? renderTaskPlanSnapshot(taskPlan) : ''].filter(Boolean).join('\n\n');
     };
-    const historyIdentity = () => async (item: import('../storage/port.js').HistoryItem, response: NormalizedResponse) => {
-        const original = await options.journal.readAttempt(response.attemptId);
-        if (!original) return { modelId: null };
-        if (original.attempt.attemptId !== response.attemptId || item.attemptId && item.attemptId !== response.attemptId) {
-            throw new ContextFault('SOURCE_GAP', '历史原请求与响应或历史条目attempt不同', { itemId: item.itemId, attemptId: response.attemptId });
-        }
-        return { modelId: original.attempt.snapshot.modelId, endpoint: original.attempt.snapshot.endpoint };
-    };
+    const historyIdentity = (conversationId: string) => replayIdentities(options.store, conversationId,
+        attemptId => options.journal.readAttempt(attemptId));
     const prepareView = service.createPrepareView(async (context, plan, input) => {
         const binding = await bind(context, plan);
         const overrides = await options.resolveView?.(context, plan, input) ?? {};
-        return { ...overrides, dynamicContext: taskPlanDynamicContext(overrides, context, plan), readTailReuse: 'consume', policy: binding.config.policy,
+        return { ...overrides, ...projection(context, plan), dynamicContext: taskPlanDynamicContext(overrides, context, plan), readTailReuse: 'consume', policy: binding.config.policy,
             targetEndpoint: overrides.targetEndpoint ?? plan.adapter.endpoint(plan.profile, plan.modelId),
-            resolveHistoryIdentity: overrides.resolveHistoryIdentity ?? historyIdentity(),
+            resolveHistoryIdentity: overrides.resolveHistoryIdentity ?? historyIdentity(context.snapshot.conversationId),
+            replayCache: overrides.readItem ? undefined : replayCache,
             resolveHistoricalToolResults: overrides.resolveHistoricalToolResults ?? createHistoricalToolResultResolver(options.store),
             readItem: overrides.readItem ?? ((item, bounds) => item.value !== undefined ? Promise.resolve(item.value) : readHistoryArtifact(options.store,
                 { conversationId: context.snapshot.conversationId, item, maxReadBytes: bounds.maxReadBytes, signal: bounds.signal,
@@ -796,6 +822,9 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         if (details.configFingerprint && built.estimate.confidence !== 'unknown') rememberMeasurement(conversationId,
             { ...built.history, configFingerprint: details.configFingerprint, viewHash: hashContext(built.view), modelId: details.modelId,
                 inputTokens: totalContextTokens(built.estimate), confidence: built.estimate.confidence, basis: details.estimateBasis,
+                ...(details.projectionRoute ? { route: details.projectionRoute } : {}), textOnly: built.estimate.media === 0,
+                ...(built.estimate.backgroundInputTokens === undefined ? {} : { backgroundInputTokens: built.estimate.backgroundInputTokens }),
+                inputUpperBoundReliable: built.estimate.inputUpperBoundReliable ?? built.estimate.confidence !== 'estimated',
                 ...(built.estimate.tokenCountEvidence ? { tokenCountEvidence: built.estimate.tokenCountEvidence } : {}) });
         else measurements.delete(conversationId);
     });
@@ -804,9 +833,10 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         const binding = await bind(context, plan);
         const overrides = await options.resolveView?.(context, plan, input) ?? {};
         try {
-            const viewInput = { ...overrides, dynamicContext: taskPlanDynamicContext(overrides, context, plan), readTailReuse: 'offer' as const, conversationId: context.snapshot.conversationId, context, adapter: plan.adapter,
+            const viewInput = { ...overrides, ...projection(context, plan), dynamicContext: taskPlanDynamicContext(overrides, context, plan), readTailReuse: 'offer' as const, conversationId: context.snapshot.conversationId, context, adapter: plan.adapter,
                 targetEndpoint: overrides.targetEndpoint ?? plan.adapter.endpoint(plan.profile, plan.modelId),
-                resolveHistoryIdentity: overrides.resolveHistoryIdentity ?? historyIdentity(),
+                resolveHistoryIdentity: overrides.resolveHistoryIdentity ?? historyIdentity(context.snapshot.conversationId),
+                replayCache: overrides.readItem ? undefined : replayCache,
                 resolveHistoricalToolResults: overrides.resolveHistoricalToolResults ?? createHistoricalToolResultResolver(options.store),
                 readItem: overrides.readItem ?? ((item, bounds) => item.value !== undefined ? Promise.resolve(item.value) : readHistoryArtifact(options.store,
                     { conversationId: context.snapshot.conversationId, item, maxReadBytes: bounds.maxReadBytes, signal: bounds.signal,
@@ -817,6 +847,8 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             if (built.estimate.confidence !== 'unknown') rememberMeasurement(context.snapshot.conversationId,
                 { ...built.history, configFingerprint: binding.config.configFingerprint, viewHash: hashContext(built.view), modelId: plan.modelId,
                     inputTokens: totalContextTokens(built.estimate), confidence: built.estimate.confidence,
+                    ...(built.estimate.backgroundInputTokens === undefined ? {} : { backgroundInputTokens: built.estimate.backgroundInputTokens }),
+                    inputUpperBoundReliable: built.estimate.inputUpperBoundReliable ?? built.estimate.confidence !== 'estimated',
                     basis: built.estimate.tokenCountEvidence ? 'provider_native_count_tokens' : overrides.estimateView ? 'injected_estimator' : 'native_view_utf8_upper_bound',
                     ...(built.estimate.tokenCountEvidence ? { tokenCountEvidence: built.estimate.tokenCountEvidence } : {}) });
             else measurements.delete(context.snapshot.conversationId);
@@ -828,8 +860,15 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         }
     };
 
-    const finishExecution = async (context: ExecutorContext): Promise<ContextExecutionCleanup> => {
+    const finishExecution = async (context: ExecutorContext, drainMode: 'normal' | 'fail_fast_soft_drain' = 'normal'): Promise<ContextExecutionCleanup> => {
         try {
+            if (drainMode === 'fail_fast_soft_drain') {
+                const { conversationId, runId, runEpoch } = context.snapshot;
+                const lease = await compactionPort.readExecutionForCleanup(conversationId);
+                if (!lease || lease.runId !== runId || lease.runEpoch !== runEpoch) return { state: 'not_needed', candidateId: null };
+                return await service.compactor!.finishExecution(conversationId, lease, 0,
+                    { publishReady: false, signal: context.signal, drainMode });
+            }
             const capture = await compactionPort.inspect(context.snapshot.conversationId);
             const execution = capture.execution ?? await compactionPort.readExecutionForCleanup(context.snapshot.conversationId);
             if (!execution || execution.runId !== context.snapshot.runId || execution.runEpoch !== context.snapshot.runEpoch) {
@@ -838,12 +877,13 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             const conversation = await options.store.getRecord({ conversationId: context.snapshot.conversationId,
                 kind: 'conversation', id: context.snapshot.conversationId });
             return await service.compactor!.finishExecution(context.snapshot.conversationId, execution, capture.stepSeq,
-                { publishReady: !context.signal.aborted && conversation?.value.state === 'open', signal: context.signal });
+                { publishReady: !context.signal.aborted && conversation?.value.state === 'open', signal: context.signal, drainMode });
         }
         finally {
             service.releaseReadTail(context.snapshot.conversationId);
             sourcePorts.delete(context.snapshot.conversationId);
             projectionCache.releaseConversation(context.snapshot.conversationId);
+            replayCache.releaseConversation(context.snapshot.conversationId);
         }
     };
 
@@ -853,7 +893,9 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         service.releaseReadTail(conversationId);
         sourcePorts.delete(conversationId);
         projectionCache.releaseConversation(conversationId);
+        replayCache.releaseConversation(conversationId);
         measurements.delete(conversationId);
+        observed.release(conversationId);
         return true;
     };
     const cacheSnapshot = () => ({ sourcePorts: sourcePorts.size, sourceBytes: projectionCache.snapshot().bytes,
@@ -950,7 +992,8 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             return service.createCompactionEstimator({ ...overrides, conversationId: candidate.conversationId, context,
                 adapter: plan.adapter, modelId: plan.modelId, parameters: plan.parameters, policy: candidate.snapshot.config.policy,
                 dynamicContext: taskPlanDynamicContext(overrides, context, plan), targetEndpoint: overrides.targetEndpoint ?? plan.adapter.endpoint(plan.profile, plan.modelId),
-                resolveHistoryIdentity: overrides.resolveHistoryIdentity ?? historyIdentity(),
+                resolveHistoryIdentity: overrides.resolveHistoryIdentity ?? historyIdentity(candidate.conversationId),
+                replayCache: overrides.readItem ? undefined : replayCache,
                 resolveHistoricalToolResults: overrides.resolveHistoricalToolResults ?? createHistoricalToolResultResolver(options.store),
                 readItem: overrides.readItem ?? ((item, bounds) => item.value !== undefined ? Promise.resolve(item.value) : readHistoryArtifact(options.store,
                     { conversationId: candidate.conversationId, item, maxReadBytes: bounds.maxReadBytes, signal: bounds.signal, mediaExpansion: item.kind === 'model_step' })),
@@ -965,7 +1008,10 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             if (!conversation) throw new ContextFault('HISTORY_STALE', '上下文状态所属会话不存在');
             const capture = await compactionPort.inspect(conversationId);
             const run = capture.execution ? await options.store.getRecord(contextRunKey(conversationId, capture.execution.runId)) : undefined;
-            const selectedOptions = { ...(conversation.value.options as Record<string, unknown> | undefined), ...(run?.value.options as Record<string, unknown> | undefined) };
+            const conversationOptions = conversation.value.options as JsonObject | undefined;
+            const runOptions = run?.value.options as JsonObject | undefined;
+            const selectedOptions: Record<string, unknown> = { ...conversationOptions, ...runOptions,
+                ...resolveLayeredModelSelection(runOptions, conversationOptions) };
             if (typeof selectedOptions.profileId !== 'string') return null;
             const profile = await options.provider.profiles.get(selectedOptions.profileId) as ProviderProfile | undefined;
             if (!profile) throw new ContextFault('MODEL_STALE', '当前会话API配置不可用');
@@ -975,11 +1021,15 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             if (entry.contextWindow.value === null) throw new ContextFault('CONFIG_INVALID', '当前模型需要可核实的窗口');
             const parameters = selectedOptions.parameters && typeof selectedOptions.parameters === 'object' ? selectedOptions.parameters as JsonObject : {};
             const root = capture.execution ? await options.provider.ledger.read(contextRootBudgetId(run!)) : null;
-            const requestedMaximum = root?.budget.maxOutputTokens ?? budget?.maxOutputTokens ?? parameters.maxOutputTokens
+            const interactive = root ? root.budget.mode === 'metered' : !budget || budget.costMode === 'metered';
+            const runBudget = run?.value.budget as JsonObject | undefined;
+            const requestedMaximum = runBudget?.maxOutputTokens ?? budget?.maxOutputTokens ?? parameters.maxOutputTokens
                 ?? profile.parameterDefaults.maxOutputTokens
-                ?? defaultOutputBudget(entry, !budget || budget.costMode === 'metered', selectedOptions.contextPolicy);
+                ?? defaultOutputBudget(entry, interactive, selectedOptions.contextPolicy);
             if (!Number.isSafeInteger(requestedMaximum) || Number(requestedMaximum) < 1) throw new ContextFault('CONFIG_INVALID', '手动压缩最大输出须为正安全整数');
-            const maximum = Number(requestedMaximum);
+            const maximum = Math.min(Number(requestedMaximum), root?.budget.maxOutputTokens ?? Infinity);
+            const compressionCeiling = root?.budget.maxOutputTokens
+                ?? automaticRootOutputCeiling(maximum, interactive && budget?.maxOutputTokens === undefined);
             const current = { profile, modelId, parameters };
             const local = selectionFromOptions(selectedOptions.compressionModelSelection ?? selectedOptions.compressionModel);
             const frozen = capture.execution ? await compactionPort.readConfig(conversationId) : null;
@@ -988,7 +1038,7 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             const localWindowCap = typeof policy.localContextWindowTokens === 'number'
                 && Number.isSafeInteger(policy.localContextWindowTokens) && policy.localContextWindowTokens > 0
                 ? policy.localContextWindowTokens : undefined;
-            const selectedModel = frozen ? null : await makeSelection(current, local ?? globalSelection ?? { profileId: profile.profileId, modelId }, maximum, localWindowCap);
+            const selectedModel = frozen ? null : await makeSelection(current, local ?? globalSelection ?? { profileId: profile.profileId, modelId }, compressionCeiling, localWindowCap);
             const config = frozen ?? freezeCompressionConfig({ currentModel: selectedModel!,
                 ...(local ? { conversationModel: selectedModel! } : globalSelection ? { globalModel: selectedModel! } : {}),
                 policy: interactiveChunkPolicy(policy, selectedModel!.contextWindow, !budget || budget.costMode === 'metered'),
@@ -1003,5 +1053,8 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
     };
 
     return { service, prepareView, postStep, bind, finishExecution, reconcileCleanup, confirmUnknownCleanup, releaseConversation, cacheSnapshot, readPreparedEstimate, compactionPort, compressionModel,
+        getCompactionProgress: conversationId => service.compactor!.getCompactionProgress(conversationId),
+        takeCompactionIntervals: (conversationId, runId, runEpoch) => service.compactor!.takeCompactionIntervals(conversationId, runId, runEpoch),
+        recordCommittedInput: input => observed.record(input, measurements.get(input.conversationId)),
         preserveToolResult: toolDeliveries.preserve, ...controls };
 }

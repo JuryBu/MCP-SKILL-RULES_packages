@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { AgentFault, canonicalJson } from './protocol.js';
 import type { JsonObject, JsonValue } from './protocol.js';
 import type { AgentExecutor, ApprovalToolIdentity, ExecutorContext, ExecutorOutcome } from './runtime.js';
@@ -18,6 +19,10 @@ import { appendNativeHistoryView } from './context/native-view-build.js';
 import { scopedToolActionId } from './tool-action-identity.js';
 import { createExecutionProgress } from './execution-progress.js';
 import { MAX_PARALLEL_TOOL_READS, settleIndependentReads } from './tools/parallel.js';
+import { RunMetricsCollector } from './run-metrics.js';
+import type { RunCompactionProgress } from './run-metrics.js';
+import { buildFormatCorrectionFeedback, isRepairableModelFormatMistake, isReplayableModelResponse } from './replay-guard.js';
+import { hotProviderResponse } from './storage/raw-projection.js';
 
 export interface ExecutionPlan {
     profile: ProviderProfile;
@@ -56,9 +61,23 @@ export interface ExecutionServices {
         stepId: string; actionId: string; attemptId: string; toolContext: TrustedToolContext;
     }): Promise<ToolResult>;
     renderToolResults?(context: ExecutorContext, plan: ExecutionPlan, view: NativeSendView, results: ToolResult[]): Promise<ToolResult[]>;
-    prepareView?(context: ExecutorContext, plan: ExecutionPlan, input: { tools: FunctionTool[] }): Promise<PreparedExecutionView>;
+    prepareView?(context: ExecutorContext, plan: ExecutionPlan, input: { tools: FunctionTool[]; transientUserFeedback?: string }): Promise<PreparedExecutionView>;
     postStep?(context: ExecutorContext, plan: ExecutionPlan, input: { tools: FunctionTool[] }): Promise<unknown>;
-    release(context: ExecutorContext): Promise<'released' | 'not_needed' | 'unconfirmed'>;
+    recordCommittedInput?(input: {
+        conversationId: string;
+        modelId: string;
+        attemptId: string;
+        bodyHash: string;
+        view: NativeSendView;
+        usage: NormalizedResponse['usage'];
+    }): void;
+    readCompactionProgress?(conversationId: string): RunCompactionProgress | null;
+    takeCompactionIntervals?(conversationId: string, runId: string, runEpoch: number): Array<{ candidateId: string; startedAt: string; endedAt: string }>;
+    release(
+        context: ExecutorContext,
+        drainMode?: 'normal' | 'fail_fast_soft_drain',
+        onCompactionDrainInterval?: (startMonoMs: number, endMonoMs: number) => void,
+    ): Promise<'released' | 'not_needed' | 'unconfirmed'>;
 }
 
 async function transformToolResult(services: ExecutionServices, context: ExecutorContext, plan: ExecutionPlan, result: ToolResult,
@@ -237,7 +256,7 @@ function continuationState(context: ExecutorContext): ProviderApprovalContinuati
     if (!value || value.schemaVersion !== 1 || value.kind !== 'provider_tool_approval'
         || value.stepId !== continuation.interaction.stepId || value.modelContentId !== continuation.interaction.modelContentId
         || value.protocol !== continuation.protocol || value.view?.protocol !== continuation.protocol
-        || canonicalJson(value.response) !== canonicalJson(continuation.response)
+        || canonicalJson(hotProviderResponse(value.response)) !== canonicalJson(hotProviderResponse(continuation.response))
         || !Number.isSafeInteger(value.modelCallsUsed) || value.modelCallsUsed < 1
         || !Array.isArray(value.results) || !Array.isArray(value.toolOperationIds) || !value.toolSchemaHashes
         || !Number.isSafeInteger(value.nextToolCallIndex) || value.nextToolCallIndex < 0
@@ -274,6 +293,47 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
         let confirmedAttemptId: string | undefined;
         const published: JsonValue[] = [];
         const confirmedToolEffects: ConfirmedToolEffect[] = [];
+        const existingMetrics = (context.snapshot as unknown as { metrics?: import('./run-metrics.js').RunProcessMetrics | null }).metrics ?? null;
+        const metrics = new RunMetricsCollector(
+            { runId: context.snapshot.runId, runEpoch: context.snapshot.runEpoch },
+            { initialMetrics: existingMetrics },
+        );
+        const sampleCompaction = (): RunCompactionProgress | null => {
+            try {
+                const completed = services.takeCompactionIntervals?.(
+                    context.snapshot.conversationId,
+                    context.snapshot.runId,
+                    context.snapshot.runEpoch,
+                );
+                if (Array.isArray(completed)) {
+                    for (const interval of completed) metrics.recordCompletedCompactionInterval(interval);
+                }
+            } catch { /* non-fatal metrics sampling */ }
+            try {
+                const progress = services.readCompactionProgress?.(context.snapshot.conversationId) ?? null;
+                metrics.observeCompaction(progress);
+                return progress;
+            } catch {
+                return null;
+            }
+        };
+        const releaseWithMetrics = async (drainMode: 'normal' | 'fail_fast_soft_drain' = 'normal'): Promise<'released' | 'not_needed' | 'unconfirmed'> => {
+            const before = sampleCompaction();
+            const hadOwnCompaction = Boolean(before && before.runId === context.snapshot.runId && before.runEpoch === context.snapshot.runEpoch);
+            let measuredCompactionInterval = false;
+            const drainStart = performance.now();
+            const state = await services.release(context, drainMode, (cStart, cEnd) => {
+                measuredCompactionInterval = true;
+                if (hadOwnCompaction) metrics.recordCompactionDrainInterval(cStart, cEnd);
+            });
+            const drainEnd = performance.now();
+            sampleCompaction();
+            // Fallback for minimal mock services.release() that do not invoke the callback
+            if (hadOwnCompaction && !measuredCompactionInterval && services.release.length < 3) {
+                metrics.recordCompactionDrainInterval(drainStart, drainEnd);
+            }
+            return state;
+        };
         const rememberEffect = (result: ToolResult, stepId: string, attemptId: string, actionId: string): void => {
             const reply = objectValue(result.result);
             const data = objectValue(reply?.data);
@@ -361,6 +421,7 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                 originalTurnOpen = false;
                 return { status: 'paused', stopReason: 'LOCAL_POLICY_REVIEW_REQUIRED',
                     effectState: error.mayHaveStarted === true ? 'unknown' : 'confirmed', cleanupState,
+                    metrics: metrics.snapshot(),
                     result: { source: 'local', localPolicyViolation: true, automaticRetry: false,
                         reason: typeof error.message === 'string' ? error.message : '本机策略禁止该动作，请交主调用方核对',
                         action: { toolName: refused.name, callId: refused.callId, actionId, stepId: state.stepId, attemptId: state.response.attemptId },
@@ -372,22 +433,26 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                 if ((context.conversationOptions.discussionOnly === true || context.conversationOptions.toolsEnabled === false)
                     && state.response.toolCalls.length) return { status: 'paused',
                     stopReason: context.conversationOptions.discussionOnly === true ? 'E_COUNCIL_TOOL_PENDING' : 'TOOLS_DISABLED',
-                    effectState: 'confirmed', cleanupState: await services.release(context),
+                    effectState: 'confirmed', cleanupState: await releaseWithMetrics('normal'),
+                    metrics: metrics.snapshot(),
                     result: { attemptId: state.response.attemptId, artifacts: [...published] } };
                 originalTurnOpen = true;
                 currentActionId = state.modelActionId;
                 confirmedAttemptId = state.response.attemptId;
                 acceptance = 'accepted';
-                await context.checkpoint('executing_tools', { stepId: state.stepId, actionId: state.modelActionId, attemptId: state.response.attemptId });
+                sampleCompaction();
+                await context.checkpoint('executing_tools', { stepId: state.stepId, actionId: state.modelActionId, attemptId: state.response.attemptId,
+                    runMetrics: metrics.compactSummary() });
                 if (resumed) {
                     const call = state.response.toolCalls[state.nextToolCallIndex];
                     activeToolContext = await bindTool(state, call);
                     currentActionId = activeToolContext.actionId;
                     let originalResult: ToolResult;
+                    const resumedToolStart = performance.now();
                     try {
                         const completion = await services.tools.resumePending(state.pendingToolId, activeToolContext);
                         if (!completion.ready || !completion.toolResult) return { status: 'outcome_unknown', stopReason: 'APPROVED_ACTION_RESULT_UNCONFIRMED',
-                            effectState: 'unknown', cleanupState: await suspend() };
+                            effectState: 'unknown', cleanupState: await suspend(), metrics: metrics.snapshot() };
                         if (completion.origin.callId !== call.callId || completion.origin.stepId !== state.stepId
                             || completion.origin.actionId !== activeToolContext.actionId || completion.origin.attemptId !== state.response.attemptId
                             || completion.operationId !== state.toolOperationIds[state.nextToolCallIndex]) {
@@ -398,6 +463,9 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                         originalResult = { callId: call.callId, name: call.name, isError: true,
                             result: jsonCopy(localPolicyFailure(error, activeToolContext)) as unknown as JsonValue };
                     }
+                    const resumedToolEnd = performance.now();
+                    metrics.recordToolExecution(resumedToolEnd - resumedToolStart, 1, resumedToolStart, resumedToolEnd);
+                    sampleCompaction();
                     const resumedResult = localPolicyError(originalResult) ? originalResult : await transformToolResult(services, context, plan, originalResult, {
                         stepId: state.stepId, actionId: activeToolContext.actionId, attemptId: state.response.attemptId, toolContext: activeToolContext,
                     });
@@ -422,6 +490,7 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                     }
                     activeToolContext = batch[0].trusted;
                     currentActionId = activeToolContext.actionId;
+                    const batchToolStart = performance.now();
                     const completed = await settleIndependentReads(batch.map(({ call, trusted }) => async () => {
                         const internal = DELEGATION_FUNCTION_SCHEMAS.some(schema => schema.name === call.name || `local.${schema.name}` === call.name);
                         const allowedInternal = canUseInternalDelegation(context) && state.view.tools?.some(schema => schema.name === call.name);
@@ -432,6 +501,9 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                                 : await services.tools.execute(call.name, call.arguments, trusted);
                         } catch (error) { return localPolicyFailure(error, trusted); }
                     }));
+                    const batchToolEnd = performance.now();
+                    metrics.recordToolExecution(batchToolEnd - batchToolStart, batch.length, batchToolStart, batchToolEnd);
+                    sampleCompaction();
                     let refused: { result: ToolResult; index: number } | undefined;
                     let unknown: ToolExecutionResult['error'];
                     for (let position = 0; position < batch.length; position++) {
@@ -451,6 +523,7 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                                 stepId: state.stepId, callId: call.callId, toolContext: jsonCopy(identity) as ApprovalToolIdentity,
                                 state: jsonCopy(state) as unknown as JsonValue });
                             return { status: 'paused', stopReason: 'APPROVAL_REQUIRED', effectState: 'confirmed', cleanupState: await suspend(),
+                                metrics: metrics.snapshot(),
                                 result: { interactionId: interaction.interactionId, pendingToolId: state.pendingToolId,
                                     pendingApprovals: [jsonCopy(result.approval) as unknown as JsonValue] } };
                         }
@@ -468,20 +541,22 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                     }
                     if (refused) return pauseForLocalPolicy(state, refused.result, refused.index);
                     if (unknown) return { status: 'outcome_unknown', stopReason: unknown.code,
-                        effectState: 'unknown', cleanupState: await suspend() };
+                        effectState: 'unknown', cleanupState: await suspend(), metrics: metrics.snapshot() };
                 }
                 originalTurnOpen = false;
                 if (state.protocol !== plan.adapter.protocol || state.modelId !== plan.modelId || state.profileId !== plan.profile.profileId
                     || state.profileRevision !== plan.profile.revision || state.rootBudgetId !== plan.rootBudgetId) {
-                    return { status: 'paused', stopReason: 'CONTINUATION_PLAN_CHANGED', effectState: 'confirmed', cleanupState: await services.release(context) };
+                    return { status: 'paused', stopReason: 'CONTINUATION_PLAN_CHANGED', effectState: 'confirmed', cleanupState: await releaseWithMetrics('normal'),
+                        metrics: metrics.snapshot() };
                 }
                 appendNativeHistoryView(plan.adapter, state.view, state.response,
                     await renderToolResults(services, context, plan, state.view, state.results));
                 currentActionId = undefined;
                 confirmedAttemptId = undefined;
                 acceptance = 'not_sent';
-                await context.checkpoint('preparing', { actionId: null, attemptId: null });
+                await context.checkpoint('preparing', { actionId: null, attemptId: null, runMetrics: metrics.compactSummary() });
                 await services.postStep?.(context, plan, { tools });
+                sampleCompaction();
                 return null;
             };
             const restored = continuationState(context);
@@ -494,11 +569,16 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                 const waiting = await finishTurn(restored, true);
                 if (waiting) return waiting;
             }
+            const MAX_FORMAT_REPAIR_ATTEMPTS = 2;
+            let formatRepairAttempts = 0;
+            let pendingFormatCorrection: string | null = null;
             for (; modelCallsUsed < plan.maxModelCalls;) {
                 acceptance = 'not_sent';
                 currentActionId = undefined;
                 confirmedAttemptId = undefined;
-                await context.checkpoint('preparing', { actionId: null, attemptId: null });
+                const prepStartMono = performance.now();
+                sampleCompaction();
+                await context.checkpoint('preparing', { actionId: null, attemptId: null, ...(modelCallsUsed > 0 ? { runMetrics: metrics.compactSummary() } : {}) });
                 if (context.signal.aborted) throw new ProviderFault('E_CANCELLED', '执行已取消', { acceptance: 'not_sent' });
                 await context.takeSteering();
                 const stepId = randomUUID();
@@ -510,10 +590,19 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                 tools = selectedTools.tools;
                 toolSchemaHash = sha256(canonicalJson(tools));
                 toolSchemaHashes = selectedTools.schemaHashes;
-                const prepared = services.prepareView ? await services.prepareView(context, plan, { tools }) : await prepareNativeHistory(context, plan, {
-                    renderToolResults: (view, results) => renderToolResults(services, context, plan, view, results),
-                });
-                const view: NativeSendView = { ...prepared.view, tools };
+                const prepared = services.prepareView
+                    ? await services.prepareView(context, plan, {
+                        tools,
+                        ...(pendingFormatCorrection ? { transientUserFeedback: pendingFormatCorrection } : {}),
+                    })
+                    : await prepareNativeHistory(context, plan, {
+                        renderToolResults: (view, results) => renderToolResults(services, context, plan, view, results),
+                    });
+                const baseView: NativeSendView = { ...prepared.view, tools };
+                sampleCompaction();
+                const view: NativeSendView = !services.prepareView && pendingFormatCorrection
+                    ? appendUser(baseView, pendingFormatCorrection)
+                    : baseView;
                 const head = prepared.history;
                 currentActionId = actionId;
                 await context.checkpoint('preparing', { stepId, actionId, attemptId: null });
@@ -527,14 +616,37 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                         ...(prepared.instructionPrefixHash === undefined ? {} : { instructionPrefixHash: prepared.instructionPrefixHash }),
                         attachmentManifestHash: prepared.attachmentManifestHash,
                         nativeReplayHash: sha256(canonicalJson(view)) } });
+                const prepEndMono = performance.now();
+                const preparingMs = Math.max(0, prepEndMono - prepStartMono);
                 await context.checkpoint('awaiting_response', { stepId, actionId, modelId: plan.modelId, profileId: plan.profile.profileId });
-                const progress = createExecutionProgress(context, { stepId, actionId });
+                let retryBackoffMs = 0;
+                let failedAttemptsWaitMs = 0;
+                let retryBackoffStartMono: number | null = null;
+                const streamStartMono = performance.now();
+                let attemptStartMono = streamStartMono;
+                const progress = createExecutionProgress(context, { stepId, actionId }, { requestStartedMonoMs: streamStartMono });
                 let response: NormalizedResponse;
                 try {
                     response = await services.dispatcher.execute(preparedRequest.adapter, preparedRequest.snapshot, plan.rootBudgetId,
                         preparedRequest.upperBound, { signal: context.signal,
-                            onRetry: (waiting, details) => context.checkpoint(waiting ? 'retry_backoff' : 'awaiting_response',
-                                { stepId, actionId, ...details }),
+                            onRetry: (waiting, details) => {
+                                const nowMono = performance.now();
+                                if (waiting) {
+                                    if (retryBackoffStartMono === null) {
+                                        failedAttemptsWaitMs += Math.max(0, nowMono - attemptStartMono);
+                                        retryBackoffStartMono = nowMono;
+                                    }
+                                } else {
+                                    if (retryBackoffStartMono !== null) {
+                                        retryBackoffMs += Math.max(0, nowMono - retryBackoffStartMono);
+                                        retryBackoffStartMono = null;
+                                    }
+                                    attemptStartMono = nowMono;
+                                    progress.markRequestStarted(nowMono);
+                                }
+                                return context.checkpoint(waiting ? 'retry_backoff' : 'awaiting_response',
+                                    { stepId, actionId, ...details });
+                            },
                             onPartial: async (attempt, partial) => {
                             try { await progress.onPartial(attempt, partial); }
                             finally { confirmedAttemptId = progress.attemptId ?? confirmedAttemptId; }
@@ -545,55 +657,125 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                 } catch (error) {
                     await progress.flush().catch(() => undefined);
                     throw error;
-                } finally { progress.close(); }
+                } finally {
+                    if (retryBackoffStartMono !== null) {
+                        retryBackoffMs += Math.max(0, performance.now() - retryBackoffStartMono);
+                        retryBackoffStartMono = null;
+                    }
+                    progress.close();
+                }
+                const streamEndMono = performance.now();
+                const stepTelemetry = progress.telemetry();
+                metrics.recordModelStep({
+                    stepId,
+                    attemptId: response.attemptId,
+                    modelId: response.modelId ?? plan.modelId,
+                    preparingMs,
+                    streamingMs: Math.max(0, streamEndMono - streamStartMono),
+                    activeStreamingMs: Math.max(0, streamEndMono - attemptStartMono),
+                    retryBackoffMs: Math.round(retryBackoffMs + failedAttemptsWaitMs),
+                    ttftFirstEventMs: stepTelemetry.ttftFirstEventMs,
+                    ttftFirstVisibleContentMs: stepTelemetry.ttftFirstVisibleContentMs,
+                    usage: response.usage,
+                    prepStartMonoMs: prepStartMono,
+                    prepEndMonoMs: prepEndMono,
+                    streamStartMonoMs: streamStartMono,
+                    streamEndMonoMs: streamEndMono,
+                });
+                sampleCompaction();
                 modelCallsUsed++;
                 const modelReceipt = await context.recordStep({ kind: 'model', operationId: `model:${response.attemptId}`, stepId, actionId,
                     protocol: plan.adapter.protocol, response });
+                if (response.complete) {
+                    try {
+                        services.recordCommittedInput?.({
+                            conversationId: context.snapshot.conversationId,
+                            modelId: plan.modelId,
+                            attemptId: response.attemptId,
+                            bodyHash: preparedRequest.snapshot.bodyHash,
+                            view,
+                            usage: response.usage,
+                        });
+                    } catch { /* background calibration hint must not alter foreground execution */ }
+                }
                 published.push(...await services.publish(context, response));
                 if (!response.complete) return { status: 'outcome_unknown', stopReason: 'PROVIDER_PARTIAL_RESPONSE',
-                    effectState: 'unknown', cleanupState: await services.release(context) };
+                    effectState: 'unknown', cleanupState: await releaseWithMetrics('fail_fast_soft_drain'),
+                    metrics: metrics.snapshot() };
+                if (isRepairableModelFormatMistake(response)) {
+                    const remainingMs = Date.parse(plan.deadlineAt) - Date.now();
+                    if (formatRepairAttempts < MAX_FORMAT_REPAIR_ATTEMPTS && modelCallsUsed < plan.maxModelCalls
+                        && !context.signal.aborted && (!Number.isFinite(remainingMs) || remainingMs > 2_000)) {
+                        formatRepairAttempts += 1;
+                        pendingFormatCorrection = buildFormatCorrectionFeedback(response, formatRepairAttempts);
+                        await context.checkpoint('preparing', { stepId, actionId, attemptId: response.attemptId,
+                            formatRepairAttempt: formatRepairAttempts, problems: response.problems, runMetrics: metrics.compactSummary() });
+                        continue;
+                    }
+                    pendingFormatCorrection = null;
+                    const partialText = response.blocks
+                        .filter(block => block.type === 'text' && !block.thought)
+                        .map(block => block.text ?? '')
+                        .join('\n');
+                    return { status: 'paused', stopReason: `PROVIDER_${response.stop.kind.toUpperCase()}`,
+                        effectState: 'confirmed', cleanupState: await releaseWithMetrics('normal'),
+                        metrics: metrics.snapshot(),
+                        result: { text: partialText, artifacts: published, attemptId: response.attemptId, modelId: response.modelId,
+                            stop: response.stop.kind, malformedResponse: true, problems: response.problems,
+                            formatRepairAttempts, replayHistoryPreserved: true,
+                            hint: '模型输出畸形格式或无效工具调用，未执行任何工具且未污染有效历史，可直接 runs.resume 或换模型继续' } };
+                }
+                if (isReplayableModelResponse(response)) {
+                    formatRepairAttempts = 0;
+                    pendingFormatCorrection = null;
+                }
                 if (!response.toolCalls.length) {
                     const text = response.blocks.filter(block => block.type === 'text' && !block.thought).map(block => block.text ?? '').join('\n');
                     const succeeded = response.stop.kind === 'completed';
                     return { status: succeeded ? 'succeeded' : 'paused', stopReason: succeeded ? undefined : `PROVIDER_${response.stop.kind.toUpperCase()}`,
-                        effectState: 'confirmed', cleanupState: await services.release(context),
+                        effectState: 'confirmed', cleanupState: await releaseWithMetrics('normal'),
+                        metrics: metrics.snapshot(),
                         result: { text, artifacts: published, attemptId: response.attemptId, modelId: response.modelId, stop: response.stop.kind } };
                 }
                 if (!response.canExecuteTools) return { status: 'paused', stopReason: 'MODEL_TOOL_COMMIT_NOT_CONFIRMED',
-                    effectState: 'confirmed', cleanupState: await services.release(context) };
+                    effectState: 'confirmed', cleanupState: await releaseWithMetrics('normal'),
+                    metrics: metrics.snapshot() };
                 const waiting = await finishTurn({ schemaVersion: 1, kind: 'provider_tool_approval', protocol: plan.adapter.protocol,
                     profileId: plan.profile.profileId, profileRevision: plan.profile.revision, modelId: plan.modelId, rootBudgetId: plan.rootBudgetId,
                     modelCallsUsed, stepId, modelActionId: actionId, modelOperationId: `model:${response.attemptId}`, modelContentId: modelReceipt.contentId,
-                    response: jsonCopy(response), view: jsonCopy(view), results: [], nextToolCallIndex: 0,
+                    response: jsonCopy(hotProviderResponse(response)), view: jsonCopy(view), results: [], nextToolCallIndex: 0,
                     toolOperationIds: response.toolCalls.map(call => `tool:${response.attemptId}:${call.callId}`), toolSchemaHashes: { ...toolSchemaHashes },
                     toolActionIds: response.toolCalls.map(call => scopedToolActionId({ runId: context.snapshot.runId, stepId, attemptId: response.attemptId, callId: call.callId })),
                     pendingToolId: '', published: [...published] }, false);
                 if (waiting) return waiting;
             }
-            return { status: 'paused', stopReason: 'MODEL_CALL_LIMIT', effectState: 'confirmed', cleanupState: await services.release(context) };
+            return { status: 'paused', stopReason: 'MODEL_CALL_LIMIT', effectState: 'confirmed', cleanupState: await releaseWithMetrics('normal'),
+                metrics: metrics.snapshot() };
         } catch (error) {
             try {
                 if (originalTurnOpen) {
                     const trusted = activeToolContext ?? await services.toolContext(context, { stepId: context.snapshot.activeStepId ?? context.snapshot.runId,
                         actionId: context.snapshot.runId, attemptId: confirmedAttemptId ?? context.snapshot.runId });
                     cleanupState = await services.tools.suspendForApproval(trusted);
-                } else cleanupState = await services.release(context);
+                } else cleanupState = await releaseWithMetrics('fail_fast_soft_drain');
             } catch { cleanupState = 'unconfirmed'; }
+            const capturedMetrics = metrics.snapshot();
             if (cleanupState === 'unconfirmed') return { status: 'outcome_unknown', stopReason: error instanceof AgentFault ? error.code : 'EXECUTION_ERROR',
-                effectState: 'unknown', cleanupState };
+                effectState: 'unknown', cleanupState, metrics: capturedMetrics };
             if (error instanceof AgentFault) {
                 const currentAcceptance = error instanceof ProviderFault ? error.acceptance : error.mayHaveStarted ? 'unknown' : acceptance;
                 const releasedEffects = confirmedToolEffects.some(effect => effect.cleanupState === 'released');
                 const facts = { acceptance: currentAcceptance, cleanupEvidence: cleanupState === 'released' || releasedEffects ? 'resources_released' as const : 'no_resources_created' as const,
                     actionId: currentActionId ?? (typeof error.details?.actionId === 'string' ? error.details.actionId : null),
-                    attemptId: confirmedAttemptId ?? (typeof error.details?.attemptId === 'string' ? error.details.attemptId : null) };
+                    attemptId: confirmedAttemptId ?? (typeof error.details?.attemptId === 'string' ? error.details.attemptId : null),
+                    metrics: capturedMetrics };
                 if (confirmedToolEffects.length && ['not_sent', 'rejected'].includes(currentAcceptance)) {
                     const detail = { ...error.toJSON(), ...(currentActionId ? { actionId: currentActionId } : {}),
                         ...(confirmedAttemptId ? { attemptId: confirmedAttemptId } : {}),
                         details: { ...error.details, executionProgress: { schemaVersion: 1, confirmedToolEffects: jsonCopy(confirmedToolEffects),
                             currentOperation: { actionId: facts.actionId, attemptId: facts.attemptId, acceptance: currentAcceptance } } } };
                     return { status: context.signal.aborted ? 'paused' : 'failed', stopReason: error.code, effectState: 'confirmed',
-                        cleanupState: releasedEffects ? 'released' : cleanupState, failure: { ...facts, error: detail } };
+                        cleanupState: releasedEffects ? 'released' : cleanupState, metrics: capturedMetrics, failure: { ...facts, error: detail } };
                 }
                 throw new ExecutorFailure(error, facts);
             }

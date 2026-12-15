@@ -11,7 +11,7 @@ import type { ReceiptKey, StoredReceipt, StoreCapabilities, StoreCommitResult, S
 import type { StorageOptions } from './internal.js';
 import { MAX_PAGE_BYTES } from './internal.js';
 import { storeKey, normalizeHistoryMetadataQuery } from './port.js';
-import type { ModelStepPairing, ModelStepPairingQuery } from './port.js';
+import type { ModelStepPairing, ModelStepPairingQuery, StoreAttemptIdentity } from './port.js';
 import { modelStepPairing, validateModelStepPairingQuery } from './model-step-pairing.js';
 import type { MediaCommand, MediaQuery, MediaResult } from './media-port.js';
 import { TemporaryMemoryBudget, measureCanonicalJsonBytes } from '../media/temporary-budget.js';
@@ -124,6 +124,15 @@ export class AgentStore implements StorePort {
         const pairings: ModelStepPairing[] = [];
         for (const stepId of query.stepIds) pairings.push(modelStepPairing((await backend.getRecord({ conversationId: query.conversationId, kind: 'step', id: stepId }))?.value));
         return pairings;
+    }
+
+    async readAttemptIdentities(conversationId: string, attemptIds: string[]): Promise<StoreAttemptIdentity[]> {
+        this.assertOpen();
+        const backend = await this.conversationStore(conversationId);
+        if (backend !== this.persistent || this.pendingTemporaryIds.has(conversationId) || this.temporaryConversationIds.has(conversationId)) {
+            throw new AgentFault('TEMPORARY_BACKEND_UNSUPPORTED', '临时会话的尝试身份需查独立流水，不查询持久库');
+        }
+        return this.persistent.readAttemptIdentities(conversationId, attemptIds);
     }
 
     async listRecords<Value = Record<string, unknown>>(query: StoreRecordQuery): Promise<StorePage<StoreRecord<Value>>> {

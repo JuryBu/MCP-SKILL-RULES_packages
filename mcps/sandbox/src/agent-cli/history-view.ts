@@ -84,8 +84,11 @@ export function modelHistoryText(value: Record<string, unknown>, options: Histor
     const text = blocks.filter(block => !block.thought && ['text', 'refusal'].includes(String(block.type)) && typeof block.text === 'string').map(block => block.text).join('');
     const media = blocks.filter(block => !block.thought && ['image', 'audio', 'video', 'file'].includes(String(block.type)));
     const thoughtSection = thought ? formatThoughtBlock(thought, options.showThought !== false) : '';
+    const toolCalls = Array.isArray(response.toolCalls) ? response.toolCalls.map(record) : [];
+    const toolCallNames = toolCalls.map(call => typeof call.name === 'string' && call.name ? call.name : '').filter(Boolean);
     const sections = [thoughtSection, text, ...media.map(block => `[${String(block.mime ?? block.type)} · 可从产物与原件入口读取]`)].filter(Boolean);
     if (!sections.length && typeof value.text === 'string') sections.push(value.text);
+    if (!sections.length && toolCallNames.length) sections.push(`[调用工具：${toolCallNames.join('、')}]`);
     if (!sections.length) return undefined;
     return terminalSafeText(sections.join('\n') + (response.complete === false ? '\n[该次供应商回复未完整]' : ''));
 }

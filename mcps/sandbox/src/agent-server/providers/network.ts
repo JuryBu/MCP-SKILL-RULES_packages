@@ -1,8 +1,11 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { isIP } from 'node:net';
-import { Agent, ProxyAgent } from 'undici';
+import { Agent, Pool, ProxyAgent } from 'undici';
 import type { Dispatcher } from 'undici';
 import { parseWindowsProxyServer } from '../../council/agy-runtime.js';
+import type { TransportSubPhase } from './types.js';
 
 type ProxyEnvironmentKey = 'HTTP_PROXY' | 'http_proxy' | 'HTTPS_PROXY' | 'https_proxy' | 'ALL_PROXY' | 'all_proxy';
 type ProxySource = ProxyEnvironmentKey | 'windows_system' | 'none';
@@ -25,6 +28,25 @@ export interface ProviderNetworkRoute {
     readonly proxyConfigured: boolean;
 }
 
+export interface RequestTransportTelemetry {
+    readonly subPhase: TransportSubPhase;
+    readonly elapsedMs: number;
+    readonly reusedSocket?: boolean;
+    readonly bytesWritten?: number;
+    readonly observedByChannel: boolean;
+}
+
+export interface ProviderFetchHooks {
+    onSubPhase?: (detail: { subPhase: TransportSubPhase; reusedSocket?: boolean; bytesWritten?: number }) => void;
+}
+
+export interface ProviderFetchResult {
+    readonly response: Response;
+    getTelemetry(overrideSubPhase?: TransportSubPhase): RequestTransportTelemetry;
+    reportBodyError(error: unknown): void;
+    releaseBody?(): void;
+}
+
 export interface ProviderNetworkOptions {
     env?: Readonly<NodeJS.ProcessEnv>;
     platform?: NodeJS.Platform;
@@ -34,13 +56,24 @@ export interface ProviderNetworkOptions {
     connectTimeoutMs?: number;
     headersTimeoutMs?: number;
     bodyTimeoutMs?: number;
+    keepAliveTimeoutMs?: number;
+    proxyKeepAliveTimeoutMs?: number;
+    keepAliveMaxTimeoutMs?: number;
+    tcpKeepAliveInitialDelayMs?: number;
+    largeProxyBodyBytes?: number;
     onRoute?: (route: ProviderNetworkRoute) => void;
 }
 
 export interface ProviderNetwork {
     readonly fetch: typeof globalThis.fetch;
+    fetchWithTelemetry?(
+        input: Parameters<typeof globalThis.fetch>[0],
+        init?: Parameters<typeof globalThis.fetch>[1],
+        hooks?: ProviderFetchHooks,
+    ): Promise<ProviderFetchResult>;
     readonly diagnostics: readonly string[];
     routeFor(url: string | URL): ProviderNetworkRoute;
+    stats?(): { activePools: number; retiredPools: number; ephemeralPools: number; totalRetired: number; totalLargeProxyBypass: number };
     close(): Promise<void>;
 }
 
@@ -54,6 +87,213 @@ export class ProviderNetworkError extends Error {
 interface ProxySetting {
     address?: string;
     source: ProxySource;
+}
+
+interface ActiveRequestTelemetry {
+    readonly startedAt: number;
+    observedByChannel: boolean;
+    primaryRequest?: object;
+    socket?: { bytesWritten?: number; bytesRead?: number };
+    initialSocketBytesWritten?: number;
+    reusedSocket?: boolean;
+    sendHeadersObserved: boolean;
+    bodyChunkSentBytes: number;
+    bodySent: boolean;
+    responseHeadersReceived: boolean;
+    subPhase: TransportSubPhase;
+    errorBytesWritten?: number;
+    onSubPhase?: ProviderFetchHooks['onSubPhase'];
+}
+
+interface ManagedPool {
+    readonly key: string;
+    readonly dispatcher: Dispatcher;
+    inFlight: number;
+    retired: boolean;
+    closing: boolean;
+}
+
+const DEFAULT_DIRECT_KEEP_ALIVE_MS = 10_000;
+const DEFAULT_PROXY_KEEP_ALIVE_MS = 5_000;
+const DEFAULT_KEEP_ALIVE_MAX_MS = 15_000;
+const DEFAULT_TCP_KEEP_ALIVE_INITIAL_DELAY_MS = 10_000;
+const DEFAULT_LARGE_PROXY_BODY_BYTES = 128 * 1024;
+const BROKEN_SOCKET_CODES = new Set(['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE', 'ECONNABORTED', 'UND_ERR_CLOSED', 'UND_ERR_DESTROYED']);
+
+const requestTelemetryStorage = new AsyncLocalStorage<ActiveRequestTelemetry>();
+const undiciRequestToTelemetry = new WeakMap<object, ActiveRequestTelemetry>();
+const errorToTelemetry = new WeakMap<object, RequestTransportTelemetry>();
+const seenTransportSockets = new WeakSet<object>();
+
+function computeRequestBytesWritten(ctx: ActiveRequestTelemetry): number | undefined {
+    if (!ctx.observedByChannel) return undefined;
+    if (!ctx.sendHeadersObserved) return 0;
+    const socketDelta = typeof ctx.socket?.bytesWritten === 'number' && ctx.initialSocketBytesWritten !== undefined
+        ? Math.max(0, ctx.socket.bytesWritten - ctx.initialSocketBytesWritten)
+        : undefined;
+    if (socketDelta !== undefined) {
+        const written = Math.max(socketDelta, ctx.bodyChunkSentBytes);
+        return ctx.bodySent ? Math.max(1, written) : written;
+    }
+    if (ctx.bodySent || ctx.bodyChunkSentBytes > 0) return Math.max(1, ctx.bodyChunkSentBytes);
+    return undefined;
+}
+
+function snapshotRequestTelemetry(ctx: ActiveRequestTelemetry, overrideSubPhase?: TransportSubPhase): RequestTransportTelemetry {
+    const bytesWritten = ctx.errorBytesWritten !== undefined ? ctx.errorBytesWritten : computeRequestBytesWritten(ctx);
+    return Object.freeze({
+        subPhase: overrideSubPhase ?? ctx.subPhase,
+        elapsedMs: Math.max(0, Math.round(performance.now() - ctx.startedAt)),
+        ...(ctx.reusedSocket !== undefined ? { reusedSocket: ctx.reusedSocket } : {}),
+        ...(bytesWritten !== undefined ? { bytesWritten } : {}),
+        observedByChannel: ctx.observedByChannel,
+    });
+}
+
+function notifySubPhase(ctx: ActiveRequestTelemetry): void {
+    if (!ctx.onSubPhase) return;
+    const bytesWritten = computeRequestBytesWritten(ctx);
+    try {
+        ctx.onSubPhase({
+            subPhase: ctx.subPhase,
+            ...(ctx.reusedSocket !== undefined ? { reusedSocket: ctx.reusedSocket } : {}),
+            ...(bytesWritten !== undefined ? { bytesWritten } : {}),
+        });
+    } catch {}
+}
+
+function onUndiciRequestCreate(rawMessage: unknown): void {
+    const ctx = requestTelemetryStorage.getStore();
+    if (!ctx || ctx.primaryRequest) return;
+    const message = rawMessage as { request?: object & { method?: unknown } } | undefined;
+    const req = message?.request;
+    if (!req || typeof req !== 'object') return;
+    if (String(req.method ?? '').toUpperCase() === 'CONNECT') return;
+    ctx.primaryRequest = req;
+    undiciRequestToTelemetry.set(req, ctx);
+    ctx.observedByChannel = true;
+    ctx.subPhase = 'connecting';
+    notifySubPhase(ctx);
+}
+
+function onUndiciSendHeaders(rawMessage: unknown): void {
+    const message = rawMessage as { request?: object; socket?: object & { bytesWritten?: number; bytesRead?: number } } | undefined;
+    const req = message?.request;
+    if (!req || typeof req !== 'object') return;
+    const ctx = undiciRequestToTelemetry.get(req);
+    if (!ctx || req !== ctx.primaryRequest) return;
+    const sock = message?.socket;
+    if (sock && typeof sock === 'object') {
+        ctx.socket = sock;
+        ctx.initialSocketBytesWritten = typeof sock.bytesWritten === 'number' ? sock.bytesWritten : undefined;
+        ctx.reusedSocket = seenTransportSockets.has(sock);
+        seenTransportSockets.add(sock);
+    }
+    ctx.sendHeadersObserved = true;
+    ctx.subPhase = 'sending_request';
+    notifySubPhase(ctx);
+}
+
+function onUndiciBodyChunkSent(rawMessage: unknown): void {
+    const message = rawMessage as { request?: object; chunk?: unknown } | undefined;
+    const req = message?.request;
+    if (!req || typeof req !== 'object') return;
+    const ctx = undiciRequestToTelemetry.get(req);
+    if (!ctx || req !== ctx.primaryRequest) return;
+    const chunk = message?.chunk;
+    const length = typeof chunk === 'string'
+        ? Buffer.byteLength(chunk)
+        : chunk && typeof chunk === 'object' && typeof (chunk as { byteLength?: unknown }).byteLength === 'number'
+            ? (chunk as { byteLength: number }).byteLength
+            : 0;
+    ctx.bodyChunkSentBytes += length;
+}
+
+function onUndiciBodySent(rawMessage: unknown): void {
+    const message = rawMessage as { request?: object } | undefined;
+    const req = message?.request;
+    if (!req || typeof req !== 'object') return;
+    const ctx = undiciRequestToTelemetry.get(req);
+    if (!ctx || req !== ctx.primaryRequest) return;
+    ctx.bodySent = true;
+    ctx.subPhase = 'awaiting_headers';
+    notifySubPhase(ctx);
+}
+
+function onUndiciHeaders(rawMessage: unknown): void {
+    const message = rawMessage as { request?: object } | undefined;
+    const req = message?.request;
+    if (!req || typeof req !== 'object') return;
+    const ctx = undiciRequestToTelemetry.get(req);
+    if (!ctx || req !== ctx.primaryRequest) return;
+    ctx.responseHeadersReceived = true;
+    ctx.subPhase = 'response_body';
+    notifySubPhase(ctx);
+}
+
+function onUndiciError(rawMessage: unknown): void {
+    const message = rawMessage as { request?: object } | undefined;
+    const req = message?.request;
+    if (!req || typeof req !== 'object') return;
+    const ctx = undiciRequestToTelemetry.get(req);
+    if (!ctx || req !== ctx.primaryRequest) return;
+    if (ctx.errorBytesWritten === undefined) {
+        ctx.errorBytesWritten = computeRequestBytesWritten(ctx);
+    }
+}
+
+const DIAGNOSTIC_SUBSCRIPTIONS: ReadonlyArray<[string, (message: unknown) => void]> = [
+    ['undici:request:create', onUndiciRequestCreate],
+    ['undici:client:sendHeaders', onUndiciSendHeaders],
+    ['undici:request:bodyChunkSent', onUndiciBodyChunkSent],
+    ['undici:request:bodySent', onUndiciBodySent],
+    ['undici:request:headers', onUndiciHeaders],
+    ['undici:request:error', onUndiciError],
+];
+
+let diagnosticRefCount = 0;
+
+function acquireTransportDiagnostics(): void {
+    if (diagnosticRefCount === 0) {
+        for (const [channel, listener] of DIAGNOSTIC_SUBSCRIPTIONS) subscribe(channel, listener);
+    }
+    diagnosticRefCount++;
+}
+
+function releaseTransportDiagnostics(): void {
+    if (diagnosticRefCount <= 0) return;
+    diagnosticRefCount--;
+    if (diagnosticRefCount === 0) {
+        for (const [channel, listener] of DIAGNOSTIC_SUBSCRIPTIONS) unsubscribe(channel, listener);
+    }
+}
+
+export function getErrorTransportTelemetry(error: unknown): RequestTransportTelemetry | undefined {
+    return error && typeof error === 'object' ? errorToTelemetry.get(error) : undefined;
+}
+
+export function isBrokenSocketError(error: unknown): boolean {
+    let current: unknown = error;
+    for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+        const code = (current as { code?: unknown }).code;
+        if (typeof code === 'string' && BROKEN_SOCKET_CODES.has(code)) return true;
+        current = (current as { cause?: unknown }).cause;
+    }
+    return false;
+}
+
+function estimateBodyBytes(input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): number {
+    const body = init?.body;
+    if (typeof body === 'string') return Buffer.byteLength(body, 'utf8');
+    if (body instanceof ArrayBuffer) return body.byteLength;
+    if (ArrayBuffer.isView(body)) return body.byteLength;
+    if (typeof Blob !== 'undefined' && body instanceof Blob) return body.size;
+    if (body instanceof URLSearchParams) return Buffer.byteLength(body.toString(), 'utf8');
+    if (body === undefined && input instanceof Request) {
+        const headerLength = Number(input.headers.get('content-length'));
+        if (Number.isFinite(headerLength) && headerLength > 0) return headerLength;
+    }
+    return 0;
 }
 
 function boundedTimeout(value: number | undefined, fallback: number): number {
@@ -161,6 +401,11 @@ export function createProviderNetwork(options: ProviderNetworkOptions = {}): Pro
     const connectTimeoutMs = Math.min(boundedTimeout(options.connectTimeoutMs, 10_000), timeoutMs ?? Infinity);
     const headersTimeoutMs = boundedTimeout(options.headersTimeoutMs, 600_000);
     const bodyTimeoutMs = boundedTimeout(options.bodyTimeoutMs, 600_000);
+    const directKeepAliveTimeoutMs = boundedTimeout(options.keepAliveTimeoutMs, DEFAULT_DIRECT_KEEP_ALIVE_MS);
+    const proxyKeepAliveTimeoutMs = boundedTimeout(options.proxyKeepAliveTimeoutMs, DEFAULT_PROXY_KEEP_ALIVE_MS);
+    const keepAliveMaxTimeoutMs = boundedTimeout(options.keepAliveMaxTimeoutMs, DEFAULT_KEEP_ALIVE_MAX_MS);
+    const tcpKeepAliveInitialDelayMs = boundedTimeout(options.tcpKeepAliveInitialDelayMs, DEFAULT_TCP_KEEP_ALIVE_INITIAL_DELAY_MS);
+    const largeProxyBodyBytes = boundedTimeout(options.largeProxyBodyBytes, DEFAULT_LARGE_PROXY_BODY_BYTES);
     const env = options.env ?? process.env;
     const system = options.windowsProxySettings ?? readWindowsProxySettings(options.platform ?? process.platform);
     const diagnostics: string[] = [];
@@ -185,51 +430,245 @@ export function createProviderNetwork(options: ProviderNetworkOptions = {}): Pro
             source: proxy.source, reason, proxyConfigured: Boolean(proxy.address) });
         return { route, address: route.route === 'proxy' ? proxy.address : undefined };
     };
-    const dispatchers = new Map<string, Dispatcher>();
+    const activePools = new Map<string, ManagedPool>();
+    const retiredPools = new Set<ManagedPool>();
+    const ephemeralDispatchers = new Set<Dispatcher>();
     const pendingSignals = new Map<AbortSignal, AbortSignal[]>();
     const shutdown = new AbortController();
     const nativeFetch = globalThis.fetch as unknown as NativeFetchWithDispatcher;
+    let totalRetired = 0;
+    let totalLargeProxyBypass = 0;
     let closed = false;
     let closing: Promise<void> | undefined;
-    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+    let diagnosticsReleased = false;
+    acquireTransportDiagnostics();
+
+    const buildDispatcher = (address: string | undefined, ephemeralProxy = false): Dispatcher => {
+        try {
+            if (address) {
+                const keepAliveTimeout = ephemeralProxy ? Math.min(1_000, proxyKeepAliveTimeoutMs) : proxyKeepAliveTimeoutMs;
+                const keepAliveMaxTimeout = Math.max(ephemeralProxy ? 2_000 : keepAliveMaxTimeoutMs, keepAliveTimeout);
+                const tlsOptions = {
+                    timeout: connectTimeoutMs,
+                    keepAlive: true,
+                    keepAliveInitialDelay: tcpKeepAliveInitialDelayMs,
+                };
+                return new ProxyAgent({
+                    uri: address,
+                    connectTimeout: connectTimeoutMs,
+                    headersTimeout: headersTimeoutMs,
+                    bodyTimeout: bodyTimeoutMs,
+                    keepAliveTimeout,
+                    keepAliveMaxTimeout,
+                    proxyTls: tlsOptions,
+                    requestTls: tlsOptions,
+                    clientFactory: (origin, opts) => new Pool(origin, {
+                        ...opts,
+                        connectTimeout: connectTimeoutMs,
+                        headersTimeout: connectTimeoutMs,
+                        keepAliveTimeout,
+                        keepAliveMaxTimeout,
+                    }),
+                });
+            }
+            const keepAliveTimeout = directKeepAliveTimeoutMs;
+            const keepAliveMaxTimeout = Math.max(keepAliveMaxTimeoutMs, keepAliveTimeout);
+            return new Agent({
+                connectTimeout: connectTimeoutMs,
+                headersTimeout: headersTimeoutMs,
+                bodyTimeout: bodyTimeoutMs,
+                keepAliveTimeout,
+                keepAliveMaxTimeout,
+                connect: {
+                    timeout: connectTimeoutMs,
+                    keepAlive: true,
+                    keepAliveInitialDelay: tcpKeepAliveInitialDelayMs,
+                },
+            });
+        } catch {
+            throw new ProviderNetworkError('E_PROXY_CONFIGURATION', '供应商网络连接配置无效');
+        }
+    };
+
+    const drainRetiredPool = (pool: ManagedPool): void => {
+        if (pool.closing || pool.inFlight > 0) return;
+        pool.closing = true;
+        void pool.dispatcher.close().catch(() => {}).finally(() => { retiredPools.delete(pool); });
+    };
+
+    const retirePool = (pool: ManagedPool): void => {
+        if (activePools.get(pool.key) === pool) activePools.delete(pool.key);
+        if (!pool.retired) {
+            pool.retired = true;
+            totalRetired++;
+            retiredPools.add(pool);
+        }
+        drainRetiredPool(pool);
+    };
+
+    const getOrCreatePool = (key: string, address: string | undefined): ManagedPool => {
+        let pool = activePools.get(key);
+        if (!pool) {
+            pool = { key, dispatcher: buildDispatcher(address, false), inFlight: 0, retired: false, closing: false };
+            activePools.set(key, pool);
+        }
+        return pool;
+    };
+
+    const executeFetch = async (
+        input: Parameters<typeof globalThis.fetch>[0],
+        init?: Parameters<typeof globalThis.fetch>[1],
+        hooks?: ProviderFetchHooks,
+        holdPoolForBody = false,
+    ): Promise<ProviderFetchResult> => {
         if (closed) throw new ProviderNetworkError('E_NETWORK_CLOSED', '供应商网络已经关闭');
         const url = requestUrl(input instanceof Request ? input.url : input);
         const selected = selectRoute(url);
+        const bodyBytes = estimateBodyBytes(input, init);
         const request = new Request(input, init);
         const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
         const totalTimeoutMs = timeoutMs ?? (callerSignal ? undefined : standaloneTimeoutMs);
+        const connectAbort = selected.address ? new AbortController() : undefined;
         const signals = [request.signal, shutdown.signal];
         if (callerSignal) signals.push(callerSignal);
+        if (connectAbort) signals.push(connectAbort.signal);
         if (totalTimeoutMs !== undefined) signals.push(AbortSignal.timeout(totalTimeoutMs));
         const signal = AbortSignal.any(signals);
         signal.throwIfAborted();
-        const key = selected.address ?? 'direct';
-        let dispatcher = dispatchers.get(key);
-        if (!dispatcher) {
-            const limits = { connectTimeout: connectTimeoutMs, headersTimeout: headersTimeoutMs, bodyTimeout: bodyTimeoutMs };
-            try {
-                dispatcher = selected.address ? new ProxyAgent({ uri: selected.address, ...limits }) : new Agent(limits);
-            } catch {
-                throw new ProviderNetworkError('E_PROXY_CONFIGURATION', '供应商网络连接配置无效');
-            }
-            dispatchers.set(key, dispatcher);
+
+        const useFreshProxy = Boolean(selected.address) && bodyBytes >= largeProxyBodyBytes;
+        let pool: ManagedPool | undefined;
+        let ephemeralDispatcher: Dispatcher | undefined;
+        let dispatcher: Dispatcher;
+        if (useFreshProxy) {
+            ephemeralDispatcher = buildDispatcher(selected.address, true);
+            ephemeralDispatchers.add(ephemeralDispatcher);
+            totalLargeProxyBypass++;
+            dispatcher = ephemeralDispatcher;
+        } else {
+            const key = selected.address ?? 'direct';
+            pool = getOrCreatePool(key, selected.address);
+            pool.inFlight++;
+            dispatcher = pool.dispatcher;
         }
+
+        let poolReleased = false;
+        const releasePool = (): void => {
+            if (poolReleased) return;
+            poolReleased = true;
+            if (pool) {
+                pool.inFlight = Math.max(0, pool.inFlight - 1);
+                if (pool.retired) drainRetiredPool(pool);
+            }
+        };
+
         const dispatched: NativeFetchInit = { signal, dispatcher, redirect: 'error' };
         try { options.onRoute?.(selected.route); } catch {}
+
+        let connectTimer: NodeJS.Timeout | undefined;
+        const clearConnectTimer = (): void => {
+            if (connectTimer) {
+                clearTimeout(connectTimer);
+                connectTimer = undefined;
+            }
+        };
+
+        const telemetry: ActiveRequestTelemetry = {
+            startedAt: performance.now(),
+            observedByChannel: false,
+            sendHeadersObserved: false,
+            bodyChunkSentBytes: 0,
+            bodySent: false,
+            responseHeadersReceived: false,
+            subPhase: 'connecting',
+            onSubPhase: detail => {
+                if (detail.subPhase !== 'connecting') clearConnectTimer();
+                hooks?.onSubPhase?.(detail);
+            },
+        };
+
+        if (connectAbort && connectTimeoutMs > 0) {
+            connectTimer = setTimeout(() => {
+                connectTimer = undefined;
+                if (!telemetry.sendHeadersObserved && !telemetry.responseHeadersReceived) {
+                    const timeoutErr = Object.assign(new Error('Proxy CONNECT timeout'), {
+                        code: 'UND_ERR_CONNECT_TIMEOUT',
+                    });
+                    connectAbort.abort(timeoutErr);
+                }
+            }, connectTimeoutMs);
+            connectTimer.unref?.();
+        }
+
         pendingSignals.set(signal, signals);
-        try { return await nativeFetch(request, dispatched); }
-        finally { pendingSignals.delete(signal); }
+        try {
+            const response = await requestTelemetryStorage.run(telemetry, () => nativeFetch(request, dispatched));
+            clearConnectTimer();
+            if (ephemeralDispatcher) {
+                const owned = ephemeralDispatcher;
+                void owned.close().catch(() => {}).finally(() => { ephemeralDispatchers.delete(owned); });
+            }
+            if (!holdPoolForBody) releasePool();
+            return {
+                response,
+                getTelemetry: (overrideSubPhase?: TransportSubPhase) => snapshotRequestTelemetry(telemetry, overrideSubPhase),
+                reportBodyError: (error: unknown) => {
+                    if (pool && isBrokenSocketError(error)) retirePool(pool);
+                },
+                releaseBody: releasePool,
+            };
+        } catch (error) {
+            clearConnectTimer();
+            const effectiveError = connectAbort?.signal.aborted && !telemetry.sendHeadersObserved && !telemetry.responseHeadersReceived
+                ? (connectAbort.signal.reason ?? error)
+                : error;
+            if (effectiveError && typeof effectiveError === 'object') {
+                errorToTelemetry.set(effectiveError, snapshotRequestTelemetry(telemetry));
+            }
+            if (pool && isBrokenSocketError(effectiveError)) retirePool(pool);
+            if (ephemeralDispatcher) {
+                const owned = ephemeralDispatcher;
+                void owned.destroy().catch(() => {}).finally(() => { ephemeralDispatchers.delete(owned); });
+            }
+            releasePool();
+            throw effectiveError;
+        } finally {
+            clearConnectTimer();
+            pendingSignals.delete(signal);
+        }
     };
+
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => (await executeFetch(input, init, undefined, false)).response;
+
     return {
         fetch: fetchImpl,
+        fetchWithTelemetry: (input, init, hooks) => executeFetch(input, init, hooks, true),
         diagnostics: Object.freeze(diagnostics),
         routeFor: url => selectRoute(requestUrl(url)).route,
+        stats: () => ({
+            activePools: activePools.size,
+            retiredPools: retiredPools.size,
+            ephemeralPools: ephemeralDispatchers.size,
+            totalRetired,
+            totalLargeProxyBypass,
+        }),
         close(): Promise<void> {
             if (closing) return closing;
             closed = true;
+            if (!diagnosticsReleased) {
+                diagnosticsReleased = true;
+                releaseTransportDiagnostics();
+            }
             shutdown.abort(new DOMException('供应商网络已经关闭', 'AbortError'));
-            closing = Promise.allSettled([...dispatchers.values()].map(dispatcher => dispatcher.destroy())).then(results => {
-                dispatchers.clear();
+            const allDispatchers = new Set<Dispatcher>([
+                ...[...activePools.values()].map(pool => pool.dispatcher),
+                ...[...retiredPools].map(pool => pool.dispatcher),
+                ...ephemeralDispatchers,
+            ]);
+            closing = Promise.allSettled([...allDispatchers].map(dispatcher => dispatcher.destroy())).then(results => {
+                activePools.clear();
+                retiredPools.clear();
+                ephemeralDispatchers.clear();
                 if (results.some(result => result.status === 'rejected')) {
                     throw new ProviderNetworkError('E_NETWORK_CLOSED', '供应商网络连接释放失败');
                 }

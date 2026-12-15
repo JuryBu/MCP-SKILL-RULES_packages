@@ -6,7 +6,16 @@ export type ProviderProtocol = 'compatible_chat' | 'gemini' | 'openai_responses'
 export type Acceptance = 'not_sent' | 'rejected' | 'accepted' | 'unknown';
 export type DispatchPhase = 'prepared' | 'reserved' | 'dispatching' | 'accepted' | 'committed' | 'rejected' | 'unknown';
 export type TransportPhase = 'preflight' | 'fetch_invoked' | 'response_headers' | 'response_body';
-export interface TransportCause { name: string; code?: string | number; causeCode?: string | number }
+export type TransportSubPhase = 'connecting' | 'sending_request' | 'awaiting_headers' | 'response_body';
+export interface TransportCause {
+    name: string;
+    code?: string | number;
+    causeCode?: string | number;
+    subPhase?: TransportSubPhase;
+    elapsedMs?: number;
+    reusedSocket?: boolean;
+    bytesWritten?: number;
+}
 export type StopKind = 'completed' | 'tool_calls' | 'paused' | 'truncated' | 'refused' | 'cancelled' | 'failed' | 'unknown';
 
 export interface RoutePolicy {
@@ -151,11 +160,20 @@ export interface ToolResult {
     nativeParts?: JsonObject[];
 }
 
+export interface RawProviderResponseRef {
+    artifactId: string;
+    objectHash: string;
+    bodySha256: string;
+    bodyBytes: number;
+    totalRawBytes: number;
+}
+
 export interface RawProviderResponse {
     httpStatus: number;
-    headers: Record<string, string>;
-    body: string;
-    json: JsonObject;
+    headers?: Record<string, string>;
+    body?: string;
+    json?: JsonObject;
+    rawRef?: RawProviderResponseRef;
     parseError?: 'invalid_json_or_non_object';
     stream?: { protocol: ProviderProtocol; complete: boolean; eventCount: number; displayThought?: string };
 }
@@ -187,6 +205,8 @@ export interface NormalizedResponse {
     providerResponseId: string | null;
     modelId: string | null;
     routeId: string | null;
+    requestModelId?: string;
+    requestEndpoint?: string;
     blocks: NativeBlock[];
     toolCalls: ToolCall[];
     stop: { kind: StopKind; native: JsonValue };
@@ -205,7 +225,13 @@ export interface HttpRequest {
     body?: string;
     timeoutMs: number;
     maxResponseBytes?: number;
-    onPhase?: (phase: TransportPhase, detail: { httpStatus?: number; route?: { route: string; source: string; reason: string; proxyConfigured: boolean } }) => void;
+    onPhase?: (phase: TransportPhase, detail: {
+        httpStatus?: number;
+        route?: { route: string; source: string; reason: string; proxyConfigured: boolean };
+        subPhase?: TransportSubPhase;
+        reusedSocket?: boolean;
+        bytesWritten?: number;
+    }) => void;
     onChunk?: (chunk: Uint8Array, response: { status: number; headers: Record<string, string> }) => void | Promise<void>;
 }
 

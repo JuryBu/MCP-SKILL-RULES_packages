@@ -3,10 +3,9 @@ import type { JsonObject, JsonValue } from '../protocol.js';
 import { normalizeUsage } from '../accounting/usage.js';
 import type { ModelEntry, ParameterSpec } from '../models/catalog.js';
 import type { Evidence } from '../models/evidence.js';
-import { arrayObjects, assembleResponse, checkToolResults, freezeOwned, gateDeclaredTools, immutableJson, mediaBlock, objectValue, parseArguments, requireRoute, stringValue, validateTools, verifySnapshot } from './assemble.js';
+import { arrayObjects, assembleResponse, checkToolResults, extractDisplayThought, freezeOwned, gateDeclaredTools, immutableJson, mediaBlock, objectValue, parseArguments, requireRoute, stringValue, validateTools, verifySnapshot, withRequestMetadata } from './assemble.js';
 import { attemptTimeout, bearerHeaders, decodeResponse, endpointUrl } from './http.js';
 import { requestProviderResponse } from './streaming.js';
-import { publicSummary } from './display-summary.js';
 import { providerRequestHeaders } from './request-identity.js';
 import type { DiscoveryPage, NativeBlock, NativeSendView, NormalizedResponse, ProviderAdapter, ProviderAttempt, ProviderProfile, RawProviderResponse, RequestSnapshot, SendContext, StopKind, ToolCall, ToolResult } from './types.js';
 
@@ -64,7 +63,8 @@ function normalizeCatalogModalities(values: string[] | null): string[] | null {
 }
 
 function normalizeChatResponse(attemptId: string, raw: RawProviderResponse): NormalizedResponse {
-    const data = raw.json;
+    const data = raw.json ?? {};
+    const headers = raw.headers ?? {};
     const choices = arrayObjects(data.choices);
     const blocks: NativeBlock[] = [];
     const toolCalls: ToolCall[] = [];
@@ -136,9 +136,9 @@ function normalizeChatResponse(attemptId: string, raw: RawProviderResponse): Nor
     if (problems.length && !['truncated', 'refused'].includes(stop)) stop = 'unknown';
     if (complete && !problems.length && stop === 'completed' && toolCalls.length) stop = 'tool_calls';
     if (complete && !blocks.length && !toolCalls.length && stop === 'completed') { stop = 'unknown'; problems.push('E_RESPONSE_EMPTY'); }
-    return freezeOwned({ attemptId, providerRequestId: raw.headers['x-request-id'] ?? raw.headers['request-id'] ?? null,
+    return freezeOwned({ attemptId, providerRequestId: headers['x-request-id'] ?? headers['request-id'] ?? null,
         providerResponseId: stringValue(data.id), modelId: stringValue(data.model), routeId: stringValue(data.provider),
-        ...publicSummary(raw, 'compatible_chat'), blocks, toolCalls, stop: { kind: stop, native: reasons }, usage: normalizeUsage('compatible_chat', data.usage),
+        ...extractDisplayThought(raw, 'compatible_chat'), blocks, toolCalls, stop: { kind: stop, native: reasons }, usage: normalizeUsage('compatible_chat', data.usage),
         raw, complete, canExecuteTools: complete && !problems.length && stop === 'tool_calls', replayMessages, problems });
 }
 
@@ -209,7 +209,7 @@ export class CompatibleChatAdapter implements ProviderAdapter {
             headers: { 'Content-Type': 'application/json', ...bearerHeaders(context.credential) },
             body, timeoutMs: attemptTimeout(attempt) }, normalizeChatResponse, signal);
         const names = arrayObjects((JSON.parse(body) as JsonObject).tools).map(tool => stringValue(objectValue(tool.function)?.name) ?? '');
-        return gateDeclaredTools(assembleResponse(attempt.attemptId, raw, normalizeChatResponse), names);
+        return withRequestMetadata(gateDeclaredTools(assembleResponse(attempt.attemptId, raw, normalizeChatResponse), names), attempt.snapshot);
     }
 
     async discover(profile: ProviderProfile, cursor: string | null, context: SendContext, signal?: AbortSignal): Promise<DiscoveryPage> {
@@ -220,13 +220,14 @@ export class CompatibleChatAdapter implements ProviderAdapter {
         const raw = decodeResponse(await context.transport.request({ method: 'GET', url: url.href,
             headers: providerRequestHeaders(profile, bearerHeaders(context.credential), { purpose: 'catalog', conversationId: context.conversationId }),
             timeoutMs: 10_000, maxResponseBytes: 4 * 1024 * 1024 }, signal));
-        if (!Array.isArray(raw.json.data) || raw.json.data.some(model => !objectValue(model))) {
+        const data = raw.json ?? {};
+        if (!Array.isArray(data.data) || data.data.some(model => !objectValue(model))) {
             throw new AgentFault('E_CATALOG_INCOMPLETE', '模型目录页缺少完整data数组');
         }
-        const hasMore = raw.json.has_more === true;
-        const nextCursor = stringValue(raw.json.next_cursor) ?? (hasMore ? stringValue(raw.json.last_id) : null);
+        const hasMore = data.has_more === true;
+        const nextCursor = stringValue(data.next_cursor) ?? (hasMore ? stringValue(data.last_id) : null);
         if (hasMore && !nextCursor) throw new AgentFault('E_CATALOG_INCOMPLETE', '模型目录声明有下一页但缺少游标');
-        return { models: raw.json.data as JsonObject[], nextCursor, complete: !hasMore && !nextCursor };
+        return { models: data.data as JsonObject[], nextCursor, complete: !hasMore && !nextCursor };
     }
 
     continueView(view: NativeSendView, response: NormalizedResponse, results: ToolResult[]): NativeSendView {

@@ -108,7 +108,7 @@ sandbox_agent显式传callerHost/callerConversationId/action/params，前两项�
 
 断连或结果未知时沿原clientCommandId、conversationId、runId、expectedRunEpoch及预算查回，停止自动重发收费动作。原outcome_unknown执行的本地工作和所属资源确认释放后，主调用方可显式runs.cancel(acknowledgeUnknown=true)结束本地等待。waitEnded=true时CLI仍返回7，原结果、副作用与费用未知状态及预留继续保留；旧error回执保持，新确认使用独立稳定命令号，新任务另行明确提交。
 
-保存方式为temporary、ttl（显式时长）与archive。保存策略变更先预览再确认，普通权限更新按当前版本及空闲资源检查执行。BPC（后台渐进压缩）依次取会话压缩模型、API全局压缩模型、当前任务模型，未另配时沿用当前模型。完整原文、图片及原生响应引用在所选保存生命周期内保留，用history和artifact命令查回原件。
+保存方式为temporary、ttl（显式时长）与archive。保存策略变更先预览再确认，普通权限更新按当前版本及空闲资源检查执行。BPC（后台渐进压缩）依次取会话压缩模型、API全局压缩模型、当前任务模型，未另配时自动降思考档并收窄摘要输出以兼顾质量与速度；也可通过conversations.create/update的options.compressionModelSelection与contextPolicy.localContextWindowTokens按单对话精细定制，并用conversations.context查看生效参数与调优提示。服务端已配event-hooks.json时，MCP发起的runs.start/startInteractive默认自动发射6态事件sandbox.run.<state>（无需每次手开，关闭传onTerminalEvent:{enabled:false}；订阅local_event匹配直接写顶层callerHost/callerConversationId，勿加payload.前缀）。查进度与结果首选runs.observe(view="summary"或"tail")（稳控10KiB内且含run.metrics与run.compaction），查近期对话首选conversations.export(format="markdown",lastRounds=5)（默认omit省略思考、fold折叠工具输出，支持thoughtMode/toolOutputMode/jsonl）。完整原文、图片及原生响应引用在所选保存生命周期内保留，用history和artifact命令查回原件。
 
 完整命令、字段和恢复示例见[CLI使用说明](src/agent-cli/README.md)。目标终端IME、字体与实体操作链，以及各真实供应商的模型能力，按对应版本与实际环境分别验收。
 

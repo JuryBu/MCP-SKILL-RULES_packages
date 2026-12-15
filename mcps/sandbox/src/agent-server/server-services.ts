@@ -7,7 +7,7 @@ import type { RunTerminalMeta, RunTerminalNotifyConfig, TerminalEventNotifier } 
 import { parseModelRules } from './delegation/rules.js';
 import { reconcileRunFailureView } from './run-failure-view.js';
 import { observationBytes, readBatch } from './rpc-observation.js';
-import { readAttemptArtifact, readableRunResult } from './rpc-failure-artifact.js';
+import { readAttemptArtifactAsync, readableRunResult } from './rpc-failure-artifact.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ClientIdentity, JsonObject, JsonValue, RpcResult } from './protocol.js';
@@ -38,6 +38,8 @@ import { ToolRouter } from './tools/router.js';
 import type { BoundToolContext, TrustedToolContext } from './tools/types.js';
 import { ApprovalLedger } from './security/approvals.js';
 import { createContextServerAdapter } from './context/server-adapter.js';
+import { automaticRootOutputCeiling } from './context/compression-defaults.js';
+import { resolveLayeredModelSelection, resolveOptionModelSelection } from './context/model-selection.js';
 import { recordHistoryHit } from './context/feedback.js';
 import { injectSummaryText } from './context/service.js';
 import { createToolDeliveryStore } from './context/tool-delivery.js';
@@ -75,7 +77,7 @@ import { selectChildTools } from './delegation/tool-policy.js';
 import type { PreparedChild } from './delegation/contracts.js';
 import { createDelegationCatalog } from './models/delegation-catalog.js';
 import { selectedInputSource } from './selected-input.js';
-import { estimateNativeTextView, nativeViewHasMedia } from './context/input-estimate.js';
+import { estimateNativeMultimodalView, estimateNativeTextView, nativeViewHasMedia } from './context/input-estimate.js';
 import type { ContextViewEstimator } from './context/contracts.js';
 import { controlKey, requireControl } from './controller.js';
 import type { ControlLease } from './controller.js';
@@ -137,9 +139,12 @@ function modalities(view: import('./providers/types.js').NativeSendView): string
         if (!value || typeof value !== 'object' || depth > 12) return;
         if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
         const object = value as Record<string, unknown>;
-        const mime = typeof object.mimeType === 'string' ? object.mimeType : typeof object.mime_type === 'string' ? object.mime_type : null;
+        const mime = typeof object.mimeType === 'string' ? object.mimeType
+            : typeof object.mime_type === 'string' ? object.mime_type
+                : typeof object.media_type === 'string' ? object.media_type : null;
         if (mime) result.add(mime.split('/')[0]);
-        if (object.type === 'image_url' || object.type === 'input_image') result.add('image');
+        if (object.type === 'image_url' || object.type === 'input_image' || object.type === 'image') result.add('image');
+        if (object.type === 'document' && !mime) result.add('application');
         for (const [name, item] of Object.entries(object)) if (name !== 'data' && name !== 'dataBase64') visit(item, depth + 1);
     };
     visit(view, 0);
@@ -233,15 +238,24 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     if (value === undefined) throw new AgentFault('NOT_FOUND', '恢复估计原文不存在');
                     return value;
                 } };
-            const profileId = String(conversationOptions.profileId ?? '');
+            const resolvedRecoverySel = resolveLayeredModelSelection(origin?.value.options as Record<string, unknown> | undefined, conversation.value.options as Record<string, unknown> | undefined);
+            const profileId = resolvedRecoverySel.profileId ?? '';
             const profile = await provider.profiles.get(profileId);
-            const modelId = String(conversationOptions.modelId ?? profile?.defaultModel ?? '');
+            const modelId = resolvedRecoverySel.modelId ?? profile?.defaultModel ?? '';
             if (!profile || candidate.snapshot.requestBudget && candidate.snapshot.requestBudget.modelId !== modelId) throw new AgentFault('MODEL_STALE', '恢复估计须保持原前台模型身份');
             const { catalog, entry } = await provider.models.get(profileId, modelId);
             const root = await provider.ledger.read(execution.rootBudgetId);
-            const parameters = { ...(conversationOptions.parameters as JsonObject | undefined), maxOutputTokens: root.budget.maxOutputTokens };
+            const recoveryParams = conversationOptions.parameters && typeof conversationOptions.parameters === 'object'
+                ? conversationOptions.parameters as JsonObject : {};
+            const requestedRecoveryMaxOutput = count(
+                recoveryParams.maxOutputTokens ?? profile.parameterDefaults.maxOutputTokens,
+                defaultOutputBudget(entry, root.budget.mode === 'metered', conversationOptions.contextPolicy),
+                '最大输出token',
+            );
+            const recoveryMaxOutputTokens = Math.min(root.budget.maxOutputTokens, requestedRecoveryMaxOutput);
+            const parameters = { ...recoveryParams, maxOutputTokens: recoveryMaxOutputTokens };
             const selected: ExecutionPlan = { profile, modelId, adapter: provider.adapterFor(profile.protocol), parameters,
-                rootBudgetId: execution.rootBudgetId, deadlineAt: execution.deadlineAt, maxOutputTokens: root.budget.maxOutputTokens,
+                rootBudgetId: execution.rootBudgetId, deadlineAt: execution.deadlineAt, maxOutputTokens: recoveryMaxOutputTokens,
                 maxModelCalls: root.budget.maxModelCalls, toolNames: selectRequestedTools(conversationOptions, profile, entry),
                 catalogVersion: catalog.catalogVersion, capabilityVersion: 'catalog-validated-at-send', priceVersion: entry.pricing.value?.priceVersion ?? null };
             const trusted = await toolContext(context);
@@ -297,9 +311,12 @@ export async function createAgentServices(options: ServerServiceOptions) {
             const nativeGemini = plan.profile.protocol === 'gemini' && plan.profile.routePolicy.kind === 'direct';
             const countText = nativeGemini && new URL(plan.profile.baseUrl).origin === 'https://generativelanguage.googleapis.com';
             const estimateView: ContextViewEstimator = async (view, details) => {
+                if (!nativeGemini) return estimateNativeMultimodalView(view, details);
                 const hasMedia = nativeViewHasMedia(view);
                 const counterKey = `${plan.profile.profileId}:${plan.profile.revision}:${plan.profile.credentialGeneration}:${plan.modelId}`;
-                if ((!countText || Date.now() < (tokenCountCooldowns.get(counterKey) ?? 0)) && !hasMedia) return estimateNativeTextView(view, details);
+                const inCooldown = Date.now() < (tokenCountCooldowns.get(counterKey) ?? 0);
+                if (!countText && inCooldown) return hasMedia ? estimateNativeMultimodalView(view, details) : estimateNativeTextView(view, details);
+                if ((!countText || inCooldown) && !hasMedia) return estimateNativeTextView(view, details);
                 const viewHash = createHash('sha256').update(canonicalJson(view)).digest('hex');
                 const parametersHash = createHash('sha256').update(canonicalJson(plan.parameters)).digest('hex');
                 const key = `${context.snapshot.conversationId}:${context.snapshot.runId}:${context.snapshot.runEpoch}:${plan.profile.revision}:${plan.profile.credentialGeneration}:${plan.modelId}:${parametersHash}:${viewHash}`;
@@ -323,7 +340,15 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     counted = await entry.value;
                     tokenCountCooldowns.delete(counterKey);
                 } catch (error) {
-                    if (context.signal.aborted || hasMedia || !(error instanceof AgentFault) || error.code !== 'E_COUNT_TOKENS_TIMEOUT') throw error;
+                    if (context.signal.aborted) throw error;
+                    // Non-official Gemini reverse proxy may not implement :countTokens; degrade to local multimodal estimation
+                    // (marks confidence='estimated' & inputUpperBoundReliable=false so hard budgets still reject safely)
+                    if (!countText) {
+                        tokenCountCooldowns.set(counterKey, Date.now() + 60_000);
+                        while (tokenCountCooldowns.size > 32) tokenCountCooldowns.delete(tokenCountCooldowns.keys().next().value!);
+                        return estimateNativeMultimodalView(view, details);
+                    }
+                    if (hasMedia || !(error instanceof AgentFault) || error.code !== 'E_COUNT_TOKENS_TIMEOUT') throw error;
                     tokenCountCooldowns.set(counterKey, Date.now() + 60_000);
                     while (tokenCountCooldowns.size > 32) tokenCountCooldowns.delete(tokenCountCooldowns.keys().next().value!);
                     await options.store.commitTransition({ expected: [], contents: [{ conversationId: context.snapshot.conversationId,
@@ -339,7 +364,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     return estimateNativeTextView(view, details);
                 }
                 return { rules: 0, schema: 0, native: counted.inputTokens, summary: 0, retained: 0,
-                    media: 0, protocol: 0, confidence: 'actual', totalInputTokens: counted.inputTokens,
+                    media: 0, protocol: 0, confidence: 'actual', inputUpperBoundReliable: true, totalInputTokens: counted.inputTokens,
                     tokenCountEvidence: { source: 'provider_native_count_tokens', scope: 'complete_native_input', protocol: plan.adapter.protocol,
                         profileId: counted.source.profileId, profileRevision: counted.source.profileRevision,
                         credentialGeneration: counted.source.credentialGeneration, modelId: counted.source.modelId,
@@ -392,7 +417,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     selection: inputSelections.get(plan)
                         ?? { profile: plan.profile, entry: (await provider.models.get(plan.profile.profileId, plan.modelId)).entry,
                             selectionSource: selectedInputSource(context) }, signal: context.signal }),
-                ...(nativeGemini ? { estimateView } : {}) };
+                estimateView };
         } });
     tools.setHistory({
         readHistory: query => workspaceHistory.readHistory(query),
@@ -534,10 +559,9 @@ export async function createAgentServices(options: ServerServiceOptions) {
         const convOpts = conversation?.value.options ?? {};
         const runVal = run?.value;
         const runOpts = runVal?.options ?? {};
-        const profileId = typeof runOpts.profileId === 'string' ? runOpts.profileId
-            : typeof convOpts.profileId === 'string' ? convOpts.profileId : null;
-        const modelId = typeof runOpts.modelId === 'string' ? runOpts.modelId
-            : typeof convOpts.modelId === 'string' ? convOpts.modelId : null;
+        const runSel = resolveLayeredModelSelection(runOpts, convOpts);
+        const profileId = runSel.profileId;
+        const modelId = runSel.modelId;
         const callerHost = typeof runVal?.callerHost === 'string' ? runVal.callerHost
             : typeof conversation?.value.callerHost === 'string' ? conversation.value.callerHost : null;
         const callerConversationId = typeof runVal?.callerConversationId === 'string' ? runVal.callerConversationId
@@ -558,8 +582,8 @@ export async function createAgentServices(options: ServerServiceOptions) {
             runId,
             callerHost,
             callerConversationId,
-            modelId,
-            profileId,
+            modelId: modelId ?? null,
+            profileId: profileId ?? null,
             artifactCount,
             ...(notify ? { notify } : {}),
         };
@@ -687,12 +711,13 @@ export async function createAgentServices(options: ServerServiceOptions) {
         principalId: (context.snapshot.initiator as ClientIdentity | undefined)?.principalId ?? options.authority.principalId, signal: context.signal });
 
     const plan = async (context: ExecutorContext): Promise<ExecutionPlan> => {
-        const profileId = context.conversationOptions.profileId;
-        if (typeof profileId !== 'string' || !profileId) throw new AgentFault('E_PROFILE_REQUIRED', '先选择本次使用的API配置');
+        const planSel = resolveOptionModelSelection(context.conversationOptions);
+        const profileId = planSel.profileId;
+        if (!profileId) throw new AgentFault('E_PROFILE_REQUIRED', '先选择本次使用的API配置');
         const childPlan = context.snapshot.parentRunId ? context.snapshot.delegationPlan as PreparedChild | undefined : undefined;
         const profile = await provider.profiles.get(profileId, childPlan?.profileRevision);
         if (!profile) throw new AgentFault('E_PROFILE_NOT_FOUND', 'API配置不存在或已停用');
-        const modelId = typeof context.conversationOptions.modelId === 'string' ? context.conversationOptions.modelId : profile.defaultModel;
+        const modelId = planSel.modelId ?? profile.defaultModel;
         if (!modelId) throw new AgentFault('E_MODEL_REQUIRED', '先选择本次使用的模型');
         assertChildModel(context, profile, modelId);
         if (!childPlan && (context.conversationOptions.allowInternalAgents === true || context.conversationOptions.allowSubagents === true)) {
@@ -720,10 +745,12 @@ export async function createAgentServices(options: ServerServiceOptions) {
         }
         const requestedMaxOutputTokens = count(budget.maxOutputTokens ?? parameters.maxOutputTokens ?? profile.parameterDefaults.maxOutputTokens,
             defaultOutputBudget(entry, budget.costMode === 'metered' && !childPlan, context.conversationOptions.contextPolicy), '最大输出token');
+        const implicitMeteredRoot = !existingRootBudget && !inheritedBudget && !childPlan
+            && budget.costMode === 'metered' && budget.maxOutputTokens === undefined;
         const budgetMaxOutputTokens = existingRootBudget && budget.maxOutputTokens === undefined
-            ? existingRootBudget.maxOutputTokens : requestedMaxOutputTokens;
-        const requestMaxOutputTokens = existingRootBudget && budget.maxOutputTokens === undefined
-            ? Math.min(existingRootBudget.maxOutputTokens, requestedMaxOutputTokens) : budgetMaxOutputTokens;
+            ? existingRootBudget.maxOutputTokens
+            : automaticRootOutputCeiling(requestedMaxOutputTokens, implicitMeteredRoot);
+        const requestMaxOutputTokens = Math.min(budgetMaxOutputTokens, requestedMaxOutputTokens);
         const maxModelCalls = count(budget.maxModelCalls, 128, '模型调用次数');
         const deadlineAt = typeof budget.deadlineAt === 'string' ? budget.deadlineAt : String(context.snapshot.deadlineAt ?? '');
         const metered = budget.costMode === 'metered';
@@ -792,14 +819,19 @@ export async function createAgentServices(options: ServerServiceOptions) {
             return delivery.sent;
         },
         prepareView: (context, selected, input) => configurationBridge.prepareView(() => contextService.prepareView(context, selected, input)),
-        postStep: contextService.postStep,
+        recordCommittedInput: input => { contextService.recordCommittedInput(input); },
+        readCompactionProgress: conversationId => contextService.getCompactionProgress?.(conversationId) ?? null,
+        takeCompactionIntervals: (conversationId, runId, runEpoch) =>
+            (contextService as unknown as {
+                takeCompactionIntervals?: (cid: string, rId: string, rEpoch: number) => Array<{ candidateId: string; startedAt: string; endedAt: string }>;
+            }).takeCompactionIntervals?.(conversationId, runId, runEpoch) ?? [],
         prepareRequest: async (context, selected, input) => {
             const { entry } = await provider.models.get(selected.profile.profileId, selected.modelId);
             if (entry.contextWindow.value === null) throw new AgentFault('E_CONTEXT_LIMIT_UNKNOWN', '当前模型缺少可核实的上下文上界');
             const estimate = contextService.readPreparedEstimate({ conversationId: context.snapshot.conversationId,
                 view: input.view, modelId: selected.modelId });
-            if (!estimate || !['actual', 'conservative'].includes(estimate.confidence)) {
-                throw new AgentFault('E_CONTEXT_ESTIMATE_REQUIRED', '当前原生视图缺少匹配版本的实际计数或保守占用上界');
+            if (!estimate || !['actual', 'conservative', 'estimated'].includes(estimate.confidence)) {
+                throw new AgentFault('E_CONTEXT_ESTIMATE_REQUIRED', '当前原生视图缺少匹配版本的实际计数或估算占用上界');
             }
             assertChildContextBudget(context, estimate.inputTokens);
             const outputModalities = Array.isArray(selected.parameters.responseModalities)
@@ -807,13 +839,21 @@ export async function createAgentServices(options: ServerServiceOptions) {
             const prepared = await provider.prepareRequest({ rootBudgetId: selected.rootBudgetId, profileId: selected.profile.profileId, modelId: selected.modelId,
                 parameters: selected.parameters, view: input.view, versions: input.versions,
                 inputModalities: modalities(input.view), outputModalities, inputTokenUpperBound: estimate.inputTokens,
-                inputUpperBoundReliable: true, maxOutputTokens: selected.maxOutputTokens, deadlineAt: selected.deadlineAt });
+                inputUpperBoundReliable: estimate.inputUpperBoundReliable ?? (estimate.confidence !== 'estimated'),
+                maxOutputTokens: selected.maxOutputTokens, deadlineAt: selected.deadlineAt });
             assertChildModel(context, prepared.snapshot.profile, prepared.snapshot.modelId);
             return prepared;
         },
         publish: options.publish ?? ((context, response) => media.publish(context, response)),
-        release: context => releaseExecutionResources(
-            () => contextService.finishExecution(context),
+        release: (context, drainMode = 'normal', onCompactionDrainInterval) => releaseExecutionResources(
+            async () => {
+                const startMono = performance.now();
+                try {
+                    return await contextService.finishExecution(context, drainMode);
+                } finally {
+                    onCompactionDrainInterval?.(startMono, performance.now());
+                }
+            },
             async () => tools.release(await toolContext(context))),
     });
 
@@ -877,6 +917,14 @@ export async function createAgentServices(options: ServerServiceOptions) {
                         defaultOutputBudgetRange: [4096, 32768],
                         defaultLongThinkingOutputBudgetMax: 131072,
                     },
+                    quickStartHints: {
+                        quickStart: '四步开箱：① profiles.list 选 profileId → ② models.list / models.get 查模型能力 → ③ conversations.create(retention, options:{profileId, modelId}) 建会话 → ④ runs.startInteractive 发任务。',
+                        compaction: '未单独指定压缩模型时默认自动降档思考并收窄摘要输出上限；需自定义快模型或压缩窗口可在 conversations.create/update 设 options.compressionModelSelection 与 options.contextPolicy.localContextWindowTokens。',
+                        terminalEvents: options.terminalNotifier?.getStats()?.emitterConfigured
+                            ? '已配置本机事件发射器：MCP 发起的 run 默认自动发射 6 态事件 sandbox.run.<state>；如需关闭传 onTerminalEvent:{enabled:false}，定向分组传 onTerminalEvent:{enabled:true,topic:"sandbox.run.<组名>"}。'
+                            : '未配置本机 event-hooks.json 事件发射器，默认仅本地 JSONL 留档。',
+                        observeAndExport: '查单条 run 进展/终态优先用 runs.observe(view="summary"|"tail")；看可读历史优先用 conversations.export(format="markdown", lastRounds=5)。',
+                    },
                     capabilities: { ...capabilities,
                         automaticModelExecution: true,
                         terminalEventNotify: Boolean(options.terminalNotifier),
@@ -884,16 +932,41 @@ export async function createAgentServices(options: ServerServiceOptions) {
             }
             if (method === 'runs.get') {
                 const result = await options.runtime.dispatch(method, params, client);
+                if (result.ok && result.data && typeof result.data === 'object') {
+                    const run = result.data as Record<string, unknown>;
+                    const activeState = typeof run.state === 'string' && ['accepted', 'queued', 'running', 'waiting', 'stopping', 'recovering'].includes(run.state);
+                    const cid = activeState ? (typeof run.conversationId === 'string' ? run.conversationId : String(params.conversationId ?? '')) : '';
+                    const progress = cid ? contextService.getCompactionProgress?.(cid) ?? null : null;
+                    if (progress && progress.runId === run.runId && progress.runEpoch === run.runEpoch) {
+                        run.compaction = progress;
+                    }
+                }
                 return readableRunResult(await reconcileRunFailureView(result, { readBudget: rootBudgetId => accountingPort.read(rootBudgetId),
                     readAttempt: attemptId => journal.readAttempt(attemptId) }));
             }
             if (method === 'runs.observe') {
                 const result = await options.runtime.dispatch(method, params, client);
                 if (!result.ok) return result;
-                const observed = result.data as { run: unknown };
-                const presentation = readableRunResult({ ok: true, data: observed.run }).presentation;
+                const observed = result.data as { run: Record<string, unknown> };
+                const activeState = typeof observed.run?.state === 'string' && ['accepted', 'queued', 'running', 'waiting', 'stopping', 'recovering'].includes(observed.run.state);
+                const cid = activeState ? (typeof observed.run?.conversationId === 'string' ? observed.run.conversationId : String(params.conversationId ?? '')) : '';
+                const progress = cid ? contextService.getCompactionProgress?.(cid) ?? null : null;
+                if (progress && progress.runId === observed.run?.runId && progress.runEpoch === observed.run?.runEpoch) {
+                    observed.run.compaction = progress;
+                }
+                const reconciled = await reconcileRunFailureView({ ok: true, data: observed.run as unknown as JsonValue }, {
+                    readBudget: rootBudgetId => accountingPort.read(rootBudgetId),
+                    readAttempt: attemptId => journal.readAttempt(attemptId),
+                });
+                if (reconciled.ok && reconciled.data && typeof reconciled.data === 'object') {
+                    observed.run = reconciled.data as Record<string, unknown>;
+                }
+                const presentation = readableRunResult({ ok: true, data: observed.run as unknown as JsonValue }).presentation;
                 const rendered = presentation ? { ...result, presentation } : result;
-                return observationBytes(rendered) <= Number(params.maxBytes ?? 256 * 1024) ? rendered : result;
+                const defaultBudget = params.view === 'summary' || params.view === 'tail' ? 9216 : 256 * 1024;
+                const alertRunState = typeof observed.run?.state === 'string' && ['paused', 'failed', 'outcome_unknown', 'cancelled'].includes(observed.run.state);
+                const effectiveBudget = Math.max(Number(params.maxBytes ?? defaultBudget), alertRunState && presentation ? defaultBudget + 2048 : defaultBudget);
+                return observationBytes(rendered) <= effectiveBudget ? rendered : result;
             }
             const configurationResult = await configuration.dispatch(method, params, client);
             if (configurationResult) return configurationResult;
@@ -1116,8 +1189,8 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 if (conversationId) {
                     const authorized = await options.runtime.dispatch('conversations.get', { conversationId }, client);
                     if (!authorized.ok) return authorized;
-                    const conversation = authorized.data as { options?: { profileId?: string } };
-                    profileId ??= conversation.options?.profileId;
+                    const conversation = authorized.data as { options?: Record<string, unknown> };
+                    profileId ??= resolveOptionModelSelection(conversation.options).profileId ?? undefined;
                     let cursor: string | undefined;
                     do {
                         const page = await options.store.listRecords<{ rootRunId: string; runId: string }>({
@@ -1289,12 +1362,13 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     conversationId, kind: 'conversation', id: conversationId });
                 controller.signal.throwIfAborted();
                 const selected = conversation?.value.options;
-                if (typeof selected?.profileId !== 'string') throw new AgentFault('E_PROFILE_REQUIRED', '先选择本次使用的API配置');
-                const profile = await provider.profiles.get(selected.profileId);
+                const countSel = resolveOptionModelSelection(selected);
+                if (!countSel.profileId) throw new AgentFault('E_PROFILE_REQUIRED', '先选择本次使用的API配置');
+                const profile = await provider.profiles.get(countSel.profileId);
                 controller.signal.throwIfAborted();
                 if (!profile) throw new AgentFault('E_PROFILE_NOT_FOUND', 'API配置不存在或已停用');
                 if (profile.protocol !== 'gemini' || profile.routePolicy.kind !== 'direct') throw new AgentFault('E_COUNT_TOKENS_UNAVAILABLE', '当前原生计数仅支持Gemini协议直接路由');
-                const modelId = typeof selected.modelId === 'string' ? selected.modelId : profile.defaultModel;
+                const modelId = countSel.modelId ?? profile.defaultModel;
                 if (!modelId) throw new AgentFault('E_MODEL_REQUIRED', '先选择本次计数使用的模型');
                 const { entry } = await provider.models.get(profile.profileId, modelId);
                 controller.signal.throwIfAborted();
@@ -1302,7 +1376,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     params.input as JsonValue, { profile, entry }, controller.signal);
                 controller.signal.throwIfAborted();
                 const counted = await provider.countRequestTokens(profile.profileId, modelId, view, controller.signal,
-                    deadlineAt, (selected.parameters ?? {}) as JsonObject, { conversationId });
+                    deadlineAt, (selected?.parameters ?? {}) as JsonObject, { conversationId });
                 return { ok: true, data: { ...counted, scope: 'provided_input_only', automaticHistoryIncluded: false,
                     generationRequests: 0, historyWrites: 0, budgetMutations: 0 } as unknown as JsonValue };
                 };
@@ -1339,9 +1413,21 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 if (!allowed.ok) return allowed;
                 const attemptId = String(params.artifactId).slice('attempt:'.length);
                 if (!attemptId) throw new AgentFault('INVALID_PARAMS', '原尝试引用缺少attemptId');
-                return { ok: true, data: readAttemptArtifact(await journal.readAttempt(attemptId), {
-                    conversationId: String(params.conversationId), attemptId, offset: Number(params.offset), maxBytes: Number(params.maxBytes) }),
-                    eventCursor: allowed.eventCursor };
+                const conversationId = String(params.conversationId);
+                const record = await journal.readAttempt(attemptId);
+                const artifact = await readAttemptArtifactAsync(record, {
+                    conversationId,
+                    attemptId,
+                    offset: Number(params.offset),
+                    maxBytes: Number(params.maxBytes),
+                    readRawObject: async rawRef => {
+                        const val = await options.store.readContent(conversationId, rawRef.artifactId);
+                        return val && typeof val === 'object' && !Array.isArray(val)
+                            ? val as Record<string, unknown>
+                            : typeof val === 'string' ? val : undefined;
+                    },
+                });
+                return { ok: true, data: artifact, eventCursor: allowed.eventCursor };
             }
             if (method === 'conversations.readArtifact' && (String(params.artifactId).startsWith('attachment:')
                 || String(params.artifactId).startsWith('media:'))) {
@@ -1363,13 +1449,36 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     kind: 'conversation', id: String(params.conversationId) });
                 const run = method === 'runs.resume' ? await options.store.getRecord<{ options?: Record<string, unknown> }>({
                     conversationId: String(params.conversationId), kind: 'run', id: String(params.runId) }) : undefined;
-                const selected = { ...conversation?.value.options, ...run?.value.options,
-                    ...(params.options && typeof params.options === 'object' ? params.options as Record<string, unknown> : {}) };
-                if (typeof selected.profileId === 'string' && selected.profileId) {
+                const startSel = resolveLayeredModelSelection(
+                    params.options && typeof params.options === 'object' ? params.options as Record<string, unknown> : undefined,
+                    run?.value.options,
+                    conversation?.value.options,
+                );
+                if (startSel.profileId) {
                     if (!executorActivated) { await options.runtime.setExecutor(executor); executorActivated = true; }
                 } else throw new AgentFault('E_PROFILE_REQUIRED', '先选择本次使用的API配置');
             }
-            return options.runtime.dispatch(method, params, client);
+            const dispatched = await options.runtime.dispatch(method, params, client);
+            if (method === 'conversations.create' && dispatched.ok && dispatched.data && typeof dispatched.data === 'object') {
+                const emitterConfigured = Boolean(options.terminalNotifier?.getStats()?.emitterConfigured);
+                return {
+                    ...dispatched,
+                    data: {
+                        ...(dispatched.data as Record<string, unknown>),
+                        terminalEventDefaults: emitterConfigured
+                            ? {
+                                autoEmit: true,
+                                defaultTopicPattern: 'sandbox.run.<state>',
+                                disableWith: { onTerminalEvent: { enabled: false } },
+                            }
+                            : {
+                                autoEmit: false,
+                                localJsonlOnly: true,
+                            },
+                    },
+                };
+            }
+            return dispatched;
         } catch (error) { return failure(error); }
     };
 

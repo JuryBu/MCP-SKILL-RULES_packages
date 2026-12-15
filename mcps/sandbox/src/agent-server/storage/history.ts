@@ -5,7 +5,7 @@ import type { JsonValue } from '../protocol.js';
 import { MAX_PAGE_BYTES } from './internal.js';
 import type { SqlDatabase, SqlRow } from './internal.js';
 import type { HistoryItem, HistoryMetadata, HistoryPage, HistoryQuery, HistoryMetadataQuery, HistoryMetadataResult } from './port.js';
-import { normalizeHistoryMetadataQuery, projectHistoryMetadata } from './port.js';
+import { EMPTY_JSON_ARRAY_BYTES, inlineHistoryValue, jsonArrayEntryBytes, normalizeHistoryMetadataQuery, projectHistoryMetadata } from './port.js';
 import { ObjectFiles, sha256, storagePath } from './objects.js';
 
 const HISTORY_PAGE_WORK_MS = 10;
@@ -97,7 +97,7 @@ export function readHistory(database: SqlDatabase, files: ObjectFiles, root: str
             cursor.startRound, cursor.startRound, cursor.endRound, cursor.endRound, limit + 1);
     const items: HistoryItem[] = [];
     const descriptors = new Map<string, number>();
-    let bytes = 0;
+    let bytes = EMPTY_JSON_ARRAY_BYTES;
     try {
         for (const row of rows) {
             if (items.length === limit || (items.length > 0 && performance.now() - startedAt >= HISTORY_PAGE_WORK_MS)) break;
@@ -106,18 +106,20 @@ export function readHistory(database: SqlDatabase, files: ObjectFiles, root: str
                 contentId: frame.contentId, kind: String(row.kind), roundId: row.round_id === null ? null : String(row.round_id),
                 stepId: row.step_id === null ? null : String(row.step_id),
                 objectRef: { hash: String(row.object_hash), rawBytes: Number(row.raw_bytes) } };
-            const referenceBytes = Buffer.byteLength(canonicalJson(item));
-            if (bytes + referenceBytes > maxBytes) break;
-            if (query.includeValues !== false && Number(row.raw_bytes) <= 64 * 1024 && bytes + referenceBytes + Number(row.raw_bytes) + 16 <= maxBytes) {
-                item.value = files.read(database, String(row.object_hash)) as JsonValue;
+            delete item.value;
+            const referenceBytes = jsonArrayEntryBytes(item, items.length);
+            if (bytes + referenceBytes > maxBytes) {
+                if (!items.length) throw new AgentFault('FRAME_TOO_LARGE', '历史引用超过当前分页预算', { requiredBytes: bytes + referenceBytes });
+                break;
             }
-            const itemBytes = Buffer.byteLength(canonicalJson(item));
-            if (bytes + itemBytes > maxBytes) break;
+            const itemBytes = query.includeValues !== false
+                ? inlineHistoryValue(item, referenceBytes, maxBytes - bytes, () => files.read(database, item.objectRef.hash) as JsonValue)
+                : referenceBytes;
             items.push(item);
             bytes += itemBytes;
             cursor.lastSeq = item.seq;
         }
-        if (rows.length && !items.length) throw new AgentFault('FRAME_TOO_LARGE', '历史引用超过当前分页预算');
+        if (bytes > maxBytes) throw new AgentFault('FRAME_TOO_LARGE', '空历史数组超过当前分页预算', { requiredBytes: bytes });
         const hasMore = items.length < rows.length;
         return { items, hasMore, nextCursor: hasMore ? Buffer.from(JSON.stringify(cursor)).toString('base64url') : null,
             historyEpoch, appendSeq: cursor.throughSeq, viewRevision: Number(conversation.view_revision) };

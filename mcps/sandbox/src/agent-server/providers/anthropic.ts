@@ -1,17 +1,17 @@
 import { AgentFault } from '../protocol.js';
 import type { JsonObject } from '../protocol.js';
 import { normalizeUsage } from '../accounting/usage.js';
-import { arrayObjects, assembleResponse, checkToolResults, freezeOwned, gateDeclaredTools, immutableJson, mediaBlock, objectValue, requireRoute, stringValue, validateTools, verifySnapshot } from './assemble.js';
+import { arrayObjects, assembleResponse, checkToolResults, extractDisplayThought, freezeOwned, gateDeclaredTools, immutableJson, mediaBlock, objectValue, requireRoute, stringValue, validateTools, verifySnapshot, withRequestMetadata } from './assemble.js';
 import { attemptTimeout, decodeResponse, endpointUrl } from './http.js';
 import { requestProviderResponse } from './streaming.js';
-import { publicSummary } from './display-summary.js';
 import { providerRequestHeaders } from './request-identity.js';
 import type { DiscoveryPage, NativeBlock, NativeSendView, NormalizedResponse, ProviderAdapter, ProviderAttempt, ProviderProfile, RawProviderResponse, RequestSnapshot, SendContext, StopKind, ToolCall, ToolResult } from './types.js';
 
 const reserved = new Set(['model', 'messages', 'input', 'contents', 'tools', 'stream', 'system', 'headers']);
 
 export function normalizeAnthropicResponse(attemptId: string, raw: RawProviderResponse): NormalizedResponse {
-    const data = raw.json;
+    const data = raw.json ?? {};
+    const headers = raw.headers ?? {};
     const content = arrayObjects(data.content);
     const blocks: NativeBlock[] = [];
     const toolCalls: ToolCall[] = [];
@@ -46,8 +46,8 @@ export function normalizeAnthropicResponse(attemptId: string, raw: RawProviderRe
     if (stop === 'tool_calls' && !toolCalls.length) problems.push('E_TOOL_ARGUMENTS');
     if (new Set(toolCalls.map(call => call.callId)).size !== toolCalls.length) problems.push('E_TOOL_PAIRING');
     if (problems.length && stop !== 'refused' && stop !== 'truncated') stop = 'unknown';
-    return freezeOwned({ attemptId, providerRequestId: raw.headers['request-id'] ?? null, providerResponseId: stringValue(data.id),
-        ...publicSummary(raw, 'anthropic'), modelId: stringValue(data.model), routeId: null, blocks, toolCalls, stop: { kind: stop, native: reason }, usage: normalizeUsage('anthropic', data.usage),
+    return freezeOwned({ attemptId, providerRequestId: headers['request-id'] ?? null, providerResponseId: stringValue(data.id),
+        ...extractDisplayThought(raw, 'anthropic'), modelId: stringValue(data.model), routeId: null, blocks, toolCalls, stop: { kind: stop, native: reason }, usage: normalizeUsage('anthropic', data.usage),
         raw, complete, canExecuteTools: complete && !problems.length && stop === 'tool_calls', replayMessages: [{ role: 'assistant', content: data.content ?? [] }], problems });
 }
 
@@ -85,7 +85,7 @@ export class AnthropicAdapter implements ProviderAdapter {
             headers: { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01', ...(context.credential ? { 'x-api-key': context.credential } : {}) },
             body: attempt.snapshot.body, timeoutMs: attemptTimeout(attempt) }, normalizeAnthropicResponse, signal);
         const names = arrayObjects((JSON.parse(attempt.snapshot.body) as JsonObject).tools).map(tool => stringValue(tool.name) ?? '');
-        return gateDeclaredTools(assembleResponse(attempt.attemptId, raw, normalizeAnthropicResponse), names);
+        return withRequestMetadata(gateDeclaredTools(assembleResponse(attempt.attemptId, raw, normalizeAnthropicResponse), names), attempt.snapshot);
     }
 
     async discover(profile: ProviderProfile, cursor: string | null, context: SendContext, signal?: AbortSignal): Promise<DiscoveryPage> {
@@ -95,11 +95,12 @@ export class AnthropicAdapter implements ProviderAdapter {
         const raw = decodeResponse(await context.transport.request({ method: 'GET', url: url.href, timeoutMs: 10_000, maxResponseBytes: 4 * 1024 * 1024,
             headers: providerRequestHeaders(profile, { 'anthropic-version': '2023-06-01', ...(context.credential ? { 'x-api-key': context.credential } : {}) },
                 { purpose: 'catalog', conversationId: context.conversationId }) }, signal));
-        if (!Array.isArray(raw.json.data) || raw.json.data.some(value => !objectValue(value))) throw new AgentFault('E_CATALOG_INCOMPLETE', 'Anthropic模型目录缺少完整data数组');
-        const hasMore = raw.json.has_more === true;
-        const nextCursor = hasMore ? stringValue(raw.json.last_id) : null;
+        const data = raw.json ?? {};
+        if (!Array.isArray(data.data) || data.data.some(value => !objectValue(value))) throw new AgentFault('E_CATALOG_INCOMPLETE', 'Anthropic模型目录缺少完整data数组');
+        const hasMore = data.has_more === true;
+        const nextCursor = hasMore ? stringValue(data.last_id) : null;
         if (hasMore && !nextCursor) throw new AgentFault('E_CATALOG_INCOMPLETE', 'Anthropic目录缺少下一页身份');
-        return { models: raw.json.data as JsonObject[], nextCursor, complete: !hasMore };
+        return { models: data.data as JsonObject[], nextCursor, complete: !hasMore };
     }
 
     continueView(view: NativeSendView, response: NormalizedResponse, results: ToolResult[]): NativeSendView {

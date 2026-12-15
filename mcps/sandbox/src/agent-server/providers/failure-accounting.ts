@@ -39,13 +39,13 @@ export function failureUsageResponse(attempt: ProviderAttempt, failure: Recorded
     const partial = failure.partialResponse;
     if (partial && partial.attemptId !== attempt.attemptId) throw new AgentFault('E_RESPONSE_IDENTITY', '部分响应与原费用尝试不一致');
     const raw = failure.rawResponse ?? partial?.raw;
-    const observed = failure.usage ?? partial?.usage ?? (raw ? responseUsage(attempt.snapshot.profile.protocol, raw.json) : null);
+    const observed = failure.usage ?? partial?.usage ?? (raw?.json ? responseUsage(attempt.snapshot.profile.protocol, raw.json) : null);
     if (!observed || ![observed.inputTokens, observed.outputTokens, observed.cacheReadTokens, observed.cacheWriteTokens,
         observed.reasoningTokens, observed.totalTokens, observed.providerCostMicros].some(value => tokenCount(value) !== null)) return null;
     const usage: NormalizedUsage = { ...observed, raw: null };
     return { attemptId: attempt.attemptId, providerRequestId: partial?.providerRequestId
-        ?? raw?.headers['x-request-id'] ?? raw?.headers['request-id'] ?? null,
-    providerResponseId: partial?.providerResponseId ?? (raw ? stringValue(raw.json.id ?? raw.json.responseId) : null),
+        ?? raw?.headers?.['x-request-id'] ?? raw?.headers?.['request-id'] ?? null,
+    providerResponseId: partial?.providerResponseId ?? (raw?.json ? stringValue(raw.json.id ?? raw.json.responseId) : null),
     modelId: partial?.modelId ?? attempt.snapshot.modelId, routeId: partial?.routeId ?? null,
     blocks: [], toolCalls: [], replayMessages: [], complete: false, canExecuteTools: false,
     stop: { kind: 'unknown', native: null }, problems: ['E_FAILURE_OUTCOME_UNKNOWN'], usage,

@@ -3,10 +3,16 @@ import type { JsonObject } from '../protocol.js';
 import { objectValue, stringValue } from './assemble.js';
 import { normalizeProgrokUsage, normalizeUsage } from '../accounting/usage.js';
 import { ProviderFault } from './types.js';
-import { createProviderNetwork, ProviderNetworkError } from './network.js';
+import { createProviderNetwork, getErrorTransportTelemetry, ProviderNetworkError } from './network.js';
 import { SANDBOX_AGENT_USER_AGENT } from './request-identity.js';
-import type { ProviderNetwork, ProviderNetworkOptions } from './network.js';
+import type { ProviderFetchResult, ProviderNetwork, ProviderNetworkOptions, RequestTransportTelemetry } from './network.js';
 import type { HttpRequest, HttpResponse, HttpTransport, ProviderAttempt, ProviderProtocol, RawProviderResponse, TransportCause, TransportPhase } from './types.js';
+
+export type FullRawProviderResponse = RawProviderResponse & {
+    headers: Record<string, string>;
+    body: string;
+    json: JsonObject;
+};
 
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const safeErrorNames = new Set(['Error', 'TypeError', 'RangeError', 'AbortError', 'TimeoutError', 'FetchError', 'SystemError', 'AggregateError', 'DOMException', 'ProviderNetworkError']);
@@ -18,23 +24,78 @@ const safeErrorCodes = new Set(['ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'E
     'UND_ERR_REQ_CONTENT_LENGTH_MISMATCH', 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH', 'UND_ERR_RESPONSE_STATUS_CODE', 'UND_ERR_DESTROYED', 'UND_ERR_CLOSED',
     'E_NETWORK_CONFIGURATION', 'E_PROXY_CONFIGURATION', 'E_NETWORK_URL', 'E_NETWORK_CLOSED']);
 
+const RETRYABLE_UNSENT_CODES = new Set([
+    'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN',
+    'EPIPE', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_CLOSED', 'UND_ERR_DESTROYED', 'UND_ERR_ABORTED',
+]);
+
 function errorField(error: unknown, key: string): unknown {
     try { return error && typeof error === 'object' ? (error as Record<string, unknown>)[key] : undefined; }
     catch { return undefined; }
 }
 
-export function safeTransportCause(error: unknown): TransportCause {
+export function safeTransportCause(error: unknown, telemetry?: RequestTransportTelemetry): TransportCause {
     const nativeName = errorField(error, 'name');
     const name = typeof nativeName === 'string' && safeErrorNames.has(nativeName) ? nativeName : 'Error';
-    const code = errorField(error, 'code');
-    const causeCode = errorField(errorField(error, 'cause'), 'code');
     const accepted = (value: unknown): value is string | number => typeof value === 'string' ? safeErrorCodes.has(value)
         : (name === 'AbortError' && value === 20) || (name === 'TimeoutError' && value === 23);
-    return { name, ...(accepted(code) ? { code } : {}), ...(accepted(causeCode) ? { causeCode } : {}) };
+    const code = errorField(error, 'code');
+    let causeCode: unknown;
+    let current = errorField(error, 'cause');
+    for (let depth = 0; depth < 3 && current && typeof current === 'object'; depth++) {
+        const candidate = errorField(current, 'code');
+        if (accepted(candidate)) {
+            causeCode = candidate;
+            break;
+        }
+        current = errorField(current, 'cause');
+    }
+    const resolvedTelemetry = telemetry ?? getErrorTransportTelemetry(error);
+    return {
+        name,
+        ...(accepted(code) ? { code } : {}),
+        ...(accepted(causeCode) ? { causeCode } : {}),
+        ...(resolvedTelemetry?.subPhase ? { subPhase: resolvedTelemetry.subPhase } : {}),
+        ...(resolvedTelemetry?.elapsedMs !== undefined ? { elapsedMs: resolvedTelemetry.elapsedMs } : {}),
+        ...(resolvedTelemetry?.reusedSocket !== undefined ? { reusedSocket: resolvedTelemetry.reusedSocket } : {}),
+        ...(resolvedTelemetry?.bytesWritten !== undefined ? { bytesWritten: resolvedTelemetry.bytesWritten } : {}),
+    };
 }
 
-export function transportFailure(error: unknown, input: { phase: TransportPhase; httpStatus?: number; aborted?: boolean; timedOut?: boolean }): ProviderFault {
-    const unsent = input.phase === 'preflight';
+function isRetryableUnsentCause(cause: TransportCause): boolean {
+    return (typeof cause.code === 'string' && RETRYABLE_UNSENT_CODES.has(cause.code))
+        || (typeof cause.causeCode === 'string' && RETRYABLE_UNSENT_CODES.has(cause.causeCode));
+}
+
+export function transportFailure(error: unknown, input: {
+    phase: TransportPhase;
+    httpStatus?: number;
+    aborted?: boolean;
+    timedOut?: boolean;
+    telemetry?: RequestTransportTelemetry;
+}): ProviderFault {
+    const resolvedTelemetry = input.telemetry ?? getErrorTransportTelemetry(error);
+    const cause = safeTransportCause(error, resolvedTelemetry);
+    const preflightUnsent = input.phase === 'preflight';
+    const provenPreSendFailure = !preflightUnsent
+        && input.phase === 'fetch_invoked'
+        && input.httpStatus === undefined
+        && !input.aborted
+        && !input.timedOut
+        && resolvedTelemetry?.observedByChannel === true
+        && resolvedTelemetry.bytesWritten === 0
+        && (resolvedTelemetry.subPhase === 'connecting' || resolvedTelemetry.subPhase === 'sending_request')
+        && isRetryableUnsentCause(cause);
+    if (provenPreSendFailure) {
+        return new ProviderFault('E_TRANSPORT_UNSENT', '请求发送前连接中断，远端尚未收到请求字节，可安全重试', {
+            acceptance: 'not_sent',
+            phase: 'prepared',
+            transportPhase: input.phase,
+            transportCause: cause,
+            retryable: true,
+        });
+    }
+    const unsent = preflightUnsent;
     const accepted = !unsent && input.httpStatus !== undefined && input.httpStatus >= 200 && input.httpStatus < 300;
     const message = unsent ? '请求发送前的网络准备或参数校验未完成'
         : input.timedOut ? '网络请求超时，远端受理状态待核实，保留原尝试及费用预留'
@@ -42,7 +103,7 @@ export function transportFailure(error: unknown, input: { phase: TransportPhase;
         : '网络请求结果未知，保留原尝试及费用预留';
     return new ProviderFault(unsent ? 'E_TRANSPORT_UNSENT' : 'E_RESULT_UNKNOWN', message,
         { acceptance: unsent ? 'not_sent' : accepted ? 'accepted' : 'unknown', phase: unsent ? 'prepared' : accepted ? 'accepted' : 'dispatching',
-            httpStatus: input.httpStatus, transportPhase: input.phase, transportCause: safeTransportCause(error), retryable: false });
+            httpStatus: input.httpStatus, transportPhase: input.phase, transportCause: cause, retryable: false });
 }
 
 function validateHttpRequest(request: HttpRequest): number {
@@ -96,6 +157,7 @@ export class FetchTransport implements HttpTransport {
         const deadlineAt = Date.now() + request.timeoutMs;
         let status: number | undefined;
         let transportPhase: TransportPhase = 'preflight';
+        let fetched: ProviderFetchResult | undefined;
         const chunks: Uint8Array[] = [];
         const headers: Record<string, string> = {};
         try {
@@ -107,8 +169,19 @@ export class FetchTransport implements HttpTransport {
             try { request.onPhase?.(transportPhase, { route: network.routeFor(request.url) }); } catch {}
             const outgoingHeaders = { ...Object.fromEntries(Object.entries(request.headers).filter(([name]) => name.toLowerCase() !== 'user-agent')),
                 'User-Agent': SANDBOX_AGENT_USER_AGENT };
-            const response = await network.fetch(request.url, { method: request.method, headers: outgoingHeaders,
-                body: request.body, signal: controller.signal, redirect: 'error' });
+            const init: RequestInit = { method: request.method, headers: outgoingHeaders,
+                body: request.body, signal: controller.signal, redirect: 'error' };
+            let response: Response;
+            if (network.fetchWithTelemetry) {
+                fetched = await network.fetchWithTelemetry(request.url, init, {
+                    onSubPhase: detail => {
+                        try { request.onPhase?.(transportPhase, detail); } catch {}
+                    },
+                });
+                response = fetched.response;
+            } else {
+                response = await network.fetch(request.url, init);
+            }
             status = response.status;
             response.headers.forEach((value, name) => {
                 if (!/authorization|cookie|api.?key|token|secret/i.test(name)) headers[name] = value;
@@ -148,9 +221,11 @@ export class FetchTransport implements HttpTransport {
             return { status, headers, body: Buffer.concat(chunks).toString('utf8') };
         } catch (error) {
             controller.abort();
+            if (fetched && transportPhase === 'response_body') fetched.reportBodyError(error);
+            const telemetry = fetched ? fetched.getTelemetry(transportPhase === 'response_body' ? 'response_body' : undefined) : getErrorTransportTelemetry(error);
             const fault = error instanceof ProviderFault ? error : error instanceof ProviderNetworkError
-                ? transportFailure(error, { phase: 'preflight' })
-                : transportFailure(error, { phase: transportPhase, httpStatus: status, aborted: signal?.aborted, timedOut });
+                ? transportFailure(error, { phase: 'preflight', telemetry })
+                : transportFailure(error, { phase: transportPhase, httpStatus: status, aborted: signal?.aborted, timedOut, telemetry });
             if (!fault.rawResponse && chunks.length && status !== undefined) {
                 throw new ProviderFault(fault.code, fault.message, { acceptance: fault.acceptance, phase: fault.phase,
                     httpStatus: status, transportPhase: fault.transportPhase ?? transportPhase, transportCause: fault.transportCause,
@@ -158,6 +233,7 @@ export class FetchTransport implements HttpTransport {
             }
             throw fault;
         } finally {
+            fetched?.releaseBody?.();
             clearTimeout(timer);
             signal?.removeEventListener('abort', abort);
         }
@@ -263,7 +339,7 @@ function knownTemporaryRejection(protocol: ProviderProtocol | undefined, endpoin
     return false;
 }
 
-export function decodeResponse(response: HttpResponse, protocol?: ProviderProtocol, endpoint?: string): RawProviderResponse {
+export function decodeResponse(response: HttpResponse, protocol?: ProviderProtocol, endpoint?: string): FullRawProviderResponse {
     let json: JsonObject | null = null;
     try { json = objectValue(JSON.parse(response.body)); } catch {}
     if (!json) {

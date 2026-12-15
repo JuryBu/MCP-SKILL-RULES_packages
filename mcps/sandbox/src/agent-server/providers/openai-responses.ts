@@ -1,11 +1,10 @@
 import { AgentFault } from '../protocol.js';
 import type { JsonObject, JsonValue } from '../protocol.js';
 import { normalizeUsage } from '../accounting/usage.js';
-import { arrayObjects, assembleResponse, checkToolResults, freezeOwned, gateDeclaredTools, immutableJson, objectValue, parseArguments, requireRoute, stringValue, validateTools, verifySnapshot } from './assemble.js';
+import { arrayObjects, assembleResponse, checkToolResults, extractDisplayThought, freezeOwned, gateDeclaredTools, immutableJson, objectValue, parseArguments, requireRoute, stringValue, validateTools, verifySnapshot, withRequestMetadata } from './assemble.js';
 import { attemptTimeout, bearerHeaders, decodeResponse, endpointUrl } from './http.js';
 import { CompatibleChatAdapter } from './compatible-chat.js';
 import { requestProviderResponse } from './streaming.js';
-import { publicSummary } from './display-summary.js';
 import { providerRequestHeaders } from './request-identity.js';
 import type { LookupResult, ProviderLookupHandle } from './types.js';
 import type { DiscoveryPage, NativeBlock, NativeSendView, NormalizedResponse, ProviderAdapter, ProviderAttempt, ProviderProfile, RawProviderResponse, RequestSnapshot, SendContext, StopKind, ToolCall, ToolResult } from './types.js';
@@ -13,7 +12,8 @@ import type { DiscoveryPage, NativeBlock, NativeSendView, NormalizedResponse, Pr
 const reserved = new Set(['model', 'input', 'messages', 'contents', 'tools', 'stream', 'store', 'previous_response_id', 'conversation', 'background', 'instructions', 'provider', 'headers']);
 
 export function normalizeResponsesResponse(attemptId: string, raw: RawProviderResponse): NormalizedResponse {
-    const data = raw.json;
+    const data = raw.json ?? {};
+    const headers = raw.headers ?? {};
     const output = arrayObjects(data.output);
     const blocks: NativeBlock[] = [];
     const toolCalls: ToolCall[] = [];
@@ -55,8 +55,8 @@ export function normalizeResponsesResponse(attemptId: string, raw: RawProviderRe
     if (new Set(toolCalls.map(call => call.callId)).size !== toolCalls.length) problems.push('E_TOOL_PAIRING');
     if (problems.length && stop === 'completed') stop = 'unknown';
     if (stop === 'completed' && toolCalls.length) stop = 'tool_calls';
-    return freezeOwned({ attemptId, providerRequestId: raw.headers['x-request-id'] ?? null, providerResponseId: stringValue(data.id),
-        ...publicSummary(raw, 'openai_responses'), modelId: stringValue(data.model), routeId: stringValue(data.provider), blocks, toolCalls, stop: { kind: stop, native: { status: data.status ?? null,
+    return freezeOwned({ attemptId, providerRequestId: headers['x-request-id'] ?? null, providerResponseId: stringValue(data.id),
+        ...extractDisplayThought(raw, 'openai_responses'), modelId: stringValue(data.model), routeId: stringValue(data.provider), blocks, toolCalls, stop: { kind: stop, native: { status: data.status ?? null,
             incomplete_details: data.incomplete_details ?? null, error: data.error ?? null } }, usage: normalizeUsage('openai_responses', data.usage), raw, complete,
         canExecuteTools: complete && !problems.length && stop === 'tool_calls', replayMessages: output, problems });
 }
@@ -107,7 +107,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
             headers: { 'Content-Type': 'application/json', ...bearerHeaders(context.credential) }, body: attempt.snapshot.body,
             timeoutMs: attemptTimeout(attempt) }, normalizeResponsesResponse, signal);
         const names = arrayObjects((JSON.parse(attempt.snapshot.body) as JsonObject).tools).map(tool => stringValue(tool.name) ?? '');
-        return gateDeclaredTools(assembleResponse(attempt.attemptId, raw, normalizeResponsesResponse), names);
+        return withRequestMetadata(gateDeclaredTools(assembleResponse(attempt.attemptId, raw, normalizeResponsesResponse), names), attempt.snapshot);
     }
 
     discover(profile: ProviderProfile, cursor: string | null, context: SendContext, signal?: AbortSignal): Promise<DiscoveryPage> {
@@ -133,9 +133,10 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
             headers: providerRequestHeaders(snapshot.profile, bearerHeaders(context.credential), { purpose: 'lookup', conversationId: snapshot.conversationId }), timeoutMs: 10_000 }, signal);
         if (response.status === 404) return { status: 'not_found', provesNotAccepted: false };
         const raw = decodeResponse(response, this.protocol);
-        if (raw.json.id !== handle.providerResponseId) throw new AgentFault('E_RESPONSE_IDENTITY', '查回结果与原供应商响应身份不同');
-        if (['queued', 'in_progress'].includes(String(raw.json.status))) return { status: 'pending' };
+        const data = raw.json ?? {};
+        if (data.id !== handle.providerResponseId) throw new AgentFault('E_RESPONSE_IDENTITY', '查回结果与原供应商响应身份不同');
+        if (['queued', 'in_progress'].includes(String(data.status))) return { status: 'pending' };
         const names = arrayObjects((JSON.parse(snapshot.body) as JsonObject).tools).map(tool => stringValue(tool.name) ?? '');
-        return { status: 'found', response: gateDeclaredTools(assembleResponse(handle.attemptId, raw, normalizeResponsesResponse), names) };
+        return { status: 'found', response: withRequestMetadata(gateDeclaredTools(assembleResponse(handle.attemptId, raw, normalizeResponsesResponse), names), snapshot) };
     }
 }

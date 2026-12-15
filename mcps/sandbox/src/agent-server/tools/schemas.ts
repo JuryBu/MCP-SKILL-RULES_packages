@@ -6,7 +6,10 @@ const filePath = z.string().min(1).max(32768);
 const byteOffset = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const historyRound = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 const historyCursor = z.string().min(1).max(16384);
-const historyBudget = z.number().int().min(4096).max(262144).default(65536);
+const historyBudget = z.number().int()
+    .min(4096, { message: 'maxBytes须为4096..262144的整数（含base64与元数据的整个回包预算，省略默认65536；建议直接省略或沿用originalRead/nextRead原参）' })
+    .max(262144, { message: 'maxBytes不得超过262144（省略默认65536）' })
+    .default(65536);
 const historyRange = { startRound: historyRound.optional(), endRound: historyRound.optional() };
 
 const historyReadSchema = z.object({ summaryId: z.string().min(1).max(256).optional(), artifactId: z.string().min(1).max(256).optional(),
@@ -96,18 +99,18 @@ export const MODEL_FUNCTION_SCHEMAS: readonly ModelFunctionSchema[] = [
         parameters: { type: 'object', additionalProperties: false, required: ['names'], properties: {
             names: { type: 'array', minItems: 1, maxItems: 32, items: { type: 'string', minLength: 1, maxLength: 256 } },
         } } },
-    { type: 'function', name: 'history_read', description: '查回当前Core会话自身历史。按轮号与cursor分页读取原文，正文省略时用返回的contentId作为artifactId分片读取；看到read=summary:<id>时传summaryId="summary:<id>"展开完整摘要JSON，含正文、来源hash、序列、轮锚点和sourceSpans。摘要分片沿原summaryId与cursor继续，正文分片沿artifactId与offset继续。读取不增加有用命中，确实有用时再调用mark_history_hit。',
+    { type: 'function', name: 'history_read', description: '查回当前Core会话自身历史。按轮号与cursor分页读取原文，正文省略时用返回的contentId作为artifactId分片读取；看到read=summary:<id>时传summaryId="summary:<id>"展开完整摘要JSON，含正文、来源hash、序列、轮锚点和sourceSpans。摘要分片沿原summaryId与cursor继续，正文分片沿artifactId与offset继续。maxBytes是含base64编码与元数据的整个回包字节预算（范围4096..262144，省略即默认65536）；平时建议直接省略或优先沿用返回的originalRead/nextRead原参，切勿手填过小值。读取不增加有用命中，确实有用时再调用mark_history_hit。',
         parameters: { type: 'object', additionalProperties: false, properties: {
             summaryId: { type: 'string', minLength: 1, maxLength: 256 }, artifactId: { type: 'string', minLength: 1, maxLength: 256 },
             offset: { type: 'integer', minimum: 0 }, startRound: { type: 'integer', minimum: 1 }, endRound: { type: 'integer', minimum: 1 },
             cursor: { type: 'string', maxLength: 16384 }, limit: { type: 'integer', minimum: 1, maximum: 100 },
-            maxBytes: { type: 'integer', minimum: 4096, maximum: 262144 }, direction: { type: 'string', enum: ['forward', 'backward'] },
+            maxBytes: { type: 'integer', minimum: 4096, maximum: 262144, description: '含base64与元数据的整个回包字节预算（4096..262144，省略默认65536；建议省略或沿用originalRead/nextRead原参）' }, direction: { type: 'string', enum: ['forward', 'backward'] },
         } } },
     { type: 'function', name: 'history_search', description: '在当前Core会话原文的canonical JSON中作字面搜索，返回来源itemId/contentId/hash/序列/轮锚点及可直接调用的history_read参数。每次只扫描有界分片，空结果且hasMore=true时用相同query、轮范围及nextCursor继续；complete仅覆盖固定历史水位。搜索不增加有用命中。',
         parameters: { type: 'object', additionalProperties: false, required: ['query'], properties: {
             query: { type: 'string', minLength: 1, maxLength: 512 }, startRound: { type: 'integer', minimum: 1 }, endRound: { type: 'integer', minimum: 1 },
             cursor: { type: 'string', maxLength: 16384 }, limit: { type: 'integer', minimum: 1, maximum: 100 },
-            maxBytes: { type: 'integer', minimum: 4096, maximum: 262144 }, scanBytes: { type: 'integer', minimum: 8192, maximum: 1048576 },
+            maxBytes: { type: 'integer', minimum: 4096, maximum: 262144, description: '含编码与元数据的回包字节预算（4096..262144，省略默认65536；建议省略）' }, scanBytes: { type: 'integer', minimum: 8192, maximum: 1048576 },
         } } },
     { type: 'function', name: 'mark_history_hit', description: '明确标记刚查回的摘要或历史轮对当前任务确实有用，供下一次BPC发布调整保留程度。summaryId、roundHit（从1起的历史轮号）二选一，取自查回结果；只读取、看见或搜索匹配时不调用。会话、动作身份和反馈存储由可信Core绑定。',
         parameters: { type: 'object', additionalProperties: false, properties: {

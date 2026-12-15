@@ -17,6 +17,8 @@ export const OPTION_TYPES: Record<string, OptionKind> = {
     currency: 'string', 'cost-mode': 'string', 'max-output-tokens': 'number', 'input-mode': 'string',
     'draft-id': 'string', 'draft-revision': 'number', 'target-round': 'string', 'input-ids': 'string',
     'grace-ms': 'number', 'start-round': 'number', 'end-round': 'number', detach: 'boolean', format: 'string',
+    'last-rounds': 'number', direction: 'string', 'thought-mode': 'string', 'tool-output-mode': 'string',
+    'tool-preview-chars': 'number', 'thought-preview-chars': 'number',
     protocol: 'string', 'base-url': 'string', label: 'string', 'secret-file': 'string', 'route-id': 'string',
     refresh: 'boolean', global: 'boolean', key: 'string', value: 'string', preview: 'boolean',
     'interaction-id': 'string', decision: 'string', answer: 'string', 'scope-hash': 'string', 'action-hash': 'string',

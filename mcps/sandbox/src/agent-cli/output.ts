@@ -19,10 +19,21 @@ export function conversationExportMarkdown(page: ConversationExportPage): string
     return header.join('\n') + '\n\n' + page.markdown + '\n';
 }
 
+export function conversationExportJsonl(page: ConversationExportPage): string {
+    const jsonl = (page as { jsonl?: unknown }).jsonl;
+    if (page.format !== 'jsonl' || typeof jsonl !== 'string' || typeof page.conversationId !== 'string'
+        || typeof page.snapshotCursor !== 'string' || typeof page.observedAt !== 'string' || typeof page.partial !== 'boolean' || typeof page.hasMore !== 'boolean'
+        || page.nextCursor !== null && typeof page.nextCursor !== 'string' || page.hasMore && (!page.partial || !page.nextCursor)
+        || !Array.isArray(page.truncatedContentIds) || page.truncatedContentIds.some(value => typeof value !== 'string')
+        || page.truncatedContentIds.length > 0 && !page.partial) throw new AgentFault('PROTOCOL_MISMATCH', 'JSONL 导出页缺少正文、归属或完整性字段');
+    return jsonl.endsWith('\n') || !jsonl ? jsonl : jsonl + '\n';
+}
+
 export async function saveConversationExport(path: string, page: ConversationExportPage, force = false): Promise<{
     path: string; sha256: string; totalBytes: number; partial: boolean; nextCursor: string | null; snapshotCursor: string;
 }> {
-    const bytes = Buffer.from(conversationExportMarkdown(page), 'utf8');
+    const content = page.format === 'jsonl' ? conversationExportJsonl(page) : conversationExportMarkdown(page);
+    const bytes = Buffer.from(content, 'utf8');
     const destination = await saveVerifiedArtifact(path, bytes, force);
     return { path: destination, sha256: createHash('sha256').update(bytes).digest('hex'), totalBytes: bytes.length,
         partial: page.partial, nextCursor: page.nextCursor, snapshotCursor: page.snapshotCursor };

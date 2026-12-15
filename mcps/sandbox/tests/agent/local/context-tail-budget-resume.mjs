@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { canonicalJson } from '../../../src/agent-server/protocol.ts';
 import { createCompressionChunks, generateCompaction, prepareCompaction, validateCompressionResult } from '../../../src/agent-server/context/compaction.ts';
 import { hashBytes } from '../../../src/agent-server/context/config.ts';
-import { applySemanticChunk, replaySemanticChunks, semanticTailInput } from '../../../src/agent-server/context/semantic-tail.ts';
+import { applySemanticChunk, createSegmentBoundary, replaySemanticChunks, semanticTailInput } from '../../../src/agent-server/context/semantic-tail.ts';
 import { projectHistoryContent } from '../../../src/agent-server/context/sources.ts';
 import { sealSummaryNode } from '../../../src/agent-server/context/view.ts';
 import { createFixture, fixtureConfig } from './context-fixtures.mjs';
@@ -295,6 +295,83 @@ test('RECORDED FAILURE + SIMULATED MODEL: original three chunks advance past the
         nextInput: next.chunk.inputTokens, coverageGaps: result.coverage.gaps.length, coldViewEqual: true }));
 });
 
+test('independent tool work, full segments and feedback stay separate without splitting a single round', () => {
+    const snapshot = { manifest: { blocks: [{ blockId: 'result', roundId: 'work' }] },
+        historyFeedback: { entries: [{ target: { kind: 'round', id: 'useful' } }] } };
+    const frozen = createSegmentBoundary(snapshot);
+    const plain = { kind: 'batch', nodeId: 'first', body: 'brief', title: 'note', skeleton: 'facts', roundIds: ['first'], sourceSpans: [] };
+    const prior = { ...plain, sourceSpans: [{ blockId: 'result' }] };
+    assert.equal(frozen(undefined, 'work'), false);
+    assert.equal(frozen(plain, 'work'), false);
+    assert.equal(frozen(prior, 'clarify'), false);
+    assert.equal(frozen(prior, 'work'), true);
+    assert.equal(frozen({ ...plain, body: '长期结论'.repeat(400) }, 'clarify'), true);
+    assert.equal(frozen({ ...plain, roundIds: ['useful'] }, 'work'), true);
+    assert.equal(frozen({ ...prior, roundIds: ['work'], body: 'x'.repeat(8200) }, 'work'), false);
+});
+
+test('a complete prior digest stays byte-identical across a later task and cold replay without a redundant rewrite', async () => {
+    const fixture = createFixture({ rounds: 5, active: false, config: fixtureConfig({ policy: { keepCompleteRounds: 1 } }) });
+    const candidate = await prepareCompaction({ ...fixture, capture: fixture.port.capture, execution: fixture.port.capture.execution,
+        reason: 'hard', signal: signal() });
+    const model = simulatedModel();
+    const original = model.generate.bind(model);
+    model.generate = async request => {
+        const result = await original(request);
+        delete result.digest.continuesPrevious;
+        result.digest.body = 'distinct:' + request.chunk.roundId + '证据'.repeat(750);
+        return result;
+    };
+    const result = await generate(fixture, candidate, model);
+    assert.equal(result.state, 'ready');
+    assert.equal(model.calls.length, 4);
+    assert.equal(result.nextView.nodes.length, 4);
+    for (const [ordinal, request] of model.calls.entries()) {
+        const node = result.nextView.nodes[ordinal];
+        assert.deepEqual(node.roundIds, [request.chunk.roundId]);
+        if (!ordinal) continue;
+        const payload = JSON.parse(request.chunk.body);
+        const previous = result.nextView.nodes[ordinal - 1];
+        assert.equal(payload.semanticTail, null);
+        assert.equal(payload.sealedPredecessor.nodeId, previous.nodeId);
+        assert.equal(payload.sealedPredecessor.hash, previous.hash);
+        assert.equal(request.chunk.body.includes(previous.body), false);
+    }
+    const cold = simulatedModel();
+    const restored = await generate(fixture, JSON.parse(JSON.stringify(result)), cold);
+    assert.equal(cold.calls.length, 0);
+    assert.deepEqual(restored.nextView, result.nextView);
+});
+
+test('SIMULATED: tail above the one-third target leaves room for useful source text without a paid rewrite', async () => {
+    for (const length of [5400, 6442]) {
+        const fixture = createFixture({ rounds: 3, active: false, allowLarge: true, text: () => '真实的工具回执。'.repeat(2500),
+            config: fixtureConfig({ policy: { chunkInputTokens: 16000, referenceTokens: 1000 } }) });
+        const candidate = await prepareCompaction({ ...fixture, capture: fixture.port.capture, execution: fixture.port.capture.execution,
+            reason: 'hard', signal: signal() });
+        const model = simulatedModel();
+        const original = model.generate.bind(model);
+        model.generate = async request => {
+            const result = await original(request);
+            if (model.calls.length === 1) {
+                const encoded = Buffer.byteLength(canonicalJson({ body: '', skeleton: result.digest.skeleton, title: result.digest.title }));
+                result.digest.body = '要'.repeat(Math.floor((length - encoded) / 3)) + 'a'.repeat((length - encoded) % 3);
+            }
+            return result;
+        };
+        const ready = await generate(fixture, candidate, model);
+        assert.equal(ready.state, 'ready');
+        assert.equal(events(ready).length, 0);
+        assert.ok(model.calls.length >= 2);
+        const next = JSON.parse(model.calls[1].chunk.body);
+        assert.equal(next.semanticTail.body, ready.chunks[0].digest.body);
+        assert.equal(next.digestBudget.maxUtf8Bytes, 5333);
+        assert.ok(next.targets.some(part => part.text?.length));
+        assert.ok(model.calls.every(request => request.chunk.inputTokens <= 16000));
+        assert.equal(ready.coverage.gaps.length, 0);
+    }
+});
+
 test('SIMULATED: oversized successful normal results retain source progress and each new tail gets one persisted reorganization', async () => {
     const fixture = await legacyFixture();
     const model = simulatedModel();
@@ -303,7 +380,7 @@ test('SIMULATED: oversized successful normal results retain source progress and 
         const result = await original(request);
         if (!request.chunk.roundId.startsWith('tail-reorganization:')) {
             assert.equal(request.chunk.digestByteLimit, undefined);
-            result.digest.body = 'f'.repeat(5400);
+            result.digest.body = 'f'.repeat(9400);
         }
         return result;
     };
@@ -316,13 +393,13 @@ test('SIMULATED: oversized successful normal results retain source progress and 
     assert.equal(result.state, 'ready');
     assert.ok(events(result).length > 1);
     assert.equal(new Set(events(result).map(event => `${event.afterChunkId}:${event.nodeId}`)).size, events(result).length);
-    assert.ok(result.chunks.some(chunk => !chunk.roundId.startsWith('tail-reorganization:') && chunk.digest.body.length === 5400));
+    assert.ok(result.chunks.some(chunk => !chunk.roundId.startsWith('tail-reorganization:') && chunk.digest.body.length === 9400));
     assert.ok(checkpoint);
     const coldModel = simulatedModel();
     const coldGenerate = coldModel.generate.bind(coldModel);
     coldModel.generate = async request => {
         const value = await coldGenerate(request);
-        if (!request.chunk.roundId.startsWith('tail-reorganization:')) value.digest.body = 'f'.repeat(5400);
+        if (!request.chunk.roundId.startsWith('tail-reorganization:')) value.digest.body = 'f'.repeat(9400);
         return value;
     };
     fixture.port.beforeSave = null;
