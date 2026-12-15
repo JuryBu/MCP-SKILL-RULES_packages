@@ -314,7 +314,7 @@ fn safe_failures_retry_only_four_times_with_the_original_key() -> Result<()> {
 enum FixtureReply {
     BusyDuringHandshake,
     BusyThenAccepted,
-    LostAfterSubmit,
+    LostAfterSubmit(StatusCode),
     SharedEvents,
     TruncatedEvents,
 }
@@ -358,8 +358,11 @@ async fn fixture_handler(
     };
     match method {
         "initialize" => {
-            if matches!(reply,FixtureReply::BusyDuringHandshake) && capture.lock().expect("测试记录").len()<=6 {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            if matches!(reply,FixtureReply::BusyDuringHandshake) {
+                let attempts=capture.lock().expect("测试记录").len();
+                if let Some(status)=[StatusCode::INTERNAL_SERVER_ERROR,StatusCode::SERVICE_UNAVAILABLE,StatusCode::BAD_GATEWAY,StatusCode::GATEWAY_TIMEOUT,StatusCode::TOO_MANY_REQUESTS,StatusCode::INTERNAL_SERVER_ERROR].get(attempts-1) {
+                    return (*status).into_response();
+                }
             }
             let packet = json!({
                 "jsonrpc":"2.0","id":request_id,"result":{
@@ -381,7 +384,7 @@ async fn fixture_handler(
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32000,"data":{"code":"busy"}}}))
                 ).into_response(),
-                FixtureReply::LostAfterSubmit => StatusCode::GATEWAY_TIMEOUT.into_response(),
+                FixtureReply::LostAfterSubmit(status) => status.into_response(),
                 FixtureReply::SharedEvents | FixtureReply::TruncatedEvents => {
                     let other = json!({"jsonrpc":"2.0","id":"other","result":{"isError":true}});
                     let packet = json!({"jsonrpc":"2.0","id":request_id,"result":{"structuredContent":{
@@ -469,6 +472,25 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn failed_worker_sends_only_fixed_reason_to_original_target() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fixture = Fixture::start(directory.path(), FixtureReply::SharedEvents).await?;
+    let app = App::open(directory.path(), settings(&fixture.profile))?;
+    let mut data = task();
+    data["internal_phase"] = json!("failed");
+    data["error"] = json!({"code":"WORKER_REFUSED","message":"private-error-detail"});
+    app.write(|tx| finish(tx, &data))?;
+    pump(&app).await?;
+    let sent = fixture.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["target"]["conversation_id"], "test-owner");
+    let message = sent[0]["text"].as_str().expect("完成通知");
+    assert!(message.contains("拒绝") && message.contains("swarm_collect"));
+    assert!(!message.contains("private-error-detail"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn unavailable_handshake_never_consumes_submission_attempts() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let fixture = Fixture::start(directory.path(), FixtureReply::BusyDuringHandshake).await?;
@@ -541,8 +563,18 @@ async fn real_loopback_wire_shape_keeps_payload_and_dedupe_key_on_known_busy() -
 
 #[tokio::test]
 async fn unknown_wire_outcome_is_not_reposted_after_reopen() -> Result<()> {
+    for status in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        check_lost_reply(status).await?;
+    }
+    Ok(())
+}
+
+async fn check_lost_reply(status: StatusCode) -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let fixture = Fixture::start(directory.path(), FixtureReply::LostAfterSubmit).await?;
+    let fixture = Fixture::start(directory.path(), FixtureReply::LostAfterSubmit(status)).await?;
     let config = settings(&fixture.profile);
     let app = App::open(directory.path(), config.clone())?;
     enqueue(&app)?;

@@ -140,13 +140,19 @@ struct SpawnRequest<'arg> {
 }
 
 impl<'arg> SpawnRequest<'arg> {
-    fn parse(args: &'arg Value) -> Result<Self> {
-        let provider = optional_text(args, "provider", 16)?.unwrap_or("auto");
+    fn parse(args: &'arg Value, config: &'arg Value) -> Result<Self> {
+        let mut provider = optional_text(args, "provider", 16)?.unwrap_or("auto");
         ensure!(
             matches!(provider, "auto" | "dot" | "gemini_web"),
             "INVALID_ARGUMENT provider 不支持"
         );
-        let model = text(args, "model")?;
+        let model = if args["model"].is_null() && provider != "gemini_web" && args["mode"].is_null()
+        {
+            provider = "dot";
+            text(&config["dot_defaults"], "model")?
+        } else {
+            text(args, "model")?
+        };
         ensure!(
             valid_model_query(model),
             "INVALID_ARGUMENT model 格式不合法"
@@ -257,8 +263,12 @@ impl<'arg> SpawnRequest<'arg> {
         })
     }
 
-    fn create(&self, name: String, account: &Value, model: &str) -> Result<Value> {
+    fn create(&self, name: String, account: &Value, model: &str, pool: &Pool<'_>) -> Result<Value> {
         let provider = text(account, "provider")?;
+        let effort = match (self.effort, provider) {
+            (None, "dot") => pool.default_effort(model)?,
+            (explicit, _) => explicit,
+        };
         let slot = required_id(account, "principal_id")?;
         let queue = text(account, "queue")?;
         let id = uid("task_");
@@ -272,10 +282,10 @@ impl<'arg> SpawnRequest<'arg> {
         });
         Ok(json!({
             "id": id, "task_id": id, "provider": provider, "slot_id": slot, "queue": queue,
-            "name": name, "model": model, "mode": mode, "effort": self.effort,
+            "name": name, "model": model, "mode": mode, "effort": effort,
             "prompt": self.prompt, "instructions": self.instructions,
             "requested_runtime": { "provider": provider, "model": model, "mode": mode,
-                "effort": self.effort, "subagent_count": self.units },
+                "effort": effort, "subagent_count": self.units },
             "verified_runtime": null, "subagent_count": self.units, "created_at": now(),
             "revision": 1, "internal_phase": "queued", "status": "queued",
             "lease_generation": 0, "message_seq": 0, "workspace": self.workspace,
@@ -323,7 +333,7 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
             if let Some(response) = replay(tx, keys[index].as_ref())? {
                 receipts[index] = response;
             } else {
-                requests.push((index, SpawnRequest::parse(worker)?));
+                requests.push((index, SpawnRequest::parse(worker, &app.config)?));
             }
         }
         if !requests.is_empty() {
@@ -352,7 +362,7 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
                     .find(|(choice, _)| *choice == provider)
                     .map(|(_, model)| model.as_str())
                     .ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE 所选槽位没有对应模型"))?;
-                let task = request.create(name, &account, model)?;
+                let task = request.create(name, &account, model, &pool)?;
                 pool.record(&task);
                 chosen.push((index, task));
             }

@@ -54,6 +54,13 @@ impl EventKind {
             Self::Updated => "read",
         }
     }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Available => "指定队列有新任务可以领取。",
+            Self::Updated => "指定队列中已有任务的状态或内容发生变化。",
+        }
+    }
 }
 
 struct SubscriptionSpec<'request> {
@@ -453,10 +460,11 @@ fn list(app: &App, principal: &Value) -> Result<Value> {
             }
             events.push(json!({
                 "name": kind.name(),
+                "description": kind.description(),
                 "delivery": ["webhook"],
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"queue": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,96}$"}},
+                    "properties": {"queue": {"type": "string", "minLength": 1, "maxLength": 96, "description": "要监控的已授权队列标识，仅限字母、数字、下划线与连字符。"}},
                     "required": ["queue"],
                     "additionalProperties": false
                 },
@@ -484,7 +492,9 @@ async fn dispatch(app: &App, principal: &Value, method: &str, params: &Value) ->
     );
     if method == "events/list" {
         ensure!(
-            params.is_null() || keys_are(params, &["_meta"]),
+            params.is_null()
+                || (keys_are(params, &["_meta", "cursor"])
+                    && (params["cursor"].is_null() || params["cursor"].as_str() == Some(""))),
             "invalid_params"
         );
         return list(app, principal);

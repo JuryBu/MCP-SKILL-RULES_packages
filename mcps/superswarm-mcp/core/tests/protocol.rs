@@ -239,6 +239,36 @@ async fn disjoint_surfaces_and_wire_protocol() -> Result<()> {
     )
     .await?;
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["capabilities"]["events"], json!({}));
+    for params in [
+        json!({}),
+        json!({"cursor":null,"_meta":{"arbitrary":"ignored"}}),
+        json!({"cursor":""}),
+    ] {
+        let (_, catalog) = invoke(&public, "/mcp", &key, envelope("events/list", params)).await?;
+        let events = catalog["result"]["events"].as_array().expect("事件清单");
+        assert_eq!(events.len(), 2);
+        for (event, name) in events.iter().zip(["task.available", "task.updated"]) {
+            assert_eq!(event["name"], name);
+            assert!(
+                event["description"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty())
+            );
+            assert_eq!(event["delivery"], json!(["webhook"]));
+            assert_eq!(event["inputSchema"]["properties"]["queue"]["minLength"], 1);
+            assert_eq!(event["inputSchema"]["additionalProperties"], false);
+        }
+    }
+    for params in [
+        json!({"cursor":false}),
+        json!({"cursor":"unknown"}),
+        json!({"_meta":[]}),
+        json!({"queue":QUEUE}),
+    ] {
+        let (_, invalid) = invoke(&public, "/mcp", &key, envelope("events/list", params)).await?;
+        assert_eq!(invalid["error"]["code"], -32602);
+    }
     let (_, invalid) = invoke(
         &public,
         "/mcp",
@@ -336,7 +366,8 @@ async fn steer_messages_are_new_only_and_cooldown_keeps_partial_work() -> Result
         false,
         &key,
         "report_progress",
-        json!({"task_id":id,"lease_token":token,"summary":"已收到","ack_steer_seq":1}),
+        json!({"task_id":id,"lease_token":token,"summary":"已收到，工作停止在输出阶段","ack_steer_seq":1,
+        "verified_runtime":{"model":"unknown","effort":"unknown","subagent_count":"unknown"}}),
     )
     .await?;
     assert_eq!(seen["structuredContent"]["pending_steers"], json!([]));
@@ -362,6 +393,11 @@ async fn steer_messages_are_new_only_and_cooldown_keeps_partial_work() -> Result
     .await?;
     let view = &collected["structuredContent"]["tasks"][0];
     assert_eq!(view["error"]["code"], "ACCOUNT_COOLDOWN");
+    assert_eq!(view["progress"], "已收到，工作停止在输出阶段");
+    assert!(stored["runtime_mismatch"].is_null());
+    assert!(view["runtime_mismatch"].is_null());
+    assert_eq!(view["verified_fields"], json!([]));
+    assert_eq!(view["verification_source"], "unverified");
     assert_eq!(view["reported_partial_artifacts"][0]["note"], "保留原件");
     assert_eq!(view["artifact_count"], 0);
     assert_eq!(view["steer_delivery"]["confirmed"], true);
@@ -411,6 +447,18 @@ async fn queued_image_and_commit_survive_restart() -> Result<()> {
     )
     .await?;
     let granted = &claim["structuredContent"];
+    let policy = &granted["workspace_policy"];
+    assert_eq!(policy["applies_to"], "workspace");
+    assert_eq!(policy["access"], "none");
+    assert_eq!(policy["inbox"]["access"], "ro");
+    assert_eq!(policy["outbox"]["writable"], true);
+    assert_eq!(policy["outbox"]["target_root"], "outbox");
+    assert_eq!(policy["outbox"]["write_once"], true);
+    assert!(
+        policy["description"]
+            .as_str()
+            .is_some_and(|note| note.contains("outbox"))
+    );
     assert_eq!(
         granted["task"]["payload"]["prompt"],
         "请查看图像并交回结果文件"
@@ -425,6 +473,15 @@ async fn queued_image_and_commit_survive_restart() -> Result<()> {
     let bytes = b"delivered";
     let mut payload = json!({"task_id":original,"lease_token":lease,"file_id":"file_output","rel_path":"answer.txt",
         "offset":0,"chunk_sha256":sha(bytes),"data_base64":STANDARD.encode(bytes)});
+    for root in ["inbox", "workspace"] {
+        let mut denied = payload.clone();
+        denied["target_root"] = json!(root);
+        assert_eq!(
+            call(&public, false, &key, "workspace_write_chunk", denied).await?["isError"],
+            true
+        );
+    }
+    payload["target_root"] = policy["outbox"]["target_root"].clone();
     let chunk = call(
         &public,
         false,
@@ -513,6 +570,36 @@ async fn queued_image_and_commit_survive_restart() -> Result<()> {
         )
         .await?;
         assert_eq!(pulled["tasks"][0]["result_id"], *result_id);
+        let key = format!("task:{task_id}");
+        let stable = app.read(|tx| tx.require(&key))?;
+        drop(app);
+        for originally_archived in [false, true] {
+            let mut interrupted = stable.clone();
+            interrupted["archive_pending"] = json!(true);
+            interrupted["archived"] = json!(originally_archived);
+            let writer = App::open(root.path(), config())?;
+            writer.write(|tx| tx.put(&key, &interrupted))?;
+            drop(writer);
+            let reader = App::open(root.path(), config())?;
+            for checks in [false, true] {
+                let view = superswarm_core::local::call(
+                    &reader,
+                    "swarm_collect",
+                    &json!({"task_ids":[task_id],"verify_checksums":checks}),
+                )
+                .await?;
+                let item = &view["tasks"][0];
+                assert_eq!(
+                    item["artifact_directory"],
+                    format!("{folder}/{task_id}/outbox")
+                );
+                let location = item["artifact_directory"].as_str().expect("成品相对目录");
+                let file = root.path().join(location).join("answer.txt");
+                assert_eq!(sha(std::fs::read(file)?), item["manifest"][0]["sha256"]);
+                assert_eq!(item["result_id"], *result_id);
+            }
+            reader.write(|tx| tx.put(&key, &stable))?;
+        }
     }
     Ok(())
 }

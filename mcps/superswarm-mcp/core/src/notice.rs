@@ -32,6 +32,8 @@ struct Notice {
     task_id: String,
     revision: u64,
     terminal: String,
+    #[serde(default)]
+    stop_reason: Option<crate::lifecycle::StopReason>,
     artifact_count: usize,
     dedupe_key: String,
     request: Option<transport::Target>,
@@ -159,6 +161,7 @@ pub fn finish(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
             task_id: task_id.to_owned(),
             revision,
             terminal: terminal.to_owned(),
+            stop_reason: crate::lifecycle::StopReason::from_task(task),
             artifact_count,
             dedupe_key,
             request,

@@ -108,7 +108,7 @@ pub(super) fn tools() -> Value {
     let mut spawn = worker();
     spawn["workers"] = list(object(worker(), &[]), 1, MAX_BATCH);
     let mut spawn = object(spawn, &[]);
-    spawn["anyOf"] = json!([{ "required": ["model", "prompt"] }, { "required": ["workers"] }]);
+    spawn["anyOf"] = json!([{ "required": ["prompt"] }, { "required": ["workers"] }]);
     json!([
         tool(
             "pool_status",
@@ -122,7 +122,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_spawn",
-            "派发单任务或一批工位；仅 dot 可选档位，Gemini 可选模式。",
+            "派发单任务或一批任务。配置 dot_defaults 后可省略 Dot 模型；显式选择优先。Gemini 需指定模型，可选模式，不支持档位。",
             spawn,
             false,
             false

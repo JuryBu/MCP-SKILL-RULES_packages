@@ -452,11 +452,25 @@ pub(super) fn root_for(app: &App, task: &Value, root: Root, create: bool) -> Res
     if root == Root::Workspace {
         return Ok(Some(Grant::open(app, task, create)?.dir));
     }
+    Ok(managed_root(app, task, root, create)?.map(|(dir, _)| dir))
+}
+
+pub(crate) fn outbox_location(app: &App, task: &Value) -> Result<String> {
+    let (_, base) = managed_root(app, task, Root::Outbox, false)?.context("WORKSPACE_NOT_FOUND")?;
+    Ok(format!("{base}/{}/outbox", text(task, "id")?))
+}
+
+fn managed_root(
+    app: &App,
+    task: &Value,
+    root: Root,
+    create: bool,
+) -> Result<Option<(Dir, &'static str)>> {
     let id = text(task, "id")?;
     if let Some(dir) = task_dir(app, id, create)?
         && let Some(original) = dir.child(root.name(), create)?
     {
-        return Ok(Some(original));
+        return Ok(Some((original, "workspaces")));
     }
     if root != Root::Outbox
         || create
@@ -470,7 +484,9 @@ pub(super) fn root_for(app: &App, task: &Value, root: Root, create: bool) -> Res
     let Some(archived) = archives.child(id, false)? else {
         return Ok(None);
     };
-    archived.child("outbox", false)
+    Ok(archived
+        .child("outbox", false)?
+        .map(|dir| (dir, "archives")))
 }
 
 pub(super) fn regular_meta(path: &Path) -> Result<Option<Metadata>> {

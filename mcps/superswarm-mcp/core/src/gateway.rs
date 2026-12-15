@@ -27,6 +27,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+mod diagnostics;
+
 const LOCAL_MAX: usize = 4 * 1024 * 1024;
 const PUBLIC_MAX: usize = 512 * 1024;
 
@@ -231,18 +233,30 @@ async fn mcp(
     {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
+    let observed = request.extensions().get::<diagnostics::Enabled>().is_some();
     let body = match bounded(request.into_body(), PUBLIC_MAX).await {
         Ok(body) => body,
         Err(status) => return status.into_response(),
     };
-    process_http(&app, Some(&principal), &body).await
+    process_http(&app, Some(&principal), &body, observed).await
 }
 
-async fn process_http(app: &App, principal: Option<&Value>, body: &[u8]) -> Response {
-    match rpc::process(app, principal, body).await {
+async fn process_http(
+    app: &App,
+    principal: Option<&Value>,
+    body: &[u8],
+    observed: bool,
+) -> Response {
+    let reply = rpc::process(app, principal, body).await;
+    let summary = observed.then(|| diagnostics::summary(body, reply.as_ref()));
+    let mut response = match reply {
         Some(result) => Json(result).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
+    };
+    if let Some(summary) = summary {
+        response.extensions_mut().insert(summary);
     }
+    response
 }
 
 pub fn public(app: App) -> Router {
@@ -250,14 +264,19 @@ pub fn public(app: App) -> Router {
         counters: Default::default(),
         per_minute: app.config["requests_per_minute"].as_u64().unwrap_or(1800),
     };
-    Router::new()
+    let router = Router::new()
         .route("/mcp", post(mcp))
         .route("/mcp/{token}", post(mcp))
         .layer(axum::Extension(limits))
         .merge(auth::router())
         .merge(runner::router())
         .layer(middleware::from_fn_with_state(app.clone(), envelope))
-        .with_state(app)
+        .with_state(app);
+    if env::var("SUPERSWARM_RPC_DIAGNOSTICS").as_deref() == Ok("1") {
+        router.layer(middleware::from_fn(diagnostics::observe))
+    } else {
+        router
+    }
 }
 
 async fn private_access(State(key): State<String>, request: Request, next: Next) -> Response {
@@ -276,7 +295,7 @@ async fn private_access(State(key): State<String>, request: Request, next: Next)
 
 async fn local_rpc(State(app): State<App>, request: Request) -> Response {
     match bounded(request.into_body(), LOCAL_MAX).await {
-        Ok(bytes) => process_http(&app, None, &bytes).await,
+        Ok(bytes) => process_http(&app, None, &bytes, false).await,
         Err(status) => status.into_response(),
     }
 }

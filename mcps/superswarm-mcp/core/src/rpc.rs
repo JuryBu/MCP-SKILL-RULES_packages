@@ -218,7 +218,7 @@ fn tools() -> Value {
         ("get_task", "查询任务及交付状态", true, true, "task_id", ""),
         (
             "claim_task",
-            "认领任务并获取租约",
+            "认领任务并获取租约。access 仅指额外挂载的 workspace，不限制本任务的 outbox 交卷。",
             false,
             false,
             "task_id",
@@ -250,7 +250,7 @@ fn tools() -> Value {
         ),
         (
             "release_task",
-            "报告未完成原因并归还任务",
+            "无法继续时先用 report_progress 简述卡点、已试操作和接手方法，再归还任务。拒绝或阻塞时 error.code 填 WORKER_REFUSED 或 WORKER_BLOCKED，不会自动重派。",
             false,
             false,
             "task_id lease_token error",
@@ -282,7 +282,7 @@ fn tools() -> Value {
         ),
         (
             "workspace_write_chunk",
-            "按偏移写入分块并校验",
+            "向本任务交卷箱按偏移写入分块并校验。默认 target_root=outbox，持有效租约可写，不需额外目录权限。",
             false,
             true,
             "task_id lease_token file_id rel_path offset data_base64 chunk_sha256",
@@ -290,7 +290,7 @@ fn tools() -> Value {
         ),
         (
             "workspace_commit_artifact",
-            "核实整件并提交；修改工作区必须校验基线",
+            "核实文件并提交到 outbox，新文件不可覆盖。仅修改额外挂载目录 workspace 时要求 rw 和基线校验。",
             false,
             true,
             "task_id lease_token file_id rel_path total_bytes file_sha256",

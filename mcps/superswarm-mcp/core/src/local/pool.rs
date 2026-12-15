@@ -405,6 +405,22 @@ impl<'config> Pool<'config> {
             .collect()
     }
 
+    pub(super) fn default_effort(&self, model: &str) -> Result<Option<&str>> {
+        let defaults = &self.config["dot_defaults"];
+        let configured = defaults["model"]
+            .as_str()
+            .and_then(|name| self.resolve("dot", name));
+        if configured.as_deref() != Some(model) {
+            return Ok(None);
+        }
+        let effort = super::optional_text(defaults, "effort", 16)?;
+        anyhow::ensure!(
+            effort.is_none_or(|value| DOT_EFFORTS.contains(&value)),
+            "INVALID_ARGUMENT effort 默认档位不受支持"
+        );
+        Ok(effort)
+    }
+
     pub(super) fn resolve(&self, provider: &str, requested: &str) -> Option<String> {
         let mapped = alias(self.config, provider, requested);
         let target = mapped.as_deref().unwrap_or(requested).trim();

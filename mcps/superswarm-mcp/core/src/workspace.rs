@@ -16,6 +16,7 @@ mod tests;
 
 pub(crate) use cache::cache_created;
 pub(crate) use ownership::undo_inputs;
+pub(crate) use paths::outbox_location;
 pub use storage::sweep;
 pub use transfer::{finish, ingest, verify_artifacts};
 

@@ -86,38 +86,8 @@ fn runtime(runtime: &Value) -> Value {
     selected
 }
 
-fn runtime_comparison(
-    task: &Value,
-    requested: &Value,
-    verified: &Value,
-) -> (Option<bool>, &'static str, Vec<&'static str>) {
-    let mut fields = Vec::new();
-    let mut comparable = false;
-    let mut mismatch = false;
-    for (field, requested_alias, verified_alias) in [
-        ("model", "requested_model", "verified_model"),
-        ("mode", "requested_mode", "verified_mode"),
-        ("effort", "requested_effort", "verified_effort"),
-        (
-            "subagent_count",
-            "requested_subagent_count",
-            "verified_subagent_count",
-        ),
-    ] {
-        let Some(actual) = verified.get(field).or_else(|| verified.get(verified_alias)) else {
-            continue;
-        };
-        fields.push(field);
-        let wanted = requested
-            .get(field)
-            .or_else(|| requested.get(requested_alias))
-            .or_else(|| task.get(field))
-            .filter(|value| !value.is_null());
-        if let Some(wanted) = wanted {
-            comparable = true;
-            mismatch |= actual != wanted;
-        }
-    }
+fn runtime_comparison(task: &Value) -> (Option<bool>, &'static str, Vec<&'static str>) {
+    let (mismatch, fields) = crate::lifecycle::compare_runtime(task);
     if fields.is_empty() {
         return (None, "unverified", fields);
     }
@@ -127,16 +97,14 @@ fn runtime_comparison(
         Some("runner_dom_verified") => "runner_dom_verified",
         _ => "unknown",
     };
-    let reported = task["runtime_mismatch"].as_bool();
-    let mismatch = if comparable {
-        Some(mismatch || reported == Some(true))
-    } else {
-        reported
-    };
     (mismatch, source, fields)
 }
 
 fn task_error(task: &Value) -> Value {
+    if let Some(reason) = crate::lifecycle::StopReason::from_task(task) {
+        let (code, message) = reason.description();
+        return json!({"code":code,"message":message});
+    }
     if phase(task) == "failed" && (task["error"]["code"] == 429 || task["error"] == "429") {
         return json!({"code":"ACCOUNT_COOLDOWN","message":"任务因账号限额结束。","cooldown_until":task["cooldown_until"]});
     }
@@ -147,7 +115,6 @@ fn task_error(task: &Value) -> Value {
         ("unknown_needs_reconcile", _) => {
             ("UNKNOWN_NEEDS_RECONCILE", "发送结果未确认，须先人工核查。")
         }
-        ("expired", _) => ("LEASE_EXPIRED", "任务已过期，仍可查看已提交产物。"),
         ("cancelled", _) => ("TASK_CANCELLED", "任务已取消。"),
         ("failed", Some("RATE_LIMITED" | "QUOTA_EXHAUSTED")) => {
             ("ACCOUNT_COOLDOWN", "任务因账号限额结束。")
@@ -411,9 +378,8 @@ fn render(
                     "dedupe_key":status["dedupe_key"],"receipt":status["receipt"]});
             }
         }
-        if task["archived"] == true {
-            item["artifact_directory"] =
-                json!(format!("archives/{}/outbox", crate::text(&task, "id")?));
+        if task["archived"] == true || task["archive_pending"] == true {
+            item["artifact_directory"] = json!(crate::workspace::outbox_location(app, &task)?);
         }
         if count == 0
             && size(&item).saturating_add(size(&output)) > DEFAULT_BYTES.saturating_sub(48)
@@ -489,7 +455,7 @@ fn task_view(
     let iteration = &task["iteration"];
     let requested = runtime(&task["requested_runtime"]);
     let verified = runtime(&task["verified_runtime"]);
-    let (mismatch, source, verified_fields) = runtime_comparison(task, &requested, &verified);
+    let (mismatch, source, verified_fields) = runtime_comparison(task);
     let mut item = json!({
         "task_id": task["id"], "provider": task["provider"], "status": task["status"],
         "internal_phase": task["internal_phase"], "revision": task["revision"], "message_seq": task["message_seq"],
@@ -502,6 +468,9 @@ fn task_view(
     item["runtime_mismatch"] = json!(mismatch);
     item["verification_source"] = json!(source);
     item["verified_fields"] = json!(verified_fields);
+    if let Some(deadline) = crate::lifecycle::claim_deadline(app, task) {
+        item["claim_deadline"] = json!(deadline);
+    }
     if task["provider"] == "dot" && task["message_seq"].as_u64().unwrap_or(0) > 0 {
         let offered = task["delivered_steer_seq"].as_u64().unwrap_or(0);
         let confirmed = task["acknowledged_steer_seq"].as_u64().unwrap_or(0);

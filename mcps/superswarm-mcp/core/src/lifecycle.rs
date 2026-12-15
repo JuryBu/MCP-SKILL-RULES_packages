@@ -3,6 +3,9 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+mod recovery;
+pub(crate) use recovery::{StopReason, claim_deadline, compare_runtime};
+
 fn external(task: &Value) -> Value {
     let mut result = json!({});
     for key in [
@@ -110,7 +113,7 @@ fn lease_deadline(start: u64, args: &Value) -> u64 {
     )
 }
 
-fn grant(task: &mut Value, args: &Value) -> Result<Value> {
+fn grant(app: &App, task: &mut Value, args: &Value) -> Result<Value> {
     ensure!(
         task["available_at"].as_u64().unwrap_or(0) <= now(),
         "NOT_READY"
@@ -128,6 +131,10 @@ fn grant(task: &mut Value, args: &Value) -> Result<Value> {
         );
     } else {
         ensure!(phase(task) == "queued", "ALREADY_CLAIMED");
+        ensure!(
+            claim_deadline(app, task).is_none_or(|deadline| epoch < deadline),
+            "LEASE_EXPIRED"
+        );
         task["lease_generation"] = json!(task["lease_generation"].as_u64().unwrap_or(0) + 1);
     }
     let lease = token();
@@ -137,11 +144,16 @@ fn grant(task: &mut Value, args: &Value) -> Result<Value> {
     task["status"] = json!("running");
     task["lease_expires_at"] = json!(lease_deadline(epoch, args));
     task["reminders"] = json!(0);
-    let policy = if task["workspace"].is_object() {
-        json!({"access":task["workspace"]["access"],"allowed_globs":task["workspace"]["allowed_globs"]})
-    } else {
-        json!({"access":"none"})
-    };
+    let mut policy = json!({
+        "access":task["workspace"]["access"].as_str().unwrap_or("none"),
+        "applies_to":"workspace",
+        "inbox":{"access":"ro"},
+        "outbox":{"writable":true,"target_root":"outbox","write_once":true},
+        "description":"access 只表示额外挂载目录 workspace 的权限。任务附件 inbox 只读。持有效租约可向交卷箱 outbox 提交新文件，即使 access 为 none 或 ro。rel_path 填相对文件名，不加 outbox/ 前缀。"
+    });
+    if task["workspace"].is_object() {
+        policy["allowed_globs"] = task["workspace"]["allowed_globs"].clone();
+    }
     Ok(
         json!({"task":external(task),"lease_token":lease,"lease_generation":task["lease_generation"],
         "workspace_policy":policy,"inbox_manifest":task["inbox_manifest"]}),
@@ -151,15 +163,13 @@ fn grant(task: &mut Value, args: &Value) -> Result<Value> {
 fn record_runtime(task: &mut Value, args: &Value) {
     if let Some(verified) = args.get("verified_runtime") {
         task["verified_runtime"] = verified.clone();
-        let changed = ["model", "effort", "subagent_count"]
-            .into_iter()
-            .any(|field| {
-                verified
-                    .get(field)
-                    .is_some_and(|value| !task[field].is_null() && &task[field] != value)
-            });
-        task["runtime_mismatch"] = json!(changed);
-        task["verification_source"] = json!("worker_report");
+        let (mismatch, fields) = compare_runtime(task);
+        task["runtime_mismatch"] = json!(mismatch);
+        task["verification_source"] = json!(if fields.is_empty() {
+            "unverified"
+        } else {
+            "worker_report"
+        });
     }
 }
 
@@ -312,7 +322,7 @@ pub fn call(
         }
         task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
         let answer = match name {
-            "claim_task" => grant(&mut task, args)?,
+            "claim_task" => grant(app, &mut task, args)?,
             "heartbeat_task" | "report_progress" => {
                 record_runtime(&mut task, args);
                 if name == "report_progress" {
@@ -372,6 +382,7 @@ pub fn call(
                 }
                 let tries = task["retry_count"].as_u64().unwrap_or_default();
                 if !cooldown
+                    && StopReason::returned(cause).is_none()
                     && args["retry"] == true
                     && task["provider"] == "dot"
                     && tries < 2
@@ -419,6 +430,14 @@ pub fn maintain(app: &App) -> Result<()> {
         let epoch = now();
         for mut task in tx.active_tasks()? {
             if tx.file_busy(&task) {
+                continue;
+            }
+            if claim_deadline(app, &task).is_some_and(|deadline| epoch >= deadline) {
+                task["internal_phase"] = json!("expired");
+                task["error"] = json!({"code":"DOT_UNCLAIMED"});
+                task["completed_at"] = json!(epoch);
+                task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
+                tx.save_task(&task)?;
                 continue;
             }
             if phase(&task) == "queued"

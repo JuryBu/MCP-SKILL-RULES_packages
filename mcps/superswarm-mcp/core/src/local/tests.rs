@@ -352,6 +352,67 @@ async fn model_aliases_and_gemini_effort_and_offline_checks() -> Result<()> {
 }
 
 #[tokio::test]
+async fn private_dot_defaults_only_fill_omissions_for_the_selected_model() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let app = App::open(
+        root.path(),
+        json!({
+            "logical_ingress_urls":["https://gateway.example.com"],
+            "model_aliases":{"dot":{"alternate":MODEL}},
+            "dot_defaults":{"model":MODEL,"effort":"persistent"}
+        }),
+    )?;
+    call(&app,"pool_manage",&json!({"action":"add_account","provider":"dot","queue":"test-queue",
+        "principal_id":"test-dot","scopes":["read","work","subscribe"],"models":[MODEL,"other-model"],"soft_cap":6,"hard_cap":6})).await?;
+    let automatic = json!({"prompt":PROMPT,"idempotency_key":"default-test"});
+    let first = call(&app, "swarm_spawn", &automatic).await?;
+    assert_eq!(first, call(&app, "swarm_spawn", &automatic).await?);
+    let row = stored(&app, task_id(&first)?)?;
+    assert_eq!(row["provider"], "dot");
+    assert_eq!(row["requested_runtime"]["model"], MODEL);
+    assert_eq!(row["requested_runtime"]["effort"], "persistent");
+    assert!(row["verified_runtime"].is_null());
+    for (args, effort) in [
+        (
+            json!({"prompt":PROMPT,"model":"alternate"}),
+            json!("persistent"),
+        ),
+        (
+            json!({"prompt":PROMPT,"provider":"dot","effort":"high"}),
+            json!("high"),
+        ),
+        (json!({"prompt":PROMPT,"model":"other-model"}), Value::Null),
+    ] {
+        let receipt = call(&app, "swarm_spawn", &args).await?;
+        assert_eq!(stored(&app, task_id(&receipt)?)?["effort"], effort);
+    }
+    code(
+        call(
+            &app,
+            "swarm_spawn",
+            &json!({"provider":"gemini_web","prompt":PROMPT}),
+        )
+        .await,
+        "INVALID_ARGUMENT",
+    );
+    code(
+        call(
+            &app,
+            "swarm_spawn",
+            &json!({"prompt":PROMPT,"model":"unsupported-model"}),
+        )
+        .await,
+        "MODEL_UNAVAILABLE",
+    );
+    let (_plain, other) = test_app()?;
+    code(
+        call(&other, "swarm_spawn", &json!({"prompt":PROMPT})).await,
+        "INVALID_ARGUMENT",
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn batch_reserves_constrained_model_first_but_preserves_worker_order() -> Result<()> {
     let (_dir, app) = test_app()?;
     for (id, models) in [
@@ -515,6 +576,39 @@ async fn collect_separates_unverified_from_runtime_mismatch_and_hides_failure_de
     let first = call(&app, "swarm_collect", &select).await?;
     assert!(first["tasks"][0]["runtime_mismatch"].is_null());
     assert_eq!(first["tasks"][0]["verification_source"], "unverified");
+    for (actual, expected, fields) in [
+        (
+            json!({"model":"unknown","effort":" UNKNOWN ","subagent_count":null}),
+            Value::Null,
+            json!([]),
+        ),
+        (
+            json!({"model":MODEL,"effort":"unknown"}),
+            json!(false),
+            json!(["model"]),
+        ),
+        (
+            json!({"model":"unknown","effort":"medium"}),
+            json!(true),
+            json!(["effort"]),
+        ),
+        (
+            json!({"model":"unknown","effort":"unknown","subagent_count":0}),
+            json!(true),
+            json!(["subagent_count"]),
+        ),
+    ] {
+        app.write(|tx| {
+            let mut task = tx.require(&format!("task:{id}"))?;
+            task["verified_runtime"] = actual.clone();
+            task["verification_source"] = json!("worker_report");
+            task["runtime_mismatch"] = json!(true);
+            tx.save_task(&task)
+        })?;
+        let reply = call(&app, "swarm_collect", &select).await?;
+        assert_eq!(reply["tasks"][0]["verified_fields"], fields);
+        assert_eq!(reply["tasks"][0]["runtime_mismatch"], expected);
+    }
     let private_detail = "仅供账本记录的测试失败细节";
     app.write(|tx| {
         let mut task = tx.require(&format!("task:{id}"))?;

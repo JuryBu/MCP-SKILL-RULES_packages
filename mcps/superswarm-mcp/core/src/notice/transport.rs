@@ -448,7 +448,14 @@ impl Connection {
         ) {
             return Err(Outcome::Blocked("NOTICE_CORE_AUTH_REJECTED"));
         }
-        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+        if matches!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+                | StatusCode::TOO_MANY_REQUESTS
+        ) {
             return Err(Outcome::Retry("NOTICE_CORE_BUSY"));
         }
         if response.status() != StatusCode::OK {
@@ -525,6 +532,9 @@ fn send_arguments(notice: &Notice) -> Result<Value> {
         "SuperSwarm 任务 {}{status}。可用 swarm_collect 查看结果。",
         notice.task_id
     );
+    if let Some(reason) = notice.stop_reason {
+        body.push_str(reason.description().1);
+    }
     if notice.artifact_count > 0 {
         body.push_str(&format!(
             "当前有 {} 件产物，逻辑目录为 workspaces/{}/outbox/，请以任务产物清单为准。",
