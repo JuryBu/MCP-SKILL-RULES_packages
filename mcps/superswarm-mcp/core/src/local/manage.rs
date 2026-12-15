@@ -1,0 +1,355 @@
+use super::{
+    DEFAULT_BYTES, collect, flag, optional_id, optional_text, pool, required_id, size, uint,
+};
+use crate::{App, Tx, active, ident, now, sha, text, token};
+use anyhow::{Result, bail, ensure};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+pub(super) async fn manage(app: &App, args: &Value) -> Result<Value> {
+    match text(args, "action")? {
+        "list_accounts" => {
+            app.read(|tx| page(args, "accounts", pool::Pool::load(app, tx)?.accounts_view()))
+        }
+        "add_account" => add_account(app, args),
+        "set_account_state" => account_state(app, args),
+        "set_slot_caps" => slot_caps(app, args),
+        "issue_oauth_otp" => {
+            let id = principal(args)?;
+            app.write(|tx| {
+                let account = account(tx, id)?;
+                ensure!(account["enabled"] == true, "ACCOUNT_DISABLED 账号未启用");
+                ensure!(
+                    account["scopes"]
+                        .as_array()
+                        .is_some_and(|scopes| !scopes.is_empty()),
+                    "SCOPE_REQUIRED 尚未授予可批准的范围"
+                );
+                crate::auth::issue_otp(tx, id)
+            })
+        }
+        "list_runners" => {
+            app.read(|tx| page(args, "runners", pool::Pool::load(app, tx)?.runners_view()))
+        }
+        "pair_runner" => pair_runner(app, args),
+        "set_ingress" => set_ingress(app, args),
+        "probe_health" => probe_health(app).await,
+        "export_usage" => collect::export_usage(app, args),
+        "mark_iteration_best" => super::blocking(app, args, collect::mark_best).await,
+        _ => bail!("UNKNOWN_ACTION 未知号池管理操作"),
+    }
+}
+
+fn page(args: &Value, key: &str, rows: Vec<Value>) -> Result<Value> {
+    let cursor = uint(args, "cursor", 0, 0, 1_000_000)? as usize;
+    let limit = uint(args, "limit", 12, 1, 32)? as usize;
+    let mut result = json!({ "ok": true, "next_cursor": null });
+    result[key] = json!([]);
+    let total = rows.len();
+    let mut count = 0;
+    for row in rows.into_iter().skip(cursor).take(limit) {
+        if size(&result).saturating_add(size(&row)) > DEFAULT_BYTES.saturating_sub(64) {
+            break;
+        }
+        if let Some(items) = result[key].as_array_mut() {
+            items.push(row);
+        }
+        count += 1;
+    }
+    if cursor + count < total {
+        ensure!(count > 0, "POOL_RECORD_TOO_LARGE 单项状态超出安全响应预算");
+        result["next_cursor"] = json!(cursor + count);
+    }
+    Ok(result)
+}
+
+fn principal(args: &Value) -> Result<&str> {
+    let principal = optional_id(args, "principal_id")?;
+    let slot = optional_id(args, "slot_id")?;
+    ensure!(
+        principal
+            .zip(slot)
+            .is_none_or(|(principal, slot)| principal == slot),
+        "INVALID_ARGUMENT 槽位和账号标识不一致"
+    );
+    principal
+        .or(slot)
+        .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT 须提供匿名账号标识"))
+}
+
+fn account(tx: &Tx<'_>, id: &str) -> Result<Value> {
+    tx.get(&format!("acct:{id}"))?
+        .ok_or_else(|| anyhow::anyhow!("ACCOUNT_NOT_FOUND 未登记这个槽位"))
+}
+
+fn scopes(args: &Value) -> Result<Vec<&str>> {
+    if args["scopes"].is_null() {
+        return Ok(Vec::new());
+    }
+    let requested = args["scopes"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT scopes 须为数组"))?;
+    ensure!(requested.len() <= 3, "INVALID_ARGUMENT scopes 超出范围");
+    let mut granted = BTreeSet::new();
+    for entry in requested {
+        let scope = entry
+            .as_str()
+            .filter(|scope| matches!(*scope, "read" | "subscribe" | "work"))
+            .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT scopes 存在未知权限"))?;
+        ensure!(granted.insert(scope), "INVALID_ARGUMENT scopes 含重复权限");
+    }
+    Ok(granted.into_iter().collect())
+}
+
+fn models(args: &Value, provider: &str) -> Result<Option<Vec<String>>> {
+    if args["models"].is_null() {
+        return Ok(None);
+    }
+    let requested = args["models"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT models 须为数组"))?;
+    ensure!(requested.len() <= 64, "INVALID_ARGUMENT models 超出范围");
+    let mut allowed = BTreeSet::new();
+    for entry in requested {
+        let model = entry
+            .as_str()
+            .filter(|model| pool::valid_model(model))
+            .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT models 存在不合法模型"))?;
+        let model = if provider == "gemini_web" {
+            let key = model.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+            ensure!(
+                pool::GEMINI_MODELS.contains(&key.as_str()),
+                "MODEL_UNAVAILABLE Gemini 槽位仅支持协议中的三个模型"
+            );
+            key
+        } else {
+            model.trim().to_owned()
+        };
+        ensure!(allowed.insert(model), "INVALID_ARGUMENT models 含重复模型");
+    }
+    Ok(Some(allowed.into_iter().collect()))
+}
+
+fn caps(args: &Value, provider: &str, previous: Option<&Value>) -> Result<(u64, u64)> {
+    let (soft, hard) = pool::cap_defaults(provider);
+    let hard_limit = if provider == "dot" { 64 } else { 1 };
+    let hard = uint(
+        args,
+        "hard_cap",
+        previous
+            .and_then(|account| account["hard_cap"].as_u64())
+            .unwrap_or(hard),
+        0,
+        hard_limit,
+    )?;
+    let soft = previous
+        .and_then(|account| account["soft_cap"].as_u64())
+        .unwrap_or(soft)
+        .min(hard);
+    Ok((uint(args, "soft_cap", soft, 0, hard)?, hard))
+}
+
+fn add_account(app: &App, args: &Value) -> Result<Value> {
+    let id = principal(args)?;
+    let provider = text(args, "provider")?;
+    ensure!(
+        pool::PROVIDERS.contains(&provider),
+        "INVALID_ARGUMENT provider 须为 dot 或 gemini_web"
+    );
+    let queue = required_id(args, "queue")?;
+    let scopes = scopes(args)?;
+    let (soft, hard) = caps(args, provider, None)?;
+    let models = models(args, provider)?;
+    let enabled = flag(args, "enabled", true)?;
+    let static_token = optional_text(args, "static_token", 512)?;
+    if let Some(raw) = static_token {
+        ensure!(
+            raw.len() >= 32 && raw.bytes().all(|byte| byte.is_ascii_graphic()),
+            "INVALID_ARGUMENT 静态令牌长度不足或含非法字符"
+        );
+        ensure!(!scopes.is_empty(), "SCOPE_REQUIRED 静态令牌须显式绑定权限");
+    }
+    app.write(|tx| {
+        let key = format!("acct:{id}");
+        ensure!(tx.get(&key)?.is_none(), "ACCOUNT_EXISTS 此槽位已登记，请使用状态或容量操作");
+        if let Some(raw) = static_token {
+            let key = format!("static:{}", sha(raw));
+            ensure!(tx.get(&key)?.is_none(), "STATIC_TOKEN_CONFLICT 静态令牌已绑定");
+            tx.put(&key, &json!({ "principal_id": id }))?;
+        }
+        let mut record = json!({ "principal_id": id, "provider": provider, "queue": queue,
+            "enabled": enabled, "scopes": scopes, "soft_cap": soft, "hard_cap": hard, "cooldown_until": 0 });
+        if let Some(models) = models { record["models"] = json!(models); }
+        tx.put(&key, &record)?;
+        if let Some(models) = record["models"].as_array_mut() {
+            let count = models.len();
+            models.truncate(12);
+            record["model_count"] = json!(count);
+        }
+        Ok(json!({ "ok": true, "account": record }))
+    })
+}
+
+fn account_state(app: &App, args: &Value) -> Result<Value> {
+    let id = principal(args)?;
+    let state = optional_text(args, "state", 16)?;
+    ensure!(
+        state.is_none_or(|state| matches!(state, "enabled" | "disabled" | "cooldown")),
+        "INVALID_ARGUMENT state 须为 enabled、disabled 或 cooldown"
+    );
+    let has_enabled = !args["enabled"].is_null();
+    let has_until = !args["cooldown_until"].is_null();
+    let has_seconds = !args["cooldown_seconds"].is_null();
+    ensure!(
+        !(has_until && has_seconds),
+        "INVALID_ARGUMENT 冷却时间只能指定一种形式"
+    );
+    ensure!(
+        state.is_some() || has_enabled || has_until || has_seconds,
+        "INVALID_ARGUMENT 须提供要修改的状态"
+    );
+    ensure!(
+        state != Some("cooldown") || has_until || has_seconds,
+        "INVALID_ARGUMENT 须提供冷却结束时间"
+    );
+    app.write(|tx| {
+        let mut account = account(tx, id)?;
+        if let Some(state @ ("enabled" | "disabled")) = state {
+            let enabled = state == "enabled";
+            ensure!(!has_enabled || flag(args, "enabled", enabled)? == enabled, "INVALID_ARGUMENT 启用状态冲突");
+            account["enabled"] = json!(enabled);
+        } else if has_enabled {
+            account["enabled"] = json!(flag(args, "enabled", false)?);
+        }
+        if has_until || has_seconds {
+            let time = now();
+            let until = if has_until { uint(args, "cooldown_until", 0, 0, u64::MAX)? } else {
+                let seconds = uint(args, "cooldown_seconds", 0, 0, 7 * 24 * 3_600)?;
+                if seconds == 0 { 0 } else { time.saturating_add(seconds * 1_000) }
+            };
+            ensure!(state != Some("cooldown") || until > time, "INVALID_ARGUMENT 冷却结束时间须晚于当前时间");
+            account["cooldown_until"] = json!(until);
+        }
+        tx.put(&format!("acct:{id}"), &account)?;
+        Ok(json!({ "ok": true, "principal_id": id, "enabled": account["enabled"], "cooldown_until": account["cooldown_until"] }))
+    })
+}
+
+fn slot_caps(app: &App, args: &Value) -> Result<Value> {
+    let id = principal(args)?;
+    ensure!(
+        !args["soft_cap"].is_null() || !args["hard_cap"].is_null(),
+        "INVALID_ARGUMENT 须提供至少一个容量值"
+    );
+    app.write(|tx| {
+        let mut account = account(tx, id)?;
+        let (soft, hard) = caps(args, text(&account, "provider")?, Some(&account))?;
+        account["soft_cap"] = json!(soft);
+        account["hard_cap"] = json!(hard);
+        tx.put(&format!("acct:{id}"), &account)?;
+        Ok(json!({ "ok": true, "principal_id": id, "soft_cap": soft, "hard_cap": hard }))
+    })
+}
+
+fn pair_runner(app: &App, args: &Value) -> Result<Value> {
+    let id = required_id(args, "runner_id")?;
+    let role = text(args, "machine_role")?;
+    ensure!(
+        matches!(role, "training" | "dev_fallback"),
+        "INVALID_ARGUMENT machine_role 不支持"
+    );
+    let slots = args["slots"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT slots 须为数组"))?;
+    ensure!(
+        (1..=20).contains(&slots.len()),
+        "INVALID_ARGUMENT slots 须包含 1 至 20 个槽位"
+    );
+    let mut unique = BTreeSet::new();
+    for slot in slots {
+        let slot = slot
+            .as_str()
+            .filter(|slot| ident(slot))
+            .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT slots 存在不合法标识"))?;
+        ensure!(unique.insert(slot), "INVALID_ARGUMENT slots 含重复槽位");
+    }
+    let slots = unique.into_iter().collect::<Vec<_>>();
+    let rotate = flag(args, "rotate", false)?;
+    app.write(|tx| {
+        for slot in &slots {
+            let account = account(tx, slot)?;
+            ensure!(account["provider"] == "gemini_web", "SLOT_NOT_GEMINI 此槽位不能绑定网页执行器");
+        }
+        let key = format!("device:{id}");
+        if let Some(previous) = tx.get(&key)? {
+            ensure!(rotate, "RUNNER_ALREADY_PAIRED 已有配对；轮换须显式确认");
+            ensure!(previous["machine_role"] == role && previous["slots"] == json!(slots),
+                "RUNNER_BINDING_CONFLICT 令牌轮换不能顺带改变原绑定");
+            for task in tx.active_tasks()? {
+                ensure!(!active(&task) || task["runner_id"] != id,
+                    "RUNNER_BUSY 执行器仍有归属任务，须排空后轮换");
+            }
+        }
+        let raw = token();
+        tx.put(&key, &json!({ "hash": sha(&raw), "slots": slots, "machine_role": role, "enabled": true }))?;
+        Ok(json!({ "ok": true, "runner_id": id, "runner_token": raw, "slots": slots, "machine_role": role }))
+    })
+}
+
+fn set_ingress(app: &App, args: &Value) -> Result<Value> {
+    let urls = args
+        .get("logical_ingress_urls")
+        .or_else(|| args.get("urls"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT logical_ingress_urls 须为数组"))?;
+    ensure!(
+        urls.len() <= pool::INGRESS_MAX,
+        "INVALID_ARGUMENT 逻辑入口数量超出范围"
+    );
+    let mut unique = BTreeSet::new();
+    let mut ready = Vec::new();
+    for entry in urls {
+        let url = entry.as_str().and_then(pool::ingress_url).ok_or_else(|| {
+            anyhow::anyhow!("INVALID_INGRESS 逻辑入口须为无凭据、无路径的 HTTPS 域名入口")
+        })?;
+        let url = url.as_str().trim_end_matches('/').to_owned();
+        ensure!(unique.insert(url.clone()), "INVALID_ARGUMENT 逻辑入口重复");
+        ready.push(url);
+    }
+    app.write(|tx| {
+        tx.put("config:ingress", &json!(ready))?;
+        Ok(json!({ "ok": true, "ingress_count": ready.len() }))
+    })
+}
+
+async fn probe_health(app: &App) -> Result<Value> {
+    let urls = app.read(|tx| pool::ingress_urls(app, tx))?;
+    let mut results = tokio::task::JoinSet::new();
+    for url in urls {
+        let worker = app.clone();
+        results.spawn(async move {
+            let started = tokio::time::Instant::now();
+            let healthy = crate::events::probe(&worker, &url).await.ok();
+            (url, json!({ "healthy": healthy, "checked_at": now(), "latency_ms": started.elapsed().as_millis() as u64 }))
+        });
+    }
+    let mut records = Vec::new();
+    while let Some(result) = results.join_next().await {
+        records.push(result.map_err(|_| anyhow::anyhow!("INGRESS_PROBE_FAILED 入口探测中断"))?);
+    }
+    app.write(|tx| {
+        let configured = pool::ingress_urls(app, tx)?;
+        for (url, record) in &records {
+            if configured.contains(url) {
+                tx.put(&pool::ingress_key(url), record)?;
+            }
+        }
+        let snapshot = pool::Pool::load(app, tx)?;
+        let runners = snapshot
+            .runners_view()
+            .into_iter()
+            .take(8)
+            .collect::<Vec<_>>();
+        Ok(json!({ "ok": true, "ingress": snapshot.health_view(), "runners": runners }))
+    })
+}

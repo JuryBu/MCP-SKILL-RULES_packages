@@ -1,0 +1,153 @@
+use crate::{App, active, ident, now, workspace};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::json;
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+fn safe(path: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "ARCHIVE_UNSAFE_DIRECTORY"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "ARCHIVE_UNSAFE_DIRECTORY"
+        );
+    }
+    Ok(true)
+}
+
+fn parent(app: &App, base: &str, id: &str, create: bool) -> Result<PathBuf> {
+    let mut directory = app.root().to_owned();
+    for item in [base, id] {
+        directory.push(item);
+        if !safe(&directory)? {
+            ensure!(create, "ARCHIVE_DIRECTORY_MISSING");
+            fs::create_dir(&directory)?;
+        }
+        ensure!(
+            safe(&directory)? && directory.canonicalize()? == directory,
+            "ARCHIVE_UNSAFE_DIRECTORY"
+        );
+    }
+    Ok(directory)
+}
+
+fn inventory(
+    base: &Path,
+    current: &Path,
+    files: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> Result<u64> {
+    ensure!(depth <= 64 && safe(current)?, "ARCHIVE_UNSAFE_DIRECTORY");
+    let mut total = 0u64;
+    for entry in fs::read_dir(current)? {
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(!meta.file_type().is_symlink(), "ARCHIVE_UNSAFE_DIRECTORY");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                meta.file_attributes() & 0x400 == 0,
+                "ARCHIVE_UNSAFE_DIRECTORY"
+            );
+        }
+        if meta.is_dir() {
+            total = total.saturating_add(inventory(base, &path, files, depth + 1)?);
+        } else {
+            ensure!(
+                meta.is_file() && files.remove(path.strip_prefix(base)?),
+                "ARCHIVE_UNTRACKED_FILE"
+            );
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
+}
+
+fn verified_outbox(app: &App, task: &serde_json::Value) -> Result<Vec<serde_json::Value>> {
+    let mut snapshot = task.clone();
+    let manifest = snapshot["manifest"]
+        .as_array_mut()
+        .context("ARCHIVE_EMPTY")?;
+    manifest.retain(|entry| entry["target_root"] != "workspace");
+    workspace::verify_artifacts(app, &snapshot)
+}
+
+pub fn relocate(app: &App, id: &str, archive: bool) -> Result<()> {
+    ensure!(ident(id), "INVALID_TASK_ID");
+    let key = format!("task:{id}");
+    let task = app.read(|tx| {
+        let task = tx.require(&key)?;
+        ensure!(!active(&task), "TASK_RUNNING");
+        if let Some(group) = task["iteration"]["group_id"].as_str() {
+            if archive
+                && tx
+                    .get(&format!("iteration_best:{group}"))?
+                    .is_some_and(|best| best["task_id"] == id)
+            {
+                bail!("ARCHIVE_PROTECTED 当前最佳版本不移出工作区")
+            }
+        }
+        Ok(task)
+    })?;
+    let live = parent(app, "workspaces", id, !archive)?.join("outbox");
+    let saved = parent(app, "archives", id, archive)?.join("outbox");
+    let on_disk = match (safe(&live)?, safe(&saved)?) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => bail!("ARCHIVE_CONFLICT 两处目录同时存在或均不存在，未移动任何文件"),
+    };
+    ensure!(
+        task["archive_pending"] == true || on_disk == (task["archived"] == true),
+        "ARCHIVE_CONFLICT"
+    );
+    let source = if on_disk { &saved } else { &live };
+    let mut files = BTreeSet::new();
+    for record in verified_outbox(app, &task)? {
+        files.insert(PathBuf::from(
+            record["rel_path"].as_str().context("INVALID_PATH")?,
+        ));
+    }
+    ensure!(!files.is_empty(), "ARCHIVE_EMPTY");
+    let count = files.len();
+    let bytes = inventory(source, source, &mut files, 0)?;
+    ensure!(files.is_empty(), "ARCHIVE_INCOMPLETE");
+    if on_disk != archive {
+        app.write(|tx| {
+            let mut pending = task.clone();
+            pending["archive_pending"] = json!(true);
+            tx.put(&key, &pending)
+        })?;
+        let destination = if archive { &saved } else { &live };
+        ensure!(!safe(destination)?, "ARCHIVE_CONFLICT");
+        fs::rename(source, destination)
+            .context("ARCHIVE_RENAME_FAILED 请保留原目录并按原任务号复查")?;
+    }
+    app.write(|tx| {
+        let mut task = tx.require(&key)?;
+        task["archived"] = json!(archive);
+        task["archive_pending"] = json!(false);
+        task["archive_updated_at"] = json!(now());
+        tx.put(&key, &task)
+    })?;
+    let verified = app.read(|tx| tx.require(&key))?;
+    verified_outbox(app, &verified)?;
+    println!(
+        "{}",
+        json!({"task_id":id,"archived":archive,"files":count,"bytes":bytes})
+    );
+    Ok(())
+}

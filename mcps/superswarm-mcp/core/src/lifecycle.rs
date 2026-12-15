@@ -1,0 +1,471 @@
+use crate::{App, Tx, active, events, ident, now, phase, runner, sha, text, token, uid, workspace};
+use anyhow::{Result, bail, ensure};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+
+fn external(task: &Value) -> Value {
+    let mut result = json!({});
+    for key in [
+        "id",
+        "task_id",
+        "queue",
+        "name",
+        "status",
+        "internal_phase",
+        "revision",
+        "cursor",
+        "instructions",
+        "payload",
+        "model",
+        "mode",
+        "effort",
+        "subagent_count",
+        "created_at",
+        "claimed_at",
+        "completed_at",
+        "requested_runtime",
+        "verified_runtime",
+        "progress",
+        "result",
+        "result_id",
+        "error",
+    ] {
+        if let Some(value) = task.get(key) {
+            result[key] = value.clone();
+        }
+    }
+    if result["instructions"].is_null() {
+        result["instructions"] = task["prompt"].clone();
+    }
+    result["payload"] =
+        json!({"prompt":task["prompt"],"requested_runtime":task["requested_runtime"]});
+    result
+}
+
+fn permitted_account(tx: &Tx<'_>, principal: &Value) -> Result<Value> {
+    let slot = text(principal, "principal_id")?;
+    ensure!(ident(slot), "UNAUTHORIZED");
+    let account = tx.require(&format!("acct:{slot}"))?;
+    ensure!(account["enabled"] == true, "ACCOUNT_DISABLED");
+    Ok(account)
+}
+
+fn list(tx: &Tx<'_>, account: &Value, args: &Value) -> Result<Value> {
+    let prefix = format!("queue:{}:", text(account, "principal_id")?);
+    ensure!(args["queue"] == account["queue"], "FORBIDDEN");
+    let after = args["after"].as_u64().unwrap_or_default();
+    let limit = args["limit"].as_u64().unwrap_or(25) as usize;
+    let mut found = Vec::new();
+    let mut cursor = Value::Null;
+    let mut bytes = 0;
+    if after != u64::MAX {
+        let keys = tx.page(&prefix, &format!("{prefix}{after:020}"), 256)?;
+        let count = keys.len();
+        for (index, (_, id)) in keys.into_iter().enumerate() {
+            let Some(id) = id.as_str() else {
+                bail!("INVALID_TASK_ID")
+            };
+            let task = tx.require(&format!("task:{id}"))?;
+            let visible = task["slot_id"] == account["principal_id"]
+                && task["queue"] == account["queue"]
+                && args
+                    .get("status")
+                    .is_none_or(|status| status == &task["status"])
+                && task["available_at"].as_u64().unwrap_or(0) <= now();
+            if visible {
+                let view = external(&task);
+                bytes += serde_json::to_vec(&view)?.len();
+                if !found.is_empty() && (found.len() >= limit || bytes > 384 * 1024) {
+                    break;
+                }
+                found.push(view);
+            }
+            cursor = if index + 1 == count && count < 256 {
+                Value::Null
+            } else {
+                task["cursor"].clone()
+            };
+        }
+    }
+    Ok(json!({"tasks":found,"next_cursor":cursor}))
+}
+
+fn lease_valid(task: &Value, args: &Value) -> Result<()> {
+    let digest = sha(text(args, "lease_token")?);
+    let expected = task["lease_hash"].as_str().unwrap_or("");
+    ensure!(
+        bool::from(expected.as_bytes().ct_eq(digest.as_bytes())),
+        "LEASE_INVALID"
+    );
+    Ok(())
+}
+
+fn lease_deadline(start: u64, args: &Value) -> u64 {
+    start.saturating_add(
+        args["lease_seconds"]
+            .as_u64()
+            .unwrap_or(900)
+            .clamp(30, 3600)
+            .saturating_mul(1000),
+    )
+}
+
+fn grant(task: &mut Value, args: &Value) -> Result<Value> {
+    ensure!(
+        task["available_at"].as_u64().unwrap_or(0) <= now(),
+        "NOT_READY"
+    );
+    let epoch = now();
+    if task["provider"] == "gemini_web" {
+        ensure!(phase(task) == "send_permitted_unclaimed", "NOT_PERMITTED");
+        ensure!(
+            bool::from(
+                text(task, "claim_token_hint")?
+                    .as_bytes()
+                    .ct_eq(text(args, "claim_token_hint")?.as_bytes())
+            ),
+            "LEASE_INVALID"
+        );
+    } else {
+        ensure!(phase(task) == "queued", "ALREADY_CLAIMED");
+        task["lease_generation"] = json!(task["lease_generation"].as_u64().unwrap_or(0) + 1);
+    }
+    let lease = token();
+    task["lease_hash"] = json!(sha(&lease));
+    task["claimed_at"] = json!(epoch);
+    task["internal_phase"] = json!("claimed_by_model");
+    task["status"] = json!("running");
+    task["lease_expires_at"] = json!(lease_deadline(epoch, args));
+    task["reminders"] = json!(0);
+    let policy = if task["workspace"].is_object() {
+        json!({"access":task["workspace"]["access"],"allowed_globs":task["workspace"]["allowed_globs"]})
+    } else {
+        json!({"access":"none"})
+    };
+    Ok(
+        json!({"task":external(task),"lease_token":lease,"lease_generation":task["lease_generation"],
+        "workspace_policy":policy,"inbox_manifest":task["inbox_manifest"]}),
+    )
+}
+
+fn record_runtime(task: &mut Value, args: &Value) {
+    if let Some(verified) = args.get("verified_runtime") {
+        task["verified_runtime"] = verified.clone();
+        let changed = ["model", "effort", "subagent_count"]
+            .into_iter()
+            .any(|field| {
+                verified
+                    .get(field)
+                    .is_some_and(|value| !task[field].is_null() && &task[field] != value)
+            });
+        task["runtime_mismatch"] = json!(changed);
+        task["verification_source"] = json!("worker_report");
+    }
+}
+
+fn pending(task: &mut Value, args: &Value) -> Result<Vec<Value>> {
+    if task["provider"] != "dot" {
+        return Ok(vec![]);
+    }
+    let same_lease = task["steer_lease_generation"] == task["lease_generation"];
+    let acknowledged = task["acknowledged_steer_seq"].as_u64().unwrap_or_default();
+    let delivered = if same_lease {
+        task["delivered_steer_seq"].as_u64().unwrap_or(acknowledged)
+    } else {
+        acknowledged
+    };
+    let ack = args["ack_steer_seq"].as_u64().unwrap_or(acknowledged);
+    ensure!(
+        (acknowledged..=delivered).contains(&ack),
+        "INVALID_ARGUMENT ack_steer_seq"
+    );
+    let after = args["steers_after"].as_u64().unwrap_or(delivered);
+    ensure!(
+        (ack..=delivered).contains(&after),
+        "INVALID_ARGUMENT steers_after"
+    );
+    task["acknowledged_steer_seq"] = json!(ack);
+    task["steer_lease_generation"] = task["lease_generation"].clone();
+    let messages: Vec<_> = task["steers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|steer| steer["message_seq"].as_u64().is_some_and(|seq| seq > after))
+        .map(|steer| {
+            json!({
+                "message_seq":steer["message_seq"],"op_id":steer["op_id"],"prompt":steer["prompt"],
+                "attachments":steer["fallback_attachments"]
+            })
+        })
+        .collect();
+    if let Some(last) = messages.last() {
+        task["delivered_steer_seq"] = last["message_seq"].clone();
+    }
+    Ok(messages)
+}
+
+fn check_lease(task: &Value, args: &Value) -> Result<()> {
+    lease_valid(task, args)?;
+    ensure!(
+        phase(task) == "claimed_by_model"
+            && task["lease_expires_at"].as_u64().unwrap_or_default() > now(),
+        "LEASE_EXPIRED"
+    );
+    Ok(())
+}
+
+fn account_io(task: &mut Value, input_size: u64, answer: &Value) -> Result<()> {
+    let output_size = serde_json::to_vec(answer)?.len() as u64;
+    task["gateway_visible_bytes_in"] = json!(
+        task["gateway_visible_bytes_in"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(input_size)
+    );
+    task["gateway_visible_bytes_out"] = json!(
+        task["gateway_visible_bytes_out"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(output_size)
+    );
+    let nonempty_frames = u64::from(input_size > 0) + u64::from(output_size > 0);
+    task["gateway_visible_tokens_floor"] = json!(
+        task["gateway_visible_tokens_floor"]
+            .as_u64()
+            .unwrap_or_default()
+            .saturating_add(nonempty_frames)
+    );
+    Ok(())
+}
+
+fn complete_view(task: &Value) -> Value {
+    json!({"task":external(task),"manifest":task["manifest"],"result_id":task["result_id"]})
+}
+
+fn finish_digest(args: &Value) -> Result<String> {
+    let mut body = args.clone();
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("lease_token");
+    }
+    Ok(sha(serde_json::to_vec(&body)?))
+}
+
+pub fn call(
+    app: &App,
+    principal: &Value,
+    name: &str,
+    args: &Value,
+    input_size: u64,
+) -> Result<Value> {
+    if name == "list_tasks" {
+        return app.read(|tx| list(tx, &permitted_account(tx, principal)?, args));
+    }
+    let id = text(args, "task_id")?;
+    ensure!(ident(id), "TASK_NOT_FOUND");
+    let load = |tx: &Tx<'_>| -> Result<Value> {
+        let account = permitted_account(tx, principal)?;
+        let task = tx.require(&format!("task:{id}"))?;
+        ensure!(
+            task["slot_id"] == account["principal_id"] && task["queue"] == account["queue"],
+            "TASK_NOT_FOUND"
+        );
+        Ok(task)
+    };
+    if name == "get_task" {
+        return app.read(|tx| Ok(json!({"task":external(&load(tx)?)})));
+    }
+    if matches!(
+        name,
+        "workspace_read_chunk" | "workspace_read_image" | "workspace_list"
+    ) {
+        let snapshot = app.read(|tx| {
+            let snapshot = load(tx)?;
+            check_lease(&snapshot, args)?;
+            Ok(snapshot)
+        })?;
+        let answer = workspace::read_call(app, &snapshot, name, args)?;
+        return app.write(|tx| {
+            let mut task = load(tx)?;
+            check_lease(&task, args)?;
+            task["revision"] = json!(task["revision"].as_u64().unwrap_or_default() + 1);
+            account_io(&mut task, input_size, &answer)?;
+            tx.save_task(&task)?;
+            Ok(answer)
+        });
+    }
+    let apply = |tx: &mut Tx<'_>| {
+        let mut task = load(tx)?;
+        if name != "claim_task" {
+            lease_valid(&task, args)?;
+            if name == "complete_task" && phase(&task) == "completed" {
+                ensure!(
+                    task["result_hash"] == finish_digest(args)?,
+                    "RESULT_CONFLICT"
+                );
+                return Ok(complete_view(&task));
+            }
+            ensure!(
+                phase(&task) == "claimed_by_model"
+                    && task["lease_expires_at"].as_u64().unwrap_or(0) > now(),
+                "LEASE_EXPIRED"
+            );
+        }
+        task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
+        let answer = match name {
+            "claim_task" => grant(&mut task, args)?,
+            "heartbeat_task" | "report_progress" => {
+                record_runtime(&mut task, args);
+                if name == "report_progress" {
+                    let summary = text(args, "summary")?;
+                    ensure!(summary.len() <= 8192, "INVALID_ARGUMENT");
+                    task["progress"] =
+                        json!({"summary":summary,"percent":args["percent"],"at":now()});
+                }
+                task["lease_expires_at"] = json!(lease_deadline(now(), args));
+                task["reminders"] = json!(0);
+                let mut report = json!({"ok":true,"pending_steers":pending(&mut task,args)?,"lease_expires_at":task["lease_expires_at"]});
+                if name == "heartbeat_task" {
+                    report["task"] = external(&task);
+                }
+                report
+            }
+            "complete_task" => {
+                ensure!(!args["result"].is_null(), "INVALID_ARGUMENT");
+                record_runtime(&mut task, args);
+                workspace::finish(app, tx, &mut task, args)?;
+                task["result"] = args["result"].clone();
+                task["result_id"] = json!(uid("result_"));
+                task["result_hash"] = json!(finish_digest(args)?);
+                task["internal_phase"] = json!("completed");
+                task["status"] = json!("completed");
+                task["completed_at"] = json!(now());
+                complete_view(&task)
+            }
+            "release_task" => {
+                let cause = &args["error"];
+                if let Some(items) = args.get("partial_artifacts") {
+                    ensure!(
+                        items
+                            .as_array()
+                            .is_some_and(|entries| entries.len() <= 1024),
+                        "INVALID_ARGUMENT partial_artifacts"
+                    );
+                    task["partial_artifacts"] = items.clone();
+                }
+                let cooldown = cause["code"] == 429
+                    || cause["code"] == "RATE_LIMITED"
+                    || cause["code"] == "QUOTA_EXHAUSTED"
+                    || cause == "429";
+                if cooldown {
+                    let slot = text(&task, "slot_id")?.to_owned();
+                    let mut account = tx.require(&format!("acct:{slot}"))?;
+                    account["cooldown_until"] = json!(
+                        now()
+                            + 1000
+                                * args["delay_seconds"]
+                                    .as_u64()
+                                    .unwrap_or(300)
+                                    .clamp(60, 86400)
+                    );
+                    task["cooldown_until"] = account["cooldown_until"].clone();
+                    tx.put(&format!("acct:{slot}"), &account)?;
+                }
+                let tries = task["retry_count"].as_u64().unwrap_or_default();
+                if !cooldown
+                    && args["retry"] == true
+                    && task["provider"] == "dot"
+                    && tries < 2
+                    && task["manifest"].as_array().is_none_or(Vec::is_empty)
+                    && task["workspace"]["access"] != "rw"
+                {
+                    task["internal_phase"] = json!("queued");
+                    task["status"] = json!("queued");
+                    task["lease_hash"] = Value::Null;
+                    task["retry_count"] = json!(tries + 1);
+                    task["available_at"] =
+                        json!(now() + 1000 * args["delay_seconds"].as_u64().unwrap_or(0).min(3600));
+                    task["defer_notify"] =
+                        json!(args["delay_seconds"].as_u64().unwrap_or_default() > 0);
+                } else {
+                    task["internal_phase"] = json!("failed");
+                    task["status"] = json!("failed");
+                    task["completed_at"] = json!(now());
+                }
+                task["error"] = cause.clone();
+                json!({"task":external(&task)})
+            }
+            operation if operation.starts_with("workspace_") => {
+                workspace::call(app, tx, &mut task, operation, args)?
+            }
+            _ => bail!("UNKNOWN_TOOL"),
+        };
+        account_io(&mut task, input_size, &answer)?;
+        tx.save_task(&task)?;
+        Ok(answer)
+    };
+    if matches!(
+        name,
+        "workspace_write_chunk" | "workspace_commit_artifact" | "complete_task"
+    ) {
+        app.file_write(Some(id), apply)
+    } else {
+        app.write(apply)
+    }
+}
+
+pub fn maintain(app: &App) -> Result<()> {
+    app.write(|tx| {
+        runner::tick(app, tx)?;
+        let epoch = now();
+        for mut task in tx.active_tasks()? {
+            if tx.file_busy(&task) {
+                continue;
+            }
+            if phase(&task) == "queued"
+                && task["defer_notify"] == true
+                && task["available_at"].as_u64().unwrap_or(0) <= epoch
+            {
+                task["defer_notify"] = json!(false);
+                task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
+                events::enqueue(tx, &task, "task.available")?;
+                tx.save_task(&task)?;
+                continue;
+            }
+            if !active(&task) || phase(&task) != "claimed_by_model" {
+                continue;
+            }
+            let Some(deadline) = task["lease_expires_at"].as_u64() else {
+                continue;
+            };
+            if epoch >= deadline {
+                task["internal_phase"] = json!("expired");
+                task["error"] =
+                    json!({"code":"LEASE_EXPIRED","message":"租约到期，已提交成果仍可取回。"});
+                task["completed_at"] = json!(epoch);
+            } else if task["provider"] == "dot"
+                && deadline - epoch <= 60_000
+                && task["reminders"].as_u64().unwrap_or(0) < 2
+                && task["last_reminder_at"].as_u64().unwrap_or(0) + 30_000 < epoch
+            {
+                let directory = app
+                    .root()
+                    .join("workspaces")
+                    .join(text(&task, "id")?)
+                    .join("outbox");
+                task["partial_present"] = json!(
+                    directory
+                        .read_dir()
+                        .is_ok_and(|mut files| files.next().is_some())
+                );
+                task["last_reminder_at"] = json!(epoch);
+                task["reminders"] = json!(task["reminders"].as_u64().unwrap_or(0) + 1);
+                events::enqueue(tx, &task, "task.available")?;
+            } else {
+                continue;
+            }
+            task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
+            tx.save_task(&task)?;
+        }
+        Ok(())
+    })
+}

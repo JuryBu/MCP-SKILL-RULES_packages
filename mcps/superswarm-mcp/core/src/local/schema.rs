@@ -1,0 +1,176 @@
+use super::{
+    MAX_BATCH,
+    pool::{DOT_EFFORTS, GEMINI_MODES},
+};
+use serde_json::{Value, json};
+
+fn identifier() -> Value {
+    json!({ "type": "string", "pattern": "^[A-Za-z0-9_-]{1,96}$" })
+}
+
+fn string(max: usize) -> Value {
+    json!({ "type": "string", "minLength": 1, "maxLength": max })
+}
+
+fn boolean(default: bool) -> Value {
+    json!({ "type": "boolean", "default": default })
+}
+
+fn integer(max: u64, default: u64) -> Value {
+    json!({ "type": "integer", "minimum": 0, "maximum": max, "default": default })
+}
+
+fn list(items: Value, min: usize, max: usize) -> Value {
+    json!({ "type": "array", "items": items, "minItems": min, "maxItems": max })
+}
+
+fn object(properties: Value, required: &[&str]) -> Value {
+    let mut schema = json!({ "type": "object", "properties": properties });
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    schema
+}
+
+fn tool(name: &str, description: &str, input: Value, read_only: bool, destructive: bool) -> Value {
+    json!({ "name": name, "description": description, "inputSchema": input,
+        "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive,
+            "openWorldHint": !read_only, "idempotentHint": read_only },
+    })
+}
+
+fn attachment() -> Value {
+    json!({"anyOf":[string(4096),{"type":"object",
+        "properties":{"path":{"type":"string"},"rel_path":{"type":"string"},"local_path":{"type":"string"},"alias":{"type":"string"}},
+        "anyOf":[{"required":["path"]},{"required":["local_path"]}]}]})
+}
+
+fn worker() -> Value {
+    json!({
+        "name": string(72),
+        "provider": { "type": "string", "enum": ["auto", "dot", "gemini_web"], "default": "auto" },
+        "model": string(80),
+        "effort": { "type": "string", "enum": DOT_EFFORTS },
+        "mode": { "type": "string", "enum": GEMINI_MODES },
+        "subagent_count": { "type": "integer", "minimum": 1, "maximum": 64, "default": 1 },
+        "prompt": string(49152),
+        "instructions": string(32768),
+        "attachments": list(attachment(), 0, 64),
+        "workspace": object(json!({
+            "root_path": string(4096), "access": { "type": "string", "enum": ["ro", "rw"] },
+            "allowed_globs": list(string(256), 1, 64),
+        }), &["root_path", "access"]),
+        "attach_artifacts_from_tasks": list(object(json!({
+            "task_id": identifier(), "artifact_ids": list(identifier(), 1, 64),
+        }), &["task_id"]), 0, 64),
+        "iteration": object(json!({
+            "group_id": identifier(), "round_index": { "type": "integer", "minimum": 0 },
+            "baseline_artifact_id": identifier(), "stop_condition": string(2048), "mark_as_best_criteria": string(2048),
+        }), &["group_id", "round_index"]),
+        "notify_caller": object(json!({
+            "machine_id": string(128), "host": string(64), "surface": string(64), "conversation_id": string(256),
+        }), &["host", "conversation_id"]),
+        "idempotency_key": string(160),
+    })
+}
+
+fn manage() -> Value {
+    object(
+        json!({
+            "action": { "type": "string", "enum": ["list_accounts", "add_account", "set_account_state",
+                "set_slot_caps", "issue_oauth_otp", "list_runners", "pair_runner", "set_ingress", "probe_health",
+                "export_usage", "mark_iteration_best"] },
+            "principal_id": identifier(), "queue": identifier(),
+            "provider": { "type": "string", "enum": ["dot", "gemini_web"] },
+            "enabled": { "type": "boolean" },
+            "state": { "type": "string", "enum": ["enabled", "disabled", "cooldown"] },
+            "scopes": list(json!({ "type": "string", "enum": ["read", "work", "subscribe"] }), 0, 3),
+            "models": list(string(80), 0, 64),
+            "static_token": { "type": "string", "minLength": 32, "maxLength": 512, "writeOnly": true },
+            "soft_cap": { "type": "integer", "minimum": 0, "maximum": 64 },
+            "hard_cap": { "type": "integer", "minimum": 0, "maximum": 64 },
+            "cooldown_until": { "type": "integer", "minimum": 0, "description": "结束时间，Unix 毫秒。" },
+            "cooldown_seconds": { "type": "integer", "minimum": 0, "maximum": 604800 },
+            "runner_id": identifier(),
+            "machine_role": { "type": "string", "enum": ["training", "dev_fallback"] },
+            "slots": list(identifier(), 1, 20), "rotate": boolean(false),
+            "logical_ingress_urls": list(json!({ "type": "string", "format": "uri" }), 0, 8),
+            "iteration_group_id": identifier(), "task_id": identifier(),
+            "artifact_id": identifier(), "reason": string(512),
+            "cursor": integer(1000000, 0), "after": identifier(), "since": { "type": "integer", "minimum": 0 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 32 },
+        }),
+        &["action"],
+    )
+}
+
+pub(super) fn tools() -> Value {
+    let mut spawn = worker();
+    spawn["workers"] = list(object(worker(), &[]), 1, MAX_BATCH);
+    let mut spawn = object(spawn, &[]);
+    spawn["anyOf"] = json!([{ "required": ["model", "prompt"] }, { "required": ["workers"] }]);
+    json!([
+        tool(
+            "pool_status",
+            "查看模型、容量、三态计数与入口健康。",
+            object(
+                json!({ "include_usage": boolean(true), "include_slots": boolean(false) }),
+                &[]
+            ),
+            true,
+            false
+        ),
+        tool(
+            "swarm_spawn",
+            "派发单任务或一批工位；仅 dot 可选档位，Gemini 可选模式。",
+            spawn,
+            false,
+            false
+        ),
+        tool(
+            "swarm_send",
+            "追加消息；网页续聊只交给原执行器。",
+            object(
+                json!({ "task_id": identifier(), "message": string(49152),
+                    "attachments": list(attachment(), 0, 64), "idempotency_key": string(160),
+                }),
+                &["task_id", "message"]
+            ),
+            false,
+            false
+        ),
+        tool(
+            "swarm_collect",
+            "查询任务或迭代组的进展、核验、产物和用量。",
+            object(
+                json!({ "task_ids": list(identifier(), 1, MAX_BATCH), "iteration_group_id": identifier(),
+                    "view": { "type": "string", "enum": ["summary", "tail", "full"], "default": "summary" },
+                    "verify_checksums": boolean(true), "wait_seconds": integer(30, 0), "cursor": integer(1000000, 0),
+                    "artifact_cursor": integer(1000000, 0), "limit": { "type": "integer", "minimum": 1, "maximum": MAX_BATCH },
+                }),
+                &[]
+            ),
+            true,
+            false
+        ),
+        tool(
+            "swarm_release",
+            "取消任务并释放名额；未知结果须先人工核查。",
+            object(
+                json!({ "task_ids": list(identifier(), 1, MAX_BATCH), "cancel_running": boolean(false),
+                    "force_reconcile": boolean(false), "reason": string(1024),
+                }),
+                &["task_ids"]
+            ),
+            false,
+            true
+        ),
+        tool(
+            "pool_manage",
+            "本地登记、配对、审批、探测及导出用量。",
+            manage(),
+            false,
+            true
+        ),
+    ])
+}

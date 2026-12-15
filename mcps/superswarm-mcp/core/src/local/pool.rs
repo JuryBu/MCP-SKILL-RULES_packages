@@ -1,0 +1,685 @@
+use super::{DEFAULT_BYTES, excerpt, size};
+use crate::{App, Tx, ident, now, phase, sha};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use url::{Host, Url};
+
+pub(super) const PROVIDERS: [&str; 2] = ["dot", "gemini_web"];
+pub(super) const GEMINI_MODELS: [&str; 3] = ["4_hydrogen", "4_neon", "4_carbon"];
+pub(super) const DOT_EFFORTS: [&str; 6] = ["low", "medium", "high", "max", "persistent", "ultra"];
+pub(super) const GEMINI_MODES: [&str; 2] = ["chat", "task"];
+pub(super) const INGRESS_MAX: usize = 8;
+const INGRESS_FRESH_MS: u64 = 120_000;
+
+#[derive(Default)]
+struct Held {
+    units: u64,
+    tasks: u64,
+    queued: u64,
+    reserved: u64,
+    cloud: u64,
+    unknown: u64,
+}
+
+impl Held {
+    fn record(&mut self, task: &Value, units: u64) {
+        self.units = self.units.saturating_add(units);
+        self.tasks += 1;
+        match phase(task) {
+            "queued" => self.queued += 1,
+            "lease_reserved" => self.reserved += 1,
+            "send_permitted_unclaimed" | "claimed_by_model" => self.cloud += 1,
+            "unknown_needs_reconcile" => self.unknown += 1,
+            _ => {}
+        }
+    }
+}
+
+pub(super) struct Pool<'config> {
+    pub(super) accounts: Vec<Value>,
+    config: &'config Value,
+    held: BTreeMap<String, Held>,
+    providers: BTreeMap<String, Held>,
+    runners: Vec<Runner>,
+    ingress: Vec<Value>,
+    time: u64,
+}
+
+struct Runner {
+    id: String,
+    state: Value,
+    device: Value,
+    online: bool,
+}
+
+impl Runner {
+    fn serves(&self, slot_id: &str) -> bool {
+        self.online
+            && self.device["slots"]
+                .as_array()
+                .is_some_and(|slots| slots.iter().any(|slot| slot.as_str() == Some(slot_id)))
+    }
+
+    fn ready(&self, slot_id: &str) -> bool {
+        self.serves(slot_id)
+            && self.state["admit_new_dispatch"].as_bool().unwrap_or(false)
+            && self.state["avail_ram_mb"].as_u64().unwrap_or_default() >= 3_584
+            && self.state["drain"] != true
+            && slot_state(&self.state["slots"], slot_id)
+                .is_some_and(|state| matches!(state, "ready" | "busy"))
+    }
+
+    fn active_pages(&self) -> u64 {
+        self.state["counters"]["browser_active_pages"]
+            .as_u64()
+            .or_else(|| self.state["browser_active_pages"].as_u64())
+            .unwrap_or_default()
+    }
+
+    fn view(&self) -> Value {
+        json!({
+            "runner_id": self.id,
+            "machine_role": self.device["machine_role"],
+            "enabled": self.device["enabled"],
+            "online": self.online,
+            "admit_new_dispatch": self.online && self.state["admit_new_dispatch"] == true,
+            "drain": self.state["drain"].as_bool().unwrap_or(false),
+            "avail_ram_mb": self.online.then(|| self.state["avail_ram_mb"].as_u64()).flatten(),
+            "mem_load_pct": self.online.then(|| self.state["mem_load_pct"].as_u64()).flatten(),
+            "browser_active_pages": self.online.then(|| self.active_pages()),
+        })
+    }
+}
+
+fn slot_state<'slots>(slots: &'slots Value, slot_id: &str) -> Option<&'slots str> {
+    if let Some(list) = slots.as_array() {
+        return list
+            .iter()
+            .find(|slot| slot["slot_id"].as_str() == Some(slot_id))
+            .and_then(|slot| slot["state"].as_str());
+    }
+    let slot = slots.get(slot_id)?;
+    slot.as_str().or_else(|| slot["state"].as_str())
+}
+
+pub(super) fn cap_defaults(provider: &str) -> (u64, u64) {
+    if provider == "dot" { (3, 6) } else { (1, 1) }
+}
+
+fn caps(account: &Value) -> (u64, u64) {
+    let (soft, hard) = cap_defaults(account["provider"].as_str().unwrap_or_default());
+    let hard = account["hard_cap"].as_u64().unwrap_or(hard);
+    let hard = if account["provider"] == "gemini_web" {
+        hard.min(1)
+    } else {
+        hard
+    };
+    (account["soft_cap"].as_u64().unwrap_or(soft).min(hard), hard)
+}
+
+fn can_work(account: &Value) -> bool {
+    account["enabled"] == true
+        && account["scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "work"))
+}
+
+pub(super) fn ingress_url(raw: &str) -> Option<Url> {
+    if raw.len() > 2_048
+        || raw
+            .chars()
+            .any(|character| character.is_whitespace() || character == '\\')
+    {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    let Host::Domain(host) = url.host()? else {
+        return None;
+    };
+    let host = host.trim_end_matches('.');
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+        || !host.contains('.')
+        || [".localhost", ".local", ".internal", ".onion"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+    {
+        return None;
+    }
+    Some(url)
+}
+
+pub(super) fn ingress_urls(app: &App, tx: &Tx<'_>) -> Result<Vec<String>> {
+    let settings = tx
+        .get("config:ingress")?
+        .unwrap_or_else(|| app.config["logical_ingress_urls"].clone());
+    Ok(settings
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(INGRESS_MAX)
+        .filter_map(|entry| {
+            ingress_url(entry.as_str()?).map(|url| url.as_str().trim_end_matches('/').to_owned())
+        })
+        .collect())
+}
+
+pub(super) fn ingress_key(url: &str) -> String {
+    format!("ingress_health:{}", sha(url))
+}
+
+fn ingress_snapshot(app: &App, tx: &Tx<'_>, time: u64) -> Result<Vec<Value>> {
+    ingress_urls(app, tx)?
+        .iter()
+        .enumerate()
+        .map(|(index, url)| {
+            let record = tx.get(&ingress_key(url))?.unwrap_or(Value::Null);
+            let checked_at = record["checked_at"].as_u64();
+            let fresh = checked_at.is_some_and(|at| time.saturating_sub(at) <= INGRESS_FRESH_MS);
+            let health = match record["healthy"].as_bool().filter(|_| fresh) {
+                Some(true) => "healthy",
+                Some(false) => "unhealthy",
+                None => "unknown",
+            };
+            Ok(
+                json!({ "index": index + 1, "status": health, "checked_at": checked_at,
+            "latency_ms": record["latency_ms"].as_u64().filter(|_| fresh) }),
+            )
+        })
+        .collect()
+}
+
+fn runners(tx: &Tx<'_>, time: u64) -> Result<Vec<Runner>> {
+    tx.scan("device:")?
+        .into_iter()
+        .map(|(key, device)| {
+            let id = key.trim_start_matches("device:").to_owned();
+            let state = tx.get(&format!("runner:{id}"))?.unwrap_or(Value::Null);
+            let online = device["enabled"] == true
+                && state["heartbeat_seq"].is_u64()
+                && time < state["online_until"].as_u64().unwrap_or_default();
+            Ok(Runner {
+                id,
+                state,
+                device,
+                online,
+            })
+        })
+        .collect()
+}
+
+fn normalized(model: &str) -> String {
+    model
+        .trim()
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub(super) fn valid_model(model: &str) -> bool {
+    valid_model_query(model)
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'-' | b'_' | b'.'))
+}
+
+pub(super) fn valid_model_query(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 80
+        && model.chars().any(char::is_alphanumeric)
+        && model.chars().all(|character| {
+            character.is_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.')
+        })
+}
+
+fn model_ids(config: &Value, provider: &str) -> BTreeSet<String> {
+    let catalog = &config["model_catalog"][provider];
+    let mut models = BTreeSet::new();
+    for entry in catalog.as_array().into_iter().flatten() {
+        if let Some(id) = entry
+            .as_str()
+            .or_else(|| entry["id"].as_str())
+            .filter(|id| valid_model(id))
+        {
+            models.insert(id.to_owned());
+        }
+    }
+    if let Some(map) = catalog.as_object() {
+        models.extend(map.keys().filter(|id| valid_model(id)).cloned());
+    }
+    if let Some(map) = config["model_aliases"][provider].as_object() {
+        models.extend(
+            map.values()
+                .filter_map(Value::as_str)
+                .filter(|id| valid_model(id))
+                .map(str::to_owned),
+        );
+    }
+    models
+}
+
+fn alias(config: &Value, provider: &str, requested: &str) -> Option<String> {
+    let requested = normalized(requested);
+    if let Some(map) = config["model_aliases"][provider].as_object() {
+        for (alias, value) in map {
+            if normalized(alias) == requested {
+                return value
+                    .as_str()
+                    .filter(|id| valid_model(id))
+                    .map(str::to_owned);
+            }
+        }
+    }
+    let catalog = &config["model_catalog"][provider];
+    if let Some(map) = catalog.as_object() {
+        for (model, aliases) in map {
+            if valid_model(model) && matches_alias(aliases, &requested) {
+                return Some(model.clone());
+            }
+        }
+    }
+    for entry in catalog.as_array().into_iter().flatten() {
+        if let Some(model) = entry["id"].as_str().filter(|id| valid_model(id)) {
+            if matches_alias(&entry["aliases"], &requested) {
+                return Some(model.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn matches_alias(aliases: &Value, requested: &str) -> bool {
+    aliases
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|alias| normalized(alias) == requested)
+}
+
+fn model_allowed(account: &Value, model: &str) -> bool {
+    account["models"].as_array().is_none_or(|models| {
+        models.iter().filter_map(Value::as_str).any(|entry| {
+            if account["provider"] == "gemini_web" {
+                normalized(entry) == normalized(model)
+            } else {
+                entry.trim().eq_ignore_ascii_case(model)
+            }
+        })
+    })
+}
+
+fn task_units(task: &Value) -> u64 {
+    if task["provider"] == "dot" {
+        task["subagent_count"].as_u64().unwrap_or(1).max(1)
+    } else {
+        1
+    }
+}
+
+impl<'config> Pool<'config> {
+    pub(super) fn load(app: &'config App, tx: &Tx<'_>) -> Result<Self> {
+        let time = now();
+        let accounts = tx
+            .scan("acct:")?
+            .into_iter()
+            .map(|(_, account)| account)
+            .collect();
+        let mut pool = Self {
+            accounts,
+            config: &app.config,
+            time,
+            held: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            runners: runners(tx, time)?,
+            ingress: ingress_snapshot(app, tx, time)?,
+        };
+        let mut cursor = "active:".to_owned();
+        loop {
+            let page = tx.page("active:", &cursor, 32)?;
+            if page.is_empty() {
+                break;
+            }
+            for (key, _) in page {
+                if let Some(task) = tx.get(&format!("task:{}", &key[7..]))? {
+                    pool.record(&task);
+                }
+                cursor = key;
+            }
+        }
+        Ok(pool)
+    }
+
+    pub(super) fn record(&mut self, task: &Value) {
+        if let (Some(slot), Some(provider)) = (task["slot_id"].as_str(), task["provider"].as_str())
+        {
+            let units = task_units(task);
+            self.held
+                .entry(slot.to_owned())
+                .or_default()
+                .record(task, units);
+            self.providers
+                .entry(provider.to_owned())
+                .or_default()
+                .record(task, units);
+        }
+    }
+
+    fn catalog(&self, provider: &str) -> BTreeSet<String> {
+        let configured = model_ids(self.config, provider);
+        let accounts = self
+            .accounts
+            .iter()
+            .filter(|account| account["provider"] == provider && can_work(account))
+            .flat_map(|account| account["models"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .filter(|id| valid_model(id));
+        if provider == "gemini_web" {
+            let present: Vec<_> = self
+                .accounts
+                .iter()
+                .filter(|account| account["provider"] == provider && can_work(account))
+                .collect();
+            return GEMINI_MODELS
+                .into_iter()
+                .filter(|model| {
+                    (configured.is_empty()
+                        || configured
+                            .iter()
+                            .any(|known| normalized(known) == normalized(model)))
+                        && (present.is_empty()
+                            || present.iter().any(|account| model_allowed(account, model)))
+                })
+                .map(str::to_owned)
+                .collect();
+        }
+        configured
+            .into_iter()
+            .chain(accounts.map(str::to_owned))
+            .collect()
+    }
+
+    pub(super) fn resolve(&self, provider: &str, requested: &str) -> Option<String> {
+        let mapped = alias(self.config, provider, requested);
+        let target = mapped.as_deref().unwrap_or(requested).trim();
+        let key = normalized(target);
+        let mut catalog = self.catalog(provider);
+        if provider == "dot" {
+            catalog.extend(
+                self.accounts
+                    .iter()
+                    .filter(|account| account["provider"] == "dot")
+                    .flat_map(|account| account["models"].as_array().into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .filter(|id| valid_model(id))
+                    .map(str::to_owned),
+            );
+        }
+        if let Some(model) = catalog
+            .iter()
+            .find(|model| model.eq_ignore_ascii_case(target))
+        {
+            return Some(model.clone());
+        }
+        let mut matching = catalog.iter().filter(|model| {
+            let canonical = normalized(model);
+            canonical == key
+                || (provider == "gemini_web" && canonical.strip_prefix('4') == Some(key.as_str()))
+        });
+        if let Some(model) = matching.next() {
+            return matching.next().is_none().then(|| model.clone());
+        }
+        if provider == "dot"
+            && valid_model(target)
+            && model_ids(self.config, provider).is_empty()
+            && (self
+                .accounts
+                .iter()
+                .all(|account| account["provider"] != "dot")
+                || self
+                    .accounts
+                    .iter()
+                    .any(|account| account["provider"] == "dot" && account["models"].is_null()))
+        {
+            return Some(mapped.unwrap_or_else(|| requested.trim().to_owned()));
+        }
+        None
+    }
+
+    pub(super) fn fitting_slots(&self, candidates: &[(&str, String)], units: u64) -> usize {
+        self.accounts
+            .iter()
+            .filter(|account| {
+                let Some(provider) = account["provider"].as_str() else {
+                    return false;
+                };
+                let Some(slot) = account["principal_id"].as_str() else {
+                    return false;
+                };
+                let used = self.held.get(slot).map_or(0, |held| held.units);
+                let units = if provider == "dot" { units } else { 1 };
+                can_work(account)
+                    && used.saturating_add(units) <= caps(account).1
+                    && account["cooldown_until"].as_u64().unwrap_or_default() <= self.time
+                    && candidates
+                        .iter()
+                        .any(|(choice, model)| *choice == provider && model_allowed(account, model))
+                    && (provider != "gemini_web"
+                        || self.runners.iter().any(|runner| runner.ready(slot)))
+            })
+            .count()
+    }
+
+    pub(super) fn choose(&self, candidates: &[(&str, String)], units: u64) -> Result<Value> {
+        let mut choices = Vec::new();
+        let mut cooldown = None::<u64>;
+        let mut hot = false;
+        let mut offline = false;
+        let mut eligible_model = false;
+        for account in &self.accounts {
+            let provider = account["provider"].as_str().unwrap_or_default();
+            let Some((preference, (_, model))) = candidates
+                .iter()
+                .enumerate()
+                .find(|(_, (choice, _))| *choice == provider)
+            else {
+                continue;
+            };
+            let Some(slot) = account["principal_id"].as_str().filter(|slot| ident(slot)) else {
+                continue;
+            };
+            if !model_allowed(account, model) || !can_work(account) {
+                continue;
+            }
+            eligible_model = true;
+            let used = self.held.get(slot).map_or(0, |held| held.units);
+            let (soft, hard) = caps(account);
+            let units = if provider == "dot" { units } else { 1 };
+            let projected = used.saturating_add(units);
+            if projected > hard {
+                hot = true;
+                continue;
+            }
+            if account["cooldown_until"].as_u64().unwrap_or_default() > self.time {
+                let until = account["cooldown_until"].as_u64().unwrap_or_default();
+                cooldown = Some(cooldown.map_or(until, |current| current.min(until)));
+                continue;
+            }
+            if provider == "gemini_web" {
+                if !self.runners.iter().any(|runner| runner.serves(slot)) {
+                    offline = true;
+                    continue;
+                }
+                if !self.runners.iter().any(|runner| runner.ready(slot)) {
+                    hot = true;
+                    continue;
+                }
+            }
+            let load = used.saturating_mul(1_000) / hard.max(1);
+            choices.push((
+                (projected > soft, preference, load, projected, slot),
+                account,
+            ));
+        }
+        if let Some((_, chosen)) = choices.into_iter().min_by_key(|(key, _)| *key) {
+            if !self.ingress_usable() {
+                bail!("INGRESS_UNHEALTHY 没有可用的逻辑入口");
+            }
+            return Ok(chosen.clone());
+        }
+        if let Some(until) = cooldown.filter(|_| !hot && !offline) {
+            let seconds = until.saturating_sub(self.time).div_ceil(1_000);
+            bail!("ACCOUNT_COOLDOWN 匹配槽位正在冷却，最早约 {seconds} 秒恢复");
+        }
+        if offline && !hot {
+            bail!("RUNNER_OFFLINE 没有在线且绑定匹配槽位的执行器");
+        }
+        if !eligible_model
+            && self.accounts.iter().any(|account| {
+                can_work(account)
+                    && candidates
+                        .iter()
+                        .any(|(provider, _)| account["provider"] == *provider)
+            })
+        {
+            bail!("MODEL_UNAVAILABLE 匹配账号尚未启用所选模型");
+        }
+        bail!("NO_FREE_SLOTS 没有足够的可用名额");
+    }
+
+    fn account_view(&self, account: &Value) -> Value {
+        let slot = account["principal_id"].as_str().unwrap_or_default();
+        let used = self.held.get(slot).map_or(0, |held| held.units);
+        let (soft, hard) = caps(account);
+        let until = account["cooldown_until"].as_u64().unwrap_or_default();
+        let available = can_work(account)
+            && until <= self.time
+            && (account["provider"] != "gemini_web"
+                || self.runners.iter().any(|runner| runner.ready(slot)));
+        json!({
+            "principal_id": account["principal_id"], "provider": account["provider"], "queue": account["queue"],
+            "enabled": account["enabled"], "scopes": account["scopes"], "soft_cap": soft, "hard_cap": hard,
+            "held_units": used, "cooldown_until": until,
+            "soft_free": if available { soft.saturating_sub(used) } else { 0 },
+            "hard_free": if available { hard.saturating_sub(used) } else { 0 },
+        })
+    }
+
+    pub(super) fn accounts_view(&self) -> Vec<Value> {
+        self.accounts
+            .iter()
+            .filter(|account| account["principal_id"].as_str().is_some_and(ident))
+            .map(|account| {
+                let mut item = self.account_view(account);
+                item["models"] = json!(
+                    account["models"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|model| valid_model(model))
+                        .take(12)
+                        .collect::<Vec<_>>()
+                );
+                item["models_truncated"] = json!(
+                    account["models"]
+                        .as_array()
+                        .is_some_and(|models| models.len() > 12)
+                );
+                item
+            })
+            .collect()
+    }
+
+    pub(super) fn runners_view(&self) -> Vec<Value> {
+        self.runners
+            .iter()
+            .filter(|runner| ident(&runner.id))
+            .map(Runner::view)
+            .collect()
+    }
+
+    pub(super) fn health_view(&self) -> Vec<Value> {
+        self.ingress.clone()
+    }
+
+    fn ingress_usable(&self) -> bool {
+        self.ingress
+            .iter()
+            .any(|entry| entry["status"] != "unhealthy")
+    }
+}
+
+pub(super) fn status(app: &App, include_usage: bool, include_slots: bool) -> Result<Value> {
+    app.read(|tx| {
+        let pool = Pool::load(app, tx)?;
+        let empty = Held::default();
+        let mut response = json!({"ok": true, "providers": {}, "runners": [], "ingress": pool.health_view(),
+            "ingress_usable": pool.ingress_usable()
+        });
+        for provider in PROVIDERS {
+            let held = pool.providers.get(provider).unwrap_or(&empty);
+            let mut soft = 0u64;
+            let mut hard = 0u64;
+            let mut cooldown_until = None::<u64>;
+            for account in pool.accounts.iter().filter(|account| account["provider"] == provider) {
+                let slot = pool.account_view(account);
+                soft = soft.saturating_add(slot["soft_free"].as_u64().unwrap_or_default());
+                hard = hard.saturating_add(slot["hard_free"].as_u64().unwrap_or_default());
+                if let Some(until) = slot["cooldown_until"].as_u64().filter(|until| *until > pool.time && can_work(account)) {
+                    cooldown_until = Some(cooldown_until.map_or(until, |current| current.min(until)));
+                }
+            }
+            let models = pool.catalog(provider);
+            response["providers"][provider] = json!({
+                "soft_free": soft, "hard_free": hard, "held_units": held.units, "held_tasks": held.tasks,
+                "queued": held.queued.saturating_add(held.reserved),
+                "waiting_queue": held.queued, "lease_reserved": held.reserved, "cloud_in_flight": held.cloud,
+                "unknown_needs_reconcile": held.unknown,
+                "earliest_cooldown_until": cooldown_until,
+                "browser_active_pages": if provider == "gemini_web" {
+                    pool.runners.iter().filter(|runner| runner.online).map(Runner::active_pages)
+                        .fold(0u64, u64::saturating_add)
+                } else { 0 },
+                "models": models.iter().take(12).map(|model| excerpt(model, 64, false)).collect::<Vec<_>>(),
+                "model_count": models.len(),
+                "modes": if provider == "gemini_web" { &GEMINI_MODES[..] } else { &[] },
+                "efforts": if provider == "dot" { &DOT_EFFORTS[..] } else { &[] }
+            });
+        }
+        if include_usage {
+            response["usage"] = super::collect::usage_totals(tx)?;
+        }
+        for runner in pool.runners_view() {
+            if !append(&mut response, "runners", runner) { break; }
+        }
+        response["runners_truncated"] = json!(response["runners"].as_array().map_or(0, Vec::len) < pool.runners.len());
+        if include_slots {
+            response["slots"] = json!([]);
+            for account in pool.accounts.iter().filter(|account| account["principal_id"].as_str().is_some_and(ident)) {
+                if !append(&mut response, "slots", pool.account_view(account)) { break; }
+            }
+            response["slots_truncated"] = json!(response["slots"].as_array().map_or(0, Vec::len) < pool.accounts.len());
+        }
+        Ok(response)
+    })
+}
+
+fn append(response: &mut Value, key: &str, value: Value) -> bool {
+    if let Some(items) = response[key].as_array_mut() {
+        items.push(value);
+    }
+    if size(response) > DEFAULT_BYTES.saturating_sub(128) {
+        if let Some(items) = response[key].as_array_mut() {
+            items.pop();
+        }
+        return false;
+    }
+    true
+}

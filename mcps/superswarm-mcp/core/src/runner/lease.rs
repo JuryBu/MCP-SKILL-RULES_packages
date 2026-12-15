@@ -1,0 +1,1087 @@
+use std::collections::HashSet;
+
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{Tx, active, phase, text, token};
+
+use super::{
+    Begin, Credentials, Device, LeaseRef, LeaseReport, MAX_PULL_RECEIPTS, MAX_SLOTS, Policy,
+    Progress, Pull, Reconcile, Runner, attachment, check_id, deadline, device,
+    presence::{PageHold, Slot, account_ready, pull_receipt_key, reap_offline, should_drain},
+    session,
+};
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Gate {
+    route: String,
+    session_gen: u64,
+    op_id: Option<String>,
+    expires_at: u64,
+    send_permitted_at: Option<u64>,
+    stage: String,
+}
+
+impl Gate {
+    fn new(route: &str, session_gen: u64, op_id: Option<String>, expires_at: u64) -> Self {
+        Self {
+            route: route.to_owned(),
+            session_gen,
+            op_id,
+            expires_at,
+            send_permitted_at: None,
+            stage: "reserved".to_owned(),
+        }
+    }
+
+    fn settled(&self) -> bool {
+        matches!(
+            self.stage.as_str(),
+            "prompt_sent_unconfirmed"
+                | "dispatch_failed"
+                | "reconcile_confirmed_failed"
+                | "slot_paused"
+        )
+    }
+
+    fn bind(&mut self, requested: &str) -> bool {
+        if let Some(op_id) = &self.op_id {
+            op_id == requested
+        } else {
+            self.op_id = Some(requested.to_owned());
+            true
+        }
+    }
+}
+
+fn gate(task: &Value, sequence: u64) -> Result<Option<Gate>> {
+    let value = &task["runner_gates"][sequence.to_string().as_str()];
+    if value.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(serde_json::from_value(value.clone())?))
+    }
+}
+
+fn put_gate(task: &mut Value, sequence: u64, gate: &Gate) -> Result<()> {
+    task["runner_gates"][sequence.to_string().as_str()] = serde_json::to_value(gate)?;
+    Ok(())
+}
+
+fn task_lease(task: &Value) -> Result<LeaseRef> {
+    Ok(LeaseRef {
+        task_id: text(task, "id")?.to_owned(),
+        lease_generation: task["lease_generation"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("INVALID_TASK"))?,
+    })
+}
+
+pub(super) fn matches_task(
+    task: &Value,
+    runner_id: &str,
+    slot_id: &str,
+    fence: u64,
+    reference: &LeaseRef,
+) -> bool {
+    task["provider"] == "gemini_web"
+        && task["id"] == reference.task_id.as_str()
+        && task["runner_id"] == runner_id
+        && task["slot_id"] == slot_id
+        && task["lease_generation"] == reference.lease_generation
+        && task["slot_fence_gen"] == fence
+}
+
+fn save(tx: &mut Tx<'_>, task: &mut Value) -> Result<()> {
+    let revision = task["revision"]
+        .as_u64()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("REVISION_EXHAUSTED"))?;
+    task["revision"] = json!(revision);
+    tx.save_task(task)
+}
+
+pub(super) fn recover_unsent(tx: &mut Tx<'_>, task: &mut Value) -> Result<bool> {
+    if phase(task) != "lease_reserved"
+        || !task["send_permitted_at"].is_null()
+        || gate(task, 0)?.is_some_and(|gate| gate.send_permitted_at.is_some())
+    {
+        return Ok(false);
+    }
+    let reference = task_lease(task)?;
+    let slot_id = text(task, "slot_id")?;
+    let mut slot = Slot::load(tx, slot_id)?;
+    if slot.holds(text(task, "runner_id")?, &reference)
+        && task["slot_fence_gen"] == slot.slot_fence_gen
+    {
+        slot.hold = None;
+        slot.save(tx, slot_id)?;
+    }
+    let generation = reference
+        .lease_generation
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("GENERATION_EXHAUSTED"))?;
+    task["internal_phase"] = json!("queued");
+    task["lease_generation"] = json!(generation);
+    let fields = task
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("INVALID_TASK"))?;
+    for key in [
+        "runner_id",
+        "slot_fence_gen",
+        "runner_gates",
+        "runner_last_dispatch_seq",
+        "runner_lease_expires_at",
+        "claim_token_hint",
+    ] {
+        fields.remove(key);
+    }
+    save(tx, task)?;
+    Ok(true)
+}
+
+#[derive(Deserialize, Serialize)]
+struct Receipt {
+    #[serde(flatten)]
+    lease: LeaseRef,
+    message_seq: u64,
+}
+
+pub(super) struct Candidate {
+    task: Value,
+    sequence: u64,
+}
+
+pub(super) enum PullPlan {
+    Return(Option<Value>),
+    Assign(Runner, Candidate),
+}
+
+fn next_steer(task: &Value) -> Result<Option<&Value>> {
+    let Some(steers) = task["steers"].as_array() else {
+        return Ok(None);
+    };
+    let mut next = None;
+    let mut earliest = u64::MAX;
+    for steer in steers {
+        let sequence = steer["message_seq"].as_u64().unwrap_or(0);
+        if sequence == 0
+            || sequence > task["message_seq"].as_u64().unwrap_or(0)
+            || (next.is_some() && sequence >= earliest)
+        {
+            continue;
+        }
+        if !gate(task, sequence)?.is_some_and(|gate| gate.settled()) {
+            earliest = sequence;
+            next = Some(steer);
+        }
+    }
+    Ok(next)
+}
+
+fn offerable(task: &Value, sequence: u64, route: &str, session_gen: u64, at: u64) -> Result<bool> {
+    Ok(gate(task, sequence)?.is_none_or(|gate| {
+        gate.send_permitted_at.is_none()
+            && !gate.settled()
+            && gate.expires_at > at
+            && (gate.session_gen != session_gen || gate.route == route)
+    }))
+}
+
+pub(super) fn reopen_in_progress(task: &Value, session_gen: u64, at: u64) -> Result<bool> {
+    let Some(sequence) = task["runner_last_dispatch_seq"]
+        .as_u64()
+        .filter(|sequence| *sequence > 0)
+    else {
+        return Ok(false);
+    };
+    Ok(gate(task, sequence)?.is_some_and(|gate| {
+        gate.route == "follow_up"
+            && !gate.settled()
+            && (gate.send_permitted_at.is_some()
+                || (gate.session_gen == session_gen && gate.expires_at > at))
+    }))
+}
+
+fn page_capacity(tx: &Tx<'_>, runner: &Runner) -> Result<bool> {
+    let mut observed = 0u64;
+    let mut opening = 0u64;
+    for registered in &runner.slots {
+        let slot = Slot::load(tx, &registered.slot_id)?;
+        if slot.owned_by(&runner.runner_id) {
+            if let Some(hold) = slot.hold {
+                observed += u64::from(hold.page_open);
+                opening += u64::from(hold.open_requested && !hold.page_open);
+            }
+        }
+    }
+    Ok(observed.max(runner.counters.browser_active_pages) + opening < runner.max_browser_pages)
+}
+
+fn find_candidate(
+    tx: &Tx<'_>,
+    paired: &Device,
+    runner: &Runner,
+    request: &Pull,
+    at: u64,
+) -> Result<Option<Candidate>> {
+    if !page_capacity(tx, runner)? {
+        return Ok(None);
+    }
+    let mut tasks = tx.active_tasks()?;
+    tasks.retain(|task| task["provider"] == "gemini_web");
+    if let Some(slots) = &request.available_slot_ids {
+        tasks.retain(|task| slots.iter().any(|id| task["slot_id"] == id.as_str()));
+    }
+    tasks.sort_by_key(|task| task["created_at"].as_u64().unwrap_or(0));
+    for task in &tasks {
+        if phase(task) != "claimed_by_model" || task["runner_id"] != runner.runner_id.as_str() {
+            continue;
+        }
+        let slot_id = text(task, "slot_id")?;
+        if !paired.permits(slot_id)
+            || !runner
+                .slots
+                .iter()
+                .any(|report| report.slot_id == slot_id && report.state == "ready")
+            || account_ready(tx, slot_id, at)?.is_none()
+        {
+            continue;
+        }
+        let slot = Slot::load(tx, slot_id)?;
+        if !slot.holds(&runner.runner_id, &task_lease(task)?)
+            || task["slot_fence_gen"] != slot.slot_fence_gen
+            || !slot
+                .hold
+                .is_some_and(|hold| !hold.page_open && hold.has_chat_url && !hold.open_requested)
+        {
+            continue;
+        }
+        if let Some(steer) = next_steer(task)? {
+            let sequence = steer["message_seq"].as_u64().unwrap_or(0);
+            if offerable(task, sequence, "follow_up", runner.session_gen, at)? {
+                return Ok(Some(Candidate {
+                    task: task.clone(),
+                    sequence,
+                }));
+            }
+        }
+    }
+    let occupied: HashSet<_> = tasks
+        .iter()
+        .filter(|task| phase(task) != "queued")
+        .filter_map(|task| task["slot_id"].as_str())
+        .collect();
+    for task in &tasks {
+        if phase(task) != "queued"
+            || !task["send_permitted_at"].is_null()
+            || gate(task, 0)?.is_some_and(|gate| gate.send_permitted_at.is_some())
+        {
+            continue;
+        }
+        let slot_id = text(task, "slot_id")?;
+        if !paired.permits(slot_id)
+            || !runner
+                .slots
+                .iter()
+                .any(|report| report.slot_id == slot_id && report.state == "ready")
+            || occupied.contains(slot_id)
+        {
+            continue;
+        }
+        let Some(account) = account_ready(tx, slot_id, at)? else {
+            continue;
+        };
+        if account["queue"] != task["queue"]
+            || account["queue"].as_str().is_none()
+            || account["models"]
+                .as_array()
+                .is_some_and(|models| !models.contains(&task["model"]))
+            || !matches!(task["mode"].as_str(), Some("chat" | "task"))
+            || !matches!(
+                task["model"].as_str(),
+                Some("4_hydrogen" | "4_neon" | "4_carbon")
+            )
+        {
+            continue;
+        }
+        if Slot::load(tx, slot_id)?.can_take(tx, slot_id, runner, at)? {
+            return Ok(Some(Candidate {
+                task: task.clone(),
+                sequence: 0,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn prepare_pull(
+    tx: &Tx<'_>,
+    credentials: &Credentials,
+    request: &Pull,
+    policy: &Policy,
+    at: u64,
+    finalize: bool,
+) -> Result<PullPlan> {
+    let (paired, runner) = session(
+        tx,
+        credentials,
+        request.runner_id.as_deref(),
+        request.session_gen,
+    )?;
+    let key = pull_receipt_key(&runner, &request.request_id);
+    if let Some(stored) = tx.get(&key)? {
+        let lease = if runner.online(at) && !stored.is_null() {
+            let receipt: Receipt = serde_json::from_value(stored)?;
+            replay(tx, &paired, &runner, &receipt, request, policy, at)?
+        } else {
+            None
+        };
+        return Ok(PullPlan::Return(Some(json!({"lease": lease}))));
+    }
+    if !runner.admitted(at) || should_drain(tx, &runner, at)? {
+        return Ok(PullPlan::Return(Some(json!({"lease": null}))));
+    }
+    let Some(candidate) = find_candidate(tx, &paired, &runner, request, at)? else {
+        return Ok(PullPlan::Return(finalize.then(|| json!({"lease": null}))));
+    };
+    ensure!(
+        runner.pull_receipt_count < MAX_PULL_RECEIPTS,
+        "SESSION_RENEW_REQUIRED"
+    );
+    Ok(PullPlan::Assign(runner, candidate))
+}
+
+pub(super) fn pull(
+    tx: &mut Tx<'_>,
+    credentials: &Credentials,
+    request: &Pull,
+    policy: &Policy,
+    at: u64,
+    finalize: bool,
+) -> Result<Option<Value>> {
+    let (mut runner, candidate) =
+        match prepare_pull(tx, credentials, request, policy, at, finalize)? {
+            PullPlan::Return(response) => return Ok(response),
+            PullPlan::Assign(runner, candidate) => (runner, candidate),
+        };
+    let (receipt, response) = assign(tx, candidate, &runner, policy, at)?;
+    let key = pull_receipt_key(&runner, &request.request_id);
+    tx.put(&key, &serde_json::to_value(receipt)?)?;
+    runner.pull_receipt_count += 1;
+    runner.save(tx)?;
+    Ok(Some(json!({"lease": response})))
+}
+
+fn assign(
+    tx: &mut Tx<'_>,
+    candidate: Candidate,
+    runner: &Runner,
+    policy: &Policy,
+    at: u64,
+) -> Result<(Receipt, Value)> {
+    let Candidate { mut task, sequence } = candidate;
+    let slot_id = text(&task, "slot_id")?.to_owned();
+    let mut slot = Slot::load(tx, &slot_id)?;
+    let expires_at = deadline(at, policy.lease_sec);
+    let operation = if sequence == 0 {
+        ensure!(slot.can_take(tx, &slot_id, runner, at)?, "STALE_GENERATION");
+        if !slot.owned_by(&runner.runner_id) {
+            slot.slot_fence_gen = slot
+                .slot_fence_gen
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("GENERATION_EXHAUSTED"))?;
+            slot.active_owner_runner_id = Some(runner.runner_id.clone());
+        }
+        task["runner_id"] = json!(runner.runner_id);
+        task["slot_fence_gen"] = json!(slot.slot_fence_gen);
+        task["lease_generation"] = json!(task["lease_generation"].as_u64().unwrap_or(0).max(1));
+        task["internal_phase"] = json!("lease_reserved");
+        task["runner_lease_expires_at"] = json!(expires_at);
+        task["claim_token_hint"] = json!(token());
+        slot.hold = Some(PageHold {
+            lease: task_lease(&task)?,
+            open_requested: true,
+            page_open: false,
+            has_chat_url: false,
+            release_notice: None,
+        });
+        Gate::new("new_chat", runner.session_gen, None, expires_at)
+    } else {
+        let hold = slot
+            .hold
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("STALE_GENERATION"))?;
+        hold.open_requested = true;
+        let steer = next_steer(&task)?.ok_or_else(|| anyhow::anyhow!("INVALID_TASK"))?;
+        let op_id = text(steer, "op_id")?;
+        check_id(op_id)?;
+        Gate::new(
+            "follow_up",
+            runner.session_gen,
+            Some(op_id.to_owned()),
+            expires_at,
+        )
+    };
+    task["runner_last_dispatch_seq"] = json!(sequence);
+    put_gate(&mut task, sequence, &operation)?;
+    slot.save(tx, &slot_id)?;
+    save(tx, &mut task)?;
+    let receipt = Receipt {
+        lease: task_lease(&task)?,
+        message_seq: sequence,
+    };
+    let response = lease_payload(&task, &receipt, &operation, policy)?;
+    Ok((receipt, response))
+}
+
+fn replay(
+    tx: &Tx<'_>,
+    paired: &Device,
+    runner: &Runner,
+    receipt: &Receipt,
+    request: &Pull,
+    policy: &Policy,
+    at: u64,
+) -> Result<Option<Value>> {
+    let Some(task) = tx.get(&format!("task:{}", receipt.lease.task_id))? else {
+        return Ok(None);
+    };
+    let slot_id = text(&task, "slot_id")?;
+    let slot = Slot::load(tx, slot_id)?;
+    if !paired.permits(slot_id)
+        || request
+            .available_slot_ids
+            .as_ref()
+            .is_some_and(|slots| !slots.iter().any(|id| id == slot_id))
+        || !runner.slots.iter().any(|slot| slot.slot_id == slot_id)
+        || task["runner_last_dispatch_seq"] != receipt.message_seq
+        || account_ready(tx, slot_id, at)?.is_none_or(|account| account["queue"] != task["queue"])
+        || !slot.holds(&runner.runner_id, &receipt.lease)
+        || !matches_task(
+            &task,
+            &runner.runner_id,
+            slot_id,
+            slot.slot_fence_gen,
+            &receipt.lease,
+        )
+    {
+        return Ok(None);
+    }
+    let Some(operation) = gate(&task, receipt.message_seq)? else {
+        return Ok(None);
+    };
+    if operation.session_gen != runner.session_gen
+        || operation.expires_at <= at
+        || operation.send_permitted_at.is_some()
+        || operation.settled()
+        || !matches!(
+            (operation.route.as_str(), phase(&task)),
+            ("new_chat", "lease_reserved") | ("follow_up", "claimed_by_model")
+        )
+    {
+        return Ok(None);
+    }
+    Ok(Some(lease_payload(&task, receipt, &operation, policy)?))
+}
+
+fn lease_payload(
+    task: &Value,
+    receipt: &Receipt,
+    operation: &Gate,
+    policy: &Policy,
+) -> Result<Value> {
+    let (claim_prompt, hint, manifest) = if receipt.message_seq == 0 {
+        let hint = text(task, "claim_token_hint")?;
+        let prompt = format!(
+            "请先通过 SuperSwarm 调用 claim_task，传入 task_id={0} 和 claim_token_hint={hint}。领单后按以下内容工作，并使用同一租约交回结果。\n\n{1}\n\n{2}",
+            receipt.lease.task_id,
+            task["instructions"].as_str().unwrap_or(""),
+            text(task, "prompt")?
+        );
+        (prompt, Some(hint), &task["inbox_manifest"])
+    } else {
+        let steer = next_steer(task)?.ok_or_else(|| anyhow::anyhow!("STALE_GENERATION"))?;
+        ensure!(
+            steer["message_seq"] == receipt.message_seq,
+            "STALE_GENERATION"
+        );
+        (
+            text(steer, "prompt")?.to_owned(),
+            None,
+            &steer["fallback_attachments"],
+        )
+    };
+    let mut result = json!({
+        "task_id": receipt.lease.task_id,
+        "lease_generation": receipt.lease.lease_generation,
+        "slot_id": task["slot_id"],
+        "slot_fence_gen": task["slot_fence_gen"],
+        "action_kind": operation.route,
+        "message_seq": receipt.message_seq,
+        "mode": task["mode"],
+        "model": task["model"],
+        "claim_prompt": claim_prompt,
+        "claim_token_hint": hint,
+        "fallback_attachments": attachment::wire_manifest(&receipt.lease.task_id, manifest)?,
+        "lease_ttl_sec": policy.lease_sec
+    });
+    if receipt.message_seq > 0 {
+        result["op_id"] = json!(operation.op_id);
+    }
+    Ok(result)
+}
+
+pub(super) fn check_follow_up(tx: &Tx<'_>, task: &Value, at: u64) -> Result<()> {
+    if task["provider"] != "gemini_web" {
+        return Ok(());
+    }
+    ensure!(
+        phase(task) != "unknown_needs_reconcile",
+        "UNKNOWN_NEEDS_RECONCILE"
+    );
+    ensure!(active(task), "TASK_NOT_RUNNING");
+    let runner_id = task["runner_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("RUNNER_PINNED_OFFLINE"))?;
+    let runner =
+        Runner::load(tx, runner_id)?.ok_or_else(|| anyhow::anyhow!("RUNNER_PINNED_OFFLINE"))?;
+    let paired = device(tx, runner_id)?.ok_or_else(|| anyhow::anyhow!("RUNNER_PINNED_OFFLINE"))?;
+    let slot_id = text(task, "slot_id")?;
+    let slot = Slot::load(tx, slot_id)?;
+    ensure!(
+        runner.online(at)
+            && paired.enabled
+            && paired.machine_role == runner.machine_role
+            && paired.permits(slot_id)
+            && slot.holds(runner_id, &task_lease(task)?)
+            && task["slot_fence_gen"] == slot.slot_fence_gen,
+        "RUNNER_PINNED_OFFLINE"
+    );
+    let hold = slot
+        .hold
+        .ok_or_else(|| anyhow::anyhow!("RUNNER_PINNED_OFFLINE"))?;
+    ensure!(hold.has_chat_url, "CHAT_URL_MISSING");
+    ensure!(
+        hold.page_open || !should_drain(tx, &runner, at)?,
+        "RUNNER_PINNED_OFFLINE"
+    );
+    Ok(())
+}
+
+pub(super) fn steer_on_page(
+    tx: &mut Tx<'_>,
+    mut task: Value,
+    runner: &Runner,
+    policy: &Policy,
+    at: u64,
+) -> Result<Option<Value>> {
+    if phase(&task) != "claimed_by_model" {
+        return Ok(None);
+    }
+    let Some(steer) = next_steer(&task)? else {
+        return Ok(None);
+    };
+    let sequence = steer["message_seq"].as_u64().unwrap_or(0);
+    if !offerable(&task, sequence, "steer", runner.session_gen, at)? {
+        return Ok(None);
+    }
+    let op_id = text(steer, "op_id")?;
+    check_id(op_id)?;
+    let task_id = text(&task, "id")?;
+    let payload = json!({
+        "task_id": task_id,
+        "lease_generation": task["lease_generation"],
+        "message_seq": sequence,
+        "op_id": op_id,
+        "prompt": text(steer, "prompt")?,
+        "fallback_attachments": attachment::wire_manifest(task_id, &steer["fallback_attachments"])?
+    });
+    if gate(&task, sequence)?.is_none_or(|gate| gate.session_gen != runner.session_gen) {
+        let operation = Gate::new(
+            "steer",
+            runner.session_gen,
+            Some(op_id.to_owned()),
+            deadline(at, policy.lease_sec),
+        );
+        put_gate(&mut task, sequence, &operation)?;
+        task["runner_last_dispatch_seq"] = json!(sequence);
+        save(tx, &mut task)?;
+    }
+    Ok(Some(payload))
+}
+
+fn deny(reason: &str) -> Value {
+    json!({"permit_granted": false, "reason": reason})
+}
+
+pub(super) fn begin(
+    tx: &mut Tx<'_>,
+    credentials: &Credentials,
+    request: Begin,
+    at: u64,
+) -> Result<Value> {
+    request.attempt.validate()?;
+    check_id(&request.slot_id)?;
+    let paired = credentials.authorize(tx)?;
+    if request.runner_id != credentials.runner_id {
+        return Ok(deny("runner_mismatch"));
+    }
+    let Some(runner) = Runner::load(tx, &request.runner_id)? else {
+        return Ok(deny("session_superseded"));
+    };
+    if runner.session_gen != request.session_gen || !runner.online(at) {
+        return Ok(deny("session_superseded"));
+    }
+    ensure!(
+        runner.machine_role == paired.machine_role,
+        "RUNNER_FORBIDDEN"
+    );
+    let target = &request.attempt.lease;
+    let Some(mut task) = tx.get(&format!("task:{}", target.task_id))? else {
+        return Ok(deny("stale_generation"));
+    };
+    if task["lease_generation"] != target.lease_generation {
+        return Ok(deny("stale_generation"));
+    }
+    if task["runner_id"] != runner.runner_id.as_str() {
+        return Ok(deny("runner_mismatch"));
+    }
+    if !active(&task) {
+        return Ok(deny("task_cancelled"));
+    }
+    let slot = Slot::load(tx, &request.slot_id)?;
+    if !paired.permits(&request.slot_id)
+        || !slot.holds(&runner.runner_id, target)
+        || slot.slot_fence_gen != request.slot_fence_gen
+        || !matches_task(
+            &task,
+            &runner.runner_id,
+            &request.slot_id,
+            slot.slot_fence_gen,
+            target,
+        )
+        || account_ready(tx, &request.slot_id, at)?.is_none()
+    {
+        return Ok(deny("slot_fenced"));
+    }
+    let sequence = request.attempt.message_seq;
+    if sequence == 0 && (phase(&task) != "lease_reserved" || !task["send_permitted_at"].is_null())
+        || sequence > 0 && phase(&task) != "claimed_by_model"
+    {
+        return Ok(deny("stale_generation"));
+    }
+    let Some(mut operation) = gate(&task, sequence)? else {
+        return Ok(deny("stale_generation"));
+    };
+    if operation.session_gen != request.session_gen
+        || operation.expires_at <= at
+        || operation.send_permitted_at.is_some()
+        || operation.settled()
+        || !operation.bind(&request.attempt.op_id)
+    {
+        return Ok(deny("stale_generation"));
+    }
+    operation.send_permitted_at = Some(at);
+    operation.stage = "send_permitted".to_owned();
+    put_gate(&mut task, sequence, &operation)?;
+    if sequence == 0 {
+        task["internal_phase"] = json!("send_permitted_unclaimed");
+        task["send_permitted_at"] = json!(at);
+    }
+    save(tx, &mut task)?;
+    Ok(json!({"permit_granted": true}))
+}
+
+pub(super) fn progress(
+    tx: &mut Tx<'_>,
+    credentials: &Credentials,
+    request: Progress,
+    at: u64,
+) -> Result<Value> {
+    request.attempt.validate()?;
+    let (paired, mut runner) = session(
+        tx,
+        credentials,
+        request.runner_id.as_deref(),
+        request.session_gen,
+    )?;
+    let target = &request.attempt.lease;
+    let mut task = tx
+        .get(&format!("task:{}", target.task_id))?
+        .ok_or_else(|| anyhow::anyhow!("STALE_GENERATION"))?;
+    let slot_id = text(&task, "slot_id")?.to_owned();
+    let mut slot = Slot::load(tx, &slot_id)?;
+    ensure!(paired.permits(&slot_id), "RUNNER_FORBIDDEN");
+    ensure!(
+        request
+            .slot_id
+            .as_ref()
+            .is_none_or(|reported| reported == &slot_id)
+            && request
+                .slot_fence_gen
+                .is_none_or(|fence| fence == slot.slot_fence_gen)
+            && slot.holds(&runner.runner_id, target)
+            && matches_task(
+                &task,
+                &runner.runner_id,
+                &slot_id,
+                slot.slot_fence_gen,
+                target
+            ),
+        "STALE_GENERATION"
+    );
+    let sequence = request.attempt.message_seq;
+    let mut operation =
+        gate(&task, sequence)?.ok_or_else(|| anyhow::anyhow!("STALE_GENERATION"))?;
+    ensure!(operation.bind(&request.attempt.op_id), "STALE_GENERATION");
+    let stage = request.stage.as_str();
+    ensure!(
+        matches!(
+            stage,
+            "dispatching"
+                | "prompt_sent_unconfirmed"
+                | "dispatch_failed"
+                | "slot_paused"
+                | "reconcile_confirmed_failed"
+                | "reconcile_unknown"
+        ),
+        "INVALID_REQUEST"
+    );
+    let reconciliation = matches!(stage, "reconcile_confirmed_failed" | "reconcile_unknown");
+    ensure!(
+        operation.session_gen == runner.session_gen || reconciliation,
+        "STALE_GENERATION"
+    );
+    if !active(&task) || operation.stage == stage || (operation.settled() && !reconciliation) {
+        return Ok(json!({"ok": true}));
+    }
+    if !reconciliation && operation.send_permitted_at.is_none() && operation.expires_at <= at {
+        bail!("STALE_GENERATION");
+    }
+    let permitted = operation.send_permitted_at.is_some();
+    let mut unknown = false;
+    match stage {
+        "dispatching" => {
+            if permitted {
+                return Ok(json!({"ok": true}));
+            }
+        }
+        "prompt_sent_unconfirmed" => {
+            ensure!(permitted, "STALE_GENERATION");
+            if operation.stage == "reconcile_unknown" {
+                return Ok(json!({"ok": true}));
+            }
+        }
+        "dispatch_failed" | "slot_paused" => {
+            if stage == "slot_paused" {
+                for report in &mut runner.slots {
+                    if report.slot_id == slot_id {
+                        report.state = "reauth_paused".to_owned();
+                    }
+                }
+                runner.save(tx)?;
+            }
+            if permitted {
+                if sequence == 0 && phase(&task) == "claimed_by_model" {
+                    return Ok(json!({"ok": true}));
+                }
+                unknown = true;
+            } else if sequence == 0 {
+                if stage == "slot_paused" {
+                    recover_unsent(tx, &mut task)?;
+                    return Ok(json!({"ok": true}));
+                }
+                task["internal_phase"] = json!("failed");
+                task["completed_at"] = json!(at);
+            }
+        }
+        "reconcile_confirmed_failed" => {
+            ensure!(
+                permitted && slot.hold.as_ref().is_some_and(|hold| hold.has_chat_url),
+                "STALE_GENERATION"
+            );
+            if sequence == 0 {
+                if phase(&task) == "claimed_by_model"
+                    || task["runner_unknown_from"] == "claimed_by_model"
+                {
+                    return Ok(json!({"ok": true}));
+                }
+                task["internal_phase"] = json!("failed");
+                task["completed_at"] = json!(at);
+            } else if phase(&task) == "unknown_needs_reconcile"
+                && task["runner_unknown_from"] == "claimed_by_model"
+                && task["runner_progress"]["message_seq"] == sequence
+            {
+                task["internal_phase"] = json!("claimed_by_model");
+            }
+        }
+        "reconcile_unknown" => {
+            ensure!(permitted, "STALE_GENERATION");
+            if sequence == 0
+                && (phase(&task) == "claimed_by_model"
+                    || task["runner_unknown_from"] == "claimed_by_model")
+            {
+                return Ok(json!({"ok": true}));
+            }
+            unknown = true;
+        }
+        _ => bail!("INVALID_REQUEST"),
+    }
+    if unknown && phase(&task) == "unknown_needs_reconcile" {
+        return Ok(json!({"ok": true}));
+    }
+    if sequence > 0 && reconciliation && task["runner_last_dispatch_seq"] != sequence {
+        return Ok(json!({"ok": true}));
+    }
+    operation.stage = if unknown { "reconcile_unknown" } else { stage }.to_owned();
+    put_gate(&mut task, sequence, &operation)?;
+    update_progress(&mut task, sequence, &operation.stage, at);
+    if unknown {
+        return mark_unknown(tx, &mut task, sequence, at).map(|()| json!({"ok": true}));
+    }
+    if sequence > 0 && !permitted && operation.settled() {
+        if let Some(hold) = slot.hold.as_mut() {
+            hold.open_requested = false;
+        }
+        slot.save(tx, &slot_id)?;
+    }
+    save(tx, &mut task)?;
+    Ok(json!({"ok": true}))
+}
+
+fn update_progress(task: &mut Value, sequence: u64, stage: &str, at: u64) {
+    task["runner_progress"] = json!({"message_seq": sequence, "stage": stage, "at": at});
+}
+
+fn mark_unknown(tx: &mut Tx<'_>, task: &mut Value, sequence: u64, at: u64) -> Result<()> {
+    if phase(task) == "unknown_needs_reconcile" {
+        return Ok(());
+    }
+    task["runner_unknown_from"] = json!(phase(task));
+    task["internal_phase"] = json!("unknown_needs_reconcile");
+    update_progress(task, sequence, "reconcile_unknown", at);
+    save(tx, task)?;
+    let task_id = text(task, "id")?;
+    let revision = task["revision"].as_u64().unwrap_or(0);
+    tx.put(
+        &format!("runner_alert:{task_id}:{revision}"),
+        &json!({
+            "task_id": task_id, "revision": revision, "message_seq": sequence,
+            "code": "UNKNOWN_NEEDS_RECONCILE", "at": at
+        }),
+    )
+}
+
+pub(super) fn tick(tx: &mut Tx<'_>, policy: &Policy, at: u64) -> Result<()> {
+    reap_offline(tx, at)?;
+    for mut task in tx.active_tasks()? {
+        if task["provider"] != "gemini_web" || tx.file_busy(&task) {
+            continue;
+        }
+        match phase(&task) {
+            "lease_reserved"
+                if task["runner_lease_expires_at"]
+                    .as_u64()
+                    .is_some_and(|expires| expires <= at) =>
+            {
+                recover_unsent(tx, &mut task)?;
+            }
+            "send_permitted_unclaimed"
+                if task["send_permitted_at"]
+                    .as_u64()
+                    .is_some_and(|granted| deadline(granted, policy.grace_sec) <= at) =>
+            {
+                if let Some(mut operation) = gate(&task, 0)? {
+                    operation.stage = "reconcile_unknown".to_owned();
+                    put_gate(&mut task, 0, &operation)?;
+                }
+                mark_unknown(tx, &mut task, 0, at)?;
+            }
+            "claimed_by_model" => {
+                let Some(sequence) = task["runner_last_dispatch_seq"]
+                    .as_u64()
+                    .filter(|sequence| *sequence > 0)
+                else {
+                    continue;
+                };
+                let Some(mut operation) = gate(&task, sequence)? else {
+                    continue;
+                };
+                if operation.settled() {
+                    continue;
+                }
+                if operation
+                    .send_permitted_at
+                    .is_some_and(|granted| deadline(granted, policy.grace_sec) <= at)
+                {
+                    operation.stage = "reconcile_unknown".to_owned();
+                    put_gate(&mut task, sequence, &operation)?;
+                    mark_unknown(tx, &mut task, sequence, at)?;
+                } else if operation.send_permitted_at.is_none() && operation.expires_at <= at {
+                    let slot_id = text(&task, "slot_id")?;
+                    let mut slot = Slot::load(tx, slot_id)?;
+                    if slot.holds(text(&task, "runner_id")?, &task_lease(&task)?)
+                        && task["slot_fence_gen"] == slot.slot_fence_gen
+                    {
+                        if let Some(hold) = slot.hold.as_mut() {
+                            hold.open_requested = false;
+                        }
+                        slot.save(tx, slot_id)?;
+                    }
+                    operation.stage = "dispatch_failed".to_owned();
+                    put_gate(&mut task, sequence, &operation)?;
+                    update_progress(&mut task, sequence, &operation.stage, at);
+                    save(tx, &mut task)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_entry(
+    tx: &mut Tx<'_>,
+    paired: &Device,
+    runner: &Runner,
+    report: &LeaseReport,
+    at: u64,
+) -> Result<&'static str> {
+    let Some(mut task) = tx.get(&format!("task:{}", report.lease.task_id))? else {
+        return Ok("release_page");
+    };
+    if !active(&task)
+        || task["lease_generation"] != report.lease.lease_generation
+        || task["runner_id"] != runner.runner_id.as_str()
+    {
+        return Ok("release_page");
+    }
+    let slot_id = text(&task, "slot_id")?.to_owned();
+    let mut slot = Slot::load(tx, &slot_id)?;
+    if !paired.permits(&slot_id)
+        || report
+            .slot_id
+            .as_ref()
+            .is_some_and(|reported| reported != &slot_id)
+        || report
+            .slot_fence_gen
+            .is_some_and(|fence| fence != slot.slot_fence_gen)
+        || !slot.holds(&runner.runner_id, &report.lease)
+        || !matches_task(
+            &task,
+            &runner.runner_id,
+            &slot_id,
+            slot.slot_fence_gen,
+            &report.lease,
+        )
+        || task["runner_last_dispatch_seq"] != report.message_seq
+    {
+        return Ok("wait_or_hold_page");
+    }
+    let Some(mut operation) = gate(&task, report.message_seq)? else {
+        return Ok("wait_or_hold_page");
+    };
+    if let (Some(reported), Some(expected)) = (&report.op_id, &operation.op_id) {
+        if reported != expected {
+            return Ok("wait_or_hold_page");
+        }
+    }
+    let unknown = phase(&task) == "unknown_needs_reconcile";
+    let claimed = report.message_seq == 0 && phase(&task) == "claimed_by_model";
+    let permitted = operation.send_permitted_at.is_some()
+        || (report.message_seq == 0 && !task["send_permitted_at"].is_null());
+    if !unknown && !claimed && !permitted {
+        if operation.settled() || operation.expires_at <= at {
+            return Ok("release_page");
+        }
+        if !runner.same_boot(operation.session_gen) {
+            return Ok("wait_or_hold_page");
+        }
+        if operation.session_gen != runner.session_gen {
+            operation.session_gen = runner.session_gen;
+            put_gate(&mut task, report.message_seq, &operation)?;
+            save(tx, &mut task)?;
+        }
+    }
+    let hold = slot
+        .hold
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("STALE_GENERATION"))?;
+    let before = (hold.page_open, hold.open_requested, hold.has_chat_url);
+    if runner.heartbeat_seq.is_none() {
+        if let Some(available) = report.has_chat_url {
+            hold.has_chat_url = available;
+        }
+        if let Some(open) = report.page_open {
+            hold.page_open = open;
+            hold.open_requested = !open && reopen_in_progress(&task, runner.session_gen, at)?;
+        }
+    }
+    let has_chat_url = hold.has_chat_url;
+    if before != (hold.page_open, hold.open_requested, hold.has_chat_url) {
+        slot.save(tx, &slot_id)?;
+    }
+    if unknown {
+        return Ok(if has_chat_url {
+            "inspect_readonly_chat_url"
+        } else {
+            "mark_unknown_needs_reconcile"
+        });
+    }
+    if permitted
+        && !claimed
+        && has_chat_url
+        && (report.message_seq == 0 || operation.stage != "prompt_sent_unconfirmed")
+    {
+        return Ok("inspect_readonly_chat_url");
+    }
+    Ok("wait_or_hold_page")
+}
+
+pub(super) fn reconcile(
+    tx: &mut Tx<'_>,
+    credentials: &Credentials,
+    request: Reconcile,
+    at: u64,
+) -> Result<Value> {
+    let (paired, runner) = session(
+        tx,
+        credentials,
+        request.runner_id.as_deref(),
+        request.session_gen,
+    )?;
+    ensure!(request.entries.len() <= 4 * MAX_SLOTS, "INVALID_REQUEST");
+    let mut actions = Vec::with_capacity(request.entries.len());
+    for report in request.entries {
+        report.validate()?;
+        if let Some(slot_id) = &report.slot_id {
+            ensure!(paired.permits(slot_id), "RUNNER_FORBIDDEN");
+        }
+        let action = reconcile_entry(tx, &paired, &runner, &report, at)?;
+        actions.push(json!({
+            "task_id": report.lease.task_id,
+            "lease_generation": report.lease.lease_generation,
+            "message_seq": report.message_seq,
+            "op_id": report.op_id,
+            "action": action
+        }));
+    }
+    Ok(json!({"actions": actions, "directives": actions}))
+}
+
+pub(super) fn attachment_lists(task: &Value) -> Result<Vec<&Value>> {
+    let mut manifests = vec![&task["inbox_manifest"]];
+    if let Some(steers) = task["steers"].as_array() {
+        for steer in steers {
+            if let Some(sequence) = steer["message_seq"].as_u64() {
+                if gate(task, sequence)?.is_some() {
+                    manifests.push(&steer["fallback_attachments"]);
+                }
+            }
+        }
+    }
+    Ok(manifests)
+}

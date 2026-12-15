@@ -1,0 +1,667 @@
+use super::{
+    EventKind, Subscription, TENANT, account_allows, deactivate, network, opened_key,
+    read_subscription, route_prefix, signature_headers, timestamp,
+};
+use crate::{App, Tx, ident, now, uid};
+use anyhow::{Result, anyhow, ensure};
+use axum::http::HeaderMap;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const DUE_PREFIX: &str = "event_due:";
+const LOCK_MS: u64 = 120_000;
+const MAX_ATTEMPTS: u32 = 8;
+const MAX_PER_PUMP: usize = 8;
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    Pending,
+    Sending,
+    Delivered,
+    Dead,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Delivery {
+    id: String,
+    sub_id: String,
+    generation: String,
+    task_id: String,
+    body: String,
+    state: State,
+    attempts: u32,
+    due_at: u64,
+    lock_until: u64,
+    last_reason: Option<String>,
+}
+
+impl Delivery {
+    fn next_action(&self) -> Option<u64> {
+        match self.state {
+            State::Pending => Some(self.due_at),
+            State::Sending => Some(self.lock_until),
+            State::Delivered | State::Dead => None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Payload<'event> {
+    queue: &'event str,
+    revision: u64,
+    status: &'event str,
+    task_id: &'event str,
+}
+
+#[derive(Serialize)]
+struct Event<'event> {
+    cursor: Option<String>,
+    data: Payload<'event>,
+    #[serde(rename = "eventId")]
+    event_id: &'event str,
+    name: &'event str,
+    timestamp: &'event str,
+}
+
+fn delivery_key(id: &str) -> String {
+    format!("event_outbox:{id}")
+}
+
+fn due_key(at: u64, id: &str) -> String {
+    format!("{DUE_PREFIX}{at:020}:{id}")
+}
+
+fn pending_prefix(sub_id: &str) -> String {
+    format!("event_pending:{sub_id}:")
+}
+
+fn load(tx: &Tx<'_>, id: &str) -> Result<Option<Delivery>> {
+    tx.get(&delivery_key(id))?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(Into::into)
+}
+
+fn save(tx: &mut Tx<'_>, delivery: &Delivery, last_action: Option<u64>) -> Result<()> {
+    let pending = format!("{}{}", pending_prefix(&delivery.sub_id), delivery.id);
+    if let Some(last) = last_action {
+        tx.del(&due_key(last, &delivery.id))?;
+    }
+    if let Some(next) = delivery.next_action() {
+        tx.put(&due_key(next, &delivery.id), &Value::Null)?;
+        tx.put(&pending, &Value::Null)?;
+    } else {
+        tx.del(&pending)?;
+    }
+    tx.put(
+        &delivery_key(&delivery.id),
+        &serde_json::to_value(delivery)?,
+    )
+}
+
+pub(super) fn cancel_pending(tx: &mut Tx<'_>, sub_id: &str) -> Result<()> {
+    let prefix = pending_prefix(sub_id);
+    for (key, _) in tx.scan(&prefix)? {
+        if let Some(id) = key.strip_prefix(&prefix)
+            && let Some(mut delivery) = load(tx, id)?
+            && delivery.state == State::Pending
+            && delivery.sub_id == sub_id
+        {
+            let last_action = delivery.next_action();
+            delivery.state = State::Dead;
+            delivery.last_reason = Some("subscription_inactive".into());
+            save(tx, &delivery, last_action)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn enqueue(tx: &mut Tx<'_>, task: &Value, name: &str) -> Result<()> {
+    enqueue_to(tx, task, name, None)
+}
+
+pub(super) fn backfill(tx: &mut Tx<'_>, sub: &Subscription, stamp: u64) -> Result<()> {
+    if sub.kind != EventKind::Available || sub.provider != "dot" {
+        return Ok(());
+    }
+    for task in tx.active_tasks()? {
+        if task["slot_id"] == sub.principal_id
+            && task["queue"] == sub.queue
+            && crate::phase(&task) == "queued"
+            && task["defer_notify"] != true
+            && task["available_at"].as_u64().unwrap_or_default() <= stamp
+        {
+            enqueue_to(tx, &task, "task.available", Some(&sub.id))?;
+        }
+    }
+    Ok(())
+}
+
+fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> Result<()> {
+    let kind = EventKind::parse(name)?;
+    let Some(principal_id) = task["slot_id"].as_str().filter(|id| ident(id)) else {
+        return Ok(());
+    };
+    let Some(provider) = task["provider"].as_str() else {
+        return Ok(());
+    };
+    let Some(queue) = task["queue"].as_str().filter(|queue| ident(queue)) else {
+        return Ok(());
+    };
+    let prefix = route_prefix(principal_id, kind);
+    let targets = tx.scan(&prefix)?;
+    if targets.is_empty() || !account_allows(tx, principal_id, provider, queue, kind)? {
+        return Ok(());
+    }
+    let task_id = crate::text(task, "task_id")?;
+    let status = crate::text(task, "status")?;
+    ensure!(ident(task_id), "EVENT_TASK_ID");
+    let revision = task["revision"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("EVENT_TASK_REVISION"))?;
+    let stamp = now();
+    let event_time = timestamp(stamp)?;
+    for (key, _) in targets {
+        let Some(sub_id) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        if only.is_some_and(|wanted| wanted != sub_id) {
+            continue;
+        }
+        let Some(sub) = read_subscription(tx, sub_id)?.filter(|sub| {
+            sub.live(stamp)
+                && sub.tenant == TENANT
+                && sub.id == sub_id
+                && sub.principal_id == principal_id
+                && sub.provider == provider
+                && sub.queue == queue
+                && sub.kind == kind
+        }) else {
+            continue;
+        };
+        let receipt = format!(
+            "event_once:{}:{}:{task_id}:{revision}",
+            sub.id, sub.generation
+        );
+        if tx.get(&receipt)?.is_some() {
+            continue;
+        }
+        let id = uid("evt_");
+        tx.put(&receipt, &serde_json::json!(id))?;
+        let body = serde_json::to_string(&Event {
+            cursor: None,
+            data: Payload {
+                queue,
+                revision,
+                status,
+                task_id,
+            },
+            event_id: &id,
+            name,
+            timestamp: &event_time,
+        })?;
+        save(
+            tx,
+            &Delivery {
+                id,
+                sub_id: sub.id,
+                generation: sub.generation,
+                task_id: task_id.into(),
+                body,
+                state: State::Pending,
+                attempts: 0,
+                due_at: stamp,
+                lock_until: 0,
+                last_reason: None,
+            },
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+fn permitted(tx: &Tx<'_>, delivery: &Delivery, stamp: u64) -> Result<Option<Subscription>> {
+    let Some(sub) = read_subscription(tx, &delivery.sub_id)?.filter(|sub| {
+        sub.tenant == TENANT
+            && sub.id == delivery.sub_id
+            && sub.generation == delivery.generation
+            && sub.live(stamp)
+    }) else {
+        return Ok(None);
+    };
+    if !sub.authorized(tx)? {
+        return Ok(None);
+    }
+    let owned = tx
+        .get(&format!("task:{}", delivery.task_id))?
+        .is_some_and(|task| {
+            task["slot_id"].as_str() == Some(sub.principal_id.as_str())
+                && task["provider"].as_str() == Some(sub.provider.as_str())
+                && task["queue"].as_str() == Some(sub.queue.as_str())
+        });
+    Ok(owned.then_some(sub))
+}
+
+fn reserve(tx: &mut Tx<'_>, id: &str, at: u64, stamp: u64) -> Result<Option<(Delivery, String)>> {
+    let Some(mut delivery) = load(tx, id)? else {
+        tx.del(&due_key(at, id))?;
+        return Ok(None);
+    };
+    if delivery.next_action() != Some(at) {
+        tx.del(&due_key(at, id))?;
+        return Ok(None);
+    }
+    if at > stamp {
+        return Ok(None);
+    }
+    let sub = if delivery.attempts < MAX_ATTEMPTS {
+        permitted(tx, &delivery, stamp)?
+    } else {
+        None
+    };
+    let Some(sub) = sub else {
+        delivery.state = State::Dead;
+        delivery.lock_until = 0;
+        delivery.last_reason = Some(if delivery.attempts >= MAX_ATTEMPTS {
+            "attempts_exhausted".into()
+        } else {
+            "authorization_changed".into()
+        });
+        save(tx, &delivery, Some(at))?;
+        return Ok(None);
+    };
+    delivery.state = State::Sending;
+    delivery.attempts += 1;
+    delivery.lock_until = stamp.saturating_add(LOCK_MS);
+    save(tx, &delivery, Some(at))?;
+    Ok(Some((delivery, sub.url)))
+}
+
+fn same_attempt(current: &Delivery, reserved: &Delivery) -> bool {
+    current.state == State::Sending
+        && current.attempts == reserved.attempts
+        && current.lock_until == reserved.lock_until
+        && current.generation == reserved.generation
+}
+
+fn prepare(app: &App, reserved: &Delivery, url: &str) -> Result<Option<(HeaderMap, Vec<u8>)>> {
+    app.read(|tx| {
+        let stamp = now();
+        let valid = load(tx, &reserved.id)?
+            .is_some_and(|current| same_attempt(&current, reserved) && current.lock_until > stamp);
+        if !valid {
+            return Ok(None);
+        }
+        let Some(sub) = permitted(tx, reserved, stamp)?.filter(|sub| sub.url == url) else {
+            return Ok(None);
+        };
+        let current = opened_key(app, &sub.sealed_key)?;
+        let previous = sub
+            .previous_key
+            .filter(|previous| stamp < previous.until)
+            .map(|previous| opened_key(app, &previous.sealed))
+            .transpose()?;
+        let body = reserved.body.as_bytes().to_vec();
+        let headers = signature_headers(
+            current.as_slice(),
+            previous.as_ref().map(|previous| previous.as_slice()),
+            &sub.id,
+            &reserved.id,
+            stamp,
+            &body,
+        )?;
+        Ok(Some((headers, body)))
+    })
+}
+
+enum Attempt {
+    Http(u16),
+    Network(network::CallbackError),
+    Cancelled,
+}
+
+fn settle(tx: &mut Tx<'_>, reserved: &Delivery, attempt: Attempt, stamp: u64) -> Result<()> {
+    let Some(mut delivery) =
+        load(tx, &reserved.id)?.filter(|current| same_attempt(current, reserved))
+    else {
+        return Ok(());
+    };
+    let last_action = delivery.next_action();
+    delivery.lock_until = 0;
+    let (reason, retry) = match attempt {
+        Attempt::Http(200..=299) => (None, false),
+        Attempt::Http(410) => {
+            if let Some(mut sub) = read_subscription(tx, &delivery.sub_id)?.filter(|sub| {
+                sub.active
+                    && sub.tenant == TENANT
+                    && sub.id == delivery.sub_id
+                    && sub.generation == delivery.generation
+            }) {
+                deactivate(tx, &mut sub)?;
+            }
+            (Some("http_410".into()), false)
+        }
+        Attempt::Http(status) => (
+            Some(format!("http_{status}")),
+            matches!(status, 408 | 429) || status >= 500,
+        ),
+        Attempt::Network(error) => (Some(error.reason().into()), error.retryable()),
+        Attempt::Cancelled => (Some("authorization_changed".into()), false),
+    };
+    delivery.state = if reason.is_none() {
+        State::Delivered
+    } else if retry
+        && delivery.attempts < MAX_ATTEMPTS
+        && permitted(tx, &delivery, stamp)?.is_some()
+    {
+        let delay = (1_u64 << delivery.attempts).min(300) * 1000;
+        let jitter = rand::thread_rng().gen_range(0..=1000_u64);
+        delivery.due_at = stamp.saturating_add(delay).saturating_add(jitter);
+        State::Pending
+    } else {
+        State::Dead
+    };
+    delivery.last_reason = reason;
+    save(tx, &delivery, last_action)
+}
+
+pub async fn pump(app: &App) -> Result<()> {
+    let stamp = now();
+    let due = app.read(|tx| {
+        let ready = tx.scan(DUE_PREFIX)?.into_iter().filter_map(|(key, _)| {
+            let (time, id) = key.strip_prefix(DUE_PREFIX)?.split_once(':')?;
+            Some((time.parse::<u64>().ok()?, id.to_owned()))
+        });
+        Ok(ready
+            .take_while(|(time, _)| *time <= stamp)
+            .take(MAX_PER_PUMP)
+            .collect::<Vec<_>>())
+    })?;
+    for (at, id) in due {
+        let Some((reserved, raw_url)) = app.write(|tx| reserve(tx, &id, at, now()))? else {
+            continue;
+        };
+        let wire_result = match network::callback_url(&raw_url) {
+            Ok(url) => network::deliver(app, url, || prepare(app, &reserved, &raw_url)).await,
+            Err(error) => Err(error),
+        };
+        let attempt = match wire_result {
+            Ok(Some(reply)) => Attempt::Http(reply.status.as_u16()),
+            Ok(None) => Attempt::Cancelled,
+            Err(error) => Attempt::Network(error),
+        };
+        app.write(|tx| settle(tx, &reserved, attempt, now()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{
+        KEY_WINDOW_MS, PreviousKey, rpc, save_subscription, subscribe,
+        tests::{CALLBACK, QUEUE, account, echo, params},
+    };
+    use serde_json::json;
+
+    fn task(id: &str, slot: &str, revision: u64) -> Value {
+        json!({
+            "id": id,
+            "slot_id": slot,
+            "provider": "dot",
+            "queue": QUEUE,
+            "revision": revision,
+            "internal_phase": "queued",
+            "message_seq": 0,
+            "prompt": "not-in-doorbell",
+            "instructions": "not-in-doorbell",
+            "lease_token": "synthetic"
+        })
+    }
+
+    fn records(app: &App) -> Result<Vec<Delivery>> {
+        app.read(|tx| {
+            tx.scan("event_outbox:")?
+                .into_iter()
+                .map(|(_, row)| serde_json::from_value(row).map_err(Into::into))
+                .collect()
+        })
+    }
+
+    #[tokio::test]
+    async fn late_subscription_only_notifies_its_own_pending_tasks_once() -> Result<()> {
+        let (_dir, app) = crate::test_app()?;
+        let account_a = account(&app, "dot-a")?;
+        let _account_b = account(&app, "dot-b")?;
+        app.write(|tx| {
+            tx.save_task(&task("pending_one", "dot-a", 1))?;
+            tx.save_task(&task("other_queue_owner", "dot-b", 1))
+        })?;
+        assert!(records(&app)?.is_empty());
+        let request = params(18);
+        let response = subscribe(&app, &account_a, &request, echo).await?;
+        subscribe(&app, &account_a, &request, echo).await?;
+        app.write(|tx| {
+            let sub = read_subscription(tx, response["id"].as_str().unwrap())?.unwrap();
+            backfill(tx, &sub, now())
+        })?;
+        let records = records(&app)?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].task_id, "pending_one");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_queue_delivers_only_to_selected_account_and_unsubscribe_is_exact() -> Result<()>
+    {
+        let (_directory, app) = crate::test_app()?;
+        let first = account(&app, "dot-a")?;
+        let second = account(&app, "dot-b")?;
+        let request = params(17);
+        let first_subscription = subscribe(&app, &first, &request, echo).await?;
+        let second_subscription = subscribe(&app, &second, &request, echo).await?;
+        let first_id = first_subscription["id"].as_str().unwrap();
+        let second_id = second_subscription["id"].as_str().unwrap();
+        assert_ne!(first_id, second_id);
+        app.write(|tx| tx.save_task(&task("task_one", "dot-a", 1)))?;
+        let queued = records(&app)?;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].sub_id, first_id);
+        let body: Value = serde_json::from_str(&queued[0].body)?;
+        assert_eq!(body["eventId"], queued[0].id.as_str());
+        assert_eq!(
+            body["data"],
+            json!({
+                "queue": QUEUE, "revision": 1, "status": "queued", "task_id": "task_one"
+            })
+        );
+        assert_eq!(body["cursor"], Value::Null);
+        assert!(
+            queued[0]
+                .body
+                .starts_with("{\"cursor\":null,\"data\":{\"queue\":")
+        );
+        assert!(!queued[0].body.contains("not-in-doorbell"));
+        let unsub = json!({
+            "name": "task.available", "arguments": {"queue": QUEUE},
+            "delivery": {"mode": "webhook", "url": CALLBACK},
+            "ttlMs": 1000, "cursor": null
+        });
+        assert_eq!(
+            rpc(&app, &first, "events/unsubscribe", &unsub).await?,
+            json!({})
+        );
+        assert!(
+            !app.read(|tx| read_subscription(tx, first_id))?
+                .unwrap()
+                .active
+        );
+        assert!(
+            app.read(|tx| read_subscription(tx, second_id))?
+                .unwrap()
+                .active
+        );
+        assert!(
+            records(&app)?
+                .iter()
+                .all(|delivery| delivery.state == State::Dead)
+        );
+        assert!(app.read(|tx| tx.scan(DUE_PREFIX))?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn crash_recovers_after_lock_and_retries_same_event_bytes_with_limit() -> Result<()> {
+        let (directory, app) = crate::test_app()?;
+        let account = account(&app, "dot-a")?;
+        subscribe(&app, &account, &params(17), echo).await?;
+        app.write(|tx| tx.save_task(&task("task_one", "dot-a", 1)))?;
+        let pending = records(&app)?.pop().unwrap();
+        let (first, _) = app
+            .write(|tx| reserve(tx, &pending.id, pending.due_at, pending.due_at))?
+            .unwrap();
+        assert_eq!(first.attempts, 1);
+        assert_eq!(first.lock_until - pending.due_at, LOCK_MS);
+        let config = app.config.as_ref().clone();
+        drop(app);
+        let app = App::open(directory.path(), config)?;
+        assert!(
+            app.write(|tx| reserve(tx, &first.id, first.lock_until, first.lock_until - 1))?
+                .is_none()
+        );
+        let stamp = first.lock_until;
+        let (second, _) = app
+            .write(|tx| reserve(tx, &first.id, stamp, stamp))?
+            .unwrap();
+        app.write(|tx| settle(tx, &first, Attempt::Http(200), stamp))?;
+        assert!(records(&app)?.pop().unwrap().state == State::Sending);
+        assert_eq!(second.attempts, 2);
+        assert_eq!(second.body, first.body);
+        assert_eq!(second.id, first.id);
+        app.write(|tx| settle(tx, &second, Attempt::Http(429), stamp))?;
+        let mut retry = records(&app)?.pop().unwrap();
+        assert!(retry.state == State::Pending);
+        assert!((stamp + 4_000..=stamp + 5_000).contains(&retry.due_at));
+        while retry.state == State::Pending {
+            let due_at = retry.due_at;
+            let (reserved, _) = app
+                .write(|tx| reserve(tx, &retry.id, due_at, due_at))?
+                .unwrap();
+            assert_eq!(reserved.body, pending.body);
+            app.write(|tx| {
+                settle(
+                    tx,
+                    &reserved,
+                    Attempt::Network(network::CallbackError::Timeout),
+                    due_at,
+                )
+            })?;
+            retry = records(&app)?.pop().unwrap();
+            assert!(retry.attempts <= MAX_ATTEMPTS);
+        }
+        assert!(retry.state == State::Dead);
+        assert_eq!(retry.attempts, MAX_ATTEMPTS);
+        assert!(app.read(|tx| tx.scan(DUE_PREFIX))?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signing_window_and_revocation_are_checked_before_sending() -> Result<()> {
+        let (_directory, app) = crate::test_app()?;
+        let principal = account(&app, "dot-a")?;
+        subscribe(&app, &principal, &params(17), echo).await?;
+        let response = subscribe(&app, &principal, &params(34), echo).await?;
+        let id = response["id"].as_str().unwrap();
+        app.write(|tx| tx.save_task(&task("task_one", "dot-a", 1)))?;
+        let queued = records(&app)?.pop().unwrap();
+        let (reserved, url) = app
+            .write(|tx| reserve(tx, &queued.id, queued.due_at, now()))?
+            .unwrap();
+        let (headers, body) = prepare(&app, &reserved, &url)?.unwrap();
+        let signed = headers["webhook-signature"].to_str()?;
+        assert_eq!(signed.split(' ').count(), 2);
+        assert_eq!(headers["webhook-id"], reserved.id.as_str());
+        assert_eq!(body.as_slice(), reserved.body.as_bytes());
+        let sealed = crate::platform::seal(&app, &[17; 32])?;
+        app.write(|tx| {
+            let mut subscription = read_subscription(tx, id)?.unwrap();
+            subscription.previous_key = Some(PreviousKey {
+                sealed,
+                until: now().saturating_sub(KEY_WINDOW_MS),
+            });
+            save_subscription(tx, &subscription)
+        })?;
+        let (headers, _) = prepare(&app, &reserved, &url)?.unwrap();
+        assert_eq!(headers["webhook-signature"].to_str()?.split(' ').count(), 1);
+        app.write(|tx| {
+            let mut account = tx.require("acct:dot-a")?;
+            account["enabled"] = json!(false);
+            tx.put("acct:dot-a", &account)
+        })?;
+        assert!(prepare(&app, &reserved, &url)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gone_disables_subscription_and_cancels_other_pending_deliveries() -> Result<()> {
+        let (_directory, app) = crate::test_app()?;
+        let account = account(&app, "dot-a")?;
+        let response = subscribe(&app, &account, &params(17), echo).await?;
+        let id = response["id"].as_str().unwrap();
+        app.write(|tx| {
+            tx.save_task(&task("task_one", "dot-a", 1))?;
+            tx.save_task(&task("task_two", "dot-a", 1))?;
+            Ok(())
+        })?;
+        let pending = records(&app)?.pop().unwrap();
+        let (reserved, _) = app
+            .write(|tx| reserve(tx, &pending.id, pending.due_at, now()))?
+            .unwrap();
+        app.write(|tx| settle(tx, &reserved, Attempt::Http(410), now()))?;
+        let subscription = app.read(|tx| read_subscription(tx, id))?.unwrap();
+        assert!(!subscription.active);
+        assert!(
+            records(&app)?
+                .iter()
+                .all(|delivery| delivery.state == State::Dead)
+        );
+        assert!(app.read(|tx| tx.scan(DUE_PREFIX))?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dispatch_reassignment_suppresses_prior_accounts_pending_delivery() -> Result<()> {
+        let (_directory, app) = crate::test_app()?;
+        let first = account(&app, "dot-a")?;
+        let second = account(&app, "dot-b")?;
+        subscribe(&app, &first, &params(17), echo).await?;
+        let response = subscribe(&app, &second, &params(34), echo).await?;
+        app.write(|tx| tx.save_task(&task("task_one", "dot-a", 1)))?;
+        let first_bell = records(&app)?.pop().unwrap();
+        app.write(|tx| tx.save_task(&task("task_one", "dot-b", 2)))?;
+        assert!(
+            app.write(|tx| reserve(tx, &first_bell.id, first_bell.due_at, now()))?
+                .is_none()
+        );
+        let records = records(&app)?;
+        assert_eq!(records.len(), 2);
+        let queued = records
+            .iter()
+            .find(|delivery| delivery.state == State::Pending)
+            .unwrap();
+        assert_eq!(queued.sub_id, response["id"].as_str().unwrap());
+        let (reserved, _) = app
+            .write(|tx| reserve(tx, &queued.id, queued.due_at, now()))?
+            .unwrap();
+        app.write(|tx| settle(tx, &reserved, Attempt::Http(302), now()))?;
+        assert!(app.read(|tx| tx.scan(DUE_PREFIX))?.is_empty());
+        assert!(
+            app.read(|tx| read_subscription(tx, &queued.sub_id))?
+                .unwrap()
+                .active
+        );
+        Ok(())
+    }
+}
