@@ -204,3 +204,25 @@ TLS 握手完成后，服务端在 `5000 ms` 内读取客户端发来的前 5 �
 4. `drain_node` (`{ old_node_id }`): 单独缩容拔除指定云节点——将其标记为 `DRAINING`，自动将未读余件与文件包移交阵列中其余活跃云节点后发布新 `epoch` 进入 `IDLE`。
 5. `sync_manifest` (`{ manifest }`): 对等云节点或高 `epoch` 客户端向刚恢复/重装的云节点推送经过 HMAC 验签的最新 `ClusterManifest`。
 6. `register_webhook` (`{ hook_token, target_entity, github_secret? }`) & `add_tombstone` (`{ kind, target_id }`) & `set_entity_pin` (`{ entity_id, pin_verifier_hash }`).
+
+
+---
+
+## 6. v2.0.0 增量扩展规范（`CAT-RELAY-V2` 多人公私钥身份、物理隔离社交域与混合群预留）
+
+1. **双 Preamble 同口分流（零断流兼容 `v1`）**：
+   - `b"CRLY\x01"` 继续服务既有 `CAT-RELAY-V1`（`ns="owner"`，`relay.redb`，严禁触碰 `u:*`/`dm:*`/`room:*`）；
+   - `b"CRLY\x02"` 启用 `CAT-RELAY-V2`（Pre-Auth 帧硬顶 `16 KiB`，全局/社交双信号量限流），支持 `owner_dual_v2`（同时获得 `owner` 与本人 `social` 域权限，首个 `owner_dual_v2` 登录原子锁定 `owner_ed25519_pk` 信任锚）与 `user_ed25519_v2`（零 `cluster_secret` 外部好友纯 App 直连 `:443`，仅下发脱敏签名 `public_topology`）。
+2. **物理独立 `social.redb`、双云 `social_meta_oplog` 双向反熵与 OOM 封顶**：
+   - 所有社交数据隔离于 `data_dir/social.redb`（`Arc<RwLock<Database>>` + `spawn_blocking` 异步压缩）与 `data_dir/social_bundles/<sha256(room_id)[0..16]>/`，所有表采用 `room_id` 复合主键零撞库；
+   - 高敏元数据变更写入单调 `social_meta_oplog` 并双向 `push + pull` 反熵同步双云；限次入驻券由 `issuer_node_id` 权威节点原子 CAS 防并发双花；
+   - 社交全局出站池硬顶 `32 MiB`、单连接 `1 MiB`、下载并发 `4`、`RangeSync(fetch)` 去重上限 `64` 条 / `2 MiB`。
+3. **新增帧号（`0x50..0x55`）**：
+   - `0x50 SOCIAL_CONTROL` / `0x51 SOCIAL_RESULT`（`list_rooms`, `open_dm`, `block_user`, `remove_friend`, `get_peer_devices`, `authorize_new_device`, `list_devices`, `revoke_device`, `update_privacy`, `propose_rekey`, `get_quota`, 预留 `room_manage`）；
+   - `0x52 SUBSCRIPTIONS_UPDATE` / `0x53 SUBSCRIPTIONS_ACK`（免重连热增减社交订阅）；
+   - `0x54 PUBLIC_TOPOLOGY_UPDATE`（`topology_ed25519_sk` 签名脱敏热插拔拓扑，不含 `remote_relay`）；
+   - `0x55 SOCIAL_EVENT`（`dm_opened`, `rekey_committed`, `device_revoked`, `recovery_enroll_alert`, `room_updated`, `quota_warning`）。
+4. **端到端加密与跨端确定性黄金向量**：
+   - 1v1 规范实体 ID 统一为 `dm:<min_uid>:<max_uid>`，同账号多设备自同步走 `u:<uid>`（`account_sync_v2`），二期混合群预留 `room:<room_id>`（`room_sk_v2` + `key_wrap_v2`）；
+   - 附件采用 `CBIN-V2`（每文件随机 32B `file_key` + `b"CBIN\x02"` 30B 定长头，单件默认上限 `32 MiB`，支持多设备 14 天活跃宽限释放）；
+   - 跨端字节级黄金向量锁定于 `docs/catlink-v2-golden-vectors.json`（覆盖 56 位 Crockford Base32 恢复码、`DeviceCert`、`dm_e2ee_v2`、`account_sync_v2`、`key_wrap_v2`、`CBIN-V2`、紧凑二进制 `catlink://f1#` 与防穷举 `catlink://d1#`）。

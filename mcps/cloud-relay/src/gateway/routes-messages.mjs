@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { CATLINK_PEER_SYNC_ENTITY, DELIVERY_STAGES, ORIGIN_KINDS } from "../protocol.mjs";
+import { CATLINK_PEER_SYNC_ENTITY, DELIVERY_STAGES, ORIGIN_KINDS, isSocialEntity } from "../protocol.mjs";
 import { CATLINK_OWNER_ENTITY } from "../catlink-rpc.mjs";
 import { resolveContextRefs } from "./context-refs.mjs";
 import {
@@ -71,6 +71,36 @@ function normalizeBoardMemberInputs(rawMembers, { defaultMachineId, directorySer
   return out;
 }
 
+function hasForbiddenSocialBoardMembers(rawMembers) {
+  if (!Array.isArray(rawMembers)) return false;
+  for (const item of rawMembers) {
+    if (typeof item === "string") {
+      const s = item.trim();
+      const low = s.toLowerCase();
+      if (isSocialEntity(low) || low.startsWith("u_") || low === "friend" || low === "room") return true;
+    } else if (item && typeof item === "object") {
+      const vals = [
+        item.entity_id,
+        item.contact,
+        item.conversation_id,
+        item.peer_uid,
+        item.uid,
+        item.member_id,
+        item.host,
+        item.machine_id,
+        item.kind,
+      ];
+      for (const v of vals) {
+        if (typeof v === "string") {
+          const low = v.trim().toLowerCase();
+          if (isSocialEntity(low) || low === "friend" || low === "room" || low.startsWith("u_")) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Handles message & board routes:
  * - `POST /api/v1/boards`
@@ -94,19 +124,30 @@ export async function handleMessageAndBoardRoutes({
   mediaStore,
   directoryService,
   deliveryTracker,
+  socialService = null,
   peerSync = null,
   broadcastWs,
   ownerSyncEntity,
   catlinkBundleTtlSec,
 }) {
   if (upperMethod === "POST" && pathname === "/api/v1/boards") {
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    if (hasForbiddenSocialBoardMembers(payload.members)) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error_code: "BOARD_EXTERNAL_MEMBER_FORBIDDEN",
+          error_message: "AI collaboration boards (board:*) cannot include external human friends or rooms",
+        },
+      };
+    }
     if (!coreBridge) {
       return {
         status: 503,
         body: { ok: false, error_code: "CORE_BRIDGE_UNAVAILABLE", error_message: "Core bridge not configured" },
       };
     }
-    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
     const title = String(payload.title ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 128);
     if (!title) {
       return {
@@ -166,6 +207,17 @@ export async function handleMessageAndBoardRoutes({
 
   const boardInviteMatch = /^\/api\/v1\/boards\/([^/]+)\/([^/]+)\/invite$/.exec(pathname);
   if (upperMethod === "POST" && boardInviteMatch) {
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    if (hasForbiddenSocialBoardMembers(payload.members)) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error_code: "BOARD_EXTERNAL_MEMBER_FORBIDDEN",
+          error_message: "AI collaboration boards (board:*) cannot invite external human friends or rooms",
+        },
+      };
+    }
     if (!coreBridge) {
       return {
         status: 503,
@@ -174,7 +226,6 @@ export async function handleMessageAndBoardRoutes({
     }
     const machineId = safeDecodeURIComponent(boardInviteMatch[1]);
     const boardId = safeDecodeURIComponent(boardInviteMatch[2]);
-    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
     const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true" || payload._proxied === true;
     const members = normalizeBoardMemberInputs(payload.members, {
       defaultMachineId: machineId || pool.machineId,
@@ -218,6 +269,17 @@ export async function handleMessageAndBoardRoutes({
 
   const boardSubscribeMatch = /^\/api\/v1\/boards\/([^/]+)\/([^/]+)\/subscribe$/.exec(pathname);
   if (upperMethod === "POST" && boardSubscribeMatch) {
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    if (hasForbiddenSocialBoardMembers(payload.members)) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error_code: "BOARD_EXTERNAL_MEMBER_FORBIDDEN",
+          error_message: "AI collaboration boards (board:*) cannot invite external human friends or rooms",
+        },
+      };
+    }
     if (!coreBridge) {
       return {
         status: 503,
@@ -226,7 +288,6 @@ export async function handleMessageAndBoardRoutes({
     }
     const machineId = safeDecodeURIComponent(boardSubscribeMatch[1]);
     const boardId = safeDecodeURIComponent(boardSubscribeMatch[2]);
-    const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
     const directOnly = getParam("direct_only") === "1" || getParam("direct_only") === "true" || payload._proxied === true;
     if (!directOnly && machineId !== pool.machineId && peerSync?.callPeerRpc) {
       const rpcRes = await peerSync.callPeerRpc(machineId, {
@@ -368,6 +429,7 @@ export async function handleMessageAndBoardRoutes({
             mediaStore,
             metadataBridge,
             directoryService,
+            socialService,
             peerSync,
             ownerSyncEntity,
             contextRefs: payload.context_refs,
@@ -384,6 +446,16 @@ export async function handleMessageAndBoardRoutes({
           files.map((f) => ({ filePath: f.path, name: f.name, bytes: f.bytes })),
           { isRemote: machineId !== pool.machineId }
         );
+        if (hasForbiddenSocialBoardMembers(payload.mentions)) {
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error_code: "BOARD_EXTERNAL_MEMBER_FORBIDDEN",
+              error_message: "AI collaboration boards (board:*) cannot mention external human friends or rooms",
+            },
+          };
+        }
         const normalizedMentions = await directoryService.normalizeBoardMentions({
           machineId,
           boardId,
@@ -457,6 +529,7 @@ export async function handleMessageAndBoardRoutes({
         await stageResult.cleanup();
         for (const fid of pinnedIds) mediaStore.unpinUpload(fid);
         for (const fid of ctxResolved.pinnedFileIds) mediaStore.unpinUpload(fid);
+        for (const bid of ctxResolved.pinnedSocialBundleIds ?? []) socialService?.store?.unpinMedia?.(bid);
       }
     }
   }
@@ -562,6 +635,23 @@ export async function handleMessageAndBoardRoutes({
       }
     }
 
+    // 1b. Also search permanent social friend messages when querying globally or a dm:* room
+    if (socialService && (!filterEntity || filterEntity.startsWith("dm:"))) {
+      const socialHits = socialService.searchMessages({
+        query: rawQ,
+        roomId: filterEntity.startsWith("dm:") ? filterEntity : null,
+        limit,
+      });
+      for (const sh of socialHits) {
+        if (seenMsgIds.has(sh.msg_id)) continue;
+        seenMsgIds.add(sh.msg_id);
+        allHits.push({
+          ...sh,
+          snippet: buildSnippet(sh.body),
+        });
+      }
+    }
+
     // 2. Also search board posts when filtering a specific board OR scanning cached local boards
     if (coreBridge?.readBoardPosts) {
       const boardsToScan = [];
@@ -660,13 +750,41 @@ export async function handleMessageAndBoardRoutes({
   }
 
   if (upperMethod === "GET" && pathname === "/api/v1/messages") {
-    const requestedEntity = getParam("target_entity") || null;
+    const rawRequested = getParam("target_entity");
+    const requestedEntity = typeof rawRequested === "string" && rawRequested.trim() ? rawRequested.trim() : null;
     const sinceCursor = Number(getParam("since_cursor") ?? 0);
     const beforeParam = getParam("before_cursor");
     const beforeCursor = beforeParam !== null && beforeParam !== "" ? Number(beforeParam) : null;
     const limit = Number(getParam("limit") ?? 50);
     const order = getParam("order") === "desc" ? "desc" : "asc";
     const latest = getParam("latest") === "1" || getParam("latest") === "true";
+
+    // Top-level intercept for social 1v1 DMs, reserved mixed rooms & self-sync mailbox (strictly isolated from ringStore)
+    if (requestedEntity && isSocialEntity(requestedEntity)) {
+      if (requestedEntity.startsWith("u:")) {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "SOCIAL_ENTITY_INVALID", error_message: "Cannot query self-sync mailbox via /messages" },
+        };
+      }
+      if (!socialService) {
+        return {
+          status: 503,
+          body: { ok: false, error_code: "SOCIAL_SERVICE_UNAVAILABLE", error_message: "Social v2 service unavailable" },
+        };
+      }
+      const beforeMsRaw = getParam("before_ms") ?? getParam("before_cursor");
+      const sinceMsRaw = getParam("since_ms") ?? (sinceCursor > 0 ? String(sinceCursor) : null);
+      const data = socialService.listMessages(requestedEntity, {
+        limit,
+        beforeMs: beforeMsRaw !== null && beforeMsRaw !== "" && Number.isFinite(Number(beforeMsRaw)) ? Number(beforeMsRaw) : null,
+        sinceMs: sinceMsRaw !== null && sinceMsRaw !== "" && Number.isFinite(Number(sinceMsRaw)) ? Number(sinceMsRaw) : null,
+      });
+      if (order === "desc") {
+        data.messages = [...data.messages].reverse();
+      }
+      return { status: 200, body: { ok: true, data } };
+    }
 
     const boardMatch = requestedEntity ? /^board:([^:]+):(.+)$/.exec(requestedEntity) : null;
     if (boardMatch && coreBridge) {
@@ -821,12 +939,167 @@ export async function handleMessageAndBoardRoutes({
 
   if (upperMethod === "POST" && pathname === "/api/v1/messages") {
     const payload = body ?? {};
-    const targetEntity = payload.target_entity;
-    if (typeof targetEntity !== "string" || !targetEntity) {
+    const targetEntity = typeof payload.target_entity === "string" ? payload.target_entity.trim() : "";
+    if (!targetEntity) {
       return {
         status: 400,
         body: { ok: false, error_code: "TARGET_ENTITY_REQUIRED", error_message: "target_entity is required" },
       };
+    }
+
+    // Hard top-level intercept for external human friends, reserved mixed rooms & self-sync mailboxes:
+    // - NEVER fall through into owner PURE-DATA-V2 or coreBridge
+    // - Strictly reject context_refs when sending to external friends (400 CONTEXT_REF_NOT_ALLOWED_FOR_EXTERNAL)
+    // - Physically prevent AI/agent_peer from sending to human friends
+    if (isSocialEntity(targetEntity)) {
+      if (targetEntity.startsWith("u:")) {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "SOCIAL_ENTITY_INVALID", error_message: "Cannot send directly to self-sync mailbox u:*" },
+        };
+      }
+      if (Array.isArray(payload.context_refs) && payload.context_refs.length > 0) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error_code: "CONTEXT_REF_NOT_ALLOWED_FOR_EXTERNAL",
+            error_message: "Internal context_refs cannot be attached when sending messages to external friends",
+          },
+        };
+      }
+      if (payload.origin_kind && payload.origin_kind !== ORIGIN_KINDS.HUMAN_OWNER && payload.origin_kind !== ORIGIN_KINDS.HUMAN_PEER) {
+        return {
+          status: 403,
+          body: {
+            ok: false,
+            error_code: "AGENT_SEND_TO_FRIEND_FORBIDDEN",
+            error_message: "AI agents are physically forbidden from sending messages directly to human friends",
+          },
+        };
+      }
+      if (!socialService) {
+        return {
+          status: 503,
+          body: { ok: false, error_code: "SOCIAL_SERVICE_UNAVAILABLE", error_message: "Social v2 service unavailable" },
+        };
+      }
+      if (!isLocalHttp && Array.isArray(payload.files) && payload.files.length > 0) {
+        return {
+          status: 403,
+          body: {
+            ok: false,
+            error_code: "REMOTE_HOST_PATHS_FORBIDDEN",
+            error_message: "Remote clients must upload files via /api/v1/files/upload and pass file_ids",
+          },
+        };
+      }
+      const socialFiles = [];
+      const socialPinnedIds = [];
+      try {
+        const totalRequestedFiles =
+          (Array.isArray(payload.files) ? payload.files.length : 0) +
+          (Array.isArray(payload.file_ids) ? payload.file_ids.length : 0);
+        if (totalRequestedFiles > 8) {
+          return {
+            status: 400,
+            body: { ok: false, error_code: "TOO_MANY_ATTACHMENTS", error_message: "At most 8 attachments per social message" },
+          };
+        }
+        if (Array.isArray(payload.files)) {
+          const allowedRoots = [
+            mediaStore.uploadRoot,
+            mediaStore.transferRoot,
+            mediaStore.bundleWorkDir,
+            os.tmpdir(),
+            ...(mediaStore.allowedStagedRoots ?? []),
+          ];
+          for (const f of payload.files) {
+            if (!f || typeof f.filePath !== "string" || !f.filePath) continue;
+            const abs = path.resolve(f.filePath);
+            const realAbs = await fs.realpath(abs).catch(() => abs);
+            let okRoot = false;
+            for (const root of allowedRoots) {
+              const realRoot = await fs.realpath(root).catch(() => path.resolve(root));
+              if (isPathInsideRoot(realRoot, realAbs)) {
+                okRoot = true;
+                break;
+              }
+            }
+            if (!okRoot) {
+              return {
+                status: 403,
+                body: { ok: false, error_code: "HOST_FILE_PATH_FORBIDDEN", error_message: "Host filePath outside allowed roots" },
+              };
+            }
+            socialFiles.push({
+              name: sanitizeSafeFileName(f.name ?? path.basename(realAbs), "file.bin"),
+              filePath: realAbs,
+              mime_type: f.mime_type || null,
+              kind: f.kind || null,
+              duration_ms: f.duration_ms ?? null,
+              width: f.width ?? null,
+              height: f.height ?? null,
+              thumb_webp_b64: f.thumb_webp_b64 ?? null,
+            });
+          }
+        }
+        if (Array.isArray(payload.file_ids)) {
+          const voiceMeta = payload.meta?.voice && typeof payload.meta.voice === "object" ? payload.meta.voice : null;
+          for (const fid of payload.file_ids) {
+            const meta = mediaStore.getUploadedFile(String(fid));
+            if (!meta) {
+              return {
+                status: 400,
+                body: { ok: false, error_code: "UPLOADED_FILE_NOT_FOUND", error_message: `Unknown file_id: ${fid}` },
+              };
+            }
+            mediaStore.touchUploadedFile(meta.file_id, { pinUntilMs: Date.now() + LOCAL_DELIVERY_PIN_MS });
+            mediaStore.pinUpload(meta.file_id);
+            socialPinnedIds.push(meta.file_id);
+            const isMatchingVoice =
+              Boolean(voiceMeta) &&
+              (voiceMeta.file_id
+                ? String(voiceMeta.file_id) === String(meta.file_id)
+                : String(meta.mime_type || "").toLowerCase().startsWith("audio/") ||
+                  /\.(m4a|ogg|opus|wav|mp3|amr|aac|webm)$/i.test(String(meta.name || "")));
+            let thumbWebpB64 = null;
+            if (meta.thumb_path) {
+              try {
+                const tb = await fs.readFile(meta.thumb_path);
+                if (tb.length >= 12 && tb.length <= 32 * 1024 && tb.subarray(0, 4).toString("ascii") === "RIFF" && tb.subarray(8, 12).toString("ascii") === "WEBP") {
+                  thumbWebpB64 = tb.toString("base64");
+                }
+              } catch {
+                // optional thumb
+              }
+            }
+            socialFiles.push({
+              name: meta.name,
+              filePath: meta.filePath,
+              mime_type: meta.mime_type,
+              kind: isMatchingVoice ? "voice" : null,
+              duration_ms: isMatchingVoice ? voiceMeta?.duration_ms ?? meta.duration_ms ?? null : meta.duration_ms ?? null,
+              width: meta.width ?? null,
+              height: meta.height ?? null,
+              thumb_webp_b64: thumbWebpB64,
+            });
+          }
+        }
+        const sent = await socialService.sendFriendMessage({
+          targetEntity,
+          body: typeof payload.body === "string" ? payload.body : "",
+          resolvedFiles: socialFiles,
+          inReplyTo: payload.in_reply_to ?? null,
+          replyPreview: payload.meta?.reply_preview ?? null,
+          sticker: payload.sticker ?? payload.meta?.sticker ?? null,
+          msgId: payload.msg_id ?? null,
+          dedupeKey: payload.dedupe_key ?? null,
+        });
+        return { status: 200, body: { ok: true, data: sent } };
+      } finally {
+        for (const pId of socialPinnedIds) mediaStore.unpinUpload(pId);
+      }
     }
 
     if (!isLocalHttp && Array.isArray(payload.files) && payload.files.length > 0) {
@@ -938,6 +1211,7 @@ export async function handleMessageAndBoardRoutes({
           mediaStore,
           metadataBridge,
           directoryService,
+          socialService,
           peerSync,
           ownerSyncEntity,
           contextRefs: payload.context_refs,
@@ -947,6 +1221,16 @@ export async function handleMessageAndBoardRoutes({
       }
 
       if (boardMatch && coreBridge) {
+        if (hasForbiddenSocialBoardMembers(payload.mentions)) {
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error_code: "BOARD_EXTERNAL_MEMBER_FORBIDDEN",
+              error_message: "AI collaboration boards (board:*) cannot mention external human friends or rooms",
+            },
+          };
+        }
         const boardFiles = resolvedFiles.map((f) => ({ filePath: f.filePath, name: f.name, bytes: f.bytes }));
         for (const att of ctxResolved.attachmentsToAttach) {
           if (!boardFiles.some((x) => x.filePath === att.filePath)) {
@@ -1301,6 +1585,7 @@ export async function handleMessageAndBoardRoutes({
     } finally {
       for (const pId of pinnedIds) mediaStore.unpinUpload(pId);
       for (const pId of ctxResolved.pinnedFileIds) mediaStore.unpinUpload(pId);
+      for (const bid of ctxResolved.pinnedSocialBundleIds ?? []) socialService?.store?.unpinMedia?.(bid);
     }
   }
 
@@ -1322,7 +1607,17 @@ export async function handleMessageAndBoardRoutes({
       (existing?.logicalEntity && existing.logicalEntity !== ownerEntity ? existing.logicalEntity : null) ??
       existing?.envelope?.target_entity ??
       "";
-    const targetEntity = String(rawTarget);
+    const targetEntity = String(rawTarget).trim();
+    if (isSocialEntity(targetEntity)) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error_code: "SOCIAL_STATE_NOT_ALLOWED",
+          error_message: "Social entities do not accept owner ringStore state mutations",
+        },
+      };
+    }
     const isConv = targetEntity.startsWith("conv:");
     const fromPeer = payload.from_peer ?? existing?.envelope?.from_peer ?? "";
     const stateMeta = {

@@ -80,6 +80,10 @@ impl TestNode {
             priority: 100,
             worker_threads: 2,
             gc_interval_secs: 60,
+            owner_ed25519_pk: None,
+            social_retention_days: 14,
+            social_max_disk_mb: 512,
+            mixed_rooms_enabled: false,
         };
         let srv = RelayServer::bind(cfg).await.unwrap();
         let addr = srv.local_addr();
@@ -318,6 +322,13 @@ fn make_encrypted_envelope(
         node_id: None,
         node_seq: 0,
         access_token: None,
+        from_uid: None,
+        enc_scheme: None,
+        key_epoch: None,
+        key_id: None,
+        msg_salt_hex: None,
+        sender_device_cert: None,
+        sender_sig_hex: None,
     }
 }
 
@@ -683,6 +694,7 @@ async fn p2l_fanout_pin_state_track_and_bidirectional_range_sync() {
             }],
             want_msg_ids: vec![],
             want_states_for: vec![],
+            namespace: None,
         },
     )
     .await;
@@ -712,6 +724,7 @@ async fn p2l_fanout_pin_state_track_and_bidirectional_range_sync() {
             buckets: vec![],
             want_msg_ids: vec!["msg_lz4_1".to_string()],
             want_states_for: vec!["msg_lz4_1".to_string()],
+            namespace: None,
         },
     )
     .await;
@@ -757,6 +770,7 @@ async fn p2l_fanout_pin_state_track_and_bidirectional_range_sync() {
             ],
             want_msg_ids: vec![],
             want_states_for: vec![],
+            namespace: None,
         },
     )
     .await;
@@ -782,6 +796,7 @@ async fn p2l_fanout_pin_state_track_and_bidirectional_range_sync() {
             buckets: vec![],
             want_msg_ids: vec![],
             want_states_for: vec![],
+            namespace: None,
         },
     )
     .await;
@@ -1264,6 +1279,7 @@ async fn two_node_real_tls_replace_node_drain_handoff_to_idle() {
                 buckets: vec![],
                 want_msg_ids: vec!["msg_unsettled_1".to_string(), "msg_group_1".to_string()],
                 want_states_for: vec!["msg_unsettled_1".to_string()],
+                namespace: None,
             },
         )
         .await;
@@ -1508,6 +1524,7 @@ async fn state_xor_mismatch_returns_states_and_pin_wildcard_tombstone_guest_hard
                 }],
                 want_msg_ids: vec![],
                 want_states_for: vec![],
+                namespace: None,
             },
         )
         .await;
@@ -1541,6 +1558,7 @@ async fn state_xor_mismatch_returns_states_and_pin_wildcard_tombstone_guest_hard
                 }],
                 want_msg_ids: vec![],
                 want_states_for: vec![],
+                namespace: None,
             },
         )
         .await;
@@ -1567,6 +1585,7 @@ async fn state_xor_mismatch_returns_states_and_pin_wildcard_tombstone_guest_hard
                 buckets: vec![],
                 want_msg_ids: vec![],
                 want_states_for: vec![],
+                namespace: None,
             },
         )
         .await;
@@ -1638,6 +1657,7 @@ async fn state_xor_mismatch_returns_states_and_pin_wildcard_tombstone_guest_hard
                 buckets: vec![],
                 want_msg_ids: vec![],
                 want_states_for: vec![],
+                namespace: None,
             },
         )
         .await;
@@ -1670,6 +1690,7 @@ async fn state_xor_mismatch_returns_states_and_pin_wildcard_tombstone_guest_hard
                 buckets: vec![],
                 want_msg_ids: vec![],
                 want_states_for: vec![],
+                namespace: None,
             },
         )
         .await;
@@ -1727,6 +1748,10 @@ async fn drain_node_auto_target_write_guards_and_restart_resume() {
             priority,
             worker_threads: 2,
             gc_interval_secs: 60,
+            owner_ed25519_pk: None,
+            social_retention_days: 14,
+            social_max_disk_mb: 512,
+            mixed_rooms_enabled: false,
         };
         let srv = RelayServer::bind(cfg).await.unwrap();
         let addr = srv.local_addr();

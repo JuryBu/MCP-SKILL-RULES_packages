@@ -1,5 +1,7 @@
 export const PROTOCOL_VERSION = "CAT-RELAY-V1";
+export const PROTOCOL_VERSION_V2 = "CAT-RELAY-V2";
 export const WIRE_PREFACE = Buffer.from("CRLY\x01", "ascii");
+export const WIRE_PREFACE_V2 = Buffer.from("CRLY\x02", "ascii");
 export const LAN_PROTOCOL_VERSION = "CAT-RELAY-LAN-V1";
 export const LAN_WIRE_PREFACE = Buffer.from("CRLAN\x01", "ascii");
 export const PURE_DATA_MAGIC_V1 = "NAPCAT-PURE-DATA-V1\n";
@@ -65,6 +67,14 @@ export const FRAME_TYPES = Object.freeze({
 
   ADMIN_CONTROL: 0x30,
   ADMIN_RESULT: 0x31,
+
+  SOCIAL_CONTROL: 0x50,
+  SOCIAL_RESULT: 0x51,
+  SUBSCRIPTIONS_UPDATE: 0x52,
+  SUBSCRIPTIONS_ACK: 0x53,
+  PUBLIC_TOPOLOGY_UPDATE: 0x54,
+  SOCIAL_EVENT: 0x55,
+
   ERROR_FRAME: 0x7f,
 });
 
@@ -94,10 +104,18 @@ export const NODE_STATES = Object.freeze({
 
 export const ORIGIN_KINDS = Object.freeze({
   HUMAN_OWNER: "human_owner",
+  HUMAN_PEER: "human_peer",
+  ACCOUNT_SYNC: "account_sync",
   AGENT_PEER: "agent_peer",
+  AGENT_IN_ROOM: "agent_in_room",
   EXTERNAL_EVENT: "external_event",
   SYSTEM_CONTROL: "system_control",
 });
+
+export function isSocialEntity(entityId) {
+  if (typeof entityId !== "string") return false;
+  return entityId.startsWith("u:") || entityId.startsWith("dm:") || entityId.startsWith("room:");
+}
 
 export function createRelayError(code, message, extra = undefined) {
   const err = new Error(message);

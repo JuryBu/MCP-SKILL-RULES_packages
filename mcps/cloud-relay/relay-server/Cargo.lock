@@ -89,6 +89,7 @@ dependencies = [
  "base64",
  "chacha20poly1305",
  "der",
+ "ed25519-dalek",
  "flate2",
  "hex",
  "hkdf",
@@ -106,6 +107,7 @@ dependencies = [
  "spki",
  "tokio",
  "tokio-rustls",
+ "x25519-dalek",
  "x509-cert",
 ]
 
@@ -311,6 +313,7 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "rand_core",
  "serde",
  "sha2",
  "subtle",
@@ -1261,6 +1264,7 @@ checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
 dependencies = [
  "curve25519-dalek",
  "rand_core",
+ "serde",
  "zeroize",
 ]
 

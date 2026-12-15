@@ -18,6 +18,8 @@ import {
 import { createRelayError } from "./protocol.mjs";
 import { CloudRelayPool } from "./relay-pool.mjs";
 import { RelayRingStore } from "./ring-store.mjs";
+import { SocialStore } from "./social/social-store.mjs";
+import { SocialService } from "./social/social-service.mjs";
 
 function normalizeIpv4Address(raw) {
   if (typeof raw !== "string") return "";
@@ -84,12 +86,20 @@ export function discoverPhysicalLanIpv4s(networkInterfacesFn = os.networkInterfa
   return [...new Set(preferred)];
 }
 
-async function writeFileAtomic(filePath, content) {
+async function writeFileAtomic(filePath, content, { mode = 0o600 } = {}) {
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
   const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-  await fs.writeFile(tmp, content, "utf8");
-  await fs.rename(tmp, filePath);
+  try {
+    await fs.writeFile(tmp, content, { encoding: "utf8", mode });
+    if (process.platform !== "win32" && typeof mode === "number") {
+      await fs.chmod(tmp, mode).catch(() => {});
+    }
+    await fs.rename(tmp, filePath);
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => {});
+    throw err;
+  }
 }
 
 function computeCertPemSha256(certPem) {
@@ -192,6 +202,98 @@ export async function startCatLinkBridge(config) {
     subscribedEntities: subscribed,
     connectTimeoutMs: Number(config.connect_timeout_ms ?? 5000),
   });
+
+  // CatLink v2.0.0 Social Domain (physically isolated social.sqlite + owner_dual_v2 auth + dedicated social_read_token)
+  const socialEnabled = config.social_enabled !== false;
+  let socialStore = null;
+  let socialService = null;
+  let socialReadToken = null;
+  let wsBroadcaster = null;
+  if (socialEnabled) {
+    const socialDbPath = config.social_store_path
+      ? path.resolve(config.social_store_path)
+      : path.join(workDir, "social.sqlite");
+    const socialMediaDir = config.social_media_root
+      ? path.resolve(config.social_media_root)
+      : path.join(workDir, "social-media");
+    let masterSeed = null;
+    let seedLoadedFromFile = false;
+    if (typeof config.social_master_seed_hex === "string" && /^[a-f0-9]{64}$/i.test(config.social_master_seed_hex.trim())) {
+      masterSeed = Buffer.from(config.social_master_seed_hex.trim(), "hex");
+    } else if (config.social_master_seed_path) {
+      const seedFile = path.resolve(config.social_master_seed_path);
+      try {
+        const rawSeed = (await fs.readFile(seedFile, "utf8")).trim();
+        if (/^[a-f0-9]{64}$/i.test(rawSeed)) {
+          masterSeed = Buffer.from(rawSeed, "hex");
+          seedLoadedFromFile = true;
+        }
+      } catch {
+        // File does not exist yet; create after ensureIdentity below
+      }
+    }
+    socialStore = new SocialStore({
+      dbPath: socialDbPath,
+      mediaDir: socialMediaDir,
+      mediaBudgetBytes: positiveFiniteInt(config.social_media_budget_bytes, 512 * 1024 * 1024, 16 * 1024 * 1024),
+      localWrapSalt: `${machineId}|${peerId}`,
+    });
+    // Zero-Knowledge E2EE invariant: NEVER derive `account_master_seed` from `cluster_secret`
+    // (which cloud VPS nodes hold). When no explicit seed is provided and social.sqlite has no
+    // identity yet, `SocialStore.ensureIdentity()` generates a fresh 32-byte CSPRNG master seed.
+    // Additional owner hosts (e.g. Training PC) join the same UID via `catlink://d1#` migration QR,
+    // `import-recovery`, or an explicit out-of-repo private `social_master_seed_path`.
+    socialService = new SocialService({
+      pool,
+      store: socialStore,
+      broadcastWs: (ev, tgt, opts) => {
+        if (wsBroadcaster && ev?.type) {
+          wsBroadcaster(ev.type, ev.data, tgt, opts);
+        }
+      },
+      workDir,
+      masterSeed,
+      displayName: config.social_display_name || displayName,
+      deviceLabel: config.social_device_label || `${displayName} Bridge`,
+      platform: process.platform === "win32" ? "windows" : process.platform,
+    });
+    if (config.social_master_seed_path && !seedLoadedFromFile) {
+      const idWithSecrets = socialStore.getIdentity({ includeSecrets: true });
+      if (idWithSecrets?.master_seed) {
+        await writeFileAtomic(
+          path.resolve(config.social_master_seed_path),
+          `${idWithSecrets.master_seed.toString("hex")}\n`,
+          { mode: 0o600 }
+        ).catch(() => {});
+      }
+    }
+    pool.setSocialAuthProvider(socialService.getSocialAuthProvider());
+
+    // Dedicated minimal-privilege social_read_token (strictly separate from auth_token & internal_token)
+    const socialTokenFile = config.social_read_token_file
+      ? path.resolve(config.social_read_token_file)
+      : path.join(workDir, "social-read-token.json");
+    if (typeof config.social_read_token === "string" && config.social_read_token.trim().length >= 24) {
+      socialReadToken = config.social_read_token.trim();
+    } else {
+      try {
+        const existingTokObj = JSON.parse((await fs.readFile(socialTokenFile, "utf8")).replace(/^\uFEFF/, ""));
+        if (
+          typeof existingTokObj?.social_read_token === "string" &&
+          existingTokObj.social_read_token.length >= 24 &&
+          existingTokObj.social_read_token !== authToken &&
+          existingTokObj.social_read_token !== internalToken
+        ) {
+          socialReadToken = existingTokObj.social_read_token;
+        }
+      } catch {
+        // Generate fresh token below
+      }
+      if (!socialReadToken) {
+        socialReadToken = `srd_${crypto.randomBytes(24).toString("hex")}`;
+      }
+    }
+  }
 
   let coreBridge = null;
   if (config.core_bridge && (config.core_bridge.endpoint_file || config.core_bridge.endpoint_url)) {
@@ -332,6 +434,8 @@ export async function startCatLinkBridge(config) {
     pool,
     authToken,
     internalToken,
+    socialReadToken,
+    socialService,
     host: config.listen_host || "127.0.0.1",
     port: Number(config.listen_port ?? 19800),
     bundleWorkDir: workDir,
@@ -445,9 +549,34 @@ export async function startCatLinkBridge(config) {
     });
   }
 
+  wsBroadcaster = (type, data, tgt, opts) => gateway.broadcastExternalEvent(type, data, tgt, opts);
+
   rpcResponder.start();
+  socialService?.start?.();
   gateway.peerSync?.start?.();
   metadataBridge?.start();
+
+  // Persist minimal-privilege social_read_token file (NEVER writes auth_token) for local AI read-only CLI
+  if (socialEnabled && socialReadToken) {
+    const socialTokenFile = config.social_read_token_file
+      ? path.resolve(config.social_read_token_file)
+      : path.join(workDir, "social-read-token.json");
+    await writeFileAtomic(
+      socialTokenFile,
+      JSON.stringify(
+        {
+          version: 1,
+          machine_id: machineId,
+          uid: socialService?.uid ?? null,
+          base_url: gateway.baseUrl,
+          social_read_token: socialReadToken,
+          updated_at: new Date().toISOString(),
+        },
+        null,
+        2
+      ) + "\n"
+    ).catch(() => {});
+  }
 
   // Connect cloud pool best-effort after all listeners are bound (never block loopback startup)
   if (config.connect_cloud !== false && cloudCfg.manifest?.nodes?.length > 0) {
@@ -500,6 +629,7 @@ export async function startCatLinkBridge(config) {
     coreBridge?.close?.();
     metadataBridge?.close();
     rpcResponder.stop();
+    socialService?.close?.();
     if (lanServer) {
       for (const s of [...lanSockets]) {
         try {
@@ -513,6 +643,7 @@ export async function startCatLinkBridge(config) {
     }
     await gateway.close().catch(() => {});
     await pool.close().catch(() => {});
+    socialStore?.close?.();
     ringStore.close();
     if (runtimeFile) {
       await writeFileAtomic(
@@ -526,6 +657,9 @@ export async function startCatLinkBridge(config) {
     pool,
     gateway,
     rpcResponder,
+    socialService,
+    socialStore,
+    socialReadToken,
     coreBridge,
     metadataBridge,
     runtimeInfo,

@@ -34,6 +34,8 @@ x509-cert = { version = "0.2", features = ["builder", "pem"] }
 der = { version = "0.7", features = ["alloc", "pem", "oid"] }
 spki = { version = "0.7", features = ["alloc", "pem"] }
 chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 sha2 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"

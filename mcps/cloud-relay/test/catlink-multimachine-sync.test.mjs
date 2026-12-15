@@ -472,6 +472,7 @@ test("CatLink v1.7 Real Dual-Bridge + 5G Mobile E2E: RPC sharding, bidirectional
 
   const devWork = path.join(dir, "dev-work");
   const trainWork = path.join(dir, "train-work");
+  const sharedOwnerSocialSeedHex = crypto.randomBytes(32).toString("hex");
 
   const makeBridgeConfig = (roleName, extra = {}) => ({
     peer_id: roleName === "development" ? "P_dev_catlink_bridge" : "P_training_catlink_bridge",
@@ -479,6 +480,7 @@ test("CatLink v1.7 Real Dual-Bridge + 5G Mobile E2E: RPC sharding, bidirectional
     rpc_primary: roleName === "development",
     auth_token: AUTH_TOKEN,
     internal_token: INTERNAL_TOKEN,
+    social_master_seed_hex: sharedOwnerSocialSeedHex,
     listen_host: "127.0.0.1",
     listen_port: 0,
     work_dir: roleName === "development" ? devWork : trainWork,
@@ -1349,12 +1351,14 @@ test("CatLink v1.7.1 Real Binary E2E: cross-machine directory aggregation (LAN T
     tombstones: [],
   });
 
+  const sharedDirSocialSeedHex = crypto.randomBytes(32).toString("hex");
   const makeCfg = (machineId, { withLan = false } = {}) => ({
     peer_id: `P_${machineId}_catlink_bridge`,
     machine_id: machineId,
     rpc_primary: machineId === "development",
     auth_token: AUTH_TOKEN,
     internal_token: INTERNAL_TOKEN,
+    social_master_seed_hex: sharedDirSocialSeedHex,
     listen_host: "127.0.0.1",
     listen_port: 0,
     work_dir: path.join(dir, `work-${machineId}${withLan ? "-lan" : "-rpc"}`),
@@ -1572,6 +1576,7 @@ test("CatLink v1.7.2: stalled LAN Pinned TLS server times out cleanly, never loc
     tombstones: [],
   });
   const cloudCfg = { cluster_secret: CLUSTER_SECRET, manifest };
+  const sharedLanTimeoutSeedHex = crypto.randomBytes(32).toString("hex");
 
   const devBridge = await startCatLinkBridge({
     peer_id: "P_dev_lan_timeout",
@@ -1579,6 +1584,7 @@ test("CatLink v1.7.2: stalled LAN Pinned TLS server times out cleanly, never loc
     rpc_primary: true,
     auth_token: AUTH_TOKEN,
     internal_token: INTERNAL_TOKEN,
+    social_master_seed_hex: sharedLanTimeoutSeedHex,
     listen_port: 0,
     cloud_config: cloudCfg,
     work_dir: path.join(dir, "dev-work"),
@@ -1592,6 +1598,7 @@ test("CatLink v1.7.2: stalled LAN Pinned TLS server times out cleanly, never loc
     rpc_primary: false,
     auth_token: AUTH_TOKEN,
     internal_token: INTERNAL_TOKEN,
+    social_master_seed_hex: sharedLanTimeoutSeedHex,
     listen_port: 0,
     cloud_config: cloudCfg,
     work_dir: path.join(dir, "train-work"),
@@ -4420,7 +4427,7 @@ test("v1.10.5 HTTP & LAN Pinned-TLS keepAliveTimeout=65s prevents premature 5s F
       req.end();
     });
     assert.equal(httpProbe.status, 200);
-    assert.equal(httpProbe.body.bridge_version, "1.10.7");
+    assert.equal(httpProbe.body.bridge_version, "2.0.0");
     assert.match(String(httpProbe.headers["keep-alive"] || ""), /\btimeout=65\b/, "Local HTTP server must set keepAliveTimeout=65s");
 
     // 2. Verify LAN Pinned-TLS HTTPS server advertises Keep-Alive: timeout=65
@@ -4446,7 +4453,7 @@ test("v1.10.5 HTTP & LAN Pinned-TLS keepAliveTimeout=65s prevents premature 5s F
       req.end();
     });
     assert.equal(httpsProbe.status, 200);
-    assert.equal(httpsProbe.body.bridge_version, "1.10.7");
+    assert.equal(httpsProbe.body.bridge_version, "2.0.0");
     assert.match(String(httpsProbe.headers["keep-alive"] || ""), /\btimeout=65\b/, "LAN HTTPS server must set keepAliveTimeout=65s");
   } finally {
     await bridge.close().catch(() => {});

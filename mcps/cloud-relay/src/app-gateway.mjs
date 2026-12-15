@@ -63,6 +63,13 @@ import { CatLinkRemoteAdb } from "./gateway/remote-adb.mjs";
 import { CatLinkPeerSync } from "./gateway/peer-sync.mjs";
 import { handleMessageAndBoardRoutes } from "./gateway/routes-messages.mjs";
 import { handleSystemAndSyncRoutes } from "./gateway/routes-system.mjs";
+import {
+  CATLINK_BRIDGE_VERSION,
+  CATLINK_PROTOCOL_VERSION,
+  handleBootstrapAndSocialRoutes,
+  handleInternalSocialContextGet,
+  handleSocialMediaGet,
+} from "./gateway/routes-social.mjs";
 
 export { decodeWsFrames, encodeWsFrame, formatCleanMessage };
 
@@ -76,6 +83,8 @@ export class LocalAppGateway {
   #pool;
   #authToken;
   #internalToken;
+  #socialReadToken;
+  #socialService;
   #host;
   #port;
   #bundleWorkDir;
@@ -110,6 +119,8 @@ export class LocalAppGateway {
     pool,
     authToken,
     internalToken = null,
+    socialReadToken = null,
+    socialService = null,
     host = "127.0.0.1",
     port = 0,
     bundleWorkDir = os.tmpdir(),
@@ -173,6 +184,33 @@ export class LocalAppGateway {
     } else {
       this.#internalToken = null;
     }
+
+    if (socialReadToken !== null && socialReadToken !== undefined && socialReadToken !== "") {
+      if (
+        typeof socialReadToken !== "string" ||
+        socialReadToken.length < 24 ||
+        socialReadToken.length > 1024 ||
+        !INTERNAL_TOKEN_RE.test(socialReadToken)
+      ) {
+        throw createRelayError(
+          "GATEWAY_SOCIAL_READ_TOKEN_INVALID",
+          "socialReadToken must be 24..1024 chars matching [A-Za-z0-9._~+/-=]"
+        );
+      }
+      if (
+        timingSafeTokenEqual(socialReadToken, authToken) ||
+        (this.#internalToken && timingSafeTokenEqual(socialReadToken, this.#internalToken))
+      ) {
+        throw createRelayError(
+          "GATEWAY_SOCIAL_READ_TOKEN_REUSED",
+          "socialReadToken must be strictly separate from client authToken and internalToken"
+        );
+      }
+      this.#socialReadToken = socialReadToken;
+    } else {
+      this.#socialReadToken = null;
+    }
+    this.#socialService = socialService ?? null;
 
     this.#pool = pool;
     this.#authToken = authToken;
@@ -338,6 +376,7 @@ export class LocalAppGateway {
       dirCacheFreshMs,
       remoteReadyProvider: () => this.#remoteControl.isRemoteReady(),
       peerSync: this.#peerSync,
+      socialService: this.#socialService,
       localDisplayName,
     });
     this.#peerSync.setPeerDirectoryUpdatedCallback(() => {
@@ -380,6 +419,10 @@ export class LocalAppGateway {
 
   get peerSync() {
     return this.#peerSync;
+  }
+
+  get socialService() {
+    return this.#socialService;
   }
 
   get address() { return this.#boundAddress; }
@@ -752,8 +795,8 @@ export class LocalAppGateway {
         body: {
           ok: true,
           service: "cloud-relay-app-gateway",
-          version: "1.7",
-          bridge_version: "1.10.7",
+          version: CATLINK_PROTOCOL_VERSION,
+          bridge_version: CATLINK_BRIDGE_VERSION,
           peer_id: this.#pool.peerId,
           machine_id: this.#pool.machineId,
           epoch: this.#pool.epoch,
@@ -767,6 +810,22 @@ export class LocalAppGateway {
         body: { ok: false, error_code: "UNAUTHORIZED", error_message: "Missing or invalid Bearer token" },
       };
     }
+
+    // 0. Bootstrap capabilities & Social v2 management routes
+    const socialRouteRes = await handleBootstrapAndSocialRoutes({
+      upperMethod,
+      pathname,
+      getParam,
+      body,
+      isLocalHttp,
+      pool: this.#pool,
+      socialService: this.#socialService,
+      coreBridge: this.#coreBridge,
+      remoteControl: this.#remoteControl,
+      remoteTerminal: this.#remoteTerminal,
+      remoteAdb: this.#remoteAdb,
+    });
+    if (socialRouteRes) return socialRouteRes;
 
     // 1. Directory & search
     if (upperMethod === "GET" && pathname === "/api/v1/directory") {
@@ -964,6 +1023,7 @@ export class LocalAppGateway {
       mediaStore: this.#mediaStore,
       directoryService: this.#directoryService,
       deliveryTracker: this.#deliveryTracker,
+      socialService: this.#socialService,
       peerSync: this.#peerSync,
       broadcastWs: (ev, tgt) => this.#broadcastWs(ev, tgt),
       ownerSyncEntity: this.#ownerSyncEntity,
@@ -983,6 +1043,7 @@ export class LocalAppGateway {
       ownerSyncEntity: this.#ownerSyncEntity,
       pairingProvider: this.#pairingProvider,
       bundleWorkDir: this.#bundleWorkDir,
+      socialService: this.#socialService,
       broadcastWs: (ev, tgt) => this.#broadcastWs(ev, tgt),
     });
     if (sysRouteRes) return sysRouteRes;
@@ -1013,6 +1074,27 @@ export class LocalAppGateway {
     }
     const method = req.method ?? "GET";
     const pathname = urlObj.pathname;
+
+    // Strictly loopback-only, ZERO-CORS internal read-only AI friend context endpoint (MUST run before CORS headers).
+    // Prefix-match so any malformed subpath under /internal/social-context never falls through into CORS headers.
+    if (pathname === "/internal/social-context" || pathname.startsWith("/internal/social-context/")) {
+      const internalSocialCtxMatch = /^\/internal\/social-context\/([^/]+)$/.exec(pathname);
+      if (!internalSocialCtxMatch) {
+        writeJson(res, 404, { ok: false, error_code: "NOT_FOUND", error_message: "Invalid social context path" });
+        return;
+      }
+      if (method !== "GET") {
+        writeJson(res, 405, { ok: false, error_code: "METHOD_NOT_ALLOWED", error_message: "Only GET is allowed" });
+        return;
+      }
+      await handleInternalSocialContextGet(req, res, urlObj, {
+        isLocalHttp,
+        socialReadToken: this.#socialReadToken,
+        socialService: this.#socialService,
+        entityId: safeDecodeURIComponent(internalSocialCtxMatch[1]),
+      });
+      return;
+    }
 
     const origin = req.headers.origin;
     if (isAllowedLocalCorsOrigin(origin)) {
@@ -1088,6 +1170,17 @@ export class LocalAppGateway {
         return;
       }
       await this.#mediaRoutes.handleHttpFileGet(req, res, urlObj, fileGetMatch[1]);
+      return;
+    }
+
+    const socialMediaMatch = /^\/api\/v1\/social\/media\/([^/]+)$/.exec(pathname);
+    if (method === "GET" && socialMediaMatch) {
+      const token = extractBearerToken(req, urlObj, { allowQueryToken: true });
+      if (!timingSafeTokenEqual(token, this.#authToken)) {
+        writeJson(res, 401, { ok: false, error_code: "UNAUTHORIZED", error_message: "Missing or invalid Bearer token" });
+        return;
+      }
+      await handleSocialMediaGet(req, res, this.#socialService, safeDecodeURIComponent(socialMediaMatch[1]));
       return;
     }
 

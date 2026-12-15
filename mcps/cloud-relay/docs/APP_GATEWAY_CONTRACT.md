@@ -461,3 +461,26 @@
 - **离线重连自动追平与 `solar_location` 护栏**：Bridge 上线/重连后自动向在线对端拉取 `profile/sync`、`conversations/state` 与 `transfer/items?include_tombstones=1&direct_only=1` 按 LWW 合并；全部 `profile/sync` 读写与合并路径统一剥离单机 `solar_location` 字段。
 - **新增错误码**：`503 SOURCE_MACHINE_OFFLINE`、`502 REMOTE_PROXY_FAILED`、`504 PEER_RPC_TIMEOUT`、`404 THUMB_NOT_FOUND`。
 - **新增 WebSocket 推送事件**：`transfer_item_deleted`（`{ file_id, deleted_at_ms, source_machine }`）。
+
+
+---
+
+## 13. v2.0.0 增量扩展规范（多人公私钥身份 P2P 私聊、多设备漫游与 AI `@` 好友只读围栏）
+
+> 严格物理隔离：所有真人好友数据持久化于独立 `social.sqlite` 与 `social-media/`（512 MiB LRU），绝不混入 `catlink-ring.sqlite` 与 `ring_summaries`（保证 `v0.6.x` 客户端零幽灵会话）；交流板（`board:*`）永久专供 AI 协作，严禁混入真人好友。
+
+### 13.1 能力协商与社交管理接口
+- **`GET /api/v1/health`**：`version: "2.0"`、`bridge_version: "2.0.0"`。
+- **`GET /api/v1/bootstrap`**（纳入 5G RPC 白名单）：返回 `protocol_version: "2.0"`、`bridge_version: "2.0.0"`、`account` 摘要及 17 项 `capabilities` 布尔标志（含 `p2p_friends`、`direct_relay_v2`、`mixed_rooms_reserved`、`friend_context_refs`）。
+- **`GET /api/v1/directory`**：新增 `sections.friends[]`（元素采用全栈唯一规范 `entity_id: "dm:<min_uid>:<max_uid>"` + `peer_uid`）与预留 `sections.rooms[]`；`ring_summaries` 严格过滤 `dm:*`/`room:*`/`u:*`。
+- **社交管理接口**（本地回环、LAN TLS 与安全 5G RPC 统一契约）：
+  - `GET /api/v1/social/identity`、`POST /api/v1/social/identity/card`（生成含动态云阵列 `home_relays[]` 与可选单次入驻券的 `catlink://f1#`）；
+  - `PUT /api/v1/social/settings`（更新 `allow_direct_add`/`show_online_presence`/`send_read_receipts`/`bump_card_ver` 与本人 `display_name`/`avatar_webp_b64 <= 24 KiB`，资料变更自动扇出 `dm_profile_card` 与 `account_sync_v2`）；
+  - `GET /api/v1/social/friends`、`POST /api/v1/social/friends/add`、`PATCH /api/v1/social/friends/:peerUid`（更新本地备注 `alias` 并经 `account_sync_v2` 漫游多端）、`POST /api/v1/social/friends/:peerUid/block`、`DELETE /api/v1/social/friends/:peerUid`；
+  - `GET /api/v1/social/devices`、`POST /api/v1/social/devices/:deviceId/revoke`、`GET /api/v1/social/quota`、`POST /api/v1/social/messages/recall`、`POST /api/v1/social/rekey`、`GET /api/v1/social/media/:bundleId`。
+- **严格 `LOOPBACK_ONLY` 敏感口（绝不进 5G RPC）**：`POST /api/v1/social/identity/export-recovery`（56 位 Crockford Base32 恢复码）、`GET /api/v1/social/identity/migration-qr`（180s `catlink://d1#` + 6 位确认码）、`POST /api/v1/social/identity/import-migration`、`POST /api/v1/social/identity/import-recovery`、`PUT /api/v1/social/admin/quota`、`POST /api/v1/social/admin/revoke-user`、`POST /api/v1/social/admin/revoke-admission`。
+
+### 13.2 消息路由硬隔离与 AI `@` 真人好友四层防越权
+- **`GET|POST /api/v1/messages`**：顶部拦截 `dm:*`/`room:*`，强制走 `dm_e2ee_v2` + `CBIN-V2` 并归一化 `is_self` / `origin_kind`；向外部好友发信携带 `context_refs` 必返 `400 CONTEXT_REF_NOT_ALLOWED_FOR_EXTERNAL`；`origin_kind` 为 AI/非真人时返 `403 AGENT_SEND_TO_FRIEND_FORBIDDEN`；`POST /api/v1/boards` 与 `/invite` 硬拒外部好友成员（`400 BOARD_EXTERNAL_MEMBER_FORBIDDEN`）。
+- **AI `@` 好友上下文（`context_refs[].kind = "friend"`）**：仅限 `human_owner` 引用活跃且未拉黑好友（已拉黑/已删返 `403 FRIEND_CONTEXT_FORBIDDEN`），输出不可截断坐标头 + 必闭合 `[UNTRUSTED_FRIEND_TRANSCRIPT_BEGIN/END]` 不可信数据围栏 + 最多 4 件 / 16 MiB 只读白名单附件。
+- **最小权限回环只读口与只读 CLI**：`GET /internal/social-context/:entityId?limit=20&before_ts=...` 仅限本机回环、**强制零 CORS 响应头**、使用与 `authToken`/`internalToken` 严格分离的独立 `socialReadToken`；配套本机零写命令工具 `src/catlink-social-read-cli.mjs`。

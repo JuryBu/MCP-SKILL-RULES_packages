@@ -24,9 +24,14 @@ async fn shutdown_with_timeout<W: AsyncWrite + Unpin>(stream: &mut W) {
     let _ = timeout(SHUTDOWN_TIMEOUT, stream.shutdown()).await;
 }
 
-struct HttpRequest {
+struct HttpHead {
     method: String,
     path: String,
+    headers: BTreeMap<String, String>,
+    initial_body: Vec<u8>,
+}
+
+struct HttpRequest {
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
@@ -40,17 +45,17 @@ pub async fn handle_http_connection<S>(
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let is_loopback = peer_addr.ip().is_loopback();
-    let Ok(req) = read_http_request(&mut stream, prefix).await else {
+    let Ok(head) = read_http_head(&mut stream, prefix).await else {
         // Silent close on malformed or timed-out probes.
         shutdown_with_timeout(&mut stream).await;
         return;
     };
 
-    let clean_path = req.path.split('?').next().unwrap_or(req.path.as_str());
+    let clean_path = head.path.split('?').next().unwrap_or(head.path.as_str());
 
-    if req.method == "GET" && clean_path == "/healthz" {
+    if head.method == "GET" && clean_path == "/healthz" {
         let authorized = is_loopback
-            || req
+            || head
                 .headers
                 .get("x-relay-auth")
                 .map(|val| verify_health_auth_token(&state.config.cluster_secret, val))
@@ -78,10 +83,11 @@ pub async fn handle_http_connection<S>(
         return;
     }
 
-    if req.method == "POST" {
+    if head.method == "POST" {
         if let Some(hook_token) = clean_path.strip_prefix("/hook/") {
             if !hook_token.is_empty() && !hook_token.contains('/') {
-                handle_webhook_post(&state, &mut stream, is_loopback, hook_token, &req).await;
+                let hook_token_owned = hook_token.to_string();
+                handle_webhook_post(&state, &mut stream, is_loopback, &hook_token_owned, head).await;
                 shutdown_with_timeout(&mut stream).await;
                 return;
             }
@@ -96,13 +102,14 @@ pub async fn handle_http_connection<S>(
     shutdown_with_timeout(&mut stream).await;
 }
 
-async fn handle_webhook_post<S: AsyncWrite + Unpin>(
+async fn handle_webhook_post<S: AsyncRead + AsyncWrite + Unpin>(
     state: &Arc<ServerState>,
     stream: &mut S,
     is_loopback: bool,
     hook_token: &str,
-    req: &HttpRequest,
+    head: HttpHead,
 ) {
+    // Authenticate webhook token BEFORE allocating or reading any request body (prevents unauth OOM)
     let hook = match state.storage.get_webhook(hook_token) {
         Ok(Some(h)) => h,
         Ok(None) => {
@@ -127,6 +134,24 @@ async fn handle_webhook_post<S: AsyncWrite + Unpin>(
             .await;
             return;
         }
+    };
+
+    let body = match read_http_body(stream, &head.headers, head.initial_body).await {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &serde_json::json!({ "ok": false, "error": e }),
+            )
+            .await;
+            return;
+        }
+    };
+    let req = &HttpRequest {
+        headers: head.headers,
+        body,
     };
 
     if let Some(gh_secret) = hook.github_secret.as_deref() {
@@ -259,6 +284,13 @@ async fn handle_webhook_post<S: AsyncWrite + Unpin>(
         node_id: Some(state.config.node_id.clone()),
         node_seq: 0,
         access_token: None,
+        from_uid: None,
+        enc_scheme: None,
+        key_epoch: None,
+        key_id: None,
+        msg_salt_hex: None,
+        sender_device_cert: None,
+        sender_sig_hex: None,
     };
 
     match state.storage.store_envelope(envelope) {
@@ -314,10 +346,10 @@ async fn handle_webhook_post<S: AsyncWrite + Unpin>(
     }
 }
 
-async fn read_http_request<R: AsyncRead + Unpin>(
+async fn read_http_head<R: AsyncRead + Unpin>(
     stream: &mut R,
     prefix: [u8; 5],
-) -> Result<HttpRequest, String> {
+) -> Result<HttpHead, String> {
     let mut buf = Vec::with_capacity(1024);
     buf.extend_from_slice(&prefix);
 
@@ -365,8 +397,21 @@ async fn read_http_request<R: AsyncRead + Unpin>(
     }
 
     let body_start = header_end + 4;
-    let mut body = buf[body_start..].to_vec();
+    let initial_body = buf[body_start..].to_vec();
 
+    Ok(HttpHead {
+        method,
+        path,
+        headers,
+        initial_body,
+    })
+}
+
+async fn read_http_body<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    headers: &BTreeMap<String, String>,
+    mut body: Vec<u8>,
+) -> Result<Vec<u8>, String> {
     let is_chunked = headers
         .get("transfer-encoding")
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
@@ -387,25 +432,29 @@ async fn read_http_request<R: AsyncRead + Unpin>(
         if body.len() > content_len {
             body.truncate(content_len);
         }
-        let remaining = content_len.saturating_sub(body.len());
-        if remaining > 0 {
-            let start = body.len();
-            body.resize(content_len, 0);
-            timeout(HTTP_BODY_TIMEOUT, stream.read_exact(&mut body[start..]))
-                .await
-                .map_err(|_| "HTTP body timeout".to_string())?
-                .map_err(|e| format!("HTTP body read error: {e}"))?;
-        }
+        // Stream incrementally in 16 KiB chunks (zero pre-allocation of declared Content-Length)
+        let mut tmp = [0u8; 16 * 1024];
+        timeout(HTTP_BODY_TIMEOUT, async {
+            while body.len() < content_len {
+                let want = (content_len - body.len()).min(tmp.len());
+                let n = stream
+                    .read(&mut tmp[..want])
+                    .await
+                    .map_err(|e| format!("HTTP body read error: {e}"))?;
+                if n == 0 {
+                    return Err("unexpected EOF while reading HTTP body".to_string());
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|_| "HTTP body timeout".to_string())??;
     } else if body.len() > MAX_BODY_BYTES {
         return Err("HTTP body exceeds 1 MiB limit".to_string());
     }
 
-    Ok(HttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
+    Ok(body)
 }
 
 async fn read_chunked_body<R: AsyncRead + Unpin>(

@@ -9,7 +9,9 @@ import {
   FRAME_TYPES,
   NODE_STATES,
   PROTOCOL_VERSION,
+  PROTOCOL_VERSION_V2,
   WIRE_PREFACE,
+  WIRE_PREFACE_V2,
   WireFrameDecoder,
   computeDynamicBundleTimeoutMs,
   createRelayError,
@@ -19,6 +21,7 @@ import {
   encodeJsonFrame,
 } from "./protocol.mjs";
 import { computeAuthHmac, sha256Hex, timingSafeEqualHex } from "./crypto.mjs";
+import { computeAuthV2ClusterHmac } from "./social/identity-crypto.mjs";
 import { runRangeSync } from "./range-sync.mjs";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
@@ -90,6 +93,8 @@ export class CloudNodeConnection extends EventEmitter {
   #pingTimeoutMs;
   #servername;
   #alpnProtocols;
+  #socialAuthProvider;
+  #allowV1Fallback;
 
   #rawSocket = null;
   #tlsSocket = null;
@@ -111,7 +116,12 @@ export class CloudNodeConnection extends EventEmitter {
 
   #nodeState = NODE_STATES.ACTIVE;
   #epoch = 0;
+  #negotiatedProtocol = PROTOCOL_VERSION;
+  #topologyEd25519Pk = null;
   #lastManifest = null;
+  #lastPublicTopology = null;
+  #lastSocialContext = null;
+  #lastLimits = null;
   #ewmaRttMs = null;
   #lastRttMs = null;
   #freeBytes = null;
@@ -122,10 +132,11 @@ export class CloudNodeConnection extends EventEmitter {
 
   constructor(options) {
     super();
-    if (!options || !options.host || !options.port || !options.expectedCertSha256 || !options.clusterSecret) {
+    const hasSocialAuth = typeof options?.socialAuthProvider === "function";
+    if (!options || !options.host || !options.port || !options.expectedCertSha256 || (!options.clusterSecret && !hasSocialAuth)) {
       throw createRelayError(
         "CONNECTION_CONFIG_INVALID",
-        "CloudNodeConnection requires host, port, expectedCertSha256, and clusterSecret"
+        "CloudNodeConnection requires host, port, expectedCertSha256, and clusterSecret or socialAuthProvider"
       );
     }
     this.#nodeId = options.nodeId ?? `${options.host}:${options.port}`;
@@ -134,7 +145,9 @@ export class CloudNodeConnection extends EventEmitter {
     this.#highBandwidth = Boolean(options.highBandwidth ?? false);
     this.#priority = Number(options.priority ?? 100);
     this.#expectedCertSha256 = String(options.expectedCertSha256).toLowerCase();
-    this.#clusterSecret = String(options.clusterSecret);
+    this.#clusterSecret = options.clusterSecret ? String(options.clusterSecret) : "";
+    this.#socialAuthProvider = hasSocialAuth ? options.socialAuthProvider : null;
+    this.#allowV1Fallback = options.allowV1Fallback !== false;
     this.#peerId = String(options.peerId ?? "M_local");
     this.#machineId = String(options.machineId ?? "local");
     this.#role = String(options.role ?? "machine");
@@ -227,6 +240,30 @@ export class CloudNodeConnection extends EventEmitter {
     return this.#lastManifest;
   }
 
+  get negotiatedProtocol() {
+    return this.#negotiatedProtocol;
+  }
+
+  get isV2() {
+    return this.#negotiatedProtocol === PROTOCOL_VERSION_V2;
+  }
+
+  get topologyEd25519Pk() {
+    return this.#topologyEd25519Pk;
+  }
+
+  get lastPublicTopology() {
+    return this.#lastPublicTopology;
+  }
+
+  get lastSocialContext() {
+    return this.#lastSocialContext;
+  }
+
+  get lastLimits() {
+    return this.#lastLimits;
+  }
+
   setNodeMetadata({ state, priority, highBandwidth } = {}) {
     if (state) this.#nodeState = state;
     if (priority !== undefined) this.#priority = Number(priority);
@@ -242,6 +279,7 @@ export class CloudNodeConnection extends EventEmitter {
       epoch: this.#epoch,
       connected: this.#connected,
       authenticated: this.#authenticated,
+      protocol: this.#negotiatedProtocol,
       high_bandwidth: this.#highBandwidth,
       priority: this.#priority,
       ewma_rtt_ms: this.#ewmaRttMs === null ? null : Math.round(this.#ewmaRttMs * 100) / 100,
@@ -264,31 +302,150 @@ export class CloudNodeConnection extends EventEmitter {
         node_state: this.#nodeState,
         epoch: this.#epoch,
         manifest: this.#lastManifest,
+        public_topology: this.#lastPublicTopology,
+        social_context: this.#lastSocialContext,
       };
     }
 
+    const socialAuth = this.#socialAuthProvider ? await this.#socialAuthProvider({ nodeId: this.#nodeId }) : null;
+    const tryV2 = Boolean(socialAuth?.device_cert && typeof socialAuth?.signUserAuth === "function");
+
+    if (tryV2) {
+      const handshakeState = { receivedV2ServerHello: false };
+      try {
+        return await this.#connectWithProtocol({ deferAutoRangeSync, useV2: true, socialAuth, handshakeState });
+      } catch (err) {
+        if (err?.code === "OWNER_KEY_MISMATCH") {
+          this.emit("social_auth_mismatch", {
+            nodeId: this.#nodeId,
+            code: err.code,
+            message: err.message,
+          });
+        }
+        // Strictly allow v2 -> v1 fallback ONLY when the remote server rejected the v2 preface BEFORE
+        // sending a valid SERVER_HELLO(CAT-RELAY-V2). NEVER silently downgrade on OWNER_KEY_MISMATCH
+        // or after confirming the peer speaks v2.
+        const canFallbackToV1 =
+          this.#allowV1Fallback &&
+          Boolean(this.#clusterSecret) &&
+          !this.#closed &&
+          !handshakeState.receivedV2ServerHello &&
+          err?.code !== "OWNER_KEY_MISMATCH" &&
+          (err?.code === "CONNECTION_CLOSED" ||
+            err?.code === "HANDSHAKE_INVALID_HELLO" ||
+            err?.code === "UNSUPPORTED_PROTOCOL" ||
+            err?.code === "BAD_PREFACE");
+        if (!canFallbackToV1) {
+          await this.close();
+          throw err;
+        }
+        // Reset socket & decoder state cleanly before falling back to legacy v1 preamble
+        this.#resetTransportForRetry();
+      }
+    }
+
+    if (!this.#clusterSecret) {
+      await this.close();
+      throw createRelayError("AUTH_CONFIG_MISSING", "No clusterSecret available for v1 fallback");
+    }
+    try {
+      return await this.#connectWithProtocol({ deferAutoRangeSync, useV2: false, socialAuth: null });
+    } catch (err) {
+      await this.close();
+      throw err;
+    }
+  }
+
+  #resetTransportForRetry() {
+    this.#stopHeartbeat();
+    this.#rejectAllPending(createRelayError("HANDSHAKE_RETRY", "Retrying handshake with v1 fallback"));
+    this.#connected = false;
+    this.#authenticated = false;
+    this.#disconnectedEmitted = false;
+    try { this.#tlsSocket?.removeAllListeners?.(); } catch {}
+    try { this.#tlsSocket?.destroy?.(); } catch {}
+    try { this.#rawSocket?.removeAllListeners?.(); } catch {}
+    try { this.#rawSocket?.destroy?.(); } catch {}
+    this.#tlsSocket = null;
+    this.#rawSocket = null;
+    this.#decoder.reset();
+  }
+
+  async #connectWithProtocol({ deferAutoRangeSync, useV2, socialAuth, handshakeState = null }) {
     // Bypass all HTTP_PROXY / HTTPS_PROXY environment variables via raw TCP + direct TLS upgrade without third-party SNI.
     await this.#establishPinnedTls();
 
-    try {
-      const helloPromise = this.#waitForHandshakeFrame(FRAME_TYPES.SERVER_HELLO, this.#handshakeTimeoutMs);
-      this.#tlsSocket.write(WIRE_PREFACE);
+    const helloPromise = this.#waitForHandshakeFrame(FRAME_TYPES.SERVER_HELLO, this.#handshakeTimeoutMs);
+    this.#tlsSocket.write(useV2 ? WIRE_PREFACE_V2 : WIRE_PREFACE);
 
-      const hello = await helloPromise;
-      if (hello.protocol !== PROTOCOL_VERSION || typeof hello.challenge !== "string" || !hello.challenge) {
-        throw createRelayError("HANDSHAKE_INVALID_HELLO", `Invalid SERVER_HELLO from ${this.#nodeId}`);
-      }
-      if (hello.node_id) {
-        this.#nodeId = hello.node_id;
-      }
-      if (hello.node_state) {
-        this.#nodeState = hello.node_state;
-      }
-      if (Number.isSafeInteger(hello.epoch)) {
-        this.#epoch = hello.epoch;
-      }
+    const hello = await helloPromise;
+    const expectedProto = useV2 ? PROTOCOL_VERSION_V2 : PROTOCOL_VERSION;
+    if (hello.protocol !== expectedProto || typeof hello.challenge !== "string" || !hello.challenge) {
+      throw createRelayError("HANDSHAKE_INVALID_HELLO", `Invalid SERVER_HELLO (${hello?.protocol}) from ${this.#nodeId}`);
+    }
+    if (useV2 && handshakeState) {
+      handshakeState.receivedV2ServerHello = true;
+    }
+    if (hello.node_id) this.#nodeId = hello.node_id;
+    if (hello.node_state) this.#nodeState = hello.node_state;
+    if (Number.isSafeInteger(hello.epoch)) this.#epoch = hello.epoch;
+    if (useV2 && hello.topology_ed25519_pk) this.#topologyEd25519Pk = String(hello.topology_ed25519_pk);
+    if (useV2 && hello.limits) this.#lastLimits = hello.limits;
 
-      const timestampMs = Date.now();
+    const timestampMs = Date.now();
+    let authPayload;
+    if (useV2) {
+      const isOwnerDual = Boolean(this.#clusterSecret);
+      const authMode = isOwnerDual ? "owner_dual_v2" : "user_ed25519_v2";
+      const deviceSigHex = await socialAuth.signUserAuth({
+        challenge: hello.challenge,
+        uid: socialAuth.uid,
+        device_id: socialAuth.device_id,
+        timestamp_ms: timestampMs,
+      });
+      let recoverySigHex = socialAuth.recovery_sig_hex || null;
+      if (socialAuth.recovery_enroll && !recoverySigHex && typeof socialAuth.signRecoveryEnroll === "function") {
+        recoverySigHex = await socialAuth.signRecoveryEnroll({
+          challenge: hello.challenge,
+          uid: socialAuth.uid,
+          device_id: socialAuth.device_id,
+          timestamp_ms: timestampMs,
+        });
+      }
+      authPayload = {
+        protocol: PROTOCOL_VERSION_V2,
+        auth_mode: authMode,
+        ...(isOwnerDual
+          ? {
+              peer_id: this.#peerId,
+              machine_id: this.#machineId,
+              role: this.#role,
+              cluster_hmac: computeAuthV2ClusterHmac(this.#clusterSecret, {
+                challenge: hello.challenge,
+                peer_id: this.#peerId,
+                machine_id: this.#machineId,
+                role: this.#role,
+                timestamp_ms: timestampMs,
+              }),
+              subscribed_entities: this.#subscribedEntities,
+              access_tokens: this.#accessTokens,
+            }
+          : {
+              subscribed_entities: [],
+              access_tokens: {},
+            }),
+        timestamp_ms: timestampMs,
+        device_cert: socialAuth.device_cert,
+        device_sig_hex: deviceSigHex,
+        ...(socialAuth.admission_card_b64 ? { admission_card_b64: socialAuth.admission_card_b64 } : {}),
+        ...(socialAuth.account_cert ? { account_cert: socialAuth.account_cert } : {}),
+        ...(socialAuth.device_enroll_token ? { device_enroll_token: socialAuth.device_enroll_token } : {}),
+        ...(socialAuth.recovery_enroll ? { recovery_enroll: true } : {}),
+        ...(recoverySigHex ? { recovery_sig_hex: recoverySigHex } : {}),
+        auto_subscribe_authorized: true,
+        known_epoch: this.#knownEpoch,
+      };
+    } else {
       const hmac = computeAuthHmac(this.#clusterSecret, {
         challenge: hello.challenge,
         peer_id: this.#peerId,
@@ -296,8 +453,7 @@ export class CloudNodeConnection extends EventEmitter {
         role: this.#role,
         timestamp_ms: timestampMs,
       });
-
-      const authFrame = encodeJsonFrame(FRAME_TYPES.CLIENT_AUTH, {
+      authPayload = {
         protocol: PROTOCOL_VERSION,
         peer_id: this.#peerId,
         machine_id: this.#machineId,
@@ -307,39 +463,42 @@ export class CloudNodeConnection extends EventEmitter {
         subscribed_entities: this.#subscribedEntities,
         access_tokens: this.#accessTokens,
         known_epoch: this.#knownEpoch,
-      });
-      const authOkPromise = this.#waitForHandshakeFrame(FRAME_TYPES.AUTH_OK, this.#handshakeTimeoutMs);
-      this.#tlsSocket.write(authFrame);
-
-      const authOk = await authOkPromise;
-      if (!authOk?.ok) {
-        throw createRelayError("AUTH_REJECTED", `Authentication rejected by ${this.#nodeId}`);
-      }
-
-      this.#authenticated = true;
-      this.#connectedAtMs = Date.now();
-      if (authOk.node_id) this.#nodeId = authOk.node_id;
-      if (authOk.node_state) this.#nodeState = authOk.node_state;
-      if (Number.isSafeInteger(authOk.epoch)) this.#epoch = authOk.epoch;
-      if (authOk.manifest) {
-        this.#lastManifest = authOk.manifest;
-        this.#knownEpoch = Math.max(this.#knownEpoch, Number(authOk.manifest.epoch ?? 0));
-      }
-
-      this.#startHeartbeat();
-      // Immediate initial ping populates real RTT & free_bytes without 25s cold-start delay.
-      this.ping().catch(() => {});
-      this.emit("authenticated", authOk);
-
-      if (!deferAutoRangeSync && this.#autoRangeSync && this.#ringStore) {
-        this.startBackgroundRangeSync();
-      }
-
-      return authOk;
-    } catch (err) {
-      await this.close();
-      throw err;
+      };
     }
+
+    const authFrame = encodeJsonFrame(FRAME_TYPES.CLIENT_AUTH, authPayload);
+    const authOkPromise = this.#waitForHandshakeFrame(FRAME_TYPES.AUTH_OK, this.#handshakeTimeoutMs);
+    this.#tlsSocket.write(authFrame);
+
+    const authOk = await authOkPromise;
+    if (!authOk?.ok) {
+      throw createRelayError("AUTH_REJECTED", `Authentication rejected by ${this.#nodeId}`);
+    }
+
+    this.#negotiatedProtocol = useV2 ? PROTOCOL_VERSION_V2 : PROTOCOL_VERSION;
+    this.#authenticated = true;
+    this.#connectedAtMs = Date.now();
+    if (authOk.node_id) this.#nodeId = authOk.node_id;
+    if (authOk.node_state) this.#nodeState = authOk.node_state;
+    if (Number.isSafeInteger(authOk.epoch)) this.#epoch = authOk.epoch;
+    if (authOk.manifest) {
+      this.#lastManifest = authOk.manifest;
+      this.#knownEpoch = Math.max(this.#knownEpoch, Number(authOk.manifest.epoch ?? 0));
+    }
+    if (authOk.public_topology) this.#lastPublicTopology = authOk.public_topology;
+    if (authOk.social_context) this.#lastSocialContext = authOk.social_context;
+    if (authOk.limits) this.#lastLimits = authOk.limits;
+
+    this.#startHeartbeat();
+    // Immediate initial ping populates real RTT & free_bytes without 25s cold-start delay.
+    this.ping().catch(() => {});
+    this.emit("authenticated", authOk);
+
+    if (!deferAutoRangeSync && this.#autoRangeSync && this.#ringStore && this.#clusterSecret) {
+      this.startBackgroundRangeSync();
+    }
+
+    return authOk;
   }
 
   startBackgroundRangeSync() {
@@ -582,12 +741,26 @@ export class CloudNodeConnection extends EventEmitter {
       case FRAME_TYPES.ENVELOPE_ACK:
       case FRAME_TYPES.RANGE_SYNC_RES:
       case FRAME_TYPES.BUNDLE_COMPLETE:
-      case FRAME_TYPES.ADMIN_RESULT: {
+      case FRAME_TYPES.ADMIN_RESULT:
+      case FRAME_TYPES.SOCIAL_RESULT:
+      case FRAME_TYPES.SUBSCRIPTIONS_ACK: {
         if (msg.req_id && this.#pendingRequests.has(msg.req_id)) {
           this.#resolvePending(msg.req_id, msg);
         } else {
           this.emit("unsolicited_response", { frameType, msg });
         }
+        break;
+      }
+      case FRAME_TYPES.PUBLIC_TOPOLOGY_UPDATE: {
+        this.#lastPublicTopology = msg;
+        if (Number.isSafeInteger(msg.epoch)) {
+          this.#epoch = Math.max(this.#epoch, msg.epoch);
+        }
+        this.emit("public_topology_update", msg);
+        break;
+      }
+      case FRAME_TYPES.SOCIAL_EVENT: {
+        this.emit("social_event", msg);
         break;
       }
       case FRAME_TYPES.ERROR_FRAME: {
@@ -909,6 +1082,48 @@ export class CloudNodeConnection extends EventEmitter {
       this.emit("topology_update", res.manifest);
     }
     return { ...res, data };
+  }
+
+  async sendSocialControl(action, params = {}, { timeoutMs = 15_000, signal } = {}) {
+    if (!this.#authenticated) {
+      throw createRelayError("NOT_AUTHENTICATED", `Node ${this.#nodeId} is not authenticated`);
+    }
+    if (!this.isV2) {
+      throw createRelayError("SOCIAL_V2_UNSUPPORTED", `Node ${this.#nodeId} is connected on ${this.#negotiatedProtocol}`);
+    }
+    const reqId = makeReqId("soc");
+    const res = await this.#sendJsonRequest(
+      reqId,
+      FRAME_TYPES.SOCIAL_CONTROL,
+      { req_id: reqId, action, params },
+      timeoutMs,
+      signal
+    );
+    if (!res?.ok) {
+      throw createRelayError(
+        res?.error_code ?? "SOCIAL_CONTROL_FAILED",
+        res?.error_message ?? `Social control ${action} failed on ${this.#nodeId}`,
+        { nodeId: this.#nodeId, response: res }
+      );
+    }
+    return { ...res, node_id: this.#nodeId, data: res.data ?? null };
+  }
+
+  async updateSocialSubscriptions({ add = [], remove = [] } = {}, { timeoutMs = 10_000, signal } = {}) {
+    if (!this.#authenticated) {
+      throw createRelayError("NOT_AUTHENTICATED", `Node ${this.#nodeId} is not authenticated`);
+    }
+    if (!this.isV2) {
+      throw createRelayError("SOCIAL_V2_UNSUPPORTED", `Node ${this.#nodeId} is connected on ${this.#negotiatedProtocol}`);
+    }
+    const reqId = makeReqId("sub");
+    return await this.#sendJsonRequest(
+      reqId,
+      FRAME_TYPES.SUBSCRIPTIONS_UPDATE,
+      { req_id: reqId, add, remove },
+      timeoutMs,
+      signal
+    );
   }
 
   async uploadBundleFile({

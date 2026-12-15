@@ -280,6 +280,20 @@ pub struct RelayEnvelope {
     pub node_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc_scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_salt_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_device_cert: Option<crate::social_crypto::DeviceCert>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_sig_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -348,6 +362,8 @@ pub struct RangeSyncReq {
     pub want_msg_ids: Vec<String>,
     #[serde(default)]
     pub want_states_for: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -638,6 +654,13 @@ pub fn decode_hybrid_payload<H: DeserializeOwned>(payload: &[u8]) -> Result<(H, 
 pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<Option<(u8, Vec<u8>)>> {
+    read_frame_with_limit(reader, MAX_FRAME_PAYLOAD_BYTES).await
+}
+
+pub async fn read_frame_with_limit<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_payload_bytes: usize,
+) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut header = [0u8; FRAME_HEADER_BYTES];
     let mut read = 0;
     while read < FRAME_HEADER_BYTES {
@@ -656,10 +679,11 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
 
     let frame_type = header[0];
     let payload_len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if payload_len > MAX_FRAME_PAYLOAD_BYTES {
+    let effective_limit = max_payload_bytes.min(MAX_FRAME_PAYLOAD_BYTES);
+    if payload_len > effective_limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("frame payload exceeds limit: {payload_len}"),
+            format!("frame payload exceeds limit: {payload_len} > {effective_limit}"),
         ));
     }
 

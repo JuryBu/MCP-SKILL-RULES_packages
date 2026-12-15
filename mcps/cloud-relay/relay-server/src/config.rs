@@ -19,6 +19,10 @@ pub struct ServerConfig {
     pub priority: u32,
     pub worker_threads: usize,
     pub gc_interval_secs: u64,
+    pub owner_ed25519_pk: Option<String>,
+    pub social_retention_days: u64,
+    pub social_max_disk_mb: u64,
+    pub mixed_rooms_enabled: bool,
 }
 
 impl Default for ServerConfig {
@@ -35,6 +39,10 @@ impl Default for ServerConfig {
             priority: 100,
             worker_threads: 2,
             gc_interval_secs: 60,
+            owner_ed25519_pk: None,
+            social_retention_days: 14,
+            social_max_disk_mb: 512,
+            mixed_rooms_enabled: false,
         }
     }
 }
@@ -144,6 +152,36 @@ impl ServerConfig {
                         return Err("--gc-interval-secs must be >= 1".to_string());
                     }
                 }
+                "--owner-ed25519-pk" => {
+                    i += 1;
+                    let val = raw.get(i).ok_or("--owner-ed25519-pk requires a value")?;
+                    let norm = val.trim().to_ascii_lowercase();
+                    if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!(
+                            "invalid --owner-ed25519-pk '{val}': must be 64 hex characters (32-byte Ed25519 pubkey)"
+                        ));
+                    }
+                    cfg.owner_ed25519_pk = Some(norm);
+                }
+                "--social-retention-days" => {
+                    i += 1;
+                    let val = raw.get(i).ok_or("--social-retention-days requires a value")?;
+                    cfg.social_retention_days = val
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --social-retention-days '{val}': {e}"))?
+                        .max(1);
+                }
+                "--social-max-disk-mb" => {
+                    i += 1;
+                    let val = raw.get(i).ok_or("--social-max-disk-mb requires a value")?;
+                    cfg.social_max_disk_mb = val
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --social-max-disk-mb '{val}': {e}"))?
+                        .max(64);
+                }
+                "--mixed-rooms-enabled" => {
+                    cfg.mixed_rooms_enabled = true;
+                }
                 other => {
                     return Err(format!("unknown argument '{other}'\n{}", Self::usage()));
                 }
@@ -185,6 +223,10 @@ impl ServerConfig {
             "  --priority <num>                       Node routing priority (default: 100)",
             "  --worker-threads <num>                 Tokio worker threads (default: 2)",
             "  --gc-interval-secs <secs>              GC interval in seconds (default: 60)",
+            "  --owner-ed25519-pk <hex64>             Bind owner Ed25519 public key anchor for v2 social",
+            "  --social-retention-days <days>         Social encrypted envelope retention days (default: 14)",
+            "  --social-max-disk-mb <mb>              Global social disk quota in MiB (default: 512)",
+            "  --mixed-rooms-enabled                  Enable Phase 2 mixed human+Agent rooms (default: off)",
             "  --print-fingerprint                    Ensure cert, print JSON fingerprint, and exit",
         ]
         .join("\n")

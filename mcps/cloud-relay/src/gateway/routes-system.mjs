@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { ORIGIN_KINDS } from "../protocol.mjs";
+import { ORIGIN_KINDS, isSocialEntity } from "../protocol.mjs";
 import { extractPureDataBundle } from "../pure-data-bundle.mjs";
 import {
   CATLINK_OP_PREF_SYNC,
@@ -44,6 +44,7 @@ export async function handleSystemAndSyncRoutes({
   ownerSyncEntity,
   pairingProvider,
   bundleWorkDir,
+  socialService = null,
   broadcastWs,
 }) {
   const commitOwnerProfile = ({
@@ -211,9 +212,35 @@ export async function handleSystemAndSyncRoutes({
 
   const readMatch = /^\/api\/v1\/conversations\/([^/]+)\/read$/.exec(pathname);
   if (upperMethod === "POST" && readMatch) {
-    const rawEntityId = safeDecodeURIComponent(readMatch[1]);
+    const rawEntityId = safeDecodeURIComponent(readMatch[1]).trim();
     const entityId = rawEntityId === CATLINK_OWNER_ENTITY ? "owner:inbox" : rawEntityId;
     const payload = body ?? {};
+    if (isSocialEntity(entityId)) {
+      if (!socialService) {
+        return {
+          status: 503,
+          body: { ok: false, error_code: "SOCIAL_SERVICE_UNAVAILABLE", error_message: "Social v2 service unavailable" },
+        };
+      }
+      if (entityId.startsWith("u:")) {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "SOCIAL_ENTITY_INVALID", error_message: "Cannot mark self-sync mailbox read" },
+        };
+      }
+      const latestMsg = socialService.listMessages(entityId, { limit: 1 }).messages?.[0] ?? null;
+      const maxAllowedTs = Math.max(Number(latestMsg?.created_at_ms || 0), Date.now() + 5_000);
+      const rawTs = Number(payload.read_until_ts_ms);
+      const clampedTs =
+        Number.isFinite(rawTs) && rawTs > 0
+          ? Math.min(Math.floor(rawTs), maxAllowedTs)
+          : Math.max(Number(latestMsg?.created_at_ms || 0), Date.now());
+      const readData = await socialService.markRoomRead(entityId, {
+        readUntilTsMs: clampedTs,
+        readMsgId: typeof payload.read_msg_id === "string" && payload.read_msg_id.trim() ? payload.read_msg_id.trim() : null,
+      });
+      return { status: 200, body: { ok: true, data: readData } };
+    }
     const effectiveOwner = ownerSyncEntity ?? CATLINK_OWNER_ENTITY;
     let readCursorSeq = Number(payload.read_cursor_seq);
     if (!Number.isFinite(readCursorSeq) || readCursorSeq <= 0) {
@@ -277,12 +304,28 @@ export async function handleSystemAndSyncRoutes({
 
   const muteMatch = /^\/api\/v1\/conversations\/([^/]+)\/mute$/.exec(pathname);
   if (upperMethod === "POST" && muteMatch) {
-    const rawEntityId = safeDecodeURIComponent(muteMatch[1]);
+    const rawEntityId = safeDecodeURIComponent(muteMatch[1]).trim();
     const entityId = rawEntityId === CATLINK_OWNER_ENTITY ? "owner:inbox" : rawEntityId;
     const payload = body ?? {};
     const patch = {};
     if (typeof payload.muted === "boolean") patch.muted = payload.muted;
     if (typeof payload.pinned === "boolean") patch.pinned = payload.pinned;
+    if (isSocialEntity(entityId)) {
+      if (!socialService) {
+        return {
+          status: 503,
+          body: { ok: false, error_code: "SOCIAL_SERVICE_UNAVAILABLE", error_message: "Social v2 service unavailable" },
+        };
+      }
+      if (entityId.startsWith("u:")) {
+        return {
+          status: 400,
+          body: { ok: false, error_code: "SOCIAL_ENTITY_INVALID", error_message: "Cannot mute/pin self-sync mailbox" },
+        };
+      }
+      const pref = await socialService.updateRoomPrefs(entityId, patch);
+      return { status: 200, body: { ok: true, data: pref } };
+    }
     const pref = pool.updateConversationPref(entityId, patch);
     broadcastWs({ type: "conversation_pref_updated", data: pref }, entityId);
     if (ownerSyncEntity && pool.getAuthenticatedNodeIds().length > 0) {

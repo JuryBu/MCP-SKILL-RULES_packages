@@ -324,7 +324,18 @@ export function truncateUtf8Bytes(input, maxBytes, suffix = "") {
   const text = String(input ?? "");
   if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
   const suffixBytes = Buffer.byteLength(suffix, "utf8");
-  const budget = Math.max(16, maxBytes - suffixBytes);
+  if (maxBytes <= suffixBytes) {
+    let sOut = "";
+    let sUsed = 0;
+    for (const ch of suffix) {
+      const b = Buffer.byteLength(ch, "utf8");
+      if (sUsed + b > Math.max(0, maxBytes)) break;
+      sOut += ch;
+      sUsed += b;
+    }
+    return sOut;
+  }
+  const budget = Math.max(0, maxBytes - suffixBytes);
   let out = "";
   let used = 0;
   for (const ch of text) {

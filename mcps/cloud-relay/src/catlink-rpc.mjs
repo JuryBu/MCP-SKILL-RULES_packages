@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
-import { CATLINK_PEER_SYNC_ENTITY, ORIGIN_KINDS, createRelayError, encodeJsonFrame, FRAME_TYPES, WIRE_PREFACE } from "./protocol.mjs";
+import { CATLINK_PEER_SYNC_ENTITY, ORIGIN_KINDS, createRelayError, encodeJsonFrame, FRAME_TYPES, isSocialEntity, WIRE_PREFACE } from "./protocol.mjs";
 import {
   buildEnvelopeAad,
   computeAuthHmac,
@@ -65,14 +65,24 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "CBIN_TOO_LARGE" ||
     code === "CLIPBOARD_TOO_LARGE" ||
     code === "SIGNAL_TOO_LARGE" ||
-    code === "TERMINAL_INPUT_TOO_LARGE"
+    code === "TERMINAL_INPUT_TOO_LARGE" ||
+    code === "AVATAR_TOO_LARGE"
   ) {
     return 413;
   }
   if (code === "ORIGINAL_EVICTED" || code === "ADB_SESSION_EXPIRED") {
     return 410;
   }
-  if (code === "UPLOAD_BUSY" || code === "EXPORT_BUSY" || code === "RATE_LIMITED" || code === "EXEC_BUSY" || code === "TERMINAL_BUSY" || code === "SSH_BUSY" || code === "ADB_BUSY") {
+  if (
+    code === "UPLOAD_BUSY" ||
+    code === "EXPORT_BUSY" ||
+    code === "RATE_LIMITED" ||
+    code === "EXEC_BUSY" ||
+    code === "TERMINAL_BUSY" ||
+    code === "SSH_BUSY" ||
+    code === "ADB_BUSY" ||
+    code === "QUOTA_EXCEEDED"
+  ) {
     return 429;
   }
   if (
@@ -85,7 +95,12 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "STICKER_NOT_FOUND" ||
     code === "GUARD_NOT_FOUND" ||
     code === "TERMINAL_NOT_FOUND" ||
-    code === "ADB_SESSION_NOT_FOUND"
+    code === "ADB_SESSION_NOT_FOUND" ||
+    code === "FRIEND_NOT_FOUND" ||
+    code === "ROOM_NOT_FOUND" ||
+    code === "MESSAGE_NOT_FOUND" ||
+    code === "TARGET_NOT_FOUND" ||
+    code === "USER_NOT_FOUND"
   ) {
     return 404;
   }
@@ -98,15 +113,39 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "GUARD_ALREADY_CONFIRMED" ||
     code === "SESSION_CLOSED" ||
     code === "ADB_SESSION_ALREADY_DECIDED" ||
-    code === "ADB_SESSION_REVOKED"
+    code === "ADB_SESSION_REVOKED" ||
+    code === "EPOCH_CONFLICT"
   ) {
     return 409;
   }
-  if (code === "CONTEXT_REF_FORBIDDEN" || code === "LOOPBACK_ONLY" || code === "EXEC_DISABLED" || code === "TERMINAL_DISABLED") {
+  if (
+    code === "CONTEXT_REF_FORBIDDEN" ||
+    code === "LOOPBACK_ONLY" ||
+    code === "EXEC_DISABLED" ||
+    code === "TERMINAL_DISABLED" ||
+    code === "FRIEND_CONTEXT_FORBIDDEN" ||
+    code === "MEDIA_ACCESS_FORBIDDEN" ||
+    code === "AGENT_SEND_TO_FRIEND_FORBIDDEN" ||
+    code === "BLOCKED_BY_RECIPIENT" ||
+    code === "FRIEND_REMOVED" ||
+    code === "FRIEND_BLOCKED" ||
+    code === "NAMESPACE_FORBIDDEN" ||
+    code === "FORBIDDEN" ||
+    code === "DIRECT_ADD_DISABLED" ||
+    code === "CARD_VERSION_REVOKED" ||
+    code === "CARD_ALREADY_USED"
+  ) {
     return 403;
+  }
+  if (code === "FEATURE_DISABLED") {
+    return 501;
   }
   if (
     code === "NO_ACTIVE_CLOUD_NODES" ||
+    code === "NO_ACTIVE_V2_CLOUD_NODES" ||
+    code === "SOCIAL_SERVICE_UNAVAILABLE" ||
+    code === "SOCIAL_V2_UNSUPPORTED" ||
+    code === "ADMISSION_AUTHORITY_UNAVAILABLE" ||
     code === "SOURCE_MACHINE_OFFLINE" ||
     code === "APOLLO_NOT_INSTALLED" ||
     code === "APOLLO_START_FAILED" ||
@@ -167,7 +206,43 @@ export function mapGatewayErrorToStatus(err, { internalOutbound = false } = {}) 
     code === "TERMINAL_INVALID" ||
     code === "SSH_INVALID" ||
     code === "ADB_INVALID" ||
-    code === "PHONE_DIAG_INVALID"
+    code === "PHONE_DIAG_INVALID" ||
+    code === "CONTEXT_REF_NOT_ALLOWED_FOR_EXTERNAL" ||
+    code === "BOARD_EXTERNAL_MEMBER_FORBIDDEN" ||
+    code === "SOCIAL_ENTITY_INVALID" ||
+    code === "CARD_URI_INVALID" ||
+    code === "CARD_SIG_INVALID" ||
+    code === "CARD_EXPIRED" ||
+    code === "CARD_INVALID" ||
+    code === "CARD_TRUNCATED" ||
+    code === "CARD_TRAILING_BYTES" ||
+    code === "CARD_RELAYS_INVALID" ||
+    code === "CARD_ADDR_TYPE_INVALID" ||
+    code === "CARD_VERSION_UNSUPPORTED" ||
+    code === "ADM_VERSION_UNSUPPORTED" ||
+    code === "ADM_SIG_INVALID" ||
+    code === "SELF_DM_FORBIDDEN" ||
+    code === "D1_URI_INVALID" ||
+    code === "D1_EXPIRED" ||
+    code === "D1_TRUNCATED" ||
+    code === "D1_VERSION_UNSUPPORTED" ||
+    code === "D1_LENGTH_MISMATCH" ||
+    code === "D1_PLAIN_TRUNCATED" ||
+    code === "D1_PLAIN_TRAILING" ||
+    code === "D1_IDENTITY_MISMATCH" ||
+    code === "RECOVERY_CODE_INVALID" ||
+    code === "RECOVERY_CODE_CHECKSUM_MISMATCH" ||
+    code === "INVALID_PARAMS" ||
+    code === "UNSUPPORTED_PARAMETER" ||
+    code === "BUNDLE_ID_INVALID" ||
+    code === "WEBP_INVALID" ||
+    code === "WEBP_TOO_LARGE" ||
+    code === "AVATAR_TOO_LARGE" ||
+    code === "MESSAGE_BODY_TOO_LARGE" ||
+    code === "TOO_MANY_ATTACHMENTS" ||
+    code === "STICKER_TOO_LARGE" ||
+    code === "SOCIAL_PAYLOAD_TOO_LARGE" ||
+    code === "DEVICE_ID_REQUIRED"
   ) {
     return 400;
   }
@@ -359,6 +434,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
   if (m === "GET") {
     if (
       pathname === "/api/v1/health" ||
+      pathname === "/api/v1/bootstrap" ||
       pathname === "/api/v1/status" ||
       pathname === "/api/v1/nodes" ||
       pathname === "/api/v1/contacts" ||
@@ -377,7 +453,11 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/remote/ssh/sessions" ||
       pathname === "/api/v1/terminal/poll" ||
       pathname === "/api/v1/phone/diagnostics/latest" ||
-      pathname === "/api/v1/adb/sessions"
+      pathname === "/api/v1/adb/sessions" ||
+      pathname === "/api/v1/social/identity" ||
+      pathname === "/api/v1/social/friends" ||
+      pathname === "/api/v1/social/devices" ||
+      pathname === "/api/v1/social/quota"
     ) {
       return true;
     }
@@ -386,7 +466,7 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
   }
 
   if (m === "PUT") {
-    if (pathname === "/api/v1/profile/sync") return true;
+    if (pathname === "/api/v1/profile/sync" || pathname === "/api/v1/social/settings") return true;
     if (/^\/api\/v1\/files\/[a-zA-Z0-9_-]{8,64}\/thumb$/.test(pathname)) return true;
     return false;
   }
@@ -420,7 +500,11 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
       pathname === "/api/v1/terminal/close" ||
       pathname === "/api/v1/phone/diagnostics/request" ||
       pathname === "/api/v1/adb/respond" ||
-      pathname === "/api/v1/adb/revoke"
+      pathname === "/api/v1/adb/revoke" ||
+      pathname === "/api/v1/social/identity/card" ||
+      pathname === "/api/v1/social/friends/add" ||
+      pathname === "/api/v1/social/messages/recall" ||
+      pathname === "/api/v1/social/rekey"
     ) {
       return true;
     }
@@ -428,18 +512,22 @@ export function isAllowedRemoteRpcRoute(method, reqPath) {
     if (/^\/api\/v1\/messages\/[^/]+\/state$/.test(pathname)) return true;
     if (/^\/api\/v1\/conversations\/[^/]+\/(?:read|mute)$/.test(pathname)) return true;
     if (/^\/api\/v1\/boards\/[^/]+\/[^/]+\/(?:posts|invite|subscribe)$/.test(pathname)) return true;
+    if (/^\/api\/v1\/social\/friends\/[^/]+\/block$/.test(pathname)) return true;
+    if (/^\/api\/v1\/social\/devices\/[^/]+\/revoke$/.test(pathname)) return true;
     return false;
   }
 
   if (m === "PATCH") {
     if (pathname === "/api/v1/profile/stickers") return true;
     if (/^\/api\/v1\/profile\/stickers\/[^/]+$/.test(pathname)) return true;
+    if (/^\/api\/v1\/social\/friends\/[^/]+$/.test(pathname)) return true;
     return false;
   }
 
   if (m === "DELETE") {
     if (/^\/api\/v1\/transfer\/files\/[a-zA-Z0-9_-]{8,64}$/.test(pathname)) return true;
     if (/^\/api\/v1\/profile\/stickers\/[^/]+$/.test(pathname)) return true;
+    if (/^\/api\/v1\/social\/friends\/[^/]+$/.test(pathname)) return true;
     return false;
   }
 
@@ -537,7 +625,7 @@ export class CatLinkRpcResponder {
     ) {
       const meta = payload.meta ?? {};
       const entityId = typeof meta.entity_id === "string" ? meta.entity_id.trim() : "";
-      if (!entityId) return;
+      if (!entityId || isSocialEntity(entityId)) return;
       const versionToken =
         payload.op === CATLINK_OP_READ_SYNC
           ? String(meta.read_cursor_seq ?? 0)

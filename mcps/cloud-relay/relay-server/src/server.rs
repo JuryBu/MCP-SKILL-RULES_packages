@@ -18,17 +18,20 @@ use crate::config::ServerConfig;
 use crate::crypto::{random_hex, verify_auth_hmac};
 use crate::protocol::{
     decode_hybrid_payload, encode_hybrid_frame, encode_json_frame, now_ms, read_frame,
-    AdminControl, AdminResult, AuthOk, BundleChunkHeader, BundleComplete, BundleDownloadReq,
-    BundleDownloadResHeader, BundleMeta, BundleReleaseAck, BundleUploadInit, ClientAuth,
-    ClusterManifest, EnvelopeAck, ErrorFrame, NodeState, PingFrame, PongFrame, RangeSyncReq,
-    RelayEnvelope, ServerHello, StateTrackUpdate, AUTH_TIMESTAMP_WINDOW_MS, BUNDLE_CHUNK_BYTES,
-    FRAME_ADMIN_CONTROL, FRAME_ADMIN_RESULT, FRAME_AUTH_OK, FRAME_BUNDLE_CHUNK,
+    read_frame_with_limit, AdminControl, AdminResult, AuthOk, BundleChunkHeader, BundleComplete,
+    BundleDownloadReq, BundleDownloadResHeader, BundleMeta, BundleReleaseAck, BundleUploadInit,
+    ClientAuth, ClusterManifest, EnvelopeAck, ErrorFrame, NodeState, PingFrame, PongFrame,
+    RangeSyncReq, RelayEnvelope, ServerHello, StateTrackUpdate, AUTH_TIMESTAMP_WINDOW_MS,
+    BUNDLE_CHUNK_BYTES, FRAME_ADMIN_CONTROL, FRAME_ADMIN_RESULT, FRAME_AUTH_OK, FRAME_BUNDLE_CHUNK,
     FRAME_BUNDLE_COMPLETE, FRAME_BUNDLE_DOWNLOAD_REQ, FRAME_BUNDLE_DOWNLOAD_RES,
     FRAME_BUNDLE_RELEASE_ACK, FRAME_BUNDLE_UPLOAD_INIT, FRAME_CLIENT_AUTH, FRAME_ENVELOPE_ACK,
     FRAME_ERROR_FRAME, FRAME_PING, FRAME_PONG, FRAME_RANGE_SYNC_REQ, FRAME_RANGE_SYNC_RES,
     FRAME_RELAY_ENVELOPE, FRAME_SERVER_HELLO, FRAME_STATE_TRACK_UPDATE, FRAME_TOPOLOGY_UPDATE,
     MAGIC_PREAMBLE, PROTOCOL_VERSION,
 };
+use crate::social_protocol::{is_social_entity, MAGIC_PREAMBLE_V2};
+use crate::social_service::SocialService;
+use crate::social_storage::SocialStorage;
 use crate::storage::{BundleInitOutcome, BundleReleaseOutcome, RelayStorage, StoreEnvelopeOutcome};
 use crate::tls_cert::{build_tls_server_config, ensure_certificate, LoadedCert};
 use crate::webhook::handle_http_connection;
@@ -37,6 +40,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const GLOBAL_PRE_AUTH_CONNS: usize = 48;
 
 async fn shutdown_with_timeout<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W) {
     let _ = timeout(SHUTDOWN_TIMEOUT, writer.shutdown()).await;
@@ -48,6 +52,8 @@ pub struct ServerState {
     pub tls_acceptor: TlsAcceptor,
     pub storage: Arc<RelayStorage>,
     pub cluster: Arc<ClusterManager>,
+    pub social: Arc<SocialService>,
+    pub global_pre_auth_sem: Arc<tokio::sync::Semaphore>,
 }
 
 pub struct RelayServer {
@@ -77,6 +83,21 @@ impl RelayServer {
             config.max_disk_mb,
         )?);
         let cluster = ClusterManager::init(&config, local_addr, &cert, Arc::clone(&storage))?;
+        let social_storage = Arc::new(SocialStorage::open(
+            &config.data_dir,
+            &config.node_id,
+            config.social_retention_days,
+            config.social_max_disk_mb.saturating_mul(1024 * 1024),
+            config.owner_ed25519_pk.as_deref(),
+        )?);
+        cluster.set_social_storage(Arc::clone(&social_storage));
+        let social = SocialService::new(
+            social_storage,
+            Arc::clone(&cluster),
+            config.cluster_secret.clone(),
+            config.ttl_days,
+            config.mixed_rooms_enabled,
+        );
 
         let state = Arc::new(ServerState {
             config,
@@ -84,6 +105,8 @@ impl RelayServer {
             tls_acceptor,
             storage,
             cluster,
+            social,
+            global_pre_auth_sem: Arc::new(tokio::sync::Semaphore::new(GLOBAL_PRE_AUTH_CONNS)),
         });
 
         Ok(Self {
@@ -107,19 +130,84 @@ impl RelayServer {
     {
         self.state.cluster.resume_drain_if_needed().await;
 
-        let (gc_stop_tx, mut gc_stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let gc_storage = Arc::clone(&self.state.storage);
-        let gc_interval = Duration::from_secs(self.state.config.gc_interval_secs);
+        let (bg_stop_tx, bg_stop_rx) = tokio::sync::watch::channel(false);
 
+        // Task 1: Periodic GC (offloaded to spawn_blocking so Tokio workers never stall)
+        let gc_storage = Arc::clone(&self.state.storage);
+        let gc_social_storage = Arc::clone(&self.state.social.storage);
+        let gc_interval = Duration::from_secs(self.state.config.gc_interval_secs);
+        let mut gc_stop = bg_stop_rx.clone();
         let gc_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(gc_interval);
             ticker.tick().await;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        let _ = gc_storage.run_gc(now_ms());
+                        let st = Arc::clone(&gc_storage);
+                        let _ = tokio::task::spawn_blocking(move || st.run_gc(now_ms())).await;
+                        let ss = Arc::clone(&gc_social_storage);
+                        let _ = tokio::task::spawn_blocking(move || ss.run_gc_blocking(now_ms())).await;
                     }
-                    _ = &mut gc_stop_rx => {
+                    _ = gc_stop.changed() => {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Task 2: Dedicated bidirectional social anti-entropy loop (initial 2s + 30s interval, decoupled from GC)
+        let ae_social = Arc::clone(&self.state.social);
+        let mut ae_stop = bg_stop_rx.clone();
+        let ae_handle = tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = ae_stop.changed() => return,
+            }
+            ae_social.run_anti_entropy_tick().await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        ae_social.run_anti_entropy_tick().await;
+                    }
+                    _ = ae_stop.changed() => {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Task 3: Topology & Drain event forwarding to v2 social clients (recovers cleanly from RecvError::Lagged)
+        let ev_social = Arc::clone(&self.state.social);
+        let ev_cluster = Arc::clone(&self.state.cluster);
+        let mut topo_rx = self.state.cluster.subscribe_topology_events();
+        let mut drain_rx = self.state.cluster.subscribe_drain_events();
+        let mut ev_stop = bg_stop_rx;
+        let ev_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = topo_rx.recv() => match res {
+                        Ok(manifest) => {
+                            ev_social.broadcast_public_topology(&manifest).await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let latest = ev_cluster.current_manifest().await;
+                            ev_social.broadcast_public_topology(&latest).await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    res = drain_rx.recv() => match res {
+                        Ok(notice) => {
+                            ev_social.broadcast_sanitized_drain_notice(&notice).await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let latest = ev_cluster.current_manifest().await;
+                            ev_social.broadcast_public_topology(&latest).await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    _ = ev_stop.changed() => {
                         break;
                     }
                 }
@@ -149,13 +237,20 @@ impl RelayServer {
             }
         }
 
-        let _ = gc_stop_tx.send(());
+        let _ = bg_stop_tx.send(true);
         let _ = gc_handle.await;
+        let _ = ae_handle.await;
+        let _ = ev_handle.await;
         Ok(())
     }
 }
 
 async fn handle_connection(state: Arc<ServerState>, tcp: TcpStream, peer_addr: SocketAddr) {
+    let Ok(pre_auth_permit) = state.global_pre_auth_sem.clone().try_acquire_owned() else {
+        drop(tcp);
+        return;
+    };
+
     let mut tls_stream =
         match timeout(TLS_HANDSHAKE_TIMEOUT, state.tls_acceptor.accept(tcp)).await {
             Ok(Ok(s)) => s,
@@ -173,21 +268,46 @@ async fn handle_connection(state: Arc<ServerState>, tcp: TcpStream, peer_addr: S
     }
 
     if &prefix == MAGIC_PREAMBLE {
-        handle_binary_session(state, tls_stream).await;
+        handle_binary_session(state, tls_stream, pre_auth_permit).await;
+    } else if &prefix == MAGIC_PREAMBLE_V2 {
+        crate::server_v2::handle_v2_session(state, tls_stream, pre_auth_permit).await;
     } else if &prefix == b"GET /" || &prefix == b"POST " {
         handle_http_connection(state, tls_stream, peer_addr, prefix).await;
+        drop(pre_auth_permit);
     } else {
         shutdown_with_timeout(&mut tls_stream).await;
     }
 }
 
-struct SessionContext {
-    conn_id: u64,
-    peer_id: String,
-    machine_id: String,
-    role: String,
-    access_tokens: BTreeMap<String, String>,
-    tx: mpsc::Sender<Vec<u8>>,
+pub(crate) async fn send_v1_shutdown_error(
+    stream: &mut TlsStream<TcpStream>,
+    code: &str,
+    message: &str,
+) {
+    if let Ok(err_frame) = encode_json_frame(
+        FRAME_ERROR_FRAME,
+        &ErrorFrame {
+            req_id: None,
+            code: code.to_string(),
+            message: message.to_string(),
+        },
+    ) {
+        let _ = timeout(SHUTDOWN_TIMEOUT, async {
+            stream.write_all(&err_frame).await?;
+            stream.flush().await
+        })
+        .await;
+    }
+    shutdown_with_timeout(stream).await;
+}
+
+pub(crate) struct SessionContext {
+    pub(crate) conn_id: u64,
+    pub(crate) peer_id: String,
+    pub(crate) machine_id: String,
+    pub(crate) role: String,
+    pub(crate) access_tokens: BTreeMap<String, String>,
+    pub(crate) tx: mpsc::Sender<Vec<u8>>,
 }
 
 impl SessionContext {
@@ -218,7 +338,11 @@ impl SessionContext {
     }
 }
 
-async fn handle_binary_session(state: Arc<ServerState>, mut stream: TlsStream<TcpStream>) {
+async fn handle_binary_session(
+    state: Arc<ServerState>,
+    mut stream: TlsStream<TcpStream>,
+    pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let challenge = random_hex(16);
     let manifest = state.cluster.current_manifest().await;
     let node_state = manifest.node_state(state.cluster.node_id());
@@ -249,8 +373,9 @@ async fn handle_binary_session(state: Arc<ServerState>, mut stream: TlsStream<Tc
         return;
     }
 
-    // Wait up to 5s for 0x02 CLIENT_AUTH.
-    let auth: ClientAuth = match timeout(AUTH_TIMEOUT, read_frame(&mut stream)).await {
+    // Wait up to 5s for 0x02 CLIENT_AUTH (bounded pre-auth frame size prevents OOM amplification).
+    let auth: ClientAuth =
+        match timeout(AUTH_TIMEOUT, read_frame_with_limit(&mut stream, 64 * 1024)).await {
         Ok(Ok(Some((FRAME_CLIENT_AUTH, payload)))) => match serde_json::from_slice(&payload) {
             Ok(a) => a,
             Err(_) => {
@@ -315,6 +440,15 @@ async fn handle_binary_session(state: Arc<ServerState>, mut stream: TlsStream<Tc
         }
 
         for entity in &auth.subscribed_entities {
+            if is_social_entity(entity) {
+                send_v1_shutdown_error(
+                    &mut stream,
+                    "NAMESPACE_FORBIDDEN",
+                    "legacy v1 sessions cannot subscribe to social entities",
+                )
+                .await;
+                return;
+            }
             let tok = auth.access_tokens.get(entity).map(|s| s.as_str());
             if !state.cluster.check_entity_pin(entity, tok).await {
                 if let Ok(err_frame) = encode_json_frame(
@@ -336,6 +470,8 @@ async fn handle_binary_session(state: Arc<ServerState>, mut stream: TlsStream<Tc
             }
         }
     }
+
+    drop(pre_auth_permit);
 
     let (conn_id, tx, mut out_rx) = state
         .cluster
@@ -413,6 +549,15 @@ async fn handle_binary_session(state: Arc<ServerState>, mut stream: TlsStream<Tc
         .cluster
         .broadcast_presence(&peer_id, &machine_id, false)
         .await;
+}
+
+pub(crate) async fn dispatch_owner_frame_from_dual(
+    state: &Arc<ServerState>,
+    session: &SessionContext,
+    frame_type: u8,
+    payload: Vec<u8>,
+) {
+    dispatch_frame(state, session, frame_type, payload).await;
 }
 
 async fn dispatch_frame(
@@ -619,6 +764,43 @@ async fn dispatch_frame(
                 session.send_json(FRAME_ADMIN_RESULT, &res).await;
                 return;
             }
+            if ctrl.action.starts_with("social_") {
+                let is_internal_peer_op = matches!(
+                    ctrl.action.as_str(),
+                    "social_apply_meta_op"
+                        | "social_pull_meta_ops"
+                        | "social_cas_admission"
+                        | "social_cas_enroll"
+                        | "social_cas_rekey"
+                );
+                if is_internal_peer_op && !session.is_privileged_role() {
+                    let res = AdminResult::err(
+                        ctrl.req_id,
+                        ctrl.action,
+                        "FORBIDDEN",
+                        "internal social replication/CAS actions require cloud_peer or admin role",
+                    );
+                    session.send_json(FRAME_ADMIN_RESULT, &res).await;
+                    return;
+                }
+                if session.role == "guest" {
+                    let res = AdminResult::err(
+                        ctrl.req_id,
+                        ctrl.action,
+                        "FORBIDDEN",
+                        "guest role cannot invoke social admin actions",
+                    );
+                    session.send_json(FRAME_ADMIN_RESULT, &res).await;
+                    return;
+                }
+                let params = ctrl.merged_params();
+                let res = match state.social.handle_social_admin(&ctrl.action, &params).await {
+                    Ok(data) => AdminResult::ok(ctrl.req_id, ctrl.action, Some(data), None),
+                    Err((code, msg)) => AdminResult::err(ctrl.req_id, ctrl.action, code, msg),
+                };
+                session.send_json(FRAME_ADMIN_RESULT, &res).await;
+                return;
+            }
             let res = state.cluster.handle_admin_control(ctrl).await;
             session.send_json(FRAME_ADMIN_RESULT, &res).await;
         }
@@ -671,6 +853,26 @@ async fn handle_relay_envelope(
                     stored_at_ms: now_ms(),
                     error_code: Some("INVALID_ENVELOPE".to_string()),
                     error_message: Some("missing or malformed required envelope fields".to_string()),
+                },
+            )
+            .await;
+        return;
+    }
+
+    if session.role != "cloud_peer" && is_social_entity(&env.target_entity) {
+        session
+            .send_json(
+                FRAME_ENVELOPE_ACK,
+                &EnvelopeAck {
+                    req_id,
+                    msg_id,
+                    dedupe_key,
+                    status: "REJECTED".to_string(),
+                    node_id,
+                    node_seq: None,
+                    stored_at_ms: now_ms(),
+                    error_code: Some("NAMESPACE_FORBIDDEN".to_string()),
+                    error_message: Some("legacy v1 cannot write to social namespace".to_string()),
                 },
             )
             .await;

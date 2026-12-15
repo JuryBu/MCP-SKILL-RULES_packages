@@ -1439,7 +1439,13 @@ export class RelayRingStore {
         AND e.target_entity != 'L_catlink_rpc'
         AND e.target_entity NOT LIKE 'L_catlink_rpc:%'
         AND e.target_entity != 'L_catlink_owner_sync'
+        AND e.target_entity NOT LIKE 'dm:%'
+        AND e.target_entity NOT LIKE 'room:%'
+        AND e.target_entity NOT LIKE 'u:%'
         AND e.logical_entity != 'sys:transfer_tombstone'
+        AND e.logical_entity NOT LIKE 'dm:%'
+        AND e.logical_entity NOT LIKE 'room:%'
+        AND e.logical_entity NOT LIKE 'u:%'
         AND NOT (
           e.target_entity = ?
           AND (e.logical_entity = '' OR e.logical_entity = 'owner:inbox' OR e.logical_entity = ?)

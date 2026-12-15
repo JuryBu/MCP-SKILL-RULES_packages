@@ -982,7 +982,10 @@ impl RelayStorage {
                     // Logical groups (L_*) may have multiple receivers, so always hand them off.
                     // Direct machine/peer entities are settled once target_entity (or target_entity#localMsgId)
                     // reaches stage 5 done/failed.
-                    let is_group = env.target_entity.starts_with("L_");
+                    let is_group = env.target_entity.starts_with("L_")
+                        || env.target_entity.starts_with("dm:")
+                        || env.target_entity.starts_with("room:")
+                        || env.target_entity.starts_with("u:");
                     let target_prefix = format!("{}#", env.target_entity);
                     let is_settled = !is_group
                         && settled_by_msg
@@ -1520,6 +1523,13 @@ mod tests {
             node_id: None,
             node_seq: 0,
             access_token: None,
+            from_uid: None,
+            enc_scheme: None,
+            key_epoch: None,
+            key_id: None,
+            msg_salt_hex: None,
+            sender_device_cert: None,
+            sender_sig_hex: None,
         }
     }
 
@@ -1598,6 +1608,7 @@ mod tests {
             }],
             want_msg_ids: vec![],
             want_states_for: vec![],
+            namespace: None,
         };
         let res = store.reconcile_summary(&req_match, now).unwrap();
         assert!(res.in_sync);

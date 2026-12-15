@@ -11,6 +11,7 @@ import {
   TRANSFER_TOMBSTONE_ENTITY_ID,
   computeDynamicBundleTimeoutMs,
   createRelayError,
+  isSocialEntity,
   resolveOwnerLogicalEntity,
 } from "./protocol.mjs";
 import {
@@ -89,6 +90,7 @@ export class CloudRelayPool extends EventEmitter {
   #watchdogTimer = null;
   #allowUnsignedBootstrap;
   #defaultCompression;
+  #socialAuthProvider = null;
   #endpointOverrides = new Map(); // nodeId -> { certSha256, endpoints }
 
   #manifest = null;
@@ -144,6 +146,7 @@ export class CloudRelayPool extends EventEmitter {
       : Math.max(this.#primaryPromoteBaseMs, DEFAULT_PRIMARY_PROMOTE_MAX_MS);
     this.#allowUnsignedBootstrap = Boolean(options.allowUnsignedBootstrap ?? false);
     this.#defaultCompression = options.defaultCompression ?? "lz4";
+    this.#socialAuthProvider = typeof options.socialAuthProvider === "function" ? options.socialAuthProvider : null;
 
     if (Array.isArray(options.endpointOverrides)) {
       for (const item of options.endpointOverrides) {
@@ -211,6 +214,10 @@ export class CloudRelayPool extends EventEmitter {
 
   get subscribedEntities() {
     return [...this.#subscribedEntities];
+  }
+
+  setSocialAuthProvider(provider) {
+    this.#socialAuthProvider = typeof provider === "function" ? provider : null;
   }
 
   /**
@@ -578,6 +585,7 @@ export class CloudRelayPool extends EventEmitter {
           connectTimeoutMs: this.#connectTimeoutMs,
           pingIntervalMs: this.#pingIntervalMs,
           ...(this.#pingTimeoutMs !== undefined ? { pingTimeoutMs: this.#pingTimeoutMs } : {}),
+          ...(this.#socialAuthProvider ? { socialAuthProvider: this.#socialAuthProvider } : {}),
         });
 
         try {
@@ -730,6 +738,7 @@ export class CloudRelayPool extends EventEmitter {
           connectTimeoutMs: this.#connectTimeoutMs,
           pingIntervalMs: this.#pingIntervalMs,
           ...(this.#pingTimeoutMs !== undefined ? { pingTimeoutMs: this.#pingTimeoutMs } : {}),
+          ...(this.#socialAuthProvider ? { socialAuthProvider: this.#socialAuthProvider } : {}),
         });
         entry.probingConn = probeConn;
 
@@ -874,6 +883,21 @@ export class CloudRelayPool extends EventEmitter {
       this.emit("range_sync_complete", summary);
     });
 
+    conn.on("social_event", (ev) => {
+      if (this.#closed || entry.conn !== conn) return;
+      this.emit("social_event", { nodeId, ...ev });
+    });
+
+    conn.on("social_auth_mismatch", (info) => {
+      if (this.#closed || entry.conn !== conn) return;
+      this.emit("social_auth_mismatch", { nodeId, ...info });
+    });
+
+    conn.on("public_topology_update", (topo) => {
+      if (this.#closed || entry.conn !== conn) return;
+      this.emit("public_topology_update", { nodeId, topology: topo });
+    });
+
     conn.on("disconnected", () => {
       if (this.#closed || this.#entries.get(nodeId) !== entry || entry.conn !== conn) return;
       entry.failures += 1;
@@ -885,6 +909,11 @@ export class CloudRelayPool extends EventEmitter {
 
   #handleInboundEnvelope(nodeId, conn, envelope, preStored = null) {
     if (!envelope?.msg_id) return;
+    // Strict namespace isolation: social envelopes (u:* / dm:* / room:*) NEVER touch owner cluster decryption or ringStore!
+    if (isSocialEntity(envelope.target_entity)) {
+      this.emit("social_envelope", { nodeId, conn, envelope });
+      return;
+    }
     const isSystemControl = envelope.origin_kind === ORIGIN_KINDS.SYSTEM_CONTROL;
     if (!isSystemControl && !preStored && this.#ringStore.getEnvelope(envelope.msg_id)) {
       return;
@@ -999,7 +1028,11 @@ export class CloudRelayPool extends EventEmitter {
     });
   }
 
-  #handleInboundStateTrack(_nodeId, stateUpdate, preStateRes = null) {
+  #handleInboundStateTrack(nodeId, stateUpdate, preStateRes = null) {
+    if (isSocialEntity(stateUpdate?.target_entity)) {
+      this.emit("social_state_track", { nodeId, stateUpdate });
+      return;
+    }
     try {
       let normalized = stateUpdate;
       if (normalized?.target_entity === CATLINK_PEER_SYNC_ENTITY) {
@@ -1596,6 +1629,197 @@ export class CloudRelayPool extends EventEmitter {
   async inspectNode(targetNodeId = null, options = {}) {
     const conn = this.#pickAdminConnection(targetNodeId);
     return await conn.sendAdminControl("inspect_status", {}, options);
+  }
+
+  async sendAdminControl(action, params = {}, { targetNodeId = null, timeoutMs = 15_000 } = {}) {
+    const conn = this.#pickAdminConnection(targetNodeId);
+    return await conn.sendAdminControl(action, params, { timeoutMs });
+  }
+
+  getV2AuthenticatedConnections({ includeDraining = false } = {}) {
+    const ranked = this.rankNodesForMessage();
+    const active = ranked.filter((c) => c.conn?.isAuthenticated && c.conn?.isV2 && c.conn.nodeState !== NODE_STATES.DRAINING);
+    if (active.length > 0) return active;
+    const out = [];
+    for (const [nodeId, entry] of this.#entries.entries()) {
+      if (!entry.conn?.isAuthenticated || !entry.conn?.isV2) continue;
+      if (!includeDraining && entry.conn.nodeState === NODE_STATES.DRAINING) continue;
+      out.push({ nodeId, entry, conn: entry.conn, score: 9999 });
+    }
+    if (out.length > 0 || includeDraining) return out;
+    // Last-resort fallback only when zero ACTIVE v2 nodes exist
+    for (const [nodeId, entry] of this.#entries.entries()) {
+      if (entry.conn?.isAuthenticated && entry.conn?.isV2) {
+        out.push({ nodeId, entry, conn: entry.conn, score: 99999 });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Forces all tracked cloud nodes to tear down existing sockets and reconnect with fresh auth
+   * (e.g., immediately after importing a device migration QR or recovery code).
+   * When `sequentialFirst` is true, connects the highest-priority node first so a single-use
+   * `device_enroll_token` yields a reusable `account_cert` before sibling nodes connect.
+   */
+  async reconnectAllNodes({ sequentialFirst = false } = {}) {
+    if (this.#closed || !this.#started) return;
+    const pairs = [...this.#entries.entries()].sort(
+      (a, b) => Number(a[1].desc?.priority ?? 100) - Number(b[1].desc?.priority ?? 100)
+    );
+    for (const [, entry] of pairs) {
+      this.#clearReconnectTimer(entry);
+      entry.connectAttemptId += 1;
+      entry.connecting = false;
+      const oldConn = entry.conn;
+      entry.conn = null;
+      if (oldConn) {
+        oldConn.removeAllListeners?.();
+        await oldConn.close().catch(() => {});
+      }
+      const oldProbe = entry.probingConn;
+      entry.probingConn = null;
+      if (oldProbe) {
+        oldProbe.removeAllListeners?.();
+        await oldProbe.close().catch(() => {});
+      }
+    }
+    if (pairs.length === 0) return;
+    if (sequentialFirst) {
+      const [firstId, firstEntry] = pairs[0];
+      await this.#connectEntry(firstId, firstEntry).catch(() => {});
+      await Promise.allSettled(pairs.slice(1).map(([id, entry]) => this.#connectEntry(id, entry)));
+    } else {
+      await Promise.allSettled(pairs.map(([id, entry]) => this.#connectEntry(id, entry)));
+    }
+  }
+
+  async sendSocialControl(action, params = {}, { targetNodeId = null, timeoutMs = 15_000 } = {}) {
+    const list = this.getV2AuthenticatedConnections();
+    if (targetNodeId) {
+      const hit = list.find((c) => c.nodeId === targetNodeId);
+      if (!hit) {
+        throw createRelayError("NODE_NOT_CONNECTED", `V2 node ${targetNodeId} is not connected`);
+      }
+      return await hit.conn.sendSocialControl(action, params, { timeoutMs });
+    }
+    if (list.length === 0) {
+      throw createRelayError("NO_ACTIVE_V2_CLOUD_NODES", "No authenticated v2 cloud nodes available");
+    }
+    let lastErr = null;
+    for (const item of list) {
+      try {
+        return await item.conn.sendSocialControl(action, params, { timeoutMs });
+      } catch (err) {
+        lastErr = err;
+        // Deterministic business errors do not retry on sibling nodes unless node-unavailable
+        if (
+          err?.code &&
+          ![
+            "CONNECTION_CLOSED",
+            "REQUEST_TIMEOUT",
+            "NOT_AUTHENTICATED",
+            "ADMISSION_AUTHORITY_UNAVAILABLE",
+          ].includes(err.code)
+        ) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr;
+  }
+
+  async updateSocialSubscriptionsAll({ add = [], remove = [] } = {}, { timeoutMs = 10_000 } = {}) {
+    const list = this.getV2AuthenticatedConnections();
+    const results = await Promise.allSettled(
+      list.map((c) => c.conn.updateSocialSubscriptions({ add, remove }, { timeoutMs }))
+    );
+    return results.map((r, i) => ({
+      node_id: list[i].nodeId,
+      ok: r.status === "fulfilled",
+      ...(r.status === "fulfilled" ? { ack: r.value } : { error: r.reason?.message }),
+    }));
+  }
+
+  async fanoutSocialEnvelope(envelope, { timeoutMs = 8_000 } = {}) {
+    const list = this.getV2AuthenticatedConnections();
+    if (list.length === 0) {
+      throw createRelayError("NO_ACTIVE_V2_CLOUD_NODES", "No authenticated v2 cloud nodes available");
+    }
+    const attempts = list.map(async (c) => {
+      try {
+        const ack = await c.conn.sendEnvelope(envelope, { timeoutMs });
+        if (c.entry) {
+          c.entry.successCount = Number(c.entry.successCount || 0) + 1;
+          c.entry.failures = 0;
+        }
+        return { nodeId: c.nodeId, ack };
+      } catch (err) {
+        if (
+          c.entry &&
+          (!err?.code ||
+            ["CONNECTION_CLOSED", "REQUEST_TIMEOUT", "NOT_AUTHENTICATED", "NODE_DRAINING"].includes(err.code))
+        ) {
+          c.entry.failures = Number(c.entry.failures || 0) + 1;
+          c.entry.lastFailureAtMs = Date.now();
+        }
+        throw err;
+      }
+    });
+    for (const p of attempts) p.catch(() => {});
+    try {
+      const first = await Promise.any(attempts);
+      return {
+        node_id: first.nodeId,
+        ack: first.ack,
+        fanout_node_ids: list.map((c) => c.nodeId),
+      };
+    } catch (aggErr) {
+      const errs = Array.isArray(aggErr?.errors) ? aggErr.errors : [];
+      const deterministic = errs.find(
+        (e) =>
+          e?.code &&
+          ["BLOCKED_BY_RECIPIENT", "FRIEND_REMOVED", "QUOTA_EXCEEDED", "NAMESPACE_FORBIDDEN", "FORBIDDEN"].includes(
+            e.code
+          )
+      );
+      if (deterministic) throw deterministic;
+      throw errs[0] ?? createRelayError("ALL_CLOUD_NODES_FAILED", "Failed to send social envelope");
+    }
+  }
+
+  sendSocialStateTrack(stateUpdate, { fanoutAllNodes = true } = {}) {
+    const list = this.getV2AuthenticatedConnections();
+    const sent = [];
+    for (const c of list) {
+      try {
+        c.conn.sendStateUpdate(stateUpdate);
+        sent.push(c.nodeId);
+        if (!fanoutAllNodes) break;
+      } catch {
+        // best effort
+      }
+    }
+    return sent;
+  }
+
+  getActiveCloudRelayDescriptors() {
+    const effective = this.getEffectiveCloudNodes();
+    const out = [];
+    for (const node of effective) {
+      if (!node || (node.state !== NODE_STATES.ACTIVE && node.state !== "ACTIVE")) continue;
+      const eps = selectOrderedEndpoints(node);
+      const ep = eps[0];
+      if (!ep?.host || !ep?.port || !node.cert_sha256) continue;
+      out.push({
+        node_id: node.node_id,
+        host: ep.host,
+        port: Number(ep.port),
+        cert_sha256: String(node.cert_sha256).toLowerCase(),
+        sni: ep.servername || "catrelay-v1.internal",
+      });
+    }
+    return out;
   }
 
   async addNode(nodeDescriptor, { targetNodeId = null, timeoutMs = 30_000 } = {}) {

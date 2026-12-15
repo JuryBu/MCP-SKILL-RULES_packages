@@ -68,11 +68,14 @@ pub struct ClusterManager {
     cert_sha256: String,
     cluster_secret: String,
     storage: Arc<RelayStorage>,
+    social_storage: std::sync::OnceLock<Arc<crate::social_storage::SocialStorage>>,
     manifest: RwLock<ClusterManifest>,
     peers: RwLock<BTreeMap<u64, ConnectedPeer>>,
     next_conn_id: AtomicU64,
     drain_in_progress: AtomicBool,
     last_drain_status: RwLock<Option<DrainStatus>>,
+    topology_events: tokio::sync::broadcast::Sender<ClusterManifest>,
+    drain_events: tokio::sync::broadcast::Sender<DrainNotice>,
 }
 
 impl ClusterManager {
@@ -137,17 +140,26 @@ impl ClusterManager {
             }
         };
 
+        let (topology_events, _) = tokio::sync::broadcast::channel(16);
+        let (drain_events, _) = tokio::sync::broadcast::channel(16);
         Ok(Arc::new(Self {
             node_id: config.node_id.clone(),
             cert_sha256: cert.cert_sha256.clone(),
             cluster_secret: config.cluster_secret.clone(),
             storage,
+            social_storage: std::sync::OnceLock::new(),
             manifest: RwLock::new(manifest),
             peers: RwLock::new(BTreeMap::new()),
             next_conn_id: AtomicU64::new(1),
             drain_in_progress: AtomicBool::new(false),
             last_drain_status: RwLock::new(None),
+            topology_events,
+            drain_events,
         }))
+    }
+
+    pub fn set_social_storage(&self, s: Arc<crate::social_storage::SocialStorage>) {
+        let _ = self.social_storage.set(s);
     }
 
     pub fn node_id(&self) -> &str {
@@ -242,13 +254,23 @@ impl ClusterManager {
         self.broadcast_raw(&frame, None).await;
     }
 
+    pub fn subscribe_topology_events(&self) -> tokio::sync::broadcast::Receiver<ClusterManifest> {
+        self.topology_events.subscribe()
+    }
+
+    pub fn subscribe_drain_events(&self) -> tokio::sync::broadcast::Receiver<DrainNotice> {
+        self.drain_events.subscribe()
+    }
+
     pub async fn broadcast_topology(&self, manifest: &ClusterManifest) {
+        let _ = self.topology_events.send(manifest.clone());
         if let Ok(frame) = encode_json_frame(FRAME_TOPOLOGY_UPDATE, manifest) {
             self.broadcast_raw(&frame, None).await;
         }
     }
 
     pub async fn broadcast_drain_notice(&self, notice: &DrainNotice) {
+        let _ = self.drain_events.send(notice.clone());
         if let Ok(frame) = encode_json_frame(FRAME_DRAIN_NOTICE, notice) {
             self.broadcast_raw(&frame, None).await;
         }
@@ -808,6 +830,14 @@ impl ClusterManager {
                         "hook_token and target_entity cannot be empty",
                     );
                 }
+                if crate::social_protocol::is_social_entity(target_entity.trim()) {
+                    return AdminResult::err(
+                        req_id,
+                        action,
+                        "NAMESPACE_FORBIDDEN",
+                        "webhooks cannot target social entities (u:*/dm:*/room:*)",
+                    );
+                }
                 let github_secret = params
                     .get("github_secret")
                     .and_then(|v| v.as_str())
@@ -1101,6 +1131,52 @@ impl ClusterManager {
             bundle_count += 1;
         }
 
+        // 2.5. Flush local social meta_oplog & pending replications to target_node before flipping IDLE
+        if let Some(social_st) = self.social_storage.get() {
+            let mut target_supports_v2 = true;
+            let mut after_seq = 0u64;
+            loop {
+                let ops = social_st.list_meta_ops_after(after_seq, 128)?;
+                if ops.is_empty() {
+                    break;
+                }
+                let batch_len = ops.len();
+                for op in ops {
+                    after_seq = after_seq.max(op.op_seq);
+                    let ar = client
+                        .call_admin("social_apply_meta_op", serde_json::json!({ "op": op }))
+                        .await?;
+                    if !ar.ok {
+                        if ar.error_code.as_deref() == Some("UNKNOWN_ACTION") {
+                            target_supports_v2 = false;
+                            break;
+                        }
+                        return Err(format!(
+                            "social meta drain handoff failed: {:?} {:?}",
+                            ar.error_code, ar.error_message
+                        ));
+                    }
+                }
+                if !target_supports_v2 || batch_len < 128 {
+                    break;
+                }
+            }
+            if target_supports_v2 {
+                if let Ok(pending) =
+                    social_st.list_pending_replications_for_peer(&target_node.node_id, 256)
+                {
+                    for (full_key, op) in pending {
+                        let ar = client
+                            .call_admin("social_apply_meta_op", serde_json::json!({ "op": op }))
+                            .await?;
+                        if ar.ok {
+                            let _ = social_st.remove_pending_replication(&full_key);
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. 100% verified: build signed IDLE manifest at epoch + 1, push to target_node and all
         //    active peer clouds FIRST, and only flip local state to IDLE once peer sync completes.
         //    When acquiring the write lock, if a concurrent manifest update bumped `guard.epoch`
@@ -1362,16 +1438,9 @@ impl CloudPeerClient {
     }
 
     pub async fn sync_manifest(&mut self, manifest: &ClusterManifest) -> Result<(), String> {
-        let req_id = format!("sync_manifest_{}", manifest.epoch);
-        let ctrl = AdminControl {
-            req_id: req_id.clone(),
-            action: "sync_manifest".to_string(),
-            params: Some(serde_json::json!({ "manifest": manifest })),
-            payload: None,
-            extra: serde_json::Map::new(),
-        };
-        self.write_json(FRAME_ADMIN_CONTROL, &ctrl).await?;
-        let res: AdminResult = self.read_expected_json(FRAME_ADMIN_RESULT).await?;
+        let res = self
+            .call_admin("sync_manifest", serde_json::json!({ "manifest": manifest }))
+            .await?;
         if !res.ok {
             return Err(format!(
                 "sync_manifest rejected: {:?} {:?}",
@@ -1379,6 +1448,23 @@ impl CloudPeerClient {
             ));
         }
         Ok(())
+    }
+
+    pub async fn call_admin(
+        &mut self,
+        action: &str,
+        params: serde_json::Value,
+    ) -> Result<AdminResult, String> {
+        let req_id = format!("peer_admin_{}_{}", action, crate::crypto::random_hex(6));
+        let ctrl = AdminControl {
+            req_id,
+            action: action.to_string(),
+            params: Some(params),
+            payload: None,
+            extra: serde_json::Map::new(),
+        };
+        self.write_json(FRAME_ADMIN_CONTROL, &ctrl).await?;
+        self.read_expected_json(FRAME_ADMIN_RESULT).await
     }
 
     pub async fn handoff_envelope(&mut self, env: &RelayEnvelope) -> Result<EnvelopeAck, String> {

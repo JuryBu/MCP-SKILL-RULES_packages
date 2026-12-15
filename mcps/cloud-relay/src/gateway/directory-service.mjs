@@ -34,6 +34,7 @@ export class CatLinkDirectoryService {
   #dirCacheFreshMs;
   #remoteReadyProvider;
   #peerSync;
+  #socialService;
   #localDisplayName;
   #closed = false;
   #closeController = new AbortController();
@@ -57,6 +58,7 @@ export class CatLinkDirectoryService {
     dirCacheFreshMs = DEFAULT_DIR_CACHE_FRESH_MS,
     remoteReadyProvider = null,
     peerSync = null,
+    socialService = null,
     localDisplayName = "",
   }) {
     this.#pool = pool;
@@ -67,7 +69,12 @@ export class CatLinkDirectoryService {
     this.#dirCacheFreshMs = Math.max(500, Number(dirCacheFreshMs) || DEFAULT_DIR_CACHE_FRESH_MS);
     this.#remoteReadyProvider = typeof remoteReadyProvider === "function" ? remoteReadyProvider : null;
     this.#peerSync = peerSync ?? null;
+    this.#socialService = socialService ?? null;
     this.#localDisplayName = typeof localDisplayName === "string" ? localDisplayName.trim() : "";
+  }
+
+  setSocialService(socialService) {
+    this.#socialService = socialService ?? null;
   }
 
   setPeerSync(peerSync) {
@@ -988,6 +995,8 @@ export class CatLinkDirectoryService {
       }
     }
     const devices = [...deviceByMachine.values()];
+    const friends = this.#socialService ? this.#socialService.buildFriendDirectoryEntries() : [];
+    const rooms = [];
 
     return {
       status: 200,
@@ -999,7 +1008,7 @@ export class CatLinkDirectoryService {
           local_machine_id: this.#pool.machineId,
           updated_at_ms: Date.now(),
           workspaces,
-          sections: { inbox, transfer, boards, conversations, recent, devices },
+          sections: { inbox, transfer, boards, conversations, recent, devices, friends, rooms },
           ring_summaries: summaries,
         },
       },
