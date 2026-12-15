@@ -15,7 +15,7 @@ export interface DelegationPolicy {
 }
 
 export interface DelegationCatalogPort {
-    resolve(profileId: string, modelId: string): Promise<{ profileRevision: number; modelId: string; reasoningEfforts: readonly string[];
+    resolve(profileId: string, modelId: string, signal?: AbortSignal): Promise<{ profileRevision: number; modelId: string; reasoningEfforts: readonly string[];
         capabilities: readonly string[]; maxOutputTokens: number; available: boolean; quotaLimitId?: string | null;
         quotaScopeId?: string | null; currency?: string | null }>;
 }
@@ -33,7 +33,7 @@ export class DelegationPlanner {
         }
         const rules = selectModelRules(policy.taskModelRules, policy.apiGlobalModelRules);
         const rule = ruleForTask(rules, input.taskKind);
-        const model = await this.catalog.resolve(rule.profileId, rule.modelId);
+        const model = await this.catalog.resolve(rule.profileId, rule.modelId, context.signal);
         if (!model.available || model.modelId !== rule.modelId || !model.reasoningEfforts.includes(rule.reasoningEffort)
             || rule.requiredCapabilities.some(capability => !model.capabilities.includes(capability)) || rule.maxOutputTokens > model.maxOutputTokens) {
             throw new AgentFault('MODEL_RULE_UNSUPPORTED', '当前模型目录无法满足规则指定的模型、档位或能力，保留原选择');

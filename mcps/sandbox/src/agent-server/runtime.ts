@@ -82,6 +82,7 @@ export interface RunData extends RunSnapshot {
     initiator?: ClientIdentity;
     continuationInteractionId?: string | null;
     resumeRequired?: boolean;
+    resumed?: boolean;
     hasCommittedEffects?: boolean;
     recordedToolCount?: number;
     lastCommand?: { actionId: string; contentId: string; exitCode: number | null };
@@ -2590,7 +2591,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             }
             const run = transitionRun(record.value, 'queued', { runEpoch: record.value.runEpoch + 1, stopTarget: null,
                 stopReason: interaction && !executor?.capabilities?.toolApprovalContinuation ? 'EXECUTOR_CONTINUATION_UNAVAILABLE' : null,
-                phase: 'admitting', resumeRequired: false,
+                phase: 'admitting', resumeRequired: false, resumed: true,
                 executorAvailable: Boolean(executor && (!interaction || executor.capabilities?.toolApprovalContinuation)), updatedAt: timestamp(now()) });
             conversation.value.runEpoch = Math.max(conversation.value.runEpoch, run.runEpoch);
             const updatedInteraction: StoreRecord<InteractionData>[] = interaction ? [{ ...interaction, revision: interaction.revision + 1,

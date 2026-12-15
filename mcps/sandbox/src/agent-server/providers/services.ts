@@ -5,6 +5,7 @@ import type { AccountingPort, UpperBound } from '../accounting/budget-ledger.js'
 import { estimateUpperBound } from '../accounting/usage.js';
 import { ModelCatalog, modelScope, resolveParameters, validateCapabilities } from '../models/catalog.js';
 import type { CatalogPort, ModelEntry } from '../models/catalog.js';
+import { createExecutionCatalog } from '../models/execution-catalog.js';
 import { requireEvidence } from '../models/evidence.js';
 import { enrichGoogleCatalogEntry } from '../models/google.js';
 import { checkImageCount } from '../models/image-generation.js';
@@ -23,7 +24,7 @@ import type { CredentialAccess, DispatchJournalPort, DispatchOptions } from './d
 import { FetchTransport } from './http.js';
 import { assertProfileCanSend } from '../profiles/dispatch-policy.js';
 import type { ProfileSpend } from '../profiles/dispatch-policy.js';
-import type { HttpTransport, NativeSendView, ProviderAdapter, ProviderProtocol, RequestSnapshot, RequestVersions } from './types.js';
+import type { HttpTransport, NativeSendView, ProviderAdapter, ProviderProfile, ProviderProtocol, RequestSnapshot, RequestVersions } from './types.js';
 
 export interface ProviderServiceOptions {
     accountingPort: AccountingPort;
@@ -37,6 +38,7 @@ export interface ProviderServiceOptions {
 
 export interface PrepareProviderRequest {
     rootBudgetId: string;
+    profileRevision?: number;
     compressionDigest?: boolean;
     profileId: string;
     modelId: string;
@@ -99,23 +101,44 @@ export function createProviderServices(options: ProviderServiceOptions) {
         return adapter;
     };
 
+    const verifyProfile = async (profile: ProviderProfile) => {
+        const latest = await profiles.get(profile.profileId);
+        if (!latest || latest.revision !== profile.revision || latest.credentialGeneration !== profile.credentialGeneration) {
+            throw new AgentFault('MODEL_STALE', '模型目录刷新时 API 配置或凭据已变化，请重新选择配置');
+        }
+    };
+    const refreshProfile = async (profile: ProviderProfile, signal?: AbortSignal, target = models, automatic = false) => {
+        const adapter = adapterFor(profile.protocol);
+        const settings = { signal, automatic, enrich: (entry: ModelEntry) => enrichGoogleCatalogEntry(profile, entry, now()),
+            beforePublish: () => verifyProfile(profile) };
+        if (!profile.credentialRef || profile.protocol === 'progrok') return target.refresh(profile, adapter, { transport }, settings);
+        if (!options.credentialAccess) throw new AgentFault('E_SECRET_BACKEND', '缺少受保护的凭据读取端口');
+        return options.credentialAccess.withCredential(profile.credentialRef, profile.credentialGeneration,
+            credential => target.refresh(profile, adapter, { transport, credential }, settings));
+    };
     const refreshModels = async (profileId: string, signal?: AbortSignal) => {
         const profile = await profiles.get(profileId);
         if (!profile) throw new AgentFault('E_PROFILE_NOT_FOUND', 'API配置不存在或已停用');
-        const adapter = adapterFor(profile.protocol);
-        const enrich = (entry: import('../models/catalog.js').ModelEntry) => enrichGoogleCatalogEntry(profile, entry, now());
-        if (!profile.credentialRef || profile.protocol === 'progrok') return models.refresh(profile, adapter, { transport }, { signal, enrich });
-        if (!options.credentialAccess) throw new AgentFault('E_SECRET_BACKEND', '缺少受保护的凭据读取端口');
-        return options.credentialAccess.withCredential(profile.credentialRef, profile.credentialGeneration,
-            credential => models.refresh(profile, adapter, { transport, credential }, { signal, enrich }));
+        return refreshProfile(profile, signal);
     };
+    const countingCatalog = new ModelCatalog({ read: id => options.catalogPort.read(id), publish: async () => {} }, now);
+    const executionCatalog = createExecutionCatalog(models, async (profile, signal, readOnly) => {
+        assertProfileCanSend(profile, profile.dispatchPolicy?.maxCumulativeCost ? await options.readProfileSpend?.(profile.profileId) : undefined, now());
+        return refreshProfile(profile, signal, readOnly ? countingCatalog : models, true);
+    }, verifyProfile, now);
+    const { getExecutionModel } = executionCatalog;
 
     const prepare = async (input: PrepareProviderRequest): Promise<{ adapter: ProviderAdapter; snapshot: RequestSnapshot; upperBound: UpperBound; missingPricing: string[] }> => {
         const profile = await profiles.get(input.profileId);
         if (!profile) throw new AgentFault('E_PROFILE_NOT_FOUND', 'API配置不存在或已停用');
         assertProfileCanSend(profile, profile.dispatchPolicy?.maxCumulativeCost ? await options.readProfileSpend?.(profile.profileId) : undefined, now());
         const adapter = adapterFor(profile.protocol);
-        const { catalog, entry } = await models.get(input.profileId, input.modelId, input.routeId ?? null);
+        if (input.profileRevision !== undefined && input.profileRevision !== profile.revision) {
+            throw new AgentFault('MODEL_STALE', '准备请求时 API 配置已变化，未发送模型请求');
+        }
+        const { catalog, entry } = input.compressionDigest || input.profileRevision !== undefined
+            ? await models.get(input.profileId, input.modelId, input.routeId ?? null)
+            : await getExecutionModel(profile, input.modelId, { routeId: input.routeId, deadlineAt: input.deadlineAt });
         if (catalog.profileRevision !== profile.revision || Date.parse(catalog.expiresAt) <= now()) {
             throw new AgentFault('E_CAPABILITY_UNKNOWN', '目录与当前API配置版本不同或已过期');
         }
@@ -201,22 +224,32 @@ export function createProviderServices(options: ProviderServiceOptions) {
         new ProviderDispatcher({ journal, transport, credentials: options.credentialAccess, now,
             readProfileForDispatch: profileId => profiles.get(profileId), readProfileSpend: options.readProfileSpend, ...overrides });
 
-    const countRequestTokens = async (profileId: string, modelId: string, view: NativeSendView,
+    const countRequestTokens = async (profileId: string, modelId: string, source: NativeSendView | ((entry: ModelEntry) => Promise<NativeSendView>),
         signal: AbortSignal | undefined, deadlineAt: string, parameters: JsonObject, identity?: { conversationId: string; profileRevision?: number; credentialGeneration?: number }) => {
         const profile = await profiles.get(profileId);
         if (!profile) throw new AgentFault('E_PROFILE_NOT_FOUND', 'API配置不存在或已停用');
-        const { catalog, entry } = await models.get(profileId, modelId);
+        if (identity?.profileRevision !== undefined && profile.revision !== identity.profileRevision
+            || identity?.credentialGeneration !== undefined && profile.credentialGeneration !== identity.credentialGeneration) {
+            throw new AgentFault('MODEL_STALE', '计数前 API 配置或凭据已变化');
+        }
+        const { catalog, entry } = typeof source !== 'function' && identity?.profileRevision !== undefined
+            ? await models.get(profileId, modelId)
+            : await getExecutionModel(profile, modelId, { role: '计数模型', signal, deadlineAt, readOnly: true });
         if (catalog.profileRevision !== profile.revision || Date.parse(catalog.expiresAt) <= now()) {
             throw new AgentFault('E_CAPABILITY_UNKNOWN', '计数目录与当前API配置版本不同或已过期');
         }
+        const view = typeof source === 'function' ? await source(entry) : source;
         checkImageCount(profile, entry, view, now());
         return tokenCounter.countTokens(profileId, modelId, view, signal, deadlineAt,
             requestParameters(entry, profile, parameters, now(), 'count').parameters, identity);
     };
 
     let closing: Promise<void> | undefined;
-    const close = (): Promise<void> => closing ??= tokenCounter.close().then(() => options.transport ? undefined : transport.close?.());
+    const close = (): Promise<void> => {
+        executionCatalog.close();
+        return closing ??= tokenCounter.close().then(() => options.transport ? undefined : transport.close?.());
+    };
 
-    return { ledger, profiles, models, credentialAccess: options.credentialAccess, adapterFor, prepareRequest: prepare, refreshModels, createDispatcher,
+    return { ledger, profiles, models, getExecutionModel, credentialAccess: options.credentialAccess, adapterFor, prepareRequest: prepare, refreshModels, createDispatcher,
         countTokens: tokenCounter.countTokens, countRequestTokens, close };
 }

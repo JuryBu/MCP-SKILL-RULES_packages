@@ -141,6 +141,38 @@ export function validateModelEntry(entry: ModelEntry, profile: ProviderProfile):
     }
 }
 
+interface RefreshOptions {
+    signal?: AbortSignal;
+    enrich?: (entry: ModelEntry) => ModelEntry;
+    beforePublish?: () => Promise<void>;
+    automatic?: boolean;
+}
+
+function retainUnchangedEvidence(previous: ModelEntry | undefined, next: ModelEntry, now: number): ModelEntry {
+    if (!previous || previous.retired) return next;
+    const comparable = structuredClone(next);
+    const matchClock = (prior: Evidence<unknown> | undefined, fresh: Evidence<unknown> | undefined) => {
+        if (!prior || !fresh) return !prior && !fresh;
+        if (!(Date.parse(prior.observedAt) <= now && now < Date.parse(prior.expiresAt)
+            && Date.parse(prior.expiresAt) <= Date.parse(fresh.expiresAt))) return false;
+        if (prior.source === 'api' && fresh.source === 'api' && prior.version === 'metadata-' + prior.observedAt
+            && fresh.version === 'metadata-' + fresh.observedAt) {
+            fresh.observedAt = prior.observedAt;
+            fresh.version = prior.version;
+        }
+        fresh.expiresAt = prior.expiresAt;
+        return true;
+    };
+    for (const field of ['contextWindow', 'maxInputTokens', 'maxOutputTokens', 'thinking', 'inputModalities',
+        'outputModalities', 'tools', 'streaming', 'pricing'] as const) {
+        if (!matchClock(previous[field], comparable[field])) return next;
+    }
+    for (const [name, parameter] of Object.entries(comparable.parameters)) {
+        if (!matchClock(previous.parameters[name], parameter)) return next;
+    }
+    return canonicalJson(previous) === canonicalJson(comparable) ? previous : next;
+}
+
 export class ModelCatalog {
     private readonly refreshes = new Map<string, Promise<CatalogSnapshot>>();
     constructor(readonly port: CatalogPort, private readonly now: () => number = Date.now) {}
@@ -211,9 +243,7 @@ export class ModelCatalog {
         return snapshot;
     }
 
-    refresh(profile: ProviderProfile, adapter: ProviderAdapter, context: SendContext, options: {
-        signal?: AbortSignal; enrich?: (entry: ModelEntry) => ModelEntry;
-    } = {}): Promise<CatalogSnapshot> {
+    refresh(profile: ProviderProfile, adapter: ProviderAdapter, context: SendContext, options: RefreshOptions = {}): Promise<CatalogSnapshot> {
         const refreshKey = canonicalJson([profile.profileId, profile.revision, profile.protocol, profile.baseUrl]);
         const ongoing = this.refreshes.get(refreshKey);
         if (ongoing) return ongoing;
@@ -222,9 +252,7 @@ export class ModelCatalog {
         return refresh;
     }
 
-    private async performRefresh(profile: ProviderProfile, adapter: ProviderAdapter, context: SendContext, options: {
-        signal?: AbortSignal; enrich?: (entry: ModelEntry) => ModelEntry;
-    }): Promise<CatalogSnapshot> {
+    private async performRefresh(profile: ProviderProfile, adapter: ProviderAdapter, context: SendContext, options: RefreshOptions): Promise<CatalogSnapshot> {
         if (!profile.discovery.enabled || adapter.protocol !== profile.protocol) throw new AgentFault('E_DISCOVERY_DISABLED', '此配置未启用对应协议的目录发现');
         const previous = await this.port.read(profile.profileId);
         const layers = catalogLayers(previous);
@@ -253,7 +281,17 @@ export class ModelCatalog {
                     if (old.protocol !== profile.protocol || old.contextWindow.scope.endpoint !== sourceScope.endpoint) continue;
                     if (!entries.some(item => item.modelId === old.modelId && item.routeId === old.routeId)) entries.push({ ...old, retired: true });
                 }
-                const effective = composeCatalogEntries(entries, layers.declarations, sourceScope, this.now());
+                await options.beforePublish?.();
+                if (options.signal?.aborted) throw new AgentFault('E_CANCELLED', '目录刷新已取消，保留原目录');
+                const publishedAt = this.now();
+                if (options.automatic && previous?.profileRevision === profile.revision && Date.parse(previous.expiresAt) > publishedAt) {
+                    const identity = (entry: ModelEntry) => canonicalJson([entry.modelId, entry.routeId]);
+                    const siblings = new Map(layers.discoveryEntries.map(entry => [identity(entry), entry]));
+                    for (const [index, entry] of entries.entries()) {
+                        entries[index] = retainUnchangedEvidence(siblings.get(identity(entry)), entry, publishedAt);
+                    }
+                }
+                const effective = composeCatalogEntries(entries, layers.declarations, sourceScope, publishedAt);
                 if (entries.length > 10_000 || effective.length > 10_000) throw new AgentFault('E_CATALOG_LIMIT', '模型目录与人工声明超过有界上限');
                 const snapshot = immutableJson({ schemaVersion: 1 as const, catalogVersion: randomUUID(), profileId: profile.profileId,
                     profileRevision: profile.revision, observedAt, expiresAt, entries: effective,

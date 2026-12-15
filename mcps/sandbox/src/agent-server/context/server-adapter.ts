@@ -8,6 +8,7 @@ import type { StateMutationPort, StateMutationScope, StorePort, StoreRecord, Sto
 import type { ProviderDispatcher } from '../providers/dispatch.js';
 import type { createProviderServices } from '../providers/services.js';
 import { defaultOutputBudget, requireModelContextWindow, resolveRuntimeOutputBudget } from '../models/catalog.js';
+import type { ExecutionLookup } from '../models/execution-catalog.js';
 import type { NativeSendView, NormalizedResponse, ProviderProfile, RequestSnapshot } from '../providers/types.js';
 import { ProviderFault } from '../providers/types.js';
 import type { UpperBound } from '../accounting/budget-ledger.js';
@@ -729,11 +730,19 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         }
     };
 
-    const makeSelection = async (plan: Pick<ExecutionPlan, 'profile' | 'modelId' | 'parameters'>, selected: CompressionSelection, rootMaximum: number, localWindowCap?: number): Promise<CompressionModelSelection> => {
+    const modelFor = (profile: ProviderProfile, modelId: string, routeId: string | null, lookup?: ExecutionLookup) =>
+        lookup && options.provider.getExecutionModel
+            ? options.provider.getExecutionModel(profile, modelId, { ...lookup, routeId })
+            : options.provider.models.get(profile.profileId, modelId, routeId);
+    const makeSelection = async (plan: Pick<ExecutionPlan, 'profile' | 'modelId' | 'parameters'>, selected: CompressionSelection,
+        rootMaximum: number, localWindowCap?: number, lookup?: ExecutionLookup): Promise<CompressionModelSelection> => {
         const profileId = selected.profileId ?? plan.profile.profileId;
         const profile = await options.provider.profiles.get(profileId);
         if (!profile) throw new ContextFault('MODEL_STALE', '压缩API配置不可用');
-        const { entry } = await options.provider.models.get(profileId, selected.modelId, selected.routeId ?? null);
+        if (profileId === plan.profile.profileId && profile.revision !== plan.profile.revision) {
+            throw new ContextFault('MODEL_STALE', '准备对话时 API 配置已变更，请重新选择配置');
+        }
+        const { entry } = await modelFor(profile, selected.modelId, selected.routeId ?? null, lookup);
         const contextWindow = windowFor(entry, profile, '压缩模型');
         const effectiveWindow = localWindowCap !== undefined ? Math.min(contextWindow, localWindowCap) : contextWindow;
         const { parameters, maxOutputTokens } = compressionDefaults(entry, profile, {
@@ -748,6 +757,7 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             credentialGeneration: profile.credentialGeneration, contextWindow, maxOutputTokens };
     };
 
+    const boundPlans = new WeakMap<ExecutionPlan, CompressionModelSelection>();
     const bind = async (context: ExecutorContext, plan: ExecutionPlan) => {
         const run = await options.store.getRecord(contextRunKey(context.snapshot.conversationId, context.snapshot.runId));
         if (!run || run.value.runEpoch !== context.snapshot.runEpoch) throw new ContextFault('HISTORY_STALE', 'Context绑定的Runtime执行已改变');
@@ -773,7 +783,12 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
         const localWindowCap = typeof policy.localContextWindowTokens === 'number'
             && Number.isSafeInteger(policy.localContextWindowTokens) && policy.localContextWindowTokens > 0
             ? policy.localContextWindowTokens : undefined;
-        const selectedModel = await makeSelection(plan, local ?? globalSelection ?? { profileId: plan.profile.profileId, modelId: plan.modelId }, maximum, localWindowCap);
+        const lookup = !plan.allowDiscovery || boundPlans.has(plan) || context.snapshot.parentRunId || context.continuation ? undefined
+            : { signal: context.signal, deadlineAt: plan.deadlineAt };
+        const { entry } = await options.provider.models.get(plan.profile.profileId, plan.modelId);
+        const mainWindow = windowFor(entry, plan.profile, '主模型');
+        const selectedModel = boundPlans.get(plan) ?? await makeSelection(plan, local ?? globalSelection ?? { profileId: plan.profile.profileId, modelId: plan.modelId },
+            maximum, localWindowCap, lookup && { ...lookup, role: '压缩模型' });
         if (allocation) {
             const cap = Number(allocation.maxContextTokens);
             selectedModel.contextWindow = Math.min(selectedModel.contextWindow, cap);
@@ -791,8 +806,8 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             runId: context.snapshot.runId, runEpoch: context.snapshot.runEpoch, rootBudgetId,
             roundId: context.snapshot.activeRoundId, stepId: context.snapshot.activeStepId ?? context.snapshot.runId, deadlineAt: plan.deadlineAt };
         await compactionPort.bindExecution(execution, config);
-        const { entry } = await options.provider.models.get(plan.profile.profileId, plan.modelId);
-        const limits = computeConversationContextLimits(windowFor(entry, plan.profile, '主模型'), plan.maxOutputTokens, config.policy);
+        boundPlans.set(plan, selectedModel);
+        const limits = computeConversationContextLimits(mainWindow, plan.maxOutputTokens, config.policy);
         if (allocation) limits.delegatedWindowCap = Number(allocation.maxContextTokens);
         const capture = await compactionPort.inspect(context.snapshot.conversationId);
         return { config, execution, limits, stepSeq: capture.stepSeq };
@@ -1003,7 +1018,7 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             const state = await options.store.getRecord<ContextStateData>(contextStateKey(capture.conversationId));
             return controlWrites.run({ capture: structuredClone(capture), configFingerprint: configFingerprint ?? state?.value.configFingerprint ?? null, rebindOwnedWrites }, operation);
         },
-        async resolveConfiguration(conversationId, budget) {
+        async resolveConfiguration(conversationId, budget, execution) {
             const conversation = await options.store.getRecord({ conversationId, kind: 'conversation', id: conversationId });
             if (!conversation) throw new ContextFault('HISTORY_STALE', '上下文状态所属会话不存在');
             const capture = await compactionPort.inspect(conversationId);
@@ -1017,8 +1032,9 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             if (!profile) throw new ContextFault('MODEL_STALE', '当前会话API配置不可用');
             const modelId = typeof selectedOptions.modelId === 'string' ? selectedOptions.modelId : profile.defaultModel;
             if (!modelId) return null;
-            const { entry } = await options.provider.models.get(profile.profileId, modelId);
-            if (entry.contextWindow.value === null) throw new ContextFault('CONFIG_INVALID', '当前模型需要可核实的窗口');
+            const fresh = execution && !capture.execution;
+            const { entry } = await modelFor(profile, modelId, null, fresh ? { role: '主模型' } : undefined);
+            const mainWindow = !fresh && entry.contextWindow.value !== null ? entry.contextWindow.value : windowFor(entry, profile, '主模型');
             const parameters = selectedOptions.parameters && typeof selectedOptions.parameters === 'object' ? selectedOptions.parameters as JsonObject : {};
             const root = capture.execution ? await options.provider.ledger.read(contextRootBudgetId(run!)) : null;
             const interactive = root ? root.budget.mode === 'metered' : !budget || budget.costMode === 'metered';
@@ -1038,12 +1054,13 @@ export function createContextServerAdapter(options: ContextServerAdapterOptions)
             const localWindowCap = typeof policy.localContextWindowTokens === 'number'
                 && Number.isSafeInteger(policy.localContextWindowTokens) && policy.localContextWindowTokens > 0
                 ? policy.localContextWindowTokens : undefined;
-            const selectedModel = frozen ? null : await makeSelection(current, local ?? globalSelection ?? { profileId: profile.profileId, modelId }, compressionCeiling, localWindowCap);
+            const selectedModel = frozen ? null : await makeSelection(current, local ?? globalSelection ?? { profileId: profile.profileId, modelId },
+                compressionCeiling, localWindowCap, fresh ? { role: '压缩模型' } : undefined);
             const config = frozen ?? freezeCompressionConfig({ currentModel: selectedModel!,
                 ...(local ? { conversationModel: selectedModel! } : globalSelection ? { globalModel: selectedModel! } : {}),
                 policy: interactiveChunkPolicy(policy, selectedModel!.contextWindow, !budget || budget.costMode === 'metered'),
                 revision: profile.revision, rules: options.rules });
-            return { config, limits: computeConversationContextLimits(entry.contextWindow.value, maximum, config.policy) };
+            return { config, limits: computeConversationContextLimits(mainWindow, maximum, config.policy) };
         } });
 
     const readPreparedEstimate = (input: { conversationId: string; view: NativeSendView; modelId: string }): ContextPreparedMeasurement | null => {

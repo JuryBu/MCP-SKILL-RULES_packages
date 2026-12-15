@@ -729,8 +729,6 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 taskModelRulesRef: context.conversationOptions.modelRulesRef, globalModelRulesRef: profile.globalModelRulesRef ?? null,
                 resolveBaseDir: ruleContext.roots[0] });
         }
-        const { catalog, entry } = await provider.models.get(profileId, modelId);
-        const toolNames = selectRequestedTools(context.conversationOptions, profile, entry);
         const budget = context.snapshot.budget;
         const parameters = context.conversationOptions.parameters && typeof context.conversationOptions.parameters === 'object'
             ? context.conversationOptions.parameters as JsonObject : {};
@@ -743,6 +741,12 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 if (!(error instanceof AgentFault && error.code === 'BUDGET_REQUIRED')) throw error;
             }
         }
+        const allowDiscovery = !childPlan && !context.continuation && !context.snapshot.resumed && !existingRootBudget && !inheritedBudget;
+        const { catalog, entry } = allowDiscovery
+            ? await provider.getExecutionModel(profile, modelId, { role: '主模型', signal: context.signal,
+                deadlineAt: typeof context.snapshot.deadlineAt === 'string' ? context.snapshot.deadlineAt : undefined })
+            : await provider.models.get(profileId, modelId);
+        const toolNames = selectRequestedTools(context.conversationOptions, profile, entry);
         const requestedMaxOutputTokens = count(budget.maxOutputTokens ?? parameters.maxOutputTokens ?? profile.parameterDefaults.maxOutputTokens,
             defaultOutputBudget(entry, budget.costMode === 'metered' && !childPlan, context.conversationOptions.contextPolicy), '最大输出token');
         const implicitMeteredRoot = !existingRootBudget && !inheritedBudget && !childPlan
@@ -789,7 +793,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     loaded.error!.mayHaveStarted, loaded.error!.retryable);
             }
         }
-        const selected: ExecutionPlan = { profile, adapter: provider.adapterFor(profile.protocol), modelId, rootBudgetId, deadlineAt,
+        const selected: ExecutionPlan = { profile, adapter: provider.adapterFor(profile.protocol), modelId, rootBudgetId, deadlineAt, allowDiscovery,
             parameters: { ...parameters, maxOutputTokens: requestMaxOutputTokens }, maxOutputTokens: requestMaxOutputTokens, maxModelCalls, toolNames,
             catalogVersion: catalog.catalogVersion, capabilityVersion: 'catalog-validated-at-send', priceVersion: entry.pricing.value?.priceVersion ?? null };
         inputSelections.set(selected, { profile, entry, selectionSource: selectedInputSource(context) });
@@ -837,6 +841,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
             const outputModalities = Array.isArray(selected.parameters.responseModalities)
                 ? selected.parameters.responseModalities.map(value => String(value).toLowerCase()) : ['text'];
             const prepared = await provider.prepareRequest({ rootBudgetId: selected.rootBudgetId, profileId: selected.profile.profileId, modelId: selected.modelId,
+                profileRevision: selected.profile.revision,
                 parameters: selected.parameters, view: input.view, versions: input.versions,
                 inputModalities: modalities(input.view), outputModalities, inputTokenUpperBound: estimate.inputTokens,
                 inputUpperBoundReliable: estimate.inputUpperBoundReliable ?? (estimate.confidence !== 'estimated'),
@@ -1370,13 +1375,11 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 if (profile.protocol !== 'gemini' || profile.routePolicy.kind !== 'direct') throw new AgentFault('E_COUNT_TOKENS_UNAVAILABLE', '当前原生计数仅支持Gemini协议直接路由');
                 const modelId = countSel.modelId ?? profile.defaultModel;
                 if (!modelId) throw new AgentFault('E_MODEL_REQUIRED', '先选择本次计数使用的模型');
-                const { entry } = await provider.models.get(profile.profileId, modelId);
-                controller.signal.throwIfAborted();
-                const view = await inputAttachments.appendUser(conversationId, { protocol: 'gemini', contents: [] },
-                    params.input as JsonValue, { profile, entry }, controller.signal);
-                controller.signal.throwIfAborted();
-                const counted = await provider.countRequestTokens(profile.profileId, modelId, view, controller.signal,
-                    deadlineAt, (selected?.parameters ?? {}) as JsonObject, { conversationId });
+                const counted = await provider.countRequestTokens(profile.profileId, modelId, entry =>
+                    inputAttachments.appendUser(conversationId, { protocol: 'gemini', contents: [] },
+                        params.input as JsonValue, { profile, entry }, controller.signal), controller.signal,
+                    deadlineAt, (selected?.parameters ?? {}) as JsonObject, { conversationId, profileRevision: profile.revision,
+                        credentialGeneration: profile.credentialGeneration });
                 return { ok: true, data: { ...counted, scope: 'provided_input_only', automaticHistoryIncluded: false,
                     generationRequests: 0, historyWrites: 0, budgetMutations: 0 } as unknown as JsonValue };
                 };

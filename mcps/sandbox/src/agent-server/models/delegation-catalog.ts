@@ -3,16 +3,20 @@ import type { ProfileStore } from '../profiles/profile-store.js';
 import type { DelegationCatalogPort } from '../delegation/children.js';
 import { modelScope } from './catalog.js';
 import type { ModelCatalog } from './catalog.js';
+import type { createExecutionCatalog } from './execution-catalog.js';
 import { requireEvidence } from './evidence.js';
 
 export function createDelegationCatalog(provider: {
     profiles: Pick<ProfileStore, 'get'>;
     models: Pick<ModelCatalog, 'get'>;
+    getExecutionModel?: ReturnType<typeof createExecutionCatalog>['getExecutionModel'];
 }, now: () => number = Date.now): DelegationCatalogPort {
-    return { resolve: async (profileId, modelId) => {
+    return { resolve: async (profileId, modelId, signal) => {
         const profile = await provider.profiles.get(profileId);
         if (!profile) throw new AgentFault('E_PROFILE_NOT_FOUND', '内部派发选择的API配置不存在或已停用');
-        const { catalog, entry } = await provider.models.get(profileId, modelId);
+        const { catalog, entry } = provider.getExecutionModel
+            ? await provider.getExecutionModel(profile, modelId, { role: '子任务模型', signal })
+            : await provider.models.get(profileId, modelId);
         const time = now();
         if (catalog.profileRevision !== profile.revision || Date.parse(catalog.expiresAt) <= time || entry.retired) {
             throw new AgentFault('E_CAPABILITY_UNKNOWN', '内部派发模型目录已过期、版本变化或模型已停用');

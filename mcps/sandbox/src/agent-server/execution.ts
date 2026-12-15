@@ -25,6 +25,7 @@ import { buildFormatCorrectionFeedback, isRepairableModelFormatMistake, isReplay
 import { hotProviderResponse } from './storage/raw-projection.js';
 
 export interface ExecutionPlan {
+    allowDiscovery?: boolean;
     profile: ProviderProfile;
     adapter: ProviderAdapter;
     modelId: string;

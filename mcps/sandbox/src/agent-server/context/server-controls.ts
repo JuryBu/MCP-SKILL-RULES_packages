@@ -88,7 +88,7 @@ export interface ContextServerCompactResult {
 export function createContextServerControls(options: {
     port: StoreCompactionPort;
     service: ContextService;
-    resolveConfiguration(conversationId: string, budget?: JsonObject): Promise<ContextServerConfiguration | null>;
+    resolveConfiguration(conversationId: string, budget?: JsonObject, execution?: boolean): Promise<ContextServerConfiguration | null>;
     readMeasurement(conversationId: string): ContextPreparedMeasurement | undefined;
     model: Pick<CompressionModelPort, 'lookup'>;
     validateRetrySource?(candidate: CompactionCandidate, pricingCompatibility?: ContextServerControlInput['pricingCompatibility']): Promise<((candidate: CompactionCandidate) => Promise<void>) | void>;
@@ -148,10 +148,15 @@ export function createContextServerControls(options: {
 
     const compact = async (input: ContextServerCompactInput): Promise<ContextServerCompactResult> => {
         const before = await status(input);
-        if (input.mode === 'preview' || !before.preview.roundIds.length) return { started: false, preview: before.preview,
+        if (input.mode === 'preview' || (!before.preview.roundIds.length && !before.unavailable)) return { started: false, preview: before.preview,
             candidateId: null, execution: before.execution, status: before };
-        const configuration = await options.resolveConfiguration(input.conversationId, input.budget);
+        const configuration = await options.resolveConfiguration(input.conversationId, input.budget, true);
         if (!configuration) throw new ContextFault('CONFIG_INVALID', '手动压缩需要先选择当前会话模型', { preview: before.preview });
+        if (before.unavailable) {
+            const updated = await status(input);
+            if (!updated.preview.roundIds.length) return { started: false, preview: updated.preview,
+                candidateId: null, execution: updated.execution, status: updated };
+        }
         const capture = await options.port.inspect(input.conversationId);
         if (capture.execution) await options.port.bindExecution(capture.execution, configuration.config);
         const result = await options.service.compact({ conversationId: input.conversationId, mode: 'manual', config: configuration.config,
