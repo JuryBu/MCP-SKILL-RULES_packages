@@ -137,7 +137,7 @@ SUPERSWARM_DATA_ROOT = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm
    ```json
    {}
    ```
-2. **后台派发任务（`swarm_spawn`）**：省略 `model`/`mode`/`effort` 自动套用私有默认档；租期未指定时仅 `gemini_web` 的 `task` 模式默认 `1800` 秒，`gemini_web` 的 `chat` 模式与 `dot` 默认 `900` 秒（认领/续租本次显式传入的 `lease_seconds` 优先，其次是任务的 `lease_ttl_sec`，范围 30～3600 秒），另支持 `soft_deadline_minutes`；执行器开页已满时任务正常入队排队，选槽会自动避让处于待核锁槽（`unknown_needs_reconcile`）的账号；传 `notify_caller` 可在任务终态经交流核心主动唤醒当前会话，发完即可继续干其他活无需死等（注意**已受理不等于已交卷**，批量派单后请逐 `task_id` 核对受理与最终交卷状态）：
+2. **后台派发任务（`swarm_spawn`）**：省略 `model`/`mode`/`effort` 自动套用私有默认档；租期未指定时仅 `gemini_web` 的 `task` 模式默认 `1800` 秒，`gemini_web` 的 `chat` 模式与 `dot` 默认 `900` 秒（认领或续租时显式传入的 `lease_seconds` 范围为 `30～3600` 秒优先，其次是派单时设置的 `lease_ttl_sec` 范围为 `300～3600` 秒），另支持 `soft_deadline_minutes`；执行器开页已满时任务正常入队排队，选槽会自动避让处于待核锁槽（`unknown_needs_reconcile`）的账号；传 `notify_caller` 可在任务终态经交流核心主动唤醒当前会话，发完即可继续干其他活无需死等（注意**已受理不等于已交卷**，批量派单后请逐 `task_id` 核对受理与最终交卷状态）：
    ```json
    {
      "name": "research-branch-a",
