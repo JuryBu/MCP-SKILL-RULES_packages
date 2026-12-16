@@ -117,10 +117,10 @@ Exa MCP 通过 broker 暴露为 `http://127.0.0.1:14588/exa/mcp`，常用工具�
 
 ## 子智能体协作
 
-- **SuperSwarm**：凡能靠并发或后台执行提速、扩大覆盖的活，都积极用。单件简单也看整批收益；随手几秒的查改、短问答和频繁本机交互直接做。本地分工和本端双审用原生子代理，`sandbox_council` 只给意见，外部 API 见 `sandbox_agent`。
-- `dot`（默认 `GPT-6.3 Astra`，`effort=persistent`）是顶尖推理主力，优先攻复杂建模、尖端数理逻辑、高难架构与严密审校；有空位时，普通任务也可直接选 Astra。
-- `gemini_web`（默认 `4_carbon`，`mode=task`）是高并发主力，靠多路并行「力大砖飞」，批量读图文、试方案、交叉复核。网页端不能调思考档，不传 `effort`；选型时估计 Carbon 和 Neon 约为中等思考，比上述 Astra 低一档。Carbon 重细节，`4_neon` 均衡，`4_hydrogen` 适合初筛，边角须复查。
-- 默认值可配。工具可用、材料获准外发且预算允许时，主线先 `pool_status` 核模型、空位与执行器健康，再 `swarm_spawn`。留任务 ID，按需设 `notify_caller`，并行做其它事；`swarm_collect` 核进度、产物与校验值，真卡才原单 `swarm_send`，未知不重派。附件、交卷箱与只读看板 `superswarm-core panel` 见 `mcps/superswarm-mcp/README.md`。
+- **SuperSwarm**：按整批收益判断。独立实事能提速或扩大覆盖，主线逐项核外发范围、账号与预算，用 `pool_status` 查模型、执行器和空位，条件具备就 `swarm_spawn` 真派，核每单受理回执，同时推进本地工作。别止于查池、列计划或等点名；不改线上服务仍可用现有服务。
+- `dot`（默认 `GPT-6.3 Astra`，`effort=persistent`）是顶尖推理主力，优先攻复杂建模、尖端数理逻辑、高难架构与严密审校；有空位时，普通任务也可直接选 Astra。几秒小活、频繁本机交互直接做，无实事不凑单。禁外发材料留本机，可独立外发的部分照做。
+- `gemini_web`（默认 `4_carbon`，`mode=task`）靠高并发「力大砖飞」：批量读图文、试方案、交叉复核。网页端不传 `effort`；选型估计 Carbon、Neon 约中等思考，低于上述 Astra 一档。Carbon 重细节，`4_neon` 均衡，`4_hydrogen` 初筛后查漏。默认可配，实际档位和额度未核实就记未知。
+- 按需设 `notify_caller`。按原单 ID 用 `swarm_collect` 分页核齐任务、产物和校验值，核实后用进交付；真卡才原单 `swarm_send`，结果未知不重派。不顺手就带复现证据报维护，修后亲自重验。本端双审用原生子代理，`sandbox_council` 只给意见，外部 API 见 `sandbox_agent`。附件、交卷箱及看板 `superswarm-core panel` 见 `mcps/superswarm-mcp/README.md`。
 
 适合拆分的任务：代码库结构摸底、模块级风险排查、资料检索、历史对话定位、测试执行与失败原因分头定位、独立实现互不重叠的文件范围。
 
