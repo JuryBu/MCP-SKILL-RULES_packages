@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>蜂群状态 · SuperSwarm</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script defer src="/ui/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><i aria-hidden="true"></i>SuperSwarm</div>
+    <span class="tag">本机只读</span>
+    <nav id="links" hidden><a href="#capacity">空位</a><a href="#history">战绩</a><a href="#devices">账号与设备</a></nav>
+  </header>
+  <main>
+    <section id="lock">
+      <div class="seal" aria-hidden="true"></div>
+      <h1>查看蜂群状态</h1>
+      <p>在运行服务的电脑上，使用同一数据目录执行</p>
+      <code>superswarm-core panel</code>
+      <form id="login">
+        <label for="code">一次性查看码</label>
+        <div class="row"><input id="code" type="password" required maxlength="40" autocomplete="off" spellcheck="false"><button>打开面板</button></div>
+      </form>
+      <p id="message" role="status">查看码两分钟内有效。服务重启后，请重新获取。</p>
+    </section>
+    <div id="board" hidden>
+      <div class="heading">
+        <h1>蜂群状态</h1>
+        <div class="row"><span id="time"></span><button id="refresh" class="light">刷新</button></div>
+      </div>
+      <p id="problem" role="alert" hidden></p>
+      <section id="capacity" aria-label="实时空位"></section>
+      <details id="ongoing" class="note">
+        <summary id="active-count">进行中的任务</summary>
+        <div id="active"></div>
+      </details>
+      <details class="note"><summary>空位怎么算？</summary>常规空位按建议并发数计算，最多可用按并发上限计算。一次请求可以占多个名额，冷却或暂时无法接单的账号没有可用空位。排队含已预留、尚未发出的任务，云端在途含已允许发送、等待确认领取的任务。待核实的任务保留名额，不自动重发。</details>
+      <section id="history">
+        <div class="heading">
+          <h2>战绩与用量</h2>
+          <div class="row">
+            <select id="source" aria-label="按服务筛选"><option value="all">全部服务</option><option value="dot">Dot</option><option value="gemini_web">Gemini 网页版</option></select>
+            <select id="period" aria-label="按完成时间筛选"><option value="day">今天</option><option value="week">本周</option><option value="month">本月</option><option value="all">全部时间</option></select>
+          </div>
+        </div>
+        <div id="totals"></div>
+        <details class="note"><summary id="basis">统计说明</summary>按服务所在电脑的本地时间统计已结束的任务，一周从周一开始。领取后耗时含等待，按任务累加，不乘并行人数。词元估算取网关收发字节之和除以四向上取整，且不低于非空消息数；含重复传输，不含不可见推理。未记录的数值不计入合计，实际平台额度以逐单观测为准。</details>
+        <div id="result"></div>
+        <div class="heading" id="pager"><span id="count"></span><div class="row"><button id="previous" class="light">上一页</button><button id="next" class="light">下一页</button></div></div>
+      </section>
+      <section id="devices">
+        <h2>账号与设备</h2>
+        <div id="accounts"></div>
+        <h3>网页执行器</h3><div id="runners"></div>
+        <h3>服务入口</h3><div id="ingress"></div>
+      </section>
+    </div>
+  </main>
+  <footer>SuperSwarm <span>本机面板</span></footer>
+</body>
+</html>

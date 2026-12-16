@@ -14,6 +14,29 @@ pub(super) fn artifacts(task: &Value) -> (usize, Option<u64>) {
     (entries.len(), bytes)
 }
 
+fn digest(salt: &str, provider: &str, slot: &str) -> String {
+    sha(format!("superswarm-usage-v1:{salt}:{provider}:{slot}"))
+}
+
+pub(crate) fn account_aliases(
+    tx: &Tx<'_>,
+    accounts: &[Value],
+) -> Result<std::collections::HashMap<String, String>> {
+    let salt = tx.get(SALT_KEY)?;
+    let mut aliases = std::collections::HashMap::new();
+    if let Some(salt) = salt.as_ref().and_then(Value::as_str) {
+        for account in accounts {
+            if let (Some(provider), Some(slot)) = (
+                account["provider"].as_str(),
+                account["principal_id"].as_str(),
+            ) {
+                aliases.insert(digest(salt, provider, slot), sha(slot)[..8].to_owned());
+            }
+        }
+    }
+    Ok(aliases)
+}
+
 fn slot_alias(tx: &mut Tx<'_>, task: &Value, provider: &str) -> Result<Option<String>> {
     let Some(slot) = task["slot_id"].as_str().filter(|slot| !slot.is_empty()) else {
         return Ok(None);
@@ -27,9 +50,7 @@ fn slot_alias(tx: &mut Tx<'_>, task: &Value, provider: &str) -> Result<Option<St
         }
     };
     anyhow::ensure!(!salt.is_empty(), "USAGE_SALT_INVALID");
-    Ok(Some(sha(format!(
-        "superswarm-usage-v1:{salt}:{provider}:{slot}"
-    ))))
+    Ok(Some(digest(&salt, provider, slot)))
 }
 
 fn model_label(raw: &Value) -> Option<&str> {

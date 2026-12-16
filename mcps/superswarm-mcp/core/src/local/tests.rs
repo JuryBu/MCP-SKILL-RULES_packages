@@ -39,6 +39,36 @@ fn code(result: Result<Value>, expected: &str) {
     assert_eq!(error.to_string().split_whitespace().next(), Some(expected));
 }
 
+#[tokio::test]
+async fn dashboard_keeps_unresolved_work_out_of_history_until_terminal() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    dot(&app, "hidden-account", 3, 6).await?;
+    let receipt = call(&app, "swarm_spawn", &spawn_request()).await?;
+    let id = task_id(&receipt)?;
+    advance(&app, id, "unknown_needs_reconcile")?;
+    let snapshot = || super::dashboard::snapshot(&app, "all", 0, "all", false);
+    let before = snapshot()?;
+    assert_eq!(before["providers"]["dot"]["unknown_needs_reconcile"], 1);
+    assert_eq!(before["active"][0]["phase"], "unknown_needs_reconcile");
+    assert_eq!(before["active"][0]["account"], before["accounts"][0]["id"]);
+    assert_eq!(before["history"]["total"], 0);
+    advance(&app, id, "failed")?;
+    let after = snapshot()?;
+    assert_eq!(after["active"], json!([]));
+    assert_eq!(after["history"]["total"], 1);
+    assert_eq!(after["history"]["rows"][0]["requested_model"], MODEL);
+    assert!(after["history"]["rows"][0]["model"].is_null());
+    assert_eq!(after["history"]["rows"][0]["id"], before["active"][0]["id"]);
+    assert_eq!(
+        after["history"]["rows"][0]["account"],
+        before["active"][0]["account"]
+    );
+    for marker in [id, PROMPT, "hidden-account"] {
+        assert!(!before.to_string().contains(marker) && !after.to_string().contains(marker));
+    }
+    Ok(())
+}
+
 #[test]
 fn publishes_six_object_schemas() -> Result<()> {
     let schema = tools();

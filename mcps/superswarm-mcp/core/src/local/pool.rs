@@ -325,6 +325,14 @@ fn task_units(task: &Value) -> u64 {
 
 impl<'config> Pool<'config> {
     pub(super) fn load(app: &'config App, tx: &Tx<'_>) -> Result<Self> {
+        Self::load_observing(app, tx, |_| {})
+    }
+
+    pub(super) fn load_observing(
+        app: &'config App,
+        tx: &Tx<'_>,
+        mut observe: impl FnMut(&Value),
+    ) -> Result<Self> {
         let time = now();
         let accounts = tx
             .scan("acct:")?
@@ -349,6 +357,7 @@ impl<'config> Pool<'config> {
             for (key, _) in page {
                 if let Some(task) = tx.get(&format!("task:{}", &key[7..]))? {
                     pool.record(&task);
+                    observe(&task);
                 }
                 cursor = key;
             }
@@ -371,7 +380,7 @@ impl<'config> Pool<'config> {
         }
     }
 
-    fn catalog(&self, provider: &str) -> BTreeSet<String> {
+    pub(super) fn catalog(&self, provider: &str) -> BTreeSet<String> {
         let configured = model_ids(self.config, provider);
         let accounts = self
             .accounts
@@ -632,42 +641,57 @@ impl<'config> Pool<'config> {
     }
 }
 
+pub(super) fn counters(pool: &Pool<'_>) -> Value {
+    let empty = Held::default();
+    let mut providers = json!({});
+    for provider in PROVIDERS {
+        let held = pool.providers.get(provider).unwrap_or(&empty);
+        let mut soft = 0u64;
+        let mut hard = 0u64;
+        let mut cooldown_until = None::<u64>;
+        for account in pool
+            .accounts
+            .iter()
+            .filter(|account| account["provider"] == provider)
+        {
+            let slot = pool.account_view(account);
+            soft = soft.saturating_add(slot["soft_free"].as_u64().unwrap_or_default());
+            hard = hard.saturating_add(slot["hard_free"].as_u64().unwrap_or_default());
+            if let Some(until) = slot["cooldown_until"]
+                .as_u64()
+                .filter(|until| *until > pool.time && can_work(account))
+            {
+                cooldown_until = Some(cooldown_until.map_or(until, |current| current.min(until)));
+            }
+        }
+        providers[provider] = json!({
+            "soft_free": soft, "hard_free": hard, "held_units": held.units, "held_tasks": held.tasks,
+            "queued": held.queued.saturating_add(held.reserved),
+            "waiting_queue": held.queued, "lease_reserved": held.reserved, "cloud_in_flight": held.cloud,
+            "unknown_needs_reconcile": held.unknown,
+            "earliest_cooldown_until": cooldown_until,
+            "browser_active_pages": if provider == "gemini_web" {
+                pool.runners.iter().filter(|runner| runner.online).map(Runner::active_pages)
+                    .fold(0u64, u64::saturating_add)
+            } else { 0 },
+        });
+    }
+    providers
+}
+
 pub(super) fn status(app: &App, include_usage: bool, include_slots: bool) -> Result<Value> {
     app.read(|tx| {
         let pool = Pool::load(app, tx)?;
-        let empty = Held::default();
-        let mut response = json!({"ok": true, "providers": {}, "runners": [], "ingress": pool.health_view(),
+        let mut response = json!({"ok": true, "providers": counters(&pool), "runners": [], "ingress": pool.health_view(),
             "ingress_usable": pool.ingress_usable()
         });
         for provider in PROVIDERS {
-            let held = pool.providers.get(provider).unwrap_or(&empty);
-            let mut soft = 0u64;
-            let mut hard = 0u64;
-            let mut cooldown_until = None::<u64>;
-            for account in pool.accounts.iter().filter(|account| account["provider"] == provider) {
-                let slot = pool.account_view(account);
-                soft = soft.saturating_add(slot["soft_free"].as_u64().unwrap_or_default());
-                hard = hard.saturating_add(slot["hard_free"].as_u64().unwrap_or_default());
-                if let Some(until) = slot["cooldown_until"].as_u64().filter(|until| *until > pool.time && can_work(account)) {
-                    cooldown_until = Some(cooldown_until.map_or(until, |current| current.min(until)));
-                }
-            }
             let models = pool.catalog(provider);
-            response["providers"][provider] = json!({
-                "soft_free": soft, "hard_free": hard, "held_units": held.units, "held_tasks": held.tasks,
-                "queued": held.queued.saturating_add(held.reserved),
-                "waiting_queue": held.queued, "lease_reserved": held.reserved, "cloud_in_flight": held.cloud,
-                "unknown_needs_reconcile": held.unknown,
-                "earliest_cooldown_until": cooldown_until,
-                "browser_active_pages": if provider == "gemini_web" {
-                    pool.runners.iter().filter(|runner| runner.online).map(Runner::active_pages)
-                        .fold(0u64, u64::saturating_add)
-                } else { 0 },
-                "models": models.iter().take(12).map(|model| excerpt(model, 64, false)).collect::<Vec<_>>(),
-                "model_count": models.len(),
-                "modes": if provider == "gemini_web" { &GEMINI_MODES[..] } else { &[] },
-                "efforts": if provider == "dot" { &DOT_EFFORTS[..] } else { &[] }
-            });
+            let stats = &mut response["providers"][provider];
+            stats["models"] = json!(models.iter().take(12).map(|model| excerpt(model, 64, false)).collect::<Vec<_>>());
+            stats["model_count"] = json!(models.len());
+            stats["modes"] = json!(if provider == "gemini_web" { &GEMINI_MODES[..] } else { &[] });
+            stats["efforts"] = json!(if provider == "dot" { &DOT_EFFORTS[..] } else { &[] });
         }
         if include_usage {
             response["usage"] = super::collect::usage_totals(tx)?;

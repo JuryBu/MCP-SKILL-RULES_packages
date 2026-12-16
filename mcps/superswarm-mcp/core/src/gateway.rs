@@ -28,6 +28,7 @@ use tokio::{
 };
 
 mod diagnostics;
+mod panel;
 
 const LOCAL_MAX: usize = 4 * 1024 * 1024;
 const PUBLIC_MAX: usize = 512 * 1024;
@@ -435,7 +436,8 @@ async fn serve(app: App) -> Result<()> {
     saved.write_all(serde_json::to_vec(&endpoint)?.as_slice())?;
     saved.as_file().sync_all()?;
     publish_control(saved, &marker).await?;
-    let private = private(app.clone(), key);
+    let panel = panel::router(app.clone(), address.port(), &key);
+    let private = private(app.clone(), key).merge(panel);
     let public = public(app.clone());
     tokio::spawn(maintenance(app.clone()));
     tokio::spawn(deliveries(app.clone(), false));
@@ -546,14 +548,23 @@ pub fn entry() -> Result<()> {
     let cmd = args.first().map(String::as_str).unwrap_or("stdio");
     if matches!(cmd, "help" | "--help" | "-h") {
         println!(
-            "superswarm-core serve | stdio | run-in-job -- <程序> [参数] | secret-export | secret-import | archive-task <任务号> | restore-task <任务号>"
+            "superswarm-core serve | stdio | panel | run-in-job -- <程序> [参数] | secret-export | secret-import | archive-task <任务号> | restore-task <任务号>"
         );
         return Ok(());
     }
     if cmd == "run-in-job" {
         std::process::exit(platform::cli(Path::new(""), &args)?);
     }
+    if cmd == "panel" && args.len() != 1 {
+        println!(
+            "用法：superswarm-core panel\n请在服务使用的同一数据目录运行，查看本机面板地址和两分钟内有效的一次性查看码。"
+        );
+        return Ok(());
+    }
     let root = data_root()?;
+    if cmd == "panel" {
+        return panel::ticket(&root);
+    }
     if matches!(cmd, "archive-task" | "restore-task") {
         ensure!(
             args.len() == 2 && root.join("state/ledger.redb").is_file(),

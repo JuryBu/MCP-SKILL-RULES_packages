@@ -1,4 +1,5 @@
 mod collect;
+pub(crate) mod dashboard;
 mod manage;
 mod pool;
 mod schema;

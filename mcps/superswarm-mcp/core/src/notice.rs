@@ -8,6 +8,7 @@ mod journal;
 mod reply;
 mod transport;
 mod usage;
+pub(crate) use usage::account_aliases;
 
 #[cfg(test)]
 mod tests;
