@@ -1,6 +1,6 @@
 # SuperSwarm MCP
 
-> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）、Stage 2（双机同源核心 + 训练机 Gemini 多号自动早关页高并发执行器 + 本机只读状态看板）及高并发稳定化升级（多 `dot` 账号横向扩容、14588 有界并发长查、`compact` 紧凑速览、早关页防误杀与全线侧栏免疫、跨公网自愈守护）均已真机全链路通关**
+> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）、Stage 2（双机同源核心 + 训练机 Gemini 多号自动早关页高并发执行器 + 本机只读状态看板）及 V2/V2.1 高并发稳定化与实战体验升级（多 `dot` 账号横向扩容、14588 有界并发长查、写盘有效保活与有限保底续租、外部工作区省略基线建新、13 列清晰 `compact` / 无参活跃列表 / 局部容错、`pool_manage` 原子批改、Gemini `task` 页内子代理建议放权、早关页防误杀与跨公网自愈守护）均已真机全链路通关**
 
 **SuperSwarm MCP** 是一套独立可选装、高速低内存的 Model Context Protocol (MCP) 调度服务与一体化远程任务网关，让本机各端 AI 代理（Antigravity、Codex、Claude Code、Windsurf/Devin、DeepSeek Harness 等）能够通过纯官方合规机制，按需并行调度多个 **OpenAI ChatGPT/Codex `dot`** 账号与多个 **Google Gemini 网页端** 账号。
 
@@ -49,7 +49,7 @@ mcps/superswarm-mcp/
 | 平台类型 | 调度与唤醒方式 | 模型与档位能力 | 并发与额度管理 |
 |---|---|---|---|
 | **GPT / `dot`** | 纯官方 MCP 2.0 Events（`task.available` 门铃）+ 远程 MCP 工具，无需开浏览器；支持单号或多账号按独立主体与专属队列横向扩容 | **模型 + 思考档位**（如 `GPT-6.3 Astra`、`SOL` 配 `low / medium / high / max / persistent / ultra`，支持私有 `[dot_defaults]` 默认档，并分别记录请求值与实核值；未实核时保持未知） | 单账号硬上限（如 6 路云端子代理）+ 舒适软上限（默认 3 路）+ 单号冷却管理；新增账号建议先单号闭环验收后再放开容量 |
-| **Gemini 网页端** | 隔离浏览器执行器（专用副机为主 + 开发机按需后备自动排空）每次新开独立对话、选模式与模型、发简短领单口令；大文件与交卷走统一远程 MCP | **仅模式（`对话` / `任务`）+ 纯模型**（如 `4 Hydrogen`、`4 Neon`、`4 Carbon`；网页端**无独立思考档位**；`[gemini_defaults]` 默认 `4_carbon` + `task` 模式；执行器选模后经 DOM 二次实核并上报 `observed_runtime`） | 多号自动均衡横向铺开；开启顶层 `early_close_verified = true` 后任务认领即秒关标签页释放 Chrome 内存，支持 `pool_manage(action="set_slot_caps")` 将单号软/硬上限按需调至最高 15（单号已实测同时 13 已领 + 1 已发 = 14 路云端在飞、浏览器活跃页 `<=1`）；页满自动入队排队，不假拒单 |
+| **Gemini 网页端** | 隔离浏览器执行器（专用副机为主 + 开发机按需后备自动排空）每次新开独立对话、选模式与模型、发简短领单口令；大文件与交卷走统一远程 MCP | **仅模式（`对话` / `任务`）+ 纯模型**（如 `4 Hydrogen`、`4 Neon`、`4 Carbon`；网页端**无独立思考档位**；`[gemini_defaults]` 默认 `4_carbon` + `task` 模式；执行器选模后经 DOM 二次实核并上报 `observed_runtime`）；`task` 模式支持省略自动（上限 10）或显式传 `subagent_count=1..10` 建议页内云端子代理数（**建议上限与云端实际开启人数分开记录**，未独立实核不冒充实开；`chat` 模式与 `>10` 拒单） | 多号自动均衡横向铺开；无论 `task` 对话内建议子代理数为多少，**单个 Gemini 对话在号池中始终仅占 1 席**；开启顶层 `early_close_verified = true` 后任务认领即秒关标签页释放 Chrome 内存，支持 `pool_manage(action="set_slot_caps")` 单号或批量将软/硬上限按需调至最高 15（单号已实测同时 13 已领 + 1 已发 = 14 路云端在飞、浏览器活跃页 `<=1`）；页满自动入队排队，不假拒单 |
 
 ---
 
@@ -137,7 +137,7 @@ SUPERSWARM_DATA_ROOT = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm
    ```json
    {}
    ```
-2. **后台派发任务（`swarm_spawn`）**：省略 `model`/`mode`/`effort` 自动套用私有默认档；租期未指定时仅 `gemini_web` 的 `task` 模式默认 `1800` 秒，`gemini_web` 的 `chat` 模式与 `dot` 默认 `900` 秒（认领或续租时显式传入的 `lease_seconds` 范围为 `30～3600` 秒优先，其次是派单时设置的 `lease_ttl_sec` 范围为 `300～3600` 秒），另支持 `soft_deadline_minutes`；执行器开页已满时任务正常入队排队，选槽会自动避让处于待核锁槽（`unknown_needs_reconcile`）的账号；传 `notify_caller` 可在任务终态经交流核心主动唤醒当前会话，发完即可继续干其他活无需死等（注意**已受理不等于已交卷**，批量派单后请逐 `task_id` 核对受理与最终交卷状态）：
+2. **后台派发任务（`swarm_spawn`）**：省略 `model`/`mode`/`effort` 自动套用私有默认档；租期未指定时仅 `gemini_web` 的 `task` 模式默认 `1800` 秒，`gemini_web` 的 `chat` 模式与 `dot` 默认 `900` 秒（认领或续租时显式传入的 `lease_seconds` 范围为 `30～3600` 秒优先，其次是派单时设置的 `lease_ttl_sec` 范围为 `300～3600` 秒），另支持 `soft_deadline_minutes`；**持续写盘保活与外部建新**：运行中向工作区写入新增有效字节或首次封存产物时会自动刷新活跃时间戳并按同代有限保底额度防误过期（同块重放/只读不消耗保底续租，换代不串块），挂载外部 `workspace(rw)` 新建尚不存在的文件时可直接省略 `expected_base_sha256`（或传 `null`，覆盖已有文件仍须显式传旧哈希）；**Gemini `task` 页内建议并行**：`gemini_web` 的 `task` 模式省略 `subagent_count` 默认允许云端按需自开（上限 10），显式传 `subagent_count=1..10` 作为建议上限，**在号池中始终仅占 1 席**（建议上限与云端实际开启人数分开记录，模型自报归 `worker_report`，网页端独立实核仍仅覆盖 `model`/`mode`，不可将建议上限等同于实开人数；`chat` 模式与 `>10` 拒单）；执行器开页已满时任务正常入队排队，选槽会自动避让处于待核锁槽（`unknown_needs_reconcile`）的账号；传 `notify_caller` 可在任务终态经交流核心主动唤醒当前会话，发完即可继续干其他活无需死等（注意**已受理不等于已交卷**，批量派单后请逐 `task_id` 核对受理与最终交卷状态）：
    ```json
    {
      "name": "research-branch-a",
@@ -155,10 +155,10 @@ SUPERSWARM_DATA_ROOT = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm
    }
    ```
 3. **查收结果与校验 `outbox/` 成品（`swarm_collect`）**：
-   - 支持 `view="compact"|"summary"|"tail"|"full"`、`verify_checksums=true`、`cursor` 与 `artifact_cursor` 分页；
-   - **`compact` 模式**：仅列 12 列紧凑概况（含任务号、名称、平台、状态、内部阶段、进度百分比、修订号、产物数、距上次活动秒数 `idle_sec`、租约余量 `lease_remaining_sec`、进度预览与错误码），**不含实际模型、总耗时或完整正文**；默认不做校验，显式传 `verify_checksums=true` 可核验本页文件；
-   - **完整验收、实核模型与翻页**：查看实际模型与来源请使用 `summary` / `tail` / `full` 的 `verified_runtime` 与 `verification_source`；批量查多单时务必检查 `next_cursor` 并传入 `cursor` 逐页取全所有任务；单任务产物较多时按 `next_artifact_cursor` 传入 `artifact_cursor` 逐页取全附件清单；收到终态通知后按 `manifest[].rel_path` 到本机 `$SUPERSWARM_DATA_ROOT/workspaces/<task_id>/outbox/` 读取已验哈希的成品；
-   - **模型实核与查询并发口径**：未取得实测证据的模型/档位保持未知，绝不以请求参数补填，亦不回填历史旧记录；共享 HTTP Broker 通道已支持最多 8 路有界并发长查询（总输入上限 4 MiB，写操作保持串行），日常查状态仍建议优先使用 `wait_seconds=0` 配合 `notify_caller` 终态推送。
+   - 支持 `view="compact"|"summary"|"tail"|"full"`、`verify_checksums=true`、`cursor` 与 `artifact_cursor` 分页，以及**无参 `{}` / `status_filter="active"|"recent"` 找回活跃或近期任务**（复用 13 列概况返回真实可取件的 `task_id`、名称、进度预览与匿名槽位 `slot_alias`）；
+   - **`compact` 模式**：默认输出 13 列清晰概况（含任务号、名称、平台、状态、内部阶段、进度百分比、修订号、产物数、距上次活动秒数 `idle_sec`、租约余量 `lease_remaining_sec`、清晰可读的进度预览、错误码与稳定匿名槽位 `slot_alias`，并附 `gemini_parallelism` 建议信息），**不含实际模型、总耗时或完整正文**；默认不做校验，显式传 `verify_checksums=true` 可核验当前返回页文件；
+   - **批量局部容错与完整验收**：批量传入多个 `task_ids` 时，如个别任务号不存在，会照常返回其余健康单并将缺失下标列于 `not_found_indices`（不再整批报错）；默认 `summary` 精简冗长计量说明以优先容纳较完整摘要与多件产物清单（`full` 仍保留完整说明）；查看实际模型、实际自报子代理数与来源请以 `summary` / `tail` / `full` 的 `verified_runtime` 与 `verification_field_sources` 为准（建议上限不等于实开人数）；若外部临时挂载目录已被清理导致整单校验报 `WORKSPACE_NOT_FOUND`，可先用 `verify_checksums=false` 读取清单与保留在 `$SUPERSWARM_DATA_ROOT/workspaces/<task_id>/outbox/` 的交卷箱成品，**不得将跳过外部目录校验称作全部文件复校成功**；
+   - **翻页与并发口径**：批量查多单时务必检查 `next_cursor` 并传入 `cursor` 逐页取全所有任务；单任务产物较多时按 `next_artifact_cursor` 传入 `artifact_cursor` 逐页取全附件清单；未取得实测证据的模型/档位/人数保持未知，绝不以请求参数补填；共享 HTTP Broker 通道支持最多 8 路有界并发长查询（总输入上限 4 MiB，写操作保持串行），日常查状态仍建议优先使用 `wait_seconds=0` 配合 `notify_caller` 终态推送。
    ```json
    {
      "task_ids": ["task_xxx"],
@@ -175,7 +175,7 @@ SUPERSWARM_DATA_ROOT = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm
      "idempotency_key": "followup-001"
    }
    ```
-5. **取消或释放异常占坑任务（`swarm_release`）**：释放排空队列或确认未发出的 `unknown_needs_reconcile` 单据（`force_reconcile: true`），支持 `suppress_notification`（主动取消默认静默不打扰调用方，需留痕通知时可显式传 `false`）；管理号池软/硬上限使用 `pool_manage(action="set_slot_caps", ...)`。
+5. **取消释放与批量号池管理（`swarm_release` / `pool_manage`）**：释放排空队列或确认未发出的 `unknown_needs_reconcile` 单据（`force_reconcile: true`），支持 `suppress_notification`（主动取消默认静默不打扰调用方，需留痕通知时可显式传 `false`）；调整号池软/硬上限使用 `pool_manage(action="set_slot_caps", ...)`，支持单号 `principal_id`（兼容 `slot_id`）或 `principal_ids`（兼容 `slots`）单事务原子批量改限，缺参或越界直接返回明确字段与范围提示。
 
 ---
 
