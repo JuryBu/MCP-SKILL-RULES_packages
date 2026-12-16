@@ -428,6 +428,26 @@ export function loadConfig(overrides = {}) {
       (process.env.SUPERSWARM_PREFER_IPV4 !== '0'),
   );
 
+  const autoApproveSandboxRunCommand = parseBooleanStrict(
+    overrides.autoApproveSandboxRunCommand ??
+      process.env.SUPERSWARM_AUTO_APPROVE_SANDBOX_RUN_COMMAND ??
+      runnerSection.auto_approve_sandbox_run_command,
+    DEFAULTS.AUTO_APPROVE_SANDBOX_RUN_COMMAND,
+  );
+
+  const maxAutoApprovalsPerTask = (() => {
+    const raw = Number(
+      overrides.maxAutoApprovalsPerTask ??
+        process.env.SUPERSWARM_MAX_AUTO_APPROVALS_PER_TASK ??
+        runnerSection.max_auto_approvals_per_task ??
+        DEFAULTS.MAX_AUTO_APPROVALS_PER_TASK,
+    );
+    if (!Number.isInteger(raw) || raw < 0 || raw > 64) {
+      throw new Error(`maxAutoApprovalsPerTask 配置非法（须为 0..64 整数）：${raw}`);
+    }
+    return raw;
+  })();
+
   const paths = Object.freeze({
     dataRoot,
     configPath,
@@ -466,6 +486,8 @@ export function loadConfig(overrides = {}) {
       }
       return raw;
     })(),
+    autoApproveSandboxRunCommand,
+    maxAutoApprovalsPerTask,
     heartbeatIntervalSec: Number(overrides.heartbeatIntervalSec ?? runnerSection.heartbeat_interval_sec ?? DEFAULTS.HEARTBEAT_INTERVAL_SEC),
     pullLeaseTimeoutMs: Number(overrides.pullLeaseTimeoutMs ?? runnerSection.pull_lease_timeout_ms ?? DEFAULTS.PULL_LEASE_TIMEOUT_MS),
     httpRequestTimeoutMs: Number(overrides.httpRequestTimeoutMs ?? runnerSection.http_request_timeout_ms ?? DEFAULTS.HTTP_REQUEST_TIMEOUT_MS),
@@ -475,6 +497,16 @@ export function loadConfig(overrides = {}) {
     geminiUsageUrl: String(overrides.geminiUsageUrl ?? runnerSection.gemini_usage_url ?? DEFAULTS.GEMINI_USAGE_URL),
     paths,
   });
+}
+
+function parseBooleanStrict(raw, fallback = false) {
+  if (raw === undefined || raw === null || raw === '') return Boolean(fallback);
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'number') return raw === 1;
+  const s = String(raw).trim().toLowerCase();
+  if (s === 'true' || s === '1' || s === 'yes') return true;
+  if (s === 'false' || s === '0' || s === 'no') return false;
+  return Boolean(fallback);
 }
 
 function parseSlotsEnv(raw) {

@@ -181,6 +181,9 @@ export class RunnerLedger {
         slot_fence_gen: entry.slot_fence_gen ?? null,
         status: String(entry.status || PROGRESS_PHASES.DISPATCHING),
         chat_url: normalizeChatUrl(entry.chat_url),
+        auto_approval_count: Number.isInteger(Number(entry.auto_approval_count)) && Number(entry.auto_approval_count) >= 0
+          ? Number(entry.auto_approval_count)
+          : 0,
         messages,
         updated_at: typeof entry.updated_at === 'string' ? entry.updated_at : nowIso(),
       };
@@ -307,6 +310,45 @@ export class RunnerLedger {
     const tid = normalizeTaskId(taskId);
     const entry = this.data.entries[tid];
     return entry ? (entry.chat_url ?? null) : null;
+  }
+
+  /**
+   * 读取指定任务已执行的沙箱「运行命令」自动放行累计次数（仅存本机账本防重启绕过上限）。
+   */
+  getAutoApprovalCount(taskId) {
+    const tid = normalizeTaskId(taskId);
+    const entry = this.data.entries[tid];
+    if (!entry) return 0;
+    const n = Number(entry.auto_approval_count ?? 0);
+    return Number.isInteger(n) && n >= 0 ? n : 0;
+  }
+
+  /**
+   * 原子递增指定任务的沙箱「运行命令」自动放行次数。
+   */
+  incrementAutoApprovalCount(taskId) {
+    const tid = normalizeTaskId(taskId);
+    const now = nowIso();
+    let entry = this.data.entries[tid];
+    if (!entry) {
+      entry = {
+        task_id: tid,
+        lease_generation: 0,
+        slot_id: null,
+        slot_fence_gen: null,
+        status: PROGRESS_PHASES.DISPATCHING,
+        chat_url: null,
+        auto_approval_count: 1,
+        messages: {},
+        updated_at: now,
+      };
+      this.data.entries[tid] = entry;
+    } else {
+      entry.auto_approval_count = this.getAutoApprovalCount(tid) + 1;
+      entry.updated_at = now;
+    }
+    this.save();
+    return entry.auto_approval_count;
   }
 
   setChatUrl(taskId, chatUrl) {

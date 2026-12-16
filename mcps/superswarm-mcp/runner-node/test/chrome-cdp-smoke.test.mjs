@@ -17,11 +17,15 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { detectChromeExecutable, loadConfig } from '../src/config.mjs';
-import { ACTION_KINDS } from '../src/constants.mjs';
+import { ACTION_KINDS, APPROVAL_KINDS, APPROVAL_OUTCOMES } from '../src/constants.mjs';
 import { EventLogger } from '../src/storage/event-logger.mjs';
 import { JobLauncher } from '../src/system/job-launcher.mjs';
 import { ChromePool } from '../src/browser/chrome-pool.mjs';
-import { GeminiDriver, PageGeneratingBusyError } from '../src/browser/gemini-driver.mjs';
+import {
+  FollowUpApprovalInterceptError,
+  GeminiDriver,
+  PageGeneratingBusyError,
+} from '../src/browser/gemini-driver.mjs';
 
 function buildMockGeminiHtml() {
   return `<!doctype html>
@@ -250,6 +254,132 @@ function buildIdleWithHiddenStopHtml() {
 </html>`;
 }
 
+function buildSandboxApprovalDualCardHtml() {
+  const sandboxCwd = ['', 'home', 'spark', 'work'].join('/');
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Sandbox Approval Smoke</title></head>
+<body>
+  <user-query>请运行沙箱清理与编译脚本</user-query>
+  <!-- 第 0 张：历史已处理卡（按钮全部 disabled，严禁 .first() 误命中） -->
+  <remy-confirmation-card-v2 class="collapsible draft-approval">
+    <gem-banner class="remy-confirmation-card-v2">
+      <section class="gem-banner-container">
+        <div data-test-id="gem-banner-title-slot"><div class="v2-header"><h3 class="header-text">运行命令</h3></div></div>
+        <div data-test-id="gem-banner-description-slot">
+          <div class="v2-body-content">
+            <div class="body-row">This action has been flagged as potentially unsafe.</div>
+            <div class="collapsed-details">Cwd: ${sandboxCwd}\nrm -rf /tmp/old_build</div>
+            <div class="disclaimer-text">请审核你认为可能敏感的操作和信息。了解相关风险</div>
+            <div class="button-row"><div class="button-group">
+              <gem-button class="secondary-button gem-button-disabled"><button class="mat-mdc-button-disabled" disabled="true">不允许</button></gem-button>
+              <gem-button class="primary-button gem-button-disabled"><button class="mat-mdc-button-disabled" disabled="true">允许</button></gem-button>
+            </div></div>
+          </div>
+        </div>
+      </section>
+    </gem-banner>
+  </remy-confirmation-card-v2>
+  <!-- 第 1 张：当前活跃阻塞卡 -->
+  <remy-confirmation-card-v2 class="collapsible draft-approval" id="activeSandboxCard">
+    <gem-banner class="remy-confirmation-card-v2">
+      <section class="gem-banner-container">
+        <div data-test-id="gem-banner-title-slot"><div class="v2-header"><h3 class="header-text">运行命令</h3></div></div>
+        <div data-test-id="gem-banner-description-slot">
+          <div class="v2-body-content">
+            <div class="body-row">This action has been flagged as potentially unsafe.</div>
+            <div class="collapsed-details">Cwd: ${sandboxCwd}\nexport LD_LIBRARY_PATH=/tmp/lib &amp;&amp; rm -rf /tmp/cache</div>
+            <div class="disclaimer-text">请审核你认为可能敏感的操作和信息。了解相关风险</div>
+            <div class="button-row"><div class="button-group">
+              <gem-button class="secondary-button"><button id="denyBtn">不允许</button></gem-button>
+              <gem-button class="primary-button"><button id="allowBtn" onclick="approveNow()">允许</button></gem-button>
+            </div></div>
+          </div>
+        </div>
+      </section>
+    </gem-banner>
+  </remy-confirmation-card-v2>
+  <input-container>
+    <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+    <button aria-label="发送" id="sendBtn">发送</button>
+  </input-container>
+  <script>
+    function approveNow() {
+      const a = document.getElementById('allowBtn');
+      const d = document.getElementById('denyBtn');
+      setTimeout(() => {
+        a.disabled = true;
+        a.classList.add('mat-mdc-button-disabled');
+        a.parentElement.classList.add('gem-button-disabled');
+        d.disabled = true;
+      }, 150);
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function buildNonSandboxApprovalHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Non-Sandbox Approval Smoke</title></head>
+<body>
+  <user-query>敏感第三方授权测试</user-query>
+  <remy-confirmation-card-v2 class="collapsible draft-approval">
+    <gem-banner class="remy-confirmation-card-v2">
+      <section class="gem-banner-container">
+        <div data-test-id="gem-banner-title-slot"><div class="v2-header"><h3 class="header-text">Gmail</h3></div></div>
+        <div data-test-id="gem-banner-description-slot">
+          <div class="v2-body-content">
+            <div class="body-row">要允许 Gemini 使用 Gmail 发送邮件吗？</div>
+            <div class="collapsed-details">Google 账号 OAuth 外部邮件发送</div>
+            <div class="button-row"><div class="button-group">
+              <gem-button class="secondary-button"><button>不允许</button></gem-button>
+              <gem-button class="primary-button"><button onclick="this.disabled=true">允许</button></gem-button>
+            </div></div>
+          </div>
+        </div>
+      </section>
+    </gem-banner>
+  </remy-confirmation-card-v2>
+  <input-container>
+    <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+  </input-container>
+</body>
+</html>`;
+}
+
+function buildHistoryDisabledOnlyApprovalHtml() {
+  const sandboxCwd = ['', 'home', 'spark', 'work'].join('/');
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini History Disabled Only Smoke</title></head>
+<body>
+  <user-query>已点过的历史沙箱卡</user-query>
+  <remy-confirmation-card-v2 class="collapsible draft-approval">
+    <gem-banner class="remy-confirmation-card-v2">
+      <section class="gem-banner-container">
+        <div data-test-id="gem-banner-title-slot"><div class="v2-header"><h3 class="header-text">运行命令</h3></div></div>
+        <div data-test-id="gem-banner-description-slot">
+          <div class="v2-body-content">
+            <div class="body-row">This action has been flagged as potentially unsafe.</div>
+            <div class="collapsed-details">Cwd: ${sandboxCwd}\nrm -rf /tmp/done</div>
+            <div class="button-row"><div class="button-group">
+              <gem-button class="secondary-button gem-button-disabled"><button class="mat-mdc-button-disabled" disabled="true">不允许</button></gem-button>
+              <gem-button class="primary-button gem-button-disabled"><button class="mat-mdc-button-disabled" disabled="true">允许</button></gem-button>
+            </div></div>
+          </div>
+        </div>
+      </section>
+    </gem-banner>
+  </remy-confirmation-card-v2>
+  <input-container>
+    <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+  </input-container>
+</body>
+</html>`;
+}
+
 test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔离、关单页不误杀他页、异常无僵尸 Tab 与退出零残留', async (t) => {
   const chromeExe = detectChromeExecutable();
   if (!fs.existsSync(chromeExe)) {
@@ -278,6 +408,18 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     }
     if (req.url && req.url.startsWith('/app/thread_idle_with_hidden_stop')) {
       res.end(buildIdleWithHiddenStopHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_sandbox_approval')) {
+      res.end(buildSandboxApprovalDualCardHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_non_sandbox_approval')) {
+      res.end(buildNonSandboxApprovalHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_history_disabled_only')) {
+      res.end(buildHistoryDisabledOnlyApprovalHtml());
       return;
     }
     res.end(buildMockGeminiHtml());
@@ -484,6 +626,90 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     assert.equal(idleFuObserved, null, 'follow_up 不得伪造 observedRuntime');
     assert.equal(idleFuRes.observedRuntime, null);
     assert.equal(await driver.releasePage('task_smoke_idle_hidden_stop'), true);
+    assert.equal((await listPageTargets()).length, 1);
+
+    // 8. 真实 Chrome DOM 实证 V2.1.2 沙箱「运行命令」确认卡巡检与 follow_up 进门拦截（正反例全覆）：
+    //    8A) 开关关闭（allowAutoApprove=false）扫双卡页 -> 绝不点击，报 waiting_approval(sandbox_run_command)，Tab 归 1；
+    const probeOff = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_approval_off',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_sandbox_approval`,
+      allowAutoApprove: false,
+      settleWaitMs: 600,
+      verifyWaitMs: 800,
+    });
+    assert.equal(probeOff.probed, true);
+    assert.equal(probeOff.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(probeOff.approvalKind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND);
+    assert.equal(probeOff.clicked, false);
+    assert.equal((await listPageTargets()).length, 1);
+
+    //    8B) 开关开启（allowAutoApprove=true）扫非沙箱 Gmail/OAuth 卡 -> 严拒点击，报 waiting_approval(other_confirmation)；
+    const probeNonSandbox = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_approval_non_sandbox',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_non_sandbox_approval`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 800,
+    });
+    assert.equal(probeNonSandbox.probed, true);
+    assert.equal(probeNonSandbox.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(probeNonSandbox.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+    assert.equal(probeNonSandbox.clicked, false);
+    assert.equal((await listPageTargets()).length, 1);
+
+    //    8C) 仅含历史已禁用沙箱卡 -> 绝不误报 waiting_approval，返回 clear(null)；
+    const probeHistoryOnly = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_approval_history_only',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_history_disabled_only`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 800,
+    });
+    assert.equal(probeHistoryOnly.probed, true);
+    assert.equal(probeHistoryOnly.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(probeHistoryOnly.approvalKind, null);
+    assert.equal((await listPageTargets()).length, 1);
+
+    //    8D) 开关开启扫双卡页（第 0 张历史禁用 + 第 1 张活跃沙箱运行命令）-> 精准点第 1 张「允许」并 1.8s 内复核变 disabled -> auto_approved；
+    const probeAutoOk = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_approval_auto_ok',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_sandbox_approval`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 1500,
+    });
+    assert.equal(probeAutoOk.probed, true);
+    assert.equal(probeAutoOk.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(probeAutoOk.approvalKind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND);
+    assert.equal(probeAutoOk.clicked, true);
+    assert.equal(probeAutoOk.verifiedBy, 'button_disabled');
+    assert.equal((await listPageTargets()).length, 1);
+
+    //    8E) 真实 Chrome follow_up 进门前拦截：命中活跃沙箱卡并自动放行，0 次调 beforeClickSend，秒关探查 Tab 归 1。
+    let approvalFuBeginCalls = 0;
+    await assert.rejects(
+      () => driver.executeDispatch({
+        slotId: 'smoke-1',
+        taskId: 'task_smoke_approval_fu',
+        leaseGeneration: 1,
+        messageSeq: 1,
+        actionKind: ACTION_KINDS.FOLLOW_UP,
+        chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_sandbox_approval`,
+        prompt: '不应白发的续聊',
+        allowAutoApprove: true,
+        beforeClickSend: async () => {
+          approvalFuBeginCalls += 1;
+          return { permitGranted: true };
+        },
+      }),
+      (err) => err instanceof FollowUpApprovalInterceptError && err.outcome === APPROVAL_OUTCOMES.AUTO_APPROVED && err.pageCloseConfirmed === true,
+    );
+    assert.equal(approvalFuBeginCalls, 0, 'follow_up 进门命中审批卡时绝不可调用 beforeClickSend');
+    assert.equal(driver.hasActivePage('task_smoke_approval_fu'), false);
     assert.equal((await listPageTargets()).length, 1);
   } finally {
     await driver.closeAllPages().catch(() => {});

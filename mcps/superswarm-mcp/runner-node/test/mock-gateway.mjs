@@ -43,12 +43,14 @@ export class MockGatewayServer {
     this.attachments = new Map(); // `${taskId}:${fileId}` -> { buffer, sha256, corruptOnce }
     this.pendingReleases = new Map(); // runnerId -> release[]
     this.pendingSteers = new Map(); // runnerId -> steer[]
+    this.pendingApprovalProbes = new Map(); // runnerId -> probe[]
 
     // 审计与故障注入
     this.requests = [];
     this.heartbeatHistory = [];
     this.beginSendRequests = [];
     this.progressReports = [];
+    this.approvalReports = [];
     this.privacyViolations = [];
     this.failNextRequestCount = 0;
     this.dropNextBeginSendResponseOnce = false;
@@ -248,6 +250,12 @@ export class MockGatewayServer {
     this.pendingReleases.set(runnerId, list);
   }
 
+  queueApprovalProbe(runnerId, probe) {
+    const list = this.pendingApprovalProbes.get(runnerId) || [];
+    list.push(probe);
+    this.pendingApprovalProbes.set(runnerId, list);
+  }
+
   scanPrivacy(bodyObj, rawText, routePath) {
     const forbiddenKeys = new Set([
       'chat_url',
@@ -349,6 +357,9 @@ export class MockGatewayServer {
     if (routePath === '/runner/v1/reconcile_query') {
       return this.onReconcileQuery(body, res);
     }
+    if (routePath === '/runner/v1/approval_report') {
+      return this.onApprovalReport(body, runnerIdHeader, req, res);
+    }
 
     res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ ok: false, error: 'not_found' }));
@@ -424,12 +435,15 @@ export class MockGatewayServer {
     this.pendingReleases.set(body.runner_id, []);
     const steers = this.pendingSteers.get(body.runner_id) || [];
     this.pendingSteers.set(body.runner_id, []);
+    const approvalProbes = this.pendingApprovalProbes.get(body.runner_id) || [];
+    this.pendingApprovalProbes.set(body.runner_id, []);
 
     this.sendJson(res, 200, {
       ok: true,
       drain: Boolean(rec.drain),
       release_pages: releasePages,
       steer_dispatches: steers,
+      approval_probes: approvalProbes,
     });
   }
 
@@ -564,6 +578,26 @@ export class MockGatewayServer {
       }
     }
     this.sendJson(res, 200, { ok: true });
+  }
+
+  onApprovalReport(body, runnerIdHeader, req, res) {
+    const allowedKeys = new Set(['session_gen', 'task_id', 'lease_generation', 'slot_id', 'outcome', 'approval_kind']);
+    const keys = Object.keys(body || {});
+    if (keys.length !== allowedKeys.size || keys.some((k) => !allowedKeys.has(k))) {
+      return this.sendJson(res, 400, { ok: false, error: 'invalid_approval_report_keys' });
+    }
+    const approvalRef = String(req.headers['x-approval-ref'] || '').trim();
+    if (!approvalRef) {
+      return this.sendJson(res, 400, { ok: false, error: 'missing_x_approval_ref' });
+    }
+    const rec = this.runners.get(runnerIdHeader);
+    if (!rec || Number(body.session_gen) !== rec.sessionGen) {
+      return this.sendJson(res, 409, { ok: false, code: 'SESSION_RENEW_REQUIRED' });
+    }
+    const applied = this.nextApprovalReportNotAppliedOnce ? false : true;
+    this.nextApprovalReportNotAppliedOnce = false;
+    this.approvalReports.push({ runnerId: runnerIdHeader, approvalRef, applied, body, receivedAt: Date.now() });
+    this.sendJson(res, 200, { ok: true, applied });
   }
 
   onReconcileQuery(body, res) {

@@ -7,6 +7,8 @@
 import path from 'node:path';
 import {
   ADMIT_REASONS,
+  APPROVAL_KINDS,
+  APPROVAL_OUTCOMES,
   GEMINI_MODELS,
   GEMINI_MODES,
   PROTOCOL_VERSION,
@@ -18,6 +20,68 @@ const ALLOWED_ADMIT_REASONS = new Set(Object.values(ADMIT_REASONS));
 const ALLOWED_OBSERVED_MODELS = new Set(Object.values(GEMINI_MODELS));
 const ALLOWED_OBSERVED_MODES = new Set(Object.values(GEMINI_MODES));
 const ALLOWED_OBSERVED_RUNTIME_KEYS = new Set(['model', 'mode']);
+const ALLOWED_APPROVAL_REPORT_KEYS = new Set([
+  'session_gen',
+  'task_id',
+  'lease_generation',
+  'slot_id',
+  'outcome',
+  'approval_kind',
+]);
+const ALLOWED_APPROVAL_OUTCOMES = new Set(Object.values(APPROVAL_OUTCOMES));
+const ALLOWED_APPROVAL_KINDS = new Set(Object.values(APPROVAL_KINDS));
+
+/**
+ * 严格校验 POST /runner/v1/approval_report 6 键白名单契约与组合不变量（严禁任何命令原文、URL、路径或自由文本）。
+ */
+export function assertApprovalReportContract(payload, currentPath = '$') {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error(`协议契约拦截：${currentPath} 必须为纯对象`);
+  }
+  const keys = Object.keys(payload);
+  for (const key of keys) {
+    if (!ALLOWED_APPROVAL_REPORT_KEYS.has(key)) {
+      throw new Error(`协议契约拦截：approval_report 包含未授权字段 ${currentPath}.${key}`);
+    }
+  }
+  for (const requiredKey of ALLOWED_APPROVAL_REPORT_KEYS) {
+    if (!(requiredKey in payload)) {
+      throw new Error(`协议契约拦截：approval_report 缺少必填字段 ${currentPath}.${requiredKey}`);
+    }
+  }
+  if (!Number.isInteger(payload.session_gen) || payload.session_gen < 0) {
+    throw new Error(`协议契约拦截：${currentPath}.session_gen 必须为非负整数`);
+  }
+  if (typeof payload.task_id !== 'string' || !payload.task_id.trim()) {
+    throw new Error(`协议契约拦截：${currentPath}.task_id 必须为非空字符串`);
+  }
+  if (!Number.isInteger(payload.lease_generation) || payload.lease_generation < 0) {
+    throw new Error(`协议契约拦截：${currentPath}.lease_generation 必须为非负整数`);
+  }
+  if (typeof payload.slot_id !== 'string' || !payload.slot_id.trim()) {
+    throw new Error(`协议契约拦截：${currentPath}.slot_id 必须为非空字符串`);
+  }
+  if (typeof payload.outcome !== 'string' || !ALLOWED_APPROVAL_OUTCOMES.has(payload.outcome)) {
+    throw new Error(`协议契约拦截：${currentPath}.outcome 非法：${String(payload.outcome)}`);
+  }
+  if (payload.outcome === APPROVAL_OUTCOMES.CLEAR) {
+    if (payload.approval_kind !== null) {
+      throw new Error(`协议契约拦截：outcome=clear 时 approval_kind 必须为 null，收到：${String(payload.approval_kind)}`);
+    }
+  } else if (payload.outcome === APPROVAL_OUTCOMES.AUTO_APPROVED) {
+    if (payload.approval_kind !== APPROVAL_KINDS.SANDBOX_RUN_COMMAND) {
+      throw new Error(
+        `协议契约拦截：outcome=auto_approved 仅允许 approval_kind=sandbox_run_command，收到：${String(payload.approval_kind)}`,
+      );
+    }
+  } else if (payload.outcome === APPROVAL_OUTCOMES.WAITING_APPROVAL) {
+    if (typeof payload.approval_kind !== 'string' || !ALLOWED_APPROVAL_KINDS.has(payload.approval_kind)) {
+      throw new Error(
+        `协议契约拦截：outcome=waiting_approval 仅允许 sandbox_run_command|other_confirmation，收到：${String(payload.approval_kind)}`,
+      );
+    }
+  }
+}
 
 /**
  * 严格校验心跳顶层 admit_reason 枚举白名单（零自由文本）。
@@ -136,11 +200,11 @@ export class GatewayClient {
     return headers;
   }
 
-  async postJson(routePath, payload, { timeoutMs, signal, failoverOnError = true } = {}) {
+  async postJson(routePath, payload, { timeoutMs, signal, failoverOnError = true, extraHeaders = null } = {}) {
     assertOutboundPrivacy(payload);
     const res = await this.http.requestJson(routePath, {
       method: 'POST',
-      headers: this.buildAuthHeaders(),
+      headers: this.buildAuthHeaders(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
       body: payload,
       timeoutMs: timeoutMs ?? this.config.httpRequestTimeoutMs,
       signal,
@@ -344,5 +408,42 @@ export class GatewayClient {
       session_gen: sessionGen,
       items,
     });
+  }
+
+  /**
+   * 8. POST /runner/v1/approval_report（V2.1.2 审批巡检与 follow_up 进门前审批卡严格 6 键白名单上报）
+   * 严禁跨入口自动重试（failoverOnError: false），防止网络回执不明造成跨巡检重复计数；
+   * 必带私有 HTTP 请求头 X-Approval-Ref（probe:<heartbeat_seq> 或 follow_up:<op_id>）供核心精确一次消费防跨次迟报。
+   */
+  async reportApproval({
+    sessionGen,
+    taskId,
+    leaseGeneration,
+    slotId,
+    outcome,
+    approvalKind = null,
+    approvalRef,
+  }) {
+    const normalizedRef = String(approvalRef || '').trim();
+    if (!/^(?:probe:\d+|follow_up:[A-Za-z0-9._:-]{1,128})$/.test(normalizedRef)) {
+      throw new Error(`协议契约拦截：approval_report 缺少或非法 X-Approval-Ref（须为 probe:<seq> 或 follow_up:<op_id>），收到：${normalizedRef}`);
+    }
+    const payload = {
+      session_gen: Number(sessionGen),
+      task_id: String(taskId || '').trim(),
+      lease_generation: Number(leaseGeneration),
+      slot_id: String(slotId || '').trim(),
+      outcome: String(outcome || '').trim(),
+      approval_kind: approvalKind === undefined ? null : approvalKind,
+    };
+    assertApprovalReportContract(payload);
+    return this.postJson(
+      '/runner/v1/approval_report',
+      payload,
+      {
+        failoverOnError: false,
+        extraHeaders: { 'X-Approval-Ref': normalizedRef },
+      },
+    );
   }
 }

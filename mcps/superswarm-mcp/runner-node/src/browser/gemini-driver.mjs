@@ -12,6 +12,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ACTION_KINDS,
+  APPROVAL_KINDS,
+  APPROVAL_OUTCOMES,
   DEFAULTS,
   ERROR_CODES,
   GEMINI_MODELS,
@@ -61,6 +63,27 @@ export class PageGeneratingBusyError extends Error {
     this.indicator = indicator;
     this.slotId = slotId;
     this.taskId = taskId;
+  }
+}
+
+/**
+ * follow_up 进门前检测到活跃安全确认卡时抛出的受控中断错误：
+ * - 若已满足四重正向白名单且开关允许并复核点击「允许」生效，outcome='auto_approved'；
+ * - 若开关关闭、达单任务上限、点击未证实或命中非沙箱确认卡，outcome='waiting_approval'（绝不点击）。
+ * 均在 fillPrompt 与 begin_send 之前抛出并实核关闭临时探查页，严禁白发续聊或锁槽。
+ */
+export class FollowUpApprovalInterceptError extends Error {
+  constructor(message, { outcome, approvalKind, slotId = null, taskId = null, reason = null } = {}) {
+    super(message || 'follow_up 进门前检测到活跃安全确认卡，已中止本次续聊发送');
+    this.name = 'FollowUpApprovalInterceptError';
+    this.code = outcome === APPROVAL_OUTCOMES.AUTO_APPROVED
+      ? ERROR_CODES.APPROVAL_AUTO_APPROVED
+      : ERROR_CODES.WAITING_APPROVAL;
+    this.outcome = outcome;
+    this.approvalKind = approvalKind;
+    this.slotId = slotId;
+    this.taskId = taskId;
+    this.reason = reason;
   }
 }
 
@@ -613,6 +636,170 @@ export function canSafelyRetryBlockedSend({
   if (!Number.isFinite(beforeUserQueryCount) || !Number.isFinite(currentUserQueryCount)) return false;
   if (currentUserQueryCount < 0 || currentUserQueryCount !== beforeUserQueryCount) return false;
   return Number(composerTextLength) > 0;
+}
+
+const SANDBOX_APPROVAL_TITLE_PATTERN = /^(运行命令|Run command)$/i;
+const SANDBOX_UNSAFE_NOTICE_PATTERN = /This action has been flagged as potentially unsafe\.?|此操作已被标记为可能不安全|可能存在安全风险/i;
+const SANDBOX_CWD_PATTERN = /Cwd:\s*\/(?:home\/spark|working_dir)(?:\/|\b)/i;
+const SANDBOX_APPROVE_BTN_PATTERN = /^(允许|Allow)$/i;
+const SANDBOX_DENY_BTN_PATTERN = /^(不允许|Deny|Don't allow|Decline)$/i;
+const NON_SANDBOX_ALWAYS_ALLOW_BTN_PATTERN = /^(始终允许|Always allow)$/i;
+const NON_SANDBOX_EXCLUSION_PATTERNS = [
+  /\bSuperswarm\s*Mcp\b/i,
+  /\bMCP\b/i,
+  /\bOAuth\b/i,
+  /\bGmail\b/i,
+  /Google\s*(?:账号|账户|Account|Workspace|Drive|Calendar)/i,
+  /删除(?:你的|您的)?(?:账号|账户)|delete\s+(?:your\s+)?account/i,
+  /付款|支付|信用卡|billing|payment|credit\s+card/i,
+  /\bsign\s*in\b|登录.*账号|关联.*应用|connect\s+(?:your\s+)?app/i,
+  /始终允许|Always\s+allow/i,
+];
+
+/**
+ * V2.1.2 四重严格正向白名单分类器：判定单张页面确认卡片是否属于活跃的 Gemini 云端沙箱「运行命令」确认卡。
+ * 严守安全红线：
+ * 0. 必须可见、非侧边栏且存在未禁用按钮（自动过滤同页历史已处理禁用卡）；
+ * 1. 负向排斥 MCP / OAuth / Google 账号 / 邮箱 / Drive / Calendar / 付款 / 始终允许等一切非沙箱确认；
+ * 2. 卡片容器必须为 remy-confirmation-card-v2 且标题精确等于「运行命令」/「Run command」；
+ * 3. 告警正文含 potentially unsafe 提示且详情含沙箱工作目录特征（Cwd: /home/spark 或 /working_dir）；
+ * 4. 按钮行必须同时存在未禁用的严格「允许」/「Allow」主按钮与「不允许」/「Deny」拒绝按钮（严禁含「始终允许」）。
+ */
+export function classifySandboxApprovalCard(card = {}) {
+  const inSidenav = Boolean(card.inSidenav);
+  const visible = card.visible !== false;
+  const rawButtons = Array.isArray(card.buttons) ? card.buttons : [];
+  const activeButtons = rawButtons
+    .filter((b) => b && b.visible !== false && !b.disabled)
+    .map((b) => ({
+      text: String(b.text || '').replace(/\s+/g, ' ').trim(),
+      isPrimary: Boolean(b.isPrimary),
+      isSecondary: Boolean(b.isSecondary),
+    }))
+    .filter((b) => b.text.length > 0);
+
+  if (inSidenav || !visible || activeButtons.length === 0) {
+    return {
+      isActive: false,
+      approvalKind: null,
+      canAutoApprove: false,
+      approveButtonText: null,
+      reason: 'inactive_or_history_card',
+    };
+  }
+
+  const titleText = String(card.titleText || '').replace(/\s+/g, ' ').trim();
+  const bodyRowText = String(card.bodyRowText || '').replace(/\s+/g, ' ').trim();
+  const detailsText = String(card.detailsText || '');
+  const fullText = String(card.fullText || `${titleText}\n${bodyRowText}\n${detailsText}`);
+
+  // 负向排斥：命中非沙箱关键词或按钮含「始终允许」一律归类为 other_confirmation，严禁自动放行
+  if (
+    activeButtons.some((b) => NON_SANDBOX_ALWAYS_ALLOW_BTN_PATTERN.test(b.text)) ||
+    NON_SANDBOX_EXCLUSION_PATTERNS.some((pat) => pat.test(fullText) || pat.test(titleText))
+  ) {
+    return {
+      isActive: true,
+      approvalKind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+      canAutoApprove: false,
+      approveButtonText: null,
+      reason: 'excluded_non_sandbox_confirmation',
+    };
+  }
+
+  // 四重正向白名单校验
+  const isRemyCard = card.isRemyConfirmationCard === true;
+  const titleMatched = SANDBOX_APPROVAL_TITLE_PATTERN.test(titleText);
+  const unsafeNoticeMatched = SANDBOX_UNSAFE_NOTICE_PATTERN.test(bodyRowText) || SANDBOX_UNSAFE_NOTICE_PATTERN.test(fullText);
+  const sandboxCwdMatched = SANDBOX_CWD_PATTERN.test(detailsText) || SANDBOX_CWD_PATTERN.test(fullText);
+  const allowButtons = activeButtons.filter((b) => SANDBOX_APPROVE_BTN_PATTERN.test(b.text));
+  const denyButtons = activeButtons.filter((b) => SANDBOX_DENY_BTN_PATTERN.test(b.text));
+  const preferredAllowBtn = allowButtons.find((b) => b.isPrimary) || (allowButtons.length === 1 ? allowButtons[0] : null);
+
+  if (
+    isRemyCard &&
+    titleMatched &&
+    unsafeNoticeMatched &&
+    sandboxCwdMatched &&
+    preferredAllowBtn &&
+    denyButtons.length >= 1
+  ) {
+    return {
+      isActive: true,
+      approvalKind: APPROVAL_KINDS.SANDBOX_RUN_COMMAND,
+      canAutoApprove: true,
+      approveButtonText: preferredAllowBtn.text,
+      reason: 'sandbox_run_command_verified',
+    };
+  }
+
+  return {
+    isActive: true,
+    approvalKind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+    canAutoApprove: false,
+    approveButtonText: null,
+    reason: 'whitelist_not_satisfied',
+  };
+}
+
+/**
+ * 综合评估同页多张确认卡（严格跳过历史已禁用卡，绝不 .first()）：
+ * - 无任何活跃卡 -> outcome='clear', approvalKind=null；
+ * - 若存在任意非沙箱活跃卡（other_confirmation）-> 保守降级为 waiting_approval(other_confirmation)，绝不跳过盲点；
+ * - 若活跃卡全部通过四重白名单（sandbox_run_command）-> 选中最新（最后一张）活跃卡供按开关决策。
+ */
+export function evaluateApprovalCards(cards = []) {
+  const list = Array.isArray(cards) ? cards : [];
+  const activeClassified = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const raw = list[i];
+    const classified = classifySandboxApprovalCard(raw);
+    if (classified.isActive) {
+      activeClassified.push({
+        ...classified,
+        cardIndex: Number.isInteger(raw?.cardIndex) ? raw.cardIndex : i,
+      });
+    }
+  }
+
+  if (activeClassified.length === 0) {
+    return {
+      hasActiveApproval: false,
+      outcome: APPROVAL_OUTCOMES.CLEAR,
+      approvalKind: null,
+      canAutoApprove: false,
+      targetCardIndex: null,
+      approveButtonText: null,
+      activeCount: 0,
+      reason: 'no_active_approval_cards',
+    };
+  }
+
+  const nonSandbox = activeClassified.find((c) => c.approvalKind !== APPROVAL_KINDS.SANDBOX_RUN_COMMAND || !c.canAutoApprove);
+  if (nonSandbox) {
+    return {
+      hasActiveApproval: true,
+      outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
+      approvalKind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+      canAutoApprove: false,
+      targetCardIndex: nonSandbox.cardIndex,
+      approveButtonText: null,
+      activeCount: activeClassified.length,
+      reason: nonSandbox.reason,
+    };
+  }
+
+  const latest = activeClassified[activeClassified.length - 1];
+  return {
+    hasActiveApproval: true,
+    outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
+    approvalKind: APPROVAL_KINDS.SANDBOX_RUN_COMMAND,
+    canAutoApprove: true,
+    targetCardIndex: latest.cardIndex,
+    approveButtonText: latest.approveButtonText,
+    activeCount: activeClassified.length,
+    reason: latest.reason,
+  };
 }
 
 function escapeRegExp(text) {
@@ -1640,6 +1827,223 @@ class PlaywrightPageAdapter {
     };
   }
 
+  /**
+   * 采集页面上所有可见、非侧边栏的确认卡片结构（以 remy-confirmation-card-v2 为主真源，
+   * 同时兜底扫描其它可见确认弹窗以识别非沙箱审批报 waiting_approval）。
+   * 仅作纯只读 DOM 提取，绝不点击任何按钮。
+   */
+  async inspectApprovalCards(page, { settleWaitMs = DEFAULTS.APPROVAL_PROBE_SETTLE_WAIT_MS } = {}) {
+    const waitMs = Math.max(0, Number(settleWaitMs) || 0);
+    if (waitMs > 0) {
+      await page
+        .waitForFunction(
+          () => {
+            const hasCard = Boolean(document.querySelector('remy-confirmation-card-v2'));
+            const hasTurn = Boolean(document.querySelector('user-query, model-response, message-content'));
+            return hasCard || hasTurn;
+          },
+          { timeout: waitMs },
+        )
+        .catch(() => {});
+      await page.waitForTimeout(350).catch(() => {});
+    }
+
+    return page
+      .evaluate(() => {
+        const isVis = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const isBtnDisabled = (btn) => {
+          if (!btn) return true;
+          if (btn.disabled || btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true') return true;
+          if (btn.classList?.contains('mat-mdc-button-disabled')) return true;
+          const gemBtn = btn.closest('gem-button');
+          if (gemBtn && (gemBtn.classList?.contains('gem-button-disabled') || gemBtn.hasAttribute('disabled'))) return true;
+          return false;
+        };
+        const inSidenavEl = (el) => Boolean(el?.closest?.('bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside'));
+
+        const results = [];
+        const remyNodes = Array.from(document.querySelectorAll('remy-confirmation-card-v2'));
+        for (let idx = 0; idx < remyNodes.length; idx += 1) {
+          const card = remyNodes[idx];
+          const titleEl = card.querySelector('[data-test-id="gem-banner-title-slot"] h3, [data-test-id="gem-banner-title-slot"]');
+          const bodyRowEl = card.querySelector('.v2-body-content .body-row, .body-row');
+          const detailsEl = card.querySelector('.collapsed-details');
+          const btnNodes = Array.from(card.querySelectorAll('.button-row button, .button-group button, button'));
+          const seenBtns = new Set();
+          const buttons = [];
+          for (const b of btnNodes) {
+            if (seenBtns.has(b)) continue;
+            seenBtns.add(b);
+            const text = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
+            if (!text) continue;
+            buttons.push({
+              text,
+              visible: isVis(b),
+              disabled: isBtnDisabled(b),
+              isPrimary: Boolean(b.closest('gem-button.primary-button')),
+              isSecondary: Boolean(b.closest('gem-button.secondary-button')),
+            });
+          }
+          results.push({
+            cardIndex: idx,
+            isRemyConfirmationCard: true,
+            visible: isVis(card),
+            inSidenav: inSidenavEl(card),
+            titleText: (titleEl?.innerText || '').replace(/\s+/g, ' ').trim(),
+            bodyRowText: (bodyRowEl?.innerText || '').replace(/\s+/g, ' ').trim(),
+            detailsText: (detailsEl?.innerText || '').slice(0, 1200),
+            fullText: (card.innerText || '').slice(0, 2000),
+            buttons,
+          });
+        }
+
+        // 兜底检查非 remy-confirmation-card-v2 的可见确认弹窗（如账号/OAuth/MCP 弹窗），
+        // 仅在同时含未禁用「允许/始终允许」与「不允许/拒绝/取消」双按钮时记为 other_confirmation，严禁误报常规页面按钮。
+        const otherContainers = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, action-card'));
+        const allowRe = /^(允许|始终允许|Allow|Always allow)$/i;
+        const denyRe = /^(不允许|拒绝|取消|Deny|Don't allow|Decline|Cancel)$/i;
+        for (const box of otherContainers) {
+          if (box.closest('remy-confirmation-card-v2') || box.querySelector('remy-confirmation-card-v2')) continue;
+          if (!isVis(box) || inSidenavEl(box)) continue;
+          const btns = Array.from(box.querySelectorAll('button'))
+            .filter((b) => isVis(b) && !isBtnDisabled(b))
+            .map((b) => ({
+              text: (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim(),
+              visible: true,
+              disabled: false,
+              isPrimary: false,
+              isSecondary: false,
+            }))
+            .filter((b) => b.text.length > 0);
+          if (btns.some((b) => allowRe.test(b.text)) && btns.some((b) => denyRe.test(b.text))) {
+            results.push({
+              cardIndex: -1,
+              isRemyConfirmationCard: false,
+              visible: true,
+              inSidenav: false,
+              titleText: (box.querySelector('h1, h2, h3, [role="heading"]')?.innerText || '').replace(/\s+/g, ' ').trim(),
+              bodyRowText: '',
+              detailsText: '',
+              fullText: (box.innerText || '').slice(0, 1200),
+              buttons: btns,
+            });
+          }
+        }
+        return results;
+      })
+      .catch(() => []);
+  }
+
+  /**
+   * 仅针对通过四重正向白名单的活跃 remy-confirmation-card-v2 卡片，点击同一卡片按钮行内的未禁用「允许/Allow」主按钮，
+   * 并在 verifyWaitMs（默认 1.8s，符合 1.5~2.5s 要求）内轮询复核按钮变为 disabled 或卡片消失后才返回 approved=true。
+   */
+  async clickSandboxApprovalButton(page, {
+    cardIndex,
+    buttonText,
+    verifyWaitMs = DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS,
+  } = {}) {
+    if (!Number.isInteger(cardIndex) || cardIndex < 0) {
+      return { approved: false, reason: 'invalid_card_index' };
+    }
+    const expectedBtnText = String(buttonText || '').trim();
+    if (!SANDBOX_APPROVE_BTN_PATTERN.test(expectedBtnText)) {
+      return { approved: false, reason: 'invalid_approve_button_text' };
+    }
+
+    // 点击前再次 TOCTOU 二次核对：确保第 cardIndex 张卡仍存在且依然通过四重白名单
+    const preCards = await this.inspectApprovalCards(page, { settleWaitMs: 0 });
+    const targetSnapshot = preCards.find((c) => c.isRemyConfirmationCard && c.cardIndex === cardIndex);
+    const recheck = targetSnapshot ? classifySandboxApprovalCard(targetSnapshot) : null;
+    if (!recheck || !recheck.canAutoApprove || recheck.approvalKind !== APPROVAL_KINDS.SANDBOX_RUN_COMMAND) {
+      return { approved: false, reason: 'card_changed_before_click' };
+    }
+
+    await this._dismissBlockingOverlayBackdrop(page).catch(() => {});
+
+    const cardLocator = page.locator('remy-confirmation-card-v2').nth(cardIndex);
+    const primaryBtn = cardLocator
+      .locator('.button-row gem-button.primary-button button, .button-group gem-button.primary-button button, gem-button.primary-button button')
+      .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(expectedBtnText)}\\s*$`, 'i') })
+      .first();
+    const fallbackBtn = cardLocator
+      .locator('.button-row button, .button-group button')
+      .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(expectedBtnText)}\\s*$`, 'i') })
+      .first();
+
+    let btnLocator = primaryBtn;
+    if (!(await btnLocator.isVisible().catch(() => false))) {
+      btnLocator = fallbackBtn;
+    }
+    if (!(await btnLocator.isVisible().catch(() => false))) {
+      return { approved: false, reason: 'approve_button_not_visible' };
+    }
+
+    await btnLocator.scrollIntoViewIfNeeded().catch(() => {});
+    const clicked = await btnLocator.click({ timeout: 4000 }).then(() => true).catch(() => false);
+    if (!clicked) {
+      return { approved: false, reason: 'approve_button_click_failed' };
+    }
+
+    // 点击后 1.5~2.5s 复核：确认目标卡片消失或对应主按钮已变为 disabled / gem-button-disabled
+    const waitBudget = Math.max(200, Number(verifyWaitMs) || DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS);
+    const deadline = Date.now() + waitBudget;
+    while (true) {
+      const state = await page
+        .evaluate(({ idx, expected }) => {
+          const cards = document.querySelectorAll('remy-confirmation-card-v2');
+          const card = cards[idx];
+          if (!card) return { settled: true, verifiedBy: 'card_removed' };
+          const st = window.getComputedStyle(card);
+          const rect = card.getBoundingClientRect();
+          if (!st || st.display === 'none' || st.visibility === 'hidden' || rect.width === 0 || rect.height === 0) {
+            return { settled: true, verifiedBy: 'card_hidden' };
+          }
+          const btns = Array.from(card.querySelectorAll('.button-row button, .button-group button, button'));
+          const matched = btns.filter((b) => {
+            const t = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
+            return t.toLowerCase() === expected.toLowerCase();
+          });
+          if (matched.length === 0) {
+            return { settled: true, verifiedBy: 'button_removed' };
+          }
+          const allDisabled = matched.every((b) => {
+            const gemBtn = b.closest('gem-button');
+            return Boolean(
+              b.disabled ||
+              b.hasAttribute('disabled') ||
+              b.getAttribute('aria-disabled') === 'true' ||
+              b.classList?.contains('mat-mdc-button-disabled') ||
+              gemBtn?.classList?.contains('gem-button-disabled') ||
+              gemBtn?.hasAttribute('disabled'),
+            );
+          });
+          if (allDisabled) {
+            return { settled: true, verifiedBy: 'button_disabled' };
+          }
+          return { settled: false, verifiedBy: null };
+        }, { idx: cardIndex, expected: expectedBtnText })
+        .catch(() => ({ settled: false, verifiedBy: null }));
+
+      if (state.settled) {
+        return { approved: true, verifiedBy: state.verifiedBy };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        break;
+      }
+      await page.waitForTimeout(Math.min(250, remaining)).catch(() => {});
+    }
+
+    return { approved: false, reason: 'approval_click_unconfirmed' };
+  }
+
   async closePage(page, browser) {
     if (page && typeof page.close === 'function') {
       try {
@@ -1772,6 +2176,81 @@ export class GeminiDriver {
     return { isGenerating: false, indicator: null };
   }
 
+  /**
+   * 检测当前打开会话页上的活跃安全确认卡，并严格按开关与四重正向白名单决策：
+   * - 仅当命中活跃 sandbox_run_command 且 allowAutoApprove===true 时尝试点击并复核；
+   * - 任何非沙箱确认、开关关闭、达上限或点击未证实均严禁冒报 auto_approved，仅返回 waiting_approval。
+   */
+  async _inspectAndHandleApprovalOnPage(adapter, page, snapshot = null, {
+    allowAutoApprove = false,
+    settleWaitMs = DEFAULTS.APPROVAL_PROBE_SETTLE_WAIT_MS,
+    verifyWaitMs = DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS,
+  } = {}) {
+    let cards = null;
+    if (typeof adapter.inspectApprovalCards === 'function') {
+      cards = await adapter.inspectApprovalCards(page, { settleWaitMs });
+    } else if (snapshot && Array.isArray(snapshot.approvalCards)) {
+      cards = snapshot.approvalCards;
+    } else {
+      return {
+        hasActiveApproval: false,
+        outcome: APPROVAL_OUTCOMES.CLEAR,
+        approvalKind: null,
+        clicked: false,
+        reason: 'adapter_no_approval_inspector',
+      };
+    }
+
+    const evaluation = evaluateApprovalCards(cards);
+    if (!evaluation.hasActiveApproval) {
+      return {
+        hasActiveApproval: false,
+        outcome: APPROVAL_OUTCOMES.CLEAR,
+        approvalKind: null,
+        clicked: false,
+        reason: evaluation.reason,
+      };
+    }
+
+    if (
+      allowAutoApprove &&
+      evaluation.canAutoApprove &&
+      evaluation.approvalKind === APPROVAL_KINDS.SANDBOX_RUN_COMMAND &&
+      typeof adapter.clickSandboxApprovalButton === 'function'
+    ) {
+      const clickRes = await adapter.clickSandboxApprovalButton(page, {
+        cardIndex: evaluation.targetCardIndex,
+        buttonText: evaluation.approveButtonText,
+        verifyWaitMs,
+      });
+      if (clickRes?.approved === true) {
+        return {
+          hasActiveApproval: true,
+          outcome: APPROVAL_OUTCOMES.AUTO_APPROVED,
+          approvalKind: APPROVAL_KINDS.SANDBOX_RUN_COMMAND,
+          clicked: true,
+          verifiedBy: clickRes.verifiedBy || 'confirmed',
+          reason: 'sandbox_run_command_auto_approved',
+        };
+      }
+      return {
+        hasActiveApproval: true,
+        outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
+        approvalKind: APPROVAL_KINDS.SANDBOX_RUN_COMMAND,
+        clicked: false,
+        reason: clickRes?.reason || 'approval_click_unconfirmed',
+      };
+    }
+
+    return {
+      hasActiveApproval: true,
+      outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
+      approvalKind: evaluation.approvalKind,
+      clicked: false,
+      reason: allowAutoApprove ? evaluation.reason : 'auto_approve_disabled_or_limit_reached',
+    };
+  }
+
   async _readPageUrl(adapter, page) {
     if (typeof page?.url === 'function') {
       try {
@@ -1852,6 +2331,7 @@ export class GeminiDriver {
     prompt,
     chatUrl = null,
     fallbackFiles = [],
+    allowAutoApprove = false,
     beforeClickSend,
   } = {}) {
     if (actionKind !== ACTION_KINDS.NEW_CHAT && actionKind !== ACTION_KINDS.FOLLOW_UP) {
@@ -1900,9 +2380,40 @@ export class GeminiDriver {
         });
       }
 
-      // follow_up 发前防误杀：先检测目标会话页是否正在生成中（Stop 按钮可见），
-      // 命中则绝不碰输入框、绝不调 begin_send、立即关闭临时探查页交由核心 pending_steers 兜底
+      // follow_up 进门前优先检安全确认卡（早于 Stop 检测、fillPrompt 与 begin_send）：
+      // 命中活跃确认卡时严禁白发续聊消息，按开关放行或仅报 waiting_approval 后关闭临时探查页退回心跳队列。
       if (actionKind === ACTION_KINDS.FOLLOW_UP) {
+        const approvalCheck = await this._inspectAndHandleApprovalOnPage(adapter, page, snapshot, {
+          allowAutoApprove: Boolean(allowAutoApprove),
+          settleWaitMs: Number(this.config.approvalProbeSettleWaitMs ?? DEFAULTS.APPROVAL_PROBE_SETTLE_WAIT_MS),
+          verifyWaitMs: Number(this.config.approvalClickVerifyWaitMs ?? DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS),
+        });
+        if (approvalCheck.hasActiveApproval) {
+          this._emitEvent('follow_up_intercepted_by_approval_card', {
+            task_id: taskId,
+            slot_id: slotId,
+            lease_generation: leaseGeneration,
+            message_seq: messageSeq,
+            outcome: approvalCheck.outcome,
+            approval_kind: approvalCheck.approvalKind,
+            reason: approvalCheck.reason,
+          });
+          throw new FollowUpApprovalInterceptError(
+            approvalCheck.outcome === APPROVAL_OUTCOMES.AUTO_APPROVED
+              ? 'follow_up 进门前命中沙箱「运行命令」确认卡并已自动放行，退回本次续聊让云端继续执行'
+              : `follow_up 进门前命中待审批确认卡（${approvalCheck.approvalKind}），未点击并退回本次续聊`,
+            {
+              outcome: approvalCheck.outcome,
+              approvalKind: approvalCheck.approvalKind,
+              slotId,
+              taskId,
+              reason: approvalCheck.reason,
+            },
+          );
+        }
+
+        // follow_up 发前防误杀：再检测目标会话页是否正在生成中（Stop 按钮可见），
+        // 命中则绝不碰输入框、绝不调 begin_send、立即关闭临时探查页交由核心 pending_steers 兜底
         const preGenCheck = await this._checkPageGenerating(adapter, page, snapshot, {
           settleWaitMs: Number(this.config.generatingProbeWaitMs ?? 2000),
         });
@@ -2038,7 +2549,7 @@ export class GeminiDriver {
     } catch (err) {
       if (!registered) {
         const closeConfirmed = await this._safeClosePage(adapter, page, browser);
-        if (err instanceof PageGeneratingBusyError) {
+        if (err instanceof PageGeneratingBusyError || err instanceof FollowUpApprovalInterceptError) {
           err.pageCloseConfirmed = closeConfirmed;
           if (!closeConfirmed) {
             // 临时探查页未证实关闭：严禁谎报 page_open=false，也绝不遗弃成孤儿页，挂回 activePages 保持追踪与后续回收
@@ -2055,12 +2566,17 @@ export class GeminiDriver {
                 clickedApprovalKeys: new Map(),
               });
             }
-            this._emitEvent('follow_up_busy_page_close_unconfirmed', {
-              task_id: taskId,
-              slot_id: slotId,
-              lease_generation: leaseGeneration,
-              message_seq: messageSeq,
-            });
+            this._emitEvent(
+              err instanceof FollowUpApprovalInterceptError
+                ? 'follow_up_approval_page_close_unconfirmed'
+                : 'follow_up_busy_page_close_unconfirmed',
+              {
+                task_id: taskId,
+                slot_id: slotId,
+                lease_generation: leaseGeneration,
+                message_seq: messageSeq,
+              },
+            );
           }
         }
       }
@@ -2344,6 +2860,129 @@ export class GeminiDriver {
         probed: false,
         reason: err?.code || 'probe_error',
         quotaObservation: null,
+        launchedTemporarily,
+      };
+    } finally {
+      await this._safeClosePage(adapter, page, browser);
+      if (typeof this.chromePool.releaseReadonly === 'function') {
+        this.chromePool.releaseReadonly(slotId);
+      }
+      if (launchedTemporarily && closeAfterIfLaunched && typeof this.chromePool.closeSlotBrowser === 'function') {
+        await this.chromePool.closeSlotBrowser(slotId).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * V2.1.2 静默审批巡检（响应心跳 approval_probes）：
+   * - 针对已早关页、本机存有 chat_url 的静默云端任务，临时打开页面检查活跃安全确认卡；
+   * - 支持对已闲置回收的非保活槽按需临时拉起，扫完立即关闭标签页并回收临时拉起的 Chrome（0 残留）；
+   * - 仅当命中四重正向白名单的沙箱「运行命令」卡且 allowAutoApprove===true 时点「允许」并复核变禁用/消失；
+   * - 严禁向返回值或日志暴露命令正文、URL 或路径。
+   */
+  async probeTaskApproval({
+    slotId,
+    taskId,
+    chatUrl,
+    allowAutoApprove = false,
+    allowLaunch = true,
+    closeAfterIfLaunched = false,
+    settleWaitMs = null,
+    verifyWaitMs = null,
+  } = {}) {
+    if (!chatUrl || !String(chatUrl).trim()) {
+      return {
+        probed: false,
+        outcome: null,
+        approvalKind: null,
+        reason: 'chat_url_missing',
+        launchedTemporarily: false,
+      };
+    }
+    if (this.hasActivePage(taskId)) {
+      return {
+        probed: false,
+        outcome: null,
+        approvalKind: null,
+        reason: 'active_page_already_open',
+        launchedTemporarily: false,
+      };
+    }
+
+    const adapter = this._getAdapter();
+    let browserInfo = null;
+    let launchedTemporarily = false;
+
+    if (typeof this.chromePool.getExistingSlotCdp === 'function') {
+      browserInfo = await this.chromePool.getExistingSlotCdp(slotId).catch(() => null);
+    }
+    if (!browserInfo) {
+      if (!allowLaunch) {
+        return {
+          probed: false,
+          outcome: null,
+          approvalKind: null,
+          reason: 'browser_not_running',
+          launchedTemporarily: false,
+        };
+      }
+      browserInfo = await this.chromePool.ensureSlotBrowser(slotId);
+      launchedTemporarily = !browserInfo.reused;
+    }
+
+    if (typeof this.chromePool.acquireReadonly === 'function') {
+      this.chromePool.acquireReadonly(slotId);
+    }
+
+    let page = null;
+    let browser = null;
+    try {
+      const opened = await adapter.openPage({
+        slotId,
+        cdpPort: browserInfo.cdpPort,
+        wsEndpoint: browserInfo.wsEndpoint,
+        url: String(chatUrl).trim(),
+        taskId,
+        readonly: true,
+        skipComposerWait: true,
+      });
+      page = opened && typeof opened === 'object' && 'page' in opened ? opened.page : opened;
+      browser = opened && typeof opened === 'object' && 'browser' in opened ? opened.browser : null;
+
+      const snapshot = await this._inspectPage(adapter, page);
+      const authCheck = checkPageForAuthOrChallenge(snapshot);
+      if (authCheck.paused) {
+        this.chromePool.pauseSlot(slotId, authCheck.pauseState, authCheck.reason);
+        return {
+          probed: false,
+          outcome: null,
+          approvalKind: null,
+          reason: 'auth_or_challenge',
+          launchedTemporarily,
+        };
+      }
+
+      const checkRes = await this._inspectAndHandleApprovalOnPage(adapter, page, snapshot, {
+        allowAutoApprove: Boolean(allowAutoApprove),
+        settleWaitMs: Number(settleWaitMs ?? this.config.approvalProbeSettleWaitMs ?? DEFAULTS.APPROVAL_PROBE_SETTLE_WAIT_MS),
+        verifyWaitMs: Number(verifyWaitMs ?? this.config.approvalClickVerifyWaitMs ?? DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS),
+      });
+
+      return {
+        probed: true,
+        outcome: checkRes.outcome,
+        approvalKind: checkRes.approvalKind,
+        clicked: Boolean(checkRes.clicked),
+        verifiedBy: checkRes.verifiedBy || null,
+        reason: checkRes.reason,
+        launchedTemporarily,
+      };
+    } catch (err) {
+      return {
+        probed: false,
+        outcome: null,
+        approvalKind: null,
+        reason: err?.code || 'approval_probe_error',
         launchedTemporarily,
       };
     } finally {

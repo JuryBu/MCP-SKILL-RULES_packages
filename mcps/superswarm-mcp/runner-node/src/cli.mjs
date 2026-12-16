@@ -92,6 +92,8 @@ async function cmdSelfCheck(config) {
     core_exe_missing_warning: coreWarning,
     runner_token_configured: Boolean(config.runnerToken),
     prefer_ipv4: config.preferIpv4,
+    auto_approve_sandbox_run_command: Boolean(config.autoApproveSandboxRunCommand),
+    max_auto_approvals_per_task: Number(config.maxAutoApprovalsPerTask ?? 0),
     ingress_count: config.logicalIngressUrls.length,
     local_bridge: `${config.localBridgeHost}:${config.localBridgePort}`,
     slots: config.slots.map((s) => ({

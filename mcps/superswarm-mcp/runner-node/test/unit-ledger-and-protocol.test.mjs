@@ -17,9 +17,18 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { loadConfig, parseSimpleToml, validatePortInRange } from '../src/config.mjs';
-import { ADMIT_REASONS, ERROR_CODES, PORT_RANGES, PROGRESS_PHASES, SLOT_STATES } from '../src/constants.mjs';
+import {
+  ADMIT_REASONS,
+  APPROVAL_KINDS,
+  APPROVAL_OUTCOMES,
+  ERROR_CODES,
+  PORT_RANGES,
+  PROGRESS_PHASES,
+  SLOT_STATES,
+} from '../src/constants.mjs';
 import {
   assertAdmitReasonContract,
+  assertApprovalReportContract,
   assertObservedRuntimeContract,
   assertOutboundPrivacy,
   GatewayClient,
@@ -35,8 +44,11 @@ import {
   checkPageForAuthOrChallenge,
   classifyGeneratingControls,
   classifyPromoModalDialog,
+  classifySandboxApprovalCard,
   classifySuperswarmConfirmationCard,
   DomVerificationError,
+  evaluateApprovalCards,
+  FollowUpApprovalInterceptError,
   GeminiDriver,
   isSpecificChatUrl,
   isTaskOnboardingDialog,
@@ -2267,6 +2279,530 @@ test('跨公网长断流弹性加固：runPullLoop 409 重注册失败有界退�
     assert.equal(JSON.stringify(rejEvent).includes('secret-tok-123'), false, '审计日志不得泄露 Bearer 令牌');
     assert.equal(JSON.stringify(rejEvent).includes('private_thread_999'), false, '审计日志不得泄露 chat_url');
   } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.1.2 沙箱「运行命令」审批卡四重白名单、6 键契约、心跳巡检单次上报与 follow_up 严格先报审批再退回时序', async () => {
+  // 1. 配置开关默认严格关闭（防字符串 "false" 误判为真）与上限范围校验
+  const cfgTmp = makeTempDir('v212-cfg');
+  try {
+    const defCfg = loadConfig({ dataRoot: cfgTmp, logicalIngressUrls: [] });
+    assert.equal(defCfg.autoApproveSandboxRunCommand, false, '代码默认必须关闭 autoApproveSandboxRunCommand');
+    assert.equal(defCfg.maxAutoApprovalsPerTask, 8, '默认单任务自动放行上限必须为 8');
+
+    const strFalseCfg = loadConfig({
+      dataRoot: cfgTmp,
+      logicalIngressUrls: [],
+      autoApproveSandboxRunCommand: 'false',
+    });
+    assert.equal(strFalseCfg.autoApproveSandboxRunCommand, false, '字符串 "false" 严禁被误判为 true');
+
+    assert.throws(
+      () => loadConfig({ dataRoot: cfgTmp, logicalIngressUrls: [], maxAutoApprovalsPerTask: 65 }),
+      /maxAutoApprovalsPerTask/,
+    );
+  } finally {
+    fs.rmSync(cfgTmp, { recursive: true, force: true });
+  }
+
+  // 2. assertApprovalReportContract 严格 6 键白名单与合法组合必红
+  assert.doesNotThrow(() => assertApprovalReportContract({
+    session_gen: 1,
+    task_id: 'task_a',
+    lease_generation: 1,
+    slot_id: 'gemini-2',
+    outcome: APPROVAL_OUTCOMES.CLEAR,
+    approval_kind: null,
+  }));
+  assert.doesNotThrow(() => assertApprovalReportContract({
+    session_gen: 1,
+    task_id: 'task_a',
+    lease_generation: 1,
+    slot_id: 'gemini-2',
+    outcome: APPROVAL_OUTCOMES.AUTO_APPROVED,
+    approval_kind: APPROVAL_KINDS.SANDBOX_RUN_COMMAND,
+  }));
+  assert.doesNotThrow(() => assertApprovalReportContract({
+    session_gen: 1,
+    task_id: 'task_a',
+    lease_generation: 1,
+    slot_id: 'gemini-2',
+    outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
+    approval_kind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+  }));
+  assert.throws(
+    () => assertApprovalReportContract({
+      session_gen: 1,
+      task_id: 'task_a',
+      lease_generation: 1,
+      slot_id: 'gemini-2',
+      outcome: APPROVAL_OUTCOMES.CLEAR,
+      approval_kind: null,
+      detail: '严禁自由文本',
+    }),
+    /未授权字段/,
+  );
+  assert.throws(
+    () => assertApprovalReportContract({
+      session_gen: 1,
+      task_id: 'task_a',
+      lease_generation: 1,
+      slot_id: 'gemini-2',
+      outcome: APPROVAL_OUTCOMES.CLEAR,
+      approval_kind: APPROVAL_KINDS.SANDBOX_RUN_COMMAND,
+    }),
+    /必须为 null/,
+  );
+  assert.throws(
+    () => assertApprovalReportContract({
+      session_gen: 1,
+      task_id: 'task_a',
+      lease_generation: 1,
+      slot_id: 'gemini-2',
+      outcome: APPROVAL_OUTCOMES.AUTO_APPROVED,
+      approval_kind: APPROVAL_KINDS.OTHER_CONFIRMATION,
+    }),
+    /仅允许 approval_kind=sandbox_run_command/,
+  );
+  assert.throws(
+    () => assertApprovalReportContract({
+      session_gen: 1,
+      task_id: 'task_a',
+      lease_generation: 1,
+      slot_id: 'gemini-2',
+      outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
+      approval_kind: null,
+    }),
+    /仅允许 sandbox_run_command\|other_confirmation/,
+  );
+
+  // 3. 四重严格正向白名单 + 历史已禁用卡过滤 + 非沙箱绝对拒点反例
+  const sandboxSparkCwd = ['', 'home', 'spark', 'work'].join('/');
+  const historyDisabledCard = {
+    cardIndex: 0,
+    isRemyConfirmationCard: true,
+    visible: true,
+    inSidenav: false,
+    titleText: '运行命令',
+    bodyRowText: 'This action has been flagged as potentially unsafe.',
+    detailsText: `Cwd: ${sandboxSparkCwd}\nrm -rf /tmp/old`,
+    buttons: [
+      { text: '不允许', disabled: true, isSecondary: true },
+      { text: '允许', disabled: true, isPrimary: true },
+    ],
+  };
+  const activeSandboxCardZh = {
+    cardIndex: 1,
+    isRemyConfirmationCard: true,
+    visible: true,
+    inSidenav: false,
+    titleText: '运行命令',
+    bodyRowText: 'This action has been flagged as potentially unsafe.',
+    detailsText: `Cwd: ${sandboxSparkCwd}\nexport LD_LIBRARY_PATH=/tmp/lib`,
+    buttons: [
+      { text: '不允许', disabled: false, isSecondary: true },
+      { text: '允许', disabled: false, isPrimary: true },
+    ],
+  };
+  const activeSandboxCardEn = {
+    cardIndex: 0,
+    isRemyConfirmationCard: true,
+    visible: true,
+    inSidenav: false,
+    titleText: 'Run command',
+    bodyRowText: 'This action has been flagged as potentially unsafe.',
+    detailsText: 'Cwd: /working_dir/project\nrm -rf build',
+    buttons: [
+      { text: 'Deny', disabled: false, isSecondary: true },
+      { text: 'Allow', disabled: false, isPrimary: true },
+    ],
+  };
+
+  assert.equal(classifySandboxApprovalCard(historyDisabledCard).isActive, false);
+  assert.equal(classifySandboxApprovalCard(activeSandboxCardZh).canAutoApprove, true);
+  assert.equal(classifySandboxApprovalCard(activeSandboxCardEn).canAutoApprove, true);
+
+  // 同页历史禁用卡 + 活跃沙箱卡 -> 必须跳过第 0 张锁定第 1 张（绝不 .first()）
+  const evalMixed = evaluateApprovalCards([historyDisabledCard, activeSandboxCardZh]);
+  assert.equal(evalMixed.hasActiveApproval, true);
+  assert.equal(evalMixed.approvalKind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND);
+  assert.equal(evalMixed.canAutoApprove, true);
+  assert.equal(evalMixed.targetCardIndex, 1);
+  assert.equal(evalMixed.approveButtonText, '允许');
+
+  // 仅历史禁用卡 -> clear
+  const evalHistoryOnly = evaluateApprovalCards([historyDisabledCard]);
+  assert.equal(evalHistoryOnly.hasActiveApproval, false);
+  assert.equal(evalHistoryOnly.outcome, APPROVAL_OUTCOMES.CLEAR);
+  assert.equal(evalHistoryOnly.approvalKind, null);
+
+  // 非沙箱必红反例：MCP / OAuth / Gmail / 始终允许 / 缺 Cwd / 非 remy 卡 -> 全部拒点
+  const badCards = [
+    {
+      ...activeSandboxCardZh,
+      titleText: 'Superswarm Mcp',
+      fullText: 'Superswarm Mcp 要允许使用 claim_task 吗？',
+      buttons: [{ text: '不允许', disabled: false }, { text: '始终允许', disabled: false, isPrimary: true }],
+    },
+    {
+      ...activeSandboxCardZh,
+      fullText: 'Gmail 授权 OAuth 访问你的 Google 账号',
+    },
+    {
+      ...activeSandboxCardZh,
+      titleText: '删除文件',
+    },
+    {
+      ...activeSandboxCardZh,
+      detailsText: 'rm -rf /etc/passwd', // 无沙箱 Cwd: /home/spark 或 /working_dir
+    },
+    {
+      ...activeSandboxCardZh,
+      isRemyConfirmationCard: false,
+    },
+  ];
+  for (const bad of badCards) {
+    const c = classifySandboxApprovalCard(bad);
+    assert.equal(c.isActive, true);
+    assert.equal(c.canAutoApprove, false, `非沙箱卡绝不可自动放行：${bad.titleText}`);
+    assert.equal(c.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+  }
+
+  // 4. 端到端全链路验证（MockGatewayServer + GatewayClient + GeminiDriver + RunnerEngine）
+  const tmpRoot = makeTempDir('v212-e2e');
+  const gw = new MockGatewayServer({ expectedToken: 'tok-v212', earlyCloseVerified: true });
+  await gw.start();
+  try {
+    let browserAliveBySlot = { 'gemini-1': true, 'gemini-2': false };
+    let closeBrowserCalls = [];
+    let ensureBrowserCalls = [];
+    let clickCalls = 0;
+    let fillCalls = 0;
+    let currentCards = [];
+    let simulateClickUnconfirmedOnce = false;
+
+    const buildEnv = ({ autoApprove, maxPerTask = 2, existingLedger = null }) => {
+      const cfg = loadConfig({
+        dataRoot: tmpRoot,
+        runnerId: 'runner-v212',
+        runnerToken: 'tok-v212',
+        logicalIngressUrls: [gw.baseUrl],
+        allowHttpLocalhost: true,
+        autoApproveSandboxRunCommand: autoApprove,
+        maxAutoApprovalsPerTask: maxPerTask,
+        slots: [
+          { slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true },
+          { slot_id: 'gemini-2', cdp_port: 19231, keep_warm: false },
+        ],
+      });
+      const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+      const ledger = existingLedger || new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+      const memoryGuard = new MemoryGuard({
+        minAvailRamMb: cfg.minAvailRamMb,
+        sampler: () => ({
+          totalRamMb: 24120,
+          availRamMb: 8192,
+          memLoadPct: 65,
+          source: 'test_v212',
+          sampledAt: new Date().toISOString(),
+        }),
+      });
+      const jobLauncher = new JobLauncher({ eventLogger });
+      const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+      chromePool.getExistingSlotCdp = async (sid) => (
+        browserAliveBySlot[sid]
+          ? { slotId: sid, cdpPort: sid === 'gemini-1' ? 19230 : 19231, wsEndpoint: `ws://127.0.0.1/sim/${sid}`, reused: true }
+          : null
+      );
+      chromePool.ensureSlotBrowser = async (sid) => {
+        ensureBrowserCalls.push(sid);
+        const wasAlive = Boolean(browserAliveBySlot[sid]);
+        browserAliveBySlot[sid] = true;
+        return { slotId: sid, cdpPort: sid === 'gemini-1' ? 19230 : 19231, wsEndpoint: `ws://127.0.0.1/sim/${sid}`, reused: wasAlive };
+      };
+      chromePool.closeSlotBrowser = async (sid) => {
+        closeBrowserCalls.push(sid);
+        browserAliveBySlot[sid] = false;
+        return true;
+      };
+
+      const pageAdapter = {
+        async openPage({ slotId, url, taskId }) {
+          const page = { slotId, url, taskId, closed: false, isClosed: () => page.closed };
+          return { page, browser: null };
+        },
+        async inspectPage(page) {
+          return { url: page.url, title: 'Gemini', bodyText: 'ready', hasComposer: true };
+        },
+        async inspectApprovalCards() {
+          return structuredClone(currentCards);
+        },
+        async clickSandboxApprovalButton() {
+          clickCalls += 1;
+          if (simulateClickUnconfirmedOnce) {
+            simulateClickUnconfirmedOnce = false;
+            return { approved: false, reason: 'approval_click_unconfirmed' };
+          }
+          return { approved: true, verifiedBy: 'button_disabled' };
+        },
+        async detectGeneratingState() {
+          return { isGenerating: false, indicator: null };
+        },
+        async selectModeAndModel(_page, { mode, model }) {
+          return { observedMode: mode === 'task' ? '任务' : '对话', observedModel: model === '4_carbon' ? 'Carbon' : model };
+        },
+        async fillPrompt() {
+          fillCalls += 1;
+        },
+        async clickSend(page) {
+          const nextUrl = page.url.includes('/app/thread_')
+            ? page.url
+            : `https://gemini.google.com/app/thread_${page.taskId}`;
+          page.url = nextUrl;
+          return { chatUrl: nextUrl };
+        },
+        async closePage(page) {
+          if (page) page.closed = true;
+        },
+      };
+
+      const driver = new GeminiDriver({ config: cfg, chromePool, eventLogger, pageAdapter });
+      const gateway = new GatewayClient({ config: cfg });
+      const engine = new RunnerEngine({
+        config: cfg,
+        gateway,
+        ledger,
+        memoryGuard,
+        jobLauncher,
+        chromePool,
+        driver,
+        eventLogger,
+      });
+      return { cfg, ledger, chromePool, driver, gateway, engine };
+    };
+
+    // 4A. 先以默认开关关闭（autoApprove=false）启动，派发任务至 gemini-2 并早关页，再让 gemini-2 处于已回收态
+    const envOff = buildEnv({ autoApprove: false, maxPerTask: 2 });
+    await envOff.engine.registerAndReconcile();
+    gw.enqueueTask({
+      taskId: 'task_v212_1',
+      slotId: 'gemini-2',
+      actionKind: 'new_chat',
+      messageSeq: 0,
+      mode: 'task',
+      model: '4_carbon',
+      claimPrompt: '执行长计算任务',
+    });
+    const pInit = await envOff.engine.pullAndProcessOnce();
+    assert.equal(pInit.outcome.status, 'prompt_sent_unconfirmed');
+    gw.simulateCloudClaim('task_v212_1', 1);
+    gw.queueReleasePage('runner-v212', {
+      task_id: 'task_v212_1',
+      lease_generation: 1,
+      slot_id: 'gemini-2',
+      message_seq: 0,
+      reason: 'early_close_after_claim',
+    });
+    await envOff.engine.runHeartbeatOnce();
+    // 模拟非保活槽 gemini-2 已闲置回收
+    browserAliveBySlot['gemini-2'] = false;
+    closeBrowserCalls = [];
+    ensureBrowserCalls = [];
+
+    // 开关关闭时收到 approval_probes 命中活跃沙箱卡：必须临时拉起巡检、绝不点击、上报 waiting_approval(sandbox_run_command)、扫完立即回收 Chrome
+    currentCards = [historyDisabledCard, activeSandboxCardZh];
+    const seqBeforeProbeOff = envOff.engine.heartbeatSeq;
+    gw.queueApprovalProbe('runner-v212', {
+      task_id: 'task_v212_1',
+      lease_generation: 1,
+      slot_id: 'gemini-2',
+      idle_sec: 120,
+    });
+    await envOff.engine.runHeartbeatOnce({ waitForApprovalProbes: true });
+    assert.equal(clickCalls, 0, '开关关闭时严禁点击确认卡按钮');
+    assert.deepEqual(ensureBrowserCalls, ['gemini-2'], '已闲置回收的槽位收到巡检指令必须按需临时拉起');
+    assert.deepEqual(closeBrowserCalls, ['gemini-2'], '非保活槽临时拉起扫完必须立即关闭 Chrome 零残留');
+    assert.equal(gw.approvalReports.length, 1);
+    assert.equal(
+      gw.approvalReports[0].approvalRef,
+      `probe:${seqBeforeProbeOff + 1}`,
+      '定时巡检必须附带收到指令当拍的 X-Approval-Ref: probe:<heartbeat_seq>',
+    );
+    assert.deepEqual(gw.approvalReports[0].body, {
+      session_gen: envOff.engine.sessionGen,
+      task_id: 'task_v212_1',
+      lease_generation: 1,
+      slot_id: 'gemini-2',
+      outcome: APPROVAL_OUTCOMES.WAITING_APPROVAL,
+      approval_kind: APPROVAL_KINDS.SANDBOX_RUN_COMMAND,
+    });
+    envOff.gateway.destroy();
+
+    // 4B. 开启开关（autoApprove=true, maxPerTask=2），复用同一账本重注册
+    const envOn = buildEnv({ autoApprove: true, maxPerTask: 2, existingLedger: envOff.ledger });
+    await envOn.engine.registerAndReconcile();
+    // 复原早关页在途态
+    envOn.engine.activeLeases.set('task_v212_1', {
+      taskId: 'task_v212_1',
+      leaseGeneration: 1,
+      slotId: 'gemini-2',
+      slotFenceGen: 1,
+      messageSeq: 0,
+      state: 'early_closed_cloud',
+    });
+
+    // ① 命中活跃沙箱卡 -> 点击复核通过 -> 上报 auto_approved(sandbox_run_command)，计数=1
+    currentCards = [historyDisabledCard, activeSandboxCardZh];
+    gw.queueApprovalProbe('runner-v212', { task_id: 'task_v212_1', lease_generation: 1, slot_id: 'gemini-2', idle_sec: 130 });
+    await envOn.engine.runHeartbeatOnce({ waitForApprovalProbes: true });
+    assert.equal(clickCalls, 1);
+    assert.equal(envOn.ledger.getAutoApprovalCount('task_v212_1'), 1);
+    assert.equal(gw.approvalReports[gw.approvalReports.length - 1].body.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(gw.approvalReports[gw.approvalReports.length - 1].body.approval_kind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND);
+
+    // ② 点击后未证实变禁用/消失 -> 绝不冒报 auto_approved，必须降级报 waiting_approval 且计数不变
+    simulateClickUnconfirmedOnce = true;
+    gw.queueApprovalProbe('runner-v212', { task_id: 'task_v212_1', lease_generation: 1, slot_id: 'gemini-2', idle_sec: 140 });
+    await envOn.engine.runHeartbeatOnce({ waitForApprovalProbes: true });
+    assert.equal(clickCalls, 2);
+    assert.equal(envOn.ledger.getAutoApprovalCount('task_v212_1'), 1, '点击未证实时不得递增放行计数');
+    assert.equal(gw.approvalReports[gw.approvalReports.length - 1].body.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+
+    // ③ 命中非沙箱确认卡（Gmail/OAuth）-> 0 次点击，报 waiting_approval(other_confirmation)
+    const clicksBeforeNonSandbox = clickCalls;
+    currentCards = [{
+      ...activeSandboxCardZh,
+      titleText: 'Gmail 授权',
+      fullText: 'Google 账号 OAuth 授权 Gmail 发送邮件',
+    }];
+    gw.queueApprovalProbe('runner-v212', { task_id: 'task_v212_1', lease_generation: 1, slot_id: 'gemini-2', idle_sec: 150 });
+    await envOn.engine.runHeartbeatOnce({ waitForApprovalProbes: true });
+    assert.equal(clickCalls, clicksBeforeNonSandbox, '非沙箱卡严禁点击');
+    assert.equal(gw.approvalReports[gw.approvalReports.length - 1].body.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(gw.approvalReports[gw.approvalReports.length - 1].body.approval_kind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+
+    // ④ 仅历史已禁用卡 -> 报 clear(null)，并验证核心返回 {ok:true, applied:false} 时仅记录不重试且不重复触发任何点击；
+    //    同时验证当拍 heartbeat_seq 被提前固化（即使该拍伴随早关确认心跳导致后续 heartbeatSeq 递增，X-Approval-Ref 仍固定为收指令那一拍 seq！）
+    currentCards = [historyDisabledCard];
+    gw.nextApprovalReportNotAppliedOnce = true;
+    const seqBeforeClearProbe = envOn.engine.heartbeatSeq;
+    const clicksBeforeClear = clickCalls;
+    gw.queueApprovalProbe('runner-v212', { task_id: 'task_v212_1', lease_generation: 1, slot_id: 'gemini-2', idle_sec: 160 });
+    await envOn.engine.runHeartbeatOnce({ waitForApprovalProbes: true });
+    const lastClearRep = gw.approvalReports[gw.approvalReports.length - 1];
+    assert.equal(lastClearRep.body.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(lastClearRep.body.approval_kind, null);
+    assert.equal(lastClearRep.approvalRef, `probe:${seqBeforeClearProbe + 1}`);
+    assert.equal(lastClearRep.applied, false);
+    assert.equal(clickCalls, clicksBeforeClear, '核心返 applied:false 绝不得重复点击或重发');
+
+    // ⑤ POST /runner/v1/approval_report 缺少/非法 X-Approval-Ref 必红拦截，且遇网络 503 故障严禁跨入口重试（只发 1 次请求）
+    const dualCfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-v212',
+      runnerToken: 'tok-v212',
+      logicalIngressUrls: [gw.baseUrl, gw.baseUrl],
+      allowHttpLocalhost: true,
+    });
+    const dualGwClient = new GatewayClient({ config: dualCfg });
+    await assert.rejects(
+      () => dualGwClient.reportApproval({
+        sessionGen: envOn.engine.sessionGen,
+        taskId: 'task_v212_1',
+        leaseGeneration: 1,
+        slotId: 'gemini-2',
+        outcome: APPROVAL_OUTCOMES.CLEAR,
+        approvalKind: null,
+        approvalRef: 'bad-ref',
+      }),
+      /X-Approval-Ref/,
+    );
+    const reqCountBefore503 = gw.requests.length;
+    gw.failNextRequestCount = 1;
+    await assert.rejects(
+      () => dualGwClient.reportApproval({
+        sessionGen: envOn.engine.sessionGen,
+        taskId: 'task_v212_1',
+        leaseGeneration: 1,
+        slotId: 'gemini-2',
+        outcome: APPROVAL_OUTCOMES.AUTO_APPROVED,
+        approvalKind: APPROVAL_KINDS.SANDBOX_RUN_COMMAND,
+        approvalRef: 'probe:999',
+      }),
+      /503/,
+    );
+    // 请求在 503 分支于 requests.push 之前返回，确认 failNextRequestCount 已归 0 且第二入口未收到二次请求
+    assert.equal(gw.failNextRequestCount, 0);
+    assert.equal(gw.requests.length, reqCountBefore503, 'approval_report 遇 503 严禁跨入口重发造成重复计数');
+    dualGwClient.destroy();
+
+    // 4C. follow_up 进门前优先检卡 + 严格先报 approval_report（带 follow_up:<op_id>）再报 dispatch_failed(page_generating_busy, page_open=false)
+    currentCards = [historyDisabledCard, activeSandboxCardZh];
+    const beginBeforeFu = gw.beginSendRequests.length;
+    const fillBeforeFu = fillCalls;
+    const reqIdxStart = gw.requests.length;
+    const appCountBeforeFu = gw.approvalReports.length;
+    gw.enqueueTask({
+      taskId: 'task_v212_1',
+      slotId: 'gemini-2',
+      actionKind: 'follow_up',
+      messageSeq: 1,
+      opId: 'op_v212_fu_1',
+      claimPrompt: '催交续聊不应白发',
+      pinnedRunnerId: 'runner-v212',
+    });
+    const pFu1 = await envOn.engine.pullAndProcessOnce();
+    assert.equal(pFu1.outcome.status, 'dispatch_failed');
+    assert.equal(pFu1.outcome.reasonCode, ERROR_CODES.PAGE_GENERATING_BUSY);
+    assert.equal(pFu1.outcome.approvalOutcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(pFu1.outcome.pageOpen, false);
+    assert.equal(fillCalls, fillBeforeFu, 'follow_up 进门前命中确认卡绝不可触碰输入框');
+    assert.equal(gw.beginSendRequests.length, beginBeforeFu, 'follow_up 命中确认卡绝不可调 begin_send');
+    assert.equal(envOn.ledger.getAutoApprovalCount('task_v212_1'), 2, '自动放行计数应递增至上限 2');
+    assert.equal(gw.approvalReports.length, appCountBeforeFu + 1);
+    assert.equal(gw.approvalReports[gw.approvalReports.length - 1].approvalRef, 'follow_up:op_v212_fu_1');
+
+    // 严核请求先后顺序：POST /runner/v1/approval_report 必须严格早于 dispatch_failed(page_generating_busy)
+    const sliceReqs = gw.requests.slice(reqIdxStart);
+    const idxApproval = sliceReqs.findIndex((r) => r.path === '/runner/v1/approval_report');
+    const idxFailProg = sliceReqs.findIndex(
+      (r) => r.path === '/runner/v1/report_progress' && r.body.phase === PROGRESS_PHASES.DISPATCH_FAILED,
+    );
+    assert.ok(idxApproval >= 0 && idxFailProg > idxApproval, '必须严格先调 approval_report 再报 dispatch_failed(page_generating_busy)');
+    assert.equal(sliceReqs[idxFailProg].body.reason_code, ERROR_CODES.PAGE_GENERATING_BUSY);
+    assert.equal(sliceReqs[idxFailProg].body.page_open, false);
+
+    // 4D. 达到单任务上限（2/2）后再次 follow_up 命中沙箱卡：严禁点击，仍按顺序先报 waiting_approval 再退回
+    const clicksAtLimit = clickCalls;
+    const reqIdxLimit = gw.requests.length;
+    gw.enqueueTask({
+      taskId: 'task_v212_1',
+      slotId: 'gemini-2',
+      actionKind: 'follow_up',
+      messageSeq: 1,
+      opId: 'op_v212_fu_limit',
+      claimPrompt: '达上限后也不白发',
+      pinnedRunnerId: 'runner-v212',
+    });
+    const pFuLimit = await envOn.engine.pullAndProcessOnce();
+    assert.equal(clickCalls, clicksAtLimit, '达到单任务自动放行上限后绝不可再次点击');
+    assert.equal(pFuLimit.outcome.approvalOutcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(pFuLimit.outcome.reasonCode, ERROR_CODES.PAGE_GENERATING_BUSY);
+    const limitReqs = gw.requests.slice(reqIdxLimit);
+    const idxLimitApp = limitReqs.findIndex((r) => r.path === '/runner/v1/approval_report');
+    const idxLimitFail = limitReqs.findIndex(
+      (r) => r.path === '/runner/v1/report_progress' && r.body.phase === PROGRESS_PHASES.DISPATCH_FAILED,
+    );
+    assert.ok(idxLimitApp >= 0 && idxLimitFail > idxLimitApp);
+    assert.equal(limitReqs[idxLimitApp].body.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(limitReqs[idxLimitApp].body.approval_kind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND);
+    assert.equal(gw.approvalReports[gw.approvalReports.length - 1].approvalRef, 'follow_up:op_v212_fu_limit');
+
+    assert.equal(gw.privacyViolations.length, 0, '全链路出站载荷必须 0 隐私泄露');
+    envOn.gateway.destroy();
+  } finally {
+    await gw.stop();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
