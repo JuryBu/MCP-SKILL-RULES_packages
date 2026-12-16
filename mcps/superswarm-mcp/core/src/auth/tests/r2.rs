@@ -118,6 +118,56 @@ async fn discovery_uses_only_an_exact_configured_authority() -> Result<()> {
 }
 
 #[tokio::test]
+async fn https_hops_do_not_change_registered_callbacks_or_open_other_http_origins() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    let gateway = service(&app);
+    let challenge = pkce(&"v".repeat(43));
+    for (redirect, targets) in [
+        (CALLBACK, "https:"),
+        (
+            "http://127.0.0.1:9876/return",
+            "http://127.0.0.1:9876 https:",
+        ),
+        (
+            "http://localhost:9876/return",
+            "http://localhost:9876 https:",
+        ),
+    ] {
+        let client = dynamic_client(&gateway, redirect, "多跳回调测试").await?;
+        let client_id = text(&client, "client_id")?;
+        for destination in [
+            redirect,
+            "https://client.example.com/callback?existing=2",
+            "https://second.example.com/finish",
+            "http://127.0.0.1:9876/other",
+            "http://127.0.0.1:9877/return",
+        ] {
+            let fields = authorization_fields(client_id, destination, &challenge, FIRST_ACCOUNT);
+            let request = Request::get(format!("/oauth/authorize?{}", encoded(&fields)))
+                .body(Body::empty())?;
+            let page = call(&gateway, request).await;
+            if destination != redirect {
+                assert_eq!(page.status(), StatusCode::BAD_REQUEST);
+                assert!(!page.headers().contains_key(header::LOCATION));
+                assert_eq!(response_json(page).await?["error"], "invalid_redirect_uri");
+                continue;
+            }
+            assert_eq!(page.status(), StatusCode::OK);
+            assert_eq!(
+                page.headers()["content-security-policy"].to_str()?,
+                format!(
+                    "default-src 'none'; form-action 'self' {targets}; frame-ancestors 'none'; base-uri 'none'"
+                )
+            );
+            let html = String::from_utf8(to_bytes(page.into_body(), 32_768).await?.to_vec())?;
+            assert!(html.contains(r#"<form method="post" action="/oauth/authorize">"#));
+            assert!(!html.contains("formaction="));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn oauth_forms_through_public_gateway_use_secondary_ingress_and_default_refresh() -> Result<()>
 {
     let (_directory, app) = test_app()?;
@@ -169,7 +219,7 @@ async fn oauth_forms_through_public_gateway_use_secondary_ingress_and_default_re
     assert!(
         page.headers()["content-security-policy"]
             .to_str()?
-            .contains("form-action 'self' https://client.example.com;")
+            .contains("form-action 'self' https:;")
     );
     assert!(
         !page
@@ -199,6 +249,11 @@ async fn oauth_forms_through_public_gateway_use_secondary_ingress_and_default_re
     let approved = browser_form(&gateway, "/oauth/authorize", SECONDARY, &approval_fields).await?;
     browser_response(&approved, SECONDARY, StatusCode::SEE_OTHER);
     assert_eq!(approved.headers()["referrer-policy"], "no-referrer");
+    assert!(
+        approved.headers()[header::LOCATION]
+            .to_str()?
+            .starts_with(&format!("{CALLBACK}&"))
+    );
     let code = redirect_fields(&approved)?
         .remove("code")
         .context("缺少授权码")?;

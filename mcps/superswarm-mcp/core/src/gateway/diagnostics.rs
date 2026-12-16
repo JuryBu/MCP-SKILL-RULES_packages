@@ -82,6 +82,7 @@ pub(super) fn summary(body: &[u8], reply: Option<&Value>) -> Summary {
 
 pub(super) async fn observe(mut request: Request, next: Next) -> Response {
     let path = match request.uri().path() {
+        "/oauth/token" => "oauth_token",
         "/mcp" => "mcp",
         path if path.starts_with("/mcp/") => "mcp_subpath",
         _ => return next.run(request).await,
@@ -110,7 +111,12 @@ pub(super) async fn observe(mut request: Request, next: Next) -> Response {
         .extensions_mut()
         .remove::<Summary>()
         .map(|value| value.0);
-    let record = json!({"time_ms":crate::now(),"http":http,"path":path,"protocol":protocol,"status":response.status().as_u16(),"rpc":rpc});
+    let mut record =
+        json!({"time_ms":crate::now(),"http":http,"path":path,"status":response.status().as_u16()});
+    if path != "oauth_token" {
+        record["protocol"] = json!(protocol);
+        record["rpc"] = json!(rpc);
+    }
     let _ = tokio::task::spawn_blocking(move || {
         let _ = writeln!(std::io::stderr().lock(), "superswarm_rpc {record}");
     })

@@ -484,9 +484,13 @@ async fn authorize_page(
          <label>审批码 <input type=\"password\" name=\"otp\" autocomplete=\"off\" maxlength=\"43\" required></label>\
          <button type=\"submit\">同意授权</button></form></main></body></html>"
     )).into_response());
+    let form_targets = if page.redirect_origin.starts_with("http://") {
+        format!("{} https:", page.redirect_origin)
+    } else {
+        "https:".to_owned()
+    };
     let Ok(policy) = HeaderValue::from_str(&format!(
-        "default-src 'none'; form-action 'self' {}; frame-ancestors 'none'; base-uri 'none'",
-        page.redirect_origin
+        "default-src 'none'; form-action 'self' {form_targets}; frame-ancestors 'none'; base-uri 'none'"
     )) else {
         return no_referrer(error(Failure::InvalidRedirectUri));
     };
