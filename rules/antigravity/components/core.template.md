@@ -38,7 +38,7 @@ Antigravity 2.0 无上下文进度条，`<CONTEXT_SUMMARY>` 接近全损——�
 | 极端复杂架构攻坚 / 终极盲点对抗审 | `swarm(model="gemini-4-carbon-high")`（主线为 Carbon 传 `inherit`） |
 | 跨模型纯代码 Review / 红蓝找盲点 | 主代理直调 `sandbox_codex`（后台 45s 轮询）/ `sandbox_council`（只议不改） |
 | 原创配图 / 多图编辑 / 跨厂商兜底 | 并行 `invoke_subagent(TypeName="image-generator")`（原尺寸存 `brain/<id>/`）；生图限流/多参考图或普通模型跨厂商兜底，在素材外发与预算授权内按 `SKILL.md` 用 `sandbox_agent`（先核 `server.info`/`models.get`） |
-| 云端重度并行 / 后台长跑 | 已装 `superswarm` 时用于长耗时多路并行/批量看图文档/多版建模（**随手小题与本端独审不乱派**，仅交获准外发独立材料）：先 `pool_status` 再 `swarm_spawn`（先 `collect` 后 `send`，早关页不算完工）；`dot`（默认可配 `GPT-6.3 Astra`+`persistent`，深度推理/架构审校）vs `gemini_web`（默认可配 `4_carbon`+`task`，无思考档，高并发多模态；`4_neon` 均衡、`4_hydrogen` 轻批长尾有波动）；详规与看板见 `SKILL.md` 及 `mcps/superswarm-mcp/README.md` |
+| 云端并行 / 力大砖飞长跑 | 已装 `superswarm` 时，**凡适合多路并行或后台铺开力大砖飞的活都鼓励直接用**（不限于举例；仅随手小题、未获准外发材料与原定本端独审不乱派）：先 `pool_status` 再 `swarm_spawn`（先 `collect` 后 `send`，早关页不算完工）；`dot`（可配 `GPT-6.3 Astra`+`persistent`，**顶尖智能**，主攻复杂建模/尖端数理/严审，池有空位常规活也能用）vs `gemini_web`（可配 `4_carbon`+`task`，网页无高思考档约中思考、略次 Astra 一档，**高并发力工军团**铺开探索/批量多模态，`4_neon` 均衡、`4_hydrogen` 轻批有波动）；详规看板见 `SKILL.md` 与 `mcps/superswarm-mcp/README.md` |
 | 跨端协作 / 外部 IM 与辅助对话 | `communication-core`（跨端/外部 IM）；`agentapi`（同端辅助，不乱开新帖） |
 
 - **真并行与防断**：派子代理同拍做自留活并**先完先检**，做空后挂 `120～180s` 短 Timer；长工程首拍挂 `*/8` 防断，完工/待操作/真阻塞/暂停前必 `kill` 并 `list` 读回。跨机同宿主直联，伙伴仅限本机内部（无本机伙伴则单端主攻）；切活、栓安全瘾与转单端见 `engineering-workflow.md`。
