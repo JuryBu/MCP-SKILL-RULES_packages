@@ -31,6 +31,8 @@ import {
   verifySelectedModeAndModel,
 } from '../src/browser/gemini-driver.mjs';
 import { LocalBridgeServer } from '../src/control/local-bridge.mjs';
+import { RunnerEngine, extractGatewayErrorCode, isSessionRenewRequired } from '../src/engine/runner-engine.mjs';
+import { MemoryGuard } from '../src/system/memory-guard.mjs';
 import { MockGatewayServer } from './mock-gateway.mjs';
 
 function makeTempDir(prefix) {
@@ -468,6 +470,139 @@ test('ChromePool 冷却自动到期、TOCTOU 保护、防误杀补登/复查，�
     } finally {
       await bridge.stop();
     }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('S2.4 联调小加固：error.code 嵌套细判、启动首拍立即心跳、秒返空租约退避与 local_bridge_started 去重', async () => {
+  // 1. 嵌套 payload.error.code 细判，严防 409 STALE_GENERATION 误触发整会话重注册
+  assert.equal(
+    extractGatewayErrorCode({ statusCode: 409, payload: { ok: false, error: { code: 'SESSION_RENEW_REQUIRED' } } }),
+    'SESSION_RENEW_REQUIRED',
+  );
+  assert.equal(isSessionRenewRequired({ statusCode: 409, payload: { ok: false, error: { code: 'SESSION_RENEW_REQUIRED' } } }), true);
+  assert.equal(isSessionRenewRequired({ statusCode: 409, payload: { ok: false, error: { code: 'SESSION_SUPERSEDED' } } }), true);
+  assert.equal(isSessionRenewRequired({ statusCode: 409, payload: { ok: false, error: { code: 'STALE_GENERATION' } } }), false);
+  assert.equal(isSessionRenewRequired({ statusCode: 403, payload: { ok: false, error: { code: 'RUNNER_FORBIDDEN' } } }), false);
+  assert.equal(isSessionRenewRequired({ statusCode: 400, payload: { ok: false, error: { code: 'INVALID_REQUEST' } } }), false);
+  assert.equal(isSessionRenewRequired({ statusCode: 409 }), true);
+  assert.equal(isSessionRenewRequired({ statusCode: 401 }), true);
+
+  // 2. 启动后首拍立即心跳：确保 heartbeat 先于 pull_lease 抵达，且秒返 empty_lease 触发退避防空转
+  const tmpRoot = makeTempDir('startup-hb-backoff');
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      machineRole: 'training',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+      heartbeatIntervalSec: 60,
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    const memoryGuard = new MemoryGuard({
+      minAvailRamMb: 0,
+      sampleFn: () => ({ totalRamMb: 24120, availRamMb: 8192, memLoadPct: 66, source: 'test' }),
+    });
+    const callOrder = [];
+    let pullCount = 0;
+    const fakeGateway = {
+      register: async () => {
+        callOrder.push('register');
+        return { session_gen: 1, heartbeat_interval_sec: 60, offline_threshold_sec: 20, early_close_verified: false };
+      },
+      heartbeat: async () => {
+        callOrder.push('heartbeat');
+        return { ok: true, drain: false, release_pages: [], steer_dispatches: [] };
+      },
+      pullLease: async () => {
+        callOrder.push('pull_lease');
+        pullCount += 1;
+        return { lease: null };
+      },
+      reconcileQuery: async () => ({ directives: [] }),
+      destroy: () => {},
+    };
+    const fakeDriver = {
+      hasActivePage: () => false,
+      getActivePageCount: () => 0,
+      closeAllPages: async () => {},
+    };
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway: fakeGateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver: fakeDriver,
+      eventLogger,
+      fastEmptyPullThresholdMs: 500,
+      fastEmptyPullBackoffMs: 90,
+    });
+    await engine.start();
+    await new Promise((r) => setTimeout(r, 220));
+    await engine.stop();
+
+    assert.equal(callOrder[0], 'register');
+    assert.equal(callOrder[1], 'heartbeat', '启动后首拍心跳必须严格早于 pull_lease 发出');
+    assert.equal(callOrder[2], 'pull_lease');
+    assert.ok(pullCount >= 1 && pullCount <= 4, `秒返 empty_lease 必须受退避节流，实测拉单次数=${pullCount}`);
+
+    // 3. dev_fallback 首拍心跳收到 drain=true 时立刻优雅退出，零多余 pull_lease
+    const fbCfg = loadConfig({
+      dataRoot: tmpRoot,
+      machineRole: 'dev_fallback',
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+      heartbeatIntervalSec: 60,
+    });
+    let fbPulls = 0;
+    let drainCompleted = false;
+    const fbEngine = new RunnerEngine({
+      config: fbCfg,
+      gateway: {
+        register: async () => ({ session_gen: 1, heartbeat_interval_sec: 60, offline_threshold_sec: 20 }),
+        heartbeat: async () => ({ ok: true, drain: true, release_pages: [], steer_dispatches: [] }),
+        pullLease: async () => {
+          fbPulls += 1;
+          return { lease: null };
+        },
+        reconcileQuery: async () => ({ directives: [] }),
+        destroy: () => {},
+      },
+      ledger: new RunnerLedger({ ledgerPath: fbCfg.paths.ledgerPath }),
+      memoryGuard,
+      jobLauncher,
+      chromePool: new ChromePool({ config: fbCfg, jobLauncher, eventLogger }),
+      driver: fakeDriver,
+      eventLogger,
+      hooks: {
+        onDrainComplete: async () => {
+          drainCompleted = true;
+        },
+      },
+    });
+    await fbEngine.start();
+    assert.equal(drainCompleted, true);
+    assert.equal(fbPulls, 0, 'dev_fallback 首拍心跳即排空退出时不得发出多余 pull_lease');
+
+    // 4. LocalBridgeServer.start() 仅落盘恰好 1 条 local_bridge_started 事件
+    const bridgeLogPath = path.join(tmpRoot, 'bridge-dedupe.jsonl');
+    const bridgeLogger = new EventLogger({ filePath: bridgeLogPath });
+    const bridge = new LocalBridgeServer({
+      host: '127.0.0.1',
+      port: 0,
+      getStatus: () => ({ ok: true }),
+      getSlots: () => [],
+      eventLogger: bridgeLogger,
+    });
+    await bridge.start();
+    await bridge.stop();
+    const lines = fs.readFileSync(bridgeLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const startedEvents = lines.filter((e) => e.event_type === 'local_bridge_started');
+    assert.equal(startedEvents.length, 1);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

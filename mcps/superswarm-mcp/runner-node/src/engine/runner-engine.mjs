@@ -36,20 +36,47 @@ function isExplicitTaskTerminalStatus(raw) {
   return s === 'completed' || s === 'cancelled' || s === 'failed' || s === 'expired';
 }
 
-function isSessionRenewRequired(errOrResp) {
-  if (!errOrResp) return false;
-  if (errOrResp.statusCode === 401 || errOrResp.statusCode === 409) {
-    return true;
-  }
+const SESSION_RENEW_CODES = new Set([
+  'SESSION_RENEW_REQUIRED',
+  'SESSION_SUPERSEDED',
+]);
+
+/**
+ * 提取网关错误响应中的显式业务错误码（兼容顶层字段及 RC6/S2.4 的 payload.error.code 嵌套结构）。
+ */
+export function extractGatewayErrorCode(errOrResp) {
+  if (!errOrResp || typeof errOrResp !== 'object') return null;
   const candidates = [
-    errOrResp.code,
-    errOrResp.error,
-    errOrResp.reason,
+    errOrResp.payload?.error?.code,
     errOrResp.payload?.code,
-    errOrResp.payload?.error,
+    typeof errOrResp.payload?.error === 'string' ? errOrResp.payload.error : null,
     errOrResp.payload?.reason,
+    errOrResp.error?.code,
+    errOrResp.code,
+    typeof errOrResp.error === 'string' ? errOrResp.error : null,
+    errOrResp.reason,
   ];
-  return candidates.some((v) => String(v || '').toUpperCase() === 'SESSION_RENEW_REQUIRED');
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim().toUpperCase();
+    }
+  }
+  return null;
+}
+
+/**
+ * 判定响应或异常是否明确要求重新注册会话：
+ * - 命中 SESSION_RENEW_REQUIRED / SESSION_SUPERSEDED 必返回 true；
+ * - 若携带明确非会话业务码（如 409 STALE_GENERATION、403 RUNNER_FORBIDDEN 等），严禁误触发全会话重注册；
+ * - 未携带显式业务码时，向下兼容裸 HTTP 401 / 409。
+ */
+export function isSessionRenewRequired(errOrResp) {
+  if (!errOrResp || typeof errOrResp !== 'object') return false;
+  const explicitCode = extractGatewayErrorCode(errOrResp);
+  if (explicitCode) {
+    return SESSION_RENEW_CODES.has(explicitCode);
+  }
+  return errOrResp.statusCode === 401 || errOrResp.statusCode === 409;
 }
 
 export class RunnerEngine {
@@ -63,6 +90,8 @@ export class RunnerEngine {
     driver,
     eventLogger,
     hooks = {},
+    fastEmptyPullThresholdMs = 500,
+    fastEmptyPullBackoffMs = 1000,
   }) {
     this.config = config;
     this.gateway = gateway;
@@ -73,6 +102,8 @@ export class RunnerEngine {
     this.driver = driver;
     this.eventLogger = eventLogger;
     this.hooks = hooks;
+    this.fastEmptyPullThresholdMs = Math.max(0, Number(fastEmptyPullThresholdMs) || 0);
+    this.fastEmptyPullBackoffMs = Math.max(0, Number(fastEmptyPullBackoffMs) || 0);
 
     this.bootInstanceId = `boot_${crypto.randomUUID()}`;
     this.sessionGen = 0;
@@ -1270,8 +1301,27 @@ export class RunnerEngine {
 
     if (!this.running) return;
 
+    // 注册后立即发送首拍心跳，消除启动前一个心跳周期内网关判定 offline 与 pull_lease 空转窗口
+    await this._runImmediateHeartbeatAfterRegister('startup');
+    if (!this.running) return;
+
     this.scheduleNextHeartbeat();
     this.pullLoopPromise = this.runPullLoop();
+  }
+
+  /**
+   * 在注册或重注册完成后立即补发一拍心跳，让核心第一时间收到 heartbeat_seq 与可用内存并置位在线。
+   */
+  async _runImmediateHeartbeatAfterRegister(trigger = 'startup') {
+    if (!this.running) return;
+    try {
+      await this.runHeartbeatOnce();
+    } catch (err) {
+      this.eventLogger?.emit('immediate_heartbeat_error', {
+        trigger,
+        error: err?.message || 'unknown',
+      }, 'warn');
+    }
   }
 
   scheduleNextHeartbeat() {
@@ -1290,6 +1340,7 @@ export class RunnerEngine {
         if (isSessionRenewRequired(err)) {
           try {
             await this.ensureRegistered();
+            await this._runImmediateHeartbeatAfterRegister('heartbeat_reregister');
           } catch (reErr) {
             this.eventLogger?.emit('reregister_error', { error: reErr?.message || 'unknown' }, 'warn');
           }
@@ -1305,21 +1356,36 @@ export class RunnerEngine {
     let backoffMs = DEFAULTS.BACKOFF_BASE_MS;
     while (this.running) {
       try {
+        const pullStartedAt = Date.now();
         const res = await this.pullAndProcessOnce({ signal: this.abortController.signal });
+        const pullElapsedMs = Date.now() - pullStartedAt;
         backoffMs = DEFAULTS.BACKOFF_BASE_MS;
-        if (!res.pulled && res.skippedReason !== 'empty_lease') {
-          await sleep(1500, this.abortController.signal).catch(() => {});
+        if (!res.pulled) {
+          if (res.skippedReason !== 'empty_lease') {
+            await sleep(1500, this.abortController.signal).catch(() => {});
+          } else if (this.fastEmptyPullBackoffMs > 0 && pullElapsedMs < this.fastEmptyPullThresholdMs) {
+            // 网关秒返空租约（如暂未准入、冷却或排空态）时主动退避，避免紧循环刷爆拉单计数
+            await sleep(this.fastEmptyPullBackoffMs, this.abortController.signal).catch(() => {});
+          }
         }
       } catch (err) {
         if (!this.running || err?.code === 'ABORT_ERR') break;
         if (isSessionRenewRequired(err)) {
           this.eventLogger?.emit('pull_session_superseded_reregister', {
             status_code: err?.statusCode ?? null,
-            code: err?.payload?.code || err?.code || 'SESSION_RENEW_REQUIRED',
+            code: extractGatewayErrorCode(err) || 'SESSION_RENEW_REQUIRED',
           }, 'warn');
-          await this.ensureRegistered().catch((reErr) => {
-            this.eventLogger?.emit('reregister_error', { error: reErr?.message || 'unknown' }, 'warn');
-          });
+          let renewed = false;
+          await this.ensureRegistered()
+            .then(() => {
+              renewed = true;
+            })
+            .catch((reErr) => {
+              this.eventLogger?.emit('reregister_error', { error: reErr?.message || 'unknown' }, 'warn');
+            });
+          if (renewed) {
+            await this._runImmediateHeartbeatAfterRegister('pull_reregister');
+          }
           continue;
         }
         this.eventLogger?.emit('pull_lease_error', {

@@ -190,7 +190,6 @@ async function cmdRun(config) {
   });
 
   const listening = await bridge.start();
-  eventLogger.emit('local_bridge_started', { host: listening.host, port: listening.port });
 
   const shutdown = async (signalName) => {
     eventLogger.emit('runner_shutdown_signal', { signal: signalName });
