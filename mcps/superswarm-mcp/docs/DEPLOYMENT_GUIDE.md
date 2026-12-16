@@ -412,6 +412,8 @@ keep_warm_slots = 1
 idle_browser_close_sec = 300
 local_bridge_port = 19890     # 仅监听 127.0.0.1:19890..19899
 prefer_ipv4 = true            # 推荐保持 true，避免 IPv6 无出口时 16s 回退卡顿
+# auto_approve_sandbox_run_command = false  # V2.1.2 可选开关（默认 false）；经维护者显式开启 true 后，静默巡检仅对 Gemini 云端一次性沙箱的活跃「运行命令 / Run command」确认卡自动放行，严禁触碰任何 MCP/账号/OAuth 等非沙箱确认
+# max_auto_approvals_per_task = 8           # 单任务自动放行封顶次数（防死循环）
 # core_exe_path = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm\\bin\\superswarm-core.exe"
 # proxy_url = "http://127.0.0.1:7890"  # 若需经显式 HTTP 代理访问公网网关时启用；系统 TUN 模式留空即可
 
@@ -583,7 +585,7 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 | 客户端看不到 6 个工具 | 改完配置未重启客户端，或 `SUPERSWARM_DATA_ROOT` 非绝对路径 | 运行 `generate_client_snippet.py --probe` 验证二进制正常，再完整重启对应客户端 |
 | 公网 `/.well-known` 返回 `403` / 超时 | Cloudflare Bot 防护拦截、域名未切 HTTP/2 或本地代理未放通 | 检查 Cloudflare Bots/AI 放行设置；隧道启动加 `--protocol http2`；检查 `logs/tunnel-stderr.log` |
 | `dot` 任务长期滞留 `queued` 至 900s 过期 | ① OpenAI 平台侧偶发异步批处理/静默吞唤醒（Webhook 返回 `200 OK` 但后台未唤醒）；② 高强度长跑后同一订阅监听对话上下文过长变钝或达到单号日限；③ 未完成 `task.available` 事件订阅 | V2.1.1 起核心已内置 90s/240s 有限补铃（最多 2 次）及单槽连空 2 单自动 15 分钟短冷却导流（恢复领单或手动解冷即清零）；如单号仍持续未醒，请到 ChatGPT 对应 `dot` 对话发一句短消息激活或每隔 1～2 天在高负载号上新建干净监听对话减轻上下文包袱，必要时也可用 `pool_manage(action="set_account_state", principal_id="dot_1", state="cooldown", cooldown_seconds=1800)` 手动临时导流 |
-| Gemini 派单偶发卡死或弹确认框 | 连接器 12 项工具中有部分（尤其是 `heartbeat_task` / `release_task`）仍为「始终询问」 | 用 `node ./src/cli.mjs login-slot <slot_id>` 打开对应隔离 Chrome，将 12/12 工具切为「始终允许」并刷新复核 |
+| Gemini 派单偶发卡死或弹确认框 | ① 连接器 12 项工具中有部分（尤其是 `heartbeat_task` / `release_task`）仍为「始终询问」；② 云端 Linux 容器运行 `rm -rf` / `LD_LIBRARY_PATH` 等命令触发 Google 自带「运行命令 / potentially unsafe」安全确认卡 | 情况 ①：用 `node ./src/cli.mjs login-slot <slot_id>` 打开对应隔离 Chrome，将 12/12 工具切为「始终允许」并刷新复核；情况 ②：V2.1.2 起核心在早关页静默满 90s 自动派发巡检并在 `swarm_collect` 露出 `approval_state`，如确认仅运行隔离云端容器命令，可在执行器私有 `config.toml` 的 `[runner]` 段显式开启 `auto_approve_sandbox_run_command = true`（非沙箱确认仍保持人工，绝不误点） |
 | 某 Gemini 槽位显示 `unknown_needs_reconcile` 且 `hard_free=0` | 发送确认阶段遇断网/重启触发 Fail-Closed 防双投保护 | 用无参 `swarm_collect({})` 找到对应任务号，核实网页端未在跑或已取回产物后，调 `swarm_release(task_ids=[...], force_reconcile=true)` 释放锁槽 |
 | 执行器报 `avail_ram_below_threshold` 暂不接单 | 执行器机实时物理可用内存低于 `min_avail_ram_mb`（默认 `3584 MiB`） | 属主动内存熔断保护，云端在途任务不受影响；待内存回升自动恢复接单，或按机器实况调优配置 |
 | 脱敏发布前自检 | 向共享仓库提交文档或代码前需防止私有信息混入 | 运行 `python mcps/superswarm-mcp/scripts/check_redaction.py mcps/superswarm-mcp`，确认 `0 findings` |
