@@ -28,6 +28,7 @@ import {
   checkPageForAuthOrChallenge,
   DomVerificationError,
   isSpecificChatUrl,
+  partitionUploadFilesByType,
   verifySelectedModeAndModel,
 } from '../src/browser/gemini-driver.mjs';
 import { LocalBridgeServer } from '../src/control/local-bridge.mjs';
@@ -387,6 +388,22 @@ test('GeminiDriver 风控/登录精准检测（聊天正文不误熔断）、裸
     }),
     DomVerificationError,
   );
+
+  // 中文界面真实按钮回读短名（Neon / Hydrogen / Carbon）与图片/文档上传分流
+  assert.doesNotThrow(() => verifySelectedModeAndModel({
+    observedMode: '任务',
+    observedModel: 'Hydrogen',
+    expectedMode: 'task',
+    expectedModel: '4_hydrogen',
+  }));
+  const partitioned = partitionUploadFilesByType([
+    'a.png',
+    'b.JPG',
+    'report.pdf',
+    'code.rs',
+  ]);
+  assert.deepEqual(partitioned.mediaFiles, ['a.png', 'b.JPG']);
+  assert.deepEqual(partitioned.docFiles, ['report.pdf', 'code.rs']);
 });
 
 test('ChromePool 冷却自动到期、TOCTOU 保护、防误杀补登/复查，且真实接线 LocalBridgeServer 无循环引用', async () => {

@@ -349,6 +349,44 @@ function isPermitGranted(permit) {
   return false;
 }
 
+const MEDIA_FILE_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.svg',
+  '.avif',
+  '.heic',
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.mkv',
+]);
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 将待上传本地文件按扩展名分为媒体类（图片/视频）与文档/代码类，
+ * 匹配真实 Gemini 页面中 `accept="image/*,video/*"` 与文档 `input[type="file"]` 分离的上传结构。
+ */
+export function partitionUploadFilesByType(filePaths) {
+  const mediaFiles = [];
+  const docFiles = [];
+  for (const fp of filePaths) {
+    const ext = path.extname(String(fp || '')).toLowerCase();
+    if (MEDIA_FILE_EXTENSIONS.has(ext)) {
+      mediaFiles.push(fp);
+    } else {
+      docFiles.push(fp);
+    }
+  }
+  return { mediaFiles, docFiles };
+}
+
 function buildModeCandidates(expectedMode) {
   const norm = normalizeModeLabel(expectedMode);
   if (norm === GEMINI_MODES.TASK) {
@@ -397,7 +435,14 @@ class PlaywrightPageAdapter {
       const context = contexts.length > 0 ? contexts[0] : await browser.newContext();
       page = await context.newPage();
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      await page.waitForTimeout(800);
+      // 等待 SPA 主编辑器或登录/验证特征首帧稳定，避免冷页面 800ms 尚未渲染完成
+      await page
+        .waitForSelector(
+          'rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], [data-test-id="bard-mode-menu-button"], input[type="email"]',
+          { timeout: 6000 },
+        )
+        .catch(() => {});
+      await page.waitForTimeout(400);
       return { page, browser };
     } catch (err) {
       if (page) {
@@ -466,16 +511,31 @@ class PlaywrightPageAdapter {
 
     if (mode) {
       const candidates = buildModeCandidates(mode);
+      let clicked = false;
       for (const label of candidates) {
-        const locator = page
-          .locator('button, [role="tab"], [role="radio"], [role="menuitem"], [role="option"]')
-          .filter({ hasText: label })
+        const exactPattern = new RegExp(`^\\s*${escapeRegExp(label)}\\s*$`, 'i');
+        const exactLocator = page
+          .locator('button[aria-pressed], button, [role="tab"], [role="radio"]')
+          .filter({ hasText: exactPattern })
           .first();
-        const visible = await locator.isVisible().catch(() => false);
-        if (visible) {
-          await locator.click({ timeout: 5000 }).catch(() => {});
-          await page.waitForTimeout(300);
+        if (await exactLocator.isVisible().catch(() => false)) {
+          await exactLocator.click({ timeout: 5000 }).catch(() => {});
+          await page.waitForTimeout(350);
+          clicked = true;
           break;
+        }
+      }
+      if (!clicked) {
+        for (const label of candidates) {
+          const fallbackLocator = page
+            .locator('button[aria-pressed], [role="tab"], [role="radio"], [role="menuitem"], [role="option"]')
+            .filter({ hasText: label })
+            .first();
+          if (await fallbackLocator.isVisible().catch(() => false)) {
+            await fallbackLocator.click({ timeout: 5000 }).catch(() => {});
+            await page.waitForTimeout(350);
+            break;
+          }
         }
       }
       observedMode = await this._readActiveMode(page);
@@ -485,30 +545,32 @@ class PlaywrightPageAdapter {
       const modelTrigger = page
         .locator(
           [
+            '[data-test-id="bard-mode-menu-button"]',
+            'bard-mode-switcher button',
+            'button[aria-label*="模式选择器"]',
+            'button[aria-label*="mode picker" i]',
             'button[data-test-id*="model"]',
             'button[aria-label*="model" i]',
             'button[aria-label*="模型"]',
-            'bard-mode-switcher button',
-            '[data-test-id="bard-mode-menu-button"]',
           ].join(', '),
         )
         .first();
       const triggerVisible = await modelTrigger.isVisible().catch(() => false);
       if (triggerVisible) {
         await modelTrigger.click({ timeout: 5000 }).catch(() => {});
-        await page.waitForTimeout(300);
+        await page.waitForTimeout(400);
       }
 
       const candidates = buildModelCandidates(model);
       for (const label of candidates) {
         const option = page
-          .locator('[role="menuitem"], [role="option"], button, li')
+          .locator('gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button, li')
           .filter({ hasText: label })
           .first();
         const visible = await option.isVisible().catch(() => false);
         if (visible) {
           await option.click({ timeout: 5000 }).catch(() => {});
-          await page.waitForTimeout(300);
+          await page.waitForTimeout(400);
           break;
         }
       }
@@ -522,12 +584,21 @@ class PlaywrightPageAdapter {
     return page
       .evaluate(() => {
         const activeSelectors = [
+          'button[aria-pressed="true"]',
           '[role="tab"][aria-selected="true"]',
           '[role="radio"][aria-checked="true"]',
-          'button[aria-pressed="true"]',
           '[data-test-id*="mode"][aria-selected="true"]',
           '[data-test-id*="mode"][aria-pressed="true"]',
         ];
+        for (const sel of activeSelectors) {
+          const nodes = document.querySelectorAll(sel);
+          for (const el of nodes) {
+            const txt = (el.textContent || '').trim();
+            if (txt && /^(对话|任务|chat|tasks?)$/i.test(txt)) {
+              return txt;
+            }
+          }
+        }
         for (const sel of activeSelectors) {
           const el = document.querySelector(sel);
           if (el && (el.textContent || '').trim()) {
@@ -543,9 +614,11 @@ class PlaywrightPageAdapter {
     return page
       .evaluate(() => {
         const selectors = [
-          'button[data-test-id*="model"]',
           '[data-test-id="bard-mode-menu-button"]',
           'bard-mode-switcher button',
+          'button[aria-label*="模式选择器"]',
+          'button[aria-label*="mode picker" i]',
+          'button[data-test-id*="model"]',
           'button[aria-label*="model" i]',
           'button[aria-label*="模型"]',
         ];
@@ -568,11 +641,22 @@ class PlaywrightPageAdapter {
       }
     }
 
-    let fileInput = page.locator('input[type="file"]').first();
-    const count = await fileInput.count().catch(() => 0);
-    if (count > 0) {
-      await fileInput.setInputFiles(filePaths);
-      await page.waitForTimeout(500);
+    const totalInputs = await page.locator('input[type="file"]').count().catch(() => 0);
+    if (totalInputs > 0) {
+      const { mediaFiles, docFiles } = partitionUploadFilesByType(filePaths);
+      const mediaInput = page.locator('input[type="file"][accept*="image" i]').first();
+      const docInput = page.locator('images-files-uploader input[type="file"], input[type="file"]:not([accept*="image" i])').first();
+      const hasMediaInput = (await mediaInput.count().catch(() => 0)) > 0;
+      const hasDocInput = (await docInput.count().catch(() => 0)) > 0;
+
+      if (mediaFiles.length > 0) {
+        await (hasMediaInput ? mediaInput : page.locator('input[type="file"]').first()).setInputFiles(mediaFiles);
+        await page.waitForTimeout(700);
+      }
+      if (docFiles.length > 0) {
+        await (hasDocInput ? docInput : page.locator('input[type="file"]').first()).setInputFiles(docFiles);
+        await page.waitForTimeout(700);
+      }
       return;
     }
 
