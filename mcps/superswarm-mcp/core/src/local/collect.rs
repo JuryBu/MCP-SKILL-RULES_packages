@@ -14,6 +14,7 @@ use std::{
 };
 use tokio::time::{Instant, sleep};
 
+mod approval;
 mod compact;
 mod detail;
 mod selection;
@@ -352,11 +353,12 @@ pub(super) fn browse_page(
     filter: &str,
     prefix: &str,
     limit: usize,
+    at: u64,
     envelope: usize,
 ) -> Result<Value> {
     let (page, _) = compact::pack(
         tasks.len().min(limit),
-        now(),
+        at,
         envelope,
         |consumed| tasks[..consumed].iter().map(|(_, task)| task).collect(),
         |page, consumed| {
@@ -477,6 +479,16 @@ fn progress_summary(task: &Value) -> Option<&str> {
     task["progress"]["summary"]
         .as_str()
         .or_else(|| task["progress_summary"].as_str())
+}
+
+pub(super) fn progress_preview(task: &Value, at: u64) -> Option<&str> {
+    let progress = progress_summary(task);
+    if let Some(hint) =
+        approval::ApprovalState::from_task(task, at).and_then(|state| state.preview(task, progress))
+    {
+        return Some(hint);
+    }
+    progress
 }
 
 fn progress_percent(task: &Value) -> Value {

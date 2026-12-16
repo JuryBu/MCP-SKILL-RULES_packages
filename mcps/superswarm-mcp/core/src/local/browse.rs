@@ -1,5 +1,5 @@
-use super::{MAX_BATCH, flag, uint};
-use crate::{App, Tx, ident, lifecycle, phase};
+use super::{MAX_BATCH, collect, flag, uint};
+use crate::{App, Tx, ident, lifecycle, now, phase};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
@@ -75,19 +75,21 @@ pub(super) async fn list(app: &App, args: &Value, envelope: usize) -> Result<Val
     let limit = uint(args, "limit", MAX_BATCH as u64, 1, MAX_BATCH as u64)? as usize;
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
+        let at = now();
         let mut verify = Vec::new();
         let tasks = snapshot(
             &app,
             filter,
             before,
             limit + 1,
+            at,
             checks.then_some(&mut verify),
         )?;
         let page =
-            super::collect::browse_page(tasks, filter.label(), filter.prefix(), limit, envelope)?;
+            collect::browse_page(tasks, filter.label(), filter.prefix(), limit, at, envelope)?;
         let returned = page["rows"].as_array().context("COLLECT_FAILED")?.len();
         for task in verify.iter().take(returned) {
-            super::collect::verify_manifest(&app, task)?;
+            collect::verify_manifest(&app, task)?;
         }
         Ok(page)
     })
@@ -100,13 +102,14 @@ fn snapshot(
     filter: Filter,
     before: Option<u64>,
     limit: usize,
+    at: u64,
     mut verify: Option<&mut Vec<Value>>,
 ) -> Result<Vec<(u64, Value)>> {
     app.read(|tx| {
         tx.browse_tasks(matches!(filter, Filter::Active), before, limit)?
             .into_iter()
             .map(|(seq, task)| {
-                let projected = project(tx, &task)?;
+                let projected = project(tx, &task, at)?;
                 if let Some(records) = &mut verify {
                     records.push(task);
                 }
@@ -116,7 +119,7 @@ fn snapshot(
     })
 }
 
-fn project(tx: &Tx<'_>, task: &Value) -> Result<Value> {
+fn project(tx: &Tx<'_>, task: &Value, at: u64) -> Result<Value> {
     let id = task["id"]
         .as_str()
         .filter(|id| ident(id))
@@ -140,9 +143,7 @@ fn project(tx: &Tx<'_>, task: &Value) -> Result<Value> {
             .filter(|percent| *percent <= 100)
     };
     let expires_at = task["lease_expires_at"].as_u64();
-    let summary = task["progress"]["summary"]
-        .as_str()
-        .or_else(|| task["progress_summary"].as_str());
+    let summary = collect::progress_preview(task, at);
     let artifact_count = task["manifest"].as_array().map_or(0, Vec::len);
     Ok(json!({
         "id": id, "name": task["name"].as_str(), "provider": provider, "status": status,

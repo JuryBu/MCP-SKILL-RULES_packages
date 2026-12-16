@@ -1,4 +1,6 @@
-use super::{browse_page, collect, detail::task_metadata, size};
+use super::{
+    browse_page, collect, detail::task_metadata, progress_preview, progress_summary, size,
+};
 use crate::{App, now, sha, test_app};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -59,6 +61,7 @@ fn cell<'reply>(reply: &'reply Value, row: usize, column: &str) -> &'reply Value
 
 #[test]
 fn browse_page_keeps_the_original_task_id_and_seeks_after_the_last_emitted_row() -> Result<()> {
+    let at = now();
     let tasks = (0..4)
         .map(|index| {
             let mut task = fixture(index, u64::MAX);
@@ -69,20 +72,20 @@ fn browse_page_keeps_the_original_task_id_and_seeks_after_the_last_emitted_row()
             (100 - index as u64, task)
         })
         .collect::<Vec<_>>();
-    let single = browse_page(tasks.clone(), "recent", "r:", 1, 0)?;
+    let single = browse_page(tasks.clone(), "recent", "r:", 1, at, 0)?;
     let body = serde_json::to_string(&single)?;
     let envelope = 9_600 - body.len() - serde_json::to_string(&body)?.len();
-    let page = browse_page(tasks.clone(), "recent", "r:", 3, envelope)?;
+    let page = browse_page(tasks.clone(), "recent", "r:", 3, at, envelope)?;
     assert_eq!(page, single);
     assert_eq!(page["columns"].as_array().unwrap().len(), 13);
     assert_eq!(cell(&page, 0, "task_id"), &tasks[0].1["id"]);
     assert_eq!(cell(&page, 0, "slot_alias"), "dot_slot_42");
     assert_eq!(page["status_filter"], "recent");
     assert_eq!(page["next_cursor"], "r:00000000000000000100");
-    let final_page = browse_page(tasks[3..].to_vec(), "active", "a:", 3, 0)?;
+    let final_page = browse_page(tasks[3..].to_vec(), "active", "a:", 3, at, 0)?;
     assert_eq!(cell(&final_page, 0, "task_id"), &tasks[3].1["id"]);
     assert!(final_page["next_cursor"].is_null());
-    let empty_page = browse_page(vec![], "active", "a:", 3, 0)?;
+    let empty_page = browse_page(vec![], "active", "a:", 3, at, 0)?;
     assert_eq!(empty_page["columns"], page["columns"]);
     assert_eq!(empty_page["rows"], json!([]));
     assert_eq!(empty_page["status_filter"], "active");
@@ -299,6 +302,159 @@ async fn legacy_views_keep_object_rows_and_share_field_verification_and_activity
     let expired = collect(&app, &json!({"task_ids": [id], "view": "compact"})).await?;
     assert_eq!(cell(&expired, 0, "error_code"), "LEASE_EXPIRED");
     assert!(cell(&expired, 0, "lease_remaining_sec").is_null());
+    Ok(())
+}
+
+fn approval_fixture(at: u64) -> Value {
+    let mut task = fixture(7, at);
+    let observed = at.saturating_sub(1_000);
+    task["mode"] = json!("task");
+    task["manifest"] = json!([]);
+    task["lease_generation"] = json!(12);
+    task["progress"] = json!({"at":observed - 1,"summary":"已有进度","percent":63});
+    task["runner_approval"] = json!({
+        "outcome":"waiting_approval","approval_kind":"sandbox_run_command",
+        "at":observed,"lease_generation":12,"detail":"approval-private-tripwire",
+    });
+    task
+}
+
+#[tokio::test]
+async fn approval_state_and_previews_follow_the_latest_local_observation() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let mut task = approval_fixture(now());
+    let observed = task["runner_approval"]["at"].as_u64().unwrap();
+    let id = task["id"].as_str().unwrap().to_owned();
+    app.write(|tx| tx.save_task(&task))?;
+    for view in ["summary", "tail", "full"] {
+        let page = collect(&app, &json!({"task_ids":[id],"view":view})).await?;
+        let row = &page["tasks"][0];
+        assert_eq!(
+            row["approval_state"],
+            json!({"outcome":"waiting_approval","approval_kind":"sandbox_run_command",
+                "at":observed,"auto_count":0})
+        );
+        assert_eq!(row["progress"], "已有进度");
+        assert!(!page.to_string().contains("approval-private-tripwire"));
+    }
+    let compact = json!({"task_ids":[id],"view":"compact"});
+    let waiting = collect(&app, &compact).await?;
+    assert_eq!(
+        cell(&waiting, 0, "progress_preview"),
+        "等待网页确认（运行命令）"
+    );
+
+    task["runner_approval"]["outcome"] = json!("auto_approved");
+    task["approval_auto_count"] = json!(1);
+    app.write(|tx| tx.save_task(&task))?;
+    let handled = collect(&app, &compact).await?;
+    assert_eq!(
+        cell(&handled, 0, "progress_preview"),
+        "已自动放行云端沙箱运行命令确认"
+    );
+
+    task["progress"] = json!({"at":observed + 1,"summary":"继续核对结果","percent":70});
+    app.write(|tx| tx.save_task(&task))?;
+    let progressed = collect(&app, &compact).await?;
+    assert_eq!(cell(&progressed, 0, "progress_preview"), "继续核对结果");
+    assert_eq!(cell(&progressed, 0, "percent"), 70);
+    let summary = json!({"task_ids":[id],"view":"summary"});
+    let auto = collect(&app, &summary).await?;
+    assert_eq!(
+        auto["tasks"][0]["approval_state"],
+        json!({"outcome":"auto_approved","approval_kind":"sandbox_run_command",
+            "at":observed,"auto_count":1})
+    );
+
+    task["runner_approval"] = json!({
+        "outcome":"waiting_approval","approval_kind":"other_confirmation",
+        "at":observed + 2,"lease_generation":12
+    });
+    app.write(|tx| tx.save_task(&task))?;
+    let waiting_again = collect(&app, &compact).await?;
+    assert_eq!(
+        cell(&waiting_again, 0, "progress_preview"),
+        "等待网页人工确认"
+    );
+    task["progress"]["at"] = json!(observed + 3);
+    app.write(|tx| tx.save_task(&task))?;
+    let continued = collect(&app, &compact).await?;
+    assert_eq!(cell(&continued, 0, "progress_preview"), "继续核对结果");
+    let active = collect(&app, &summary).await?;
+    assert!(active["tasks"][0].get("approval_state").is_none());
+    task["runner_approval"] =
+        json!({"outcome":"clear","approval_kind":null,"at":observed + 3,"lease_generation":12});
+    app.write(|tx| tx.save_task(&task))?;
+    let cleared = collect(&app, &compact).await?;
+    assert_eq!(cell(&cleared, 0, "progress_preview"), "继续核对结果");
+    let clear = collect(&app, &summary).await?;
+    assert_eq!(
+        clear["tasks"][0]["approval_state"],
+        json!({"outcome":"clear","approval_kind":null,"at":observed + 3,"auto_count":1})
+    );
+    assert_eq!(
+        app.read(|tx| tx.require(&format!("task:{id}")))?["runner_approval"],
+        task["runner_approval"]
+    );
+    Ok(())
+}
+
+#[test]
+fn approval_state_rejects_stale_legacy_and_invalid_observations() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let at = 200_000;
+    let task = approval_fixture(at);
+    for (pointer, value) in [
+        ("/lease_generation", json!(13)),
+        ("/lease_expires_at", json!(at)),
+        ("/lease_expires_at", Value::Null),
+        ("/internal_phase", json!("completed")),
+        ("/internal_phase", json!("expired")),
+        ("/internal_phase", json!("unknown_needs_reconcile")),
+        ("/mode", json!("chat")),
+        ("/provider", json!("dot")),
+        ("/runner_approval/outcome", json!("clear")),
+        ("/runner_approval/outcome", json!("unknown")),
+        (
+            "/runner_approval/approval_kind",
+            json!("approval-private-tripwire"),
+        ),
+        ("/runner_approval/approval_kind", Value::Null),
+        ("/runner_approval/at", json!("unexpected")),
+        ("/runner_approval", Value::Null),
+    ] {
+        let mut invalid = task.clone();
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            task_metadata(&app, &invalid, &Value::Null, true, at)
+                .get("approval_state")
+                .is_none(),
+            "{pointer}"
+        );
+        assert_eq!(
+            progress_preview(&invalid, at),
+            progress_summary(&invalid),
+            "{pointer}"
+        );
+    }
+    let mut auto = task;
+    auto["runner_approval"]["outcome"] = json!("auto_approved");
+    auto["runner_approval"]["approval_kind"] = json!("other_confirmation");
+    assert!(
+        task_metadata(&app, &auto, &Value::Null, true, at)
+            .get("approval_state")
+            .is_none()
+    );
+    auto["runner_approval"]["approval_kind"] = json!("sandbox_run_command");
+    auto["progress"]["at"] = auto["runner_approval"]["at"].clone();
+    assert_eq!(progress_preview(&auto, at), Some("已有进度"));
+    auto["progress"] = Value::Null;
+    assert_eq!(
+        progress_preview(&auto, at),
+        Some("已自动放行云端沙箱运行命令确认")
+    );
+    auto["progress_summary"] = json!("旧版未标时的进度");
+    assert_eq!(progress_preview(&auto, at), Some("旧版未标时的进度"));
     Ok(())
 }
 

@@ -1,6 +1,8 @@
 use super::{
-    CacheRef, DEFAULT_BYTES, chars_prefix, excerpt, lease_remaining_sec, progress_percent,
-    progress_summary, result_bytes, runtime, runtime_comparison,
+    CacheRef, DEFAULT_BYTES,
+    approval::ApprovalState,
+    chars_prefix, excerpt, lease_remaining_sec, progress_percent, progress_summary, result_bytes,
+    runtime, runtime_comparison,
     selection::{Hit, Snapshot},
     size, task_error, usage_view, verified_runtime, verify_manifest,
 };
@@ -84,6 +86,9 @@ pub(super) fn task_metadata(
         "result_id": task["result_id"], "artifact_count": task["manifest"].as_array().map_or(0, Vec::len),
         "error": task_error(task),
     });
+    if let Some(approval) = ApprovalState::from_task(task, at) {
+        item["approval_state"] = approval.as_json();
+    }
     let mut auto = false;
     if let Some(policy) = GeminiParallelism::from_record(task) {
         auto = matches!(policy, GeminiParallelism::Auto);

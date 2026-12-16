@@ -14,6 +14,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{App, Tx, ident, now, sha};
 
+mod approval;
 mod attachment;
 mod lease;
 pub(crate) use lease::dispatch_failure::reason as dispatch_failure_reason;
@@ -32,6 +33,7 @@ pub fn router() -> Router<App> {
     Router::new()
         .route("/runner/v1/register", post(register_http))
         .route("/runner/v1/heartbeat", post(heartbeat_http))
+        .route("/runner/v1/approval_report", post(approval::http))
         .route("/runner/v1/pull_lease", post(pull_http))
         .route("/runner/v1/begin_send", post(begin_http))
         .route("/runner/v1/report_progress", post(progress_http))
@@ -419,6 +421,7 @@ impl IntoResponse for HttpError {
             Some("SESSION_SUPERSEDED") => (StatusCode::CONFLICT, "SESSION_SUPERSEDED"),
             Some("SESSION_RENEW_REQUIRED") => (StatusCode::CONFLICT, "SESSION_RENEW_REQUIRED"),
             Some("STALE_GENERATION") => (StatusCode::CONFLICT, "STALE_GENERATION"),
+            Some("TASK_IO_BUSY") => (StatusCode::CONFLICT, "TASK_IO_BUSY"),
             Some("NOT_FOUND") => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             Some("INVALID_REQUEST") => (StatusCode::BAD_REQUEST, "INVALID_REQUEST"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),

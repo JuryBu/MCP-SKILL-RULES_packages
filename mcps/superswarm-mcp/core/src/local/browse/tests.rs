@@ -84,7 +84,7 @@ async fn active_includes_all_five_phases_and_recent_seek_survives_churn() -> Res
     assert_eq!(active["rows"][0][7], 1);
     assert_eq!(active["rows"][0][10], "已读取输入，正在核对结果");
     no_private_fields(&active);
-    let projected = snapshot(&app, Filter::Active, None, 1, None)?;
+    let projected = snapshot(&app, Filter::Active, None, 1, now(), None)?;
     assert!(projected[0].1.get("prompt").is_none());
     assert!(projected[0].1.get("result").is_none());
     assert!(projected[0].1.get("token").is_none());
@@ -176,6 +176,67 @@ async fn explicit_checks_verify_only_the_returned_page_not_the_lookahead() -> Re
     assert!(list(&app, &args, 0).await.is_err());
     args["verify_checksums"] = json!(false);
     assert_eq!(ids(&list(&app, &args, 0).await?), [id(1)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_and_recent_use_only_the_safe_approval_preview() -> Result<()> {
+    let (_temp, app) = test_app()?;
+    let at = now();
+    app.write(|tx| {
+        for (ordinal, phase, outcome, kind, generation, deadline) in [
+            (1, "claimed_by_model", "waiting_approval", Some("other_confirmation"), 5, at + 120_000),
+            (2, "claimed_by_model", "auto_approved", Some("sandbox_run_command"), 5, at + 120_000),
+            (3, "claimed_by_model", "clear", None, 5, at + 120_000),
+            (4, "claimed_by_model", "waiting_approval", Some("sandbox_run_command"), 4, at + 120_000),
+            (5, "claimed_by_model", "waiting_approval", Some("sandbox_run_command"), 5, at),
+            (6, "completed", "waiting_approval", Some("sandbox_run_command"), 5, at + 120_000),
+        ] {
+            let mut task = sample(ordinal, phase);
+            task["mode"] = json!("task");
+            task["lease_generation"] = json!(5);
+            task["lease_expires_at"] = json!(deadline);
+            task["progress"]["at"] = json!(at - 2_000);
+            task["runner_approval"] = json!({
+                "outcome":outcome,"approval_kind":kind,"lease_generation":generation,"at":at - 1_000,
+                "detail":PRIVATE,"path":PRIVATE,"url":PRIVATE,"command":PRIVATE,
+            });
+            tx.save_task(&task)?;
+        }
+        Ok(())
+    })?;
+    let envelope = crate::rpc::local_envelope(&json!("列表 \"页\" \\ ".repeat(16)));
+    let active = list(&app, &json!({}), envelope).await?;
+    let recent = list(&app, &json!({"status_filter":"recent"}), envelope).await?;
+    assert!(!ids(&active).contains(&id(6)));
+    assert!(ids(&recent).contains(&id(6)));
+    for page in [&active, &recent] {
+        assert!(crate::rpc::fits_local(page, envelope));
+        no_private_fields(page);
+        assert!(!page.to_string().contains("runner_approval"));
+        assert!(!page.to_string().contains("approval_state"));
+        let listed = ids(page);
+        for (ordinal, expected) in [
+            (1, "等待网页人工确认"),
+            (2, "已自动放行云端沙箱运行命令确认"),
+            (3, "已读取输入，正在核对结果"),
+            (4, "已读取输入，正在核对结果"),
+            (5, "已读取输入，正在核对结果"),
+        ] {
+            let task_id = id(ordinal);
+            let row = listed
+                .iter()
+                .position(|listed_id| listed_id == &task_id)
+                .unwrap();
+            assert_eq!(page["rows"][row][10], expected);
+        }
+    }
+    let completed = id(6);
+    let done = ids(&recent)
+        .iter()
+        .position(|listed_id| listed_id == &completed)
+        .unwrap();
+    assert!(recent["rows"][done][10].is_null());
     Ok(())
 }
 

@@ -121,11 +121,19 @@ fn lease_valid(task: &Value, args: &Value) -> Result<()> {
 }
 
 pub(crate) fn last_activity_at(task: &Value) -> Option<u64> {
+    let approval = task["last_approval_activity_at"].as_u64().filter(|_| {
+        task["provider"] == "gemini_web"
+            && task["mode"] == "task"
+            && task["lease_generation"].as_u64().is_some_and(|generation| {
+                generation != 0 && task["approval_activity_generation"] == generation
+            })
+    });
     [
         task["last_heartbeat_at"].as_u64(),
         task["progress"]["at"].as_u64(),
         task["claimed_at"].as_u64(),
         io::last_activity_at(task),
+        approval,
     ]
     .into_iter()
     .flatten()

@@ -1,5 +1,5 @@
 use super::{
-    chars_prefix, gemini_parallelism, lease_remaining_sec, progress_percent, progress_summary,
+    chars_prefix, gemini_parallelism, lease_remaining_sec, progress_percent, progress_preview,
     selection::{Entry, Snapshot},
     task_error,
 };
@@ -74,20 +74,15 @@ fn preview(value: Option<&str>, limit: usize) -> Value {
     )
 }
 
-fn set_previews(output: &mut Value, tasks: &[&Value], column: usize, limit: usize) {
-    for (index, task) in tasks.iter().enumerate() {
-        let value = if column == NAME_COLUMN {
-            task["name"].as_str()
-        } else {
-            progress_summary(task)
-        };
-        output["rows"][index][column] = preview(value, limit);
+fn set_previews(output: &mut Value, previews: &[Option<&str>], column: usize, limit: usize) {
+    for (index, value) in previews.iter().enumerate() {
+        output["rows"][index][column] = preview(*value, limit);
     }
 }
 
 fn grow_previews(
     output: &mut Value,
-    tasks: &[&Value],
+    previews: &[Option<&str>],
     column: usize,
     mut min: usize,
     mut max: usize,
@@ -95,14 +90,14 @@ fn grow_previews(
 ) {
     while min < max {
         let middle = (min + max).div_ceil(2);
-        set_previews(output, tasks, column, middle);
+        set_previews(output, previews, column, middle);
         if crate::rpc::fits_local(output, envelope) {
             min = middle;
         } else {
             max = middle - 1;
         }
     }
-    set_previews(output, tasks, column, min);
+    set_previews(output, previews, column, min);
 }
 
 pub(super) fn render(snapshot: &Snapshot, at: u64, envelope: usize) -> Result<(Value, usize)> {
@@ -153,12 +148,20 @@ pub(super) fn pack<'task>(
             output["gemini_parallelism"] = json!(parallelism);
         }
         page_metadata(&mut output, consumed);
-        set_previews(&mut output, &tasks, NAME_COLUMN, MIN_NAME);
-        set_previews(&mut output, &tasks, PREVIEW_COLUMN, MIN_PROGRESS);
+        let names = tasks
+            .iter()
+            .map(|task| task["name"].as_str())
+            .collect::<Vec<_>>();
+        let progress = tasks
+            .iter()
+            .map(|task| progress_preview(task, at))
+            .collect::<Vec<_>>();
+        set_previews(&mut output, &names, NAME_COLUMN, MIN_NAME);
+        set_previews(&mut output, &progress, PREVIEW_COLUMN, MIN_PROGRESS);
         if crate::rpc::fits_local(&output, envelope) {
             grow_previews(
                 &mut output,
-                &tasks,
+                &names,
                 NAME_COLUMN,
                 MIN_NAME,
                 MAX_NAME,
@@ -166,7 +169,7 @@ pub(super) fn pack<'task>(
             );
             grow_previews(
                 &mut output,
-                &tasks,
+                &progress,
                 PREVIEW_COLUMN,
                 MIN_PROGRESS,
                 MAX_PROGRESS,

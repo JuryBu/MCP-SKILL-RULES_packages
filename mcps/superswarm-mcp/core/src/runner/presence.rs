@@ -11,6 +11,8 @@ use super::{
     Register, Runner, SlotReport, check_id, deadline, device, lease, session,
 };
 
+mod probes;
+
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Slot {
     pub active_owner_runner_id: Option<String>,
@@ -457,6 +459,8 @@ pub(super) fn heartbeat(
         .iter()
         .filter(|report| report.page_open == Some(true))
         .count() as u64;
+    let mut probe_batch =
+        probes::Batch::new(&runner, policy, at, &request.active_leases, reported_pages);
     for registered in &runner.slots {
         let slot_id = &registered.slot_id;
         if !paired.permits(slot_id) {
@@ -470,15 +474,23 @@ pub(super) fn heartbeat(
         if slot.holds.is_empty() {
             continue;
         }
+        let consider_probes = registered.state == "ready"
+            && probe_batch
+                .as_ref()
+                .is_some_and(|batch| batch.can_consider(slot_id));
+        let mut probe = None;
         for index in (0..slot.holds.len()).rev() {
             let hold = &mut slot.holds[index];
             known.insert((hold.lease.task_id.clone(), hold.lease.lease_generation));
-            let report = request.active_leases.iter().find(|report| {
-                report.lease == hold.lease
-                    && report
-                        .slot_id
-                        .as_ref()
-                        .is_none_or(|reported| reported == slot_id)
+            let lease_report = request
+                .active_leases
+                .iter()
+                .find(|report| report.lease == hold.lease);
+            let report = lease_report.filter(|report| {
+                report
+                    .slot_id
+                    .as_ref()
+                    .is_none_or(|reported| reported == slot_id)
                     && report
                         .slot_fence_gen
                         .is_none_or(|reported| reported == fence)
@@ -560,7 +572,12 @@ pub(super) fn heartbeat(
                 {
                     steer_dispatches.push(steer);
                 }
+            } else if consider_probes && (lease_report.is_none() || report.is_some()) {
+                probes::Candidate::consider(&mut probe, tx, &runner, &current, hold, slot_id, at);
             }
+        }
+        if let Some(batch) = &mut probe_batch {
+            batch.record_slot(&slot, probe);
         }
         if !slot.holds.is_empty() {
             runner.drained = false;
@@ -578,16 +595,28 @@ pub(super) fn heartbeat(
                 .and_then(|task| task["slot_id"].as_str().map(str::to_owned));
         }
         if let Some(slot_id) = slot_id.filter(|slot_id| paired.permits(slot_id)) {
+            if report.page_open != Some(false)
+                && let Some(batch) = &mut probe_batch
+            {
+                batch.exclude_slot(&slot_id);
+            }
             release_pages.push(release(&report.lease, &slot_id, "stale_generation"));
         }
     }
     runner.save(tx)?;
-    Ok(json!({
+    let mut response = json!({
         "ok": true,
         "drain": drain,
         "release_pages": release_pages,
         "steer_dispatches": steer_dispatches
-    }))
+    });
+    if let Some(batch) = probe_batch {
+        let directives = batch.dispatch(tx, runner.session_gen, request.heartbeat_seq, at)?;
+        if !directives.is_empty() {
+            response["approval_probes"] = json!(directives);
+        }
+    }
+    Ok(response)
 }
 
 fn release(target: &LeaseRef, slot_id: &str, reason: &str) -> Value {

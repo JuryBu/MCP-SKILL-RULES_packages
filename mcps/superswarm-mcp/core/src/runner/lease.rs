@@ -98,7 +98,7 @@ pub(super) fn matches_task(
         && task["slot_fence_gen"] == fence
 }
 
-fn save(tx: &mut Tx<'_>, task: &mut Value) -> Result<()> {
+pub(super) fn save(tx: &mut Tx<'_>, task: &mut Value) -> Result<()> {
     let revision = task["revision"]
         .as_u64()
         .unwrap_or(0)
@@ -209,6 +209,24 @@ pub(super) fn reopen_in_progress(task: &Value, session_gen: u64, at: u64) -> Res
             && (gate.send_permitted_at.is_some()
                 || (gate.session_gen == session_gen && gate.expires_at > at))
     }))
+}
+
+pub(super) fn inspecting_follow_up(task: &Value, session_gen: u64, at: u64) -> Result<Option<u64>> {
+    let Some(sequence) = task["runner_last_dispatch_seq"]
+        .as_u64()
+        .filter(|sequence| *sequence > 0)
+    else {
+        return Ok(None);
+    };
+    Ok(gate(task, sequence)?
+        .filter(|operation| {
+            operation.route == "follow_up"
+                && operation.session_gen == session_gen
+                && operation.expires_at > at
+                && operation.send_permitted_at.is_none()
+                && matches!(operation.stage.as_str(), "reserved" | "dispatching")
+        })
+        .map(|_| sequence))
 }
 
 fn page_capacity(tx: &Tx<'_>, runner: &Runner) -> Result<bool> {
@@ -457,6 +475,7 @@ fn assign(
             .find_mut(&task_lease(&task)?)
             .ok_or_else(|| anyhow::anyhow!("STALE_GENERATION"))?;
         hold.open_requested = true;
+        task["approval_probe_pending"] = Value::Null;
         let steer = next_steer(&task)?.ok_or_else(|| anyhow::anyhow!("INVALID_TASK"))?;
         let op_id = text(steer, "op_id")?;
         check_id(op_id)?;
@@ -794,6 +813,7 @@ pub(super) fn begin(
         || operation.expires_at <= at
         || operation.send_permitted_at.is_some()
         || operation.settled()
+        || (sequence > 0 && task["approval_blocked_follow_up"] == sequence)
         || !operation.bind(&request.attempt.op_id)
     {
         return Ok(deny("stale_generation"));
