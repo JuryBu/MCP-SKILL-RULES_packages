@@ -1,6 +1,6 @@
 # SuperSwarm MCP
 
-> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）真机全闭环通过；Stage 2（跨机隔离浏览器执行器 + 本地只读状态看板 + 独立选装）联调与收尾阶段**
+> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）与 Stage 2（双机同源核心 + 训练机 Gemini 多号自动早关页高并发执行器 + 默认 `4_carbon/task` + 本机只读状态看板 + 可选独立/Broker 接入）已全部真机全链路通关**
 
 **SuperSwarm MCP** 是一套独立可选装、高速低内存的 Model Context Protocol (MCP) 调度服务与一体化远程任务网关，让本机各端 AI 代理（Antigravity、Codex、Claude Code、Windsurf/Devin、DeepSeek Harness 等）能够通过纯官方合规机制，按需并行调度多个 **OpenAI ChatGPT/Codex `dot`** 账号与多个 **Google Gemini 网页端** 账号。
 
@@ -49,7 +49,7 @@ mcps/superswarm-mcp/
 | 平台类型 | 调度与唤醒方式 | 模型与档位能力 | 并发与额度管理 |
 |---|---|---|---|
 | **GPT / `dot`** | 纯官方 MCP 2.0 Events（`task.available` 门铃）+ 远程 MCP 工具，无需开浏览器 | **模型 + 思考档位**（如 `GPT-6.3 Astra`、`SOL` 配 `low / medium / high / max / persistent / ultra`，支持私有 `[dot_defaults]` 默认档，并分别记录请求值与实核值） | 单账号硬上限（如 6 路云端子代理）+ 舒适软上限（默认 3 路）+ 单号冷却管理 |
-| **Gemini 网页端** | 隔离浏览器执行器（专用副机为主 + 开发机按需后备自动排空）每次新开独立对话、选模式与模型、发简短领单口令；大文件与交卷走统一远程 MCP | **仅模式（`对话` / `任务`）+ 纯模型**（如 `4 Hydrogen`、`4 Neon`、`4 Carbon`；网页端**无独立思考档位**） | 多号优先横向并排铺开；分离排队/浏览器页/云端在途三态计数，验证早关页不中断云端后可按号放开并发 |
+| **Gemini 网页端** | 隔离浏览器执行器（专用副机为主 + 开发机按需后备自动排空）每次新开独立对话、选模式与模型、发简短领单口令；大文件与交卷走统一远程 MCP | **仅模式（`对话` / `任务`）+ 纯模型**（如 `4 Hydrogen`、`4 Neon`、`4 Carbon`；网页端**无独立思考档位**；`[gemini_defaults]` 默认 `4_carbon` + `task` 模式） | 多号自动均衡横向铺开；开启顶层 `early_close_verified = true` 后任务认领即秒关标签页释放 Chrome 内存，支持 `pool_manage(action="set_slot_caps")` 将单号软/硬上限按需调至最高 15（单号已实测同时 13 已领 + 1 已发 = 14 路云端在飞、浏览器活跃页 `<=1`） |
 
 ---
 
@@ -75,7 +75,9 @@ cargo build --release --manifest-path mcps/superswarm-mcp/core/Cargo.toml
 - `gateway_port`（本机回环网关端口，如 `18790`）、`control_port`（管理回环端口）；
 - `logical_ingress_urls = ["https://<你的逻辑入口域名>"]` 与 `allowed_origins = ["https://chatgpt.com"]`；
 - `notify_enabled = true`（开启任务终态主动唤醒通知）；
-- 可选 `[dot_defaults]`（如设置未显式指定模型/档位时的默认最高规格，显式指定或 Gemini 请求不受影响）。
+- `early_close_verified = true`（写在 TOML 顶层首个 `[表名]` 之前或 `[runner]` 内，确认执行器已配套早关页协议后开启，任务被云端认领即自动关页防 Chrome 内存累积）；
+- 可选 `[dot_defaults]`（未显式指定模型/档位时默认 `GPT-6.3 Astra` + `persistent`）与 `[gemini_defaults]`（默认 `model = "4_carbon"`、`mode = "task"`，显式指定不受影响）；
+- 可通过 `pool_manage(action="set_slot_caps", principal_id=..., soft_cap=..., hard_cap=...)` 按账号调整软/硬并发上限（最高 15）；遇云端高并发偶发停滞单可通过 `swarm_send` 原地重开会话催交。
 
 后台启动常驻核心与严格路径白名单隧道（示例参考 `scripts/cloudflared-config.example.yml`）：
 
@@ -119,9 +121,55 @@ args = []
 SUPERSWARM_DATA_ROOT = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm"
 ```
 
+- **可选通过本机共享 HTTP Broker 统一接入**：若本机已使用 `mcps/broker`，也可在仓外 `broker-private.env.json` 中显式设置 `"CODEX_TOOLKIT_ENABLE_SUPERSWARM_MCP": "1"` 与 `"SUPERSWARM_DATA_ROOT"`（默认关闭，不启用时零占用且返回 404），启用后各客户端直接指向 `http://127.0.0.1:14588/superswarm/mcp` 即可共享复用同一常驻控制面。
+
 - **随时停用 / 卸载**：从对应客户端配置中删除或禁用 `superswarm` 段即可恢复零占用；常驻仓外数据与账本完整保留在 `$SUPERSWARM_DATA_ROOT`，不会污染任何其他工具。
 
 > 提示：修改客户端磁盘上的 MCP 配置文件后，请重启对应客户端（或使用宿主支持的热刷新入口）以加载这 6 个极简本地工具：`pool_status`、`swarm_spawn`、`swarm_send`、`swarm_collect`、`swarm_release`、`pool_manage`。
+
+---
+
+## 日常 6 工具快速调用示例
+
+实际默认模型/模式以本机 `$SUPERSWARM_DATA_ROOT/config.toml` 配置为准（当前推荐默认：`dot` 为 `GPT-6.3 Astra + persistent`，`gemini_web` 为 `4_carbon + task`），实际运行状态与双边用量一律以工具回执及账本记录为准。
+
+1. **派单前查空位与在线执行器（`pool_status`）**：
+   ```json
+   {}
+   ```
+2. **后台派发任务（`swarm_spawn`）**：省略 `model`/`mode`/`effort` 自动套用私有默认档；传 `notify_caller` 可在任务终态经交流核心主动唤醒当前会话，发完即可继续干其他活无需死等：
+   ```json
+   {
+     "name": "research-branch-a",
+     "provider": "gemini_web",
+     "prompt": "请读取 inbox/ref.png 并输出分析报告至 outbox/report.md，完成后调用 complete_task 交卷。",
+     "attachments": [{"path": "C:/path/to/ref.png", "alias": "ref.png"}],
+     "notify_caller": {
+       "machine_id": "development",
+       "host": "antigravity",
+       "surface": "desktop",
+       "conversation_id": "<当前对话ID>"
+     },
+     "idempotency_key": "research-branch-a-001"
+   }
+   ```
+3. **查收结果与校验 `outbox/` 成品（`swarm_collect`）**：支持 `view="summary"|"full"`、`verify_checksums=true` 与 `cursor` 分页；收到终态通知后按 `manifest[].rel_path` 到本机 `$SUPERSWARM_DATA_ROOT/workspaces/<task_id>/outbox/` 读取已验哈希的成品：
+   ```json
+   {
+     "task_ids": ["task_xxx"],
+     "view": "full",
+     "verify_checksums": true
+   }
+   ```
+4. **原对话续问 / 催交（`swarm_send`）**：支持在早关页或重启后自动重开原会话追加指令，高并发偶发云端停滞时可原地催交救活：
+   ```json
+   {
+     "task_id": "task_xxx",
+     "message": "请补充边界反例并将终稿写入 outbox/report.md 后调用 complete_task 交卷。",
+     "idempotency_key": "followup-001"
+   }
+   ```
+5. **取消或释放异常占坑任务（`swarm_release`）**：释放排空队列或确认未发出的 `unknown_needs_reconcile` 单据（`force_reconcile: true`）；管理号池软/硬上限使用 `pool_manage(action="set_slot_caps", ...)`。
 
 ---
 

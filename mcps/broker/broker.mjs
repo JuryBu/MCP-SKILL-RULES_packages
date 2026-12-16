@@ -68,6 +68,10 @@ const communicationCoreEnabled = process.env.CODEX_TOOLKIT_ENABLE_COMMUNICATION_
 const wechatDocsRoot = process.env.WECHAT_DOCS_MCP_ROOT || path.join(toolkitMcpRoot, "wechat-docs-mcp");
 const wechatDocsPython = process.env.WECHAT_DOCS_MCP_PYTHON || "python";
 const wechatDocsEnabled = process.env.CODEX_TOOLKIT_ENABLE_WECHAT_DOCS_MCP === "1";
+const superswarmEnabled = process.env.CODEX_TOOLKIT_ENABLE_SUPERSWARM_MCP === "1";
+const superswarmDataRoot = process.env.SUPERSWARM_DATA_ROOT || path.join(toolkitDataRoot, "superswarm");
+const superswarmCoreExe = process.env.SUPERSWARM_CORE_EXE
+  || path.join(superswarmDataRoot, "bin", process.platform === "win32" ? "superswarm-core.exe" : "superswarm-core");
 const nodeCommand = process.execPath;
 const brokerControlToken = process.env.CODEX_MCP_BROKER_CONTROL_TOKEN || process.env.NAPCAT_MCP_TOKEN || "";
 
@@ -317,6 +321,20 @@ const endpoints = {
         WECHAT_DOCS_MCP_TARGET_MACHINE: process.env.WECHAT_DOCS_MCP_TARGET_MACHINE || "local",
         CODEX_WAKE_PROXY_RUNTIME_FILE: process.env.CODEX_WAKE_PROXY_RUNTIME_FILE || "",
         CODEX_WAKE_PROXY_TOKEN_FILE: process.env.CODEX_WAKE_PROXY_TOKEN_FILE || "",
+      },
+    },
+  } : {}),
+  ...(superswarmEnabled ? {
+    superswarm: {
+      path: "/superswarm/mcp",
+      command: superswarmCoreExe,
+      args: ["stdio"],
+      cwd: superswarmDataRoot,
+      resources: false,
+      env: {
+        CODEX_MCP_WRAPPER: "1",
+        CODEX_MCP_TOOL_NAME: "superswarm",
+        SUPERSWARM_DATA_ROOT: superswarmDataRoot,
       },
     },
   } : {}),

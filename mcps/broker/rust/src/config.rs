@@ -515,6 +515,16 @@ impl BrokerConfig {
         let shell_env: HashMap<String, String> = env::vars()
             .filter(|(_, v)| !v.is_empty())
             .collect();
+        Self::load_with_parts(broker_dir, private_env_path, private_env, shell_env)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn load_with_parts(
+        broker_dir: PathBuf,
+        private_env_path: PathBuf,
+        private_env: HashMap<String, String>,
+        shell_env: HashMap<String, String>,
+    ) -> Self {
         // Shell env takes precedence over broker-private.env.json at boot (exact JS parity)
         let mut env_map: HashMap<String, String> = private_env.clone();
         for (k, v) in &shell_env {
@@ -557,6 +567,24 @@ impl BrokerConfig {
             get_env(&env_map, "CODEX_TOOLKIT_ENABLE_COMMUNICATION_CORE_MCP").as_deref() == Some("1");
         let wechat_docs_enabled =
             get_env(&env_map, "CODEX_TOOLKIT_ENABLE_WECHAT_DOCS_MCP").as_deref() == Some("1");
+        let superswarm_enabled =
+            get_env(&env_map, "CODEX_TOOLKIT_ENABLE_SUPERSWARM_MCP").as_deref() == Some("1");
+        let superswarm_data_root = get_env(&env_map, "SUPERSWARM_DATA_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| toolkit_data_root.join("superswarm"));
+        let superswarm_exe_name = if cfg!(windows) {
+            "superswarm-core.exe"
+        } else {
+            "superswarm-core"
+        };
+        let superswarm_core_exe = get_env(&env_map, "SUPERSWARM_CORE_EXE")
+            .unwrap_or_else(|| {
+                superswarm_data_root
+                    .join("bin")
+                    .join(superswarm_exe_name)
+                    .to_string_lossy()
+                    .into()
+            });
 
         let host = get_env(&env_map, "CODEX_MCP_BROKER_HOST").unwrap_or_else(|| "127.0.0.1".to_string());
         let port = get_env(&env_map, "CODEX_MCP_BROKER_PORT")
@@ -984,7 +1012,43 @@ impl BrokerConfig {
             });
         }
 
-        // 10. subagent
+        // 10. superswarm (optional)
+        if superswarm_enabled {
+            let s_default_env = HashMap::from([(
+                "SUPERSWARM_DATA_ROOT".into(),
+                superswarm_data_root.to_string_lossy().into(),
+            )]);
+            let s_protected_env = HashMap::from([
+                ("CODEX_MCP_WRAPPER".into(), "1".into()),
+                ("CODEX_MCP_TOOL_NAME".into(), "superswarm".into()),
+            ]);
+            endpoints.push(EndpointConfig {
+                name: "superswarm".into(),
+                path: "/superswarm/mcp".into(),
+                kind: EndpointKind::Stdio,
+                root_dir: superswarm_data_root.clone(),
+                default_command: superswarm_core_exe,
+                default_args: vec!["stdio".into()],
+                default_cwd: superswarm_data_root.clone(),
+                resources: false,
+                default_env: s_default_env,
+                protected_env: s_protected_env,
+                startup_probe_timeout_ms: resolve_endpoint_startup_timeout_ms(
+                    "superswarm",
+                    &env_map,
+                    &private_env,
+                    DEFAULT_BACKEND_STARTUP_TIMEOUT_MS,
+                ),
+                reset_backend_after_tools_list_failures: 0,
+                cache_tools_list: false,
+                reset_backend_on_tools_list_error: false,
+                tools_list_connect_timeout_ms: None,
+                tools_list_timeout_ms: None,
+                idle_shutdown_ms: None,
+            });
+        }
+
+        // 11. subagent
         endpoints.push(EndpointConfig {
             name: "subagent".into(),
             path: "/subagent/mcp".into(),
@@ -1135,6 +1199,45 @@ impl BrokerConfig {
             });
         }
 
+        if ep.name == "superswarm" {
+            let effective_data_root = private_env
+                .get("SUPERSWARM_DATA_ROOT")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.toolkit_data_root.join("superswarm"));
+            let exe_name = if cfg!(windows) {
+                "superswarm-core.exe"
+            } else {
+                "superswarm-core"
+            };
+            let core_exe = private_env
+                .get("SUPERSWARM_CORE_EXE")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    effective_data_root
+                        .join("bin")
+                        .join(exe_name)
+                        .to_string_lossy()
+                        .into()
+                });
+            ep.root_dir = effective_data_root.clone();
+            ep.default_cwd = effective_data_root.clone();
+            ep.default_command = core_exe;
+            ep.default_args = vec!["stdio".into()];
+            ep.default_env.insert(
+                "SUPERSWARM_DATA_ROOT".into(),
+                effective_data_root.to_string_lossy().into(),
+            );
+            return serde_json::json!({
+                "refreshed": true,
+                "cwd": ep.default_cwd.to_string_lossy(),
+                "command": ep.default_command,
+                "dataRoot": ep.default_env.get("SUPERSWARM_DATA_ROOT"),
+                "startupProbeTimeoutMs": ep.startup_probe_timeout_ms,
+            });
+        }
+
         serde_json::json!({
             "refreshed": prev_timeout != ep.startup_probe_timeout_ms,
             "startupProbeTimeoutMs": ep.startup_probe_timeout_ms,
@@ -1238,6 +1341,57 @@ mod tests {
         .unwrap();
         let s3 = resolve_stdio_launch_spec(&cfg, &empty, &empty).unwrap();
         assert_eq!(PathBuf::from(&s3.command), fake_exe);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn superswarm_optional_endpoint_disabled_by_default_and_enabled_by_flag() {
+        let dir = std::env::temp_dir().join(format!("broker-superswarm-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let private_env = dir.join("broker-private.env.json");
+        fs::write(&private_env, "{}").unwrap();
+
+        let base_env = HashMap::from([
+            ("CODEX_TOOLKIT_BROKER_ROOT".into(), dir.to_string_lossy().into()),
+            ("CODEX_TOOLKIT_DATA_ROOT".into(), dir.to_string_lossy().into()),
+            ("CODEX_TOOLKIT_MCP_ROOT".into(), dir.to_string_lossy().into()),
+        ]);
+
+        // Disabled by default
+        let cfg_off = BrokerConfig::load_with_parts(
+            dir.clone(),
+            private_env.clone(),
+            HashMap::new(),
+            base_env.clone(),
+        );
+        assert!(!cfg_off.endpoints.iter().any(|e| e.name == "superswarm"));
+
+        // Enabled when flag is "1"
+        let custom_root = dir.join("custom-swarm");
+        let custom_exe = custom_root.join("bin").join("superswarm-core.exe");
+        let mut env_on = base_env;
+        env_on.insert("CODEX_TOOLKIT_ENABLE_SUPERSWARM_MCP".into(), "1".into());
+        env_on.insert("SUPERSWARM_DATA_ROOT".into(), custom_root.to_string_lossy().into());
+        env_on.insert("SUPERSWARM_CORE_EXE".into(), custom_exe.to_string_lossy().into());
+        let cfg_on = BrokerConfig::load_with_parts(
+            dir.clone(),
+            private_env,
+            HashMap::new(),
+            env_on,
+        );
+        let ep = cfg_on
+            .endpoints
+            .iter()
+            .find(|e| e.name == "superswarm")
+            .expect("superswarm endpoint should be registered");
+        assert_eq!(ep.path, "/superswarm/mcp");
+        assert_eq!(ep.default_args, vec!["stdio"]);
+        assert_eq!(ep.default_command, custom_exe.to_string_lossy());
+        assert_eq!(
+            ep.default_env.get("SUPERSWARM_DATA_ROOT").map(String::as_str),
+            Some(custom_root.to_string_lossy().as_ref())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
