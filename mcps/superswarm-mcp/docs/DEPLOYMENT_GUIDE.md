@@ -552,13 +552,13 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 
 控制台会打印**本机回环 `/ui/` 地址**与 **2 分钟内有效的一次性查看码**，在浏览器打开输入即可（公网入口访问 `/ui/` 永远返回 `404`）。
 
-### 11.2 日常 6 工具 V2.1 核心要点速查
+### 11.2 日常 6 工具 V2.1.1 核心要点速查
 
-| 工具 | 核心用法与 V2.1 新特性 |
+| 工具 | 核心用法与 V2.1 / V2.1.1 新特性 |
 |---|---|
 | `pool_status` | 派前查软/硬空位、三态计数、执行器内存与 `admit_reason`、Gemini 用量采样 |
-| `swarm_spawn` | 单单（`prompt`）或批量（`workers <= 16`）；支持附件、外部 `workspace(ro/rw)`；`gemini_web/task` 支持省略自动（上限 10）或显式 `subagent_count=1..10` 建议页内云端子代理（仅占 1 席，`chat` 仅支持省略或 `1`）；写盘新增有效字节与首次封存非空产物自动保活与有限保底续租；外部 `workspace(rw)` 新建尚不存在文件可直接省略 `expected_base_sha256`（或传 `null`） |
-| `swarm_collect` | 支持无参 `{}` 或 `status_filter="active"\|"recent"` 找回活跃单；默认 13 列清晰 `compact`（含真实 `task_id`、清晰进度与匿名槽位 `slot_alias`）；批量查多单支持局部容错（按项分列 `not_found_ids`/`not_found_indices`/`invalid_indices`/`duplicate_indices`）；终态用 `summary`/`tail`/`full` + `verify_checksums=true` 验哈希取 `outbox/` 成品 |
+| `swarm_spawn` | 单单（`prompt`）或批量（`workers <= 16`）；支持附件、外部 `workspace(ro/rw)`；**空闲/同负载按持久化单调派单序自然轮转平摊多号**（打破固定优先首个账号的偏置）；`dot` 滞留 `queued` 90 秒/240 秒自动有限补铃（最多 2 次），单槽连空 2 单自动 15 分钟可逆短冷却导流至健康号；`gemini_web/task` 支持省略自动（上限 10）或显式 `subagent_count=1..10` 建议页内云端子代理（仅占 1 席，`chat` 仅支持省略或 `1`）；写盘新增有效字节与首次封存非空产物自动保活与有限保底续租；外部 `workspace(rw)` 新建尚不存在文件可直接省略 `expected_base_sha256`（或传 `null`） |
+| `swarm_collect` | 支持无参 `{}` 或 `status_filter="active"\|"recent"` 找回活跃单；默认 13 列清晰 `compact`（含真实 `task_id`、清晰进度与匿名槽位 `slot_alias`）；批量查多单支持局部容错（按项分列 `not_found_ids`/`not_found_indices`/`invalid_indices`/`duplicate_indices`）；派发失败时本地 `summary`/`tail`/`full` 保留旧码兼容并附白名单诊断（`stage`/`reason_code`/`send_state`，仅许可前确证标 `not_sent`，许可后未决仍 `UNKNOWN_NEEDS_RECONCILE` + `send_state="unknown"` 禁重投，零透传原始详情）；终态用 `summary`/`tail`/`full` + `verify_checksums=true` 验哈希取 `outbox/` 成品 |
 | `swarm_send` | 原单追加指令或催交；Gemini 已领单支持 `delivery_mode="auto"`（活跃期走心跳 `pending_steers` 防打断，早关页且静默 `>300s` 自动重开页先做双闸门生成态检查） |
 | `swarm_release` | 取消运行单（显式 `cancel_running=true`）或核清后释放异常占坑（`force_reconcile=true`），主动取消默认静默不推打扰通知 |
 | `pool_manage` | 账号登记、启停/冷却（`set_account_state`）、单号/批量改限（`set_slot_caps` 支持 `principal_ids` 原子批改）、签发 OAuth OTP、配对执行器、健康探测与用量导出 |
@@ -582,7 +582,7 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 |---|---|---|
 | 客户端看不到 6 个工具 | 改完配置未重启客户端，或 `SUPERSWARM_DATA_ROOT` 非绝对路径 | 运行 `generate_client_snippet.py --probe` 验证二进制正常，再完整重启对应客户端 |
 | 公网 `/.well-known` 返回 `403` / 超时 | Cloudflare Bot 防护拦截、域名未切 HTTP/2 或本地代理未放通 | 检查 Cloudflare Bots/AI 放行设置；隧道启动加 `--protocol http2`；检查 `logs/tunnel-stderr.log` |
-| `dot` 任务长期滞留 `queued` 至 900s 过期 | ① 该号连续高负载后云端后台进入短暂静默/卡在某条对话确认；② 未完成 `task.available` 事件订阅 | 先到 ChatGPT 打开对应 `dot` 对话发一句短消息激活或核实是否有异常/弹窗；必要时先用 `pool_manage(action="set_account_state", principal_id="dot_1", state="cooldown", cooldown_seconds=1800)` 将新单临时导流至其他健康号 |
+| `dot` 任务长期滞留 `queued` 至 900s 过期 | ① OpenAI 平台侧偶发异步批处理/静默吞唤醒（Webhook 返回 `200 OK` 但后台未唤醒）；② 高强度长跑后同一订阅监听对话上下文过长变钝或达到单号日限；③ 未完成 `task.available` 事件订阅 | V2.1.1 起核心已内置 90s/240s 有限补铃（最多 2 次）及单槽连空 2 单自动 15 分钟短冷却导流（恢复领单或手动解冷即清零）；如单号仍持续未醒，请到 ChatGPT 对应 `dot` 对话发一句短消息激活或每隔 1～2 天在高负载号上新建干净监听对话减轻上下文包袱，必要时也可用 `pool_manage(action="set_account_state", principal_id="dot_1", state="cooldown", cooldown_seconds=1800)` 手动临时导流 |
 | Gemini 派单偶发卡死或弹确认框 | 连接器 12 项工具中有部分（尤其是 `heartbeat_task` / `release_task`）仍为「始终询问」 | 用 `node ./src/cli.mjs login-slot <slot_id>` 打开对应隔离 Chrome，将 12/12 工具切为「始终允许」并刷新复核 |
 | 某 Gemini 槽位显示 `unknown_needs_reconcile` 且 `hard_free=0` | 发送确认阶段遇断网/重启触发 Fail-Closed 防双投保护 | 用无参 `swarm_collect({})` 找到对应任务号，核实网页端未在跑或已取回产物后，调 `swarm_release(task_ids=[...], force_reconcile=true)` 释放锁槽 |
 | 执行器报 `avail_ram_below_threshold` 暂不接单 | 执行器机实时物理可用内存低于 `min_avail_ram_mb`（默认 `3584 MiB`） | 属主动内存熔断保护，云端在途任务不受影响；待内存回升自动恢复接单，或按机器实况调优配置 |

@@ -1,6 +1,6 @@
 # SuperSwarm MCP
 
-> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）、Stage 2（双机同源核心 + 训练机 Gemini 多号自动早关页高并发执行器 + 本机只读状态看板）及 V2/V2.1 高并发稳定化与实战体验升级（多 `dot` 账号横向扩容、14588 有界并发长查、写盘有效保活与有限保底续租、外部工作区省略基线建新、13 列清晰 `compact` / 无参活跃列表 / 局部容错、`pool_manage` 原子批改、Gemini `task` 页内子代理建议放权、早关页防误杀与跨公网自愈守护）均已真机全链路通关**
+> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）、Stage 2（双机同源核心 + 训练机 Gemini 多号自动早关页高并发执行器 + 本机只读状态看板）及 V2/V2.1/V2.1.1 高并发稳定化与实战体验升级（多 `dot` 账号横向扩容、空闲单调序号轮转平摊、`dot` 滞留有限补铃与连空自动短冷却导流、失败原因白名单诊断透传、14588 有界并发长查、写盘有效保活与有限保底续租、外部工作区省略基线建新、13 列清晰 `compact` / 无参活跃列表 / 局部容错、`pool_manage` 原子批改、Gemini `task` 页内子代理建议放权、早关页防误杀与跨公网自愈守护）均已真机全链路通关**
 
 **SuperSwarm MCP** 是一套独立可选装、高速低内存的 Model Context Protocol (MCP) 调度服务与一体化远程任务网关，让本机各端 AI 代理（Antigravity、Codex、Claude Code、Windsurf/Devin、DeepSeek Harness 等）能够通过纯官方合规机制，按需并行调度多个 **OpenAI ChatGPT/Codex `dot`** 账号与多个 **Google Gemini 网页端** 账号。
 
@@ -48,7 +48,7 @@ mcps/superswarm-mcp/
 
 | 平台类型 | 调度与唤醒方式 | 模型与档位能力 | 并发与额度管理 |
 |---|---|---|---|
-| **GPT / `dot`** | 纯官方 MCP 2.0 Events（`task.available` 门铃）+ 远程 MCP 工具，无需开浏览器；支持单号或多账号按独立主体与专属队列横向扩容 | **模型 + 思考档位**（如 `GPT-6.3 Astra`、`SOL` 配 `low / medium / high / max / persistent / ultra`，支持私有 `[dot_defaults]` 默认档，并分别记录请求值与实核值；未实核时保持未知） | 单账号硬上限（如 6 路云端子代理）+ 舒适软上限（默认 3 路）+ 单号冷却管理；新增账号建议先单号闭环验收后再放开容量 |
+| **GPT / `dot`** | 纯官方 MCP 2.0 Events（`task.available` 门铃）+ 远程 MCP 工具，无需开浏览器；支持单号或多账号按独立主体与专属队列横向扩容；同负载/空池按持久化派单序自然轮转平摊；`queued` 滞留 90 秒/240 秒自动有限补铃（最多 2 次，已领即止），单槽连续 2 单无人领自动进入 15 分钟可逆短冷却并将新单平滑导流至健康号 | **模型 + 思考档位**（如 `GPT-6.3 Astra`、`SOL` 配 `low / medium / high / max / persistent / ultra`，支持私有 `[dot_defaults]` 默认档，并分别记录请求值与实核值；未实核时保持未知） | 单账号硬上限（如 6 路云端子代理）+ 舒适软上限（默认 3 路）+ 自动/手动冷却管理（任一新单成功认领或手动解除冷却即清零连空计数并隔离恢复前旧单积压）；新增账号建议先单号闭环验收后再放开容量 |
 | **Gemini 网页端** | 隔离浏览器执行器（专用副机为主 + 开发机按需后备自动排空）每次新开独立对话、选模式与模型、发简短领单口令；大文件与交卷走统一远程 MCP | **仅模式（`对话` / `任务`）+ 纯模型**（如 `4 Hydrogen`、`4 Neon`、`4 Carbon`；网页端**无独立思考档位**；`[gemini_defaults]` 默认 `4_carbon` + `task` 模式；执行器选模后经 DOM 二次实核并上报 `observed_runtime`）；`task` 模式支持省略自动（上限 10）或显式填 `subagent_count=1..10` 建议页内云端子代理数，`chat` 模式可省略或填 `1`、`>1` 拒单（**建议上限与云端实际开启人数分开记录**，未独立实核不冒充实开；`task` 填 `>10` 拒单） | 多号自动均衡横向铺开；无论 `task` 对话内建议子代理数为多少，**单个 Gemini 对话在号池中始终仅占 1 席**；开启顶层 `early_close_verified = true` 后任务认领即秒关标签页释放 Chrome 内存，支持 `pool_manage(action="set_slot_caps")` 单号或批量将软/硬上限按需调至最高 15（单号已实测同时 13 已领 + 1 已发 = 14 路云端在飞、浏览器活跃页 `<=1`）；页满自动入队排队，不假拒单 |
 
 ---
@@ -157,7 +157,7 @@ SUPERSWARM_DATA_ROOT = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm
 3. **查收结果与校验 `outbox/` 成品（`swarm_collect`）**：
    - 支持 `view="compact"|"summary"|"tail"|"full"`、`verify_checksums=true`、`cursor` 与 `artifact_cursor` 分页，以及**无参 `{}` / `status_filter="active"|"recent"` 找回活跃或近期任务**（复用 13 列概况返回真实可取件的 `task_id`、名称、进度预览与匿名槽位 `slot_alias`）；
    - **`compact` 模式**：默认输出 13 列清晰概况（含任务号、名称、平台、状态、内部阶段、进度百分比、修订号、产物数、距上次活动秒数 `idle_sec`、租约余量 `lease_remaining_sec`、清晰可读的进度预览、错误码与稳定匿名槽位 `slot_alias`；`gemini_parallelism` 为可选字段，仅当存在对应标记时附带），**不含实际模型、总耗时或完整正文**；默认不做校验，显式传 `verify_checksums=true` 可核验当前返回页文件；
-   - **批量局部容错与完整验收**：批量传入多个 `task_ids` 时，如部分项异常会照常返回其余健康单，并按类型分别报告 `not_found_ids`（标准形状不存在任务号）、`not_found_indices`（其余未命中合法标识）、`invalid_indices`（非法格式）与 `duplicate_indices`（重复项，下标从 0 起），不再整批报错；默认 `summary` 精简冗长计量说明以优先容纳较完整摘要与多件产物清单（`full` 仍保留完整说明）；查看实际模型、实际自报子代理数与来源请以 `summary` / `tail` / `full` 的 `verified_runtime` 与 `verification_field_sources` 为准（建议上限不等于实开人数）；若外部临时挂载目录已被清理导致整单校验报 `WORKSPACE_NOT_FOUND`，可先用 `verify_checksums=false` 读取清单与保留在 `$SUPERSWARM_DATA_ROOT/workspaces/<task_id>/outbox/` 的交卷箱成品，**不得将跳过外部目录校验称作全部文件复校成功**；
+   - **批量局部容错、失败诊断白名单与完整验收**：批量传入多个 `task_ids` 时，如部分项异常会照常返回其余健康单，并按类型分别报告 `not_found_ids`（标准形状不存在任务号）、`not_found_indices`（其余未命中合法标识）、`invalid_indices`（非法格式）与 `duplicate_indices`（重复项，下标从 0 起），不再整批报错；执行器派发失败时，本地 `summary`/`tail`/`full` 保持旧错误码兼容并在 `error` 中附加严格白名单诊断字段（如 `stage="dispatch_failed"`、`reason_code` 仅白名单 `DOM_VERIFICATION_FAILED`/`DISPATCH_ERROR`、`send_state="not_sent"` 仅在许可前确证未发时标出；一旦越过发送许可仍保持 `UNKNOWN_NEEDS_RECONCILE` 与 `send_state="unknown"` 严禁自动重投，绝不透传原始详情/URL/原题）；默认 `summary` 精简冗长计量说明以优先容纳较完整摘要与多件产物清单（`full` 仍保留完整说明）；查看实际模型、实际自报子代理数与来源请以 `summary` / `tail` / `full` 的 `verified_runtime` 与 `verification_field_sources` 为准（建议上限不等于实开人数）；若外部临时挂载目录已被清理导致整单校验报 `WORKSPACE_NOT_FOUND`，可先用 `verify_checksums=false` 读取清单与保留在 `$SUPERSWARM_DATA_ROOT/workspaces/<task_id>/outbox/` 的交卷箱成品，**不得将跳过外部目录校验称作全部文件复校成功**；
    - **翻页与并发口径**：批量查多单时务必检查 `next_cursor` 并传入 `cursor` 逐页取全所有任务；单任务产物较多时按 `next_artifact_cursor` 传入 `artifact_cursor` 逐页取全附件清单；未取得实测证据的模型/档位/人数保持未知，绝不以请求参数补填；共享 HTTP Broker 通道支持最多 8 路有界并发长查询（总输入上限 4 MiB，写操作保持串行），日常查状态仍建议优先使用 `wait_seconds=0` 配合 `notify_caller` 终态推送。
    ```json
    {
