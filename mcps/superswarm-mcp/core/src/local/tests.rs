@@ -3,6 +3,8 @@ use crate::{App, active, now, phase, sha, test_app, token};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
+mod defaults;
+
 const MODEL: &str = "dot-test-model";
 const PROMPT: &str = "返回一行测试结果";
 
@@ -466,15 +468,6 @@ async fn private_dot_defaults_only_fill_omissions_for_the_selected_model() -> Re
         call(
             &app,
             "swarm_spawn",
-            &json!({"provider":"gemini_web","prompt":PROMPT}),
-        )
-        .await,
-        "INVALID_ARGUMENT",
-    );
-    code(
-        call(
-            &app,
-            "swarm_spawn",
             &json!({"prompt":PROMPT,"model":"unsupported-model"}),
         )
         .await,
@@ -702,6 +695,42 @@ async fn collect_separates_unverified_from_runtime_mismatch_and_hides_failure_de
     assert_eq!(task["verified_runtime"]["effort"], "medium");
     assert_eq!(task["error"]["code"], "TASK_FAILED");
     assert!(!last.to_string().contains(private_detail));
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_full_view_uses_remaining_wire_budget_instead_of_stale_progress() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    dot(&app, "test-dot", 1, 2).await?;
+    let receipt = call(
+        &app,
+        "swarm_spawn",
+        &json!({"provider":"dot","model":MODEL,"prompt":PROMPT}),
+    )
+    .await?;
+    let id = task_id(&receipt)?;
+    let content = "并发审查".repeat(144);
+    app.write(|tx| {
+        let mut task = tx.require(&format!("task:{id}"))?;
+        task["internal_phase"] = json!("completed");
+        task["progress"] = json!({"percent":25,"summary":"正在审查"});
+        task["result"] = json!(content);
+        task["result_id"] = json!("complete-test");
+        super::revise(&mut task)?;
+        tx.save_task(&task)
+    })?;
+    let result = call(
+        &app,
+        "swarm_collect",
+        &json!({"task_ids":[id],"view":"full"}),
+    )
+    .await?;
+    let item = &result["tasks"][0];
+    assert_eq!(item["percent"], 100);
+    assert!(item["progress"].is_null());
+    assert_eq!(item["result"], content);
+    assert!(item.get("result_ref").is_none());
+    assert!(size(&result) + size(&Value::String(result.to_string())) + 128 <= 9_600);
     Ok(())
 }
 

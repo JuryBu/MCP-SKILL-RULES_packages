@@ -127,6 +127,24 @@ function record(row, expanded) {
   return item;
 }
 
+function renderGeminiModels(models = []) {
+  find("gemini-models")?.remove();
+  if (!models.length) return;
+  const section = element("section", null, "note");
+  section.id = "gemini-models";
+  section.setAttribute("aria-label", "Gemini 实际模型汇总");
+  section.append(element("strong", "Gemini 实际模型汇总"));
+  for (const model of models) {
+    const row = element("div");
+    row.append(element("strong", model.model ?? "模型未核实"),
+      " · " + number(model.total, " 单") + "（完成 " + number(model.completed) + "，失败 " + number(model.failed) + "）" +
+      " · 领取后合计 " + number(model.active_seconds, " 秒") +
+      " · 估算词元 " + number(model.estimated_tokens) + "（" + number(model.measured_tasks, " 单可估算") + "）");
+    section.append(row);
+  }
+  find("totals").after(section);
+}
+
 function renderHistory(history) {
   pages = history.pages;
   sessionStorage.setItem("page",String(page));
@@ -134,6 +152,7 @@ function renderHistory(history) {
   find("totals").replaceChildren(stat("已完成", history.completed), stat("失败", history.failed, history.failed > 0),
     stat("交回文件", history.artifacts), stat("领取后合计（秒）", history.active_seconds),
     stat("网关接收字节", history.bytes_in), stat("估算词元", history.estimated_tokens));
+  renderGeminiModels(history.gemini_models);
   find("basis").textContent = "统计说明 · " + history.measured_tasks + " 单可估算词元，网关发出 " +
     number(history.bytes_out, " 字节") + "，平台额度见明细";
   const expanded = new Set([...document.querySelectorAll(".record[open]")].map(item => item.dataset.record));
@@ -156,6 +175,7 @@ function lock(message) {
   find("links").hidden = true;
   find("lock").hidden = false;
   for (const id of ["totals","result","accounts","runners","ingress","capacity","active"]) find(id).replaceChildren();
+  renderGeminiModels();
   if (message) find("message").textContent = message;
 }
 
@@ -213,6 +233,7 @@ function switchPage(index) {
   find("next").disabled = true;
   find("result").replaceChildren();
   find("totals").replaceChildren();
+  renderGeminiModels();
   find("count").textContent = "正在读取…";
   find("basis").textContent = "统计说明";
   update();

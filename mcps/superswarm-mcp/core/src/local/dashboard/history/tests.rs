@@ -24,7 +24,8 @@ fn totals_keep_estimates_separate_from_missing_measurements() -> Result<()> {
         json!({
             "total": 0, "page": 0, "pages": 0, "completed": 0, "failed": 0, "artifacts": null,
             "estimated_tokens": null, "measured_tasks": 0, "active_seconds": null,
-            "bytes_in": null, "bytes_out": null, "rows": []
+            "timed_tasks": 0, "bytes_in": null, "bytes_out": null, "token_floor": null,
+            "gemini_models": [], "rows": []
         })
     );
     app.write(|tx| {
@@ -57,8 +58,10 @@ fn totals_keep_estimates_separate_from_missing_measurements() -> Result<()> {
     assert_eq!(combined["estimated_tokens"], 8);
     assert_eq!(combined["measured_tasks"], 1);
     assert_eq!(combined["active_seconds"], 2.5);
+    assert_eq!(combined["timed_tasks"], 1);
     assert_eq!(combined["bytes_in"], 20);
     assert_eq!(combined["bytes_out"], 12);
+    assert_eq!(combined["token_floor"], 3);
     assert_eq!(combined["rows"][0]["model"], "4_neon");
     assert_eq!(combined["rows"][0]["subagent_count"], 0);
     assert_eq!(
@@ -101,6 +104,63 @@ fn totals_keep_estimates_separate_from_missing_measurements() -> Result<()> {
     ] {
         assert_eq!(unknown["rows"][0][name], Value::Null);
     }
+    Ok(())
+}
+
+#[test]
+fn gemini_model_totals_cover_all_pages_and_keep_unknown_separate_from_zero() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    app.write(|tx| {
+        for index in 0..35 {
+            let model = match index {
+                0..=30 => json!("4_carbon"),
+                31 => json!("4_neon"),
+                32 => json!("4_hydrogen"),
+                33 => Value::Null,
+                _ => json!("unapproved-model-fixture"),
+            };
+            let measured = (index < 33).then_some(u64::from(index != 32));
+            tx.put(
+                &format!("usage:aggregate_{index:02}"),
+                &json!({
+                    "provider": "gemini_web", "status": "completed", "completed_at": index,
+                    "estimated_cloud_tokens": {"value": measured, "method": "estimated_v1"},
+                    "gateway_visible_tokens_floor": measured,
+                    "claimed_duration_ms": measured,
+                    "requested_runtime": {"model": "4_carbon"},
+                    "verified_runtime": {"model": model},
+                }),
+            )?;
+        }
+        Ok(())
+    })?;
+    let first = snapshot(&app, "all", 0, "gemini_web", 0)?;
+    let second = snapshot(&app, "all", 1, "gemini_web", 0)?;
+    assert_eq!(first["total"], 35);
+    assert_eq!(first["measured_tasks"], 33);
+    assert_eq!(first["estimated_tokens"], 32);
+    assert_eq!(first["active_seconds"], 0.032);
+    assert_eq!(second["gemini_models"], first["gemini_models"]);
+    let models = first["gemini_models"].as_array().context("model totals")?;
+    assert_eq!(models.len(), 4);
+    assert_eq!(models[0]["model"], Value::Null);
+    assert_eq!(models[0]["total"], 2);
+    assert!(models[0]["estimated_tokens"].is_null());
+    assert_eq!(models[1]["model"], "4_carbon");
+    assert_eq!(models[1]["total"], 31);
+    assert_eq!(models[2]["model"], "4_hydrogen");
+    assert_eq!(models[2]["measured_tasks"], 1);
+    assert_eq!(models[2]["estimated_tokens"], 0);
+    assert_eq!(models[2]["active_seconds"], 0.0);
+    assert_eq!(models[3]["model"], "4_neon");
+    assert!(!first.to_string().contains("unapproved-model-fixture"));
+    let status = crate::local::pool_status(&app)?;
+    assert_eq!(
+        status["usage"]["gemini_web"]["gateway_visible_tokens_floor"],
+        32
+    );
+    assert_eq!(status["usage"]["gemini_web"]["estimated_cloud_tokens"], 32);
+    assert!(status["usage"]["dot"]["gateway_visible_tokens_floor"].is_null());
     Ok(())
 }
 

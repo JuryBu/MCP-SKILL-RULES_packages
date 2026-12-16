@@ -52,7 +52,7 @@ async fn offline_unknown_requires_explicit_reconciliation_before_takeover() -> R
             .is_err()
     );
     assert!(pull(&app, &primary, session, "not_yet", START + 20_005)?.is_null());
-    assert!(app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.hold.is_some()))?);
+    assert!(!app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.holds.is_empty()))?);
     let released = crate::local::call(
         &app,
         "swarm_release",
@@ -123,7 +123,7 @@ async fn reap_only_after_matching_terminal_and_disconnection() -> Result<()> {
         START + 10_008,
     )?;
     app.write(|tx| lease::tick(tx, &policy(), START + 10_009))?;
-    assert!(app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.hold.is_some()))?);
+    assert!(!app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.holds.is_empty()))?);
     assert!(pull(&app, &primary, session, "still_connecting", START + 10_010)?.is_null());
     let saved_slot = app.read(|tx| tx.require(&format!("runner_slot:{SLOT}")))?;
     beat(&app, &primary, session, 3, START + 20_009, 0, json!([]))?;
@@ -134,7 +134,7 @@ async fn reap_only_after_matching_terminal_and_disconnection() -> Result<()> {
     ] {
         let mut mismatch = saved_slot.clone();
         match field {
-            "lease_generation" => mismatch["hold"]["lease"]["lease_generation"] = json!(999),
+            "lease_generation" => mismatch["holds"][0]["lease"]["lease_generation"] = json!(999),
             "slot_fence_gen" => mismatch[field] = json!(999),
             _ => mismatch[field] = json!("absent_runner"),
         }
@@ -152,7 +152,7 @@ async fn reap_only_after_matching_terminal_and_disconnection() -> Result<()> {
         tx.put(&format!("runner_slot:{SLOT}"), &saved_slot)?;
         lease::tick(tx, &policy(), START + 20_012)
     })?;
-    assert!(app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.hold.is_none()))?);
+    assert!(app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.holds.is_empty()))?);
     app.write(|tx| {
         spawn_task(tx, "other_pending", START + 20_013)?;
         let mut other = tx.require("task:other_pending")?;
@@ -290,7 +290,7 @@ fn different_boot_or_expired_gate_cannot_inherit_permission() -> Result<()> {
         "release_page"
     );
     assert_eq!(phase(&task(&app)?), "claimed_by_model");
-    assert!(app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.hold.is_some()))?);
+    assert!(!app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.holds.is_empty()))?);
     Ok(())
 }
 
@@ -312,7 +312,7 @@ fn unsent_settled_message_releases_only_its_page_not_the_cloud_task() -> Result<
     assert_eq!(response["directives"][0]["action"], "release_page");
     assert_eq!(response["directives"][0]["message_seq"], 1);
     assert_eq!(phase(&task(&app)?), "claimed_by_model");
-    assert!(app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.hold.is_some()))?);
+    assert!(!app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.holds.is_empty()))?);
     assert_eq!(
         begin(
             &app,

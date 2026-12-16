@@ -90,8 +90,8 @@ async fn runner_downloads_appended_attachment_with_matching_manifest_size() -> R
     app.write(|tx| {
         let slot_key = format!("runner_slot:{SLOT}");
         let mut slot = tx.require(&slot_key)?;
-        slot["hold"]["page_open"] = json!(true);
-        slot["hold"]["has_chat_url"] = json!(true);
+        slot["holds"][0]["page_open"] = json!(true);
+        slot["holds"][0]["has_chat_url"] = json!(true);
         tx.put(&slot_key, &slot)?;
         let mut task = tx.require(&format!("task:{task_id}"))?;
         task["internal_phase"] = json!("claimed_by_model");

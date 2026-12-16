@@ -159,8 +159,7 @@ pub(super) fn record(
         "completed_at": completed,
         "wall_duration_ms": completed.zip(created).and_then(|(end, start)| end.checked_sub(start)),
         "claimed_duration_ms": claimed_duration,
-        "active_agent_seconds": task["active_agent_seconds"].as_f64()
-            .filter(|seconds| claimed_duration.is_some() && *seconds >= 0.0),
+        "active_agent_seconds": claimed_duration.map(|duration| duration as f64 / 1000.0),
         "gateway_visible_bytes_in": bytes_in,
         "gateway_visible_bytes_out": bytes_out,
         "gateway_visible_tokens_floor": floor,
@@ -171,7 +170,7 @@ pub(super) fn record(
             },
             "gateway_visible_tokens_floor": {
                 "method": "one_per_nonempty_gateway_frame",
-                "description": "网关每个非空请求和每个非空返回各计一个词元，只表示保守下界，不是平台实际词元用量、推理量或账单。"
+                "description": "模型工作接口记入任务的每个非空请求和业务响应各计一个词元，不含执行器在网页输入的内容，不是平台实测词元或账单。"
             }
         },
         "artifact_count": artifact_count,

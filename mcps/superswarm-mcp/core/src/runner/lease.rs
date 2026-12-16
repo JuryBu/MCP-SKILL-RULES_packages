@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use crate::{Tx, active, phase, text, token};
 
 use super::{
-    Begin, Credentials, Device, LeaseRef, LeaseReport, MAX_PULL_RECEIPTS, MAX_SLOTS, Policy,
-    Progress, Pull, Reconcile, Runner, attachment, check_id, deadline, device,
+    Begin, Credentials, Device, LeaseRef, LeaseReport, MAX_ACTIVE_PER_SLOT, MAX_LEASE_REPORTS,
+    MAX_PULL_RECEIPTS, Policy, Progress, Pull, Reconcile, Runner, attachment, check_id, deadline,
+    device,
     presence::{PageHold, Slot, account_ready, pull_receipt_key, reap_offline, should_drain},
     session,
 };
@@ -116,7 +117,7 @@ pub(super) fn recover_unsent(tx: &mut Tx<'_>, task: &mut Value) -> Result<bool> 
     if slot.holds(text(task, "runner_id")?, &reference)
         && task["slot_fence_gen"] == slot.slot_fence_gen
     {
-        slot.hold = None;
+        slot.holds.retain(|hold| hold.lease != reference);
         slot.save(tx, slot_id)?;
     }
     let generation = reference
@@ -159,7 +160,7 @@ pub(super) enum PullPlan {
     Assign(Runner, Candidate),
 }
 
-fn next_steer(task: &Value) -> Result<Option<&Value>> {
+pub(super) fn next_steer(task: &Value) -> Result<Option<&Value>> {
     let Some(steers) = task["steers"].as_array() else {
         return Ok(None);
     };
@@ -211,7 +212,7 @@ fn page_capacity(tx: &Tx<'_>, runner: &Runner) -> Result<bool> {
     for registered in &runner.slots {
         let slot = Slot::load(tx, &registered.slot_id)?;
         if slot.owned_by(&runner.runner_id) {
-            if let Some(hold) = slot.hold {
+            for hold in &slot.holds {
                 observed += u64::from(hold.page_open);
                 opening += u64::from(hold.open_requested && !hold.page_open);
             }
@@ -220,11 +221,23 @@ fn page_capacity(tx: &Tx<'_>, runner: &Runner) -> Result<bool> {
     Ok(observed.max(runner.counters.browser_active_pages) + opening < runner.max_browser_pages)
 }
 
+fn slot_limit(account: &Value, policy: &Policy) -> usize {
+    if policy.early_close_verified {
+        account["hard_cap"]
+            .as_u64()
+            .unwrap_or(1)
+            .min(MAX_ACTIVE_PER_SLOT) as usize
+    } else {
+        1
+    }
+}
+
 fn find_candidate(
     tx: &Tx<'_>,
     paired: &Device,
     runner: &Runner,
     request: &Pull,
+    policy: &Policy,
     at: u64,
 ) -> Result<Option<Candidate>> {
     if !page_capacity(tx, runner)? {
@@ -246,16 +259,17 @@ fn find_candidate(
                 .slots
                 .iter()
                 .any(|report| report.slot_id == slot_id && report.state == "ready")
-            || account_ready(tx, slot_id, at)?.is_none()
+            || super::presence::account_enabled(tx, slot_id, at)?.is_none()
         {
             continue;
         }
         let slot = Slot::load(tx, slot_id)?;
-        if !slot.holds(&runner.runner_id, &task_lease(task)?)
+        if !slot.owned_by(&runner.runner_id)
             || task["slot_fence_gen"] != slot.slot_fence_gen
+            || slot.page_busy()
             || !slot
-                .hold
-                .is_some_and(|hold| !hold.page_open && hold.has_chat_url && !hold.open_requested)
+                .find(&task_lease(task)?)
+                .is_some_and(|hold| hold.has_chat_url)
         {
             continue;
         }
@@ -269,9 +283,15 @@ fn find_candidate(
             }
         }
     }
-    let occupied: HashSet<_> = tasks
+    let blocked: HashSet<_> = tasks
         .iter()
-        .filter(|task| phase(task) != "queued")
+        .filter(|task| {
+            phase(task) != "queued"
+                && (!policy.early_close_verified
+                    || phase(task) != "claimed_by_model"
+                    || task["mode"] != "task"
+                    || task["runner_id"] != runner.runner_id.as_str())
+        })
         .filter_map(|task| task["slot_id"].as_str())
         .collect();
     for task in &tasks {
@@ -287,7 +307,7 @@ fn find_candidate(
                 .slots
                 .iter()
                 .any(|report| report.slot_id == slot_id && report.state == "ready")
-            || occupied.contains(slot_id)
+            || blocked.contains(slot_id)
         {
             continue;
         }
@@ -307,7 +327,13 @@ fn find_candidate(
         {
             continue;
         }
-        if Slot::load(tx, slot_id)?.can_take(tx, slot_id, runner, at)? {
+        if Slot::load(tx, slot_id)?.can_take(
+            tx,
+            slot_id,
+            runner,
+            slot_limit(&account, policy),
+            at,
+        )? {
             return Ok(Some(Candidate {
                 task: task.clone(),
                 sequence: 0,
@@ -344,7 +370,7 @@ pub(super) fn prepare_pull(
     if !runner.admitted(at) || should_drain(tx, &runner, at)? {
         return Ok(PullPlan::Return(Some(json!({"lease": null}))));
     }
-    let Some(candidate) = find_candidate(tx, &paired, &runner, request, at)? else {
+    let Some(candidate) = find_candidate(tx, &paired, &runner, request, policy, at)? else {
         return Ok(PullPlan::Return(finalize.then(|| json!({"lease": null}))));
     };
     ensure!(
@@ -387,7 +413,12 @@ fn assign(
     let mut slot = Slot::load(tx, &slot_id)?;
     let expires_at = deadline(at, policy.lease_sec);
     let operation = if sequence == 0 {
-        ensure!(slot.can_take(tx, &slot_id, runner, at)?, "STALE_GENERATION");
+        let account =
+            account_ready(tx, &slot_id, at)?.ok_or_else(|| anyhow::anyhow!("STALE_GENERATION"))?;
+        ensure!(
+            slot.can_take(tx, &slot_id, runner, slot_limit(&account, policy), at)?,
+            "STALE_GENERATION"
+        );
         if !slot.owned_by(&runner.runner_id) {
             slot.slot_fence_gen = slot
                 .slot_fence_gen
@@ -401,7 +432,7 @@ fn assign(
         task["internal_phase"] = json!("lease_reserved");
         task["runner_lease_expires_at"] = json!(expires_at);
         task["claim_token_hint"] = json!(token());
-        slot.hold = Some(PageHold {
+        slot.holds.push(PageHold {
             lease: task_lease(&task)?,
             open_requested: true,
             page_open: false,
@@ -410,9 +441,9 @@ fn assign(
         });
         Gate::new("new_chat", runner.session_gen, None, expires_at)
     } else {
+        ensure!(!slot.page_busy(), "STALE_GENERATION");
         let hold = slot
-            .hold
-            .as_mut()
+            .find_mut(&task_lease(&task)?)
             .ok_or_else(|| anyhow::anyhow!("STALE_GENERATION"))?;
         hold.open_requested = true;
         let steer = next_steer(&task)?.ok_or_else(|| anyhow::anyhow!("INVALID_TASK"))?;
@@ -458,7 +489,8 @@ fn replay(
             .is_some_and(|slots| !slots.iter().any(|id| id == slot_id))
         || !runner.slots.iter().any(|slot| slot.slot_id == slot_id)
         || task["runner_last_dispatch_seq"] != receipt.message_seq
-        || account_ready(tx, slot_id, at)?.is_none_or(|account| account["queue"] != task["queue"])
+        || super::presence::account_enabled(tx, slot_id, at)?
+            .is_none_or(|account| account["queue"] != task["queue"])
         || !slot.holds(&runner.runner_id, &receipt.lease)
         || !matches_task(
             &task,
@@ -561,7 +593,7 @@ pub(super) fn check_follow_up(tx: &Tx<'_>, task: &Value, at: u64) -> Result<()> 
         "RUNNER_PINNED_OFFLINE"
     );
     let hold = slot
-        .hold
+        .find(&task_lease(task)?)
         .ok_or_else(|| anyhow::anyhow!("RUNNER_PINNED_OFFLINE"))?;
     ensure!(hold.has_chat_url, "CHAT_URL_MISSING");
     ensure!(
@@ -569,6 +601,26 @@ pub(super) fn check_follow_up(tx: &Tx<'_>, task: &Value, at: u64) -> Result<()> 
         "RUNNER_PINNED_OFFLINE"
     );
     Ok(())
+}
+
+pub(super) fn retry_steer(
+    tx: &mut Tx<'_>,
+    task: Value,
+    runner: &Runner,
+    policy: &Policy,
+    at: u64,
+) -> Result<Option<Value>> {
+    let sequence = task["runner_last_dispatch_seq"].as_u64().unwrap_or(0);
+    if gate(&task, sequence)?.is_some_and(|entry| {
+        entry.route == "steer"
+            && entry.session_gen == runner.session_gen
+            && !entry.settled()
+            && entry.send_permitted_at.is_none()
+            && entry.expires_at > at
+    }) {
+        return steer_on_page(tx, task, runner, policy, at);
+    }
+    Ok(None)
 }
 
 pub(super) fn steer_on_page(
@@ -653,6 +705,9 @@ pub(super) fn begin(
         return Ok(deny("task_cancelled"));
     }
     let slot = Slot::load(tx, &request.slot_id)?;
+    let Some(account) = super::presence::account_enabled(tx, &request.slot_id, at)? else {
+        return Ok(deny("slot_fenced"));
+    };
     if !paired.permits(&request.slot_id)
         || !slot.holds(&runner.runner_id, target)
         || slot.slot_fence_gen != request.slot_fence_gen
@@ -663,7 +718,6 @@ pub(super) fn begin(
             slot.slot_fence_gen,
             target,
         )
-        || account_ready(tx, &request.slot_id, at)?.is_none()
     {
         return Ok(deny("slot_fenced"));
     }
@@ -683,6 +737,10 @@ pub(super) fn begin(
         || !operation.bind(&request.attempt.op_id)
     {
         return Ok(deny("stale_generation"));
+    }
+    if sequence == 0 && (slot.holds.len() as u64) > account["hard_cap"].as_u64().unwrap_or(0) {
+        recover_unsent(tx, &mut task)?;
+        return Ok(deny("slot_fenced"));
     }
     operation.send_permitted_at = Some(at);
     operation.stage = "send_permitted".to_owned();
@@ -800,7 +858,7 @@ pub(super) fn progress(
         }
         "reconcile_confirmed_failed" => {
             ensure!(
-                permitted && slot.hold.as_ref().is_some_and(|hold| hold.has_chat_url),
+                permitted && slot.find(target).is_some_and(|hold| hold.has_chat_url),
                 "STALE_GENERATION"
             );
             if sequence == 0 {
@@ -843,7 +901,7 @@ pub(super) fn progress(
         return mark_unknown(tx, &mut task, sequence, at).map(|()| json!({"ok": true}));
     }
     if sequence > 0 && !permitted && operation.settled() {
-        if let Some(hold) = slot.hold.as_mut() {
+        if let Some(hold) = slot.find_mut(target) {
             hold.open_requested = false;
         }
         slot.save(tx, &slot_id)?;
@@ -926,7 +984,7 @@ pub(super) fn tick(tx: &mut Tx<'_>, policy: &Policy, at: u64) -> Result<()> {
                     if slot.holds(text(&task, "runner_id")?, &task_lease(&task)?)
                         && task["slot_fence_gen"] == slot.slot_fence_gen
                     {
-                        if let Some(hold) = slot.hold.as_mut() {
+                        if let Some(hold) = slot.find_mut(&task_lease(&task)?) {
                             hold.open_requested = false;
                         }
                         slot.save(tx, slot_id)?;
@@ -961,6 +1019,7 @@ fn reconcile_entry(
     }
     let slot_id = text(&task, "slot_id")?.to_owned();
     let mut slot = Slot::load(tx, &slot_id)?;
+    let sequence = report.message_seq.unwrap_or(0);
     if !paired.permits(&slot_id)
         || report
             .slot_id
@@ -977,11 +1036,11 @@ fn reconcile_entry(
             slot.slot_fence_gen,
             &report.lease,
         )
-        || task["runner_last_dispatch_seq"] != report.message_seq
+        || task["runner_last_dispatch_seq"] != sequence
     {
         return Ok("wait_or_hold_page");
     }
-    let Some(mut operation) = gate(&task, report.message_seq)? else {
+    let Some(mut operation) = gate(&task, sequence)? else {
         return Ok("wait_or_hold_page");
     };
     if let (Some(reported), Some(expected)) = (&report.op_id, &operation.op_id) {
@@ -990,9 +1049,9 @@ fn reconcile_entry(
         }
     }
     let unknown = phase(&task) == "unknown_needs_reconcile";
-    let claimed = report.message_seq == 0 && phase(&task) == "claimed_by_model";
+    let claimed = sequence == 0 && phase(&task) == "claimed_by_model";
     let permitted = operation.send_permitted_at.is_some()
-        || (report.message_seq == 0 && !task["send_permitted_at"].is_null());
+        || (sequence == 0 && !task["send_permitted_at"].is_null());
     if !unknown && !claimed && !permitted {
         if operation.settled() || operation.expires_at <= at {
             return Ok("release_page");
@@ -1002,13 +1061,12 @@ fn reconcile_entry(
         }
         if operation.session_gen != runner.session_gen {
             operation.session_gen = runner.session_gen;
-            put_gate(&mut task, report.message_seq, &operation)?;
+            put_gate(&mut task, sequence, &operation)?;
             save(tx, &mut task)?;
         }
     }
     let hold = slot
-        .hold
-        .as_mut()
+        .find_mut(&report.lease)
         .ok_or_else(|| anyhow::anyhow!("STALE_GENERATION"))?;
     let before = (hold.page_open, hold.open_requested, hold.has_chat_url);
     if runner.heartbeat_seq.is_none() {
@@ -1034,7 +1092,7 @@ fn reconcile_entry(
     if permitted
         && !claimed
         && has_chat_url
-        && (report.message_seq == 0 || operation.stage != "prompt_sent_unconfirmed")
+        && (sequence == 0 || operation.stage != "prompt_sent_unconfirmed")
     {
         return Ok("inspect_readonly_chat_url");
     }
@@ -1053,7 +1111,10 @@ pub(super) fn reconcile(
         request.runner_id.as_deref(),
         request.session_gen,
     )?;
-    ensure!(request.entries.len() <= 4 * MAX_SLOTS, "INVALID_REQUEST");
+    ensure!(
+        request.entries.len() <= MAX_LEASE_REPORTS,
+        "INVALID_REQUEST"
+    );
     let mut actions = Vec::with_capacity(request.entries.len());
     for report in request.entries {
         report.validate()?;
@@ -1064,7 +1125,7 @@ pub(super) fn reconcile(
         actions.push(json!({
             "task_id": report.lease.task_id,
             "lease_generation": report.lease.lease_generation,
-            "message_seq": report.message_seq,
+            "message_seq": report.message_seq.unwrap_or(0),
             "op_id": report.op_id,
             "action": action
         }));

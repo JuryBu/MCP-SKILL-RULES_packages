@@ -11,10 +11,10 @@ use std::collections::BTreeSet;
 const MAX_PROMPT_BYTES: usize = 48 * 1024;
 const MAX_STEER_BYTES: usize = 256 * 1024;
 
-fn list_nonempty(args: &Value, key: &str) -> Result<bool> {
+fn validate_list(args: &Value, key: &str) -> Result<()> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Array(items)) if items.len() <= 64 => Ok(!items.is_empty()),
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Array(items)) if items.len() <= 64 => Ok(()),
         _ => bail!("INVALID_ARGUMENT {key} 须为不超过 64 项的数组"),
     }
 }
@@ -136,7 +136,6 @@ struct SpawnRequest<'arg> {
     workspace: Value,
     notify: Value,
     iteration: Value,
-    needs_workspace: bool,
 }
 
 impl<'arg> SpawnRequest<'arg> {
@@ -146,24 +145,26 @@ impl<'arg> SpawnRequest<'arg> {
             matches!(provider, "auto" | "dot" | "gemini_web"),
             "INVALID_ARGUMENT provider 不支持"
         );
-        let model = if args["model"].is_null() && provider != "gemini_web" && args["mode"].is_null()
-        {
+        let mode = optional_text(args, "mode", 16)?;
+        if provider == "dot" && mode.is_some() {
+            bail!("MODE_UNSUPPORTED_FOR_PROVIDER dot 不接受网页对话模式");
+        }
+        let model = if !args["model"].is_null() {
+            text(args, "model")?
+        } else if provider == "gemini_web" || mode.is_some() {
+            provider = "gemini_web";
+            optional_text(&config["gemini_defaults"], "model", 80)?.unwrap_or("4_carbon")
+        } else {
             provider = "dot";
             text(&config["dot_defaults"], "model")?
-        } else {
-            text(args, "model")?
         };
         ensure!(
             valid_model_query(model),
             "INVALID_ARGUMENT model 格式不合法"
         );
         let effort = optional_text(args, "effort", 16)?;
-        let mode = optional_text(args, "mode", 16)?;
         if provider == "gemini_web" && effort.is_some() {
             bail!("EFFORT_UNSUPPORTED_FOR_PROVIDER Gemini 网页端不支持独立思考档位");
-        }
-        if provider == "dot" && mode.is_some() {
-            bail!("MODE_UNSUPPORTED_FOR_PROVIDER dot 不接受网页对话模式");
         }
         ensure!(
             effort.is_none_or(|effort| DOT_EFFORTS.contains(&effort)),
@@ -181,9 +182,8 @@ impl<'arg> SpawnRequest<'arg> {
             "INVALID_ARGUMENT name 不可含控制字符"
         );
         let claimed_workspace = workspace(args)?;
-        let has_attachments = list_nonempty(args, "attachments")?;
-        let has_previous = list_nonempty(args, "attach_artifacts_from_tasks")?;
-        let needs_workspace = !claimed_workspace.is_null() || has_attachments || has_previous;
+        validate_list(args, "attachments")?;
+        validate_list(args, "attach_artifacts_from_tasks")?;
         Ok(Self {
             provider,
             model,
@@ -196,7 +196,6 @@ impl<'arg> SpawnRequest<'arg> {
             workspace: claimed_workspace,
             notify: notify(args)?,
             iteration: iteration(args)?,
-            needs_workspace,
         })
     }
 
@@ -263,7 +262,14 @@ impl<'arg> SpawnRequest<'arg> {
         })
     }
 
-    fn create(&self, name: String, account: &Value, model: &str, pool: &Pool<'_>) -> Result<Value> {
+    fn create(
+        &self,
+        name: String,
+        account: &Value,
+        model: &str,
+        pool: &Pool<'_>,
+        gemini_defaults: &Value,
+    ) -> Result<Value> {
         let provider = text(account, "provider")?;
         let effort = match (self.effort, provider) {
             (None, "dot") => pool.default_effort(model)?,
@@ -272,14 +278,18 @@ impl<'arg> SpawnRequest<'arg> {
         let slot = required_id(account, "principal_id")?;
         let queue = text(account, "queue")?;
         let id = uid("task_");
-        let mode = (provider == "gemini_web").then(|| {
-            self.mode
-                .unwrap_or(if self.needs_workspace || self.instructions.is_some() {
-                    "task"
-                } else {
-                    "chat"
-                })
-        });
+        let mode = match (provider, self.mode) {
+            ("gemini_web", Some(mode)) => Some(mode),
+            ("gemini_web", None) => {
+                let mode = optional_text(gemini_defaults, "mode", 16)?.unwrap_or("task");
+                ensure!(
+                    GEMINI_MODES.contains(&mode),
+                    "INVALID_ARGUMENT gemini_defaults.mode 不支持"
+                );
+                Some(mode)
+            }
+            _ => None,
+        };
         Ok(json!({
             "id": id, "task_id": id, "provider": provider, "slot_id": slot, "queue": queue,
             "name": name, "model": model, "mode": mode, "effort": effort,
@@ -362,7 +372,8 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
                     .find(|(choice, _)| *choice == provider)
                     .map(|(_, model)| model.as_str())
                     .ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE 所选槽位没有对应模型"))?;
-                let task = request.create(name, &account, model, &pool)?;
+                let task =
+                    request.create(name, &account, model, &pool, &app.config["gemini_defaults"])?;
                 pool.record(&task);
                 chosen.push((index, task));
             }
@@ -407,7 +418,7 @@ pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
     let id = required_id(args, "task_id")?;
     let prompt = optional_text(args, "message", MAX_PROMPT_BYTES)?
         .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT message 不能为空"))?;
-    list_nonempty(args, "attachments")?;
+    validate_list(args, "attachments")?;
     let key = idempotency(args, "send")?;
     app.file_write(Some(id), |tx| {
         if let Some(response) = replay(tx, key.as_ref())? {

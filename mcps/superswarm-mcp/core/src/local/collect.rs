@@ -126,13 +126,88 @@ fn task_error(task: &Value) -> Value {
     json!({ "code": code, "message": message })
 }
 
+#[derive(Default)]
+pub(super) struct KnownTotal(Option<u128>);
+
+impl KnownTotal {
+    pub(super) fn add(&mut self, value: Option<u64>) {
+        if let Some(value) = value {
+            *self.0.get_or_insert(0) += u128::from(value);
+        }
+    }
+
+    pub(super) fn value(&self) -> Option<u64> {
+        self.0.and_then(|total| u64::try_from(total).ok())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct UsageMeasures {
+    pub(super) estimates: usize,
+    pub(super) timed_tasks: usize,
+    pub(super) estimated_tokens: KnownTotal,
+    pub(super) bytes_in: KnownTotal,
+    pub(super) bytes_out: KnownTotal,
+    pub(super) token_floor: KnownTotal,
+    claimed_millis: KnownTotal,
+}
+
+impl UsageMeasures {
+    pub(super) fn record(&mut self, record: &Value) {
+        let estimate = record["estimated_cloud_tokens"]["value"].as_u64();
+        self.estimates += usize::from(estimate.is_some());
+        self.estimated_tokens.add(estimate);
+        let claimed_millis = record["claimed_duration_ms"].as_u64().or_else(|| {
+            record["active_agent_seconds"]
+                .as_f64()
+                .filter(|seconds| *seconds >= 0.0)
+                .map(|seconds| (seconds * 1000.0).round())
+                .filter(|millis| (0.0..u64::MAX as f64).contains(millis))
+                .map(|millis| millis as u64)
+        });
+        self.timed_tasks += usize::from(claimed_millis.is_some());
+        self.claimed_millis.add(claimed_millis);
+        self.bytes_in
+            .add(record["gateway_visible_bytes_in"].as_u64());
+        self.bytes_out
+            .add(record["gateway_visible_bytes_out"].as_u64());
+        self.token_floor
+            .add(record["gateway_visible_tokens_floor"].as_u64());
+    }
+
+    pub(super) fn active_seconds(&self) -> Option<f64> {
+        self.claimed_millis
+            .value()
+            .map(|millis| millis as f64 / 1000.0)
+    }
+}
+
+#[derive(Default)]
+struct ProviderTotals {
+    records: usize,
+    completed: usize,
+    measures: UsageMeasures,
+}
+
+impl ProviderTotals {
+    fn view(&self) -> Value {
+        json!({
+            "records": self.records,
+            "completed": self.completed,
+            "gateway_visible_tokens_floor": self.measures.token_floor.value(),
+            "estimated_cloud_tokens": self.measures.estimated_tokens.value(),
+            "estimates": self.measures.estimates,
+            "active_agent_seconds": self.measures.active_seconds(),
+            "timed_tasks": self.measures.timed_tasks,
+            "provider_quota_observation": "unknown",
+        })
+    }
+}
+
 pub(super) fn usage_totals(tx: &Tx<'_>) -> Result<Value> {
     let mut cursor = "usage:".to_owned();
-    let mut totals = json!({});
-    for provider in ["dot", "gemini_web"] {
-        totals[provider] = json!({ "records": 0, "completed": 0, "gateway_visible_tokens_floor": 0,
-            "estimated_cloud_tokens": 0, "estimates": 0, "provider_quota_observation": "unknown" });
-    }
+    let mut dot = ProviderTotals::default();
+    let mut gemini = ProviderTotals::default();
     loop {
         let records = tx.page("usage:", &cursor, 32)?;
         if records.is_empty() {
@@ -140,33 +215,17 @@ pub(super) fn usage_totals(tx: &Tx<'_>) -> Result<Value> {
         }
         for (key, record) in records {
             cursor = key;
-            let Some(provider @ ("dot" | "gemini_web")) = record["provider"].as_str() else {
-                continue;
+            let counter = match record["provider"].as_str() {
+                Some("dot") => &mut dot,
+                Some("gemini_web") => &mut gemini,
+                _ => continue,
             };
-            let counter = &mut totals[provider];
-            add(counter, "records", 1);
-            if record["status"] == "completed" {
-                add(counter, "completed", 1);
-            }
-            if let Some(value) = record["gateway_visible_tokens_floor"].as_u64() {
-                add(counter, "gateway_visible_tokens_floor", value);
-            }
-            if let Some(value) = record["estimated_cloud_tokens"]["value"].as_u64() {
-                add(counter, "estimated_cloud_tokens", value);
-                add(counter, "estimates", 1);
-            }
+            counter.records += 1;
+            counter.completed += usize::from(record["status"] == "completed");
+            counter.measures.record(&record);
         }
     }
-    Ok(totals)
-}
-
-fn add(counter: &mut Value, key: &str, amount: u64) {
-    counter[key] = json!(
-        counter[key]
-            .as_u64()
-            .unwrap_or_default()
-            .saturating_add(amount)
-    );
+    Ok(json!({ "dot": dot.view(), "gemini_web": gemini.view() }))
 }
 
 pub(super) fn export_usage(app: &App, args: &Value) -> Result<Value> {
@@ -352,6 +411,19 @@ pub(super) async fn collect(app: &App, args: &Value) -> Result<Value> {
     .map_err(|_| anyhow::anyhow!("COLLECT_FAILED 本地结果读取中断"))?
 }
 
+fn fits_response(output: &Value, item: &Value, view: &str) -> bool {
+    let combined = size(output).saturating_add(size(item)).saturating_add(2);
+    if combined <= DEFAULT_BYTES.saturating_sub(48) {
+        return true;
+    }
+    if view != "full" || combined > 4_600 {
+        return false;
+    }
+    let escaped = size(&Value::String(output.to_string()))
+        .saturating_add(size(&Value::String(item.to_string())));
+    combined.saturating_add(escaped) + 256 <= 9_600
+}
+
 fn render(
     app: &App,
     snapshot: Snapshot,
@@ -381,14 +453,12 @@ fn render(
         if task["archived"] == true || task["archive_pending"] == true {
             item["artifact_directory"] = json!(crate::workspace::outbox_location(app, &task)?);
         }
-        if count == 0
-            && size(&item).saturating_add(size(&output)) > DEFAULT_BYTES.saturating_sub(48)
-        {
+        if count == 0 && !fits_response(&output, &item, view) {
             if let Some(full) = result_bytes(&task)? {
                 item["result_ref"] = cache_result(app, &task, full.as_bytes())?;
                 item["result"] = json!(excerpt(&full, 180, view == "tail"));
             }
-            while size(&item).saturating_add(size(&output)) > DEFAULT_BYTES.saturating_sub(48)
+            while !fits_response(&output, &item, view)
                 && item["manifest"]
                     .as_array()
                     .is_some_and(|manifest| manifest.len() > 1)
@@ -401,9 +471,7 @@ fn render(
                 item["next_artifact_cursor"] = json!(artifact_offset + emitted);
             }
         }
-        if size(&item).saturating_add(size(&output)).saturating_add(2)
-            > DEFAULT_BYTES.saturating_sub(48)
-        {
+        if !fits_response(&output, &item, view) {
             ensure!(
                 count > 0,
                 "COLLECT_RECORD_TOO_LARGE 单项结果超出安全响应预算"
@@ -463,6 +531,10 @@ fn task_view(
         "result_id": task["result_id"], "manifest": artifacts, "artifact_count": count,
         "next_artifact_cursor": (next_artifact < count).then_some(next_artifact), "error": task_error(task),
     });
+    if phase(task) == "completed" {
+        item["progress"] = Value::Null;
+        item["percent"] = json!(100);
+    }
     item["requested_runtime"] = requested;
     item["verified_runtime"] = verified;
     item["runtime_mismatch"] = json!(mismatch);
@@ -496,7 +568,7 @@ fn task_view(
         "mark_as_best_criteria": iteration["mark_as_best_criteria"].as_str().map(|text| excerpt(text, 128, false)),
     })));
     if let Some(body) = result_bytes(task)? {
-        let inline_limit = if view == "full" { 1_500 } else { 384 };
+        let inline_limit = if view == "full" { DEFAULT_BYTES } else { 384 };
         if body.len() > inline_limit || size(&task["result"]) > inline_limit {
             item["result_ref"] = cache_result(app, task, body.as_bytes())?;
             item["result"] = json!(excerpt(&body, inline_limit.min(512), view == "tail"));

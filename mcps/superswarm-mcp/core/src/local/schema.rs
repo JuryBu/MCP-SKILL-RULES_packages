@@ -122,7 +122,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_spawn",
-            "派发单任务或一批任务。配置 dot_defaults 后可省略 Dot 模型；显式选择优先。Gemini 需指定模型，可选模式，不支持档位。",
+            "单个或批量派发。Gemini 默认 4_carbon/task，可配；只传 mode 选 Gemini。auto 均省用 dot_defaults。",
             spawn,
             false,
             false

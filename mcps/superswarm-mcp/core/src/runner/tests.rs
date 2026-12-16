@@ -5,7 +5,9 @@ use crate::{App, Tx, phase, sha, token};
 
 use super::{Credentials, Policy, lease, presence};
 
+mod many;
 mod r2;
+mod recovery;
 
 const START: u64 = 1_000_000;
 const SLOT: &str = "slot_fixture";
@@ -42,6 +44,7 @@ fn policy() -> Policy {
         lease_sec: 10,
         grace_sec: 20,
         max_pages: 2,
+        early_close_verified: false,
     }
 }
 
@@ -631,7 +634,7 @@ fn closed_before_first_page_heartbeat_can_reopen_without_changing_runner() -> Re
     let delayed = reconcile(&app, &primary, session, closed, START + 9)?;
     assert_eq!(delayed["actions"][0]["action"], "wait_or_hold_page");
     let hold = app
-        .read(|tx| Ok(presence::Slot::load(tx, SLOT)?.hold))?
+        .read(|tx| Ok(presence::Slot::load(tx, SLOT)?.holds.pop()))?
         .expect("应仍持有同一页面");
     assert!(hold.page_open);
     assert_eq!(

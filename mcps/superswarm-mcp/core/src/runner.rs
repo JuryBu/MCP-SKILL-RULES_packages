@@ -22,6 +22,8 @@ mod tests;
 
 const MIN_RAM_MB: u64 = 3584;
 const MAX_SLOTS: usize = 20;
+pub(crate) const MAX_ACTIVE_PER_SLOT: u64 = 15;
+const MAX_LEASE_REPORTS: usize = MAX_SLOTS * (MAX_ACTIVE_PER_SLOT as usize + 1);
 const MAX_PULL_RECEIPTS: u64 = 8192;
 
 pub fn router() -> Router<App> {
@@ -53,6 +55,15 @@ struct Policy {
     lease_sec: u64,
     grace_sec: u64,
     max_pages: u64,
+    early_close_verified: bool,
+}
+
+pub(crate) fn early_close_verified(config: &Value) -> bool {
+    config["runner"]
+        .get("early_close_verified")
+        .or_else(|| config.get("early_close_verified"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 impl Policy {
@@ -70,6 +81,7 @@ impl Policy {
             lease_sec: setting("lease_ttl_sec", 45).clamp(1, 600),
             grace_sec: setting("claim_grace_timeout_sec", 240).clamp(1, 3600),
             max_pages: setting("max_browser_pages", 3).clamp(1, MAX_SLOTS as u64),
+            early_close_verified: early_close_verified(&app.config),
         }
     }
 }
@@ -180,7 +192,7 @@ struct LeaseReport {
     slot_id: Option<String>,
     slot_fence_gen: Option<u64>,
     #[serde(default)]
-    message_seq: u64,
+    message_seq: Option<u64>,
     op_id: Option<String>,
     page_open: Option<bool>,
     #[serde(alias = "chat_url_available", alias = "has_local_chat_url")]

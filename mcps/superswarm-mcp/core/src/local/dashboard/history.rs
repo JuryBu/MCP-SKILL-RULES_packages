@@ -1,11 +1,12 @@
 use crate::lifecycle::StopReason;
+use crate::local::collect::{KnownTotal, UsageMeasures};
 use crate::local::pool::{DOT_EFFORTS, GEMINI_MODELS};
 use crate::{Tx, sha};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, TimeZone};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 const PAGE_SIZE: usize = 20;
 const FAST_WINDOW: usize = 4 * PAGE_SIZE;
@@ -157,31 +158,12 @@ impl Query<'_> {
 }
 
 #[derive(Default)]
-struct KnownTotal(Option<u128>);
-
-impl KnownTotal {
-    fn add(&mut self, value: Option<u64>) {
-        if let Some(value) = value {
-            *self.0.get_or_insert(0) += u128::from(value);
-        }
-    }
-
-    fn value(&self) -> Option<u64> {
-        self.0.and_then(|total| u64::try_from(total).ok())
-    }
-}
-
-#[derive(Default)]
 struct Totals {
     total: usize,
     completed: usize,
     failed: usize,
-    measured_tasks: usize,
     artifacts: KnownTotal,
-    estimated_tokens: KnownTotal,
-    active_seconds: Option<f64>,
-    bytes_in: KnownTotal,
-    bytes_out: KnownTotal,
+    measures: UsageMeasures,
 }
 
 impl Totals {
@@ -193,21 +175,7 @@ impl Totals {
             self.failed += 1;
         }
         self.artifacts.add(record["artifact_count"].as_u64());
-        let estimate = record["estimated_cloud_tokens"]["value"].as_u64();
-        if estimate.is_some() {
-            self.measured_tasks += 1;
-        }
-        self.estimated_tokens.add(estimate);
-        if let Some(seconds) = record["active_agent_seconds"]
-            .as_f64()
-            .filter(|value| *value >= 0.0)
-        {
-            *self.active_seconds.get_or_insert(0.0) += seconds;
-        }
-        self.bytes_in
-            .add(record["gateway_visible_bytes_in"].as_u64());
-        self.bytes_out
-            .add(record["gateway_visible_bytes_out"].as_u64());
+        self.measures.record(record);
     }
 }
 
@@ -387,10 +355,15 @@ pub(super) fn report(
     let offset = page.saturating_mul(PAGE_SIZE);
     let limit = offset.saturating_add(PAGE_SIZE);
     let mut totals = Totals::default();
+    let mut gemini_models = BTreeMap::<_, Totals>::new();
     let (mut min, mut max) = (u64::MAX, 0);
     let mut keys = PageKeys::new();
     query.scan(tx, |key, stamp, record| {
         totals.record(record);
+        if record["provider"] == "gemini_web" {
+            let model = safe_model("gemini_web", &record["verified_runtime"]["model"], catalog);
+            gemini_models.entry(model).or_default().record(record);
+        }
         min = min.min(stamp);
         max = max.max(stamp);
         if limit <= FAST_WINDOW {
@@ -422,11 +395,23 @@ pub(super) fn report(
         "completed": totals.completed,
         "failed": totals.failed,
         "artifacts": totals.artifacts.value(),
-        "estimated_tokens": totals.estimated_tokens.value(),
-        "measured_tasks": totals.measured_tasks,
-        "active_seconds": totals.active_seconds.filter(|seconds| seconds.is_finite()),
-        "bytes_in": totals.bytes_in.value(),
-        "bytes_out": totals.bytes_out.value(),
+        "estimated_tokens": totals.measures.estimated_tokens.value(),
+        "measured_tasks": totals.measures.estimates,
+        "active_seconds": totals.measures.active_seconds(),
+        "timed_tasks": totals.measures.timed_tasks,
+        "bytes_in": totals.measures.bytes_in.value(),
+        "bytes_out": totals.measures.bytes_out.value(),
+        "token_floor": totals.measures.token_floor.value(),
+        "gemini_models": gemini_models.into_iter().map(|(model, totals)| json!({
+            "model": model,
+            "total": totals.total,
+            "completed": totals.completed,
+            "failed": totals.failed,
+            "estimated_tokens": totals.measures.estimated_tokens.value(),
+            "measured_tasks": totals.measures.estimates,
+            "active_seconds": totals.measures.active_seconds(),
+            "timed_tasks": totals.measures.timed_tasks,
+        })).collect::<Vec<_>>(),
         "rows": rows,
     }))
 }

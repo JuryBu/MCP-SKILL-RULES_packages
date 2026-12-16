@@ -2,6 +2,8 @@ use super::*;
 use axum::body::{Body, to_bytes};
 use tower::ServiceExt;
 
+mod usage;
+
 const HOST: &str = "127.0.0.1:18912";
 const ORIGIN: &str = "http://127.0.0.1:18912";
 const DATA: &str = "/ui/snapshot?period=all&provider=all&page=0";

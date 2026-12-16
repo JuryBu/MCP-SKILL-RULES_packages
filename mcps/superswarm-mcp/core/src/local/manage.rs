@@ -131,23 +131,36 @@ fn models(args: &Value, provider: &str) -> Result<Option<Vec<String>>> {
     Ok(Some(allowed.into_iter().collect()))
 }
 
-fn caps(args: &Value, provider: &str, previous: Option<&Value>) -> Result<(u64, u64)> {
+fn caps(
+    config: &Value,
+    args: &Value,
+    provider: &str,
+    previous: Option<&Value>,
+) -> Result<(u64, u64)> {
     let (soft, hard) = pool::cap_defaults(provider);
-    let hard_limit = if provider == "dot" { 64 } else { 1 };
-    let hard = uint(
-        args,
-        "hard_cap",
-        previous
-            .and_then(|account| account["hard_cap"].as_u64())
-            .unwrap_or(hard),
-        0,
-        hard_limit,
-    )?;
+    let hard_limit = if provider == "dot" {
+        64
+    } else {
+        pool::gemini_cap_limit(config)
+    };
+    let hard = previous
+        .and_then(|account| account["hard_cap"].as_u64())
+        .unwrap_or(hard);
+    let hard = if args["hard_cap"].is_null() {
+        hard
+    } else {
+        uint(args, "hard_cap", hard, 0, hard_limit)?
+    };
     let soft = previous
         .and_then(|account| account["soft_cap"].as_u64())
         .unwrap_or(soft)
         .min(hard);
-    Ok((uint(args, "soft_cap", soft, 0, hard)?, hard))
+    let soft = if args["soft_cap"].is_null() {
+        soft
+    } else {
+        uint(args, "soft_cap", soft, 0, hard.min(hard_limit))?
+    };
+    Ok((soft, hard))
 }
 
 fn add_account(app: &App, args: &Value) -> Result<Value> {
@@ -159,7 +172,7 @@ fn add_account(app: &App, args: &Value) -> Result<Value> {
     );
     let queue = required_id(args, "queue")?;
     let scopes = scopes(args)?;
-    let (soft, hard) = caps(args, provider, None)?;
+    let (soft, hard) = caps(&app.config, args, provider, None)?;
     let models = models(args, provider)?;
     let enabled = flag(args, "enabled", true)?;
     let static_token = optional_text(args, "static_token", 512)?;
@@ -276,7 +289,12 @@ fn slot_caps(app: &App, args: &Value) -> Result<Value> {
     );
     app.write(|tx| {
         let mut account = account(tx, id)?;
-        let (soft, hard) = caps(args, text(&account, "provider")?, Some(&account))?;
+        let (soft, hard) = caps(
+            &app.config,
+            args,
+            text(&account, "provider")?,
+            Some(&account),
+        )?;
         account["soft_cap"] = json!(soft);
         account["hard_cap"] = json!(hard);
         tx.put(&format!("acct:{id}"), &account)?;

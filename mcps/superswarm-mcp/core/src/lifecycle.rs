@@ -161,8 +161,23 @@ fn grant(app: &App, task: &mut Value, args: &Value) -> Result<Value> {
 }
 
 fn record_runtime(task: &mut Value, args: &Value) {
-    if let Some(verified) = args.get("verified_runtime") {
-        task["verified_runtime"] = verified.clone();
+    if let Some(verified) = args
+        .get("verified_runtime")
+        .filter(|value| value.is_object())
+    {
+        let mut merged = verified.clone();
+        for key in ["provider", "model", "mode", "effort", "subagent_count"] {
+            let alias = format!("verified_{key}");
+            if let Some(value) = verified
+                .get(key)
+                .or_else(|| verified.get(&alias))
+                .or_else(|| task["verified_runtime"].get(key))
+                .or_else(|| task["verified_runtime"].get(&alias))
+            {
+                merged[key] = value.clone();
+            }
+        }
+        task["verified_runtime"] = merged;
         let (mismatch, fields) = compare_runtime(task);
         task["runtime_mismatch"] = json!(mismatch);
         task["verification_source"] = json!(if fields.is_empty() {
@@ -392,6 +407,9 @@ pub fn call(
                     task["internal_phase"] = json!("queued");
                     task["status"] = json!("queued");
                     task["lease_hash"] = Value::Null;
+                    task["verified_runtime"] = Value::Null;
+                    task["runtime_mismatch"] = Value::Null;
+                    task["verification_source"] = json!("unverified");
                     task["retry_count"] = json!(tries + 1);
                     task["available_at"] =
                         json!(now() + 1000 * args["delay_seconds"].as_u64().unwrap_or(0).min(3600));

@@ -1,4 +1,5 @@
 use super::{DEFAULT_BYTES, excerpt, size};
+use crate::runner::{MAX_ACTIVE_PER_SLOT, early_close_verified};
 use crate::{App, Tx, ident, now, phase, sha};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -12,27 +13,32 @@ pub(super) const GEMINI_MODES: [&str; 2] = ["chat", "task"];
 pub(super) const INGRESS_MAX: usize = 8;
 const INGRESS_FRESH_MS: u64 = 120_000;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Default)]
 struct Held {
     units: u64,
     tasks: u64,
     queued: u64,
     reserved: u64,
-    cloud: u64,
+    unclaimed: u64,
+    claimed: u64,
     unknown: u64,
 }
 
 impl Held {
     fn record(&mut self, task: &Value, units: u64) {
-        self.units = self.units.saturating_add(units);
-        self.tasks += 1;
         match phase(task) {
             "queued" => self.queued += 1,
             "lease_reserved" => self.reserved += 1,
-            "send_permitted_unclaimed" | "claimed_by_model" => self.cloud += 1,
+            "send_permitted_unclaimed" => self.unclaimed += 1,
+            "claimed_by_model" => self.claimed += 1,
             "unknown_needs_reconcile" => self.unknown += 1,
-            _ => {}
+            _ => return,
         }
+        self.units = self.units.saturating_add(units);
+        self.tasks += 1;
     }
 }
 
@@ -107,11 +113,19 @@ pub(super) fn cap_defaults(provider: &str) -> (u64, u64) {
     if provider == "dot" { (3, 6) } else { (1, 1) }
 }
 
-fn caps(account: &Value) -> (u64, u64) {
+pub(super) fn gemini_cap_limit(config: &Value) -> u64 {
+    if early_close_verified(config) {
+        MAX_ACTIVE_PER_SLOT
+    } else {
+        1
+    }
+}
+
+fn caps(account: &Value, config: &Value) -> (u64, u64) {
     let (soft, hard) = cap_defaults(account["provider"].as_str().unwrap_or_default());
     let hard = account["hard_cap"].as_u64().unwrap_or(hard);
     let hard = if account["provider"] == "gemini_web" {
-        hard.min(1)
+        hard.min(gemini_cap_limit(config))
     } else {
         hard
     };
@@ -484,13 +498,13 @@ impl<'config> Pool<'config> {
                 let Some(provider) = account["provider"].as_str() else {
                     return false;
                 };
-                let Some(slot) = account["principal_id"].as_str() else {
+                let Some(slot) = account["principal_id"].as_str().filter(|slot| ident(slot)) else {
                     return false;
                 };
                 let used = self.held.get(slot).map_or(0, |held| held.units);
                 let units = if provider == "dot" { units } else { 1 };
                 can_work(account)
-                    && used.saturating_add(units) <= caps(account).1
+                    && used.saturating_add(units) <= caps(account, self.config).1
                     && account["cooldown_until"].as_u64().unwrap_or_default() <= self.time
                     && candidates
                         .iter()
@@ -524,7 +538,7 @@ impl<'config> Pool<'config> {
             }
             eligible_model = true;
             let used = self.held.get(slot).map_or(0, |held| held.units);
-            let (soft, hard) = caps(account);
+            let (soft, hard) = caps(account, self.config);
             let units = if provider == "dot" { units } else { 1 };
             let projected = used.saturating_add(units);
             if projected > hard {
@@ -546,7 +560,11 @@ impl<'config> Pool<'config> {
                     continue;
                 }
             }
-            let load = used.saturating_mul(1_000) / hard.max(1);
+            let load = if provider == "gemini_web" {
+                used
+            } else {
+                used.saturating_mul(1_000) / hard.max(1)
+            };
             choices.push((
                 (projected > soft, preference, load, projected, slot),
                 account,
@@ -581,7 +599,7 @@ impl<'config> Pool<'config> {
     fn account_view(&self, account: &Value) -> Value {
         let slot = account["principal_id"].as_str().unwrap_or_default();
         let used = self.held.get(slot).map_or(0, |held| held.units);
-        let (soft, hard) = caps(account);
+        let (soft, hard) = caps(account, self.config);
         let until = account["cooldown_until"].as_u64().unwrap_or_default();
         let available = can_work(account)
             && until <= self.time
@@ -667,7 +685,9 @@ pub(super) fn counters(pool: &Pool<'_>) -> Value {
         providers[provider] = json!({
             "soft_free": soft, "hard_free": hard, "held_units": held.units, "held_tasks": held.tasks,
             "queued": held.queued.saturating_add(held.reserved),
-            "waiting_queue": held.queued, "lease_reserved": held.reserved, "cloud_in_flight": held.cloud,
+            "waiting_queue": held.queued, "lease_reserved": held.reserved,
+            "cloud_in_flight": held.unclaimed.saturating_add(held.claimed),
+            "send_permitted_unclaimed": held.unclaimed, "claimed_by_model": held.claimed,
             "unknown_needs_reconcile": held.unknown,
             "earliest_cooldown_until": cooldown_until,
             "browser_active_pages": if provider == "gemini_web" {
