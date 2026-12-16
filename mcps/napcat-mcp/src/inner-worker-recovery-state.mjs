@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { checkedRuntimePath } from "./inner-runtime-profile.mjs";
-import { createModelOperationLedger } from "./model-operation-ledger.mjs";
+import { createModelOperationLedger, mergeRecoveredOperation } from "./model-operation-ledger.mjs";
 import { validateDurableRecoveryState } from "./thread-recovery-handoff.mjs";
 import { renameReplaceSync } from "./atomic-file.mjs";
 import { sourceInputProof } from "./source-input-proof.mjs";
@@ -83,10 +83,11 @@ export function seedFailedWorkerRecovery(stateRoot, seed) {
   const operationFile = path.join(stateRoot, "codex-model-operation-state.json");
   const combined = createModelOperationLedger({ state: read(operationFile) });
   const entries = new Map(combined.snapshot().entries);
-  for (const [key, entry] of seed.operationState.entries) {
+  const incoming = createModelOperationLedger({ state: seed.operationState }).snapshot();
+  for (const [key, entry] of incoming.entries) {
     const previous = entries.get(key);
     if (previous && previous.threadHash !== entry.threadHash) fail("WORKER_RECOVERY_OPERATION_CONFLICT");
-    entries.set(key, { ...entry, acceptance: previous?.acceptance === "accepted" ? "accepted" : entry.acceptance });
+    entries.set(key, mergeRecoveredOperation(previous, entry));
   }
   write(operationFile, createModelOperationLedger({ state: { schemaVersion: 1, entries: [...entries] } }).snapshot());
   write(path.join(stateRoot, "codex-model-recovery-state.json"), validateDurableRecoveryState(seed.recoveryState));

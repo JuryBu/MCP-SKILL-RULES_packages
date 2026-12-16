@@ -765,11 +765,24 @@ export class JsonDocument {
     this.assertOpen();
     return (node.type === "array" ? this.nextArrayChild : this.nextObjectChild).get(node.id, after) ?? null;
   }
-  async canonicalChild(node, child, mode, version, signal) {
-    if (mode && mode !== "root" && await this.ignoredMetadata(child, mode, version)) return null;
-    let childMode = "";
+  async canonicalChild(node, child, mode, version, signal, clientContinuation) {
+    if ((mode === "metadata" || mode === "internal_chat_message_metadata_passthrough")
+      && await this.ignoredMetadata(child, mode, version)) return null;
+    let childMode = mode === "clientOutputContent" ? "clientOutputPart" : "";
+    if (mode === "clientOutputPart" && node.type === "object" && (child.type === "array" || child.type === "null")) {
+      const key = this.node(child.key_id);
+      if (this.isString(key, "annotations") || this.isString(key, "logprobs")) return null;
+    }
     if (mode === "root" && node.type === "object") {
       const key = this.node(child.key_id);
+      if (clientContinuation) {
+        if (this.isString(key, "id") && (child.type === "string" || child.type === "null")
+          || this.isString(key, "status") && this.isString(child, "completed")) return null;
+        if (this.isString(this.field(node, "type"), "message")) {
+          if (this.isString(key, "phase") && child.type === "null") return null;
+          if (this.isString(key, "content") && child.type === "array") childMode = "clientOutputContent";
+        } else if (this.isString(key, "encrypted_content") && child.type === "null") return null;
+      }
       for (const field of ["metadata", "internal_chat_message_metadata_passthrough"]) {
         if (child.type !== "object" || !this.isString(key, field)) continue;
         await this.ensureCanonicalOrder(child, signal);
@@ -805,7 +818,7 @@ export class JsonDocument {
     }
     return null;
   }
-  async *canonicalChunks(target, { comparisonVersion, signal = this.signal } = {}) {
+  async *canonicalChunks(target, { comparisonVersion, clientContinuation, signal = this.signal } = {}) {
     const root = this.getNode(target);
     if (!root) throw new Error("JSON_NODE_MISSING");
     const walkId = crypto.randomUUID();
@@ -844,7 +857,7 @@ export class JsonDocument {
             continue;
           }
           this.advanceFrame.run(child.walk_sequence, frame.first, walkId, depth);
-          const entry = await this.canonicalChild(parent, child, frame.metadata_mode, comparisonVersion, signal);
+          const entry = await this.canonicalChild(parent, child, frame.metadata_mode, comparisonVersion, signal, clientContinuation);
           if (!entry) continue;
           if (!frame.first) yield ",";
           this.advanceFrame.run(child.walk_sequence, 0, walkId, depth);
@@ -883,12 +896,26 @@ export class JsonDocument {
     }
     return this.smallField(node, "type") === "reasoning" && this.field(node, "content")?.type === "null";
   }
+  async clientContinuationRecord(node, record) {
+    if (!record.isAssistantText && !record.isReasoning) return record;
+    const id = this.field(node, "id");
+    if (id && id.type !== "string" && id.type !== "null") return record;
+    return { ...record, clientContinuation: {
+      hash: await this.canonicalHash(node, { comparisonVersion: 2, clientContinuation: true }),
+      idHash: id?.type === "string" ? await this.canonicalHash(id) : null,
+    } };
+  }
   async *inputRecords(options = {}) {
+    if (options.clientContinuation) {
+      const anchor = this.getNode(["previous_response_id"]);
+      if (anchor && anchor.type !== "null") return;
+    }
     for await (const node of this.inputItems(options)) {
       const cached = this.readInputRecord.get(node.id);
       if (cached) {
         this.source.readRangeSync(0, 0);
-        yield JSON.parse(cached.record);
+        const record = JSON.parse(cached.record);
+        yield options.clientContinuation ? await this.clientContinuationRecord(node, record) : record;
         continue;
       }
       const type = node.type === "object" ? this.smallField(node, "type") : null;
@@ -927,7 +954,7 @@ export class JsonDocument {
         record.isAssistantText = valid && nonempty;
       }
       this.writeInputRecord.run(node.id, JSON.stringify(record));
-      yield record;
+      yield options.clientContinuation ? await this.clientContinuationRecord(node, record) : record;
     }
   }
   async *compactionChunks(node) {

@@ -197,6 +197,7 @@ const proxy = createCodexModelStreamProxy({
   upstreamOrigin: process.env.CODEX_MODEL_STREAM_PROXY_UPSTREAM_ORIGIN ?? "https://chatgpt.com",
   heartbeatIntervalMs,
   managedRecovery,
+  coordinatedCapacityRetry: Boolean(handoffConfig),
   managedRetryBaseMs: integerEnvironment("CODEX_MODEL_STREAM_PROXY_MANAGED_RETRY_BASE_MS", 5000, 10, 60000),
   largeHttpBodyBytes: integerEnvironment("CODEX_MODEL_STREAM_PROXY_LARGE_HTTP_BODY_BYTES", 4 * 1024 * 1024, 1024, 256 * 1024 * 1024),
   operationState: readOperationState(),

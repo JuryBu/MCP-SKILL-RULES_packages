@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { classifyModelFailure, createModelFailureTerminalEvidence } from "./model-failure-policy.mjs";
 import { createCompactionResultCheck, evaluateStopOrReconciliationBoundary, isDirtyModelConnectionFault,
   isClientExecutableModelToolItem, isReadOnlyModelToolProgress, modelEventCommitsClientOutput, modelLocalAttemptStop,
-  modelResponseEffect, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
+  modelEventMayRunRemoteCall, modelResponseEffect, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 import { MAX_UPLOAD_ALLOWANCE_MS } from "./request-wait-budget.mjs";
 import { createReasoningProgressTracker, createReasoningProgressBudget, DEFAULT_RESPONSES_SESSION_BYTES,
   isNativeReasoningProgressEvent } from "./reasoning-progress.mjs";
@@ -482,6 +482,7 @@ export function createIncrementalResponsesTransport(options = {}) {
       prewarmHttpFallback: record.prewarmHttpFallback === true,
       httpFallbackEligible: record.httpFallbackEligible === true,
       ...(record.cleanConnectionRetry ? { cleanConnectionRetry: true } : {}),
+      ...(record.interruptedGeneration ? { interruptedGeneration: true } : {}),
       ...(record.prewarmOnlyDisconnected ? { retryableWithoutOutput: true } : {}),
       canRetry: ["failed", "cancelled"].includes(record.state) && operationBoundary(record, !record.visibleOutputCommitted
         && (record.acceptance === false || record.terminalOutcome === "failed_no_output" && record.retryableWithoutOutput === true
@@ -753,6 +754,12 @@ export function createIncrementalResponsesTransport(options = {}) {
       && !protocolCloseRejected
       && !job.record.requestMayRunExternalEffects
       && job.record.responseIdentityConflict === undefined;
+    job.record.interruptedGeneration = Boolean(atomicSafeDisconnect && visibleOutputCommitted
+      && job.nativeWebSocket && job.trackOutputAtEgress && job.record.acceptance === true
+      && job.record.requestTransmissionState === "response_received" && !job.record.remoteCallObserved
+      && !job.record.recoveryReconciliationRequired && !job.record.hostedExecutionObserved
+      && !job.record.permanentRejection && !job.record.localRejection && !job.record.upstreamError
+      && !job.record.upstreamFailureSignals && !job.localAttemptStop && !cancelled && !compactionDeadlineExpired);
     const atomicSafeTemporaryTerminal = (code === "WS_UPSTREAM_ERROR" || code === "WS_HTTP_503")
       && !permanentStructureRejection
       && !job.record.requestMayRunExternalEffects
@@ -1455,6 +1462,7 @@ export function createIncrementalResponsesTransport(options = {}) {
     const effect = modelResponseEffect(event, { control: boundInterruptControl || protocolControlEvent(event), compactionProgress,
       establishedResponseId: packet.establishedResponseId ?? packet.responseId });
     if (effect.hostedExecution) job.record.hostedExecutionObserved = true;
+    if (modelEventMayRunRemoteCall(event)) job.record.remoteCallObserved = true;
     if (effect.invalidFrame) return failConnection(session, "WS_UNKNOWN_RESPONSE_EVENT");
     packet.lastFrameAt = now();
     if (effect.opaqueControl) return;

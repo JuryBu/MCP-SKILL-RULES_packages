@@ -10,9 +10,10 @@ import { inspectJsonBodySource } from "./source-json-inspection.mjs";
 import { registerRootSourcePayload, rootSourcePayload, isRootInputProjection, retainRootInput, releaseRootInput,
   combineRootInputs, projectRootSourcePayload, composeRootSourceBody } from "./source-root-admission.mjs";
 import { classifyModelFailure, isKnownIncompleteResponse, modelRecoveryAction } from "./model-failure-policy.mjs";
-import { PRESENTED_SAFETY_REPLAY } from "./model-operation-ledger.mjs";
+import { CONSUMED_CONTINUATION, PRESENTED_SAFETY_REPLAY } from "./model-operation-ledger.mjs";
+import { deliveredClientContinuationItem } from "./source-input-proof.mjs";
 import { evaluateStopOrReconciliationBoundary, isClientExecutableModelToolItem, isDirtyModelConnectionFault,
-  modelResponseEffect, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
+  modelEventMayRunRemoteCall, modelResponseEffect, requestMayRunExternalEffects } from "./model-stop-boundary.mjs";
 import { createStreamRecovery, waitForRecoveryAction } from "./codex-stream-recovery.mjs";
 import { INTERNAL_MEMORY_CONNECTION_HEADER, internalMemoryClaimRejectionDiagnostics, internalMemoryPayloadSha256FromDocument, takeInternalMemoryConnectionHeader } from "./internal-memory-request-authority.mjs";
 import { hasRequestCompactionTrigger, isCompactionProgressEvent, nativeEventCommitsOutput } from "./incremental-responses-transport.mjs";
@@ -152,6 +153,9 @@ function nativeWsCapacityFailure(error) {
 const upstreamSafetyNotice = "上游安全策略拒绝了本次请求，本轮已停止自动重试，已有信息已保留。";
 
 function nativeFailureNotice(error) {
+  if (error?.code === "MODEL_OPERATION_REPLAY_BLOCKED" && error[CONSUMED_CONTINUATION] === true) {
+    return "这份内容已经用于续接，本机没有再次提交。";
+  }
   if (error?.code === "MODEL_OPERATION_REPLAY_BLOCKED" && error[PRESENTED_SAFETY_REPLAY] === true) {
     return "本机已拦住这次重复发送，已有记录已保留。";
   }
@@ -165,10 +169,116 @@ function nativeFailureNotice(error) {
 }
 
 const unresolvedNativeNotice = "上游是否完成仍待核实，已保留已有信息和操作记录，未自动重发。";
+function deliveredToolNotice(job) {
+  if (!job.ordinaryTurn || job.unrecordedExecutableTool || !job.recordedNativeTools.size || job.pendingLocalToolItems.size
+    || job.sawNonLocalSideEffect || job.requestMayRunExternalEffects || !job.publicResponseId) return null;
+  const results = new Map();
+  for (const item of job.deliveredItems.values()) {
+    if (item.type === "message") continue;
+    const fingerprint = recordedNativeToolFingerprint(item);
+    if (!fingerprint || job.recordedNativeTools.get(item.id) !== fingerprint || results.has(item.call_id)) return null;
+    results.set(item.call_id, item.type === "function_call" ? "function_call_output" : "custom_tool_call_output");
+  }
+  if (results.size !== job.recordedNativeTools.size) return null;
+  return { turn: job.metadata.turn_id, thread: job.metadata.thread_id, response: job.publicResponseId, results };
+}
+
+function matchesReportedTools(notice, metadata, payload) {
+  if (!notice || notice.turn !== metadata.turn_id || notice.thread !== metadata.thread_id
+    || payload.previous_response_id !== notice.response || !Array.isArray(payload.input)
+    || payload.input.length !== notice.results.size) return false;
+  const remaining = new Map(notice.results);
+  return payload.input.every(item => item && remaining.has(item.call_id) && remaining.get(item.call_id) === item.type
+    && Object.hasOwn(item, "output") && remaining.delete(item.call_id));
+}
+const localArgumentEvent = /^response\.(function_call_arguments|custom_tool_call_input|local_shell_call)\.(delta|done)$/u;
+const argumentOwner = { function_call_arguments: "function_call", custom_tool_call_input: "custom_tool_call",
+  local_shell_call: "local_shell_call" };
+
+function takeStagedCalls(job) {
+  const stage = job.stagedCalls;
+  if (!stage) return [];
+  job.stagedCalls = null;
+  job.reasoningProgress.budget.release(stage.bytes);
+  return stage.frames;
+}
+
+function stageLocalCall(job, event, maxEventBytes) {
+  const added = event.type === "response.output_item.added" && isClientExecutableModelToolItem(event.item);
+  const parameter = localArgumentEvent.exec(event.type);
+  if (!added && !parameter) return false;
+  if (job.exposedCall || !job.ordinaryTurn || job.httpFallback || job.sawNonLocalSideEffect || job.requestMayRunExternalEffects
+    || job.deliveredExecutableToolDone || job.unrecordedExecutableTool || job.interruptResponseId
+    || !job.createdDelivered || !job.protocolProgress.deliveredText || !job.completedForContinuation
+    || event.response != null || event.output != null || event.error != null || event.part != null
+    || event.refusal != null || event.content != null || event.tool_calls != null) return false;
+  const index = event.output_index;
+  if (!Number.isSafeInteger(index) || index < 0 || index > 65535 || job.deliveredItems.has(index)) return false;
+  const stage = job.stagedCalls ?? { bytes: 0, frames: [], open: new Map(), ids: new Set(), calls: new Set() };
+  const previous = stage.open.get(index);
+  if (added) {
+    const { id, call_id: callId, status } = event.item;
+    if (previous || stage.open.size >= 1024 || typeof id !== "string" || !id || id.length > 256 || stage.ids.has(id)
+      || typeof callId !== "string" || !callId || callId.length > 256 || stage.calls.has(callId)
+      || event.item_id !== undefined && event.item_id !== id || event.delta != null || event.item.output != null
+      || event.item.content != null || ![undefined, "queued", "in_progress"].includes(status)) return false;
+  } else if (!previous || previous.type !== argumentOwner[parameter[1]]
+    || event.item_id !== previous.id || event.item != null || previous.done
+    || event.call_id !== undefined && event.call_id !== previous.callId
+    || parameter[2] === "delta" && typeof event.delta !== "string") return false;
+  const frame = JSON.stringify(event);
+  const bytes = 192 + frame.length * 2;
+  if (bytes + stage.bytes > Math.min(2 * 1024 * 1024, maxEventBytes) || stage.frames.length >= 4096) return false;
+  try { job.reasoningProgress.budget.reserve(bytes); } catch { return false; }
+  if (added) {
+    stage.open.set(index, { id: event.item.id, type: event.item.type, callId: event.item.call_id });
+    stage.ids.add(event.item.id);
+    stage.calls.add(event.item.call_id);
+  } else if (parameter[2] === "done") previous.done = true;
+  stage.frames.push(frame);
+  stage.bytes += bytes;
+  job.stagedCalls = stage;
+  return true;
+}
+
+function mayPassStagedCall(job, event) {
+  const stage = job.stagedCalls;
+  if (!stage || job.sawNonLocalSideEffect || event.error != null || event.response?.error != null
+    || event.response_id != null && event.response_id !== job.publicResponseId
+    || event.response?.id != null && event.response.id !== job.publicResponseId
+    || event.item_id != null && stage.ids.has(event.item_id) || stage.ids.has(event.item?.id)
+    || event.call_id != null || event.item?.call_id != null || event.output != null
+    || event.response?.output !== undefined && (!Array.isArray(event.response.output) || event.response.output.length)) return false;
+  if (event.type === "response.in_progress" || event.type === "response.queued") {
+    return event.item == null && event.output_index == null && event.delta == null;
+  }
+  if (!Number.isSafeInteger(event.output_index) || event.output_index < 0 || stage.open.has(event.output_index)
+    || event.response != null) return false;
+  if (["response.output_item.added", "response.output_item.done"].includes(event.type)) {
+    return event.item?.type === "reasoning" || event.item?.type === "message" && event.item.role === "assistant";
+  }
+  return event.item == null && /^response\.(?:reasoning_summary_part|reasoning_summary_text|reasoning_text|output_text|content_part)\.(?:added|delta|done)$/u.test(event.type);
+}
+
+function resumableLocalCall(job, operation) {
+  if (!job.stagedCalls || job.exposedCall || job.stagedCalls.open.size !== job.pendingLocalToolItems.size
+    || !job.stagedCalls.open.size || !job.context?.key || !job.publicResponseId || job.httpFallback
+    || job.compactionObserved || job.interruptResponseId || job.cancelled || job.startCallbackFailed
+    || job.sawNonLocalSideEffect || job.requestMayRunExternalEffects || job.deliveredExecutableToolDone
+    || job.unrecordedExecutableTool || job.progressBudgetExceeded || job.nativeReconciliationEvidence
+    || operation?.interruptedGeneration !== true || operation.recoveryReconciliationRequired !== false) return null;
+  const items = [...job.deliveredItems.values()];
+  if (!job.completedForContinuation?.length || !items.length || !items.every(item => item?.type === "message" && item.role === "assistant"
+      && (item.status === undefined || item.status === "completed")
+      && Array.isArray(item.content) && item.content.length && item.content.every(part => part?.type === "output_text"
+        && typeof part.text === "string") && item.content.some(part => part.text.length))) return null;
+  return job.completedForContinuation;
+}
+
 function safeForClientTextContinuation(job, operation) {
   return Boolean(job && operation?.recoveryReconciliationRequired !== true
     && !job.deliveredExecutableToolDone && !job.unrecordedExecutableTool
-    && !job.pendingLocalToolItems?.size && (job.protocolProgress?.toolParameterBytes ?? 0) === 0
+    && (job.clientContinuationItems || !job.exposedCall && !job.pendingLocalToolItems?.size && (job.protocolProgress?.toolParameterBytes ?? 0) === 0)
     && !job.sawNonLocalSideEffect && job.requestMayRunExternalEffects !== true
     && job.protocolProgress?.deliveredText === true);
 }
@@ -678,6 +788,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
       const clientKeepalive = createNativeClientKeepalive(peer, nativeWsRetryOptions?.keepaliveIntervalMs);
       let active = null;
       let threadId = null;
+      let reportedToolNotice = null;
       let anchor = null;
       const setAnchor = next => {
         const previous = anchor;
@@ -760,6 +871,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         job.cancelled = true;
         job.currentAbort?.();
         job.abort.abort();
+        takeStagedCalls(job);
         job.reasoningProgress?.clear();
         clearInterval(job.resumeTimer);
         job.resumeTimer = null;
@@ -931,7 +1043,9 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           failureOperation = capacity?.operation
             ?? (!job.httpFallback && attempt?.operationId === job.operationId ? attempt : operationFor(job));
         } catch {}
-        job.nativeReconciliationEvidence ??= nativePendingDisposition(failureOperation, job, {
+        const continuationItems = managedRecovery && !isClosing?.() && peer.readyState === webSocketOpen
+          ? resumableLocalCall(job, failureOperation) : null;
+        if (!continuationItems) job.nativeReconciliationEvidence ??= nativePendingDisposition(failureOperation, job, {
           cancelled: Boolean(job.cancelled || job.interruptResponseId),
         });
         const failureDiagnostics = nativeWsFailureDiagnostics(job, error, failureOperation);
@@ -968,16 +1082,22 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           return;
         }
         if (recoveryAction === "continue_in_client" && !job.deliveredExecutableToolDone
-          && !job.unrecordedExecutableTool && !job.pendingLocalToolItems.size
-          && (job.protocolProgress?.toolParameterBytes ?? 0) === 0
+          && !job.unrecordedExecutableTool && (continuationItems || !job.exposedCall && !job.pendingLocalToolItems.size
+            && (job.protocolProgress?.toolParameterBytes ?? 0) === 0)
           && !job.sawNonLocalSideEffect && !job.requestMayRunExternalEffects
           && failureOperation?.recoveryReconciliationRequired !== true
           && !isPermanentStructureRejection(failureDiagnostics)
           && (job.protocolProgress?.deliveredText === true
             || failureOperation?.terminalOutcome === "failed" && failureOperation.requiresReconciliation === false)) {
           job.terminal = true;
-          const persistenceError = release(job, { kind: "failed", error });
-          if (persistenceError) { invalidateResponseIds(job.publicResponseId, job.upstreamResponseId); setAnchor(null); closeFailedPeer(peer, persistenceError); return; }
+          job.clientContinuationItems = continuationItems;
+          if (continuationItems) job.clientSequence = job.lastPublishedSequence;
+          const persistenceError = release(job, { kind: "failed", error,
+            ...(continuationItems ? { clientContinuationItems: continuationItems, clientContinuationInput: job.fullInput } : {}) });
+          if (persistenceError || job.outcome?.requiresReconciliation) {
+            invalidateResponseIds(job.publicResponseId, job.upstreamResponseId); setAnchor(null);
+            closeFailedPeer(peer, persistenceError ?? error); return;
+          }
           invalidateResponseIds(job.publicResponseId, job.upstreamResponseId);
           setAnchor(null);
           for (const [outputIndex, item] of job.deliveredItems) {
@@ -989,7 +1109,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           }
           emit("native_ws_client_continuation", { operationId: job.operationId,
             reason: recoveryPolicy.reasonCode, deliveredExecutableToolDone: job.deliveredExecutableToolDone,
-            partialToolItems: job.pendingLocalToolItems.size, replayed: false });
+            partialToolItems: job.pendingLocalToolItems.size, withheldLocalCalls: Boolean(continuationItems), replayed: false });
           if (peer.readyState === webSocketOpen) peer.send(JSON.stringify({ type: "response.failed",
             sequence_number: ++job.clientSequence, response: { id: job.publicResponseId, status: "failed", output: [],
               error: { code: "server_error", type: "server_error",
@@ -1220,7 +1340,9 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         const pending = job.outcome?.requiresReconciliation === true;
         const noticeText = pending && !event ? unresolvedNativeNotice : text;
         const notice = persistenceError ? `${noticeText}\n本次请求的结束状态保存失败，请核对已有输出后再继续。` : noticeText;
-        const outgoingEvents = job.recovery.finish(notice, event).split(/\r?\n\r?\n/u).filter(Boolean).map(frame => JSON.parse(
+        const omitNotice = !persistenceError && job.reportedToolResult && error?.code === "MODEL_OPERATION_REPLAY_BLOCKED"
+          && startFailureCanFinishTurn(job, error);
+        const outgoingEvents = job.recovery.finish(notice, event, { omitNotice }).split(/\r?\n\r?\n/u).filter(Boolean).map(frame => JSON.parse(
           frame.split(/\r?\n/u).filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n")));
         for (const outgoing of outgoingEvents) {
           if (typeof outgoing.item?.id === "string" && Number.isSafeInteger(outgoing.output_index)) {
@@ -1250,7 +1372,8 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         const recordPresentation = job.context?.recordSafetyNoticePresentation;
         const safetyPolicy = event && notice === upstreamSafetyNotice && typeof recordPresentation === "function"
           ? classifyModelFailure({ source: "sse", message: event }) : null;
-        const trackPresentation = diagnostics.failureSource === "sse" && diagnostics.requestTransmissionState === "response_received"
+        const toolNotice = pending && !persistenceError && notice === unresolvedNativeNotice ? deliveredToolNotice(job) : null;
+        const trackSafety = diagnostics.failureSource === "sse" && diagnostics.requestTransmissionState === "response_received"
           && safetyPolicy?.category === "safety" && safetyPolicy.retryable === false;
         let framesRemaining = outgoingEvents.length;
         let presentationFailed = false;
@@ -1258,10 +1381,13 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
           if (peer.readyState !== webSocketOpen) break;
           clientKeepalive.note();
           const frame = JSON.stringify(outgoing);
-          if (!trackPresentation) peer.send(frame);
+          if (!trackSafety && !toolNotice) peer.send(frame);
           else peer.send(frame, sendFailure => {
             if (sendFailure) presentationFailed = true;
-            if (--framesRemaining === 0 && !presentationFailed && !peerClosed) recordPresentation(safetyPolicy.reasonCode);
+            if (--framesRemaining === 0 && !presentationFailed && !peerClosed) {
+              if (trackSafety) recordPresentation(safetyPolicy.reasonCode);
+              if (toolNotice && !active) reportedToolNotice = toolNotice;
+            }
           });
         }
       };
@@ -1370,6 +1496,7 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
         job.recovery = createStreamRecovery(job.operationId);
         job.reasoningProgress = createNativeReasoningProgressForwarder();
         job.deliveredItems = new Map();
+        job.completedForContinuation = [];
         job.recordedNativeTools = new Map();
         job.itemIndices = new Map();
         job.protocolProgress = { completedReasoningItems: 0, reasoningFrames: 0, toolParameterBytes: 0, deliveredText: false };
@@ -1463,6 +1590,9 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
             && typeof metadata.turn_id === "string" && metadata.turn_id.length > 0
             && (!threadId || threadId === metadata.thread_id);
           const replayPayload = sourceDocument ? payload : fullInput ? { ...payload, input: fullInput } : null;
+          job.reportedToolResult = job.ordinaryTurn && !job.httpFallback && !job.requestMayRunExternalEffects
+            && matchesReportedTools(reportedToolNotice, metadata, payload);
+          reportedToolNotice = null;
           if (replayPayload) delete replayPayload.previous_response_id;
           const replayNoticeScope = job.ordinaryTurn && !prepared?.sourceBased && Buffer.isBuffer(data)
             ? `${connectionId}:${crypto.createHash("sha256").update(data).digest("hex")}` : undefined;
@@ -1676,8 +1806,11 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                   job.protocolProgress.toolParameterBytes = Math.min(Number.MAX_SAFE_INTEGER,
                     job.protocolProgress.toolParameterBytes + Buffer.byteLength(doneParam));
                 }
-                if (modelResponseEffect(event, { control: boundInterruptFailure, compactionProgress }).hostedExecution) job.sawNonLocalSideEffect = true;
-                if (event.type === "response.output_text.delta" && typeof event.delta === "string" && event.delta.length) {
+                if (modelResponseEffect(event, { control: boundInterruptFailure, compactionProgress }).hostedExecution
+                  || modelEventMayRunRemoteCall(event)) job.sawNonLocalSideEffect = true;
+                if (event.type === "response.output_text.delta" && typeof event.delta === "string" && event.delta.length
+                  || event.type === "response.output_item.done" && event.item?.type === "message" && event.item.role === "assistant"
+                    && Array.isArray(event.item.content) && event.item.content.some(part => part?.type === "output_text" && part.text?.length)) {
                   job.protocolProgress.deliveredText = true;
                 }
                 if (!boundInterruptFailure && !terminalEvent(event) && nativeEventCommitsOutput(event, compactionProgress)) {
@@ -1687,12 +1820,17 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                 if (reasoningProgress) job.reasoningProgressObserved = true;
                 if ((job.progressObserved || reasoningProgress) && job.recoveryPhase === "retrying") recoveryState(job, "resumed");
                 if (executableDone) {
+                  const staged = job.stagedCalls?.open.get(event.output_index);
+                  if (staged && (event.item.type !== staged.type || event.item.id !== staged.id || event.item.call_id !== staged.callId)) {
+                    job.unrecordedExecutableTool = true;
+                    return fail(job, { code: "NATIVE_WS_INVALID_EVENT" });
+                  }
                   try {
                     if (onToolDone({ context: job.context, item: event.item }) === true && toolFingerprint) {
                       job.recordedNativeTools.set(event.item.id, toolFingerprint);
                     } else job.unrecordedExecutableTool = true;
                   }
-                  catch (error) { return fail(job, error); }
+                  catch (error) { job.unrecordedExecutableTool = true; return fail(job, error); }
                   job.deliveredExecutableToolDone = true;
                   job.pendingLocalToolItems.delete(event.output_index ?? "unindexed");
                 } else if (internalMemoryToolDone) {
@@ -1815,6 +1953,22 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                   if (droppedControlFrame) continue;
                   if (event.type === "response.created") job.createdDelivered = true;
                   if (event.type === "response.in_progress") job.inProgressDelivered = true;
+                  if (managedRecovery && stageLocalCall(job, event, maxEventBytes)) continue;
+                  if (mayPassStagedCall(job, event)) {
+                    job.stagedCalls.interleaved = true;
+                    event = { ...event, sequence_number: job.lastPublishedSequence + 1 };
+                  } else if (job.stagedCalls || event.type === "response.output_item.added" && isClientExecutableModelToolItem(event.item)
+                    || localArgumentEvent.test(event.type)) {
+                    job.exposedCall = true;
+                    const renumber = job.stagedCalls?.interleaved;
+                    for (const frame of takeStagedCalls(job)) {
+                      const wire = renumber ? JSON.stringify({ ...JSON.parse(frame), sequence_number: ++job.lastPublishedSequence }) : frame;
+                      peer.send(wire, error => { if (error) peer.terminate(); });
+                    }
+                    if (renumber) event = { ...event, sequence_number: job.lastPublishedSequence + 1 };
+                  }
+                  job.lastPublishedSequence = Number.isSafeInteger(event.sequence_number) ? event.sequence_number : job.clientSequence;
+                  if (!job.stagedCalls) job.clientSequence = Math.max(job.clientSequence, job.lastPublishedSequence);
                   job.recovery.markDelivered(event);
                   if (event.type === "response.output_item.added" && event.item?.type === "message") {
                     job.deliveredItems.set(event.output_index ?? 0, structuredClone(event.item));
@@ -1834,7 +1988,15 @@ export function attachNativeResponsesBridge({ server, createRequestClient, relea
                       item.content[event.content_index ?? 0].text += event.delta;
                     }
                   }
-                  if (event.type === "response.output_item.done" && !reasoningProgress) job.deliveredItems.set(event.output_index ?? 0, structuredClone(event.item));
+                  if (event.type === "response.output_item.done") {
+                    if (!reasoningProgress) job.deliveredItems.set(event.output_index ?? 0, structuredClone(event.item));
+                    if (managedRecovery && job.ordinaryTurn && !job.httpFallback && job.completedForContinuation) {
+                      const receipt = reasoningProgress ? deliveredClientContinuationItem(event.item)
+                        : event.item?.type === "message" ? job.deliveredItems.get(event.output_index ?? 0) : null;
+                      if (receipt && job.completedForContinuation.length < 1024) job.completedForContinuation.push(receipt);
+                      else job.completedForContinuation = null;
+                    }
+                  }
                   clientKeepalive.note();
                   peer.send(JSON.stringify(event), error => { if (error) peer.terminate(); });
                   if (nativeEventCommitsOutput(event, compactionProgress)) request.noteOutputPublished?.();

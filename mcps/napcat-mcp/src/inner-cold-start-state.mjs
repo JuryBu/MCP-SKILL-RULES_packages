@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { checkedRuntimePath } from "./inner-runtime-profile.mjs";
-import { createModelOperationLedger } from "./model-operation-ledger.mjs";
+import { createModelOperationLedger, mergeRecoveredOperation } from "./model-operation-ledger.mjs";
 import { renameReplaceSync } from "./atomic-file.mjs";
 import { windowsPowerShellEnvironment } from "./windows-powershell-environment.mjs";
 
@@ -298,7 +298,7 @@ export function acquireInnerColdStart({ stateRoot, ownerId, nativeSourceId, sess
         if (!entry.threadHash) fail("COLD_START_OPERATION_UNBOUND");
         const previous = merged.get(key);
         if (previous && previous.threadHash !== entry.threadHash) fail("COLD_START_OPERATION_CONFLICT");
-        merged.set(key, { ...entry, acceptance: previous?.acceptance === "accepted" ? "accepted" : entry.acceptance });
+        merged.set(key, mergeRecoveredOperation(previous, entry));
         if (merged.size > 2048) fail("COLD_START_LEDGER_CAPACITY");
       }
       recoveredWorkers += 1;

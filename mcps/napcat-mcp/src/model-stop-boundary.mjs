@@ -68,6 +68,13 @@ export function isReadOnlyModelToolProgress(event) {
   return hostedReadItemTypes.has(event?.item?.type) || hostedReadItemTypes.has(hostedExecutionEvent.exec(event?.type ?? "")?.[1]);
 }
 
+export function modelEventMayRunRemoteCall(event) {
+  const remote = item => hostedExecutionItemTypes.has(item?.type) || hasUnknownOutputItemType(item);
+  const adapter = hostedExecutionEvent.exec(event?.type ?? "");
+  return Boolean(adapter && !hostedReadItemTypes.has(adapter[1])) || remote(event?.item)
+    || Array.isArray(event?.response?.output) && event.response.output.some(remote);
+}
+
 export function modelEventCommitsClientOutput(event) {
   const type = event?.type;
   if (typeof type !== "string") return false;

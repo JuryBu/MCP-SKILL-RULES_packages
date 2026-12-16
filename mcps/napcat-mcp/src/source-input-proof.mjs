@@ -1,8 +1,67 @@
 import crypto from "node:crypto";
+import { normalizeInputItemMetadataForComparison } from "./model-input-comparison.mjs";
 
 const registered = new WeakMap();
+const deliveredReasoning = new WeakMap();
 const hashText = value => crypto.createHash("sha256").update(value).digest("hex");
 const validHash = value => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+const comparisonFields = ["type", "id", "status", "content", "metadata", "internal_chat_message_metadata_passthrough"];
+const deliveredFields = {
+  message: new Set([...comparisonFields, "role", "phase"]),
+  reasoning: new Set([...comparisonFields, "summary", "encrypted_content"]),
+};
+const decoration = value => value == null || Array.isArray(value);
+
+function canonicalItemHash(value) {
+  return hashText(JSON.stringify(value, (_key, entry) => entry && typeof entry === "object" && !Array.isArray(entry)
+    ? Object.fromEntries(Object.keys(entry).sort().map(key => [key, entry[key]])) : entry));
+}
+
+export function clientContinuationItem(item, { delivered = false } = {}) {
+  if (!item || (item.type !== "message" && item.type !== "reasoning")
+    || item.status !== undefined && item.status !== "completed"
+    || item.id != null && typeof item.id !== "string") return null;
+  if (!Object.keys(item).every(field => deliveredFields[item.type].has(field))) return null;
+  const comparable = normalizeInputItemMetadataForComparison(item);
+  if (item.type === "message") {
+    if (item.role !== "assistant" || !Array.isArray(item.content)
+      || !item.content.every(part => part?.type === "output_text" && typeof part.text === "string"
+        && Object.keys(part).every(field => ["type", "text", "annotations", "logprobs"].includes(field))
+        && decoration(part.annotations) && decoration(part.logprobs))
+      || !item.content.some(part => part.text.length > 0)) return null;
+    comparable.content = item.content.map(({ annotations, logprobs, ...part }) => part);
+    if (comparable.phase === null) delete comparable.phase;
+  } else {
+    if (item.encrypted_content != null && typeof item.encrypted_content !== "string") return null;
+    if (item.summary !== undefined && (!Array.isArray(item.summary) || !item.summary.every(part =>
+      part?.type === "summary_text" && typeof part.text === "string" && Object.keys(part).length === 2))) return null;
+    if (item.content != null && (!Array.isArray(item.content) || !item.content.every(part =>
+      (part?.type === "reasoning_text" || part?.type === "text") && typeof part.text === "string"
+      && Object.keys(part).length === 2))) return null;
+    if (comparable.encrypted_content === null) delete comparable.encrypted_content;
+    if (delivered && item.content?.every(part => part.type === "text")) delete comparable.content;
+  }
+  delete comparable.id;
+  delete comparable.status;
+  return { hash: canonicalItemHash(comparable), idHash: typeof item.id === "string" ? hashText(JSON.stringify(item.id)) : null };
+}
+
+export function matchesClientContinuationItem(expected, candidate) {
+  return candidate?.hash === expected.hash && (candidate.idHash === null || candidate.idHash === expected.idHash);
+}
+
+export function deliveredClientContinuationItem(item) {
+  if (item?.type !== "reasoning") return null;
+  const proof = clientContinuationItem(item, { delivered: true });
+  if (!proof) return null;
+  const token = Object.freeze({});
+  deliveredReasoning.set(token, Object.freeze(proof));
+  return token;
+}
+
+export function deliveredClientContinuationProof(item) {
+  return deliveredReasoning.get(item) ?? (item?.type === "message" ? clientContinuationItem(item) : null);
+}
 
 function abortIfNeeded(signal) {
   if (signal?.aborted) throw signal.reason ?? Object.assign(new Error("Request aborted"), { code: "ABORT_ERR" });
@@ -94,10 +153,28 @@ export async function createSourceInputProof({ model, previousResponseId, inputI
     return hasText;
   }
 
+  async function checkClientContinuation(witness) {
+    const { inputProof, items } = witness;
+    const comparison = witness.rebuiltInput ?? inputProof.inputComparison;
+    if (inputIsIncremental || previousResponseId != null || length !== comparison.inputLength + items.length) return false;
+    const prefixHash = await inputHash(0, comparison.inputLength, 2);
+    if (prefixHash !== comparison.inputHash && (!comparison.clientHash || prefixHash !== comparison.clientHash)) return false;
+    let offset = 0;
+    for await (const record of records({ start: comparison.inputLength, clientContinuation: true })) {
+      abortIfNeeded(signal);
+      if (record.index !== comparison.inputLength + offset || offset >= items.length
+        || !matchesClientContinuationItem(items[offset], record.clientContinuation)) return false;
+      offset += 1;
+    }
+    return offset === items.length;
+  }
+
   async function checkContinuation(entry, valid) {
-    const proof = entry?.continuation;
+    const witness = entry?.clientContinuation;
+    const proof = witness?.inputProof ?? entry?.continuation;
     if (!valid || entry.phase !== "unresolved" || entry.requiresReconciliation === true
       || modelHash !== proof?.modelHash || !continuation) return false;
+    if (witness) return checkClientContinuation(witness);
     const comparison = proof.inputComparison ?? proof;
     const window = [];
     for await (const record of records()) {
