@@ -500,6 +500,258 @@ fn dispatch_failed_accepts_the_wire_alias_but_not_both_spellings() {
     assert!(serde_json::from_value::<crate::runner::Progress>(request).is_err());
 }
 
+const PRIVATE_DISPATCH_SENTINEL: &str = "https://fixture.invalid/PRIVATE_DISPATCH_SENTINEL";
+
+fn report_dispatch_failure(
+    app: &App,
+    runner: &Credentials,
+    session: u64,
+    assignment: &Value,
+    op_id: &str,
+    reason_code: Value,
+    at: u64,
+) -> Result<Value> {
+    app.write(|tx| {
+        lease::progress(
+            tx,
+            runner,
+            serde_json::from_value(json!({
+                "runner_id": runner.runner_id, "session_gen": session, "slot_id": assignment["slot_id"],
+                "slot_fence_gen": assignment["slot_fence_gen"], "task_id": assignment["task_id"],
+                "lease_generation": assignment["lease_generation"], "message_seq": assignment["message_seq"],
+                "op_id": op_id, "phase": "dispatch_failed", "reason_code": reason_code,
+                "detail": PRIVATE_DISPATCH_SENTINEL, "prompt": PRIVATE_DISPATCH_SENTINEL,
+                "chat_url": PRIVATE_DISPATCH_SENTINEL, "retryable": true, "send_state": "not_sent"
+            }))?,
+            at,
+        )
+    })
+}
+
+async fn collect_dispatch_error(app: &App, view: &str) -> Result<Value> {
+    let reply = local::call(
+        app,
+        "swarm_collect",
+        &json!({"task_ids": [FIRST], "view": view}),
+    )
+    .await?;
+    assert!(!reply.to_string().contains(PRIVATE_DISPATCH_SENTINEL));
+    assert_eq!(reply["tasks"][0]["task_id"], FIRST);
+    Ok(reply["tasks"][0]["error"].clone())
+}
+
+#[tokio::test]
+async fn dispatch_failure_diagnostics_are_allowlisted_and_bound_to_send_permit() -> Result<()> {
+    for (permitted, reason, public_reason) in [
+        (
+            false,
+            json!("DOM_VERIFICATION_FAILED"),
+            Some("DOM_VERIFICATION_FAILED"),
+        ),
+        (false, json!("DISPATCH_ERROR"), Some("DISPATCH_ERROR")),
+        (false, json!(PRIVATE_DISPATCH_SENTINEL), None),
+        (true, json!("DOM_VERIFICATION_FAILED"), None),
+        (false, json!({"code": PRIVATE_DISPATCH_SENTINEL}), None),
+        (false, json!("SLOT_NOT_AVAILABLE"), None),
+    ] {
+        let (_directory, app) = crate::test_app()?;
+        let (runner, session, assignment) = started(&app)?;
+        if permitted {
+            let permit = begin(
+                &app,
+                &runner,
+                session,
+                &assignment,
+                0,
+                "op_first",
+                START + 3,
+            )?;
+            assert_eq!(permit["permit_granted"], true);
+        }
+        let reply = report_dispatch_failure(
+            &app,
+            &runner,
+            session,
+            &assignment,
+            "op_first",
+            reason,
+            START + 4,
+        )?;
+        assert_eq!(reply, json!({"ok": true}));
+        let saved = task(&app)?;
+        assert!(!saved.to_string().contains(PRIVATE_DISPATCH_SENTINEL));
+        report_dispatch_failure(
+            &app,
+            &runner,
+            session,
+            &assignment,
+            "op_first",
+            json!("DISPATCH_ERROR"),
+            START + 5,
+        )?;
+        assert_eq!(task(&app)?, saved);
+        for view in ["summary", "tail", "full"] {
+            let error = collect_dispatch_error(&app, view).await?;
+            if permitted {
+                assert_eq!(phase(&saved), "unknown_needs_reconcile");
+                assert_eq!(error["code"], "UNKNOWN_NEEDS_RECONCILE");
+                assert_eq!(error["send_state"], "unknown");
+                assert!(text(&error, "message")?.contains("勿重发"));
+                assert!(error.get("stage").is_none());
+            } else {
+                assert_eq!(phase(&saved), "failed");
+                assert_eq!(error["code"], "TASK_FAILED");
+                assert_eq!(error["stage"], "dispatch_failed");
+                assert_eq!(error["send_state"], "not_sent");
+                let message = text(&error, "message")?;
+                assert!(message.contains("首条消息确认未发送到模型"));
+                match public_reason {
+                    Some("DOM_VERIFICATION_FAILED") => assert!(message.contains("模式或模型")),
+                    Some("DISPATCH_ERROR") => assert!(message.contains("执行器")),
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                error.get("reason_code"),
+                public_reason.map(Value::from).as_ref()
+            );
+            assert!(error.get("retryable").is_none());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_failure_cannot_turn_current_send_evidence_into_not_sent() -> Result<()> {
+    for evidence in ["task_permit", "recorded_progress"] {
+        let (_directory, app) = crate::test_app()?;
+        let (runner, session, assignment) = started(&app)?;
+        app.write(|tx| {
+            let mut saved = tx.require(&format!("task:{FIRST}"))?;
+            if evidence == "task_permit" {
+                saved["send_permitted_at"] = json!(START + 3);
+            } else {
+                saved["runner_progress"] = json!({
+                    "message_seq": 0, "stage": "prompt_sent_unconfirmed", "at": START + 3
+                });
+            }
+            tx.save_task(&saved)
+        })?;
+        report_dispatch_failure(
+            &app,
+            &runner,
+            session,
+            &assignment,
+            "op_first",
+            json!("DISPATCH_ERROR"),
+            START + 5,
+        )?;
+        let error = collect_dispatch_error(&app, "summary").await?;
+        assert_eq!(error["code"], "UNKNOWN_NEEDS_RECONCILE", "{evidence}");
+        assert_eq!(error["send_state"], "unknown", "{evidence}");
+        assert!(error.get("reason_code").is_none(), "{evidence}");
+        assert!(error.get("stage").is_none(), "{evidence}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_failure_replay_does_not_regress_a_settled_send() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let (runner, session, assignment) = started(&app)?;
+    let permit = begin(
+        &app,
+        &runner,
+        session,
+        &assignment,
+        0,
+        "op_first",
+        START + 3,
+    )?;
+    assert_eq!(permit["permit_granted"], true);
+    report(
+        &app,
+        &runner,
+        session,
+        &assignment,
+        0,
+        "op_first",
+        "prompt_sent_unconfirmed",
+        START + 4,
+    )?;
+    let before = task(&app)?;
+    report_dispatch_failure(
+        &app,
+        &runner,
+        session,
+        &assignment,
+        "op_first",
+        json!("DISPATCH_ERROR"),
+        START + 5,
+    )?;
+    assert_eq!(task(&app)?, before);
+    assert!(collect_dispatch_error(&app, "summary").await?.is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_failure_of_follow_up_does_not_become_a_first_send_failure() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let (runner, session, assignment, _args) = claim(&app)?;
+    closed(&app, &runner, session, &assignment)?;
+    let request = json!({"task_id": FIRST, "message": "继续核对", "delivery_mode": "reopen_page"});
+    local::call(&app, "swarm_send", &request).await?;
+    let next = pull(&app, &runner, session, "follow_up", now())?;
+    assert_eq!(next["message_seq"], 1);
+    report_dispatch_failure(
+        &app,
+        &runner,
+        session,
+        &next,
+        text(&next, "op_id")?,
+        json!("DISPATCH_ERROR"),
+        now(),
+    )?;
+    let saved = task(&app)?;
+    assert_eq!(phase(&saved), "claimed_by_model");
+    assert_eq!(saved["runner_progress"]["message_seq"], 1);
+    assert!(
+        saved["runner_progress"]
+            .get("unsent_lease_generation")
+            .is_none()
+    );
+    assert!(collect_dispatch_error(&app, "summary").await?.is_null());
+    Ok(())
+}
+
+#[test]
+fn dispatch_failure_from_a_stale_lease_generation_cannot_end_the_new_lease() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let (runner, _old_session, old_assignment) = started(&app)?;
+    let session = register(&app, &runner, "training", "boot_second", START + 4)?;
+    beat(&app, &runner, session, 1, START + 5, 0, json!([]))?;
+    let new_assignment = pull(&app, &runner, session, "second_pull", START + 6)?;
+    assert_ne!(
+        old_assignment["lease_generation"],
+        new_assignment["lease_generation"]
+    );
+    let before = task(&app)?;
+    let rejected = report_dispatch_failure(
+        &app,
+        &runner,
+        session,
+        &old_assignment,
+        "op_first",
+        json!("DISPATCH_ERROR"),
+        START + 7,
+    )
+    .expect_err("旧租约的失败报告必须被拒绝");
+    assert_eq!(rejected.to_string(), "STALE_GENERATION");
+    assert_eq!(phase(&before), "lease_reserved");
+    assert_eq!(task(&app)?, before);
+    Ok(())
+}
+
 #[tokio::test]
 async fn auto_reservation_timeout_does_not_lose_the_message_or_reopen_on_retry() -> Result<()> {
     let (_dir, app) = crate::test_app()?;

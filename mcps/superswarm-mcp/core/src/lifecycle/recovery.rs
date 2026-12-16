@@ -5,6 +5,16 @@ use serde_json::{Value, json};
 #[cfg(test)]
 mod tests;
 
+pub(super) fn claimable_at(task: &Value) -> Option<u64> {
+    let created = task["created_at"].as_u64()?;
+    Some(
+        task["available_at"]
+            .as_u64()
+            .unwrap_or(created)
+            .max(created),
+    )
+}
+
 pub(crate) fn claim_deadline(app: &App, task: &Value) -> Option<u64> {
     if task["provider"] != "dot" || phase(task) != "queued" {
         return None;
@@ -13,12 +23,7 @@ pub(crate) fn claim_deadline(app: &App, task: &Value) -> Option<u64> {
         .as_u64()
         .unwrap_or(900)
         .clamp(30, 86400);
-    let created = task["created_at"].as_u64()?;
-    let ready = task["available_at"]
-        .as_u64()
-        .unwrap_or(created)
-        .max(created);
-    Some(ready.saturating_add(timeout * 1000))
+    Some(claimable_at(task)?.saturating_add(timeout * 1000))
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

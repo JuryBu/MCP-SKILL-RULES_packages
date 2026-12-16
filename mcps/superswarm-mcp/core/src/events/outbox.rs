@@ -222,7 +222,27 @@ fn enqueue_to(tx: &mut Tx<'_>, task: &Value, name: &str, only: Option<&str>) -> 
     Ok(())
 }
 
-fn permitted(tx: &Tx<'_>, delivery: &Delivery, stamp: u64) -> Result<Option<Subscription>> {
+fn current_bell(delivery: &Delivery, task: &Value, stamp: u64) -> bool {
+    let Ok(event) = serde_json::from_str::<Value>(&delivery.body) else {
+        return false;
+    };
+    match event["data"]["status"].as_str() {
+        Some("queued") => {
+            crate::phase(task) == "queued"
+                && task["defer_notify"] != true
+                && task["available_at"].as_u64().unwrap_or_default() <= stamp
+                && event["data"]["revision"] == task["revision"]
+        }
+        Some("running") => crate::phase(task) == "claimed_by_model",
+        _ => false,
+    }
+}
+
+fn permitted(
+    tx: &Tx<'_>,
+    delivery: &Delivery,
+    stamp: u64,
+) -> Result<Option<(Subscription, Value)>> {
     let Some(sub) = read_subscription(tx, &delivery.sub_id)?.filter(|sub| {
         sub.tenant == TENANT
             && sub.id == delivery.sub_id
@@ -234,14 +254,20 @@ fn permitted(tx: &Tx<'_>, delivery: &Delivery, stamp: u64) -> Result<Option<Subs
     if !sub.authorized(tx)? {
         return Ok(None);
     }
-    let owned = tx
-        .get(&format!("task:{}", delivery.task_id))?
-        .is_some_and(|task| {
-            task["slot_id"].as_str() == Some(sub.principal_id.as_str())
-                && task["provider"].as_str() == Some(sub.provider.as_str())
-                && task["queue"].as_str() == Some(sub.queue.as_str())
-        });
-    Ok(owned.then_some(sub))
+    let Some(task) = tx.get(&format!("task:{}", delivery.task_id))? else {
+        return Ok(None);
+    };
+    let owned = task["slot_id"] == sub.principal_id
+        && task["provider"] == sub.provider
+        && task["queue"] == sub.queue;
+    if !owned
+        || (sub.kind == EventKind::Available
+            && sub.provider == "dot"
+            && !current_bell(delivery, &task, stamp))
+    {
+        return Ok(None);
+    }
+    Ok(Some((sub, task)))
 }
 
 fn reserve(tx: &mut Tx<'_>, id: &str, at: u64, stamp: u64) -> Result<Option<(Delivery, String)>> {
@@ -261,7 +287,7 @@ fn reserve(tx: &mut Tx<'_>, id: &str, at: u64, stamp: u64) -> Result<Option<(Del
     } else {
         None
     };
-    let Some(sub) = sub else {
+    let Some((sub, _)) = sub else {
         delivery.state = State::Dead;
         delivery.lock_until = 0;
         delivery.last_reason = Some(if delivery.attempts >= MAX_ATTEMPTS {
@@ -294,9 +320,15 @@ fn prepare(app: &App, reserved: &Delivery, url: &str) -> Result<Option<(HeaderMa
         if !valid {
             return Ok(None);
         }
-        let Some(sub) = permitted(tx, reserved, stamp)?.filter(|sub| sub.url == url) else {
+        let Some((sub, task)) = permitted(tx, reserved, stamp)? else {
             return Ok(None);
         };
+        if sub.url != url
+            || (sub.kind == EventKind::Available
+                && crate::lifecycle::claim_deadline(app, &task).is_some_and(|end| stamp >= end))
+        {
+            return Ok(None);
+        }
         let current = opened_key(app, &sub.sealed_key)?;
         let previous = sub
             .previous_key
@@ -428,6 +460,101 @@ mod tests {
                 .map(|(_, row)| serde_json::from_value(row).map_err(Into::into))
                 .collect()
         })
+    }
+
+    #[tokio::test]
+    async fn queued_reminders_survive_reopen_and_coalesce_missed_tiers() -> Result<()> {
+        let (directory, app) = crate::test_app()?;
+        let worker = account(&app, "dot-a")?;
+        subscribe(&app, &worker, &params(17), echo).await?;
+        let mut normal = task("normal", "dot-a", 1);
+        normal["created_at"] = json!(now() - 95_000);
+        let mut missed = task("missed", "dot-a", 1);
+        missed["created_at"] = json!(now() - 245_000);
+        app.write(|tx| {
+            tx.save_task(&normal)?;
+            tx.save_task(&missed)
+        })?;
+        crate::lifecycle::maintain(&app)?;
+        let config = app.config.as_ref().clone();
+        drop(app);
+        let app = App::open(directory.path(), config)?;
+        crate::lifecycle::maintain(&app)?;
+        assert_eq!(records(&app)?.len(), 4);
+        app.write(|tx| {
+            let mut pending = tx.require("task:normal")?;
+            pending["created_at"] = json!(now() - 245_000);
+            tx.save_task(&pending)
+        })?;
+        crate::lifecycle::maintain(&app)?;
+        crate::lifecycle::maintain(&app)?;
+        for (name, expected) in [("normal", vec![1, 2, 3]), ("missed", vec![1, 2])] {
+            let mut revisions = Vec::new();
+            for row in records(&app)?.iter().filter(|entry| entry.task_id == name) {
+                let body: Value = serde_json::from_str(&row.body)?;
+                assert_eq!(body["name"], "task.available");
+                assert_eq!(body["data"]["status"], "queued");
+                assert_eq!(body["data"]["task_id"], name);
+                assert!(!row.body.contains("not-in-doorbell"));
+                revisions.push(body["data"]["revision"].as_u64().unwrap());
+            }
+            revisions.sort_unstable();
+            assert_eq!(revisions, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_queue_bell_stops_even_before_maintenance_sweeps() -> Result<()> {
+        let (_directory, app) = crate::test_app()?;
+        let worker = account(&app, "dot-a")?;
+        subscribe(&app, &worker, &params(17), echo).await?;
+        let mut overdue = task("overdue", "dot-a", 1);
+        overdue["created_at"] = json!(now() - 86_401_000);
+        app.write(|tx| tx.save_task(&overdue))?;
+        let pending = records(&app)?.pop().unwrap();
+        let (reserved, url) = app
+            .write(|tx| reserve(tx, &pending.id, pending.due_at, now()))?
+            .unwrap();
+        assert!(prepare(&app, &reserved, &url)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_bell_must_still_be_current_at_reservation_and_send() -> Result<()> {
+        let (_directory, app) = crate::test_app()?;
+        let worker = account(&app, "dot-a")?;
+        subscribe(&app, &worker, &params(17), echo).await?;
+        app.write(|tx| tx.save_task(&task("pending", "dot-a", 1)))?;
+        let initial = records(&app)?.pop().unwrap();
+        app.write(|tx| {
+            let mut reminder = tx.require("task:pending")?;
+            reminder["revision"] = json!(2);
+            enqueue(tx, &reminder, "task.available")?;
+            enqueue(tx, &reminder, "task.available")?;
+            tx.save_task(&reminder)
+        })?;
+        let records = records(&app)?;
+        assert_eq!(records.len(), 2);
+        assert!(
+            app.write(|tx| reserve(tx, &initial.id, initial.due_at, now()))?
+                .is_none()
+        );
+        let current = records.iter().find(|row| row.id != initial.id).unwrap();
+        let (reserved, url) = app
+            .write(|tx| reserve(tx, &current.id, current.due_at, now()))?
+            .unwrap();
+        assert!(prepare(&app, &reserved, &url)?.is_some());
+        app.write(|tx| {
+            let mut claimed = tx.require("task:pending")?;
+            claimed["internal_phase"] = json!("claimed_by_model");
+            claimed["revision"] = json!(3);
+            tx.save_task(&claimed)
+        })?;
+        assert!(prepare(&app, &reserved, &url)?.is_none());
+        app.write(|tx| settle(tx, &reserved, Attempt::Http(503), now()))?;
+        assert!(app.read(|tx| tx.scan(DUE_PREFIX))?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

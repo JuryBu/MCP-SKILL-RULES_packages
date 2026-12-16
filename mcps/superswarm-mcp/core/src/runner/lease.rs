@@ -14,6 +14,8 @@ use super::{
     session,
 };
 
+pub(super) mod dispatch_failure;
+
 #[derive(Clone, Deserialize, Serialize)]
 struct Gate {
     route: String,
@@ -932,11 +934,15 @@ pub(super) fn progress(
         operation.session_gen == runner.session_gen || reconciliation,
         "STALE_GENERATION"
     );
+    let initial_sequence_failure = sequence == 0 && stage == "dispatch_failed";
+    let permitted = operation.send_permitted_at.is_some();
+    let permit_evidence =
+        permitted || (initial_sequence_failure && !task["send_permitted_at"].is_null());
     let redirected = operation.stage == "heartbeat_pending";
     let busy = request.reason_code == "page_generating_busy";
     if stage == "dispatch_failed"
         && (busy || redirected || automatic(&task, sequence))
-        && operation.send_permitted_at.is_none()
+        && !permit_evidence
     {
         ensure!(
             sequence > 0
@@ -986,10 +992,20 @@ pub(super) fn progress(
     if !active(&task) || operation.stage == stage || (operation.settled() && !reconciliation) {
         return Ok(json!({"ok": true}));
     }
-    if !reconciliation && operation.send_permitted_at.is_none() && operation.expires_at <= at {
+    if !reconciliation && !permit_evidence && operation.expires_at <= at {
         bail!("STALE_GENERATION");
     }
-    let permitted = operation.send_permitted_at.is_some();
+    let confirmed_unsent = initial_sequence_failure
+        && !permit_evidence
+        && phase(&task) == "lease_reserved"
+        && task["runner_last_dispatch_seq"] == 0
+        && operation.route == "new_chat"
+        && matches!(operation.stage.as_str(), "reserved" | "dispatching")
+        && task["claimed_at"].is_null()
+        && !matches!(
+            task["runner_progress"]["stage"].as_str(),
+            Some("prompt_sent_unconfirmed" | "reconcile_unknown" | "reconcile_confirmed_failed")
+        );
     let mut unknown = false;
     match stage {
         "dispatching" => {
@@ -1015,7 +1031,7 @@ pub(super) fn progress(
                 }
                 runner.save(tx)?;
             }
-            if permitted {
+            if permitted || (initial_sequence_failure && !confirmed_unsent) {
                 if sequence == 0 && phase(&task) == "claimed_by_model" {
                     return Ok(json!({"ok": true}));
                 }
@@ -1070,6 +1086,12 @@ pub(super) fn progress(
     operation.stage = if unknown { "reconcile_unknown" } else { stage }.to_owned();
     put_gate(&mut task, sequence, &operation)?;
     update_progress(&mut task, sequence, &operation.stage, at);
+    if confirmed_unsent {
+        task["runner_progress"]["unsent_lease_generation"] = json!(target.lease_generation);
+        if let Some((reason_code, _)) = dispatch_failure::reason(&request.reason_code) {
+            task["runner_progress"]["reason_code"] = json!(reason_code);
+        }
+    }
     if unknown {
         return mark_unknown(tx, &mut task, sequence, at).map(|()| json!({"ok": true}));
     }

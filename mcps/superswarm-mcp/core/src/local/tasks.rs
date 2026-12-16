@@ -3,6 +3,7 @@ use super::{
     MAX_BATCH, excerpt, flag, idempotency, optional_id, optional_text, remember, replay,
     required_id, revise, size, task, task_ids, uint,
 };
+use crate::ledger::ASSIGNMENT_COUNTER;
 use crate::lifecycle::{GEMINI_MAX_SUBAGENTS, GeminiParallelism};
 use crate::{App, Tx, active, ident, now, phase, text, uid};
 use anyhow::{Result, bail, ensure};
@@ -11,6 +12,9 @@ use std::collections::BTreeSet;
 
 const MAX_PROMPT_BYTES: usize = 48 * 1024;
 const MAX_STEER_BYTES: usize = 256 * 1024;
+
+#[cfg(test)]
+mod tests;
 
 fn validate_list(args: &Value, key: &str) -> Result<()> {
     match args.get(key) {
@@ -440,6 +444,10 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
                 ));
             }
             let mut chosen = Vec::new();
+            let mut assigned_seq = tx
+                .get(ASSIGNMENT_COUNTER)?
+                .and_then(|value| value.as_u64())
+                .unwrap_or_default();
             pending.sort_by_key(|(index, _, _, _, fitting, seats)| {
                 (*fitting, std::cmp::Reverse(*seats), *index)
             });
@@ -452,8 +460,13 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
                     .find(|(choice, _)| *choice == provider)
                     .map(|(_, model)| model.as_str())
                     .ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE 所选槽位没有对应模型"))?;
-                let task = request.create(name, &account, model, &pool, candidates.gemini_mode)?;
-                pool.record(&task);
+                let mut task =
+                    request.create(name, &account, model, &pool, candidates.gemini_mode)?;
+                assigned_seq = assigned_seq
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("LEDGER_FULL 派单序号已达上限"))?;
+                task["assigned_seq"] = json!(assigned_seq);
+                pool.record_assignment(&task);
                 chosen.push((index, task));
             }
             chosen.sort_by_key(|(index, _)| *index);

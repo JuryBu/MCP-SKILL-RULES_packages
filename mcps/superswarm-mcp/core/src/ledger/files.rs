@@ -1,4 +1,4 @@
-use super::{App, RECORDS, Scope, Tx, off_runtime, read_one, read_range};
+use super::{ASSIGNMENT_COUNTER, App, RECORDS, Scope, Tx, off_runtime, read_one, read_range};
 use crate::text;
 use anyhow::{Result, anyhow, ensure};
 use redb::ReadTransaction;
@@ -35,6 +35,21 @@ impl Drop for Reservation<'_> {
 pub(super) struct Changes {
     pub(super) rows: BTreeMap<String, Option<Value>>,
     pub(super) tasks: Vec<Value>,
+}
+
+fn dispatch_config(mut account: Option<Value>) -> Option<Value> {
+    if let Some(fields) = account.as_mut().and_then(Value::as_object_mut) {
+        for field in [
+            "last_assigned_seq",
+            "consecutive_unclaimed",
+            "unclaimed_reset_seq",
+            "unclaimed_reset_at",
+            "unclaimed_reset_generation",
+        ] {
+            fields.remove(field);
+        }
+    }
+    account
 }
 
 impl Changes {
@@ -83,7 +98,7 @@ impl Changes {
     }
 
     fn publish(
-        &self,
+        &mut self,
         reader: &ReadTransaction,
         writer: &mut Tx<'_>,
         reserved: Option<&str>,
@@ -94,7 +109,8 @@ impl Changes {
             "FILE_RESERVATION_LOST"
         );
         writer.blocked = None;
-        for task in &self.tasks {
+        let mut assignments = Vec::new();
+        for task in &mut self.tasks {
             let id = text(task, "id")?;
             let key = format!("task:{id}");
             let previous = read_one(&original, &key)?;
@@ -114,10 +130,32 @@ impl Changes {
             if previous.is_none() {
                 let account = format!("acct:{}", text(task, "slot_id")?);
                 ensure!(
-                    read_one(&original, &account)? == writer.get(&account)?,
+                    dispatch_config(read_one(&original, &account)?)
+                        == dispatch_config(writer.get(&account)?),
                     "ACCOUNT_CHANGED"
                 );
+                if task["assigned_seq"].is_u64() {
+                    assignments.push(task);
+                }
             }
+        }
+        if !assignments.is_empty() {
+            assignments.sort_unstable_by_key(|task| task["assigned_seq"].as_u64());
+            let mut sequence = writer
+                .get(ASSIGNMENT_COUNTER)?
+                .and_then(|value| value.as_u64())
+                .unwrap_or_default();
+            for task in assignments {
+                sequence = sequence
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("LEDGER_FULL"))?;
+                let key = format!("acct:{}", text(task, "slot_id")?);
+                let mut account = writer.require(&key)?;
+                task["assigned_seq"] = Value::from(sequence);
+                account["last_assigned_seq"] = Value::from(sequence);
+                writer.put(&key, &account)?;
+            }
+            writer.put(ASSIGNMENT_COUNTER, &Value::from(sequence))?;
         }
         for (key, value) in &self.rows {
             if key.starts_with("workspace_owned:") && key.contains(":inbox:task:") {
@@ -190,7 +228,7 @@ impl App {
                     return Err(error);
                 }
             };
-            let changes = staged
+            let mut changes = staged
                 .staged
                 .take()
                 .ok_or_else(|| anyhow!("FILE_RESERVATION_LOST"))?;
@@ -261,6 +299,50 @@ mod tests {
         assert_eq!(app.read(|tx| tx.require("workspace_seen:uploading"))?, 100);
         assert_eq!(beat("uploading")?["task"]["revision"], 3);
         Ok(())
+    }
+
+    #[test]
+    fn publish_respects_claim_reset_and_rejects_a_changed_cooldown() -> Result<()> {
+        let (_directory, app) = test_app()?;
+        app.write(|tx| {
+            tx.put(
+                "acct:slot",
+                &json!({"principal_id":"slot","enabled":true,"queue":"queue","provider":"dot"}),
+            )
+        })?;
+        let submit = |id: &str, cooldown: bool| {
+            app.file_write(None, |staged| {
+                staged.save_task(&json!({
+                    "id":id,"slot_id":"slot","provider":"dot","queue":"queue",
+                    "internal_phase":"queued","revision":1,"assigned_seq":1
+                }))?;
+                app.write(|tx| {
+                    let mut account = tx.require("acct:slot")?;
+                    if cooldown {
+                        account["cooldown_until"] = json!(now() + 60_000);
+                    } else {
+                        tx.put(ASSIGNMENT_COUNTER, &json!(8))?;
+                        account["last_assigned_seq"] = json!(8);
+                        lifecycle::reset_unclaimed(&mut account, now());
+                    }
+                    tx.put("acct:slot", &account)
+                })
+            })
+        };
+        submit("accepted", false)?;
+        assert_eq!(
+            submit("blocked", true).unwrap_err().to_string(),
+            "ACCOUNT_CHANGED"
+        );
+        app.read(|tx| {
+            assert_eq!(tx.require("task:accepted")?["assigned_seq"], 9);
+            assert!(tx.get("task:blocked")?.is_none());
+            let account = tx.require("acct:slot")?;
+            assert_eq!(account["last_assigned_seq"], 9);
+            assert_eq!(account["unclaimed_reset_seq"], 8);
+            assert_eq!(tx.require(ASSIGNMENT_COUNTER)?, 9);
+            Ok(())
+        })
     }
 
     #[test]

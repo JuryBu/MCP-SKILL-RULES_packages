@@ -11,6 +11,7 @@ mod browse;
 mod files;
 
 const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("records_v1");
+pub(crate) const ASSIGNMENT_COUNTER: &str = "counter:assignment_seq";
 
 fn off_runtime<T>(work: impl FnOnce() -> T) -> T {
     if tokio::runtime::Handle::try_current().is_ok_and(|runtime| {

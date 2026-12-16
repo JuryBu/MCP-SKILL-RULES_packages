@@ -16,6 +16,7 @@ use crate::{App, Tx, ident, now, sha};
 
 mod attachment;
 mod lease;
+pub(crate) use lease::dispatch_failure::reason as dispatch_failure_reason;
 mod presence;
 pub(crate) mod quota;
 #[cfg(test)]

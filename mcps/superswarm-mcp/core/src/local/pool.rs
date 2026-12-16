@@ -415,6 +415,17 @@ impl<'config> Pool<'config> {
         }
     }
 
+    pub(super) fn record_assignment(&mut self, task: &Value) {
+        if let Some(account) = self
+            .accounts
+            .iter_mut()
+            .find(|account| account["principal_id"] == task["slot_id"])
+        {
+            account["last_assigned_seq"] = task["assigned_seq"].clone();
+        }
+        self.record(task);
+    }
+
     pub(super) fn catalog(&self, provider: &str) -> BTreeSet<String> {
         let configured = model_ids(self.config, provider);
         let accounts = self
@@ -597,8 +608,16 @@ impl<'config> Pool<'config> {
             } else {
                 used.saturating_mul(1_000) / hard.max(1)
             };
+            let last_assigned_seq = account["last_assigned_seq"].as_u64().unwrap_or_default();
             choices.push((
-                (projected > soft, preference, load, projected, slot),
+                (
+                    projected > soft,
+                    preference,
+                    load,
+                    projected,
+                    last_assigned_seq,
+                    slot,
+                ),
                 account,
             ));
         }
@@ -641,13 +660,18 @@ impl<'config> Pool<'config> {
             && until <= self.time
             && (account["provider"] != "gemini_web"
                 || self.runners.iter().any(|runner| runner.ready(slot)));
-        json!({
+        let mut view = json!({
             "principal_id": account["principal_id"], "provider": account["provider"], "queue": account["queue"],
             "enabled": account["enabled"], "scopes": account["scopes"], "soft_cap": soft, "hard_cap": hard,
             "held_units": used, "cooldown_until": until,
+            "consecutive_unclaimed": account["consecutive_unclaimed"].as_u64().unwrap_or_default(),
             "soft_free": if available { soft.saturating_sub(used) } else { 0 },
             "hard_free": if available { hard.saturating_sub(used) } else { 0 },
-        })
+        });
+        if until > self.time && account["cooldown_reason"] == "auto_unclaimed_cooldown" {
+            view["cooldown_reason"] = json!("auto_unclaimed_cooldown");
+        }
+        view
     }
 
     pub(super) fn observed_accounts(&self, tx: &Tx<'_>) -> impl Iterator<Item = Result<Value>> {

@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 
 mod caps;
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) fn caps_error(error: &anyhow::Error) -> Option<serde_json::Value> {
     caps::error_value(error)
 }
@@ -250,6 +253,10 @@ fn account_state(app: &App, args: &Value) -> Result<Value> {
             };
             ensure!(state != Some("cooldown") || until > time, "INVALID_ARGUMENT 冷却结束时间须晚于当前时间");
             account["cooldown_until"] = json!(until);
+            crate::lifecycle::reset_unclaimed(&mut account, time);
+            if let Some(fields) = account.as_object_mut() {
+                fields.remove("cooldown_reason");
+            }
         }
         tx.put(&format!("acct:{id}"), &account)?;
         Ok(json!({ "ok": true, "principal_id": id, "enabled": account["enabled"], "cooldown_until": account["cooldown_until"] }))

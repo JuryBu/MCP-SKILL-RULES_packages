@@ -3,6 +3,7 @@ use super::{
     uint,
 };
 use crate::lifecycle::{GeminiParallelism, compare_runtime, verified_value, visible_verification};
+use crate::runner::dispatch_failure_reason;
 use crate::{App, Tx, active, now, phase, sha};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Map, Value, json};
@@ -162,7 +163,39 @@ fn task_error(task: &Value) -> Value {
         ("failed", _) => ("TASK_FAILED", "执行失败，可查看已提交产物。"),
         _ => return Value::Null,
     };
-    json!({ "code": code, "message": message })
+    let mut error = json!({ "code": code, "message": message });
+    if code == "UNKNOWN_NEEDS_RECONCILE" {
+        error["send_state"] = json!("unknown");
+    } else if code == "TASK_FAILED" && has_confirmed_unsent_dispatch(task) {
+        error["stage"] = json!("dispatch_failed");
+        error["send_state"] = json!("not_sent");
+        if let Some((reason_code, message)) =
+            dispatch_failure_reason(&task["runner_progress"]["reason_code"])
+        {
+            error["reason_code"] = json!(reason_code);
+            error["message"] = json!(message);
+        } else {
+            error["message"] = json!("派发失败，首条消息确认未发送到模型。");
+        }
+    }
+    error
+}
+
+fn has_confirmed_unsent_dispatch(task: &Value) -> bool {
+    let progress = &task["runner_progress"];
+    let operation = &task["runner_gates"]["0"];
+    let generation = task["lease_generation"].as_u64();
+    task["provider"] == "gemini_web"
+        && task["runner_last_dispatch_seq"] == 0
+        && progress["message_seq"] == 0
+        && progress["stage"] == "dispatch_failed"
+        && generation.is_some()
+        && progress["unsent_lease_generation"].as_u64() == generation
+        && operation["route"] == "new_chat"
+        && operation["stage"] == "dispatch_failed"
+        && operation["send_permitted_at"].is_null()
+        && task["send_permitted_at"].is_null()
+        && task["claimed_at"].is_null()
 }
 
 #[derive(Default)]

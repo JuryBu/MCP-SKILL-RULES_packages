@@ -6,10 +6,12 @@ use subtle::ConstantTimeEq;
 mod io;
 #[cfg(test)]
 mod io_tests;
+mod queued;
 mod recovery;
 mod runtime;
 #[cfg(test)]
 mod tests;
+pub(crate) use queued::reset_unclaimed;
 pub(crate) use recovery::{
     GEMINI_MAX_SUBAGENTS, GeminiParallelism, StopReason, claim_deadline, compare_runtime,
 };
@@ -386,7 +388,13 @@ fn call_with_clock(
         }
         task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
         let answer = match name {
-            "claim_task" => grant(app, &mut task, args, admitted_at)?,
+            "claim_task" => {
+                let granted = grant(app, &mut task, args, admitted_at)?;
+                if task["provider"] == "dot" {
+                    queued::record_claim(tx, &task, admitted_at)?;
+                }
+                granted
+            }
             "heartbeat_task" | "report_progress" => {
                 record_runtime(&mut task, args);
                 let at = clock();
@@ -436,14 +444,12 @@ fn call_with_clock(
                 if cooldown {
                     let slot = text(&task, "slot_id")?.to_owned();
                     let mut account = tx.require(&format!("acct:{slot}"))?;
-                    account["cooldown_until"] = json!(
-                        now()
-                            + 1000
-                                * args["delay_seconds"]
-                                    .as_u64()
-                                    .unwrap_or(300)
-                                    .clamp(60, 86400)
-                    );
+                    let delay = args["delay_seconds"]
+                        .as_u64()
+                        .unwrap_or(300)
+                        .clamp(60, 86400);
+                    let until = admitted_at.saturating_add(1000 * delay);
+                    queued::record_rate_limit(&mut account, until);
                     task["cooldown_until"] = account["cooldown_until"].clone();
                     tx.put(&format!("acct:{slot}"), &account)?;
                 }
@@ -468,10 +474,8 @@ fn call_with_clock(
                     task["verification_field_sources"] = json!({});
                     task["verified_fields"] = json!([]);
                     task["retry_count"] = json!(tries + 1);
-                    task["available_at"] =
-                        json!(now() + 1000 * args["delay_seconds"].as_u64().unwrap_or(0).min(3600));
-                    task["defer_notify"] =
-                        json!(args["delay_seconds"].as_u64().unwrap_or_default() > 0);
+                    let delay = args["delay_seconds"].as_u64().unwrap_or_default().min(3600);
+                    queued::record_retry(tx, &mut task, admitted_at, delay)?;
                 } else {
                     task["internal_phase"] = json!("failed");
                     task["status"] = json!("failed");
@@ -522,17 +526,12 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                 task["error"] = json!({"code":"DOT_UNCLAIMED"});
                 task["completed_at"] = json!(epoch);
                 task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
+                queued::record_unclaimed(tx, &task, epoch)?;
                 tx.save_task(&task)?;
                 continue;
             }
-            if phase(&task) == "queued"
-                && task["defer_notify"] == true
-                && task["available_at"].as_u64().unwrap_or(0) <= epoch
-            {
-                task["defer_notify"] = json!(false);
-                task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
-                events::enqueue(tx, &task, "task.available")?;
-                tx.save_task(&task)?;
+            if phase(&task) == "queued" {
+                queued::notify_if_due(tx, &mut task, epoch)?;
                 continue;
             }
             if !active(&task) || phase(&task) != "claimed_by_model" {
