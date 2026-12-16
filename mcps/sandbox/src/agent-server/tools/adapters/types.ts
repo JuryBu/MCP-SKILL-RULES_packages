@@ -1,7 +1,7 @@
 import { AgentFault } from '../../protocol.js';
 import type { BoundToolContext, EffectKind } from '../types.js';
 
-export type SharedServiceId = 'sandbox' | 'memory-store' | 'web-fetcher' | 'exa' | 'sequential-thinking';
+export type SharedServiceId = 'sandbox' | 'memory-store' | 'web-fetcher' | 'exa' | 'sequential-thinking' | 'aero-desk';
 
 export interface SharedToolSpec {
     serviceId: SharedServiceId;

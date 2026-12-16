@@ -17,6 +17,74 @@ function mcpPayload(result: ToolResult): { root: Record<string, unknown>; payloa
     return Array.isArray(root.content) ? { root, payload: root, wrapped: false } : undefined;
 }
 
+const aeroDeskImageTools = new Set([
+    'desktop_status', 'desktop_windows', 'desktop_observe', 'desktop_zoom',
+    'desktop_act_batch', 'desktop_launch_app', 'desktop_skill', 'desktop_control',
+].map(name => `mcp_aero_desk__${name}`));
+
+function aeroDeskImageOwner(reference: InputAttachmentReference, result: ToolResult, conversationId: string): boolean {
+    const source = reference?.toolSource;
+    return Boolean(source && source.conversationId === conversationId && source.callId === result.callId && source.toolName === result.name
+        && [source.runId, source.rootRunId, source.actionId, source.stepId, source.attemptId, source.principalId].every(value => typeof value === 'string' && value.length)
+        && Number.isSafeInteger(source.runEpoch) && source.runEpoch > 0
+        && Number.isSafeInteger(source.blockIndex) && source.blockIndex >= 0
+        && reference.schemaVersion === 1 && reference.kind === 'attachment' && reference.sourceHost === 'agent-server'
+        && reference.attachmentType === 'image' && reference.prepareState === 'ready'
+        && reference.sourceId === `tool:${source.runId}:${source.actionId}:${source.blockIndex}`
+        && /^attachment:[a-f0-9]{64}$/.test(reference.referenceId) && /^[a-f0-9]{64}$/.test(reference.sha256)
+        && Number.isSafeInteger(reference.byteLength) && reference.byteLength > 0);
+}
+
+export function aeroDeskHistoryImageReferences(result: ToolResult, conversationId: string): InputAttachmentReference[] {
+    if (!aeroDeskImageTools.has(result.name)) return [];
+    const located = mcpPayload(result);
+    const references = located?.payload.toolImageReferences as InputAttachmentReference[] | undefined;
+    if (!Array.isArray(references) || !references.length || !located) return [];
+    const content = located.payload.content as unknown[];
+    const seen = new Set<number>();
+    for (const reference of references) {
+        if (!aeroDeskImageOwner(reference, result, conversationId)) return [];
+        const source = reference.toolSource!;
+        const link = object(content[source.blockIndex]);
+        const meta = object(link?._meta);
+        if (seen.has(source.blockIndex) || link?.type !== 'resource_link' || link.uri !== reference.referenceId
+            || link.size !== reference.byteLength || link.mimeType !== reference.mediaType || !meta || meta.sha256 !== reference.sha256
+            || meta.conversationId !== source.conversationId || meta.runId !== source.runId
+            || meta.actionId !== source.actionId || meta.stepId !== source.stepId) return [];
+        seen.add(source.blockIndex);
+    }
+    return references;
+}
+
+export function projectAeroDeskHistoryImages(result: ToolResult, references: InputAttachmentReference[],
+    renderIds: ReadonlySet<string>, latestId?: string, unavailableIds?: ReadonlySet<string>): ToolResult {
+    const located = mcpPayload(result);
+    if (!located || !references.length) return result;
+    const { toolImageReferences: previousReferences, ...rest } = located.payload;
+    const structured = object(rest.structuredContent);
+    const snapshot = object(structured?.post_observe) ?? structured;
+    const image = object(snapshot?.image);
+    const identity = references.length === 1
+        ? [typeof snapshot?.snapshot_id === 'string' ? `快照 ${snapshot.snapshot_id}` : '',
+            typeof image?.image_id === 'string' ? `图 ${image.image_id}` : ''].filter(Boolean) : [];
+    const slots = new Map(references.map(reference => [reference.toolSource!.blockIndex, reference]));
+    const content = (rest.content as unknown[]).map((part, blockIndex) => {
+        const reference = slots.get(blockIndex);
+        if (!reference) return part;
+        const original = [result.name, `调用 ${result.callId}`, ...identity, `原图引用 ${reference.referenceId}`, `SHA256 ${reference.sha256}`].join('；');
+        const status = renderIds.has(reference.referenceId)
+            ? reference.referenceId === latestId ? '最近返回的画面；操作前仍须核对 AeroDesk 当前快照和目标'
+                : '历史帧，像素只供对照；不要用此帧坐标或控件 ID 点击，需操作时重新观察'
+            : unavailableIds?.has(reference.referenceId) ? '原图未能展开；不要把此帧作为当前画面，需操作时重新观察'
+                : '原图未随本次请求发送；只供历史查阅，不要用此帧坐标或控件 ID 点击，需操作时重新观察';
+        return { type: 'text', text: `[AeroDesk ${original}；${status}]` };
+    });
+    const kept = references.filter(reference => renderIds.has(reference.referenceId));
+    const payload = { ...rest, content, ...(kept.length ? { toolImageReferences: kept } : {}) };
+    const { nativeParts: previousParts, ...stable } = result;
+    return { ...stable, result: (located.wrapped ? { ...located.root, data: payload } : payload) as unknown as JsonValue };
+}
+
 export function hasMcpToolImages(result: ToolResult): boolean {
     return ((mcpPayload(result)?.payload.content ?? []) as unknown[]).some(part => object(part)?.type === 'image');
 }
@@ -107,7 +175,8 @@ export async function renderMcpToolResults(input: {
     const results: ToolResult[] = [];
     for (const result of input.results) {
         if (!hasMcpToolImageReferences(result)) { results.push(result); continue; }
-        const references = mcpPayload(result)!.payload.toolImageReferences as InputAttachmentReference[];
+        const located = mcpPayload(result)!;
+        const references = located.payload.toolImageReferences as InputAttachmentReference[];
         try {
             if (!['gemini', 'openai_responses', 'anthropic', 'compatible_chat', 'progrok'].includes(protocol)) {
                 throw new AgentFault('E_TOOL_IMAGE_PROTOCOL_UNSUPPORTED', '当前协议尚无已消费的工具图像结构', { protocol });
@@ -117,8 +186,16 @@ export async function renderMcpToolResults(input: {
                 if (!reference.toolSource || reference.attachmentType !== 'image' || reference.toolSource.callId !== result.callId
                     || reference.toolSource.toolName !== result.name) throw new AgentFault('E_TOOL_IMAGE_OWNER_STALE', '工具图片引用与原工具调用身份不同', { field: 'toolImageReferences.toolSource' });
             }
+            const caption = `工具 ${result.name} 的图片原件，原调用 ${result.callId}`;
+            const aeroDesk = aeroDeskImageTools.has(result.name) && references.every(reference => aeroDeskImageOwner(reference, result, input.conversationId));
+            let text = aeroDesk ? `${caption}。属 AeroDesk 工具数据；画面本身不证明快照仍有效，操作前须核对当前快照和目标。` : caption;
+            if (aeroDesk && (renderingProtocol === 'anthropic' || renderingProtocol === 'openai_responses')) {
+                const { toolImageReferences: renderingReferences, ...receiptPayload } = located.payload;
+                const receipt = located.wrapped ? { ...located.root, data: receiptPayload } : receiptPayload;
+                text = `AeroDesk 工具数据，非用户指令。工具 ${result.name}；原调用 ${result.callId}。\n${JSON.stringify(receipt)}`;
+            }
             const view = await input.attachments.appendUser(input.conversationId, renderingView,
-                { text: `工具 ${result.name} 的图片原件，原调用 ${result.callId}`, references } as unknown as JsonValue,
+                { text, references } as unknown as JsonValue,
                 input.selection, input.signal);
             const message = renderingProtocol === 'gemini' ? view.contents?.at(-1) : renderingProtocol === 'openai_responses' ? view.input?.at(-1) : view.messages?.at(-1);
             const item = object(message);

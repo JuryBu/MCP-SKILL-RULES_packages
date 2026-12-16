@@ -124,6 +124,13 @@ export function nativeViewHasMedia(value: unknown): boolean {
     return nativeMedia(value).next().done !== true;
 }
 
+export function countNativeViewMedia(view: NativeSendView, limit: number): number {
+    const slots = nativeMedia(view);
+    let count = 0;
+    while (count < limit && !slots.next().done) count += 1;
+    return count;
+}
+
 function applyMask(value: unknown, mask: Mask): unknown {
     if (Array.isArray(value)) return value.map((entry, index) => {
         const branch = mask.get(index);

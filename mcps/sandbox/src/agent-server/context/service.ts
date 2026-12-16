@@ -14,6 +14,7 @@ import { hashBytes, hashContext, validateContextPolicy } from './config.js';
 import { checkAbort, ContextFault } from './errors.js';
 import { hasNativeSignature, renderSummaryView } from './view.js';
 import { estimateNativeTextView, validateContextEstimateForView } from './input-estimate.js';
+import { AeroDeskHistoryImages } from './aerodesk-history-images.js';
 import { freezeNativeHistoryView } from './native-view-build.js';
 import { appendHistoryForBuild, needsMalformedChatHistoryRaw, validateHistoryTransferBoundary } from '../providers/history-transfer.js';
 import type { ReplayIdentity, ReplayReadCache } from './replay-read.js';
@@ -436,6 +437,8 @@ export class ContextService {
         }
         const attachmentManifest: { itemId: string; objectHash: string; references?: JsonValue; nativeMedia?: JsonValue }[] = [];
         let view = await (input.injectSummary ?? injectSummaryText)(structuredClone(input.baseView), rendered.text);
+        const aeroDeskImages = input.renderToolResults && new AeroDeskHistoryImages(input.conversationId);
+        let nonImageReferences = 0;
         const historyTransferProvenance: HistoryTransfer['provenance'][] = [];
         let pending: { item: HistoryItem; content: Record<string, unknown>; response: NormalizedResponse; results: ToolResult[] } | null = null;
         const flush = async (finalTail = false) => {
@@ -443,6 +446,7 @@ export class ContextService {
             const { item, content, response, results } = pending;
             if (!response.complete || !Array.isArray(response.replayMessages)) throw new ContextFault('NATIVE_PAIRING', '历史模型往返缺少完整原生replayMessages', { itemId: item.itemId });
             let nativeResults: ToolResult[] = [];
+            let deferredImages: ReturnType<AeroDeskHistoryImages['defer']> | undefined;
             if (response.toolCalls.length) {
                 const group = input.resolveHistoricalToolResults
                     ? historicalToolGroup(input.conversationId, item, content, response, results, input.context.signal) : null;
@@ -466,7 +470,8 @@ export class ContextService {
                     }
                     stableResults.push((previous ?? await this.options.preserveToolResult(identity, result)).sent);
                 }
-                nativeResults = input.renderToolResults ? await input.renderToolResults(view, stableResults) : stableResults;
+                deferredImages = aeroDeskImages?.defer(stableResults);
+                nativeResults = input.renderToolResults ? await input.renderToolResults(view, deferredImages?.results ?? stableResults) : stableResults;
             }
             else {
                 if (results.length) throw new ContextFault('NATIVE_PAIRING', '无工具调用的原生响应带了工具结果');
@@ -492,8 +497,10 @@ export class ContextService {
                     checkAbort(input.context.signal);
                     if (raw) exchange.response = { ...response, raw };
                 }
+                const start = aeroDeskImages?.size(view) ?? 0;
                 const transferred = appendHistoryForBuild(input.adapter, view, exchange, input.modelId, input.targetEndpoint);
                 view = transferred.view;
+                aeroDeskImages?.record(start, view, exchange, deferredImages?.frames);
                 historyTransferProvenance.push(transferred.provenance);
             } catch (error) {
                 if (!(error instanceof AgentFault) || (!error.code.startsWith('E_HISTORY_') && error.code !== 'E_TOOL_PAIRING')) throw error;
@@ -509,8 +516,13 @@ export class ContextService {
             const value = values.get(item.contentId)!;
             const content = objectValue(value);
             if (item.role === 'user') {
-                if (Array.isArray(content?.references) && content.references.length) attachmentManifest.push({ itemId: item.itemId,
-                    objectHash: item.objectRef.hash, references: content.references as JsonValue });
+                if (Array.isArray(content?.references) && content.references.length) {
+                    attachmentManifest.push({ itemId: item.itemId, objectHash: item.objectRef.hash, references: content.references as JsonValue });
+                    nonImageReferences += content.references.filter(reference => {
+                        const fields = objectValue(reference);
+                        return fields?.attachmentType !== 'image' && fields?.kind !== 'council_image';
+                    }).length;
+                }
                 await flush();
                 view = await (input.appendUser ?? appendPlainUser)(view, value, item);
             } else if (content?.kind === 'model' && objectValue(content.response)) {
@@ -533,6 +545,9 @@ export class ContextService {
         const dynamic = typeof input.dynamicContext === 'function' ? await input.dynamicContext() : input.dynamicContext;
         if (dynamic) view = appendDynamicContext(view, dynamic);
         if (input.transientUserFeedback) view = appendPlainUser(view, input.transientUserFeedback);
+        if (aeroDeskImages && input.renderToolResults) view = await aeroDeskImages.render(view, { adapter: input.adapter,
+            modelId: input.modelId, targetEndpoint: input.targetEndpoint, maxViewBytes, nonImageReferences,
+            signal: input.context.signal, render: input.renderToolResults });
         if (Buffer.byteLength(canonicalJson(view)) > maxViewBytes) throw new ContextFault('INPUT_BUDGET', '完整原生发送视图超过明确内存预算', { maxViewBytes });
         view = freezeNativeHistoryView(view);
         const measured = input.estimateView ? await input.estimateView(view, { baseView: input.baseView, summaryTokens: rendered.tokens })

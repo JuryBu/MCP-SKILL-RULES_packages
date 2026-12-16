@@ -21,6 +21,7 @@ import { RestrictedCommandRunner } from './command-runner.js';
 import type { CommandCapability } from './command-runner.js';
 import { MODEL_FUNCTION_SCHEMAS, localArgumentSchemas } from './schemas.js';
 import type { SharedMcpCatalog } from './catalog.js';
+import { UnknownDesktopReceipt } from './adapters/aerodesk.js';
 import type { BoundToolContext, ModelFunctionSchema, ToolCatalogEntry, ToolCleanupResult, ToolExecutionContext, ToolExecutionResult } from './types.js';
 import type { DelegationTools } from './delegation.js';
 import { ModelToolDiscovery } from './discovery.js';
@@ -195,6 +196,7 @@ export class ToolRouter {
         catch { return 'unconfirmed'; }
         const key = this.runKey(context);
         if (this.executions.get(key)?.pending.size) return 'unconfirmed';
+        try { await this.shared?.confirmDesktopReleased(context); } catch { return 'unconfirmed'; }
         let cursor: string | undefined;
         const seenCursors = new Set<string>();
         try {
@@ -333,6 +335,7 @@ export class ToolRouter {
             return { ok: true, data, disposition: 'completed' };
         } catch (error) {
             const result = this.errorResult(error, context ?? bound);
+            if (error instanceof UnknownDesktopReceipt) result.data = error.response;
             if (error instanceof AgentFault && error.code === 'APPROVAL_REQUIRED' && context) {
                 if (context.pendingExecution) return this.errorResult(new AgentFault('APPROVAL_STALE', '已批准的原动作仍需改变授权条件，请交可信调用方核对'), context);
                 try {

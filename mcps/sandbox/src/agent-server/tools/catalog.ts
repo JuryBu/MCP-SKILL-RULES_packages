@@ -10,6 +10,9 @@ import { memoryToolSpecs } from './adapters/memory.js';
 import { assertWebToolArgumentSchema, disabledWebToolSpecs, oneShotWebScreenshotSpec,
     webToolAllowedArguments, webToolNoModelArgumentFact, webToolSpecs } from './adapters/web.js';
 import { exaToolSpecs } from './adapters/exa.js';
+import { AeroDeskSessions, aeroDeskExecutable } from './aerodesk-client.js';
+import { aeroDeskFields, aeroDeskSpecs, desktopAccessReason, DesktopRun, noDesktopReason } from './adapters/aerodesk.js';
+import type { AeroDeskPort } from './adapters/aerodesk.js';
 import { LocalSequentialThinking } from './adapters/sequential.js';
 import { inspectMcpOutcome, isStatelessMcpRead, readTimeoutFailure } from './remote-outcome.js';
 import type { McpToolIdentity } from './remote-outcome.js';
@@ -19,7 +22,11 @@ import type { ChildToolCatalogFact } from '../delegation/tool-policy.js';
 import type { ResourceConversationOwner } from '../resources/registry.js';
 
 const specs = [...sandboxToolSpecs, ...memoryToolSpecs, ...webToolSpecs, oneShotWebScreenshotSpec,
-    ...disabledWebToolSpecs.filter(spec => spec.name !== oneShotWebScreenshotSpec.name), ...exaToolSpecs];
+    ...disabledWebToolSpecs.filter(spec => spec.name !== oneShotWebScreenshotSpec.name), ...exaToolSpecs, ...aeroDeskSpecs];
+
+export function isSharedToolName(name: string): boolean {
+    return name.startsWith('mcp_') || /^(?:sandbox|memory-store|web-fetcher|exa|sequential-thinking|aero-desk)\./u.test(name);
+}
 const hiddenArguments = new Set(['ownerId', 'owner', 'principalId', 'conversationId', 'runId', 'rootRunId', 'runEpoch', 'policyRevision',
     'credentialRef', 'authorization', 'authToken', 'apiKey', 'modelChain', 'chain', 'dataChain']);
 const localSequentialSchema: Record<string, unknown> = { type: 'object', additionalProperties: false,
@@ -252,14 +259,16 @@ export class SharedMcpCatalog {
     private readonly nativeSchemas = new Map<string, Record<string, unknown>>();
     private readonly schemaFailures = new Map<string, { code: string; reason: string }>();
     private readonly loadedScopes = new Map<string, { conversationId: string; principalId: string; runId: string; rootRunId: string;
-        runEpoch: number; tools: Map<string, LoadedModelTool> }>();
+        runEpoch: number; tools: Map<string, LoadedModelTool>; desktop?: DesktopRun }>();
+    private readonly desktop?: AeroDeskPort;
+    private desktopDirectory?: Promise<Map<string, Record<string, unknown>>>;
     private readonly sequential = new LocalSequentialThinking();
     private readonly specifications: readonly SharedToolSpec[];
     private readonly resourceToolIds = new Set<string>();
     private closed = false;
 
     constructor(configurations: readonly SharedServiceConfiguration[] = [], readonly clientFactory: BrokerClientFactory = createBrokerMcpClient,
-        readonly resourceTools?: SharedResourceTools) {
+        readonly resourceTools?: SharedResourceTools, desktop?: AeroDeskPort | null) {
         const replacements = new Map<string, SharedToolSpec>();
         for (const spec of resourceTools?.specifications ?? []) {
             const key = this.toolId(spec.serviceId, spec.name);
@@ -276,7 +285,14 @@ export class SharedMcpCatalog {
         this.specifications = [...specs.map(spec => replacements.get(this.toolId(spec.serviceId, spec.name)) ?? spec),
             ...[...replacements.values()].filter(spec => !specs.some(original => this.toolId(original.serviceId, original.name) === this.toolId(spec.serviceId, spec.name)))];
         for (const configuration of configurations) {
-            validateBrokerConfiguration(configuration);
+            if (configuration.serviceId === 'aero-desk') {
+                if (configuration.endpoint !== undefined || !configuration.revision || typeof configuration.enabled !== 'boolean') {
+                    throw new AgentFault('INVALID_PARAMS', 'AeroDesk 只使用本机按会话创建的连接。');
+                }
+                if (configuration.enabled) this.desktop = desktop === undefined
+                    ? aeroDeskExecutable() ? new AeroDeskSessions() : undefined
+                    : desktop ?? undefined;
+            } else validateBrokerConfiguration(configuration);
             if (this.configurations.has(configuration.serviceId)) throw new AgentFault('INVALID_PARAMS', '共享MCP服务配置重复');
             this.configurations.set(configuration.serviceId, structuredClone(configuration));
         }
@@ -303,7 +319,9 @@ export class SharedMcpCatalog {
             for (const spec of this.specifications.filter(entry => entry.serviceId === configuration.serviceId)) {
                 if (spec.disabledReason && !input.includeUnavailable) continue;
                 const cached = this.cache.get(spec.serviceId, spec.name, configuration.revision);
-                const failure = this.schemaFailures.get(this.toolId(spec.serviceId, spec.name));
+                const failure = spec.serviceId === 'aero-desk' && !this.desktop
+                    ? { code: 'TOOL_SERVICE_UNAVAILABLE', reason: noDesktopReason }
+                    : this.schemaFailures.get(this.toolId(spec.serviceId, spec.name));
                 all.push({ toolId: this.toolId(spec.serviceId, spec.name), serviceId: spec.serviceId, name: this.modelName(spec.serviceId, spec.name),
                     summary: spec.summary, effectKinds: spec.effects, modelEffect: 'none', resourceKind: null, schemaHash: cached?.schemaHash ?? null,
                     adapterVersion: configuration.revision, availability: spec.disabledReason ? 'disabled' : cached ? 'available' : failure ? 'unavailable' : 'schema_pending',
@@ -318,6 +336,7 @@ export class SharedMcpCatalog {
         for (const spec of this.specifications) if (name === this.toolId(spec.serviceId, spec.name) || name === this.modelName(spec.serviceId, spec.name)) {
             const configuration = this.configurations.get(spec.serviceId);
             if (!configuration?.enabled) break;
+            if (spec.serviceId === 'aero-desk' && !this.desktop) throw new AgentFault('TOOL_SERVICE_UNAVAILABLE', noDesktopReason);
             if (spec.disabledReason) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', spec.disabledReason);
             return { configuration, spec };
         }
@@ -385,6 +404,36 @@ export class SharedMcpCatalog {
         return this.client(configuration);
     }
 
+    private async readDesktopDirectory(): Promise<Map<string, Record<string, unknown>>> {
+        const definitions = new Map<string, Record<string, unknown>>();
+        const pages = new Set<string>();
+        let cursor: string | undefined;
+        do {
+            const page = await this.desktop!.listTools(cursor);
+            if (page.tools.length > 500) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '桌面工具目录超过读取预算。');
+            for (const tool of page.tools) {
+                if (!Object.hasOwn(aeroDeskFields, tool.name)) continue;
+                if (definitions.has(tool.name)) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '桌面工具定义重复。');
+                definitions.set(tool.name, tool.inputSchema);
+            }
+            cursor = page.nextCursor;
+            if (cursor && (pages.size >= 7 || pages.has(cursor))) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '桌面工具目录分页未前进或超限。');
+            if (cursor) pages.add(cursor);
+        } while (cursor);
+        return definitions;
+    }
+
+    private async desktopSchema(name: string, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
+        if (signal?.aborted) throw new AgentFault('TOOL_CANCELLED', '桌面工具加载已取消。');
+        this.desktopDirectory ??= this.readDesktopDirectory().catch(error => {
+            this.desktopDirectory = undefined;
+            throw error;
+        });
+        const definitions = await this.desktopDirectory;
+        if (this.closed || signal?.aborted) throw new AgentFault('TOOL_CANCELLED', '桌面工具加载已取消。');
+        return definitions.get(name);
+    }
+
     async describe(name: string, signal?: AbortSignal): Promise<{ toolId: string; schemaHash: string; function: ModelFunctionSchema }> {
         try {
             const description = await this.describeSchema(name, signal);
@@ -412,13 +461,15 @@ export class SharedMcpCatalog {
         const ownedResource = this.resourceToolIds.has(this.toolId(spec.serviceId, spec.name));
         let cached = this.cache.get(spec.serviceId, spec.name, configuration.revision);
         if (!cached) {
-            const client = await this.client(configuration);
+            const client = spec.serviceId === 'aero-desk' ? undefined : await this.client(configuration);
             let cursor: string | undefined;
             let found: Record<string, unknown> | undefined;
-            if (ownedResource) {
+            if (!client) {
+                found = await this.desktopSchema(spec.name, signal);
+            } else if (ownedResource) {
                 found = await this.resourceTools!.nativeSchema(spec.name, client, signal);
             }
-            for (let pageNumber = 0; !ownedResource && !found && pageNumber < 8; pageNumber++) {
+            for (let pageNumber = 0; client && !ownedResource && !found && pageNumber < 8; pageNumber++) {
                 const page = await client.listTools(cursor, signal);
                 if (page.tools.length > 500) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '共享服务目录超过本次接入预算');
                 found = page.tools.find(tool => tool.name === spec.name)?.inputSchema;
@@ -433,8 +484,9 @@ export class SharedMcpCatalog {
             const webFields = ownedResource ? this.resourceTools!.allowedArguments(spec.name)
                 : spec.serviceId === 'web-fetcher' ? webToolAllowedArguments(spec.name) : undefined;
             if (webFields && !ownedResource) assertWebToolArgumentSchema(spec.name, found);
+            const exposed = spec.serviceId === 'aero-desk' ? aeroDeskFields[spec.name] : webFields;
             schema.properties = Object.fromEntries(Object.entries(properties).filter(([key]) =>
-                !hiddenArguments.has(key) && (!webFields || webFields.includes(key))));
+                !hiddenArguments.has(key) && (!exposed || exposed.includes(key))));
             schema.required = ((schema.required ?? []) as string[]).filter(key => Object.hasOwn(schema.properties as object, key));
             schema.additionalProperties = false;
             cached = this.cache.put(spec.serviceId, spec.name, configuration.revision, schema);
@@ -453,7 +505,9 @@ export class SharedMcpCatalog {
 
     modelPublicationReason(name: string, context: BoundToolContext): string | null {
         if (['sequential-thinking.sequentialthinking', this.modelName('sequential-thinking', 'sequentialthinking')].includes(name)) return null;
+        if (!this.desktop && (name.startsWith('aero-desk.') || name.startsWith('mcp_aero_desk__'))) return noDesktopReason;
         const { spec } = this.resolve(name);
+        if (spec.serviceId === 'aero-desk') return desktopAccessReason(spec, context);
         return context.retention.mode === 'temporary' && !spec.supportsTemporary
             ? '此工具尚未验证临时会话路由；当前临时会话保持未加载，可由主调用方选择支持的保存方式' : null;
     }
@@ -469,6 +523,10 @@ export class SharedMcpCatalog {
         for (const name of [...new Set(names)]) {
             if (!['sequential-thinking.sequentialthinking', this.modelName('sequential-thinking', 'sequentialthinking')].includes(name)) {
                 const { spec } = this.resolve(name);
+                if (spec.serviceId === 'aero-desk') {
+                    const refusal = desktopAccessReason(spec, context);
+                    if (refusal) throw new AgentFault('TOOL_NOT_ALLOWED', refusal);
+                }
                 if (context.retention.mode === 'temporary' && !spec.supportsTemporary) {
                     throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '该共享工具尚未验证无正文落盘路由，临时会话保持关闭');
                 }
@@ -523,6 +581,10 @@ export class SharedMcpCatalog {
         if (descriptor.toolId === 'sequential-thinking.sequentialthinking') return this.sequential.execute(args as Record<string, unknown>, context);
         const { configuration, spec } = this.resolve(name);
         if (context.retention.mode === 'temporary' && !spec.supportsTemporary) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '该共享工具尚未验证无正文落盘路由，临时会话保持关闭');
+        if (spec.serviceId === 'aero-desk') {
+            const refusal = desktopAccessReason(spec, context);
+            if (refusal) throw new AgentFault('TOOL_NOT_ALLOWED', refusal);
+        }
         const raw = spec.bind(args as Record<string, unknown>, context);
         if (typeof raw.url === 'string' && raw.url.startsWith('file:')) await assertReadablePath(fileURLToPath(raw.url), context);
         if (this.resourceToolIds.has(descriptor.toolId)) {
@@ -547,6 +609,14 @@ export class SharedMcpCatalog {
         validateToolArguments(bound, nativeSchema);
         await context.assertCurrent?.();
         if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '共享工具开始前已取消');
+        if (spec.serviceId === 'aero-desk') {
+            const scope = this.loadedScopes.get(this.scopeKey(context));
+            if (!scope || scope.tools.get(descriptor.function.name)?.schemaHash !== context.toolSchemaHash) {
+                throw new AgentFault('TOOL_SCHEMA_STALE', '桌面工具需由当前执行加载，请勿沿用其它会话或旧轮的定义。');
+            }
+            scope.desktop ??= new DesktopRun();
+            return scope.desktop.call(this.desktop!, spec.name, bound, context);
+        }
         const meta = { serviceId: spec.serviceId, toolName: spec.name, toolId: descriptor.toolId, effects: spec.effects };
         try {
             const result = await (await this.client(configuration)).invoke(spec.name, bound, context.signal);
@@ -567,9 +637,17 @@ export class SharedMcpCatalog {
 
     releaseLocalRun(conversationId: string, runId: string): void { this.sequential.release(conversationId, runId); }
 
-    async releaseResourceLeases(context: BoundToolContext): Promise<void> { await this.resourceTools?.release?.(context); }
+    async releaseResourceLeases(context: BoundToolContext): Promise<void> {
+        try { await this.desktop?.release(context); }
+        finally { await this.resourceTools?.release?.(context); }
+    }
+
+    async confirmDesktopReleased(context: BoundToolContext): Promise<void> {
+        await this.desktop?.release(context);
+    }
 
     async prepareTemporaryConversationClose(owner: ResourceConversationOwner): Promise<void> {
+        await this.desktop?.forget(owner);
         await this.resourceTools?.prepareTemporaryConversationClose?.(owner);
     }
 
@@ -579,8 +657,10 @@ export class SharedMcpCatalog {
 
     async close(): Promise<void> {
         this.closed = true;
+        this.desktopDirectory = undefined;
         let leaseFailed = false;
         let leaseError: unknown;
+        try { await this.desktop?.close(); } catch (error) { leaseFailed = true; leaseError = error; }
         try { await this.resourceTools?.close?.(); } catch (error) { leaseFailed = true; leaseError = error; }
         this.sequential.clear();
         this.loadedScopes.clear();

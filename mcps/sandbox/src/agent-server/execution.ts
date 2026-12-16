@@ -17,6 +17,7 @@ import { assertChildExecutionBounds, canUseInternalDelegation } from './delegati
 import { DELEGATION_FUNCTION_SCHEMAS } from './tools/delegation.js';
 import { hasMcpToolImageReferences } from './media/tool-results.js';
 import { appendNativeHistoryView } from './context/native-view-build.js';
+import { AeroDeskHistoryImages } from './context/aerodesk-history-images.js';
 import { scopedToolActionId } from './tool-action-identity.js';
 import { createExecutionProgress } from './execution-progress.js';
 import { MAX_PARALLEL_TOOL_READS, settleIndependentReads } from './tools/parallel.js';
@@ -131,6 +132,7 @@ export async function prepareNativeHistory(context: ExecutorContext, plan: Execu
 } = {}): Promise<PreparedExecutionView> {
     const maxItems = options.maxItems ?? 2048;
     const maxMaterialBytes = options.maxMaterialBytes ?? 32 * 1024 * 1024;
+    const desktopImages = options.renderToolResults && new AeroDeskHistoryImages(context.snapshot.conversationId);
     const items: HistoryItem[] = [];
     let cursor: string | undefined;
     let history: PreparedExecutionView['history'] | undefined;
@@ -192,10 +194,20 @@ export async function prepareNativeHistory(context: ExecutorContext, plan: Execu
         if (!options.renderToolResults && results.some(hasMcpToolImageReferences)) throw new ProviderFault('E_TOOL_IMAGE_PIPELINE_REQUIRED', '工具图片引用尚未接入发送时原生渲染', {
             acceptance: 'not_sent', nativeCode: 'renderToolResults', nativeReason: '原生历史准备缺少renderToolResults hook',
         });
-        const renderedResults = options.renderToolResults ? await options.renderToolResults(view, results) : results;
+        const deferred = desktopImages?.defer(results);
+        const renderedResults = options.renderToolResults ? await options.renderToolResults(view, deferred?.results ?? results) : results;
+        const start = desktopImages?.size(view) ?? 0;
         view = plan.adapter.continueView(view, response, renderedResults);
+        if (deferred?.frames.size) desktopImages?.record(start, view, {
+            itemId: item.itemId, sourceProtocol: plan.adapter.protocol, sourceModelId: response.modelId,
+            response, results: renderedResults,
+        }, deferred.frames);
     }
     if (!history) throw new ProviderFault('E_CONTEXT_SOURCE', '尚未取得已消费的原文', { acceptance: 'not_sent' });
+    if (desktopImages && options.renderToolResults) view = await desktopImages.render(view, {
+        adapter: plan.adapter, modelId: plan.modelId, maxViewBytes: maxMaterialBytes, nonImageReferences: 0,
+        signal: context.signal, render: options.renderToolResults,
+    });
     return { view, history, attachmentManifestHash: sha256('[]') };
 }
 
@@ -608,8 +620,10 @@ export function createProviderExecutor(services: ExecutionServices): AgentExecut
                     return { status: 'paused', stopReason: 'CONTINUATION_PLAN_CHANGED', effectState: 'confirmed', cleanupState: await releaseWithMetrics('normal'),
                         metrics: metrics.snapshot() };
                 }
+                const validationResults = services.renderToolResults && state.results.some(hasMcpToolImageReferences)
+                    ? new AeroDeskHistoryImages(context.snapshot.conversationId).defer(state.results).results : state.results;
                 appendNativeHistoryView(plan.adapter, state.view, state.response,
-                    await renderToolResults(services, context, plan, state.view, state.results));
+                    await renderToolResults(services, context, plan, state.view, validationResults));
                 currentActionId = undefined;
                 confirmedAttemptId = undefined;
                 acceptance = 'not_sent';

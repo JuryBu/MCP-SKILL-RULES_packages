@@ -51,7 +51,7 @@ import type { MediaRpcStore } from './storage/media-port.js';
 import { createConfigurationService, createConfigurationRequestBridge } from './configuration/index.js';
 import { renderRuntimeIdentity } from './runtime-identity.js';
 import { GlobalCommands } from './global-commands.js';
-import { SharedMcpCatalog } from './tools/catalog.js';
+import { isSharedToolName, SharedMcpCatalog } from './tools/catalog.js';
 import { ResourceRegistry } from './resources/registry.js';
 import { WebResourceStore } from './resources/web-resource-store.js';
 import { createSharedWebResourceTools } from './resources/shared-web-tools.js';
@@ -112,6 +112,7 @@ export const DEFAULT_SHARED_SERVICES: readonly SharedServiceConfiguration[] = Ob
     { serviceId: 'web-fetcher', endpoint: 'http://127.0.0.1:14588/web-fetcher/mcp', revision: 'builtin-read-pack-1', enabled: true },
     { serviceId: 'exa', endpoint: 'http://127.0.0.1:14588/exa/mcp', revision: 'builtin-read-pack-1', enabled: true },
     { serviceId: 'sequential-thinking', revision: 'builtin-read-pack-1', enabled: true },
+    { serviceId: 'aero-desk', revision: 'local-session-1', enabled: true },
 ]);
 
 async function nativeVault(authority: RuntimeAuthority, store: AgentStore): Promise<SecretVault | undefined> {
@@ -780,7 +781,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
         if (shared && toolNames) {
             const preload: string[] = [];
             for (const name of toolNames) {
-                if (name.startsWith('mcp_') || /^(?:sandbox|memory-store|web-fetcher|exa|sequential-thinking)\./u.test(name)) {
+                if (isSharedToolName(name)) {
                     const described = await shared.describe(name, context.signal);
                     const index = toolNames.indexOf(name);
                     toolNames[index] = described.function.name;
@@ -788,7 +789,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
                 }
             }
             if (preload.length) {
-                const loaded = await tools.execute('tool_load', { names: preload }, await toolContext(context));
+                const loaded = await tools.execute('tool_load', { names: preload }, { ...await toolContext(context), modelToolNames: toolNames });
                 if (!loaded.ok) throw new AgentFault(loaded.error!.code, loaded.error!.message, loaded.error!.details,
                     loaded.error!.mayHaveStarted, loaded.error!.retryable);
             }
@@ -1167,7 +1168,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
             }
             if (method === 'server.tools.describe') {
                 const name = String(params.toolId);
-                if (name.startsWith('mcp_') || /^(?:sandbox|memory-store|web-fetcher|exa|sequential-thinking)\./u.test(name)) {
+                if (isSharedToolName(name)) {
                     if (!shared) throw new AgentFault('TOOL_SERVICE_UNAVAILABLE', '本核心尚未配置共享MCP');
                     return { ok: true, data: await shared.describe(name, metadataAbort.signal) as unknown as JsonValue };
                 }

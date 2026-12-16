@@ -59,12 +59,19 @@ export function requireSupportedSchema(schema: unknown, depth = 0): void {
     const object = schema as Record<string, unknown>;
     const supported = new Set(['type', 'properties', 'required', 'additionalProperties', 'items', 'anyOf', 'oneOf', 'not', 'enum', 'const',
         'description', 'title', 'default', 'examples', '$schema', 'minLength', 'maxLength', 'pattern', 'minimum', 'maximum',
-        'exclusiveMinimum', 'exclusiveMaximum', 'minItems', 'maxItems', 'format']);
+        'exclusiveMinimum', 'exclusiveMaximum', 'minItems', 'maxItems', 'minProperties', 'maxProperties', 'format']);
     for (const key of Object.keys(object)) if (!supported.has(key)) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '工具schema包含尚未接入的校验条件', { keyword: key });
     if ('format' in object && object.format !== 'uuid') throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '工具schema的格式尚未接入', { format: String(object.format) });
     for (const keyword of ['exclusiveMinimum', 'exclusiveMaximum']) {
         if (keyword in object && (typeof object[keyword] !== 'number' || !Number.isFinite(object[keyword]))) {
             throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '工具schema需要有限数值边界', { keyword });
+        }
+    }
+    for (const keyword of ['minProperties', 'maxProperties']) {
+        if (!(keyword in object)) continue;
+        const bound = object[keyword];
+        if (typeof bound !== 'number' || !Number.isSafeInteger(bound) || bound < 0) {
+            throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '工具schema的属性数量边界需要非负安全整数', { keyword });
         }
     }
     for (const key of ['$ref', '$dynamicRef', 'allOf', 'if', 'then', 'else', 'patternProperties', 'dependentSchemas', 'unevaluatedProperties']) {
@@ -125,7 +132,10 @@ export function validateToolArguments(value: unknown, schema: Record<string, unk
         const object = value as Record<string, unknown>;
         const properties = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
         for (const required of (schema.required ?? []) as string[]) if (!(required in object)) invalid();
-        for (const [key, child] of Object.entries(object)) {
+        const entries = Object.entries(object);
+        if (typeof schema.minProperties === 'number' && entries.length < schema.minProperties) invalid();
+        if (typeof schema.maxProperties === 'number' && entries.length > schema.maxProperties) invalid();
+        for (const [key, child] of entries) {
             const childSchema = Object.hasOwn(properties, key) ? properties[key] : schema.additionalProperties;
             if (childSchema === false) invalid();
             if (childSchema && typeof childSchema === 'object') validateToolArguments(child, childSchema as Record<string, unknown>, `${location}.${key}`, depth + 1);
