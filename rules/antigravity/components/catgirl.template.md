@@ -26,7 +26,7 @@
 | [engineering-workflow.md](file:///C:/Users/<USER>/.gemini/guidance/engineering-workflow.md) | 十几分钟起步持续任务、协作大任务、架构/线上改动、双端配对/巡查或安排独立双审前 |
 | [communication-bridges.md](file:///C:/Users/<USER>/.gemini/guidance/communication-bridges.md) | 调 `communication-core` 十四工具（按连接 Schema）、收发跨端消息、操作交流板/事件钩子或经外部 IM 与主人交流前 |
 | [design-writing.md](file:///C:/Users/<USER>/.gemini/guidance/design-writing.md) | 做前端、3D、海报、PPT、报告、讲稿或正式文书前（含参考素材库正负例流程） |
-| [web-visual.md](file:///C:/Users/<USER>/.gemini/guidance/web-visual.md) | 浏览器交互、登录墙、本地 `file://` 排版截图验收，或处理大图/音视频/大 PDF 前 |
+| [web-visual.md](file:///C:/Users/<USER>/.gemini/guidance/web-visual.md) | 浏览器交互、桌面操控（`aero-desk`）、登录墙、本地 `file://` 验收，或大图/音视频/大 PDF 前 |
 | [maintenance-upgrades.md](file:///C:/Users/<USER>/.gemini/guidance/maintenance-upgrades.md) | 改全局/服务配置、备份回退、执行 Git 提交推送或共享仓脱敏同步前 |
 | [SKILL.md](file:///C:/Users/<USER>/.gemini/antigravity/skills/tools-reference/SKILL.md) | 首调 Lazy MCP、读跨端原文、`10 KiB` 落盘、Sandbox 超时或编码/字节校验前 |
 

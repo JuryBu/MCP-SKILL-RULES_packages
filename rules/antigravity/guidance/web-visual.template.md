@@ -1,6 +1,6 @@
 # 多模态原生直读、网页预览与视觉验收（Antigravity 2.0）
 
-本专题遵循全局 `GEMINI.md`「专题阅读入口」：处理多模态媒体（图片 / 视频 / 音频 / 大 PDF），或开展浏览器交互、登录墙处理、本地文件（Office / PDF / SVG / HTML）预览、截图与视觉验收前读取。MCP 参数细节配合 `tools-reference` Skill。
+本专题遵循全局 `GEMINI.md`「专题阅读入口」：处理多模态媒体（图片 / 视频 / 音频 / 大 PDF），或开展浏览器交互、原生桌面操控（`aero-desk`）、登录墙处理、本地文件（Office / PDF / SVG / HTML）预览、截图与视觉验收前读取。MCP 参数细节配合 `tools-reference` Skill。
 
 ## 一、工具分工、内置 `browser` 边界与「读内容 vs 验渲染」分界
 
@@ -42,3 +42,11 @@
 1. **正文图文混排**：反重力 2.0 仅允许内联渲染当前对话专属 `brain/<conversation-id>/` 目录下的媒体文件；外部截图或生成图须先拷入该目录（`image-generator` 产物已默认直存此处），再用 `![图注](file:///C:/完整正斜杠路径)` 单图或 `carousel`（`<!-- slide -->` 分隔）混排展示。
 2. **`<agent-embed>` 气泡交互卡片**：自包含 `.html` 写入当前对话 `brain/<id>/`（设 `UserFacing=true`），仅引入白名单 `https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js`；使用 `<body class="bg-transparent ...">` 与宿主动态注入的 `--card`、`--background`、`--foreground`、`--muted-foreground`、`--border`、`--primary` 等语义变量（**严禁在 `:root` 声明本地颜色回退值**，最小字号 `>= 12px`），内容自然高度严格压在 `< 450px`（内联视口上限 `500px`，严禁顶层设 `100vh`/`h-screen`），大型仪表盘改为侧栏独立 Artifact。
 3. **`sidecar://` 面板胶囊与克制红线**：仅对本机已启用运行的侧栏面板（如 `sidecar://swarm/swarm_board/`、`sidecar://dashboard`）输出 `[面板名](sidecar://...)` 胶囊且同一视图限发一颗。**严格避免本末倒置**：两三句话或一张小表就能讲明白的事，绝不耗时手搓 HTML 微组件让用户干等。
+
+## 五、原生 Windows 桌面操控（`aero-desk` MCP，仅当前会话工具表实有该 MCP 时适用）
+
+1. **工具分工与阻塞兜底**：跑命令/改文件走 `sandbox`、抓网页走 `exa`/`web-fetcher`、纯网页点击优先用自带 `browser` 子代理、专用通信走对应接口，尽量在后台完成不占屏幕；**但优先通道卡住或走不通时，可自主切 `aero-desk` 试着解决问题**。操作原生桌面软件（聊天软件、悬浮监控条、托盘、本地桌面应用）、必须用真机浏览器登录态或特定账号、查看当前屏幕画面/做真机视觉核对、跨软件搬运图文，直接用 `aero-desk`。
+2. **直接弹框 + 首次必报对话署名**：需要用桌面时**不必先在聊天框打招呼**（用户可能不在对话框里），直接调 `aero-desk` 弹居中确认框；首次起手请求（`desktop_windows` / `desktop_observe` / `desktop_launch_app` / `desktop_act_batch`）**务必在可选参数 `caller_label` 里填简短「当前对话名（+目的）」**，让确认框一眼标清是谁在请求，方便拒绝后找回该对话说话。
+3. **拒绝或还手 ≠ 任务中止**：用户点「暂不」拒绝，或中途按热键/远控接管屏幕，往往只是临时要用电脑——**绝不当成整项任务强制中止或报错躺平**，停本次桌面操作、不立即重试或硬抢屏幕，先继续推进不占桌面的后台工作。
+4. **反重力看图习惯**：`aero-desk` 返回的截图被宿主 Lazy MCP 自动存成临时文件时，**直接用 `read_file` 读图看清画面**再动手（多轮截图仍按第二节控量或交短命只读子代理），不要干猜坐标。
+5. **不乱抢鼠与底线秒还手**：默认仅主对话（或明确指定的唯一执行者）控桌面，并发子代理不碰桌面；遇 `busy` 老实排队；一件事连贯做完再调 `desktop_control(action="release")` 还手（不反复开关荧光边）；遇验证码、登录墙、真实付款/转账、密码框立刻还手交由用户处理。

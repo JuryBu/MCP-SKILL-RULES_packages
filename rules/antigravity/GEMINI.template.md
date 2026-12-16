@@ -26,7 +26,7 @@
 | [engineering-workflow.md](file:///C:/Users/<USER>/.gemini/guidance/engineering-workflow.md) | 十几分钟起步持续任务、协作大任务、架构/线上改动、双端配对/巡查或安排独立双审前 |
 | [communication-bridges.md](file:///C:/Users/<USER>/.gemini/guidance/communication-bridges.md) | 调 `communication-core` 十四工具（按连接 Schema）、收发跨端消息、操作交流板/事件钩子或经外部 IM 与主人交流前 |
 | [design-writing.md](file:///C:/Users/<USER>/.gemini/guidance/design-writing.md) | 做前端、3D、海报、PPT、报告、讲稿或正式文书前（含参考素材库正负例流程） |
-| [web-visual.md](file:///C:/Users/<USER>/.gemini/guidance/web-visual.md) | 浏览器交互、登录墙、本地 `file://` 排版截图验收，或处理大图/音视频/大 PDF 前 |
+| [web-visual.md](file:///C:/Users/<USER>/.gemini/guidance/web-visual.md) | 浏览器交互、桌面操控（`aero-desk`）、登录墙、本地 `file://` 验收，或大图/音视频/大 PDF 前 |
 | [maintenance-upgrades.md](file:///C:/Users/<USER>/.gemini/guidance/maintenance-upgrades.md) | 改全局/服务配置、备份回退、执行 Git 提交推送或共享仓脱敏同步前 |
 | [SKILL.md](file:///C:/Users/<USER>/.gemini/antigravity/skills/tools-reference/SKILL.md) | 首调 Lazy MCP、读跨端原文、`10 KiB` 落盘、Sandbox 超时或编码/字节校验前 |
 
@@ -88,7 +88,7 @@ Antigravity 2.0 无上下文进度条，`<CONTEXT_SUMMARY>` 接近全损——�
 
 ## 六、核心工具边界、外部 IM 主动联系与 Git 推送
 
-- **工具路由**：命令/搜码/脚本默认走 `sandbox`（Windows `run_command` 漏 DWM 句柄，**仅必须 fallback 或内存极紧防卡死进度时用**；无 MCP 蜂群限已知路径读写/单脚本，带 MCP 子代理点明走 `sandbox`、仅禁 `sandbox_codex`）；`call_mcp_tool` 超 `10 KiB` 落盘并发读全；网页走 `exa`、登录态/`file://` 走 `web-fetcher`（Office 不转 PDF、LibreOffice 不并发）；图/音视频/PDF 用 `read_file`（大件先于 `scratch/` 瘦身切页，见 `web-visual.md`）；记忆原文走 `memory-store`；编码见 `SKILL.md`。视觉/文风先正后负。
+- **工具路由**：命令/搜码/脚本默认走 `sandbox`（Windows `run_command` 漏 DWM 句柄，**仅必须 fallback 或内存极紧防卡死时用**；无 MCP 蜂群限已知路径读写/单脚本，带 MCP 子代理走 `sandbox` 仅禁 `sandbox_codex`）；超 `10 KiB` 落盘并发读全；网页走 `exa`、登录态/`file://` 走 `web-fetcher`（Office 不转 PDF、LibreOffice 不并发）；图/音视频/PDF 用 `read_file`（大件于 `scratch/` 瘦身切页），原生桌面/真机屏幕或优先通道受阻用 `aero-desk`（直弹免预告、填 `caller_label`，拒/还手≠中止，均见 `web-visual.md`）；记忆原文走 `memory-store`；编码见 `SKILL.md`。视觉/文风先正后负。
 - **交流核心（14 工具，见 `communication-bridges.md`）**：跨机默认走核心（多云+IM 兜底），增切 MCP 须重开；**1 对 1 直信，多方/交棒走交流板（先定公约固化近况，大板 `mute` 靠 `mentions` 穿透）；底座/代理/MCP 真故障（含截停/保护终态/被叫回）或实证建议查维护分组直报同宿主对口（免等回）**；真实 `caller`、核 ID 与 `get_status`、默认 `next_model_boundary`、内联 `<=1,000` 字避同拍防 `null`、`unknown` 查原 ID 不换键重发。
 - **外部 IM/CatLink 按常识**：来信首拍 `ack` 并经核心回送（勿只回 IDE 框）；日常优先 CatLink（发私聊别名省 `in_reply_to` 免自报前缀，纯 QQ 报标题，外部回信先核原窗口与实际路由）；约定渠道按事值不值得自然发短消息，不把「不发吵人」挂嘴边或互传设限。
 - **Git 推送（见 `maintenance-upgrades.md`）**：自研与受托共享仓核归属、真验与脱敏后（共享仓核写窗）**默认直推已有分支盯绿 CI**；仅公开发版、陌生仓、`force push`、触发生产切换分支或主人明说留本地时确认。
