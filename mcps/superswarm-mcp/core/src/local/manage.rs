@@ -13,6 +13,7 @@ pub(super) async fn manage(app: &App, args: &Value) -> Result<Value> {
         }
         "add_account" => add_account(app, args),
         "set_account_state" => account_state(app, args),
+        "set_account_scopes" => account_scopes(app, args),
         "set_slot_caps" => slot_caps(app, args),
         "issue_oauth_otp" => {
             let id = principal(args)?;
@@ -187,6 +188,38 @@ fn add_account(app: &App, args: &Value) -> Result<Value> {
             record["model_count"] = json!(count);
         }
         Ok(json!({ "ok": true, "account": record }))
+    })
+}
+
+fn account_scopes(app: &App, args: &Value) -> Result<Value> {
+    let id = principal(args)?;
+    ensure!(
+        args["scopes"].is_array(),
+        "INVALID_ARGUMENT 须显式提供 scopes 数组"
+    );
+    let requested = scopes(args)?;
+    app.write(|tx| {
+        let mut record = account(tx, id)?;
+        let previous = record["scopes"].clone();
+        if previous != json!(requested) {
+            let mut cursor = "static:".to_owned();
+            loop {
+                let entries = tx.page("static:", &cursor, 32)?;
+                if entries.is_empty() {
+                    break;
+                }
+                for (key, mut credential) in entries {
+                    if credential["principal_id"] == id && credential.get("scopes").is_none() {
+                        credential["scopes"] = previous.clone();
+                        tx.put(&key, &credential)?;
+                    }
+                    cursor = key;
+                }
+            }
+            record["scopes"] = json!(requested);
+            tx.put(&format!("acct:{id}"), &record)?;
+        }
+        Ok(json!({"ok":true,"principal_id":id,"previous_scopes":previous,"scopes":requested}))
     })
 }
 

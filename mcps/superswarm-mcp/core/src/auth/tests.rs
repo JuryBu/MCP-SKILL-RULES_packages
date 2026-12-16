@@ -193,6 +193,134 @@ async fn refresh(service: &Router, client_id: &str, refresh: &str) -> Result<Res
 }
 
 #[tokio::test]
+async fn requested_scopes_stop_at_approval_account_and_grant_limits() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    account_fixture(&app, SECOND_ACCOUNT, "gemini_web")?;
+    let gateway = service(&app);
+    let registered = dynamic_client(&gateway, CALLBACK, "网页客户端").await?;
+    let client_id = text(&registered, "client_id")?;
+    let set = async |scopes: Value| {
+        crate::local::call(
+            &app,
+            "pool_manage",
+            &json!({
+                "action":"set_account_scopes","principal_id":SECOND_ACCOUNT,"scopes":scopes
+            }),
+        )
+        .await
+    };
+    set(json!(["read", "work"])).await?;
+    let approval = otp(&app, SECOND_ACCOUNT)?;
+    set(json!(["read", "work", "subscribe"])).await?;
+    let verifier = token();
+    let challenge = pkce(&verifier);
+    let mut request =
+        authorization_fields(client_id, CALLBACK, &challenge, SECOND_ACCOUNT).to_vec();
+    request.pop();
+    request.push(("otp", &approval));
+    for denied in ["subscribe", "read unknown", "read read"] {
+        request.push(("scope", denied));
+        let response = form_post(&gateway, "/oauth/authorize", &request).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(response).await?["error"], "invalid_scope");
+        request.pop();
+    }
+    request.push(("scope", "read work subscribe"));
+    let response = form_post(&gateway, "/oauth/authorize", &request).await?;
+    let code = redirect_fields(&response)?
+        .remove("code")
+        .context("缺少授权码")?;
+    let mut exchange = code_fields(client_id, CALLBACK, &code, &verifier).to_vec();
+    exchange.push(("scope", "read work subscribe"));
+    let issued = response_json(form_post(&gateway, "/oauth/token", &exchange).await?).await?;
+    assert_eq!(issued["scope"], "read work");
+    let access = text(&issued, "access_token")?;
+    assert_eq!(
+        authenticate(&app, access)?["scopes"],
+        json!(["read", "work"])
+    );
+    let current = text(&issued, "refresh_token")?;
+    let excess = form_post(
+        &gateway,
+        "/oauth/token",
+        &[
+            ("client_id", client_id),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", current),
+            ("scope", "read subscribe"),
+        ],
+    )
+    .await?;
+    assert_eq!(response_json(excess).await?["error"], "invalid_scope");
+    set(json!(["read"])).await?;
+    assert_eq!(authenticate(&app, access)?["scopes"], json!(["read"]));
+    let refresh_request = [
+        ("client_id", client_id),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", current),
+        ("scope", "read work"),
+    ];
+    let rotated =
+        response_json(form_post(&gateway, "/oauth/token", &refresh_request).await?).await?;
+    assert_eq!(rotated["scope"], "read");
+    set(json!(["read", "work", "subscribe"])).await?;
+    assert_eq!(
+        authenticate(&app, text(&rotated, "access_token")?)?["scopes"],
+        json!(["read"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_keeps_the_narrower_scope_of_the_first_exchange() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    account_fixture(&app, SECOND_ACCOUNT, "gemini_web")?;
+    let gateway = service(&app);
+    let registered = dynamic_client(&gateway, CALLBACK, "网页客户端").await?;
+    let client_id = text(&registered, "client_id")?;
+    let verifier = token();
+    let challenge = pkce(&verifier);
+    let mut request =
+        authorization_fields(client_id, CALLBACK, &challenge, SECOND_ACCOUNT).to_vec();
+    request.pop();
+    request.push(("scope", "read work"));
+    let approval = otp(&app, SECOND_ACCOUNT)?;
+    request.push(("otp", &approval));
+    let code = redirect_fields(&form_post(&gateway, "/oauth/authorize", &request).await?)?
+        .remove("code")
+        .context("缺少授权码")?;
+    let mut exchange = code_fields(client_id, CALLBACK, &code, &verifier).to_vec();
+    exchange.push(("scope", "read"));
+    let issued = response_json(form_post(&gateway, "/oauth/token", &exchange).await?).await?;
+    assert_eq!(issued["scope"], "read");
+    let renewed =
+        response_json(refresh(&gateway, client_id, text(&issued, "refresh_token")?).await?).await?;
+    assert_eq!(renewed["scope"], "read");
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_registration_is_still_a_strict_scope_ceiling() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    account_fixture(&app, SECOND_ACCOUNT, "gemini_web")?;
+    let gateway = service(&app);
+    let registered = response_json(json_post(&gateway,"/oauth/register",json!({
+        "redirect_uris":[CALLBACK],"client_name":"只读示例","token_endpoint_auth_method":"none","scope":"read"
+    })).await?).await?;
+    let client_id = text(&registered, "client_id")?;
+    let challenge = pkce(&token());
+    let mut request =
+        authorization_fields(client_id, CALLBACK, &challenge, SECOND_ACCOUNT).to_vec();
+    request.pop();
+    request.push(("scope", "read work"));
+    let approval = otp(&app, SECOND_ACCOUNT)?;
+    request.push(("otp", &approval));
+    let response = form_post(&gateway, "/oauth/authorize", &request).await?;
+    assert_eq!(response_json(response).await?["error"], "invalid_scope");
+    Ok(())
+}
+
+#[tokio::test]
 async fn metadata_uses_ingress_and_non_oauth_paths_are_absent() -> Result<()> {
     let (_directory, app) = test_app()?;
     let service = service(&app);

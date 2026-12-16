@@ -69,6 +69,52 @@ async fn dashboard_keeps_unresolved_work_out_of_history_until_terminal() -> Resu
     Ok(())
 }
 
+#[tokio::test]
+async fn explicit_scope_replacement_preserves_account_and_existing_static_limit() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    let raw = token();
+    call(
+        &app,
+        "pool_manage",
+        &json!({
+            "action":"add_account","provider":"gemini_web","principal_id":"fixture-web",
+            "queue":"existing","scopes":["read","work"],"models":["4_neon"],"static_token":raw
+        }),
+    )
+    .await?;
+    let key = "acct:fixture-web";
+    let mut previous = app.read(|tx| tx.require(key))?;
+    let update = json!({"action":"set_account_scopes","principal_id":"fixture-web"});
+    code(call(&app, "pool_manage", &update).await, "INVALID_ARGUMENT");
+    for invalid in [
+        json!(null),
+        json!("read"),
+        json!(["read", "read"]),
+        json!(["other"]),
+    ] {
+        let mut args = update.clone();
+        args["scopes"] = invalid;
+        code(call(&app, "pool_manage", &args).await, "INVALID_ARGUMENT");
+    }
+    assert_eq!(app.read(|tx| tx.require(key))?, previous);
+    let mut args = update;
+    args["scopes"] = json!(["work", "read", "subscribe"]);
+    let result = call(&app, "pool_manage", &args).await?;
+    assert_eq!(result["previous_scopes"], previous["scopes"]);
+    assert_eq!(result["scopes"], json!(["read", "subscribe", "work"]));
+    assert!(!result.to_string().contains(&raw));
+    previous["scopes"] = result["scopes"].clone();
+    assert_eq!(app.read(|tx| tx.require(key))?, previous);
+    assert_eq!(
+        crate::auth::authenticate(&app, &raw)?["scopes"],
+        json!(["read", "work"])
+    );
+    args["scopes"] = json!([]);
+    call(&app, "pool_manage", &args).await?;
+    assert!(crate::auth::authenticate(&app, &raw).is_err());
+    Ok(())
+}
+
 #[test]
 fn publishes_six_object_schemas() -> Result<()> {
     let schema = tools();

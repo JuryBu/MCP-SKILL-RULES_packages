@@ -106,11 +106,17 @@ fn effective_scopes(
     requested: Option<Vec<String>>,
     permitted: Vec<String>,
 ) -> Outcome<Vec<String>> {
-    match requested {
-        Some(requested) if requested.iter().all(|scope| permitted.contains(scope)) => Ok(requested),
-        None if !permitted.is_empty() => Ok(permitted),
-        _ => Err(Failure::InvalidScope),
+    let granted = match requested {
+        Some(mut requested) => {
+            requested.retain(|scope| permitted.contains(scope));
+            requested
+        }
+        None => permitted,
+    };
+    if granted.is_empty() {
+        return Err(Failure::InvalidScope);
     }
+    Ok(granted)
 }
 
 fn valid_resource(fields: &Fields, bound_resource: &str) -> bool {
@@ -434,7 +440,7 @@ fn exchange_code(
     };
     permitted.retain(|scope| code.scopes.contains(scope));
     let requested = match requested_scopes(fields)
-        .and_then(|requested| effective_scopes(requested, permitted.clone()))
+        .and_then(|requested| effective_scopes(requested, permitted))
     {
         Ok(requested) => requested,
         Err(failure) => return Ok(Err(failure)),
@@ -451,7 +457,7 @@ fn exchange_code(
     let mut grant = Grant {
         principal_id: code.principal_id.clone(),
         client_id: client.client_id.clone(),
-        scopes: permitted,
+        scopes: requested.clone(),
         resource: code.resource.clone(),
         current_refresh_hash: None,
         expires_at: timestamp.saturating_add(lifetime),
@@ -517,9 +523,15 @@ fn refresh(
         return Ok(Err(Failure::InvalidGrant));
     };
     permitted.retain(|scope| grant.scopes.contains(scope));
-    let scopes = match requested_scopes(fields)
-        .and_then(|requested| effective_scopes(requested, permitted))
-    {
+    let scopes = match requested_scopes(fields).and_then(|requested| {
+        if requested
+            .as_ref()
+            .is_some_and(|names| names.iter().any(|name| !grant.scopes.contains(name)))
+        {
+            return Err(Failure::InvalidScope);
+        }
+        effective_scopes(requested, permitted)
+    }) {
         Ok(scopes) => scopes,
         Err(failure) => return Ok(Err(failure)),
     };

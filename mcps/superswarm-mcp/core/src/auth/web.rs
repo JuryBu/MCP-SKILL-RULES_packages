@@ -479,7 +479,7 @@ async fn authorize_page(
     let mut response = no_referrer(Html(format!(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>SuperSwarm 授权审批</title></head>\
          <body><main><h1>SuperSwarm 授权审批</h1><p>客户端：<bdi>{client}</bdi></p><p>回调来源：<bdi dir=\"ltr\">{origin}</bdi></p>\
-         <p>权限：{scopes}</p><p>请输入本机管理命令签发的一次性审批码。审批码只能授权它绑定的账号。</p>\
+         <p>申请权限：{scopes}</p><p>请输入本机管理命令签发的一次性审批码。仅授予客户端、账号和审批码共同允许的权限。</p>\
          <form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"approval_id\" value=\"{approval}\">\
          <label>审批码 <input type=\"password\" name=\"otp\" autocomplete=\"off\" maxlength=\"43\" required></label>\
          <button type=\"submit\">同意授权</button></form></main></body></html>"

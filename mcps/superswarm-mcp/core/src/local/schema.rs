@@ -78,7 +78,7 @@ fn manage() -> Value {
     object(
         json!({
             "action": { "type": "string", "enum": ["list_accounts", "add_account", "set_account_state",
-                "set_slot_caps", "issue_oauth_otp", "list_runners", "pair_runner", "set_ingress", "probe_health",
+                "set_account_scopes", "set_slot_caps", "issue_oauth_otp", "list_runners", "pair_runner", "set_ingress", "probe_health",
                 "export_usage", "mark_iteration_best"] },
             "principal_id": identifier(), "queue": identifier(),
             "provider": { "type": "string", "enum": ["dot", "gemini_web"] },
