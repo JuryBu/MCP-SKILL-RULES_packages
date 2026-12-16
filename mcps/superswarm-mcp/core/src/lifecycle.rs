@@ -3,11 +3,16 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+mod io;
+#[cfg(test)]
+mod io_tests;
 mod recovery;
 mod runtime;
 #[cfg(test)]
 mod tests;
-pub(crate) use recovery::{StopReason, claim_deadline, compare_runtime};
+pub(crate) use recovery::{
+    GEMINI_MAX_SUBAGENTS, GeminiParallelism, StopReason, claim_deadline, compare_runtime,
+};
 use runtime::record_runtime;
 pub(crate) use runtime::{record_observed, verified_value, visible_verification};
 
@@ -28,6 +33,7 @@ fn external(task: &Value) -> Value {
         "mode",
         "effort",
         "subagent_count",
+        "gemini_parallelism",
         "created_at",
         "claimed_at",
         "lease_ttl_sec",
@@ -40,7 +46,9 @@ fn external(task: &Value) -> Value {
         "result_id",
         "error",
     ] {
-        if let Some(value) = task.get(key) {
+        if let Some(value) = task.get(key)
+            && (key != "gemini_parallelism" || !value.is_null())
+        {
             result[key] = value.clone();
         }
     }
@@ -115,6 +123,7 @@ pub(crate) fn last_activity_at(task: &Value) -> Option<u64> {
         task["last_heartbeat_at"].as_u64(),
         task["progress"]["at"].as_u64(),
         task["claimed_at"].as_u64(),
+        io::last_activity_at(task),
     ]
     .into_iter()
     .flatten()
@@ -149,12 +158,11 @@ fn lease_deadline(start: u64, task: &Value, args: &Value) -> u64 {
     )
 }
 
-fn grant(app: &App, task: &mut Value, args: &Value) -> Result<Value> {
+fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value> {
     ensure!(
-        task["available_at"].as_u64().unwrap_or(0) <= now(),
+        task["available_at"].as_u64().unwrap_or(0) <= epoch,
         "NOT_READY"
     );
-    let epoch = now();
     if task["provider"] == "gemini_web" {
         ensure!(phase(task) == "send_permitted_unclaimed", "NOT_PERMITTED");
         ensure!(
@@ -178,7 +186,9 @@ fn grant(app: &App, task: &mut Value, args: &Value) -> Result<Value> {
     task["claimed_at"] = json!(epoch);
     task["internal_phase"] = json!("claimed_by_model");
     task["status"] = json!("running");
-    task["lease_expires_at"] = json!(lease_deadline(epoch, task, args));
+    let deadline = lease_deadline(epoch, task, args);
+    task["lease_expires_at"] = json!(deadline);
+    io::grant(task, epoch, deadline);
     task["reminders"] = json!(0);
     let mut policy = json!({
         "access":task["workspace"]["access"].as_str().unwrap_or("none"),
@@ -248,11 +258,11 @@ fn pending(task: &mut Value, args: &Value) -> Result<Vec<Value>> {
     Ok(messages)
 }
 
-fn check_lease(task: &Value, args: &Value) -> Result<()> {
+fn check_lease(task: &Value, args: &Value, at: u64) -> Result<()> {
     lease_valid(task, args)?;
     ensure!(
         phase(task) == "claimed_by_model"
-            && task["lease_expires_at"].as_u64().unwrap_or_default() > now(),
+            && task["lease_expires_at"].as_u64().unwrap_or_default() > at,
         "LEASE_EXPIRED"
     );
     Ok(())
@@ -301,6 +311,17 @@ pub fn call(
     args: &Value,
     input_size: u64,
 ) -> Result<Value> {
+    call_with_clock(app, principal, name, args, input_size, now)
+}
+
+fn call_with_clock(
+    app: &App,
+    principal: &Value,
+    name: &str,
+    args: &Value,
+    input_size: u64,
+    clock: impl Fn() -> u64,
+) -> Result<Value> {
     if name == "list_tasks" {
         return app.read(|tx| list(tx, &permitted_account(tx, principal)?, args));
     }
@@ -324,13 +345,21 @@ pub fn call(
     ) {
         let snapshot = app.read(|tx| {
             let snapshot = load(tx)?;
-            check_lease(&snapshot, args)?;
+            check_lease(&snapshot, args, clock())?;
             Ok(snapshot)
         })?;
-        let answer = workspace::read_call(app, &snapshot, name, args)?;
+        let (answer, effect) = workspace::read_with_effect(app, &snapshot, name, args)?;
         return app.write(|tx| {
             let mut task = load(tx)?;
-            check_lease(&task, args)?;
+            let at = clock();
+            check_lease(&task, args, at)?;
+            ensure!(
+                task["lease_generation"] == snapshot["lease_generation"],
+                "LEASE_INVALID"
+            );
+            if effect != workspace::IoEffect::None {
+                io::record_read(&mut task, at);
+            }
             task["revision"] = json!(task["revision"].as_u64().unwrap_or_default() + 1);
             account_io(&mut task, input_size, &answer)?;
             tx.save_task(&task)?;
@@ -339,6 +368,7 @@ pub fn call(
     }
     let apply = |tx: &mut Tx<'_>| {
         let mut task = load(tx)?;
+        let admitted_at = clock();
         if name != "claim_task" {
             lease_valid(&task, args)?;
             if name == "complete_task" && phase(&task) == "completed" {
@@ -350,23 +380,25 @@ pub fn call(
             }
             ensure!(
                 phase(&task) == "claimed_by_model"
-                    && task["lease_expires_at"].as_u64().unwrap_or(0) > now(),
+                    && task["lease_expires_at"].as_u64().unwrap_or(0) > admitted_at,
                 "LEASE_EXPIRED"
             );
         }
         task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
         let answer = match name {
-            "claim_task" => grant(app, &mut task, args)?,
+            "claim_task" => grant(app, &mut task, args, admitted_at)?,
             "heartbeat_task" | "report_progress" => {
                 record_runtime(&mut task, args);
-                let at = now();
+                let at = clock();
+                let deadline = lease_deadline(at, &task, args);
+                io::explicit_renew(&mut task, admitted_at, at, deadline);
                 task["last_heartbeat_at"] = json!(at);
                 if name == "report_progress" {
                     let summary = text(args, "summary")?;
                     ensure!(summary.len() <= 8192, "INVALID_ARGUMENT");
                     task["progress"] = json!({"summary":summary,"percent":args["percent"],"at":at});
                 }
-                task["lease_expires_at"] = json!(lease_deadline(at, &task, args));
+                task["lease_expires_at"] = json!(deadline);
                 task["reminders"] = json!(0);
                 let mut report = json!({"ok":true,"pending_steers":pending(&mut task,args)?,"lease_expires_at":task["lease_expires_at"]});
                 if name == "heartbeat_task" {
@@ -427,6 +459,9 @@ pub fn call(
                     task["internal_phase"] = json!("queued");
                     task["status"] = json!("queued");
                     task["lease_hash"] = Value::Null;
+                    if let Some(fields) = task.as_object_mut() {
+                        fields.remove("ws_io");
+                    }
                     task["verified_runtime"] = Value::Null;
                     task["runtime_mismatch"] = Value::Null;
                     task["verification_source"] = json!("unverified");
@@ -445,8 +480,14 @@ pub fn call(
                 task["error"] = cause.clone();
                 json!({"task":external(&task)})
             }
-            operation if operation.starts_with("workspace_") => {
-                workspace::call(app, tx, &mut task, operation, args)?
+            "workspace_write_chunk" | "workspace_commit_artifact" => {
+                let permit = io::Permit::new(&task, admitted_at)?;
+                let (answer, effect) =
+                    workspace::write_with_effect(app, tx, &mut task, name, args, &|effect| {
+                        permit.check(effect, clock())
+                    })?;
+                permit.record(&mut task, effect, clock());
+                answer
             }
             _ => bail!("UNKNOWN_TOOL"),
         };
@@ -465,9 +506,13 @@ pub fn call(
 }
 
 pub fn maintain(app: &App) -> Result<()> {
+    maintain_with_clock(app, now)
+}
+
+fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
     app.write(|tx| {
         runner::tick(app, tx)?;
-        let epoch = now();
+        let epoch = clock();
         for mut task in tx.active_tasks()? {
             if tx.file_busy(&task) {
                 continue;

@@ -1,5 +1,5 @@
-use super::{DEFAULT_BYTES, collect, size, task_view};
-use crate::{App, now, test_app};
+use super::{browse_page, collect, detail::task_metadata, size};
+use crate::{App, now, sha, test_app};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
@@ -24,8 +24,12 @@ fn fixture(index: usize, at: u64) -> Value {
 }
 
 async fn rpc(app: &App, arguments: Value) -> Result<Value> {
+    rpc_with_id(app, arguments, json!("request-".repeat(8))).await
+}
+
+async fn rpc_with_id(app: &App, arguments: Value, id: Value) -> Result<Value> {
     let request = json!({
-        "jsonrpc": "2.0", "id": "request-".repeat(8), "method": "tools/call",
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
         "params": {"name": "swarm_collect", "arguments": arguments},
     });
     crate::rpc::process(app, None, &serde_json::to_vec(&request)?)
@@ -53,13 +57,52 @@ fn cell<'reply>(reply: &'reply Value, row: usize, column: &str) -> &'reply Value
     }
 }
 
+#[test]
+fn browse_page_keeps_the_original_task_id_and_seeks_after_the_last_emitted_row() -> Result<()> {
+    let tasks = (0..4)
+        .map(|index| {
+            let mut task = fixture(index, u64::MAX);
+            task["internal_phase"] = json!("queued");
+            task["name"] = Value::Null;
+            task["progress"] = Value::Null;
+            task["slot_alias"] = json!("dot_slot_42");
+            (100 - index as u64, task)
+        })
+        .collect::<Vec<_>>();
+    let single = browse_page(tasks.clone(), "recent", "r:", 1, 0)?;
+    let body = serde_json::to_string(&single)?;
+    let envelope = 9_600 - body.len() - serde_json::to_string(&body)?.len();
+    let page = browse_page(tasks.clone(), "recent", "r:", 3, envelope)?;
+    assert_eq!(page, single);
+    assert_eq!(page["columns"].as_array().unwrap().len(), 13);
+    assert_eq!(cell(&page, 0, "task_id"), &tasks[0].1["id"]);
+    assert_eq!(cell(&page, 0, "slot_alias"), "dot_slot_42");
+    assert_eq!(page["status_filter"], "recent");
+    assert_eq!(page["next_cursor"], "r:00000000000000000100");
+    let final_page = browse_page(tasks[3..].to_vec(), "active", "a:", 3, 0)?;
+    assert_eq!(cell(&final_page, 0, "task_id"), &tasks[3].1["id"]);
+    assert!(final_page["next_cursor"].is_null());
+    let empty_page = browse_page(vec![], "active", "a:", 3, 0)?;
+    assert_eq!(empty_page["columns"], page["columns"]);
+    assert_eq!(empty_page["rows"], json!([]));
+    assert_eq!(empty_page["status_filter"], "active");
+    assert!(empty_page["next_cursor"].is_null());
+    Ok(())
+}
+
 #[tokio::test]
 async fn compact_keeps_sixteen_tasks_inline_in_the_raw_local_rpc() -> Result<()> {
     let (_dir, app) = test_app()?;
     let at = now();
     app.write(|tx| {
         for index in 0..18 {
-            tx.save_task(&fixture(index, at))?;
+            let mut task = fixture(index, at);
+            let slot = format!("opaque-collect-fixture-{index}");
+            tx.ensure_slot_alias(task["provider"].as_str().unwrap(), &slot)?;
+            task["slot_id"] = json!(slot);
+            task["name"] = json!(format!("甲{index:02}{}", "审".repeat(20)));
+            task["progress"]["summary"] = json!("认真核对".repeat(20));
+            tx.save_task(&task)?;
         }
         Ok(())
     })?;
@@ -69,15 +112,17 @@ async fn compact_keeps_sixteen_tasks_inline_in_the_raw_local_rpc() -> Result<()>
     )
     .await?;
     let page = &reply["result"]["structuredContent"];
-    assert!(size(&reply) < 4 * 1024);
-    assert!(size(page) < DEFAULT_BYTES);
+    assert!(size(&reply) <= 9_600 && size(&reply) > 4 * 1024);
     assert_eq!(reply["result"]["isError"], false);
     assert_eq!(
         serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())?,
         *page
     );
     assert_eq!(page["rows"].as_array().unwrap().len(), 16);
+    assert_eq!(page["columns"].as_array().unwrap().len(), 13);
+    assert_eq!(page["columns"][12], "slot_alias");
     assert_eq!(page["next_cursor"], 16);
+    assert!(!reply.to_string().contains("opaque-collect-fixture-"));
     for index in 0..16 {
         let task = fixture(index, at);
         assert_eq!(cell(page, index, "task_id"), &task["id"]);
@@ -90,7 +135,19 @@ async fn compact_keeps_sixteen_tasks_inline_in_the_raw_local_rpc() -> Result<()>
         assert!(cell(page, index, "lease_remaining_sec").is_u64());
         assert!(cell(page, index, "error_code").is_null());
         let name = cell(page, index, "name").as_str().unwrap();
-        assert!(!name.is_empty() && task["name"].as_str().unwrap().starts_with(name));
+        assert!(name.chars().count() >= 8);
+        assert!(format!("甲{index:02}{}", "审".repeat(20)).starts_with(name));
+        let progress = cell(page, index, "progress_preview").as_str().unwrap();
+        assert!(progress.chars().count() >= 24 && "认真核对".repeat(20).starts_with(progress));
+        let alias = cell(page, index, "slot_alias").as_str().unwrap();
+        assert_eq!(
+            alias,
+            if index < 6 {
+                format!("dot_slot_{}", index + 1)
+            } else {
+                format!("gemini_slot_{}", index - 5)
+            }
+        );
     }
     let next = rpc(
         &app,
@@ -102,13 +159,7 @@ async fn compact_keeps_sixteen_tasks_inline_in_the_raw_local_rpc() -> Result<()>
     assert_eq!(cell(next, 0, "task_id"), &fixture(16, at)["id"]);
     assert!(next["next_cursor"].is_null());
     let preview = cell(next, 0, "progress_preview").as_str().unwrap();
-    assert!(preview.contains('"') && preview.contains('😀'));
-    assert!(
-        fixture(16, at)["progress"]["summary"]
-            .as_str()
-            .unwrap()
-            .starts_with(preview)
-    );
+    assert!(preview.chars().count() >= 24 && "认真核对".repeat(20).starts_with(preview));
     Ok(())
 }
 
@@ -126,18 +177,20 @@ async fn compact_paginate_extreme_rows_without_rewriting_identity_or_numbers() -
             task["revision"] = json!(u64::MAX);
             task["lease_expires_at"] = json!(u64::MAX);
             task["last_heartbeat_at"] = json!(u64::MAX);
+            task["progress"]["summary"] = json!("😀\"\\\u{0001}".repeat(48));
             tx.save_task(&task)?;
         }
         Ok(())
     })?;
     let mut observed = 0;
     loop {
-        let reply = rpc(
+        let reply = rpc_with_id(
             &app,
             json!({"task_ids": ids, "view": "compact", "cursor": observed, "limit": 16}),
+            json!("long-request-".repeat(96)),
         )
         .await?;
-        assert!(size(&reply) < 4 * 1024);
+        assert!(size(&reply) <= 9_600);
         let page = &reply["result"]["structuredContent"];
         let count = page["rows"].as_array().unwrap().len();
         assert!((1..ids.len()).contains(&count));
@@ -146,6 +199,10 @@ async fn compact_paginate_extreme_rows_without_rewriting_identity_or_numbers() -
             assert_eq!(cell(page, row, "revision").as_u64(), Some(u64::MAX));
             assert_eq!(cell(page, row, "idle_sec"), 0);
             assert!(cell(page, row, "lease_remaining_sec").as_u64().unwrap() > 1_800);
+            let preview = cell(page, row, "progress_preview").as_str().unwrap();
+            assert!(
+                preview.chars().count() >= 24 && preview.contains('\"') && preview.contains('😀')
+            );
         }
         observed += count;
         if page["next_cursor"].is_null() {
@@ -202,7 +259,7 @@ async fn legacy_views_keep_object_rows_and_share_field_verification_and_activity
     assert!(default_view["tasks"][0].is_object());
     assert!(!default_view.as_object().unwrap().contains_key("rows"));
     for view in ["summary", "tail", "full"] {
-        let row = task_view(&app, &task, &Value::Null, view, false, 0, at)?;
+        let row = task_metadata(&app, &task, &Value::Null, view == "summary", at);
         assert_eq!(row["last_activity_at"], at - 27_000);
         assert_eq!(row["idle_sec"], 27);
         assert_eq!(row["lease_remaining_sec"], 0);
@@ -234,7 +291,7 @@ async fn legacy_views_keep_object_rows_and_share_field_verification_and_activity
         &mut task,
         &json!({"model": "4_neon", "mode": "task"}),
     ));
-    let dom = task_view(&app, &task, &Value::Null, "summary", false, 0, at)?;
+    let dom = task_metadata(&app, &task, &Value::Null, true, at);
     assert_eq!(dom["verification_source"], "runner_dom_verified");
     assert_eq!(dom["verified_fields"], json!(["model", "mode"]));
     task["internal_phase"] = json!("expired");
@@ -242,5 +299,307 @@ async fn legacy_views_keep_object_rows_and_share_field_verification_and_activity
     let expired = collect(&app, &json!({"task_ids": [id], "view": "compact"})).await?;
     assert_eq!(cell(&expired, 0, "error_code"), "LEASE_EXPIRED");
     assert!(cell(&expired, 0, "lease_remaining_sec").is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_ids_consume_original_positions_in_every_view() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let at = now();
+    let first = fixture(0, at);
+    let second = fixture(1, at);
+    let third = fixture(2, at);
+    app.write(|tx| {
+        for task in [&first, &second, &third] {
+            tx.save_task(task)?;
+        }
+        Ok(())
+    })?;
+    let unknown = format!("task_{:032x}", 99);
+    let batch = json!([
+        first["id"],
+        unknown,
+        second["id"],
+        first["id"],
+        "bad/id",
+        third["id"]
+    ]);
+    for view in ["compact", "summary", "tail", "full"] {
+        for (cursor, expected_task, diagnostics, next) in [
+            (
+                0,
+                &first["id"],
+                json!({"not_found_ids": [unknown]}),
+                json!(2),
+            ),
+            (
+                2,
+                &second["id"],
+                json!({"duplicate_indices": [3]}),
+                json!(4),
+            ),
+            (
+                4,
+                &third["id"],
+                json!({"invalid_indices": [4]}),
+                Value::Null,
+            ),
+        ] {
+            let page = collect(
+                &app,
+                &json!({
+                    "task_ids": batch, "view": view, "cursor": cursor, "limit": 2,
+                    "verify_checksums": false,
+                }),
+            )
+            .await?;
+            let task_id = if view == "compact" {
+                assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+                cell(&page, 0, "task_id")
+            } else {
+                assert_eq!(page["tasks"].as_array().unwrap().len(), 1);
+                &page["tasks"][0]["task_id"]
+            };
+            assert_eq!(task_id, expected_task);
+            assert_eq!(page["next_cursor"], next);
+            for (key, value) in diagnostics.as_object().unwrap() {
+                assert_eq!(&page[key], value);
+            }
+        }
+    }
+    let private = "fixture-private-token-like-identifier";
+    let misses = collect(
+        &app,
+        &json!({
+            "task_ids": [{}, unknown, private, first["id"]], "limit": 3, "wait_seconds": 30
+        }),
+    )
+    .await?;
+    assert_eq!(misses["tasks"], json!([]));
+    assert_eq!(misses["not_found_ids"], json!([unknown]));
+    assert_eq!(misses["not_found_indices"], json!([2]));
+    assert_eq!(misses["invalid_indices"], json!([0]));
+    assert_eq!(misses["next_cursor"], 3);
+    assert!(!misses.to_string().contains(private));
+    let corrupt_id = format!("task_{:032x}", 96);
+    app.write(|tx| tx.put(&format!("task:{corrupt_id}"), &json!("corrupt task record")))?;
+    let error = collect(&app, &json!({"task_ids": [first["id"], corrupt_id]}))
+        .await
+        .expect_err("a malformed ledger record is not a missing task");
+    assert!(error.to_string().starts_with("CORRUPT_TASK_RECORD"));
+    for args in [
+        json!({"task_ids": []}),
+        json!({"task_ids": {}}),
+        json!({"task_ids": vec![Value::Null; 17]}),
+        json!({"task_ids": [first["id"]], "iteration_group_id": GROUP}),
+        json!({"task_ids": [first["id"]], "status_filter": "recent"}),
+        json!({"iteration_group_id": GROUP, "status_filter": "active"}),
+        json!({"iteration_group_id": GROUP, "cursor": "collect:r:00000000000000000000"}),
+    ] {
+        assert!(
+            collect(&app, &args)
+                .await
+                .unwrap_err()
+                .to_string()
+                .starts_with("INVALID_ARGUMENT")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn summary_keeps_cjk_text_and_many_hashed_files_with_independent_cursors() -> Result<()> {
+    let (_dir, app) = test_app()?;
+    let at = now();
+    let mut first = fixture(0, at);
+    let mut second = fixture(1, at);
+    let id = first["id"].as_str().unwrap().to_owned();
+    let content = "核对交卷文件并记录校验结果".repeat(120);
+    first["name"] = json!("跨页中文验收");
+    first["iteration"] = Value::Null;
+    first["internal_phase"] = json!("completed");
+    first["result"] = json!(content);
+    first["result_id"] = json!("fixture-result-id");
+    first["gateway_visible_bytes_in"] = json!(88);
+    first["gateway_visible_bytes_out"] = json!(44);
+    second["manifest"] = json!([]);
+    let outbox = app.root().join("workspaces").join(&id).join("outbox");
+    std::fs::create_dir_all(&outbox)?;
+    let mut manifest = Vec::new();
+    for index in 0..18 {
+        let path = format!("part-{index:02}.txt");
+        let body = format!("proof {index}");
+        let file = outbox.join(&path);
+        std::fs::write(&file, &body)?;
+        let mut permissions = std::fs::metadata(&file)?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions)?;
+        manifest.push(json!({
+            "artifact_id": format!("artifact_{index:032x}"), "rel_path": path,
+            "target_root": "outbox", "mime_type": "text/plain",
+            "sha256": sha(&body), "total_bytes": body.len(),
+        }));
+    }
+    first["manifest"] = json!(manifest);
+    app.write(|tx| {
+        tx.save_task(&first)?;
+        tx.save_task(&second)
+    })?;
+    let oversized = rpc_with_id(
+        &app,
+        json!({"task_ids": [id, second["id"]], "limit": 1}),
+        json!("较长请求号🧪".repeat(32)),
+    )
+    .await?;
+    let long_page = &oversized["result"]["structuredContent"];
+    assert_eq!(long_page["tasks"][0]["task_id"], id);
+    assert_eq!(long_page["next_cursor"], 1);
+    let count = long_page["tasks"][0]["manifest"].as_array().unwrap().len();
+    assert!(count > 0 && long_page["tasks"][0]["next_artifact_cursor"] == count);
+    assert!(size(&oversized) <= 9_600);
+    let reply = rpc(&app, json!({"task_ids": [id, second["id"]], "limit": 1})).await?;
+    assert!(size(&reply) <= 9_600);
+    let page = &reply["result"]["structuredContent"];
+    assert_eq!(
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())?,
+        *page
+    );
+    assert_eq!(page["next_cursor"], 1);
+    let row = &page["tasks"][0];
+    assert_eq!(row["task_id"], id);
+    assert_eq!(row["artifact_count"], 18);
+    assert_eq!(row["usage_compact"], true);
+    assert_eq!(row["usage"]["gateway_visible_bytes_in"], 88);
+    assert!(row["usage"].get("usage_basis").is_none());
+    let preview = row["result"].as_str().unwrap();
+    assert!((320..=360).contains(&preview.chars().count()) && content.starts_with(preview));
+    assert_eq!(row["result_truncated"], true);
+    assert_eq!(row["result_ref"]["sha256"], sha(&content));
+    assert_eq!(row["result_ref"]["bytes"], content.len());
+    let cached = app.root().join(row["result_ref"]["path"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(cached)?, content);
+    let mut observed = row["manifest"].as_array().unwrap().len();
+    assert!(
+        (8..18).contains(&observed),
+        "{observed} artifacts, {} wire bytes, {} metadata bytes",
+        size(&reply),
+        size(row) - size(&row["manifest"]) - size(&row["result"])
+    );
+    assert_eq!(row["next_artifact_cursor"], observed);
+    for (index, artifact) in row["manifest"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(artifact["sha256"], manifest[index]["sha256"]);
+        assert_eq!(artifact["checksum_verified"], true);
+    }
+    let next = collect(
+        &app,
+        &json!({
+            "task_ids": [id, second["id"]], "cursor": page["next_cursor"], "limit": 1,
+        }),
+    )
+    .await?;
+    assert_eq!(next["tasks"][0]["task_id"], second["id"]);
+    assert!(next["next_cursor"].is_null());
+    while observed < manifest.len() {
+        let next = collect(
+            &app,
+            &json!({
+                "task_ids": [id], "artifact_cursor": observed, "verify_checksums": false,
+            }),
+        )
+        .await?;
+        let row = &next["tasks"][0];
+        assert!(next["next_cursor"].is_null());
+        let artifacts = row["manifest"].as_array().unwrap();
+        assert!(!artifacts.is_empty());
+        for artifact in artifacts {
+            assert_eq!(artifact["sha256"], manifest[observed]["sha256"]);
+            assert_eq!(artifact["rel_path"], manifest[observed]["rel_path"]);
+            assert!(artifact["checksum_verified"].is_null());
+            observed += 1;
+        }
+        let cursor = row["next_artifact_cursor"].as_u64();
+        assert_eq!(
+            cursor,
+            (observed < manifest.len()).then_some(observed as u64)
+        );
+    }
+    #[cfg(windows)]
+    for entry in &manifest {
+        let file = outbox.join(entry["rel_path"].as_str().unwrap());
+        let mut permissions = std::fs::metadata(&file)?.permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions)?;
+    }
+    std::fs::remove_file(outbox.join("part-17.txt"))?;
+    assert!(collect(&app, &json!({"task_ids": [id]})).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn anonymous_slot_is_read_only_and_gemini_hint_is_not_runtime_evidence() -> Result<()> {
+    let (directory, app) = test_app()?;
+    let mut task = fixture(10, now());
+    task["slot_id"] = json!("private-account-id");
+    task["lease_hash"] = json!("private-lease-hash");
+    task["manifest"] = json!([]);
+    task["mode"] = json!("task");
+    task["requested_runtime"] = json!({"model": "4_carbon", "mode": "task", "subagent_count": 1});
+    task["verified_runtime"] = json!({"model": "4_carbon", "mode": "task", "subagent_count": 3});
+    task["verification_source"] = json!("worker_report");
+    let auto = json!({"kind": "auto", "max": 10});
+    task["gemini_parallelism"] = auto.clone();
+    let id = task["id"].as_str().unwrap();
+    let expected_alias = app.write(|tx| {
+        tx.ensure_slot_alias("gemini_web", "private-account-id")?;
+        tx.save_task(&task)?;
+        tx.put(
+            &format!("usage:{id}"),
+            &json!({
+                "slot_id": "private-account-id", "requested_runtime": {"subagent_count": 1},
+            }),
+        )?;
+        tx.slot_alias(&task)?
+            .context("fixture failed to assign an anonymous slot")
+    })?;
+    for view in ["summary", "tail", "full", "compact"] {
+        let reply = rpc(&app, json!({"task_ids": [id], "view": view})).await?;
+        let page = &reply["result"]["structuredContent"];
+        assert!(!reply.to_string().contains("private-account-id"));
+        assert!(!reply.to_string().contains("private-lease-hash"));
+        if view == "compact" {
+            assert_eq!(cell(page, 0, "slot_alias"), expected_alias.as_str());
+            assert_eq!(page["gemini_parallelism"], json!([auto]));
+        } else {
+            let row = &page["tasks"][0];
+            assert_eq!(row["slot_alias"], expected_alias.as_str());
+            assert_eq!(row["gemini_parallelism"], auto);
+            assert!(row["requested_runtime"]["subagent_count"].is_null());
+            assert!(row["usage"]["requested_runtime"]["subagent_count"].is_null());
+            assert!(row["usage"]["slot_id"].is_null());
+            assert_eq!(row["verified_runtime"]["subagent_count"], 3);
+            assert_eq!(row["runtime_mismatch"], false);
+        }
+    }
+    assert!(app.read(|tx| tx.require(&format!("task:{id}")))?["slot_alias"].is_null());
+    drop(app);
+    let restarted = App::open(
+        directory.path(),
+        json!({"logical_ingress_urls":["https://gateway.example.com"]}),
+    )?;
+    restarted.write(|tx| tx.ensure_slot_alias("gemini_web", "another-private-account"))?;
+    let hint = json!({"kind": "hint", "max": 8});
+    restarted.write(|tx| {
+        let mut stored = tx.require(&format!("task:{id}"))?;
+        stored["gemini_parallelism"] = hint.clone();
+        stored["requested_runtime"]["subagent_count"] = json!(8);
+        tx.save_task(&stored)
+    })?;
+    let page = collect(&restarted, &json!({"task_ids": [id]})).await?;
+    let row = &page["tasks"][0];
+    assert_eq!(row["slot_alias"], expected_alias);
+    assert_eq!(row["gemini_parallelism"], hint);
+    assert_eq!(row["requested_runtime"]["subagent_count"], 8);
+    assert_eq!(row["verified_runtime"]["subagent_count"], 3);
+    assert_eq!(row["runtime_mismatch"], false);
     Ok(())
 }

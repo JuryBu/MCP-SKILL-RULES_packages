@@ -5,6 +5,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::fs;
 
+mod v21;
+
 fn task(id: &str) -> Value {
     json!({
         "id": id, "task_id": id, "provider": "gemini_web", "slot_id": "test_slot",

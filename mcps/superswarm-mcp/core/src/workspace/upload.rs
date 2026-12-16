@@ -1,3 +1,4 @@
+use super::IoEffect;
 use super::journal::{self, UNVERIFIED};
 use super::ownership;
 use super::paths::{self, Dir, Grant, IO_ERROR, Root};
@@ -24,6 +25,8 @@ struct Upload {
     rel_path: String,
     chunks: BTreeMap<u64, Chunk>,
     sealed: bool,
+    #[serde(default)]
+    lease_generation: Option<u64>,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -146,6 +149,12 @@ impl<'a> Request<'a> {
                 existing.root == self.root && existing.rel_path == self.path,
                 "CHUNK_CONFLICT 文件标识已绑定其他路径"
             );
+            ensure!(
+                existing
+                    .lease_generation
+                    .is_none_or(|generation| generation == self.generation),
+                "CHUNK_CONFLICT 此文件标识属于上一代租约，请更换 file_id"
+            );
         }
         Ok(upload)
     }
@@ -156,6 +165,32 @@ impl<'a> Request<'a> {
         };
         dir.child("staging", create)
     }
+}
+
+fn prove_legacy_initial(
+    app: &App,
+    request: &Request<'_>,
+    upload: &Upload,
+    stage: &Dir,
+    staged_proof: &Value,
+) -> Result<()> {
+    if upload.lease_generation.is_some() {
+        return Ok(());
+    }
+    let saved = journal::load::<InitialWrite>(app, stage, &request.journal_name("initial"))?
+        .context(UNVERIFIED)?;
+    let initial = saved.data;
+    ensure!(
+        request.generation > 0
+            && initial.binding == request.binding()
+            && initial.stage == stage.proof()?
+            && &initial.staged_file == staged_proof
+            && upload.chunks.get(&initial.offset).is_some_and(|chunk| {
+                chunk.length == initial.length && chunk.sha256 == initial.checksum
+            }),
+        "{UNVERIFIED}"
+    );
+    Ok(())
 }
 
 fn recover_initial(
@@ -195,7 +230,13 @@ fn recover_initial(
     ownership::remember_file_proof(tx, request.id, "staging", &journal_name, stage, saved.proof)
 }
 
-pub(super) fn write(app: &App, tx: &mut Tx<'_>, task: &Value, args: &Value) -> Result<Value> {
+pub(super) fn write(
+    app: &App,
+    tx: &mut Tx<'_>,
+    task: &Value,
+    args: &Value,
+    guard: &impl Fn(IoEffect) -> Result<()>,
+) -> Result<(Value, IoEffect)> {
     let request = Request::open(app, task, args)?;
     let offset = storage::number(args, "offset")?;
     let checksum = storage::hash_arg(args, "chunk_sha256")?;
@@ -205,6 +246,12 @@ pub(super) fn write(app: &App, tx: &mut Tx<'_>, task: &Value, args: &Value) -> R
         "CHUNK_CHECKSUM_MISMATCH 分块校验不符"
     );
     let length = payload.len() as u64;
+    let effect = if length == 0 {
+        IoEffect::None
+    } else {
+        IoEffect::Progress
+    };
+    let answer = || json!({"ok": true, "file_id": request.file_id, "offset": offset, "length": length, "chunk_sha256": checksum});
     let end = offset
         .checked_add(length)
         .filter(|end| *end <= FILE_BYTES)
@@ -217,16 +264,36 @@ pub(super) fn write(app: &App, tx: &mut Tx<'_>, task: &Value, args: &Value) -> R
         rel_path: request.path.to_owned(),
         chunks: BTreeMap::new(),
         sealed: false,
+        lease_generation: Some(request.generation),
     });
 
+    if upload.lease_generation.is_none() && !upload.sealed {
+        let (stage, name) = stage_existing(app, &request)?;
+        let file = paths::file_open(&stage, &name, false, true)?.context(UNVERIFIED)?;
+        ensure!(
+            ownership::owns_file(tx, request.id, "staging", &name, &stage, &file)?,
+            "{UNVERIFIED}"
+        );
+        prove_legacy_initial(app, &request, &upload, &stage, &paths::file_proof(&file)?)?;
+        upload.lease_generation = Some(request.generation);
+    }
     if let Some(previous) = upload.chunks.get(&offset) {
         ensure!(
             previous.length == length && previous.sha256 == checksum,
             "CHUNK_CONFLICT 同偏移已有不同分块"
         );
-        return Ok(
-            json!({"ok": true, "file_id": request.file_id, "offset": offset, "length": length, "chunk_sha256": checksum}),
-        );
+        if upload.sealed && upload.lease_generation.is_none() {
+            let entry = storage::record(task, request.root, request.path)?.context(UNVERIFIED)?;
+            ensure!(entry["file_id"] == request.file_id, "{UNVERIFIED}");
+            let mut file = storage::open_record(app, task, request.root, request.path)?;
+            storage::validate_record(&mut file, entry)?;
+            file.seek(SeekFrom::Start(offset)).context(IO_ERROR)?;
+            let mut actual = vec![0; payload.len()];
+            file.read_exact(&mut actual).context(UNVERIFIED)?;
+            ensure!(actual == payload, "{UNVERIFIED}");
+        }
+        guard(IoEffect::None)?;
+        return Ok((answer(), IoEffect::None));
     }
     ensure!(!upload.sealed, "CHUNK_CONFLICT 文件已提交");
     ensure!(
@@ -266,6 +333,7 @@ pub(super) fn write(app: &App, tx: &mut Tx<'_>, task: &Value, args: &Value) -> R
             &payload,
             checksum,
         )?;
+        guard(effect)?;
         upload.chunks.insert(
             offset,
             Chunk {
@@ -275,9 +343,7 @@ pub(super) fn write(app: &App, tx: &mut Tx<'_>, task: &Value, args: &Value) -> R
         );
         tx.put(&request.key(), &serde_json::to_value(upload)?)?;
         storage::touch(tx, request.id)?;
-        return Ok(
-            json!({"ok": true, "file_id": request.file_id, "offset": offset, "length": length, "chunk_sha256": checksum}),
-        );
+        return Ok((answer(), effect));
     }
     ensure!(first == existing.is_none(), "{UNVERIFIED}");
     let journal_name = request.journal_name("initial");
@@ -297,6 +363,7 @@ pub(super) fn write(app: &App, tx: &mut Tx<'_>, task: &Value, args: &Value) -> R
             .saturating_sub(size)
     };
     let reservation = storage::reserve_growth(app, tx, request.id, growth, preferred, "staging")?;
+    guard(effect)?;
     let stage = ownership::directory(app, tx, request.id, "staging", "")?;
     let create_new = existing.is_none();
     let mut file = paths::staging_file(&stage, &name, create_new)?;
@@ -326,10 +393,12 @@ pub(super) fn write(app: &App, tx: &mut Tx<'_>, task: &Value, args: &Value) -> R
             "STAGING_UNVERIFIED 已保留未确认归属的文件，请更换 file_id"
         );
         if reservation > growth {
+            guard(effect)?;
             file.set_len(size + reservation).context(IO_ERROR)?;
         }
     }
     file.seek(SeekFrom::Start(offset)).context(IO_ERROR)?;
+    guard(effect)?;
     file.write_all(&payload).context(IO_ERROR)?;
     file.sync_data().context(IO_ERROR)?;
     if create_new {
@@ -344,9 +413,7 @@ pub(super) fn write(app: &App, tx: &mut Tx<'_>, task: &Value, args: &Value) -> R
     );
     tx.put(&request.key(), &serde_json::to_value(upload)?)?;
     storage::touch(tx, request.id)?;
-    Ok(
-        json!({"ok": true, "file_id": request.file_id, "offset": offset, "length": length, "chunk_sha256": checksum}),
-    )
+    Ok((answer(), effect))
 }
 
 fn complete_ranges(upload: &Upload, total: u64) -> Result<()> {
@@ -374,12 +441,44 @@ fn result_entry(request: &Request<'_>, total: u64, checksum: &str, mime: Option<
     })
 }
 
-fn expected_base(args: &Value) -> Result<Option<&str>> {
-    match args.get("expected_base_sha256") {
-        Some(Value::Null) => Ok(None),
-        Some(_) => Ok(Some(storage::hash_arg(args, "expected_base_sha256")?)),
-        None => bail!("INVALID_ARGUMENT expected_base_sha256"),
+struct ExpectedBase<'a> {
+    digest: Option<&'a str>,
+    omitted: bool,
+}
+
+fn expected_base(args: &Value) -> Result<ExpectedBase<'_>> {
+    let field = args.get("expected_base_sha256");
+    let digest = match field {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(storage::hash_arg(args, "expected_base_sha256")?),
+    };
+    Ok(ExpectedBase {
+        digest,
+        omitted: field.is_none(),
+    })
+}
+
+fn artifact_effect(total: u64) -> IoEffect {
+    if total == 0 {
+        IoEffect::Activity
+    } else {
+        IoEffect::Progress
     }
+}
+
+fn commit_effect(
+    task: &Value,
+    request: &Request<'_>,
+    total: u64,
+    entry: &Value,
+) -> Result<IoEffect> {
+    Ok(
+        if storage::record(task, request.root, request.path)? == Some(entry) {
+            IoEffect::None
+        } else {
+            artifact_effect(total)
+        },
+    )
 }
 
 fn stage_existing(app: &App, request: &Request<'_>) -> Result<(Dir, String)> {
@@ -397,7 +496,10 @@ fn install_outbox(
     upload: Option<&Upload>,
     total: u64,
     checksum: &str,
+    effect: IoEffect,
+    guard: &impl Fn(IoEffect) -> Result<()>,
 ) -> Result<()> {
+    guard(effect)?;
     let root = paths::root_for(app, task, Root::Outbox, true)?.context(IO_ERROR)?;
     let (parent, name) = root
         .parent_for(request.path, false)?
@@ -418,13 +520,18 @@ fn install_outbox(
             "ARTIFACT_CONFLICT 产物路径已占用"
         );
         if storage::record(task, Root::Outbox, request.path)?.is_none() {
-            complete_ranges(upload.context("ARTIFACT_INCOMPLETE")?, total)?;
+            let upload = upload.context("ARTIFACT_INCOMPLETE")?;
+            complete_ranges(upload, total)?;
             let (stage, staged_name) = stage_existing(app, request)?;
             ensure!(
                 ownership::owns_file(tx, request.id, "staging", &staged_name, &stage, &file)?,
                 "{UNVERIFIED}"
             );
+            prove_legacy_initial(app, request, upload, &stage, &paths::file_proof(&file)?)?;
+            guard(effect)?;
             ownership::forget_file(tx, request.id, "staging", &staged_name)?;
+        } else {
+            guard(IoEffect::None)?;
         }
         return Ok(());
     }
@@ -432,7 +539,8 @@ fn install_outbox(
         storage::record(task, Root::Outbox, request.path)?.is_none(),
         "ARTIFACT_UNAVAILABLE 产物文件已不可用"
     );
-    complete_ranges(upload.context("ARTIFACT_INCOMPLETE 尚无已接收分块")?, total)?;
+    let upload = upload.context("ARTIFACT_INCOMPLETE 尚无已接收分块")?;
+    complete_ranges(upload, total)?;
     let (stage, staged_name) = stage_existing(app, request)?;
     let source = stage.path().join(&staged_name);
     let mut file =
@@ -441,6 +549,7 @@ fn install_outbox(
         ownership::owns_file(tx, request.id, "staging", &staged_name, &stage, &file)?,
         "STAGING_UNVERIFIED"
     );
+    prove_legacy_initial(app, request, upload, &stage, &paths::file_proof(&file)?)?;
     let meta = file.metadata().context(IO_ERROR)?;
     let sealed = meta.permissions().readonly();
     ensure!(!sealed || meta.len() == total, "ARTIFACT_CHECKSUM_MISMATCH");
@@ -450,6 +559,7 @@ fn install_outbox(
     );
     drop(file);
     if !sealed {
+        guard(effect)?;
         let file = paths::staging_file(&stage, &staged_name, false)?;
         if meta.len() != total {
             file.set_len(total).context(IO_ERROR)?;
@@ -457,6 +567,7 @@ fn install_outbox(
         paths::read_only(&file)?;
     }
     let (parent, name) = root.parent_for(request.path, true)?.context(IO_ERROR)?;
+    guard(effect)?;
     storage::move_once(&source, &parent.path().join(name)).map_err(|error| {
         if error.kind() == ErrorKind::AlreadyExists {
             anyhow::anyhow!("ARTIFACT_CONFLICT")
@@ -513,11 +624,12 @@ fn install_workspace(
     tx: &mut Tx<'_>,
     task: &Value,
     request: &Request<'_>,
-    upload: &Upload,
+    upload: Option<&Upload>,
     total: u64,
     checksum: &str,
-    base: Option<&str>,
+    base: ExpectedBase<'_>,
     mut entry: Value,
+    guard: &impl Fn(IoEffect) -> Result<()>,
 ) -> Result<Value> {
     let grant = request.grant.as_ref().context("WORKSPACE_OUT_OF_BOUNDS")?;
     let location = grant.dir.parent_for(request.path, false)?;
@@ -526,14 +638,21 @@ fn install_workspace(
         None => None,
     };
     let observed = before.as_ref().map(|file| file.checksum.as_str());
+    if upload.is_none() && base.omitted && observed.is_some() {
+        bail!("INVALID_ARGUMENT expected_base_sha256");
+    }
+    let upload = upload.context("ARTIFACT_INCOMPLETE 尚无已接收分块")?;
     if upload.sealed
         && let Some(entry) = storage::record(task, Root::Workspace, request.path)?
         && entry["file_id"] == request.file_id
         && entry["sha256"] == checksum
         && entry["total_bytes"].as_u64() == Some(total)
-        && entry["expected_base_sha256"].as_str() == base
-        && observed == Some(checksum)
+        && entry["expected_base_sha256"].as_str() == base.digest
+        && before
+            .as_ref()
+            .is_some_and(|actual| actual.length == total && actual.checksum == checksum)
     {
+        guard(IoEffect::None)?;
         return Ok(entry.clone());
     }
     ensure!(
@@ -554,7 +673,7 @@ fn install_workspace(
                 && receipt.granted_root == root_proof
                 && receipt.destination_parent == parent.proof()?
                 && receipt.stage == stage.proof()?
-                && receipt.expected_base.as_deref() == base
+                && receipt.expected_base.as_deref() == base.digest
                 && receipt.checksum == checksum
                 && receipt.total == total
                 && receipt.mime_type == mime_type
@@ -569,6 +688,8 @@ fn install_workspace(
                 actual.length == total && actual.checksum == checksum,
                 "{UNVERIFIED}"
             );
+            prove_legacy_initial(app, request, upload, &stage, &receipt.staged_file)?;
+            guard(commit_effect(task, request, total, &entry)?)?;
             ownership::remember_file_proof(
                 tx,
                 request.id,
@@ -585,7 +706,14 @@ fn install_workspace(
             "{UNVERIFIED}"
         );
     }
-    ensure!(observed == base, "WORKSPACE_BASE_MISMATCH 文件基线已变化");
+    ensure!(
+        !(base.omitted && observed.is_some()),
+        "INVALID_ARGUMENT expected_base_sha256"
+    );
+    ensure!(
+        observed == base.digest,
+        "WORKSPACE_BASE_MISMATCH 文件基线已变化"
+    );
     let mut source =
         paths::file_open(&stage, &staged_name, false, true)?.context("ARTIFACT_INCOMPLETE")?;
     ensure!(
@@ -593,9 +721,11 @@ fn install_workspace(
         "STAGING_UNVERIFIED"
     );
     let stage_proof = paths::file_proof(&source)?;
+    prove_legacy_initial(app, request, upload, &stage, &stage_proof)?;
     if let Some(prior) = &prior {
         ensure!(prior.data.staged_file == stage_proof, "{UNVERIFIED}");
     }
+    guard(commit_effect(task, request, total, &entry)?)?;
     let (parent, name) = match location {
         Some(place) => place,
         None => grant
@@ -624,7 +754,7 @@ fn install_workspace(
         published: paths::publication_proof(temporary.as_file())?,
         stage: stage.proof()?,
         staged_file: stage_proof,
-        expected_base: base.map(str::to_owned),
+        expected_base: base.digest.map(str::to_owned),
         checksum: checksum.to_owned(),
         total,
         mime_type,
@@ -652,6 +782,7 @@ fn install_workspace(
         snapshot(&parent, name)? == before,
         "WORKSPACE_BASE_MISMATCH 文件基线已变化"
     );
+    guard(commit_effect(task, request, total, &entry)?)?;
     if before.is_some() {
         temporary
             .persist(parent.path().join(name))
@@ -679,7 +810,13 @@ fn install_workspace(
     Ok(entry)
 }
 
-pub(super) fn commit(app: &App, tx: &mut Tx<'_>, task: &mut Value, args: &Value) -> Result<Value> {
+pub(super) fn commit(
+    app: &App,
+    tx: &mut Tx<'_>,
+    task: &mut Value,
+    args: &Value,
+    guard: &impl Fn(IoEffect) -> Result<()>,
+) -> Result<(Value, IoEffect)> {
     let request = Request::open(app, task, args)?;
     let checksum = storage::hash_arg(args, "file_sha256")?;
     let total = storage::number(args, "total_bytes")?;
@@ -689,7 +826,12 @@ pub(super) fn commit(app: &App, tx: &mut Tx<'_>, task: &mut Value, args: &Value)
     let mut entry = result_entry(&request, total, checksum, mime);
     match request.root {
         Root::Outbox => {
-            if let Some(existing) = storage::record(task, Root::Outbox, request.path)? {
+            let existing = storage::record(task, Root::Outbox, request.path)?;
+            ensure!(
+                upload.as_ref().is_none_or(|upload| !upload.sealed) || existing.is_some(),
+                "ARTIFACT_UNAVAILABLE 产物文件已不可用"
+            );
+            if let Some(existing) = existing {
                 ensure!(
                     existing["sha256"] == checksum
                         && existing["total_bytes"].as_u64() == Some(total),
@@ -697,38 +839,58 @@ pub(super) fn commit(app: &App, tx: &mut Tx<'_>, task: &mut Value, args: &Value)
                 );
                 entry = existing.clone();
             }
-            install_outbox(app, tx, task, &request, upload.as_ref(), total, checksum)?;
+            let effect = commit_effect(task, &request, total, &entry)?;
+            install_outbox(
+                app,
+                tx,
+                task,
+                &request,
+                upload.as_ref(),
+                total,
+                checksum,
+                effect,
+                guard,
+            )?;
         }
         Root::Workspace => {
             let base = expected_base(args)?;
-            entry["expected_base_sha256"] = json!(base);
+            entry["expected_base_sha256"] = json!(base.digest);
             entry = install_workspace(
                 app,
                 tx,
                 task,
                 &request,
-                upload
-                    .as_ref()
-                    .context("ARTIFACT_INCOMPLETE 尚无已接收分块")?,
+                upload.as_ref(),
                 total,
                 checksum,
                 base,
                 entry,
+                guard,
             )?;
         }
         Root::Inbox => bail!("WORKSPACE_OUT_OF_BOUNDS"),
+    }
+    let effect = commit_effect(task, &request, total, &entry)?;
+    if effect == IoEffect::None
+        && upload
+            .as_ref()
+            .is_some_and(|upload| upload.lease_generation.is_none())
+    {
+        return Ok((entry, effect));
     }
     let upload = upload.get_or_insert_with(|| Upload {
         root: request.root,
         rel_path: request.path.to_owned(),
         chunks: BTreeMap::new(),
         sealed: true,
+        lease_generation: Some(request.generation),
     });
     upload.sealed = true;
+    upload.lease_generation = Some(request.generation);
     tx.put(&request.key(), &serde_json::to_value(upload)?)?;
     storage::touch(tx, request.id)?;
     let root = request.root;
     let path = request.path.to_owned();
     storage::set_record(task, root, &path, entry.clone())?;
-    Ok(entry)
+    Ok((entry, effect))
 }

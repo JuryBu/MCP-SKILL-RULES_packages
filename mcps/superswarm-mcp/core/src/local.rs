@@ -1,3 +1,4 @@
+mod browse;
 mod collect;
 pub(crate) mod dashboard;
 mod manage;
@@ -15,6 +16,8 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+pub(crate) use manage::caps_error;
+
 const DEFAULT_BYTES: usize = 3_800;
 const MAX_BATCH: usize = 16;
 
@@ -24,6 +27,20 @@ pub fn tools() -> Value {
 
 pub fn pool_status(app: &App) -> Result<Value> {
     pool::status(app, true, true)
+}
+
+pub(crate) async fn call_with_budget(
+    app: &App,
+    name: &str,
+    args: &Value,
+    envelope: usize,
+) -> Result<Value> {
+    if name == "swarm_collect" {
+        ensure!(args.is_object(), "INVALID_ARGUMENT 参数必须是对象");
+        collect::collect_with_budget(app, args, envelope).await
+    } else {
+        call(app, name, args).await
+    }
 }
 
 pub async fn call(app: &App, name: &str, args: &Value) -> Result<Value> {

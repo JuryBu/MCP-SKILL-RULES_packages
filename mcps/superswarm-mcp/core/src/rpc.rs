@@ -4,6 +4,9 @@ use serde_json::{Value, json};
 use std::fs::OpenOptions;
 use std::io::Write;
 
+mod budget;
+pub(crate) use budget::{fits_local, local_envelope};
+
 pub fn scope(principal: &Value, requested: &str) -> bool {
     principal["scopes"]
         .as_array()
@@ -109,6 +112,14 @@ pub fn error_code(error: &anyhow::Error) -> String {
 }
 
 pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
+    if !remote && let Some(info) = local::caps_error(error) {
+        let message = info["message"].as_str().unwrap_or_default();
+        let code = info["code"].as_str().unwrap_or("INVALID_ARGUMENT");
+        let suggested = info["suggested_action"].as_str().unwrap_or_default();
+        let body = format!("**{message}**（{code}）\n\n{suggested}");
+        return json!({"isError":false,"content":[{"type":"text","text":body}],
+            "structuredContent":{"ok":false,"error":info}});
+    }
     let code = error_code(error);
     let (message, suggested, retryable) = description(&code);
     let detail = error.to_string();
@@ -145,7 +156,17 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
             | "suppress_notification"
             | "idempotency_key"
             | "principal_id"
+            | "principal_ids"
+            | "slots"
             | "slot_id"
+            | "soft_cap"
+            | "hard_cap"
+            | "cursor"
+            | "artifact_cursor"
+            | "status_filter"
+            | "iteration_group_id"
+            | "verify_checksums"
+            | "wait_seconds"
             | "summary"
             | "rel_path"
             | "file_id"
@@ -172,6 +193,15 @@ pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
             | "percent"
             | "max_dim"
     );
+    let suggested = match (code.as_str(), field) {
+        ("INVALID_ARGUMENT", "expected_base_sha256") => {
+            "仅新建文件时可省略 expected_base_sha256 或传 null。修改已有文件请先读回并核对原文，再传原文件的 64 位十六进制 SHA-256。"
+        }
+        ("INVALID_ARGUMENT", "subagent_count") if !remote => {
+            "Gemini task 可省略或建议 1～10 路，chat 仅支持 1；Dot 按账号的可用容量派单。"
+        }
+        _ => suggested,
+    };
     let detail = if known && code == "INVALID_ARGUMENT" {
         format!("{message}：{field}")
     } else {
@@ -186,6 +216,7 @@ async fn tool_result(
     mut value: Value,
     remote: bool,
     regenerable: bool,
+    envelope: usize,
 ) -> Result<Value> {
     let image = value
         .as_object_mut()
@@ -194,7 +225,7 @@ async fn tool_result(
         value = json!({"value":value})
     }
     let mut rendered = serde_json::to_string(&value)?;
-    if !remote && rendered.len() + serde_json::to_vec(&rendered)?.len() + 128 > 9600 {
+    if !remote && !budget::fits_rendered(&rendered, envelope) {
         let state = app.clone();
         value=tokio::task::spawn_blocking(move||->Result<Value>{
             let name=uid("reply_")+".json";
@@ -477,6 +508,7 @@ pub async fn process(app: &App, principal: Option<&Value>, bytes: &[u8]) -> Opti
             if !args.is_object() {
                 return Some(invalid());
             }
+            let envelope = if local_call { local_envelope(&id) } else { 0 };
             let answer = if let Some(user) = principal {
                 let remote_tools = tools();
                 let Some(tool) = remote_tools
@@ -520,7 +552,7 @@ pub async fn process(app: &App, principal: Option<&Value>, bytes: &[u8]) -> Opti
                     }
                 }
             } else {
-                local::call(app, name, &args).await
+                local::call_with_budget(app, name, &args, envelope).await
             };
             let regenerable = matches!(name, "swarm_collect" | "pool_status")
                 || (name == "pool_manage"
@@ -529,7 +561,7 @@ pub async fn process(app: &App, principal: Option<&Value>, bytes: &[u8]) -> Opti
                         Some("export_usage" | "list_accounts" | "list_runners")
                     ));
             match answer {
-                Ok(reply) => tool_result(app, reply, !local_call, regenerable)
+                Ok(reply) => tool_result(app, reply, !local_call, regenerable, envelope)
                     .await
                     .unwrap_or_else(|err| tool_error(&err, !local_call)),
                 Err(error) => tool_error(&error, !local_call),

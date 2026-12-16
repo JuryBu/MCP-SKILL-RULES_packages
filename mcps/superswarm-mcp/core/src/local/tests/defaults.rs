@@ -7,12 +7,16 @@ const GEMINI_SLOT: &str = "test-gemini-defaults";
 const GEMINI_RUNNER: &str = "test-defaults-runner";
 
 async fn ready_gemini_slot(app: &App) -> Result<()> {
+    ready_gemini_slot_with_cap(app, 1).await
+}
+
+async fn ready_gemini_slot_with_cap(app: &App, cap: u64) -> Result<()> {
     call(
         app,
         "pool_manage",
         &json!({
             "action": "add_account", "principal_id": GEMINI_SLOT, "provider": "gemini_web",
-            "queue": "test-web-queue", "scopes": ["work"],
+            "queue": "test-web-queue", "scopes": ["work"], "soft_cap": cap, "hard_cap": cap,
             "models": ["4_hydrogen", "4_neon", "4_carbon"],
         }),
     )
@@ -55,6 +59,14 @@ fn assert_gemini_runtime(
             "mode": expected_mode, "effort": null, "subagent_count": 1,
         })
     );
+    if expected_mode == "task" {
+        assert_eq!(
+            row["gemini_parallelism"],
+            json!({"kind": "auto", "max": 10})
+        );
+    } else {
+        assert!(row.get("gemini_parallelism").is_none());
+    }
     advance(app, id, "failed")
 }
 
@@ -161,5 +173,207 @@ async fn gemini_partial_private_defaults_fall_back_per_field() -> Result<()> {
         .await?;
         assert_gemini_runtime(&app, &receipt, expected_model, expected_mode)?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_parallelism_validates_the_effective_mode_and_alias_before_admission() -> Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let app = App::open(
+        directory.path(),
+        json!({
+            "logical_ingress_urls": ["https://gateway.example.com"],
+            "gemini_defaults": {"mode": "chat"},
+            "dot_defaults": {"model": MODEL, "effort": "persistent"},
+            "model_aliases": {
+                "dot": {"shared": MODEL},
+                "gemini_web": {"shared": "4_carbon", "web-review": "4_neon"}
+            },
+        }),
+    )?;
+    ready_gemini_slot(&app).await?;
+    dot(&app, "test-dot-defaults", 4, 4).await?;
+
+    for (mut args, expected_model, count) in [
+        (
+            json!({"provider": "gemini_web", "mode": "task"}),
+            "4_carbon",
+            2,
+        ),
+        (
+            json!({"provider": "auto", "model": "Carbon", "mode": "task"}),
+            "4_carbon",
+            10,
+        ),
+        (json!({"model": "web-review", "mode": "task"}), "4_neon", 1),
+        (json!({"model": "shared", "mode": "task"}), "4_carbon", 2),
+    ] {
+        args["prompt"] = json!(PROMPT);
+        args["subagent_count"] = json!(count);
+        let response = call(&app, "swarm_spawn", &args).await?;
+        let id = task_id(&response)?;
+        let row = stored(&app, id)?;
+        assert_eq!(row["provider"], "gemini_web");
+        assert_eq!(row["mode"], "task");
+        assert_eq!(row["model"], expected_model);
+        assert_eq!(
+            row["gemini_parallelism"],
+            json!({"kind": "hint", "max": count})
+        );
+        assert_eq!(row["subagent_count"], count);
+        assert_eq!(row["requested_runtime"]["subagent_count"], count);
+        assert!(row["verified_runtime"].is_null());
+        advance(&app, id, "failed")?;
+    }
+
+    let dot_response = call(
+        &app,
+        "swarm_spawn",
+        &json!({"model": "shared", "subagent_count": 2, "prompt": PROMPT}),
+    )
+    .await?;
+    let dot_row = stored(&app, task_id(&dot_response)?)?;
+    assert_eq!(dot_row["provider"], "dot");
+    assert_eq!(dot_row["subagent_count"], 2);
+    assert!(dot_row.get("gemini_parallelism").is_none());
+
+    let chat = call(
+        &app,
+        "swarm_spawn",
+        &json!({"provider": "gemini_web", "subagent_count": 1, "prompt": PROMPT}),
+    )
+    .await?;
+    assert_gemini_runtime(&app, &chat, "4_carbon", "chat")?;
+
+    let before = app.read(|tx| Ok(tx.scan("task:")?.len()))?;
+    let valid = json!({"model": "web-review", "mode": "task", "subagent_count": 2});
+    for (mut args, expected_code) in [
+        (
+            json!({"model": "web-review", "subagent_count": 2}),
+            "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER",
+        ),
+        (
+            json!({"model": "4_carbon", "subagent_count": 2}),
+            "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER",
+        ),
+        (
+            json!({"model": "shared", "mode": "chat", "subagent_count": 2}),
+            "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER",
+        ),
+        (
+            json!({"model": "web-review", "mode": "task", "subagent_count": 11}),
+            "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER",
+        ),
+        (
+            json!({"model": "4_carbon", "mode": "task", "subagent_count": 0}),
+            "INVALID_ARGUMENT",
+        ),
+        (
+            json!({"model": "4_carbon", "mode": "task", "subagent_count": -1}),
+            "INVALID_ARGUMENT",
+        ),
+        (
+            json!({"model": "4_carbon", "mode": "task", "subagent_count": 2.5}),
+            "INVALID_ARGUMENT",
+        ),
+        (
+            json!({"model": "4_carbon", "mode": "task", "subagent_count": "2"}),
+            "INVALID_ARGUMENT",
+        ),
+    ] {
+        args["prompt"] = json!(PROMPT);
+        let error = call(&app, "swarm_spawn", &args)
+            .await
+            .expect_err("非法建议数不可派出");
+        assert_eq!(
+            error.to_string().split_whitespace().next(),
+            Some(expected_code)
+        );
+        assert!(error.to_string().contains("subagent_count"));
+    }
+    code(
+        call(
+            &app,
+            "swarm_spawn",
+            &json!({
+                "prompt": PROMPT,
+                "workers": [valid, {"model": "web-review", "mode": "task", "subagent_count": 11}]
+            }),
+        )
+        .await,
+        "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER",
+    );
+    assert_eq!(app.read(|tx| Ok(tx.scan("task:")?.len()))?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_only_alias_uses_task_default_and_batch_workers_override_parent_count() -> Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let app = App::open(
+        directory.path(),
+        json!({
+            "logical_ingress_urls": ["https://gateway.example.com"],
+            "early_close_verified": true,
+            "model_aliases": {"gemini_web": {"web-review": "4_neon"}},
+        }),
+    )?;
+    ready_gemini_slot_with_cap(&app, 2).await?;
+    let batch = call(
+        &app,
+        "swarm_spawn",
+        &json!({
+            "provider": "auto", "model": "web-review", "prompt": PROMPT, "subagent_count": 7,
+            "workers": [{}, {"subagent_count": 3}]
+        }),
+    )
+    .await?;
+    for (index, count) in [7, 3].into_iter().enumerate() {
+        let row = stored(&app, task_id(&batch["tasks"][index])?)?;
+        assert_eq!(row["mode"], "task");
+        assert_eq!(row["model"], "4_neon");
+        assert_eq!(
+            row["gemini_parallelism"],
+            json!({"kind": "hint", "max": count})
+        );
+        assert_eq!(row["subagent_count"], count);
+        assert_eq!(row["requested_runtime"]["subagent_count"], count);
+        assert!(row["verified_runtime"].is_null());
+    }
+    let state = call(&app, "pool_status", &json!({})).await?;
+    assert_eq!(state["providers"]["gemini_web"]["held_units"], 2);
+    assert_eq!(state["providers"]["gemini_web"]["held_tasks"], 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_ten_suggested_uses_one_seat_through_replay_and_reopen() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = json!({"logical_ingress_urls": ["https://gateway.example.com"]});
+    let app = App::open(directory.path(), config.clone())?;
+    ready_gemini_slot_with_cap(&app, 1).await?;
+    let args = json!({
+        "provider": "gemini_web", "mode": "task", "subagent_count": 10, "prompt": PROMPT,
+        "idempotency_key": "gemini-single-seat-fixture"
+    });
+    let first = call(&app, "swarm_spawn", &args).await?;
+    assert_eq!(call(&app, "swarm_spawn", &args).await?, first);
+    drop(app);
+
+    let app = App::open(directory.path(), config)?;
+    assert_eq!(call(&app, "swarm_spawn", &args).await?, first);
+    let state = call(&app, "pool_status", &json!({})).await?;
+    assert_eq!(state["providers"]["gemini_web"]["held_units"], 1);
+    assert_eq!(state["providers"]["gemini_web"]["held_tasks"], 1);
+    assert_eq!(state["providers"]["gemini_web"]["hard_free"], 0);
+    let mut second = args;
+    second["idempotency_key"] = json!("gemini-second-seat-fixture");
+    code(call(&app, "swarm_spawn", &second).await, "NO_FREE_SLOTS");
+    assert_eq!(app.read(|tx| Ok(tx.scan("task:")?.len()))?, 1);
+    advance(&app, task_id(&first)?, "failed")?;
+    let state = call(&app, "pool_status", &json!({})).await?;
+    assert_eq!(state["providers"]["gemini_web"]["held_units"], 0);
     Ok(())
 }

@@ -541,12 +541,17 @@ fn lease_payload(
             .as_u64()
             .map(|minutes| format!("建议在领单后 {minutes} 分钟内收敛并交卷。"))
             .unwrap_or_default();
+        let parallelism = if operation.route == "new_chat" {
+            gemini_task_prompt(task)
+        } else {
+            String::new()
+        };
         let prompt = format!(
             "请先通过 SuperSwarm 调用 claim_task，传入 task_id={0} 和 claim_token_hint={hint}。\
              认领和续租通常省略 lease_seconds，沿用任务租期，不要自行缩短。\
              每阶段完成时及长阶段中定期调用 report_progress 或 heartbeat_task 续租，检查回包 pending_steers 中的补充消息。\
              核心结论及时写入 outbox，workspace_write_chunk 每块原始数据建议 <=8KB（8192 字节），按已写原始字节数累加偏移，\
-             写完用 workspace_commit_artifact 提交，完成后用同一租约调用 complete_task 交卷。{soft_deadline}\n\n{1}\n\n{2}",
+             写完用 workspace_commit_artifact 提交，完成后用同一租约调用 complete_task 交卷。{soft_deadline}{parallelism}\n\n{1}\n\n{2}",
             receipt.lease.task_id,
             task["instructions"].as_str().unwrap_or(""),
             text(task, "prompt")?
@@ -582,6 +587,25 @@ fn lease_payload(
         result["op_id"] = json!(operation.op_id);
     }
     Ok(result)
+}
+
+fn gemini_task_prompt(task: &Value) -> String {
+    use crate::lifecycle::{GEMINI_MAX_SUBAGENTS, GeminiParallelism};
+
+    let Some(policy) = GeminiParallelism::from_record(task) else {
+        return String::new();
+    };
+    let hint = policy
+        .suggested()
+        .map(|max| format!("本任务建议按需使用，不超过 {max} 路。"))
+        .unwrap_or_default();
+    format!(
+        "\n\n仅在本次 Gemini task 主对话中，平台支持且原任务允许时，按需并行使用平台自带的云端子代理，最多 {GEMINI_MAX_SUBAGENTS} 路，仅一层。{hint}\
+         原任务有更严限制就遵守，不支持时如实说明，不另开对话、不另派 SuperSwarm 任务，不向子代理传递认领提示、租约令牌或账号凭据。\
+         由主对话统一认领、持租、续租、处理补充、核验并交卷，子代理不另领单。\
+         上传期间定期心跳，提交产物后、调用 complete_task 前再用 heartbeat_task 读取并处理 pending_steers；无文件时也在交卷前检查。\
+         实际子代理数可核实时才填 verified_runtime.subagent_count，不明填 unknown 或省略，不把建议数当实绩。"
+    )
 }
 
 pub(crate) fn page_open(tx: &Tx<'_>, task: &Value) -> Result<bool> {

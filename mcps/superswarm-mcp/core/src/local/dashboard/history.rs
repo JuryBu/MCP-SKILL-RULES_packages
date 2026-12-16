@@ -300,6 +300,12 @@ fn row(
         Value::Null
     };
     let requested = &record["requested_runtime"];
+    let parallelism = crate::lifecycle::GeminiParallelism::from_record(&record);
+    let requested_count = match parallelism {
+        Some(policy) => policy.suggested(),
+        None => requested["subagent_count"].as_u64(),
+    };
+    let verified_count = verified_value(&record, "subagent_count").as_u64();
     let mut row = json!({
         "id": &sha(task_id)[..10],
         "account": record["slot_id"].as_str().and_then(|slot| aliases.get(slot)),
@@ -308,7 +314,7 @@ fn row(
         "created_at": record["created_at"].as_u64(),
         "claimed_at": record["claimed_at"].as_u64(),
         "cooldown_until": record["cooldown_until"].as_u64(),
-        "requested_count": requested["subagent_count"].as_u64(),
+        "requested_count": requested_count,
         "requested_mode": requested["mode"].as_str().filter(|mode| matches!(*mode, "task" | "chat")),
         "completed_at": record["completed_at"].as_u64(),
         "duration_ms": record["wall_duration_ms"].as_u64(),
@@ -321,7 +327,7 @@ fn row(
         "effort": safe_effort(verified_value(&record, "effort")),
         "requested_model": safe_model(provider, &requested["model"], catalog),
         "requested_effort": safe_effort(&requested["effort"]),
-        "subagent_count": verified_value(&record, "subagent_count").as_u64(),
+        "subagent_count": verified_count,
         "artifacts": record["artifact_count"].as_u64(),
         "reported_partial": task["partial_artifacts"].as_array().map_or(0, Vec::len),
         "estimated_tokens": record["estimated_cloud_tokens"]["value"].as_u64(),
@@ -332,6 +338,10 @@ fn row(
         "quota": safe_quota(&record["provider_quota_observation"]),
         "reason": reason(status, &task),
     });
+    if let Some(policy) = parallelism {
+        row["gemini_parallelism"] = policy.as_json();
+        row["subagent_limit_exceeded"] = json!(policy.limit_exceeded(verified_count));
+    }
     let verification = visible_verification(&record, &row);
     if let Some(object) = row.as_object_mut() {
         object.extend(verification);
@@ -425,3 +435,59 @@ mod tests;
 
 #[cfg(test)]
 mod observed_tests;
+
+#[cfg(test)]
+#[test]
+fn gemini_history_does_not_turn_the_auto_placeholder_or_hint_into_usage() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    for (id, policy, requested, actual, suggested, exceeded) in [
+        (
+            "auto_history",
+            json!({"kind": "auto", "max": 10}),
+            1,
+            None,
+            None,
+            None,
+        ),
+        (
+            "hint_history",
+            json!({"kind": "hint", "max": 8}),
+            8,
+            Some(3),
+            Some(8),
+            Some(false),
+        ),
+    ] {
+        let mut task = json!({
+            "id": id, "provider": "gemini_web", "revision": 1, "internal_phase": "completed",
+            "created_at": 1_000, "claimed_at": 2_000, "completed_at": 7_000,
+            "gemini_parallelism": policy,
+            "requested_runtime": {"model": "4_carbon", "mode": "task", "subagent_count": requested},
+        });
+        if let Some(actual) = actual {
+            task["verified_runtime"] = json!({"subagent_count": actual});
+            task["verification_source"] = json!("worker_report");
+        }
+        app.write(|tx| crate::notice::finish(tx, &task))?;
+        let key = format!("usage:{id}");
+        app.read(|tx| {
+            let usage = tx.require(&key)?;
+            let row = row(tx, &key, &Default::default(), &BTreeSet::new())?;
+            assert_eq!(usage["gemini_parallelism"], policy);
+            assert_eq!(row["gemini_parallelism"], policy);
+            assert_eq!(
+                usage["requested_runtime"]["subagent_count"].as_u64(),
+                suggested
+            );
+            assert_eq!(row["requested_count"].as_u64(), suggested);
+            assert_eq!(usage["verified_runtime"]["subagent_count"].as_u64(), actual);
+            assert_eq!(row["subagent_count"].as_u64(), actual);
+            assert_eq!(usage["subagent_limit_exceeded"].as_bool(), exceeded);
+            assert_eq!(row["subagent_limit_exceeded"].as_bool(), exceeded);
+            assert_eq!(usage["active_agent_seconds"].as_f64(), Some(5.0));
+            assert_eq!(row["active_seconds"].as_f64(), Some(5.0));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

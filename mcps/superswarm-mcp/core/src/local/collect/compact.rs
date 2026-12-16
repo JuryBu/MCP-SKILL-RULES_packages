@@ -1,11 +1,12 @@
 use super::{
-    DEFAULT_BYTES, Snapshot, excerpt, lease_remaining_sec, progress_percent, progress_summary,
-    size, task_error,
+    chars_prefix, gemini_parallelism, lease_remaining_sec, progress_percent, progress_summary,
+    selection::{Entry, Snapshot},
+    task_error,
 };
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-const COLUMNS: [&str; 12] = [
+const COLUMNS: [&str; 13] = [
     "task_id",
     "name",
     "provider",
@@ -18,24 +19,15 @@ const COLUMNS: [&str; 12] = [
     "lease_remaining_sec",
     "progress_preview",
     "error_code",
+    "slot_alias",
 ];
-const ENUM_COLUMNS: [usize; 4] = [2, 3, 4, 11];
+const ENUM_COLUMNS: [usize; 5] = [2, 3, 4, 11, 12];
 const NAME_COLUMN: usize = 1;
 const PREVIEW_COLUMN: usize = 10;
-const NAME_BYTES: usize = 48;
-const PREVIEW_BYTES: usize = 48;
-const MCP_WIRE_BYTES: usize = 4 * 1024;
-const RPC_ENVELOPE_BYTES: usize = 192;
-
-fn fits(output: &Value) -> bool {
-    let body = output.to_string();
-    let body_bytes = body.len();
-    body_bytes <= DEFAULT_BYTES
-        && body_bytes
-            .saturating_add(size(&Value::String(body)))
-            .saturating_add(RPC_ENVELOPE_BYTES)
-            < MCP_WIRE_BYTES
-}
+const MIN_NAME: usize = 8;
+const MAX_NAME: usize = 28;
+const MIN_PROGRESS: usize = 24;
+const MAX_PROGRESS: usize = 48;
 
 fn row(task: &Value, at: u64, dictionary: &mut Vec<String>) -> [Value; COLUMNS.len()] {
     let mut cells = [
@@ -46,11 +38,18 @@ fn row(task: &Value, at: u64, dictionary: &mut Vec<String>) -> [Value; COLUMNS.l
         task["internal_phase"].clone(),
         progress_percent(task),
         task["revision"].clone(),
-        json!(task["manifest"].as_array().map_or(0, Vec::len)),
+        json!(
+            task["manifest"]
+                .as_array()
+                .map(|files| files.len() as u64)
+                .or_else(|| task["artifact_count"].as_u64())
+                .unwrap_or(0)
+        ),
         json!(crate::lifecycle::idle_sec(task, at)),
         json!(lease_remaining_sec(task, at)),
         Value::Null,
         task_error(task)["code"].clone(),
+        task["slot_alias"].clone(),
     ];
     for column in ENUM_COLUMNS {
         if let Some(label) = cells[column].as_str() {
@@ -70,63 +69,110 @@ fn row(task: &Value, at: u64, dictionary: &mut Vec<String>) -> [Value; COLUMNS.l
 fn preview(value: Option<&str>, limit: usize) -> Value {
     json!(
         value
-            .map(|text| excerpt(text, limit, false))
             .filter(|text| !text.is_empty())
+            .map(|text| chars_prefix(text, limit))
     )
 }
 
-fn fill_previews(output: &mut Value, tasks: &[(Value, Value)], budget: usize) {
-    for (index, (task, _)) in tasks.iter().enumerate() {
-        output["rows"][index][NAME_COLUMN] = preview(task["name"].as_str(), budget.min(NAME_BYTES));
-        output["rows"][index][PREVIEW_COLUMN] =
-            preview(progress_summary(task), (budget / 2).min(PREVIEW_BYTES));
-    }
-}
-
-fn pack_previews(output: &mut Value, tasks: &[(Value, Value)]) {
-    let mut low = 0usize;
-    let mut high = NAME_BYTES.max(PREVIEW_BYTES * 2);
-    while low < high {
-        let middle = (low + high).div_ceil(2);
-        fill_previews(output, tasks, middle);
-        if fits(output) {
-            low = middle;
+fn set_previews(output: &mut Value, tasks: &[&Value], column: usize, limit: usize) {
+    for (index, task) in tasks.iter().enumerate() {
+        let value = if column == NAME_COLUMN {
+            task["name"].as_str()
         } else {
-            high = middle - 1;
-        }
+            progress_summary(task)
+        };
+        output["rows"][index][column] = preview(value, limit);
     }
-    fill_previews(output, tasks, low);
 }
 
-pub(super) fn render(
-    snapshot: &Snapshot,
-    group: Option<&str>,
-    offset: usize,
-    at: u64,
-) -> Result<Value> {
-    let total = snapshot.tasks.len();
-    for count in (0..=total).rev() {
-        if count == 0 && total > 0 {
-            break;
+fn grow_previews(
+    output: &mut Value,
+    tasks: &[&Value],
+    column: usize,
+    mut min: usize,
+    mut max: usize,
+    envelope: usize,
+) {
+    while min < max {
+        let middle = (min + max).div_ceil(2);
+        set_previews(output, tasks, column, middle);
+        if crate::rpc::fits_local(output, envelope) {
+            min = middle;
+        } else {
+            max = middle - 1;
         }
-        let tasks = &snapshot.tasks[..count];
+    }
+    set_previews(output, tasks, column, min);
+}
+
+pub(super) fn render(snapshot: &Snapshot, at: u64, envelope: usize) -> Result<(Value, usize)> {
+    pack(
+        snapshot.entries.len(),
+        at,
+        envelope,
+        |consumed| {
+            snapshot.entries[..consumed]
+                .iter()
+                .filter_map(Entry::hit)
+                .map(|hit| &hit.task)
+                .collect()
+        },
+        |output, consumed| {
+            if let Some(group) = &snapshot.group {
+                output["iteration_group_id"] = json!(group);
+                output["best_artifact_id"] = snapshot.best["best_artifact_id"].clone();
+            }
+            snapshot.page_metadata(output, consumed);
+        },
+    )
+}
+
+pub(super) fn pack<'task>(
+    total: usize,
+    at: u64,
+    envelope: usize,
+    tasks_for_prefix: impl Fn(usize) -> Vec<&'task Value>,
+    page_metadata: impl Fn(&mut Value, usize),
+) -> Result<(Value, usize)> {
+    for consumed in (usize::from(total > 0)..=total).rev() {
+        let tasks = tasks_for_prefix(consumed);
         let mut dictionary = Vec::new();
         let rows = tasks
             .iter()
-            .map(|(task, _)| row(task, at, &mut dictionary))
+            .map(|task| row(task, at, &mut dictionary))
             .collect::<Vec<_>>();
         let mut output = json!({
             "ok": true, "columns": COLUMNS, "rows": rows,
             "enum_columns": ENUM_COLUMNS, "dictionary": dictionary,
-            "next_cursor": (snapshot.more || count < total).then_some(offset + count),
         });
-        if let Some(group) = group {
-            output["iteration_group_id"] = json!(group);
-            output["best_artifact_id"] = snapshot.best["best_artifact_id"].clone();
+        let parallelism = tasks
+            .iter()
+            .map(|task| gemini_parallelism(task))
+            .collect::<Vec<_>>();
+        if parallelism.iter().any(Option::is_some) {
+            output["gemini_parallelism"] = json!(parallelism);
         }
-        if fits(&output) {
-            pack_previews(&mut output, tasks);
-            return Ok(output);
+        page_metadata(&mut output, consumed);
+        set_previews(&mut output, &tasks, NAME_COLUMN, MIN_NAME);
+        set_previews(&mut output, &tasks, PREVIEW_COLUMN, MIN_PROGRESS);
+        if crate::rpc::fits_local(&output, envelope) {
+            grow_previews(
+                &mut output,
+                &tasks,
+                NAME_COLUMN,
+                MIN_NAME,
+                MAX_NAME,
+                envelope,
+            );
+            grow_previews(
+                &mut output,
+                &tasks,
+                PREVIEW_COLUMN,
+                MIN_PROGRESS,
+                MAX_PROGRESS,
+                envelope,
+            );
+            return Ok((output, consumed));
         }
     }
     bail!("COLLECT_RECORD_TOO_LARGE 单项结果超出安全响应预算")

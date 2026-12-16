@@ -5,8 +5,9 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
+mod browse;
 mod files;
 
 const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("records_v1");
@@ -28,6 +29,7 @@ fn off_runtime<T>(work: impl FnOnce() -> T) -> T {
 pub struct App {
     database: Arc<Database>,
     files: Arc<files::Lane>,
+    browse_upgrade: Arc<Mutex<browse::Upgrade>>,
     root: Arc<PathBuf>,
     pub config: Arc<Value>,
     pub key: Arc<[u8; 32]>,
@@ -85,6 +87,7 @@ impl App {
         let app = Self {
             database: Arc::new(database),
             files: Arc::default(),
+            browse_upgrade: Arc::default(),
             root: Arc::new(root),
             key: Arc::new(key),
             config: Arc::new(config),
@@ -107,21 +110,27 @@ impl App {
 
     pub fn write<T>(&self, op: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
         off_runtime(|| {
-            let writer = self.database.begin_write()?;
-            let mut transaction = Tx {
-                scope: Scope::Writer(&writer),
-                blocked: self.files.blocked()?,
-                staged: None,
-                changed: false,
-            };
-            let result = op(&mut transaction)?;
-            if transaction.changed {
-                writer.commit()?;
-            } else {
-                writer.abort()?;
-            }
+            let result = self.write_transaction(op)?;
+            self.advance_browse_upgrade();
             Ok(result)
         })
+    }
+
+    fn write_transaction<T>(&self, op: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
+        let writer = self.database.begin_write()?;
+        let mut transaction = Tx {
+            scope: Scope::Writer(&writer),
+            blocked: self.files.blocked()?,
+            staged: None,
+            changed: false,
+        };
+        let result = op(&mut transaction)?;
+        if transaction.changed {
+            writer.commit()?;
+        } else {
+            writer.abort()?;
+        }
+        Ok(result)
     }
 
     pub fn read<T>(&self, op: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
@@ -302,6 +311,10 @@ impl Tx<'_> {
             _ => bail!("INVALID_TASK_PHASE"),
         };
         task["status"] = json!(status);
+        if previous.is_none() {
+            self.ensure_browse_task_alias(&task)?;
+        }
+        self.save_browse_keys(id, cursor, previous.is_none(), was_active, active(&task))?;
         if queue_changed {
             self.put(&queue_key(&task)?, &json!(id))?;
         }

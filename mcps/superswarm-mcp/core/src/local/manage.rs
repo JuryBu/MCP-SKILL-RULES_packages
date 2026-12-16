@@ -6,6 +6,12 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod caps;
+
+pub(crate) fn caps_error(error: &anyhow::Error) -> Option<serde_json::Value> {
+    caps::error_value(error)
+}
+
 pub(super) async fn manage(app: &App, args: &Value) -> Result<Value> {
     match text(args, "action")? {
         "list_accounts" => {
@@ -14,7 +20,7 @@ pub(super) async fn manage(app: &App, args: &Value) -> Result<Value> {
         "add_account" => add_account(app, args),
         "set_account_state" => account_state(app, args),
         "set_account_scopes" => account_scopes(app, args),
-        "set_slot_caps" => slot_caps(app, args),
+        "set_slot_caps" => caps::set_slot_caps(app, args),
         "issue_oauth_otp" => {
             let id = principal(args)?;
             app.write(|tx| {
@@ -131,38 +137,6 @@ fn models(args: &Value, provider: &str) -> Result<Option<Vec<String>>> {
     Ok(Some(allowed.into_iter().collect()))
 }
 
-fn caps(
-    config: &Value,
-    args: &Value,
-    provider: &str,
-    previous: Option<&Value>,
-) -> Result<(u64, u64)> {
-    let (soft, hard) = pool::cap_defaults(provider);
-    let hard_limit = if provider == "dot" {
-        64
-    } else {
-        pool::gemini_cap_limit(config)
-    };
-    let hard = previous
-        .and_then(|account| account["hard_cap"].as_u64())
-        .unwrap_or(hard);
-    let hard = if args["hard_cap"].is_null() {
-        hard
-    } else {
-        uint(args, "hard_cap", hard, 0, hard_limit)?
-    };
-    let soft = previous
-        .and_then(|account| account["soft_cap"].as_u64())
-        .unwrap_or(soft)
-        .min(hard);
-    let soft = if args["soft_cap"].is_null() {
-        soft
-    } else {
-        uint(args, "soft_cap", soft, 0, hard.min(hard_limit))?
-    };
-    Ok((soft, hard))
-}
-
 fn add_account(app: &App, args: &Value) -> Result<Value> {
     let id = principal(args)?;
     let provider = text(args, "provider")?;
@@ -172,7 +146,7 @@ fn add_account(app: &App, args: &Value) -> Result<Value> {
     );
     let queue = required_id(args, "queue")?;
     let scopes = scopes(args)?;
-    let (soft, hard) = caps(&app.config, args, provider, None)?;
+    let (soft, hard) = caps::initial_caps(&app.config, args, provider)?;
     let models = models(args, provider)?;
     let enabled = flag(args, "enabled", true)?;
     let static_token = optional_text(args, "static_token", 512)?;
@@ -195,6 +169,7 @@ fn add_account(app: &App, args: &Value) -> Result<Value> {
             "enabled": enabled, "scopes": scopes, "soft_cap": soft, "hard_cap": hard, "cooldown_until": 0 });
         if let Some(models) = models { record["models"] = json!(models); }
         tx.put(&key, &record)?;
+        tx.ensure_slot_alias(provider, id)?;
         if let Some(models) = record["models"].as_array_mut() {
             let count = models.len();
             models.truncate(12);
@@ -278,27 +253,6 @@ fn account_state(app: &App, args: &Value) -> Result<Value> {
         }
         tx.put(&format!("acct:{id}"), &account)?;
         Ok(json!({ "ok": true, "principal_id": id, "enabled": account["enabled"], "cooldown_until": account["cooldown_until"] }))
-    })
-}
-
-fn slot_caps(app: &App, args: &Value) -> Result<Value> {
-    let id = principal(args)?;
-    ensure!(
-        !args["soft_cap"].is_null() || !args["hard_cap"].is_null(),
-        "INVALID_ARGUMENT 须提供至少一个容量值"
-    );
-    app.write(|tx| {
-        let mut account = account(tx, id)?;
-        let (soft, hard) = caps(
-            &app.config,
-            args,
-            text(&account, "provider")?,
-            Some(&account),
-        )?;
-        account["soft_cap"] = json!(soft);
-        account["hard_cap"] = json!(hard);
-        tx.put(&format!("acct:{id}"), &account)?;
-        Ok(json!({ "ok": true, "principal_id": id, "soft_cap": soft, "hard_cap": hard }))
     })
 }
 

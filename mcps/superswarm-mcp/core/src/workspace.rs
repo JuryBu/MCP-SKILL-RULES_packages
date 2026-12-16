@@ -20,11 +20,27 @@ pub(crate) use paths::outbox_location;
 pub use storage::sweep;
 pub use transfer::{finish, ingest, verify_artifacts};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IoEffect {
+    None,
+    Activity,
+    Progress,
+}
+
 pub fn read_call(app: &App, task: &Value, name: &str, args: &Value) -> Result<Value> {
+    read_with_effect(app, task, name, args).map(|(answer, _)| answer)
+}
+
+pub(crate) fn read_with_effect(
+    app: &App,
+    task: &Value,
+    name: &str,
+    args: &Value,
+) -> Result<(Value, IoEffect)> {
     match name {
-        "workspace_list" => read::list(app, task, args),
+        "workspace_list" => Ok((read::list(app, task, args)?, IoEffect::None)),
         "workspace_read_chunk" => read::chunk(app, task, args),
-        "workspace_read_image" => read::image(app, task, args),
+        "workspace_read_image" => Ok((read::image(app, task, args)?, IoEffect::Activity)),
         _ => bail!("UNKNOWN_TOOL"),
     }
 }
@@ -37,8 +53,24 @@ pub fn call(
     args: &Value,
 ) -> Result<Value> {
     match name {
-        "workspace_write_chunk" => upload::write(app, tx, task, args),
-        "workspace_commit_artifact" => upload::commit(app, tx, task, args),
+        "workspace_write_chunk" | "workspace_commit_artifact" => {
+            write_with_effect(app, tx, task, name, args, &|_| Ok(())).map(|(answer, _)| answer)
+        }
         _ => read_call(app, task, name, args),
+    }
+}
+
+pub(crate) fn write_with_effect(
+    app: &App,
+    tx: &mut Tx<'_>,
+    task: &mut Value,
+    name: &str,
+    args: &Value,
+    guard: &impl Fn(IoEffect) -> Result<()>,
+) -> Result<(Value, IoEffect)> {
+    match name {
+        "workspace_write_chunk" => upload::write(app, tx, task, args, guard),
+        "workspace_commit_artifact" => upload::commit(app, tx, task, args, guard),
+        _ => bail!("UNKNOWN_TOOL"),
     }
 }

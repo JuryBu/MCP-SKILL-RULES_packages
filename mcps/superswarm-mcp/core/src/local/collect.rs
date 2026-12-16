@@ -1,8 +1,8 @@
 use super::{
     DEFAULT_BYTES, MAX_BATCH, excerpt, flag, optional_id, optional_text, required_id, size, task,
-    task_ids, uint,
+    uint,
 };
-use crate::lifecycle::{compare_runtime, verified_value, visible_verification};
+use crate::lifecycle::{GeminiParallelism, compare_runtime, verified_value, visible_verification};
 use crate::{App, Tx, active, now, phase, sha};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Map, Value, json};
@@ -14,6 +14,8 @@ use std::{
 use tokio::time::{Instant, sleep};
 
 mod compact;
+mod detail;
+mod selection;
 #[cfg(test)]
 mod tests;
 
@@ -119,7 +121,8 @@ fn runtime_comparison(task: &Value, verified: &Value) -> (Option<bool>, Map<Stri
     let comparison = json!({
         "requested_runtime": task["requested_runtime"], "verified_runtime": verified,
         "model": task["model"], "mode": task["mode"], "effort": task["effort"],
-        "subagent_count": task["subagent_count"],
+        "subagent_count": task["subagent_count"], "provider": task["provider"],
+        "gemini_parallelism": task["gemini_parallelism"],
     });
     let (mismatch, fields) = compare_runtime(&comparison);
     let mut metadata = visible_verification(task, verified);
@@ -309,101 +312,44 @@ pub(super) fn export_usage(app: &App, args: &Value) -> Result<Value> {
     })
 }
 
-struct Selection<'arg> {
-    ids: Vec<&'arg str>,
-    group: Option<&'arg str>,
-    offset: usize,
+use selection::{Selection, best_key, indexed_rounds};
+
+pub(super) fn browse_page(
+    tasks: Vec<(u64, Value)>,
+    filter: &str,
+    prefix: &str,
     limit: usize,
-}
-
-struct Snapshot {
-    tasks: Vec<(Value, Value)>,
-    best: Value,
-    more: bool,
-}
-
-fn best_key(group: &str) -> String {
-    format!("iteration_best:{group}")
-}
-
-fn indexed_rounds(tx: &Tx<'_>, group: &str) -> Result<Vec<(u64, u64, String)>> {
-    let prefix = format!("iteration:{group}:");
-    let mut cursor = prefix.clone();
-    let mut rows = Vec::new();
-    loop {
-        let page = tx.page(&prefix, &cursor, 32)?;
-        if page.is_empty() {
-            break;
-        }
-        for (key, _) in page {
-            let id = &key[prefix.len()..];
-            if let Some(task) = tx.get(&format!("task:{id}"))? {
-                if let Some(round) = task["iteration"]["round_index"].as_u64() {
-                    rows.push((
-                        round,
-                        task["created_at"].as_u64().unwrap_or_default(),
-                        id.to_owned(),
-                    ));
-                }
-            }
-            cursor = key;
-        }
-    }
-    rows.sort_unstable();
-    Ok(rows)
-}
-
-impl Selection<'_> {
-    fn snapshot(&self, app: &App, with_usage: bool) -> Result<Snapshot> {
-        app.read(|tx| {
-            let mut best = Value::Null;
-            let selected = if let Some(group) = self.group {
-                let rows = indexed_rounds(tx, group)?;
-                ensure!(!rows.is_empty(), "ITERATION_GROUP_NOT_FOUND 迭代组没有记录");
-                best = tx.get(&best_key(group))?.unwrap_or(Value::Null);
-                rows.into_iter()
-                    .skip(self.offset)
-                    .take(self.limit + 1)
-                    .map(|(_, _, id)| id)
-                    .collect::<Vec<_>>()
-            } else {
-                self.ids
-                    .iter()
-                    .skip(self.offset)
-                    .take(self.limit + 1)
-                    .map(|id| (*id).to_owned())
-                    .collect()
-            };
-            let more = selected.len() > self.limit;
-            let mut records = Vec::with_capacity(self.limit.min(selected.len()));
-            for id in selected.into_iter().take(self.limit) {
-                let task = task(tx, &id)?;
-                let usage = if with_usage {
-                    tx.get(&format!("usage:{id}"))?.unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                };
-                records.push((task, usage));
-            }
-            Ok(Snapshot {
-                tasks: records,
-                best,
-                more,
-            })
-        })
-    }
+    envelope: usize,
+) -> Result<Value> {
+    let (page, _) = compact::pack(
+        tasks.len().min(limit),
+        now(),
+        envelope,
+        |consumed| tasks[..consumed].iter().map(|(_, task)| task).collect(),
+        |page, consumed| {
+            page["status_filter"] = json!(filter);
+            page["next_cursor"] = json!(
+                consumed
+                    .checked_sub(1)
+                    .filter(|_| consumed < tasks.len())
+                    .map(|index| format!("{prefix}{:020}", tasks[index].0))
+            );
+        },
+    )?;
+    Ok(page)
 }
 
 pub(super) async fn collect(app: &App, args: &Value) -> Result<Value> {
-    let group = optional_id(args, "iteration_group_id")?;
-    let ids = if args["task_ids"].is_null() {
-        Vec::new()
-    } else {
-        task_ids(args, "task_ids")?
-    };
+    collect_with_budget(app, args, crate::rpc::local_envelope(&json!(1))).await
+}
+
+pub(super) async fn collect_with_budget(app: &App, args: &Value, envelope: usize) -> Result<Value> {
+    if args["task_ids"].is_null() && args["iteration_group_id"].is_null() {
+        return super::browse::list(app, args, envelope).await;
+    }
     ensure!(
-        group.is_some() != !ids.is_empty(),
-        "INVALID_ARGUMENT 须选择任务列表或一个迭代组"
+        args.get("status_filter").is_none(),
+        "INVALID_ARGUMENT status_filter 不能与 task_ids 或 iteration_group_id 同用"
     );
     let view = optional_text(args, "view", 12)?.unwrap_or("summary");
     ensure!(
@@ -415,12 +361,7 @@ pub(super) async fn collect(app: &App, args: &Value) -> Result<Value> {
     } else {
         8
     };
-    let selection = Selection {
-        ids,
-        group,
-        offset: uint(args, "cursor", 0, 0, 1_000_000)? as usize,
-        limit: uint(args, "limit", default_limit, 1, MAX_BATCH as u64)? as usize,
-    };
+    let selection = Selection::parse(args, default_limit)?;
     let checks = flag(args, "verify_checksums", view != "compact")?;
     let artifact_offset = uint(args, "artifact_cursor", 0, 0, 1_000_000)? as usize;
     let wait = uint(args, "wait_seconds", 0, 0, 30)?;
@@ -428,9 +369,8 @@ pub(super) async fn collect(app: &App, args: &Value) -> Result<Value> {
     let snapshot = loop {
         let snapshot = selection.snapshot(app, view != "compact")?;
         let pending = snapshot
-            .tasks
-            .iter()
-            .any(|(task, _)| active(task) && phase(task) != "unknown_needs_reconcile");
+            .hits()
+            .any(|hit| active(&hit.task) && phase(&hit.task) != "unknown_needs_reconcile");
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !pending || remaining.is_zero() {
             break snapshot;
@@ -439,143 +379,54 @@ pub(super) async fn collect(app: &App, args: &Value) -> Result<Value> {
     };
     let app = app.clone();
     let view = view.to_owned();
-    let group = group.map(str::to_owned);
-    let offset = selection.offset;
     tokio::task::spawn_blocking(move || {
-        render(
+        let at = now();
+        if view == "compact" {
+            let (page, consumed) = compact::render(&snapshot, at, envelope)?;
+            if checks {
+                for hit in snapshot.entries[..consumed]
+                    .iter()
+                    .filter_map(selection::Entry::hit)
+                {
+                    verify_manifest(&app, &hit.task)?;
+                }
+            }
+            return Ok(page);
+        }
+        detail::render(
             &app,
-            snapshot,
+            &snapshot,
             &view,
             checks,
             artifact_offset,
-            group,
-            offset,
+            at,
+            envelope,
         )
     })
     .await
     .map_err(|_| anyhow::anyhow!("COLLECT_FAILED 本地结果读取中断"))?
 }
 
-fn fits_response(output: &Value, item: &Value, view: &str) -> bool {
-    let combined = size(output).saturating_add(size(item)).saturating_add(2);
-    if combined <= DEFAULT_BYTES.saturating_sub(48) {
-        return true;
+pub(super) fn verify_manifest(app: &App, task: &Value) -> Result<()> {
+    if task["manifest"]
+        .as_array()
+        .is_some_and(|files| !files.is_empty())
+    {
+        crate::workspace::verify_artifacts(app, task)?;
     }
-    if view != "full" || combined > 4_600 {
-        return false;
-    }
-    let escaped = size(&Value::String(output.to_string()))
-        .saturating_add(size(&Value::String(item.to_string())));
-    combined.saturating_add(escaped) + 256 <= 9_600
+    Ok(())
 }
 
-fn trim_previews(output: &Value, item: &mut Value, view: &str) {
-    for limit in [160, 64, 16, 0] {
-        if fits_response(output, item, view) {
-            return;
-        }
-        for pointer in [
-            "/progress",
-            "/iteration/stop_condition",
-            "/iteration/mark_as_best_criteria",
-            "/result",
-        ] {
-            if pointer == "/result" && item["result_ref"].is_null() {
-                continue;
-            }
-            if let Some(Value::String(value)) = item.pointer_mut(pointer) {
-                *value = excerpt(value, limit, view == "tail" && pointer == "/result").to_owned();
-            }
-        }
-    }
+fn chars_prefix(value: &str, limit: usize) -> &str {
+    let end = value
+        .char_indices()
+        .nth(limit)
+        .map_or(value.len(), |(index, _)| index);
+    &value[..end]
 }
 
-fn render(
-    app: &App,
-    snapshot: Snapshot,
-    view: &str,
-    checks: bool,
-    artifact_offset: usize,
-    group: Option<String>,
-    offset: usize,
-) -> Result<Value> {
-    let at = now();
-    if view == "compact" {
-        let page = compact::render(&snapshot, group.as_deref(), offset, at)?;
-        if checks {
-            let count = page["rows"].as_array().map_or(0, Vec::len);
-            for (task, _) in snapshot.tasks.iter().take(count) {
-                if task["manifest"]
-                    .as_array()
-                    .is_some_and(|files| !files.is_empty())
-                {
-                    crate::workspace::verify_artifacts(app, task)?;
-                }
-            }
-        }
-        return Ok(page);
-    }
-    let mut output = json!({ "ok": true, "tasks": [], "next_cursor": null });
-    if let Some(group) = group {
-        output["iteration_group_id"] = json!(group);
-        output["best_artifact_id"] = snapshot.best["best_artifact_id"].clone();
-        output["best"] = snapshot.best;
-    }
-    let mut count = 0;
-    let total = snapshot.tasks.len();
-    for (task, usage) in snapshot.tasks {
-        let mut item = task_view(app, &task, &usage, view, checks, artifact_offset, at)?;
-        if !task["notify_caller"].is_null() {
-            let id = crate::text(&task, "id")?;
-            if let Some(status) = app.read(|tx| crate::notice::status(tx, id))? {
-                item["notification"] = json!({"state":status["state"],"last_failure":status["last_failure"],
-                    "dedupe_key":status["dedupe_key"],"receipt":status["receipt"]});
-            }
-        }
-        if task["archived"] == true || task["archive_pending"] == true {
-            item["artifact_directory"] = json!(crate::workspace::outbox_location(app, &task)?);
-        }
-        if count == 0 && !fits_response(&output, &item, view) {
-            if let Some(full) = result_bytes(&task)? {
-                item["result_ref"] = cache_result(app, &task, full.as_bytes())?;
-                item["result"] = json!(excerpt(&full, 180, view == "tail"));
-            }
-            while !fits_response(&output, &item, view)
-                && item["manifest"]
-                    .as_array()
-                    .is_some_and(|manifest| manifest.len() > 1)
-            {
-                let Some(removed) = item["manifest"].as_array_mut().and_then(Vec::pop) else {
-                    break;
-                };
-                drop(removed);
-                let emitted = item["manifest"].as_array().map_or(0, Vec::len);
-                item["next_artifact_cursor"] = json!(artifact_offset + emitted);
-            }
-            trim_previews(&output, &mut item, view);
-            if !fits_response(&output, &item, view) && item["reported_partial_artifacts"].is_array()
-            {
-                let partial = item["reported_partial_artifacts"].take();
-                item["reported_partial_artifacts_ref"] =
-                    cache_result(app, &task, &serde_json::to_vec(&partial)?)?;
-            }
-        }
-        if !fits_response(&output, &item, view) {
-            ensure!(
-                count > 0,
-                "COLLECT_RECORD_TOO_LARGE 单项结果超出安全响应预算"
-            );
-            break;
-        }
-        if let Some(items) = output["tasks"].as_array_mut() {
-            items.push(item);
-        }
-        count += 1;
-    }
-    if snapshot.more || count < total {
-        output["next_cursor"] = json!(offset + count);
-    }
-    Ok(output)
+fn gemini_parallelism(task: &Value) -> Option<Value> {
+    GeminiParallelism::from_record(task).map(GeminiParallelism::as_json)
 }
 
 fn result_bytes(task: &Value) -> Result<Option<String>> {
@@ -612,125 +463,67 @@ fn lease_remaining_sec(task: &Value, at: u64) -> Option<u64> {
         .map(|deadline| deadline.saturating_sub(at) / 1_000)
 }
 
-fn task_view(
-    app: &App,
-    task: &Value,
-    usage: &Value,
-    view: &str,
-    checks: bool,
-    artifact_offset: usize,
-    at: u64,
-) -> Result<Value> {
-    let manifest = task["manifest"].as_array();
-    if checks && manifest.is_some_and(|manifest| !manifest.is_empty()) {
-        crate::workspace::verify_artifacts(app, task)?;
-    }
-    let count = manifest.map_or(0, Vec::len);
-    let artifacts = manifest.into_iter().flatten().skip(artifact_offset).take(4).map(|item| {
-        json!({ "artifact_id": item["artifact_id"], "rel_path": item["rel_path"], "sha256": item["sha256"],
-            "total_bytes": item["total_bytes"], "target_root": item["target_root"], "mime_type": item["mime_type"],
-            "checksum_verified": if checks { json!(true) } else { Value::Null } })
-    }).collect::<Vec<_>>();
-    let next_artifact = artifact_offset.saturating_add(artifacts.len());
-    let progress = progress_summary(task).map(|summary| excerpt(summary, 320, false));
-    let iteration = &task["iteration"];
-    let requested = runtime(&task["requested_runtime"]);
-    let verified = verified_runtime(task);
-    let (mismatch, verification) = runtime_comparison(task, &verified);
-    let mut item = json!({
-        "task_id": task["id"], "provider": task["provider"], "status": task["status"],
-        "internal_phase": task["internal_phase"], "revision": task["revision"], "message_seq": task["message_seq"],
-        "name": task["name"], "progress": progress, "percent": progress_percent(task),
-        "last_activity_at": crate::lifecycle::last_activity_at(task),
-        "idle_sec": crate::lifecycle::idle_sec(task, at),
-        "lease_remaining_sec": lease_remaining_sec(task, at),
-        "result_id": task["result_id"], "manifest": artifacts, "artifact_count": count,
-        "next_artifact_cursor": (next_artifact < count).then_some(next_artifact), "error": task_error(task),
-    });
-    item["requested_runtime"] = requested;
-    item["verified_runtime"] = runtime(&verified);
-    item["runtime_mismatch"] = json!(mismatch);
-    if let Some(object) = item.as_object_mut() {
-        object.extend(verification);
-    }
-    if let Some(deadline) = crate::lifecycle::claim_deadline(app, task) {
-        item["claim_deadline"] = json!(deadline);
-    }
-    if task["provider"] == "dot" && task["message_seq"].as_u64().unwrap_or(0) > 0 {
-        let offered = task["delivered_steer_seq"].as_u64().unwrap_or(0);
-        let confirmed = task["acknowledged_steer_seq"].as_u64().unwrap_or(0);
-        item["steer_delivery"] = json!({"last_offered":offered,"last_acknowledged":confirmed,
-            "confirmed":task["message_seq"].as_u64()==Some(confirmed)});
-    }
-    item["usage"] = usage_view(usage);
-    if let Some(partial) = task["partial_artifacts"]
-        .as_array()
-        .filter(|items| !items.is_empty())
-    {
-        item["partial_artifact_count"] = json!(partial.len());
-        let reported = serde_json::to_vec(partial)?;
-        if reported.len() <= 384 {
-            item["reported_partial_artifacts"] = Value::Array(partial.clone());
-        } else {
-            item["reported_partial_artifacts_ref"] = cache_result(app, task, &reported)?;
-        }
-    }
-    item["iteration"] = json!((!iteration.is_null()).then(|| json!({ "group_id": iteration["group_id"],
-        "round_index": iteration["round_index"], "baseline_artifact_id": iteration["baseline_artifact_id"],
-        "stop_condition": iteration["stop_condition"].as_str().map(|text| excerpt(text, 128, false)),
-        "mark_as_best_criteria": iteration["mark_as_best_criteria"].as_str().map(|text| excerpt(text, 128, false)),
-    })));
-    if let Some(body) = result_bytes(task)? {
-        let inline_limit = if view == "full" { DEFAULT_BYTES } else { 384 };
-        if body.len() > inline_limit || size(&task["result"]) > inline_limit {
-            item["result_ref"] = cache_result(app, task, body.as_bytes())?;
-            item["result"] = json!(excerpt(&body, inline_limit.min(512), view == "tail"));
-        } else {
-            item["result"] = task["result"].clone();
-        }
-    }
-    Ok(item)
+struct CacheRef {
+    file_name: String,
+    digest: String,
+    length: usize,
 }
 
-fn cache_result(app: &App, task: &Value, content: &[u8]) -> Result<Value> {
-    let task_id = required_id(task, "id")?;
-    let digest = sha(content);
-    let directory = app.root().join("events");
-    let file_name = format!("result_{task_id}_{digest}.txt");
-    let path = directory.join(&file_name);
-    let metadata = fs::symlink_metadata(&directory)
-        .map_err(|_| anyhow::anyhow!("RESULT_CACHE_UNAVAILABLE 本地结果目录不可读"))?;
-    ensure!(
-        metadata.is_dir() && !linked(&metadata),
-        "RESULT_CACHE_UNAVAILABLE 本地结果目录不安全"
-    );
-    match fs::symlink_metadata(&path) {
-        Ok(_) => same_cached(&path, content)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut temporary = tempfile::NamedTempFile::new_in(&directory)
-                .map_err(|_| anyhow::anyhow!("RESULT_CACHE_UNAVAILABLE 无法暂存完整结果"))?;
-            temporary
-                .write_all(content)
-                .and_then(|_| temporary.as_file().sync_all())
-                .map_err(|_| anyhow::anyhow!("RESULT_CACHE_UNAVAILABLE 无法保存完整结果"))?;
-            match temporary.persist_noclobber(&path) {
-                Ok(file) => crate::workspace::cache_created(app, &file_name, &file, content)?,
-                Err(error) => {
-                    ensure!(
-                        error.error.kind() == std::io::ErrorKind::AlreadyExists,
-                        "RESULT_CACHE_UNAVAILABLE 无法提交完整结果"
-                    );
-                    same_cached(&path, content)?;
+impl CacheRef {
+    fn new(task: &Value, content: &[u8]) -> Result<Self> {
+        let task_id = required_id(task, "id")?;
+        let digest = sha(content);
+        let file_name = format!("result_{task_id}_{digest}.txt");
+        Ok(Self {
+            file_name,
+            digest,
+            length: content.len(),
+        })
+    }
+
+    fn view(&self) -> Value {
+        json!({
+            "path": format!("events/{}", self.file_name), "relative_to": "data_root",
+            "sha256": self.digest, "bytes": self.length,
+        })
+    }
+
+    fn persist(&self, app: &App, content: &[u8]) -> Result<()> {
+        let directory = app.root().join("events");
+        let path = directory.join(&self.file_name);
+        let metadata = fs::symlink_metadata(&directory)
+            .map_err(|_| anyhow::anyhow!("RESULT_CACHE_UNAVAILABLE 本地结果目录不可读"))?;
+        ensure!(
+            metadata.is_dir() && !linked(&metadata),
+            "RESULT_CACHE_UNAVAILABLE 本地结果目录不安全"
+        );
+        match fs::symlink_metadata(&path) {
+            Ok(_) => same_cached(&path, content)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut temporary = tempfile::NamedTempFile::new_in(&directory)
+                    .map_err(|_| anyhow::anyhow!("RESULT_CACHE_UNAVAILABLE 无法暂存完整结果"))?;
+                temporary
+                    .write_all(content)
+                    .and_then(|_| temporary.as_file().sync_all())
+                    .map_err(|_| anyhow::anyhow!("RESULT_CACHE_UNAVAILABLE 无法保存完整结果"))?;
+                match temporary.persist_noclobber(&path) {
+                    Ok(file) => {
+                        crate::workspace::cache_created(app, &self.file_name, &file, content)?
+                    }
+                    Err(error) => {
+                        ensure!(
+                            error.error.kind() == std::io::ErrorKind::AlreadyExists,
+                            "RESULT_CACHE_UNAVAILABLE 无法提交完整结果"
+                        );
+                        same_cached(&path, content)?;
+                    }
                 }
             }
+            Err(_) => bail!("RESULT_CACHE_UNAVAILABLE 无法检查结果缓存"),
         }
-        Err(_) => bail!("RESULT_CACHE_UNAVAILABLE 无法检查结果缓存"),
+        Ok(())
     }
-    Ok(
-        json!({ "path": format!("events/{file_name}"), "relative_to": "data_root", "sha256": digest, "bytes": content.len() }),
-    )
 }
-
 fn same_cached(path: &std::path::Path, content: &[u8]) -> Result<()> {
     let checked = || -> std::io::Result<bool> {
         let metadata = fs::symlink_metadata(path)?;

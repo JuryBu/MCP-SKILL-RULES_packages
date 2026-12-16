@@ -1,6 +1,6 @@
 use crate::{App, phase};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[cfg(test)]
 mod tests;
@@ -71,9 +71,57 @@ impl StopReason {
     }
 }
 
+pub(crate) const GEMINI_MAX_SUBAGENTS: u64 = 10;
+
+#[derive(Clone, Copy)]
+pub(crate) enum GeminiParallelism {
+    Auto,
+    Hint(u64),
+}
+
+impl GeminiParallelism {
+    pub(crate) fn from_record(record: &Value) -> Option<Self> {
+        let provider = record["provider"]
+            .as_str()
+            .or_else(|| record["requested_runtime"]["provider"].as_str());
+        let mode = record["mode"]
+            .as_str()
+            .or_else(|| record["requested_runtime"]["mode"].as_str());
+        if (provider, mode) != (Some("gemini_web"), Some("task")) {
+            return None;
+        }
+        let policy = &record["gemini_parallelism"];
+        let max = policy["max"].as_u64()?;
+        match policy["kind"].as_str()? {
+            "auto" if max == GEMINI_MAX_SUBAGENTS => Some(Self::Auto),
+            "hint" if (1..=GEMINI_MAX_SUBAGENTS).contains(&max) => Some(Self::Hint(max)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_json(self) -> Value {
+        match self {
+            Self::Auto => json!({"kind": "auto", "max": GEMINI_MAX_SUBAGENTS}),
+            Self::Hint(max) => json!({"kind": "hint", "max": max}),
+        }
+    }
+
+    pub(crate) fn suggested(self) -> Option<u64> {
+        match self {
+            Self::Auto => None,
+            Self::Hint(max) => Some(max),
+        }
+    }
+
+    pub(crate) fn limit_exceeded(self, verified_count: Option<u64>) -> Option<bool> {
+        verified_count.map(|count| count > self.suggested().unwrap_or(GEMINI_MAX_SUBAGENTS))
+    }
+}
+
 pub(crate) fn compare_runtime(task: &Value) -> (Option<bool>, Vec<&'static str>) {
     let requested = &task["requested_runtime"];
     let verified = &task["verified_runtime"];
+    let has_gemini_policy = GeminiParallelism::from_record(task).is_some();
     let mut fields = Vec::new();
     let mut mismatch = None;
     for (field, requested_alias, verified_alias) in [
@@ -86,6 +134,12 @@ pub(crate) fn compare_runtime(task: &Value) -> (Option<bool>, Vec<&'static str>)
             "verified_subagent_count",
         ),
     ] {
+        if field == "subagent_count" && has_gemini_policy {
+            if super::verified_value(task, field).is_u64() {
+                fields.push(field);
+            }
+            continue;
+        }
         let known = |value: &&Value| {
             if field == "subagent_count" {
                 value.is_u64()
@@ -113,4 +167,48 @@ pub(crate) fn compare_runtime(task: &Value) -> (Option<bool>, Vec<&'static str>)
         }
     }
     (mismatch, fields)
+}
+
+#[cfg(test)]
+#[test]
+fn gemini_parallelism_is_not_a_runtime_equality_requirement() {
+    let mut task = json!({
+        "provider": "gemini_web", "mode": "task", "gemini_parallelism": {"kind": "hint", "max": 8},
+        "requested_runtime": {"model": "4_carbon", "subagent_count": 8},
+        "verified_runtime": {"model": "4_carbon", "subagent_count": 3},
+        "verification_source": "mixed",
+        "verification_field_sources": {"model": "runner_dom_verified", "subagent_count": "worker_report"},
+    });
+    let policy = GeminiParallelism::from_record(&task).expect("应识别新策略");
+    for (actual, expected) in [(0, false), (3, false), (8, false), (9, true)] {
+        task["verified_runtime"]["subagent_count"] = json!(actual);
+        assert_eq!(
+            compare_runtime(&task),
+            (Some(false), vec!["model", "subagent_count"])
+        );
+        assert_eq!(
+            policy.limit_exceeded(task["verified_runtime"]["subagent_count"].as_u64()),
+            Some(expected)
+        );
+    }
+    task["verified_runtime"] = json!({"subagent_count": 3});
+    assert_eq!(compare_runtime(&task), (None, vec!["subagent_count"]));
+    task["verified_runtime"] = json!({"subagent_count": "unknown"});
+    assert_eq!(compare_runtime(&task), (None, vec![]));
+    assert_eq!(policy.limit_exceeded(None), None);
+
+    task["verified_runtime"] = json!({"model": "4_neon", "subagent_count": 3});
+    assert_eq!(
+        compare_runtime(&task),
+        (Some(true), vec!["model", "subagent_count"])
+    );
+    task["verification_field_sources"]["subagent_count"] = json!("runner_dom_verified");
+    assert_eq!(compare_runtime(&task), (Some(true), vec!["model"]));
+
+    task["verified_runtime"] = json!({"model": "4_carbon", "subagent_count": 3});
+    task["gemini_parallelism"] = Value::Null;
+    assert_eq!(
+        compare_runtime(&task),
+        (Some(true), vec!["model", "subagent_count"])
+    );
 }

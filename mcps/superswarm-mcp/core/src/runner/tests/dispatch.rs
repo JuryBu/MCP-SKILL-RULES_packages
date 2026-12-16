@@ -19,6 +19,166 @@ fn claim(app: &App) -> Result<(Credentials, u64, Value, Value)> {
     Ok((runner, session, lease, args))
 }
 
+fn started_with_parallelism(
+    app: &App,
+    mode: &str,
+    parallelism: Value,
+) -> Result<(Credentials, u64, Value)> {
+    let runner = app.write(|tx| {
+        spawn_task(tx, FIRST, START)?;
+        let mut task = tx.require(&format!("task:{FIRST}"))?;
+        task["mode"] = json!(mode);
+        task["instructions"] = json!("任务说明\n第二行");
+        task["prompt"] = json!("原始题面\n第二行");
+        task["lease_ttl_sec"] = json!(900);
+        task["soft_deadline_minutes"] = json!(20);
+        let count = if parallelism["kind"] == "hint" {
+            parallelism["max"].as_u64().expect("测试建议数")
+        } else {
+            1
+        };
+        task["subagent_count"] = json!(count);
+        task["requested_runtime"] = json!({
+            "provider": "gemini_web", "model": "4_hydrogen", "mode": mode, "subagent_count": count
+        });
+        if !parallelism.is_null() {
+            task["gemini_parallelism"] = parallelism;
+        }
+        tx.save_task(&task)?;
+        pair(tx, "primary_fixture", "training")
+    })?;
+    let session = register(app, &runner, "training", "boot_first", START)?;
+    beat(app, &runner, session, 1, START + 1, 0, json!([]))?;
+    let assignment = pull(app, &runner, session, "parallelism_first", START + 2)?;
+    Ok((runner, session, assignment))
+}
+
+#[test]
+fn gemini_parallelism_frontloads_only_new_task_conversations_and_replays_identically() -> Result<()>
+{
+    for (mode, policy, allowed, hint) in [
+        ("task", json!({"kind": "auto", "max": 10}), true, false),
+        ("task", json!({"kind": "hint", "max": 8}), true, true),
+        ("chat", json!({"kind": "hint", "max": 8}), false, false),
+        ("task", Value::Null, false, false),
+    ] {
+        let (_directory, app) = crate::test_app()?;
+        let (runner, session, assignment) = started_with_parallelism(&app, mode, policy)?;
+        assert_eq!(assignment["action_kind"], "new_chat");
+        assert_eq!(assignment["message_seq"], 0);
+        let prompt = text(&assignment, "claim_prompt")?;
+        assert!(prompt.contains("省略 lease_seconds"));
+        assert!(prompt.contains("8192 字节"));
+        assert!(prompt.contains("建议在领单后 20 分钟内"));
+        assert!(prompt.ends_with("\n\n任务说明\n第二行\n\n原始题面\n第二行"));
+        assert_eq!(
+            prompt
+                .matches(text(&assignment, "claim_token_hint")?)
+                .count(),
+            1
+        );
+        for fragment in [
+            "最多 10 路，仅一层",
+            "不向子代理传递认领提示、租约令牌或账号凭据",
+            "由主对话统一认领、持租、续租",
+            "调用 complete_task 前再用 heartbeat_task 读取并处理 pending_steers",
+            "不把建议数当实绩",
+        ] {
+            assert_eq!(prompt.contains(fragment), allowed);
+        }
+        assert_eq!(prompt.contains("不超过 8 路"), hint);
+        assert_eq!(
+            pull(&app, &runner, session, "parallelism_first", START + 3)?,
+            assignment
+        );
+        assert_eq!(
+            app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.holds.len()))?,
+            1
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_ten_suggested_does_not_add_a_hold_or_rewrite_a_follow_up() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let (runner, session, assignment) =
+        started_with_parallelism(&app, "task", json!({"kind": "hint", "max": 10}))?;
+    assert_eq!(
+        begin(&app, &runner, session, &assignment, 0, "first", START + 3)?["permit_granted"],
+        true
+    );
+    let claim = model(
+        &app,
+        "claim_task",
+        &json!({"task_id": FIRST, "claim_token_hint": assignment["claim_token_hint"]}),
+    )?;
+    closed(&app, &runner, session, &assignment)?;
+    let follow_up = "补充：原文不改。\n请接着做。";
+    local::call(
+        &app,
+        "swarm_send",
+        &json!({"task_id": FIRST, "message": follow_up, "delivery_mode": "reopen_page"}),
+    )
+    .await?;
+    let follow = pull(&app, &runner, session, "parallelism_follow_up", now())?;
+    assert_eq!(follow["action_kind"], "follow_up");
+    assert_eq!(follow["message_seq"], 1);
+    assert_eq!(follow["lease_generation"], assignment["lease_generation"]);
+    assert_eq!(follow["claim_prompt"], follow_up);
+    assert!(follow["claim_token_hint"].is_null());
+    assert!(!follow.to_string().contains(text(&claim, "lease_token")?));
+    assert_eq!(
+        app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.holds.len()))?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn gemini_worker_report_records_actual_count_separately_from_the_hint_and_dom() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let (runner, session, assignment) =
+        started_with_parallelism(&app, "task", json!({"kind": "hint", "max": 8}))?;
+    begin(&app, &runner, session, &assignment, 0, "first", START + 3)?;
+    app.write(|tx| {
+        lease::progress(
+            tx,
+            &runner,
+            serde_json::from_value(json!({
+                "session_gen": session, "task_id": FIRST, "lease_generation": assignment["lease_generation"],
+                "message_seq": 0, "op_id": "first", "phase": "prompt_sent_unconfirmed",
+                "observed_runtime": {"model": "4_hydrogen", "mode": "task"}
+            }))?,
+            START + 4,
+        )
+    })?;
+    assert!(task(&app)?["verified_runtime"]["subagent_count"].is_null());
+    let claimed = model(
+        &app,
+        "claim_task",
+        &json!({"task_id": FIRST, "claim_token_hint": assignment["claim_token_hint"]}),
+    )?;
+    model(
+        &app,
+        "complete_task",
+        &json!({
+            "task_id": FIRST, "lease_token": claimed["lease_token"], "result": {"summary": "原稿"},
+            "artifact_ids": [], "verified_runtime": {"subagent_count": 3},
+        }),
+    )?;
+    let saved = task(&app)?;
+    assert_eq!(saved["requested_runtime"]["subagent_count"], 8);
+    assert_eq!(saved["verified_runtime"]["subagent_count"], 3);
+    assert_eq!(saved["runtime_mismatch"], false);
+    assert_eq!(saved["verification_source"], "mixed");
+    assert_eq!(
+        saved["verification_field_sources"],
+        json!({"model": "runner_dom_verified", "mode": "runner_dom_verified", "subagent_count": "worker_report"})
+    );
+    Ok(())
+}
+
 fn busy(
     app: &App,
     runner: &Credentials,

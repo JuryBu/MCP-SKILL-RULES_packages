@@ -3,6 +3,7 @@ use super::{
     MAX_BATCH, excerpt, flag, idempotency, optional_id, optional_text, remember, replay,
     required_id, revise, size, task, task_ids, uint,
 };
+use crate::lifecycle::{GEMINI_MAX_SUBAGENTS, GeminiParallelism};
 use crate::{App, Tx, active, ident, now, phase, text, uid};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -136,7 +137,7 @@ struct SpawnRequest<'arg> {
     model: &'arg str,
     effort: Option<&'arg str>,
     mode: Option<&'arg str>,
-    units: u64,
+    requested_count: Option<u64>,
     lease_ttl_sec: Option<u64>,
     soft_deadline_minutes: Option<u64>,
     prompt: &'arg str,
@@ -145,6 +146,11 @@ struct SpawnRequest<'arg> {
     workspace: Value,
     notify: Value,
     iteration: Value,
+}
+
+struct SpawnCandidates<'config> {
+    models: Vec<(&'static str, String)>,
+    gemini_mode: Option<&'config str>,
 }
 
 impl<'arg> SpawnRequest<'arg> {
@@ -198,7 +204,7 @@ impl<'arg> SpawnRequest<'arg> {
             model,
             effort,
             mode,
-            units: uint(args, "subagent_count", 1, 1, 64)?,
+            requested_count: optional_limit(args, "subagent_count", 1, 64)?,
             lease_ttl_sec: optional_limit(args, "lease_ttl_sec", 300, 3600)?,
             soft_deadline_minutes: optional_limit(args, "soft_deadline_minutes", 5, 120)?,
             prompt,
@@ -210,7 +216,42 @@ impl<'arg> SpawnRequest<'arg> {
         })
     }
 
-    fn candidates(&self, pool: &Pool<'_>) -> Result<Vec<(&'static str, String)>> {
+    fn count(&self) -> u64 {
+        self.requested_count.unwrap_or(1)
+    }
+
+    fn seat_units(&self, candidates: &SpawnCandidates<'_>) -> u64 {
+        if candidates
+            .models
+            .iter()
+            .any(|(provider, _)| *provider == "dot")
+        {
+            self.count()
+        } else {
+            1
+        }
+    }
+
+    fn effective_gemini_mode<'config>(
+        &'config self,
+        defaults: &'config Value,
+    ) -> Result<&'config str> {
+        let mode = match self.mode {
+            Some(mode) => mode,
+            None => optional_text(defaults, "mode", 16)?.unwrap_or("task"),
+        };
+        ensure!(
+            GEMINI_MODES.contains(&mode),
+            "INVALID_ARGUMENT gemini_defaults.mode 不支持"
+        );
+        Ok(mode)
+    }
+
+    fn candidates<'config>(
+        &'config self,
+        pool: &Pool<'_>,
+        gemini_defaults: &'config Value,
+    ) -> Result<SpawnCandidates<'config>> {
         let dot = pool.resolve("dot", self.model);
         let gemini = pool.resolve("gemini_web", self.model);
         let compact: String = self
@@ -223,37 +264,60 @@ impl<'arg> SpawnRequest<'arg> {
             let native = model.replace('_', "");
             native == compact || native.strip_prefix('4') == Some(compact.as_str())
         });
-        let mut candidates = Vec::new();
-        if self.provider == "gemini_web"
-            || (self.provider == "auto" && (explicit_gemini || gemini.is_some()))
+        let gemini_only = gemini.is_some()
+            && dot.as_ref().is_none_or(|model| {
+                !pool
+                    .accounts
+                    .iter()
+                    .any(|account| account["provider"] == "dot")
+                    && !pool.catalog("dot").contains(model)
+            });
+        let requires_gemini = self.provider == "gemini_web"
+            || (self.provider == "auto" && (self.mode.is_some() || explicit_gemini || gemini_only));
+        let gemini_mode = if requires_gemini {
+            ensure!(
+                self.effort.is_none(),
+                "EFFORT_UNSUPPORTED_FOR_PROVIDER Gemini 网页端不支持独立思考档位"
+            );
+            let mode = self.effective_gemini_mode(gemini_defaults)?;
+            if mode == "chat" {
+                ensure!(
+                    self.count() == 1,
+                    "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER subagent_count 在 Gemini chat 只接受 1"
+                );
+            } else {
+                ensure!(
+                    self.count() <= GEMINI_MAX_SUBAGENTS,
+                    "SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER subagent_count 在 Gemini task 不得超过 {GEMINI_MAX_SUBAGENTS}"
+                );
+            }
+            Some(mode)
+        } else if self.provider == "auto"
+            && gemini.is_some()
+            && self.effort.is_none()
+            && self.count() == 1
         {
-            if self.effort.is_some()
-                && (self.provider == "gemini_web" || explicit_gemini || dot.is_none())
-            {
-                bail!("EFFORT_UNSUPPORTED_FOR_PROVIDER Gemini 网页端不支持独立思考档位");
-            }
-            if (self.provider == "gemini_web" || explicit_gemini) && self.units > 1 {
-                bail!("SUBAGENT_COUNT_UNSUPPORTED_FOR_PROVIDER Gemini 网页端不支持同号分组子代理");
-            }
-            if self.effort.is_none() && self.units == 1 {
-                if let Some(model) = gemini {
-                    candidates.push(("gemini_web", model));
-                }
-            }
+            self.effective_gemini_mode(gemini_defaults).ok()
+        } else {
+            None
+        };
+        let mut models = Vec::new();
+        if let (Some(model), Some(_)) = (gemini, gemini_mode) {
+            models.push(("gemini_web", model));
         }
-        if self.provider != "gemini_web"
-            && !(self.provider == "auto" && explicit_gemini)
-            && self.mode.is_none()
-        {
+        if !requires_gemini {
             if let Some(model) = dot {
-                candidates.push(("dot", model));
+                models.push(("dot", model));
             }
         }
         ensure!(
-            !candidates.is_empty(),
+            !models.is_empty(),
             "MODEL_UNAVAILABLE 动态目录中没有符合所选平台和选项的模型"
         );
-        Ok(candidates)
+        Ok(SpawnCandidates {
+            models,
+            gemini_mode,
+        })
     }
 
     fn choose_name(&self, tx: &mut Tx<'_>) -> Result<String> {
@@ -279,7 +343,7 @@ impl<'arg> SpawnRequest<'arg> {
         account: &Value,
         model: &str,
         pool: &Pool<'_>,
-        gemini_defaults: &Value,
+        gemini_mode: Option<&str>,
     ) -> Result<Value> {
         let provider = text(account, "provider")?;
         let effort = match (self.effort, provider) {
@@ -289,31 +353,32 @@ impl<'arg> SpawnRequest<'arg> {
         let slot = required_id(account, "principal_id")?;
         let queue = text(account, "queue")?;
         let id = uid("task_");
-        let mode = match (provider, self.mode) {
-            ("gemini_web", Some(mode)) => Some(mode),
-            ("gemini_web", None) => {
-                let mode = optional_text(gemini_defaults, "mode", 16)?.unwrap_or("task");
-                ensure!(
-                    GEMINI_MODES.contains(&mode),
-                    "INVALID_ARGUMENT gemini_defaults.mode 不支持"
-                );
-                Some(mode)
-            }
-            _ => None,
+        let mode = if provider == "gemini_web" {
+            gemini_mode
+        } else {
+            None
         };
-        Ok(json!({
+        let count = self.count();
+        let mut task = json!({
             "id": id, "task_id": id, "provider": provider, "slot_id": slot, "queue": queue,
             "name": name, "model": model, "mode": mode, "effort": effort,
             "prompt": self.prompt, "instructions": self.instructions,
             "lease_ttl_sec": self.lease_ttl_sec, "soft_deadline_minutes": self.soft_deadline_minutes,
             "requested_runtime": { "provider": provider, "model": model, "mode": mode,
-                "effort": effort, "subagent_count": self.units },
-            "verified_runtime": null, "subagent_count": self.units, "created_at": now(),
+                "effort": effort, "subagent_count": count },
+            "verified_runtime": null, "subagent_count": count, "created_at": now(),
             "revision": 1, "internal_phase": "queued", "status": "queued",
             "lease_generation": 0, "message_seq": 0, "workspace": self.workspace,
             "inbox_manifest": [], "manifest": [], "steers": [], "notify_caller": self.notify,
             "iteration": self.iteration, "claimed_at": null, "completed_at": null, "result_id": null,
-        }))
+        });
+        if mode == Some("task") {
+            task["gemini_parallelism"] = self
+                .requested_count
+                .map_or(GeminiParallelism::Auto, GeminiParallelism::Hint)
+                .as_json();
+        }
+        Ok(task)
     }
 }
 
@@ -362,30 +427,32 @@ pub(super) fn spawn(app: &App, args: &Value) -> Result<Value> {
             let mut pool = Pool::load(app, tx)?;
             let mut pending = Vec::new();
             for (index, request) in &requests {
-                let candidates = request.candidates(&pool)?;
-                let fitting = pool.fitting_slots(&candidates, request.units);
+                let candidates = request.candidates(&pool, &app.config["gemini_defaults"])?;
+                let seats = request.seat_units(&candidates);
+                let fitting = pool.fitting_slots(&candidates.models, seats);
                 pending.push((
                     *index,
                     request,
                     candidates,
                     request.choose_name(tx)?,
                     fitting,
+                    seats,
                 ));
             }
             let mut chosen = Vec::new();
-            pending.sort_by_key(|(index, request, _, _, fitting)| {
-                (*fitting, std::cmp::Reverse(request.units), *index)
+            pending.sort_by_key(|(index, _, _, _, fitting, seats)| {
+                (*fitting, std::cmp::Reverse(*seats), *index)
             });
-            for (index, request, candidates, name, _) in pending {
-                let account = pool.choose(&candidates, request.units)?;
+            for (index, request, candidates, name, _, seats) in pending {
+                let account = pool.choose(&candidates.models, seats)?;
                 let provider = text(&account, "provider")?;
                 let model = candidates
+                    .models
                     .iter()
                     .find(|(choice, _)| *choice == provider)
                     .map(|(_, model)| model.as_str())
                     .ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE 所选槽位没有对应模型"))?;
-                let task =
-                    request.create(name, &account, model, &pool, &app.config["gemini_defaults"])?;
+                let task = request.create(name, &account, model, &pool, candidates.gemini_mode)?;
                 pool.record(&task);
                 chosen.push((index, task));
             }

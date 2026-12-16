@@ -1,4 +1,4 @@
-use crate::lifecycle::{verified_value, visible_verification};
+use crate::lifecycle::{GeminiParallelism, verified_value, visible_verification};
 use crate::{Tx, phase, sha, token};
 use anyhow::Result;
 use serde_json::{Map, Value, json};
@@ -141,7 +141,11 @@ pub(super) fn record(
         .zip(bytes_out)
         .and_then(|(input, output)| input.checked_add(output))
         .map(|bytes| bytes.div_ceil(4).max(floor.unwrap_or(0)));
+    let parallelism = GeminiParallelism::from_record(task);
     let requested = runtime(|field| {
+        if field == "subagent_count" && matches!(parallelism, Some(GeminiParallelism::Auto)) {
+            return &Value::Null;
+        }
         task["requested_runtime"]
             .get(field)
             .or_else(|| task.get(field))
@@ -187,6 +191,11 @@ pub(super) fn record(
         },
         "provider_quota_observation": quota_observation(&task["provider_quota_observation"])
     });
+    if let Some(policy) = parallelism {
+        record["gemini_parallelism"] = policy.as_json();
+        record["subagent_limit_exceeded"] =
+            json!(policy.limit_exceeded(record["verified_runtime"]["subagent_count"].as_u64()));
+    }
     let verification = visible_verification(task, &record["verified_runtime"]);
     if let Some(object) = record.as_object_mut() {
         object.extend(verification);

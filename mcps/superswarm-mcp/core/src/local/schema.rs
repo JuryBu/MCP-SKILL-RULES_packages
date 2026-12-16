@@ -48,11 +48,11 @@ fn attachment() -> Value {
 fn worker() -> Value {
     json!({
         "name": string(72),
-        "provider": { "type": "string", "enum": ["auto", "dot", "gemini_web"], "default": "auto" },
+        "provider": { "type": "string", "enum": ["auto", "dot", "gemini_web"] },
         "model": string(80),
         "effort": { "type": "string", "enum": DOT_EFFORTS },
         "mode": { "type": "string", "enum": GEMINI_MODES },
-        "subagent_count": { "type": "integer", "minimum": 1, "maximum": 64, "default": 1 },
+        "subagent_count": { "type": "integer", "minimum": 1, "maximum": 64 },
         "lease_ttl_sec": { "type": "integer", "minimum": 300, "maximum": 3600 },
         "soft_deadline_minutes": { "type": "integer", "minimum": 5, "maximum": 120 },
         "prompt": string(49152),
@@ -82,7 +82,8 @@ fn manage() -> Value {
             "action": { "type": "string", "enum": ["list_accounts", "add_account", "set_account_state",
                 "set_account_scopes", "set_slot_caps", "issue_oauth_otp", "list_runners", "pair_runner", "set_ingress", "probe_health",
                 "export_usage", "mark_iteration_best"] },
-            "principal_id": identifier(), "queue": identifier(),
+            "principal_id": identifier(), "slot_id": {"$ref":"#/properties/principal_id"},
+            "principal_ids": {"$ref":"#/properties/slots"}, "queue": identifier(),
             "provider": { "type": "string", "enum": ["dot", "gemini_web"] },
             "enabled": { "type": "boolean" },
             "state": { "type": "string", "enum": ["enabled", "disabled", "cooldown"] },
@@ -90,7 +91,7 @@ fn manage() -> Value {
             "models": list(string(80), 0, 64),
             "static_token": { "type": "string", "minLength": 32, "maxLength": 512, "writeOnly": true },
             "soft_cap": { "type": "integer", "minimum": 0, "maximum": 64 },
-            "hard_cap": { "type": "integer", "minimum": 0, "maximum": 64 },
+            "hard_cap": {"$ref":"#/properties/soft_cap"},
             "cooldown_until": { "type": "integer", "minimum": 0, "description": "结束时间，Unix 毫秒。" },
             "cooldown_seconds": { "type": "integer", "minimum": 0, "maximum": 604800 },
             "runner_id": identifier(),
@@ -108,14 +109,11 @@ fn manage() -> Value {
 
 pub(super) fn tools() -> Value {
     let mut spawn = worker();
-    let mut batch_worker = spawn.clone();
-    for field in [
-        "workspace",
-        "attach_artifacts_from_tasks",
-        "iteration",
-        "notify_caller",
-    ] {
-        batch_worker[field] = json!({ "$ref": format!("#/properties/{field}") });
+    let mut batch_worker = json!({});
+    if let Some(properties) = spawn.as_object() {
+        for field in properties.keys() {
+            batch_worker[field] = json!({ "$ref": format!("#/properties/{field}") });
+        }
     }
     spawn["workers"] = list(object(batch_worker, &[]), 1, MAX_BATCH);
     let mut spawn = object(spawn, &[]);
@@ -133,7 +131,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_spawn",
-            "单个或批量派发。Gemini 默认 4_carbon/task；只传 mode 选 Gemini。auto 均省用 dot_defaults。页满可排队。领单、续租未传 lease_seconds 时用 lease_ttl_sec，Gemini task 默认 1800 秒；soft_deadline_minutes 仅建议，不取消。",
+            "单发或批量派单。auto 省略模型与模式用 Dot；只传 mode 选 Gemini。Gemini 默认 4_carbon/task，task 的 subagent_count 建议 1～10，省略按需，整单占一席；chat 仅 1。未指定租期时 task 默认 1800 秒，其余 900 秒。软截止仅建议。",
             spawn,
             false,
             false
@@ -154,12 +152,14 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_collect",
-            "查询任务或迭代组的进展、核验、产物和用量。Gemini 网页核验可补 verified_runtime，不覆盖模型自报。",
+            "无参查本机活跃任务号、名称和进度，recent 找最近任务。指定任务或组默认 summary。按 next_cursor 和 next_artifact_cursor 分页核齐任务和产物。",
             object(
-                json!({ "task_ids": list(identifier(), 1, MAX_BATCH), "iteration_group_id": identifier(),
-                    "view": { "type": "string", "enum": ["compact", "summary", "tail", "full"], "default": "summary",
-                        "description": "compact 仅查概况，columns+rows，enum_columns 指定列按 dictionary 零基取值；均含 idle_sec、lease_remaining_sec，其余视图另有 last_activity_at。" },
-                    "verify_checksums": boolean(true), "wait_seconds": integer(30, 0), "cursor": integer(1000000, 0),
+                json!({ "task_ids": list(json!({}), 1, MAX_BATCH), "iteration_group_id": identifier(),
+                    "status_filter": {"type":"string","enum":["active","recent"]},
+                    "view": { "type": "string", "enum": ["compact", "summary", "tail", "full"],
+                        "description": "compact 用 columns+rows，enum_columns 指定列按 dictionary 零基取值；核实模型见其余视图。" },
+                    "verify_checksums": {"type":"boolean"}, "wait_seconds": integer(30, 0),
+                    "cursor": {"anyOf":[{"type":"integer","minimum":0,"maximum":1000000},{"type":"string","pattern":"^[ar]:[0-9]{20}$"}]},
                     "artifact_cursor": integer(1000000, 0), "limit": { "type": "integer", "minimum": 1, "maximum": MAX_BATCH },
                 }),
                 &[]
@@ -182,7 +182,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "pool_manage",
-            "本地登记、配对、审批、探测及导出用量。",
+            "本地管理。set_slot_caps 指定 principal_id 或 principal_ids（别名 slots），soft_cap、hard_cap 至少填一项，批量一起生效。",
             manage(),
             false,
             true
@@ -210,18 +210,12 @@ mod tests {
             ("lease_ttl_sec", 300, 3600),
             ("soft_deadline_minutes", 5, 120),
         ] {
-            assert_eq!(properties[field], workers[field]);
             assert_eq!(properties[field]["type"], "integer");
             assert_eq!(properties[field]["minimum"], minimum);
             assert_eq!(properties[field]["maximum"], maximum);
             assert!(properties[field].get("default").is_none());
         }
-        for field in [
-            "workspace",
-            "attach_artifacts_from_tasks",
-            "iteration",
-            "notify_caller",
-        ] {
+        for field in workers.as_object().unwrap().keys() {
             let reference = workers[field]["$ref"].as_str().unwrap();
             assert_eq!(
                 spawn.pointer(reference.strip_prefix('#').unwrap()),
@@ -235,7 +229,20 @@ mod tests {
             serde_json::json!(["auto", "steer_only", "reopen_page"])
         );
         let view = &input("swarm_collect")["properties"]["view"];
-        assert_eq!(view["default"], "summary");
+        assert!(view.get("default").is_none());
+        assert!(properties["subagent_count"].get("default").is_none());
+        let manage = input("pool_manage");
+        for (alias, target) in [
+            ("principal_ids", "slots"),
+            ("slot_id", "principal_id"),
+            ("hard_cap", "soft_cap"),
+        ] {
+            let reference = manage["properties"][alias]["$ref"].as_str().unwrap();
+            assert_eq!(
+                manage.pointer(reference.strip_prefix('#').unwrap()),
+                Some(&manage["properties"][target])
+            );
+        }
         assert_eq!(
             view["enum"],
             serde_json::json!(["compact", "summary", "tail", "full"])

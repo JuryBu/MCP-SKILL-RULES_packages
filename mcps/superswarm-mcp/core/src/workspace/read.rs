@@ -183,7 +183,7 @@ fn verified_blocks(digest: &str) -> Option<BlockMap> {
         .map(|(_, blocks)| blocks.clone())
 }
 
-pub(super) fn chunk(app: &App, task: &Value, args: &Value) -> Result<Value> {
+pub(super) fn chunk(app: &App, task: &Value, args: &Value) -> Result<(Value, super::IoEffect)> {
     let root = Root::parse(text(args, "root")?)?;
     let path = paths::relative(text(args, "rel_path")?)?;
     let offset = storage::number(args, "offset")?;
@@ -281,10 +281,18 @@ pub(super) fn chunk(app: &App, task: &Value, args: &Value) -> Result<Value> {
             .context("WORKSPACE_UTF8_INVALID 该字节区间不是完整 UTF-8，请改用 base64")?,
         _ => STANDARD.encode(requested),
     };
-    Ok(json!({
-        "data": data, "offset": offset, "length": actual, "total_bytes": total,
-        "eof": offset + actual == total, "chunk_sha256": chunk_hash, "file_sha256": file_hash,
-    }))
+    let effect = if actual == 0 {
+        super::IoEffect::None
+    } else {
+        super::IoEffect::Activity
+    };
+    Ok((
+        json!({
+            "data": data, "offset": offset, "length": actual, "total_bytes": total,
+            "eof": offset + actual == total, "chunk_sha256": chunk_hash, "file_sha256": file_hash,
+        }),
+        effect,
+    ))
 }
 
 struct PreviewBytes {
