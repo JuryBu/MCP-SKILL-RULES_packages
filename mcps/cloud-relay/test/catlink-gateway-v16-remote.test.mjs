@@ -2000,6 +2000,7 @@ test("CatLink v1.7.3: POST /api/v1/remote/pair (validation, auto-wake + idle rec
       device_id: "dev_v173_svc",
       idle_shutdown_sec: 1,
       rate_limit_disabled: true,
+      aerodesk_handoff_enabled: false,
     },
   });
 

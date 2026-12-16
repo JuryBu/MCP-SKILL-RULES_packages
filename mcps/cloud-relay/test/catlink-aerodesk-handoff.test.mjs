@@ -390,7 +390,8 @@ test("CatLinkRemoteControl lifecycle integration: safe default isolation, warmup
     ringStore,
   });
 
-  // 1. Default isolation check: custom mock hostAdapter MUST disable real host handoff unless explicitly enabled
+  // 1. Default isolation checks:
+  // - Custom mock hostAdapter MUST disable real host handoff unless explicitly enabled
   const defaultMockRc = new CatLinkRemoteControl({
     pool,
     authToken: "test-auth-token-0123456789",
@@ -399,6 +400,19 @@ test("CatLinkRemoteControl lifecycle integration: safe default isolation, warmup
   });
   assert.equal(defaultMockRc.aerodeskHandoff.enabled, false, "Mock hostAdapter must not hit live host AeroDesk by default");
   defaultMockRc.close();
+
+  // - Under node --test (NODE_TEST_CONTEXT / --test), even default real RemoteHostAdapter MUST stay disabled unless explicitly opted in
+  const defaultRealInTestRc = new CatLinkRemoteControl({
+    pool,
+    authToken: "test-auth-token-0123456789",
+    workDir,
+  });
+  assert.equal(
+    defaultRealInTestRc.aerodeskHandoff.enabled,
+    false,
+    "node --test must keep real AeroDesk handoff disabled by default even with real RemoteHostAdapter"
+  );
+  defaultRealInTestRc.close();
 
   // Explicit opt-out always disables handoff even without mock hostAdapter
   const optOutRc = new CatLinkRemoteControl({

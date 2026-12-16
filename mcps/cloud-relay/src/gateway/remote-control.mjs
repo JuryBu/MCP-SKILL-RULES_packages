@@ -239,11 +239,14 @@ export class CatLinkRemoteControl {
         lanIpsProvider: lanIpsProvider ?? cfg.lan_ips_provider,
       });
 
+    const runningUnderNodeTest =
+      Boolean(process.env.NODE_TEST_CONTEXT) ||
+      (Array.isArray(process.execArgv) && process.execArgv.includes("--test"));
     const hasExplicitAeroDeskFlag = typeof cfg.aerodesk_handoff_enabled === "boolean";
     const usingRealHostAdapter = !hostAdapter || hostAdapter instanceof RemoteHostAdapter;
     const aerodeskEnabled = hasExplicitAeroDeskFlag
       ? cfg.aerodesk_handoff_enabled
-      : process.platform === "win32" && usingRealHostAdapter;
+      : process.platform === "win32" && usingRealHostAdapter && !runningUnderNodeTest;
     this.#aerodeskHandoff =
       aerodeskHandoff ??
       new AeroDeskHandoffCoordinator({
