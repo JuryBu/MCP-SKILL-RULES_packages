@@ -35,17 +35,17 @@ runner-ledger.json
 *.sqlite3
 *.redb
 *.jsonl
-data/
-var/
-state/
-secrets/
-profiles/
-events/
-telemetry/
-workspaces/
-outbox/
-inbox/
-logs/
+/data/
+/var/
+/state/
+/secrets/
+/profiles/
+/events/
+/telemetry/
+/workspaces/
+/outbox/
+/inbox/
+/logs/
 *.log
 
 # Local private plans & scratch

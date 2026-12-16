@@ -8,42 +8,72 @@
 
 打开 ChatGPT 插件管理页（`https://chatgpt.com/plugins`），点击 **`添加 ∨` → 添加自定义 MCP 服务器**：
 
-- **方式 A（推荐，持久化 OAuth 2.1 DCR）**：
+- **方式 A（推荐，持久化 OAuth 2.1 DCR + PKCE）**：
   - **名称**：`SuperSwarm`（多账号可按需统一使用同一名称，便于常驻指令一致）
   - **服务器 URL**：`https://<你的逻辑入口域名>/mcp`
   - **身份验证**：选 **`OAuth`**，高级 OAuth 设置保持默认（自动走动态客户端注册 DCR）
-  - 创建后在授权页输入本机生成的授权密码完成绑定（凭据持久化保存，服务与电脑重启后无需重新授权）。
+  - 创建后在浏览器授权审批页输入本机 `pool_manage` 签发的一次性授权密码完成绑定（凭据持久化保存于仓外私有数据目录，服务重启或电脑重启后无需重新授权）。
 - **方式 B（免 OAuth 极速回退，需在本地配置显式开启 `allow_capability_urls=true`）**：
   - **服务器 URL**：`https://<你的逻辑入口域名>/mcp/<该账号专属令牌>`
   - **身份验证**：选 **`无认证（No authentication）`**。
 
-创建完成后，确认页面能识别任务生命周期工具（`list_tasks` / `claim_task` / `heartbeat_task` / `report_progress` / `complete_task` / `release_task`）、任务工作区工具（`workspace_list` / `workspace_read_chunk` / `workspace_read_image` / `workspace_write_chunk` / `workspace_commit_artifact`）以及 `task.available` 事件。
+### 关键核对：刷新工具并确认「12 工具 + 2 事件」
+
+创建完成后，在插件详情页（若升级过网关版本，先点击 **「刷新工具 / Rescan」**）核对页面应同时列出：
+- **Write（7 个）**：`claim_task`、`complete_task`、`heartbeat_task`、`release_task`、`report_progress`、`workspace_commit_artifact`、`workspace_write_chunk`
+- **Read（5 个）**：`get_task`、`list_tasks`、`workspace_list`、`workspace_read_chunk`、`workspace_read_image`
+- **事件（2 个）**：`task.available`、`task.updated`
+
+> 只有当详情页明确显示 `task.available` 事件后，再到对应 `dot` 助手对话中发起事件订阅，才能触发真正的 MCP 2.0 Events Webhook 推送（而不是退化为定时轮询）。
 
 ---
 
-## 2. 下发给 `dot` 的标准化常驻指令
+## 2. 固化到「个性化 → 自定义指令」的蜂群协作守则
 
-将下面整段文本粘贴发送到对应 `dot` 账号主对话中（将 `<队列名>` 替换为该账号专属队列，例如 `dot_slot_1`）：
+推荐将以下协作守则写入该 `dot` 账号的 **「个性化 → 助手自定义指令」** 中，确保每次被 `task.available` 门铃在后台唤醒时稳定执行「入账—派发—巡盯—交卷出账」闭环（将 `<队列名>` 替换为该账号专属队列，例如 `dot_slot_1`）：
 
 ```text
-请连接 SuperSwarm 插件，并订阅队列 "<队列名>" 上的 task.available 事件。
+【SuperSwarm 蜂群任务协作守则】
+每当收到来自 SuperSwarm 插件的 task.available 提醒，或我主动让你检查蜂群待办时，按下面流程执行：
 
-以后每当收到 task.available 事件（或者我主动让你检查待办时），请严格按以下流程执行：
-1. 调用 SuperSwarm 的 list_tasks(queue="<队列名>", status="queued") 查询待办任务（不要依赖事件通知里是否带有任务正文）。
-2. 对领取的任务调用 claim_task，保存返回的 lease_token，并读取 task.instructions、task.payload、workspace_policy 与 inbox_manifest。
-3. 严格按任务指定的模型与思考档位执行（若需要派生子代理，按任务要求的模型、档位与并发路数派生）；绝对不要悄悄降档，若实际无法使用指定模型或档位，请在汇报和最终提交的 verified_runtime 字段中如实写明实际使用的模型与档位。
-4. 若任务包含图片、PDF、源码或数据附件，请使用 SuperSwarm 的工作区工具（workspace_list / workspace_read_chunk / workspace_read_image）读取；所有交付产物请及时通过 workspace_write_chunk + workspace_commit_artifact 写回 outbox（仅在任务明确授予 rw 权限时才修改 workspace），切勿只留在云端临时沙盒中以防回收丢失。
-5. 耗时较长的任务请定期调用 heartbeat_task 或 report_progress 续租并汇报进展，同时检查返回值中的 pending_steers 是否有我新发的中途纠偏指令。
-6. 严禁调用邮件、日历、支付或其他与当前任务无关的外部插件。
-7. 完成后务必调用 complete_task，传入 lease_token、完整中文结果摘要 result、verified_runtime（实际模型/档位/子代理数）以及已提交产物清单；若确实无法完成，调用 release_task 并说明卡点与已落盘的半成品。
+1. 领单与入账（不串台）
+- 收到 task.available 提醒后，不要猜测任务内容，先调用 SuperSwarm 的 list_tasks(queue="<队列名>", status="queued") 查真实待办；
+- 逐单调用 claim_task 领单，并在在途任务账本中清晰登记并一一对应保存：task_id、lease_token、要求的模型与思考档位、子代理路数、授权目录范围以及为该单派出的子代理标识。多单并行时严禁张冠李戴。
 
-现在请先完成对队列 "<队列名>" 的 task.available 事件订阅，并告诉我订阅是否成功。
+2. 按要求派发与读附件（不偷降档、只用本账号云端算力）
+- 严格按任务指定的模型、思考档位与并发要求派生本账号自身的云端子代理执行（单账号跨任务同时在跑的云端子代理合计以平台当前可用上限为准，例如最多 6 个），严禁借调本地代理或其他消耗外部额度的渠道，严禁悄悄降档或由主助手随口代答。
+- 若平台确实无法满足指定模型、档位或同时并发硬要求，如实记录卡点并在 verified_runtime 中写明实际运行情况，不得编造。
+- 涉及图片、文档、代码或数据附件时，通过 workspace_list / workspace_read_chunk / workspace_read_image 读取（图片直接查看），不要臆测文件内容。
+
+3. 在途巡盯与纠偏
+- 耗时较长的任务定期调用 heartbeat_task 或 report_progress 续租并同步进度；每次检查返回值中的 pending_steers，有中途纠偏指令立即转达对应子代理落实。
+- 执行蜂群任务期间，严禁调用邮件、日历、支付等任何与当前任务无关的外部插件。
+
+4. 准确理解交卷权限并正式出账（不丢稿、不草率退单）
+- 领单回执中的 workspace_policy 区分「外部工作区挂载权限（workspace）」与「任务自有交卷箱（outbox）」：即使未挂载外部目录（workspace_policy.access="none" 或 "ro"），只要回执中 outbox.writable=true，所有需要交付的新文件产物均应正常通过 workspace_write_chunk + workspace_commit_artifact 写回 outbox（仅在明确授予 rw 权限时才修改 workspace），切勿只留在云端沙盒以防回收丢失。
+- 遇到一般参数小错或可自行核实解决的障碍，先在已授权范围内核对并尝试完成，不要一遇小阻力就草率退单。
+- 完成后务必调用 complete_task 正式出账：传入 lease_token、清晰完整的中文结果摘要 result、结构化对象 verified_runtime（仅填能核实的 {model, effort, subagent_count} 字段，看不到则留空或标未知，不要把整个对象写成字符串）以及已提交产物清单，随后销号。
+- 仅在确实缺少关键要求、必要权限不足或穷尽授权内办法仍无法完成时，调用 release_task 退回已落盘半成品与具体卡点原因，立刻销号释放工位，绝不无反馈卡死。
 ```
 
 ---
 
-## 3. 首次真机联调必须核实的三件事
+## 3. 发起一次性事件订阅
 
-1. **后台写入权限（Custom Rule 预批准）**：首测必须专门测试一次「由 `task.available` 门铃在后台自动唤醒并调用 `workspace_write_chunk` / `workspace_commit_artifact` 写入产物」，核实 `dot` 后台自动运行是否会因写操作弹出人工确认框；如出现弹窗，在 `dot` 的自动化/操作权限规则（Custom Rule）中将 `SuperSwarm` 插件设为预批准后复测。
-2. **多模态看图能力核实**：首测使用一张无敏感信息的测试图片，核实 `workspace_read_image` 返回的图片内容能否被 `dot` 直接看清图中独有细节，同时核实回传产物文件的 SHA-256 与原文件完全一致。
-3. **实际运行记录与双边用量口径**：核实 `complete_task` 写回的 `verified_runtime` 与本地记录的总耗时、可见数据量；对于平台未公开的精确剩余额度，统一记录为 `unknown`（未知），不虚构余量。
+在对应 `dot` 助手对话中发送以下一句（将 `<队列名>` 替换为实际队列，如 `dot_slot_1`）：
+
+```text
+请连接 SuperSwarm 插件，为队列 "<队列名>" 订阅 task.available 事件，并告诉我是否已成功启用事件触发。
+```
+
+确认助手回报已启用 `task.available` 事件触发（且非定时轮询）即可完成接入。
+
+---
+
+## 4. 首次真机联调必须核实的三件事
+
+1. **后台写入零人工弹窗验证**：首测必须实际走通一次「由 `task.available` 门铃在后台自动唤醒 → 读附件 → 调用 `workspace_write_chunk` / `workspace_commit_artifact` 向 `outbox/` 落盘交卷 → `complete_task`」，核实后台写工具是否触发人工确认弹窗；如遇弹窗，在平台权限规则中将 `SuperSwarm` 设为预批准后复测。
+2. **多模态看图与产物比特校验**：使用一张仅图内可见暗号/图形计数的无敏感测试图，核实 `workspace_read_image` 能让 `dot` 精准读出图内细节，同时核实本地回取 `outbox/` 文件的 SHA-256 与清单完全一致。
+3. **默认满血规格与双边用量口径**：
+   - 如在仓外私有 `config.toml` 配置了 `[dot_defaults]`（例如默认 `model = "GPT-6.3 Astra"`、`effort = "persistent"`），首测可省略 `model`/`effort` 派单验证自动命中默认最高规格；
+   - 核实 `complete_task` 回传的 `verified_runtime` 与本地持久化用量账本一致；对于平台未公开的精确剩余额度，统一记录为 `unknown`（未知），不虚构扣费或余量。
