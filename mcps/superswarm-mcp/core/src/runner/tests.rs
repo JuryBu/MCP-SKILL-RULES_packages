@@ -6,6 +6,7 @@ use crate::{App, Tx, phase, sha, token};
 use super::{Credentials, Policy, lease, presence};
 
 mod many;
+mod quota;
 mod r2;
 mod recovery;
 

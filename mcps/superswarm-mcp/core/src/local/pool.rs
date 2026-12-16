@@ -614,6 +614,22 @@ impl<'config> Pool<'config> {
         })
     }
 
+    pub(super) fn observed_accounts(&self, tx: &Tx<'_>) -> impl Iterator<Item = Result<Value>> {
+        self.accounts
+            .iter()
+            .filter(|account| account["principal_id"].as_str().is_some_and(ident))
+            .map(move |account| {
+                let mut item = self.account_view(account);
+                if account["provider"] == "gemini_web"
+                    && let Some(slot_id) = account["principal_id"].as_str()
+                    && let Some(sample) = crate::runner::quota::latest(tx, slot_id)?
+                {
+                    item["quota_observation"] = serde_json::to_value(sample)?;
+                }
+                Ok(item)
+            })
+    }
+
     pub(super) fn accounts_view(&self) -> Vec<Value> {
         self.accounts
             .iter()
@@ -722,8 +738,8 @@ pub(super) fn status(app: &App, include_usage: bool, include_slots: bool) -> Res
         response["runners_truncated"] = json!(response["runners"].as_array().map_or(0, Vec::len) < pool.runners.len());
         if include_slots {
             response["slots"] = json!([]);
-            for account in pool.accounts.iter().filter(|account| account["principal_id"].as_str().is_some_and(ident)) {
-                if !append(&mut response, "slots", pool.account_view(account)) { break; }
+            for account in pool.observed_accounts(tx) {
+                if !append(&mut response, "slots", account?) { break; }
             }
             response["slots_truncated"] = json!(response["slots"].as_array().map_or(0, Vec::len) < pool.accounts.len());
         }

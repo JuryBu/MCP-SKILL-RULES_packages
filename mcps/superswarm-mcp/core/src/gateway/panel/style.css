@@ -86,6 +86,18 @@ meter::-moz-meter-bar { background:var(--ink) }
 .facts strong { font-size:15px }
 .facts span:last-child:nth-child(odd) { grid-column:span 2 }
 #accounts .grid { grid-template-columns:1.4fr 1.6fr 1fr 1fr 1fr }
+.grid .quota-empty { display:inline; margin-left:10px; white-space:nowrap }
+.quota {
+  grid-column:1 / -1; display:grid; grid-template-columns:1fr 1.2fr 1.2fr;
+  align-items:center; gap:14px 30px; padding:12px 18px;
+  background:#fffdf6; border-left:4px solid var(--yellow)
+}
+.quota-meta strong { font:900 15px var(--digits); letter-spacing:.055em }
+.quota-meta small { margin-top:5px }
+.usage-bar > div { display:flex; align-items:baseline; justify-content:space-between; gap:8px }
+.usage-bar b { font:700 20px/1.25 var(--digits) }
+.usage-bar meter { margin:5px 0 }
+.usage-bar small { margin-top:5px }
 #ongoing { max-width:none; color:var(--ink) }
 #active .grid { grid-template-columns:1.1fr 1.1fr 1fr 1.65fr .85fr }
 #active .grid small { font-weight:normal }
@@ -94,6 +106,8 @@ meter::-moz-meter-bar { background:var(--ink) }
 #pager { margin-top:14px }
 .empty { padding:18px 0; color:var(--muted); border-bottom:1px solid var(--line) }
 @media(max-width:920px) {
+  .quota { gap:12px 20px; padding:12px }
+  .grid .quota-empty { display:block; margin-left:0 }
   #totals { grid-template-columns:repeat(3,1fr) }
   .pool { padding-right:16px }
   .pool + .pool { padding-left:16px }
@@ -105,6 +119,10 @@ meter::-moz-meter-bar { background:var(--ink) }
   .record .grid strong { font-size:14px }
 }
 @media(max-width:740px) {
+  .quota { grid-template-columns:1fr 1fr }
+  .quota-meta { grid-column:1 / -1; display:flex; flex-wrap:wrap; align-items:baseline; gap:5px 12px }
+  .quota-meta small { margin-top:0 }
+  .grid .quota-empty { display:inline; margin-left:12px }
   body { width:90%; font-size:15px }
   header { padding:16px 0 10px }
   nav { margin:0; width:100%; gap:20px; font-size:14px }
@@ -133,6 +151,9 @@ meter::-moz-meter-bar { background:var(--ink) }
   .facts,#accounts .grid,#active .grid,#runners .grid,#ingress .grid { grid-template-columns:1fr 1fr; padding:11px 8px; gap:12px }
   #accounts .grid span:first-child { grid-column:1 / -1 }
   select,button { padding:6px 9px; min-height:42px }
+}
+@media(max-width:520px) {
+  .quota { grid-template-columns:1fr }
 }
 @media(prefers-reduced-motion:no-preference) {
   #board,.facts { animation:enter .24s ease-out }

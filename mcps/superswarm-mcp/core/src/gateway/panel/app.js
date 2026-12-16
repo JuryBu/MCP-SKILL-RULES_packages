@@ -69,6 +69,40 @@ function list(name, items, view, empty) {
   if (!items.length) find(name).append(element("p", empty, "empty"));
 }
 
+const quotaDate = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+});
+
+function usageBar(label, percent, reset, now) {
+  const block = element("div", null, "usage-bar");
+  const heading = element("div");
+  const expired = reset != null && reset <= now;
+  heading.append(element("strong", label), element("b", number(percent, "%"), percent === 100 && !expired ? "warn" : ""));
+  block.append(heading);
+  if (percent != null) {
+    const bar = element("meter");
+    bar.max = 100;
+    bar.value = percent;
+    bar.setAttribute("aria-label", label + "已使用");
+    block.append(bar);
+  }
+  const timing = reset == null ? "重置时间未知" :
+    (expired ? "已过重置时间 · " : "重置于 ") + quotaDate.format(reset);
+  block.append(element("small", timing));
+  return block;
+}
+
+function quotaRow(sample, now) {
+  const row = element("div", null, "quota");
+  const meta = element("div", null, "quota-meta");
+  const tier = sample.plan_tier === "unknown" ? "方案未知" : sample.plan_tier.toUpperCase();
+  meta.append(element("strong", tier), element("small", "采样于 " + quotaDate.format(sample.observed_at)));
+  row.append(meta,
+    usageBar("当前用量", sample.current_used_pct, sample.current_reset_at_ms, now),
+    usageBar("每周限额", sample.weekly_used_pct, sample.weekly_reset_at_ms, now));
+  return row;
+}
+
 function renderLive(data) {
   find("capacity").replaceChildren(...Object.keys(services).map(provider => capacity(provider, data)));
   const count = Object.values(data.providers).reduce((sum, stats) => sum + stats.held_tasks, 0);
@@ -84,9 +118,13 @@ function renderLive(data) {
     const state = !account.enabled ? "已停用" : cooling ? "冷却至 " + date(account.cooldown_until) :
       account.soft_free ? "可接单" : account.hard_free ? "常规名额已满" :
       account.held_units >= account.hard_cap ? "已满" : "暂不可用";
-    return [field(services[account.provider], account.id), field("账号状态", state, cooling),
+    const identity = field(services[account.provider], account.id);
+    const fields = [identity, field("账号状态", state, cooling),
       field("已占用", number(account.held_units)), field("常规空位", number(account.soft_free) + " / " + account.soft_cap),
       field("最多可用", number(account.hard_free) + " / " + account.hard_cap)];
+    if (account.quota_observation) fields.push(quotaRow(account.quota_observation, data.at));
+    else identity.append(element("small", "用量未上报", "quota-empty"));
+    return fields;
   }, "尚未添加账号。");
   list("runners", data.runners, runner => {
     const name = {training:"训练机 · 主用",dev_fallback:"开发机 · 备用"}[runner.role] || "其他设备";

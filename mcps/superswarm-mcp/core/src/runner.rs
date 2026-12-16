@@ -17,6 +17,7 @@ use crate::{App, Tx, ident, now, sha};
 mod attachment;
 mod lease;
 mod presence;
+pub(crate) mod quota;
 #[cfg(test)]
 mod tests;
 
@@ -177,6 +178,8 @@ struct SlotReport {
     #[serde(default)]
     cdp_port: Option<u16>,
     state: String,
+    #[serde(default, skip_serializing, deserialize_with = "quota::decode")]
+    quota_observation: Option<quota::Observation>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

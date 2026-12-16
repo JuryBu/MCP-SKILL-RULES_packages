@@ -416,12 +416,16 @@ pub(super) fn heartbeat(
         );
     }
     for registered in &mut runner.slots {
-        registered.state = request
+        let report = request
             .slots
             .iter()
-            .find(|slot| slot.slot_id == registered.slot_id)
-            .map_or("disabled", |report| report.state.as_str())
+            .find(|slot| slot.slot_id == registered.slot_id);
+        registered.state = report
+            .map_or("disabled", |slot| slot.state.as_str())
             .to_owned();
+        if let Some(sample) = report.and_then(|slot| slot.quota_observation.as_ref()) {
+            super::quota::record(tx, &registered.slot_id, sample, at)?;
+        }
     }
     runner.heartbeat_seq = Some(request.heartbeat_seq);
     runner.last_seen_at = at;

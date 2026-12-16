@@ -29,18 +29,21 @@ pub(crate) fn snapshot(
                 "artifacts":task["manifest"].as_array().map_or(0,Vec::len)
             }));
         })?;
-        let accounts = pool.accounts_view().into_iter().filter_map(|account| {
-            let source = account["provider"].as_str().filter(|source| pool::PROVIDERS.contains(source))?;
-            Some(json!({
+        let mut accounts = Vec::new();
+        for account in pool.observed_accounts(tx) {
+            let account = account?;
+            let Some(source) = account["provider"].as_str().filter(|source| pool::PROVIDERS.contains(source)) else { continue; };
+            accounts.push(json!({
                 "id":label(&account, "principal_id"),
                 "provider":source,
+                "quota_observation":account["quota_observation"],
                 "enabled":account["enabled"] == true,
                 "cooldown_until":account["cooldown_until"].as_u64(),
                 "held_units":account["held_units"],
                 "soft_cap":account["soft_cap"], "hard_cap":account["hard_cap"],
                 "soft_free":account["soft_free"], "hard_free":account["hard_free"]
-            }))
-        }).collect::<Vec<_>>();
+            }));
+        }
         let runners = pool.runners_view().into_iter().map(|runner| {
             let role = match runner["machine_role"].as_str() {
                 Some("training") => "training",
