@@ -19,12 +19,14 @@ import {
   MACHINE_ROLES,
   PROGRESS_PHASES,
   RECONCILE_ACTIONS,
+  SLOT_STATES,
 } from '../constants.mjs';
 import { SlotPausedError } from '../browser/gemini-driver.mjs';
 import { sanitizeStringValue } from '../storage/event-logger.mjs';
 import { TERMINAL_STATUSES } from '../storage/runner-ledger.mjs';
 
 const SAFE_TASK_ID_PATTERN = /^[a-zA-Z0-9._-]{1,128}$/;
+const MAX_ACTIVE_LEASES_REPORT = 320;
 
 function normalizeTerminalStatus(raw, fallback = 'released') {
   const s = String(raw ?? '').trim().toLowerCase();
@@ -120,13 +122,27 @@ export class RunnerEngine {
     this.pullLoopPromise = null;
     this.activeHeartbeatPromise = null;
     this._registerPromise = null;
+    // 当前正在挂起的 pull_lease 长轮询与拉单短睡控制器：当某槽早关页或终态释槽且旧长轮询未包含该槽时，毫秒级唤醒重拉
+    this._activePull = null;
+    this._pullSleepController = null;
 
     // taskId -> { taskId, leaseGeneration, slotId, slotFenceGen, state }
     this.activeLeases = new Map();
     // 同 taskId 串行队列（覆盖派发、续聊、关页与重启对账，消除并发竞态）
     this.taskQueues = new Map();
+    // 单槽正在执行前端打开发送的槽位集合（确保单槽同刻开页发送 <=1 页防抢焦，同时允许双槽并行发单）
+    this.slotDispatchInFlight = new Set();
     // 追踪所有在途后台任务 Promise，供 stop() 排空
     this.inFlightWork = new Set();
+
+    // 活跃页在点击发送 4～8s 后异步落地真实会话 URL 时自动补写进本机账本（保障后续 follow_up / 对账）
+    if (this.driver && typeof this.driver.setChatUrlObserver === 'function') {
+      this.driver.setChatUrlObserver(({ taskId, chatUrl }) => {
+        if (taskId && chatUrl && this.activeLeases.has(taskId) && !this.ledger.getChatUrl(taskId)) {
+          this.ledger.setChatUrl(taskId, chatUrl);
+        }
+      });
+    }
   }
 
   getCapabilities() {
@@ -138,25 +154,110 @@ export class RunnerEngine {
     };
   }
 
-  getActiveLeaseSnapshots() {
-    const out = [];
+  /**
+   * 判定槽位当前是否持有任何打开的前端任务页（page_open === true）。
+   */
+  hasOpenPageOnSlot(slotId) {
+    if (!slotId) return false;
     for (const item of this.activeLeases.values()) {
-      out.push({
+      if (item.slotId === slotId && this.driver.hasActivePage(item.taskId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 判定本机处于 BUSY 的槽位是否正在等待网关派发同一任务的关页后续聊（follow_up）：
+   * 核心侧 pull_lease 要求该槽位在心跳中 state=="ready" 且出现在 available_slot_ids 中才会吐出 follow_up，
+   * 同时核心的 occupied / Slot.hold 仍严格禁止向其派发新任务（new_chat）。
+   */
+  isSlotFollowUpReopenEligible(slotId) {
+    if (this.slotDispatchInFlight.has(slotId) || this.hasOpenPageOnSlot(slotId)) {
+      return false;
+    }
+    const slot = this.chromePool.getSlot(slotId);
+    if (!slot || slot.manualLoginActive || slot.state !== SLOT_STATES.BUSY || !slot.activeTaskId) {
+      return false;
+    }
+    const active = this.activeLeases.get(slot.activeTaskId);
+    if (!active || active.slotId !== slotId) {
+      return false;
+    }
+    return !this.driver.hasActivePage(active.taskId) && Boolean(this.ledger.getChatUrl(active.taskId));
+  }
+
+  /**
+   * 判定槽位当前是否可纳入 pull_lease 的 available_slot_ids：
+   * - 严禁同槽并发开两页（slotDispatchInFlight 或仍有 page_open=true 时绝不拉新单）；
+   * - 若该槽无前端开页锁且无暂停/冷却/补登（即使挂有多条已早关页的云端在途任务），可立刻接新单或 follow_up；
+   * - 兼容保守模式下 busy + !page_open + has_chat_url 等待同任务 follow_up 的槽。
+   */
+  isSlotAvailableForPull(slotId) {
+    if (this.slotDispatchInFlight.has(slotId) || this.hasOpenPageOnSlot(slotId)) {
+      return false;
+    }
+    return this.chromePool.isSlotAvailable(slotId) || this.isSlotFollowUpReopenEligible(slotId);
+  }
+
+  /**
+   * 生成上报给远程网关的槽位状态快照：
+   * - 只要槽位当前正在开页发送或存在任意 page_open=true 的任务，必报 busy 严守单槽同刻开页 <=1；
+   * - 对无前端开页锁（含已早关页多云端在途）或等待 follow_up 重开的槽位上报健康态 ready。
+   */
+  getGatewaySlotSnapshots() {
+    return this.chromePool.getSlotSnapshots().map((snap) => {
+      if (this.slotDispatchInFlight.has(snap.slot_id) || this.hasOpenPageOnSlot(snap.slot_id)) {
+        return { ...snap, state: SLOT_STATES.BUSY };
+      }
+      if (this.isSlotFollowUpReopenEligible(snap.slot_id)) {
+        return { ...snap, state: SLOT_STATES.READY };
+      }
+      return snap;
+    });
+  }
+
+  getActiveLeaseSnapshots() {
+    const openItems = [];
+    const cloudItems = [];
+    for (const item of this.activeLeases.values()) {
+      const pageOpen = this.driver.hasActivePage(item.taskId);
+      const snap = {
         task_id: item.taskId,
         lease_generation: item.leaseGeneration,
         slot_id: item.slotId,
         slot_fence_gen: item.slotFenceGen,
-        page_open: this.driver.hasActivePage(item.taskId),
+        message_seq: Number.isFinite(Number(item.messageSeq)) ? Number(item.messageSeq) : 0,
+        page_open: pageOpen,
         has_chat_url: Boolean(this.ledger.getChatUrl(item.taskId)),
-      });
+      };
+      if (pageOpen) {
+        openItems.push(snap);
+      } else {
+        cloudItems.push(snap);
+      }
     }
-    return out;
+    const merged = openItems.concat(cloudItems);
+    return merged.length > MAX_ACTIVE_LEASES_REPORT ? merged.slice(0, MAX_ACTIVE_LEASES_REPORT) : merged;
   }
 
   evaluateAdmission() {
     const mem = this.memoryGuard.evaluateAdmission();
     const activePages = this.driver.getActivePageCount();
-    const pageCapacityAvailable = activePages < this.config.maxBrowserPages;
+    const openPageSlotIds = new Set();
+    for (const item of this.activeLeases.values()) {
+      if (this.driver.hasActivePage(item.taskId) && item.slotId) {
+        openPageSlotIds.add(item.slotId);
+      }
+    }
+    let pendingOpeningSlots = 0;
+    for (const sid of this.slotDispatchInFlight) {
+      if (!openPageSlotIds.has(sid)) {
+        pendingOpeningSlots += 1;
+      }
+    }
+    const effectiveActivePages = activePages + pendingOpeningSlots;
+    const pageCapacityAvailable = effectiveActivePages < this.config.maxBrowserPages;
     const admitNewDispatch = !this.draining && mem.admitNewDispatch && pageCapacityAvailable;
     let reason = mem.reason || 'ok';
     if (this.draining) reason = 'draining';
@@ -165,6 +266,7 @@ export class RunnerEngine {
     return {
       ...mem,
       activePages,
+      effectiveActivePages,
       maxBrowserPages: this.config.maxBrowserPages,
       draining: this.draining,
       admitNewDispatch,
@@ -174,6 +276,21 @@ export class RunnerEngine {
 
   getLocalStatusSnapshot() {
     const admission = this.evaluateAdmission();
+    const cloudCountBySlot = new Map();
+    let cloudInFlightTotal = 0;
+    for (const item of this.activeLeases.values()) {
+      if (!this.driver.hasActivePage(item.taskId)) {
+        cloudInFlightTotal += 1;
+        if (item.slotId) {
+          cloudCountBySlot.set(item.slotId, (cloudCountBySlot.get(item.slotId) || 0) + 1);
+        }
+      }
+    }
+    const detailedSlots = this.chromePool.getDetailedLocalStatus().map((slot) => ({
+      ...slot,
+      dispatching: this.slotDispatchInFlight.has(slot.slot_id),
+      cloud_in_flight_count: cloudCountBySlot.get(slot.slot_id) || 0,
+    }));
     return {
       ok: true,
       runner_id: this.config.runnerId,
@@ -195,12 +312,14 @@ export class RunnerEngine {
       },
       counters: {
         browser_active_pages: admission.activePages,
+        dispatching_slots: this.slotDispatchInFlight.size,
         max_browser_pages: admission.maxBrowserPages,
         active_leases: this.activeLeases.size,
+        cloud_in_flight_leases: cloudInFlightTotal,
       },
       admit_new_dispatch: admission.admitNewDispatch,
       admit_reason: admission.reason,
-      slots: this.chromePool.getDetailedLocalStatus(),
+      slots: detailedSlots,
     };
   }
 
@@ -235,7 +354,7 @@ export class RunnerEngine {
     const res = await this.gateway.register({
       bootInstanceId: this.bootInstanceId,
       capabilities: this.getCapabilities(),
-      slots: this.chromePool.getSlotSnapshots(),
+      slots: this.getGatewaySlotSnapshots(),
     });
     this.sessionGen = Number(res.session_gen || 1);
     if (Number.isFinite(res.heartbeat_interval_sec) && res.heartbeat_interval_sec > 0) {
@@ -256,23 +375,25 @@ export class RunnerEngine {
   }
 
   /**
-   * 启动或重连首拍：把本地 runner-ledger.json 中所有非终态记录批量送网关核对。
+   * 启动或重连首拍：把本地 runner-ledger.json 中所有非终态记录按上限（320 条/批）分页送网关核对。
    */
   async reconcileOnReconnect() {
     const items = this.ledger.buildReconcileItems();
     if (items.length === 0) {
       return { checked: 0, actions: [] };
     }
-    const resp = await this.gateway.reconcileQuery({
-      sessionGen: this.sessionGen,
-      items,
-    });
-    const directives = Array.isArray(resp.directives) ? resp.directives : [];
     const executed = [];
-
-    for (const dir of directives) {
-      const outcome = await this.enqueueTaskWork(dir.task_id, () => this._applyReconcileDirective(dir));
-      executed.push(outcome);
+    for (let offset = 0; offset < items.length; offset += MAX_ACTIVE_LEASES_REPORT) {
+      const batch = items.slice(offset, offset + MAX_ACTIVE_LEASES_REPORT);
+      const resp = await this.gateway.reconcileQuery({
+        sessionGen: this.sessionGen,
+        items: batch,
+      });
+      const directives = Array.isArray(resp.directives) ? resp.directives : [];
+      for (const dir of directives) {
+        const outcome = await this.enqueueTaskWork(dir.task_id, () => this._applyReconcileDirective(dir));
+        executed.push(outcome);
+      }
     }
 
     return { checked: items.length, actions: executed };
@@ -320,13 +441,24 @@ export class RunnerEngine {
     if (action === RECONCILE_ACTIONS.WAIT_OR_HOLD_PAGE) {
       const slotId = localEntry?.slot_id || dir.slot_id;
       if (slotId) {
-        this.chromePool.markSlotBusy(slotId, taskId, { allowRecover: true });
+        const hasOpenPage = this.driver.hasActivePage(taskId);
+        // 当 early_close_verified=true 且本进程并无打开的前端页时，该任务为云端早关页在途态，
+        // 绝不抢占槽位的前端开页锁（允许同槽恢复多条云端在途任务并立即继续接新单）
+        if (!this.earlyCloseVerified || hasOpenPage) {
+          this.chromePool.markSlotBusy(slotId, taskId, { allowRecover: true });
+        }
+        const prevActive = this.activeLeases.get(taskId);
+        const mergedMsgSeq = Math.max(
+          Number(prevActive?.messageSeq ?? 0),
+          Number.isFinite(messageSeq) ? messageSeq : 0,
+        );
         this.activeLeases.set(taskId, {
           taskId,
           leaseGeneration: leaseGen,
           slotId,
           slotFenceGen: Number(localEntry?.slot_fence_gen || dir.slot_fence_gen || 0),
-          state: 'waiting_cloud',
+          messageSeq: mergedMsgSeq,
+          state: hasOpenPage ? 'waiting_cloud' : 'early_closed_cloud',
         });
       }
       return { task_id: taskId, action, result: 'held' };
@@ -411,6 +543,7 @@ export class RunnerEngine {
           leaseGeneration: leaseGen,
           slotId,
           slotFenceGen: Number(localEntry?.slot_fence_gen || 0),
+          messageSeq: Number.isFinite(messageSeq) ? messageSeq : 0,
           state: 'waiting_cloud',
         });
         await this.reportProgressSafe({
@@ -479,7 +612,7 @@ export class RunnerEngine {
       memLoadPct: admission.memLoadPct,
       admitNewDispatch: admission.admitNewDispatch,
       browserActivePages: admission.activePages,
-      slots: this.chromePool.getSlotSnapshots(),
+      slots: this.getGatewaySlotSnapshots(),
       activeLeases: this.getActiveLeaseSnapshots(),
     });
     return { admission, response: resp };
@@ -502,6 +635,38 @@ export class RunnerEngine {
     }
   }
 
+  /**
+   * 当槽位刚完成早关页/终态释放并回到可用态时，精准唤醒拉单循环：
+   * - 若 pullLoop 正在短睡（如 no_free_slots / max_browser_pages_reached），立即打断休眠；
+   * - 若 pullLoop 正挂着旧的 25s 长轮询，且该旧长轮询上报的 available_slot_ids 未包含新释放的可用槽位，
+   *   则主动 Abort 旧长轮询并以 0ms 延迟重发包含最新可用槽位集合的新 pull_lease（绝不误伤已含该槽的长轮询）。
+   */
+  wakePullLoopForSlots(slotIds = null, reason = 'slot_ready') {
+    if (!this.running || this.draining) return false;
+    let woke = false;
+
+    if (this._pullSleepController && !this._pullSleepController.signal.aborted) {
+      this._pullSleepController.abort();
+      woke = true;
+    }
+
+    if (this._activePull && !this._activePull.controller.signal.aborted) {
+      const candidates = Array.isArray(slotIds) && slotIds.length > 0
+        ? slotIds
+        : this.config.slots.map((s) => s.slotId);
+      const hasNewlyUncoveredReadySlot = candidates.some(
+        (id) => id && this.isSlotAvailableForPull(id) && !this._activePull.availableSlotIds.has(id),
+      );
+      if (hasNewlyUncoveredReadySlot) {
+        this._activePull.refreshed = true;
+        this._activePull.refreshReason = reason;
+        this._activePull.controller.abort();
+        woke = true;
+      }
+    }
+    return woke;
+  }
+
   async _runHeartbeatInternal({ waitForSteers = false } = {}) {
     const { admission, response: resp } = await this._sendHeartbeatPayload();
 
@@ -517,9 +682,35 @@ export class RunnerEngine {
 
     const releasePages = Array.isArray(resp.release_pages) ? resp.release_pages : [];
     let releasedAny = false;
+    let earlyClosedAny = false;
+    const releasedSlotIds = new Set();
     for (const rel of releasePages) {
+      const slotHint = this.activeLeases.get(rel.task_id)?.slotId
+        || this.ledger.getTask(rel.task_id)?.slot_id
+        || rel.slot_id
+        || null;
       const ok = await this.enqueueTaskWork(rel.task_id, () => this.handleReleasePageDirective(rel));
-      if (ok) releasedAny = true;
+      if (ok) {
+        releasedAny = true;
+        if (slotHint) releasedSlotIds.add(slotHint);
+        if (String(rel.reason || '').trim().toLowerCase() === 'early_close_after_claim') {
+          earlyClosedAny = true;
+        }
+      }
+    }
+
+    // 收到 early_close_after_claim 关完页后立即补发一拍确认心跳（回报 page_open=false、has_chat_url 与槽位 ready），
+    // 使网关无需干等下一轮心跳周期即可秒派下一单；紧接着唤醒挂起中的旧长轮询立即重拉最新可用槽位
+    if (earlyClosedAny && !this.draining) {
+      await this._sendHeartbeatPayload().catch((err) => {
+        this.eventLogger?.emit('early_close_confirm_heartbeat_error', { error: err?.message || 'unknown' }, 'warn');
+      });
+    }
+    if (releasedAny && !this.draining && releasedSlotIds.size > 0) {
+      this.wakePullLoopForSlots(
+        Array.from(releasedSlotIds),
+        earlyClosedAny ? 'early_close_heartbeat_confirmed' : 'terminal_page_released',
+      );
     }
 
     const steers = Array.isArray(resp.steer_dispatches) ? resp.steer_dispatches : [];
@@ -578,50 +769,161 @@ export class RunnerEngine {
       return false;
     }
 
-    await this.driver.releasePage(taskId).catch(() => {});
+    const reasonStr = String(rel.reason || 'completed').trim();
+    const isEarlyCloseAfterClaim = reasonStr.toLowerCase() === 'early_close_after_claim';
+    if (isEarlyCloseAfterClaim && !this.earlyCloseVerified) {
+      // 若开发机热切新核心未触发重注册但网关已下发早关指令，本机自动同步早关态标志
+      this.earlyCloseVerified = true;
+    }
+
+    // 板 #33 反例防线：仅针对 early_close_after_claim，若携带的 message_seq 落后于当前页面的发送序号，
+    // 严禁关闭刚为续聊（follow_up / steer）打开的新页；终态释放仍按原 (task_id, lease_generation) 放行。
+    if (isEarlyCloseAfterClaim && rel.message_seq !== undefined && rel.message_seq !== null) {
+      const relMsgSeq = Number(rel.message_seq);
+      const currentMsgSeq = Number(active?.messageSeq ?? 0);
+      if (Number.isFinite(relMsgSeq) && relMsgSeq < currentMsgSeq) {
+        this.eventLogger?.emit('ignore_stale_early_close_message_seq', {
+          task_id: taskId,
+          lease_generation: leaseGen,
+          stale_message_seq: relMsgSeq,
+          current_message_seq: currentMsgSeq,
+        }, 'warn');
+        return false;
+      }
+    }
+
+    // 关页前最后补抓一次活跃页最新具体会话 URL 并落盘，避免异步路由刚生成即关页导致后续续聊 CHAT_URL_MISSING
+    if (!this.ledger.getChatUrl(taskId) && typeof this.driver.captureActiveChatUrl === 'function') {
+      const capturedUrl = await this.driver.captureActiveChatUrl(taskId).catch(() => null);
+      if (capturedUrl) {
+        this.ledger.setChatUrl(taskId, capturedUrl);
+      }
+    }
+
+    const hadOpenPage = this.driver.hasActivePage(taskId);
+    const closedOk = await this.driver.releasePage(taskId).catch(() => false);
+    const stillOpen = this.driver.hasActivePage(taskId);
     const slotId = active?.slotId || localEntry?.slot_id || rel.slot_id;
+
+    if (hadOpenPage && (!closedOk || stillOpen)) {
+      // 浏览器页未证实关闭成功：严禁释放槽位开页锁或谎报 page_open=false，保留留待下拍重关
+      this.eventLogger?.emit('page_release_close_unconfirmed', {
+        task_id: taskId,
+        lease_generation: leaseGen,
+        slot_id: slotId,
+        reason: reasonStr,
+      }, 'warn');
+      return false;
+    }
+
     if (slotId) {
       this.chromePool.markSlotIdle(slotId, taskId);
     }
+    this.cleanupTaskAttachments(taskId);
+
+    if (isEarlyCloseAfterClaim) {
+      // 自动早关页（云端已认领，仅关前端 Chrome 页释放内存与槽位开页名额）：
+      // 严禁清账本或移出 activeLeases，保持 page_open=false, has_chat_url=true 直至终态到达
+      const existingLease = this.activeLeases.get(taskId);
+      if (existingLease) {
+        existingLease.state = 'early_closed_cloud';
+        if (leaseGen > existingLease.leaseGeneration) {
+          existingLease.leaseGeneration = leaseGen;
+        }
+      } else if (slotId) {
+        this.activeLeases.set(taskId, {
+          taskId,
+          leaseGeneration: leaseGen,
+          slotId,
+          slotFenceGen: Number(localEntry?.slot_fence_gen || rel.slot_fence_gen || 0),
+          messageSeq: Number.isFinite(Number(rel.message_seq)) ? Number(rel.message_seq) : 0,
+          state: 'early_closed_cloud',
+        });
+      }
+      this.eventLogger?.emit('page_early_closed', {
+        task_id: taskId,
+        lease_generation: leaseGen,
+        slot_id: slotId,
+        reason: reasonStr,
+        has_chat_url: Boolean(this.ledger.getChatUrl(taskId)),
+      });
+      return true;
+    }
+
     this.activeLeases.delete(taskId);
     this.ledger.markTerminal({
       taskId,
       leaseGeneration: leaseGen,
       terminalStatus: normalizeTerminalStatus(rel.reason, 'released'),
     });
-    this.cleanupTaskAttachments(taskId);
     this.eventLogger?.emit('page_released', {
       task_id: taskId,
       lease_generation: leaseGen,
       slot_id: slotId,
-      reason: rel.reason || 'completed',
+      reason: reasonStr || 'completed',
     });
     return true;
   }
 
   /**
    * 单次长轮询拉单并执行（满足内存红线与非 drain 条件才发 pull_lease）。
+   * - asyncDispatch=false（默认，供同步单测）：等待本次 handleLease 完成后返回 outcome；
+   * - asyncDispatch=true（供常驻循环）：同步锁定目标槽位后后台派发，使多槽可真并行发单不互相阻塞。
    */
-  async pullAndProcessOnce({ waitMs = null, signal = null } = {}) {
+  async pullAndProcessOnce({ waitMs = null, signal = null, asyncDispatch = false } = {}) {
     const admission = this.evaluateAdmission();
     if (!admission.admitNewDispatch) {
       return { pulled: false, skippedReason: admission.reason, admission };
     }
     const availableSlotIds = this.config.slots
       .map((s) => s.slotId)
-      .filter((id) => this.chromePool.isSlotAvailable(id));
+      .filter((id) => this.isSlotAvailableForPull(id));
     if (availableSlotIds.length === 0) {
       return { pulled: false, skippedReason: 'no_free_slots', admission };
     }
 
     const requestId = `pull_${this.config.runnerId}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    const res = await this.gateway.pullLease({
-      sessionGen: this.sessionGen,
-      requestId,
-      availableSlotIds,
-      waitMs: waitMs ?? this.config.pullLeaseTimeoutMs,
-      signal,
-    });
+    const pullController = new AbortController();
+    const onOuterAbort = () => pullController.abort();
+    if (signal) {
+      if (signal.aborted) {
+        const abortErr = new Error('pull aborted');
+        abortErr.code = 'ABORT_ERR';
+        throw abortErr;
+      }
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    const pullState = {
+      controller: pullController,
+      availableSlotIds: new Set(availableSlotIds),
+      refreshed: false,
+      refreshReason: null,
+    };
+    this._activePull = pullState;
+
+    let res;
+    try {
+      res = await this.gateway.pullLease({
+        sessionGen: this.sessionGen,
+        requestId,
+        availableSlotIds,
+        waitMs: waitMs ?? this.config.pullLeaseTimeoutMs,
+        signal: pullController.signal,
+      });
+    } catch (err) {
+      if (pullState.refreshed && this.running && !signal?.aborted) {
+        return { pulled: false, skippedReason: 'slot_ready_refresh', admission };
+      }
+      throw err;
+    } finally {
+      if (this._activePull === pullState) {
+        this._activePull = null;
+      }
+      if (signal) {
+        signal.removeEventListener('abort', onOuterAbort);
+      }
+    }
+
     if (isSessionRenewRequired(res)) {
       this.eventLogger?.emit('pull_session_renew_required', { session_gen: this.sessionGen }, 'warn');
       await this.ensureRegistered();
@@ -631,8 +933,39 @@ export class RunnerEngine {
       return { pulled: false, skippedReason: 'empty_lease', admission };
     }
 
-    const outcome = await this.enqueueTaskWork(res.lease.task_id, () => this.handleLease(res.lease));
-    return { pulled: true, lease: res.lease, outcome, admission };
+    const leaseSlotId = res.lease.slot_id;
+    const runLease = () => this.enqueueTaskWork(res.lease.task_id, () => this.handleLease(res.lease));
+
+    if (asyncDispatch) {
+      if (leaseSlotId) {
+        this.slotDispatchInFlight.add(leaseSlotId);
+      }
+      const workPromise = this.trackBackgroundWork(
+        Promise.resolve()
+          .then(runLease)
+          .finally(() => {
+            if (leaseSlotId) {
+              this.slotDispatchInFlight.delete(leaseSlotId);
+              if (this.isSlotAvailableForPull(leaseSlotId)) {
+                this.wakePullLoopForSlots([leaseSlotId], 'dispatch_finished_slot_ready');
+              }
+            }
+          }),
+      );
+      return { pulled: true, lease: res.lease, outcome: { status: 'dispatched_async' }, workPromise, admission };
+    }
+
+    if (leaseSlotId) {
+      this.slotDispatchInFlight.add(leaseSlotId);
+    }
+    try {
+      const outcome = await runLease();
+      return { pulled: true, lease: res.lease, outcome, admission };
+    } finally {
+      if (leaseSlotId) {
+        this.slotDispatchInFlight.delete(leaseSlotId);
+      }
+    }
   }
 
   /**
@@ -670,9 +1003,19 @@ export class RunnerEngine {
       return { status: 'blocked_duplicate_already_permitted' };
     }
 
-    // 2. 防止长轮询 TOCTOU 期间槽位已暂停/忙碌：绝不覆写暂停或占用态
-    if (!this.chromePool.isSlotAvailable(slotId)) {
-      const slotState = this.chromePool.getSlot(slotId)?.state || 'unavailable';
+    // 2. 防止长轮询 TOCTOU 期间槽位已暂停/忙碌：绝不覆写暂停或被其他任务占用的槽位；
+    //    但允许同任务的关页后续聊（follow_up）复用该任务已持有的槽位。
+    const slotRec = this.chromePool.getSlot(slotId);
+    const allowSameTaskFollowUp = Boolean(
+      actionKind === ACTION_KINDS.FOLLOW_UP &&
+      slotRec &&
+      !slotRec.manualLoginActive &&
+      slotRec.state === SLOT_STATES.BUSY &&
+      slotRec.activeTaskId === taskId &&
+      !this.driver.hasActivePage(taskId),
+    );
+    if (this.hasOpenPageOnSlot(slotId) || (!this.chromePool.isSlotAvailable(slotId) && !allowSameTaskFollowUp)) {
+      const slotState = this.hasOpenPageOnSlot(slotId) ? SLOT_STATES.BUSY : (slotRec?.state || 'unavailable');
       await this.reportProgressSafe({
         taskId,
         leaseGeneration,
@@ -708,11 +1051,20 @@ export class RunnerEngine {
     }
 
     this.chromePool.markSlotBusy(slotId, taskId);
+    const prevLease = this.activeLeases.get(taskId);
+    const prevLeaseMsgSeq = prevLease && Number(prevLease.leaseGeneration) === leaseGeneration
+      ? Number(prevLease.messageSeq ?? 0)
+      : null;
+    const nextMsgSeq = Math.max(
+      prevLeaseMsgSeq ?? 0,
+      Number.isFinite(messageSeq) ? messageSeq : 0,
+    );
     this.activeLeases.set(taskId, {
       taskId,
       leaseGeneration,
       slotId,
       slotFenceGen,
+      messageSeq: nextMsgSeq,
       state: 'dispatching',
     });
 
@@ -768,6 +1120,7 @@ export class RunnerEngine {
           deniedReason: dispatchRes.deniedReason,
           gateState,
           keepSlotOnFailure: false,
+          fallbackMessageSeq: prevLeaseMsgSeq,
         });
       }
 
@@ -801,6 +1154,7 @@ export class RunnerEngine {
         slotId,
         gateState,
         keepSlotOnFailure: false,
+        fallbackMessageSeq: prevLeaseMsgSeq,
       });
     }
   }
@@ -895,6 +1249,10 @@ export class RunnerEngine {
         messageSeq,
         chatUrl: res.chatUrl || this.ledger.getChatUrl(taskId),
       });
+      const steerLease = this.activeLeases.get(taskId);
+      if (steerLease && Number(steerLease.leaseGeneration) === leaseGeneration) {
+        steerLease.messageSeq = Math.max(Number(steerLease.messageSeq ?? 0), Number.isFinite(messageSeq) ? messageSeq : 0);
+      }
       await this.reportProgressSafe({
         taskId,
         leaseGeneration,
@@ -932,6 +1290,7 @@ export class RunnerEngine {
     deniedReason,
     gateState,
     keepSlotOnFailure,
+    fallbackMessageSeq = null,
   }) {
     if (gateState.permitPersisted || deniedReason === 'already_permitted_replay' || deniedReason === 'local_already_permitted') {
       this.ledger.markPhase({
@@ -972,6 +1331,19 @@ export class RunnerEngine {
         leaseGeneration,
         terminalStatus: 'released',
       });
+      this.cleanupTaskAttachments(taskId);
+    } else if (!keepSlotOnFailure && hasOtherPermitted && !this.driver.hasActivePage(taskId)) {
+      // 续聊未过门控但前序消息仍在云端在途：保留 activeLeases，早关模式下释放前端开页锁并还原前序 message_seq
+      if (this.earlyCloseVerified) {
+        this.chromePool.markSlotIdle(slotId, taskId);
+      }
+      const existingLease = this.activeLeases.get(taskId);
+      if (existingLease) {
+        existingLease.state = 'early_closed_cloud';
+        if (fallbackMessageSeq !== null && Number.isFinite(Number(fallbackMessageSeq))) {
+          existingLease.messageSeq = Number(fallbackMessageSeq);
+        }
+      }
       this.cleanupTaskAttachments(taskId);
     }
     await this.reportProgressSafe({
@@ -1167,12 +1539,23 @@ export class RunnerEngine {
     slotId,
     gateState,
     keepSlotOnFailure = false,
+    fallbackMessageSeq = null,
   }) {
+    const hasOtherPermitted = this.ledger.hasOtherPermittedMessages(taskId, leaseGeneration, messageSeq);
     if (err instanceof SlotPausedError) {
       this.chromePool.pauseSlot(slotId, err.pauseState, err.reason || err.message);
-      if (!keepSlotOnFailure && !gateState.beginSendAttempted && !gateState.permitPersisted) {
+      if (!keepSlotOnFailure && !gateState.beginSendAttempted && !gateState.permitPersisted && !hasOtherPermitted) {
         this.chromePool.markSlotIdle(slotId, taskId);
         this.activeLeases.delete(taskId);
+        this.cleanupTaskAttachments(taskId);
+      } else if (!keepSlotOnFailure && !gateState.beginSendAttempted && !gateState.permitPersisted && hasOtherPermitted && !this.driver.hasActivePage(taskId)) {
+        const existingLease = this.activeLeases.get(taskId);
+        if (existingLease) {
+          existingLease.state = 'early_closed_cloud';
+          if (fallbackMessageSeq !== null && Number.isFinite(Number(fallbackMessageSeq))) {
+            existingLease.messageSeq = Number(fallbackMessageSeq);
+          }
+        }
         this.cleanupTaskAttachments(taskId);
       }
       this.ledger.markPhase({
@@ -1182,6 +1565,14 @@ export class RunnerEngine {
         phase: PROGRESS_PHASES.SLOT_PAUSED,
         errorCode: err.code,
       });
+      this.eventLogger?.emit('dispatch_slot_paused', {
+        task_id: taskId,
+        lease_generation: leaseGeneration,
+        message_seq: messageSeq,
+        slot_id: slotId,
+        reason_code: err.code,
+        error: err.message,
+      }, 'warn');
       await this.reportProgressSafe({
         taskId,
         leaseGeneration,
@@ -1206,6 +1597,14 @@ export class RunnerEngine {
         phase: PROGRESS_PHASES.RECONCILE_UNKNOWN,
         errorCode: code,
       });
+      this.eventLogger?.emit('dispatch_reconcile_unknown', {
+        task_id: taskId,
+        lease_generation: leaseGeneration,
+        message_seq: messageSeq,
+        slot_id: slotId,
+        reason_code: code,
+        error: err?.message || 'unknown',
+      }, 'warn');
       await this.reportProgressSafe({
         taskId,
         leaseGeneration,
@@ -1221,18 +1620,40 @@ export class RunnerEngine {
     }
 
     // 明确处于 begin_send 之前的普通失败：安全回收槽位与临时附件
-    if (!keepSlotOnFailure && !this.ledger.hasOtherPermittedMessages(taskId, leaseGeneration, messageSeq)) {
+    if (!keepSlotOnFailure && !hasOtherPermitted) {
       this.chromePool.markSlotIdle(slotId, taskId);
       this.activeLeases.delete(taskId);
       this.cleanupTaskAttachments(taskId);
+    } else if (!keepSlotOnFailure && hasOtherPermitted && !this.driver.hasActivePage(taskId)) {
+      if (this.earlyCloseVerified) {
+        this.chromePool.markSlotIdle(slotId, taskId);
+      }
+      const existingLease = this.activeLeases.get(taskId);
+      if (existingLease) {
+        existingLease.state = 'early_closed_cloud';
+        if (fallbackMessageSeq !== null && Number.isFinite(Number(fallbackMessageSeq))) {
+          existingLease.messageSeq = Number(fallbackMessageSeq);
+        }
+      }
+      this.cleanupTaskAttachments(taskId);
     }
+    const errCode = err?.code || 'DISPATCH_ERROR';
     this.ledger.markPhase({
       taskId,
       leaseGeneration,
       messageSeq,
       phase: PROGRESS_PHASES.DISPATCH_FAILED,
-      errorCode: err?.code || 'DISPATCH_ERROR',
+      errorCode: errCode,
     });
+    this.eventLogger?.emit('dispatch_failed', {
+      task_id: taskId,
+      lease_generation: leaseGeneration,
+      message_seq: messageSeq,
+      slot_id: slotId,
+      reason_code: errCode,
+      error_name: err?.name || 'Error',
+      error: err?.message || 'dispatch_error',
+    }, 'warn');
     await this.reportProgressSafe({
       taskId,
       leaseGeneration,
@@ -1240,7 +1661,7 @@ export class RunnerEngine {
       opId,
       slotId,
       phase: PROGRESS_PHASES.DISPATCH_FAILED,
-      reasonCode: err?.code || 'DISPATCH_ERROR',
+      reasonCode: errCode,
       retryable: true,
       detail: err?.message || 'dispatch_error',
     });
@@ -1352,20 +1773,50 @@ export class RunnerEngine {
     if (this.heartbeatTimer.unref) this.heartbeatTimer.unref();
   }
 
+  async _sleepPullLoop(ms) {
+    if (!this.running || this.abortController?.signal?.aborted) return;
+    const wakeController = new AbortController();
+    this._pullSleepController = wakeController;
+    const outerSignal = this.abortController?.signal;
+    const onOuterAbort = () => wakeController.abort();
+    if (outerSignal) {
+      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    try {
+      await sleep(ms, wakeController.signal).catch(() => {});
+    } finally {
+      if (this._pullSleepController === wakeController) {
+        this._pullSleepController = null;
+      }
+      if (outerSignal) {
+        outerSignal.removeEventListener('abort', onOuterAbort);
+      }
+    }
+  }
+
   async runPullLoop() {
     let backoffMs = DEFAULTS.BACKOFF_BASE_MS;
     while (this.running) {
       try {
         const pullStartedAt = Date.now();
-        const res = await this.pullAndProcessOnce({ signal: this.abortController.signal });
+        const res = await this.pullAndProcessOnce({
+          signal: this.abortController.signal,
+          asyncDispatch: true,
+        });
         const pullElapsedMs = Date.now() - pullStartedAt;
         backoffMs = DEFAULTS.BACKOFF_BASE_MS;
         if (!res.pulled) {
-          if (res.skippedReason !== 'empty_lease') {
-            await sleep(1500, this.abortController.signal).catch(() => {});
+          if (res.skippedReason === 'slot_ready_refresh') {
+            // 新释放槽位主动唤醒：零退避立刻带最新 available_slot_ids 重拉
+            continue;
+          }
+          if (res.skippedReason === 'no_free_slots' || res.skippedReason === 'max_browser_pages_reached') {
+            await this._sleepPullLoop(300);
+          } else if (res.skippedReason !== 'empty_lease') {
+            await this._sleepPullLoop(1500);
           } else if (this.fastEmptyPullBackoffMs > 0 && pullElapsedMs < this.fastEmptyPullThresholdMs) {
             // 网关秒返空租约（如暂未准入、冷却或排空态）时主动退避，避免紧循环刷爆拉单计数
-            await sleep(this.fastEmptyPullBackoffMs, this.abortController.signal).catch(() => {});
+            await this._sleepPullLoop(this.fastEmptyPullBackoffMs);
           }
         }
       } catch (err) {
@@ -1392,7 +1843,7 @@ export class RunnerEngine {
           error: err?.message || 'unknown',
           backoff_ms: backoffMs,
         }, 'warn');
-        await sleep(backoffMs, this.abortController.signal).catch(() => {});
+        await this._sleepPullLoop(backoffMs);
         backoffMs = Math.min(backoffMs * 2, DEFAULTS.BACKOFF_MAX_MS);
       }
     }

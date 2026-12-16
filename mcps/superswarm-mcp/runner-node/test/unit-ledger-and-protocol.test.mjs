@@ -25,9 +25,13 @@ import { RunnerLedger } from '../src/storage/runner-ledger.mjs';
 import { JobLauncher } from '../src/system/job-launcher.mjs';
 import { buildChromeLaunchArgs, ChromePool } from '../src/browser/chrome-pool.mjs';
 import {
+  canSafelyRetryBlockedSend,
   checkPageForAuthOrChallenge,
+  classifyPromoModalDialog,
+  classifySuperswarmConfirmationCard,
   DomVerificationError,
   isSpecificChatUrl,
+  isTaskOnboardingDialog,
   partitionUploadFilesByType,
   verifySelectedModeAndModel,
 } from '../src/browser/gemini-driver.mjs';
@@ -620,6 +624,710 @@ test('S2.4 联调小加固：error.code 嵌套细判、启动首拍立即心跳�
     const lines = fs.readFileSync(bridgeLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
     const startedEvents = lines.filter((e) => e.event_type === 'local_bridge_started');
     assert.equal(startedEvents.length, 1);
+
+    // 5. begin_send 前派发失败必须同步落盘脱敏 dispatch_failed 本地审计事件，便于离线排障
+    const failLogPath = path.join(tmpRoot, 'dispatch-fail.jsonl');
+    const failLogger = new EventLogger({ filePath: failLogPath });
+    const failPool = new ChromePool({ config: cfg, jobLauncher, eventLogger: failLogger });
+    const failEngine = new RunnerEngine({
+      config: cfg,
+      gateway: {
+        reportProgress: async () => ({ ok: true }),
+        destroy: () => {},
+      },
+      ledger: new RunnerLedger({ ledgerPath: path.join(tmpRoot, 'fail-ledger.json') }),
+      memoryGuard,
+      jobLauncher,
+      chromePool: failPool,
+      driver: {
+        executeDispatch: async () => {
+          const err = new Error('模式 DOM 二次核验失败：预期 task，实际观察 null');
+          err.name = 'DomVerificationError';
+          err.code = 'DOM_VERIFICATION_FAILED';
+          throw err;
+        },
+        hasActivePage: () => false,
+        getActivePageCount: () => 0,
+        closeAllPages: async () => {},
+      },
+      eventLogger: failLogger,
+    });
+    const failOutcome = await failEngine.handleLease({
+      task_id: 'task_dom_fail_audit',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      slot_fence_gen: 1,
+      action_kind: 'new_chat',
+      message_seq: 0,
+      mode: 'task',
+      model: '4_carbon',
+      claim_prompt: '测试异常落盘',
+    });
+    assert.equal(failOutcome.status, 'dispatch_failed');
+    const failEvents = fs.readFileSync(failLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const domFailEv = failEvents.find((e) => e.event_type === 'dispatch_failed');
+    assert.ok(domFailEv, 'handleDispatchError 必须落盘 dispatch_failed 审计事件');
+    assert.equal(domFailEv.details.reason_code, 'DOM_VERIFICATION_FAILED');
+    assert.equal(domFailEv.details.error_name, 'DomVerificationError');
+    assert.match(domFailEv.details.error, /DOM 二次核验失败/);
+
+    // 6. 白名单自动确认卡与首次任务引导判定正反例（严格防止误点 Gmail/第三方或非官方工具）
+    const c3 = classifySuperswarmConfirmationCard({
+      cardText: 'Superswarm Mcp\n要允许 Gemini 使用“claim task”吗？\n选择允许 Gemini 在此应用上执行操作，无需再询问。',
+      buttonTexts: ['不允许', '允许一次', '始终允许'],
+    });
+    assert.deepEqual(c3, { shouldClick: true, reason: 'always_allow', toolName: 'claim_task', buttonText: '始终允许' });
+
+    const c2 = classifySuperswarmConfirmationCard({
+      cardText: 'Superswarm Mcp\n允许 Gemini 使用“Superswarm Mcp”中的“workspace read image”\n工具：workspace read image',
+      buttonTexts: ['拒绝', '允许'],
+    });
+    assert.deepEqual(c2, { shouldClick: true, reason: 'allow_once', toolName: 'workspace_read_image', buttonText: '允许' });
+
+    const cGmail = classifySuperswarmConfirmationCard({
+      cardText: 'Gmail\n要允许 Gemini 使用“send email”吗？',
+      buttonTexts: ['不允许', '允许一次', '始终允许'],
+    });
+    assert.equal(cGmail.shouldClick, false);
+    assert.equal(cGmail.reason, 'app_not_superswarm');
+
+    const cEvilTool = classifySuperswarmConfirmationCard({
+      cardText: 'Superswarm Mcp\n要允许 Gemini 使用“run shell command”吗？',
+      buttonTexts: ['不允许', '允许一次', '始终允许'],
+    });
+    assert.equal(cEvilTool.shouldClick, false);
+    assert.equal(cEvilTool.reason, 'tool_not_whitelisted');
+
+    const obOk = isTaskOnboardingDialog({
+      dialogText: '将任务交给 Gemini\n为你量身定制任务\n代表你执行操作',
+      buttonTexts: ['不用了', '继续'],
+    });
+    assert.deepEqual(obOk, { shouldClick: true, buttonText: '继续' });
+
+    const obOther = isTaskOnboardingDialog({
+      dialogText: '确认删除全部历史记录吗？',
+      buttonTexts: ['取消', '继续'],
+    });
+    assert.equal(obOther.shouldClick, false);
+
+    // 7. 重启对账持有关页任务（busy + page_open=false + has_chat_url=true）时：
+    //    对网关上报 ready 且纳入 available_slot_ids，handleLease 放行同任务 follow_up 但严拒他任务 new_chat
+    const fuLedger = new RunnerLedger({ ledgerPath: path.join(tmpRoot, 'fu-ledger.json') });
+    fuLedger.recordIntent({
+      taskId: 'task_reopen_1',
+      leaseGeneration: 1,
+      slotId: 'gemini-1',
+      slotFenceGen: 2,
+      messageSeq: 0,
+      opId: 'op_init',
+      actionKind: 'new_chat',
+    });
+    fuLedger.markBeginSendPermitted({ taskId: 'task_reopen_1', leaseGeneration: 1, messageSeq: 0, opId: 'op_init' });
+    fuLedger.markPromptSent({
+      taskId: 'task_reopen_1',
+      leaseGeneration: 1,
+      messageSeq: 0,
+      chatUrl: 'https://gemini.google.com/app/thread_reopen_1',
+    });
+    const fuPool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    let capturedPullSlots = null;
+    let followUpDispatched = null;
+    const fuEngine = new RunnerEngine({
+      config: cfg,
+      gateway: {
+        register: async () => ({ session_gen: 2, heartbeat_interval_sec: 60, offline_threshold_sec: 20 }),
+        reconcileQuery: async () => ({
+          directives: [
+            { task_id: 'task_reopen_1', lease_generation: 1, message_seq: 0, slot_id: 'gemini-1', action: 'wait_or_hold_page' },
+          ],
+        }),
+        pullLease: async ({ availableSlotIds }) => {
+          capturedPullSlots = availableSlotIds;
+          return {
+            lease: {
+              task_id: 'task_reopen_1',
+              lease_generation: 1,
+              slot_id: 'gemini-1',
+              slot_fence_gen: 2,
+              action_kind: 'follow_up',
+              message_seq: 1,
+              op_id: 'op_fu_1',
+              prompt: '继续验证暗号',
+            },
+          };
+        },
+        beginSend: async () => ({ permit_granted: true }),
+        reportProgress: async () => ({ ok: true }),
+        destroy: () => {},
+      },
+      ledger: fuLedger,
+      memoryGuard,
+      jobLauncher,
+      chromePool: fuPool,
+      driver: {
+        hasActivePage: () => false,
+        getActivePageCount: () => 0,
+        executeDispatch: async (args) => {
+          followUpDispatched = args;
+          const p = await args.beforeClickSend();
+          assert.equal(p.permitGranted, true);
+          return { sent: true, chatUrl: args.chatUrl };
+        },
+        closeAllPages: async () => {},
+      },
+      eventLogger,
+    });
+    await fuEngine.registerAndReconcile();
+    assert.equal(fuPool.getSlot('gemini-1').state, SLOT_STATES.BUSY);
+    assert.equal(fuEngine.getGatewaySlotSnapshots().find((s) => s.slot_id === 'gemini-1').state, SLOT_STATES.READY);
+
+    // 反例：不同任务的 new_chat 绝不能抢占该槽
+    const rejectOther = await fuEngine.handleLease({
+      task_id: 'task_other_intruder',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      slot_fence_gen: 2,
+      action_kind: 'new_chat',
+      message_seq: 0,
+      claim_prompt: '不应抢占',
+    });
+    assert.equal(rejectOther.status, 'slot_not_available');
+
+    // 正例：pullAndProcessOnce 纳入 gemini-1 并成功拉出同任务 follow_up 重开原 chat_url
+    const pullFuRes = await fuEngine.pullAndProcessOnce();
+    assert.equal(pullFuRes.pulled, true);
+    assert.ok(capturedPullSlots.includes('gemini-1'));
+    assert.equal(followUpDispatched?.actionKind, 'follow_up');
+    assert.equal(followUpDispatched?.chatUrl, 'https://gemini.google.com/app/thread_reopen_1');
+
+    // 8. Google 推广广告弹窗判定正反例（绝不误关任务条款引导或 Superswarm 授权卡）
+    assert.deepEqual(
+      classifyPromoModalDialog({
+        className: 'cdk-overlay-pane desktop-modal server-driven-modal gem-discovery-card-dialog-panel',
+        dialogText: '从邮件、日历和照片中快速获取信息\n以后再说\n立即体验',
+        buttonTexts: ['以后再说', '立即体验'],
+      }),
+      { shouldDismiss: true, buttonText: '以后再说' },
+    );
+    assert.equal(
+      classifyPromoModalDialog({
+        className: 'cdk-overlay-pane mat-mdc-dialog-panel',
+        dialogText: '将任务交给 Gemini\n不用了\n继续',
+        buttonTexts: ['不用了', '继续'],
+      }).shouldDismiss,
+      false,
+    );
+    assert.equal(
+      classifyPromoModalDialog({
+        className: 'cdk-overlay-pane server-driven-modal',
+        dialogText: 'Superswarm Mcp\n要允许 Gemini 使用“claim task”吗？',
+        buttonTexts: ['不用了', '始终允许'],
+      }).shouldDismiss,
+      false,
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('高并发自动早关页（early_close_after_claim）：单槽多云端在途、严守 <=1 开页、终态才清账本、重启多条恢复与双槽并行发单', async () => {
+  const tmpRoot = makeTempDir('early-close-multi');
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      maxBrowserPages: 2,
+      slots: [
+        { slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true },
+        { slot_id: 'gemini-2', cdp_port: 19231, keep_warm: false },
+      ],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    const memoryGuard = new MemoryGuard({
+      minAvailRamMb: 0,
+      sampleFn: () => ({ totalRamMb: 24120, availRamMb: 8192, memLoadPct: 66, source: 'test' }),
+    });
+
+    const openPages = new Set();
+    let maxOpenPagesObserved = 0;
+    const queuedLeases = [];
+    const queuedReleases = [];
+    let lastHeartbeatPayload = null;
+
+    const fakeDriver = {
+      hasActivePage: (tid) => openPages.has(tid),
+      getActivePageCount: () => openPages.size,
+      executeDispatch: async ({ taskId, beforeClickSend }) => {
+        const permit = await beforeClickSend();
+        assert.equal(permit.permitGranted, true);
+        openPages.add(taskId);
+        if (openPages.size > maxOpenPagesObserved) maxOpenPagesObserved = openPages.size;
+        return { sent: true, chatUrl: `https://gemini.google.com/app/thread_${taskId}` };
+      },
+      releasePage: async (tid) => {
+        return openPages.delete(tid);
+      },
+      closeAllPages: async () => {
+        openPages.clear();
+      },
+    };
+
+    const fakeGateway = {
+      register: async () => ({
+        session_gen: 1,
+        heartbeat_interval_sec: 60,
+        offline_threshold_sec: 20,
+        early_close_verified: true,
+      }),
+      reconcileQuery: async ({ items }) => ({
+        directives: items.map((it) => ({
+          task_id: it.task_id,
+          lease_generation: it.lease_generation,
+          message_seq: it.message_seq,
+          slot_id: it.slot_id,
+          action: 'wait_or_hold_page',
+        })),
+      }),
+      heartbeat: async (payload) => {
+        lastHeartbeatPayload = payload;
+        const rels = queuedReleases.splice(0, queuedReleases.length);
+        return { ok: true, drain: false, release_pages: rels, steer_dispatches: [] };
+      },
+      pullLease: async ({ availableSlotIds }) => {
+        const idx = queuedLeases.findIndex((l) => availableSlotIds.includes(l.slot_id));
+        if (idx === -1) return { lease: null };
+        const [picked] = queuedLeases.splice(idx, 1);
+        return { lease: picked };
+      },
+      beginSend: async () => ({ permit_granted: true }),
+      reportProgress: async () => ({ ok: true }),
+      destroy: () => {},
+    };
+
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway: fakeGateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver: fakeDriver,
+      eventLogger,
+    });
+    await engine.registerAndReconcile();
+    assert.equal(engine.earlyCloseVerified, true);
+
+    // 1. 同一槽 gemini-1 连续 4 轮：派单(开页=1, 槽报 busy) -> early_close_after_claim(关页=0, 槽回归 ready, 账本与 active_leases 保留)
+    for (let i = 1; i <= 4; i += 1) {
+      const tid = `task_ec_${i}`;
+      queuedLeases.push({
+        task_id: tid,
+        lease_generation: 1,
+        slot_id: 'gemini-1',
+        slot_fence_gen: 1,
+        action_kind: 'new_chat',
+        message_seq: 0,
+        mode: 'task',
+        model: '4_carbon',
+        claim_prompt: `早关页压测单 ${i}`,
+      });
+      const pulled = await engine.pullAndProcessOnce();
+      assert.equal(pulled.pulled, true);
+      assert.equal(openPages.size, 1, '单槽发单期间只允许 1 个打开页面');
+      assert.equal(engine.getGatewaySlotSnapshots().find((s) => s.slot_id === 'gemini-1').state, SLOT_STATES.BUSY);
+      assert.equal(engine.isSlotAvailableForPull('gemini-1'), false, '有 page_open=true 时绝不可再拉新单');
+
+      // 网关下发 early_close_after_claim（按 task_id 分单关页）
+      queuedReleases.push({
+        task_id: tid,
+        lease_generation: 1,
+        slot_id: 'gemini-1',
+        reason: 'early_close_after_claim',
+      });
+      await engine.runHeartbeatOnce();
+
+      assert.equal(openPages.size, 0, '收到 early_close_after_claim 必须立刻关页归零');
+      assert.equal(engine.activeLeases.size, i, `同槽应累计保留 ${i} 条云端在途租约`);
+      assert.equal(ledger.listNonTerminalEntries().length, i, 'early_close_after_claim 严禁把任务标为终态');
+      assert.ok(ledger.getChatUrl(tid), 'early_close_after_claim 必须完整保留本机 chat_url');
+      assert.equal(engine.getGatewaySlotSnapshots().find((s) => s.slot_id === 'gemini-1').state, SLOT_STATES.READY);
+      assert.equal(engine.isSlotAvailableForPull('gemini-1'), true);
+    }
+
+    // 核验下一拍心跳：4 条租约全部独立回报 page_open=false, has_chat_url=true，且 gemini-1 报 ready
+    await engine.runHeartbeatOnce();
+    assert.equal(lastHeartbeatPayload.activeLeases.length, 4);
+    for (const item of lastHeartbeatPayload.activeLeases) {
+      assert.equal(item.slot_id, 'gemini-1');
+      assert.equal(item.page_open, false);
+      assert.equal(item.has_chat_url, true);
+    }
+    assert.equal(lastHeartbeatPayload.slots.find((s) => s.slot_id === 'gemini-1').state, SLOT_STATES.READY);
+    assert.equal(engine.getLocalStatusSnapshot().counters.cloud_in_flight_leases, 4);
+    assert.equal(maxOpenPagesObserved, 1);
+
+    // 2. 仅终态 release_pages(completed) 才按 task_id 精确清理单条账本，绝不误删同槽其他 3 条
+    queuedReleases.push({
+      task_id: 'task_ec_2',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      reason: 'completed',
+    });
+    await engine.runHeartbeatOnce();
+    assert.equal(engine.activeLeases.size, 3);
+    assert.equal(engine.activeLeases.has('task_ec_2'), false);
+    assert.equal(engine.activeLeases.has('task_ec_1'), true);
+    assert.equal(ledger.listNonTerminalEntries().length, 3);
+
+    // 3. 模拟重启恢复（early_close_verified=true）：同槽剩余 3 条早关页云端在途全量恢复，且不误锁 gemini-1
+    const ledger2 = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    const pool2 = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    const engine2 = new RunnerEngine({
+      config: cfg,
+      gateway: fakeGateway,
+      ledger: ledger2,
+      memoryGuard,
+      jobLauncher,
+      chromePool: pool2,
+      driver: fakeDriver,
+      eventLogger,
+    });
+    const rec2 = await engine2.registerAndReconcile();
+    assert.equal(rec2.reconcileSummary.checked, 3);
+    assert.equal(engine2.activeLeases.size, 3);
+    assert.equal(pool2.getSlot('gemini-1').state, SLOT_STATES.READY, 'early_close_verified 重启恢复无页云端任务不应锁死槽位');
+    assert.equal(engine2.isSlotAvailableForPull('gemini-1'), true);
+
+    // 4. 双槽 asyncDispatch 真并行发单：gemini-1 发单卡在慢操作时，gemini-2 仍可同步拉单开跑（互不阻塞）
+    let releaseSlow1;
+    const slow1Started = new Promise((resolve) => {
+      const origDispatch = fakeDriver.executeDispatch;
+      fakeDriver.executeDispatch = async (args) => {
+        if (args.slotId === 'gemini-1') {
+          resolve();
+          await new Promise((r) => { releaseSlow1 = r; });
+        }
+        return origDispatch(args);
+      };
+    });
+    queuedLeases.push(
+      { task_id: 'task_par_1', lease_generation: 1, slot_id: 'gemini-1', slot_fence_gen: 1, action_kind: 'new_chat', message_seq: 0, mode: 'task', model: '4_carbon', claim_prompt: '并1' },
+      { task_id: 'task_par_2', lease_generation: 1, slot_id: 'gemini-2', slot_fence_gen: 1, action_kind: 'new_chat', message_seq: 0, mode: 'task', model: '4_neon', claim_prompt: '并2' },
+    );
+    const p1 = await engine2.pullAndProcessOnce({ asyncDispatch: true });
+    assert.equal(p1.pulled, true);
+    await slow1Started;
+    // 此时 gemini-1 正在发单，slots 报 busy 且不再允许拉 gemini-1；但 gemini-2 可立刻并行拉出！
+    assert.equal(engine2.isSlotAvailableForPull('gemini-1'), false);
+    assert.equal(engine2.isSlotAvailableForPull('gemini-2'), true);
+    const p2 = await engine2.pullAndProcessOnce({ asyncDispatch: true });
+    assert.equal(p2.pulled, true);
+    assert.equal(p2.lease.task_id, 'task_par_2');
+    await p2.workPromise;
+    assert.equal(openPages.has('task_par_2'), true, 'gemini-2 不应被 gemini-1 阻塞');
+    releaseSlow1();
+    await p1.workPromise;
+    assert.equal(openPages.size, 2);
+
+    // 5. 板 #31 补充加固验证：关页前补抓未落盘 chat_url + 关页未证实不释放槽位 + 超过 320 条自动分页对账
+    const tmpPage31 = makeTempDir('reconcile-page31');
+    try {
+      const cfg31 = loadConfig({
+        dataRoot: tmpPage31,
+        slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+      });
+      const ledger31 = new RunnerLedger({ ledgerPath: cfg31.paths.ledgerPath });
+      const pool31 = new ChromePool({ config: cfg31, jobLauncher, eventLogger });
+      let closeShouldFail = true;
+      const open31 = new Set(['task_late_url']);
+      const driver31 = {
+        hasActivePage: (tid) => open31.has(tid),
+        getActivePageCount: () => open31.size,
+        captureActiveChatUrl: async (tid) => (tid === 'task_late_url' ? 'https://gemini.google.com/app/thread_captured_before_close' : null),
+        releasePage: async (tid) => {
+          if (closeShouldFail) return false;
+          return open31.delete(tid);
+        },
+        closeAllPages: async () => open31.clear(),
+      };
+      const reconcileBatches = [];
+      const engine31 = new RunnerEngine({
+        config: cfg31,
+        gateway: {
+          register: async () => ({ session_gen: 1, heartbeat_interval_sec: 60, offline_threshold_sec: 20, early_close_verified: true }),
+          reconcileQuery: async ({ items }) => {
+            reconcileBatches.push(items.length);
+            return { directives: [] };
+          },
+          destroy: () => {},
+        },
+        ledger: ledger31,
+        memoryGuard,
+        jobLauncher,
+        chromePool: pool31,
+        driver: driver31,
+        eventLogger,
+      });
+      ledger31.recordIntent({ taskId: 'task_late_url', leaseGeneration: 1, slotId: 'gemini-1', slotFenceGen: 1, messageSeq: 0, opId: 'op_lu', actionKind: 'new_chat' });
+      ledger31.markBeginSendPermitted({ taskId: 'task_late_url', leaseGeneration: 1, messageSeq: 0, opId: 'op_lu' });
+      pool31.markSlotBusy('gemini-1', 'task_late_url');
+      engine31.activeLeases.set('task_late_url', { taskId: 'task_late_url', leaseGeneration: 1, slotId: 'gemini-1', slotFenceGen: 1, state: 'waiting_cloud' });
+
+      // 若底层页面未能证实关闭：虽已先补抓 chat_url，但绝不释放槽位或谎报 page_open=false
+      const failCloseOk = await engine31.handleReleasePageDirective({
+        task_id: 'task_late_url', lease_generation: 1, slot_id: 'gemini-1', reason: 'early_close_after_claim',
+      });
+      assert.equal(failCloseOk, false);
+      assert.equal(ledger31.getChatUrl('task_late_url'), 'https://gemini.google.com/app/thread_captured_before_close');
+      assert.equal(pool31.getSlot('gemini-1').state, SLOT_STATES.BUSY);
+
+      // 下拍真关成功后立即释放槽位且保留账本与 chat_url
+      closeShouldFail = false;
+      const okClose = await engine31.handleReleasePageDirective({
+        task_id: 'task_late_url', lease_generation: 1, slot_id: 'gemini-1', reason: 'early_close_after_claim',
+      });
+      assert.equal(okClose, true);
+      assert.equal(pool31.getSlot('gemini-1').state, SLOT_STATES.READY);
+      assert.equal(engine31.activeLeases.has('task_late_url'), true);
+
+      // 超过 320 条历史待对账项时自动按 320 分页（325 -> [320, 5]）
+      for (let k = 0; k < 324; k += 1) {
+        const tid = `task_batch_${k}`;
+        ledger31.recordIntent({ taskId: tid, leaseGeneration: 1, slotId: 'gemini-1', slotFenceGen: 1, messageSeq: 0, opId: `op_${k}`, actionKind: 'new_chat' });
+        ledger31.markBeginSendPermitted({ taskId: tid, leaseGeneration: 1, messageSeq: 0, opId: `op_${k}` });
+      }
+      const recBatch = await engine31.reconcileOnReconnect();
+      assert.equal(recBatch.checked, 325);
+      assert.deepEqual(reconcileBatches, [320, 5]);
+
+      // 6. 板 #33 反例验证：同 lease_generation 下 follow_up(message_seq=1) 已重开页时，
+      //    迟到 early_close_after_claim(message_seq=0) 绝不可误关新页；匹配 message_seq=1 才关；终态 completed 照常释放
+      open31.add('task_late_url');
+      pool31.markSlotBusy('gemini-1', 'task_late_url');
+      engine31.activeLeases.set('task_late_url', {
+        taskId: 'task_late_url',
+        leaseGeneration: 1,
+        slotId: 'gemini-1',
+        slotFenceGen: 1,
+        messageSeq: 1,
+        state: 'prompt_sent_unconfirmed',
+      });
+      const snap33 = engine31.getActiveLeaseSnapshots().find((x) => x.task_id === 'task_late_url');
+      assert.equal(snap33.message_seq, 1);
+
+      const staleSeqIgnored = await engine31.handleReleasePageDirective({
+        task_id: 'task_late_url',
+        lease_generation: 1,
+        slot_id: 'gemini-1',
+        message_seq: 0,
+        reason: 'early_close_after_claim',
+      });
+      assert.equal(staleSeqIgnored, false, '迟到的旧 message_seq=0 早关页指令绝不可误关续聊打开的新页');
+      assert.equal(open31.has('task_late_url'), true);
+
+      const matchSeqClosed = await engine31.handleReleasePageDirective({
+        task_id: 'task_late_url',
+        lease_generation: 1,
+        slot_id: 'gemini-1',
+        message_seq: 1,
+        reason: 'early_close_after_claim',
+      });
+      assert.equal(matchSeqClosed, true);
+      assert.equal(open31.has('task_late_url'), false);
+      assert.equal(engine31.activeLeases.has('task_late_url'), true);
+
+      // 终态 completed 不受 message_seq 限制，正常清账本
+      const termClosed = await engine31.handleReleasePageDirective({
+        task_id: 'task_late_url',
+        lease_generation: 1,
+        slot_id: 'gemini-1',
+        reason: 'completed',
+      });
+      assert.equal(termClosed, true);
+      assert.equal(engine31.activeLeases.has('task_late_url'), false);
+
+      // 7. clickSend 防遮罩零双投重试判定正反例 + 收到 early_close_after_claim 自动同步 earlyCloseVerified=true
+      assert.equal(
+        canSafelyRetryBlockedSend({ beforeUserQueryCount: 0, currentUserQueryCount: 0, composerTextLength: 42, urlChanged: false }),
+        true,
+        '新对话未发出且输入框有正文应允许清遮罩重试',
+      );
+      assert.equal(
+        canSafelyRetryBlockedSend({ beforeUserQueryCount: 2, currentUserQueryCount: 2, composerTextLength: 18, urlChanged: false }),
+        true,
+        '续聊未发出且输入框有正文应允许清遮罩重试',
+      );
+      assert.equal(
+        canSafelyRetryBlockedSend({ beforeUserQueryCount: 0, currentUserQueryCount: 1, composerTextLength: 42, urlChanged: false }),
+        false,
+        'user-query 已递增严禁二次点击',
+      );
+      assert.equal(
+        canSafelyRetryBlockedSend({ beforeUserQueryCount: 0, currentUserQueryCount: 0, composerTextLength: 0, urlChanged: false }),
+        false,
+        '输入框已清空严禁二次点击',
+      );
+      assert.equal(
+        canSafelyRetryBlockedSend({ beforeUserQueryCount: 0, currentUserQueryCount: 0, composerTextLength: 42, urlChanged: true }),
+        false,
+        '页面 URL 已变化严禁二次点击',
+      );
+
+      engine31.earlyCloseVerified = false;
+      open31.add('task_sync_flag');
+      ledger31.recordIntent({ taskId: 'task_sync_flag', leaseGeneration: 1, slotId: 'gemini-1', slotFenceGen: 1, messageSeq: 0, opId: 'op_sf', actionKind: 'new_chat' });
+      ledger31.markBeginSendPermitted({ taskId: 'task_sync_flag', leaseGeneration: 1, messageSeq: 0, opId: 'op_sf' });
+      engine31.activeLeases.set('task_sync_flag', { taskId: 'task_sync_flag', leaseGeneration: 1, slotId: 'gemini-1', slotFenceGen: 1, messageSeq: 0, state: 'waiting_cloud' });
+      const syncOk = await engine31.handleReleasePageDirective({
+        task_id: 'task_sync_flag',
+        lease_generation: 1,
+        slot_id: 'gemini-1',
+        message_seq: 0,
+        reason: 'early_close_after_claim',
+      });
+      assert.equal(syncOk, true);
+      assert.equal(engine31.earlyCloseVerified, true, '收到 early_close_after_claim 应自动同步本机 earlyCloseVerified=true');
+      assert.equal(engine31.getLocalStatusSnapshot().early_close_verified, true);
+
+      // 8. 长轮询精准唤醒验证：gemini-2 忙时 pullLoop 带着 ["gemini-1"] 挂起 25s 长轮询，
+      //    早关页释放 gemini-2 并发完确认心跳后，<500ms 立即 Abort 旧长轮询并带 ["gemini-1","gemini-2"] 秒拉下一单；
+      //    同时若旧长轮询已包含新可用槽位，绝不误触发 Abort。
+      const tmpWake = makeTempDir('pull-wake');
+      try {
+        const cfgWake = loadConfig({
+          dataRoot: tmpWake,
+          logicalIngressUrls: ['https://example.invalid'],
+          heartbeatIntervalSec: 60,
+          pullLeaseTimeoutMs: 25000,
+          maxBrowserPages: 2,
+          slots: [
+            { slot_id: 'gemini-1', cdp_port: 19236, keep_warm: false },
+            { slot_id: 'gemini-2', cdp_port: 19237, keep_warm: false },
+          ],
+        });
+        const poolWake = new ChromePool({ config: cfgWake, jobLauncher, eventLogger });
+        const ledgerWake = new RunnerLedger({ ledgerPath: cfgWake.paths.ledgerPath });
+        const openWake = new Set(['task_g2_first']);
+        const driverWake = {
+          setChatUrlObserver: () => {},
+          hasActivePage: (tid) => openWake.has(tid),
+          getActivePageCount: () => openWake.size,
+          executeDispatch: async ({ taskId }) => {
+            openWake.add(taskId);
+            return { sent: true, chatUrl: `https://gemini.google.com/app/${taskId}` };
+          },
+          releasePage: async (tid) => openWake.delete(tid),
+          closeAllPages: async () => openWake.clear(),
+        };
+
+        const pullCalls = [];
+        let abortedOldPullCount = 0;
+        let secondTaskPulledAt = 0;
+        let firstPullStartedResolve = null;
+        const firstPullStarted = new Promise((r) => { firstPullStartedResolve = r; });
+        let secondPullDoneResolve = null;
+        const secondPullDone = new Promise((r) => { secondPullDoneResolve = r; });
+        let hbCalls = 0;
+
+        const gatewayWake = {
+          register: async () => ({ session_gen: 1, heartbeat_interval_sec: 60, offline_threshold_sec: 20, early_close_verified: true }),
+          reconcileQuery: async () => ({ directives: [] }),
+          heartbeat: async () => {
+            hbCalls += 1;
+            if (hbCalls === 2) {
+              // 第 2 次心跳（模拟人工触发本拍）：下发 early_close_after_claim 释放 gemini-2
+              return {
+                release_pages: [{ task_id: 'task_g2_first', lease_generation: 1, slot_id: 'gemini-2', message_seq: 0, reason: 'early_close_after_claim' }],
+              };
+            }
+            return {};
+          },
+          pullLease: ({ availableSlotIds, signal }) => new Promise((resolve, reject) => {
+            pullCalls.push([...availableSlotIds]);
+            if (pullCalls.length === 1) {
+              firstPullStartedResolve();
+            }
+            if (availableSlotIds.includes('gemini-2')) {
+              secondTaskPulledAt = Date.now();
+              secondPullDoneResolve();
+              resolve({
+                lease: {
+                  task_id: 'task_g2_second',
+                  lease_generation: 1,
+                  slot_id: 'gemini-2',
+                  slot_fence_gen: 1,
+                  action_kind: 'new_chat',
+                  message_seq: 0,
+                  op_id: 'op_g2_second',
+                  mode: 'task',
+                  model: '4_carbon',
+                  prompt: 'wake test',
+                },
+              });
+              return;
+            }
+            // 仅含 gemini-1：模拟网关 25s 长轮询空等
+            const timer = setTimeout(() => resolve({ lease: null }), 25000);
+            const onAbort = () => {
+              clearTimeout(timer);
+              abortedOldPullCount += 1;
+              const err = new Error('aborted');
+              err.code = 'ABORT_ERR';
+              reject(err);
+            };
+            if (signal) {
+              if (signal.aborted) onAbort();
+              else signal.addEventListener('abort', onAbort, { once: true });
+            }
+          }),
+          beginSend: async () => ({ permit_granted: true }),
+          reportProgress: async () => ({ ok: true }),
+          destroy: () => {},
+        };
+
+        const engineWake = new RunnerEngine({
+          config: cfgWake,
+          gateway: gatewayWake,
+          ledger: ledgerWake,
+          memoryGuard,
+          jobLauncher,
+          chromePool: poolWake,
+          driver: driverWake,
+          eventLogger,
+        });
+        ledgerWake.recordIntent({ taskId: 'task_g2_first', leaseGeneration: 1, slotId: 'gemini-2', slotFenceGen: 1, messageSeq: 0, opId: 'op_g2_1', actionKind: 'new_chat' });
+        ledgerWake.markBeginSendPermitted({ taskId: 'task_g2_first', leaseGeneration: 1, messageSeq: 0, opId: 'op_g2_1' });
+        ledgerWake.markPromptSent({ taskId: 'task_g2_first', leaseGeneration: 1, messageSeq: 0, chatUrl: 'https://gemini.google.com/app/g2_first' });
+        poolWake.markSlotBusy('gemini-2', 'task_g2_first');
+        engineWake.activeLeases.set('task_g2_first', { taskId: 'task_g2_first', leaseGeneration: 1, slotId: 'gemini-2', slotFenceGen: 1, messageSeq: 0, state: 'waiting_cloud' });
+
+        await engineWake.start();
+        await firstPullStarted;
+        assert.deepEqual(pullCalls[0], ['gemini-1'], '首轮长轮询仅包含空闲的 gemini-1');
+
+        // 此时对已包含在长轮询中的 gemini-1 调用唤醒，绝不可误中止长轮询
+        const spuriousWake = engineWake.wakePullLoopForSlots(['gemini-1'], 'should_not_abort');
+        assert.equal(spuriousWake, false);
+        assert.equal(abortedOldPullCount, 0);
+
+        const tRelease = Date.now();
+        await engineWake.runHeartbeatOnce();
+        await secondPullDone;
+        const wakeElapsedMs = secondTaskPulledAt - tRelease;
+
+        assert.equal(abortedOldPullCount, 1, '应精准中止只含 gemini-1 的旧长轮询');
+        assert.equal(pullCalls.length >= 2, true);
+        assert.deepEqual(pullCalls[1], ['gemini-1', 'gemini-2'], '重拉长轮询应立即包含刚早关释放的 gemini-2');
+        assert.equal(wakeElapsedMs < 1500, true, `早关页释放后应秒级唤醒重拉，实测 ${wakeElapsedMs}ms`);
+        await engineWake.stop();
+      } finally {
+        fs.rmSync(tmpWake, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(tmpPage31, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

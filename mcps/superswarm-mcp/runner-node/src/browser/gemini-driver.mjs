@@ -365,6 +365,153 @@ const MEDIA_FILE_EXTENSIONS = new Set([
   '.mkv',
 ]);
 
+/**
+ * 严格限定仅针对 SuperSwarm 自定义 MCP 应用与官方 12 工具白名单执行自动确认，
+ * 严禁触碰 Gmail / Drive / Calendar / 未知第三方 MCP 或非白名单工具卡片。
+ */
+export const SUPERSWARM_MCP_APP_NAME_PATTERN = /\bSuperswarm\s*Mcp\b/i;
+
+export const SUPERSWARM_ALLOWED_TOOL_NAMES = new Set([
+  'list_tasks',
+  'get_task',
+  'claim_task',
+  'heartbeat_task',
+  'report_progress',
+  'complete_task',
+  'workspace_list',
+  'workspace_read',
+  'workspace_read_image',
+  'workspace_write_chunk',
+  'workspace_commit_artifact',
+  'workspace_stat',
+]);
+
+function normalizeToolName(raw) {
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_')
+    .replace(/[^a-z0-9_]/g, '');
+}
+
+/**
+ * 从 Gemini 工具确认卡正文中提取被请求的工具名。
+ */
+export function extractConfirmationToolName(cardText) {
+  const text = String(cardText ?? '');
+  const patterns = [
+    /工具\s*[:：]\s*([A-Za-z0-9_\s-]{2,64})/,
+    /Tool\s*[:：]\s*([A-Za-z0-9_\s-]{2,64})/i,
+    /中的[“"']([^”"'\n]{2,64})[”"']/,
+    /使用[“"']([^”"'\n]{2,64})[”"']/,
+    /\buse\s+[“"']([^”"'\n]{2,64})[”"']/i,
+  ];
+  for (const pat of patterns) {
+    const m = text.match(pat);
+    if (m && m[1]) {
+      const candidate = m[1].trim();
+      if (!SUPERSWARM_MCP_APP_NAME_PATTERN.test(candidate)) {
+        return normalizeToolName(candidate);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 严格白名单判定某张 Gemini 工具确认卡是否可自动放行及应点击的按钮。
+ * - 必须同时满足：归属 Superswarm Mcp + 工具名位于官方 12 工具白名单内；
+ * - 3 按钮卡优先选「始终允许 / Always allow」，2 按钮卡选「允许 / Allow」；
+ * - 其余任何卡片一律返回 shouldClick: false。
+ */
+export function classifySuperswarmConfirmationCard({ cardText = '', buttonTexts = [] } = {}) {
+  const safeText = String(cardText ?? '');
+  if (!SUPERSWARM_MCP_APP_NAME_PATTERN.test(safeText)) {
+    return { shouldClick: false, reason: 'app_not_superswarm', toolName: null, buttonText: null };
+  }
+  const toolName = extractConfirmationToolName(safeText);
+  if (!toolName || !SUPERSWARM_ALLOWED_TOOL_NAMES.has(toolName)) {
+    return { shouldClick: false, reason: 'tool_not_whitelisted', toolName, buttonText: null };
+  }
+
+  const normalizedButtons = (Array.isArray(buttonTexts) ? buttonTexts : [])
+    .map((b) => String(b ?? '').trim())
+    .filter(Boolean);
+
+  const alwaysBtn = normalizedButtons.find((b) => /^(始终允许|Always allow)$/i.test(b));
+  if (alwaysBtn) {
+    return { shouldClick: true, reason: 'always_allow', toolName, buttonText: alwaysBtn };
+  }
+  const allowBtn = normalizedButtons.find((b) => /^(允许|Allow)$/i.test(b));
+  if (allowBtn) {
+    return { shouldClick: true, reason: 'allow_once', toolName, buttonText: allowBtn };
+  }
+  return { shouldClick: false, reason: 'no_allow_button', toolName, buttonText: null };
+}
+
+  /**
+   * 判定弹窗是否为新号首次启用 Gemini「任务」模式的一次性条款引导卡。
+   */
+  export function isTaskOnboardingDialog({ dialogText = '', buttonTexts = [] } = {}) {
+    const safeText = String(dialogText ?? '');
+    const matchesTitle = /将任务交给\s*Gemini|Delegate tasks to Gemini/i.test(safeText);
+    if (!matchesTitle) {
+      return { shouldClick: false, buttonText: null };
+    }
+    const normalizedButtons = (Array.isArray(buttonTexts) ? buttonTexts : [])
+      .map((b) => String(b ?? '').trim())
+      .filter(Boolean);
+    const continueBtn = normalizedButtons.find((b) => /^(继续|Continue)$/i.test(b));
+    if (!continueBtn) {
+      return { shouldClick: false, buttonText: null };
+    }
+    return { shouldClick: true, buttonText: continueBtn };
+  }
+
+  /**
+   * 判定前台模态框是否为 Google 推广/新功能引导广告弹窗（如 gem-discovery-card-dialog-panel）：
+   * 仅选择消极关闭按钮（如「以后再说」「Not now」「暂不」「不用了」），严禁点击「立即体验」或误关任务条款/工具授权卡。
+   */
+  export function classifyPromoModalDialog({ dialogText = '', className = '', buttonTexts = [] } = {}) {
+    const safeText = String(dialogText ?? '');
+    const safeClass = String(className ?? '');
+    // 绝不误关首次任务条款引导卡或 Superswarm MCP 工具确认卡
+    if (/将任务交给\s*Gemini|Delegate tasks to Gemini/i.test(safeText) || SUPERSWARM_MCP_APP_NAME_PATTERN.test(safeText)) {
+      return { shouldDismiss: false, buttonText: null };
+    }
+    const isPromoContainer = /gem-discovery-card-dialog-panel|server-driven-modal|lumi-dialog/i.test(safeClass);
+    const isPromoText = /从邮件、日历和照片中快速获取信息|告别费力搜寻|快速获取信息|Try it now|立即体验/i.test(safeText);
+    if (!isPromoContainer && !isPromoText) {
+      return { shouldDismiss: false, buttonText: null };
+    }
+    const normalizedButtons = (Array.isArray(buttonTexts) ? buttonTexts : [])
+      .map((b) => String(b ?? '').trim())
+      .filter(Boolean);
+    const dismissBtn = normalizedButtons.find((b) =>
+      /^(以后再说|Not now|暂不|不用了|No thanks|不再提示|关闭|Dismiss|Maybe later|Skip)$/i.test(b),
+    );
+    if (!dismissBtn) {
+      return { shouldDismiss: false, buttonText: null };
+    }
+    return { shouldDismiss: true, buttonText: dismissBtn };
+  }
+
+/**
+ * 严守零双投红线的发送点击拦截重试判定：
+ * 仅在确认页面尚未跳转、user-query 数量未增长且编辑器仍有正文时，才允许清遮罩后重试点击。
+ */
+export function canSafelyRetryBlockedSend({
+  beforeUserQueryCount = 0,
+  currentUserQueryCount = 0,
+  composerTextLength = 0,
+  urlChanged = false,
+} = {}) {
+  if (urlChanged) return false;
+  if (!Number.isFinite(beforeUserQueryCount) || !Number.isFinite(currentUserQueryCount)) return false;
+  if (currentUserQueryCount < 0 || currentUserQueryCount !== beforeUserQueryCount) return false;
+  return Number(composerTextLength) > 0;
+}
+
 function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -511,43 +658,91 @@ class PlaywrightPageAdapter {
 
     if (mode) {
       const candidates = buildModeCandidates(mode);
-      let clicked = false;
-      for (const label of candidates) {
-        const exactPattern = new RegExp(`^\\s*${escapeRegExp(label)}\\s*$`, 'i');
-        const exactLocator = page
-          .locator('button[aria-pressed], button, [role="tab"], [role="radio"]')
-          .filter({ hasText: exactPattern })
-          .first();
-        if (await exactLocator.isVisible().catch(() => false)) {
-          await exactLocator.click({ timeout: 5000 }).catch(() => {});
-          await page.waitForTimeout(350);
-          clicked = true;
-          break;
+      const expectedNormMode = normalizeModeLabel(mode);
+      const modeDeadline = Date.now() + 15000;
+      let targetLocator = null;
+
+      // Gemini SPA 在输入框骨架屏渲染后约 2～4s 才异步水合模式按钮，必须显式等待控件出现
+      while (Date.now() < modeDeadline && !targetLocator) {
+        for (const label of candidates) {
+          const exactPattern = new RegExp(`^\\s*${escapeRegExp(label)}\\s*$`, 'i');
+          const exactLocator = page
+            .locator('gem-segmented-button button[aria-pressed], button.gem-segmented-button-action, button[aria-pressed], [role="tab"], [role="radio"]')
+            .filter({ hasText: exactPattern })
+            .first();
+          if (await exactLocator.isVisible().catch(() => false)) {
+            targetLocator = exactLocator;
+            break;
+          }
         }
-      }
-      if (!clicked) {
+        if (targetLocator) break;
+
         for (const label of candidates) {
           const fallbackLocator = page
             .locator('button[aria-pressed], [role="tab"], [role="radio"], [role="menuitem"], [role="option"]')
             .filter({ hasText: label })
             .first();
           if (await fallbackLocator.isVisible().catch(() => false)) {
-            await fallbackLocator.click({ timeout: 5000 }).catch(() => {});
-            await page.waitForTimeout(350);
+            targetLocator = fallbackLocator;
             break;
           }
         }
+        if (targetLocator) break;
+        await page.waitForTimeout(200);
       }
-      observedMode = await this._readActiveMode(page);
+
+      if (targetLocator) {
+        // 最多 3 轮抗水合抖动点击重试，防止 SPA 刚水合完成瞬间首次点击丢事件或被短暂动画遮挡
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          observedMode = await this._readActiveMode(page);
+          if (expectedNormMode && normalizeModeLabel(observedMode) === expectedNormMode) {
+            break;
+          }
+          // 每轮重新定位目标按钮，避免节点在 Angular 重绘后失效
+          let currentTarget = targetLocator;
+          for (const label of candidates) {
+            const exactPattern = new RegExp(`^\\s*${escapeRegExp(label)}\\s*$`, 'i');
+            const refreshed = page
+              .locator('gem-segmented-button button[aria-pressed], button.gem-segmented-button-action, button[aria-pressed], [role="tab"], [role="radio"]')
+              .filter({ hasText: exactPattern })
+              .first();
+            if (await refreshed.isVisible().catch(() => false)) {
+              currentTarget = refreshed;
+              break;
+            }
+          }
+          await currentTarget.scrollIntoViewIfNeeded().catch(() => {});
+          const clickOk = await currentTarget.click({ timeout: 2500 }).then(() => true).catch(() => false);
+          if (!clickOk) {
+            await currentTarget.evaluate((el) => el.click()).catch(() => {});
+          }
+          const verifyDeadline = Date.now() + 1200;
+          while (Date.now() < verifyDeadline) {
+            observedMode = await this._readActiveMode(page);
+            if (expectedNormMode && normalizeModeLabel(observedMode) === expectedNormMode) {
+              break;
+            }
+            await page.waitForTimeout(150);
+          }
+          if (expectedNormMode && normalizeModeLabel(observedMode) === expectedNormMode) {
+            break;
+          }
+          await page.waitForTimeout(250);
+        }
+      } else {
+        observedMode = await this._readActiveMode(page);
+      }
     }
 
     if (model) {
+      const expectedNormModel = normalizeModelLabel(model);
       const modelTrigger = page
         .locator(
           [
             '[data-test-id="bard-mode-menu-button"]',
             'bard-mode-switcher button',
             'button[aria-label*="模式选择器"]',
+            'button.input-area-switch',
             'button[aria-label*="mode picker" i]',
             'button[data-test-id*="model"]',
             'button[aria-label*="model" i]',
@@ -555,35 +750,141 @@ class PlaywrightPageAdapter {
           ].join(', '),
         )
         .first();
-      const triggerVisible = await modelTrigger.isVisible().catch(() => false);
-      if (triggerVisible) {
-        await modelTrigger.click({ timeout: 5000 }).catch(() => {});
-        await page.waitForTimeout(400);
-      }
+      const triggerVisible = await modelTrigger
+        .waitFor({ state: 'visible', timeout: 12000 })
+        .then(() => true)
+        .catch(() => false);
 
-      const candidates = buildModelCandidates(model);
-      for (const label of candidates) {
-        const option = page
-          .locator('gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button, li')
-          .filter({ hasText: label })
-          .first();
-        const visible = await option.isVisible().catch(() => false);
-        if (visible) {
-          await option.click({ timeout: 5000 }).catch(() => {});
-          await page.waitForTimeout(400);
-          break;
+      observedModel = await this._readActiveModel(page);
+      const alreadyTargetModel = Boolean(expectedNormModel && normalizeModelLabel(observedModel) === expectedNormModel);
+
+      if (triggerVisible && !alreadyTargetModel) {
+        const candidates = buildModelCandidates(model);
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const menuAlreadyOpen = await page
+            .locator('gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"]')
+            .first()
+            .isVisible()
+            .catch(() => false);
+          if (!menuAlreadyOpen) {
+            await modelTrigger.scrollIntoViewIfNeeded().catch(() => {});
+            await modelTrigger.click({ timeout: 3000 }).catch(() => {});
+          }
+          const menuDeadline = Date.now() + 4000;
+          let clickedOption = false;
+          while (Date.now() < menuDeadline && !clickedOption) {
+            for (const label of candidates) {
+              const option = page
+                .locator('gem-menu-item[role="menuitemradio"], [role="menuitemradio"], [role="menuitem"], [role="option"], button, li')
+                .filter({ hasText: label })
+                .first();
+              if (await option.isVisible().catch(() => false)) {
+                await option.click({ timeout: 3000 }).catch(() => {});
+                clickedOption = true;
+                break;
+              }
+            }
+            if (!clickedOption) {
+              await page.waitForTimeout(150);
+            }
+          }
+          const verifyDeadline = Date.now() + 1800;
+          while (Date.now() < verifyDeadline) {
+            observedModel = await this._readActiveModel(page);
+            if (expectedNormModel && normalizeModelLabel(observedModel) === expectedNormModel) {
+              break;
+            }
+            await page.waitForTimeout(150);
+          }
+          if (expectedNormModel && normalizeModelLabel(observedModel) === expectedNormModel) {
+            break;
+          }
+          await page.waitForTimeout(250);
         }
       }
-      observedModel = await this._readActiveModel(page);
+      await this._dismissBlockingOverlayBackdrop(page);
     }
 
     return { observedMode, observedModel };
+  }
+
+  /**
+   * 清理残留在 .cdk-overlay-container 中拦截点击的 Google 推广广告弹窗或透明遮罩：
+   * 1) 若识别出 gem-discovery-card-dialog-panel 等推广模态框，自动点击消极关闭按钮（「以后再说 / Not now」）；
+   * 2) 其余非任务条款类残余 .cdk-overlay-backdrop-showing，经 Escape/点遮罩清理；
+   * 绝不误关新号首次「将任务交给 Gemini」条款弹窗或 Superswarm 工具授权卡。
+   */
+  async _dismissBlockingOverlayBackdrop(page) {
+    for (let i = 0; i < 2; i += 1) {
+      const state = await page
+        .evaluate(() => {
+          const backdrop = document.querySelector('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing');
+          const panels = Array.from(
+            document.querySelectorAll('.gem-discovery-card-dialog-panel, .server-driven-modal, .cdk-overlay-pane, mat-dialog-container, [role="dialog"]'),
+          ).map((el, idx) => ({
+            idx,
+            className: String(el.className || ''),
+            dialogText: (el.innerText || '').trim().slice(0, 600),
+            buttonTexts: Array.from(el.querySelectorAll('button'))
+              .filter((b) => b.offsetParent !== null && !b.disabled && b.getAttribute('aria-disabled') !== 'true')
+              .map((b) => (b.innerText || '').trim())
+              .filter(Boolean),
+          }));
+          const allText = panels.map((p) => p.dialogText).join('\n');
+          const isTaskOnboarding = /将任务交给\s*Gemini|Delegate tasks to Gemini/i.test(allText);
+          return { hasBackdrop: Boolean(backdrop), isTaskOnboarding, panels };
+        })
+        .catch(() => ({ hasBackdrop: false, isTaskOnboarding: false, panels: [] }));
+
+      // 优先精准关闭推广广告弹窗（「以后再说 / Not now」），绝不点「立即体验」
+      let dismissedPromo = false;
+      for (const panel of state.panels || []) {
+        const promo = classifyPromoModalDialog(panel);
+        if (!promo.shouldDismiss) continue;
+        const dismissLocator = page
+          .locator('.gem-discovery-card-dialog-panel button, .server-driven-modal button, mat-dialog-container button, .cdk-overlay-pane button')
+          .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(promo.buttonText)}\\s*$`, 'i') })
+          .first();
+        if (await dismissLocator.isVisible().catch(() => false)) {
+          const clicked = await dismissLocator.click({ timeout: 3000 }).then(() => true).catch(() => false);
+          if (clicked) {
+            dismissedPromo = true;
+            await page.waitForTimeout(350).catch(() => {});
+            break;
+          }
+        }
+      }
+      if (dismissedPromo) {
+        continue;
+      }
+
+      if (!state.hasBackdrop || state.isTaskOnboarding) {
+        return;
+      }
+      await page.keyboard.press('Escape').catch(() => {});
+      await page.waitForTimeout(250).catch(() => {});
+      const stillShowing = await page
+        .evaluate(() => Boolean(document.querySelector('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing')))
+        .catch(() => false);
+      if (!stillShowing) {
+        return;
+      }
+      await page
+        .evaluate(() => {
+          const bd = document.querySelector('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing');
+          if (bd && typeof bd.click === 'function') bd.click();
+        })
+        .catch(() => {});
+      await page.waitForTimeout(250).catch(() => {});
+    }
   }
 
   async _readActiveMode(page) {
     return page
       .evaluate(() => {
         const activeSelectors = [
+          'gem-segmented-button button[aria-pressed="true"]',
+          'button.gem-segmented-button-action[aria-pressed="true"]',
           'button[aria-pressed="true"]',
           '[role="tab"][aria-selected="true"]',
           '[role="radio"][aria-checked="true"]',
@@ -617,6 +918,7 @@ class PlaywrightPageAdapter {
           '[data-test-id="bard-mode-menu-button"]',
           'bard-mode-switcher button',
           'button[aria-label*="模式选择器"]',
+          'button.input-area-switch',
           'button[aria-label*="mode picker" i]',
           'button[data-test-id*="model"]',
           'button[aria-label*="model" i]',
@@ -684,7 +986,7 @@ class PlaywrightPageAdapter {
       return;
     }
 
-    fileInput = page.locator('input[type="file"]').first();
+    const fileInput = page.locator('input[type="file"]').first();
     if ((await fileInput.count().catch(() => 0)) > 0) {
       await fileInput.setInputFiles(filePaths);
       await page.waitForTimeout(500);
@@ -707,8 +1009,14 @@ class PlaywrightPageAdapter {
       )
       .first();
 
+    await this._dismissBlockingOverlayBackdrop(page);
     await editor.waitFor({ state: 'visible', timeout: 10000 });
-    await editor.click({ timeout: 5000 });
+    try {
+      await editor.click({ timeout: 5000 });
+    } catch {
+      await this._dismissBlockingOverlayBackdrop(page);
+      await editor.click({ timeout: 5000 });
+    }
     const tagName = await editor.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'div');
     if (tagName === 'textarea' || tagName === 'input') {
       await editor.fill(text);
@@ -737,6 +1045,8 @@ class PlaywrightPageAdapter {
         ].join(', '),
       )
       .first();
+    // 点发送前主动清理可能异步浮出的推广广告弹窗或透明遮罩，防止刚过 begin_send 即被拦截
+    await this._dismissBlockingOverlayBackdrop(page).catch(() => {});
     await sendBtn.waitFor({ state: 'visible', timeout: 10000 });
     // 等待发送按钮进入可点击态（如附件上传完成后自动解除 disabled）
     const enableDeadline = Date.now() + 5000;
@@ -745,10 +1055,78 @@ class PlaywrightPageAdapter {
       if (enabled) break;
       await page.waitForTimeout(150);
     }
-    await sendBtn.click({ timeout: 5000 });
 
-    // 等待新对话 URL 落地或短暂稳定期，不因原 URL 未立即变化而报错
-    const deadline = Date.now() + 4000;
+    const beforeUserQueryCount = await page
+      .evaluate(() => document.querySelectorAll('user-query').length)
+      .catch(() => 0);
+
+    let sendClicked = false;
+    let lastClickErr = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await sendBtn.click({ timeout: 5000 });
+        sendClicked = true;
+        break;
+      } catch (err) {
+        lastClickErr = err;
+        if (attempt >= 2) break;
+        const errMsg = String(err?.message || '');
+        const isOverlayBlocked = /intercepts pointer events|cdk-overlay-backdrop|element is not clickable|timeout/i.test(errMsg);
+        if (!isOverlayBlocked) break;
+
+        // 严守零双投红线：仅实核尚未发出（user-query 未增、输入框仍非空且页面未跳转）才清遮罩重试
+        const probe = await page
+          .evaluate(() => {
+            const userQueries = document.querySelectorAll('user-query').length;
+            const editor = document.querySelector(
+              'rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea[aria-label], div[contenteditable="true"]',
+            );
+            const raw = editor
+              ? ('value' in editor && typeof editor.value === 'string' ? editor.value : (editor.innerText || editor.textContent || ''))
+              : '';
+            return {
+              userQueries,
+              composerLen: String(raw).trim().length,
+            };
+          })
+          .catch(() => ({ userQueries: -1, composerLen: 0 }));
+
+        const urlChanged = Boolean(page.url() && page.url() !== previousUrl);
+        if (
+          !canSafelyRetryBlockedSend({
+            beforeUserQueryCount,
+            currentUserQueryCount: probe.userQueries,
+            composerTextLength: probe.composerLen,
+            urlChanged,
+          })
+        ) {
+          break;
+        }
+        await this._dismissBlockingOverlayBackdrop(page).catch(() => {});
+        await page.waitForTimeout(200).catch(() => {});
+      }
+    }
+    if (!sendClicked) {
+      throw lastClickErr || new Error('点击发送按钮失败');
+    }
+
+    // 兼容新号首次使用「任务」模式弹出的一次性条款引导卡「将任务交给 Gemini -> 继续」
+    await page.waitForTimeout(600);
+    if (page.url() === previousUrl) {
+      await this.dismissTaskOnboardingAndApproveTools(page, {
+        clickedKeys: new Set(),
+        allowOnboarding: true,
+        allowToolCards: false,
+      }).catch(() => {});
+    }
+
+    // 若发送前已是具体会话 URL（follow_up / steer 续聊），URL 不会变更，无需干等 8s
+    if (isSpecificChatUrl(previousUrl)) {
+      return { chatUrl: page.url() };
+    }
+
+    // 等待新对话 URL 落地或短暂稳定期（Gemini 服务端建线程有时需 5～8s，未变化时后续由观察器异步回写）
+    const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
       const currentUrl = page.url();
       if (currentUrl && currentUrl !== previousUrl) {
@@ -759,11 +1137,197 @@ class PlaywrightPageAdapter {
     return { chatUrl: page.url() };
   }
 
+  /**
+   * 严格白名单单拍巡检：
+   * 0) 先自动清理可能拦路的 Google 推广广告弹窗（如 gem-discovery-card-dialog-panel ->「以后再说」）；
+   * 1) 若弹出新号首次「将任务交给 Gemini」一次性条款引导卡，自动点「继续」（必要时在零已发消息时补发）；
+   * 2) 若出现归属 Superswarm Mcp 且工具名在官方 12 工具白名单内的确认卡，3 按钮卡优先点「始终允许」，2 按钮卡点「允许」；
+   * 3) 支持点击失败重试与冷却重试（仅在 click() 真正成功后记账，若冷却期后同按钮仍挂屏允许最多重试 3 次，防动画吞点）。
+   */
+  async dismissTaskOnboardingAndApproveTools(
+    page,
+    {
+      clickedKeys = new Map(),
+      allowOnboarding = true,
+      allowToolCards = true,
+      retryCooldownMs = 8000,
+      maxAttemptsPerCard = 3,
+    } = {},
+  ) {
+    const actions = [];
+    if (!page || (typeof page.isClosed === 'function' && page.isClosed())) {
+      return actions;
+    }
+
+    // 兼容旧调用传入 Set 与新版 Map<key, { succeeded, attempts, failedAttempts, lastAttemptAt }>
+    const isMapTracker = clickedKeys instanceof Map;
+    const canAttemptKey = (key, nowMs) => {
+      if (!isMapTracker) {
+        return !clickedKeys.has(key);
+      }
+      const rec = clickedKeys.get(key);
+      if (!rec) return true;
+      if (rec.failedAttempts >= 5) return false;
+      if (rec.attempts >= maxAttemptsPerCard) return false;
+      // 若上次点击抛错失败，允许下一拍立即重试；若上次成功但按钮仍未消失，等冷却期后重试
+      if (rec.lastSucceeded && nowMs - rec.lastAttemptAt < retryCooldownMs) {
+        return false;
+      }
+      return true;
+    };
+    const recordAttemptResult = (key, succeeded, nowMs) => {
+      if (!isMapTracker) {
+        if (succeeded) clickedKeys.add(key);
+        return;
+      }
+      const prev = clickedKeys.get(key) || { attempts: 0, failedAttempts: 0, lastSucceeded: false, lastAttemptAt: 0 };
+      clickedKeys.set(key, {
+        attempts: prev.attempts + (succeeded ? 1 : 0),
+        failedAttempts: prev.failedAttempts + (succeeded ? 0 : 1),
+        lastSucceeded: Boolean(succeeded),
+        lastAttemptAt: nowMs,
+      });
+    };
+
+    // 先清掉 Google 推广广告弹窗或遮罩，防止挡住后续点击
+    await this._dismissBlockingOverlayBackdrop(page).catch(() => {});
+
+    if (allowOnboarding) {
+      const dialogs = await page
+        .evaluate(() => {
+          const overlays = Array.from(document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-overlay-pane'));
+          return overlays.map((el, idx) => ({
+            idx,
+            dialogText: (el.innerText || '').trim().slice(0, 600),
+            buttonTexts: Array.from(el.querySelectorAll('button'))
+              .filter((b) => b.offsetParent !== null && !b.disabled && b.getAttribute('aria-disabled') !== 'true')
+              .map((b) => (b.innerText || '').trim())
+              .filter(Boolean),
+          }));
+        })
+        .catch(() => []);
+
+      for (const dlg of dialogs) {
+        const check = isTaskOnboardingDialog(dlg);
+        if (!check.shouldClick) continue;
+        const key = `onboarding:${check.buttonText}`;
+        const nowMs = Date.now();
+        if (!canAttemptKey(key, nowMs)) continue;
+        const btn = page
+          .locator('[role="dialog"] button, mat-dialog-container button, .cdk-overlay-pane button')
+          .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(check.buttonText)}\\s*$`, 'i') })
+          .first();
+        if (await btn.isVisible().catch(() => false)) {
+          const clickOk = await btn.click({ timeout: 3000 }).then(() => true).catch(() => false);
+          recordAttemptResult(key, clickOk, nowMs);
+          if (!clickOk) continue;
+          await page.waitForTimeout(1500).catch(() => {});
+          // 若点击「继续」后消息未自动发出且页面确认尚无已发 user-query，补点一次发送按钮（绝不制造双投）
+          const needsResend = await page
+            .evaluate(() => {
+              const userQueries = document.querySelectorAll('user-query').length;
+              const composer = document.querySelector('rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"]');
+              const compLen = composer ? (composer.innerText || '').trim().length : 0;
+              return userQueries === 0 && compLen > 0;
+            })
+            .catch(() => false);
+          if (needsResend) {
+            const retrySend = page
+              .locator('button[aria-label*="Send" i], button[aria-label*="发送"], button[data-test-id*="send"], button.send-button')
+              .first();
+            if (await retrySend.isVisible().catch(() => false)) {
+              await retrySend.click({ timeout: 3000 }).catch(() => {});
+            }
+          }
+          actions.push({ kind: 'task_onboarding', buttonText: check.buttonText, resent: needsResend });
+          break;
+        }
+      }
+    }
+
+    if (allowToolCards) {
+      const cards = await page
+        .evaluate(() => {
+          const nodes = Array.from(document.querySelectorAll('remy-confirmation-card-v2'));
+          return nodes.map((c, idx) => ({
+            idx,
+            cardText: (c.innerText || '').trim().slice(0, 400),
+            buttonTexts: Array.from(c.querySelectorAll('button'))
+              .filter((b) => b.offsetParent !== null && !b.disabled && b.getAttribute('aria-disabled') !== 'true')
+              .map((b) => (b.innerText || '').trim())
+              .filter(Boolean),
+          }));
+        })
+        .catch(() => []);
+
+      for (const card of cards) {
+        if (card.buttonTexts.length === 0) continue;
+        const decision = classifySuperswarmConfirmationCard(card);
+        if (!decision.shouldClick) continue;
+        const key = `card:${card.idx}:${decision.toolName}:${decision.buttonText}`;
+        const nowMs = Date.now();
+        if (!canAttemptKey(key, nowMs)) continue;
+
+        const targetCard = page.locator('remy-confirmation-card-v2').nth(card.idx);
+        const btn = targetCard
+          .locator('button')
+          .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(decision.buttonText)}\\s*$`, 'i') })
+          .first();
+        if (await btn.isVisible().catch(() => false)) {
+          await btn.scrollIntoViewIfNeeded().catch(() => {});
+          const clickOk = await btn.click({ timeout: 3000 }).then(() => true).catch(() => false);
+          recordAttemptResult(key, clickOk, nowMs);
+          if (!clickOk) {
+            // 若被新弹遮罩拦住，清一次遮罩留待下一拍重试
+            await this._dismissBlockingOverlayBackdrop(page).catch(() => {});
+            continue;
+          }
+          actions.push({
+            kind: 'mcp_tool_permission',
+            toolName: decision.toolName,
+            buttonText: decision.buttonText,
+            reason: decision.reason,
+          });
+          // 单拍至多点 1 张卡，待下一拍观察新卡或执行结果，避免连点震荡
+          break;
+        }
+      }
+    }
+
+    return actions;
+  }
+
   async closePage(page, browser) {
     if (page && typeof page.close === 'function') {
-      await page.close().catch(() => {});
+      try {
+        // 高频发单->早关页零窗口累积保护：确保宿主 Chrome 至少保留 1 个轻量 about:blank 占位（防止末页关闭杀掉 Chrome），
+        // 同时清理多余的重复 about:blank 标签页，绝不积累任何空白页或任务页内存。
+        const ctx = typeof page.context === 'function' ? page.context() : null;
+        if (ctx && typeof ctx.pages === 'function') {
+          const openPages = ctx.pages().filter((p) => !p.isClosed());
+          const others = openPages.filter((p) => p !== page);
+          if (others.length === 0 && typeof ctx.newPage === 'function') {
+            await ctx.newPage().catch(() => {});
+          } else {
+            const extraBlanks = others.filter((p) => {
+              try {
+                return p.url() === 'about:blank';
+              } catch {
+                return false;
+              }
+            });
+            // 至多保留 1 个 about:blank 占位页，多余空白页顺手回收
+            for (let i = 1; i < extraBlanks.length; i += 1) {
+              await extraBlanks[i].close({ runBeforeUnload: false }).catch(() => {});
+            }
+          }
+        }
+      } catch {
+        // 忽略上下文检查异常，继续关闭目标页
+      }
+      await page.close({ runBeforeUnload: false }).catch(() => {});
     }
-    // connectOverCDP 场景下 browser.close() 仅断开当前任务的 CDP 连接，不会关闭宿主 Chrome 进程
+    // connectOverCDP 场景下 browser.close() 仅断开当前任务的 CDP WebSocket 句柄，绝不关闭宿主 Chrome 进程
     if (browser && typeof browser.close === 'function') {
       await browser.close().catch(() => {});
     }
@@ -793,6 +1357,14 @@ export class GeminiDriver {
     this.activePages = new Map();
     this._playwrightModule = null;
     this._defaultAdapter = null;
+    this._onChatUrlObserved = null;
+  }
+
+  /**
+   * 注册活跃页异步捕获真实会话网址（/app/<thread>）时的回写回调。
+   */
+  setChatUrlObserver(fn) {
+    this._onChatUrlObserved = typeof fn === 'function' ? fn : null;
   }
 
   _emitEvent(eventName, payload) {
@@ -1001,15 +1573,20 @@ export class GeminiDriver {
         await this.releasePage(taskId);
       }
 
-      this.activePages.set(taskId, {
+      const entry = {
         slotId,
         cdpPort: browserInfo.cdpPort,
         chatUrl: finalChatUrl,
         page,
         browser,
         openedAt: Date.now(),
-      });
+        watcherTimer: null,
+        watcherBusy: false,
+        clickedApprovalKeys: new Map(),
+      };
+      this.activePages.set(taskId, entry);
       registered = true;
+      this._startPageApprovalWatcher(taskId, entry);
 
       this._emitEvent('dispatch_sent', {
         task_id: taskId,
@@ -1210,17 +1787,130 @@ export class GeminiDriver {
     }
   }
 
+  _startPageApprovalWatcher(taskId, entry) {
+    const adapter = this._getAdapter();
+    if (!adapter || typeof adapter.dismissTaskOnboardingAndApproveTools !== 'function') {
+      return;
+    }
+    this._stopPageApprovalWatcher(entry);
+    const intervalMs = Math.max(250, Number(this.config.approvalWatcherIntervalMs) || 2000);
+    const timer = setInterval(async () => {
+      if (this.activePages.get(taskId) !== entry) {
+        this._stopPageApprovalWatcher(entry);
+        return;
+      }
+      if (entry.watcherBusy) return;
+      if (entry.page && typeof entry.page.isClosed === 'function' && entry.page.isClosed()) {
+        this._stopPageApprovalWatcher(entry);
+        return;
+      }
+      entry.watcherBusy = true;
+      try {
+        const actions = await adapter.dismissTaskOnboardingAndApproveTools(entry.page, {
+          clickedKeys: entry.clickedApprovalKeys,
+          allowOnboarding: true,
+          allowToolCards: true,
+          retryCooldownMs: Number(this.config.approvalRetryCooldownMs) || 8000,
+        });
+        for (const act of actions || []) {
+          if (act.kind === 'task_onboarding') {
+            this._emitEvent('task_onboarding_accepted', {
+              task_id: taskId,
+              slot_id: entry.slotId,
+              button: act.buttonText,
+              resent: Boolean(act.resent),
+            });
+          } else if (act.kind === 'mcp_tool_permission') {
+            this._emitEvent('mcp_tool_permission_approved', {
+              task_id: taskId,
+              slot_id: entry.slotId,
+              tool_name: act.toolName,
+              button: act.buttonText,
+              mode: act.reason,
+            });
+          }
+        }
+        if (!entry.chatUrl) {
+          const maybeUrl = await this._readPageUrl(adapter, entry.page).catch(() => null);
+          const baseUrl = this.config.geminiBaseUrl || DEFAULTS.GEMINI_BASE_URL;
+          if (isSpecificChatUrl(maybeUrl, baseUrl)) {
+            entry.chatUrl = maybeUrl;
+            try {
+              this._onChatUrlObserved?.({
+                taskId,
+                slotId: entry.slotId,
+                chatUrl: maybeUrl,
+              });
+            } catch {
+              // 忽略回写回调异常
+            }
+          }
+        }
+      } catch {
+        // 观察器巡检异常不影响主执行状态机
+      } finally {
+        entry.watcherBusy = false;
+      }
+    }, intervalMs);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    entry.watcherTimer = timer;
+  }
+
+  _stopPageApprovalWatcher(entry) {
+    if (entry && entry.watcherTimer) {
+      clearInterval(entry.watcherTimer);
+      entry.watcherTimer = null;
+    }
+    if (entry && entry.clickedApprovalKeys && typeof entry.clickedApprovalKeys.clear === 'function') {
+      entry.clickedApprovalKeys.clear();
+    }
+  }
+
   /**
-   * 优雅释放单个任务的活跃标签页，绝不误关其他任务页面。
+   * 关页前最后一次只读抓取活跃页的真实具体会话 URL（/app/<thread>），防止异步路由刚落地即被早关页错过。
+   */
+  async captureActiveChatUrl(taskId) {
+    const entry = this.activePages.get(taskId);
+    if (!entry) return null;
+    if (entry.chatUrl) return entry.chatUrl;
+    const adapter = this._getAdapter();
+    const baseUrl = this.config.geminiBaseUrl || DEFAULTS.GEMINI_BASE_URL;
+    const rawUrl = await this._readPageUrl(adapter, entry.page).catch(() => null);
+    if (isSpecificChatUrl(rawUrl, baseUrl)) {
+      entry.chatUrl = rawUrl;
+      return rawUrl;
+    }
+    return null;
+  }
+
+  /**
+   * 优雅释放单个任务的活跃标签页，绝不误关其他任务页面；
+   * 核实底层页面真正关闭（isClosed() !== false）后再移出 activePages，严禁谎报 page_open=false。
    */
   async releasePage(taskId) {
     const entry = this.activePages.get(taskId);
     if (!entry) {
       return false;
     }
-    this.activePages.delete(taskId);
+    this._stopPageApprovalWatcher(entry);
     const adapter = this._getAdapter();
     await this._safeClosePage(adapter, entry.page, entry.browser);
+
+    // 核实 Playwright Page 是否已真正关闭；若未关再兜底强关一次，仍未关则保留占用并告警不谎报 false
+    if (entry.page && typeof entry.page.isClosed === 'function' && !entry.page.isClosed()) {
+      await entry.page.close({ runBeforeUnload: true }).catch(() => {});
+      if (!entry.page.isClosed()) {
+        this._emitEvent('page_release_close_unconfirmed', {
+          task_id: taskId,
+          slot_id: entry.slotId,
+        });
+        return false;
+      }
+    }
+
+    this.activePages.delete(taskId);
     this._emitEvent('page_released', {
       task_id: taskId,
       slot_id: entry.slotId,
