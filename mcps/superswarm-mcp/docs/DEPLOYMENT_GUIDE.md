@@ -1,0 +1,589 @@
+# SuperSwarm MCP 完整部署与运维手册
+
+> 适用对象：希望从零部署并长期稳定运行 **SuperSwarm MCP**（纯官方合规多号池云端蜂群调度服务，含 OpenAI `dot` 与 Google Gemini 网页端多号并发）的开发者与运维人员。
+>
+> 安全红线：本文档示例中的所有域名、隧道 ID、令牌与本地路径均为占位符。**严禁**将真实域名、账号邮箱、Cookie、密钥、OAuth 凭据或仓外配置文件提交至任何 Git 仓库。
+
+---
+
+## 目录
+
+1. [架构总览与部署模式选择](#1-架构总览与部署模式选择)
+2. [前置准备与环境要求](#2-前置准备与环境要求)
+3. [第一步：编译或获取 Rust 核心程序](#3-第一步编译或获取-rust-核心程序)
+4. [第二步：准备仓外私有数据目录与核心配置](#4-第二步准备仓外私有数据目录与核心配置)
+5. [第三步：配置公网 HTTPS 入口（Cloudflare Tunnel 推荐方案）](#5-第三步配置公网-https-入口cloudflare-tunnel-推荐方案)
+6. [第四步：启动常驻总控服务并验证公网安全隔离](#6-第四步启动常驻总控服务并验证公网安全隔离)
+7. [第五步：为本地 AI 客户端接入 SuperSwarm（6 工具独立可选装）](#7-第五步为本地-ai-客户端接入-superswarm6-工具独立可选装)
+8. [第六步：接入 OpenAI `dot` 账号（单号 / 多号 Pro & Team 通用）](#8-第六步接入-openai-dot-账号单号--多号-pro--team-通用)
+9. [第七步：接入 Google Gemini 网页端多号执行器（`runner-node`）](#9-第七步接入-google-gemini-网页端多号执行器runner-node)
+10. [第八步：开机无黑框常驻守护配置（Windows）](#10-第八步开机无黑框常驻守护配置windows)
+11. [第九步：本机只读状态与用量看板及日常工具速查](#11-第九步本机只读状态与用量看板及日常工具速查)
+12. [第十步：安全升级、备份回退与常见故障排查](#12-第十步安全升级备份回退与常见故障排查)
+
+---
+
+## 1. 架构总览与部署模式选择
+
+SuperSwarm MCP 由两个解耦组件构成，全部运行状态与凭据保存在仓库之外的便携数据目录 `SUPERSWARM_DATA_ROOT`（默认 `~/.codex-toolkit/superswarm`）：
+
+| 组件 | 技术栈 | 职责 | 资源占用 |
+|---|---|---|---|
+| **核心调度与网关** (`superswarm-core`) | 单一 Rust 二进制 | 本地 MCP (`stdio`) + 一体化远程 OAuth 2.1/MCP 2.0 网关 + `redb` 账本 + 本机回环只读看板 (`panel`) + Windows 进程树托管 (`run-in-job`) | 闲时私有内存 ~2–15 MiB |
+| **Gemini 隔离浏览器执行器** (`runner-node`) | Node.js `>= 24` + `playwright-core` + 系统 Chrome | 主动出站 HTTPS 拉单、按账号隔离独立 Chrome Profile 与 CDP 端口、DOM 二次核验选模、领单即早关标签页释放内存 | 闲时 ~60 MiB；活跃页按需启停、默认 0 驻留页 |
+
+### 三种常见部署拓扑（按需选择）
+
+1. **纯 `dot` 极简模式（单机，无需 Node / Chrome）**
+   - 仅部署 `superswarm-core` + 公网 HTTPS 隧道即可调度 1 个或多个 OpenAI `dot` 账号，完全后台事件驱动，零浏览器开销。
+2. **单机全能模式（`dot` + `Gemini` 同机部署）**
+   - 在同一台电脑运行 `superswarm-core`、`cloudflared` 与 `runner-node`（可配置 `machine_role = "training"` 作为常驻主力，或 `dev_fallback` 按需启停）。
+3. **双机分离模式（推荐生产形态：主力开发机总控 + 闲置副机跑 Gemini 执行器）**
+   - **主控机**：运行 `superswarm-core serve` + `cloudflared` + 客户端 MCP 发起端；不占用浏览器内存。
+   - **副机（执行节点）**：仅运行 `runner-node`，通过公网 HTTPS 主动出站拉单（**零局域网 IP 依赖、跨公网自动断线重连**）；副机若仅作远端执行方，无需在副机 AI 客户端安装 6 个发起端工具（如需在副机直接发单再按需安装）。
+
+---
+
+## 2. 前置准备与环境要求
+
+### 基础依赖
+- **操作系统**：Windows 10/11 x64（已完整实测，支持 Windows DPAPI 密钥加密与 Job Object 进程托管）；Linux x64 亦支持核心静态编译（`x86_64-unknown-linux-musl`）。
+- **构建核心（仅需在有编译环境的机器执行一次）**：Rust 稳定版工具链（推荐 `rustc >= 1.85`，支持 Rust 2024 edition；Windows 需 MSVC Build Tools）。无编译环境的副机可直接拷贝同架构校验过 SHA-256 的 `superswarm-core.exe`。
+- **公网 HTTPS 入口**：
+  - 准备一个自有域名（任意低价 `.xyz` / `.top` 等均可，约 \$1/年）并免费托管 DNS 至 **Cloudflare**；
+  - 安装官方 [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（零公网服务器费用，无需开放路由器端口）。
+  - *替代方案*：如果你已有公网 VPS + Nginx/Caddy 反代，只要满足相同的严格路径白名单与标准 HTTPS 证书即可，架构不绑定任何特定服务商。
+- **若接入 Gemini 网页端（`runner-node`）**：
+  - Node.js `>= 24.0.0`；
+  - 系统已安装标准 Google Chrome 浏览器；
+  - 建议执行机物理内存剩余 `>= 4 GiB`（内置 `min_avail_ram_mb = 3584` 保护线，低于此阈值自动暂停拉单但不中断云端已领任务）。
+- **可选验证脚本环境**：Python `>= 3.9`（仅用于运行 `generate_client_snippet.py` 与 `check_redaction.py`，纯标准库零第三方依赖）。
+
+### 存储路径红线
+- `SUPERSWARM_DATA_ROOT` **必须指向本机常驻磁盘**（如 `C:\Users\<你的用户名>\.codex-toolkit\superswarm`），切勿指向经常拔插的外置移动硬盘。
+
+---
+
+## 3. 第一步：编译或获取 Rust 核心程序
+
+克隆或进入仓库目录后编译 Release 二进制：
+
+```powershell
+# 在仓库根目录执行
+cargo build --release --manifest-path mcps/superswarm-mcp/core/Cargo.toml
+```
+
+将编译产物复制到仓外私有运行目录：
+
+```powershell
+$DataRoot = "$env:USERPROFILE\.codex-toolkit\superswarm"
+New-Item -ItemType Directory -Force -Path "$DataRoot\bin", "$DataRoot\logs", "$DataRoot\secrets", "$DataRoot\state" | Out-Null
+
+Copy-Item "mcps\superswarm-mcp\core\target\release\superswarm-core.exe" "$DataRoot\bin\superswarm-core.exe" -Force
+
+# 核验命令帮助与可执行性
+& "$DataRoot\bin\superswarm-core.exe" --help
+```
+
+预期输出应包含全部内置子命令：
+```text
+superswarm-core serve | stdio | panel | run-in-job -- <程序> [参数] | secret-export | secret-import | archive-task <任务号> | restore-task <任务号>
+```
+
+---
+
+## 4. 第二步：准备仓外私有数据目录与核心配置
+
+在 `$SUPERSWARM_DATA_ROOT\config.toml`（例如 `C:\Users\<你的用户名>\.codex-toolkit\superswarm\config.toml`）创建本机私有配置文件。
+
+> **重要语法提醒**：`early_close_verified = true` 与 `logical_ingress_urls` 等顶层键**必须写在首个 `[section]`（如 `[dot_defaults]`）之前**，否则 TOML 会将其归入前一个表头下导致不生效。
+
+### 完整脱敏配置模板（`config.toml`）
+
+```toml
+# ========== 顶层核心配置（必须位于所有 [section] 之前） ==========
+gateway_port = 18790          # 本地回环网关监听口（由公网隧道反代此端口）
+control_port = 0              # 管理回环端口：0 表示随机端口并自动写入 state/control.json（也可固定为 18791）
+notify_enabled = false        # 独立部署默认 false；若配合 communication-core 使用任务终态主动唤醒可改为 true
+
+# 逻辑公网入口（可填 1~8 个无路径、无尾斜杠的 HTTPS 域名，支持随时热替换）
+logical_ingress_urls = ["https://swarm.example.com"]
+
+# 允许通过浏览器跨域访问 /mcp 的官方源（仅接 dot 可只留 chatgpt.com；接 Gemini 须加上 gemini.google.com）
+allowed_origins = ["https://chatgpt.com", "https://gemini.google.com"]
+
+# 可选：若本机访问 OpenAI Webhook 回调需要走本地 HTTP 代理，取消下行注释并改为你的本地代理端口
+# webhook_proxy = "http://127.0.0.1:7890"
+# doh_via_proxy = true        # 可选：启用经代理的 DoH 解析，防本地 DNS 污染导致事件推送超时
+
+allow_capability_urls = false # 推荐保持 false，强制走持久化 OAuth 2.1（免去静态令牌 URL 泄露风险）
+early_close_verified = true   # 接入 runner-node 时设为 true：Gemini 认领任务后即关闭标签页释放 Chrome 内存
+
+# ========== 默认模型配置（派单省略 model/effort/mode 时自动套用） ==========
+[dot_defaults]
+model = "GPT-6.3 Astra"
+effort = "persistent"
+
+[gemini_defaults]
+model = "4_carbon"
+mode = "task"
+```
+
+> **可选：接入 `communication-core` 实现终态主动推送唤醒**
+> 若你同时部署了本仓库的 `communication-core`，可将 `notify_enabled` 改为 `true` 并追加 `[communication]`、`[communication.caller]` 与 `[[communication.trusted_scopes]]` 节，任务完成时网关会自动经交流核心唤醒原发起对话。独立部署无需配置此节，直接用 `swarm_collect` 查询即可。
+
+---
+
+## 5. 第三步：配置公网 HTTPS 入口（Cloudflare Tunnel 推荐方案）
+
+OpenAI `dot` 与 Google Gemini 云端需要通过公网 HTTPS 访问你的 `/mcp`、`/oauth/*` 与 `/.well-known/*` 端点。推荐采用 **Cloudflare 免费命名隧道**，零公网 IP 暴露、零端口映射。
+
+### 5.1 Cloudflare 控制台防坑检查
+在 Cloudflare 托管好你的域名后，进入域名控制台检查两项设置（避免云端请求被误拦截返回 `403`）：
+1. **Security → Bots / AI**：确认允许 `Agents` / `Personal Agents` / 合法自动化代理访问你的子域名（勿开启会强弹 JS 质询盾的「Under Attack Mode」或全局 Bot Fight 拦截 `/mcp`）；
+2. **Web Analytics / 页面洞察**：建议对隧道子域关闭自动注入脚本，避免干扰 JSON/SSE 响应。
+
+### 5.2 创建命名隧道与 DNS 路由
+
+将 `cloudflared.exe` 放入 `$DataRoot\bin\`（或加入系统 `PATH`），执行一次性授权与建隧道：
+
+```powershell
+$DataRoot = "$env:USERPROFILE\.codex-toolkit\superswarm"
+
+# 1. 弹出浏览器登录 Cloudflare 并选择托管域名
+cloudflared tunnel login
+
+# 2. 创建命名隧道（记录返回的 Tunnel UUID）
+cloudflared tunnel create superswarm-gateway
+
+# 3. 绑定 DNS 记录（将 swarm.example.com 替换为你的实际域名）
+cloudflared tunnel route dns superswarm-gateway swarm.example.com
+```
+
+将生成的隧道凭据 JSON（默认位于 `%USERPROFILE%\.cloudflared\<TUNNEL_UUID>.json`）复制至 `$DataRoot\secrets\cloudflared-tunnel.json`。
+
+### 5.3 编写严格路径白名单隧道配置
+
+复制仓库模板 `mcps/superswarm-mcp/scripts/cloudflared-config.example.yml` 至 `$DataRoot\cloudflared-config.yml`，并替换其中的 `<YOUR_TUNNEL_UUID>`、`<SUPERSWARM_DATA_ROOT>` 与 `<YOUR_LOGICAL_HOSTNAME>`：
+
+```yaml
+tunnel: <你的隧道UUID>
+credentials-file: C:\Users\<你的用户名>\.codex-toolkit\superswarm\secrets\cloudflared-tunnel.json
+
+ingress:
+  # 仅放行 /mcp、OAuth 2.1 元信息与跨机执行器 /runner/v1/*
+  - hostname: swarm.example.com
+    path: ^/mcp(/.*)?$
+    service: http://127.0.0.1:18790
+
+  - hostname: swarm.example.com
+    path: ^/(oauth|\.well-known)/.*$
+    service: http://127.0.0.1:18790
+
+  - hostname: swarm.example.com
+    path: ^/runner/v1/.*$
+    service: http://127.0.0.1:18790
+
+  # 安全硬底线：其余路径（含本机管理接口 /v1/* 与面板 /ui/*）公网严格返 404
+  - service: http_status:404
+```
+
+---
+
+## 6. 第四步：启动常驻总控服务并验证公网安全隔离
+
+先在前台或两个终端窗口分别启动核心服务与隧道进行首次验证：
+
+```powershell
+# 终端 1：启动 Rust 总控网关
+$env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
+& "$env:SUPERSWARM_DATA_ROOT\bin\superswarm-core.exe" serve
+# 预期输出：本机服务已就绪，网关端口 18790，管理端口 <随机或固定端口>。
+
+# 终端 2：启动 Cloudflare 命名隧道（推荐使用 --protocol http2，跨网稳定性优于 QUIC）
+cloudflared tunnel --protocol http2 --config "$env:SUPERSWARM_DATA_ROOT\cloudflared-config.yml" run superswarm-gateway
+```
+
+### 必须通过的 3 项连通与安全探针
+
+另开终端执行验证（将 `swarm.example.com` 替换为你的域名）：
+
+```powershell
+# 1. 本机网关元信息应返回 200
+curl.exe -sS -o NUL -w "local_well_known=%{http_code}`n" http://127.0.0.1:18790/.well-known/oauth-protected-resource
+
+# 2. 公网入口元信息应返回 200
+curl.exe -4 -sS -o NUL -w "pub_well_known=%{http_code}`n" https://swarm.example.com/.well-known/oauth-protected-resource
+
+# 3. 公网访问管理面板路径必须严格返回 404（验证零公网暴露）
+curl.exe -4 -sS -o NUL -w "pub_ui=%{http_code}`n" https://swarm.example.com/ui/
+```
+
+确认输出为 `local_well_known=200`、`pub_well_known=200`、`pub_ui=404` 即可继续下一步。
+
+---
+
+## 7. 第五步：为本地 AI 客户端接入 SuperSwarm（6 工具独立可选装）
+
+`superswarm-core.exe` 不带参数直接运行时即进入本地 MCP `stdio` 模式，会自动附着已在运行的常驻 `serve` 控制面（即使未起常驻服务也可独立读本地账本）。
+
+### 7.1 一键生成配置片段并做本地只读探活
+
+```powershell
+python mcps/superswarm-mcp/scripts/generate_client_snippet.py --probe
+```
+
+该脚本只读打印配置片段（绝不自动修改你的客户端文件），同时发起一次真实的 `initialize + tools/list` 探活，核实全部 **6 个本地工具**齐全且总响应 `< 10 KiB`：
+- `pool_status`、`swarm_spawn`、`swarm_send`、`swarm_collect`、`swarm_release`、`pool_manage`
+
+### 7.2 写入你的 AI 客户端配置
+
+- **Antigravity / Claude Code / Windsurf（JSON `mcpServers`）**：
+  ```json
+  {
+    "superswarm": {
+      "command": "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm\\bin\\superswarm-core.exe",
+      "args": [],
+      "env": {
+        "SUPERSWARM_DATA_ROOT": "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm"
+      }
+    }
+  }
+  ```
+- **Codex CLI / Desktop（`~/.codex/config.toml`）**：
+  ```toml
+  [mcp_servers.superswarm]
+  command = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm\\bin\\superswarm-core.exe"
+  args = []
+
+  [mcp_servers.superswarm.env]
+  SUPERSWARM_DATA_ROOT = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm"
+  ```
+- **可选：接入共享 HTTP MCP Broker**：若你使用了本仓库 `mcps/broker`，可在仓外 `broker-private.env.json` 中显式设置 `"CODEX_TOOLKIT_ENABLE_SUPERSWARM_MCP": "1"` 与 `"SUPERSWARM_DATA_ROOT"`，客户端统一指向 `http://127.0.0.1:14588/superswarm/mcp` 复用同一常驻 `stdio` 进程（支持最多 8 路并发长查询）。
+
+> **生效提醒**：修改磁盘上的 MCP 配置文件后，**必须重启对应客户端**（或使用宿主提供的单服务热刷新入口）才能加载新工具。重启后调用一次 `pool_status({})`，看到 `"ok": true` 即表示本地发起端通畅。
+
+---
+
+## 8. 第六步：接入 OpenAI `dot` 账号（单号 / 多号 Pro & Team 通用）
+
+接入 OpenAI `dot` 完全走官方 **MCP 2.0 + MCP Events + 持久化 OAuth 2.1**，重启服务或电脑后无需重新授权。以下操作在已接入 SuperSwarm 的本地 AI 客户端与 ChatGPT 网页端配合完成：
+
+### 8.1 在本地登记 `dot` 账号并签发一次性授权密码（OTP）
+
+1. 先用 `soft_cap = 1, hard_cap = 1` 登记首个账号（验证跑通后再放开容量）：
+   ```json
+   // 调用本地 MCP 工具 pool_manage
+   {
+     "action": "add_account",
+     "principal_id": "dot_1",
+     "provider": "dot",
+     "queue": "dot_slot_1",
+     "scopes": ["read", "subscribe", "work"],
+     "soft_cap": 1,
+     "hard_cap": 1
+   }
+   ```
+2. 签发一次性 OAuth 审批密码（短时有效，用完即废）：
+   ```json
+   // 调用本地 MCP 工具 pool_manage
+   {
+     "action": "issue_oauth_otp",
+     "principal_id": "dot_1"
+   }
+   ```
+
+### 8.2 在 ChatGPT 网页端绑定插件并核对「12 工具 + 2 事件」
+
+1. 登录该 OpenAI 账号，打开插件管理页 `https://chatgpt.com/plugins` → 点击 **添加 → 添加自定义 MCP 服务器**；
+2. 填写：
+   - **名称**：`SuperSwarm`
+   - **服务器 URL**：`https://swarm.example.com/mcp`
+   - **身份验证**：选 **`OAuth`**（高级设置保持默认，自动走动态客户端注册 DCR）
+3. 点击创建后会跳转到你网关的授权审批页，输入上一步签发的 OTP 批准即可；
+4. 创建成功后在插件详情页点击 **刷新工具（Rescan）**，确认页面同时列出：
+   - **7 个写入工具**：`claim_task`、`complete_task`、`heartbeat_task`、`release_task`、`report_progress`、`workspace_commit_artifact`、`workspace_write_chunk`
+   - **5 个读取工具**：`get_task`、`list_tasks`、`workspace_list`、`workspace_read_chunk`、`workspace_read_image`
+   - **2 个事件**：`task.available`、`task.updated`
+
+### 8.3 写入防改写常驻指令并开启事件订阅
+
+1. 打开 [docs/DOT_INSTRUCTIONS_TEMPLATE.md](DOT_INSTRUCTIONS_TEMPLATE.md) 第 2 节，复制完整【SuperSwarm 蜂群任务协作守则】，将其中 `<队列名>` 替换为 `dot_slot_1`，粘贴保存到该账号的 **「个性化 → dot 自定义指令」** 中（确保主助手不擅自改写原题、不偷降档、准确使用 `outbox` 交卷并登记账本）；
+2. 打开该账号的 `dot` 助手对话，发送一次性事件订阅指令：
+   ```text
+   请连接 SuperSwarm 插件，为队列 "dot_slot_1" 订阅 task.available 事件，并告诉我是否已成功启用事件触发。
+   ```
+   确认助手回复已启用 `task.available` 事件触发（而非定时轮询）。
+
+### 8.4 首次闭环验收与放开并发 / 多号扩容
+
+1. 派发 1 单轻量无敏测试单：
+   ```json
+   // 调用本地 MCP 工具 swarm_spawn
+   {
+     "name": "dot1-smoke",
+     "provider": "dot",
+     "prompt": "请将「SuperSwarm dot 联调通过」写入 outbox/smoke.txt，然后调用 complete_task 交卷。"
+   }
+   ```
+2. 等待约 30～60 秒，用 `swarm_collect(task_ids=["<任务号>"], view="full", verify_checksums=true)` 核实 `status = "completed"`、产物 SHA-256 通过且全程零人工弹窗；
+3. 验收通过后放开并发上限（Pro/Team 账号典型建议 `soft_cap = 3~4, hard_cap = 6`）：
+   ```json
+   // 调用本地 MCP 工具 pool_manage
+   {
+     "action": "set_slot_caps",
+     "principal_id": "dot_1",
+     "soft_cap": 4,
+     "hard_cap": 6
+   }
+   ```
+4. **多号横向扩容**：第二个账号按完全相同流程登记 `principal_id = "dot_2"`、`queue = "dot_slot_2"` 并独立授权订阅即可；后续可通过 `pool_manage(action="set_slot_caps", principal_ids=["dot_1","dot_2"], soft_cap=4, hard_cap=6)` 原子批量调限。
+
+---
+
+## 9. 第七步：接入 Google Gemini 网页端多号执行器（`runner-node`）
+
+如果你有闲置的 Google Gemini（含 Ultra/Pro）网页端账号，可以通过 `runner-node` 将其接入为高并发力工池。**执行器可部署在专用副机，也可部署在主控机本机**（全程主动出站连接公网逻辑入口，不要求同一局域网）。
+
+### 9.1 在总控机登记 Gemini 槽位并配对执行器
+
+1. 逐个登记 Gemini 槽位（示例为 2 个账号，单号支持最高 `hard_cap = 15`）：
+   ```json
+   // 调用本地 MCP 工具 pool_manage（gemini-1 与 gemini-2 分别调用一次）
+   {
+     "action": "add_account",
+     "principal_id": "gemini-1",
+     "provider": "gemini_web",
+     "queue": "gemini_slot_1",
+     "scopes": ["read", "work"],
+     "soft_cap": 5,
+     "hard_cap": 15
+   }
+   ```
+   ```json
+   {
+     "action": "add_account",
+     "principal_id": "gemini-2",
+     "provider": "gemini_web",
+     "queue": "gemini_slot_2",
+     "scopes": ["read", "work"],
+     "soft_cap": 5,
+     "hard_cap": 15
+   }
+   ```
+2. 配对执行器并获取一次性展示的 `runner_token`（**妥善保存在执行器仓外配置中，勿入库**）：
+   ```json
+   // 调用本地 MCP 工具 pool_manage
+   {
+     "action": "pair_runner",
+     "runner_id": "runner-main-1",
+     "machine_role": "training",
+     "slots": ["gemini-1", "gemini-2"]
+   }
+   ```
+   > 说明：`machine_role` 取值为 `"training"`（主力常驻执行节点，单机部署也可直接用此角色）或 `"dev_fallback"`（按需后备节点）。
+
+### 9.2 在执行器机器安装 `runner-node` 并准备仓外配置
+
+在执行器机器（确认 Node.js `>= 24.0.0` 且已安装系统 Chrome）上操作：
+
+```powershell
+# 1. 安装唯一依赖 playwright-core
+cd mcps\superswarm-mcp\runner-node
+npm install --no-package-lock
+
+# 2. 若为独立副机，建议将同架构 superswarm-core.exe 拷贝至副机 $DataRoot\bin\
+#    用于启用 Windows Job Object 零孤儿进程树托管（run-in-job）
+```
+
+在执行器机器的 `$SUPERSWARM_DATA_ROOT\config.toml` 写入执行器配置（若单机与 `superswarm-core` 共用同一份 `config.toml`，将下面 `[runner]` 与 `[[slots]]` 段直接追加到文件末尾即可，顶层 `logical_ingress_urls` 自动复用）：
+
+```toml
+# 独立副机需在文件顶部写入逻辑入口；单机共用 config.toml 时沿用顶部已有配置即可
+logical_ingress_urls = ["https://swarm.example.com"]
+
+[runner]
+runner_id = "runner-main-1"
+machine_role = "training"
+runner_token = "<上一步 pair_runner 返回的 runner_token>"
+min_avail_ram_mb = 3584       # 物理可用内存低于 3.5 GiB 自动暂停拉新单
+max_browser_pages = 2         # 同时打开的发单页上限（开启早关页后实际常驻为 0~1 页）
+keep_warm_slots = 1
+idle_browser_close_sec = 300
+local_bridge_port = 19890     # 仅监听 127.0.0.1:19890..19899
+prefer_ipv4 = true            # 推荐保持 true，避免 IPv6 无出口时 16s 回退卡顿
+# core_exe_path = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm\\bin\\superswarm-core.exe"
+# proxy_url = "http://127.0.0.1:7890"  # 若需经显式 HTTP 代理访问公网网关时启用；系统 TUN 模式留空即可
+
+[[slots]]
+slot_id = "gemini-1"
+provider = "gemini_web"
+cdp_port = 19230              # 强制避让 9222 等常用端口，分配在 19230..19249
+keep_warm = true
+
+[[slots]]
+slot_id = "gemini-2"
+provider = "gemini_web"
+cdp_port = 19231
+keep_warm = false
+```
+
+执行只读自检，确认 Chrome 路径、端口避让、实时内存与 Job Object 全部正常：
+
+```powershell
+npm run self-check
+```
+
+### 9.3 一次性登录 Google、挂载远程 MCP 并放行 12/12 工具权限（关键步骤！）
+
+对每个槽位（`gemini-1`、`gemini-2`）依次完成一次即可一劳永逸（登录态与 Profile 永久留存在本机 `$SUPERSWARM_DATA_ROOT\profiles\<slot_id>`）：
+
+1. 独立拉起该槽位的隔离系统 Chrome（命令退出后登录窗口保持打开）：
+   ```powershell
+   node ./src/cli.mjs login-slot gemini-1
+   ```
+2. 在弹出的浏览器窗口中登录对应的 Google 账号并打开 `https://gemini.google.com`；
+3. 在总控端签发该槽位的 OAuth OTP：
+   ```json
+   // 调用本地 MCP 工具 pool_manage
+   { "action": "issue_oauth_otp", "principal_id": "gemini-1" }
+   ```
+4. 在 Gemini 网页端的 **设置 → 应用 / 扩展（或 MCP 连接器）→ 添加自定义远程 MCP** 中填入 `https://swarm.example.com/mcp`，走 OAuth 跳转输入上述 OTP 完成绑定；
+5. **【必做防坑】将全部 12/12 工具权限设为「始终允许」**：
+   - 在 Gemini 网页端打开刚绑定的 `SuperSwarm` 连接器权限详情页；
+   - 将 **只读（5 项）** 与 **写入/删除（7 项）** 共 **12 项工具**逐一切换为 **「始终允许（Always allow）」**；
+   - **刷新整页后再次核对**确认 12/12 均为「始终允许」（如果遗漏 `heartbeat_task`、`release_task` 或只读工具，开启早关页后云端无人值守调用该工具时会卡在确认弹窗）；
+6. 完成后关闭该手动登录窗口，对 `gemini-2` 重复 1～5 步。
+
+### 9.4 启动执行器并验收早关页高并发
+
+```powershell
+# 启动常驻执行器
+node ./src/cli.mjs run
+
+# 另开终端核查本机管理桥状态（应显示 online=true, admit_new_dispatch=true）
+npm run status
+```
+
+回到主控端调 `pool_status(include_slots=true)`，确认 `runners` 中出现 `online: true, admit_reason: "ok"` 后，发一单轻量测试单验通：
+
+```json
+// 调用本地 MCP 工具 swarm_spawn
+{
+  "name": "gemini-smoke",
+  "provider": "gemini_web",
+  "model": "4_carbon",
+  "mode": "task",
+  "subagent_count": 3,
+  "prompt": "请将「SuperSwarm Gemini V2.1 联调通过」写入 outbox/smoke.txt，并调用 complete_task 交卷。"
+}
+```
+
+预期现象：执行器自动拉起隔离 Chrome → 新开对话 → DOM 核验选定 `4 Carbon` + `任务` 模式 → 发单后待云端认领即自动关闭标签页（浏览器活跃页回到 0）→ 云端后台零弹窗完成并交卷回本地 `outbox/smoke.txt`。
+
+---
+
+## 10. 第八步：开机无黑框常驻守护配置（Windows）
+
+验证全部跑通后，建议为总控机与执行器机分别配置 **Windows 任务计划程序（登录时无黑框自启 + 崩后自愈）**，日常开机即可全自动就绪，不占终端窗口。
+
+### 10.1 主控机：托管 `superswarm-core serve` + `cloudflared`
+
+1. 在 `$DataRoot\bin\Start-SuperSwarmServices.ps1` 创建带进程去重检查的启动脚本（检测到已在运行则跳过，避免重复启动第二个隧道或核心）：
+   ```powershell
+   $ErrorActionPreference = "Stop"
+   $dataRoot = if ($env:SUPERSWARM_DATA_ROOT) { $env:SUPERSWARM_DATA_ROOT.Trim() } else { Join-Path $env:USERPROFILE ".codex-toolkit\superswarm" }
+   $coreExe  = Join-Path $dataRoot "bin\superswarm-core.exe"
+   $cfExe    = Join-Path $dataRoot "bin\cloudflared.exe"
+   $cfCfg    = Join-Path $dataRoot "cloudflared-config.yml"
+   $logDir   = Join-Path $dataRoot "logs"
+   New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+
+   $hasCore = Get-CimInstance Win32_Process -Filter "Name = 'superswarm-core.exe'" -ErrorAction SilentlyContinue |
+       Where-Object { [string]$_.CommandLine -match '\bserve\b' }
+   if (-not $hasCore) {
+       $env:SUPERSWARM_DATA_ROOT = $dataRoot
+       Start-Process -FilePath $coreExe -ArgumentList @("serve") -WorkingDirectory $dataRoot `
+           -RedirectStandardOutput (Join-Path $logDir "core-stdout.log") `
+           -RedirectStandardError (Join-Path $logDir "core-stderr.log") -WindowStyle Hidden
+   }
+
+   $hasTunnel = Get-CimInstance Win32_Process -Filter "Name = 'cloudflared.exe'" -ErrorAction SilentlyContinue |
+       Where-Object { [string]$_.CommandLine -match 'superswarm-gateway' }
+   if (-not $hasTunnel -and (Test-Path $cfExe) -and (Test-Path $cfCfg)) {
+       Start-Process -FilePath $cfExe -ArgumentList @("tunnel","--protocol","http2","--config",$cfCfg,"run","superswarm-gateway") `
+           -WorkingDirectory $dataRoot `
+           -RedirectStandardOutput (Join-Path $logDir "tunnel-stdout.log") `
+           -RedirectStandardError (Join-Path $logDir "tunnel-stderr.log") -WindowStyle Hidden
+   }
+   ```
+2. 同目录放置无黑框启动包装 `$DataRoot\bin\run-superswarm-hidden.vbs`：
+   ```vbscript
+   CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""C:\Users\<你的用户名>\.codex-toolkit\superswarm\bin\Start-SuperSwarmServices.ps1""", 0, False
+   ```
+3. 注册登录自启计划任务 `SuperSwarmServices`：
+   ```powershell
+   $action  = New-ScheduledTaskAction -Execute "wscript.exe" -Argument '//B //Nologo "C:\Users\<你的用户名>\.codex-toolkit\superswarm\bin\run-superswarm-hidden.vbs"'
+   $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+   Register-ScheduledTask -TaskName "SuperSwarmServices" -Action $action -Trigger $trigger -Settings $settings -Force
+   Start-ScheduledTask -TaskName "SuperSwarmServices"
+   ```
+
+### 10.2 执行器机：带维护锁的自愈看护（推荐）
+
+在执行器机 `$DataRoot` 下放置循环巡检脚本 `Watch-SuperSwarmRunner.ps1`（配合同类 `.vbs` 注册 `SuperSwarm-Runner-Watchdog` 计划任务）：
+- 每 15 秒探测一次 `http://127.0.0.1:19890/health` 与 `node` 进程；
+- 若检测到 `$DataRoot\.maintenance-stop` 维护锁文件存在，则暂停自动拉起（方便热升级或人工维护，不与热切冲突）；
+- 进程意外崩溃或机器重启后 15 秒内自动无黑框拉起 `node ./src/cli.mjs run`，并自动重连公网网关。
+
+---
+
+## 11. 第九步：本机只读状态与用量看板及日常工具速查
+
+### 11.1 打开本机只读 Web 看板
+
+核心内置零外网依赖、零新增常驻进程的本机回环只读看板，可直观查看各号池空位、在途与历史战绩、估算词元与 Gemini 官方用量页采样：
+
+```powershell
+$env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
+& "$env:SUPERSWARM_DATA_ROOT\bin\superswarm-core.exe" panel
+```
+
+控制台会打印**本机回环 `/ui/` 地址**与 **2 分钟内有效的一次性查看码**，在浏览器打开输入即可（公网入口访问 `/ui/` 永远返回 `404`）。
+
+### 11.2 日常 6 工具 V2.1 核心要点速查
+
+| 工具 | 核心用法与 V2.1 新特性 |
+|---|---|
+| `pool_status` | 派前查软/硬空位、三态计数、执行器内存与 `admit_reason`、Gemini 用量采样 |
+| `swarm_spawn` | 单单（`prompt`）或批量（`workers <= 16`）；支持附件、外部 `workspace(ro/rw)`；`gemini_web/task` 支持省略自动（上限 10）或显式 `subagent_count=1..10` 建议页内云端子代理（仅占 1 席，`chat` 仅支持省略或 `1`）；写盘新增有效字节与首次封存非空产物自动保活与有限保底续租；外部 `workspace(rw)` 新建尚不存在文件可直接省略 `expected_base_sha256`（或传 `null`） |
+| `swarm_collect` | 支持无参 `{}` 或 `status_filter="active"\|"recent"` 找回活跃单；默认 13 列清晰 `compact`（含真实 `task_id`、清晰进度与匿名槽位 `slot_alias`）；批量查多单支持局部容错（按项分列 `not_found_ids`/`not_found_indices`/`invalid_indices`/`duplicate_indices`）；终态用 `summary`/`tail`/`full` + `verify_checksums=true` 验哈希取 `outbox/` 成品 |
+| `swarm_send` | 原单追加指令或催交；Gemini 已领单支持 `delivery_mode="auto"`（活跃期走心跳 `pending_steers` 防打断，早关页且静默 `>300s` 自动重开页先做双闸门生成态检查） |
+| `swarm_release` | 取消运行单（显式 `cancel_running=true`）或核清后释放异常占坑（`force_reconcile=true`），主动取消默认静默不推打扰通知 |
+| `pool_manage` | 账号登记、启停/冷却（`set_account_state`）、单号/批量改限（`set_slot_caps` 支持 `principal_ids` 原子批改）、签发 OAuth OTP、配对执行器、健康探测与用量导出 |
+
+---
+
+## 12. 第十步：安全升级、备份回退与常见故障排查
+
+### 12.1 升级核心（`superswarm-core.exe`）的标准无损步骤
+
+1. 等待在途任务自然交卷（或确认处于无密集写盘的安全短窗口）；
+2. 停止正在运行的 `superswarm-core.exe`（包括常驻 `serve` 与被共享网关复用的 `stdio` 子进程，**无需重启共享 Broker 或 Cloudflare 隧道**）；
+3. **集中备份至独立目录**（切勿在 `bin/` 留 `.bak`）：备份旧版 `superswarm-core.exe`、`config.toml` 与静态 `state/ledger.redb`，记录 SHA-256 并留存一键回退脚本；
+4. 原子替换新版 `superswarm-core.exe` 并核对 SHA-256；
+5. 启动 `SuperSwarmServices` 拉起新版 `serve`（下一次客户端调 `pool_status` 时共享 Broker 会自动拉起新版 `stdio`）；
+6. **若本次升级修改了远端 `/mcp` 工具描述或参数模式**：升级后需到 Gemini 网页端核查对应变更工具的权限是否被重置为「始终询问」，并仅复锁原已允许的 12/12 工具；若远端工具定义零改动（例如 V2.1），则无需任何权限重设。
+
+### 12.2 常见故障速查表
+
+| 现象 | 常见原因 | 排查与处置 |
+|---|---|---|
+| 客户端看不到 6 个工具 | 改完配置未重启客户端，或 `SUPERSWARM_DATA_ROOT` 非绝对路径 | 运行 `generate_client_snippet.py --probe` 验证二进制正常，再完整重启对应客户端 |
+| 公网 `/.well-known` 返回 `403` / 超时 | Cloudflare Bot 防护拦截、域名未切 HTTP/2 或本地代理未放通 | 检查 Cloudflare Bots/AI 放行设置；隧道启动加 `--protocol http2`；检查 `logs/tunnel-stderr.log` |
+| `dot` 任务长期滞留 `queued` 至 900s 过期 | ① 该号连续高负载后云端后台进入短暂静默/卡在某条对话确认；② 未完成 `task.available` 事件订阅 | 先到 ChatGPT 打开对应 `dot` 对话发一句短消息激活或核实是否有异常/弹窗；必要时先用 `pool_manage(action="set_account_state", principal_id="dot_1", state="cooldown", cooldown_seconds=1800)` 将新单临时导流至其他健康号 |
+| Gemini 派单偶发卡死或弹确认框 | 连接器 12 项工具中有部分（尤其是 `heartbeat_task` / `release_task`）仍为「始终询问」 | 用 `node ./src/cli.mjs login-slot <slot_id>` 打开对应隔离 Chrome，将 12/12 工具切为「始终允许」并刷新复核 |
+| 某 Gemini 槽位显示 `unknown_needs_reconcile` 且 `hard_free=0` | 发送确认阶段遇断网/重启触发 Fail-Closed 防双投保护 | 用无参 `swarm_collect({})` 找到对应任务号，核实网页端未在跑或已取回产物后，调 `swarm_release(task_ids=[...], force_reconcile=true)` 释放锁槽 |
+| 执行器报 `avail_ram_below_threshold` 暂不接单 | 执行器机实时物理可用内存低于 `min_avail_ram_mb`（默认 `3584 MiB`） | 属主动内存熔断保护，云端在途任务不受影响；待内存回升自动恢复接单，或按机器实况调优配置 |
+| 脱敏发布前自检 | 向共享仓库提交文档或代码前需防止私有信息混入 | 运行 `python mcps/superswarm-mcp/scripts/check_redaction.py mcps/superswarm-mcp`，确认 `0 findings` |

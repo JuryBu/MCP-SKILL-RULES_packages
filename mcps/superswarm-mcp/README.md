@@ -215,6 +215,7 @@ python mcps/superswarm-mcp/scripts/check_redaction.py
 
 ## 文档导航
 
+- [完整部署与运维手册（零基础从头配通）](docs/DEPLOYMENT_GUIDE.md) — 环境准备、Rust 编译、仓外配置、Cloudflare 命名隧道白名单、五端接入、`dot` 多号与 `Gemini` 隔离浏览器执行器全流程、常驻守护与故障排查。
 - [正式协议与工程契约（v0.2）](docs/PROTOCOL_CONTRACT_V02.md) — MCP 2.0 Events 握手与签名、持久化 OAuth 2.1 DCR、跨机执行器主动出站协议、两阶段防双投状态机、本地 MCP 工具面、容错与验收门禁。
 - [OpenAI `dot` 接入与常驻指令模板](docs/DOT_INSTRUCTIONS_TEMPLATE.md) — 远程插件挂载、刷新工具检查事件清单、自定义指令持久化与真机验真步骤。
 - [架构设计说明](docs/ARCHITECTURE_DRAFT.md) — 问题背景、总体拓扑、核心原则、工具概览与分阶段路线。
