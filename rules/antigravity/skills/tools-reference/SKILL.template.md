@@ -14,7 +14,7 @@ description: >-
 
 ## 一、Lazy MCP 规范、`10 KiB` 落盘与本机脚本编码避坑
 
-1. **网关与本地门面拓扑**：`exa`、`memory-store`、`sandbox`、`sequential-thinking`、`web-fetcher` 经本机 HTTP 网关 `http://127.0.0.1:14588/<endpoint>/mcp` 接入；`communication-core` 经本地 Node stdio 薄门面（`broker-stdio.mjs` + `COMMUNICATION_CORE_FACADE_REGISTRY`）接入（均配于 `C:/Users/<USER>/.gemini/config/mcp_config.json`）。
+1. **网关与本地门面拓扑**：`exa`、`memory-store`、`sandbox`、`sequential-thinking`、`web-fetcher`（及已装机器上的 `superswarm`）经本机 HTTP 网关 `http://127.0.0.1:14588/<endpoint>/mcp` 或独立 `stdio` 接入；`communication-core` 经本地 Node stdio 薄门面（`broker-stdio.mjs` + `COMMUNICATION_CORE_FACADE_REGISTRY`）接入（均配于 `C:/Users/<USER>/.gemini/config/mcp_config.json`）。
 2. **Lazy Loading 与防嵌套参数 `null` 退化**：首调 MCP 工具或传非默认参数前，先 `read_file` 查 `C:/Users/<USER>/.gemini/antigravity/mcp/<serverName>/<toolName>.json` 核字段枚举（`ServerName` 不进 `Arguments`；未用可选字段省略，仅 Schema 标 `type:"null"` 时可传 `null`）。传嵌套对象（如 `caller`/`origin`/`target`）伴多行长文时，单次内联控 `<= 1,000` 字（`<= 2.5 KB`）且避免同拍混发多笔同类调用，防宿主流式解析退化为 `null` 触发 `invalid_input`（长件写盘传路径，遇退化拆拍缩文后复用原 `dedupe_key` 重试）。
 3. **重启抢跑掉 MCP 的热缓存黏滞与静置自愈（Antigravity 2.0 实证）**：
    - **现象与机理**：宿主自动更新或服务端重启瞬间，若挂着后台定时任务的对话在启动 `2～3s` 内抢跑恢复、撞上外部 MCP 尚未连完的空窗，会缺失 `<mcp_servers>` 与 `call_mcp_tool`（调任意外部 MCP 报 `unknown tool: "call_mcp_tool"`）；若此后短间隔持续被唤醒并不断命中 Prompt Cache（热缓存保鲜），客户端不会重写系统提示词前缀，从而把「无 MCP 工具表」状态黏住十几分钟。
@@ -71,6 +71,12 @@ description: >-
   - **异步 run 终态定向事件唤醒（免盲挂定时器）**：`emitterConfigured=true` 仅说明服务端已配发射器，须同时确认本机事件能力、交流核心事件入口可用且定向过滤已核才依赖通知——先调 `communication_events(action="subscribe", alias="<短别名>", provider="local_event", source={topic_pattern:"sandbox.run.<批号>", allowed_emitters:["antigravity:sandbox-agent-core"]}, match={conditions:[{field:"callerHost",op:"eq",value:"<宿主>"},{field:"callerConversationId",op:"eq",value:"<当前对话ID>"}]})`（Rust 核心 `field` 以 `payload` 为根勿加 `payload.` 前缀），发 run 时 `params` 附 `onTerminalEvent: { enabled: true, topic: "sandbox.run.<批号>" }`；事件仅为脱敏提醒，**实际结果与费用仍查原回执，等待批准不当作完成**，收齐后及时 `unsubscribe`（私有发射器配置留仓外 `<SANDBOX_AGENT_HOME>/event-hooks.json`）。
   - **内部工具提效**：`write_file` 新建尚不存在的文件可省 `expectedVersion`（已有文件仍先读再改，撞已有文件报 `VERSION_CONFLICT`）；`run_command` 支持 `<= 256 KiB` `stdin` 传脚本且子进程默认设 `PYTHONIOENCODING=utf-8`（保持 `PYTHONUTF8=0` 避 Python 3.9 `.pth` 崩溃）。
 - **Windows `run_command` 泄漏 DWM 句柄护栏（`antigravity-cli#1188` 实证）**：Windows 下 Antigravity 2.0 每次调内置 `run_command`（含 Turbo 模式）均经 `CreateDesktopW` 新建一次性临时桌面 `WinSta0\exebox-*`，导致 `dwm.exe` 永久泄漏 `+2` 个 `Composition` 句柄直至重启 DWM（本机实测 `4,969` 次精准泄漏 `+9,938` 句柄、拖窗口发粘；`sandbox_exec` 实测 `0` 泄漏）。**明确红线：`run_command` 仅在必须 fallback 或本机内存极度稀缺、防止被 `sandbox` 阻塞死重要进度时才用**；主代理与带 MCP 子代理（`self` 与 `research` 均实测直通 `sandbox` MCP）默认严走 `sandbox`；**因 2.0 内置无 `list_dir`/`grep`，无 MCP 的 `swarm`/`Hydrogen` 仅派已知路径读写/改码或单脚本收尾，勿派反复跑脚本调试或高频查目录的活**；派带 MCP 子代理（尤其 `Hydrogen` 主线或 `research`）时简报顺手点明「查目录/搜码/跑脚本走 `sandbox` MCP 勿调 `run_command`，仅禁 `sandbox_codex` 不禁 `sandbox_exec`」，防 `Hydrogen` 抄近路或把「禁 `sandbox_codex`」误读成禁止 `sandbox`。排障备忘：跑完超大波蜂群后若遇拖窗口发粘且 `dwm.exe` 句柄飙升，重启 `dwm.exe` 即可清零，免误查显卡驱动。
+- **MCP `superswarm`（云端多号重度并行，仅当前会话工具表实有该 MCP 时适用）**：
+  - **何时主动用 vs 严禁乱派**：适用于**长耗时重度独立并行**（多视角调研、多路数学/方案并行与交叉找反例、批量多模态看图/文档提取、多版本建模迭代）或把重活放云端后台跑、本线继续推进等通知；**几秒～一两分钟本机直解的查改文件、单次问答、短脚本、高频本机交互及原定本端独立对抗审绝不绕远路派 `superswarm`**；指定外部付费 API 或精确预算隔离仍走 `sandbox_agent`。**仅把可独立、已获准外发且在预算内的材料交云端，绝不把本地可读等同于可上传。**
+  - **默认模型与 `dot`（Astra）vs `gemini_web` 定位区别**（默认值均可配、速度与并发以当次实测与 `pool_status` 实返为准，不写死静态倍率或账号数）：
+    - **`dot`（默认可配 `GPT-6.3 Astra` + `persistent`，支持模型 + 思考档位）**：免浏览器后台跑，专攻高难深度推理、复杂架构/代码工程、严密审校与硬核单点攻坚；
+    - **`gemini_web`（默认可配 `4_carbon` + `task`，仅模式 + 纯模型、无独立思考档位；支持 `4_carbon`/`4_neon`/`4_hydrogen`）**：高并发多路力工军团（支持自动早关页零窗口堆积），擅长横向并行探索、批量看图/文档与交叉复核；其中 `4_carbon`（默认旗舰，长尾与视觉细节最厚）、`4_neon`（较快均衡分析）、`4_hydrogen`（最快轻量批处理，长尾/边缘召回有波动）。
+  - **6 工具流转与防坑边界**：① 派前先 `pool_status` 查各平台实返可选模型、实时软/硬余量与执行器健康度（`pool_status` 是可选项与余量，不代单次实核档位；`ingress_usable=true` 且入口 `status=unknown` 仅表示非 `unhealthy`，不代实跑健康）；② 用 `swarm_spawn` 单单（`prompt`）或批量（`workers` 最多 16 路）派发，支持 `attachments`/`workspace`/`notify_caller`/`idempotency_key`，派完不空等；③ 遇疑似卡顿先 `swarm_collect` 查原任务，确认真卡且仍支持续聊才原单 `swarm_send` 催交/追问，**未知结果绝不重派，也别把网页端自动早关页（浏览器 0 页）误当任务完成**；④ 完工用 `swarm_collect` 验校验和、沿 `next_artifact_cursor` 查齐多件分页产物并收交卷箱（`outbox/`），确认无误后 `swarm_release` 释槽（未知结果先核查不盲强清）；`pool_manage` 专司账号/配额/面板运维。详规、附件交卷箱与本机只读状态看板（`superswarm-core panel`）见 `mcps/superswarm-mcp/README.md`。
 
 ---
 
