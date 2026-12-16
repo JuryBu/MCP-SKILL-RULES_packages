@@ -98,6 +98,15 @@ impl Changes {
             let id = text(task, "id")?;
             let key = format!("task:{id}");
             let previous = read_one(&original, &key)?;
+            if previous
+                .as_ref()
+                .is_some_and(|old| old["message_seq"] != task["message_seq"])
+            {
+                ensure!(
+                    !crate::lifecycle::lease_elapsed(task, crate::now()),
+                    "LEASE_EXPIRED"
+                );
+            }
             ensure!(
                 previous == writer.get(&key)? && (previous.is_none() || Some(id) == reserved),
                 "TASK_IO_BUSY"

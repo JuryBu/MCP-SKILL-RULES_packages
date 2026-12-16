@@ -1,11 +1,18 @@
-use super::Pool;
+use super::{Pool, Runner};
 use crate::{App, local::call, now, test_app, text};
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::Request,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tower::ServiceExt;
 
 const GEMINI_SLOT: &str = "gemini-primary";
 const SMALL_SLOT: &str = "gemini-small";
+const WINDOW_RUNNER: &str = "dispatch-window-test";
 
 async fn add_account(app: &App, slot: &str, capacity: Option<u64>) -> Result<Value> {
     call(
@@ -58,6 +65,318 @@ fn batch_request(count: usize) -> Value {
 fn error_code(result: Result<Value>, expected: &str) {
     let error = result.expect_err("操作应返回业务错误");
     assert_eq!(error.to_string().split_whitespace().next(), Some(expected));
+}
+
+#[test]
+fn gemini_queue_distinguishes_full_pages_from_runner_stops() {
+    let full = json!({
+        "avail_ram_mb": 3584, "admit_new_dispatch": false,
+        "admit_reason": "max_browser_pages_reached", "max_browser_pages": 2,
+        "counters": {"browser_active_pages": 2},
+        "slots": [{"slot_id": GEMINI_SLOT, "state": "busy"}],
+    });
+    let mut runner = Runner {
+        id: WINDOW_RUNNER.to_owned(),
+        state: full.clone(),
+        device: json!({"slots": [GEMINI_SLOT]}),
+        online: true,
+    };
+    assert!(runner.ready(GEMINI_SLOT));
+    for (field, value) in [
+        ("admit_reason", json!("draining")),
+        ("admit_reason", json!("avail_ram_below_threshold")),
+        ("admit_reason", json!("future_reason")),
+        ("admit_reason", json!("ok")),
+        ("admit_new_dispatch", Value::Null),
+        ("avail_ram_mb", json!(3583)),
+        ("drain", json!(true)),
+        (
+            "slots",
+            json!([{"slot_id": GEMINI_SLOT, "state": "reauth_paused"}]),
+        ),
+        (
+            "slots",
+            json!([{"slot_id": GEMINI_SLOT, "state": "cooldown"}]),
+        ),
+    ] {
+        runner.state = full.clone();
+        runner.state[field] = value;
+        assert!(
+            !runner.ready(GEMINI_SLOT),
+            "{field}={}",
+            runner.state[field]
+        );
+    }
+
+    runner.state = full;
+    runner.online = false;
+    assert!(!runner.ready(GEMINI_SLOT));
+    runner.online = true;
+    runner.state["counters"]["browser_active_pages"] = json!(1);
+    assert!(runner.ready(GEMINI_SLOT));
+    runner.state.as_object_mut().unwrap().remove("admit_reason");
+    assert!(!runner.ready(GEMINI_SLOT));
+    runner.state["counters"]["browser_active_pages"] = json!(2);
+    assert!(runner.ready(GEMINI_SLOT));
+    runner.state["max_browser_pages"] = json!(0);
+    assert!(!runner.ready(GEMINI_SLOT));
+}
+
+async fn window_runner_post(
+    router: &Router,
+    runner_token: &str,
+    action: &str,
+    arguments: Value,
+) -> Result<Value> {
+    let request = Request::post(format!("/runner/v1/{action}"))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {runner_token}"))
+        .header("x-runner-id", WINDOW_RUNNER)
+        .body(Body::from(serde_json::to_vec(&arguments)?))?;
+    let response = router.clone().oneshot(request).await?;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 64 * 1024).await?;
+    ensure!(
+        status.is_success(),
+        "执行器操作 {action} 返回 {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    Ok(serde_json::from_slice(&body)?)
+}
+
+#[tokio::test]
+async fn gemini_full_window_queues_batches_without_relaxing_pull_limit() -> Result<()> {
+    let (_directory, mut app) = test_app()?;
+    Arc::make_mut(&mut app.config)["early_close_verified"] = json!(true);
+    add_account(&app, GEMINI_SLOT, Some(5)).await?;
+    let pairing = call(
+        &app,
+        "pool_manage",
+        &json!({"action": "pair_runner", "runner_id": WINDOW_RUNNER,
+            "machine_role": "training", "slots": [GEMINI_SLOT]}),
+    )
+    .await?;
+    let runner_token = text(&pairing, "runner_token")?;
+    let router = crate::runner::router().with_state(app.clone());
+    let registered = window_runner_post(
+        &router,
+        runner_token,
+        "register",
+        json!({"runner_id": WINDOW_RUNNER, "machine_role": "training",
+            "boot_instance_id": "window-test-boot", "protocol_version": "0.2",
+            "max_browser_pages": 2, "slots": [{"slot_id": GEMINI_SLOT, "provider": "gemini_web",
+                "state": "ready", "cdp_port": 19230}]}),
+    )
+    .await?;
+    let session_gen = registered["session_gen"].as_u64().expect("应有会话代次");
+    let heartbeat = |sequence, admitting, pages| {
+        json!({
+            "session_gen": session_gen, "heartbeat_seq": sequence,
+            "avail_ram_mb": 4096, "mem_load_pct": 55, "admit_new_dispatch": admitting,
+            "counters": {"browser_active_pages": pages},
+            "slots": [{"slot_id": GEMINI_SLOT, "state": "ready"}], "active_leases": [],
+        })
+    };
+    let pull = |request_id: &str| json!({"session_gen": session_gen, "request_id": request_id, "wait_ms": 0});
+    let runner_key = format!("runner:{WINDOW_RUNNER}");
+
+    let mut ready = heartbeat(1, true, 0);
+    ready["admit_reason"] = json!("ok");
+    window_runner_post(&router, runner_token, "heartbeat", ready).await?;
+    call(&app, "swarm_spawn", &batch_request(2)).await?;
+
+    let mut full = heartbeat(2, false, 2);
+    full["admit_reason"] = json!("max_browser_pages_reached");
+    window_runner_post(&router, runner_token, "heartbeat", full).await?;
+    let stored = app.read(|tx| tx.require(&runner_key))?;
+    assert_eq!(stored["admit_reason"], "max_browser_pages_reached");
+    call(&app, "swarm_spawn", &batch_request(2)).await?;
+    let status = call(&app, "pool_status", &json!({})).await?;
+    let gemini = &status["providers"]["gemini_web"];
+    assert_eq!(gemini["waiting_queue"], 4);
+    assert_eq!(gemini["soft_free"], 1);
+    assert_eq!(gemini["hard_free"], 1);
+    assert_eq!(
+        window_runner_post(&router, runner_token, "pull_lease", pull("full-admission")).await?,
+        json!({"lease": null})
+    );
+
+    let mut unknown = heartbeat(3, true, 1);
+    unknown["admit_reason"] = json!("future_reason");
+    window_runner_post(&router, runner_token, "heartbeat", unknown).await?;
+    error_code(
+        call(&app, "swarm_spawn", &gemini_request()).await,
+        "NO_FREE_SLOTS",
+    );
+    assert_eq!(
+        window_runner_post(&router, runner_token, "pull_lease", pull("unknown-reason")).await?,
+        json!({"lease": null})
+    );
+
+    window_runner_post(&router, runner_token, "heartbeat", heartbeat(4, false, 2)).await?;
+    let legacy = app.read(|tx| tx.require(&runner_key))?;
+    assert!(legacy.get("admit_reason").is_none());
+    call(&app, "swarm_spawn", &gemini_request()).await?;
+    error_code(
+        call(&app, "swarm_spawn", &gemini_request()).await,
+        "NO_FREE_SLOTS",
+    );
+
+    window_runner_post(&router, runner_token, "heartbeat", heartbeat(5, true, 2)).await?;
+    let admitted = app.read(|tx| tx.require(&runner_key))?;
+    assert_eq!(admitted["admit_new_dispatch"], true);
+    assert_eq!(
+        window_runner_post(&router, runner_token, "pull_lease", pull("full-counter")).await?,
+        json!({"lease": null})
+    );
+    window_runner_post(&router, runner_token, "heartbeat", heartbeat(6, true, 1)).await?;
+    let response =
+        window_runner_post(&router, runner_token, "pull_lease", pull("page-released")).await?;
+    let task_id = text(&response["lease"], "task_id")?;
+    let leased = app.read(|tx| tx.require(&format!("task:{task_id}")))?;
+    assert_eq!(leased["internal_phase"], "lease_reserved");
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_send_pending_blocks_only_its_slot_until_reconciled() -> Result<()> {
+    let (_directory, mut app) = test_app()?;
+    Arc::make_mut(&mut app.config)["early_close_verified"] = json!(true);
+    add_account(&app, GEMINI_SLOT, Some(5)).await?;
+    add_account(&app, SMALL_SLOT, Some(3)).await?;
+    runner_state(
+        &app,
+        WINDOW_RUNNER,
+        "training",
+        &[GEMINI_SLOT, SMALL_SLOT],
+        4096,
+        0,
+    )?;
+    let original = call(&app, "swarm_spawn", &batch_request(4)).await?;
+    let pending_id = text(&original["tasks"][0], "task_id")?;
+    let queued_id = text(&original["tasks"][2], "task_id")?;
+    let pending_key = format!("task:{pending_id}");
+    let queued_key = format!("task:{queued_id}");
+    runner_state(
+        &app,
+        WINDOW_RUNNER,
+        "training",
+        &[GEMINI_SLOT, SMALL_SLOT],
+        4096,
+        1,
+    )?;
+    app.write(|tx| {
+        let mut pending = tx.require(&pending_key)?;
+        assert_eq!(pending["slot_id"], GEMINI_SLOT);
+        pending["internal_phase"] = json!("unknown_needs_reconcile");
+        tx.save_task(&pending)?;
+        let runner_key = format!("runner:{WINDOW_RUNNER}");
+        let mut runner = tx.require(&runner_key)?;
+        runner["admit_new_dispatch"] = json!(false);
+        runner["admit_reason"] = json!("max_browser_pages_reached");
+        tx.put(&runner_key, &runner)
+    })?;
+    let queued = app.read(|tx| tx.require(&queued_key))?;
+    assert_eq!(queued["slot_id"], GEMINI_SLOT);
+    assert_eq!(queued["internal_phase"], "queued");
+
+    let candidates = [("gemini_web", "4_carbon".to_owned())];
+    app.read(|tx| {
+        assert_eq!(Pool::load(&app, tx)?.fitting_slots(&candidates, 1), 1);
+        Ok(())
+    })?;
+    let status = call(&app, "pool_status", &json!({"include_slots": true})).await?;
+    let provider = &status["providers"]["gemini_web"];
+    assert_eq!(provider["unknown_needs_reconcile"], 1);
+    assert_eq!(provider["waiting_queue"], 3);
+    assert_eq!(provider["soft_free"], 1);
+    assert_eq!(provider["hard_free"], 1);
+    let slots = status["slots"].as_array().expect("应有槽位明细");
+    let blocked = slots
+        .iter()
+        .find(|slot| slot["principal_id"] == GEMINI_SLOT)
+        .expect("应有待核槽位");
+    assert_eq!(blocked["held_units"], 2);
+    assert_eq!(blocked["soft_free"], 0);
+    assert_eq!(blocked["hard_free"], 0);
+
+    let next = call(&app, "swarm_spawn", &gemini_request()).await?;
+    let next_key = format!("task:{}", text(&next, "task_id")?);
+    let next_task = app.read(|tx| tx.require(&next_key))?;
+    assert_eq!(next_task["slot_id"], SMALL_SLOT);
+    assert_eq!(next_task["internal_phase"], "queued");
+
+    let before_rejected = app.read(|tx| tx.active_tasks())?;
+    error_code(
+        call(&app, "swarm_spawn", &gemini_request()).await,
+        "UNKNOWN_NEEDS_RECONCILE",
+    );
+    assert_eq!(app.read(|tx| tx.active_tasks())?, before_rejected);
+    app.read(|tx| {
+        assert_eq!(Pool::load(&app, tx)?.fitting_slots(&candidates, 1), 0);
+        Ok(())
+    })?;
+    let full = call(&app, "pool_status", &json!({})).await?;
+    assert_eq!(full["providers"]["gemini_web"]["soft_free"], 0);
+    assert_eq!(full["providers"]["gemini_web"]["hard_free"], 0);
+    let closed = call(
+        &app,
+        "swarm_release",
+        &json!({"task_ids": [pending_id], "force_reconcile": true}),
+    )
+    .await?;
+    assert_eq!(closed["tasks"][0]["released"], true);
+    let open = call(&app, "pool_status", &json!({})).await?;
+    assert_eq!(
+        open["providers"]["gemini_web"]["unknown_needs_reconcile"],
+        0
+    );
+    assert_eq!(open["providers"]["gemini_web"]["hard_free"], 4);
+    let resumed = call(&app, "swarm_spawn", &gemini_request()).await?;
+    let resumed_key = format!("task:{}", text(&resumed, "task_id")?);
+    assert_eq!(
+        app.read(|tx| tx.require(&resumed_key))?["slot_id"],
+        GEMINI_SLOT
+    );
+    assert_eq!(app.read(|tx| tx.require(&queued_key))?, queued);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dot_send_pending_keeps_unit_accounting_without_blocking_the_slot() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    call(
+        &app,
+        "pool_manage",
+        &json!({"action":"add_account", "provider":"dot", "principal_id":"dot-pending",
+            "queue":"test-dot", "scopes":["work"], "models":["fixture-dot"],
+            "soft_cap":3, "hard_cap":3}),
+    )
+    .await?;
+    let request =
+        json!({"provider":"dot","model":"fixture-dot","prompt":"测试", "subagent_count":2});
+    let original = call(&app, "swarm_spawn", &request).await?;
+    let key = format!("task:{}", text(&original, "task_id")?);
+    app.write(|tx| {
+        let mut task = tx.require(&key)?;
+        task["internal_phase"] = json!("unknown_needs_reconcile");
+        tx.save_task(&task)
+    })?;
+    let status = call(&app, "pool_status", &json!({})).await?;
+    assert_eq!(status["providers"]["dot"]["unknown_needs_reconcile"], 1);
+    assert_eq!(status["providers"]["dot"]["held_units"], 2);
+    assert_eq!(status["providers"]["dot"]["hard_free"], 1);
+    let candidates = [("dot", "fixture-dot".to_owned())];
+    app.read(|tx| {
+        assert_eq!(Pool::load(&app, tx)?.fitting_slots(&candidates, 1), 1);
+        Ok(())
+    })?;
+    error_code(call(&app, "swarm_spawn", &request).await, "NO_FREE_SLOTS");
+    let mut one_unit = request;
+    one_unit["subagent_count"] = json!(1);
+    let admitted = call(&app, "swarm_spawn", &one_unit).await?;
+    assert!(admitted["task_id"].is_string());
+    Ok(())
 }
 
 #[tokio::test]

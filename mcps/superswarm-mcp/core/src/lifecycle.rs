@@ -4,7 +4,12 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 mod recovery;
+mod runtime;
+#[cfg(test)]
+mod tests;
 pub(crate) use recovery::{StopReason, claim_deadline, compare_runtime};
+use runtime::record_runtime;
+pub(crate) use runtime::{record_observed, verified_value, visible_verification};
 
 fn external(task: &Value) -> Value {
     let mut result = json!({});
@@ -25,6 +30,8 @@ fn external(task: &Value) -> Value {
         "subagent_count",
         "created_at",
         "claimed_at",
+        "lease_ttl_sec",
+        "soft_deadline_minutes",
         "completed_at",
         "requested_runtime",
         "verified_runtime",
@@ -103,11 +110,40 @@ fn lease_valid(task: &Value, args: &Value) -> Result<()> {
     Ok(())
 }
 
-fn lease_deadline(start: u64, args: &Value) -> u64 {
+pub(crate) fn last_activity_at(task: &Value) -> Option<u64> {
+    [
+        task["last_heartbeat_at"].as_u64(),
+        task["progress"]["at"].as_u64(),
+        task["claimed_at"].as_u64(),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .or_else(|| task["created_at"].as_u64())
+}
+
+pub(crate) fn idle_sec(task: &Value, at: u64) -> Option<u64> {
+    last_activity_at(task).map(|last| at.saturating_sub(last) / 1000)
+}
+
+pub(crate) fn lease_elapsed(task: &Value, at: u64) -> bool {
+    phase(task) == "claimed_by_model"
+        && task["lease_expires_at"]
+            .as_u64()
+            .is_some_and(|deadline| at >= deadline)
+}
+
+fn lease_deadline(start: u64, task: &Value, args: &Value) -> u64 {
+    let default = if task["provider"] == "gemini_web" && task["mode"] == "task" {
+        1800
+    } else {
+        900
+    };
     start.saturating_add(
         args["lease_seconds"]
             .as_u64()
-            .unwrap_or(900)
+            .or_else(|| task["lease_ttl_sec"].as_u64())
+            .unwrap_or(default)
             .clamp(30, 3600)
             .saturating_mul(1000),
     )
@@ -142,7 +178,7 @@ fn grant(app: &App, task: &mut Value, args: &Value) -> Result<Value> {
     task["claimed_at"] = json!(epoch);
     task["internal_phase"] = json!("claimed_by_model");
     task["status"] = json!("running");
-    task["lease_expires_at"] = json!(lease_deadline(epoch, args));
+    task["lease_expires_at"] = json!(lease_deadline(epoch, task, args));
     task["reminders"] = json!(0);
     let mut policy = json!({
         "access":task["workspace"]["access"].as_str().unwrap_or("none"),
@@ -156,41 +192,15 @@ fn grant(app: &App, task: &mut Value, args: &Value) -> Result<Value> {
     }
     Ok(
         json!({"task":external(task),"lease_token":lease,"lease_generation":task["lease_generation"],
+        "lease_expires_at":task["lease_expires_at"],
         "workspace_policy":policy,"inbox_manifest":task["inbox_manifest"]}),
     )
 }
 
-fn record_runtime(task: &mut Value, args: &Value) {
-    if let Some(verified) = args
-        .get("verified_runtime")
-        .filter(|value| value.is_object())
-    {
-        let mut merged = verified.clone();
-        for key in ["provider", "model", "mode", "effort", "subagent_count"] {
-            let alias = format!("verified_{key}");
-            if let Some(value) = verified
-                .get(key)
-                .or_else(|| verified.get(&alias))
-                .or_else(|| task["verified_runtime"].get(key))
-                .or_else(|| task["verified_runtime"].get(&alias))
-            {
-                merged[key] = value.clone();
-            }
-        }
-        task["verified_runtime"] = merged;
-        let (mismatch, fields) = compare_runtime(task);
-        task["runtime_mismatch"] = json!(mismatch);
-        task["verification_source"] = json!(if fields.is_empty() {
-            "unverified"
-        } else {
-            "worker_report"
-        });
-    }
-}
-
 fn pending(task: &mut Value, args: &Value) -> Result<Vec<Value>> {
-    if task["provider"] != "dot" {
-        return Ok(vec![]);
+    let dot = task["provider"] == "dot";
+    if !dot {
+        runner::prefer_heartbeat(task)?;
     }
     let same_lease = task["steer_lease_generation"] == task["lease_generation"];
     let acknowledged = task["acknowledged_steer_seq"].as_u64().unwrap_or_default();
@@ -211,18 +221,27 @@ fn pending(task: &mut Value, args: &Value) -> Result<Vec<Value>> {
     );
     task["acknowledged_steer_seq"] = json!(ack);
     task["steer_lease_generation"] = task["lease_generation"].clone();
-    let messages: Vec<_> = task["steers"]
+    let mut messages: Vec<_> = task["steers"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|steer| steer["message_seq"].as_u64().is_some_and(|seq| seq > after))
-        .map(|steer| {
-            json!({
-                "message_seq":steer["message_seq"],"op_id":steer["op_id"],"prompt":steer["prompt"],
+        .filter(|steer| dot || steer["delivery_route"] == "pending_steers")
+        .filter_map(|steer| {
+            let sequence = steer.get("heartbeat_seq").unwrap_or(&steer["message_seq"]);
+            if sequence.as_u64()? <= after {
+                return None;
+            }
+            let mut message = json!({
+                "message_seq":sequence,"op_id":steer["op_id"],"prompt":steer["prompt"],
                 "attachments":steer["fallback_attachments"]
-            })
+            });
+            if sequence != &steer["message_seq"] {
+                message["original_message_seq"] = steer["message_seq"].clone();
+            }
+            Some(message)
         })
         .collect();
+    messages.sort_by_key(|message| message["message_seq"].as_u64());
     if let Some(last) = messages.last() {
         task["delivered_steer_seq"] = last["message_seq"].clone();
     }
@@ -340,13 +359,14 @@ pub fn call(
             "claim_task" => grant(app, &mut task, args)?,
             "heartbeat_task" | "report_progress" => {
                 record_runtime(&mut task, args);
+                let at = now();
+                task["last_heartbeat_at"] = json!(at);
                 if name == "report_progress" {
                     let summary = text(args, "summary")?;
                     ensure!(summary.len() <= 8192, "INVALID_ARGUMENT");
-                    task["progress"] =
-                        json!({"summary":summary,"percent":args["percent"],"at":now()});
+                    task["progress"] = json!({"summary":summary,"percent":args["percent"],"at":at});
                 }
-                task["lease_expires_at"] = json!(lease_deadline(now(), args));
+                task["lease_expires_at"] = json!(lease_deadline(at, &task, args));
                 task["reminders"] = json!(0);
                 let mut report = json!({"ok":true,"pending_steers":pending(&mut task,args)?,"lease_expires_at":task["lease_expires_at"]});
                 if name == "heartbeat_task" {
@@ -410,6 +430,8 @@ pub fn call(
                     task["verified_runtime"] = Value::Null;
                     task["runtime_mismatch"] = Value::Null;
                     task["verification_source"] = json!("unverified");
+                    task["verification_field_sources"] = json!({});
+                    task["verified_fields"] = json!([]);
                     task["retry_count"] = json!(tries + 1);
                     task["available_at"] =
                         json!(now() + 1000 * args["delay_seconds"].as_u64().unwrap_or(0).min(3600));

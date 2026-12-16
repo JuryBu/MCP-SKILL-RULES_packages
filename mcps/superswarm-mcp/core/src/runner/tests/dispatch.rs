@@ -1,0 +1,432 @@
+use super::*;
+use crate::{lifecycle, local, now, text};
+
+fn model(app: &App, operation: &str, args: &Value) -> Result<Value> {
+    lifecycle::call(app, &json!({"principal_id":SLOT}), operation, args, 0)
+}
+
+fn claim(app: &App) -> Result<(Credentials, u64, Value, Value)> {
+    let (runner, session, lease) = started(app)?;
+    assert!(text(&lease, "claim_prompt")?.contains("省略 lease_seconds"));
+    let permit = begin(app, &runner, session, &lease, 0, "first", START + 3)?;
+    assert_eq!(permit["permit_granted"], true);
+    let result = model(
+        app,
+        "claim_task",
+        &json!({"task_id":FIRST,"claim_token_hint":lease["claim_token_hint"]}),
+    )?;
+    let args = json!({"task_id":FIRST,"lease_token":result["lease_token"]});
+    Ok((runner, session, lease, args))
+}
+
+fn busy(
+    app: &App,
+    runner: &Credentials,
+    session: u64,
+    lease: &Value,
+    op_id: &str,
+    at: u64,
+) -> Result<Value> {
+    app.write(|tx| {
+        lease::progress(
+            tx,
+            runner,
+            serde_json::from_value(json!({
+                "task_id":FIRST,"slot_id":SLOT,"session_gen":session,"runner_id":runner.runner_id,
+                "lease_generation":lease["lease_generation"],"message_seq":lease["message_seq"],
+                "op_id":op_id,"phase":"dispatch_failed","retryable":true,
+                "reason_code":"page_generating_busy","page_open":false
+            }))?,
+            at,
+        )
+    })
+}
+
+fn closed(app: &App, runner: &Credentials, session: u64, lease: &Value) -> Result<()> {
+    let entry = ledger_entry(lease, false, true);
+    beat(app, runner, session, 2, now(), 0, json!([entry]))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recent_or_open_task_never_uses_the_page_or_requires_a_url() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let (runner, session, lease, mut args) = claim(&app)?;
+    let first = task(&app)?;
+    assert_eq!(
+        first["lease_expires_at"].as_u64(),
+        first["claimed_at"].as_u64().map(|at| at + 1_800_000)
+    );
+    let message = json!({"task_id":FIRST,"message":"继续推理"});
+    let receipt = local::call(&app, "swarm_send", &message).await?;
+    assert_eq!(receipt["delivery_route"], "pending_steers");
+    let entry = ledger_entry(&lease, true, true);
+    let beat_response = beat(&app, &runner, session, 2, now(), 1, json!([entry]))?;
+    assert_eq!(beat_response["steer_dispatches"], json!([]));
+    let response = model(&app, "heartbeat_task", &args)?;
+    assert_eq!(response["pending_steers"][0]["op_id"], receipt["op_id"]);
+    let state = task(&app)?;
+    assert_eq!(
+        state["lease_expires_at"].as_u64(),
+        state["last_heartbeat_at"].as_u64().map(|at| at + 1_800_000)
+    );
+    app.write(|tx| {
+        let mut old = tx.require(&format!("task:{FIRST}"))?;
+        old["claimed_at"] = json!(START);
+        old["last_heartbeat_at"] = json!(START + 5);
+        tx.save_task(&old)
+    })?;
+    let receipt = local::call(&app, "swarm_send", &message).await?;
+    assert_eq!(receipt["delivery_route"], "pending_steers");
+    assert!(receipt["idle_sec"].as_u64().unwrap_or(0) > 300);
+    beat(
+        &app,
+        &runner,
+        session,
+        3,
+        now(),
+        0,
+        json!([ledger_entry(&lease, false, true)]),
+    )?;
+    let stale = local::call(&app, "swarm_send", &message).await?;
+    assert_eq!(stale["delivery_route"], "follow_up");
+    args["summary"] = json!("恢复");
+    let progress = model(&app, "report_progress", &args)?;
+    assert_eq!(progress["pending_steers"][0]["op_id"], receipt["op_id"]);
+    assert_eq!(progress["pending_steers"][1]["op_id"], stale["op_id"]);
+    assert!(pull(&app, &runner, session, "empty", now())?.is_null());
+    assert_eq!(
+        model(&app, "heartbeat_task", &args)?["pending_steers"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn busy_before_permission_preserves_late_message_after_a_newer_ack() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let dir = tempfile::tempdir()?;
+    let (runner, session, lease, mut args) = claim(&app)?;
+    closed(&app, &runner, session, &lease)?;
+    let input = dir.path().join("more.txt");
+    std::fs::write(&input, b"proof")?;
+    let first = local::call(
+        &app,
+        "swarm_send",
+        &json!({
+            "task_id":FIRST,"delivery_mode":"reopen_page","message":"补材料","attachments":[input]
+        }),
+    )
+    .await?;
+    let follow = pull(&app, &runner, session, "reopen", now())?;
+    assert_eq!(follow["action_kind"], "follow_up");
+    let second = local::call(
+        &app,
+        "swarm_send",
+        &json!({
+            "task_id":FIRST,"delivery_mode":"steer_only","message":"先看这条"
+        }),
+    )
+    .await?;
+    let next = model(&app, "heartbeat_task", &args)?;
+    assert_eq!(next["pending_steers"].as_array().unwrap().len(), 1);
+    assert_eq!(next["pending_steers"][0]["op_id"], second["op_id"]);
+    args["ack_steer_seq"] = second["message_seq"].clone();
+    model(&app, "heartbeat_task", &args)?;
+    let op_id = text(&first, "op_id")?;
+    assert!(busy(&app, &runner, session, &follow, "different", now()).is_err());
+    assert!(busy(&app, &runner, session + 1, &follow, op_id, now()).is_err());
+    let mut old = follow.clone();
+    old["lease_generation"] = json!(42);
+    assert!(busy(&app, &runner, session, &old, op_id, now()).is_err());
+    busy(&app, &runner, session, &follow, op_id, now())?;
+    assert_eq!(phase(&task(&app)?), "claimed_by_model");
+    let mut entry = ledger_entry(&follow, false, true);
+    entry["message_seq"] = first["message_seq"].clone();
+    entry["op_id"] = first["op_id"].clone();
+    let recovered_page = reconcile(&app, &runner, session, entry, now())?;
+    assert_eq!(recovered_page["actions"][0]["action"], "wait_or_hold_page");
+    assert!(!app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.page_busy()))?);
+    assert_eq!(
+        begin(&app, &runner, session, &follow, 1, op_id, now())?["permit_granted"],
+        false
+    );
+    let recovered = model(&app, "heartbeat_task", &args)?;
+    let item = &recovered["pending_steers"][0];
+    assert_eq!(item["op_id"], op_id);
+    assert_eq!(item["original_message_seq"], first["message_seq"]);
+    assert_eq!(item["message_seq"], 3);
+    assert_eq!(item["prompt"], "补材料");
+    assert_eq!(item["attachments"][0]["total_bytes"], 5);
+    busy(&app, &runner, session, &follow, op_id, now())?;
+    assert_eq!(
+        model(&app, "heartbeat_task", &args)?["pending_steers"],
+        json!([])
+    );
+    args["steers_after"] = second["message_seq"].clone();
+    assert_eq!(
+        model(&app, "heartbeat_task", &args)?["pending_steers"][0],
+        *item
+    );
+    assert!(pull(&app, &runner, session, "no_second_send", now())?.is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_busy_cannot_clear_new_page_or_repeat_permitted_send() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let (runner, session, lease, _) = claim(&app)?;
+    closed(&app, &runner, session, &lease)?;
+    let request = json!({"task_id":FIRST,"delivery_mode":"reopen_page","message":"再试"});
+    local::call(&app, "swarm_send", &request).await?;
+    let first = pull(&app, &runner, session, "first_reopen", now())?;
+    let first_op = text(&first, "op_id")?;
+    busy(&app, &runner, session, &first, first_op, now() + 11_000)?;
+    local::call(&app, "swarm_send", &request).await?;
+    let second = pull(&app, &runner, session, "next_reopen", now())?;
+    busy(&app, &runner, session, &first, first_op, now())?;
+    assert!(app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.page_busy()))?);
+    let op_id = text(&second, "op_id")?;
+    assert_eq!(
+        begin(&app, &runner, session, &second, 2, op_id, now())?["permit_granted"],
+        true
+    );
+    busy(&app, &runner, session, &second, op_id, now())?;
+    let saved = task(&app)?;
+    assert_eq!(phase(&saved), "unknown_needs_reconcile");
+    assert_eq!(saved["steers"][1]["delivery_route"], "follow_up");
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_worker_supersedes_automatic_page_before_begin_only() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let (runner, session, lease, mut args) = claim(&app)?;
+    closed(&app, &runner, session, &lease)?;
+    let send = || async {
+        app.write(|tx| {
+            let mut state = tx.require(&format!("task:{FIRST}"))?;
+            state["claimed_at"] = json!(START);
+            state["last_heartbeat_at"] = Value::Null;
+            state["progress"] = Value::Null;
+            tx.save_task(&state)
+        })?;
+        local::call(
+            &app,
+            "swarm_send",
+            &json!({"task_id":FIRST,"message":"保存进展"}),
+        )
+        .await
+    };
+    let receipt = send().await?;
+    let follow = pull(&app, &runner, session, "before_heartbeat", now())?;
+    let op_id = text(&receipt, "op_id")?;
+    args["summary"] = json!("已经恢复");
+    let returned = model(&app, "report_progress", &args)?;
+    assert_eq!(returned["pending_steers"][0]["op_id"], op_id);
+    assert!(pull(&app, &runner, session, "before_heartbeat", now())?.is_null());
+    assert_eq!(
+        begin(&app, &runner, session, &follow, 1, op_id, now())?["permit_granted"],
+        false
+    );
+    assert!(app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.page_busy()))?);
+    report(
+        &app,
+        &runner,
+        session,
+        &follow,
+        1,
+        op_id,
+        "dispatch_failed",
+        now(),
+    )?;
+    assert!(!app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.page_busy()))?);
+    let receipt = send().await?;
+    let follow = pull(&app, &runner, session, "after_heartbeat", now())?;
+    let op_id = text(&receipt, "op_id")?;
+    assert_eq!(
+        begin(&app, &runner, session, &follow, 2, op_id, now())?["permit_granted"],
+        true
+    );
+    assert_eq!(
+        model(&app, "heartbeat_task", &args)?["pending_steers"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_busy_after_expiry_only_redirects_its_own_message() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let (runner, session, lease, args) = claim(&app)?;
+    closed(&app, &runner, session, &lease)?;
+    let request = json!({"task_id":FIRST, "message":"请核对", "delivery_mode":"reopen_page"});
+    local::call(&app, "swarm_send", &request).await?;
+    let first = pull(&app, &runner, session, "old_page", now())?;
+    let at = now() + 11_000;
+    let mut entry = ledger_entry(&first, false, true);
+    entry["message_seq"] = json!(1);
+    beat(&app, &runner, session, 3, at, 0, json!([entry]))?;
+    app.write(|tx| lease::tick(tx, &policy(), at))?;
+    local::call(&app, "swarm_send", &request).await?;
+    let second = pull(&app, &runner, session, "new_page", at + 1)?;
+    assert_eq!(second["message_seq"], 2);
+    busy(
+        &app,
+        &runner,
+        session,
+        &first,
+        text(&first, "op_id")?,
+        at + 2,
+    )?;
+    assert!(app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.page_busy()))?);
+    let recovered = model(&app, "heartbeat_task", &args)?;
+    assert_eq!(recovered["pending_steers"][0]["op_id"], first["op_id"]);
+    assert_eq!(
+        begin(
+            &app,
+            &runner,
+            session,
+            &second,
+            2,
+            text(&second, "op_id")?,
+            at + 3
+        )?["permit_granted"],
+        true
+    );
+    Ok(())
+}
+
+#[test]
+fn repeated_progress_can_add_observations_but_does_not_replace_them() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let (runner, session, lease) = started(&app)?;
+    begin(&app, &runner, session, &lease, 0, "observed", START + 3)?;
+    report(
+        &app,
+        &runner,
+        session,
+        &lease,
+        0,
+        "observed",
+        "prompt_sent_unconfirmed",
+        START + 4,
+    )?;
+    for model in ["4_neon", "4_hydrogen"] {
+        app.write(|tx| lease::progress(tx,&runner,serde_json::from_value(json!({
+            "session_gen":session,"lease_generation":lease["lease_generation"],"task_id":FIRST,
+            "message_seq":0,"op_id":"observed","phase":"prompt_sent_unconfirmed",
+            "observed_runtime":{"model":model,"mode":"task","unexpected":"rejected"}
+        }))?,START+5))?;
+    }
+    let result = task(&app)?;
+    assert_eq!(
+        result["verified_runtime"],
+        json!({"model":"4_neon","mode":"task"})
+    );
+    assert_eq!(result["verification_source"], "runner_dom_verified");
+    Ok(())
+}
+
+#[test]
+fn dispatch_failed_accepts_the_wire_alias_but_not_both_spellings() {
+    let mut request = json!({
+        "task_id":FIRST,"runner_id":"primary","session_gen":1,"lease_generation":1,
+        "slot_id":SLOT,"op_id":"test_op","message_seq":1,"phase":"dispatch_failed",
+        "reason_code":"page_generating_busy","retryable":true,"page_open":false
+    });
+    assert!(serde_json::from_value::<crate::runner::Progress>(request.clone()).is_ok());
+    request["stage"] = json!("dispatch_failed");
+    assert!(serde_json::from_value::<crate::runner::Progress>(request).is_err());
+}
+
+#[tokio::test]
+async fn auto_reservation_timeout_does_not_lose_the_message_or_reopen_on_retry() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let (runner, session, lease, args) = claim(&app)?;
+    closed(&app, &runner, session, &lease)?;
+    app.write(|tx| {
+        let mut initial = tx.require(&format!("task:{FIRST}"))?;
+        initial["claimed_at"] = json!(START);
+        tx.save_task(&initial)
+    })?;
+    let sent = local::call(
+        &app,
+        "swarm_send",
+        &json!({"task_id":FIRST,"message":"别漏掉"}),
+    )
+    .await?;
+    let follow = pull(&app, &runner, session, "timeout", now())?;
+    assert_eq!(follow["action_kind"], "follow_up");
+    let at = now() + 11_000;
+    let mut entry = ledger_entry(&follow, false, true);
+    entry["message_seq"] = json!(1);
+    beat(&app, &runner, session, 3, at, 0, json!([entry]))?;
+    app.write(|tx| lease::tick(tx, &policy(), at))?;
+    assert_eq!(
+        model(&app, "heartbeat_task", &args)?["pending_steers"][0]["op_id"],
+        sent["op_id"]
+    );
+    busy(
+        &app,
+        &runner,
+        session,
+        &follow,
+        text(&sent, "op_id")?,
+        at + 1,
+    )?;
+    assert_eq!(
+        model(&app, "heartbeat_task", &args)?["pending_steers"],
+        json!([])
+    );
+    assert!(pull(&app, &runner, session, "timeout_recheck", at + 2)?.is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_model_lease_blocks_new_sends_and_reserved_clicks_even_before_tick() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let (runner, session, lease, _) = claim(&app)?;
+    closed(&app, &runner, session, &lease)?;
+    let request = json!({
+        "task_id":FIRST,"delivery_mode":"reopen_page","message":"原单","idempotency_key":"before"
+    });
+    let sent = local::call(&app, "swarm_send", &request).await?;
+    let assignment = pull(&app, &runner, session, "before_expiry", now())?;
+    let deadline = now();
+    app.write(|tx| {
+        let mut state = tx.require(&format!("task:{FIRST}"))?;
+        state["lease_expires_at"] = json!(deadline);
+        assert!(!lifecycle::lease_elapsed(&state, deadline - 1));
+        assert!(lifecycle::lease_elapsed(&state, deadline));
+        tx.save_task(&state)
+    })?;
+    assert_eq!(local::call(&app, "swarm_send", &request).await?, sent);
+    for mode in ["auto", "steer_only", "reopen_page"] {
+        let invalid = local::call(
+            &app,
+            "swarm_send",
+            &json!({
+                "task_id":FIRST,"delivery_mode":mode,"message":"已过期","attachments":["missing.md"]
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(invalid.to_string().starts_with("LEASE_EXPIRED"));
+    }
+    assert_eq!(task(&app)?["message_seq"], 1);
+    assert!(pull(&app, &runner, session, "before_expiry", deadline)?.is_null());
+    assert_eq!(
+        begin(
+            &app,
+            &runner,
+            session,
+            &assignment,
+            1,
+            text(&sent, "op_id")?,
+            deadline
+        )?["permit_granted"],
+        false
+    );
+    Ok(())
+}

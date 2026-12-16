@@ -124,12 +124,21 @@ fn merge_workers(args: &Value) -> Result<Vec<Value>> {
         .collect()
 }
 
+fn optional_limit(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>> {
+    if args[key].is_null() {
+        return Ok(None);
+    }
+    uint(args, key, min, min, max).map(Some)
+}
+
 struct SpawnRequest<'arg> {
     provider: &'arg str,
     model: &'arg str,
     effort: Option<&'arg str>,
     mode: Option<&'arg str>,
     units: u64,
+    lease_ttl_sec: Option<u64>,
+    soft_deadline_minutes: Option<u64>,
     prompt: &'arg str,
     name: Option<&'arg str>,
     instructions: Option<&'arg str>,
@@ -190,6 +199,8 @@ impl<'arg> SpawnRequest<'arg> {
             effort,
             mode,
             units: uint(args, "subagent_count", 1, 1, 64)?,
+            lease_ttl_sec: optional_limit(args, "lease_ttl_sec", 300, 3600)?,
+            soft_deadline_minutes: optional_limit(args, "soft_deadline_minutes", 5, 120)?,
             prompt,
             name,
             instructions: optional_text(args, "instructions", 32 * 1024)?,
@@ -294,6 +305,7 @@ impl<'arg> SpawnRequest<'arg> {
             "id": id, "task_id": id, "provider": provider, "slot_id": slot, "queue": queue,
             "name": name, "model": model, "mode": mode, "effort": effort,
             "prompt": self.prompt, "instructions": self.instructions,
+            "lease_ttl_sec": self.lease_ttl_sec, "soft_deadline_minutes": self.soft_deadline_minutes,
             "requested_runtime": { "provider": provider, "model": model, "mode": mode,
                 "effort": effort, "subagent_count": self.units },
             "verified_runtime": null, "subagent_count": self.units, "created_at": now(),
@@ -414,11 +426,63 @@ fn fallback_attachments(task: &Value, previous: &BTreeSet<String>, task_id: &str
         .collect()
 }
 
+fn delivery_route(tx: &Tx<'_>, task: &Value, mode: &str, at: u64) -> Result<&'static str> {
+    ensure!(!crate::lifecycle::lease_elapsed(task, at), "LEASE_EXPIRED");
+    if task["provider"] != "gemini_web" {
+        ensure!(mode != "reopen_page", "INVALID_ARGUMENT delivery_mode");
+        return Ok("pending_steers");
+    }
+    ensure!(
+        phase(task) == "claimed_by_model",
+        "TASK_NOT_RUNNING Gemini 须先完成首轮认领"
+    );
+    let recent = crate::lifecycle::last_activity_at(task)
+        .is_none_or(|last| at.saturating_sub(last) <= 300_000);
+    if mode == "steer_only" || (mode == "auto" && (recent || crate::runner::page_open(tx, task)?)) {
+        return Ok("pending_steers");
+    }
+    crate::runner::check_follow_up(tx, task)?;
+    Ok("follow_up")
+}
+
+#[test]
+fn automatic_delivery_uses_the_latest_model_activity_to_the_millisecond() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let mut task = json!({
+        "provider":"gemini_web","internal_phase":"claimed_by_model",
+        "id":"time_test","slot_id":"time_slot","lease_generation":1,
+        "claimed_at":100,"progress":{"at":500},"last_heartbeat_at":700
+    });
+    app.read(|tx| {
+        assert_eq!(
+            delivery_route(tx, &task, "auto", 300_700)?,
+            "pending_steers"
+        );
+        assert_eq!(
+            delivery_route(tx, &task, "steer_only", 300_701)?,
+            "pending_steers"
+        );
+        assert!(delivery_route(tx, &task, "auto", 300_701).is_err());
+        assert!(delivery_route(tx, &task, "reopen_page", 700).is_err());
+        task["progress"]["at"] = json!(800);
+        assert_eq!(
+            delivery_route(tx, &task, "auto", 300_701)?,
+            "pending_steers"
+        );
+        Ok(())
+    })
+}
+
 pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
     let id = required_id(args, "task_id")?;
     let prompt = optional_text(args, "message", MAX_PROMPT_BYTES)?
         .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT message 不能为空"))?;
     validate_list(args, "attachments")?;
+    let mode = optional_text(args, "delivery_mode", 16)?.unwrap_or("auto");
+    ensure!(
+        matches!(mode, "auto" | "steer_only" | "reopen_page"),
+        "INVALID_ARGUMENT delivery_mode"
+    );
     let key = idempotency(args, "send")?;
     app.file_write(Some(id), |tx| {
         if let Some(response) = replay(tx, key.as_ref())? {
@@ -429,13 +493,9 @@ pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
             bail!("UNKNOWN_NEEDS_RECONCILE 请先核实原消息发送结果");
         }
         ensure!(active(&task), "TASK_NOT_ACTIVE 任务已结束，不能追加消息");
-        if task["provider"] == "gemini_web" {
-            ensure!(
-                phase(&task) == "claimed_by_model",
-                "TASK_NOT_RUNNING Gemini 须先完成首轮认领"
-            );
-            crate::runner::check_follow_up(tx, &task)?;
-        }
+        let at = now();
+        let route = delivery_route(tx, &task, mode, at)?;
+        let idle_sec = crate::lifecycle::idle_sec(&task, at);
         ensure!(
             size(&task["steers"]).saturating_add(prompt.len()) < MAX_STEER_BYTES
                 && task["steers"].as_array().map_or(0, Vec::len) < 128,
@@ -457,7 +517,7 @@ pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
         let attachments = fallback_attachments(&task, &previous, id);
         let operation = uid("steer_");
         let steer = json!({ "op_id": operation, "message_seq": sequence, "prompt": prompt,
-            "fallback_attachments": attachments });
+            "fallback_attachments": attachments, "delivery_route": route, "delivery_mode": mode });
         ensure!(
             size(&task["steers"]).saturating_add(size(&steer)) <= MAX_STEER_BYTES,
             "STEER_LIMIT 已达到该任务的续聊容量"
@@ -472,8 +532,10 @@ pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
             .push(steer);
         revise(&mut task)?;
         tx.save_task(&task)?;
-        let response =
-            json!({ "ok": true, "task_id": id, "message_seq": sequence, "op_id": operation });
+        let response = json!({
+            "ok": true, "task_id": id, "message_seq": sequence, "op_id": operation,
+            "delivery_route": route, "idle_sec": idle_sec
+        });
         remember(tx, key.as_ref(), &response)?;
         Ok(response)
     })
@@ -482,6 +544,7 @@ pub(super) fn send(app: &App, args: &Value) -> Result<Value> {
 pub(super) fn release(app: &App, args: &Value) -> Result<Value> {
     let ids = task_ids(args, "task_ids")?;
     let cancel_running = flag(args, "cancel_running", false)?;
+    let suppress = flag(args, "suppress_notification", true)?;
     let force = flag(args, "force_reconcile", false)?;
     let reason = optional_text(args, "reason", 1_024)?;
     app.write(|tx| {
@@ -505,6 +568,7 @@ pub(super) fn release(app: &App, args: &Value) -> Result<Value> {
             if changed {
                 let unknown = phase(&task) == "unknown_needs_reconcile";
                 task["internal_phase"] = json!("cancelled");
+                task["suppress_terminal_notice"] = json!(suppress);
                 task["completed_at"] = json!(now());
                 task["release_reason"] = json!(reason.unwrap_or(if unknown { "人工核实后释放" } else { "本地调用方取消" }));
                 if unknown { task["reconciled_at"] = task["completed_at"].clone(); }

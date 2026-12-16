@@ -69,11 +69,25 @@ impl Runner {
 
     fn ready(&self, slot_id: &str) -> bool {
         self.serves(slot_id)
-            && self.state["admit_new_dispatch"].as_bool().unwrap_or(false)
             && self.state["avail_ram_mb"].as_u64().unwrap_or_default() >= 3_584
             && self.state["drain"] != true
             && slot_state(&self.state["slots"], slot_id)
                 .is_some_and(|state| matches!(state, "ready" | "busy"))
+            && self.accepts_queue()
+    }
+
+    fn accepts_queue(&self) -> bool {
+        let Some(admitting) = self.state["admit_new_dispatch"].as_bool() else {
+            return false;
+        };
+        let reason = &self.state["admit_reason"];
+        if reason.is_null() {
+            return admitting
+                || self.state["max_browser_pages"]
+                    .as_u64()
+                    .is_some_and(|limit| limit > 0 && self.active_pages() >= limit);
+        }
+        reason == "max_browser_pages_reached" || (admitting && reason == "ok")
     }
 
     fn active_pages(&self) -> u64 {
@@ -84,12 +98,19 @@ impl Runner {
     }
 
     fn view(&self) -> Value {
+        let reason = self.state["admit_reason"].as_str().filter(|value| {
+            matches!(
+                *value,
+                "ok" | "max_browser_pages_reached" | "avail_ram_below_threshold" | "draining"
+            )
+        });
         json!({
             "runner_id": self.id,
             "machine_role": self.device["machine_role"],
             "enabled": self.device["enabled"],
             "online": self.online,
             "admit_new_dispatch": self.online && self.state["admit_new_dispatch"] == true,
+            "admit_reason": self.online.then_some(reason).flatten(),
             "drain": self.state["drain"].as_bool().unwrap_or(false),
             "avail_ram_mb": self.online.then(|| self.state["avail_ram_mb"].as_u64()).flatten(),
             "mem_load_pct": self.online.then(|| self.state["mem_load_pct"].as_u64()).flatten(),
@@ -491,6 +512,11 @@ impl<'config> Pool<'config> {
         None
     }
 
+    fn awaiting_reconciliation(&self, account: &Value, slot: &str) -> bool {
+        account["provider"] == "gemini_web"
+            && self.held.get(slot).is_some_and(|held| held.unknown > 0)
+    }
+
     pub(super) fn fitting_slots(&self, candidates: &[(&str, String)], units: u64) -> usize {
         self.accounts
             .iter()
@@ -504,6 +530,7 @@ impl<'config> Pool<'config> {
                 let used = self.held.get(slot).map_or(0, |held| held.units);
                 let units = if provider == "dot" { units } else { 1 };
                 can_work(account)
+                    && !self.awaiting_reconciliation(account, slot)
                     && used.saturating_add(units) <= caps(account, self.config).1
                     && account["cooldown_until"].as_u64().unwrap_or_default() <= self.time
                     && candidates
@@ -521,6 +548,7 @@ impl<'config> Pool<'config> {
         let mut hot = false;
         let mut offline = false;
         let mut eligible_model = false;
+        let mut awaiting_reconciliation = false;
         for account in &self.accounts {
             let provider = account["provider"].as_str().unwrap_or_default();
             let Some((preference, (_, model))) = candidates
@@ -537,6 +565,10 @@ impl<'config> Pool<'config> {
                 continue;
             }
             eligible_model = true;
+            if self.awaiting_reconciliation(account, slot) {
+                awaiting_reconciliation = true;
+                continue;
+            }
             let used = self.held.get(slot).map_or(0, |held| held.units);
             let (soft, hard) = caps(account, self.config);
             let units = if provider == "dot" { units } else { 1 };
@@ -576,6 +608,9 @@ impl<'config> Pool<'config> {
             }
             return Ok(chosen.clone());
         }
+        if awaiting_reconciliation {
+            bail!("UNKNOWN_NEEDS_RECONCILE 匹配的 Gemini 槽位有原任务发送结果待核");
+        }
         if let Some(until) = cooldown.filter(|_| !hot && !offline) {
             let seconds = until.saturating_sub(self.time).div_ceil(1_000);
             bail!("ACCOUNT_COOLDOWN 匹配槽位正在冷却，最早约 {seconds} 秒恢复");
@@ -602,6 +637,7 @@ impl<'config> Pool<'config> {
         let (soft, hard) = caps(account, self.config);
         let until = account["cooldown_until"].as_u64().unwrap_or_default();
         let available = can_work(account)
+            && !self.awaiting_reconciliation(account, slot)
             && until <= self.time
             && (account["provider"] != "gemini_web"
                 || self.runners.iter().any(|runner| runner.ready(slot)));

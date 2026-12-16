@@ -53,6 +53,8 @@ fn worker() -> Value {
         "effort": { "type": "string", "enum": DOT_EFFORTS },
         "mode": { "type": "string", "enum": GEMINI_MODES },
         "subagent_count": { "type": "integer", "minimum": 1, "maximum": 64, "default": 1 },
+        "lease_ttl_sec": { "type": "integer", "minimum": 300, "maximum": 3600 },
+        "soft_deadline_minutes": { "type": "integer", "minimum": 5, "maximum": 120 },
         "prompt": string(49152),
         "instructions": string(32768),
         "attachments": list(attachment(), 0, 64),
@@ -106,7 +108,16 @@ fn manage() -> Value {
 
 pub(super) fn tools() -> Value {
     let mut spawn = worker();
-    spawn["workers"] = list(object(worker(), &[]), 1, MAX_BATCH);
+    let mut batch_worker = spawn.clone();
+    for field in [
+        "workspace",
+        "attach_artifacts_from_tasks",
+        "iteration",
+        "notify_caller",
+    ] {
+        batch_worker[field] = json!({ "$ref": format!("#/properties/{field}") });
+    }
+    spawn["workers"] = list(object(batch_worker, &[]), 1, MAX_BATCH);
     let mut spawn = object(spawn, &[]);
     spawn["anyOf"] = json!([{ "required": ["prompt"] }, { "required": ["workers"] }]);
     json!([
@@ -122,7 +133,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_spawn",
-            "单个或批量派发。Gemini 默认 4_carbon/task，可配；只传 mode 选 Gemini。auto 均省用 dot_defaults。",
+            "单个或批量派发。Gemini 默认 4_carbon/task；只传 mode 选 Gemini。auto 均省用 dot_defaults。页满可排队。领单、续租未传 lease_seconds 时用 lease_ttl_sec，Gemini task 默认 1800 秒；soft_deadline_minutes 仅建议，不取消。",
             spawn,
             false,
             false
@@ -133,6 +144,8 @@ pub(super) fn tools() -> Value {
             object(
                 json!({ "task_id": identifier(), "message": string(49152),
                     "attachments": list(attachment(), 0, 64), "idempotency_key": string(160),
+                    "delivery_mode": { "type": "string", "enum": ["auto", "steer_only", "reopen_page"], "default": "auto",
+                        "description": "仅用于已领单的 Gemini：auto 在原页未关或空闲≤300秒时随续租/进度回包，否则请求续聊；steer_only 只走回包；reopen_page 请求重开原页。返回 delivery_route 和 idle_sec。" },
                 }),
                 &["task_id", "message"]
             ),
@@ -141,10 +154,11 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_collect",
-            "查询任务或迭代组的进展、核验、产物和用量。",
+            "查询任务或迭代组的进展、核验、产物和用量。Gemini 网页核验可补 verified_runtime，不覆盖模型自报。",
             object(
                 json!({ "task_ids": list(identifier(), 1, MAX_BATCH), "iteration_group_id": identifier(),
-                    "view": { "type": "string", "enum": ["summary", "tail", "full"], "default": "summary" },
+                    "view": { "type": "string", "enum": ["compact", "summary", "tail", "full"], "default": "summary",
+                        "description": "compact 仅查概况，columns+rows，enum_columns 指定列按 dictionary 零基取值；均含 idle_sec、lease_remaining_sec，其余视图另有 last_activity_at。" },
                     "verify_checksums": boolean(true), "wait_seconds": integer(30, 0), "cursor": integer(1000000, 0),
                     "artifact_cursor": integer(1000000, 0), "limit": { "type": "integer", "minimum": 1, "maximum": MAX_BATCH },
                 }),
@@ -155,10 +169,11 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_release",
-            "取消任务并释放名额；未知结果须先人工核查。",
+            "取消任务并释放名额；未知结果须先人工核查。主动取消默认不回推，suppress_notification=false 沿用原通知设置。",
             object(
                 json!({ "task_ids": list(identifier(), 1, MAX_BATCH), "cancel_running": boolean(false),
                     "force_reconcile": boolean(false), "reason": string(1024),
+                    "suppress_notification": boolean(true),
                 }),
                 &["task_ids"]
             ),
@@ -173,4 +188,61 @@ pub(super) fn tools() -> Value {
             true
         ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn long_task_options_keep_defaults_and_worker_constraints() {
+        let local_tools = super::tools();
+        let input = |name: &str| {
+            &local_tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap()["inputSchema"]
+        };
+        let spawn = input("swarm_spawn");
+        let properties = &spawn["properties"];
+        let workers = &properties["workers"]["items"]["properties"];
+        for (field, minimum, maximum) in [
+            ("lease_ttl_sec", 300, 3600),
+            ("soft_deadline_minutes", 5, 120),
+        ] {
+            assert_eq!(properties[field], workers[field]);
+            assert_eq!(properties[field]["type"], "integer");
+            assert_eq!(properties[field]["minimum"], minimum);
+            assert_eq!(properties[field]["maximum"], maximum);
+            assert!(properties[field].get("default").is_none());
+        }
+        for field in [
+            "workspace",
+            "attach_artifacts_from_tasks",
+            "iteration",
+            "notify_caller",
+        ] {
+            let reference = workers[field]["$ref"].as_str().unwrap();
+            assert_eq!(
+                spawn.pointer(reference.strip_prefix('#').unwrap()),
+                Some(&properties[field])
+            );
+        }
+        let delivery = &input("swarm_send")["properties"]["delivery_mode"];
+        assert_eq!(delivery["default"], "auto");
+        assert_eq!(
+            delivery["enum"],
+            serde_json::json!(["auto", "steer_only", "reopen_page"])
+        );
+        let view = &input("swarm_collect")["properties"]["view"];
+        assert_eq!(view["default"], "summary");
+        assert_eq!(
+            view["enum"],
+            serde_json::json!(["compact", "summary", "tail", "full"])
+        );
+        assert_eq!(
+            input("swarm_release")["properties"]["suppress_notification"],
+            serde_json::json!({ "type": "boolean", "default": true })
+        );
+    }
 }

@@ -46,6 +46,8 @@ pub fn tick(app: &App, tx: &mut Tx<'_>) -> Result<()> {
     lease::tick(tx, &Policy::from_app(app), now())
 }
 
+pub(crate) use lease::{page_open, prefer_heartbeat};
+
 pub fn check_follow_up(tx: &Tx<'_>, task: &Value) -> Result<()> {
     lease::check_follow_up(tx, task, now())
 }
@@ -236,6 +238,8 @@ struct Runner {
     avail_ram_mb: u64,
     mem_load_pct: u64,
     admit_new_dispatch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admit_reason: Option<String>,
     counters: Counters,
     drain: bool,
     drained: bool,
@@ -299,6 +303,8 @@ struct Heartbeat {
     avail_ram_mb: u64,
     mem_load_pct: u64,
     admit_new_dispatch: bool,
+    #[serde(default)]
+    admit_reason: Option<String>,
     counters: Counters,
     slots: Vec<SlotReport>,
     active_leases: Vec<LeaseReport>,
@@ -340,6 +346,8 @@ struct Begin {
     session_gen: u64,
     slot_id: String,
     slot_fence_gen: u64,
+    #[serde(default)]
+    observed_runtime: Value,
     #[serde(flatten)]
     attempt: Attempt,
 }
@@ -352,6 +360,12 @@ struct Progress {
     slot_fence_gen: Option<u64>,
     #[serde(alias = "phase")]
     stage: String,
+    #[serde(default)]
+    observed_runtime: Value,
+    #[serde(default)]
+    reason_code: Value,
+    #[serde(default)]
+    page_open: Value,
     #[serde(flatten)]
     attempt: Attempt,
 }

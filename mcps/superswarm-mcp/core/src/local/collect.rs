@@ -2,15 +2,20 @@ use super::{
     DEFAULT_BYTES, MAX_BATCH, excerpt, flag, optional_id, optional_text, required_id, size, task,
     task_ids, uint,
 };
+use crate::lifecycle::{compare_runtime, verified_value, visible_verification};
 use crate::{App, Tx, active, now, phase, sha};
 use anyhow::{Result, bail, ensure};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     fs,
     io::{Read, Write},
     time::Duration,
 };
 use tokio::time::{Instant, sleep};
+
+mod compact;
+#[cfg(test)]
+mod tests;
 
 const USAGE_FIELDS: [&str; 20] = [
     "task_id",
@@ -46,7 +51,11 @@ fn usage_view(record: &Value) -> Value {
         }
     }
     result["requested_runtime"] = runtime(&record["requested_runtime"]);
-    result["verified_runtime"] = runtime(&record["verified_runtime"]);
+    let verified = verified_runtime(record);
+    result["verified_runtime"] = runtime(&verified);
+    if let Some(object) = result.as_object_mut() {
+        object.extend(visible_verification(record, &verified));
+    }
     if result["provider_quota_observation"].is_null() {
         result["provider_quota_observation"] = json!("unknown");
     }
@@ -86,18 +95,46 @@ fn runtime(runtime: &Value) -> Value {
     selected
 }
 
-fn runtime_comparison(task: &Value) -> (Option<bool>, &'static str, Vec<&'static str>) {
-    let (mismatch, fields) = crate::lifecycle::compare_runtime(task);
-    if fields.is_empty() {
-        return (None, "unverified", fields);
+fn verified_runtime(record: &Value) -> Value {
+    let mut runtime = record["verified_runtime"].clone();
+    if let Some(object) = runtime.as_object_mut() {
+        for field in ["model", "mode", "effort", "subagent_count"] {
+            let alias = format!("verified_{field}");
+            let value = verified_value(record, field);
+            if value.is_null() {
+                object.remove(field);
+                object.remove(&alias);
+            } else {
+                object.insert(field.to_owned(), value.clone());
+                if let Some(alias_value) = object.get_mut(&alias) {
+                    *alias_value = value.clone();
+                }
+            }
+        }
     }
-    let source = match task["verification_source"].as_str() {
-        Some("worker_report") => "worker_report",
-        Some("runner_dom") => "runner_dom",
-        Some("runner_dom_verified") => "runner_dom_verified",
-        _ => "unknown",
-    };
-    (mismatch, source, fields)
+    runtime
+}
+
+fn runtime_comparison(task: &Value, verified: &Value) -> (Option<bool>, Map<String, Value>) {
+    let comparison = json!({
+        "requested_runtime": task["requested_runtime"], "verified_runtime": verified,
+        "model": task["model"], "mode": task["mode"], "effort": task["effort"],
+        "subagent_count": task["subagent_count"],
+    });
+    let (mismatch, fields) = compare_runtime(&comparison);
+    let mut metadata = visible_verification(task, verified);
+    if metadata.is_empty() {
+        let source = if fields.is_empty() {
+            "unverified"
+        } else if task["verification_source"] == "runner_dom" {
+            "runner_dom"
+        } else {
+            "unknown"
+        };
+        metadata.insert("verification_source".into(), json!(source));
+        metadata.insert("verified_fields".into(), json!(fields));
+    }
+    (mismatch, metadata)
 }
 
 fn task_error(task: &Value) -> Value {
@@ -112,10 +149,9 @@ fn task_error(task: &Value) -> Value {
         .as_str()
         .or_else(|| task["error"].as_str());
     let (code, message) = match (phase(task), known) {
-        ("unknown_needs_reconcile", _) => {
-            ("UNKNOWN_NEEDS_RECONCILE", "发送结果未确认，须先人工核查。")
-        }
+        ("unknown_needs_reconcile", _) => ("UNKNOWN_NEEDS_RECONCILE", "发送结果待核，勿重发。"),
         ("cancelled", _) => ("TASK_CANCELLED", "任务已取消。"),
+        ("expired", _) => ("LEASE_EXPIRED", "租约到期，已提交成果仍可取回。"),
         ("failed", Some("RATE_LIMITED" | "QUOTA_EXHAUSTED")) => {
             ("ACCOUNT_COOLDOWN", "任务因账号限额结束。")
         }
@@ -318,7 +354,7 @@ fn indexed_rounds(tx: &Tx<'_>, group: &str) -> Result<Vec<(u64, u64, String)>> {
 }
 
 impl Selection<'_> {
-    fn snapshot(&self, app: &App) -> Result<Snapshot> {
+    fn snapshot(&self, app: &App, with_usage: bool) -> Result<Snapshot> {
         app.read(|tx| {
             let mut best = Value::Null;
             let selected = if let Some(group) = self.group {
@@ -342,7 +378,11 @@ impl Selection<'_> {
             let mut records = Vec::with_capacity(self.limit.min(selected.len()));
             for id in selected.into_iter().take(self.limit) {
                 let task = task(tx, &id)?;
-                let usage = tx.get(&format!("usage:{id}"))?.unwrap_or(Value::Null);
+                let usage = if with_usage {
+                    tx.get(&format!("usage:{id}"))?.unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
                 records.push((task, usage));
             }
             Ok(Snapshot {
@@ -365,23 +405,28 @@ pub(super) async fn collect(app: &App, args: &Value) -> Result<Value> {
         group.is_some() != !ids.is_empty(),
         "INVALID_ARGUMENT 须选择任务列表或一个迭代组"
     );
+    let view = optional_text(args, "view", 12)?.unwrap_or("summary");
+    ensure!(
+        matches!(view, "compact" | "summary" | "tail" | "full"),
+        "INVALID_ARGUMENT view 须为 compact、summary、tail 或 full"
+    );
+    let default_limit = if view == "compact" {
+        MAX_BATCH as u64
+    } else {
+        8
+    };
     let selection = Selection {
         ids,
         group,
         offset: uint(args, "cursor", 0, 0, 1_000_000)? as usize,
-        limit: uint(args, "limit", 8, 1, MAX_BATCH as u64)? as usize,
+        limit: uint(args, "limit", default_limit, 1, MAX_BATCH as u64)? as usize,
     };
-    let view = optional_text(args, "view", 12)?.unwrap_or("summary");
-    ensure!(
-        matches!(view, "summary" | "tail" | "full"),
-        "INVALID_ARGUMENT view 须为 summary、tail 或 full"
-    );
-    let checks = flag(args, "verify_checksums", true)?;
+    let checks = flag(args, "verify_checksums", view != "compact")?;
     let artifact_offset = uint(args, "artifact_cursor", 0, 0, 1_000_000)? as usize;
     let wait = uint(args, "wait_seconds", 0, 0, 30)?;
     let deadline = Instant::now() + Duration::from_secs(wait);
     let snapshot = loop {
-        let snapshot = selection.snapshot(app)?;
+        let snapshot = selection.snapshot(app, view != "compact")?;
         let pending = snapshot
             .tasks
             .iter()
@@ -424,6 +469,27 @@ fn fits_response(output: &Value, item: &Value, view: &str) -> bool {
     combined.saturating_add(escaped) + 256 <= 9_600
 }
 
+fn trim_previews(output: &Value, item: &mut Value, view: &str) {
+    for limit in [160, 64, 16, 0] {
+        if fits_response(output, item, view) {
+            return;
+        }
+        for pointer in [
+            "/progress",
+            "/iteration/stop_condition",
+            "/iteration/mark_as_best_criteria",
+            "/result",
+        ] {
+            if pointer == "/result" && item["result_ref"].is_null() {
+                continue;
+            }
+            if let Some(Value::String(value)) = item.pointer_mut(pointer) {
+                *value = excerpt(value, limit, view == "tail" && pointer == "/result").to_owned();
+            }
+        }
+    }
+}
+
 fn render(
     app: &App,
     snapshot: Snapshot,
@@ -433,6 +499,22 @@ fn render(
     group: Option<String>,
     offset: usize,
 ) -> Result<Value> {
+    let at = now();
+    if view == "compact" {
+        let page = compact::render(&snapshot, group.as_deref(), offset, at)?;
+        if checks {
+            let count = page["rows"].as_array().map_or(0, Vec::len);
+            for (task, _) in snapshot.tasks.iter().take(count) {
+                if task["manifest"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty())
+                {
+                    crate::workspace::verify_artifacts(app, task)?;
+                }
+            }
+        }
+        return Ok(page);
+    }
     let mut output = json!({ "ok": true, "tasks": [], "next_cursor": null });
     if let Some(group) = group {
         output["iteration_group_id"] = json!(group);
@@ -442,7 +524,7 @@ fn render(
     let mut count = 0;
     let total = snapshot.tasks.len();
     for (task, usage) in snapshot.tasks {
-        let mut item = task_view(app, &task, &usage, view, checks, artifact_offset)?;
+        let mut item = task_view(app, &task, &usage, view, checks, artifact_offset, at)?;
         if !task["notify_caller"].is_null() {
             let id = crate::text(&task, "id")?;
             if let Some(status) = app.read(|tx| crate::notice::status(tx, id))? {
@@ -469,6 +551,13 @@ fn render(
                 drop(removed);
                 let emitted = item["manifest"].as_array().map_or(0, Vec::len);
                 item["next_artifact_cursor"] = json!(artifact_offset + emitted);
+            }
+            trim_previews(&output, &mut item, view);
+            if !fits_response(&output, &item, view) && item["reported_partial_artifacts"].is_array()
+            {
+                let partial = item["reported_partial_artifacts"].take();
+                item["reported_partial_artifacts_ref"] =
+                    cache_result(app, &task, &serde_json::to_vec(&partial)?)?;
             }
         }
         if !fits_response(&output, &item, view) {
@@ -497,6 +586,32 @@ fn result_bytes(task: &Value) -> Result<Option<String>> {
     })
 }
 
+fn progress_summary(task: &Value) -> Option<&str> {
+    if phase(task) == "completed" {
+        return None;
+    }
+    task["progress"]["summary"]
+        .as_str()
+        .or_else(|| task["progress_summary"].as_str())
+}
+
+fn progress_percent(task: &Value) -> Value {
+    if phase(task) == "completed" {
+        json!(100)
+    } else {
+        task["progress"]["percent"].clone()
+    }
+}
+
+fn lease_remaining_sec(task: &Value, at: u64) -> Option<u64> {
+    if phase(task) != "claimed_by_model" {
+        return None;
+    }
+    task["lease_expires_at"]
+        .as_u64()
+        .map(|deadline| deadline.saturating_sub(at) / 1_000)
+}
+
 fn task_view(
     app: &App,
     task: &Value,
@@ -504,6 +619,7 @@ fn task_view(
     view: &str,
     checks: bool,
     artifact_offset: usize,
+    at: u64,
 ) -> Result<Value> {
     let manifest = task["manifest"].as_array();
     if checks && manifest.is_some_and(|manifest| !manifest.is_empty()) {
@@ -516,30 +632,27 @@ fn task_view(
             "checksum_verified": if checks { json!(true) } else { Value::Null } })
     }).collect::<Vec<_>>();
     let next_artifact = artifact_offset.saturating_add(artifacts.len());
-    let progress = task["progress"]["summary"]
-        .as_str()
-        .or_else(|| task["progress_summary"].as_str())
-        .map(|summary| excerpt(summary, 192, false));
+    let progress = progress_summary(task).map(|summary| excerpt(summary, 320, false));
     let iteration = &task["iteration"];
     let requested = runtime(&task["requested_runtime"]);
-    let verified = runtime(&task["verified_runtime"]);
-    let (mismatch, source, verified_fields) = runtime_comparison(task);
+    let verified = verified_runtime(task);
+    let (mismatch, verification) = runtime_comparison(task, &verified);
     let mut item = json!({
         "task_id": task["id"], "provider": task["provider"], "status": task["status"],
         "internal_phase": task["internal_phase"], "revision": task["revision"], "message_seq": task["message_seq"],
-        "name": task["name"], "progress": progress, "percent": task["progress"]["percent"],
+        "name": task["name"], "progress": progress, "percent": progress_percent(task),
+        "last_activity_at": crate::lifecycle::last_activity_at(task),
+        "idle_sec": crate::lifecycle::idle_sec(task, at),
+        "lease_remaining_sec": lease_remaining_sec(task, at),
         "result_id": task["result_id"], "manifest": artifacts, "artifact_count": count,
         "next_artifact_cursor": (next_artifact < count).then_some(next_artifact), "error": task_error(task),
     });
-    if phase(task) == "completed" {
-        item["progress"] = Value::Null;
-        item["percent"] = json!(100);
-    }
     item["requested_runtime"] = requested;
-    item["verified_runtime"] = verified;
+    item["verified_runtime"] = runtime(&verified);
     item["runtime_mismatch"] = json!(mismatch);
-    item["verification_source"] = json!(source);
-    item["verified_fields"] = json!(verified_fields);
+    if let Some(object) = item.as_object_mut() {
+        object.extend(verification);
+    }
     if let Some(deadline) = crate::lifecycle::claim_deadline(app, task) {
         item["claim_deadline"] = json!(deadline);
     }

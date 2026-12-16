@@ -131,3 +131,115 @@ async fn stdio_and_loopback_share_a_durable_completion() -> Result<()> {
     assert!(collected.to_string().contains("完全隔离的回环交卷"));
     Ok(())
 }
+
+#[test]
+fn long_collects_do_not_block_the_next_query_or_write() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("config.toml"),
+        "control_port=0\ngateway_port=0\nlogical_ingress_urls=[\"https://gateway.example.com\"]\n",
+    )?;
+    let (_server, _) = start(root)?;
+    let mut process = launch(root, "stdio")?;
+    local(
+        &mut process,
+        "pool_manage",
+        json!({
+            "action":"add_account","principal_id":"isolated","queue":"waiting",
+            "provider":"dot","models":["test-model"],"scopes":["read","work"]
+        }),
+    )?;
+    let task = local(
+        &mut process,
+        "swarm_spawn",
+        json!({
+            "provider":"dot","model":"test-model","prompt":"测试是否排队"
+        }),
+    )?;
+    let ids = json!([task["task_id"]]);
+    let mut input = process.0.stdin.take().context("缺少输入")?;
+    let mut output = BufReader::new(process.0.stdout.take().context("缺少输出")?);
+    let started = Instant::now();
+    for index in 0..9 {
+        let mut slow = request(
+            "swarm_collect",
+            json!({"task_ids":ids,"wait_seconds":3,"view":"full"}),
+        );
+        slow["id"] = json!(index);
+        writeln!(input, "{slow}")?;
+    }
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )?;
+    for (label, operation, arguments) in [
+        ("capacity", "pool_status", json!({})),
+        (
+            "query",
+            "swarm_collect",
+            json!({"task_ids":ids,"wait_seconds":0}),
+        ),
+        ("release", "swarm_release", json!({"task_ids":ids})),
+        ("after", "swarm_collect", json!({"task_ids":ids})),
+    ] {
+        let mut immediate = request(operation, arguments);
+        immediate["id"] = json!(label);
+        writeln!(input, "{immediate}")?;
+    }
+    drop(input);
+    let mut replies = std::collections::HashMap::new();
+    for _ in 0..13 {
+        let mut line = String::new();
+        ensure!(output.read_line(&mut line)? > 0, "未读到完整回包");
+        assert!(line.ends_with('\n'));
+        let packet: Value = serde_json::from_str(&line)?;
+        let id = packet["id"].clone();
+        if id == "query" || id == "capacity" {
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+        let data = packet["result"]["structuredContent"].clone();
+        assert!(replies.insert(id, data).is_none());
+    }
+    assert!(process.0.wait()?.success());
+    assert_eq!(output.read_line(&mut String::new())?, 0);
+    assert_eq!(replies[&json!(8)]["error"]["code"], "COLLECT_WAIT_BUSY");
+    assert_eq!(replies[&json!(8)]["error"]["retryable"], true);
+    assert_eq!(replies[&json!("capacity")]["ok"], true);
+    assert_eq!(replies[&json!("query")]["tasks"][0]["status"], "queued");
+    assert_eq!(replies[&json!("release")]["tasks"][0]["released"], true);
+    assert_eq!(replies[&json!("after")]["tasks"][0]["status"], "cancelled");
+    for index in 0..8 {
+        assert_eq!(replies[&json!(index)]["tasks"][0]["status"], "cancelled");
+    }
+    let mut invalid = launch(root, "stdio")?;
+    let mut input = invalid.0.stdin.take().context("缺少异常场景输入")?;
+    let fresh = local(
+        &mut launch(root, "stdio")?,
+        "swarm_spawn",
+        json!({
+            "provider":"dot","model":"test-model","prompt":"先处理正常请求"
+        }),
+    )?;
+    writeln!(
+        input,
+        "{}",
+        request(
+            "swarm_collect",
+            json!({"task_ids":[fresh["task_id"]],"wait_seconds":1})
+        )
+    )?;
+    input.write_all(&vec![b'x'; 4 * 1024 * 1024 + 1])?;
+    drop(input);
+    let mut reader = BufReader::new(invalid.0.stdout.take().context("缺少异常场景输出")?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let received: Value = serde_json::from_str(&line)?;
+    assert_eq!(
+        received["result"]["structuredContent"]["tasks"][0]["task_id"],
+        fresh["task_id"]
+    );
+    assert!(!invalid.0.wait()?.success());
+    Ok(())
+}

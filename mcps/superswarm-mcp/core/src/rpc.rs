@@ -13,6 +13,11 @@ pub fn scope(principal: &Value, requested: &str) -> bool {
 fn description(code: &str) -> (&'static str, &'static str, bool) {
     match code {
         "NO_FREE_SLOTS" => ("可用位置已占满", "等已有任务交卷后再发新任务。", true),
+        "COLLECT_WAIT_BUSY" => (
+            "本机同时等待交卷的查询已满",
+            "用 wait_seconds=0 查看当前状态，或稍后按原任务号查询，无需重新派单。",
+            true,
+        ),
         "MODEL_UNAVAILABLE" => (
             "当前没有符合要求的模型",
             "用 pool_status 查看模型与可用档位。",
@@ -103,7 +108,7 @@ pub fn error_code(error: &anyhow::Error) -> String {
     }
 }
 
-fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
+pub(crate) fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
     let code = error_code(error);
     let (message, suggested, retryable) = description(&code);
     let detail = error.to_string();
@@ -134,6 +139,10 @@ fn tool_error(error: &anyhow::Error, remote: bool) -> Value {
             | "workspace.access"
             | "workspace.root_path"
             | "lease_seconds"
+            | "lease_ttl_sec"
+            | "soft_deadline_minutes"
+            | "delivery_mode"
+            | "suppress_notification"
             | "idempotency_key"
             | "principal_id"
             | "slot_id"
@@ -218,7 +227,7 @@ fn tools() -> Value {
         ("get_task", "查询任务及交付状态", true, true, "task_id", ""),
         (
             "claim_task",
-            "认领任务并获取租约。access 仅指额外挂载的 workspace，不限制本任务的 outbox 交卷。",
+            "认领任务并获取租约，通常省略 lease_seconds 沿用任务默认。access 仅指额外挂载的 workspace，不限制本任务的 outbox 交卷。",
             false,
             false,
             "task_id",
@@ -226,7 +235,7 @@ fn tools() -> Value {
         ),
         (
             "heartbeat_task",
-            "续租，取回新消息。ack_steer_seq 确认本租约已处理的连续序号；回包丢失时用 steers_after 从已处理序号回查，按 op_id 去重。",
+            "续租并取回新消息，通常省略 lease_seconds。ack_steer_seq 确认本租约已处理的连续序号；回包丢失时用 steers_after 从已处理序号回查，按 op_id 去重。",
             false,
             false,
             "task_id lease_token",
@@ -234,11 +243,11 @@ fn tools() -> Value {
         ),
         (
             "report_progress",
-            "提交进展和实际模型信息",
+            "提交进展和实际模型信息，续租并从 pending_steers 取回追加消息。",
             false,
             false,
             "task_id lease_token summary",
-            "percent verified_runtime ack_steer_seq steers_after",
+            "percent verified_runtime lease_seconds ack_steer_seq steers_after",
         ),
         (
             "complete_task",
@@ -282,7 +291,7 @@ fn tools() -> Value {
         ),
         (
             "workspace_write_chunk",
-            "向本任务交卷箱按偏移写入分块并校验。默认 target_root=outbox，持有效租约可写，不需额外目录权限。",
+            "向本任务交卷箱按偏移写入分块并校验。默认 target_root=outbox，持有效租约可写，不需额外目录权限。Gemini 网页端建议每块原始数据不超过 8KB，按偏移分次写入。",
             false,
             true,
             "task_id lease_token file_id rel_path offset data_base64 chunk_sha256",
@@ -307,7 +316,8 @@ fn tools() -> Value {
                 "retry"=>json!({"type":"boolean"}),
                 "limit"=>json!({"type":"integer","minimum":1,"maximum":100}),
                 "length"=>json!({"type":"integer","minimum":1,"maximum":262144}),
-                "lease_seconds"=>json!({"type":"integer","minimum":30,"maximum":3600}),
+                "lease_seconds"=>json!({"type":"integer","minimum":30,"maximum":3600,
+                    "description":"通常省略，沿用任务设定；未设时 Gemini task 默认 1800 秒。显式指定仅改本次，勿习惯性填 300 缩短租约。"}),
                 "percent"=>json!({"type":"integer","minimum":0,"maximum":100}),
                 "max_dim"=>json!({"type":"integer","minimum":1,"maximum":2048}),
                 "after"|"offset"|"total_bytes"|"delay_seconds"|"ack_steer_seq"|"steers_after"=>json!({"type":"integer","minimum":0}),
@@ -320,6 +330,32 @@ fn tools() -> Value {
         }
         json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required.split_whitespace().collect::<Vec<_>>(),"additionalProperties":false},"annotations":{"readOnlyHint":read_only,"destructiveHint":false,"openWorldHint":false,"idempotentHint":idempotent}})
     }).collect())
+}
+
+#[test]
+fn lease_hints_describe_the_default_without_overriding_explicit_durations() {
+    let catalog = tools();
+    for name in ["claim_task", "heartbeat_task", "report_progress"] {
+        let tool = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        let schema = &tool["inputSchema"];
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("lease_seconds"))
+        );
+        let property = &schema["properties"]["lease_seconds"];
+        assert!(property.get("default").is_none());
+        let hint = property["description"].as_str().unwrap();
+        assert!(hint.contains("省略") && hint.contains("1800"));
+        assert_eq!(property["minimum"], 30);
+        assert_eq!(property["maximum"], 3600);
+    }
 }
 
 fn validate(tool: &Value, args: &Value) -> Result<()> {

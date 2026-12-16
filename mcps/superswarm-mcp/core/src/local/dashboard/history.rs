@@ -1,4 +1,4 @@
-use crate::lifecycle::StopReason;
+use crate::lifecycle::{StopReason, verified_value, visible_verification};
 use crate::local::collect::{KnownTotal, UsageMeasures};
 use crate::local::pool::{DOT_EFFORTS, GEMINI_MODELS};
 use crate::{Tx, sha};
@@ -299,9 +299,8 @@ fn row(
     } else {
         Value::Null
     };
-    let verified = &record["verified_runtime"];
     let requested = &record["requested_runtime"];
-    Ok(json!({
+    let mut row = json!({
         "id": &sha(task_id)[..10],
         "account": record["slot_id"].as_str().and_then(|slot| aliases.get(slot)),
         "provider": provider,
@@ -317,12 +316,12 @@ fn row(
         "active_seconds": record["active_agent_seconds"].as_f64(),
         "retries": record["retry_count"].as_u64(),
         "artifact_bytes": record["artifact_total_bytes"].as_u64(),
-        "mode": verified["mode"].as_str().filter(|mode| matches!(*mode, "task" | "chat")),
-        "model": safe_model(provider, &verified["model"], catalog),
-        "effort": safe_effort(&verified["effort"]),
+        "mode": verified_value(&record, "mode").as_str().filter(|mode| matches!(*mode, "task" | "chat")),
+        "model": safe_model(provider, verified_value(&record, "model"), catalog),
+        "effort": safe_effort(verified_value(&record, "effort")),
         "requested_model": safe_model(provider, &requested["model"], catalog),
         "requested_effort": safe_effort(&requested["effort"]),
-        "subagent_count": verified["subagent_count"].as_u64(),
+        "subagent_count": verified_value(&record, "subagent_count").as_u64(),
         "artifacts": record["artifact_count"].as_u64(),
         "reported_partial": task["partial_artifacts"].as_array().map_or(0, Vec::len),
         "estimated_tokens": record["estimated_cloud_tokens"]["value"].as_u64(),
@@ -332,7 +331,12 @@ fn row(
         "token_floor": record["gateway_visible_tokens_floor"].as_u64(),
         "quota": safe_quota(&record["provider_quota_observation"]),
         "reason": reason(status, &task),
-    }))
+    });
+    let verification = visible_verification(&record, &row);
+    if let Some(object) = row.as_object_mut() {
+        object.extend(verification);
+    }
+    Ok(row)
 }
 
 pub(super) fn report(
@@ -361,7 +365,7 @@ pub(super) fn report(
     query.scan(tx, |key, stamp, record| {
         totals.record(record);
         if record["provider"] == "gemini_web" {
-            let model = safe_model("gemini_web", &record["verified_runtime"]["model"], catalog);
+            let model = safe_model("gemini_web", verified_value(record, "model"), catalog);
             gemini_models.entry(model).or_default().record(record);
         }
         min = min.min(stamp);
@@ -418,3 +422,6 @@ pub(super) fn report(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod observed_tests;

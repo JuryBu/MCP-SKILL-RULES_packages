@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     env, fs,
-    io::{BufRead, Write},
+    io::Write,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -29,6 +29,7 @@ use tokio::{
 
 mod diagnostics;
 mod panel;
+mod stdio;
 
 const LOCAL_MAX: usize = 4 * 1024 * 1024;
 const PUBLIC_MAX: usize = 512 * 1024;
@@ -481,49 +482,11 @@ fn read_config(root: &Path) -> Result<Value> {
     Ok(serde_json::to_value(parsed)?)
 }
 
-async fn stdio(root: &Path) -> Result<()> {
-    let marker = root.join("state/control.json");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(50))
-        .build()?;
-    let mut buffer = Vec::new();
-    loop {
-        buffer.clear();
-        let length = std::io::Read::take(std::io::stdin().lock(), (LOCAL_MAX + 1) as u64)
-            .read_until(b'\n', &mut buffer)?;
-        if length == 0 {
-            return Ok(());
-        }
-        ensure!(length <= LOCAL_MAX, "调用超出本机输入上限。");
-        if buffer.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let answer = forward(&client, root, &marker, &buffer).await;
-        let reply = match answer {
-            Ok(value) => value,
-            Err(_) => {
-                let envelope: Value = serde_json::from_slice(&buffer).unwrap_or_default();
-                if envelope.get("id").is_none() {
-                    continue;
-                }
-                json!({"jsonrpc":"2.0","id":envelope["id"],"error":{"code":-32000,"message":"本机服务不可用或回执丢失，请确认服务状态并按原编号查询，勿重复派单。"}})
-            }
-        };
-        if !reply.is_null() {
-            let mut stdout = std::io::stdout().lock();
-            writeln!(stdout, "{reply}")?;
-            stdout.flush()?;
-        }
-    }
-}
-
 async fn forward(
     client: &reqwest::Client,
     root: &Path,
     marker: &Path,
-    body: &[u8],
+    body: Vec<u8>,
 ) -> Result<Value> {
     let endpoint: Value = serde_json::from_slice(&fs::read(marker)?)?;
     let port = port(&endpoint, "port", 0)?;
@@ -533,7 +496,7 @@ async fn forward(
         .post(format!("http://127.0.0.1:{port}/v1/mcp"))
         .bearer_auth(secret)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(body.to_vec())
+        .body(body)
         .send()
         .await?
         .error_for_status()?;
@@ -586,7 +549,7 @@ pub fn entry() -> Result<()> {
         .build()?;
     match cmd {
         "serve" => runtime.block_on(serve(App::open(&root, read_config(&root)?)?)),
-        "stdio" => runtime.block_on(stdio(&root)),
+        "stdio" => runtime.block_on(stdio::run(&root)),
         _ => bail!("未知子命令，请运行 superswarm-core --help"),
     }
 }

@@ -1,3 +1,4 @@
+use crate::lifecycle::{verified_value, visible_verification};
 use crate::{Tx, phase, sha, token};
 use anyhow::Result;
 use serde_json::{Map, Value, json};
@@ -68,13 +69,8 @@ fn model_label(raw: &Value) -> Option<&str> {
     })
 }
 
-fn runtime(raw: &Value, fallback: &Value) -> Value {
+fn runtime<'value>(get_field: impl Fn(&str) -> &'value Value) -> Value {
     let mut output = Map::new();
-    let get_field = |key: &str| {
-        raw.get(key)
-            .or_else(|| fallback.get(key))
-            .unwrap_or(&Value::Null)
-    };
     if let Some(model) = model_label(get_field("model")) {
         output.insert("model".into(), json!(model));
     }
@@ -145,15 +141,22 @@ pub(super) fn record(
         .zip(bytes_out)
         .and_then(|(input, output)| input.checked_add(output))
         .map(|bytes| bytes.div_ceil(4).max(floor.unwrap_or(0)));
-    Ok(json!({
+    let requested = runtime(|field| {
+        task["requested_runtime"]
+            .get(field)
+            .or_else(|| task.get(field))
+            .unwrap_or(&Value::Null)
+    });
+    let verified = runtime(|field| verified_value(task, field));
+    let mut record = json!({
         "event_id": event_id,
         "task_id": task_id,
         "revision": revision,
         "status": phase(task),
         "provider": provider,
         "slot_id": slot,
-        "requested_runtime": runtime(&task["requested_runtime"], task),
-        "verified_runtime": runtime(&task["verified_runtime"], &Value::Null),
+        "requested_runtime": requested,
+        "verified_runtime": verified,
         "created_at": created,
         "claimed_at": claimed,
         "completed_at": completed,
@@ -183,5 +186,13 @@ pub(super) fn record(
             "basis": "按网关可见输入和输出每四字节估算一词元，若有已知词元下界则不低于该值；请求封装与重复传输可能抬高估值，不包含不可见推理和工具消耗"
         },
         "provider_quota_observation": quota_observation(&task["provider_quota_observation"])
-    }))
+    });
+    let verification = visible_verification(task, &record["verified_runtime"]);
+    if let Some(object) = record.as_object_mut() {
+        object.extend(verification);
+    }
+    Ok(record)
 }
+
+#[cfg(test)]
+mod observed_tests;

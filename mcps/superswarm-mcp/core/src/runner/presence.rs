@@ -348,6 +348,7 @@ pub(super) fn register(
         avail_ram_mb: 0,
         mem_load_pct: 0,
         admit_new_dispatch: false,
+        admit_reason: None,
         counters: previous
             .as_ref()
             .map_or_else(Default::default, |runner| runner.counters.clone()),
@@ -432,7 +433,13 @@ pub(super) fn heartbeat(
     runner.online_until = deadline(at, policy.offline_sec);
     runner.avail_ram_mb = request.avail_ram_mb;
     runner.mem_load_pct = request.mem_load_pct;
-    runner.admit_new_dispatch = request.admit_new_dispatch && request.avail_ram_mb >= MIN_RAM_MB;
+    runner.admit_new_dispatch = request.admit_new_dispatch
+        && request.avail_ram_mb >= MIN_RAM_MB
+        && request
+            .admit_reason
+            .as_deref()
+            .is_none_or(|reason| reason == "ok");
+    runner.admit_reason = request.admit_reason;
     runner.counters = request.counters;
     runner.drain = drain;
     runner.drained = drain

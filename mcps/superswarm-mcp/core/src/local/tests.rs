@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
 mod defaults;
+mod scheduling;
 
 const MODEL: &str = "dot-test-model";
 const PROMPT: &str = "返回一行测试结果";

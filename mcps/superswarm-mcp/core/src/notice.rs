@@ -148,6 +148,9 @@ pub fn finish(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         }),
     )?;
 
+    if terminal == "cancelled" && task["suppress_terminal_notice"] == true {
+        return Ok(());
+    }
     if let Some(raw) = task.get("notify_caller").filter(|value| !value.is_null()) {
         let request = transport::Target::parse(raw);
         let failure = if request.is_none() {

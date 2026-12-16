@@ -245,6 +245,7 @@ async fn early_closed_tasks_are_counted_once_across_worker_calls_and_panel() -> 
         "swarm_send",
         &json!({
             "task_id":first["task_id"],"message":"同一任务续聊，不另建记录",
+            "delivery_mode":"reopen_page",
         }),
     )
     .await?;

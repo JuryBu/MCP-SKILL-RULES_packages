@@ -390,7 +390,8 @@ async fn follow_up_download_accepts_legacy_size_but_rejects_conflicts() -> Resul
         &app,
         "swarm_send",
         &json!({
-            "task_id": FIRST, "message": "补充材料", "attachments": [source]
+            "task_id": FIRST, "message": "补充材料", "attachments": [source],
+            "delivery_mode": "reopen_page"
         }),
     )
     .await?;

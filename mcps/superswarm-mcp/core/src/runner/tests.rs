@@ -5,6 +5,7 @@ use crate::{App, Tx, phase, sha, token};
 
 use super::{Credentials, Policy, lease, presence};
 
+mod dispatch;
 mod many;
 mod quota;
 mod r2;
