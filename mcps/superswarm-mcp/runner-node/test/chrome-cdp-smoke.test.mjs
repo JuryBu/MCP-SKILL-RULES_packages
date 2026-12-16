@@ -21,7 +21,7 @@ import { ACTION_KINDS } from '../src/constants.mjs';
 import { EventLogger } from '../src/storage/event-logger.mjs';
 import { JobLauncher } from '../src/system/job-launcher.mjs';
 import { ChromePool } from '../src/browser/chrome-pool.mjs';
-import { GeminiDriver } from '../src/browser/gemini-driver.mjs';
+import { GeminiDriver, PageGeneratingBusyError } from '../src/browser/gemini-driver.mjs';
 
 function buildMockGeminiHtml() {
   return `<!doctype html>
@@ -49,7 +49,12 @@ function buildMockGeminiHtml() {
       btn.setAttribute('aria-selected', 'true');
     }
     function setModel(name) {
-      document.getElementById('modelBtn').textContent = name;
+      const label = document.getElementById('modelLabel');
+      if (label) {
+        label.textContent = name;
+      } else {
+        document.getElementById('modelBtn').textContent = name;
+      }
       document.getElementById('menu').style.display = 'none';
     }
     let onboardAccepted = false;
@@ -106,17 +111,40 @@ function buildDelayedGeminiHtml() {
 <html>
 <head><meta charset="utf-8"><title>Gemini Delayed Hydration Smoke</title></head>
 <body>
-  <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
-  <div id="hydration-root"></div>
-  <button aria-label="发送" id="sendBtn" onclick="doSend()">发送</button>
+  <!-- 复现真实世界隐蔽坑：排在 DOM 最前面的侧边栏历史对话标题含「发送/Send/模型」三点菜单按钮，以及「发送反馈」按钮，绝不可被 clickSend 或模型定位器误命中 -->
+  <bard-sidenav>
+    <nav class="side-navigation-content">
+      <a class="gem-nav-list-item" href="/app/trap_history_1">
+        <span>关于发送邮件与模型测试的记录</span>
+        <button aria-haspopup="menu" class="mat-mdc-menu-trigger" aria-label="针对“发送邮件与模型测试”的更多选项" onclick="window.__trapClicked.push('sidenav_menu_zh')">⋮</button>
+      </a>
+      <a class="gem-nav-list-item" href="/app/trap_history_2">
+        <span>Send benchmark &amp; model check</span>
+        <button aria-haspopup="menu" class="mat-mdc-menu-trigger" aria-label="More options for Send benchmark model" onclick="window.__trapClicked.push('sidenav_menu_en')">⋮</button>
+      </a>
+      <button aria-label="发送反馈" onclick="window.__trapClicked.push('send_feedback')">发送反馈</button>
+    </nav>
+  </bard-sidenav>
+  <button aria-haspopup="menu" class="mat-mdc-menu-trigger" aria-label="针对“发送消息”的菜单" onclick="window.__trapClicked.push('top_menu_trigger')">菜单</button>
+  <input-container>
+    <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+    <div id="hydration-root"></div>
+    <button class="send-button" aria-label="发送" id="sendBtn" onclick="doSend()">发送</button>
+  </input-container>
   <div id="resp"></div>
   <script>
+    window.__trapClicked = [];
     function setMode(btn) {
       document.querySelectorAll('gem-segmented-button button').forEach(el => el.setAttribute('aria-pressed', 'false'));
       btn.setAttribute('aria-pressed', 'true');
     }
     function setModel(name) {
-      document.getElementById('modelBtn').textContent = name;
+      const label = document.getElementById('modelLabel');
+      if (label) {
+        label.textContent = name;
+      } else {
+        document.getElementById('modelBtn').textContent = name;
+      }
       document.getElementById('menu').style.display = 'none';
     }
     let onboardAccepted = false;
@@ -170,7 +198,7 @@ function buildDelayedGeminiHtml() {
           <gem-segmented-button><button class="gem-segmented-button-action" aria-pressed="false" onclick="setMode(this)">任务</button></gem-segmented-button>
         </div>
         <div>
-          <button class="input-area-switch" aria-label="打开模式选择器，当前模式为“Neon”" id="modelBtn" onclick="document.getElementById('menu').style.display='block'">Neon</button>
+          <button class="input-area-switch" aria-label="打开模式选择器，当前模式为“Neon”" id="modelBtn" onclick="document.getElementById('menu').style.display='block'"><span id="modelLabel">Neon</span><mat-icon aria-hidden="true">keyboard_arrow_down</mat-icon></button>
           <div id="menu" style="display:none">
             <gem-menu-item role="menuitemradio" onclick="setModel('Hydrogen')">日常帮助 4 Hydrogen</gem-menu-item>
             <gem-menu-item role="menuitemradio" onclick="setModel('Neon')">更深入的分析 4 Neon</gem-menu-item>
@@ -179,6 +207,45 @@ function buildDelayedGeminiHtml() {
         </div>\`;
     }, 800);
   </script>
+</body>
+</html>`;
+}
+
+function buildGeneratingBusyHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Generating Smoke</title></head>
+<body>
+  <user-query>之前的任务提示词</user-query>
+  <model-response>正在推理计算中...</model-response>
+  <input-container>
+    <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+    <div id="actionSlot"></div>
+  </input-container>
+  <script>
+    setTimeout(() => {
+      document.getElementById('actionSlot').innerHTML =
+        '<button class="send-button stop" aria-label="停止回答" style="width:36px;height:36px;"><span class="stop-icon">■</span></button>';
+    }, 300);
+  </script>
+</body>
+</html>`;
+}
+
+function buildIdleWithHiddenStopHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Idle Hidden Stop Smoke</title></head>
+<body>
+  <nav><button style="width:80px;height:24px;">Stop</button></nav>
+  <user-query>上一轮对话</user-query>
+  <model-response>已完成回复<button aria-label="停止朗读" style="width:80px;height:24px;">停止朗读</button></model-response>
+  <input-container>
+    <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+    <button class="send-button stop" aria-label="停止回答" style="display:none;"><span class="stop-icon">■</span></button>
+    <button aria-label="发送" id="sendBtn" onclick="document.getElementById('resp').textContent='sent'">发送</button>
+  </input-container>
+  <div id="resp"></div>
 </body>
 </html>`;
 }
@@ -203,6 +270,14 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (req.url && req.url.startsWith('/delayed')) {
       res.end(buildDelayedGeminiHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_generating_busy')) {
+      res.end(buildGeneratingBusyHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_idle_with_hidden_stop')) {
+      res.end(buildIdleWithHiddenStopHtml());
       return;
     }
     res.end(buildMockGeminiHtml());
@@ -307,6 +382,7 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       eventLogger,
     });
     try {
+      let capturedObservedInBeginSend = null;
       const delayedRes = await delayedDriver.executeDispatch({
         slotId: 'smoke-1',
         taskId: 'task_smoke_delayed_hydration',
@@ -316,14 +392,21 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
         mode: 'task',
         model: '4_carbon',
         prompt: '延迟水合验证口令',
-        beforeClickSend: async () => ({ permitGranted: true }),
+        beforeClickSend: async ({ observedRuntime } = {}) => {
+          capturedObservedInBeginSend = observedRuntime;
+          return { permitGranted: true };
+        },
       });
       assert.equal(delayedRes.sent, true);
       assert.match(delayedRes.chatUrl, /\/app\/thread_/);
+      assert.deepEqual(capturedObservedInBeginSend, { model: '4_carbon', mode: 'task' });
+      assert.deepEqual(delayedRes.observedRuntime, { model: '4_carbon', mode: 'task' });
 
       // 等待后台白名单观察器先自动点掉 Google 推广广告弹窗「以后再说」，再自动点 Superswarm Mcp「始终允许」（绝不碰 Gmail/立即体验）
       await new Promise((r) => setTimeout(r, 1500));
       const activeEntry = delayedDriver.activePages.get('task_smoke_delayed_hydration');
+      const trapClicked = await activeEntry.page.evaluate(() => window.__trapClicked || []);
+      assert.deepEqual(trapClicked, [], `严禁误点侧边栏历史对话三点菜单或发送反馈按钮，实测=${JSON.stringify(trapClicked)}`);
       const clickedLog = await activeEntry.page.evaluate(() => window.__clickedLog || []);
       assert.ok(clickedLog.includes('promo_later'), `应自动关闭 Google 推广弹窗，实测=${JSON.stringify(clickedLog)}`);
       assert.ok(!clickedLog.includes('promo_try'), `严禁点击推广弹窗立即体验，实测=${JSON.stringify(clickedLog)}`);
@@ -358,6 +441,50 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       const afterPages = (await listPageTargets()).length;
       assert.equal(afterPages, 1, `第 ${round} 轮早关页后 Chrome Tab 必须回落为 1（零累积），实测=${afterPages}`);
     }
+
+    // 7. 真实 Chrome DOM 实证 follow_up 生成态防误杀：
+    //    7A) 延迟 300ms 亮出可见「停止回答」按钮 -> 必抛 PageGeneratingBusyError、0 次调 beforeClickSend、秒关探查 Tab 归回 1 页；
+    //    7B) 含隐藏 display:none Stop、侧边栏 nav Stop 与「停止朗读」按钮 -> 绝不误报、正常发送且 observedRuntime=null。
+    let busyBeginSendCalls = 0;
+    await assert.rejects(
+      () => driver.executeDispatch({
+        slotId: 'smoke-1',
+        taskId: 'task_smoke_busy_fu',
+        leaseGeneration: 1,
+        messageSeq: 1,
+        actionKind: ACTION_KINDS.FOLLOW_UP,
+        chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_generating_busy`,
+        prompt: '不应发送的续聊',
+        beforeClickSend: async () => {
+          busyBeginSendCalls += 1;
+          return { permitGranted: true };
+        },
+      }),
+      PageGeneratingBusyError,
+    );
+    assert.equal(busyBeginSendCalls, 0, '真实 Chrome 检测到可见停止回答按钮时绝不可调 beforeClickSend');
+    assert.equal(driver.hasActivePage('task_smoke_busy_fu'), false);
+    assert.equal((await listPageTargets()).length, 1, '拦截生成态后必须秒关探查 Tab 回落至 1 页');
+
+    let idleFuObserved = 'unset';
+    const idleFuRes = await driver.executeDispatch({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_idle_hidden_stop',
+      leaseGeneration: 1,
+      messageSeq: 1,
+      actionKind: ACTION_KINDS.FOLLOW_UP,
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_idle_with_hidden_stop`,
+      prompt: '隐藏停止图标绝不应误杀的正常续聊',
+      beforeClickSend: async ({ observedRuntime } = {}) => {
+        idleFuObserved = observedRuntime;
+        return { permitGranted: true };
+      },
+    });
+    assert.equal(idleFuRes.sent, true);
+    assert.equal(idleFuObserved, null, 'follow_up 不得伪造 observedRuntime');
+    assert.equal(idleFuRes.observedRuntime, null);
+    assert.equal(await driver.releasePage('task_smoke_idle_hidden_stop'), true);
+    assert.equal((await listPageTargets()).length, 1);
   } finally {
     await driver.closeAllPages().catch(() => {});
     await pool.shutdownAll();

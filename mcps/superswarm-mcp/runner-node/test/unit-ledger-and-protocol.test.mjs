@@ -17,22 +17,31 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { loadConfig, parseSimpleToml, validatePortInRange } from '../src/config.mjs';
-import { ERROR_CODES, PORT_RANGES, PROGRESS_PHASES, SLOT_STATES } from '../src/constants.mjs';
-import { assertOutboundPrivacy, GatewayClient } from '../src/http/gateway-client.mjs';
+import { ADMIT_REASONS, ERROR_CODES, PORT_RANGES, PROGRESS_PHASES, SLOT_STATES } from '../src/constants.mjs';
+import {
+  assertAdmitReasonContract,
+  assertObservedRuntimeContract,
+  assertOutboundPrivacy,
+  GatewayClient,
+} from '../src/http/gateway-client.mjs';
 import { ipv4FirstLookup } from '../src/http/ipv4-client.mjs';
 import { EventLogger, sanitizeEventPayload } from '../src/storage/event-logger.mjs';
 import { RunnerLedger } from '../src/storage/runner-ledger.mjs';
 import { JobLauncher } from '../src/system/job-launcher.mjs';
 import { buildChromeLaunchArgs, ChromePool } from '../src/browser/chrome-pool.mjs';
 import {
+  buildObservedRuntime,
   canSafelyRetryBlockedSend,
   checkPageForAuthOrChallenge,
+  classifyGeneratingControls,
   classifyPromoModalDialog,
   classifySuperswarmConfirmationCard,
   DomVerificationError,
   GeminiDriver,
   isSpecificChatUrl,
   isTaskOnboardingDialog,
+  normalizeModelLabel,
+  PageGeneratingBusyError,
   partitionUploadFilesByType,
   verifySelectedModeAndModel,
 } from '../src/browser/gemini-driver.mjs';
@@ -1618,6 +1627,645 @@ test('Gemini 官方用量页纯数值解析、跨日跨年时区换算、6 键�
     } finally {
       await bridge.stop();
     }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('实战三项硬升级：follow_up 生成态防误杀（page_generating_busy）、心跳顶层 admit_reason 与 begin_send/progress observed_runtime 白名单必红', async () => {
+  // 1. 纯函数正反例：Stop 控件识别与隐藏/禁用/侧边栏/朗读停止反误杀
+  assert.equal(
+    classifyGeneratingControls([
+      { visible: true, disabled: false, inSidenav: false, inComposerArea: true, ariaLabel: '停止回答', text: '', className: 'send-button', dataTestId: '', hasStopIcon: true },
+    ]).isGenerating,
+    true,
+  );
+  assert.equal(
+    classifyGeneratingControls([
+      { visible: true, disabled: false, inSidenav: false, inComposerArea: true, ariaLabel: 'Stop generating', text: '', className: '', dataTestId: '', hasStopIcon: false },
+    ]).isGenerating,
+    true,
+  );
+  assert.equal(
+    classifyGeneratingControls([
+      { visible: true, disabled: false, inSidenav: false, inComposerArea: true, ariaLabel: '', text: 'Stop', className: '', dataTestId: '', hasStopIcon: false },
+    ]).isGenerating,
+    true,
+  );
+  assert.equal(
+    classifyGeneratingControls([
+      { visible: true, disabled: false, inSidenav: false, inComposerArea: true, ariaLabel: '', text: '', className: 'send-button stop', dataTestId: '', hasStopIcon: false },
+    ]).isGenerating,
+    true,
+  );
+  assert.equal(
+    classifyGeneratingControls([
+      { visible: true, disabled: false, inSidenav: false, inComposerArea: true, ariaLabel: '', text: '', className: 'mat-icon-button', dataTestId: 'stop-generating-button', hasStopIcon: false },
+    ]).isGenerating,
+    true,
+  );
+  assert.equal(
+    classifyGeneratingControls([
+      { visible: true, disabled: false, inSidenav: false, inComposerArea: true, ariaLabel: '', text: '', className: 'mat-mdc-icon-button', dataTestId: '', hasStopIcon: true },
+    ]).isGenerating,
+    true,
+  );
+
+  // 反例：隐藏、禁用、侧边栏历史对话标题、语音朗读/共享停止按钮绝不误触发
+  assert.equal(
+    classifyGeneratingControls([
+      { visible: false, disabled: false, inSidenav: false, inComposerArea: true, ariaLabel: '停止回答', text: '停止', className: 'send-button stop', dataTestId: 'stop-button', hasStopIcon: true },
+      { visible: true, disabled: true, inSidenav: false, inComposerArea: true, ariaLabel: '停止回答', text: '停止', className: 'send-button stop', dataTestId: 'stop-button', hasStopIcon: true },
+      { visible: true, disabled: false, inSidenav: true, inComposerArea: false, ariaLabel: 'Stop', text: '停止回答', className: '', dataTestId: '', hasStopIcon: false },
+      { visible: true, disabled: false, inSidenav: false, inComposerArea: false, ariaLabel: '停止朗读', text: '停止朗读', className: '', dataTestId: '', hasStopIcon: false },
+      { visible: true, disabled: false, inSidenav: false, inComposerArea: false, ariaLabel: 'Stop listening', text: 'Stop listening', className: '', dataTestId: '', hasStopIcon: false },
+      { visible: true, disabled: false, inSidenav: false, inComposerArea: false, ariaLabel: 'Stop sharing', text: '', className: '', dataTestId: '', hasStopIcon: false },
+    ]).isGenerating,
+    false,
+    '隐藏/禁用/侧边栏/朗读听写停止控件绝不可误触发 page_generating_busy',
+  );
+
+  // 2. observed_runtime 构造与出站白名单必红 + admit_reason 枚举必红 + Material Icon 粘连词剥离双保险
+  assert.equal(normalizeModelLabel('Carbonkeyboard_arrow_down'), '4_carbon');
+  assert.equal(normalizeModelLabel('4 Neonarrow_drop_down'), '4_neon');
+  assert.equal(normalizeModelLabel('Hydrogenexpand_more'), '4_hydrogen');
+  assert.equal(normalizeModelLabel('Carbon Neonkeyboard_arrow_down'), null);
+  assert.deepEqual(buildObservedRuntime({ mode: '任务', model: 'Carbonkeyboard_arrow_down' }), { model: '4_carbon', mode: 'task' });
+  assert.deepEqual(buildObservedRuntime({ mode: '任务', model: 'Carbon' }), { model: '4_carbon', mode: 'task' });
+  assert.deepEqual(buildObservedRuntime({ mode: 'Chat', model: '4 Hydrogen' }), { model: '4_hydrogen', mode: 'chat' });
+  assert.equal(buildObservedRuntime({ mode: 'task', model: 'unknown' }), null);
+  assert.equal(buildObservedRuntime({ mode: null, model: '4_neon' }), null);
+
+  assert.doesNotThrow(() => assertOutboundPrivacy({
+    admit_reason: ADMIT_REASONS.MAX_BROWSER_PAGES_REACHED,
+    observed_runtime: { model: '4_carbon', mode: 'task' },
+  }));
+  assert.throws(() => assertAdmitReasonContract('free_text_reason'), /协议契约拦截/);
+  assert.throws(() => assertOutboundPrivacy({ admit_reason: 'ram_low_freeform' }), /协议契约拦截/);
+  assert.throws(
+    () => assertOutboundPrivacy({ observed_runtime: { model: '4_carbon', mode: 'task', raw: '禁止自由文本' } }),
+    /未授权字段/,
+  );
+  assert.throws(
+    () => assertOutboundPrivacy({ observed_runtime: { model: 'gpt-5', mode: 'task' } }),
+    /白名单模型枚举/,
+  );
+  assert.throws(
+    () => assertOutboundPrivacy({ observed_runtime: { model: '4_carbon', mode: 'agent' } }),
+    /白名单模式枚举/,
+  );
+  assert.throws(
+    () => assertObservedRuntimeContract({ model: '4_carbon' }),
+    /白名单模式枚举/,
+  );
+  assert.throws(
+    () => assertObservedRuntimeContract('4_carbon'),
+    /纯对象/,
+  );
+
+  // 3. 端到端链路验证（真实 GatewayClient + MockGatewayServer + GeminiDriver + RunnerEngine）
+  const tmpRoot = makeTempDir('p0-p1-p2-upgrades');
+  const gw = new MockGatewayServer({ expectedToken: 'tok-upg', earlyCloseVerified: true });
+  await gw.start();
+  try {
+    let mockAvailRamMb = 8192;
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-upg-1',
+      runnerToken: 'tok-upg',
+      logicalIngressUrls: [gw.baseUrl],
+      allowHttpLocalhost: true,
+      maxBrowserPages: 1,
+      minAvailRamMb: 3584,
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+    });
+
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    const memoryGuard = new MemoryGuard({
+      minAvailRamMb: cfg.minAvailRamMb,
+      sampler: () => ({
+        totalRamMb: 24120,
+        availRamMb: mockAvailRamMb,
+        memLoadPct: 65,
+        source: 'test_upg',
+        sampledAt: new Date().toISOString(),
+      }),
+    });
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    chromePool.ensureSlotBrowser = async (slotId) => ({
+      slotId,
+      cdpPort: 19230,
+      wsEndpoint: 'ws://127.0.0.1:19230/devtools/browser/sim',
+      reused: true,
+    });
+
+    const adapterStats = {
+      openPages: new Set(),
+      fillPromptCalls: 0,
+      uploadFilesCalls: 0,
+      clickSendCalls: 0,
+      closePageCalls: 0,
+      generatingMode: 'idle', // 'idle' | 'pre_fill' | 'pre_fill_after_upload'
+      detectCallIndex: 0,
+      throwAfterBeginSendOnce: false,
+      failClosePageOnce: false,
+    };
+
+    const pageAdapter = {
+      async openPage({ slotId, url, taskId, actionKind }) {
+        const page = { slotId, url, taskId, actionKind, closed: false, isClosed: () => page.closed };
+        adapterStats.openPages.add(page);
+        return { page, browser: null };
+      },
+      async inspectPage(page) {
+        return { url: page.url, title: 'Gemini', bodyText: 'ready', hasComposer: true };
+      },
+      async detectGeneratingState(_page, { settleWaitMs }) {
+        adapterStats.detectCallIndex += 1;
+        if (adapterStats.generatingMode === 'pre_fill') {
+          assert.equal(settleWaitMs, 2000, 'follow_up 开页首检应带水合等待');
+          return { isGenerating: true, indicator: 'stop_aria_label' };
+        }
+        if (adapterStats.generatingMode === 'pre_fill_after_upload' && settleWaitMs === 0) {
+          return { isGenerating: true, indicator: 'stop_icon' };
+        }
+        return { isGenerating: false, indicator: null };
+      },
+      async selectModeAndModel(_page, { mode, model }) {
+        return {
+          observedMode: mode === 'task' ? '任务' : '对话',
+          observedModel: model === '4_carbon' ? 'Carbon' : model,
+        };
+      },
+      async uploadFiles() {
+        adapterStats.uploadFilesCalls += 1;
+      },
+      async fillPrompt() {
+        adapterStats.fillPromptCalls += 1;
+      },
+      async clickSend(page) {
+        if (adapterStats.throwAfterBeginSendOnce) {
+          adapterStats.throwAfterBeginSendOnce = false;
+          throw new PageGeneratingBusyError('已过 begin_send 后绝不可降级为可重试');
+        }
+        adapterStats.clickSendCalls += 1;
+        const nextUrl = page.actionKind === 'follow_up'
+          ? page.url
+          : `https://gemini.google.com/app/thread_${page.taskId}`;
+        page.url = nextUrl;
+        return { chatUrl: nextUrl };
+      },
+      async closePage(page) {
+        if (adapterStats.failClosePageOnce) {
+          adapterStats.failClosePageOnce = false;
+          throw new Error('simulated_close_page_failure');
+        }
+        if (page) {
+          page.closed = true;
+          adapterStats.openPages.delete(page);
+          adapterStats.closePageCalls += 1;
+        }
+      },
+    };
+
+    const driver = new GeminiDriver({ config: cfg, chromePool, eventLogger, pageAdapter });
+    const gateway = new GatewayClient({ config: cfg });
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver,
+      eventLogger,
+    });
+
+    await engine.registerAndReconcile();
+    assert.equal(engine.earlyCloseVerified, true);
+
+    // 3A. 心跳顶层 admit_reason = "ok"
+    await engine.runHeartbeatOnce();
+    assert.equal(gw.heartbeatHistory[gw.heartbeatHistory.length - 1].admit_new_dispatch, true);
+    assert.equal(gw.heartbeatHistory[gw.heartbeatHistory.length - 1].admit_reason, ADMIT_REASONS.OK);
+
+    // 3B. new_chat 发单：验证 begin_send 主路径与 report_progress(prompt_sent_unconfirmed) 均带 observed_runtime
+    gw.enqueueTask({
+      taskId: 'task_upg_1',
+      slotId: 'gemini-1',
+      actionKind: 'new_chat',
+      messageSeq: 0,
+      mode: 'task',
+      model: '4_carbon',
+      claimPrompt: '请领单并执行碳档验证',
+    });
+    const pNew = await engine.pullAndProcessOnce();
+    assert.equal(pNew.pulled, true);
+    assert.equal(pNew.outcome.status, 'prompt_sent_unconfirmed');
+
+    const initBeginSend = gw.beginSendRequests.find((r) => r.task_id === 'task_upg_1' && r.message_seq === 0);
+    assert.ok(initBeginSend, 'new_chat 必须发送 begin_send');
+    assert.deepEqual(
+      initBeginSend.observed_runtime,
+      { model: '4_carbon', mode: 'task' },
+      'observed_runtime 必须随 begin_send 主路径上报',
+    );
+    const initSentProg = gw.progressReports.find(
+      (r) => r.task_id === 'task_upg_1' && r.message_seq === 0 && r.phase === PROGRESS_PHASES.PROMPT_SENT_UNCONFIRMED,
+    );
+    assert.ok(initSentProg);
+    assert.deepEqual(
+      initSentProg.observed_runtime,
+      { model: '4_carbon', mode: 'task' },
+      'progress(prompt_sent_unconfirmed) 应同带 observed_runtime 兜底',
+    );
+
+    // 3C. 开页数达 max_browser_pages=1 时心跳顶层显式上报 admit_reason = "max_browser_pages_reached"
+    await engine.runHeartbeatOnce();
+    assert.equal(gw.heartbeatHistory[gw.heartbeatHistory.length - 1].admit_new_dispatch, false);
+    assert.equal(
+      gw.heartbeatHistory[gw.heartbeatHistory.length - 1].admit_reason,
+      ADMIT_REASONS.MAX_BROWSER_PAGES_REACHED,
+    );
+
+    // 云端领单 + 早关页释槽
+    gw.simulateCloudClaim('task_upg_1', 1);
+    gw.queueReleasePage('runner-upg-1', {
+      task_id: 'task_upg_1',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      message_seq: 0,
+      reason: 'early_close_after_claim',
+    });
+    await engine.runHeartbeatOnce();
+    assert.equal(driver.getActivePageCount(), 0);
+    assert.equal(adapterStats.openPages.size, 0);
+    assert.equal(engine.activeLeases.has('task_upg_1'), true);
+
+    // 3D. P0-1 防误杀（pre_fill 命中 Stop）：绝不碰输入框、绝不调 begin_send、绝不报 reconcile_unknown、关临时页并报 page_generating_busy + page_open=false
+    const fillBeforeBusy = adapterStats.fillPromptCalls;
+    const clickBeforeBusy = adapterStats.clickSendCalls;
+    const beginBeforeBusy = gw.beginSendRequests.length;
+    adapterStats.generatingMode = 'pre_fill';
+
+    gw.enqueueTask({
+      taskId: 'task_upg_1',
+      slotId: 'gemini-1',
+      actionKind: 'follow_up',
+      messageSeq: 1,
+      opId: 'op_fu_busy_1',
+      claimPrompt: '请补充验证数据',
+      pinnedRunnerId: 'runner-upg-1',
+    });
+    const pBusy = await engine.pullAndProcessOnce();
+    assert.equal(pBusy.pulled, true);
+    assert.equal(pBusy.outcome.status, 'dispatch_failed');
+    assert.equal(pBusy.outcome.reasonCode, ERROR_CODES.PAGE_GENERATING_BUSY);
+    assert.equal(pBusy.outcome.retryable, true);
+    assert.equal(pBusy.outcome.pageOpen, false);
+
+    assert.equal(gw.beginSendRequests.length, beginBeforeBusy, '检测到正在生成中严禁调用 begin_send');
+    assert.equal(adapterStats.fillPromptCalls, fillBeforeBusy, 'pre_fill 检测到正在生成中严禁强抢输入框');
+    assert.equal(adapterStats.clickSendCalls, clickBeforeBusy, '检测到正在生成中严禁点击发送');
+    assert.equal(adapterStats.openPages.size, 0, '检测到正在生成中必须立即关闭临时探查页');
+    assert.equal(driver.hasActivePage('task_upg_1'), false);
+
+    const busyProg = gw.progressReports.find(
+      (r) => r.task_id === 'task_upg_1' && r.message_seq === 1 && r.phase === PROGRESS_PHASES.DISPATCH_FAILED,
+    );
+    assert.ok(busyProg, '必须上报 dispatch_failed');
+    assert.equal(busyProg.op_id, 'op_fu_busy_1');
+    assert.equal(busyProg.reason_code, 'page_generating_busy');
+    assert.equal(busyProg.retryable, true);
+    assert.equal(busyProg.page_open, false);
+    assert.equal(
+      gw.progressReports.some((r) => r.phase === PROGRESS_PHASES.RECONCILE_UNKNOWN),
+      false,
+      '绝不可误报 reconcile_unknown 杀掉云端在途任务',
+    );
+    // 任务云端在途状态与槽位健康态完整保留
+    assert.equal(engine.activeLeases.has('task_upg_1'), true);
+    assert.equal(engine.activeLeases.get('task_upg_1').state, 'early_closed_cloud');
+    assert.equal(engine.activeLeases.get('task_upg_1').messageSeq, 0);
+    assert.equal(chromePool.getSlot('gemini-1').state, SLOT_STATES.READY);
+    assert.ok(ledger.getChatUrl('task_upg_1'));
+
+    // 验证本地审计日志已完整记录
+    const logLines = fs.readFileSync(cfg.paths.eventLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.ok(logLines.some((e) => e.event_type === 'follow_up_deferred_page_generating'));
+    assert.ok(logLines.some((e) => e.event_type === 'follow_up_page_generating_busy' && e.details.page_open === false));
+
+    // 3E. P0-1 二次防线（上传附件后、fillPrompt 之前瞬时复检命中 Stop）：严守绝不触碰输入框、绝不调 begin_send
+    const attFu = gw.addAttachment({
+      taskId: 'task_upg_1',
+      fileId: 'file_fu_busy',
+      relPath: 'hint.txt',
+      content: 'follow up hint',
+    });
+    const fillBeforeUploadBusy = adapterStats.fillPromptCalls;
+    adapterStats.generatingMode = 'pre_fill_after_upload';
+    gw.enqueueTask({
+      taskId: 'task_upg_1',
+      slotId: 'gemini-1',
+      actionKind: 'follow_up',
+      messageSeq: 1,
+      opId: 'op_fu_busy_2',
+      claimPrompt: '重试补充验证数据',
+      fallbackAttachments: [attFu],
+      pinnedRunnerId: 'runner-upg-1',
+    });
+    const pBusy2 = await engine.pullAndProcessOnce();
+    assert.equal(pBusy2.outcome.reasonCode, 'page_generating_busy');
+    assert.equal(pBusy2.outcome.pageOpen, false);
+    assert.equal(adapterStats.fillPromptCalls, fillBeforeUploadBusy, '二次复检必须在 fillPrompt 之前完成，严禁触碰输入框');
+    assert.equal(gw.beginSendRequests.length, beginBeforeBusy, 'pre_fill_after_upload 复检命中同样严禁调 begin_send');
+    assert.equal(adapterStats.openPages.size, 0);
+
+    // 3E-2. 关页异常未证实关闭反例：绝不谎报 page_open=false、绝不误释槽位锁、挂回 activePages 供后续回收
+    adapterStats.generatingMode = 'pre_fill';
+    adapterStats.failClosePageOnce = true;
+    gw.enqueueTask({
+      taskId: 'task_upg_1',
+      slotId: 'gemini-1',
+      actionKind: 'follow_up',
+      messageSeq: 1,
+      opId: 'op_fu_busy_close_fail',
+      claimPrompt: '关页失败绝不谎报 page_open=false',
+      pinnedRunnerId: 'runner-upg-1',
+    });
+    const pCloseFail = await engine.pullAndProcessOnce();
+    assert.equal(pCloseFail.outcome.reasonCode, 'page_generating_busy');
+    assert.equal(pCloseFail.outcome.pageOpen, true, '关页抛错未证实关闭时绝不可谎报 page_open=false');
+    const closeFailProg = gw.progressReports.find((r) => r.op_id === 'op_fu_busy_close_fail' && r.phase === PROGRESS_PHASES.DISPATCH_FAILED);
+    assert.ok(closeFailProg);
+    assert.equal(closeFailProg.page_open, true, '上报网关载荷中 page_open 必须如实为 true');
+    assert.equal(driver.hasActivePage('task_upg_1'), true, '未关掉的探查页必须继续由 activePages 追踪防成僵尸页');
+    assert.equal(chromePool.getSlot('gemini-1').state, SLOT_STATES.BUSY, '未证实关页时严禁提前释放前台槽位锁');
+    const logAfterCloseFail = fs.readFileSync(cfg.paths.eventLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.ok(logAfterCloseFail.some((e) => e.event_type === 'follow_up_busy_page_close_unconfirmed'));
+    // 随后通过正常关页清理回收，恢复槽位可用以继续下一用例
+    assert.equal(await driver.releasePage('task_upg_1'), true);
+    chromePool.markSlotIdle('gemini-1', 'task_upg_1');
+    assert.equal(adapterStats.openPages.size, 0);
+
+    // 3F. 生成结束后同一 message_seq=1 顺利重试放行且 follow_up 绝不伪造 observed_runtime
+    adapterStats.generatingMode = 'idle';
+    gw.enqueueTask({
+      taskId: 'task_upg_1',
+      slotId: 'gemini-1',
+      actionKind: 'follow_up',
+      messageSeq: 1,
+      opId: 'op_fu_ok_1',
+      claimPrompt: '现在空闲可以发送续聊',
+      pinnedRunnerId: 'runner-upg-1',
+    });
+    const pFuOk = await engine.pullAndProcessOnce();
+    assert.equal(pFuOk.outcome.status, 'prompt_sent_unconfirmed');
+    const fuBeginSend = gw.beginSendRequests.find((r) => r.task_id === 'task_upg_1' && r.message_seq === 1);
+    assert.ok(fuBeginSend);
+    assert.equal('observed_runtime' in fuBeginSend, false, 'follow_up 不得伪造 observed_runtime');
+    const fuSentProg = gw.progressReports.find(
+      (r) => r.task_id === 'task_upg_1' && r.message_seq === 1 && r.phase === PROGRESS_PHASES.PROMPT_SENT_UNCONFIRMED,
+    );
+    assert.ok(fuSentProg);
+    assert.equal('observed_runtime' in fuSentProg, false);
+
+    // 3G. Fail-Closed 红线反例：若已拿到 begin_send 许可后 clickSend 抛错，必须维持 reconcile_unknown 防双投
+    gw.queueReleasePage('runner-upg-1', {
+      task_id: 'task_upg_1',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      message_seq: 1,
+      reason: 'early_close_after_claim',
+    });
+    await engine.runHeartbeatOnce();
+    adapterStats.throwAfterBeginSendOnce = true;
+    gw.enqueueTask({
+      taskId: 'task_upg_1',
+      slotId: 'gemini-1',
+      actionKind: 'follow_up',
+      messageSeq: 2,
+      opId: 'op_fu_post_permit_err',
+      claimPrompt: '已过许可后异常必报 reconcile_unknown',
+      pinnedRunnerId: 'runner-upg-1',
+    });
+    const pPostErr = await engine.pullAndProcessOnce();
+    assert.equal(pPostErr.outcome.status, 'reconcile_unknown');
+    assert.ok(
+      gw.progressReports.some((r) => r.task_id === 'task_upg_1' && r.message_seq === 2 && r.phase === PROGRESS_PHASES.RECONCILE_UNKNOWN),
+    );
+
+    // 3H. 低内存与 draining 心跳顶层 admit_reason 精确透传
+    mockAvailRamMb = 2048;
+    await engine.runHeartbeatOnce();
+    assert.equal(gw.heartbeatHistory[gw.heartbeatHistory.length - 1].admit_new_dispatch, false);
+    assert.equal(
+      gw.heartbeatHistory[gw.heartbeatHistory.length - 1].admit_reason,
+      ADMIT_REASONS.AVAIL_RAM_BELOW_THRESHOLD,
+    );
+
+    mockAvailRamMb = 8192;
+    engine.triggerDrain('test_admit_reason_drain');
+    await engine.runHeartbeatOnce();
+    assert.equal(gw.heartbeatHistory[gw.heartbeatHistory.length - 1].admit_new_dispatch, false);
+    assert.equal(
+      gw.heartbeatHistory[gw.heartbeatHistory.length - 1].admit_reason,
+      ADMIT_REASONS.DRAINING,
+    );
+
+    assert.equal(gw.privacyViolations.length, 0, '全链路出站载荷必须 0 隐私泄露');
+    gateway.destroy();
+  } finally {
+    await gw.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('跨公网长断流弹性加固：runPullLoop 409 重注册失败有界退避 + 心跳连续失败退避至 30s 恢复秒回 + cli unhandledRejection 审计保活', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { pathToFileURL } = await import('node:url');
+
+  // 1. 验证心跳连续失败按指数退避封顶至 30s，恢复后秒回原间隔（生产 5s 参数 + 实跑定时调度）
+  const tmpRoot = makeTempDir('wan-resilience');
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-wan-1',
+      runnerToken: 'tok-wan',
+      logicalIngressUrls: ['http://127.0.0.1:19999'],
+      allowHttpLocalhost: true,
+      heartbeatIntervalSec: 5,
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true }],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    const memoryGuard = new MemoryGuard({
+      minAvailRamMb: cfg.minAvailRamMb,
+      sampler: () => ({
+        totalRamMb: 24120,
+        availRamMb: 8192,
+        memLoadPct: 65,
+        source: 'test_wan',
+        sampledAt: new Date().toISOString(),
+      }),
+    });
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    const driver = new GeminiDriver({ config: cfg, chromePool, eventLogger });
+
+    let registerFailRemaining = 3;
+    let pull409Remaining = 4;
+    let heartbeatFailRemaining = 3;
+    const registerAttempts = [];
+    const heartbeatTimestamps = [];
+
+    const mockGateway = {
+      async register() {
+        registerAttempts.push(Date.now());
+        if (registerFailRemaining > 0) {
+          registerFailRemaining -= 1;
+          const err = new Error('gateway_502_offline');
+          err.statusCode = 502;
+          throw err;
+        }
+        return {
+          session_gen: registerAttempts.length,
+          heartbeat_interval_sec: 0.05,
+          offline_threshold_sec: 60,
+          early_close_verified: true,
+        };
+      },
+      async reconcileQuery() {
+        return { items: [] };
+      },
+      async heartbeat() {
+        heartbeatTimestamps.push(Date.now());
+        if (heartbeatFailRemaining > 0) {
+          heartbeatFailRemaining -= 1;
+          const err = new Error('gateway_530_tunnel_offline');
+          err.statusCode = 530;
+          throw err;
+        }
+        return { ok: true, drain: false, release_pages: [], steer_dispatches: [] };
+      },
+      async pullLease() {
+        if (pull409Remaining > 0) {
+          pull409Remaining -= 1;
+          const err = new Error('session_renew_required');
+          err.statusCode = 409;
+          err.payload = { error: { code: 'SESSION_RENEW_REQUIRED' } };
+          throw err;
+        }
+        return { leased: false };
+      },
+      destroy() {},
+    };
+
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway: mockGateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver,
+      eventLogger,
+      heartbeatBackoffMaxMs: 200,
+      pullBackoffBaseMs: 30,
+      pullBackoffMaxMs: 90,
+      fastEmptyPullThresholdMs: 500,
+      fastEmptyPullBackoffMs: 40,
+    });
+
+    // 1A. 验证生产默认值 5s -> 10s -> 20s -> 30s(cap) -> 30s(cap) -> 恢复秒回 5s
+    const prodEngine = new RunnerEngine({
+      config: cfg,
+      gateway: mockGateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver,
+      eventLogger,
+    });
+    prodEngine.heartbeatIntervalSec = 5;
+    assert.equal(prodEngine.getNextHeartbeatDelayMs(), 5000);
+    prodEngine.heartbeatErrorStreak = 1;
+    assert.equal(prodEngine.getNextHeartbeatDelayMs(), 10000);
+    prodEngine.heartbeatErrorStreak = 2;
+    assert.equal(prodEngine.getNextHeartbeatDelayMs(), 20000);
+    prodEngine.heartbeatErrorStreak = 3;
+    assert.equal(prodEngine.getNextHeartbeatDelayMs(), 30000);
+    prodEngine.heartbeatErrorStreak = 10;
+    assert.equal(prodEngine.getNextHeartbeatDelayMs(), 30000);
+    prodEngine.heartbeatErrorStreak = 0;
+    assert.equal(prodEngine.getNextHeartbeatDelayMs(), 5000);
+
+    // 1B. 实跑 runPullLoop 409 重注册连续 502 失败退避 + 自动重连恢复
+    engine.running = true;
+    engine.stopped = false;
+    engine.abortController = new AbortController();
+    engine.sessionGen = 1;
+    engine.heartbeatIntervalSec = 0.05;
+
+    const pullPromise = engine.runPullLoop();
+    const waitDeadline = Date.now() + 2500;
+    while (pull409Remaining > 0 && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    // 再给心跳调度走完 3 次连续失败退避 + 恢复成功复位
+    engine.scheduleNextHeartbeat();
+    const hbDeadline = Date.now() + 2500;
+    while ((heartbeatFailRemaining > 0 || engine.heartbeatErrorStreak > 0) && Date.now() < hbDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await engine.stop();
+    await pullPromise.catch(() => {});
+
+    assert.equal(registerFailRemaining, 0, '应完成 3 次失败后第 4 次重注册恢复');
+    assert.equal(heartbeatFailRemaining, 0, '心跳连续 3 次失败后应自动恢复');
+    assert.equal(engine.heartbeatErrorStreak, 0, '心跳恢复成功后 errorStreak 必须立刻清零');
+    assert.equal(engine.getNextHeartbeatDelayMs(), 50, '心跳恢复后必须秒回原间隔');
+
+    const logs = fs.readFileSync(cfg.paths.eventLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const pullBackoffs = logs.filter((e) => e.event_type === 'pull_reregister_backoff').map((e) => e.details.backoff_ms);
+    assert.deepEqual(
+      pullBackoffs.slice(0, 3),
+      [30, 60, 90],
+      'runPullLoop 409 重注册连续失败必须按有界指数退避而非紧循环刷请求',
+    );
+    const hbErrors = logs.filter((e) => e.event_type === 'heartbeat_error');
+    assert.ok(hbErrors.length >= 2, '应记录心跳连续失败事件');
+    assert.ok(
+      hbErrors.some((e) => e.details.error_streak >= 1 && e.details.next_delay_ms >= 100),
+      '心跳失败日志必须体现 error_streak 与指数退避后的 next_delay_ms',
+    );
+
+    // 2. 真实 Node v24 子进程实测 cli.mjs unhandledRejection 审计兜底：不崩溃退出且日志脱敏
+    const guardLogPath = path.join(tmpRoot, 'guard-events.jsonl');
+    const cliUrl = pathToFileURL(path.resolve(process.cwd(), 'src/cli.mjs')).href;
+    const loggerUrl = pathToFileURL(path.resolve(process.cwd(), 'src/storage/event-logger.mjs')).href;
+    const probeScript = [
+      `import { installDaemonProcessGuards } from ${JSON.stringify(cliUrl)};`,
+      `import { EventLogger } from ${JSON.stringify(loggerUrl)};`,
+      `const logger = new EventLogger({ filePath: ${JSON.stringify(guardLogPath)} });`,
+      `const uninstall = installDaemonProcessGuards({ eventLogger: logger });`,
+      `Promise.reject(new Error('boom Bearer secret-tok-123 https://gemini.google.com/app/private_thread_999'));`,
+      `setTimeout(() => { uninstall(); process.stdout.write('SURVIVED_OK'); process.exit(0); }, 120);`,
+    ].join('\n');
+    const childOut = execFileSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    assert.equal(childOut, 'SURVIVED_OK', '挂载兜底后未捕获 Promise 拒绝不得导致 Node v24 守护进程退出');
+    const guardEvents = fs.readFileSync(guardLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const rejEvent = guardEvents.find((e) => e.event_type === 'runner_unhandled_rejection');
+    assert.ok(rejEvent, '必须写入 runner_unhandled_rejection 审计事件');
+    assert.equal(rejEvent.severity, 'error');
+    assert.equal(JSON.stringify(rejEvent).includes('secret-tok-123'), false, '审计日志不得泄露 Bearer 令牌');
+    assert.equal(JSON.stringify(rejEvent).includes('private_thread_999'), false, '审计日志不得泄露 chat_url');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

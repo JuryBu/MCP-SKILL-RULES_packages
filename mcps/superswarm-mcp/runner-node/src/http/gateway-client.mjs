@@ -5,9 +5,49 @@
  */
 
 import path from 'node:path';
-import { PROTOCOL_VERSION } from '../constants.mjs';
+import {
+  ADMIT_REASONS,
+  GEMINI_MODELS,
+  GEMINI_MODES,
+  PROTOCOL_VERSION,
+} from '../constants.mjs';
 import { assertQuotaObservationContract } from '../browser/quota-parser.mjs';
 import { LogicalIngressHttpClient } from './ipv4-client.mjs';
+
+const ALLOWED_ADMIT_REASONS = new Set(Object.values(ADMIT_REASONS));
+const ALLOWED_OBSERVED_MODELS = new Set(Object.values(GEMINI_MODELS));
+const ALLOWED_OBSERVED_MODES = new Set(Object.values(GEMINI_MODES));
+const ALLOWED_OBSERVED_RUNTIME_KEYS = new Set(['model', 'mode']);
+
+/**
+ * 严格校验心跳顶层 admit_reason 枚举白名单（零自由文本）。
+ */
+export function assertAdmitReasonContract(val, currentPath = '$.admit_reason') {
+  if (typeof val !== 'string' || !ALLOWED_ADMIT_REASONS.has(val)) {
+    throw new Error(`协议契约拦截：字段 ${currentPath} 必须为合法 admit_reason 枚举，收到：${String(val)}`);
+  }
+}
+
+/**
+ * 严格校验 observed_runtime 2 键白名单契约（仅限 3 模型 + 2 模式，严禁自由文本与多余键）。
+ */
+export function assertObservedRuntimeContract(val, currentPath = '$.observed_runtime') {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) {
+    throw new Error(`协议契约拦截：字段 ${currentPath} 必须为纯对象`);
+  }
+  const keys = Object.keys(val);
+  for (const key of keys) {
+    if (!ALLOWED_OBSERVED_RUNTIME_KEYS.has(key)) {
+      throw new Error(`协议契约拦截：字段 ${currentPath}.${key} 属于未授权字段`);
+    }
+  }
+  if (typeof val.model !== 'string' || !ALLOWED_OBSERVED_MODELS.has(val.model)) {
+    throw new Error(`协议契约拦截：字段 ${currentPath}.model 必须为白名单模型枚举，收到：${String(val.model)}`);
+  }
+  if (typeof val.mode !== 'string' || !ALLOWED_OBSERVED_MODES.has(val.mode)) {
+    throw new Error(`协议契约拦截：字段 ${currentPath}.mode 必须为白名单模式枚举，收到：${String(val.mode)}`);
+  }
+}
 
 const FORBIDDEN_OUTBOUND_KEYS = new Set([
   'chat_url',
@@ -38,6 +78,12 @@ export function assertOutboundPrivacy(payload, currentPath = '$') {
     }
     if (key === 'quota_observation' && val !== null && val !== undefined) {
       assertQuotaObservationContract(val, `${currentPath}.${key}`);
+    }
+    if (key === 'admit_reason' && val !== null && val !== undefined) {
+      assertAdmitReasonContract(val, `${currentPath}.${key}`);
+    }
+    if (key === 'observed_runtime' && val !== null && val !== undefined) {
+      assertObservedRuntimeContract(val, `${currentPath}.${key}`);
     }
     if (typeof val === 'string') {
       if (/https?:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]{6,}/i.test(val)) {
@@ -133,11 +179,12 @@ export class GatewayClient {
     availRamMb,
     memLoadPct,
     admitNewDispatch,
+    admitReason = null,
     browserActivePages,
     slots,
     activeLeases,
   }) {
-    return this.postJson('/runner/v1/heartbeat', {
+    const payload = {
       runner_id: this.config.runnerId,
       session_gen: sessionGen,
       heartbeat_seq: heartbeatSeq,
@@ -149,7 +196,11 @@ export class GatewayClient {
       },
       slots,
       active_leases: activeLeases,
-    });
+    };
+    if (admitReason !== null && admitReason !== undefined) {
+      payload.admit_reason = admitReason;
+    }
+    return this.postJson('/runner/v1/heartbeat', payload);
   }
 
   /**
@@ -217,6 +268,7 @@ export class GatewayClient {
   /**
    * 5. POST /runner/v1/begin_send（点击发送按钮前一瞬的两阶段持久防双投门控）
    * 严禁跨入口自动 failover 重发（failoverOnError: false），防止入口 1 落盘后断流引发跨入口隐蔽双投。
+   * 同步主路径携带 DOM 二次核验后的严格 2 键 observed_runtime，避免极速模型先认领交卷导致未核实。
    */
   async beginSend({
     sessionGen,
@@ -226,19 +278,24 @@ export class GatewayClient {
     slotId,
     slotFenceGen,
     opId,
+    observedRuntime = null,
   }) {
+    const payload = {
+      runner_id: this.config.runnerId,
+      session_gen: sessionGen,
+      task_id: taskId,
+      lease_generation: leaseGeneration,
+      message_seq: messageSeq,
+      slot_id: slotId,
+      slot_fence_gen: slotFenceGen,
+      op_id: opId,
+    };
+    if (observedRuntime !== null && observedRuntime !== undefined) {
+      payload.observed_runtime = observedRuntime;
+    }
     return this.postJson(
       '/runner/v1/begin_send',
-      {
-        runner_id: this.config.runnerId,
-        session_gen: sessionGen,
-        task_id: taskId,
-        lease_generation: leaseGeneration,
-        message_seq: messageSeq,
-        slot_id: slotId,
-        slot_fence_gen: slotFenceGen,
-        op_id: opId,
-      },
+      payload,
       { failoverOnError: false },
     );
   }
@@ -257,6 +314,8 @@ export class GatewayClient {
     reasonCode = null,
     retryable = false,
     detail = null,
+    pageOpen = null,
+    observedRuntime = null,
   }) {
     const payload = {
       runner_id: this.config.runnerId,
@@ -271,6 +330,8 @@ export class GatewayClient {
     if (reasonCode !== null && reasonCode !== undefined) payload.reason_code = reasonCode;
     if (retryable !== undefined) payload.retryable = Boolean(retryable);
     if (detail !== null && detail !== undefined) payload.detail = String(detail).slice(0, 500);
+    if (pageOpen !== null && pageOpen !== undefined) payload.page_open = Boolean(pageOpen);
+    if (observedRuntime !== null && observedRuntime !== undefined) payload.observed_runtime = observedRuntime;
     return this.postJson('/runner/v1/report_progress', payload);
   }
 

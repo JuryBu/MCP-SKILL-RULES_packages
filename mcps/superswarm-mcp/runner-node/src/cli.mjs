@@ -11,6 +11,8 @@
  */
 
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.mjs';
 import { GatewayClient } from './http/gateway-client.mjs';
 import { EventLogger } from './storage/event-logger.mjs';
@@ -192,6 +194,24 @@ async function cmdLoginSlot(config, slotId) {
   }, null, 2));
 }
 
+/**
+ * 为常驻执行器挂载未捕获 Promise 拒绝审计兜底，防止偶发异步拒绝在 Node v24 下导致守护进程直接退出。
+ */
+export function installDaemonProcessGuards({ eventLogger, targetProcess = process } = {}) {
+  const onUnhandledRejection = (reason) => {
+    const errName = reason instanceof Error ? (reason.name || 'Error') : typeof reason;
+    const errMessage = reason instanceof Error ? (reason.message || 'unknown') : String(reason ?? 'unknown');
+    eventLogger?.emit('runner_unhandled_rejection', {
+      error_name: errName,
+      error: errMessage,
+    }, 'error');
+  };
+  targetProcess.on('unhandledRejection', onUnhandledRejection);
+  return () => {
+    targetProcess.off('unhandledRejection', onUnhandledRejection);
+  };
+}
+
 async function cmdRun(config) {
   if (config.logicalIngressUrls.length === 0) {
     throw new Error('启动常驻执行器前必须配置至少一个 logical_ingress_urls 逻辑入口');
@@ -201,6 +221,7 @@ async function cmdRun(config) {
   }
 
   const eventLogger = new EventLogger({ filePath: config.paths.eventLogPath });
+  const removeProcessGuards = installDaemonProcessGuards({ eventLogger });
   const ledger = new RunnerLedger({ ledgerPath: config.paths.ledgerPath });
   const memoryGuard = new MemoryGuard({ minAvailRamMb: config.minAvailRamMb });
   const jobLauncher = new JobLauncher({ coreExePath: config.coreExePath, eventLogger });
@@ -225,6 +246,7 @@ async function cmdRun(config) {
     eventLogger,
     hooks: {
       onDrainComplete: async () => {
+        removeProcessGuards();
         if (bridge) {
           await bridge.stop().catch(() => {});
         }
@@ -249,6 +271,7 @@ async function cmdRun(config) {
   const listening = await bridge.start();
 
   const shutdown = async (signalName) => {
+    removeProcessGuards();
     eventLogger.emit('runner_shutdown_signal', { signal: signalName });
     await engine.stop().catch(() => {});
     await bridge.stop().catch(() => {});
@@ -289,7 +312,14 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`[superswarm-runner] ${err?.message || err}`);
-  process.exit(1);
-});
+const isDirectRun = Boolean(
+  process.argv[1] &&
+  path.resolve(process.argv[1]).toLowerCase() === path.resolve(fileURLToPath(import.meta.url)).toLowerCase(),
+);
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(`[superswarm-runner] ${err?.message || err}`);
+    process.exit(1);
+  });
+}

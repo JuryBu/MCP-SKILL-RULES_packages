@@ -40,6 +40,16 @@ export const GEMINI_MODELS = Object.freeze({
 });
 
 /**
+ * 心跳顶层 admit_reason 严格白名单枚举（区分瞬时开页窗满与真内存/排空熔断）。
+ */
+export const ADMIT_REASONS = Object.freeze({
+  OK: 'ok',
+  MAX_BROWSER_PAGES_REACHED: 'max_browser_pages_reached',
+  AVAIL_RAM_BELOW_THRESHOLD: 'avail_ram_below_threshold',
+  DRAINING: 'draining',
+});
+
+/**
  * §4.2 第 6 项：report_progress 完整阶段枚举。
  */
 export const PROGRESS_PHASES = Object.freeze({
@@ -118,4 +128,5 @@ export const ERROR_CODES = Object.freeze({
   SLOT_CHALLENGE_DETECTED: 'SLOT_CHALLENGE_DETECTED',
   BEGIN_SEND_DENIED: 'BEGIN_SEND_DENIED',
   NETWORK_UNREACHABLE: 'NETWORK_UNREACHABLE',
+  PAGE_GENERATING_BUSY: 'page_generating_busy',
 });

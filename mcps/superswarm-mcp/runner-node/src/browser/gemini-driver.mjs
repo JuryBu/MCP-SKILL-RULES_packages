@@ -49,6 +49,21 @@ export class DomVerificationError extends Error {
   }
 }
 
+/**
+ * follow_up 打开既有对话页时检测到页面正在生成中（Stop 按钮可见）抛出的可重试错误。
+ * 必须在调用 begin_send 之前抛出并关闭临时探查页，绝不强抢输入框或触发 reconcile_unknown。
+ */
+export class PageGeneratingBusyError extends Error {
+  constructor(message, { indicator = null, slotId = null, taskId = null } = {}) {
+    super(message || '检测到会话页面正在生成中，已安全关闭临时探查页等待稍后重试');
+    this.name = 'PageGeneratingBusyError';
+    this.code = ERROR_CODES.PAGE_GENERATING_BUSY;
+    this.indicator = indicator;
+    this.slotId = slotId;
+    this.taskId = taskId;
+  }
+}
+
 const CHALLENGE_URL_PATTERNS = [
   /google\.com\/sorry(?:\/|\?|$)/i,
   /\/sorry\/index/i,
@@ -252,12 +267,17 @@ export function normalizeModeLabel(raw) {
   return null;
 }
 
+const MATERIAL_ICON_LIGATURE_PATTERN =
+  /(?:keyboard[\s_-]*arrow[\s_-]*(?:down|up|left|right)|arrow[\s_-]*drop[\s_-]*(?:down|up)|expand[\s_-]*(?:more|less)|chevron[\s_-]*(?:right|left)|unfold[\s_-]*more|check[\s_-]*circle)\b/gi;
+
 /**
  * 将网页中英文模型标签标准化为协议枚举（4_hydrogen / 4_neon / 4_carbon）。
+ * 先剥离常见 Material Icon 粘连字形词（如 Carbonkeyboard_arrow_down -> Carbon），防止图标名破坏单词边界。
  */
 export function normalizeModelLabel(raw) {
   if (raw === null || raw === undefined) return null;
-  const cleaned = String(raw).trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+  const stripped = String(raw).replace(MATERIAL_ICON_LIGATURE_PATTERN, ' ');
+  const cleaned = stripped.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
   if (!cleaned) return null;
 
   const hasHydrogen = /\bhydrogen\b/.test(cleaned);
@@ -321,6 +341,88 @@ export function verifySelectedModeAndModel({
     mode: normObservedMode,
     model: normObservedModel,
   };
+}
+
+const VALID_OBSERVED_MODELS = new Set(Object.values(GEMINI_MODELS));
+const VALID_OBSERVED_MODES = new Set(Object.values(GEMINI_MODES));
+
+/**
+ * 基于 DOM 二次核验通过的标准枚举构造严格 2 键白名单 observed_runtime 对象（零自由文本）。
+ */
+export function buildObservedRuntime({ mode, model } = {}) {
+  const normModel = normalizeModelLabel(model);
+  const normMode = normalizeModeLabel(mode);
+  if (!normModel || !VALID_OBSERVED_MODELS.has(normModel)) return null;
+  if (!normMode || !VALID_OBSERVED_MODES.has(normMode)) return null;
+  return {
+    model: normModel,
+    mode: normMode,
+  };
+}
+
+const NON_GENERATION_STOP_PATTERNS = [
+  /(?:停止朗读|停止播放|停止听写|停止录音|停止共享|停止分享)/,
+  /\bstop\s+(?:listening|reading|audio|playback|dictation|recording|sharing|speaking)\b/i,
+];
+
+const STOP_ARIA_PATTERNS = [
+  /(?:停止回答|停止生成|停止回复|停止响应|停止输出)/,
+  /^(?:停止|中断回答|中断生成)$/,
+  /\bstop\s+(?:generating|responding|response|answering|output)\b/i,
+  /^stop$/i,
+];
+
+const STOP_TEXT_PATTERNS = [
+  /^(?:停止回答|停止生成|停止回复|停止响应|停止输出|停止)$/,
+  /^(?:stop|stop\s+generating|stop\s+response|stop\s+responding|stop\s+answering)$/i,
+];
+
+/**
+ * 严格判定采集到的页面交互控件列表是否表明 Gemini 正在生成回答（Stop 按钮可见）。
+ * 严防误杀：忽略隐藏/零尺寸/禁用/侧边栏控件以及朗读/听写/共享类停止按钮。
+ */
+export function classifyGeneratingControls(controls) {
+  if (!Array.isArray(controls) || controls.length === 0) {
+    return { isGenerating: false, indicator: null };
+  }
+  for (const ctrl of controls) {
+    if (!ctrl || typeof ctrl !== 'object') continue;
+    if (ctrl.visible !== true || ctrl.disabled === true || ctrl.inSidenav === true) {
+      continue;
+    }
+    const ariaLabel = String(ctrl.ariaLabel ?? '').trim();
+    const text = String(ctrl.text ?? '').trim();
+    const className = String(ctrl.className ?? '').trim();
+    const dataTestId = String(ctrl.dataTestId ?? '').trim();
+    const combinedLabel = `${ariaLabel}\n${text}`;
+
+    if (NON_GENERATION_STOP_PATTERNS.some((pat) => pat.test(combinedLabel))) {
+      continue;
+    }
+
+    if (ariaLabel && STOP_ARIA_PATTERNS.some((pat) => pat.test(ariaLabel))) {
+      return { isGenerating: true, indicator: 'stop_aria_label' };
+    }
+    if (text && STOP_TEXT_PATTERNS.some((pat) => pat.test(text))) {
+      return { isGenerating: true, indicator: 'stop_button_text' };
+    }
+    if (/(?:^|\s)send-button(?:\s|$)/i.test(className) && /(?:^|\s)stop(?:\s|$)/i.test(className)) {
+      return { isGenerating: true, indicator: 'send_button_stop_class' };
+    }
+    if (/\bstop[-_]?(?:button|generating|response|answering)\b/i.test(dataTestId)) {
+      return { isGenerating: true, indicator: 'stop_data_testid' };
+    }
+    if (ctrl.hasStopIcon === true || /(?:^|\s)stop-icon(?:\s|$)/i.test(className)) {
+      // .stop-icon / mat-icon[fonticon="stop"] 优先要求处于输入操作区或携带 send-button 类，避免误伤其他区域图标
+      if (
+        ctrl.inComposerArea === true ||
+        /(?:^|\s)(?:send-button|stop-icon)(?:\s|$)/i.test(className)
+      ) {
+        return { isGenerating: true, indicator: 'stop_icon' };
+      }
+    }
+  }
+  return { isGenerating: false, indicator: null };
 }
 
 function normalizeFilePaths(fallbackFiles) {
@@ -655,6 +757,121 @@ class PlaywrightPageAdapter {
     };
   }
 
+  /**
+   * 实机探测当前 Gemini 对话页是否正在生成中（Stop 停止生成按钮真实可见）。
+   * - 仅扫描 button / [role="button"] / .stop-icon，逐层校验 computedStyle + boundingRect 可见性；
+   * - follow_up 刚打开历史对话页时支持短水合等待（settleWaitMs），一旦命中 Stop 立刻秒返，
+   *   若历史对话已加载且稳定无 Stop 则提前结束，避免漏检流式水合延迟或白等满超时。
+   */
+  async _probeGeneratingOnce(page) {
+    const raw = await page
+      .evaluate(() => {
+        const isTrulyVisible = (el) => {
+          if (!el || el.nodeType !== 1) return false;
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') {
+              return false;
+            }
+            const style = window.getComputedStyle(cur);
+            if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+              return false;
+            }
+            cur = cur.parentElement;
+          }
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+
+        const controls = [];
+        const seen = new Set();
+        const nodes = document.querySelectorAll('button, [role="button"], .stop-icon');
+        for (const node of nodes) {
+          const hostBtn = node.matches('button, [role="button"]')
+            ? node
+            : node.closest('button, [role="button"]') || node;
+          if (seen.has(hostBtn)) continue;
+          seen.add(hostBtn);
+
+          const visible = isTrulyVisible(hostBtn);
+          if (!visible) continue;
+          const disabled = Boolean(
+            hostBtn.disabled ||
+            hostBtn.getAttribute('aria-disabled') === 'true',
+          );
+          const inSidenav = Boolean(
+            hostBtn.closest('bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav'),
+          );
+          const inComposerArea = Boolean(
+            hostBtn.closest(
+              'input-container, .input-area-container, .input-buttons-wrapper-bottom, .send-button-container, .bottom-container, rich-textarea, [data-test-id*="input"]',
+            ),
+          );
+          const iconNodes = hostBtn.matches('.stop-icon')
+            ? [hostBtn]
+            : Array.from(
+              hostBtn.querySelectorAll(
+                '.stop-icon, mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"], mat-icon[fonticon="stop_circle"], [data-mat-icon-name="stop"]',
+              ),
+            );
+          const hasStopIcon = iconNodes.some((iconEl) => isTrulyVisible(iconEl));
+          const ariaLabel = String(hostBtn.getAttribute('aria-label') || hostBtn.getAttribute('mattooltip') || '').trim();
+          const text = String(hostBtn.innerText || hostBtn.textContent || '').trim().slice(0, 80);
+          const className = String(hostBtn.className || '');
+          const dataTestId = String(hostBtn.getAttribute('data-test-id') || hostBtn.getAttribute('data-testid') || '');
+
+          controls.push({
+            visible,
+            disabled,
+            inSidenav,
+            inComposerArea,
+            hasStopIcon,
+            ariaLabel,
+            text,
+            className,
+            dataTestId,
+          });
+        }
+
+        const hasConversationDom = Boolean(
+          document.querySelector('user-query, model-response, message-content, [data-response-id]'),
+        );
+        return { controls, hasConversationDom };
+      })
+      .catch(() => ({ controls: [], hasConversationDom: false }));
+
+    const classified = classifyGeneratingControls(raw.controls);
+    return {
+      ...classified,
+      hasConversationDom: Boolean(raw.hasConversationDom),
+    };
+  }
+
+  async detectGeneratingState(page, { settleWaitMs = 2000 } = {}) {
+    const first = await this._probeGeneratingOnce(page);
+    if (first.isGenerating || !settleWaitMs || settleWaitMs <= 0) {
+      return { isGenerating: first.isGenerating, indicator: first.indicator };
+    }
+
+    const deadline = Date.now() + Number(settleWaitMs);
+    let conversationSeenAt = first.hasConversationDom ? Date.now() : 0;
+    while (Date.now() < deadline) {
+      await page.waitForTimeout(250).catch(() => {});
+      const probe = await this._probeGeneratingOnce(page);
+      if (probe.isGenerating) {
+        return { isGenerating: true, indicator: probe.indicator };
+      }
+      if (probe.hasConversationDom) {
+        if (!conversationSeenAt) {
+          conversationSeenAt = Date.now();
+        } else if (Date.now() - conversationSeenAt >= 350) {
+          break;
+        }
+      }
+    }
+    return { isGenerating: false, indicator: null };
+  }
+
   async selectModeAndModel(page, { mode, model }) {
     let observedMode = null;
     let observedModel = null;
@@ -739,17 +956,18 @@ class PlaywrightPageAdapter {
 
     if (model) {
       const expectedNormModel = normalizeModelLabel(model);
+      const NOT_IN_SIDENAV = ':not(bard-sidenav *):not(side-navigation-content *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
       const modelTrigger = page
         .locator(
           [
-            '[data-test-id="bard-mode-menu-button"]',
-            'bard-mode-switcher button',
-            'button[aria-label*="模式选择器"]',
-            'button.input-area-switch',
-            'button[aria-label*="mode picker" i]',
-            'button[data-test-id*="model"]',
-            'button[aria-label*="model" i]',
-            'button[aria-label*="模型"]',
+            `[data-test-id="bard-mode-menu-button"]${NOT_IN_SIDENAV}`,
+            `bard-mode-switcher button${NOT_IN_SIDENAV}`,
+            `button[aria-label*="模式选择器"]${NOT_IN_SIDENAV}`,
+            `button.input-area-switch${NOT_IN_SIDENAV}`,
+            `button[aria-label*="mode picker" i]${NOT_IN_SIDENAV}`,
+            `button[data-test-id*="model"]${NOT_IN_SIDENAV}`,
+            `button[aria-label*="model" i]${NOT_IN_SIDENAV}`,
+            `button[aria-label*="模型"]${NOT_IN_SIDENAV}`,
           ].join(', '),
         )
         .first();
@@ -885,6 +1103,7 @@ class PlaywrightPageAdapter {
   async _readActiveMode(page) {
     return page
       .evaluate(() => {
+        const SIDENAV_SELECTOR = 'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
         const activeSelectors = [
           'gem-segmented-button button[aria-pressed="true"]',
           'button.gem-segmented-button-action[aria-pressed="true"]',
@@ -897,6 +1116,7 @@ class PlaywrightPageAdapter {
         for (const sel of activeSelectors) {
           const nodes = document.querySelectorAll(sel);
           for (const el of nodes) {
+            if (el.closest(SIDENAV_SELECTOR)) continue;
             const txt = (el.textContent || '').trim();
             if (txt && /^(对话|任务|chat|tasks?)$/i.test(txt)) {
               return txt;
@@ -904,9 +1124,12 @@ class PlaywrightPageAdapter {
           }
         }
         for (const sel of activeSelectors) {
-          const el = document.querySelector(sel);
-          if (el && (el.textContent || '').trim()) {
-            return (el.textContent || '').trim();
+          const nodes = document.querySelectorAll(sel);
+          for (const el of nodes) {
+            if (el.closest(SIDENAV_SELECTOR)) continue;
+            if ((el.textContent || '').trim()) {
+              return (el.textContent || '').trim();
+            }
           }
         }
         return null;
@@ -917,6 +1140,7 @@ class PlaywrightPageAdapter {
   async _readActiveModel(page) {
     return page
       .evaluate(() => {
+        const SIDENAV_SELECTOR = 'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
         const selectors = [
           '[data-test-id="bard-mode-menu-button"]',
           'bard-mode-switcher button',
@@ -927,10 +1151,30 @@ class PlaywrightPageAdapter {
           'button[aria-label*="model" i]',
           'button[aria-label*="模型"]',
         ];
+        const ICON_SKIP_SELECTOR =
+          'mat-icon, .mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, [aria-hidden="true"]';
+        const extractLabelWithoutIcons = (el) => {
+          const clone = el.cloneNode(true);
+          for (const icon of clone.querySelectorAll(ICON_SKIP_SELECTOR)) {
+            icon.remove();
+          }
+          const parts = [];
+          const walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+          let node = walker.nextNode();
+          while (node) {
+            const piece = String(node.nodeValue || '').trim();
+            if (piece) parts.push(piece);
+            node = walker.nextNode();
+          }
+          const cleanText = parts.join(' ').replace(/\s+/g, ' ').trim();
+          if (cleanText) return cleanText;
+          return (el.getAttribute('aria-label') || '').trim();
+        };
         for (const sel of selectors) {
-          const el = document.querySelector(sel);
-          if (el) {
-            const text = (el.textContent || el.getAttribute('aria-label') || '').trim();
+          const nodes = document.querySelectorAll(sel);
+          for (const el of nodes) {
+            if (el.closest(SIDENAV_SELECTOR)) continue;
+            const text = extractLabelWithoutIcons(el);
             if (text) return text;
           }
         }
@@ -965,13 +1209,19 @@ class PlaywrightPageAdapter {
       return;
     }
 
+    const NOT_SIDENAV_OR_MENU =
+      ':not([aria-haspopup="menu"]):not(.mat-mdc-menu-trigger):not(bard-sidenav *):not(side-navigation-content *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
     const uploadTrigger = page
       .locator(
         [
-          'button[aria-label*="Upload" i]',
-          'button[aria-label*="Add file" i]',
-          'button[aria-label*="上传"]',
-          'button[aria-label*="添加文件"]',
+          `input-container button[aria-label*="Upload" i]${NOT_SIDENAV_OR_MENU}:visible`,
+          `input-container button[aria-label*="Add file" i]${NOT_SIDENAV_OR_MENU}:visible`,
+          `input-container button[aria-label*="上传"]${NOT_SIDENAV_OR_MENU}:visible`,
+          `input-container button[aria-label*="添加文件"]${NOT_SIDENAV_OR_MENU}:visible`,
+          `button[aria-label*="Upload" i]${NOT_SIDENAV_OR_MENU}:visible`,
+          `button[aria-label*="Add file" i]${NOT_SIDENAV_OR_MENU}:visible`,
+          `button[aria-label*="上传"]${NOT_SIDENAV_OR_MENU}:visible`,
+          `button[aria-label*="添加文件"]${NOT_SIDENAV_OR_MENU}:visible`,
         ].join(', '),
       )
       .first();
@@ -1001,13 +1251,14 @@ class PlaywrightPageAdapter {
 
   async fillPrompt(page, prompt) {
     const text = String(prompt ?? '');
+    const NOT_IN_SIDENAV = ':not(bard-sidenav *):not(side-navigation-content *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
     const editor = page
       .locator(
         [
-          'rich-textarea div[contenteditable="true"]',
-          'div[contenteditable="true"][role="textbox"]',
-          'textarea[aria-label]',
-          'div[contenteditable="true"]',
+          `rich-textarea div[contenteditable="true"]${NOT_IN_SIDENAV}`,
+          `div[contenteditable="true"][role="textbox"]${NOT_IN_SIDENAV}`,
+          `textarea[aria-label]${NOT_IN_SIDENAV}`,
+          `div[contenteditable="true"]${NOT_IN_SIDENAV}`,
         ].join(', '),
       )
       .first();
@@ -1036,21 +1287,58 @@ class PlaywrightPageAdapter {
     await page.waitForTimeout(200);
   }
 
+  /**
+   * 按严格优先级定位真实输入区发送按钮，绝不使用全局宽泛逗号选择器 .first()，
+   * 彻底杜绝侧边栏历史对话标题含「发送/Send」的三点菜单触发器（aria-haspopup="menu" / .mat-mdc-menu-trigger）
+   * 或「发送反馈 / Send feedback」/ 停止生成按钮抢占发送点击。
+   */
+  async _locateSendButton(page, { timeoutMs = 10000 } = {}) {
+    const EXCLUDE =
+      ':not(.stop):not([aria-haspopup="menu"]):not(.mat-mdc-menu-trigger)' +
+      ':not([aria-label*="停止"]):not([aria-label*="Stop" i])' +
+      ':not([aria-label*="反馈"]):not([aria-label*="feedback" i])' +
+      ':not(bard-sidenav *):not(side-navigation-content *):not([data-test-id*="sidenav"] *):not(nav *):not(aside *):not(.gem-nav-list-item *)';
+
+    const inputScope = page.locator(
+      'input-container, .input-area-container, .input-buttons-wrapper-bottom, .send-button-container, .bottom-container',
+    );
+    const tierLocators = [
+      // 第 1 优先级：输入区容器内的专用发送按钮（button.send-button / data-test-id*="send"）
+      inputScope.locator(`button.send-button${EXCLUDE}:visible`),
+      inputScope.locator(`button[data-test-id*="send"]${EXCLUDE}:visible`),
+      // 第 2 优先级：输入区容器内带发送/Send 标签的按钮
+      inputScope.locator(`button[aria-label*="发送"]${EXCLUDE}:visible, button[aria-label*="Send" i]${EXCLUDE}:visible`),
+      // 第 3 优先级：页面级非侧边栏专用发送按钮（兼容无 input-container 封装的页面）
+      page.locator(`button.send-button${EXCLUDE}:visible`),
+      page.locator(`button[data-test-id*="send"]${EXCLUDE}:visible`),
+      // 第 4 优先级：页面级非侧边栏、非菜单触发器的发送/Send 按钮
+      page.locator(`button[aria-label*="发送"]${EXCLUDE}:visible, button[aria-label*="Send" i]${EXCLUDE}:visible`),
+    ];
+
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+    while (true) {
+      for (const tier of tierLocators) {
+        const candidate = tier.first();
+        if (await candidate.isVisible().catch(() => false)) {
+          return candidate;
+        }
+      }
+      if (Date.now() >= deadline) {
+        break;
+      }
+      await page.waitForTimeout(150).catch(() => {});
+    }
+    return null;
+  }
+
   async clickSend(page) {
     const previousUrl = page.url();
-    const sendBtn = page
-      .locator(
-        [
-          'button[aria-label*="Send" i]',
-          'button[aria-label*="发送"]',
-          'button[data-test-id*="send"]',
-          'button.send-button',
-        ].join(', '),
-      )
-      .first();
     // 点发送前主动清理可能异步浮出的推广广告弹窗或透明遮罩，防止刚过 begin_send 即被拦截
     await this._dismissBlockingOverlayBackdrop(page).catch(() => {});
-    await sendBtn.waitFor({ state: 'visible', timeout: 10000 });
+    const sendBtn = await this._locateSendButton(page, { timeoutMs: 10000 });
+    if (!sendBtn) {
+      throw new Error('未在输入区找到可见的发送按钮（已排除侧边栏、菜单触发器及停止按钮）');
+    }
     // 等待发送按钮进入可点击态（如附件上传完成后自动解除 disabled）
     const enableDeadline = Date.now() + 5000;
     while (Date.now() < enableDeadline) {
@@ -1235,10 +1523,8 @@ class PlaywrightPageAdapter {
             })
             .catch(() => false);
           if (needsResend) {
-            const retrySend = page
-              .locator('button[aria-label*="Send" i], button[aria-label*="发送"], button[data-test-id*="send"], button.send-button')
-              .first();
-            if (await retrySend.isVisible().catch(() => false)) {
+            const retrySend = await this._locateSendButton(page, { timeoutMs: 1500 });
+            if (retrySend && (await retrySend.isVisible().catch(() => false))) {
               await retrySend.click({ timeout: 3000 }).catch(() => {});
             }
           }
@@ -1464,6 +1750,28 @@ export class GeminiDriver {
     return { url, title, bodyText };
   }
 
+  async _checkPageGenerating(adapter, page, snapshot = null, { settleWaitMs = 2000 } = {}) {
+    if (typeof adapter.detectGeneratingState === 'function') {
+      const res = await adapter.detectGeneratingState(page, { settleWaitMs });
+      if (res && typeof res === 'object') {
+        return {
+          isGenerating: Boolean(res.isGenerating),
+          indicator: res.indicator || null,
+        };
+      }
+    }
+    if (snapshot && snapshot.isGenerating === true) {
+      return {
+        isGenerating: true,
+        indicator: snapshot.generatingIndicator || 'snapshot_is_generating',
+      };
+    }
+    if (snapshot && Array.isArray(snapshot.generatingControls)) {
+      return classifyGeneratingControls(snapshot.generatingControls);
+    }
+    return { isGenerating: false, indicator: null };
+  }
+
   async _readPageUrl(adapter, page) {
     if (typeof page?.url === 'function') {
       try {
@@ -1480,20 +1788,42 @@ export class GeminiDriver {
   }
 
   async _safeClosePage(adapter, page, browser) {
+    let closeErrored = false;
     try {
       if (typeof adapter.closePage === 'function') {
         await adapter.closePage(page, browser);
-        return;
-      }
-      if (page && typeof page.close === 'function') {
-        await page.close();
-      }
-      if (browser && typeof browser.close === 'function') {
-        await browser.close();
+      } else {
+        if (page && typeof page.close === 'function') {
+          await page.close();
+        }
+        if (browser && typeof browser.close === 'function') {
+          await browser.close();
+        }
       }
     } catch {
-      // 忽略页面已关闭导致的二次清理异常
+      closeErrored = true;
     }
+
+    if (page && typeof page.isClosed === 'function') {
+      let closed = false;
+      try {
+        closed = Boolean(page.isClosed());
+      } catch {
+        closed = false;
+        closeErrored = true;
+      }
+      if (!closed && typeof page.close === 'function') {
+        try {
+          await page.close({ runBeforeUnload: true });
+          closed = Boolean(page.isClosed());
+        } catch {
+          closed = false;
+          closeErrored = true;
+        }
+      }
+      return !closeErrored && closed;
+    }
+    return !closeErrored;
   }
 
   getActivePageCount() {
@@ -1570,16 +1900,43 @@ export class GeminiDriver {
         });
       }
 
-      // 仅新建对话时切换模式与模型并完成 DOM 二次核验
+      // follow_up 发前防误杀：先检测目标会话页是否正在生成中（Stop 按钮可见），
+      // 命中则绝不碰输入框、绝不调 begin_send、立即关闭临时探查页交由核心 pending_steers 兜底
+      if (actionKind === ACTION_KINDS.FOLLOW_UP) {
+        const preGenCheck = await this._checkPageGenerating(adapter, page, snapshot, {
+          settleWaitMs: Number(this.config.generatingProbeWaitMs ?? 2000),
+        });
+        if (preGenCheck.isGenerating) {
+          this._emitEvent('follow_up_deferred_page_generating', {
+            task_id: taskId,
+            slot_id: slotId,
+            lease_generation: leaseGeneration,
+            message_seq: messageSeq,
+            indicator: preGenCheck.indicator || 'stop_button',
+            check_point: 'pre_fill',
+          });
+          throw new PageGeneratingBusyError(
+            `follow_up 目标页面正在生成中（命中控件：${preGenCheck.indicator || 'stop_button'}），已关闭临时探查页等待稍后重试`,
+            { indicator: preGenCheck.indicator || 'stop_button', slotId, taskId },
+          );
+        }
+      }
+
+      // 仅新建对话时切换模式与模型并完成 DOM 二次核验，构造严格 2 键白名单 observedRuntime
+      let observedRuntime = null;
       if (actionKind === ACTION_KINDS.NEW_CHAT) {
         const observed = typeof adapter.selectModeAndModel === 'function'
           ? await adapter.selectModeAndModel(page, { mode, model })
           : { observedMode: null, observedModel: null };
-        verifySelectedModeAndModel({
+        const verified = verifySelectedModeAndModel({
           observedMode: observed?.observedMode,
           observedModel: observed?.observedModel,
           expectedMode: mode,
           expectedModel: model,
+        });
+        observedRuntime = buildObservedRuntime({
+          mode: verified.mode,
+          model: verified.model,
         });
       }
 
@@ -1589,6 +1946,25 @@ export class GeminiDriver {
           throw new Error('当前页面适配器未实现 uploadFiles，无法上传兜底附件');
         }
         await adapter.uploadFiles(page, filePaths);
+
+        // follow_up 若存在附件上传耗时，在触碰输入框 fillPrompt 之前再做零等待瞬时复检，严守绝不先填输入框再判忙
+        if (actionKind === ACTION_KINDS.FOLLOW_UP) {
+          const postUploadGenCheck = await this._checkPageGenerating(adapter, page, null, { settleWaitMs: 0 });
+          if (postUploadGenCheck.isGenerating) {
+            this._emitEvent('follow_up_deferred_page_generating', {
+              task_id: taskId,
+              slot_id: slotId,
+              lease_generation: leaseGeneration,
+              message_seq: messageSeq,
+              indicator: postUploadGenCheck.indicator || 'stop_button',
+              check_point: 'pre_fill_after_upload',
+            });
+            throw new PageGeneratingBusyError(
+              `follow_up 上传附件后、触碰输入框前复检发现页面正在生成中（命中控件：${postUploadGenCheck.indicator || 'stop_button'}），已取消发送并关闭临时页`,
+              { indicator: postUploadGenCheck.indicator || 'stop_button', slotId, taskId },
+            );
+          }
+        }
       }
 
       if (typeof adapter.fillPrompt !== 'function') {
@@ -1596,8 +1972,8 @@ export class GeminiDriver {
       }
       await adapter.fillPrompt(page, prompt);
 
-      // 点击发送前一瞬执行两阶段持久门控：被拒绝不点击发送，并立即关闭临时页
-      const permit = await beforeClickSend();
+      // 点击发送前一瞬执行两阶段持久门控：主路径附带 DOM 核验后的 observedRuntime，被拒绝不点击发送并立即关闭临时页
+      const permit = await beforeClickSend({ observedRuntime });
       if (!isPermitGranted(permit)) {
         const deniedReason = permit?.reason || 'denied';
         await this._safeClosePage(adapter, page, browser);
@@ -1651,15 +2027,42 @@ export class GeminiDriver {
         lease_generation: leaseGeneration,
         message_seq: messageSeq,
         action_kind: actionKind,
+        ...(observedRuntime ? { observed_runtime: observedRuntime } : {}),
       });
 
       return {
         sent: true,
         chatUrl: finalChatUrl,
+        observedRuntime,
       };
     } catch (err) {
       if (!registered) {
-        await this._safeClosePage(adapter, page, browser);
+        const closeConfirmed = await this._safeClosePage(adapter, page, browser);
+        if (err instanceof PageGeneratingBusyError) {
+          err.pageCloseConfirmed = closeConfirmed;
+          if (!closeConfirmed) {
+            // 临时探查页未证实关闭：严禁谎报 page_open=false，也绝不遗弃成孤儿页，挂回 activePages 保持追踪与后续回收
+            if (!this.activePages.has(taskId) && page) {
+              this.activePages.set(taskId, {
+                slotId,
+                cdpPort: browserInfo.cdpPort,
+                chatUrl: targetUrl,
+                page,
+                browser,
+                openedAt: Date.now(),
+                watcherTimer: null,
+                watcherBusy: false,
+                clickedApprovalKeys: new Map(),
+              });
+            }
+            this._emitEvent('follow_up_busy_page_close_unconfirmed', {
+              task_id: taskId,
+              slot_id: slotId,
+              lease_generation: leaseGeneration,
+              message_seq: messageSeq,
+            });
+          }
+        }
       }
       throw err;
     }

@@ -47,6 +47,7 @@ export class MockGatewayServer {
     // 审计与故障注入
     this.requests = [];
     this.heartbeatHistory = [];
+    this.beginSendRequests = [];
     this.progressReports = [];
     this.privacyViolations = [];
     this.failNextRequestCount = 0;
@@ -85,6 +86,7 @@ export class MockGatewayServer {
     mode = 'task',
     model = '4_neon',
     claimPrompt = '请领取任务并交卷',
+    opId = null,
     pinnedRunnerId = null,
     fallbackAttachments = [],
     leaseTtlSec = 600,
@@ -107,6 +109,7 @@ export class MockGatewayServer {
       cancelled: false,
       actionKind,
       messageSeq,
+      opId,
       mode,
       model,
       claimPrompt,
@@ -116,6 +119,7 @@ export class MockGatewayServer {
     if (existing) {
       rec.actionKind = actionKind;
       rec.messageSeq = messageSeq;
+      rec.opId = opId;
       rec.claimPrompt = claimPrompt;
       rec.fallbackAttachments = fallbackAttachments;
       rec.status = 'queued';
@@ -478,6 +482,7 @@ export class MockGatewayServer {
       slot_fence_gen: owner.fenceGen,
       action_kind: pickedTask.actionKind,
       message_seq: pickedTask.messageSeq,
+      op_id: pickedTask.opId || undefined,
       mode: pickedTask.mode,
       model: pickedTask.model,
       claim_prompt: pickedTask.claimPrompt,
@@ -492,6 +497,7 @@ export class MockGatewayServer {
   }
 
   onBeginSend(body, req, res) {
+    this.beginSendRequests.push(body);
     const rec = this.runners.get(body.runner_id);
     if (!rec || Number(body.session_gen) !== rec.sessionGen) {
       return this.sendJson(res, 200, { permit_granted: false, reason: PERMIT_DENY_REASONS.SESSION_SUPERSEDED });

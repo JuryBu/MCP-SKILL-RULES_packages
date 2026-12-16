@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ACTION_KINDS,
+  ADMIT_REASONS,
   DEFAULTS,
   ERROR_CODES,
   GEMINI_MODES,
@@ -21,7 +22,7 @@ import {
   RECONCILE_ACTIONS,
   SLOT_STATES,
 } from '../constants.mjs';
-import { SlotPausedError } from '../browser/gemini-driver.mjs';
+import { PageGeneratingBusyError, SlotPausedError } from '../browser/gemini-driver.mjs';
 import { sanitizeStringValue } from '../storage/event-logger.mjs';
 import { TERMINAL_STATUSES } from '../storage/runner-ledger.mjs';
 
@@ -94,6 +95,9 @@ export class RunnerEngine {
     hooks = {},
     fastEmptyPullThresholdMs = 500,
     fastEmptyPullBackoffMs = 1000,
+    heartbeatBackoffMaxMs = DEFAULTS.BACKOFF_MAX_MS,
+    pullBackoffBaseMs = DEFAULTS.BACKOFF_BASE_MS,
+    pullBackoffMaxMs = DEFAULTS.BACKOFF_MAX_MS,
   }) {
     this.config = config;
     this.gateway = gateway;
@@ -106,11 +110,15 @@ export class RunnerEngine {
     this.hooks = hooks;
     this.fastEmptyPullThresholdMs = Math.max(0, Number(fastEmptyPullThresholdMs) || 0);
     this.fastEmptyPullBackoffMs = Math.max(0, Number(fastEmptyPullBackoffMs) || 0);
+    this.heartbeatBackoffMaxMs = Math.max(100, Number(heartbeatBackoffMaxMs) || DEFAULTS.BACKOFF_MAX_MS);
+    this.pullBackoffBaseMs = Math.max(10, Number(pullBackoffBaseMs) || DEFAULTS.BACKOFF_BASE_MS);
+    this.pullBackoffMaxMs = Math.max(this.pullBackoffBaseMs, Number(pullBackoffMaxMs) || DEFAULTS.BACKOFF_MAX_MS);
 
     this.bootInstanceId = `boot_${crypto.randomUUID()}`;
     this.sessionGen = 0;
     this.heartbeatSeq = 0;
     this.heartbeatIntervalSec = config.heartbeatIntervalSec;
+    this.heartbeatErrorStreak = 0;
     this.offlineThresholdSec = DEFAULTS.OFFLINE_THRESHOLD_SEC;
     this.earlyCloseVerified = false;
 
@@ -273,10 +281,10 @@ export class RunnerEngine {
     const effectiveActivePages = activePages + pendingOpeningSlots;
     const pageCapacityAvailable = effectiveActivePages < this.config.maxBrowserPages;
     const admitNewDispatch = !this.draining && mem.admitNewDispatch && pageCapacityAvailable;
-    let reason = mem.reason || 'ok';
-    if (this.draining) reason = 'draining';
-    else if (!mem.admitNewDispatch) reason = 'avail_ram_below_threshold';
-    else if (!pageCapacityAvailable) reason = 'max_browser_pages_reached';
+    let reason = ADMIT_REASONS.OK;
+    if (this.draining) reason = ADMIT_REASONS.DRAINING;
+    else if (!mem.admitNewDispatch) reason = ADMIT_REASONS.AVAIL_RAM_BELOW_THRESHOLD;
+    else if (!pageCapacityAvailable) reason = ADMIT_REASONS.MAX_BROWSER_PAGES_REACHED;
     return {
       ...mem,
       activePages,
@@ -627,10 +635,12 @@ export class RunnerEngine {
       availRamMb: admission.availRamMb,
       memLoadPct: admission.memLoadPct,
       admitNewDispatch: admission.admitNewDispatch,
+      admitReason: admission.reason,
       browserActivePages: admission.activePages,
       slots: this.getGatewaySlotSnapshots(),
       activeLeases: this.getActiveLeaseSnapshots(),
     });
+    this.heartbeatErrorStreak = 0;
     return { admission, response: resp };
   }
 
@@ -1308,7 +1318,7 @@ export class RunnerEngine {
         attachments: fallbackAttachments,
       });
 
-      const beforeClickSend = async () => this.executeTwoPhaseBeginSend({
+      const beforeClickSend = async ({ observedRuntime = null } = {}) => this.executeTwoPhaseBeginSend({
         taskId,
         leaseGeneration,
         slotId,
@@ -1317,6 +1327,7 @@ export class RunnerEngine {
         opId,
         actionKind,
         gateState,
+        observedRuntime,
       });
 
       const dispatchRes = await this.driver.executeDispatch({
@@ -1347,7 +1358,7 @@ export class RunnerEngine {
         });
       }
 
-      // 成功点击发送：先落本机 chat_url，再上报 prompt_sent_unconfirmed（绝不外传 chat_url）
+      // 成功点击发送：先落本机 chat_url，再上报 prompt_sent_unconfirmed（绝不外传 chat_url；同带 observed_runtime 兜底）
       this.ledger.markPromptSent({
         taskId,
         leaseGeneration,
@@ -1364,6 +1375,7 @@ export class RunnerEngine {
         opId,
         slotId,
         phase: PROGRESS_PHASES.PROMPT_SENT_UNCONFIRMED,
+        observedRuntime: dispatchRes.observedRuntime || null,
       });
 
       return { status: 'prompt_sent_unconfirmed', taskId, leaseGeneration, messageSeq };
@@ -1378,6 +1390,8 @@ export class RunnerEngine {
         gateState,
         keepSlotOnFailure: false,
         fallbackMessageSeq: prevLeaseMsgSeq,
+        actionKind,
+        hadPrevLease: Boolean(prevLease),
       });
     }
   }
@@ -1599,6 +1613,7 @@ export class RunnerEngine {
     opId,
     actionKind,
     gateState = { beginSendAttempted: false, permitPersisted: false },
+    observedRuntime = null,
   }) {
     const localTask = this.ledger.getTask(taskId);
     const prevMsg = localTask?.messages?.[String(messageSeq)];
@@ -1636,6 +1651,7 @@ export class RunnerEngine {
       slotId,
       slotFenceGen,
       opId,
+      observedRuntime,
     });
 
     if (!res || !res.permit_granted) {
@@ -1727,6 +1743,8 @@ export class RunnerEngine {
     reasonCode = null,
     retryable = false,
     detail = null,
+    pageOpen = null,
+    observedRuntime = null,
   }) {
     const safeDetail = detail !== null && detail !== undefined
       ? sanitizeStringValue(String(detail)).slice(0, 500)
@@ -1743,6 +1761,8 @@ export class RunnerEngine {
         reasonCode,
         retryable,
         detail: safeDetail,
+        pageOpen,
+        observedRuntime,
       });
     } catch (err) {
       this.eventLogger?.emit('report_progress_failed', {
@@ -1763,6 +1783,8 @@ export class RunnerEngine {
     gateState,
     keepSlotOnFailure = false,
     fallbackMessageSeq = null,
+    actionKind = null,
+    hadPrevLease = false,
   }) {
     const hasOtherPermitted = this.ledger.hasOtherPermittedMessages(taskId, leaseGeneration, messageSeq);
     if (err instanceof SlotPausedError) {
@@ -1842,25 +1864,41 @@ export class RunnerEngine {
       return { status: 'reconcile_unknown', reasonCode: code, error: sanitizeStringValue(err?.message || '') };
     }
 
-    // 明确处于 begin_send 之前的普通失败：安全回收槽位与临时附件
-    if (!keepSlotOnFailure && !hasOtherPermitted) {
-      this.chromePool.markSlotIdle(slotId, taskId);
-      this.activeLeases.delete(taskId);
+    // 明确处于 begin_send 之前的普通失败：安全回收槽位与临时附件；
+    // 对 follow_up 命中 page_generating_busy（页面正在生成中）：
+    // - 严守不删云端在途账本；
+    // - 仅当临时探查页已证实关闭（err.pageCloseConfirmed === true 且无活跃页）才报 page_open=false 并释槽，
+    //   若关页抛异常或未证实已关则上报 page_open=true 且绝不提前释放前台槽位锁。
+    const isPageGeneratingBusy = Boolean(
+      err instanceof PageGeneratingBusyError || err?.code === ERROR_CODES.PAGE_GENERATING_BUSY,
+    );
+    const keepCloudLease = hasOtherPermitted || (actionKind === ACTION_KINDS.FOLLOW_UP && hadPrevLease);
+    const pageCloseConfirmed = isPageGeneratingBusy
+      ? (err?.pageCloseConfirmed === true && !this.driver.hasActivePage(taskId))
+      : !this.driver.hasActivePage(taskId);
+    const pageStillOpen = !pageCloseConfirmed;
+    if (!keepSlotOnFailure && !keepCloudLease) {
+      if (!pageStillOpen) {
+        this.chromePool.markSlotIdle(slotId, taskId);
+        this.activeLeases.delete(taskId);
+      }
       this.cleanupTaskAttachments(taskId);
-    } else if (!keepSlotOnFailure && hasOtherPermitted && !this.driver.hasActivePage(taskId)) {
-      if (this.earlyCloseVerified) {
+    } else if (!keepSlotOnFailure && keepCloudLease) {
+      if (!pageStillOpen && this.earlyCloseVerified) {
         this.chromePool.markSlotIdle(slotId, taskId);
       }
       const existingLease = this.activeLeases.get(taskId);
       if (existingLease) {
-        existingLease.state = 'early_closed_cloud';
+        existingLease.state = pageStillOpen ? 'waiting_cloud' : 'early_closed_cloud';
         if (fallbackMessageSeq !== null && Number.isFinite(Number(fallbackMessageSeq))) {
           existingLease.messageSeq = Number(fallbackMessageSeq);
         }
       }
       this.cleanupTaskAttachments(taskId);
     }
-    const errCode = err?.code || 'DISPATCH_ERROR';
+    const errCode = isPageGeneratingBusy
+      ? ERROR_CODES.PAGE_GENERATING_BUSY
+      : (err?.code || 'DISPATCH_ERROR');
     this.ledger.markPhase({
       taskId,
       leaseGeneration,
@@ -1868,7 +1906,7 @@ export class RunnerEngine {
       phase: PROGRESS_PHASES.DISPATCH_FAILED,
       errorCode: errCode,
     });
-    this.eventLogger?.emit('dispatch_failed', {
+    this.eventLogger?.emit(isPageGeneratingBusy ? 'follow_up_page_generating_busy' : 'dispatch_failed', {
       task_id: taskId,
       lease_generation: leaseGeneration,
       message_seq: messageSeq,
@@ -1876,6 +1914,7 @@ export class RunnerEngine {
       reason_code: errCode,
       error_name: err?.name || 'Error',
       error: err?.message || 'dispatch_error',
+      ...(isPageGeneratingBusy ? { page_open: pageStillOpen, indicator: err?.indicator || null } : {}),
     }, 'warn');
     await this.reportProgressSafe({
       taskId,
@@ -1886,9 +1925,15 @@ export class RunnerEngine {
       phase: PROGRESS_PHASES.DISPATCH_FAILED,
       reasonCode: errCode,
       retryable: true,
+      pageOpen: isPageGeneratingBusy ? pageStillOpen : null,
       detail: err?.message || 'dispatch_error',
     });
-    return { status: 'dispatch_failed', error: sanitizeStringValue(err?.message || '') };
+    return {
+      status: 'dispatch_failed',
+      reasonCode: errCode,
+      ...(isPageGeneratingBusy ? { retryable: true, pageOpen: pageStillOpen } : {}),
+      error: sanitizeStringValue(err?.message || ''),
+    };
   }
 
   trackBackgroundWork(promise) {
@@ -1923,7 +1968,7 @@ export class RunnerEngine {
     this.stopped = false;
     this.abortController = new AbortController();
 
-    let backoffMs = DEFAULTS.BACKOFF_BASE_MS;
+    let backoffMs = this.pullBackoffBaseMs;
     while (this.running) {
       try {
         await this.ensureRegistered();
@@ -1939,7 +1984,7 @@ export class RunnerEngine {
           'warn',
         );
         await sleep(backoffMs, this.abortController.signal).catch(() => {});
-        backoffMs = Math.min(backoffMs * 2, DEFAULTS.BACKOFF_MAX_MS);
+        backoffMs = Math.min(backoffMs * 2, this.pullBackoffMaxMs);
       }
     }
 
@@ -1968,19 +2013,41 @@ export class RunnerEngine {
     }
   }
 
+  /**
+   * 计算下一次周期心跳的调度间隔：
+   * - 正常态直接返回网关下发的 heartbeatIntervalSec（如 5s / 15s）；
+   * - 连续失败时按指数退避封顶至 heartbeatBackoffMaxMs（默认 30s），避免公网长断流期间频繁刷报错日志；
+   * - 任意心跳成功后 heartbeatErrorStreak 自动归零，下一拍立刻恢复原间隔。
+   */
+  getNextHeartbeatDelayMs() {
+    const baseMs = Math.max(20, Number(this.heartbeatIntervalSec || DEFAULTS.HEARTBEAT_INTERVAL_SEC) * 1000);
+    if (this.heartbeatErrorStreak <= 0) {
+      return baseMs;
+    }
+    const capMs = Math.max(baseMs, this.heartbeatBackoffMaxMs);
+    const factor = 2 ** Math.min(this.heartbeatErrorStreak, 6);
+    return Math.min(baseMs * factor, capMs);
+  }
+
   scheduleNextHeartbeat() {
     if (!this.running) return;
     if (this.heartbeatTimer) {
       clearTimeout(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    const delayMs = this.getNextHeartbeatDelayMs();
     this.heartbeatTimer = setTimeout(async () => {
       this.heartbeatTimer = null;
       if (!this.running) return;
       try {
         await this.runHeartbeatOnce();
       } catch (err) {
-        this.eventLogger?.emit('heartbeat_error', { error: err?.message || 'unknown' }, 'warn');
+        this.heartbeatErrorStreak += 1;
+        this.eventLogger?.emit('heartbeat_error', {
+          error: err?.message || 'unknown',
+          error_streak: this.heartbeatErrorStreak,
+          next_delay_ms: this.getNextHeartbeatDelayMs(),
+        }, 'warn');
         if (isSessionRenewRequired(err)) {
           try {
             await this.ensureRegistered();
@@ -1992,7 +2059,7 @@ export class RunnerEngine {
       } finally {
         this.scheduleNextHeartbeat();
       }
-    }, this.heartbeatIntervalSec * 1000);
+    }, delayMs);
     if (this.heartbeatTimer.unref) this.heartbeatTimer.unref();
   }
 
@@ -2018,7 +2085,7 @@ export class RunnerEngine {
   }
 
   async runPullLoop() {
-    let backoffMs = DEFAULTS.BACKOFF_BASE_MS;
+    let backoffMs = this.pullBackoffBaseMs;
     while (this.running) {
       try {
         const pullStartedAt = Date.now();
@@ -2027,7 +2094,7 @@ export class RunnerEngine {
           asyncDispatch: true,
         });
         const pullElapsedMs = Date.now() - pullStartedAt;
-        backoffMs = DEFAULTS.BACKOFF_BASE_MS;
+        backoffMs = this.pullBackoffBaseMs;
         if (!res.pulled) {
           if (res.skippedReason === 'slot_ready_refresh') {
             // 新释放槽位主动唤醒：零退避立刻带最新 available_slot_ids 重拉
@@ -2058,7 +2125,12 @@ export class RunnerEngine {
               this.eventLogger?.emit('reregister_error', { error: reErr?.message || 'unknown' }, 'warn');
             });
           if (renewed) {
+            backoffMs = this.pullBackoffBaseMs;
             await this._runImmediateHeartbeatAfterRegister('pull_reregister');
+          } else {
+            this.eventLogger?.emit('pull_reregister_backoff', { backoff_ms: backoffMs }, 'warn');
+            await this._sleepPullLoop(backoffMs);
+            backoffMs = Math.min(backoffMs * 2, this.pullBackoffMaxMs);
           }
           continue;
         }
@@ -2067,7 +2139,7 @@ export class RunnerEngine {
           backoff_ms: backoffMs,
         }, 'warn');
         await this._sleepPullLoop(backoffMs);
-        backoffMs = Math.min(backoffMs * 2, DEFAULTS.BACKOFF_MAX_MS);
+        backoffMs = Math.min(backoffMs * 2, this.pullBackoffMaxMs);
       }
     }
   }
