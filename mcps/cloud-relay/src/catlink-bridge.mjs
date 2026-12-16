@@ -697,6 +697,7 @@ export async function startCatLinkBridge(config) {
   socialService?.start?.();
   domainService?.start?.();
   gateway.peerSync?.start?.();
+  gateway.warmupAeroDeskHandoff?.();
   metadataBridge?.start();
 
   // Persist minimal-privilege social_read_token file (NEVER writes auth_token) for local AI read-only CLI

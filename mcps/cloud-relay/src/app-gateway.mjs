@@ -151,6 +151,7 @@ export class LocalAppGateway {
     remoteControl = null,
     remoteConfig = null,
     remoteHostAdapter = null,
+    aerodeskHandoff = null,
     lanIpsProvider = null,
     lanTlsInfoProvider = null,
     peerSyncConfig = null,
@@ -283,6 +284,7 @@ export class LocalAppGateway {
         ownerSyncEntity: this.#ownerSyncEntity,
         broadcastWs,
         hostAdapter: remoteHostAdapter,
+        aerodeskHandoff,
         workDir: bundleWorkDir,
         remoteConfig: remoteConfig ?? {},
         lanIpsProvider,
@@ -423,6 +425,10 @@ export class LocalAppGateway {
 
   get peerSync() {
     return this.#peerSync;
+  }
+
+  warmupAeroDeskHandoff() {
+    this.#remoteControl?.warmupAeroDeskHandoff?.();
   }
 
   get socialService() {

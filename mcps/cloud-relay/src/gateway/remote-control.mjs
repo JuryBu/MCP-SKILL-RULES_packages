@@ -22,6 +22,7 @@ import {
   clampedFiniteInt,
 } from "./remote-host-adapter.mjs";
 import { detectImageFormat, normalizeClipboardImageMime } from "./remote-clipboard-win32.mjs";
+import { AeroDeskHandoffCoordinator } from "./aerodesk-handoff.mjs";
 
 const MAX_ACTIVE_SESSIONS = 8;
 const MAX_CLIPBOARD_WRITE_QUEUE = 4;
@@ -84,6 +85,7 @@ export class CatLinkRemoteControl {
   #explicitRemoteReady = null;
   #peerSync = null;
   #extraCapabilitiesProvider = null;
+  #aerodeskHandoff = null;
 
   #sessions = new Map(); // sessionId -> sessionObj
   #proxiedRemoteSessions = new Map(); // sessionId -> { machine_id, device_id, created_at_ms }
@@ -91,6 +93,7 @@ export class CatLinkRemoteControl {
   #onProcessExitBound;
   #lifecycleChain = Promise.resolve();
   #preparingCount = 0;
+  #sessionPreparingCount = 0;
   #idleShutdownTimer = null;
   #warmupTimer = null;
   #warmupCancelled = false;
@@ -147,6 +150,7 @@ export class CatLinkRemoteControl {
     ownerSyncEntity = null,
     broadcastWs,
     hostAdapter = null,
+    aerodeskHandoff = null,
     workDir = null,
     remoteConfig = {},
     lanIpsProvider = null,
@@ -235,11 +239,37 @@ export class CatLinkRemoteControl {
         lanIpsProvider: lanIpsProvider ?? cfg.lan_ips_provider,
       });
 
+    const hasExplicitAeroDeskFlag = typeof cfg.aerodesk_handoff_enabled === "boolean";
+    const usingRealHostAdapter = !hostAdapter || hostAdapter instanceof RemoteHostAdapter;
+    const aerodeskEnabled = hasExplicitAeroDeskFlag
+      ? cfg.aerodesk_handoff_enabled
+      : process.platform === "win32" && usingRealHostAdapter;
+    this.#aerodeskHandoff =
+      aerodeskHandoff ??
+      new AeroDeskHandoffCoordinator({
+        enabled: aerodeskEnabled,
+        timeoutMs: cfg.aerodesk_handoff_timeout_ms,
+        pipePath: cfg.aerodesk_pipe_path,
+        sessionId: Number.isInteger(cfg.aerodesk_session_id) ? cfg.aerodesk_session_id : null,
+        eventEnabled: cfg.aerodesk_event_enabled !== false,
+        eventNames: Array.isArray(cfg.aerodesk_event_names) ? cfg.aerodesk_event_names : undefined,
+      });
+
     this.#onProcessExitBound = () => {
       this.#stopAllTunnels();
       this.#stopPrivacyCurtainSync();
+      this.#aerodeskHandoff?.disposeEventHolderSync?.();
     };
     process.once("exit", this.#onProcessExitBound);
+  }
+
+  get aerodeskHandoff() {
+    return this.#aerodeskHandoff;
+  }
+
+  warmupAeroDeskHandoff() {
+    if (this.#closed) return;
+    this.#aerodeskHandoff?.warmupSessionId?.();
   }
 
   get deviceId() {
@@ -311,6 +341,7 @@ export class CatLinkRemoteControl {
     this.#closeController = new AbortController();
     this.#warmupCancelled = false;
     this.#hostAdapter?.resetForStart?.();
+    this.#aerodeskHandoff?.resetForStart?.();
   }
 
   #signSessionTicket(payloadObj) {
@@ -473,6 +504,32 @@ export class CatLinkRemoteControl {
     void this.#peerSync.broadcastLocalPresence({ forceRefresh: false, requestReply: false }).catch(() => {});
   }
 
+  async #acquireAeroDeskRemoteHold({ reason = "catlink_remote_session" } = {}) {
+    if (this.#closed || !this.#aerodeskHandoff?.enabled) return null;
+    try {
+      return await this.#aerodeskHandoff.hold({ reason });
+    } catch {
+      return null;
+    }
+  }
+
+  async #maybeReleaseAeroDeskHoldUnderLifecycle({ reason = "catlink_remote_idle" } = {}) {
+    if (this.#closed || !this.#aerodeskHandoff?.enabled || !this.#aerodeskHandoff.isHeld) return false;
+    if (this.#sessions.size > 0 || this.#sessionPreparingCount > 0) return false;
+    if (await this.#hasActiveApolloStreamSafe()) return false;
+    // Re-check synchronously after async stream check in case a new prepare entered
+    if (this.#closed || this.#sessions.size > 0 || this.#sessionPreparingCount > 0) return false;
+    await this.#aerodeskHandoff.release({ reason }).catch(() => {});
+    return true;
+  }
+
+  #scheduleAeroDeskReleaseCheck({ reason = "catlink_remote_idle" } = {}) {
+    if (this.#closed || !this.#aerodeskHandoff?.enabled || !this.#aerodeskHandoff.isHeld) return;
+    void this.#runLifecycleSerialized(async () => {
+      await this.#maybeReleaseAeroDeskHoldUnderLifecycle({ reason });
+    });
+  }
+
   #scheduleIdleShutdown(delaySec, { force = false } = {}) {
     this.#cancelIdleShutdown();
     if (this.#closed || this.#sessions.size > 0 || this.#preparingCount > 0) return;
@@ -490,6 +547,7 @@ export class CatLinkRemoteControl {
         const stopRes = await this.#hostAdapter.stopApollo().catch(() => null);
         if (this.#closed) return;
         await this.#ensurePhysicalDisplayLit({ allowDuringActiveSession: false, wasVirtualOrDirty });
+        await this.#maybeReleaseAeroDeskHoldUnderLifecycle({ reason: "idle_reclaimed" });
         const apolloRunningAfter = stopRes?.stopped
           ? false
           : Boolean((await this.#hostAdapter.getApolloStatus().catch(() => ({ running: false }))).running);
@@ -803,6 +861,9 @@ export class CatLinkRemoteControl {
       this.#stopClipboardMonitorIfIdle();
       if (this.#preparingCount === 0 && (this.#privacyActive || this.#privacyMode !== "none" || this.#privacyCurtainHandle || this.#apolloDdOptionDirty)) {
         void this.#deactivatePrivacyOnIdle("session_pruned").catch(() => {});
+      }
+      if (this.#sessionPreparingCount === 0 && this.#aerodeskHandoff?.isHeld) {
+        this.#scheduleAeroDeskReleaseCheck({ reason: "session_pruned" });
       }
       this.#scheduleIdleShutdown(this.#defaultIdleShutdownSec);
     }
@@ -1445,6 +1506,7 @@ export class CatLinkRemoteControl {
         .slice(0, 64) || "CatLink-Mobile";
 
     this.#preparingCount += 1;
+    this.#sessionPreparingCount += 1;
     let launchedByThisCall = false;
     let sessionCreated = false;
     let apolloFailedToReady = false;
@@ -1591,6 +1653,13 @@ export class CatLinkRemoteControl {
       this.#sessions.set(sessionId, sessionObj);
       sessionCreated = true;
 
+      // Notify local desktop automation (AeroDesk) to yield immediately before privacy switch / 200 reply.
+      // Strictly non-blocking & failure-tolerant: timeouts or offline AeroDesk NEVER block remote control.
+      await this.#acquireAeroDeskRemoteHold({ reason: `catlink_remote_session:${sessionId}` });
+      if (this.#closed) {
+        return { status: 503, body: { ok: false, error_code: "GATEWAY_CLOSED", error_message: "Remote control is shutting down" } };
+      }
+
       // Seed host clipboard baseline asynchronously so PowerShell cold-start (~1.2s) never blocks /prepare
       void this.#seedClipboardBaselineAsync(nowMs);
 
@@ -1693,6 +1762,10 @@ export class CatLinkRemoteControl {
       return { status: 200, body: { ok: true, data: responseData } };
     } finally {
       this.#preparingCount = Math.max(0, this.#preparingCount - 1);
+      this.#sessionPreparingCount = Math.max(0, this.#sessionPreparingCount - 1);
+      if (this.#sessions.size === 0 && this.#sessionPreparingCount === 0 && !this.#closed && this.#aerodeskHandoff?.isHeld) {
+        this.#scheduleAeroDeskReleaseCheck({ reason: "prepare_aborted" });
+      }
       if (!sessionCreated && this.#sessions.size === 0 && this.#preparingCount === 0 && !this.#closed) {
         if (this.#apolloDdOptionDirty && this.#privacyMode !== "virtual_exclusive") {
           void this.#runLifecycleSerialized(async () => {
@@ -1962,6 +2035,7 @@ export class CatLinkRemoteControl {
 
     let apolloStopAction = "kept_running";
     let apolloRunningAfter = null;
+    let releaseCheckedInStop = false;
     if (this.#sessions.size === 0 && (immediate || idleShutdownSec === 0)) {
       // Explicitly cancel any armed/in-flight warmup so auto-warmup never revives Apollo after manual stop
       this.#warmupToken += 1;
@@ -1979,8 +2053,10 @@ export class CatLinkRemoteControl {
           await this.#deactivatePrivacyAndRecoverDisplays({ reason: "session_stopped" });
           const r = await this.#hostAdapter.stopApollo();
           await this.#ensurePhysicalDisplayLit({ allowDuringActiveSession: false, wasVirtualOrDirty });
+          await this.#maybeReleaseAeroDeskHoldUnderLifecycle({ reason: "session_stopped" });
           return r;
         });
+        releaseCheckedInStop = !stopRes?.skipped;
         if (stopRes?.skipped) {
           apolloStopAction = "kept_running";
         } else {
@@ -1990,9 +2066,18 @@ export class CatLinkRemoteControl {
       } else {
         // Immediately lift privacy curtain / recover display when last session ends (never hold screen black for 45s~30m!)
         await this.#deactivatePrivacyOnIdle("session_stopped");
+        await this.#runLifecycleSerialized(async () => {
+          await this.#maybeReleaseAeroDeskHoldUnderLifecycle({ reason: "session_stopped" });
+        });
+        releaseCheckedInStop = true;
         this.#scheduleIdleShutdown(idleShutdownSec);
         apolloStopAction = `scheduled_in_${idleShutdownSec}s`;
       }
+    }
+    if (!releaseCheckedInStop && this.#sessions.size === 0 && this.#sessionPreparingCount === 0 && this.#aerodeskHandoff?.isHeld) {
+      await this.#runLifecycleSerialized(async () => {
+        await this.#maybeReleaseAeroDeskHoldUnderLifecycle({ reason: "session_stopped" });
+      });
     }
 
     if (apolloRunningAfter === null) {
@@ -3709,6 +3794,7 @@ export class CatLinkRemoteControl {
     this.#stopAllTunnels();
     this.#stopPrivacyTopologyMonitor();
     this.#stopPrivacyCurtainSync();
+    this.#aerodeskHandoff?.closeSync?.({ reason: "catlink_bridge_closed" });
     if (this.#privacyMode === "virtual_exclusive" || this.#apolloDdOptionDirty) {
       if (typeof this.#hostAdapter?.setApolloDisplayDeviceOptionSync === "function") {
         try { this.#hostAdapter.setApolloDisplayDeviceOptionSync("disabled"); } catch {}

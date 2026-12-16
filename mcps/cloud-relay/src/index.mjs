@@ -17,6 +17,17 @@ export { CatLinkRemoteExec } from "./gateway/remote-exec.mjs";
 export { CatLinkRemoteSsh } from "./gateway/remote-ssh.mjs";
 export { CatLinkRemoteTerminal, spawnConPtySession } from "./gateway/remote-terminal.mjs";
 export { CatLinkRemoteAdb } from "./gateway/remote-adb.mjs";
+export {
+  AERODESK_PIPE_PREFIX,
+  AeroDeskHandoffCoordinator,
+  CATLINK_REMOTE_GLOBAL_EVENT_NAME,
+  CATLINK_REMOTE_LOCAL_EVENT_NAME,
+  buildAeroDeskControlFrame,
+  formatAeroDeskPipePath,
+  resolveWindowsSessionId,
+  sendAeroDeskControl,
+  startWin32NamedEventHolder,
+} from "./gateway/aerodesk-handoff.mjs";
 export * from "./social/identity-crypto.mjs";
 export { SocialStore } from "./social/social-store.mjs";
 export { SocialService } from "./social/social-service.mjs";
