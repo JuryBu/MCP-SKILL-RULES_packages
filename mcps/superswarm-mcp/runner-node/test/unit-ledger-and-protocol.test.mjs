@@ -30,11 +30,18 @@ import {
   classifyPromoModalDialog,
   classifySuperswarmConfirmationCard,
   DomVerificationError,
+  GeminiDriver,
   isSpecificChatUrl,
   isTaskOnboardingDialog,
   partitionUploadFilesByType,
   verifySelectedModeAndModel,
 } from '../src/browser/gemini-driver.mjs';
+import {
+  assertQuotaObservationContract,
+  parseGeminiUsagePageText,
+  parseResetTimeToEpochMs,
+  sanitizeQuotaObservation,
+} from '../src/browser/quota-parser.mjs';
 import { LocalBridgeServer } from '../src/control/local-bridge.mjs';
 import { RunnerEngine, extractGatewayErrorCode, isSessionRenewRequired } from '../src/engine/runner-engine.mjs';
 import { MemoryGuard } from '../src/system/memory-guard.mjs';
@@ -1327,6 +1334,289 @@ test('高并发自动早关页（early_close_after_claim）：单槽多云端在
       }
     } finally {
       fs.rmSync(tmpPage31, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Gemini 官方用量页纯数值解析、跨日跨年时区换算、6 键隐私必红与零额外唤醒顺风车采样', async () => {
+  const nowDec16 = new Date(2026, 11, 16, 14, 59, 0, 0).getTime();
+
+  // 1. 中文真实页面文本（每周限额：重置时间在前、已使用在后）
+  const zhSample = [
+    '用量限额',
+    'ULTRA',
+    '方案的用量限额决定你在一段时间内可享受的 Gemini 用量。',
+    '刚刚更新',
+    '当前用量',
+    'info',
+    '已使用 0%',
+    '重置时间：19:46',
+    '每周限额',
+    '重置时间：12月23日9:46',
+    '已使用 1%',
+  ].join('\n');
+  const parsedZh = parseGeminiUsagePageText(zhSample, { nowMs: nowDec16, tierHints: ['ULTRA'] });
+  assert.deepEqual(parsedZh, {
+    plan_tier: 'ultra',
+    current_used_pct: 0,
+    current_reset_at_ms: new Date(2026, 11, 16, 19, 46, 0, 0).getTime(),
+    weekly_used_pct: 1,
+    weekly_reset_at_ms: new Date(2026, 11, 23, 9, 46, 0, 0).getTime(),
+    observed_at: nowDec16,
+  });
+
+  // 2. 英文真实页面文本（12 小时制 AM/PM 与月日格式）
+  const enSample = [
+    'Usage limits',
+    'PRO',
+    'Updated just now',
+    'Current usage',
+    'info',
+    '12% used',
+    'Resets at 7:46 PM',
+    'Weekly limit',
+    'Resets Dec 23 at 9:46 AM',
+    '35% used',
+  ].join('\n');
+  const parsedEn = parseGeminiUsagePageText(enSample, { nowMs: nowDec16 });
+  assert.deepEqual(parsedEn, {
+    plan_tier: 'pro',
+    current_used_pct: 12,
+    current_reset_at_ms: new Date(2026, 11, 16, 19, 46, 0, 0).getTime(),
+    weekly_used_pct: 35,
+    weekly_reset_at_ms: new Date(2026, 11, 23, 9, 46, 0, 0).getTime(),
+    observed_at: nowDec16,
+  });
+
+  // 3. 跨日边界（23:50 读到 04:46 -> 自动滚到次日）与跨年边界（12月29日读到 1月5日9:46 / Jan 5 at 9:46 AM -> 2027年）
+  const lateNight = new Date(2026, 11, 16, 23, 50, 0, 0).getTime();
+  assert.equal(
+    parseResetTimeToEpochMs('重置时间：04:46', lateNight),
+    new Date(2026, 11, 17, 4, 46, 0, 0).getTime(),
+  );
+  assert.equal(
+    parseResetTimeToEpochMs('Resets at 12:05 AM', lateNight),
+    new Date(2026, 11, 17, 0, 5, 0, 0).getTime(),
+  );
+  const yearEnd = new Date(2026, 11, 29, 14, 0, 0, 0).getTime();
+  assert.equal(
+    parseResetTimeToEpochMs('重置时间：1月5日9:46', yearEnd),
+    new Date(2027, 0, 5, 9, 46, 0, 0).getTime(),
+  );
+  assert.equal(
+    parseResetTimeToEpochMs('Resets Jan 5 at 9:46 AM', yearEnd),
+    new Date(2027, 0, 5, 9, 46, 0, 0).getTime(),
+  );
+  assert.equal(parseGeminiUsagePageText('正在加载骨架屏...', { nowMs: nowDec16 }), null);
+
+  // 4. 严格 6 键纯数值出站隐私必红反例（对齐 core 端校验）
+  assert.doesNotThrow(() => assertOutboundPrivacy({ slots: [{ slot_id: 'gemini-1', quota_observation: parsedZh }] }));
+  assert.throws(
+    () => assertOutboundPrivacy({ slots: [{ slot_id: 'gemini-1', quota_observation: { ...parsedZh, raw_text: '重置时间：19:46' } }] }),
+    /未授权字段/,
+  );
+  assert.throws(
+    () => assertOutboundPrivacy({ slots: [{ slot_id: 'gemini-1', quota_observation: { ...parsedZh, plan_tier: 'enterprise' } }] }),
+    /plan_tier/,
+  );
+  assert.throws(
+    () => assertOutboundPrivacy({ slots: [{ slot_id: 'gemini-1', quota_observation: { ...parsedZh, current_used_pct: 1.5 } }] }),
+    /0\.\.100 整数/,
+  );
+  assert.throws(
+    () => assertQuotaObservationContract({ ...parsedZh, weekly_used_pct: 101 }),
+    /0\.\.100 整数/,
+  );
+
+  // 5. 账本持久化、单调 observed_at 防倒退、绝不脑补归零 & 顺风车零额外唤醒验证
+  const tmpRoot = makeTempDir('quota-probe');
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      allowCustomPorts: true,
+      quotaProbeIntervalSec: 900,
+      idleBrowserCloseSec: 300,
+      slots: [
+        { slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true },
+        { slot_id: 'gemini-2', cdp_port: 19231, keep_warm: false },
+      ],
+    });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    ledger.load();
+    const saved1 = ledger.setSlotQuota('gemini-1', { ...parsedZh, extra_should_strip: '自由文本' });
+    assert.deepEqual(Object.keys(saved1).sort(), [
+      'current_reset_at_ms',
+      'current_used_pct',
+      'observed_at',
+      'plan_tier',
+      'weekly_reset_at_ms',
+      'weekly_used_pct',
+    ]);
+
+    // 迟到旧时间戳绝不覆盖较新观测，且重启重读后即使过了重置点也原样保留上次采样值（绝不脑补 0%）
+    const olderObs = { ...parsedZh, current_used_pct: 99, observed_at: nowDec16 - 1000 };
+    const afterOlder = ledger.setSlotQuota('gemini-1', olderObs);
+    assert.equal(afterOlder.current_used_pct, 0);
+    assert.equal(afterOlder.observed_at, nowDec16);
+
+    const ledgerReload = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    ledgerReload.load();
+    assert.deepEqual(ledgerReload.getSlotQuota('gemini-1'), parsedZh);
+
+    // 零额外唤醒硬红线验证：休眠槽（browserRunning=false）调用 GeminiDriver.probeSlotUsage(allowLaunch=false) 绝不拉起 Chrome
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const jobLauncher = new JobLauncher({ coreExePath: null, eventLogger });
+    const pool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    let ensureCalled = 0;
+    pool.ensureSlotBrowser = async () => {
+      ensureCalled += 1;
+      throw new Error('严禁自动顺风车唤醒休眠 Chrome');
+    };
+    const driver = new GeminiDriver({ config: cfg, chromePool: pool, eventLogger });
+    const asleepRes = await driver.probeSlotUsage({ slotId: 'gemini-2', allowLaunch: false });
+    assert.equal(asleepRes.probed, false);
+    assert.equal(asleepRes.reason, 'browser_not_running');
+    assert.equal(ensureCalled, 0, '自动顺风车绝不可调用 ensureSlotBrowser 唤醒休眠 Chrome');
+
+    // 验证 GeminiDriver.probeSlotUsage 在默认 nowMs=null 下走真实适配器解析路径（防止 Number(null)===0 回归）
+    pool.getExistingSlotCdp = async () => ({ slotId: 'gemini-1', cdpPort: 19230, wsEndpoint: 'ws://mock', reused: true });
+    let closedUsageTab = false;
+    const driverWithAdapter = new GeminiDriver({
+      config: cfg,
+      chromePool: pool,
+      eventLogger,
+      pageAdapter: {
+        openPage: async ({ skipComposerWait }) => {
+          assert.equal(skipComposerWait, true, '用量页采样应跳过聊天编辑器等待提速');
+          return { page: { url: () => 'https://gemini.google.com/usage?hl=zh' }, browser: null };
+        },
+        readUsagePage: async () => ({
+          url: 'https://gemini.google.com/usage?hl=zh',
+          title: '用量',
+          usageText: zhSample,
+          tierHints: ['ULTRA'],
+        }),
+        closePage: async () => {
+          closedUsageTab = true;
+        },
+      },
+    });
+    const defaultNowRes = await driverWithAdapter.probeSlotUsage({ slotId: 'gemini-1', allowLaunch: false });
+    assert.equal(defaultNowRes.probed, true);
+    assert.equal(defaultNowRes.quotaObservation.plan_tier, 'ultra');
+    assert.equal(defaultNowRes.quotaObservation.weekly_used_pct, 1);
+    assert.equal(defaultNowRes.quotaObservation.observed_at > 1700000000000, true);
+    assert.equal(closedUsageTab, true, '采样完必须秒关用量标签页');
+
+    // RunnerEngine 顺风车采样（活槽采样落盘上报、休眠槽跳过、冷却期内不重复采、临闲置关闭前顺风车 + 本地桥 POST /slots/:id/probe-usage）
+    const heartbeatPayloads = [];
+    const probeCalls = [];
+    const memoryGuard = new MemoryGuard({
+      minAvailRamMb: 100,
+      sampleFn: () => ({ totalRamMb: 24120, availRamMb: 8500, memLoadPct: 65, source: 'mock' }),
+    });
+    const fakeDriver = {
+      setChatUrlObserver: () => {},
+      hasActivePage: () => false,
+      getActivePageCount: () => 0,
+      releasePage: async () => true,
+      closeAllPages: async () => {},
+      probeSlotUsage: async ({ slotId, allowLaunch }) => {
+        probeCalls.push({ slotId, allowLaunch });
+        return {
+          probed: true,
+          reason: 'ok',
+          quotaObservation: sanitizeQuotaObservation({
+            plan_tier: 'ultra',
+            current_used_pct: slotId === 'gemini-1' ? 2 : 3,
+            current_reset_at_ms: nowDec16 + 3600000,
+            weekly_used_pct: 5,
+            weekly_reset_at_ms: nowDec16 + 7 * 86400000,
+            observed_at: Date.now(),
+          }),
+        };
+      },
+    };
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway: {
+        register: async () => ({ session_gen: 1, heartbeat_interval_sec: 60, offline_threshold_sec: 20, early_close_verified: true }),
+        reconcileQuery: async () => ({ directives: [] }),
+        heartbeat: async (p) => {
+          heartbeatPayloads.push(p);
+          return {};
+        },
+        destroy: () => {},
+      },
+      ledger: ledgerReload,
+      memoryGuard,
+      jobLauncher,
+      chromePool: pool,
+      driver: fakeDriver,
+      eventLogger,
+    });
+    engine.running = true;
+    engine.sessionGen = 1;
+
+    // 休眠态 gemini-2 绝不触发顺风车
+    const skipAsleep = await engine.maybePiggybackQuotaProbe('gemini-2', { reason: 'test_asleep' });
+    assert.equal(skipAsleep.probed, false);
+    assert.equal(probeCalls.length, 0);
+
+    // 模拟 gemini-2 处于活着且临闲置回收态：reapIdleBrowsers 应在关闭前顺风车采完 1 次并照常杀掉回收
+    let killedG2 = false;
+    const g2Slot = pool.getSlot('gemini-2');
+    g2Slot.ownedProcess = true;
+    g2Slot.browserRunning = true;
+    g2Slot.lastActiveAt = Date.now() - 310000;
+    g2Slot.handle = {
+      isAlive: () => !killedG2,
+      killTree: async () => {
+        killedG2 = true;
+      },
+    };
+    await engine.runHeartbeatOnce();
+    assert.equal(killedG2, true, '临回收顺风车采完后仍应照常回收关闭非保活 Chrome');
+    assert.equal(probeCalls.some((c) => c.slotId === 'gemini-2' && c.allowLaunch === false), true);
+    const savedG2 = ledgerReload.getSlotQuota('gemini-2');
+    assert.equal(savedG2.current_used_pct, 3);
+    assert.equal(savedG2.plan_tier, 'ultra');
+
+    // 冷却期内（<900s）绝不重复顺风车采样
+    g2Slot.browserRunning = true;
+    const skipCooldown = await engine.maybePiggybackQuotaProbe('gemini-2', { reason: 'test_cooldown' });
+    assert.equal(skipCooldown.probed, false);
+    assert.equal(skipCooldown.skipped, 'not_due');
+
+    // 本地桥 POST /slots/gemini-1/probe-usage 按需采样端到端验证 + 心跳 slots[] 带出纯数值 quota_observation
+    const bridge = new LocalBridgeServer({
+      host: '127.0.0.1',
+      port: 0,
+      allowCustomPorts: true,
+      getStatus: () => engine.getLocalStatusSnapshot(),
+      getSlots: () => pool.getDetailedLocalStatus(),
+      onProbeUsage: (slotId, opts) => engine.probeUsageOnDemand(slotId, opts),
+      eventLogger,
+    });
+    const addr = await bridge.start();
+    try {
+      const resp = await fetch(`http://${addr.host}:${addr.port}/slots/gemini-1/probe-usage`, { method: 'POST' });
+      assert.equal(resp.status, 200);
+      const body = await resp.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.updated_any, true);
+      assert.equal(body.results[0].probed, true);
+      assert.equal(body.results[0].quota_observation.current_used_pct, 2);
+
+      const latestHb = heartbeatPayloads[heartbeatPayloads.length - 1];
+      const g1Snap = latestHb.slots.find((s) => s.slot_id === 'gemini-1');
+      assert.equal(g1Snap.quota_observation.plan_tier, 'ultra');
+      assert.equal(g1Snap.quota_observation.current_used_pct, 2);
+      assert.doesNotThrow(() => assertOutboundPrivacy(latestHb));
+    } finally {
+      await bridge.stop();
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

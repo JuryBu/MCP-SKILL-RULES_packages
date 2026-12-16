@@ -540,9 +540,62 @@ export class ChromePool {
   }
 
   /**
-   * 回收闲置超时且非保活的托管 Chrome 进程，绝不误杀正在启动、人工补登或只读复查的窗口。
+   * 仅探查指定槽位当前是否已有存活的 Chrome CDP 实例，严禁拉起休眠浏览器（供顺风车采样零唤醒守卫使用）。
    */
-  async reapIdleBrowsers(nowMs = Date.now()) {
+  async getExistingSlotCdp(slotId) {
+    const slot = this._requireSlot(slotId);
+    if (this._launching.has(slotId)) {
+      return null;
+    }
+    const aliveOwned = Boolean(
+      slot.ownedProcess && slot.handle && typeof slot.handle.isAlive === 'function' && slot.handle.isAlive(),
+    );
+    if (!aliveOwned && !slot.browserRunning) {
+      return null;
+    }
+    const existing = await this.probeCdpVersion(slot.cdpPort, 1200);
+    if (!existing || typeof existing.webSocketDebuggerUrl !== 'string' || !existing.webSocketDebuggerUrl.trim()) {
+      if (slot.ownedProcess && !aliveOwned) {
+        slot.browserRunning = false;
+      }
+      return null;
+    }
+    slot.browserRunning = true;
+    return {
+      slotId: slot.slotId,
+      cdpPort: slot.cdpPort,
+      wsEndpoint: existing.webSocketDebuggerUrl.trim(),
+      reused: true,
+    };
+  }
+
+  /**
+   * 关闭指定槽位由本进程托管启动的 Chrome 实例（用于按需手动采样临时拉起后的零残留回收）。
+   */
+  async closeSlotBrowser(slotId) {
+    const slot = this._requireSlot(slotId);
+    if (!slot.ownedProcess || !slot.handle) {
+      return false;
+    }
+    const handle = slot.handle;
+    slot.handle = null;
+    slot.ownedProcess = false;
+    slot.browserRunning = false;
+    try {
+      if (typeof handle.killTree === 'function') {
+        await handle.killTree();
+      }
+    } catch {
+      // 忽略已退出进程异常
+    }
+    return true;
+  }
+
+  /**
+   * 回收闲置超时且非保活的托管 Chrome 进程，绝不误杀正在启动、人工补登或只读复查的窗口。
+   * 支持可选 beforeReapSlot(slotId) 回调：在即将关闭活着的 Chrome 前顺风车采一次用量，采完即回收不延缓退出。
+   */
+  async reapIdleBrowsers(nowMs = Date.now(), { beforeReapSlot = null } = {}) {
     this._refreshCooldowns(nowMs);
     const idleSec = Number(this.config.idleBrowserCloseSec ?? DEFAULTS.IDLE_BROWSER_CLOSE_SEC);
     const thresholdMs = Math.max(0, idleSec * 1000);
@@ -563,6 +616,14 @@ export class ChromePool {
       const idleDuration = nowMs - slot.lastActiveAt;
       if (idleDuration < thresholdMs) {
         continue;
+      }
+
+      if (typeof beforeReapSlot === 'function') {
+        await beforeReapSlot(slot.slotId).catch(() => {});
+        // 若回调期间该槽接了新单或被占，放弃本次回收
+        if (slot.activeTaskId || slot.manualLoginActive || slot.readonlyRefCount > 0) {
+          continue;
+        }
       }
 
       const handle = slot.handle;

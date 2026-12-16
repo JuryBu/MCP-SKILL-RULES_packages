@@ -6,6 +6,7 @@
 
 import path from 'node:path';
 import { PROTOCOL_VERSION } from '../constants.mjs';
+import { assertQuotaObservationContract } from '../browser/quota-parser.mjs';
 import { LogicalIngressHttpClient } from './ipv4-client.mjs';
 
 const FORBIDDEN_OUTBOUND_KEYS = new Set([
@@ -34,6 +35,9 @@ export function assertOutboundPrivacy(payload, currentPath = '$') {
   for (const [key, val] of Object.entries(payload)) {
     if (FORBIDDEN_OUTBOUND_KEYS.has(key)) {
       throw new Error(`隐私不离机拦截：禁止将敏感字段 ${currentPath}.${key} 发送至远程网关`);
+    }
+    if (key === 'quota_observation' && val !== null && val !== undefined) {
+      assertQuotaObservationContract(val, `${currentPath}.${key}`);
     }
     if (typeof val === 'string') {
       if (/https?:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]{6,}/i.test(val)) {

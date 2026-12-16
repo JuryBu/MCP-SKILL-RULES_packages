@@ -4,8 +4,9 @@
  * 支持：
  * - run             启动常驻执行器与本机回环管理桥（127.0.0.1:19890..19899）
  * - login-slot <id> 独立拉起指定槽位系统 Chrome（固定 CDP 端口）供一次性人工登录留盘
- * - status          查询当前运行的本地管理桥状态
- * - probe-memory    采样并对比实时物理可用内存（含 Windows GlobalMemoryStatusEx 交叉校验）
+ * - status            查询当前运行的本地管理桥状态
+ * - probe-usage [id]  按需采样指定槽位或全部槽位 Gemini 官方用量余量并同步上报
+ * - probe-memory      采样并对比实时物理可用内存（含 Windows GlobalMemoryStatusEx 交叉校验）
  * - self-check      执行配置、端口避让、浏览器路径、内存红线与 Job Object 模式只读自检
  */
 
@@ -118,6 +119,61 @@ async function cmdStatus(config) {
   console.log(text);
 }
 
+async function cmdProbeUsage(config, slotId, flags = {}) {
+  const allowLaunch = flags['no-launch'] ? false : true;
+  const suffix = allowLaunch ? '?allowLaunch=true' : '?allowLaunch=false';
+  const route = slotId
+    ? `/slots/${encodeURIComponent(slotId)}/probe-usage${suffix}`
+    : `/probe-usage${suffix}`;
+  const url = `http://${config.localBridgeHost}:${config.localBridgePort}${route}`;
+
+  try {
+    const resp = await fetch(url, { method: 'POST' });
+    const text = await resp.text();
+    if (!resp.ok) {
+      console.error(`触发本地桥用量采样失败：HTTP ${resp.status} ${text}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(text);
+    return;
+  } catch {
+    // 常驻本地桥未运行时，允许 CLI 独立按需采样一次并落盘（采完立刻关闭临时 Chrome 零残留）
+  }
+
+  const eventLogger = new EventLogger({ filePath: config.paths.eventLogPath });
+  const ledger = new RunnerLedger({ ledgerPath: config.paths.ledgerPath });
+  ledger.load();
+  const jobLauncher = new JobLauncher({ coreExePath: config.coreExePath, eventLogger });
+  const chromePool = new ChromePool({ config, jobLauncher, eventLogger });
+  const driver = new GeminiDriver({ config, chromePool, eventLogger });
+
+  const targetIds = slotId ? [slotId] : config.slots.map((s) => s.slotId);
+  const results = [];
+  try {
+    for (const sid of targetIds) {
+      const res = await driver.probeSlotUsage({
+        slotId: sid,
+        allowLaunch,
+        closeAfterIfLaunched: true,
+      });
+      if (res.probed && res.quotaObservation) {
+        ledger.setSlotQuota(sid, res.quotaObservation);
+      }
+      results.push({
+        slot_id: sid,
+        probed: Boolean(res.probed),
+        reason: res.reason || 'ok',
+        quota_observation: res.quotaObservation || ledger.getSlotQuota(sid),
+      });
+    }
+    console.log(JSON.stringify({ ok: true, via: 'cli_standalone', results }, null, 2));
+  } finally {
+    await chromePool.shutdownAll().catch(() => {});
+    await jobLauncher.killAll().catch(() => {});
+  }
+}
+
 async function cmdLoginSlot(config, slotId) {
   if (!slotId) {
     throw new Error('请指定槽位标识，例如：node ./src/cli.mjs login-slot gemini-1');
@@ -186,6 +242,7 @@ async function cmdRun(config) {
     onLoginSlot: (slotId) => chromePool.openForManualLogin(slotId),
     onResumeSlot: (slotId) => chromePool.resumeSlot(slotId),
     onTriggerDrain: () => engine.triggerDrain('local_bridge_request'),
+    onProbeUsage: (slotId, opts) => engine.probeUsageOnDemand(slotId, opts),
     eventLogger,
   });
 
@@ -220,12 +277,14 @@ async function main() {
     await cmdSelfCheck(config);
   } else if (command === 'status') {
     await cmdStatus(config);
+  } else if (command === 'probe-usage') {
+    await cmdProbeUsage(config, positional[0], flags);
   } else if (command === 'login-slot') {
     await cmdLoginSlot(config, positional[0]);
   } else if (command === 'run') {
     await cmdRun(config);
   } else {
-    console.error(`未知子命令：${command}（支持：run | login-slot <slot_id> | status | probe-memory | self-check）`);
+    console.error(`未知子命令：${command}（支持：run | login-slot <slot_id> | probe-usage [slot_id] | status | probe-memory | self-check）`);
     process.exitCode = 1;
   }
 }

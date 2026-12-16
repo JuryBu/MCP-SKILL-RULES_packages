@@ -88,6 +88,7 @@ export const DEFAULTS = Object.freeze({
   MAX_BROWSER_PAGES: 2, // 首发保守活跃浏览器页数（2..3）
   KEEP_WARM_SLOTS: 1, // 高频保活槽位数，余槽按需拉起与闲置回收
   IDLE_BROWSER_CLOSE_SEC: 300, // 闲置非保活浏览器自动关闭秒数
+  QUOTA_PROBE_INTERVAL_SEC: 900, // 顺风车用量采样最小间隔秒数（默认 15 分钟，0 表示关闭自动采样）
   HEARTBEAT_INTERVAL_SEC: 15,
   OFFLINE_THRESHOLD_SEC: 60,
   PULL_LEASE_TIMEOUT_MS: 25000, // 长轮询上限 <= 25s
@@ -99,6 +100,7 @@ export const DEFAULTS = Object.freeze({
   LOCAL_BRIDGE_HOST: '127.0.0.1',
   LOCAL_BRIDGE_PORT: 19890,
   GEMINI_BASE_URL: 'https://gemini.google.com/app',
+  GEMINI_USAGE_URL: 'https://gemini.google.com/usage?hl=zh',
   ATTACHMENT_MAX_BYTES: 64 * 1024 * 1024, // 单文件硬上限 64 MiB
 });
 

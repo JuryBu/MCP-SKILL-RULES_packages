@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { PROGRESS_PHASES } from '../constants.mjs';
+import { sanitizeQuotaObservation } from '../browser/quota-parser.mjs';
 
 const LEDGER_SCHEMA_VERSION = 2;
 const RENAME_MAX_RETRIES = 5;
@@ -90,6 +91,7 @@ function createEmptyLedger() {
     schema_version: LEDGER_SCHEMA_VERSION,
     updated_at: nowIso(),
     entries: {},
+    slot_quotas: {},
   };
 }
 
@@ -184,10 +186,24 @@ export class RunnerLedger {
       };
     }
 
+    const rawQuotas = parsed.slot_quotas && typeof parsed.slot_quotas === 'object' && !Array.isArray(parsed.slot_quotas)
+      ? parsed.slot_quotas
+      : {};
+    const normalizedQuotas = {};
+    for (const [slotId, rawQuota] of Object.entries(rawQuotas)) {
+      const sid = String(slotId ?? '').trim();
+      if (!sid) continue;
+      const clean = sanitizeQuotaObservation(rawQuota);
+      if (clean) {
+        normalizedQuotas[sid] = clean;
+      }
+    }
+
     this.data = {
       schema_version: LEDGER_SCHEMA_VERSION,
       updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : nowIso(),
       entries: normalizedEntries,
+      slot_quotas: normalizedQuotas,
     };
 
     return structuredClone(this.data);
@@ -241,6 +257,50 @@ export class RunnerLedger {
     const tid = normalizeTaskId(taskId);
     const entry = this.data.entries[tid];
     return entry ? structuredClone(entry) : null;
+  }
+
+  /**
+   * 读取指定槽位持久化的纯数值用量观测快照（严格脱敏 6 字段，无则返回 null）。
+   */
+  getSlotQuota(slotId) {
+    const sid = String(slotId ?? '').trim();
+    if (!sid) return null;
+    const item = this.data.slot_quotas?.[sid];
+    return item ? structuredClone(item) : null;
+  }
+
+  /**
+   * 原子持久化指定槽位的纯数值用量观测快照（经白名单净化，绝不落盘自由文本）。
+   */
+  setSlotQuota(slotId, observation) {
+    const sid = String(slotId ?? '').trim();
+    if (!sid) {
+      throw new Error('slotId 不能为空');
+    }
+    const clean = sanitizeQuotaObservation(observation);
+    if (!clean) {
+      throw new Error('quota_observation 非法，拒绝落盘');
+    }
+    if (!this.data.slot_quotas || typeof this.data.slot_quotas !== 'object') {
+      this.data.slot_quotas = {};
+    }
+    // 严格按 observed_at 单调更新（同时间戳幂等，迟到旧观测不覆盖较新观测，绝不脑补归零）
+    const existing = sanitizeQuotaObservation(this.data.slot_quotas[sid]);
+    if (existing && clean.observed_at < existing.observed_at) {
+      return structuredClone(existing);
+    }
+    this.data.slot_quotas[sid] = clean;
+    this.save();
+    return structuredClone(clean);
+  }
+
+  getAllSlotQuotas() {
+    const map = {};
+    for (const [sid, item] of Object.entries(this.data.slot_quotas || {})) {
+      const clean = sanitizeQuotaObservation(item);
+      if (clean) map[sid] = clean;
+    }
+    return map;
   }
 
   getChatUrl(taskId) {

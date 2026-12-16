@@ -51,6 +51,7 @@ export class LocalBridgeServer {
     onLoginSlot,
     onResumeSlot,
     onTriggerDrain,
+    onProbeUsage,
     allowCustomPorts = false,
     eventLogger = null,
   } = {}) {
@@ -81,6 +82,7 @@ export class LocalBridgeServer {
     this.onLoginSlot = onLoginSlot;
     this.onResumeSlot = onResumeSlot;
     this.onTriggerDrain = onTriggerDrain;
+    this.onProbeUsage = onProbeUsage;
     this.eventLogger = eventLogger;
 
     this.server = null;
@@ -102,9 +104,11 @@ export class LocalBridgeServer {
   async _handleRequest(req, res) {
     const method = String(req.method || 'GET').toUpperCase();
     let pathname = '/';
+    let searchParams = new URLSearchParams();
     try {
       const parsed = new URL(req.url || '/', `http://${this.host}`);
       pathname = parsed.pathname;
+      searchParams = parsed.searchParams;
     } catch {
       writeJsonResponse(res, 400, { ok: false, error: 'invalid_url' });
       return;
@@ -181,6 +185,46 @@ export class LocalBridgeServer {
         const payload = result && typeof result === 'object' && !Array.isArray(result)
           ? { ok: true, ...result }
           : { ok: true, slot_id: slotId };
+        writeJsonResponse(res, 200, payload);
+        return;
+      }
+
+      const probeSlotMatch = method === 'POST' ? pathname.match(/^\/slots\/([^/]+)\/probe-usage$/) : null;
+      if (probeSlotMatch) {
+        await drainRequestBody(req);
+        let slotId;
+        try {
+          slotId = decodeURIComponent(probeSlotMatch[1]);
+        } catch {
+          writeJsonResponse(res, 400, { ok: false, error: 'invalid_slot_id' });
+          return;
+        }
+        if (typeof this.onProbeUsage !== 'function') {
+          writeJsonResponse(res, 501, { ok: false, error: 'not_implemented' });
+          return;
+        }
+        const allowLaunch = searchParams.get('allowLaunch') !== 'false';
+        const result = await this.onProbeUsage(slotId, { allowLaunch });
+        this._emitEvent('local_bridge_probe_usage', { slot_id: slotId, allow_launch: allowLaunch });
+        const payload = result && typeof result === 'object' && !Array.isArray(result)
+          ? { ok: true, ...result }
+          : { ok: true, slot_id: slotId };
+        writeJsonResponse(res, 200, payload);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/probe-usage') {
+        await drainRequestBody(req);
+        if (typeof this.onProbeUsage !== 'function') {
+          writeJsonResponse(res, 501, { ok: false, error: 'not_implemented' });
+          return;
+        }
+        const allowLaunch = searchParams.get('allowLaunch') !== 'false';
+        const result = await this.onProbeUsage(null, { allowLaunch });
+        this._emitEvent('local_bridge_probe_usage', { slot_id: 'all', allow_launch: allowLaunch });
+        const payload = result && typeof result === 'object' && !Array.isArray(result)
+          ? { ok: true, ...result }
+          : { ok: true };
         writeJsonResponse(res, 200, payload);
         return;
       }

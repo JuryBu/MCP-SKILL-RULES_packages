@@ -454,12 +454,25 @@ export function loadConfig(overrides = {}) {
     maxBrowserPages,
     keepWarmSlots,
     idleBrowserCloseSec: Number(overrides.idleBrowserCloseSec ?? runnerSection.idle_browser_close_sec ?? DEFAULTS.IDLE_BROWSER_CLOSE_SEC),
+    quotaProbeIntervalSec: (() => {
+      const raw = Number(
+        overrides.quotaProbeIntervalSec ??
+          process.env.SUPERSWARM_QUOTA_PROBE_INTERVAL_SEC ??
+          runnerSection.quota_probe_interval_sec ??
+          DEFAULTS.QUOTA_PROBE_INTERVAL_SEC,
+      );
+      if (!Number.isFinite(raw) || raw < 0) {
+        throw new Error(`quotaProbeIntervalSec 配置非法：${raw}`);
+      }
+      return raw;
+    })(),
     heartbeatIntervalSec: Number(overrides.heartbeatIntervalSec ?? runnerSection.heartbeat_interval_sec ?? DEFAULTS.HEARTBEAT_INTERVAL_SEC),
     pullLeaseTimeoutMs: Number(overrides.pullLeaseTimeoutMs ?? runnerSection.pull_lease_timeout_ms ?? DEFAULTS.PULL_LEASE_TIMEOUT_MS),
     httpRequestTimeoutMs: Number(overrides.httpRequestTimeoutMs ?? runnerSection.http_request_timeout_ms ?? DEFAULTS.HTTP_REQUEST_TIMEOUT_MS),
     localBridgeHost: DEFAULTS.LOCAL_BRIDGE_HOST,
     localBridgePort,
     geminiBaseUrl: String(overrides.geminiBaseUrl ?? runnerSection.gemini_base_url ?? DEFAULTS.GEMINI_BASE_URL),
+    geminiUsageUrl: String(overrides.geminiUsageUrl ?? runnerSection.gemini_usage_url ?? DEFAULTS.GEMINI_USAGE_URL),
     paths,
   });
 }

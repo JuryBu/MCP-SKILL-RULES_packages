@@ -132,6 +132,10 @@ export class RunnerEngine {
     this.taskQueues = new Map();
     // 单槽正在执行前端打开发送的槽位集合（确保单槽同刻开页发送 <=1 页防抢焦，同时允许双槽并行发单）
     this.slotDispatchInFlight = new Set();
+    // 单槽正在执行官方用量页顺风车/按需采样的槽位集合（防采样 2~4s 内与派发抢页）
+    this.slotQuotaProbeInFlight = new Set();
+    // 槽位上次尝试用量采样的时间戳（用于失败短冷却，防紧循环反复开页）
+    this._lastQuotaProbeAttemptAt = new Map();
     // 追踪所有在途后台任务 Promise，供 stop() 排空
     this.inFlightWork = new Set();
 
@@ -173,7 +177,7 @@ export class RunnerEngine {
    * 同时核心的 occupied / Slot.hold 仍严格禁止向其派发新任务（new_chat）。
    */
   isSlotFollowUpReopenEligible(slotId) {
-    if (this.slotDispatchInFlight.has(slotId) || this.hasOpenPageOnSlot(slotId)) {
+    if (this.slotDispatchInFlight.has(slotId) || this.slotQuotaProbeInFlight.has(slotId) || this.hasOpenPageOnSlot(slotId)) {
       return false;
     }
     const slot = this.chromePool.getSlot(slotId);
@@ -189,12 +193,12 @@ export class RunnerEngine {
 
   /**
    * 判定槽位当前是否可纳入 pull_lease 的 available_slot_ids：
-   * - 严禁同槽并发开两页（slotDispatchInFlight 或仍有 page_open=true 时绝不拉新单）；
+   * - 严禁同槽并发开两页（slotDispatchInFlight / slotQuotaProbeInFlight 或仍有 page_open=true 时绝不拉新单）；
    * - 若该槽无前端开页锁且无暂停/冷却/补登（即使挂有多条已早关页的云端在途任务），可立刻接新单或 follow_up；
    * - 兼容保守模式下 busy + !page_open + has_chat_url 等待同任务 follow_up 的槽。
    */
   isSlotAvailableForPull(slotId) {
-    if (this.slotDispatchInFlight.has(slotId) || this.hasOpenPageOnSlot(slotId)) {
+    if (this.slotDispatchInFlight.has(slotId) || this.slotQuotaProbeInFlight.has(slotId) || this.hasOpenPageOnSlot(slotId)) {
       return false;
     }
     return this.chromePool.isSlotAvailable(slotId) || this.isSlotFollowUpReopenEligible(slotId);
@@ -202,18 +206,23 @@ export class RunnerEngine {
 
   /**
    * 生成上报给远程网关的槽位状态快照：
-   * - 只要槽位当前正在开页发送或存在任意 page_open=true 的任务，必报 busy 严守单槽同刻开页 <=1；
-   * - 对无前端开页锁（含已早关页多云端在途）或等待 follow_up 重开的槽位上报健康态 ready。
+   * - 只要槽位当前正在开页发送、正在用量采样或存在任意 page_open=true 的任务，必报 busy 严守单槽同刻开页 <=1；
+   * - 对无前端开页锁（含已早关页多云端在途）或等待 follow_up 重开的槽位上报健康态 ready；
+   * - 若本地账本持有该槽最近一次纯数值 quota_observation（严格 6 字段），作为可选字段随心跳上报（绝不脑补归零）。
    */
   getGatewaySlotSnapshots() {
     return this.chromePool.getSlotSnapshots().map((snap) => {
-      if (this.slotDispatchInFlight.has(snap.slot_id) || this.hasOpenPageOnSlot(snap.slot_id)) {
-        return { ...snap, state: SLOT_STATES.BUSY };
+      let next = snap;
+      if (this.slotDispatchInFlight.has(snap.slot_id) || this.slotQuotaProbeInFlight.has(snap.slot_id) || this.hasOpenPageOnSlot(snap.slot_id)) {
+        next = { ...snap, state: SLOT_STATES.BUSY };
+      } else if (this.isSlotFollowUpReopenEligible(snap.slot_id)) {
+        next = { ...snap, state: SLOT_STATES.READY };
       }
-      if (this.isSlotFollowUpReopenEligible(snap.slot_id)) {
-        return { ...snap, state: SLOT_STATES.READY };
+      const quota = typeof this.ledger?.getSlotQuota === 'function' ? this.ledger.getSlotQuota(snap.slot_id) : null;
+      if (quota) {
+        return { ...next, quota_observation: quota };
       }
-      return snap;
+      return next;
     });
   }
 
@@ -256,6 +265,11 @@ export class RunnerEngine {
         pendingOpeningSlots += 1;
       }
     }
+    for (const sid of this.slotQuotaProbeInFlight) {
+      if (!openPageSlotIds.has(sid) && !this.slotDispatchInFlight.has(sid)) {
+        pendingOpeningSlots += 1;
+      }
+    }
     const effectiveActivePages = activePages + pendingOpeningSlots;
     const pageCapacityAvailable = effectiveActivePages < this.config.maxBrowserPages;
     const admitNewDispatch = !this.draining && mem.admitNewDispatch && pageCapacityAvailable;
@@ -289,7 +303,9 @@ export class RunnerEngine {
     const detailedSlots = this.chromePool.getDetailedLocalStatus().map((slot) => ({
       ...slot,
       dispatching: this.slotDispatchInFlight.has(slot.slot_id),
+      probing_quota: this.slotQuotaProbeInFlight.has(slot.slot_id),
       cloud_in_flight_count: cloudCountBySlot.get(slot.slot_id) || 0,
+      quota_observation: typeof this.ledger?.getSlotQuota === 'function' ? this.ledger.getSlotQuota(slot.slot_id) : null,
     }));
     return {
       ok: true,
@@ -667,6 +683,174 @@ export class RunnerEngine {
     return woke;
   }
 
+  /**
+   * 判定指定槽位是否达到顺风车官方用量采样间隔（默认 900s = 15 分钟；设为 0 表示关闭自动顺风车）。
+   */
+  isQuotaProbeDue(slotId, nowMs = Date.now()) {
+    const intervalSec = Number(this.config.quotaProbeIntervalSec ?? DEFAULTS.QUOTA_PROBE_INTERVAL_SEC);
+    if (!Number.isFinite(intervalSec) || intervalSec <= 0) {
+      return false;
+    }
+    const intervalMs = intervalSec * 1000;
+    const cached = typeof this.ledger?.getSlotQuota === 'function' ? this.ledger.getSlotQuota(slotId) : null;
+    if (cached && Number.isFinite(cached.observed_at) && nowMs - cached.observed_at < intervalMs) {
+      return false;
+    }
+    const lastAttempt = this._lastQuotaProbeAttemptAt.get(slotId) || 0;
+    const retryCooldownMs = Math.min(60000, intervalMs);
+    if (lastAttempt > 0 && nowMs - lastAttempt < retryCooldownMs) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 零额外唤醒顺风车用量采样：
+   * 严守硬红线——仅当某槽 Chrome 本来就活着（browserRunning===true）、当前无开页/无派发/非暂停/非补登、
+   * 且距上次采样 >= quotaProbeIntervalSec 时，顺手花 2~4s 读取官方用量页并秒关标签页。
+   * 绝不唤醒任何休眠 Chrome，也不干扰正在进行的任务。
+   */
+  async maybePiggybackQuotaProbe(slotId, { reason = 'idle_piggyback', nowMs = Date.now() } = {}) {
+    if (!slotId || this.draining || typeof this.driver?.probeSlotUsage !== 'function') {
+      return { probed: false, skipped: 'unsupported_or_draining' };
+    }
+    if (!this.isQuotaProbeDue(slotId, nowMs)) {
+      return { probed: false, skipped: 'not_due' };
+    }
+    if (
+      this.slotDispatchInFlight.has(slotId) ||
+      this.slotQuotaProbeInFlight.has(slotId) ||
+      this.hasOpenPageOnSlot(slotId)
+    ) {
+      return { probed: false, skipped: 'slot_busy' };
+    }
+    const slot = typeof this.chromePool?.getSlot === 'function' ? this.chromePool.getSlot(slotId) : null;
+    const aliveOwned = Boolean(
+      slot && slot.ownedProcess && slot.handle && typeof slot.handle.isAlive === 'function' && slot.handle.isAlive(),
+    );
+    const isBrowserAlive = Boolean(slot && (aliveOwned || (!slot.ownedProcess && slot.browserRunning)));
+    if (!slot || !isBrowserAlive || slot.manualLoginActive || slot.state !== SLOT_STATES.READY) {
+      return { probed: false, skipped: 'browser_not_running_or_not_ready' };
+    }
+    const admission = this.evaluateAdmission();
+    if (!admission.admitNewDispatch) {
+      return { probed: false, skipped: admission.reason };
+    }
+
+    this._lastQuotaProbeAttemptAt.set(slotId, nowMs);
+    this.slotQuotaProbeInFlight.add(slotId);
+    try {
+      const res = await this.driver.probeSlotUsage({
+        slotId,
+        allowLaunch: false,
+        closeAfterIfLaunched: false,
+      });
+      if (res?.probed && res.quotaObservation && typeof this.ledger?.setSlotQuota === 'function') {
+        const saved = this.ledger.setSlotQuota(slotId, res.quotaObservation);
+        this.eventLogger?.emit('slot_quota_observed', {
+          slot_id: slotId,
+          trigger: reason,
+          plan_tier: saved.plan_tier,
+          current_used_pct: saved.current_used_pct,
+          weekly_used_pct: saved.weekly_used_pct,
+          observed_at: saved.observed_at,
+        });
+        return { probed: true, quota_observation: saved };
+      }
+      return { probed: false, skipped: res?.reason || 'probe_failed' };
+    } catch (err) {
+      this.eventLogger?.emit('slot_quota_probe_error', {
+        slot_id: slotId,
+        trigger: reason,
+        error: err?.message || 'unknown',
+      }, 'warn');
+      return { probed: false, skipped: 'probe_exception' };
+    } finally {
+      this.slotQuotaProbeInFlight.delete(slotId);
+      if (this.running && !this.draining && this.isSlotAvailableForPull(slotId)) {
+        this.wakePullLoopForSlots([slotId], 'quota_probe_finished');
+      }
+    }
+  }
+
+  /**
+   * 按需手动用量采样（供本地管理桥 POST /slots/:id/probe-usage 与 CLI probe-usage 调用）：
+   * - 若槽位正在派发或存在活跃任务页，安全跳过绝不抢占；
+   * - 若 allowLaunch=true 且该槽当前未起 Chrome，临时拉起采样完后立刻关闭保持零残留；
+   * - 采样成功后落盘并在运行态立即补发一拍心跳上报给远程网关。
+   */
+  async probeUsageOnDemand(slotId = null, { allowLaunch = true } = {}) {
+    if (typeof this.driver?.probeSlotUsage !== 'function') {
+      throw new Error('当前驱动未实现 probeSlotUsage');
+    }
+    const targetSlotIds = slotId
+      ? [slotId]
+      : this.config.slots.map((s) => s.slotId);
+    const results = [];
+    let updatedAny = false;
+
+    for (const sid of targetSlotIds) {
+      if (
+        this.slotDispatchInFlight.has(sid) ||
+        this.slotQuotaProbeInFlight.has(sid) ||
+        this.hasOpenPageOnSlot(sid)
+      ) {
+        results.push({
+          slot_id: sid,
+          probed: false,
+          reason: 'slot_busy',
+          quota_observation: typeof this.ledger?.getSlotQuota === 'function' ? this.ledger.getSlotQuota(sid) : null,
+        });
+        continue;
+      }
+      this._lastQuotaProbeAttemptAt.set(sid, Date.now());
+      this.slotQuotaProbeInFlight.add(sid);
+      try {
+        const res = await this.driver.probeSlotUsage({
+          slotId: sid,
+          allowLaunch: Boolean(allowLaunch),
+          closeAfterIfLaunched: true,
+        });
+        let saved = typeof this.ledger?.getSlotQuota === 'function' ? this.ledger.getSlotQuota(sid) : null;
+        if (res?.probed && res.quotaObservation && typeof this.ledger?.setSlotQuota === 'function') {
+          saved = this.ledger.setSlotQuota(sid, res.quotaObservation);
+          updatedAny = true;
+          this.eventLogger?.emit('slot_quota_observed', {
+            slot_id: sid,
+            trigger: 'on_demand',
+            plan_tier: saved.plan_tier,
+            current_used_pct: saved.current_used_pct,
+            weekly_used_pct: saved.weekly_used_pct,
+            observed_at: saved.observed_at,
+          });
+        }
+        results.push({
+          slot_id: sid,
+          probed: Boolean(res?.probed),
+          reason: res?.reason || 'ok',
+          quota_observation: saved,
+        });
+      } finally {
+        this.slotQuotaProbeInFlight.delete(sid);
+        if (this.running && !this.draining && this.isSlotAvailableForPull(sid)) {
+          this.wakePullLoopForSlots([sid], 'on_demand_quota_probe_finished');
+        }
+      }
+    }
+
+    if (updatedAny && this.running && !this.draining && this.sessionGen > 0) {
+      await this._sendHeartbeatPayload().catch((err) => {
+        this.eventLogger?.emit('quota_probe_heartbeat_error', { error: err?.message || 'unknown' }, 'warn');
+      });
+    }
+
+    return {
+      ok: true,
+      updated_any: updatedAny,
+      results,
+    };
+  }
+
   async _runHeartbeatInternal({ waitForSteers = false } = {}) {
     const { admission, response: resp } = await this._sendHeartbeatPayload();
 
@@ -725,7 +909,46 @@ export class RunnerEngine {
       await Promise.allSettled(steerPromises);
     }
 
-    await this.chromePool.reapIdleBrowsers();
+    await this.chromePool.reapIdleBrowsers(Date.now(), {
+      beforeReapSlot: async (sid) => {
+        // 临闲置关闭前最后搭一趟顺风车采样（仅活槽且已到采样周期，绝不唤醒休眠槽）
+        const probeRes = await this.maybePiggybackQuotaProbe(sid, { reason: 'before_idle_reap' });
+        if (probeRes?.probed && this.running && !this.draining) {
+          await this._sendHeartbeatPayload().catch(() => {});
+        }
+      },
+    });
+
+    // 对仍活着的空闲槽（如刚早关页空闲或 keep_warm 常驻活槽）异步搭顺风车采样，单拍至多 1 槽、绝不阻塞心跳或唤醒休眠 Chrome
+    if (this.running && !this.draining && typeof this.driver?.probeSlotUsage === 'function') {
+      const nowMs = Date.now();
+      for (const cfgSlot of this.config.slots) {
+        const sid = cfgSlot.slotId;
+        const slotObj = typeof this.chromePool?.getSlot === 'function' ? this.chromePool.getSlot(sid) : null;
+        const aliveOwned = Boolean(
+          slotObj && slotObj.ownedProcess && slotObj.handle && typeof slotObj.handle.isAlive === 'function' && slotObj.handle.isAlive(),
+        );
+        const isAlive = Boolean(slotObj && (aliveOwned || (!slotObj.ownedProcess && slotObj.browserRunning)));
+        if (
+          isAlive &&
+          slotObj.state === SLOT_STATES.READY &&
+          !slotObj.manualLoginActive &&
+          !this.slotDispatchInFlight.has(sid) &&
+          !this.slotQuotaProbeInFlight.has(sid) &&
+          !this.hasOpenPageOnSlot(sid) &&
+          this.isQuotaProbeDue(sid, nowMs)
+        ) {
+          this.trackBackgroundWork(
+            this.maybePiggybackQuotaProbe(sid, { reason: 'heartbeat_idle_piggyback', nowMs }).then(async (probeRes) => {
+              if (probeRes?.probed && this.running && !this.draining) {
+                await this._sendHeartbeatPayload().catch(() => {});
+              }
+            }),
+          );
+          break;
+        }
+      }
+    }
 
     // dev_fallback 在收到 drain 且全部活跃页与租约排空后：先补发一拍 browser_active_pages=0 确认心跳，再优雅退出
     if (

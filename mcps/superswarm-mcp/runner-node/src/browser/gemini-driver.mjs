@@ -18,6 +18,7 @@ import {
   GEMINI_MODES,
   SLOT_STATES,
 } from '../constants.mjs';
+import { parseGeminiUsagePageText } from './quota-parser.mjs';
 
 /**
  * 槽位因登录态失效或人机验证风控被暂停时抛出的受控错误。
@@ -568,7 +569,7 @@ class PlaywrightPageAdapter {
     this._loadPlaywright = loadPlaywright;
   }
 
-  async openPage({ cdpPort, url }) {
+  async openPage({ cdpPort, url, skipComposerWait = false }) {
     const pw = await this._loadPlaywright();
     const chromium = pw?.chromium || pw?.default?.chromium;
     if (!chromium || typeof chromium.connectOverCDP !== 'function') {
@@ -582,14 +583,16 @@ class PlaywrightPageAdapter {
       const context = contexts.length > 0 ? contexts[0] : await browser.newContext();
       page = await context.newPage();
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      // 等待 SPA 主编辑器或登录/验证特征首帧稳定，避免冷页面 800ms 尚未渲染完成
-      await page
-        .waitForSelector(
-          'rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], [data-test-id="bard-mode-menu-button"], input[type="email"]',
-          { timeout: 6000 },
-        )
-        .catch(() => {});
-      await page.waitForTimeout(400);
+      if (!skipComposerWait) {
+        // 等待 SPA 主编辑器或登录/验证特征首帧稳定，避免冷页面 800ms 尚未渲染完成
+        await page
+          .waitForSelector(
+            'rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], [data-test-id="bard-mode-menu-button"], input[type="email"]',
+            { timeout: 6000 },
+          )
+          .catch(() => {});
+        await page.waitForTimeout(400);
+      }
       return { page, browser };
     } catch (err) {
       if (page) {
@@ -1297,6 +1300,60 @@ class PlaywrightPageAdapter {
     return actions;
   }
 
+  /**
+   * 只读采集 Gemini 官方用量页（https://gemini.google.com/usage?hl=zh），
+   * 优先仅从独立隔离容器 [data-usage-island-root] 提取文本与计划徽章，天然隔绝侧边栏昵称与邮箱。
+   */
+  async readUsagePage(page, { timeoutMs = 12000 } = {}) {
+    await page
+      .waitForFunction(
+        () => {
+          const root = document.querySelector('[data-usage-island-root]') || document.querySelector('main') || document.body;
+          const txt = (root?.innerText || '').trim();
+          return /\d+\s*%/.test(txt) && /(当前用量|每周限额|Current\s+usage|Weekly\s+limit)/i.test(txt);
+        },
+        { timeout: timeoutMs },
+      )
+      .catch(() => {});
+    await page.waitForTimeout(400).catch(() => {});
+
+    const url = page.url();
+    const title = await page.title().catch(() => '');
+    const extracted = await page
+      .evaluate(() => {
+        const island = document.querySelector('[data-usage-island-root]');
+        const root = island || document.querySelector('main') || document.body;
+        const usageText = (root?.innerText || '').trim().slice(0, 4000);
+        const tierScope = island || root;
+        const tierHints = Array.from(tierScope.querySelectorAll('span, div, p'))
+          .map((el) => {
+            const direct = Array.from(el.childNodes)
+              .filter((n) => n.nodeType === 3)
+              .map((n) => n.textContent)
+              .join('')
+              .trim();
+            return direct;
+          })
+          .filter((txt) => /^(?:Google\s+AI\s+|AI\s+)?(Ultra|Pro|Advanced|Free|免费)$/i.test(txt))
+          .slice(0, 6);
+        return {
+          usageText,
+          tierHints,
+          hasIslandRoot: Boolean(island),
+        };
+      })
+      .catch(() => ({ usageText: '', tierHints: [], hasIslandRoot: false }));
+
+    return {
+      url,
+      title,
+      bodyText: extracted.usageText,
+      usageText: extracted.usageText,
+      tierHints: extracted.tierHints,
+      hasIslandRoot: extracted.hasIslandRoot,
+    };
+  }
+
   async closePage(page, browser) {
     if (page && typeof page.close === 'function') {
       try {
@@ -1783,6 +1840,116 @@ export class GeminiDriver {
       await this._safeClosePage(adapter, page, browser);
       if (typeof this.chromePool.releaseReadonly === 'function') {
         this.chromePool.releaseReadonly(slotId);
+      }
+    }
+  }
+
+  /**
+   * 采样指定槽位的 Gemini 官方用量页（纯数值 6 字段，零自由文本）：
+   * - 默认 allowLaunch=false（自动顺风车模式）：仅当该槽 Chrome 本来活着才附着采样，绝不唤醒休眠浏览器；
+   * - 仅当手动按需采样显式传 allowLaunch=true 时允许临时拉起，且 closeAfterIfLaunched=true 时采完立即关闭零残留；
+   * - 任何读取或解析失败均静默降级返回 probed=false，绝不中断或暂停正常槽位调度。
+   */
+  async probeSlotUsage({
+    slotId,
+    allowLaunch = false,
+    closeAfterIfLaunched = false,
+    usageUrl = null,
+    nowMs = null,
+  } = {}) {
+    const adapter = this._getAdapter();
+    let browserInfo = null;
+    let launchedTemporarily = false;
+
+    if (typeof this.chromePool.getExistingSlotCdp === 'function') {
+      browserInfo = await this.chromePool.getExistingSlotCdp(slotId).catch(() => null);
+    }
+
+    if (!browserInfo) {
+      if (!allowLaunch) {
+        return {
+          probed: false,
+          reason: 'browser_not_running',
+          quotaObservation: null,
+          launchedTemporarily: false,
+        };
+      }
+      browserInfo = await this.chromePool.ensureSlotBrowser(slotId);
+      launchedTemporarily = !browserInfo.reused;
+    }
+
+    if (typeof this.chromePool.acquireReadonly === 'function') {
+      this.chromePool.acquireReadonly(slotId);
+    }
+
+    let page = null;
+    let browser = null;
+    try {
+      const targetUrl = String(usageUrl || this.config.geminiUsageUrl || DEFAULTS.GEMINI_USAGE_URL).trim();
+      const opened = await adapter.openPage({
+        slotId,
+        cdpPort: browserInfo.cdpPort,
+        wsEndpoint: browserInfo.wsEndpoint,
+        url: targetUrl,
+        readonly: true,
+        skipComposerWait: true,
+      });
+      page = opened && typeof opened === 'object' && 'page' in opened ? opened.page : opened;
+      browser = opened && typeof opened === 'object' && 'browser' in opened ? opened.browser : null;
+
+      let snapshot;
+      if (typeof adapter.readUsagePage === 'function') {
+        snapshot = await adapter.readUsagePage(page);
+      } else {
+        snapshot = await this._inspectPage(adapter, page);
+      }
+
+      const authCheck = checkPageForAuthOrChallenge(snapshot);
+      if (authCheck.paused) {
+        return {
+          probed: false,
+          reason: 'auth_or_challenge',
+          quotaObservation: null,
+          launchedTemporarily,
+        };
+      }
+
+      const sampleNowMs = nowMs !== null && nowMs !== undefined && Number.isFinite(Number(nowMs)) && Number(nowMs) > 0
+        ? Number(nowMs)
+        : Date.now();
+      const parsed = parseGeminiUsagePageText(snapshot?.usageText || snapshot?.bodyText || '', {
+        nowMs: sampleNowMs,
+        tierHints: snapshot?.tierHints || [],
+      });
+      if (!parsed) {
+        return {
+          probed: false,
+          reason: 'usage_dom_not_parsed',
+          quotaObservation: null,
+          launchedTemporarily,
+        };
+      }
+
+      return {
+        probed: true,
+        reason: 'ok',
+        quotaObservation: parsed,
+        launchedTemporarily,
+      };
+    } catch (err) {
+      return {
+        probed: false,
+        reason: err?.code || 'probe_error',
+        quotaObservation: null,
+        launchedTemporarily,
+      };
+    } finally {
+      await this._safeClosePage(adapter, page, browser);
+      if (typeof this.chromePool.releaseReadonly === 'function') {
+        this.chromePool.releaseReadonly(slotId);
+      }
+      if (launchedTemporarily && closeAfterIfLaunched && typeof this.chromePool.closeSlotBrowser === 'function') {
+        await this.chromePool.closeSlotBrowser(slotId).catch(() => {});
       }
     }
   }
