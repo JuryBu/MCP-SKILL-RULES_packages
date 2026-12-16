@@ -1,6 +1,6 @@
 # SuperSwarm MCP
 
-> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）、Stage 2（双机同源核心 + 训练机 Gemini 多号自动早关页高并发执行器 + 本机只读状态看板）及 V2/V2.1/V2.1.1 高并发稳定化与实战体验升级（多 `dot` 账号横向扩容、空闲单调序号轮转平摊、`dot` 滞留有限补铃与连空自动短冷却导流、失败原因白名单诊断透传、14588 有界并发长查、写盘有效保活与有限保底续租、外部工作区省略基线建新、13 列清晰 `compact` / 无参活跃列表 / 局部容错、`pool_manage` 原子批改、Gemini `task` 页内子代理建议放权、早关页防误杀与跨公网自愈守护）均已真机全链路通关**
+> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）、Stage 2（双机同源核心 + 训练机 Gemini 多号自动早关页高并发执行器 + 本机只读状态看板）及 V2/V2.1 高并发稳定化与实战体验升级均已真机全链路通关；V2.1.1 核心已上线，三号空池轮转平摊已真机实测交卷，`dot` 滞留有限补铃、连空自动短冷却导流与失败诊断白名单透传均已通过隔离实钟与回归验证**
 
 **SuperSwarm MCP** 是一套独立可选装、高速低内存的 Model Context Protocol (MCP) 调度服务与一体化远程任务网关，让本机各端 AI 代理（Antigravity、Codex、Claude Code、Windsurf/Devin、DeepSeek Harness 等）能够通过纯官方合规机制，按需并行调度多个 **OpenAI ChatGPT/Codex `dot`** 账号与多个 **Google Gemini 网页端** 账号。
 
