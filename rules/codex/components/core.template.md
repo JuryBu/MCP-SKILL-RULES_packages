@@ -117,7 +117,10 @@ Exa MCP 通过 broker 暴露为 `http://127.0.0.1:14588/exa/mcp`，常用工具�
 
 ## 子智能体协作
 
-**子代理 vs council 判断**：子代理什么都能做（探索、实现、测试、审查），适合需要实际执行产出的任务。sandbox_council 是多模型视角工具，适合需要不同模型提供意见、审议方案、找盲点或要灵感的场景——council 只讨论不执行，输出建议不替代主代理判断。简单说：要干活用子代理，要意见用 council。
+- 短问答、随手查改、频繁本机交互直接做。本地分工用原生子代理，`sandbox_council` 只提供意见，外部 API 见 `sandbox_agent`。
+- **SuperSwarm**：长时独立并行（调研、找反例、建模迭代）或后台重活，工具可用、材料准许外发且预算允许时，主线先 `pool_status` 查模型、空位与执行器健康，再 `swarm_spawn`；不替代本端双审。
+- 默认值可配：`dot`（`GPT-6.3 Astra`，`effort=persistent`）做高难推理、架构代码与严审；`gemini_web`（`4_carbon`，`mode=task`，不传 `effort`）并行看图、读文档和交叉复核。Carbon 重细节，`4_neon` 均衡，`4_hydrogen` 适合轻量初筛，边角须复查。
+- 留任务 ID，按需设 `notify_caller`，派后继续其它工作。用 `swarm_collect` 查进度、核齐产物和校验值；真卡才原单 `swarm_send`，结果未知不重派。附件、交卷箱与只读看板 `superswarm-core panel` 见 `mcps/superswarm-mcp/README.md`。
 
 适合拆分的任务：代码库结构摸底、模块级风险排查、资料检索、历史对话定位、测试执行与失败原因分头定位、独立实现互不重叠的文件范围。
 
