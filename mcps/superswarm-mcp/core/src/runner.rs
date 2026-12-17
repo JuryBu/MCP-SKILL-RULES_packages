@@ -21,7 +21,7 @@ pub(crate) use lease::dispatch_failure::reason as dispatch_failure_reason;
 mod presence;
 pub(crate) mod quota;
 mod speed;
-pub(crate) use speed::owner_may_hold_sample_page;
+pub(crate) use speed::{SAMPLE_RAM_MB, owner_may_hold_sample_page, sample_slot_available};
 #[cfg(test)]
 mod tests;
 

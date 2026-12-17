@@ -503,8 +503,11 @@ fn call_at(
         let answer = match name {
             "claim_task" => {
                 let granted = grant(app, &mut task, args, admitted_at)?;
-                if task["provider"] == "dot" && !sample && granted["recovered"] != true {
-                    queued::record_claim(tx, &task, admitted_at)?;
+                if task["provider"] == "dot" && granted["recovered"] != true {
+                    crate::sampling::record_dot_claim(tx, &mut task)?;
+                    if !sample {
+                        queued::record_claim(tx, &task, admitted_at)?;
+                    }
                 }
                 granted
             }

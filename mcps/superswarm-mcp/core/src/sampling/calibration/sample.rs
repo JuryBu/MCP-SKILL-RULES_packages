@@ -1,3 +1,4 @@
+use super::super::records::Load;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -56,6 +57,8 @@ const GROUP_QUALITY: &[&str] = &["ok", "interval_crosses_zero", "no_valid_sample
 #[derive(Serialize)]
 pub(super) struct Group {
     sample_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    concurrent_tasks: Option<u64>,
     n: u64,
     total: u64,
     rejected: u64,
@@ -68,6 +71,18 @@ pub(super) struct Group {
 pub(super) struct Selection {
     pub(super) model: Option<&'static str>,
     pub(super) group: Option<Group>,
+    pub(super) loaded_group: Option<Group>,
+    pub(super) load_changed: bool,
+}
+
+impl Group {
+    fn priority(&self) -> (bool, u64, bool) {
+        (
+            self.median_tps.is_some(),
+            self.latest_at,
+            self.sample_kind == "dot_result_long",
+        )
+    }
 }
 
 fn key(model: &str) -> String {
@@ -110,6 +125,9 @@ fn configured_model(
 }
 
 fn read_group(provider: &str, row: &Value) -> Option<Group> {
+    if Load::read(row)?.changed() || row["quality_flag"] == "load_changed" {
+        return None;
+    }
     let sample_kind = match (provider, row["sample_kind"].as_str()) {
         ("dot", Some("dot_progress_diff")) => "dot_progress_diff",
         ("dot", Some("dot_result_long")) => "dot_result_long",
@@ -142,6 +160,7 @@ fn read_group(provider: &str, row: &Value) -> Option<Group> {
         .find(|quality| row["latest_quality"] == *quality);
     Some(Group {
         sample_kind,
+        concurrent_tasks: row["concurrent_tasks"].as_u64(),
         n,
         total,
         rejected,
@@ -160,27 +179,51 @@ pub(super) fn select(config: &Value, provider: &str, samples: &Value) -> Selecti
             return Selection {
                 model: None,
                 group: None,
+                loaded_group: None,
+                load_changed: false,
             };
         }
     };
     let model = configured_model(config, provider, defaults, fallback, models);
-    let group = model.and_then(|model| {
-        samples["summary"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| {
-                row["provider"] == provider
-                    && row["model"].as_str().and_then(|raw| canonical(models, raw)) == Some(model)
-            })
-            .filter_map(|row| read_group(provider, row))
-            .max_by_key(|group| {
-                (
-                    group.median_tps.is_some(),
-                    group.latest_at,
-                    group.sample_kind == "dot_result_long",
-                )
-            })
-    });
-    Selection { model, group }
+    let mut selection = Selection {
+        model,
+        group: None,
+        loaded_group: None,
+        load_changed: false,
+    };
+    let Some(model) = model else {
+        return selection;
+    };
+    for row in samples["summary"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["provider"] == provider
+                && row["model"].as_str().and_then(|raw| canonical(models, raw)) == Some(model)
+        })
+    {
+        if provider == "dot"
+            && row["sample_kind"] == "dot_result_long"
+            && Load::read(row).is_some_and(Load::changed)
+        {
+            selection.load_changed = true;
+            continue;
+        }
+        let Some(group) = read_group(provider, row) else {
+            continue;
+        };
+        let target = match group.concurrent_tasks {
+            None | Some(0) => &mut selection.group,
+            Some(_) if group.median_tps.is_some() => &mut selection.loaded_group,
+            Some(_) => continue,
+        };
+        if target
+            .as_ref()
+            .is_none_or(|previous| group.priority() >= previous.priority())
+        {
+            *target = Some(group);
+        }
+    }
+    selection
 }

@@ -57,6 +57,18 @@ fn assert_clean(app: &App) -> Result<()> {
 }
 
 #[test]
+fn changing_load_and_incomplete_pairs_do_not_count_as_steady() {
+    use super::records::Load;
+    assert!(
+        Load::read(&json!({"first_concurrent_tasks":1,"concurrent_tasks":1,"load_changed":true}))
+            .unwrap()
+            .changed()
+    );
+    assert!(Load::read(&json!({"concurrent_tasks":0,"load_unknown":true})).is_none());
+    assert!(!Load::read(&json!({})).unwrap().changed());
+}
+
+#[test]
 fn token_weighting_counts_each_scalar_once() {
     assert_eq!(estimate(0, 0, 0), 0);
     assert_eq!(estimate(1, 0, 0), 1);
@@ -189,6 +201,100 @@ fn sample_compares_effort_only_when_a_value_was_requested() -> Result<()> {
         assert_eq!(task["sample_model_reported"], true);
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn manual_samples_share_one_lane_and_use_only_one_spare_seat() -> Result<()> {
+    let (_dir, app) = fixture().await?;
+    app.write(|tx| {
+        let mut account = tx.require("acct:isolated")?;
+        account["hard_cap"] = json!(3);
+        tx.put("acct:isolated", &account)
+    })?;
+    let business = local::call(
+        &app,
+        "swarm_spawn",
+        &json!({
+            "provider":"dot","model":MODEL,"prompt":"foreground","subagent_count":2
+        }),
+    )
+    .await?;
+    let id = text(&business, "task_id")?;
+    assert!(trigger(&app, "dot_result_long").is_err());
+    remote(&app, "claim_task", json!({"task_id":id}))?;
+    app.write(|tx| tx.put("speed:pending", &json!({"purpose":"speed_sample"})))?;
+    assert_eq!(
+        trigger(&app, "dot_result_long").unwrap_err().to_string(),
+        "SAMPLE_BUSY"
+    );
+    app.write(|tx| tx.del("speed:pending"))?;
+    let receipt = trigger(&app, "dot_result_long")?;
+    let sample = text(&receipt, "task_id")?;
+    let pool = local::pool_status(&app)?;
+    assert_eq!(pool["providers"]["dot"]["hard_free"], 0);
+    assert_eq!(pool["providers"]["dot"]["held_tasks"], 1);
+    assert_eq!(pool["providers"]["dot"]["held_units"], 3);
+    let gemini =
+        serde_json::from_value(json!({"provider":"gemini_web","sample_kind":"gemini_cdp_stream"}))?;
+    assert_eq!(
+        app.sample_admission(|tx| control::trigger(&app, tx, &gemini))
+            .unwrap_err()
+            .to_string(),
+        "SAMPLE_BUSY"
+    );
+    let token = remote(&app, "claim_task", json!({"task_id":sample}))?;
+    remote(
+        &app,
+        "report_progress",
+        json!({"task_id":sample,"lease_token":token["lease_token"],"summary":"PROBE_READY","percent":5}),
+    )?;
+    remote(
+        &app,
+        "complete_task",
+        json!({"task_id":sample,"lease_token":token["lease_token"],"result":"first\nPROBE_END_SHORT"}),
+    )?;
+    assert_eq!(
+        trigger(&app, "dot_progress_diff").unwrap_err().to_string(),
+        "SAMPLE_BUSY"
+    );
+    app.read(|tx| {
+        let tasks = tx.active_tasks()?;
+        assert_eq!(tasks.len(), 2);
+        let next = tasks.iter().find(|item| super::is_sample(item)).unwrap();
+        assert_eq!(next["first_concurrent_tasks"], 1);
+        assert_eq!(next["sample_role"], "long");
+        assert_eq!(next["slot_id"], SLOT);
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn idle_account_beats_an_under_soft_cap_loaded_account() -> Result<()> {
+    let (_dir, app) = fixture().await?;
+    let business = local::call(
+        &app,
+        "swarm_spawn",
+        &json!({"provider":"dot","model":MODEL,"prompt":"test"}),
+    )
+    .await?;
+    remote(&app, "claim_task", json!({"task_id":business["task_id"]}))?;
+    app.write(|tx| {
+        let mut record = tx.require("acct:isolated")?;
+        record["hard_cap"] = json!(6);
+        record["soft_cap"] = json!(4);
+        tx.put("acct:isolated", &record)?;
+        record["principal_id"] = json!("empty");
+        record["queue"] = json!("empty");
+        record["soft_cap"] = json!(0);
+        tx.put("acct:empty", &record)
+    })?;
+    let manual = trigger(&app, "dot_progress_diff")?;
+    app.read(|tx| {
+        let task = tx.require(&format!("task:{}", text(&manual, "task_id")?))?;
+        assert_eq!(task["slot_id"], "empty");
+        assert_eq!(task["concurrent_tasks"], 0);
+        Ok(())
+    })
 }
 
 #[tokio::test]

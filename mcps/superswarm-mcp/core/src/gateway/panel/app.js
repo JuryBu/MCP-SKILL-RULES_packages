@@ -190,6 +190,7 @@ const estimateNames = {
 const estimateReasons = {
   unavailable_profile: "待离线标定",
   missing_cloud_sample: "待取样",
+  loaded_only: "仅带载样本，暂不缩放",
   missing_local_baseline: "缺本机速度基线",
   missing_duty_alpha: "缺生成时间占比",
   missing_timing: "部分成功单缺耗时",
@@ -219,6 +220,7 @@ const compactTokens = new Intl.NumberFormat("zh-CN", {notation:"compact", maximu
 const percentFormat = new Intl.NumberFormat("zh-CN", {style:"percent", maximumFractionDigits:1});
 const formatTokens = value => compactTokens.format(value);
 const percent = fraction => fraction == null ? "未知" : percentFormat.format(fraction);
+const sampleSpeed = rate => "约 " + number(Number(rate.toFixed(1)), " 词元/秒");
 
 function usageMetric(label, value) {
   const block = element("div", null, "usage-metric");
@@ -232,21 +234,35 @@ function measuredBlock(provider, data) {
   measured.append(element("b", number(data.active_agent_seconds, " 秒")),
     " · 计时 " + data.timed_tasks + " / " + data.successful_tasks + " 个成功单");
   const sample = data.sample;
+  const loaded = data.loaded_sample;
   const model = data.default_model == null ? "默认型号未识别" : data.default_model;
-  const speed = element("p");
-  const rate = data.v_cloud == null
-    ? (sample ? "暂无可用速度" : "待取样")
-    : "约 " + number(Number(data.v_cloud.toFixed(1)), " 词元/秒");
-  speed.append(element("b", rate), " · " + model);
-  block.append(element("strong", services[provider]), measured, speed);
+  block.append(element("strong", services[provider]), measured);
+  if (data.v_cloud != null || !loaded) {
+    const speed = element("p");
+    const rate = data.v_cloud == null
+      ? (sample ? "暂无可用速度" : "待取样")
+      : sampleSpeed(data.v_cloud);
+    speed.append(element("b", rate), " · " + model + (loaded ? " · 空载基线" : ""));
+    block.append(speed);
+  }
+  if (loaded) {
+    const speed = element("p");
+    speed.append(element("b", sampleSpeed(loaded.median_tps)),
+      " · " + model + " · 带载（同槽 " + loaded.concurrent_tasks + " 单并发）");
+    block.append(speed);
+  }
   if (sample) {
     const quality = sampleQuality[sample.latest_quality] ?? "未知";
-    block.append(element("p", sampleKinds[sample.sample_kind] + " · " + date(sample.latest_at), "usage-meta"),
+    const prefix = loaded ? "空载取样 · " : "";
+    block.append(element("p", prefix + sampleKinds[sample.sample_kind] + " · " + date(sample.latest_at), "usage-meta"),
       element("p", "通过 " + sample.n + " / " + sample.total + "，未采纳 " + sample.rejected +
         "；最近样本：" + quality, "usage-meta"));
     if (sample.quality_flag === "interval_crosses_zero") {
       block.append(element("p", "这组差分跨过零点，不能换算成速度。", "usage-meta"));
     }
+  }
+  if (data.load_changed) {
+    block.append(element("p", "长短差分负载变化，仅作观测", "usage-meta"));
   }
   return block;
 }
@@ -295,6 +311,12 @@ function renderUsage(calibration) {
     usageMetric("网关发出", number(calibration.gateway.bytes_out, " 字节")),
     usageMetric("网关估算词元", number(calibration.gateway.estimated_tokens)),
     element("p", "可折算 " + calibration.gateway.measured_tasks + " 个已结束任务（含未成功单）。", "usage-meta"));
+  const loadedOnly = providers.filter(provider =>
+    calibration.providers[provider].scenario_status.proportional === "loaded_only");
+  if (loadedOnly.length) {
+    estimate.append(element("p", loadedOnly.map(provider => services[provider]).join("、") +
+      "：" + estimateReasons.loaded_only, "usage-meta"));
+  }
   if (!calibration.available) {
     estimate.append(element("p", "待离线标定。实测耗时和取样速度仍可查看。", "usage-empty"));
     return;

@@ -18,6 +18,40 @@ pub(crate) fn is_sample(task: &Value) -> bool {
     task["purpose"] == "speed_sample"
 }
 
+const DOT_LOAD: &str = "speed:dot-load";
+
+fn business_count(tx: &Tx<'_>, slot: &str) -> Result<u64> {
+    Ok(tx
+        .active_tasks()?
+        .iter()
+        .filter(|item| {
+            item["slot_id"] == slot && !is_sample(item) && phase(item) == "claimed_by_model"
+        })
+        .count() as u64)
+}
+
+pub(crate) fn record_dot_claim(tx: &mut Tx<'_>, task: &mut Value) -> Result<()> {
+    if is_sample(task) {
+        let slot = text(task, "slot_id")?;
+        let count = business_count(tx, slot)?;
+        tx.put(
+            DOT_LOAD,
+            &json!({
+                "sample_id":task["sample_id"], "slot_id":slot, "peak":count
+            }),
+        )?;
+        task["concurrent_tasks"] = json!(count);
+    } else if let Some(mut load) = tx.get(DOT_LOAD)?
+        && load["slot_id"] == task["slot_id"]
+    {
+        let count = business_count(tx, text(task, "slot_id")?)?.saturating_add(1);
+        load["peak"] = json!(count.max(load["peak"].as_u64().unwrap_or(0)));
+        load["changed"] = json!(true);
+        tx.put(DOT_LOAD, &load)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn estimate(cjk: u64, ascii: u64, other: u64) -> u64 {
     let weighted = 14 * u128::from(cjk) + 5 * u128::from(ascii) + 20 * u128::from(other);
     weighted.div_ceil(20).min(u128::from(u64::MAX)) as u64
@@ -175,6 +209,18 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         "sample_quality":task["measurement"]["quality_flag"]
     });
     let mut fault = task["sample_fault"].clone();
+    let mut source = task.clone();
+    if let Some(load) = tx.get(DOT_LOAD)?
+        && load["sample_id"] == task["sample_id"]
+    {
+        if load["changed"] == true
+            || task["concurrent_tasks"] != business_count(tx, text(task, "slot_id")?)?
+        {
+            source["load_changed"] = json!(true);
+        }
+        source["concurrent_tasks"] = load["peak"].clone();
+        tx.del(DOT_LOAD)?;
+    }
     if phase(task) != "completed" {
         fault = json!(if task["error"]["code"] == "RATE_LIMITED" {
             "rate_limited"
@@ -193,6 +239,9 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
                 "model_reported":record["model_reported"]}),
             )?;
             next["created_at"] = json!(at);
+            next["first_concurrent_tasks"] = source["concurrent_tasks"].clone();
+            next["load_changed"] = source["load_changed"].clone();
+            next["concurrent_tasks"] = json!(business_count(tx, text(&next, "slot_id")?)?);
             tx.save_task(&next)?;
             record["pair_pending"] = json!(true);
         } else if fault.is_null() {
@@ -222,6 +271,17 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         }
         record["sample_quality"] = pair["quality_flag"].clone();
     }
+    if long_pair && !is_first && !source["first_concurrent_tasks"].is_u64() {
+        record["load_unknown"] = json!(true);
+    }
+    if source["load_changed"] == true
+        || (long_pair
+            && !is_first
+            && source["first_concurrent_tasks"].is_u64()
+            && source["first_concurrent_tasks"] != source["concurrent_tasks"])
+    {
+        record["load_changed"] = json!(true);
+    }
     if fault.is_null()
         && record["pair_pending"] != true
         && record["model_reported"] != true
@@ -234,5 +294,5 @@ pub(crate) fn finish_dot(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
         record["marginal_tps"] = Value::Null;
     }
     record["quality_flag"] = record["sample_quality"].clone();
-    records::insert(tx, task, record, at)
+    records::insert(tx, &source, record, at)
 }

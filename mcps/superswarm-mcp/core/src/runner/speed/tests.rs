@@ -308,6 +308,65 @@ fn recomputes_unicode_estimate_and_classifies_quality_for_health() -> Result<()>
 }
 
 #[test]
+fn same_slot_probe_requires_matching_closed_leases_and_spare_capacity() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    fixture.work("running", SLOT, "claimed_by_model", START)?;
+    let adjust = |hard: u64, end: u64, pending_message: bool| {
+        fixture.app.write(|tx| {
+            let mut account = tx.require(&format!("acct:{SLOT}"))?;
+            account["hard_cap"] = json!(hard);
+            tx.put(&format!("acct:{SLOT}"), &account)?;
+            let mut task = tx.require("task:running")?;
+            task["claimed_at"] = json!(START);
+            task["lease_expires_at"] = json!(end);
+            task["message_seq"] = json!(u64::from(pending_message));
+            task["steers"] = if pending_message {
+                json!([{"message_seq":1,"delivery_route":"pending_steers"}])
+            } else {
+                json!([])
+            };
+            tx.save_task(&task)
+        })
+    };
+    let beat = |seq: u64, fence: u64, sequence: u64, page: bool| {
+        fixture.app.write(|tx| {
+            presence::heartbeat(tx, &fixture.credentials, serde_json::from_value(json!({
+                "session_gen":1,"heartbeat_seq":seq,"avail_ram_mb":4608,"mem_load_pct":30,
+                "admit_new_dispatch":true,"counters":{"browser_active_pages":u64::from(page)},
+                "slots":[{"slot_id":SLOT,"state":"ready"},{"slot_id":OTHER,"state":"ready"}],
+                "active_leases":[{"task_id":"running","slot_id":SLOT,"lease_generation":5,
+                    "slot_fence_gen":fence,"message_seq":sequence,"page_open":page,"has_chat_url":true}]
+            }))?, &fixture.policy, START + seq)
+        })
+    };
+    adjust(1, START + 500_000, false)?;
+    assert!(beat(1, 3, 0, false)?["speed_probes"].is_null());
+    adjust(2, START + 30_000, false)?;
+    assert!(beat(2, 3, 0, false)?["speed_probes"].is_null());
+    adjust(2, START + 500_000, true)?;
+    assert!(beat(3, 3, 0, false)?["speed_probes"].is_null());
+    adjust(2, START + 500_000, false)?;
+    assert!(beat(4, 2, 0, false)?["speed_probes"].is_null());
+    assert!(beat(5, 3, 1, false)?["speed_probes"].is_null());
+    assert!(beat(6, 3, 0, true)?["speed_probes"].is_null());
+    assert!(fixture.beat(1, 7, START + 7, 4608, 0, "ready")?["speed_probes"].is_null());
+    let dispatched = beat(8, 3, 0, false)?;
+    assert_eq!(dispatched["speed_probes"][0]["probe_id"], PROBE);
+    assert!(beat(9, 3, 0, false)?["speed_probes"].is_null());
+    assert!(fixture.submit(&example(), START + 62_100)?);
+    fixture.app.read(|tx| {
+        assert!(tx.get(PENDING)?.is_none());
+        assert_eq!(
+            tx.require(&format!("sample:{PROBE}"))?["concurrent_tasks"],
+            1
+        );
+        assert_eq!(phase(&tx.require("task:running")?), "claimed_by_model");
+        assert_eq!(presence::Slot::load(tx, SLOT)?.holds.len(), 1);
+        Ok(())
+    })
+}
+
+#[test]
 fn queued_dot_work_does_not_block_an_idle_gemini_probe() -> Result<()> {
     let fixture = Fixture::new(START, 1)?;
     fixture.app.write(|tx| {

@@ -422,7 +422,7 @@ pub(crate) fn sample_slot(
     requested: &str,
     slot: Option<&str>,
 ) -> Result<(Value, String)> {
-    Pool::load(app, tx)?.sample_account(provider, requested, slot)
+    Pool::load(app, tx)?.sample_account(tx, provider, requested, slot)
 }
 
 pub(crate) fn sample_task(app: &App, tx: &Tx<'_>, account: &Value, model: &str) -> Result<Value> {

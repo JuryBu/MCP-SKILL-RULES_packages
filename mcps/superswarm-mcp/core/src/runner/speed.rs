@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 
 use crate::{App, Tx, ident, lifecycle, now, phase, sampling};
 
-use super::{Credentials, Device, Http, LeaseReport, Runner, deadline, presence, reply};
+use super::{
+    Credentials, Device, Http, LeaseReport, Policy, Runner, deadline, lease, presence, reply,
+};
 
 #[cfg(test)]
 mod tests;
@@ -18,7 +20,8 @@ mod wire;
 use wire::{GeminiModel, Mode, PromptProfile, Report};
 
 const PENDING: &str = "speed:pending";
-const SAMPLE_RAM_MB: u64 = 4608;
+pub(crate) const SAMPLE_RAM_MB: u64 = 4608;
+const SAMPLE_RESERVE_MS: u64 = 185_000;
 const RATE_LIMIT_SECONDS: u64 = 300;
 
 #[derive(Deserialize, Serialize)]
@@ -115,11 +118,118 @@ pub(super) fn confirm_idle(tx: &mut Tx<'_>, runner: &Runner, at: u64) -> Result<
     Ok(())
 }
 
+fn quiet_task(task: &Value, runner: &Runner, at: u64) -> Result<bool> {
+    let observed = &task["runner_approval"];
+    let waiting = observed["lease_generation"] == task["lease_generation"]
+        && observed["outcome"] == "waiting_approval"
+        && lifecycle::last_activity_at(task) <= observed["at"].as_u64();
+    let delivered = task["delivered_steer_seq"].as_u64().unwrap_or_default();
+    let has_pending = task["steers"].as_array().is_some_and(|steers| {
+        steers.iter().any(|steer| {
+            steer["delivery_route"] == "pending_steers"
+                && steer["message_seq"]
+                    .as_u64()
+                    .is_some_and(|sequence| sequence > delivered)
+        })
+    });
+    Ok(phase(task) == "claimed_by_model"
+        && task["mode"] == "task"
+        && task["lease_expires_at"]
+            .as_u64()
+            .is_some_and(|end| end > at.saturating_add(SAMPLE_RESERVE_MS))
+        && !waiting
+        && !has_pending
+        && !super::approval::holds_page(task, runner, at)
+        && !lease::reopen_in_progress(task, runner.session_gen, at)?
+        && lease::next_steer(task)?.is_none())
+}
+
+fn compatible_holds(
+    tx: &Tx<'_>,
+    slot_id: &str,
+    slot: &presence::Slot,
+    runner: &Runner,
+    reports: Option<&[LeaseReport]>,
+    at: u64,
+) -> Result<bool> {
+    if slot.page_busy() || !slot.owned_by(&runner.runner_id) {
+        return Ok(false);
+    }
+    for hold in &slot.holds {
+        if !hold.has_chat_url || hold.release_notice.is_some() || hold.lease.lease_generation == 0 {
+            return Ok(false);
+        }
+        let Some(task) = tx.get(&format!("task:{}", hold.lease.task_id))? else {
+            return Ok(false);
+        };
+        if !lease::matches_task(
+            &task,
+            &runner.runner_id,
+            slot_id,
+            slot.slot_fence_gen,
+            &hold.lease,
+        ) || !quiet_task(&task, runner, at)?
+        {
+            return Ok(false);
+        }
+        if let Some(reports) = reports {
+            let sequence = task["runner_last_dispatch_seq"]
+                .as_u64()
+                .unwrap_or_default();
+            if !reports.iter().any(|report| {
+                report.lease == hold.lease
+                    && report.slot_id.as_deref() == Some(slot_id)
+                    && report.slot_fence_gen == Some(slot.slot_fence_gen)
+                    && report.message_seq == Some(sequence)
+                    && report.page_open == Some(false)
+                    && report.has_chat_url == Some(true)
+            }) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn sample_slot_available(
+    tx: &Tx<'_>,
+    slot_id: &str,
+    count: u64,
+    at: u64,
+) -> Result<bool> {
+    let slot = presence::Slot::load(tx, slot_id)?;
+    if slot.holds.len() as u64 != count {
+        return Ok(false);
+    }
+    let Some(owner) = slot.active_owner_runner_id.as_deref() else {
+        return Ok(count == 0);
+    };
+    let Some(runner) = Runner::load(tx, owner)? else {
+        return Ok(false);
+    };
+    if count == 0 && (runner.disconnected(at) || runner.drained) {
+        return Ok(true);
+    }
+    if !runner.admitted(at)
+        || runner.drain
+        || !runner
+            .slots
+            .iter()
+            .any(|entry| entry.slot_id == slot_id && entry.state == "ready")
+        || runner.avail_ram_mb < SAMPLE_RAM_MB
+        || runner.counters.browser_active_pages != 0
+    {
+        return Ok(false);
+    }
+    compatible_holds(tx, slot_id, &slot, &runner, None, at)
+}
+
 pub(super) fn dispatch(
     tx: &mut Tx<'_>,
     runner: &Runner,
     paired: &Device,
     reports: &[LeaseReport],
+    policy: &Policy,
     at: u64,
 ) -> Result<Option<Probe>> {
     let Some(mut pending) = tx.get(PENDING)? else {
@@ -152,9 +262,6 @@ pub(super) fn dispatch(
         || !runner.slots.iter().any(|slot| {
             slot.slot_id == slot_id && slot.provider == "gemini_web" && slot.state == "ready"
         })
-        || reports
-            .iter()
-            .any(|report| report.slot_id.as_deref() == Some(slot_id))
     {
         return Ok(None);
     }
@@ -169,7 +276,13 @@ pub(super) fn dispatch(
         return Ok(None);
     }
     let mut target = presence::Slot::load(tx, slot_id)?;
-    if !target.holds.is_empty() || !target.can_take(tx, slot_id, runner, 1, at)? {
+    if !target.can_take(tx, slot_id, runner, lease::slot_limit(&account, policy), at)?
+        || (!target.holds.is_empty()
+            && !compatible_holds(tx, slot_id, &target, runner, Some(reports), at)?)
+        || reports.iter().any(|report| {
+            report.slot_id.as_deref() == Some(slot_id) && target.find(&report.lease).is_none()
+        })
+    {
         return Ok(None);
     }
     if let Some(owner) = target.active_owner_runner_id.as_deref()
@@ -187,15 +300,36 @@ pub(super) fn dispatch(
             }
         }
     }
+    let mut concurrent = 0_u64;
     for task in tx.active_tasks()? {
-        if (task["provider"] == "gemini_web"
-            && (task["slot_id"] == slot_id
-                || (phase(&task) == "queued" && task["purpose"] != "speed_sample")))
-            || super::approval::holds_page(&task, runner, at)
-        {
+        if sampling::is_sample(&task) || super::approval::holds_page(&task, runner, at) {
             return Ok(None);
         }
+        if task["provider"] != "gemini_web" {
+            continue;
+        }
+        if matches!(phase(&task), "queued" | "lease_reserved") {
+            return Ok(None);
+        }
+        if task["slot_id"] == slot_id {
+            if !target.holds.iter().any(|hold| {
+                lease::matches_task(
+                    &task,
+                    &runner.runner_id,
+                    slot_id,
+                    target.slot_fence_gen,
+                    &hold.lease,
+                )
+            }) {
+                return Ok(None);
+            }
+            concurrent += 1;
+        }
     }
+    if concurrent != target.holds.len() as u64 {
+        return Ok(None);
+    }
+    pending["concurrent_tasks"] = json!(concurrent);
     pending["runner_id"] = json!(runner.runner_id);
     pending["session_gen"] = json!(runner.session_gen);
     pending["dispatched_at"] = json!(at);

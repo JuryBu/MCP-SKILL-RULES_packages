@@ -437,6 +437,7 @@ impl<'config> Pool<'config> {
 
     pub(super) fn sample_account(
         &mut self,
+        tx: &Tx<'_>,
         provider: &str,
         requested: &str,
         slot: Option<&str>,
@@ -451,15 +452,55 @@ impl<'config> Pool<'config> {
         {
             anyhow::bail!("MODEL_UNAVAILABLE");
         }
-        self.accounts.retain(|account| {
+        let gemini = provider == "gemini_web";
+        if gemini
+            && self
+                .providers
+                .get(provider)
+                .is_some_and(|held| held.queued > 0 || held.reserved > 0)
+        {
+            bail!("SAMPLE_BUSY");
+        }
+        let mut loaded = Vec::new();
+        for account in std::mem::take(&mut self.accounts) {
             let Some(id) = account["principal_id"].as_str() else {
-                return false;
+                continue;
             };
-            account["provider"] == provider
-                && slot.is_none_or(|expected| id == expected)
-                && self.held.get(id).is_none_or(|held| held.units == 0)
-        });
-        let account = self.choose(&[(provider, model.clone())], 1)?;
+            if account["provider"] != provider || slot.is_some_and(|expected| id != expected) {
+                continue;
+            }
+            let held = self.held.get(id);
+            if held.is_some_and(|load| load.tasks != load.claimed) {
+                continue;
+            }
+            let count = held.map_or(0, |load| load.tasks);
+            if gemini
+                && (!self.runners.iter().any(|runner| {
+                    runner.ready(id)
+                        && runner.active_pages() == 0
+                        && runner.state["admit_new_dispatch"] == true
+                        && runner.state["avail_ram_mb"].as_u64().unwrap_or_default()
+                            >= crate::runner::SAMPLE_RAM_MB
+                        && slot_state(&runner.state["slots"], id) == Some("ready")
+                }) || !crate::runner::sample_slot_available(tx, id, count, self.time)?)
+            {
+                continue;
+            }
+            if count == 0 {
+                self.accounts.push(account);
+            } else {
+                loaded.push(account);
+            }
+        }
+        let candidates = [(provider, model.clone())];
+        if !self.accounts.is_empty()
+            && !loaded.is_empty()
+            && let Ok(account) = self.choose(&candidates, 1)
+        {
+            return Ok((account, model));
+        }
+        self.accounts.extend(loaded);
+        let account = self.choose(&candidates, 1)?;
         Ok((account, model))
     }
 

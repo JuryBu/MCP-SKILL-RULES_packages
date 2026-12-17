@@ -171,6 +171,10 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
     } else {
         target
     };
+    ensure!(
+        tx.get("speed:pending")?.is_none() && !tx.active_tasks()?.iter().any(super::is_sample),
+        "SAMPLE_BUSY"
+    );
     let (account, model) =
         tasks::sample_slot(app, tx, provider, requested, request.slot_id.as_deref())?;
     let slot = text(&account, "principal_id")?;
@@ -181,7 +185,6 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
     let mut receipt =
         json!({"ok":true,"sample_id":sample,"sample_group_id":group,"sample_kind":kind});
     if provider == "gemini_web" {
-        ensure!(tx.get("speed:pending")?.is_none(), "SAMPLE_BUSY");
         ensure!(
             matches!(model.as_str(), "4_carbon" | "4_neon" | "4_hydrogen"),
             "MODEL_UNAVAILABLE"
@@ -218,6 +221,7 @@ pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<V
             task["application_timing"] = json!([]);
             task["prompt"] = Value::Null;
             if index == 0 {
+                task["concurrent_tasks"] = json!(super::business_count(tx, slot)?);
                 tx.save_task(&task)?;
                 receipt["task_id"] = task["id"].clone();
             } else {

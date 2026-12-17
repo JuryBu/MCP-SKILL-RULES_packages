@@ -288,17 +288,118 @@ fn dot_displays_the_current_quality_codes_and_does_not_use_a_crossing_interval()
 }
 
 #[test]
+fn loaded_speed_is_visible_without_replacing_idle_calibration() -> Result<()> {
+    let (_temp, app) = crate::test_app()?;
+    save(&app, &calibration_profile())?;
+    app.write(|tx| add_usage(tx, "gemini-work", "gemini_web", "completed", Some(20.0)))?;
+    let mut loaded = row(
+        "gemini_web",
+        "gemini_cdp_stream",
+        "4_carbon",
+        STAMP + 1,
+        Some(46.0),
+    );
+    loaded["concurrent_tasks"] = json!(2);
+    let mut rejected_idle = row(
+        "gemini_web",
+        "gemini_cdp_stream",
+        "4_carbon",
+        STAMP + 2,
+        None,
+    );
+    rejected_idle["concurrent_tasks"] = json!(0);
+    let with = |summary: Value| app.read(|tx| view(&app, tx, &json!({"summary":summary})));
+    let loaded_only = with(json!([loaded, rejected_idle]))?;
+    let service = &loaded_only["providers"]["gemini_web"];
+    near(&service["loaded_sample"]["median_tps"], 46.0);
+    assert_eq!(service["loaded_sample"]["concurrent_tasks"], 2);
+    assert_eq!(service["sample"]["latest_quality"], "bursty");
+    assert!(service["v_cloud"].is_null());
+    assert!(service["speed_ratio"].is_null());
+    near(&service["unscaled"]["output_est"], 440.0);
+    for scenario in ["fixed_work", "proportional"] {
+        assert_eq!(service["scenario_status"][scenario], "loaded_only");
+        assert!(service[scenario].is_null());
+        assert!(loaded_only["pool"][scenario].is_null());
+    }
+
+    let idle = row(
+        "gemini_web",
+        "gemini_cdp_stream",
+        "4_carbon",
+        STAMP,
+        Some(115.0),
+    );
+    let both = with(json!([loaded, rejected_idle, idle]))?;
+    let service = &both["providers"]["gemini_web"];
+    assert!(service["sample"].get("concurrent_tasks").is_none());
+    near(&service["v_cloud"], 115.0);
+    near(&service["speed_ratio"], 1.0);
+    near(&service["loaded_sample"]["median_tps"], 46.0);
+    for scenario in ["fixed_work", "proportional"] {
+        assert_eq!(service["scenario_status"][scenario], "ok");
+        near(&service[scenario]["output_est"], 440.0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dot_pair_with_different_load_in_either_direction_is_observation_only() -> Result<()> {
+    let (_temp, app) = crate::test_app()?;
+    let mut idle_then_loaded = row(
+        "dot",
+        "dot_result_long",
+        "GPT-6.3 Astra",
+        STAMP,
+        Some(100.0),
+    );
+    idle_then_loaded["concurrent_tasks"] = json!(1);
+    idle_then_loaded["first_concurrent_tasks"] = json!(0);
+    let mut loaded_then_idle = idle_then_loaded.clone();
+    loaded_then_idle["concurrent_tasks"] = json!(0);
+    loaded_then_idle["first_concurrent_tasks"] = json!(1);
+    let snapshot = app.read(|tx| {
+        view(
+            &app,
+            tx,
+            &json!({"summary":[idle_then_loaded, loaded_then_idle]}),
+        )
+    })?;
+    let dot = &snapshot["providers"]["dot"];
+    assert!(dot["sample"].is_null());
+    assert!(dot["v_cloud"].is_null());
+    assert!(dot["loaded_sample"].is_null());
+    assert_eq!(dot["load_changed"], true);
+    Ok(())
+}
+
+#[test]
 fn full_board_includes_unfiltered_calibration_even_when_the_profile_is_missing() -> Result<()> {
     let (_temp, app) = crate::test_app()?;
-    app.write(|tx| add_usage(tx, "dot-old", "dot", "completed", Some(10.0)))?;
+    app.write(|tx| {
+        add_usage(tx, "dot-old", "dot", "completed", Some(10.0))?;
+        crate::sampling::records::insert(
+            tx,
+            &json!({
+                "sample_id":"smp_board", "sample_kind":"dot_result_long", "concurrent_tasks":1,
+            }),
+            json!({
+                "provider":"dot","model":"GPT-6.3 Astra","outcome":"completed",
+                "model_reported":true,"sample_quality":"ok","marginal_tps":65.0,
+            }),
+            STAMP,
+        )
+    })?;
     let full = crate::local::dashboard::snapshot(&app, "day", 0, "gemini_web", false)?;
     assert_eq!(full["history"]["total"], 0);
     assert_eq!(full["calibration"]["available"], false);
     assert_eq!(full["calibration"]["scope"], "all_time");
-    near(
-        &full["calibration"]["providers"]["dot"]["active_agent_seconds"],
-        10.0,
-    );
+    let dot = &full["calibration"]["providers"]["dot"];
+    near(&dot["active_agent_seconds"], 10.0);
+    near(&dot["loaded_sample"]["median_tps"], 65.0);
+    assert_eq!(dot["loaded_sample"]["concurrent_tasks"], 1);
+    assert_eq!(dot["scenario_status"]["proportional"], "loaded_only");
+    assert!(dot["v_cloud"].is_null());
     let live = crate::local::dashboard::snapshot(&app, "day", 0, "gemini_web", true)?;
     assert!(live.get("calibration").is_none());
     Ok(())

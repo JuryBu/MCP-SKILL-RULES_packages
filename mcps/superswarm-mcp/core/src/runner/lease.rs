@@ -247,7 +247,7 @@ fn page_capacity(tx: &Tx<'_>, runner: &Runner, inspecting: u64) -> Result<bool> 
     Ok(observed.max(runner.counters.browser_active_pages) + opening < runner.max_browser_pages)
 }
 
-fn slot_limit(account: &Value, policy: &Policy) -> usize {
+pub(super) fn slot_limit(account: &Value, policy: &Policy) -> usize {
     if policy.early_close_verified {
         account["hard_cap"]
             .as_u64()

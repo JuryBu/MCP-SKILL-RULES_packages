@@ -642,7 +642,8 @@ pub(super) fn heartbeat(
     }
     if no_page_directives
         && response["approval_probes"].is_null()
-        && let Some(probe) = speed::dispatch(tx, &runner, &paired, &request.active_leases, at)?
+        && let Some(probe) =
+            speed::dispatch(tx, &runner, &paired, &request.active_leases, policy, at)?
     {
         response["speed_probes"] = json!([probe]);
     }

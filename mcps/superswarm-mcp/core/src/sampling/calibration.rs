@@ -194,6 +194,7 @@ fn provider_view(
     selection: sample::Selection,
 ) -> (Value, [Option<Estimate>; 3]) {
     let cloud = selection.group.as_ref().and_then(|group| group.median_tps);
+    let loaded_only = cloud.is_none() && selection.loaded_group.is_some();
     let seconds = work.seconds();
     let mut data = json!({
         "active_agent_seconds": seconds,
@@ -201,6 +202,8 @@ fn provider_view(
         "timed_tasks": work.timed_tasks,
         "default_model": selection.model,
         "sample": selection.group,
+        "loaded_sample": selection.loaded_group,
+        "load_changed": selection.load_changed,
         "v_cloud": cloud,
         "v_local": null,
         "speed_ratio": null,
@@ -287,7 +290,11 @@ fn provider_view(
     }
     for (index, scenario) in SCENARIOS.into_iter().enumerate() {
         data[scenario] = json!(scenarios[index]);
-        data["scenario_status"][scenario] = json!(reasons[index]);
+        data["scenario_status"][scenario] = json!(if loaded_only && index != 0 {
+            "loaded_only"
+        } else {
+            reasons[index]
+        });
     }
     (data, scenarios)
 }
