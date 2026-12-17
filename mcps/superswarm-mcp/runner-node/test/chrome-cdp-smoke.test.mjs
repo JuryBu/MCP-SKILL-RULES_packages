@@ -976,6 +976,83 @@ function buildBlacklistBlockedScenarioHtml(variant) {
 </html>`;
 }
 
+function buildRemyDelayedPostApprovalHtml(delayMs = 1200) {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Delayed Approval POST RPC Smoke</title></head>
+<body>
+  <user-query>点击后 50ms 乐观置灰但审批 POST 延迟 ${delayMs}ms 才返回 200</user-query>
+  <remy-confirmation-card-v2 class="draft-approval" id="delayedPostCard">
+    <div data-test-id="gem-banner-title-slot"><h3>运行命令</h3></div>
+    <div class="v2-body-content">
+      <div class="body-row">This action has been flagged as potentially unsafe.</div>
+      <div class="collapsed-details">Command: ./run_verify.sh\nCwd: /tmp</div>
+    </div>
+    <div class="button-row">
+      <button id="delayedDenyBtn">不允许</button>
+      <button id="delayedAllowBtn" class="mat-primary" onclick="approveWithDelayedPost()">允许</button>
+    </div>
+  </remy-confirmation-card-v2>
+  <script>
+    function approveWithDelayedPost() {
+      const a = document.getElementById('delayedAllowBtn');
+      const d = document.getElementById('delayedDenyBtn');
+      // 模拟 Gemini 前端 50ms 立即乐观置灰按钮
+      setTimeout(() => {
+        a.disabled = true;
+        a.setAttribute('aria-disabled', 'true');
+        d.disabled = true;
+      }, 50);
+      // 并发一条应被排除的遥测打点 POST（绝不可提前结束等待）
+      fetch('/gen_204?src=click_telemetry', { method: 'POST', body: 'ping' }).catch(() => {});
+      // 模拟跨公网延迟到达并回包的真实审批提交 POST RPC
+      fetch('/api/mock-delayed-approval-rpc?delayMs=${delayMs}', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approved: true }),
+      }).catch(() => {});
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function buildRemyResumedGeneratingApprovalHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Approval Resumed Generating Smoke</title></head>
+<body>
+  <user-query>点击后无独立 POST 但 180ms 后恢复可见 Stop 生成态</user-query>
+  <remy-confirmation-card-v2 class="draft-approval" id="resumedGenCard">
+    <div data-test-id="gem-banner-title-slot"><h3>运行命令</h3></div>
+    <div class="v2-body-content">
+      <div class="body-row">This action has been flagged as potentially unsafe.</div>
+      <div class="collapsed-details">Command: ./run_ws_stream.sh\nCwd: /tmp</div>
+    </div>
+    <div class="button-row">
+      <button id="resumeDenyBtn">不允许</button>
+      <button id="resumeAllowBtn" class="mat-primary" onclick="approveAndResumeGen()">允许</button>
+    </div>
+  </remy-confirmation-card-v2>
+  <button aria-label="停止回答" id="resumeStopBtn" style="display:none">停止回答</button>
+  <script>
+    function approveAndResumeGen() {
+      const a = document.getElementById('resumeAllowBtn');
+      const d = document.getElementById('resumeDenyBtn');
+      setTimeout(() => {
+        a.disabled = true;
+        a.setAttribute('aria-disabled', 'true');
+        d.disabled = true;
+      }, 50);
+      setTimeout(() => {
+        document.getElementById('resumeStopBtn').style.display = 'inline-block';
+      }, 180);
+    }
+  </script>
+</body>
+</html>`;
+}
+
 function buildSpeedSampleIslandHtml(scenario) {
   return `<!doctype html>
 <html>
@@ -1203,6 +1280,9 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
   let browserOnceClickCount = 0;
   let browserAlwaysClickCount = 0;
   let blacklistBlockedClickCount = 0;
+  let delayedRpcStarted = 0;
+  let delayedRpcCompleted = 0;
+  let delayedRpcAborted = 0;
   const htmlServer = http.createServer((req, res) => {
     if (req.url && req.url.startsWith('/_/BardChatUi/data/batchexecute')) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1297,6 +1377,32 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       blacklistBlockedClickCount += 1;
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end('ok');
+      return;
+    }
+    if (req.url && req.url.startsWith('/gen_204')) {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/mock-delayed-approval-rpc')) {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      const delayMs = Math.max(0, Number(u.searchParams.get('delayMs') || 1200));
+      delayedRpcStarted += 1;
+      let finished = false;
+      const timer = setTimeout(() => {
+        if (finished || req.destroyed || res.writableEnded) return;
+        finished = true;
+        delayedRpcCompleted += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true, approved: true }));
+      }, delayMs);
+      req.on('close', () => {
+        if (!finished) {
+          finished = true;
+          clearTimeout(timer);
+          delayedRpcAborted += 1;
+        }
+      });
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1395,6 +1501,18 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     if (req.url && req.url.startsWith('/app/thread_blacklist_blocked_')) {
       const variant = req.url.slice('/app/thread_blacklist_blocked_'.length).split('?')[0];
       res.end(buildBlacklistBlockedScenarioHtml(variant));
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_remy_delayed_post_5000')) {
+      res.end(buildRemyDelayedPostApprovalHtml(5000));
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_remy_delayed_post')) {
+      res.end(buildRemyDelayedPostApprovalHtml(1200));
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_remy_resumed_generating')) {
+      res.end(buildRemyResumedGeneratingApprovalHtml());
       return;
     }
     if (req.url && req.url.startsWith('/speed/')) {
@@ -2096,6 +2214,89 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     } finally {
       await blWatchAdapter.closePage(blOpened.page, blOpened.browser);
     }
+    assert.equal((await listPageTargets()).length, 1);
+
+    //    8N) 防秒关页砍断审批 POST 必红回归（真实系统 Chrome 158，覆盖 4 条完整路径）：
+    //        8N-0 必红基线：模拟旧版一看到乐观 disabled 立刻关页（minDwell=0/maxWait=0/grace=0）-> 1200ms 延迟 POST 被砍断（completed=0）！
+    delayedRpcStarted = 0;
+    delayedRpcCompleted = 0;
+    delayedRpcAborted = 0;
+    const probeLegacyClose = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_delayed_post_legacy_abort',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_remy_delayed_post`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+      postClickMinDwellMs: 0,
+      postClickMaxWaitMs: 0,
+      postClickGraceMs: 0,
+    });
+    assert.equal(probeLegacyClose.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(delayedRpcCompleted, 0, '旧秒关页必砍断 1200ms 延迟审批 POST（completed 必须为 0）');
+    assert.equal((await listPageTargets()).length, 1);
+
+    //        8N-1 正例（全走生产默认值 4000/8000/600）：乐观 50ms disabled + 1200ms 延迟审批 POST + /gen_204 噪声打点 -> 稳等后端 200 落盘！
+    delayedRpcStarted = 0;
+    delayedRpcCompleted = 0;
+    delayedRpcAborted = 0;
+    const probeDelayedPostOk = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_delayed_post_ok',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_remy_delayed_post`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+    });
+    assert.equal(probeDelayedPostOk.probed, true);
+    assert.equal(probeDelayedPostOk.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(probeDelayedPostOk.verifiedBy, 'button_disabled');
+    assert.equal(probeDelayedPostOk.rpcSettleReason, 'post_rpc_2xx', `应稳等延迟 POST 返回 2xx 再关页，实测=${JSON.stringify(probeDelayedPostOk)}`);
+    assert.ok(probeDelayedPostOk.postSettledCount >= 1);
+    assert.ok(probeDelayedPostOk.postClickDwellMs >= 1200, `驻留时长应 >=1200ms，实测=${probeDelayedPostOk.postClickDwellMs}`);
+    assert.equal(delayedRpcCompleted, 1, '后端必须完整收到 1 次审批 POST 并返回 200 OK');
+    assert.equal(delayedRpcAborted, 0, '严禁提前关页砍断在途审批 POST');
+    assert.equal((await listPageTargets()).length, 1);
+
+    //        8N-2 正例（WS/长连无独立 POST，全走生产默认 4000ms 最少驻留）：稳守 >=3800ms 再关页！
+    const probeWsDwell = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_ws_min_dwell',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_remy_cwd_tmp_long`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+    });
+    assert.equal(probeWsDwell.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(probeWsDwell.rpcSettleReason, 'min_dwell_elapsed');
+    assert.equal(probeWsDwell.postSettledCount, 0);
+    assert.ok(probeWsDwell.postClickDwellMs >= 3800, `无 POST 时应强制最少驻留 ~4000ms，实测=${probeWsDwell.postClickDwellMs}`);
+    assert.equal((await listPageTargets()).length, 1);
+
+    //        8N-3 正例（无独立 POST 但恢复可见 Stop 生成态）：触发 generating_resumed 快速放行关页！
+    const probeResumeGen = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_resume_gen_fast',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_remy_resumed_generating`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+    });
+    assert.equal(probeResumeGen.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(probeResumeGen.rpcSettleReason, 'generating_resumed');
+    assert.ok(probeResumeGen.postClickDwellMs < 3500, `恢复可见 Stop 生成态应早于 4000ms 结算，实测=${probeResumeGen.postClickDwellMs}`);
+    assert.equal((await listPageTargets()).length, 1);
+
+    //        8N-4 上限止损保护：5000ms 挂起 POST 受 maxWaitMs 硬上限及时止损不无限挂页！
+    const probeMaxWait = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_delayed_post_max_wait',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_remy_delayed_post_5000`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+      postClickMinDwellMs: 400,
+      postClickMaxWaitMs: 1400,
+      postClickGraceMs: 100,
+    });
+    assert.equal(probeMaxWait.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(probeMaxWait.rpcSettleReason, 'max_wait_timeout');
+    assert.ok(probeMaxWait.postClickDwellMs >= 1300 && probeMaxWait.postClickDwellMs < 3500);
     assert.equal((await listPageTargets()).length, 1);
 
     // 9. 真实 Chrome 158 CDP 双锚流式测速全链路正反例（复刻 Gemini 2026 declared-route-island-page 结构 + 真实流式 HTTP /api/mock-stream-generate）：

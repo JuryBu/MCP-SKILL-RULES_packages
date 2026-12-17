@@ -926,6 +926,34 @@ function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const APPROVAL_POST_IGNORED_RESOURCE_TYPES = Object.freeze(new Set(['image', 'stylesheet', 'font', 'media']));
+const APPROVAL_POST_TELEMETRY_PATH_PATTERN =
+  /\/(?:log|jserror|gen_204|cspreport|play\/log|client_204|beacon|metrics|analytics|telemetry)\b/i;
+
+/**
+ * 判定请求是否属于点击确认卡后发出的同源审批 POST RPC（排除静态资源与遥测打点），
+ * 用于防秒关临时巡检页截断正在跨公网飞行的 Google 审批提交请求。
+ */
+export function isRelevantApprovalPostRequest({
+  method = '',
+  url = '',
+  resourceType = '',
+  pageOrigin = '',
+} = {}) {
+  if (String(method || '').toUpperCase() !== 'POST') return false;
+  if (APPROVAL_POST_IGNORED_RESOURCE_TYPES.has(String(resourceType || '').toLowerCase())) return false;
+  let parsed;
+  try {
+    parsed = new URL(String(url || ''));
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (pageOrigin && parsed.origin !== pageOrigin) return false;
+  if (APPROVAL_POST_TELEMETRY_PATH_PATTERN.test(parsed.pathname)) return false;
+  return true;
+}
+
 /**
  * 将待上传本地文件按扩展名分为媒体类（图片/视频）与文档/代码类，
  * 匹配真实 Gemini 页面中 `accept="image/*,video/*"` 与文档 `input[type="file"]` 分离的上传结构。
@@ -2152,6 +2180,9 @@ class PlaywrightPageAdapter {
     expectedToolName = null,
     blacklistMode = false,
     verifyWaitMs = DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS,
+    postClickMinDwellMs = DEFAULTS.APPROVAL_POST_CLICK_MIN_DWELL_MS,
+    postClickMaxWaitMs = DEFAULTS.APPROVAL_POST_CLICK_MAX_WAIT_MS,
+    postClickGraceMs = DEFAULTS.APPROVAL_POST_SETTLE_GRACE_MS,
   } = {}) {
     if (!Number.isInteger(cardIndex) || cardIndex < 0) {
       return { approved: false, reason: 'invalid_card_index' };
@@ -2229,64 +2260,228 @@ class PlaywrightPageAdapter {
       .catch(() => {});
     await btnLocator.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
     await page.waitForTimeout(80).catch(() => {});
-    const clicked = await btnLocator.click({ timeout: 4000 }).then(() => true).catch(() => false);
-    if (!clicked) {
-      return { approved: false, reason: 'approve_button_click_failed' };
+
+    // 点击前挂载轻量同源 POST RPC 监听（严格在 try/finally 中解绑防泄漏），防止前端乐观置灰按钮后秒关页砍断审批提交请求
+    let pageOrigin = '';
+    try {
+      const curUrl = typeof page?.url === 'function' ? page.url() : '';
+      if (curUrl) pageOrigin = new URL(curUrl).origin;
+    } catch {
+      pageOrigin = '';
+    }
+    const canTrackNetwork = typeof page?.on === 'function' && typeof page?.off === 'function';
+    const trackedRequests = new Set();
+    const inFlightPosts = new Set();
+    let postSettledCount = 0;
+    let postFailedCount = 0;
+
+    const onRequest = (req) => {
+      try {
+        const relevant = isRelevantApprovalPostRequest({
+          method: typeof req?.method === 'function' ? req.method() : '',
+          url: typeof req?.url === 'function' ? req.url() : '',
+          resourceType: typeof req?.resourceType === 'function' ? req.resourceType() : '',
+          pageOrigin,
+        });
+        if (relevant) {
+          trackedRequests.add(req);
+          inFlightPosts.add(req);
+        }
+      } catch {
+        // 忽略单条网络事件解析异常
+      }
+    };
+    const onResponse = (res) => {
+      try {
+        const req = typeof res?.request === 'function' ? res.request() : null;
+        if (!req || !trackedRequests.has(req)) return;
+        inFlightPosts.delete(req);
+        const status = typeof res?.status === 'function' ? Number(res.status()) : 0;
+        if (status >= 200 && status < 300) {
+          postSettledCount += 1;
+        } else {
+          postFailedCount += 1;
+        }
+      } catch {
+        // 忽略响应解析异常
+      }
+    };
+    const onRequestFailed = (req) => {
+      try {
+        if (!req || !trackedRequests.has(req)) return;
+        inFlightPosts.delete(req);
+        postFailedCount += 1;
+      } catch {
+        // 忽略失败事件异常
+      }
+    };
+
+    if (canTrackNetwork) {
+      page.on('request', onRequest);
+      page.on('response', onResponse);
+      page.on('requestfailed', onRequestFailed);
     }
 
-    // 点击后 1.5~2.5s 复核：确认目标卡片消失或对应主按钮已变为 disabled / gem-button-disabled
-    const waitBudget = Math.max(200, Number(verifyWaitMs) || DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS);
-    const deadline = Date.now() + waitBudget;
-    while (true) {
-      const state = await page
-        .evaluate(({ idx, expected, cardSel }) => {
-          const cards = document.querySelectorAll(cardSel);
-          const card = cards[idx];
-          if (!card) return { settled: true, verifiedBy: 'card_removed' };
-          const st = window.getComputedStyle(card);
-          const rect = card.getBoundingClientRect();
-          if (!st || st.display === 'none' || st.visibility === 'hidden' || rect.width === 0 || rect.height === 0) {
-            return { settled: true, verifiedBy: 'card_hidden' };
-          }
-          const btns = Array.from(
-            card.querySelectorAll('[data-test-id="confirmation-buttons-row"] button, .button-row button, .button-group button, button'),
-          );
-          const matched = btns.filter((b) => {
-            const t = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
-            return t.toLowerCase() === expected.toLowerCase();
-          });
-          if (matched.length === 0) {
-            return { settled: true, verifiedBy: 'button_removed' };
-          }
-          const allDisabled = matched.every((b) => {
-            const gemBtn = b.closest('gem-button');
-            return Boolean(
-              b.disabled ||
-              b.hasAttribute('disabled') ||
-              b.getAttribute('aria-disabled') === 'true' ||
-              b.classList?.contains('mat-mdc-button-disabled') ||
-              gemBtn?.classList?.contains('gem-button-disabled') ||
-              gemBtn?.hasAttribute('disabled'),
+    const clickStartedAt = Date.now();
+    try {
+      const clicked = await btnLocator.click({ timeout: 4000 }).then(() => true).catch(() => false);
+      if (!clicked) {
+        return { approved: false, reason: 'approve_button_click_failed' };
+      }
+
+      // 第一阶段（1.5~2.5s）：确认目标卡片消失或对应按钮已变为 disabled / gem-button-disabled
+      const waitBudget = Math.max(200, Number(verifyWaitMs) || DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS);
+      const deadline = Date.now() + waitBudget;
+      let domVerifiedBy = null;
+      while (true) {
+        const state = await page
+          .evaluate(({ idx, expected, cardSel }) => {
+            const cards = document.querySelectorAll(cardSel);
+            const card = cards[idx];
+            if (!card) return { settled: true, verifiedBy: 'card_removed' };
+            const st = window.getComputedStyle(card);
+            const rect = card.getBoundingClientRect();
+            if (!st || st.display === 'none' || st.visibility === 'hidden' || rect.width === 0 || rect.height === 0) {
+              return { settled: true, verifiedBy: 'card_hidden' };
+            }
+            const btns = Array.from(
+              card.querySelectorAll('[data-test-id="confirmation-buttons-row"] button, .button-row button, .button-group button, button'),
             );
-          });
-          if (allDisabled) {
-            return { settled: true, verifiedBy: 'button_disabled' };
+            const matched = btns.filter((b) => {
+              const t = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
+              return t.toLowerCase() === expected.toLowerCase();
+            });
+            if (matched.length === 0) {
+              return { settled: true, verifiedBy: 'button_removed' };
+            }
+            const allDisabled = matched.every((b) => {
+              const gemBtn = b.closest('gem-button');
+              return Boolean(
+                b.disabled ||
+                b.hasAttribute('disabled') ||
+                b.getAttribute('aria-disabled') === 'true' ||
+                b.classList?.contains('mat-mdc-button-disabled') ||
+                gemBtn?.classList?.contains('gem-button-disabled') ||
+                gemBtn?.hasAttribute('disabled'),
+              );
+            });
+            if (allDisabled) {
+              return { settled: true, verifiedBy: 'button_disabled' };
+            }
+            return { settled: false, verifiedBy: null };
+          }, { idx: cardIndex, expected: expectedBtnText, cardSel: CONFIRMATION_CARD_SELECTOR })
+          .catch(() => ({ settled: false, verifiedBy: null }));
+
+        if (state.settled) {
+          domVerifiedBy = state.verifiedBy;
+          break;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          break;
+        }
+        await page.waitForTimeout(Math.min(250, remaining)).catch(() => {});
+      }
+
+      if (!domVerifiedBy) {
+        return { approved: false, reason: 'approval_click_unconfirmed' };
+      }
+
+      // 第二阶段（防秒关页砍断审批 RPC）：
+      // - 若捕获到点击后发出的同源审批 POST 返回 2xx 且无新在途 POST，宽限 graceMs(600ms) 后放行关页；
+      // - 或在无在途 POST 时观测到页面恢复活跃生成态（可见 Stop / 进度指示器），宽限 graceMs 后放行关页；
+      // - 若始终未捕获独立 POST（如走 WS/长连帧），强制最少驻留 minDwellMs(4000ms)；
+      // - 全程严格受 maxWaitMs(8000ms) 硬上限约束，绝不无限挂页。
+      const minDwell = Math.max(0, Number(postClickMinDwellMs ?? DEFAULTS.APPROVAL_POST_CLICK_MIN_DWELL_MS));
+      const maxWait = Math.max(minDwell, Number(postClickMaxWaitMs ?? DEFAULTS.APPROVAL_POST_CLICK_MAX_WAIT_MS));
+      const graceMs = Math.max(0, Number(postClickGraceMs ?? DEFAULTS.APPROVAL_POST_SETTLE_GRACE_MS));
+      const minDwellDeadline = clickStartedAt + minDwell;
+      const maxWaitDeadline = clickStartedAt + maxWait;
+
+      const isPageResumedGenerating = async () => {
+        const gen = await this._probeGeneratingOnce(page).catch(() => ({ isGenerating: false }));
+        if (gen?.isGenerating) return true;
+        return page
+          .evaluate(() => {
+            const sels = 'mat-progress-bar, mat-progress-spinner, [role="progressbar"], [aria-busy="true"], .thinking-indicator, .streaming-indicator';
+            for (const el of document.querySelectorAll(sels)) {
+              const st = window.getComputedStyle(el);
+              if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) return true;
+            }
+            return false;
+          })
+          .catch(() => false);
+      };
+
+      let graceReason = null;
+      let graceDeadline = 0;
+      let rpcSettleReason = 'min_dwell_elapsed';
+
+      while (true) {
+        const now = Date.now();
+        if (now >= maxWaitDeadline) {
+          rpcSettleReason = postSettledCount > 0 && inFlightPosts.size === 0 ? 'post_rpc_2xx' : 'max_wait_timeout';
+          break;
+        }
+
+        if (inFlightPosts.size > 0) {
+          // 仍有在途审批 POST，重置宽限倒计时并继续等待（直至 2xx 或 maxWaitDeadline）
+          graceReason = null;
+          graceDeadline = 0;
+        } else if (postSettledCount > 0) {
+          if (graceReason !== 'post_rpc_2xx') {
+            graceReason = 'post_rpc_2xx';
+            graceDeadline = Math.min(maxWaitDeadline, now + graceMs);
           }
-          return { settled: false, verifiedBy: null };
-        }, { idx: cardIndex, expected: expectedBtnText, cardSel: CONFIRMATION_CARD_SELECTOR })
-        .catch(() => ({ settled: false, verifiedBy: null }));
+          if (now >= graceDeadline) {
+            rpcSettleReason = 'post_rpc_2xx';
+            break;
+          }
+        } else {
+          const resumed = await isPageResumedGenerating();
+          if (resumed && inFlightPosts.size === 0) {
+            if (graceReason !== 'generating_resumed') {
+              graceReason = 'generating_resumed';
+              graceDeadline = Math.min(maxWaitDeadline, now + graceMs);
+            }
+            if (Date.now() >= graceDeadline && inFlightPosts.size === 0) {
+              rpcSettleReason = 'generating_resumed';
+              break;
+            }
+          } else {
+            graceReason = null;
+            graceDeadline = 0;
+            if (now >= minDwellDeadline && inFlightPosts.size === 0) {
+              rpcSettleReason = postFailedCount > 0 ? 'post_rpc_failed_min_dwell' : 'min_dwell_elapsed';
+              break;
+            }
+          }
+        }
 
-      if (state.settled) {
-        return { approved: true, verifiedBy: state.verifiedBy };
+        const nextTarget = graceDeadline > 0
+          ? Math.min(graceDeadline, maxWaitDeadline)
+          : Math.min(now + 200, maxWaitDeadline);
+        const sleepMs = Math.max(40, Math.min(200, nextTarget - Date.now()));
+        await page.waitForTimeout(sleepMs).catch(() => {});
       }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        break;
+
+      const postClickDwellMs = Math.max(0, Date.now() - clickStartedAt);
+      return {
+        approved: true,
+        verifiedBy: domVerifiedBy,
+        rpcSettleReason,
+        postSettledCount,
+        postClickDwellMs,
+      };
+    } finally {
+      if (canTrackNetwork) {
+        page.off('request', onRequest);
+        page.off('response', onResponse);
+        page.off('requestfailed', onRequestFailed);
       }
-      await page.waitForTimeout(Math.min(250, remaining)).catch(() => {});
     }
-
-    return { approved: false, reason: 'approval_click_unconfirmed' };
   }
 
   /**
@@ -2696,6 +2891,9 @@ export class GeminiDriver {
     allowAutoApproveBlacklist = false,
     settleWaitMs = DEFAULTS.APPROVAL_PROBE_SETTLE_WAIT_MS,
     verifyWaitMs = DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS,
+    postClickMinDwellMs = DEFAULTS.APPROVAL_POST_CLICK_MIN_DWELL_MS,
+    postClickMaxWaitMs = DEFAULTS.APPROVAL_POST_CLICK_MAX_WAIT_MS,
+    postClickGraceMs = DEFAULTS.APPROVAL_POST_SETTLE_GRACE_MS,
   } = {}) {
     let cards = null;
     if (typeof adapter.inspectApprovalCards === 'function') {
@@ -2746,6 +2944,9 @@ export class GeminiDriver {
         expectedToolName: evaluation.toolName || null,
         blacklistMode: Boolean(allowAutoApproveBlacklist),
         verifyWaitMs,
+        postClickMinDwellMs,
+        postClickMaxWaitMs,
+        postClickGraceMs,
       });
       if (clickRes?.approved === true) {
         return {
@@ -2755,6 +2956,9 @@ export class GeminiDriver {
           toolName: evaluation.toolName || null,
           clicked: true,
           verifiedBy: clickRes.verifiedBy || 'confirmed',
+          rpcSettleReason: clickRes.rpcSettleReason ?? null,
+          postSettledCount: Number.isInteger(clickRes.postSettledCount) ? clickRes.postSettledCount : 0,
+          postClickDwellMs: Number.isFinite(Number(clickRes.postClickDwellMs)) ? Math.round(Number(clickRes.postClickDwellMs)) : null,
           reason: evaluation.approvalKind === APPROVAL_KINDS.SUPERSWARM_MCP_TOOL
             ? 'superswarm_mcp_tool_auto_approved'
             : (evaluation.approvalKind === APPROVAL_KINDS.CLOUD_TOOL_ACTION
@@ -2937,6 +3141,9 @@ export class GeminiDriver {
             outcome: approvalCheck.outcome,
             approval_kind: approvalCheck.approvalKind,
             mcp_tool_name: approvalCheck.toolName || null,
+            rpc_settle_reason: approvalCheck.rpcSettleReason ?? null,
+            post_settled_count: Number.isInteger(approvalCheck.postSettledCount) ? approvalCheck.postSettledCount : 0,
+            post_click_dwell_ms: Number.isFinite(Number(approvalCheck.postClickDwellMs)) ? approvalCheck.postClickDwellMs : null,
             reason: approvalCheck.reason,
           });
           throw new FollowUpApprovalInterceptError(
@@ -3438,6 +3645,9 @@ export class GeminiDriver {
     settleWaitMs = null,
     verifyWaitMs = null,
     idleVerifyWaitMs = null,
+    postClickMinDwellMs = null,
+    postClickMaxWaitMs = null,
+    postClickGraceMs = null,
   } = {}) {
     if (!chatUrl || !String(chatUrl).trim()) {
       return {
@@ -3521,6 +3731,9 @@ export class GeminiDriver {
         allowAutoApproveBlacklist: Boolean(allowAutoApproveBlacklist),
         settleWaitMs: Number(settleWaitMs ?? this.config.approvalProbeSettleWaitMs ?? DEFAULTS.APPROVAL_PROBE_SETTLE_WAIT_MS),
         verifyWaitMs: Number(verifyWaitMs ?? this.config.approvalClickVerifyWaitMs ?? DEFAULTS.APPROVAL_CLICK_VERIFY_WAIT_MS),
+        postClickMinDwellMs: Number(postClickMinDwellMs ?? this.config.approvalPostClickMinDwellMs ?? DEFAULTS.APPROVAL_POST_CLICK_MIN_DWELL_MS),
+        postClickMaxWaitMs: Number(postClickMaxWaitMs ?? this.config.approvalPostClickMaxWaitMs ?? DEFAULTS.APPROVAL_POST_CLICK_MAX_WAIT_MS),
+        postClickGraceMs: Number(postClickGraceMs ?? this.config.approvalPostSettleGraceMs ?? DEFAULTS.APPROVAL_POST_SETTLE_GRACE_MS),
       });
 
       if (checkRes.outcome === APPROVAL_OUTCOMES.CLEAR) {
@@ -3557,6 +3770,9 @@ export class GeminiDriver {
         toolName: checkRes.toolName || null,
         clicked: Boolean(checkRes.clicked),
         verifiedBy: checkRes.verifiedBy || null,
+        rpcSettleReason: checkRes.rpcSettleReason ?? null,
+        postSettledCount: Number.isInteger(checkRes.postSettledCount) ? checkRes.postSettledCount : 0,
+        postClickDwellMs: Number.isFinite(Number(checkRes.postClickDwellMs)) ? checkRes.postClickDwellMs : null,
         reason: checkRes.reason,
         launchedTemporarily,
       };

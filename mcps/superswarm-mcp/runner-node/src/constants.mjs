@@ -105,6 +105,9 @@ export const DEFAULTS = Object.freeze({
   MAX_AUTO_APPROVALS_PER_TASK: 8, // 单任务自动放行上限防死循环（沙箱命令、官方 MCP 工具与黑名单模式云端能力共享单任务上限）
   APPROVAL_PROBE_SETTLE_WAIT_MS: 2500, // 巡检打开历史会话页时的 SPA 水合等待上限
   APPROVAL_CLICK_VERIFY_WAIT_MS: 1800, // 点击「允许」后复核按钮变禁用或消失的等待上限（1.5~2.5s）
+  APPROVAL_POST_CLICK_MIN_DWELL_MS: 4000, // 点击生效后若未捕获独立审批 POST（如 WS/长连帧），强制最少驻留毫秒数防秒关页砍断提交
+  APPROVAL_POST_CLICK_MAX_WAIT_MS: 8000, // 点击生效后等待在途审批 POST 落盘的硬上限毫秒数（防无限挂页）
+  APPROVAL_POST_SETTLE_GRACE_MS: 600, // 审批 POST 返回 2xx 或恢复生成态后的二次落盘宽限毫秒数
   APPROVAL_IDLE_VERIFY_WAIT_MS: 2500, // 静默巡检二次复核网页确已停笔无增长的等待时长（覆盖工具切换与思考停顿防误报）
   HEARTBEAT_INTERVAL_SEC: 15,
   OFFLINE_THRESHOLD_SEC: 60,

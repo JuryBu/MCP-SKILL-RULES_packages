@@ -72,6 +72,7 @@ import {
   GeminiDriver,
   hasValidSandboxCwd,
   isAllowedSandboxCwdPath,
+  isRelevantApprovalPostRequest,
   isSpecificChatUrl,
   isTaskOnboardingDialog,
   matchBlacklistHardGuard,
@@ -5245,6 +5246,152 @@ test('黑名单硬护栏模式：默认严格关闭、四类高危必红拦截�
     const p3 = await engine.handleApprovalProbe({ task_id: 'task_bl_limit', lease_generation: 1, slot_id: 'gemini-1' }, { heartbeatSeq: 13 });
     assert.equal(p3.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
     assert.equal(clickLog.length, 2, '达到 max_auto_approvals_per_task 后严禁再点击');
+    assert.equal(gw.privacyViolations.length, 0);
+    gateway.destroy();
+  } finally {
+    await gw.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('审批点击防秒关页砍断 POST：同源 RPC 过滤正反例与 approval_probe_completed 脱敏观测字段', async () => {
+  const origin = 'https://gemini.google.com';
+  // 1. 正例：同源业务 POST RPC 放行
+  assert.equal(
+    isRelevantApprovalPostRequest({
+      method: 'POST',
+      url: 'https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=approve',
+      resourceType: 'xhr',
+      pageOrigin: origin,
+    }),
+    true,
+  );
+  assert.equal(
+    isRelevantApprovalPostRequest({
+      method: 'post',
+      url: 'https://gemini.google.com/u/0/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate',
+      resourceType: 'fetch',
+      pageOrigin: origin,
+    }),
+    true,
+  );
+  // 2. 反例：GET、跨源、静态资源与遥测打点一律排除
+  for (const bad of [
+    { method: 'GET', url: 'https://gemini.google.com/_/BardChatUi/data/batchexecute', resourceType: 'xhr', pageOrigin: origin },
+    { method: 'POST', url: 'https://play.google.com/log', resourceType: 'fetch', pageOrigin: origin },
+    { method: 'POST', url: 'https://gemini.google.com/gen_204?e=1', resourceType: 'fetch', pageOrigin: origin },
+    { method: 'POST', url: 'https://gemini.google.com/jserror', resourceType: 'fetch', pageOrigin: origin },
+    { method: 'POST', url: 'https://gemini.google.com/play/log', resourceType: 'fetch', pageOrigin: origin },
+    { method: 'POST', url: 'https://gemini.google.com/api/metrics', resourceType: 'fetch', pageOrigin: origin },
+    { method: 'POST', url: 'https://gemini.google.com/api/icon.png', resourceType: 'image', pageOrigin: origin },
+  ]) {
+    assert.equal(isRelevantApprovalPostRequest(bad), false, `应排除非审批 RPC 请求: ${bad.method} ${bad.url}`);
+  }
+
+  // 3. 验证 approval_probe_completed 事件落盘 rpc_settle_reason / post_settled_count / post_click_dwell_ms 且 6 键出站契约零漂移
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm_rpc_settle_audit_'));
+  const gw = new MockGatewayServer({ earlyCloseVerified: true });
+  try {
+    await gw.start();
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      allowHttpLocalhost: true,
+      logicalIngressUrls: [gw.baseUrl],
+      runnerToken: 'test-runner-token',
+      autoApproveSandboxRunCommand: true,
+      slots: [{ slot_id: 'gemini-1', cdp_port: 19243, keep_warm: true }],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    ledger.load();
+    const memoryGuard = {
+      evaluateAdmission: () => ({
+        admitNewDispatch: true,
+        reason: ADMIT_REASONS.OK,
+        availRamMb: 8192,
+        totalRamMb: 24576,
+        memLoadPct: 50,
+        minAvailRamMb: 3584,
+        memoryPressure: 'normal',
+        activePages: 0,
+        maxBrowserPages: 2,
+        source: 'mock',
+      }),
+    };
+    const jobLauncher = { getMode: () => 'mock', killAll: async () => {} };
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    chromePool.getExistingSlotCdp = async () => ({ slotId: 'gemini-1', cdpPort: 19243, wsEndpoint: 'ws://127.0.0.1:19243', reused: true });
+    chromePool.ensureSlotBrowser = async () => ({ slotId: 'gemini-1', cdpPort: 19243, wsEndpoint: 'ws://127.0.0.1:19243', reused: true });
+    const pageAdapter = {
+      async openPage() {
+        return { page: { url: () => 'https://gemini.google.com/app/thread_rpc_1', isClosed: () => false }, browser: null };
+      },
+      async inspectPage() {
+        return { url: 'https://gemini.google.com/app/thread_rpc_1', title: 'Gemini', bodyText: 'ok' };
+      },
+      async inspectApprovalCards() {
+        return [{
+          cardIndex: 0,
+          isRemyConfirmationCard: true,
+          isIslandConfirmationCard: false,
+          visible: true,
+          inSidenav: false,
+          titleText: '运行命令',
+          bodyRowText: 'This action has been flagged as potentially unsafe.',
+          detailsText: 'Command: ./solve\nCwd: /tmp',
+          buttons: [
+            { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+            { text: '允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+          ],
+        }];
+      },
+      async clickSandboxApprovalButton() {
+        return {
+          approved: true,
+          verifiedBy: 'button_disabled',
+          rpcSettleReason: 'post_rpc_2xx',
+          postSettledCount: 1,
+          postClickDwellMs: 1842,
+        };
+      },
+      async closePage() {},
+    };
+    const driver = new GeminiDriver({ config: cfg, chromePool, eventLogger, pageAdapter });
+    const gateway = new GatewayClient({ config: cfg });
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver,
+      eventLogger,
+    });
+    await engine.registerAndReconcile();
+    ledger.recordIntent({
+      taskId: 'task_rpc_audit_1',
+      slotId: 'gemini-1',
+      leaseGeneration: 1,
+      messageSeq: 0,
+      opId: 'op_rpc_1',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+    });
+    ledger.setChatUrl('task_rpc_audit_1', 'https://gemini.google.com/app/thread_rpc_1');
+
+    const res = await engine.handleApprovalProbe(
+      { task_id: 'task_rpc_audit_1', lease_generation: 1, slot_id: 'gemini-1' },
+      { heartbeatSeq: 77 },
+    );
+    assert.equal(res.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(Object.keys(gw.approvalReports.at(-1).body).length, 6, '出站 approval_report 必须严守 6 键契约零改动');
+
+    const events = fs.readFileSync(cfg.paths.eventLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const probeEvt = events.find((e) => e.event_type === 'approval_probe_completed' && e.details?.task_id === 'task_rpc_audit_1');
+    assert.ok(probeEvt);
+    assert.equal(probeEvt.details.rpc_settle_reason, 'post_rpc_2xx');
+    assert.equal(probeEvt.details.post_settled_count, 1);
+    assert.equal(probeEvt.details.post_click_dwell_ms, 1842);
     assert.equal(gw.privacyViolations.length, 0);
     gateway.destroy();
   } finally {
