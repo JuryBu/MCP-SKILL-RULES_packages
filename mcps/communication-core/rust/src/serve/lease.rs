@@ -244,6 +244,19 @@ where
     P: FnMut(u16, &str) -> TcpPortState,
     L: FnMut(u16) -> Option<bool>,
 {
+    // Authoritative OS TCP listener table fast path (covers both IPv4 & IPv6 on Windows via
+    // double-sampled GetExtendedTcpTable in ~45ms, avoiding ~2s per-family loopback SYN
+    // retransmit stalls on closed ports). Falls back to active dual-stack probe when unavailable.
+    match os_listeners_empty(port) {
+        Some(true) => return Ok(()),
+        Some(false) => {
+            return Err(LeaseError::Locked(format!(
+                "previous port {port} still has active OS listener"
+            )));
+        }
+        None => {}
+    }
+
     if port_probe(port, "127.0.0.1") != TcpPortState::Closed {
         return Err(LeaseError::Locked(format!(
             "previous port {port} still listening or unknown on 127.0.0.1"
@@ -254,15 +267,9 @@ where
         TcpPortState::Listening => Err(LeaseError::Locked(format!(
             "previous port {port} still listening on ::1"
         ))),
-        TcpPortState::Unknown => {
-            if os_listeners_empty(port) == Some(true) {
-                Ok(())
-            } else {
-                Err(LeaseError::Locked(format!(
-                    "previous port {port} ipv6 state unknown without confirmed empty OS listeners"
-                )))
-            }
-        }
+        TcpPortState::Unknown => Err(LeaseError::Locked(format!(
+            "previous port {port} ipv6 state unknown without confirmed empty OS listeners"
+        ))),
     }
 }
 
@@ -969,6 +976,43 @@ mod tests {
                 TcpPortState::Unknown
             },
             |_port| Some(false),
+        )
+        .is_err());
+
+        // Authoritative OS listener table empty fast path must NOT invoke slow loopback probe
+        let mut probe_calls = 0usize;
+        assert!(verify_port_closed_with(
+            54321,
+            |_port, _host| {
+                probe_calls += 1;
+                TcpPortState::Closed
+            },
+            |_port| Some(true),
+        )
+        .is_ok());
+        assert_eq!(probe_calls, 0);
+
+        // When OS listener table is unavailable (None), fall back strictly to dual-stack probe
+        let mut fallback_hosts: Vec<String> = Vec::new();
+        assert!(verify_port_closed_with(
+            54321,
+            |_port, host| {
+                fallback_hosts.push(host.to_string());
+                TcpPortState::Closed
+            },
+            |_port| None,
+        )
+        .is_ok());
+        assert_eq!(fallback_hosts, vec!["127.0.0.1", "::1"]);
+
+        assert!(verify_port_closed_with(
+            54321,
+            |_port, host| if host == "127.0.0.1" {
+                TcpPortState::Closed
+            } else {
+                TcpPortState::Unknown
+            },
+            |_port| None,
         )
         .is_err());
     }

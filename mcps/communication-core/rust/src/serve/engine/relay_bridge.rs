@@ -2185,21 +2185,100 @@ pub async fn bootstrap_cloud_relay(
     let Some(ref cloud_cfg_path) = cr_cfg.cloud_config_path else {
         return Ok(None);
     };
-    let raw = fs::read_to_string(cloud_cfg_path)
-        .map_err(|e| format!("read cloudConfigPath failed: {e}"))?;
-    let cloud_json: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("parse cloudConfigPath failed: {e}"))?;
+    if engine.shutdown.is_cancelled() {
+        return Ok(None);
+    }
 
-    let cluster_secret = cloud_json
-        .get("cluster_secret")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "cloudConfigPath missing cluster_secret".to_string())?
-        .to_string();
     let local_machine = engine.local_machine_id.clone();
     let local_peer_id = format!("M_{local_machine}");
+    let cloud_cfg_path_owned = cloud_cfg_path.clone();
+    let dep_owned = deployment.clone();
+    let ring_path = cr_cfg
+        .ring_store_path
+        .clone()
+        .unwrap_or_else(|| engine.state_dir.join("relay-ring.sqlite"));
+    let staging_root = cr_cfg
+        .staging_root
+        .clone()
+        .unwrap_or_else(|| engine.state_dir.join("relay-staging"));
+    let local_machine_bg = local_machine.clone();
+    let state_dir_bg = engine.state_dir.clone();
 
-    let (peers, profile_onebot, peer_policies) = load_peers_and_onebot(&local_machine, deployment);
-    if peers.is_empty() {
+    // Perform all blocking disk I/O (config JSON, profile file, staging dir, board roots, SQLite ring open)
+    // off the Tokio async worker threads and cancel promptly on graceful shutdown.
+    let prep = tokio::select! {
+        biased;
+        _ = engine.shutdown.cancelled() => return Ok(None),
+        res = tokio::task::spawn_blocking(move || -> Result<Option<_>, String> {
+            let raw = fs::read_to_string(&cloud_cfg_path_owned)
+                .map_err(|e| format!("read cloudConfigPath failed: {e}"))?;
+            let cloud_json: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+                .map_err(|e| format!("parse cloudConfigPath failed: {e}"))?;
+            let cluster_secret = cloud_json
+                .get("cluster_secret")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "cloudConfigPath missing cluster_secret".to_string())?
+                .to_string();
+            let (peers, profile_onebot, peer_policies) = load_peers_and_onebot(&local_machine_bg, &dep_owned);
+            if peers.is_empty() {
+                return Ok(None);
+            }
+            let ring = RelayRingStore::open(&ring_path)
+                .map_err(|e| format!("open relay ring store failed: {e}"))?
+                .into_shared();
+            fs::create_dir_all(&staging_root)
+                .map_err(|e| format!("create staging_root failed: {e}"))?;
+            let mut board_storage_roots: Vec<PathBuf> = Vec::new();
+            let mut sanitized_attachment_roots: Vec<PathBuf> = Vec::new();
+            if let Some(ref b) = dep_owned.boards {
+                let mut raw_roots = b.allowed_upload_roots.clone();
+                if b.enabled {
+                    for br in [state_dir_bg.join("boards"), state_dir_bg.join("boards-archive")] {
+                        let _ = fs::create_dir_all(&br);
+                        if let Ok(meta) = fs::symlink_metadata(&br) {
+                            if !is_symlink_or_reparse(&meta) && meta.file_type().is_dir() {
+                                if let Ok(canon) = fs::canonicalize(&br) {
+                                    if !board_storage_roots.contains(&canon) {
+                                        board_storage_roots.push(canon.clone());
+                                    }
+                                    raw_roots.push(canon);
+                                }
+                            }
+                        }
+                    }
+                }
+                sanitized_attachment_roots = sanitize_existing_attachment_roots(&raw_roots);
+            }
+            Ok(Some((
+                cloud_json,
+                cluster_secret,
+                peers,
+                profile_onebot,
+                peer_policies,
+                ring,
+                staging_root,
+                board_storage_roots,
+                sanitized_attachment_roots,
+            )))
+        }) => {
+            res.map_err(|e| format!("relay bootstrap prep task failed: {e}"))??
+        }
+    };
+    let Some((
+        cloud_json,
+        cluster_secret,
+        peers,
+        profile_onebot,
+        peer_policies,
+        ring,
+        staging_root,
+        board_storage_roots,
+        sanitized_attachment_roots,
+    )) = prep
+    else {
+        return Ok(None);
+    };
+    if engine.shutdown.is_cancelled() {
         return Ok(None);
     }
     engine.set_relay_peer_policies(peer_policies);
@@ -2216,23 +2295,21 @@ pub async fn bootstrap_cloud_relay(
         pool_cfg.endpoint_overrides = overrides.clone();
     }
     pool_cfg.connect_timeout = Duration::from_millis(cr_cfg.connect_timeout_ms.unwrap_or(4_000));
+    pool_cfg.startup_cancel = Some(engine.shutdown.clone());
 
-    let ring_path = cr_cfg
-        .ring_store_path
-        .clone()
-        .unwrap_or_else(|| engine.state_dir.join("relay-ring.sqlite"));
-    let ring = RelayRingStore::open(&ring_path)
-        .map_err(|e| format!("open relay ring store failed: {e}"))?
-        .into_shared();
-
-    let staging_root = cr_cfg
-        .staging_root
-        .clone()
-        .unwrap_or_else(|| engine.state_dir.join("relay-staging"));
-    fs::create_dir_all(&staging_root).map_err(|e| format!("create staging_root failed: {e}"))?;
-
-    // Start LAN 19443 direct mesh (non-fatal if port unavailable)
-    let lan_mesh = start_optional_lan(&local_machine, &local_peer_id, &cluster_secret, &staging_root, &peers).await;
+    // Start LAN 19443 direct mesh (non-fatal if port unavailable; cancel-aware on shutdown)
+    let lan_mesh = tokio::select! {
+        biased;
+        _ = engine.shutdown.cancelled() => return Ok(None),
+        lan = start_optional_lan(&local_machine, &local_peer_id, &cluster_secret, &staging_root, &peers) => lan,
+    };
+    if engine.shutdown.is_cancelled() {
+        if let Some(lan) = lan_mesh {
+            let _ = tokio::time::timeout(Duration::from_secs(1), lan.close()).await;
+        }
+        return Ok(None);
+    }
+    let lan_for_cancel = lan_mesh.clone();
 
     let mut opts = CloudRelayTransportOptions::new(peers.clone(), staging_root);
     if let Some(max_att) = cr_cfg.max_attachment_bytes {
@@ -2242,34 +2319,31 @@ pub async fn bootstrap_cloud_relay(
         opts.limits.max_extracted_bytes = max_total.clamp(opts.limits.max_file_bytes, 1536 * 1024 * 1024);
         opts.limits.max_bundle_bytes = opts.limits.max_extracted_bytes.saturating_add(4 * 1024 * 1024);
     }
-    let mut board_storage_roots: Vec<PathBuf> = Vec::new();
-    let mut sanitized_attachment_roots: Vec<PathBuf> = Vec::new();
-    if let Some(ref b) = deployment.boards {
-        let mut raw_roots = b.allowed_upload_roots.clone();
-        if b.enabled {
-            for br in [
-                engine.state_dir.join("boards"),
-                engine.state_dir.join("boards-archive"),
-            ] {
-                let _ = fs::create_dir_all(&br);
-                if let Ok(meta) = fs::symlink_metadata(&br) {
-                    if !is_symlink_or_reparse(&meta) && meta.file_type().is_dir() {
-                        if let Ok(canon) = fs::canonicalize(&br) {
-                            if !board_storage_roots.contains(&canon) {
-                                board_storage_roots.push(canon.clone());
-                            }
-                            raw_roots.push(canon);
-                        }
-                    }
-                }
-            }
-        }
-        sanitized_attachment_roots = sanitize_existing_attachment_roots(&raw_roots);
+    if deployment.boards.is_some() {
         opts.allowed_attachment_roots = sanitized_attachment_roots.clone();
     }
-    let cloud_transport = CloudRelayTransport::start(pool_cfg, ring, opts, lan_mesh)
-        .await
-        .map_err(|e| format!("start CloudRelayTransport failed: {e}"))?;
+
+    // `pool_cfg.startup_cancel` drains & closes `CloudRelayPool` internally on shutdown
+    // instead of dropping detached worker tasks via an outer `select!`.
+    let cloud_transport = match CloudRelayTransport::start(pool_cfg, ring, opts, lan_mesh).await {
+        Ok(t) => t,
+        Err(e) => {
+            if let Some(lan) = lan_for_cancel {
+                let _ = tokio::time::timeout(Duration::from_secs(1), lan.close()).await;
+            }
+            if engine.shutdown.is_cancelled() && e.code == "ABORT_ERR" {
+                return Ok(None);
+            }
+            return Err(format!("start CloudRelayTransport failed: {e}"));
+        }
+    };
+
+    // If graceful shutdown raced right as CloudRelayTransport finished starting, close it
+    // cleanly without attaching or spawning worker loops.
+    if engine.shutdown.is_cancelled() {
+        let _ = tokio::time::timeout(Duration::from_secs(1), cloud_transport.close()).await;
+        return Ok(None);
+    }
 
     // Optional native OneBot fallback (zero external napcat-runtime!)
     let fallback_backend: Option<Arc<dyn RelayBackend>> = if let Some(ob) = profile_onebot {
@@ -2299,10 +2373,22 @@ pub async fn bootstrap_cloud_relay(
         policy.allowed_attachment_roots = sanitized_attachment_roots;
     }
 
-    let fallback_transport = Arc::new(
-        FallbackRelayTransport::with_policy(cloud_transport, fallback_backend, policy)
-            .map_err(|e| format!("build FallbackRelayTransport failed: {e}"))?,
-    );
+    let fallback_transport = match FallbackRelayTransport::with_policy(
+        Arc::clone(&cloud_transport) as Arc<dyn RelayBackend>,
+        fallback_backend,
+        policy,
+    ) {
+        Ok(ft) => Arc::new(ft),
+        Err(e) => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), cloud_transport.close()).await;
+            return Err(format!("build FallbackRelayTransport failed: {e}"));
+        }
+    };
+
+    if engine.shutdown.is_cancelled() {
+        let _ = tokio::time::timeout(Duration::from_secs(1), fallback_transport.close()).await;
+        return Ok(None);
+    }
 
     let peer_machines: Vec<String> = peers.iter().map(|p| p.machine_id.clone()).collect();
     let bridge = M4RelayBridge::new_with_board_storage_roots(

@@ -21,7 +21,7 @@ use crate::win32_discover::normalize_win_path;
 use crate::win32_discover::{unix_ms_to_iso, win32};
 
 const MAX_RECORD_BYTES: u64 = 65_536;
-const DEFAULT_READINESS_TIMEOUT_MS: u64 = 40_000;
+const DEFAULT_READINESS_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_NODE_OPTIONS: &[&str] = &["--max-old-space-size=384", "--max-semi-space-size=8"];
 
 #[derive(Debug, Clone, Args)]
@@ -1095,6 +1095,18 @@ fn append_diagnostic_line(path: &Path, json_line: &str) {
     }
 }
 
+fn is_child_still_starting(spec: &LauncherSpec, child_pid: u32) -> bool {
+    let ep_lock = PathBuf::from(format!("{}.runtime-lock", spec.endpoint_file));
+    let state_lock = PathBuf::from(format!("{}.runtime-lock", spec.state_dir));
+    let matches_starting = |p: &Path| {
+        read_record_at(p)
+            .ok()
+            .flatten()
+            .is_some_and(|snap| snap.record.pid == child_pid && snap.record.state == "starting")
+    };
+    matches_starting(&state_lock) && matches_starting(&ep_lock)
+}
+
 fn read_stderr_tail(stderr_tail: &Arc<Mutex<String>>) -> String {
     stderr_tail
         .lock()
@@ -1276,7 +1288,7 @@ pub async fn run(args: LaunchArgs) -> i32 {
 
     let stderr_tail = Arc::new(Mutex::new(String::new()));
     let stderr_clone = Arc::clone(&stderr_tail);
-    if let Some(mut stderr) = child.stderr.take() {
+    let mut stderr_handle = child.stderr.take().map(|mut stderr| {
         tokio::spawn(async move {
             let mut buf = [0u8; 1024];
             while let Ok(n) = stderr.read(&mut buf).await {
@@ -1296,11 +1308,13 @@ pub async fn run(args: LaunchArgs) -> i32 {
                     }
                 }
             }
-        });
-    }
+        })
+    });
 
-    let timeout = Duration::from_millis(spec.effective_readiness_timeout_ms());
-    let deadline = Instant::now() + timeout;
+    let readiness_timeout_ms = spec.effective_readiness_timeout_ms();
+    let timeout = Duration::from_millis(readiness_timeout_ms);
+    let wait_started = Instant::now();
+    let deadline = wait_started + timeout;
     let mut exited_early: Option<i32> = None;
 
     while !listening.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
@@ -1317,10 +1331,27 @@ pub async fn run(args: LaunchArgs) -> i32 {
         }
     }
 
-    let readiness_timed_out =
-        !listening.load(std::sync::atomic::Ordering::Acquire) && exited_early.is_none();
+    // Re-check whether the child exited right at the deadline boundary before attributing to timeout.
+    if exited_early.is_none() {
+        if let Ok(Some(status)) = child.try_wait() {
+            exited_early = Some(status.code().unwrap_or(1));
+        }
+    }
+
     let inspection = inspect_core(&spec);
-    let started = inspection.status == "running" && inspection.pid == Some(child_pid);
+    if exited_early.is_none() && inspection.status != "running" {
+        if let Ok(Some(status)) = child.try_wait() {
+            exited_early = Some(status.code().unwrap_or(1));
+        }
+    }
+    let started = exited_early.is_none()
+        && inspection.status == "running"
+        && inspection.pid == Some(child_pid);
+    // Avoid false-abort race when child finished publishing its listening endpoint right at the
+    // deadline boundary before the stdout reader flipped the atomic flag.
+    let readiness_timed_out = !started
+        && !listening.load(std::sync::atomic::Ordering::Acquire)
+        && exited_early.is_none();
 
     let receipt = LaunchReceipt {
         at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -1333,14 +1364,22 @@ pub async fn run(args: LaunchArgs) -> i32 {
     println!("{receipt_line}");
     append_diagnostic_line(&diag_log, &receipt_line);
 
-    if (readiness_timed_out || inspection.status != "running") && exited_early.is_none() {
+    if (readiness_timed_out || !started) && exited_early.is_none() {
+        let child_still_starting = child_pid != 0 && is_child_still_starting(&spec, child_pid);
+        let elapsed_ms = wait_started.elapsed().as_millis() as u64;
         graceful_stop_child(&mut child, rust_serve).await;
+        if let Some(h) = stderr_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(120), h).await;
+        }
         let tail = read_stderr_tail(&stderr_tail);
         let abort_rec = serde_json::json!({
             "at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
             "mode": "--readiness-abort",
             "pid": child_pid,
             "readiness_timed_out": readiness_timed_out,
+            "readiness_timeout_ms": readiness_timeout_ms,
+            "elapsed_ms": elapsed_ms,
+            "child_still_starting": child_still_starting,
             "inspection_status": inspection.status,
             "inspection_reason": inspection.reason,
             "stderr_tail": tail,
@@ -1349,7 +1388,7 @@ pub async fn run(args: LaunchArgs) -> i32 {
         return 3;
     }
 
-    let mut exit_code = if inspection.status == "running" { 0 } else { 3 };
+    let mut exit_code = if started { 0 } else { 3 };
 
     let child_exit_code = if let Some(code) = exited_early {
         code
@@ -1359,6 +1398,9 @@ pub async fn run(args: LaunchArgs) -> i32 {
 
     if child_exit_code != 0 {
         exit_code = child_exit_code;
+        if let Some(h) = stderr_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(120), h).await;
+        }
         let tail = read_stderr_tail(&stderr_tail);
         let exit_rec = serde_json::json!({
             "at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),

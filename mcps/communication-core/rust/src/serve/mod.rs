@@ -5,12 +5,107 @@
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
 use clap::Args;
-use serde_json::json;
+use serde_json::{json, Value};
+
+const SLOW_STARTUP_PHASE_MS: u64 = 5_000;
+
+struct RelayBootstrapGuard(Arc<CoreEngine>);
+
+impl Drop for RelayBootstrapGuard {
+    fn drop(&mut self) {
+        self.0.finish_relay_bootstrap();
+    }
+}
+
+/// Lightweight watchdog thread active ONLY prior to `listening`: emits a sanitized
+/// `startup_phase_in_progress` line to stderr if any pre-listening phase stalls beyond
+/// `SLOW_STARTUP_PHASE_MS`, so supervisor `--readiness-abort` captures the exact stalled phase.
+struct StartupPhaseWatchdog {
+    state: Arc<Mutex<(&'static str, Instant, bool)>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StartupPhaseWatchdog {
+    fn start(initial_phase: &'static str) -> Self {
+        let state = Arc::new(Mutex::new((initial_phase, Instant::now(), false)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let st_bg = Arc::clone(&state);
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("comm-core-boot-watchdog".to_string())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Ok(mut guard) = st_bg.lock() {
+                        let elapsed_ms = guard.1.elapsed().as_millis() as u64;
+                        if !guard.2 && elapsed_ms >= SLOW_STARTUP_PHASE_MS {
+                            guard.2 = true;
+                            let phase = guard.0;
+                            drop(guard);
+                            eprintln!(
+                                "{}",
+                                json!({
+                                    "event": "startup_phase_in_progress",
+                                    "phase": phase,
+                                    "elapsed_ms": elapsed_ms,
+                                })
+                            );
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            state,
+            stop,
+            handle,
+        }
+    }
+
+    fn set_phase(&self, phase: &'static str) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = (phase, Instant::now(), false);
+        }
+    }
+
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for StartupPhaseWatchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+fn note_startup_phase(phase: &str, started: Instant) -> u64 {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if elapsed_ms >= SLOW_STARTUP_PHASE_MS {
+        eprintln!(
+            "{}",
+            json!({
+                "event": "startup_slow_phase",
+                "phase": phase,
+                "elapsed_ms": elapsed_ms,
+            })
+        );
+    }
+    elapsed_ms
+}
 
 pub mod channels;
 pub mod config;
@@ -165,6 +260,8 @@ pub async fn run(args: ServeArgs) -> i32 {
 }
 
 async fn run_inner(args: ServeArgs) -> Result<(), String> {
+    let boot_started = Instant::now();
+    let boot_watchdog = StartupPhaseWatchdog::start("config_load");
     let config = ServiceConfig::load_from_path(&args.config)?;
     let deployment = match args.deployment {
         Some(ref p) => Some(DeploymentConfig::load_from_path(p)?),
@@ -175,6 +272,8 @@ async fn run_inner(args: ServeArgs) -> Result<(), String> {
         .map_err(|e| format!("failed to create state_dir: {e}"))?;
 
     // 1) Acquire exclusive three-record runtime lease before touching SQLite
+    boot_watchdog.set_phase("lease_acquire");
+    let t_lease = Instant::now();
     let mut lease = ActiveRuntimeLease::acquire(
         &args.config,
         &args.state_dir,
@@ -182,18 +281,28 @@ async fn run_inner(args: ServeArgs) -> Result<(), String> {
         args.recover_terminated,
     )
     .map_err(|e| format!("lease acquire failed: {e}"))?;
+    let lease_ms = note_startup_phase("lease_acquire", t_lease);
 
     // 2) Open & validate 31-table CoreStore + recover any interrupted in-flight deliveries
+    boot_watchdog.set_phase("sqlite_open");
+    let t_open = Instant::now();
     let db_path = args.state_dir.join("core.sqlite");
     let mut store = if db_path.exists() {
         CoreStore::open_existing(&db_path).map_err(|e| format!("open_existing core.sqlite: {e}"))?
     } else {
         CoreStore::open(&db_path).map_err(|e| format!("open core.sqlite: {e}"))?
     };
+    let open_ms = note_startup_phase("sqlite_open", t_open);
+
+    boot_watchdog.set_phase("sqlite_quick_check");
+    let t_qc = Instant::now();
     store
         .quick_check()
         .map_err(|e| format!("core.sqlite quick_check failed: {e}"))?;
+    let quick_check_ms = note_startup_phase("sqlite_quick_check", t_qc);
 
+    boot_watchdog.set_phase("sqlite_recover");
+    let t_recover = Instant::now();
     let now_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     let now_ms = Utc::now().timestamp_millis();
     for round in 0..20 {
@@ -264,34 +373,27 @@ async fn run_inner(args: ServeArgs) -> Result<(), String> {
             })
         );
     }
+    let recover_ms = note_startup_phase("sqlite_recover", t_recover);
 
-    // 3) Build consolidated CoreEngine & start background dispatch / event loops
+    // 3) Build consolidated CoreEngine (keep local HTTP readiness decoupled from external cloud I/O)
+    boot_watchdog.set_phase("engine_build");
+    let t_engine = Instant::now();
     let credentials = config.build_credentials()?;
     let bind_port = config.port;
     let engine = CoreEngine::build(store, config, args.state_dir.clone(), deployment.clone())?;
-    let mut bg_handles = engine.spawn_background_loops();
+    let engine_ms = note_startup_phase("engine_build", t_engine);
 
-    // 3b) Bootstrap native Rust CloudRelay (:443/:80 + LAN :19443 + OneBot direct fallback) if enabled
-    let relay_runtime = if let Some(ref dep) = deployment {
-        match engine::relay_bridge::bootstrap_cloud_relay(&engine, dep).await {
-            Ok(Some((bridge, mut handles))) => {
-                bg_handles.append(&mut handles);
-                Some(bridge)
-            }
-            Ok(None) => None,
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    json!({ "event": "cloud_relay_bootstrap_warn", "message": err })
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let should_bootstrap_relay = deployment
+        .as_ref()
+        .and_then(|d| d.cloud_relay.as_ref())
+        .is_some_and(|c| c.enabled && c.cloud_config_path.is_some());
+    if should_bootstrap_relay {
+        engine.mark_relay_bootstrap_pending();
+    }
 
-    // 4) Bind stateless MCP HTTP server & publish active-service.endpoint.json
+    // 4) Bind stateless MCP HTTP server & publish active-service.endpoint.json BEFORE external cloud relay bootstrap
+    boot_watchdog.set_phase("http_bind");
+    let t_bind = Instant::now();
     let handler = Arc::new(EngineToolAdapter(Arc::clone(&engine)));
     let http_cfg = CoreHttpServerConfig {
         host: engine.config.host.clone(),
@@ -304,10 +406,32 @@ async fn run_inner(args: ServeArgs) -> Result<(), String> {
     };
     let http_server = RunningMcpHttpServer::bind_with_config(http_cfg, credentials, handler).await?;
     let listening_url = http_server.url.clone();
+    let bind_ms = note_startup_phase("http_bind", t_bind);
 
+    boot_watchdog.set_phase("lease_publish");
+    let t_publish = Instant::now();
     lease
         .publish(&listening_url)
         .map_err(|e| format!("lease publish failed: {e}"))?;
+    let publish_ms = note_startup_phase("lease_publish", t_publish);
+    boot_watchdog.finish();
+
+    // Emit sanitized startup phase timing on stderr (no paths/secrets/PII) so slow cold boots are diagnosable.
+    eprintln!(
+        "{}",
+        json!({
+            "event": "startup_timing",
+            "lease_ms": lease_ms,
+            "open_ms": open_ms,
+            "quick_check_ms": quick_check_ms,
+            "recover_ms": recover_ms,
+            "engine_ms": engine_ms,
+            "bind_ms": bind_ms,
+            "publish_ms": publish_ms,
+            "total_ms": boot_started.elapsed().as_millis() as u64,
+            "cloud_relay_async": should_bootstrap_relay,
+        })
+    );
 
     // Emit machine-readable listening banner on stdout (matches launch-core / live-service contract)
     let banner = json!({
@@ -315,10 +439,54 @@ async fn run_inner(args: ServeArgs) -> Result<(), String> {
         "url": listening_url,
         "pid": std::process::id(),
         "runtime": "comm-core-rust",
-        "cloud_relay": relay_runtime.as_ref().map(|r| r.diagnostics()),
+        "cloud_relay": if should_bootstrap_relay {
+            json!({ "status": "bootstrapping" })
+        } else {
+            Value::Null
+        },
     });
     let _ = writeln!(std::io::stdout(), "{banner}");
     let _ = std::io::stdout().flush();
+
+    // 4b) Start local background dispatch/event loops & asynchronous native Rust CloudRelay bootstrap
+    let mut bg_handles = engine.spawn_background_loops();
+    let mut relay_bootstrap_handle = if should_bootstrap_relay {
+        let engine_bg = Arc::clone(&engine);
+        let dep_bg = deployment.clone().expect("deployment present when should_bootstrap_relay");
+        // Construct RAII guard BEFORE spawning so `finish_relay_bootstrap()` still runs even if the task
+        // is aborted or dropped before its first poll.
+        let relay_guard = RelayBootstrapGuard(Arc::clone(&engine_bg));
+        Some(tokio::spawn(async move {
+            let _guard = relay_guard;
+            let t_relay = Instant::now();
+            match engine::relay_bridge::bootstrap_cloud_relay(&engine_bg, &dep_bg).await {
+                Ok(Some((bridge, handles))) => {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "cloud_relay_ready",
+                            "elapsed_ms": t_relay.elapsed().as_millis() as u64,
+                        })
+                    );
+                    Some((bridge, handles))
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "cloud_relay_bootstrap_warn",
+                            "elapsed_ms": t_relay.elapsed().as_millis() as u64,
+                            "message": err,
+                        })
+                    );
+                    None
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     // 5) Wait for graceful shutdown signal (Ctrl+C, SIGTERM, Windows close/shutdown, or stdin command)
     wait_for_shutdown_signal().await;
@@ -327,8 +495,18 @@ async fn run_inner(args: ServeArgs) -> Result<(), String> {
     engine.shutdown.cancel();
     http_server.close_and_wait().await;
     let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(3_500);
-    if let Some(relay) = relay_runtime {
-        let _ = tokio::time::timeout(Duration::from_secs(2), relay.close()).await;
+    if let Some(mut handle) = relay_bootstrap_handle.take() {
+        match tokio::time::timeout(Duration::from_millis(1_800), &mut handle).await {
+            Ok(Ok(Some((bridge, mut relay_handles)))) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), bridge.close()).await;
+                bg_handles.append(&mut relay_handles);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
     }
     if !bg_handles.is_empty() {
         let remaining = drain_deadline

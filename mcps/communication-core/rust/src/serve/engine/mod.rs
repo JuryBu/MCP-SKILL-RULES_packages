@@ -21,6 +21,7 @@ pub mod status;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -139,6 +140,9 @@ pub struct CoreEngine {
     pub catlink_clients: HashMap<String, Arc<CatLinkClient>>,
     pub catlink_attachment_roots: HashMap<String, Vec<String>>,
     relay_bridge: RwLock<Option<Arc<dyn RelayBridge>>>,
+    relay_bootstrap_pending: AtomicBool,
+    relay_ready_notify: Arc<Notify>,
+    relay_bootstrap_waiting_deliveries: Mutex<HashSet<String>>,
     relay_peer_policies: RwLock<HashMap<String, RelayPeerInboundPolicy>>,
     channel_attachment_ledger: Mutex<HashMap<(String, String, String), ChannelAttachmentLedgerEntry>>,
     delivery_retry_after: Mutex<HashMap<String, (u32, Instant)>>,
@@ -402,6 +406,9 @@ impl CoreEngine {
             catlink_clients,
             catlink_attachment_roots,
             relay_bridge: RwLock::new(None),
+            relay_bootstrap_pending: AtomicBool::new(false),
+            relay_ready_notify: Arc::new(Notify::new()),
+            relay_bootstrap_waiting_deliveries: Mutex::new(HashSet::new()),
             relay_peer_policies: RwLock::new(HashMap::new()),
             channel_attachment_ledger: Mutex::new(HashMap::new()),
             delivery_retry_after: Mutex::new(HashMap::new()),
@@ -845,14 +852,93 @@ impl CoreEngine {
         Some((t.alert_count, cfg))
     }
 
+    pub fn mark_relay_bootstrap_pending(&self) {
+        self.relay_bootstrap_pending.store(true, Ordering::Release);
+    }
+
+    pub fn is_relay_bootstrap_pending(&self) -> bool {
+        self.relay_bootstrap_pending.load(Ordering::Acquire)
+    }
+
+    pub fn note_relay_bootstrap_waiting_delivery(&self, delivery_id: &str) {
+        if let Ok(mut set) = self.relay_bootstrap_waiting_deliveries.lock() {
+            if set.len() < 2048 {
+                set.insert(delivery_id.to_string());
+            }
+        }
+    }
+
+    pub fn finish_relay_bootstrap(&self) {
+        self.relay_bootstrap_pending.store(false, Ordering::Release);
+        self.relay_ready_notify.notify_waiters();
+    }
+
     pub fn attach_relay_bridge(&self, bridge: Arc<dyn RelayBridge>) {
         if let Ok(mut guard) = self.relay_bridge.write() {
             *guard = Some(bridge);
         }
+        self.relay_bootstrap_pending.store(false, Ordering::Release);
+        // Clear any temporary startup-window backoff for remote targets and deliveries that waited
+        // for bootstrap so queued cross-machine messages dispatch immediately once the bridge attaches.
+        if let Ok(mut waiting) = self.relay_bootstrap_waiting_deliveries.lock() {
+            if !waiting.is_empty() {
+                if let Ok(mut retry_map) = self.delivery_retry_after.lock() {
+                    for did in waiting.drain() {
+                        retry_map.remove(&did);
+                    }
+                } else {
+                    waiting.clear();
+                }
+            }
+        }
+        if let Ok(mut target_map) = self.target_unavailable_backoff.lock() {
+            let local_prefix = format!("[\"{}\",", self.local_machine_id);
+            target_map.retain(|k, _| k.starts_with(&local_prefix));
+        }
+        self.relay_ready_notify.notify_waiters();
+        self.wake_dispatcher();
     }
 
     pub fn get_relay_bridge(&self) -> Option<Arc<dyn RelayBridge>> {
         self.relay_bridge.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Return the attached `RelayBridge` immediately when ready, or wait up to `budget`
+    /// while asynchronous cold-start relay bootstrap is still in flight. Returns `None`
+    /// immediately (0ms) when cloud relay is not configured or bootstrap already finished.
+    pub async fn await_relay_bridge(&self, budget: Duration) -> Option<Arc<dyn RelayBridge>> {
+        if let Some(bridge) = self.get_relay_bridge() {
+            return Some(bridge);
+        }
+        if !self.relay_bootstrap_pending.load(Ordering::Acquire) || budget.is_zero() {
+            // Re-read after Acquire load to prevent TOCTOU if `attach_relay_bridge` stored
+            // the bridge and cleared `relay_bootstrap_pending` right after the first check.
+            return self.get_relay_bridge();
+        }
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let notified = self.relay_ready_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(bridge) = self.get_relay_bridge() {
+                return Some(bridge);
+            }
+            if !self.relay_bootstrap_pending.load(Ordering::Acquire)
+                || self.shutdown.is_cancelled()
+            {
+                return self.get_relay_bridge();
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return self.get_relay_bridge();
+            }
+            tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => return self.get_relay_bridge(),
+                _ = notified => {},
+                _ = tokio::time::sleep(remaining) => return self.get_relay_bridge(),
+            }
+        }
     }
 
     pub fn lock_store(&self) -> MutexGuard<'_, CoreStore> {

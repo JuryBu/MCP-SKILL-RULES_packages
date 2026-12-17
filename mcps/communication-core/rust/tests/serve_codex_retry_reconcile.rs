@@ -815,7 +815,10 @@ async fn codex_unknown_reconciler_handles_accepted_busy_failed_and_fail_closed_4
     let source_key_str = identity_key(&caller).unwrap();
     {
         let mut store = engine.lock_store();
-        let created_at = "2026-12-12T20:30:52.000Z";
+        let now_utc = chrono::Utc::now();
+        let created_at = now_utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let expires_at = (now_utc + chrono::Duration::hours(48))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let msg_rec = json!({
             "message_id": mid_acc,
             "source_key": source_key_str,
@@ -836,7 +839,7 @@ async fn codex_unknown_reconciler_handles_accepted_busy_failed_and_fail_closed_4
                 "delivery_policy": "when_idle",
                 "message_visibility": "hidden",
                 "reply_required": false,
-                "expires_at": "2026-12-15T20:30:52.000Z",
+                "expires_at": expires_at,
                 "in_reply_to": Value::Null,
                 "origin_receipt_binding": Value::Null
             },
@@ -877,7 +880,7 @@ async fn codex_unknown_reconciler_handles_accepted_busy_failed_and_fail_closed_4
         let unk_patch = json!({
             "status": "unknown",
             "attempt_count": 1,
-            "updated_at": "2026-12-12T20:31:12.683Z",
+            "updated_at": created_at,
             "error": { "code": "adapter_error", "message": "codex_control_unconfirmed: timeout" }
         });
         store

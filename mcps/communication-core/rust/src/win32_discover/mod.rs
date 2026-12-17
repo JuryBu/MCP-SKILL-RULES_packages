@@ -485,7 +485,12 @@ pub(crate) mod win32 {
                 }
                 let count = unsafe { std::ptr::read(words.as_ptr()) } as usize;
                 let max_count = (valid_bytes - row_offset) / size_of::<MIB_TCPROW_OWNER_PID>();
-                let safe_count = count.min(max_count);
+                if count > max_count {
+                    return Err(format!(
+                        "GetExtendedTcpTable(AF_INET) truncated: count={count} > max_count={max_count}"
+                    ));
+                }
+                let safe_count = count;
                 let base_bytes = unsafe { (words.as_ptr() as *const u8).add(row_offset) };
                 for idx in 0..safe_count {
                     let row = unsafe {
@@ -557,7 +562,12 @@ pub(crate) mod win32 {
                 }
                 let count = unsafe { std::ptr::read(words.as_ptr()) } as usize;
                 let max_count = (valid_bytes - row_offset) / size_of::<MIB_TCP6ROW_OWNER_PID>();
-                let safe_count = count.min(max_count);
+                if count > max_count {
+                    return Err(format!(
+                        "GetExtendedTcpTable(AF_INET6) truncated: count={count} > max_count={max_count}"
+                    ));
+                }
+                let safe_count = count;
                 let base_bytes = unsafe { (words.as_ptr() as *const u8).add(row_offset) };
                 for idx in 0..safe_count {
                     let row = unsafe {

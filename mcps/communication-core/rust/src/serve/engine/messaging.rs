@@ -1170,15 +1170,13 @@ pub fn delivery_hard_timeout(
 }
 
 pub(crate) fn spawn_relay_inbound_terminal_ack(
-    engine: &CoreEngine,
+    engine: &Arc<CoreEngine>,
     message: &Value,
     message_id: &str,
     route: RelayAckRoute,
     delivery_status: &'static str,
 ) {
-    let Some(bridge) = engine.get_relay_bridge() else {
-        return;
-    };
+    let engine_bg = Arc::clone(engine);
     let local_mid = engine.local_machine_id.clone();
     let req_id = message
         .get("relay_request_id")
@@ -1187,6 +1185,12 @@ pub(crate) fn spawn_relay_inbound_terminal_ack(
         .to_string();
     let local_msg_id = message_id.to_string();
     tokio::spawn(async move {
+        let Some(bridge) = engine_bg
+            .await_relay_bridge(Duration::from_secs(10))
+            .await
+        else {
+            return;
+        };
         let req = RelaySendRequest {
             target_machine: route.from_machine.clone(),
             op: "delivery_ack".to_string(),
@@ -1788,7 +1792,12 @@ async fn execute_single_delivery(
 
     // 1) Remote machine via M4 RelayBridge
     if adapter_id == "core-remote-relay" || machine_id != engine.local_machine_id {
-        let Some(bridge) = engine.get_relay_bridge() else {
+        let Some(bridge) = engine.await_relay_bridge(Duration::from_secs(9)).await else {
+            if engine.is_relay_bootstrap_pending() {
+                if let Some(did) = delivery.get("delivery_id").and_then(Value::as_str) {
+                    engine.note_relay_bootstrap_waiting_delivery(did);
+                }
+            }
             return DeliveryExecOutcome::Busy(
                 "relay_transport_busy".to_string(),
                 "跨机中继模块尚未挂载就绪".to_string(),

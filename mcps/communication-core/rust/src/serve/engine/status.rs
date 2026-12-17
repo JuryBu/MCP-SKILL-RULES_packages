@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -37,6 +38,17 @@ use crate::serve::store::{
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn relay_unavailable_error(engine: &CoreEngine) -> EngineError {
+    if engine.is_relay_bootstrap_pending() {
+        EngineError::new(
+            "relay_transport_busy",
+            "跨机中继仍在后台初始化，请稍后重试",
+        )
+    } else {
+        EngineError::new("relay_route_not_found", "跨机中继尚未就绪")
+    }
 }
 
 /// Resolve any target input (contact alias, bound target, or direct address) into a `ResolvedTarget`
@@ -644,8 +656,8 @@ pub async fn handle_get_status(
             return Err(EngineError::forbidden("当前连接无权查看该宿主状态"));
         }
         if machine_id != engine.local_machine_id {
-            let Some(bridge) = engine.get_relay_bridge() else {
-                return Err(EngineError::new("relay_route_not_found", "跨机中继尚未就绪"));
+            let Some(bridge) = engine.await_relay_bridge(Duration::from_secs(9)).await else {
+                return Err(relay_unavailable_error(engine));
             };
             let probe_target = StoreIdentity {
                 machine_id: machine_id.to_string(),
@@ -695,8 +707,8 @@ pub async fn handle_get_status(
     let resolved = resolve_target_for_caller_async(engine, principal, caller, &Value::Object(target_map)).await?;
 
     if resolved.is_remote {
-        let Some(bridge) = engine.get_relay_bridge() else {
-            return Err(EngineError::new("relay_route_not_found", "跨机中继尚未就绪"));
+        let Some(bridge) = engine.await_relay_bridge(Duration::from_secs(9)).await else {
+            return Err(relay_unavailable_error(engine));
         };
         let remote_resp = bridge
             .query_remote_status(&resolved.identity.machine_id, &resolved.identity)
@@ -1365,12 +1377,12 @@ pub async fn handle_list_conversations(
     }
 
     if machine_id != engine.local_machine_id {
-        if let Some(bridge) = engine.get_relay_bridge() {
+        if let Some(bridge) = engine.await_relay_bridge(Duration::from_secs(9)).await {
             return bridge
                 .query_remote_list(machine_id, host, surface, limit, query.as_deref(), cursor)
                 .await;
         }
-        return Err(EngineError::new("relay_route_not_found", "跨机中继尚未就绪"));
+        return Err(relay_unavailable_error(engine));
     }
 
     let mut items: Vec<Value> = Vec::new();
@@ -1763,12 +1775,12 @@ pub async fn handle_read_recent_snapshot(
         {
             return Err(EngineError::forbidden("跨机近期快照仅允许两端单独绑定到具体对话的专属连接读取"));
         }
-        if let Some(bridge) = engine.get_relay_bridge() {
+        if let Some(bridge) = engine.await_relay_bridge(Duration::from_secs(9)).await {
             return bridge
                 .query_remote_snapshot(&resolved.identity.machine_id, caller, &resolved.identity, last_rounds)
                 .await;
         }
-        return Err(EngineError::new("relay_route_not_found", "跨机中继尚未就绪"));
+        return Err(relay_unavailable_error(engine));
     }
 
     let mut messages = Vec::new();

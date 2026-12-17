@@ -42,6 +42,9 @@ pub struct CloudRelayPoolConfig {
     pub primary_probe_min: Duration,
     pub primary_probe_max: Duration,
     pub retire_grace: Duration,
+    /// Optional external cancellation token honored during `startup_wait` so caller shutdown
+    /// deterministically closes the pool instead of dropping detached worker tasks.
+    pub startup_cancel: Option<CancellationToken>,
 }
 
 impl CloudRelayPoolConfig {
@@ -60,6 +63,7 @@ impl CloudRelayPoolConfig {
             primary_probe_min: Duration::from_secs(60),
             primary_probe_max: Duration::from_secs(300),
             retire_grace: Duration::ZERO,
+            startup_cancel: None,
         }
     }
 }
@@ -476,6 +480,10 @@ impl CloudRelayPool {
             (Some(initial), _) => Some(initial),
             (None, persisted) => persisted,
         };
+        let startup_cancel = config.startup_cancel.clone();
+        if startup_cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(RelayError::new("ABORT_ERR", "cloud relay pool startup cancelled").before_send());
+        }
         let inner = Arc::new(PoolInner {
             config,
             ring,
@@ -504,13 +512,28 @@ impl CloudRelayPool {
                     let changed = inner.changed.notified();
                     tokio::pin!(changed);
                     changed.as_mut().enable();
-                    if !pool.authenticated_node_ids().is_empty() || inner.cancel.is_cancelled() {
+                    if !pool.authenticated_node_ids().is_empty()
+                        || inner.cancel.is_cancelled()
+                        || startup_cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+                    {
                         break;
                     }
-                    changed.await;
+                    if let Some(ref cancel) = startup_cancel {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            _ = changed => {}
+                        }
+                    } else {
+                        changed.await;
+                    }
                 }
             })
             .await;
+        }
+        if startup_cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            let _ = timeout(Duration::from_secs(1), pool.close()).await;
+            return Err(RelayError::new("ABORT_ERR", "cloud relay pool startup cancelled").before_send());
         }
         Ok(pool)
     }
