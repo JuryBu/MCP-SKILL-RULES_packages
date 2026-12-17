@@ -8,6 +8,7 @@ import { fileOperationSchemas } from '../workspace/file-operations.js';
 import type { BoundToolContext, ToolExecutionResult } from './types.js';
 import { assertPendingTransition, summarizePending, TERMINAL_PENDING_STATES } from './pending-types.js';
 import type { FrozenToolInvocation, PendingToolCompletion, PendingToolQuery, PendingToolRecord, PendingToolStorePort } from './pending-types.js';
+import { isAeroDeskToolName } from './adapters/aerodesk.js';
 
 export class MemoryPendingToolStore implements PendingToolStorePort {
     readonly persistence = 'memory' as const;
@@ -54,6 +55,7 @@ export class PendingToolCoordinator {
             attemptId: context.attemptId, callId: context.callId ?? context.actionId, providerCallId: context.providerCallId ?? null,
             providerProtocol: context.providerProtocol, modelContentId: context.modelContentId, rootBudgetId: context.rootBudgetId,
             roots: [...context.roots], protectedPaths: [...(context.protectedPaths ?? [])], approvalRequiredTools: [...(context.approvalRequiredTools ?? [])],
+            ...(isAeroDeskToolName(name) ? { toolSchemaHash: context.toolSchemaHash } : {}),
             policyRevision: context.policyRevision, retention: context.retention };
         const pendingToolId = invocationId(frozen);
         let record = await this.store.get(pendingToolId);
@@ -69,7 +71,7 @@ export class PendingToolCoordinator {
                 record = await this.store.get(pendingToolId);
             }
         }
-        if (!record || record.frozen.argsHash !== frozen.argsHash || record.frozen.actionId !== frozen.actionId
+        if (!record || record.frozen.argsHash !== frozen.argsHash || record.frozen.toolSchemaHash !== frozen.toolSchemaHash || record.frozen.actionId !== frozen.actionId
             || record.frozen.stepId !== frozen.stepId || record.frozen.callId !== frozen.callId || record.frozen.attemptId !== frozen.attemptId) throw new AgentFault('COMMAND_ID_REUSED', '原工具调用与已保存的等待项不一致');
         let ticket = record.approvalId ? await this.approvals.get(record.approvalId, this.scope(context)) : undefined;
         if (!ticket) {
@@ -158,11 +160,16 @@ export class PendingToolCoordinator {
         const frozen = record.frozen;
         const localName = frozen.name.startsWith('local.') ? frozen.name.slice(6) : frozen.name;
         const controlledFile = localName === 'write_file' || Object.hasOwn(fileOperationSchemas, localName);
+        const desktop = isAeroDeskToolName(frozen.name);
         const journalAction = controlledFile ? await this.journal.get(frozen.conversationId, frozen.actionId) : undefined;
         if (journalAction?.state === 'applied') return this.finish(record, 'completed', { ok: true, disposition: 'completed',
             data: { ...journalAction.receipt, workspaceRevision: journalAction.workspaceRevisionAfter, replayed: true } });
         if (journalAction && ['prepared', 'unknown'].includes(journalAction.state)) return this.finish(record, 'unknown', this.failure(record, 'RESTORE_PENDING', '原动作回执仍待核对，保留原调用且停止新增文件操作', true));
         if (journalAction?.state === 'failed') return this.finish(record, 'failed', this.failure(record, journalAction.errorCode ?? 'TOOL_IO_FAILED', '原文件动作已记录失败'));
+        if (desktop && record.state === 'unknown') return this.completion(record);
+        if (desktop && (record.state === 'executing' || record.state === 'cancelling') && context.runEpoch > record.executionEpoch) {
+            return this.finish(record, 'unknown', this.failure(record, 'TOOL_RESULT_UNKNOWN', '原桌面动作可能已经发出，请查原操作回执，不要再次提交', true));
+        }
         if (record.cancelReason) {
             if (record.state === 'cancelling' && context.runEpoch <= record.executionEpoch) return this.completion(record);
             return this.finish(record, record.cancelReason, this.failure(record, record.cancelReason === 'timed_out' ? 'TOOL_APPROVAL_TIMED_OUT' : 'TOOL_CANCELLED', '原工具等待已结束'));
@@ -178,12 +185,15 @@ export class PendingToolCoordinator {
         if (!ticket) return this.finish(record, 'failed', this.failure(record, 'APPROVAL_STALE', '原批准票据已不可用'));
         if (ticket.decision === 'deny') return this.finish(record, 'denied', this.failure(record, 'TOOL_APPROVAL_DENIED', '可信调用方拒绝了原工具动作'));
         if (ticket.decision !== 'approve') return this.completion(record);
-        if (!controlledFile) return this.finish(record, 'failed', this.failure(record, 'TOOL_CAPABILITY_UNVERIFIED', '当前原动作恢复仅启用获准根内的受控普通文件动作'));
+        if (!controlledFile && !desktop) return this.finish(record, 'failed', this.failure(record, 'TOOL_CAPABILITY_UNVERIFIED', '当前原动作恢复仅启用受控文件和已选中的桌面动作'));
         if (context.policyRevision !== frozen.policyRevision || canonicalJson(context.roots.map(pathIdentity)) !== canonicalJson(frozen.roots.map(pathIdentity))
             || canonicalJson(context.retention) !== canonicalJson(frozen.retention) || context.runEpoch < frozen.originalRunEpoch) {
             return this.finish(record, 'failed', this.failure(record, 'POLICY_CHANGED', '原动作等待期间的权限或保存方式已经变化'));
         }
         if (context.signal.aborted) return this.requestStop(pendingToolId, 'cancelled', context, false);
+        if (desktop && (!frozen.toolSchemaHash || context.toolSchemaHash !== frozen.toolSchemaHash)) {
+            return this.finish(record, 'failed', this.failure(record, 'TOOL_SCHEMA_STALE', '原桌面参数定义已变化，请核对后重新提出动作'));
+        }
         const executionContext: BoundToolContext = { ...context, ...this.identities(frozen), roots: [...frozen.roots],
             protectedPaths: [...new Set([...(context.protectedPaths ?? []), ...frozen.protectedPaths])],
             approvalRequiredTools: [...frozen.approvalRequiredTools], approvalId: record.approvalId! };

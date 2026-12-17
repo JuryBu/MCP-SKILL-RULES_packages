@@ -1,37 +1,107 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync,
-    readSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync,
+    readSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { AgentFault } from '../protocol.js';
 import type { SqlDatabase } from './internal.js';
 import { sha256, storagePath } from './objects.js';
 import { verifyTail } from './segments.js';
 
-export function acquireStorageLock(root: string, token: string): () => void {
-    const lockPath = join(root, 'storage.lock');
-    if (existsSync(lockPath)) {
-        let previous: { pid: number; token: string };
-        try {
-            if (statSync(lockPath).size > 4096) throw new Error('size');
-            previous = JSON.parse(readFileSync(lockPath, 'utf8')) as typeof previous;
-            if (!Number.isSafeInteger(previous.pid) || previous.pid < 1 || typeof previous.token !== 'string') throw new Error('format');
-        } catch {
-            throw new AgentFault('STORAGE_RECOVERY_REQUIRED', '存储所有权锁无法核验，保留原文件等待恢复');
+interface StorageLockOwner {
+    pid: number;
+    token: string;
+    processIdentity?: string;
+}
+
+function processIdentity(pid: number): string | undefined {
+    try {
+        if (process.platform === 'win32') {
+            const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+            const command = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToFileTimeUtc()`;
+            const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', command],
+                { encoding: 'utf8', windowsHide: true, timeout: 2000, maxBuffer: 8192 });
+            const ticks = result.stdout?.trim();
+            if (!result.error && result.status === 0 && ticks && /^\d{1,20}$/u.test(ticks)) return `win32:${ticks}`;
+        } else if (process.platform === 'linux') {
+            const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+            const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+            const commandEnd = stat.lastIndexOf(')');
+            const ticks = commandEnd >= 0 ? stat.slice(commandEnd + 1).trim().split(/\s+/u)[19] : undefined;
+            if (/^[a-f\d-]{36}$/u.test(boot) && ticks && /^\d+$/u.test(ticks)) return `linux:${boot}:${ticks}`;
         }
-        let live = true;
-        try { process.kill(previous.pid, 0); } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'ESRCH') live = false;
+    } catch { return undefined; }
+    return undefined;
+}
+
+function storageBusy(message: string): AgentFault {
+    return new AgentFault('STORAGE_BUSY', message, { retryAfterMs: 2500 }, false, true);
+}
+
+function readStorageLock(lockPath: string): { owner: StorageLockOwner; contents: string } | undefined {
+    try {
+        const stats = statSync(lockPath);
+        if (stats.size > 4096) throw new Error('size');
+        const contents = readFileSync(lockPath, 'utf8');
+        if (!contents && Date.now() - stats.mtimeMs < 10_000) {
+            throw storageBusy('另一个进程正在建立存储锁，请稍后再试');
         }
-        if (live) throw new AgentFault('STORAGE_BUSY', '存储目录已经由另一执行单元持有', { retryAfterMs: 2500 }, false, true);
-        mkdirSync(join(root, 'quarantine'), { recursive: true });
-        renameSync(lockPath, join(root, 'quarantine', `stale-lock-${randomUUID()}.json`));
+        const owner = JSON.parse(contents) as StorageLockOwner;
+        if (!Number.isSafeInteger(owner.pid) || owner.pid < 1 || typeof owner.token !== 'string') throw new Error('format');
+        return { owner, contents };
+    } catch (error) {
+        if (error instanceof AgentFault) throw error;
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw new AgentFault('STORAGE_RECOVERY_REQUIRED', '存储所有权锁无法核验，保留原文件等待恢复');
     }
-    let descriptor: number;
-    try { descriptor = openSync(lockPath, 'wx', 0o600); } catch {
-        throw new AgentFault('STORAGE_BUSY', '存储目录正在被另一执行单元打开', { retryAfterMs: 2500 }, false, true);
+}
+
+function isStaleOwner(owner: StorageLockOwner): boolean {
+    try { process.kill(owner.pid, 0); }
+    catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') return true;
+    }
+    const expected = owner.processIdentity;
+    if (typeof expected !== 'string' || !expected.startsWith(`${process.platform}:`)) return false;
+    if (!/^(?:win32:\d{1,20}|linux:[a-f\d-]{36}:\d+)$/u.test(expected)) return false;
+    const current = processIdentity(owner.pid);
+    return current !== undefined && current !== expected;
+}
+
+function quarantineStaleLock(root: string, lockPath: string, contents: string): void {
+    const quarantine = join(root, 'quarantine');
+    mkdirSync(quarantine, { recursive: true });
+    const claim = join(quarantine, `stale-lock-${sha256(Buffer.from(contents))}.claim`);
+    try { mkdirSync(claim); }
+    catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        throw storageBusy('原存储锁已有恢复声明；如持续未清理，请核对隔离目录和原持有者');
     }
     try {
-        writeFileSync(descriptor, JSON.stringify({ schemaVersion: 1, pid: process.pid, token, createdAt: new Date().toISOString() }));
+        if (readStorageLock(lockPath)?.contents !== contents) {
+            throw storageBusy('存储所有权已经变化，保留当前锁');
+        }
+        renameSync(lockPath, join(quarantine, `stale-lock-${randomUUID()}.json`));
+    } finally {
+        try { rmdirSync(claim); } catch {}
+    }
+}
+
+export function acquireStorageLock(root: string, token: string): () => void {
+    const lockPath = join(root, 'storage.lock');
+    const previous = readStorageLock(lockPath);
+    if (previous) {
+        if (!isStaleOwner(previous.owner)) throw storageBusy('存储目录已经由另一执行单元持有，或原持有者身份暂不能核验');
+        quarantineStaleLock(root, lockPath, previous.contents);
+    }
+    const identity = processIdentity(process.pid);
+    let descriptor: number;
+    try { descriptor = openSync(lockPath, 'wx', 0o600); } catch {
+        throw storageBusy('存储目录正在被另一执行单元打开');
+    }
+    try {
+        writeFileSync(descriptor, JSON.stringify({ schemaVersion: 1, pid: process.pid, token, createdAt: new Date().toISOString(),
+            ...(identity ? { processIdentity: identity } : {}) }));
         fsyncSync(descriptor);
     } finally { closeSync(descriptor); }
     return () => releaseOwnedStorageLock(root, token);

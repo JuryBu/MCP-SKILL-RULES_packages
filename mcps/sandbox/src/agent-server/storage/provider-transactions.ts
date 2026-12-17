@@ -3,6 +3,8 @@ import { AgentFault, canonicalJson } from '../protocol.js';
 import type { AgentEvent } from '../protocol.js';
 import { MEDIA_PAYLOAD_CODEC } from '../media/payload-codec.js';
 import type { AccountingCommand, AccountingResult, BudgetView, UpperBound } from '../accounting/budget-ledger.js';
+import { accountingViewAt } from '../accounting/budget-ledger.js';
+import { trustedGoQuotaRetryAt } from '../accounting/opencode-go-quota.js';
 import type { PreparedDispatch, RecordedFailure } from '../providers/dispatch.js';
 import type { NormalizedResponse, ProviderAttempt, RawProviderResponse, RequestSnapshot } from '../providers/types.js';
 import type { SqlDatabase, SqlRow } from './internal.js';
@@ -47,11 +49,13 @@ export class ProviderTransactions {
         return this.atomic([], () => this.accounting.apply(command));
     }
 
-    readAccounting(rootBudgetId: string): BudgetView { return this.accounting.read(rootBudgetId); }
+    readAccounting(rootBudgetId: string): BudgetView { return accountingViewAt(this.accounting.read(rootBudgetId)); }
 
     readUsage(query: UsageQuery): UsageSummary { return readUsageSummary(this.database, query, this.files); }
 
-    readProfileSpend(profileId: string, currency?: string) { return readProfileSpend(this.database, this.files, profileId, currency); }
+    readProfileSpend(profileId: string, currency?: string, excludeAttemptId?: string) {
+        return readProfileSpend(this.database, this.files, profileId, currency, excludeAttemptId);
+    }
 
     readAttemptIdentities(conversationId: string, attemptIds: string[]): ProviderAttemptIdentity[] {
         return this.identities.read(conversationId, attemptIds);
@@ -77,8 +81,8 @@ export class ProviderTransactions {
         const previous = this.row(attempt.attemptId);
         if (previous) {
             if (previous.intent_hash !== intentHash) throw new AgentFault('E_ATTEMPT_CONFLICT', '同一尝试的冻结请求或费用上界已经变化');
-            if (previous.state === 'committed') return { status: 'committed',
-                response: this.readCommittedResponse(previous, this.rawArtifact(previous, attempt.snapshot.conversationId)) };
+            if (previous.state === 'committed') return Number(previous.late_response) === 1 ? { status: 'unknown' }
+                : { status: 'committed', response: this.readCommittedResponse(previous, this.rawArtifact(previous, attempt.snapshot.conversationId)) };
             return { status: previous.state === 'dispatching' ? 'already_dispatching' : previous.state as 'unknown' | 'rejected' };
         }
         this.requireLiveRun(attempt.snapshot, true);
@@ -87,6 +91,9 @@ export class ProviderTransactions {
         const event = this.prepareEvent(attempt, 'provider.attempt_prepared', { attemptId: attempt.attemptId, rootBudgetId: attempt.rootBudgetId }, intentHash);
         const prepared = this.atomic([snapshot, savedAttempt, event.eventObject, event.receiptObject], () => {
             const run = this.requireLiveRun(attempt.snapshot, true)!;
+            if (this.hasCommittedActionResponse(attempt)) {
+                throw new AgentFault('E_RESPONSE_SUPERSEDED', '这一步已有可用回答，不再创建新的费用预留');
+            }
             const existingReservation = this.database.prepare('SELECT state FROM reservations WHERE attempt_id = ?').get(attempt.attemptId);
             if (existingReservation && existingReservation.state !== 'reserved') {
                 throw new AgentFault('E_ATTEMPT_STATE', '该尝试已有费用派发事实，不能再次取得发送权');
@@ -114,12 +121,12 @@ export class ProviderTransactions {
         return prepared;
     }
 
-    commitResponse(attempt: ProviderAttempt, response: NormalizedResponse): { canExecuteTools: boolean } {
+    commitResponse(attempt: ProviderAttempt, response: NormalizedResponse): { canExecuteTools: boolean; acceptedForAction?: false } {
         const row = this.requireAttempt(attempt);
         if (response.attemptId !== attempt.attemptId) throw new AgentFault('E_RESPONSE_IDENTITY', '响应与原尝试身份不一致');
         if (row.state === 'committed') {
             this.requireSameResponse(row, response);
-            return { canExecuteTools: false };
+            return Number(row.late_response) === 1 ? { canExecuteTools: false, acceptedForAction: false } : { canExecuteTools: false };
         }
         if (response.raw.rawRef && response.raw.body === undefined && response.raw.json === undefined) {
             throw new AgentFault('E_RESPONSE_IDENTITY', '不能用响应引用替代未提交的供应商原件');
@@ -148,19 +155,22 @@ export class ProviderTransactions {
         const usage = this.files.prepare(response.usage, 'provider_usage');
         const tools = this.files.prepare(response.toolCalls, 'provider_tool_intents');
         const toolObjects = response.toolCalls.length <= 128 ? response.toolCalls.map(call => this.files.prepare(call, 'provider_tool_intent')) : [];
-        const live = this.requireLiveRun(attempt.snapshot, false);
-        const canExecuteTools = Boolean(live && response.complete && response.canExecuteTools && response.toolCalls.length <= 128
-            && new Set(response.toolCalls.map(call => call.callId)).size === response.toolCalls.length);
-        const event = this.prepareEvent(attempt, 'provider.response_committed', { attemptId: attempt.attemptId,
-            canExecuteTools, lateResponse: !live, toolCallCount: response.toolCalls.length }, normalized.hash);
-        return this.atomic([normalized, raw, usage, tools, ...toolObjects, event.eventObject, event.receiptObject], () => {
+        const objects = [normalized, raw, usage, tools, ...toolObjects];
+        return this.atomic<{ canExecuteTools: boolean; acceptedForAction?: false }>(objects, () => {
             const current = this.requireAttempt(attempt);
             if (current.state === 'committed') {
                 this.requireSameResponse(current, response, hot);
-                return { canExecuteTools: false };
+                return Number(current.late_response) === 1 ? { canExecuteTools: false, acceptedForAction: false } : { canExecuteTools: false };
             }
-            const actualLive = this.requireLiveRun(attempt.snapshot, false);
-            const authorized = canExecuteTools && Boolean(actualLive);
+            const acceptedForAction = current.state === 'dispatching' && Boolean(this.requireLiveRun(attempt.snapshot, false))
+                && !this.hasCommittedActionResponse(attempt);
+            const authorized = acceptedForAction && response.complete && response.canExecuteTools && response.toolCalls.length <= 128
+                && new Set(response.toolCalls.map(call => call.callId)).size === response.toolCalls.length;
+            const event = this.prepareEvent(attempt, 'provider.response_committed', { attemptId: attempt.attemptId,
+                canExecuteTools: authorized, lateResponse: !acceptedForAction, toolCallCount: response.toolCalls.length }, normalized.hash);
+            objects.push(event.eventObject, event.receiptObject);
+            this.files.insert(this.database, event.eventObject);
+            this.files.insert(this.database, event.receiptObject);
             const finance = this.accounting.read(attempt.rootBudgetId);
             const settlement = preserveKnownProviderCharges(settlementForResponse({ attempt, response, currency: finance.budget.currency,
                 usageRevision: nextProviderUsageRevision(finance, attempt, response.providerResponseId) }), finance, attempt);
@@ -172,7 +182,7 @@ export class ProviderTransactions {
             this.database.prepare('UPDATE attempts SET state = ?,provider_request_id = ?,response_id = ?,usage_hash = ?,updated_at = ? WHERE attempt_id = ?')
                 .run('committed', response.providerRequestId, response.providerResponseId, usage.hash, event.event.occurredAt, attempt.attemptId);
             this.database.prepare('UPDATE provider_attempt_journal SET state = ?,response_object_hash = ?,raw_object_hash = ?,tools_authorized = ?,late_response = ?,updated_at = ? WHERE attempt_id = ?')
-                .run('committed', normalized.hash, raw.hash, authorized ? 1 : 0, actualLive ? 0 : 1, event.event.occurredAt, attempt.attemptId);
+                .run('committed', normalized.hash, raw.hash, authorized ? 1 : 0, acceptedForAction ? 0 : 1, event.event.occurredAt, attempt.attemptId);
             this.database.prepare('INSERT INTO provider_tool_batches (attempt_id,object_hash,call_count,state) VALUES (?,?,?,?)')
                 .run(attempt.attemptId, tools.hash, response.toolCalls.length, authorized ? 'authorized' : 'blocked');
             for (let index = 0; index < toolObjects.length; index += 1) {
@@ -183,8 +193,16 @@ export class ProviderTransactions {
             }
             for (const [slot, object] of [['response', normalized], ['raw', raw], ['usage', usage], ['toolBatch', tools]] as const) this.reference(attempt, slot, object.hash);
             this.commitEvent(event);
-            return { canExecuteTools: authorized };
+            return acceptedForAction ? { canExecuteTools: authorized } : { canExecuteTools: false, acceptedForAction: false };
         });
+    }
+
+    private hasCommittedActionResponse(attempt: ProviderAttempt): boolean {
+        const snapshot = attempt.snapshot;
+        return Boolean(this.database.prepare(`SELECT 1 FROM attempts JOIN provider_attempt_journal journal USING(attempt_id)
+            WHERE attempts.action_id = ? AND attempts.cid = ? AND attempts.run_id = ? AND attempts.run_epoch = ?
+            AND attempts.attempt_id <> ? AND journal.state = 'committed' AND journal.late_response = 0 LIMIT 1`)
+            .get(snapshot.actionId, snapshot.conversationId, snapshot.runId, snapshot.runEpoch, attempt.attemptId));
     }
 
     recordFailure(attempt: ProviderAttempt, failure: RecordedFailure): void {
@@ -212,8 +230,11 @@ export class ProviderTransactions {
             if (reservation?.state !== 'settled') this.accounting.apply(rejected ? { type: 'reject', attemptId: attempt.attemptId,
                 acceptance: failure.acceptance as 'not_sent' | 'rejected', evidenceRef: `object:${saved.hash}` }
                 : { type: 'unknown', attemptId: attempt.attemptId });
-            if (failure.error.code === 'E_QUOTA') this.accounting.apply({ type: 'halt', rootBudgetId: attempt.rootBudgetId,
-                reason: 'E_QUOTA', evidenceRef: `object:${saved.hash}` });
+            if (failure.error.code === 'E_QUOTA') {
+                const goQuotaRetryAt = rejected ? trustedGoQuotaRetryAt(attempt, failure, Date.parse(event.event.occurredAt)) : undefined;
+                this.accounting.apply({ type: 'halt', rootBudgetId: attempt.rootBudgetId, reason: 'E_QUOTA',
+                    evidenceRef: `object:${saved.hash}`, ...(goQuotaRetryAt !== undefined ? { goQuotaRetryAt } : {}) });
+            }
             this.database.prepare('UPDATE attempts SET state = ?,updated_at = ? WHERE attempt_id = ?').run(state, event.event.occurredAt, attempt.attemptId);
             this.database.prepare('UPDATE provider_attempt_journal SET state = ?,failure_object_hash = ?,updated_at = ? WHERE attempt_id = ?')
                 .run(state, saved.hash, event.event.occurredAt, attempt.attemptId);

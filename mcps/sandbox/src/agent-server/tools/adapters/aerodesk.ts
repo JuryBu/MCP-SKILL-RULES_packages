@@ -48,13 +48,20 @@ export const aeroDeskSpecs = [
     desktop('desktop_skill', '管理桌面操作经验，临时对话限 list/get。', ['configuration', 'external']),
 ];
 
+export function isAeroDeskToolName(name: string): boolean {
+    return aeroDeskSpecs.some(spec => name === 'aero-desk.' + spec.name || name === 'mcp_aero_desk__' + spec.name);
+}
+
+export function desktopApprovalRequired(spec: SharedToolSpec, context: BoundToolContext): boolean {
+    return context.approvalRequiredTools?.some(name => name === 'aero-desk.' + spec.name || name === 'mcp_aero_desk__' + spec.name) === true;
+}
+
 export function desktopAccessReason(spec: SharedToolSpec, context: BoundToolContext): string | null {
     if (context.runId !== context.rootRunId) return '桌面工具不能转交给子任务。';
     const names = ['aero-desk.' + spec.name, 'mcp_aero_desk__' + spec.name];
     if (!names.some(name => context.modelToolNames?.includes(name))) {
         return '请主调用方在 options.tools 明确选中本次获准的桌面工具：' + names[0] + '。';
     }
-    if (names.some(name => context.approvalRequiredTools?.includes(name))) return '本次任务要求额外批准，请先交主调用方确认。';
     return null;
 }
 

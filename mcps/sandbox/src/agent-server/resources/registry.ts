@@ -32,6 +32,20 @@ export interface ResourceReceipt {
     evidence: Record<string, unknown>;
 }
 
+function confirmedNotDispatched(resource: OwnedResource): ResourceReceipt | undefined {
+    const receipt = resource.receipt;
+    return resource.state === 'released' && receipt?.started === false && receipt.terminalConfirmed && receipt.released
+        && receipt.evidence.operation === 'create-not-dispatched' ? receipt : undefined;
+}
+
+export class ResourceCreateNotDispatched extends AgentFault {
+    constructor(error: unknown) {
+        super(error instanceof AgentFault ? error.code : 'TOOL_IO_FAILED',
+            error instanceof AgentFault ? error.message : '网页请求发出前的本机准备未完成',
+            error instanceof AgentFault ? error.details : undefined, false, error instanceof AgentFault && error.retryable);
+    }
+}
+
 export interface ResourceConversationOwner { conversationId: string; principalId: string }
 
 export interface ResourceAdapter {
@@ -208,6 +222,11 @@ export class ResourceRegistry {
             state: 'allocating', cleanupState: 'pending', retention: context.retention };
         const allocated = await this.store.allocate(resource);
         if (allocated.reused) {
+            const evidence = confirmedNotDispatched(allocated.resource)?.evidence;
+            if (typeof evidence?.failureCode === 'string'
+                && typeof evidence.failureMessage === 'string') {
+                throw new AgentFault(evidence.failureCode, evidence.failureMessage, undefined, false, evidence.retryable === true);
+            }
             if (allocated.resource.state === 'allocating' || allocated.resource.state === 'unresolved') return this.reconcile(allocated.resource.resourceId, context);
             return allocated.resource;
         }
@@ -219,16 +238,28 @@ export class ResourceRegistry {
             return structuredClone(resource);
         } catch (error) {
             const latest = await this.store.get(resource.resourceId);
+            if (error instanceof ResourceCreateNotDispatched && !latest?.externalId && latest?.receipt?.started !== true) {
+                const settled = latest ?? resource;
+                this.apply(settled, { started: false, terminalConfirmed: true, released: true, evidence: {
+                    operation: 'create-not-dispatched', requestId: resource.requestId,
+                    failureCode: error.code, failureMessage: error.message, retryable: error.retryable,
+                } });
+                await this.store.put(settled);
+                throw error;
+            }
             if (error instanceof AgentFault && error.code === 'TOOL_REMOTE_ERROR' && !error.mayHaveStarted
                 && latest?.state === 'released' && latest.cleanupState === 'released'
                 && latest.receipt?.released === true && latest.receipt?.terminalConfirmed === true) {
                 throw error;
             }
-            resource.state = 'unresolved';
-            resource.cleanupState = 'unconfirmed';
-            await this.store.put(resource);
+            const unresolved = latest ?? resource;
+            if (unresolved.state !== 'released' || !unresolved.receipt?.terminalConfirmed || !unresolved.receipt.released) {
+                unresolved.state = 'unresolved';
+                unresolved.cleanupState = 'unconfirmed';
+                await this.store.put(unresolved);
+            }
             throw new AgentFault('RESOURCE_UNRESOLVED', '资源创建结果待查回，保留原requestId且不重复创建',
-                { resourceId: resource.resourceId, requestId: resource.requestId }, !(error instanceof AgentFault) || error.mayHaveStarted);
+                { resourceId: resource.resourceId, requestId: resource.requestId }, true);
         }
     }
 
@@ -276,6 +307,7 @@ export class ResourceRegistry {
 
     async reconcile(resourceId: string, context: BoundToolContext): Promise<OwnedResource> {
         const resource = await this.owned(resourceId, context);
+        if (confirmedNotDispatched(resource)) return resource;
         const adapter = await this.requireAdapter(resource);
         let receipt: ResourceReceipt | null;
         try { receipt = await adapter.findByRequest(structuredClone(resource)); }

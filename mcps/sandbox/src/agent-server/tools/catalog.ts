@@ -11,14 +11,14 @@ import { assertWebToolArgumentSchema, disabledWebToolSpecs, oneShotWebScreenshot
     webToolAllowedArguments, webToolNoModelArgumentFact, webToolSpecs } from './adapters/web.js';
 import { exaToolSpecs } from './adapters/exa.js';
 import { AeroDeskSessions, aeroDeskExecutable } from './aerodesk-client.js';
-import { aeroDeskFields, aeroDeskSpecs, desktopAccessReason, DesktopRun, noDesktopReason } from './adapters/aerodesk.js';
+import { aeroDeskFields, aeroDeskSpecs, desktopAccessReason, desktopApprovalRequired, DesktopRun, noDesktopReason } from './adapters/aerodesk.js';
 import type { AeroDeskPort } from './adapters/aerodesk.js';
 import { LocalSequentialThinking } from './adapters/sequential.js';
 import { inspectMcpOutcome, isStatelessMcpRead, readTimeoutFailure } from './remote-outcome.js';
 import type { McpToolIdentity } from './remote-outcome.js';
 import type { SharedServiceId, SharedToolSpec } from './adapters/types.js';
 import type { BoundToolContext, ModelFunctionSchema, ToolCatalogEntry } from './types.js';
-import type { ChildToolCatalogFact } from '../delegation/tool-policy.js';
+import type { ChildToolCatalogFact, ChildToolSelectionInput } from '../delegation/tool-policy.js';
 import type { ResourceConversationOwner } from '../resources/registry.js';
 
 const specs = [...sandboxToolSpecs, ...memoryToolSpecs, ...webToolSpecs, oneShotWebScreenshotSpec,
@@ -56,8 +56,12 @@ const DETERMINISTIC_PRE_EXEC_CODES = new Set([
     'INVALID_PARAMS', 'INVALID_ARGUMENT', 'VALIDATION_ERROR', 'BAD_REQUEST',
     'PERMISSION_DENIED', 'FORBIDDEN', 'UNAUTHORIZED', 'NOT_FOUND',
     'HTTP_400', 'HTTP_401', 'HTTP_403', 'HTTP_404', 'HTTP_422',
-    'PATH_OUTSIDE_ROOT', 'UNSUPPORTED', 'ADMISSION_TIMEOUT',
+    'PATH_OUTSIDE_ROOT', 'UNSUPPORTED',
 ]);
+const SANDBOX_ADMISSION_CODES = new Set(['ADMISSION_TIMEOUT', 'ADMISSION_ABORTED', 'ADMISSION_QUEUE_FULL',
+    'RESERVATION_EXCEEDS_ADMISSION_LIMIT', 'RESERVATION_EXCEEDS_HARD_LIMIT']);
+const STARTED_FAILURE_CODES = new Set(['EXECUTION_TIMEOUT', 'COMMUNICATION_TIMEOUT',
+    'BROKER_BACKEND_TIMEOUT', 'CALLER_DEADLINE_EXCEEDED']);
 const UNKNOWN_TEXT_PATTERN = /(?:\b(?:timed?\s*out|timeout|ETIMEDOUT|ECONNRESET|EPIPE|socket\s+hang\s+up|execution_timeout|communication_timeout|cleanup\s+unconfirmed|outcome_unknown)\b|超时|连接已断开|连接中断|远端断开|状态未确认|清理未确认|结果未确认)/i;
 const MAX_MCP_ERROR_CONTENT_CHARS = 32 * 1024;
 const MAX_MCP_ERROR_SUMMARY_CHARS = 500;
@@ -68,7 +72,7 @@ function plainRecord(value: unknown): Record<string, unknown> | undefined {
 
 function recordDeclaresUnknownOutcome(record: Record<string, unknown> | undefined): boolean {
     if (!record) return false;
-    if (record.mayHaveStarted === true) return true;
+    if (record.mayHaveStarted === true || record.commandStarted === true) return true;
     if (record.timedOut === true || record.timeout === true) return true;
     const outcome = typeof record.outcome === 'string' ? record.outcome.toLowerCase() : '';
     if (outcome === 'unknown' || outcome === 'outcome_unknown') return true;
@@ -81,7 +85,7 @@ function recordDeclaresUnknownOutcome(record: Record<string, unknown> | undefine
     const status = typeof record.status === 'string' ? record.status.toLowerCase() : '';
     if (status === 'timeout' || status === 'interrupted' || status === 'unknown') return true;
     const rawCodes = [record.code, record.errorCode, record.errorType]
-        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+        .filter((code): code is string => typeof code === 'string' && code.trim().length > 0);
     for (const rawCode of rawCodes) {
         const upper = rawCode.toUpperCase();
         if (UNKNOWN_MCP_OUTCOME_CODES.has(upper)) return true;
@@ -180,21 +184,29 @@ export function classifyMcpToolFailure(
     const structuredError = plainRecord(structured?.error);
     const envelopeError = plainRecord(envelope.error);
     const explicitNotStarted = recordDeclaresExplicitNotStarted([envelope, structured, structuredError, envelopeError]);
-    const rawRemoteCode = typeof structuredError?.code === 'string' ? structuredError.code
-        : typeof structured?.code === 'string' ? structured.code
-            : typeof structured?.errorType === 'string' ? structured.errorType : undefined;
+    const outcomeRecords = [structuredError, structured, plainRecord(structuredError?.details), envelopeError, plainRecord(envelopeError?.details), envelope];
+    const remoteCodes = [structuredError?.code, structuredError?.errorType, structuredError?.type, structured?.code, structured?.errorType]
+        .filter((code): code is string => typeof code === 'string');
+    const rawRemoteCode = remoteCodes[0];
     const remoteErrorCode = rawRemoteCode && /^[A-Za-z0-9_.-]{1,80}$/.test(rawRemoteCode) ? rawRemoteCode : undefined;
+    const admissionCode = meta.serviceId === 'sandbox' ? remoteCodes.map(code => code.toUpperCase()).find(code => SANDBOX_ADMISSION_CODES.has(code)) : undefined;
+    const sandboxAdmission = admissionCode !== undefined;
     const firstContent = Array.isArray(envelope.content) ? plainRecord(envelope.content[0]) : undefined;
     const legacyStatusError = meta.toolId === sandboxStatusToolId && firstContent?.type === 'text'
         && typeof firstContent.text === 'string' && firstContent.text.startsWith('❌ 异常:');
     const isTopLevelError = envelope.isError === true || legacyStatusError;
     const hasStructuredError = structured?.ok === false || Boolean(structured?.error) || Boolean(envelopeError);
     const declared = inspectMcpOutcome([envelope, structured], { traverse: false });
-    if (!isTopLevelError && !hasStructuredError && !declared.unknown && !declared.timeout && envelope.mayHaveStarted !== true) {
+    if (!isTopLevelError && !hasStructuredError && !sandboxAdmission && !declared.unknown && !declared.timeout && envelope.mayHaveStarted !== true) {
         return null;
     }
     const evidence = inspectMcpOutcome(envelope, { readErrorText: true });
-    if (boundReadArgs && isStatelessMcpRead(meta, boundReadArgs) && evidence.timeout && !evidence.unknown && !evidence.pending) {
+    const admissionRecord = [structuredError, structured].find(record => record?.commandStarted === false && record.mayHaveStarted === false);
+    const admissionNotStarted = sandboxAdmission && !!admissionRecord && !evidence.unknown && !evidence.pending
+        && !outcomeRecords.some(record => [record?.code, record?.errorCode, record?.errorType, record?.type]
+            .some(code => typeof code === 'string' && STARTED_FAILURE_CODES.has(code.toUpperCase())));
+    if (!sandboxAdmission && boundReadArgs && isStatelessMcpRead(meta, boundReadArgs)
+        && evidence.timeout && !evidence.unknown && !evidence.pending) {
         return readTimeoutFailure(meta);
     }
     const content = sanitizeMcpErrorContent(envelope.content);
@@ -202,17 +214,24 @@ export function classifyMcpToolFailure(
         || hasRemoteUnknownOutcome(envelope, structured, content);
     const hasSideEffects = Array.isArray(meta.effects) && meta.effects.some(effect =>
         ['write', 'process', 'external', 'delete', 'configuration', 'network_write', 'destructive'].includes(effect));
-    if (!unknownMarked && hasSideEffects && !explicitNotStarted) {
+    if (sandboxAdmission) {
+        unknownMarked = !admissionNotStarted;
+    } else if (!unknownMarked && hasSideEffects && !explicitNotStarted) {
         const isPreExecRejection = Boolean(remoteErrorCode && DETERMINISTIC_PRE_EXEC_CODES.has(remoteErrorCode.toUpperCase()));
         if (!isPreExecRejection) {
             unknownMarked = true;
         }
     }
-    const retryable = !unknownMarked && (structuredError?.retryable === true || structured?.retryable === true);
+    const delay = admissionRecord?.retryAfterMs;
+    const retryable = !unknownMarked && (sandboxAdmission
+        ? ['ADMISSION_TIMEOUT', 'ADMISSION_QUEUE_FULL'].includes(admissionCode)
+            && typeof delay === 'number' && Number.isFinite(delay) && delay > 0
+        : structuredError?.retryable === true || structured?.retryable === true);
     const summary = extractMcpErrorSummary(content, structured);
     const message = unknownMarked
         ? (summary ? `共享MCP返回未确认执行态的远端错误，保留原动作先核状态：${summary}` : '共享MCP返回未确认执行态的远端错误，保留原动作先核状态')
-        : (summary ? `共享MCP返回工具错误：${summary}` : '共享MCP返回工具错误');
+        : admissionNotStarted ? (summary ? `Sandbox 未启动命令：${summary}` : 'Sandbox 在启动命令前拒绝了接纳，请查看接纳原因和建议等待时间')
+            : (summary ? `共享MCP返回工具错误：${summary}` : '共享MCP返回工具错误');
     const details: Record<string, unknown> = {
         source: 'mcp_tool_error',
         serviceId: meta.serviceId,
@@ -343,7 +362,51 @@ export class SharedMcpCatalog {
         throw new AgentFault('TOOL_NOT_ALLOWED', '该共享工具未在明确配置的白名单中启用');
     }
 
-    childToolFacts(): ChildToolCatalogFact[] {
+    private childSchemaCandidate(entry: ToolCatalogEntry): boolean {
+        return entry.serviceId === 'sequential-thinking' || entry.serviceId === 'exa' || entry.toolId === sandboxStatusToolId
+            || entry.toolId === 'sandbox.smart_search' || entry.serviceId === 'web-fetcher'
+                && (this.resourceToolIds.has(entry.toolId) || Boolean(webToolNoModelArgumentFact(entry.toolId.slice('web-fetcher.'.length))));
+    }
+
+    childToolFacts(): ChildToolCatalogFact[];
+    childToolFacts(input: Readonly<ChildToolSelectionInput>): Promise<ChildToolCatalogFact[]>;
+    childToolFacts(input?: Readonly<ChildToolSelectionInput>): ChildToolCatalogFact[] | Promise<ChildToolCatalogFact[]> {
+        return input ? this.verifyChildToolFacts(input) : this.currentChildToolFacts();
+    }
+
+    private async verifyChildToolFacts(input: Readonly<ChildToolSelectionInput>): Promise<ChildToolCatalogFact[]> {
+        const selected = new Set(input.parentTools ?? []);
+        const forced = new Set(input.parentApprovalRequiredTools ?? []);
+        const lookupDeadline = AbortSignal.timeout(5000);
+        const signal = input.signal ? AbortSignal.any([input.signal, lookupDeadline]) : lookupDeadline;
+        let endLookup!: () => void;
+        const stopped = new Promise<void>(resolve => { endLookup = resolve; });
+        signal.addEventListener('abort', endLookup, { once: true });
+        try {
+            let cursor: string | undefined;
+            do {
+                const page = this.list({ cursor, limit: 100 });
+                for (const entry of page.entries) {
+                    if (input.signal?.aborted || this.closed) throw new AgentFault('TOOL_CANCELLED', '父任务已取消，停止核对子任务工具');
+                    if (signal.aborted) return this.currentChildToolFacts();
+                    if ((!selected.has(entry.toolId) && !selected.has(entry.name)) || forced.has(entry.toolId) || forced.has(entry.name)
+                        || !this.childSchemaCandidate(entry) || entry.availability === 'available') continue;
+                    if (input.childRetentionMode === 'temporary' && entry.serviceId !== 'sequential-thinking'
+                        && !this.resolve(entry.toolId).spec.supportsTemporary) continue;
+                    try { await Promise.race([this.describe(entry.toolId, signal), stopped]); }
+                    catch (error) {
+                        if (input.signal?.aborted || this.closed) throw new AgentFault('TOOL_CANCELLED', '父任务已取消，停止核对子任务工具');
+                        if (error instanceof AgentFault && error.code === 'POLICY_CHANGED') throw error;
+                    }
+                }
+                cursor = page.nextCursor ?? undefined;
+            } while (cursor);
+            if (input.signal?.aborted || this.closed) throw new AgentFault('TOOL_CANCELLED', '核对子任务工具时原任务已停止');
+            return this.currentChildToolFacts();
+        } finally { signal.removeEventListener('abort', endLookup); }
+    }
+
+    private currentChildToolFacts(): ChildToolCatalogFact[] {
         const facts: ChildToolCatalogFact[] = [];
         let cursor: string | undefined;
         do {
@@ -354,12 +417,8 @@ export class SharedMcpCatalog {
                 const temporary = sequential || spec?.supportsTemporary === true;
                 const available = entry.availability === 'available';
                 const native = this.nativeSchemas.get(entry.toolId)?.properties as Record<string, unknown> | undefined;
-                const webFact = spec?.serviceId === 'web-fetcher' ? this.resourceToolIds.has(entry.toolId)
-                    ? { scope: 'all_allowed_arguments' as const, modelEffect: 'none' as const, allowedArguments: this.resourceTools!.allowedArguments(spec.name) }
-                    : webToolNoModelArgumentFact(spec.name) : undefined;
-                const classified = sequential || entry.serviceId === 'exa' || entry.toolId === sandboxStatusToolId
-                    || entry.toolId === 'sandbox.smart_search' && Boolean(native && Object.hasOwn(native, 'mode'))
-                    || Boolean(webFact);
+                const classified = this.childSchemaCandidate(entry)
+                    && (entry.toolId !== 'sandbox.smart_search' || Boolean(native && Object.hasOwn(native, 'mode')));
                 const availability = entry.availability === 'schema_pending' ? 'unknown' : entry.availability;
                 facts.push({ ...entry, availability, retentionAvailability: {
                     temporary: available && temporary ? 'available' : 'unavailable',
@@ -451,6 +510,7 @@ export class SharedMcpCatalog {
 
     private async describeSchema(name: string, signal?: AbortSignal): Promise<{ toolId: string; schemaHash: string; function: ModelFunctionSchema }> {
         if (this.closed) throw new AgentFault('TOOL_SERVICE_UNAVAILABLE', '本工具连接已关闭');
+        if (signal?.aborted) throw new AgentFault('TOOL_CANCELLED', '工具定义读取已取消');
         const sequential = this.configurations.get('sequential-thinking');
         if (sequential?.enabled && ['sequential-thinking.sequentialthinking', this.modelName('sequential-thinking', 'sequentialthinking')].includes(name)) {
             const cached = this.cache.get(sequential.serviceId, 'sequentialthinking', sequential.revision) ?? this.cache.put(sequential.serviceId, 'sequentialthinking', sequential.revision, localSequentialSchema);
@@ -462,6 +522,7 @@ export class SharedMcpCatalog {
         let cached = this.cache.get(spec.serviceId, spec.name, configuration.revision);
         if (!cached) {
             const client = spec.serviceId === 'aero-desk' ? undefined : await this.client(configuration);
+            if (signal?.aborted || this.closed) throw new AgentFault('TOOL_CANCELLED', '工具定义读取已取消');
             let cursor: string | undefined;
             let found: Record<string, unknown> | undefined;
             if (!client) {
@@ -471,12 +532,14 @@ export class SharedMcpCatalog {
             }
             for (let pageNumber = 0; client && !ownedResource && !found && pageNumber < 8; pageNumber++) {
                 const page = await client.listTools(cursor, signal);
+                if (signal?.aborted || this.closed) throw new AgentFault('TOOL_CANCELLED', '工具定义读取已取消');
                 if (page.tools.length > 500) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '共享服务目录超过本次接入预算');
                 found = page.tools.find(tool => tool.name === spec.name)?.inputSchema;
                 if (found || !page.nextCursor) break;
                 if (page.nextCursor === cursor) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '共享服务目录分页未前进');
                 cursor = page.nextCursor;
             }
+            if (signal?.aborted || this.closed) throw new AgentFault('TOOL_CANCELLED', '工具定义读取已取消');
             if (!found) throw new AgentFault('TOOL_SERVICE_UNAVAILABLE', '已配置服务尚未提供该白名单工具', { toolId: this.toolId(spec.serviceId, spec.name) });
             const schema = this.toolId(spec.serviceId, spec.name) === sandboxStatusToolId
                 ? sandboxStatusModelSchema(found) : structuredClone(found);
@@ -503,6 +566,16 @@ export class SharedMcpCatalog {
             roots: context.roots.map(pathIdentity).sort(), protectedPaths: (context.protectedPaths ?? []).map(pathIdentity).sort(), retention: context.retention });
     }
 
+    private ensureScope(context: BoundToolContext) {
+        const key = this.scopeKey(context);
+        const existing = this.loadedScopes.get(key);
+        if (existing) return existing;
+        const scope = { conversationId: context.conversationId, principalId: context.principalId,
+            runId: context.runId, rootRunId: context.rootRunId, runEpoch: context.runEpoch, tools: new Map<string, LoadedModelTool>() };
+        this.loadedScopes.set(key, scope);
+        return this.loadedScopes.get(key)!;
+    }
+
     modelPublicationReason(name: string, context: BoundToolContext): string | null {
         if (['sequential-thinking.sequentialthinking', this.modelName('sequential-thinking', 'sequentialthinking')].includes(name)) return null;
         if (!this.desktop && (name.startsWith('aero-desk.') || name.startsWith('mcp_aero_desk__'))) return noDesktopReason;
@@ -513,6 +586,16 @@ export class SharedMcpCatalog {
     }
 
     async load(names: readonly string[], context: BoundToolContext): Promise<LoadedModelTool[]> {
+        return this.loadBatch(names, context);
+    }
+
+    async loadAvailable(names: readonly string[], context: BoundToolContext): Promise<{ loaded: LoadedModelTool[]; unavailable: ReadonlyMap<string, string> }> {
+        const unavailable = new Map<string, string>();
+        const loaded = await this.loadBatch(names, context, unavailable);
+        return { loaded, unavailable };
+    }
+
+    private async loadBatch(names: readonly string[], context: BoundToolContext, unavailable?: Map<string, string>): Promise<LoadedModelTool[]> {
         if (this.closed) throw new AgentFault('TOOL_SERVICE_UNAVAILABLE', '本工具连接已关闭');
         if (!Array.isArray(names) || names.length < 1 || names.length > 32 || names.some(name => typeof name !== 'string' || !name)) {
             throw new AgentFault('INVALID_PARAMS', '共享工具加载需要明确选择1至32个名称');
@@ -521,25 +604,26 @@ export class SharedMcpCatalog {
         await context.assertCurrent?.();
         const descriptions: LoadedModelTool[] = [];
         for (const name of [...new Set(names)]) {
-            if (!['sequential-thinking.sequentialthinking', this.modelName('sequential-thinking', 'sequentialthinking')].includes(name)) {
-                const { spec } = this.resolve(name);
-                if (spec.serviceId === 'aero-desk') {
-                    const refusal = desktopAccessReason(spec, context);
-                    if (refusal) throw new AgentFault('TOOL_NOT_ALLOWED', refusal);
+            await context.assertCurrent?.();
+            if (context.signal.aborted || this.closed) throw new AgentFault('TOOL_CANCELLED', '工具加载已取消');
+            try {
+                const reason = this.modelPublicationReason(name, context);
+                if (reason) {
+                    const desktop = name.startsWith('aero-desk.') || name.startsWith('mcp_aero_desk__');
+                    throw new AgentFault(desktop ? 'TOOL_NOT_ALLOWED' : 'TOOL_CAPABILITY_UNVERIFIED', reason);
                 }
-                if (context.retention.mode === 'temporary' && !spec.supportsTemporary) {
-                    throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '该共享工具尚未验证无正文落盘路由，临时会话保持关闭');
-                }
+                descriptions.push(await this.describe(name, context.signal));
+            } catch (error) {
+                if (!unavailable || context.signal.aborted || this.closed
+                    || error instanceof AgentFault && ['TOOL_CANCELLED', 'POLICY_CHANGED'].includes(error.code)) throw error;
+                unavailable.set(name, error instanceof AgentFault ? error.message : '暂时取不到该共享工具的参数定义');
             }
-            descriptions.push(await this.describe(name, context.signal));
         }
         await context.assertCurrent?.();
         if (context.signal.aborted || this.closed) throw new AgentFault('TOOL_CANCELLED', '工具加载提交前已取消');
-        const key = this.scopeKey(context);
-        const scope = this.loadedScopes.get(key) ?? { conversationId: context.conversationId, principalId: context.principalId,
-            runId: context.runId, rootRunId: context.rootRunId, runEpoch: context.runEpoch, tools: new Map<string, LoadedModelTool>() };
+        if (!descriptions.length) return [];
+        const scope = this.ensureScope(context);
         for (const description of descriptions) scope.tools.set(description.function.name, structuredClone(description));
-        this.loadedScopes.set(key, scope);
         return structuredClone(descriptions);
     }
 
@@ -572,7 +656,7 @@ export class SharedMcpCatalog {
         return ['exa.web_search_exa', 'exa.web_fetch_exa', 'mcp_exa__web_search_exa', 'mcp_exa__web_fetch_exa'].includes(name);
     }
 
-    async execute(name: string, args: unknown, context: BoundToolContext): Promise<unknown> {
+    async execute(name: string, args: unknown, context: BoundToolContext, consumeDesktopApproval?: () => Promise<void>): Promise<unknown> {
         if (this.closed) throw new AgentFault('TOOL_SERVICE_UNAVAILABLE', '本工具连接已关闭');
         assertModelArguments(args);
         const descriptor = await this.describe(name, context.signal);
@@ -610,12 +694,22 @@ export class SharedMcpCatalog {
         await context.assertCurrent?.();
         if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '共享工具开始前已取消');
         if (spec.serviceId === 'aero-desk') {
-            const scope = this.loadedScopes.get(this.scopeKey(context));
-            if (!scope || scope.tools.get(descriptor.function.name)?.schemaHash !== context.toolSchemaHash) {
+            const forced = desktopApprovalRequired(spec, context);
+            const pending = forced && !!context.pendingExecution && !!context.approvalId && !!consumeDesktopApproval;
+            const published = this.loadedScopes.get(this.scopeKey(context))?.tools.get(descriptor.function.name);
+            if (!pending && published?.schemaHash !== context.toolSchemaHash) {
                 throw new AgentFault('TOOL_SCHEMA_STALE', '桌面工具需由当前执行加载，请勿沿用其它会话或旧轮的定义。');
             }
+            if (forced) {
+                if (!pending) throw new AgentFault('APPROVAL_REQUIRED', '本次任务要求可信调用方批准这次桌面操作。');
+                await consumeDesktopApproval!();
+                await context.assertCurrent?.();
+                if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '桌面操作发出前已取消。');
+            }
+            if (this.closed) throw new AgentFault('TOOL_CANCELLED', '桌面工具已关闭。');
+            const scope = this.ensureScope(context);
             scope.desktop ??= new DesktopRun();
-            return scope.desktop.call(this.desktop!, spec.name, bound, context);
+            return scope.desktop.call(this.desktop!, spec.name, bound, { ...context, approvalId: undefined, pendingExecution: undefined });
         }
         const meta = { serviceId: spec.serviceId, toolName: spec.name, toolId: descriptor.toolId, effects: spec.effects };
         try {

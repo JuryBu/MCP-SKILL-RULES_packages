@@ -267,6 +267,7 @@ export interface ProviderLookupHandle { attemptId: string; providerResponseId?: 
 export interface ProviderAdapter {
     readonly protocol: ProviderProtocol;
     readonly version: string;
+    readonly supportsResponseLookup?: boolean;
     endpoint(profile: ProviderProfile, modelId: string, stream?: boolean): string;
     encode(view: NativeSendView, modelId: string, parameters: JsonObject): JsonObject;
     encodeForMeasurement?(view: NativeSendView, modelId: string, parameters: JsonObject): JsonObject;

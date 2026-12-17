@@ -68,6 +68,12 @@ function matchingResult(request: CompressionRequest, result?: CompressionResult)
         && usage?.providerCommitted !== false);
 }
 
+export function awaitingTruncationSettlement(result: CompressionResult): boolean {
+    const usage = result.usage;
+    return !result.complete && !!usage && typeof usage === 'object' && !Array.isArray(usage)
+        && usage.providerCommitted === true && usage.providerOutputTruncated === true && usage.providerSettlementConfirmed !== true;
+}
+
 export async function revokeDrainedCompaction(input: {
     candidate: CompactionCandidate; port: CompactionPort; model: CompressionModelPort; generation?: CompactionGeneration;
     settled: boolean; now: number;
@@ -81,15 +87,16 @@ export async function revokeDrainedCompaction(input: {
     if (pending) {
         if (attempt && !attempt.handedOff) status = 'notAccepted';
         else if (matchingResult(pending, result)) {
-            status = 'found';
             evidence = result;
-        } else if (input.settled) {
+            if (!awaitingTruncationSettlement(result)) status = 'found';
+        }
+        if (!status && input.settled) {
             const observed = await model.lookup(pending).catch(() => null);
             if (observed?.status === 'found' && matchingResult(pending, observed.result)) {
-                status = 'found';
                 evidence = observed.result;
+                if (!awaitingTruncationSettlement(observed.result)) status = 'found';
             } else if (observed?.status === 'notAccepted'
-                && !attempt?.failure?.mayHaveStarted && !candidate.error?.mayHaveStarted) status = 'notAccepted';
+                && !evidence && !attempt?.failure?.mayHaveStarted && !candidate.error?.mayHaveStarted) status = 'notAccepted';
         }
     }
     const unresolved = pending && !status;

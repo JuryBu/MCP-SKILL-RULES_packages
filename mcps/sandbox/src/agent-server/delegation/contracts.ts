@@ -70,10 +70,12 @@ export interface ChildReceipt {
 export interface InternalDelegationPort {
     replay(input: { taskKind: string; task: string; contextRefs: string[]; writeRoots: string[]; limits: ChildLimits }, context: BoundToolContext): Promise<ChildReceipt | null>;
     policy(context: BoundToolContext): Promise<{ options: Record<string, unknown>; maxContextTokens: number }>;
-    start(plan: PreparedChild, limits: ChildLimits, selection: ChildSelection, context: BoundToolContext): Promise<ChildReceipt>;
+    start(plan: PreparedChild, limits: ChildLimits, selection: ChildSelection, context: BoundToolContext,
+        toolSelection?: ChildToolSelectionPolicy): Promise<ChildReceipt>;
     get(childRunId: string, context: BoundToolContext): Promise<ChildReceipt>;
     wait(childRunId: string, waitMs: number, context: BoundToolContext): Promise<ChildReceipt>;
     cancel(childRunId: string, context: BoundToolContext): Promise<ChildReceipt>;
 }
 
 export type DelegationToolResult = RpcResult<ChildReceipt>;
+import type { ChildToolSelectionPolicy } from './tool-policy.js';

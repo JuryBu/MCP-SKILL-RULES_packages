@@ -10,7 +10,7 @@ import type { ContentWrite, InteractionData, ReceiptKey, RetentionSweepResult, S
 import { ExecutionRegistry, SerialScheduler } from './scheduler.js';
 import { isTerminal, requireRunEpoch, transitionRun, validateBudget } from './state-machine.js';
 import { mergeConversationOptions, runCounts } from './runtime-ux.js';
-import { recoverRun } from './recovery.js';
+import { isPendingApproval, recoveryRecords, recoverRun } from './recovery.js';
 import { isReleasedUnknownWait, isStoppedUnknownWait } from './cleanup-reconciliation.js';
 import { ProviderFault } from './providers/types.js';
 import type { Acceptance, NormalizedResponse, ProviderProtocol, ToolCall, ToolResult } from './providers/types.js';
@@ -82,6 +82,7 @@ export interface RunData extends RunSnapshot {
     failure: ExecutorFailureDetails | null;
     initiator?: ClientIdentity;
     continuationInteractionId?: string | null;
+    pendingToolCleanupIds?: string[];
     resumeRequired?: boolean;
     resumed?: boolean;
     hasCommittedEffects?: boolean;
@@ -221,13 +222,15 @@ export interface AgentExecutor {
     execute(context: ExecutorContext): Promise<ExecutorOutcome>;
 }
 
+type RuntimeApprovalLedger = Pick<ApprovalLedger, 'respond'> & Partial<Pick<ApprovalLedger, 'closePending'>>;
+
 export interface AgentRuntimeOptions {
     serverIdentity?: { serverInstanceId: string; pid: number; startedAt: string };
     store?: StorePort;
     now?: () => number;
     executor?: AgentExecutor;
     cleanupGraceMs?: number;
-    approvalLedger?: Pick<ApprovalLedger, 'respond'>;
+    approvalLedger?: RuntimeApprovalLedger;
     pendingTools?: Pick<PendingToolCoordinator, 'cancel'>;
     accountingPort?: Pick<AccountingPort, 'read'>;
     internalChildRetentionOwnership?: 'parent-cascade-v1';
@@ -340,6 +343,10 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
     let closed = false;
     let closing: Promise<void> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let initialization: Promise<void> | undefined;
+    let recovering = false;
+    let checkingDeadlines = false;
+    const deadlineRetries = new Map<string, { retryAt: number; delayMs: number }>();
     let temporaryMetadataTimer: ReturnType<typeof setTimeout> | undefined;
     let temporaryMetadataContinuation = false;
 
@@ -425,7 +432,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
     }
 
     async function expireInteraction(record: StoreRecord<InteractionData>): Promise<void> {
-        if (!['pending', 'approved', 'denied'].includes(record.value.state) || Date.parse(record.value.expiresAt) > now()) return;
+        const expiresAt = Date.parse(record.value.expiresAt);
+        if (!isPendingApproval(record.value) || !Number.isFinite(expiresAt) || expiresAt > now()
+            || (record.value.pendingToolId && !pendingTools)) return;
         const conversation = await getConversation(record.value.conversationId, undefined, true);
         const runRecord = await getRun(record.value.conversationId, record.value.runId);
         const run = { ...runRecord.value, pendingInteractionIds: runRecord.value.pendingInteractionIds.filter(id => id !== record.value.interactionId),
@@ -439,9 +448,66 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
     }
 
     async function closePendingInteraction(record: StoreRecord<InteractionData>, reason: 'cancelled' | 'timed_out'): Promise<void> {
-        if (!pendingTools || !record.value.pendingToolId || !['pending', 'approved', 'denied'].includes(record.value.state)) return;
+        const { pendingToolId, approvalId, principalId, conversationId, runId } = record.value;
+        if (!pendingToolId) return;
+        if (!pendingTools) throw new AgentFault('PENDING_TOOL_CLEANUP_UNAVAILABLE', '暂不能核验原工具待办，保留原动作供重查');
         const continuation = await loadContinuation(record);
-        await pendingTools.cancel(record.value.pendingToolId, reason, { ...continuation.toolContext, signal: new AbortController().signal });
+        const completion = await pendingTools.cancel(pendingToolId, reason, { ...continuation.toolContext, signal: new AbortController().signal });
+        if (!completion.ready || !['cancelled', 'timed_out'].includes(completion.pending.state)) {
+            throw new AgentFault('PENDING_TOOL_CLEANUP_UNCONFIRMED', '原工具待办没有确认停止，保留原动作供重查');
+        }
+        if (approvalId) await approvalLedger?.closePending?.(approvalId, pendingToolId,
+            { principalId, conversationId, runId }, completion.pending.state === 'timed_out' ? 'timed_out' : 'cancelled');
+    }
+
+    async function reconcilePendingToolCleanup(record: StoreRecord<RunData>): Promise<StoreRecord<RunData>> {
+        const run = record.value;
+        const pendingIds = run.pendingToolCleanupIds ?? [];
+        if (!pendingIds.length) return record;
+        const events: EventSpec[] = [];
+        const unresolved: string[] = [];
+        for (const interactionId of pendingIds) {
+            try {
+                const item = await store.getRecord<InteractionData>(interactionKey(run.conversationId, interactionId));
+                if (!item || item.value.conversationId !== run.conversationId || item.value.runId !== run.runId
+                    || item.value.interactionId !== interactionId || item.value.state !== 'cancelled' || !item.value.pendingToolId) {
+                    throw new AgentFault('PENDING_TOOL_CLEANUP_UNCONFIRMED', '找不到和原执行相符的待清理动作');
+                }
+                await closePendingInteraction(item, 'cancelled');
+            } catch (error) {
+                unresolved.push(interactionId);
+                events.push({ type: 'interaction.cleanupUnconfirmed', payload: { interactionId,
+                    code: error instanceof AgentFault ? error.code : 'PENDING_TOOL_CLEANUP_FAILED' }, run });
+            }
+        }
+        const value = { ...run };
+        if (unresolved.length) value.pendingToolCleanupIds = unresolved;
+        else delete value.pendingToolCleanupIds;
+        const conversation = await getConversation(run.conversationId, undefined, true);
+        const released = !unresolved.length && isTerminal(run) && run.cleanupState === 'unconfirmed'
+            && run.internalOwnCleanupState === 'released' && run.effectState !== 'unknown'
+            && await internalChildren.released(run).catch(() => false);
+        if (released) {
+            value.cleanupState = 'released';
+            value.updatedAt = timestamp(now());
+            endRun(conversation.value, value);
+            events.push({ type: 'run.cleanup', payload: { cleanupState: 'released', source: 'pending_tool_close_retry' }, run: value });
+        }
+        const resolved = { ...record, revision: record.revision + 1, value };
+        await commit(conversation, [resolved], events, null);
+        if (released) {
+            await internalChildren.syncRetention(conversation.value);
+            await reconcileInternalParent(value);
+        }
+        return resolved;
+    }
+
+    async function recheckRecoveredPendingTools(): Promise<void> {
+        if (!pendingTools) return;
+        for (const run of [...liveRuns.values()]) if (run.pendingToolCleanupIds?.length) {
+            try { await reconcilePendingToolCleanup(await getRun(run.conversationId, run.runId)); }
+            catch { continue; }
+        }
     }
 
     function retentionEnd(conversation: ConversationData, field: 'lastClose' | 'lastRunEnd'): void {
@@ -484,6 +550,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         if (outcome.replayed && outcome.receipt) return outcome.receipt.result;
         for (const record of records) if (record.key.kind === 'run') {
             const run = record.value as RunData;
+            if (isTerminal(run) || run.state === 'stopping' || run.state === 'outcome_unknown') deadlineRetries.delete(`run:${run.runId}`);
             if (isTerminal(run) && (run.cleanupState === 'released' || run.cleanupState === 'not_needed')) {
                 liveRuns.delete(run.runId);
                 monotonicDeadlines.delete(run.runId);
@@ -495,8 +562,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         }
         for (const record of records) if (record.key.kind === 'interaction') {
             const interaction = record.value as InteractionData;
-            if (['pending', 'approved', 'denied'].includes(interaction.state)) liveInteractions.set(interaction.interactionId, structuredClone(interaction));
-            else liveInteractions.delete(interaction.interactionId);
+            if (isPendingApproval(interaction)) liveInteractions.set(interaction.interactionId, structuredClone(interaction));
+            else {
+                liveInteractions.delete(interaction.interactionId);
+                deadlineRetries.delete(`interaction:${interaction.interactionId}`);
+            }
         }
         listeners.publish(events);
         armTimer();
@@ -685,6 +755,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             || cleanupTimers.has(run.runId) || maintenanceLeases.has(run.runId) || maintenanceCleanups.has(run.runId)
             || workspaceStops.has(run.conversationId)) throw new AgentFault('RUN_BUSY', '原执行仍有实际本地工作，暂时保留等待');
         if (!await internalChildren.released(run)) throw new AgentFault('CLEANUP_UNCONFIRMED', '所属子任务仍未确认收尾，原状态继续保留');
+        if (run.pendingToolCleanupIds?.length) throw new AgentFault('CLEANUP_UNCONFIRMED', '原批准待办仍未确认关闭，保留原状态');
         const interactions = await interactionsFor(run);
         if (interactions.some(item => ['executing', 'outcome_unknown'].includes(item.value.state))) {
             throw new AgentFault('CLEANUP_UNCONFIRMED', '原工具交互仍待实际结果，原身份继续保留');
@@ -747,40 +818,44 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         const invalidated: StoreRecord<InteractionData>[] = interactions.map(item => ({ ...item, revision: item.revision + 1,
             value: { ...item.value, runEpoch: next.runEpoch, state: item.value.state === 'executing' ? 'outcome_unknown' : 'cancelled', resolvedAt: timestamp(now()) } }));
         next.pendingInteractionIds = [];
+        const pendingToolCleanupIds = [...new Set([...(run.pendingToolCleanupIds ?? []), ...interactions
+            .filter(item => isPendingApproval(item.value) && item.value.pendingToolId)
+            .map(item => item.value.interactionId)])];
+        if (pendingToolCleanupIds.length) next.pendingToolCleanupIds = pendingToolCleanupIds;
         const result = await commit(conversation, [{ ...record, revision: record.revision + 1, value: next }, ...withdrawn, ...invalidated],
             [{ type: 'run.stopping', payload: { targetState: target, reason, cleanupState: 'pending' }, run: next }],
             { ...next, targetState: target }, command);
         executions.cancel(run.runId, reason);
-        await internalChildren.stopOwnedChildren(run, reason);
         const maintenance = maintenanceLeases.get(run.runId);
-        if (maintenance) {
-            maintenanceCleanups.add(run.runId);
-            queueMicrotask(() => {
-                void Promise.resolve().then(() => maintenance.cancel(maintenance.execution)).then(evidence => finishMaintenanceRun({ execution: maintenance.execution,
-                    result: evidence === 'unconfirmed' ? 'unknown' : 'cancelled' })).catch(() => undefined)
-                    .finally(() => { maintenanceCleanups.delete(run.runId); });
-            });
-        }
-        for (const interaction of interactions) {
-            try { await closePendingInteraction(interaction, 'cancelled'); }
-            catch (error) {
-                const current = await getConversation(run.conversationId, undefined, true);
-                await commit(current, [], [{ type: 'interaction.cleanupUnconfirmed', payload: { interactionId: interaction.value.interactionId,
-                    code: error instanceof AgentFault ? error.code : 'PENDING_TOOL_CLEANUP_FAILED' }, run: next }], null);
+        try {
+            await internalChildren.stopOwnedChildren(run, reason);
+            if (maintenance) {
+                maintenanceCleanups.add(run.runId);
+                queueMicrotask(() => {
+                    void Promise.resolve().then(() => maintenance.cancel(maintenance.execution)).then(evidence => finishMaintenanceRun({ execution: maintenance.execution,
+                        result: evidence === 'unconfirmed' ? 'unknown' : 'cancelled' })).catch(() => undefined)
+                        .finally(() => { maintenanceCleanups.delete(run.runId); });
+                });
             }
+            if (pendingToolCleanupIds.length) await reconcilePendingToolCleanup(await getRun(run.conversationId, run.runId));
+        } finally {
+            armStopCleanup(next, Boolean(maintenance));
         }
-        if (!executions.has(run.runId) && !maintenance) queueMicrotask(() => { void serial.run(() => finalizeStop(next.conversationId, next.runId, 'released')).catch(() => undefined); });
+        return result;
+    }
+
+    function armStopCleanup(next: RunData, maintenance: boolean): void {
+        if (!executions.has(next.runId) && !maintenance) queueMicrotask(() => { void serial.run(() => finalizeStop(next.conversationId, next.runId, 'released')).catch(() => undefined); });
         else {
-            const existing = cleanupTimers.get(run.runId);
+            const existing = cleanupTimers.get(next.runId);
             if (existing) clearTimeout(existing);
             const cleanupTimer = setTimeout(() => {
-                cleanupTimers.delete(run.runId);
+                cleanupTimers.delete(next.runId);
                 void serial.run(() => finalizeStop(next.conversationId, next.runId, 'unconfirmed')).catch(() => undefined);
             }, cleanupGraceMs);
             cleanupTimer.unref();
-            cleanupTimers.set(run.runId, cleanupTimer);
+            cleanupTimers.set(next.runId, cleanupTimer);
         }
-        return result;
     }
 
     async function finalizeStop(conversationId: string, runId: string, cleanupState: 'released' | 'unconfirmed'): Promise<void> {
@@ -793,7 +868,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         const conversation = await getConversation(conversationId, undefined, true);
         const target = record.value.stopTarget ?? 'cancelled';
         const ownCleanupState = cleanupState;
-        if (cleanupState === 'released' && !await internalChildren.released(record.value)) cleanupState = 'unconfirmed';
+        if (record.value.pendingToolCleanupIds?.length
+            || (cleanupState === 'released' && !await internalChildren.released(record.value).catch(() => false))) cleanupState = 'unconfirmed';
         const run = transitionRun(record.value, target, { cleanupState, internalOwnCleanupState: ownCleanupState,
             resultStatus: record.value.effectState === 'unknown' || record.value.resultStatus === 'unknown' ? 'unknown'
                 : target === 'cancelled' ? 'cancelled' : record.value.resultStatus, phase: null, updatedAt: timestamp(now()) });
@@ -813,7 +889,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         if (!allocation) return;
         const parent = await getRun(allocation.parentConversationId, allocation.parentRunId);
         const release = isTerminal(parent.value) && parent.value.cleanupState === 'unconfirmed'
-            && parent.value.internalOwnCleanupState === 'released' && await internalChildren.released(parent.value);
+            && !parent.value.pendingToolCleanupIds?.length && parent.value.internalOwnCleanupState === 'released'
+            && await internalChildren.released(parent.value);
         const unknownEffect = child.effectState === 'unknown' && parent.value.effectState !== 'unknown';
         if (!release && !unknownEffect) return;
         const conversation = await getConversation(parent.value.conversationId, undefined, true);
@@ -873,11 +950,19 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             }
             if (!await finishClose(link.childConversationId)) return false;
         }
-        if (options.reconcileRunCleanup) {
+        if (options.reconcileRunCleanup || runs.some(record => record.value.pendingToolCleanupIds?.length)) {
             for (const record of runs) {
-                const run = record.value;
+                let current = record;
+                let run = current.value;
                 if (!isTerminal(run) || run.cleanupState !== 'unconfirmed' || run.effectState === 'unknown'
                     || executions.has(run.runId) || scheduled.has(run.runId)) continue;
+                if (run.pendingToolCleanupIds?.length) {
+                    current = await reconcilePendingToolCleanup(current);
+                    run = current.value;
+                    conversation = await getConversation(conversationId, undefined, true);
+                    if (run.pendingToolCleanupIds?.length || run.cleanupState === 'released') continue;
+                }
+                if (!options.reconcileRunCleanup) continue;
                 const interactions = await interactionsFor(run);
                 if (interactions.some(item => ['pending', 'approved', 'executing', 'outcome_unknown'].includes(item.value.state))) continue;
                 let evidence: CleanupEvidence = 'unconfirmed';
@@ -888,8 +973,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                     continue;
                 }
                 if (!['no_resources_created', 'resources_released'].includes(evidence)) continue;
-                const current = await getRun(conversationId, run.runId);
+                current = await getRun(conversationId, run.runId);
                 if (current.value.runEpoch !== run.runEpoch || current.value.cleanupState !== 'unconfirmed' || !isTerminal(current.value)) continue;
+                if (current.value.pendingToolCleanupIds?.length || !await internalChildren.released(current.value).catch(() => false)) continue;
                 const reconciled = { ...current.value, cleanupState: 'released' as const,
                     internalOwnCleanupState: 'released' as const, updatedAt: timestamp(now()) };
                 endRun(conversation.value, reconciled);
@@ -1512,11 +1598,16 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                     if (stoppedEpoch && record.value.state === 'stopping') await finalizeStop(conversationId, runId, outcome.cleanupState === 'released' || outcome.cleanupState === 'not_needed' ? 'released' : 'unconfirmed');
                     else if (stoppedEpoch && record.value.cleanupState === 'unconfirmed' && (outcome.cleanupState === 'released' || outcome.cleanupState === 'not_needed')) {
                         const conversation = await getConversation(conversationId, undefined, true);
-                        const reconciled = { ...record.value, cleanupState: 'released' as const };
-                        if (isTerminal(reconciled)) endRun(conversation.value, reconciled);
+                        const released = !record.value.pendingToolCleanupIds?.length
+                            && await internalChildren.released(record.value).catch(() => false);
+                        const reconciled: RunData = { ...record.value, internalOwnCleanupState: 'released',
+                            cleanupState: released ? 'released' : 'unconfirmed', updatedAt: timestamp(now()) };
+                        if (released && isTerminal(reconciled)) endRun(conversation.value, reconciled);
                         await commit(conversation, [{ ...record, revision: record.revision + 1, value: reconciled }],
-                            [{ type: 'run.cleanup', payload: { cleanupState: 'released', sourceRunEpoch: prepared.run.runEpoch }, run: reconciled }], null);
-                        if (conversation.value.state === 'closing' && !conversation.value.activeRunId) await finishClose(conversationId);
+                            [{ type: 'run.cleanup', payload: { cleanupState: reconciled.cleanupState, sourceRunEpoch: prepared.run.runEpoch }, run: reconciled }], null);
+                        await internalChildren.syncRetention(conversation.value);
+                        await reconcileInternalParent(reconciled);
+                        if (released && conversation.value.state === 'closing' && !conversation.value.activeRunId) await finishClose(conversationId);
                     }
                     return false;
                 }
@@ -1613,9 +1704,13 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         if (hasResources()) return false;
         for (const runId of runIds) {
             liveRuns.delete(runId);
+            deadlineRetries.delete(`run:${runId}`);
             monotonicDeadlines.delete(runId);
         }
-        for (const [interactionId, interaction] of liveInteractions) if (interaction.conversationId === conversationId) liveInteractions.delete(interactionId);
+        for (const [interactionId, interaction] of liveInteractions) if (interaction.conversationId === conversationId) {
+            liveInteractions.delete(interactionId);
+            deadlineRetries.delete(`interaction:${interactionId}`);
+        }
         for (const [subscriptionId, subscription] of subscriptions) if (subscription.conversationId === conversationId) subscriptions.delete(subscriptionId);
         for (const [wake, waiter] of eventWaiters) if (waiter.conversationId === conversationId) {
             wake();
@@ -1624,6 +1719,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         }
         pendingConversationClosures.delete(conversationId);
         pendingRetentionSweeps.delete(conversationId);
+        deadlineRetries.delete(`retention:${conversationId}`);
         armTimer();
         return true;
     }
@@ -1631,7 +1727,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
     async function applyRetentionSweep(result: Pick<RetentionSweepResult, 'conversations'>): Promise<{
         clearedConversationIds: string[]; deferredConversationIds: string[];
     }> {
-        await ready;
+        await ready();
         return serial.run(async () => {
             const candidates = new Set(pendingRetentionSweeps);
             for (const conversation of result.conversations) {
@@ -1682,50 +1778,127 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
     function armTimer(): void {
         if (timer) clearTimeout(timer);
         timer = undefined;
-        if (closed || (!liveRuns.size && !liveInteractions.size)) return;
-        const deadlines = [...liveRuns.values()].filter(run => !isTerminal(run) && run.state !== 'outcome_unknown' && run.state !== 'stopping')
-            .flatMap(run => [Date.parse(run.deadlineAt), now() + Math.max(0, (monotonicDeadlines.get(run.runId) ?? Infinity) - performance.now()),
-                ...(run.nextCheckpointAt ? [Date.parse(run.nextCheckpointAt)] : [])]);
-        deadlines.push(...[...liveInteractions.values()].map(interaction => Date.parse(interaction.expiresAt)));
-        if (!deadlines.length) return;
-        const delay = Math.min(2_147_483_647, Math.max(1, Math.min(...deadlines) - now()));
+        if (closed || recovering || checkingDeadlines) return;
+        const wallNow = now();
+        const monotonicNow = performance.now();
+        let nextDelay = Infinity;
+        const consider = (key: string, delay: number): void => {
+            if (Number.isFinite(delay)) nextDelay = Math.min(nextDelay, Math.max(delay, (deadlineRetries.get(key)?.retryAt ?? 0) - monotonicNow));
+        };
+        for (const run of liveRuns.values()) if (checksRunDeadline(run)) {
+            const key = `run:${run.runId}`;
+            consider(key, Date.parse(run.deadlineAt) - wallNow);
+            consider(key, (monotonicDeadlines.get(run.runId) ?? Infinity) - monotonicNow);
+            if (run.nextCheckpointAt) consider(key, Date.parse(run.nextCheckpointAt) - wallNow);
+        }
+        for (const item of liveInteractions.values()) if (!item.pendingToolId || pendingTools) {
+            consider(`interaction:${item.interactionId}`, Date.parse(item.expiresAt) - wallNow);
+        }
+        for (const conversationId of pendingRetentionSweeps) {
+            const key = `retention:${conversationId}`;
+            if (deadlineRetries.has(key)) consider(key, 0);
+        }
+        if (!Number.isFinite(nextDelay)) return;
+        const delay = Math.min(2_147_483_647, Math.max(1, Math.ceil(nextDelay)));
         timer = setTimeout(() => { timer = undefined; void serial.run(tick).catch(() => undefined); }, delay);
         timer.unref();
+    }
+
+    function checksRunDeadline(run: RunData): boolean {
+        return !isTerminal(run) && run.state !== 'outcome_unknown' && run.state !== 'stopping'
+            && (Boolean(pendingTools) || !run.pendingInteractionIds.some(id => liveInteractions.get(id)?.pendingToolId));
     }
 
     function deadlineReached(run: RunData): boolean {
         return Date.parse(run.deadlineAt) <= now() || (monotonicDeadlines.get(run.runId) ?? Infinity) <= performance.now();
     }
 
-    async function tick(): Promise<void> {
-        for (const conversationId of pendingRetentionSweeps) await clearPurgedConversationCaches(conversationId);
-        for (const interaction of [...liveInteractions.values()]) if (Date.parse(interaction.expiresAt) <= now()) {
-            const record = await store.getRecord<InteractionData>(interactionKey(interaction.conversationId, interaction.interactionId));
-            if (record) await expireInteraction(record);
+    async function checkDeadline(key: string, operation: () => Promise<unknown>): Promise<void> {
+        const previous = deadlineRetries.get(key);
+        if (previous && previous.retryAt > performance.now()) return;
+        try {
+            await operation();
+            deadlineRetries.delete(key);
+        } catch {
+            const delayMs = Math.min(30_000, 2 * (previous?.delayMs ?? 500));
+            deadlineRetries.set(key, { retryAt: performance.now() + delayMs, delayMs });
         }
-        for (const stale of [...liveRuns.values()]) {
-            if (isTerminal(stale) || stale.state === 'outcome_unknown' || stale.state === 'stopping') continue;
-            const record = await getRun(stale.conversationId, stale.runId);
-            const conversation = await getConversation(stale.conversationId, undefined, true);
-            if (deadlineReached(record.value)) await stopRun(conversation, record, 'cancelled', 'BUDGET_EXCEEDED');
-            else if (record.value.nextCheckpointAt && Date.parse(record.value.nextCheckpointAt) <= now()) {
-                const run = { ...record.value, nextCheckpointAt: timestamp(now() + 15 * 60_000) };
-                await commit(conversation, [{ ...record, revision: record.revision + 1, value: run }],
-                    [{ type: 'checkpoint.due', payload: { nextCheckpointAt: run.nextCheckpointAt }, run }], null);
-            }
-        }
-        armTimer();
     }
 
-    const ready = serial.run(async () => {
-        const interactions = await listAll<InteractionData>('interaction');
-        for (const record of interactions) if (['pending', 'approved', 'denied'].includes(record.value.state)) {
-            liveInteractions.set(record.value.interactionId, record.value);
+    async function tick(): Promise<void> {
+        if (closed) return;
+        checkingDeadlines = true;
+        try {
+            for (const conversationId of pendingRetentionSweeps) {
+                await checkDeadline(`retention:${conversationId}`, () => clearPurgedConversationCaches(conversationId));
+            }
+            for (const interaction of [...liveInteractions.values()]) {
+                if (!(Date.parse(interaction.expiresAt) <= now()) || (interaction.pendingToolId && !pendingTools)) continue;
+                await checkDeadline(`interaction:${interaction.interactionId}`, async () => {
+                    const record = await store.getRecord<InteractionData>(interactionKey(interaction.conversationId, interaction.interactionId));
+                    if (record) await expireInteraction(record);
+                    else liveInteractions.delete(interaction.interactionId);
+                });
+            }
+            for (const stale of [...liveRuns.values()]) {
+                if (!checksRunDeadline(stale) || (!deadlineReached(stale)
+                    && !(stale.nextCheckpointAt && Date.parse(stale.nextCheckpointAt) <= now()))) continue;
+                await checkDeadline(`run:${stale.runId}`, async () => {
+                    const record = await getRun(stale.conversationId, stale.runId);
+                    if (!checksRunDeadline(record.value)) return;
+                    const conversation = await getConversation(stale.conversationId, undefined, true);
+                    if (deadlineReached(record.value)) await stopRun(conversation, record, 'cancelled', 'BUDGET_EXCEEDED');
+                    else if (record.value.nextCheckpointAt && Date.parse(record.value.nextCheckpointAt) <= now()) {
+                        const run = { ...record.value, nextCheckpointAt: timestamp(now() + 15 * 60_000) };
+                        await commit(conversation, [{ ...record, revision: record.revision + 1, value: run }],
+                            [{ type: 'checkpoint.due', payload: { nextCheckpointAt: run.nextCheckpointAt }, run }], null);
+                    }
+                });
+            }
+        } finally {
+            checkingDeadlines = false;
+            armTimer();
         }
-        const records = await listAll<RunData>('run');
-        for (const record of records) {
+    }
+
+    function ready(): Promise<void> {
+        initialization ??= serial.run(async () => {
+            recovering = true;
+            try {
+                await recoverStoredRuns();
+                await recheckRecoveredPendingTools();
+                await tick();
+                armTemporaryMetadataTimer();
+            } finally {
+                recovering = false;
+                armTimer();
+            }
+        });
+        return initialization;
+    }
+
+    async function recoverStoredRuns(): Promise<void> {
+        const runIdentity = (conversationId: string, runId: string) => canonicalJson([conversationId, runId]);
+        const interactions = new Map<string, StoreRecord<InteractionData>[]>();
+        for await (const record of recoveryRecords<InteractionData>(store, 'interaction')) {
+            const item = record.value;
+            if (isPendingApproval(item)) liveInteractions.set(item.interactionId, item);
+            else if (item.state !== 'executing') continue;
+            const key = runIdentity(item.conversationId, item.runId);
+            const group = interactions.get(key);
+            if (group) group.push(record);
+            else interactions.set(key, [record]);
+        }
+        const childRuns: { conversationId: string; runId: string; allocation: NonNullable<ReturnType<typeof childAllocation>> }[] = [];
+        const parentConversations = new Set<string>();
+        for await (const record of recoveryRecords<RunData>(store, 'run')) {
             let run = recoverRun(record.value);
-            const related = interactions.filter(item => item.value.conversationId === run.conversationId && item.value.runId === run.runId);
+            const key = runIdentity(run.conversationId, run.runId);
+            const related = interactions.get(key) ?? [];
+            interactions.delete(key);
+            const allocation = childAllocation(record.value);
+            if (allocation) childRuns.push({ conversationId: run.conversationId, runId: run.runId, allocation });
+            else if (childLinks(record.value).length) parentConversations.add(run.conversationId);
             const updatedInteractions: StoreRecord<InteractionData>[] = [];
             for (const item of related) {
                 if (item.value.state === 'executing') {
@@ -1733,7 +1906,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                         stopReason: 'APPROVED_ACTION_RECONCILIATION_REQUIRED', resumeRequired: true };
                     updatedInteractions.push({ ...item, revision: item.revision + 1,
                         value: { ...item.value, runEpoch: run.runEpoch, state: 'outcome_unknown', resolvedAt: timestamp(now()) } });
-                } else if (['pending', 'approved', 'denied'].includes(item.value.state) && item.value.runEpoch !== run.runEpoch) {
+                } else if (isPendingApproval(item.value) && item.value.runEpoch !== run.runEpoch) {
                     updatedInteractions.push({ ...item, revision: item.revision + 1, value: { ...item.value, runEpoch: run.runEpoch } });
                 }
             }
@@ -1750,23 +1923,19 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             await commit(conversation, [{ ...record, revision: record.revision + 1, value: run }, ...updatedInteractions],
                 [{ type: 'run.recovered', payload: { state: run.state, autoResumeAfterRestart: false }, run }], null);
         }
-        for (const record of records) {
-            const allocation = childAllocation(record.value);
-            if (allocation) {
-                const parent = await getRun(allocation.parentConversationId, allocation.parentRunId);
-                const child = await getRun(record.value.conversationId, record.value.runId);
-                if ((isTerminal(parent.value) || parent.value.state === 'stopping') && !isTerminal(child.value)
-                    && child.value.state !== 'outcome_unknown') {
-                    await stopRun(await getConversation(child.value.conversationId, undefined, true), child, 'cancelled', 'PARENT_RECOVERED_STOPPED');
-                }
-                await reconcileInternalParent((await getRun(record.value.conversationId, record.value.runId)).value);
-            } else if (childLinks(record.value).length) {
-                await internalChildren.syncRetention((await getConversation(record.value.conversationId, undefined, true)).value);
+        for (const { conversationId, runId, allocation } of childRuns) {
+            const parent = await getRun(allocation.parentConversationId, allocation.parentRunId);
+            const child = await getRun(conversationId, runId);
+            if ((isTerminal(parent.value) || parent.value.state === 'stopping') && !isTerminal(child.value)
+                && child.value.state !== 'outcome_unknown') {
+                await stopRun(await getConversation(child.value.conversationId, undefined, true), child, 'cancelled', 'PARENT_RECOVERED_STOPPED');
             }
+            await reconcileInternalParent((await getRun(conversationId, runId)).value);
         }
-        await tick();
-        armTemporaryMetadataTimer();
-    });
+        for (const conversationId of parentConversations) {
+            await internalChildren.syncRetention((await getConversation(conversationId, undefined, true)).value);
+        }
+    }
 
     async function read(method: string, params: Record<string, unknown>, client: ClientIdentity): Promise<RpcResult> {
         if (method === 'server.readBatch') return readBatch(params, client, (target, query) => read(target, query, client));
@@ -2612,7 +2781,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
 
     async function dispatch(method: string, rawParams: Record<string, unknown>, client: ClientIdentity): Promise<RpcResult> {
         try {
-            await ready;
+            await ready();
             if (closed) throw new AgentFault('IPC_UNAVAILABLE', '核心已关闭');
             if (!client || typeof client.principalId !== 'string' || !client.principalId || typeof client.clientId !== 'string' || !client.clientId) {
                 throw new AgentFault('AUTH_FAILED', '缺少可信客户端身份');
@@ -2674,7 +2843,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
     async function close(): Promise<void> {
         if (closing) return closing;
         closing = (async () => {
-            await ready;
+            await ready();
             accepting = false;
             const closeStartedAt = performance.now();
             const graceMs = shutdownPlan?.graceMs ?? cleanupGraceMs;
@@ -2736,7 +2905,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
     }
 
     async function authorizeGlobalWrite(client: ClientIdentity, params: Record<string, unknown>): Promise<void> {
-        await ready;
+        await ready();
         if (!client?.principalId || !client.clientId) throw new AgentFault('AUTH_FAILED', '缺少可信客户端身份');
         await serial.run(async () => {
             if (closed || !accepting) throw new AgentFault('INVALID_STATE', '核心关闭期间拒绝新的全局写入');
@@ -2746,7 +2915,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
     }
 
     async function authorizeConversationWrite(client: ClientIdentity, params: Record<string, unknown>): Promise<ConversationData> {
-        await ready;
+        await ready();
         return serial.run(async () => {
             if (closed || !accepting || !client?.principalId || !client.clientId || typeof params.conversationId !== 'string') {
                 throw new AgentFault('AUTH_FAILED', '会话写入需要可信客户端、会话与有效控制租约');
@@ -2761,7 +2930,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
 
     async function createMaintenanceRun(input: { conversationId: string; operationId?: string; config?: FrozenCompressionConfig; budget?: Record<string, unknown>; purpose?: 'compression' | 'workspace_restore' },
         authorization: { client: ClientIdentity; params: Record<string, unknown> }, cancel: (execution: ExecutionLease) => Promise<CleanupEvidence>): Promise<ExecutionLease> {
-        await ready;
+        await ready();
         return serial.run(async () => {
             const conversation = await getConversation(input.conversationId, authorization.client);
             await requireConversationControl(conversation, { client: authorization.client, params: authorization.params } as CommandContext);
@@ -2813,7 +2982,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
 
     async function resumeMaintenanceRun(input: { execution: ExecutionLease; recoveredAttemptId?: string },
         authorization: { client: ClientIdentity; params: Record<string, unknown> }, cancel: (execution: ExecutionLease) => Promise<CleanupEvidence>): Promise<void> {
-        await ready;
+        await ready();
         await serial.run(async () => {
             const lease = input.execution;
             const conversation = await getConversation(lease.conversationId, authorization.client);
@@ -2841,7 +3010,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
     }
 
     async function finishMaintenanceRun(input: { execution: ExecutionLease; result: 'published' | 'cancelled' | 'failed' | 'unknown'; failure?: ContextFailure }): Promise<void> {
-        await ready;
+        await ready();
         await serial.run(async () => {
             const lease = input.execution;
             const record = await getRun(lease.conversationId, lease.runId);
@@ -2974,7 +3143,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         } };
     }
 
-    internalChildren = new InternalChildren({ ready: () => ready, serial: operation => serial.run(operation), now,
+    internalChildren = new InternalChildren({ ready, serial: operation => serial.run(operation), now,
         accepting: () => accepting && !closed, executorAvailable: () => Boolean(executor),
         retentionOwnershipAvailable: () => options.internalChildRetentionOwnership === 'parent-cascade-v1',
         readBudget: rootBudgetId => {
@@ -2994,7 +3163,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
 
     return { dispatch, close, authorizeGlobalWrite, authorizeConversationWrite, createMaintenanceRun, resumeMaintenanceRun, finishMaintenanceRun, quiesceWorkspace, internalChildren,
         assertConversationIdle: async (conversationId: string, client: ClientIdentity, allowClosed = false): Promise<ConversationData> => {
-            await ready;
+            await ready();
             return serial.run(async () => {
                 const record = await getConversation(conversationId, client, true);
                 await requireIdleResources(record.value, { allowClosed, errorCode: 'CONVERSATION_BUSY' });
@@ -3002,7 +3171,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
             });
         },
         setHistoryReader: async (reader: Pick<StorePort, 'readHistory'>): Promise<void> => {
-            await ready;
+            await ready();
             await serial.run(async () => {
                 if (closed || !accepting) throw new AgentFault('INVALID_STATE', '核心关闭期间无法更换历史读取端口');
                 historyReader = reader;
@@ -3010,7 +3179,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         },
         subscribe: (listener: (event: AgentEvent) => void) => listeners.subscribe(listener),
         setAccountingPort: async (next: Pick<AccountingPort, 'read'> | undefined): Promise<void> => {
-            await ready;
+            await ready();
             await serial.run(async () => {
                 if (closed || !accepting) throw new AgentFault('INVALID_STATE', '核心关闭期间无法更换账本读取端口');
                 accountingPort = next;
@@ -3022,7 +3191,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
         },
         applyRetentionSweep,
         hasActiveWork: async (): Promise<boolean> => {
-            await ready;
+            await ready();
             return serial.run(async () => {
                 if (closed) return false;
                 for (const conversationId of pendingRetentionSweeps) await clearPurgedConversationCaches(conversationId);
@@ -3046,16 +3215,29 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
                 return false;
             });
         },
-        setApprovalLedger: async (next: Pick<ApprovalLedger, 'respond'> | undefined, tools?: Pick<PendingToolCoordinator, 'cancel'>): Promise<void> => {
-            await ready;
-            await serial.run(async () => {
-                if (closed || !accepting) throw new AgentFault('INVALID_STATE', '核心关闭期间无法更换批准账本');
+        setApprovalLedger: async (next: RuntimeApprovalLedger | undefined, tools?: Pick<PendingToolCoordinator, 'cancel'>): Promise<void> => {
+            if (closed || !accepting) throw new AgentFault('INVALID_STATE', '核心关闭期间无法更换批准账本');
+            if (!initialization) {
                 approvalLedger = next;
                 pendingTools = tools;
+                await ready();
+                return;
+            }
+            await ready();
+            await serial.run(async () => {
+                if (closed || !accepting) throw new AgentFault('INVALID_STATE', '核心关闭期间无法更换批准账本');
+                const coordinatorAvailable = !pendingTools && Boolean(tools);
+                approvalLedger = next;
+                pendingTools = tools;
+                if (coordinatorAvailable) {
+                    await recheckRecoveredPendingTools();
+                    await tick();
+                }
+                else armTimer();
             });
         },
         setExecutor: async (next: AgentExecutor | undefined): Promise<void> => {
-            await ready;
+            await ready();
             await serial.run(async () => {
                 if (closed || !accepting) throw new AgentFault('INVALID_STATE', '核心关闭期间无法更换执行器');
                 if (executions.has()) throw new AgentFault('INVALID_STATE', '须等待当前执行器结束后再替换');

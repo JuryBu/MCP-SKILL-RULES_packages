@@ -6,6 +6,7 @@ import { attemptTimeout, bearerHeaders, decodeResponse, endpointUrl } from './ht
 import { CompatibleChatAdapter } from './compatible-chat.js';
 import { requestProviderResponse } from './streaming.js';
 import { providerRequestHeaders } from './request-identity.js';
+import { ProviderFault } from './types.js';
 import type { LookupResult, ProviderLookupHandle } from './types.js';
 import type { DiscoveryPage, NativeBlock, NativeSendView, NormalizedResponse, ProviderAdapter, ProviderAttempt, ProviderProfile, RawProviderResponse, RequestSnapshot, SendContext, StopKind, ToolCall, ToolResult } from './types.js';
 
@@ -63,6 +64,7 @@ export function normalizeResponsesResponse(attemptId: string, raw: RawProviderRe
 
 export class OpenAIResponsesAdapter implements ProviderAdapter {
     readonly protocol = 'openai_responses' as const;
+    readonly supportsResponseLookup = true;
     readonly version = 'openai-responses-v1';
     endpoint(profile: ProviderProfile, _modelId: string): string { return endpointUrl(profile.baseUrl, '/responses'); }
 
@@ -106,6 +108,10 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         const raw = await requestProviderResponse(attempt, context, { method: 'POST', url: attempt.snapshot.endpoint,
             headers: { 'Content-Type': 'application/json', ...bearerHeaders(context.credential) }, body: attempt.snapshot.body,
             timeoutMs: attemptTimeout(attempt) }, normalizeResponsesResponse, signal);
+        if (['queued', 'in_progress'].includes(String(raw.json?.status))) {
+            throw new ProviderFault('E_RESPONSE_INCOMPLETE', '模型仍在处理原请求，尚未取得最终回答',
+                { acceptance: 'accepted', httpStatus: raw.httpStatus, rawResponse: raw });
+        }
         const names = arrayObjects((JSON.parse(attempt.snapshot.body) as JsonObject).tools).map(tool => stringValue(tool.name) ?? '');
         return withRequestMetadata(gateDeclaredTools(assembleResponse(attempt.attemptId, raw, normalizeResponsesResponse), names), attempt.snapshot);
     }

@@ -14,6 +14,7 @@ import type { CatalogSourceScope } from './catalog-layers.js';
 import { normalizeDocumentedMetadata } from './metadata.js';
 import { catalogState } from './catalog-state.js';
 import { catalogDeclarationGuidance, catalogDiscoveryDisabled, catalogRefreshAfterRecovery, catalogRefreshCommand, formatCatalogLocalTime } from './catalog-guidance.js';
+import { assertCatalogActive, catalogCancellation, catalogTransport } from './catalog-transport.js';
 
 export interface ParameterSpec {
     type: 'number' | 'integer' | 'string' | 'boolean' | 'object' | 'array';
@@ -149,6 +150,29 @@ interface RefreshOptions {
     automatic?: boolean;
 }
 
+interface CatalogRefresh {
+    work: Promise<CatalogSnapshot>;
+    controller: AbortController;
+    waiters: number;
+}
+
+async function waitForRefresh(refresh: CatalogRefresh, signal?: AbortSignal): Promise<CatalogSnapshot> {
+    refresh.waiters++;
+    let onAbort: (() => void) | undefined;
+    try {
+        if (!signal) return await refresh.work;
+        const cancelled = new Promise<never>((_resolve, reject) => {
+            onAbort = () => reject(catalogCancellation(signal));
+            if (signal.aborted) onAbort();
+            else signal.addEventListener('abort', onAbort, { once: true });
+        });
+        return await Promise.race([refresh.work, cancelled]);
+    } finally {
+        if (onAbort) signal?.removeEventListener('abort', onAbort);
+        if (--refresh.waiters === 0 && signal?.aborted) refresh.controller.abort(signal.reason);
+    }
+}
+
 function retainUnchangedEvidence(previous: ModelEntry | undefined, next: ModelEntry, now: number): ModelEntry {
     if (!previous || previous.retired) return next;
     const comparable = structuredClone(next);
@@ -175,7 +199,7 @@ function retainUnchangedEvidence(previous: ModelEntry | undefined, next: ModelEn
 }
 
 export class ModelCatalog {
-    private readonly refreshes = new Map<string, Promise<CatalogSnapshot>>();
+    private readonly refreshes = new Map<string, CatalogRefresh>();
     constructor(readonly port: CatalogPort, private readonly now: () => number = Date.now) {}
 
     async get(profileId: string, modelId: string, routeId: string | null = null): Promise<{ catalog: CatalogSnapshot; entry: ModelEntry }> {
@@ -245,12 +269,20 @@ export class ModelCatalog {
     }
 
     refresh(profile: ProviderProfile, adapter: ProviderAdapter, context: SendContext, options: RefreshOptions = {}): Promise<CatalogSnapshot> {
+        if (options.signal?.aborted) return Promise.reject(catalogCancellation(options.signal));
         const refreshKey = canonicalJson([profile.profileId, profile.revision, profile.protocol, profile.baseUrl]);
-        const ongoing = this.refreshes.get(refreshKey);
-        if (ongoing) return ongoing;
-        const refresh = this.performRefresh(profile, adapter, context, options).finally(() => this.refreshes.delete(refreshKey));
-        this.refreshes.set(refreshKey, refresh);
-        return refresh;
+        let refresh = this.refreshes.get(refreshKey);
+        if (!refresh || refresh.controller.signal.aborted) {
+            const controller = new AbortController();
+            const active: CatalogRefresh = { controller, waiters: 0,
+                work: this.performRefresh(profile, adapter, context, { ...options, signal: controller.signal }).finally(() => {
+                    if (this.refreshes.get(refreshKey) === active) this.refreshes.delete(refreshKey);
+                }),
+            };
+            this.refreshes.set(refreshKey, active);
+            refresh = active;
+        }
+        return waitForRefresh(refresh, options.signal);
     }
 
     private async performRefresh(profile: ProviderProfile, adapter: ProviderAdapter, context: SendContext, options: RefreshOptions): Promise<CatalogSnapshot> {
@@ -266,10 +298,11 @@ export class ModelCatalog {
         const expiresAt = new Date(this.now() + 24 * 60 * 60 * 1000).toISOString();
         const entries: ModelEntry[] = [];
         const seenCursors = new Set<string>();
+        const discovery = { ...context, transport: catalogTransport(context.transport, profile.protocol, options.signal) };
         let cursor: string | null = null;
         for (let pageIndex = 0; pageIndex < 100; pageIndex++) {
-            if (options.signal?.aborted) throw new AgentFault('E_CANCELLED', '目录刷新已取消，旧目录保持有效');
-            const page: DiscoveryPage = await adapter.discover(profile, cursor, context, options.signal).catch((error: unknown) => {
+            assertCatalogActive(options.signal);
+            const page: DiscoveryPage = await adapter.discover(profile, cursor, discovery, options.signal).catch((error: unknown) => {
                 if (!options.automatic && error instanceof AgentFault && error.details?.httpStatus === 503
                     && ['E_RESULT_UNKNOWN', 'E_RESPONSE_INCOMPLETE', 'E_PROVIDER_TEMPORARY'].includes(error.code)) {
                     error.message = '模型目录请求失败（HTTP 503），未发布新目录。' + catalogRefreshAfterRecovery(profile.profileId)
@@ -277,6 +310,7 @@ export class ModelCatalog {
                 }
                 throw error;
             });
+            assertCatalogActive(options.signal);
             for (const metadata of page.models) {
                 const entry = entryFromMetadata(profile, metadata, observedAt, expiresAt);
                 const enriched = options.enrich ? options.enrich(entry) : entry;
@@ -288,13 +322,12 @@ export class ModelCatalog {
                 if (entries.length > 10_000) throw new AgentFault('E_CATALOG_LIMIT', '模型目录超过本次有界刷新上限');
             }
             if (page.complete && page.nextCursor === null) {
-                if (options.signal?.aborted) throw new AgentFault('E_CANCELLED', '目录刷新已取消，旧目录保持有效');
                 for (const old of layers.discoveryEntries) {
                     if (old.protocol !== profile.protocol || old.contextWindow.scope.endpoint !== sourceScope.endpoint) continue;
                     if (!entries.some(item => item.modelId === old.modelId && item.routeId === old.routeId)) entries.push({ ...old, retired: true });
                 }
                 await options.beforePublish?.();
-                if (options.signal?.aborted) throw new AgentFault('E_CANCELLED', '目录刷新已取消，保留原目录');
+                assertCatalogActive(options.signal);
                 const publishedAt = this.now();
                 if (options.automatic && previous?.profileRevision === profile.revision && Date.parse(previous.expiresAt) > publishedAt) {
                     const identity = (entry: ModelEntry) => canonicalJson([entry.modelId, entry.routeId]);

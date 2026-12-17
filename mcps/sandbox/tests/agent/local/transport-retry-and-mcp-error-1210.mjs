@@ -412,13 +412,12 @@ test('Task 2: ECONNREFUSED pre-send failure is classified E_TRANSPORT_UNSENT (by
     assert.equal(res.complete, true);
     assert.equal(sendCount, 3);
     assert.equal(new Set(attemptsSeen).size, 3);
-    // Jittered exponential backoff: retry 1 in [400, 700] (550 for random=0.5), retry 2 in [1000, 1600] (1300 for random=0.5)
-    assert.deepEqual(sleeps, [550, 1300]);
+    assert.deepEqual(sleeps, [500, 1000]);
     assert.deepEqual(retryEvents.map(e => [e.waiting, e.retryNumber, e.maxRetries, e.retryAfterMs]), [
-        [true, 1, 2, 550],
-        [false, 1, 2, 550],
-        [true, 2, 2, 1300],
-        [false, 2, 2, 1300],
+        [true, 1, 2, 500],
+        [false, 1, 2, 500],
+        [true, 2, 2, 1000],
+        [false, 2, 2, 1000],
     ]);
     assert.equal((await ledger.read('v1210-root')).budget.heldMicros, 0);
 
@@ -449,7 +448,7 @@ test('Task 2: ECONNREFUSED pre-send failure is classified E_TRANSPORT_UNSENT (by
         error => error.code === 'E_RETRY_DEADLINE' && error.acceptance === 'not_sent');
 });
 
-test('Task 2: stale idle socket RST before write is E_TRANSPORT_UNSENT and retires pool, while post-write drop before headers is strictly E_RESULT_UNKNOWN (no retry!)', async () => {
+test('Task 2: pre-write RST retires the pool; post-write loss retains each unknown and bounds new model attempts', async () => {
     // Part A: Raw TCP server sends RST while socket sits idle in keep-alive pool -> 2nd request fails pre-write -> retryable & succeeds on fresh pool!
     let tcpConnCount = 0;
     const tcpServer = net.createServer(sock => {
@@ -501,7 +500,6 @@ test('Task 2: stale idle socket RST before write is E_TRANSPORT_UNSENT and retir
         await new Promise(resolve => tcpServer.close(resolve));
     }
 
-    // Part B: Server receives full request body then drops socket before sending headers -> MUST be acceptance='unknown', retryable=false, NEVER retried!
     let receivedCount = 0;
     const dropServer = createServer(async (req, res) => {
         for await (const _chunk of req) {}
@@ -531,7 +529,7 @@ test('Task 2: stale idle socket RST before write is E_TRANSPORT_UNSENT and retir
             assert.ok(error instanceof ProviderFault);
             assert.equal(error.code, 'E_RESULT_UNKNOWN');
             assert.equal(error.acceptance, 'unknown');
-            assert.equal(error.retryable, false);
+            assert.equal(error.retryable, true);
             assert.equal(error.transportPhase, 'fetch_invoked');
             assert.equal(error.transportCause?.causeCode, 'UND_ERR_SOCKET');
             assert.equal(error.transportCause?.subPhase, 'awaiting_headers');
@@ -541,25 +539,29 @@ test('Task 2: stale idle socket RST before write is E_TRANSPORT_UNSENT and retir
         assert.ok(phases.some(p => p.subPhase === 'sending_request'));
         assert.ok(phases.some(p => p.subPhase === 'awaiting_headers' && (p.bytesWritten ?? 0) > 0));
 
-        // Verify ProviderDispatcher NEVER retries this post-write drop!
         receivedCount = 0;
         const { snapshot } = makeAttempt(adapter, { stream: false, baseUrl: `http://127.0.0.1:${dropPort}/drop-after-body` });
-        let prepareCalls = 0;
-        let recordedAcceptance = null;
+        const preparedIds = [];
+        const recordedIds = [];
         const dispatcher = new ProviderDispatcher({
             transport: transportB,
             maxAttempts: 3,
+            sleep: async () => {},
             journal: {
-                async prepareAttempt() { prepareCalls++; return { status: 'send' }; },
-                async recordFailure(_attempt, failure) { recordedAcceptance = failure.acceptance; },
+                async prepareAttempt(attempt) { preparedIds.push(attempt.attemptId); return { status: 'send' }; },
+                async recordFailure(attempt, failure) {
+                    assert.equal(failure.acceptance, 'unknown');
+                    recordedIds.push(attempt.attemptId);
+                },
                 async commitResponse() { assert.fail('cannot commit'); },
             },
         });
         await assert.rejects(dispatcher.execute(adapter, snapshot, 'v1210-root', { amountMicros: 100, currency: 'USD', reliable: true, source: 'test', sourceRef: 'test' }),
-            error => error.code === 'E_RESULT_UNKNOWN' && error.acceptance === 'unknown' && error.retryable === false);
-        assert.equal(prepareCalls, 1);
-        assert.equal(receivedCount, 1);
-        assert.equal(recordedAcceptance, 'unknown');
+            error => error.code === 'E_RESULT_UNKNOWN' && error.acceptance === 'unknown');
+        assert.equal(preparedIds.length, 3);
+        assert.equal(new Set(preparedIds).size, 3);
+        assert.equal(receivedCount, 3);
+        assert.deepEqual(recordedIds, preparedIds);
     } finally {
         await transportB.close();
         dropServer.closeAllConnections();

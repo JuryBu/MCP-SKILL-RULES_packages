@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 import { AgentFault, canonicalJson } from '../protocol.js';
 import type { AgentEvent, JsonValue } from '../protocol.js';
-import { collectEventPage, eventPageBounds, receiptKey, storeKey } from './port.js';
+import { collectEventPage, eventPageBounds, isRecoveryRecordQuery, receiptKey, RECOVERY_HISTORY, storeKey } from './port.js';
 import type { ModelStepPairingQuery } from './port.js';
 import { modelStepPairing, validateModelStepPairingQuery } from './model-step-pairing.js';
 import type { ReceiptKey, StoredReceipt, StoreCommitResult, StoreEventQuery, StoreKey,
@@ -100,12 +100,64 @@ function readModelStepPairing(key: StoreKey) {
     return modelStepPairing({ kind, complete, toolCalls, resolvedCallIds });
 }
 
+function recoverySqlList(values: readonly string[]): string {
+    return values.map(value => `'${value.replaceAll("'", "''")}'`).join(',');
+}
+
+function recoveryValue(alias: string, field: string): string {
+    return `json_extract(${alias}.value_json,'$.${field}')`;
+}
+
+function recoveryType(alias: string, field: string): string {
+    return `json_type(${alias}.value_json,'$.${field}')`;
+}
+
+function recoveryInteractionSql(alias: string): string {
+    return `(${recoveryValue(alias, 'state')} IN (${recoverySqlList(RECOVERY_HISTORY.interactionStates)})) IS NOT TRUE`;
+}
+
+function settledRecoveryRunSql(alias: string): string {
+    const value = (field: string) => recoveryValue(alias, field);
+    const type = (field: string) => recoveryType(alias, field);
+    const empty = (field: string) => `${value(field)} IS NULL`;
+    const inList = (field: string, values: readonly string[]) => `${value(field)} IN (${recoverySqlList(values)})`;
+    const any = (left: string, right: string) => `(${left} OR ${right})`;
+    return [
+        `${value('kind')} = 'task'`, `${type('conversationId')} = 'text'`, `${type('runId')} = 'text'`,
+        `${value('rootRunId')} = ${value('runId')}`, any(empty('rootBudgetId'), `${value('rootBudgetId')} = ${value('runId')}`),
+        inList('state', RECOVERY_HISTORY.runStates), inList('cleanupState', RECOVERY_HISTORY.cleanupStates),
+        any(empty('internalOwnCleanupState'), inList('internalOwnCleanupState', RECOVERY_HISTORY.cleanupStates)),
+        inList('effectState', RECOVERY_HISTORY.effectStates), any(empty('resultStatus'), inList('resultStatus', RECOVERY_HISTORY.resultStates)),
+        any(empty('resumeRequired'), `${type('resumeRequired')} = 'false'`),
+        ...RECOVERY_HISTORY.emptyFields.map(empty),
+        ...RECOVERY_HISTORY.emptyLists.map(field => any(empty(field),
+            `(${type(field)} = 'array' AND json_array_length(${alias}.value_json,'$.${field}') = 0)`)),
+        any(empty('budget.amountUnknown'), `${type('budget.amountUnknown')} = 'false'`),
+        ...RECOVERY_HISTORY.budgetCounts.map(field => any(empty(`budget.${field}`),
+            `(${type(`budget.${field}`)} IN ('integer','real') AND ${value(`budget.${field}`)} = 0)`)),
+    ].join(' AND ');
+}
+
+const recoveryInteractionQuery = `SELECT candidate.record_key,candidate.revision,candidate.value_json FROM store_records AS candidate
+    WHERE candidate.kind = 'interaction' AND candidate.record_key > ? AND ${recoveryInteractionSql('candidate')}
+    ORDER BY candidate.record_key LIMIT ?`;
+const recoveryRunQuery = `SELECT candidate.record_key,candidate.revision,candidate.value_json FROM store_records AS candidate
+    WHERE candidate.kind = 'run' AND candidate.record_key > ?
+    AND ((${settledRecoveryRunSql('candidate')}) IS NOT TRUE
+        OR (${recoveryValue('candidate', 'conversationId')}, ${recoveryValue('candidate', 'runId')}) IN (
+            SELECT ${recoveryValue('approval', 'conversationId')}, ${recoveryValue('approval', 'runId')}
+            FROM store_records AS approval WHERE approval.kind = 'interaction' AND ${recoveryInteractionSql('approval')}
+        ))
+    ORDER BY candidate.record_key LIMIT ?`;
+
 function listRecords(query: StoreRecordQuery): StorePage<StoreRecord> {
     const limit = query.limit ?? 50;
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new AgentFault('INVALID_PARAMS', '分页大小须为1至200');
     const scoped = query.conversationId !== undefined;
     const filter = query.conversationFilter;
-    const rows = filter
+    const rows = isRecoveryRecordQuery(query)
+        ? database!.prepare(query.kind === 'interaction' ? recoveryInteractionQuery : recoveryRunQuery).all(query.cursor ?? '', limit + 1)
+        : filter
         ? database!.prepare(`SELECT record_key,revision,value_json FROM store_records
             WHERE kind = 'conversation' AND kind = ? AND record_key > ?
             AND (? IS NULL OR scope_id = ?) AND json_extract(value_json,'$.principalId') = ?
@@ -447,8 +499,8 @@ function dispatch(request: WorkerRequest): unknown {
         case 'accounting.read': return providerTransactions.readAccounting((request.params as { rootBudgetId: string }).rootBudgetId);
         case 'accounting.usage': return providerTransactions.readUsage(request.params as import('./usage.js').UsageQuery);
         case 'accounting.profileSpend': {
-            const params = request.params as { profileId: string; currency?: string };
-            return providerTransactions.readProfileSpend(params.profileId, params.currency);
+            const params = request.params as { profileId: string; currency?: string; excludeAttemptId?: string };
+            return providerTransactions.readProfileSpend(params.profileId, params.currency, params.excludeAttemptId);
         }
         case 'provider.prepareAttempt': {
             const params = request.params as { attempt: ProviderAttempt; upperBound: UpperBound };

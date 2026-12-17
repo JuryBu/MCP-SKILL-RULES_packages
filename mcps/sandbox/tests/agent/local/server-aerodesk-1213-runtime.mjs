@@ -7,7 +7,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join, resolve, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { openAgentStore } from '../../../src/agent-server/storage/index.ts';
+import { createAgentWorkspacePorts, openAgentStore } from '../../../src/agent-server/storage/index.ts';
+import { ApprovalLedger } from '../../../src/agent-server/security/approvals.ts';
 import { createAgentRuntime } from '../../../src/agent-server/runtime.ts';
 import { createAgentServices } from '../../../src/agent-server/server-services.ts';
 import { MemoryCatalogPort, entryFromMetadata, modelScope } from '../../../src/agent-server/models/catalog.ts';
@@ -20,9 +21,10 @@ const image = pngFixture().toString('base64');
 const observe = 'mcp_aero_desk__desktop_observe';
 const action = 'mcp_aero_desk__desktop_act_batch';
 
-async function exercise(testCase, mode, uncertain = false, steps = 2) {
+async function exercise(testCase, mode, { uncertain = false, steps = 2, recovery = false, approval = false } = {}) {
     const directory = await mkdtemp(join(tmpdir(), 'agent-stdio-fixture-'));
     const requests = [];
+    const interrupted = [];
     const calls = [];
     const releases = [];
     const observed = { view: 'both' };
@@ -30,7 +32,15 @@ async function exercise(testCase, mode, uncertain = false, steps = 2) {
     const service = createServer(async (request, response) => {
         const chunks = [];
         for await (const chunk of request) chunks.push(chunk);
-        requests.push(JSON.parse(Buffer.concat(chunks).toString()));
+        const body = JSON.parse(Buffer.concat(chunks).toString());
+        if (recovery && requests.length === 2 && interrupted.length < 2) {
+            interrupted.push(body);
+            if (interrupted.length === 1) return request.socket.destroy();
+            response.writeHead(502, { 'content-type': 'text/html', 'retry-after': '0' });
+            response.end('<h1>Gateway temporarily unavailable</h1>');
+            return;
+        }
+        requests.push(body);
         const index = requests.length;
         const message = index > steps ? { role: 'assistant', content: 'done' } : { role: 'assistant', content: null,
             reasoning_content: 'fixture-protocol-field-' + index,
@@ -84,7 +94,10 @@ async function exercise(testCase, mode, uncertain = false, steps = 2) {
     store = await openAgentStore({ dataDir: join(dataDir, 'store') });
     runtime = createAgentRuntime({ store, cleanupGraceMs: 2000,
         onConversationClosed: conversation => services.onConversationClosed(conversation) });
-    services = await createAgentServices({ store, runtime, catalogPort: new MemoryCatalogPort(), tools: new ToolRouter({ shared }),
+    const workspace = createAgentWorkspacePorts(store);
+    const router = new ToolRouter({ shared, pendingTools: workspace.pendingTools, journal: workspace.journal,
+        approvals: new ApprovalLedger(workspace.approvalStore) });
+    services = await createAgentServices({ store, runtime, catalogPort: new MemoryCatalogPort(), tools: router,
         authority: { dataDir, runtimeDir: join(dataDir, 'runtime'), principalId: client.principalId,
             credentialRef: 'fixture', secret: Buffer.alloc(32), endpoint: 'test-only' } });
     const profile = (await services.provider.profiles.put(newProfile({ profileId: 'own-service-profile', label: 'Own local HTTP',
@@ -103,23 +116,58 @@ async function exercise(testCase, mode, uncertain = false, steps = 2) {
     const command = mode === 'temporary'
         ? (await services.dispatch('conversations.prepareTemporaryCreate', {}, client)).data.clientCommandId : randomUUID();
     const created = await services.dispatch('conversations.create', { clientCommandId: command, retention: { mode },
-        options: { profileId: profile.profileId, modelId: 'own-service-model', tools: ['aero-desk.desktop_observe', action] } }, client);
+        options: { profileId: profile.profileId, modelId: 'own-service-model', tools: ['aero-desk.desktop_observe', action],
+            ...(approval ? { approvalRequiredTools: ['aero-desk.desktop_act_batch'] } : {}) } }, client);
     assert.equal(created.ok, true, JSON.stringify(created.error));
     const control = { conversationId: created.data.conversationId, controlLeaseId: created.data.controlLeaseId, controlEpoch: created.data.controlEpoch };
     const started = await services.dispatch('runs.startInteractive', { ...control, clientCommandId: randomUUID(),
+        ...(approval ? { options: { approvalRequiredTools: [] } } : {}),
         input: { text: 'Read a synthetic image and confirm an action on the fixture.' } }, client);
     assert.equal(started.ok, true, JSON.stringify(started.error));
     let ended;
+    let approved = false;
     for (let tick = 0; tick < 1800; tick++) {
         const result = await services.dispatch('runs.get', { conversationId: control.conversationId, runId: started.data.runId }, client);
         assert.equal(result.ok, true, JSON.stringify(result.error));
         ended = result.data;
+        if (approval && !approved && ended.state === 'waiting') {
+            assert.deepEqual(calls.map(item => item.name), ['desktop_observe']);
+            const listed = await services.dispatch('interactions.list', { conversationId: control.conversationId,
+                runId: started.data.runId }, client);
+            assert.equal(listed.ok, true, JSON.stringify(listed.error));
+            const item = listed.data.items.find(candidate => candidate.state === 'pending');
+            assert.ok(item);
+            const answer = { ...control, runId: started.data.runId, expectedRunEpoch: ended.runEpoch, clientCommandId: randomUUID(),
+                interactionId: item.interactionId, expectedRevision: item.revision, decision: 'approve',
+                actionHash: item.actionHash, scopeHash: item.scopeHash, policyRevision: item.policyRevision };
+            const receipt = await services.dispatch('interactions.respond', answer, client);
+            assert.equal(receipt.ok, true, JSON.stringify(receipt.error));
+            const replay = await services.dispatch('interactions.respond', answer, client);
+            assert.deepEqual(replay.data, receipt.data);
+            approved = true;
+        }
         if (['succeeded', 'failed', 'cancelled', 'paused', 'outcome_unknown'].includes(ended.state)) break;
         await delay(25);
     }
     assert.equal(ended.state, uncertain ? 'outcome_unknown' : 'succeeded', JSON.stringify({ stop: ended.stopReason,
         failure: ended.failure, requests: requests.length, calls: calls.length, result: ended.result }).slice(0, 1600));
+    assert.equal(approved, approval, 'conversation approval must pause before the first desktop click: ' + JSON.stringify({
+        sentTools: calls.map(call => call.name), lastResult: requests.at(-1)?.messages?.find(message =>
+            message.tool_call_id === 'image-2')?.content?.slice(0, 520) }));
     assert.equal(requests.length, uncertain ? 2 : steps + 1);
+    if (recovery) {
+        assert.equal(interrupted.length, 2);
+        assert.deepEqual(interrupted, [requests[2], requests[2]]);
+        assert.equal(calls.filter(item => item.name === 'desktop_act_batch').length, 1);
+        assert.ok(calls.every(item => item.runId === started.data.runId));
+        const history = await store.readEvents({ conversationId: control.conversationId,
+            afterSeq: '0', limit: 100, maxBytes: 256 * 1024 });
+        const waits = history.items.filter(event => event.runId === started.data.runId && event.type === 'run.progress'
+            && event.payload.phase === 'retry_backoff').map(event => event.payload);
+        assert.deepEqual(waits.map(item => item.retryNumber), [1, 2]);
+        assert.equal(new Set(waits.map(item => item.previousAttemptId)).size, 2);
+        assert.ok(waits.every(item => item.operation === 'resubmit' && item.previousAcceptanceUnknown === true));
+    }
     assert.deepEqual(requests[0].tools.map(tool => tool.function.name).sort(), [observe, action].sort());
     assert.deepEqual(calls.map(item => item.name), Array.from({ length: steps }, (_, index) => index === 1 ? 'desktop_act_batch' : 'desktop_observe'));
     assert.equal(calls[1].args.caller_label, 'SandboxAgent');
@@ -157,5 +205,11 @@ async function exercise(testCase, mode, uncertain = false, steps = 2) {
 }
 
 test('the real temporary runtime preserves chat tool pairs and both synthetic snapshots', context => exercise(context, 'temporary'));
-test('an ambiguous action stops the real archive runtime before another model call', context => exercise(context, 'archive', true));
-test('a 42-step temporary conversation rolls over its native image budget without losing any receipt', context => exercise(context, 'temporary', false, 42));
+test('an ambiguous action stops the real archive runtime before another model call', context => exercise(context, 'archive', { uncertain: true }));
+test('a 42-step temporary conversation rolls over its native image budget without losing any receipt', context => exercise(context, 'temporary', { steps: 42 }));
+for (const mode of ['temporary', 'archive']) {
+    test(mode + ': a dropped follow-up and a gateway error must not replay the preceding click',
+        context => exercise(context, mode, { steps: 3, recovery: true }));
+    test(mode + ': required desktop approval survives a per-run override and replying twice executes once',
+        context => exercise(context, mode, { approval: true }));
+}

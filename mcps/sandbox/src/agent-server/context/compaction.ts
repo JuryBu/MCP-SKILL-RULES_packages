@@ -5,7 +5,7 @@ import type { CompactionCandidate, CompactionPort, CompactionReason, CompactionS
     FrozenCompressionConfig, RequirementAnchor, SourceBlock, SourceManifest, SourceSpan, SummaryView, TokenCounter, ChunkDigest, CompactionViewEstimator, SummaryNode } from './contracts.js';
 import { computeContextLimits, conservativeTextTokens, totalContextTokens } from './budget.js';
 import { derivedContextId, freezeValue, hashBytes, hashContext } from './config.js';
-import { checkAbort, contextFailure, ContextFault } from './errors.js';
+import { checkAbort, contextFailure, ContextFault, ContextHistoryBuildLimit } from './errors.js';
 import { createSourceManifest, readSelectedHistory, selectCompactionRounds } from './rounds.js';
 import { readSourceFrame, utf8Boundary } from './sources.js';
 import { applySummaryFold, mergeRequirements, planSummaryFold, renderSummary, renderSummaryView, sealSummaryNode, validatePublication } from './view.js';
@@ -56,7 +56,7 @@ export async function prepareCompaction(input: {
     const selected = selectCompactionRounds(capture, config.policy);
     if (!selected.targets.length) throw new ContextFault('ACTIVE_ROUND_TOO_LARGE', '没有可以压缩的完整旧轮，保留最近轮及活动轮原文',
         { activeRoundId: capture.activeRoundId, retainedRoundIds: selected.retained.map(round => round.roundId) });
-    const items = await readSelectedHistory(port, capture, [...selected.targets, ...selected.references], config.policy.readFrameBytes, signal);
+    const items = await readSelectedHistory(port, capture, [...selected.targets, ...selected.references], config.policy.readFrameBytes, signal, false);
     const targetIds = new Set(selected.targets.flatMap(round => round.itemIds));
     const manifest = await createSourceManifest(sources, items.filter(item => targetIds.has(item.itemId)), selected.targets, signal);
     const references = await createSourceManifest(sources, items.filter(item => !targetIds.has(item.itemId)), selected.references, signal);
@@ -138,6 +138,18 @@ function spanFor(block: SourceBlock, startByte: number, bytes: Buffer, purpose: 
         sha256: hashBytes(bytes), blockHash: block.sha256, purpose };
 }
 
+function compressionChunkBody(snapshot: CompactionSnapshot, guidance: () => string, references: TextPart[]) {
+    const outcomes = new Map(snapshot.manifest.rounds.filter(round => round.terminalOutcome).map(round => [round.roundId, round.terminalOutcome]));
+    return (parts: TextPart[], anchors: SourceBlock[], semanticContext: Record<string, unknown> = {}) => canonicalJson({
+        rules: snapshot.config.rules, ...semanticContext,
+        taskStateOwner: 'main_model', legacyRequirementsReadOnly: true, taskPlanManaged: snapshot.config.policy.taskPlanManaged,
+        ...(snapshot.requestBudget ? { requestBudget: snapshot.requestBudget } : {}),
+        priorGuidance: guidance(), references, targets: parts.map(part => outcomes.has(part.sourceRoundId)
+            ? { ...part, sourceRoundOutcome: outcomes.get(part.sourceRoundId) } : part),
+        anchors: anchors.map(anchor => ({ ...fullSpan(anchor), sourceRoundId: anchor.roundId,
+            retrieval: anchor.retrieval, kind: anchor.kind, mediaType: anchor.mediaType ?? null })) });
+}
+
 async function readReferences(snapshot: CompactionSnapshot, sources: ContextSourcePort, countTokens: TokenCounter, signal: AbortSignal, referenceBudget: number): Promise<TextPart[]> {
     const parts: TextPart[] = [];
     if (referenceBudget <= 0) return parts;
@@ -163,6 +175,7 @@ export async function* createCompressionChunks(input: {
     semanticTail?: (roundId: string) => ReturnType<typeof semanticTailInput>;
     predecessor?: (roundId: string) => ReturnType<typeof sealedPredecessor> | undefined;
     completedChunks?: readonly ChunkDigest[];
+    maxTargetBytes?: (roundId: string) => number | undefined;
     prepareChunk?: (roundId: string, staticTokens: number, inputLimit: number) => Promise<void>;
     countTokens?: TokenCounter; signal: AbortSignal;
 }): AsyncGenerator<CompressionChunk> {
@@ -178,23 +191,17 @@ export async function* createCompressionChunks(input: {
     const blocks = input.blocks ?? snapshot.manifest.blocks;
     const packedFold = input.blocks !== undefined && snapshot.foldLayout === 'packed-v1';
     const roundIds = packedFold ? ['fold:packed-v1'] : [...new Set(blocks.map(block => block.roundId))];
-    const roundOutcomes = new Map(snapshot.manifest.rounds.filter(round => round.terminalOutcome).map(round => [round.roundId, round.terminalOutcome]));
     let currentRoundId = '';
     const predecessor = () => {
         const value = input.predecessor?.(currentRoundId);
         return value ? { sealedPredecessor: value } : {};
     };
-    const body = (parts: TextPart[], anchors: SourceBlock[]) => canonicalJson({ rules: snapshot.config.rules,
+    const renderBody = compressionChunkBody(snapshot, guidance, references);
+    const body = (parts: TextPart[], anchors: SourceBlock[]) => renderBody(parts, anchors, {
         ...(input.semanticTail ? { semanticTail: input.semanticTail(currentRoundId) } : {}),
         ...predecessor(),
         ...(input.semanticTail ? { digestBudget: { maxUtf8Bytes: digestByteLimit,
-            instructions: 'Aim to keep the encoded body/skeleton/title and any reorganizedTail together within maxUtf8Bytes. Preserve concrete facts and retrieval identities; do not accumulate earlier wording. This target leaves room for the next source delta.' } } : {}),
-        taskStateOwner: 'main_model', legacyRequirementsReadOnly: true, taskPlanManaged: policy.taskPlanManaged,
-        ...(snapshot.requestBudget ? { requestBudget: snapshot.requestBudget } : {}),
-        priorGuidance: guidance(), references, targets: parts.map(part => roundOutcomes.has(part.sourceRoundId)
-            ? { ...part, sourceRoundOutcome: roundOutcomes.get(part.sourceRoundId) } : part),
-        anchors: anchors.map(anchor => ({ ...fullSpan(anchor), sourceRoundId: anchor.roundId,
-            retrieval: anchor.retrieval, kind: anchor.kind, mediaType: anchor.mediaType ?? null })) });
+            instructions: 'Aim to keep the encoded body/skeleton/title and any reorganizedTail together within maxUtf8Bytes. Preserve concrete facts and retrieval identities; do not accumulate earlier wording. This target leaves room for the next source delta.' } } : {}) });
     const finish = (roundId: string, parts: TextPart[], anchors: SourceBlock[]): CompressionChunk => {
         const text = body(parts, anchors);
         const inputTokens = countTokens(text);
@@ -225,6 +232,7 @@ export async function* createCompressionChunks(input: {
     };
     for (const roundId of roundIds) {
         currentRoundId = roundId;
+        const maxTargetBytes = input.maxTargetBytes?.(roundId) ?? Infinity;
         checkAbort(signal);
         const roundBlocks = blocks.filter(block => (packedFold || block.roundId === roundId) && !completedOffset(block).complete);
         if (!roundBlocks.length) continue;
@@ -260,8 +268,18 @@ export async function* createCompressionChunks(input: {
             }
             while (offset < block.byteLength) {
                 checkAbort(signal);
+                let remainingTargetBytes = Number.isFinite(maxTargetBytes)
+                    ? maxTargetBytes - parts.reduce((total, part) => total + part.span.endByte - part.span.startByte, 0) : Infinity;
+                if (parts.length && remainingTargetBytes < 4) {
+                    yield finish(roundId, parts, anchors);
+                    parts = [];
+                    anchors = [];
+                    remainingTargetBytes = maxTargetBytes;
+                    await prepare();
+                }
                 const frame = await readSourceFrame(sources, { block, startByte: offset,
-                    endByte: Math.min(block.byteLength, offset + policy.readFrameBytes), maxBytes: policy.readFrameBytes, signal });
+                    endByte: Math.min(block.byteLength, offset + Math.min(policy.readFrameBytes, remainingTargetBytes)),
+                    maxBytes: policy.readFrameBytes, signal });
                 if (packedFold && !offset) {
                     if (frame.length === block.byteLength) {
                         const whole = { text: new TextDecoder('utf-8', { fatal: true }).decode(frame),
@@ -344,11 +362,17 @@ export function validateCompressionResult(request: CompressionRequest, result: C
         const boundTerminal = !result.complete && result.requestAttemptId === request.attemptId
             && usage?.requestAttemptId === request.attemptId && usage.providerAttemptId === result.attemptId
             && usage.providerComplete === true;
-        const outputTruncated = boundTerminal && usage.providerOutputTruncated === true && usage.providerStop === 'truncated';
-        const knownInvalidDigest = outputTruncated || boundTerminal && usage.validationRepairEligible === true
+        const outputTruncated = boundTerminal && usage.providerCommitted === true
+            && usage.providerOutputTruncated === true && usage.providerStop === 'truncated';
+        const settledTruncation = outputTruncated && usage.providerSettlementConfirmed === true;
+        const knownInvalidDigest = outputTruncated ? settledTruncation : boundTerminal && usage.validationRepairEligible === true
             && usage.providerStop === 'completed' && typeof usage.digestValidation === 'string'
             && !!usage.digestValidation && usage.digestValidation !== 'valid';
-        throw new ContextFault('SOURCE_GAP', outputTruncated ? '压缩模型输出达到本次输出上限而截断，原响应及费用记录已保留，请调整压缩模型参数或输出预算后明确继续' : '压缩模型未返回完整、可核验的摘要结构',
+        const message = !outputTruncated ? '压缩模型未返回完整、可核验的摘要结构'
+            : settledTruncation
+                ? '整理输出达到本次输出上限而截断，原响应和已结算费用保留，可缩小整理范围或调整整理模型参数后继续'
+                : '整理输出达到本次输出上限而截断，原响应保留；费用尚未确认结清，不自动重发';
+        throw new ContextFault('SOURCE_GAP', message,
             { attemptId: request.attemptId, ...(knownInvalidDigest ? { knownInvalidDigest: true } : {}),
                 ...(outputTruncated ? { compressionOutputTruncated: true } : {}) }, !knownInvalidDigest);
     }
@@ -370,6 +394,19 @@ export function validateCompressionResult(request: CompressionRequest, result: C
         if (entry.status === 'complete' && entry.gaps.length) throw new ContextFault('SOURCE_GAP', '完整覆盖条目仍含缺口', { attemptId: request.attemptId }, true);
         seen.add(key);
     }
+}
+
+export function planSettledTruncationRecovery(candidate: CompactionCandidate, chunk: CompressionChunk,
+    failed: CompressionResult | null, error: unknown): NonNullable<CompactionCandidate['truncationRecoveries']>[number] | null {
+    const usage = failed?.usage;
+    const targetBytes = chunk.sourceSpans.reduce((total, span) => total + (span.purpose === 'target' ? span.endByte - span.startByte : 0), 0);
+    if (!(error instanceof ContextFault) || error.code !== 'CONTEXT_SOURCE_GAP' || error.mayHaveStarted
+        || error.details?.compressionOutputTruncated !== true || !failed?.requestAttemptId
+        || !usage || typeof usage !== 'object' || Array.isArray(usage) || usage.providerSettlementConfirmed !== true
+        || error.details.attemptId !== failed.requestAttemptId || failed.inputBodyHash !== chunk.inputBodyHash
+        || (candidate.truncationRecoveries?.length ?? 0) >= 2 || targetBytes < 2048) return null;
+    return { roundId: chunk.roundId, maxTargetBytes: Math.floor(targetBytes / 2),
+        requestAttemptId: failed.requestAttemptId, providerAttemptId: failed.attemptId };
 }
 
 export function validateCoverage(manifest: SourceManifest, chunks: ChunkDigest[], priorCoveredEndSeq = 0): CoverageReport {
@@ -412,6 +449,33 @@ export function validateCoverage(manifest: SourceManifest, chunks: ChunkDigest[]
 function chunkComplete(chunk: Pick<CompressionChunk, 'sourceSpans'>, result: CompressionResult): boolean {
     return chunk.sourceSpans.every(span => result.coverage.some(entry => hashContext(entry.span) === hashContext(span)
         && !entry.gaps.length && (entry.status === 'complete' || (span.purpose === 'nativeAnchor' && entry.status === 'anchorOnly'))));
+}
+
+function verifyReducedFoldPrefix(snapshot: CompactionSnapshot, blocks: SourceBlock[], bytesById: Map<string, Buffer>,
+    chunks: ChunkDigest[], guidance: string, complete: boolean): void {
+    const renderBody = compressionChunkBody(snapshot, () => guidance, []);
+    const fail = () => new ContextFault('SOURCE_GAP', '折叠块与原输入或连续覆盖不一致，保留原批及旧视图');
+    let blockIndex = 0;
+    let offset = 0;
+    for (const chunk of chunks) {
+        if (!chunk.sourceSpans.length || chunk.anchors.length || chunk.modelFingerprint !== snapshot.effectiveModelFingerprint
+            || !chunkComplete(chunk, chunk)) throw fail();
+        const parts: TextPart[] = [];
+        for (const span of chunk.sourceSpans) {
+            const block = blocks[blockIndex];
+            if (!block || span.itemId !== block.itemId || span.blockId !== block.blockId || span.blockHash !== block.sha256
+                || span.purpose !== 'target' || span.startByte !== offset || !Number.isSafeInteger(span.endByte)
+                || span.endByte <= offset || span.endByte > block.byteLength
+                || chunk.roundId !== (snapshot.foldLayout === 'packed-v1' ? 'fold:packed-v1' : block.roundId)) throw fail();
+            const bytes = bytesById.get(block.itemId)!.subarray(offset, span.endByte);
+            if (hashBytes(bytes) !== span.sha256) throw fail();
+            parts.push({ text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), span, sourceRoundId: block.roundId });
+            offset = span.endByte;
+            if (offset === block.byteLength) { blockIndex++; offset = 0; }
+        }
+        if (hashBytes(renderBody(parts, [])) !== chunk.inputBodyHash) throw fail();
+    }
+    if (complete && blockIndex !== blocks.length) throw fail();
 }
 
 export async function verifyRequirements(requirements: RequirementAnchor[], snapshot: CompactionSnapshot, sources: ContextSourcePort, signal: AbortSignal): Promise<void> {
@@ -475,7 +539,15 @@ export async function fitCompactionSummary(input: { snapshot: CompactionSnapshot
             throw error;
         }
         if (!input.estimateCompaction || !input.snapshot.requestBudget) return { rendered, budget, fitEvidence: undefined };
-        const measured = await input.estimateCompaction(input.snapshot, { coveredEndSeq: input.coveredEndSeq, text: rendered.text, tokens: rendered.tokens }, input.signal);
+        const measured = await input.estimateCompaction(input.snapshot, { coveredEndSeq: input.coveredEndSeq, text: rendered.text, tokens: rendered.tokens }, input.signal)
+            .catch(error => {
+                if (!(error instanceof ContextHistoryBuildLimit)) throw error;
+                const nextBudget = Math.max(minimumRecord, Math.floor(Math.min(budget, rendered.tokens) / 2));
+                if (nextBudget >= budget) throw error;
+                budget = nextBudget;
+                return null;
+            });
+        if (!measured) continue;
         checkAbort(input.signal);
         validateRequestBudgetIdentity(input.snapshot, measured);
         const inputTokens = totalContextTokens(measured.estimate);
@@ -578,13 +650,14 @@ export async function generateCompaction(input: {
                 candidate.failedResult = structuredClone(result);
                 await port.saveCandidate(structuredClone(candidate));
                 checkAbort(signal);
+                if (!(error instanceof ContextFault) || error.mayHaveStarted) throw error;
                 candidate.pendingRequest = null;
                 const usage = result.usage && typeof result.usage === 'object' && !Array.isArray(result.usage) ? result.usage : null;
                 if (candidate.validationRepair || request.validationRepair || result.complete || usage?.validationRepairEligible !== true
                     || typeof usage.digestValidation !== 'string' || !usage.digestValidation
                     || result.requestAttemptId !== request.attemptId || result.inputBodyHash !== chunk.inputBodyHash
                     || result.modelFingerprint !== snapshot.effectiveModelFingerprint
-                    || !(error instanceof ContextFault) || error.code !== 'CONTEXT_SOURCE_GAP') throw error;
+                    || error.code !== 'CONTEXT_SOURCE_GAP') throw error;
                 checkAbort(signal);
                 if (now() >= Date.parse(snapshot.execution.deadlineAt)) throw error;
                 validatePublication(candidate, await port.inspect(candidate.conversationId), snapshot.sourcePrefixHash);
@@ -603,6 +676,18 @@ export async function generateCompaction(input: {
         candidate.pendingRequest = null;
         await port.saveCandidate(structuredClone(candidate));
         return digest;
+    };
+    const maxTargetBytes = (roundId: string) => candidate.truncationRecoveries?.reduce<number | undefined>(
+        (limit, entry) => entry.roundId === roundId ? entry.maxTargetBytes : limit, undefined);
+    const retryTruncatedChunk = async (chunk: CompressionChunk, error: unknown): Promise<boolean> => {
+        const recovery = planSettledTruncationRecovery(candidate, chunk, candidate.failedResult, error);
+        if (!recovery || candidate.pendingRequest || now() >= Date.parse(snapshot.execution.deadlineAt)) return false;
+        checkAbort(signal);
+        validatePublication(candidate, await port.inspect(candidate.conversationId), snapshot.sourcePrefixHash);
+        checkAbort(signal);
+        candidate.truncationRecoveries = [...(candidate.truncationRecoveries ?? []), recovery];
+        await port.saveCandidate(structuredClone(candidate));
+        return true;
     };
     try {
         checkAbort(signal);
@@ -675,16 +760,26 @@ export async function generateCompaction(input: {
             semanticNodes = replay(sourceChunks());
         };
         const hasIncompleteChunk = completed.some(chunk => !chunkComplete(chunk, chunk));
-        for await (const chunk of hasIncompleteChunk ? [] : createCompressionChunks({ snapshot, sources, priorGuidance, countTokens, signal,
-            completedChunks: completed, prepareChunk,
-            semanticTail: roundId => frozen(semanticNodes.at(-1), roundId) ? null : semanticTailInput(semanticNodes, roundId),
-            predecessor: previousSegment,
-            requirementAnchors: () => boundedRequirementGuidance(inherited, Math.floor(snapshot.config.policy.referenceTokens * 0.75), countTokens, guidanceCursor) })) {
-            const digest = await runChunk(chunk, candidate.reason);
-            checkAbort(signal);
-            if (!chunkComplete(chunk, digest)) break;
-            semanticNodes = applySemanticChunk(semanticNodes, digest, snapshot);
-        }
+        let repartition: boolean;
+        do {
+            repartition = false;
+            for await (const chunk of hasIncompleteChunk ? [] : createCompressionChunks({ snapshot, sources, priorGuidance, countTokens, signal,
+                completedChunks: sourceChunks(), prepareChunk, maxTargetBytes,
+                semanticTail: roundId => frozen(semanticNodes.at(-1), roundId) ? null : semanticTailInput(semanticNodes, roundId),
+                predecessor: previousSegment,
+                requirementAnchors: () => boundedRequirementGuidance(inherited, Math.floor(snapshot.config.policy.referenceTokens * 0.75), countTokens, guidanceCursor) })) {
+                try {
+                    const digest = await runChunk(chunk, candidate.reason);
+                    checkAbort(signal);
+                    if (!chunkComplete(chunk, digest)) break;
+                    semanticNodes = applySemanticChunk(semanticNodes, digest, snapshot);
+                } catch (error) {
+                    if (!await retryTruncatedChunk(chunk, error)) throw error;
+                    repartition = true;
+                    break;
+                }
+            }
+        } while (repartition);
         checkAbort(signal);
         const coverage = validateCoverage(snapshot.manifest, candidate.chunks, priorView.coveredEndSeq);
         candidate.coverage = coverage;
@@ -703,15 +798,21 @@ export async function generateCompaction(input: {
             : snapshot.requestBudget?.summaryBudget ?? limits.summaryBudget);
         if (input.estimateCompaction && snapshot.requestBudget) {
             const full = renderSummary(nodes, snapshot.config.policy, Number.MAX_SAFE_INTEGER, countTokens);
-            const measured = await input.estimateCompaction(snapshot, { coveredEndSeq: coverage.coveredEndSeq, text: full.text, tokens: full.tokens }, signal);
+            const measured = await input.estimateCompaction(snapshot, { coveredEndSeq: coverage.coveredEndSeq, text: full.text, tokens: full.tokens }, signal)
+                .catch(error => {
+                    if (error instanceof ContextHistoryBuildLimit) return null;
+                    throw error;
+                });
             checkAbort(signal);
-            validateRequestBudgetIdentity(snapshot, measured);
-            const { fixedInputTokens, inputBudget, target, summaryBudget } = snapshot.requestBudget;
-            const total = totalContextTokens(measured.estimate);
-            const fixedAlreadyAboveTarget = snapshot.foldLayout === 'packed-v1' && fixedInputTokens >= target
-                && typeof inputBudget === 'number' && Number.isSafeInteger(inputBudget) && inputBudget > target
-                && total < inputBudget && full.tokens <= summaryBudget;
-            if (total >= target && !fixedAlreadyAboveTarget) foldBudget = Math.min(foldBudget, full.tokens - 1);
+            if (measured) {
+                validateRequestBudgetIdentity(snapshot, measured);
+                const { fixedInputTokens, inputBudget, target, summaryBudget } = snapshot.requestBudget;
+                const total = totalContextTokens(measured.estimate);
+                const fixedAlreadyAboveTarget = snapshot.foldLayout === 'packed-v1' && fixedInputTokens >= target
+                    && typeof inputBudget === 'number' && Number.isSafeInteger(inputBudget) && inputBudget > target
+                    && total < inputBudget && full.tokens <= summaryBudget;
+                if (total >= target && !fixedAlreadyAboveTarget) foldBudget = Math.min(foldBudget, full.tokens - 1);
+            }
         }
         const plan = planSummaryFold(nodes, snapshot.config.policy, foldBudget, countTokens);
         const completedFolds = candidate.chunks.filter(chunk => !targetRoundIds.has(chunk.roundId) && chunk.roundId.startsWith('fold:'));
@@ -731,20 +832,34 @@ export async function generateCompaction(input: {
             });
             const foldSources: ContextSourcePort = { describe: async () => foldBlocks,
                 read: async request => foldBytes.get(request.block.itemId)!.subarray(request.startByte, request.endByte) };
-            const foldedChunks: ChunkDigest[] = [];
-            for await (const chunk of createCompressionChunks({ snapshot, sources: foldSources, blocks: foldBlocks, countTokens, signal,
-                priorGuidance: priorGuidance() })) {
-                const completed = completedFolds[foldedChunks.length];
-                if (completed && (completed.inputBodyHash !== chunk.inputBodyHash || completed.roundId !== chunk.roundId
-                    || completed.modelFingerprint !== snapshot.effectiveModelFingerprint || !completed.complete
-                    || hashContext(completed.sourceSpans) !== hashContext(chunk.sourceSpans))) {
-                    throw new ContextFault('SOURCE_GAP', '恢复时折叠分组与原请求不一致，保留原有结果，不重复发送');
+            const foldGuidance = priorGuidance();
+            let reduced = candidate.truncationRecoveries?.some(entry => entry.roundId.startsWith('fold:')) ?? false;
+            const foldedChunks = reduced ? [...completedFolds] : [];
+            if (reduced) verifyReducedFoldPrefix(snapshot, foldBlocks, foldBytes, foldedChunks, foldGuidance, false);
+            do {
+                repartition = false;
+                for await (const chunk of createCompressionChunks({ snapshot, sources: foldSources, blocks: foldBlocks, countTokens, signal,
+                    priorGuidance: foldGuidance, completedChunks: reduced ? foldedChunks : undefined, maxTargetBytes })) {
+                    const completed = reduced ? undefined : completedFolds[foldedChunks.length];
+                    if (completed && (completed.inputBodyHash !== chunk.inputBodyHash || completed.roundId !== chunk.roundId
+                        || completed.modelFingerprint !== snapshot.effectiveModelFingerprint || !completed.complete
+                        || hashContext(completed.sourceSpans) !== hashContext(chunk.sourceSpans))) {
+                        throw new ContextFault('SOURCE_GAP', '恢复时折叠分组与原请求不一致，保留原有结果，不重复发送');
+                    }
+                    try {
+                        const digest = completed ?? await runChunk(chunk, 'fold');
+                        if (!chunkComplete(chunk, digest)) throw new ContextFault('SOURCE_GAP', '折叠输入存在覆盖缺口，保留原批及旧视图');
+                        foldedChunks.push(digest);
+                    } catch (error) {
+                        if (foldedChunks.length < completedFolds.length || !await retryTruncatedChunk(chunk, error)) throw error;
+                        reduced = true;
+                        repartition = true;
+                        break;
+                    }
                 }
-                const digest = completed ?? await runChunk(chunk, 'fold');
-                if (!chunkComplete(chunk, digest)) throw new ContextFault('SOURCE_GAP', '折叠输入存在覆盖缺口，保留原批及旧视图');
-                foldedChunks.push(digest);
-            }
+            } while (repartition);
             if (foldedChunks.length < completedFolds.length) throw new ContextFault('SOURCE_GAP', '恢复时未覆盖已完成的折叠分组');
+            if (reduced) verifyReducedFoldPrefix(snapshot, foldBlocks, foldBytes, foldedChunks, foldGuidance, true);
             const requirements = mergeRequirements(plan.children.map(node => node.unresolved));
             const fold = sealSummaryNode<FoldNode>({ kind: 'fold', nodeId: derivedContextId([candidate.candidateId, 'fold', plan.children.map(node => node.hash)]),
                 firstSeq: plan.children[0].firstSeq, lastSeq: plan.children.at(-1)!.lastSeq,

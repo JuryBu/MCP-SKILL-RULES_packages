@@ -32,7 +32,7 @@ export async function recheckPublishedLimit(input: {
     return { estimate, inputTokens: gate.inputTokens, checkpoint };
 }
 
-function sameCapture(before: ContextCapture, after: ContextCapture): boolean {
+export function sameCapture(before: ContextCapture, after: ContextCapture): boolean {
     return before.conversationId === after.conversationId && before.candidateId === after.candidateId
         && before.historyEpoch === after.historyEpoch && before.appendSeq === after.appendSeq
         && before.viewRevision === after.viewRevision && before.workspaceRevision === after.workspaceRevision

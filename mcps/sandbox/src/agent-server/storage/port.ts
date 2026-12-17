@@ -232,8 +232,59 @@ export interface StoreRecordQuery {
     kind: StoreKind;
     conversationId?: string | null;
     conversationFilter?: { principalId: string; mode?: string; state?: string };
+    recoveryOnly?: true;
     cursor?: string;
     limit?: number;
+}
+
+export const RECOVERY_HISTORY = {
+    interactionStates: ['completed', 'expired', 'cancelled'],
+    runStates: ['succeeded', 'failed', 'cancelled'],
+    cleanupStates: ['released', 'not_needed'],
+    effectStates: ['none', 'confirmed'],
+    resultStates: ['success', 'failed', 'cancelled'],
+    emptyFields: ['phase', 'activeRoundId', 'activeStepId', 'activeInputId', 'parentRunId', 'parentConversationId',
+        'internalDelegation', 'delegationPlan', 'budgetReservationId', 'continuationInteractionId'],
+    emptyLists: ['internalChildren', 'pendingInteractionIds', 'pendingToolCleanupIds'],
+    budgetCounts: ['heldModelCalls', 'heldCostMicros', 'unsettledModelCalls'],
+} as const;
+
+export function isRecoveryRecordQuery(query: StoreRecordQuery): boolean {
+    if (query.recoveryOnly === undefined) return false;
+    if (query.recoveryOnly !== true || (query.kind !== 'run' && query.kind !== 'interaction')
+        || query.conversationId !== undefined || query.conversationFilter !== undefined) {
+        throw new AgentFault('INVALID_PARAMS', '启动恢复筛选只用于无会话范围的执行或交互分页');
+    }
+    return true;
+}
+
+const recoveryIncludes = (values: readonly string[], value: unknown): boolean => typeof value === 'string' && values.includes(value);
+
+export function isSettledRecoveryInteraction(value: Record<string, unknown>): boolean {
+    return recoveryIncludes(RECOVERY_HISTORY.interactionStates, value.state);
+}
+
+export function recoveryRunIdentity(value: Record<string, unknown>): string | undefined {
+    return typeof value.conversationId === 'string' && typeof value.runId === 'string'
+        ? canonicalJson([value.conversationId, value.runId]) : undefined;
+}
+
+export function isSettledRecoveryRun(value: Record<string, unknown>): boolean {
+    const budget = value.budget as Record<string, unknown> | undefined;
+    return value.kind === 'task' && recoveryRunIdentity(value) !== undefined && value.rootRunId === value.runId
+        && (value.rootBudgetId == null || value.rootBudgetId === value.runId)
+        && recoveryIncludes(RECOVERY_HISTORY.runStates, value.state) && recoveryIncludes(RECOVERY_HISTORY.cleanupStates, value.cleanupState)
+        && (value.internalOwnCleanupState == null || recoveryIncludes(RECOVERY_HISTORY.cleanupStates, value.internalOwnCleanupState))
+        && recoveryIncludes(RECOVERY_HISTORY.effectStates, value.effectState)
+        && (value.resultStatus == null || recoveryIncludes(RECOVERY_HISTORY.resultStates, value.resultStatus))
+        && (value.resumeRequired == null || value.resumeRequired === false)
+        && RECOVERY_HISTORY.emptyFields.every(field => value[field] == null)
+        && RECOVERY_HISTORY.emptyLists.every(field => {
+            const items = value[field];
+            return items == null || (Array.isArray(items) && !items.length);
+        })
+        && (budget?.amountUnknown == null || budget.amountUnknown === false)
+        && RECOVERY_HISTORY.budgetCounts.every(field => budget?.[field] == null || budget[field] === 0);
 }
 
 export interface StoreEventQuery {

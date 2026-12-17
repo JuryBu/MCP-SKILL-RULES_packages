@@ -6,6 +6,18 @@ function record(value: unknown): Record<string, unknown> {
     return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+export function modelRetryNotice(progress: Record<string, unknown>): string {
+    const { provider, operation, retryAfterMs, retryNumber, maxRetries, previousAcceptanceUnknown } = progress;
+    const lookup = operation === 'lookup';
+    const wait = typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+        ? `等 ${Math.ceil(retryAfterMs / 1000)} 秒再${lookup ? '查询' : '试'}` : lookup ? '等待查询' : '等待重试';
+    const count = typeof retryNumber === 'number' && typeof maxRetries === 'number' && Number.isSafeInteger(retryNumber) && Number.isSafeInteger(maxRetries)
+        && retryNumber > 0 && retryNumber <= maxRetries ? `（${retryNumber}/${maxRetries}）` : '';
+    const reason = lookup ? '正在查原请求' : previousAcceptanceUnknown === true ? '上次请求已发出，是否受理还不确定，重连可能额外收费'
+        : provider === 'gemini' ? 'Gemini 正忙' : '服务暂忙';
+    return `${reason} · ${wait}${count}`;
+}
+
 export function runCompactionStatusBadge(compaction: unknown): string | undefined {
     const rec = record(compaction);
     if (typeof rec.candidateId !== 'string' || !rec.candidateId) return undefined;

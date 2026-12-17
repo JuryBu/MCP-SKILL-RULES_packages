@@ -6,6 +6,7 @@ import { assertNotProtected, isWithin } from '../security/policy.js';
 import type { BrokerMcpClient, BrokerToolDefinition } from '../tools/broker-client.js';
 import { validateToolArguments } from '../tools/schema-cache.js';
 import type { BoundToolContext } from '../tools/types.js';
+import { ResourceCreateNotDispatched } from './registry.js';
 import type { OwnedResource, ResourceAdapter, ResourceReceipt, ResourceStorePort } from './registry.js';
 
 export const ownedWebToolNames = ['web_interact', 'web_pipeline', 'web_fetch_screenshot'] as const;
@@ -114,10 +115,14 @@ export class WebMcpResourceAdapter implements ResourceAdapter {
     }
 
     private async invoke(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+        this.validateInvocation(name, args);
+        return this.client.invoke(name, args, signal);
+    }
+
+    private validateInvocation(name: string, args: Record<string, unknown>): void {
         const schema = this.schemas.get(name);
         if (!schema) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '网页工具尚无固定的原生schema');
         validateToolArguments(args, schema);
-        return this.client.invoke(name, args, signal);
     }
 
     private scope(resource: OwnedResource, leaseUntil = resource.leaseUntil): Record<string, unknown> {
@@ -153,16 +158,26 @@ export class WebMcpResourceAdapter implements ResourceAdapter {
                 ...(resource.receipt?.evidence.outputRefs ? { outputRefs: structuredClone(resource.receipt.evidence.outputRefs) } : {}) } };
     }
 
-    async create(resource: OwnedResource, parameters: Record<string, unknown>, signal: AbortSignal): Promise<ResourceReceipt> {
+    private async prepareCreate(resource: OwnedResource, parameters: Record<string, unknown>) {
         if (resource.retention.mode === 'temporary') throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '临时网页会话尚无无正文落盘保证，保持关闭');
         const call = parameters as unknown as WebResourceCall;
         if (!ownedWebToolNames.includes(call.toolName) || !call.args || !path.isAbsolute(call.outputRoot)
             || !call.reference || !['owned', 'borrowed'].includes(call.reference.kind)) throw new AgentFault('INVALID_PARAMS', '网页资源需由可信适配层绑定工具、产物根和引用');
         resource = { ...resource, receipt: { started: null, terminalConfirmed: false, released: false,
             evidence: { toolName: call.toolName, outputRoot: call.outputRoot, referenceKind: call.reference.kind, requestId: resource.requestId } } };
+        const args = { ...call.args,
+            resourceContext: { ...this.scope(resource), retention: resource.retention, outputRoot: call.outputRoot, reference: call.reference } };
+        this.validateInvocation(call.toolName, args);
         await this.options.resourceStore.put(resource);
-        const result = await this.invoke(call.toolName, { ...call.args,
-            resourceContext: { ...this.scope(resource), retention: resource.retention, outputRoot: call.outputRoot, reference: call.reference } }, signal);
+        return { resource, call, args };
+    }
+
+    async create(original: OwnedResource, parameters: Record<string, unknown>, signal: AbortSignal): Promise<ResourceReceipt> {
+        const { resource, call, args } = await this.prepareCreate(original, parameters).catch(error => {
+            throw new ResourceCreateNotDispatched(error);
+        });
+        if (signal.aborted) throw new ResourceCreateNotDispatched(new AgentFault('TOOL_CANCELLED', '网页请求发出前已取消'));
+        const result = await this.client.invoke(call.toolName, args, signal);
         const receipt = this.receipt(result, resource, 'create')!;
         if (receipt.evidence.toolName !== call.toolName || (call.reference.kind === 'borrowed' && receipt.externalId !== call.reference.externalId)) {
             throw new AgentFault('RESOURCE_IDENTITY_MISMATCH', '网页回执的原工具或借用页面发生变化', {}, true);

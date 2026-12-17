@@ -10,7 +10,7 @@ import type { ReceiptKey, StoredReceipt, StoreCapabilities, StoreCommitResult, S
     TemporaryMetadataUsage, TemporaryMetadataSweepOptions, TemporaryMetadataSweepResult } from './port.js';
 import type { StorageOptions } from './internal.js';
 import { MAX_PAGE_BYTES } from './internal.js';
-import { storeKey, normalizeHistoryMetadataQuery } from './port.js';
+import { isRecoveryRecordQuery, storeKey, normalizeHistoryMetadataQuery } from './port.js';
 import type { ModelStepPairing, ModelStepPairingQuery, StoreAttemptIdentity } from './port.js';
 import { modelStepPairing, validateModelStepPairingQuery } from './model-step-pairing.js';
 import type { MediaCommand, MediaQuery, MediaResult } from './media-port.js';
@@ -26,6 +26,7 @@ interface MixedCursor {
     version: 1;
     kind: string;
     conversationId?: string | null;
+    recoveryOnly?: true;
     phase: 'persistent' | 'temporary';
     cursor?: string;
 }
@@ -139,11 +140,14 @@ export class AgentStore implements StorePort {
         this.assertOpen();
         const limit = query.limit ?? 50;
         if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new AgentFault('INVALID_PARAMS', '分页大小须为1至200');
-        let cursor: MixedCursor = { version: 1, kind: query.kind, conversationId: query.conversationId, phase: 'persistent' };
+        const recoveryOnly = isRecoveryRecordQuery(query);
+        let cursor: MixedCursor = { version: 1, kind: query.kind, conversationId: query.conversationId, phase: 'persistent',
+            ...(recoveryOnly ? { recoveryOnly: true } : {}) };
         if (query.cursor) {
             try {
                 cursor = JSON.parse(Buffer.from(query.cursor, 'base64url').toString('utf8')) as MixedCursor;
                 if (cursor.version !== 1 || cursor.kind !== query.kind || cursor.conversationId !== query.conversationId
+                    || cursor.recoveryOnly !== query.recoveryOnly
                     || !['persistent', 'temporary'].includes(cursor.phase) || (cursor.cursor !== undefined && typeof cursor.cursor !== 'string')) throw new Error('cursor');
             } catch { throw new AgentFault('STORAGE_CURSOR_STALE', '分页游标与当前查询不一致'); }
         }

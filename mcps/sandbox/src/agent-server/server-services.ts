@@ -61,6 +61,9 @@ import type { ContextEstimate, ExecutionLease } from './context/contracts.js';
 import type { CoreRestorePort } from './workspace/restore.js';
 import { createWorkspaceServerAdapter } from './workspace/server-adapter.js';
 import { settlementForResponse } from './accounting/settlement.js';
+import { normalizeRetainedProviderResponse } from './accounting/retained-provider-response.js';
+import { nextProviderUsageRevision, preserveKnownProviderCharges } from './providers/failure-accounting.js';
+import { providerJsonIdentity, providerRawArtifactId } from './storage/raw-projection.js';
 import { releaseExecutionResources } from './execution-cleanup.js';
 import { isStoppedUnknownWait, reconcileRunCleanup } from './cleanup-reconciliation.js';
 import type { RunCleanupInput } from './cleanup-reconciliation.js';
@@ -166,7 +169,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
     const { profilePort } = createSqliteConfigurationPorts(options.store.persistent);
     const vault = await nativeVault(options.authority, options.store);
     const provider = createProviderServices({ accountingPort, profilePort, catalogPort: options.catalogPort, credentialAccess: vault,
-        readProfileSpend: profileId => options.store.persistent.readProfileSpend(profileId) });
+        readProfileSpend: (profileId, excludeAttemptId) => options.store.persistent.readProfileSpend(profileId, undefined, excludeAttemptId) });
     const metadataAbort = new AbortController();
     const globalCommands = new GlobalCommands(options.store);
     const profiles = createProfileModelService({ profilePort, credentials: vault, catalog: provider.models,
@@ -286,15 +289,12 @@ export async function createAgentServices(options: ServerServiceOptions) {
                     throw new AgentFault('CONTROL_REQUIRED', '维护恢复需要原会话控制调用');
                 }
                 if (input.recoveredAttemptId) {
-                    const link = await options.store.getRecord({ conversationId: input.execution.conversationId,
-                        kind: 'step', id: `context:dispatch:${input.recoveredAttemptId}` });
-                    const providerAttemptId = link?.value.providerAttemptId;
-                    const saved = typeof providerAttemptId === 'string' ? await journal.readAttempt(providerAttemptId) : undefined;
+                    const saved = await contextService.compressionModel.readMaintenanceReceipt(
+                        input.execution.conversationId, input.recoveredAttemptId);
                     const snapshot = saved?.attempt.snapshot as (import('./providers/types.js').RequestSnapshot & ContextDispatchSnapshot) | undefined;
                     const conversation = await options.store.getRecord({ conversationId: input.execution.conversationId,
                         kind: 'conversation', id: input.execution.conversationId });
-                    if (link?.value.kind !== 'context_dispatch' || link.value.attemptId !== input.recoveredAttemptId
-                        || saved?.state !== 'committed' || !saved.response || !snapshot || !conversation
+                    if (saved?.state !== 'committed' || !saved.response || !snapshot || !conversation
                         || snapshot.conversationId !== input.execution.conversationId || snapshot.runId !== input.execution.runId
                         || snapshot.runEpoch !== input.execution.runEpoch || snapshot.rootBudgetId !== input.execution.rootBudgetId
                         || snapshot.compressionRequestAttemptId !== input.recoveredAttemptId
@@ -593,11 +593,20 @@ export async function createAgentServices(options: ServerServiceOptions) {
     const toolContext = async (context: Pick<ExecutorContext, 'snapshot' | 'conversationOptions' | 'signal'>
         & Partial<Pick<ExecutorContext, 'checkpoint' | 'assertCurrent'>>, identity?: { stepId: string; actionId: string; attemptId: string }): Promise<TrustedToolContext> => {
         const conversation = await options.store.getRecord<{ principalId: string; retention: import('./protocol.js').RetainPolicy; policyRevision: number;
-            callerHost: string | null; callerConversationId: string | null }>({ conversationId: context.snapshot.conversationId, kind: 'conversation', id: context.snapshot.conversationId });
+            callerHost: string | null; callerConversationId: string | null; options?: Record<string, unknown> }>(
+            { conversationId: context.snapshot.conversationId, kind: 'conversation', id: context.snapshot.conversationId });
         if (!conversation) throw new AgentFault('NOT_FOUND', '工具动作所属会话已关闭');
         const configuredRoots = context.conversationOptions.writeRoots ?? context.conversationOptions.workspaceRoots ?? [];
         if (!Array.isArray(configuredRoots) || configuredRoots.some(root => typeof root !== 'string')) throw new AgentFault('WORKSPACE_REQUIRED', '写入根须由主调用方明确配置');
         const command = context.conversationOptions.commandApproval;
+        const approvalRequiredTools = new Set<string>();
+        for (const selection of [conversation.value.options?.approvalRequiredTools, context.conversationOptions.approvalRequiredTools]) {
+            if (selection === undefined) continue;
+            if (!Array.isArray(selection) || selection.some(name => typeof name !== 'string' || !name.trim())) {
+                throw new AgentFault('INVALID_PARAMS', 'approvalRequiredTools 须列出需额外批准的工具名，例如 ["aero-desk.desktop_act_batch"]');
+            }
+            for (const name of selection) approvalRequiredTools.add(name.trim());
+        }
         const taskPlanWorkKind = context.conversationOptions.taskPlanWorkKind;
         if (taskPlanWorkKind !== undefined && !['multi_step', 'simple_qa', 'single_image'].includes(String(taskPlanWorkKind))) {
             throw new AgentFault('INVALID_PARAMS', 'taskPlanWorkKind可选multi_step、simple_qa或single_image，未指定时由主体按实际任务判断');
@@ -609,6 +618,7 @@ export async function createAgentServices(options: ServerServiceOptions) {
             deadlineAt: typeof context.snapshot.deadlineAt === 'string' ? context.snapshot.deadlineAt : undefined,
             policyRevision: conversation.value.policyRevision, callerHost: conversation.value.callerHost ?? undefined,
             callerConversationId: conversation.value.callerConversationId ?? undefined,
+            ...(approvalRequiredTools.size ? { approvalRequiredTools: [...approvalRequiredTools] } : {}),
             ...(taskPlanWorkKind !== undefined ? { taskPlanWorkKind: taskPlanWorkKind as TrustedToolContext['taskPlanWorkKind'] } : {}),
             actionId: identity?.actionId, attemptId: identity?.attemptId,
             protectedPaths,
@@ -1319,27 +1329,53 @@ export async function createAgentServices(options: ServerServiceOptions) {
                             const before = await accountingPort.read(stored.attempt.rootBudgetId);
                             const reservation = before.reservations.find(item => item.attemptId === attemptId);
                             if (!reservation) throw new AgentFault('NOT_FOUND', '原费用预留不存在');
-                            if (stored.state !== 'committed' || !stored.response || reservation.postResponseUpperBound || reservation.state === 'settled') {
-                                items.push({ attemptId, status: reservation.postResponseUpperBound ? 'already_reconciled' : 'retained',
-                                    state: reservation.state, heldMicros: reservation.heldMicros });
-                                continue;
-                            }
-                            const usageRevision = Math.max(0, ...before.charges.filter(charge => charge.attemptId === attemptId).map(charge => charge.usageRevision)) + 1;
-                            const settlement = settlementForResponse({ attempt: stored.attempt, response: stored.response,
-                                currency: before.budget.currency, usageRevision });
-                            if (!settlement.postResponseUpperBound) {
-                                items.push({ attemptId, status: 'retained', state: reservation.state, heldMicros: reservation.heldMicros });
-                                continue;
-                            }
                             const snapshot = stored.attempt.snapshot;
+                            if (stored.attempt.attemptId !== attemptId || reservation.snapshotHash !== snapshot.snapshotHash
+                                || reservation.rootBudgetId !== stored.attempt.rootBudgetId || reservation.actionId !== snapshot.actionId
+                                || reservation.quotaScopeId !== snapshot.profile.quotaScopeId) {
+                                throw new AgentFault('E_RESPONSE_IDENTITY', '保留的响应和原费用预留不属于同一尝试');
+                            }
+                            const retained = (status: 'retained' | 'already_reconciled' = 'retained') => {
+                                items.push({ attemptId, status, state: reservation.state, heldMicros: reservation.heldMicros });
+                            };
+                            if (reservation.state === 'settled') { retained('already_reconciled'); continue; }
+                            if (!['dispatched', 'unknown', 'unsettled'].includes(reservation.state)) { retained(); continue; }
+                            let response = stored.state === 'committed' ? stored.response : undefined;
+                            if (!response && (stored.state === 'dispatching' || stored.state === 'unknown') && stored.rawResponseArtifact) {
+                                const original = stored.rawResponseArtifact;
+                                if (original.artifactId !== providerRawArtifactId(attemptId)) {
+                                    throw new AgentFault('E_RESPONSE_IDENTITY', '原始响应引用不属于此费用尝试');
+                                }
+                                const raw = await options.store.readContent(snapshot.conversationId, original.artifactId);
+                                if (raw !== undefined) {
+                                    const identity = providerJsonIdentity(raw);
+                                    if (identity.hash !== original.sha256 || identity.bytes !== original.totalBytes) {
+                                        throw new AgentFault('STORAGE_SEGMENT_CORRUPT', '原始响应字节与保留的凭证不一致');
+                                    }
+                                    response = (await normalizeRetainedProviderResponse(stored.attempt,
+                                        raw as unknown as import('./providers/types.js').RawProviderResponse)) ?? undefined;
+                                }
+                            }
+                            if (!response) { retained(); continue; }
+                            if (reservation.reportedExecutionId && reservation.reportedExecutionId !== response.providerResponseId) {
+                                throw new AgentFault('E_RESPONSE_IDENTITY', '保留的响应编号与已有费用记录不同，原预留仍保留');
+                            }
+                            const usageRevision = nextProviderUsageRevision(before, stored.attempt, response.providerResponseId);
+                            const settlement = preserveKnownProviderCharges(settlementForResponse({ attempt: stored.attempt, response,
+                                currency: before.budget.currency, usageRevision }), before, stored.attempt);
+                            if (!settlement.complete && (reservation.postResponseUpperBound || !settlement.postResponseUpperBound)) {
+                                retained(reservation.postResponseUpperBound ? 'already_reconciled' : 'retained');
+                                continue;
+                            }
                             const price = snapshot.pricingSnapshot ?? snapshot.price;
-                            await accountingPort.execute({ type: 'settle', ...settlement,
+                            const result = await accountingPort.execute({ type: 'settle', ...settlement, expectedReservationVersion: reservation.version,
                                 charges: settlement.charges.map(charge => ({ ...charge, usage: { settlement: charge.usage,
                                     priceSourceRef: price?.sourceRef ?? null, frozenAt: snapshot.frozenAt, snapshotHash: snapshot.snapshotHash,
                                     basis: charge.kind === 'calculated' ? 'frozen_price_reported_usage' : 'provider_reported_cost' } })) });
                             const after = await accountingPort.read(stored.attempt.rootBudgetId);
                             const actual = after.reservations.find(item => item.attemptId === attemptId)!;
-                            items.push({ attemptId, status: 'reconciled', state: actual.state, beforeHeldMicros: reservation.heldMicros,
+                            items.push({ attemptId, status: result.replayed ? 'already_reconciled' : 'reconciled',
+                                state: actual.state, beforeHeldMicros: reservation.heldMicros,
                                 heldMicros: actual.heldMicros, usageRevision, actualAmountKnown: actual.state === 'settled' });
                         } catch (error) { items.push({ attemptId, status: 'failed', error: failure(error).error as unknown as JsonValue }); }
                     }

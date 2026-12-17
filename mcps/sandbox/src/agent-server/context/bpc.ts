@@ -6,15 +6,16 @@ import type { CompactionCandidate, CompactionPort, CompactionReason, CompactionV
     ExecutionLease, FrozenCompressionConfig, MaintenanceCallbacks, Publication, SchedulerCheckpoint, TokenCounter, CompressionModelPort, SummaryView } from './contracts.js';
 import { backgroundInputTokens, backgroundTriggerTokens, checkContextGate, minimumLocalWindowTokens, totalContextTokens } from './budget.js';
 import { freezeValue, hashContext } from './config.js';
-import { checkAbort, contextFailure, ContextFault } from './errors.js';
-import { factsOnlyCompressionResult, generateCompaction, prepareCompaction, previewCompaction, fitCompactionSummary, validateCompressionResult, verifyManifestSources } from './compaction.js';
+import { checkAbort, contextFailure, ContextFault, ContextHistoryBuildLimit } from './errors.js';
+import { factsOnlyCompressionResult, generateCompaction, prepareCompaction, previewCompaction, fitCompactionSummary,
+    planSettledTruncationRecovery, validateCompressionResult, verifyManifestSources } from './compaction.js';
 import type { CompactionPreview } from './compaction.js';
 import { createSourceManifest, readSelectedHistory } from './rounds.js';
 import { sealPublishedSummaryView, validatePublication } from './view.js';
 import { applyPublishedHistoryFeedback } from './feedback.js';
 import { captureCompletedFragments } from './completed-fragments.js';
-import { CompactionGeneration, revokeDrainedCompaction, sameExecution, waitForCompactionWork } from './compaction-drain.js';
-import { recheckPublishedLimit } from './published-limit.js';
+import { awaitingTruncationSettlement, CompactionGeneration, revokeDrainedCompaction, sameExecution, waitForCompactionWork } from './compaction-drain.js';
+import { recheckPublishedLimit, sameCapture } from './published-limit.js';
 import { CompactionTimings } from './compaction-timing.js';
 
 interface ActiveCompaction {
@@ -62,6 +63,12 @@ export interface CompactionProgress {
 
 const emptyCheckpoint = (): SchedulerCheckpoint => ({ state: 'idle', cooldownUntil: null, lastPublishStep: null,
     immediateRetriggers: 0, lastFailure: null, lastPublishRevision: null, lastRetriggeredRevision: null });
+
+function pausedCompactionFault(failure: SchedulerCheckpoint['lastFailure']): AgentFault {
+    if (failure?.mayHaveStarted === false) return failure.code.startsWith('CONTEXT_') || failure.code === 'BUDGET_REQUIRED'
+        ? new ContextFault(failure.code, failure.message, failure.details) : new AgentFault(failure.code, failure.message, failure.details);
+    return new ContextFault('ATTEMPT_UNKNOWN', '整理的原请求或发布结果尚未确认，请先核对原记录再继续', { failure }, true);
+}
 
 export class ContextCompactor {
     private readonly active = new Map<string, ActiveCompaction>();
@@ -211,7 +218,7 @@ export class ContextCompactor {
         try {
             const checkpoint = await this.checkpoint(input.conversationId);
             checkAbort(abort.signal);
-            if (checkpoint.state === 'hardPaused') throw new ContextFault('ATTEMPT_UNKNOWN', '压缩状态需要可信恢复后才能新增请求', { failure: checkpoint.lastFailure });
+            if (checkpoint.state === 'hardPaused') throw pausedCompactionFault(checkpoint.lastFailure);
             if (input.reason === 'background' && checkpoint.state !== 'idle') throw new ContextFault('COMPACTION_PAUSED', '后台压缩处于冷却或熔断状态');
             await this.options.port.ensureCommunicationWindow?.({ conversationId: input.conversationId, policy: input.config.policy, signal: abort.signal });
             checkAbort(abort.signal);
@@ -583,31 +590,62 @@ export class ContextCompactor {
         }
         if (checkpoint.state === 'hardPaused') {
             const failure = checkpoint.lastFailure;
-            if (failure?.code === 'CONTEXT_SUMMARY_BUDGET' && !failure.mayHaveStarted) {
+            if (failure?.mayHaveStarted !== false) throw pausedCompactionFault(failure);
+            const pause = pausedCompactionFault(failure);
+            if (failure.code === 'CONTEXT_SUMMARY_BUDGET' && failure.details?.estimate) {
                 const result = await recheckPublishedLimit(input, this.options.port, checkpoint, () =>
                     this.checkpoints.get(input.conversationId) === checkpoint && checkpoint.lastFailure === failure
-                    && !this.hasLocalCompaction(input.conversationId));
+                    && !this.hasLocalCompaction(input.conversationId)).catch(error => {
+                    if (error instanceof ContextHistoryBuildLimit) throw pause;
+                    throw error;
+                });
                 if (result) {
                     this.checkpoints.set(input.conversationId, result.checkpoint);
                     return { estimate: result.estimate, inputTokens: result.inputTokens, backgroundCandidateId: null };
                 }
-                throw new ContextFault('SUMMARY_BUDGET', failure.message, failure.details);
+                throw pause;
             }
             if (failure?.details?.budgetReservationRejected === true && !failure.mayHaveStarted
                 && ['E_BUDGET_EXCEEDED', 'E_GLOBAL_BUDGET_EXCEEDED'].includes(failure.code)) {
-                throw new AgentFault(failure.code, failure.message, failure.details);
+                throw pause;
             }
-            throw new ContextFault('ATTEMPT_UNKNOWN', '压缩结果或占用需要显式恢复', { failure });
+            const before = await this.options.port.inspect(input.conversationId);
+            const candidate = before.candidateId ? await this.options.port.getCandidate(input.conversationId, before.candidateId) : null;
+            if (candidate?.pendingRequest || candidate?.state === 'unknown' || candidate?.state === 'publishing') {
+                throw new ContextFault('ATTEMPT_UNKNOWN', '整理仍有未确认的请求或发布，需先核对原记录',
+                    { candidateId: before.candidateId, attemptId: candidate.pendingRequest?.attemptId }, true);
+            }
+            if (!before.execution || !sameExecution(before.execution, input.execution)
+                || before.candidateId && (!candidate || !['failed', 'cancelled', 'discarded', 'published'].includes(candidate.state))
+                || this.hasLocalCompaction(input.conversationId, { runningOnly: true })) throw pause;
+            const estimate = await input.estimate().catch(error => {
+                if (error instanceof ContextHistoryBuildLimit) throw pause;
+                throw error;
+            });
+            const gate = checkContextGate(estimate, input.limits);
+            if (!gate.allowed) throw pause;
+            const after = await this.options.port.inspect(input.conversationId);
+            if (!sameCapture(before, after) || this.checkpoints.get(input.conversationId) !== checkpoint
+                || checkpoint.lastFailure !== failure || this.hasLocalCompaction(input.conversationId, { runningOnly: true })) {
+                throw new ContextFault('HISTORY_STALE', '重估缩小后的输入时，历史或整理状态已变化，请按当前内容重估');
+            }
+            return { estimate, inputTokens: gate.inputTokens, backgroundCandidateId: null };
         }
         const previous = this.active.get(input.conversationId)?.candidate;
         if (previous && previous.snapshot.effectiveModelFingerprint !== input.config.modelFingerprint) {
             await this.invalidate(input.conversationId, 'model_changed');
         }
         await this.publish(input.conversationId, input.stepSeq, undefined, input.estimateCompaction);
-        let estimate = await input.estimate();
-        let gate = checkContextGate(estimate, input.limits);
-        let active = this.active.get(input.conversationId);
-        if (!gate.allowed) {
+        const measure = async () => {
+            const estimate = await input.estimate();
+            return { estimate, gate: checkContextGate(estimate, input.limits) };
+        };
+        let measured = await measure().catch(error => {
+            if (error instanceof ContextHistoryBuildLimit) return { buildLimit: error };
+            throw error;
+        });
+        if ('buildLimit' in measured || !measured.gate.allowed) {
+            const active = this.active.get(input.conversationId);
             if (active) {
                 if (this.options.port.revokeCandidatePublication && active.candidate.state !== 'publishing') {
                     await this.invalidate(input.conversationId, 'hard_takeover');
@@ -617,8 +655,17 @@ export class ContextCompactor {
                 }
             }
             const capture = await this.options.port.inspect(input.conversationId);
+            if ('buildLimit' in measured) {
+                const { history } = measured.buildLimit;
+                if (history.historyEpoch !== capture.historyEpoch || history.appendSeq !== capture.appendSeq
+                    || history.viewRevision !== capture.viewRevision) throw new ContextFault('HISTORY_STALE', '整理前历史已更新，需要按当前历史重新构建');
+            }
             const preview = previewCompaction(await captureCompletedFragments(this.options.port, capture, input.config.policy), input.config);
             if (!preview.roundIds.length) {
+                if ('buildLimit' in measured) throw new ContextFault('INPUT_BUDGET',
+                    `${measured.buildLimit.message}，且没有可整理的旧轮。请拆分或缩短当前输入，原文和已完成的工具结果仍保留。`,
+                    { ...measured.buildLimit.details, activeRoundId: capture.activeRoundId, retainedRoundIds: preview.retainedRoundIds });
+                const { estimate, gate } = measured;
                 const minimum = minimumLocalWindowTokens(gate.inputTokens, input.limits, input.config.policy);
                 const hint = minimum === null
                     ? '请分批发送剩余内容，或选择可用窗口更大的模型。'
@@ -636,8 +683,8 @@ export class ContextCompactor {
                 limits: input.limits, estimateCompaction: input.estimateCompaction });
             await handle.completion;
             await this.publish(input.conversationId, input.stepSeq, undefined, input.estimateCompaction);
-            estimate = await input.estimate();
-            gate = checkContextGate(estimate, input.limits);
+            measured = await measure();
+            const { estimate, gate } = measured;
             if (!gate.allowed) {
                 checkpoint = await this.checkpoint(input.conversationId);
                 checkpoint.state = 'hardPaused';
@@ -647,6 +694,7 @@ export class ContextCompactor {
                 throw new ContextFault('SUMMARY_BUDGET', checkpoint.lastFailure.message, checkpoint.lastFailure.details);
             }
         }
+        const { estimate, gate } = measured;
         const background = await this.postStep({ ...input, estimate });
         return { estimate, inputTokens: gate.inputTokens, backgroundCandidateId: background.backgroundCandidateId };
     }
@@ -927,15 +975,17 @@ export class ContextCompactor {
             if (candidate.pendingRequest) {
                 const lookup = await this.options.model.lookup(candidate.pendingRequest);
                 if (lookup.status === 'found') {
-                    if ((lookup.result.attemptId !== candidate.pendingRequest.attemptId && lookup.result.requestAttemptId !== candidate.pendingRequest.attemptId)
+                    if ((lookup.result.requestAttemptId ?? lookup.result.attemptId) !== candidate.pendingRequest.attemptId
                         || lookup.result.inputBodyHash !== candidate.pendingRequest.inputBodyHash
                         || lookup.result.modelFingerprint !== candidate.snapshot.effectiveModelFingerprint) throw new ContextFault('USAGE_MISMATCH', '已撤销候选的查回结果与原请求身份不同', undefined, true);
-                    candidate.publicationRevoked = { ...candidate.publicationRevoked,
-                        resolution: { attemptId: candidate.pendingRequest.attemptId, status: 'found' } };
                     candidate.failedResult = structuredClone(lookup.result);
-                    candidate.pendingRequest = null;
-                    candidate.state = 'discarded';
-                    candidate.error = null;
+                    if (!awaitingTruncationSettlement(lookup.result)) {
+                        candidate.publicationRevoked = { ...candidate.publicationRevoked,
+                            resolution: { attemptId: candidate.pendingRequest.attemptId, status: 'found' } };
+                        candidate.pendingRequest = null;
+                        candidate.state = 'discarded';
+                        candidate.error = null;
+                    }
                 } else if (lookup.status === 'notAccepted') {
                     candidate.publicationRevoked = { ...candidate.publicationRevoked,
                         resolution: { attemptId: candidate.pendingRequest.attemptId, status: 'notAccepted' } };
@@ -1027,11 +1077,22 @@ export class ContextCompactor {
                 }
                 throw failure;
             }
-            validateCompressionResult(candidate.pendingRequest, lookup.result);
-            recoveredAttemptId = candidate.pendingRequest.attemptId;
-            const chunk = candidate.pendingRequest.chunk;
-            if (!candidate.chunks.some(entry => entry.chunkId === chunk.chunkId)) candidate.chunks.push(freezeValue({ ...factsOnlyCompressionResult(lookup.result),
-                chunkId: chunk.chunkId, roundId: chunk.roundId, sourceSpans: chunk.sourceSpans, anchors: chunk.anchors }));
+            const pending = candidate.pendingRequest;
+            const { chunk } = pending;
+            let recoveredTruncation = false;
+            try { validateCompressionResult(pending, lookup.result); }
+            catch (error) {
+                const recovery = planSettledTruncationRecovery(candidate, chunk, lookup.result, error);
+                if (!recovery || this.now() >= Date.parse(pending.execution.deadlineAt)) throw error;
+                candidate.truncationRecoveries = [...(candidate.truncationRecoveries ?? []), recovery];
+                candidate.failedResult = structuredClone(lookup.result);
+                recoveredTruncation = true;
+            }
+            recoveredAttemptId = pending.attemptId;
+            if (!recoveredTruncation && !candidate.chunks.some(entry => entry.chunkId === chunk.chunkId)) {
+                candidate.chunks.push(freezeValue({ ...factsOnlyCompressionResult(lookup.result),
+                    chunkId: chunk.chunkId, roundId: chunk.roundId, sourceSpans: chunk.sourceSpans, anchors: chunk.anchors }));
+            }
             candidate.pendingRequest = null;
         }
         if (['cancelled', 'discarded', 'failed'].includes(candidate.state)) throw new ContextFault('COMPACTION_PAUSED', '终态候选需显式重启后按新代次生成');

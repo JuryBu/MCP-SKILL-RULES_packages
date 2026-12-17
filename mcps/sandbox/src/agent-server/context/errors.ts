@@ -1,11 +1,17 @@
 import { AgentFault } from '../protocol.js';
-import type { ContextFailure } from './contracts.js';
+import type { ContextFailure, ContextVersionState } from './contracts.js';
 
 export class ContextFault extends AgentFault {
     constructor(code: string, message: string, details?: Record<string, unknown>, mayHaveStarted = false) {
         super(code.startsWith('CONTEXT_') || code === 'BUDGET_REQUIRED' ? code : `CONTEXT_${code}`,
             message, details, mayHaveStarted, false);
         this.name = 'ContextFault';
+    }
+}
+
+export class ContextHistoryBuildLimit extends ContextFault {
+    constructor(readonly history: ContextVersionState, message: string, details?: Record<string, unknown>) {
+        super('INPUT_BUDGET', message, details);
     }
 }
 

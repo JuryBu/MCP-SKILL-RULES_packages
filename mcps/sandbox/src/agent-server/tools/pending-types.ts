@@ -26,6 +26,7 @@ export interface FrozenToolInvocation {
     roots: string[];
     protectedPaths: string[];
     approvalRequiredTools: string[];
+    toolSchemaHash?: string;
     policyRevision: number;
     retention: RetainPolicy;
 }

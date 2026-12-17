@@ -8,6 +8,7 @@ import type { SharedToolSpec } from '../tools/adapters/types.js';
 import { assertOwnedWebArguments, assertNativeWebTableArguments, verifiedPersistentWebToolSpecs } from '../tools/adapters/web.js';
 import { classifyMcpToolFailure } from '../tools/catalog.js';
 import { validateToolArguments } from '../tools/schema-cache.js';
+import { ResourceCreateNotDispatched } from './registry.js';
 import type { OwnedResource, ResourceAdapter, ResourceReceipt, ResourceRegistry, ResourceStorePort } from './registry.js';
 import { NativeWebSessionPort, inspectNativeWebSessionContract, type NativeWebReference } from './web-native-sessions.js';
 
@@ -206,10 +207,14 @@ export class NativeWebResourceAdapter implements ResourceAdapter {
     }
 
     private async invoke(name: string, args: Record<string, unknown>, signal = new AbortController().signal): Promise<unknown> {
+        this.validateInvocation(name, args);
+        return this.options.client.invoke(name, args, signal);
+    }
+
+    private validateInvocation(name: string, args: Record<string, unknown>): void {
         const schema = this.schemas.get(name);
         if (!schema) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '原生网页缺少已核验schema', { name });
         validateToolArguments(args, schema);
-        return this.options.client.invoke(name, args, signal);
     }
 
     private clearExpiry(resourceId: string): void {
@@ -258,6 +263,7 @@ export class NativeWebResourceAdapter implements ResourceAdapter {
         const matches = entries.filter(entry => entry?.ownerId === ownerId && entry?.requestId === resource.requestId) as NativeReceipt[];
         if (!matches.length) return null;
         const receipt = matches[0];
+        const borrowedExternalId = resource.receipt?.evidence.borrowedExternalId;
         if (resource.retention.mode === 'temporary' && receipt.ephemeralContent !== true && (receipt.started || !receipt.released)) {
             throw new AgentFault('RESOURCE_UNRESOLVED', '临时原请求尚未确认无正文落盘分支', { requestId: resource.requestId, field: 'ephemeralContent' }, true);
         }
@@ -267,7 +273,10 @@ export class NativeWebResourceAdapter implements ResourceAdapter {
             || !Number.isFinite(Date.parse(receipt.leaseUntil)) || !Number.isFinite(Date.parse(receipt.hardLeaseUntil))
             || Date.parse(receipt.leaseUntil) > Date.parse(receipt.hardLeaseUntil) || (!receipt.released || receipt.started) && Date.parse(receipt.hardLeaseUntil) > hard
             || receipt.released !== (receipt.state === 'released') || receipt.terminalConfirmed !== receipt.released
-            || receipt.state === 'active' && !receipt.sessionId) throw new AgentFault('RESOURCE_UNRESOLVED', '原生网页回执字段、身份或期限尚不完整', { requestId: resource.requestId }, true);
+            || receipt.state === 'active' && !receipt.sessionId
+            || typeof borrowedExternalId === 'string' && receipt.sessionId && receipt.sessionId !== borrowedExternalId) {
+            throw new AgentFault('RESOURCE_UNRESOLVED', '原生网页回执字段、身份或期限尚不完整', { requestId: resource.requestId }, true);
+        }
         if (receipt.artifacts !== undefined && !Array.isArray(receipt.artifacts)) throw new AgentFault('RESOURCE_UNRESOLVED', '原生表格artifacts须为结构化原件数组', { field: 'artifacts' }, true);
         const outputRefs = receipt.artifacts?.map(artifact => {
             if (artifact.ownerId !== ownerId || artifact.requestId !== resource.requestId
@@ -286,9 +295,10 @@ export class NativeWebResourceAdapter implements ResourceAdapter {
                 callerSource: 'core_bound_caller', remoteAuthentication: 'not_provided' } };
     }
 
-    async create(resource: OwnedResource, parameters: Record<string, unknown>, signal: AbortSignal): Promise<ResourceReceipt> {
+    private async prepareCreate(resource: OwnedResource, parameters: Record<string, unknown>, signal: AbortSignal) {
         await this.owned(resource);
-        if (!this.options.outputBudget) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '网页原输出尚未接入Core根临时内存预算', { field: 'outputBudget' });
+        const outputBudget = this.options.outputBudget;
+        if (!outputBudget) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '网页原输出尚未接入Core根临时内存预算', { field: 'outputBudget' });
         const call = parameters as NativeWebCall;
         const temporary = resource.retention.mode === 'temporary';
         if (temporary && !this.supports.ephemeralContent) throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '临时网页原生schema尚未核全', { missing: this.contract.missingEphemeral });
@@ -301,18 +311,29 @@ export class NativeWebResourceAdapter implements ResourceAdapter {
             throw new AgentFault('TOOL_CAPABILITY_UNVERIFIED', '实际资源租期须在Core批准的有限hard预算内', { field: 'hardLeaseUntil' });
         }
         const ownerId = call.reference.kind === 'borrowed' ? call.reference.backendOwnerId! : this.owner(resource);
-        resource.receipt = { started: null, terminalConfirmed: false, released: false, evidence: { toolName: call.toolName,
-            requestId: resource.requestId, backendOwnerId: ownerId, hardLeaseUntil: call.hardLeaseUntil,
-            referenceKind: call.reference.kind, callerSource: 'core_bound_caller', remoteAuthentication: 'not_provided', contractHash: this.contract.contractHash } };
-        await this.options.resourceStore.put(resource);
-        if (this.normalSessions) this.armExpiry(resource);
         const args = { ...call.args, ownerId,
             ...(!this.normalSessions ? { requestId: resource.requestId, leaseUntil: resource.leaseUntil, hardLeaseUntil: call.hardLeaseUntil } : {}),
             ...(temporary ? { ephemeralContent: true, saveMode: 'inline', ...(call.toolName !== 'web_download' ? { humanAssistance: 'never' } : {}) }
                 : call.toolName !== 'web_download' ? { saveMode: call.toolName === 'web_extract_tables' ? 'file' : 'inline', humanAssistance: 'never' } : {}),
             ...(call.toolName === 'web_pipeline' ? { keepSession: true } : {}),
             ...(call.reference.kind === 'borrowed' ? { sessionId: call.reference.externalId } : {}) };
-        const output = await this.invoke(call.toolName, args, signal);
+        this.validateInvocation(call.toolName, args);
+        resource.receipt = { started: null, terminalConfirmed: false, released: false, evidence: { toolName: call.toolName,
+            requestId: resource.requestId, backendOwnerId: ownerId, hardLeaseUntil: call.hardLeaseUntil,
+            ...(call.reference.kind === 'borrowed' ? { borrowedExternalId: call.reference.externalId } : {}),
+            referenceKind: call.reference.kind, callerSource: 'core_bound_caller', remoteAuthentication: 'not_provided', contractHash: this.contract.contractHash } };
+        await this.options.resourceStore.put(resource);
+        if (signal.aborted) throw new AgentFault('TOOL_CANCELLED', '网页请求发出前已取消');
+        return { call, ownerId, args, outputBudget };
+    }
+
+    async create(resource: OwnedResource, parameters: Record<string, unknown>, signal: AbortSignal): Promise<ResourceReceipt> {
+        const { call, ownerId, args, outputBudget } = await this.prepareCreate(resource, parameters, signal).catch(error => {
+            throw new ResourceCreateNotDispatched(error);
+        });
+        if (signal.aborted) throw new ResourceCreateNotDispatched(new AgentFault('TOOL_CANCELLED', '网页请求发出前已取消'));
+        if (this.normalSessions) this.armExpiry(resource);
+        const output = await this.options.client.invoke(call.toolName, args, signal);
         const classifiedFailure = classifyMcpToolFailure(output, {
             serviceId: 'web-fetcher',
             toolName: call.toolName,
@@ -359,7 +380,7 @@ export class NativeWebResourceAdapter implements ResourceAdapter {
         receipt.evidence.referenceKind = call.reference.kind;
         receipt.evidence.toolName = call.toolName;
         const bytes = measureCanonicalJsonBytes(output);
-        this.options.outputBudget.reserve(resource.conversationId, bytes);
+        outputBudget.reserve(resource.conversationId, bytes);
         this.discardOutput(resource.requestId);
         this.outputs.set(resource.requestId, { output, resourceId: resource.resourceId, principalId: resource.principalId,
             conversationId: resource.conversationId, bytes });

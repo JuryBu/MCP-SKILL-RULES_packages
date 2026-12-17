@@ -51,34 +51,62 @@ export class ModelToolDiscovery {
                 return { ...entry, publication: { allowed: reason === null, reason } };
             }) };
         }
-        const names = name === 'tool_describe' ? [String(args.name)] : args.names as string[];
-        const selected = [...new Map(names.map(selectedName => {
-            const entry = entries.find(candidate => candidate.toolId === selectedName || candidate.name === selectedName)
-                ?? (selectedName === sandboxStatusShortName ? entries.find(candidate => candidate.toolId === sandboxStatusToolId) : undefined);
-            if (!entry) throw new AgentFault('TOOL_NOT_ALLOWED', '该工具未在当前可信任务的目录中启用', { name: selectedName });
-            return [entry.toolId, entry] as const;
-        })).values()];
+        const find = (selectedName: string) => entries.find(candidate => candidate.toolId === selectedName || candidate.name === selectedName)
+            ?? (selectedName === sandboxStatusShortName ? entries.find(candidate => candidate.toolId === sandboxStatusToolId) : undefined);
         if (name === 'tool_describe') {
-            const description = await this.catalog.describe({ name: selected[0].toolId }, context.signal);
+            const selectedName = String(args.name);
+            const entry = find(selectedName);
+            if (!entry) throw new AgentFault('TOOL_NOT_ALLOWED', '该工具未在当前可信任务的目录中启用', { name: selectedName });
+            const description = await this.catalog.describe({ name: entry.toolId }, context.signal);
             await context.assertCurrent?.();
             if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '工具说明读取已取消');
-            return { ...description, publication: { allowed: this.publicationReason(selected[0], context) === null,
-                reason: this.publicationReason(selected[0], context) } };
+            const reason = this.publicationReason(entry, context);
+            return { ...description, publication: { allowed: reason === null, reason } };
         }
-        const eligible = selected.filter(entry => this.publicationReason(entry, context) === null);
-        const localNames = eligible.filter(entry => entry.serviceId === 'local').map(entry => entry.toolId);
-        const prepared = await this.catalog.prepareForModel({ names: localNames }, context.signal);
-        const sharedNames = eligible.filter(entry => entry.serviceId !== 'local').map(entry => entry.toolId);
-        const shared = sharedNames.length ? await this.router.shared!.load(sharedNames, context) : [];
-        await context.assertCurrent?.();
-        if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '工具加载已取消');
-        const hashes = new Map(Object.entries(prepared.schemaHashes));
-        for (const entry of shared) hashes.set(entry.function.name, entry.schemaHash);
-        const loaded = eligible.filter(entry => hashes.has(entry.name)).map(entry => ({ name: entry.name, schemaHash: hashes.get(entry.name)! }));
+        const selected = new Map<string, ToolCatalogEntry | undefined>();
+        for (const selectedName of args.names as string[]) {
+            const entry = find(selectedName);
+            if (!selected.has(entry?.toolId ?? selectedName)) selected.set(entry?.toolId ?? selectedName, entry);
+        }
+        const mixed = selected.size > 1;
+        const hashes = new Map<string, string>();
+        const unavailable = new Map<string, string>();
+        const sharedNames: string[] = [];
+        for (const [toolId, entry] of selected) {
+            await context.assertCurrent?.();
+            if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '工具加载已取消');
+            if (!entry) {
+                const reason = '该工具未在当前可信任务的目录中启用';
+                if (!mixed) throw new AgentFault('TOOL_NOT_ALLOWED', reason, { name: toolId });
+                unavailable.set(toolId, reason);
+                continue;
+            }
+            try {
+                const refusal = this.publicationReason(entry, context);
+                if (refusal) { unavailable.set(toolId, refusal); continue; }
+                if (entry.serviceId !== 'local') { sharedNames.push(toolId); continue; }
+                const description = await this.catalog.describe({ name: toolId }, context.signal);
+                if (description.availability === 'available') hashes.set(entry.name, description.schemaHash);
+                else unavailable.set(toolId, description.reason ?? '该工具当前不可用');
+            } catch (error) {
+                if (!mixed || context.signal.aborted || error instanceof AgentFault && ['TOOL_CANCELLED', 'POLICY_CHANGED'].includes(error.code)) throw error;
+                unavailable.set(toolId, error instanceof AgentFault ? error.message : '暂时取不到该工具的参数定义');
+            }
+        }
+        if (sharedNames.length && mixed) {
+            const shared = await this.router.shared!.loadAvailable(sharedNames, context);
+            for (const entry of shared.loaded) hashes.set(entry.function.name, entry.schemaHash);
+            for (const [toolId, reason] of shared.unavailable) unavailable.set(toolId, reason);
+        } else if (sharedNames.length) {
+            for (const entry of await this.router.shared!.load(sharedNames, context)) hashes.set(entry.function.name, entry.schemaHash);
+        } else {
+            await context.assertCurrent?.();
+            if (context.signal.aborted) throw new AgentFault('TOOL_CANCELLED', '工具加载已取消');
+        }
+        const loaded = [...selected.values()].flatMap(entry => entry && hashes.has(entry.name)
+            ? [{ name: entry.name, schemaHash: hashes.get(entry.name)! }] : []);
         return { loaded,
-            unavailable: selected.filter(entry => !hashes.has(entry.name))
-                .map(entry => ({ toolId: entry.toolId, reason: this.publicationReason(entry, context)
-                    ?? this.router.list().find(candidate => candidate.toolId === entry.toolId)?.reason ?? entry.reason })),
+            unavailable: [...selected.keys()].flatMap(toolId => unavailable.has(toolId) ? [{ toolId, reason: unavailable.get(toolId)! }] : []),
             effectiveFrom: loaded.length ? 'next_model_request' : null };
     }
 }

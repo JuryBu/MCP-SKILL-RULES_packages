@@ -6,6 +6,7 @@ import type { ChildSelection, InternalDelegationPort } from '../delegation/contr
 import { readModelRuleDocument } from '../delegation/rules.js';
 import type { ModelRuleDocument } from '../delegation/rules.js';
 import type { FrozenDelegationRules } from '../delegation/rule-snapshot.js';
+import type { ChildToolSelectionPolicy } from '../delegation/tool-policy.js';
 import type { BoundToolContext, ModelFunctionSchema, ToolExecutionResult } from './types.js';
 
 const spawnSchema = z.object({ taskKind: z.string().min(1).max(128), task: z.string().min(1).max(65536),
@@ -48,7 +49,7 @@ export class DelegationTools {
 
     handles(name: string): boolean { return DELEGATION_FUNCTION_SCHEMAS.some(schema => schema.name === name || `local.${schema.name}` === name); }
 
-    async execute(name: string, args: unknown, context: BoundToolContext): Promise<ToolExecutionResult> {
+    async execute(name: string, args: unknown, context: BoundToolContext, toolSelection?: ChildToolSelectionPolicy): Promise<ToolExecutionResult> {
         try {
             if (name.startsWith('local.')) name = name.slice('local.'.length);
             if (name === 'child_wait') {
@@ -90,7 +91,7 @@ export class DelegationTools {
                 || plan.profileId === parentPin.profileId && plan.profileRevision !== parentPin.profileRevision)) {
                 throw new AgentFault('MODEL_STALE', '父任务开始后 API 配置已变化，请在原任务核对配置后再派发');
             }
-            return { ok: true, data: await this.options.runtime.start(plan, input.limits, { ...selection, contextTokens }, context) };
+            return { ok: true, data: await this.options.runtime.start(plan, input.limits, { ...selection, contextTokens }, context, toolSelection) };
         } catch (error) {
             const result = failure(error);
             return { ...result, error: { ...(result.error ?? { code: 'INTERNAL_ERROR', message: '内部派发工具执行失败', retryable: false, mayHaveStarted: true }),

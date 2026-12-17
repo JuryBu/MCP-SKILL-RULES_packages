@@ -123,8 +123,16 @@ export class InternalChildren implements InternalDelegationPort {
         });
     }
 
-    async start(plan: PreparedChild, limits: ChildLimits, selection: ChildSelection, context: BoundToolContext): Promise<ChildReceipt> {
+    async start(plan: PreparedChild, limits: ChildLimits, selection: ChildSelection, context: BoundToolContext,
+        chooseTools?: ChildToolSelectionPolicy): Promise<ChildReceipt> {
         await this.hooks.ready();
+        const selectionInput = (parent: Awaited<ReturnType<InternalChildren['parent']>>) => ({
+            parentTools: Array.isArray(parent.options.tools) ? parent.options.tools : undefined,
+            ...(context.approvalRequiredTools?.length ? { parentApprovalRequiredTools: [...context.approvalRequiredTools] } : {}),
+            childRetentionMode: parent.conversation.value.retention.mode,
+        });
+        const selectedInput = selectionInput(await this.parent(context, true));
+        const toolSelection = await (chooseTools ? chooseTools({ ...selectedInput, signal: context.signal }) : this.toolSelectionPolicy(selectedInput));
         return this.hooks.serial(async () => {
             const parent = await this.parent(context, true);
             if (!this.hooks.executorAvailable()) throw new AgentFault('EXECUTOR_UNAVAILABLE', '当前核心尚未接入执行器');
@@ -158,6 +166,9 @@ export class InternalChildren implements InternalDelegationPort {
                 if (existing.requestHash !== requestHash) throw new AgentFault('COMMAND_CONFLICT', '原子任务调用已固定其它参数');
                 return this.receipt(existing, parent.run.value);
             }
+            if (canonicalJson(selectionInput(parent)) !== canonicalJson(selectedInput)) {
+                throw new AgentFault('POLICY_CHANGED', '核对工具时父任务选择或保存方式已变化，请按当前授权重新确认');
+            }
             const ledger = await this.hooks.readBudget(parent.run.value.rootRunId);
             const root = ledger.budget;
             const fixedPlan = bindChildBudget(ledger, plan, parent.options.profileId, limits.maxCostMicros);
@@ -174,10 +185,6 @@ export class InternalChildren implements InternalDelegationPort {
             if (Date.parse(deadlineAt) <= this.hooks.now()) throw new AgentFault('CHILD_BUDGET_EXCEEDED', '原父任务期限已经到达');
             const conversationId = randomUUID();
             const time = new Date(this.hooks.now()).toISOString();
-            const toolSelection = this.toolSelectionPolicy({
-                parentTools: Array.isArray(parent.options.tools) ? parent.options.tools : undefined,
-                childRetentionMode: parent.conversation.value.retention.mode,
-            });
             const allowedTools = [...toolSelection.tools];
             const childOptions = { profileId: plan.profileId, modelId: plan.modelId, parameters: { reasoningEffort: plan.reasoningEffort },
                 writeRoots: roots, tools: allowedTools, allowSubagents: false, allowInternalAgents: false, delegationDepth: 1,

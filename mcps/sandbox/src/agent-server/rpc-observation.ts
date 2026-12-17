@@ -28,8 +28,8 @@ function object(value: unknown): Record<string, unknown> {
 
 function clampTailPreview(text: string, maxChars: number): { text: string; truncated: boolean } {
     if (text.length <= maxChars) return { text, truncated: false };
-    if (maxChars <= 1) return { text: text.slice(-1), truncated: true };
-    return { text: `…${text.slice(-(maxChars - 1))}`, truncated: true };
+    const tail = text.slice(-Math.max(1, maxChars - 1)).replace(/^[\uDC00-\uDFFF]/u, '');
+    return { text: maxChars <= 1 ? tail : `…${tail}`, truncated: true };
 }
 
 function progressMergeKey(event: AgentEvent): string {

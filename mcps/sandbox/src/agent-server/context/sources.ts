@@ -169,6 +169,14 @@ export async function readSourceFrame(port: ContextSourcePort, request: SourceRe
 
 export function utf8Boundary(bytes: Buffer, maximum: number): number {
     let endByte = Math.min(maximum, bytes.length);
+    if (endByte === bytes.length && endByte > 0) {
+        let startByte = endByte - 1;
+        while (startByte > 0 && (bytes[startByte] & 0xc0) === 0x80) startByte--;
+        const leadByte = bytes[startByte];
+        const width = leadByte >= 0xf0 && leadByte <= 0xf4 ? 4 : leadByte >= 0xe0 && leadByte <= 0xef ? 3
+            : leadByte >= 0xc2 && leadByte <= 0xdf ? 2 : 1;
+        if (width > endByte - startByte) return startByte;
+    }
     while (endByte > 0 && endByte < bytes.length && (bytes[endByte] & 0xc0) === 0x80) endByte--;
     return endByte;
 }

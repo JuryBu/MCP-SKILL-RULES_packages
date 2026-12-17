@@ -5,7 +5,8 @@ import { decodeResponse, responseUsage, safeTransportCause } from './http.js';
 import { ProviderStreamAssembly } from './stream-assembly.js';
 import { ProviderFault } from './types.js';
 import { providerRequestHeaders } from './request-identity.js';
-import type { HttpRequest, NormalizedResponse, ProviderAttempt, RawProviderResponse, SendContext } from './types.js';
+import { watchProviderContent } from './provider-idle.js';
+import type { HttpRequest, HttpResponse, NormalizedResponse, ProviderAttempt, RawProviderResponse, SendContext, TransportPhase } from './types.js';
 
 interface ChunkClassification {
     keepAliveOnly: boolean;
@@ -126,11 +127,43 @@ class EventStreamDecoder {
 }
 
 export async function requestProviderResponse(attempt: ProviderAttempt, context: SendContext, request: HttpRequest,
-    normalize: (attemptId: string, raw: RawProviderResponse) => NormalizedResponse, signal?: AbortSignal): Promise<RawProviderResponse> {
+    normalize: (attemptId: string, raw: RawProviderResponse) => NormalizedResponse, signal?: AbortSignal,
+    options?: { semanticIdleTimeoutMs?: number }): Promise<RawProviderResponse> {
     const protocol = attempt.snapshot.profile.protocol;
     request = { ...request, headers: providerRequestHeaders(attempt.snapshot.profile, request.headers,
         { purpose: 'generation', conversationId: attempt.snapshot.conversationId }) };
-    if (!attempt.snapshot.streaming) return decodeResponse(await context.transport.request(request, signal), protocol, request.url);
+    const watchdog = watchProviderContent(request.timeoutMs, signal, options?.semanticIdleTimeoutMs);
+    const send = async (onChunk = request.onChunk): Promise<HttpResponse> => {
+        let transportPhase: TransportPhase = 'fetch_invoked';
+        let httpStatus: number | undefined;
+        try {
+            const response = await context.transport.request({ ...request, onChunk, onPhase: (phase, detail) => {
+                transportPhase = phase;
+                httpStatus = detail.httpStatus ?? httpStatus;
+                request.onPhase?.(phase, detail);
+            } }, watchdog.signal);
+            httpStatus = response.status;
+            transportPhase = 'response_body';
+            watchdog.signal.throwIfAborted();
+            return response;
+        } catch (error) {
+            const code = watchdog.timeoutCode;
+            const fault = error instanceof ProviderFault ? error : undefined;
+            if (!code || fault && !['E_RESULT_UNKNOWN', 'E_CANCELLED'].includes(fault.code)) throw error;
+            const status = fault?.httpStatus ?? httpStatus;
+            const acceptance = fault?.acceptance ?? (status !== undefined && status >= 200 && status < 300 ? 'accepted' : 'unknown');
+            const message = code === 'E_PROVIDER_FIRST_CONTENT_TIMEOUT' ? '等待供应商首个有效输出超时'
+                : '供应商许久未继续输出有效内容';
+            throw new ProviderFault(code, `${message}，保留原尝试、已收到的内容和费用预留`, {
+                acceptance, phase: fault?.phase, httpStatus: status, transportPhase: fault?.transportPhase ?? transportPhase,
+                transportCause: fault?.transportCause ?? safeTransportCause(error), retryable: false,
+                rawResponse: fault?.rawResponse, partialResponse: fault?.partialResponse, usage: fault?.usage,
+            });
+        } finally {
+            watchdog.close();
+        }
+    };
+    if (!attempt.snapshot.streaming) return decodeResponse(await send(), protocol, request.url);
     const state = new ProviderStreamAssembly(protocol);
     let displayThought = '';
     let displayTruncated = false;
@@ -140,6 +173,7 @@ export async function requestProviderResponse(attempt: ProviderAttempt, context:
     let headers: Record<string, string> = {};
     const emit = async (type: string, native: JsonObject | null): Promise<void> => {
         const display = state.accept(type, native);
+        if (display.semantic === true) watchdog.observeContent();
         if (display.thoughtDelta && !displayTruncated && protocol !== 'gemini') {
             const remaining = SUMMARY_LENGTH - displayThought.length;
             if (display.thoughtDelta.length <= remaining) displayThought += display.thoughtDelta;
@@ -157,7 +191,7 @@ export async function requestProviderResponse(attempt: ProviderAttempt, context:
         json: state.data, stream: { protocol, complete, eventCount: state.eventCount,
             ...(displayThought ? { displayThought } : {}) } });
     try {
-        const response = await context.transport.request({ ...request, onChunk: async (chunk, metadata) => {
+        const response = await send(async (chunk, metadata) => {
             status = metadata.status;
             headers = metadata.headers;
             if (status < 200 || status >= 300 || !/text\/event-stream/i.test(headers['content-type'] ?? '')) return;
@@ -169,7 +203,7 @@ export async function requestProviderResponse(attempt: ProviderAttempt, context:
                     ...(commentLines > 0 ? { commentLines } : {}),
                     ...(coalesceWithEvent ? { coalesceWithEvent: true } : {}) });
             });
-        } }, signal);
+        });
         status = response.status;
         headers = response.headers;
         if (status < 200 || status >= 300 || !streamed && !/text\/event-stream/i.test(headers['content-type'] ?? '')) return decodeResponse(response, protocol, request.url);

@@ -22,9 +22,11 @@ sandbox_agent --data-dir <私有目录> conversation create --mode archive --jso
 
 非 TTY 必须明确给出命令。`--json` 返回一个 JSON 对象；`exec --format jsonl` 返回共同事件包和末项 `cli.result`。stdout 用于结果，stderr 用于进度、诊断和人工界面。
 
-`exec` 等待任务终态和资源回收确认后返回，待人工批准或继续时返回退出码 5，收尾超过 30 秒仍待确认时返回 7 并保留原执行身份。人工取消且回收确认返回 130，SIGTERM 前台退出返回 143。
+`exec` 等待任务终态和资源回收确认后返回，待人工批准或继续时返回退出码 5，收尾超过 30 秒仍待确认时返回 7。启动回执已确认但后续查询失败时，结果会保留原会话、执行号、启动回执和最近确认的状态；可用 `runs get` 查回，不需要重新提交。人工取消且回收确认返回 130，SIGTERM 前台退出返回 143。
 
 ## 权限、工具与内部子任务
+
+主调用方用 `options.tools` 选工具。要在执行特定桌面动作前再确认，可额外设置 `options.approvalRequiredTools: ["aero-desk.desktop_act_batch"]`，也可使用完整的模型工具名。单次运行只能追加会话已要求的批准范围，不能用空数组取消它。收到待办后通过 `interactions.list` 核对原动作，用 `interactions.respond` 批准或拒绝，不要再发一次桌面动作。
 
 普通资料按当前系统账号已有权限读取。写入限主调用方批准的根目录和动作声明的路径，文件修改使用版本检查。CLI 新建会话的默认写入根为当前工作目录，可重复提供 `--write-root` 批准多个目录。删除、配置及 Git 历史变更等危险动作交主调用方核对批准，控制文件和凭据由可信核心保护。
 
@@ -44,7 +46,13 @@ sandbox_agent tools show <toolId> --json
 
 ## 未知结果与显式结束本地等待
 
-连接中断、超时或 `outcome_unknown` 出现后，保留原 `dataDir/clientId/clientCommandId`，沿原会话、执行、动作与预算查回。`receipt` 查询原命令（查会话级写命令务必同时提供 `--conversation <id>` / `params.conversationId`；若写命令仍在服务端处理中会返回 `inFlight=true` 供自动短退避复查；若漏传 `conversationId` 且命中同客户端会话级回执/在途命令，会返回 `scopeMismatch=true` 与 `matchedConversationIds`，切勿换号重发），`runs get` 查询原执行，费用预留继续保留，自动重发收费动作停止。
+连接中断、超时或 `outcome_unknown` 出现后，保留原 `dataDir/clientId/clientCommandId`，沿原会话、执行、动作与预算查回。`receipt` 查原命令，`runs get` 查原执行。查会话级写命令须提供原 `--conversation <id>` / `params.conversationId`。`inFlight=true` 表示原命令仍在处理；`scopeMismatch=true` 表示需按返回提示补原会话，别换命令号重发。查到同客户端、同作用域的最终回执后，客户端解除对应的本地待确认记录。
+
+供应商临时繁忙时，CLI 会显示等待时间和重试次数。若纯模型请求已发出但未收到响应头，核心在预算和保护条件允许时才会有限次数重连：旧请求的费用记录保留，新尝试单独预留，可能额外收费，CLI 会明确提示。查询原单与另发模型请求是两件事；前台断开不会重发原写命令，也不会重放工具。
+
+已有可查询的结果号、供应商支持且允许保存时，优先查原单，最多查三次，依次等 2、5、15 秒。生成请求遇到临时限流或过载时，首次和重试合计最多提交三次。等待间隔按指数增加并加入随机抖动，服务端指定的 `Retry-After` 是最短等待时间；超出原期限就停止。明确的额度耗尽、权限拒绝或已开始输出的请求不会被当作普通拥挤重发。
+
+看 `run.progress` 的 `phase: "retry_backoff"`：`operation: "lookup"` 是查原单，`"resubmit"` 是重试模型请求。后者若带 `previousAcceptanceUnknown: true`，请用 `previousAttemptId` 查之前那笔。任务后来成功，旧账仍有可能待确认。
 
 原执行处于 `outcome_unknown`，且本地工作、内部子任务、工具交互及所属资源均确认收尾后，主调用方可显式结束本地等待。以下 PowerShell 操作使用原身份，并为本次确认选择一个新的稳定命令号：
 

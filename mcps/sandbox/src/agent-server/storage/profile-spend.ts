@@ -38,9 +38,49 @@ export function indexTemporaryProfileAttempt(database: SqlDatabase, intent: Temp
             quotaScopeId: intent.quotaScopeId, currency, observedAt: new Date().toISOString() }));
 }
 
-export function readProfileSpend(database: SqlDatabase, files: ObjectFiles, profileId: string, requestedCurrency?: string): ProfileSpendSummary {
+function readIndependentHardHolds(database: SqlDatabase, profileId: string, currency: string) {
+    return database.prepare(`SELECT COUNT(*) AS count,
+        TOTAL(reservations.upper_micros) AS amount
+        FROM reservations JOIN budgets USING(root_budget_id)
+        JOIN server_state owner ON owner.kind = ? AND owner.id = reservations.attempt_id
+        WHERE json_extract(owner.value_json,'$.profileId') = ?
+        AND json_extract(owner.value_json,'$.currency') = ? AND budgets.currency = ?
+        AND reservations.state IN ('reserved','dispatched','unknown')
+        AND reservations.upper_micros BETWEEN 0 AND ?
+        AND json_extract(reservations.record_json,'$.attemptId') = reservations.attempt_id
+        AND json_extract(reservations.record_json,'$.rootBudgetId') = reservations.root_budget_id
+        AND json_extract(reservations.record_json,'$.state') = reservations.state
+        AND reservations.amount_unknown = (reservations.state = 'unknown')
+        AND json_extract(reservations.record_json,'$.amountUnknown') = reservations.amount_unknown
+        AND reservations.quota_scope_id = json_extract(owner.value_json,'$.quotaScopeId')
+        AND (json_extract(reservations.record_json,'$.snapshotHash') = json_extract(owner.value_json,'$.snapshotHash')
+            OR json_extract(reservations.record_json,'$.financialIntentId') = json_extract(owner.value_json,'$.financialIntentId'))
+        AND json_type(reservations.record_json,'$.heldMicros') = 'integer'
+        AND json_extract(reservations.record_json,'$.heldMicros') = reservations.upper_micros
+        AND json_type(reservations.record_json,'$.originalUpperBound.amountMicros') = 'integer'
+        AND json_extract(reservations.record_json,'$.originalUpperBound.amountMicros') = reservations.upper_micros
+        AND json_extract(reservations.record_json,'$.originalUpperBound.currency') = budgets.currency
+        AND json_type(reservations.record_json,'$.originalUpperBound.reliable') = 'true'
+        AND json_extract(reservations.record_json,'$.originalUpperBound.source') IN ('price_table','account_cap')
+        AND json_type(reservations.record_json,'$.originalUpperBound.sourceRef') = 'text'
+        AND length(trim(json_extract(reservations.record_json,'$.originalUpperBound.sourceRef'))) > 0
+        AND json_type(reservations.record_json,'$.postResponseUpperBound') IS NULL
+        AND json_type(reservations.record_json,'$.reportedExecutionId') = 'null'
+        AND json_type(reservations.record_json,'$.chargeKeys') = 'array'
+        AND json_array_length(reservations.record_json,'$.chargeKeys') = 0
+        AND reservations.execution_key = 'attempt:' || reservations.attempt_id
+        AND reservations.execution_key = json_extract(reservations.record_json,'$.executionKey')
+        AND NOT EXISTS (SELECT 1 FROM charges WHERE charges.attempt_id = reservations.attempt_id)
+        AND NOT EXISTS (SELECT 1 FROM charges WHERE charges.quota_scope_id = reservations.quota_scope_id
+            AND charges.execution_key = reservations.execution_key)`)
+        .get(OWNER_KIND, profileId, currency, currency, Number.MAX_SAFE_INTEGER);
+}
+
+export function readProfileSpend(database: SqlDatabase, files: ObjectFiles, profileId: string, requestedCurrency?: string,
+    excludeAttemptId?: string): ProfileSpendSummary {
     if (typeof profileId !== 'string' || !profileId || profileId.length > 512
-        || requestedCurrency !== undefined && !/^[A-Z]{3}$/.test(requestedCurrency)) {
+        || requestedCurrency !== undefined && !/^[A-Z]{3}$/.test(requestedCurrency)
+        || excludeAttemptId !== undefined && (typeof excludeAttemptId !== 'string' || !excludeAttemptId || excludeAttemptId.length > 512)) {
         throw new AgentFault('INVALID_PARAMS', 'Profile费用读取参数无效');
     }
     const legacy = database.prepare(`WITH financial AS (
@@ -79,6 +119,16 @@ export function readProfileSpend(database: SqlDatabase, files: ObjectFiles, prof
             json_extract(value,'$.currency') FROM json_each(?)
     )`;
     const ownershipParams = [OWNER_KIND, JSON.stringify(legacyOwners)];
+    const ownReservation = excludeAttemptId === undefined ? undefined : database.prepare(`${ownership}
+        SELECT reservations.attempt_id, budgets.currency, json_extract(reservations.record_json,'$.heldMicros') AS held_micros,
+            json_extract(reservations.record_json,'$.amountUnknown') AS amount_unknown
+        FROM reservations JOIN ownership USING(attempt_id) JOIN budgets USING(root_budget_id)
+        WHERE reservations.attempt_id = ? AND ownership.profile_id = ? AND reservations.state IN ('reserved','dispatched')
+        AND NOT EXISTS (SELECT 1 FROM charges WHERE charges.attempt_id = reservations.attempt_id)
+        AND NOT EXISTS (SELECT 1 FROM provider_attempt_journal journal WHERE journal.attempt_id = reservations.attempt_id
+            AND (journal.raw_object_hash IS NOT NULL OR journal.failure_object_hash IS NOT NULL))`)
+        .get(...ownershipParams, excludeAttemptId, profileId);
+    const ignoredAttemptId = ownReservation ? excludeAttemptId! : null;
     const amounts = database.prepare(`${ownership} SELECT json_extract(charges.record_json,'$.currency') AS currency,
         TOTAL(charges.amount_micros) AS amount,COUNT(*) AS count FROM charges JOIN ownership USING(attempt_id)
         WHERE ownership.profile_id = ? AND charges.amount_micros IS NOT NULL
@@ -86,12 +136,12 @@ export function readProfileSpend(database: SqlDatabase, files: ObjectFiles, prof
     const unknown = database.prepare(`${ownership} SELECT COUNT(*) AS count FROM charges JOIN ownership USING(attempt_id)
         WHERE ownership.profile_id = ? AND charges.amount_micros IS NULL`).get(...ownershipParams, profileId);
     const pending = database.prepare(`${ownership} SELECT COUNT(*) AS count FROM reservations JOIN ownership USING(attempt_id)
-        WHERE ownership.profile_id = ? AND reservations.state IN ('reserved','dispatched','unknown','unsettled')`)
-        .get(...ownershipParams, profileId);
+        WHERE ownership.profile_id = ? AND reservations.state IN ('reserved','dispatched','unknown','unsettled')
+        AND reservations.attempt_id IS NOT ?`).get(...ownershipParams, profileId, ignoredAttemptId);
     const held = database.prepare(`${ownership} SELECT budgets.currency,TOTAL(json_extract(reservations.record_json,'$.heldMicros')) AS amount
         FROM reservations JOIN ownership USING(attempt_id) JOIN budgets USING(root_budget_id)
         WHERE ownership.profile_id = ? AND reservations.state IN ('reserved','dispatched','unknown','unsettled')
-        GROUP BY budgets.currency LIMIT 513`).all(...ownershipParams, profileId);
+        AND reservations.attempt_id IS NOT ? GROUP BY budgets.currency LIMIT 513`).all(...ownershipParams, profileId, ignoredAttemptId);
     const unattributed = database.prepare(`${ownership}, financial AS (
         SELECT attempt_id FROM charges UNION SELECT attempt_id FROM reservations WHERE state <> 'rejected'
     ) SELECT COUNT(*) AS count FROM financial LEFT JOIN ownership USING(attempt_id) WHERE ownership.profile_id IS NULL`)
@@ -114,8 +164,23 @@ export function readProfileSpend(database: SqlDatabase, files: ObjectFiles, prof
     const unknownCharges = Number(unknown?.count ?? 0);
     const unattributedAttempts = Number(unattributed?.count ?? 0);
     const unresolved = pendingAttempts + unknownCharges + unattributedAttempts > 0;
+    const ownHeld = ownReservation?.held_micros;
+    const dispatchHeldMicros = ownReservation?.currency === currency && ownReservation.amount_unknown === 0
+        && typeof ownHeld === 'number' && Number.isSafeInteger(ownHeld) && ownHeld >= 0 ? ownHeld : null;
+    let dispatchCostCeiling: ProfileSpend['dispatchCostCeiling'];
+    if (!invalidAmounts && !mixedCurrency && pendingAttempts > 0 && unknownCharges === 0 && unattributedAttempts === 0
+        && (excludeAttemptId === undefined || ownReservation && dispatchHeldMicros !== null)) {
+        const hardHolds = readIndependentHardHolds(database, profileId, currency);
+        const ceiling = (costs[0]?.amountMicros ?? 0) + Number(hardHolds?.amount);
+        if (Number(hardHolds?.count) === pendingAttempts + (ownReservation ? 1 : 0)
+            && Number.isSafeInteger(ceiling)) {
+            dispatchCostCeiling = { profileId, currency, amountMicros: ceiling };
+        }
+    }
     return { amountMicros: invalidAmounts || mixedCurrency ? null : costs[0]?.amountMicros ?? (unresolved ? null : 0),
         currency, status: invalidAmounts || mixedCurrency ? 'unknown' : unresolved ? costs.length ? 'partial' : 'unknown' : 'known',
         sourceRef: `sqlite:profile-spend:v1:${encodeURIComponent(profileId)}`, observedAt: new Date().toISOString(),
+        ...(ownReservation ? { dispatchHeldMicros } : {}),
+        ...(dispatchCostCeiling ? { dispatchCostCeiling } : {}),
         costs, heldCosts, pendingAttempts, unknownCharges, unattributedAttempts, legacyObjectsRead, legacyBytesRead };
 }

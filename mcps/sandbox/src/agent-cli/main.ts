@@ -8,10 +8,11 @@ import { defaultDataDir } from '../agent-server/discovery.js';
 import { parseArguments, usage } from './arguments.js';
 import { commandMetadata, executeCommand, parseCommand, renderHelp, type CommandExecution } from './commands.js';
 import { readCommandInput } from './input.js';
-import { cancelExecution, waitForExecution } from './watch.js';
+import { cancelExecution, preserveRunOnFailure, waitForExecution, type RunRecoveryHandle } from './watch.js';
 import { terminalSafeText } from './renderer.js';
 import { formatExecutionText, humanJson } from './presentation.js';
 import { formatCliResultText, formatConflictDiagnosticLines } from './results.js';
+import { modelRetryNotice } from './run-view.js';
 
 export interface CliStreams {
     stdin: Readable & { isTTY?: boolean };
@@ -69,6 +70,15 @@ export async function emitResult(streams: CliStreams, execution: CommandExecutio
         for (const line of formatConflictDiagnosticLines(execution.result.error)) {
             await write(streams.stderr, terminalSafeText(line) + '\n');
         }
+        const data = execution.result.data as Record<string, unknown> | undefined;
+        if (typeof data?.conversationId === 'string' && typeof data.runId === 'string') {
+            const run = data.run as Record<string, unknown> | undefined;
+            const state = typeof run?.state === 'string' ? ` · 上次确认：${run.state}${typeof run.cleanupState === 'string' ? `，资源收尾 ${run.cleanupState}` : ''}` : '';
+            const receipt = typeof data.startReceiptId === 'string' ? ` · 启动回执：${data.startReceiptId}` : '';
+            await write(streams.stderr, terminalSafeText(`原会话：${data.conversationId} · 原执行：${data.runId}${state}${receipt}`) + '\n');
+            if (execution.clientCommandId) await write(streams.stderr, terminalSafeText(`原命令ID：${execution.clientCommandId}`) + '\n');
+            await write(streams.stderr, '可用 runs get 和原会话、执行号查回当前状态，不需要重新提交。\n');
+        }
         if (execution.result.error?.details) await write(streams.stderr, humanJson(execution.result.error.details) + '\n');
     }
     return exitCode;
@@ -111,6 +121,7 @@ export async function main(argv = process.argv.slice(2), streams: CliStreams = {
     let readingStdin = false;
     let latestObservedRunEpoch: number | undefined;
     let frozenCancelEpoch: number | undefined;
+    let startedRun: { command: CommandExecution; handle: RunRecoveryHandle } | undefined;
     const abort = new AbortController();
     const recordVisibleEpoch = (epoch: unknown): void => {
         if (cancelRequested || abort.signal.aborted) return;
@@ -181,17 +192,29 @@ export async function main(argv = process.argv.slice(2), streams: CliStreams = {
             const handle = execution.result.data as Record<string, unknown>;
             const conversationId = typeof handle.conversationId === 'string' ? handle.conversationId : String(parsed.options.conversation ?? '');
             const runId = String(handle.runId);
+            const recovery: RunRecoveryHandle = { conversationId, runId, run: handle,
+                startReceiptId: execution.result.receiptId, lastConfirmedCursor: execution.result.eventCursor };
+            startedRun = { command: execution, handle: recovery };
             recordVisibleEpoch(handle.runEpoch);
             const final = handle.executorAvailable === false ? { ...execution.result, data: { ...handle, waitingForExecutor: true } } : await waitForExecution(client, conversationId, runId, {
                 nonInteractive: true, signal: abort.signal, afterCursor: execution.result.eventCursor,
-                onRunObserved: run => recordVisibleEpoch(run.runEpoch),
-                event: parsed.options.format === 'jsonl' ? event => write(streams.stdout, JSON.stringify(event) + '\n') : undefined,
+                onRunObserved: (run, cursor) => {
+                    recovery.run = run;
+                    recovery.lastConfirmedCursor = cursor ?? recovery.lastConfirmedCursor;
+                    recordVisibleEpoch(run.runEpoch);
+                },
+                event: async event => {
+                    if (parsed.options.format === 'jsonl') await write(streams.stdout, JSON.stringify(event) + '\n');
+                    if (event.runId === runId && event.type === 'run.progress' && event.payload.phase === 'retry_backoff') {
+                        await write(streams.stderr, modelRetryNotice(event.payload) + '\n');
+                    }
+                },
             });
             execution = {
                 ...execution,
-                result: cancelRequested && !forcedFrontendExit
+                result: preserveRunOnFailure(cancelRequested && !forcedFrontendExit
                     ? await cancelExecution(client, conversationId, runId, 30_000, { expectedRunEpoch: frozenCancelEpoch })
-                    : final,
+                    : final, recovery),
             };
         }
         const resolvedExitCode = resolveExecExitCode(execution.result, {
@@ -203,6 +226,8 @@ export async function main(argv = process.argv.slice(2), streams: CliStreams = {
         if (command!.spec.name === 'exec' && parsed.options.format === 'jsonl') {
             const data = execution.result.data as Record<string, unknown> | undefined;
             await write(streams.stdout, JSON.stringify({ type: 'cli.result', ...execution.result, exitCode: resolvedExitCode,
+                ...(client.clientId ? { clientId: client.clientId } : {}),
+                ...(execution.clientCommandId ? { clientCommandId: execution.clientCommandId } : {}),
                 resultStatus: data?.resultStatus ?? null, stopReason: data?.stopReason ?? null, cleanupState: data?.cleanupState ?? null,
                 artifacts: (data?.result as Record<string, unknown> | undefined)?.artifacts ?? null }) + '\n');
             return resolvedExitCode;
@@ -222,7 +247,10 @@ export async function main(argv = process.argv.slice(2), streams: CliStreams = {
         }) + '\n');
         return await emitResult(streams, execution, json, client.clientId || undefined, resolvedExitCode);
     } catch (error) {
-        return await emitResult(streams, { result: clientFailure(error) }, json, client?.clientId || undefined, signalExitCode);
+        const result = clientFailure(error);
+        return await emitResult(streams, startedRun
+            ? { ...startedRun.command, result: preserveRunOnFailure(result, startedRun.handle) }
+            : { result }, json, client?.clientId || undefined, signalExitCode);
     } finally {
         if (isProcessIo) { process.removeListener('SIGTERM', onSigterm); process.removeListener('SIGINT', onSigint); }
         await client?.close();

@@ -321,15 +321,15 @@ export class SqliteStore implements StorePort {
         return this.request('accounting.usage', query);
     }
 
-    readProfileSpend(profileId: string, currency?: string): Promise<import('./profile-spend.js').ProfileSpendSummary> {
-        return this.request('accounting.profileSpend', { profileId, currency });
+    readProfileSpend(profileId: string, currency?: string, excludeAttemptId?: string): Promise<import('./profile-spend.js').ProfileSpendSummary> {
+        return this.request('accounting.profileSpend', { profileId, currency, excludeAttemptId });
     }
 
     prepareProviderAttempt(attempt: ProviderAttempt, upperBound: UpperBound): Promise<PreparedDispatch> {
         return this.request('provider.prepareAttempt', { attempt, upperBound }, true);
     }
 
-    commitProviderResponse(attempt: ProviderAttempt, response: NormalizedResponse): Promise<{ canExecuteTools: boolean }> {
+    commitProviderResponse(attempt: ProviderAttempt, response: NormalizedResponse): Promise<{ canExecuteTools: boolean; acceptedForAction?: false }> {
         return this.request('provider.commitResponse', { attempt, response }, true);
     }
 

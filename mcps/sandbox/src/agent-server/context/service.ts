@@ -11,7 +11,7 @@ import { ContextCompactor } from './bpc.js';
 import type { CompactionHandle } from './bpc.js';
 import { conservativeTextTokens } from './budget.js';
 import { hashBytes, hashContext, validateContextPolicy } from './config.js';
-import { checkAbort, ContextFault } from './errors.js';
+import { checkAbort, ContextFault, ContextHistoryBuildLimit } from './errors.js';
 import { hasNativeSignature, renderSummaryView } from './view.js';
 import { estimateNativeTextView, validateContextEstimateForView } from './input-estimate.js';
 import { AeroDeskHistoryImages } from './aerodesk-history-images.js';
@@ -206,28 +206,32 @@ export class ContextService {
     }
 
     async buildView(input: ContextBuildViewInput): Promise<ContextBuildViewResult> {
-        const build = async () => {
-            try { return await this.buildRawView(input); }
+        const build = async (source: ContextBuildViewInput) => {
+            try { return await this.buildRawView(source); }
             catch (error) {
-                if (input.summaryView || !(error instanceof ContextFault)
+                if (source.summaryView || !(error instanceof ContextFault)
                     || !['CONTEXT_HISTORY_STALE', 'CONTEXT_PARENT_STALE'].includes(error.code)) throw error;
-                return this.buildRawView({ ...input, readTailReuse: undefined });
+                return this.buildRawView({ ...source, readTailReuse: undefined });
             }
         };
-        let result = await build();
-        if (input.compression) {
-            if (!this.compactor) throw new ContextFault('CONFIG_INVALID', '尚未注入压缩存储及模型端口');
-            await this.compactor.beforeRequest({ ...input.compression, conversationId: input.conversationId,
-                estimateCompaction: this.createCompactionEstimator(input, input.compression.execution), estimate: async () => {
-                checkAbort(input.context.signal);
-                const current = await this.readVersionState(input);
-                checkAbort(input.context.signal);
-                if (input.summaryView || current.historyEpoch !== result.history.historyEpoch || current.appendSeq !== result.history.appendSeq
-                    || current.viewRevision !== result.history.viewRevision) result = await this.buildRawView({ ...input, summaryView: undefined });
-                else validateContextEstimateForView(result.estimate, result.view, { modelId: input.modelId, adapterVersion: input.adapter.version });
-                return result.estimate;
-            } });
-        }
+        if (!input.compression) return build(input);
+        if (!this.compactor) throw new ContextFault('CONFIG_INVALID', '尚未注入压缩存储及模型端口');
+        let result: ContextBuildViewResult | undefined;
+        let firstBuild = true;
+        await this.compactor.beforeRequest({ ...input.compression, conversationId: input.conversationId,
+            estimateCompaction: this.createCompactionEstimator(input, input.compression.execution), estimate: async () => {
+            checkAbort(input.context.signal);
+            const source = firstBuild ? input : { ...input, summaryView: undefined };
+            firstBuild = false;
+            if (!result) result = await build(source);
+            const current = await this.readVersionState(input);
+            checkAbort(input.context.signal);
+            if (source.summaryView || current.historyEpoch !== result.history.historyEpoch || current.appendSeq !== result.history.appendSeq
+                || current.viewRevision !== result.history.viewRevision) result = await build({ ...input, summaryView: undefined });
+            else validateContextEstimateForView(result.estimate, result.view, { modelId: input.modelId, adapterVersion: input.adapter.version });
+            return result.estimate;
+        } });
+        if (!result) throw new ContextFault('INPUT_BUDGET', '没有构建出通过输入检查的完整历史');
         return result;
     }
 
@@ -343,20 +347,62 @@ export class ContextService {
         let cursor: string | undefined;
         let metadata: { historyEpoch: number; appendSeq: number; viewRevision: number } | undefined;
         let previousSeq = Number.MAX_SAFE_INTEGER;
-        let bytes = Buffer.byteLength(canonicalJson(input.baseView)) + Buffer.byteLength(rendered.text);
+        const fixedBytes = Buffer.byteLength(canonicalJson(input.baseView));
+        if (fixedBytes > maxViewBytes) throw new ContextFault('INPUT_BUDGET', '固定发送内容已超过视图内存预算', { maxViewBytes, fixedBytes });
+        let bytes = fixedBytes + Buffer.byteLength(rendered.text);
         const baseBytes = bytes;
         let restoredSourceBytes = 0;
+        let indexedOrdinaryBytes = 0;
         let ordinarySourceBytes = 0;
         const capturedPages: HistoryPage[] = [];
         let capturedPageBytes = 0;
         let replayIndex = 0;
         let pages = 0;
         let reachedCovered = false;
-        const referencesOnly = input.replayCache?.hasCoverage(input.conversationId);
+        const referencesOnly = Boolean(input.compression || pendingExecution || input.replayCache?.hasCoverage(input.conversationId));
         const readValue = (item: HistoryItem): JsonValue | Promise<JsonValue> => {
             if (input.readItem) return input.readItem(item, { maxReadBytes: this.maxReadBytes, signal: input.context.signal });
             if (item.objectRef.rawBytes > this.maxReadBytes) throw new ContextFault('SOURCE_GAP', '大原生内容需要有界readItem回调', { itemId: item.itemId, requiredCallback: 'readItem' });
             return item.value ?? input.context.readContent(item.contentId);
+        };
+        const loadMaterial = async (item: HistoryItem, historyVersion: ContextVersionState) => {
+            checkAbort(input.context.signal);
+            let value: JsonValue;
+            if (input.replayCache) value = await input.replayCache.read(input.conversationId, historyVersion.historyEpoch, item, this.maxReadBytes, input.context.signal);
+            else {
+                const cachedValue = replayPages ? offered?.values.get(item.contentId) : undefined;
+                if (cachedValue !== undefined && historyMatchesReference(item, cachedValue)) value = cachedValue;
+                else {
+                    value = await readValue(item);
+                    if (!historyMatchesReference(item, value)) {
+                        throw new ContextFault('HISTORY_STALE', '原生尾部正文与不可变历史引用不一致', { itemId: item.itemId });
+                    }
+                }
+            }
+            const inlineMedia = hasInlineHistoryMedia(value);
+            if (inlineMedia) validateMediaHistoryExpansion(value);
+            let materialBytes: number;
+            try { materialBytes = nativeHistoryMaterialBytes(value, maxViewBytes); }
+            catch (error) {
+                if (inlineMedia || !(error instanceof ContextFault) || error.code !== 'CONTEXT_INPUT_BUDGET') throw error;
+                throw new ContextHistoryBuildLimit(historyVersion, error.message, { ...error.details, nextItemId: item.itemId });
+            }
+            if (!inlineMedia) {
+                const model = item.kind === 'model_step' && item.role === 'assistant' ? objectValue(value) : null;
+                const sourceProtocol = typeof model?.protocol === 'string' ? model.protocol : item.providerProtocol;
+                const nativeReplay = model?.kind === 'model' && sourceProtocol === input.adapter.protocol;
+                ordinarySourceBytes += nativeReplay || (input.replayCache && model?.kind === 'model')
+                    ? materialBytes : item.objectRef.rawBytes;
+                if (ordinarySourceBytes > MAX_ORDINARY_HISTORY_BYTES) throw new ContextHistoryBuildLimit(historyVersion,
+                    '普通历史累计正文超过32MiB材料预算', { nextItemId: item.itemId });
+            }
+            if (bytes + materialBytes > maxViewBytes) {
+                const details = { maxViewBytes, loadedBytes: bytes, nextItemId: item.itemId };
+                if (inlineMedia) throw new ContextFault('INPUT_BUDGET', '实际原生重放材料超过发送视图预算', details);
+                throw new ContextHistoryBuildLimit(historyVersion, '实际原生重放材料超过发送视图预算', details);
+            }
+            values.set(item.contentId, value);
+            bytes += materialBytes;
         };
         do {
             checkAbort(input.context.signal);
@@ -377,44 +423,22 @@ export class ContextService {
                 if (!item.effective || item.view !== 'raw' || item.seq >= previousSeq || item.seq > page.appendSeq) throw new ContextFault('SOURCE_GAP', '发送视图需要已消费有效原文及严格反向序号');
                 previousSeq = item.seq;
                 if (item.seq <= coveredEndSeq) { reachedCovered = true; break; }
-                if (selected.length >= this.maxViewItems) throw new ContextFault('INPUT_BUDGET', '发送尾部达到有界项目上限，需要先压缩',
+                if (selected.length >= this.maxViewItems) throw new ContextHistoryBuildLimit(metadata, '发送尾部达到有界项目上限，需要先整理',
                     { maxViewItems: this.maxViewItems, appendSeq: page.appendSeq, coveredEndSeq });
                 restoredSourceBytes += item.objectRef.rawBytes;
                 if (!Number.isSafeInteger(item.objectRef.rawBytes) || item.objectRef.rawBytes < 0
                     || restoredSourceBytes > MAX_MEDIA_HISTORY_SOURCE_BYTES) throw new ContextFault('INPUT_BUDGET', '历史原件累计恢复量超过有界媒体预算',
                     { maxRecoveryBytes: MAX_MEDIA_HISTORY_SOURCE_BYTES, nextItemId: item.itemId });
-                if (item.objectRef.rawBytes > MAX_ORDINARY_HISTORY_BYTES && (item.kind !== 'model_step' || item.role !== 'assistant' || !input.readItem)) {
-                    throw new ContextFault('INPUT_BUDGET', '普通历史正文超过32MiB材料预算', { itemId: item.itemId });
+                const assistantModel = item.kind === 'model_step' && item.role === 'assistant';
+                if (!assistantModel) indexedOrdinaryBytes += item.objectRef.rawBytes;
+                if (indexedOrdinaryBytes > MAX_ORDINARY_HISTORY_BYTES
+                    || item.objectRef.rawBytes > MAX_ORDINARY_HISTORY_BYTES && !input.readItem) {
+                    throw new ContextHistoryBuildLimit(metadata, '普通历史正文超过32MiB材料预算', { itemId: item.itemId });
                 }
-                let value: JsonValue;
-                if (input.replayCache) {
-                    value = await input.replayCache.read(input.conversationId, page.historyEpoch, item, this.maxReadBytes, input.context.signal);
-                } else {
-                    const cachedValue = replayPages ? offered?.values.get(item.contentId) : undefined;
-                    if (cachedValue !== undefined && historyMatchesReference(item, cachedValue)) value = cachedValue;
-                    else {
-                        value = await readValue(item);
-                        if (!historyMatchesReference(item, value)) {
-                            throw new ContextFault('HISTORY_STALE', '原生尾部正文与不可变历史引用不一致', { itemId: item.itemId });
-                        }
-                    }
-                }
-                const inlineMedia = hasInlineHistoryMedia(value);
-                if (inlineMedia) validateMediaHistoryExpansion(value);
-                const materialBytes = nativeHistoryMaterialBytes(value, maxViewBytes);
-                if (!inlineMedia) {
-                    const model = item.kind === 'model_step' && item.role === 'assistant' ? objectValue(value) : null;
-                    const sourceProtocol = typeof model?.protocol === 'string' ? model.protocol : item.providerProtocol;
-                    const nativeReplay = model?.kind === 'model' && sourceProtocol === input.adapter.protocol;
-                    ordinarySourceBytes += nativeReplay || (input.replayCache && model?.kind === 'model')
-                        ? materialBytes : item.objectRef.rawBytes;
-                    if (ordinarySourceBytes > MAX_ORDINARY_HISTORY_BYTES) throw new ContextFault('INPUT_BUDGET', '普通历史累计正文超过32MiB材料预算');
-                }
-                if (bytes + materialBytes > maxViewBytes) throw new ContextFault('INPUT_BUDGET', '实际原生重放材料超过发送视图预算',
-                    { maxViewBytes, loadedBytes: bytes, nextItemId: item.itemId });
-                values.set(item.contentId, value);
+                if (baseBytes + indexedOrdinaryBytes > maxViewBytes) throw new ContextHistoryBuildLimit(metadata,
+                    '固定内容、摘要及普通历史超过发送视图材料预算', { maxViewBytes, indexedOrdinaryBytes, nextItemId: item.itemId });
+                if (!referencesOnly) await loadMaterial(item, metadata);
                 selected.push(item);
-                bytes += materialBytes;
             }
             if (reachedCovered || !page.hasMore) break;
             if (!page.items.length || !page.nextCursor || cursorSet.has(page.nextCursor)) throw new ContextFault('SOURCE_GAP', '反向历史分页未推进');
@@ -424,6 +448,7 @@ export class ContextService {
         if (!metadata) throw new ContextFault('SOURCE_GAP', '历史页缺少版本身份');
         if (coveredEndSeq > metadata.appendSeq) throw new ContextFault('PARENT_STALE', '摘要覆盖位置超过当前历史');
         const historyVersion = metadata;
+        if (referencesOnly) for (const item of selected) await loadMaterial(item, historyVersion);
         const rawTail = selected.reverse();
         input.replayCache?.cover(input.conversationId, historyVersion.historyEpoch, rawTail);
         if (input.resolveHistoryIdentity?.prefetch) {
@@ -548,7 +573,8 @@ export class ContextService {
         if (aeroDeskImages && input.renderToolResults) view = await aeroDeskImages.render(view, { adapter: input.adapter,
             modelId: input.modelId, targetEndpoint: input.targetEndpoint, maxViewBytes, nonImageReferences,
             signal: input.context.signal, render: input.renderToolResults });
-        if (Buffer.byteLength(canonicalJson(view)) > maxViewBytes) throw new ContextFault('INPUT_BUDGET', '完整原生发送视图超过明确内存预算', { maxViewBytes });
+        if (Buffer.byteLength(canonicalJson(view)) > maxViewBytes) throw new ContextHistoryBuildLimit(historyVersion,
+            '完整原生发送视图超过明确内存预算', { maxViewBytes });
         view = freezeNativeHistoryView(view);
         const measured = input.estimateView ? await input.estimateView(view, { baseView: input.baseView, summaryTokens: rendered.tokens })
             : estimateNativeTextView(view, { baseView: input.baseView, summaryTokens: rendered.tokens }, this.countTokens);

@@ -9,7 +9,7 @@ import type { ProviderDispatcher } from '../providers/dispatch.js';
 import type { createProviderServices } from '../providers/services.js';
 import { defaultOutputBudget, requireModelContextWindow, resolveRuntimeOutputBudget } from '../models/catalog.js';
 import type { ExecutionLookup } from '../models/execution-catalog.js';
-import type { NativeSendView, NormalizedResponse, ProviderProfile, RequestSnapshot } from '../providers/types.js';
+import type { NativeSendView, NormalizedResponse, ProviderAttempt, ProviderProfile, RequestSnapshot } from '../providers/types.js';
 import { ProviderFault } from '../providers/types.js';
 import type { UpperBound } from '../accounting/budget-ledger.js';
 import type { PersistedProviderAttempt } from '../storage/provider-journal.js';
@@ -31,6 +31,7 @@ import { checkAbort, contextFailure, ContextFault } from './errors.js';
 import { ArtifactProjectionCache, createArtifactHistorySourcePort, readHistoryArtifact } from './artifact-source.js';
 import { createContextServerControls } from './server-controls.js';
 import { factsOnlyCompressionResult, validateCompressionResult } from './compaction.js';
+import { awaitingTruncationSettlement } from './compaction-drain.js';
 import type { ContextPreparedMeasurement, ContextServerCompactInput, ContextServerCompactResult, ContextServerControlInput, ContextServerControlResult, ContextServerStatus, ContextServerStatusInput } from './server-controls.js';
 import { createContextMaintenanceCallbacks } from './maintenance-budget.js';
 import { createHistoricalToolResultResolver } from './history-tool-outcomes.js';
@@ -51,11 +52,14 @@ interface DispatchLink extends Record<string, unknown> {
     requestHash: string;
     contentId: string;
     attemptId: string;
-    providerAttemptId: string;
+    providerAttemptId: string | null;
+    providerAttemptIds?: string[];
     state: 'prepared' | 'committed' | 'notAccepted' | 'unknown';
 }
 
 interface DispatchMaterial { snapshot: RequestSnapshot; upperBound: UpperBound }
+type CommittedDispatchReceipt = PersistedProviderAttempt & { response: NormalizedResponse };
+const MAX_COMPRESSION_DISPATCH_ATTEMPTS = 3;
 interface PricingCompatibilityRecord extends Record<string, unknown> {
     candidateId: string; runId: string; runEpoch: number; rootBudgetId: string; historyEpoch: number; compressionGeneration: string;
     semanticModelFingerprint: string; previousCapabilityVersion: string; currentCapabilityVersion: string;
@@ -282,16 +286,81 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
                 normalizedRequirementSources: parsed.normalizedRequirementSources ?? [] })) as JsonValue };
     }
 
+    private async committedResult(request: CompressionRequest, response: NormalizedResponse, snapshot: RequestSnapshot): Promise<CompressionResult> {
+        const result = this.result(request, response, snapshot, true);
+        const usage = result.usage;
+        if (!usage || typeof usage !== 'object' || Array.isArray(usage) || usage.providerOutputTruncated !== true) return result;
+        const providerSettlementConfirmed = await this.options.provider.ledger.read(request.execution.rootBudgetId)
+            .then(view => view.reservations.some(reservation =>
+                reservation.attemptId === response.attemptId && reservation.actionId === request.actionId
+                && reservation.rootBudgetId === request.execution.rootBudgetId
+                && (reservation.snapshotHash === undefined || reservation.snapshotHash === snapshot.snapshotHash)
+                && reservation.state === 'settled' && !reservation.amountUnknown && reservation.heldMicros === 0), () => false);
+        return { ...result, usage: { ...usage, providerSettlementConfirmed } };
+    }
+
     private async link(request: CompressionRequest): Promise<StoreRecord<DispatchLink> | undefined> {
         const record = await this.options.store.getRecord<DispatchLink>(dispatchKey(request));
-        if (record && record.value.requestHash !== requestIdentity(request)) throw new ContextFault('USAGE_MISMATCH', '压缩尝试与原持久请求身份冲突', { attemptId: request.attemptId });
+        if (record && (record.value.attemptId !== request.attemptId || record.value.requestHash !== requestIdentity(request))) {
+            throw new ContextFault('USAGE_MISMATCH', '压缩尝试与原持久请求身份冲突', { attemptId: request.attemptId }, true);
+        }
         return record;
     }
 
-    private async updateLink(request: CompressionRequest, previous: StoreRecord<DispatchLink>, patch: Partial<DispatchLink>): Promise<StoreRecord<DispatchLink>> {
+    private async updateLink(previous: StoreRecord<DispatchLink>, patch: Partial<DispatchLink>): Promise<StoreRecord<DispatchLink>> {
         const record = nextContextRecord(previous.key, previous, { ...previous.value, ...patch });
         await this.options.store.commitTransition({ expected: [{ key: previous.key, revision: previous.revision }], records: [record] });
         return record;
+    }
+
+    private verifyAttemptBinding(attempt: ProviderAttempt, providerAttemptId: string, snapshot: RequestSnapshot, requestAttemptId: string): void {
+        if (attempt.attemptId !== providerAttemptId || attempt.rootBudgetId !== snapshot.rootBudgetId
+            || hashContext(attempt.snapshot) !== hashContext(snapshot) || hashBytes(snapshot.body) !== snapshot.bodyHash) {
+            throw new ContextFault('USAGE_MISMATCH', 'Provider尝试不属于原压缩请求的冻结快照',
+                { attemptId: requestAttemptId, providerAttemptId }, true);
+        }
+    }
+
+    async readMaintenanceReceipt(conversationId: string, attemptId: string): Promise<CommittedDispatchReceipt | undefined> {
+        const link = await this.options.store.getRecord<DispatchLink>({ conversationId, kind: 'step', id: `context:dispatch:${attemptId}` });
+        if (link?.value.kind !== 'context_dispatch' || link.value.attemptId !== attemptId) return undefined;
+        const material = await this.options.store.readContent(conversationId, link.value.contentId) as unknown as DispatchMaterial | undefined;
+        if (!material?.snapshot) return undefined;
+        return (await this.readDispatchReceipts(link.value, material.snapshot)).committed;
+    }
+
+    private async readDispatchReceipts(link: DispatchLink, snapshot: RequestSnapshot, allowUnreserved = false): Promise<{
+        committed?: CommittedDispatchReceipt; allRejected: boolean;
+    }> {
+        const chain = link.providerAttemptIds;
+        const pointer = link.providerAttemptId;
+        const invalidId = (id: unknown) => typeof id !== 'string' || !id.trim();
+        if (chain === undefined ? invalidId(pointer) : !Array.isArray(chain) || chain.length > MAX_COMPRESSION_DISPATCH_ATTEMPTS
+            || chain.some(invalidId) || new Set(chain).size !== chain.length
+            || (chain.length ? chain[0] !== link.attemptId || !pointer || !chain.includes(pointer)
+                || (link.state !== 'committed' && chain.at(-1) !== pointer) : pointer !== null)) {
+            throw new ContextFault('USAGE_MISMATCH', '压缩派发的实际尝试链无效', { attemptId: link.attemptId }, true);
+        }
+        const ids = chain?.length ? chain : [pointer ?? link.attemptId];
+        let committed: CommittedDispatchReceipt | undefined;
+        let allRejected = true;
+        for (const providerAttemptId of ids) {
+            const saved = await this.options.journal.readAttempt(providerAttemptId);
+            if (!saved) {
+                if (chain?.length || !(allowUnreserved || link.state === 'notAccepted')) allRejected = false;
+                continue;
+            }
+            this.verifyAttemptBinding(saved.attempt, providerAttemptId, snapshot, link.attemptId);
+            if (saved.state !== 'rejected') allRejected = false;
+            if (saved.state !== 'committed' || !saved.response || saved.lateResponse) continue;
+            if (saved.response.attemptId !== providerAttemptId || committed
+                || (link.state === 'committed' && pointer !== providerAttemptId)) {
+                throw new ContextFault('USAGE_MISMATCH', '压缩派发的已提交回执与实际尝试不一致',
+                    { attemptId: link.attemptId, providerAttemptId }, true);
+            }
+            committed = { ...saved, response: saved.response };
+        }
+        return { committed, allRejected };
     }
 
     async generate(request: CompressionRequest, signal: AbortSignal, stopNewRequests?: AbortSignal): Promise<CompressionResult> {
@@ -371,7 +440,7 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
         checkAbort(stopNewRequests);
         const contentId = randomUUID();
         let link = nextContextRecord<DispatchLink>(dispatchKey(request), undefined, { kind: 'context_dispatch', requestHash: requestIdentity(request),
-            contentId, attemptId: request.attemptId, providerAttemptId: request.attemptId, state: 'prepared' });
+            contentId, attemptId: request.attemptId, providerAttemptId: null, providerAttemptIds: [], state: 'prepared' });
         await this.options.store.commitTransition({ expected: [{ key: link.key, revision: null }], records: [link], contents: [
             contextContent(request.execution.conversationId, contentId, 'context_dispatch_material', { snapshot: prepared.snapshot, upperBound: prepared.upperBound })] });
         checkAbort(signal);
@@ -381,26 +450,54 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
             assertContextDispatchFence(state.value, candidate?.value, prepared.snapshot);
             checkAbort(stopNewRequests);
             const response = await this.options.dispatcher.execute(prepared.adapter, prepared.snapshot, request.execution.rootBudgetId,
-                prepared.upperBound, { signal, attemptId: request.attemptId, stopNewRequests });
-            const persisted = await this.options.journal.readAttempt(response.attemptId);
-            if (!persisted || persisted.state !== 'committed' || !persisted.response || persisted.attempt.rootBudgetId !== request.execution.rootBudgetId
-                || persisted.attempt.snapshot.actionId !== request.actionId || persisted.attempt.snapshot.bodyHash !== prepared.snapshot.bodyHash) {
-                throw new ContextFault('USAGE_MISMATCH', '压缩结果缺少同根预算及同请求的持久Provider回执', { attemptId: response.attemptId }, true);
+                prepared.upperBound, { signal, attemptId: request.attemptId, stopNewRequests, onAttemptReserved: async attempt => {
+                    const chain = link.value.providerAttemptIds!;
+                    const providerAttemptId = attempt.attemptId;
+                    if (!providerAttemptId.trim() || (!chain.length && providerAttemptId !== request.attemptId)
+                        || chain.includes(providerAttemptId) || chain.length >= MAX_COMPRESSION_DISPATCH_ATTEMPTS) {
+                        throw new ContextFault('USAGE_MISMATCH', '压缩发送前的尝试顺序或次数无效', { attemptId: request.attemptId, providerAttemptId });
+                    }
+                    this.verifyAttemptBinding(attempt, providerAttemptId, prepared.snapshot, request.attemptId);
+                    link = await this.updateLink(link, { providerAttemptId, providerAttemptIds: [...chain, providerAttemptId] });
+                } });
+            const { committed: persisted } = await this.readDispatchReceipts(link.value, prepared.snapshot);
+            if (!persisted || persisted.attempt.attemptId !== response.attemptId) {
+                throw new ContextFault('USAGE_MISMATCH', '压缩结果缺少同根预算及同请求的持久Provider回执',
+                    { attemptId: request.attemptId, providerAttemptId: response.attemptId }, true);
             }
-            link = await this.updateLink(request, link, { providerAttemptId: response.attemptId, state: 'committed' });
-            return this.result(request, persisted.response, prepared.snapshot, true);
+            link = await this.updateLink(link, { providerAttemptId: response.attemptId, state: 'committed',
+                providerAttemptIds: link.value.providerAttemptIds?.length ? link.value.providerAttemptIds : [response.attemptId] });
+            return this.committedResult(request, persisted.response, prepared.snapshot);
         } catch (error) {
-            if (error instanceof AgentFault && !error.mayHaveStarted && error.details?.budgetReservationRejected === true
-                && error.details.rootBudgetId === request.execution.rootBudgetId) {
-                try { await this.updateLink(request, link, { state: 'notAccepted' }); }
+            const acceptance = error instanceof ProviderFault ? error.acceptance : error instanceof AgentFault && !error.mayHaveStarted ? 'not_sent' : 'unknown';
+            if (acceptance === 'not_sent' || acceptance === 'rejected') {
+                let allRejected: boolean;
+                try {
+                    const latest = await this.link(request);
+                    if (latest) link = latest;
+                    allRejected = !!latest && !(error instanceof ProviderFault && error.code === 'E_DISPATCH_LINK')
+                        && (await this.readDispatchReceipts(latest.value, prepared.snapshot, true)).allRejected;
+                } catch {
+                    allRejected = false;
+                }
+                if (!allRejected) {
+                    if (link.value.state !== 'committed') await this.updateLink(link, { state: 'unknown' }).catch(() => {});
+                    throw new ContextFault('ATTEMPT_UNKNOWN', '本次未发送或被拒绝，但原压缩尝试仍待核对，保留原请求和费用',
+                        { attemptId: request.attemptId, providerAttemptId: link.value.providerAttemptId,
+                            causingCode: error instanceof AgentFault ? error.code : undefined }, true);
+                }
+                try { await this.updateLink(link, { state: 'notAccepted' }); }
                 catch {
-                    throw new ContextFault('COMMIT_UNKNOWN', '预算拒绝已确认未发送，本地派发回执尚未确认',
+                    throw new ContextFault('COMMIT_UNKNOWN', '已确认未发送或已被拒绝，本地派发回执尚未确认',
                         { attemptId: request.attemptId }, true);
                 }
-                throw new AgentFault(error.code, error.message, { ...error.details, compressionRequestAttemptId: request.attemptId });
+                if (error instanceof AgentFault && error.details?.budgetReservationRejected === true
+                    && error.details.rootBudgetId === request.execution.rootBudgetId) {
+                    throw new AgentFault(error.code, error.message, { ...error.details, compressionRequestAttemptId: request.attemptId });
+                }
+            } else if (link.value.state !== 'committed') {
+                await this.updateLink(link, { state: 'unknown' }).catch(() => {});
             }
-            const acceptance = error instanceof ProviderFault ? error.acceptance : error instanceof AgentFault && !error.mayHaveStarted ? 'not_sent' : 'unknown';
-            await this.updateLink(request, link, { state: ['not_sent', 'rejected'].includes(acceptance) ? 'notAccepted' : 'unknown' }).catch(() => {});
             throw error;
         }
     }
@@ -409,19 +506,19 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
         const link = await this.link(request);
         if (!link) return this.active.has(request.attemptId) ? { status: 'pending' } : { status: 'notAccepted' };
         const material = await this.options.store.readContent(request.execution.conversationId, link.value.contentId) as unknown as DispatchMaterial | undefined;
-        if (!material?.snapshot || material.snapshot.actionId !== request.actionId || material.snapshot.rootBudgetId !== request.execution.rootBudgetId) {
-            throw new ContextFault('USAGE_MISMATCH', '压缩持久发送快照与原请求不一致');
+        const snapshot = material?.snapshot as (RequestSnapshot & Record<string, unknown>) | undefined;
+        if (!snapshot || snapshot.actionId !== request.actionId || snapshot.rootBudgetId !== request.execution.rootBudgetId
+            || snapshot.conversationId !== request.execution.conversationId || snapshot.runId !== request.execution.runId
+            || snapshot.runEpoch !== request.execution.runEpoch || snapshot.stepId !== request.stepId
+            || snapshot.compressionRequestAttemptId !== request.attemptId || snapshot.compressionCandidateId !== request.snapshot.candidateId
+            || snapshot.compressionGeneration !== request.snapshot.compressionGeneration
+            || snapshot.effectiveCompressionModelFingerprint !== request.snapshot.effectiveModelFingerprint) {
+            throw new ContextFault('USAGE_MISMATCH', '压缩持久发送快照与原请求不一致', { attemptId: request.attemptId }, true);
         }
-        const providerAttempt = await this.options.journal.readAttempt(link.value.providerAttemptId);
-        if (providerAttempt?.state === 'committed' && providerAttempt.response) {
-            if (providerAttempt.attempt.rootBudgetId !== request.execution.rootBudgetId || providerAttempt.attempt.snapshot.actionId !== request.actionId
-                || providerAttempt.attempt.snapshot.bodyHash !== material.snapshot.bodyHash) {
-                throw new ContextFault('USAGE_MISMATCH', '恢复的Provider回执不属于原压缩请求', { attemptId: request.attemptId });
-            }
-            return { status: 'found', result: this.result(request, providerAttempt.response, providerAttempt.attempt.snapshot, true) };
-        }
-        if (link.value.state === 'notAccepted') return { status: 'notAccepted' };
+        const { committed, allRejected } = await this.readDispatchReceipts(link.value, snapshot);
+        if (committed) return { status: 'found', result: await this.committedResult(request, committed.response, committed.attempt.snapshot) };
         if (this.active.has(request.attemptId)) return { status: 'pending' };
+        if (link.value.state === 'notAccepted' && allRejected) return { status: 'notAccepted' };
         return { status: 'unknown' };
     }
 
@@ -434,18 +531,19 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
             if (timer) clearTimeout(timer);
         }
         const status = await this.lookup(request);
-        return status.status === 'found' ? 'completed' : status.status === 'notAccepted' ? 'cancelled' : 'unknown';
+        return status.status === 'found' && !awaitingTruncationSettlement(status.result) ? 'completed'
+            : status.status === 'notAccepted' ? 'cancelled' : 'unknown';
     }
 
     async verifyCommittedChunks(candidate: CompactionCandidate, lineage: CompactionCandidate[] = [candidate]): Promise<void> {
         for (const chunk of candidate.chunks) {
             const attemptId = chunk.requestAttemptId ?? chunk.attemptId;
             const link = await this.options.store.getRecord<DispatchLink>({ conversationId: candidate.conversationId, kind: 'step', id: `context:dispatch:${attemptId}` });
-            const saved = link ? await this.options.journal.readAttempt(link.value.providerAttemptId) : undefined;
             const material = link ? await this.options.store.readContent(candidate.conversationId, link.value.contentId) as unknown as DispatchMaterial : undefined;
+            const saved = link && material?.snapshot ? (await this.readDispatchReceipts(link.value, material.snapshot)).committed : undefined;
             const snapshot = saved?.attempt.snapshot as (RequestSnapshot & Record<string, unknown>) | undefined;
             const owner = lineage.find(source => source.candidateId === snapshot?.compressionCandidateId);
-            if (!link || link.value.state !== 'committed' || saved?.state !== 'committed' || !saved.response || !material?.snapshot || !snapshot
+            if (!link || link.value.attemptId !== attemptId || !saved || saved.attempt.attemptId !== chunk.attemptId || !material?.snapshot || !snapshot
                 || !owner || saved.attempt.rootBudgetId !== owner.snapshot.execution.rootBudgetId
                 || snapshot.bodyHash !== material.snapshot.bodyHash
                 || snapshot.compressionGeneration !== owner.snapshot.compressionGeneration
@@ -483,12 +581,13 @@ export class ProviderCompressionModelPort implements CompressionModelPort {
             throw new ContextFault('SOURCE_GAP', '仅可从原已提交响应恢复已知的强制同轮续接字段缺失');
         }
         const link = await this.options.store.getRecord<DispatchLink>({ conversationId: candidate.conversationId, kind: 'step', id: `context:dispatch:${attemptId}` });
-        const saved = link ? await this.options.journal.readAttempt(link.value.providerAttemptId) : undefined;
         const material = link ? await this.options.store.readContent(candidate.conversationId, link.value.contentId) as unknown as DispatchMaterial : undefined;
+        const saved = link && material?.snapshot ? (await this.readDispatchReceipts(link.value, material.snapshot)).committed : undefined;
         const snapshot = saved?.attempt.snapshot as (RequestSnapshot & Record<string, unknown>) | undefined;
-        if (!link || link.value.state !== 'committed' || saved?.state !== 'committed' || !saved.response || !material?.snapshot || !snapshot
-            || link.value.attemptId !== attemptId || link.value.providerAttemptId !== attemptId || saved.attempt.attemptId !== attemptId
-            || saved.response.attemptId !== attemptId || failed.attemptId !== attemptId
+        if (!link || !saved || !material?.snapshot || !snapshot || link.value.attemptId !== attemptId
+            || saved.attempt.attemptId !== failed.attemptId
+            || (usage.providerAttemptId !== undefined && usage.providerAttemptId !== failed.attemptId)
+            || (usage.requestAttemptId !== undefined && usage.requestAttemptId !== attemptId)
             || snapshot.compressionCandidateId !== candidate.candidateId || snapshot.compressionRequestAttemptId !== attemptId
             || snapshot.conversationId !== candidate.conversationId || snapshot.runId !== candidate.snapshot.runId
             || snapshot.runEpoch !== candidate.snapshot.runEpoch || snapshot.roundId !== candidate.snapshot.execution.roundId

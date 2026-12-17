@@ -130,11 +130,27 @@ interface CommandRecord {
     requestId?: string;
     promise?: Promise<RpcResult>;
     result?: RpcResult;
+    confirmedReceipt?: RpcResult;
     uncertain: boolean;
     submitted: boolean;
+    clientId?: string;
+    principalId?: string;
     serverInstanceId?: string;
     controlLeaseId?: string;
     controlEpoch?: number;
+}
+
+function commandKey(conversationId: string | undefined, clientCommandId: string): string {
+    return JSON.stringify([conversationId ?? null, clientCommandId]);
+}
+
+function confirmedCommandResult(receipt: Record<string, unknown>): RpcResult | undefined {
+    if (receipt.found === false || receipt.missing === true || receipt.scopeMismatch === true || receipt.pending === true
+        || receipt.inFlight === true || receipt.state === 'executing' || receipt.state === 'outcome_unknown') return undefined;
+    const result = receipt.result ?? receipt;
+    if (!result || typeof result !== 'object' || Array.isArray(result) || typeof (result as RpcResult).ok !== 'boolean') return undefined;
+    const original = result as RpcResult;
+    return receipt.found === true || original.ok || original.receiptId || original.error?.mayHaveStarted === false ? original : undefined;
 }
 
 export function clientFailure(error: unknown, mayHaveStarted = false): RpcResult {
@@ -235,6 +251,10 @@ export class AgentClient extends EventEmitter {
                     const result = await connection!.request<Data>(method, parsed.data as Record<string, unknown>, { timeoutMs, id: requestId });
                     if (result.ok) {
                         const convId = typeof parsed.data.conversationId === 'string' ? parsed.data.conversationId : undefined;
+                        if (method === 'server.getReceipt' && typeof parsed.data.targetClientCommandId === 'string') {
+                            const command = this.commands.get(commandKey(convId, parsed.data.targetClientCommandId));
+                            if (command) this.applyCommandReceipt(command, result.data);
+                        }
                         this.recordObservedRunEpochs(result.data, convId);
                     }
                     return result;
@@ -269,8 +289,8 @@ export class AgentClient extends EventEmitter {
             return clientFailure(new AgentFault('COMMAND_CONFLICT', '命令参数和选项中的命令ID不同')) as RpcResult<Data>;
         }
         const conversationId = typeof params.conversationId === 'string' ? params.conversationId : undefined;
-        const commandKey = `${conversationId ?? 'server'}\0${clientCommandId}`;
-        const previous = this.commands.get(commandKey);
+        const key = commandKey(conversationId, clientCommandId);
+        const previous = this.commands.get(key);
         let effectiveParams = params;
         let effectiveExpectedRunEpoch: number | undefined;
         if ((method === 'runs.cancel' || method === 'runs.interrupt')
@@ -302,6 +322,7 @@ export class AgentClient extends EventEmitter {
         }
         if (previous) {
             if (previous.hash !== hash) return clientFailure(new AgentFault('COMMAND_CONFLICT', '同一命令ID已用于不同的方法或参数', { clientCommandId })) as RpcResult<Data>;
+            if (previous.confirmedReceipt) return previous.confirmedReceipt as RpcResult<Data>;
             if (previous.promise) return previous.promise as Promise<RpcResult<Data>>;
             if (previous.uncertain) {
                 if (options.recoverReceipt === false) return this.unknownReceipt(previous, '原命令结果待显式查询') as RpcResult<Data>;
@@ -321,13 +342,14 @@ export class AgentClient extends EventEmitter {
             clientCommandId, requestId: randomUUID(), uncertain: false, submitted: false,
             ...(businessParams.scope === 'server' || businessParams.scope === 'conversation' ? { controlScope: businessParams.scope } : {}),
         };
-        this.commands.set(commandKey, record);
+        this.commands.set(key, record);
         record.promise = this.sendCommand(record, businessParams, options).then(result => {
+            result = record.confirmedReceipt ?? result;
             record.promise = undefined;
             record.result = result;
-            record.uncertain = result.error?.mayHaveStarted === true && !result.receiptId;
+            record.uncertain = !record.confirmedReceipt && result.error?.mayHaveStarted === true && !result.receiptId;
             if (result.ok) this.recordObservedRunEpochs(result.data, conversationId);
-            if (!record.submitted) this.commands.delete(commandKey);
+            if (!record.submitted) this.commands.delete(key);
             this.trimCommandCache();
             return result;
         });
@@ -490,8 +512,9 @@ export class AgentClient extends EventEmitter {
                 controlLeaseId: lease.controlLeaseId, controlEpoch: lease.controlEpoch, clientCommandId };
             const command: CommandRecord = { hash: operationHash('server.releaseControl', params), method: 'server.releaseControl',
                 conversationId: lease.conversationId, clientCommandId, requestId, uncertain: false, submitted: true,
+                clientId: this.clientId, principalId: this.server?.principalId,
                 serverInstanceId: this.server?.serverInstanceId, controlLeaseId: lease.controlLeaseId, controlEpoch: lease.controlEpoch };
-            const key = `${lease.conversationId ?? 'server'}\0${clientCommandId}`;
+            const key = commandKey(lease.conversationId, clientCommandId);
             this.commands.set(key, command);
             let result: RpcResult;
             try { result = await connection.request('server.releaseControl', params, { writes: true, timeoutMs, id: requestId }); }
@@ -681,6 +704,8 @@ export class AgentClient extends EventEmitter {
             const timeoutMs = this.remainingTimeout(options.timeoutMs ?? defaultWriteTimeoutMs(record.method, outgoing, this.options.requestTimeoutMs));
             sent = true;
             record.submitted = true;
+            record.clientId = this.clientId;
+            record.principalId = this.server?.principalId;
             record.serverInstanceId = this.server?.serverInstanceId;
             record.controlLeaseId = typeof outgoing.controlLeaseId === 'string' ? outgoing.controlLeaseId : undefined;
             record.controlEpoch = typeof outgoing.controlEpoch === 'number' ? outgoing.controlEpoch : undefined;
@@ -708,25 +733,15 @@ export class AgentClient extends EventEmitter {
     private async recoverCommand(record: CommandRecord): Promise<RpcResult> {
         let observedInFlight = false;
         for (let attempt = 0; ; attempt += 1) {
+            if (record.confirmedReceipt) return record.confirmedReceipt;
             if (this.disposed || this.closing) return this.unknownReceipt(record, '客户端正在关闭或已经关闭', undefined, observedInFlight);
             const result = await this.getReceipt(record.clientCommandId, record.conversationId);
+            if (result.ok && !record.confirmedReceipt) this.applyCommandReceipt(record, result.data);
+            if (record.confirmedReceipt) return record.confirmedReceipt;
             if (!result.ok) return this.unknownReceipt(record, result.error?.message ?? '原回执暂不可取', result.error?.code, observedInFlight);
             const data = result.data;
             if (data && typeof data === 'object' && !Array.isArray(data)) {
                 const receipt = data as Record<string, unknown>;
-                const original = receipt.result;
-                if (original && typeof original === 'object' && typeof (original as RpcResult).ok === 'boolean') {
-                    record.uncertain = false;
-                    record.result = original as RpcResult;
-                    if (record.result.ok) this.captureRecoveredLease(record);
-                    return original as RpcResult;
-                }
-                if (typeof receipt.ok === 'boolean') {
-                    record.uncertain = false;
-                    record.result = receipt as unknown as RpcResult;
-                    if (record.result.ok) this.captureRecoveredLease(record);
-                    return record.result;
-                }
                 if (receipt.inFlight === true || receipt.state === 'executing') {
                     observedInFlight = true;
                     if (attempt < IN_FLIGHT_RECOVERY_DELAYS_MS.length) {
@@ -743,6 +758,28 @@ export class AgentClient extends EventEmitter {
                 }
             }
             return this.unknownReceipt(record, '服务端尚无可确认的原命令回执', undefined, observedInFlight);
+        }
+    }
+
+    private applyCommandReceipt(record: CommandRecord, data: unknown): void {
+        if (!record.submitted || record.confirmedReceipt || (!record.uncertain && !record.promise)
+            || record.clientId !== this.clientId || record.principalId !== this.server?.principalId
+            || !data || typeof data !== 'object' || Array.isArray(data)) return;
+        const receipt = data as Record<string, unknown>;
+        if ((receipt.conversationId !== undefined && (receipt.conversationId ?? undefined) !== record.conversationId)
+            || (receipt.clientId ?? record.clientId) !== record.clientId
+            || (receipt.principalId ?? record.principalId) !== record.principalId
+            || (receipt.targetClientCommandId ?? record.clientCommandId) !== record.clientCommandId
+            || (receipt.clientCommandId ?? record.clientCommandId) !== record.clientCommandId
+            || (receipt.method ?? record.method) !== record.method) return;
+        const confirmed = confirmedCommandResult(receipt);
+        if (!confirmed) return;
+        record.confirmedReceipt = confirmed;
+        record.result = confirmed;
+        record.uncertain = false;
+        if (confirmed.ok) {
+            this.captureRecoveredLease(record);
+            this.recordObservedRunEpochs(confirmed.data, record.conversationId);
         }
     }
 
@@ -829,6 +866,10 @@ export class AgentClient extends EventEmitter {
         if (record.serverInstanceId !== this.server?.serverInstanceId) return;
         const data = record.result?.data;
         const scope = record.controlScope ?? (data && typeof data === 'object' ? (data as Record<string, unknown>).scope : undefined);
+        if (record.method === 'server.releaseControl' || record.method === 'conversations.close') {
+            const current = this.leases.get(this.leaseKey(scope === 'server' ? 'server' : 'conversation', record.conversationId));
+            if (current && (current.controlLeaseId !== record.controlLeaseId || current.controlEpoch !== record.controlEpoch)) return;
+        }
         this.captureLease(data, { conversationId: record.conversationId, scope, controlLeaseId: record.controlLeaseId, controlEpoch: record.controlEpoch }, record.method);
     }
 

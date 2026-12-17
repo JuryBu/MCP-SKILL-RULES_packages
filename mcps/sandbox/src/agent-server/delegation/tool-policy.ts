@@ -27,13 +27,15 @@ export interface ChildToolCatalogFact {
 
 export interface ChildToolSelectionInput {
     parentTools?: readonly unknown[];
+    parentApprovalRequiredTools?: readonly string[];
     childRetentionMode: ChildToolRetentionMode;
+    signal?: AbortSignal;
 }
 
 export type ChildToolDecisionCode = 'existing_base_tool' | 'inherited_selected_non_model' | 'invalid_selection'
     | 'duplicate_selection' | 'catalog_missing' | 'catalog_ambiguous' | 'catalog_identity_invalid'
     | 'model_call' | 'model_effect_unknown' | 'catalog_unavailable' | 'retention_unavailable'
-    | 'retention_unknown' | 'argument_policy_unknown';
+    | 'retention_unknown' | 'argument_policy_unknown' | 'parent_approval_required';
 
 export interface ChildToolSelectionDecision {
     requestedName: string;
@@ -50,7 +52,7 @@ export interface ChildToolSelectionResult {
     decisions: readonly Readonly<ChildToolSelectionDecision>[];
 }
 
-export type ChildToolSelectionPolicy = (input: Readonly<ChildToolSelectionInput>) => ChildToolSelectionResult;
+export type ChildToolSelectionPolicy = (input: Readonly<ChildToolSelectionInput>) => ChildToolSelectionResult | Promise<ChildToolSelectionResult>;
 
 const baseTools = new Set(MODEL_FUNCTION_SCHEMAS.map(schema => schema.name));
 const defaultTools = ['read_file', 'write_file', 'list_files'];
@@ -80,6 +82,9 @@ export function selectChildTools(input: Readonly<ChildToolSelectionInput>, catal
             continue;
         }
         if (baseTools.has(selectedName)) {
+            if (input.parentApprovalRequiredTools?.some(name => name === selectedName || name === `local.${selectedName}`)) {
+                decide(selectedName, undefined, 'parent_approval_required', '父任务仍须为此工具逐项获批，不作为已授权工具继承'); continue;
+            }
             if (seen.has(selectedName)) { decide(selectedName, undefined, 'duplicate_selection', '同一基础工具只保留一次'); continue; }
             seen.add(selectedName);
             tools.push(selectedName);
@@ -90,6 +95,9 @@ export function selectChildTools(input: Readonly<ChildToolSelectionInput>, catal
         if (!matches.length) { decide(selectedName, undefined, 'catalog_missing', '当前可信目录没有这项明确选择的工具'); continue; }
         if (matches.length !== 1) { decide(selectedName, undefined, 'catalog_ambiguous', '工具选择命中多个目录身份，需要先固定唯一目录记录'); continue; }
         const fact = matches[0];
+        if (input.parentApprovalRequiredTools?.some(name => name === fact.name || name === fact.toolId)) {
+            decide(selectedName, fact, 'parent_approval_required', '父任务仍须为此工具逐项获批，不作为已授权工具继承'); continue;
+        }
         if (!fact.toolId || !fact.name || !fact.name.startsWith('mcp_')) {
             decide(selectedName, fact, 'catalog_identity_invalid', '共享工具缺少原目录ID或模型可调用名称'); continue;
         }

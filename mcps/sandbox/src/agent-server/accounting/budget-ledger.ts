@@ -139,12 +139,12 @@ export type AccountingCommand =
     | { type: 'create_quota_limit'; definition: QuotaLimitDefinition }
     | { type: 'halt_quota_limit'; quotaLimitId: string; reason: string; evidenceRef: string }
     | { type: 'create_budget'; definition: BudgetDefinition }
-    | { type: 'halt'; rootBudgetId: string; reason: string; evidenceRef: string }
+    | { type: 'halt'; rootBudgetId: string; reason: string; evidenceRef: string; goQuotaRetryAt?: number }
     | ({ type: 'reserve' } & ReservationInput)
     | { type: 'dispatch' | 'unknown'; attemptId: string }
     | { type: 'reject'; attemptId: string; acceptance: 'not_sent' | 'rejected'; evidenceRef: string }
     | { type: 'settle'; attemptId: string; usageRevision: number; providerExecutionId: string | null; charges: ChargeInput[]; complete: boolean;
-        postResponseUpperBound?: PostResponseUpperBound }
+        postResponseUpperBound?: PostResponseUpperBound; expectedReservationVersion?: number }
     | { type: 'reconcile'; attemptId: string; providerExecutionId: string; evidenceRef: string };
 
 export interface AccountingResult {
@@ -192,9 +192,48 @@ function quotaLimitFor(state: AccountingState, quotaLimitId: string): QuotaLimit
     return limit;
 }
 
-function quotaLimitDetails(limit: QuotaLimitRecord) {
+const goQuotaBlockPrefix = 'E_OPENCODE_GO_WINDOW_UNTIL:';
+
+function goQuotaRetryAt(reason: string | null): number | undefined {
+    const marker = reason?.startsWith(goQuotaBlockPrefix) ? reason.slice(goQuotaBlockPrefix.length) : '';
+    const retryAt = /^[1-9][0-9]{0,15}$/.test(marker) ? Number(marker) : NaN;
+    return Number.isSafeInteger(retryAt) && Number.isFinite(new Date(retryAt).getTime()) ? retryAt : undefined;
+}
+
+function activeBlock(reason: string | null, now: number): string | null {
+    const retryAt = goQuotaRetryAt(reason);
+    return retryAt === undefined ? reason : retryAt > now ? 'E_QUOTA' : null;
+}
+
+function blockDetails(reason: string | null, now: number) {
+    const retryAt = goQuotaRetryAt(reason);
+    return retryAt !== undefined && retryAt > now
+        ? { retryAt: new Date(retryAt).toISOString(), retryAfterMs: retryAt - now } : {};
+}
+
+function visibleBlock<RecordType extends BudgetRecord | QuotaLimitRecord>(record: RecordType, now: number): RecordType {
+    return { ...record, blockedReason: activeBlock(record.blockedReason, now), ...blockDetails(record.blockedReason, now) };
+}
+
+export function accountingViewAt(view: BudgetView, now = Date.now()): BudgetView {
+    return { ...view, budget: visibleBlock(view.budget, now), quotaLimit: view.quotaLimit ? visibleBlock(view.quotaLimit, now) : null };
+}
+
+function haltReason(previous: string | null, reason: string, retryAt?: number): string {
+    if (reason.startsWith(goQuotaBlockPrefix) || retryAt !== undefined
+        && (reason !== 'E_QUOTA' || !exactAmount(retryAt) || retryAt === 0 || !Number.isFinite(new Date(retryAt).getTime()))) {
+        throw new AgentFault('E_ACCEPTANCE_EVIDENCE', '供应商周期暂停缺少有效恢复时间');
+    }
+    if (retryAt === undefined) return reason;
+    const previousRetryAt = goQuotaRetryAt(previous);
+    if (previous !== null && previousRetryAt === undefined) return previous;
+    return `${goQuotaBlockPrefix}${Math.max(previousRetryAt ?? 0, retryAt)}`;
+}
+
+function quotaLimitDetails(limit: QuotaLimitRecord, now = Date.now()) {
     const { quotaLimitId, currency, maxCostMicros, spentMicros, heldMicros, unsettledCalls, sourceRef } = limit;
-    return { quotaLimitId, currency, maxCostMicros, spentMicros, heldMicros, unsettledCalls: unsettledCalls ?? null, sourceRef };
+    return { quotaLimitId, currency, maxCostMicros, spentMicros, heldMicros, unsettledCalls: unsettledCalls ?? null, sourceRef,
+        ...blockDetails(limit.blockedReason, now) };
 }
 
 function budgetFor(state: AccountingState, rootBudgetId: string): BudgetRecord {
@@ -307,8 +346,9 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
     const state = structuredClone({ ...previous, quotaLimits: previous.quotaLimits ?? {} });
     if (command.type === 'get_quota_limit') {
         const limit = command.quotaLimitId ? state.quotaLimits[key(command.quotaLimitId)] : undefined;
-        return { state, result: { ...(limit ? { quotaLimit: structuredClone(limit) } : {}),
-            quotaLimits: structuredClone(Object.values(state.quotaLimits).filter(value => !command.quotaLimitId || value.quotaLimitId === command.quotaLimitId)), replayed: false } };
+        return { state, result: structuredClone({ ...(limit ? { quotaLimit: visibleBlock(limit, now) } : {}),
+            quotaLimits: Object.values(state.quotaLimits).filter(value => !command.quotaLimitId || value.quotaLimitId === command.quotaLimitId)
+                .map(value => visibleBlock(value, now)), replayed: false }) };
     }
     if (command.type === 'create_quota_limit' || command.type === 'halt_quota_limit') {
         let limit: QuotaLimitRecord;
@@ -334,10 +374,10 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
         } else {
             limit = quotaLimitFor(state, command.quotaLimitId);
             if (!command.reason || !command.evidenceRef) throw new AgentFault('E_ACCEPTANCE_EVIDENCE', '停止供应商总限额需记录原因与证据');
-            limit.blockedReason = command.reason;
+            limit.blockedReason = haltReason(limit.blockedReason, command.reason);
             limit.version++;
         }
-        return { state, result: { quotaLimit: structuredClone(limit), replayed } };
+        return { state, result: { quotaLimit: structuredClone(visibleBlock(limit, now)), replayed } };
     }
     let budget: BudgetRecord;
     let reservation: ReservationRecord | undefined;
@@ -345,8 +385,11 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
     if (command.type === 'halt') {
         budget = budgetFor(state, command.rootBudgetId);
         if (!command.reason || !command.evidenceRef) throw new AgentFault('E_ACCEPTANCE_EVIDENCE', '停止新增付费请求必须记录原因与证据');
-        budget.blockedReason = command.reason;
-        if (budget.quotaLimitId && command.reason === 'E_QUOTA') quotaLimitFor(state, budget.quotaLimitId).blockedReason = command.reason;
+        budget.blockedReason = haltReason(budget.blockedReason, command.reason, command.goQuotaRetryAt);
+        if (budget.quotaLimitId && command.reason === 'E_QUOTA') {
+            const limit = quotaLimitFor(state, budget.quotaLimitId);
+            limit.blockedReason = haltReason(limit.blockedReason, command.reason, command.goQuotaRetryAt);
+        }
         budget.version++;
     } else if (command.type === 'create_budget') {
         const definition = { ...command.definition, mode: command.definition.mode ?? 'hard' };
@@ -367,8 +410,8 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
             if (globalLimit.currency !== definition.currency) throw new AgentFault('E_CURRENCY_MISMATCH', '根预算与供应商总限额币种不同');
             if (globalLimit.amountMode === 'estimated' && definition.mode === 'estimated'
                 && (definition.maxCostMicros === null || definition.maxCostMicros < 1)) throw new AgentFault('BUDGET_REQUIRED', '估计金额累计模式需要根预算的有限正金额');
-            if (globalLimit.blockedReason || globalLimit.overdrawn) {
-                throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额已停止新增请求', quotaLimitDetails(globalLimit));
+            if (activeBlock(globalLimit.blockedReason, now) || globalLimit.overdrawn) {
+                throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额已停止新增请求', quotaLimitDetails(globalLimit, now));
             }
         }
         const existing = state.budgets[key(definition.rootBudgetId)];
@@ -410,8 +453,8 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
         const globalLimit = budget.quotaLimitId ? quotaLimitFor(state, budget.quotaLimitId) : null;
         const estimatedAmountMode = budget.mode === 'estimated' && globalLimit?.amountMode === 'estimated';
         if (!globalLimit && budget.mode !== 'metered' && upper.source !== 'fixture') throw new AgentFault('E_GLOBAL_BUDGET_REQUIRED', '真实模型请求必须关联跨全部根任务的供应商总限额');
-        if (globalLimit && (!globalLimit.quotaScopeIds.includes(command.quotaScopeId) || globalLimit.blockedReason || globalLimit.overdrawn)) {
-            throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额不可用于该账户或已经停止新增请求', quotaLimitDetails(globalLimit));
+        if (globalLimit && (!globalLimit.quotaScopeIds.includes(command.quotaScopeId) || activeBlock(globalLimit.blockedReason, now) || globalLimit.overdrawn)) {
+            throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额不可用于该账户或已经停止新增请求', quotaLimitDetails(globalLimit, now));
         }
         if (globalLimit?.amountMode === 'estimated' && (globalLimit.unsettledCalls ?? 0) > 0) {
             throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商估计金额账本仍有未知收费，先核对原请求', quotaLimitDetails(globalLimit));
@@ -432,7 +475,8 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
             throw new AgentFault('BUDGET_UNBOUNDED', '估计金额累计模式需要有明确来源的有限非零预留');
         }
         if (Date.parse(budget.deadlineAt) <= now) throw new AgentFault('E_BUDGET_DEADLINE', '根预算已经到期');
-        if (budget.blockedReason) throw new AgentFault('E_BUDGET_HALTED', '该根预算已停止新增模型请求', { reason: budget.blockedReason });
+        const reason = activeBlock(budget.blockedReason, now);
+        if (reason) throw new AgentFault('E_BUDGET_HALTED', '该根预算已停止新增模型请求', { reason, ...blockDetails(budget.blockedReason, now) });
         if (globalLimit && globalLimit.spentMicros + globalLimit.heldMicros + (upper.amountMicros ?? 0) > globalLimit.maxCostMicros) {
             rejectBudget('E_GLOBAL_BUDGET_EXCEEDED', '跨全部根任务的供应商总限额不足', globalLimit);
         }
@@ -462,12 +506,14 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
             if (reservation.state === 'dispatched') replayed = true;
             else {
                 if (reservation.state !== 'reserved') throw new AgentFault('E_ATTEMPT_STATE', '该尝试已经发送或结束，不能再次发送');
-                if (Date.parse(budget.deadlineAt) <= now || budget.overdrawn || budget.blockedReason) throw new AgentFault('E_BUDGET_EXCEEDED', '根预算已到期限、超额或停止新增请求');
+                if (Date.parse(budget.deadlineAt) <= now || budget.overdrawn || activeBlock(budget.blockedReason, now)) {
+                    throw new AgentFault('E_BUDGET_EXCEEDED', '根预算已到期限、超额或停止新增请求', blockDetails(budget.blockedReason, now));
+                }
                 if (reservation.expiresAt && Date.parse(reservation.expiresAt) <= now) throw new AgentFault('E_PRICE_UNKNOWN', '实际发送前费用上界已过期');
                 if (budget.quotaLimitId) {
                     const limit = quotaLimitFor(state, budget.quotaLimitId);
-                    if (limit.blockedReason || limit.overdrawn) {
-                        throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额已停止新增请求', quotaLimitDetails(limit));
+                    if (activeBlock(limit.blockedReason, now) || limit.overdrawn) {
+                        throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商总限额已停止新增请求', quotaLimitDetails(limit, now));
                     }
                     if (limit.amountMode === 'estimated' && (limit.unsettledCalls ?? 0) > 0) {
                         throw new AgentFault('E_GLOBAL_BUDGET_HALTED', '供应商估计金额账本仍有未知收费，尚未发送的请求继续保留预留', quotaLimitDetails(limit));
@@ -498,6 +544,12 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
         } else if (command.type === 'settle') {
             if (!exactAmount(command.usageRevision) || command.usageRevision < 1 || reservation.state === 'rejected') {
                 throw new AgentFault('E_USAGE_CONFLICT', 'usage版本或尝试状态无效');
+            }
+            if (command.expectedReservationVersion !== undefined && command.expectedReservationVersion !== reservation.version) {
+                if (reservation.state === 'settled' && command.providerExecutionId === reservation.reportedExecutionId) {
+                    return { state, result: structuredClone({ budget: visibleBlock(budget, now), reservation, replayed: true }) };
+                }
+                throw new AgentFault('E_RECONCILE_STALE', '费用预留已变化，需重新读取原始响应及当前费用记录');
             }
             const narrowed = command.postResponseUpperBound;
             if (narrowed) {
@@ -600,7 +652,8 @@ export function applyAccountingCommand(previous: AccountingState, command: Accou
             updated.version = canonicalJson(oldValue) === canonicalJson(newValue) ? oldVersion : oldVersion + 1;
         }
     }
-    return { state, result: structuredClone({ budget, ...(budget.quotaLimitId ? { quotaLimit: quotaLimitFor(state, budget.quotaLimitId) } : {}),
+    return { state, result: structuredClone({ budget: visibleBlock(budget, now),
+        ...(budget.quotaLimitId ? { quotaLimit: visibleBlock(quotaLimitFor(state, budget.quotaLimitId), now) } : {}),
         ...(reservation ? { reservation } : {}), replayed }) };
 }
 
@@ -625,10 +678,10 @@ export class MemoryAccountingPort implements AccountingPort {
 
     async read(rootBudgetId: string): Promise<BudgetView> {
         await this.queue;
-        return structuredClone({ budget: budgetFor(this.state, rootBudgetId),
+        return structuredClone(accountingViewAt({ budget: budgetFor(this.state, rootBudgetId),
             reservations: Object.values(this.state.reservations).filter(entry => entry.rootBudgetId === rootBudgetId),
             charges: Object.values(this.state.charges).filter(entry => entry.rootBudgetId === rootBudgetId),
-            quotaLimit: budgetFor(this.state, rootBudgetId).quotaLimitId ? quotaLimitFor(this.state, budgetFor(this.state, rootBudgetId).quotaLimitId!) : null });
+            quotaLimit: budgetFor(this.state, rootBudgetId).quotaLimitId ? quotaLimitFor(this.state, budgetFor(this.state, rootBudgetId).quotaLimitId!) : null }, this.now()));
     }
 
     async exportState(): Promise<AccountingState> { await this.queue; return structuredClone(this.state); }

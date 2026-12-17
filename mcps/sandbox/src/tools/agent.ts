@@ -130,6 +130,10 @@ function isAlertState(data: Record<string, unknown> | undefined, nestedRun: Reco
     return check(data) || check(nestedRun);
 }
 
+function previewPrefix(value: string, limit: number): string {
+    return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, '');
+}
+
 function summarizeTailEventLine(event: AgentEvent): string {
     const payload = rec(event.payload);
     const seqTag = event.eventSeq ? `#${event.eventSeq}` : '';
@@ -139,11 +143,11 @@ function summarizeTailEventLine(event: AgentEvent): string {
         const coalesced = typeof payload.coalescedCount === 'number' && payload.coalescedCount > 1
             ? `×${payload.coalescedCount}` : '';
         const textPreview = typeof partial.textDelta === 'string' && partial.textDelta.trim()
-            ? partial.textDelta.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+            ? previewPrefix(partial.textDelta.replace(/\s+/g, ' ').trim(), 80) : '';
         const thoughtPreview = typeof partial.thoughtDelta === 'string' && partial.thoughtDelta.trim()
-            ? `思考:${partial.thoughtDelta.replace(/\s+/g, ' ').trim().slice(0, 50)}` : '';
+            ? `思考:${previewPrefix(partial.thoughtDelta.replace(/\s+/g, ' ').trim(), 50)}` : '';
         const stallMsg = typeof rec(payload.streamStallWarning).message === 'string'
-            ? `告警:${String(rec(payload.streamStallWarning).message).slice(0, 80)}` : '';
+            ? `告警:${previewPrefix(String(rec(payload.streamStallWarning).message), 80)}` : '';
         const detail = [phase, coalesced, stallMsg, textPreview, thoughtPreview].filter(Boolean).join(' · ');
         return `- [${seqTag}] ${event.type}${detail ? ` (${detail})` : ''}`;
     }
@@ -151,6 +155,65 @@ function summarizeTailEventLine(event: AgentEvent): string {
         : typeof payload.phase === 'string' ? payload.phase
             : typeof payload.stepId === 'string' ? `step=${payload.stepId}` : '';
     return `- [${seqTag}] ${event.type}${reason ? ` · ${reason}` : ''}`;
+}
+
+function fitsCompactMcpEnvelope(envelope: unknown): boolean {
+    return Buffer.byteLength(JSON.stringify(envelope), 'utf8') <= COMPACT_MCP_TARGET_BYTES;
+}
+
+function minimalObserveEnvelope(result: RpcResult, data: Record<string, unknown>, nestedRun: Record<string, unknown>, visibleChars: number, eventCount: number) {
+    const artifacts = Array.isArray(data.resultArtifacts) ? data.resultArtifacts.map(rec) : [];
+    const artifactRefs: Record<string, unknown>[] = [];
+    const run: Record<string, unknown> = {};
+    const structuredData: Record<string, unknown> = {
+        run, view: data.view, source: 'runtime_event_log', final: data.final === true, partial: data.partial === true, hasMore: data.hasMore === true,
+        mcpPreviewTruncated: true, visibleTextOmitted: visibleChars > 0, visibleTextChars: visibleChars, events: [], eventsOmitted: eventCount,
+        resultArtifacts: artifactRefs, resultArtifactCount: artifacts.length,
+    };
+    const structuredContent: RpcResult = { ok: true, data: structuredData };
+    const message = { type: 'text' as const, text: '执行观察超出预览上限，已保留执行定位和原件引用；可读原件或用 runs.observe 的 full 视图查完整内容。' };
+    const envelope = { content: [message], structuredContent, isError: false };
+    const keep = (target: Record<string, unknown>, key: string, value: unknown): boolean => {
+        if (value === undefined) return false;
+        target[key] = value;
+        if (fitsCompactMcpEnvelope(envelope)) return true;
+        delete target[key];
+        return false;
+    };
+    for (const key of ['conversationId', 'runId', 'state', 'resultStatus', 'cleanupState'] as const) keep(run, key, nestedRun[key]);
+    for (const key of ['resultRef', 'failureArtifact'] as const) {
+        const reference = rec(data[key]);
+        if (typeof reference.artifactId !== 'string') continue;
+        if (!keep(structuredData, key, reference)) keep(structuredData, key, {
+            method: 'conversations.readArtifact', conversationId: reference.conversationId ?? run.conversationId, artifactId: reference.artifactId,
+        });
+    }
+    for (const key of ['nextCursor', 'snapshotCursor', 'textThroughCursor'] as const) keep(structuredData, key, data[key]);
+    for (const artifact of artifacts.slice(0, 8)) {
+        if (typeof artifact.artifactId !== 'string' || !artifact.artifactId) continue;
+        const reference = { artifactId: artifact.artifactId };
+        artifactRefs.push(reference);
+        if (!fitsCompactMcpEnvelope(envelope)) { artifactRefs.pop(); break; }
+        keep(reference, 'mime', artifact.mime);
+    }
+    keep(run, 'runEpoch', nestedRun.runEpoch);
+    keep(run, 'phase', nestedRun.phase);
+    keep(run, 'stopReason', nestedRun.stopReason);
+    keep(structuredContent as unknown as Record<string, unknown>, 'eventCursor', result.eventCursor);
+    const refs = [typeof run.runId === 'string' ? `runId=${run.runId}` : '',
+        ...(['resultRef', 'failureArtifact'] as const).map(key => {
+            const artifactId = rec(structuredData[key]).artifactId;
+            return typeof artifactId === 'string' ? `${key}=${artifactId}` : '';
+        })].filter(Boolean);
+    if (refs.length) {
+        const previous = message.text;
+        message.text += '\n\n' + refs.join(' · ');
+        if (!fitsCompactMcpEnvelope(envelope)) message.text = previous;
+    }
+    return fitsCompactMcpEnvelope(envelope) ? envelope : {
+        content: [{ type: 'text' as const, text: '执行观察超出预览上限，请用原会话与执行号查询 full 视图。' }],
+        structuredContent: { ok: true, data: { mcpPreviewTruncated: true, events: [] } }, isError: false,
+    };
 }
 
 function presentCompactObserveResult(result: RpcResult, data: Record<string, unknown>, nestedRun: Record<string, unknown>) {
@@ -201,9 +264,9 @@ function presentCompactObserveResult(result: RpcResult, data: Record<string, unk
         }
 
         if (visibleRaw) {
-            const clipped = visibleRaw.length > maxVisibleChars;
-            const snippet = clipped
-                ? `${visibleRaw.slice(0, maxVisibleChars)}\n...（可见正文已裁剪至 ${maxVisibleChars}/${visibleRaw.length} 字符${typeof resultRef.artifactId === 'string' ? `，完整原件见 ${resultRef.artifactId}` : ''}）`
+            const visiblePrefix = previewPrefix(visibleRaw, maxVisibleChars);
+            const snippet = visiblePrefix.length < visibleRaw.length
+                ? `${visiblePrefix}\n...（可见正文已裁剪至 ${visiblePrefix.length}/${visibleRaw.length} 字符${typeof resultRef.artifactId === 'string' ? `，完整原件见 ${resultRef.artifactId}` : ''}）`
                 : visibleRaw;
             lines.push(`#### 可见正文\n${snippet}`);
         } else if (data.resultPreviewTruncated === true && typeof resultRef.artifactId === 'string') {
@@ -243,7 +306,7 @@ function presentCompactObserveResult(result: RpcResult, data: Record<string, unk
     const buildStructured = (opts: { omitVisibleText: boolean; maxEvents: number; stripStepSamples: boolean }) => {
         const { presentation: _ignoredPresentation, ...restResult } = result;
         const { visibleText: _vt, events: _ev, run: _run, ...restData } = data;
-        const eventsForStruct = view === 'tail' ? compactedEvents.slice(-opts.maxEvents) : [];
+        const eventsForStruct = view === 'tail' && opts.maxEvents > 0 ? compactedEvents.slice(-opts.maxEvents) : [];
         return {
             ...restResult,
             data: {
@@ -273,14 +336,14 @@ function presentCompactObserveResult(result: RpcResult, data: Record<string, unk
             stripStepSamples: plan.stripSamples,
         });
         const envelope = { content: [{ type: 'text' as const, text }], structuredContent, isError: false };
-        if (Buffer.byteLength(JSON.stringify(envelope), 'utf8') <= COMPACT_MCP_TARGET_BYTES) {
-            return envelope;
-        }
+        if (fitsCompactMcpEnvelope(envelope)) return envelope;
     }
 
     const fallbackText = buildText(600, 2);
     const fallbackStructured = buildStructured({ omitVisibleText: true, maxEvents: 0, stripStepSamples: true });
-    return { content: [{ type: 'text' as const, text: fallbackText }], structuredContent: fallbackStructured, isError: false };
+    const fallback = { content: [{ type: 'text' as const, text: fallbackText }], structuredContent: fallbackStructured, isError: false };
+    return fitsCompactMcpEnvelope(fallback)
+        ? fallback : minimalObserveEnvelope(result, data, nestedRun, visibleRaw.length, rawEvents.length);
 }
 
 function presentExportResult(result: RpcResult, data: Record<string, unknown>) {
@@ -360,7 +423,7 @@ export function registerAgent(server: McpServer): void {
         + '普通资料按当前账号权限读取，写入限批准根，危险动作交主调用方批准。内部子任务默认关闭，明确启用后最多一层，规则、模型、权限及预算由主调用方指定；内部模型禁止调用模型类MCP工具。'
         + '写命令保留稳定clientCommandId；临时新建省略时由共同客户端取得服务端命令号，显式旧号沿原号查询。控制租约由共同客户端取得，接管须显式takeover。'
         + '费用默认hard；只有新累计额度definition.amountMode=estimated与根budget.costMode=estimated同时显式时才按估计运行，单次实际费用可超过估计。estimated累计额度的未知费用保留原预留并阻止同额度新增预留和派发。'
-        + '未知结果先查原回执、执行及预算，停止自动重发。runs.cancel的acknowledgeUnknown=true仅在所属资源确认释放后结束本地等待，waitEnded=true时原结果和费用未知继续保留。'
+        + '模型请求断线后，核心按条件查单或在预算内有限重连。仍未知时先查原回执、执行及预算，不重复提交工具动作。runs.cancel的acknowledgeUnknown=true仅在所属资源确认释放后结束本地等待，waitEnded=true时原结果和费用未知继续保留。'
         + '命令、规则选择、保存与恢复示例见包内src/agent-cli/README.md。';
     const handler = trackColdWorkerCall(async (params: unknown) => {
         touchActivity();

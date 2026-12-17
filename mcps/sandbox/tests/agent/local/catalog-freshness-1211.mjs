@@ -140,12 +140,12 @@ test('failed refresh preserves catalogue, distinguishes roles, redacts remote er
     });
     await assert.rejects(sample.read({ role: '压缩模型' }), /压缩模型 demo-pro/);
     await assert.rejects(sample.read(), { code: 'E_CAPABILITY_UNKNOWN' });
-    assert.equal(sample.requests.length, 2);
+    assert.equal(sample.requests.length, 4);
     assert.deepEqual(await sample.port.read(profileId), catalog);
     sample.setStatus(200);
     await sample.provider.refreshModels(profileId);
     assert.notEqual((await sample.read()).catalog.catalogVersion, catalog.catalogVersion);
-    assert.equal(sample.requests.length, 3);
+    assert.equal(sample.requests.length, 5);
 });
 
 test('recovery after cooldown, disabled discovery and cancellation remain separate', async () => {

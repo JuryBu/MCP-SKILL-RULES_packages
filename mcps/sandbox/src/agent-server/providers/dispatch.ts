@@ -8,10 +8,11 @@ import { freezeOwned, prepareAttempt } from './assemble.js';
 import { attemptTimeout, safeTransportCause } from './http.js';
 import { ProviderFault } from './types.js';
 import { sharedQuotaScheduler } from './quota.js';
-import { failureHasExecutionEvidence } from './failure-accounting.js';
+import { originalResponseId, preserveUnknown, retainObservedUsage, retryDelay, retryDisposition } from './attempt-recovery.js';
+import type { RetryProgress } from './attempt-recovery.js';
 import { assertProfileCanSend } from '../profiles/dispatch-policy.js';
 import type { ProfileSpend } from '../profiles/dispatch-policy.js';
-import type { ProviderProfile, ProviderProtocol } from './types.js';
+import type { ProviderProfile } from './types.js';
 import type { QuotaScheduler } from './quota.js';
 import type { Acceptance, HttpTransport, LookupResult, NormalizedResponse, ProviderAdapter, ProviderAttempt, ProviderPartial, RawProviderResponse, RequestSnapshot } from './types.js';
 
@@ -28,7 +29,7 @@ export type PreparedDispatch = { status: 'send' } | { status: 'committed'; respo
 
 export interface DispatchJournalPort {
     prepareAttempt(attempt: ProviderAttempt, upperBound: UpperBound): Promise<PreparedDispatch>;
-    commitResponse(attempt: ProviderAttempt, response: NormalizedResponse): Promise<{ canExecuteTools: boolean }>;
+    commitResponse(attempt: ProviderAttempt, response: NormalizedResponse): Promise<{ canExecuteTools: boolean; acceptedForAction?: false }>;
     recordFailure(attempt: ProviderAttempt, failure: RecordedFailure): Promise<void>;
     recordPartial?(attempt: ProviderAttempt, partial: ProviderPartial): Promise<void>;
 }
@@ -41,8 +42,9 @@ interface AttemptOptions {
     signal?: AbortSignal;
     stopNewRequests?: AbortSignal;
     attemptId?: string;
+    onAttemptReserved?: (attempt: ProviderAttempt) => Promise<void>;
     onPartial?: (attempt: ProviderAttempt, partial: ProviderPartial) => void | Promise<void>;
-    onRetry?: (waiting: boolean, details: { provider: ProviderProtocol; retryAfterMs: number; retryNumber: number; maxRetries: number }) => Promise<void>;
+    onRetry?: (waiting: boolean, details: RetryProgress) => Promise<void>;
 }
 
 export interface DispatchOptions {
@@ -56,7 +58,7 @@ export interface DispatchOptions {
     quotaScheduler?: QuotaScheduler;
     onPartial?: (attempt: ProviderAttempt, partial: ProviderPartial) => void | Promise<void>;
     readProfileForDispatch?: (profileId: string) => Promise<ProviderProfile | null>;
-    readProfileSpend?: (profileId: string) => Promise<ProfileSpend>;
+    readProfileSpend?: (profileId: string, excludeAttemptId?: string) => Promise<ProfileSpend>;
 }
 
 export function abortableSleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
@@ -111,6 +113,7 @@ export class ProviderDispatcher {
     private readonly now: () => number;
     private readonly sleep: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
     private readonly maxAttempts: number;
+    private readonly inFlightActions = new Set<string>();
 
     constructor(private readonly options: DispatchOptions) {
         this.now = options.now ?? Date.now;
@@ -121,10 +124,10 @@ export class ProviderDispatcher {
         }
     }
 
-    private async checkProfile(snapshot: RequestSnapshot): Promise<void> {
+    private async checkProfile(snapshot: RequestSnapshot, excludeAttemptId?: string): Promise<void> {
         const profile = this.options.readProfileForDispatch ? await this.options.readProfileForDispatch(snapshot.profile.profileId) : snapshot.profile;
         if (!profile) throw new ProviderFault('E_PROFILE_DISABLED', '此API配置已在本地停用', { acceptance: 'not_sent' });
-        const spend = profile.dispatchPolicy?.maxCumulativeCost ? await this.options.readProfileSpend?.(profile.profileId) : undefined;
+        const spend = profile.dispatchPolicy?.maxCumulativeCost ? await this.options.readProfileSpend?.(profile.profileId, excludeAttemptId) : undefined;
         assertProfileCanSend(profile, spend, this.now());
     }
 
@@ -169,13 +172,84 @@ export class ProviderDispatcher {
         const queueSignal = options.signal && options.stopNewRequests
             ? AbortSignal.any([options.signal, options.stopNewRequests])
             : (options.signal ?? options.stopNewRequests);
-        return (this.options.quotaScheduler ?? sharedQuotaScheduler).run(snapshot.profile.quotaScopeId,
-            () => this.executeWithinQuota(adapter, snapshot, rootBudgetId, upperBound, options),
-            { signal: queueSignal, deadlineAt: snapshot.deadlineAt });
+        const action = JSON.stringify([snapshot.conversationId, snapshot.runId, snapshot.runEpoch, snapshot.actionId]);
+        if (this.inFlightActions.has(action)) throw new AgentFault('E_ACTION_IN_PROGRESS', '原步骤正在等待结果，请继续观察原任务');
+        this.inFlightActions.add(action);
+        const recovery: { unresolved?: ProviderFault } = {};
+        try {
+            return await (this.options.quotaScheduler ?? sharedQuotaScheduler).run(snapshot.profile.quotaScopeId,
+                () => this.executeWithinQuota(adapter, snapshot, rootBudgetId, upperBound, options, recovery),
+                { signal: queueSignal, deadlineAt: snapshot.deadlineAt });
+        } catch (error) {
+            if (recovery.unresolved && !(error instanceof ProviderFault && ['accepted', 'unknown'].includes(error.acceptance))) {
+                throw preserveUnknown(recovery.unresolved, error);
+            }
+            throw error;
+        } finally {
+            this.inFlightActions.delete(action);
+        }
+    }
+
+    private async waitForRetry(options: AttemptOptions, details: RetryProgress): Promise<void> {
+        const signal = options.signal && options.stopNewRequests
+            ? AbortSignal.any([options.signal, options.stopNewRequests]) : options.signal ?? options.stopNewRequests;
+        try {
+            await options.onRetry?.(true, details);
+            await this.sleep(details.retryAfterMs, signal);
+            if (signal?.aborted) throw new ProviderFault('E_CANCELLED', '已停止等待', { acceptance: 'not_sent' });
+        } finally {
+            await options.onRetry?.(false, details);
+        }
+    }
+
+    private async tryOriginal(adapter: ProviderAdapter, attempt: ProviderAttempt, fault: ProviderFault,
+        observedId: string | undefined, options: AttemptOptions): Promise<NormalizedResponse | undefined> {
+        const providerResponseId = originalResponseId(fault, observedId);
+        if (!adapter.supportsResponseLookup || !providerResponseId || !['accepted', 'unknown'].includes(fault.acceptance)
+            || options.signal?.aborted || fault.code === 'E_CANCELLED' || fault.code === 'E_COMMIT_UNKNOWN'
+            || options.stopNewRequests?.aborted || attempt.snapshot.profile.remoteRetention !== 'allowed') return;
+        const signal = options.signal && options.stopNewRequests
+            ? AbortSignal.any([options.signal, options.stopNewRequests]) : options.signal ?? options.stopNewRequests;
+        try {
+            const found = await this.lookup(adapter, attempt, signal, {
+                providerResponseId, onRetry: options.onRetry, retryAfterMs: fault.retryAfterMs });
+            if (found.status === 'found') return retainObservedUsage(found.response, fault);
+            if (fault.details) fault.details.lookupStatus = found.status;
+        } catch (error) {
+            if (fault.details) fault.details.lookupStatus = error instanceof AgentFault ? error.code : 'unavailable';
+        }
+        return;
+    }
+
+    private async recordAndBackOff(attempt: ProviderAttempt, fault: ProviderFault, options: AttemptOptions,
+        index: number, sawPartial: boolean, recovery: { unresolved?: ProviderFault }): Promise<void> {
+        const { snapshot } = attempt;
+        await this.recordFailure(attempt, { error: { ...fault.toJSON(), actionId: snapshot.actionId, attemptId: attempt.attemptId },
+            acceptance: fault.acceptance, ...(fault.rawResponse ? { rawResponse: fault.rawResponse } : {}),
+            ...(fault.partialResponse ? { partialResponse: fault.partialResponse } : {}), ...(fault.usage ? { usage: fault.usage } : {}) });
+        const disposition = retryDisposition(snapshot, fault, sawPartial);
+        if (!disposition || index + 1 >= this.maxAttempts || options.signal?.aborted || options.stopNewRequests?.aborted) throw fault;
+        if (disposition === 'reserved') recovery.unresolved = fault;
+        const wait = retryDelay(index, this.options.random?.() ?? Math.random(), fault.retryAfterMs);
+        if (this.now() + wait >= Date.parse(snapshot.deadlineAt) || wait > 2_147_483_647) {
+            if (recovery.unresolved) throw recovery.unresolved;
+            throw new ProviderFault('E_RETRY_DEADLINE', '服务商要求等待的时间超过了本次时限，已停止重试', {
+                acceptance: fault.acceptance, retryAfterMs: wait, httpStatus: fault.httpStatus,
+                attemptId: attempt.attemptId, actionId: snapshot.actionId, nativeCode: fault.nativeCode,
+                transportPhase: fault.transportPhase, transportCause: fault.transportCause });
+        }
+        try {
+            await this.waitForRetry(options, { provider: snapshot.profile.protocol, retryAfterMs: wait,
+                retryNumber: index + 1, maxRetries: this.maxAttempts - 1, previousAttemptId: attempt.attemptId,
+                operation: 'resubmit', ...(disposition === 'reserved' ? { previousAcceptanceUnknown: true } : {}) });
+        } catch (error) {
+            if (options.stopNewRequests?.aborted && !options.signal?.aborted) throw fault;
+            throw error;
+        }
     }
 
     private async executeWithinQuota(adapter: ProviderAdapter, snapshot: RequestSnapshot, rootBudgetId: string, upperBound: UpperBound,
-        options: AttemptOptions): Promise<NormalizedResponse> {
+        options: AttemptOptions, recovery: { unresolved?: ProviderFault }): Promise<NormalizedResponse> {
         adapter.validate(snapshot);
         for (let index = 0; index < this.maxAttempts; index++) {
             await this.checkProfile(snapshot);
@@ -191,20 +265,31 @@ export class ProviderDispatcher {
             let response: NormalizedResponse;
             let adapterEntered = false;
             let transportEntered = false;
+            let sawPartial = false;
+            let observedId: string | undefined;
             const trackedTransport: HttpTransport = { request: (request, signal) => {
                 transportEntered = true;
                 return this.options.transport.request(request, signal);
             } };
             try {
+                if (options.onAttemptReserved) {
+                    try { await options.onAttemptReserved(attempt); }
+                    catch {
+                        throw new ProviderFault('E_DISPATCH_LINK', '未能保存本次请求的恢复编号，已停止发送',
+                            { acceptance: 'not_sent', phase: 'prepared', transportPhase: 'preflight' });
+                    }
+                }
                 const send = async (credential?: string): Promise<NormalizedResponse> => {
+                    adapterEntered = true;
+                    await this.checkProfile(snapshot, attempt.attemptId);
                     if (options.signal?.aborted) throw new ProviderFault('E_CANCELLED', '请求发送前已取消', { acceptance: 'not_sent' });
                     if (options.stopNewRequests?.aborted) throw new ProviderFault('E_CANCELLED', '已停止发起新请求，在途请求继续收尾', { acceptance: 'not_sent' });
                     attemptTimeout(attempt, this.now());
                     const expiry = upperBound.expiresAt ?? snapshot.pricingSnapshot?.expiresAt ?? snapshot.price?.expiresAt;
                     if (expiry && Date.parse(expiry) <= this.now()) throw new ProviderFault('E_PRICE_UNKNOWN', '实际发送前费用上界已过期', { acceptance: 'not_sent' });
-                    adapterEntered = true;
-                    await this.checkProfile(snapshot);
                     return adapter.send(attempt, { transport: trackedTransport, credential, conversationId: snapshot.conversationId, onPartial: async partial => {
+                        sawPartial = true;
+                        if (partial.providerResponseId) observedId ??= partial.providerResponseId;
                         await this.options.journal.recordPartial?.(attempt, partial);
                         await options.onPartial?.(attempt, partial);
                         await this.options.onPartial?.(attempt, partial);
@@ -220,59 +305,17 @@ export class ProviderDispatcher {
                     ? new ProviderFault(error instanceof AgentFault ? error.code : adapterEntered ? 'E_TRANSPORT_UNSENT' : 'E_SECRET_BACKEND', '请求发送前的准备未完成',
                         { acceptance: 'not_sent', phase: 'prepared', transportPhase: 'preflight', transportCause: safeTransportCause(error) })
                     : asProviderFault(error), attempt);
-                await this.recordFailure(attempt, { error: { ...fault.toJSON(), actionId: snapshot.actionId, attemptId: attempt.attemptId },
-                    acceptance: fault.acceptance, ...(fault.rawResponse ? { rawResponse: fault.rawResponse } : {}),
-                    ...(fault.partialResponse ? { partialResponse: fault.partialResponse } : {}), ...(fault.usage ? { usage: fault.usage } : {}) });
-                const retryable = ['not_sent', 'rejected'].includes(fault.acceptance) && fault.retryable && !failureHasExecutionEvidence(fault)
-                    && (fault.code === 'E_TRANSPORT_UNSENT'
-                        ? fault.acceptance === 'not_sent'
-                        : ['E_RATE_LIMIT', 'E_PROVIDER_TEMPORARY'].includes(fault.code))
-                    && index + 1 < this.maxAttempts;
-                if (!retryable || options.stopNewRequests?.aborted) throw fault;
-                const random = Math.max(0, Math.min(1, this.options.random?.() ?? Math.random()));
-                const provider = snapshot.profile.protocol;
-                let wait: number;
-                if (fault.code === 'E_TRANSPORT_UNSENT' && fault.acceptance === 'not_sent') {
-                    const baseDelay = index === 0 ? 400 : 1000 * 2 ** (index - 1);
-                    const jitterSpan = index === 0 ? 300 : 600 * 2 ** (index - 1);
-                    wait = Math.max(baseDelay + Math.floor(random * jitterSpan), fault.retryAfterMs ?? 0);
-                } else {
-                    const jitter = Math.floor(random * Math.min(30_000, 1000 * 2 ** index));
-                    const backoff = provider === 'gemini' && fault.acceptance === 'rejected' ? 2000 * 2 ** index : 0;
-                    wait = Math.max(backoff + jitter, fault.retryAfterMs ?? 0);
+                const original = await this.tryOriginal(adapter, attempt, fault, observedId, options);
+                if (!original) {
+                    await this.recordAndBackOff(attempt, fault, options, index, sawPartial, recovery);
+                    continue;
                 }
-                if (this.now() + wait >= Date.parse(snapshot.deadlineAt)) {
-                    throw new ProviderFault('E_RETRY_DEADLINE', '服务商要求等待的时间超过了本次时限，已停止重试', {
-                        acceptance: fault.acceptance, retryAfterMs: wait, httpStatus: fault.httpStatus,
-                        attemptId: attempt.attemptId, actionId: snapshot.actionId, nativeCode: fault.nativeCode,
-                        transportPhase: fault.transportPhase, transportCause: fault.transportCause });
-                }
-                const details = { provider, retryAfterMs: wait, retryNumber: index + 1, maxRetries: this.maxAttempts - 1 };
-                await options.onRetry?.(true, details);
-                const retrySignal = options.signal && options.stopNewRequests
-                    ? AbortSignal.any([options.signal, options.stopNewRequests])
-                    : (options.signal ?? options.stopNewRequests);
-                let retryEndedNotified = false;
-                try {
-                    await this.sleep(wait, retrySignal);
-                } catch (sleepError) {
-                    retryEndedNotified = true;
-                    try { await options.onRetry?.(false, details); } catch {}
-                    if (options.stopNewRequests?.aborted && !options.signal?.aborted) throw fault;
-                    throw sleepError;
-                } finally {
-                    if (!retryEndedNotified) {
-                        await options.onRetry?.(false, details);
-                    }
-                }
-                if (options.stopNewRequests?.aborted) throw fault;
-                continue;
+                response = original;
             }
             response = routeChecked(snapshot, response);
+            let committed: Awaited<ReturnType<DispatchJournalPort['commitResponse']>>;
             try {
-                const committed = await this.options.journal.commitResponse(attempt, response);
-                return freezeOwned({ ...response, canExecuteTools: response.canExecuteTools && committed.canExecuteTools
-                    && !options.signal?.aborted });
+                committed = await this.options.journal.commitResponse(attempt, response);
             } catch {
                 const fault = new ProviderFault('E_COMMIT_UNKNOWN', '远端结果已收到，本地提交尚未确认，保留原尝试并停止工具执行',
                     { acceptance: 'accepted', attemptId: attempt.attemptId, actionId: snapshot.actionId });
@@ -280,29 +323,59 @@ export class ProviderDispatcher {
                     acceptance: 'accepted', rawResponse: response.raw, usage: response.usage });
                 throw fault;
             }
+            if (committed.acceptedForAction === false) {
+                throw new ProviderFault('E_RESPONSE_SUPERSEDED', '原步骤已不再等待这份回答，已保留回执和费用，不执行其中的工具',
+                    { acceptance: 'accepted', attemptId: attempt.attemptId, actionId: snapshot.actionId });
+            }
+            return freezeOwned({ ...response, canExecuteTools: response.canExecuteTools && committed.canExecuteTools
+                && !options.signal?.aborted });
         }
         throw new AgentFault('E_ATTEMPT_LIMIT', '本动作已达到提交上限');
     }
 
     async lookup(adapter: ProviderAdapter, attempt: ProviderAttempt, signal?: AbortSignal,
-        options: { providerResponseId?: string } = {}): Promise<LookupResult> {
+        options: { providerResponseId?: string; onRetry?: AttemptOptions['onRetry']; retryAfterMs?: number } = {}): Promise<LookupResult> {
         const waits = [2000, 5000, 15_000];
         const query = async (): Promise<LookupResult> => {
-            const lookup = async (credential?: string): Promise<LookupResult> => adapter.lookup({ attemptId: attempt.attemptId,
-                ...(options.providerResponseId ? { providerResponseId: options.providerResponseId } : {}), snapshot: attempt.snapshot },
-            { transport: this.options.transport, credential }, signal);
+            const lookup = async (credential?: string): Promise<LookupResult> => {
+                if (signal?.aborted) throw new ProviderFault('E_CANCELLED', '已停止查原单', { acceptance: 'not_sent' });
+                const timeout = attemptTimeout(attempt, this.now());
+                const limited = AbortSignal.timeout(timeout);
+                return adapter.lookup({ attemptId: attempt.attemptId, snapshot: attempt.snapshot,
+                    ...(options.providerResponseId ? { providerResponseId: options.providerResponseId } : {}) },
+                { transport: this.options.transport, credential }, signal ? AbortSignal.any([signal, limited]) : limited);
+            };
             if (!attempt.snapshot.profile.credentialRef) return lookup();
             if (!this.options.credentials) throw new ProviderFault('E_SECRET_BACKEND', '原结果查询缺少受保护凭据端口', { acceptance: 'not_sent' });
             return this.options.credentials.withCredential(attempt.snapshot.profile.credentialRef, attempt.snapshot.credentialGeneration, lookup);
         };
-        let result = await query();
-        for (const wait of waits) {
-            if (result.status !== 'pending') return result.status === 'found'
-                ? { status: 'found', response: routeChecked(attempt.snapshot, result.response) } : result;
-            if (this.now() + wait >= Date.parse(attempt.snapshot.deadlineAt)) break;
-            await this.sleep(wait, signal);
-            result = await query();
+        let result: LookupResult = { status: 'pending' };
+        let minimum = options.retryAfterMs ?? 0;
+        for (const [index, scheduled] of waits.entries()) {
+            const wait = Math.max(scheduled, minimum);
+            minimum = 0;
+            if (signal?.aborted || wait > 2_147_483_647 || this.now() + wait >= Date.parse(attempt.snapshot.deadlineAt)) break;
+            await this.waitForRetry({ signal, onRetry: options.onRetry }, { provider: attempt.snapshot.profile.protocol,
+                operation: 'lookup', previousAttemptId: attempt.attemptId, retryNumber: index + 1,
+                maxRetries: waits.length, retryAfterMs: wait });
+            if (signal?.aborted || this.now() >= Date.parse(attempt.snapshot.deadlineAt)) break;
+            try {
+                result = await query();
+            } catch (error) {
+                if (signal?.aborted || index + 1 === waits.length || !(error instanceof ProviderFault)
+                    || (!error.retryable && error.code !== 'E_RESULT_UNKNOWN')) throw error;
+                minimum = error.retryAfterMs ?? 0;
+                continue;
+            }
+            if (result.status === 'pending') continue;
+            if (result.status !== 'found') return result;
+            if (result.response.attemptId !== attempt.attemptId
+                || options.providerResponseId && result.response.providerResponseId !== options.providerResponseId) {
+                throw new AgentFault('E_RESPONSE_IDENTITY', '原单查询返回了不同的请求标识，已停止采用结果');
+            }
+            if (!result.response.complete) return { status: 'pending' };
+            return { status: 'found', response: routeChecked(attempt.snapshot, result.response) };
         }
-        return result.status === 'found' ? { status: 'found', response: routeChecked(attempt.snapshot, result.response) } : result;
+        return result;
     }
 }

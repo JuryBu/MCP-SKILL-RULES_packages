@@ -28,6 +28,18 @@ const RETRYABLE_UNSENT_CODES = new Set([
     'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN',
     'EPIPE', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_CLOSED', 'UND_ERR_DESTROYED', 'UND_ERR_ABORTED',
 ]);
+const RECONNECTABLE_HEADERS_CODES = new Set([
+    'ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET',
+]);
+const TEMPORARY_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 529]);
+const RATE_LIMIT_MARKERS = new Set(['rate_limit_error', 'rate_limit_exceeded', 'too_many_requests']);
+const AUTH_FAILURE_MARKERS = new Set(['invalid_api_key', 'invalid_token', 'authentication_error', 'authorization_error',
+    'unauthenticated', 'permission_error', 'permission_denied', 'access_denied']);
+const SAFETY_REFUSAL_MARKERS = new Set(['safety', 'safety_error', 'safety_violation', 'content_filter', 'content_filter_error',
+    'content_policy_violation', 'policy_violation', 'refused', 'refusal', 'blocked']);
+const INVALID_REQUEST_MARKERS = new Set(['invalid_request', 'invalid_request_error', 'invalid_argument',
+    'request_too_large', 'validation_error', 'unprocessable_entity']);
+const CANCELLED_MARKERS = new Set(['cancelled', 'canceled', 'request_cancelled', 'request_canceled']);
 
 function errorField(error: unknown, key: string): unknown {
     try { return error && typeof error === 'object' ? (error as Record<string, unknown>)[key] : undefined; }
@@ -97,13 +109,19 @@ export function transportFailure(error: unknown, input: {
     }
     const unsent = preflightUnsent;
     const accepted = !unsent && input.httpStatus !== undefined && input.httpStatus >= 200 && input.httpStatus < 300;
+    const reconnectable = input.phase === 'fetch_invoked' && input.httpStatus === undefined
+        && !input.aborted && !input.timedOut && cause.name !== 'AbortError'
+        && resolvedTelemetry?.observedByChannel === true && resolvedTelemetry.subPhase === 'awaiting_headers'
+        && (resolvedTelemetry.bytesWritten ?? 0) > 0
+        && [cause.code, cause.causeCode].some(code => typeof code === 'string' && RECONNECTABLE_HEADERS_CODES.has(code));
     const message = unsent ? '请求发送前的网络准备或参数校验未完成'
         : input.timedOut ? '网络请求超时，远端受理状态待核实，保留原尝试及费用预留'
         : input.aborted ? '请求已取消，远端受理状态待核实，保留原尝试及费用预留'
+        : reconnectable ? '请求已写出，等待响应头时连接中断，原尝试及费用预留继续保留'
         : '网络请求结果未知，保留原尝试及费用预留';
     return new ProviderFault(unsent ? 'E_TRANSPORT_UNSENT' : 'E_RESULT_UNKNOWN', message,
         { acceptance: unsent ? 'not_sent' : accepted ? 'accepted' : 'unknown', phase: unsent ? 'prepared' : accepted ? 'accepted' : 'dispatching',
-            httpStatus: input.httpStatus, transportPhase: input.phase, transportCause: cause, retryable: false });
+            httpStatus: input.httpStatus, transportPhase: input.phase, transportCause: cause, retryable: reconnectable });
 }
 
 function validateHttpRequest(request: HttpRequest): number {
@@ -188,6 +206,7 @@ export class FetchTransport implements HttpTransport {
             });
             transportPhase = 'response_headers';
             try { request.onPhase?.(transportPhase, { httpStatus: status }); } catch {}
+            controller.signal.throwIfAborted();
             const declared = Number(response.headers.get('content-length'));
             if (Number.isFinite(declared) && declared > maximum) {
                 await response.body?.cancel();
@@ -212,12 +231,14 @@ export class FetchTransport implements HttpTransport {
                         }
                         chunks.push(item.value);
                         await request.onChunk?.(item.value, { status, headers });
+                        controller.signal.throwIfAborted();
                     }
                 } catch (error) {
                     await reader.cancel().catch(() => {});
                     throw error;
                 } finally { reader.releaseLock(); }
             }
+            controller.signal.throwIfAborted();
             return { status, headers, body: Buffer.concat(chunks).toString('utf8') };
         } catch (error) {
             controller.abort();
@@ -259,11 +280,14 @@ export function attemptTimeout(attempt: ProviderAttempt, now = Date.now()): numb
 }
 
 export function parseRetryAfter(value: string | undefined, now = Date.now()): number | undefined {
-    if (!value) return undefined;
-    const seconds = Number(value);
-    if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1000);
-    const timestamp = Date.parse(value);
+    const delay = value?.trim() ?? '';
+    if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(delay)) return delayMilliseconds(Number(delay));
+    const timestamp = /^[A-Za-z]{3}/.test(delay) ? Date.parse(delay) : NaN;
     return Number.isFinite(timestamp) ? Math.max(0, timestamp - now) : undefined;
+}
+
+function delayMilliseconds(seconds: number): number {
+    return Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(seconds * 1_000));
 }
 
 function modelUnavailableReason(httpStatus: number, native: JsonObject | null): string | undefined {
@@ -280,11 +304,11 @@ function modelUnavailableReason(httpStatus: number, native: JsonObject | null): 
 }
 
 function providerPolicyReason(httpStatus: number, native: JsonObject | null): string | undefined {
-    if (![400, 403, 451].includes(httpStatus) || !native) return undefined;
+    if (!native) return undefined;
     const code = `${stringValue(native.code) ?? ''} ${stringValue(native.type) ?? ''}`;
     const message = (stringValue(native.message) ?? '').slice(0, 4096);
     if (/unsupported_country|region_restricted|country_region_territory|geographic_restriction|location_not_supported/i.test(code)
-        || /(?:not (?:available|supported)|unavailable|restricted|blocked).{0,80}(?:your (?:region|country|location)|(?:in|from) (?:this|your|the current) (?:region|country|location))|(?:your (?:region|country|location)|(?:current|account) region).{0,80}(?:not supported|restricted|blocked|unavailable)/i.test(message)) {
+        || [400, 403, 451].includes(httpStatus) && /(?:not (?:available|supported)|unavailable|restricted|blocked).{0,80}(?:your (?:region|country|location)|(?:in|from) (?:this|your|the current) (?:region|country|location))|(?:your (?:region|country|location)|(?:current|account) region).{0,80}(?:not supported|restricted|blocked|unavailable)/i.test(message)) {
         return 'provider_region_restriction';
     }
     return undefined;
@@ -313,77 +337,116 @@ function geminiRetryDelay(error: JsonObject | null): number | undefined {
         const detail = objectValue(value);
         if (detail?.['@type'] !== 'type.googleapis.com/google.rpc.RetryInfo') continue;
         const match = /^(\d+(?:\.\d{1,9})?)s$/.exec(stringValue(detail.retryDelay) ?? '');
-        if (match) delay = Math.max(delay ?? 0, Math.ceil(Number(match[1]) * 1000));
+        if (match) delay = Math.max(delay ?? 0, delayMilliseconds(Number(match[1])));
     }
     return delay;
 }
 
 function knownTemporaryRejection(protocol: ProviderProtocol | undefined, endpoint: string | undefined, status: number,
-    nativeCode: string | undefined, native: JsonObject | null, retryAfterMs: number | undefined): boolean {
+    markers: readonly string[], native: JsonObject | null): boolean {
+    if (status === 429 && native && markers.some(marker => RATE_LIMIT_MARKERS.has(marker))) return true;
     if (!endpoint || !protocol) return false;
     let url: URL;
     try { url = new URL(endpoint); } catch { return false; }
     if (url.protocol !== 'https:' || url.port || url.username || url.password) return false;
     const type = stringValue(native?.type);
     if (protocol === 'openai_responses' && url.hostname === 'api.openai.com') {
-        return status === 429 && retryAfterMs !== undefined && (['rate_limit_exceeded', 'slow_down'].includes(nativeCode ?? '') || type === 'rate_limit_error')
-            || status === 503 && nativeCode === 'server_is_overloaded';
+        return status === 429 && markers.includes('slow_down') || status === 503 && markers.includes('server_is_overloaded');
     }
     if (protocol === 'anthropic' && url.hostname === 'api.anthropic.com') {
-        return status === 429 && type === 'rate_limit_error' && retryAfterMs !== undefined || status === 529 && type === 'overloaded_error';
+        return status === 529 && type === 'overloaded_error';
     }
-    if (protocol === 'gemini' && url.hostname === 'generativelanguage.googleapis.com' && status === 429 && nativeCode === 'RESOURCE_EXHAUSTED') {
+    if (protocol === 'gemini' && url.hostname === 'generativelanguage.googleapis.com' && status === 429 && markers.includes('resource_exhausted')) {
         const details = Array.isArray(native?.details) ? native.details.map(objectValue).filter(value => value !== null) : [];
-        return retryAfterMs !== undefined && details.some(detail => detail.reason === 'RATE_LIMIT_EXCEEDED');
+        return details.some(detail => detail.reason === 'RATE_LIMIT_EXCEEDED');
     }
     return false;
+}
+
+function exhaustedQuotaWindow(native: JsonObject | null): boolean {
+    return Array.isArray(native?.details) && native.details.some(value => {
+        const detail = objectValue(value);
+        return detail?.['@type'] === 'type.googleapis.com/google.rpc.QuotaFailure'
+            && Array.isArray(detail.violations) && detail.violations.some(value => {
+                const limit = objectValue(value);
+                return limit?.quotaValue === 0 || limit?.quotaValue === '0'
+                    || [limit?.quotaId, limit?.quotaMetric].some(name => typeof name === 'string' && /per[_/-]?day|daily/i.test(name));
+            });
+    });
+}
+
+function hasProviderResult(json: JsonObject | null): boolean {
+    return json !== null && (Boolean(stringValue(json.responseId))
+        || /^(?:resp_|msg_|chatcmpl-)/.test(stringValue(json.id) ?? '')
+        || ['output', 'candidates', 'choices', 'content', 'tool_calls'].some(key => Array.isArray(json[key]) && json[key].length > 0)
+        || ['output_text', 'content'].some(key => Boolean(stringValue(json[key])))
+        || Boolean(objectValue(json.promptFeedback)?.blockReason));
 }
 
 export function decodeResponse(response: HttpResponse, protocol?: ProviderProtocol, endpoint?: string): FullRawProviderResponse {
     let json: JsonObject | null = null;
     try { json = objectValue(JSON.parse(response.body)); } catch {}
-    if (!json) {
-        throw new ProviderFault('E_RESPONSE_INCOMPLETE', '供应商未返回完整JSON对象',
-            { acceptance: response.status >= 200 && response.status < 300 ? 'accepted' : 'unknown', httpStatus: response.status,
-                rawResponse: { httpStatus: response.status, headers: response.headers, body: response.body, json: {}, parseError: 'invalid_json_or_non_object' } });
-    }
-    const raw = { httpStatus: response.status, headers: response.headers, body: response.body, json };
-    if (response.status >= 200 && response.status < 300 && (!json.error || protocol === 'openai_responses'
-        && ['failed', 'incomplete', 'cancelled'].includes(String(json.status)) && Array.isArray(json.output))) return raw;
-    const native = objectValue(json.error);
-    const nativeValue = stringValue(native?.code) ?? stringValue(native?.status) ?? stringValue(native?.type);
-    const nativeCode = nativeValue && /^[A-Za-z0-9_.-]{1,80}$/.test(nativeValue) ? nativeValue : undefined;
     const httpStatus = response.status;
-    const quota = httpStatus === 402 || /insufficient_quota|insufficient_balance|billing_hard_limit|quota_exceeded|credit_balance_exhausted|(?:organization|project)_(?:spend|usage)_limit_exceeded/i.test(nativeCode ?? '');
-    const capacity = protocol === 'gemini' && httpStatus === 503 && geminiCapacityFailure(endpoint, json, native);
-    const headerDelay = parseRetryAfter(response.headers['retry-after']);
-    const nativeDelay = protocol === 'gemini' ? geminiRetryDelay(native) : undefined;
+    const successStatus = httpStatus >= 200 && httpStatus < 300;
+    const raw: FullRawProviderResponse = { httpStatus, headers: response.headers, body: response.body, json: json ?? {},
+        ...(json === null ? { parseError: 'invalid_json_or_non_object' } : {}) };
+    if (successStatus && json && (!json.error || protocol === 'openai_responses'
+        && ['failed', 'incomplete', 'cancelled'].includes(String(json.status)) && Array.isArray(json.output))) return raw;
+    if (successStatus && !json) throw new ProviderFault('E_RESPONSE_INCOMPLETE', '供应商未返回完整JSON对象',
+        { acceptance: 'accepted', httpStatus, transportPhase: 'response_body', rawResponse: raw });
+    const native = objectValue(json?.error) ?? (json?.type === 'error' ? json : null);
+    const markerSource = native ?? json;
+    const markerValues = [markerSource?.code, markerSource?.status, markerSource?.type].map(stringValue)
+        .filter((value): value is string => value !== null && /^[A-Za-z0-9_.-]{1,80}$/.test(value));
+    const nativeCode = markerValues[0];
+    const markers = markerValues.map(value => value.toLowerCase());
+    const nativeMessage = (stringValue(markerSource?.message) ?? stringValue(json?.error) ?? (json === null ? response.body : '')).slice(0, 4096);
+    const quota = httpStatus === 402 || exhaustedQuotaWindow(markerSource) || markers.some(marker =>
+        /insufficient_quota|insufficient_balance|billing_hard_limit|quota_exceeded|credit_balance_exhausted|gousagelimiterror|(?:organization|project)_(?:spend|usage)_limit_exceeded/.test(marker))
+        || /\b(?:insufficient (?:credit(?:s| balance)?|balance)|credit balance (?:is )?(?:too low|exhausted)|billing hard limit)\b/i.test(nativeMessage);
+    const headerDelay = parseRetryAfter(response.headers['retry-after']
+        ?? Object.entries(response.headers).find(([name]) => name.toLowerCase() === 'retry-after')?.[1]);
+    const nativeDelay = protocol === 'gemini' ? geminiRetryDelay(markerSource) : undefined;
     const retryAfterMs = nativeDelay === undefined ? headerDelay : Math.max(headerDelay ?? 0, nativeDelay);
-    const temporary = !quota && (capacity || knownTemporaryRejection(protocol, endpoint, httpStatus, nativeCode, native, retryAfterMs));
-    const policyReason = providerPolicyReason(httpStatus, native);
-    const nativeReason = policyReason ?? modelUnavailableReason(httpStatus, native);
-    const code = quota ? 'E_QUOTA' : policyReason ? 'E_PROVIDER_POLICY' : nativeReason ? 'E_MODEL_UNAVAILABLE' : [401, 403].includes(httpStatus) ? 'E_AUTH' : httpStatus === 429 ? 'E_RATE_LIMIT' : temporary ? 'E_PROVIDER_TEMPORARY'
-        : [400, 404, 405, 413, 422].includes(httpStatus) ? 'E_PARAMETER_INVALID' : 'E_RESULT_UNKNOWN';
-    const executionEvidence = json.usage != null || json.usageMetadata != null
-        || (Array.isArray(json.output) && json.output.length > 0) || (Array.isArray(json.candidates) && json.candidates.length > 0)
-        || (Array.isArray(json.choices) && json.choices.length > 0);
-    const metadata = objectValue(json.metadata);
+    const result = objectValue(json?.response) ?? objectValue(native?.response);
+    const usageSource = [json, result, native].find(source => source && (source.usage != null || source.usageMetadata != null));
+    const executionEvidence = Boolean(usageSource || hasProviderResult(json) || hasProviderResult(result) || stringValue(result?.id));
+    const ambiguousId = !executionEvidence && Boolean(stringValue(json?.id)?.trim());
+    const metadata = objectValue(json?.metadata);
     const goLimit = !executionEvidence && protocol === 'compatible_chat' && httpStatus === 429
         && endpoint === 'https://opencode.ai/inference/go/openai/v1/chat/completions'
-        && json.type === 'error' && native?.type === 'GoUsageLimitError' && metadata?.product === 'go'
-        && retryAfterMs !== undefined && retryAfterMs > 0 && !json.id && !json.response && !json.content;
-    const rejected = !executionEvidence && ([400, 401, 402, 403, 404, 405, 410, 413, 422, 451].includes(httpStatus) || temporary || goLimit) && native !== null;
-    const summary = goLimit ? `OpenCode Go 的${metadata.limitName === '5 hour' ? '五小时' : ''}用量已达上限，这次请求未受理。可在约 ${Math.ceil(retryAfterMs / 60000)} 分钟后继续，或换模型服务商`
+        && json?.type === 'error' && native?.type === 'GoUsageLimitError' && metadata?.product === 'go'
+        && !json.id && !json.response && !json.content;
+    const policyReason = providerPolicyReason(httpStatus, markerSource)
+        ?? (markers.some(marker => SAFETY_REFUSAL_MARKERS.has(marker)) ? 'provider_safety_refusal' : undefined);
+    const nativeReason = policyReason ?? modelUnavailableReason(httpStatus, markerSource);
+    const auth = [401, 403].includes(httpStatus) || markers.some(marker => AUTH_FAILURE_MARKERS.has(marker));
+    const invalid = [400, 404, 405, 413, 422].includes(httpStatus) || markers.some(marker => INVALID_REQUEST_MARKERS.has(marker));
+    const cancelled = [stringValue(json?.status) ?? '', stringValue(result?.status) ?? '', ...markers]
+        .some(marker => CANCELLED_MARKERS.has(marker));
+    const capacity = protocol === 'gemini' && httpStatus === 503 && json !== null && geminiCapacityFailure(endpoint, json, native);
+    const temporary = TEMPORARY_HTTP_STATUSES.has(httpStatus) && !quota && !goLimit && !nativeReason && !auth && !invalid && !cancelled && !ambiguousId;
+    const rejected = !executionEvidence && !ambiguousId && native !== null && (goLimit || [400, 401, 402, 403, 404, 405, 410, 413, 422, 451].includes(httpStatus)
+        || temporary && (capacity || knownTemporaryRejection(protocol, endpoint, httpStatus, markers, native)));
+    const code = quota || goLimit ? 'E_QUOTA' : policyReason ? 'E_PROVIDER_POLICY' : nativeReason ? 'E_MODEL_UNAVAILABLE'
+        : auth ? 'E_AUTH' : cancelled ? 'E_CANCELLED' : httpStatus === 429 ? 'E_RATE_LIMIT' : temporary ? 'E_PROVIDER_TEMPORARY'
+            : invalid ? 'E_PARAMETER_INVALID' : 'E_RESULT_UNKNOWN';
+    const summary = goLimit ? `OpenCode Go 的${metadata.limitName === '5 hour' ? '五小时' : ''}用量已达上限，这次请求未受理。${retryAfterMs !== undefined && retryAfterMs > 0
+        ? `可在约 ${Math.ceil(retryAfterMs / 60_000)} 分钟后继续，或换模型服务商` : '可以在额度恢复后继续，或换模型服务商'}`
         : capacity ? 'Gemini 现在请求太多，暂时接不了这条消息'
+        : policyReason === 'provider_safety_refusal' ? '供应商按内容安全策略拒绝继续，本次不重试'
         : policyReason ? '供应商限制了当前账号或地区的访问，请在服务商控制台核对地区与账号条件'
         : nativeReason === 'model_unavailable_for_new_users' ? '供应商当前未向新用户提供所选模型，请核对账户可用性与目录'
         : nativeReason === 'model_account_access_unavailable' ? '当前账户或项目无权使用所选模型，请核对账户可用性'
-        : nativeReason ? '供应商未找到所选模型或不支持该模型操作，请核对最新目录与账户可用性' : '供应商请求未成功';
-    throw new ProviderFault(goLimit ? 'E_QUOTA' : code, `${summary}（HTTP ${httpStatus}），原始响应已保留`,
+        : nativeReason ? '供应商未找到所选模型或不支持该模型操作，请核对最新目录与账户可用性'
+        : quota ? '供应商返回余额或额度不足，本次不重试'
+        : temporary && !executionEvidence && !rejected ? '服务暂时不可用，原请求是否受理尚不明确，费用预留继续保留'
+        : temporary && rejected ? '服务商暂时拒绝受理本次请求' : '供应商请求未成功';
+    throw new ProviderFault(code, `${summary}（HTTP ${httpStatus}），原始响应已保留`,
         { acceptance: executionEvidence ? 'accepted' : rejected ? 'rejected' : 'unknown', phase: executionEvidence ? 'accepted' : rejected ? 'rejected' : 'unknown',
-            httpStatus, nativeCode, ...(nativeReason ? { nativeReason } : {}),
-            retryAfterMs, rawResponse: raw, retryable: temporary && rejected,
-            ...(protocol && (json.usage !== undefined || json.usageMetadata !== undefined) ? { usage: responseUsage(protocol, json) } : {}) });
+            httpStatus, nativeCode, ...(nativeReason ? { nativeReason } : {}), transportPhase: 'response_body',
+            retryAfterMs, rawResponse: raw, retryable: temporary && !executionEvidence,
+            ...(protocol && usageSource ? { usage: responseUsage(protocol, usageSource) } : {}) });
 }
 
 export function bearerHeaders(credential?: string): Record<string, string> {

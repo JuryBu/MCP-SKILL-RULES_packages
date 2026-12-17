@@ -19,8 +19,10 @@ function roots(options: Record<string, unknown>): string[] {
 
 export function permissionConfiguration(options: Record<string, unknown>): string {
     const toolsEnabled = options.toolsEnabled !== false && options.discussionOnly !== true;
+    const approvalRequiredTools = toolsEnabled ? names(options.approvalRequiredTools) : null;
     const allowChildren = toolsEnabled && (options.allowSubagents === true || options.allowInternalAgents === true);
     return canonicalJson({ roots: roots(options), tools: toolsEnabled ? names(options.tools) : [],
+        ...(approvalRequiredTools?.length ? { approvalRequiredTools } : {}),
         commandApproval: toolsEnabled ? options.commandApproval ?? null : null,
         allowChildren, modelRulesRef: allowChildren ? options.modelRulesRef ?? null : null,
         delegationDepth: options.delegationDepth ?? 0 });

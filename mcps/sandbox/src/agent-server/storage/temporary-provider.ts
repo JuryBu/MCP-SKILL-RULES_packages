@@ -4,6 +4,7 @@ import type { DispatchJournalPort, PreparedDispatch, RecordedFailure } from '../
 import type { NormalizedResponse, ProviderAttempt } from '../providers/types.js';
 import type { UpperBound } from '../accounting/budget-ledger.js';
 import { settlementForResponse } from '../accounting/settlement.js';
+import { trustedGoQuotaRetryAt } from '../accounting/opencode-go-quota.js';
 import { objectValue } from '../providers/assemble.js';
 import { failureHasExecutionEvidence, failureUsageResponse, financialInputTokens, nextProviderUsageRevision, preserveKnownProviderCharges, settlementForFailure } from '../providers/failure-accounting.js';
 import type { StorePort, StoreTransition } from './port.js';
@@ -49,6 +50,7 @@ interface MemoryAttempt {
     commitUncertain?: boolean;
     failureBytes?: number;
     responseUsageRevision?: number;
+    goQuotaRetryAt?: number;
 }
 
 function ownValue<Value>(value: Value): Value {
@@ -98,7 +100,9 @@ export class AgentDispatchJournalPort implements DispatchJournalPort {
             const migrated = this.migratedDurableAttempts.get(attempt.attemptId)?.value;
             if (migrated) {
                 if (migrated.attempt.snapshot.snapshotHash !== attempt.snapshot.snapshotHash) throw new AgentFault('E_ATTEMPT_CONFLICT', '原迁移尝试的冻结请求已经变化');
-                if (migrated.state === 'committed' && migrated.response) return { status: 'committed', response: { ...migrated.response, canExecuteTools: false } };
+                if (migrated.state === 'committed' && migrated.response && !migrated.lateResponse) {
+                    return { status: 'committed', response: { ...migrated.response, canExecuteTools: false } };
+                }
                 return { status: migrated.state === 'dispatching' ? 'already_dispatching' : migrated.state === 'committed' ? 'unknown' : migrated.state };
             }
             const existing = this.attempts.get(attempt.attemptId);
@@ -109,7 +113,9 @@ export class AgentDispatchJournalPort implements DispatchJournalPort {
                     || existing.upperHash !== this.hashCanonical(attempt.snapshot.conversationId, upperBound)) {
                     throw new AgentFault('E_ATTEMPT_CONFLICT', '同一临时尝试的冻结请求或费用上界已经变化');
                 }
-                if (existing.response && existing.state === 'committed') return { status: 'committed', response: { ...existing.response, canExecuteTools: false } };
+                if (existing.response && existing.state === 'committed' && !existing.lateResponse) {
+                    return { status: 'committed', response: { ...existing.response, canExecuteTools: false } };
+                }
                 return { status: existing.state === 'dispatching' ? 'already_dispatching' : existing.state === 'committed' ? 'unknown' : existing.state };
             }
             const conversation = await this.store.temporary.getRecord({ conversationId: attempt.snapshot.conversationId,
@@ -117,6 +123,9 @@ export class AgentDispatchJournalPort implements DispatchJournalPort {
             if (!conversation) return this.persistentJournal.prepareAttempt(attempt, upperBound);
             this.verifyAttempt(attempt);
             await this.requireLive(attempt);
+            if (this.hasCommittedActionResponse(attempt)) {
+                throw new AgentFault('E_RESPONSE_SUPERSEDED', '这一步已有可用回答，不再创建新的费用预留');
+            }
             if (this.attempts.size >= this.maxAttempts) throw new AgentFault('TEMPORARY_CONTENT_LIMIT', '当前实例的临时尝试记录已达到有界上限');
             const cleanUpper = minimalUpperBound(upperBound);
             const memoryBytes = this.measure(attempt) + this.measure(upperBound) + 4096;
@@ -144,6 +153,7 @@ export class AgentDispatchJournalPort implements DispatchJournalPort {
                 if (prepared.status !== 'send') {
                     entry.state = prepared.status === 'already_dispatching' ? 'dispatching'
                         : prepared.status === 'committed' ? 'committed' : prepared.status === 'updated' ? 'unknown' : prepared.status;
+                    if (entry.state === 'committed') entry.lateResponse = true;
                     return { status: entry.state === 'committed' ? 'unknown' : entry.state === 'dispatching' ? 'already_dispatching' : entry.state };
                 }
                 if (!await this.live(attempt)) {
@@ -166,13 +176,13 @@ export class AgentDispatchJournalPort implements DispatchJournalPort {
         });
     }
 
-    commitResponse(attempt: ProviderAttempt, response: NormalizedResponse): Promise<{ canExecuteTools: boolean }> {
-        return this.serial<{ canExecuteTools: boolean }>(attempt.attemptId, attempt.snapshot.conversationId, async () => {
+    commitResponse(attempt: ProviderAttempt, response: NormalizedResponse): Promise<{ canExecuteTools: boolean; acceptedForAction?: false }> {
+        return this.serial<{ canExecuteTools: boolean; acceptedForAction?: false }>(attempt.attemptId, attempt.snapshot.conversationId, async () => {
             const migrated = this.migratedDurableAttempts.get(attempt.attemptId)?.value;
             if (migrated) {
                 if (migrated.attempt.snapshot.snapshotHash !== attempt.snapshot.snapshotHash || !migrated.response
                     || lifecycleSnapshotHash(migrated.response) !== lifecycleSnapshotHash(response)) throw new AgentFault('E_ATTEMPT_STATE', '迁移的原持久尝试须沿原尝试查询恢复');
-                return { canExecuteTools: false };
+                return migrated.lateResponse ? { canExecuteTools: false, acceptedForAction: false } : { canExecuteTools: false };
             }
             const entry = this.attempts.get(attempt.attemptId);
             if (!entry) {
@@ -188,8 +198,11 @@ export class AgentDispatchJournalPort implements DispatchJournalPort {
             const responseHash = entry.responseHash || maySave ? this.hashCanonical(entry.intent.conversationId, response) : undefined;
             if (entry.responseHash) {
                 if (entry.responseHash !== responseHash) throw new AgentFault('E_RESPONSE_CONFLICT', '原临时尝试已经返回不同响应');
-                if (entry.state === 'committed') return { canExecuteTools: false };
+                if (entry.state === 'committed') {
+                    return entry.lateResponse ? { canExecuteTools: false, acceptedForAction: false } : { canExecuteTools: false };
+                }
             }
+            const canClaim = entry.state === 'dispatching' && !entry.commitUncertain;
             const finance = await this.accounting.read(attempt.rootBudgetId);
             entry.responseUsageRevision ??= nextProviderUsageRevision(finance, attempt, response.providerResponseId);
             const calculated = preserveKnownProviderCharges(settlementForResponse({ attempt, response, currency: finance.budget.currency,
@@ -230,7 +243,7 @@ export class AgentDispatchJournalPort implements DispatchJournalPort {
                     if (entry.response) { entry.response = undefined; entry.responseHash = undefined; }
                     if (reserved) this.memoryBudget.release(entry.intent.conversationId, memoryBytes);
                     const fee = await this.store.persistent.executeTemporaryFee({ type: 'settle', settlement });
-                    if (fee.status === 'committed') entry.state = 'committed';
+                    if (fee.status === 'committed') { entry.state = 'committed'; entry.lateResponse = true; }
                     throw error;
                 }
             }
@@ -239,14 +252,31 @@ export class AgentDispatchJournalPort implements DispatchJournalPort {
             catch (error) { entry.state = 'unknown'; entry.commitUncertain = true; throw error; }
             if (committed.status !== 'committed') throw new AgentFault('STORAGE_RESPONSE_INVALID', '临时费用提交回执无效');
             entry.state = 'committed';
+            entry.lateResponse = true;
             const memoryLive = await this.live(attempt);
-            const authorized = saved && !entry.commitUncertain && !committed.replayed && committed.fenceLive && memoryLive
+            const acceptedForAction = canClaim && saved && !committed.replayed && committed.fenceLive && memoryLive
+                && !this.hasCommittedActionResponse(attempt);
+            const authorized = acceptedForAction
                 && response.complete && response.canExecuteTools && response.toolCalls.length <= 128
                 && new Set(response.toolCalls.map(call => call.callId)).size === response.toolCalls.length && !entry.toolsAuthorized;
             entry.toolsAuthorized = authorized;
-            entry.lateResponse = !memoryLive || !committed.fenceLive;
-            return { canExecuteTools: authorized };
+            entry.lateResponse = !acceptedForAction;
+            return acceptedForAction ? { canExecuteTools: authorized } : { canExecuteTools: false, acceptedForAction: false };
         });
+    }
+
+    private hasCommittedActionResponse(attempt: ProviderAttempt): boolean {
+        const matches = (attemptId: string, identity: Pick<TemporaryFinancialIntent, 'conversationId' | 'runId' | 'runEpoch' | 'actionId'>) =>
+            attemptId !== attempt.attemptId && identity.conversationId === attempt.snapshot.conversationId
+            && identity.runId === attempt.snapshot.runId && identity.runEpoch === attempt.snapshot.runEpoch
+            && identity.actionId === attempt.snapshot.actionId;
+        for (const [attemptId, entry] of this.attempts) {
+            if (entry.state === 'committed' && !entry.lateResponse && matches(attemptId, entry.intent)) return true;
+        }
+        for (const [attemptId, { value }] of this.migratedDurableAttempts) {
+            if (value.state === 'committed' && !value.lateResponse && matches(attemptId, value.attempt.snapshot)) return true;
+        }
+        return false;
     }
 
     recordFailure(attempt: ProviderAttempt, failure: RecordedFailure): Promise<void> {
@@ -284,7 +314,16 @@ export class AgentDispatchJournalPort implements DispatchJournalPort {
                         reasoningTokens: observed.usage.reasoningTokens } })) });
                 entry.responseUsageRevision = undefined;
             }
-            const code = /^E_[A-Z0-9_]{1,80}$/.test(failure.error.code) ? failure.error.code : 'E_TEMPORARY_PROVIDER_FAILURE';
+            let code = /^E_[A-Z0-9_]{1,80}$/.test(failure.error.code) ? failure.error.code : 'E_TEMPORARY_PROVIDER_FAILURE';
+            if (!hasUsage && reservation && reservation.state !== 'settled') {
+                const retryAt = trustedGoQuotaRetryAt(attempt, failure);
+                if (retryAt !== undefined) {
+                    entry.goQuotaRetryAt ??= retryAt;
+                    await this.accounting.execute({ type: 'halt', rootBudgetId: attempt.rootBudgetId, reason: 'E_QUOTA',
+                        evidenceRef: `temporary-fee:${entry.intent.financialIntentId}`, goQuotaRetryAt: entry.goQuotaRetryAt });
+                    code = 'E_OPENCODE_GO_PERIODIC_QUOTA';
+                }
+            }
             const result = reservation?.state === 'settled' ? { status: 'unknown' as const }
                 : await this.store.persistent.executeTemporaryFee({ type: 'failure', failure: { intent: entry.intent,
                     acceptance: hasUsage ? 'unknown' : failure.acceptance, code } });

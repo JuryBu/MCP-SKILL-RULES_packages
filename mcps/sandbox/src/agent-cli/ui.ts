@@ -24,7 +24,7 @@ import type { UsageOverview } from './usage-view.js';
 import { appendTranscriptLines, historyMessage, modelAnswerText, modelHistoryText, TRANSCRIPT_HISTORY_LIMITS } from './history-view.js';
 import { FolderPickerError, pickDirectory } from './folder-picker.js';
 import { PartialAnswerBuffer, type PartialAnswerState } from './partial-answer.js';
-import { pausedWithUnknownResult, runCompactionStatusBadge, runFailureLines, runProgressDetailLines } from './run-view.js';
+import { modelRetryNotice, pausedWithUnknownResult, runCompactionStatusBadge, runFailureLines, runProgressDetailLines } from './run-view.js';
 import { NativeConsoleGraphics, type NativeGraphicsEvent } from './graphics/native-console.js';
 import { chatUsageLines, declaredParameterFields, detailedUsageLines, groupProviderProfiles, idleAppearance, localTime, modelParameterEmptyMessage, modelToolSupport, optionalDateTime, projectFromOptions, protocolLabel, readParameterValues, type CliPreparation, type CliProject, type CliProviderGroup } from './ui-workflow.js';
 
@@ -1877,8 +1877,11 @@ export class InteractiveCli {
         if (text) { this.outputText = (this.outputText + text).slice(-1024 * 1024); this.log(cleanText(text)); }
         if (event.type === 'run.progress') {
             const { partial: _partial, ...progress } = event.payload;
-            if (this.run && event.runId === this.run.runId) this.run = { ...this.run, ...progress,
-                ...(progress.phase === 'retry_backoff' ? { retryProvider: progress.provider, retryAfterMs: progress.retryAfterMs, retryNumber: progress.retryNumber, maxRetries: progress.maxRetries } : {}) };
+            if (this.run && event.runId === this.run.runId) {
+                this.run = { ...this.run, ...progress, ...(progress.phase === 'retry_backoff'
+                    ? { operation: progress.operation, previousAcceptanceUnknown: progress.previousAcceptanceUnknown === true } : {}) };
+                if (progress.phase === 'retry_backoff' && progress.previousAcceptanceUnknown === true) this.log(modelRetryNotice(progress));
+            }
         }
         if (event.type === 'executor.stepRecorded' && event.payload.kind === 'model' && typeof event.payload.contentId === 'string' && event.runId) await this.showFormalModel(event.payload.contentId, event.runId, viewEpoch);
         if (event.runId && /^(?:run\.(?:succeeded|failed|cancelled|paused|outcome_unknown|stopping|cleanup)|round.completed)$/.test(event.type)) {
@@ -1990,11 +1993,7 @@ export class InteractiveCli {
         const phases: Record<string, string> = { executing_tools: '正在执行工具', generating: '正在生成', streaming: '正在生成', model_request: '正在请求模型', awaiting_response: '正在请求模型', preparing: '准备中' };
         const cleanup: Record<string, string> = { released: '资源已释放', not_needed: '无需清理', running: '资源收尾中', pending: '等待收尾', unconfirmed: '资源收尾待核实' };
         if (run?.state === 'running' && run.phase === 'retry_backoff') {
-            const { retryAfterMs, retryNumber, maxRetries } = run;
-            const wait = typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? `等 ${Math.ceil(retryAfterMs / 1000)} 秒再试` : '等待重试';
-            const count = typeof retryNumber === 'number' && typeof maxRetries === 'number' && Number.isSafeInteger(retryNumber) && Number.isSafeInteger(maxRetries)
-                && retryNumber > 0 && retryNumber <= maxRetries ? `（${retryNumber}/${maxRetries}）` : '';
-            this.status = `${run.retryProvider === 'gemini' ? 'Gemini 正忙' : '服务暂忙'} · ${wait}${count} · ${this.observing ? '只读观察' : 'Ctrl+C 取消'}`;
+            this.status = `${modelRetryNotice(run)} · ${this.observing ? '只读观察' : 'Ctrl+C 取消'}`;
         } else {
             const cleanupVisible = run && (terminalRun(run) || run.state === 'stopping' || run.state === 'outcome_unknown' || run.cleanupState === 'running' || run.cleanupState === 'unconfirmed');
             const compactionBadge = run ? runCompactionStatusBadge(run.compaction) : undefined;

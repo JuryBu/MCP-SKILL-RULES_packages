@@ -393,6 +393,7 @@ export interface CompactionCandidate {
     chunks: ChunkDigest[];
     pendingRequest: CompressionRequest | null;
     failedResult: CompressionResult | null;
+    truncationRecoveries?: { roundId: string; maxTargetBytes: number; requestAttemptId: string; providerAttemptId: string }[];
     validationRepair?: {
         request: CompressionRequest;
         failedResult: CompressionResult;

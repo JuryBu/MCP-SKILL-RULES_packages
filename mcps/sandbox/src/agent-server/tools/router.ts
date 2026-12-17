@@ -29,6 +29,7 @@ import { HistoryRecallTools, isHistoryRecallTool } from './history.js';
 import type { HistoryRecallPort } from './history.js';
 import { TaskPlanTools } from './task-plan.js';
 import type { TaskPlanSnapshot } from '../context/task-plan.js';
+import { selectChildTools } from '../delegation/tool-policy.js';
 
 export interface ToolRouterOptions {
     files?: ControlledFiles;
@@ -297,7 +298,9 @@ export class ToolRouter {
                     delete remaining.writeRoots;
                     assertModelArguments(remaining);
                 } else assertModelArguments(args);
-                const result = await this.delegation.execute(localName, args, context);
+                const shared = this.shared;
+                const result = await this.delegation.execute(localName, args, context, shared
+                    ? async input => selectChildTools(input, await shared.childToolFacts(input)) : undefined);
                 await this.current(context);
                 return { ...result, disposition: 'completed' };
             }
@@ -311,7 +314,9 @@ export class ToolRouter {
             }
             const schema = localArgumentSchemas[localName as keyof typeof localArgumentSchemas];
             if (!schema) {
-                if (this.shared) return { ok: true, data: await this.shared.execute(name, args, context) };
+                if (this.shared) return { ok: true, data: await this.shared.execute(name, args, context,
+                    bound.approvalId && bound.pendingExecution ? () => this.approvals.consume(bound.approvalId!, bound,
+                        createHash('sha256').update(canonicalJson({ name, args })).digest('hex')) : undefined) };
                 throw new AgentFault('TOOL_NOT_ALLOWED', '该工具未在模型工具目录中启用');
             }
             const parsed = schema.safeParse(args);

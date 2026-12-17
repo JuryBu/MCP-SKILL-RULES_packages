@@ -26,7 +26,7 @@ export class SqliteDispatchJournalPort implements DispatchJournalPort {
     prepareAttempt(attempt: ProviderAttempt, upperBound: UpperBound): Promise<PreparedDispatch> {
         return this.store.prepareProviderAttempt(attempt, upperBound);
     }
-    commitResponse(attempt: ProviderAttempt, response: NormalizedResponse): Promise<{ canExecuteTools: boolean }> {
+    commitResponse(attempt: ProviderAttempt, response: NormalizedResponse): Promise<{ canExecuteTools: boolean; acceptedForAction?: false }> {
         return this.store.commitProviderResponse(attempt, response);
     }
     recordFailure(attempt: ProviderAttempt, failure: RecordedFailure): Promise<void> {

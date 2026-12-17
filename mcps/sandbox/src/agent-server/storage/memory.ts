@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { AgentEvent, JsonValue } from '../protocol.js';
 import { DEFAULT_ARTIFACT_BYTES, MAX_ARTIFACT_BYTES, receiptKey, storeKey, normalizeHistoryMetadataQuery, projectHistoryMetadata } from './port.js';
 import { EMPTY_JSON_ARRAY_BYTES, collectEventPage, eventPageBounds, inlineHistoryValue, jsonArrayEntryBytes } from './port.js';
+import { isRecoveryRecordQuery, isSettledRecoveryInteraction, isSettledRecoveryRun, recoveryRunIdentity } from './port.js';
 import type { ReceiptKey, StoredReceipt, StoreCapabilities, StoreCommitResult, StoreEventQuery,
     StoreKey, StorePage, StorePort, StoreRecord, StoreRecordQuery, StoreTransition, HistoryItem, HistoryPage, HistoryQuery,
     ArtifactChunk, ArtifactQuery, HistoryMetadataQuery, HistoryMetadataResult } from './port.js';
@@ -276,7 +277,21 @@ export class MemoryStore implements StorePort {
         const limit = query.limit ?? 50;
         if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new AgentFault('INVALID_PARAMS', '分页大小须为1至200');
         const filter = query.conversationFilter;
-        const matching = [...this.records.values()].filter(record => {
+        let records = [...this.records.values()];
+        if (isRecoveryRecordQuery(query)) {
+            if (query.kind === 'interaction') {
+                records = records.filter(record => record.key.kind === 'interaction' && !isSettledRecoveryInteraction(record.value));
+            } else {
+                const unresolvedRuns = new Set<string>();
+                for (const record of records) if (record.key.kind === 'interaction' && !isSettledRecoveryInteraction(record.value)) {
+                    const identity = recoveryRunIdentity(record.value);
+                    if (identity !== undefined) unresolvedRuns.add(identity);
+                }
+                records = records.filter(record => record.key.kind === 'run' && (!isSettledRecoveryRun(record.value)
+                    || unresolvedRuns.has(recoveryRunIdentity(record.value)!)));
+            }
+        }
+        const matching = records.filter(record => {
             if (record.key.kind !== query.kind || query.conversationId !== undefined && record.key.conversationId !== query.conversationId) return false;
             if (!filter) return true;
             const mode = (record.value.retention as { mode?: string } | undefined)?.mode;

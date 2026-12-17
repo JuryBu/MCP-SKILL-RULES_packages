@@ -3,6 +3,8 @@ import type { ProviderProfile } from '../providers/types.js';
 
 export interface ProfileSpend {
     amountMicros: number | null;
+    dispatchHeldMicros?: number | null;
+    dispatchCostCeiling?: { profileId: string; currency: string; amountMicros: number };
     currency: string;
     status: 'known' | 'partial' | 'unknown';
     sourceRef: string;
@@ -25,11 +27,23 @@ export function evaluateProfileDispatchPolicy(profile: ProviderProfile, spend?: 
     const limit = policy?.maxCumulativeCost;
     if (limit) {
         if (!Number.isSafeInteger(limit.amountMicros) || limit.amountMicros < 0 || !/^[A-Z]{3}$/.test(limit.currency)
-            || !spend || spend.currency !== limit.currency || spend.amountMicros === null
-            || !Number.isSafeInteger(spend.amountMicros) || spend.amountMicros < 0 || !spend.sourceRef
+            || !spend || spend.currency !== limit.currency || !spend.sourceRef
             || !Number.isFinite(Date.parse(spend.observedAt)) || Date.parse(spend.observedAt) > now) return result('cost_unresolved');
-        if (spend.amountMicros >= limit.amountMicros) return result('cost_limit');
-        if (spend.status !== 'known') return result('cost_unresolved');
+        const spent = spend.amountMicros;
+        if (spent !== null && (!Number.isSafeInteger(spent) || spent < 0)) return result('cost_unresolved');
+        if (spent !== null && spent >= limit.amountMicros) return result('cost_limit');
+        if (spend.status !== 'known') {
+            const ceiling = spend.dispatchCostCeiling;
+            if (!ceiling || ceiling.profileId !== profile.profileId || ceiling.currency !== limit.currency
+                || !Number.isSafeInteger(ceiling.amountMicros) || ceiling.amountMicros < (spent ?? 0)) return result('cost_unresolved');
+            return result(limit.amountMicros === 0 || ceiling.amountMicros > limit.amountMicros ? 'cost_limit' : 'allowed');
+        }
+        if (spent === null) return result('cost_unresolved');
+        if (spend.dispatchHeldMicros !== undefined) {
+            const held = spend.dispatchHeldMicros;
+            if (held === null || !Number.isSafeInteger(held) || held < 0) return result('cost_unresolved');
+            if (held > limit.amountMicros - spent) return result('cost_limit');
+        }
     }
     return result('allowed');
 }

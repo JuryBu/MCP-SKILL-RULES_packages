@@ -240,22 +240,22 @@ test('I8 Responses lookup uses the protected credential and only GETs an explici
     assert.deepEqual(missing, { status: 'not_found', provesNotAccepted: false });
 });
 
-test('I8 documented temporary rejection uses bounded retry while quota, ambiguous throttling and execution evidence do not', async () => {
+test('I8 temporary throttling gets bounded retry without silently releasing ambiguous charges; quota and execution evidence stop it', async () => {
     const cases = [
         { protocol: 'openai_responses', url: 'https://api.openai.com/v1/responses', status: 429, code: 'slow_down', type: 'rate_limit_error', retry: true, after: '1' },
         { protocol: 'openai_responses', url: 'https://api.openai.com/v1/responses', status: 429, code: 'credit_balance_exhausted', retry: false, after: '1', expected: 'E_QUOTA' },
-        { protocol: 'anthropic', url: 'https://api.anthropic.com/v1/messages', status: 429, type: 'rate_limit_error', retry: false },
+        { protocol: 'anthropic', url: 'https://api.anthropic.com/v1/messages', status: 429, type: 'rate_limit_error', retry: true },
         { protocol: 'anthropic', url: 'https://api.anthropic.com/v1/messages', status: 429, type: 'rate_limit_error', retry: true, after: '1' },
         { protocol: 'anthropic', url: 'https://api.anthropic.com/v1/messages', status: 529, type: 'overloaded_error', retry: true },
-        { protocol: 'gemini', url: 'https://generativelanguage.googleapis.com/v1beta/models/fixture:generateContent', status: 429, code: 'RESOURCE_EXHAUSTED', retry: false },
-        { protocol: 'compatible_chat', url: 'https://fixture.example/v1/chat/completions', status: 429, code: 'rate_limit_exceeded', retry: false, after: '1' },
+        { protocol: 'gemini', url: 'https://generativelanguage.googleapis.com/v1beta/models/fixture:generateContent', status: 429, code: 'RESOURCE_EXHAUSTED', retry: true, acceptance: 'unknown' },
+        { protocol: 'compatible_chat', url: 'https://fixture.example/v1/chat/completions', status: 429, code: 'rate_limit_exceeded', retry: true, after: '1' },
     ];
     for (const fixture of cases) {
         assert.throws(() => decodeResponse({ status: fixture.status, headers: fixture.after ? { 'retry-after': fixture.after } : {},
             body: JSON.stringify({ error: { code: fixture.code, type: fixture.type } }) }, fixture.protocol, fixture.url), error => {
             assert.equal(error.retryable, fixture.retry);
             if (fixture.expected) assert.equal(error.code, fixture.expected);
-            if (fixture.retry) assert.equal(error.acceptance, 'rejected');
+            if (fixture.retry) assert.equal(error.acceptance, fixture.acceptance ?? 'rejected');
             return true;
         });
     }

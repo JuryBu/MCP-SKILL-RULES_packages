@@ -33,7 +33,7 @@ export interface ProviderServiceOptions {
     credentialAccess?: CredentialAccess;
     transport?: HttpTransport;
     now?: () => number;
-    readProfileSpend?: (profileId: string) => Promise<ProfileSpend>;
+    readProfileSpend?: (profileId: string, excludeAttemptId?: string) => Promise<ProfileSpend>;
 }
 
 export interface PrepareProviderRequest {
