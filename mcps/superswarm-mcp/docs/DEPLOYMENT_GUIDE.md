@@ -558,13 +558,13 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 
 控制台会打印**本机回环 `/ui/` 地址**与 **2 分钟内有效的一次性查看码**，在浏览器打开输入即可。本机控制面另提供仅限手动触发的零污染取样接口（`POST /api/sample/trigger`、`GET /api/samples`、`GET /api/calibration`，绝不开启自动定时采样，且与业务用量账本完全隔离）；公网入口访问 `/ui/` 与 `/api/sample/*` 均永远返回 `404`。
 
-### 11.2 日常 6 工具 V2.1.1 核心要点速查
+### 11.2 日常 6 工具核心要点速查（V2.2.1-A）
 
-| 工具 | 核心用法与 V2.1 / V2.1.1 新特性 |
+| 工具 | 核心用法与 V2.1 ～ V2.2.1-A 新特性 |
 |---|---|
-| `pool_status` | 派前查软/硬空位、三态计数、执行器内存与 `admit_reason`、Gemini 用量采样 |
-| `swarm_spawn` | 单单（`prompt`）或批量（`workers <= 16`）；支持附件、外部 `workspace(ro/rw)`；**空闲/同负载按持久化单调派单序自然轮转平摊多号**（打破固定优先首个账号的偏置）；`dot` 滞留 `queued` 90 秒/240 秒自动有限补铃（最多 2 次），单槽连空 2 单自动 15 分钟可逆短冷却导流至健康号；`gemini_web/task` 支持省略自动（上限 10）或显式 `subagent_count=1..10` 建议页内云端子代理（仅占 1 席，`chat` 仅支持省略或 `1`）；写盘新增有效字节与首次封存非空产物自动保活与有限保底续租；外部 `workspace(rw)` 新建尚不存在文件可直接省略 `expected_base_sha256`（或传 `null`） |
-| `swarm_collect` | 支持无参 `{}` 或 `status_filter="active"\|"recent"` 找回活跃单；默认 13 列清晰 `compact`（含真实 `task_id`、清晰进度与匿名槽位 `slot_alias`）；批量查多单支持局部容错（按项分列 `not_found_ids`/`not_found_indices`/`invalid_indices`/`duplicate_indices`）；派发失败时本地 `summary`/`tail`/`full` 保留旧码兼容并附白名单诊断（`stage`/`reason_code`/`send_state`，仅许可前确证标 `not_sent`，许可后未决仍 `UNKNOWN_NEEDS_RECONCILE` + `send_state="unknown"` 禁重投，零透传原始详情）；终态用 `summary`/`tail`/`full` + `verify_checksums=true` 验哈希取 `outbox/` 成品 |
+| `pool_status` | 派前查软/硬空位、三态计数（采样占位与业务在途任务计数解耦）、执行器内存与 `admit_reason`、Gemini 用量采样 |
+| `swarm_spawn` | 单单（`prompt`）或批量（`workers <= 16`）；支持附件、外部 `workspace(ro/rw)` 与 **`read_globs` / `write_globs` 读写权限分离**（兼容 `allowed_globs`）；大工程推荐在本地传 **`lease_ttl_sec = 7200`**（远端领单/续租省略 `lease_seconds` 直接继承），写盘活跃滑窗保底续租扩至 5 分钟窗 / 30 分钟额度且显式心跳可重置；空闲/同负载按持久化单调派单序自然轮转平摊多号；`dot` 滞留 `queued` 90 秒/240 秒自动有限补铃（最多 2 次），单槽连空 2 单自动 15 分钟可逆短冷却导流至健康号；同账号同队列 Dot 活单仅在运行环境重置确失凭证时可重调 `claim_task` 安全换新证；`gemini_web/task` 支持省略自动（上限 10）或显式 `subagent_count=1..10` 建议页内云端子代理（仅占 1 席，`chat` 仅支持省略或 `1`）；新单撞执行器短时巡检（确认未发 `SLOT_NOT_AVAILABLE`）自动有限重排（5s/15s，最多 2 次），未知态严禁重投；外部 `workspace(rw)` 新建尚不存在文件可直接省略 `expected_base_sha256`（或传 `null`） |
+| `swarm_collect` | 支持无参 `{}` 或 `status_filter="active"\|"recent"` 找回活跃单（彻底隐藏采样单）；默认 13 列清晰 `compact`（含真实 `task_id`、清晰进度与匿名槽位 `slot_alias`）；租约到期时如已有交卷成品，清晰区分带产物可取回与零产出失败；批量查多单支持局部容错（按项分列 `not_found_ids`/`not_found_indices`/`invalid_indices`/`duplicate_indices`）；派发失败时本地 `summary`/`tail`/`full` 保留旧码兼容并附白名单诊断（`stage`/`reason_code`/`send_state`，含 `SLOT_NOT_AVAILABLE`，仅许可前确证标 `not_sent`，许可后未决仍 `UNKNOWN_NEEDS_RECONCILE` + `send_state="unknown"` 禁重投，零透传原始详情）；终态用 `summary`/`tail`/`full` + `verify_checksums=true` 验哈希取 `outbox/` 成品 |
 | `swarm_send` | 原单追加指令或催交；Gemini 已领单支持 `delivery_mode="auto"`（活跃期走心跳 `pending_steers` 防打断，早关页且静默 `>300s` 自动重开页先做双闸门生成态检查） |
 | `swarm_release` | 取消运行单（显式 `cancel_running=true`）或核清后释放异常占坑（`force_reconcile=true`），主动取消默认静默不推打扰通知 |
 | `pool_manage` | 账号登记、启停/冷却（`set_account_state`）、单号/批量改限（`set_slot_caps` 支持 `principal_ids` 原子批改）、签发 OAuth OTP、配对执行器、健康探测与用量导出 |

@@ -38,9 +38,10 @@
 【SuperSwarm 蜂群任务协作守则】
 每当收到来自 SuperSwarm 插件的 task.available 提醒，或我主动让你检查蜂群待办时，按下面流程执行：
 
-1. 领单与入账（不串台）
+1. 领单、入账与丢失凭证恢复（不串台、不误重领）
 - 收到 task.available 提醒后，不要猜测任务内容，先调用 SuperSwarm 的 list_tasks(queue="<队列名>", status="queued") 查真实待办；
-- 逐单调用 claim_task 领单，并在在途任务账本中清晰登记并一一对应保存：task_id、lease_token、要求的模型与思考档位、子代理路数、授权目录范围以及为该单派出的子代理标识。多单并行时严禁张冠李戴。
+- 逐单调用 claim_task 领单（如无特殊需求请省略 lease_seconds，直接继承服务端本地配置的租约时长，支持长工程 7200 秒），并在在途任务账本中清晰登记并一一对应保存：task_id、lease_token、要求的模型与思考档位、子代理路数、授权目录范围（含 read_globs / write_globs）以及为该单派出的子代理标识。多单并行时严禁张冠李戴。
+- **丢失凭证安全恢复（严禁滥用）**：仅当运行环境意外重置、确实丢失仍在途且未过期原单的 lease_token 时，方可对同一账号、同一队列的该活跃原单重新调用 claim_task 轮换签发新 lease_token 并继续交卷（每次成功恢复都会立刻令旧 lease_token 失效，已封存的 outbox 成品自动保留，未封存分片须改用新 file_id）；**切勿因收到重复的 task.available 门铃提醒就对已在运行的活单重复调用 claim_task**。
 
 2. 按要求原样派发与读附件（不改写提示词、不偷降档、只用本账号云端算力）
 - 严禁主助手擅自「优化」、改写、缩写或删减原任务要求：领单后须以 task.payload.prompt 作为原始正文逐字转达给云端子代理（包括全部限制条件、格式要求与附件路径）；若回执另附与正文不同的 instructions，再单独一并转达，若回执仅回显同一份正文切勿重复拼接两遍。
@@ -53,7 +54,8 @@
 - 执行蜂群任务期间，严禁调用邮件、日历、支付等任何与当前任务无关的外部插件。
 
 4. 准确理解交卷权限并正式出账（不丢稿、不草率退单）
-- 领单回执中的 workspace_policy 区分「外部工作区挂载权限（workspace）」与「任务自有交卷箱（outbox）」：即使未挂载外部目录（workspace_policy.access="none" 或 "ro"），只要回执中 outbox.writable=true，所有需要交付的新文件产物均应正常通过 workspace_write_chunk + workspace_commit_artifact 写回 outbox（仅在明确授予 rw 权限时才修改 workspace），切勿只留在云端沙盒以防回收丢失。
+- 领单回执中的 workspace_policy 区分「外部工作区挂载权限（workspace，支持 read_globs 只读白名单与 write_globs 可写白名单分离）」与「任务自有交卷箱（outbox）」：即使未挂载外部目录（workspace_policy.access="none" 或 "ro"），只要回执中 outbox.writable=true，所有需要交付的新文件产物均应正常通过 workspace_write_chunk + workspace_commit_artifact 写回 outbox（仅在明确授予 rw 权限及 write_globs 范围内修改 workspace），切勿只留在云端沙盒以防回收丢失。
+- **网关纯文本测速特例（允许执行、勿退单）**：若任务正文明确声明为网关纯文本取样/测速任务（包含 PROBE_READY / PROBE_END_SHORT / PROBE_END_LONG 等标记且 outbox.writable=false），属合法免写文件测速特例，请勿因「无需写 outbox」或常规不代答规则调用 release_task 退单；请严格按题目步骤先发 report_progress(percent=5, summary="PROBE_READY")，长短文交卷配对组每单仅派恰好 1 个与本单 model/effort 一致的云端子代理直接产出纯文本并由 complete_task.result 提交（严禁写文件、传附件、跑脚本或并发多子代理）。
 - 遇到一般参数小错或可自行核实解决的障碍，先在已授权范围内核对并尝试完成，不要一遇小阻力就草率退单。
 - 完成后务必调用 complete_task 正式出账：传入 lease_token、清晰完整的中文结果摘要 result、结构化对象 verified_runtime（仅填能核实的 {model, effort, subagent_count} 字段，看不到则留空或标未知，不要把整个对象写成字符串）以及已提交产物清单，随后销号。
 - 仅在确实缺少关键要求、必要权限不足或穷尽授权内办法仍无法完成时，调用 release_task 退回已落盘半成品与具体卡点原因，立刻销号释放工位，绝不无反馈卡死。
