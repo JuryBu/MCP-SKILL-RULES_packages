@@ -109,7 +109,8 @@ export class RuntimeLifecycle {
     decorate<Result>(result: Result): Result {
         if (!result || typeof result !== 'object') return result;
         const value = result as Record<string, any>;
-        const first = this.firstSuccessPending && value.isError !== true
+        const isStructuredFailure = value.structuredContent?.ok === false || Boolean(value.structuredContent?.error);
+        const first = this.firstSuccessPending && value.isError !== true && !isStructuredFailure
             && value.structuredContent?.status !== 'needs_input' && Array.isArray(value.content);
         if (first) this.firstSuccessPending = false;
         const resumed = first && this.persistence !== 'other-instance' && this.snapshot.previousExit?.reason === 'idle-timeout';

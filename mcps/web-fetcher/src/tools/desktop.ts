@@ -3,6 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { desktopManager } from "../desktop/manager.js";
 import { touchActivity } from "../lifecycle.js";
 import { appendTiming } from "../constants.js";
+import { CDP_BROWSER_CHANNELS, formatCdpAttachErrorResult } from "../cdp-endpoint.js";
 import fs from "fs";
 import { inlineImageContent } from "../image-output.js";
 import { inspectionContent } from "../inspection-output.js";
@@ -20,8 +21,11 @@ const DesktopLaunchInputSchema = z.object({
 });
 
 const DesktopConnectCdpInputSchema = z.object({
-    endpoint: z.string().optional().describe("CDP HTTP endpoint，例如 http://127.0.0.1:9222"),
-    port: z.number().int().min(1).max(65535).optional().describe("本机 CDP 端口；未传 endpoint 时使用 http://127.0.0.1:{port}"),
+    endpoint: z.string().optional().describe("CDP endpoint（支持 http://127.0.0.1:9222、ws://.../devtools/browser/<id> 或通道名如 chrome / msedge）；新版 Chrome 内置调试返回 /json/version 404 时会自动匹配同端口 DevToolsActivePort"),
+    port: z.number().int().min(1).max(65535).optional().describe("本机 CDP 端口；自动探测 /json/version，若遇新版 Chrome 内置调试 404 则自动匹配同端口 DevToolsActivePort"),
+    browser: z.enum(CDP_BROWSER_CHANNELS).optional().describe("显式指定本机浏览器通道（chrome/chrome-beta/chrome-dev/chrome-canary/msedge 等），从其用户目录读取 DevToolsActivePort"),
+    userDataDir: z.string().min(1).optional().describe("可选：显式指定包含 DevToolsActivePort 的浏览器用户数据目录"),
+    timeoutMs: z.number().int().min(1000).max(90000).optional().describe("附着总超时毫秒数（含等待 Chrome 确认弹窗），默认 45000，上限 90000"),
     ownerId: OwnerSchema,
 });
 
@@ -100,10 +104,13 @@ export function registerDesktopTools(server: McpServer): void {
         "desktop_connect_cdp",
         {
             title: "连接 CDP 桌面目标",
-            description: "连接已开启 Chrome DevTools Protocol 远程调试端口的 Electron/Chromium/CEF 应用，返回 desktopSessionId 与窗口列表。",
+            description: "连接已开启 Chrome DevTools Protocol 远程调试端口的 Electron/Chromium/Chrome（兼容新版 Chrome chrome://inspect/#remote-debugging 与 DevToolsActivePort），返回 desktopSessionId 与窗口列表。",
             inputSchema: {
                 endpoint: DesktopConnectCdpInputSchema.shape.endpoint,
                 port: DesktopConnectCdpInputSchema.shape.port,
+                browser: DesktopConnectCdpInputSchema.shape.browser,
+                userDataDir: DesktopConnectCdpInputSchema.shape.userDataDir,
+                timeoutMs: DesktopConnectCdpInputSchema.shape.timeoutMs,
                 ownerId: DesktopConnectCdpInputSchema.shape.ownerId,
             },
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -114,7 +121,7 @@ export function registerDesktopTools(server: McpServer): void {
             try {
                 return appendTiming({ content: [{ type: "text" as const, text: jsonText(await desktopManager.connectCdp(params)) }] }, start);
             } catch (error) {
-                return errorResult(error instanceof Error ? error.message : String(error));
+                return formatCdpAttachErrorResult(error, start);
             }
         },
     );

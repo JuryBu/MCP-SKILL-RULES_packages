@@ -24,7 +24,7 @@ export interface ToolConcurrencyOptions {
 export function classifyToolRequest(name: string, args: ToolArguments = {}): ToolRequestClass {
     if (name === "background_task_cancel" || args.action === "close" || args.action === "cancel") return "control";
     if (typeof args.taskId === "string" && args.taskId) return "poll";
-    if (name === "web_login_browser" || name === "web_human_browser_open" || name === "web_human_browser_attach") return "login";
+    if (name === "web_login_browser" || name === "web_human_browser_open" || name === "web_human_browser_attach" || name === "desktop_connect_cdp") return "login";
     if (["web_list_sessions", "web_close_sessions", "web_list_cookies", "desktop_list_windows", "desktop_close", "background_task_cancel", "background_task_status", "web_human_browser_status", "web_human_browser_list_pages", "web_human_browser_close", "web_human_browser_detach"].includes(name)) return "control";
     if (args.action === "status" || args.action === "list") return "control";
     if (/screenshot|convert|record_video|fetch_rich/.test(name) || args.action === "screenshot" || args.action === "snapshot") return "heavy";
@@ -102,7 +102,8 @@ export class ToolConcurrency {
                     }
                     const result = await withRequestStage("handler", () => Promise.resolve(handler(args, extra)));
                     if (context.pageAccessIssue) return pageAccessResult(context.pageAccessIssue);
-                    if (inspectedPage && !inspectedPage.isClosed() && !result?.isError) await assertPageAccessible(inspectedPage, { url: inspectedPage.url() });
+                    const isResultFailure = Boolean(result?.isError || result?.structuredContent?.ok === false || result?.structuredContent?.error);
+                    if (inspectedPage && !inspectedPage.isClosed() && !isResultFailure) await assertPageAccessible(inspectedPage, { url: inspectedPage.url() });
                     if (context.signal?.aborted || performance.now() >= context.deadline) {
                         return this.failure(context.signal?.aborted ? "request_cancelled" : "request_deadline_exceeded", true, result);
                     }

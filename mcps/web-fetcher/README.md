@@ -171,12 +171,12 @@ web_interact(sessionId="session_...", ownerId="project-a", action="snapshot")
 web_human_browser_close(humanSessionId="human_...", ownerId="project-a")
 ```
 
-连接已有 CDP 浏览器：
+连接已有 CDP 浏览器（含 Chrome 144+ `chrome://inspect/#remote-debugging`）：
 
 ```text
-web_human_browser_attach(port=9222, ownerId="project-a")
-web_human_browser_register_page(humanSessionId="human_...", ownerId="project-a")
-web_pipeline(sessionId="session_...", ownerId="project-a", steps=[{action:"visible"}])
+web_human_browser_attach(browser="chrome", ownerId="project-a")
+web_human_browser_register_page(humanSessionId="human_...", pageId="human_page_...", ownerId="project-a")
+web_fetch_page(sessionId="session_...", ownerId="project-a", outputMode="full")
 web_human_browser_detach(humanSessionId="human_...", ownerId="project-a")
 ```
 
@@ -231,6 +231,12 @@ Codex 模型桥默认值保持 `gpt-5.5` + `model_reasoning_effort=medium` + `mo
 同一页面需要先读取再截图时，可以复用 `sessionId`，或者在一次 `web_pipeline` 中接续这两步。
 
 `web_fetch_screenshot` 的 `viewport` 用于 HTML 网页的响应式布局。预览 SVG、图片、PDF 或 Office 文件时省略这个字段，输出大小仍按原有参数设置。如果混用了参数，工具会返回说明和 `structuredContent.status="needs_input"`，其中 `executionStarted=false`、`imageCount=0`，按 `retry.omitArguments` 调整后再调用一次。真正执行失败、会话失效或不支持的预览入口仍返回错误。
+
+### 7.5.1 新版 Chrome 内置远程调试（`chrome://inspect/#remote-debugging`）与单连接受控附着
+
+- `web_human_browser_attach` 与 `desktop_connect_cdp` 支持显式 `browser`（`chrome`/`chrome-beta`/`chrome-dev`/`chrome-canary`/`msedge` 等）、`userDataDir`、`port`（遇 `/json/version` 返回 404 时自动匹配本机同端口 `DevToolsActivePort`）与 `ws://` 端点，并新增可选 `timeoutMs`（默认 `45000`，上限 `90000`）。不做无参盲扫，端口与端点冲突时明确拒收。
+- 统一经单上游原生 WebSocket 物理可控传输 + 一次性回环适配桥接入 Playwright：全程仅建 1 条上游连接（消除双重连接二次授权弹窗）、不发送 `permessage-deflate`、初始化阶段宽限跳过无响应忙/休眠标签页（不阻塞健康页并记录脱敏诊断）、外部附着拦截 `Browser.setDownloadBehavior` 保护日常下载配置，并在超时/断开时物理释放底层句柄彻底消除 `closeAndWait` 挂死。
+- 公开工具附着外部浏览器默认关闭整浏览器存储同步（`storageSync="disabled"`）、列表不扫描无关页正文与标题、强制显式选择 `pageId` 注册后再用 `web_fetch_page`/`web_fetch_rich`/`web_fetch_screenshot`/`web_interact` 操作；借用页点击弹窗不会自动注册为托管页，关闭或断开绝不终止外部 Chrome。常规业务失败输出脱敏 Markdown 与 `structuredContent: { ok: false, error }`。
 
 ### 7.5.0 冷启动按需加载、流式存储索引与容量保护
 

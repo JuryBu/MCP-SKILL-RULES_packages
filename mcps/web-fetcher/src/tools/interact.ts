@@ -250,11 +250,8 @@ export function registerInteract(server: McpServer): void {
 
                         const popupPromise = params.waitForEvents === false ? Promise.resolve() : page.waitForEvent('popup', { timeout: 5000 })
                             .then(async (popup) => {
-                                await popup.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => { });
-                                popupUrl = popup.url();
-                                // v6.6: 将 popup 注册为新 session，不再 close
-                                popupSessionId = sessionManager.registerPage(popup, ownerId);
-                                console.error(`[web-fetcher] 🔗 新窗口 → ${popupSessionId}: ${popupUrl}`);
+                                popupSessionId = await sessionManager.registerPopup(sessionId, popup, ownerId);
+                                popupUrl = popupSessionId ? popup.url() : "未自动接管，请在原浏览器确认新窗口";
                             })
                             .catch(() => { });
 

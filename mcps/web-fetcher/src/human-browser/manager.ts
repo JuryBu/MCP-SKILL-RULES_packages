@@ -11,8 +11,13 @@ import {
 import { StorageSnapshotTracker } from "../storage-snapshot-tracker.js";
 import { mergeStorageSnapshots, type OriginStorageEvidence, type StorageSnapshotIssue, type StorageCaptureEvidence } from "../storage-snapshot.js";
 import { desktopManager } from "../desktop/manager.js";
-import { normalizeOwnerId } from "../session.js";
-import { sessionManager } from "../session.js";
+import { connectControlledCdp, type ControlledCdpConnection, type CdpConnectionDiagnostics } from "../cdp-bridge.js";
+import {
+    acquireCdpSession, boundedPageRead, isPrivateAttachment, pageListUrl, publicCdpDiagnostics, readPageTitle,
+    verifyCdpSession, type CdpConnector, type CdpSessionParams,
+} from "../desktop/cdp-session.js";
+import { normalizeOwnerId, sessionManager } from "../session.js";
+import { getRequestContext } from "../request-context.js";
 import { CLEANUP_PRIORITIES, registerCleanupHook } from "../runtime-registry.js";
 import { detectHumanVerificationSignals, type HumanVerificationDetection } from "../human-verification.js";
 import { logHumanVerificationAudit } from "../human-audit.js";
@@ -35,6 +40,9 @@ export interface HumanBrowserSessionInfo {
     source: "managed-chrome" | "cdp-attach";
     cdpPort?: number;
     endpoint?: string;
+    connectionMode?: ControlledCdpConnection["connectionMode"];
+    diagnostics?: CdpConnectionDiagnostics;
+    storageSync: "enabled" | "disabled";
     createdAt: number;
     lastAccess: number;
     alive: boolean;
@@ -69,7 +77,8 @@ interface HumanBrowserSession {
     lastAccess: number;
     pages: Map<string, any>;
     registeredSessionIds: Map<string, string>;
-    tracker: StorageSnapshotTracker;
+    tracker?: StorageSnapshotTracker;
+    connection?: ControlledCdpConnection;
     startUrl: string;
     recovery?: Promise<void>;
     recoveredSnapshot?: BrowserStorageSnapshotResult;
@@ -78,8 +87,11 @@ interface HumanBrowserSession {
     closing?: Promise<boolean>;
 }
 
-class HumanBrowserManager {
+export class HumanBrowserManager {
     private sessions = new Map<string, HumanBrowserSession>();
+    private readonly readChallenge = boundedPageRead(page => this.detectPageChallenge(page));
+
+    constructor(private readonly connect: CdpConnector = connectControlledCdp, private readonly desktop = desktopManager) {}
 
     async open(params: {
         startUrl?: string;
@@ -101,13 +113,12 @@ class HumanBrowserManager {
         let session: HumanBrowserSession | undefined;
         try {
             await waitForCdpReady(chrome.cdpPort, params.waitMs ?? 2500);
-            const connected = await desktopManager.connectCdp({ port: chrome.cdpPort, ownerId });
-            desktopSessionId = connected.desktopSessionId;
             cdpBrowser = await connectCDP(chrome.cdpPort);
             params.signal?.throwIfAborted();
+            desktopSessionId = this.desktop.borrowCdp(cdpBrowser, ownerId, false);
             session = await this.createSession({
                 ownerId,
-                desktopSessionId: connected.desktopSessionId,
+                desktopSessionId,
                 source: "managed-chrome",
                 chrome,
                 cdpBrowser,
@@ -136,9 +147,9 @@ class HumanBrowserManager {
                 cleanupAttempt = (async () => {
                     if (session) {
                         session.removeListeners();
-                        await session.tracker.stop().catch(() => undefined);
+                        await session.tracker?.stop().catch(() => undefined);
                     }
-                    if (desktopSessionId) await desktopManager.close(desktopSessionId, ownerId).catch(() => false);
+                    if (desktopSessionId) await this.desktop.close(desktopSessionId, ownerId).catch(() => false);
                     if (cdpBrowser) await cdpBrowser.close().catch(() => undefined);
                     terminateOwnedChrome(chrome);
                     if (!await this.waitForOwnedExit(chrome)) throw new Error('owned process exit unconfirmed');
@@ -152,36 +163,41 @@ class HumanBrowserManager {
         }
     }
 
-    async attach(params: {
-        endpoint?: string;
-        port?: number;
-        ownerId?: string;
-    }): Promise<HumanBrowserSessionInfo> {
+    async attach(params: CdpSessionParams & { allowStorageSync?: boolean }): Promise<HumanBrowserSessionInfo> {
         const ownerId = normalizeOwnerId(params.ownerId);
-        const endpoint = params.endpoint ?? (params.port ? `http://127.0.0.1:${params.port}` : undefined);
-        if (!endpoint) throw new Error("web_human_browser_attach requires endpoint or port");
-        const connected = await desktopManager.connectCdp({ endpoint, ownerId });
-        let cdpBrowser: any;
+        const connection = await acquireCdpSession(params, this.connect);
+        let desktopSessionId: string | undefined;
         let session: HumanBrowserSession | undefined;
         try {
-            cdpBrowser = params.port ? await connectCDP(params.port) : await connectEndpoint(endpoint);
+            const syncStorage = params.allowStorageSync !== false && !getRequestContext()
+                && params.port !== undefined && !params.endpoint && !params.browser && !params.userDataDir
+                && !isPrivateAttachment(connection);
+            desktopSessionId = this.desktop.borrowCdp(connection.browser, ownerId, !syncStorage);
             session = await this.createSession({
                 ownerId,
-                desktopSessionId: connected.desktopSessionId,
+                desktopSessionId,
                 source: "cdp-attach",
-                cdpBrowser,
-                cdpPort: params.port,
-                endpoint,
+                connection,
+                syncStorage,
+                cdpBrowser: connection.browser,
+                cdpPort: connection.port,
+                endpoint: connection.endpoint,
             });
-            return await this.describe(session.id, ownerId);
+            const result = await this.describe(session.id, ownerId);
+            verifyCdpSession(connection.browser, params.signal);
+            this.getSession(session.id, ownerId);
+            return result;
         } catch (error) {
             if (session) {
                 session.removeListeners();
-                await session.tracker.stop().catch(() => undefined);
                 this.sessions.delete(session.id);
+                await session.tracker?.stop().catch(() => undefined);
             }
-            await desktopManager.close(connected.desktopSessionId, ownerId).catch(() => false);
-            if (cdpBrowser) await cdpBrowser.close().catch(() => undefined);
+            try {
+                if (desktopSessionId) await this.desktop.close(desktopSessionId, ownerId);
+            } finally {
+                await connection.dispose();
+            }
             throw error;
         }
     }
@@ -191,6 +207,7 @@ class HumanBrowserManager {
         await this.recoverExitedSession(session);
         const pages = await this.refreshPages(session);
         const storageSnapshot = await this.snapshotStorage(session, "human-status");
+        this.getSession(humanSessionId, ownerId);
         session.lastAccess = Date.now();
         return {
             humanSessionId: session.id,
@@ -199,11 +216,14 @@ class HumanBrowserManager {
             source: session.source,
             cdpPort: session.cdpPort,
             endpoint: session.endpoint,
+            connectionMode: session.connection?.connectionMode,
+            diagnostics: session.connection && { ...publicCdpDiagnostics(session.connection), defaultSyncStorage: !!session.tracker },
+            storageSync: session.tracker ? "enabled" : "disabled",
             createdAt: session.createdAt,
             lastAccess: session.lastAccess,
             alive: pages.some(page => page.alive),
-            cookieCount: storageSnapshot.cookieCount,
-            storageSnapshot: { ...this.publicStorageSnapshot(storageSnapshot), recoveryPending: session.recoveryPending },
+            cookieCount: session.tracker ? storageSnapshot.cookieCount : undefined,
+            storageSnapshot: session.tracker ? { ...this.publicStorageSnapshot(storageSnapshot), recoveryPending: session.recoveryPending } : undefined,
             pages,
         };
     }
@@ -226,14 +246,18 @@ class HumanBrowserManager {
     }> {
         const session = this.getSession(humanSessionId, ownerId);
         const info = await this.describe(humanSessionId, session.ownerId);
+        this.getSession(humanSessionId, ownerId);
+        if (!session.tracker && !pageId) {
+            throw new Error("外部浏览器需要明确选择页面，请从当前页面列表选择 pageId 后注册");
+        }
         const target = pageId
             ? info.pages.find(page => page.pageId === pageId)
             : info.pages.find(page => page.url && page.url !== "about:blank") ?? info.pages[0];
         if (!target) throw new Error(`human browser session ${humanSessionId} has no CDP page`);
         const targetPage = session.pages.get(target.pageId);
-        if (!targetPage) throw new Error(`human browser page ${target.pageId} 不存在或已关闭`);
+        if (!targetPage || targetPage.isClosed() || !session.cdpBrowser.isConnected()) throw new Error(`human browser page ${target.pageId} 不存在或已关闭`);
         let sessionId = session.registeredSessionIds.get(target.pageId);
-        if (!sessionId) {
+        if (!sessionId || sessionManager.get(sessionId, session.ownerId) !== targetPage) {
             sessionId = sessionManager.registerPage(targetPage, session.ownerId, {
                 ownership: "borrowed",
                 closePolicy: "noop",
@@ -243,7 +267,7 @@ class HumanBrowserManager {
         }
         logHumanVerificationAudit({
             phase: "live_session_reused",
-            url: target.url,
+            url: session.tracker ? target.url : undefined,
             ownerId: session.ownerId,
             humanSessionId,
             sessionId,
@@ -282,7 +306,9 @@ class HumanBrowserManager {
         session.removeListeners();
         await this.recoverExitedSession(session);
         const capturedBeforeClose = session.cdpBrowser.isConnected();
-        await session.tracker.stop(capturedBeforeClose ? "human-close" : undefined);
+        const disconnectedWhileRunning = !capturedBeforeClose && session.chrome?.process.exitCode === null
+            && session.chrome.process.signalCode === null;
+        const onlineStorageErrors = (await session.tracker?.stop(capturedBeforeClose ? "human-close" : undefined))?.errors.length;
         if (session.recovery) await session.recovery;
         let profileRetained = Boolean(session.chrome);
         const cleanupErrors: string[] = [];
@@ -299,17 +325,22 @@ class HumanBrowserManager {
         for (const sessionId of session.registeredSessionIds.values()) {
             await sessionManager.close(sessionId, session.ownerId).catch(() => { cleanupErrors.push('registered session close failed'); return false; });
         }
-        await desktopManager.close(session.desktopSessionId, session.ownerId).catch(() => false);
-        await session.cdpBrowser.close().catch(() => undefined);
+        await this.desktop.close(session.desktopSessionId, session.ownerId).catch(() => { cleanupErrors.push('desktop session close failed'); });
+        if (session.connection) await session.connection.dispose();
+        else await session.cdpBrowser.close().catch(() => undefined);
         if (session.cdpBrowser.isConnected()) cleanupErrors.push('CDP disconnect unconfirmed');
         if (terminate && session.chrome) {
-            terminateOwnedChrome(session.chrome);
-            const exited = await this.waitForOwnedExit(session.chrome);
+            let exited = await this.waitForOwnedExit(session.chrome, 2000);
+            if (!exited) {
+                terminateOwnedChrome(session.chrome);
+                exited = await this.waitForOwnedExit(session.chrome);
+            }
             if (!exited) cleanupErrors.push('owned process exit unconfirmed');
             if (exited) await this.recoverExitedSession(session);
             if (session.recovery) await session.recovery;
             const finalSnapshot = this.storageSummary(session);
-            if (exited && session.recoveredSnapshot?.recoveryComplete === true
+            if (exited && !disconnectedWhileRunning && onlineStorageErrors === 0 && cleanupErrors.length === 0
+                && session.recoveredSnapshot?.recoveryComplete === true
                 && finalSnapshot.errors.length === 0 && session.recoveredSnapshot?.recoveryBrowserClosed === true) {
                 profileRetained = !cleanupTempProfile(session.chrome.tempProfile);
                 if (profileRetained) cleanupErrors.push(`owned profile cleanup failed; retained ${session.chrome.tempProfile}`);
@@ -321,7 +352,7 @@ class HumanBrowserManager {
             phase: "detached",
             ownerId: session.ownerId,
             humanSessionId: session.id,
-            metadata: { source: session.source, savedAt: snapshot.savedAt, storageErrors: snapshot.errors.length,
+            metadata: { source: session.source, savedAt: snapshot.savedAt, onlineStorageErrors, storageErrors: snapshot.errors.length,
                 profileRetained },
         });
         if (cleanupErrors.length) throw new Error(`人工浏览器清理未确认：${cleanupErrors.join('; ')}`);
@@ -329,7 +360,7 @@ class HumanBrowserManager {
         return true;
     }
 
-    private async waitForOwnedExit(chrome: ChromeLaunchResult): Promise<boolean> {
+    private async waitForOwnedExit(chrome: ChromeLaunchResult, timeoutMs = 5000): Promise<boolean> {
         if (chrome.process.exitCode !== null || chrome.process.signalCode !== null) return true;
         return new Promise(resolve => {
             const finish = () => {
@@ -337,7 +368,7 @@ class HumanBrowserManager {
                 chrome.process.removeListener("exit", finish);
                 resolve(chrome.process.exitCode !== null || chrome.process.signalCode !== null);
             };
-            const timer = setTimeout(finish, 5000);
+            const timer = setTimeout(finish, timeoutMs);
             timer.unref();
             chrome.process.once("exit", finish);
         });
@@ -350,7 +381,7 @@ class HumanBrowserManager {
     }
 
     private async createSession(params: Pick<HumanBrowserSession,
-        "ownerId" | "desktopSessionId" | "source" | "chrome" | "cdpBrowser" | "cdpPort" | "endpoint"> & { startUrl?: string }): Promise<HumanBrowserSession> {
+        "ownerId" | "desktopSessionId" | "source" | "chrome" | "cdpBrowser" | "cdpPort" | "endpoint" | "connection"> & { startUrl?: string; syncStorage?: boolean }): Promise<HumanBrowserSession> {
         const id = `human_${randomUUID()}`;
         const contexts = () => {
             if (!params.cdpBrowser.isConnected()) throw new Error("human browser disconnected");
@@ -359,7 +390,7 @@ class HumanBrowserManager {
             return active;
         };
         let session: HumanBrowserSession;
-        const tracker = new StorageSnapshotTracker({
+        const tracker = !params.chrome && !params.syncStorage ? undefined : new StorageSnapshotTracker({
             cookies: async () => {
                 const cookies: any[] = [];
                 for (const context of contexts()) cookies.push(...await context.cookies());
@@ -388,12 +419,15 @@ class HumanBrowserManager {
             pages: new Map(),
             registeredSessionIds: new Map(),
             tracker,
-            startUrl: params.startUrl ?? params.cdpBrowser.contexts()[0]?.pages()[0]?.url() ?? "about:blank",
+            startUrl: params.startUrl ?? "about:blank",
             recoveryPending: false,
             removeListeners: () => undefined,
         };
-        this.sessions.set(id, session);
         const disconnected = () => {
+            if (!tracker) {
+                void this.detach(id, params.ownerId).catch(() => undefined);
+                return;
+            }
             void tracker.stop().catch(() => undefined);
             void this.recoverExitedSession(session).catch(() => undefined);
         };
@@ -404,11 +438,12 @@ class HumanBrowserManager {
             params.chrome?.process.removeListener("exit", disconnected);
         };
         try {
-            await tracker.start();
+            await tracker?.start();
+            verifyCdpSession(params.cdpBrowser);
+            this.sessions.set(id, session);
         } catch (error) {
             session.removeListeners();
-            await tracker.stop().catch(() => undefined);
-            this.sessions.delete(id);
+            await tracker?.stop().catch(() => undefined);
             throw error;
         }
         return session;
@@ -416,7 +451,7 @@ class HumanBrowserManager {
 
     private getSession(humanSessionId: string, ownerId?: string): HumanBrowserSession {
         const session = this.sessions.get(humanSessionId);
-        if (!session || session.ownerId !== normalizeOwnerId(ownerId)) {
+        if (!session || session.closing || session.ownerId !== normalizeOwnerId(ownerId)) {
             throw new Error(`human browser session ${humanSessionId} 不存在、已关闭或 ownerId 不匹配`);
         }
         return session;
@@ -438,23 +473,23 @@ class HumanBrowserManager {
             session.pages.set(`human_page_${randomUUID()}`, page);
         }
 
-        const result: HumanBrowserPageInfo[] = [];
-        for (const [pageId, page] of session.pages.entries()) {
+        return Promise.all(Array.from(session.pages, async ([pageId, page]): Promise<HumanBrowserPageInfo> => {
             const alive = !page.isClosed();
-            const title = alive ? await page.title().catch(() => "") : "";
-            const url = alive ? page.url() : "";
-            if (/^https?:\/\//.test(url)) session.startUrl = url;
-            result.push({
+            const url = alive ? pageListUrl(page, !session.tracker) : "";
+            if (session.tracker && /^https?:\/\//.test(url)) session.startUrl = url;
+            const [title, challenge] = alive && session.tracker
+                ? await Promise.all([readPageTitle(page), this.readChallenge(page)])
+                : [undefined, undefined];
+            return {
                 humanSessionId: session.id,
                 pageId,
                 title,
                 url,
                 registeredSessionId: session.registeredSessionIds.get(pageId),
                 alive,
-                challenge: alive ? await this.detectPageChallenge(page).catch(() => undefined) : undefined,
-            });
-        }
-        return result;
+                challenge,
+            };
+        }));
     }
 
     private async detectPageChallenge(page: any): Promise<HumanVerificationDetection> {
@@ -482,11 +517,14 @@ class HumanBrowserManager {
     }
 
     private async snapshotStorage(session: HumanBrowserSession, reason: string): Promise<BrowserStorageSnapshotResult> {
-        if (session.cdpBrowser.isConnected() && !session.closing) await session.tracker.capture(reason);
+        if (session.cdpBrowser.isConnected() && !session.closing) await session.tracker?.capture(reason);
         return this.storageSummary(session);
     }
 
     private storageSummary(session: HumanBrowserSession): BrowserStorageSnapshotResult {
+        if (!session.tracker) {
+            return { reason: "storage-sync-disabled", cookies: [], cookieCount: 0, savedCookieCount: 0, localStorageDomains: [], errors: [] };
+        }
         const tracked = session.tracker.summary();
         const recovered = session.recoveredSnapshot;
         if (!recovered) return tracked;
@@ -494,18 +532,19 @@ class HumanBrowserManager {
     }
 
     private async recoverExitedSession(session: HumanBrowserSession): Promise<void> {
-        if (!session.chrome || (session.chrome.process.exitCode === null && session.chrome.process.signalCode === null)) return;
+        const tracker = session.tracker;
+        if (!tracker || !session.chrome || (session.chrome.process.exitCode === null && session.chrome.process.signalCode === null)) return;
         if (!session.recovery) {
             session.recoveryPending = true;
             session.recovery = (async () => {
-                await session.tracker.stop();
-                const tracked = session.tracker.summary();
+                await tracker.stop();
+                const tracked = tracker.summary();
                 session.recoveredSnapshot = await recoverClosedChromeStorage(session.chrome!, session.startUrl, {
                     origins: tracked.observedOrigins, originTrackingComplete: tracked.originTrackingComplete ?? false,
-                    writeState: session.tracker.writeState,
+                    writeState: tracker.writeState,
                 });
             })().catch(() => {
-                const summary = session.tracker.summary();
+                const summary = tracker.summary();
                 session.recoveredSnapshot = { ...summary, errors: [...summary.errors, "owned profile recovery failed; profile retained"] };
             }).finally(() => {
                 session.recoveryPending = false;
@@ -534,11 +573,6 @@ class HumanBrowserManager {
             recoveryComplete: snapshot.recoveryComplete,
         };
     }
-}
-
-async function connectEndpoint(endpoint: string): Promise<any> {
-    const { chromium } = await import("playwright");
-    return chromium.connectOverCDP(endpoint);
 }
 
 async function waitForCdpReady(port: number, waitMs: number): Promise<void> {

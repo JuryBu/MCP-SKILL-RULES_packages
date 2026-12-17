@@ -1,7 +1,12 @@
 import { spawn, type ChildProcess } from "child_process";
 import { randomUUID } from "crypto";
 import type { Browser, ElectronApplication, Page } from "playwright";
-import { chromium, _electron as electron } from "playwright";
+import { _electron as electron } from "playwright";
+import { connectControlledCdp, type ControlledCdpConnection, type CdpConnectionDiagnostics } from "../cdp-bridge.js";
+import {
+    acquireCdpSession, pageListUrl, publicCdpDiagnostics, readPageTitle,
+    verifyCdpSession, type CdpConnector, type CdpSessionParams,
+} from "./cdp-session.js";
 import { ensureTempDirs, generateCacheKey, TEMP_DIRS } from "../temp-store.js";
 import { normalizeOwnerId, sessionManager } from "../session.js";
 import { CLEANUP_PRIORITIES, registerCleanupHook } from "../runtime-registry.js";
@@ -43,6 +48,10 @@ interface DesktopSession {
     lastAccess: number;
     app?: ElectronApplication;
     cdpBrowser?: Browser;
+    cdpConnection?: ControlledCdpConnection;
+    metadataOnly?: boolean;
+    removeDisconnectListener?: () => void;
+    closing?: Promise<boolean>;
     process?: ChildProcess;
     processId?: number;
     windows: Map<string, DesktopWindowRecord>;
@@ -58,11 +67,7 @@ export interface DesktopLaunchParams {
     timeout?: number;
 }
 
-export interface DesktopConnectCdpParams {
-    endpoint?: string;
-    port?: number;
-    ownerId?: string;
-}
+export type DesktopConnectCdpParams = CdpSessionParams;
 
 export interface DesktopInspectResult {
     desktopSessionId: string;
@@ -116,11 +121,11 @@ function mergeStringEnv(env?: Record<string, string>): Record<string, string> {
     return result;
 }
 
-class DesktopManager {
+export class DesktopManager {
     private sessions = new Map<string, DesktopSession>();
     private cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
-    constructor() {
+    constructor(private readonly connect: CdpConnector = connectControlledCdp) {
         this.cleanupTimer = setInterval(() => void this.cleanup(), 60_000);
         if (this.cleanupTimer.unref) this.cleanupTimer.unref();
     }
@@ -174,53 +179,74 @@ class DesktopManager {
         return { desktopSessionId: id, windows: await this.listWindows(id, ownerId) };
     }
 
-    async connectCdp(params: DesktopConnectCdpParams): Promise<{ desktopSessionId: string; windows: DesktopWindowInfo[] }> {
+    async connectCdp(params: DesktopConnectCdpParams): Promise<{
+        desktopSessionId: string;
+        windows: DesktopWindowInfo[];
+        connectionMode: ControlledCdpConnection["connectionMode"];
+        diagnostics: CdpConnectionDiagnostics;
+    }> {
         const ownerId = normalizeOwnerId(params.ownerId);
-        const endpoint = params.endpoint ?? (params.port ? `http://127.0.0.1:${params.port}` : "");
-        if (!endpoint) throw new Error("desktop_connect_cdp requires endpoint or port");
-        const browser = await chromium.connectOverCDP(endpoint);
-        const id = this.createSession("cdp", ownerId, { cdpBrowser: browser });
-        await this.refreshCdpWindows(this.sessions.get(id)!);
-        return { desktopSessionId: id, windows: await this.listWindows(id, ownerId) };
+        const connection = await acquireCdpSession(params, this.connect);
+        let desktopSessionId: string | undefined;
+        try {
+            desktopSessionId = this.trackCdp(connection.browser, ownerId, true, connection);
+            const windows = await this.listWindows(desktopSessionId, ownerId);
+            verifyCdpSession(connection.browser, params.signal);
+            this.getSession(desktopSessionId, ownerId);
+            return {
+                desktopSessionId, windows, connectionMode: connection.connectionMode,
+                diagnostics: { ...publicCdpDiagnostics(connection), defaultSyncStorage: false },
+            };
+        } catch (error) {
+            if (desktopSessionId) await this.close(desktopSessionId, ownerId);
+            else await connection.dispose();
+            throw error;
+        }
+    }
+
+    borrowCdp(browser: Browser, ownerId: string, metadataOnly: boolean): string {
+        return this.trackCdp(browser, normalizeOwnerId(ownerId), metadataOnly);
+    }
+
+    private trackCdp(browser: Browser, ownerId: string, metadataOnly: boolean, connection?: ControlledCdpConnection): string {
+        verifyCdpSession(browser);
+        const sessionId = this.createSession("cdp", ownerId, { cdpBrowser: browser, cdpConnection: connection, metadataOnly });
+        const disconnected = () => { void this.close(sessionId, ownerId).catch(() => undefined); };
+        this.sessions.get(sessionId)!.removeDisconnectListener = () => browser.removeListener("disconnected", disconnected);
+        browser.once("disconnected", disconnected);
+        return sessionId;
     }
 
     async listWindows(desktopSessionId: string, ownerId?: string): Promise<DesktopWindowInfo[]> {
         const session = this.getSession(desktopSessionId, ownerId);
         await this.refreshWindows(session);
         await Promise.all(Array.from(session.windows.values()).map(async window => {
-            if (window.page) {
-                window.title = await window.page.title().catch(() => window.title || window.url || window.windowId);
+            if (window.page && !session.metadataOnly) {
+                window.title = await readPageTitle(window.page) || window.title || window.url || window.windowId;
                 window.url = window.page.url();
             }
         }));
-        return Array.from(session.windows.values()).map(window => ({
-            desktopSessionId: window.desktopSessionId,
-            windowId: window.windowId,
-            targetKind: window.targetKind,
-            title: window.title,
-            url: window.url,
-            handle: window.handle,
-            processId: window.processId,
-            bounds: window.bounds,
-            registeredSessionId: window.registeredSessionId,
-        }));
+        this.getSession(desktopSessionId, ownerId);
+        return Array.from(session.windows.values(), ({ page, ...info }) => info);
     }
 
     async registerWindow(desktopSessionId: string, windowId: string, ownerId?: string): Promise<{ sessionId: string; window: DesktopWindowInfo }> {
         const session = this.getSession(desktopSessionId, ownerId);
         await this.refreshWindows(session);
+        this.getSession(desktopSessionId, ownerId);
         const window = this.getWindow(session, windowId);
-        if (!window.page) {
+        if (!window.page || window.page.isClosed()) {
             throw new Error(`window ${windowId} is ${window.targetKind}; only renderer/cdp pages can be registered as web sessions`);
         }
-        if (!window.registeredSessionId) {
+        if (!window.registeredSessionId || sessionManager.get(window.registeredSessionId, session.ownerId) !== window.page) {
             window.registeredSessionId = sessionManager.registerPage(window.page, session.ownerId, {
                 ownership: "borrowed",
                 closePolicy: "noop",
                 browserSource: session.kind === "cdp" ? "cdp-attach-live" : "external-page",
             });
         }
-        return { sessionId: window.registeredSessionId, window };
+        const { page, ...info } = window;
+        return { sessionId: window.registeredSessionId, window: info };
     }
 
     async inspect(desktopSessionId: string, windowId: string, mode: string, ownerId?: string): Promise<DesktopInspectResult> {
@@ -314,15 +340,23 @@ class DesktopManager {
     async close(desktopSessionId: string, ownerId?: string): Promise<boolean> {
         const session = this.sessions.get(desktopSessionId);
         if (!session || session.ownerId !== normalizeOwnerId(ownerId)) return false;
+        return session.closing ??= this.finishSession(session).catch(error => {
+            session.closing = undefined;
+            throw error;
+        });
+    }
+
+    private async finishSession(session: DesktopSession): Promise<boolean> {
+        session.removeDisconnectListener?.();
         for (const window of session.windows.values()) {
             if (window.registeredSessionId) {
                 await sessionManager.close(window.registeredSessionId, session.ownerId).catch(() => false);
             }
         }
         if (session.app) await session.app.close().catch(() => undefined);
-        if (session.cdpBrowser) await session.cdpBrowser.close().catch(() => undefined);
+        await session.cdpConnection?.dispose();
         if (session.process && !session.process.killed) session.process.kill();
-        this.sessions.delete(desktopSessionId);
+        this.sessions.delete(session.id);
         return true;
     }
 
@@ -349,7 +383,7 @@ class DesktopManager {
 
     private getSession(id: string, ownerId?: string): DesktopSession {
         const session = this.sessions.get(id);
-        if (!session) throw new Error(`desktop session "${id}" does not exist or has expired`);
+        if (!session || session.closing) throw new Error(`desktop session "${id}" does not exist or has expired`);
         if (session.ownerId !== normalizeOwnerId(ownerId)) throw new Error(`desktop session "${id}" ownerId mismatch`);
         session.lastAccess = Date.now();
         return session;
@@ -372,9 +406,16 @@ class DesktopManager {
     }
 
     private async refreshCdpWindows(session: DesktopSession): Promise<void> {
-        for (const context of session.cdpBrowser?.contexts() ?? []) {
-            for (const page of context.pages()) this.upsertPageWindow(session, page, "cdp-target");
+        const browser = session.cdpBrowser;
+        const activePages = new Set(browser?.isConnected() ? browser.contexts().flatMap(context => context.pages()).filter(page => !page.isClosed()) : []);
+        for (const [windowId, record] of session.windows) {
+            if (record.page && !activePages.has(record.page)) {
+                session.windows.delete(windowId);
+                if (record.registeredSessionId) await sessionManager.close(record.registeredSessionId, session.ownerId);
+            }
         }
+        if (session.closing || !browser?.isConnected()) return;
+        for (const page of activePages) this.upsertPageWindow(session, page, "cdp-target");
     }
 
     private async refreshNativeWindows(session: DesktopSession): Promise<void> {
@@ -389,15 +430,11 @@ class DesktopManager {
             desktopSessionId: session.id,
             windowId: id,
             targetKind,
-            title: "",
-            url: page.url(),
+            title: existing?.title ?? "",
+            url: pageListUrl(page, !!session.metadataOnly),
             registeredSessionId: existing?.registeredSessionId,
             page,
         });
-        page.title().then(title => {
-            const record = session.windows.get(id);
-            if (record) record.title = title || page.url() || id;
-        }).catch(() => undefined);
     }
 
     private upsertNativeWindow(session: DesktopSession, nativeWindow: NativeWindowInfo): void {

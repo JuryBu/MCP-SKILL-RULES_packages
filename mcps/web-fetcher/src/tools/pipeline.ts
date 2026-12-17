@@ -428,9 +428,8 @@ export function registerPipeline(server: McpServer): void {
 
                                 const popPromise = step.waitForEvents === false ? Promise.resolve() : page.waitForEvent('popup', { timeout: 5000 })
                                     .then(async (popup) => {
-                                        await popup.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => { });
-                                        popupUrl = popup.url();
-                                        popupSid = sessionManager.registerPage(popup, params.ownerId);
+                                        popupSid = await sessionManager.registerPopup(sessionId, popup, params.ownerId);
+                                        popupUrl = popupSid ? popup.url() : "未自动接管，请在原浏览器确认新窗口";
                                     })
                                     .catch(() => { });
 

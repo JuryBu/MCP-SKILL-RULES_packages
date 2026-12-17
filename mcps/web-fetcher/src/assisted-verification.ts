@@ -60,6 +60,9 @@ export function startHumanVerification(params: HumanVerificationStart): Backgrou
         ).then(value => value as Awaited<ReturnType<typeof humanBrowserManager.open>>);
         humanSessionId = info.humanSessionId;
         control.signal.throwIfAborted();
+        if (info.storageSync === 'disabled' && !params.pageId) {
+            throw new Error('外部附着浏览器已禁自动选页，请先从页面列表明确选择 pageId 后再发起验证');
+        }
         const selected = params.pageId ? info.pages.find(page => page.pageId === params.pageId)
             : info.pages.find(page => page.url && samePageTarget(page.url, target.href)) ?? (info.pages.length === 1 ? info.pages[0] : undefined);
         if (!selected) throw new Error('无法唯一选择目标页面；请提供humanSessionId与pageId');

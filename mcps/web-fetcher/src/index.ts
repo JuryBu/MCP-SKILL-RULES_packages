@@ -1,9 +1,14 @@
 #!/usr/bin/env node
 /**
- * MCP Web Fetcher Server v7.5.0
+ * MCP Web Fetcher Server v7.5.1
  *
  * 使用带 Cookie 的浏览器抓取网页内容，支持需要登录态的网站。
  * 通过 Playwright persistent context 复用专用 profile 中的 Cookie。
+ *
+ * v7.5.1: 兼容 Chrome M144+/159 内置远程调试（chrome://inspect/#remote-debugging）与单连接受控附着
+ *   - 支持通过 browser="chrome"/msedge、userDataDir 或 port 自动解析 DevToolsActivePort（/json/version 404 自动回退）
+ *   - 单上游原生 WebSocket 物理可控传输 + 一次性 loopback 适配桥，根治休眠/忙标签页卡死与 closeAndWait 死锁
+ *   - 外部日常浏览器附着默认不同步整浏览器存储、保护下载设置、强制显式 pageId，且业务错误输出脱敏 Markdown + structuredContent
  *
  * v7.5.0: 冷启动极速化 + 全功能延迟与内存深度精进
  *   - 33 工具轻量 Zod Schema 注册 + 首次调用按需懒加载，空载零加载 playwright/jsdom/sharp/turndown/readability
@@ -36,7 +41,7 @@ import { initializeRuntimeLifecycle, shouldExitForIdle } from "./runtime-status.
 import { runIdleBrowserCheck, runRegisteredCleanups } from "./runtime-registry.js";
 import { registerAllLazyTools } from "./tool-schemas.js";
 
-const SERVER_VERSION = "7.5.0";
+const SERVER_VERSION = "7.5.1";
 const runtimeLifecycle = initializeRuntimeLifecycle();
 
 // === 进程生命周期常量 ===
@@ -148,8 +153,8 @@ server.registerResource(
             "- web_human_verification的ready表示原目标同页内容已确认；保留人工窗口，用同一ownerId和返回sessionId调用web_fetch_page/web_fetch_rich/web_fetch_screenshot继续只读任务，不重建浏览器、不复制Cookie代替同页。原有URL/file路径和inline/file图片语义不变。",
             "- 人工600秒租约包含ready后的读取时间，读完action=close；取消/超时先清理自有资源。手动关窗后只报告保存状态，不能保证认证成功。taskId属于当前后端代次，重启后失效，不会自动重开或重播动作。",
             "- `web_human_browser_open` 仍可显式打开可见系统 Chrome，让用户手动完成验证/登录/异常弹窗；旧工具接口保留。",
-            "- `web_human_browser_attach` 可附着已有本机 CDP 端点；`web_human_browser_status` / `web_human_browser_list_pages` 返回页面 URL、title、存活状态、Cookie 数量和最近 challenge 检测结果。",
-            "- `web_human_browser_register_page` 把页面注册为普通 `sessionId`，后续继续用 `web_interact(sessionId=...)` 或 `web_pipeline(sessionId=...)`。",
+            "- `web_human_browser_attach` 支持单连接附着已有本机 CDP 端点，兼容新版 Chrome `chrome://inspect/#remote-debugging`（直接传 `browser=\"chrome\"` 或 `port=9222` 自动解析 `DevToolsActivePort`，公开工具附着默认不同步站点存储、不扫描无关页正文与标题）；`web_human_browser_status` / `web_human_browser_list_pages` 返回页面列表与存活状态。",
+            "- `web_human_browser_register_page` 把指定 `pageId`（外部附着 `storageSync=disabled` 时必传）注册为 borrowed `sessionId`，后续可用 `web_fetch_page` / `web_fetch_rich` / `web_fetch_screenshot(sessionId=...)` 只读提取正文截图，或用 `web_interact` / `web_pipeline(sessionId=...)` 操作。",
             "- 注册出的 session 是 borrowed/noop；`web_close_sessions` 只移除 alias，不关闭真实 Chrome 页面。",
             "- `web_human_browser_detach` 只断开 MCP/CDP 引用；`web_human_browser_close` 对受管 Chrome 会终止进程并清理临时 profile，对 attach 外部浏览器只释放引用。",
             "- Codex 侧可用 `web_human_browser_open(background=true)` 后再用 `taskId + waitSeconds=30-45` 轮询；用户手动操作发生在工具调用之外。",

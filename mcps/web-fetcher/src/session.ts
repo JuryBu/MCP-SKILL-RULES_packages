@@ -1,4 +1,5 @@
 import type { Page } from "playwright";
+import { pageListUrl } from "./desktop/cdp-session.js";
 import { CLEANUP_PRIORITIES, getRegisteredPoolStats, registerCleanupHook } from "./runtime-registry.js";
 import { touchActivity } from "./lifecycle.js";
 import { randomUUID } from "crypto";
@@ -152,8 +153,18 @@ export class SessionManager {
             closePolicy: resourcePolicy.closePolicy,
             browserSource: resourcePolicy.browserSource,
         });
-        console.error(`[web-fetcher] 会话已注册: ${id} ${resourcePolicy.ownership}/${resourcePolicy.closePolicy}/${resourcePolicy.browserSource} → ${page.url()}`);
+        console.error(`[web-fetcher] 会话已注册: ${id} ${resourcePolicy.ownership}/${resourcePolicy.closePolicy}/${resourcePolicy.browserSource}`);
         return id;
+    }
+
+    async registerPopup(parentId: string | null | undefined, popup: Page, ownerId?: string): Promise<string | null> {
+        const parent = parentId && this.sessions.get(parentId);
+        if (!parentId || !parent || parent.ownerId !== normalizeOwnerId(ownerId) || parent.closing
+            || parent.ownership !== "managed" || parent.closePolicy !== "close-page" || parent.page.isClosed()
+            || popup.isClosed() || popup.context() !== parent.page.context()) return null;
+        await popup.waitForLoadState("domcontentloaded", { timeout: 10_000 }).catch(() => undefined);
+        if (this.sessions.get(parentId) !== parent || parent.closing || parent.page.isClosed() || popup.isClosed()) return null;
+        return this.registerPage(popup, parent.ownerId);
     }
 
     /**
@@ -322,7 +333,7 @@ export class SessionManager {
             result.push({
                 id,
                 ownerId: session.ownerId,
-                url: session.page.url(),
+                url: pageListUrl(session.page, session.browserSource === "cdp-attach-live"),
                 createdAt: session.createdAt,
                 lastAccess: session.lastAccess,
                 ageMs: now - session.createdAt,

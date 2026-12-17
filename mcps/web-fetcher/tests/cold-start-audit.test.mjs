@@ -32,11 +32,11 @@ function readProcessWorkingSetMB(pid) {
 }
 
 test('lazy tool registration matches eager tool schemas, descriptions, annotations and order 100%', async () => {
-    const lazyServer = new McpServer({ name: 'lazy-audit', version: '7.5.0' });
+    const lazyServer = new McpServer({ name: 'lazy-audit', version: '7.5.1' });
     installToolConcurrency(lazyServer);
     registerAllLazyTools(lazyServer);
 
-    const eagerServer = new McpServer({ name: 'eager-audit', version: '7.5.0' });
+    const eagerServer = new McpServer({ name: 'eager-audit', version: '7.5.1' });
     installToolConcurrency(eagerServer);
     const { registerFetchPage } = await import('../src/tools/fetch-page.ts');
     const { registerFetchHtml } = await import('../src/tools/fetch-html.ts');

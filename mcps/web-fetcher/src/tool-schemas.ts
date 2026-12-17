@@ -754,9 +754,23 @@ const DesktopLaunchInputSchema = z.object({
     timeout: z.number().int().min(500).max(120000).optional().describe("启动/等待窗口超时毫秒数"),
 });
 
+const CDP_BROWSER_CHANNELS = [
+    "chrome",
+    "chrome-beta",
+    "chrome-dev",
+    "chrome-canary",
+    "msedge",
+    "msedge-beta",
+    "msedge-dev",
+    "msedge-canary",
+] as const;
+
 const DesktopConnectCdpInputSchema = z.object({
-    endpoint: z.string().optional().describe("CDP HTTP endpoint，例如 http://127.0.0.1:9222"),
-    port: z.number().int().min(1).max(65535).optional().describe("本机 CDP 端口；未传 endpoint 时使用 http://127.0.0.1:{port}"),
+    endpoint: z.string().optional().describe("CDP endpoint（支持 http://127.0.0.1:9222、ws://.../devtools/browser/<id> 或通道名如 chrome / msedge）；新版 Chrome 内置调试返回 /json/version 404 时会自动匹配同端口 DevToolsActivePort"),
+    port: z.number().int().min(1).max(65535).optional().describe("本机 CDP 端口；自动探测 /json/version，若遇新版 Chrome 内置调试 404 则自动匹配同端口 DevToolsActivePort"),
+    browser: z.enum(CDP_BROWSER_CHANNELS).optional().describe("显式指定本机浏览器通道（chrome/chrome-beta/chrome-dev/chrome-canary/msedge 等），从其用户目录读取 DevToolsActivePort"),
+    userDataDir: z.string().min(1).optional().describe("可选：显式指定包含 DevToolsActivePort 的浏览器用户数据目录"),
+    timeoutMs: z.number().int().min(1000).max(90000).optional().describe("附着总超时毫秒数（含等待 Chrome 确认弹窗），默认 45000，上限 90000"),
     ownerId: PersistentOwnerSchema,
 });
 
@@ -804,8 +818,11 @@ const HumanBrowserOpenInputSchema = z.object({
 });
 
 const HumanBrowserAttachInputSchema = z.object({
-    endpoint: z.string().optional().describe("已有 Chrome/CDP endpoint，例如 http://127.0.0.1:9222"),
-    port: z.number().int().min(1).max(65535).optional().describe("本机 CDP 端口；未传 endpoint 时使用 http://127.0.0.1:{port}"),
+    endpoint: z.string().optional().describe("已有 Chrome/CDP endpoint（支持 http://127.0.0.1:9222、ws://.../devtools/browser/<id> 或通道名如 chrome / msedge）；新版 Chrome 内置调试返回 /json/version 404 时会自动匹配同端口 DevToolsActivePort"),
+    port: z.number().int().min(1).max(65535).optional().describe("本机 CDP 端口；自动探测 /json/version，若遇新版 Chrome 内置调试 404 则自动匹配同端口 DevToolsActivePort"),
+    browser: z.enum(CDP_BROWSER_CHANNELS).optional().describe("显式指定本机浏览器通道（chrome/chrome-beta/chrome-dev/chrome-canary/msedge 等），从其用户目录读取 DevToolsActivePort"),
+    userDataDir: z.string().min(1).optional().describe("可选：显式指定包含 DevToolsActivePort 的浏览器用户数据目录"),
+    timeoutMs: z.number().int().min(1000).max(90000).optional().describe("附着总超时毫秒数（含等待 Chrome 确认弹窗），默认 45000，上限 90000"),
     ownerId: PersistentOwnerSchema,
 });
 
@@ -815,7 +832,7 @@ const HumanBrowserSessionInputSchema = z.object({
 });
 
 const HumanBrowserRegisterInputSchema = HumanBrowserSessionInputSchema.extend({
-    pageId: z.string().optional().describe("web_human_browser_list_pages 返回的 pageId；未传时选择第一个非 about:blank 页面"),
+    pageId: z.string().optional().describe("web_human_browser_list_pages 返回的 pageId；外部附着（storageSync=disabled）必须显式传入 pageId，托管窗口未传时默认选第一个非 about:blank 页面"),
 });
 
 /**
@@ -1513,10 +1530,13 @@ export function registerAllLazyTools(server: McpServer): void {
         "desktop_connect_cdp",
         {
             title: "连接 CDP 桌面目标",
-            description: "连接已开启 Chrome DevTools Protocol 远程调试端口的 Electron/Chromium/CEF 应用，返回 desktopSessionId 与窗口列表。",
+            description: "连接已开启 Chrome DevTools Protocol 远程调试端口的 Electron/Chromium/Chrome（兼容新版 Chrome chrome://inspect/#remote-debugging 与 DevToolsActivePort），返回 desktopSessionId 与窗口列表。",
             inputSchema: {
                 endpoint: DesktopConnectCdpInputSchema.shape.endpoint,
                 port: DesktopConnectCdpInputSchema.shape.port,
+                browser: DesktopConnectCdpInputSchema.shape.browser,
+                userDataDir: DesktopConnectCdpInputSchema.shape.userDataDir,
+                timeoutMs: DesktopConnectCdpInputSchema.shape.timeoutMs,
                 ownerId: DesktopConnectCdpInputSchema.shape.ownerId,
             },
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -1650,10 +1670,13 @@ export function registerAllLazyTools(server: McpServer): void {
         "web_human_browser_attach",
         {
             title: "附着人工辅助浏览器 CDP",
-            description: "附着到已有 Chrome/Chromium CDP 端点，作为 borrowed live session 使用；关闭 human session 时不会主动杀掉外部浏览器。",
+            description: "单连接附着到已有 Chrome/Chromium CDP 端点。Chrome 144+ 开启 chrome://inspect/#remote-debugging 后直接传 browser=\"chrome\" 或 port=9222 即可自动读取 DevToolsActivePort（无需手工查文件或拼 ws://）；公开工具附着默认不同步站点存储、不扫描其它页正文，关闭/断开不会终止外部浏览器。",
             inputSchema: {
                 endpoint: HumanBrowserAttachInputSchema.shape.endpoint,
                 port: HumanBrowserAttachInputSchema.shape.port,
+                browser: HumanBrowserAttachInputSchema.shape.browser,
+                userDataDir: HumanBrowserAttachInputSchema.shape.userDataDir,
+                timeoutMs: HumanBrowserAttachInputSchema.shape.timeoutMs,
                 ownerId: HumanBrowserAttachInputSchema.shape.ownerId,
             },
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -1665,7 +1688,7 @@ export function registerAllLazyTools(server: McpServer): void {
         "web_human_browser_status",
         {
             title: "查询人工辅助浏览器状态",
-            description: "查询 human browser session 的存活状态、页面 URL/title、Cookie 数量和最近 challenge 检测结果。",
+            description: "查询 human browser session 的存活状态与页面列表；托管窗口返回 URL/title、Cookie 数量与 challenge 检测，外部附着（storageSync=disabled）仅返回脱敏页面元数据以保护隐私。",
             inputSchema: {
                 humanSessionId: HumanBrowserSessionInputSchema.shape.humanSessionId,
                 ownerId: HumanBrowserSessionInputSchema.shape.ownerId,
@@ -1693,7 +1716,7 @@ export function registerAllLazyTools(server: McpServer): void {
         "web_human_browser_register_page",
         {
             title: "注册人工辅助浏览器页面",
-            description: "把 human browser session 的某个 CDP page 注册为普通 web sessionId，之后可用 web_interact / web_pipeline(sessionId=...) 继续操作。",
+            description: "把 human browser session 的指定 CDP page（外部附着 storageSync=disabled 时必传 pageId）注册为 borrowed web sessionId，之后可用 web_fetch_page / web_fetch_rich / web_fetch_screenshot(sessionId=...) 只读提取正文截图，或用 web_interact / web_pipeline 操作。",
             inputSchema: {
                 humanSessionId: HumanBrowserRegisterInputSchema.shape.humanSessionId,
                 pageId: HumanBrowserRegisterInputSchema.shape.pageId,
@@ -1746,7 +1769,7 @@ export function registerAllLazyTools(server: McpServer): void {
                 taskId: z.string().optional(),
                 waitSeconds: z.number().int().min(0).max(45).optional().describe("status最多45秒，默认0，不承载600秒人工等待"),
                 humanSessionId: z.string().optional().describe("可选已有人工浏览器session，避免另开窗口；必须同owner"),
-                pageId: z.string().optional().describe("已有人工浏览器的明确页面ID，多窗口应指定"),
+                pageId: z.string().optional().describe("已有人工浏览器的明确页面ID；外部附着（storageSync=disabled）或多窗口场景必须显式指定"),
             },
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         },

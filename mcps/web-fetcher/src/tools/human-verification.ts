@@ -17,7 +17,7 @@ export function registerHumanVerification(server: McpServer): void {
             taskId: z.string().optional(),
             waitSeconds: z.number().int().min(0).max(45).optional().describe('status最多45秒，默认0，不承载600秒人工等待'),
             humanSessionId: z.string().optional().describe('可选已有人工浏览器session，避免另开窗口；必须同owner'),
-            pageId: z.string().optional().describe('已有人工浏览器的明确页面ID，多窗口应指定'),
+            pageId: z.string().optional().describe('已有人工浏览器的明确页面ID；外部附着（storageSync=disabled）或多窗口场景必须显式指定'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     }, async params => {
