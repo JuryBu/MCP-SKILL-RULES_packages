@@ -116,6 +116,39 @@ export class FollowUpApprovalInterceptError extends Error {
   }
 }
 
+/**
+ * 新建任务发单后确凿命中 Gemini 平台官方并发任务数硬上限拒单（如「当前正在运行的任务过多（上限：15 个）」）抛出的受控错误。
+ * 命中后立即关页释槽、对该满员槽执行轻量冷却（60s）并经既有协议干净结算，绝不 5m 占页或升 UNKNOWN_NEEDS_RECONCILE。
+ */
+export class PlatformTaskLimitError extends Error {
+  constructor(
+    message,
+    {
+      slotId = null,
+      taskId = null,
+      chatUrl = null,
+      matchedBy = null,
+      titleMatched = false,
+      responseLength = 0,
+      detectedAtStage = 'post_send',
+      reason = 'platform_task_limit_15',
+    } = {},
+  ) {
+    super(message || '检测到 Gemini 平台官方任务并发上限拒单（上限：15 个），已立即关页并冷却该槽位');
+    this.name = 'PlatformTaskLimitError';
+    this.code = ERROR_CODES.PLATFORM_TASK_LIMIT_REACHED;
+    this.slotId = slotId;
+    this.taskId = taskId;
+    this.chatUrl = chatUrl;
+    this.matchedBy = matchedBy;
+    this.titleMatched = Boolean(titleMatched);
+    this.responseLength = Number(responseLength) || 0;
+    this.detectedAtStage = detectedAtStage;
+    this.reason = reason;
+    this.pageCloseConfirmed = false;
+  }
+}
+
 const CHALLENGE_URL_PATTERNS = [
   /google\.com\/sorry(?:\/|\?|$)/i,
   /\/sorry\/index/i,
@@ -475,6 +508,115 @@ export function classifyGeneratingControls(controls) {
     }
   }
   return { isGenerating: false, indicator: null };
+}
+
+const PLATFORM_TASK_LIMIT_TITLE_PATTERNS = [
+  /超出任务数量上限/,
+  /任务数量(?:已达|超过)上限/,
+  /\btoo many tasks\b/i,
+  /\btask(?:s)?\s+limit\s+(?:exceeded|reached)\b/i,
+];
+
+const PLATFORM_TASK_LIMIT_BODY_PATTERNS = [
+  /当前正在运行的任务过多/,
+  /您当前正在运行的任务过多/,
+  /超出任务数量上限/,
+  /正在运行的任务数量已达上限/,
+  /请等待部分任务完成后再启动新任务/,
+  /\btoo many tasks(?:\s+are)?(?:\s+currently)?\s+running\b/i,
+  /\byou have too many (?:active |running |concurrent )?tasks\b/i,
+  /\btask(?:\s+count)?\s+limit\s+(?:reached|exceeded)\b/i,
+  /\bmaximum\s+number\s+of\s+(?:active|running|concurrent)\s+tasks\b/i,
+  /\bwait\s+for\s+(?:some|other|existing)\s+tasks\s+to\s+(?:finish|complete)\s+before\s+starting\b/i,
+];
+
+const PLATFORM_TASK_LIMIT_STANDALONE_START_PATTERNS = [
+  /^(?:当前正在运行的任务过多|您当前正在运行的任务过多|超出任务数量上限|正在运行的任务数量已达上限)/,
+  /^(?:too many tasks|you have too many|task(?:\s+count)?\s+limit|maximum number of (?:active|running|concurrent) tasks)/i,
+];
+
+const PLATFORM_LIMIT_TOOLBAR_NOISE_PATTERN =
+  /\b(?:thumb_up|thumb_down|content_copy|more_horiz|more_vert|share|refresh|edit|flag|volume_up|check_circle)\b/gi;
+
+/**
+ * 严格判定非侧边栏主会话快照是否确凿命中 Google Gemini 平台并发任务硬上限拒单（如「上限：15 个」）。
+ * 严守四重防误杀红线：
+ * 1. 仅接收严格排除侧边栏（bard-sidenav/nav/aside）后的当前会话标题、主响应区与可见告警，杜绝侧边栏历史标题污染；
+ * 2. 若页面仍在生成中（isGenerating === true / 可见 Stop 按钮），一律返回 false；
+ * 3. 若已有实质输出（多轮对话、含代码/Canvas/工具调用卡片、正文超 260 字符），一律返回 false；
+ * 4. 绝不凭孤立的「上限：15 个」数字片段误判普通模型回复，必须命中官方拒单主句且满足标题匹配或独立短系统拒单句形态。
+ */
+export function classifyPlatformTaskLimitSnapshot(snapshot = {}, { expectSingleTurn = true } = {}) {
+  if (!snapshot || typeof snapshot !== 'object') {
+    return { detected: false, reason: 'invalid_snapshot' };
+  }
+  if (snapshot.isGenerating === true) {
+    return { detected: false, reason: 'generating_active' };
+  }
+
+  const title = String(snapshot.title ?? '').trim();
+  const titleMatched = PLATFORM_TASK_LIMIT_TITLE_PATTERNS.some((pat) => pat.test(title));
+  const responses = Array.isArray(snapshot.responses) ? snapshot.responses : [];
+  const alerts = Array.isArray(snapshot.alerts) ? snapshot.alerts : [];
+
+  if (expectSingleTurn && responses.length > 1) {
+    return { detected: false, reason: 'multi_turn_conversation' };
+  }
+
+  if (responses.length > 0) {
+    const targetResp = responses[responses.length - 1];
+    if (targetResp?.hasCodeOrCanvas === true || targetResp?.hasToolCall === true) {
+      return { detected: false, reason: 'substantive_output_present' };
+    }
+    const cleanText = String(targetResp?.text ?? '')
+      .replace(PLATFORM_LIMIT_TOOLBAR_NOISE_PATTERN, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (cleanText.length > 260) {
+      return { detected: false, reason: 'response_too_long_substantive', responseLength: cleanText.length };
+    }
+
+    const bodyMatched = cleanText.length > 0 && PLATFORM_TASK_LIMIT_BODY_PATTERNS.some((pat) => pat.test(cleanText));
+    const standaloneStart =
+      cleanText.length > 0 &&
+      cleanText.length <= 180 &&
+      PLATFORM_TASK_LIMIT_STANDALONE_START_PATTERNS.some((pat) => pat.test(cleanText));
+
+    if (bodyMatched && (titleMatched || standaloneStart)) {
+      return {
+        detected: true,
+        matchedBy: titleMatched ? 'title_and_response' : 'standalone_system_response',
+        titleMatched,
+        responseLength: cleanText.length,
+        reason: 'platform_task_limit_15',
+      };
+    }
+
+    // 若已生成其他非限额短正文且标题未命中上限，绝不误杀
+    return {
+      detected: false,
+      reason: bodyMatched ? 'missing_system_refusal_signature' : 'normal_response',
+      responseLength: cleanText.length,
+    };
+  }
+
+  // 无 model-response 时，仅接受非侧边栏可见系统 alert/snackbar 的官方拒单短句
+  for (const rawAlert of alerts) {
+    const cleanAlert = String(rawAlert ?? '').replace(/\s+/g, ' ').trim();
+    if (!cleanAlert || cleanAlert.length > 220) continue;
+    if (PLATFORM_TASK_LIMIT_BODY_PATTERNS.some((pat) => pat.test(cleanAlert))) {
+      return {
+        detected: true,
+        matchedBy: titleMatched ? 'title_and_alert' : 'system_alert',
+        titleMatched,
+        responseLength: cleanAlert.length,
+        reason: 'platform_task_limit_15',
+      };
+    }
+  }
+
+  return { detected: false, reason: 'no_limit_signal' };
 }
 
 function normalizeFilePaths(fallbackFiles) {
@@ -2854,6 +2996,119 @@ class PlaywrightPageAdapter {
     return classifyIdleWithoutComplete({ firstSnap, secondSnap });
   }
 
+  /**
+   * 单拍只读采集当前会话（严格排除侧边栏 bard-sidenav / nav / aside）的平台并发上限拒单特征。
+   */
+  async _probePlatformTaskLimitOnce(page) {
+    const gen = await this._probeGeneratingOnce(page);
+    if (gen.isGenerating) {
+      return { detected: false, reason: 'generating_active', isGenerating: true };
+    }
+
+    const snap = await page
+      .evaluate(() => {
+        const SIDENAV_SELECTOR =
+          'bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside, .gem-nav-list-item';
+        const isVis = (el) => {
+          if (!el || el.nodeType !== 1) return false;
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+            const style = window.getComputedStyle(cur);
+            if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+              return false;
+            }
+            cur = cur.parentElement;
+          }
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+
+        const extractCleanResponseText = (root) => {
+          const clone = root.cloneNode(true);
+          for (const junk of clone.querySelectorAll(
+            '[role="toolbar"], message-actions, button, mat-icon, .mat-icon, .google-symbols, .material-icons, .sr-only, .cdk-visually-hidden, [aria-hidden="true"]',
+          )) {
+            junk.remove();
+          }
+          return String(clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+        };
+
+        const respNodes = Array.from(
+          document.querySelectorAll('model-response, section[data-test-id="model-response"], [data-test-id="model-response"]'),
+        ).filter((el) => !el.closest(SIDENAV_SELECTOR) && isVis(el));
+
+        const responses = respNodes.map((el) => {
+          const text = extractCleanResponseText(el);
+          const hasCodeOrCanvas = Boolean(
+            el.querySelector('pre, code, immersive-entry-chip, [data-test-id*="canvas"], [data-test-id*="immersive"], canvas'),
+          );
+          const hasToolCall = Boolean(
+            el.querySelector(
+              'remy-confirmation-card-v2, section[data-test-id="confirmation-action-card"], [data-test-id="confirmation-action-card"], [data-test-id="remy-plan-pill"], [data-test-id*="tool-call"]',
+            ),
+          );
+          return {
+            text: text.slice(0, 400),
+            rawLen: text.length,
+            hasCodeOrCanvas,
+            hasToolCall,
+          };
+        });
+
+        const alertNodes = Array.from(
+          document.querySelectorAll('[role="alert"], .error-banner, [data-test-id*="error"], mat-snack-bar-container, simple-snack-bar'),
+        ).filter((el) => !el.closest(SIDENAV_SELECTOR) && isVis(el));
+        const alerts = alertNodes
+          .map((el) => String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300))
+          .filter(Boolean);
+
+        return {
+          title: String(document.title || ''),
+          responses,
+          alerts,
+        };
+      })
+      .catch(() => ({ title: '', responses: [], alerts: [] }));
+
+    const result = classifyPlatformTaskLimitSnapshot({
+      ...snap,
+      isGenerating: false,
+    });
+    return {
+      ...result,
+      isGenerating: false,
+      hasSubstantiveOutput:
+        result.reason === 'substantive_output_present' ||
+        result.reason === 'response_too_long_substantive' ||
+        result.reason === 'multi_turn_conversation',
+    };
+  }
+
+  /**
+   * 发单后/活跃页巡检入口：在给定窗口内检测 Google 平台 15 并发上限拒单；
+   * 一旦看到正常生成（Stop 可见）、实质输出（代码/Canvas/工具卡/长文）或确凿拒单，立刻提前返回（正常任务零额外延迟）。
+   */
+  async inspectPlatformTaskLimit(page, { waitMs = DEFAULTS.PLATFORM_TASK_LIMIT_CHECK_WAIT_MS } = {}) {
+    const first = await this._probePlatformTaskLimitOnce(page);
+    if (first.detected || first.isGenerating || first.hasSubstantiveOutput || !waitMs || waitMs <= 0) {
+      return first;
+    }
+
+    const deadline = Date.now() + Number(waitMs);
+    while (Date.now() < deadline) {
+      await page.waitForTimeout(250).catch(() => {});
+      if (typeof page.isClosed === 'function' && page.isClosed()) {
+        return { detected: false, reason: 'page_closed' };
+      }
+      const probe = await this._probePlatformTaskLimitOnce(page);
+      if (probe.detected || probe.isGenerating || probe.hasSubstantiveOutput) {
+        return probe;
+      }
+    }
+    return { detected: false, reason: 'window_elapsed_clear' };
+  }
+
   async closePage(page, browser) {
     if (page && typeof page.close === 'function') {
       try {
@@ -2915,6 +3170,7 @@ export class GeminiDriver {
     this._playwrightModule = null;
     this._defaultAdapter = null;
     this._onChatUrlObserved = null;
+    this._onPlatformTaskLimitObserved = null;
     this._mcpAutoApprovalPolicy = null;
   }
 
@@ -2923,6 +3179,13 @@ export class GeminiDriver {
    */
   setChatUrlObserver(fn) {
     this._onChatUrlObserved = typeof fn === 'function' ? fn : null;
+  }
+
+  /**
+   * 注册活跃页观察器捕获 Gemini 平台并发任务数硬上限拒单（如上限 15 个）时的异步速败回调。
+   */
+  setPlatformTaskLimitObserver(fn) {
+    this._onPlatformTaskLimitObserved = typeof fn === 'function' ? fn : null;
   }
 
   /**
@@ -3381,13 +3644,53 @@ export class GeminiDriver {
         throw new Error('当前页面适配器未实现 clickSend');
       }
       const sendResult = await adapter.clickSend(page);
-      const rawChatUrl = (typeof sendResult === 'string' ? sendResult : sendResult?.chatUrl)
+      let rawChatUrl = (typeof sendResult === 'string' ? sendResult : sendResult?.chatUrl)
         || (await this._readPageUrl(adapter, page))
         || null;
       const baseUrl = this.config.geminiBaseUrl || DEFAULTS.GEMINI_BASE_URL;
-      const finalChatUrl = actionKind === ACTION_KINDS.FOLLOW_UP
+      let finalChatUrl = actionKind === ACTION_KINDS.FOLLOW_UP
         ? (rawChatUrl || targetUrl)
         : (isSpecificChatUrl(rawChatUrl, baseUrl) ? rawChatUrl : null);
+
+      // 发单后快速检测 Google 平台并发任务硬上限拒单（如「当前正在运行的任务过多（上限：15 个）」）：
+      // 正常任务见 Stop 按钮或实质输出 0ms/首拍即退；确凿命中拒单则立即抛 PlatformTaskLimitError 秒关页释槽
+      if (actionKind === ACTION_KINDS.NEW_CHAT && typeof adapter.inspectPlatformTaskLimit === 'function') {
+        const checkWaitMs = Number(
+          this.config.platformTaskLimitCheckWaitMs ?? DEFAULTS.PLATFORM_TASK_LIMIT_CHECK_WAIT_MS,
+        );
+        const limitCheck = await adapter.inspectPlatformTaskLimit(page, { waitMs: checkWaitMs }).catch(() => null);
+        if (limitCheck?.detected === true) {
+          if (!finalChatUrl) {
+            const refreshedUrl = await this._readPageUrl(adapter, page).catch(() => null);
+            if (isSpecificChatUrl(refreshedUrl, baseUrl)) {
+              finalChatUrl = refreshedUrl;
+            }
+          }
+          this._emitEvent('platform_task_limit_detected_post_send', {
+            task_id: taskId,
+            slot_id: slotId,
+            lease_generation: leaseGeneration,
+            message_seq: messageSeq,
+            matched_by: limitCheck.matchedBy || null,
+            title_matched: Boolean(limitCheck.titleMatched),
+            response_length: Number(limitCheck.responseLength) || 0,
+            has_chat_url: Boolean(finalChatUrl),
+          });
+          throw new PlatformTaskLimitError(
+            'Gemini 平台返回并发任务上限拒单（上限：15 个），已中止占页并触发单槽冷却',
+            {
+              slotId,
+              taskId,
+              chatUrl: finalChatUrl,
+              matchedBy: limitCheck.matchedBy || null,
+              titleMatched: Boolean(limitCheck.titleMatched),
+              responseLength: Number(limitCheck.responseLength) || 0,
+              detectedAtStage: 'post_send',
+              reason: limitCheck.reason || 'platform_task_limit_15',
+            },
+          );
+        }
+      }
 
       if (this.activePages.has(taskId)) {
         await this.releasePage(taskId);
@@ -3396,12 +3699,16 @@ export class GeminiDriver {
       const entry = {
         slotId,
         cdpPort: browserInfo.cdpPort,
+        actionKind,
+        leaseGeneration,
+        messageSeq,
         chatUrl: finalChatUrl,
         page,
         browser,
         openedAt: Date.now(),
         watcherTimer: null,
         watcherBusy: false,
+        platformTaskLimitReported: false,
         clickedApprovalKeys: new Map(),
       };
       this.activePages.set(taskId, entry);
@@ -3425,6 +3732,9 @@ export class GeminiDriver {
     } catch (err) {
       if (!registered) {
         const closeConfirmed = await this._safeClosePage(adapter, page, browser);
+        if (err instanceof PlatformTaskLimitError) {
+          err.pageCloseConfirmed = closeConfirmed;
+        }
         if (err instanceof PageGeneratingBusyError || err instanceof FollowUpApprovalInterceptError) {
           err.pageCloseConfirmed = closeConfirmed;
           if (!closeConfirmed) {
@@ -4013,6 +4323,34 @@ export class GeminiDriver {
               });
             } catch {
               // 忽略回写回调异常
+            }
+          }
+        }
+        // 等待认领阶段兜底检测：若平台 15 并发拒单晚于发单后 2.5s 才渲染落地，活跃页观察器立即秒检触发速败关页
+        if (
+          entry.actionKind === ACTION_KINDS.NEW_CHAT &&
+          !entry.platformTaskLimitReported &&
+          typeof this._onPlatformTaskLimitObserved === 'function' &&
+          typeof adapter.inspectPlatformTaskLimit === 'function'
+        ) {
+          const limitCheck = await adapter.inspectPlatformTaskLimit(entry.page, { waitMs: 0 }).catch(() => null);
+          if (limitCheck?.detected === true) {
+            entry.platformTaskLimitReported = true;
+            this._stopPageApprovalWatcher(entry);
+            try {
+              this._onPlatformTaskLimitObserved({
+                taskId,
+                slotId: entry.slotId,
+                leaseGeneration: entry.leaseGeneration,
+                messageSeq: entry.messageSeq ?? 0,
+                chatUrl: entry.chatUrl || null,
+                matchedBy: limitCheck.matchedBy || null,
+                titleMatched: Boolean(limitCheck.titleMatched),
+                responseLength: Number(limitCheck.responseLength) || 0,
+                detectedAtStage: 'active_watcher',
+              });
+            } catch {
+              // 回调异常不得影响观察器清理
             }
           }
         }

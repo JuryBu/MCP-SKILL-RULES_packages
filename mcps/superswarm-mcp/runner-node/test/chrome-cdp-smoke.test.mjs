@@ -21,6 +21,7 @@ import {
   ACTION_KINDS,
   APPROVAL_KINDS,
   APPROVAL_OUTCOMES,
+  ERROR_CODES,
   SAMPLE_OUTCOMES,
   SAMPLE_QUALITIES,
   SAMPLE_SKIP_OR_ERROR_REASONS,
@@ -32,6 +33,7 @@ import {
   FollowUpApprovalInterceptError,
   GeminiDriver,
   PageGeneratingBusyError,
+  PlatformTaskLimitError,
 } from '../src/browser/gemini-driver.mjs';
 import { GeminiSpeedSampler } from '../src/sampling/gemini-speed-sampler.mjs';
 import { assertSampleReportContract } from '../src/http/gateway-client.mjs';
@@ -1115,6 +1117,133 @@ function buildSingleFileInputFallbackHtml() {
 </html>`;
 }
 
+function buildPlatformTaskLimitRefusalHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Google Gemini</title></head>
+<body>
+  <declared-route-island-page>
+    <div>
+      <button role="tab" aria-selected="false" onclick="setMode(this)">对话</button>
+      <button role="tab" aria-selected="true" onclick="setMode(this)">任务</button>
+      <button data-test-id="bard-mode-menu-button" id="modelBtn">4 Carbon</button>
+    </div>
+    <div id="thread"></div>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送" id="sendBtn" onclick="rejectWithLimit()">发送</button>
+    </input-container>
+  </declared-route-island-page>
+  <script>
+    function setMode(btn) {
+      document.querySelectorAll('[role="tab"]').forEach(b => b.setAttribute('aria-selected', 'false'));
+      btn.setAttribute('aria-selected', 'true');
+    }
+    function rejectWithLimit() {
+      history.pushState({}, '', '/app/thread_rejected_15');
+      setTimeout(() => {
+        document.title = '超出任务数量上限 - Google Gemini';
+        const sec = document.createElement('section');
+        sec.setAttribute('data-test-id', 'model-response');
+        sec.setAttribute('aria-label', 'Gemini');
+        sec.innerHTML = '<div>当前正在运行的任务过多（上限：15 个）。请等待部分任务完成后再启动新任务。</div>' +
+          '<div role="toolbar"><button>thumb_up</button><button>thumb_down</button><button>content_copy</button><button>more_horiz</button></div>';
+        document.getElementById('thread').appendChild(sec);
+      }, 250);
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function buildPlatformTaskLimitFalsePositiveGuardHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>常规任务分析 - Google Gemini</title></head>
+<body>
+  <!-- 复刻真实 gemini-1 左侧边栏存在多条历史「超出任务数量上限」标题的陷阱，绝不可污染主会话判定 -->
+  <bard-sidenav>
+    <nav>
+      <div class="gem-nav-list-item">超出任务数量上限</div>
+      <div class="gem-nav-list-item">超出任务数量上限</div>
+      <div class="gem-nav-list-item">当前正在运行的任务过多（上限：15 个）</div>
+    </nav>
+  </bard-sidenav>
+  <declared-route-island-page>
+    <div>
+      <button role="tab" aria-selected="false" onclick="setMode(this)">对话</button>
+      <button role="tab" aria-selected="true" onclick="setMode(this)">任务</button>
+      <button data-test-id="bard-mode-menu-button" id="modelBtn">4 Carbon</button>
+    </div>
+    <div id="thread"></div>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送" id="sendBtn" onclick="startNormalGen()">发送</button>
+      <button aria-label="停止回答" id="stopBtn" class="stop" style="display:none">停止回答</button>
+    </input-container>
+  </declared-route-island-page>
+  <script>
+    function setMode(btn) {
+      document.querySelectorAll('[role="tab"]').forEach(b => b.setAttribute('aria-selected', 'false'));
+      btn.setAttribute('aria-selected', 'true');
+    }
+    function startNormalGen() {
+      history.pushState({}, '', '/app/thread_normal_mentions_15');
+      document.getElementById('stopBtn').style.display = 'inline-block';
+      const sec = document.createElement('section');
+      sec.setAttribute('data-test-id', 'model-response');
+      sec.setAttribute('aria-label', 'Gemini');
+      sec.innerHTML = '<div>正在分析并发策略：已知系统配置上限：15 个，正在调用工具核对各队列负载……</div>';
+      document.getElementById('thread').appendChild(sec);
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function buildPlatformTaskLimitDelayedWatcherHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Google Gemini</title></head>
+<body>
+  <declared-route-island-page>
+    <div>
+      <button role="tab" aria-selected="false" onclick="setMode(this)">对话</button>
+      <button role="tab" aria-selected="true" onclick="setMode(this)">任务</button>
+      <button data-test-id="bard-mode-menu-button" id="modelBtn">4 Carbon</button>
+    </div>
+    <div id="thread"></div>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送" id="sendBtn" onclick="sendThenDelayedReject()">发送</button>
+      <button aria-label="停止回答" id="stopBtn" class="stop" style="display:none">停止回答</button>
+    </input-container>
+  </declared-route-island-page>
+  <script>
+    function setMode(btn) {
+      document.querySelectorAll('[role="tab"]').forEach(b => b.setAttribute('aria-selected', 'false'));
+      btn.setAttribute('aria-selected', 'true');
+    }
+    function sendThenDelayedReject() {
+      history.pushState({}, '', '/app/thread_delayed_rejected_15');
+      // 发单瞬间短暂显示 Stop（让 post_send 窗口快速放行），随后 900ms 撤掉 Stop 并弹出平台 15 并发上限拒单
+      const stopBtn = document.getElementById('stopBtn');
+      stopBtn.style.display = 'inline-block';
+      setTimeout(() => {
+        stopBtn.style.display = 'none';
+        document.title = '超出任务数量上限 - Google Gemini';
+        const sec = document.createElement('section');
+        sec.setAttribute('data-test-id', 'model-response');
+        sec.setAttribute('aria-label', 'Gemini');
+        sec.innerHTML = '<div>当前正在运行的任务过多（上限：15 个）。请等待部分任务完成后再启动新任务。</div>';
+        document.getElementById('thread').appendChild(sec);
+      }, 900);
+    }
+  </script>
+</body>
+</html>`;
+}
+
 function buildSpeedSampleIslandHtml(scenario) {
   return `<!doctype html>
 <html>
@@ -1583,6 +1712,18 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     }
     if (req.url && req.url.startsWith('/app/thread_single_file_input_fallback')) {
       res.end(buildSingleFileInputFallbackHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_platform_limit_15')) {
+      res.end(buildPlatformTaskLimitRefusalHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_platform_limit_false_positive_guard')) {
+      res.end(buildPlatformTaskLimitFalsePositiveGuardHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_platform_limit_delayed_watcher')) {
+      res.end(buildPlatformTaskLimitDelayedWatcherHtml());
       return;
     }
     if (req.url && req.url.startsWith('/speed/')) {
@@ -2461,6 +2602,112 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
       await uploadAdapter.closePage(upSeqOpened.page, upSeqOpened.browser);
     }
     assert.equal((await listPageTargets()).length, 1, '8O-3 单文件逐张兜底验证完必须 0 残留页');
+
+    //    8P) 真实 Chrome 158 平台 15 并发硬上限秒检速败（必红/必绿/观察器兜底全链路）：
+    //        8P-1 必红：复刻 Gemini 平台「超出任务数量上限 - Google Gemini：当前正在运行的任务过多（上限：15 个）」
+    //             必须秒抛 PlatformTaskLimitError、捕获具体 chatUrl、立即秒关页且 Chrome Tab 归 1（0 残留）！
+    const limitDriver = new GeminiDriver({
+      config: { ...config, geminiBaseUrl: `http://127.0.0.1:${htmlPort}/app/thread_platform_limit_15` },
+      chromePool: pool,
+      eventLogger,
+    });
+    await assert.rejects(
+      () =>
+        limitDriver.executeDispatch({
+          slotId: 'smoke-1',
+          taskId: 'task_smoke_platform_limit_15',
+          leaseGeneration: 1,
+          messageSeq: 0,
+          actionKind: ACTION_KINDS.NEW_CHAT,
+          mode: 'task',
+          model: '4_carbon',
+          prompt: '高并发测试单',
+          beforeClickSend: async () => ({ permitGranted: true }),
+        }),
+      (err) =>
+        err instanceof PlatformTaskLimitError &&
+        err.code === ERROR_CODES.PLATFORM_TASK_LIMIT_REACHED &&
+        err.matchedBy === 'title_and_response' &&
+        err.titleMatched === true &&
+        err.pageCloseConfirmed === true &&
+        typeof err.chatUrl === 'string' &&
+        err.chatUrl.endsWith('/app/thread_rejected_15'),
+    );
+    assert.equal(limitDriver.getActivePageCount(), 0, '8P-1 命中平台上限后绝不可保留活跃页');
+    assert.equal((await listPageTargets()).length, 1, '8P-1 秒关页后 Chrome Tab 必须归 1（0 残留）');
+
+    //        8P-2 必绿防误杀：侧边栏含多条历史「超出任务数量上限」标题 + 正文提及「上限：15 个」且正常生成中（可见 Stop）
+    //             绝不可误判为平台上限拒单，必须正常 sent=true 并安全释放！
+    const fpGuardDriver = new GeminiDriver({
+      config: { ...config, geminiBaseUrl: `http://127.0.0.1:${htmlPort}/app/thread_platform_limit_false_positive_guard` },
+      chromePool: pool,
+      eventLogger,
+    });
+    try {
+      const fpRes = await fpGuardDriver.executeDispatch({
+        slotId: 'smoke-1',
+        taskId: 'task_smoke_limit_fp_guard',
+        leaseGeneration: 1,
+        messageSeq: 0,
+        actionKind: ACTION_KINDS.NEW_CHAT,
+        mode: 'task',
+        model: '4_carbon',
+        prompt: '分析上限：15 个并发规则',
+        beforeClickSend: async () => ({ permitGranted: true }),
+      });
+      assert.equal(fpRes.sent, true, '侧边栏历史标题与生成中正文提及「上限：15 个」绝不可误杀');
+      assert.equal(fpGuardDriver.hasActivePage('task_smoke_limit_fp_guard'), true);
+      assert.equal(await fpGuardDriver.releasePage('task_smoke_limit_fp_guard'), true);
+    } finally {
+      await fpGuardDriver.closeAllPages().catch(() => {});
+    }
+    assert.equal((await listPageTargets()).length, 1, '8P-2 验证完必须 0 残留页');
+
+    //        8P-3 延迟渲染兜底：发单瞬间先显 Stop（通过 post_send 窗口），900ms 后撤 Stop 弹出 15 并发拒单 -> 活跃页观察器秒抓触发回调！
+    const watcherLimitDriver = new GeminiDriver({
+      config: {
+        ...config,
+        geminiBaseUrl: `http://127.0.0.1:${htmlPort}/app/thread_platform_limit_delayed_watcher`,
+        approvalWatcherIntervalMs: 300,
+      },
+      chromePool: pool,
+      eventLogger,
+    });
+    let observedByWatcher = null;
+    let resolveWatcherHit = null;
+    const watcherHitPromise = new Promise((resolve) => {
+      resolveWatcherHit = resolve;
+    });
+    watcherLimitDriver.setPlatformTaskLimitObserver((info) => {
+      observedByWatcher = info;
+      resolveWatcherHit(info);
+    });
+    try {
+      const wRes = await watcherLimitDriver.executeDispatch({
+        slotId: 'smoke-1',
+        taskId: 'task_smoke_limit_delayed_watcher',
+        leaseGeneration: 1,
+        messageSeq: 0,
+        actionKind: ACTION_KINDS.NEW_CHAT,
+        mode: 'task',
+        model: '4_carbon',
+        prompt: '延迟拒单兜底测试单',
+        beforeClickSend: async () => ({ permitGranted: true }),
+      });
+      assert.equal(wRes.sent, true);
+      const hit = await Promise.race([
+        watcherHitPromise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('watcher 未在 4s 内捕获延迟平台上限拒单')), 4000)),
+      ]);
+      assert.equal(hit.taskId, 'task_smoke_limit_delayed_watcher');
+      assert.equal(hit.detectedAtStage, 'active_watcher');
+      assert.equal(hit.titleMatched, true);
+      assert.ok(observedByWatcher && typeof observedByWatcher.chatUrl === 'string' && observedByWatcher.chatUrl.endsWith('/app/thread_delayed_rejected_15'));
+      assert.equal(await watcherLimitDriver.releasePage('task_smoke_limit_delayed_watcher'), true);
+    } finally {
+      await watcherLimitDriver.closeAllPages().catch(() => {});
+    }
+    assert.equal((await listPageTargets()).length, 1, '8P-3 观察器兜底验证完必须 0 残留页');
 
     // 9. 真实 Chrome 158 CDP 双锚流式测速全链路正反例（复刻 Gemini 2026 declared-route-island-page 结构 + 真实流式 HTTP /api/mock-stream-generate）：
     //    9A) 正常匀速流 + 折叠思考头（过滤 Unicode 省略号与图标占位防假 0ms 首字）+ 正文精确剔除按钮/sr-only/状态栏/工具栏杂字 -> sample_quality="ok" 且 0 残留页；

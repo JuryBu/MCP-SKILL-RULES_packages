@@ -31,6 +31,7 @@ import {
 import {
   FollowUpApprovalInterceptError,
   PageGeneratingBusyError,
+  PlatformTaskLimitError,
   SlotPausedError,
 } from '../browser/gemini-driver.mjs';
 import { GeminiSpeedSampler } from '../sampling/gemini-speed-sampler.mjs';
@@ -191,6 +192,8 @@ export class RunnerEngine {
     this._lastQuotaProbeAttemptAt = new Map();
     // 追踪所有在途后台任务 Promise，供 stop() 排空
     this.inFlightWork = new Set();
+    // 单槽轻量冷却到期自动唤醒计时器（slotId -> Timeout）
+    this._cooldownWakeTimers = new Map();
 
     // 活跃页在点击发送 4～8s 后异步落地真实会话 URL 时自动补写进本机账本（保障后续 follow_up / 对账）
     if (this.driver && typeof this.driver.setChatUrlObserver === 'function') {
@@ -198,6 +201,15 @@ export class RunnerEngine {
         if (taskId && chatUrl && this.activeLeases.has(taskId) && !this.ledger.getChatUrl(taskId)) {
           this.ledger.setChatUrl(taskId, chatUrl);
         }
+      });
+    }
+    // 活跃页观察器在等待认领期间兜底捕获 Gemini 平台并发上限拒单时，串行入队秒关页速败与单槽冷却
+    if (this.driver && typeof this.driver.setPlatformTaskLimitObserver === 'function') {
+      this.driver.setPlatformTaskLimitObserver((info) => {
+        if (!info?.taskId) return;
+        this.trackBackgroundWork(
+          this.enqueueTaskWork(info.taskId, () => this.handlePlatformTaskLimitRejection(info)),
+        );
       });
     }
     // 活跃页后台观察器严格共享同一显式开关体系（沙箱/MCP/黑名单模式）与单任务上限计数（严禁绕过默认关闭开关或上限）
@@ -291,15 +303,21 @@ export class RunnerEngine {
   getGatewaySlotSnapshots() {
     return this.chromePool.getSlotSnapshots().map((snap) => {
       let next = snap;
+      const isPausedOrCooldown =
+        snap.state === SLOT_STATES.REAUTH_PAUSED ||
+        snap.state === SLOT_STATES.CHALLENGE_PAUSED ||
+        snap.state === SLOT_STATES.COOLDOWN ||
+        snap.state === SLOT_STATES.DISABLED;
       if (
-        this.slotDispatchInFlight.has(snap.slot_id) ||
-        this.slotQuotaProbeInFlight.has(snap.slot_id) ||
-        this.slotApprovalProbeInFlight.has(snap.slot_id) ||
-        this.slotSpeedProbeInFlight.has(snap.slot_id) ||
-        this.hasOpenPageOnSlot(snap.slot_id)
+        !isPausedOrCooldown &&
+        (this.slotDispatchInFlight.has(snap.slot_id) ||
+          this.slotQuotaProbeInFlight.has(snap.slot_id) ||
+          this.slotApprovalProbeInFlight.has(snap.slot_id) ||
+          this.slotSpeedProbeInFlight.has(snap.slot_id) ||
+          this.hasOpenPageOnSlot(snap.slot_id))
       ) {
         next = { ...snap, state: SLOT_STATES.BUSY };
-      } else if (this.isSlotFollowUpReopenEligible(snap.slot_id)) {
+      } else if (!isPausedOrCooldown && this.isSlotFollowUpReopenEligible(snap.slot_id)) {
         next = { ...snap, state: SLOT_STATES.READY };
       }
       const quota = typeof this.ledger?.getSlotQuota === 'function' ? this.ledger.getSlotQuota(snap.slot_id) : null;
@@ -2106,6 +2124,7 @@ export class RunnerEngine {
       slotId,
       slotFenceGen,
       messageSeq: nextMsgSeq,
+      opId,
       state: 'dispatching',
     });
 
@@ -2666,6 +2685,24 @@ export class RunnerEngine {
       return { status: 'slot_paused', reasonCode: err.code };
     }
 
+    // 确凿命中 Gemini 平台并发任务硬上限拒单（如「上限：15 个」）：
+    // 绝不 5m 占页或升 UNKNOWN_NEEDS_RECONCILE——秒关页、冷却该满员槽 60s，并通过核心原生支持的
+    // heartbeat(has_chat_url=true, page_open=false, state=cooldown) -> reconcile_confirmed_failed 干净结算为 failed。
+    if (err instanceof PlatformTaskLimitError) {
+      return this.handlePlatformTaskLimitRejection({
+        taskId,
+        leaseGeneration,
+        messageSeq,
+        opId,
+        slotId,
+        chatUrl: err.chatUrl || null,
+        matchedBy: err.matchedBy || null,
+        titleMatched: Boolean(err.titleMatched),
+        responseLength: Number(err.responseLength) || 0,
+        detectedAtStage: err.detectedAtStage || 'post_send',
+      });
+    }
+
     // 硬红线：只要已发出 begin_send（响应未知）或已持久确认放行，任何异常一律 Fail-Closed 报 reconcile_unknown，严禁谎报 dispatch_failed(retryable: true)
     if (gateState.beginSendAttempted || gateState.permitPersisted) {
       const code = gateState.permitPersisted ? (err?.code || 'POST_PERMIT_ERROR') : 'BEGIN_SEND_UNCERTAIN';
@@ -2807,6 +2844,203 @@ export class RunnerEngine {
       ...(isSoftFollowUpDeferral ? { retryable: true, pageOpen: pageStillOpen } : {}),
       ...(isApprovalIntercept ? { approvalOutcome: err.outcome, approvalKind: err.approvalKind ?? null, approvalReported } : {}),
       error: sanitizeStringValue(err?.message || ''),
+    };
+  }
+
+  /**
+   * 为单槽轻量冷却挂上到期自动唤醒定时器：冷却到期后自动刷新槽状态、同步心跳并零延迟唤醒拉单循环。
+   */
+  _scheduleCooldownWake(slotId, cooldownMs) {
+    if (!slotId || !Number.isFinite(cooldownMs) || cooldownMs <= 0) return;
+    const prev = this._cooldownWakeTimers.get(slotId);
+    if (prev) {
+      clearTimeout(prev);
+      this._cooldownWakeTimers.delete(slotId);
+    }
+    const timer = setTimeout(() => {
+      this._cooldownWakeTimers.delete(slotId);
+      if (this.stopped) return;
+      this.chromePool?.getSlot?.(slotId);
+      if (this.running && !this.draining) {
+        if (this.isSlotAvailableForPull(slotId)) {
+          this.wakePullLoopForSlots([slotId], 'slot_cooldown_expired');
+        }
+        this.trackBackgroundWork(
+          this._sendAndConsumeHeartbeat({ reason: 'slot_cooldown_expired_heartbeat' }).catch((err) => {
+            this.eventLogger?.emit('cooldown_expired_heartbeat_error', {
+              slot_id: slotId,
+              error: err?.message || 'unknown',
+            }, 'warn');
+          }),
+        );
+      }
+    }, cooldownMs + 50);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    this._cooldownWakeTimers.set(slotId, timer);
+  }
+
+  /**
+   * 统一处理 Gemini 平台并发任务硬上限拒单（post_send 秒检与活跃页观察器兜底共用）：
+   * 1. 若任务已被认领/早关或终态，安全幂等跳过绝不误杀已领任务；
+   * 2. 立即关闭页面释出浏览器名额，并仅将该满员槽位切入轻量冷却（默认 60s），绝不影响其他槽位；
+   * 3. 先落盘具体 chat_url 并发送同步心跳（向核心同步 has_chat_url=true、page_open=false 与 state=cooldown），
+   *    再调用核心原生支持的 reconcile_confirmed_failed 干净落为 failed（零 UNKNOWN_NEEDS_RECONCILE）；
+   * 4. 若极端情况未获具体会话 URL，严守 Fail-Closed 绝不伪造 has_chat_url，报 reconcile_unknown 并仍保留关页与冷却。
+   */
+  async handlePlatformTaskLimitRejection({
+    taskId,
+    leaseGeneration,
+    messageSeq = 0,
+    opId = null,
+    slotId,
+    chatUrl = null,
+    matchedBy = null,
+    titleMatched = false,
+    responseLength = 0,
+    detectedAtStage = 'post_send',
+  }) {
+    const active = this.activeLeases.get(taskId);
+    const localTask = this.ledger.getTask(taskId);
+    if (!active || active.state === 'early_closed_cloud') {
+      return { status: 'ignored_already_claimed_or_closed', taskId };
+    }
+    if (typeof this.ledger?.isTerminal === 'function' && this.ledger.isTerminal(taskId)) {
+      return { status: 'ignored_already_terminal', taskId };
+    }
+
+    const effSlotId = slotId || active.slotId || localTask?.slot_id;
+    const effLeaseGen = Number.isFinite(Number(leaseGeneration))
+      ? Number(leaseGeneration)
+      : Number(active.leaseGeneration ?? localTask?.lease_generation ?? 1);
+    const effMsgSeq = Number.isFinite(Number(messageSeq)) ? Number(messageSeq) : Number(active.messageSeq ?? 0);
+    const effOpId =
+      opId ||
+      active.opId ||
+      localTask?.messages?.[String(effMsgSeq)]?.op_id ||
+      `op_${taskId}_g${effLeaseGen}_m${effMsgSeq}`;
+
+    // 若活跃页仍未关闭，先补抓一次具体 URL 后立即秒关页
+    let resolvedChatUrl = chatUrl || this.ledger.getChatUrl(taskId) || null;
+    if (!resolvedChatUrl && typeof this.driver.captureActiveChatUrl === 'function') {
+      resolvedChatUrl = await this.driver.captureActiveChatUrl(taskId).catch(() => null);
+    }
+    if (this.driver.hasActivePage(taskId)) {
+      await this.driver.releasePage(taskId).catch(() => false);
+    }
+    const pageClosed = !this.driver.hasActivePage(taskId);
+
+    if (resolvedChatUrl) {
+      this.ledger.markPromptSent({
+        taskId,
+        leaseGeneration: effLeaseGen,
+        messageSeq: effMsgSeq,
+        chatUrl: resolvedChatUrl,
+      });
+    }
+    const hasChatUrl = Boolean(this.ledger.getChatUrl(taskId));
+
+    const cooldownMs = Math.max(
+      1000,
+      Number(this.config.platformTaskLimitCooldownMs ?? DEFAULTS.PLATFORM_TASK_LIMIT_COOLDOWN_MS),
+    );
+    if (effSlotId) {
+      if (pageClosed) {
+        this.chromePool.markSlotIdle(effSlotId, taskId);
+      }
+      this.chromePool.pauseSlot(effSlotId, SLOT_STATES.COOLDOWN, 'platform_task_limit_15', { cooldownMs });
+      this._scheduleCooldownWake(effSlotId, cooldownMs);
+    }
+
+    active.state = 'prompt_sent_unconfirmed';
+    // 先发 1 拍同步心跳：让核心在校验 reconcile_confirmed_failed 前先落盘 hold.has_chat_url=true / page_open=false 与槽位 cooldown
+    if (typeof this.gateway?.heartbeat === 'function' && this.sessionGen > 0) {
+      await this._sendAndConsumeHeartbeat({ reason: 'platform_task_limit_sync' }).catch((err) => {
+        this.eventLogger?.emit('platform_task_limit_sync_heartbeat_error', {
+          task_id: taskId,
+          slot_id: effSlotId,
+          error: err?.message || 'unknown',
+        }, 'warn');
+      });
+    }
+
+    // 竞态防线：若同步心跳瞬间已收到 early_close_after_claim 或终态释放，说明云端恰好已领单/收尾，立即止步绝不误杀
+    const afterSync = this.activeLeases.get(taskId);
+    if (!afterSync || afterSync.state === 'early_closed_cloud') {
+      return { status: 'ignored_claimed_during_sync', taskId };
+    }
+
+    const reportedPhase = hasChatUrl
+      ? PROGRESS_PHASES.RECONCILE_CONFIRMED_FAILED
+      : PROGRESS_PHASES.RECONCILE_UNKNOWN;
+    const detail = hasChatUrl
+      ? `platform_task_limit_15: Gemini 平台返回并发任务上限（15 个）拒单，已秒关页并冷却槽位 ${Math.round(cooldownMs / 1000)}s`
+      : `platform_task_limit_15: 命中平台并发任务上限拒单但未获具体会话 URL，严守 Fail-Closed 转待核查并冷却槽位 ${Math.round(cooldownMs / 1000)}s`;
+
+    await this.reportProgressSafe({
+      taskId,
+      leaseGeneration: effLeaseGen,
+      messageSeq: effMsgSeq,
+      opId: effOpId,
+      slotId: effSlotId,
+      phase: reportedPhase,
+      reasonCode: ERROR_CODES.PLATFORM_TASK_LIMIT_REACHED,
+      retryable: hasChatUrl,
+      pageOpen: !pageClosed,
+      detail,
+    });
+
+    this.ledger.markPhase({
+      taskId,
+      leaseGeneration: effLeaseGen,
+      messageSeq: effMsgSeq,
+      phase: reportedPhase,
+      errorCode: ERROR_CODES.PLATFORM_TASK_LIMIT_REACHED,
+    });
+
+    if (hasChatUrl) {
+      this.ledger.markTerminal({
+        taskId,
+        leaseGeneration: effLeaseGen,
+        terminalStatus: 'failed',
+      });
+      this.activeLeases.delete(taskId);
+      this.cleanupTaskAttachments(taskId);
+    }
+
+    this.eventLogger?.emit(
+      'platform_task_limit_rejected',
+      {
+        task_id: taskId,
+        lease_generation: effLeaseGen,
+        message_seq: effMsgSeq,
+        slot_id: effSlotId,
+        reason_code: 'platform_task_limit_15',
+        error_code: ERROR_CODES.PLATFORM_TASK_LIMIT_REACHED,
+        detected_at_stage: detectedAtStage,
+        matched_by: matchedBy,
+        title_matched: Boolean(titleMatched),
+        response_length: Number(responseLength) || 0,
+        has_chat_url: hasChatUrl,
+        reported_phase: reportedPhase,
+        cooldown_ms: cooldownMs,
+        page_closed: pageClosed,
+      },
+      'warn',
+    );
+
+    if (hasChatUrl && typeof this.gateway?.heartbeat === 'function' && this.sessionGen > 0) {
+      await this._sendAndConsumeHeartbeat({ reason: 'platform_task_limit_failed_confirm' }).catch(() => {});
+    }
+
+    return {
+      status: hasChatUrl ? 'platform_task_limit_failed' : 'reconcile_unknown',
+      reasonCode: 'platform_task_limit_15',
+      errorCode: ERROR_CODES.PLATFORM_TASK_LIMIT_REACHED,
+      reportedPhase,
+      cooldownMs,
+      pageClosed,
     };
   }
 
@@ -3026,6 +3260,10 @@ export class RunnerEngine {
       clearTimeout(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    for (const timer of this._cooldownWakeTimers.values()) {
+      clearTimeout(timer);
+    }
+    this._cooldownWakeTimers.clear();
     if (this.abortController) {
       this.abortController.abort();
     }

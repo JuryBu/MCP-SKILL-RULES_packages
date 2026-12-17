@@ -61,6 +61,7 @@ import {
   classifyBlacklistCloudToolCard,
   classifyGeneratingControls,
   classifyIdleWithoutComplete,
+  classifyPlatformTaskLimitSnapshot,
   classifyPromoModalDialog,
   classifySandboxApprovalCard,
   classifySuperswarmConfirmationCard,
@@ -79,6 +80,7 @@ import {
   normalizeModelLabel,
   PageGeneratingBusyError,
   partitionUploadFilesByType,
+  PlatformTaskLimitError,
   selectFileUploadPlan,
   SUPERSWARM_ALLOWED_TOOL_NAMES,
   verifySelectedModeAndModel,
@@ -5469,4 +5471,328 @@ test('多图上传控件选择（selectFileUploadPlan）：严禁选 [capture] �
   assert.equal(planDualImages[0].targetIdx, 0);
   assert.equal(planDualImages[0].mode, 'batch');
   assert.deepEqual(planDualImages[0].files, threeImages);
+});
+
+test('平台 15 并发硬上限秒检速败：分类器正反例、零 UNKNOWN_NEEDS_RECONCILE 核心闭环、60s 单槽冷却与观察器兜底', async () => {
+  // 1. 纯分类器正反例（严格防侧边栏污染、防生成中/普通正文误杀）
+  const zhExact = classifyPlatformTaskLimitSnapshot({
+    title: '超出任务数量上限 - Google Gemini',
+    isGenerating: false,
+    responses: [
+      {
+        text: '当前正在运行的任务过多（上限：15 个）。请等待部分任务完成后再启动新任务。\n\nthumb_up\nthumb_down\ncontent_copy\nmore_horiz',
+        hasCodeOrCanvas: false,
+        hasToolCall: false,
+      },
+    ],
+    alerts: [],
+  });
+  assert.equal(zhExact.detected, true);
+  assert.equal(zhExact.matchedBy, 'title_and_response');
+  assert.equal(zhExact.titleMatched, true);
+  assert.equal(zhExact.reason, 'platform_task_limit_15');
+
+  const zhStandalone = classifyPlatformTaskLimitSnapshot({
+    title: 'Google Gemini',
+    isGenerating: false,
+    responses: [
+      {
+        text: '当前正在运行的任务过多（上限：15 个）。请等待部分任务完成后再启动新任务。',
+        hasCodeOrCanvas: false,
+        hasToolCall: false,
+      },
+    ],
+    alerts: [],
+  });
+  assert.equal(zhStandalone.detected, true);
+  assert.equal(zhStandalone.matchedBy, 'standalone_system_response');
+
+  const enExact = classifyPlatformTaskLimitSnapshot({
+    title: 'Task limit exceeded - Google Gemini',
+    isGenerating: false,
+    responses: [
+      {
+        text: 'Too many tasks are currently running (limit: 15). Please wait for some tasks to finish before starting a new one.',
+        hasCodeOrCanvas: false,
+        hasToolCall: false,
+      },
+    ],
+    alerts: [],
+  });
+  assert.equal(enExact.detected, true);
+  assert.equal(enExact.matchedBy, 'title_and_response');
+
+  const alertHit = classifyPlatformTaskLimitSnapshot({
+    title: 'Google Gemini',
+    isGenerating: false,
+    responses: [],
+    alerts: ['Too many tasks are currently running. Please wait for some tasks to complete before starting a new task.'],
+  });
+  assert.equal(alertHit.detected, true);
+  assert.equal(alertHit.matchedBy, 'system_alert');
+
+  // 反例：正常生成中（Stop 可见）绝不误判
+  assert.equal(
+    classifyPlatformTaskLimitSnapshot({
+      title: '超出任务数量上限 - Google Gemini',
+      isGenerating: true,
+      responses: [{ text: '当前正在运行的任务过多（上限：15 个）。', hasCodeOrCanvas: false, hasToolCall: false }],
+    }).detected,
+    false,
+  );
+  // 反例：普通回复提及「上限：15 个」绝不误判
+  assert.equal(
+    classifyPlatformTaskLimitSnapshot({
+      title: '并发规划讨论 - Google Gemini',
+      isGenerating: false,
+      responses: [{ text: '好的，我们把每账号并发上限：15 个写入说明文档并继续分析。', hasCodeOrCanvas: false, hasToolCall: false }],
+    }).detected,
+    false,
+  );
+  // 反例：长文引用官方报错原句（>260 字符）绝不误判
+  assert.equal(
+    classifyPlatformTaskLimitSnapshot({
+      title: '根因复盘 - Google Gemini',
+      isGenerating: false,
+      responses: [
+        {
+          text: `我们在压测日志中捕获了系统提示「当前正在运行的任务过多（上限：15 个）」。${'接下来逐条拆解排查细节与修复方案。'.repeat(20)}`,
+          hasCodeOrCanvas: false,
+          hasToolCall: false,
+        },
+      ],
+    }).detected,
+    false,
+  );
+  // 反例：含代码块/Canvas 或工具卡片绝不误判
+  assert.equal(
+    classifyPlatformTaskLimitSnapshot({
+      title: '超出任务数量上限 - Google Gemini',
+      isGenerating: false,
+      responses: [{ text: '当前正在运行的任务过多（上限：15 个）。', hasCodeOrCanvas: true, hasToolCall: false }],
+    }).detected,
+    false,
+  );
+  assert.equal(
+    classifyPlatformTaskLimitSnapshot({
+      title: '超出任务数量上限 - Google Gemini',
+      isGenerating: false,
+      responses: [{ text: '当前正在运行的任务过多（上限：15 个）。', hasCodeOrCanvas: false, hasToolCall: true }],
+    }).detected,
+    false,
+  );
+  // 反例：多轮对话绝不误判
+  assert.equal(
+    classifyPlatformTaskLimitSnapshot({
+      title: '超出任务数量上限 - Google Gemini',
+      isGenerating: false,
+      responses: [
+        { text: '第一轮正常回复', hasCodeOrCanvas: false, hasToolCall: false },
+        { text: '当前正在运行的任务过多（上限：15 个）。', hasCodeOrCanvas: false, hasToolCall: false },
+      ],
+    }).detected,
+    false,
+  );
+
+  // 2. RunnerEngine + MockGatewayServer 全链路闭环：
+  //    begin_send 放行后命中 PlatformTaskLimitError -> 秒关页 + 单槽 cooldown（另一槽不受影响）
+  //    + 心跳先同步 has_chat_url=true / page_open=false / state=cooldown -> 上报 reconcile_confirmed_failed（零 UNKNOWN_NEEDS_RECONCILE）
+  //    + 脱敏审计事件 platform_task_limit_15 + 冷却到期自动恢复 READY
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm_platform_limit_'));
+  const gw = new MockGatewayServer({ earlyCloseVerified: true });
+  try {
+    await gw.start();
+    const cfg = {
+      ...loadConfig({
+        dataRoot: tmpRoot,
+        allowHttpLocalhost: true,
+        logicalIngressUrls: [gw.baseUrl],
+        runnerToken: 'test-runner-token',
+        slots: [
+          { slot_id: 'gemini-1', cdp_port: 19244, keep_warm: true },
+          { slot_id: 'gemini-2', cdp_port: 19245, keep_warm: false },
+        ],
+      }),
+      platformTaskLimitCooldownMs: 1000,
+    };
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    ledger.load();
+    const memoryGuard = {
+      evaluateAdmission: () => ({
+        admitNewDispatch: true,
+        reason: ADMIT_REASONS.OK,
+        availRamMb: 8192,
+        totalRamMb: 24576,
+        memLoadPct: 50,
+        minAvailRamMb: 3584,
+        memoryPressure: 'normal',
+        activePages: 0,
+        maxBrowserPages: 2,
+        source: 'mock',
+      }),
+    };
+    const jobLauncher = { getMode: () => 'mock', killAll: async () => {} };
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    const openPages = new Set();
+    let watcherCallback = null;
+    let modeNext = 'throw_post_send';
+    const fakeDriver = {
+      setChatUrlObserver: () => {},
+      setMcpAutoApprovalPolicy: () => {},
+      setPlatformTaskLimitObserver: (fn) => {
+        watcherCallback = fn;
+      },
+      hasActivePage: (tid) => openPages.has(tid),
+      getActivePageCount: () => openPages.size,
+      executeDispatch: async ({ taskId, slotId, beforeClickSend }) => {
+        const permit = await beforeClickSend({ observedRuntime: { model: '4_carbon', mode: 'task' } });
+        assert.equal(permit.permitGranted, true);
+        if (modeNext === 'throw_post_send') {
+          const err = new PlatformTaskLimitError('平台 15 任务并发上限拒单', {
+            slotId,
+            taskId,
+            chatUrl: `https://gemini.google.com/app/thread_limit_${taskId}`,
+            matchedBy: 'title_and_response',
+            titleMatched: true,
+            responseLength: 36,
+            detectedAtStage: 'post_send',
+          });
+          err.pageCloseConfirmed = true;
+          throw err;
+        }
+        openPages.add(taskId);
+        return {
+          sent: true,
+          chatUrl: `https://gemini.google.com/app/thread_ok_${taskId}`,
+          observedRuntime: { model: '4_carbon', mode: 'task' },
+        };
+      },
+      releasePage: async (tid) => openPages.delete(tid),
+      closeAllPages: async () => openPages.clear(),
+    };
+    const gateway = new GatewayClient({ config: cfg });
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver: fakeDriver,
+      eventLogger,
+    });
+    await engine.registerAndReconcile();
+
+    // 2A) post_send 秒检路径
+    gw.enqueueTask({
+      taskId: 'task_limit_post_send',
+      slotId: 'gemini-1',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+      mode: 'task',
+      model: '4_carbon',
+    });
+    const r1 = await engine.pullAndProcessOnce();
+    assert.equal(r1.pulled, true);
+    assert.equal(r1.outcome.status, 'platform_task_limit_failed');
+    assert.equal(r1.outcome.reasonCode, 'platform_task_limit_15');
+    assert.equal(r1.outcome.errorCode, ERROR_CODES.PLATFORM_TASK_LIMIT_REACHED);
+    assert.equal(r1.outcome.reportedPhase, PROGRESS_PHASES.RECONCILE_CONFIRMED_FAILED);
+    assert.equal(r1.outcome.pageClosed, true);
+    assert.equal(openPages.size, 0);
+
+    // 核验网关状态：干净落为 failed，绝不升级 unknown_needs_reconcile！
+    const gwTask1 = gw.tasks.get('task_limit_post_send');
+    assert.equal(gwTask1.internalPhase, 'failed');
+    assert.notEqual(gwTask1.internalPhase, 'unknown_needs_reconcile');
+
+    const rep1 = gw.progressReports.find(
+      (p) => p.task_id === 'task_limit_post_send' && p.phase === PROGRESS_PHASES.RECONCILE_CONFIRMED_FAILED,
+    );
+    assert.ok(rep1, '必须上报 reconcile_confirmed_failed');
+    assert.equal(rep1.reason_code, ERROR_CODES.PLATFORM_TASK_LIMIT_REACHED);
+    assert.equal(rep1.retryable, true);
+    assert.equal(rep1.page_open, false);
+
+    // 核验同步心跳先落盘 has_chat_url=true、page_open=false 与单槽 cooldown，且绝不影响 gemini-2
+    const syncHb = gw.heartbeatHistory.find(
+      (h) => Array.isArray(h.active_leases) && h.active_leases.some((l) => l.task_id === 'task_limit_post_send'),
+    );
+    assert.ok(syncHb, '必须在 reconcile_confirmed_failed 前发同步心跳');
+    const syncLease = syncHb.active_leases.find((l) => l.task_id === 'task_limit_post_send');
+    assert.equal(syncLease.has_chat_url, true);
+    assert.equal(syncLease.page_open, false);
+    assert.equal(syncHb.slots.find((s) => s.slot_id === 'gemini-1')?.state, SLOT_STATES.COOLDOWN);
+    assert.equal(syncHb.slots.find((s) => s.slot_id === 'gemini-2')?.state, SLOT_STATES.READY);
+    assert.equal(chromePool.getSlot('gemini-1').state, SLOT_STATES.COOLDOWN);
+    assert.equal(engine.isSlotAvailableForPull('gemini-1'), false);
+    assert.equal(engine.isSlotAvailableForPull('gemini-2'), true, '单槽冷却绝不可影响另一正常槽位');
+
+    // 2B) 冷却到期自动恢复 READY（手动模拟时钟/实等 1.1s 验收）
+    await new Promise((r) => setTimeout(r, 1120));
+    assert.equal(chromePool.getSlot('gemini-1').state, SLOT_STATES.READY, '冷却到期后槽位必须自动恢复 READY');
+    assert.equal(engine.isSlotAvailableForPull('gemini-1'), true);
+
+    // 2C) 活跃页观察器兜底路径（发单后延迟出现拒单 -> 观察器回调触发同样秒关页速败与冷却）
+    modeNext = 'succeed_then_watcher';
+    gw.enqueueTask({
+      taskId: 'task_limit_watcher',
+      slotId: 'gemini-1',
+      actionKind: ACTION_KINDS.NEW_CHAT,
+      mode: 'task',
+      model: '4_carbon',
+    });
+    const r2 = await engine.pullAndProcessOnce();
+    assert.equal(r2.outcome.status, 'prompt_sent_unconfirmed');
+    assert.equal(openPages.has('task_limit_watcher'), true);
+    assert.equal(typeof watcherCallback, 'function');
+
+    watcherCallback({
+      taskId: 'task_limit_watcher',
+      slotId: 'gemini-1',
+      leaseGeneration: 1,
+      messageSeq: 0,
+      chatUrl: 'https://gemini.google.com/app/thread_ok_task_limit_watcher',
+      matchedBy: 'title_and_response',
+      titleMatched: true,
+      responseLength: 36,
+      detectedAtStage: 'active_watcher',
+    });
+    await Promise.allSettled(Array.from(engine.inFlightWork));
+    assert.equal(openPages.has('task_limit_watcher'), false, '观察器兜底必须秒关页');
+    assert.equal(gw.tasks.get('task_limit_watcher').internalPhase, 'failed');
+    assert.equal(chromePool.getSlot('gemini-1').state, SLOT_STATES.COOLDOWN);
+
+    // 2D) 竞态防线：已早关页/已认领（early_closed_cloud）任务绝不误杀
+    engine.activeLeases.set('task_claimed_safe', {
+      taskId: 'task_claimed_safe',
+      leaseGeneration: 1,
+      slotId: 'gemini-2',
+      slotFenceGen: 1,
+      messageSeq: 0,
+      state: 'early_closed_cloud',
+    });
+    const safeSkip = await engine.handlePlatformTaskLimitRejection({
+      taskId: 'task_claimed_safe',
+      leaseGeneration: 1,
+      slotId: 'gemini-2',
+      chatUrl: 'https://gemini.google.com/app/thread_safe',
+    });
+    assert.equal(safeSkip.status, 'ignored_already_claimed_or_closed');
+    assert.equal(chromePool.getSlot('gemini-2').state, SLOT_STATES.READY);
+
+    // 核验脱敏审计日志与 0 隐私违规
+    const events = fs.readFileSync(cfg.paths.eventLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const rejEvts = events.filter((e) => e.event_type === 'platform_task_limit_rejected');
+    assert.equal(rejEvts.length, 2);
+    assert.equal(rejEvts[0].details.reason_code, 'platform_task_limit_15');
+    assert.equal(rejEvts[0].details.detected_at_stage, 'post_send');
+    assert.equal(rejEvts[1].details.detected_at_stage, 'active_watcher');
+    assert.equal(gw.privacyViolations.length, 0, '全程严禁泄露 chat_url 或用户路径');
+
+    await engine.stop();
+  } finally {
+    await gw.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
