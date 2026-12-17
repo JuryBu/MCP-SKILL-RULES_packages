@@ -557,7 +557,7 @@ $env:SUPERSWARM_DATA_ROOT = "$env:USERPROFILE\.codex-toolkit\superswarm"
 & "$env:SUPERSWARM_DATA_ROOT\bin\superswarm-core.exe" panel
 ```
 
-控制台会打印**本机回环 `/ui/` 地址**与 **2 分钟内有效的一次性查看码**，在浏览器打开输入即可。本机控制面另提供仅限手动触发的零污染取样接口（`POST /api/sample/trigger`、`GET /api/samples`、`GET /api/calibration`，绝不开启自动定时采样，且与业务用量账本完全隔离）；公网入口访问 `/ui/` 与 `/api/sample/*` 均永远返回 `404`。
+控制台会打印**本机回环 `/ui/` 地址**与 **2 分钟内有效的一次性查看码**，在浏览器打开输入即可。本机控制面另提供仅限手动触发的零污染取样接口（`POST /api/sample/trigger`、`GET /api/samples`、`GET /api/calibration`，绝不开启自动定时采样，且与业务用量账本完全隔离；V2.2.1-C 起支持优先挑全空槽、无全空槽时按剩余并发名额新开独立线程带载测速，同时保持跨渠道全机单路测速互斥；带载样本按 `concurrent_tasks` 独立标注并发数且绝不覆盖空载基线，03 栏在仅含带载样本时诚实标示暂不缩放）；公网入口访问 `/ui/` 与 `/api/sample/*` 均永远返回 `404`。
 
 ### 11.2 日常 6 工具核心要点速查（V2.2.1-B）
 

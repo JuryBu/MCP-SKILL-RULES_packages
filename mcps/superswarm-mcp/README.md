@@ -1,6 +1,6 @@
 # SuperSwarm MCP
 
-> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）、Stage 2（双机同源核心 + 训练机 Gemini 多号自动早关页高并发执行器 + 本机只读状态看板）及 V2/V2.1 高并发稳定化与实战体验升级均已真机全链路通关；V2.1.1/V2.1.2/V2.2/V2.2.1-A 与 V2.2.1-B 双机核心及执行器均已无损上线（核心具备离线精确账本标定与三栏固定端口看板、`pool_manage(action="set_account_models")` 单槽/同平台原子批量维护模型白名单且拒绝跨平台混设与大小写重名、`release_task` 七码安全白名单固定中文退单诊断零自由文本回显、`POST /runner/v1/approval_report` 零增键支持 `finished_without_complete` 停笔忘交卷冷却 `>=180s` 最多 2 次轻量催交与 `superswarm_mcp_tool` 分类上报、放宽 `POST /runner/v1/sample_report` 中 `t_req_to_think_ms`/`render_lag_ms` 缺测合法为 `null`、同账号同队列 Dot 丢失凭证重领安全恢复、本地 `lease_ttl_sec=7200` 与 30 分钟活跃写盘续租及带产物到期可取区分、仅本地 `read_globs / write_globs` 读写路径分离、`SLOT_NOT_AVAILABLE` 巡检避让有限重排与采样占位解耦；执行器双兼容新版 `StyleX Island` 确认卡、超长命令卡保留 `Cwd:` 与居中防底栏点击、4 处辅助心跳统一消费回包防吞探针、2.5 秒双拍停笔忘交卷稳态检测、独立可关闭的 `auto_approve_superswarm_mcp_tool` 自家官方 12 工具偶发卡开关【默认 `false`，未经明确授权不启用点击】及测速流式观测过滤增强；双渠道取样严格限定按需手动触发且不开自动定时，远端 12 工具定义逐字节零改动）**
+> 当前状态：**Stage 1（Rust 核心 + OpenAI `dot` 满血云端蜂群）、Stage 2（双机同源核心 + 训练机 Gemini 多号自动早关页高并发执行器 + 本机只读状态看板）及 V2/V2.1 高并发稳定化与实战体验升级均已真机全链路通关；V2.1.1/V2.1.2/V2.2/V2.2.1-A/V2.2.1-B 与 V2.2.1-C 双机核心及执行器均已无损上线（核心具备离线精确账本标定与三栏固定端口看板、优先全空槽/无空槽按剩余并发名额放行带载新开线程测速与全机单路全局互斥【样本按 `concurrent_tasks` 区分空载与带载，01 栏清晰标明带载并发数、03 栏仅带载暂不缩放且绝不冲掉空载基线】、`pool_manage(action="set_account_models")` 单槽/同平台原子批量维护模型白名单且拒绝跨平台混设与大小写重名、`release_task` 七码安全白名单固定中文退单诊断零自由文本回显、`POST /runner/v1/approval_report` 零增键支持 `finished_without_complete` 停笔忘交卷冷却 `>=180s` 最多 2 次轻量催交与 `superswarm_mcp_tool` 分类上报、放宽 `POST /runner/v1/sample_report` 中 `t_req_to_think_ms`/`render_lag_ms` 缺测合法为 `null`、同账号同队列 Dot 丢失凭证重领安全恢复、本地 `lease_ttl_sec=7200` 与 30 分钟活跃写盘续租及带产物到期可取区分、仅本地 `read_globs / write_globs` 读写路径分离、`SLOT_NOT_AVAILABLE` 巡检避让有限重排与采样占位解耦；执行器双兼容新版 `StyleX Island` 确认卡、超长命令卡保留 `Cwd:` 与居中防底栏点击、4 处辅助心跳统一消费回包防吞探针、2.5 秒双拍停笔忘交卷稳态检测、独立可关闭的 `auto_approve_superswarm_mcp_tool` 自家官方 12 工具偶发卡开关【公开默认 `false`，须经维护者明确授权方可在仓外私有启用】及测速流式观测过滤增强；双渠道取样严格限定按需手动触发且不开自动定时，远端 12 工具定义逐字节零改动）**
 
 **SuperSwarm MCP** 是一套独立可选装、高速低内存的 Model Context Protocol (MCP) 调度服务与一体化远程任务网关，让本机各端 AI 代理（Antigravity、Codex、Claude Code、Windsurf/Devin、DeepSeek Harness 等）能够通过纯官方合规机制，按需并行调度多个 **OpenAI ChatGPT/Codex `dot`** 账号与多个 **Google Gemini 网页端** 账号。
 
@@ -191,9 +191,9 @@ SUPERSWARM_DATA_ROOT = "C:\\Users\\<你的用户名>\\.codex-toolkit\\superswarm
 
 核心内置零外部依赖、零新增常驻进程的本机回环只读看板（V2.2 起支持在仓外私有 `config.toml` 将 `control_port` 固定为本机空闲端口，如 `18791`，默认 `0` 随机分配），按三栏严格区分数据口径展示各平台实时软/硬空位、三态计数、进行中任务、历史战绩与用量明细（自动对账号和任务做匿名短代号处理）：
 
-1. **01 实测硬数据**：成功单领取至终态累计时长（含等待）、按需手动取样计时与字符折算速度（缺有效样本时诚实标「待取样/暂无可用速度」）；
+1. **01 实测硬数据**：成功单领取至终态累计时长（含等待）、按需手动取样计时与字符折算速度（V2.2.1-C 起支持优先空槽、无空槽时按剩余并发名额带载新开独立线程测速，并保持全机单路测速全局互斥；样本按 `concurrent_tasks` 区分空载与带载，优先展示空载基线且带载绝不冲掉空载基线；尚无空载样本时如实展示带载测速结果并标注同槽并发数，缺有效样本时诚实标「待取样/暂无可用速度」）；
 2. **02 网关可见字节**：仅计实际经网关收发的请求/响应字节及折算值（明确标注非云端真实用量下界）；
-3. **03 离线标定估算区间**：读取仓外 `$SUPERSWARM_DATA_ROOT/telemetry/calibration-profile.json`（由 `scripts/calibrate_local_telemetry.py` 基于本机同类型精确账本做去重聚合与分层留出盲验离线生成），给出不缩放及速度修正估算区间（仅作量级参考，非官方计费凭证）。
+3. **03 离线标定估算区间**：读取仓外 `$SUPERSWARM_DATA_ROOT/telemetry/calibration-profile.json`（由 `scripts/calibrate_local_telemetry.py` 基于本机同类型精确账本做去重聚合与分层留出盲验离线生成），给出不缩放及速度修正估算区间（仅作量级参考，非官方计费凭证；若某渠道当前仅含带载样本则明确标注暂不缩放）。
 
 ```powershell
 # 可选：离线刷新本机标定文件（输出至仓外私有数据目录）
