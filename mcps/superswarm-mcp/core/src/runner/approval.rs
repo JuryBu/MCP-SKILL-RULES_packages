@@ -58,13 +58,10 @@ impl Report {
         check_id(&self.slot_id)?;
         let valid = match self.outcome {
             Outcome::Clear | Outcome::FinishedWithoutComplete => self.approval_kind.is_null(),
-            Outcome::AutoApproved => matches!(
+            Outcome::WaitingApproval if self.approval_kind == "other_confirmation" => true,
+            Outcome::AutoApproved | Outcome::WaitingApproval => matches!(
                 self.approval_kind.as_str(),
-                Some("sandbox_run_command" | "superswarm_mcp_tool")
-            ),
-            Outcome::WaitingApproval => matches!(
-                self.approval_kind.as_str(),
-                Some("sandbox_run_command" | "superswarm_mcp_tool" | "other_confirmation")
+                Some("sandbox_run_command" | "superswarm_mcp_tool" | "cloud_tool_action")
             ),
         };
         ensure!(valid, "INVALID_REQUEST");
@@ -240,7 +237,7 @@ pub(super) fn report(
         "lease_generation": request.lease_generation, "at": at,
         "outcome": request.outcome, "approval_kind": request.approval_kind
     });
-    if request.outcome == Outcome::AutoApproved && request.approval_kind == "sandbox_run_command" {
+    if request.outcome == Outcome::AutoApproved {
         record_auto(&mut task, request.lease_generation, at, expires);
     } else if finished {
         let status = nudge(tx, &mut task, at)?;

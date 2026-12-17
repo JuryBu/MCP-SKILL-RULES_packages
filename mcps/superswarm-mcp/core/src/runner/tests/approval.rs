@@ -498,16 +498,98 @@ fn old_probe_cannot_consume_another_probe_in_the_same_lease() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn cloud_tool_route_checks_kind_and_applies_each_probe_once() -> Result<()> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    for outcome in ["waiting_approval", "auto_approved"] {
+        let (_dir, app) = crate::test_app()?;
+        let mut claim = ApprovalClaim::single(&app, 180)?;
+        let runner_id = &claim.runner.credentials.runner_id;
+        let secret = token();
+        claim.runner.credentials.digest = sha(&secret);
+        let at = crate::now();
+        let mut state = task(&app)?;
+        state["claimed_at"] = json!(at - 91_000);
+        state["last_heartbeat_at"] = json!(at - 91_000);
+        state["lease_expires_at"] = json!(at + 89_000);
+        app.write(|tx| {
+            let key = format!("device:{runner_id}");
+            let mut device = tx.require(&key)?;
+            device["hash"] = json!(claim.runner.credentials.digest);
+            tx.put(&key, &device)?;
+            tx.save_task(&state)
+        })?;
+        claim.expect_probe(at, at - 91_000)?;
+        let before = task(&app)?;
+        let service = crate::runner::router().with_state(app.clone());
+        for (kind, status, applied) in [
+            ("cloud_tool_action\n", StatusCode::BAD_REQUEST, None),
+            ("unknown_tool", StatusCode::BAD_REQUEST, None),
+            ("cloud_tool_action", StatusCode::OK, Some(true)),
+            ("cloud_tool_action", StatusCode::OK, Some(false)),
+        ] {
+            let request = Request::post("/runner/v1/approval_report")
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .header("x-runner-id", &claim.runner.credentials.runner_id)
+                .header("x-approval-ref", format!("probe:{}", claim.runner.sequence))
+                .body(Body::from(claim.request(outcome, json!(kind)).to_string()))?;
+            let response = service.clone().oneshot(request).await?;
+            assert_eq!(response.status(), status);
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            if let Some(applied) = applied {
+                assert_eq!(body, json!({"ok":true,"applied":applied}));
+            } else {
+                assert_eq!(body["error"]["code"], "INVALID_REQUEST");
+                assert_eq!(task(&app)?, before);
+            }
+        }
+        let after = task(&app)?;
+        assert_eq!(
+            after["runner_approval"]["approval_kind"],
+            "cloud_tool_action"
+        );
+        assert_eq!(after["runner_approval"]["outcome"], outcome);
+        assert_eq!(phase(&after), "claimed_by_model");
+        if outcome == "auto_approved" {
+            let observed = after["runner_approval"]["at"].as_u64().unwrap();
+            assert_eq!(after["approval_auto_count"], 1);
+            assert_eq!(after["approval_auto_extensions"], 1);
+            assert_eq!(after["lease_expires_at"], observed + 120_000);
+            assert_eq!(lifecycle::last_activity_at(&after), Some(observed));
+        } else {
+            assert_eq!(after["lease_expires_at"], before["lease_expires_at"]);
+            assert_eq!(after["approval_auto_count"], before["approval_auto_count"]);
+            assert_eq!(lifecycle::last_activity_at(&after), Some(at - 91_000));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn approval_auto_report_extends_at_most_three_times() -> Result<()> {
     let (_directory, app) = crate::test_app()?;
     let mut claim = ApprovalClaim::single(&app, 95)?;
     let mut last_activity = claim.claimed_at;
-    for count in 1..=4u64 {
+    for (index, kind) in [
+        "sandbox_run_command",
+        "superswarm_mcp_tool",
+        "cloud_tool_action",
+        "cloud_tool_action",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let count = index as u64 + 1;
         let previous_deadline = task(&app)?["lease_expires_at"].as_u64().unwrap();
         let at = previous_deadline - 1_000;
         claim.expect_probe(at, last_activity)?;
-        let after = claim.apply("auto_approved", json!("sandbox_run_command"), at)?;
+        let after = claim.apply("auto_approved", json!(kind), at)?;
         assert_eq!(after["approval_auto_count"], count);
         assert_eq!(after["approval_auto_extensions"], count.min(3));
         let deadline = after["lease_expires_at"].as_u64().unwrap();

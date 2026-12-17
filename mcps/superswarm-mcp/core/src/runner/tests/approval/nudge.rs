@@ -279,12 +279,21 @@ fn tool_reports_keep_the_kind_but_cannot_add_tool_input() -> Result<()> {
         let state = claim.apply(outcome, json!(TOOL), at + 2)?;
         assert!(!state.to_string().contains("do-not-record"));
         for key in [
-            "approval_auto_count",
-            "last_approval_activity_at",
             "lease_expires_at",
             "runner_gates",
+            "approval_auto_extensions",
         ] {
             assert_eq!(state[key], before[key]);
+        }
+        if outcome == "auto_approved" {
+            assert_eq!(state["approval_auto_count"], 1);
+            assert_eq!(state["last_approval_activity_at"], at + 2);
+        } else {
+            assert_eq!(state["approval_auto_count"], before["approval_auto_count"]);
+            assert_eq!(
+                state["last_approval_activity_at"],
+                before["last_approval_activity_at"]
+            );
         }
         assert!(state["auto_nudge_count"].is_null());
     }

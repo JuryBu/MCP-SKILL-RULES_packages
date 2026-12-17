@@ -5,8 +5,10 @@ enum Observation {
     WaitingForCommand,
     WaitingForConfirmation,
     WaitingForTool,
+    WaitingForCloudTool,
     AutoApproved,
     ToolApproved,
+    CloudToolApproved,
     Finished(&'static str, u64),
     Clear,
 }
@@ -63,9 +65,11 @@ impl ApprovalState {
             }
             ("waiting_approval", Some("sandbox_run_command")) => Observation::WaitingForCommand,
             ("waiting_approval", Some("superswarm_mcp_tool")) => Observation::WaitingForTool,
+            ("waiting_approval", Some("cloud_tool_action")) => Observation::WaitingForCloudTool,
             ("waiting_approval", Some("other_confirmation")) => Observation::WaitingForConfirmation,
             ("auto_approved", Some("sandbox_run_command")) => Observation::AutoApproved,
             ("auto_approved", Some("superswarm_mcp_tool")) => Observation::ToolApproved,
+            ("auto_approved", Some("cloud_tool_action")) => Observation::CloudToolApproved,
             ("clear", None) if kind.is_null() => Observation::Clear,
             _ => return None,
         };
@@ -87,7 +91,9 @@ impl ApprovalState {
             }
             Observation::WaitingForCommand => ("waiting_approval", Some("sandbox_run_command")),
             Observation::WaitingForTool => ("waiting_approval", Some("superswarm_mcp_tool")),
+            Observation::WaitingForCloudTool => ("waiting_approval", Some("cloud_tool_action")),
             Observation::ToolApproved => ("auto_approved", Some("superswarm_mcp_tool")),
+            Observation::CloudToolApproved => ("auto_approved", Some("cloud_tool_action")),
             Observation::WaitingForConfirmation => ("waiting_approval", Some("other_confirmation")),
             Observation::AutoApproved => ("auto_approved", Some("sandbox_run_command")),
             Observation::Clear => ("clear", None),
@@ -105,21 +111,22 @@ impl ApprovalState {
             Observation::Finished("manual_review", _) => Some("网页已停笔未交卷，请人工核查"),
             Observation::Finished(_, _) => Some("网页已停笔，等待交卷"),
             Observation::WaitingForTool => Some("等待网页确认 SuperSwarm 工具操作"),
+            Observation::WaitingForCloudTool => Some("等待网页确认云端工具操作"),
             Observation::WaitingForCommand => Some("等待网页确认（运行命令）"),
             Observation::WaitingForConfirmation => Some("等待网页人工确认"),
             Observation::Clear => None,
-            Observation::AutoApproved | Observation::ToolApproved => {
+            Observation::AutoApproved
+            | Observation::ToolApproved
+            | Observation::CloudToolApproved => {
                 let keep_progress = task["progress"]["at"].as_u64().map_or_else(
                     || progress.is_some_and(|text| !text.is_empty()),
                     |time| time >= self.at,
                 );
-                (!keep_progress).then_some(
-                    if matches!(self.observation, Observation::ToolApproved) {
-                        "执行器已放行 SuperSwarm 工具确认"
-                    } else {
-                        "已自动放行云端沙箱运行命令确认"
-                    },
-                )
+                (!keep_progress).then_some(match self.observation {
+                    Observation::CloudToolApproved => "已自动放行云端工具操作",
+                    Observation::ToolApproved => "执行器已放行 SuperSwarm 工具确认",
+                    _ => "已自动放行云端沙箱运行命令确认",
+                })
             }
         }
     }
@@ -128,6 +135,31 @@ impl ApprovalState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_tool_preview_keeps_its_kind_and_yields_to_new_progress() {
+        for (outcome, preview) in [
+            ("waiting_approval", "等待网页确认云端工具操作"),
+            ("auto_approved", "已自动放行云端工具操作"),
+        ] {
+            let mut task = json!({
+                "provider":"gemini_web","mode":"task","internal_phase":"claimed_by_model",
+                "lease_generation":1,"lease_expires_at":300,
+                "runner_approval":{"lease_generation":1,"at":100,"outcome":outcome,
+                    "approval_kind":"cloud_tool_action"}
+            });
+            let state = ApprovalState::from_task(&task, 110).unwrap();
+            assert_eq!(state.as_json()["approval_kind"], "cloud_tool_action");
+            assert_eq!(state.as_json()["outcome"], outcome);
+            assert_eq!(state.preview(&task, None), Some(preview));
+            task["progress"] = json!({"at":111});
+            assert!(
+                ApprovalState::from_task(&task, 112)
+                    .and_then(|state| state.preview(&task, Some("继续工作")))
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn safe_nudge_previews_do_not_keep_an_old_manual_hold() {
