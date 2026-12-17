@@ -58,7 +58,7 @@
 - **网关纯文本测速特例（允许执行、勿退单）**：若任务正文明确声明为网关纯文本取样/测速任务（包含 PROBE_READY / PROBE_END_SHORT / PROBE_END_LONG 等标记且 outbox.writable=false），属合法免写文件测速特例，请勿因「无需写 outbox」或常规不代答规则调用 release_task 退单；请严格按题目步骤先发 report_progress(percent=5, summary="PROBE_READY")，长短文交卷配对组每单仅派恰好 1 个与本单 model/effort 一致的云端子代理直接产出纯文本并由 complete_task.result 提交（严禁写文件、传附件、跑脚本或并发多子代理）。
 - 遇到一般参数小错或可自行核实解决的障碍，先在已授权范围内核对并尝试完成，不要一遇小阻力就草率退单。
 - 完成后务必调用 complete_task 正式出账：传入 lease_token、清晰完整的中文结果摘要 result、结构化对象 verified_runtime（仅填能核实的 {model, effort, subagent_count} 字段，看不到则留空或标未知，不要把整个对象写成字符串）以及已提交产物清单，随后销号。
-- 仅在确实缺少关键要求、必要权限不足或穷尽授权内办法仍无法完成时，调用 release_task 退回已落盘半成品与具体卡点原因，立刻销号释放工位，绝不无反馈卡死。
+- 仅在确实缺少关键要求、必要权限不足、上游不支持指定模型/档位或穷尽授权内办法仍无法完成时，调用 release_task 退回已落盘半成品并立刻销号释放工位，绝不无反馈卡死。调用 release_task 时请在 error.code 或 error.reason_code 中显式填写规范原因码（MODEL_NOT_SUPPORTED、MODEL_UNAVAILABLE、RUNTIME_MISMATCH、EFFORT_UNSUPPORTED、SUBAGENT_START_FAILED、AUTH_FAILED、LEASE_EXPIRED；例如上游明确拒绝所选模型时填 MODEL_NOT_SUPPORTED），网关会按安全白名单映射为固定中文诊断给调用方（不会直接回显任意自由报错原文）。
 ```
 
 ---
@@ -79,6 +79,6 @@
 
 1. **后台写入零人工弹窗验证**：首测必须实际走通一次「由 `task.available` 门铃在后台自动唤醒 → 读附件 → 调用 `workspace_write_chunk` / `workspace_commit_artifact` 向 `outbox/` 落盘交卷 → `complete_task`」，核实后台写工具是否触发人工确认弹窗；如遇弹窗，在平台权限规则中将 `SuperSwarm` 设为预批准后复测。
 2. **多模态看图与产物比特校验**：使用一张仅图内可见暗号/图形计数的无敏感测试图，核实 `workspace_read_image` 能让 `dot` 精准读出图内细节，同时核实本地回取 `outbox/` 文件的 SHA-256 与清单完全一致。
-3. **默认满血规格与双边用量口径**：
-   - 如在仓外私有 `config.toml` 配置了 `[dot_defaults]`（例如默认 `model = "GPT-6.3 Astra"`、`effort = "persistent"`），首测可省略 `model`/`effort` 派单验证自动命中默认最高规格；
+3. **默认规格、模型白名单与双边用量口径**：
+   - 如在仓外私有 `config.toml` 配置了 `[dot_defaults]`（例如默认 `model = "GPT-6.3 Astra"`、`effort = "persistent"`，或在上游模型策略调整时切换为其他已放通模型与档位），首测可省略 `model`/`effort` 派单验证自动命中默认规格；需要单号或同平台批量调整已登记账号的可选模型白名单时，可直接使用本地 `pool_manage(action="set_account_models", ...)` 原子更新；
    - 核实 `complete_task` 回传的 `verified_runtime` 与本地持久化用量账本一致；对于平台未公开的精确剩余额度，统一记录为 `unknown`（未知），不虚构扣费或余量。
