@@ -21,6 +21,7 @@ pub(crate) use lease::dispatch_failure::reason as dispatch_failure_reason;
 mod presence;
 pub(crate) mod quota;
 mod speed;
+pub(crate) use speed::owner_may_hold_sample_page;
 #[cfg(test)]
 mod tests;
 
@@ -369,6 +370,8 @@ struct Progress {
     observed_runtime: Value,
     #[serde(default)]
     reason_code: Value,
+    #[serde(default)]
+    retryable: Value,
     #[serde(default)]
     page_open: Value,
     #[serde(flatten)]

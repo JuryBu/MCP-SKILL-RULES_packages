@@ -193,10 +193,17 @@ impl<'arg> Selection<'arg> {
                 Selector::Ids(ids) => {
                     for id in ids.iter().skip(self.offset).take(self.limit) {
                         entries.push(match *id {
-                            Id::First(id) => match tx.get(&format!("task:{id}"))? {
-                                Some(task) => hit(tx, task, id, with_usage)?,
-                                None => Entry::Missing(public_task_id(id).then(|| id.to_owned())),
-                            },
+                            Id::First(id) => {
+                                let task = tx
+                                    .get(&format!("task:{id}"))?
+                                    .filter(|task| !crate::sampling::is_sample(task));
+                                match task {
+                                    Some(task) => hit(tx, task, id, with_usage)?,
+                                    None => {
+                                        Entry::Missing(public_task_id(id).then(|| id.to_owned()))
+                                    }
+                                }
+                            }
                             Id::Invalid => Entry::Invalid,
                             Id::Duplicate => Entry::Duplicate,
                         });

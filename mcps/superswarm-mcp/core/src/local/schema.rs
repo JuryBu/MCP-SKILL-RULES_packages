@@ -53,14 +53,16 @@ fn worker() -> Value {
         "effort": { "type": "string", "enum": DOT_EFFORTS },
         "mode": { "type": "string", "enum": GEMINI_MODES },
         "subagent_count": { "type": "integer", "minimum": 1, "maximum": 64 },
-        "lease_ttl_sec": { "type": "integer", "minimum": 300, "maximum": 3600 },
+        "lease_ttl_sec": { "type": "integer", "minimum": 300, "maximum": 7200 },
         "soft_deadline_minutes": { "type": "integer", "minimum": 5, "maximum": 120 },
         "prompt": string(49152),
         "instructions": string(32768),
         "attachments": list(attachment(), 0, 64),
         "workspace": object(json!({
             "root_path": string(4096), "access": { "type": "string", "enum": ["ro", "rw"] },
-            "allowed_globs": list(string(256), 1, 64),
+            "allowed_globs": { "$ref": "#/$defs/globs" },
+            "read_globs": { "$ref": "#/$defs/globs" },
+            "write_globs": { "$ref": "#/$defs/globs" },
         }), &["root_path", "access"]),
         "attach_artifacts_from_tasks": list(object(json!({
             "task_id": identifier(), "artifact_ids": list(identifier(), 1, 64),
@@ -118,6 +120,7 @@ pub(super) fn tools() -> Value {
     spawn["workers"] = list(object(batch_worker, &[]), 1, MAX_BATCH);
     let mut spawn = object(spawn, &[]);
     spawn["anyOf"] = json!([{ "required": ["prompt"] }, { "required": ["workers"] }]);
+    spawn["$defs"] = json!({ "globs": list(string(256), 1, 64) });
     json!([
         tool(
             "pool_status",
@@ -131,7 +134,7 @@ pub(super) fn tools() -> Value {
         ),
         tool(
             "swarm_spawn",
-            "单发或批量派单。auto 省略模型与模式用 Dot；只传 mode 选 Gemini。Gemini 默认 4_carbon/task，task 的 subagent_count 建议 1～10，省略按需，整单占一席；chat 仅 1。未指定租期时 task 默认 1800 秒，其余 900 秒。软截止仅建议。",
+            "单发或批量派单。auto 省略模型与模式用 Dot；只传 mode 选 Gemini。Gemini 默认 4_carbon/task，task 的 subagent_count 建议 1～10，省略按需，整单占一席；chat 仅 1。未指定租期时 task 默认 1800 秒，其余 900 秒。软截止仅建议。工作区读写各用本侧模式，缺省回退 allowed_globs；仅给一侧且无旧模式，另一侧禁止。ro 禁写。",
             spawn,
             false,
             false
@@ -207,7 +210,7 @@ mod tests {
         let properties = &spawn["properties"];
         let workers = &properties["workers"]["items"]["properties"];
         for (field, minimum, maximum) in [
-            ("lease_ttl_sec", 300, 3600),
+            ("lease_ttl_sec", 300, 7200),
             ("soft_deadline_minutes", 5, 120),
         ] {
             assert_eq!(properties[field]["type"], "integer");
@@ -222,6 +225,16 @@ mod tests {
                 Some(&properties[field])
             );
         }
+        let workspace = &properties["workspace"];
+        for field in ["allowed_globs", "read_globs", "write_globs"] {
+            let reference = workspace["properties"][field]["$ref"].as_str().unwrap();
+            let patterns = spawn.pointer(reference.strip_prefix('#').unwrap()).unwrap();
+            assert_eq!(patterns, &super::list(super::string(256), 1, 64));
+        }
+        assert_eq!(
+            workspace["required"],
+            serde_json::json!(["root_path", "access"])
+        );
         let delivery = &input("swarm_send")["properties"]["delivery_mode"];
         assert_eq!(delivery["default"], "auto");
         assert_eq!(

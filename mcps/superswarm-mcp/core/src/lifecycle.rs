@@ -11,6 +11,7 @@ mod recovery;
 mod runtime;
 #[cfg(test)]
 mod tests;
+pub(crate) const MAX_LEASE_SECONDS: u64 = 7200;
 pub(crate) use queued::record_rate_limit;
 pub(crate) use queued::reset_unclaimed;
 pub(crate) use recovery::{
@@ -139,6 +140,7 @@ pub(crate) fn last_activity_at(task: &Value) -> Option<u64> {
         task["last_heartbeat_at"].as_u64(),
         task["progress"]["at"].as_u64(),
         task["claimed_at"].as_u64(),
+        task["lease_recovered_at"].as_u64(),
         io::last_activity_at(task),
         approval,
     ]
@@ -170,12 +172,15 @@ fn lease_deadline(start: u64, task: &Value, args: &Value) -> u64 {
             .as_u64()
             .or_else(|| task["lease_ttl_sec"].as_u64())
             .unwrap_or(default)
-            .clamp(30, 3600)
+            .clamp(30, MAX_LEASE_SECONDS)
             .saturating_mul(1000),
     )
 }
 
 fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value> {
+    let recovering = task["provider"] == "dot"
+        && phase(task) == "claimed_by_model"
+        && !crate::sampling::is_sample(task);
     ensure!(
         task["available_at"].as_u64().unwrap_or(0) <= epoch,
         "NOT_READY"
@@ -191,19 +196,47 @@ fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value>
             "LEASE_INVALID"
         );
     } else {
-        ensure!(phase(task) == "queued", "ALREADY_CLAIMED");
-        ensure!(
-            claim_deadline(app, task).is_none_or(|deadline| epoch < deadline),
-            "LEASE_EXPIRED"
-        );
-        task["lease_generation"] = json!(task["lease_generation"].as_u64().unwrap_or(0) + 1);
+        if recovering {
+            ensure!(
+                task["lease_expires_at"]
+                    .as_u64()
+                    .is_some_and(|end| epoch < end),
+                "LEASE_EXPIRED"
+            );
+            ensure!(
+                task["claimed_at"].is_u64()
+                    && task["lease_generation"]
+                        .as_u64()
+                        .is_some_and(|generation| generation > 0),
+                "LEASE_INVALID"
+            );
+        } else {
+            ensure!(phase(task) == "queued", "ALREADY_CLAIMED");
+            ensure!(
+                claim_deadline(app, task).is_none_or(|deadline| epoch < deadline),
+                "LEASE_EXPIRED"
+            );
+        }
+        let next = task["lease_generation"]
+            .as_u64()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("LEASE_INVALID"))?;
+        task["lease_generation"] = json!(next);
     }
     let lease = token();
     task["lease_hash"] = json!(sha(&lease));
-    task["claimed_at"] = json!(epoch);
+    if recovering {
+        task["lease_recovered_at"] = json!(epoch);
+    } else {
+        task["claimed_at"] = json!(epoch);
+    }
     task["internal_phase"] = json!("claimed_by_model");
     task["status"] = json!("running");
-    let deadline = lease_deadline(epoch, task, args);
+    let mut deadline = lease_deadline(epoch, task, args);
+    if recovering && args["lease_seconds"].is_null() {
+        deadline = deadline.max(task["lease_expires_at"].as_u64().unwrap_or_default());
+    }
     task["lease_expires_at"] = json!(deadline);
     io::grant(task, epoch, deadline);
     task["reminders"] = json!(0);
@@ -215,17 +248,27 @@ fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value>
         "description":"access 只表示额外挂载目录 workspace 的权限。任务附件 inbox 只读。持有效租约可向交卷箱 outbox 提交新文件，即使 access 为 none 或 ro。rel_path 填相对文件名，不加 outbox/ 前缀。"
     });
     if task["workspace"].is_object() {
-        policy["allowed_globs"] = task["workspace"]["allowed_globs"].clone();
+        for key in ["allowed_globs", "read_globs", "write_globs"] {
+            if key == "allowed_globs" || task["workspace"].get(key).is_some() {
+                policy[key] = task["workspace"][key].clone();
+            }
+        }
     }
     if crate::sampling::is_sample(task) {
         policy = json!({"access":"none","applies_to":"workspace","outbox":{"writable":false},
             "description":"只接受本次纯文本取样，禁止所有工作区读写。"});
     }
-    Ok(
-        json!({"task":external(task),"lease_token":lease,"lease_generation":task["lease_generation"],
+    let mut response = json!({"task":external(task),"lease_token":lease,"lease_generation":task["lease_generation"],
         "lease_expires_at":task["lease_expires_at"],
-        "workspace_policy":policy,"inbox_manifest":task["inbox_manifest"]}),
-    )
+        "workspace_policy":policy,"inbox_manifest":task["inbox_manifest"]});
+    if recovering {
+        response["recovered"] = json!(true);
+        response["artifact_count"] = json!(task["manifest"].as_array().map_or(0, Vec::len));
+        response["recovery_note"] = json!(
+            "已换发本任务凭证，旧凭证失效。用 workspace_list 查看已提交文件，未完成的分块请用新 file_id 从头上传；用 heartbeat_task 核对未确认的补充消息。"
+        );
+    }
+    Ok(response)
 }
 
 fn pending(task: &mut Value, args: &Value) -> Result<Vec<Value>> {
@@ -381,6 +424,19 @@ fn call_at(
             task["slot_id"] == account["principal_id"] && task["queue"] == account["queue"],
             "TASK_NOT_FOUND"
         );
+        if name == "claim_task" && phase(&task) == "claimed_by_model" && task["provider"] == "dot" {
+            ensure!(
+                account["provider"] == "dot"
+                    && principal["principal_id"] == task["slot_id"]
+                    && task["queue"]
+                        .as_str()
+                        .is_some_and(|queue| !queue.is_empty())
+                    && principal
+                        .get("queue")
+                        .is_none_or(|queue| queue == &task["queue"]),
+                "TASK_NOT_FOUND"
+            );
+        }
         Ok(task)
     };
     if name == "get_task" {
@@ -447,7 +503,7 @@ fn call_at(
         let answer = match name {
             "claim_task" => {
                 let granted = grant(app, &mut task, args, admitted_at)?;
-                if task["provider"] == "dot" && !sample {
+                if task["provider"] == "dot" && !sample && granted["recovered"] != true {
                     queued::record_claim(tx, &task, admitted_at)?;
                 }
                 granted
@@ -460,7 +516,7 @@ fn call_at(
                 }
                 let at = clock();
                 let deadline = lease_deadline(at, &task, args);
-                io::explicit_renew(&mut task, admitted_at, at, deadline);
+                io::explicit_renew(&mut task, at, deadline);
                 task["last_heartbeat_at"] = json!(at);
                 if name == "report_progress" && !sample {
                     let summary = text(args, "summary")?;
@@ -617,8 +673,8 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
             };
             if epoch >= deadline {
                 task["internal_phase"] = json!("expired");
-                task["error"] =
-                    json!({"code":"LEASE_EXPIRED","message":"租约到期，已提交成果仍可取回。"});
+                let (code, message) = StopReason::expiry(&task).description();
+                task["error"] = json!({"code":code,"message":message});
                 task["completed_at"] = json!(epoch);
             } else if task["provider"] == "dot"
                 && !crate::sampling::is_sample(&task)

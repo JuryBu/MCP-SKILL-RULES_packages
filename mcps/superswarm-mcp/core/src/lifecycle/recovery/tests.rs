@@ -114,7 +114,8 @@ async fn active_claim_survives_queue_limit_then_silence_preserves_file() -> Resu
     })?;
     lifecycle::maintain(&app)?;
     let result = collect(&app, &id).await?;
-    assert_eq!(result["error"]["code"], "LEASE_EXPIRED");
+    assert_eq!(result["status"], "expired");
+    assert_eq!(result["error"]["code"], "LEASE_EXPIRED_WITH_ARTIFACTS");
     assert_eq!(result["manifest"][0]["sha256"], sha(content));
     assert_eq!(result["manifest"][0]["checksum_verified"], true);
     assert!(

@@ -166,7 +166,12 @@ pub fn finish(tx: &mut Tx<'_>, task: &Value) -> Result<()> {
             task_id: task_id.to_owned(),
             revision,
             terminal: terminal.to_owned(),
-            stop_reason: crate::lifecycle::StopReason::from_task(task),
+            stop_reason: crate::lifecycle::StopReason::from_task(task).map(|reason| match reason {
+                crate::lifecycle::StopReason::LeaseExpiredWithArtifacts => {
+                    crate::lifecycle::StopReason::LeaseExpired
+                }
+                other => other,
+            }),
             artifact_count,
             dedupe_key,
             request,

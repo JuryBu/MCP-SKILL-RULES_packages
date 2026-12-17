@@ -42,24 +42,40 @@ fn workspace(args: &Value) -> Result<Value> {
         "INVALID_ARGUMENT workspace.access 须为 ro 或 rw"
     );
     let mut result = json!({ "root_path": root, "access": access });
-    if let Some(globs) = policy.get("allowed_globs").filter(|globs| !globs.is_null()) {
+    for (field, error_field) in [
+        ("allowed_globs", "allowed_globs"),
+        ("read_globs", "workspace read_globs"),
+        ("write_globs", "workspace write_globs"),
+    ] {
+        let Some(globs) = policy.get(field) else {
+            continue;
+        };
+        if field == "allowed_globs" && globs.is_null() {
+            continue;
+        }
         let globs = globs
             .as_array()
-            .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT allowed_globs 必须为数组"))?;
+            .ok_or_else(|| anyhow::anyhow!("INVALID_ARGUMENT {error_field} 必须为数组"))?;
         ensure!(
             !globs.is_empty() && globs.len() <= 64,
-            "INVALID_ARGUMENT allowed_globs 须包含 1 至 64 个模式"
+            "INVALID_ARGUMENT {error_field} 须包含 1 至 64 个模式"
         );
         for item in globs {
             let glob = item
                 .as_str()
                 .filter(|value| !value.is_empty() && value.len() <= 256);
             ensure!(
-                glob.is_some_and(|value| globset::Glob::new(value).is_ok()),
-                "INVALID_ARGUMENT allowed_globs 含无效模式"
+                glob.is_some_and(|value| {
+                    globset::GlobBuilder::new(value)
+                        .literal_separator(true)
+                        .backslash_escape(false)
+                        .build()
+                        .is_ok()
+                }),
+                "INVALID_ARGUMENT {error_field} 含无效模式"
             );
         }
-        result["allowed_globs"] = json!(globs);
+        result[field] = json!(globs);
     }
     Ok(result)
 }
@@ -222,7 +238,7 @@ impl<'arg> SpawnRequest<'arg> {
             effort,
             mode,
             requested_count: optional_limit(args, "subagent_count", 1, 64)?,
-            lease_ttl_sec: optional_limit(args, "lease_ttl_sec", 300, 3600)?,
+            lease_ttl_sec: optional_limit(args, "lease_ttl_sec", 300, 7200)?,
             soft_deadline_minutes: optional_limit(args, "soft_deadline_minutes", 5, 120)?,
             prompt,
             name,

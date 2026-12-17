@@ -439,6 +439,49 @@ async fn gemini_batch_spreads_uneven_accounts_and_rolls_back_over_capacity() -> 
 }
 
 #[tokio::test]
+async fn probes_consume_seats_without_inflating_the_business_queue() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    add_account(&app, GEMINI_SLOT, None).await?;
+    runner_state(&app, "training-test", "training", &[GEMINI_SLOT], 6144, 0)?;
+    call(&app,"pool_manage",&json!({"action":"add_account","principal_id":"sample-dot","provider":"dot",
+        "queue":"dot-queue","models":["GPT-6.3 Astra"],"scopes":["read","work"],"soft_cap":1,"hard_cap":1})).await?;
+    app.write(|tx| {
+        tx.put(
+            "speed:pending",
+            &json!({"purpose":"speed_sample","slot_id":GEMINI_SLOT}),
+        )?;
+        tx.save_task(
+            &json!({"purpose":"speed_sample","id":"sample-dot-job","slot_id":"sample-dot",
+            "queue":"dot-queue","provider":"dot","internal_phase":"claimed_by_model",
+            "created_at":now(),"revision":1,"lease_generation":1}),
+        )
+    })?;
+    app.read(|tx| {
+        let mut listed = 0;
+        let pool = Pool::load_observing(&app, tx, |_| listed += 1)?;
+        assert_eq!(listed, 0);
+        let totals = super::counters(&pool);
+        for name in ["dot", "gemini_web"] {
+            let stats = &totals[name];
+            assert_eq!(stats["held_units"], 1);
+            for field in [
+                "held_tasks",
+                "queued",
+                "waiting_queue",
+                "lease_reserved",
+                "claimed_by_model",
+                "cloud_in_flight",
+                "soft_free",
+                "hard_free",
+            ] {
+                assert_eq!(stats[field], 0, "{name}.{field}");
+            }
+        }
+        Ok(())
+    })
+}
+
+#[tokio::test]
 async fn gemini_closed_pages_keep_cloud_seats_and_lowering_hard_cap_keeps_tasks() -> Result<()> {
     let (_directory, mut app) = test_app()?;
     Arc::make_mut(&mut app.config)["early_close_verified"] = json!(true);

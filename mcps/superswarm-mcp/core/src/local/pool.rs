@@ -415,10 +415,12 @@ impl<'config> Pool<'config> {
                 .entry(slot.to_owned())
                 .or_default()
                 .record(task, units);
-            self.providers
-                .entry(provider.to_owned())
-                .or_default()
-                .record(task, units);
+            let totals = self.providers.entry(provider.to_owned()).or_default();
+            if crate::sampling::is_sample(task) {
+                totals.units = totals.units.saturating_add(units);
+            } else {
+                totals.record(task, units);
+            }
         }
     }
 

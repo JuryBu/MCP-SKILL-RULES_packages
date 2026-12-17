@@ -298,6 +298,7 @@ async fn legacy_views_keep_object_rows_and_share_field_verification_and_activity
     assert_eq!(dom["verification_source"], "runner_dom_verified");
     assert_eq!(dom["verified_fields"], json!(["model", "mode"]));
     task["internal_phase"] = json!("expired");
+    task["manifest"] = json!([]);
     app.write(|tx| tx.save_task(&task))?;
     let expired = collect(&app, &json!({"task_ids": [id], "view": "compact"})).await?;
     assert_eq!(cell(&expired, 0, "error_code"), "LEASE_EXPIRED");
@@ -560,6 +561,134 @@ async fn task_ids_consume_original_positions_in_every_view() -> Result<()> {
                 .starts_with("INVALID_ARGUMENT")
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_collect_hides_speed_samples_as_missing_in_every_view() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    let at = now();
+    let mut task = fixture(0, at);
+    task["manifest"] = json!([]);
+    let mut sample = fixture(1, at);
+    let public_shaped_id = sample["id"].clone();
+    let sample_id = format!("smp_{:032x}", 1);
+    sample["id"] = json!(sample_id);
+    sample["purpose"] = json!("speed_sample");
+    sample["iteration"] = Value::Null;
+    sample["result"] = json!("hidden speed sample result");
+    let mut public_shaped_sample = sample.clone();
+    public_shaped_sample["id"] = public_shaped_id.clone();
+    app.write(|tx| {
+        for record in [&task, &sample, &public_shaped_sample] {
+            tx.save_task(record)?;
+        }
+        Ok(())
+    })?;
+
+    let batch = json!([sample_id, task["id"], public_shaped_id, sample_id, "bad/id"]);
+    for view in ["compact", "summary", "tail", "full"] {
+        let single = collect(
+            &app,
+            &json!({"task_ids": [sample_id], "view": view, "verify_checksums": true}),
+        )
+        .await?;
+        let missing = collect(
+            &app,
+            &json!({"task_ids": ["smp_missing"], "view": view, "verify_checksums": true}),
+        )
+        .await?;
+        assert_eq!(single, missing);
+        assert_eq!(single["not_found_indices"], json!([0]));
+        assert!(single["next_cursor"].is_null());
+        assert!(!single.to_string().contains(&sample_id));
+
+        let page = collect(
+            &app,
+            &json!({"task_ids": batch, "view": view, "limit": 3, "verify_checksums": true}),
+        )
+        .await?;
+        if view == "compact" {
+            assert_eq!(page["rows"].as_array().map(Vec::len), Some(1));
+            assert_eq!(cell(&page, 0, "task_id"), &task["id"]);
+        } else {
+            assert_eq!(page["tasks"].as_array().map(Vec::len), Some(1));
+            assert_eq!(page["tasks"][0]["task_id"], task["id"]);
+        }
+        assert_eq!(page["not_found_indices"], json!([0]));
+        assert_eq!(page["not_found_ids"], json!([public_shaped_id]));
+        assert_eq!(page["next_cursor"], 3);
+
+        let rest = collect(
+            &app,
+            &json!({"task_ids": batch, "view": view, "cursor": page["next_cursor"]}),
+        )
+        .await?;
+        let items = if view == "compact" { "rows" } else { "tasks" };
+        assert_eq!(rest[items], json!([]));
+        assert_eq!(rest["duplicate_indices"], json!([3]));
+        assert_eq!(rest["invalid_indices"], json!([4]));
+        assert!(rest["next_cursor"].is_null());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_collect_returns_verified_files_for_old_and_new_error_codes() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    let mut expired = fixture(0, now());
+    let id = expired["id"]
+        .as_str()
+        .context("fixture task id")?
+        .to_owned();
+    let outbox = app.root().join("workspaces").join(&id).join("outbox");
+    std::fs::create_dir_all(&outbox)?;
+    let path = outbox.join("proof.txt");
+    let contents = b"committed proof";
+    std::fs::write(&path, contents)?;
+    let mut permissions = std::fs::metadata(&path)?.permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&path, permissions)?;
+
+    let digest = sha(contents);
+    let label = "租约到期（已有成品可取回）";
+    expired["internal_phase"] = json!("expired");
+    expired["manifest"] = json!([{
+        "artifact_id": "artifact_00000000000000000000000000000000", "rel_path": "proof.txt",
+        "target_root": "outbox", "sha256": digest, "total_bytes": contents.len(),
+    }]);
+    for saved_code in ["LEASE_EXPIRED", "LEASE_EXPIRED_WITH_ARTIFACTS"] {
+        expired["error"] = json!({"code": saved_code});
+        app.write(|tx| tx.save_task(&expired))?;
+        for view in ["summary", "tail", "full"] {
+            let reply = collect(&app, &json!({"task_ids": [id], "view": view})).await?;
+            let row = &reply["tasks"][0];
+            assert_eq!(row["status"], "expired");
+            assert_eq!(row["internal_phase"], "expired");
+            assert_eq!(row["error"]["code"], "LEASE_EXPIRED_WITH_ARTIFACTS");
+            assert_eq!(row["error"]["message"], label);
+            assert_eq!(row["manifest"][0]["rel_path"], "proof.txt");
+            assert_eq!(row["manifest"][0]["sha256"], digest);
+            assert_eq!(row["manifest"][0]["checksum_verified"], true);
+        }
+        let compact = collect(&app, &json!({"task_ids": [id], "view": "compact"})).await?;
+        assert_eq!(
+            cell(&compact, 0, "error_code"),
+            "LEASE_EXPIRED_WITH_ARTIFACTS"
+        );
+        assert_eq!(cell(&compact, 0, "progress_preview"), label);
+    }
+    let recent = collect(&app, &json!({"status_filter": "recent"})).await?;
+    assert_eq!(cell(&recent, 0, "progress_preview"), label);
+
+    #[cfg(windows)]
+    {
+        let mut permissions = std::fs::metadata(&path)?.permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions)?;
+    }
+    std::fs::remove_file(path)?;
+    assert!(collect(&app, &json!({"task_ids": [id]})).await.is_err());
     Ok(())
 }
 

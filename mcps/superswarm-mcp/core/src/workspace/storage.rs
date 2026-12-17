@@ -178,12 +178,30 @@ pub(super) fn exact(file: &mut File, total: u64, checksum: &str) -> Result<()> {
 }
 
 pub(super) fn open_record(app: &App, task: &Value, root: Root, path: &str) -> Result<File> {
-    if root == Root::Workspace {
-        paths::Grant::open(app, task, false)?.check(path)?;
-    } else {
+    open_record_with_access(app, task, root, path, false)
+}
+
+pub(super) fn open_artifact(app: &App, task: &Value, root: Root, path: &str) -> Result<File> {
+    open_record_with_access(app, task, root, path, true)
+}
+
+fn open_record_with_access(
+    app: &App,
+    task: &Value,
+    root: Root,
+    path: &str,
+    published: bool,
+) -> Result<File> {
+    if published || root != Root::Workspace {
         ensure!(record(task, root, path)?.is_some(), "WORKSPACE_NOT_FOUND");
     }
-    let root_dir = paths::root_for(app, task, root, false)?.context("WORKSPACE_NOT_FOUND")?;
+    let root_dir = if root == Root::Workspace {
+        let grant = paths::Grant::open(app, task, published)?;
+        grant.check(path)?;
+        grant.dir
+    } else {
+        paths::root_for(app, task, root, false)?.context("WORKSPACE_NOT_FOUND")?
+    };
     let (parent, name) = root_dir
         .parent_for(path, false)?
         .context("WORKSPACE_NOT_FOUND")?;

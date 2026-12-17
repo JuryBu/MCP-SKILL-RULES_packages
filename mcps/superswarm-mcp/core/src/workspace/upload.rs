@@ -285,7 +285,7 @@ pub(super) fn write(
         if upload.sealed && upload.lease_generation.is_none() {
             let entry = storage::record(task, request.root, request.path)?.context(UNVERIFIED)?;
             ensure!(entry["file_id"] == request.file_id, "{UNVERIFIED}");
-            let mut file = storage::open_record(app, task, request.root, request.path)?;
+            let mut file = storage::open_artifact(app, task, request.root, request.path)?;
             storage::validate_record(&mut file, entry)?;
             file.seek(SeekFrom::Start(offset)).context(IO_ERROR)?;
             let mut actual = vec![0; payload.len()];

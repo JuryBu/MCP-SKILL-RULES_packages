@@ -43,9 +43,16 @@ pub(crate) fn observe(
         return Ok(());
     }
     let actual = &args["verified_runtime"];
-    if ["model", "effort", "provider", "subagent_count"]
-        .iter()
-        .any(|key| !actual[*key].is_null() && actual[*key] != task["requested_runtime"][*key])
+    let requested = &task["requested_runtime"];
+    let effort_mismatch = requested["effort"]
+        .as_str()
+        .is_some_and(|effort| !effort.trim().is_empty())
+        && !actual["effort"].is_null()
+        && actual["effort"] != requested["effort"];
+    if effort_mismatch
+        || ["model", "provider", "subagent_count"]
+            .iter()
+            .any(|key| !actual[*key].is_null() && actual[*key] != requested[*key])
     {
         task["sample_fault"] = json!("runtime_mismatch");
     }
@@ -81,8 +88,15 @@ pub(crate) fn finish_gemini(
 pub(crate) fn expire(tx: &mut Tx<'_>, at: u64) -> Result<()> {
     if let Some(mut pending) = tx.get("speed:pending")?
         && pending["expires_at"].as_u64().unwrap_or_default() <= at
-        && pending["timed_out"] != true
     {
+        let keep_page = pending["dispatched_at"].is_u64()
+            && crate::runner::owner_may_hold_sample_page(tx, &pending, at)?;
+        if pending["timed_out"] == true {
+            if !keep_page {
+                tx.del("speed:pending")?;
+            }
+            return Ok(());
+        }
         for (key, value) in tx.scan("speed:late:")? {
             if value["expires_at"]
                 .as_u64()
@@ -108,7 +122,9 @@ pub(crate) fn expire(tx: &mut Tx<'_>, at: u64) -> Result<()> {
                 &format!("speed:late:{}", text(&pending, "probe_id")?),
                 &pending,
             )?;
-            tx.put("speed:pending", &pending)?;
+            if keep_page {
+                tx.put("speed:pending", &pending)?;
+            }
         }
     }
     Ok(())

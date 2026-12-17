@@ -11,6 +11,23 @@ use serde_json::{Value, json};
 
 const LEASE_FLOOR_MS: u64 = 120_000;
 const MAX_EXTENSIONS: u64 = 3;
+const PAGE_RESERVATION_MS: u64 = 30_000;
+
+pub(super) fn holds_page(task: &Value, runner: &super::Runner, at: u64) -> bool {
+    let pending = &task["approval_probe_pending"];
+    task["runner_id"] == runner.runner_id
+        && phase(task) == "claimed_by_model"
+        && task["lease_expires_at"]
+            .as_u64()
+            .is_some_and(|expiry| expiry > at)
+        && pending["session_gen"]
+            .as_u64()
+            .is_some_and(|session| runner.same_boot(session))
+        && pending["lease_generation"] == task["lease_generation"]
+        && pending["at"]
+            .as_u64()
+            .is_some_and(|issued| issued <= at && at - issued < PAGE_RESERVATION_MS)
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

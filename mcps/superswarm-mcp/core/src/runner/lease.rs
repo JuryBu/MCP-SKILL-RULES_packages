@@ -229,12 +229,11 @@ pub(super) fn inspecting_follow_up(task: &Value, session_gen: u64, at: u64) -> R
         .map(|_| sequence))
 }
 
-fn page_capacity(tx: &Tx<'_>, runner: &Runner) -> Result<bool> {
-    let mut observed = 0u64;
-    let mut opening = u64::from(tx.get("speed:pending")?.is_some_and(|sample| {
-        sample["runner_id"] == runner.runner_id.as_str()
-            && sample["session_gen"] == runner.session_gen
-    }));
+fn page_capacity(tx: &Tx<'_>, runner: &Runner, inspecting: u64) -> Result<bool> {
+    let mut observed = inspecting;
+    let mut opening = u64::from(
+        super::speed::reservation(tx)?.is_some_and(|sample| sample.reserves_page(runner)),
+    );
     for registered in &runner.slots {
         let slot = Slot::load(tx, &registered.slot_id)?;
         if slot.owned_by(&runner.runner_id) {
@@ -266,13 +265,21 @@ fn find_candidate(
     policy: &Policy,
     at: u64,
 ) -> Result<Option<Candidate>> {
-    if !page_capacity(tx, runner)? {
+    let mut tasks = tx.active_tasks()?;
+    let inspecting = tasks
+        .iter()
+        .filter(|task| super::approval::holds_page(task, runner, at))
+        .filter_map(|task| task["slot_id"].as_str().map(str::to_owned))
+        .collect::<HashSet<_>>();
+    if !page_capacity(tx, runner, inspecting.len() as u64)? {
         return Ok(None);
     }
-    let mut tasks = tx.active_tasks()?;
     let probe = tx.get("speed:pending")?;
     tasks.retain(|task| {
         task["provider"] == "gemini_web"
+            && !task["slot_id"]
+                .as_str()
+                .is_some_and(|slot| inspecting.contains(slot))
             && !probe.as_ref().is_some_and(|record| {
                 record["dispatched_at"].is_u64() && record["slot_id"] == task["slot_id"]
             })
@@ -331,6 +338,9 @@ fn find_candidate(
         .collect();
     for task in &tasks {
         if phase(task) != "queued"
+            || task["slot_retry_at"]
+                .as_u64()
+                .is_some_and(|until| at < until)
             || !task["send_permitted_at"].is_null()
             || gate(task, 0)?.is_some_and(|gate| gate.send_permitted_at.is_some())
         {
@@ -1069,6 +1079,20 @@ pub(super) fn progress(
                 if stage == "slot_paused" {
                     recover_unsent(tx, &mut task)?;
                     return Ok(json!({"ok": true}));
+                }
+                let retries = task["slot_retry_count"].as_u64().unwrap_or_default();
+                if confirmed_unsent
+                    && request.reason_code == "SLOT_NOT_AVAILABLE"
+                    && request.retryable == true
+                    && (request.page_open == false
+                        || request.page_open.is_null()
+                            && slot.find(target).is_some_and(|hold| !hold.page_open))
+                    && retries < 2
+                {
+                    task["slot_retry_count"] = json!(retries + 1);
+                    task["slot_retry_at"] = json!(deadline(at, if retries == 0 { 5 } else { 15 }));
+                    ensure!(recover_unsent(tx, &mut task)?, "STALE_GENERATION");
+                    return Ok(json!({"ok":true}));
                 }
                 task["internal_phase"] = json!("failed");
                 task["completed_at"] = json!(at);

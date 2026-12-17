@@ -541,6 +541,141 @@ async fn collect_dispatch_error(app: &App, view: &str) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn transient_slot_conflicts_requeue_only_unsent_initial_leases_with_bounded_backoff()
+-> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let (runner, session, mut assignment) = started(&app)?;
+    let mut at = START + 4;
+    for (index, delay) in [5_000, 15_000].into_iter().enumerate() {
+        let previous = assignment.clone();
+        let op = format!("attempt_{index}");
+        report_dispatch_failure(
+            &app,
+            &runner,
+            session,
+            &previous,
+            &op,
+            json!("SLOT_NOT_AVAILABLE"),
+            at,
+        )?;
+        let pending = task(&app)?;
+        assert_eq!(phase(&pending), "queued");
+        assert_eq!(pending["slot_retry_count"], index + 1);
+        assert_eq!(pending["lease_generation"], index + 2);
+        assert!(pending["send_permitted_at"].is_null());
+        assert!(pending["claim_token_hint"].is_null());
+        assert!(app.read(|tx| tx.scan("usage:"))?.is_empty());
+        let denied = begin(&app, &runner, session, &previous, 0, &op, at + 1)?;
+        assert_eq!(
+            denied,
+            json!({"permit_granted":false,"reason":"stale_generation"})
+        );
+        assert!(
+            report_dispatch_failure(
+                &app,
+                &runner,
+                session,
+                &previous,
+                &op,
+                json!("SLOT_NOT_AVAILABLE"),
+                at + 1
+            )
+            .is_err()
+        );
+        beat(
+            &app,
+            &runner,
+            session,
+            index as u64 + 2,
+            at + delay - 2,
+            0,
+            json!([]),
+        )?;
+        assert!(
+            pull(
+                &app,
+                &runner,
+                session,
+                &format!("early_{index}"),
+                at + delay - 1
+            )?
+            .is_null()
+        );
+        assignment = pull(
+            &app,
+            &runner,
+            session,
+            &format!("retry_{index}"),
+            at + delay,
+        )?;
+        assert_eq!(assignment["task_id"], FIRST);
+        assert_eq!(assignment["lease_generation"], index + 2);
+        assert_ne!(assignment["claim_token_hint"], previous["claim_token_hint"]);
+        at += delay + 1;
+    }
+    report_dispatch_failure(
+        &app,
+        &runner,
+        session,
+        &assignment,
+        "final_attempt",
+        json!("SLOT_NOT_AVAILABLE"),
+        at,
+    )?;
+    assert_eq!(phase(&task(&app)?), "failed");
+    let error = collect_dispatch_error(&app, "full").await?;
+    assert_eq!(error["reason_code"], "SLOT_NOT_AVAILABLE");
+    assert_eq!(error["send_state"], "not_sent");
+    assert_eq!(app.read(|tx| tx.scan("usage:"))?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn an_open_page_prevents_a_missing_page_flag_from_freeing_the_slot() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let (runner, session, assignment) = started(&app)?;
+    app.write(|tx| {
+        let mut slot = presence::Slot::load(tx, SLOT)?;
+        let hold = slot.holds.first_mut().unwrap();
+        hold.page_open = true;
+        hold.open_requested = false;
+        slot.save(tx, SLOT)
+    })?;
+    report_dispatch_failure(
+        &app,
+        &runner,
+        session,
+        &assignment,
+        "open",
+        json!("SLOT_NOT_AVAILABLE"),
+        START + 3,
+    )?;
+    let saved = task(&app)?;
+    assert_eq!(phase(&saved), "failed");
+    assert!(saved["slot_retry_count"].is_null());
+    assert!(app.read(|tx| Ok(presence::Slot::load(tx, SLOT)?.holds[0].page_open))?);
+    Ok(())
+}
+
+#[test]
+fn non_retryable_slot_result_is_visible_and_not_requeued() -> Result<()> {
+    let (_dir, app) = crate::test_app()?;
+    let (runner, session, assignment) = started(&app)?;
+    app.write(|tx|lease::progress(tx,&runner,serde_json::from_value(json!({
+        "runner_id":runner.runner_id,"session_gen":session,"task_id":FIRST,
+        "lease_generation":assignment["lease_generation"],"message_seq":0,"op_id":"non_retryable",
+        "phase":"dispatch_failed","reason_code":"SLOT_NOT_AVAILABLE","retryable":false
+    }))?,START+3))?;
+    let result = task(&app)?;
+    assert_eq!(phase(&result), "failed");
+    assert_eq!(
+        result["runner_progress"]["reason_code"],
+        "SLOT_NOT_AVAILABLE"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn dispatch_failure_diagnostics_are_allowlisted_and_bound_to_send_permit() -> Result<()> {
     for (permitted, reason, public_reason) in [
         (
@@ -552,7 +687,8 @@ async fn dispatch_failure_diagnostics_are_allowlisted_and_bound_to_send_permit()
         (false, json!(PRIVATE_DISPATCH_SENTINEL), None),
         (true, json!("DOM_VERIFICATION_FAILED"), None),
         (false, json!({"code": PRIVATE_DISPATCH_SENTINEL}), None),
-        (false, json!("SLOT_NOT_AVAILABLE"), None),
+        (true, json!("SLOT_NOT_AVAILABLE"), None),
+        (false, json!("SLOT_NOT_AVAILABLE\n"), None),
     ] {
         let (_directory, app) = crate::test_app()?;
         let (runner, session, assignment) = started(&app)?;

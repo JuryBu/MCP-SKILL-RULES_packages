@@ -308,6 +308,8 @@ fn prompts_use_equal_length_inputs_and_explicit_tail_markers() {
     let short = prompt("dot_result_long", "short", "SL", 600);
     let long = prompt("dot_result_long", "long", "LS", 7000);
     assert_eq!(short.len(), long.len());
+    assert_eq!(short, prompt("dot_result_long", "short", "LS", 600));
+    assert_eq!(long, prompt("dot_result_long", "long", "SL", 7000));
     assert!(short.contains("本单选择 S"));
     assert!(long.contains("本单选择 L"));
     for body in [&short, &long] {
@@ -315,13 +317,26 @@ fn prompts_use_equal_length_inputs_and_explicit_tail_markers() {
         assert!(body.contains(READY));
         assert!(body.contains(END_SHORT));
         assert!(body.contains(END_LONG));
+        assert!(body.contains("与当前执行者使用相同的 model 和 effort"));
+        assert!(body.contains("不再派发、并发或转派"));
+        assert!(body.contains("主代理只转交，不补写"));
+        assert!(body.find(READY).unwrap() < body.find("每单恰好启动 1 名子代理").unwrap());
+        assert!(!body.contains("不启动子代理"));
     }
     let progress = prompt("dot_progress_diff", "single", "LS", 6000);
+    let progress_sl = prompt("dot_progress_diff", "single", "SL", 6000);
+    assert_eq!(progress.len(), progress_sl.len());
     assert!(progress.contains("顺序 LS"));
+    assert!(progress_sl.contains("顺序 SL"));
+    assert!(progress.contains("不启动子代理"));
+    assert!(!progress.contains("每单恰好启动"));
     assert!(progress.contains("长段约 6000 UTF-8 字节"));
     assert!(progress.contains("8192"));
     assert!(progress.contains(DONE));
     for body in [&short, &long, &progress] {
+        assert!(body.starts_with("【纯文本取样特例】"));
+        assert!(body.contains("outbox 只读、无需附件或普通任务默认免派都不是退单理由"));
+        assert!(body.contains("不改变账号或宿主的更高层权限"));
         assert!(!body.contains('+'));
         assert!(body.lines().all(|line| !line.starts_with(' ')));
     }

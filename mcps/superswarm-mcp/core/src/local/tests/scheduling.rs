@@ -6,7 +6,7 @@ async fn spawn_time_limits_inherit_and_validate_the_whole_batch() -> Result<()> 
     dot(&app, "time-limits", 3, 3).await?;
     for (key, invalid) in [
         ("lease_ttl_sec", json!(299)),
-        ("lease_ttl_sec", json!(3601)),
+        ("lease_ttl_sec", json!(7201)),
         ("soft_deadline_minutes", json!(4)),
         ("soft_deadline_minutes", json!(121)),
         ("soft_deadline_minutes", json!(15.2)),
@@ -22,9 +22,9 @@ async fn spawn_time_limits_inherit_and_validate_the_whole_batch() -> Result<()> 
     let mut request = spawn_request();
     request["lease_ttl_sec"] = json!(300);
     request["soft_deadline_minutes"] = json!(120);
-    request["workers"] = json!([{},{"lease_ttl_sec":3600,"soft_deadline_minutes":5}]);
+    request["workers"] = json!([{},{"lease_ttl_sec":7200,"soft_deadline_minutes":5}]);
     let result = call(&app, "swarm_spawn", &request).await?;
-    for (index, ttl, minutes) in [(0, 300, 120), (1, 3600, 5)] {
+    for (index, ttl, minutes) in [(0, 300, 120), (1, 7200, 5)] {
         let id = task_id(&result["tasks"][index])?;
         let task = stored(&app, id)?;
         assert_eq!(task["lease_ttl_sec"], ttl);

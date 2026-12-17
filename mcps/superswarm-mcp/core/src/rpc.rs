@@ -389,6 +389,19 @@ fn lease_hints_describe_the_default_without_overriding_explicit_durations() {
     }
 }
 
+#[test]
+fn lease_extension_is_accepted_without_broadening_other_wire_limits() {
+    let tool = json!({"inputSchema":{"properties":{
+        "lease_seconds":{"type":"integer","minimum":30,"maximum":3600},
+        "other":{"type":"integer","minimum":30,"maximum":3600}
+    }}});
+    assert!(validate(&tool, &json!({"lease_seconds":7200})).is_ok());
+    for invalid in [json!(29), json!(7201), json!(5.5), json!("7200")] {
+        assert!(validate(&tool, &json!({"lease_seconds":invalid})).is_err());
+    }
+    assert!(validate(&tool, &json!({"other":7200})).is_err());
+}
+
 fn validate(tool: &Value, args: &Value) -> Result<()> {
     let props = &tool["inputSchema"]["properties"];
     for field in tool["inputSchema"]["required"]
@@ -408,6 +421,9 @@ fn validate(tool: &Value, args: &Value) -> Result<()> {
             Some("object") => value.is_object(),
             Some("array") => value.is_array(),
             Some("boolean") => value.is_boolean(),
+            Some("integer") if name == "lease_seconds" => value
+                .as_u64()
+                .is_some_and(|number| (30..=lifecycle::MAX_LEASE_SECONDS).contains(&number)),
             Some("integer") => value.as_u64().is_some_and(|number| {
                 number >= schema["minimum"].as_u64().unwrap_or(0)
                     && number <= schema["maximum"].as_u64().unwrap_or(u64::MAX)

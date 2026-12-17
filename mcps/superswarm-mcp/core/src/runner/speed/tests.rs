@@ -10,6 +10,7 @@ use super::super::{LeaseRef, Policy, router};
 use super::*;
 
 const START: u64 = 1_000_000;
+const EXPIRES: u64 = START + 210_000;
 const PROBE: &str = "smp_0123456789abcdef";
 const RUNNER: &str = "runner-fixture";
 const SLOT: &str = "gemini-1";
@@ -76,12 +77,16 @@ impl Fixture {
     }
 
     fn register(&self, at: u64) -> Result<u64> {
+        self.register_boot("boot", at)
+    }
+
+    fn register_boot(&self, boot_id: &str, at: u64) -> Result<u64> {
         let response = self.app.write(|tx| {
             presence::register(
                 tx,
                 &self.credentials,
                 serde_json::from_value(json!({
-                    "runner_id": RUNNER, "machine_role": "training", "boot_instance_id": "boot",
+                    "runner_id": RUNNER, "machine_role": "training", "boot_instance_id": boot_id,
                     "protocol_version": "0.2", "max_browser_pages": self.policy.max_pages,
                     "slots": [
                         {"slot_id": SLOT, "provider": "gemini_web", "state": "ready", "cdp_port": 19230},
@@ -149,6 +154,10 @@ impl Fixture {
         let request = decode(report)?;
         self.app
             .write(|tx| apply(tx, &self.credentials, &request, at))
+    }
+
+    fn expire(&self, at: u64) -> Result<()> {
+        self.app.write(|tx| sampling::expire(tx, at))
     }
 }
 
@@ -280,6 +289,21 @@ fn recomputes_unicode_estimate_and_classifies_quality_for_health() -> Result<()>
 }
 
 #[test]
+fn queued_dot_work_does_not_block_an_idle_gemini_probe() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    fixture.app.write(|tx| {
+        tx.save_task(&json!({
+            "id":"queued_dot","provider":"dot","slot_id":"dot_slot_1","queue":"fixture",
+            "internal_phase":"queued","revision":1,"lease_generation":0,"created_at":START
+        }))?;
+        Ok(())
+    })?;
+    let response = fixture.beat(1, 1, START + 1, 4608, 0, "ready")?;
+    assert_eq!(response["speed_probes"][0]["slot_id"], SLOT);
+    Ok(())
+}
+
+#[test]
 fn dispatch_defers_for_business_and_never_replays_across_sessions() -> Result<()> {
     let fixture = Fixture::new(START, 1)?;
     fixture.work("queued", OTHER, "queued", START)?;
@@ -368,10 +392,11 @@ fn only_current_pending_can_apply_and_rate_limit_does_not_replay() -> Result<()>
     })?;
     let expired = Fixture::new(START, 1)?;
     expired.beat(1, 1, START + 2, 4608, 0, "ready")?;
+    expired.beat(1, 2, EXPIRES - 1, 4608, 1, "busy")?;
     assert!(!expired.submit(&example(), START + 210_000)?);
     assert!(!expired.submit(&report, START + 210_000)?);
     assert!(!expired.submit(&report, START + 211_000)?);
-    expired.beat(1, 2, START + 212_000, 4608, 1, "ready")?;
+    expired.beat(1, 3, START + 212_000, 4608, 1, "ready")?;
     expired.app.read(|tx| {
         assert_eq!(tx.require(PENDING)?["timed_out"], true);
         let rows = tx.scan("sample:")?;
@@ -381,8 +406,99 @@ fn only_current_pending_can_apply_and_rate_limit_does_not_replay() -> Result<()>
         assert_eq!(account["cooldown_until"], START + 510_000);
         Ok(())
     })?;
-    expired.beat(1, 3, START + 213_000, 4608, 0, "ready")?;
+    expired.beat(1, 4, START + 213_000, 4608, 0, "ready")?;
     assert!(expired.app.read(|tx| tx.get(PENDING))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn offline_at_expiry_releases_slot_without_losing_same_session_late_rate_limit() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    fixture.beat(1, 1, START + 1, 4608, 0, "ready")?;
+    fixture.expire(EXPIRES - 1)?;
+    assert!(fixture.app.read(|tx| tx.get(PENDING))?.is_some());
+    fixture.expire(EXPIRES)?;
+    fixture.expire(EXPIRES + 1)?;
+    fixture.app.read(|tx| {
+        assert!(reservation(tx)?.is_none());
+        assert!(tx.get(PENDING)?.is_none());
+        assert_eq!(tx.scan("speed:late:")?.len(), 1);
+        assert_eq!(tx.scan("sample:")?.len(), 1);
+        Ok(())
+    })?;
+
+    let mut report = example();
+    report["outcome"] = json!("failed");
+    report["sample_quality"] = json!("failed");
+    report["skip_or_error_reason"] = json!("rate_limited");
+    assert!(!fixture.submit(&report, EXPIRES + 2)?);
+    assert!(!fixture.submit(&report, EXPIRES + 3)?);
+    fixture.app.read(|tx| {
+        assert!(tx.scan("speed:late:")?.is_empty());
+        assert_eq!(tx.scan("sample:")?.len(), 1);
+        assert_eq!(
+            tx.require(&format!("acct:{SLOT}"))?["cooldown_until"],
+            EXPIRES + 2 + 300_000
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn timed_out_live_page_survives_same_boot_registration_but_not_disconnect() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    fixture.beat(1, 1, START + 1, 4608, 0, "ready")?;
+    assert_eq!(fixture.register(EXPIRES - 2)?, 2);
+    fixture.beat(2, 1, EXPIRES - 1, 4608, 1, "busy")?;
+    fixture.expire(EXPIRES)?;
+    fixture.beat(2, 2, EXPIRES + 1, 4608, 1, "ready")?;
+    let offline_at = EXPIRES + 1 + fixture.policy.offline_sec * 1000;
+    fixture.expire(offline_at - 1)?;
+    fixture.app.read(|tx| {
+        assert_eq!(tx.require(PENDING)?["timed_out"], true);
+        let runner = Runner::load(tx, RUNNER)?.unwrap();
+        assert!(reservation(tx)?.unwrap().reserves_page(&runner));
+        Ok(())
+    })?;
+    fixture.expire(offline_at)?;
+    fixture.app.read(|tx| {
+        assert!(tx.get(PENDING)?.is_none());
+        assert_eq!(tx.scan("sample:")?.len(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_new_boot_releases_expired_slot_even_if_registration_inherits_open_page_count() -> Result<()> {
+    for boot_at in [EXPIRES - 1, EXPIRES + 1] {
+        let fixture = Fixture::new(START, 1)?;
+        fixture.beat(1, 1, START + 1, 4608, 0, "ready")?;
+        fixture.beat(1, 2, EXPIRES - 2, 4608, 1, "busy")?;
+        if boot_at > EXPIRES {
+            fixture.expire(EXPIRES)?;
+            assert!(fixture.app.read(|tx| tx.get(PENDING))?.is_some());
+        }
+        assert_eq!(fixture.register_boot("new-boot", boot_at)?, 2);
+        fixture.expire(EXPIRES.max(boot_at))?;
+        let mut late = example();
+        late["outcome"] = json!("failed");
+        late["sample_quality"] = json!("failed");
+        late["skip_or_error_reason"] = json!("rate_limited");
+        assert!(!fixture.submit(&late, EXPIRES + 2)?);
+        late["session_gen"] = json!(2);
+        assert!(!fixture.submit(&late, EXPIRES + 3)?);
+        fixture.app.read(|tx| {
+            let runner = Runner::load(tx, RUNNER)?.unwrap();
+            assert_eq!(runner.counters.browser_active_pages, 1);
+            assert!(tx.get(PENDING)?.is_none());
+            assert_eq!(tx.scan("sample:")?.len(), 1);
+            assert!(tx.require(&format!("acct:{SLOT}"))?["cooldown_until"].is_null());
+            Ok(())
+        })?;
+        fixture.work("business-after-reboot", SLOT, "claimed_by_model", EXPIRES)?;
+        let heartbeat = fixture.beat(2, 1, EXPIRES + 4, 4608, 0, "ready")?;
+        assert_eq!(heartbeat["approval_probes"][0]["slot_id"], SLOT);
+    }
     Ok(())
 }
 

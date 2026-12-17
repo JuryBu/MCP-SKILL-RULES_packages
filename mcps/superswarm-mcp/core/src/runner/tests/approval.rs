@@ -399,6 +399,39 @@ fn approval_report_requires_current_lease_session_slot_and_one_probe() -> Result
 }
 
 #[test]
+fn in_flight_probe_holds_the_slot_for_new_dispatch_until_clear_or_timeout() -> Result<()> {
+    for clear in [true, false] {
+        let (_directory, app) = crate::test_app()?;
+        let mut claim = ApprovalClaim::single(&app, 1800)?;
+        let first = claim.claimed_at + 90_000;
+        claim.expect_probe(first, claim.claimed_at)?;
+        app.write(|tx| {
+            spawn_task(tx, "next-task", first + 1)?;
+            let mut account = tx.require(&format!("acct:{SLOT}"))?;
+            account["hard_cap"] = json!(2);
+            tx.put(&format!("acct:{SLOT}"), &account)
+        })?;
+        let next = |request: &str, at| {
+            app.write(|tx|lease::pull(tx,&claim.runner.credentials,
+            &serde_json::from_value(json!({"session_gen":claim.runner.session_gen,"request_id":request,"wait_seconds":0}))?,
+            &approval_policy(true),at,true))
+        };
+        assert!(next("during", first + 2)?.unwrap()["lease"].is_null());
+        if clear {
+            claim.apply("clear", Value::Null, first + 3)?;
+        } else {
+            claim.heartbeat(first + 30_000)?;
+        }
+        let after = if clear { first + 4 } else { first + 30_001 };
+        let assignment=app.write(|tx|lease::pull(tx,&claim.runner.credentials,
+            &serde_json::from_value(json!({"session_gen":claim.runner.session_gen,"request_id":"after","wait_seconds":0}))?,
+            &approval_policy(true),after,true))?;
+        assert_eq!(assignment.unwrap()["lease"]["task_id"], "next-task");
+    }
+    Ok(())
+}
+
+#[test]
 fn approval_probe_is_fenced_by_follow_up_and_its_report_does_not_permit_send() -> Result<()> {
     let (_directory, app) = crate::test_app()?;
     let mut claim = ApprovalClaim::single(&app, 1800)?;

@@ -3,8 +3,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const MAX_WINDOW_MS: u64 = 120_000;
-const MAX_CREDIT_MS: u64 = 600_000;
+const MAX_WINDOW_MS: u64 = 300_000;
+const MAX_CREDIT_MS: u64 = 1_800_000;
 
 #[derive(Deserialize, Serialize)]
 struct Budget {
@@ -55,7 +55,7 @@ impl Budget {
         (phase(task) == "claimed_by_model"
             && last_renewal <= at
             && at < deadline
-            && (30_000..=3_600_000).contains(&lifetime))
+            && (30_000..=super::MAX_LEASE_SECONDS * 1000).contains(&lifetime))
         .then(|| Self::new(generation, lifetime))
     }
 
@@ -77,13 +77,11 @@ pub(super) fn last_activity_at(task: &Value) -> Option<u64> {
     Budget::stored(task)?.last_at
 }
 
-pub(super) fn explicit_renew(task: &mut Value, admitted_at: u64, at: u64, deadline: u64) {
-    let Some(old_deadline) = task["lease_expires_at"].as_u64() else {
-        return;
-    };
-    if let Some(mut budget) = Budget::for_live_lease(task, admitted_at, old_deadline) {
-        budget.window_ms = deadline.saturating_sub(at).min(MAX_WINDOW_MS);
-        task["ws_io"] = json!(budget);
+pub(super) fn explicit_renew(task: &mut Value, at: u64, deadline: u64) {
+    let last = last_activity_at(task);
+    grant(task, at, deadline);
+    if let Some(last_at) = last {
+        task["ws_io"]["last_at"] = json!(last_at);
     }
 }
 

@@ -252,7 +252,7 @@ pub fn verify_artifacts(app: &App, task: &Value) -> Result<Vec<Value>> {
     let entries = storage::manifest(task, Root::Outbox)?;
     for entry in entries {
         let root = root(entry)?;
-        let mut file = storage::open_record(app, task, root, text(entry, "rel_path")?)?;
+        let mut file = storage::open_artifact(app, task, root, text(entry, "rel_path")?)?;
         if root == Root::Outbox {
             ensure!(
                 file.metadata().context(IO_ERROR)?.permissions().readonly(),

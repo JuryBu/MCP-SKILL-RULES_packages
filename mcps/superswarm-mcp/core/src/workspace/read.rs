@@ -88,6 +88,7 @@ pub(super) fn list(app: &App, task: &Value, args: &Value) -> Result<Value> {
     };
     if root == Root::Workspace {
         let grant = Grant::open(app, task, false)?;
+        grant.check_list()?;
         if let Some(dir) = grant.dir.subdir(subdir, false)? {
             let mut budget = LIST_SCAN;
             for entry in fs::read_dir(dir.path()).context(IO_ERROR)? {

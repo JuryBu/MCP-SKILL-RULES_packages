@@ -393,7 +393,9 @@ impl Grant {
             !root.contains(&private) && !private.contains(&root),
             "{OUTSIDE}"
         );
-        let globs = if let Some(value) = policy.get("allowed_globs") {
+        let field = if write { "write_globs" } else { "read_globs" };
+        let patterns = policy.get(field).or_else(|| policy.get("allowed_globs"));
+        let globs = if let Some(value) = patterns {
             let patterns = value.as_array().context(OUTSIDE)?;
             ensure!(patterns.len() <= 128, "{OUTSIDE}");
             let mut builder = GlobSetBuilder::new();
@@ -409,6 +411,8 @@ impl Grant {
                 );
             }
             Some(builder.build().context(OUTSIDE)?)
+        } else if policy.get("read_globs").is_some() || policy.get("write_globs").is_some() {
+            Some(GlobSet::empty())
         } else {
             None
         };
@@ -421,6 +425,14 @@ impl Grant {
 
     pub(super) fn check(&self, path: &str) -> Result<()> {
         ensure!(self.permits(relative(path)?), "{OUTSIDE}");
+        Ok(())
+    }
+
+    pub(super) fn check_list(&self) -> Result<()> {
+        ensure!(
+            self.globs.as_ref().is_none_or(|globs| !globs.is_empty()),
+            "{OUTSIDE}"
+        );
         Ok(())
     }
 }
@@ -449,9 +461,7 @@ pub(super) fn local_file(app: &App, task: &Value, path: &str) -> Result<(Dir, St
 }
 
 pub(super) fn root_for(app: &App, task: &Value, root: Root, create: bool) -> Result<Option<Dir>> {
-    if root == Root::Workspace {
-        return Ok(Some(Grant::open(app, task, create)?.dir));
-    }
+    ensure!(root != Root::Workspace, "{OUTSIDE}");
     Ok(managed_root(app, task, root, create)?.map(|(dir, _)| dir))
 }
 

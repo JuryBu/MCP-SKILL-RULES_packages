@@ -2,7 +2,9 @@ use super::{
     DEFAULT_BYTES, MAX_BATCH, excerpt, flag, optional_id, optional_text, required_id, size, task,
     uint,
 };
-use crate::lifecycle::{GeminiParallelism, compare_runtime, verified_value, visible_verification};
+use crate::lifecycle::{
+    GeminiParallelism, StopReason, compare_runtime, verified_value, visible_verification,
+};
 use crate::runner::dispatch_failure_reason;
 use crate::{App, Tx, active, now, phase, sha};
 use anyhow::{Result, bail, ensure};
@@ -143,7 +145,7 @@ fn runtime_comparison(task: &Value, verified: &Value) -> (Option<bool>, Map<Stri
 }
 
 fn task_error(task: &Value) -> Value {
-    if let Some(reason) = crate::lifecycle::StopReason::from_task(task) {
+    if let Some(reason) = StopReason::from_task(task) {
         let (code, message) = reason.description();
         return json!({"code":code,"message":message});
     }
@@ -156,7 +158,6 @@ fn task_error(task: &Value) -> Value {
     let (code, message) = match (phase(task), known) {
         ("unknown_needs_reconcile", _) => ("UNKNOWN_NEEDS_RECONCILE", "发送结果待核，勿重发。"),
         ("cancelled", _) => ("TASK_CANCELLED", "任务已取消。"),
-        ("expired", _) => ("LEASE_EXPIRED", "租约到期，已提交成果仍可取回。"),
         ("failed", Some("RATE_LIMITED" | "QUOTA_EXHAUSTED")) => {
             ("ACCOUNT_COOLDOWN", "任务因账号限额结束。")
         }
@@ -482,6 +483,9 @@ fn progress_summary(task: &Value) -> Option<&str> {
 }
 
 pub(super) fn progress_preview(task: &Value, at: u64) -> Option<&str> {
+    if let Some(reason @ StopReason::LeaseExpiredWithArtifacts) = StopReason::from_task(task) {
+        return Some(reason.description().1);
+    }
     let progress = progress_summary(task);
     if let Some(hint) =
         approval::ApprovalState::from_task(task, at).and_then(|state| state.preview(task, progress))

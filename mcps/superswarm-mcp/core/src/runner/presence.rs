@@ -500,6 +500,7 @@ pub(super) fn heartbeat(
                 .as_ref()
                 .is_some_and(|batch| batch.can_consider(slot_id));
         let mut probe = None;
+        let mut inspecting = false;
         for index in (0..slot.holds.len()).rev() {
             let hold = &mut slot.holds[index];
             known.insert((hold.lease.task_id.clone(), hold.lease.lease_generation));
@@ -524,6 +525,7 @@ pub(super) fn heartbeat(
             else {
                 continue;
             };
+            inspecting |= super::approval::holds_page(&current, &runner, at);
             let sequence = current["runner_last_dispatch_seq"].as_u64().unwrap_or(0);
             if policy.early_close_verified
                 && !terminal(&current)
@@ -598,7 +600,7 @@ pub(super) fn heartbeat(
             }
         }
         if let Some(batch) = &mut probe_batch {
-            batch.record_slot(&slot, probe);
+            batch.record_slot(&slot, probe, inspecting);
         }
         if !slot.holds.is_empty() {
             runner.drained = false;

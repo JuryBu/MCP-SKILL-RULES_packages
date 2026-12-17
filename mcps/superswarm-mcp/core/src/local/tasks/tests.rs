@@ -23,6 +23,74 @@ fn request() -> Value {
     json!({"provider": "dot", "model": MODEL, "prompt": "返回一行测试结果"})
 }
 
+#[test]
+fn workspace_glob_fields_validate_lists_and_members() -> Result<()> {
+    let mounted = tempfile::tempdir()?;
+    let mut args = json!({"workspace":{"root_path":mounted.path(),"access":"rw"}});
+    for field in ["allowed_globs", "read_globs", "write_globs"] {
+        for invalid in [
+            json!("inputs/**"),
+            json!([]),
+            json!(vec!["*"; 65]),
+            json!([""]),
+            json!([42]),
+            json!(["["]),
+            json!(["a".repeat(257)]),
+        ] {
+            args["workspace"][field] = invalid;
+            let error = super::workspace(&args).expect_err("无效的路径模式必须拒绝");
+            assert!(error.to_string().contains(field));
+        }
+        args["workspace"].as_object_mut().unwrap().remove(field);
+    }
+    for field in ["read_globs", "write_globs"] {
+        args["workspace"][field] = Value::Null;
+        assert!(super::workspace(&args).is_err());
+        args["workspace"].as_object_mut().unwrap().remove(field);
+    }
+    args["workspace"]["allowed_globs"] = Value::Null;
+    assert!(super::workspace(&args)?.get("allowed_globs").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_preserves_workspace_grants_without_merging_mount_overrides() -> Result<()> {
+    let (_directory, app) = test_app()?;
+    let source = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    std::fs::create_dir(source.path().join("inputs"))?;
+    std::fs::write(source.path().join("inputs/source.txt"), b"input")?;
+    add_dot(&app, "workspace_slot", &[MODEL]).await?;
+    let inherited = json!({
+        "root_path":source.path(), "access":"rw", "read_globs":["inputs/**"],
+    });
+    let replaced = json!({
+        "root_path":target.path(), "access":"rw", "write_globs":["output/**"],
+    });
+    let mut args = request();
+    args["workspace"] = inherited.clone();
+    args["attachments"] = json!(["inputs/source.txt"]);
+    args["workers"] = json!([{}, {"workspace":replaced, "attachments":[]}]);
+    let mut invalid = args.clone();
+    invalid["workers"][1]["workspace"]["write_globs"] = json!(["["]);
+    let error = call(&app, "swarm_spawn", &invalid)
+        .await
+        .expect_err("批次内无效授权必须使整批失败");
+    assert!(error.to_string().contains("write_globs"));
+    assert!(app.read(|tx| tx.active_tasks())?.is_empty());
+    let receipt = call(&app, "swarm_spawn", &args).await?;
+    for (index, expected, attachments) in [(0, inherited, 1), (1, replaced, 0)] {
+        let task_id = text(&receipt["tasks"][index], "task_id")?;
+        let stored = app.read(|tx| tx.require(&format!("task:{task_id}")))?;
+        assert_eq!(stored["workspace"], expected);
+        assert_eq!(
+            stored["inbox_manifest"].as_array().unwrap().len(),
+            attachments
+        );
+    }
+    Ok(())
+}
+
 fn assignment(app: &App, receipt: &Value, slot: &str, sequence: u64) -> Result<Value> {
     let id = text(receipt, "task_id")?;
     let task = app.read(|tx| tx.require(&format!("task:{id}")))?;

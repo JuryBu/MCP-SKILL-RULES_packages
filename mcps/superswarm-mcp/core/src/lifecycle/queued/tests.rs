@@ -202,12 +202,16 @@ fn real_reclaim_resets_but_replays_and_older_attempts_cannot_touch_the_streak() 
     assert_eq!(initial_reset["consecutive_unclaimed"], 0);
     assert_eq!(initial_reset["unclaimed_reset_seq"], 8);
     assert_eq!(initial_reset["unclaimed_reset_at"], epoch);
-    assert!(claim(&app, "redo", epoch, 360).is_err());
+    let recovered = claim(&app, "redo", epoch, 360)?;
+    assert_eq!(recovered["recovered"], true);
+    assert_eq!(recovered["lease_generation"], 2);
+    assert_ne!(initial["lease_token"], recovered["lease_token"]);
+    assert!(retry(&app, "redo", &initial, epoch, 0).is_err());
     assert_eq!(account(&app)?, initial_reset);
 
-    retry(&app, "redo", &initial, epoch, 0)?;
+    retry(&app, "redo", &recovered, epoch, 0)?;
     let renewed = claim(&app, "redo", epoch, 360)?;
-    assert_eq!(renewed["lease_generation"], 2);
+    assert_eq!(renewed["lease_generation"], 3);
     assert_eq!(account(&app)?["unclaimed_reset_generation"], 2);
     retry(&app, "redo", &renewed, epoch, 0)?;
     claim(&app, "cutoff", epoch, 360)?;

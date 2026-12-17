@@ -45,7 +45,7 @@ impl Reservation {
     }
 
     pub(super) fn reserves_page(&self, runner: &Runner) -> bool {
-        self.runner_id == runner.runner_id && self.session_gen == runner.session_gen
+        self.runner_id == runner.runner_id && runner.same_boot(self.session_gen)
     }
 }
 
@@ -87,27 +87,32 @@ impl Probe {
     }
 }
 
+pub(crate) fn owner_may_hold_sample_page(tx: &Tx<'_>, pending: &Value, at: u64) -> Result<bool> {
+    let (Some(owner), Some(generation)) = (
+        pending["runner_id"].as_str(),
+        pending["session_gen"].as_u64(),
+    ) else {
+        return Ok(false);
+    };
+    Ok(Runner::load(tx, owner)?.is_some_and(|runner| {
+        runner.same_boot(generation) && !runner.drained && !runner.disconnected(at)
+    }))
+}
+
 pub(super) fn confirm_idle(tx: &mut Tx<'_>, runner: &Runner, at: u64) -> Result<()> {
     let Some(pending) = tx.get(PENDING)? else {
         return Ok(());
     };
-    if pending["timed_out"] != true
-        || runner.counters.browser_active_pages != 0
-        || !runner
-            .slots
-            .iter()
-            .any(|slot| pending["slot_id"] == slot.slot_id && slot.state == "ready")
+    if pending["timed_out"] == true
+        && runner.online(at)
+        && pending["runner_id"] == runner.runner_id.as_str()
+        && pending["session_gen"].as_u64().is_some_and(|generation| {
+            !runner.same_boot(generation) || runner.counters.browser_active_pages == 0
+        })
     {
-        return Ok(());
+        tx.del(PENDING)?;
     }
-    if let Some(owner) = pending["runner_id"].as_str()
-        && owner != runner.runner_id
-        && Runner::load(tx, owner)?
-            .is_some_and(|previous| !previous.disconnected(at) && !previous.drained)
-    {
-        return Ok(());
-    }
-    tx.del(PENDING)
+    Ok(())
 }
 
 pub(super) fn dispatch(
@@ -183,13 +188,10 @@ pub(super) fn dispatch(
         }
     }
     for task in tx.active_tasks()? {
-        if (phase(&task) == "queued" && task["purpose"] != "speed_sample")
-            || (task["provider"] == "gemini_web" && task["slot_id"] == slot_id)
-            || (task["runner_id"] == runner.runner_id.as_str()
-                && task["approval_probe_pending"]["session_gen"] == runner.session_gen
-                && task["lease_expires_at"]
-                    .as_u64()
-                    .is_some_and(|expires| expires > at))
+        if (task["provider"] == "gemini_web"
+            && (task["slot_id"] == slot_id
+                || (phase(&task) == "queued" && task["purpose"] != "speed_sample")))
+            || super::approval::holds_page(&task, runner, at)
         {
             return Ok(None);
         }

@@ -131,6 +131,10 @@ async fn sample_skips_both_queues_and_counters_even_on_expiry_and_rate_limits() 
     let id = text(&second, "task_id")?;
     let grant = remote(&app, "claim_task", json!({"task_id":id}))?;
     assert_eq!(grant["workspace_policy"]["outbox"]["writable"], false);
+    let instructions = text(&grant["task"], "instructions")?;
+    assert!(instructions.starts_with("【纯文本取样特例】"));
+    assert!(instructions.contains("每单恰好启动 1 名子代理"));
+    assert_eq!(grant["task"]["payload"]["prompt"], instructions);
     assert_clean(&app)?;
     let args = json!({"task_id":id,"lease_token":grant["lease_token"],"retry":true,
         "error":{"code":429,"detail":"UNTRUSTED_SENTINEL"},"partial_artifacts":[{"text":"UNTRUSTED_SENTINEL"}]});
@@ -156,6 +160,34 @@ async fn sample_skips_both_queues_and_counters_even_on_expiry_and_rate_limits() 
     assert_eq!(lines.lines().count(), 2);
     assert!(!lines.contains("UNTRUSTED_SENTINEL"));
     assert!(!logs.join("usage-records.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn sample_compares_effort_only_when_a_value_was_requested() -> Result<()> {
+    for (effort, observed, mismatch) in [
+        (Value::Null, json!("persistent"), false),
+        (json!(""), json!("persistent"), false),
+        (json!("  "), json!("persistent"), false),
+        (json!("persistent"), Value::Null, false),
+        (json!("persistent"), json!("persistent"), false),
+        (json!("persistent"), json!("high"), true),
+    ] {
+        let mut task = json!({
+            "sample_kind":"dot_progress_diff", "sample_role":"single",
+            "sample_order":"SL", "target_tokens":6000, "model":MODEL,
+            "requested_runtime":{"model":MODEL,"effort":effort,"provider":"dot","subagent_count":1}
+        });
+        super::observe(
+            &mut task,
+            "report_progress",
+            &json!({"summary":"PROBE_READY","percent":5,
+                "verified_runtime":{"model":MODEL,"effort":observed,"provider":"dot","subagent_count":1}}),
+            None,
+        )?;
+        assert_eq!(task["sample_fault"] == "runtime_mismatch", mismatch);
+        assert_eq!(task["sample_model_reported"], true);
+    }
     Ok(())
 }
 

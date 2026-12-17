@@ -33,6 +33,7 @@ pub(crate) enum StopReason {
     Refused,
     Blocked,
     LeaseExpired,
+    LeaseExpiredWithArtifacts,
 }
 
 impl StopReason {
@@ -48,9 +49,20 @@ impl StopReason {
     pub(crate) fn from_task(task: &Value) -> Option<Self> {
         match phase(task) {
             "expired" if task["error"]["code"] == "DOT_UNCLAIMED" => Some(Self::Unclaimed),
-            "expired" => Some(Self::LeaseExpired),
+            "expired" => Some(Self::expiry(task)),
             "failed" => Self::returned(&task["error"]),
             _ => None,
+        }
+    }
+
+    pub(super) fn expiry(task: &Value) -> Self {
+        if task["manifest"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        {
+            Self::LeaseExpiredWithArtifacts
+        } else {
+            Self::LeaseExpired
         }
     }
 
@@ -72,6 +84,9 @@ impl StopReason {
                 "LEASE_EXPIRED",
                 "领取后未能及时续期或交卷，已释放名额。已提交的文件仍可取回。",
             ),
+            Self::LeaseExpiredWithArtifacts => {
+                ("LEASE_EXPIRED_WITH_ARTIFACTS", "租约到期（已有成品可取回）")
+            }
         }
     }
 }

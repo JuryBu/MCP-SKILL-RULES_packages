@@ -152,7 +152,12 @@ impl<'reports> Batch<'reports> {
         self.capacity() > 0 && !self.reported_open_slots.contains(slot_id)
     }
 
-    pub(super) fn record_slot(&mut self, slot: &Slot, candidate: Option<Candidate>) {
+    pub(super) fn record_slot(
+        &mut self,
+        slot: &Slot,
+        candidate: Option<Candidate>,
+        inspecting: bool,
+    ) {
         let mut busy = false;
         for hold in &slot.holds {
             let reported = self
@@ -162,7 +167,13 @@ impl<'reports> Batch<'reports> {
             self.opening += u64::from(hold.open_requested && !hold.page_open);
             busy |= hold.page_open || hold.open_requested || reported;
         }
-        if !busy && let Some(candidate) = candidate {
+        if inspecting && !busy {
+            self.unreported_open += 1;
+        }
+        if !busy
+            && !inspecting
+            && let Some(candidate) = candidate
+        {
             self.candidates.push(candidate);
         }
     }

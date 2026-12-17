@@ -135,6 +135,77 @@ async fn panel_snapshot(panel: &Router, cookie: &str, proof: &str, path: &str) -
     json_reply(panel.clone().oneshot(call).await?).await
 }
 
+#[tokio::test]
+async fn panel_distinguishes_expired_deliverables_from_drafts_and_unclaimed_tasks() -> Result<()> {
+    let (_directory, app) = crate::test_app()?;
+    let stamp = now();
+    let cases = [
+        (
+            "fixture-new",
+            "LEASE_EXPIRED_WITH_ARTIFACTS",
+            1,
+            "租约到期（已有成品可取回）",
+        ),
+        (
+            "fixture-old",
+            "LEASE_EXPIRED",
+            1,
+            "租约到期（已有成品可取回）",
+        ),
+        ("fixture-draft-only", "LEASE_EXPIRED", 0, "领取后超时"),
+        ("fixture-unclaimed", "DOT_UNCLAIMED", 0, "等待领取超时"),
+    ];
+    app.write(|tx| {
+        for (id, code, count, _) in cases {
+            let manifest = vec![json!({"rel_path": "fixture-private-deliverable.txt"}); count];
+            tx.put(
+                &format!("task:{id}"),
+                &json!({
+                    "internal_phase": "expired", "manifest": manifest,
+                    "error": {"code": code, "message": "fixture-private-error"},
+                    "partial_artifacts": [{"rel_path": "fixture-private-draft.txt"}],
+                }),
+            )?;
+            tx.put(
+                &format!("usage:{id}"),
+                &json!({"status":"expired","provider":"dot","completed_at":stamp,"artifact_count":count}),
+            )?;
+        }
+        Ok(())
+    })?;
+    let key = token();
+    let proof = crate::uid("");
+    let panel = router(app, 18912, &key);
+    let code = issue(&signing_key(&key), stamp / 1000)?;
+    let unlock = panel
+        .clone()
+        .oneshot(request("/ui/unlock", "", HOST, ORIGIN, &proof, code)?)
+        .await?;
+    assert_eq!(unlock.status(), StatusCode::NO_CONTENT);
+    let cookie = unlock.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .context("cookie")?;
+    let snapshot = panel_snapshot(&panel, cookie, &proof, DATA).await?;
+    let rows = snapshot["history"]["rows"]
+        .as_array()
+        .context("panel history rows")?;
+    assert_eq!(rows.len(), cases.len());
+    for (id, _, count, reason) in cases {
+        let alias = crate::sha(id);
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == &alias[..10])
+            .context("panel record")?;
+        assert_eq!(row["status"], "expired");
+        assert_eq!(row["reason"], reason);
+        assert_eq!(row["artifacts"], count as u64);
+    }
+    assert!(!snapshot.to_string().contains("fixture-private"));
+    Ok(())
+}
+
 fn measured_size(frames: &[&Value]) -> Result<u64> {
     frames.iter().try_fold(0, |total, frame| {
         Ok(total + serde_json::to_vec(frame)?.len() as u64)

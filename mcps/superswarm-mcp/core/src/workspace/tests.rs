@@ -5,6 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::fs;
 
+mod grants;
 mod v21;
 
 fn task(id: &str) -> Value {

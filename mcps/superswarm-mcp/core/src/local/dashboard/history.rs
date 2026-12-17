@@ -249,6 +249,7 @@ fn reason(status: &str, task: &Value) -> &'static str {
             Some(StopReason::Refused) => return "执行方拒绝任务",
             Some(StopReason::Blocked) => return "执行方遇到阻塞",
             Some(StopReason::LeaseExpired) => return "领取后超时",
+            Some(reason @ StopReason::LeaseExpiredWithArtifacts) => return reason.description().1,
             None => {}
         }
         if status == "failed" {

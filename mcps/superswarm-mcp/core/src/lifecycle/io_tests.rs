@@ -2,11 +2,13 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{cell::Cell, fs};
 
+mod reissue;
+
 const TASK_ID: &str = "io_test";
 const TASK_KEY: &str = "task:io_test";
 
 fn seed(app: &App, provider: &str, at: u64, workspace: Value) -> Result<Value> {
-    let account = json!({"principal_id":"slot","queue":"queue","enabled":true});
+    let account = json!({"principal_id":"slot","queue":"queue","enabled":true,"provider":provider});
     let gemini = provider == "gemini_web";
     app.write(|tx| {
         tx.put("acct:slot", &account)?;
@@ -100,8 +102,8 @@ fn rev94_upload_and_completion_survive_the_old_deadline() -> Result<()> {
     let live = state(&app)?;
     assert_eq!(live["revision"], 93);
     assert_eq!(phase(&live), "claimed_by_model");
-    assert_eq!(live["lease_expires_at"], old_deadline + 60_000);
-    assert_eq!(live["ws_io"]["left_ms"], 540_000);
+    assert_eq!(live["lease_expires_at"], old_deadline + 240_000);
+    assert_eq!(live["ws_io"]["left_ms"], 1_560_000);
     assert_eq!(last_activity_at(&live), Some(old_deadline - 60_000));
     assert!(live["last_heartbeat_at"].is_null());
     assert!(live["acknowledged_steer_seq"].is_null());
@@ -232,7 +234,7 @@ fn fixed_admission_deadline_fences_replay_empty_and_late_new_bytes() -> Result<(
 }
 
 #[test]
-fn implicit_credit_is_not_recharged_by_reopen_or_progress() -> Result<()> {
+fn only_explicit_progress_and_heartbeat_restore_upload_credit() -> Result<()> {
     let (directory, app) = crate::test_app()?;
     let start = now();
     let account = seed(&app, "dot", start, Value::Null)?;
@@ -254,6 +256,7 @@ fn implicit_credit_is_not_recharged_by_reopen_or_progress() -> Result<()> {
     let config = (*app.config).clone();
     drop(app);
     let app = App::open(directory.path(), config)?;
+    assert_eq!(state(&app)?["ws_io"]["left_ms"], 0);
     let progress_at = start + 31_000;
     send(
         &app,
@@ -265,8 +268,8 @@ fn implicit_credit_is_not_recharged_by_reopen_or_progress() -> Result<()> {
     )?;
     let deadline = progress_at + 240_000;
     let renewed = state(&app)?;
-    assert_eq!(renewed["ws_io"]["window_ms"], 120_000);
-    assert_eq!(renewed["ws_io"]["left_ms"], 0);
+    assert_eq!(renewed["ws_io"]["window_ms"], 240_000);
+    assert_eq!(renewed["ws_io"]["left_ms"], 240_000);
     assert_eq!(renewed["lease_expires_at"], deadline);
     send(
         &app,
@@ -277,11 +280,27 @@ fn implicit_credit_is_not_recharged_by_reopen_or_progress() -> Result<()> {
         || deadline - 1,
     )?;
     let writing = state(&app)?;
-    assert_eq!(writing["lease_expires_at"], deadline);
+    assert_eq!(writing["lease_expires_at"], deadline + 239_999);
+    assert_eq!(writing["ws_io"]["left_ms"], 1);
     assert_eq!(writing["last_heartbeat_at"], progress_at);
     assert_eq!(writing["progress"], renewed["progress"]);
     maintain_with_clock(&app, || deadline)?;
-    assert_eq!(phase(&state(&app)?), "expired");
+    assert_eq!(phase(&state(&app)?), "claimed_by_model");
+    send(
+        &app,
+        &account,
+        "heartbeat_task",
+        &lease,
+        json!({"lease_seconds":7200}),
+        || deadline + 10,
+    )?;
+    let live = state(&app)?;
+    assert_eq!(live["ws_io"]["window_ms"], 300_000);
+    assert_eq!(live["ws_io"]["left_ms"], 1_800_000);
+    assert_eq!(live["ws_io"]["last_at"], deadline - 1);
+    assert_eq!(live["lease_expires_at"], deadline + 10 + 7_200_000);
+    maintain_with_clock(&app, || deadline + 10 + 7_200_000)?;
+    assert_eq!(state(&app)?["error"]["code"], "LEASE_EXPIRED");
     Ok(())
 }
 
@@ -600,7 +619,7 @@ fn dot_reclaim_rejects_staged_parts_even_if_the_legacy_row_has_no_generation() -
 }
 
 #[test]
-fn legacy_budget_uses_old_deadline_but_bad_or_wrong_generation_state_is_never_recharged()
+fn explicit_heartbeat_upgrades_legacy_budget_but_uploads_cannot_recharge_invalid_state()
 -> Result<()> {
     let (_directory, app) = crate::test_app()?;
     let start = now();
@@ -620,8 +639,8 @@ fn legacy_budget_uses_old_deadline_but_bad_or_wrong_generation_state_is_never_re
         || start + 1,
     )?;
     let recorded = state(&app)?;
-    assert_eq!(recorded["ws_io"]["left_ms"], 30_000);
-    assert_eq!(recorded["ws_io"]["window_ms"], 120_000);
+    assert_eq!(recorded["ws_io"]["left_ms"], 240_000);
+    assert_eq!(recorded["ws_io"]["window_ms"], 240_000);
     for (index, bad) in [
         Value::Null,
         json!({"gen":2,"last_at":start+300_000,"window_ms":120_000,"left_ms":600_000}),

@@ -17,4 +17,10 @@ fn old_tasks_and_explicit_lease_lengths_keep_their_priorities() {
         lease_deadline(50, &task, &json!({"lease_seconds":60})),
         60_050
     );
+    task["lease_ttl_sec"] = json!(7200);
+    assert_eq!(lease_deadline(50, &task, &json!({})), 7_200_050);
+    assert_eq!(
+        lease_deadline(50, &task, &json!({"lease_seconds":7201})),
+        7_200_050
+    );
 }

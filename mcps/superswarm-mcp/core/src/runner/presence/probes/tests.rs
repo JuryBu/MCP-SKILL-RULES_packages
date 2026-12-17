@@ -197,8 +197,23 @@ fn probe_payload_is_small_and_same_slot_holds_take_turns() -> Result<()> {
     );
     assert!(fixture.saved_task("same_slot")?["approval_probe_pending"].is_null());
     let next = fixture.beat(2, NOW + 5000, json!({}))?;
-    assert_eq!(next["approval_probes"][0]["task_id"], "same_slot");
-    assert_eq!(next["approval_probes"][1]["task_id"], "remaining_slot");
+    assert_eq!(next["approval_probes"].as_array().unwrap().len(), 1);
+    assert_eq!(next["approval_probes"][0]["task_id"], "remaining_slot");
+    let unlocked = fixture.beat(3, NOW + 30_000, json!({}))?;
+    assert_eq!(unlocked["approval_probes"][0]["task_id"], "same_slot");
+    Ok(())
+}
+
+#[test]
+fn unreported_probe_keeps_the_last_page_until_its_reservation_ends() -> Result<()> {
+    let fixture = Fixture::new(1)?;
+    fixture.task(SLOTS[0], "first", json!({"claimed_at":NOW-150_000}))?;
+    fixture.task(SLOTS[1], "another_slot", json!({}))?;
+    let first = fixture.beat(1, NOW, json!({}))?;
+    assert_eq!(first["approval_probes"][0]["task_id"], "first");
+    assert!(fixture.beat(2, NOW + 5_000, json!({}))?["approval_probes"].is_null());
+    let next = fixture.beat(3, NOW + 30_000, json!({}))?;
+    assert_eq!(next["approval_probes"][0]["task_id"], "another_slot");
     Ok(())
 }
 
