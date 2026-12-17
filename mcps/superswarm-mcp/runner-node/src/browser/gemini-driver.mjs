@@ -657,11 +657,19 @@ const NON_SANDBOX_EXCLUSION_PATTERNS = [
 ];
 
 /**
- * V2.1.2 四重严格正向白名单分类器：判定单张页面确认卡片是否属于活跃的 Gemini 云端沙箱「运行命令」确认卡。
+ * Gemini 确认卡顶层容器统一选择器：
+ * - 旧版 Angular：remy-confirmation-card-v2
+ * - Gemini 2026 StyleX Island：[data-test-id="confirmation-action-card"]（排除嵌套在旧容器内的情况防重复计数）
+ */
+const CONFIRMATION_CARD_SELECTOR =
+  'remy-confirmation-card-v2, [data-test-id="confirmation-action-card"]:not(remy-confirmation-card-v2 *)';
+
+/**
+ * V2.1.2 / V2.2 四重严格正向白名单分类器：判定单张页面确认卡片是否属于活跃的 Gemini 云端沙箱「运行命令」确认卡。
  * 严守安全红线：
  * 0. 必须可见、非侧边栏且存在未禁用按钮（自动过滤同页历史已处理禁用卡）；
  * 1. 负向排斥 MCP / OAuth / Google 账号 / 邮箱 / Drive / Calendar / 付款 / 始终允许等一切非沙箱确认；
- * 2. 卡片容器必须为 remy-confirmation-card-v2 且标题精确等于「运行命令」/「Run command」；
+ * 2. 卡片容器必须为正规 Gemini 确认卡（旧版 remy-confirmation-card-v2 或新版 Island confirmation-action-card）且标题精确等于「运行命令」/「Run command」；
  * 3. 告警正文含 potentially unsafe 提示且详情含沙箱工作目录特征（Cwd: /home/spark 或 /working_dir）；
  * 4. 按钮行必须同时存在未禁用的严格「允许」/「Allow」主按钮与「不允许」/「Deny」拒绝按钮（严禁含「始终允许」）。
  */
@@ -707,8 +715,9 @@ export function classifySandboxApprovalCard(card = {}) {
     };
   }
 
-  // 四重正向白名单校验
-  const isRemyCard = card.isRemyConfirmationCard === true;
+  // 四重正向白名单校验（双兼容旧版 remy-confirmation-card-v2 与新版 StyleX Island confirmation-action-card；普通 dialog 兜底两项均为 false）
+  const isKnownConfirmationCard =
+    card.isRemyConfirmationCard === true || card.isIslandConfirmationCard === true;
   const titleMatched = SANDBOX_APPROVAL_TITLE_PATTERN.test(titleText);
   const unsafeNoticeMatched = SANDBOX_UNSAFE_NOTICE_PATTERN.test(bodyRowText) || SANDBOX_UNSAFE_NOTICE_PATTERN.test(fullText);
   const sandboxCwdMatched = SANDBOX_CWD_PATTERN.test(detailsText) || SANDBOX_CWD_PATTERN.test(fullText);
@@ -717,7 +726,7 @@ export function classifySandboxApprovalCard(card = {}) {
   const preferredAllowBtn = allowButtons.find((b) => b.isPrimary) || (allowButtons.length === 1 ? allowButtons[0] : null);
 
   if (
-    isRemyCard &&
+    isKnownConfirmationCard &&
     titleMatched &&
     unsafeNoticeMatched &&
     sandboxCwdMatched &&
@@ -899,7 +908,7 @@ class PlaywrightPageAdapter {
       .evaluate(() => {
         const bodyText = document.body ? document.body.innerText || '' : '';
         const responseNodes = document.querySelectorAll(
-          'model-response, message-content, [data-response-id], [data-message-author-role="model"]',
+          'model-response, section[data-test-id="model-response"], [data-test-id="model-response"], message-content, [data-response-id], [data-message-author-role="model"]',
         );
         let hasResponse = false;
         for (const node of responseNodes) {
@@ -1021,7 +1030,7 @@ class PlaywrightPageAdapter {
         }
 
         const hasConversationDom = Boolean(
-          document.querySelector('user-query, model-response, message-content, [data-response-id]'),
+          document.querySelector('user-query, [data-test-id="user-query"], model-response, section[data-test-id="model-response"], [data-test-id="model-response"], message-content, [data-response-id]'),
         );
         return { controls, hasConversationDom };
       })
@@ -1370,6 +1379,14 @@ class PlaywrightPageAdapter {
       .catch(() => null);
   }
 
+  async readActiveRuntime(page) {
+    const [observedMode, observedModel] = await Promise.all([
+      this._readActiveMode(page).catch(() => null),
+      this._readActiveModel(page).catch(() => null),
+    ]);
+    return { observedMode, observedModel };
+  }
+
   async uploadFiles(page, filePaths) {
     for (const fp of filePaths) {
       if (!fs.existsSync(fp)) {
@@ -1518,7 +1535,7 @@ class PlaywrightPageAdapter {
     return null;
   }
 
-  async clickSend(page) {
+  async clickSend(page, { waitForUrlChange = true, skipOnboardingWait = false } = {}) {
     const previousUrl = page.url();
     // 点发送前主动清理可能异步浮出的推广广告弹窗或透明遮罩，防止刚过 begin_send 即被拦截
     await this._dismissBlockingOverlayBackdrop(page).catch(() => {});
@@ -1535,13 +1552,15 @@ class PlaywrightPageAdapter {
     }
 
     const beforeUserQueryCount = await page
-      .evaluate(() => document.querySelectorAll('user-query').length)
+      .evaluate(() => document.querySelectorAll('user-query, [data-test-id="user-query"]').length)
       .catch(() => 0);
 
     let sendClicked = false;
+    let clickedAtNodeMs = globalThis.performance.now();
     let lastClickErr = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
+        clickedAtNodeMs = globalThis.performance.now();
         await sendBtn.click({ timeout: 5000 });
         sendClicked = true;
         break;
@@ -1555,7 +1574,7 @@ class PlaywrightPageAdapter {
         // 严守零双投红线：仅实核尚未发出（user-query 未增、输入框仍非空且页面未跳转）才清遮罩重试
         const probe = await page
           .evaluate(() => {
-            const userQueries = document.querySelectorAll('user-query').length;
+            const userQueries = document.querySelectorAll('user-query, [data-test-id="user-query"]').length;
             const editor = document.querySelector(
               'rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea[aria-label], div[contenteditable="true"]',
             );
@@ -1588,9 +1607,13 @@ class PlaywrightPageAdapter {
       throw lastClickErr || new Error('点击发送按钮失败');
     }
 
+    if (!waitForUrlChange && skipOnboardingWait) {
+      return { chatUrl: page.url(), clickedAtNodeMs };
+    }
+
     // 兼容新号首次使用「任务」模式弹出的一次性条款引导卡「将任务交给 Gemini -> 继续」
     await page.waitForTimeout(600);
-    if (page.url() === previousUrl) {
+    if (!skipOnboardingWait && page.url() === previousUrl) {
       await this.dismissTaskOnboardingAndApproveTools(page, {
         clickedKeys: new Set(),
         allowOnboarding: true,
@@ -1598,9 +1621,9 @@ class PlaywrightPageAdapter {
       }).catch(() => {});
     }
 
-    // 若发送前已是具体会话 URL（follow_up / steer 续聊），URL 不会变更，无需干等 8s
-    if (isSpecificChatUrl(previousUrl)) {
-      return { chatUrl: page.url() };
+    // 若发送前已是具体会话 URL（follow_up / steer 续聊）或调用方无需等待 URL 切换，直接返回
+    if (!waitForUrlChange || isSpecificChatUrl(previousUrl)) {
+      return { chatUrl: page.url(), clickedAtNodeMs };
     }
 
     // 等待新对话 URL 落地或短暂稳定期（Gemini 服务端建线程有时需 5～8s，未变化时后续由观察器异步回写）
@@ -1608,11 +1631,11 @@ class PlaywrightPageAdapter {
     while (Date.now() < deadline) {
       const currentUrl = page.url();
       if (currentUrl && currentUrl !== previousUrl) {
-        return { chatUrl: currentUrl };
+        return { chatUrl: currentUrl, clickedAtNodeMs };
       }
       await page.waitForTimeout(200);
     }
-    return { chatUrl: page.url() };
+    return { chatUrl: page.url(), clickedAtNodeMs };
   }
 
   /**
@@ -1723,8 +1746,8 @@ class PlaywrightPageAdapter {
 
     if (allowToolCards) {
       const cards = await page
-        .evaluate(() => {
-          const nodes = Array.from(document.querySelectorAll('remy-confirmation-card-v2'));
+        .evaluate((cardSel) => {
+          const nodes = Array.from(document.querySelectorAll(cardSel));
           return nodes.map((c, idx) => ({
             idx,
             cardText: (c.innerText || '').trim().slice(0, 400),
@@ -1733,7 +1756,7 @@ class PlaywrightPageAdapter {
               .map((b) => (b.innerText || '').trim())
               .filter(Boolean),
           }));
-        })
+        }, CONFIRMATION_CARD_SELECTOR)
         .catch(() => []);
 
       for (const card of cards) {
@@ -1744,7 +1767,7 @@ class PlaywrightPageAdapter {
         const nowMs = Date.now();
         if (!canAttemptKey(key, nowMs)) continue;
 
-        const targetCard = page.locator('remy-confirmation-card-v2').nth(card.idx);
+        const targetCard = page.locator(CONFIRMATION_CARD_SELECTOR).nth(card.idx);
         const btn = targetCard
           .locator('button')
           .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(decision.buttonText)}\\s*$`, 'i') })
@@ -1828,7 +1851,8 @@ class PlaywrightPageAdapter {
   }
 
   /**
-   * 采集页面上所有可见、非侧边栏的确认卡片结构（以 remy-confirmation-card-v2 为主真源，
+   * 采集页面上所有可见、非侧边栏的确认卡片结构（双兼容旧版 remy-confirmation-card-v2 与
+   * Gemini 2026 StyleX Island section[data-test-id="confirmation-action-card"]，
    * 同时兜底扫描其它可见确认弹窗以识别非沙箱审批报 waiting_approval）。
    * 仅作纯只读 DOM 提取，绝不点击任何按钮。
    */
@@ -1837,11 +1861,16 @@ class PlaywrightPageAdapter {
     if (waitMs > 0) {
       await page
         .waitForFunction(
-          () => {
-            const hasCard = Boolean(document.querySelector('remy-confirmation-card-v2'));
-            const hasTurn = Boolean(document.querySelector('user-query, model-response, message-content'));
+          (cardSel) => {
+            const hasCard = Boolean(document.querySelector(cardSel));
+            const hasTurn = Boolean(
+              document.querySelector(
+                'user-query, [data-test-id="user-query"], model-response, section[data-test-id="model-response"], [data-test-id="model-response"], message-content',
+              ),
+            );
             return hasCard || hasTurn;
           },
+          CONFIRMATION_CARD_SELECTOR,
           { timeout: waitMs },
         )
         .catch(() => {});
@@ -1849,7 +1878,7 @@ class PlaywrightPageAdapter {
     }
 
     return page
-      .evaluate(() => {
+      .evaluate((cardSel) => {
         const isVis = (el) => {
           if (!el) return false;
           const st = window.getComputedStyle(el);
@@ -1868,13 +1897,30 @@ class PlaywrightPageAdapter {
         const inSidenavEl = (el) => Boolean(el?.closest?.('bard-sidenav, side-navigation-content, [data-test-id*="sidenav"], nav, aside'));
 
         const results = [];
-        const remyNodes = Array.from(document.querySelectorAll('remy-confirmation-card-v2'));
-        for (let idx = 0; idx < remyNodes.length; idx += 1) {
-          const card = remyNodes[idx];
-          const titleEl = card.querySelector('[data-test-id="gem-banner-title-slot"] h3, [data-test-id="gem-banner-title-slot"]');
-          const bodyRowEl = card.querySelector('.v2-body-content .body-row, .body-row');
-          const detailsEl = card.querySelector('.collapsed-details');
-          const btnNodes = Array.from(card.querySelectorAll('.button-row button, .button-group button, button'));
+        const cardNodes = Array.from(document.querySelectorAll(cardSel));
+        for (let idx = 0; idx < cardNodes.length; idx += 1) {
+          const card = cardNodes[idx];
+          const isLegacyRemy = card.tagName.toLowerCase() === 'remy-confirmation-card-v2';
+          const isIslandCard = !isLegacyRemy && card.getAttribute('data-test-id') === 'confirmation-action-card';
+          const titleEl = isIslandCard
+            ? card.querySelector('h3, h2, [role="heading"], [data-test-id="gem-banner-title-slot"] h3, [data-test-id="gem-banner-title-slot"]')
+            : card.querySelector('[data-test-id="gem-banner-title-slot"] h3, [data-test-id="gem-banner-title-slot"], h3, h2');
+          const bodyRowEl = isIslandCard
+            ? card.querySelector('[data-test-id="confirmation-body"], .v2-body-content .body-row, .body-row')
+            : card.querySelector('.v2-body-content .body-row, .body-row, [data-test-id="confirmation-body"]');
+          const collapsedDetailsEl = isIslandCard
+            ? card.querySelector('[data-test-id="confirmation-collapsed-details"], .collapsed-details')
+            : card.querySelector('.collapsed-details, [data-test-id="confirmation-collapsed-details"]');
+          let detailsText = (collapsedDetailsEl?.innerText || '').trim();
+          if (!detailsText) {
+            const detailItems = Array.from(card.querySelectorAll('[data-test-id="confirmation-detail-item"]'))
+              .map((el) => (el.innerText || '').trim())
+              .filter(Boolean);
+            detailsText = detailItems.join('\n');
+          }
+          const btnNodes = Array.from(
+            card.querySelectorAll('[data-test-id="confirmation-buttons-row"] button, .button-row button, .button-group button, button'),
+          );
           const seenBtns = new Set();
           const buttons = [];
           for (const b of btnNodes) {
@@ -1882,34 +1928,37 @@ class PlaywrightPageAdapter {
             seenBtns.add(b);
             const text = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
             if (!text) continue;
+            const dtid = String(b.getAttribute('data-test-id') || '');
             buttons.push({
               text,
               visible: isVis(b),
               disabled: isBtnDisabled(b),
-              isPrimary: Boolean(b.closest('gem-button.primary-button')),
-              isSecondary: Boolean(b.closest('gem-button.secondary-button')),
+              isPrimary: Boolean(dtid.startsWith('confirmation-primary-button') || b.closest('gem-button.primary-button')),
+              isSecondary: Boolean(dtid.startsWith('confirmation-secondary-button') || b.closest('gem-button.secondary-button')),
             });
           }
           results.push({
             cardIndex: idx,
-            isRemyConfirmationCard: true,
+            cardVariant: isLegacyRemy ? 'remy_v2' : 'island_action_card',
+            isRemyConfirmationCard: isLegacyRemy,
+            isIslandConfirmationCard: isIslandCard,
             visible: isVis(card),
             inSidenav: inSidenavEl(card),
             titleText: (titleEl?.innerText || '').replace(/\s+/g, ' ').trim(),
             bodyRowText: (bodyRowEl?.innerText || '').replace(/\s+/g, ' ').trim(),
-            detailsText: (detailsEl?.innerText || '').slice(0, 1200),
+            detailsText: detailsText.slice(0, 1200),
             fullText: (card.innerText || '').slice(0, 2000),
             buttons,
           });
         }
 
-        // 兜底检查非 remy-confirmation-card-v2 的可见确认弹窗（如账号/OAuth/MCP 弹窗），
+        // 兜底检查非正规确认卡容器的可见确认弹窗（如账号/OAuth/MCP 弹窗），
         // 仅在同时含未禁用「允许/始终允许」与「不允许/拒绝/取消」双按钮时记为 other_confirmation，严禁误报常规页面按钮。
         const otherContainers = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, action-card'));
         const allowRe = /^(允许|始终允许|Allow|Always allow)$/i;
         const denyRe = /^(不允许|拒绝|取消|Deny|Don't allow|Decline|Cancel)$/i;
         for (const box of otherContainers) {
-          if (box.closest('remy-confirmation-card-v2') || box.querySelector('remy-confirmation-card-v2')) continue;
+          if (box.closest(cardSel) || box.querySelector(cardSel)) continue;
           if (!isVis(box) || inSidenavEl(box)) continue;
           const btns = Array.from(box.querySelectorAll('button'))
             .filter((b) => isVis(b) && !isBtnDisabled(b))
@@ -1924,7 +1973,9 @@ class PlaywrightPageAdapter {
           if (btns.some((b) => allowRe.test(b.text)) && btns.some((b) => denyRe.test(b.text))) {
             results.push({
               cardIndex: -1,
+              cardVariant: 'generic_dialog',
               isRemyConfirmationCard: false,
+              isIslandConfirmationCard: false,
               visible: true,
               inSidenav: false,
               titleText: (box.querySelector('h1, h2, h3, [role="heading"]')?.innerText || '').replace(/\s+/g, ' ').trim(),
@@ -1936,13 +1987,13 @@ class PlaywrightPageAdapter {
           }
         }
         return results;
-      })
+      }, CONFIRMATION_CARD_SELECTOR)
       .catch(() => []);
   }
 
   /**
-   * 仅针对通过四重正向白名单的活跃 remy-confirmation-card-v2 卡片，点击同一卡片按钮行内的未禁用「允许/Allow」主按钮，
-   * 并在 verifyWaitMs（默认 1.8s，符合 1.5~2.5s 要求）内轮询复核按钮变为 disabled 或卡片消失后才返回 approved=true。
+   * 仅针对通过四重正向白名单的活跃沙箱确认卡（双兼容旧版 remy-confirmation-card-v2 与新版 StyleX Island confirmation-action-card），
+   * 点击同一卡片按钮行内的未禁用「允许/Allow」主按钮，并在 verifyWaitMs（默认 1.8s，符合 1.5~2.5s 要求）内轮询复核按钮变为 disabled 或卡片消失后才返回 approved=true。
    */
   async clickSandboxApprovalButton(page, {
     cardIndex,
@@ -1959,7 +2010,9 @@ class PlaywrightPageAdapter {
 
     // 点击前再次 TOCTOU 二次核对：确保第 cardIndex 张卡仍存在且依然通过四重白名单
     const preCards = await this.inspectApprovalCards(page, { settleWaitMs: 0 });
-    const targetSnapshot = preCards.find((c) => c.isRemyConfirmationCard && c.cardIndex === cardIndex);
+    const targetSnapshot = preCards.find(
+      (c) => (c.isRemyConfirmationCard || c.isIslandConfirmationCard) && c.cardIndex === cardIndex,
+    );
     const recheck = targetSnapshot ? classifySandboxApprovalCard(targetSnapshot) : null;
     if (!recheck || !recheck.canAutoApprove || recheck.approvalKind !== APPROVAL_KINDS.SANDBOX_RUN_COMMAND) {
       return { approved: false, reason: 'card_changed_before_click' };
@@ -1967,14 +2020,23 @@ class PlaywrightPageAdapter {
 
     await this._dismissBlockingOverlayBackdrop(page).catch(() => {});
 
-    const cardLocator = page.locator('remy-confirmation-card-v2').nth(cardIndex);
+    const cardLocator = page.locator(CONFIRMATION_CARD_SELECTOR).nth(cardIndex);
+    const exactBtnRe = new RegExp(`^\\s*${escapeRegExp(expectedBtnText)}\\s*$`, 'i');
     const primaryBtn = cardLocator
-      .locator('.button-row gem-button.primary-button button, .button-group gem-button.primary-button button, gem-button.primary-button button')
-      .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(expectedBtnText)}\\s*$`, 'i') })
+      .locator(
+        [
+          '[data-test-id="confirmation-buttons-row"] button[data-test-id^="confirmation-primary-button"]',
+          'button[data-test-id^="confirmation-primary-button"]',
+          '.button-row gem-button.primary-button button',
+          '.button-group gem-button.primary-button button',
+          'gem-button.primary-button button',
+        ].join(', '),
+      )
+      .filter({ hasText: exactBtnRe })
       .first();
     const fallbackBtn = cardLocator
-      .locator('.button-row button, .button-group button')
-      .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(expectedBtnText)}\\s*$`, 'i') })
+      .locator('[data-test-id="confirmation-buttons-row"] button, .button-row button, .button-group button')
+      .filter({ hasText: exactBtnRe })
       .first();
 
     let btnLocator = primaryBtn;
@@ -1996,8 +2058,8 @@ class PlaywrightPageAdapter {
     const deadline = Date.now() + waitBudget;
     while (true) {
       const state = await page
-        .evaluate(({ idx, expected }) => {
-          const cards = document.querySelectorAll('remy-confirmation-card-v2');
+        .evaluate(({ idx, expected, cardSel }) => {
+          const cards = document.querySelectorAll(cardSel);
           const card = cards[idx];
           if (!card) return { settled: true, verifiedBy: 'card_removed' };
           const st = window.getComputedStyle(card);
@@ -2005,7 +2067,9 @@ class PlaywrightPageAdapter {
           if (!st || st.display === 'none' || st.visibility === 'hidden' || rect.width === 0 || rect.height === 0) {
             return { settled: true, verifiedBy: 'card_hidden' };
           }
-          const btns = Array.from(card.querySelectorAll('.button-row button, .button-group button, button'));
+          const btns = Array.from(
+            card.querySelectorAll('[data-test-id="confirmation-buttons-row"] button, .button-row button, .button-group button, button'),
+          );
           const matched = btns.filter((b) => {
             const t = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
             return t.toLowerCase() === expected.toLowerCase();
@@ -2028,7 +2092,7 @@ class PlaywrightPageAdapter {
             return { settled: true, verifiedBy: 'button_disabled' };
           }
           return { settled: false, verifiedBy: null };
-        }, { idx: cardIndex, expected: expectedBtnText })
+        }, { idx: cardIndex, expected: expectedBtnText, cardSel: CONFIRMATION_CARD_SELECTOR })
         .catch(() => ({ settled: false, verifiedBy: null }));
 
       if (state.settled) {

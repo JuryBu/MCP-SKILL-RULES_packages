@@ -52,6 +52,7 @@ export class LocalBridgeServer {
     onResumeSlot,
     onTriggerDrain,
     onProbeUsage,
+    onProbeSpeed,
     allowCustomPorts = false,
     eventLogger = null,
   } = {}) {
@@ -83,6 +84,7 @@ export class LocalBridgeServer {
     this.onResumeSlot = onResumeSlot;
     this.onTriggerDrain = onTriggerDrain;
     this.onProbeUsage = onProbeUsage;
+    this.onProbeSpeed = onProbeSpeed;
     this.eventLogger = eventLogger;
 
     this.server = null;
@@ -225,6 +227,42 @@ export class LocalBridgeServer {
         const payload = result && typeof result === 'object' && !Array.isArray(result)
           ? { ok: true, ...result }
           : { ok: true };
+        writeJsonResponse(res, 200, payload);
+        return;
+      }
+
+      const probeSpeedMatch = method === 'POST' ? pathname.match(/^\/slots\/([^/]+)\/probe-speed$/) : null;
+      if (probeSpeedMatch) {
+        await drainRequestBody(req);
+        let slotId;
+        try {
+          slotId = decodeURIComponent(probeSpeedMatch[1]);
+        } catch {
+          writeJsonResponse(res, 400, { ok: false, error: 'invalid_slot_id' });
+          return;
+        }
+        if (typeof this.onProbeSpeed !== 'function') {
+          writeJsonResponse(res, 501, { ok: false, error: 'not_implemented' });
+          return;
+        }
+        const opts = {
+          model: searchParams.get('model') || undefined,
+          mode: searchParams.get('mode') || undefined,
+          promptProfile: searchParams.get('promptProfile') || undefined,
+          targetTokens: searchParams.get('targetTokens') ? Number(searchParams.get('targetTokens')) : undefined,
+          maxDurationSec: searchParams.get('maxDurationSec') ? Number(searchParams.get('maxDurationSec')) : undefined,
+          allowLaunch: searchParams.get('allowLaunch') !== 'false',
+          reportToGateway: searchParams.get('reportToGateway') === 'true',
+        };
+        const result = await this.onProbeSpeed(slotId, opts);
+        this._emitEvent('local_bridge_probe_speed', {
+          slot_id: slotId,
+          model: opts.model || '4_carbon',
+          allow_launch: opts.allowLaunch,
+        });
+        const payload = result && typeof result === 'object' && !Array.isArray(result)
+          ? { ok: true, ...result }
+          : { ok: true, slot_id: slotId };
         writeJsonResponse(res, 200, payload);
         return;
       }

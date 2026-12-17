@@ -577,6 +577,15 @@ export class ChromePool {
     if (!slot.ownedProcess || !slot.handle) {
       return false;
     }
+    // 硬保护：正在执行业务任务、人工登录、持有只读/探针引用或启动中时绝不强杀整棵 Chrome 树
+    if (
+      slot.activeTaskId ||
+      slot.manualLoginActive ||
+      slot.readonlyRefCount > 0 ||
+      this._launching.has(slot.slotId)
+    ) {
+      return false;
+    }
     const handle = slot.handle;
     slot.handle = null;
     slot.ownedProcess = false;
@@ -592,14 +601,21 @@ export class ChromePool {
   }
 
   /**
-   * 回收闲置超时且非保活的托管 Chrome 进程，绝不误杀正在启动、人工补登或只读复查的窗口。
-   * 支持可选 beforeReapSlot(slotId) 回调：在即将关闭活着的 Chrome 前顺风车采一次用量，采完即回收不延缓退出。
+   * 回收闲置超时且非保活的托管 Chrome 进程，绝不误杀正在启动、人工补登、只读复查或受上层调度锁保护的窗口。
+   * 支持可选 beforeReapSlot(slotId) 与 isSlotProtected(slotId) 回调。
    */
-  async reapIdleBrowsers(nowMs = Date.now(), { beforeReapSlot = null } = {}) {
+  async reapIdleBrowsers(nowMs = Date.now(), { beforeReapSlot = null, isSlotProtected = null } = {}) {
     this._refreshCooldowns(nowMs);
     const idleSec = Number(this.config.idleBrowserCloseSec ?? DEFAULTS.IDLE_BROWSER_CLOSE_SEC);
     const thresholdMs = Math.max(0, idleSec * 1000);
     const closedSlotIds = [];
+    const checkProtected = (sid) => {
+      try {
+        return typeof isSlotProtected === 'function' ? Boolean(isSlotProtected(sid)) : false;
+      } catch {
+        return true;
+      }
+    };
 
     for (const slot of this.slots.values()) {
       if (
@@ -609,7 +625,8 @@ export class ChromePool {
         slot.keepWarm ||
         slot.manualLoginActive ||
         slot.readonlyRefCount > 0 ||
-        this._launching.has(slot.slotId)
+        this._launching.has(slot.slotId) ||
+        checkProtected(slot.slotId)
       ) {
         continue;
       }
@@ -620,8 +637,14 @@ export class ChromePool {
 
       if (typeof beforeReapSlot === 'function') {
         await beforeReapSlot(slot.slotId).catch(() => {});
-        // 若回调期间该槽接了新单或被占，放弃本次回收
-        if (slot.activeTaskId || slot.manualLoginActive || slot.readonlyRefCount > 0) {
+        // 若回调期间该槽接了新单、开始测速或被占，放弃本次回收
+        if (
+          slot.activeTaskId ||
+          slot.manualLoginActive ||
+          slot.readonlyRefCount > 0 ||
+          this._launching.has(slot.slotId) ||
+          checkProtected(slot.slotId)
+        ) {
           continue;
         }
       }

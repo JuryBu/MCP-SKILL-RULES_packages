@@ -14,6 +14,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.mjs';
+import {
+  SAMPLE_OUTCOMES,
+  SAMPLE_SKIP_OR_ERROR_REASONS,
+  SPEED_SAMPLE_DEFAULTS,
+} from './constants.mjs';
 import { GatewayClient } from './http/gateway-client.mjs';
 import { EventLogger } from './storage/event-logger.mjs';
 import { RunnerLedger } from './storage/runner-ledger.mjs';
@@ -21,6 +26,8 @@ import { MemoryGuard, probeWin32GlobalMemoryStatusEx, sampleSystemMemory } from 
 import { JobLauncher } from './system/job-launcher.mjs';
 import { ChromePool } from './browser/chrome-pool.mjs';
 import { GeminiDriver } from './browser/gemini-driver.mjs';
+import { GeminiSpeedSampler } from './sampling/gemini-speed-sampler.mjs';
+import { buildNonCompletedSampleReport } from './sampling/speed-metrics.mjs';
 import { LocalBridgeServer } from './control/local-bridge.mjs';
 import { RunnerEngine } from './engine/runner-engine.mjs';
 
@@ -178,6 +185,93 @@ async function cmdProbeUsage(config, slotId, flags = {}) {
   }
 }
 
+async function cmdProbeSpeed(config, slotId, flags = {}) {
+  const targetSlotId = slotId || config.slots[0]?.slotId;
+  if (!targetSlotId) {
+    throw new Error('请指定槽位标识，例如：node ./src/cli.mjs probe-speed gemini-1 --model 4_carbon');
+  }
+  const allowLaunch = flags['no-launch'] ? false : true;
+  const qs = new URLSearchParams();
+  if (flags['model']) qs.set('model', String(flags['model']));
+  if (flags['mode']) qs.set('mode', String(flags['mode']));
+  if (flags['target-tokens']) qs.set('targetTokens', String(flags['target-tokens']));
+  if (flags['max-duration-sec']) qs.set('maxDurationSec', String(flags['max-duration-sec']));
+  if (flags['prompt-profile']) qs.set('promptProfile', String(flags['prompt-profile']));
+  qs.set('allowLaunch', allowLaunch ? 'true' : 'false');
+  if (flags['report']) qs.set('reportToGateway', 'true');
+
+  const healthUrl = `http://${config.localBridgeHost}:${config.localBridgePort}/health`;
+  let bridgeAlive = false;
+  try {
+    const hc = await fetch(healthUrl, { signal: AbortSignal.timeout(3000) });
+    bridgeAlive = hc.ok;
+  } catch {
+    bridgeAlive = false;
+  }
+
+  if (bridgeAlive) {
+    const url = `http://${config.localBridgeHost}:${config.localBridgePort}/slots/${encodeURIComponent(targetSlotId)}/probe-speed?${qs.toString()}`;
+    const resp = await fetch(url, { method: 'POST' });
+    const text = await resp.text();
+    if (!resp.ok) {
+      console.error(`触发本地桥测速采样失败：HTTP ${resp.status} ${text}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(text);
+    return;
+  }
+
+  if (flags['report']) {
+    console.error('常驻本地桥未运行：离线 CLI 独立测速模式不支持 --report 上报网关，请先启动常驻执行器。');
+    process.exitCode = 1;
+    return;
+  }
+
+  // 离线独立测速同样严守 4608 MiB 内存硬门禁
+  const memGuard = new MemoryGuard({ minAvailRamMb: config.minAvailRamMb });
+  const memEval = memGuard.evaluateAdmission();
+  if (!Number.isFinite(memEval.availRamMb) || memEval.availRamMb < SPEED_SAMPLE_DEFAULTS.MIN_AVAIL_RAM_MB) {
+    const skipReport = buildNonCompletedSampleReport({
+      sessionGen: 0,
+      probeId: `cli_spd_${Date.now()}`,
+      slotId: targetSlotId,
+      requestedModel: flags['model'] || '4_carbon',
+      mode: flags['mode'] || 'chat',
+      promptProfile: flags['prompt-profile'] || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
+      outcome: SAMPLE_OUTCOMES.SKIPPED,
+      skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.RAM_BELOW_THRESHOLD,
+    });
+    console.log(JSON.stringify({ ok: true, via: 'cli_standalone', probed: false, skipped: SAMPLE_SKIP_OR_ERROR_REASONS.RAM_BELOW_THRESHOLD, report: skipReport }, null, 2));
+    return;
+  }
+
+  const eventLogger = new EventLogger({ filePath: config.paths.eventLogPath });
+  const jobLauncher = new JobLauncher({ coreExePath: config.coreExePath, eventLogger });
+  const chromePool = new ChromePool({ config, jobLauncher, eventLogger });
+  const driver = new GeminiDriver({ config, chromePool, eventLogger });
+  const sampler = new GeminiSpeedSampler({ config, chromePool, driver, eventLogger });
+
+  try {
+    const res = await sampler.runSpeedSample({
+      sessionGen: 0,
+      probeId: `cli_spd_${Date.now()}`,
+      slotId: targetSlotId,
+      requestedModel: flags['model'] || '4_carbon',
+      mode: flags['mode'] || 'chat',
+      promptProfile: flags['prompt-profile'] || undefined,
+      targetTokens: flags['target-tokens'] ? Number(flags['target-tokens']) : undefined,
+      maxDurationSec: flags['max-duration-sec'] ? Number(flags['max-duration-sec']) : undefined,
+      allowLaunch,
+      closeAfterIfLaunched: true,
+    });
+    console.log(JSON.stringify({ ok: true, via: 'cli_standalone', ...res }, null, 2));
+  } finally {
+    await chromePool.shutdownAll().catch(() => {});
+    await jobLauncher.killAll().catch(() => {});
+  }
+}
+
 async function cmdLoginSlot(config, slotId) {
   if (!slotId) {
     throw new Error('请指定槽位标识，例如：node ./src/cli.mjs login-slot gemini-1');
@@ -267,6 +361,7 @@ async function cmdRun(config) {
     onResumeSlot: (slotId) => chromePool.resumeSlot(slotId),
     onTriggerDrain: () => engine.triggerDrain('local_bridge_request'),
     onProbeUsage: (slotId, opts) => engine.probeUsageOnDemand(slotId, opts),
+    onProbeSpeed: (slotId, opts) => engine.probeSpeedOnDemand(slotId, opts),
     eventLogger,
   });
 
@@ -304,12 +399,14 @@ async function main() {
     await cmdStatus(config);
   } else if (command === 'probe-usage') {
     await cmdProbeUsage(config, positional[0], flags);
+  } else if (command === 'probe-speed') {
+    await cmdProbeSpeed(config, positional[0], flags);
   } else if (command === 'login-slot') {
     await cmdLoginSlot(config, positional[0]);
   } else if (command === 'run') {
     await cmdRun(config);
   } else {
-    console.error(`未知子命令：${command}（支持：run | login-slot <slot_id> | probe-usage [slot_id] | status | probe-memory | self-check）`);
+    console.error(`未知子命令：${command}（支持：run | login-slot <slot_id> | probe-usage [slot_id] | probe-speed <slot_id> | status | probe-memory | self-check）`);
     process.exitCode = 1;
   }
 }

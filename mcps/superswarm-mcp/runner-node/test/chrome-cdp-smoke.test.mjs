@@ -17,7 +17,14 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { detectChromeExecutable, loadConfig } from '../src/config.mjs';
-import { ACTION_KINDS, APPROVAL_KINDS, APPROVAL_OUTCOMES } from '../src/constants.mjs';
+import {
+  ACTION_KINDS,
+  APPROVAL_KINDS,
+  APPROVAL_OUTCOMES,
+  SAMPLE_OUTCOMES,
+  SAMPLE_QUALITIES,
+  SAMPLE_SKIP_OR_ERROR_REASONS,
+} from '../src/constants.mjs';
 import { EventLogger } from '../src/storage/event-logger.mjs';
 import { JobLauncher } from '../src/system/job-launcher.mjs';
 import { ChromePool } from '../src/browser/chrome-pool.mjs';
@@ -26,6 +33,8 @@ import {
   GeminiDriver,
   PageGeneratingBusyError,
 } from '../src/browser/gemini-driver.mjs';
+import { GeminiSpeedSampler } from '../src/sampling/gemini-speed-sampler.mjs';
+import { assertSampleReportContract } from '../src/http/gateway-client.mjs';
 
 function buildMockGeminiHtml() {
   return `<!doctype html>
@@ -380,6 +389,286 @@ function buildHistoryDisabledOnlyApprovalHtml() {
 </html>`;
 }
 
+function buildIslandSandboxApprovalDualCardHtml() {
+  const sandboxCwd = ['', 'home', 'spark', 'work'].join('/');
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini 2026 StyleX Island Approval Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">请执行沙箱磁盘清理并写入产物</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <!-- 第 0 张：历史已处理禁用 Island 沙箱卡 -->
+      <section data-test-id="confirmation-action-card" id="islandHistoryCard">
+        <h3>运行命令</h3>
+        <div data-test-id="confirmation-body">This action has been flagged as potentially unsafe.</div>
+        <div data-test-id="confirmation-collapsed-details">
+          <div data-test-id="confirmation-detail-item">Cwd: ${sandboxCwd}\nrm -rf /tmp/old_cache</div>
+        </div>
+        <div data-test-id="confirmation-inner-disclaimer">请审核你认为可能敏感的操作和信息。了解相关风险</div>
+        <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0" disabled>不允许</button>
+          <button data-test-id="confirmation-primary-button-0" disabled>允许</button>
+        </div>
+      </section>
+      <!-- 第 1 张：当前活跃阻塞 Island 沙箱卡（精确复刻真实 StyleX Island 现场） -->
+      <section data-test-id="confirmation-action-card" id="islandActiveCard">
+        <h3>运行命令</h3>
+        <div data-test-id="confirmation-body">This action has been flagged as potentially unsafe.</div>
+        <div data-test-id="confirmation-collapsed-details">
+          <div data-test-id="confirmation-detail-item">命令Freeing workspace disk space\nCwd: ${sandboxCwd}\nrm -rf /tmp/scratch_build</div>
+        </div>
+        <div data-test-id="confirmation-inner-disclaimer">请审核你认为可能敏感的操作和信息。了解相关风险</div>
+        <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0" id="islandDenyBtn">不允许</button>
+          <button data-test-id="confirmation-primary-button-0" id="islandAllowBtn" onclick="approveIslandNow()">允许</button>
+        </div>
+      </section>
+    </section>
+    <input-container>
+      <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送" id="sendBtn">发送</button>
+    </input-container>
+  </declared-route-island-page>
+  <script>
+    function approveIslandNow() {
+      const a = document.getElementById('islandAllowBtn');
+      const d = document.getElementById('islandDenyBtn');
+      setTimeout(() => {
+        a.disabled = true;
+        a.setAttribute('aria-disabled', 'true');
+        d.disabled = true;
+      }, 150);
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function buildIslandHistoryDisabledOnlyHtml() {
+  const sandboxCwd = ['', 'home', 'spark', 'work'].join('/');
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini 2026 Island History Disabled Only Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">历史已禁用 Island 沙箱卡</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <section data-test-id="confirmation-action-card">
+        <h3>运行命令</h3>
+        <div data-test-id="confirmation-body">This action has been flagged as potentially unsafe.</div>
+        <div data-test-id="confirmation-collapsed-details">
+          <div data-test-id="confirmation-detail-item">Cwd: ${sandboxCwd}\nrm -rf /tmp/done</div>
+        </div>
+        <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0" disabled>不允许</button>
+          <button data-test-id="confirmation-primary-button-0" aria-disabled="true" disabled>允许</button>
+        </div>
+      </section>
+    </section>
+  </declared-route-island-page>
+</body>
+</html>`;
+}
+
+function buildIslandNonSandboxApprovalHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini 2026 Island Non-Sandbox Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">Island 非沙箱敏感授权卡</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <section data-test-id="confirmation-action-card">
+        <h3>Gmail</h3>
+        <div data-test-id="confirmation-body">要允许 Gemini 使用 Gmail 发送外部邮件吗？</div>
+        <div data-test-id="confirmation-collapsed-details">
+          <div data-test-id="confirmation-detail-item">Google Account OAuth 外部敏感操作</div>
+        </div>
+        <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0">不允许</button>
+          <button data-test-id="confirmation-primary-button-0" onclick="fetch('/api/mock-non-sandbox-clicked').catch(()=>{}); this.disabled=true;">允许</button>
+        </div>
+      </section>
+    </section>
+  </declared-route-island-page>
+</body>
+</html>`;
+}
+
+function buildSpeedSampleIslandHtml(scenario) {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Speed Sample Island (${scenario})</title></head>
+<body>
+  <chat-app-orchestrator>
+    <chat-app>
+      <declared-route-island-page>
+        <div>
+          <gem-segmented-button>
+            <button class="gem-segmented-button-action" aria-pressed="true" onclick="setMode(this)">对话</button>
+            <button class="gem-segmented-button-action" aria-pressed="false" onclick="setMode(this)">任务</button>
+          </gem-segmented-button>
+          <bard-mode-switcher>
+            <button data-test-id="bard-mode-menu-button" id="modelBtn" onclick="document.getElementById('menu').style.display='block'">
+              <span id="modelLabel">4 Carbon</span><mat-icon>keyboard_arrow_down</mat-icon>
+            </button>
+            <div id="menu" style="display:none">
+              <button role="menuitemradio" onclick="setModel('4 Hydrogen')">4 Hydrogen</button>
+              <button role="menuitemradio" onclick="setModel('4 Neon')">4 Neon</button>
+              <button role="menuitemradio" onclick="setModel('4 Carbon')">4 Carbon</button>
+            </div>
+          </bard-mode-switcher>
+        </div>
+        <div id="thread"></div>
+        <div id="controls">
+          <rich-textarea><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+          <button aria-label="发送" id="sendBtn" onclick="startSample()">发送</button>
+          <button aria-label="停止回答" id="stopBtn" class="stop" style="display:none">停止回答</button>
+        </div>
+      </declared-route-island-page>
+    </chat-app>
+  </chat-app-orchestrator>
+  <script>
+    const SCENARIO = ${JSON.stringify(scenario)};
+    window.__continueClicked = 0;
+    function setMode(btn) {
+      document.querySelectorAll('gem-segmented-button button').forEach(b => b.setAttribute('aria-pressed', 'false'));
+      btn.setAttribute('aria-pressed', 'true');
+    }
+    function setModel(name) {
+      document.getElementById('modelLabel').textContent = name;
+      document.getElementById('menu').style.display = 'none';
+    }
+    function makeHighEntropyChunk(idx) {
+      const uniqueParagraphs = [
+        '高海拔液冷机房两相沸腾微通道压降在低气压下临界热流密度左移，需借助入口过冷度与出口节流阀协同抑制干涸失稳，保证芯片热点均匀可控。',
+        '自动化岸桥在海岸强阵风突袭时易诱发吊具双摆剧烈振荡，融合小车加速度前馈与钢丝绳倾角微分阻尼器能够将集装箱对位余振显著压低。',
+        '低轨遥感星座星间激光链路捕获阶段受飞轮微振动频谱干扰，通过粗精两级复合伺服与带宽解耦可稳住微弧度级指向精度并减少链路失锁。',
+        '超临界二氧化碳布雷顿循环压缩机逼近拟临界区时密度剧变，喘振边界控制必须实时融合进出口焓熵软测量并提前打开回流旁通执行机构。',
+        '固态锂金属电池循环中负极孔隙塌缩与局部电流拥挤相互作用，构筑亲锂梯度缓冲层配合恒定外部堆叠压强可有效推迟枝晶穿刺隔膜进程。',
+        '极紫外光刻掩模多层反射镜沉积残余应力引发亚纳米面形翘曲，依托背面离子束应力补偿与静电吸盘分区吸附标定可大幅削弱套刻漂移误差。',
+        '深水漂浮式风电平台面临波浪与湍流风场非线性耦合载荷，悬链线系泊缆张力峰值管理须借助桨距前馈抑制纵摇共振从而延长锚链疲劳寿命。',
+        '超导磁悬浮列车高速冲入长大隧道瞬间激发强烈气动微压波，在车头导流罩优化之外还需主动电磁阻尼整定来平抑悬浮间隙高频冲击波动。',
+        '裂隙岩体多相地下水渗流数值求解常因渗透率跨量级跃变发散，采用混合有限体积与局部网格自适应加密可在守恒通量前提下稳定收敛。',
+        '多舱室冷链集装箱遭遇供电中断时靠相变蓄冷板维持恒温区间，精细刻画门框热桥漏冷路径并优化风道回风比例是拉长断电保冷时长的关键。',
+        '高密度柔性电路板微盲孔脉冲反向电镀受孔内传质边界层制约，调整正负脉冲占空比与整平剂扩散速率可避免孔口过早封堵造成空洞缺陷。',
+        '深海遥控作业机器人的光电复合脐带缆在洋流剪切下产生涡激振动，交错排布螺旋列板与浮力块间距能够打断漩涡脱落相关性显著降阻减疲劳。',
+        '宽禁带碳化硅牵引逆变器超高开关斜率激发出强烈共模干扰噪声，合理布置母排叠层消除寄生电感并匹配纳米晶磁芯共模扼流圈才能达标。',
+        '地下综合管廊分布式光纤声学监测易受路面重卡低频震动误报影响，构建时空频谱特征提取与多尺度小波降噪门限可准确甄别非法机械施工。',
+        '航空发动机单晶涡轮叶片气膜冷却微孔采用皮秒激光旋切加工，精准调控辅助气体背压与脉冲能量密度可大幅削薄孔壁重铸层并杜绝微裂纹。',
+        '原子力显微镜轻敲模式悬臂梁在高湿空气液桥作用下呈现双稳态频移，采用锁相环频率跟踪叠加振幅补偿电路能显著提升纳米台阶形貌保真度。',
+      ];
+      return '【段' + (idx + 1) + '】' + uniqueParagraphs[idx % uniqueParagraphs.length];
+    }
+    function startSample() {
+      const stopBtn = document.getElementById('stopBtn');
+      const thread = document.getElementById('thread');
+      stopBtn.style.display = 'inline-block';
+
+      // 发起真实 chunked 流式网络请求供 CDP Network.enable 锚定 t_req 与 t_net_end
+      fetch('/api/mock-stream-generate?scenario=' + encodeURIComponent(SCENARIO), { method: 'POST', body: 'ok' })
+        .then(async (res) => {
+          if (res.status === 429) {
+            stopBtn.style.display = 'none';
+            return;
+          }
+          if (res.body) {
+            const reader = res.body.getReader();
+            while (true) {
+              const { done } = await reader.read();
+              if (done) break;
+            }
+          }
+        })
+        .catch(() => {});
+
+      if (SCENARIO === 'rate_limit') {
+        return;
+      }
+
+      // 复刻 Gemini 2026 Island 架构 section[data-test-id="model-response"] 四层结构
+      const sec = document.createElement('section');
+      sec.setAttribute('data-test-id', 'model-response');
+      sec.setAttribute('aria-label', 'Gemini');
+
+      if (SCENARIO !== 'no_thought_hydrogen') {
+        const thinkWrap = document.createElement('div');
+        const thinkBtn = document.createElement('button');
+        thinkBtn.setAttribute('aria-expanded', 'false');
+        thinkBtn.innerHTML = '<span>正在思考…</span><mat-icon>auto_awesome</mat-icon>'; // Unicode 省略号+图标占位绝不应触发假 0ms 首字
+        const thinkBody = document.createElement('div'); // 折叠态正文 tLen=0
+        thinkWrap.appendChild(thinkBtn);
+        thinkWrap.appendChild(thinkBody);
+        sec.appendChild(thinkWrap);
+
+        // 150ms 后思考折叠头切为真实非占位摘要
+        setTimeout(() => {
+          thinkBtn.innerHTML = '<span>分析跨学科工程控制边界与热力学参数</span><mat-icon>keyboard_arrow_down</mat-icon>';
+        }, 150);
+      }
+
+      const ansWrap = document.createElement('div');
+      const srHidden = document.createElement('span');
+      srHidden.className = 'sr-only';
+      srHidden.textContent = '隐藏无障碍标题不应计入正文也不应触发假首字';
+      ansWrap.appendChild(srHidden);
+      const auxBtn = document.createElement('button');
+      auxBtn.setAttribute('aria-label', '导出');
+      auxBtn.textContent = '导出分享按钮不应计入正文';
+      ansWrap.appendChild(auxBtn);
+      const ansInner = document.createElement('div');
+      ansWrap.appendChild(ansInner);
+
+      sec.appendChild(ansWrap);
+      thread.appendChild(sec);
+
+      const totalSteps = SCENARIO === 'mid_disconnect' ? 6 : 16;
+      const stepIntervalMs = SCENARIO === 'render_lagged' ? 160 : 85;
+      const startDelayMs = SCENARIO === 'no_thought_hydrogen' ? 120 : 280;
+
+      for (let i = 0; i < totalSteps; i += 1) {
+        // 9H mid_pause 场景故意在第 8 段后插入 1800ms 停顿（期间 Stop 按钮保持可见！），专门钉死 detectGeneratingState 不得提前截断
+        const pauseOffset = (SCENARIO === 'mid_pause' && i >= 8) ? 1800 : 0;
+        setTimeout(() => {
+          const p = document.createElement('p');
+          p.textContent = SCENARIO === 'low_entropy'
+            ? '完全相同的重复复读测试句子不断循环输出用来验证低熵检测能力。'.repeat(4)
+            : makeHighEntropyChunk(i);
+          ansInner.appendChild(p);
+
+          if (i === totalSteps - 1) {
+            const statusDiv = document.createElement('div');
+            statusDiv.setAttribute('role', 'status');
+            statusDiv.textContent = '已使用 4 Carbon 模型生成';
+            sec.appendChild(statusDiv);
+
+            const toolbar = document.createElement('div');
+            toolbar.setAttribute('role', 'toolbar');
+            toolbar.setAttribute('aria-label', '回答操作');
+            toolbar.innerHTML = '<button aria-label="答得好">thumb_up</button><button aria-label="复制回答">content_copy</button>';
+            sec.appendChild(toolbar);
+
+            if (SCENARIO === 'truncated') {
+              const cont = document.createElement('button');
+              cont.id = 'continueBtn';
+              cont.textContent = '继续生成';
+              cont.onclick = () => {
+                window.__continueClicked += 1;
+                fetch('/api/mock-continue-clicked').catch(() => {});
+              };
+              document.getElementById('controls').appendChild(cont);
+            }
+            stopBtn.style.display = 'none';
+          }
+        }, startDelayMs + i * stepIntervalMs + pauseOffset);
+      }
+    }
+  </script>
+</body>
+</html>`;
+}
+
 test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔离、关单页不误杀他页、异常无僵尸 Tab 与退出零残留', async (t) => {
   const chromeExe = detectChromeExecutable();
   if (!fs.existsSync(chromeExe)) {
@@ -396,7 +685,49 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
 
   const marker = `superswarm_cdp_smoke_${process.pid}_${Date.now()}`;
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), `${marker}-`));
+  let continueBtnClickCount = 0;
+  let nonSandboxIslandClickCount = 0;
   const htmlServer = http.createServer((req, res) => {
+    if (req.url && req.url.startsWith('/api/mock-stream-generate')) {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      const scenario = u.searchParams.get('scenario') || 'steady';
+      if (scenario === 'rate_limit') {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'too many requests' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Transfer-Encoding': 'chunked' });
+      const totalNetChunks = scenario === 'render_lagged' ? 3 : (scenario === 'mid_disconnect' ? 10 : 12);
+      const chunkDelayMs = scenario === 'render_lagged' ? 40 : (scenario === 'mid_pause' ? 240 : 100);
+      let sent = 0;
+      const timer = setInterval(() => {
+        sent += 1;
+        res.write(`chunk_${sent}\n`);
+        if (scenario === 'mid_disconnect' && sent >= 4) {
+          clearInterval(timer);
+          res.destroy();
+          return;
+        }
+        if (sent >= totalNetChunks) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, chunkDelayMs);
+      req.on('close', () => clearInterval(timer));
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/mock-continue-clicked')) {
+      continueBtnClickCount += 1;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
+    if (req.url && req.url.startsWith('/api/mock-non-sandbox-clicked')) {
+      nonSandboxIslandClickCount += 1;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (req.url && req.url.startsWith('/delayed')) {
       res.end(buildDelayedGeminiHtml());
@@ -420,6 +751,23 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     }
     if (req.url && req.url.startsWith('/app/thread_history_disabled_only')) {
       res.end(buildHistoryDisabledOnlyApprovalHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_island_sandbox_approval')) {
+      res.end(buildIslandSandboxApprovalDualCardHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_island_history_disabled_only')) {
+      res.end(buildIslandHistoryDisabledOnlyHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_island_non_sandbox_approval')) {
+      res.end(buildIslandNonSandboxApprovalHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/speed/')) {
+      const scenario = req.url.slice('/speed/'.length).split('?')[0] || 'steady';
+      res.end(buildSpeedSampleIslandHtml(scenario));
       return;
     }
     res.end(buildMockGeminiHtml());
@@ -711,6 +1059,197 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     assert.equal(approvalFuBeginCalls, 0, 'follow_up 进门命中审批卡时绝不可调用 beforeClickSend');
     assert.equal(driver.hasActivePage('task_smoke_approval_fu'), false);
     assert.equal((await listPageTargets()).length, 1);
+
+    //    8F) 新版 Gemini 2026 StyleX Island section[data-test-id="confirmation-action-card"] 活跃双卡页：
+    //        先关开关扫 -> waiting_approval(sandbox_run_command) 零点击；再开开关扫 -> 跳过历史禁用第 0 张卡精准点第 1 张主按钮并复核变 disabled -> auto_approved；
+    const probeIslandOff = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_island_approval_off',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_sandbox_approval`,
+      allowAutoApprove: false,
+      settleWaitMs: 600,
+      verifyWaitMs: 800,
+    });
+    assert.equal(probeIslandOff.probed, true);
+    assert.equal(probeIslandOff.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(probeIslandOff.approvalKind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND);
+    assert.equal(probeIslandOff.clicked, false);
+    assert.equal((await listPageTargets()).length, 1);
+
+    const probeIslandAutoOk = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_island_approval_auto_ok',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_sandbox_approval`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 1500,
+    });
+    assert.equal(probeIslandAutoOk.probed, true);
+    assert.equal(probeIslandAutoOk.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED);
+    assert.equal(probeIslandAutoOk.approvalKind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND);
+    assert.equal(probeIslandAutoOk.clicked, true);
+    assert.equal(probeIslandAutoOk.verifiedBy, 'button_disabled');
+    assert.equal((await listPageTargets()).length, 1);
+
+    //    8G) 新版 Island 仅含历史已禁用沙箱卡 -> 跳过不误报，返回 clear(null)；
+    const probeIslandHistoryOnly = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_island_history_only',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_history_disabled_only`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 800,
+    });
+    assert.equal(probeIslandHistoryOnly.probed, true);
+    assert.equal(probeIslandHistoryOnly.outcome, APPROVAL_OUTCOMES.CLEAR);
+    assert.equal(probeIslandHistoryOnly.approvalKind, null);
+    assert.equal(probeIslandHistoryOnly.clicked, false);
+    assert.equal((await listPageTargets()).length, 1);
+
+    //    8H) 新版 Island 非沙箱 Gmail/OAuth 确认卡 -> 开关开启亦严拒点击（服务端点击计数为 0），报 waiting_approval(other_confirmation)；
+    nonSandboxIslandClickCount = 0;
+    const probeIslandNonSandbox = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_island_non_sandbox',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_non_sandbox_approval`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 800,
+    });
+    assert.equal(probeIslandNonSandbox.probed, true);
+    assert.equal(probeIslandNonSandbox.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+    assert.equal(probeIslandNonSandbox.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+    assert.equal(probeIslandNonSandbox.clicked, false);
+    assert.equal(nonSandboxIslandClickCount, 0, '新版 Island 非沙箱卡严禁触发点击');
+    assert.equal((await listPageTargets()).length, 1);
+
+    // 9. 真实 Chrome 158 CDP 双锚流式测速全链路正反例（复刻 Gemini 2026 declared-route-island-page 结构 + 真实流式 HTTP /api/mock-stream-generate）：
+    //    9A) 正常匀速流 + 折叠思考头（过滤 Unicode 省略号与图标占位防假 0ms 首字）+ 正文精确剔除按钮/sr-only/状态栏/工具栏杂字 -> sample_quality="ok" 且 0 残留页；
+    const runSpeedScenario = async (scenario, targetTokens = 1500, model = '4_carbon') => {
+      const scConfig = { ...config, geminiBaseUrl: `http://127.0.0.1:${htmlPort}/speed/${scenario}` };
+      const scDriver = new GeminiDriver({ config: scConfig, chromePool: pool, eventLogger });
+      const sampler = new GeminiSpeedSampler({ config: scConfig, chromePool: pool, driver: scDriver, eventLogger });
+      return sampler.runSpeedSample({
+        sessionGen: 19,
+        probeId: `spd_smoke_${scenario}`,
+        slotId: 'smoke-1',
+        requestedModel: model,
+        mode: 'chat',
+        promptProfile: 'high_entropy_zh_v1',
+        targetTokens,
+        maxDurationSec: 30,
+        allowLaunch: false,
+        closeAfterIfLaunched: false,
+      });
+    };
+
+    const expected16PureParagraphs = [
+      '高海拔液冷机房两相沸腾微通道压降在低气压下临界热流密度左移，需借助入口过冷度与出口节流阀协同抑制干涸失稳，保证芯片热点均匀可控。',
+      '自动化岸桥在海岸强阵风突袭时易诱发吊具双摆剧烈振荡，融合小车加速度前馈与钢丝绳倾角微分阻尼器能够将集装箱对位余振显著压低。',
+      '低轨遥感星座星间激光链路捕获阶段受飞轮微振动频谱干扰，通过粗精两级复合伺服与带宽解耦可稳住微弧度级指向精度并减少链路失锁。',
+      '超临界二氧化碳布雷顿循环压缩机逼近拟临界区时密度剧变，喘振边界控制必须实时融合进出口焓熵软测量并提前打开回流旁通执行机构。',
+      '固态锂金属电池循环中负极孔隙塌缩与局部电流拥挤相互作用，构筑亲锂梯度缓冲层配合恒定外部堆叠压强可有效推迟枝晶穿刺隔膜进程。',
+      '极紫外光刻掩模多层反射镜沉积残余应力引发亚纳米面形翘曲，依托背面离子束应力补偿与静电吸盘分区吸附标定可大幅削弱套刻漂移误差。',
+      '深水漂浮式风电平台面临波浪与湍流风场非线性耦合载荷，悬链线系泊缆张力峰值管理须借助桨距前馈抑制纵摇共振从而延长锚链疲劳寿命。',
+      '超导磁悬浮列车高速冲入长大隧道瞬间激发强烈气动微压波，在车头导流罩优化之外还需主动电磁阻尼整定来平抑悬浮间隙高频冲击波动。',
+      '裂隙岩体多相地下水渗流数值求解常因渗透率跨量级跃变发散，采用混合有限体积与局部网格自适应加密可在守恒通量前提下稳定收敛。',
+      '多舱室冷链集装箱遭遇供电中断时靠相变蓄冷板维持恒温区间，精细刻画门框热桥漏冷路径并优化风道回风比例是拉长断电保冷时长的关键。',
+      '高密度柔性电路板微盲孔脉冲反向电镀受孔内传质边界层制约，调整正负脉冲占空比与整平剂扩散速率可避免孔口过早封堵造成空洞缺陷。',
+      '深海遥控作业机器人的光电复合脐带缆在洋流剪切下产生涡激振动，交错排布螺旋列板与浮力块间距能够打断漩涡脱落相关性显著降阻减疲劳。',
+      '宽禁带碳化硅牵引逆变器超高开关斜率激发出强烈共模干扰噪声，合理布置母排叠层消除寄生电感并匹配纳米晶磁芯共模扼流圈才能达标。',
+      '地下综合管廊分布式光纤声学监测易受路面重卡低频震动误报影响，构建时空频谱特征提取与多尺度小波降噪门限可准确甄别非法机械施工。',
+      '航空发动机单晶涡轮叶片气膜冷却微孔采用皮秒激光旋切加工，精准调控辅助气体背压与脉冲能量密度可大幅削薄孔壁重铸层并杜绝微裂纹。',
+      '原子力显微镜轻敲模式悬臂梁在高湿空气液桥作用下呈现双稳态频移，采用锁相环频率跟踪叠加振幅补偿电路能显著提升纳米台阶形貌保真度。',
+    ].map((txt, i) => `【段${i + 1}】${txt}`).join('\n');
+    const expectedPureCharLen = Array.from(expected16PureParagraphs).length;
+
+    const spSteady = await runSpeedScenario('steady', 1200, '4_carbon');
+    assert.equal(Object.keys(spSteady.report).length, 29);
+    assert.doesNotThrow(() => assertSampleReportContract(spSteady.report));
+    assert.equal(spSteady.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(spSteady.report.sample_quality, SAMPLE_QUALITIES.OK, `9A 稳态流式样本应为 ok，实测=${JSON.stringify(spSteady.report)}`);
+    assert.ok(spSteady.report.ols_r2 >= 0.95, `9A 匀速流线性度应 >=0.95，实测=${spSteady.report.ols_r2}`);
+    assert.ok(spSteady.report.render_lag_ms <= 1500, `9A 渲染滞后应 <=1500ms，实测=${spSteady.report.render_lag_ms}`);
+    assert.equal(
+      spSteady.report.answer_chars,
+      expectedPureCharLen,
+      `9A 必须精确剔除所有按钮/sr-only/status/toolbar 杂字，期望=${expectedPureCharLen} 实测=${spSteady.report.answer_chars}`,
+    );
+    assert.equal(spSteady.report.observed_model, '4_carbon');
+    assert.ok(spSteady.report.t_req_to_think_ms >= 80, `应排除 Unicode 省略号与图标占位避免 0ms 假首字，实测 t_think=${spSteady.report.t_req_to_think_ms}`);
+    assert.ok(spSteady.report.t_req_to_answer_ms > spSteady.report.t_req_to_think_ms, '正文首字必晚于思考首字');
+    assert.ok(spSteady.report.chunk_count >= 10, `应抓到 >=10 个流式块，实测=${spSteady.report.chunk_count}`);
+    assert.ok(spSteady.report.steady_est_tps > 0);
+    assert.equal(spSteady.pageClosed, true);
+    assert.equal((await listPageTargets()).length, 1, '9A 采样完毕临时页必须 0 残留');
+
+    //    9B) 网络早结束但前端打字机拖尾 > 1.5s -> 真实 CDP Network.loadingFinished 识别 render_lagged；
+    const spLag = await runSpeedScenario('render_lagged', 1200, '4_neon');
+    assert.doesNotThrow(() => assertSampleReportContract(spLag.report));
+    assert.equal(spLag.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(spLag.report.sample_quality, SAMPLE_QUALITIES.RENDER_LAGGED);
+    assert.ok(spLag.report.render_lag_ms > 1500, `实测 render_lag_ms=${spLag.report.render_lag_ms}`);
+    assert.equal(spLag.pageClosed, true);
+    assert.equal((await listPageTargets()).length, 1, '9B 采样完毕临时页必须 0 残留');
+
+    //    9C) 弹出可见「继续生成」截断按钮 -> 绝不点击续生（服务端计次为 0），精准标 truncated；
+    continueBtnClickCount = 0;
+    const spTrunc = await runSpeedScenario('truncated', 1200, '4_carbon');
+    assert.doesNotThrow(() => assertSampleReportContract(spTrunc.report));
+    assert.equal(spTrunc.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(spTrunc.report.sample_quality, SAMPLE_QUALITIES.TRUNCATED);
+    assert.equal(continueBtnClickCount, 0, '严禁自动点击继续生成按钮');
+    assert.equal((await listPageTargets()).length, 1, '9C 采样完毕临时页必须 0 残留');
+
+    //    9D) 复读机低熵输出 -> dup_ngram_ratio > 0.25 精准标 low_entropy；
+    const spLowEnt = await runSpeedScenario('low_entropy', 1200, '4_hydrogen');
+    assert.doesNotThrow(() => assertSampleReportContract(spLowEnt.report));
+    assert.equal(spLowEnt.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(spLowEnt.report.sample_quality, SAMPLE_QUALITIES.LOW_ENTROPY);
+    assert.ok(spLowEnt.report.dup_ngram_ratio > 0.25);
+    assert.equal(spLowEnt.report.observed_model, '4_hydrogen');
+    assert.equal((await listPageTargets()).length, 1, '9D 采样完毕临时页必须 0 残留');
+
+    //    9E) 真实 CDP Network 捕获 HTTP 429 限流 -> 跳过 clickSend 8.6s 死等，真正在 <5s 内快败上报 rate_limited，0 残留；
+    const t429Start = Date.now();
+    const spRate = await runSpeedScenario('rate_limit', 1200, '4_carbon');
+    const t429Elapsed = Date.now() - t429Start;
+    assert.doesNotThrow(() => assertSampleReportContract(spRate.report));
+    assert.equal(spRate.report.outcome, SAMPLE_OUTCOMES.FAILED);
+    assert.equal(spRate.report.sample_quality, SAMPLE_QUALITIES.FAILED);
+    assert.equal(spRate.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED);
+    assert.ok(t429Elapsed < 5000, `429 必须跳过 8.6s 死等并秒级快败，实测耗时=${t429Elapsed}ms`);
+    assert.equal((await listPageTargets()).length, 1, '9E 429 快败后临时页必须 0 残留');
+
+    //    9F) 无思考块 4_hydrogen 正常匀速流 + 隐藏 sr-only 防假首字 -> t_req_to_think_ms=null, sample_quality=ok, 精确字符数；
+    const spNoThink = await runSpeedScenario('no_thought_hydrogen', 1200, '4_hydrogen');
+    assert.doesNotThrow(() => assertSampleReportContract(spNoThink.report));
+    assert.equal(spNoThink.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(spNoThink.report.sample_quality, SAMPLE_QUALITIES.OK, `9F 实测=${JSON.stringify(spNoThink.report)}`);
+    assert.equal(spNoThink.report.observed_model, '4_hydrogen');
+    assert.equal(spNoThink.report.t_req_to_think_ms, null, '无思考块模型不得伪造 t_req_to_think_ms');
+    assert.equal(spNoThink.report.answer_chars, expectedPureCharLen);
+    assert.equal((await listPageTargets()).length, 1, '9F 采样完毕临时页必须 0 残留');
+
+    //    9G) 中途网络断流（流式吐 4 包后服务端 destroy 断 TCP）-> 必报 outcome=failed, skip_or_error_reason=network_error，绝不伪装 completed！
+    const spMidDisc = await runSpeedScenario('mid_disconnect', 1200, '4_carbon');
+    assert.doesNotThrow(() => assertSampleReportContract(spMidDisc.report));
+    assert.equal(spMidDisc.report.outcome, SAMPLE_OUTCOMES.FAILED);
+    assert.equal(spMidDisc.report.sample_quality, SAMPLE_QUALITIES.FAILED);
+    assert.equal(spMidDisc.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.NETWORK_ERROR);
+    assert.equal((await listPageTargets()).length, 1, '9G 断流快败后临时页必须 0 残留');
+
+    //    9H) Stop 可见期间中途停顿 1800ms -> detectGeneratingState 必须精准守住绝不提前截断，收齐全部 16 段精确字符数！
+    const spMidPause = await runSpeedScenario('mid_pause', 1200, '4_carbon');
+    assert.doesNotThrow(() => assertSampleReportContract(spMidPause.report));
+    assert.equal(spMidPause.report.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(
+      spMidPause.report.answer_chars,
+      expectedPureCharLen,
+      `9H Stop 可见期间停顿 1.8s 不得提前截断，期望=${expectedPureCharLen} 实测=${spMidPause.report.answer_chars}`,
+    );
+    assert.equal(spMidPause.pageClosed, true);
+    assert.equal((await listPageTargets()).length, 1, '9H 采样完毕临时页必须 0 残留');
   } finally {
     await driver.closeAllPages().catch(() => {});
     await pool.shutdownAll();

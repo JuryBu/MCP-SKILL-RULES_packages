@@ -18,21 +18,36 @@ import { test } from 'node:test';
 
 import { loadConfig, parseSimpleToml, validatePortInRange } from '../src/config.mjs';
 import {
+  ACTION_KINDS,
   ADMIT_REASONS,
   APPROVAL_KINDS,
   APPROVAL_OUTCOMES,
   ERROR_CODES,
   PORT_RANGES,
   PROGRESS_PHASES,
+  SAMPLE_OUTCOMES,
+  SAMPLE_QUALITIES,
+  SAMPLE_SKIP_OR_ERROR_REASONS,
   SLOT_STATES,
+  SPEED_SAMPLE_DEFAULTS,
 } from '../src/constants.mjs';
 import {
   assertAdmitReasonContract,
   assertApprovalReportContract,
   assertObservedRuntimeContract,
   assertOutboundPrivacy,
+  assertSampleReportContract,
   GatewayClient,
 } from '../src/http/gateway-client.mjs';
+import {
+  buildNonCompletedSampleReport,
+  buildSpeedSamplePrompt,
+  classifySampleQuality,
+  computeDupNgramRatio,
+  computeOlsRegression,
+  computeStreamingMetrics,
+  estimateTokensV1,
+} from '../src/sampling/speed-metrics.mjs';
 import { ipv4FirstLookup } from '../src/http/ipv4-client.mjs';
 import { EventLogger, sanitizeEventPayload } from '../src/storage/event-logger.mjs';
 import { RunnerLedger } from '../src/storage/runner-ledger.mjs';
@@ -64,7 +79,12 @@ import {
   sanitizeQuotaObservation,
 } from '../src/browser/quota-parser.mjs';
 import { LocalBridgeServer } from '../src/control/local-bridge.mjs';
-import { RunnerEngine, extractGatewayErrorCode, isSessionRenewRequired } from '../src/engine/runner-engine.mjs';
+import {
+  RunnerEngine,
+  appendDeliveryGuardrailToInitialPrompt,
+  extractGatewayErrorCode,
+  isSessionRenewRequired,
+} from '../src/engine/runner-engine.mjs';
 import { MemoryGuard } from '../src/system/memory-guard.mjs';
 import { MockGatewayServer } from './mock-gateway.mjs';
 
@@ -2801,6 +2821,849 @@ test('V2.1.2 沙箱「运行命令」审批卡四重白名单、6 键契约、�
 
     assert.equal(gw.privacyViolations.length, 0, '全链路出站载荷必须 0 隐私泄露');
     envOn.gateway.destroy();
+  } finally {
+    await gw.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('V2.2 渠道 B 纯函数 tok_est_v1（汉字 0.70）、4-gram 重复率、全质量分类与 29 键契约必红守卫', () => {
+  // 1. tok_est_v1 精确公式核验（含空串、纯中文、纯 ASCII、Unicode 代理对与混合）
+  assert.deepEqual(estimateTokensV1(''), {
+    answer_chars: 0,
+    chars_cjk: 0,
+    chars_ascii: 0,
+    chars_other: 0,
+    utf8_bytes: 0,
+    tokenizer_version: 'tok_est_v1',
+    est_tokens: 0,
+  });
+
+  const zh100 = '甲'.repeat(100);
+  const zhRes = estimateTokensV1(zh100);
+  assert.equal(zhRes.answer_chars, 100);
+  assert.equal(zhRes.chars_cjk, 100);
+  assert.equal(zhRes.chars_ascii, 0);
+  assert.equal(zhRes.utf8_bytes, 300);
+  assert.equal(zhRes.est_tokens, 70, '100 汉字按 0.70 系数应精确为 70 tok');
+
+  const ascii10 = 'abcdefghij';
+  const ascRes = estimateTokensV1(ascii10);
+  assert.equal(ascRes.chars_ascii, 10);
+  assert.equal(ascRes.est_tokens, 3, 'ceil(10/4) = 3');
+
+  // 非空单字保底 >= 1，且 Emoji 代理对按单 Unicode 码点计 chars_other=1
+  const singleRes = estimateTokensV1('a');
+  assert.equal(singleRes.est_tokens, 1);
+  const emojiMix = estimateTokensV1('你好🚀abc');
+  assert.equal(emojiMix.answer_chars, 6);
+  assert.equal(emojiMix.chars_cjk, 2);
+  assert.equal(emojiMix.chars_ascii, 3);
+  assert.equal(emojiMix.chars_other, 1);
+  // ceil(2 * 0.70 + 3 / 4.0 + 1 * 1.0) = ceil(1.4 + 0.75 + 1.0) = ceil(3.15) = 4
+  assert.equal(emojiMix.est_tokens, 4);
+
+  // 2. 4-gram 重复率区分高熵与复读机（阈值 > 0.25）
+  // 构造真正无模板复读的高熵中文技术长文（> 1200 字，互异汉字与专业词组，4-gram 重复率极低）
+  const uniqueSentences = [
+    '高海拔液冷机房两相沸腾微通道压降在低气压下临界热流密度左移，需借助入口过冷度与出口节流阀协同抑制干涸失稳。',
+    '自动化岸桥在海岸强阵风突袭时易诱发吊具双摆剧烈振荡，融合小车加速度前馈与钢丝绳倾角微分阻尼器可压低对位余振。',
+    '低轨遥感星座星间激光链路捕获阶段受飞轮微振动频谱干扰，通过粗精两级复合伺服与带宽解耦可稳住微弧度指向精度。',
+    '超临界二氧化碳布雷顿循环压缩机逼近拟临界区时密度剧变，喘振边界控制须实时融合进出口焓熵测量并打开回流旁通。',
+    '固态锂金属电池循环中负极孔隙塌缩与局部电流拥挤相互作用，构筑亲锂梯度缓冲层配合恒定外部堆叠压强可推迟枝晶穿刺。',
+    '极紫外光刻掩模多层反射镜沉积残余应力引发亚纳米面形翘曲，依托背面离子束补偿与静电吸盘分区吸附可削弱套刻漂移。',
+    '深水漂浮式风电平台面临波浪与湍流风场非线性耦合载荷，悬链线系泊缆张力峰值管理须借助桨距前馈抑制纵摇共振现象。',
+    '超导磁悬浮列车高速冲入长大隧道瞬间激发强烈气动微压波，在车头导流罩优化外还需主动电磁阻尼平抑悬浮间隙高频冲击。',
+    '裂隙岩体多相地下水渗流数值求解常因渗透率跨量级跃变发散，采用混合有限体积与局部网格自适应加密可在守恒前提收敛。',
+    '多舱室冷链集装箱遭遇供电中断时靠相变蓄冷板维持恒温区间，精细刻画门框热桥漏冷路径并优化风道回风比例可延保冷。',
+    '高密度柔性电路板微盲孔脉冲反向电镀受孔内传质边界层制约，调整正负脉冲占空比与整平剂扩散速率可避免孔口过早封堵。',
+    '深海遥控作业机器人光电复合脐带缆在洋流剪切下产生涡激振动，交错排布螺旋列板与浮力块间距能够打断漩涡脱落降疲劳。',
+    '宽禁带碳化硅牵引逆变器超高开关斜率激发出强烈共模干扰噪声，合理布置母排叠层消除寄生电感并匹配纳米晶磁芯扼流圈。',
+    '地下综合管廊分布式光纤声学监测易受路面重卡低频震动误报，构建时空频谱特征提取与多尺度小波降噪门限可甄别施工。',
+    '航空发动机单晶涡轮叶片气膜冷却微孔采用皮秒激光旋切加工，精准调控辅助气体背压与脉冲能量密度可削薄孔壁重铸层。',
+    '原子力显微镜轻敲模式悬臂梁在高湿空气液桥下呈现双稳态频移，采用锁相环频率跟踪叠加振幅补偿电路能提升形貌保真。',
+    '区域配电网高比例分布式光伏接入引发午间节点电压越限倒送，协调储能逆变器无功下垂曲线与有载调压分接头可平滑越界。',
+    '海底高压直流输电电缆长距离故障行波测距受导体色散衰减畸变，引入双端北斗同步授时与小波模极大值标定可将定位误差收窄。',
+    '大型射电望远镜主动反射面促动器阵列在昼夜温差下发生热变形，结合激光全站仪靶标实时测量反演面板位移可恢复焦面增益。',
+    '工业级氨燃料船用低速二冲程主机面临燃烧迟滞与未燃氨逃逸难题，采用高压微引燃柴油策略配选择性催化还原可兼顾排放。',
+  ];
+  const highEntropyText = uniqueSentences.join('');
+  assert.ok(computeDupNgramRatio(highEntropyText) <= 0.25, `高熵文本 4-gram 重复率应 <=0.25，实测=${computeDupNgramRatio(highEntropyText)}`);
+
+  const lowEntropyText = '重复复读测试句子不断循环输出完全一样的内容。'.repeat(160);
+  assert.ok(computeDupNgramRatio(lowEntropyText) > 0.25, `复读文本应触发 >0.25，实测=${computeDupNgramRatio(lowEntropyText)}`);
+
+  // 3. computeStreamingMetrics 全质量分支精准验证
+  const totalLen = Array.from(highEntropyText).length;
+  const steadySamples = [];
+  for (let i = 1; i <= 20; i += 1) {
+    steadySamples.push({ t_ms: 800 + i * 250, answer_chars: Math.round((totalLen * i) / 20) });
+  }
+  const okMetrics = computeStreamingMetrics({
+    samples: steadySamples,
+    answerText: highEntropyText,
+    tReqMs: 100,
+    tThinkMs: 420,
+    tAnswerMs: 1050,
+    tDomEndMs: 5800,
+    tNetEndMs: 5450,
+    targetTokens: 2000,
+  });
+  assert.equal(okMetrics.sample_quality, SAMPLE_QUALITIES.OK);
+  assert.equal(okMetrics.t_req_to_think_ms, 320);
+  assert.equal(okMetrics.t_req_to_answer_ms, 950);
+  assert.equal(okMetrics.render_lag_ms, 350);
+  assert.equal(okMetrics.chunk_count, 20);
+  assert.ok(okMetrics.ols_r2 >= 0.99);
+  assert.ok(okMetrics.steady_est_tps > 0);
+
+  // render_lagged（render_lag_ms > 1500）
+  const lagMetrics = computeStreamingMetrics({
+    samples: steadySamples,
+    answerText: highEntropyText,
+    tReqMs: 100,
+    tDomEndMs: 5800,
+    tNetEndMs: 3900,
+    targetTokens: 2000,
+  });
+  assert.equal(lagMetrics.render_lag_ms, 1900);
+  assert.equal(lagMetrics.sample_quality, SAMPLE_QUALITIES.RENDER_LAGGED);
+
+  // bursty（单块跳涨 > 30% 或 chunk_count < 10）
+  const burstySamples = [
+    { t_ms: 1000, answer_chars: Math.round(totalLen * 0.05) },
+    { t_ms: 1500, answer_chars: Math.round(totalLen * 0.50) },
+    { t_ms: 2000, answer_chars: totalLen },
+  ];
+  const burstyMetrics = computeStreamingMetrics({
+    samples: burstySamples,
+    answerText: highEntropyText,
+    tReqMs: 0,
+    tDomEndMs: 2000,
+    tNetEndMs: 1950,
+    targetTokens: 2000,
+  });
+  assert.ok(burstyMetrics.max_chunk_jump_ratio > 0.30);
+  assert.equal(burstyMetrics.sample_quality, SAMPLE_QUALITIES.BURSTY);
+
+  // short_output vs truncated 优先级
+  assert.equal(
+    classifySampleQuality({ outcome: SAMPLE_OUTCOMES.COMPLETED, estTokens: 400, targetTokens: 3500, truncated: true }),
+    SAMPLE_QUALITIES.SHORT_OUTPUT,
+    '首段不足目标 35% 即使被截断也必标 short_output',
+  );
+  assert.equal(
+    classifySampleQuality({ outcome: SAMPLE_OUTCOMES.COMPLETED, estTokens: 1800, targetTokens: 3500, truncated: true }),
+    SAMPLE_QUALITIES.TRUNCATED,
+    '首段足量但被截断必标 truncated',
+  );
+
+  // low_entropy & dom_throttled
+  const lowEntropySamples = [];
+  const lowLen = Array.from(lowEntropyText).length;
+  for (let i = 1; i <= 15; i += 1) {
+    lowEntropySamples.push({ t_ms: 500 + i * 200, answer_chars: Math.round((lowLen * i) / 15) });
+  }
+  const lowEntropyMetrics = computeStreamingMetrics({
+    samples: lowEntropySamples,
+    answerText: lowEntropyText,
+    tReqMs: 0,
+    tDomEndMs: 3500,
+    tNetEndMs: 3400,
+    targetTokens: 2000,
+  });
+  assert.equal(lowEntropyMetrics.sample_quality, SAMPLE_QUALITIES.LOW_ENTROPY);
+
+  const throttledMetrics = computeStreamingMetrics({
+    samples: steadySamples,
+    answerText: highEntropyText,
+    tReqMs: 100,
+    tDomEndMs: 5800,
+    tNetEndMs: 5500,
+    targetTokens: 2000,
+    domThrottled: true,
+  });
+  assert.equal(throttledMetrics.sample_quality, SAMPLE_QUALITIES.DOM_THROTTLED);
+
+  // 4. buildSpeedSamplePrompt 破缓存随机盐、无 @、无代码块
+  const p1 = buildSpeedSamplePrompt({ targetTokens: 3500 });
+  const p2 = buildSpeedSamplePrompt({ targetTokens: 3500 });
+  assert.match(p1, /RUN_NONCE=[a-f0-9]+/i);
+  assert.notEqual(p1, p2, '连续生成的采样提示词必须带不同随机盐与洗牌顺序');
+  assert.equal(p1.includes('@'), false, '提示词严禁包含 @ 符号防触发 MCP 扩展');
+  assert.equal(p1.includes('```'), false, '提示词严禁包含代码块标记');
+
+  // 5. assertSampleReportContract 严格 29 键与必红反例
+  const validCompleted = {
+    session_gen: 2,
+    probe_id: 'spd_001',
+    slot_id: 'gemini-1',
+    requested_model: '4_carbon',
+    observed_model: '4_carbon',
+    mode: 'chat',
+    prompt_profile: 'high_entropy_zh_v1',
+    outcome: SAMPLE_OUTCOMES.COMPLETED,
+    ...okMetrics,
+    skip_or_error_reason: null,
+    observed_at: Date.now(),
+  };
+  assert.equal(Object.keys(validCompleted).length, 29);
+  assert.doesNotThrow(() => assertSampleReportContract(validCompleted));
+  assert.throws(() => assertSampleReportContract({ ...validCompleted, raw_text: '泄露原文' }), /未授权字段/);
+  const { ols_r2: _omit, ...missingKey } = validCompleted;
+  assert.throws(() => assertSampleReportContract(missingKey), /缺少必填字段/);
+  assert.throws(() => assertSampleReportContract({ ...validCompleted, skip_or_error_reason: 'free_text_not_allowed' }), /skip_or_error_reason 非法/);
+
+  const validSkip = buildNonCompletedSampleReport({
+    sessionGen: 2,
+    probeId: 'spd_002',
+    slotId: 'gemini-1',
+    requestedModel: '4_carbon',
+    mode: 'chat',
+    promptProfile: 'high_entropy_zh_v1',
+    outcome: SAMPLE_OUTCOMES.SKIPPED,
+    skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.RAM_BELOW_THRESHOLD,
+  });
+  assert.equal(Object.keys(validSkip).length, 29);
+  assert.doesNotThrow(() => assertSampleReportContract(validSkip));
+  assert.throws(
+    () => assertSampleReportContract({ ...validSkip, observed_model: '4_carbon' }),
+    /observed_model 必须为 null/,
+  );
+  assert.throws(
+    () => assertSampleReportContract({ ...validSkip, est_tokens: 100 }),
+    /est_tokens 必须为 null/,
+  );
+
+  // 6. 乱序采样点、亚毫秒区间与 NaN 防护 + 跨字段组合不变量必红守卫
+  const unsortedSamples = [
+    { t_ms: 2000, answer_chars: totalLen },
+    { t_ms: 500, answer_chars: 100 },
+    { t_ms: 1000, answer_chars: Math.round(totalLen * 0.5) },
+  ];
+  const sortedCheck = computeStreamingMetrics({
+    samples: unsortedSamples,
+    answerText: highEntropyText,
+    tReqMs: 0,
+    tDomEndMs: 2000,
+    tNetEndMs: 1950,
+    targetTokens: 2000,
+  });
+  assert.equal(sortedCheck.first_chunk_chars, 100, '乱序 samples 必须先排序再钳制，不得把晚点字数污染到早点');
+
+  const subMsCheck = computeStreamingMetrics({
+    samples: [
+      { t_ms: 100.0, answer_chars: Math.round(totalLen * 0.15) },
+      { t_ms: 100.2, answer_chars: Math.round(totalLen * 0.95) },
+    ],
+    answerText: highEntropyText,
+    tReqMs: 0,
+    tDomEndMs: 100.2,
+    tNetEndMs: 100.0,
+    targetTokens: 2000,
+  });
+  assert.equal(subMsCheck.t_10_90_ms, null, '亚毫秒 spanMs < 1 时必须清空 t_10_90_ms 与 TPS 防百万级伪值');
+  assert.equal(subMsCheck.steady_est_tps, null);
+  assert.equal(subMsCheck.sample_quality, SAMPLE_QUALITIES.BURSTY);
+
+  assert.deepEqual(computeOlsRegression([{ x: Number.NaN, y: 1 }, { x: 1, y: 2 }]), { slope: null, intercept: null, r2: null });
+  assert.equal(Number.isFinite(computeDupNgramRatio(highEntropyText, Number.NaN)), true);
+
+  // 跨字段不变量与枚举必红
+  assert.throws(() => assertSampleReportContract({ ...validCompleted, requested_model: 'unknown_model' }), /requested_model 必须为白名单/);
+  assert.throws(() => assertSampleReportContract({ ...validCompleted, mode: 'invalid_mode' }), /mode 必须为白名单/);
+  assert.throws(() => assertSampleReportContract({ ...validCompleted, ols_r2: 1.5 }), /ols_r2 必须在 \[0, 1\]/);
+  assert.throws(() => assertSampleReportContract({ ...validCompleted, skip_or_error_reason: 'unknown' }), /completed 时 skip_or_error_reason 必须为 null/);
+  assert.throws(() => assertSampleReportContract({ ...validSkip, skip_or_error_reason: null }), /skip_or_error_reason 不得为 null/);
+});
+
+test('V2.2 渠道 B RunnerEngine 心跳 speed_probes 硬准入、单槽锁、applied:false 幂等、503 禁重发、429 透传与本地桥 probe-speed', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superswarm-v22-speed-'));
+  const gw = new MockGatewayServer({ earlyCloseVerified: true });
+  await gw.start();
+
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-v22',
+      runnerToken: 'test-runner-token',
+      logicalIngressUrls: [gw.baseUrl],
+      allowHttpLocalhost: true,
+      maxBrowserPages: 2,
+      minAvailRamMb: 3584,
+      slots: [
+        { slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true },
+        { slot_id: 'gemini-2', cdp_port: 19231, keep_warm: false },
+      ],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    ledger.load();
+
+    let mockAvailRamMb = 6400;
+    const memoryGuard = {
+      evaluateAdmission: () => ({
+        totalRamMb: 24120,
+        availRamMb: mockAvailRamMb,
+        memLoadPct: 70,
+        minAvailRamMb: 3584,
+        admitNewDispatch: mockAvailRamMb >= 3584,
+        memoryPressure: mockAvailRamMb >= 3584 ? 'normal' : 'high',
+        source: 'mock',
+      }),
+    };
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+
+    // 生成足够高熵长文用于 Mock adapter 返回（互异段落避免 4-gram 碰撞）
+    const highEntropyText = [
+      '高海拔液冷机房两相沸腾微通道压降在低气压下临界热流密度左移，需借助入口过冷度与出口节流阀协同抑制干涸失稳。',
+      '自动化岸桥在海岸强阵风突袭时易诱发吊具双摆剧烈振荡，融合小车加速度前馈与钢丝绳倾角微分阻尼器可压低对位余振。',
+      '低轨遥感星座星间激光链路捕获阶段受飞轮微振动频谱干扰，通过粗精两级复合伺服与带宽解耦可稳住微弧度指向精度。',
+      '超临界二氧化碳布雷顿循环压缩机逼近拟临界区时密度剧变，喘振边界控制须实时融合进出口焓熵测量并打开回流旁通。',
+      '固态锂金属电池循环中负极孔隙塌缩与局部电流拥挤相互作用，构筑亲锂梯度缓冲层配合恒定外部堆叠压强可推迟枝晶穿刺。',
+      '极紫外光刻掩模多层反射镜沉积残余应力引发亚纳米面形翘曲，依托背面离子束补偿与静电吸盘分区吸附可削弱套刻漂移。',
+      '深水漂浮式风电平台面临波浪与湍流风场非线性耦合载荷，悬链线系泊缆张力峰值管理须借助桨距前馈抑制纵摇共振现象。',
+      '超导磁悬浮列车高速冲入长大隧道瞬间激发强烈气动微压波，在车头导流罩优化外还需主动电磁阻尼平抑悬浮间隙高频冲击。',
+      '裂隙岩体多相地下水渗流数值求解常因渗透率跨量级跃变发散，采用混合有限体积与局部网格自适应加密可在守恒前提收敛。',
+      '多舱室冷链集装箱遭遇供电中断时靠相变蓄冷板维持恒温区间，精细刻画门框热桥漏冷路径并优化风道回风比例可延保冷。',
+      '高密度柔性电路板微盲孔脉冲反向电镀受孔内传质边界层制约，调整正负脉冲占空比与整平剂扩散速率可避免孔口过早封堵。',
+      '深海遥控作业机器人光电复合脐带缆在洋流剪切下产生涡激振动，交错排布螺旋列板与浮力块间距能够打断漩涡脱落降疲劳。',
+      '宽禁带碳化硅牵引逆变器超高开关斜率激发出强烈共模干扰噪声，合理布置母排叠层消除寄生电感并匹配纳米晶磁芯扼流圈。',
+      '地下综合管廊分布式光纤声学监测易受路面重卡低频震动误报，构建时空频谱特征提取与多尺度小波降噪门限可甄别施工。',
+      '航空发动机单晶涡轮叶片气膜冷却微孔采用皮秒激光旋切加工，精准调控辅助气体背压与脉冲能量密度可削薄孔壁重铸层。',
+      '原子力显微镜轻敲模式悬臂梁在高湿空气液桥下呈现双稳态频移，采用锁相环频率跟踪叠加振幅补偿电路能提升形貌保真。',
+      '区域配电网高比例分布式光伏接入引发午间节点电压越限倒送，协调储能逆变器无功下垂曲线与有载调压分接头可平滑越界。',
+      '海底高压直流输电电缆长距离故障行波测距受导体色散衰减畸变，引入双端北斗同步授时与小波模极大值标定可将定位误差收窄。',
+      '大型射电望远镜主动反射面促动器阵列在昼夜温差下发生热变形，结合激光全站仪靶标实时测量反演面板位移可恢复焦面增益。',
+      '工业级氨燃料船用低速二冲程主机面临燃烧迟滞与未燃氨逃逸难题，采用高压微引燃柴油策略配选择性催化还原可兼顾排放。',
+    ].join('');
+    const highLen = Array.from(highEntropyText).length;
+    const steadySamples = Array.from({ length: 16 }, (_, i) => ({
+      t_ms: 500 + (i + 1) * 200,
+      answer_chars: Math.round((highLen * (i + 1)) / 16),
+    }));
+
+    let inFlightBarrier = null;
+    let inFlightEntered = null;
+    let nextMockBehavior = 'ok';
+    let mockRunCount = 0;
+
+    const adapter = {
+      runSpeedSamplePage: async ({ requestedModel }) => {
+        mockRunCount += 1;
+        if (inFlightEntered) {
+          inFlightEntered();
+          inFlightEntered = null;
+        }
+        if (inFlightBarrier) {
+          await inFlightBarrier;
+        }
+        if (nextMockBehavior === 'rate_limited') {
+          return {
+            outcome: SAMPLE_OUTCOMES.FAILED,
+            skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED,
+          };
+        }
+        return {
+          observedModel: requestedModel,
+          samples: steadySamples,
+          answerText: highEntropyText,
+          tReqMs: 100,
+          tThinkMs: 320,
+          tAnswerMs: 700,
+          tDomEndMs: 3700,
+          tNetEndMs: 3500,
+        };
+      },
+    };
+
+    const driver = new GeminiDriver({ config: cfg, chromePool, eventLogger, pageAdapter: adapter });
+    const gateway = new GatewayClient({ config: cfg });
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver,
+      eventLogger,
+    });
+    await engine.registerAndReconcile();
+    engine.running = true;
+
+    // 场景 A：心跳下发 speed_probes + 运行期间检查 browser_active_pages=1、gemini-1=busy、gemini-2=ready、第二路同时下发必 skipped(slot_busy)
+    let releaseBarrier;
+    inFlightBarrier = new Promise((r) => { releaseBarrier = r; });
+    const enteredPromise = new Promise((r) => { inFlightEntered = r; });
+
+    gw.queueSpeedProbe('runner-v22', {
+      probe_id: 'spd_live_1',
+      slot_id: 'gemini-1',
+      requested_model: '4_carbon',
+      mode: 'chat',
+      prompt_profile: 'high_entropy_zh_v1',
+      target_tokens: 2000,
+      max_duration_sec: 120,
+      expires_at: Date.now() + 60000,
+    });
+
+    const hb1Promise = engine.runHeartbeatOnce({ waitForSpeedProbes: true });
+    await enteredPromise;
+
+    // 运行期间严格核验单槽锁、browser_active_pages 计数与另一槽仍可接业务单
+    const midStatus = engine.getLocalStatusSnapshot();
+    assert.equal(midStatus.counters.browser_active_pages, 1, '测速进行中必须计入 browser_active_pages');
+    assert.equal(midStatus.slots.find((s) => s.slot_id === 'gemini-1').probing_speed, true);
+    assert.equal(engine.isSlotAvailableForPull('gemini-1'), false);
+    assert.equal(engine.isSlotAvailableForPull('gemini-2'), true, '单槽测速绝不可锁死另一空闲槽');
+    const gwSnaps = engine.getGatewaySlotSnapshots();
+    assert.equal(gwSnaps.find((s) => s.slot_id === 'gemini-1').state, SLOT_STATES.BUSY);
+    assert.equal(gwSnaps.find((s) => s.slot_id === 'gemini-2').state, SLOT_STATES.READY);
+
+    // 此时若对 gemini-2 也触发测速（双槽同锁反例）必须立刻跳过报 slot_busy
+    const secondConcurrent = await engine.handleSpeedProbe({
+      probe_id: 'spd_concurrent_reject',
+      slot_id: 'gemini-2',
+      requested_model: '4_neon',
+      mode: 'chat',
+      prompt_profile: 'high_entropy_zh_v1',
+      target_tokens: 2000,
+      max_duration_sec: 120,
+      expires_at: Date.now() + 60000,
+    });
+    assert.equal(secondConcurrent.probed, false);
+    assert.equal(secondConcurrent.skipped, SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_BUSY);
+    assert.equal(secondConcurrent.report.outcome, SAMPLE_OUTCOMES.SKIPPED);
+    assert.equal(secondConcurrent.report.sample_quality, SAMPLE_QUALITIES.SKIPPED);
+
+    // 测速期间 handleLease 收到同槽租约（长轮询 TOCTOU 反例）必须被拦截报 SLOT_NOT_AVAILABLE
+    const toctouLeaseRes = await engine.handleLease({
+      task_id: 'task_toctou_during_speed',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      slot_fence_gen: 1,
+      action_kind: 'new_chat',
+      message_seq: 0,
+      op_id: 'op_toctou_speed',
+      mode: 'task',
+      model: '4_carbon',
+      prompt: '不应撞车的租约',
+    });
+    assert.equal(toctouLeaseRes.status, 'slot_not_available');
+
+    // 测速期间非保活槽受 isSlotProtected 保护且 closeSlotBrowser 遇 readonly/activeTask/manualLogin 绝不强杀
+    const slot2Rec = chromePool.getSlot('gemini-2');
+    let killTreeCalls = 0;
+    slot2Rec.ownedProcess = true;
+    slot2Rec.browserRunning = true;
+    slot2Rec.lastActiveAt = Date.now() - 999999;
+    slot2Rec.handle = { isAlive: () => true, killTree: async () => { killTreeCalls += 1; } };
+    chromePool.acquireReadonly('gemini-2');
+    assert.equal(await chromePool.closeSlotBrowser('gemini-2'), false, '持有 readonly 引用时 closeSlotBrowser 绝不可 killTree');
+    chromePool.releaseReadonly('gemini-2');
+    const reapedProtected = await chromePool.reapIdleBrowsers(Date.now(), { isSlotProtected: (sid) => sid === 'gemini-2' });
+    assert.deepEqual(reapedProtected, [], '受 isSlotProtected 保护的槽位绝不可被闲置回收');
+    assert.equal(killTreeCalls, 0);
+    slot2Rec.ownedProcess = false;
+    slot2Rec.browserRunning = false;
+    slot2Rec.handle = null;
+
+    // 放行第一路采样完成
+    releaseBarrier();
+    inFlightBarrier = null;
+    await hb1Promise;
+
+    assert.equal(engine.getLocalStatusSnapshot().counters.browser_active_pages, 0, '采样结束后 browser_active_pages 必归 0');
+    assert.equal(ledger.buildReconcileItems().length, 0, '测速采样严禁污染业务账本 runner-ledger.json');
+    const okRec = gw.sampleReports.find((r) => r.body.probe_id === 'spd_live_1');
+    assert.ok(okRec, '应已上报 spd_live_1');
+    assert.equal(okRec.sampleRef, 'spd_live_1');
+    assert.equal(okRec.body.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    assert.equal(okRec.body.sample_quality, SAMPLE_QUALITIES.OK);
+    assert.equal(okRec.body.observed_model, '4_carbon');
+
+    // 场景 B：硬准入门禁全量必红反例（probe_expired / ram_below_threshold / queue_not_empty / slot_not_ready）
+    const expiredRes = await engine.handleSpeedProbe({
+      probe_id: 'spd_expired',
+      slot_id: 'gemini-1',
+      requested_model: '4_carbon',
+      mode: 'chat',
+      prompt_profile: 'high_entropy_zh_v1',
+      expires_at: Date.now() - 5000,
+    });
+    assert.equal(expiredRes.skipped, SAMPLE_SKIP_OR_ERROR_REASONS.PROBE_EXPIRED);
+
+    // expires_at=0 / 非法字符串必须 Fail-Closed 判 probe_expired
+    const badExp0 = await engine.handleSpeedProbe({
+      probe_id: 'spd_exp_zero',
+      slot_id: 'gemini-1',
+      requested_model: '4_carbon',
+      mode: 'chat',
+      prompt_profile: 'high_entropy_zh_v1',
+      expires_at: 0,
+    });
+    assert.equal(badExp0.skipped, SAMPLE_SKIP_OR_ERROR_REASONS.PROBE_EXPIRED);
+    const badExpStr = await engine.handleSpeedProbe({
+      probe_id: 'spd_exp_bad_str',
+      slot_id: 'gemini-1',
+      requested_model: '4_carbon',
+      mode: 'chat',
+      prompt_profile: 'high_entropy_zh_v1',
+      expires_at: 'not-a-date',
+    });
+    assert.equal(badExpStr.skipped, SAMPLE_SKIP_OR_ERROR_REASONS.PROBE_EXPIRED);
+
+    // 心跳简写 queued: 2 也必判 queue_not_empty；BUSY 槽位必判 slot_busy；同拍 reservedSlots 优先让位
+    const queuedShortRes = await engine.handleSpeedProbe(
+      {
+        probe_id: 'spd_queued_short',
+        slot_id: 'gemini-1',
+        requested_model: '4_carbon',
+        mode: 'chat',
+        prompt_profile: 'high_entropy_zh_v1',
+        expires_at: Date.now() + 60000,
+      },
+      { heartbeatResp: { queued: 2 }, reportToGateway: false },
+    );
+    assert.equal(queuedShortRes.skipped, SAMPLE_SKIP_OR_ERROR_REASONS.QUEUE_NOT_EMPTY);
+
+    const reservedRes = await engine.handleSpeedProbe(
+      {
+        probe_id: 'spd_reserved_by_approval',
+        slot_id: 'gemini-1',
+        requested_model: '4_carbon',
+        mode: 'chat',
+        prompt_profile: 'high_entropy_zh_v1',
+        expires_at: Date.now() + 60000,
+      },
+      { reservedSlots: new Set(['gemini-1']), reportToGateway: false },
+    );
+    assert.equal(reservedRes.skipped, SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_BUSY);
+
+    chromePool.markSlotBusy('gemini-1', 'task_hold_busy');
+    const busySlotRes = await engine.handleSpeedProbe(
+      {
+        probe_id: 'spd_busy_slot',
+        slot_id: 'gemini-1',
+        requested_model: '4_carbon',
+        mode: 'chat',
+        prompt_profile: 'high_entropy_zh_v1',
+        expires_at: Date.now() + 60000,
+      },
+      { reportToGateway: false },
+    );
+    assert.equal(busySlotRes.skipped, SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_BUSY);
+    chromePool.markSlotIdle('gemini-1', 'task_hold_busy');
+
+    mockAvailRamMb = 4200; // 高于普通业务 3584，但低于测速红线 4608！
+    const lowRamRes = await engine.handleSpeedProbe({
+      probe_id: 'spd_low_ram',
+      slot_id: 'gemini-1',
+      requested_model: '4_carbon',
+      mode: 'chat',
+      prompt_profile: 'high_entropy_zh_v1',
+      expires_at: Date.now() + 60000,
+    });
+    assert.equal(lowRamRes.skipped, SAMPLE_SKIP_OR_ERROR_REASONS.RAM_BELOW_THRESHOLD);
+    mockAvailRamMb = 6400;
+
+    gw.heartbeatQueuedCount = 2;
+    gw.queueSpeedProbe('runner-v22', {
+      probe_id: 'spd_queue_busy',
+      slot_id: 'gemini-1',
+      requested_model: '4_carbon',
+      mode: 'chat',
+      prompt_profile: 'high_entropy_zh_v1',
+      expires_at: Date.now() + 60000,
+    });
+    await engine.runHeartbeatOnce({ waitForSpeedProbes: true });
+    gw.heartbeatQueuedCount = 0;
+    const qRec = gw.sampleReports.find((r) => r.body.probe_id === 'spd_queue_busy');
+    assert.equal(qRec.body.outcome, SAMPLE_OUTCOMES.SKIPPED);
+    assert.equal(qRec.body.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.QUEUE_NOT_EMPTY);
+
+    chromePool.pauseSlot('gemini-2', SLOT_STATES.REAUTH_PAUSED, 'reauth_test');
+    const pausedRes = await engine.handleSpeedProbe({
+      probe_id: 'spd_slot_paused',
+      slot_id: 'gemini-2',
+      requested_model: '4_neon',
+      mode: 'chat',
+      prompt_profile: 'high_entropy_zh_v1',
+      expires_at: Date.now() + 60000,
+    });
+    assert.equal(pausedRes.skipped, SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_NOT_READY);
+
+    // 场景 C：核心回 {ok:true, applied:false} 幂等消费，绝不重跑
+    gw.nextSampleReportNotAppliedOnce = true;
+    const runsBeforeAppliedFalse = mockRunCount;
+    const notAppliedRes = await engine.handleSpeedProbe({
+      probe_id: 'spd_not_applied',
+      slot_id: 'gemini-1',
+      requested_model: '4_hydrogen',
+      mode: 'chat',
+      prompt_profile: 'high_entropy_zh_v1',
+      target_tokens: 2000,
+      expires_at: Date.now() + 60000,
+    });
+    assert.equal(notAppliedRes.reported, true);
+    assert.equal(notAppliedRes.applied, false);
+    assert.equal(mockRunCount, runsBeforeAppliedFalse + 1, 'applied:false 后绝不可重跑');
+
+    // 场景 D：503 遇双入口配置严格 failoverOnError=false，绝不跨入口重试 + X-Sample-Ref 不一致必红拦截
+    const dualClient = new GatewayClient({
+      config: { ...cfg, logicalIngressUrls: [gw.baseUrl, gw.baseUrl] },
+    });
+    await assert.rejects(
+      () => dualClient.reportSample(okRec.body, { sampleRef: 'mismatch_probe_id' }),
+      /X-Sample-Ref/,
+      'sampleRef 与 report.probe_id 不一致时必须拒绝发包',
+    );
+    gw.failNextRequestCount = 1;
+    const reqBefore503 = gw.requests.length;
+    await assert.rejects(
+      () => dualClient.reportSample(okRec.body),
+      /503/,
+    );
+    assert.equal(gw.failNextRequestCount, 0);
+    assert.equal(gw.requests.length, reqBefore503, 'sample_report 遇 503 严禁跨入口重试');
+    dualClient.destroy();
+
+    // 场景 D2（P0-NEW 端到端必红回归）：真实启动 runPullLoop 挂起含 ['gemini-1','gemini-2'] 的 pull_lease，
+    // 期间触发 gemini-1 测速 -> 必须刷新旧长轮询、runPullLoop 绝不退出、立即重发仅含 ['gemini-2'] 的 pull_lease，测速完毕再恢复双槽！
+    chromePool.resumeSlot('gemini-2');
+    const pullSlotSnapshots = [];
+    let holdFirstPullResolve = null;
+    let holdSpeedResolve = null;
+    let firstPullStartedResolve = null;
+    const firstPullStarted = new Promise((r) => { firstPullStartedResolve = r; });
+    let secondPullStartedResolve = null;
+    const secondPullStarted = new Promise((r) => { secondPullStartedResolve = r; });
+    let thirdPullStartedResolve = null;
+    const thirdPullStarted = new Promise((r) => { thirdPullStartedResolve = r; });
+    const origPullLease = gateway.pullLease.bind(gateway);
+    gateway.pullLease = async (payload = {}) => {
+      const { availableSlotIds = [], signal } = payload;
+      const slotsCopy = [...availableSlotIds].sort();
+      pullSlotSnapshots.push(slotsCopy);
+      const callIdx = pullSlotSnapshots.length;
+      if (callIdx === 1) firstPullStartedResolve?.();
+      if (callIdx === 2) secondPullStartedResolve?.();
+      if (callIdx === 3) thirdPullStartedResolve?.();
+      return new Promise((resolve, reject) => {
+        const onAbort = () => {
+          const e = new Error('aborted');
+          e.code = 'ABORT_ERR';
+          reject(e);
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+        if (callIdx === 1) {
+          holdFirstPullResolve = () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve({ lease: null });
+          };
+        } else if (callIdx >= 3) {
+          // 第 3 次拿到恢复后的双槽即可放行准备停循环
+          setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve({ lease: null });
+          }, 15);
+        }
+      });
+    };
+    const origAdapterSpeedFn = adapter.runSpeedSamplePage;
+    adapter.runSpeedSamplePage = async (opts) => {
+      await new Promise((r) => { holdSpeedResolve = r; });
+      return origAdapterSpeedFn(opts);
+    };
+    engine.running = true;
+    engine.abortController = new AbortController();
+    let pullLoopExitedEarly = false;
+    const pullLoopPromise = engine.runPullLoop().then(() => {
+      pullLoopExitedEarly = true;
+    });
+    await firstPullStarted;
+    assert.deepEqual(pullSlotSnapshots[0], ['gemini-1', 'gemini-2']);
+    const liveProbePromise = engine.handleSpeedProbe({
+      probe_id: 'spd_pull_loop_refresh',
+      slot_id: 'gemini-1',
+      requested_model: '4_carbon',
+      mode: 'chat',
+      prompt_profile: 'high_entropy_zh_v1',
+      expires_at: Date.now() + 60000,
+    });
+    await Promise.race([
+      secondPullStarted,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('测速中止旧长轮询后 runPullLoop 退出或未重发 pull_lease')), 2500)),
+    ]);
+    assert.equal(pullLoopExitedEarly, false, '测速中止旧长轮询后 runPullLoop 绝不可退出');
+    assert.deepEqual(pullSlotSnapshots[1], ['gemini-2'], '第 2 次 pull_lease 必须精确剔除正在测速的 gemini-1');
+    holdSpeedResolve?.();
+    const liveProbeRes = await liveProbePromise;
+    assert.equal(liveProbeRes.probed, true);
+    await Promise.race([
+      thirdPullStarted,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('测速结束后未唤醒重发恢复双槽 pull_lease')), 2500)),
+    ]);
+    assert.deepEqual(pullSlotSnapshots[2], ['gemini-1', 'gemini-2'], '测速结束后必须立刻恢复双槽 pull_lease');
+    engine.running = false;
+    engine.abortController.abort();
+    await pullLoopPromise;
+    engine.running = true;
+    engine.abortController = new AbortController();
+    gateway.pullLease = origPullLease;
+    adapter.runSpeedSamplePage = origAdapterSpeedFn;
+    holdFirstPullResolve?.();
+
+    // 场景 D2b：业务初始领单防 Canvas 忘交卷护栏（仅 new_chat 幂等附加，不影响 follow_up 与 chat 测速探针）
+    const guarded = appendDeliveryGuardrailToInitialPrompt('请通过 @Superswarm Mcp 认领任务 task_x', ACTION_KINDS.NEW_CHAT);
+    assert.ok(guarded.includes('严禁把最终成果仅留在网页正文或 Canvas 中而不落盘'));
+    assert.ok(guarded.includes('workspace_write_chunk'));
+    assert.ok(guarded.includes('complete_task'));
+    assert.equal(
+      appendDeliveryGuardrailToInitialPrompt(guarded, ACTION_KINDS.NEW_CHAT),
+      guarded,
+      '重复调用应保持幂等不重复追加',
+    );
+    assert.equal(
+      appendDeliveryGuardrailToInitialPrompt('请继续交卷', ACTION_KINDS.FOLLOW_UP),
+      '请继续交卷',
+      'follow_up 不应附加初始领单护栏',
+    );
+    const speedPromptCheck = buildSpeedSamplePrompt({ targetTokens: 1200 });
+    assert.ok(!speedPromptCheck.includes('complete_task') && !speedPromptCheck.includes('Canvas'), 'chat 测速探针不得含业务护栏');
+
+    // 场景 D2c：GeminiSpeedSampler 独立入口对非法 requestedModel 与非 chat 模式须返回 skipped 合规报告绝不抛 ReferenceError
+    const badModelSamplerRes = await engine.speedSampler.runSpeedSample({
+      sessionGen: 1,
+      probeId: 'spd_invalid_model',
+      slotId: 'gemini-1',
+      requestedModel: 'invalid_model',
+      mode: 'chat',
+    });
+    assert.equal(badModelSamplerRes.report.outcome, SAMPLE_OUTCOMES.SKIPPED);
+    assert.equal(badModelSamplerRes.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_NOT_READY);
+    assert.doesNotThrow(() => assertSampleReportContract(badModelSamplerRes.report));
+    const badModeSamplerRes = await engine.speedSampler.runSpeedSample({
+      sessionGen: 1,
+      probeId: 'spd_invalid_mode',
+      slotId: 'gemini-1',
+      requestedModel: '4_carbon',
+      mode: 'task',
+    });
+    assert.equal(badModeSamplerRes.report.outcome, SAMPLE_OUTCOMES.SKIPPED);
+    assert.equal(badModeSamplerRes.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_NOT_READY);
+    assert.doesNotThrow(() => assertSampleReportContract(badModeSamplerRes.report));
+
+    // 场景 D3：新版 StyleX Island 审批卡（isIslandConfirmationCard=true）四重白名单单元正反例
+    const islandSandboxCwd = ['', 'home', 'spark', 'work'].join('/');
+    const islandEval = evaluateApprovalCards([
+      {
+        cardIndex: 0,
+        cardVariant: 'island_action_card',
+        isRemyConfirmationCard: false,
+        isIslandConfirmationCard: true,
+        visible: true,
+        inSidenav: false,
+        titleText: '运行命令',
+        bodyRowText: 'This action has been flagged as potentially unsafe.',
+        detailsText: `Cwd: ${islandSandboxCwd}\nrm -rf /tmp/old`,
+        buttons: [
+          { text: '不允许', visible: true, disabled: true, isPrimary: false, isSecondary: true },
+          { text: '允许', visible: true, disabled: true, isPrimary: true, isSecondary: false },
+        ],
+      },
+      {
+        cardIndex: 1,
+        cardVariant: 'island_action_card',
+        isRemyConfirmationCard: false,
+        isIslandConfirmationCard: true,
+        visible: true,
+        inSidenav: false,
+        titleText: '运行命令',
+        bodyRowText: 'This action has been flagged as potentially unsafe.',
+        detailsText: `Cwd: ${islandSandboxCwd}\nrm -rf /tmp/active`,
+        buttons: [
+          { text: '不允许', visible: true, disabled: false, isPrimary: false, isSecondary: true },
+          { text: '允许', visible: true, disabled: false, isPrimary: true, isSecondary: false },
+        ],
+      },
+    ]);
+    assert.equal(islandEval.hasActiveApproval, true);
+    assert.equal(islandEval.canAutoApprove, true);
+    assert.equal(islandEval.approvalKind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND);
+    assert.equal(islandEval.targetCardIndex, 1);
+    assert.equal(islandEval.approveButtonText, '允许');
+
+    const islandNonSandboxEval = evaluateApprovalCards([
+      {
+        cardIndex: 0,
+        cardVariant: 'island_action_card',
+        isRemyConfirmationCard: false,
+        isIslandConfirmationCard: true,
+        visible: true,
+        inSidenav: false,
+        titleText: 'Gmail',
+        bodyRowText: 'Google Account OAuth',
+        detailsText: 'send email',
+        buttons: [
+          { text: '不允许', visible: true, disabled: false, isPrimary: false, isSecondary: true },
+          { text: '允许', visible: true, disabled: false, isPrimary: true, isSecondary: false },
+        ],
+      },
+    ]);
+    assert.equal(islandNonSandboxEval.hasActiveApproval, true);
+    assert.equal(islandNonSandboxEval.canAutoApprove, false);
+    assert.equal(islandNonSandboxEval.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+
+    // 场景 E：真实限流 429 必精准透传 rate_limited
+    nextMockBehavior = 'rate_limited';
+    const rateRes = await engine.handleSpeedProbe({
+      probe_id: 'spd_rate_429',
+      slot_id: 'gemini-1',
+      requested_model: '4_carbon',
+      mode: 'chat',
+      prompt_profile: 'high_entropy_zh_v1',
+      expires_at: Date.now() + 60000,
+    });
+    assert.equal(rateRes.probed, false);
+    assert.equal(rateRes.report.outcome, SAMPLE_OUTCOMES.FAILED);
+    assert.equal(rateRes.report.skip_or_error_reason, SAMPLE_SKIP_OR_ERROR_REASONS.RATE_LIMITED);
+    nextMockBehavior = 'ok';
+
+    // 场景 F：本地管理桥 POST /slots/gemini-1/probe-speed 手动维护入口（默认不上报网关）
+    const reportsBeforeBridge = gw.sampleReports.length;
+    const bridge = new LocalBridgeServer({
+      host: '127.0.0.1',
+      port: 0,
+      allowCustomPorts: true,
+      getStatus: () => engine.getLocalStatusSnapshot(),
+      getSlots: () => chromePool.getDetailedLocalStatus(),
+      onProbeSpeed: (sid, opts) => engine.probeSpeedOnDemand(sid, opts),
+      eventLogger,
+    });
+    const addr = await bridge.start();
+    try {
+      const resp = await fetch(`http://${addr.host}:${addr.port}/slots/gemini-1/probe-speed?model=4_neon&targetTokens=2000`, { method: 'POST' });
+      assert.equal(resp.status, 200);
+      const body = await resp.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.probed, true);
+      assert.equal(body.report.observed_model, '4_neon');
+      assert.equal(body.report.sample_quality, SAMPLE_QUALITIES.OK);
+      assert.equal(gw.sampleReports.length, reportsBeforeBridge, '本地桥默认仅返回脱敏结果不主动上报网关');
+    } finally {
+      await bridge.stop();
+    }
+
+    assert.equal(gw.privacyViolations.length, 0, 'V2.2 全部出站载荷必须 0 隐私泄露');
+    engine.running = false;
+    gateway.destroy();
   } finally {
     await gw.stop();
     fs.rmSync(tmpRoot, { recursive: true, force: true });

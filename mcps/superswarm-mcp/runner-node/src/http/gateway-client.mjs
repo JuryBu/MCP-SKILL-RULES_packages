@@ -12,6 +12,10 @@ import {
   GEMINI_MODELS,
   GEMINI_MODES,
   PROTOCOL_VERSION,
+  SAMPLE_OUTCOMES,
+  SAMPLE_QUALITIES,
+  SAMPLE_SKIP_OR_ERROR_REASONS,
+  SPEED_SAMPLE_DEFAULTS,
 } from '../constants.mjs';
 import { assertQuotaObservationContract } from '../browser/quota-parser.mjs';
 import { LogicalIngressHttpClient } from './ipv4-client.mjs';
@@ -30,6 +34,174 @@ const ALLOWED_APPROVAL_REPORT_KEYS = new Set([
 ]);
 const ALLOWED_APPROVAL_OUTCOMES = new Set(Object.values(APPROVAL_OUTCOMES));
 const ALLOWED_APPROVAL_KINDS = new Set(Object.values(APPROVAL_KINDS));
+const ALLOWED_SAMPLE_REPORT_KEYS = new Set([
+  'session_gen',
+  'probe_id',
+  'slot_id',
+  'requested_model',
+  'observed_model',
+  'mode',
+  'prompt_profile',
+  'outcome',
+  'sample_quality',
+  'skip_or_error_reason',
+  't_req_to_think_ms',
+  't_req_to_answer_ms',
+  't_10_90_ms',
+  't_total_ms',
+  'render_lag_ms',
+  'first_chunk_chars',
+  'chunk_count',
+  'max_chunk_jump_ratio',
+  'ols_r2',
+  'answer_chars',
+  'chars_cjk',
+  'chars_ascii',
+  'utf8_bytes',
+  'tokenizer_version',
+  'est_tokens',
+  'steady_cps',
+  'steady_est_tps',
+  'dup_ngram_ratio',
+  'observed_at',
+]);
+const ALLOWED_SAMPLE_OUTCOMES = new Set(Object.values(SAMPLE_OUTCOMES));
+const ALLOWED_SAMPLE_QUALITIES = new Set(Object.values(SAMPLE_QUALITIES));
+const ALLOWED_SAMPLE_SKIP_OR_ERROR_REASONS = new Set(Object.values(SAMPLE_SKIP_OR_ERROR_REASONS));
+const SAMPLE_NULLABLE_INT_FIELDS = [
+  't_req_to_think_ms',
+  't_req_to_answer_ms',
+  't_10_90_ms',
+  't_total_ms',
+  'render_lag_ms',
+  'first_chunk_chars',
+  'chunk_count',
+  'answer_chars',
+  'chars_cjk',
+  'chars_ascii',
+  'utf8_bytes',
+  'est_tokens',
+];
+const SAMPLE_NULLABLE_FLOAT_FIELDS = [
+  'max_chunk_jump_ratio',
+  'ols_r2',
+  'steady_cps',
+  'steady_est_tps',
+  'dup_ngram_ratio',
+];
+
+/**
+ * 严格校验 POST /runner/v1/sample_report 29 键脱敏契约与组合不变量（严禁任何原文、URL、路径或多余键）。
+ */
+export function assertSampleReportContract(payload, currentPath = '$') {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error(`协议契约拦截：${currentPath} 必须为纯对象`);
+  }
+  const keys = Object.keys(payload);
+  for (const key of keys) {
+    if (!ALLOWED_SAMPLE_REPORT_KEYS.has(key)) {
+      throw new Error(`协议契约拦截：sample_report 包含未授权字段 ${currentPath}.${key}`);
+    }
+  }
+  for (const requiredKey of ALLOWED_SAMPLE_REPORT_KEYS) {
+    if (!(requiredKey in payload)) {
+      throw new Error(`协议契约拦截：sample_report 缺少必填字段 ${currentPath}.${requiredKey}`);
+    }
+  }
+  if (!Number.isInteger(payload.session_gen) || payload.session_gen < 0) {
+    throw new Error(`协议契约拦截：${currentPath}.session_gen 必须为非负整数`);
+  }
+  for (const strKey of ['probe_id', 'slot_id', 'requested_model', 'mode', 'prompt_profile']) {
+    if (typeof payload[strKey] !== 'string' || !payload[strKey].trim()) {
+      throw new Error(`协议契约拦截：${currentPath}.${strKey} 必须为非空字符串`);
+    }
+  }
+  if (!ALLOWED_OBSERVED_MODELS.has(payload.requested_model)) {
+    throw new Error(`协议契约拦截：${currentPath}.requested_model 必须为白名单模型枚举，收到：${String(payload.requested_model)}`);
+  }
+  if (!ALLOWED_OBSERVED_MODES.has(payload.mode)) {
+    throw new Error(`协议契约拦截：${currentPath}.mode 必须为白名单模式枚举，收到：${String(payload.mode)}`);
+  }
+  if (payload.observed_model !== null && (typeof payload.observed_model !== 'string' || !ALLOWED_OBSERVED_MODELS.has(payload.observed_model))) {
+    throw new Error(`协议契约拦截：${currentPath}.observed_model 非法：${String(payload.observed_model)}`);
+  }
+  if (typeof payload.outcome !== 'string' || !ALLOWED_SAMPLE_OUTCOMES.has(payload.outcome)) {
+    throw new Error(`协议契约拦截：${currentPath}.outcome 非法：${String(payload.outcome)}`);
+  }
+  if (typeof payload.sample_quality !== 'string' || !ALLOWED_SAMPLE_QUALITIES.has(payload.sample_quality)) {
+    throw new Error(`协议契约拦截：${currentPath}.sample_quality 非法：${String(payload.sample_quality)}`);
+  }
+  if (
+    payload.skip_or_error_reason !== null &&
+    (typeof payload.skip_or_error_reason !== 'string' || !ALLOWED_SAMPLE_SKIP_OR_ERROR_REASONS.has(payload.skip_or_error_reason))
+  ) {
+    throw new Error(`协议契约拦截：${currentPath}.skip_or_error_reason 非法：${String(payload.skip_or_error_reason)}`);
+  }
+  if (payload.tokenizer_version !== SPEED_SAMPLE_DEFAULTS.TOKENIZER_VERSION) {
+    throw new Error(`协议契约拦截：${currentPath}.tokenizer_version 必须为 ${SPEED_SAMPLE_DEFAULTS.TOKENIZER_VERSION}`);
+  }
+  if (!Number.isInteger(payload.observed_at) || payload.observed_at <= 0) {
+    throw new Error(`协议契约拦截：${currentPath}.observed_at 必须为正整数 UTC epoch ms`);
+  }
+
+  for (const field of SAMPLE_NULLABLE_INT_FIELDS) {
+    const v = payload[field];
+    if (v !== null && (!Number.isInteger(v) || v < 0)) {
+      throw new Error(`协议契约拦截：${currentPath}.${field} 必须为非负整数或 null，收到：${String(v)}`);
+    }
+  }
+  for (const field of SAMPLE_NULLABLE_FLOAT_FIELDS) {
+    const v = payload[field];
+    if (v !== null && (typeof v !== 'number' || !Number.isFinite(v) || v < 0)) {
+      throw new Error(`协议契约拦截：${currentPath}.${field} 必须为非负有限数值或 null，收到：${String(v)}`);
+    }
+  }
+  for (const ratioField of ['ols_r2', 'max_chunk_jump_ratio', 'dup_ngram_ratio']) {
+    const v = payload[ratioField];
+    if (v !== null && v > 1) {
+      throw new Error(`协议契约拦截：${currentPath}.${ratioField} 必须在 [0, 1] 区间内，收到：${String(v)}`);
+    }
+  }
+
+  // 三态联动不变量与字符计数自洽守卫
+  if (payload.outcome === SAMPLE_OUTCOMES.COMPLETED) {
+    if (payload.skip_or_error_reason !== null) {
+      throw new Error(`协议契约拦截：outcome=completed 时 skip_or_error_reason 必须为 null`);
+    }
+    if (payload.sample_quality === SAMPLE_QUALITIES.FAILED || payload.sample_quality === SAMPLE_QUALITIES.SKIPPED) {
+      throw new Error(`协议契约拦截：outcome=completed 时 sample_quality 不得为 ${payload.sample_quality}`);
+    }
+    if (
+      payload.answer_chars !== null &&
+      payload.chars_cjk !== null &&
+      payload.chars_ascii !== null &&
+      payload.chars_cjk + payload.chars_ascii > payload.answer_chars
+    ) {
+      throw new Error(`协议契约拦截：chars_cjk + chars_ascii 超过 answer_chars`);
+    }
+  } else {
+    if (payload.outcome === SAMPLE_OUTCOMES.SKIPPED && payload.sample_quality !== SAMPLE_QUALITIES.SKIPPED) {
+      throw new Error(`协议契约拦截：outcome=skipped 时 sample_quality 必须为 skipped`);
+    }
+    if (
+      (payload.outcome === SAMPLE_OUTCOMES.FAILED || payload.outcome === SAMPLE_OUTCOMES.TIMEOUT) &&
+      payload.sample_quality !== SAMPLE_QUALITIES.FAILED
+    ) {
+      throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 sample_quality 必须为 failed`);
+    }
+    if (payload.skip_or_error_reason === null) {
+      throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 skip_or_error_reason 不得为 null`);
+    }
+    if (payload.observed_model !== null) {
+      throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 observed_model 必须为 null`);
+    }
+    for (const field of [...SAMPLE_NULLABLE_INT_FIELDS, ...SAMPLE_NULLABLE_FLOAT_FIELDS]) {
+      if (payload[field] !== null) {
+        throw new Error(`协议契约拦截：outcome=${payload.outcome} 时 ${field} 必须为 null`);
+      }
+    }
+  }
+}
 
 /**
  * 严格校验 POST /runner/v1/approval_report 6 键白名单契约与组合不变量（严禁任何命令原文、URL、路径或自由文本）。
@@ -443,6 +615,29 @@ export class GatewayClient {
       {
         failoverOnError: false,
         extraHeaders: { 'X-Approval-Ref': normalizedRef },
+      },
+    );
+  }
+
+  /**
+   * 9. POST /runner/v1/sample_report（V2.2 渠道 B 双锚流式测速严格 29 键脱敏上报）
+   * 严禁跨入口自动重试（failoverOnError: false），必带私有请求头 X-Sample-Ref: <probe_id> 供核心一次性幂等消费。
+   */
+  async reportSample(report, { sampleRef = null } = {}) {
+    const normalizedRef = String(sampleRef || report?.probe_id || '').trim();
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(normalizedRef)) {
+      throw new Error(`协议契约拦截：sample_report 缺少或非法 X-Sample-Ref（probe_id），收到：${normalizedRef}`);
+    }
+    if (normalizedRef !== String(report?.probe_id || '').trim()) {
+      throw new Error(`协议契约拦截：X-Sample-Ref（${normalizedRef}）必须与 report.probe_id（${String(report?.probe_id || '')}）严格一致`);
+    }
+    assertSampleReportContract(report);
+    return this.postJson(
+      '/runner/v1/sample_report',
+      report,
+      {
+        failoverOnError: false,
+        extraHeaders: { 'X-Sample-Ref': normalizedRef },
       },
     );
   }

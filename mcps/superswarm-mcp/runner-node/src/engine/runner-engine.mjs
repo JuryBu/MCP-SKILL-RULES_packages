@@ -18,17 +18,23 @@ import {
   APPROVAL_OUTCOMES,
   DEFAULTS,
   ERROR_CODES,
+  GEMINI_MODELS,
   GEMINI_MODES,
   MACHINE_ROLES,
   PROGRESS_PHASES,
   RECONCILE_ACTIONS,
+  SAMPLE_OUTCOMES,
+  SAMPLE_SKIP_OR_ERROR_REASONS,
   SLOT_STATES,
+  SPEED_SAMPLE_DEFAULTS,
 } from '../constants.mjs';
 import {
   FollowUpApprovalInterceptError,
   PageGeneratingBusyError,
   SlotPausedError,
 } from '../browser/gemini-driver.mjs';
+import { GeminiSpeedSampler } from '../sampling/gemini-speed-sampler.mjs';
+import { buildNonCompletedSampleReport } from '../sampling/speed-metrics.mjs';
 import { sanitizeStringValue } from '../storage/event-logger.mjs';
 import { TERMINAL_STATUSES } from '../storage/runner-ledger.mjs';
 
@@ -88,6 +94,24 @@ export function isSessionRenewRequired(errOrResp) {
   return errOrResp.statusCode === 401 || errOrResp.statusCode === 409;
 }
 
+const INITIAL_TASK_DELIVERY_GUARDRAIL =
+  '严禁把最终成果仅留在网页正文或 Canvas 中而不落盘；长任务每 3～5 分钟调一次 report_progress 或 heartbeat_task 保活，定稿务必通过 workspace_write_chunk 写入 outbox/ 并调用 complete_task 正式交卷。';
+
+/**
+ * 仅针对正常业务初始领单（new_chat）末尾幂等附加防 Canvas 忘交卷护栏，
+ * 绝不影响 follow_up/steer 续聊与 V2.2 chat 纯文本测速探针。
+ */
+export function appendDeliveryGuardrailToInitialPrompt(rawPrompt, actionKind) {
+  const base = String(rawPrompt ?? '');
+  if (actionKind !== ACTION_KINDS.NEW_CHAT || !base.trim()) {
+    return base;
+  }
+  if (base.includes('严禁把最终成果仅留在网页正文或 Canvas 中而不落盘')) {
+    return base;
+  }
+  return `${base.trimEnd()}\n\n${INITIAL_TASK_DELIVERY_GUARDRAIL}`;
+}
+
 export class RunnerEngine {
   constructor({
     config,
@@ -97,6 +121,7 @@ export class RunnerEngine {
     jobLauncher,
     chromePool,
     driver,
+    speedSampler = null,
     eventLogger,
     hooks = {},
     fastEmptyPullThresholdMs = 500,
@@ -152,6 +177,16 @@ export class RunnerEngine {
     this.slotApprovalProbeInFlight = new Set();
     // 正在执行审批巡检的任务集合（同任务防重入）
     this.taskApprovalProbeInFlight = new Set();
+    // 单槽正在执行 V2.2 无侵入纯文本流式测速采样的槽位集合（全机严守同刻最多 1 路测速、绝不同时锁双槽，计入 browser_active_pages）
+    this.slotSpeedProbeInFlight = new Set();
+    // 正在执行或已领的测速 probe_id 防重入集合
+    this.probeSpeedIdsInFlight = new Set();
+    this.speedSampler = speedSampler || new GeminiSpeedSampler({
+      config: this.config,
+      chromePool: this.chromePool,
+      driver: this.driver,
+      eventLogger: this.eventLogger,
+    });
     // 槽位上次尝试用量采样的时间戳（用于失败短冷却，防紧循环反复开页）
     this._lastQuotaProbeAttemptAt = new Map();
     // 追踪所有在途后台任务 Promise，供 stop() 排空
@@ -199,6 +234,7 @@ export class RunnerEngine {
       this.slotDispatchInFlight.has(slotId) ||
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId) ||
+      this.slotSpeedProbeInFlight.has(slotId) ||
       this.hasOpenPageOnSlot(slotId)
     ) {
       return false;
@@ -225,6 +261,7 @@ export class RunnerEngine {
       this.slotDispatchInFlight.has(slotId) ||
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId) ||
+      this.slotSpeedProbeInFlight.has(slotId) ||
       this.hasOpenPageOnSlot(slotId)
     ) {
       return false;
@@ -245,6 +282,7 @@ export class RunnerEngine {
         this.slotDispatchInFlight.has(snap.slot_id) ||
         this.slotQuotaProbeInFlight.has(snap.slot_id) ||
         this.slotApprovalProbeInFlight.has(snap.slot_id) ||
+        this.slotSpeedProbeInFlight.has(snap.slot_id) ||
         this.hasOpenPageOnSlot(snap.slot_id)
       ) {
         next = { ...snap, state: SLOT_STATES.BUSY };
@@ -285,12 +323,18 @@ export class RunnerEngine {
 
   evaluateAdmission() {
     const mem = this.memoryGuard.evaluateAdmission();
-    const activePages = this.driver.getActivePageCount();
+    const taskActivePages = this.driver.getActivePageCount();
+    const speedProbePages = this.slotSpeedProbeInFlight.size;
+    // V2.2 测速采样页计入对外汇报的 browser_active_pages，确保总开页预算真实可观测
+    const activePages = taskActivePages + speedProbePages;
     const openPageSlotIds = new Set();
     for (const item of this.activeLeases.values()) {
       if (this.driver.hasActivePage(item.taskId) && item.slotId) {
         openPageSlotIds.add(item.slotId);
       }
+    }
+    for (const sid of this.slotSpeedProbeInFlight) {
+      openPageSlotIds.add(sid);
     }
     let pendingOpeningSlots = 0;
     for (const sid of this.slotDispatchInFlight) {
@@ -343,6 +387,7 @@ export class RunnerEngine {
       dispatching: this.slotDispatchInFlight.has(slot.slot_id),
       probing_quota: this.slotQuotaProbeInFlight.has(slot.slot_id),
       probing_approval: this.slotApprovalProbeInFlight.has(slot.slot_id),
+      probing_speed: this.slotSpeedProbeInFlight.has(slot.slot_id),
       cloud_in_flight_count: cloudCountBySlot.get(slot.slot_id) || 0,
       quota_observation: typeof this.ledger?.getSlotQuota === 'function' ? this.ledger.getSlotQuota(slot.slot_id) : null,
     }));
@@ -385,7 +430,11 @@ export class RunnerEngine {
       this.draining = true;
       this.eventLogger?.emit('runner_drain_started', { reason });
     }
-    return { ok: true, draining: true, active_pages: this.driver.getActivePageCount() };
+    return {
+      ok: true,
+      draining: true,
+      active_pages: this.driver.getActivePageCount() + this.slotSpeedProbeInFlight.size,
+    };
   }
 
   /**
@@ -683,8 +732,8 @@ export class RunnerEngine {
    * 注意：steer_dispatches 异步入队执行，绝不阻塞心跳循环触发假离线；
    * 传 waitForSteers: true 时供同步单测等待本拍派出的 steer 全部执行完毕。
    */
-  async runHeartbeatOnce({ waitForSteers = false, waitForApprovalProbes = false } = {}) {
-    const p = this._runHeartbeatInternal({ waitForSteers, waitForApprovalProbes });
+  async runHeartbeatOnce({ waitForSteers = false, waitForApprovalProbes = false, waitForSpeedProbes = false } = {}) {
+    const p = this._runHeartbeatInternal({ waitForSteers, waitForApprovalProbes, waitForSpeedProbes });
     this.activeHeartbeatPromise = p;
     try {
       return await p;
@@ -765,6 +814,7 @@ export class RunnerEngine {
       this.slotDispatchInFlight.has(slotId) ||
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId) ||
+      this.slotSpeedProbeInFlight.has(slotId) ||
       this.hasOpenPageOnSlot(slotId)
     ) {
       return { probed: false, skipped: 'slot_busy' };
@@ -839,6 +889,7 @@ export class RunnerEngine {
         this.slotDispatchInFlight.has(sid) ||
         this.slotQuotaProbeInFlight.has(sid) ||
         this.slotApprovalProbeInFlight.has(sid) ||
+        this.slotSpeedProbeInFlight.has(sid) ||
         this.hasOpenPageOnSlot(sid)
       ) {
         results.push({
@@ -897,7 +948,7 @@ export class RunnerEngine {
     };
   }
 
-  async _runHeartbeatInternal({ waitForSteers = false, waitForApprovalProbes = false } = {}) {
+  async _runHeartbeatInternal({ waitForSteers = false, waitForApprovalProbes = false, waitForSpeedProbes = false } = {}) {
     const { admission, response: resp, heartbeatSeq: receivedHeartbeatSeq } = await this._sendHeartbeatPayload();
 
     if (isSessionRenewRequired(resp)) {
@@ -970,7 +1021,40 @@ export class RunnerEngine {
       await Promise.allSettled(approvalProbePromises);
     }
 
+    // V2.2 渠道 B 按需手动纯文本流式测速取样：单拍最多 1 条、绝不阻塞心跳主循环、严禁自动定时拉起；
+    // 同拍若有 approval_probes / steers 指向同槽，优先让位给高优先级业务巡检与续传
+    const reservedSlots = new Set();
+    for (const st of steers) {
+      const sid = st?.slot_id || (st?.task_id ? this.activeLeases.get(st.task_id)?.slotId : null);
+      if (sid) reservedSlots.add(sid);
+    }
+    for (const ap of approvalProbes) {
+      const sid =
+        ap?.slot_id ||
+        (ap?.task_id ? this.activeLeases.get(ap.task_id)?.slotId || this.ledger.getTask(ap.task_id)?.slot_id : null);
+      if (sid) reservedSlots.add(sid);
+    }
+
+    const speedProbes = Array.isArray(resp.speed_probes) ? resp.speed_probes.slice(0, 1) : [];
+    const speedProbePromises = [];
+    for (const sProbe of speedProbes) {
+      if (!sProbe || !sProbe.probe_id) continue;
+      const sp = this.trackBackgroundWork(
+        this.handleSpeedProbe(sProbe, { heartbeatResp: resp, reservedSlots, reportToGateway: true, allowLaunch: true }),
+      );
+      speedProbePromises.push(sp);
+    }
+    if (waitForSpeedProbes && speedProbePromises.length > 0) {
+      await Promise.allSettled(speedProbePromises);
+    }
+
     await this.chromePool.reapIdleBrowsers(Date.now(), {
+      isSlotProtected: (sid) =>
+        this.slotSpeedProbeInFlight.has(sid) ||
+        this.slotDispatchInFlight.has(sid) ||
+        this.slotQuotaProbeInFlight.has(sid) ||
+        this.slotApprovalProbeInFlight.has(sid) ||
+        this.hasOpenPageOnSlot(sid),
       beforeReapSlot: async (sid) => {
         // 临闲置关闭前最后搭一趟顺风车采样（仅活槽且已到采样周期，绝不唤醒休眠槽）
         const probeRes = await this.maybePiggybackQuotaProbe(sid, { reason: 'before_idle_reap' });
@@ -997,6 +1081,7 @@ export class RunnerEngine {
           !this.slotDispatchInFlight.has(sid) &&
           !this.slotQuotaProbeInFlight.has(sid) &&
           !this.slotApprovalProbeInFlight.has(sid) &&
+          !this.slotSpeedProbeInFlight.has(sid) &&
           !this.hasOpenPageOnSlot(sid) &&
           this.isQuotaProbeDue(sid, nowMs)
         ) {
@@ -1017,6 +1102,7 @@ export class RunnerEngine {
       this.draining &&
       this.config.machineRole === MACHINE_ROLES.DEV_FALLBACK &&
       this.driver.getActivePageCount() === 0 &&
+      this.slotSpeedProbeInFlight.size === 0 &&
       this.activeLeases.size === 0 &&
       this.inFlightWork.size === 0
     ) {
@@ -1145,6 +1231,7 @@ export class RunnerEngine {
       this.slotDispatchInFlight.has(slotId) ||
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId) ||
+      this.slotSpeedProbeInFlight.has(slotId) ||
       this.hasOpenPageOnSlot(slotId)
     ) {
       return { probed: false, skipped: 'slot_or_task_busy' };
@@ -1239,6 +1326,298 @@ export class RunnerEngine {
         this.wakePullLoopForSlots([slotId], 'approval_probe_finished');
       }
     }
+  }
+
+  /**
+   * V2.2 单次上报 POST /runner/v1/sample_report（绝不跨入口重发，必带 X-Sample-Ref: <probe_id>；
+   * 若核心回 {ok:true, applied:false} 仅记录审计日志，绝不重跑或重发）。
+   */
+  async reportSampleSafe(report) {
+    if (typeof this.gateway?.reportSample !== 'function') {
+      return { reported: false, applied: false, reason: 'gateway_no_report_sample' };
+    }
+    try {
+      const resp = await this.gateway.reportSample(report, { sampleRef: report.probe_id });
+      const applied = resp?.applied !== false;
+      if (!applied) {
+        this.eventLogger?.emit('sample_report_not_applied', {
+          probe_id: report.probe_id,
+          slot_id: report.slot_id,
+          outcome: report.outcome,
+          sample_quality: report.sample_quality,
+        });
+      }
+      return { reported: true, applied, response: resp };
+    } catch (err) {
+      this.eventLogger?.emit('sample_report_failed', {
+        probe_id: report?.probe_id || '',
+        slot_id: report?.slot_id || '',
+        outcome: report?.outcome || '',
+        status_code: err?.statusCode ?? null,
+        error: err?.message || 'unknown',
+      }, 'warn');
+      return { reported: false, applied: false, error: err?.message || 'unknown' };
+    }
+  }
+
+  /**
+   * 当某槽位进入测速占用且当前挂起的长轮询 pull_lease 仍包含该槽时，主动中止旧长轮询促其立即用不含该槽的最新集合重拉。
+   */
+  _abortActivePullIfContainsSlot(slotId, reason = 'slot_reserved_for_speed_probe') {
+    if (!slotId || !this._activePull || !this._activePull.controller) return false;
+    if (this._activePull.controller.signal.aborted) return false;
+    if (!this._activePull.availableSlotIds.has(slotId)) return false;
+    this._activePull.refreshed = true;
+    this._activePull.refreshReason = reason;
+    this._activePull.controller.abort();
+    return true;
+  }
+
+  /**
+   * 解析 speed_probes[].expires_at（主口径为正整数 UTC epoch ms，兼容 ISO-8601 字符串）。
+   * 若调用方显式提供了该字段但值 <= 0 或无法解析，返回 NaN 走 Fail-Closed 过期拦截。
+   */
+  _parseSpeedProbeExpiresAtMs(raw) {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw === 'number') {
+      return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : Number.NaN;
+    }
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) return Number.NaN;
+      if (/^-?\d+$/.test(trimmed)) {
+        const num = Number(trimmed);
+        return Number.isFinite(num) && num > 0 ? Math.floor(num) : Number.NaN;
+      }
+      const parsed = Date.parse(trimmed);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : Number.NaN;
+    }
+    return Number.NaN;
+  }
+
+  /**
+   * 处理心跳下发或本机回环手动触发的单次 V2.2 双锚流式测速取样（严守硬准入与零残留）：
+   * - 严守：avail_ram_mb >= 4608、queued == 0、全机同刻最多 1 路测速（绝不同时锁双槽）、目标槽严格 ready 且无活跃任务/其他探针；
+   * - 任一门槛不满足则一次性上报 outcome="skipped", sample_quality="skipped" 与精确原因码；
+   * - 绝不污染业务账本（runner-ledger.json）、绝不落盘原文、finally 必释槽并唤醒拉单循环。
+   */
+  async handleSpeedProbe(probe, { heartbeatResp = null, reservedSlots = null, reportToGateway = true, allowLaunch = true } = {}) {
+    const probeId = String(probe?.probe_id || '').trim();
+    const slotId = String(probe?.slot_id || '').trim();
+    const requestedModel = String(probe?.requested_model || GEMINI_MODELS.CARBON).trim();
+    const mode = String(probe?.mode || GEMINI_MODES.CHAT).trim().toLowerCase() || GEMINI_MODES.CHAT;
+    const promptProfile = String(probe?.prompt_profile || SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE).trim();
+    const targetTokens = probe?.target_tokens ?? SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS;
+    const maxDurationSec = probe?.max_duration_sec ?? SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC;
+
+    if (!probeId || !slotId) {
+      return { probed: false, skipped: 'invalid_probe_payload', report: null };
+    }
+    const validModels = Object.values(GEMINI_MODELS);
+    if (!validModels.includes(requestedModel) || mode !== GEMINI_MODES.CHAT) {
+      this.eventLogger?.emit('speed_sample_invalid_payload', {
+        probe_id: probeId,
+        slot_id: slotId,
+        requested_model: requestedModel,
+        mode,
+      }, 'warn');
+      return { probed: false, skipped: 'invalid_probe_payload', report: null };
+    }
+    if (this.probeSpeedIdsInFlight.has(probeId)) {
+      return { probed: false, skipped: 'duplicate_in_flight', report: null };
+    }
+
+    const emitSkip = async (skipReason) => {
+      const skipReport = buildNonCompletedSampleReport({
+        sessionGen: this.sessionGen,
+        probeId,
+        slotId,
+        requestedModel,
+        mode,
+        promptProfile,
+        outcome: SAMPLE_OUTCOMES.SKIPPED,
+        skipOrErrorReason: skipReason,
+      });
+      let reportRes = { reported: false, applied: false };
+      if (reportToGateway) {
+        reportRes = await this.reportSampleSafe(skipReport);
+      }
+      this.eventLogger?.emit('speed_sample_skipped', {
+        probe_id: probeId,
+        slot_id: slotId,
+        requested_model: requestedModel,
+        reason: skipReason,
+        reported: Boolean(reportRes.reported),
+        applied: Boolean(reportRes.applied),
+      }, 'info');
+      return {
+        probed: false,
+        skipped: skipReason,
+        report: skipReport,
+        reported: Boolean(reportRes.reported),
+        applied: Boolean(reportRes.applied),
+      };
+    };
+
+    // 1. 过期检查（优先于一切执行；非法/非正数显式 expires_at 按 Fail-Closed 判过期）
+    const expiresAtMs = this._parseSpeedProbeExpiresAtMs(probe?.expires_at);
+    if (expiresAtMs !== null && (Number.isNaN(expiresAtMs) || Date.now() >= expiresAtMs)) {
+      return emitSkip(SAMPLE_SKIP_OR_ERROR_REASONS.PROBE_EXPIRED);
+    }
+
+    // 2. 执行器排空/停机或队列非空检查（汇总全部常见 queued 字段，任一 > 0 即拒）
+    if (this.draining || this.stopped) {
+      return emitSkip(SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_NOT_READY);
+    }
+    const queuedCandidates = [
+      heartbeatResp?.queued,
+      heartbeatResp?.queued_count,
+      heartbeatResp?.queued_tasks,
+      heartbeatResp?.queue_depth,
+      heartbeatResp?.counters?.queued,
+      probe?.queued,
+      probe?.queued_count,
+    ];
+    const hasQueuedWork = queuedCandidates.some((v) =>
+      Array.isArray(v) ? v.length > 0 : (Number.isFinite(Number(v)) && Number(v) > 0),
+    );
+    if (hasQueuedWork || this.slotDispatchInFlight.size > 0) {
+      return emitSkip(SAMPLE_SKIP_OR_ERROR_REASONS.QUEUE_NOT_EMPTY);
+    }
+
+    // 3. 内存硬门禁（>= 4608 MiB，比普通业务更保守）
+    const admission = this.evaluateAdmission();
+    if (!Number.isFinite(admission.availRamMb) || admission.availRamMb < SPEED_SAMPLE_DEFAULTS.MIN_AVAIL_RAM_MB) {
+      return emitSkip(SAMPLE_SKIP_OR_ERROR_REASONS.RAM_BELOW_THRESHOLD);
+    }
+
+    // 4. 槽位存在性与健康态检查（严格区分不可用暂停态 vs 忙碌态）
+    const slotObj = typeof this.chromePool?.getSlot === 'function' ? this.chromePool.getSlot(slotId) : null;
+    if (
+      !slotObj ||
+      slotObj.manualLoginActive ||
+      slotObj.state === SLOT_STATES.REAUTH_PAUSED ||
+      slotObj.state === SLOT_STATES.CHALLENGE_PAUSED ||
+      slotObj.state === SLOT_STATES.COOLDOWN ||
+      slotObj.state === SLOT_STATES.DISABLED
+    ) {
+      return emitSkip(SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_NOT_READY);
+    }
+    if (slotObj.state === SLOT_STATES.BUSY || Boolean(slotObj.activeTaskId)) {
+      return emitSkip(SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_BUSY);
+    }
+
+    // 5. 全机严禁同时锁双槽测速 + 目标槽无开页/无其他探针/未被同拍高优任务预留 + 总开页预算未满
+    if (
+      this.slotSpeedProbeInFlight.size > 0 ||
+      this.slotDispatchInFlight.has(slotId) ||
+      this.slotQuotaProbeInFlight.has(slotId) ||
+      this.slotApprovalProbeInFlight.has(slotId) ||
+      (reservedSlots && reservedSlots.has(slotId)) ||
+      this.hasOpenPageOnSlot(slotId) ||
+      admission.effectiveActivePages >= this.config.maxBrowserPages
+    ) {
+      return emitSkip(SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_BUSY);
+    }
+
+    this.slotSpeedProbeInFlight.add(slotId);
+    this.probeSpeedIdsInFlight.add(probeId);
+    // 立即中止含该槽的挂起 pull_lease 长轮询，彻底防长轮询 TOCTOU 向测速中槽位派新单
+    this._abortActivePullIfContainsSlot(slotId, 'slot_reserved_for_speed_probe');
+    try {
+      const sampleRes = await this.speedSampler.runSpeedSample({
+        sessionGen: this.sessionGen,
+        probeId,
+        slotId,
+        requestedModel,
+        mode,
+        promptProfile,
+        targetTokens,
+        maxDurationSec,
+        allowLaunch: Boolean(allowLaunch),
+        closeAfterIfLaunched: !slotObj.keepWarm,
+        signal: this.abortController?.signal || null,
+      });
+      // 若长测速期间经历断线重连刷新了 sessionGen，上报前对齐最新 sessionGen 防 409 拒收
+      const report = {
+        ...sampleRes.report,
+        session_gen: this.sessionGen,
+      };
+
+      let reportRes = { reported: false, applied: false };
+      if (reportToGateway) {
+        reportRes = await this.reportSampleSafe(report);
+      }
+
+      this.eventLogger?.emit('speed_sample_completed', {
+        probe_id: probeId,
+        slot_id: slotId,
+        requested_model: report.requested_model,
+        observed_model: report.observed_model,
+        outcome: report.outcome,
+        sample_quality: report.sample_quality,
+        skip_or_error_reason: report.skip_or_error_reason,
+        steady_est_tps: report.steady_est_tps,
+        t_req_to_answer_ms: report.t_req_to_answer_ms,
+        est_tokens: report.est_tokens,
+        page_closed: Boolean(sampleRes.pageClosed),
+        reported: Boolean(reportRes.reported),
+        applied: Boolean(reportRes.applied),
+      }, report.outcome === SAMPLE_OUTCOMES.COMPLETED ? 'info' : 'warn');
+
+      return {
+        probed: report.outcome === SAMPLE_OUTCOMES.COMPLETED,
+        pageClosed: Boolean(sampleRes.pageClosed),
+        report,
+        reported: Boolean(reportRes.reported),
+        applied: Boolean(reportRes.applied),
+      };
+    } finally {
+      this.slotSpeedProbeInFlight.delete(slotId);
+      this.probeSpeedIdsInFlight.delete(probeId);
+      if (this.running && !this.draining && this.isSlotAvailableForPull(slotId)) {
+        this.wakePullLoopForSlots([slotId], 'speed_probe_finished');
+      }
+    }
+  }
+
+  /**
+   * 按需手动测速采样（供本地管理桥 POST /slots/:id/probe-speed 与 CLI probe-speed 调用，纳入 inFlightWork 追踪优雅停机）。
+   */
+  async probeSpeedOnDemand(slotId, {
+    model = GEMINI_MODELS.CARBON,
+    mode = GEMINI_MODES.CHAT,
+    promptProfile = SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE,
+    targetTokens = SPEED_SAMPLE_DEFAULTS.DEFAULT_TARGET_TOKENS,
+    maxDurationSec = SPEED_SAMPLE_DEFAULTS.DEFAULT_MAX_DURATION_SEC,
+    allowLaunch = true,
+    reportToGateway = false,
+  } = {}) {
+    const probeId = `local_spd_${crypto.randomBytes(6).toString('hex')}`;
+    const res = await this.trackBackgroundWork(
+      this.handleSpeedProbe(
+        {
+          probe_id: probeId,
+          slot_id: slotId,
+          requested_model: model,
+          mode,
+          prompt_profile: promptProfile,
+          target_tokens: targetTokens,
+          max_duration_sec: maxDurationSec,
+          expires_at: Date.now() + 60000,
+        },
+        {
+          heartbeatResp: null,
+          reportToGateway: Boolean(reportToGateway),
+          allowLaunch: Boolean(allowLaunch),
+        },
+      ),
+    );
+    return {
+      ok: true,
+      probe_id: probeId,
+      ...res,
+    };
   }
 
   async handleReleasePageDirective(rel) {
@@ -1470,7 +1849,10 @@ export class RunnerEngine {
     const opId = lease.op_id || `op_${taskId}_g${leaseGeneration}_m${messageSeq}`;
     const mode = lease.mode || GEMINI_MODES.TASK;
     const model = lease.model;
-    const prompt = lease.claim_prompt || lease.prompt || '';
+    const prompt = appendDeliveryGuardrailToInitialPrompt(
+      lease.claim_prompt || lease.prompt || '',
+      actionKind,
+    );
     const fallbackAttachments = Array.isArray(lease.fallback_attachments) ? lease.fallback_attachments : [];
 
     // 1. 核查本地账本，严防重复点击已放行的同一消息或迟到旧代
@@ -1503,8 +1885,17 @@ export class RunnerEngine {
       slotRec.activeTaskId === taskId &&
       !this.driver.hasActivePage(taskId),
     );
-    if (this.hasOpenPageOnSlot(slotId) || (!this.chromePool.isSlotAvailable(slotId) && !allowSameTaskFollowUp)) {
-      const slotState = this.hasOpenPageOnSlot(slotId) ? SLOT_STATES.BUSY : (slotRec?.state || 'unavailable');
+    const slotProbeBusy = (
+      this.slotSpeedProbeInFlight.has(slotId) ||
+      this.slotQuotaProbeInFlight.has(slotId) ||
+      this.slotApprovalProbeInFlight.has(slotId)
+    );
+    if (
+      slotProbeBusy ||
+      this.hasOpenPageOnSlot(slotId) ||
+      (!this.chromePool.isSlotAvailable(slotId) && !allowSameTaskFollowUp)
+    ) {
+      const slotState = (slotProbeBusy || this.hasOpenPageOnSlot(slotId)) ? SLOT_STATES.BUSY : (slotRec?.state || 'unavailable');
       await this.reportProgressSafe({
         taskId,
         leaseGeneration,

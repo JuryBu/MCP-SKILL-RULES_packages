@@ -133,6 +133,65 @@ export const APPROVAL_KINDS = Object.freeze({
 });
 
 /**
+ * V2.2 双锚流式测速取样（POST /runner/v1/sample_report）严格白名单枚举与默认阈值。
+ * 严格对齐交流板 #60 及三端锁死口径。
+ */
+export const SAMPLE_OUTCOMES = Object.freeze({
+  COMPLETED: 'completed',
+  SKIPPED: 'skipped',
+  TIMEOUT: 'timeout',
+  FAILED: 'failed',
+});
+
+export const SAMPLE_QUALITIES = Object.freeze({
+  OK: 'ok',
+  BURSTY: 'bursty',
+  RENDER_LAGGED: 'render_lagged',
+  SHORT_OUTPUT: 'short_output',
+  TRUNCATED: 'truncated',
+  LOW_ENTROPY: 'low_entropy',
+  DOM_THROTTLED: 'dom_throttled',
+  FAILED: 'failed',
+  SKIPPED: 'skipped',
+});
+
+export const SAMPLE_SKIP_OR_ERROR_REASONS = Object.freeze({
+  RAM_BELOW_THRESHOLD: 'ram_below_threshold',
+  QUEUE_NOT_EMPTY: 'queue_not_empty',
+  SLOT_BUSY: 'slot_busy',
+  SLOT_NOT_READY: 'slot_not_ready',
+  PROBE_EXPIRED: 'probe_expired',
+  RATE_LIMITED: 'rate_limited',
+  AUTH_REQUIRED: 'auth_required',
+  DOM_ERROR: 'dom_error',
+  NETWORK_ERROR: 'network_error',
+  TIMEOUT: 'timeout',
+  UNKNOWN: 'unknown',
+});
+
+export const SPEED_SAMPLE_DEFAULTS = Object.freeze({
+  TOKENIZER_VERSION: 'tok_est_v1',
+  MIN_AVAIL_RAM_MB: 4608, // 4.5 GiB：比常规业务红线更保守，绝不与业务抢内存
+  DEFAULT_PROMPT_PROFILE: 'high_entropy_zh_v1',
+  DEFAULT_TARGET_TOKENS: 3500,
+  DEFAULT_MAX_DURATION_SEC: 180,
+  MIN_MAX_DURATION_SEC: 15,
+  MAX_MAX_DURATION_SEC: 300,
+  STABLE_DONE_WAIT_MS: 1500, // Stop 消失后连续 1.5s 无增长判完成
+  OBSERVER_THROTTLE_MS: 50,
+  POLL_INTERVAL_MS: 300,
+  BURSTY_MIN_R2: 0.95,
+  BURSTY_MAX_JUMP_RATIO: 0.30,
+  BURSTY_MIN_CHUNKS: 10,
+  RENDER_LAG_THRESHOLD_MS: 1500,
+  LOW_ENTROPY_DUP_NGRAM_MAX: 0.25,
+  DUP_NGRAM_N: 4,
+  SHORT_OUTPUT_MIN_RATIO: 0.35,
+  MIN_SHORT_OUTPUT_TOKENS: 200,
+  DOM_THROTTLE_MEDIAN_GAP_MS: 900,
+});
+
+/**
  * 业务与执行器内部稳定错误码。
  */
 export const ERROR_CODES = Object.freeze({

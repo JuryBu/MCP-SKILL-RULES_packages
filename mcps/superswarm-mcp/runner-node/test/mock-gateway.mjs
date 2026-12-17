@@ -44,6 +44,8 @@ export class MockGatewayServer {
     this.pendingReleases = new Map(); // runnerId -> release[]
     this.pendingSteers = new Map(); // runnerId -> steer[]
     this.pendingApprovalProbes = new Map(); // runnerId -> probe[]
+    this.pendingSpeedProbes = new Map(); // runnerId -> speedProbe[]
+    this.heartbeatQueuedCount = 0;
 
     // 审计与故障注入
     this.requests = [];
@@ -51,6 +53,8 @@ export class MockGatewayServer {
     this.beginSendRequests = [];
     this.progressReports = [];
     this.approvalReports = [];
+    this.sampleReports = [];
+    this.nextSampleReportNotAppliedOnce = false;
     this.privacyViolations = [];
     this.failNextRequestCount = 0;
     this.dropNextBeginSendResponseOnce = false;
@@ -256,6 +260,12 @@ export class MockGatewayServer {
     this.pendingApprovalProbes.set(runnerId, list);
   }
 
+  queueSpeedProbe(runnerId, probe) {
+    const list = this.pendingSpeedProbes.get(runnerId) || [];
+    list.push(probe);
+    this.pendingSpeedProbes.set(runnerId, list);
+  }
+
   scanPrivacy(bodyObj, rawText, routePath) {
     const forbiddenKeys = new Set([
       'chat_url',
@@ -360,6 +370,9 @@ export class MockGatewayServer {
     if (routePath === '/runner/v1/approval_report') {
       return this.onApprovalReport(body, runnerIdHeader, req, res);
     }
+    if (routePath === '/runner/v1/sample_report') {
+      return this.onSampleReport(body, runnerIdHeader, req, res);
+    }
 
     res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ ok: false, error: 'not_found' }));
@@ -437,14 +450,23 @@ export class MockGatewayServer {
     this.pendingSteers.set(body.runner_id, []);
     const approvalProbes = this.pendingApprovalProbes.get(body.runner_id) || [];
     this.pendingApprovalProbes.set(body.runner_id, []);
+    const speedProbes = this.pendingSpeedProbes.get(body.runner_id) || [];
+    this.pendingSpeedProbes.set(body.runner_id, []);
 
-    this.sendJson(res, 200, {
+    const hbResp = {
       ok: true,
       drain: Boolean(rec.drain),
       release_pages: releasePages,
       steer_dispatches: steers,
       approval_probes: approvalProbes,
-    });
+    };
+    if (speedProbes.length > 0) {
+      hbResp.speed_probes = speedProbes;
+    }
+    if (this.heartbeatQueuedCount > 0) {
+      hbResp.queued_count = this.heartbeatQueuedCount;
+    }
+    this.sendJson(res, 200, hbResp);
   }
 
   onPullLease(body, res) {
@@ -597,6 +619,56 @@ export class MockGatewayServer {
     const applied = this.nextApprovalReportNotAppliedOnce ? false : true;
     this.nextApprovalReportNotAppliedOnce = false;
     this.approvalReports.push({ runnerId: runnerIdHeader, approvalRef, applied, body, receivedAt: Date.now() });
+    this.sendJson(res, 200, { ok: true, applied });
+  }
+
+  onSampleReport(body, runnerIdHeader, req, res) {
+    const allowedKeys = new Set([
+      'session_gen',
+      'probe_id',
+      'slot_id',
+      'requested_model',
+      'observed_model',
+      'mode',
+      'prompt_profile',
+      'outcome',
+      'sample_quality',
+      'skip_or_error_reason',
+      't_req_to_think_ms',
+      't_req_to_answer_ms',
+      't_10_90_ms',
+      't_total_ms',
+      'render_lag_ms',
+      'first_chunk_chars',
+      'chunk_count',
+      'max_chunk_jump_ratio',
+      'ols_r2',
+      'answer_chars',
+      'chars_cjk',
+      'chars_ascii',
+      'utf8_bytes',
+      'tokenizer_version',
+      'est_tokens',
+      'steady_cps',
+      'steady_est_tps',
+      'dup_ngram_ratio',
+      'observed_at',
+    ]);
+    const keys = Object.keys(body || {});
+    if (keys.length !== allowedKeys.size || keys.some((k) => !allowedKeys.has(k))) {
+      return this.sendJson(res, 400, { ok: false, error: 'invalid_sample_report_keys' });
+    }
+    const sampleRef = String(req.headers['x-sample-ref'] || '').trim();
+    if (!sampleRef || sampleRef !== body.probe_id) {
+      return this.sendJson(res, 400, { ok: false, error: 'missing_or_mismatch_x_sample_ref' });
+    }
+    const rec = this.runners.get(runnerIdHeader);
+    if (!rec || Number(body.session_gen) !== rec.sessionGen) {
+      return this.sendJson(res, 409, { ok: false, code: 'SESSION_RENEW_REQUIRED' });
+    }
+    const applied = this.nextSampleReportNotAppliedOnce ? false : true;
+    this.nextSampleReportNotAppliedOnce = false;
+    this.sampleReports.push({ runnerId: runnerIdHeader, sampleRef, applied, body, receivedAt: Date.now() });
     this.sendJson(res, 200, { ok: true, applied });
   }
 
