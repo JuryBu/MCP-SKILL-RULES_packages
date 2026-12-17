@@ -1911,13 +1911,45 @@ class PlaywrightPageAdapter {
           const collapsedDetailsEl = isIslandCard
             ? card.querySelector('[data-test-id="confirmation-collapsed-details"], .collapsed-details')
             : card.querySelector('.collapsed-details, [data-test-id="confirmation-collapsed-details"]');
-          let detailsText = (collapsedDetailsEl?.innerText || '').trim();
-          if (!detailsText) {
-            const detailItems = Array.from(card.querySelectorAll('[data-test-id="confirmation-detail-item"]'))
-              .map((el) => (el.innerText || '').trim())
-              .filter(Boolean);
-            detailsText = detailItems.join('\n');
+          const detailItems = Array.from(card.querySelectorAll('[data-test-id="confirmation-detail-item"]'))
+            .map((el) => (el.innerText || '').trim())
+            .filter(Boolean);
+          let detailsRaw = (collapsedDetailsEl?.innerText || '').trim();
+          if (!detailsRaw && detailItems.length > 0) {
+            detailsRaw = detailItems.join('\n');
           }
+          const cardFullRaw = (card.innerText || '').trim();
+          const extractCwdLines = (...sources) => {
+            const found = [];
+            const seen = new Set();
+            for (const src of sources) {
+              const str = String(src || '');
+              const matches = str.match(/\bCwd\s*:[^\r\n]{0,200}/gi) || [];
+              for (const rawLine of matches) {
+                const line = rawLine.trim();
+                if (line && !seen.has(line)) {
+                  seen.add(line);
+                  found.push(line);
+                  if (found.length >= 4) return found;
+                }
+              }
+            }
+            return found;
+          };
+          const cwdDetailLines = extractCwdLines(...detailItems, detailsRaw, cardFullRaw);
+          const preserveHeadTailAndCwd = (rawText, headLen, tailLen) => {
+            const str = String(rawText || '');
+            let base = str.length <= headLen + tailLen
+              ? str
+              : `${str.slice(0, headLen)}\n...\n${str.slice(-tailLen)}`;
+            const missingCwd = cwdDetailLines.filter((line) => !base.includes(line));
+            if (missingCwd.length > 0) {
+              base = base ? `${base}\n${missingCwd.join('\n')}` : missingCwd.join('\n');
+            }
+            return base;
+          };
+          const detailsText = preserveHeadTailAndCwd(detailsRaw, 1000, 600);
+          const fullText = preserveHeadTailAndCwd(cardFullRaw, 1600, 800);
           const btnNodes = Array.from(
             card.querySelectorAll('[data-test-id="confirmation-buttons-row"] button, .button-row button, .button-group button, button'),
           );
@@ -1946,8 +1978,8 @@ class PlaywrightPageAdapter {
             inSidenav: inSidenavEl(card),
             titleText: (titleEl?.innerText || '').replace(/\s+/g, ' ').trim(),
             bodyRowText: (bodyRowEl?.innerText || '').replace(/\s+/g, ' ').trim(),
-            detailsText: detailsText.slice(0, 1200),
-            fullText: (card.innerText || '').slice(0, 2000),
+            detailsText,
+            fullText,
             buttons,
           });
         }
@@ -2047,7 +2079,12 @@ class PlaywrightPageAdapter {
       return { approved: false, reason: 'approve_button_not_visible' };
     }
 
-    await btnLocator.scrollIntoViewIfNeeded().catch(() => {});
+    // 超长确认卡按钮常被顶至视口下方：先瞬间居中远离底部固定输入栏，再由 Playwright 二次保底进入视口
+    await btnLocator
+      .evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }))
+      .catch(() => {});
+    await btnLocator.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+    await page.waitForTimeout(80).catch(() => {});
     const clicked = await btnLocator.click({ timeout: 4000 }).then(() => true).catch(() => false);
     if (!clicked) {
       return { approved: false, reason: 'approve_button_click_failed' };

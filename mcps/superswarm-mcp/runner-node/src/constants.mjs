@@ -172,7 +172,7 @@ export const SAMPLE_SKIP_OR_ERROR_REASONS = Object.freeze({
 export const SPEED_SAMPLE_DEFAULTS = Object.freeze({
   TOKENIZER_VERSION: 'tok_est_v1',
   MIN_AVAIL_RAM_MB: 4608, // 4.5 GiB：比常规业务红线更保守，绝不与业务抢内存
-  DEFAULT_PROMPT_PROFILE: 'high_entropy_zh_v1',
+  DEFAULT_PROMPT_PROFILE: 'high_entropy_zh_en_v1',
   DEFAULT_TARGET_TOKENS: 3500,
   DEFAULT_MAX_DURATION_SEC: 180,
   MIN_MAX_DURATION_SEC: 15,

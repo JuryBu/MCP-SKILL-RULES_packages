@@ -3669,3 +3669,436 @@ test('V2.2 渠道 B RunnerEngine 心跳 speed_probes 硬准入、单槽锁、app
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('V2.2.1 纯 Bug 根修必红回归：辅助心跳统一消费回包防吞探针、默认 profile 对齐、锁槽打断旧长轮询与 SLOT_NOT_AVAILABLE 脱敏审计', async () => {
+  // 1. DEFAULT_PROMPT_PROFILE 严格对齐核心 wire.rs 枚举 high_entropy_zh_en_v1
+  assert.equal(SPEED_SAMPLE_DEFAULTS.DEFAULT_PROMPT_PROFILE, 'high_entropy_zh_en_v1');
+  const defaultPrompt = buildSpeedSamplePrompt({ targetTokens: 1200 });
+  assert.ok(defaultPrompt.includes('high_entropy_zh_en_v1'), '默认测速提示词档位应与核心 high_entropy_zh_en_v1 对齐');
+  const defaultSkipReport = buildNonCompletedSampleReport({
+    sessionGen: 1,
+    probeId: 'spd_prof_check',
+    slotId: 'gemini-1',
+    requestedModel: '4_carbon',
+    mode: 'chat',
+    outcome: SAMPLE_OUTCOMES.SKIPPED,
+    skipOrErrorReason: SAMPLE_SKIP_OR_ERROR_REASONS.SLOT_BUSY,
+  });
+  assert.equal(defaultSkipReport.prompt_profile, 'high_entropy_zh_en_v1');
+  assert.doesNotThrow(() => assertSampleReportContract(defaultSkipReport));
+
+  const tmpRoot = makeTempDir('v221-bugfixes');
+  const gw = new MockGatewayServer({ expectedToken: 'tok-v221', earlyCloseVerified: true });
+  await gw.start();
+  try {
+    const cfg = loadConfig({
+      dataRoot: tmpRoot,
+      runnerId: 'runner-v221',
+      runnerToken: 'tok-v221',
+      logicalIngressUrls: [gw.baseUrl],
+      allowHttpLocalhost: true,
+      maxBrowserPages: 2,
+      minAvailRamMb: 3584,
+      idleBrowserCloseSec: 60,
+      quotaProbeIntervalSec: 600,
+      autoApproveSandboxRunCommand: true,
+      slots: [
+        { slot_id: 'gemini-1', cdp_port: 19230, keep_warm: true },
+        { slot_id: 'gemini-2', cdp_port: 19231, keep_warm: false },
+      ],
+    });
+    const eventLogger = new EventLogger({ filePath: cfg.paths.eventLogPath });
+    const ledger = new RunnerLedger({ ledgerPath: cfg.paths.ledgerPath });
+    const memoryGuard = new MemoryGuard({
+      minAvailRamMb: cfg.minAvailRamMb,
+      sampler: () => ({
+        totalRamMb: 24120,
+        availRamMb: 7200,
+        memLoadPct: 70,
+        source: 'test_v221',
+        sampledAt: new Date().toISOString(),
+      }),
+    });
+    const jobLauncher = new JobLauncher({ eventLogger });
+    const chromePool = new ChromePool({ config: cfg, jobLauncher, eventLogger });
+    chromePool.ensureSlotBrowser = async (slotId) => ({
+      slotId,
+      cdpPort: slotId === 'gemini-1' ? 19230 : 19231,
+      wsEndpoint: `ws://127.0.0.1:${slotId === 'gemini-1' ? 19230 : 19231}/devtools/browser/v221`,
+      reused: true,
+    });
+
+    let approvalProbeGate = null;
+    let quotaProbeGate = null;
+    const quotaObsSeq = { n: 0 };
+    const steadyText = Array.from({ length: 12 }, (_, i) => `【稳态段${i + 1}】高海拔液冷压降与微通道热阻协同分析工程条目编号${i + 101}。`).join('\n');
+    const steadySamples = Array.from({ length: 12 }, (_, i) => ({
+      t_ms: 200 + i * 100,
+      answer_chars: Math.round(((i + 1) / 12) * Array.from(steadyText).length),
+    }));
+    const pageAdapter = {
+      async openPage({ slotId, url, taskId }) {
+        const page = { slotId, url, taskId, closed: false, isClosed: () => page.closed };
+        return { page, browser: null };
+      },
+      async inspectPage(page) {
+        return { url: page.url, title: 'Gemini', bodyText: 'ready', hasComposer: true };
+      },
+      async detectGeneratingState() {
+        return { isGenerating: false, indicator: null };
+      },
+      async selectModeAndModel(_p, { mode, model }) {
+        return { observedMode: mode === 'task' ? '任务' : '对话', observedModel: model === '4_carbon' ? 'Carbon' : model };
+      },
+      async fillPrompt() {},
+      async clickSend(page) {
+        page.url = `https://gemini.google.com/app/thread_${page.taskId}`;
+        return { chatUrl: page.url };
+      },
+      async closePage(page) {
+        if (page) page.closed = true;
+      },
+      async runSpeedSamplePage({ requestedModel }) {
+        return {
+          observedMode: 'chat',
+          observedModel: requestedModel,
+          tReqMs: 0,
+          tThinkMs: 60,
+          tAnswerMs: 200,
+          tDomEndMs: 1300,
+          tNetEndMs: 1200,
+          answerText: steadyText,
+          samples: steadySamples,
+          truncated: false,
+          domThrottled: false,
+          pageClosed: true,
+        };
+      },
+    };
+    const driver = new GeminiDriver({
+      config: cfg,
+      chromePool,
+      eventLogger,
+      pageAdapter,
+    });
+    driver.probeTaskApproval = async ({ taskId }) => {
+      if (approvalProbeGate) {
+        await approvalProbeGate();
+      }
+      return {
+        probed: true,
+        outcome: APPROVAL_OUTCOMES.CLEAR,
+        approvalKind: null,
+        clicked: false,
+        reason: `clear_${taskId}`,
+      };
+    };
+    driver.probeSlotUsage = async ({ slotId }) => {
+      if (quotaProbeGate) {
+        await quotaProbeGate(slotId);
+      }
+      quotaObsSeq.n += 1;
+      return {
+        probed: true,
+        reason: 'ok',
+        quotaObservation: {
+          plan_tier: 'ultra',
+          observed_at: Date.now(),
+          current_used_pct: quotaObsSeq.n % 5,
+          weekly_used_pct: 1,
+          current_reset_at: null,
+          weekly_reset_at: null,
+        },
+      };
+    };
+
+    const gateway = new GatewayClient({ config: cfg });
+    const engine = new RunnerEngine({
+      config: cfg,
+      gateway,
+      ledger,
+      memoryGuard,
+      jobLauncher,
+      chromePool,
+      driver,
+      eventLogger,
+    });
+    await engine.registerAndReconcile();
+    engine.running = true;
+    engine.abortController = new AbortController();
+
+    // 2A. 早关页确认心跳（第 2 拍）带回一次性 speed_probes + approval_probes：必须立刻消费，绝不静默丢弃！
+    gw.enqueueTask({
+      taskId: 'task_ec_aux_1',
+      slotId: 'gemini-1',
+      actionKind: 'new_chat',
+      messageSeq: 0,
+      mode: 'task',
+      model: '4_carbon',
+      claimPrompt: '验证早关页确认心跳回包消费',
+    });
+    const pulled = await engine.pullAndProcessOnce();
+    assert.equal(pulled.outcome.status, 'prompt_sent_unconfirmed');
+    gw.simulateCloudClaim('task_ec_aux_1', 1);
+
+    // 在主心跳下发 early_close_after_claim；截获紧接着发出的第 2 拍确认心跳，使其回包携带 speed_probes 与 approval_probes
+    gw.queueReleasePage('runner-v221', {
+      task_id: 'task_ec_aux_1',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      message_seq: 0,
+      reason: 'early_close_after_claim',
+    });
+    const origGwHb = gateway.heartbeat.bind(gateway);
+    let auxInjectMode = 'early_close_second_beat';
+    let ecHbCallCount = 0;
+    let expectedApprovalSeq = null;
+    gateway.heartbeat = async (payload) => {
+      const resp = await origGwHb(payload);
+      if (auxInjectMode === 'early_close_second_beat') {
+        ecHbCallCount += 1;
+        if (ecHbCallCount === 2) {
+          auxInjectMode = 'none';
+          expectedApprovalSeq = payload.heartbeatSeq;
+          resp.approval_probes = [{ task_id: 'task_ec_aux_1', lease_generation: 1, slot_id: 'gemini-1' }];
+          resp.speed_probes = [{
+            probe_id: 'spd_from_early_close_confirm',
+            slot_id: 'gemini-2',
+            requested_model: '4_carbon',
+            mode: 'chat',
+            prompt_profile: 'high_entropy_zh_en_v1',
+            target_tokens: 300,
+            max_duration_sec: 60,
+            expires_at: Date.now() + 60000,
+          }];
+        }
+      } else if (auxInjectMode === 'next_aux_speed_on_g1') {
+        auxInjectMode = 'none';
+        resp.speed_probes = [{
+          probe_id: 'spd_from_on_demand_quota_hb',
+          slot_id: 'gemini-1',
+          requested_model: '4_neon',
+          mode: 'chat',
+          prompt_profile: 'high_entropy_zh_en_v1',
+          target_tokens: 300,
+          max_duration_sec: 60,
+          expires_at: Date.now() + 60000,
+        }];
+      } else if (auxInjectMode === 'next_aux_speed_on_g2_reap') {
+        auxInjectMode = 'none';
+        resp.speed_probes = [{
+          probe_id: 'spd_from_before_reap_quota_hb',
+          slot_id: 'gemini-2',
+          requested_model: '4_hydrogen',
+          mode: 'chat',
+          prompt_profile: 'high_entropy_zh_en_v1',
+          target_tokens: 300,
+          max_duration_sec: 60,
+          expires_at: Date.now() + 60000,
+        }];
+      } else if (auxInjectMode === 'next_idle_piggyback_speed_on_g1') {
+        // 第 1 拍是主周期心跳（不注入），第 2 拍是异步 idle_piggyback 补发心跳（注入一次性 speed_probes）
+        ecHbCallCount += 1;
+        if (ecHbCallCount === 2) {
+          auxInjectMode = 'none';
+          resp.speed_probes = [{
+            probe_id: 'spd_from_idle_piggyback_hb',
+            slot_id: 'gemini-1',
+            requested_model: '4_carbon',
+            mode: 'chat',
+            prompt_profile: 'high_entropy_zh_en_v1',
+            target_tokens: 300,
+            max_duration_sec: 60,
+            expires_at: Date.now() + 60000,
+          }];
+        }
+      }
+      return resp;
+    };
+
+    await engine.runHeartbeatOnce({ waitForApprovalProbes: true, waitForSpeedProbes: true });
+    assert.equal(ecHbCallCount, 2, '早关页后应立刻发出第 2 拍确认心跳');
+    const ecSpdReport = gw.sampleReports.find((r) => r.body.probe_id === 'spd_from_early_close_confirm');
+    assert.ok(ecSpdReport, '早关页确认心跳带回的 speed_probes 绝不可被丢弃');
+    assert.equal(ecSpdReport.body.outcome, SAMPLE_OUTCOMES.COMPLETED);
+    const ecAppReport = gw.approvalReports.find((r) => r.body.task_id === 'task_ec_aux_1');
+    assert.ok(ecAppReport, '早关页确认心跳带回的 approval_probes 绝不可被丢弃');
+    assert.equal(
+      ecAppReport.approvalRef,
+      `probe:${expectedApprovalSeq}`,
+      '辅助心跳带回的 approval_probes 必须精确绑定收到该指令那一拍的 heartbeat_seq',
+    );
+
+    const drainInFlight = async () => {
+      while (engine.inFlightWork.size > 0) {
+        await Promise.allSettled(Array.from(engine.inFlightWork));
+      }
+    };
+
+    // 2B. probeUsageOnDemand 补发心跳带回 speed_probes：绝不可丢弃！
+    auxInjectMode = 'next_aux_speed_on_g1';
+    const onDemandRes = await engine.probeUsageOnDemand('gemini-1', { allowLaunch: false });
+    assert.equal(onDemandRes.updated_any, true);
+    await drainInFlight();
+    assert.ok(
+      gw.sampleReports.some((r) => r.body.probe_id === 'spd_from_on_demand_quota_hb' && r.body.outcome === SAMPLE_OUTCOMES.COMPLETED),
+      'probeUsageOnDemand 补发心跳带回的 speed_probes 必须被消费并完成上报',
+    );
+
+    // 2C. before_idle_reap 临闲置关闭前顺风车补发心跳带回同槽 speed_probes：既消费测速又保护该槽不被误杀！
+    const slot2Rec = chromePool.getSlot('gemini-2');
+    let reapKillCalls = 0;
+    slot2Rec.ownedProcess = true;
+    slot2Rec.browserRunning = true;
+    slot2Rec.lastActiveAt = Date.now() - 120000;
+    slot2Rec.handle = { isAlive: () => true, killTree: async () => { reapKillCalls += 1; } };
+    engine._lastQuotaProbeAttemptAt.delete('gemini-2');
+    ledger.setSlotQuota('gemini-2', {
+      plan_tier: 'ultra',
+      observed_at: Date.now() - 1200000,
+      current_used_pct: 0,
+      weekly_used_pct: 1,
+      current_reset_at: null,
+      weekly_reset_at: null,
+    });
+    // 让测速在 beforeReapSlot 返回瞬间仍处于 in-flight，验证二次 checkProtected 精准护住 Chrome 不被 killTree
+    let releaseReapSpeed = null;
+    const origSpeedFn = pageAdapter.runSpeedSamplePage;
+    pageAdapter.runSpeedSamplePage = async (opts) => {
+      await new Promise((r) => { releaseReapSpeed = r; });
+      return origSpeedFn(opts);
+    };
+    auxInjectMode = 'next_aux_speed_on_g2_reap';
+    await engine.runHeartbeatOnce();
+    assert.equal(reapKillCalls, 0, 'before_idle_reap 心跳刚接下同槽 speed_probes 时绝不可误杀 Chrome');
+    assert.equal(engine.slotSpeedProbeInFlight.has('gemini-2'), true);
+    releaseReapSpeed?.();
+    await drainInFlight();
+    pageAdapter.runSpeedSamplePage = origSpeedFn;
+    assert.ok(
+      gw.sampleReports.some((r) => r.body.probe_id === 'spd_from_before_reap_quota_hb' && r.body.outcome === SAMPLE_OUTCOMES.COMPLETED),
+      'before_idle_reap 顺风车补发心跳带回的 speed_probes 必须被消费并完成上报',
+    );
+    slot2Rec.ownedProcess = false;
+    slot2Rec.browserRunning = false;
+    slot2Rec.handle = null;
+
+    // 2D. heartbeat_idle_piggyback 异步顺风车补发心跳带回 speed_probes（精确复现生产 17:11:38.9 场景）：绝不可丢弃！
+    const slot1Rec = chromePool.getSlot('gemini-1');
+    slot1Rec.ownedProcess = true;
+    slot1Rec.browserRunning = true;
+    slot1Rec.handle = { isAlive: () => true, killTree: async () => {} };
+    engine._lastQuotaProbeAttemptAt.delete('gemini-1');
+    ledger.data.slot_quotas = {};
+    ecHbCallCount = 0;
+    auxInjectMode = 'next_idle_piggyback_speed_on_g1';
+    await engine.runHeartbeatOnce();
+    await drainInFlight();
+    assert.ok(
+      gw.sampleReports.some((r) => r.body.probe_id === 'spd_from_idle_piggyback_hb' && r.body.outcome === SAMPLE_OUTCOMES.COMPLETED),
+      'heartbeat_idle_piggyback 顺风车补发心跳带回的 speed_probes 必须被消费并完成上报',
+    );
+
+    // 3. approval_probe / quota_probe 锁槽前同步打断含该槽的挂起 pull_lease + SLOT_NOT_AVAILABLE 落脱敏审计事件
+    gateway.heartbeat = origGwHb;
+    const pullCalls = [];
+    let pullNotify = null;
+    const waitPullCount = (n) => new Promise((resolve, reject) => {
+      if (pullCalls.length >= n) return resolve();
+      const timer = setTimeout(() => reject(new Error(`等待第 ${n} 次 pull_lease 超时，当前=${pullCalls.length}`)), 2500);
+      pullNotify = () => {
+        if (pullCalls.length >= n) {
+          clearTimeout(timer);
+          pullNotify = null;
+          resolve();
+        }
+      };
+    });
+    const origPull = gateway.pullLease.bind(gateway);
+    gateway.pullLease = async ({ availableSlotIds = [], signal } = {}) => {
+      pullCalls.push([...availableSlotIds].sort());
+      pullNotify?.();
+      return new Promise((_resolve, reject) => {
+        const onAbort = () => {
+          const e = new Error('aborted');
+          e.code = 'ABORT_ERR';
+          reject(e);
+        };
+        if (signal?.aborted) return onAbort();
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    };
+
+    let releaseApprovalGate = null;
+    approvalProbeGate = () => new Promise((r) => { releaseApprovalGate = r; });
+    let releaseQuotaGate = null;
+    quotaProbeGate = () => new Promise((r) => { releaseQuotaGate = r; });
+
+    let loopExited = false;
+    const loopP = engine.runPullLoop().then(() => { loopExited = true; });
+    await waitPullCount(1);
+    assert.deepEqual(pullCalls[0], ['gemini-1', 'gemini-2']);
+
+    // 3A. approval_probe 锁 gemini-1 -> 立即中止含 gemini-1 的旧长轮询并以 ['gemini-2'] 重拉
+    const apPromise = engine.handleApprovalProbe(
+      { task_id: 'task_ec_aux_1', lease_generation: 1, slot_id: 'gemini-1' },
+      { heartbeatSeq: 99 },
+    );
+    await waitPullCount(2);
+    assert.equal(loopExited, false, 'approval_probe 打断旧长轮询后 runPullLoop 绝不可退出');
+    assert.deepEqual(pullCalls[1], ['gemini-2'], 'approval_probe 锁 gemini-1 时必须剔除 gemini-1 重发 pull_lease');
+
+    // 3B. 同时验证期间若 TOCTOU 收到发往 gemini-1 的租约，报 SLOT_NOT_AVAILABLE 并写入脱敏审计事件
+    const toctouRes = await engine.handleLease({
+      task_id: 'task_toctou_audit_1',
+      lease_generation: 1,
+      slot_id: 'gemini-1',
+      action_kind: 'new_chat',
+      message_seq: 0,
+      mode: 'task',
+      model: '4_carbon',
+      prompt: '绝不应泄露进审计日志的敏感正文',
+    });
+    assert.equal(toctouRes.status, 'slot_not_available');
+    const auditLogs = fs.readFileSync(cfg.paths.eventLogPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const slotRejectEvt = auditLogs.find(
+      (e) => e.event_type === 'lease_rejected_slot_not_available' && e.details?.task_id === 'task_toctou_audit_1',
+    );
+    assert.ok(slotRejectEvt, 'SLOT_NOT_AVAILABLE 必须记录脱敏审计事件 lease_rejected_slot_not_available');
+    assert.equal(slotRejectEvt.details.slot_id, 'gemini-1');
+    assert.equal(slotRejectEvt.details.slot_state, SLOT_STATES.BUSY);
+    assert.ok(slotRejectEvt.details.busy_reasons.includes('approval_probe_in_flight'));
+    assert.equal(JSON.stringify(slotRejectEvt).includes('敏感正文'), false, '审计事件绝不可泄露提示词正文');
+
+    // 释放 approval_probe -> 立即恢复双槽 pull_lease
+    releaseApprovalGate?.();
+    await apPromise;
+    await waitPullCount(3);
+    assert.deepEqual(pullCalls[2], ['gemini-1', 'gemini-2']);
+
+    // 3C. quota_probe 锁 gemini-1 -> 立即打断含 gemini-1 的旧长轮询并以 ['gemini-2'] 重拉，结束后恢复双槽
+    engine._lastQuotaProbeAttemptAt.delete('gemini-1');
+    ledger.data.slot_quotas = {};
+    const qpPromise = engine.maybePiggybackQuotaProbe('gemini-1', { reason: 'test_abort_pull' });
+    await waitPullCount(4);
+    assert.equal(loopExited, false, 'quota_probe 打断旧长轮询后 runPullLoop 绝不可退出');
+    assert.deepEqual(pullCalls[3], ['gemini-2'], 'quota_probe 锁 gemini-1 时必须剔除 gemini-1 重发 pull_lease');
+    releaseQuotaGate?.();
+    await qpPromise;
+    await waitPullCount(5);
+    assert.deepEqual(pullCalls[4], ['gemini-1', 'gemini-2'], 'quota_probe 结束后必须立即恢复双槽 pull_lease');
+
+    engine.running = false;
+    engine.abortController.abort();
+    await loopP;
+    gateway.pullLease = origPull;
+    slot1Rec.ownedProcess = false;
+    slot1Rec.browserRunning = false;
+    slot1Rec.handle = null;
+    assert.equal(gw.privacyViolations.length, 0);
+    gateway.destroy();
+  } finally {
+    await gw.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

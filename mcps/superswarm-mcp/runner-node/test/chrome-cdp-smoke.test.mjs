@@ -496,6 +496,79 @@ function buildIslandNonSandboxApprovalHtml() {
 </html>`;
 }
 
+function buildIslandLongCommandBottomCoveredHtml() {
+  const sandboxCwd = ['', 'home', 'spark', 'work'].join('/');
+  const longCmdLines = [];
+  for (let i = 1; i <= 75; i += 1) {
+    longCmdLines.push(`echo "long_sandbox_build_step_${String(i).padStart(2, '0')}_padding_for_truncation_and_viewport_pushdown_check"`);
+  }
+  const longCommandText = longCmdLines.join('\n');
+  return `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Gemini 2026 Island Long Command Bottom Covered Smoke</title>
+  <style>
+    body { margin: 0; padding: 16px 16px 520px 16px; font-family: sans-serif; }
+    [data-test-id="confirmation-collapsed-details"] { white-space: pre-wrap; font-family: monospace; line-height: 28px; }
+    input-container {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 140px;
+      z-index: 9999;
+      background: #ffffff;
+      border-top: 2px solid #ccc;
+      display: flex;
+      align-items: center;
+      padding: 12px;
+      box-sizing: border-box;
+    }
+  </style>
+</head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">请执行超长多行沙箱编译清理脚本</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <section data-test-id="confirmation-action-card" id="islandLongCard">
+        <h3>运行命令</h3>
+        <div data-test-id="confirmation-body">This action has been flagged as potentially unsafe.</div>
+        <div data-test-id="confirmation-collapsed-details">
+          <div data-test-id="confirmation-detail-item">Command:\n${longCommandText}</div>
+          <div data-test-id="confirmation-detail-item">${'prefix_pad_'.repeat(30)} Cwd: ${sandboxCwd}</div>
+        </div>
+        <div data-test-id="confirmation-inner-disclaimer">请审核你认为可能敏感的操作和信息。了解相关风险</div>
+        <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0" id="islandLongDenyBtn">不允许</button>
+          <button data-test-id="confirmation-primary-button-0" id="islandLongAllowBtn" onclick="approveLongNow()">允许</button>
+        </div>
+      </section>
+    </section>
+    <input-container id="fixedBottomBar">
+      <rich-textarea style="flex:1;"><div contenteditable="true" role="textbox" id="composer" style="min-height:40px;border:1px solid #888;"></div></rich-textarea>
+      <button aria-label="发送" id="sendBtn">发送</button>
+    </input-container>
+  </declared-route-island-page>
+  <script>
+    function approveLongNow() {
+      const a = document.getElementById('islandLongAllowBtn');
+      const d = document.getElementById('islandLongDenyBtn');
+      const rect = a.getBoundingClientRect();
+      // 验证点击发生时按钮已被居中滚离 140px 固定底栏
+      if (rect.bottom <= window.innerHeight - 140 && rect.top >= 0) {
+        setTimeout(() => {
+          a.disabled = true;
+          a.setAttribute('aria-disabled', 'true');
+          d.disabled = true;
+        }, 120);
+      }
+    }
+  </script>
+</body>
+</html>`;
+}
+
 function buildSpeedSampleIslandHtml(scenario) {
   return `<!doctype html>
 <html>
@@ -763,6 +836,10 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     }
     if (req.url && req.url.startsWith('/app/thread_island_non_sandbox_approval')) {
       res.end(buildIslandNonSandboxApprovalHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_island_long_cmd_bottom_covered')) {
+      res.end(buildIslandLongCommandBottomCoveredHtml());
       return;
     }
     if (req.url && req.url.startsWith('/speed/')) {
@@ -1123,6 +1200,27 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     assert.equal(nonSandboxIslandClickCount, 0, '新版 Island 非沙箱卡严禁触发点击');
     assert.equal((await listPageTargets()).length, 1);
 
+    //    8I) 新版 Island 超长命令（>4000 字把 Cwd: 顶至尾部且同长前导同行）+ 视口下方按钮 + 140px 固定底栏覆盖反例：
+    //        验证 inspectApprovalCards 绝不截丢底部沙箱 Cwd:，且 clickSandboxApprovalButton 先居中滚离底栏再点击并复核 button_disabled！
+    const probeIslandLongBottom = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_island_long_bottom',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_long_cmd_bottom_covered`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+      verifyWaitMs: 1500,
+    });
+    assert.equal(probeIslandLongBottom.probed, true);
+    assert.equal(
+      probeIslandLongBottom.outcome,
+      APPROVAL_OUTCOMES.AUTO_APPROVED,
+      `8I 超长命令+固定底栏确认卡必须保留 Cwd 并居中点击放行，实测=${JSON.stringify(probeIslandLongBottom)}`,
+    );
+    assert.equal(probeIslandLongBottom.approvalKind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND);
+    assert.equal(probeIslandLongBottom.clicked, true);
+    assert.equal(probeIslandLongBottom.verifiedBy, 'button_disabled');
+    assert.equal((await listPageTargets()).length, 1);
+
     // 9. 真实 Chrome 158 CDP 双锚流式测速全链路正反例（复刻 Gemini 2026 declared-route-island-page 结构 + 真实流式 HTTP /api/mock-stream-generate）：
     //    9A) 正常匀速流 + 折叠思考头（过滤 Unicode 省略号与图标占位防假 0ms 首字）+ 正文精确剔除按钮/sr-only/状态栏/工具栏杂字 -> sample_quality="ok" 且 0 残留页；
     const runSpeedScenario = async (scenario, targetTokens = 1500, model = '4_carbon') => {
@@ -1135,7 +1233,7 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
         slotId: 'smoke-1',
         requestedModel: model,
         mode: 'chat',
-        promptProfile: 'high_entropy_zh_v1',
+        promptProfile: 'high_entropy_zh_en_v1',
         targetTokens,
         maxDurationSec: 30,
         allowLaunch: false,

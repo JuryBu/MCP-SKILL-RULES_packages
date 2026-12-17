@@ -834,6 +834,7 @@ export class RunnerEngine {
 
     this._lastQuotaProbeAttemptAt.set(slotId, nowMs);
     this.slotQuotaProbeInFlight.add(slotId);
+    this._abortActivePullIfContainsSlot(slotId, 'slot_reserved_for_quota_probe');
     try {
       const res = await this.driver.probeSlotUsage({
         slotId,
@@ -902,6 +903,7 @@ export class RunnerEngine {
       }
       this._lastQuotaProbeAttemptAt.set(sid, Date.now());
       this.slotQuotaProbeInFlight.add(sid);
+      this._abortActivePullIfContainsSlot(sid, 'slot_reserved_for_on_demand_quota_probe');
       try {
         const res = await this.driver.probeSlotUsage({
           slotId: sid,
@@ -936,7 +938,7 @@ export class RunnerEngine {
     }
 
     if (updatedAny && this.running && !this.draining && this.sessionGen > 0) {
-      await this._sendHeartbeatPayload().catch((err) => {
+      await this._sendAndConsumeHeartbeat({ reason: 'on_demand_quota_heartbeat' }).catch((err) => {
         this.eventLogger?.emit('quota_probe_heartbeat_error', { error: err?.message || 'unknown' }, 'warn');
       });
     }
@@ -948,13 +950,60 @@ export class RunnerEngine {
     };
   }
 
-  async _runHeartbeatInternal({ waitForSteers = false, waitForApprovalProbes = false, waitForSpeedProbes = false } = {}) {
+  /**
+   * 统一发送心跳并立即消费网关回包中的全部下发指令（session_renew / drain / release_pages / steer / approval_probes / speed_probes），
+   * 彻底杜绝早关页确认、顺风车用量回传等辅助心跳静默吞掉一次性下发指令（如写入 dispatched_at 的 speed_probes）。
+   */
+  async _sendAndConsumeHeartbeat({
+    reason = 'auxiliary_heartbeat',
+    waitForSteers = false,
+    waitForApprovalProbes = false,
+    waitForSpeedProbes = false,
+    confirmDepth = 0,
+  } = {}) {
     const { admission, response: resp, heartbeatSeq: receivedHeartbeatSeq } = await this._sendHeartbeatPayload();
+    const consumed = await this._consumeHeartbeatResponse(resp, {
+      reason,
+      heartbeatSeq: receivedHeartbeatSeq,
+      waitForSteers,
+      waitForApprovalProbes,
+      waitForSpeedProbes,
+      confirmDepth,
+    });
+    return {
+      admission,
+      response: resp,
+      heartbeatSeq: receivedHeartbeatSeq,
+      ...consumed,
+    };
+  }
+
+  /**
+   * 统一消费单次心跳回包（主周期心跳与各类辅助确认心跳共用）。
+   */
+  async _consumeHeartbeatResponse(
+    resp,
+    {
+      reason = 'heartbeat',
+      heartbeatSeq = null,
+      waitForSteers = false,
+      waitForApprovalProbes = false,
+      waitForSpeedProbes = false,
+      confirmDepth = 0,
+    } = {},
+  ) {
+    if (!resp || typeof resp !== 'object') {
+      return { renewed: false, releasedAny: false, earlyClosedAny: false, releasedSlotIds: new Set() };
+    }
+
+    const receivedHeartbeatSeq = Number.isInteger(Number(heartbeatSeq)) && Number(heartbeatSeq) >= 0
+      ? Number(heartbeatSeq)
+      : Number(this.heartbeatSeq);
 
     if (isSessionRenewRequired(resp)) {
-      this.eventLogger?.emit('heartbeat_session_renew_required', { session_gen: this.sessionGen }, 'warn');
+      this.eventLogger?.emit('heartbeat_session_renew_required', { session_gen: this.sessionGen, reason }, 'warn');
       await this.ensureRegistered();
-      return { admission, response: resp, renewed: true };
+      return { renewed: true, releasedAny: false, earlyClosedAny: false, releasedSlotIds: new Set() };
     }
 
     if (resp.drain) {
@@ -980,10 +1029,16 @@ export class RunnerEngine {
       }
     }
 
-    // 收到 early_close_after_claim 关完页后立即补发一拍确认心跳（回报 page_open=false、has_chat_url 与槽位 ready），
+    // 收到 early_close_after_claim 关完页后立即补发一拍确认心跳（并同样消费其回包，限定最大嵌套深度防死循环），
     // 使网关无需干等下一轮心跳周期即可秒派下一单；紧接着唤醒挂起中的旧长轮询立即重拉最新可用槽位
-    if (earlyClosedAny && !this.draining) {
-      await this._sendHeartbeatPayload().catch((err) => {
+    if (earlyClosedAny && !this.draining && confirmDepth < 2) {
+      await this._sendAndConsumeHeartbeat({
+        reason: 'early_close_confirm',
+        waitForSteers,
+        waitForApprovalProbes,
+        waitForSpeedProbes,
+        confirmDepth: confirmDepth + 1,
+      }).catch((err) => {
         this.eventLogger?.emit('early_close_confirm_heartbeat_error', { error: err?.message || 'unknown' }, 'warn');
       });
     }
@@ -1002,9 +1057,6 @@ export class RunnerEngine {
       );
       steerPromises.push(sp);
     }
-    if (waitForSteers && steerPromises.length > 0) {
-      await Promise.allSettled(steerPromises);
-    }
 
     // V2.1.2 静默审批巡检：异步后台执行（单拍最多 2 条，绝不阻塞心跳主循环）；
     // 固定绑定收到该条指令那一拍的 receivedHeartbeatSeq（绝不取后续递增后的最新 heartbeatSeq）
@@ -1016,9 +1068,6 @@ export class RunnerEngine {
         this.enqueueTaskWork(probe.task_id, () => this.handleApprovalProbe(probe, { heartbeatSeq: receivedHeartbeatSeq })),
       );
       approvalProbePromises.push(ap);
-    }
-    if (waitForApprovalProbes && approvalProbePromises.length > 0) {
-      await Promise.allSettled(approvalProbePromises);
     }
 
     // V2.2 渠道 B 按需手动纯文本流式测速取样：单拍最多 1 条、绝不阻塞心跳主循环、严禁自动定时拉起；
@@ -1044,8 +1093,36 @@ export class RunnerEngine {
       );
       speedProbePromises.push(sp);
     }
+
+    // 让已入队的单任务微任务推进一拍同步置位 slotApprovalProbeInFlight，防止 beforeReapSlot 场景下的同拍误回收
+    if (approvalProbePromises.length > 0 || steerPromises.length > 0) {
+      await Promise.resolve();
+    }
+
+    if (waitForSteers && steerPromises.length > 0) {
+      await Promise.allSettled(steerPromises);
+    }
+    if (waitForApprovalProbes && approvalProbePromises.length > 0) {
+      await Promise.allSettled(approvalProbePromises);
+    }
     if (waitForSpeedProbes && speedProbePromises.length > 0) {
       await Promise.allSettled(speedProbePromises);
+    }
+
+    return { renewed: false, releasedAny, earlyClosedAny, releasedSlotIds };
+  }
+
+  async _runHeartbeatInternal({ waitForSteers = false, waitForApprovalProbes = false, waitForSpeedProbes = false } = {}) {
+    const { admission, response: resp, renewed, releasedAny } = await this._sendAndConsumeHeartbeat({
+      reason: 'periodic_heartbeat',
+      waitForSteers,
+      waitForApprovalProbes,
+      waitForSpeedProbes,
+      confirmDepth: 0,
+    });
+
+    if (renewed) {
+      return { admission, response: resp, renewed: true };
     }
 
     await this.chromePool.reapIdleBrowsers(Date.now(), {
@@ -1056,10 +1133,12 @@ export class RunnerEngine {
         this.slotApprovalProbeInFlight.has(sid) ||
         this.hasOpenPageOnSlot(sid),
       beforeReapSlot: async (sid) => {
-        // 临闲置关闭前最后搭一趟顺风车采样（仅活槽且已到采样周期，绝不唤醒休眠槽）
+        // 临闲置关闭前最后搭一趟顺风车采样（仅活槽且已到采样周期，绝不唤醒休眠槽），回包同样统一消费绝不吞指令
         const probeRes = await this.maybePiggybackQuotaProbe(sid, { reason: 'before_idle_reap' });
         if (probeRes?.probed && this.running && !this.draining) {
-          await this._sendHeartbeatPayload().catch(() => {});
+          await this._sendAndConsumeHeartbeat({ reason: 'before_idle_reap_quota_heartbeat' }).catch((err) => {
+            this.eventLogger?.emit('quota_probe_heartbeat_error', { slot_id: sid, trigger: 'before_idle_reap', error: err?.message || 'unknown' }, 'warn');
+          });
         }
       },
     });
@@ -1088,7 +1167,9 @@ export class RunnerEngine {
           this.trackBackgroundWork(
             this.maybePiggybackQuotaProbe(sid, { reason: 'heartbeat_idle_piggyback', nowMs }).then(async (probeRes) => {
               if (probeRes?.probed && this.running && !this.draining) {
-                await this._sendHeartbeatPayload().catch(() => {});
+                await this._sendAndConsumeHeartbeat({ reason: 'idle_piggyback_quota_heartbeat' }).catch((err) => {
+                  this.eventLogger?.emit('quota_probe_heartbeat_error', { slot_id: sid, trigger: 'heartbeat_idle_piggyback', error: err?.message || 'unknown' }, 'warn');
+                });
               }
             }),
           );
@@ -1264,6 +1345,7 @@ export class RunnerEngine {
 
     this.slotApprovalProbeInFlight.add(slotId);
     this.taskApprovalProbeInFlight.add(taskId);
+    this._abortActivePullIfContainsSlot(slotId, 'slot_reserved_for_approval_probe');
     try {
       const probeRes = await this.driver.probeTaskApproval({
         slotId,
@@ -1890,12 +1972,25 @@ export class RunnerEngine {
       this.slotQuotaProbeInFlight.has(slotId) ||
       this.slotApprovalProbeInFlight.has(slotId)
     );
-    if (
-      slotProbeBusy ||
-      this.hasOpenPageOnSlot(slotId) ||
-      (!this.chromePool.isSlotAvailable(slotId) && !allowSameTaskFollowUp)
-    ) {
+    const busyReasons = [];
+    if (this.slotSpeedProbeInFlight.has(slotId)) busyReasons.push('speed_probe_in_flight');
+    if (this.slotQuotaProbeInFlight.has(slotId)) busyReasons.push('quota_probe_in_flight');
+    if (this.slotApprovalProbeInFlight.has(slotId)) busyReasons.push('approval_probe_in_flight');
+    if (this.hasOpenPageOnSlot(slotId)) busyReasons.push('open_page_on_slot');
+    if (!this.chromePool.isSlotAvailable(slotId) && !allowSameTaskFollowUp) {
+      busyReasons.push(`slot_state:${slotRec?.state || 'unavailable'}`);
+    }
+    if (busyReasons.length > 0) {
       const slotState = (slotProbeBusy || this.hasOpenPageOnSlot(slotId)) ? SLOT_STATES.BUSY : (slotRec?.state || 'unavailable');
+      this.eventLogger?.emit('lease_rejected_slot_not_available', {
+        task_id: taskId,
+        lease_generation: leaseGeneration,
+        message_seq: messageSeq,
+        action_kind: actionKind,
+        slot_id: slotId,
+        slot_state: slotState,
+        busy_reasons: busyReasons,
+      }, 'warn');
       await this.reportProgressSafe({
         taskId,
         leaseGeneration,
