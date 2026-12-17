@@ -232,6 +232,12 @@ Codex 模型桥默认值保持 `gpt-5.5` + `model_reasoning_effort=medium` + `mo
 
 `web_fetch_screenshot` 的 `viewport` 用于 HTML 网页的响应式布局。预览 SVG、图片、PDF 或 Office 文件时省略这个字段，输出大小仍按原有参数设置。如果混用了参数，工具会返回说明和 `structuredContent.status="needs_input"`，其中 `executionStarted=false`、`imageCount=0`，按 `retry.omitArguments` 调整后再调用一次。真正执行失败、会话失效或不支持的预览入口仍返回错误。
 
+### 7.5.2 原生导航防死锁、慢 SPA 就绪与内嵌滚动容器兼容
+
+- **原生导航与工具侧防重放**：普通 HTTP(S) 请求默认交由 Chromium 原生网络栈处理，消除跨站 301/302 拦截回填导致的导航挂死，以及工具层回退或就绪失败整页重试引发的非幂等请求（如 POST/XHR）二次发出（传输层沿用浏览器原生网络语义）；同时严格保留本地回环同源禁缓存，以及 Chromium 原生 GBK/GB2312 解码与提取层乱码兜底。
+- **慢 SPA 内容就绪与内嵌滚动容器**：增强重型 SPA（如 Angular / 共享对话页）空壳阶段防早退与水合静默等待，不影响纯静态页极速返回；在 `html/body` 锁定滚动的现代应用壳布局下，自动识别主内嵌滚动容器以支持 `scrollCount` 滚动（含 `web_interact`/`web_pipeline` 的正向/反向滚动）、懒加载图片预热复原及 `web_fetch_screenshot(fullPage=true)` 无 DOM 侵入分段拼接长图。
+- **兼容性与测试闭环**：保留 33 个 MCP 工具契约、Playwright `1.58.2` 与 0 新增依赖；重构 CDP 桥测试转发夹具为原生 Socket 透传，消除高版本 Node 下的 4 MiB 单帧断开限制。
+
 ### 7.5.1 新版 Chrome 内置远程调试（`chrome://inspect/#remote-debugging`）与单连接受控附着
 
 - `web_human_browser_attach` 与 `desktop_connect_cdp` 支持显式 `browser`（`chrome`/`chrome-beta`/`chrome-dev`/`chrome-canary`/`msedge` 等）、`userDataDir`、`port`（遇 `/json/version` 返回 404 时自动匹配本机同端口 `DevToolsActivePort`）与 `ws://` 端点，并新增可选 `timeoutMs`（默认 `45000`，上限 `90000`）。不做无参盲扫，端口与端点冲突时明确拒收。
@@ -296,7 +302,7 @@ Antigravity 的 `GetModelResponse` 仍是 `{model,prompt}` 单轮纯文字调用
 
 ### GBK 编码修复
 
-NGA（ngabbs.com）等使用 GBK 编码的站点现在可以正确显示中文。在 Playwright 的 `page.route` 拦截层，自动检测 `Content-Type` 和 HTML meta 中的 charset 声明，用 `iconv-lite` 将 GBK/GB2312 字节流解码为 UTF-8 后注入浏览器。
+NGA（ngabbs.com）等使用 GBK 编码的站点现在可以正确显示中文。自 v7.5.2 起由 Chromium 原生网络栈直接按 `Content-Type` 和 HTML meta 解码 GBK/GB2312（不再在 `page.route` 拦截改写响应），并在 `web_fetch_page`/`web_fetch_rich` 提取阶段保留乱码检测后的 `iconv-lite` 兜底解码。
 
 ### SPA 懒加载检测
 

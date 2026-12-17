@@ -1,9 +1,14 @@
 #!/usr/bin/env node
 /**
- * MCP Web Fetcher Server v7.5.1
+ * MCP Web Fetcher Server v7.5.2
  *
  * 使用带 Cookie 的浏览器抓取网页内容，支持需要登录态的网站。
  * 通过 Playwright persistent context 复用专用 profile 中的 Cookie。
+ *
+ * v7.5.2: 原生导航防死锁与防重放、慢 SPA 就绪与内嵌滚动容器兼容、4MB CDP 夹具清账
+ *   - 普通 HTTP(S) 导航交由 Chromium 原生网络栈处理，消除跨站 301/302 拦截回填死锁与工具层回退/就绪失败重试引发的非幂等请求二次发出（传输层沿用浏览器原生语义）
+ *   - 升级内容就绪检测识别重型 SPA 空壳/水合/进度条且不拖慢静态页；新增内嵌主滚动容器识别、滚动与全页零侵入拼接截图
+ *   - 改造 CDP 桥测试夹具为原生 Socket 透传消除 Node v24.16.0 下 4MB 帧误断，保留全套保护断言与 0 新增依赖
  *
  * v7.5.1: 兼容 Chrome M144+/159 内置远程调试（chrome://inspect/#remote-debugging）与单连接受控附着
  *   - 支持通过 browser="chrome"/msedge、userDataDir 或 port 自动解析 DevToolsActivePort（/json/version 404 自动回退）
@@ -41,7 +46,7 @@ import { initializeRuntimeLifecycle, shouldExitForIdle } from "./runtime-status.
 import { runIdleBrowserCheck, runRegisteredCleanups } from "./runtime-registry.js";
 import { registerAllLazyTools } from "./tool-schemas.js";
 
-const SERVER_VERSION = "7.5.1";
+const SERVER_VERSION = "7.5.2";
 const runtimeLifecycle = initializeRuntimeLifecycle();
 
 // === 进程生命周期常量 ===
@@ -134,7 +139,8 @@ server.registerResource(
             "",
             "## 跳转中的安全读取（7.3.3）",
             "",
-            "- HTTP重定向保留原状态码和Location，由浏览器到达最终地址；相对图片/链接按最终地址解析，303/307/308提交沿原浏览器语义执行一次。解析空文档在原期限内等待就绪。",
+            "- HTTP重定向由浏览器原生网络栈沿原状态码和Location到达最终地址；相对图片/链接按最终地址解析，工具侧不因拦截回退或就绪重试二次发出已提交请求（传输层沿用浏览器原生语义）。解析空文档在原期限内等待就绪。",
+            "- v7.5.2 增强重型 SPA 空壳与水合就绪等待（不拖慢静态页），并在锁定根滚动的应用壳页面上自动识别主内嵌滚动容器以支持滚动、懒图预热及 fullPage 无侵入分段拼接截图。",
             "- 正文、HTML和就绪采样遇到文档切换时，在原请求总期限内最多恢复两次；重新获取当前文档/选择器，文档变化后重置稳定窗口，稳定页不增加固定恢复等待。",
             "- 读取失败的_meta.webFetcherReadFailure包含code、phase、requestedUrl、finalUrl、retries和cause；先核实际阶段和最终页面，挑战与登录状态仍看pageAccess，humanAssistance=never保持不开窗。",
             "- 自动恢复仅用于内部读取，不重放用户点击、输入、提交或任意evaluate；截图继续等待图片、字体和懒加载，partial仍说明未完成范围。",

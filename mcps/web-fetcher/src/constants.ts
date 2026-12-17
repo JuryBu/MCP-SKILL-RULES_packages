@@ -277,6 +277,10 @@ export const SPA_LAZY_LOAD_DOMAINS = [
     'facebook.com',
     'notion.so',
     'tencentarena.com',
+    'gemini.google.com',
+    'share.gemini.google',
+    'chatgpt.com',
+    'claude.ai',
 ];
 
 /** SPA 空壳内容检测关键词（页面未加载完成时常见的文本） */

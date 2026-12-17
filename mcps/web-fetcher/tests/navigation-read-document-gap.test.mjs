@@ -444,7 +444,7 @@ test('document gaps retain real final articles through scroll and HTTP tools in 
                     console.log(JSON.stringify({ test: 'http-original-deadline', tool: 'web_fetch_page', sessionId, prewarmed: true, elapsedMs: Math.round(elapsedMs), deadlineAfter: gap.deadlineAfter, isError: result.isError, result: textOf(result).slice(0, 550), ...gap.evidence }));
                     assert.equal(result.isError, true, 'an unfinished body gap must not yield empty success');
                     assert.match(textOf(result), /deadline|timeout|time.*out|期限|超时/i);
-                    assert.equal(gap.evidence.deadlineBefore - gap.evidence.requestStartedAt, 1000, 'the measured request must receive exactly the original 1000ms budget');
+                    assert.equal(gap.evidence.deadlineBefore, gap.evidence.requestStartedAt + 1000, 'the measured request must receive exactly the original 1000ms budget');
                     assert.equal(gap.deadlineAfter, gap.evidence.deadlineBefore, 'body recovery must not replace or extend the original deadline');
                     assert.ok(elapsedMs >= 800 && elapsedMs < 1800, `the original 1000ms request consumed ${Math.round(elapsedMs)}ms`);
                     await sessionManager.close(sessionId, ownerId);

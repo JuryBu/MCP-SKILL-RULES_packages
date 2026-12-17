@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { remainingRequestMs, throwIfRequestExpired, withRequestStage } from './request-context.js';
 import { isNavigationReadError, NavigationReadError, readDuringNavigation } from './navigation-read.js';
 import { releaseReadinessProbeRun, sampleReadinessDocument } from './readiness-sample.js';
+import { SPA_LAZY_LOAD_DOMAINS } from './constants.js';
+import { primeLazyImagesContainerAware } from './scroll-container.js';
 
 export interface ReadinessResult {
     waited: number;
@@ -45,38 +47,17 @@ async function pause(duration: number): Promise<void> {
 }
 
 async function primeLazyImages(page: Page, deadline: number): Promise<{ complete: boolean; documentVersion: number }> {
-    const remaining = Math.max(0, deadline - performance.now());
-    const workDeadline = deadline - Math.min(250, remaining / 4);
-    const original = await readDuringNavigation(page, () => page.evaluate(() => ({ x: scrollX, y: scrollY, height: innerHeight, documentVersion: performance.timeOrigin })), { phase: 'readiness.visual.scroll-state', timeoutMs: Math.max(0, workDeadline - performance.now()) });
-    let reachedBottom = false;
-    let moved = false;
-    let restored = false;
-    try {
-        for (let step = 0; step < 30 && performance.now() + 100 < workDeadline; step++) {
-            const position = step * Math.max(200, original.height - 80);
-            moved = true;
-            const result = await readDuringNavigation(page, () => page.evaluate(top => {
-                window.scrollTo({ top, behavior: 'instant' as ScrollBehavior });
-                return { bottom: scrollY + innerHeight, height: document.documentElement.scrollHeight, documentVersion: performance.timeOrigin };
-            }, position), { phase: 'readiness.visual.lazy-scroll', maxRetries: 0, timeoutMs: Math.max(0, workDeadline - performance.now()) });
-            if (result.documentVersion !== original.documentVersion) break;
-            await pause(80);
-            if (result.bottom >= result.height - 2) {
-                reachedBottom = true;
-                break;
-            }
-        }
-    } finally {
-        throwIfRequestExpired();
-        if (moved && !page.isClosed() && performance.now() < deadline) {
-            await readDuringNavigation(page, () => page.evaluate(position => {
-                if (performance.timeOrigin === position.documentVersion) window.scrollTo({ left: position.x, top: position.y, behavior: 'instant' as ScrollBehavior });
-            }, original), { phase: 'readiness.visual.restore-scroll', maxRetries: 0, timeoutMs: Math.max(0, deadline - performance.now()) }).then(() => { restored = true; }).catch(error => {
-                if (!isNavigationReadError(error) && !(error instanceof NavigationReadError && error.diagnostics.code === 'page_read_timeout')) throw error;
-            });
-        }
-    }
-    return { complete: reachedBottom && (!moved || restored), documentVersion: original.documentVersion };
+    return primeLazyImagesContainerAware(page, deadline);
+}
+
+export async function waitForContentReadiness(page: Page, timeout: number, url?: string): Promise<ReadinessResult> {
+    const candidates = [url, typeof page.url === 'function' ? page.url() : undefined].filter((v): v is string => Boolean(v));
+    const isSPA = candidates.some(candidate => SPA_LAZY_LOAD_DOMAINS.some(domain => candidate.includes(domain)));
+    return waitForPageReadiness(page, {
+        mode: 'content',
+        maxWait: Math.min(timeout, isSPA ? 15000 : 10000),
+        minimumObserveMs: isSPA ? 1000 : 500,
+    });
 }
 
 export async function waitForPageReadiness(page: Page, options: ReadinessOptions): Promise<ReadinessResult> {
@@ -155,8 +136,13 @@ export async function waitForPageReadiness(page: Page, options: ReadinessOptions
                     ? snapshot.pending === 0 && snapshot.fontsReady && !snapshot.primaryBusy && !snapshot.emptyRoot
                     : snapshot.meaningful && snapshot.pending === 0);
                 const fastText = snapshot.staticText && minimumObserve <= 500 && options.quietMs === undefined;
+                const hydratingSpa = options.mode === 'content' && Boolean(snapshot.spaHydrating) && options.quietMs === undefined;
                 const observeMs = fastText ? Math.min(minimumObserve, 120) : minimumObserve;
-                const settleMs = fastText ? Math.min(quietMs, 100) : quietMs;
+                const settleMs = fastText
+                    ? Math.min(quietMs, 100)
+                    : hydratingSpa
+                        ? Math.max(quietMs, 1200)
+                        : quietMs;
                 const stable = snapshot.targetReady
                     || (now - stableSince >= settleMs && now - started >= observeMs && snapshot.documentAgeMs >= observeMs);
                 final = {

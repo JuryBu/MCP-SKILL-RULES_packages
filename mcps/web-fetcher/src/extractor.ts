@@ -16,13 +16,13 @@ import {
 export type OutputMode = "full" | "compact" | "minimal" | "headings";
 
 const requireForExtractor = createRequire(import.meta.url);
-let jsdomConstructor: typeof import("jsdom").JSDOM | undefined;
+let jsdomModule: typeof import("jsdom") | undefined;
 let jsdomLoading: Promise<void> | undefined;
 
 export function prepareContentExtraction(): Promise<void> {
-    if (jsdomConstructor) return Promise.resolve();
+    if (jsdomModule) return Promise.resolve();
     jsdomLoading ??= import("jsdom").then(module => {
-        jsdomConstructor = module.JSDOM;
+        jsdomModule = module;
     }, error => {
         jsdomLoading = undefined;
         throw error;
@@ -586,8 +586,15 @@ export function extractContent(
     html: string,
     url: string
 ): { title: string; content: string } {
-    const JSDOM = jsdomConstructor ??= (requireForExtractor("jsdom") as typeof import("jsdom")).JSDOM;
-    const dom = new JSDOM(html, { url });
+    const jsdom = jsdomModule ??= (requireForExtractor("jsdom") as typeof import("jsdom"));
+    const virtualConsole = new jsdom.VirtualConsole();
+    virtualConsole.on("jsdomError", (err: Error) => {
+        if (typeof err?.message === "string" && err.message.includes("Could not parse CSS stylesheet")) {
+            return;
+        }
+        console.error(err);
+    });
+    const dom = new jsdom.JSDOM(html, { url, virtualConsole });
     const window = dom.window;
     try {
         return extractDocument(window.document, html, url);
@@ -624,7 +631,15 @@ function extractDocument(document: Document, html: string, url: string): { title
             const title = article.title || docTitle;
 
             if (!isGarbageContent(markdown)) {
-                const readabilityContent = deduplicateHeadings(cleanFooterGarbage(truncateContent(`# ${title}\n\n${markdown}`)));
+                let readabilityContent = deduplicateHeadings(cleanFooterGarbage(truncateContent(`# ${title}\n\n${markdown}`)));
+
+                // Preserve genuine omitted-image placeholders (e.g. Gemini shared pages) if Readability focused only on the answer block
+                const rawDocText = document.body?.textContent ?? "";
+                const omittedMatch = rawDocText.match(/Uploaded image not shown|上传的图片未显示(?:（分享时已隐去图片）|\s*分享时已隐去图片)?/i);
+                if (omittedMatch && !readabilityContent.includes(omittedMatch[0]) && !/!\[[^\]]*\]\([^)]+\)/.test(readabilityContent)) {
+                    const noticeLine = `> [原页面未下发图片占位：${omittedMatch[0].trim()}]`;
+                    readabilityContent = readabilityContent.replace(/^(# [^\n]+\n\n)/, `$1${noticeLine}\n\n`);
+                }
 
                 // v6.8: 多信号内容完整性分析
                 const analysis = analyzeContentCompleteness(document, html, readabilityContent);

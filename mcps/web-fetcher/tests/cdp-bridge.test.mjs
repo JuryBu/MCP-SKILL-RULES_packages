@@ -253,7 +253,8 @@ test(
         const [portLine, wsPathLine] = raw.trim().split(/\r?\n/).map(s => s.trim());
         const realWsUrl = `ws://127.0.0.1:${portLine}${wsPathLine}`;
 
-        // Build a transparent WS tap proxy to record every CDP method actually sent to Chrome
+        // Build a transparent raw-socket WS tap proxy to record every CDP method actually sent to Chrome
+        // without routing large 4MB Chrome->Client frames through undici WebSocket's frame size limits.
         const recordedMethods = [];
         let tapUpgradeCount = 0;
         const tapSockets = new Set();
@@ -262,38 +263,43 @@ test(
             res.writeHead(404);
             res.end();
         });
-        tapSrv.on("upgrade", (req, clientSock) => {
+        tapSrv.on("upgrade", (req, clientSock, clientHead) => {
             tapUpgradeCount++;
             tapSockets.add(clientSock);
-            acceptWebSocketUpgrade(req, clientSock);
-            const upstreamWs = new WebSocket(realWsUrl);
+            const upstreamKey = crypto.randomBytes(16).toString("base64");
+            const upstreamReq = http.request({
+                host: "127.0.0.1",
+                port: Number(portLine),
+                path: wsPathLine,
+                method: "GET",
+                headers: {
+                    Connection: "Upgrade",
+                    Upgrade: "websocket",
+                    "Sec-WebSocket-Version": "13",
+                    "Sec-WebSocket-Key": upstreamKey,
+                },
+            });
+
+            let upstreamSock = null;
+            let closed = false;
             const pendingToUpstream = [];
             let buf = Buffer.alloc(0);
+            let fragOpcode = 0;
+            let fragChunks = [];
 
-            const sendServerFrame = (opcode, payload) => {
-                if (clientSock.destroyed || !clientSock.writable) return;
-                const len = payload.length;
-                const hdr = len < 126
-                    ? Buffer.from([0x80 | opcode, len])
-                    : len < 65536
-                        ? (() => { const b = Buffer.alloc(4); b[0] = 0x80 | opcode; b[1] = 126; b.writeUInt16BE(len, 2); return b; })()
-                        : (() => { const b = Buffer.alloc(10); b[0] = 0x80 | opcode; b[1] = 127; b.writeBigUInt64BE(BigInt(len), 2); return b; })();
-                clientSock.write(Buffer.concat([hdr, payload]));
+            const teardown = () => {
+                if (closed) return;
+                closed = true;
+                tapSockets.delete(clientSock);
+                if (upstreamSock) tapSockets.delete(upstreamSock);
+                if (!clientSock.destroyed) clientSock.destroy();
+                if (upstreamSock && !upstreamSock.destroyed) upstreamSock.destroy();
             };
 
-            upstreamWs.addEventListener("open", () => {
-                for (const text of pendingToUpstream.splice(0)) upstreamWs.send(text);
-            });
-            upstreamWs.addEventListener("message", ev => {
-                const text = typeof ev.data === "string" ? ev.data : Buffer.from(ev.data).toString("utf8");
-                sendServerFrame(0x1, Buffer.from(text, "utf8"));
-            });
-            upstreamWs.addEventListener("close", () => {
-                if (!clientSock.destroyed) clientSock.end();
-            });
-            clientSock.on("data", chunk => {
+            const recordClientFrames = (chunk) => {
                 buf = Buffer.concat([buf, chunk]);
                 while (buf.length >= 2) {
+                    const fin = (buf[0] & 0x80) !== 0;
                     const opcode = buf[0] & 0x0f;
                     const masked = (buf[1] & 0x80) !== 0;
                     let len = buf[1] & 0x7f;
@@ -306,20 +312,69 @@ test(
                     const payload = Buffer.from(buf.subarray(off + mlen, off + mlen + len));
                     buf = buf.subarray(off + mlen + len);
                     if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
-                    if (opcode === 0x8) { try { upstreamWs.close(); } catch {} clientSock.end(); return; }
-                    if (opcode === 0x1) {
-                        const text = payload.toString("utf8");
-                        try {
-                            const parsed = JSON.parse(text);
-                            if (typeof parsed.method === "string") recordedMethods.push(parsed.method);
-                        } catch {}
-                        if (upstreamWs.readyState === WebSocket.OPEN) upstreamWs.send(text);
-                        else pendingToUpstream.push(text);
+                    if (opcode >= 0x8) continue;
+                    const effectiveOpcode = opcode === 0x0 ? fragOpcode : opcode;
+                    if (opcode !== 0x0) {
+                        fragOpcode = opcode;
+                        fragChunks = [];
+                    }
+                    if (effectiveOpcode === 0x1) {
+                        fragChunks.push(payload);
+                        if (fin) {
+                            const text = Buffer.concat(fragChunks).toString("utf8");
+                            fragChunks = [];
+                            fragOpcode = 0;
+                            try {
+                                const parsed = JSON.parse(text);
+                                if (typeof parsed.method === "string") recordedMethods.push(parsed.method);
+                            } catch {}
+                        }
+                    } else if (fin) {
+                        fragChunks = [];
+                        fragOpcode = 0;
                     }
                 }
+            };
+
+            const forwardClientBytes = (chunk) => {
+                if (!chunk || chunk.length === 0) return;
+                recordClientFrames(chunk);
+                if (upstreamSock && !upstreamSock.destroyed) {
+                    upstreamSock.write(chunk);
+                } else {
+                    pendingToUpstream.push(chunk);
+                }
+            };
+
+            // Strictly process clientHead BEFORE registering 'data' so bytes never reorder if pipelined
+            if (clientHead && clientHead.length > 0) {
+                forwardClientBytes(clientHead);
+            }
+            clientSock.on("data", forwardClientBytes);
+            clientSock.on("close", teardown);
+            clientSock.on("error", teardown);
+
+            upstreamReq.on("upgrade", (_upRes, sock, upHead) => {
+                upstreamSock = sock;
+                tapSockets.add(sock);
+                acceptWebSocketUpgrade(req, clientSock);
+                if (upHead && upHead.length > 0 && !clientSock.destroyed) {
+                    clientSock.write(upHead);
+                }
+                for (const pending of pendingToUpstream.splice(0)) {
+                    if (!sock.destroyed) sock.write(pending);
+                }
+                // Pipe raw Chrome->Client bytes directly without any intermediate JS WebSocket frame limit
+                sock.pipe(clientSock);
+                sock.on("error", teardown);
+                sock.on("close", teardown);
             });
-            clientSock.on("close", () => { tapSockets.delete(clientSock); try { upstreamWs.close(); } catch {} });
-            clientSock.on("error", () => {});
+            upstreamReq.on("response", (res) => {
+                res.resume();
+                teardown();
+            });
+            upstreamReq.on("error", teardown);
+            upstreamReq.end();
         });
         await new Promise(resolve => tapSrv.listen(0, "127.0.0.1", resolve));
         cleanupCallbacks.push(() => closeServer(tapSrv, tapSockets));
@@ -378,6 +433,8 @@ test(
 
             // Explicit negative proof: attempting Browser.close (including >4KB padded payload) or Browser.setDownloadBehavior via browser CDP session is intercepted and never reaches Chrome
             const browserCdp = await conn.browser.newBrowserCDPSession();
+            // Positive sanity check for len===126 (>4KB) frame recording in tapSrv
+            await browserCdp.send("Target.getTargets", { filter: [{ type: "page", exclude: false }], pad: "p".repeat(4200) }).catch(() => {});
             await browserCdp.send("Browser.setDownloadBehavior", { behavior: "deny", downloadPath: "x".repeat(4200) });
             await assert.rejects(
                 () => browserCdp.send("Browser.close", { pad: "x".repeat(4200) }),
@@ -390,7 +447,8 @@ test(
         }
 
         // Frame-level proof: preserveBrowserDefaults=true suppressed Browser.setDownloadBehavior and blocked Browser.close
-        assert.ok(recordedMethods.includes("Browser.getVersion"), "sanity check: frame tap observed real CDP commands");
+        assert.ok(recordedMethods.includes("Browser.getVersion"), "sanity check: frame tap observed small CDP commands");
+        assert.ok(recordedMethods.includes("Target.getTargets"), "sanity check: frame tap observed >4KB (len===126) CDP commands");
         assert.equal(recordedMethods.includes("Browser.setDownloadBehavior"), false, "must NOT send Browser.setDownloadBehavior to personal Chrome");
         assert.equal(recordedMethods.includes("Browser.close"), false, "bridge must block Browser.close and dispose() must NEVER send it to external Chrome");
 

@@ -1,7 +1,8 @@
-import type { APIResponse, BrowserContext, Page, Request } from "playwright";
+import type { BrowserContext, Page } from "playwright";
+import { setTimeout as waitForRetry } from 'node:timers/promises';
 import fs from "fs";
 import path from "path";
-import iconv from "iconv-lite";
+import { localCacheHeaders, observeNavigation } from "./native-navigation.js";
 import { getStealthScript, type StealthLevel } from "./stealth.js";
 import {
     BROWSER_PROFILES_BASE_DIR,
@@ -23,7 +24,6 @@ import {
     HIGH_RISK_DELAY_MIN,
     HIGH_RISK_DELAY_MAX,
     BROWSER_ACCEPT_HEADERS,
-    SPA_LAZY_LOAD_DOMAINS,
     SMART_LOAD_CHECK_INTERVAL,
     SMART_LOAD_STABILITY_THRESHOLD,
     SMART_LOAD_STABLE_CHECKS,
@@ -41,13 +41,14 @@ import {
 } from "./human-verification.js";
 import { logHumanVerificationAudit } from "./human-audit.js";
 import { BrowserAuthState, installOriginStorage } from "./browser-auth-state.js";
-import { waitForPageReadiness, type ReadinessResult } from './readiness.js';
+import { waitForContentReadiness, waitForPageReadiness, type ReadinessResult } from './readiness.js';
+import { scrollPageContainerAware } from './scroll-container.js';
 import { getRequestContext, getActiveRequestCount, remainingRequestMs, throwIfRequestExpired, withRequestStage, withSuspendedRequestDeadline } from './request-context.js';
 import { PageAdmissionController, type PageLease } from './page-admission.js';
 import { getRuntimeMemorySampler } from './memory-sampler.js';
 import { applyExplicitViewport, assertViewportTarget, type ResponsiveViewport } from './viewport.js';
 import { assertPageAccessible, PageAccessError } from './page-access.js';
-import { readDuringNavigation, isNavigationReadError, NavigationReadError, DocumentChangedError, pageReadFailure, shouldUseNativeAssetLoading } from './navigation-read.js';
+import { readDuringNavigation, NavigationReadError, pageReadFailure } from './navigation-read.js';
 import { RequestAdmissionError } from './request-context.js';
 import { isLoopbackPageUrl } from './cache.js';
 import { CLEANUP_PRIORITIES, registerCleanupHook, registerIdleBrowserCheck, registerPoolStatsProvider } from './runtime-registry.js';
@@ -74,11 +75,6 @@ class BrowserManager {
     private retryCounts = new WeakMap<object, number>();
     private fallbackRetryCount = 0;
     private static readonly PAGE_POOL_WARNING_THRESHOLD = readPositiveIntEnv("WEB_FETCHER_PAGE_POOL_WARNING_THRESHOLD", 3);
-    private static readonly LOCAL_DEV_NO_CACHE_HEADERS = {
-        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-        "Pragma": "no-cache",
-        "Expires": "0",
-    } as const;
     private idleTimer: ReturnType<typeof setTimeout> | null = null;
     private static readonly BROWSER_IDLE_TIMEOUT = 20 * 60 * 1000; // 20 分钟无活动关闭浏览器
     // 域名级请求时间记录 — 防止同域高频请求触发封禁
@@ -310,23 +306,6 @@ class BrowserManager {
 
         console.error(`[web-fetcher] 裸奔浏览器启动成功 (L1)`);
         return context;
-    }
-
-    /**
-     * 判断错误是否为瞬时故障（值得重试）
-     */
-    private isTransientError(error: unknown): boolean {
-        const msg = error instanceof Error ? error.message : String(error);
-        const TRANSIENT_PATTERNS = [
-            'ERR_CONNECTION_RESET', 'ERR_CONNECTION_CLOSED', 'ERR_CONNECTION_REFUSED',
-            'ERR_NAME_NOT_RESOLVED', 'ERR_NETWORK_CHANGED', 'ERR_INTERNET_DISCONNECTED',
-            'ERR_TIMED_OUT', 'ERR_ABORTED',
-            'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND',
-            'Timeout', 'timeout',
-            'CDN 加载失败', '初始化超时',
-            'net::ERR_',
-        ];
-        return TRANSIENT_PATTERNS.some(p => msg.includes(p));
     }
 
     /**
@@ -689,6 +668,7 @@ class BrowserManager {
             }
         }
 
+        const navigation = observeNavigation(page);
         try {
             // ========== 域名级请求限速 ==========
             const domain = this.extractDomain(url);
@@ -708,172 +688,59 @@ class BrowserManager {
 
             await this.prepareLocalDevCacheBypass(page, url);
 
-            // ========== 设置真实浏览器 Headers ==========
             await page.setExtraHTTPHeaders({
-                ...BROWSER_ACCEPT_HEADERS,
-                // 高风控站点加 Referer，模拟从站内导航
-                ...(isHighRisk ? { 'Referer': `https://${domain}/` } : {}),
+                'Accept-Language': BROWSER_ACCEPT_HEADERS['Accept-Language'],
             });
 
-            // ========== 资源层兼容性拦截 ==========
-        // 解决无头浏览器 CDN 资源加载问题：
-        //   1. 移除 SRI integrity → 防止 CDN 指纹差异导致 hash 不匹配（如 DeepSeek）
-        //   2. 移除 CSP → 防止 Content-Security-Policy 干扰 stealth 注入脚本
-        //   3. 移除 X-Frame-Options → 改善 iframe 兼容性
-            await page.route('**/*', async (route) => {
-            const request = route.request();
-            const isLocalDevRequest = this.isLocalDevUrl(request.url());
-            if ((isLocalDevRequest && request.method() === 'OPTIONS') || shouldUseNativeAssetLoading(request, isLocalDevRequest)) {
-                await route.continue().catch(() => {});
-                return;
-            }
-
-            let response: APIResponse | undefined;
+            throwIfRequestExpired();
             try {
-                response = isLocalDevRequest && this.canSetLocalDevCacheHeaders(request)
-                    ? await route.fetch({
-                        headers: this.withLocalDevNoCacheHeaders(request.headers()),
-                        maxRedirects: 0,
-                    })
-                    : await route.fetch({ maxRedirects: 0 });
-                const contentType = response.headers()['content-type'] || '';
-
-                if (contentType.includes('text/html')) {
-                    // v5.2: GBK/GB2312 编码检测与转码
-                    // 检查 Content-Type 是否声明了 GBK/GB2312 字符集
-                    const charsetMatch = contentType.match(/charset\s*=\s*([\w-]+)/i);
-                    const declaredCharset = charsetMatch ? charsetMatch[1].toLowerCase() : '';
-                    const isGBK = declaredCharset.startsWith('gb') || declaredCharset === 'gbk' || declaredCharset === 'gb2312';
-
-                    let body: string;
-                    if (isGBK) {
-                        // GBK 站点：用 iconv-lite 从原始字节解码
-                        const rawBody = await response.body();
-                        body = iconv.decode(rawBody, declaredCharset || 'gbk');
-                    } else {
-                        body = await response.text();
-                        // 如果 HTTP 头没声明但 HTML meta 声明了 GBK，也做转码
-                        if (!declaredCharset) {
-                            const metaMatch = body.substring(0, 2048).match(/charset\s*=\s*["']?(gb[\w-]*)/i);
-                            if (metaMatch) {
-                                // meta 声明 GBK 但 response.text() 已按 UTF-8 解码（大概率乱码）
-                                // 重新用原始字节解码
-                                const rawBody = await response.body();
-                                body = iconv.decode(rawBody, metaMatch[1]);
-                            }
-                        }
-                    }
-
-                    // 移除 SRI integrity 属性（防止 CDN 返回内容与 hash 不匹配）
-                    body = body.replace(/\s+integrity="[^"]*"/g, '');
-                    // 移除 nonce 属性（某些 CSP 策略依赖 nonce 限制脚本执行）
-                    body = body.replace(/\s+nonce="[^"]*"/g, '');
-
-                    // 清理限制性 HTTP headers
-                    const headers = { ...response.headers() };
-                    delete headers['content-security-policy'];
-                    delete headers['content-security-policy-report-only'];
-                    delete headers['x-frame-options'];
-                    delete headers['content-length'];
-                    // 更新 charset 为 UTF-8（已转码）
-                    if (isGBK && headers['content-type']) {
-                        headers['content-type'] = headers['content-type']
-                            .replace(/charset\s*=\s*[\w-]+/gi, 'charset=utf-8');
-                    }
-
-                    await route.fulfill({ response, body, headers });
-                } else {
-                    // 非 HTML 资源直接透传
-                    await route.fulfill({ response });
-                }
+                await installOriginStorage(page, url);
             } catch {
-                // 拦截失败则放行原始请求
-                await route.continue();
-            } finally {
-                await response?.dispose().catch(() => {});
+                console.error("[web-fetcher] localStorage restore unavailable for this navigation");
             }
-            });
 
-            // 网络导航（带瞬时故障自动重试）
-            let navigationAttempt = 0;
-            const maxNavigationAttempts = 2;
-            let lastNavigationError: unknown = null;
-
-            while (navigationAttempt < maxNavigationAttempts) {
-                try {
+            const navigate = () => {
                 throwIfRequestExpired();
-                const currentTimeout = Math.max(1, Math.min(timeout, remainingRequestMs(timeout)));
-
-                if (navigationAttempt === 0) {
-                    try {
-                        await installOriginStorage(page, url);
-                    } catch {
-                        console.error("[web-fetcher] localStorage restore unavailable for this navigation");
-                    }
-                }
-
-                await withRequestStage('navigation', () => page.goto(url, {
-                    waitUntil: "domcontentloaded",
-                    timeout: currentTimeout,
+                return withRequestStage('navigation', () => page.goto(url, {
+                    waitUntil: 'domcontentloaded',
+                    ...(isHighRisk ? { referer: `https://${domain}/` } : {}),
+                    timeout: Math.max(1, Math.min(timeout, remainingRequestMs(timeout))),
                 }));
-
-                await assertPageAccessible(page, { url, waitFor: options?.waitFor, early: true });
-                await this.waitForContentReady(page, currentTimeout, url);
-
-                lastNavigationError = null;
-                break; // 成功，跳出重试循环
-                } catch (navErr) {
-                    if (this.isTransientError(navErr)) {
-                        await assertPageAccessible(page, { url, waitFor: options?.waitFor });
-                    }
-                    lastNavigationError = navErr;
-                    navigationAttempt++;
-
-                    if (navigationAttempt < maxNavigationAttempts && this.isTransientError(navErr)) {
-                        this.lastRetryCount++;
-                        const retryDelay = 3000;
-                        console.error(`[web-fetcher] ⚡ 导航瞬时故障 (${navErr instanceof Error ? navErr.message.slice(0, 60) : navErr})，${retryDelay / 1000}秒后重试...`);
-                        await page.waitForTimeout(retryDelay);
-                    } else {
-                        throw navErr; // 确定性错误或已用完重试次数
-                    }
+            };
+            let response;
+            try {
+                response = await navigate();
+            } catch (error) {
+                throwIfRequestExpired();
+                const retryDelay = 3000;
+                if (!navigation.canRetryFirstConnection() || remainingRequestMs(timeout) <= retryDelay) throw error;
+                try {
+                    await waitForRetry(retryDelay, undefined, { signal: getRequestContext()?.signal });
+                } catch (waitError) {
+                    throwIfRequestExpired();
+                    throw waitError;
                 }
-            }
-            if (lastNavigationError) throw lastNavigationError;
-
-            // ========== v6.4: Stealth 自适应降级检测 ==========
-        // WAF 拦截的典型表现：返回完全空白的 HTML（如 <html><head></head><body></body></html>）
-        // 降级策略：Level 3 → Level 1，清除 Cookie 后用裸奔模式重试
-            const domainForStealth = this.extractDomain(url);
-            const isWafBlocked = await readDuringNavigation(page, () => page.evaluate(() => {
-            const html = document.documentElement?.outerHTML || '';
-            const bodyText = (document.body?.innerText || '').trim();
-            const title = (document.title || '').trim();
-            // WAF 拦截特征：HTML 极短 + body 无文本内容 + 无标题
-            if (html.length < 200 && bodyText.length === 0 && title.length === 0) return true;
-            // 显式 400/403/412 状态码检测（某些 WAF 会显示错误码）
-            if (html.length < 500) {
-                const combined = title + ' ' + bodyText;
-                if (/\b(400|403|412)\b/.test(combined) && /bad request|forbidden|precondition/i.test(combined)) return true;
-            }
-            return false;
-            }), { phase: 'navigation.waf-probe' });
-
-            if (isWafBlocked && !this.domainStealthLevel.has(domainForStealth)) {
-            // v6.4 双 context 架构：WAF 拦截后，标记域名 → 用裸奔 context 重试
-            // 主 context（L3 stealth）不受影响，其他域名继续正常 stealth
-            console.error(`[web-fetcher] ⚠️ 检测到 WAF 拦截（空白页） → 切换到裸奔 context (${domainForStealth})`);
-
-            // 关闭当前空白页
-                await this.closeFailedPage(page, "waf-stealth-retry");
-
-                // 标记该域名需要裸奔
-                this.domainStealthLevel.set(domainForStealth, 1);
-
-                // 使用裸奔 context 重新导航（递归调用会自动走 bareContext 分支）
+                throwIfRequestExpired();
+                if (page.isClosed() || !navigation.canRetryFirstConnection()) throw error;
                 this.lastRetryCount++;
-                console.error(`[web-fetcher] 🔄 使用裸奔 context 重新导航: ${url}`);
-                return this.navigateTo(url, options);
+                response = await navigate();
+            }
+
+            await assertPageAccessible(page, { url, waitFor: options?.waitFor, early: true });
+            await this.waitForContentReady(page, Math.max(1, Math.min(timeout, remainingRequestMs(timeout))), url);
+
+            if (response && [400, 403, 412].includes(response.status()) && response.url() === page.url()
+                && !navigation.hasSubmitted() && !this.domainStealthLevel.has(domain)) {
+                const rejected = await readDuringNavigation(page, () => page.evaluate(() => {
+                    const bodyText = (document.body?.innerText || '').trim();
+                    const title = document.title.trim();
+                    const combined = title + ' ' + bodyText;
+                    return document.documentElement.outerHTML.length < 500 && (
+                        (!title && !bodyText)
+                        || (/\b(400|403|412)\b/.test(combined) && /bad request|forbidden|precondition/i.test(combined))
+                    );
+                }), { phase: 'navigation.waf-probe' });
+                if (rejected && !navigation.hasSubmitted()) this.domainStealthLevel.set(domain, 1);
             }
 
             try {
@@ -915,6 +782,8 @@ class BrowserManager {
                 ? error : new NavigationReadError(pageReadFailure(error, 'navigation', url, page.url()));
             await this.closeFailedPage(page, "navigation-error");
             throw failure;
+        } finally {
+            navigation.dispose();
         }
     }
 
@@ -982,29 +851,6 @@ class BrowserManager {
         return isLoopbackPageUrl(url);
     }
 
-    private canSetLocalDevCacheHeaders(request: Request): boolean {
-        if (request.isNavigationRequest()) return true;
-        try {
-            return new URL(request.frame().url()).origin === new URL(request.url()).origin;
-        } catch {
-            return false;
-        }
-    }
-
-    private withLocalDevNoCacheHeaders(headers: Record<string, string>): Record<string, string> {
-        const nextHeaders = { ...headers };
-        for (const key of Object.keys(nextHeaders)) {
-            const normalized = key.toLowerCase();
-            if (key.startsWith(":") || normalized === "cache-control" || normalized === "pragma" || normalized === "expires") {
-                delete nextHeaders[key];
-            }
-        }
-        return {
-            ...nextHeaders,
-            ...BrowserManager.LOCAL_DEV_NO_CACHE_HEADERS,
-        };
-    }
-
     private async prepareLocalDevCacheBypass(page: Page, url: string): Promise<void> {
         if (!this.isLocalDevUrl(url)) return;
         let cdpSession: Awaited<ReturnType<ReturnType<Page["context"]>["newCDPSession"]>> | null = null;
@@ -1014,6 +860,18 @@ class BrowserManager {
             await cdpSession.send("Network.setCacheDisabled", { cacheDisabled: true });
             await cdpSession.send("Network.clearBrowserCache");
             const sessionForClose = cdpSession;
+            const origin = new URL(url).origin;
+            sessionForClose.on('Fetch.requestPaused', ({ requestId, request, resourceType }) => {
+                const headers = localCacheHeaders({
+                    url: request.url, method: request.method, headers: request.headers,
+                    frameUrl: page.url(), navigation: resourceType === 'Document',
+                });
+                void sessionForClose.send('Fetch.continueRequest', {
+                    requestId,
+                    ...(headers ? { headers: Object.entries(headers).map(([name, value]) => ({ name, value })) } : {}),
+                }).catch(() => sessionForClose.detach().catch(() => undefined));
+            });
+            await sessionForClose.send('Fetch.enable', { patterns: [{ urlPattern: origin + '/*', requestStage: 'Request' }] });
             page.once("close", () => {
                 sessionForClose.detach().catch(() => undefined);
             });
@@ -1021,6 +879,7 @@ class BrowserManager {
             console.error(`[web-fetcher] 本地开发地址已禁用浏览器缓存: ${new URL(url).origin}`);
         } catch (error) {
             console.error(`[web-fetcher] 本地开发地址禁用缓存失败，继续按原流程访问: ${error instanceof Error ? error.message : String(error)}`);
+            await page.route(parsed => isLoopbackPageUrl(parsed.href), route => route.continue().catch(() => undefined));
         } finally {
             await cdpSession?.detach().catch(() => undefined);
         }
@@ -1113,8 +972,7 @@ class BrowserManager {
      * 解决 SPA / iframe 页面（如网易云音乐）在 networkidle 后内容仍未渲染的问题
      */
     private async waitForContentReady(page: Page, timeout: number, url?: string): Promise<void> {
-        const isSPA = url ? SPA_LAZY_LOAD_DOMAINS.some(domain => url.includes(domain)) : false;
-        await waitForPageReadiness(page, { mode: 'content', maxWait: Math.min(timeout, isSPA ? 15000 : 8000), minimumObserveMs: isSPA ? 1000 : 500 });
+        await waitForContentReadiness(page, timeout, url);
         if (!/screenshot|snapshot|inspect/.test(getRequestContext()?.intent ?? '')) this.pageLeases.get(page)?.markReady();
     }
 
@@ -1122,57 +980,7 @@ class BrowserManager {
      * 滚动页面以触发懒加载内容
      */
     async scrollPage(page: Page, count: number, direction: 'up' | 'down' = 'down'): Promise<void> {
-        const readPosition = (phase: string) => readDuringNavigation(page, async () => {
-            const position = await page.evaluate(() => document.body ? {
-                scroll: window.scrollY,
-                height: Math.max(document.body.scrollHeight, document.documentElement?.scrollHeight ?? 0),
-            } : null);
-            if (position) return position;
-            await page.locator('body').waitFor({ state: 'attached', timeout: Math.max(1, remainingRequestMs()) });
-            throw new DocumentChangedError();
-        }, { phase });
-        for (let i = 0; i < count; i++) {
-            try {
-                throwIfRequestExpired();
-                const previous = await readPosition('scroll.before');
-                const prevScroll = previous.scroll;
-                const prevHeight = previous.height;
-
-                if (direction === 'up') {
-                    // v6.8: 向上滚动 — 用于加载 SPA 页面顶部的懒加载内容
-                    await page.evaluate(() =>
-                        window.scrollTo({ top: 0, behavior: "smooth" })
-                    );
-                } else {
-                    await page.evaluate(top =>
-                        window.scrollTo({ top, behavior: "smooth" }), prevHeight
-                    );
-                }
-
-                await waitForPageReadiness(page, { mode: 'content', maxWait: 4000, minimumObserveMs: 1000 });
-
-                const current = await readPosition('scroll.after');
-                const newScroll = current.scroll;
-                const newHeight = current.height;
-
-                console.error(
-                    `[web-fetcher] 滚动${direction === 'up' ? '↑' : '↓'} ${i + 1}/${count}，scrollY: ${prevScroll} → ${newScroll}，页面高度: ${prevHeight} → ${newHeight}`
-                );
-
-                // 如果位置和高度都没变，说明已经到顶/到底了
-                if (newScroll === prevScroll && newHeight === prevHeight) {
-                    console.error(`[web-fetcher] 页面已滚动到${direction === 'up' ? '顶部' : '底部'}，停止滚动`);
-                    break;
-                }
-            } catch (error) {
-                if (isNavigationReadError(error)) {
-                    console.error(`[web-fetcher] 滚动 ${i + 1}/${count} 时页面发生导航，等待当前文档后处理下一步`);
-                    await waitForPageReadiness(page, { mode: 'content', maxWait: Math.min(4000, remainingRequestMs()), minimumObserveMs: 500 });
-                    continue;
-                }
-                throw error;
-            }
-        }
+        await scrollPageContainerAware(page, count, direction);
     }
 
     // ========== UAV: 用户辅助验证 (v6.0) ==========

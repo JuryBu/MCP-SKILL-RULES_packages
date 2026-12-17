@@ -44,9 +44,9 @@ test('real server advertises additive 7.3 tool and resource contracts', { timeou
             }
         }
         await assert.rejects(fs.stat(staleVideo), { code: 'ENOENT' });
-        assert.equal(client.getServerVersion()?.version, '7.5.1');
+        assert.equal(client.getServerVersion()?.version, '7.5.2');
         const hello = await client.readResource({ uri: 'web-fetcher://test/hello' });
-        assert.ok(hello.contents.some(item => item.text?.includes('v7.5.1')));
+        assert.ok(hello.contents.some(item => item.text?.includes('v7.5.2')));
         const listed = await client.listTools();
         assert.equal(listed.tools.length, 33);
         const byName = new Map(listed.tools.map(tool => [tool.name, tool]));

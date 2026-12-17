@@ -2,33 +2,66 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
-import { readDuringNavigation, isNavigationReadError, NavigationReadError, pageReadFailure, shouldUseNativeAssetLoading } from '../src/navigation-read.ts';
+import { readDuringNavigation, isNavigationReadError, NavigationReadError, pageReadFailure } from '../src/navigation-read.ts';
+import { localCacheHeaders, observeNavigation } from '../src/native-navigation.ts';
 import { runWithRequestContext, getRequestContext } from '../src/request-context.ts';
 
-function assetRequest(resourceType, { url = 'https://example.test/asset', navigation = false, method = 'GET' } = {}) {
+function cacheFixture({ url, method = 'GET', navigation = false, frameUrl = url, headers = {} }) {
+    return { url, method, navigation, frameUrl, headers: { ':authority': 'fixture', accept: 'text/html', pragma: 'stale', ...headers } };
+}
+
+function requestFixture({ method = 'GET', navigation = false, failure, redirected = false } = {}) {
     return {
-        url: () => url,
-        resourceType: () => resourceType,
-        isNavigationRequest: () => navigation,
         method: () => method,
+        isNavigationRequest: () => navigation, failure: () => failure && ({ errorText: failure }),
+        redirectedFrom: () => redirected ? {} : null,
     };
 }
 
-test('ordinary remote assets use native browser loading', () => {
-    for (const resourceType of ['image', 'stylesheet', 'font', 'script', 'media']) {
-        assert.equal(shouldUseNativeAssetLoading(assetRequest(resourceType), false), true, resourceType);
+test('remote documents, background traffic and local submissions use unmodified browser requests', () => {
+    for (const url of ['https://example.test/', 'http://example.test/', 'file:///cover.png']) {
+        for (const navigation of [true, false]) {
+            assert.equal(localCacheHeaders(cacheFixture({ url, navigation })), undefined);
+        }
     }
-    assert.equal(shouldUseNativeAssetLoading(assetRequest('image', { url: 'http://example.test/cover' }), false), true);
+    const url = 'http://127.0.0.1:8000/app';
+    for (const method of ['POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS']) {
+        assert.equal(localCacheHeaders(cacheFixture({ url, method })), undefined);
+    }
+    assert.equal(localCacheHeaders(cacheFixture({ url, frameUrl: 'http://127.0.0.1:8001/' })), undefined);
+    assert.equal(localCacheHeaders(cacheFixture({ url, frameUrl: 'about:blank' })), undefined);
+    assert.equal(localCacheHeaders(cacheFixture({ url, headers: { Origin: 'http://127.0.0.1:8001' } })), undefined);
+    assert.equal(localCacheHeaders(cacheFixture({ url, headers: { 'Sec-Fetch-Site': 'same-site' } })), undefined);
 });
 
-test('native loading preserves the existing document, loopback and non-asset paths', () => {
-    for (const resourceType of ['document', 'xhr', 'fetch', 'other']) {
-        assert.equal(shouldUseNativeAssetLoading(assetRequest(resourceType), false), false, resourceType);
+test('only local navigations and safe same-origin resources receive clean cache overrides', () => {
+    const url = 'http://127.0.0.1:8000/app';
+    for (const request of [cacheFixture({ url, navigation: true, frameUrl: 'about:blank' }), cacheFixture({ url })]) {
+        const headers = localCacheHeaders(request);
+        assert.match(headers['Cache-Control'], /no-cache/);
+        assert.equal(headers.Pragma, 'no-cache');
+        assert.equal(headers.accept, 'text/html');
+        assert.equal(headers.pragma, undefined);
+        assert.equal(headers[':authority'], undefined);
     }
-    assert.equal(shouldUseNativeAssetLoading(assetRequest('image', { navigation: true }), false), false);
-    assert.equal(shouldUseNativeAssetLoading(assetRequest('script', { url: 'http://127.0.0.1/script.js' }), true), false);
-    assert.equal(shouldUseNativeAssetLoading(assetRequest('image', { method: 'POST' }), false), false);
-    assert.equal(shouldUseNativeAssetLoading(assetRequest('image', { url: 'file:///cover.png' }), false), false);
+});
+
+test('retry only a known first-hop connection failure, never after a commit, redirect or submission', () => {
+    for (const scenario of ['refused', 'dns', 'timeout', 'response-lost', 'unknown', 'committed', 'redirect', 'second', 'submitted']) {
+        const main = { url: () => 'https://example.test/' };
+        const page = Object.assign(new EventEmitter(), { mainFrame: () => main });
+        const tracker = observeNavigation(page);
+        const failures = { dns: 'net::ERR_NAME_NOT_RESOLVED', timeout: 'net::ERR_TIMED_OUT', 'response-lost': 'net::ERR_CONNECTION_RESET', unknown: null };
+        const failure = scenario in failures ? failures[scenario] : 'net::ERR_CONNECTION_REFUSED';
+        page.emit('request', requestFixture({ navigation: true, failure, redirected: scenario === 'redirect' }));
+        if (scenario === 'committed') page.emit('framenavigated', main);
+        if (scenario === 'second') page.emit('request', requestFixture({ navigation: true }));
+        if (scenario === 'submitted') page.emit('request', requestFixture({ method: 'POST' }));
+        assert.equal(tracker.hasSubmitted(), scenario === 'submitted');
+        assert.equal(tracker.canRetryFirstConnection(), ['refused', 'dns'].includes(scenario), scenario);
+        tracker.dispose();
+        assert.equal(page.listenerCount('request') + page.listenerCount('framenavigated'), 0);
+    }
 });
 
 function makePage() {

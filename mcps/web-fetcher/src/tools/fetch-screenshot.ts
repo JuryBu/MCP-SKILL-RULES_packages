@@ -30,6 +30,30 @@ import {
     TEMP_DIRS,
 } from "../temp-store.js";
 import { getSharp } from "../sharp-runtime.js";
+import { captureFullPageScrollContainer } from "../scroll-container.js";
+import { RequestAdmissionError } from "../request-context.js";
+
+async function capturePageBuffer(
+    page: Page,
+    jpegQuality: number,
+    fullPage: boolean,
+): Promise<{ buffer: Buffer; detail?: string }> {
+    if (fullPage) {
+        const stitched = await captureFullPageScrollContainer(page, jpegQuality).catch(err => {
+            if (err instanceof RequestAdmissionError) throw err;
+            return null;
+        });
+        if (stitched) {
+            return { buffer: stitched.buffer, detail: stitched.detail };
+        }
+    }
+    const buffer = await page.screenshot({
+        type: "jpeg",
+        quality: jpegQuality,
+        fullPage,
+    });
+    return { buffer };
+}
 
 const NON_HTML_DOCUMENT_EXTENSION = /\.(?:pdf|docx?|pptx?|xlsx?|ods|odt|odp|rtf|epub|tex|csv|tsv|txt|md|json|ya?ml|xml|zip|jpe?g|png|gif|webp|bmp|tiff?|avif)$/i;
 
@@ -437,23 +461,20 @@ async function captureWithBrowser(params: FetchScreenshotInput, qConfig: Quality
             }
         }
 
+        let detail = "";
         if (!buffer) {
-            buffer = await page.screenshot({
-                type: "jpeg",
-                quality: qConfig.jpegQuality,
-                fullPage: params.fullPage ?? false,
-            });
+            const shot = await capturePageBuffer(page, qConfig.jpegQuality, params.fullPage ?? false);
+            buffer = shot.buffer;
+            if (shot.detail) detail = shot.detail;
         }
         // Small-buffer retry guard: only for full-page/viewport shots, NOT for target/selector crops
         const isTargetCrop = !!(params.target || params.selector) && buffer.length > 0;
         if (!isTargetCrop && !readiness.complete && buffer.length < 5 * 1024) {
             console.error(`[web-fetcher] 截图过小 (${buffer.length} bytes)，等待 3s 重试...`);
             await page.waitForTimeout(3000);
-            buffer = await page.screenshot({
-                type: "jpeg",
-                quality: qConfig.jpegQuality,
-                fullPage: params.fullPage ?? false,
-            });
+            const retryShot = await capturePageBuffer(page, qConfig.jpegQuality, params.fullPage ?? false);
+            buffer = retryShot.buffer;
+            if (retryShot.detail) detail = retryShot.detail;
         }
 
         let pageInfo = "";
@@ -468,7 +489,7 @@ async function captureWithBrowser(params: FetchScreenshotInput, qConfig: Quality
             ? "\n⚠️ 截图可能为空白页面（文件极小），页面可能未完成渲染或被反爬拦截"
             : "";
 
-        return { buffer, pageInfo, warning: `${warning}${smallWarning}` };
+        return { buffer, pageInfo, warning: `${warning}${smallWarning}`, detail: detail || undefined };
     } finally {
         if (page && !params.sessionId) {
             await page.close().catch(() => { });
@@ -876,6 +897,7 @@ export function registerFetchScreenshot(server: McpServer): void {
                 const readinessWarning = readiness.complete === false && readiness.note ? `\n⚠️ ${readiness.note}` : "";
                 await browserManager.checkAndHandleVerification(page, page.url?.() ?? params.url, { waitFor: params.selector });
 
+                let screenshotDetail = "";
                 if (params.selector) {
                     const element = await page.$(params.selector);
                     if (!element) {
@@ -893,11 +915,9 @@ export function registerFetchScreenshot(server: McpServer): void {
                     });
                 } else {
                     // v6.1: 截图前等待视觉资源就绪
-                    screenshotBuffer = await page.screenshot({
-                        type: "jpeg",
-                        quality: qConfig.jpegQuality,
-                        fullPage: params.fullPage ?? false,
-                    });
+                    const shot = await capturePageBuffer(page, qConfig.jpegQuality, params.fullPage ?? false);
+                    screenshotBuffer = shot.buffer;
+                    if (shot.detail) screenshotDetail = shot.detail;
                 }
 
                 // 截图有效性验证
@@ -906,11 +926,9 @@ export function registerFetchScreenshot(server: McpServer): void {
                         `[web-fetcher] 截图过小 (${screenshotBuffer.length} bytes)，等待 3s 重试...`
                     );
                     await page.waitForTimeout(3000);
-                    screenshotBuffer = await page.screenshot({
-                        type: "jpeg",
-                        quality: qConfig.jpegQuality,
-                        fullPage: params.fullPage ?? false,
-                    });
+                    const retryShot = await capturePageBuffer(page, qConfig.jpegQuality, params.fullPage ?? false);
+                    screenshotBuffer = retryShot.buffer;
+                    if (retryShot.detail) screenshotDetail = retryShot.detail;
                 }
 
                 const sizeKB = (screenshotBuffer.length / 1024).toFixed(1);
@@ -927,6 +945,7 @@ export function registerFetchScreenshot(server: McpServer): void {
                     }
                 } catch { }
 
+                const detailSuffix = screenshotDetail ? ` | ${screenshotDetail}` : "";
                 // 根据 saveMode 返回
                 if (saveMode === "file") {
                     const storageKey = params.sessionId ? generateCacheKey(cacheKey, randomUUID()) : warning ? generateCacheKey(cacheKey, "partial", randomUUID()) : cacheKey;
@@ -940,7 +959,7 @@ export function registerFetchScreenshot(server: McpServer): void {
                             return appendTiming({
                                 content: [{
                                     type: "text" as const,
-                                    text: `📐 ${splitResult.description}${pageInfo}${warning}\n质量: ${quality}\n\n${fileList}\n\n使用 view_file 工具按顺序查看各片`,
+                                    text: `📐 ${splitResult.description}${pageInfo}${warning}\n质量: ${quality}${detailSuffix}\n\n${fileList}\n\n使用 view_file 工具按顺序查看各片`,
                                 }],
                             }, startTime, browserManager.lastRetryCount);
                         }
@@ -948,7 +967,7 @@ export function registerFetchScreenshot(server: McpServer): void {
                         return appendTiming({
                             content: [{
                                 type: "text" as const,
-                                text: `截图完成 (${splitResult.sizes[0]} KB)${pageInfo}${warning}\n质量: ${quality} | 文件: ${splitResult.paths[0]}\n\n使用 view_file 工具查看此图片`,
+                                text: `截图完成 (${splitResult.sizes[0]} KB)${pageInfo}${warning}\n质量: ${quality}${detailSuffix} | 文件: ${splitResult.paths[0]}\n\n使用 view_file 工具查看此图片`,
                             }],
                         }, startTime, browserManager.lastRetryCount);
                     } else {
@@ -956,13 +975,13 @@ export function registerFetchScreenshot(server: McpServer): void {
                         return appendTiming({
                             content: [{
                                 type: "text" as const,
-                                text: `截图完成 (${sizeKB} KB)${pageInfo}${warning}\n质量: ${quality} | 文件: ${filePath}\n\n使用 view_file 工具查看此图片`,
+                                text: `截图完成 (${sizeKB} KB)${pageInfo}${warning}\n质量: ${quality}${detailSuffix} | 文件: ${filePath}\n\n使用 view_file 工具查看此图片`,
                             }],
                         }, startTime, browserManager.lastRetryCount);
                     }
                 } else {
                     return appendTiming({
-                        content: await inlineImageContent(screenshotBuffer, `截图完成 (${sizeKB} KB)${pageInfo}${warning}`, params.autoSplit !== false),
+                        content: await inlineImageContent(screenshotBuffer, `截图完成 (${sizeKB} KB)${pageInfo}${warning}${screenshotDetail ? `\n${screenshotDetail}` : ""}`, params.autoSplit !== false),
                     }, startTime, browserManager.lastRetryCount);
                 }
             } catch (error) {
