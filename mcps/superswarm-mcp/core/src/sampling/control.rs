@@ -1,0 +1,246 @@
+use super::{calibration, samples};
+use crate::{App, Tx, ident, local::tasks, now, sha, text, uid};
+use anyhow::{Result, bail, ensure};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub(crate) fn router() -> Router<App> {
+    Router::new()
+        .route("/api/sample/trigger", post(create))
+        .route("/api/samples", get(recent))
+        .route("/api/calibration", get(profile))
+        .layer(DefaultBodyLimit::max(4096))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Trigger {
+    provider: String,
+    sample_kind: String,
+    slot_id: Option<String>,
+    requested_model: Option<String>,
+    target_tokens: Option<u64>,
+    order: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct List {
+    limit: Option<usize>,
+}
+
+type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+
+fn failure(code: &'static str, status: StatusCode) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({"ok": false, "error":{"code":code}})))
+}
+
+fn check_host(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    let valid = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
+        .is_some_and(|authority| {
+            matches!(authority.host(), "localhost" | "127.0.0.1" | "[::1]")
+                && !authority.as_str().contains('@')
+        });
+    if valid && headers.get_all(header::HOST).iter().count() == 1 {
+        Ok(())
+    } else {
+        Err(failure("INVALID_HOST", StatusCode::FORBIDDEN))
+    }
+}
+
+async fn run(op: impl FnOnce() -> Result<Value> + Send + 'static) -> Reply {
+    match tokio::task::spawn_blocking(op).await {
+        Ok(Ok(value)) => Ok(Json(value)),
+        Ok(Err(error)) => match error.to_string().split_whitespace().next() {
+            Some("INVALID_ARGUMENT") => Err(failure("INVALID_ARGUMENT", StatusCode::BAD_REQUEST)),
+            Some("MODEL_UNAVAILABLE") => Err(failure("MODEL_UNAVAILABLE", StatusCode::BAD_REQUEST)),
+            Some("ACCOUNT_COOLDOWN") => {
+                Err(failure("ACCOUNT_COOLDOWN", StatusCode::TOO_MANY_REQUESTS))
+            }
+            Some("INGRESS_UNHEALTHY" | "RUNNER_OFFLINE") => {
+                Err(failure("UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE))
+            }
+            Some("SAMPLE_BUSY" | "NO_FREE_SLOTS") => {
+                Err(failure("SAMPLE_BUSY", StatusCode::CONFLICT))
+            }
+            Some("IDEMPOTENCY_CONFLICT") => {
+                Err(failure("IDEMPOTENCY_CONFLICT", StatusCode::CONFLICT))
+            }
+            _ => Err(failure("SAMPLE_ERROR", StatusCode::INTERNAL_SERVER_ERROR)),
+        },
+        Err(_) => Err(failure("SAMPLE_ERROR", StatusCode::INTERNAL_SERVER_ERROR)),
+    }
+}
+
+async fn create(State(app): State<App>, headers: HeaderMap, body: axum::body::Bytes) -> Reply {
+    check_host(&headers)?;
+    let invalid = || failure("INVALID_ARGUMENT", StatusCode::BAD_REQUEST);
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.split(';').next())
+        .map(str::trim);
+    if !mime.is_some_and(|mime| mime.eq_ignore_ascii_case("application/json"))
+        || body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{')
+        || headers.get_all("idempotency-key").iter().count() > 1
+    {
+        return Err(invalid());
+    }
+    let request: Trigger = serde_json::from_slice(&body).map_err(|_| invalid())?;
+    let retry = headers
+        .get("idempotency-key")
+        .map(|key| {
+            if key.is_empty() || key.as_bytes().len() > 128 {
+                return Err(invalid());
+            }
+            Ok((format!("speed:request:{}", sha(key.as_bytes())), sha(&body)))
+        })
+        .transpose()?;
+    run(move || {
+        app.sample_admission(|tx| {
+            if let Some((ref key, ref digest)) = retry
+                && let Some(previous) = tx.get(key)?
+            {
+                ensure!(
+                    previous["digest"] == digest.as_str(),
+                    "IDEMPOTENCY_CONFLICT"
+                );
+                return Ok(previous["receipt"].clone());
+            }
+            let receipt = trigger(&app, tx, &request)?;
+            if let Some((key, digest)) = retry {
+                tx.put(&key, &json!({"digest":digest,"receipt":receipt}))?;
+            }
+            Ok(receipt)
+        })
+    })
+    .await
+}
+
+fn safe_model(model: &str) -> bool {
+    !model.trim().is_empty()
+        && model.len() <= 80
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_. ".contains(&byte))
+        && !model.contains("..")
+}
+
+pub(super) fn trigger(app: &App, tx: &mut Tx<'_>, request: &Trigger) -> Result<Value> {
+    let kind = request.sample_kind.as_str();
+    let provider = request.provider.as_str();
+    let is_long = kind == "dot_result_long";
+    let (default, length) = match (provider, kind) {
+        ("gemini_web", "gemini_cdp_stream") => ("4_carbon", 3500),
+        ("dot", "dot_result_long" | "dot_progress_diff") => (
+            app.config["dot_defaults"]["model"]
+                .as_str()
+                .unwrap_or("GPT-6.3 Astra"),
+            6000,
+        ),
+        _ => bail!("INVALID_ARGUMENT"),
+    };
+    let requested = request.requested_model.as_deref().unwrap_or(default);
+    ensure!(
+        safe_model(requested) && request.slot_id.as_deref().is_none_or(ident),
+        "INVALID_ARGUMENT"
+    );
+    let order = match request.order.as_deref().unwrap_or("auto") {
+        "auto" if rand::random::<bool>() => "SL",
+        "auto" => "LS",
+        "SL" => "SL",
+        "LS" => "LS",
+        _ => bail!("INVALID_ARGUMENT"),
+    };
+    let target = request.target_tokens.unwrap_or(length);
+    ensure!(
+        (1..=8000).contains(&target) && (!is_long || (4000..=8000).contains(&target)),
+        "INVALID_ARGUMENT"
+    );
+    let target = if kind == "dot_progress_diff" {
+        6000
+    } else {
+        target
+    };
+    let (account, model) =
+        tasks::sample_slot(app, tx, provider, requested, request.slot_id.as_deref())?;
+    let slot = text(&account, "principal_id")?;
+    ensure!(safe_model(&model), "MODEL_UNAVAILABLE");
+    let group = uid("grp_");
+    let sample = uid("smp_");
+    let created = now();
+    let mut receipt =
+        json!({"ok":true,"sample_id":sample,"sample_group_id":group,"sample_kind":kind});
+    if provider == "gemini_web" {
+        ensure!(tx.get("speed:pending")?.is_none(), "SAMPLE_BUSY");
+        ensure!(
+            matches!(model.as_str(), "4_carbon" | "4_neon" | "4_hydrogen"),
+            "MODEL_UNAVAILABLE"
+        );
+        tx.put("speed:pending",&json!({
+            "purpose":"speed_sample","sample_id":sample,"probe_id":sample,"sample_group_id":group,
+            "sample_kind":kind,"sample_role":"single","created_at":created,
+            "slot_id":slot,"requested_model":model,"mode":"chat",
+            "prompt_profile":"high_entropy_zh_en_v1","target_tokens":target,
+            "max_duration_sec":180,"expires_at":created+210_000
+        }))?;
+    } else {
+        let roles = match (is_long, order) {
+            (false, _) => &["single"][..],
+            (true, "SL") => &["short", "long"][..],
+            _ => &["long", "short"][..],
+        };
+        let mut ids = Vec::new();
+        for (index, role) in roles.iter().enumerate() {
+            let mut task = tasks::sample_task(app, tx, &account, &model)?;
+            let id = if index == 0 {
+                sample.clone()
+            } else {
+                uid("smp_")
+            };
+            task["purpose"] = json!("speed_sample");
+            task["sample_id"] = json!(id);
+            task["sample_kind"] = json!(kind);
+            task["sample_group_id"] = json!(group);
+            task["sample_order"] = json!(order);
+            task["sample_role"] = json!(role);
+            task["target_tokens"] = json!(if *role == "short" { 600 } else { target });
+            task["sample_index"] = json!(index);
+            task["application_timing"] = json!([]);
+            task["prompt"] = Value::Null;
+            if index == 0 {
+                tx.save_task(&task)?;
+                receipt["task_id"] = task["id"].clone();
+            } else {
+                tx.put(&format!("speed:next:{group}"), &task)?;
+            }
+            ids.push(id);
+        }
+        receipt["order"] = json!(order);
+        receipt["sample_ids"] = json!(ids);
+    }
+    Ok(receipt)
+}
+
+async fn recent(State(app): State<App>, headers: HeaderMap, Query(query): Query<List>) -> Reply {
+    check_host(&headers)?;
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(failure("INVALID_ARGUMENT", StatusCode::BAD_REQUEST));
+    }
+    run(move || app.read(|tx| samples(tx, limit))).await
+}
+
+async fn profile(State(app): State<App>, headers: HeaderMap) -> Reply {
+    check_host(&headers)?;
+    run(move || app.read(|tx| calibration::view(&app, tx, &samples(tx, 50)?))).await
+}

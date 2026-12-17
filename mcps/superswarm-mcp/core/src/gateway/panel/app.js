@@ -147,7 +147,7 @@ function record(row, expanded) {
   heading.append(field(services[row.provider] || "未知服务", row.reason, row.status !== "completed"),
     field("实际模型", row.model), field("总耗时", duration(row.duration_ms)), field("交回文件", number(row.artifacts, " 份") +
       (row.reported_partial ? " · 报告草稿 " + row.reported_partial + " 项" : "")),
-    field("估算词元", number(row.estimated_tokens)), field("结束时间", date(row.completed_at)));
+    field("网关估算词元", number(row.estimated_tokens)), field("结束时间", date(row.completed_at)));
   const quota = row.quota?.remaining != null ? "剩余 " + number(row.quota.remaining) +
     (row.quota.limit == null ? "" : " / " + number(row.quota.limit)) : number(row.quota);
   const facts = element("div", null, "facts");
@@ -156,7 +156,7 @@ function record(row, expanded) {
     field("要求档位或模式", row.requested_effort || row.requested_mode),field("要求子代理数", number(row.requested_count)), field("实际档位或模式", row.effort || row.mode),
     field("实际子代理数", number(row.subagent_count)), field("领取后耗时", duration(row.claimed_ms)),
     field("重试次数", number(row.retries)), field("网关收 / 发（字节）", number(row.bytes_in) + " / " + number(row.bytes_out)),
-    field("可见词元下界", number(row.token_floor)), field("文件字节数", number(row.artifact_bytes)),
+    field("网关非空消息数", number(row.token_floor)), field("文件字节数", number(row.artifact_bytes)),
     field("平台额度", quota),field("任务计时（秒）",number(row.active_seconds)),
     field("冷却截止",row.cooldown_until ? date(row.cooldown_until) : "无记录"),
     field("估算方法",row.estimate_method === "estimated_v1" ? "按字节估算 · 版本 1" : "未知"));
@@ -177,10 +177,159 @@ function renderGeminiModels(models = []) {
     row.append(element("strong", model.model ?? "模型未核实"),
       " · " + number(model.total, " 单") + "（完成 " + number(model.completed) + "，失败 " + number(model.failed) + "）" +
       " · 领取后合计 " + number(model.active_seconds, " 秒") +
-      " · 估算词元 " + number(model.estimated_tokens) + "（" + number(model.measured_tasks, " 单可估算") + "）");
+      " · 网关估算词元 " + number(model.estimated_tokens) + "（" + number(model.measured_tasks, " 单可估算") + "）");
     section.append(row);
   }
   find("totals").after(section);
+}
+
+const usageIds = ["usage-measured", "usage-gateway", "usage-calibration"];
+const estimateNames = {
+  unscaled: "不缩放", fixed_work: "固定工作量", proportional: "速度同比"
+};
+const estimateReasons = {
+  unavailable_profile: "待离线标定",
+  missing_cloud_sample: "待取样",
+  missing_local_baseline: "缺本机速度基线",
+  missing_duty_alpha: "缺生成时间占比",
+  missing_timing: "部分成功单缺耗时",
+  out_of_range: "数据超出可估范围"
+};
+const sampleKinds = {
+  dot_progress_diff: "进度回报长短段差分",
+  dot_result_long: "交卷长短文差分",
+  gemini_cdp_stream: "正文 10%–90% 可见速度"
+};
+const sampleQuality = {
+  ok: "通过", bursty: "分批跳出", render_lagged: "渲染滞后", short_output: "输出过短",
+  truncated: "输出截断", low_entropy: "重复过多", dom_throttled: "页面节奏受限",
+  model_unverified: "实际型号未核实",
+  failed: "失败", skipped: "跳过", incomplete: "步骤未完成", missing_ready: "缺开始标记",
+  invalid_ready: "开始标记不符", missing_sample: "缺短段或长段", out_of_order: "取样顺序不符",
+  duplicate_step: "重复提交步骤", missing_tail_marker: "缺结尾标记", missing_clock: "缺同源计时",
+  non_text_result: "返回的不是纯文本", unexpected_result: "返回方式不符", contaminated: "出现额外操作",
+  invalid_pair: "短长样本没有配对", non_positive_delta_tokens: "长段词元未超过短段",
+  non_positive_delta_ms: "长段耗时未超过短段", nonpositive_delta_ms: "长段耗时未超过短段",
+  runtime_mismatch: "运行设置不匹配", model_mismatch: "实核型号不匹配",
+  unexpected_heartbeat: "区间内多了一次心跳", workspace_attempt: "调用了文件工具",
+  slot_changed: "样本未能沿原席位完成", rate_limited: "达到平台限额",
+  expired: "已过期", cancelled: "已取消"
+};
+const compactTokens = new Intl.NumberFormat("zh-CN", {notation:"compact", maximumSignificantDigits:3});
+const percentFormat = new Intl.NumberFormat("zh-CN", {style:"percent", maximumFractionDigits:1});
+const formatTokens = value => compactTokens.format(value);
+const percent = fraction => fraction == null ? "未知" : percentFormat.format(fraction);
+
+function usageMetric(label, value) {
+  const block = element("div", null, "usage-metric");
+  block.append(element("small", label), element("p", value));
+  return block;
+}
+
+function measuredBlock(provider, data) {
+  const block = element("div", null, "usage-metric");
+  const measured = element("p");
+  measured.append(element("b", number(data.active_agent_seconds, " 秒")),
+    " · 计时 " + data.timed_tasks + " / " + data.successful_tasks + " 个成功单");
+  const sample = data.sample;
+  const model = data.default_model == null ? "默认型号未识别" : data.default_model;
+  const speed = element("p");
+  const rate = data.v_cloud == null
+    ? (sample ? "暂无可用速度" : "待取样")
+    : "约 " + number(Number(data.v_cloud.toFixed(1)), " 词元/秒");
+  speed.append(element("b", rate), " · " + model);
+  block.append(element("strong", services[provider]), measured, speed);
+  if (sample) {
+    const quality = sampleQuality[sample.latest_quality] ?? "未知";
+    block.append(element("p", sampleKinds[sample.sample_kind] + " · " + date(sample.latest_at), "usage-meta"),
+      element("p", "通过 " + sample.n + " / " + sample.total + "，未采纳 " + sample.rejected +
+        "；最近样本：" + quality, "usage-meta"));
+    if (sample.quality_flag === "interval_crosses_zero") {
+      block.append(element("p", "这组差分跨过零点，不能换算成速度。", "usage-meta"));
+    }
+  }
+  return block;
+}
+
+function estimateRow(label, amount, reason, showParts = false) {
+  const row = element("div", null, "usage-scenario");
+  const figure = element("div");
+  row.append(element("strong", label), figure);
+  if (!amount) {
+    figure.append(element("small", reason));
+    return row;
+  }
+  figure.append(element("b", "约 " + formatTokens(amount.total_est) + " 词元"));
+  if (amount.interval) {
+    const {low, high} = amount.interval;
+    figure.append(element("small", "区间 " + formatTokens(low.total_est) + "–" + formatTokens(high.total_est)));
+  } else {
+    figure.append(element("small", "区间未知"));
+  }
+  if (showParts) {
+    figure.append(element("small", "输入 " + formatTokens(amount.input_est) + " · 输出 " +
+      formatTokens(amount.output_est)));
+  }
+  return row;
+}
+
+function estimateReason(service, scenario) {
+  if (scenario !== "unscaled" && service.n_segments != null && service.v_cloud == null &&
+      service.v_local == null && service.scenario_status[scenario] === "missing_cloud_sample") {
+    return "待取样 · 缺本机速度基线";
+  }
+  return estimateReasons[service.scenario_status[scenario]] ?? "无法估算";
+}
+
+function renderUsage(calibration) {
+  const [measured, gateway, estimate] = usageIds.map(find);
+  const expanded = estimate.querySelector("details")?.open ?? false;
+  for (const target of [measured, gateway, estimate]) target.replaceChildren();
+  if (!calibration) return;
+  const providers = Object.keys(services).filter(provider => calibration.providers[provider]);
+  for (const provider of providers) {
+    measured.append(measuredBlock(provider, calibration.providers[provider]));
+  }
+  gateway.append(
+    usageMetric("网关接收", number(calibration.gateway.bytes_in, " 字节")),
+    usageMetric("网关发出", number(calibration.gateway.bytes_out, " 字节")),
+    usageMetric("网关估算词元", number(calibration.gateway.estimated_tokens)),
+    element("p", "可折算 " + calibration.gateway.measured_tasks + " 个已结束任务（含未成功单）。", "usage-meta"));
+  if (!calibration.available) {
+    estimate.append(element("p", "待离线标定。实测耗时和取样速度仍可查看。", "usage-empty"));
+    return;
+  }
+  const {from, to} = calibration.date_range;
+  estimate.append(element("p", "标定于 " + date(calibration.generated_at) +
+    "；本机账本 " + from + " 至 " + to + "。", "usage-caption"));
+  const hasWork = providers.some(provider => calibration.providers[provider].successful_tasks > 0);
+  for (const [scenario, label] of Object.entries(estimateNames)) {
+    estimate.append(estimateRow(label, calibration.pool[scenario],
+      hasWork ? "有渠道缺数据，暂不合计" : "尚无成功单"));
+  }
+  const cohorts = element("div", null, "usage-cohorts");
+  const detail = element("details", null, "usage-company");
+  detail.open = expanded;
+  detail.append(element("summary", "按渠道查看三种估算及缺项"));
+  for (const provider of providers) {
+    const service = calibration.providers[provider];
+    const holdout = service.holdout;
+    const cohort = holdout == null ? "待离线标定" :
+      "标定 " + service.n_segments + " 段 · 盲验 " + holdout.n_segments +
+      " 段，输出误差 " + percent(holdout.output_wape) + "，输入误差 " + percent(holdout.input_wape);
+    cohorts.append(element("p", services[provider] + "： " + cohort, "usage-meta"));
+    const group = element("section");
+    group.append(element("h4", services[provider]));
+    for (const [scenario, label] of Object.entries(estimateNames)) {
+      group.append(estimateRow(label, service[scenario], estimateReason(service, scenario), true));
+    }
+    detail.append(group);
+  }
+  detail.append(
+    element("p", "不缩放直接沿用本机速率；固定工作量只按速度调整生成时间；速度同比直接按云端与本机的速度比折算。", "usage-meta"),
+    element("p", "盲验用未参与标定的记录计算加权误差。区间组合了历史速率和输入输出比的第 10–90 百分位，不是云端实测范围。", "usage-meta")
+  );
+  estimate.append(cohorts, detail);
 }
 
 function renderHistory(history) {
@@ -189,9 +338,9 @@ function renderHistory(history) {
   for (const filter of ["source","period"]) sessionStorage.setItem(filter,find(filter).value);
   find("totals").replaceChildren(stat("已完成", history.completed), stat("失败", history.failed, history.failed > 0),
     stat("交回文件", history.artifacts), stat("领取后合计（秒）", history.active_seconds),
-    stat("网关接收字节", history.bytes_in), stat("估算词元", history.estimated_tokens));
+    stat("网关接收字节", history.bytes_in), stat("网关估算词元", history.estimated_tokens));
   renderGeminiModels(history.gemini_models);
-  find("basis").textContent = "统计说明 · " + history.measured_tasks + " 单可估算词元，网关发出 " +
+  find("basis").textContent = "统计说明 · " + history.measured_tasks + " 单可按网关折算词元，网关发出 " +
     number(history.bytes_out, " 字节") + "，平台额度见明细";
   const expanded = new Set([...document.querySelectorAll(".record[open]")].map(item => item.dataset.record));
   find("result").replaceChildren(...history.rows.map(row => record(row, expanded)));
@@ -212,7 +361,7 @@ function lock(message) {
   find("board").hidden = true;
   find("links").hidden = true;
   find("lock").hidden = false;
-  for (const id of ["totals","result","accounts","runners","ingress","capacity","active"]) find(id).replaceChildren();
+  for (const id of ["totals","result","accounts","runners","ingress","capacity","active",...usageIds]) find(id).replaceChildren();
   renderGeminiModels();
   if (message) find("message").textContent = message;
 }
@@ -242,6 +391,7 @@ async function update(full = true, code) {
         return update();
       }
       renderHistory(data.history);
+      renderUsage(data.calibration);
     }
     find("problem").hidden = true;
     find("lock").hidden = true;

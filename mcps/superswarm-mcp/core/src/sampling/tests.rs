@@ -1,0 +1,237 @@
+use super::{control, estimate, flush, samples};
+use crate::{App, gateway, lifecycle, local, now, test_app, text};
+use anyhow::Result;
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const SLOT: &str = "isolated";
+const MODEL: &str = "GPT-6.3 Astra";
+
+async fn fixture() -> Result<(tempfile::TempDir, App)> {
+    let (dir, app) = test_app()?;
+    local::call(
+        &app,
+        "pool_manage",
+        &json!({
+            "action":"add_account","principal_id":SLOT,"provider":"dot","queue":"sample-queue",
+            "models":[MODEL],"scopes":["read","work","subscribe"],"soft_cap":1,"hard_cap":1
+        }),
+    )
+    .await?;
+    app.write(|tx| {
+        let mut account = tx.require("acct:isolated")?;
+        account["consecutive_unclaimed"] = json!(1);
+        account["last_assigned_seq"] = json!(9);
+        tx.put("acct:isolated", &account)?;
+        tx.put("counter:assignment_seq", &json!(9))
+    })?;
+    Ok((dir, app))
+}
+
+fn trigger(app: &App, kind: &str) -> Result<Value> {
+    let request = serde_json::from_value(json!({
+        "provider":"dot","sample_kind":kind,"requested_model":MODEL,"order":"SL"
+    }))?;
+    app.sample_admission(|tx| control::trigger(app, tx, &request))
+}
+
+fn remote(app: &App, name: &str, arguments: Value) -> Result<Value> {
+    lifecycle::call(app, &json!({"principal_id":SLOT}), name, &arguments, 111)
+}
+
+fn assert_clean(app: &App) -> Result<()> {
+    app.read(|tx| {
+        let account = tx.require("acct:isolated")?;
+        assert_eq!(account["last_assigned_seq"], 9);
+        assert_eq!(account["consecutive_unclaimed"], 1);
+        assert_eq!(tx.require("counter:assignment_seq")?, 9);
+        for prefix in ["usage:", "notice-log:", "notice-due:", "notice:"] {
+            assert!(tx.scan(prefix)?.is_empty(), "{prefix}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn token_weighting_counts_each_scalar_once() {
+    assert_eq!(estimate(0, 0, 0), 0);
+    assert_eq!(estimate(1, 0, 0), 1);
+    assert_eq!(estimate(2100, 4120, 200), 2700);
+    assert_eq!(estimate(5, 1, 1), 5);
+}
+
+#[tokio::test]
+async fn admission_requires_local_auth_and_replays_one_manual_request() -> Result<()> {
+    let (_directory, app) = fixture().await?;
+    let path = "/api/sample/trigger";
+    let body = json!({"provider":"dot","sample_kind":"dot_progress_diff"}).to_string();
+    let send = |secret: &str, host: &str, data: String| {
+        let request = Request::post(path)
+            .header("Host", host)
+            .header("Authorization", format!("Bearer {secret}"))
+            .header("Content-Type", "application/json")
+            .header("Idempotency-Key", "manual-first")
+            .body(Body::from(data))
+            .unwrap();
+        gateway::private(app.clone(), "key".into()).oneshot(request)
+    };
+    assert_eq!(
+        send("invalid", "localhost", body.clone()).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send("key", "wrong.invalid", body.clone()).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut responses = Vec::new();
+    for _ in 0..2 {
+        let reply = send("key", "127.0.0.1:18791", body.clone()).await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        responses.push(to_bytes(reply.into_body(), 4096).await?);
+    }
+    assert_eq!(responses[0], responses[1]);
+    assert_eq!(app.read(|tx| tx.active_tasks())?.len(), 1);
+    for route in [path, "/api/samples", "/api/calibration"] {
+        for method in ["GET", "POST", "OPTIONS"] {
+            let req = Request::builder()
+                .method(method)
+                .uri(route)
+                .body(Body::empty())?;
+            assert_eq!(
+                gateway::public(app.clone()).oneshot(req).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sample_skips_both_queues_and_counters_even_on_expiry_and_rate_limits() -> Result<()> {
+    let (_directory, app) = fixture().await?;
+    let first = trigger(&app, "dot_progress_diff")?;
+    let id = text(&first, "task_id")?;
+    assert!(trigger(&app, "dot_progress_diff").is_err());
+    assert_eq!(
+        local::pool_status(&app)?["providers"]["dot"]["hard_free"],
+        0
+    );
+    app.write(|tx| {
+        let mut task = tx.require(&format!("task:{id}"))?;
+        task["created_at"] = json!(now() - 1_800_000);
+        tx.save_task(&task)
+    })?;
+    lifecycle::maintain(&app)?;
+    assert_clean(&app)?;
+    let second = trigger(&app, "dot_result_long")?;
+    let id = text(&second, "task_id")?;
+    let grant = remote(&app, "claim_task", json!({"task_id":id}))?;
+    assert_eq!(grant["workspace_policy"]["outbox"]["writable"], false);
+    assert_clean(&app)?;
+    let args = json!({"task_id":id,"lease_token":grant["lease_token"],"retry":true,
+        "error":{"code":429,"detail":"UNTRUSTED_SENTINEL"},"partial_artifacts":[{"text":"UNTRUSTED_SENTINEL"}]});
+    remote(&app, "release_task", args)?;
+    assert_clean(&app)?;
+    app.read(|tx| {
+        assert!(
+            tx.require("acct:isolated")?["cooldown_until"]
+                .as_u64()
+                .unwrap_or_default()
+                > now()
+        );
+        assert!(tx.active_tasks()?.is_empty());
+        assert!(tx.scan("speed:next:")?.is_empty());
+        assert_eq!(samples(tx, 50)?["records"].as_array().unwrap().len(), 2);
+        assert!(!serde_json::to_string(&tx.scan("task:")?)?.contains("UNTRUSTED_SENTINEL"));
+        Ok(())
+    })?;
+    flush(&app)?;
+    flush(&app)?;
+    let logs = app.root().join("telemetry");
+    let lines = std::fs::read_to_string(logs.join("speed-samples.jsonl"))?;
+    assert_eq!(lines.lines().count(), 2);
+    assert!(!lines.contains("UNTRUSTED_SENTINEL"));
+    assert!(!logs.join("usage-records.jsonl").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_seat_one_successor_and_no_payload_in_ledger() -> Result<()> {
+    let (directory, app) = fixture().await?;
+    let manual = trigger(&app, "dot_result_long")?;
+    let first = text(&manual, "task_id")?;
+    let grant = remote(&app, "claim_task", json!({"task_id":first}))?;
+    let ready = json!({"task_id":first,"lease_token":grant["lease_token"],"summary":"PROBE_READY","percent":5});
+    remote(&app, "report_progress", ready)?;
+    let complete = json!({"task_id":first,"lease_token":grant["lease_token"],"result":"SECRET_INLINE_PAYLOAD_229\nPROBE_END_SHORT"});
+    let result = remote(&app, "complete_task", complete.clone())?;
+    assert_eq!(result, remote(&app, "complete_task", complete.clone())?);
+    let tasks = app.read(|tx| tx.active_tasks())?;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["sample_role"], "long");
+    assert_eq!(tasks[0]["slot_id"], SLOT);
+    assert_eq!(tasks[0]["sample_group_id"], manual["sample_group_id"]);
+    assert_clean(&app)?;
+    let cfg = (*app.config).clone();
+    drop(app);
+    let reopened = App::open(directory.path(), cfg)?;
+    assert_eq!(result, remote(&reopened, "complete_task", complete)?);
+    assert_eq!(reopened.read(|tx| tx.active_tasks())?.len(), 1);
+    reopened.read(|tx| {
+        for prefix in ["task:", "sample:", "speed:", "speed-log:"] {
+            assert!(
+                !serde_json::to_string(&tx.scan(prefix)?)?.contains("SECRET_INLINE_PAYLOAD_229")
+            );
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn samples_are_hidden_during_browse_rebuild_without_hiding_named_business_tasks() -> Result<()>
+{
+    let (_directory, app) = fixture().await?;
+    let args = json!({"provider":"dot","model":MODEL,"name":"speed_sample","prompt":"PROBE_READY"});
+    let mut spoof = args.clone();
+    spoof["purpose"] = json!("speed_sample");
+    assert!(local::call(&app, "swarm_spawn", &spoof).await.is_err());
+    let ordinary = local::call(&app, "swarm_spawn", &args).await?;
+    let id = text(&ordinary, "task_id")?;
+    let token = remote(&app, "claim_task", json!({"task_id":id}))?;
+    remote(
+        &app,
+        "complete_task",
+        json!({"task_id":id,"lease_token":token["lease_token"],"result":"business"}),
+    )?;
+    let sample = trigger(&app, "dot_progress_diff")?;
+    let probe = text(&sample, "task_id")?;
+    assert!(
+        local::call(
+            &app,
+            "swarm_send",
+            &json!({"task_id":probe,"prompt":"rejected"})
+        )
+        .await
+        .is_err()
+    );
+    for pass in 0..2 {
+        if pass == 1 {
+            app.write(|tx| tx.del("collect:backfill:v1"))?;
+        }
+        let rows = local::call(
+            &app,
+            "swarm_collect",
+            &json!({"status_filter":"recent","limit":1}),
+        )
+        .await?;
+        assert_eq!(rows["rows"][0][0], id);
+        let active = local::call(&app, "swarm_collect", &json!({})).await?;
+        assert_eq!(active["rows"], json!([]));
+    }
+    Ok(())
+}

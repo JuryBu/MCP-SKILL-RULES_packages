@@ -1,0 +1,436 @@
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use tower::ServiceExt;
+
+use crate::{sha, test_app};
+
+use super::super::{LeaseRef, Policy, router};
+use super::*;
+
+const START: u64 = 1_000_000;
+const PROBE: &str = "smp_0123456789abcdef";
+const RUNNER: &str = "runner-fixture";
+const SLOT: &str = "gemini-1";
+const OTHER: &str = "gemini-2";
+const SECRET: &str = "fixture-only-credential";
+
+struct Fixture {
+    app: App,
+    _directory: tempfile::TempDir,
+    credentials: Credentials,
+    policy: Policy,
+}
+
+impl Fixture {
+    fn new(at: u64, pages: u64) -> Result<Self> {
+        let (_directory, app) = test_app()?;
+        let fixture = Self {
+            app,
+            _directory,
+            credentials: Credentials {
+                runner_id: RUNNER.to_owned(),
+                digest: sha(SECRET),
+            },
+            policy: Policy {
+                heartbeat_sec: 5,
+                offline_sec: 20,
+                lease_sec: 45,
+                grace_sec: 240,
+                max_pages: pages,
+                early_close_verified: true,
+            },
+        };
+        fixture.app.write(|tx| {
+            tx.put(
+                &format!("device:{RUNNER}"),
+                &json!({
+                    "hash": fixture.credentials.digest, "slots": [SLOT, OTHER],
+                    "machine_role": "training", "enabled": true
+                }),
+            )?;
+            for slot_id in [SLOT, OTHER] {
+                tx.put(
+                    &format!("acct:{slot_id}"),
+                    &json!({
+                        "principal_id": slot_id, "provider": "gemini_web", "queue": "fixture",
+                        "scopes": ["work"], "enabled": true, "hard_cap": 1,
+                        "models": ["4_carbon"], "consecutive_unclaimed": 3
+                    }),
+                )?;
+            }
+            tx.put(
+                PENDING,
+                &json!({
+                    "probe_id": PROBE, "sample_id": PROBE, "slot_id": SLOT, "requested_model": "4_carbon",
+                    "mode": "chat", "prompt_profile": "high_entropy_zh_en_v1", "target_tokens": 3500,
+                    "max_duration_sec": 180, "expires_at": at + 210_000, "created_at": at,
+                    "sample_group_id": "grp_fixture", "sample_kind": "gemini_cdp_stream",
+                    "purpose": "speed_sample", "sample_role": "single"
+                }),
+            )
+        })?;
+        assert_eq!(fixture.register(at)?, 1);
+        Ok(fixture)
+    }
+
+    fn register(&self, at: u64) -> Result<u64> {
+        let response = self.app.write(|tx| {
+            presence::register(
+                tx,
+                &self.credentials,
+                serde_json::from_value(json!({
+                    "runner_id": RUNNER, "machine_role": "training", "boot_instance_id": "boot",
+                    "protocol_version": "0.2", "max_browser_pages": self.policy.max_pages,
+                    "slots": [
+                        {"slot_id": SLOT, "provider": "gemini_web", "state": "ready", "cdp_port": 19230},
+                        {"slot_id": OTHER, "provider": "gemini_web", "state": "ready", "cdp_port": 19231}
+                    ]
+                }))?,
+                &self.policy,
+                at,
+            )
+        })?;
+        Ok(response["session_gen"].as_u64().unwrap())
+    }
+
+    fn beat(
+        &self,
+        session: u64,
+        seq: u64,
+        at: u64,
+        ram: u64,
+        pages: u64,
+        state: &str,
+    ) -> Result<Value> {
+        self.app.write(|tx| {
+            presence::heartbeat(
+                tx,
+                &self.credentials,
+                serde_json::from_value(json!({
+                    "session_gen": session, "heartbeat_seq": seq, "avail_ram_mb": ram,
+                    "mem_load_pct": 50, "admit_new_dispatch": true,
+                    "counters": {"browser_active_pages": pages}, "active_leases": [],
+                    "slots": [{"slot_id": SLOT, "state": state}, {"slot_id": OTHER, "state": "ready"}]
+                }))?,
+                &self.policy,
+                at,
+            )
+        })
+    }
+
+    fn work(&self, task_id: &str, slot_id: &str, task_phase: &str, at: u64) -> Result<()> {
+        self.app.write(|tx| {
+            tx.save_task(&json!({
+                "id": task_id, "provider": "gemini_web", "runner_id": RUNNER, "slot_id": slot_id,
+                "mode": "task", "queue": "fixture", "internal_phase": task_phase, "slot_fence_gen": 3,
+                "lease_generation": 5, "revision": 1, "message_seq": 0, "steers": [],
+                "claimed_at": at - 120_000, "lease_expires_at": at + 180_000
+            }))?;
+            if task_phase == "claimed_by_model" {
+                let mut slot = presence::Slot::load(tx, slot_id)?;
+                slot.active_owner_runner_id = Some(RUNNER.to_owned());
+                slot.slot_fence_gen = 3;
+                slot.holds.push(presence::PageHold {
+                    lease: LeaseRef { task_id: task_id.to_owned(), lease_generation: 5 },
+                    has_chat_url: true,
+                    page_open: false,
+                    open_requested: false,
+                    release_notice: None,
+                });
+                slot.save(tx, slot_id)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn submit(&self, report: &Value, at: u64) -> Result<bool> {
+        let request = decode(report)?;
+        self.app
+            .write(|tx| apply(tx, &self.credentials, &request, at))
+    }
+}
+
+fn example() -> Value {
+    json!({
+        "session_gen": 1, "probe_id": PROBE, "slot_id": SLOT, "requested_model": "4_carbon",
+        "observed_model": "4_carbon", "mode": "chat", "prompt_profile": "high_entropy_zh_en_v1",
+        "outcome": "completed", "sample_quality": "ok", "skip_or_error_reason": null,
+        "t_req_to_think_ms": 1420, "t_req_to_answer_ms": 8350, "t_10_90_ms": 48200,
+        "t_total_ms": 62100, "render_lag_ms": 340, "first_chunk_chars": 42, "chunk_count": 118,
+        "max_chunk_jump_ratio": 0.06, "ols_r2": 0.991, "answer_chars": 6420, "chars_cjk": 2100,
+        "chars_ascii": 4120, "utf8_bytes": 11020, "tokenizer_version": "tok_est_v1", "est_tokens": 2700,
+        "steady_cps": 106.556, "steady_est_tps": 44.813, "dup_ngram_ratio": 0.02, "observed_at": START + 62_100
+    })
+}
+
+fn decode(value: &Value) -> Result<Report> {
+    Report::decode(&serde_json::to_vec(value)?)
+}
+
+#[test]
+fn report_requires_every_key_once_even_when_nullable() -> Result<()> {
+    let original = example();
+    assert_eq!(original.as_object().unwrap().len(), 29);
+    decode(&original)?;
+    let original_json = original.to_string();
+    for (key, value) in original.as_object().unwrap() {
+        let mut missing = original.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(decode(&missing).is_err(), "missing {key}");
+        let duplicate = format!("{{{key:?}:{value},{}", &original_json[1..]);
+        assert!(
+            Report::decode(duplicate.as_bytes()).is_err(),
+            "duplicate {key}"
+        );
+    }
+    for (key, value) in [
+        ("extra_text", json!("not allowed")),
+        ("observed_model", json!("free_form")),
+        ("mode", json!("task")),
+        ("prompt_profile", json!("other")),
+        ("tokenizer_version", json!("tok_est_v2")),
+        ("sample_quality", json!("healthy")),
+        ("skip_or_error_reason", json!("429")),
+        ("t_total_ms", json!(-1)),
+        ("dup_ngram_ratio", json!(1.1)),
+        ("answer_chars", Value::Null),
+    ] {
+        let mut invalid = original.clone();
+        invalid[key] = value;
+        assert!(decode(&invalid).is_err(), "invalid {key}");
+    }
+    let mut skipped = original.clone();
+    let safe_fields = decode(&original)?.metrics(3500);
+    for key in safe_fields.as_object().unwrap().keys() {
+        if !matches!(key.as_str(), "tokenizer_version" | "observed_at") {
+            skipped[key.as_str()] = Value::Null;
+        }
+    }
+    skipped["outcome"] = json!("skipped");
+    skipped["sample_quality"] = json!("skipped");
+    skipped["skip_or_error_reason"] = json!("slot_not_ready");
+    let recorded = decode(&skipped)?.metrics(3500);
+    assert_eq!(recorded["sample_quality"], "skipped");
+    assert!(recorded["steady_est_tps"].is_null());
+    Ok(())
+}
+
+#[test]
+fn recomputes_unicode_estimate_and_classifies_quality_for_health() -> Result<()> {
+    let metrics = decode(&example())?.metrics(3500);
+    assert_eq!(metrics["est_tokens"], 2700);
+    assert_eq!(metrics["steady_est_tps"], 44.813);
+    assert_eq!(metrics["sample_quality"], "ok");
+    for field in [
+        "probe_id",
+        "slot_id",
+        "runner_id",
+        "session_gen",
+        "requested_model",
+        "prompt_profile",
+    ] {
+        assert!(
+            metrics.get(field).is_none(),
+            "{field} must not enter metrics"
+        );
+    }
+    for (field, value, expected) in [
+        ("ols_r2", json!(0.949), "bursty"),
+        ("max_chunk_jump_ratio", json!(0.301), "bursty"),
+        ("chunk_count", json!(9), "bursty"),
+        ("render_lag_ms", json!(1501), "render_lagged"),
+        ("dup_ngram_ratio", json!(0.251), "low_entropy"),
+        ("est_tokens", json!(4380), "failed"),
+        ("utf8_bytes", json!(10620), "failed"),
+        ("observed_model", json!("4_neon"), "failed"),
+        ("answer_chars", json!(10), "failed"),
+        ("steady_est_tps", json!(0), "failed"),
+        ("steady_est_tps", json!(448.13), "failed"),
+        ("steady_est_tps", json!(44.814), "failed"),
+        ("sample_quality", json!("truncated"), "truncated"),
+    ] {
+        let mut changed = example();
+        changed[field] = value;
+        assert_eq!(
+            decode(&changed)?.metrics(3500)["sample_quality"],
+            expected,
+            "{field}"
+        );
+    }
+    let mut burst = example();
+    burst["sample_quality"] = json!("bursty");
+    for field in ["ols_r2", "t_10_90_ms", "steady_est_tps", "steady_cps"] {
+        burst[field] = Value::Null;
+    }
+    assert_eq!(decode(&burst)?.metrics(3500)["sample_quality"], "bursty");
+    burst["sample_quality"] = json!("ok");
+    assert!(decode(&burst).is_err());
+    let mut edges = example();
+    edges["ols_r2"] = json!(0.95);
+    edges["max_chunk_jump_ratio"] = json!(0.30);
+    edges["chunk_count"] = json!(10);
+    edges["render_lag_ms"] = json!(1500);
+    edges["dup_ngram_ratio"] = json!(0.25);
+    let report = decode(&edges)?;
+    assert_eq!(report.metrics(6750)["sample_quality"], "ok");
+    assert_eq!(report.metrics(6751)["sample_quality"], "short_output");
+    Ok(())
+}
+
+#[test]
+fn dispatch_defers_for_business_and_never_replays_across_sessions() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    fixture.work("queued", OTHER, "queued", START)?;
+    assert!(fixture.beat(1, 1, START + 1, 4608, 0, "ready")?["speed_probes"].is_null());
+    fixture.work("queued", OTHER, "cancelled", START)?;
+    for (seq, ram, pages, state) in [
+        (2, 4607, 0, "ready"),
+        (3, 4608, 1, "ready"),
+        (4, 4608, 0, "busy"),
+    ] {
+        assert!(fixture.beat(1, seq, START + seq, ram, pages, state)?["speed_probes"].is_null());
+    }
+    let probes = fixture.beat(1, 5, START + 5, 4608, 0, "ready")?["speed_probes"].clone();
+    assert_eq!(
+        probes,
+        json!([{
+            "probe_id": PROBE, "slot_id": SLOT, "requested_model": "4_carbon", "mode": "chat",
+            "prompt_profile": "high_entropy_zh_en_v1", "target_tokens": 3500,
+            "max_duration_sec": 180, "expires_at": START + 210_000
+        }])
+    );
+    let pending = fixture.app.read(|tx| tx.require(PENDING))?;
+    assert_eq!(pending["runner_id"], RUNNER);
+    assert_eq!(pending["session_gen"], 1);
+    assert_eq!(pending["dispatched_at"], START + 5);
+    assert!(fixture.beat(1, 5, START + 6, 4608, 0, "ready")?["speed_probes"].is_null());
+    assert!(fixture.beat(1, 6, START + 7, 4608, 0, "ready")?["speed_probes"].is_null());
+    assert_eq!(fixture.register(START + 8)?, 2);
+    assert!(fixture.beat(2, 1, START + 9, 4608, 0, "ready")?["speed_probes"].is_null());
+    assert!(!fixture.submit(&example(), START + 10)?);
+    assert_eq!(fixture.app.read(|tx| tx.require(PENDING))?, pending);
+    Ok(())
+}
+
+#[test]
+fn approvals_have_priority_and_respect_the_sampling_slot_and_page() -> Result<()> {
+    let fixture = Fixture::new(START, 2)?;
+    fixture.work("other-approval", OTHER, "claimed_by_model", START)?;
+    let first = fixture.beat(1, 1, START + 1, 4608, 0, "ready")?;
+    assert_eq!(first["approval_probes"][0]["slot_id"], OTHER);
+    assert!(first["speed_probes"].is_null());
+    let second = fixture.beat(1, 2, START + 2, 4608, 0, "ready")?;
+    assert!(second["approval_probes"].is_null());
+    assert!(second["speed_probes"].is_null());
+
+    let fixture = Fixture::new(START, 1)?;
+    assert_eq!(
+        fixture.beat(1, 1, START + 1, 4608, 0, "ready")?["speed_probes"][0]["probe_id"],
+        PROBE
+    );
+    fixture.work("other-approval", OTHER, "claimed_by_model", START)?;
+    assert!(fixture.beat(1, 2, START + 2, 4608, 0, "ready")?["approval_probes"].is_null());
+
+    let fixture = Fixture::new(START, 2)?;
+    assert_eq!(
+        fixture.beat(1, 1, START + 1, 4608, 0, "ready")?["speed_probes"][0]["probe_id"],
+        PROBE
+    );
+    fixture.work("same-slot-approval", SLOT, "claimed_by_model", START)?;
+    assert!(fixture.beat(1, 2, START + 2, 4608, 0, "ready")?["approval_probes"].is_null());
+    Ok(())
+}
+
+#[test]
+fn only_current_pending_can_apply_and_rate_limit_does_not_replay() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    assert!(!fixture.submit(&example(), START + 1)?);
+    fixture.beat(1, 1, START + 2, 4608, 0, "ready")?;
+    let mut report = example();
+    report["outcome"] = json!("failed");
+    report["sample_quality"] = json!("failed");
+    report["skip_or_error_reason"] = json!("rate_limited");
+    report["requested_model"] = json!("4_neon");
+    assert!(!fixture.submit(&report, START + 63_000)?);
+    report["requested_model"] = json!("4_carbon");
+    assert!(fixture.submit(&report, START + 64_000)?);
+    assert!(!fixture.submit(&report, START + 65_000)?);
+    fixture.app.read(|tx| {
+        assert!(tx.get(PENDING)?.is_none());
+        assert_eq!(tx.scan("sample:")?.len(), 1);
+        assert!(tx.scan("usage:")?.is_empty());
+        let account = tx.require(&format!("acct:{SLOT}"))?;
+        assert_eq!(account["consecutive_unclaimed"], 3);
+        assert_eq!(account["cooldown_until"], START + 364_000);
+        Ok(())
+    })?;
+    let expired = Fixture::new(START, 1)?;
+    expired.beat(1, 1, START + 2, 4608, 0, "ready")?;
+    assert!(!expired.submit(&example(), START + 210_000)?);
+    assert!(!expired.submit(&report, START + 210_000)?);
+    assert!(!expired.submit(&report, START + 211_000)?);
+    expired.beat(1, 2, START + 212_000, 4608, 1, "ready")?;
+    expired.app.read(|tx| {
+        assert_eq!(tx.require(PENDING)?["timed_out"], true);
+        let rows = tx.scan("sample:")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1["outcome"], "timeout");
+        let account = tx.require(&format!("acct:{SLOT}"))?;
+        assert_eq!(account["cooldown_until"], START + 510_000);
+        Ok(())
+    })?;
+    expired.beat(1, 3, START + 213_000, 4608, 0, "ready")?;
+    assert!(expired.app.read(|tx| tx.get(PENDING))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn does_not_start_a_probe_without_time_for_the_page_and_teardown() -> Result<()> {
+    let fixture = Fixture::new(START, 1)?;
+    let result = fixture.beat(1, 1, START + 26_000, 4608, 0, "ready")?;
+    assert!(result["speed_probes"].is_null());
+    fixture.app.write(|tx| {
+        sampling::expire(tx, START + 210_000)?;
+        assert!(tx.get(PENDING)?.is_none());
+        assert!(tx.scan("speed:late:")?.is_empty());
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn route_checks_bearer_and_exactly_one_matching_reference() -> Result<()> {
+    let at = now();
+    let fixture = Fixture::new(at, 1)?;
+    fixture.beat(1, 1, at, 4608, 0, "ready")?;
+    let service = router().with_state(fixture.app.clone());
+    let mut report = example();
+    report["observed_at"] = json!(at);
+    for (credential, references, expected, applied) in [
+        ("wrong-fixture", vec![PROBE], StatusCode::UNAUTHORIZED, None),
+        (SECRET, vec![], StatusCode::BAD_REQUEST, None),
+        (SECRET, vec!["smp_abcdef"], StatusCode::BAD_REQUEST, None),
+        (SECRET, vec![PROBE, PROBE], StatusCode::BAD_REQUEST, None),
+        (SECRET, vec![PROBE], StatusCode::OK, Some(true)),
+        (SECRET, vec![PROBE], StatusCode::OK, Some(false)),
+    ] {
+        let mut request = Request::post("/runner/v1/sample_report")
+            .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-runner-id", RUNNER);
+        for reference in references {
+            request = request.header("x-sample-ref", reference);
+        }
+        let response = service
+            .clone()
+            .oneshot(request.body(Body::from(report.to_string()))?)
+            .await?;
+        assert_eq!(response.status(), expected);
+        if let Some(applied) = applied {
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(body, json!({"ok": true, "applied": applied}));
+        }
+    }
+    Ok(())
+}

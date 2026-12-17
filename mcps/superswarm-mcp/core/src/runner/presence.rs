@@ -8,7 +8,7 @@ use crate::{Tx, active};
 
 use super::{
     Credentials, Device, Heartbeat, LeaseRef, MAX_LEASE_REPORTS, MAX_SLOTS, MIN_RAM_MB, Policy,
-    Register, Runner, SlotReport, check_id, deadline, device, lease, session,
+    Register, Runner, SlotReport, check_id, deadline, device, lease, session, speed,
 };
 
 mod probes;
@@ -459,8 +459,26 @@ pub(super) fn heartbeat(
         .iter()
         .filter(|report| report.page_open == Some(true))
         .count() as u64;
-    let mut probe_batch =
-        probes::Batch::new(&runner, policy, at, &request.active_leases, reported_pages);
+    speed::confirm_idle(tx, &runner, at)?;
+    let speed_reservation = speed::reservation(tx)?;
+    let approval_policy = Policy {
+        max_pages: runner
+            .max_browser_pages
+            .min(policy.max_pages)
+            .saturating_sub(u64::from(
+                speed_reservation
+                    .as_ref()
+                    .is_some_and(|reservation| reservation.reserves_page(&runner)),
+            )),
+        ..*policy
+    };
+    let mut probe_batch = probes::Batch::new(
+        &runner,
+        &approval_policy,
+        at,
+        &request.active_leases,
+        reported_pages,
+    );
     for registered in &runner.slots {
         let slot_id = &registered.slot_id;
         if !paired.permits(slot_id) {
@@ -475,6 +493,9 @@ pub(super) fn heartbeat(
             continue;
         }
         let consider_probes = registered.state == "ready"
+            && !speed_reservation
+                .as_ref()
+                .is_some_and(|reservation| reservation.matches_slot(slot_id))
             && probe_batch
                 .as_ref()
                 .is_some_and(|batch| batch.can_consider(slot_id));
@@ -604,6 +625,7 @@ pub(super) fn heartbeat(
         }
     }
     runner.save(tx)?;
+    let no_page_directives = release_pages.is_empty() && steer_dispatches.is_empty();
     let mut response = json!({
         "ok": true,
         "drain": drain,
@@ -615,6 +637,12 @@ pub(super) fn heartbeat(
         if !directives.is_empty() {
             response["approval_probes"] = json!(directives);
         }
+    }
+    if no_page_directives
+        && response["approval_probes"].is_null()
+        && let Some(probe) = speed::dispatch(tx, &runner, &paired, &request.active_leases, at)?
+    {
+        response["speed_probes"] = json!([probe]);
     }
     Ok(response)
 }

@@ -159,6 +159,19 @@ struct SpawnCandidates<'config> {
 
 impl<'arg> SpawnRequest<'arg> {
     fn parse(args: &'arg Value, config: &'arg Value) -> Result<Self> {
+        ensure!(
+            ![
+                "purpose",
+                "sample_id",
+                "sample_group_id",
+                "sample_kind",
+                "sample_role",
+                "sample_order"
+            ]
+            .iter()
+            .any(|key| args.get(*key).is_some()),
+            "INVALID_ARGUMENT 采样字段仅限本机管理口"
+        );
         let mut provider = optional_text(args, "provider", 16)?.unwrap_or("auto");
         ensure!(
             matches!(provider, "auto" | "dot" | "gemini_web"),
@@ -384,6 +397,30 @@ impl<'arg> SpawnRequest<'arg> {
         }
         Ok(task)
     }
+}
+
+pub(crate) fn sample_slot(
+    app: &App,
+    tx: &Tx<'_>,
+    provider: &str,
+    requested: &str,
+    slot: Option<&str>,
+) -> Result<(Value, String)> {
+    Pool::load(app, tx)?.sample_account(provider, requested, slot)
+}
+
+pub(crate) fn sample_task(app: &App, tx: &Tx<'_>, account: &Value, model: &str) -> Result<Value> {
+    let request = json!({
+        "provider":"dot", "model":model, "prompt":"PROBE", "subagent_count":1
+    });
+    let parsed = SpawnRequest::parse(&request, &app.config)?;
+    parsed.create(
+        "speed_sample".to_owned(),
+        account,
+        model,
+        &Pool::load(app, tx)?,
+        None,
+    )
 }
 
 fn receipt(task: &Value) -> Value {

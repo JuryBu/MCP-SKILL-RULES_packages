@@ -34,6 +34,25 @@ const USAGE: Journal = Journal {
     focus: "notice-meta:log-usage",
 };
 
+const SAMPLES: Journal = Journal {
+    directory: "telemetry",
+    file: "speed-samples.jsonl",
+    queue: "speed-log:queue:",
+    focus: "speed-log:focus",
+};
+
+pub(crate) fn enqueue_sample(tx: &mut Tx<'_>, sample_id: &str, record: &Value) -> Result<()> {
+    tx.put(&format!("{}{sample_id}", SAMPLES.queue), record)
+}
+
+pub(crate) fn flush_samples(app: &App) -> Result<()> {
+    static SAMPLE_WRITER: Mutex<()> = Mutex::new(());
+    let _guard = SAMPLE_WRITER
+        .lock()
+        .map_err(|_| anyhow::anyhow!("SAMPLE_LOG_WORKER_FAILED"))?;
+    SAMPLES.flush(app)
+}
+
 pub(super) fn enqueue(tx: &mut Tx<'_>, task_id: &str, completion: &Value) -> Result<()> {
     tx.put(&format!("{}{task_id}", COMPLETION.queue), completion)?;
     tx.put(&format!("{}{task_id}", USAGE.queue), &Value::Null)

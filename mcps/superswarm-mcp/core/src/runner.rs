@@ -20,6 +20,7 @@ mod lease;
 pub(crate) use lease::dispatch_failure::reason as dispatch_failure_reason;
 mod presence;
 pub(crate) mod quota;
+mod speed;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +35,7 @@ pub fn router() -> Router<App> {
         .route("/runner/v1/register", post(register_http))
         .route("/runner/v1/heartbeat", post(heartbeat_http))
         .route("/runner/v1/approval_report", post(approval::http))
+        .route("/runner/v1/sample_report", post(speed::http))
         .route("/runner/v1/pull_lease", post(pull_http))
         .route("/runner/v1/begin_send", post(begin_http))
         .route("/runner/v1/report_progress", post(progress_http))

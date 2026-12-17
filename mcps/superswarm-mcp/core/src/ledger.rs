@@ -29,6 +29,7 @@ fn off_runtime<T>(work: impl FnOnce() -> T) -> T {
 #[derive(Clone)]
 pub struct App {
     database: Arc<Database>,
+    pub(crate) sample_clock: Arc<crate::sampling::timing::Clock>,
     files: Arc<files::Lane>,
     browse_upgrade: Arc<Mutex<browse::Upgrade>>,
     root: Arc<PathBuf>,
@@ -87,6 +88,7 @@ impl App {
         let database = builder.create(file)?;
         let app = Self {
             database: Arc::new(database),
+            sample_clock: Arc::default(),
             files: Arc::default(),
             browse_upgrade: Arc::default(),
             root: Arc::new(root),
@@ -274,6 +276,25 @@ impl Tx<'_> {
         let mut task = input.clone();
         let key = format!("task:{id}");
         let previous = self.get(&key)?;
+        let sample = crate::sampling::is_sample(&task);
+        if let Some(old) = &previous {
+            for field in [
+                "purpose",
+                "sample_id",
+                "sample_group_id",
+                "sample_kind",
+                "sample_role",
+                "sample_order",
+            ] {
+                ensure!(task[field] == old[field], "SAMPLE_IDENTITY_IMMUTABLE");
+            }
+            if sample {
+                ensure!(
+                    task["slot_id"] == old["slot_id"] && task["model"] == old["model"],
+                    "SAMPLE_IDENTITY_IMMUTABLE"
+                );
+            }
+        }
         let mut was_active = false;
         let mut queue_changed = true;
         let cursor = if let Some(ref old) = previous {
@@ -312,10 +333,17 @@ impl Tx<'_> {
             _ => bail!("INVALID_TASK_PHASE"),
         };
         task["status"] = json!(status);
-        if previous.is_none() {
+        if previous.is_none() && !sample {
             self.ensure_browse_task_alias(&task)?;
         }
-        self.save_browse_keys(id, cursor, previous.is_none(), was_active, active(&task))?;
+        self.save_browse_keys(
+            id,
+            cursor,
+            previous.is_none(),
+            was_active,
+            active(&task),
+            sample,
+        )?;
         if queue_changed {
             self.put(&queue_key(&task)?, &json!(id))?;
         }
@@ -333,13 +361,18 @@ impl Tx<'_> {
                     .saturating_sub(start);
                 task["active_agent_seconds"] = json!(duration as f64 / 1000.0);
             }
-            notice::finish(self, &task)?;
+            if !sample {
+                notice::finish(self, &task)?;
+            }
         }
         if let Some(group) = task["iteration"]["group_id"].as_str() {
             ensure!(ident(group), "INVALID_ITERATION_GROUP");
             self.put(&format!("iteration:{group}:{id}"), &Value::Null)?;
         }
         self.put(&key, &task)?;
+        if sample && !active(&task) && (was_active || previous.is_none()) {
+            crate::sampling::finish_dot(self, &task)?;
+        }
         if task["provider"] == "dot" {
             let old_phase = previous.as_ref().map(phase).unwrap_or("");
             if phase(&task) == "queued"
@@ -351,11 +384,12 @@ impl Tx<'_> {
                         .is_some_and(|old| old["message_seq"] != task["message_seq"]))
             {
                 events::enqueue(self, &task, "task.available")?;
-            } else if old_phase != phase(&task)
-                || (phase(&task) == "claimed_by_model"
-                    && previous
-                        .as_ref()
-                        .is_some_and(|old| old["message_seq"] != task["message_seq"]))
+            } else if !sample
+                && (old_phase != phase(&task)
+                    || (phase(&task) == "claimed_by_model"
+                        && previous
+                            .as_ref()
+                            .is_some_and(|old| old["message_seq"] != task["message_seq"])))
             {
                 events::enqueue(self, &task, "task.updated")?;
             }

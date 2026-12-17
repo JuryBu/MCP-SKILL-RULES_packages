@@ -11,7 +11,7 @@
   <header>
     <div class="brand"><i aria-hidden="true"></i>SuperSwarm</div>
     <span class="tag">本机只读</span>
-    <nav id="links" hidden><a href="#capacity">空位</a><a href="#history">战绩</a><a href="#devices">账号与设备</a></nav>
+    <nav id="links" hidden><a href="#capacity">空位</a><a href="#usage">用量</a><a href="#history">战绩</a><a href="#devices">账号与设备</a></nav>
   </header>
   <main>
     <section id="lock">
@@ -37,6 +37,30 @@
         <div id="active"></div>
       </details>
       <details class="note"><summary>空位怎么算？</summary>常规空位按建议并发数计算，最多可用按并发上限计算。一次请求可以占多个名额，冷却或暂时无法接单的账号没有可用空位。排队含已预留、尚未发出的任务，云端在途含已允许发送、等待确认领取的任务。待核实的任务保留名额，不自动重发。</details>
+      <section id="usage" aria-labelledby="usage-heading">
+        <h2 id="usage-heading">实测与用量估算</h2>
+        <p class="note">这里累计全部历史任务。下方战绩可以另按日期和服务筛选。</p>
+        <div class="usage-ledger">
+          <article class="usage-column" aria-labelledby="usage-measured-heading">
+            <span class="usage-index" aria-hidden="true">01</span>
+            <h3 id="usage-measured-heading">实测硬数据</h3>
+            <p class="usage-caption">成功单从领取到结束的总耗时，含等待。取样计时为实测，词元速度按字符估算。</p>
+            <div id="usage-measured"></div>
+          </article>
+          <article class="usage-column" aria-labelledby="usage-gateway-heading">
+            <span class="usage-index" aria-hidden="true">02</span>
+            <h3 id="usage-gateway-heading">网关可见字节</h3>
+            <p class="usage-caption">只计网关实际收发的数据。由此折算的词元不是云端真实用量下界。</p>
+            <div id="usage-gateway"></div>
+          </article>
+          <article class="usage-column usage-column-estimate" aria-labelledby="usage-calibration-heading">
+            <span class="usage-index" aria-hidden="true">03</span>
+            <h3 id="usage-calibration-heading">离线标定估算区间</h3>
+            <p class="usage-caption">用本机历史账本估算云端成功单的输入和输出词元。只看量级，不用来计费。</p>
+            <div id="usage-calibration"></div>
+          </article>
+        </div>
+      </section>
       <section id="history">
         <div class="heading">
           <h2>战绩与用量</h2>
@@ -46,7 +70,7 @@
           </div>
         </div>
         <div id="totals"></div>
-        <details class="note"><summary id="basis">统计说明</summary>按服务所在电脑的本地时间统计已结束的任务，一周从周一开始。领取后耗时含等待，按任务累加，不乘并行人数。词元估算取网关收发字节之和除以四向上取整，且不低于非空消息数；含重复传输，不含不可见推理。未记录的数值不计入合计，实际平台额度以逐单观测为准。</details>
+        <details class="note"><summary id="basis">统计说明</summary>按服务所在电脑的本地时间统计已结束的任务，一周从周一开始。领取后耗时含等待，按任务累加，不乘并行人数。网关估算用收发字节之和除以四向上取整，且不低于非空消息数；含重复传输，不含不可见推理，不是云端真实用量下界。未记录的数值不计入合计，实际平台额度以逐单观测为准。</details>
         <div id="result"></div>
         <div class="heading" id="pager"><span id="count"></span><div class="row"><button id="previous" class="light">上一页</button><button id="next" class="light">下一页</button></div></div>
       </section>

@@ -34,7 +34,7 @@ fn extend_cooldown(account: &mut Value, until: u64) -> bool {
     true
 }
 
-pub(super) fn record_rate_limit(account: &mut Value, until: u64) {
+pub(crate) fn record_rate_limit(account: &mut Value, until: u64) {
     if extend_cooldown(account, until)
         && account["cooldown_reason"] == AUTO_COOLDOWN_REASON
         && let Some(fields) = account.as_object_mut()

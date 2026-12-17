@@ -231,7 +231,10 @@ pub(super) fn inspecting_follow_up(task: &Value, session_gen: u64, at: u64) -> R
 
 fn page_capacity(tx: &Tx<'_>, runner: &Runner) -> Result<bool> {
     let mut observed = 0u64;
-    let mut opening = 0u64;
+    let mut opening = u64::from(tx.get("speed:pending")?.is_some_and(|sample| {
+        sample["runner_id"] == runner.runner_id.as_str()
+            && sample["session_gen"] == runner.session_gen
+    }));
     for registered in &runner.slots {
         let slot = Slot::load(tx, &registered.slot_id)?;
         if slot.owned_by(&runner.runner_id) {
@@ -267,7 +270,13 @@ fn find_candidate(
         return Ok(None);
     }
     let mut tasks = tx.active_tasks()?;
-    tasks.retain(|task| task["provider"] == "gemini_web");
+    let probe = tx.get("speed:pending")?;
+    tasks.retain(|task| {
+        task["provider"] == "gemini_web"
+            && !probe.as_ref().is_some_and(|record| {
+                record["dispatched_at"].is_u64() && record["slot_id"] == task["slot_id"]
+            })
+    });
     if let Some(slots) = &request.available_slot_ids {
         tasks.retain(|task| slots.iter().any(|id| task["slot_id"] == id.as_str()));
     }

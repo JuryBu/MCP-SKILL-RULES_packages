@@ -42,7 +42,7 @@ impl Held {
     }
 }
 
-pub(super) struct Pool<'config> {
+pub(crate) struct Pool<'config> {
     pub(super) accounts: Vec<Value>,
     config: &'config Value,
     held: BTreeMap<String, Held>,
@@ -392,10 +392,17 @@ impl<'config> Pool<'config> {
             for (key, _) in page {
                 if let Some(task) = tx.get(&format!("task:{}", &key[7..]))? {
                     pool.record(&task);
-                    observe(&task);
+                    if !crate::sampling::is_sample(&task) {
+                        observe(&task);
+                    }
                 }
                 cursor = key;
             }
+        }
+        if let Some(mut pending) = tx.get("speed:pending")? {
+            pending["provider"] = json!("gemini_web");
+            pending["internal_phase"] = json!("lease_reserved");
+            pool.record(&pending);
         }
         Ok(pool)
     }
@@ -424,6 +431,34 @@ impl<'config> Pool<'config> {
             account["last_assigned_seq"] = task["assigned_seq"].clone();
         }
         self.record(task);
+    }
+
+    pub(super) fn sample_account(
+        &mut self,
+        provider: &str,
+        requested: &str,
+        slot: Option<&str>,
+    ) -> Result<(Value, String)> {
+        let model = self
+            .resolve(provider, requested)
+            .ok_or_else(|| anyhow::anyhow!("MODEL_UNAVAILABLE"))?;
+        if provider == "dot"
+            && model != "GPT-6.3 Astra"
+            && self.config["dot_defaults"]["model"] != model
+            && !self.catalog(provider).contains(&model)
+        {
+            anyhow::bail!("MODEL_UNAVAILABLE");
+        }
+        self.accounts.retain(|account| {
+            let Some(id) = account["principal_id"].as_str() else {
+                return false;
+            };
+            account["provider"] == provider
+                && slot.is_none_or(|expected| id == expected)
+                && self.held.get(id).is_none_or(|held| held.units == 0)
+        });
+        let account = self.choose(&[(provider, model.clone())], 1)?;
+        Ok((account, model))
     }
 
     pub(super) fn catalog(&self, provider: &str) -> BTreeSet<String> {

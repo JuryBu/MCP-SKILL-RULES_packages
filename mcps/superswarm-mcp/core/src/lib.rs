@@ -15,6 +15,7 @@ pub mod notice;
 pub mod platform;
 pub mod rpc;
 pub mod runner;
+mod sampling;
 pub mod workspace;
 
 pub use ledger::{App, Tx};

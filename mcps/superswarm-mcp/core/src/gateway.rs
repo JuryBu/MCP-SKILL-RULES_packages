@@ -156,11 +156,20 @@ async fn envelope(State(app): State<App>, request: Request, next: Next) -> Respo
     if request.method() != Method::POST {
         return cors(next.run(request).await, origin);
     }
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
+    let (trace, body) = if is_mcp {
+        let (timing, body) = crate::sampling::timing::Exchange::start(&app.sample_clock, body);
+        (Some(timing), body)
+    } else {
+        (None, body)
+    };
     let buffered = match bounded(body, PUBLIC_MAX).await {
         Ok(bytes) => bytes,
         Err(status) => return cors(status.into_response(), origin),
     };
+    if let Some(trace) = trace {
+        parts.extensions.insert(trace.received());
+    }
     cors(
         next.run(Request::from_parts(parts, Body::from(buffered)))
             .await,
@@ -236,11 +245,15 @@ async fn mcp(
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
     let observed = request.extensions().get::<diagnostics::Enabled>().is_some();
+    let trace = request
+        .extensions()
+        .get::<crate::sampling::timing::Exchange>()
+        .cloned();
     let body = match bounded(request.into_body(), PUBLIC_MAX).await {
         Ok(body) => body,
         Err(status) => return status.into_response(),
     };
-    process_http(&app, Some(&principal), &body, observed).await
+    process_http(&app, Some(&principal), &body, observed, trace).await
 }
 
 async fn process_http(
@@ -248,8 +261,10 @@ async fn process_http(
     principal: Option<&Value>,
     body: &[u8],
     observed: bool,
+    trace: Option<crate::sampling::timing::Exchange>,
 ) -> Response {
-    let reply = rpc::process(app, principal, body).await;
+    let reply = rpc::process_http(app, principal, body, trace.clone()).await;
+    let trace = trace.filter(|exchange| exchange.accepts(reply.as_ref()));
     let summary = observed.then(|| diagnostics::summary(body, reply.as_ref()));
     let mut response = match reply {
         Some(result) => Json(result).into_response(),
@@ -258,7 +273,10 @@ async fn process_http(
     if let Some(summary) = summary {
         response.extensions_mut().insert(summary);
     }
-    response
+    match trace {
+        Some(trace) => trace.observe_response(response),
+        None => response,
+    }
 }
 
 pub fn public(app: App) -> Router {
@@ -297,7 +315,7 @@ async fn private_access(State(key): State<String>, request: Request, next: Next)
 
 async fn local_rpc(State(app): State<App>, request: Request) -> Response {
     match bounded(request.into_body(), LOCAL_MAX).await {
-        Ok(bytes) => process_http(&app, None, &bytes, false).await,
+        Ok(bytes) => process_http(&app, None, &bytes, false, None).await,
         Err(status) => status.into_response(),
     }
 }
@@ -310,6 +328,7 @@ async fn status(State(app): State<App>) -> Response {
 
 pub fn private(app: App, key: String) -> Router {
     Router::new()
+        .merge(crate::sampling::control::router())
         .route("/v1/mcp", post(local_rpc))
         .route("/v1/status", get(status))
         .route(
@@ -330,6 +349,7 @@ async fn maintenance(app: App) {
         }
         let result = tokio::task::spawn_blocking(move || -> Result<()> {
             lifecycle::maintain(&worker)?;
+            crate::sampling::flush(&worker)?;
             if sweep {
                 workspace::sweep(&worker)?;
             }
@@ -424,11 +444,8 @@ async fn serve(app: App) -> Result<()> {
         port(&app.config, "gateway_port", 18790)?,
     ))
     .await?;
-    let management = TcpListener::bind((
-        Ipv4Addr::LOCALHOST,
-        port(&app.config, "control_port", 18791)?,
-    ))
-    .await?;
+    let management =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port(&app.config, "control_port", 0)?)).await?;
     let key = token();
     let address = management.local_addr()?;
     let endpoint = json!({"port":address.port(),"gateway_port":external.local_addr()?.port(),"secret":platform::seal(&app,key.as_bytes())?});

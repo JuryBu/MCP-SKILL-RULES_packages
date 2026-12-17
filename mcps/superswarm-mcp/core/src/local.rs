@@ -2,9 +2,9 @@ mod browse;
 mod collect;
 pub(crate) mod dashboard;
 mod manage;
-mod pool;
+pub(crate) mod pool;
 mod schema;
-mod tasks;
+pub(crate) mod tasks;
 
 #[cfg(test)]
 mod attachment_test;
@@ -144,6 +144,7 @@ fn task_ids<'arg>(args: &'arg Value, key: &str) -> Result<Vec<&'arg str>> {
 
 fn task(tx: &Tx<'_>, id: &str) -> Result<Value> {
     tx.get(&format!("task:{id}"))?
+        .filter(|task| !crate::sampling::is_sample(task))
         .ok_or_else(|| anyhow::anyhow!("TASK_NOT_FOUND 任务不存在"))
 }
 

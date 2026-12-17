@@ -430,6 +430,15 @@ fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
 }
 
 pub async fn process(app: &App, principal: Option<&Value>, bytes: &[u8]) -> Option<Value> {
+    process_http(app, principal, bytes, None).await
+}
+
+pub(crate) async fn process_http(
+    app: &App,
+    principal: Option<&Value>,
+    bytes: &[u8],
+    trace: Option<crate::sampling::timing::Exchange>,
+) -> Option<Value> {
     let Ok(mut request) = serde_json::from_slice::<Value>(bytes) else {
         return Some(rpc_error(&Value::Null, -32700, "Parse error"));
     };
@@ -545,7 +554,14 @@ pub async fn process(app: &App, principal: Option<&Value>, bytes: &[u8]) -> Opti
                         let operation = name.to_owned();
                         let input_size = bytes.len() as u64;
                         tokio::task::spawn_blocking(move || {
-                            lifecycle::call(&state, &principal, &operation, &args, input_size)
+                            lifecycle::call_http(
+                                &state,
+                                &principal,
+                                &operation,
+                                &args,
+                                input_size,
+                                trace.as_ref(),
+                            )
                         })
                         .await
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("INTERNAL_ERROR")))

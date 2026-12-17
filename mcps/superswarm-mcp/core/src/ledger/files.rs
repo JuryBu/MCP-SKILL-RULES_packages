@@ -134,7 +134,7 @@ impl Changes {
                         == dispatch_config(writer.get(&account)?),
                     "ACCOUNT_CHANGED"
                 );
-                if task["assigned_seq"].is_u64() {
+                if !crate::sampling::is_sample(task) && task["assigned_seq"].is_u64() {
                     assignments.push(task);
                 }
             }
@@ -191,6 +191,18 @@ impl Tx<'_> {
 }
 
 impl App {
+    pub(crate) fn sample_admission<T>(
+        &self,
+        op: impl FnOnce(&mut Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let _lane = self
+            .files
+            .serial
+            .lock()
+            .map_err(|_| anyhow!("FILE_LANE_UNAVAILABLE"))?;
+        self.write(op)
+    }
+
     pub(crate) fn file_write<T>(
         &self,
         id: Option<&str>,

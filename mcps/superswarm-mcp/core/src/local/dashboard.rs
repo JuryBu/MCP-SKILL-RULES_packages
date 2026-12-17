@@ -1,6 +1,7 @@
 mod history;
 
 use super::pool;
+use crate::sampling::{calibration, samples};
 use crate::{App, now, sha};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -65,6 +66,7 @@ pub(crate) fn snapshot(
         if !live {
             let aliases = crate::notice::account_aliases(tx, &pool.accounts)?;
             response["history"] = history::report(tx, period, page, provider, stamp, &aliases, &pool.catalog("dot"))?;
+            response["calibration"] = calibration::view(app, tx, &samples(tx, 0)?)?;
         }
         Ok(response)
     })

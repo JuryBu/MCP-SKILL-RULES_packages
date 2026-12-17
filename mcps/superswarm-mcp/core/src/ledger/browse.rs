@@ -44,6 +44,7 @@ impl IndexProgress {
 #[derive(Deserialize)]
 struct TaskOrder {
     cursor: u64,
+    purpose: Option<String>,
 }
 
 fn indexed_key(prefix: &str, cursor: u64) -> String {
@@ -144,15 +145,21 @@ impl Tx<'_> {
         created: bool,
         was_active: bool,
         is_active: bool,
+        sample: bool,
     ) -> Result<()> {
         if created {
-            self.put(&indexed_key(RECENT_INDEX, cursor), &json!(id))?;
+            if !sample {
+                self.put(&indexed_key(RECENT_INDEX, cursor), &json!(id))?;
+            }
             if let Some(mut progress) = self.browse_progress()?
                 && progress.through.checked_add(1) == Some(cursor)
             {
                 progress.through = cursor;
                 self.put(INDEX_STATE, &serde_json::to_value(progress)?)?;
             }
+        }
+        if sample {
+            return Ok(());
         }
         if is_active && !was_active {
             self.put(&indexed_key(ACTIVE_INDEX, cursor), &json!(id))?;
@@ -210,6 +217,7 @@ impl Tx<'_> {
             };
             let tasks = task_order_page(&writer.open_table(RECORDS)?, after, BACKFILL_BATCH)?;
             for (key, cursor) in &tasks {
+                let Some(cursor) = cursor else { continue };
                 let id = &key["task:".len()..];
                 self.put(&indexed_key(RECENT_INDEX, *cursor), &json!(id))?;
                 let key = indexed_key(ACTIVE_INDEX, *cursor);
@@ -282,7 +290,7 @@ impl Tx<'_> {
                 let cursor = task["cursor"].as_u64().context("CORRUPT_TASK_CURSOR")?;
                 ensure!(key == indexed_key(prefix, cursor), "CORRUPT_COLLECT_INDEX");
                 after = key;
-                if !active_only || active(&task) {
+                if !crate::sampling::is_sample(&task) && (!active_only || active(&task)) {
                     rows.push((cursor, task));
                 }
             }
@@ -294,17 +302,17 @@ impl Tx<'_> {
     }
 }
 
-fn task_cursor(value: &[u8]) -> Result<u64> {
+fn task_cursor(value: &[u8]) -> Result<Option<u64>> {
     let order: TaskOrder = serde_json::from_slice(value).context("CORRUPT_TASK_CURSOR")?;
     ensure!(order.cursor > 0, "CORRUPT_TASK_CURSOR");
-    Ok(order.cursor)
+    Ok((order.purpose.as_deref() != Some("speed_sample")).then_some(order.cursor))
 }
 
 fn task_order_page(
     table: &impl ReadableTable<&'static str, &'static [u8]>,
     after: &str,
     limit: usize,
-) -> Result<Vec<(String, u64)>> {
+) -> Result<Vec<(String, Option<u64>)>> {
     let mut tasks = Vec::new();
     for item in table.range(after..)? {
         let (key, value) = item?;
@@ -339,6 +347,7 @@ fn legacy_task_keys(
         } else {
             task_cursor(value.value())?
         };
+        let Some(cursor) = cursor else { continue };
         if before.is_some_and(|anchor| cursor >= anchor) {
             continue;
         }

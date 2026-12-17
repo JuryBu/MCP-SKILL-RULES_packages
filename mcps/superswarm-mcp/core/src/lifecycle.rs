@@ -11,6 +11,7 @@ mod recovery;
 mod runtime;
 #[cfg(test)]
 mod tests;
+pub(crate) use queued::record_rate_limit;
 pub(crate) use queued::reset_unclaimed;
 pub(crate) use recovery::{
     GEMINI_MAX_SUBAGENTS, GeminiParallelism, StopReason, claim_deadline, compare_runtime,
@@ -57,8 +58,14 @@ fn external(task: &Value) -> Value {
     if result["instructions"].is_null() {
         result["instructions"] = task["prompt"].clone();
     }
-    result["payload"] =
-        json!({"prompt":task["prompt"],"requested_runtime":task["requested_runtime"]});
+    let prompt = if crate::sampling::is_sample(task) {
+        let prompt = crate::sampling::instructions(task);
+        result["instructions"] = json!(prompt);
+        json!(prompt)
+    } else {
+        task["prompt"].clone()
+    };
+    result["payload"] = json!({"prompt":prompt,"requested_runtime":task["requested_runtime"]});
     result
 }
 
@@ -210,6 +217,10 @@ fn grant(app: &App, task: &mut Value, args: &Value, epoch: u64) -> Result<Value>
     if task["workspace"].is_object() {
         policy["allowed_globs"] = task["workspace"]["allowed_globs"].clone();
     }
+    if crate::sampling::is_sample(task) {
+        policy = json!({"access":"none","applies_to":"workspace","outbox":{"writable":false},
+            "description":"只接受本次纯文本取样，禁止所有工作区读写。"});
+    }
     Ok(
         json!({"task":external(task),"lease_token":lease,"lease_generation":task["lease_generation"],
         "lease_expires_at":task["lease_expires_at"],
@@ -332,6 +343,32 @@ fn call_with_clock(
     input_size: u64,
     clock: impl Fn() -> u64,
 ) -> Result<Value> {
+    call_at(app, principal, name, args, input_size, clock, None)
+}
+
+pub(crate) fn call_http(
+    app: &App,
+    principal: &Value,
+    name: &str,
+    args: &Value,
+    input_size: u64,
+    trace: Option<&crate::sampling::timing::Exchange>,
+) -> Result<Value> {
+    match trace {
+        Some(exchange) => call_at(app, principal, name, args, input_size, now, Some(exchange)),
+        None => call(app, principal, name, args, input_size),
+    }
+}
+
+fn call_at(
+    app: &App,
+    principal: &Value,
+    name: &str,
+    args: &Value,
+    input_size: u64,
+    clock: impl Fn() -> u64,
+    trace: Option<&crate::sampling::timing::Exchange>,
+) -> Result<Value> {
     if name == "list_tasks" {
         return app.read(|tx| list(tx, &permitted_account(tx, principal)?, args));
     }
@@ -348,6 +385,17 @@ fn call_with_clock(
     };
     if name == "get_task" {
         return app.read(|tx| Ok(json!({"task":external(&load(tx)?)})));
+    }
+    if name.starts_with("workspace_")
+        && app.read(|tx| Ok(crate::sampling::is_sample(&load(tx)?)))?
+    {
+        app.write(|tx| {
+            let mut task = load(tx)?;
+            check_lease(&task, args, clock())?;
+            task["sample_fault"] = json!("workspace_attempt");
+            tx.save_task(&task)
+        })?;
+        bail!("SAMPLE_TEXT_ONLY");
     }
     if matches!(
         name,
@@ -395,21 +443,26 @@ fn call_with_clock(
             );
         }
         task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
+        let sample = crate::sampling::is_sample(&task);
         let answer = match name {
             "claim_task" => {
                 let granted = grant(app, &mut task, args, admitted_at)?;
-                if task["provider"] == "dot" {
+                if task["provider"] == "dot" && !sample {
                     queued::record_claim(tx, &task, admitted_at)?;
                 }
                 granted
             }
             "heartbeat_task" | "report_progress" => {
-                record_runtime(&mut task, args);
+                if sample {
+                    crate::sampling::observe(&mut task, name, args, trace)?;
+                } else {
+                    record_runtime(&mut task, args);
+                }
                 let at = clock();
                 let deadline = lease_deadline(at, &task, args);
                 io::explicit_renew(&mut task, admitted_at, at, deadline);
                 task["last_heartbeat_at"] = json!(at);
-                if name == "report_progress" {
+                if name == "report_progress" && !sample {
                     let summary = text(args, "summary")?;
                     ensure!(summary.len() <= 8192, "INVALID_ARGUMENT");
                     task["progress"] = json!({"summary":summary,"percent":args["percent"],"at":at});
@@ -424,9 +477,13 @@ fn call_with_clock(
             }
             "complete_task" => {
                 ensure!(!args["result"].is_null(), "INVALID_ARGUMENT");
-                record_runtime(&mut task, args);
-                workspace::finish(app, tx, &mut task, args)?;
-                task["result"] = args["result"].clone();
+                if sample {
+                    crate::sampling::observe(&mut task, name, args, trace)?;
+                } else {
+                    record_runtime(&mut task, args);
+                    workspace::finish(app, tx, &mut task, args)?;
+                    task["result"] = args["result"].clone();
+                }
                 task["result_id"] = json!(uid("result_"));
                 task["result_hash"] = json!(finish_digest(args)?);
                 task["internal_phase"] = json!("completed");
@@ -436,7 +493,7 @@ fn call_with_clock(
             }
             "release_task" => {
                 let cause = &args["error"];
-                if let Some(items) = args.get("partial_artifacts") {
+                if !sample && let Some(items) = args.get("partial_artifacts") {
                     ensure!(
                         items
                             .as_array()
@@ -462,7 +519,8 @@ fn call_with_clock(
                     tx.put(&format!("acct:{slot}"), &account)?;
                 }
                 let tries = task["retry_count"].as_u64().unwrap_or_default();
-                if !cooldown
+                if !sample
+                    && !cooldown
                     && StopReason::returned(cause).is_none()
                     && args["retry"] == true
                     && task["provider"] == "dot"
@@ -489,7 +547,11 @@ fn call_with_clock(
                     task["status"] = json!("failed");
                     task["completed_at"] = json!(now());
                 }
-                task["error"] = cause.clone();
+                task["error"] = if sample {
+                    json!({"code":if cooldown { "RATE_LIMITED" } else { "SAMPLE_FAILED" }})
+                } else {
+                    cause.clone()
+                };
                 json!({"task":external(&task)})
             }
             "workspace_write_chunk" | "workspace_commit_artifact" => {
@@ -503,7 +565,9 @@ fn call_with_clock(
             }
             _ => bail!("UNKNOWN_TOOL"),
         };
-        account_io(&mut task, input_size, &answer)?;
+        if !sample {
+            account_io(&mut task, input_size, &answer)?;
+        }
         tx.save_task(&task)?;
         Ok(answer)
     };
@@ -525,6 +589,7 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
     app.write(|tx| {
         runner::tick(app, tx)?;
         let epoch = clock();
+        crate::sampling::expire(tx, epoch)?;
         for mut task in tx.active_tasks()? {
             if tx.file_busy(&task) {
                 continue;
@@ -534,7 +599,9 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                 task["error"] = json!({"code":"DOT_UNCLAIMED"});
                 task["completed_at"] = json!(epoch);
                 task["revision"] = json!(task["revision"].as_u64().unwrap_or(0) + 1);
-                queued::record_unclaimed(tx, &task, epoch)?;
+                if !crate::sampling::is_sample(&task) {
+                    queued::record_unclaimed(tx, &task, epoch)?;
+                }
                 tx.save_task(&task)?;
                 continue;
             }
@@ -554,6 +621,7 @@ fn maintain_with_clock(app: &App, clock: impl Fn() -> u64) -> Result<()> {
                     json!({"code":"LEASE_EXPIRED","message":"租约到期，已提交成果仍可取回。"});
                 task["completed_at"] = json!(epoch);
             } else if task["provider"] == "dot"
+                && !crate::sampling::is_sample(&task)
                 && deadline - epoch <= 60_000
                 && task["reminders"].as_u64().unwrap_or(0) < 2
                 && task["last_reminder_at"].as_u64().unwrap_or(0) + 30_000 < epoch
