@@ -270,7 +270,7 @@ fn default_true() -> bool {
 }
 
 fn default_ag_recovery_poll_ms() -> u64 {
-    30_000
+    15_000
 }
 
 fn default_plan_model_grace_secs() -> u64 {
@@ -278,7 +278,7 @@ fn default_plan_model_grace_secs() -> u64 {
 }
 
 fn default_transient_grace_secs() -> u64 {
-    180
+    60
 }
 
 fn default_max_error_age_secs() -> u64 {

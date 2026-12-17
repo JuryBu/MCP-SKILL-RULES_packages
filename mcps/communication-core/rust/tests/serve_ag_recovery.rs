@@ -141,6 +141,57 @@ fn error_classifier_preserves_4value_contract_and_splits_detail_codes_accurately
     assert_eq!(classify_error_step(&net_eof).unwrap().detail_code, "network_transient");
     assert_eq!(classify_error_step(&net_eof).unwrap().retryability, ErrorRetryability::TransientLimited);
 
+    // 5b) Stream reading unexpected EOF (real LS format without URL, including multiline and
+    //     cross-field `application/json` in `details`) MUST be network_transient, while local
+    //     parse / bare file-body EOF MUST stay Never!
+    let stream_eof = json!({
+        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+        "errorMessage": { "shouldShowUser": true, "error": {
+            "shortError": "API error (attempt 4): stream reading error: unexpected EOF",
+            "details": "content-type: application/json"
+        } }
+    });
+    let c_seof = classify_error_step(&stream_eof).unwrap();
+    assert_eq!(c_seof.code, "api_error");
+    assert_eq!(c_seof.detail_code, "network_transient");
+    assert_eq!(c_seof.retryability, ErrorRetryability::TransientLimited);
+
+    let multiline_stream_eof = json!({
+        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+        "errorMessage": { "shouldShowUser": true, "error": {
+            "fullError": "API error:\nstream reading error:\nunexpected EOF"
+        } }
+    });
+    assert_eq!(classify_error_step(&multiline_stream_eof).unwrap().detail_code, "network_transient");
+    assert_eq!(classify_error_step(&multiline_stream_eof).unwrap().retryability, ErrorRetryability::TransientLimited);
+
+    let rev_resp_body_eof = json!({
+        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+        "errorMessage": { "shouldShowUser": true, "error": {
+            "shortError": "unexpected EOF while reading response body"
+        } }
+    });
+    assert_eq!(classify_error_step(&rev_resp_body_eof).unwrap().detail_code, "network_transient");
+    assert_eq!(classify_error_step(&rev_resp_body_eof).unwrap().retryability, ErrorRetryability::TransientLimited);
+
+    let parse_stream_eof = json!({
+        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+        "errorMessage": { "shouldShowUser": true, "error": { "shortError": "stream reading error: failed to parse protobuf: unexpected EOF" } }
+    });
+    assert_eq!(classify_error_step(&parse_stream_eof).unwrap().retryability, ErrorRetryability::Never);
+
+    let bare_file_body_eof = json!({
+        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+        "errorMessage": { "shouldShowUser": true, "error": { "shortError": "error reading body of file config.ini: unexpected EOF" } }
+    });
+    assert_eq!(classify_error_step(&bare_file_body_eof).unwrap().retryability, ErrorRetryability::Never);
+
+    let rev_parse_url_eof = json!({
+        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+        "errorMessage": { "shouldShowUser": true, "error": { "shortError": "unexpected EOF while parsing json from https://example.com/a.json" } }
+    });
+    assert_eq!(classify_error_step(&rev_parse_url_eof).unwrap().retryability, ErrorRetryability::Never);
+
     // 6) Non-plan-model construct executor failure -> code="executor_error", Never
     let broken_exec = json!({
         "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
@@ -687,5 +738,427 @@ async fn idle_guardian_locks_grace_wakeup_cross_path_dedupe_and_circuit_breaker(
     server2.abort();
 
     assert_eq!(data.lock().unwrap().unknown_field_400_hits.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn transient_400_uses_60s_grace_targeted_hint_single_second_downsized_retry_and_hard_locks_at_2() {
+    let now = Utc::now();
+    let started_at = now - ChronoDuration::minutes(10);
+    let data = Arc::new(Mutex::new(MockLsData::default()));
+
+    let mk_root = |cid: &str, step_count: u64, lmt: chrono::DateTime<Utc>| {
+        json!({
+            "summary": "idle guardian transient recovery scenario",
+            "stepCount": step_count,
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "lastModifiedTime": iso(lmt),
+            "lastUserInputStepIndex": 1,
+            "latestExecutorTerminationReason": "EXECUTOR_TERMINATION_REASON_ERROR",
+            "trajectoryMetadata": { "rootConversationId": cid }
+        })
+    };
+    let mk_err = |code_num: i64, eid: &str, short: &str, show: bool, at: chrono::DateTime<Utc>| {
+        json!({
+            "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": { "createdAt": iso(at) },
+            "errorMessage": {
+                "shouldShowUser": show,
+                "error": { "errorCode": code_num, "errorId": eid, "shortError": short }
+            }
+        })
+    };
+
+    let cfg = AntigravityRecoveryConfig::default();
+    assert_eq!(cfg.transient_grace_secs, 60);
+    assert_eq!(cfg.poll_interval_ms, 15_000);
+    let state = AgRecoveryState::new_at(started_at);
+
+    // 1) Initial 400 INVALID_ARGUMENT only 45s old (< 60s grace window for user intervention):
+    //    MUST NOT interrupt!
+    let err1_at = now - ChronoDuration::seconds(45);
+    {
+        let mut st = data.lock().unwrap();
+        st.summaries.insert("conv-400-chain".into(), mk_root("conv-400-chain", 4, err1_at));
+        st.steps_by_cid.insert("conv-400-chain".into(), vec![
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE" }),
+            json!({ "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": { "clientMessageId": "u-origin" } }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(400, "eid-err-1", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, err1_at),
+        ]);
+        st.gen_meta_by_cid.insert("conv-400-chain".into(), make_gen_meta("MODEL_PLACEHOLDER_M528"));
+
+        // Realistic LS internal retry sequence: attempt 1..3 (shouldShowUser=false) BEFORE terminal
+        // attempt 4 (shouldShowUser=true). Internal retries MUST NOT trigger Lock 7c(2) false kill!
+        let eof_at = now - ChronoDuration::seconds(65);
+        st.summaries.insert("conv-stream-eof".into(), mk_root("conv-stream-eof", 10, eof_at));
+        st.steps_by_cid.insert("conv-stream-eof".into(), vec![
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE" }),
+            json!({ "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": { "clientMessageId": "u-eof" } }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(0, "eid-eof-a1", "API error (attempt 1): stream reading error: unexpected EOF", false, eof_at - ChronoDuration::seconds(18)),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(0, "eid-eof-a2", "API error (attempt 2): stream reading error: unexpected EOF", false, eof_at - ChronoDuration::seconds(12)),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(0, "eid-eof-a3", "API error (attempt 3): stream reading error: unexpected EOF", false, eof_at - ChronoDuration::seconds(6)),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(0, "eid-eof-term", "API error (attempt 4): stream reading error: unexpected EOF", true, eof_at),
+        ]);
+        st.gen_meta_by_cid.insert("conv-stream-eof".into(), make_gen_meta("MODEL_PLACEHOLDER_M528"));
+
+        // Negative: internal LS retry `unexpected EOF` with `shouldShowUser=false` -> MUST NOT rescue!
+        st.summaries.insert("conv-stream-eof-hidden".into(), mk_root("conv-stream-eof-hidden", 4, eof_at));
+        st.steps_by_cid.insert("conv-stream-eof-hidden".into(), vec![
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE" }),
+            json!({ "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": { "clientMessageId": "u-eof-h" } }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(0, "eid-eof-hid", "API error (attempt 2): stream reading error: unexpected EOF", false, eof_at),
+        ]);
+        st.gen_meta_by_cid.insert("conv-stream-eof-hidden".into(), make_gen_meta("MODEL_PLACEHOLDER_M528"));
+
+        // Negative: bare duplicate visible 400 with a hidden EOF sandwiched in between MUST STILL
+        // be blocked by consecutive same-class visible bare-error guard!
+        st.summaries.insert("conv-bare-400-hidden-mid".into(), mk_root("conv-bare-400-hidden-mid", 8, eof_at));
+        st.steps_by_cid.insert("conv-bare-400-hidden-mid".into(), vec![
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE" }),
+            json!({ "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": { "clientMessageId": "u-bare" } }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(400, "eid-bare-1", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, eof_at - ChronoDuration::seconds(20)),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(0, "eid-bare-mid-eof", "API error (attempt 1): stream reading error: unexpected EOF", false, eof_at - ChronoDuration::seconds(10)),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(400, "eid-bare-2", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, eof_at),
+        ]);
+        st.gen_meta_by_cid.insert("conv-bare-400-hidden-mid".into(), make_gen_meta("MODEL_PLACEHOLDER_M528"));
+    }
+
+    let (port, server) = spawn_strict_mock_ls(Arc::clone(&data)).await;
+    let ag = AntigravityLsClient::new(PathBuf::from("dummy.exe"), None, 5_000);
+    let ep = mock_endpoint(port);
+
+    // At `now`: ONLY `conv-stream-eof` wakes (attempt 1..3 hidden retries didn't kill it;
+    // conv-400-chain is 45s < 60s; hidden EOF and bare-400-hidden-mid are blocked)
+    assert_eq!(tick_idle_antigravity_recovery_on_endpoint(&cfg, &state, &ag, &ep, now).await, 1);
+    {
+        let st = data.lock().unwrap();
+        assert_eq!(st.sent_messages.len(), 1);
+        assert_eq!(st.sent_messages[0]["cascadeId"], "conv-stream-eof");
+    }
+
+    // 2) At `now + 20s` (err1 is now 65s >= 60s): `conv-400-chain` wakes with targeted 400 split-prompt!
+    let t_rec1 = now + ChronoDuration::seconds(20);
+    assert_eq!(tick_idle_antigravity_recovery_on_endpoint(&cfg, &state, &ag, &ep, t_rec1).await, 1);
+    {
+        let st = data.lock().unwrap();
+        let rec1_msg = st.sent_messages.iter().find(|m| m["cascadeId"] == "conv-400-chain").unwrap();
+        let text = rec1_msg["items"][0]["text"].as_str().unwrap();
+        assert!(text.contains("400 INVALID_ARGUMENT") && text.contains("落盘"), "expected targeted 400 hint, got: {text}");
+        assert!(rec1_msg["clientMessageId"].as_str().unwrap().starts_with("guardian-tr-"));
+    }
+
+    // 3) Replicate sequence: err1 -> recovery #1 -> hidden EOF -> terminal 400
+    let eof_mid_at = t_rec1 + ChronoDuration::seconds(12);
+    let err2_at = t_rec1 + ChronoDuration::seconds(25);
+    {
+        let mut st = data.lock().unwrap();
+        st.summaries.insert("conv-400-chain".into(), mk_root("conv-400-chain", 9, err2_at));
+        let steps = st.steps_by_cid.get_mut("conv-400-chain").unwrap();
+        steps.push(json!({
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": { "createdAt": iso(t_rec1) },
+            "userInput": { "clientMessageId": format!("guardian-tr-eid-err-1{AUTO_RECOVERY_SUFFIX}") }
+        }));
+        steps.push(json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }));
+        steps.push(mk_err(0, "eid-mid-eof", "API error (attempt 1): stream reading error: unexpected EOF", false, eof_mid_at));
+        steps.push(json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }));
+        steps.push(mk_err(400, "eid-err-2", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, err2_at));
+    }
+
+    // At `t_rec1 + 85s` (err2 is 60s old, but only 85s since rec1 < 90s second-attempt cooldown):
+    // MUST wait without marking snapshot permanently checked!
+    let t_too_soon = t_rec1 + ChronoDuration::seconds(85);
+    assert_eq!(tick_idle_antigravity_recovery_on_endpoint(&cfg, &state, &ag, &ep, t_too_soon).await, 0);
+
+    // At `t_rec1 + 95s` (>= 90s cooldown and >= 60s error grace): MUST fire the ONE final downsized retry!
+    let t_rec2 = t_rec1 + ChronoDuration::seconds(95);
+    assert_eq!(tick_idle_antigravity_recovery_on_endpoint(&cfg, &state, &ag, &ep, t_rec2).await, 1);
+    {
+        let st = data.lock().unwrap();
+        let chain_msgs: Vec<&Value> = st.sent_messages.iter().filter(|m| m["cascadeId"] == "conv-400-chain").collect();
+        assert_eq!(chain_msgs.len(), 2);
+        let text2 = chain_msgs[1]["items"][0]["text"].as_str().unwrap();
+        assert!(
+            text2.contains("二次降载恢复通知") && text2.contains("单拍仅执行 1 个短工具调用"),
+            "expected final downsized retry prompt, got: {text2}"
+        );
+    }
+
+    // 4) If 2nd recovery ALSO hits 400 with zero progress: MUST hard-lock FOREVER — even past 35m window AND after restart!
+    let err3_at = t_rec2 + ChronoDuration::seconds(20);
+    {
+        let mut st = data.lock().unwrap();
+        st.summaries.insert("conv-400-chain".into(), mk_root("conv-400-chain", 12, err3_at));
+        let steps = st.steps_by_cid.get_mut("conv-400-chain").unwrap();
+        steps.push(json!({
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": { "createdAt": iso(t_rec2) },
+            "userInput": { "clientMessageId": format!("guardian-tr-eid-err-2{AUTO_RECOVERY_SUFFIX}") }
+        }));
+        steps.push(json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }));
+        steps.push(mk_err(400, "eid-err-3", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, err3_at));
+    }
+    let t_after_35m = t_rec2 + ChronoDuration::minutes(35);
+    // Keep error timestamp fresh enough for max_age check (so we truly prove baseline + trajectory lock, not age expiry!)
+    {
+        let mut st = data.lock().unwrap();
+        let fresh_err3 = t_after_35m - ChronoDuration::seconds(90);
+        st.summaries.insert("conv-400-chain".into(), mk_root("conv-400-chain", 12, fresh_err3));
+        st.steps_by_cid.get_mut("conv-400-chain").unwrap()[11]["metadata"]["createdAt"] = json!(iso(fresh_err3));
+    }
+    assert_eq!(
+        tick_idle_antigravity_recovery_on_endpoint(&cfg, &state, &ag, &ep, t_after_35m).await,
+        0,
+        "3rd zero-progress transient attempt MUST be permanently blocked even after 30m window expires!"
+    );
+    // Verify hard-locked snapshot is cached (zero repeated GetCascadeTrajectorySteps polling!)
+    let hits_before = data.lock().unwrap().steps_hits.load(Ordering::SeqCst);
+    assert_eq!(
+        tick_idle_antigravity_recovery_on_endpoint(&cfg, &state, &ag, &ep, t_after_35m + ChronoDuration::seconds(20)).await,
+        0
+    );
+    assert_eq!(
+        data.lock().unwrap().steps_hits.load(Ordering::SeqCst),
+        hits_before,
+        "locked snapshot MUST stay cached without redundant GetCascadeTrajectorySteps polls"
+    );
+
+    // Cross-restart test: fresh empty AgRecoveryState MUST still block 3rd attempt via trajectory count == 2!
+    let restarted_state = AgRecoveryState::new_at(t_after_35m - ChronoDuration::seconds(10));
+    assert_eq!(
+        tick_idle_antigravity_recovery_on_endpoint(&cfg, &restarted_state, &ag, &ep, t_after_35m).await,
+        0,
+        "fresh state after process restart MUST STILL block 3rd zero-progress attempt via trajectory!"
+    );
+
+    // 5) Truncated >24-step zero-progress tail after restart: 1st recovery rolled out of 24-step window,
+    //    only 2nd recovery visible with zero real progress in all 24 steps -> MUST fail-closed (0 rescues)!
+    let t_trunc = t_after_35m + ChronoDuration::minutes(3);
+    let trunc_err_at = t_trunc - ChronoDuration::seconds(95);
+    {
+        let mut st = data.lock().unwrap();
+        let mut big_steps: Vec<Value> = vec![
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE" }),
+            json!({ "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": { "clientMessageId": "u-tr" } }),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": { "createdAt": iso(trunc_err_at - ChronoDuration::seconds(240)) },
+                "userInput": { "clientMessageId": format!("guardian-tr-old1{AUTO_RECOVERY_SUFFIX}") }
+            }),
+        ];
+        // Push 12 internal error steps + 2nd recovery UI + 12 more error steps so total > 28 and 1st UI rolls out of tail(24)
+        for k in 0..12 {
+            big_steps.push(mk_err(0, &format!("eid-pad-a-{k}"), "API error (attempt 1): stream reading error: unexpected EOF", false, trunc_err_at - ChronoDuration::seconds(180)));
+        }
+        big_steps.push(json!({
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": { "createdAt": iso(trunc_err_at - ChronoDuration::seconds(120)) },
+            "userInput": { "clientMessageId": format!("guardian-tr-old2{AUTO_RECOVERY_SUFFIX}") }
+        }));
+        for k in 0..11 {
+            big_steps.push(mk_err(0, &format!("eid-pad-b-{k}"), "API error (attempt 1): stream reading error: unexpected EOF", false, trunc_err_at - ChronoDuration::seconds(30)));
+        }
+        big_steps.push(mk_err(400, "eid-trunc-final", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, trunc_err_at));
+        let sc = big_steps.len() as u64;
+        st.summaries.insert("conv-trunc-24".into(), mk_root("conv-trunc-24", sc, trunc_err_at));
+        st.steps_by_cid.insert("conv-trunc-24".into(), big_steps);
+        st.gen_meta_by_cid.insert("conv-trunc-24".into(), make_gen_meta("MODEL_PLACEHOLDER_M528"));
+    }
+    let fresh_trunc = AgRecoveryState::new_at(t_trunc - ChronoDuration::seconds(15));
+    assert_eq!(
+        tick_idle_antigravity_recovery_on_endpoint(&cfg, &fresh_trunc, &ag, &ep, t_trunc).await,
+        0,
+        "truncated >24-step zero-progress tail with prior recovery MUST fail-closed across restart!"
+    );
+
+    // 6) Cross-restart cooldown tests for 2nd attempt:
+    //    6a) with timestamp: 1 recovery UI 50s ago -> waits until >= 90s;
+    //    6b) missing timestamp on recovery UI: conservatively elevates grace to 90s instead of 60s!
+    let t_rst = t_trunc + ChronoDuration::minutes(5);
+    let r_ui_at = t_rst - ChronoDuration::seconds(50);
+    {
+        let mut st = data.lock().unwrap();
+        let err_after_rec = r_ui_at + ChronoDuration::seconds(5);
+        st.summaries.insert("conv-rst-cd".into(), mk_root("conv-rst-cd", 7, err_after_rec));
+        st.steps_by_cid.insert("conv-rst-cd".into(), vec![
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE" }),
+            json!({ "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": { "clientMessageId": "u-r" } }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(400, "eid-rst-1", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, r_ui_at - ChronoDuration::seconds(70)),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": { "createdAt": iso(r_ui_at) },
+                "userInput": { "clientMessageId": format!("guardian-tr-eid-rst-1{AUTO_RECOVERY_SUFFIX}") }
+            }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(400, "eid-rst-2", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, err_after_rec),
+        ]);
+        st.gen_meta_by_cid.insert("conv-rst-cd".into(), make_gen_meta("MODEL_PLACEHOLDER_M528"));
+
+        // 6b) Missing metadata timestamp on recovery UI -> err is 70s old at t_rst+25s, must STILL wait until 90s!
+        st.summaries.insert("conv-rst-nots".into(), mk_root("conv-rst-nots", 7, err_after_rec));
+        st.steps_by_cid.insert("conv-rst-nots".into(), vec![
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE" }),
+            json!({ "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": { "clientMessageId": "u-r2" } }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(400, "eid-nots-1", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, r_ui_at - ChronoDuration::seconds(70)),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "userInput": { "clientMessageId": format!("guardian-tr-eid-nots-1{AUTO_RECOVERY_SUFFIX}") }
+            }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(400, "eid-nots-2", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, err_after_rec),
+        ]);
+        st.gen_meta_by_cid.insert("conv-rst-nots".into(), make_gen_meta("MODEL_PLACEHOLDER_M528"));
+    }
+    let fresh_after_restart = AgRecoveryState::new_at(t_rst - ChronoDuration::seconds(30));
+    // At t_rst + 25s: err_after_rec is 70s old (>= 60s grace), BUT r_ui_at is 75s (< 90s) AND
+    // conv-rst-nots has elevated 90s conservative grace -> BOTH must wait!
+    assert_eq!(
+        tick_idle_antigravity_recovery_on_endpoint(&cfg, &fresh_after_restart, &ag, &ep, t_rst + ChronoDuration::seconds(25)).await,
+        0,
+        "both timestamped and timestamp-less cross-restart 2nd attempts MUST honor >=90s wait"
+    );
+    // At t_rst + 45s: r_ui_at is 95s old and err_after_rec is 90s old -> BOTH fire their final 2nd retry!
+    assert_eq!(
+        tick_idle_antigravity_recovery_on_endpoint(&cfg, &fresh_after_restart, &ag, &ep, t_rst + ChronoDuration::seconds(45)).await,
+        2
+    );
+
+    // 7) Cross-class matrix: `run_post_send_plan_model_recovery` (PlanModel) -> zero-progress 400:
+    //    MUST NOT shortcut to 90s or use "second transient" wording; waits full 300s cooldown,
+    //    sends targeted 400 prompt, and still shares the hard 2-attempt ceiling!
+    let t_pm = t_rst + ChronoDuration::minutes(10);
+    {
+        let mut st = data.lock().unwrap();
+        // Pad 3 prior steps so `prev_step_count = 3` sits strictly above `make_gen_meta`'s `stepIndices: [1, 2]`
+        st.summaries.insert("conv-pm-to-400".into(), json!({
+            "summary": "cross class test",
+            "stepCount": 5,
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "lastModifiedTime": iso(t_pm),
+            "lastUserInputStepIndex": 3,
+            "latestExecutorTerminationReason": "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL",
+            "trajectoryMetadata": { "rootConversationId": "conv-pm-to-400" }
+        }));
+        st.steps_by_cid.insert("conv-pm-to-400".into(), vec![
+            json!({ "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": { "clientMessageId": "u-pm-0" } }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE" }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE" }),
+            json!({ "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": { "clientMessageId": "u-pm-1" } }),
+            mk_err(0, "eid-pm-1", "plan model not specified", true, t_pm),
+        ]);
+        st.gen_meta_by_cid.insert("conv-pm-to-400".into(), make_gen_meta("MODEL_PLACEHOLDER_M528"));
+    }
+    let pm_state = AgRecoveryState::new_at(t_pm - ChronoDuration::minutes(2));
+    assert!(
+        run_post_send_plan_model_recovery(&cfg, &pm_state, &ag, &ep, "conv-pm-to-400", "deliv-pm-1", 3, t_pm).await
+    );
+    // Append post-send recovery UI + zero-progress 400 error
+    let pm_err400_at = t_pm + ChronoDuration::seconds(20);
+    {
+        let mut st = data.lock().unwrap();
+        st.summaries.insert("conv-pm-to-400".into(), mk_root("conv-pm-to-400", 8, pm_err400_at));
+        let steps = st.steps_by_cid.get_mut("conv-pm-to-400").unwrap();
+        steps.push(json!({
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": { "createdAt": iso(t_pm) },
+            "userInput": { "clientMessageId": "deliv-pm-1:plan-model-recovery" }
+        }));
+        steps.push(json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }));
+        steps.push(mk_err(400, "eid-pm-400", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, pm_err400_at));
+    }
+    // At t_pm + 95s: MUST NOT shortcut to 90s because prior recovery was PlanModel!
+    assert_eq!(
+        tick_idle_antigravity_recovery_on_endpoint(&cfg, &pm_state, &ag, &ep, t_pm + ChronoDuration::seconds(95)).await,
+        0,
+        "PlanModel -> Transient MUST NOT shortcut to 90s second-transient cooldown"
+    );
+    // At t_pm + 305s: full 300s cooldown elapsed -> sends targeted 400 prompt (NOT "二次降载")
+    assert_eq!(
+        tick_idle_antigravity_recovery_on_endpoint(&cfg, &pm_state, &ag, &ep, t_pm + ChronoDuration::seconds(305)).await,
+        1
+    );
+    {
+        let st = data.lock().unwrap();
+        let pm_msgs: Vec<&Value> = st.sent_messages.iter().filter(|m| m["cascadeId"] == "conv-pm-to-400").collect();
+        assert_eq!(pm_msgs.len(), 2);
+        let text_400 = pm_msgs[1]["items"][0]["text"].as_str().unwrap();
+        assert!(
+            text_400.contains("400 INVALID_ARGUMENT") && !text_400.contains("二次降载"),
+            "PlanModel -> 400 should use targeted 400 hint rather than second-transient wording, got: {text_400}"
+        );
+    }
+    // 3rd zero-progress error after PlanModel + 400 MUST stay hard-locked even past 35m!
+    let t_pm_3rd = t_pm + ChronoDuration::minutes(42);
+    let pm_err3_at = t_pm_3rd - ChronoDuration::seconds(90);
+    {
+        let mut st = data.lock().unwrap();
+        st.summaries.insert("conv-pm-to-400".into(), mk_root("conv-pm-to-400", 11, pm_err3_at));
+        let steps = st.steps_by_cid.get_mut("conv-pm-to-400").unwrap();
+        steps.push(json!({
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": { "createdAt": iso(t_pm + ChronoDuration::seconds(305)) },
+            "userInput": { "clientMessageId": format!("guardian-tr-eid-pm-400{AUTO_RECOVERY_SUFFIX}") }
+        }));
+        steps.push(json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }));
+        steps.push(mk_err(400, "eid-pm-400-2", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, pm_err3_at));
+    }
+    assert_eq!(
+        tick_idle_antigravity_recovery_on_endpoint(&cfg, &pm_state, &ag, &ep, t_pm_3rd).await,
+        0,
+        "PlanModel -> 400 shares the hard 2-attempt zero-progress ceiling and MUST block 3rd attempt"
+    );
+
+    // 8) Post-recovery double bare visible 400 (`[400(true), rec_ui_1, 400(true), 400(true)]`):
+    //    MUST be blocked by post-recovery bare-error slice check!
+    let t_dup_post = t_pm_3rd + ChronoDuration::minutes(5);
+    let dup_post_at = t_dup_post - ChronoDuration::seconds(95);
+    {
+        let mut st = data.lock().unwrap();
+        st.summaries.insert("conv-post-rec-bare-dup".into(), mk_root("conv-post-rec-bare-dup", 9, dup_post_at));
+        st.steps_by_cid.insert("conv-post-rec-bare-dup".into(), vec![
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE" }),
+            json!({ "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": { "clientMessageId": "u-dup-post" } }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(400, "eid-dp-1", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, dup_post_at - ChronoDuration::seconds(180)),
+            json!({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": { "createdAt": iso(dup_post_at - ChronoDuration::seconds(110)) },
+                "userInput": { "clientMessageId": format!("guardian-tr-eid-dp-1{AUTO_RECOVERY_SUFFIX}") }
+            }),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(400, "eid-dp-2a", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, dup_post_at - ChronoDuration::seconds(30)),
+            json!({ "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_ERROR" }),
+            mk_err(400, "eid-dp-2b", "INVALID_ARGUMENT (code 400): Request contains an invalid argument.", true, dup_post_at),
+        ]);
+        st.gen_meta_by_cid.insert("conv-post-rec-bare-dup".into(), make_gen_meta("MODEL_PLACEHOLDER_M528"));
+    }
+    let fresh_dp = AgRecoveryState::new_at(t_dup_post - ChronoDuration::minutes(2));
+    assert_eq!(
+        tick_idle_antigravity_recovery_on_endpoint(&cfg, &fresh_dp, &ag, &ep, t_dup_post).await,
+        0,
+        "two consecutive bare visible 400 errors AFTER rec_ui_1 MUST still be blocked"
+    );
+
     server.abort();
 }

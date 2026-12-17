@@ -38,11 +38,23 @@ use crate::serve::hosts::antigravity::{
 const PLAN_MODEL_RECOVERY_TEXT: &str = "（交流核心模型配置恢复通知：已自动补回原会话模型配置并恢复投递队列，请继续处理待读入站消息，本条无需单独回复。）";
 const IDLE_PLAN_MODEL_RECOVERY_TEXT: &str = "（交流核心自动恢复通知：检测到本对话因模型配置被压缩清除导致定时任务卡死，已自动补回原会话模型配置并唤醒，请继续推进之前未完成的任务，本条无需单独回复。）";
 const IDLE_TRANSIENT_RECOVERY_TEXT: &str = "（交流核心自动恢复通知：检测到本对话因上游偶发异常中断且已静默停摆，已附带原会话模型配置尝试重新唤醒，请核查现场后继续推进任务，本条无需单独回复。）";
+const IDLE_INVALID_ARGUMENT_RECOVERY_TEXT: &str = "（交流核心自动恢复通知：检测到本对话因上游 400 INVALID_ARGUMENT 异常中断且已静默停摆，已附带原会话模型配置尝试重新唤醒。常见诱因是上一拍包含超长内联工具参数/脚本或过多并发工具调用，请先核查现场，将大脚本落盘、拆小长编辑或减少单拍并发工具数后换条路径继续推进，本条无需单独回复。）";
+const IDLE_TRANSIENT_FINAL_RECOVERY_TEXT: &str = "（交流核心二次降载恢复通知：检测到上次自动唤醒后仍因上游异常中断且无有效进展，现发起最后一次自动恢复尝试。请务必先拆小本拍操作——单拍仅执行 1 个短工具调用、大脚本或长文本先落盘再分步运行，避免复现大参数 400 或流式超时；若此次仍中断将暂停自动唤醒待人工介入，本条无需单独回复。）";
 
 const HEALTHY_USER_CONFIG_CACHE_TTL_SECS: i64 = 120;
 const PER_CONV_RECOVERY_COOLDOWN_SECS: i64 = 300;
+const TRANSIENT_SECOND_ATTEMPT_COOLDOWN_SECS: i64 = 90;
 const PER_CONV_SLIDING_WINDOW_SECS: i64 = 1800;
 const MAX_RECOVERIES_PER_CONV_WINDOW: usize = 2;
+const MAX_TRANSIENT_ZERO_PROGRESS_ATTEMPTS: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecoveryBaseline {
+    step_count: u64,
+    zero_progress_attempts: u8,
+    last_was_plan_model: bool,
+    last_at_utc: DateTime<Utc>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CheckedIdleSnapshot {
@@ -63,10 +75,12 @@ pub struct AgRecoveryState {
     handled_errors: Mutex<HashMap<(String, String), DateTime<Utc>>>,
     /// Per-conversation sliding window of recovery send times (bounded map; never inserts on read!).
     conv_recovery_history: Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>,
-    /// Permanent anti-bare-error-loop baseline: `step_count` at last auto-recovery send.
-    /// Until a real execution progress step or non-recovery USER_INPUT appears AFTER this baseline,
-    /// NO second auto-recovery may ever be sent for this conversation (kills 30m sliding-window loops!).
-    last_recovery_baseline: Mutex<HashMap<String, (u64, DateTime<Utc>)>>,
+    /// Permanent anti-bare-error-loop baseline: `step_count` and consecutive zero-progress
+    /// attempt counter at last auto-recovery send.
+    /// - `PlanModel`: strictly 1 attempt max without real execution progress (kills 30m bare loops).
+    /// - `TransientLimited`: up to 2 attempts max (1st targeted + 1 final downsized retry), then
+    ///   permanently locked until a real execution progress step or non-recovery USER_INPUT appears.
+    last_recovery_baseline: Mutex<HashMap<String, RecoveryBaseline>>,
 }
 
 impl Default for AgRecoveryState {
@@ -180,11 +194,11 @@ impl AgRecoveryState {
         }
     }
 
-    fn get_recovery_baseline(&self, cascade_id: &str) -> Option<u64> {
+    fn get_recovery_baseline(&self, cascade_id: &str) -> Option<RecoveryBaseline> {
         self.last_recovery_baseline
             .lock()
             .ok()
-            .and_then(|m| m.get(cascade_id).map(|(sc, _)| *sc))
+            .and_then(|m| m.get(cascade_id).copied())
     }
 
     fn clear_recovery_baseline(&self, cascade_id: &str) {
@@ -193,12 +207,28 @@ impl AgRecoveryState {
         }
     }
 
-    fn record_recovery_baseline(&self, cascade_id: &str, baseline_step_count: u64, now_utc: DateTime<Utc>) {
+    fn record_recovery_baseline(
+        &self,
+        cascade_id: &str,
+        baseline_step_count: u64,
+        now_utc: DateTime<Utc>,
+        prior_zero_progress_attempts: u8,
+        last_was_plan_model: bool,
+    ) {
         if let Ok(mut m) = self.last_recovery_baseline.lock() {
             if m.len() > 1024 {
-                m.retain(|_, (_, at)| now_utc.signed_duration_since(*at).num_seconds() < 24 * 3600);
+                m.retain(|_, b| now_utc.signed_duration_since(b.last_at_utc).num_seconds() < 24 * 3600);
             }
-            m.insert(cascade_id.to_string(), (baseline_step_count, now_utc));
+            let next_attempts = prior_zero_progress_attempts.saturating_add(1);
+            m.insert(
+                cascade_id.to_string(),
+                RecoveryBaseline {
+                    step_count: baseline_step_count,
+                    zero_progress_attempts: next_attempts,
+                    last_was_plan_model,
+                    last_at_utc: now_utc,
+                },
+            );
         }
     }
 
@@ -211,6 +241,19 @@ impl AgRecoveryState {
 
     /// Read-only check (NEVER inserts empty VecDeque entries into `conv_recovery_history`!).
     fn can_recover_conversation_now(&self, cascade_id: &str, now_utc: DateTime<Utc>) -> bool {
+        self.can_recover_conversation_with_cooldown(
+            cascade_id,
+            now_utc,
+            PER_CONV_RECOVERY_COOLDOWN_SECS,
+        )
+    }
+
+    fn can_recover_conversation_with_cooldown(
+        &self,
+        cascade_id: &str,
+        now_utc: DateTime<Utc>,
+        cooldown_secs: i64,
+    ) -> bool {
         let Ok(mut map) = self.conv_recovery_history.lock() else {
             return false;
         };
@@ -230,7 +273,7 @@ impl AgRecoveryState {
             return false;
         }
         if let Some(last) = hist.back() {
-            if now_utc.signed_duration_since(*last).num_seconds() < PER_CONV_RECOVERY_COOLDOWN_SECS {
+            if now_utc.signed_duration_since(*last).num_seconds() < cooldown_secs {
                 return false;
             }
         }
@@ -243,6 +286,21 @@ impl AgRecoveryState {
         cascade_id: &str,
         fingerprint: &str,
         now_utc: DateTime<Utc>,
+    ) -> bool {
+        self.try_claim_error_recovery_with_cooldown(
+            cascade_id,
+            fingerprint,
+            now_utc,
+            PER_CONV_RECOVERY_COOLDOWN_SECS,
+        )
+    }
+
+    pub fn try_claim_error_recovery_with_cooldown(
+        &self,
+        cascade_id: &str,
+        fingerprint: &str,
+        now_utc: DateTime<Utc>,
+        cooldown_secs: i64,
     ) -> bool {
         let Ok(mut handled) = self.handled_errors.lock() else {
             return false;
@@ -274,7 +332,7 @@ impl AgRecoveryState {
             return false;
         }
         if let Some(last) = hist.back() {
-            if now_utc.signed_duration_since(*last).num_seconds() < PER_CONV_RECOVERY_COOLDOWN_SECS {
+            if now_utc.signed_duration_since(*last).num_seconds() < cooldown_secs {
                 return false;
             }
         }
@@ -287,7 +345,7 @@ impl AgRecoveryState {
     }
 }
 
-/// Unified error fingerprint shared by BOTH post-send 600ms fallback and 30s idle guardian
+/// Unified error fingerprint shared by BOTH post-send 600ms fallback and 15s idle guardian
 /// so the same error (even when `errorId` is absent) is NEVER recovered twice across paths.
 pub fn build_error_fingerprint(
     step: &Value,
@@ -517,6 +575,48 @@ fn is_non_recovery_user_input(step: &Value) -> bool {
         .pointer("/userInput/clientMessageId")
         .and_then(Value::as_str)
         .is_some_and(is_recovery_client_message_id)
+}
+
+fn is_recovery_user_input(step: &Value) -> bool {
+    is_user_input_step(step)
+        && step
+            .pointer("/userInput/clientMessageId")
+            .and_then(Value::as_str)
+            .is_some_and(is_recovery_client_message_id)
+}
+
+fn is_plan_model_recovery_user_input(step: &Value) -> bool {
+    is_user_input_step(step)
+        && step
+            .pointer("/userInput/clientMessageId")
+            .and_then(Value::as_str)
+            .is_some_and(|cid| {
+                cid.ends_with(PLAN_MODEL_RECOVERY_SUFFIX)
+                    || (cid.starts_with("guardian-pm-") && cid.ends_with(AUTO_RECOVERY_SUFFIX))
+            })
+}
+
+fn is_send_accepted_or_unknown(
+    res: &Result<Result<Value, AntigravityLsError>, tokio::time::error::Elapsed>,
+) -> bool {
+    match res {
+        Ok(Ok(_)) | Err(_) => true,
+        Ok(Err(AntigravityLsError::Unavailable(msg))) => msg.contains("timeout"),
+        Ok(Err(AntigravityLsError::InvalidResponse(msg))) => msg == "stream error",
+        Ok(Err(_)) => false,
+    }
+}
+
+fn step_timestamp_utc(step: &Value) -> Option<DateTime<Utc>> {
+    let meta = step.get("metadata")?;
+    for key in ["completedAt", "startedAt", "createdAt"] {
+        if let Some(raw) = meta.get(key).and_then(Value::as_str) {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+                return Some(dt.to_utc());
+            }
+        }
+    }
+    None
 }
 
 /// Feature 1: Proactive zero-extra-message config refresh during normal `SendUserCascadeMessage`.
@@ -789,12 +889,13 @@ pub async fn run_post_send_plan_model_recovery(
         ),
     )
     .await;
-    if matches!(send_res, Ok(Ok(_))) {
+    if is_send_accepted_or_unknown(&send_res) {
+        // Also record baseline on send timeout / post-send stream error (unknown state where LS
+        // may have accepted it) so `conv_recovery_history` and `last_recovery_baseline` stay consistent.
         state.invalidate_user_config_cache(cascade_id);
-        state.record_recovery_baseline(cascade_id, current_step_count, now_utc);
-        return true;
+        state.record_recovery_baseline(cascade_id, current_step_count, now_utc, 0, true);
     }
-    false
+    matches!(send_res, Ok(Ok(_)))
 }
 
 /// Convenience wrapper for single-endpoint tests/callers.
@@ -912,7 +1013,15 @@ pub async fn tick_idle_antigravity_recovery_across_endpoints(
         if state.is_idle_snapshot_already_checked(&cascade_id, step_count, term_reason, &lmt_str) {
             continue;
         }
-        if !state.can_recover_conversation_now(&cascade_id, now_utc) {
+        let mut existing_baseline = state.get_recovery_baseline(&cascade_id);
+        // Class-agnostic fast pre-check before RPC: skip when the 30m sliding window is already
+        // full OR even the shortest valid retry cooldown (90s) has not elapsed. Exact class-aware
+        // cooldown (90s vs 300s) is enforced after reading trajectory progress & error class.
+        if !state.can_recover_conversation_with_cooldown(
+            &cascade_id,
+            now_utc,
+            TRANSIENT_SECOND_ATTEMPT_COOLDOWN_SECS,
+        ) {
             continue;
         }
 
@@ -944,18 +1053,24 @@ pub async fn tick_idle_antigravity_recovery_across_endpoints(
         }
 
         // Permanent bare-error anti-loop baseline check:
-        // If we previously recovered this conversation at `baseline_sc`, require REAL execution
-        // progress or a non-recovery USER_INPUT at index >= `baseline_sc` before allowing ANY future
-        // auto-recovery (eliminates 30-minute sliding-window bare-error infinite loops!).
-        if let Some(baseline_sc) = state.get_recovery_baseline(&cascade_id) {
+        // If we previously recovered this conversation at `baseline.step_count`, check whether REAL
+        // execution progress or a non-recovery USER_INPUT appeared at index >= `baseline.step_count`.
+        // - If progress occurred: clear baseline (resets consecutive zero-progress counter to 0).
+        // - If zero progress and attempts already hit hard ceiling (2): permanently lock regardless
+        //   of error class or 30m sliding-window expiry!
+        // - If zero progress and attempts == 1: defer to per-class cap after error classification
+        //   (`PlanModel` strictly locks at 1; `TransientLimited` allows 1 final downsized retry).
+        let mut prior_zero_progress_attempts: u8 = 0;
+        if let Some(baseline) = existing_baseline {
             let saw_real_progress_since_baseline = steps.iter().enumerate().any(|(i, s)| {
                 let abs_i = step_absolute_index(s, tail_start.saturating_add(i as u64));
-                abs_i >= baseline_sc
+                abs_i >= baseline.step_count
                     && (is_real_execution_progress_step(s) || is_non_recovery_user_input(s))
             });
             if saw_real_progress_since_baseline {
                 state.clear_recovery_baseline(&cascade_id);
-            } else {
+                existing_baseline = None;
+            } else if baseline.zero_progress_attempts >= MAX_TRANSIENT_ZERO_PROGRESS_ATTEMPTS {
                 state.mark_idle_snapshot_checked(
                     &cascade_id,
                     step_count,
@@ -964,6 +1079,8 @@ pub async fn tick_idle_antigravity_recovery_across_endpoints(
                     now_utc,
                 );
                 continue;
+            } else {
+                prior_zero_progress_attempts = baseline.zero_progress_attempts;
             }
         }
 
@@ -990,48 +1107,6 @@ pub async fn tick_idle_antigravity_recovery_across_endpoints(
         if err.should_show_user != Some(true) {
             state.mark_idle_snapshot_checked(&cascade_id, step_count, term_reason, &lmt_str, now_utc);
             continue;
-        }
-
-        // Lock 7c: dual anti-self-loop guard:
-        // (1) If the most recent USER_INPUT before this error was ALREADY a recovery message, stop!
-        if let Some(ui_step) = steps[..err_idx].iter().rev().find(|s| is_user_input_step(s)) {
-            if let Some(cid_msg) = ui_step
-                .pointer("/userInput/clientMessageId")
-                .and_then(Value::as_str)
-            {
-                if is_recovery_client_message_id(cid_msg) {
-                    state.mark_idle_snapshot_checked(
-                        &cascade_id,
-                        step_count,
-                        term_reason,
-                        &lmt_str,
-                        now_utc,
-                    );
-                    continue;
-                }
-            }
-        }
-        // (2) Consecutive same-class zero-progress error guard (blocks bare-error self-loops
-        //     across restarts too, while preserving the classic [404] -> [plan_model] escalation pair!)
-        if let Some((prev_err_idx, prev_err)) = steps[..err_idx]
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, s)| classify_error_step(s).map(|c| (i, c)))
-        {
-            let any_real_between = steps[prev_err_idx + 1..err_idx]
-                .iter()
-                .any(|s| is_real_execution_progress_step(s) || is_non_recovery_user_input(s));
-            if !any_real_between && prev_err.detail_code == err.detail_code {
-                state.mark_idle_snapshot_checked(
-                    &cascade_id,
-                    step_count,
-                    term_reason,
-                    &lmt_str,
-                    now_utc,
-                );
-                continue;
-            }
         }
 
         // Lock 8: strict whitelist by retryability (NEVER retry location/policy/quota/auth/construct/503/fatal/unknown!)
@@ -1070,7 +1145,7 @@ pub async fn tick_idle_antigravity_recovery_across_endpoints(
                 }
                 (
                     false,
-                    cfg.transient_grace_secs.clamp(30, 1_200) as i64,
+                    cfg.transient_grace_secs.clamp(15, 1_200) as i64,
                     cfg.max_error_age_secs.clamp(60, 1_800) as i64,
                 )
             }
@@ -1079,6 +1154,126 @@ pub async fn tick_idle_antigravity_recovery_across_endpoints(
                 continue;
             }
         };
+
+        // Lock 7c: dual anti-self-loop guard (enforced both via in-memory baseline AND trajectory
+        // steps so restarts can NEVER break the zero-progress retry ceiling!):
+        // Inspect the zero-progress segment since the most recent real execution step or non-recovery USER_INPUT.
+        let last_real_pos = steps[..err_idx]
+            .iter()
+            .rposition(|s| is_real_execution_progress_step(s) || is_non_recovery_user_input(s));
+        let zero_progress_slice = match last_real_pos {
+            Some(pos) => &steps[pos + 1..err_idx],
+            None => &steps[..err_idx],
+        };
+        let mut consecutive_recovery_inputs: usize = 0;
+        let mut last_recovery_ui_pos: Option<usize> = None;
+        let mut last_recovery_ui_ts: Option<DateTime<Utc>> = None;
+        let mut last_recovery_ui_was_plan_model = false;
+        for (idx, s) in zero_progress_slice.iter().enumerate() {
+            if is_recovery_user_input(s) {
+                consecutive_recovery_inputs += 1;
+                last_recovery_ui_pos = Some(idx);
+                last_recovery_ui_ts = step_timestamp_utc(s);
+                last_recovery_ui_was_plan_model = is_plan_model_recovery_user_input(s);
+            }
+        }
+
+        let max_zero_progress_for_class: usize = if is_plan_model {
+            1
+        } else {
+            MAX_TRANSIENT_ZERO_PROGRESS_ATTEMPTS as usize
+        };
+        // Fail-closed truncation guard: if the entire 24-step tail window contains ZERO real
+        // progress (`last_real_pos.is_none()`), history was truncated (`tail_start > 0`), AND at
+        // least 1 recovery USER_INPUT is already visible, an earlier recovery may have rolled off
+        // the window (e.g. across a restart). Never risk a 3rd zero-progress retry!
+        let truncated_with_prior_recovery =
+            last_real_pos.is_none() && tail_start > 0 && consecutive_recovery_inputs >= 1;
+        if (prior_zero_progress_attempts as usize) >= max_zero_progress_for_class
+            || consecutive_recovery_inputs >= max_zero_progress_for_class
+            || truncated_with_prior_recovery
+        {
+            state.mark_idle_snapshot_checked(
+                &cascade_id,
+                step_count,
+                term_reason,
+                &lmt_str,
+                now_utc,
+            );
+            continue;
+        }
+
+        // Explicit class-transition matrix for zero-progress retries:
+        // - `PlanModel`: strictly 1 attempt max (already enforced above for both Plan->Plan and Tr->Plan).
+        // - `Transient -> Transient`: requires a visible prior non-PlanModel recovery USER_INPUT in
+        //   the trajectory (`consecutive_recovery_inputs == 1`); eligible for ONE final downsized
+        //   retry after 90s cooldown, then permanently hard-locked at 2.
+        // - `PlanModel -> Transient`: never shortcuts to 90s or uses "second transient" wording;
+        //   uses normal 300s cooldown + standard first-attempt prompt while still sharing the same
+        //   hard ceiling of 2 total zero-progress attempts (class switch never resets budget).
+        let prior_was_plan_model = last_recovery_ui_was_plan_model
+            || existing_baseline.is_some_and(|b| b.last_was_plan_model);
+        let is_transient_second_attempt =
+            !is_plan_model && consecutive_recovery_inputs == 1 && !prior_was_plan_model;
+
+        // Consecutive same-detail_code USER-VISIBLE bare-error guard:
+        // Strictly filter `should_show_user == Some(true)` so internal LS retry steps
+        // (`shouldShowUser = false/None`) neither falsely kill the 1st rescue (e.g. attempt 1..3
+        // EOF before terminal attempt 4) nor mask a real bare-error loop (`[400(true), hidden
+        // EOF(false), 400(true)]`). For non-PlanModel errors after a visible recovery UI, inspect
+        // only the slice AFTER that recovery UI so legitimate 2nd-attempt rescue is allowed while
+        // still blocking bare duplicate visible errors that occur without a recovery in between.
+        let bare_error_check_slice = match last_recovery_ui_pos {
+            Some(rpos) if !is_plan_model => &zero_progress_slice[rpos + 1..],
+            _ => zero_progress_slice,
+        };
+        if let Some((_, prev_err)) = bare_error_check_slice
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, s)| {
+                classify_error_step(s)
+                    .filter(|c| c.should_show_user == Some(true))
+                    .map(|c| (i, c))
+            })
+        {
+            if prev_err.detail_code == err.detail_code {
+                state.mark_idle_snapshot_checked(
+                    &cascade_id,
+                    step_count,
+                    term_reason,
+                    &lmt_str,
+                    now_utc,
+                );
+                continue;
+            }
+        }
+
+        // Enforce exact per-class cooldown (do NOT mark snapshot checked while waiting for cooldown!).
+        let effective_cooldown_secs = if is_transient_second_attempt {
+            TRANSIENT_SECOND_ATTEMPT_COOLDOWN_SECS
+        } else {
+            PER_CONV_RECOVERY_COOLDOWN_SECS
+        };
+        if !state.can_recover_conversation_with_cooldown(&cascade_id, now_utc, effective_cooldown_secs) {
+            continue;
+        }
+        let mut effective_grace_secs = grace_secs;
+        if is_transient_second_attempt {
+            if let Some(prev_ui_utc) = last_recovery_ui_ts {
+                if now_utc.signed_duration_since(prev_ui_utc).num_seconds()
+                    < TRANSIENT_SECOND_ATTEMPT_COOLDOWN_SECS
+                {
+                    // Cross-restart second-attempt cooldown guard (do NOT mark checked).
+                    continue;
+                }
+            } else if existing_baseline.is_none() {
+                // Restarted with empty in-memory history AND recovery UI missing timestamp:
+                // conservatively elevate grace to at least 90s instead of shrinking to 60s.
+                effective_grace_secs =
+                    effective_grace_secs.max(TRANSIENT_SECOND_ATTEMPT_COOLDOWN_SECS);
+            }
+        }
 
         // Lock 9: freshness, startup boundary & grace window
         let Some(ref occ_str) = err.occurred_at else {
@@ -1091,7 +1286,7 @@ pub async fn tick_idle_antigravity_recovery_across_endpoints(
         };
         let occ_utc = occ_dt.to_utc();
         let age_secs = now_utc.signed_duration_since(occ_utc).num_seconds();
-        if age_secs < grace_secs {
+        if age_secs < effective_grace_secs {
             // Too fresh — do NOT mark checked so a subsequent tick re-evaluates after grace window!
             continue;
         }
@@ -1186,7 +1381,12 @@ pub async fn tick_idle_antigravity_recovery_across_endpoints(
         }
 
         // Claim unified dedupe & circuit-breaker BEFORE sending
-        if !state.try_claim_error_recovery(&cascade_id, &fingerprint, now_utc) {
+        if !state.try_claim_error_recovery_with_cooldown(
+            &cascade_id,
+            &fingerprint,
+            now_utc,
+            effective_cooldown_secs,
+        ) {
             continue;
         }
 
@@ -1195,9 +1395,14 @@ pub async fn tick_idle_antigravity_recovery_across_endpoints(
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .take(48)
             .collect();
-        let recovery_id = format!("guardian-{fp_short}{AUTO_RECOVERY_SUFFIX}");
+        let kind_tag = if is_plan_model { "pm" } else { "tr" };
+        let recovery_id = format!("guardian-{kind_tag}-{fp_short}{AUTO_RECOVERY_SUFFIX}");
         let recovery_text = if is_plan_model {
             IDLE_PLAN_MODEL_RECOVERY_TEXT
+        } else if is_transient_second_attempt {
+            IDLE_TRANSIENT_FINAL_RECOVERY_TEXT
+        } else if err.detail_code == "invalid_argument" {
+            IDLE_INVALID_ARGUMENT_RECOVERY_TEXT
         } else {
             IDLE_TRANSIENT_RECOVERY_TEXT
         };
@@ -1218,10 +1423,19 @@ pub async fn tick_idle_antigravity_recovery_across_endpoints(
             ),
         )
         .await;
-        if matches!(send_res, Ok(Ok(_))) {
+        if is_send_accepted_or_unknown(&send_res) {
             state.invalidate_user_config_cache(&cascade_id);
-            state.record_recovery_baseline(&cascade_id, step_count, now_utc);
-            woken += 1;
+            let observed_prior = prior_zero_progress_attempts.max(consecutive_recovery_inputs as u8);
+            state.record_recovery_baseline(
+                &cascade_id,
+                step_count,
+                now_utc,
+                observed_prior,
+                is_plan_model,
+            );
+            if matches!(send_res, Ok(Ok(_))) {
+                woken += 1;
+            }
         }
     }
 

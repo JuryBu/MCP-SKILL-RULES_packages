@@ -373,10 +373,10 @@ pub fn classify_error_step(step: &Value) -> Option<ClassifiedErrorStep> {
         Regex::new(r"(?i)\b(?:wsarecv|ECONNRESET|ECONNREFUSED|ETIMEDOUT|DEADLINE_EXCEEDED)\b|forcibly\s+closed|stream\s+idle\s+timeout|network\s+issue\s+connecting").unwrap()
     });
     let eof_net_re = EOF_NET_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:streamGenerateContent|https?://|read\s+tcp|tls:|http2).*\bEOF\b|\bEOF\b.*(?:streamGenerateContent|https?://|read\s+tcp|connection)").unwrap()
+        Regex::new(r"(?is)(?:streamGenerateContent|https?://|read\s+tcp|tls:|http2|stream\s+reading\s+error|reading\s+response\s+body|response\s+body).*\bEOF\b|\bEOF\b.*(?:streamGenerateContent|https?://|read\s+tcp|connection|stream\s+reading\s+error|reading\s+response\s+body|response\s+body)").unwrap()
     });
     let eof_parse_re = EOF_PARSE_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:parse|json|yaml|toml|protobuf).*\bEOF\b").unwrap()
+        Regex::new(r"(?is)(?:parse|parsing|json|yaml|toml|protobuf|unmarshal|decode).*\bEOF\b|\bEOF\b.*(?:parse|parsing|json|yaml|toml|protobuf|unmarshal|decode)").unwrap()
     });
     let api_re_ci = API_RE_CI.get_or_init(|| {
         Regex::new(r"(?i)\bapi\s+error\b|streamGenerateContent|\b(?:code\s+(?:400|401|403|404|429|500|502|503|504)|HTTP\s+(?:400|401|403|404|429|5\d\d))\b|\b(?:TLS|request\s+failed)\b").unwrap()
@@ -387,6 +387,13 @@ pub fn classify_error_step(step: &Value) -> Option<ClassifiedErrorStep> {
 
     // Strip URL path `v1internal` before matching uppercase `INTERNAL`
     let scan_no_v1internal = scan.replace("v1internal", "");
+    // Evaluate EOF patterns per individual error field to avoid cross-field contamination
+    // (e.g. `"application/json"` in `details` falsely triggering `eof_parse_re` against
+    // `"stream reading error: unexpected EOF"` in `shortError`/`fullError`).
+    let is_network_eof = parts
+        .iter()
+        .any(|p| eof_net_re.is_match(p) && !eof_parse_re.is_match(p))
+        && !parts.iter().any(|p| eof_parse_re.is_match(p));
 
     let (code, detail_code, retryability) = if policy_re.is_match(&scan) {
         ("policy_blocked", "policy_blocked", ErrorRetryability::Never)
@@ -408,7 +415,7 @@ pub fn classify_error_step(step: &Value) -> Option<ClassifiedErrorStep> {
         ("api_error", "not_found", ErrorRetryability::TransientLimited)
     } else if error_code_num == Some(503) || capacity_re.is_match(&scan) {
         ("api_error", "capacity_unavailable", ErrorRetryability::LongBackoff)
-    } else if network_re.is_match(&scan) || (eof_net_re.is_match(&scan) && !eof_parse_re.is_match(&scan)) {
+    } else if network_re.is_match(&scan) || is_network_eof {
         ("api_error", "network_transient", ErrorRetryability::TransientLimited)
     } else if api_re_ci.is_match(&scan) || api_re_cs.is_match(&scan_no_v1internal) {
         ("api_error", "api_error", ErrorRetryability::Never)
