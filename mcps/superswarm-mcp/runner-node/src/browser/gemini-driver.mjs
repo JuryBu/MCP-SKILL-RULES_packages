@@ -631,10 +631,67 @@ export function canSafelyRetryBlockedSend({
 
 const SANDBOX_APPROVAL_TITLE_PATTERN = /^(运行命令|Run command)$/i;
 const SANDBOX_UNSAFE_NOTICE_PATTERN = /This action has been flagged as potentially unsafe\.?|此操作已被标记为可能不安全|可能存在安全风险/i;
-const SANDBOX_CWD_PATTERN = /Cwd:\s*\/(?:home\/spark|working_dir)(?:\/|\b)/i;
+const SANDBOX_ALLOWED_CWD_PREFIXES = Object.freeze([
+  ['', 'home', 'spark'].join('/'),
+  '/working_dir',
+  '/tmp',
+  '/dev/shm',
+  '/var/tmp',
+  '/workspace',
+]);
 const SANDBOX_APPROVE_BTN_PATTERN = /^(允许|Allow)$/i;
 const SANDBOX_DENY_BTN_PATTERN = /^(不允许|Deny|Don't allow|Decline)$/i;
 const NON_SANDBOX_ALWAYS_ALLOW_BTN_PATTERN = /^(始终允许|Always allow)$/i;
+
+/**
+ * 校验单条云端 Linux 沙箱 Cwd 路径是否严格位于允许目录白名单内：
+ * - 放行 /home/spark、/working_dir、/tmp、/dev/shm、/var/tmp、/workspace 及其子目录；
+ * - 严禁根目录 /、含 .. 或 . 路径段穿越（如 /tmp/../etc、/working_dir/..）、反斜杠、编码穿越（%2e）、
+ *   以及 /etc、/root、/tmp2 等非白名单目录或前缀伪造。
+ */
+export function isAllowedSandboxCwdPath(rawPath) {
+  const cleaned = String(rawPath || '').trim();
+  if (!cleaned || cleaned === '/' || !cleaned.startsWith('/')) return false;
+  if (/[\0\\\r\n\t]|%2e/i.test(cleaned)) return false;
+  // 若路径含未转义空白或引号/Shell 元字符（说明 Cwd 后混入额外命令或杂文本），按 Fail-Closed 拒绝
+  if (/[\s"'`;|&$<>()[\]{}]/.test(cleaned)) return false;
+  const trimmed = cleaned.length > 1 ? cleaned.replace(/\/+$/, '') : cleaned;
+  if (!trimmed || trimmed === '/') return false;
+  const segments = trimmed.split('/').slice(1);
+  if (segments.length === 0) return false;
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') {
+      return false;
+    }
+  }
+  return SANDBOX_ALLOWED_CWD_PREFIXES.some(
+    (prefix) => trimmed === prefix || trimmed.startsWith(`${prefix}/`),
+  );
+}
+
+/**
+ * 从确认卡详情文本中提取所有 Cwd: 路径并以最后一条（真实卡片底部字段）作为权威目录校验，
+ * 既兼容长脚本截断后追加到尾部的 Cwd 行，又防止命令正文内 echo "Cwd: /tmp" 覆盖真实非白名单 Cwd。
+ */
+export function hasValidSandboxCwd(detailsText = '', fullText = '') {
+  const pickCwdPaths = (text) => {
+    const str = String(text || '');
+    const out = [];
+    // 普通 HTML <div> 会把 \n 折成空格（如 "Cwd: /working_dir export FOO=1"），按空白截出紧跟 Cwd: 的首个路径 token 再交严格路径校验
+    const re = /\bCwd\s*:\s*(\S+)/gi;
+    let m;
+    while ((m = re.exec(str)) !== null) {
+      const candidate = String(m[1] || '').trim();
+      if (candidate) out.push(candidate);
+    }
+    return out;
+  };
+  const primaryPaths = pickCwdPaths(detailsText);
+  const paths = primaryPaths.length > 0 ? primaryPaths : pickCwdPaths(fullText);
+  if (paths.length === 0) return false;
+  const authoritativePath = paths[paths.length - 1];
+  return isAllowedSandboxCwdPath(authoritativePath);
+}
 const NON_SANDBOX_EXCLUSION_PATTERNS = [
   /\bSuperswarm\s*Mcp\b/i,
   /\bMCP\b/i,
@@ -661,7 +718,7 @@ const CONFIRMATION_CARD_SELECTOR =
  * 0. 必须可见、非侧边栏且存在未禁用按钮（自动过滤同页历史已处理禁用卡）；
  * 1. 负向排斥 MCP / OAuth / Google 账号 / 邮箱 / Drive / Calendar / 付款 / 始终允许等一切非沙箱确认；
  * 2. 卡片容器必须为正规 Gemini 确认卡（旧版 remy-confirmation-card-v2 或新版 Island confirmation-action-card）且标题精确等于「运行命令」/「Run command」；
- * 3. 告警正文含 potentially unsafe 提示且详情含沙箱工作目录特征（Cwd: /home/spark 或 /working_dir）；
+ * 3. 告警正文含 potentially unsafe 提示且详情含白名单沙箱工作目录特征（经 hasValidSandboxCwd 严格校验）；
  * 4. 按钮行必须同时存在未禁用的严格「允许」/「Allow」主按钮与「不允许」/「Deny」拒绝按钮（严禁含「始终允许」）。
  */
 export function classifySandboxApprovalCard(card = {}) {
@@ -711,7 +768,7 @@ export function classifySandboxApprovalCard(card = {}) {
     card.isRemyConfirmationCard === true || card.isIslandConfirmationCard === true;
   const titleMatched = SANDBOX_APPROVAL_TITLE_PATTERN.test(titleText);
   const unsafeNoticeMatched = SANDBOX_UNSAFE_NOTICE_PATTERN.test(bodyRowText) || SANDBOX_UNSAFE_NOTICE_PATTERN.test(fullText);
-  const sandboxCwdMatched = SANDBOX_CWD_PATTERN.test(detailsText) || SANDBOX_CWD_PATTERN.test(fullText);
+  const sandboxCwdMatched = hasValidSandboxCwd(detailsText, fullText);
   const allowButtons = activeButtons.filter((b) => SANDBOX_APPROVE_BTN_PATTERN.test(b.text));
   const denyButtons = activeButtons.filter((b) => SANDBOX_DENY_BTN_PATTERN.test(b.text));
   const preferredAllowBtn = allowButtons.find((b) => b.isPrimary) || (allowButtons.length === 1 ? allowButtons[0] : null);
@@ -1938,11 +1995,10 @@ class PlaywrightPageAdapter {
                 if (line && !seen.has(line)) {
                   seen.add(line);
                   found.push(line);
-                  if (found.length >= 4) return found;
                 }
               }
             }
-            return found;
+            return found.slice(-4);
           };
           const cwdDetailLines = extractCwdLines(...detailItems, detailsRaw, cardFullRaw);
           const preserveHeadTailAndCwd = (rawText, headLen, tailLen) => {

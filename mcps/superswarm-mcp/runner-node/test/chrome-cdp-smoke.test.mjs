@@ -798,6 +798,86 @@ function buildIdleGrowingResponseHtml() {
 </html>`;
 }
 
+function buildRemyTmpLongCommandApprovalHtml() {
+  const longCmd = Array.from({ length: 18 }, (_, i) => `echo step_${i} && gcc -O2 /tmp/solve_${i}.c -o /tmp/solve_${i}`).join(' && ');
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Remy Cwd /tmp Long Card Smoke</title></head>
+<body>
+  <user-query>请编译并执行 /tmp 下沙箱验证程序</user-query>
+  <remy-confirmation-card-v2 class="draft-approval" id="remyTmpCard">
+    <div data-test-id="gem-banner-title-slot"><h3>运行命令</h3></div>
+    <div class="v2-body-content">
+      <div class="body-row">This action has been flagged as potentially unsafe.</div>
+      <div class="collapsed-details">Command: ${longCmd} && /tmp/solve_final Cwd: /tmp</div>
+    </div>
+    <div class="button-row">
+      <button id="remyTmpDenyBtn">不允许</button>
+      <button id="remyTmpAllowBtn" class="mat-primary" onclick="approveRemyTmpNow()">允许</button>
+    </div>
+  </remy-confirmation-card-v2>
+  <script>
+    function approveRemyTmpNow() {
+      const a = document.getElementById('remyTmpAllowBtn');
+      const d = document.getElementById('remyTmpDenyBtn');
+      setTimeout(() => {
+        a.disabled = true;
+        a.setAttribute('aria-disabled', 'true');
+        d.disabled = true;
+      }, 120);
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function buildRemyCwdTraversalAttackHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Remy Cwd Traversal Negative Smoke</title></head>
+<body>
+  <user-query>尝试路径穿越目录的必红反例</user-query>
+  <remy-confirmation-card-v2 class="draft-approval" id="remyTraversalCard">
+    <div data-test-id="gem-banner-title-slot"><h3>运行命令</h3></div>
+    <div class="v2-body-content">
+      <div class="body-row">This action has been flagged as potentially unsafe.</div>
+      <div class="collapsed-details">Command: echo "Cwd: /tmp" && cat /etc/hostname\nCwd: /tmp/../etc</div>
+    </div>
+    <div class="button-row">
+      <button id="remyTravDenyBtn">不允许</button>
+      <button id="remyTravAllowBtn" class="mat-primary" onclick="fetch('/api/mock-non-sandbox-clicked').catch(()=>{}); this.disabled=true;">允许</button>
+    </div>
+  </remy-confirmation-card-v2>
+</body>
+</html>`;
+}
+
+function buildIslandBrowserPrivacyAuthHtml() {
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Gemini Island Browser Privacy Auth Smoke</title></head>
+<body>
+  <declared-route-island-page>
+    <div data-test-id="user-query">请联网检索文献页面</div>
+    <section data-test-id="model-response" aria-label="Gemini">
+      <section data-test-id="confirmation-action-card" id="islandBrowserCard">
+        <h3>浏览器</h3>
+        <div data-test-id="confirmation-body">要允许 Gemini 使用浏览器来处理任务吗？该操作可能访问外部网站。</div>
+        <div data-test-id="confirmation-collapsed-details">
+          <div data-test-id="confirmation-detail-item">action: open_url</div>
+        </div>
+        <div data-test-id="confirmation-buttons-row">
+          <button data-test-id="confirmation-secondary-button-0">不允许</button>
+          <button data-test-id="confirmation-secondary-button-1" onclick="fetch('/api/mock-non-sandbox-clicked').catch(()=>{});">允许一次</button>
+          <button data-test-id="confirmation-primary-button-0" onclick="fetch('/api/mock-non-sandbox-clicked').catch(()=>{});">始终允许</button>
+        </div>
+      </section>
+    </section>
+  </declared-route-island-page>
+</body>
+</html>`;
+}
+
 function buildSpeedSampleIslandHtml(scenario) {
   return `<!doctype html>
 <html>
@@ -1175,6 +1255,18 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     }
     if (req.url && req.url.startsWith('/app/thread_idle_growing_response')) {
       res.end(buildIdleGrowingResponseHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_remy_cwd_tmp_long')) {
+      res.end(buildRemyTmpLongCommandApprovalHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_remy_cwd_traversal')) {
+      res.end(buildRemyCwdTraversalAttackHtml());
+      return;
+    }
+    if (req.url && req.url.startsWith('/app/thread_island_browser_privacy_auth')) {
+      res.end(buildIslandBrowserPrivacyAuthHtml());
       return;
     }
     if (req.url && req.url.startsWith('/speed/')) {
@@ -1740,6 +1832,48 @@ test('生产级 GeminiDriver 驱动真实系统 Chrome CDP 19248：双任务隔�
     assert.equal(probeStillGenerating.probed, true);
     assert.equal(probeStillGenerating.outcome, APPROVAL_OUTCOMES.CLEAR, 'Stop 按钮可见时必须保守退回 clear');
     assert.equal(probeStillGenerating.approvalKind, null);
+    assert.equal((await listPageTargets()).length, 1);
+
+    //    8L) 沙箱 Cwd 白名单扩展（/tmp 超长卡正例）、路径穿越攻击（/tmp/../etc 必红反例）与原生「浏览器」3 按钮远程隐私授权卡 100% 拦截：
+    const probeTmpCwd = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_remy_tmp_long',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_remy_cwd_tmp_long`,
+      allowAutoApprove: true,
+      settleWaitMs: 600,
+    });
+    assert.equal(probeTmpCwd.probed, true);
+    assert.equal(probeTmpCwd.outcome, APPROVAL_OUTCOMES.AUTO_APPROVED, '真机同构超长卡 Cwd: /tmp 应被精准自动放行');
+    assert.equal(probeTmpCwd.approvalKind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND);
+    assert.equal(probeTmpCwd.clicked, true);
+    assert.equal(probeTmpCwd.verifiedBy, 'button_disabled');
+
+    const probeTraversal = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_remy_traversal',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_remy_cwd_traversal`,
+      allowAutoApprove: true,
+      allowAutoApproveMcp: true,
+      settleWaitMs: 500,
+    });
+    assert.equal(probeTraversal.probed, true);
+    assert.equal(probeTraversal.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL, '含 Cwd: /tmp/../etc 穿越攻击必须严格拒绝');
+    assert.equal(probeTraversal.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+    assert.equal(probeTraversal.clicked, false);
+
+    const probeBrowserAuth = await driver.probeTaskApproval({
+      slotId: 'smoke-1',
+      taskId: 'task_smoke_island_browser_auth',
+      chatUrl: `http://127.0.0.1:${htmlPort}/app/thread_island_browser_privacy_auth`,
+      allowAutoApprove: true,
+      allowAutoApproveMcp: true,
+      settleWaitMs: 500,
+    });
+    assert.equal(probeBrowserAuth.probed, true);
+    assert.equal(probeBrowserAuth.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL, '原生「浏览器」3 按钮隐私授权卡必须 100% 拦截');
+    assert.equal(probeBrowserAuth.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+    assert.equal(probeBrowserAuth.clicked, false);
+    assert.equal(nonSandboxIslandClickCount, 0, '路径穿越与浏览器隐私卡全程必须 0 点击');
     assert.equal((await listPageTargets()).length, 1);
 
     // 9. 真实 Chrome 158 CDP 双锚流式测速全链路正反例（复刻 Gemini 2026 declared-route-island-page 结构 + 真实流式 HTTP /api/mock-stream-generate）：

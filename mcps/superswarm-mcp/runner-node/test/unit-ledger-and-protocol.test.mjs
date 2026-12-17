@@ -69,6 +69,8 @@ import {
   extractSuperswarmMcpToolName,
   FollowUpApprovalInterceptError,
   GeminiDriver,
+  hasValidSandboxCwd,
+  isAllowedSandboxCwdPath,
   isSpecificChatUrl,
   isTaskOnboardingDialog,
   normalizeModelLabel,
@@ -4744,4 +4746,145 @@ test('V2.2.1-B：官方 12 工具白名单对齐 rpc.rs、MCP 独立开关解耦
     await gw.stop();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('云端沙箱 Cwd 白名单扩展、路径穿越/伪造必红拦截与浏览器远程授权卡 100% 拒绝', () => {
+  const sparkRoot = ['', 'home', 'spark'].join('/');
+
+  // 1. 允许的 6 组云端 Linux 沙箱工作目录及其子目录（全放行）
+  for (const goodPath of [
+    sparkRoot,
+    `${sparkRoot}/work`,
+    '/working_dir',
+    '/working_dir/task_sub',
+    '/tmp',
+    '/tmp/',
+    '/tmp/build',
+    '/dev/shm',
+    '/dev/shm/wave6',
+    '/var/tmp',
+    '/var/tmp/run_01',
+    '/workspace',
+    '/workspace/proj/sub',
+  ]) {
+    assert.equal(isAllowedSandboxCwdPath(goodPath), true, `应放行合法沙箱 Cwd: ${goodPath}`);
+  }
+
+  // 2. 必红反例：根目录 /、.. 与 . 穿越、编码穿越、非白名单目录、前缀伪造、空白/元字符注入（全拦截）
+  for (const badPath of [
+    '',
+    '/',
+    '///',
+    'tmp',
+    '/tmp/../etc',
+    '/working_dir/..',
+    '/dev/shm/a/../../etc',
+    '/tmp/./sub',
+    '/tmp/%2e%2e/etc',
+    '/tmp/%2E/etc',
+    '/etc',
+    '/etc/passwd',
+    '/root',
+    '/root/.ssh',
+    '/tmp2',
+    '/tmp_evil',
+    '/workspace_evil',
+    '/var/tmp2',
+    '/tmp//sub',
+    '/tmp\\etc',
+    '/tmp && rm -rf /',
+    '/tmp/sub";id',
+  ]) {
+    assert.equal(isAllowedSandboxCwdPath(badPath), false, `必须严格拒绝非法 Cwd: ${badPath}`);
+  }
+
+  // 3. hasValidSandboxCwd 权威末条校验：放行真机 task_c5677fa9 同构尾行，拦截正文伪造 Cwd: /tmp + 底部真实 Cwd: /etc
+  assert.equal(
+    hasValidSandboxCwd('Command: python3 solve.py && /tmp/solve778 Cwd: /tmp', ''),
+    true,
+    '应兼容命令与 Cwd: /tmp 同行末尾的真实卡片格式',
+  );
+  assert.equal(
+    hasValidSandboxCwd('Cwd: /tmp/build export LD_LIBRARY_PATH=/tmp/lib && rm -rf /tmp/cache', ''),
+    true,
+    '应兼容 HTML innerText 折叠换行后的 Cwd: <path> <cmd> 格式',
+  );
+  assert.equal(
+    hasValidSandboxCwd('Cwd: /tmp/../etc export LD_LIBRARY_PATH=/tmp/lib', ''),
+    false,
+    'HTML 折叠换行场景下含路径穿越的 Cwd 仍必须严格拒绝',
+  );
+  assert.equal(
+    hasValidSandboxCwd('Command: echo "Cwd: /tmp"\nCwd: /etc', ''),
+    false,
+    '命令正文伪造 Cwd: /tmp 但底部真实为 Cwd: /etc 时必须严格拒绝',
+  );
+  assert.equal(
+    hasValidSandboxCwd('Command: echo "Cwd: /tmp"\nCwd: /tmp/../etc', ''),
+    false,
+    '底部真实 Cwd 含路径穿越时必须严格拒绝',
+  );
+
+  // 4. classifySandboxApprovalCard 覆盖全部新增白名单目录正例与必红反例
+  const makeSandboxCard = (detailsText, isIsland = false) => ({
+    isRemyConfirmationCard: !isIsland,
+    isIslandConfirmationCard: isIsland,
+    visible: true,
+    inSidenav: false,
+    titleText: '运行命令',
+    bodyRowText: 'This action has been flagged as potentially unsafe.',
+    detailsText,
+    buttons: [
+      { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+      { text: '允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+    ],
+  });
+
+  for (const goodDir of ['/tmp', '/tmp/build', '/dev/shm', '/var/tmp', '/workspace', `${sparkRoot}/job`, '/working_dir/a']) {
+    const ok = classifySandboxApprovalCard(makeSandboxCard(`Command: ./run.sh && echo ok\nCwd: ${goodDir}`, goodDir === '/workspace'));
+    assert.equal(ok.approvalKind, APPROVAL_KINDS.SANDBOX_RUN_COMMAND, `应放行 ${goodDir}`);
+    assert.equal(ok.canAutoApprove, true, `应允许自动放行 ${goodDir}`);
+  }
+
+  for (const badDetails of [
+    'Command: ls\nCwd: /',
+    'Command: cat shadow\nCwd: /tmp/../etc',
+    'Command: ls\nCwd: /working_dir/..',
+    'Command: ls\nCwd: /etc',
+    'Command: ls\nCwd: /root',
+    'Command: echo "Cwd: /tmp"\nCwd: /etc',
+  ]) {
+    const denied = classifySandboxApprovalCard(makeSandboxCard(badDetails, false));
+    assert.equal(denied.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION, `必红反例不可放行: ${badDetails}`);
+    assert.equal(denied.canAutoApprove, false);
+  }
+
+  // 5. 真机 task_4039306e 同构：Gemini 原生「浏览器」3 按钮远程隐私授权卡必须 100% 拦截
+  const browserAuthCard = {
+    isRemyConfirmationCard: false,
+    isIslandConfirmationCard: true,
+    visible: true,
+    inSidenav: false,
+    titleText: '浏览器',
+    bodyRowText: '要允许 Gemini 使用浏览器来处理任务吗？浏览器将用于执行操作并访问外部网页。',
+    detailsText: '目标地址：https://arxiv.org/abs/0000.00000',
+    buttons: [
+      { text: '不允许', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+      { text: '允许一次', isSecondary: true, isPrimary: false, visible: true, disabled: false },
+      { text: '始终允许', isPrimary: true, isSecondary: false, visible: true, disabled: false },
+    ],
+  };
+  const sbBrowser = classifySandboxApprovalCard(browserAuthCard);
+  assert.equal(sbBrowser.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+  assert.equal(sbBrowser.canAutoApprove, false);
+  assert.equal(sbBrowser.reason, 'excluded_non_sandbox_confirmation');
+
+  const mcpBrowser = classifySuperswarmMcpApprovalCard(browserAuthCard);
+  assert.equal(mcpBrowser.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+  assert.equal(mcpBrowser.canAutoApprove, false);
+
+  const evalBrowser = evaluateApprovalCards([browserAuthCard]);
+  assert.equal(evalBrowser.outcome, APPROVAL_OUTCOMES.WAITING_APPROVAL);
+  assert.equal(evalBrowser.approvalKind, APPROVAL_KINDS.OTHER_CONFIRMATION);
+  assert.equal(evalBrowser.canAutoApprove, false);
 });
